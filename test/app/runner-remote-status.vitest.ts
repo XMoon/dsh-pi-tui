@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict'
-import { writeFileSync } from 'node:fs'
+import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { test } from 'vitest'
 import { SessionId } from '@deepseek-ai/dsh-session'
+import { TuiApp } from '../../src/tui-app.ts'
 import { bundleVersion } from '../../src/client/launcher/version.ts'
 import { testLifecycle } from '../support/temp-lifecycle.ts'
 import { mountRemotePresentationHost, mountRemoteRunner, seedTurns } from '../support/runner-remote-presentation-fixture.ts'
@@ -17,6 +18,14 @@ test('mounted /status (the /settings alias): lifetime totals and the RECENT figu
   const session = host.ctx.sessions.get(SessionId(mainId)) as unknown as {
     append(type: string, data: unknown, options?: { surfaceOp?: 'append' }): void
   }
+  session.append('session/title', { title: 'the long session title' })
+  session.append('goal/change', {
+    kind: 'goal/change',
+    version: (await import('@deepseek-ai/dsh-goal')).GOAL_CHANGE_VERSION,
+    operation: 'create',
+    goal: { id: 'g-1', revision: 1, objective: 'land the outside-window fact', phase: 'active', maxGoalRounds: 5 },
+    roundsStarted: 0, createdAt: 1, updatedAt: 1,
+  })
   // Sampled turns precede the retained history window. Host event timestamps,
   // not fabricated projection values, provide the performance evidence.
   for (let turn = 1; turn <= 5; turn += 1) {
@@ -41,14 +50,35 @@ test('mounted /status (the /settings alias): lifetime totals and the RECENT figu
     session.append('turn/end', { turn, reason: { kind: 'completed' } })
   }
   // Newer empty-stream turns (their events sit inside the newest window).
-  seedTurns(session, 6, 40, 'paged-newer')
+  seedTurns(session, 6, 39, 'paged-newer')
+  session.append('turn/start', { turn: 40 })
+  session.append('step/start', { turn: 40, step: 1 })
+  session.append('user/message', {
+    id: 'u-paged-40', role: 'user', content: [{ type: 'text', text: 'paged prompt 40' }], source: { kind: 'user' },
+  }, { surfaceOp: 'append' })
+  session.append('assistant/message', {
+    turn: 40, step: 1,
+    message: { id: 'a-paged-40', role: 'assistant', content: [{ type: 'text', text: 'paged answer 40' }], source: { kind: 'model', provider: 'smoke', model: 'smoke' } },
+    stream: [], usage: { inputTokens: 1, outputTokens: 1 },
+  }, { surfaceOp: 'append' })
+  session.append('todo/write', { todos: [{ content: 'standing todo', status: 'in_progress' }] })
+  session.append('step/end', { turn: 40, step: 1 })
+  session.append('turn/end', { turn: 40, reason: { kind: 'completed' } })
 
   const fixture = await mountRemoteRunner(life, { presetId: hostPreset, resumeSessionId: mainId, host, productionSerializer: true })
   const snapshot = await fixture.override.presentation.presentationReader.read(mainId)
   assert.ok(snapshot?.hasMore, 'the Client retains only a bounded history window')
   assert.equal(snapshot.durableEvents.some(event => event.type === 'assistant/message' && /paged answer [1-5]"/u.test(JSON.stringify(event))), false,
     'all sampled turns are outside the Client history window')
-  const editor = fixture.runnerApp() as unknown as { setDraft(text: string): void; submitDraft(): void }
+  assert.equal(snapshot.durableEvents.some(event => event.type === 'session/title' || event.type === 'goal/change'), false,
+    'the title and goal sources are outside the bounded window')
+  const app = fixture.runnerApp() as TuiApp
+  const goalOf = () => (app as unknown as { statusStore: { snapshot(): { goal?: string } } }).statusStore.snapshot().goal
+  await waitFor('current projected title, goal and standing todo reach the mounted surface', () =>
+    app.getSessionTitle().includes('the long session title')
+    && (goalOf()?.includes('land the outside') === true || fixture.vt.getViewport().join('\n').includes('land the outside'))
+    && fixture.vt.getViewport().join('\n').includes('standing todo'), 20_000)
+  const editor = app
   editor.setDraft('/status')
   editor.submitDraft()
   // `/status` is the `/settings` alias: the mounted Client registry executes
@@ -579,4 +609,209 @@ test('Remote negative: the sample-less performance/context groups word Unavailab
     else process.env.WAYLAND_DISPLAY = originalEnvWAYLAND
     await fixture?.dispose()
   }
+})
+
+test('a Remote resume and live change follow the effective Host working directory while the creation cwd and Workspace membership stay put', { timeout: 120_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
+  const mainId = 'm6-remote-effective-cwd'
+  const hostPreset = 'm6-remote-effective-cwd-preset'
+  const host = await mountRemotePresentationHost(life, hostPreset)
+  // Three distinct absolute directories inside the ONE fixture private root:
+  // A = the Session's immutable creation directory, B = the effective cwd the
+  // Runner must first resume into, C = the same Session's later live cwd.
+  const creationCwd = join(host.anchorDir, 'cwd-alpha')
+  const firstEffectiveCwd = join(host.anchorDir, 'cwd-beta')
+  const liveEffectiveCwd = join(host.anchorDir, 'cwd-gamma')
+  for (const directory of [creationCwd, firstEffectiveCwd, liveEffectiveCwd]) mkdirSync(directory, { recursive: true })
+  const agent = await host.harness.create(SessionId(mainId), undefined, { cwd: creationCwd })
+  // The official Workspace MEMBERSHIP is seeded at the creation path A — the
+  // effective directory B/C must never replace it.
+  const registry = host.ctx.get('workspaceRegistry') as {
+    create(path: string): Promise<{
+      attachSession(id: unknown): Promise<void>
+      readonly sessionIds: readonly unknown[]
+    }>
+  }
+  const workspace = await registry.create(creationCwd)
+  await workspace.attachSession(SessionId(mainId))
+  // Commit B through the REAL Host working-directory service BEFORE the
+  // Remote runner first resumes: the first status/footer/OSC 0 read is the
+  // official projection, not a list-row/header re-read at mount time.
+  await host.ctx.workingDirectory.set(agent, firstEffectiveCwd)
+  assert.equal(agent.session.header.cwd, creationCwd, 'the durable Session header keeps the creation directory A')
+  assert.equal(host.ctx.workingDirectory.get(agent.session), firstEffectiveCwd)
+
+  const osc0Frames: string[] = []
+  const originalIsTTY = Object.getOwnPropertyDescriptor(process.stdout, 'isTTY')
+  const originalWrite = Object.getOwnPropertyDescriptor(process.stdout, 'write')
+  // `setTerminalTitle` writes OSC 0 to process.stdout and is a no-op off a
+  // TTY: the capture exists only for this protected window and restores the
+  // original descriptors below.
+  Object.defineProperty(process.stdout, 'isTTY', { configurable: true, value: true })
+  Object.defineProperty(process.stdout, 'write', {
+    configurable: true,
+    value: (data: string | Uint8Array): boolean => {
+      if (typeof data === 'string' && data.includes('\x1b]0;')) osc0Frames.push(data)
+      return true
+    },
+  })
+  let fixture: Awaited<ReturnType<typeof mountRemoteRunner>> | undefined
+  try {
+    fixture = await mountRemoteRunner(life, { presetId: hostPreset, resumeSessionId: mainId, host })
+    const mounted = fixture
+    const footer = (): string => (mounted.runnerApp() as { footerRenderRowsForTest(): readonly string[] })
+      .footerRenderRowsForTest().join('\n')
+    const lastOsc0Title = (): string | undefined => {
+      const frame = osc0Frames.at(-1)
+      if (frame === undefined) return undefined
+      return /\x1b\]0;([^\x07]*)\x07/u.exec(frame)?.[1]
+    }
+
+    // FIRST REMOTE RESUME: the official `workingDirectory` projection B is the
+    // status/footer fact and the session-title-less OSC 0 identity fallback.
+    await waitFor('first resume status reports the effective cwd B', () =>
+      mounted.override.presentation.sessionFacts.sessionStatus(mainId)?.cwd === firstEffectiveCwd, 20_000)
+    await waitFor('first resume footer reports B', () => footer().includes('anchor/cwd-beta'), 20_000)
+    await waitFor('first resume OSC 0 fallback is B', () =>
+      lastOsc0Title() === 'dsh · anchor/cwd-beta', 20_000)
+
+    // The creation fact and Workspace membership are NOT overwritten at any
+    // stage: the official list row still reports A.
+    const firstRows = await mounted.aggregate.selected.backend.sessionReader.list(undefined)
+    assert.equal(firstRows?.find(row => row.id === mainId)?.cwd, creationCwd,
+      'SessionReader.list keeps the creation directory A')
+    assert.ok(workspace.sessionIds.map(String).includes(mainId),
+      'official Workspace membership still contains the Session at the creation path')
+
+    // An UNRELATED projection (token usage) refreshes the status but must not
+    // rewrite OSC 0: only the `workingDirectory` key owns that refresh. The
+    // check runs on the settled initial batch (no cwd change is in flight).
+    await new Promise<void>(resolve => setImmediate(resolve))
+    const osc0BeforeTokenChange = osc0Frames.length
+    {
+      const session = host.ctx.sessions.get(SessionId(mainId)) as unknown as {
+        append(type: string, data: unknown, options?: { surfaceOp?: 'append' }): void
+      }
+      session.append('turn/start', { turn: 1 })
+      session.append('step/start', { turn: 1, step: 1 })
+      session.append('assistant/message', {
+        turn: 1, step: 1,
+        message: {
+          id: 'a-token-only', role: 'assistant',
+          content: [{ type: 'text', text: 'token projection only' }],
+          source: { kind: 'model', provider: 'smoke', model: 'smoke' },
+        },
+        stream: [], usage: { inputTokens: 10, outputTokens: 5 },
+      }, { surfaceOp: 'append' })
+      session.append('step/end', { turn: 1, step: 1 })
+      session.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
+    }
+    await waitFor('the unrelated tokenUsage projection landed', () =>
+      mounted.override.presentation.sessionFacts.sessionStatus(mainId)?.usage?.outputTokens === 5, 20_000)
+    // One event-loop turn flushes the coalesced projection microtask (a
+    // microtask is guaranteed to run before a macrotask).
+    await new Promise<void>(resolve => setImmediate(resolve))
+    assert.equal(osc0Frames.length, osc0BeforeTokenChange,
+      'an unrelated tokenUsage/context projection notification never rewrites OSC 0')
+
+    // LIVE CHANGE in the SAME resumed Session: commit C through the real Host
+    // service; the official Client projection drives status/footer/OSC 0.
+    await host.ctx.workingDirectory.set(agent, liveEffectiveCwd)
+    await waitFor('live status reports the effective cwd C', () =>
+      mounted.override.presentation.sessionFacts.sessionStatus(mainId)?.cwd === liveEffectiveCwd, 20_000)
+    await waitFor('live footer reports C', () => footer().includes('anchor/cwd-gamma'), 20_000)
+    await waitFor('live OSC 0 fallback is C', () =>
+      lastOsc0Title() === 'dsh · anchor/cwd-gamma', 20_000)
+    assert.equal(agent.session.header.cwd, creationCwd, 'the header stays A after the live change')
+    assert.equal(host.ctx.workingDirectory.get(agent.session), liveEffectiveCwd)
+    const liveRows = await mounted.aggregate.selected.backend.sessionReader.list(undefined)
+    assert.equal(liveRows?.find(row => row.id === mainId)?.cwd, creationCwd,
+      'the list row stays the creation directory A after the live change')
+    assert.ok(workspace.sessionIds.map(String).includes(mainId),
+      'Workspace membership is unchanged by the live effective-directory change')
+  } finally {
+    if (originalWrite === undefined) delete (process.stdout as { write?: unknown }).write
+    else Object.defineProperty(process.stdout, 'write', originalWrite)
+    if (originalIsTTY === undefined) delete (process.stdout as { isTTY?: unknown }).isTTY
+    else Object.defineProperty(process.stdout, 'isTTY', originalIsTTY)
+    await fixture?.dispose()
+  }
+})
+
+test('the Remote branch derives sandbox/approval from the EXACT Session policy and still omits a projection-less preset (M6-1 F8)', { timeout: 120_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
+  const mainId = 'm3-4-pr2-access'
+  const hostPreset = 'm3-4-pr2-preset'
+  const seedHost = await mountRemotePresentationHost(life, hostPreset)
+  // The AGENTLESS sandbox default (the retired §6.6 hole) answers a different
+  // mode: an F8 read passes the exact live Session, so this default must never
+  // reach the footer. The fixture mounts the official `sandboxPolicy` service,
+  // so the discrimination is a patched resolve that special-cases a missing
+  // request — never a second service.
+  const sandbox = seedHost.ctx.get('sandboxPolicy') as unknown as {
+    resolve(request?: { readonly session?: unknown }): { readonly mode: string }
+  }
+  const restoreResolve = sandbox.resolve
+  life.defer(() => { sandbox.resolve = restoreResolve })
+  const originalResolve = sandbox.resolve.bind(sandbox)
+  sandbox.resolve = request => (request?.session === undefined ? { mode: 'danger-full-access' } : originalResolve(request))
+  await seedHost.harness.create(SessionId(mainId), undefined, { cwd: seedHost.anchorDir })
+  const fixture = await mountRemoteRunner(life, { presetId: hostPreset, resumeSessionId: mainId, host: seedHost })
+  await waitFor('mounted TuiApp', () => fixture.runnerApp() instanceof TuiApp, 15_000)
+  const app = fixture.runnerApp() as TuiApp
+  // The committed STATUS projection is what every access-rendering item reads
+  // (permission-preset / sandbox-mode / approval-policy).
+  const accessOf = (): unknown => (app as unknown as {
+    statusStore: { snapshot(): { access?: { sandbox?: { mode?: string }; permissionPreset?: unknown; approval?: unknown } } }
+  }).statusStore.snapshot().access
+  // The policy read is an async authoritative read: wait for its commit.
+  await waitFor('the observed sandbox fact rendered on Remote', () => accessOf() !== undefined
+    && (accessOf() as { sandbox?: unknown }).sandbox !== undefined, 20_000)
+  const access = accessOf() as { sandbox?: { mode?: string }; permissionPreset?: unknown; approval?: unknown } | undefined
+  const session = seedHost.ctx.sessions.get(SessionId(mainId))
+  assert.equal(access?.sandbox?.mode, originalResolve({ session }).mode,
+    'the Remote sandbox fact is the SESSION-scoped policy')
+  assert.notEqual(access?.sandbox?.mode, 'danger-full-access',
+    'the agentless sandbox default never stands in for the exact Session policy')
+  // The permission PRESET still needs the official projection: with none, the
+  // preset row stays omitted (a projection-less window is not "no permission").
+  assert.equal(access?.permissionPreset, undefined)
+  // This fixture mounts no approval service: that side is a definite
+  // unavailable fact and stays absent, never a guessed `ask`.
+  assert.equal(access?.approval, undefined)
+})
+
+test('a projection-owned value changed by ANOTHER writer reaches the surface through the official projection channel', { timeout: 120_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
+  const mainId = 'm3-4-pr2-projection-live'
+  const hostPreset = 'm3-4-pr2-preset'
+  const seedHost = await mountRemotePresentationHost(life, hostPreset)
+  await seedHost.harness.create(
+    SessionId(mainId),
+    { provider: 'smoke', model: 'smoke-model' } as never,
+    { cwd: seedHost.anchorDir },
+  )
+  const session = seedHost.ctx.sessions.get(SessionId(mainId)) as unknown as {
+    append(type: string, data: unknown, options?: { surfaceOp?: 'append' }): void
+  }
+  seedTurns(session, 1, 2, 'live')
+  // The initial model is the OFFICIAL modelSelection projection's value.
+  session.append('model/selection', { provider: 'smoke', model: 'first-model' })
+  const fixture = await mountRemoteRunner(life, { presetId: hostPreset, resumeSessionId: mainId, host: seedHost })
+  await waitFor('mounted TuiApp', () => fixture.runnerApp() instanceof TuiApp, 15_000)
+  const app = fixture.runnerApp() as TuiApp
+  const modelOf = (): string | undefined => (app as unknown as {
+    statusStore: { snapshot(): { composition?: { model?: { id?: string } } } }
+  }).statusStore.snapshot().composition?.model?.id
+  await waitFor('the projection model painted', () => modelOf() === 'first-model' && app.footerRenderRowsForTest().join(' ').includes('first-model'), 20_000)
+
+  // ANOTHER writer changes it (a Host-side durable selection; the same shape a
+  // second Client's selection lands in). The Session snapshot never carries
+  // projection values, and the Remote event routing for `model/selection` is a
+  // no-op (no live Direct agent), so ONLY the official projection channel can
+  // refresh this surface — no unrelated event is emitted here.
+  session.append('model/selection', { provider: 'smoke', model: 'second-model' })
+  await waitFor('the new model reached the surface', () => modelOf() === 'second-model' && app.footerRenderRowsForTest().join(' ').includes('second-model'), 20_000)
+  assert.equal(modelOf(), 'second-model',
+    'the live projection channel refreshed the current-value fact (a stale footer would still say first-model)')
 })

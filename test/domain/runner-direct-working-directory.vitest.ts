@@ -15,11 +15,11 @@
  * is only meaningful on the PiTui branch). ABSENT: a real model request,
  * network, the user's real DSH_HOME.
  *
- * @module @xmoon76/dsh-pi-tui/runner-direct-working-directory.test
+ * @module @xmoon76/dsh-pi-tui/runner-direct-working-directory.vitest
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { executeModelToolFixture } from '@deepseek-ai/dsh-tool-testkit'
@@ -36,7 +36,6 @@ import {
   fakeSession,
   makeHarness,
   mountRunner,
-  settle,
   installVirtualProcessTerminal,
 } from '../support/runner-harness.ts'
 import { installProbe } from '../support/runner-session-fixtures.ts'
@@ -56,8 +55,8 @@ function recordStatusWorkspaceCwds(): { readonly cwds: string[]; restore(): void
   return { cwds, restore() { StatusStore.prototype.update = originalStatusUpdate } }
 }
 
-test('a committed cd moves the status workspace of the live Session and never the header', async t => {
-  const life = testLifecycle(t)
+test('a committed cd moves the status workspace of the live Session and never the header', { timeout: 120_000 }, async t => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const recorded = recordStatusWorkspaceCwds()
   life.defer(recorded.restore)
   const fixture = await createDirectTspFixture(life, { workingDirectory: true })
@@ -100,11 +99,10 @@ test('a committed cd moves the status workspace of the live Session and never th
   const rows = await query.listSessions()
   assert.equal(rows.find(row => String(row.header.id) === sessionId)?.header.cwd, launchCwd)
 
-  await fixture.settle()
 })
 
-test('the physical footer and the OSC 7 write follow the Session workingDirectory projection', async t => {
-  const life = testLifecycle(t)
+test('the footer and OSC 7 follow the Session workingDirectory projection, never the header on failure', { timeout: 120_000 }, async t => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-wd-live-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -155,11 +153,13 @@ test('the physical footer and the OSC 7 write follow the Session workingDirector
   })
   const harness = makeHarness(home, [session], { provider: 'p', model: 'm' })
   context = new Context()
-  let effective: string = committed
+  let failing = false
+  let effective: string | undefined = committed
   context.provide('sessionProjections', {
-    snapshot: (_session: unknown, keys?: readonly string[]) => ({
-      values: keys?.includes('workingDirectory') === true ? { workingDirectory: effective } : {},
-    }),
+    snapshot: (_session: unknown, keys?: readonly string[]) => {
+      if (failing) throw new Error('projection authority unavailable')
+      return { values: keys?.includes('workingDirectory') === true ? { workingDirectory: effective } : {} }
+    },
     stateOf: () => undefined,
   })
   fiber = await mountRunner(context, home, harness, { sessionId }, { sessionId })
@@ -179,8 +179,7 @@ test('the physical footer and the OSC 7 write follow the Session workingDirector
   effective = later
   const next = session.append!('working-directory/change', { cwd: later }) as SessionEvent
   context.emit('session/event', session as never, next)
-  await settle()
-  await vt.waitForRender()
+  await waitFor('the effective directory reaches the footer', () => view().includes('later-project/again'))
   assert.match(view(), /later-project\/again/, `the footer must follow the committed change:\n${view()}`)
   const expected = ternCwdSequence(later)
   assert.notEqual(expected, undefined)
@@ -188,86 +187,21 @@ test('the physical footer and the OSC 7 write follow the Session workingDirector
     cwdWrites.includes(expected as string),
     `the terminal-local OSC 7 write must carry the committed directory (saw ${JSON.stringify(cwdWrites)})`,
   )
-})
 
-test('an UNAVAILABLE working-directory read never falls back to the header project', async t => {
-  const life = testLifecycle(t)
-  const home = life.tempDir('dsh-pi-tui-wd-failure-')
-  const previousHome = process.env.DSH_HOME
-  process.env.DSH_HOME = home
-  life.defer(() => {
-    if (previousHome === undefined) delete process.env.DSH_HOME
-    else process.env.DSH_HOME = previousHome
-  })
-  const previousTerm = process.env.TERM_PROGRAM
-  process.env.TERM_PROGRAM = 'tern'
-  life.defer(() => {
-    if (previousTerm === undefined) delete process.env.TERM_PROGRAM
-    else process.env.TERM_PROGRAM = previousTerm
-  })
-  const vt = new VirtualTerminal(100, 24)
-  life.defer(installVirtualProcessTerminal(vt))
-  const cwdWrites: string[] = []
-  const originalWrite = vt.write.bind(vt)
-  vt.write = (data: string) => {
-    if (data.startsWith('\x1b]7;')) cwdWrites.push(data)
-    originalWrite(data)
-  }
-  const probe = installProbe()
-  life.defer(probe.restore)
-  let context: Context | undefined
-  let fiber: { dispose(): Promise<unknown> } | undefined
-  life.defer(() => { if (context !== undefined) return disposeContext(context) })
-  life.defer(() => { if (fiber !== undefined) return fiber.dispose() })
-
-  const originalProject = join(home, 'roster-project', 'origin')
-  mkdirSync(originalProject, { recursive: true })
-  const sessionId = 'session-working-directory-failure'
-  const session = fakeSession({
-    id: sessionId,
-    header: {
-      id: sessionId,
-      cwd: originalProject,
-      createdAt: 1_700_000_000_000,
-      version: SESSION_FORMAT_VERSION,
-    },
-    events: [],
-  })
-  const harness = makeHarness(home, [session], { provider: 'p', model: 'm' })
-  context = new Context()
-  // The projection authority is READABLE at open (the effective B) and then
-  // starts FAILING: the status owner must treat that as UNKNOWN — never as the
-  // immutable header project.
-  let failing = false
-  let effective: string | undefined = join(home, 'live-project', 'moved')
-  mkdirSync(effective, { recursive: true })
-  context.provide('sessionProjections', {
-    snapshot: (_session: unknown, keys?: readonly string[]) => {
-      if (failing) throw new Error('projection authority unavailable')
-      return { values: keys?.includes('workingDirectory') === true ? { workingDirectory: effective } : {} }
-    },
-    stateOf: () => undefined,
-  })
-  fiber = await mountRunner(context, home, harness, { sessionId }, { sessionId })
-  const view = (): string => vt.getViewport().map(line => line.replace(/\u001b\[[0-9;]*m/g, '')).join('\n')
-  await vt.waitForRender()
-  assert.match(view(), /live-project\/moved/, 'the readable authority paints the effective directory')
-
-  failing = true
-  effective = undefined
   // The footer paints the VALUE, not a label. Its cwd row is the model row
   // (`[p/m]  <cwd> …`); the welcome card paints a cwd too, so the state word
   // must be asserted on the FOOTER row specifically.
   const stripLine = (line: string): string => line.replace(/\u001b\[[0-9;]*m/g, '')
   const footerRow = (): string => stripLine(vt.getViewport().find(line => stripLine(line).trimStart().startsWith('[p/m]')) ?? '')
-  assert.match(footerRow(), /live-project\/moved/u, 'the footer row carries the effective directory before the failure')
+  assert.match(footerRow(), /later-project\/again/u, 'the footer row carries the effective directory before the failure')
+  failing = true
+  effective = undefined
 
   // The durable change event drives the SAME production refresh path
   // (`refreshWorkspaceFacts`), which re-reads the now-failing authority.
-  const next = session.append!('working-directory/change', { cwd: join(home, 'elsewhere') }) as SessionEvent
-  context.emit('session/event', session as never, next)
-  await settle()
-  await vt.waitForRender()
+  const failedChange = session.append!('working-directory/change', { cwd: join(home, 'elsewhere') }) as SessionEvent
+  context.emit('session/event', session as never, failedChange)
+  await waitFor('the failed projection reaches the footer', () => footerRow().includes('Unavailable'))
   const after = view()
   assert.ok(!after.includes('roster-project/origin'),
     `the failed read must not present the header project as the workspace:\n${after}`)
@@ -281,8 +215,8 @@ test('an UNAVAILABLE working-directory read never falls back to the header proje
     `the footer cwd row states the unknown directory:\n${after}`)
 })
 
-test('the child viewer states Unavailable for an unreadable child cwd and never the parent project', async t => {
-  const life = testLifecycle(t)
+test('the child viewer states Unavailable for an unreadable child cwd and never the parent project', { timeout: 120_000 }, async t => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-wd-child-failure-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -362,15 +296,12 @@ test('the child viewer states Unavailable for an unreadable child cwd and never 
 
   // Open the child viewer through the REAL Task Center path.
   vt.sendInput('/tasks')
-  await settle()
   await vt.waitForRender()
   vt.sendInput('\r')
-  await settle()
-  await vt.waitForRender()
+  await waitFor('Task Center lists the child', () => view().includes('child subject'))
   assert.match(view(), /child subject/u, `the child row is listed:\n${view()}`)
   vt.sendInput('\r')
-  await settle()
-  await vt.waitForRender()
+  await waitFor('child viewer paints its own cwd', () => view().includes('child-project'))
   assert.match(view(), /child-project/u, `the readable child cwd is painted:\n${view()}`)
   const childCwdRow = vt.getViewport().map(line => line.replace(/\u001b\[[0-9;]*m/g, ''))
     .findIndex(line => line.includes('child-project'))
@@ -385,8 +316,7 @@ test('the child viewer states Unavailable for an unreadable child cwd and never 
   // path a real child change takes), which re-reads the now-failing authority.
   const childEvent = child.append!('working-directory/change', { cwd: join(home, 'elsewhere') }) as SessionEvent
   context.emit('session/event', child as never, childEvent)
-  await settle()
-  await vt.waitForRender()
+  await waitFor('child footer states unavailable', () => (vt.getViewport()[childCwdRow] ?? '').includes('Unavailable'))
   const childFooterLine = vt.getViewport().map(line => line.replace(/\u001b\[[0-9;]*m/g, ''))[childCwdRow] ?? ''
   assert.match(childFooterLine, /Unavailable/u,
     `the child's unknown directory is stated on the child footer row:\n${view()}`)

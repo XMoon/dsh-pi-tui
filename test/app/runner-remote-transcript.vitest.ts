@@ -44,7 +44,31 @@ test('live assistant transient output streams through the official eventSource i
   assert.equal(snapshot.durableEvents.some(event => event.type === 'assistant/message'), false)
 })
 
-test('paging reveals older official history without recovery measurement, while reconnect requests recovery measurement', { timeout: 120_000 }, async (t) => {
+test('a cold Remote resume with no older page paints loaded history, not entire-session coverage', { timeout: 120_000 }, async t => {
+  const life = testLifecycle({ after: t.onTestFinished })
+  const mainId = 'remote-search-complete-window'
+  const hostPreset = 'm3-4-pr2-preset'
+  const host = await mountRemotePresentationHost(life, hostPreset)
+  await host.harness.create(SessionId(mainId), undefined, { cwd: host.anchorDir })
+  const session = host.ctx.sessions.get(SessionId(mainId))
+  assert.ok(session, 'the created Host Session is available')
+  seedTurns(session as unknown as Parameters<typeof seedTurns>[0], 1, 1, 'complete remote')
+  const fixture = await mountRemoteRunner(life, { presetId: hostPreset, resumeSessionId: mainId, host })
+  const frame = (): string => fixture.vt.getViewport().join('\n')
+  await waitFor('both official resumed rows paint', () =>
+    frame().includes('complete remote prompt 1') && frame().includes('complete remote answer 1'), 20_000)
+  const snapshot = await fixture.override.presentation.presentationReader.read(mainId)
+  assert.ok(snapshot !== undefined)
+  assert.equal(snapshot.hasMore, false)
+  assert.equal(snapshot.coverage, 'bounded')
+  fixture.vt.resize(200, 30)
+  await fixture.vt.waitForRender()
+  fixture.vt.sendInput('\x1b[102;6u')
+  await waitFor('Full Find reports loaded history', () => frame().includes('Loaded history'), 15_000)
+  assert.doesNotMatch(frame(), /Entire session|earlier history not searched|Older not searched/u)
+})
+
+test('paging reveals older official history and updates Full Find coverage without recovery measurement, while reconnect requests recovery measurement', { timeout: 120_000 }, async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
   const mainId = 'm3-4-pr2-gesture'
   const hostPreset = 'm3-4-pr2-preset'
@@ -108,16 +132,28 @@ test('paging reveals older official history without recovery measurement, while 
   assert.ok(before !== undefined)
   assert.equal(before.hasMore, true,
     'the 30-turn history must truncate the official opening window (a non-truncating window means the fixture stopped proving the paging chain)')
+  assert.equal(before.coverage, 'bounded')
   // Baseline: the OLDEST turn is not yet paintable (its rows are not in the
   // loaded window), so the post-extension observation below proves the
   // extension actually changed what the surface can render.
   assert.equal(/gesture prompt 1(?!\d)/u.test(fixture.vt.getViewport().join('')), false,
     'the oldest turn must be absent before the boundary gesture (the window truncates)')
   const beforePaging = committed.length
-  const app = fixture.runnerApp() as unknown as {
-    setFullscreen(on: boolean): void
-    scrollToTop(options?: { disableFollow?: boolean }): void
-  }
+  const app = fixture.runnerApp() as TuiApp
+  const frame = (): string => fixture.vt.getViewport().join('\n')
+  fixture.vt.resize(200, 30)
+  await fixture.vt.waitForRender()
+  // Positive control: the real status/footer has received the lifetime
+  // usage, while the official log contains no first-token sample.
+  // Throughput may still be measured from output tokens and model time.
+  await waitFor('the Session lifetime usage paints', () =>
+    /↑30\s+↓30/u.test(app.footerRenderRowsForTest().join(' ')), 15_000)
+  assert.doesNotMatch(app.footerRenderRowsForTest().join(' '), /TTFB/u)
+  fixture.vt.sendInput('\x1b[102;6u') // Ctrl+Shift+F: Full Find
+  await waitFor('Full Find reports earlier history not searched', () => frame().includes('earlier history not searched'), 15_000)
+  assert.ok(!frame().includes('Entire session'))
+  fixture.vt.sendInput('\x1b')
+  await waitFor('Full Find closes', () => !app.isSearching(), 15_000)
   // The REAL user gesture: fullscreen + scroll toward the loaded floor,
   // PageUp-ing until the floor is reached (the virtual window pages in
   // steps; the fall-through fires at the loaded floor).
@@ -136,6 +172,8 @@ test('paging reveals older official history without recovery measurement, while 
   const after = await reader.read(mainId)
   assert.ok(after !== undefined)
   assert.equal(after.sessionId, mainId, 'the CURRENT subject is unchanged (no replacement)')
+  assert.equal(after.coverage, 'bounded', 'Remote coverage remains a loaded Reader window')
+  assert.equal(after.hasMore, false, 'this short truncated history becomes fully loaded after one prepend')
   assert.equal(after.durableEvents[0]!.seq < before.durableEvents[0]!.seq, true,
     'the loaded window front extended toward older official history')
   // The USER-VISIBLE outcome: a newly loaded OLDER row is actually paintable
@@ -149,6 +187,13 @@ test('paging reveals older official history without recovery measurement, while 
     committed.slice(beforePaging).some(entry => entry.proof.revision === after.revision), 15_000)
   const page = committed.slice(beforePaging).filter(entry => entry.proof.revision === after.revision)
   assert.ok(page.length > 0 && page.every(entry => !entry.measure), 'paging must commit without recovery measurement')
+  await waitFor('the acknowledged prepend publishes complete loaded coverage', () =>
+    app.transcriptSearchCoverageForTest() === 'loaded-history', 15_000)
+  fixture.vt.sendInput('\x1b[102;6u')
+  await waitFor('Full Find reports the widened loaded history', () => frame().includes('Loaded history'), 15_000)
+  assert.doesNotMatch(frame(), /Entire session|earlier history not searched|Older not searched/u)
+  fixture.vt.sendInput('\x1b')
+  await waitFor('Full Find closes after paging', () => !app.isSearching(), 15_000)
 
   // A real Connection replacement, not a direct call to the request sink.
   // Its fresh generation must reach the same consumer with recovery enabled.

@@ -719,10 +719,12 @@ test('R10 A1: a Remote live MAIN Session never shows a Client-local git branch, 
 
 test('R10 A2: a Direct live main Session KEEPS the local git branch (locality is not over-restricted)', (t) => {
   const root = decoy(testLifecycle({ after: t.onTestFinished }).tempDir('dsh-pi-tui-r10-direct-'))
+  const nested = join(root, 'nested', 'deeper')
+  mkdirSync(nested, { recursive: true })
   const h = makeHarness({
-    liveAgent: () => ({ session: { id: 'main', header: { cwd: root } }, options: {} }),
+    liveAgent: () => ({ session: { id: 'main', header: { cwd: nested } }, options: {} }),
   })
-  h.setStatus('main', { sessionId: 'main', cwd: root })
+  h.setStatus('main', { sessionId: 'main', cwd: nested })
   h.runtime.refresh()
   const commit = h.commits.at(-1)!
   assert.equal(commit.patch.workspace?.branch, 'R10_CLIENT_DECOY',
@@ -730,6 +732,11 @@ test('R10 A2: a Direct live main Session KEEPS the local git branch (locality is
   assert.equal(commit.legacy.branch, 'R10_CLIENT_DECOY', 'the legacy branch matches')
   assert.ok(renderGitBranchFooter(h.store.snapshot()).includes('R10_CLIENT_DECOY'),
     'the footer shows the Direct local branch')
+  writeFileSync(join(root, '.git', 'HEAD'), `${'0'.repeat(40)}\n`)
+  h.runtime.refresh()
+  assert.equal(h.store.snapshot().workspace.branch, undefined, 'detached HEAD carries no branch name')
+  assert.ok(!renderGitBranchFooter(h.store.snapshot()).includes('R10_CLIENT_DECOY'))
+  assert.equal(gitBranch(''), '', 'unknown cwd never reads the process checkout')
 })
 
 test('R10 A4: a Remote SESSIONLESS surface KEEPS its own Client launch-cwd branch (the distinguishing control)', (t) => {
