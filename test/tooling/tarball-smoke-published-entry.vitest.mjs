@@ -1,8 +1,6 @@
 /**
- * The packed-artifact gate must not treat a MISSING internal Client entry as
- * "a synthetic fixture". Only explicit TARBALL_SMOKE_FIXTURE=1 permits
- * skipping the published-entry checks. The real Host entry is present in
- * this negative fixture so the missing Client is independently observed.
+ * The published-entry check must reject a missing Client even when the
+ * Host entry is present.
  */
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
@@ -36,9 +34,11 @@ test('a published bundle missing dist/local-client.mjs is rejected, not skipped'
   const tarball = join(root, 'xmoon76-dsh-pi-tui-0.5.8.tgz')
   const tar = spawnSync('tar', ['-czf', tarball, '-C', staging, 'package'], { encoding: 'utf8', timeout: 10_000, env: { ...process.env, COPYFILE_DISABLE: '1' } })
   assert.equal(tar.status, 0, tar.stderr)
+  const env = { ...process.env, TARBALL_SMOKE_SKIP_INSTALL: '1', TARBALL_SMOKE_KEEP: '0' }
+  delete env.DSH_SOURCE_DISTRIBUTION
   const result = spawnSync(process.execPath, [SMOKE, tarball], {
     cwd: ROOT,
-    env: { ...process.env, TARBALL_SMOKE_SKIP_INSTALL: '1', TARBALL_SMOKE_FIXTURE: '0' },
+    env,
     encoding: 'utf8', timeout: 30_000,
   })
   assert.notEqual(result.status, 0, 'a published bundle missing its Client entry must fail the smoke')

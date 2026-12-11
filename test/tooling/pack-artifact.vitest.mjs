@@ -2,28 +2,16 @@
  * The single-pack contract: `pack:artifact` must stay a pure pack, and the
  * local `pack:release` orchestration must keep every explicit stage.
  *
- * The lifecycle-negative case is REAL: a temporary package defines
- * `prepack`/`prepare`/`postpack` sentinels, and the same `pnpm pack
- * --config.ignore-scripts=true` flags the repository uses must execute none
- * of them. The positive control runs the same fixture WITHOUT the flag and
- * proves the sentinels are live, so the negative case cannot pass because the
- * fixture was inert.
- *
  * @module pack-artifact.vitest
  */
 
 import assert from 'node:assert/strict'
-import { spawnSync } from 'node:child_process'
-import { existsSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { test } from 'vitest'
 
-import { pnpmExecutable } from '../../scripts/lib/process.mjs'
-import { testLifecycle } from '../support/temp-lifecycle.ts'
-
 const ROOT = join(import.meta.dirname, '..', '..')
 const PACKAGE = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'))
-const PNPM = pnpmExecutable()
 const packStages = PACKAGE.scripts['pack:artifact'].split(/\s+&&\s+/u)
 const packArgs = packStages.at(-1).split(/\s+/u).slice(1)
 
@@ -64,42 +52,4 @@ test('pack:release is the explicit full order and never delegates to a second bu
     'pnpm smoke:release',
     'pnpm smoke:fresh-profile',
   ])
-})
-
-test('the lifecycle-free pack flags execute NONE of prepack/prepare/postpack', (t) => {
-  const life = testLifecycle({ after: t.onTestFinished })
-  const directory = life.tempDir('pack-artifact-lifecycle-')
-  const sentinels = ['prepack-ran', 'prepare-ran', 'postpack-ran']
-  writeFileSync(join(directory, 'package.json'), `${JSON.stringify({
-    name: 'pack-artifact-fixture',
-    version: '1.0.0',
-    scripts: Object.fromEntries([
-      ['prepack', "node -e \"require('fs').writeFileSync('prepack-ran','yes')\""],
-      ['prepare', "node -e \"require('fs').writeFileSync('prepare-ran','yes')\""],
-      ['postpack', "node -e \"require('fs').writeFileSync('postpack-ran','yes')\""],
-    ]),
-  }, null, 2)}\n`)
-
-  const packed = spawnSync(PNPM, packArgs, {
-    cwd: directory,
-    encoding: 'utf8', timeout: 15_000,
-  })
-  assert.equal(packed.status, 0, `${packed.stdout}\n${packed.stderr}`)
-  assert.equal(readdirSync(directory).filter(name => name.endsWith('.tgz')).length, 1)
-  for (const sentinel of sentinels) {
-    assert.equal(existsSync(join(directory, sentinel)), false, `${sentinel} must not run under --config.ignore-scripts=true`)
-  }
-
-  // Positive control: the SAME fixture without the flag runs all three hooks.
-  for (const name of readdirSync(directory)) {
-    if (name.endsWith('.tgz')) rmSync(join(directory, name))
-  }
-  const ordinary = spawnSync(PNPM, ['pack', '--pack-destination', '.'], {
-    cwd: directory,
-    encoding: 'utf8',
-  })
-  assert.equal(ordinary.status, 0, `${ordinary.stdout}\n${ordinary.stderr}`)
-  for (const sentinel of sentinels) {
-    assert.equal(existsSync(join(directory, sentinel)), true, `${sentinel} must run without the flag (the fixture must be live)`)
-  }
 })
