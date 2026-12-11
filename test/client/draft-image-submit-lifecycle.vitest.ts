@@ -1,27 +1,16 @@
 /**
- * PR1 lifecycle L01/L04 at the REAL consumer level: terminal Editor input →
- * TuiApp events → the REAL `createSubmissionController` → the REAL
- * `bindSubmissionRuntime` → the REAL draft-attachment pin/consume path →
- * `preparePrompt` → the outgoing writer sink.
- *
- * Why this file exists (PR #394 closure plan §9 anti-cheat): the preview
- * integration suite drives TuiApp with a fixture `onSubmit`; that proves the
- * surface but not the submit handoff. Here the business owner is production
- * code, and the assertions are taken at the takeover boundaries:
- * - L01: every submitted image is pinned BEFORE the editor clear; the bridge is
- *   gone once the synchronous dispatch returns; the writer receives all nine
- *   real image segments; the business pin survives until the write settles.
- * - L04: an async writer rejection restores the draft BEFORE the business pin
- *   releases, so the restored placeholders still resolve to real bytes.
- * @module @xmoon76/dsh-pi-tui/draft-image-submit-lifecycle.test
+ * Headless Editor → TuiApp → submission controller/runtime → writer.
+ * The writer and external session creation are controlled; the reservation
+ * handoff, undo retirement, message preparation and draft restore are real.
+ * Nine images exceed the eight-entry undo retention budget.
  */
 
 import assert from 'node:assert/strict'
-import { afterEach, test } from 'node:test'
+import { afterEach, test } from 'vitest'
 import { resetCapabilitiesCache, setCapabilities } from '@xmoon76/pi-tui'
 import { TuiApp } from '../../src/tui-app.ts'
 import { DraftFileStore } from '../../src/client/media/attachment/file-draft.ts'
-import { consumeDraftAttachments, pinDraftAttachments } from '../../src/client/media/draft-attachments.ts'
+import { consumeDraftAttachments } from '../../src/client/media/draft-attachments.ts'
 import { DraftImageStore } from '../../src/client/media/image/draft-store.ts'
 import { createSubmissionController, type SubmissionControllerDeps } from '../../src/app/submission/controller.ts'
 import { bindSubmissionRuntime } from '../../src/app/submission/runtime.ts'
@@ -307,7 +296,7 @@ async function waitFor(check: () => boolean, label: string): Promise<void> {
   assert.fail(`timed out waiting for ${label}`)
 }
 
-test('Enter hands all nine pinned images to the REAL controller/sink', async () => {
+test('Enter transfers reserved images to the writer and consumes them on settlement', async () => {
   const harness = startHarness()
   const { vt, app, store, bridge } = harness
   const images = Array.from({ length: 9 }, () => addImage(store))
@@ -346,7 +335,7 @@ test('Enter hands all nine pinned images to the REAL controller/sink', async () 
   app.stop()
 })
 
-test('the accelerated submitDraft path hands the same nine pinned images to the sink', async () => {
+test('accelerated submission transfers reserved images to the writer and consumes them on settlement', async () => {
   const harness = startHarness()
   const { vt, app, store, bridge } = harness
   const images = Array.from({ length: 9 }, () => addImage(store))

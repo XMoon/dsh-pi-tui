@@ -938,65 +938,6 @@ test('two overlapping submissions each release their own business pin', async ()
 })
 
 
-test('Enter pins all nine Undo-referenced images before the clear; the sink receives nine segments', async () => {
-  resetCapabilitiesCache()
-  setCapabilities({ images: 'kitty', trueColor: true, hyperlinks: false })
-  const store = new DraftImageStore()
-  const images = Array.from({ length: 9 }, () => addImage(store))
-  let sink: ReturnType<typeof preparePrompt> | undefined
-  const { vt, app, bridge, businessPins } = startApp(100, 32, store, (text, probe) => {
-    probe.businessPins.push(store.pinReferenced(text))
-    sink = preparePrompt('session-nine', text, { images: store })
-  })
-  const draft = images.map(image => image.placeholder).join(' ')
-  app.setDraft(draft)
-  await vt.waitForRender()
-  // A real edit pushes the snapshot that makes all nine genuinely undoable.
-  vt.sendInput('!')
-  await vt.waitForRender()
-  assert.equal(store.undoRetainedCount(), 0, 'live images are active, not retention')
-  assert.equal((store as unknown as { undoOwners: Map<object, { ids: Set<number> }> }).undoOwners.size, 1)
-
-  vt.sendInput('\r')
-  await vt.waitForRender()
-  assert.equal(bridge.active, 0, 'the bridge ended with the synchronous dispatch')
-  assert.equal(bridge.acquired, 1)
-  assert.equal(businessPins.length, 1, 'the business owner took over inside the dispatch')
-  assert.equal(store.size(), 9, 'no submitted image was evicted by the clear-triggered reconcile')
-  assert.equal(sink!.segments.filter(segment => segment.type === 'image').length, 9, 'the sink received nine real image segments')
-  businessPins.pop()?.()
-  pruneUnreferencedDraftAttachments('', store)
-  assert.equal(store.size(), 0)
-  app.stop()
-})
-
-
-test('accelerated submit reserves all nine images before the clear too', async () => {
-  resetCapabilitiesCache()
-  setCapabilities({ images: 'kitty', trueColor: true, hyperlinks: false })
-  const store = new DraftImageStore()
-  const images = Array.from({ length: 9 }, () => addImage(store))
-  let sink: ReturnType<typeof preparePrompt> | undefined
-  const { vt, app, bridge, businessPins } = startApp(100, 32, store, (text, probe) => {
-    probe.businessPins.push(store.pinReferenced(text))
-    sink = preparePrompt('session-nine-accelerated', text, { images: store })
-  })
-  const draft = images.map(image => image.placeholder).join(' ')
-  app.setDraft(draft)
-  vt.sendInput('!')
-  await vt.waitForRender()
-  app.submitDraft('accelerated')
-  await vt.waitForRender()
-  assert.equal(bridge.active, 0)
-  assert.equal(bridge.acquired, 1)
-  assert.equal(businessPins.length, 1)
-  assert.equal(store.size(), 9, 'accelerated submit reserved every image before clearing')
-  assert.equal(sink!.segments.filter(segment => segment.type === 'image').length, 9)
-  businessPins.pop()?.()
-  app.stop()
-})
-
-
 test('a throwing synchronous submit releases the scoped bridge exactly once (L12)', async () => {
   resetCapabilitiesCache()
   setCapabilities({ images: 'kitty', trueColor: true, hyperlinks: false })
