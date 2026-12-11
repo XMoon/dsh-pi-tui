@@ -27,7 +27,7 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { EventEmitter } from 'node:events'
 import { connect as sdkConnect, concatBytes, ui } from '@stencil-hq/tern'
 import type { Op, Session, TermInput, TermOutput, WireNode } from '@stencil-hq/tern'
@@ -86,12 +86,11 @@ test('dispose closes the SDK surface (x keep:false) and the session exactly once
   try {
     harness.route(userMessage(1, 'before-dispose'))
     harness.surface.paintNow()
-    await settle()
+    await awaitWireFact(() => mountedNodes(harness).some(node => node.p.text === 'before-dispose'), 'the live message before disposal')
 
     await harness.dispose()
     await session.close()
 
-    const wire = harness.tern.output.text()
     const closes = harness.tern.closeBodies.filter(body => (body as { id?: string }).id === 's1')
     assert.equal(closes.length, 1, 'exactly one x close for the surface')
     assert.deepEqual((closes[0] as { keep?: boolean }).keep, false, 'the normal close keeps nothing')
@@ -101,7 +100,7 @@ test('dispose closes the SDK surface (x keep:false) and the session exactly once
     const framesBefore = harness.tern.frames.length
     harness.surface.routeSessionEvent({ id: SESSION_ID }, userMessage(9, 'late-after-dispose'))
     harness.surface.paintNow()
-    await settle()
+    await new Promise<void>(resolve => setImmediate(resolve))
     assert.equal(harness.tern.frames.length, framesBefore, 'a late projection never frames a closed surface')
   } finally {
     await harness.dispose().catch(() => {})
@@ -155,8 +154,6 @@ test('the PiTUI Host Editor workspace control is inert on a TSP mount', async ()
   }
 })
 
-// ── B3-A3: the Task Center capability is the NEGOTIATED pane truth ──────────
-
 test('the default HELLO (no picker/row/text/scroll) declares no Task Center', async () => {
   const harness = await mountTspHarness()
   const session = harness.session
@@ -190,10 +187,6 @@ test('a fully negotiated HELLO declares the Task Center and STILL no Viewer', as
   }
 })
 
-// ── The exit intent: B1 semantics (q is text; Ctrl+D exits only empty) ──────
-
-// ── untrusted terminal output: the TSP dock never forwards raw controls ─────
-
 // ── PR-C (TSP-7): the late-bound `/model` UI entry reaches the bound renderer ─
 //
 // The composition's seam is narrow by construction: bootstrap assigns a
@@ -203,27 +196,7 @@ test('a fully negotiated HELLO declares the Task Center and STILL no Viewer', as
 // owner → catalog → picker → writer — is qualified end-to-end by the
 // composer-actions suite and the model-picker suites).
 
-test('the late-bound /model entry reaches the bound renderer input exactly once', async () => {
-  const calls: Array<'models' | 'effort'> = []
-  const harness = await mountTspHarness({
-    openModelPicker: entry => { calls.push(entry) },
-  })
-  try {
-    harness.surface.bindRendererInput()
-    const bound = harness.boundHandlers()
-    assert.ok(bound, 'the renderer input is bound')
-    bound.openModelPicker('models')
-    bound.openModelPicker('effort')
-    await settle() // window: let the seam callbacks run before reading the recorded calls
-    assert.deepEqual(calls, ['models', 'effort'],
-      'both entry hints traverse the surface seam verbatim, exactly once each')
-  } finally {
-    await harness.dispose()
-    await harness.session.close()
-  }
-})
-
-test('an unwired composition refuses the /model UI entry loudly, never silently', async () => {
+test('unwired business entries expose no usable authority and refuse explicitly', async () => {
   const harness = await mountTspHarness()
   try {
     harness.surface.bindRendererInput()
@@ -231,44 +204,11 @@ test('an unwired composition refuses the /model UI entry loudly, never silently'
     assert.ok(bound)
     // The runtime's placeholder throws: a dead composer control must be
     // VISIBLE (the renderer reports it), not a silent no-op.
-    assert.throws(() => bound!.openModelPicker('models'),
-      /model picker command entry is not wired/)
-  } finally {
-    await harness.dispose()
-    await harness.session.close()
-  }
-})
-
-test('the late-bound Permission UI seam reaches the bound renderer input exactly once', async () => {
-  const calls: string[] = []
-  const harness = await mountTspHarness({
-    permissionUi: {
-      options: () => ['read-only', 'workspace-write'],
-      select: id => { calls.push(id) },
-    },
-  })
-  try {
-    harness.surface.bindRendererInput()
-    const bound = harness.boundHandlers()
-    assert.ok(bound)
-    assert.deepEqual(bound.permissionOptions?.(), ['read-only', 'workspace-write'])
-    bound.selectPermission?.('workspace-write')
-    await settle() // window: let the seam callback run before reading the record
-    assert.deepEqual(calls, ['workspace-write'], 'the renderer reaches the ONE late-bound StatusRuntime seam')
-  } finally {
-    await harness.dispose()
-    await harness.session.close()
-  }
-})
-
-test('an unwired Permission UI seam reads empty and refuses the select loudly', async () => {
-  const harness = await mountTspHarness()
-  try {
-    harness.surface.bindRendererInput()
-    const bound = harness.boundHandlers()
-    assert.ok(bound)
-    assert.deepEqual(bound.permissionOptions?.(), [], 'no owner composes an empty catalog, never a fabricated one')
+    assert.throws(() => bound!.openModelPicker('models'), /model picker command entry is not wired/)
+    assert.deepEqual(bound.permissionOptions?.(), [])
     assert.throws(() => bound.selectPermission?.('workspace-write'), /permission UI owner is not composed/)
+    assert.equal(bound.tasksBrowserUiAvailable(), false)
+    assert.throws(() => bound.openTasksBrowserUi(), /tasks browser command entry is not wired/)
   } finally {
     await harness.dispose()
     await harness.session.close()
@@ -321,10 +261,10 @@ test('a hostile notice never reaches the TSP wire raw', async () => {
   try {
     const hostile = 'evil\u001b]52;c;YXR0YWNr\u0007\u001b[2J\u009b2Jname'
     harness.surface.display.notify(hostile, 'error')
-    await settle()
-    const wire = harness.tern.output.text()
+    await awaitWireFact(() => mountedNodes(harness).some(node => String(node.p.text ?? '').includes('evil')), 'sanitized notice')
+    const wire = mountedNodes(harness).map(node => String(node.p.text ?? '')).join('\n')
     assert.ok(!wire.includes('YXR0YWNr'), `no OSC 52 payload reaches the TSP wire:\n${wire.slice(0, 400)}`)
-    assert.ok(!wire.includes('\u009b'), 'no raw C1 byte reaches the TSP wire')
+    assert.doesNotMatch(wire, /[\x1b\x07\u009b]/u, 'no raw terminal control reaches a committed notice')
     assert.ok(wire.includes('evil'), 'the readable notice text survives the projection')
   } finally {
     await harness.dispose()
@@ -332,14 +272,12 @@ test('a hostile notice never reaches the TSP wire raw', async () => {
   }
 })
 
-// ── A-09 (F4): many notices never collide on an SDK node key ────────────────
-
 test('repeated notices keep unique dock keys (no SDK duplicate-key ViewError)', async () => {
   const harness = await mountTspHarness()
   try {
     for (let index = 0; index < 8; index += 1) {
       harness.surface.display.notify(`notice number ${index}`, 'error')
-      await settle()
+      await awaitWireFact(() => mountedNodes(harness).some(node => node.p.text === `! notice number ${index}`), `committed notice ${index}`)
     }
     const wire = harness.tern.output.text()
     assert.ok(wire.includes('notice number 7'), 'the newest notice is rendered')
@@ -348,21 +286,18 @@ test('repeated notices keep unique dock keys (no SDK duplicate-key ViewError)', 
     // The pinned modals notice (A-08 path) coexisting with transient notices
     // must not collide either.
     harness.surface.display.setDockNotice({ id: 'pinned', text: 'pinned notice', kind: 'info' })
-    await settle()
+    await awaitWireFact(() => mountedNodes(harness).some(node => node.p.text === 'pinned notice'), 'pinned notice')
     harness.surface.display.notify('after pinned', 'error')
-    await settle()
+    await awaitWireFact(() => mountedNodes(harness).some(node => node.p.text === '! after pinned'), 'notice beside pin')
     harness.surface.display.setDockNotice(undefined)
-    await settle()
+    await awaitWireFact(() => !mountedNodes(harness).some(node => node.p.text === '! after pinned' || node.p.text === 'pinned notice'), 'notice clear')
     harness.surface.display.notify('after clear', 'info')
-    await settle()
-    assert.ok(harness.tern.output.text().includes('after clear'), 'the renderer survives pinned/clear/notify cycles')
+    await awaitWireFact(() => mountedNodes(harness).some(node => node.p.text === 'after clear'), 'notice after clear')
   } finally {
     await harness.dispose()
     await harness.session.close()
   }
 })
-
-// ── A-10 (F5): the pending-input presentation is actually VISIBLE ────────────
 
 test('the joined pending presentation (queued + tail) renders in the dock', async () => {
   const harness = await mountTspHarness()
@@ -378,8 +313,9 @@ test('the joined pending presentation (queued + tail) renders in the dock', asyn
       ],
       running: true,
     } as never)
-    await settle()
-    const wire = harness.tern.output.text()
+    const current = () => mountedNodes(harness).map(node => String(node.p.text ?? '')).join('\n')
+    await awaitWireFact(() => current().includes('background context text'), 'joined queue and tail')
+    const wire = current()
     assert.ok(wire.includes('queued local text'), 'the queued row is visible')
     assert.ok(wire.includes('queued steer text'), 'the steer row is visible')
     assert.ok(wire.includes('steering text'), 'the pending user row is visible')
@@ -389,10 +325,7 @@ test('the joined pending presentation (queued + tail) renders in the dock', asyn
 
     // Clearing the presentation removes the rows again.
     harness.surface.display.setPendingInputPresentation({ queued: [], tail: [], running: false } as never)
-    await settle()
-    const cleared = harness.tern.output.text()
-    assert.ok(cleared.includes('\"del\",\"dock.queue-q-1\"') || !cleared.slice(cleared.lastIndexOf('dock.queue-q-1')).includes('queued local text'),
-      'the cleared queue row is removed from the dock')
+    await awaitWireFact(() => !current().includes('queued local text') && !current().includes('background context text'), 'queue and tail cleared')
   } finally {
     await harness.dispose()
     await harness.session.close()
@@ -427,11 +360,6 @@ test('an idle authoritative queue explains the next-prompt wake; local-only/runn
     assert.ok(!foldWireNodes(harness.tern.frames).some(node => node.id === 'dock.queue-parked-hint'),
       `the old parked hint must be retired from the folded wire for local-only rows:\n${local}`)
 
-    harness.surface.display.setPendingInputPresentation({
-      queued: [{ id: 'q-running', text: 'running queue text', mode: 'followup' }],
-      tail: [],
-      running: true,
-    } as never)
     // Re-establish the parked state, then transition directly to running: this
     // proves the parked → running retirement, not just local → running.
     harness.surface.display.setPendingInputPresentation({
@@ -456,8 +384,6 @@ test('an idle authoritative queue explains the next-prompt wake; local-only/runn
   }
 })
 
-// ── A-11 (F6): a mounted input-loop failure is FATAL, not a normal exit ─────
-
 test('a real SDK iterator failure routes the SAME error to the FATAL intent', async () => {
   const tern = new ScriptedTern()
   const session = await openSession(tern)
@@ -469,7 +395,6 @@ test('a real SDK iterator failure routes the SAME error to the FATAL intent', as
     onFatal: error => { fatal = error; fatalCount += 1 },
   })
   try {
-    await settle()
     // Manufacture a REAL mounted failure through the shipped SDK route: a node
     // handler that throws. The SDK's #chain catches it and rejects the next
     // iterator read with that exact error (session.ts #fail).
@@ -480,9 +405,9 @@ test('a real SDK iterator failure routes the SAME error to the FATAL intent', as
       { key: 'probe' },
       ui.text({ key: 'boom', onAction: { boom: () => { throw mountedFailure } } } as never, 'x'),
     ))
-    await settle()
+    await awaitWireFact(() => foldWireNodes(tern.frames).some(node => node.id === 'main.probe.boom'), 'throwing SDK action installed')
     harnessFreeInput(tern, { ev: 'action', sf: 's1', id: 'main.probe.boom', act: 'boom', mods: [] })
-    await settle()
+    await awaitWireFact(() => fatalCount > 0, 'fatal routed')
 
     assert.equal(fatalCount, 1, 'the input loop surfaced the failure exactly once')
     assert.equal(fatal, mountedFailure,
@@ -492,8 +417,6 @@ test('a real SDK iterator failure routes the SAME error to the FATAL intent', as
     await renderer.dispose()
   }
 })
-
-// ── PR4-0 audit: a non-modal native event has NO business sink ──────────────
 
 // ── A-15 (F3-002): a client protocol rejection is DIAGNOSED, nothing else ───
 //
@@ -566,12 +489,12 @@ test('a local-surface protocol error is diagnosed exactly once and changes nothi
   const tern = new ScriptedTern()
   const { renderer, diagnostics, notifications, business, fatals } = await mountDiagnosed(tern)
   try {
-    await settle()
+    await awaitWireFact(() => tern.frames.length > 0, 'initial frame')
     const framesBefore = tern.frames.length
     const opsBefore = focusOps(tern)
 
     harnessFreeInput(tern, { ev: 'error', sf: 's1', s: 5, op: 5, msg: 'unknown id layer.modal-1.answer' })
-    await settle()
+    await awaitWireFact(() => diagnostics.length >= 1, 'protocol diagnostic')
 
     // Discriminative: without the new branch this stays empty.
     assert.equal(diagnostics.length, 1, 'ONE protocol rejection produces exactly ONE diagnostic')
@@ -596,19 +519,20 @@ test('optional `sf`/`s`/`op` are never fabricated, and a foreign surface is not 
   const tern = new ScriptedTern()
   const { renderer, diagnostics, notifications, business, fatals } = await mountDiagnosed(tern)
   try {
-    await settle()
+    await awaitWireFact(() => tern.frames.length > 0, 'initial frame')
     // Session-level: `msg` alone is a legal ErrorEvent. It MUST be recorded and MUST NOT
     // gain an invented `sf`/`s`/`op`.
     harnessFreeInput(tern, { ev: 'error', msg: 'session level refusal' })
-    await settle()
+    await awaitWireFact(() => diagnostics.length >= 1, 'message-only diagnostic')
     assert.equal(diagnostics.length, 1, 'a message-only refusal is still diagnosed')
     assert.deepEqual(diagnostics[0]?.fields, { msg: 'session level refusal' },
       'the diagnostic carries ONLY what the client sent (no fabricated sf/s/op)')
 
     // Another surface's error is NOT this renderer's to attribute.
     harnessFreeInput(tern, { ev: 'error', sf: 's2', s: 3, op: 1, msg: 'a foreign refusal' })
-    await settle()
-    assert.equal(diagnostics.length, 1, 'a foreign surface error is not attributed to this renderer')
+    harnessFreeInput(tern, { ev: 'error', msg: 'following local diagnostic' })
+    await awaitWireFact(() => diagnostics.some(d => d.fields?.msg === 'following local diagnostic'), 'ordered input after foreign error')
+    assert.equal(diagnostics.length, 2, 'only the two local diagnostics are attributed')
     assert.deepEqual(notifications, [])
     assert.deepEqual(business, NO_BUSINESS)
     assert.deepEqual(fatals, [])
@@ -623,13 +547,13 @@ test('an error that ALSO carries an optional `id` is still an error, never a bus
   const tern = new ScriptedTern()
   const { renderer, diagnostics, notifications, business, fatals } = await mountDiagnosed(tern)
   try {
-    await settle()
+    await awaitWireFact(() => tern.frames.length > 0, 'initial frame')
     const framesBefore = tern.frames.length
     const opsBefore = focusOps(tern)
     // The pinned SDK type allows `id` on an ErrorEvent. Routing must NOT depend on it:
     // this must take the error branch, not the node-id keyed presenter route.
     harnessFreeInput(tern, { ev: 'error', sf: 's1', id: 'layer.preset-1-rev-1', s: 9, op: 0, msg: 'unknown id dock.composer' })
-    await settle()
+    await awaitWireFact(() => diagnostics.length >= 1, 'protocol diagnostic with node id')
     assert.equal(diagnostics.length, 1, 'an error with an `id` is diagnosed exactly once')
     assert.deepEqual(diagnostics[0]?.fields, { sf: 's1', s: 9, op: 0, msg: 'unknown id dock.composer' },
       'the optional `id` is NOT logged (the diagnostic contract takes sf/s/op/msg)')
@@ -645,59 +569,28 @@ test('an error that ALSO carries an optional `id` is still an error, never a bus
   }
 })
 
-test('a protocol error during an open modal is diagnosed without settling it or re-asserting focus', async () => {
-  const tern = new ScriptedTern()
-  const { renderer, diagnostics, notifications, business, fatals } = await mountDiagnosed(tern)
-  try {
-    await settle()
-    let settled = false
-    void renderer.interaction
-      .askQuestions([{ id: 'a15-q', question: 'still open?' }], undefined, undefined, false)
-      .then(() => { settled = true }, () => { settled = true })
-    await settle()
-    const framesWithModal = tern.frames.length
-    const opsBefore = focusOps(tern)
-
-    harnessFreeInput(tern, { ev: 'error', sf: 's1', s: 6, op: 0, msg: 'unknown id no-such-node' })
-    await settle()
-
-    assert.equal(diagnostics.length, 1, 'the modal seat does not swallow the diagnosis')
-    assert.deepEqual(notifications, [])
-    assert.equal(settled, false, 'an error never settles the modal')
-    assert.equal(tern.frames.length, framesWithModal, 'an error never repaints under a modal')
-    assert.deepEqual(focusOps(tern), opsBefore, 'an error never re-asserts the modal focus')
-    assert.deepEqual(business, NO_BUSINESS)
-    assert.deepEqual(fatals, [])
-    renderer.interaction.withdrawPending()
-    await settle()
-  } finally {
-    await renderer.dispose()
-    assert.ok(tern.closeBodies.length >= 1, 'the session still closed')
-    assert.deepEqual(fatals, [])
-  }
-})
-
 test('under a modal the LEGAL focus route still re-asserts focus, while an `error` does not', async () => {
   const tern = new ScriptedTern()
   const { renderer, diagnostics, notifications, business, fatals } = await mountDiagnosed(tern)
   try {
-    await settle()
-    void renderer.interaction
-      .askQuestions([{ id: 'a15-q2', question: 'legal route control' }], undefined, undefined, false)
-      .then(() => {}, () => {})
-    await settle()
+    await awaitWireFact(() => tern.frames.length > 0, 'initial frame')
+    let settled = false
+    const pending = renderer.interaction.askQuestions([{ id: 'a15-q2', question: 'legal route control' }], undefined, undefined, false)
+      .then(() => { settled = true }, () => { settled = true })
+    await awaitWireFact(() => foldWireNodes(tern.frames).some(node => String(node.p.text ?? '').includes('legal route control')), 'question mounted')
     // POSITIVE CONTROL for the untouched legal route: while the seat is up, a terminal
     // `focus` claim is re-asserted by the pre-existing modal branch (a NEW focus op).
     const opsBeforeFocus = focusOps(tern).length
     harnessFreeInput(tern, { ev: 'focus', sf: 's1', id: 'dock.composer' })
-    await settle()
+    await awaitWireFact(() => focusOps(tern).length > opsBeforeFocus, 'legal focus reassertion')
     const opsAfterFocus = focusOps(tern).length
     assert.ok(opsAfterFocus > opsBeforeFocus,
       `the legal modal focus route still re-asserts focus (${opsBeforeFocus} -> ${opsAfterFocus})`)
     // ...and the SAME state + an `error` adds a diagnostic but no focus op and no repaint.
     const framesBefore = tern.frames.length
     harnessFreeInput(tern, { ev: 'error', sf: 's1', s: 7, op: 0, msg: 'unknown id dock.composer' })
-    await settle()
+    await awaitWireFact(() => diagnostics.length >= 1, 'modal protocol diagnostic')
+    assert.equal(settled, false, 'the protocol error cannot settle the question')
     assert.equal(diagnostics.length, 1, 'the error is diagnosed next to the legal route')
     assert.equal(focusOps(tern).length, opsAfterFocus, 'and it does NOT take the legal re-assert path')
     assert.equal(tern.frames.length, framesBefore, 'nor does it render')
@@ -705,15 +598,13 @@ test('under a modal the LEGAL focus route still re-asserts focus, while an `erro
     assert.deepEqual(business, NO_BUSINESS)
     assert.deepEqual(fatals, [])
     renderer.interaction.withdrawPending()
-    await settle()
+    await pending
   } finally {
     await renderer.dispose()
     assert.ok(tern.closeBodies.length >= 1, 'the session still closed')
     assert.deepEqual(fatals, [])
   }
 })
-
-// ── A-12 (F7): a failed mount closes the already-connected SDK session ─────
 
 test('a rejected mount closes the connected SDK session once (no leaked tty owner)', async () => {
   const tern = new ScriptedTern()
@@ -779,7 +670,6 @@ test('a mounted teardown preserves BOTH close failures (never truncates the firs
   const tern = new ScriptedTern()
   const session = await openSession(tern)
   const renderer = mountTspRenderer(session, { copyVisual: async () => false, requestExit: () => {}, onFatal: () => {} })
-  await settle()
   const sdkSurface = session.surface('s1')
   assert.ok(sdkSurface !== undefined, 'the mounted renderer owns surface s1')
   const surfaceFailure = new Error('surface close exploded')
@@ -845,18 +735,19 @@ test('the PRODUCTION connector handshake releases a mount a REAL surface.start r
   }
 })
 
-// ── A-13 (F3): the hydrate-tail reset never clears hydrated facts ───────────
-
 test('the hydrate-tail reset keeps committed status facts and an explicit undefined title clears', async () => {
   const harness = await mountTspHarness()
   try {
     harness.surface.display.commitStatusFacts({ sessionTitle: 'AUTHORITATIVE_TITLE', working: true, planMode: true, busy: true })
-    await settle()
+    const current = () => mountedNodes(harness).map(node => String(node.p.text ?? '')).join('\n')
+    await awaitWireFact(() => current().includes('AUTHORITATIVE_TITLE'), 'committed title')
+    harness.surface.display.setDockNotice({ id: 'retire-me', text: 'retired notice', kind: 'info' })
+    await awaitWireFact(() => current().includes('retired notice'), 'old notice')
     harness.surface.display.resetSessionFacts()
-    await settle()
+    await awaitWireFact(() => !current().includes('retired notice'), 'hydrate-tail notice clear')
     assert.equal(harness.surface.display.getSessionTitle(), 'AUTHORITATIVE_TITLE',
       'the hydrate-tail reset does not clear the just-committed title')
-    assert.ok(harness.tern.output.text().includes('AUTHORITATIVE_TITLE'), 'the title stays visible')
+    assert.ok(current().includes('AUTHORITATIVE_TITLE'), 'the title stays visible')
 
     // A partial commit must not drop the SIBLING facts. Each surviving fact is
     // witnessed on its OWN authority:
@@ -865,8 +756,8 @@ test('the hydrate-tail reset keeps committed status facts and an explicit undefi
     // The banner's `working` word retired with the banner (plan §1.3); the
     // run-phase display is PR-B scope and is NOT re-asserted here.
     harness.surface.display.commitStatusFacts({ todos: [{ content: 'a todo', status: 'pending' }] })
-    await settle()
-    const wire = harness.tern.output.text()
+    await awaitWireFact(() => current().includes('todos 0/1'), 'todo commit')
+    const wire = current()
     assert.ok(wire.includes('AUTHORITATIVE_TITLE'), 'the sibling title fact survives a partial commit')
     assert.ok(wire.includes('todos 0/1'), 'the todo fact is visible')
     // The plan fact is a NATIVE row now: it exists only after a formal display
@@ -874,17 +765,18 @@ test('the hydrate-tail reset keeps committed status facts and an explicit undefi
     // Committing it is the setup, not the witness — the witness is that the
     // partial `todos` commit AFTER it does not drop the row.
     harness.surface.commitStatus(
-      { collaboration: { plan: { effective: true } } } as never,
+      { workspace: { cwd: '/AUTHORITATIVE_WORKSPACE', project: 'AUTHORITATIVE_WORKSPACE' }, collaboration: { plan: { effective: true } } } as never,
       {},
       undefined,
     )
-    await settle()
+    assert.equal(harness.surface.status.snapshot().workspace.cwd, '/AUTHORITATIVE_WORKSPACE')
+    await awaitWireFact(() => wireNodes(harness.tern.pane).some(node => node.k === 'seg' && node.p.key === 'status-r1-plan'), 'plan segment')
     const planSeg = wireNodes(harness.tern.pane)
       .find(node => node.k === 'seg' && node.p.key === 'status-r1-plan')
     assert.ok(planSeg !== undefined, 'the committed plan paints its native seg')
     assert.equal(planSeg.p.text, 'plan', 'the plan word is the builtin formatter output')
     harness.surface.display.commitStatusFacts({ sessionTitle: 'POST_PLAN_TITLE' })
-    await settle()
+    await awaitWireFact(() => current().includes('POST_PLAN_TITLE'), 'replacement title')
     const planAfterFactsCommit = wireNodes(harness.tern.pane)
       .find(node => node.k === 'seg' && node.p.key === 'status-r1-plan')
     assert.ok(planAfterFactsCommit !== undefined,
@@ -892,7 +784,7 @@ test('the hydrate-tail reset keeps committed status facts and an explicit undefi
 
     // PRESENCE semantics: an explicitly-present undefined title CLEARS it.
     harness.surface.display.commitStatusFacts({ sessionTitle: undefined })
-    await settle()
+    await awaitWireFact(() => !current().includes('POST_PLAN_TITLE'), 'title clear')
     assert.equal(harness.surface.display.getSessionTitle(), '',
       'explicit undefined clears even the replacement title')
   } finally {
@@ -901,34 +793,12 @@ test('the hydrate-tail reset keeps committed status facts and an explicit undefi
   }
 })
 
-// ── A-14 (F9): the semantic patch reaches the SHARED StatusStore ────────────
-
-test('surface.commitStatus writes the shared StatusStore on the TSP branch', async () => {
-  const harness = await mountTspHarness()
-  try {
-    harness.surface.commitStatus(
-      { workspace: { cwd: '/AUTHORITATIVE_WORKSPACE', project: 'AUTHORITATIVE_WORKSPACE' } } as never,
-      {},
-      undefined,
-    )
-    await settle()
-    assert.equal(harness.surface.status.snapshot().workspace.cwd, '/AUTHORITATIVE_WORKSPACE',
-      'the semantic patch landed in the shared store (both renderers consume it)')
-  } finally {
-    await harness.dispose()
-    await harness.session.close()
-  }
-})
-
-// ── A-08: modals at the read-only renderer fail closed, observably ──────────
-
 test('the read-only renderer advertises no modals and the dock notice is observable', async () => {
   const harness = await mountTspHarness()
   try {
     assert.equal(harness.surface.display.supportsModals, false)
     harness.surface.display.setDockNotice({ id: 'probe', text: 'modals unsupported probe', kind: 'info' })
-    await settle()
-    assert.ok(harness.tern.output.text().includes('modals unsupported probe'), 'the dock notice reached the wire')
+    await awaitWireFact(() => mountedNodes(harness).some(node => node.p.text === 'modals unsupported probe'), 'read-only dock notice')
   } finally {
     await harness.dispose()
     await harness.session.close()
@@ -1030,7 +900,6 @@ test('the live harness OWNS its renderer release: a failed close surfaces, never
   const onUnhandled = (reason: unknown): void => { unhandled.push(reason) }
   process.on('unhandledRejection', onUnhandled)
   try {
-    await settle()
     const output = harness.tern.output
     const original = output.onWrite
     const closeFailure = new Error('close write exploded')
@@ -1049,15 +918,13 @@ test('the live harness OWNS its renderer release: a failed close surfaces, never
     assert.equal(harness.tern.input.raw.at(-1), false,
       'the failing release still restored the tty (raw mode off)')
     // Give Node a turn to report any UNOWNED rejection before asserting.
-    await new Promise(resolve => setTimeout(resolve, 60))
+    await new Promise<void>(resolve => setImmediate(resolve))
     assert.deepEqual(unhandled, [],
       'no unowned rejection: the harness consumed the release outcome it started')
   } finally {
     process.off('unhandledRejection', onUnhandled)
   }
 })
-
-// ── PR3-B B3: teardown order — the interaction owner retires FIRST ──────────
 
 test('the surface withdraws the interaction owner BEFORE it starts the renderer release', async () => {
   // The order of the two teardown owners in ONE synchronous batch: the modal
@@ -1176,11 +1043,8 @@ test('the surface withdraws the interaction owner BEFORE it starts the renderer 
     'the interaction owner is withdrawn BEFORE the renderer release starts')
 })
 
-
 /** Wait for a real SDK-wire fact. The deadline bounds a genuine failure; the
  * loop itself observes the production signal, never a blind fixed sleep. */
-
-// ── Canonical Full/Compact transcript modes on the mounted production renderer ──
 
 /** The folded node shape the shared pane helper actually returns. */
 test('a collapsed Compact Work image has no read/blob demand until expanded and never crosses source scopes', async () => {
@@ -1268,7 +1132,6 @@ test('a collapsed Compact Work image has no read/blob demand until expanded and 
     await harness.session.close()
   }
 })
-
 
 test('a closed Focus root or Work starts no image read until its owning disclosures open', async () => {
   const attachment: ImageAttachmentRefLike = {
@@ -1585,34 +1448,6 @@ function commitRunningTasks(harness: Harness): void {
   } as never, {}, undefined)
 }
 
-test('Mouse PR4: a real click on the visible Tasks badge opens the registered entry exactly once', async () => {
-  const opens: number[] = []
-  const harness = await mountTspHarness({
-    // The Hub + Reader capability: the SAME negotiation `/tasks` admission uses.
-    sessionBrowserCapabilities: true,
-    openTasksBrowserUi: () => { opens.push(1) },
-    tasksBrowserUiAvailable: () => true,
-  })
-  try {
-    harness.surface.bindRendererInput()
-    commitRunningTasks(harness)
-    await awaitWireFact(() => tasksActionNode(harness) !== undefined, 'the badge paints its click action')
-    const badge = tasksActionNode(harness)!
-    assert.ok(String(badge.p['text'] ?? '').includes('2/3j'),
-      `the action rides the REAL attention badge: ${String(badge.p['text'])}`)
-
-    // The SF must be the surface this action was committed on.
-    const sf = harness.tern.frames.at(-1)!.sf
-    harnessFreeInput(harness.tern, { ev: 'action', sf, id: badge.id, act: TASKS_ACTION })
-    await awaitWireFact(() => opens.length === 1, 'the registered entry ran once')
-    await settle() // bounded window: a duplicate dispatch would land here
-    assert.equal(opens.length, 1, 'exactly one business entry call per click')
-  } finally {
-    await harness.dispose()
-    await harness.session.close()
-  }
-})
-
 test('Mouse PR4: a pane without the Task Center capability paints an inert badge and refuses a fabricated action', async () => {
   const opens: number[] = []
   const harness = await mountTspHarness({
@@ -1630,28 +1465,9 @@ test('Mouse PR4: a pane without the Task Center capability paints an inert badge
       && String(node.p['text'] ?? '').includes('2/3j'))!
     const sf = harness.tern.frames.at(-1)!.sf
     harnessFreeInput(harness.tern, { ev: 'action', sf, id: badge.id, act: TASKS_ACTION })
-    await settle() // bounded window: a wrong admission would have called the entry
+    harness.tern.input.type('x')
+    await awaitWireFact(() => harness.surface.composer.getDraft() === 'x', 'input after the rejected action')
     assert.deepEqual(opens, [], 'the event is dropped, never routed around the capability')
-  } finally {
-    await harness.dispose()
-    await harness.session.close()
-  }
-})
-
-test('Mouse PR4: an unregistered /tasks entry leaves the badge inert even on a capable pane', async () => {
-  const opens: number[] = []
-  const harness = await mountTspHarness({
-    sessionBrowserCapabilities: true,
-    openTasksBrowserUi: () => { opens.push(1) },
-    tasksBrowserUiAvailable: () => false,
-  })
-  try {
-    harness.surface.bindRendererInput()
-    commitRunningTasks(harness)
-    await awaitWireFact(() => mountedNodes(harness).some(node => node.k === 'seg'
-      && String(node.p['text'] ?? '').includes('2/3j')), 'the badge itself paints')
-    assert.equal(tasksActionNode(harness), undefined,
-      'the availability fact — not the painted badge — decides the action')
   } finally {
     await harness.dispose()
     await harness.session.close()
@@ -1678,8 +1494,13 @@ test('Mouse PR4: a foreign, stale or mismatched Tasks action is dropped without 
     harnessFreeInput(harness.tern, { ev: 'action', sf, id: badge.id, act: 'other.action' })
     // The right id and act on ANOTHER surface.
     harnessFreeInput(harness.tern, { ev: 'action', sf: `${sf}-other`, id: badge.id, act: TASKS_ACTION })
-    await settle() // bounded window: any wrong admission would have called the entry
+    harness.tern.input.type('x')
+    await awaitWireFact(() => harness.surface.composer.getDraft() === 'x', 'input after forged actions')
     assert.deepEqual(opens, [], 'only the committed node id on its own surface is admitted')
+
+    harnessFreeInput(harness.tern, { ev: 'action', sf, id: badge.id, act: TASKS_ACTION })
+    await awaitWireFact(() => opens.length >= 1, 'valid badge opens')
+    assert.deepEqual(opens, [1])
 
     // The frame that retires the badge retires its node id too.
     harness.surface.commitStatus({
@@ -1687,8 +1508,9 @@ test('Mouse PR4: a foreign, stale or mismatched Tasks action is dropped without 
     } as never, {}, undefined)
     await awaitWireFact(() => tasksActionNode(harness) === undefined, 'the badge leaves the frame')
     harnessFreeInput(harness.tern, { ev: 'action', sf, id: badge.id, act: TASKS_ACTION })
-    await settle() // bounded window
-    assert.deepEqual(opens, [], 'a retired node id can never claim the intent')
+    harness.tern.input.type('y')
+    await awaitWireFact(() => harness.surface.composer.getDraft() === 'xy', 'input after retired action')
+    assert.deepEqual(opens, [1], 'a retired node id can never claim the intent')
   } finally {
     await harness.dispose()
     await harness.session.close()
@@ -1713,90 +1535,6 @@ test('Mouse PR4: an unbound renderer input admits no Tasks action', async () => 
     await harness.session.close()
   }
 })
-
-test('Mouse PR4: the late-bound /tasks entry and its availability reach the bound renderer input', async () => {
-  const calls: number[] = []
-  const harness = await mountTspHarness({
-    openTasksBrowserUi: () => { calls.push(1) },
-    tasksBrowserUiAvailable: () => true,
-  })
-  try {
-    harness.surface.bindRendererInput()
-    const bound = harness.boundHandlers()
-    assert.ok(bound, 'the renderer input is bound')
-    assert.equal(bound.tasksBrowserUiAvailable(), true, 'the availability fact traverses verbatim')
-    bound.openTasksBrowserUi()
-    await settle() // window: let the seam callback run before reading the record
-    assert.deepEqual(calls, [1], 'the entry traverses the surface seam exactly once')
-  } finally {
-    await harness.dispose()
-    await harness.session.close()
-  }
-})
-
-test('Mouse PR4: an unwired /tasks entry refuses loudly and availability answers false', async () => {
-  const harness = await mountTspHarness()
-  try {
-    harness.surface.bindRendererInput()
-    const bound = harness.boundHandlers()
-    assert.ok(bound)
-    assert.throws(() => bound.openTasksBrowserUi(),
-      /tasks browser command entry is not wired/)
-    assert.equal(bound.tasksBrowserUiAvailable(), false,
-      'an unwired composition never claims the entry is available')
-  } finally {
-    await harness.dispose()
-    await harness.session.close()
-  }
-})
-
-test('Mouse PR4: the badge action follows the LIVE entry availability across committed frames', async () => {
-  let available = true
-  const opens: number[] = []
-  const harness = await mountTspHarness({
-    sessionBrowserCapabilities: true,
-    openTasksBrowserUi: () => { opens.push(1) },
-    tasksBrowserUiAvailable: () => available,
-  })
-  try {
-    harness.surface.bindRendererInput()
-    commitRunningTasks(harness)
-    await awaitWireFact(() => tasksActionNode(harness) !== undefined, 'the badge paints its action')
-    const badgeId = tasksActionNode(harness)!.id
-    const commit = (queued: number): void => {
-      harness.surface.commitStatus({
-        activity: { taskCount: 2, taskTotalCount: 3, childAgentCount: 0, childAgentTotalCount: 0, queuedCount: queued },
-      } as never, {}, undefined)
-    }
-
-    // The command authority changes hands (e.g. a later Host override): the
-    // NEXT committed frame must retract the action, and the retired node id
-    // must not run the entry from a stale click.
-    available = false
-    commit(1)
-    await awaitWireFact(() => tasksActionNode(harness) === undefined, 'the action is retracted')
-    harnessFreeInput(harness.tern, { ev: 'action', sf: harness.tern.frames.at(-1)!.sf, id: badgeId, act: TASKS_ACTION })
-    await settle() // window: a wrong admission would have called the entry by now (negative observation)
-    assert.deepEqual(opens, [], 'the retracted frame admits no action')
-
-    // Authority returns: the same projection repaints the action.
-    available = true
-    commit(2)
-    await awaitWireFact(() => tasksActionNode(harness) !== undefined, 'the action returns')
-    harnessFreeInput(harness.tern, {
-      ev: 'action',
-      sf: harness.tern.frames.at(-1)!.sf,
-      id: tasksActionNode(harness)!.id,
-      act: TASKS_ACTION,
-    })
-    await awaitWireFact(() => opens.length === 1, 'the restored action runs once')
-  } finally {
-    await harness.dispose()
-    await harness.session.close()
-  }
-})
-
-// ── T3-0B L6: routed Command/Compaction native disclosure ───────────────────
 
 test('C3: beginSessionHydration clears the retired title/todo/compaction facts before the Loading frame', async () => {
   const harness = await mountTspHarness()

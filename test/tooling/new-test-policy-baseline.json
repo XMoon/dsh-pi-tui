@@ -16,7 +16,6 @@
     "app/bundle-boundaries.test.ts": 20,
     "app/task-center-external-leaf.vitest.ts": 7,
     "app/tern-tsp-interaction-runner.vitest.ts": 5,
-    "app/tern-tsp-live-mount.test.ts": 39,
     "app/tern-tsp-renderer-selection.test.ts": 4,
     "app/tern-tsp-session-browser-direct.vitest.ts": 4,
     "client/tui-app.test.ts": 2,

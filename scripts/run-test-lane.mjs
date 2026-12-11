@@ -138,7 +138,6 @@ const PRODUCT_FILE_COST_SECONDS = new Map([
   ['integration/tern-tsp-headless-commands.test.ts', 40.3],
   ['client/transcript-image-viewer-tui.test.ts', 35.9],
   ['client/tui-app.test.ts', 30.8],
-  ['app/tern-tsp-live-mount.test.ts', 29.5],
   ['client/visual-presentation-tui.test.ts', 25.1],
   ['app/settings-web-visual.test.ts', 24.7],
   ['integration/sixel-direct-screen.test.ts', 23.4],

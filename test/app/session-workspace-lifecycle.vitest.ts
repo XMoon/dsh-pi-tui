@@ -2344,7 +2344,7 @@ test('an unavailable entry or a Host user remap never gets pre-empted', async ()
 test('a PiTUI mount without the installed control keeps both Lefts native; the argument-free entry stays Current', async () => {
   // The window between `TuiApp.start()` and the post-registration control
   // install (bootstrap). The TSP mount has NO TuiApp at all; its production
-  // proof lives in `test/app/tern-tsp-live-mount.test.ts` (the runtime bridge
+  // proof lives in `test/app/tern-tsp-live-mount.vitest.ts` (the runtime bridge
   // is inert there).
   const h = harness({ currentSessionId: CURRENT, installControl: false })
   h.pressLeft()
