@@ -7,7 +7,7 @@
  * `commands.execute()` settled successfully, error results never open Save
  * Location, and the workflow targets the CAPTURED originating Session even
  * when the live Session changes at delayed settle time.
- * @module @xmoon76/dsh-pi-tui/export-command.test
+ * @module @xmoon76/dsh-pi-tui/export-command.vitest
  */
 
 import assert from 'node:assert/strict'
@@ -16,17 +16,17 @@ import { unavailableAcpAccess, unavailableWebAccess, unavailableMcpServers } fro
 import { createAppLifecycleGuard } from '../support/app-lifecycle-guard.ts'
 import { createClientCommandRegistry } from '../../src/app/command/client-command-registry.ts'
 import { parseCommand } from '@deepseek-ai/dsh-commands'
-import { afterEach, test } from 'node:test'
+import { afterEach, test } from 'vitest'
 import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
-import { ProcessTerminal, stripTerminalSequences } from '@xmoon76/pi-tui'
+import { stripTerminalSequences } from '@xmoon76/pi-tui'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { SESSION_FORMAT_VERSION, SessionId } from '@deepseek-ai/dsh-session'
 import { registerTuiCommands, type TuiCommandRunner } from '../../src/commands.ts'
 import { apply as applyRunner, Config as TuiConfigSchema } from '../../src/index.ts'
 import { createDiag } from '../../src/runtime/process/diagnostics.ts'
-import { createArtifactSaveOwner, sessionArtifactFilename, safeSessionIdSegment } from '../../src/app/command/artifacts.ts'
+import { createArtifactSaveOwner, sessionArtifactFilename } from '../../src/app/command/artifacts.ts'
 import { resolveClientDirectory, streamToFile, writeTextAtomically } from '../../src/client/artifact/save.ts'
 import { formatSessionMarkdown, sessionLogZipFilename } from '@deepseek-ai/dsh-session-log-export'
 import { TuiApp } from '../../src/tui-app.ts'
@@ -37,6 +37,10 @@ import { TUI_STARTUP_SERVICE } from '../../src/startup.ts'
 import { testLifecycle } from '../support/temp-lifecycle.ts'
 import { VirtualTerminal } from '../support/virtual-terminal.ts'
 import { waitForFrame } from '../support/frame-wait.ts'
+import { installVirtualProcessTerminal } from '../support/runner-harness.ts'
+import { createDirectTspFixture, waitFor } from '../support/direct-tsp-fixture.ts'
+import { createUserMessage } from '@deepseek-ai/dsh-llm'
+import { unzipEntries } from '../support/zip-entries.ts'
 import { sessionScopeFacts } from '../support/session-scope-facts.ts'
 import { registerTuiCommandsWithDirectSeams } from '../support/register-tui-commands.ts'
 import type { SessionMarkdownPort } from '../../src/runtime/session-markdown-port.ts'
@@ -52,6 +56,60 @@ process.env.CI = ''
 const { started: startedApps, disposeAll: disposeStartedApps } = createAppLifecycleGuard<TuiApp>()
 afterEach(() => {
   disposeStartedApps()
+})
+
+test('mounted Direct commands save the official archive and Markdown from the real Session to the Client directory', { timeout: 60_000 }, async t => {
+  const life = testLifecycle({ after: t.onTestFinished })
+  const vt = new VirtualTerminal(110, 32)
+  life.defer(installVirtualProcessTerminal(vt))
+  const id = 'session-artifact-direct'
+  const outDir = life.tempDir('dsh-artifact-direct-')
+  const probe = installAppProbe()
+  life.defer(probe.restore)
+  const fixture = await createDirectTspFixture(life, {
+    renderer: 'pi-tui',
+    startup: { sessionId: id },
+    persistedBlankSession: { id },
+    deltas: ['official artifact answer'],
+  })
+  await waitFor('the real Direct runner mounted', () => probe.apps.length > 0)
+  const app = probe.apps.at(-1)
+  assert.ok(app)
+  const agents = fixture.ctx.get('agents')
+  assert.ok(agents)
+  const agent = [...agents.list()].find(candidate => String(candidate.session.id) === id)
+  assert.ok(agent)
+  agent.followup(createUserMessage({ content: [{ type: 'text', text: 'artifact source question' }], source: { kind: 'user' } }))
+  await agent.whenIdle()
+  await fixture.ctx.sessions.flush(agent.session)
+  await vt.waitForRender()
+  for (const [name, kind, title] of [
+    ['export', 'archive', 'Save session archive'],
+    ['transcript', 'transcript', 'Save readable transcript'],
+  ] as const) {
+    submitText(vt, '/' + name)
+    await waitForScreen(vt, 'the real save seat', frame => frame.includes(title))
+    vt.sendInput('\x15')
+    vt.sendInput(outDir)
+    await vt.waitForRender()
+    vt.sendInput('\r')
+    const target = join(outDir, sessionArtifactFilename(id, kind))
+    await waitFor('the local file commits', () => existsSync(target))
+    if (name === 'export') {
+      const entries = unzipEntries(readFileSync(target))
+      assert.ok([...entries.values()].some(bytes => new TextDecoder().decode(bytes).includes('artifact source question')))
+      assert.ok([...entries.values()].some(bytes => new TextDecoder().decode(bytes).includes('official artifact answer')))
+    } else {
+      const query = fixture.ctx.get('sessionQuery')
+      const persistence = fixture.ctx.get('sessionPersistence')
+      assert.ok(query && persistence)
+      const snapshot = await query.readSession(SessionId(id))
+      const stat = await persistence.stat(SessionId(id))
+      assert.equal(readFileSync(target, 'utf8'), formatSessionMarkdown(snapshot.events, stat?.location?.path))
+    }
+    await waitFor('save completion releases the editor seat', () => !paintedScreen(vt).join('\n').includes(title))
+  }
+  await fixture.ctx.sessions.flush(agent.session)
 })
 
 /** A stub runner (the command-catalog pattern) for the grammar tests. */
@@ -332,18 +390,6 @@ function fakeCommands() {
   }
 }
 
-/** Invoke one registered command handler with a raw input. */
-async function invokeHandler(
-  defs: { name: string; handler?: unknown }[],
-  name: string,
-  rawInput: string,
-): Promise<{ kind: string; text?: string }> {
-  const def = defs.find(candidate => candidate.name === name)
-  assert.ok(def?.handler !== undefined, `command /${name} must be registered`)
-  const result = await (def.handler as (invocation: { rawInput: string }) => Promise<{ kind: string; text?: string }>)({ rawInput })
-  return result
-}
-
 // ── 23.1 command grammar ──────────────────────────────────────────────────
 
 test('/export accepts no arguments: bare and whitespace-only succeed, any argument errors', () => {
@@ -430,35 +476,18 @@ function awaitHandler(
 
 // ── 23.8 fixed filenames ──────────────────────────────────────────────────
 
-test('the archive filename is the upstream full-safe-id convention', () => {
-  const id = 'session-12345678-abcdef'
-  assert.equal(sessionArtifactFilename(id, 'archive'), sessionLogZipFilename(id))
-  assert.equal(sessionArtifactFilename(id, 'archive'), 'dsh-session-session-12345678-abcdef.zip')
-})
-
-test('the transcript filename uses the SAME safe full Session id with .md (no short-id truncation)', () => {
-  const id = 'session-12345678-abcdef'
-  assert.equal(sessionArtifactFilename(id, 'transcript'), 'dsh-session-session-12345678-abcdef.md')
-  // The full id is preserved — never the old 8-character short id.
-  assert.ok(sessionArtifactFilename(id, 'transcript').includes('12345678-abcdef'))
-  assert.ok(!sessionArtifactFilename(id, 'transcript').includes('session-1234.md'))
-})
-
-test('safe-id normalization matches the upstream archive convention', () => {
-  const hostile = 'session-abc/../def:ghi'
-  assert.equal(safeSessionIdSegment(hostile), 'session-abc____def_ghi')
-  assert.equal(
-    sessionArtifactFilename(hostile, 'transcript'),
-    `dsh-session-${safeSessionIdSegment(hostile)}.md`,
-  )
-  // Parity: the archive filename normalizes the same way.
-  assert.equal(sessionLogZipFilename(hostile), `dsh-session-${safeSessionIdSegment(hostile)}.zip`)
+test('fixed archive and Markdown names use the complete safe Session identity', () => {
+  for (const id of ['session-12345678-abcdef', 'session-abc/../def:ghi']) {
+    const archive = sessionLogZipFilename(id)
+    assert.equal(sessionArtifactFilename(id, 'archive'), archive)
+    assert.equal(sessionArtifactFilename(id, 'transcript'), archive.replace(/\.zip$/u, '.md'))
+  }
 })
 
 // ── 23.10 Client stream sink ──────────────────────────────────────────────
 
 test('streamToFile writes multiple chunks in order and commits the exact bytes', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const dir = life.tempDir('dsh-sink-')
   const target = join(dir, 'out.zip')
   const chunks = [new Uint8Array([1, 2, 3]), new Uint8Array([4, 5]), new Uint8Array([6, 7, 8, 9])]
@@ -473,10 +502,11 @@ test('streamToFile writes multiple chunks in order and commits the exact bytes',
   assert.deepEqual([...readFileSync(target)], [1, 2, 3, 4, 5, 6, 7, 8, 9], 'chunks preserved in order')
   // The temp file is gone; only the final artifact remains.
   assert.deepEqual(readdirSync(dir), ['out.zip'])
+  assert.equal(stream.locked, false, 'the completed stream releases its reader')
 })
 
 test('streamToFile never exposes a partial final file on mid-stream failure', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const dir = life.tempDir('dsh-sink-')
   const target = join(dir, 'out.zip')
   writeFileSync(target, 'original')
@@ -491,30 +521,8 @@ test('streamToFile never exposes a partial final file on mid-stream failure', as
   assert.deepEqual(readdirSync(dir), ['out.zip'], 'the temp file is cleaned')
 })
 
-test('streamToFile abort cancels the stream and cleans the temp file', async (t) => {
-  const life = testLifecycle(t)
-  const dir = life.tempDir('dsh-sink-')
-  const target = join(dir, 'out.zip')
-  let cancelled = false
-  const stream = new ReadableStream<Uint8Array>({
-    start(controller) {
-      controller.enqueue(new Uint8Array([1, 2, 3]))
-    },
-    cancel() {
-      cancelled = true
-    },
-  })
-  const controller = new AbortController()
-  const promise = streamToFile(target, stream, controller.signal, false)
-  controller.abort()
-  await assert.rejects(promise, error => error instanceof Error && error.name === 'AbortError')
-  assert.equal(cancelled, true, 'the producer stream is cancelled')
-  assert.ok(!existsSync(target), 'no final file after abort')
-  assert.deepEqual(readdirSync(dir), [], 'the temp file is cleaned')
-})
-
 test('writeTextAtomically commits the text and cleans the temp on failure', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const dir = life.tempDir('dsh-sink-')
   const target = join(dir, 'out.md')
   await writeTextAtomically(target, '# Session\n\nhello', new AbortController().signal, false)
@@ -523,7 +531,7 @@ test('writeTextAtomically commits the text and cleans the temp on failure', asyn
 })
 
 test('writeTextAtomically with overwrite consent replaces an existing target', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const dir = life.tempDir('dsh-sink-')
   const target = join(dir, 'out.md')
   writeFileSync(target, 'old markdown')
@@ -532,34 +540,35 @@ test('writeTextAtomically with overwrite consent replaces an existing target', a
   assert.deepEqual(readdirSync(dir), ['out.md'], 'the temp file is cleaned')
 })
 
-test('streamToFile abort settles promptly even while a read is pending', async (t) => {
-  const life = testLifecycle(t)
+test('streamToFile cancels a genuinely pending read and releases its reader', async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const dir = life.tempDir('dsh-sink-')
   const target = join(dir, 'out.zip')
-  // One chunk, then the next read stays pending forever: the abort must
-  // interrupt the PENDING read (the producer is cancelled), never hang.
-  let pulled = false
+  let requested!: () => void
+  const readEntered = new Promise<void>(resolve => { requested = resolve })
+  let cancelled = false
+  // Zero HWM: pull occurs only in response to the sink's read, not prefetch.
   const stream = new ReadableStream<Uint8Array>({
-    pull(controller) {
-      if (!pulled) {
-        pulled = true
-        controller.enqueue(new Uint8Array([1, 2, 3]))
-      }
-      // Second pull: enqueue nothing — the read stays pending.
-    },
-  })
+    pull() { requested() },
+    cancel() { cancelled = true },
+  }, { highWaterMark: 0 })
   const controller = new AbortController()
   const promise = streamToFile(target, stream, controller.signal, false)
-  // Wait until the first chunk was consumed and the second read is pending.
-  await new Promise<void>(resolve => setTimeout(resolve, 20))
-  controller.abort()
-  await assert.rejects(promise, error => error instanceof Error && error.name === 'AbortError')
-  assert.ok(!existsSync(target), 'no final file after abort')
-  assert.deepEqual(readdirSync(dir), [], 'the temp file is cleaned')
+  try {
+    await readEntered
+    controller.abort()
+    await assert.rejects(promise, error => error instanceof Error && error.name === 'AbortError')
+    assert.equal(cancelled, true)
+    assert.equal(stream.locked, false)
+    assert.deepEqual(readdirSync(dir), [])
+  } finally {
+    controller.abort()
+    await promise.catch(() => undefined)
+  }
 })
 
 test('streamToFile abort after the last chunk still prevents the commit', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const dir = life.tempDir('dsh-sink-')
   const target = join(dir, 'out.zip')
   const controller = new AbortController()
@@ -580,7 +589,7 @@ test('streamToFile abort after the last chunk still prevents the commit', async 
 })
 
 test('resolveClientDirectory normalizes the POSIX backslash dialect like the completion engine', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('dsh-save-loc-')
   const cwd = join(root, 'cwd')
   const out = join(cwd, 'out')
@@ -598,7 +607,7 @@ test('resolveClientDirectory normalizes the POSIX backslash dialect like the com
 })
 
 test('streamToFile releases the reader lock when the temp open fails', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('dsh-sink-')
   // The parent directory does not exist: the temp open rejects.
   const target = join(root, 'missing-dir', 'out.zip')
@@ -617,7 +626,7 @@ test('streamToFile releases the reader lock when the temp open fails', async (t)
 })
 
 test('streamToFile without overwrite consent refuses a target that appeared after the check', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const dir = life.tempDir('dsh-sink-')
   const target = join(dir, 'out.zip')
   // The target exists when the sink commits: the no-overwrite guard must
@@ -640,7 +649,7 @@ test('streamToFile without overwrite consent refuses a target that appeared afte
 })
 
 test('streamToFile with overwrite consent replaces an existing target', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const dir = life.tempDir('dsh-sink-')
   const target = join(dir, 'out.zip')
   writeFileSync(target, 'old bytes')
@@ -656,7 +665,7 @@ test('streamToFile with overwrite consent replaces an existing target', async (t
 })
 
 test('streamToFile without overwrite consent refuses a dangling symlink target', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const dir = life.tempDir('dsh-sink-')
   const target = join(dir, 'out.zip')
   // A dangling symlink: statSync would follow it into ENOENT, but the entry
@@ -683,7 +692,7 @@ test('streamToFile fails closed when the filesystem cannot commit without replac
     t.skip('requires POSIX permission enforcement')
     return
   }
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const dir = life.tempDir('dsh-sink-')
   const target = join(dir, 'out.zip')
   let pulls = 0
@@ -714,49 +723,6 @@ test('streamToFile fails closed when the filesystem cannot commit without replac
     // can remove the directory.
     chmodSync(dir, 0o755)
   }
-})
-
-test('streamToFile releases the reader lock after a successful save', async (t) => {
-  const life = testLifecycle(t)
-  const dir = life.tempDir('dsh-sink-')
-  const target = join(dir, 'out.zip')
-  const stream = new ReadableStream<Uint8Array>({
-    start(controller) {
-      controller.enqueue(new Uint8Array([1, 2, 3]))
-      controller.close()
-    },
-  })
-  await streamToFile(target, stream, new AbortController().signal, false)
-  // The reader lock must be released: a new reader can be acquired.
-  const reader = stream.getReader()
-  const { done } = await reader.read()
-  assert.equal(done, true, 'the stream is fully consumed and reusable')
-  reader.releaseLock()
-})
-
-test('streamToFile releases the reader lock after a cancelled save', async (t) => {
-  const life = testLifecycle(t)
-  const dir = life.tempDir('dsh-sink-')
-  const target = join(dir, 'out.zip')
-  let pulled = false
-  const stream = new ReadableStream<Uint8Array>({
-    pull(controller) {
-      if (!pulled) {
-        pulled = true
-        controller.enqueue(new Uint8Array([1, 2, 3]))
-      }
-    },
-  })
-  const controller = new AbortController()
-  const promise = streamToFile(target, stream, controller.signal, false)
-  await new Promise<void>(resolve => setTimeout(resolve, 20))
-  controller.abort()
-  await assert.rejects(promise, error => error instanceof Error && error.name === 'AbortError')
-  // The reader lock must be released even on cancellation.
-  const reader = stream.getReader()
-  const { done } = await reader.read()
-  assert.equal(done, true, 'the cancelled stream is reusable')
-  reader.releaseLock()
 })
 
 // ── 23.2/23.3 runner-level lifecycle ─────────────────────────────────────
@@ -936,47 +902,6 @@ async function disposeContext(ctx: Context): Promise<void> {
   }
 }
 
-/** Route production ProcessTerminal instances into a deterministic xterm. */
-function installVirtualProcessTerminal(vt: VirtualTerminal): () => void {
-  const prototype = ProcessTerminal.prototype as object
-  const names = [
-    'start', 'stop', 'drainInput', 'write', 'moveBy', 'hideCursor', 'showCursor',
-    'clearLine', 'clearFromCursor', 'clearScreen', 'setTitle', 'setProgress', 'setProgressState',
-    'columns', 'rows', 'kittyProtocolActive', 'modifyOtherKeysActive',
-  ]
-  const originals = new Map<string, PropertyDescriptor | undefined>()
-  const virtual = vt as unknown as Record<string, unknown>
-  const methods = new Set([
-    'start', 'stop', 'drainInput', 'write', 'moveBy', 'hideCursor', 'showCursor',
-    'clearLine', 'clearFromCursor', 'clearScreen', 'setTitle', 'setProgress', 'setProgressState',
-  ])
-  for (const name of names) {
-    originals.set(name, Object.getOwnPropertyDescriptor(prototype, name))
-    if (methods.has(name)) {
-      Object.defineProperty(prototype, name, {
-        configurable: true,
-        value: (...args: unknown[]) => {
-          const method = virtual[name]
-          if (typeof method !== 'function') throw new Error(`virtual terminal method missing: ${name}`)
-          return (method as (...args: unknown[]) => unknown).apply(vt, args)
-        },
-      })
-    } else {
-      Object.defineProperty(prototype, name, {
-        configurable: true,
-        get: () => name === 'modifyOtherKeysActive' ? false : virtual[name],
-      })
-    }
-  }
-  return () => {
-    for (const name of names) {
-      const descriptor = originals.get(name)
-      if (descriptor === undefined) delete (prototype as Record<string, unknown>)[name]
-      else Object.defineProperty(prototype, name, descriptor)
-    }
-  }
-}
-
 /** Record every TuiApp the production runner creates (the bootstrap-test
  * probe pattern: patch start() to capture the instance). */
 function installAppProbe(): { apps: TuiApp[]; restore: () => void } {
@@ -1019,16 +944,13 @@ async function mountRunner(
   return fiber
 }
 
-/** Drive one editor submit through the app's terminal input: the text as one
- * input event, then `\r` to submit it. */
-function submitText(app: TuiApp, text: string): void {
-  const tui = (app as unknown as { tui: { handleTerminalInput(data: string): void } }).tui
-  tui.handleTerminalInput(text)
-  tui.handleTerminalInput('\r')
+function submitText(vt: VirtualTerminal, text: string): void {
+  vt.sendInput(text)
+  vt.sendInput('\r')
 }
 
-test('BLOCKING: /export opens Save Location only after commands.execute resolved', async (t) => {
-  const life = testLifecycle(t)
+test('/export opens Save Location only after commands.execute resolved', async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-export-order-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -1061,15 +983,15 @@ test('BLOCKING: /export opens Save Location only after commands.execute resolved
   const app = probe.apps.at(-1)
   assert.ok(app, 'the production runner must create a TuiApp')
   startedApps.add(app)
-  submitText(app, '/export')
+  submitText(vt, '/export')
   await flushMicrotasks()
   // The save workflow must start ONLY AFTER the command lifecycle settled.
   assert.deepEqual(events, ['execute-resolved', 'save-location-opened'],
     'the archive workflow must begin after commands.execute resolved — never inside the handler')
 })
 
-test('BLOCKING: a failed /export result never opens Save Location', async (t) => {
-  const life = testLifecycle(t)
+test('a failed /export result never opens Save Location', async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-export-fail-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -1099,13 +1021,13 @@ test('BLOCKING: a failed /export result never opens Save Location', async (t) =>
   const app = probe.apps.at(-1)
   assert.ok(app, 'the production runner must create a TuiApp')
   startedApps.add(app)
-  submitText(app, '/export foo')
+  submitText(vt, '/export foo')
   await flushMicrotasks()
   assert.equal(opened, 0, 'an error result must never open Save Location')
 })
 
 test('a second artifact save while one prompt is active is refused with a notice (never silent)', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-export-race-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -1138,8 +1060,8 @@ test('a second artifact save while one prompt is active is refused with a notice
   startedApps.add(app)
   // Two commands in flight: /export then /transcript (both submitted while
   // the editor is free — no prompt is open until a command settles).
-  submitText(app, '/export')
-  submitText(app, '/transcript')
+  submitText(vt, '/export')
+  submitText(vt, '/transcript')
   await flushMicrotasks()
   // Release each command in turn. The first successful command opens the
   // real Save Location prompt; after its submit turn is released, the second
@@ -1153,21 +1075,14 @@ test('a second artifact save while one prompt is active is refused with a notice
   await flushMicrotasks()
   // Bounded poll for the refused-save notice: a fixed sleep raced the
   // prompt/notice rendering under load (the flake this replaces).
-  let view = ''
-  for (let round = 0; round < 50 && !view.includes('already active'); round += 1) {
-    await new Promise<void>(resolve => setTimeout(resolve, 10))
-    await flushMicrotasks()
-    view = vt.getViewport().join('\n')
-  }
-  assert.ok(view.includes('already active'),
-    `the refused second save must notify, never silently drop:\n${view}`)
+  await waitFor('the refused second save notifies', () => vt.getViewport().join('\n').includes('already active'))
   // Cancel the first prompt (Esc) to clean up.
   vt.sendInput('\x1b')
   await flushMicrotasks()
 })
 
 test('the post-success workflow targets the CAPTURED originating Session even after a switch', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-export-identity-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -1223,18 +1138,12 @@ test('the post-success workflow targets the CAPTURED originating Session even af
   const app = probe.apps.at(-1)
   assert.ok(app, 'the production runner must create a TuiApp')
   startedApps.add(app)
-  submitText(app, '/export')
+  submitText(vt, '/export')
   await flushMicrotasks()
   // The switch + save chain crosses real async boundaries (the transition
   // quiesce and the stream sink); poll for the artifact instead of a fixed
   // sleep so a loaded CI machine cannot starve the assertion.
-  const deadline = Date.now() + 2_000
-  for (;;) {
-    await new Promise<void>(resolve => setTimeout(resolve, 25))
-    await flushMicrotasks()
-    if (existsSync(join(outDir, 'dsh-session-session-a.zip'))) break
-    if (Date.now() > deadline) break
-  }
+  await waitFor('the captured archive commits', () => existsSync(join(outDir, 'dsh-session-session-a.zip')))
   // The archive must open the ORIGINATING session A — never the live B.
   assert.equal(askCalls, 1, 'the save workflow must have opened Save Location')
   assert.deepEqual(openedSessions, ['session-a'],
@@ -1242,8 +1151,8 @@ test('the post-success workflow targets the CAPTURED originating Session even af
   assert.ok(existsSync(join(outDir, 'dsh-session-session-a.zip')), 'the artifact lands in the selected directory')
 })
 
-test('BLOCKING: /transcript writes the OFFICIAL Markdown of the captured originating Session after a switch', async (t) => {
-  const life = testLifecycle(t)
+test('/transcript writes the OFFICIAL Markdown of the captured originating Session after a switch', async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-export-transcript-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -1330,16 +1239,10 @@ test('BLOCKING: /transcript writes the OFFICIAL Markdown of the captured origina
   assert.ok(app, 'the production runner must create a TuiApp')
   startedApps.add(app)
   harness.markdownReads.length = 0
-  submitText(app, '/transcript')
+  submitText(vt, '/transcript')
   await flushMicrotasks()
   const target = join(outDir, 'dsh-session-session-a.md')
-  const deadline = Date.now() + 2_000
-  for (;;) {
-    await new Promise<void>(resolve => setTimeout(resolve, 25))
-    await flushMicrotasks()
-    if (existsSync(target)) break
-    if (Date.now() > deadline) break
-  }
+  await waitFor('the captured Markdown commits', () => existsSync(target))
   assert.equal(askCalls, 1, 'the save workflow must have opened Save Location')
   assert.deepEqual(harness.markdownReads, ['session-a'],
     'the Markdown read targets the captured originating Session, never the live B')
@@ -1384,7 +1287,7 @@ function clickScreenWord(vt: VirtualTerminal, lines: readonly string[], word: st
 }
 
 test('SGR Save / No / Yes in the fullscreen editor seat writes the official transcript exactly once', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-export-mouse-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -1472,13 +1375,7 @@ test('SGR Save / No / Yes in the fullscreen editor seat writes the official tran
   // The ONE overwrite-consented write replaces the target with the official
   // Markdown of the captured Session.
   const official = formatSessionMarkdown(eventsA as never, '/host/sessions/session-a.jsonl')
-  const deadline = Date.now() + 3_000
-  for (;;) {
-    await new Promise<void>(resolve => setTimeout(resolve, 25))
-    await flushMicrotasks()
-    if (existsSync(target) && readFileSync(target, 'utf8') === official) break
-    if (Date.now() > deadline) break
-  }
+  await waitFor('the confirmed replacement commits', () => readFileSync(target, 'utf8') === official)
   assert.equal(readFileSync(target, 'utf8'), official,
     'the overwrite-consented artifact is the official Markdown of the captured Session')
   assert.deepEqual(harness.markdownReads, ['session-a'], 'exactly ONE official Markdown read owns the write')
@@ -1521,7 +1418,7 @@ function markdownOwnerHarness(options: {
 }
 
 test('a cancelled transcript save never reads the Host and writes no file', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const dir = life.tempDir('dsh-transcript-cancel-')
   const harness = markdownOwnerHarness({
     directory: dir,
@@ -1535,7 +1432,7 @@ test('a cancelled transcript save never reads the Host and writes no file', asyn
 })
 
 test('none / unavailable / generic failure never write a file or claim success', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   for (const [label, read, message] of [
     ['none', async () => ({ kind: 'none' as const }), 'Session was not found.'],
     ['unavailable', async () => ({ kind: 'unavailable' as const }), 'Session Markdown export is unavailable.'],
@@ -1553,18 +1450,14 @@ test('none / unavailable / generic failure never write a file or claim success',
 })
 
 test('the user notice maps an unexpected Markdown failure to the stable artifact error', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const dir = life.tempDir('dsh-transcript-error-')
   const harness = markdownOwnerHarness({
     directory: dir,
     read: async () => { throw new Error('transport reset') },
   })
   harness.owner.start('transcript', { session: { id: 'session-a' } })
-  const deadline = Date.now() + 1_000
-  while (harness.notices.length === 0 && Date.now() < deadline) {
-    await new Promise<void>(resolve => setTimeout(resolve, 10))
-    await flushMicrotasks()
-  }
+  await waitFor('the owner reports the failed save', () => harness.notices.length > 0)
   assert.deepEqual(harness.notices, [{ text: 'transcript export failed', kind: 'error' }],
     'the Host error detail stays in diagnostics; the user sees the stable artifact-level failure')
   assert.deepEqual(readdirSync(dir), [], 'a failed read leaves no artifact')

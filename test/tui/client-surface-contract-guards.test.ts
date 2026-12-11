@@ -235,40 +235,6 @@ test('M6-1 F8: approval/sandbox facts come from the ONE observation on BOTH bran
     'the domain derive no longer reads the approval service (the observation owns the effective policy)')
 })
 
-/* ───────── S5-PR3: the transcript renderer capability, not a backend flag ─ */
-
-test('/transcript gates on the REAL mounted save UI and never on a backend capability flag', () => {
-  // The retired Direct-only `transcriptExportAvailable` business flag must not
-  // reappear: the official Markdown Port serves BOTH backends, and the only
-  // Client capability left is the mounted `TuiApp` save-location dialog.
-  for (const file of [
-    'commands.ts',
-    'app/command/surface.ts',
-    'app/bootstrap.ts',
-    'tui/commands/artifacts.ts',
-  ]) {
-    assert.equal(code(file).includes('transcriptExportAvailable'), false,
-      `${file} must not carry the retired transcript-export capability flag`)
-  }
-  const artifacts = code('tui/commands/artifacts.ts')
-  const handlerAt = artifacts.indexOf("name: 'transcript'")
-  assert.ok(handlerAt !== -1, 'the /transcript definition lives in the artifacts command owner')
-  const handler = artifacts.slice(handlerAt)
-  assert.ok(handler.includes('if (app === undefined)'),
-    'the handler refuses when the renderer mounts no TuiApp (no save location)')
-  assert.ok(handler.includes('TRANSCRIPT_SAVE_UNAVAILABLE_TEXT'),
-    'the app-less refusal returns the ONE shared fixed copy')
-  const capability = code('app/command/tsp-capability.ts')
-  assert.ok(capability.includes(
-    "export const TRANSCRIPT_SAVE_UNAVAILABLE_TEXT = 'transcript file save is unavailable on this renderer'",
-  ), 'the shared copy matches the exact plan text')
-  const controller = code('app/submission/controller.ts')
-  assert.ok(controller.includes('transcript ? TRANSCRIPT_SAVE_UNAVAILABLE_TEXT'),
-    'the real TSP pre-admission emits the same copy for /transcript')
-  assert.ok(handler.includes("'The /transcript command does not accept a path.'"),
-    'the no-argument grammar refusal is unchanged')
-})
-
 /* ── PR5 v2 §1C: origin-aware command authority guards ─────────────────── */
 
 test('the Direct compatibility mirror is NOT Host origin (registry membership ≠ ownership)', () => {

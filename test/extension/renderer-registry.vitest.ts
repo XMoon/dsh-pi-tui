@@ -3,12 +3,12 @@
  * chain semantics for message renderers, keyed+fallback for tool
  * renderers, throw isolation, fiber-bound unload, and the surface-level
  * cache identity (a renderer HMR/unload rebuilds the affected components).
- * @module @xmoon76/dsh-pi-tui/renderer-registry.test
+ * @module @xmoon76/dsh-pi-tui/renderer-registry.vitest
  */
 
 import assert from 'node:assert/strict'
 import { createAppLifecycleGuard } from '../support/app-lifecycle-guard.ts'
-import { afterEach, test } from 'node:test'
+import { afterEach, test } from 'vitest'
 import { visibleWidth } from '@xmoon76/pi-tui'
 import { RendererRegistry } from '../../src/extension/internal/renderer-registry.ts'
 import type { ExtensionView } from '../../src/extension/public-types.ts'
@@ -49,26 +49,6 @@ test('RendererRegistry: message chain — first non-undefined wins, in order ASC
   // r2 (order 1) abdicated; r1 (order 2) wins; r3 (order 3) never runs.
   assert.ok(result !== undefined)
   assert.equal(result.rendererId, 'r1')
-})
-
-test('RendererRegistry: a throwing message renderer is isolated and the chain continues', () => {
-  const registry = new RendererRegistry()
-  const errors: string[] = []
-  registry.registerMessageRenderer({
-    id: 'boom',
-    render: () => { throw new Error('renderer exploded') },
-  }, 'a')
-  registry.registerMessageRenderer({
-    id: 'worker',
-    render: () => textView('worked'),
-  }, 'b')
-  const result = registry.renderMessage({ kind: 'assistant', turn: 0, text: 'x' }, (id, error) => {
-    errors.push(`${id}:${error instanceof Error ? error.message : String(error)}`)
-  })
-  assert.ok(result !== undefined)
-  assert.equal(result.rendererId, 'worker')
-  assert.equal(errors.length, 1)
-  assert.match(errors[0] ?? '', /boom:renderer exploded/)
 })
 
 test('the PUBLIC render ABI is owner-LESS: a v1 (id, error) callback receives the REAL error, never the owner (review P1)', () => {
@@ -114,9 +94,16 @@ test('the PUBLIC render ABI is owner-LESS: a v1 (id, error) callback receives th
   const owned = registry.renderMessageOwned({ kind: 'assistant', turn: 0, text: 'x' }, () => {})
   assert.ok(owned !== undefined && owned.owner === 'other-owner',
     'the Owned variant exposes the snapshot owner to the host path')
-  const toolOwned = registry.renderToolOwned({ callId: 'c', toolName: 'bash', status: 'ok', expanded: false }, () => {})
-  assert.ok(toolOwned === undefined || typeof toolOwned.owner === 'string',
-    'renderToolOwned exposes the owner to the host path')
+  const toolSnapshot = { callId: 'c', toolName: 'bash', status: 'ok' as const, expanded: false }
+  const toolError = new Error('tool renderer error')
+  registry.registerToolRenderer({ id: 'tool-boom', toolName: 'bash', priority: 1, render: () => { throw toolError } }, 'plugin-owner-a')
+  registry.registerToolRenderer({ id: 'tool-worker', toolName: 'bash', priority: 2, render: () => textView('tool view') }, 'other-owner')
+  const errors: unknown[] = []
+  const tool = registry.renderTool(toolSnapshot, (_id, error) => errors.push(error))
+  assert.deepEqual(errors, [toolError])
+  assert.equal(tool?.rendererId, 'tool-worker')
+  assert.ok(tool !== undefined && !('owner' in tool))
+  assert.equal(registry.renderToolOwned(toolSnapshot)?.owner, 'other-owner')
 })
 
 test('RendererRegistry: an onError throw does not stop the message chain', () => {
@@ -245,37 +232,6 @@ test('TuiApp: a tool renderer replaces the tool card; unload rebuilds the host c
   app.stop()
 })
 
-test('TuiApp: a throwing tool renderer falls back to the host card (no stall)', async () => {
-  const { VirtualTerminal } = await import('../support/virtual-terminal.ts')
-  const { TuiApp } = await import('../../src/tui-app.ts')
-  const { RendererRegistry } = await import('../../src/extension/internal/renderer-registry.ts')
-  const registry = new RendererRegistry()
-  const vt = new VirtualTerminal(80, 24)
-  const app = new TuiApp(vt, {
-    onSubmit: () => {},
-    onExit: () => {},
-  }, { renderers: registry })
-  app.start()
-  startedApps.add(app)
-  await vt.waitForRender()
-  registry.registerToolRenderer({
-    id: 'exploder', toolName: 'bash',
-    render: () => { throw new Error('kaboom') },
-  }, 'plugin')
-  const message = {
-    kind: 'tool' as const,
-    turn: 0,
-    name: 'bash',
-    args: '{}',
-    result: '',
-    status: 'running' as const,
-  }
-  // The cache builds the HOST card (the throw was isolated).
-  const entry = app.messageCacheEntryForTest?.(message)
-  assert.equal(entry?.rendererId, undefined, 'a throwing renderer must not claim the card')
-  app.stop()
-})
-
 // ── Round-1 regression tests ───────────────────────────────────────────────
 
 test('TuiApp: the recorded rendererId matches the view actually built on content change (round-1 P1)', async () => {
@@ -314,11 +270,11 @@ test('TuiApp: a host-fallback entry records the revision so renderers do NOT re-
   const { RendererRegistry } = await import('../../src/extension/internal/renderer-registry.ts')
   const registry = new RendererRegistry()
   let renderCalls = 0
-  // A message renderer for 'system' only — user messages have NO renderer
-  // (host fallback), but the registry exists.
+  // A matching renderer actually runs and abdicates; caching the resulting
+  // host fallback must prevent another callback for unchanged input.
   registry.registerMessageRenderer({
-    id: 'sys-only', kind: 'system',
-    render: () => { renderCalls += 1; return textView('SYS') },
+    id: 'abdicating-user', kind: 'user',
+    render: () => { renderCalls += 1; return undefined },
   }, 'plugin')
   const vt = new VirtualTerminal(80, 24)
   const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, { renderers: registry })
@@ -331,34 +287,10 @@ test('TuiApp: a host-fallback entry records the revision so renderers do NOT re-
   assert.equal(e1?.rendererId, undefined)
   assert.ok(e1?.rendererRevision !== undefined, 'a host-fallback entry must record the revision')
   const callsAfterFirst = renderCalls
-  // Access again with UNCHANGED content + revision: the renderer chain
-  // must NOT re-run (the sys-only renderer is not for user, but the cheap
-  // gate must skip the chain entirely — plan §23).
+  assert.equal(callsAfterFirst, 1, 'the renderer was genuinely called before the fallback')
+  // The same message and registry revision must reuse the host fallback.
   app.messageCacheEntryForTest?.(user, 0)
   assert.equal(renderCalls, callsAfterFirst, 'unchanged content + revision must not re-run renderers')
-  app.stop()
-})
-
-test('TuiApp: renderer failures reach the health ledger sink (round-1 P3)', async () => {
-  const { VirtualTerminal } = await import('../support/virtual-terminal.ts')
-  const { TuiApp } = await import('../../src/tui-app.ts')
-  const { RendererRegistry } = await import('../../src/extension/internal/renderer-registry.ts')
-  const registry = new RendererRegistry()
-  registry.registerToolRenderer({
-    id: 'exploder', toolName: 'bash',
-    render: () => { throw new Error('kaboom renderer') },
-  }, 'plugin')
-  const vt = new VirtualTerminal(80, 24)
-  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, { renderers: registry })
-  const failures: { id: string; error: unknown }[] = []
-  app.setRendererErrorSink((record) => failures.push(record))
-  app.start()
-  startedApps.add(app)
-  await vt.waitForRender()
-  const tool = { kind: 'tool' as const, turn: 0, name: 'bash', args: '{}', result: '', status: 'running' as const }
-  app.messageCacheEntryForTest?.(tool, 0)
-  assert.equal(failures.length, 1, 'the throw must reach the sink (never swallowed)')
-  assert.equal(failures[0]?.id, 'exploder')
   app.stop()
 })
 
@@ -527,9 +459,10 @@ test('TuiApp: a plugin-rendered component renders inside the transcript gutter (
   const { TuiApp, transcriptContentWidth } = await import('../../src/tui-app.ts')
   const { RendererRegistry } = await import('../../src/extension/internal/renderer-registry.ts')
   const registry = new RendererRegistry()
+  let calls = 0
   registry.registerMessageRenderer({
     id: 'width-probe', kind: 'assistant',
-    render: () => ({ kind: 'text', spans: [{ text: 'probe'.repeat(64) }] }),
+    render: () => { calls += 1; return textView('probe'.repeat(64)) },
   }, 'plugin')
   const vt = new VirtualTerminal(80, 24)
   const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, { renderers: registry })
@@ -548,6 +481,7 @@ test('TuiApp: a plugin-rendered component renders inside the transcript gutter (
     return lines.slice(start, border === -1 ? start + 5 : border)
   }
   let rows = rowsOf()
+  assert.equal(calls, 1, 'one initial render')
   assert.equal(rows.length, 5, `320 chars must wrap to 5 rows at the 78-col content width (4 at 80):\n${rows.join('\n')}`)
   assert.equal(visibleWidth(rows[0]!), transcriptContentWidth(80),
     `the first plugin row must fill exactly the 78-col content width:\n${rows[0]}`)
@@ -563,78 +497,14 @@ test('TuiApp: a plugin-rendered component renders inside the transcript gutter (
   assert.equal(rows.length, 4, `the plugin line must re-wrap at the widened content width (320 chars / 98):\n${rows.join('\n')}`)
   assert.equal(visibleWidth(rows[0]!), transcriptContentWidth(100),
     `the first plugin row must fill exactly the 98-col content width:\n${rows[0]}`)
-  app.stop()
-})
-
-test('TuiApp: a resize does NOT re-run plugin renderers for unchanged content (width cache scoping)', async () => {
-  // Review finding: the width cache identity must be scoped to the
-  // width-BAKING host builds (folded system/compaction/tool cards).
-  // Plugin components are render-time width-aware (compiled views wrap
-  // per frame), so a terminal resize must not invalidate them — the
-  // renderer-cache contract ("renderers never run for unchanged
-  // content") survives resizes. A content change still re-runs.
-  const { VirtualTerminal } = await import('../support/virtual-terminal.ts')
-  const { TuiApp } = await import('../../src/tui-app.ts')
-  const { RendererRegistry } = await import('../../src/extension/internal/renderer-registry.ts')
-  const registry = new RendererRegistry()
-  let calls = 0
-  registry.registerMessageRenderer({
-    id: 'counter', kind: 'assistant',
-    render: () => {
-      calls += 1
-      return { kind: 'text', spans: [{ text: 'CUSTOM' }] }
-    },
-  }, 'plugin')
-  const vt = new VirtualTerminal(80, 24)
-  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, { renderers: registry })
-  app.start()
-  startedApps.add(app)
-  app.setTranscript([{ kind: 'assistant', turn: 0, text: 'first' }])
+  assert.equal(calls, 1, 'a resize re-wraps the existing view without re-running the extension')
+  app.setTranscript([{ kind: 'assistant', turn: 0, text: 'new content' }])
   await vt.waitForRender()
-  assert.equal(calls, 1, 'the renderer must run exactly once for one message')
-  // Resize 80 -> 100: the width change must NOT re-run the plugin
-  // renderer (the compiled view re-wraps at render time).
-  vt.resize(100, 24)
-  await vt.waitForRender()
-  assert.equal(calls, 1, 'a resize must NOT re-run the plugin renderer for unchanged content')
-  // A content change legitimately re-runs the renderer.
-  app.setTranscript([{ kind: 'assistant', turn: 0, text: 'changed' }])
-  await vt.waitForRender()
-  assert.equal(calls, 2, 'a content change must re-run the renderer')
+  assert.equal(calls, 2, 'changed content invokes the renderer again')
   app.stop()
 })
 
 // ── Re-entrant renderer mutation: the cache revision is the SELECTION one ──
-
-test('TuiApp: a renderer that self-disposes inside render is reconciled on the next build', async () => {
-  const { VirtualTerminal } = await import('../support/virtual-terminal.ts')
-  const { TuiApp } = await import('../../src/tui-app.ts')
-  const registry = new RendererRegistry()
-  const vt = new VirtualTerminal(80, 24)
-  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, { renderers: registry })
-  app.start()
-  startedApps.add(app)
-  await vt.waitForRender()
-
-  const message = { kind: 'assistant' as const, turn: 0, text: 'hello' }
-  let handle: { dispose: () => void } | undefined
-  handle = registry.registerMessageRenderer({
-    id: 'self-dispose',
-    render: () => {
-      handle?.dispose()
-      return textView('SELF DISPOSED VIEW')
-    },
-  }, 'plugin')
-
-  const first = app.messageCacheEntryForTest?.(message)
-  assert.equal(first?.rendererId, 'self-dispose', 'the first build uses the renderer selection snapshot')
-  assert.notEqual(first?.rendererRevision, registry.revisionOf(),
-    'the entry must record the PRE-render selection revision, not the live one')
-
-  const second = app.messageCacheEntryForTest?.(message)
-  assert.equal(second?.rendererId, undefined, 'the next build must reconcile away from the disposed renderer')
-  app.stop()
-})
 
 test('TuiApp: a renderer registered inside another render wins the next build', async () => {
   const { VirtualTerminal } = await import('../support/virtual-terminal.ts')

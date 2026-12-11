@@ -7,7 +7,7 @@
  * with a steer-producing gesture reaches the Client handler instead of
  * steering the literal line into the agent.
  *
- * The harness mirrors test/app/export-command.test.ts's Direct fixture (a REAL
+ * The harness mirrors test/app/export-command.vitest.ts's Direct fixture (a REAL
  * `apply()` runner over a real Cordis Context with a fake Host services
  * manifest): the runner performs the REAL registerTuiCommands, the Host
  * registry fake observes the compatibility mirror, and the agent's status
