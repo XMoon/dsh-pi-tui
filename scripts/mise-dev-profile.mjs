@@ -83,12 +83,6 @@ export function runMiseDevProfile({ root = ROOT, environment = process.env } = {
   if (result.status !== 0) fail(`dsh plugin failed with exit ${result.status ?? 'unknown'}`)
 }
 
-export const _test = {
-  PROFILE,
-  assertBuildOutput,
-  assertIsolatedHome,
-}
-
 if (process.argv[1] !== undefined && resolve(process.argv[1]) === SCRIPT_PATH) {
   try {
     runMiseDevProfile()

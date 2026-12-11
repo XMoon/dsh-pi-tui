@@ -105,12 +105,6 @@ function parseCli() {
   return { command, cwd: values.cwd }
 }
 
-export const _test = {
-  PROFILE,
-  assertSourceReady,
-  sourceCliPath,
-}
-
 if (process.argv[1] !== undefined && resolve(process.argv[1]) === SCRIPT_PATH) {
   try {
     const { command, cwd } = parseCli()

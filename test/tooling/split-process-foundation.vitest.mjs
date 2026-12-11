@@ -484,6 +484,13 @@ test('the npm install cache request creates only its npm child and refuses an un
   const candidate = join(inputs, 'candidate.tgz')
   writeFileSync(candidate, 'input fixture\n', { mode: 0o600 })
 
+  assert.throws(
+    () => prepareNpmInstallCache({ tmpBase, override: inputs, candidateTarballs: [candidate] }),
+    /must not overlap the candidate input directory 1/u,
+  )
+  assert.equal(readFileSync(candidate, 'utf8'), 'input fixture\n')
+  assert.equal(existsSync(join(inputs, 'npm-cache')), false)
+
   // A new shared root gets only the npm child; the pnpm entry keeps ownership
   // of its own two children.
   const cache = privateBase(life, root, 'cache')

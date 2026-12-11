@@ -3,7 +3,7 @@
  * @xmoon76/dsh-pi-tui/scripts/bench — non-default performance benchmark
  * (run explicitly: `pnpm bench`; direct equivalent:
  * `node --expose-gc --import tsx/esm scripts/bench.mts`). Full timing sweeps are
- * manual/non-default; `pnpm bench:smoke` is the reduced workload in tooling CI.
+ * manual/non-default; `pnpm bench:smoke` is the reduced workload.
  *
  * Builds synthetic session logs (markdown, diffs, consecutive reads, tool
  * calls, CJK/emoji) and measures, across widths and themes:
