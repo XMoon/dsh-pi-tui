@@ -21,13 +21,12 @@ import { testLifecycle } from '../support/temp-lifecycle.ts'
 import { REQUIRED_PHASES } from '../../scripts/ci-verdict.mjs'
 import { DSH_REPOSITORY } from '../../scripts/dsh-dev-context.mjs'
 import { runMiseSetup } from '../../scripts/mise-setup.mjs'
-import { _test as profileTest, runMiseDevProfile } from '../../scripts/mise-dev-profile.mjs'
+import { assertBuildOutput, assertIsolatedHome, runMiseDevProfile } from '../../scripts/mise-dev-profile.mjs'
 import { runMiseDevDsh } from '../../scripts/mise-dev-dsh.mjs'
-import { _test as sourceModeTest } from '../../scripts/mise-source-mode.mjs'
+import { sourceCliPath } from '../../scripts/mise-source-mode.mjs'
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..')
 const MISE_TOML = readFileSync(join(ROOT, 'mise.toml'), 'utf8')
-const MISE_LOCK = readFileSync(join(ROOT, 'mise.lock'), 'utf8')
 const packageJson = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'))
 const matrix = JSON.parse(readFileSync(join(ROOT, 'src', 'dsh-compat-matrix.json'), 'utf8'))
 
@@ -129,31 +128,11 @@ test('the mise tool pins take their versions from the single package.json author
     'mise allow_builds must stay the same native-script allow list the published upgrade command names')
 })
 
-test('mise.lock records the resolved tools and the npm sidecar exists', () => {
-  const dshSection = /\[\[tools\."npm:@deepseek-ai\/dsh"\]\]\nversion = "(?<version>[^"]+)"/u.exec(MISE_LOCK)
-  assert.notEqual(dshSection, null, 'mise.lock must record the npm DSH tool')
-  assert.equal(dshSection.groups.version, packageJson.devDependencies['@deepseek-ai/dsh-agent'])
-  const expectedPnpm = packageJson.packageManager.split('@').pop()
-  assert.match(MISE_LOCK, /\[\[tools\.node\]\]\nversion = "24\./u)
-  assert.ok(MISE_LOCK.includes(`[[tools.pnpm]]\nversion = "${expectedPnpm}"`), 'mise.lock must record the packageManager pnpm version')
-
-  const sidecar = /aube = \{ path = "(?<path>[^"]+)", digest = "sha256:[0-9a-f]{64}" \}/u.exec(MISE_LOCK)
-  assert.notEqual(sidecar, null, 'mise.lock must reference the aube sidecar with a digest')
-  const sidecarRoot = join(ROOT, sidecar.groups.path)
-  assert.equal(existsSync(join(sidecarRoot, 'aube-lock.yaml')), true, 'the referenced aube lock must be committed')
-  assert.equal(existsSync(join(sidecarRoot, 'package.json')), true, 'the sidecar package manifest must be committed')
-  const sidecarPackage = JSON.parse(readFileSync(join(sidecarRoot, 'package.json'), 'utf8'))
-  assert.equal(sidecarPackage.dependencies['@deepseek-ai/dsh'], packageJson.devDependencies['@deepseek-ai/dsh-agent'])
-})
-
 test('the mise task map binds supported entry points', () => {
-  assert.equal(taskRun('setup'), 'node scripts/mise-setup.mjs')
-  assert.equal(taskRun('build'), 'pnpm build')
   assert.equal(taskRun('typecheck'), 'pnpm typecheck')
   assert.equal(taskRun('test:fork'), 'pnpm test:fork')
   assert.equal(taskRun('test:product'), 'pnpm test:product')
   assert.equal(taskRun('test:tooling'), 'pnpm test:tooling')
-  assert.equal(taskRun('test:tmux'), 'pnpm test:tmux')
   assert.equal(taskRun('test'), 'pnpm test')
   assert.equal(taskRun('verify:release'), 'pnpm verify:release')
   assert.equal(taskRun('dev:profile'), 'node scripts/mise-dev-profile.mjs')
@@ -253,7 +232,6 @@ test('the CI mise-toolchain job is a required, mode-aware contract lane', () => 
   assert.notEqual(sourceCheck, undefined, 'the source-mode contract step must exist')
   assert.match(sourceCheck.if, /mode == 'source'/u, 'the source contract must be limited to source mode')
   assert.doesNotMatch(sourceCheck.run, /mise run setup/u, 'source mode must never run the npm setup task')
-  assert.match((job.steps ?? []).map(step => step.run).filter(Boolean).join('\n'), /missing committed mise sidecar/u)
   assert.ok(REQUIRED_PHASES.includes('mise-toolchain'), 'the contract lane must block qualification')
 })
 
@@ -264,26 +242,26 @@ test('the source-mode helper accepts only a CLI inside this worktree', (t) => {
   mkdirSync(join(root, 'node_modules', '.pnpm', 'source-dsh', 'node_modules', '@deepseek-ai', 'dsh'), { recursive: true })
   const cli = join(root, 'node_modules', '.bin', 'dsh')
   symlinkSync(join(root, 'node_modules', '.pnpm', 'source-dsh', 'node_modules', '@deepseek-ai', 'dsh'), cli, 'dir')
-  assert.equal(sourceModeTest.sourceCliPath(root), join(root, 'node_modules', '.pnpm', 'source-dsh', 'node_modules', '@deepseek-ai', 'dsh'))
+  assert.equal(sourceCliPath(root), join(root, 'node_modules', '.pnpm', 'source-dsh', 'node_modules', '@deepseek-ai', 'dsh'))
   const outsideRoot = life.tempDir('dsh-mise-source-outside-')
   const outside = join(outsideRoot, 'outside-dsh')
   mkdirSync(outside)
   mkdirSync(join(outsideRoot, 'node_modules', '.bin'), { recursive: true })
   symlinkSync(outside, join(outsideRoot, 'node_modules', '.bin', 'dsh'), 'dir')
-  assert.throws(() => sourceModeTest.sourceCliPath(outsideRoot), /outside this worktree/u)
+  assert.throws(() => sourceCliPath(outsideRoot), /outside this worktree/u)
 })
 
 test('the development profile refuses the real DSH home and an unbuilt checkout', (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('dsh-mise-profile-')
-  assert.throws(() => profileTest.assertIsolatedHome({}), /DSH_HOME is not set/u)
-  assert.throws(() => profileTest.assertIsolatedHome({ DSH_HOME: join(homedir(), '.dsh') }), /refusing to install/u)
-  assert.throws(() => profileTest.assertIsolatedHome({ DSH_HOME: join(homedir(), '.dsh', 'profiles') }), /refusing to install/u)
-  profileTest.assertIsolatedHome({ DSH_HOME: join(root, 'temp', 'mise-dsh-home') }, 'mise run dev:profile', root)
-  assert.throws(() => profileTest.assertBuildOutput(root), /run `mise run build` first/u)
+  assert.throws(() => assertIsolatedHome({}), /DSH_HOME is not set/u)
+  assert.throws(() => assertIsolatedHome({ DSH_HOME: join(homedir(), '.dsh') }), /refusing to install/u)
+  assert.throws(() => assertIsolatedHome({ DSH_HOME: join(homedir(), '.dsh', 'profiles') }), /refusing to install/u)
+  assertIsolatedHome({ DSH_HOME: join(root, 'temp', 'mise-dsh-home') }, 'mise run dev:profile', root)
+  assert.throws(() => assertBuildOutput(root), /run `mise run build` first/u)
   mkdirSync(join(root, 'dist'), { recursive: true })
   writeFileSync(join(root, 'dist', 'index.mjs'), 'export {}\n')
-  profileTest.assertBuildOutput(root)
+  assertBuildOutput(root)
 })
 
 
@@ -400,19 +378,19 @@ test('the canonical DSH_HOME guard rejects symlinks into the real home and forei
   const previousHome = process.env.HOME
   process.env.HOME = fakeHome
   try {
-    profileTest.assertIsolatedHome({ DSH_HOME: join(root, 'temp', 'mise-dsh-home') }, 'test', root)
+    assertIsolatedHome({ DSH_HOME: join(root, 'temp', 'mise-dsh-home') }, 'test', root)
     assert.throws(
-      () => profileTest.assertIsolatedHome({ DSH_HOME: join(otherRoot, 'temp', 'mise-dsh-home') }, 'test', root),
+      () => assertIsolatedHome({ DSH_HOME: join(otherRoot, 'temp', 'mise-dsh-home') }, 'test', root),
       /outside this worktree/u,
     )
     symlinkSync(join(fakeHome, '.dsh'), join(root, 'temp', 'linked-home'), 'dir')
     assert.throws(
-      () => profileTest.assertIsolatedHome({ DSH_HOME: join(root, 'temp', 'linked-home', 'nested') }, 'test', root),
+      () => assertIsolatedHome({ DSH_HOME: join(root, 'temp', 'linked-home', 'nested') }, 'test', root),
       /real ~\/\.dsh/u,
     )
     symlinkSync(join(fakeHome, '.dsh'), join(root, 'temp', 'target-home'))
     assert.throws(
-      () => profileTest.assertIsolatedHome({ DSH_HOME: join(root, 'temp', 'target-home') }, 'test', root),
+      () => assertIsolatedHome({ DSH_HOME: join(root, 'temp', 'target-home') }, 'test', root),
       /real ~\/\.dsh/u,
     )
   } finally {

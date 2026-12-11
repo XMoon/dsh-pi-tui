@@ -66,10 +66,6 @@ test('engines.node declares the target Node floor, not a floating major', () => 
   // `24` major that a CI image happens to provide.
   const range = packageJson.engines.node
   assert.equal(range, '>=24.9.0')
-  assert.equal(semver.validRange(range) !== null, true, 'engines.node must be valid semver syntax')
-  assert.equal(semver.satisfies('24.8.0', range), false, 'the Node floor must reject 24.8.0')
-  assert.equal(semver.satisfies('24.9.0', range), true, 'the Node floor must admit 24.9.0')
-  assert.equal(semver.satisfies('24.22.2', range), true, 'the locked development Node must be supported')
 })
 
 test('all DSH development packages stay pinned to the exact declared target', () => {

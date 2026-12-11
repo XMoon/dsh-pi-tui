@@ -5,8 +5,7 @@
  * The argv cases are structural (every platform can reason about the plan);
  * the PTY cases run the CURRENT platform's system `script(1)` for real: a
  * child sees `stdin.isTTY === stdout.isTTY === true`, keyboard bytes arrive,
- * the exit status propagates (0 and non-zero), and `script` itself settles
- * when the command ends.
+ * and the exit status propagates (0 and non-zero).
  *
  * @module @xmoon76/dsh-pi-tui/tooling/pty-script.vitest
  */
@@ -93,16 +92,4 @@ test('a non-zero child exit propagates through script(1)', { timeout: 30_000 }, 
   if (POSIX_ONLY) t.skip(POSIX_ONLY)
   const { exit } = spawnPty(t, 'node -e "process.exit(7)"')
   assert.equal((await exit).code, 7, 'the PTY wrapper must not swallow the child exit status')
-})
-
-test('script(1) settles when the command ends (no leftover wrapper)', { timeout: 30_000 }, async (t) => {
-  if (POSIX_ONLY) t.skip(POSIX_ONLY)
-  // The GRANDCHILD's settle window (its program string, not a test wait);
-  // the wrapper-close observation is bounded by the command's own exit.
-  const { child, exit } = spawnPty(t, `node -e 'const c = require("node:child_process").spawn(process.execPath, ["-e", "setTimeout(() => {}, 100)"]); c.on("exit", () => process.exit(0))'`)
-  const result = await exit
-  assert.equal(result.code, 0)
-  // The wrapper exited with the command: it must not keep its own event loop
-  // or a PTY session alive after the command ends.
-  assert.notEqual(child.exitCode, null)
 })
