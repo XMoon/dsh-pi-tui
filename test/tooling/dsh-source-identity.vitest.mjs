@@ -450,7 +450,7 @@ test('source pack declares its Windows publication boundary', () => {
   assert.equal(sourcePackPlatformSupported('darwin'), true)
 })
 
-test('source identity validates exact checkout SHA and both package versions', (t) => {
+test('source identity accepts the exact clean checkout and rejects mismatched origin, ref and package identity', (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
   const directory = sourceCheckout(life)
   const head = git(directory, 'rev-parse', 'HEAD')
@@ -458,19 +458,31 @@ test('source identity validates exact checkout SHA and both package versions', (
   assert.equal(result.head, head)
   assert.equal(result.dirty, false)
   assert.equal(result.reproducible, true)
-})
 
-test('source identity rejects a branch or mismatched ref and version mismatch', (t) => {
-  const life = testLifecycle({ after: t.onTestFinished })
-  const directory = sourceCheckout(life)
-  const head = git(directory, 'rev-parse', 'HEAD')
   assert.throws(() => config('master'), /full 40-character/u)
   assert.throws(() => validateSourceIdentity(directory, config('b'.repeat(40)), { ci: true }), /SHA mismatch/u)
-  writeFileSync(join(directory, 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh-root', version: '0.1.3' }))
+  const origin = git(directory, 'remote', 'get-url', 'origin')
+  git(directory, 'remote', 'set-url', 'origin', 'https://github.com/example/not-deepseek-harness.git')
+  assert.throws(() => validateSourceIdentity(directory, config(head), { ci: true }), /repository remote mismatch/u)
+  git(directory, 'remote', 'set-url', 'origin', origin)
+
+  const rootPath = join(directory, 'package.json')
+  const cliPath = join(directory, 'apps', 'cli', 'package.json')
+  const root = readFileSync(rootPath)
+  const cli = readFileSync(cliPath)
+  writeFileSync(rootPath, JSON.stringify({ name: '@deepseek-ai/not-harness', version: VERSION }))
+  assert.throws(() => validateSourceIdentity(directory, config(head), { ci: true }), /root package name mismatch/u)
+  writeFileSync(rootPath, root)
+  writeFileSync(rootPath, JSON.stringify({ name: '@deepseek-ai/dsh-root', version: '0.1.3' }))
   assert.throws(() => validateSourceIdentity(directory, config(head), { ci: true }), /root version mismatch/u)
-  writeFileSync(join(directory, 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh-root', version: VERSION }))
-  writeFileSync(join(directory, 'apps', 'cli', 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh', version: '0.1.3' }))
+  writeFileSync(rootPath, root)
+  writeFileSync(cliPath, JSON.stringify({ name: '@deepseek-ai/dsh', version: '0.1.3' }))
   assert.throws(() => validateSourceIdentity(directory, config(head), { ci: true }), /CLI version mismatch/iu)
+  writeFileSync(cliPath, cli)
+  const restored = validateSourceIdentity(directory, config(head), { ci: true })
+  assert.equal(restored.head, head)
+  assert.equal(restored.dirty, false)
+  assert.equal(restored.reproducible, true)
 })
 
 test('dirty source is a warning locally but a CI failure', (t) => {

@@ -371,17 +371,6 @@ function ensureEnvrcShim(context) {
   }
 }
 
-/**
- * Convenience writer (test/diagnostic surface): env file plus the .envrc
- * shim when absent. It is NOT transactional — production commits go
- * through commitDevelopmentState(), which owns rollback; use
- * writeDevelopmentEnvironmentFile() as its env step.
- */
-function writeDevelopmentEnvironment(context, distributionPath = undefined, options = {}) {
-  writeDevelopmentEnvironmentFile(context, distributionPath, options)
-  ensureEnvrcShim(context)
-}
-
 function cachePackPath(context) {
   if (context.sourcePack === undefined) fail('source context has no exact source pack path')
   return context.sourcePack
@@ -1172,14 +1161,11 @@ export const _test = {
   releaseDirectoryLock,
   sourceDistribution,
   sourcePackCommandArgs,
-  writeDevelopmentEnvironment,
   writeDevelopmentEnvironmentFile,
   ensureEnvrcShim,
   existingCachePath,
-  reapStaleLock,
   tryCachedDistribution,
   stateCoreMatches,
-  assertHarnessCheckout,
   ensureHarnessCheckout,
   ensureHarnessRepository,
   ensureHarnessWorktree,
