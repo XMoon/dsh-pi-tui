@@ -136,57 +136,6 @@ test('a scrolled draft drops the editor prompt (top row is a continuation)', asy
   assert.equal((view.match(/❯/g) ?? []).length, 0, 'a scrolled draft must not show a floating prompt:\n${view}')
 })
 
-test('notify survives repaints and clears on fresh user input', async () => {
-  const { vt, app } = startApp()
-  app.notify('resume failed')
-  await vt.waitForRender()
-  let view = vt.getViewport().join('\n')
-  assert.ok(view.includes('resume failed'), `notify line missing:\n${view}`)
-  // A repaint (e.g. a streaming frame in an active session) must not flash
-  // the notice away — that made every error block unreadable.
-  app.setTranscript([])
-  await vt.waitForRender()
-  view = vt.getViewport().join('\n')
-  assert.ok(view.includes('resume failed'), `repaint must not clear the notify:\n${view}`)
-  // Fresh user input supersedes the notice.
-  vt.sendInput('hello')
-  vt.sendInput('\r')
-  await vt.waitForRender()
-  view = vt.getViewport().join('\n')
-  assert.ok(!view.includes('resume failed'), `submit must clear the notify:\n${view}`)
-})
-
-test('notify is transient: cleared by its auto-clear timeout', async () => {
-  const vt = new VirtualTerminal(80, 24)
-  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, { notifyDurationMs: 200 })
-  app.start()
-
-  startedApps.add(app)
-  app.notify('transient note')
-  await new Promise(resolve => setTimeout(resolve, 40))
-  await vt.waitForRender()
-  assert.ok(vt.getViewport().join('\n').includes('transient note'), 'notify line missing before timeout')
-  await new Promise(resolve => setTimeout(resolve, 300))
-  await vt.waitForRender()
-  assert.ok(!vt.getViewport().join('\n').includes('transient note'), 'notify line survived its timeout')
-})
-
-test('notify defaults to info and errors opt in explicitly', async () => {
-  const { vt, app } = startApp()
-  // The default kind is info (dim ℹ) — informational notices are the common
-  // case; failures pass 'error' explicitly (red ✗).
-  app.notify('steering 2 messages')
-  await vt.waitForRender()
-  let view = vt.getViewport().join('\n')
-  assert.ok(view.includes('ℹ steering 2 messages'), `default info notify missing:\n${view}`)
-  assert.ok(!view.includes('✗'), `default notify must not render as an error:\n${view}`)
-  // Explicit error kind keeps the red ✗ style.
-  app.notify('resume failed', 'error')
-  await vt.waitForRender()
-  view = vt.getViewport().join('\n')
-  assert.ok(view.includes('✗ resume failed'), `error-style notify missing:\n${view}`)
-})
-
 test('tool cards present through the real registry: read shows the relativized path', async (t) => {
   const life = testLifecycle(t)
   // A real workspace with a real file under a src/ subdirectory.
@@ -714,106 +663,6 @@ test('overlay frame borders stay aligned when content is narrower than the panel
   assert.ok(box.length >= 4, `frame too small:\n${box.join('\n')}`)
   const widths = new Set(box.map(line => line.length))
   assert.equal(widths.size, 1, `frame rows must match the border width:\n${box.join('\n')}`)
-})
-
-test('fixed-width overlays fill the declared width: no border-external mask region', async () => {
-  // M1 (plan §4): a framed overlay that declares a fixed width must fill
-  // that width (Frame(child, true)), otherwise the compositor pads the
-  // remaining columns with spaces — the "black mask" beside the border.
-  const run = async (columns: number): Promise<void> => {
-    const vt = new VirtualTerminal(columns, 24)
-    const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} })
-    app.start()
-
-    startedApps.add(app)
-    app.openTaskBrowser(
-      [{ value: 'job:1', label: 'bash · build', status: 'running', startedAt: Date.now(), group: 'jobs' }],
-      () => 'close',
-      () => {},
-      { mode: 'full', header: 'tasks', width: 72, maxHeight: 16 },
-    )
-    await vt.waitForRender()
-    const strip = (line: string): string => line.replace(/\x1b\[[0-9;]*m/g, '').replace(/\s+$/, '')
-    const lines = vt.getViewport().map(strip)
-    const rowIndex = lines.findIndex(line => line.includes('bash · build'))
-    assert.ok(rowIndex >= 0, `task row missing at ${columns} cols:\n${lines.join('\n')}`)
-    let top = rowIndex
-    while (top > 0 && !lines[top]!.includes('╭')) top -= 1
-    let bottom = rowIndex
-    while (bottom < lines.length - 1 && !lines[bottom]!.includes('╰')) bottom += 1
-    const box = lines.slice(top, bottom + 1)
-    // The declared width is clamped to the terminal width by the
-    // compositor; the FRAME's border must span exactly that width on every
-    // row. Before M1 the frame hugged its content (e.g. 39 cols) while the
-    // overlay still occupied the declared 72 — the compositor padded the
-    // gap, and the border's right edge sat far short of the overlay edge
-    // (the black mask). The right-border position is the detector.
-    // B4-B: full mode keeps the 1-cell margin each side, so the resolved
-    // width is min(declared, columns - 2).
-    const declared = Math.min(72, columns - 2)
-    const left = box[0]!.indexOf('╭')
-    assert.ok(left >= 0, `top border missing:\n${box.join('\n')}`)
-    for (const line of box) {
-      // The right border glyph must sit exactly at left + declared - 1.
-      assert.equal(line[left + declared - 1], line[left] === '╭' ? '╮' : line[left] === '╰' ? '╯' : '│',
-        `frame right edge must sit at column ${left + declared - 1} (declared ${declared}) at ${columns} cols:\n${box.join('\n')}`)
-    }
-    app.dispose()
-  }
-  for (const cols of [40, 80, 120, 200]) await run(cols)
-})
-
-test('a fixed-width overlay keeps its frame geometry across fullscreen, resize and theme switches', async () => {
-  const vt = new VirtualTerminal(80, 24)
-  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} })
-  app.start()
-
-  startedApps.add(app)
-  const openBrowser = (): void => {
-    app.openTaskBrowser(
-      [{ value: 'job:1', label: 'bash · build', status: 'running', startedAt: Date.now(), group: 'jobs' }],
-      () => 'close',
-      () => {},
-      { mode: 'full', header: 'tasks', width: 72, maxHeight: 16 },
-    )
-  }
-  const assertRightEdge = (label: string): void => {
-    const strip = (line: string): string => line.replace(/\x1b\[[0-9;]*m/g, '').replace(/\s+$/, '')
-    const lines = vt.getViewport().map(strip)
-    const rowIndex = lines.findIndex(line => line.includes('bash · build'))
-    assert.ok(rowIndex >= 0, `${label}: task row missing:\n${lines.join('\n')}`)
-    let top = rowIndex
-    while (top > 0 && !lines[top]!.includes('╭')) top -= 1
-    let bottom = rowIndex
-    while (bottom < lines.length - 1 && !lines[bottom]!.includes('╰')) bottom += 1
-    const box = lines.slice(top, bottom + 1)
-    const left = box[0]!.indexOf('╭')
-    for (const line of box) {
-      const expectedRight = line[left] === '╭' ? '╮' : line[left] === '╰' ? '╯' : '│'
-      assert.equal(line[left + 71], expectedRight,
-        `${label}: frame right edge must sit at column ${left + 71} (declared 72):\n${box.join('\n')}`)
-    }
-  }
-  openBrowser()
-  await vt.waitForRender()
-  assertRightEdge('regular')
-  // Fullscreen hides existing overlays (the surface migration clears the
-  // stack), so the browser is opened again under the alt screen — the same
-  // compositor contract applies there.
-  app.setFullscreen(true)
-  await vt.waitForRender()
-  openBrowser()
-  await vt.waitForRender()
-  assertRightEdge('fullscreen')
-  // Resize while the overlay is up: the frame re-renders at the new width.
-  vt.resize(100, 30)
-  await vt.waitForRender()
-  assertRightEdge('post-resize')
-  // Palette switches do not disturb the geometry.
-  app.applyTheme('light')
-  await vt.waitForRender()
-  assertRightEdge('light theme')
-  app.stop()
 })
 
 function diffCallArgs(): string {
@@ -1653,28 +1502,6 @@ test('a nonCapturing overlay keeps other Host shortcuts live (Ctrl+F search)', a
   assert.equal(app.overlayGraphState().handles, before + 1,
     'the Host search shortcut must still fire under a nonCapturing overlay')
   app.stop()
-})
-
-test('a narrow short terminal prefers Esc back over the Stop hint', async () => {
-  const { vt, app } = startApp()
-  // One content row AND a width too small for `S stop · Esc back`: the full
-  // hint word-wraps, and its first line is all Stop — the close/back verb
-  // must win instead.
-  vt.resize(20, 2)
-  await vt.waitForRender()
-  const view = (): string => vt.getViewport().map(stripTerminalSequences).join('\n')
-  app.openOutputViewer({
-    title: 'job detail',
-    initial: 'body',
-    refresh: () => 'body',
-    onStop: () => {},
-    canStop: () => true,
-    closeHint: 'back',
-  })
-  await vt.waitForRender()
-  assert.ok(view().includes('Esc back'), `the close/back verb must survive a narrow short terminal:\n${view()}`)
-  assert.ok(!view().includes('stop'), `Stop must degrade away first:\n${view()}`)
-  app.dispose()
 })
 
 // ── PR2 composer submission hold (renderer contract) ───────────────────────

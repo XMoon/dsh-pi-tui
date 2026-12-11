@@ -57,6 +57,12 @@ test('mounted footer retains model and workspace when partial usage updates arri
   // TPS plan PR-3: the default speed placement shows the labelled pair, so a
   // measured-zero recent rate still renders beside the whole-Session figure.
   assert.ok(view.includes('↑1.2k ↓3.4k  TTFB 8.1s  R5 0 · All 44 tok/s'), `stats line missing:\n${view}`)
+  app.setFooterPreset('compact')
+  const compact = await viewport(vt)
+  assert.ok(compact.includes('[opencode-go/deepseek-v4-flash]'))
+  assert.ok(!compact.includes('TTFB 8.1s'))
+  app.setFooterPreset('full')
+  assert.ok((await viewport(vt)).includes('TTFB 8.1s'))
 })
 
 test('plan mode hints the EMPTY composer draft and never a non-empty or pending-mislabeled one', async () => {
@@ -180,10 +186,13 @@ test('Welcome invites the first message until actual facts arrive, and reflows a
       assert.ok(rows.findIndex(row => row.includes('dsh-pi-tui') && !row.includes('🐋')) > rows.findIndex(hasWhale))
     }
   }
-  app.setWelcomeCard({ cwd: '/ws', sessionId: 'session-absent-fact', version: '0.1.0' })
-  const view = await viewport(vt)
-  assert.ok(view.includes('session-absent-fact'))
-  assert.ok(!/unconfigured|no model|model[ \t]*\S|preset[ \t]*\S/.test(view))
+  app.setWelcomeCard({ cwd: '/ws', sessionId: 'sess1', version: '0.1.0' })
+  for (const width of [100, 23, 20]) {
+    vt.resize(width, 24)
+    const view = await viewport(vt)
+    assert.ok(view.includes('sess1'))
+    assert.ok(!/unconfigured|no model|model[ \t]*\S|preset[ \t]*\S/.test(view))
+  }
 })
 
 test('Working animates in the active surface, follows icon changes, and removes its row when idle', async () => {
@@ -425,4 +434,102 @@ test('live theme switch recolors every surface while the content stays identical
   app.applyTheme('dark')
   app.setWorking(false)
   app.stop()
+})
+
+test('notices preserve their severity through repaint and retire on input or expiration', async () => {
+  const vt = new VirtualTerminal(80, 24)
+  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, { notifyDurationMs: 1000 })
+  app.start()
+  startedApps.add(app)
+  app.notify('steering 2 messages')
+  assert.ok((await viewport(vt)).includes('ℹ steering 2 messages'))
+  app.notify('resume failed', 'error')
+  assert.ok((await viewport(vt)).includes('✗ resume failed'))
+  app.setTranscript([])
+  assert.ok((await viewport(vt)).includes('✗ resume failed'))
+  vt.sendInput('hello')
+  vt.sendInput('\r')
+  assert.ok(!(await viewport(vt)).includes('resume failed'))
+
+  app.notify('transient note')
+  assert.ok((await viewport(vt)).includes('ℹ transient note'))
+  await vi.waitFor(async () => {
+    assert.ok(!(await viewport(vt)).includes('transient note'))
+  }, { timeout: 2000 })
+})
+
+test('a fixed-width task overlay fills its resolved width across screen, resize and theme changes', async () => {
+  const { vt, app } = startApp(80, 24)
+  const openBrowser = (): void => {
+    app.openTaskBrowser(
+      [{ value: 'job:1', label: 'bash · build', status: 'running', startedAt: Date.now(), group: 'jobs' }],
+      () => 'close',
+      () => {},
+      { mode: 'full', header: 'tasks', width: 72, maxHeight: 16 },
+    )
+  }
+  const assertRightEdge = (label: string, width = 72): void => {
+    const strip = (line: string): string => line.replace(/\x1b\[[0-9;]*m/g, '').replace(/\s+$/, '')
+    const lines = vt.getViewport().map(strip)
+    const rowIndex = lines.findIndex(line => line.includes('bash · build'))
+    assert.ok(rowIndex >= 0, `${label}: task row missing:\n${lines.join('\n')}`)
+    let top = rowIndex
+    while (top > 0 && !lines[top]!.includes('╭')) top -= 1
+    let bottom = rowIndex
+    while (bottom < lines.length - 1 && !lines[bottom]!.includes('╰')) bottom += 1
+    const box = lines.slice(top, bottom + 1)
+    const left = box[0]!.indexOf('╭')
+    for (const line of box) {
+      const expectedRight = line[left] === '╭' ? '╮' : line[left] === '╰' ? '╯' : '│'
+      assert.equal(line[left + width - 1], expectedRight,
+        `${label}: frame right edge must sit at column ${left + width - 1} (declared ${width}):\n${box.join('\n')}`)
+    }
+  }
+  openBrowser()
+  await vt.waitForRender()
+  assertRightEdge('regular')
+  for (const columns of [40, 120, 200, 80]) {
+    vt.resize(columns, 24)
+    await vt.waitForRender()
+    assertRightEdge(`regular ${columns} columns`, Math.min(72, columns - 2))
+  }
+  // Fullscreen hides existing overlays (the surface migration clears the
+  // stack), so the browser is opened again under the alt screen — the same
+  // compositor contract applies there.
+  app.setFullscreen(true)
+  await vt.waitForRender()
+  openBrowser()
+  await vt.waitForRender()
+  assertRightEdge('fullscreen')
+  // Resize while the overlay is up: the frame re-renders at the new width.
+  vt.resize(100, 30)
+  await vt.waitForRender()
+  assertRightEdge('post-resize')
+  // Palette switches do not disturb the geometry.
+  app.applyTheme('light')
+  await vt.waitForRender()
+  assertRightEdge('light theme')
+  app.stop()
+})
+
+test('a narrow short terminal prefers Esc back over the Stop hint', async () => {
+  const { vt, app } = startApp(80, 24)
+  // One content row AND a width too small for `S stop · Esc back`: the full
+  // hint word-wraps, and its first line is all Stop — the close/back verb
+  // must win instead.
+  vt.resize(20, 2)
+  await vt.waitForRender()
+  const view = (): string => vt.getViewport().join('\n')
+  app.openOutputViewer({
+    title: 'job detail',
+    initial: 'body',
+    refresh: () => 'body',
+    onStop: () => {},
+    canStop: () => true,
+    closeHint: 'back',
+  })
+  await vt.waitForRender()
+  assert.ok(view().includes('Esc back'), `the close/back verb must survive a narrow short terminal:\n${view()}`)
+  assert.ok(!view().includes('stop'), `Stop must degrade away first:\n${view()}`)
+  app.dispose()
 })

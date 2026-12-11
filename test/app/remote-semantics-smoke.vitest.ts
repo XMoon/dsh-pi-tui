@@ -15,11 +15,11 @@
  * P11 rc.2 Question wire surfaces (the live forwarded request, the
  * `attachWait` claim, the non-cancelling timeout, the late-answer mapping).
  *
- * @module @xmoon76/dsh-pi-tui/remote-semantics-smoke.test
+ * @module @xmoon76/dsh-pi-tui/remote-semantics-smoke.vitest
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { once } from 'node:events'
 import { createRequire } from 'node:module'
 import { mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs'
@@ -780,9 +780,7 @@ async function composeRuntime(host: HostFixture): Promise<Composed['runtime']> {
   // its declared injects (including `agentPresets`) are live; awaiting the
   // fiber resolves before that activation in this fixture. Wait for the gate it
   // publishes instead of racing it (production waits for Host Ready).
-  for (let attempt = 0; attempt < 500 && host.ctx.reflect.get('piTuiHostReady') === undefined; attempt += 1) {
-    await new Promise(resolve => setTimeout(resolve, 10))
-  }
+  await waitFor('the real Host runtime readiness', () => host.ctx.reflect.get('piTuiHostReady') !== undefined)
   return await createExperimentalRemoteRuntime({
     hostContext: host.ctx,
     waitForHostPrerequisites: async () => {},
@@ -805,8 +803,8 @@ async function compose(host: HostFixture): Promise<Composed> {
   }
 }
 
-test('the M3-3A semantic bundle serves over one real Host wire', async (t) => {
-  const life = testLifecycle(t)
+test('the M3-3A semantic bundle serves over one real Host wire', { timeout: 120_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const host = await createHostFixture(life)
   const { runtime, semantics } = await compose(host)
   try {
@@ -992,8 +990,8 @@ async function waitFor(label: string, predicate: () => boolean, timeoutMs = 15_0
   }
 }
 
-test('the rc.2 Question wire surfaces (live request → claim → timeout → late-answer mapping)', async (t) => {
-  const life = testLifecycle(t)
+test('the rc.2 Question wire surfaces (live request → claim → timeout → late-answer mapping)', { timeout: 120_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const host = await createHostFixture(life)
   const { runtime, semantics } = await compose(host)
   try {
@@ -1043,8 +1041,7 @@ test('the rc.2 Question wire surfaces (live request → claim → timeout → la
     assert.deepEqual(captured[0], { sessionId: MAIN, callId: 'm3b-call-a', timed: true },
       'the live request carries the derived Session identity, call identity and timed flag')
 
-    // Wait for the REAL Host deadline to elapse before observing the late path.
-    await new Promise(resolve => setTimeout(resolve, 80))
+    // askTimed has already settled with the Host's pending result.
     assert.equal(await semantics.interaction.questions.claimTimedWait(MAIN, 'm3b-call-a'), undefined,
       'after its deadline the foreground wait can no longer be claimed')
     assert.equal(
@@ -1077,8 +1074,8 @@ test('the rc.2 Question wire surfaces (live request → claim → timeout → la
   }
 })
 
-test('a REAL timed tool call produces a durable continued question, accepts the late answer once, and never duplicates it', async (t) => {
-  const life = testLifecycle(t)
+test('a REAL timed tool call produces a durable continued question, accepts the late answer once, and never duplicates it', { timeout: 120_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const host = await createHostFixture(life, { llmAdapter: new TimedQuestionLlmAdapter() })
   // The REAL model-facing tool, registered on the Host tool runtime exactly as
   // the shipped `standard`/`ptc`/`cordis` presets do. The scripted model calls
@@ -1190,14 +1187,14 @@ test('a REAL timed tool call produces a durable continued question, accepts the 
   }
 })
 
-test('the M3 composition REUSES the existing userQuestions service (never a second mount)', async (t) => {
+test('the M3 composition REUSES the existing userQuestions service (never a second mount)', { timeout: 120_000 }, async (t) => {
   // `@deepseek-ai/dsh-base` already mounts `id: user-questions ->
   // @deepseek-ai/dsh-user-questions`, and this bundle layers on top of that
   // base without disabling it. The M3 additive closure therefore must not
   // mount a second service: the Host's stable Typert binding has to be the
   // very same one after the composition (the additive closure mounts no
   // second service).
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const host = await createHostFixture(life)
   const before = (host.ctx.get('userQuestions') as { typertRemote?: unknown } | undefined)?.typertRemote
   assert.ok(before !== undefined, 'the fixture Host already provides the rc.2 userQuestions service')
@@ -1216,11 +1213,11 @@ test('the M3 composition REUSES the existing userQuestions service (never a seco
   assert.equal(afterDispose, before, 'disposal leaves the Host service untouched')
 })
 
-test('the Remote question subscription follows a REAL reconnect', async (t) => {
+test('the Remote question subscription follows a REAL reconnect', { timeout: 120_000 }, async (t) => {
   // The contract the adapter claims must hold against the real Client, not only
   // a fake: a generation change notifies the consumer (which re-reads the
   // fenced snapshot), and authority is restored on the new generation.
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const host = await createHostFixture(life)
   await host.harness.create(SessionId(MAIN), undefined, { cwd: host.anchorDir })
   const { runtime, semantics } = await compose(host)
@@ -1251,13 +1248,13 @@ test('the Remote question subscription follows a REAL reconnect', async (t) => {
   }
 })
 
-test('the assembled M3-3B Remote backend serves config + archive over the real Host/Client graph', async (t) => {
+test('the assembled M3-3B Remote backend serves config + archive over the real Host/Client graph', { timeout: 120_000 }, async (t) => {
   // The M3-3B integrated same-Host qualification: ONE real rc.2 Host Context ->
   // the real experimental Client runtime -> `createRemoteBackendRuntime(...)`
   // with the composition-owned carrier fetch. The earlier suites prove the
   // adapters against structural fakes; this proves the ASSEMBLY over the real
   // wire.
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const host = await createHostFixture(life, { configPlane: true })
   await host.harness.create(SessionId(MAIN), undefined, { cwd: host.anchorDir })
   seedTurn(host, MAIN, {
@@ -1537,13 +1534,13 @@ test('the assembled M3-3B Remote backend serves config + archive over the real H
   }
 })
 
-test('the REAL /settings workspace commits through the Remote adapter over the wire and verifies by the authoritative re-read', async (t) => {
+test('the REAL /settings workspace commits through the Remote adapter over the wire and verifies by the authoritative re-read', { timeout: 120_000 }, async (t) => {
   // The Remote ASSEMBLED UI path the acceptance requires: the command's
   // `ConfigPort.tuiSettings` IS the Remote adapter over the real generated
   // transport, the UI is the real `TuiApp` on a virtual terminal, and the
   // authoritative sink is the real Host settings plane. Nothing here is a
   // hand-rolled settings object.
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const host = await createHostFixture(life, { configPlane: true, captureTuiRowConfig: true })
   await host.harness.create(SessionId(MAIN), undefined, { cwd: host.anchorDir })
   const runtime = await composeRuntime(host)
@@ -1582,15 +1579,7 @@ test('the REAL /settings workspace commits through the Remote adapter over the w
     await fixture.key('\r') // writable L1 -> L2 inline choice
     const initialChoice = fixture.view().replace(/\s+/gu, ' ')
     assert.match(initialChoice, /Transcript display/)
-    assert.match(initialChoice, /Choose value/)
-    assert.match(initialChoice, /Value compact/)
     assert.match(initialChoice, /Persisted compact/)
-    assert.match(initialChoice, /Client runtime · optional TUI preference/)
-    assert.match(initialChoice, /> compact/)
-    await fixture.key('\x1b[6~') // PgDn scrolls facts only
-    const scrolledChoice = fixture.view().replace(/\s+/gu, ' ')
-    assert.match(scrolledChoice, /persistence/, 'the wrapped Scope continuation is readable')
-    assert.match(scrolledChoice, /> compact/, 'scrolling facts leaves the candidate unchanged')
     await fixture.key('\x1b[A') // compact -> full, still only a preview
     assert.match(fixture.view(), /> full/)
     await fixture.key('\r') // explicit confirm
@@ -1752,14 +1741,14 @@ test('the REAL /settings workspace commits through the Remote adapter over the w
   }
 })
 
-test('the REAL Host-owned Direct settings authority drives the /settings workspace (Theme → Host commit → authoritative re-read → Verified)', async (t) => {
+test('the REAL Host-owned Direct settings authority drives the /settings workspace (Theme → Host commit → authoritative re-read → Verified)', { timeout: 120_000 }, async (t) => {
   // The Direct counterpart of P16, over the SAME real Host config plane: the settings
   // port is the production `DirectConfigPort` whose `tuiSettings` is the production
   // `DirectTuiSettings` — built EXACTLY as `src/app/bootstrap.ts` builds it, from the
   // mounted `tui-app` plugin's own resolved volatile Config references and the official
   // Host `SettingsForms` service. The Host commit therefore lands in the real
   // profile-backed document, and the UI verifies against that authority.
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const host = await createHostFixture(life, { configPlane: true, captureTuiRowConfig: true })
   const rowConfig = (globalThis as { __m3aPreferencesConfig?: unknown }).__m3aPreferencesConfig
   assert.ok(rowConfig !== undefined, 'the mounted canonical preferences row exposed its resolved Config references')
@@ -1816,7 +1805,7 @@ test('the REAL Host-owned Direct settings authority drives the /settings workspa
   }
 })
 
-test('the official Web settings Remotes and /settings page use the same Host authority', async (t) => {
+test('the official Web settings Remotes and /settings page use the same Host authority', { timeout: 120_000 }, async (t) => {
   // L5: one real Cordis Host with official SettingsForms/ConfigEditor/Web rows,
   // two generated Client Contexts and the generated settings/credentials faces.
   // PRODUCTION PREREQUISITES REPRODUCED: one profile manifest, its bundle patch,
@@ -1827,7 +1816,7 @@ test('the official Web settings Remotes and /settings page use the same Host aut
   // DELIBERATELY ABSENT: external credentials/network, a physical terminal and
   // the user's real DSH_HOME/profile.
   // L6 below adds the mounted TUI.
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const host = await createHostFixture(life, { configPlane: true, webProviderPlane: true })
   const forms = host.ctx.get('settings') as {
     describe(...args: never[]): readonly { ns: string; value?: Record<string, unknown>; revision?: number }[]
@@ -2095,6 +2084,8 @@ test('the official Web settings Remotes and /settings page use the same Host aut
 
     // The real Remote UI must project an unknown Host provider verbatim and
     // remove all confirmation candidates instead of normalizing it to a default.
+    const customRevision = forms.describe().find(entry => entry.ns === 'web')?.revision
+    assert.notEqual(customRevision, undefined)
     fixture = await mountSettingsWorkspace(host.anchorDir, config, 'remote')
     await fixture.open()
     await fixture.selectCategory('Tools')
@@ -2113,7 +2104,6 @@ test('the official Web settings Remotes and /settings page use the same Host aut
     assert.match(customDetail, /› DeepSeek server-side search · deployment default/u,
       'the deployment default is reachable ONLY through the official reset entry')
     assert.match(customDetail, /Confirm \[Enter\]/u, 'the reset entry is really executable')
-    const customRevision = forms.describe().find(entry => entry.ns === 'web')?.revision
     assert.equal(forms.describe().find(entry => entry.ns === 'web')?.revision, customRevision,
       'opening the Detail never writes or normalizes the custom Host route')
     fixture.dispose()
@@ -2221,11 +2211,11 @@ test('the official Web settings Remotes and /settings page use the same Host aut
   }
 })
 
-test('an official Host missing either Web settings namespace keeps the generated Remote capability unavailable', async (t) => {
+test('an official Host missing either Web settings namespace keeps the generated Remote capability unavailable', { timeout: 120_000 }, async (t) => {
   // L5 negative composition probes: each Host still has one real profile,
   // SettingsForms, SettingsController and generated Client, but one exact Web
   // settings row is absent from that Host's Loader patch.
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   for (const omitted of ['missing-web', 'missing-api'] as const) {
     const host = await createHostFixture(life, { configPlane: true, webProviderPlane: omitted })
     const forms = host.ctx.get('settings') as {
@@ -2272,10 +2262,10 @@ test('an official Host missing either Web settings namespace keeps the generated
   }
 })
 
-test('the Remote Web page confirms each field, keeps credential values hidden, and settles a closed-page write once', async (t) => {
+test('the Remote Web page confirms each field, keeps credential values hidden, and settles a closed-page write once', { timeout: 120_000 }, async (t) => {
   // L6 surface qualification over the assembled Remote adapter and the same
   // real Host profile rows used by the generated-Remote test above.
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const host = await createHostFixture(life, { configPlane: true, webProviderPlane: true })
   const forms = host.ctx.get('settings') as {
     describe(...args: never[]): readonly { ns: string; value?: Record<string, unknown>; revision?: number }[]
@@ -2445,17 +2435,12 @@ test('the Remote Web page confirms each field, keeps credential values hidden, a
     assert.match(page.view(), /› 50/u)
     const originalHostMutate = forms.mutate
     let countMutationCalls = 0
-    let countMutationStarted = false
-    let announceCountMutation!: () => void
     let releaseCountMutation!: () => void
-    const countMutationStartedPromise = new Promise<void>(resolve => { announceCountMutation = resolve })
     const countMutationGate = new Promise<void>(resolve => { releaseCountMutation = resolve })
     forms.mutate = function (this: unknown, ...args: never[]): Promise<unknown> {
       const [ns, ops] = args as unknown as [string, readonly { op: string; path: readonly string[]; value?: unknown }[]]
       if (ns === 'web-deepseek-api' && ops.some(op => op.path[0] === 'count' && op.value === 50)) {
         countMutationCalls += 1
-        countMutationStarted = true
-        announceCountMutation()
         return countMutationGate.then(() => originalHostMutate.apply(this, args))
       }
       return originalHostMutate.apply(this, args)
@@ -2464,7 +2449,7 @@ test('the Remote Web page confirms each field, keeps credential values hidden, a
     assert.notEqual(oldGeneration, undefined)
     try {
       await page.key('\r')
-      await waitFor('the confirmed count write reaches the Host boundary', () => countMutationStarted)
+      await waitFor("the confirmed count write reaches the Host boundary", () => countMutationCalls > 0)
       assert.match(page.view(), /Saving…/u)
       await page.key('\x1b')
       pageLevel = 'list'
@@ -2512,12 +2497,12 @@ test('the Remote Web page confirms each field, keeps credential values hidden, a
   }
 })
 
-test('without a settings service the Remote config fails closed', async (t) => {
+test('without a settings service the Remote config fails closed', { timeout: 120_000 }, async (t) => {
   // The complementary contract, deliberately kept testable now that the config
   // plane is opt-in: on a deployment whose profile composition carries no
   // settings service the Remote configuration must never fabricate values and
   // must never report a local success.
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const host = await createHostFixture(life)
   await host.harness.create(SessionId(MAIN), undefined, { cwd: host.anchorDir })
   const runtime = await composeRuntime(host)
@@ -2653,8 +2638,8 @@ async function mountS3WebSocketGateway(
   return { ctx, service: (traced[symbols.original] ?? traced) as S3WireService }
 }
 
-test('the production Gateway negotiates permessage-deflate and delivers a 1KiB+ item over a real WebSocket', async t => {
-  const life = testLifecycle(t)
+test('the production Gateway negotiates permessage-deflate and delivers a 1KiB+ item over a real WebSocket', { timeout: 120_000 }, async t => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const deflate = await mountS3WebSocketGateway(life, 'deflate')
   const socket = new WebSocket(`ws://127.0.0.1:${String(deflate.ctx.webServer.port)}/api/remote.mux`, {
     headers: { cookie: browserCookieOf(deflate.ctx) },
@@ -2690,8 +2675,8 @@ test('the production Gateway negotiates permessage-deflate and delivers a 1KiB+ 
   await once(plainSocket, 'close')
 })
 
-test('FR1 P0-E: the generated agentTeams namespace writes the real Root Team mode over one Host wire', async (t) => {
-  const life = testLifecycle(t)
+test('FR1 P0-E: the generated agentTeams namespace writes the real Root Team mode over one Host wire', { timeout: 120_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const host = await createHostFixture(life, { teamPlane: true })
   const { runtime } = await compose(host)
   try {

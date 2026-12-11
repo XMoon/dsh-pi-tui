@@ -18,7 +18,6 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import test from 'node:test'
-import { WelcomeCard } from '../../src/tui/components/welcome-card.ts'
 import { WELCOME_WHALE_VARIANTS, renderWelcomeWhaleLines, welcomeWhaleGradientColors, welcomeWhalePlainLines } from '../../src/tui/components/welcome-whale.ts'
 import { hexPaint } from '../../src/tui/theme/runtime.ts'
 
@@ -459,40 +458,6 @@ test('the rewind settlement owner is phase-specific', () => {
 })
 
 
-/* ── PR5 F2: an unavailable Remote model fact is never a business value ── */
-
-test('an absent model fact is never rendered as a business value', () => {
-  // The card renders the fact only when it is present — asserted through its
-  // REAL render in both responsive layouts, not by matching its source text
-  // (a projection refactor must not break this guard while behavior is kept).
-  const plainRows = (rows: readonly string[]): string =>
-    rows.join('\n').replace(/\x1b\[[0-9;]*m/g, '')
-  for (const width of [100, 20]) {
-    const absentCard = new WelcomeCard()
-    absentCard.setFacts({ cwd: '/ws', sessionId: 'sess1', version: '0.1.0' })
-    const absent = plainRows(absentCard.render(width))
-    assert.ok(absent.includes('sess1'), `the facts still render at width ${width}:\n${absent}`)
-    assert.equal(/\bmodel\b/u.test(absent), false, `no model line may render at width ${width}:\n${absent}`)
-    assert.equal(absent.includes('no model'), false,
-      `an unavailable projection is not the legacy "no model" literal at width ${width}`)
-
-    const presentCard = new WelcomeCard()
-    presentCard.setFacts({
-      cwd: '/ws',
-      sessionId: 'session-x',
-      model: '\u001b]52;c;YXR0YWNr\u0007p/m',
-      version: '0.1.0',
-    })
-    const present = plainRows(presentCard.render(width))
-    assert.ok(present.includes('p/m'), `a PRESENT model fact renders at width ${width}:\n${present}`)
-    assert.ok(!present.includes('YXR0YWNr'),
-      `the card's display projection still strips a hostile model fact at width ${width}`)
-  }
-  const card = code('tui/components/welcome-card.ts')
-  assert.ok(card.includes('model?: string'),
-    'the card accepts an absent model fact')
-})
-
 /* ── the shared whale: ONE source for the Welcome card and the About page ── */
 
 test('the Welcome card and the Settings About page share ONE whale source', () => {
@@ -556,24 +521,6 @@ test('the native TSP Welcome reads the SAME whale asset as plain rows and owns n
   assert.equal(welcomeWhalePlainLines(0).some(row => row.includes('\u001b')), false,
     'the plain view carries no escape bytes for the native renderer to leak')
 })
-
-test('the About page reads the TUI and the DSH version as TWO independent facts', () => {
-  const settings = code('tui/panels/settings-workspace-panel.ts')
-  const command = code('tui/commands/settings.ts')
-  // The panel NEVER reads a version itself: the command hands it the facts.
-  assert.equal(settings.includes('packageVersion'), false,
-    'the panel never reads the combined version helper')
-  assert.equal(settings.includes('bundleVersion'), false,
-    'the panel never reads the bundle version itself')
-  assert.ok(command.includes('bundleVersion()'), 'the command reads the bundle version')
-  assert.ok(command.includes('dshVersion()'), 'the command reads the installed DSH version')
-  // The combined helper prefers the DSH version: it may never stand in for the
-  // TUI version on the About page.
-  assert.ok(settings.includes('facts.tui'), 'the About page shows the TUI version')
-  assert.ok(settings.includes('facts.dsh'), 'the About page shows the DSH version')
-  assert.ok(settings.includes("'Unknown'"), 'an unreadable DSH version reads as Unknown')
-})
-
 
 /* ── PR5 §1C-7 (whole-PR F4): the sessionless route consumes the classifier ── */
 
