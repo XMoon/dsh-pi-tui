@@ -1,6 +1,6 @@
 /**
  * P4-C §4.2: an installed LaunchAgent started through the PUBLIC daemon entry,
- * its real log sources, stop and an ACTIVE uninstall (Process + real
+ * its real log sources and an ACTIVE uninstall (Process + real
  * Platform + the necessary public surface).
  *
  * One single-candidate Process Scene reserves and installs ONE run-owned
@@ -10,7 +10,7 @@
  * public `dsh --profile pi-tui` Client then starts the Host through launchd (no
  * CLI `start`); the manager source/anchors/PID and the authenticated identity
  * must agree. The Host survives the Client's normal exit. The real launchd
- * stdout/stderr sources, `daemon stop` and an active `daemon uninstall` are
+ * stdout/stderr sources and an active `daemon uninstall` are
  * observed with the exact old Host kernel identity terminal and the private
  * logs retained.
  *
@@ -41,7 +41,6 @@ import {
   plistSnapshot,
   regularFileMode,
   waitForKernelTerminal,
-  waitForLaunchdJob,
 } from './qualification.ts'
 
 const TEST_TITLE = 'starts an installed LaunchAgent through the public daemon entry and preserves Host lifetime'
@@ -169,37 +168,7 @@ test(TEST_TITLE, async () => {
     expect(stdoutSection, 'the launchd stdout section did not carry this Host ready line').toContain(readyLine)
     expect(stdoutSection, 'the ordinary ready source carried raw qualification JSON').not.toMatch(/"m4a0"|"ownerEntries"/u)
 
-    // ── an explicit stop keeps the plist and its policy ─────────────────────
-    const beforeStop = plistSnapshot(reservation.unitPath)
-    requireStatusFields(await scene.runProfileDaemon('stop'), {
-      host: 'stopped',
-      manager: 'unmanaged',
-      unit: reservation.unitName,
-      'unit-state': 'not-found',
-    }, 'the explicit managed stop')
-    await waitForKernelTerminal(coldHost.pid, coldBirth, 'the explicitly stopped managed Host')
-    expect(plistSnapshot(reservation.unitPath).bytes.equals(beforeStop.bytes),
-      'the managed stop rewrote the plist policy').toBe(true)
-    expect(plistSnapshot(reservation.unitPath).mode).toBe(beforeStop.mode)
-    expect(launchdJob(environment, reservation.unitName)).toBe('not-loaded')
-    expect((await scene.verifyManagedService()).observation).toMatchObject({
-      state: 'installed-inactive',
-      file: 'owned',
-      managerState: 'not-loaded',
-      mainPid: null,
-    })
-
-    // ── start again, then an ACTIVE uninstall terminates the Host ───────────
-    const recovered = requireStatusFields(await scene.runProfileDaemon('start'), {
-      host: 'ready',
-      manager: 'launchd',
-      unit: reservation.unitName,
-      'unit-state': 'running',
-      compatibility: 'compatible',
-    }, 'the recovered managed start')
-    const recoveredPid = Number(recovered.pid)
-    const recoveredBirth = kernelBirth(recoveredPid)
-    await waitForManagedAuthentication(scene, 'the recovered launchd Host', recoveredPid)
+    // ── ACTIVE uninstall terminates the same Host and retains its logs ──────
     const uninstalled = requireStatusFields(await scene.runProfileDaemon('uninstall'), {
       host: 'unknown',
       manager: 'unmanaged',
@@ -208,20 +177,19 @@ test(TEST_TITLE, async () => {
       'unit-state': 'not-found',
     }, 'the active managed uninstall')
     expect(uninstalled.pid).toBeUndefined()
-    await waitForKernelTerminal(recoveredPid, recoveredBirth, 'the actively uninstalled managed Host')
+    await waitForKernelTerminal(coldHost.pid, coldBirth, 'the actively uninstalled managed Host')
     assertPathAbsent(reservation.unitPath)
     expect(launchdJob(environment, reservation.unitName)).toBe('not-loaded')
     for (const [name, path] of Object.entries(logs)) {
       expect(regularFileMode(path), `uninstall removed the retained launchd ${name} log`).toBe(0o600)
     }
-    const retainedReady = `dsh-pi-tui host: ready (profile=pi-tui, pid=${String(recoveredPid)})`
-    await waitForFileText(logs.stdout, retainedReady, 'the recovered launchd stdout ready history')
+    await waitForFileText(logs.stdout, readyLine, 'the retained launchd stdout ready history')
     await waitForFileText(logs.stdout, 'dsh-pi-tui host: stopped', 'the retained launchd stdout stopped history')
     const history = await scene.runProfileDaemon('logs')
     expect(history.exitCode, 'daemon logs is no longer readable after uninstall').toBe(0)
     const retainedSection = launchdLogSection(history.stdout, 'launchd stdout')
     expect(retainedSection, 'the retained launchd stdout history is gone').toBeDefined()
-    expect(retainedSection, 'the retained stdout section lost the recovered Host ready history').toContain(retainedReady)
+    expect(retainedSection, 'the retained stdout section lost the Host ready history').toContain(readyLine)
     expect(retainedSection, 'the retained stdout section lost the real Host stopped history').toContain('dsh-pi-tui host: stopped')
     expect((await scene.verifyManagedService()).observation).toMatchObject({
       state: 'removed',

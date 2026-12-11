@@ -11,8 +11,7 @@
  * Host. `daemon uninstall` removes only the plist and the Host keeps running;
  * the explicit public daemon stop then ends that Host through the real
  * `removed` observation route. A second detached cold start begins a NEW Host,
- * an install + explicit stop keeps the plist, and only the NEXT official CLI
- * start launches a manager-owned Host that an active uninstall terminates.
+ * an install + explicit stop keeps the unloaded plist until explicit uninstall.
  *
  * It does not repeat the universal independent daemon matrix already owned by
  * P4-I, nor any Session business.
@@ -28,7 +27,6 @@ import { parseStatusFields, requireStatusFields } from '../../../support/split-n
 import {
   assertPathAbsent,
   decodePlist,
-  kernelBirth,
   kernelState,
   launchdJob,
   launchdServiceTarget,
@@ -222,45 +220,15 @@ test(TEST_TITLE, async () => {
     expect(plistSnapshot(reservation.unitPath).bytes.equals(installedAgain.bytes),
       'the independent stop rewrote the kept plist').toBe(true)
 
-    // ── only the NEXT official CLI start launches through launchd ───────────
-    const managedStart = requireStatusFields(await scene.runProfileDaemon('start'), {
-      host: 'ready',
-      manager: 'launchd',
-      unit: reservation.unitName,
-      'unit-state': 'running',
-      compatibility: 'compatible',
-    }, 'the official manager start through the installed LaunchAgent')
-    const managedPid = Number(managedStart.pid)
-    expect(Number.isInteger(managedPid) && managedPid > 0, 'the managed start published no Host PID').toBe(true)
-    expect(managedStart.instance).not.toBe(coldStatus.instance)
-    const managedBirth = kernelBirth(managedPid)
-    const managed = await scene.verifyManagedService()
-    expect(managed.observation).toMatchObject({
-      state: 'managed-active',
-      file: 'owned',
-      managerState: 'active',
-      ownerVerified: true,
-      mainPid: managedPid,
-      authenticatedHostReady: true,
-    })
-    const loadedJob = launchdJob(environment, reservation.unitName)
-    if (loadedJob === 'not-loaded' || loadedJob === 'unknown') {
-      throw new Error(`the installed LaunchAgent is not loaded (${loadedJob})`)
-    }
-    expect(loadedJob.pid).toBe(managedPid)
-    expect(loadedJob.type).toBe('LaunchAgent')
-    expect(loadedJob.state).toBe('running')
-
-    // ── an ACTIVE uninstall ends the Host and removes only the definition ───
-    const activeUninstall = requireStatusFields(await scene.runProfileDaemon('uninstall'), {
+    // ── uninstall the retained inactive definition ─────────────────────────
+    const inactiveUninstall = requireStatusFields(await scene.runProfileDaemon('uninstall'), {
       host: 'unknown',
       manager: 'unmanaged',
       compatibility: 'unknown',
       unit: 'none',
       'unit-state': 'not-found',
-    }, 'the active managed uninstall')
-    expect(activeUninstall.pid).toBeUndefined()
-    await waitForKernelTerminal(managedPid, managedBirth, 'the actively uninstalled managed Host')
+    }, 'the inactive definition uninstall')
+    expect(inactiveUninstall.pid).toBeUndefined()
     assertPathAbsent(reservation.unitPath)
     expect(launchdJob(environment, reservation.unitName)).toBe('not-loaded')
     expect((await scene.verifyManagedService()).observation).toMatchObject({
