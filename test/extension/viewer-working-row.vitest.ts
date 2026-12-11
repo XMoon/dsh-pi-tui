@@ -13,7 +13,7 @@
 
 import assert from 'node:assert/strict'
 import { createAppLifecycleGuard } from '../support/app-lifecycle-guard.ts'
-import { afterEach, test } from 'node:test'
+import { afterEach, test } from 'vitest'
 import { Text, stripTerminalSequences } from '@xmoon76/pi-tui'
 import { ExtensionLedger } from '../../src/extension/internal/ledger.ts'
 import { SurfaceHost } from '../../src/extension/internal/surface-host.ts'
@@ -94,6 +94,13 @@ test('main running + child inactive: the child surface hides the Main working ro
   app.setBusy(true)
   assert.equal(host.state().session.busy, true, 'setBusy keeps reporting the LIVE session')
   app.setBusy(false)
+  app.setCompactionPhase('idle')
+  commitChildActivity(app, 'running')
+  assert.equal((await view(vt)).split('Working...').length - 1, 1, 'both running shows just the committed child row')
+  app.setWorking(false)
+  commitChildActivity(app, 'inactive')
+  assert.ok(!(await view(vt)).includes('Working...'), 'both idle shows no row')
+  assert.equal(host.state().activity.working, false)
 })
 
 test('main idle + child running: the child surface shows the child row while extension activity.working stays false', async () => {
@@ -118,21 +125,6 @@ test('main idle + child running: the child surface shows the child row while ext
   commitChildActivity(app, 'inactive')
   const cleared = await view(vt)
   assert.ok(!cleared.includes('Working...'), `the inactive child must clear the row:\n${cleared}`)
-})
-
-test('both running shows exactly one row; both idle shows none', async () => {
-  const { vt, app, host } = startApp()
-  app.setWorking(true)
-  enterChildDisplaySubject(app, { ...CHILD_A, activity: 'running' })
-  const both = await view(vt)
-  assert.equal(both.split('Working...').length - 1, 1,
-    `exactly one working row may render:\n${both}`)
-  assert.equal(host.state().activity.working, true)
-  app.setWorking(false)
-  commitChildActivity(app, 'inactive')
-  const idle = await view(vt)
-  assert.ok(!idle.includes('Working...'), `both idle must render no working row:\n${idle}`)
-  assert.equal(host.state().activity.working, false)
 })
 
 test('the committed display subject owns the row, not the viewer entry-time activity snapshot', async () => {

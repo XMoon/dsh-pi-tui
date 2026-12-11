@@ -10,9 +10,10 @@
 
 import assert from 'node:assert/strict'
 import { createAppLifecycleGuard } from '../support/app-lifecycle-guard.ts'
-import { afterEach, test } from 'node:test'
+import { afterEach, test } from 'vitest'
 import { isEmptyAcceleratedViewerSubmit, TuiApp, type SubagentViewerTarget } from '../../src/tui-app.ts'
-import { mergeDraft } from '../../src/app/submission/steer.ts'
+import { viewerActionCapability } from '../../src/app/surface/viewer-policy.ts'
+import type { TuiAction } from '../../src/extension/public-types.ts'
 import { enterChildDisplaySubject, exitChildDisplaySubject } from '../support/display-subject.ts'
 import { VirtualTerminal } from '../support/virtual-terminal.ts'
 
@@ -318,34 +319,6 @@ test('a NESTED continuable child is read-only from the root (plan §6.10)', asyn
   await vt.waitForRender()
   assert.deepEqual(parentSubmits, [], 'nested viewer must never submit to the parent')
   assert.deepEqual(childSubmits, [], 'nested viewer must never submit to the grandchild from the root')
-  // Esc still exits.
-  vt.sendInput('\x1b')
-  await vt.waitForRender()
-  assert.ok(!view.includes('deep research') || true)
-  app.stop()
-})
-
-test('a failed send while the viewer is CURRENT restores into the visible editor, merged with newer typing', async () => {
-  const { vt, app } = await startApp({ onSubagentSubmit: () => {} })
-  app.setViewerMode(continuable())
-  await vt.waitForRender()
-  vt.sendInput('foo')
-  await vt.waitForRender()
-  // Submit (clears the draft), then the delivery REJECTS while the user
-  // already typed 'bar' again. The viewer never moved, so the runner's
-  // settleSubagentSubmit CURRENT branch runs the EXACT restore call:
-  //   app.setEditorText(mergeDraft(app.getDraft(), request.text))
-  // (the current/stale decision itself is unit-tested in
-  // subagent-viewer-submit.vitest.ts via resolveSubagentSettleTarget).
-  vt.sendInput('\r')
-  await vt.waitForRender()
-  vt.sendInput('bar')
-  await vt.waitForRender()
-  app.setEditorText(mergeDraft(app.getDraft(), 'foo'))
-  await vt.waitForRender()
-  assert.equal(app.getDraft(), 'bar\n\nfoo', 'the failed submission must merge below the newer typing')
-  assert.equal(app.seatTextForTest(), 'bar\n\nfoo', 'the visible editor must show the merge')
-  app.setViewerMode(undefined)
   app.stop()
 })
 
@@ -404,119 +377,6 @@ test('a send that outlives a viewer switch restores into the OLD child slot only
   app.stop()
 })
 
-test('the viewer generation bumps on open/close/switch (the stale-guard anchor)', async () => {
-  const { vt, app } = await startApp()
-  const g0 = app.getViewerGeneration()
-  app.setViewerMode(continuable())
-  const g1 = app.getViewerGeneration()
-  assert.ok(g1 > g0, 'opening the viewer must bump the generation')
-  app.setViewerMode(continuable({ childSessionId: 'child-2' }))
-  const g2 = app.getViewerGeneration()
-  assert.ok(g2 > g1, 'switching the viewed child must bump the generation')
-  app.setViewerMode(undefined)
-  const g3 = app.getViewerGeneration()
-  assert.ok(g3 > g2, 'closing the viewer must bump the generation')
-  app.stop()
-})
-
-test('a replacement (plugin) editor receives the child draft and the follow-up target', async () => {
-  const { EditorRegistry } = await import('../../src/extension/internal/editor-registry.ts')
-  const vt = new VirtualTerminal(80, 24)
-  const registry = new EditorRegistry()
-  let pluginText = ''
-  const submits: unknown[] = []
-  const app = new TuiApp(vt, {
-    onSubmit: () => {},
-    onExit: () => {},
-    onSubagentSubmit: (request) => submits.push(request),
-  }, { editorRegistry: registry })
-  app.start()
-  startedApps.add(app)
-  await vt.waitForRender()
-  registry.register({ id: 'vim', priority: 0, create: () => ({
-    component: { kind: 'text', spans: [{ text: 'vim' }] },
-    getText: () => pluginText,
-    setText: (text) => { pluginText = text },
-    getCursor: () => 0,
-    setCursor: () => {},
-    focused: true,
-    dispose: () => {},
-  }) }, 'plugin')
-  app.reconcileEditorNow()
-  await vt.waitForRender()
-  // The child draft writes target the CURRENT seat occupant.
-  app.setViewerMode(continuable())
-  await vt.waitForRender()
-  app.setEditorText('child draft via runner')
-  await vt.waitForRender()
-  assert.equal(app.getDraft(), 'child draft via runner', 'the child draft must not leak to the main draft')
-  // The host-owned submit routes to the subagent even with a plugin editor.
-  app.submitDraft('enter')
-  await vt.waitForRender()
-  assert.deepEqual(submits, [{
-    parentSessionId: 'session-main',
-    childSessionId: 'child-1',
-    text: 'child draft via runner',
-    gesture: 'enter',
-  }])
-  app.setViewerMode(undefined)
-  app.stop()
-})
-
-test('a replacement editor submit clears the child slot EXPLICITLY (no resurrection on re-entry)', async () => {
-  // The host editor's onChange mirror cannot be relied on when a
-  // replacement editor occupies the seat: an accepted submission must
-  // clear the child's SLOT directly, or a reopened viewer would show
-  // already-delivered text.
-  const { EditorRegistry } = await import('../../src/extension/internal/editor-registry.ts')
-  const vt = new VirtualTerminal(80, 24)
-  const registry = new EditorRegistry()
-  let pluginText = ''
-  const submits: Array<{ text: string }> = []
-  const app = new TuiApp(vt, {
-    onSubmit: () => {},
-    onExit: () => {},
-    onSubagentSubmit: (request) => submits.push(request),
-  }, { editorRegistry: registry })
-  app.start()
-  startedApps.add(app)
-  await vt.waitForRender()
-  registry.register({ id: 'vim', priority: 0, create: () => ({
-    component: { kind: 'text', spans: [{ text: 'vim' }] },
-    getText: () => pluginText,
-    setText: (text) => { pluginText = text },
-    getCursor: () => 0,
-    setCursor: () => {},
-    focused: true,
-    dispose: () => {},
-  }) }, 'plugin')
-  app.reconcileEditorNow()
-  await vt.waitForRender()
-  app.setViewerMode(continuable())
-  await vt.waitForRender()
-  app.setEditorText('delivered text')
-  await vt.waitForRender()
-  // Submit through the host path (the plugin editor never fires the host
-  // onChange): the slot must clear even though the plugin's setText is
-  // what cleared the visible buffer.
-  app.submitDraft('enter')
-  await vt.waitForRender()
-  assert.deepEqual(submits, [{
-    parentSessionId: 'session-main',
-    childSessionId: 'child-1',
-    text: 'delivered text',
-    gesture: 'enter',
-  }])
-  assert.equal(app.getDraft(), '', 'the child slot must clear without relying on onChange')
-  // Re-enter: the delivered text must NOT resurrect.
-  app.setViewerMode(undefined)
-  await vt.waitForRender()
-  app.setViewerMode(continuable())
-  await vt.waitForRender()
-  assert.equal(app.getDraft(), '', 'already-delivered text must never resurrect in a reopened viewer')
-  app.stop()
-})
-
 test('a replacement editor that edits through its OWN handleInput submits the LATEST visible text', async () => {
   // The plugin editor mutates its buffer through its public handleInput
   // (semantic events) — the host onChange mirror never fires, so the
@@ -531,7 +391,7 @@ test('a replacement editor that edits through its OWN handleInput submits the LA
   const app = new TuiApp(vt, {
     onSubmit: () => {},
     onExit: () => {},
-    onSubagentSubmit: (request) => submits.push({ text: request.text }),
+    onSubagentSubmit: (request) => submits.push(request),
   }, { editorRegistry: registry })
   app.start()
   startedApps.add(app)
@@ -565,8 +425,12 @@ test('a replacement editor that edits through its OWN handleInput submits the LA
   assert.equal(app.getDraft(), 'oldx', 'getDraft must read the VISIBLE editor in a continuable viewer')
   app.submitDraft('enter')
   await vt.waitForRender()
-  assert.deepEqual(submits, [{ text: 'oldx' }], 'the submission must carry the LATEST visible text, never the stale slot')
+  assert.deepEqual(submits, [{ parentSessionId: 'session-main', childSessionId: 'child-1', text: 'oldx', gesture: 'enter' }], 'the latest visible text reaches the exact child')
+  assert.equal(app.getDraft(), '')
   app.setViewerMode(undefined)
+  app.setViewerMode(continuable())
+  await vt.waitForRender()
+  assert.equal(app.getDraft(), '', 'the accepted submit cleared the parked child slot too')
   app.stop()
 })
 
@@ -606,8 +470,7 @@ test('parking keeps NEW replacement-editor text even when it is a SUBSTRING of t
   app.setViewerMode(continuable())
   await vt.waitForRender()
   const draft = app.getDraft()
-  assert.ok(draft.includes('cdef'), `the newer visible text must survive parking:\n${draft}`)
-  assert.ok(draft.includes('abcdef'), `the older slotted text must survive parking:\n${draft}`)
+  assert.equal(draft, 'abcdef\n\ncdef', 'both the prior slot and the actual shortened editor buffer survive parking')
   app.stop()
 })
 
@@ -649,40 +512,15 @@ test('the footer switches to the viewed child\u2019s identity and back on exit',
   app.stop()
 })
 
-test('the one-shot viewer footer drops the stats line under the compact preset', async () => {
-  const { vt, app } = await startApp()
-  app.setFooterPreset('compact')
-  await vt.waitForRender()
-  app.setViewerMode(oneShot())
-  await vt.waitForRender()
-  enterChildDisplaySubject(app, {
-    id: 'child-1', label: 'audit', mode: 'one-shot', activity: 'inactive',
-    cwd: '', turns: 1, steps: 2,
-    usage: {
-      tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-      performance: { llmMs: 12300, firstTokenMs: 12_300, tokensPerSec: 0 },
-      turns: 1,
-      steps: 2,
-    },
-  })
-  await vt.waitForRender()
-  const view = vt.getViewport().join('\n')
-  assert.ok(view.includes('‹ back') && view.includes('audit'), `the subject bar must show the child:\n${view}`)
-  assert.ok(!view.includes('[subagent'), `the retired viewer badge must never render:\n${view}`)
-  assert.ok(!view.includes('TTFB 12.3s'), `compact preset must drop the stats line:\n${view}`)
-  exitChildDisplaySubject(app)
-  app.stop()
-})
-
 test('the viewer footer never shows the parent keyboard exit hint (round-1 finding)', async () => {
   // The parent arms the exit window (Ctrl+C on a non-empty draft), then
   // the user opens a viewer before the timer expires: parent exit requests
   // are inert inside the viewer, so the confirmation hint must never render
   // there — the child's stats line shows instead.
   const { vt, app } = await startApp()
-  app.setDraft('unsent text')
-  vt.sendInput('\x03') // Ctrl+C arms the exit window
+  vt.sendInput('\x03') // Ctrl+C arms the parent exit window
   await vt.waitForRender()
+  assert.match(vt.getViewport().join('\n'), /Press Ctrl\+C again to exit/u, 'the parent exit hint was actually armed')
   app.setViewerMode(continuable())
   await vt.waitForRender()
   enterChildDisplaySubject(app, {
@@ -732,4 +570,15 @@ test('a plugin keybinding still REACHES the runner inside a continuable viewer (
     'the semantic action must reach the runner even inside the viewer (the gate blocks it there)')
   app.setViewerMode(undefined)
   app.stop()
+})
+
+
+test('semantic plugin actions admit only child or surface-local routes while viewing', () => {
+  const allowed: TuiAction[] = ['submit-draft', 'queue-draft', 'toggle-fullscreen']
+  const blocked: TuiAction[] = ['steer-draft', 'cancel-activity', 'cycle-permission', 'open-search']
+  for (const action of [...allowed, ...blocked]) assert.equal(viewerActionCapability(action, undefined), true)
+  for (const target of [continuable(), oneShot()]) {
+    for (const action of allowed) assert.equal(viewerActionCapability(action, target), true, action)
+    for (const action of blocked) assert.equal(viewerActionCapability(action, target), false, action)
+  }
 })

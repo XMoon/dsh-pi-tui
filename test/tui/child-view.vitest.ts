@@ -9,7 +9,7 @@
 
 import assert from 'node:assert/strict'
 import { createAppLifecycleGuard } from '../support/app-lifecycle-guard.ts'
-import { afterEach, test } from 'node:test'
+import { afterEach, test } from 'vitest'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import { childOwnEvents, TranscriptFolder } from '../../src/transcript.ts'
 
@@ -23,23 +23,6 @@ const parentNotice = event(5, 'user/message', {
   source: { kind: 'subagent-settled', form: 'notice', summary: 'Background subagent parent-child finished', senderSessionId: 'session-parent-child' },
 })
 
-test('childOwnEvents cuts seeded parent history after the inherited ownership marker', () => {
-  const log = [
-    event(0, 'user/message', { content: [{ type: 'text', text: 'parent prompt' }], source: { kind: 'user' } }),
-    event(1, 'turn/start', { turn: 1 }),
-    event(2, 'assistant/message', { turn: 1, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: 'parent reply' }] } }),
-    parentNotice,
-    event(6, 'turn/end', { turn: 1, reason: { kind: 'completed' } }),
-    event(7, 'session/end-seed', { inherited: true }),
-    event(8, 'user/message', { content: [{ type: 'text', text: 'child prompt' }], source: { kind: 'user' } }),
-    event(9, 'turn/start', { turn: 1 }),
-    event(10, 'assistant/message', { turn: 1, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: 'child reply' }] } }),
-  ]
-  const own = childOwnEvents(log)
-  assert.deepEqual(own.map(candidate => candidate.seq), [8, 9, 10], 'only events after the ownership marker survive')
-  assert.ok(!own.some(candidate => JSON.stringify(candidate.data).includes('parent')), 'parent content must not survive')
-})
-
 test('childOwnEvents keeps everything for an unseeded (spawned) child', () => {
   const log = [
     event(0, 'user/message', { content: [{ type: 'text', text: 'child prompt' }], source: { kind: 'user' } }),
@@ -47,7 +30,7 @@ test('childOwnEvents keeps everything for an unseeded (spawned) child', () => {
     event(2, 'assistant/message', { turn: 1, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: 'child reply' }] } }),
     event(3, 'session/end-seed', {}),
   ]
-  assert.equal(childOwnEvents(log), log, 'without an inherited marker every event is the child\'s own')
+  assert.deepEqual(childOwnEvents(log), log, 'without an inherited marker every event is the child\'s own')
 })
 
 test('childOwnEvents keeps child history across every untagged resume marker', () => {
@@ -87,62 +70,7 @@ test('childOwnEvents uses the LAST inherited marker for nested fork history', ()
   assert.ok(!JSON.stringify(own[0]!.data).includes('parent child prompt'))
 })
 
-test('the viewer transcript never shows a seeded parent completion notice', () => {
-  // The full child log AS PERSISTED: the fork seed (parent history, with
-  // the parent's own subagent-settled notice) + the marker + child events.
-  const log = [
-    event(0, 'user/message', { content: [{ type: 'text', text: 'parent prompt' }], source: { kind: 'user' } }),
-    parentNotice,
-    event(6, 'turn/end', { turn: 1, reason: { kind: 'completed' } }),
-    event(7, 'session/end-seed', { inherited: true }),
-    event(8, 'user/message', { content: [{ type: 'text', text: 'child prompt' }], source: { kind: 'user' } }),
-    event(9, 'turn/start', { turn: 1 }),
-    event(10, 'assistant/message', { turn: 1, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: 'child reply' }] } }),
-  ]
-  const folder = new TranscriptFolder()
-  folder.apply(childOwnEvents(log))
-  const messages = folder.messages()
-  const text = messages.map(m => 'text' in m ? m.text : '').join('\n')
-  assert.ok(text.includes('child prompt'), `the child's own message must show:\n${text}`)
-  assert.ok(!text.includes('subagent-settled'), `the parent's completion notice must NOT render in the viewer:\n${text}`)
-  assert.ok(!text.includes('Background subagent parent-child'), `the notice body must not leak:\n${text}`)
-})
-
-test('the child viewer keeps the child full assistant surface (never text-only)', () => {
-  // 0.1.6's parent settlement notice projects only the child's closing TEXT
-  // blocks; that filtering belongs to the Host and must never shrink the
-  // CHILD viewer's own transcript. The child's tool cards survive alongside
-  // the text, so the viewer is not a text-only projection.
-  const log = [
-    event(0, 'user/message', { content: [{ type: 'text', text: 'child prompt' }], source: { kind: 'user' } }),
-    event(1, 'turn/start', { turn: 1 }),
-    event(2, 'assistant/message', { turn: 1, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: 'child reply' }] } }),
-    event(3, 'tool/call', { turn: 1, step: 1, callId: 'call-1', name: 'bash', arguments: '{"command":"ls"}' }),
-    event(4, 'tool/result', {
-      turn: 1,
-      step: 1,
-      message: {
-        id: 'msg-4',
-        role: 'tool',
-        toolCallId: 'call-1',
-        content: [{ type: 'text', text: 'TOOL OUTPUT' }],
-        source: { kind: 'tool', callId: 'call-1' },
-      },
-    }),
-    event(5, 'assistant/message', { turn: 1, step: 2, message: { role: 'assistant', content: [{ type: 'text', text: 'child closing' }] } }),
-  ]
-  const folder = new TranscriptFolder()
-  folder.apply(log)
-  const messages = folder.messages()
-  const kinds = messages.map(message => message.kind)
-  assert.ok(kinds.includes('assistant'), `the child's assistant text must survive:\n${JSON.stringify(kinds)}`)
-  assert.ok(kinds.includes('tool'), `the child's tool card must survive (never trimmed to text-only):\n${JSON.stringify(kinds)}`)
-  const text = messages.map(message => 'text' in message ? message.text : '').join('\n')
-  assert.ok(text.includes('child reply'), `first reply missing:\n${text}`)
-  assert.ok(text.includes('child closing'), `closing reply missing:\n${text}`)
-})
-
-test('a parent settlement notice never alters the child viewer surface', () => {
+test('the inherited cut preserves the complete child transcript, independent of the parent notice', () => {
   // The parent's subagent-settled notice is seeded BEFORE the ownership
   // marker; the child's OWN folded surface must be byte-identical with and
   // without it (the parent projection must not shrink the child's output).
@@ -167,6 +95,8 @@ test('a parent settlement notice never alters the child viewer surface', () => {
   withParent.apply(childOwnEvents([parentNotice, event(7, 'session/end-seed', { inherited: true }), ...childLog]))
   const withoutParent = new TranscriptFolder()
   withoutParent.apply(childLog)
+  assert.ok(withoutParent.messages().some(message => message.kind === 'assistant' && message.text === 'child reply'))
+  assert.ok(withoutParent.messages().some(message => message.kind === 'tool' && message.name === 'bash'))
   assert.deepEqual(withParent.messages(), withoutParent.messages(),
     'the parent settlement projection must not change the child viewer surface')
 })
