@@ -16,6 +16,10 @@ const SINGLE_OWNER_SITES: ReadonlyArray<readonly [string, number, string]> = [
   ['bindSubmissionRuntime({', 1, 'src/app/bootstrap.ts'],
   ['createSurfaceRuntime<SessionEvent>({', 1, 'src/app/bootstrap.ts'],
   ['bindCommandRuntime({', 1, 'src/app/command/surface.ts'],
+  ['createProcessTui(', 1, 'src/app/surface/runtime.ts'],
+  ['createOpeningJournal(', 1, 'src/app/surface/runtime.ts'],
+  ['new TaskBrowserRuntime(', 1, 'src/app/surface/task-runtime.ts'],
+  ['new PluginManagerController(', 1, 'src/app/surface/plugin-manager-runtime.ts'],
   // A5b-1: two distinct transcript windows — the main session and the viewed
   // child — each owned by its presentation module.
   ['new TranscriptWindowController(', 1, 'src/app/surface/session-presentation.ts'],
@@ -34,6 +38,18 @@ test('ownership and surface construction sites remain singular across production
   for (const [name, owners] of expected) {
     assert.deepEqual(aliasAwareConstructionSites(name, snapshot), owners.sort(), name)
   }
+  // Standalone TuiApp legitimately constructs a default store when none is injected.
+  const statusSites = aliasAwareConstructionSites('StatusStore', snapshot)
+  assert.ok(statusSites.includes('src/app/surface/runtime.ts'))
+  assert.ok(!statusSites.some(file => file === 'src/index.ts' || file === 'src/app/bootstrap.ts' || file.startsWith('src/app/bootstrap/')))
+})
+
+test('the mounted TuiApp has exactly one lifetime owner', () => {
+  const indexSource = compositionSource()
+  // The runner borrows the mounted reference; only the surface owner releases it.
+  assert.match(indexSource, /app = surface\.app/u, 'the runner borrows the mounted app from the surface owner')
+  assert.doesNotMatch(indexSource, /app\?\.dispose\(\)/u, 'the runner must not dispose the mounted app')
+  assert.doesNotMatch(indexSource, /app\.dispose\(\)/u, 'the runner must not dispose the mounted app')
 })
 
 test('the turn flush is initialized before the routing source is attached', () => {

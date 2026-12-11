@@ -46,6 +46,14 @@ for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP']) {
   })
 }
 
+// The natural-drain case releases this same held descendant after its leader
+// has exited. The wrapper must leave its TMPDIR usable until the final write.
+process.on('SIGUSR1', () => {
+  writeFileSync(join(process.env.TMPDIR, 'final-cleanup.txt'), 'done')
+  say(`descendant ${process.pid} final cleanup complete`)
+  process.exit(0)
+})
+
 // The identity line is written by THIS process, synchronously, and is complete
 // before readiness is announced. It lives next to the marker, in the same
 // per-test fixture directory, so it can never be shared across tests.

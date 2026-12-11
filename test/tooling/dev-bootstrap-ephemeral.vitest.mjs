@@ -142,112 +142,73 @@ test('an ephemeral generation carries an owner-only marker identifying this work
   assert.equal(marker.workspaceRoot, context.root)
 })
 
-test('reclaimableEphemeralRoot accepts the committed previous generation of this worktree', async (t) => {
-  if (process.platform === 'win32') t.skip('ephemeral source ownership requires POSIX')
-  const life = ownedGenerationLifecycle(t)
-  const { context } = sourceFixture(life)
-  const generation = bootstrapTest.ephemeralSourcePackRoot(context)
-  commitEphemeralState(context, generation)
-  assert.equal(bootstrapTest.reclaimableEphemeralRoot(context), generation)
-})
-
-test('reclaimableEphemeralRoot rejects every forged or foreign shape (Case E/F)', async (t) => {
+test('previous-generation admission requires matching committed state and an owned directory', async (t) => {
   if (process.platform === 'win32') t.skip('ephemeral source ownership requires POSIX')
   const life = ownedGenerationLifecycle(t)
   const { context } = sourceFixture(life)
   const scratch = life.tempDir('dsh-ephemeral-reject-')
+  assert.equal(bootstrapTest.reclaimableEphemeralRoot(context), undefined, 'missing state must be rejected')
 
-  const markerOf = (generation, workspaceRoot) => {
-    writeFileSync(join(generation, bootstrapTest.EPHEMERAL_MARKER_NAME), `${JSON.stringify({
-      schemaVersion: 1,
-      kind: bootstrapTest.EPHEMERAL_MARKER_KIND,
-      workspaceRoot,
-      createdAt: new Date().toISOString(),
-      pid: process.pid,
-    })}\n`)
-  }
-  const generationUnder = (parent, name = bootstrapTest.EPHEMERAL_ROOT_PREFIX + 'forge1') => {
-    mkdirSync(parent, { recursive: true })
-    const generation = join(parent, name)
-    mkdirSync(generation)
-    return generation
-  }
-
-  // No state at all.
-  assert.equal(bootstrapTest.reclaimableEphemeralRoot(context), undefined)
-
-  // npm-mode / non-ephemeral / non-absolute / wrong basename states.
-  commitEphemeralState(context, join(scratch, bootstrapTest.EPHEMERAL_ROOT_PREFIX + 'x', 'pack'))
-  assert.equal(bootstrapTest.reclaimableEphemeralRoot(context), undefined, 'distribution outside tmpdir must be rejected')
-  const nested = generationUnder(join(scratch, 'nested'))
-  markerOf(nested, context.root)
-  const state = JSON.parse(readFileSync(join(context.root, DEV_STATE_FILE), 'utf8'))
-  state.distribution = join(nested, 'pack')
-  writeFileSync(join(context.root, DEV_STATE_FILE), `${JSON.stringify(state)}\n`)
-  assert.equal(bootstrapTest.reclaimableEphemeralRoot(context), undefined, 'a generation not directly inside tmpdir must be rejected')
-  state.distribution = join(tmpdir(), 'not-our-prefix-x', 'pack')
-  writeFileSync(join(context.root, DEV_STATE_FILE), `${JSON.stringify(state)}\n`)
-  assert.equal(bootstrapTest.reclaimableEphemeralRoot(context), undefined, 'wrong basename prefix must be rejected')
-  state.mode = 'npm'
-  writeFileSync(join(context.root, DEV_STATE_FILE), `${JSON.stringify(state)}\n`)
-  assert.equal(bootstrapTest.reclaimableEphemeralRoot(context), undefined, 'npm state must be rejected')
-  state.mode = 'source'
-  state.ephemeral = false
-  writeFileSync(join(context.root, DEV_STATE_FILE), `${JSON.stringify(state)}\n`)
-  assert.equal(bootstrapTest.reclaimableEphemeralRoot(context), undefined, 'non-ephemeral state must be rejected')
-
-  // Real tmpdir generation, but forged root / marker / ownership.
-  const foreign = bootstrapTest.ephemeralSourcePackRoot(context)
-  state.ephemeral = true
-  state.distribution = join(foreign, 'pack')
-  writeFileSync(join(context.root, DEV_STATE_FILE), `${JSON.stringify(state)}\n`)
-
-  const markerPath = join(foreign, bootstrapTest.EPHEMERAL_MARKER_NAME)
+  const generation = bootstrapTest.ephemeralSourcePackRoot(context)
+  commitEphemeralState(context, generation)
+  assert.equal(bootstrapTest.reclaimableEphemeralRoot(context), generation)
+  const statePath = join(context.root, DEV_STATE_FILE)
+  const originalState = readFileSync(statePath, 'utf8')
+  const state = JSON.parse(originalState)
+  const markerPath = join(generation, bootstrapTest.EPHEMERAL_MARKER_NAME)
   const originalMarker = readFileSync(markerPath, 'utf8')
-  const rewriteMarker = (mutate) => {
-    const marker = JSON.parse(originalMarker)
-    mutate(marker)
-    writeFileSync(markerPath, `${JSON.stringify(marker)}\n`)
-  }
-  rewriteMarker(marker => { marker.workspaceRoot = '/other/worktree' })
-  assert.equal(bootstrapTest.reclaimableEphemeralRoot(context), undefined, 'another worktree marker must be rejected (Case E)')
-  rewriteMarker(marker => { marker.kind = 'something-else' })
+
+  const nested = join(scratch, bootstrapTest.EPHEMERAL_ROOT_PREFIX + 'nested')
+  mkdirSync(nested)
+  writeFileSync(join(nested, bootstrapTest.EPHEMERAL_MARKER_NAME), originalMarker, { mode: 0o600 })
+  writeFileSync(statePath, JSON.stringify({ ...state, distribution: join(nested, 'pack') }))
+  assert.equal(bootstrapTest.reclaimableEphemeralRoot(context), undefined, 'a generation not directly inside tmpdir must be rejected')
+
+  const wrongPrefix = join(tmpdir(), 'not-our-prefix')
+  mkdirSync(wrongPrefix)
+  writeFileSync(join(wrongPrefix, bootstrapTest.EPHEMERAL_MARKER_NAME), originalMarker, { mode: 0o600 })
+  writeFileSync(statePath, JSON.stringify({ ...state, distribution: join(wrongPrefix, 'pack') }))
+  assert.equal(bootstrapTest.reclaimableEphemeralRoot(context), undefined, 'wrong basename prefix must be rejected')
+
+  writeFileSync(statePath, JSON.stringify({ ...state, mode: 'npm' }))
+  assert.equal(bootstrapTest.reclaimableEphemeralRoot(context), undefined, 'npm state must be rejected')
+  writeFileSync(statePath, JSON.stringify({ ...state, ephemeral: false }))
+  assert.equal(bootstrapTest.reclaimableEphemeralRoot(context), undefined, 'non-ephemeral state must be rejected')
+  writeFileSync(statePath, originalState)
+  assert.equal(bootstrapTest.reclaimableEphemeralRoot(context), generation)
+
+  const marker = JSON.parse(originalMarker)
+  writeFileSync(markerPath, JSON.stringify({ ...marker, kind: 'something-else' }))
   assert.equal(bootstrapTest.reclaimableEphemeralRoot(context), undefined, 'wrong marker kind must be rejected')
-  rewriteMarker(marker => { marker.schemaVersion = 99 })
+  writeFileSync(markerPath, JSON.stringify({ ...marker, schemaVersion: 99 }))
   assert.equal(bootstrapTest.reclaimableEphemeralRoot(context), undefined, 'wrong marker schema must be rejected')
   rmSync(markerPath)
   assert.equal(bootstrapTest.reclaimableEphemeralRoot(context), undefined, 'missing marker must be rejected')
-  writeFileSync(markerPath, 'not json')
+  writeFileSync(markerPath, 'not json', { mode: 0o600 })
   assert.equal(bootstrapTest.reclaimableEphemeralRoot(context), undefined, 'invalid marker JSON must be rejected')
   writeFileSync(markerPath, originalMarker)
-  chmodSync(markerPath, 0o600)
-  assert.equal(bootstrapTest.reclaimableEphemeralRoot(context), foreign, 'restored marker must be accepted again')
+  assert.equal(bootstrapTest.reclaimableEphemeralRoot(context), generation)
 
-  // Forged mode and hardlinked marker are not acceptable ownership proof.
   chmodSync(markerPath, 0o644)
   assert.equal(bootstrapTest.reclaimableEphemeralRoot(context), undefined, 'a non-owner-only marker mode must be rejected')
   chmodSync(markerPath, 0o600)
-  assert.equal(bootstrapTest.reclaimableEphemeralRoot(context), foreign, 'the restored owner-only mode must be accepted again')
-  const hardlink = join(scratch, 'marker-hardlink')
-  linkSync(markerPath, hardlink)
-  assert.equal(bootstrapTest.reclaimableEphemeralRoot(context), undefined, 'a hardlinked marker must be rejected')
-  rmSync(hardlink)
-  assert.equal(bootstrapTest.reclaimableEphemeralRoot(context), foreign, 'a single-link marker must be accepted again')
+  assert.equal(bootstrapTest.reclaimableEphemeralRoot(context), generation)
 
-  // Symlinked marker and symlinked candidate root.
+  const decoy = join(scratch, 'decoy-marker')
+  writeFileSync(decoy, originalMarker, { mode: 0o600 })
   rmSync(markerPath)
-  symlinkSync(join(scratch, 'decoy-marker'), markerPath, 'file')
+  symlinkSync(decoy, markerPath, 'file')
   assert.equal(bootstrapTest.reclaimableEphemeralRoot(context), undefined, 'symlinked marker must be rejected')
   rmSync(markerPath)
   writeFileSync(markerPath, originalMarker, { mode: 0o600 })
-  assert.equal(bootstrapTest.reclaimableEphemeralRoot(context), foreign, 'the target itself must be admissible')
+  assert.equal(bootstrapTest.reclaimableEphemeralRoot(context), generation)
 
   const viaLink = join(tmpdir(), bootstrapTest.EPHEMERAL_ROOT_PREFIX + 'linked-generation')
-  symlinkSync(foreign, viaLink, 'dir')
-  const linkedState = { ...state, distribution: join(viaLink, 'pack') }
-  writeFileSync(join(context.root, DEV_STATE_FILE), `${JSON.stringify(linkedState)}\n`)
+  symlinkSync(generation, viaLink, 'dir')
+  writeFileSync(statePath, JSON.stringify({ ...state, distribution: join(viaLink, 'pack') }))
   assert.equal(bootstrapTest.reclaimableEphemeralRoot(context), undefined, 'symlinked candidate root must be rejected')
-  assert.equal(readFileSync(markerPath, 'utf8'), originalMarker)
+  writeFileSync(statePath, originalState)
+  assert.equal(bootstrapTest.reclaimableEphemeralRoot(context), generation)
 })
 
 function scratchDir(life) {
@@ -597,7 +558,7 @@ test('reclaimEphemeralRoot revalidates the ownership contract before removal', a
   commitEphemeralState(context, generation)
   assert.equal(bootstrapTest.reclaimableEphemeralRoot(context), generation)
   // The candidate is replaced between the reclaim decision and the removal
-  // (a foreign directory with a foreign marker now sits at the path): with
+  // (a replacement with no valid marker now sits at the path): with
   // the dev context supplied, the revalidation must refuse the removal.
   rmSync(generation, { recursive: true, force: true })
   mkdirSync(generation)

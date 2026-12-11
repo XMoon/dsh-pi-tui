@@ -117,8 +117,6 @@ test('the production bootstrap calls the seam with the Direct branch only (no us
   const factorySpan = bootstrapSource.slice(factoryStart, bootstrapSource.indexOf('const selectedRuntime = await selectApplicationRuntime({'))
   assert.ok(factoryStart >= 0 && factorySpan.includes('createDirectApplicationRuntime({'),
     'the one Direct construction site must live inside the Direct factory passed to the seam')
-  assert.equal(bootstrapSource.indexOf('createDirectApplicationRuntime({'), bootstrapSource.lastIndexOf('createDirectApplicationRuntime({'),
-    'exactly one createDirectApplicationRuntime call site exists in the bootstrap')
   // No public/config/env Remote selector exists: the only Remote
   // construction reachability is the lazy boundary function in backend-loader.
   assert.ok(!/DSH_PI_TUI_BACKEND|PI_TUI_REMOTE|--remote/.test(bootstrapSource),

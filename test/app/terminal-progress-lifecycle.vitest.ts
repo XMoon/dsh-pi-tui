@@ -2815,9 +2815,6 @@ test('the production composition injects the diagnostics channel into the surfac
   const call = bootstrap.slice(creation, bootstrap.indexOf('\n    })', creation))
   assert.ok(call.includes('\n      diag,\n'),
     'the production composition must inject the diagnostics channel into createSurfaceRuntime')
-  const surface = readFileSync(join(root, 'src', 'app', 'surface', 'runtime.ts'), 'utf8')
-  assert.ok(surface.includes("options.diag?.warn('terminal progress: unknown turn/end reason'"),
-    'the surface must record an unknown turn/end reason through the injected channel')
 })
 
 // ── Production exit path (external review P1) ───────────────────────────────

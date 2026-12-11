@@ -410,7 +410,6 @@
     "gate:architecture": "node scripts/application-architecture-gate.mjs",
     "gate:production-reads": "node scripts/check-production-reads.mjs",
     "report:execution-topology": "node scripts/execution-topology.mjs",
-    "report:zero-consumer-exports": "node scripts/report-zero-consumer-exports.mjs",
     "bench:parallel": "node scripts/parallel-benchmark.mjs",
     "baseline:fixed-waits": "node scripts/generate-fixed-wait-baseline.mjs",
     "gate:keybindings": "node --import tsx/esm scripts/check-host-keybindings.mts",

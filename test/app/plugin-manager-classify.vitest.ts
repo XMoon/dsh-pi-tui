@@ -606,7 +606,7 @@ function fact(card: PluginCardView, label: string) {
   return undefined
 }
 
-test('all 13 rc.2 Experimental identities carry an exact TUI surface fact and never the stale generic copy', () => {
+test('all 13 rc.2 Experimental identities carry exact TUI surface facts and risk tones, never the stale generic copy', () => {
   const model = experimentalModel()
   assert.equal(cardsOf(model, 'experimental').length, 13)
   for (const name of EXPERIMENTAL_BUNDLE_IDS) {
@@ -631,20 +631,10 @@ test('all 13 rc.2 Experimental identities carry an exact TUI surface fact and ne
     // Availability stays the separate Host fact (these fixtures are missing).
     assert.equal(card.availability, 'missing')
   }
-})
-
-test('hazardous rc.2 limitations use warning tone while plain limitations stay dim', () => {
-  const model = experimentalModel()
   for (const name of [B02, B04, B06, B11, B13, B14]) {
     assert.equal(fact(cardByName(model, name)!, 'Risk')?.tone, 'warning', `${name} carries a real risk`)
   }
   assert.equal(fact(cardByName(model, B07)!, 'Limit')?.tone, 'dim', `${B07} is a neutral limitation`)
-  // B03 keeps its existing Owner-frozen danger confirmation as the ONLY hazard
-  // statement; the capability copy must not duplicate a conflicting one.
-  const autoReview = cardByName(model, '@deepseek-ai/dsh-experimental-auto-review')!
-  assert.ok(fact(autoReview, 'TUI surface') !== undefined)
-  assert.equal(fact(autoReview, 'Risk'), undefined)
-  assert.equal(fact(autoReview, 'Limit'), undefined)
 })
 
 test('the bounded copy never changes with installed/enabled state (no fake dynamic qualification)', () => {

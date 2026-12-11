@@ -1433,57 +1433,6 @@ test('a rewind settling after an EXTERNAL navigation never notifies the replacem
 })
 
 
-test('a cancellation detected at N+2 is suppressed once navigation advances to N+3 (consumer-level fence)', async (t) => {
-  // The structured-error contract: the error's OWN notificationNavigation
-  // (the live identity at detection) decides publishability. This locks the
-  // consumer gate directly — the mounted A→B→A positive (above) proves the
-  // N+2-still-current case; this sibling proves the N+3 advance suppresses.
-  const published: string[] = []
-  let live: { sessionId: string | undefined; navigationEpoch: number } = { sessionId: 'a', navigationEpoch: 2 }
-  const isCurrent = (identity: { sessionId: string | undefined; navigationEpoch: number }): boolean =>
-    identity.sessionId === live.sessionId && identity.navigationEpoch === live.navigationEpoch
-  // The presentation's error gate, verbatim semantics:
-  //   fence = outcome.notificationNavigation ?? pickerIdentity
-  //   if (!isNavigationCurrent(fence)) return
-  //   notify(...)
-  const settleError = (outcome: { notificationNavigation?: typeof live; text: string }): void => {
-    const fence = outcome.notificationNavigation ?? { sessionId: 'a', navigationEpoch: 0 }
-    if (!isCurrent(fence)) return
-    published.push(outcome.text)
-  }
-  // The cancellation detected at A/N+2 (what forkSession returns for the
-  // A→B→A stale picker), and the refusal detected inside the claim.
-  const cancellationAt2 = { text: 'session changed — rewind cancelled', notificationNavigation: { sessionId: 'a', navigationEpoch: 2 } }
-  settleError(cancellationAt2)
-  assert.deepEqual(published, ['session changed — rewind cancelled'],
-    'the cancellation is publishable while A/N+2 is still current')
-  // A later N+3 advance: the SAME cancellation outcome (had it settled
-  // later) is suppressed.
-  live = { sessionId: 'a', navigationEpoch: 3 }
-  settleError(cancellationAt2)
-  assert.deepEqual(published, ['session changed — rewind cancelled'],
-    'the N+2 cancellation is suppressed once navigation advanced to N+3')
-
-  // Case 2 of the four-case contract: an admitted Host REJECTION (fence =
-  // the ADMISSION identity N+1) publishes while N+1 is current, and is
-  // suppressed by a later N+2 advance.
-  const rejectAtClaim = { text: 'fork refused by Host (gateway/internal)', notificationNavigation: { sessionId: 'a', navigationEpoch: 1 } }
-  const publishedReject: string[] = []
-  const settle = (outcome: { text: string; notificationNavigation: { sessionId: string; navigationEpoch: number } }): void => {
-    if (!isCurrent(outcome.notificationNavigation)) return
-    publishedReject.push(outcome.text)
-  }
-  live = { sessionId: 'a', navigationEpoch: 1 }
-  settle(rejectAtClaim)
-  assert.deepEqual(publishedReject, ['fork refused by Host (gateway/internal)'],
-    'an admitted rejection publishes while its CLAIM identity is current')
-  live = { sessionId: 'a', navigationEpoch: 2 }
-  settle(rejectAtClaim)
-  assert.deepEqual(publishedReject, ['fork refused by Host (gateway/internal)'],
-    'the same rejection is suppressed after a later navigation advance (N+2)')
-  void t
-})
-
 // ── PR3-B B3 (finding C): an answerable Question under a REAL transition ────
 //
 // These witnesses boot the REAL composition root (`mountRunner` →

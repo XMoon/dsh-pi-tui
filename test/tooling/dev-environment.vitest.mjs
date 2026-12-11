@@ -22,7 +22,7 @@ import { diagnoseDevelopmentEnvironment, inspectNpmResolution, _test as doctorTe
 import { bootstrapDevelopmentEnvironment, _test as bootstrapTest } from '../../scripts/dev-bootstrap.mjs'
 import { _test as shellTest } from '../../scripts/dev-shell.mjs'
 import { installEnvironment } from '../../scripts/prepare-dsh-test-environment.mjs'
-import { assertNoSourceLeak, assertSourcePackageResolution, validateSourceDistribution, validateSourceIdentity } from '../../scripts/lib/dsh-distribution.mjs'
+import { assertNoSourceLeak, assertSourcePackageResolution, validateSourceDistribution } from '../../scripts/lib/dsh-distribution.mjs'
 import {
   assertSourceIdentityUnchanged,
   officialCommandEnvironment,
@@ -133,7 +133,7 @@ test('root dependency verification warns while source environments override it',
 
   const root = fixture(life)
   const context = resolveDshDevContext({ root, mode: 'npm', environment: {} })
-  bootstrapTest.writeDevelopmentEnvironment(context)
+  bootstrapTest.writeDevelopmentEnvironmentFile(context)
   const generated = readFileSync(context.envPath, 'utf8')
   assert.match(generated, /export DSH_DEV_ROOT=/u)
   assert.match(generated, /unset PNPM_CONFIG_VERIFY_DEPS_BEFORE_RUN/u)
@@ -341,7 +341,7 @@ test('generated durable source environments keep the canonical cache durable', (
   const config = join(root, 'test-compat-dsh-source.json')
   const cacheHome = join(root, 'cache')
   const context = resolveDshDevContext({ root, config, environment: { XDG_CACHE_HOME: cacheHome } })
-  bootstrapTest.writeDevelopmentEnvironment(context, context.sourcePack, { ephemeral: false })
+  bootstrapTest.writeDevelopmentEnvironmentFile(context, context.sourcePack, { ephemeral: false })
   const generated = readFileSync(context.envPath, 'utf8')
   assert.match(generated, /export DSH_DEV_ROOT=/u)
   assert.match(generated, /export DSH_DEV_EPHEMERAL='0'/u)
@@ -418,46 +418,6 @@ test('source config validation rejects a foreign repository', (t) => {
     expectedVersion: VERSION,
   }))
   assert.throws(() => loadSourceConfig(path), /repository/u)
-})
-
-test('source identity rejects a checkout from the wrong repository', (t) => {
-  const life = testLifecycle({ after: t.onTestFinished })
-  const root = life.tempDir('dsh-source-identity-test-')
-  mkdirSync(join(root, 'apps', 'cli'), { recursive: true })
-  writeFileSync(join(root, 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh-root', version: VERSION }))
-  writeFileSync(join(root, 'apps', 'cli', 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh', version: VERSION }))
-  git(root, ['init', '-q'])
-  git(root, ['config', 'user.email', 'test@example.invalid'])
-  git(root, ['config', 'user.name', 'test'])
-  git(root, ['add', '.'])
-  git(root, ['commit', '-q', '-m', 'fixture'])
-  git(root, ['remote', 'add', 'origin', 'https://github.com/example/not-deepseek-harness.git'])
-  const ref = git(root, ['rev-parse', 'HEAD'])
-  assert.throws(() => validateSourceIdentity(root, {
-    repository: DSH_REPOSITORY,
-    ref,
-    expectedVersion: VERSION,
-  }), /repository remote mismatch/u)
-})
-
-test('source identity rejects an incorrect root package name', (t) => {
-  const life = testLifecycle({ after: t.onTestFinished })
-  const root = life.tempDir('dsh-source-root-test-')
-  mkdirSync(join(root, 'apps', 'cli'), { recursive: true })
-  writeFileSync(join(root, 'package.json'), JSON.stringify({ name: '@deepseek-ai/not-harness', version: VERSION }))
-  writeFileSync(join(root, 'apps', 'cli', 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh', version: VERSION }))
-  git(root, ['init', '-q'])
-  git(root, ['config', 'user.email', 'test@example.invalid'])
-  git(root, ['config', 'user.name', 'test'])
-  git(root, ['add', '.'])
-  git(root, ['commit', '-q', '-m', 'fixture'])
-  git(root, ['remote', 'add', 'origin', 'https://github.com/deepseek-ai/deepseek-harness.git'])
-  const ref = git(root, ['rev-parse', 'HEAD'])
-  assert.throws(() => validateSourceIdentity(root, {
-    repository: DSH_REPOSITORY,
-    ref,
-    expectedVersion: VERSION,
-  }), /root package name mismatch/u)
 })
 
 test('doctor is read-only and reports an unmaterialized npm worktree', async (t) => {

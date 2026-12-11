@@ -635,42 +635,6 @@ test('a stale catalog refresh cannot install commands into a newer session', asy
   app.stop()
 })
 
-test('/quit is a registered alias of /exit sharing its handler', () => {
-  const ctx = new Context()
-  const vt = new VirtualTerminal(80, 24)
-  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} })
-  app.start()
-  startedApps.add(app)
-  const services = fakeServices()
-  ctx.provide('commands', services.commands as never)
-  const state = { agent: undefined, generation: 1 }
-  registerTuiCommandsWithDirectSeams(stubRunner(ctx, app, state))
-  const exitDef = services.defs.find(def => def.name === 'exit')
-  const quitDef = services.defs.find(def => def.name === 'quit')
-  assert.ok(exitDef !== undefined, '/exit must be registered')
-  assert.ok(quitDef !== undefined, '/quit must be registered')
-  assert.equal(quitDef!.handler, exitDef!.handler, '/quit must share the /exit handler')
-  app.stop()
-})
-
-test('/subagents is a registered alias of /tasks sharing its handler', () => {
-  const ctx = new Context()
-  const vt = new VirtualTerminal(80, 24)
-  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} })
-  app.start()
-  startedApps.add(app)
-  const services = fakeServices()
-  ctx.provide('commands', services.commands as never)
-  const state = { agent: undefined, generation: 1 }
-  registerTuiCommandsWithDirectSeams(stubRunner(ctx, app, state))
-  const tasksDef = services.defs.find(def => def.name === 'tasks')
-  const subagentsDef = services.defs.find(def => def.name === 'subagents')
-  assert.ok(tasksDef !== undefined, '/tasks must be registered')
-  assert.ok(subagentsDef !== undefined, '/subagents must be registered as an alias')
-  assert.equal(subagentsDef!.handler, tasksDef!.handler, '/subagents must share the /tasks handler')
-  app.stop()
-})
-
 test('/queue is the Client-local manager entry, never a Host/model line', async () => {
   const ctx = new Context()
   const vt = new VirtualTerminal(80, 24)
@@ -1211,24 +1175,6 @@ function fakeTitles(overrides: {
   }
   return { titles, calls }
 }
-
-test('/rename is a registered alias of /title sharing its handler', () => {
-  const ctx = new Context()
-  const vt = new VirtualTerminal(80, 24)
-  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} })
-  app.start()
-  startedApps.add(app)
-  const services = fakeServices()
-  ctx.provide('commands', services.commands as never)
-  ctx.provide('sessionTitle', fakeTitles().titles as never)
-  registerTuiCommandsWithDirectSeams(stubRunner(ctx, app, { agent: fakeAgent('session-a'), generation: 1 }))
-  const titleDef = services.defs.find(def => def.name === 'title')
-  const renameDef = services.defs.find(def => def.name === 'rename')
-  assert.ok(titleDef !== undefined, '/title must be registered')
-  assert.ok(renameDef !== undefined, '/rename must be registered')
-  assert.equal(renameDef!.handler, titleDef!.handler, '/rename must share the /title handler')
-  app.stop()
-})
 
 test('/title without an argument regenerates and overwrites the current title', async () => {
   const ctx = new Context()

@@ -127,7 +127,7 @@ function survivingWitnesses(kernelIdentity, witnesses, pgid) {
 }
 
 /**
- * Whether the group led by `child` still has a live member.
+ * Whether the group led by `child` still exists.
  *
  * This is a PROBE, not a teardown: a wrapper that finished normally asks it
  * before deleting the temp root the group may still be using. It never signals
@@ -146,14 +146,16 @@ function signalGroup(pgid, signal) {
   }
 }
 
-/** Poll the group probe until it reports ESRCH or the deadline expires. */
-async function waitUntilGone(pgid, deadlineMs) {
+/** Observe the whole-group terminal state, without sending any signal.
+ * Normal exit and signal teardown share the same probe and settling bound.
+ */
+export async function waitForGroupExit(child, deadlineMs = GROUP_SETTLE_MS) {
   const deadline = Date.now() + deadlineMs
-  while (Date.now() < deadline) {
-    if (!groupAlive(pgid)) return true
+  while (groupStillAlive(child)) {
+    if (Date.now() >= deadline) return false
     await sleep(GROUP_PROBE_MS)
   }
-  return !groupAlive(pgid)
+  return true
 }
 
 /**
@@ -205,7 +207,7 @@ export async function stopOwnedGroup(
   // identity, or a witness recorded under it.
   const witnesses = leader === undefined ? undefined : captureWitnesses(kernelIdentity, pgid)
   signalGroup(pgid, signal)
-  if (await waitUntilGone(pgid, graceMs)) return true
+  if (await waitForGroupExit(child, graceMs)) return true
 
   const current = kernelIdentity.read(pgid)
   const leaderStillOwns = leader !== undefined
@@ -220,5 +222,5 @@ export async function stopOwnedGroup(
   }
 
   signalGroup(pgid, 'SIGKILL')
-  return waitUntilGone(pgid, settleMs)
+  return waitForGroupExit(child, settleMs)
 }

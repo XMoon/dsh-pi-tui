@@ -9163,26 +9163,6 @@ export class TuiApp {
     return this.recallSnapshot()
   }
 
-  /** HEADLESS-TEST HOOK: the number of positions the LAST recall reconcile
-   *  visited. Production never reads it; it exists so the frozen plan's O(100)
-   *  bound is pinned by a number instead of by the shape of the code. */
-  reconcileStepsForTest(): number {
-    if (this.historyRecall === undefined) {
-      throw new Error('the Split Client recall memory has no Direct scope reconcile to report')
-    }
-    return this.historyRecall.reconcileStepsForTest()
-  }
-
-  /** HEADLESS-TEST HOOK: the number of durable per-occurrence settlement facts
-   *  the open scope currently holds — it must stay bounded by the scope's own
-   *  occurrence cap, never by how many submissions the window saw. */
-  scopeFactCountForTest(): number {
-    if (this.historyRecall === undefined) {
-      throw new Error('the Split Client recall memory has no Direct scope facts to report')
-    }
-    return this.historyRecall.scopeFactCountForTest()
-  }
-
   /** Capture the source row and accepted display order at the submit gesture. */
   captureLocalShellPlacement(): UserShellPresentationPlacement {
     const acceptedOrder = ++this.localShellAcceptedOrder
