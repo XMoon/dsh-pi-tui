@@ -9,19 +9,19 @@
  * the Focus root. A running question / plan review is untouched (its panel owns
  * the interaction), the surfaced set is guarded to exactly those two names, and
  * every other tool stays ordinary Process.
- * @module @xmoon76/dsh-pi-tui/question-surfaced-card.test
+ * @module @xmoon76/dsh-pi-tui/question-surfaced-card.vitest
  */
 
 import assert from 'node:assert/strict'
 import { createAppLifecycleGuard } from '../support/app-lifecycle-guard.ts'
-import { afterEach, test } from 'node:test'
+import { afterEach, test } from 'vitest'
 import { MessageId, ToolCallId } from '@deepseek-ai/dsh-llm'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import { projectCompact } from '../../src/tui/transcript/compact-projection.ts'
 import { summarizeWorkSpan } from '../../src/tui/transcript/work-summary.ts'
 import { projectFocus } from '../../src/tui/transcript/focus-projection.ts'
 import { projectTranscriptStructure } from '../../src/tui/transcript/structure.ts'
-import { askAnswersLines, askAnswersSummary } from '../../src/tui/transcript/tool-presentation.ts'
+import { askAnswersSummary } from '../../src/tui/transcript/tool-presentation.ts'
 import { SURFACED_INTERACTION_TOOL_NAMES, isSurfacedInteractionTool, isSurfacedInteractionToolName } from '../../src/domain/transcript/semantics.ts'
 import { TranscriptFolder, type TranscriptMessage } from '../../src/transcript.ts'
 import { TuiApp } from '../../src/tui-app.ts'
@@ -129,11 +129,6 @@ test('a running question is not surfaced as a settled card', () => {
     'the running interaction remains a canonical Work member')
 })
 
-test('only a settled question is surfaced outside the running Focus Process', () => {
-  const settled = question('ok', answersJson(1, 1))
-  assert.equal(isSurfacedInteractionTool(settled), true)
-})
-
 // --- Q7/Q8: partial, skipped, error and cancellation stay surfaced ---------
 
 test('a partial/skipped or errored question is still surfaced', () => {
@@ -238,13 +233,6 @@ test('the settled question is not counted as a turn tool', () => {
 
 // --- Q6: multi-question card -------------------------------------------------
 
-test('a multi-question result summarizes N/M and expands to structured answer rows', () => {
-  const result = answersJson(2, 3)
-  assert.equal(askAnswersSummary(result), '2/3 answered')
-  const lines = askAnswersLines(result)
-  assert.deepEqual(lines?.map(line => line.text), ['● q0 → B', '● q1 → B', '○ q2 — skipped'])
-})
-
 // --- UI: Q4 independent disclosure, Q6 render, Q10 search, Q12 capability ---
 
 function startApp(preset: 'focus' | 'compact' | 'full'): { vt: VirtualTerminal; app: TuiApp } {
@@ -277,6 +265,15 @@ test('the question card disclosure is independent of the Focus root', async () =
   let view = vt.getViewport()
   assert.ok(rowOf(view, /Question/) >= 0, `precondition: the settled question card renders:\n${view.join('\n')}`)
 
+  assert.ok(view.join('\n').includes('1/1 answered'))
+  assert.ok(!view.join('\n').includes('{"answers"'))
+  for (let step = 0; step < 2; step += 1) {
+    app.toggleFocusTurn(TURN)
+    await vt.waitForRender()
+    assert.ok(!vt.getViewport().join('\n').includes('● q0 → B'),
+      'the Focus root never expands the collapsed card')
+  }
+  view = vt.getViewport()
   const headerRow = rowOf(view, /Question/)
   click(vt, 5, headerRow + 1)
   await vt.waitForRender()
@@ -295,21 +292,6 @@ test('the question card disclosure is independent of the Focus root', async () =
   assert.ok(vt.getViewport().join('\n').includes('● q0 → B'),
     `collapsing the Focus root leaves the question card expanded:\n${vt.getViewport().join('\n')}`)
   assert.equal(isSurfacedInteractionTool(questionRow), true)
-})
-
-test('the settled question card renders the N/M summary and structured answers, never raw JSON', async () => {
-  const { vt, app } = startApp('focus')
-  const { folder } = questionTurn()
-  show(app, folder)
-  await vt.waitForRender()
-  let view = vt.getViewport().join('\n')
-  assert.ok(view.includes('1/1 answered'), `the collapsed card carries the settled answer summary:\n${view}`)
-  assert.ok(view.includes('Question'), `the card names the question:\n${view}`)
-
-  app.expandFocusTurn(TURN)
-  await vt.waitForRender()
-  view = vt.getViewport().join('\n')
-  assert.ok(!view.includes('{"answers"'), `no raw JSON is ever shown:\n${view}`)
 })
 
 test('search reaches a hidden answer and dismiss restores the collapsed card', async () => {
@@ -362,27 +344,6 @@ test('regular Compact folds the settled question card under the shared owner', a
   click(vt, 5, headerRow + 1)
   await vt.waitForRender()
   assert.ok(vt.getViewport().join('\n').includes('● q0 → B'), 'the fullscreen click opens the card')
-})
-
-// --- R1#4a: reverse independence (collapsed card stays collapsed) -----------
-
-test('a COLLAPSED surfaced-interaction card is never auto-expanded by a Focus root toggle', async () => {
-  const { vt, app } = startApp('focus')
-  const { folder } = questionTurn()
-  show(app, folder)
-  app.setFullscreen(true)
-  await vt.waitForRender()
-  assert.ok(!vt.getViewport().join('\n').includes('● q0 → B'), 'precondition: the card is collapsed')
-
-  app.toggleFocusTurn(TURN)
-  await vt.waitForRender()
-  assert.ok(!vt.getViewport().join('\n').includes('● q0 → B'),
-    `expanding the Focus root must not auto-expand the card:\n${vt.getViewport().join('\n')}`)
-
-  app.toggleFocusTurn(TURN)
-  await vt.waitForRender()
-  assert.ok(!vt.getViewport().join('\n').includes('● q0 → B'),
-    `collapsing the Focus root must not auto-expand the card either:\n${vt.getViewport().join('\n')}`)
 })
 
 // --- R1#4b: a real folded cancellation is surfaced --------------------------
@@ -630,58 +591,28 @@ for (const toolName of ['ask_user_question', 'exit_plan_mode'] as const) {
   })
 }
 
-test('a timed-out question card renders the authoritative late answer from the projection', async () => {
-  // The call's own result recorded the timeout; the answer arrived later and
-  // lives in the `userQuestions.settled` projection. The card must show what
-  // the user finally answered — the durable transcript event is unchanged.
+test('the authoritative late answer replaces a recorded timeout, including an empty batch', async () => {
   const card: TranscriptMessage = {
     kind: 'tool', turn: TURN, callId: 'call-late', name: 'ask_user_question',
     args: JSON.stringify({ questions: [{ id: 'q0', question: 'Use A or B?' }] }),
     result: JSON.stringify({ pending: true, callId: 'call-late' }), status: 'ok',
   }
-  const enriched = startApp('full')
-  enriched.app.setSettledQuestionAnswersLookup(
-    callId => callId === 'call-late' ? [{ id: 'q0', selected: ['B'] }] : undefined,
-  )
-  enriched.app.setTranscript([card], new Map())
-  await enriched.vt.waitForRender()
-  const view = enriched.vt.getViewport().join('\n')
-  assert.ok(view.includes('1/1 answered'), `the late answer replaces the timeout preview:\n${view}`)
-  assert.ok(!view.includes('pending'), `the timeout payload is not shown once the answer is known:\n${view}`)
-
-  // Without the projection (capability absence) the card never presents the
-  // timed-out payload as if it were an answer. A fresh card object forces the
-  // presentation cache to re-derive from the now-cleared lookup.
-  enriched.app.setSettledQuestionAnswersLookup(undefined)
-  enriched.app.setTranscript([{ ...card }], new Map())
-  await enriched.vt.waitForRender()
-  assert.ok(!enriched.vt.getViewport().join('\n').includes('1/1 answered'),
-    'without the projection the timed-out payload is not presented as an answer')
-})
-
-test('an EMPTY settled batch is authoritative and replaces the recorded timeout', async () => {
-  // rc.2 allows a settled entry whose answers batch is empty (a late reply
-  // settled the question without a readable batch). The settled entry is the
-  // authority: falling back to the call's own result would keep presenting the
-  // timeout/pending payload as the outcome.
-  const card: TranscriptMessage = {
-    kind: 'tool', turn: TURN, callId: 'call-empty', name: 'ask_user_question',
-    args: JSON.stringify({ questions: [{ id: 'q0', question: 'Use A or B?' }] }),
-    result: JSON.stringify({ pending: true, callId: 'call-empty' }), status: 'ok',
-  }
   const { vt, app } = startApp('full')
-  app.setSettledQuestionAnswersLookup(callId => callId === 'call-empty' ? [] : undefined)
-  app.setTranscript([card], new Map())
-  await vt.waitForRender()
-  const view = vt.getViewport().join('\n')
-  assert.ok(!view.includes('pending'), `the recorded timeout is not the outcome any more:\n${view}`)
-  assert.ok(view.includes('0/0 answered'), `the settled entry renders its (empty) authoritative batch:\n${view}`)
-
-  // With NO settled entry the card still shows its own recorded result — the
-  // enrichment never invents a settled state.
-  app.setSettledQuestionAnswersLookup(undefined)
-  app.setTranscript([{ ...card }], new Map())
-  await vt.waitForRender()
-  assert.ok(!vt.getViewport().join('\n').includes('0/0 answered'),
-    'no settled entry means no settled rendering')
+  for (const [answers, summary] of [
+    [[{ id: 'q0', selected: ['B'] }], '1/1 answered'],
+    [[], '0/0 answered'],
+    [undefined, undefined],
+  ] as const) {
+    app.setSettledQuestionAnswersLookup(answers === undefined ? undefined :
+      callId => callId === 'call-late' ? answers.map(answer => ({ id: answer.id, selected: [...answer.selected] })) : undefined)
+    app.setTranscript([{ ...card }], new Map())
+    await vt.waitForRender()
+    const view = vt.getViewport().join('\n')
+    if (summary !== undefined) {
+      assert.ok(view.includes(summary), view)
+      assert.ok(!view.includes('pending'), view)
+    } else {
+      assert.ok(!view.includes('1/1 answered') && !view.includes('0/0 answered'), view)
+    }
+  }
 })

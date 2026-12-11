@@ -533,3 +533,126 @@ test('a narrow short terminal prefers Esc back over the Stop hint', async () => 
   assert.ok(!view().includes('stop'), `Stop must degrade away first:\n${view()}`)
   app.dispose()
 })
+
+test('overlay frame borders stay aligned when content is narrower than the panel', async () => {
+  const { vt, app } = startApp(80, 24)
+  app.openPicker(
+    [
+      { value: 's1', label: 'short label one' },
+      { value: 's2', label: 'short label two' },
+    ],
+    () => {},
+    () => {},
+  )
+  await vt.waitForRender()
+  const strip = (line: string): string => line.replace(/\x1b\[[0-9;]*m/g, '').replace(/\s+$/, '')
+  const lines = vt.getViewport().map(strip)
+  // Locate the picker box around its first row, not the welcome card above it.
+  const pickerRow = lines.findIndex(line => line.includes('short label one'))
+  assert.ok(pickerRow >= 0, `picker row missing:\n${lines.join('\n')}`)
+  let top = pickerRow
+  while (top > 0 && !lines[top]!.includes('╭')) top -= 1
+  let bottom = pickerRow
+  while (bottom < lines.length - 1 && !lines[bottom]!.includes('╰')) bottom += 1
+  const box = lines.slice(top, bottom + 1)
+  assert.ok(box.length >= 4, `frame too small:\n${box.join('\n')}`)
+  const widths = new Set(box.map(line => line.length))
+  assert.equal(widths.size, 1, `frame rows must match the border width:\n${box.join('\n')}`)
+})
+
+test('the one-shot subagent viewer covers the editor, consumes input, and restores the draft on exit', async () => {
+  const vt = new VirtualTerminal(80, 24)
+  const submitted: string[] = []
+  let singleEscapes = 0
+  const app = new TuiApp(vt, {
+    onSubmit: (text) => submitted.push(text),
+    onExit: () => {},
+    onSingleEscape: () => { singleEscapes += 1; return true },
+  })
+  app.start()
+
+  startedApps.add(app)
+  app.setDraft('my precious draft')
+  await vt.waitForRender()
+  app.setViewerMode({ parentSessionId: 'session-main', childSessionId: 'child-1', label: 'research', mode: 'one-shot', activity: 'running' })
+  await vt.waitForRender()
+  let view = vt.getViewport().join('\n')
+  assert.ok(view.includes('viewing subagent: research — one-shot · read-only · Esc returns'), `placeholder missing:\n${view}`)
+  // DECISION B (viewer UX plan §1.2): the header no longer badges the
+  // viewer. The child identity lives in the subject bar, which follows the
+  // COMMITTED display subject — a bare setViewerMode does not commit one.
+  assert.ok(!view.includes('[viewing subagent'), `the retired header badge must never render:\n${view}`)
+  // Typing goes nowhere, Enter does not submit, ↓ does not open anything.
+  vt.sendInput('hello')
+  vt.sendInput('\r')
+  vt.sendInput('\x1b[B')
+  await vt.waitForRender()
+  view = vt.getViewport().join('\n')
+  assert.ok(!view.includes('hello'), `typed text leaked into the editor:\n${view}`)
+  assert.ok(view.includes('viewing subagent: research'), `placeholder must survive keys:\n${view}`)
+  assert.equal(submitted.length, 0, `Enter must not submit while viewing`)
+  // The preserved draft is still the real draft.
+  assert.equal(app.getDraft(), 'my precious draft')
+  app.setTranscriptDetailExpanded(false)
+  vt.sendInput('\x0f') // Ctrl+O remains a viewer transcript action
+  await vt.waitForRender()
+  assert.equal(app.isTranscriptDetailExpanded(), true)
+  // Esc exits through onSingleEscape while the viewer is up.
+  vt.sendInput('\x1b')
+  await vt.waitForRender()
+  assert.equal(singleEscapes, 1, `Esc must reach onSingleEscape while viewing`)
+  // Leaving the viewer restores the draft and drops the badge.
+  app.setViewerMode(undefined)
+  await vt.waitForRender()
+  view = vt.getViewport().join('\n')
+  assert.ok(view.includes('my precious draft'), `draft not restored:\n${view}`)
+  assert.ok(!view.includes('[viewing subagent') && !view.includes('‹ back'), `the viewer identity survived leaving:\n${view}`)
+  app.stop()
+})
+
+test('a nonCapturing overlay does not suppress the Host shortcut ladder (↓ Task Quick)', async () => {
+  const vt = new VirtualTerminal(80, 24)
+  const app = new TuiApp(vt, {
+    onSubmit: () => {},
+    onExit: () => {},
+  })
+  app.start()
+  startedApps.add(app)
+  await vt.waitForRender()
+  // B4-B: the admission needs the Quick projection alongside the badge.
+  app.setQuickTaskItems([{ value: 'job:job-1', label: 'build', status: 'running', source: 'job' }])
+  app.setTasks([{ id: 'job:1', label: 'build', status: 'running' }])
+  await vt.waitForRender()
+  // A nonCapturing notice owns no keyboard: the ↓ admission (focusedSeat
+  // 'editor' + tasksActive + the Quick projection) must still reach the
+  // resolver.
+  app.showExtensionOverlay({ kind: 'text', spans: [{ text: 'HUD notice' }] }, { nonCapturing: true })
+  await vt.waitForRender()
+  vt.sendInput('\x1b[B') // down
+  await vt.waitForRender()
+  assert.equal(app.taskQuickFocusedForTest(), true, '↓ must enter Task Quick under a nonCapturing overlay')
+  // B4-B: leave Quick before the capturing witness.
+  vt.sendInput('\x1b')
+  await vt.waitForRender()
+  // A capturing overlay HOLDS the keyboard: the same ↓ belongs to it, so the
+  // conditional affordance must be refused while it is focused.
+  const capturing = app.showExtensionOverlay({ kind: 'text', spans: [{ text: 'modal notice' }] })
+  await vt.waitForRender()
+  assert.equal(app.focusSeatForTest(), 'overlay', 'the capturing overlay must own the seat')
+  vt.sendInput('\x1b[B') // down
+  await vt.waitForRender()
+  assert.equal(app.taskQuickFocusedForTest(), false, 'a focused capturing overlay must own ↓')
+  // Releasing it restores the editor's ↓ route.
+  capturing.close()
+  await vt.waitForRender()
+  vt.sendInput('\x1b[B') // down
+  await vt.waitForRender()
+  assert.equal(app.taskQuickFocusedForTest(), true, '↓ must open Quick Tasks again once the capturing overlay closes')
+  vt.sendInput('\x1b')
+  await vt.waitForRender()
+  assert.equal(app.taskQuickFocusedForTest(), false)
+  vt.sendInput('\x06') // Ctrl+F opens transcript search despite the HUD
+  await vt.waitForRender()
+  assert.equal(app.isSearching(), true)
+  app.stop()
+})
