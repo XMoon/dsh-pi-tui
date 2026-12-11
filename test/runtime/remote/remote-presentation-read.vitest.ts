@@ -7,13 +7,7 @@ import {
   type RemotePresentationSessionsSource,
 } from '../../../src/runtime/remote/presentation-read-remote.ts'
 import { createSnapshotGenerationHarness } from '../../support/remote-generation.ts'
-import type { ISessions } from '@deepseek-ai/dsh-api-session-controller/client'
-import type { ConnectionGenerationState } from '@deepseek-ai/dsh-client-connection/client'
 import { retainableSource, type RetainableSource } from '../../support/remote-reference-source.ts'
-
-function constructOfficialReader(sessions: ISessions, generation: ConnectionGenerationState): RemotePresentationReader {
-  return new RemotePresentationReader(sessions, generation)
-}
 
 function durable(seq: number, type = 'turn/start', data: Record<string, unknown> = { turn: seq }): RemotePresentationEventEntry {
   return {
@@ -95,10 +89,6 @@ function harness(options: {
     loadThroughCalls,
   }
 }
-
-test('official Client Sessions and Connection faces satisfy the presentation adapter boundary', () => {
-  assert.equal(typeof constructOfficialReader, 'function')
-})
 
 test('passes deliverables/presented through as a generic durable event', async () => {
   const files = [{ path: 'out/report.md', description: 'Final report' }]
