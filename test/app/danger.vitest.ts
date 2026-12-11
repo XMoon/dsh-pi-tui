@@ -5,8 +5,8 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
-import { dangerCommand } from '../../src/index.ts'
+import { test } from 'vitest'
+import { dangerCommand } from '../../src/domain/shell/danger.ts'
 
 test('flags destructive commands', () => {
   for (const command of [

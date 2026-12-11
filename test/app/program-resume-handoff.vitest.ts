@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { PROGRAM_RESUME_HANDOFF_ENV, PROGRAM_RESUME_TOKEN_ENV } from '../../src/client/program-resume/handoff.ts'
 import { hostCandidateEnvironment } from '../../src/app/remote-process/local-host-manager.ts'
 import { applyProgramResumeChildEnvironment } from '../../src/app/remote-process/program-resume-child.ts'

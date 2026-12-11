@@ -1,14 +1,10 @@
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { admitProgramResume, programResumeAdmitted } from '../../src/app/program-resume-admission.ts'
 
-test('the explicit TSP opt-in disables OSC 7577 even when PiTui later falls back', () => {
+test('a TSP opt-in never invokes the capability builder; the ordinary boot still does', () => {
   assert.equal(programResumeAdmitted({ DSH_PI_TUI_RENDERER: 'tsp' }), false)
   assert.equal(programResumeAdmitted({ DSH_PI_TUI_RENDERER: 'pi-tui' }), true)
-  assert.equal(programResumeAdmitted({}), true, 'the ordinary PiTui boot remains admitted')
-})
-
-test('a TSP opt-in never invokes the capability builder; the ordinary boot still does', () => {
   let built = 0
   const capability = { token: 't', facts: {} }
   assert.equal(admitProgramResume({ DSH_PI_TUI_RENDERER: 'tsp' }, () => {

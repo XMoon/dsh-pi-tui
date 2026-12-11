@@ -2,7 +2,7 @@
 
 import assert from 'node:assert/strict'
 import { Buffer } from 'node:buffer'
-import { test } from 'node:test'
+import { test } from 'vitest'
 import { openerFor } from '../../src/client/url/open.ts'
 
 test('openerFor carries hostile Windows URLs only as Base64 data through system PowerShell EncodedCommand', () => {

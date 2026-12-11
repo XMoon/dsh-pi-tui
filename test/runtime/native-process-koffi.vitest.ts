@@ -14,11 +14,12 @@
 
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
+import fs from 'node:fs'
 import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { createRequire } from 'node:module'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import { test, type TestContext } from 'vitest'
+import { test, vi, type TestContext } from 'vitest'
 import { testLifecycle } from '../support/temp-lifecycle.ts'
 import { copyKoffiPackage } from '../support/darwin-koffi-fixture.ts'
 import { resolveDshKoffi } from '../../src/runtime/native-process/darwin.ts'
@@ -341,4 +342,20 @@ test('missing native naming dependency reports unavailability without throwing',
     warn: (_message, fields) => { warnings.push(fields?.code) },
   }))
   assert.deepEqual(warnings, ['NATIVE_UNAVAILABLE'])
+})
+
+test('a read-only procfs leaves thread naming nonfatal and reports the OS error', t => {
+  if (process.platform !== 'linux') t.skip('read-only procfs thread naming requires Linux')
+  const warnings: unknown[] = []
+  const write = vi.spyOn(fs, 'writeFileSync').mockImplementation(() => {
+    throw Object.assign(new Error('read-only file system'), { code: 'EROFS' })
+  })
+  try {
+    assert.doesNotThrow(() => nameMainThread('xmdsh-host', '', {
+      warn: (_message, fields) => { warnings.push(fields?.code) },
+    }))
+    assert.deepEqual(warnings, ['EROFS'])
+  } finally {
+    write.mockRestore()
+  }
 })

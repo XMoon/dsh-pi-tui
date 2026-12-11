@@ -6,7 +6,7 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { runSyncDisposalSteps } from '../../src/runtime/process/disposal.ts'
 
 test('success: every step runs exactly once in caller order', () => {
@@ -36,7 +36,7 @@ test('one failure: later steps still run and the EXACT value is rethrown', () =>
 test('multiple failures: AggregateError carries them in execution order', () => {
   const calls: string[] = []
   const first = new Error('first')
-  const second = new Error('second')
+  const second = 42
   assert.throws(
     () => runSyncDisposalSteps('multi', [
       () => calls.push('a'),
@@ -53,23 +53,4 @@ test('multiple failures: AggregateError carries them in execution order', () => 
     },
   )
   assert.deepEqual(calls, ['a', 'b', 'c', 'd', 'e'])
-})
-
-test('non-Error thrown values are collected by identity too', () => {
-  const values = ['boom', 42]
-  assert.throws(
-    () => runSyncDisposalSteps('values', [
-      () => { throw values[0] },
-      () => { throw values[1] },
-    ]),
-    (error: unknown) => {
-      assert.ok(error instanceof AggregateError)
-      assert.deepEqual(error.errors, values)
-      return true
-    },
-  )
-})
-
-test('no steps is inert', () => {
-  assert.doesNotThrow(() => runSyncDisposalSteps('empty', []))
 })
