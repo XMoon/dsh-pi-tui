@@ -27,8 +27,6 @@
     "integration/native-subagents.vitest.ts": 1,
     "integration/host-to-tui-projections.test.ts": 17,
     "integration/host-to-tui-tools.test.ts": 8,
-    "integration/tern-tsp-controller-stale.test.ts": 2,
-    "integration/tern-tsp-direct-application.test.ts": 5,
     "integration/tern-tsp-headless-commands.test.ts": 34,
     "runtime/direct/projections-workflow.test.ts": 2,
     "runtime/direct/tern-tsp-session-browser-commands.vitest.ts": 3,

@@ -28,7 +28,7 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { waitUntil } from '../support/tsp-runner-harness.ts'
 
 interface Recorded {
@@ -232,11 +232,8 @@ async function runQueuedSubmitAcrossOwnerChange(options: {
   // same-owner invalidation and the retaining renderer all announce
   // themselves); this scenario never reaches a prompt write, so the notice is
   // its only sink. The ended-lifetime branch is the one with no sink at all.
-  await drainContinuation()
-  if (!options.endLifetime) {
-    assert.ok(recorded.notices.length > 0,
-      'a released LIVE submission must announce its outcome')
-  }
+  if (options.endLifetime) await drainContinuation()
+  else await waitUntil('the live submission outcome', () => recorded.notices.length > 0)
 
   return {
     editor: recorded.editor,
@@ -254,7 +251,6 @@ async function runQueuedSubmitAcrossOwnerChange(options: {
  * how long the machine takes to run them.
  */
 async function drainContinuation(): Promise<void> {
-  for (let index = 0; index < 50; index += 1) await Promise.resolve()
   await new Promise<void>(resolve => setImmediate(resolve))
 }
 

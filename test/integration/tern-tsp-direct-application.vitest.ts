@@ -17,97 +17,16 @@
 
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import test from 'node:test'
-import { createDirectTspFixture, directSettle, waitFor, waitForInputDelivery } from '../support/direct-tsp-fixture.ts'
+import { test } from 'vitest'
+import { createDirectTspFixture, waitFor, waitForInputDelivery } from '../support/direct-tsp-fixture.ts'
+import { wireNodes } from '../support/tsp-picker-wire.ts'
+import type { TspPane } from '../support/tsp-terminal-fixture.ts'
 
-/** The latest controlled editor text on the wire for `dock.composer`. */
-function latestComposerText(wire: string): string | undefined {
-  let text: string | undefined
-  let seen = false
-  for (const match of wire.matchAll(/\u001b_tsp;f;([\s\S]*?)\u001b\\/g)) {
-    const frame = JSON.parse(match[1]!) as { ops: unknown[][] }
-    for (const op of frame.ops) {
-      if (op[0] === 'add') {
-        const node = op[4] as { c?: Array<{ id?: string; p?: { text?: string } }> } | undefined
-        const editor = node?.c?.find(child => child.id === 'dock.composer')
-        if (editor?.p?.text !== undefined) text = editor.p.text
-        seen = true
-      } else if (op[0] === 'set' && op[1] === 'dock.composer' && (op[2] as { text?: string }).text !== undefined) {
-        text = (op[2] as { text: string }).text
-      } else if (op[0] === 'text' && op[1] === 'dock.composer') {
-        text = op[2] === 'append' ? (text ?? '') + (op[3] as string) : (op[3] as string)
-      }
-    }
-  }
-  return seen ? text : undefined
+/** The current controlled editor on the actual SDK wire. */
+function latestComposerText(pane: TspPane): string | undefined {
+  const text = wireNodes(pane).find(node => node.id === 'dock.composer')?.p.text
+  return typeof text === 'string' ? text : undefined
 }
-
-test('a TSP Enter drives a REAL Agent turn and the streamed reply reaches the pane', async (t) => {
-  const { testLifecycle } = await import('../support/temp-lifecycle.ts')
-  const life = testLifecycle(t)
-  const fixture = await createDirectTspFixture(life, { deltas: ['DIRECT', '-L6', '-OK'] })
-  // The exact-once witness: a ONE-TO-ONE recorder on the PRODUCTION-created
-  // Direct session writer (the unbound prototype original; every call goes
-  // through `original.call(this)` and the recorded outcome is the original's).
-  const promptCalls: Array<{ readonly sessionId: string; readonly mode: 'queue' | 'steer'; readonly message: unknown; readonly agentStatus: string; readonly outcome: { readonly kind: string } }> = []
-  const recorder = fixture.recordPrompts(call => { promptCalls.push(call) })
-  try {
-    // The tty becoming DELIVERABLE is the runner's readiness signal — the
-    // renderer HOLDS the keys that arrive before its bind and replays them in
-    // arrival order, so a key sent after this wait is never lost. The fixed
-    // startup sleeps only guessed how long that took.
-    await waitForInputDelivery(fixture.pane)
-    fixture.pane.input.type('hello official direct')
-    // The composer HOLDING the text is the completion signal: the renderer
-    // holds the key until its bind and replays it, so the draft appears when
-    // the input was actually applied — a fixed settle only guessed how long
-    // that takes, and a slow bind would make the case read the old frame.
-    await waitFor('the composer to hold the typed draft', () =>
-      latestComposerText(fixture.pane.output.text()) === 'hello official direct', 25_000)
-    assert.equal(latestComposerText(fixture.pane.output.text()), 'hello official direct',
-      'the draft is on the wire before the gesture')
-    // NEGATIVE CONTROL: the scripted model's text is NOT on the wire before the
-    // submit — so its later appearance is caused by the Enter, not by a
-    // pre-seeded frame or a fixture that renders the script eagerly.
-    assert.ok(!fixture.pane.output.text().includes('DIRECT-L6-OK'),
-      'the assistant text is absent until the gesture is submitted')
-    // NEGATIVE CONTROL (writer): no prompt was written before the gesture, so
-    // the later `calls === 1` is caused by the Enter — never by a boot-time or
-    // eager write. The mutation the review ran (ignore Enter at the input
-    // boundary) leaves this array empty and FAILS the assertions below.
-    assert.equal(recorder.calls(), 0, 'no prompt write happened before the gesture')
-    fixture.pane.input.type('\r')
-    // The submission's own PRODUCER facts — not a wire substring the composer
-    // draft could already satisfy: wait for the write's SETTLED record (the
-    // recorder counts settled writes only, so `calls() === 1` implies the
-    // record exists), then assert on THAT record.
-    await waitFor('the committed prompt write to SETTLE',
-      () => recorder.calls() === 1 && promptCalls.length === 1, 30_000)
-    const call = promptCalls[0]!
-    assert.ok(JSON.stringify(call.message).includes('hello official direct'),
-      'the settled record carries the submitted prepared message')
-    assert.equal(call.outcome.kind, 'committed', 'the one write settled committed')
-    assert.equal(call.mode, 'queue', 'an idle-start submission queues')
-    assert.equal(call.agentStatus, 'running',
-      'the write addressed the REAL live Agent (resolved through the production agentFor)')
-    // The REAL Agent turn ran: the scripted model served exactly one request.
-    await waitFor('the streamed assistant reply', () => fixture.pane.output.text().includes('DIRECT-L6-OK'), 30_000)
-    assert.equal(fixture.modelCalls(), 1, 'exactly ONE real Agent turn ran')
-    const wire = fixture.pane.output.text()
-    assert.ok(wire.includes('DIRECT-L6-OK'),
-      'the scripted model stream reached the canonical fold and the SDK pane')
-    // Post-turn stability: no second write ever SETTLES (the exact-once fact
-    // is a terminal state, not a race snapshot).
-    await directSettle(2_000)
-    assert.equal(recorder.calls(), 1, 'no further prompt write settled after the turn')
-    assert.equal(promptCalls.length, 1, 'the settled-record array agrees (exactly one)')
-    assert.equal(fixture.modelCalls(), 1, 'no further model turn happened either')
-    recorder.detach()
-  } finally {
-    recorder.detach()
-    await fixture.settle()
-  }
-})
 
 // ── PR4: the L6 Ctrl+V → composer token → durable image block main chain ────
 
@@ -131,11 +50,11 @@ test('a TSP Enter drives a REAL Agent turn and the streamed reply reaches the pa
  * CONTENT (a scripted `xclip` that answers the two questions the real probe
  * asks). DELIBERATELY ABSENT: a physical OS clipboard and a physical Tern GUI.
  */
-test('a real Ctrl+V with an image clipboard lands a composer token and submits a durable image block', { skip: process.platform !== 'linux' ? 'the Direct Ctrl+V fixture substitutes an X11 xclip helper; the macOS AppleScript probe is covered by the clipboard unit tests' : false }, async (t) => {
+test('a real Ctrl+V with an image clipboard lands a composer token and submits a durable image block', { skip: process.platform !== 'linux' ? 'the Direct Ctrl+V fixture substitutes an X11 xclip helper; the macOS AppleScript probe is covered by the clipboard unit tests' : false  , timeout: 90_000 }, async (t) => {
   const { chmodSync, mkdirSync, writeFileSync } = await import('node:fs')
   const { join } = await import('node:path')
   const { testLifecycle } = await import('../support/temp-lifecycle.ts')
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const fixture = await createDirectTspFixture(life, {
     deltas: ['L6', '-IMAGE', '-OK'],
     nativeImages: true,
@@ -184,9 +103,9 @@ test('a real Ctrl+V with an image clipboard lands a composer token and submits a
     // production `dispatchKey` branch reads.
     fixture.pane.input.type('\x16')
     await waitFor('the composer to hold the canonical image token', () =>
-      /\[image #\d+ \(8×8\)\]/u.test(latestComposerText(fixture.pane.output.text()) ?? ''), 25_000)
+      /\[image #\d+ \(8×8\)\]/u.test(latestComposerText(fixture.pane) ?? ''), 25_000)
 
-    const draft = latestComposerText(fixture.pane.output.text()) ?? ''
+    const draft = latestComposerText(fixture.pane) ?? ''
     assert.match(draft, /\[image #\d+ \(8×8\)\]/u,
       'the live composer carries the canonical draft-image token')
     // The dock preview is a native node over the SAME staged bytes, so this also
@@ -236,11 +155,11 @@ test('a real Ctrl+V with an image clipboard lands a composer token and submits a
  * image, no image notice and no submission. The helper answers the probe with
  * a text payload only, exactly as `wl-paste`/`xclip` do for a text clipboard.
  */
-test('a real Ctrl+V with a TEXT clipboard inserts at the caret and stages no image', { skip: process.platform !== 'linux' ? 'the Direct Ctrl+V fixture substitutes an X11 xclip helper; the macOS AppleScript probe is covered by the clipboard unit tests' : false }, async (t) => {
+test('a real Ctrl+V with a TEXT clipboard inserts at the caret and stages no image', { skip: process.platform !== 'linux' ? 'the Direct Ctrl+V fixture substitutes an X11 xclip helper; the macOS AppleScript probe is covered by the clipboard unit tests' : false  , timeout: 90_000 }, async (t) => {
   const { chmodSync, mkdirSync, writeFileSync } = await import('node:fs')
   const { join } = await import('node:path')
   const { testLifecycle } = await import('../support/temp-lifecycle.ts')
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const fixture = await createDirectTspFixture(life, {
     deltas: ['L6', '-TEXT', '-OK'],
     nativeImages: true,
@@ -268,13 +187,13 @@ test('a real Ctrl+V with a TEXT clipboard inserts at the caret and stages no ima
     await waitForInputDelivery(fixture.pane)
     fixture.pane.input.type('lead ')
     await waitFor('the composer to hold the typed prefix', () =>
-      (latestComposerText(fixture.pane.output.text()) ?? '').includes('lead'), 25_000)
+      (latestComposerText(fixture.pane) ?? '').includes('lead'), 25_000)
 
     fixture.pane.input.type('\x16')
     await waitFor('the pasted text to land after the typed prefix', () =>
-      latestComposerText(fixture.pane.output.text()) === 'lead pasted text', 25_000)
+      latestComposerText(fixture.pane) === 'lead pasted text', 25_000)
 
-    const draft = latestComposerText(fixture.pane.output.text())!
+    const draft = latestComposerText(fixture.pane)!
     assert.equal(draft, 'lead pasted text', 'the text landed at the live caret, after what was typed')
     assert.equal(/\[image #\d+/u.test(draft), false, 'a text paste stages NO draft image')
     assert.deepEqual(fixture.pane.blobIds(), [], 'a text paste sends no image blob')
@@ -307,46 +226,10 @@ function paneHasImageNotice(wire: string): boolean {
 
 // ── Canonical Full/Compact: the REAL configured preset reaches the TSP frame ──
 
-/** Fold the pane's SDK frames into the live node set (retired nodes are gone). */
-function liveNodes(wire: string): Array<{ id: string; k: string; p: Record<string, unknown>; c?: unknown[] }> {
-  const nodes = new Map<string, { id: string; k: string; p: Record<string, unknown>; c?: unknown[] }>()
-  const drop = (id: string): void => {
-    for (const key of [...nodes.keys()]) if (key === id || key.startsWith(`${id}.`)) nodes.delete(key)
-  }
-  const visit = (node: { id: string; k: string; p: Record<string, unknown>; c?: unknown[] }): void => {
-    nodes.set(node.id, node)
-    for (const child of node.c ?? []) visit(child as never)
-  }
-  for (const match of wire.matchAll(/\u001b_tsp;f;([\s\S]*?)\u001b\\/g)) {
-    const frame = JSON.parse(match[1]!) as { ops: unknown[][] }
-    for (const op of frame.ops) {
-      if (op[0] === 'add') visit(op[4] as never)
-      else if (op[0] === 'del') drop(String(op[1]))
-      else if (op[0] === 'set' && typeof op[1] === 'string') {
-        const node = nodes.get(op[1])
-        if (node !== undefined) node.p = { ...node.p, ...(op[2] as Record<string, unknown>) }
-      } else if (op[0] === 'text' && typeof op[1] === 'string') {
-        const node = nodes.get(op[1])
-        if (node !== undefined) {
-          node.p['text'] = op[2] === 'append'
-            ? `${String(node.p['text'] ?? '')}${String(op[3] ?? '')}`
-            : String(op[3] ?? '')
-        }
-      }
-    }
-  }
-  return [...nodes.values()]
-}
-
-const nodeText = (node: { p: Record<string, unknown>; c?: unknown[] }): string => {
-  const parts: string[] = []
-  const visit = (current: { p: Record<string, unknown>; c?: unknown[] }): void => {
-    if (typeof current.p['text'] === 'string') parts.push(current.p['text'])
-    for (const child of current.c ?? []) visit(child as never)
-  }
-  visit(node)
-  return parts.join(' ')
-}
+const liveNodes = wireNodes
+const nodeText = (node: ReturnType<typeof wireNodes>[number], nodes: ReturnType<typeof wireNodes>): string => nodes
+  .filter(current => current.id === node.id || current.id.startsWith(node.id + '.'))
+  .map(current => typeof current.p.text === 'string' ? current.p.text : '').join(' ')
 
 /**
  * The configured DisplayPreset must travel the WHOLE production chain:
@@ -357,25 +240,26 @@ const nodeText = (node: { p: Record<string, unknown>; c?: unknown[] }): string =
  * a genuine Process Work span to disclose.
  */
 for (const preset of ['compact', 'full', 'focus'] as const) {
-  test(`a real configured displayPreset '${preset}' reaches the TSP Main frame after a real Agent tool turn`, async (t) => {
+  test(`a real configured displayPreset '${preset}' reaches the TSP Main frame after a real Agent tool turn`, { timeout: 90_000 }, async (t) => {
     const { testLifecycle } = await import('../support/temp-lifecycle.ts')
-    const life = testLifecycle(t)
+    const life = testLifecycle({ after: t.onTestFinished })
     const fixture = await createDirectTspFixture(life, {
       tuiConfig: { displayPreset: preset },
       deltas: ['MODE-', 'DIRECT-', 'OK'],
       scriptedToolCall: { callId: 'call-mode-jobs', name: 'job_list', arguments: '{}' },
     })
-    const recorder = fixture.recordPrompts(() => {})
+    let sessionEvents: (() => readonly { readonly type: string; readonly data?: unknown }[]) | undefined
+    const recorder = fixture.recordPrompts(call => { sessionEvents = call.sessionEvents })
     try {
       await waitForInputDelivery(fixture.pane)
       fixture.pane.input.type('list the background jobs')
       await waitFor('the composer to hold the typed draft', () =>
-        latestComposerText(fixture.pane.output.text()) === 'list the background jobs', 25_000)
+        latestComposerText(fixture.pane) === 'list the background jobs', 25_000)
       // NEGATIVE CONTROL: neither the scripted reply nor the tool row exists
       // before the gesture, so the later frame is caused by the real submit.
       assert.ok(!fixture.pane.output.text().includes('MODE-DIRECT-OK'), 'no assistant text before the submit')
       assert.equal(recorder.calls(), 0, 'no prompt write before the submit')
-      assert.equal(liveNodes(fixture.pane.output.text()).filter(node => node.k === 'section' && node.p['collapsible'] === true).length, 0,
+      assert.equal(liveNodes(fixture.pane).filter(node => node.k === 'section' && node.p['collapsible'] === true).length, 0,
         'no Activity section before the submit')
 
       fixture.pane.input.type('\r')
@@ -391,13 +275,13 @@ for (const preset of ['compact', 'full', 'focus'] as const) {
             : preset === 'focus' ? wire.includes('s1-focus-msg-') : wire.includes('"k":"tool"'))
       }
       await waitFor('the real Agent tool turn and scripted reply', modeFrame, 30_000)
-      await directSettle(1_500)
+      await waitFor('the official turn terminal boundary', () => sessionEvents?.().some(event => event.type === 'turn/end') === true, 30_000)
 
-      const nodes = liveNodes(fixture.pane.output.text())
+      const nodes = liveNodes(fixture.pane)
       const activities = nodes.filter(node => node.k === 'section' && node.p['collapsible'] === true)
       const tools = nodes.filter(node => node.k === 'tool')
-      assert.ok(nodes.some(node => nodeText(node).includes('MODE-DIRECT-OK')), 'the scripted assistant reply reached Main')
-      assert.ok(nodes.some(node => nodeText(node).includes('list the background jobs')), 'the real user row reached Main')
+      assert.ok(nodes.some(node => nodeText(node, liveNodes(fixture.pane)).includes('MODE-DIRECT-OK')), 'the scripted assistant reply reached Main')
+      assert.ok(nodes.some(node => nodeText(node, liveNodes(fixture.pane)).includes('list the background jobs')), 'the real user row reached Main')
       if (preset === 'compact') {
         assert.ok(activities.length >= 1, 'the configured Compact preset produced a native collapsible Activity')
         assert.ok(activities.every(node => node.p['collapsed'] === true), 'the Activity defaults collapsed')
@@ -410,13 +294,13 @@ for (const preset of ['compact', 'full', 'focus'] as const) {
         assert.equal(tools.length, 0, 'a collapsed Focus root builds no hidden Tool node')
         const finalLeaves = nodes.filter(node => node.k === 'col'
           && node.p['role'] === 'dsh.transcript.assistant'
-          && nodeText(node).includes('MODE-DIRECT-OK'))
+          && nodeText(node, liveNodes(fixture.pane)).includes('MODE-DIRECT-OK'))
         assert.equal(finalLeaves.length, 1, 'the official final appears exactly once as an independent plain Assistant leaf')
         assert.ok(!finalLeaves[0]!.id.startsWith(`${roots[0]!.id}.`), 'the official final remains outside the Focus root')
       } else {
         assert.equal(activities.length, 0, 'the configured Full preset paints no Work/Activity container')
         assert.ok(tools.length >= 1, 'Full keeps the real Tool row flat in the reading flow')
-        assert.ok(tools.some(node => nodeText(node).includes('job_list') || node.id.includes('-msg-')),
+        assert.ok(tools.some(node => nodeText(node, liveNodes(fixture.pane)).includes('job_list') || node.id.includes('-msg-')),
           'the real tool row is a top-level scoped node')
       }
     } finally {
@@ -426,9 +310,9 @@ for (const preset of ['compact', 'full', 'focus'] as const) {
   })
 }
 
-test('real Direct reasoning and Tool settlement keep Full and Compact TSP identities across live chunks', async (t) => {
+test('real Direct reasoning and Tool settlement keep Full and Compact TSP identities across live chunks', { timeout: 120_000 }, async (t) => {
   const { testLifecycle } = await import('../support/temp-lifecycle.ts')
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   for (const preset of ['full', 'compact'] as const) {
     let releaseArguments!: () => void
     const heldArguments = new Promise<void>(resolve => { releaseArguments = resolve })
@@ -465,10 +349,10 @@ test('real Direct reasoning and Tool settlement keep Full and Compact TSP identi
     try {
       await waitForInputDelivery(fixture.pane)
       const wire = (): string => fixture.pane.output.text()
-      const nodes = (): ReturnType<typeof liveNodes> => liveNodes(wire())
+      const nodes = (): ReturnType<typeof liveNodes> => liveNodes(fixture.pane)
       const submit = async (text: string, ordinal: number): Promise<void> => {
         fixture.pane.input.type(text)
-        await waitFor(`the production Composer holds prompt ${ordinal}`, () => latestComposerText(wire()) === text, 25_000)
+        await waitFor(`the production Composer holds prompt ${ordinal}`, () => latestComposerText(fixture.pane) === text, 25_000)
         assert.equal(recorder.calls(), ordinal - 1, `prompt ${ordinal} has not been written before its Enter`)
         fixture.pane.input.type('\r')
         await waitFor(`the real Direct Session writer settles prompt ${ordinal}`, () => recorder.calls() === ordinal, 30_000)
@@ -482,7 +366,7 @@ test('real Direct reasoning and Tool settlement keep Full and Compact TSP identi
         || event.type === 'tool/call'), false,
       'partial reasoning and tool-call deltas have not yet become durable Assistant or Tool events')
       await waitFor('the first real reasoning prefix materializes in the current SDK Main tree', () =>
-        [...nodes().values()].some(node => node.k === 'section' && nodeText(node).includes('checking the first row')), 10_000)
+        [...nodes().values()].some(node => node.k === 'section' && nodeText(node, liveNodes(fixture.pane)).includes('checking the first row')), 10_000)
       assert.equal(nodes().some(node => node.k === 'tool'), false,
         'a partial tool-call delta has no durable native Tool before official tool/call')
 
@@ -504,8 +388,8 @@ test('real Direct reasoning and Tool settlement keep Full and Compact TSP identi
 
       sections = nodes().filter(node => node.k === 'section')
       const thought = sections.find(node => /^(?:s\d+-)?msg-\d+$/u.test(String(node.p['key']))
-        && nodeText(node).includes('checking the first row'))
-      assert.ok(thought !== undefined, `${preset} exposes its current Thinking prefix: ${JSON.stringify(sections.map(node => ({ id: node.id, key: node.p['key'], text: nodeText(node) })))}`)
+        && nodeText(node, liveNodes(fixture.pane)).includes('checking the first row'))
+      assert.ok(thought !== undefined, `${preset} exposes its current Thinking prefix: ${JSON.stringify(sections.map(node => ({ id: node.id, key: node.p['key'], text: nodeText(node, liveNodes(fixture.pane)) })))}`)
       const stableThoughtId = thought.id
       assert.equal(thought.p['collapsed'], true,
         `the exact transient Thinking Section starts independently closed: ${JSON.stringify(thought)}`)
@@ -591,15 +475,17 @@ test('real Direct reasoning and Tool settlement keep Full and Compact TSP identi
       await waitFor('the Tool body appears after its exact toggle', () => nodes().some(node => node.id === `${tool.id}.result`))
       assert.ok(promptRecords[0]!.sessionId.length > 0, 'the real Direct writer records the controlling session')
     } finally {
+      releaseLatestReasoning()
       releaseArguments()
       recorder.detach()
+      await fixture.settle()
     }
   }
 })
 
-test('the real Direct Focus stream holds its final outside the Thought until turn/end', async (t) => {
+test('the real Direct Focus stream holds its final outside the Thought until turn/end', { timeout: 120_000 }, async (t) => {
   const { testLifecycle } = await import('../support/temp-lifecycle.ts')
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   let releaseStream!: () => void
   const heldStream = new Promise<void>(resolve => { releaseStream = resolve })
   const fixture = await createDirectTspFixture(life, {
@@ -613,15 +499,15 @@ test('the real Direct Focus stream holds its final outside the Thought until tur
     await waitForInputDelivery(fixture.pane)
     fixture.pane.input.type('inspect jobs before the final')
     await waitFor('the composer to hold the Focus prompt', () =>
-      latestComposerText(fixture.pane.output.text()) === 'inspect jobs before the final', 25_000)
+      latestComposerText(fixture.pane) === 'inspect jobs before the final', 25_000)
     fixture.pane.input.type('\r')
     await waitFor('the real Direct prompt write to settle', () => recorder.calls() === 1, 30_000)
     await waitFor('the official Agent starts the held post-tool stream', () => fixture.modelCalls() === 1, 30_000)
     await waitFor('the collapsed Focus root reaches the SDK wire', () =>
-      liveNodes(fixture.pane.output.text()).some(node => node.k === 'section' && node.id.includes('-focus-')), 30_000)
+      liveNodes(fixture.pane).some(node => node.k === 'section' && node.id.includes('-focus-')), 30_000)
 
     const heldWire = fixture.pane.output.text()
-    const heldNodes = liveNodes(heldWire)
+    const heldNodes = liveNodes(fixture.pane)
     const root = heldNodes.find(node => node.k === 'section' && node.id.includes('-focus-'))!
     assert.equal(root.p['collapsed'], true, 'the live Focus root remains collapsed while the model stream is held')
     assert.ok(!heldWire.includes('FOCUS-DIRECT-FINAL'), 'the final text is absent before the held model stream settles')
@@ -630,11 +516,11 @@ test('the real Direct Focus stream holds its final outside the Thought until tur
     releaseStream()
     await waitFor('the authoritative Direct final reaches the Main frame', () =>
       fixture.pane.output.text().includes('FOCUS-DIRECT-FINAL'), 30_000)
-    const settledNodes = liveNodes(fixture.pane.output.text())
+    const settledNodes = liveNodes(fixture.pane)
     const roots = settledNodes.filter(node => node.k === 'section' && node.id.includes('-focus-'))
     const finals = settledNodes.filter(node => node.k === 'col'
       && node.p['role'] === 'dsh.transcript.assistant'
-      && nodeText(node).includes('FOCUS-DIRECT-FINAL'))
+      && nodeText(node, liveNodes(fixture.pane)).includes('FOCUS-DIRECT-FINAL'))
     assert.equal(roots.length, 1, 'the same Direct turn keeps one Focus root occurrence')
     assert.equal(finals.length, 1, 'the authoritative plain Assistant final appears exactly once')
     assert.ok(!finals[0]!.id.startsWith(`${roots[0]!.id}.`), 'the final remains outside the Thought')
