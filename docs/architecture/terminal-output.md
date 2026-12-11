@@ -757,7 +757,7 @@ cwd source is never re-chosen in the terminal adapter. Authority:
 |---|---|---|
 | projection semantics (whitelist, CR/TAB, incomplete sequences, 1 MiB bound) | `test/tui/terminal-display-sanitize.vitest.ts` | pure `string -> string` behaviour |
 | untrusted transcript bytes on the wire | `test/domain/transcript-rendering.vitest.ts` | Full/Compact/Focus, every message class, raw source unchanged, one-row command/tool/Activity identities |
-| Job body / search / copy | `test/app/job-inspector-workspace.vitest.ts`, `test/app/job-output-interaction.test.ts`, `test/app/job-workspace-visual.test.ts` | hostile output, CR records, Find on the painted row, byte-exact copy |
+| Job body / search / copy | `test/app/job-inspector-workspace.vitest.ts`, `test/app/job-output-interaction.vitest.ts`, `test/app/job-workspace-visual.test.ts` | hostile output, CR records, Find on the painted row, byte-exact copy |
 | local `!` shell log | `test/tui/local-shell-card.vitest.ts` | whitelisted SGR only, CR frames readable |
 | sibling surfaces | `test/domain/approval.vitest.ts`, `test/app/plugin-manager-classify.vitest.ts`, `test/app/plugin-manager-install.vitest.ts`, `test/tui/model-picker.vitest.ts`, `test/integration/job-output-viewer.vitest.ts`, `test/app/session-picker-content-search.vitest.ts` | no fake hint row via CR, no OSC in chrome, LF/CRLF/TAB/OSC folded onto ONE row per single-line field |
 | builtin footer + welcome chrome | `test/domain/footer-display-safety.vitest.ts`, `test/domain/rendering.test.ts` | hostile cwd/model/branch/project/preset/version rendered through the REAL default footer and welcome card: one physical row each, no OSC/C1 at the TTY, raw workspace authority untouched |

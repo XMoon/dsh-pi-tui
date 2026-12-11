@@ -15,7 +15,7 @@
 
 import assert from 'node:assert/strict'
 import { createAppLifecycleGuard } from '../support/app-lifecycle-guard.ts'
-import { afterEach, test } from 'node:test'
+import { afterEach, test } from 'vitest'
 import { stripTerminalSequences, visibleWidth, type Component } from '@xmoon76/pi-tui'
 import type { TaskBrowserHandle, TuiAppEvents } from '../../src/tui-app.ts'
 import { TuiApp } from '../../src/tui-app.ts'
@@ -87,10 +87,6 @@ async function paintedWhen(
     painted = view(vt)
   }
   return painted
-}
-
-async function flush(rounds = 8): Promise<void> {
-  for (let index = 0; index < rounds; index += 1) await new Promise<void>(resolve => setTimeout(resolve, 0))
 }
 
 interface ObservationRecord {
@@ -366,7 +362,6 @@ test('the real Job screen follows the tail, PgUp/Home/arrows really scroll the O
   // the bar's own position fact is read from the user's sink.
   const { vt, app } = startApp({}, {}, 120, 40)
   const harness = attachTasks(app, { jobIds: ['job-a'] })
-  await flush()
   app.setTranscript([{ kind: 'assistant', turn: 1, text: 'transcript row' }])
   vt.sendInput('kept draft')
   await vt.waitForRender()
@@ -424,7 +419,6 @@ test('the real Job screen follows the tail, PgUp/Home/arrows really scroll the O
 test('a newer official snapshot never moves a PAUSED viewport; End catches up and keeps following', async () => {
   const { vt, app } = startApp({}, {}, 120, 40)
   const harness = attachTasks(app, { jobIds: ['job-a'] })
-  await flush()
   await openFirstJob(vt, harness)
   const observation = harness.observation
   observation.latest()!.emit({ text: numberedLines(0, 199) })
@@ -459,7 +453,6 @@ test('a newer official snapshot never moves a PAUSED viewport; End catches up an
 test('a real alt-screen wheel pauses follow, and a later append is not followed', async () => {
   const { vt, app } = startApp()
   const harness = attachTasks(app, { jobIds: ['job-a'] })
-  await flush()
   await openFirstJob(vt, harness)
   harness.observation.latest()!.emit({ text: numberedLines(0, 199) })
   await vt.waitForRender()
@@ -489,7 +482,6 @@ test('a real alt-screen wheel pauses follow, and a later append is not followed'
 test('a real scrollbar press, drag and release move the Output, keep it paused and never re-arm follow', async () => {
   const { vt, app } = startApp()
   const harness = attachTasks(app, { jobIds: ['job-a'] })
-  await flush()
   await openFirstJob(vt, harness)
   harness.observation.latest()!.emit({ text: numberedLines(0, 199) })
   await vt.waitForRender()
@@ -543,7 +535,6 @@ test('a real scrollbar press, drag and release move the Output, keep it paused a
 test('the effective Find opens the JOB Find over the retained body and never enters the Transcript search', async () => {
   const { vt, app } = startApp()
   const harness = attachTasks(app, { jobIds: ['job-a'] })
-  await flush()
   await openFirstJob(vt, harness)
   harness.observation.latest()!.emit({ text: `retained head\nneedle here\nretained tail` })
   await vt.waitForRender()
@@ -591,7 +582,6 @@ test('the effective Find opens the JOB Find over the retained body and never ent
 test('the Job bar Esc affordance closes once and leaves a Find instead of closing it', async () => {
   const { vt, app } = startApp({}, {}, 80, 24)
   const harness = attachTasks(app, { jobIds: ['job-a'] })
-  await flush()
   await openFirstJob(vt, harness)
   harness.observation.latest()!.emit({ text: numberedLines(0, 9) })
   await vt.waitForRender()
@@ -629,7 +619,6 @@ test('the Job bar Esc affordance closes once and leaves a Find instead of closin
 test('a stale Job bar release is inert after a press that the frame invalidated', async () => {
   const { vt, app } = startApp({}, {}, 80, 24)
   const harness = attachTasks(app, { jobIds: ['job-a'] })
-  await flush()
   await openFirstJob(vt, harness)
   harness.observation.latest()!.emit({ text: numberedLines(0, 9) })
   await vt.waitForRender()
@@ -658,7 +647,6 @@ test('a Job opened with an ALREADY observed retained snapshot is searchable and 
   // push (a settled/quiet Job never sends one).
   const { vt, app } = startApp({}, {}, 120, 40)
   const harness = attachTasks(app, { jobIds: ['job-a'] })
-  await flush()
   await openFirstJob(vt, harness)
   await vt.waitForRender()
   assert.equal(harness.observation.records.length, 1, 'the sync first snapshot opened exactly ONE observer')
@@ -685,33 +673,11 @@ test('a Job opened with an ALREADY observed retained snapshot is searchable and 
 
 // ── B-05c: Stop is not advertised while a Find owns the ordinary keys ──────
 
-test('the Action Bar stops advertising Stop while a Find is active and restores it after Esc', async () => {
-  const { vt, app } = startApp({}, {}, 120, 40)
-  const harness = attachTasks(app, { jobIds: ['job-a'] })
-  await flush()
-  await openFirstJob(vt, harness)
-  harness.observation.latest()!.emit({ text: 'retained job-a' })
-  await vt.waitForRender()
-  const bar = (): string => rawView(vt).at(-1) ?? ''
-  assert.match(bar(), /stop/, 'a running Job advertises Stop in the normal state')
-
-  vt.sendInput('\x06')
-  await vt.waitForRender()
-  assert.match(view(vt), /Find Output:/)
-  assert.ok(!bar().includes('stop'),
-    `the Action Bar must not advertise Stop while the SearchRow consumes ordinary keys:\n${bar()}`)
-  vt.sendInput('\x1b')
-  await vt.waitForRender()
-  assert.match(bar(), /stop/, 'leaving the search restores the Stop advertisement')
-  app.stop()
-})
-
 // ── B-05e: the Action Bar does not promise keys the search state consumes ──
 
 test('the Action Bar drops the inert End/Find hints while the query is being edited', async () => {
   const { vt, app } = startApp({}, {}, 200, 40)
   const harness = attachTasks(app, { jobIds: ['job-a'] })
-  await flush()
   await openFirstJob(vt, harness)
   harness.observation.latest()!.emit({ text: numberedLines(0, 99) })
   await vt.waitForRender()
@@ -732,15 +698,26 @@ test('the Action Bar drops the inert End/Find hints while the query is being edi
     `the Find entry cannot re-enter while already editing:\n${bar()}`)
   assert.ok(!bar().includes('stop'))
 
+  vt.sendInput('s')
+  await vt.waitForRender()
+  assert.match(view(vt), /Find Output: s/)
+  assert.deepEqual(harness.observation.stops, [])
+
   vt.sendInput('\r') // NAVIGATE: End really resumes, Find really re-enters
   await vt.waitForRender()
   assert.match(view(vt), /Follow paused/)
   assert.match(bar(), /Resume \[End\]/)
   assert.match(bar(), /Ctrl\+F find/)
   assert.ok(!bar().includes('stop'), 'NAVIGATE keeps the read-only result keys')
+  vt.sendInput('s')
+  await vt.waitForRender()
+  assert.deepEqual(harness.observation.stops, [])
   vt.sendInput('\x1b')
   await vt.waitForRender()
   assert.match(bar(), /stop/, 'leaving the search restores Stop')
+  vt.sendInput('s')
+  await vt.waitForRender()
+  assert.deepEqual(harness.observation.stops, ['job-a'])
   app.stop()
 })
 
@@ -749,7 +726,6 @@ test('the Action Bar drops the inert End/Find hints while the query is being edi
 test('Ctrl+Shift+F (the fork search chord) opens the Job Find, never the fork search overlay', async () => {
   const { vt, app } = startApp({}, {}, 120, 40)
   const harness = attachTasks(app, { jobIds: ['job-a'] })
-  await flush()
   await openFirstJob(vt, harness)
   harness.observation.latest()!.emit({ text: 'needle in the retained body' })
   await vt.waitForRender()
@@ -773,7 +749,6 @@ test('Ctrl+Shift+F (the fork search chord) opens the Job Find, never the fork se
 test('EDIT types n/N as query text, Enter enters result navigation, n/N cycle, and 0 hits stay 0/0', async () => {
   const { vt, app } = startApp()
   const harness = attachTasks(app, { jobIds: ['job-a'] })
-  await flush()
   await openFirstJob(vt, harness)
   harness.observation.latest()!.emit({ text: `needle one\nmiddle\nneedle two\nneedle three` })
   await vt.waitForRender()
@@ -829,7 +804,6 @@ test('EDIT types n/N as query text, Enter enters result navigation, n/N cycle, a
 test('End while EDITING the query stays in the Input and never resumes follow', async () => {
   const { vt, app } = startApp({}, {}, 120, 40)
   const harness = attachTasks(app, { jobIds: ['job-a'] })
-  await flush()
   await openFirstJob(vt, harness)
   harness.observation.latest()!.emit({ text: numberedLines(0, 199) })
   await vt.waitForRender()
@@ -859,7 +833,6 @@ test('End while EDITING the query stays in the Input and never resumes follow', 
 test('the first Esc leaves only the search (still PAUSED in the same Job) and the second returns to the same browser; End resumes from a search', async () => {
   const { vt, app } = startApp()
   const harness = attachTasks(app, { jobIds: ['job-a'] })
-  await flush()
   await openFirstJob(vt, harness)
   harness.observation.latest()!.emit({ text: numberedLines(0, 99) })
   await vt.waitForRender()
@@ -911,7 +884,6 @@ test('Job Find applies both effective Search actions, disabled scopes, Full rema
   // A wide frame makes the selected live Find binding visible in the action bar.
   const { vt, app } = startApp({}, {}, 200, 40)
   const harness = attachTasks(app, { jobIds: ['job-a'] })
-  await flush()
   await openFirstJob(vt, harness)
   harness.observation.latest()!.emit({ text: 'needle' })
   await vt.waitForRender()
@@ -1008,7 +980,6 @@ test('a Find binding remapped onto the reserved physical End cannot shadow the o
   // would advertise the inert `End` as `End find`.
   const { vt, app } = startApp({}, {}, 200, 40)
   const harness = attachTasks(app, { jobIds: ['job-a'] })
-  await flush()
   await openFirstJob(vt, harness)
   harness.observation.latest()!.emit({ text: numberedLines(0, 199) })
   await vt.waitForRender()
@@ -1053,21 +1024,23 @@ test('searching CJK, wrapped and ANSI text keeps the rendered row count and visi
   // highlight comparison is then a same-row, same-width proof.
   const lines = [
     'alpha 中文 needle beta',
-    `wrap ${'x'.repeat(60)}`,
+    `wrap ${'x'.repeat(100)}`,
     '\x1b[31mred needle tail\x1b[39m',
     'tail needle end',
   ].join('\n')
   const contentRows = (vt: VirtualTerminal): string[] =>
-    rawView(vt).filter(row => /alpha|wrap|red needle|tail needle/.test(row)).map(row => row.trim())
+    rawView(vt).filter(row => /alpha|wrap|^x+|red needle|tail needle/.test(row)).map(row => row.trim())
   const { vt, app } = startApp()
   const harness = attachTasks(app, { jobIds: ['job-a'] })
-  await flush()
   await openFirstJob(vt, harness)
   harness.observation.latest()!.emit({ text: lines })
   await vt.waitForRender()
   const before = contentRows(vt)
   const beforeWidths = before.map(row => visibleWidth(row))
-  assert.equal(before.length, 4, 'the whole fixture is visible before the search')
+  const wrapped = before.filter(row => /^(wrap|x+)/.test(row))
+  assert.ok(wrapped.length > 1, 'the long source line really wraps')
+  assert.equal(wrapped.join('').replace(/\s/g, ''), `wrap${'x'.repeat(100)}`, 'every wrapped source cell is visible')
+  assert.equal(before.length, wrapped.length + 3)
 
   vt.sendInput('\x06')
   await vt.waitForRender()
@@ -1126,7 +1099,6 @@ test('a CR progress stream paints distinct records and Find navigates to the row
   for (const width of [40, 80, 160]) {
     const { vt, app } = startApp({}, {}, width, 24)
     const harness = attachTasks(app, { jobIds: ['job-a'] })
-    await flush()
     await openFirstJob(vt, harness)
     // The RAW observation keeps every CR; only the display projection turns
     // each frame into its own line, so the search geometry must come from the
@@ -1154,11 +1126,10 @@ test('a CR progress stream paints distinct records and Find navigates to the row
     assert.ok(target >= 0, `the 100% record is still painted at ${width}`)
     let background = 0
     for (let column = 0; column < width; column += 1) {
-      if (vt.getCellBgRgb(target, column) !== undefined) background += 1
+      if (vt.getCellBgRgb(target, column) === Number.parseInt(currentPalette.searchCurrentBg!.slice(1), 16)) background += 1
     }
     assert.ok(background > 0, `the current hit is the painted 100% record at ${width}`)
     app.dispose()
-    await flush(2)
   }
 })
 
@@ -1167,7 +1138,6 @@ test('a CR progress stream paints distinct records and Find navigates to the row
 test('a truncated retained window rebases a provable anchor, never fabricates GAP, and the footer stays preview-relative', async () => {
   const { vt, app } = startApp({}, {}, 120, 40)
   const harness = attachTasks(app, { jobIds: ['job-a'] })
-  await flush()
   await openFirstJob(vt, harness)
   const observation = harness.observation
   observation.latest()!.emit({ text: numberedLines(0, 199) })
@@ -1206,7 +1176,6 @@ test('a truncated retained window rebases a provable anchor, never fabricates GA
 test('several snapshots before the next frame keep the anchor on the same provable row', async () => {
   const { vt, app } = startApp({}, {}, 120, 40)
   const harness = attachTasks(app, { jobIds: ['job-a'] })
-  await flush()
   await openFirstJob(vt, harness)
   const observation = harness.observation
   observation.latest()!.emit({ text: numberedLines(0, 199) })
@@ -1251,11 +1220,11 @@ test('B-10b2 the current result survives a newer retained window when its row is
   lines[8] = 'needle two'
   const { vt, app } = startApp({}, {}, 120, 40)
   const harness = attachTasks(app, { jobIds: ['job-a'] })
-  await flush()
   await openFirstJob(vt, harness)
-  harness.observation.latest()!.emit({ text: lines.join('\n') })
+  harness.observation.latest()!.emit({ text: lines.join('\n'), progress: 'step 1' })
   await vt.waitForRender()
 
+  assert.match(view(vt), /Progress: step 1/)
   vt.sendInput('\x06')
   await vt.waitForRender()
   vt.sendInput('needle')
@@ -1267,13 +1236,15 @@ test('B-10b2 the current result survives a newer retained window when its row is
   await vt.waitForRender()
   assert.match(view(vt), /2\/2/, 'the second hit is current')
 
-  harness.observation.latest()!.emit({ text: `${lines.join('\n')}\nline 012\nline 013` })
+  harness.observation.latest()!.emit({ text: `${lines.join('\n')}\nline 012\nline 013`, progress: 'step 2' })
   await vt.waitForRender()
   const painted = view(vt)
   assert.match(painted, /2\/2/,
     `a newer window must not reset the provable current hit:\n${painted}`)
   assert.match(painted, /Find Output: needle/)
   assert.match(painted, /Follow paused/)
+  assert.match(painted, /Progress: step 2/)
+  assert.equal(harness.observation.records.length, 1)
   app.stop()
 })
 
@@ -1290,7 +1261,6 @@ test('B-10b3 a truncated window never transfers the current hit to another occur
   lines[120] = 'needle C'
   const { vt, app } = startApp()
   const harness = attachTasks(app, { jobIds: ['job-a'] })
-  await flush()
   await openFirstJob(vt, harness)
   harness.observation.latest()!.emit({ text: lines.join('\n') })
   await vt.waitForRender()
@@ -1330,7 +1300,6 @@ test('B-10b4 a resize re-wrap drops the unprovable hit identity instead of handi
   lines[10] = 'NEED c'
   const { vt, app } = startApp({}, {}, 120, 40)
   const harness = attachTasks(app, { jobIds: ['job-a'] })
-  await flush()
   await openFirstJob(vt, harness)
   const text = lines.join('\n')
   harness.observation.latest()!.emit({ text })
@@ -1379,7 +1348,6 @@ test('B-10b4 a resize re-wrap drops the unprovable hit identity instead of handi
 test('a pending result reveal survives a snapshot that lands between the keypress and the paint', async () => {
   const { vt, app } = startApp({}, {}, 120, 40)
   const harness = attachTasks(app, { jobIds: ['job-a'] })
-  await flush()
   await openFirstJob(vt, harness)
   harness.observation.latest()!.emit({ text: numberedLines(0, 199) })
   await vt.waitForRender()
@@ -1406,12 +1374,13 @@ test('a pending result reveal survives a snapshot that lands between the keypres
 
 test('a truncation that EVICTS the current match falls back to the nearest provable match at the visible anchor', async () => {
   const lines = Array.from({ length: 200 }, (_, index) => `line ${String(index).padStart(3, '0')}`)
+  lines[0] = 'needle earlier one'
+  lines[5] = 'needle earlier two'
   lines[10] = 'needle alpha'
   lines[190] = 'needle beta'
   lines[195] = 'needle gamma'
   const { vt, app } = startApp()
   const harness = attachTasks(app, { jobIds: ['job-a'] })
-  await flush()
   await openFirstJob(vt, harness)
   harness.observation.latest()!.emit({ text: lines.join('\n') })
   await vt.waitForRender()
@@ -1421,10 +1390,14 @@ test('a truncation that EVICTS the current match falls back to the nearest prova
   await vt.waitForRender()
   vt.sendInput('needle')
   await vt.waitForRender()
-  assert.match(view(vt), /1\/3/)
+  assert.match(view(vt), /1\/5/)
   vt.sendInput('\r')
   await vt.waitForRender()
-  assert.match(view(vt), /1\/3/, 'the first hit (row 10) is current after the reveal')
+  vt.sendInput('n')
+  await vt.waitForRender()
+  vt.sendInput('n')
+  await vt.waitForRender()
+  assert.match(view(vt), /3\/5/, 'the evicted third hit is current before the replacement')
 
   // The new window evicts rows 0-149, so the current occurrence itself is GONE
   // (its predicted row is negative) while two other matches survive. With no
@@ -1446,7 +1419,6 @@ test('a truncation that EVICTS the current match falls back to the nearest prova
 test('short frames keep one Output row, the Action Bar last, and a Find only where its row can exist', async () => {
   const { vt, app } = startApp({}, {}, 44, 4)
   const harness = attachTasks(app, { jobIds: ['job-a'] })
-  await flush()
   await openFirstJob(vt, harness)
   harness.observation.latest()!.emit({ text: numberedLines(0, 9) })
   await vt.waitForRender()
@@ -1496,9 +1468,9 @@ test('short frames keep one Output row, the Action Bar last, and a Find only whe
 test('a Job replacement/dispose keeps ONE observer per Job and never restores the old query, anchor or focus', async () => {
   const { vt, app } = startApp()
   const harness = attachTasks(app, { jobIds: ['job-a', 'job-b'] })
-  await flush()
   await openFirstJob(vt, harness)
-  harness.observation.latest()!.emit({ text: numberedLines(0, 99) })
+  const oldObserver = harness.observation.latest()!
+  oldObserver.emit({ text: numberedLines(0, 99) })
   await vt.waitForRender()
   vt.sendInput('\x06')
   await vt.waitForRender()
@@ -1506,6 +1478,9 @@ test('a Job replacement/dispose keeps ONE observer per Job and never restores th
   await vt.waitForRender()
   assert.match(view(vt), /Find Output: line 05/)
 
+  vt.sendInput('\r')
+  await vt.waitForRender()
+  assert.match(view(vt), /Follow paused/)
   // A same-session replacement (A → B) retires A once and B starts clean.
   harness.tasks.openJobView('job-b')
   await vt.waitForRender()
@@ -1515,6 +1490,17 @@ test('a Job replacement/dispose keeps ONE observer per Job and never restores th
   assert.equal(app.focusedComponentForTest() instanceof JobInspectorPanel, true, 'the new Job owns the panel focus')
   assert.deepEqual(harness.observation.forJob('job-a'), [1], 'A released its observer exactly once')
 
+  harness.observation.latest()!.emit({ text: numberedLines(100, 199) })
+  oldObserver.emit({ text: 'STALE A OUTPUT' })
+  await vt.waitForRender()
+  assert.match(view(vt), /Follow on/)
+  assert.match(view(vt), /line 199/)
+  assert.doesNotMatch(view(vt), /STALE A OUTPUT/)
+  vt.sendInput('\x06')
+  await vt.waitForRender()
+  assert.doesNotMatch(view(vt), /Find Output: line 05/)
+  vt.sendInput('\x1b')
+  await vt.waitForRender()
   // Esc closes B once; the old search never revives on the browser.
   vt.sendInput('\x1b')
   await vt.waitForRender()
@@ -1527,35 +1513,6 @@ test('a Job replacement/dispose keeps ONE observer per Job and never restores th
 
 // ── B-13: the strict follow survives a real production push (Direct shape) ──
 
-test('the strict follow/search work over the production observer push, and the PAUSED state is not reset by a newer snapshot', async () => {
-  const { vt, app } = startApp()
-  const harness = attachTasks(app, { jobIds: ['job-a'] })
-  await flush()
-  await openFirstJob(vt, harness)
-  const record = harness.observation.latest()!
-  record.emit({ text: numberedLines(0, 159), progress: 'step 1', status: 'running' })
-  await vt.waitForRender()
-  assert.match(view(vt), /Progress: step 1/)
-  vt.sendInput('\x06')
-  await vt.waitForRender()
-  vt.sendInput('line 12')
-  await vt.waitForRender()
-  vt.sendInput('\r')
-  await vt.waitForRender()
-  assert.match(view(vt), /1\/10/)
-  assert.match(view(vt), /Follow paused/)
-
-  // A reconnect-style newer retained tail arrives through the SAME port.
-  record.emit({ text: numberedLines(0, 179), progress: 'step 2', status: 'running' })
-  await vt.waitForRender()
-  const painted = view(vt)
-  assert.match(painted, /Progress: step 2/, 'the newer snapshot still updates the Header')
-  assert.match(painted, /Follow paused/, 'the newer tail never resets the follow intent')
-  assert.match(painted, /Find Output: line 12/, 'the search row keeps its query')
-  assert.equal(harness.observation.records.length, 1, 'no reconnect opens a second observation')
-  app.stop()
-})
-
 // ── B-08c: the reserved Tab page toggle outranks a Find remap onto it ───────
 
 test('a Find binding remapped onto the reserved Tab cannot shadow the page toggle or be advertised', async () => {
@@ -1566,7 +1523,6 @@ test('a Find binding remapped onto the reserved Tab cannot shadow the page toggl
   // advertised while `Tab` really opened the Find.
   const { vt, app } = startApp({}, {}, 120, 40)
   const harness = attachTasks(app, { jobIds: ['job-a'] })
-  await flush()
   await openFirstJob(vt, harness)
   const bar = (): string => rawView(vt).at(-1) ?? ''
   harness.observation.latest()!.emit({ label: 'pnpm build --watch', text: 'line 001\nline 002' })
@@ -1648,7 +1604,6 @@ test('a Find binding remapped onto the reserved Tab cannot shadow the page toggl
 test('JUX-05: F2 is reserved from direct/leader Find, and Exit/leader preemption hides [F2]/[Tab] badges while mouse stays live', async () => {
   const { vt, app } = startApp({}, {}, 120, 40)
   const harness = attachTasks(app, { jobIds: ['job-a'] })
-  await flush()
   await openFirstJob(vt, harness)
   harness.observation.latest()!.emit({ label: 'echo alpha\necho beta', text: 'out-1\nout-2' })
   await vt.waitForRender()
@@ -1779,7 +1734,6 @@ test('JUX-05: F2 is reserved from direct/leader Find, and Exit/leader preemption
 test('JUX-06: Output SearchRow buttons drive EDIT/NAVIGATE/reveal and 0 matches omits Prev/Next', async () => {
   const { vt, app } = startApp({}, {}, 120, 40)
   const harness = attachTasks(app, { jobIds: ['job-a'] })
-  await flush()
   await openFirstJob(vt, harness)
   const lines = Array.from({ length: 120 }, (_, i) =>
     i === 5 || i === 60 || i === 110 ? `target-row-${i}` : `line ${String(i).padStart(3, '0')}`).join('\n')
