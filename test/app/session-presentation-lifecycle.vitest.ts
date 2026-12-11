@@ -17,7 +17,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'vitest'
 import { sessionEvents } from '../support/runner-harness.ts'
-import { createSessionPresentation, type SessionPresentationEvent } from '../../src/app/surface/session-presentation.ts'
+import { createSessionPresentation, type RemoteHydrationOutcome, type SessionPresentationEvent } from '../../src/app/surface/session-presentation.ts'
 import { displaySeamStub } from '../support/display-seam-stub.ts'
 import { createEventRouting } from '../../src/app/surface/event-routing.ts'
 import { toolSummaryKeys } from '../../src/tui/transcript/tool-presentation.ts'
@@ -39,7 +39,9 @@ function harness(options: {
    *  CURRENT window at start and awaits this before returning it. */
   readonly readGate?: () => Promise<void> | undefined
   /** RFL-007: the official `running` bit the working fold defers to. */
-  readonly running?: () => boolean
+  readonly running?: () => boolean | undefined
+  /** Observe a transport replacement inside the committed presentation sink. */
+  readonly duringCommit?: () => void
   /** RFL-007: the projected plan authority. */
   readonly plan?: () => boolean
   /** S3-R0: the transport identity seams (a stale token during the read is what
@@ -51,7 +53,7 @@ function harness(options: {
 } = {}): {
   setWindow(events: readonly Record<string, unknown>[], hasMore: boolean, revision?: number): void
   /** The hydrate outcome: undefined means the commit was fenced out. */
-  coldHydrate(): Promise<unknown>
+  coldHydrate(): Promise<RemoteHydrationOutcome | undefined>
   /** S3-R0: the committed proof (or undefined when the read was superseded). */
   rehydrate(options?: { readonly measure?: boolean }): Promise<{
      readonly proof: { readonly generation: unknown; readonly binding: unknown; readonly revision: number }
@@ -113,7 +115,7 @@ function harness(options: {
       // separate status-facts commit.
       resumedCompactions.push({ id, active, phase, baselineWorking })
     },
-    repaint: () => {}, refreshPendingInput: () => {},
+    repaint: () => {}, refreshPendingInput: () => { options.duringCommit?.() },
     refreshTasks: () => {}, refreshAgents: () => {},
   }
   const diag: Diag = { info: () => {}, warn: () => {}, error: () => {}, debug: () => {}, dispose: () => {} } as unknown as Diag
@@ -152,13 +154,12 @@ function harness(options: {
         if (gate !== undefined) await gate
         return captured
       },
-      running: () => options.running?.() ?? false,
+      running: () => options.running === undefined ? false : options.running(),
       plan: () => {
         const active = options.plan?.() ?? false
         return active === undefined ? undefined : { active, pending: false }
       },
-      // The staleness fence is not this test's subject: every read is current.
-      isStillCurrent: () => true,
+      isStillCurrent: (_sessionId, captured) => captured === generation,
       captureGeneration: () => generation,
       facts: () => ({}),
       ...(options.refoldProof === undefined ? {} : { windowRefoldProof: options.refoldProof }),
@@ -246,6 +247,70 @@ test('a transport rollover while cold hydration reads cannot replace the committ
   release?.()
   assert.equal(await pending, undefined)
   assert.equal(h.presentation.mainFolder(), before)
+})
+
+test('cold hydration prefers complete durable history and otherwise uses the current running fact', async () => {
+  const ended = [
+    { type: 'turn/start', seq: 1, time: 1, data: { turn: 1 } },
+    { type: 'turn/end', seq: 2, time: 2, data: { turn: 1, reason: { kind: 'completed' } } },
+  ]
+  let running: boolean | undefined = true
+  const h = harness({ running: () => running })
+  const check = async (events: readonly Record<string, unknown>[], hasMore: boolean, working: boolean, proven: boolean) => {
+    h.setWindow(events, hasMore)
+    const outcome = await h.coldHydrate()
+    assert.ok(outcome !== undefined)
+    assert.equal(outcome.working, working)
+    assert.equal(outcome.proven, proven)
+    assert.equal(h.resumedCompactions().at(-1)?.baselineWorking, working)
+  }
+  await check(ended, false, false, true)
+  await check(ended, true, true, false)
+  running = false
+  await check(ended.slice(0, 1), false, true, true)
+  await check(ended.slice(0, 1), true, false, false)
+  running = undefined
+  await check([], true, false, false)
+})
+
+test('cold hydration cannot commit after a same-Session owner generation is replaced', async (t) => {
+  let gate: Promise<void> | undefined
+  let release: (() => void) | undefined
+  const h = harness({ readGate: () => gate })
+  h.setWindow([], false)
+  assert.ok(await h.coldHydrate())
+  gate = new Promise<void>(resolve => { release = resolve })
+  t.onTestFinished(() => release?.())
+  h.setWindow([{ type: 'turn/start', seq: 1, time: 1, data: { turn: 1 } }], false)
+  const pending = h.coldHydrate()
+  h.resetForGeneration()
+  const currentFold = h.presentation.mainFolder()
+  const before = h.resumedCompactions().length
+  release?.()
+  assert.equal(await pending, undefined)
+  assert.equal(h.presentation.mainFolder(), currentFold)
+  assert.equal(h.resumedCompactions().length, before)
+  gate = undefined
+  assert.ok(await h.coldHydrate(), 'the current owner can still hydrate')
+})
+
+test('a transport change during the committed sink cannot restamp the hydrate outcome', async () => {
+  const original = { generation: 1, binding: {} }
+  const replacement = { generation: 2, binding: {} }
+  let current = original
+  const h = harness({
+    transport: {
+      capture: () => current,
+      current: (_sessionId, token) => token === current,
+    },
+    duringCommit: () => { current = replacement },
+  })
+  h.setWindow([{ type: 'turn/start', seq: 1, time: 1, data: { turn: 1 } }], false)
+  const outcome = await h.coldHydrate()
+  assert.ok(outcome !== undefined)
+  assert.equal(current, replacement, 'the transport really changed in the sink')
+  assert.equal(outcome.transportToken, original, 'the returned fold belongs to the captured transport')
+  assert.equal(outcome.working, true)
 })
 
 test('a window reconcile re-derives the compaction routing state from the committed window', async (t) => {
