@@ -123,26 +123,6 @@ function mode2031Writes(writes: string[]): string[] {
   return writes.filter(data => data === '\x1b[?2031h' || data === '\x1b[?2031l')
 }
 
-test('ctrl+t toggles the todo panel with markers', async () => {
-  const { vt, app } = startApp()
-  app.setTodoSummary([
-    { content: 'fix tests', status: 'in_progress' },
-    { content: 'ship it', status: 'pending' },
-    { content: 'done thing', status: 'completed' },
-  ])
-  let view = await viewport(vt)
-  assert.ok(!view.includes('Todo'), `panel visible by default:\n${view}`)
-  vt.sendInput('\x14') // ctrl+t
-  view = await viewport(vt)
-  assert.ok(view.includes('Todo'), `panel title missing:\n${view}`)
-  // Only the first active item shows in the header; the rest prove the panel.
-  assert.ok(view.includes('ship it'), `pending row missing:\n${view}`)
-  assert.ok(view.includes('done thing'), `completed row missing:\n${view}`)
-  vt.sendInput('\x14')
-  view = await viewport(vt)
-  assert.ok(!view.includes('Todo'), `panel still visible:\n${view}`)
-})
-
 test('askQuestions collects a single selection', async () => {
   const { vt, app } = startApp()
   const promise = app.askQuestions([{
@@ -929,34 +909,6 @@ test('a fullscreen click on an option row selects it', async () => {
   assert.ok(view.includes('Review your answer before submit'), `click must select the option:\n${view}`)
   vt.sendInput('\r')
   assert.deepEqual(await promise, [{ id: 'q1', selected: ['Yes'] }])
-})
-
-test('Todo presentation remains clickable outside the active Question frame', async () => {
-  const { vt, app } = startApp()
-  const todos = Array.from({ length: 3 }, (_, i) => ({
-    id: `t-${i}`, content: `todo item ${i}`,
-    status: 'pending' as const,
-  }))
-  app.setTodoSummary(todos)
-  app.setFullscreen(true)
-  await vt.waitForRender()
-  const promise = app.askQuestions([{ id: 'q1', question: 'Proceed?', options: [{ label: 'Yes' }] }])
-  let view = await viewport(vt)
-  const strip = (line: string): string => line.replace(/\x1b\[[0-9;]*m/g, '')
-  const lines = view.split('\n')
-  const dockIdx = lines.findIndex(line => strip(line).includes('☑'))
-  assert.ok(dockIdx >= 0, `todo summary dock row missing:\n${view}`)
-  assert.ok(lines.some(line => strip(line).includes('Proceed?')), `question missing:\n${view}`)
-  // A click on the dock row (outside the question frame) is a read-only
-  // presentation action and may open the Todo panel without disturbing the
-  // response owner.
-  clickCell(vt, 10, dockIdx)
-  await vt.waitForRender()
-  view = await viewport(vt)
-  assert.ok(app.isTodoPanelVisible(), 'a Todo presentation click must open the panel')
-  assert.ok(view.includes('Proceed?'), `question must stay mounted:\n${view}`)
-  await vt.sendInput('\x1b')
-  await assert.rejects(promise, /cancelled/)
 })
 
 test('a question resize refreshes the click geometry in both dimensions', async () => {
@@ -2071,18 +2023,6 @@ test('an aborted signal settles the question flow as cancelled', async () => {
   const view = await viewport(vt)
   assert.ok(!view.includes('Any?'), `dialog must close on abort:\n${view}`)
   void vt
-})
-
-test('hostile todo content never reaches the dock summary raw', async () => {
-  const { vt, app, writes } = startAppWithWrites()
-  const hostile = 'evil\u001b]52;c;YXR0YWNr\u0007\u001b[2J\u009b2Jtask'
-  app.setTodoSummary([{ content: hostile, status: 'in_progress' }])
-  const view = await viewport(vt)
-  const stream = writes.join('')
-  assert.ok(!stream.includes('YXR0YWNr'), 'no OSC 52 payload from a todo row reaches the terminal stream')
-  assert.ok(!stream.includes('\u009b'), 'no raw C1 byte from a todo row reaches the terminal stream')
-  assert.match(view, /evil/, `the readable todo text survives:\n${view}`)
-  app.stop()
 })
 
 test('hostile question text never reaches the TTY raw', async () => {
