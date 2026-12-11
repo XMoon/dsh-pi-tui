@@ -38,7 +38,8 @@ function teamOf(host: { ctx: { get(name: string): unknown } }): {
   return host.ctx.get('agentTeams') as { isEnabled(agent: Agent): boolean }
 }
 
-test('mounted /model Team writes the real Host and reads back', { skip: skip !== undefined }, async t => {
+test('mounted /model Team writes the real Host and reads back', async t => {
+  if (skip) t.skip(skip)
   const adapter = new L5Adapter()
   const app = await startS4D3Application({ after: t.onTestFinished }, {
     bundles: [],

@@ -596,7 +596,9 @@ test('the release Experimental members paint their real TUI surface and platform
   }
 })
 
-test('the mounted TUI keeps base Team capability in the Tool/Activity views and the shared Task Center', { skip: Boolean(skippedInstallationReason([])), timeout: 120_000 }, async t => {
+test('the mounted TUI keeps base Team capability in the Tool/Activity views and the shared Task Center', { timeout: 120_000 }, async t => {
+  const skip = skippedInstallationReason([])
+  if (skip) t.skip(skip)
   const adapter = new BoundaryAdapter()
   const app = await startS4D3Application({ after: t.onTestFinished }, {
     // rc.2 moved Team to the base layer: no optional bundle is mounted.
@@ -753,7 +755,9 @@ test('the mounted TUI keeps base Team capability in the Tool/Activity views and 
   await app.waitFor(() => /Tasks · \[Work\]\s+Team/u.test(app.view()), 'the shared Task Center opens on Work with the integrated Team tab')
 })
 
-test('the real Auto preset and the shared Plugin Manager danger confirmation work in the mounted TUI', { skip: Boolean(skippedInstallationReason([B03])), timeout: 120_000 }, async t => {
+test('the real Auto preset and the shared Plugin Manager danger confirmation work in the mounted TUI', { timeout: 120_000 }, async t => {
+  const skip = skippedInstallationReason([B03])
+  if (skip) t.skip(skip)
   const adapter = new BoundaryAdapter()
   const app = await startS4D3Application({ after: t.onTestFinished }, {
     bundles: [],

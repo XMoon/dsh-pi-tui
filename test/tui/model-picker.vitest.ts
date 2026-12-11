@@ -2870,7 +2870,9 @@ class FlashAdapter extends LlmAdapter {
   }
 }
 
-test('the official bundled DeepSeek catalog reaches the mounted picker and commits the exact identity', { skip: skippedInstallationReason([]) !== undefined }, async t => {
+test('the official bundled DeepSeek catalog reaches the mounted picker and commits the exact identity', async t => {
+  const skip = skippedInstallationReason([])
+  if (skip) t.skip(skip)
   // Exercise the actual bundled catalog fallback without contacting the external API.
   const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response('', { status: 503 }))
   t.onTestFinished(() => fetch.mockRestore())
@@ -2951,7 +2953,9 @@ test('the official bundled DeepSeek catalog reaches the mounted picker and commi
   assert.match(reopened[flashRow]!, /current/u, 'the reopened picker marks the exact (provider,model) current')
 })
 
-test('without a readable official catalog deepseek-flash is absent, never fabricated', { skip: skippedInstallationReason([]) !== undefined }, async t => {
+test('without a readable official catalog deepseek-flash is absent, never fabricated', async t => {
+  const skip = skippedInstallationReason([])
+  if (skip) t.skip(skip)
   const app = await startS4D3Application({ after: t.onTestFinished }, { bundles: [], columns: 120, rows: 36 })
   const llm = app.host.ctx.llm as unknown as { listModels(provider: string): Promise<readonly { id: string }[]> }
   assert.deepEqual(await llm.listModels('deepseek-official'), [], 'no credential and no discovery result')
@@ -2973,7 +2977,9 @@ test('without a readable official catalog deepseek-flash is absent, never fabric
     'the picker never fabricates a model row the Host did not offer')
 })
 
-test('a legal non-empty deployment catalog without deepseek-flash is authoritative', { skip: skippedInstallationReason([]) !== undefined }, async t => {
+test('a legal non-empty deployment catalog without deepseek-flash is authoritative', async t => {
+  const skip = skippedInstallationReason([])
+  if (skip) t.skip(skip)
   const adapter = new FlashAdapter()
   const app = await startS4D3Application({ after: t.onTestFinished }, {
     bundles: [],

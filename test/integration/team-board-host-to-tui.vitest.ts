@@ -175,7 +175,8 @@ async function runToolTurn(harness: Harness, script: ToolScript, prompt: string)
   await harness.app.waitFor(() => harness.toolResult(script.callId) !== undefined && harness.agent.status === 'idle', `the ${script.name} tool turn settles`)
 }
 
-test('the official team_task_create/update projection renders on the mounted Team page', { skip: skip !== undefined, timeout: 120_000 }, async t => {
+test('the official team_task_create/update projection renders on the mounted Team page', { timeout: 120_000 }, async t => {
+  if (skip) t.skip(skip)
   const harness = await startHarness({ after: t.onTestFinished })
   const { app, agent } = harness
   assert.equal(harness.team.isEnabled(agent), false, 'a fresh Root Session starts with Team OFF')
@@ -258,7 +259,8 @@ test('the official team_task_create/update projection renders on the mounted Tea
   assert.equal(app.agent(), agent, 'the board stayed on the same live Session')
 })
 
-test('a Team-Off Session keeps the durable board but a different Session never borrows it', { skip: skip !== undefined, timeout: 120_000 }, async t => {
+test('a Team-Off Session keeps the durable board but a different Session never borrows it', { timeout: 120_000 }, async t => {
+  if (skip) t.skip(skip)
   const harness = await startHarness({ after: t.onTestFinished })
   const { app, agent, secondProjections } = harness
   await app.waitFor(() => agent.status === 'idle', 'the opening turn settles')

@@ -68,7 +68,8 @@ async function typeLine(app: S4D3Application, line: string): Promise<void> {
   app.vt.sendInput('\r')
 }
 
-test('the official /goal create, pause, edit and clear each reach the current Dock as the durable goal/change fact', { skip: skip !== undefined, timeout: 90_000 }, async t => {
+test('the official /goal create, pause, edit and clear each reach the current Dock as the durable goal/change fact', { timeout: 90_000 }, async t => {
+  if (skip) t.skip(skip)
   const adapter = new BasicAdapter()
   const app = await startS4D3Application({ after: t.onTestFinished }, {
     bundles: [],
@@ -122,7 +123,8 @@ test('the official /goal create, pause, edit and clear each reach the current Do
   assert.equal(app.agent(), agent, 'every command ran on the same live Session')
 })
 
-test('a completed goal hides the Dock badge while the durable record stays', { skip: skip !== undefined, timeout: 90_000 }, async t => {
+test('a completed goal hides the Dock badge while the durable record stays', { timeout: 90_000 }, async t => {
+  if (skip) t.skip(skip)
   const adapter = new BasicAdapter()
   const app = await startS4D3Application({ after: t.onTestFinished }, {
     bundles: [],
