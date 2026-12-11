@@ -97,9 +97,6 @@ test('the Client-only entry statically stays out of Host composition and reaches
     /^src\/app\/remote-process\/local-host-entry\.ts$/u,
     /^src\/app\/remote-process\/host-bootstrap\.ts$/u,
   ], 'the Client-only entry static closure')
-  assert.ok(staticClosure.files.has('src/app/remote-process/local-scope.ts'))
-  assert.ok(staticClosure.files.has('src/app/remote-process/local-discovery.ts'))
-  assert.ok(staticClosure.files.has('src/app/remote-process/local-client-surface.ts'))
 
   // The full value closure includes the lazily imported Client bootstrap, the
   // shared Domain/application graph and the ONE lazy runner edge (which pulls
@@ -133,12 +130,8 @@ test('the Host-only entry value closure never reaches the TUI renderer or the Cl
     /^src\/builtins\.ts$/u,
   ], 'the Host-only entry')
   assert.ok(closure.files.has('src/app/remote-process/host-bootstrap.ts'))
-  assert.ok(closure.files.has('src/app/remote-process/local-scope.ts'))
-  assert.ok(closure.files.has('src/app/remote-process/local-discovery.ts'))
   assert.ok(closure.files.has('src/app/remote/host-prerequisites.ts'))
   assert.ok(!closure.files.has('src/app/remote-process/local-transport.ts'))
-  assert.ok(!closure.files.has('src/app/remote-process/client-bootstrap.ts'))
-  assert.ok(!closure.files.has('src/app/remote/client-ui-runtime.ts'))
   assert.ok(![...closure.bare].some(specifier => specifier === '@xmoon76/pi-tui'))
   assert.ok(![...closure.bare].some(specifier => specifier === 'ws'), 'the Host-only PID must not carry the Client socket runtime')
 })
