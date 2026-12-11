@@ -30,7 +30,6 @@ import { DSH_AGENT_PACKAGE } from './dsh-distribution.mjs'
  */
 const EXACT_DSH_PIN = /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/u
 
-const INPUT_ROLES = new Set(['candidate', 'old', 'new'])
 /** The fixed `/reload-client` notice classifications (never raw viewport text). */
 /** The fixed error categories a classified failure may carry. */
 export const FAILURE_CATEGORIES = Object.freeze([
@@ -263,12 +262,10 @@ export function reloadNoticeTypeForText(text) {
  *
  * Deliberately NO range matching and NO "compatible enough" inference: only
  * string equality with the lane's `npmDshVersion()` target qualifies.
+ * The candidate/old/new entry points supply the role and the validated
+ * target; only the artifact manifest is external input.
  */
 export function requireExactSmokeDshPin(role, manifest, targetDshVersion, facts = {}) {
-  if (!INPUT_ROLES.has(role)) throw new TypeError(`split smoke pin guard: unknown role ${String(role)}`)
-  if (exactPinOrUndefined(targetDshVersion) === undefined) {
-    throw new TypeError('split smoke pin guard: the lane target must be an exact DSH version')
-  }
   const pin = manifest?.devDependencies?.[DSH_AGENT_PACKAGE]
   if (exactPinOrUndefined(pin) === undefined) {
     // Never echo the illegal value: a manifest field is arbitrary input.
