@@ -4,7 +4,7 @@
  * The commands are navigation only: they resolve the typed argument through
  * the shared Auth target resolver and open the Settings workspace at the
  * Models/Account destination. The credential writes are exercised in
- * `models-workspace.test.ts` and the Direct integration suite.
+ * `models-workspace.vitest.ts` and the Direct integration suite.
  *
  * @module @xmoon76/dsh-pi-tui/login-credentials.vitest
  */

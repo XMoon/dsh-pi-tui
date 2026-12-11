@@ -308,6 +308,13 @@ test('the real runner hydrates resume, deferred create, and switch exactly once 
   input('\r')
   await settle()
   assert.equal(deferredHarness.createOptions.length, 0, '/model must not create a Session')
+  app.setDraft('/display focus')
+  ;(app as unknown as { submitDraft(): void }).submitDraft()
+  await waitUntil('sessionless /display applies Focus', () => app.displayPreset() === 'focus')
+  app.setDraft('/focus off')
+  ;(app as unknown as { submitDraft(): void }).submitDraft()
+  await waitUntil('sessionless /focus restores Full', () => app.displayPreset() === 'full')
+  assert.equal(deferredHarness.createOptions.length, 0, 'display controls never create a Session')
   app.setDraft('first deferred prompt')
   ;(app as unknown as { submitDraft(): void }).submitDraft()
   await settle()
@@ -947,7 +954,7 @@ test('startup applies the persisted wheel step BEFORE the first fullscreen mount
     'the FIRST fullscreen mount must already use the persisted wheel step (apply before setFullscreen)')
 })
 
-test('startup restores a persisted Compact preset unchanged and /display compact applies it', async (t) => {
+test('startup restores Compact and /display and /focus share the live preset and path-scoped persistence', async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-display-compact-')
   const previousHome = process.env.DSH_HOME
@@ -970,20 +977,22 @@ test('startup restores a persisted Compact preset unchanged and /display compact
   // The persisted document rides the plugin's profile-owned Config
   // references; the Settings surface records path-scoped writes.
   const mutations: Array<{ ns: string; ops: readonly { op: string; path: readonly string[]; value?: unknown }[] }> = []
+  let persistedPreset = 'compact'
   const settings = {
     describe: () => [{
       ns: 'pi-tui-preferences',
       value: effectiveConfigView({
         fullscreen: 'off',
-        displayPreset: 'compact',
+        displayPreset: persistedPreset,
         footerCustomItems: [{ id: 'project-item' }],
         keybindings: { tab: 'custom' },
       }),
       user: { footerCustomItems: userFooterItems },
-      revision: 1,
+      revision: 1 + mutations.length,
     }],
     mutate: async (ns: string, ops: readonly { op: string; path: readonly string[]; value?: unknown }[]) => {
       mutations.push({ ns, ops })
+      for (const op of ops) if (op.op === 'set' && op.path.length === 1 && op.path[0] === 'displayPreset') persistedPreset = String(op.value)
     },
   }
   const context = new Context()
@@ -1019,6 +1028,24 @@ test('startup restores a persisted Compact preset unchanged and /display compact
   assert.deepEqual(mutations[0]!.ops, [
     { op: 'set', path: ['displayPreset'], value: 'focus' },
   ], 'only the changed field is written; the user footer items are not re-pinned')
+  const focusHandler = (harness.commands as { handler(name: string): ((...args: never[]) => unknown) | undefined }).handler('focus')
+  assert.ok(focusHandler !== undefined)
+  const invoke = (handler: typeof displayHandler, rawInput: string) =>
+    (handler as unknown as (invocation: { rawInput: string }) => Promise<{ kind: string; text?: string }>)({ rawInput })
+  assert.deepEqual(await invoke(displayHandler, 'status'), { kind: 'success', text: 'Display: focus.' })
+  assert.deepEqual(await invoke(focusHandler, 'status'), { kind: 'success', text: 'Focus mode is on.' })
+  assert.deepEqual(await invoke(displayHandler, 'compact'), { kind: 'success', text: 'Display: compact.' })
+  assert.equal(app.displayPreset(), 'compact')
+  assert.deepEqual(await invoke(focusHandler, 'off'), { kind: 'success', text: 'Focus mode off.' })
+  assert.equal(app.displayPreset(), 'full', '/focus off must also leave Compact')
+  assert.deepEqual(await invoke(displayHandler, ''), { kind: 'success', text: 'Display: full.' })
+  assert.deepEqual(await invoke(focusHandler, 'toggle'), { kind: 'success', text: 'Focus mode on.' })
+  assert.equal(app.displayPreset(), 'focus')
+  assert.deepEqual(await invoke(displayHandler, 'garbage'), { kind: 'error', text: 'unknown /display verb "garbage" (full|focus|compact|status)' })
+  await waitUntil('both display aliases persist their actual changes', () => mutations.length >= 4)
+  assert.deepEqual(mutations.map(({ ops }) => ops), ['focus', 'compact', 'full', 'focus'].map(value => [
+    { op: 'set', path: ['displayPreset'], value },
+  ]), 'status and invalid verbs never write; both aliases persist through the same owner')
   await fiber.dispose()
   await disposeContext(context)
 })

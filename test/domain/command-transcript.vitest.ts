@@ -12,7 +12,7 @@
  *
  * Fold-level matrix A01–A17 / B01–B07 from the plan (rendering/extension
  * cases live in rendering.test.ts; the child-viewer identity case lives in
- * child-view.test.ts).
+ * child-view.vitest.ts).
  * @module @xmoon76/dsh-pi-tui/command-transcript.test
  */
 

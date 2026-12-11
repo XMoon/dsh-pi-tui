@@ -757,12 +757,12 @@ cwd source is never re-chosen in the terminal adapter. Authority:
 |---|---|---|
 | projection semantics (whitelist, CR/TAB, incomplete sequences, 1 MiB bound) | `test/tui/terminal-display-sanitize.vitest.ts` | pure `string -> string` behaviour |
 | untrusted transcript bytes on the wire | `test/domain/transcript-rendering.vitest.ts` | Full/Compact/Focus, every message class, raw source unchanged, one-row command/tool/Activity identities |
-| Job body / search / copy | `test/app/job-inspector-workspace.test.ts`, `test/app/job-output-interaction.test.ts`, `test/app/job-workspace-visual.test.ts` | hostile output, CR records, Find on the painted row, byte-exact copy |
+| Job body / search / copy | `test/app/job-inspector-workspace.vitest.ts`, `test/app/job-output-interaction.vitest.ts`, `test/app/job-workspace-visual.vitest.ts` | hostile output, CR records, Find on the painted row, byte-exact copy |
 | local `!` shell log | `test/tui/local-shell-card.vitest.ts` | whitelisted SGR only, CR frames readable |
-| sibling surfaces | `test/domain/approval.vitest.ts`, `test/app/plugin-manager-classify.vitest.ts`, `test/app/plugin-manager-install.vitest.ts`, `test/tui/model-picker.test.ts`, `test/integration/job-output-viewer.test.ts`, `test/app/session-picker-content-search.vitest.ts` | no fake hint row via CR, no OSC in chrome, LF/CRLF/TAB/OSC folded onto ONE row per single-line field |
-| builtin footer + welcome chrome | `test/domain/footer-display-safety.test.ts`, `test/domain/rendering.test.ts` | hostile cwd/model/branch/project/preset/version rendered through the REAL default footer and welcome card: one physical row each, no OSC/C1 at the TTY, raw workspace authority untouched |
+| sibling surfaces | `test/domain/approval.vitest.ts`, `test/app/plugin-manager-classify.vitest.ts`, `test/app/plugin-manager-install.vitest.ts`, `test/tui/model-picker.vitest.ts`, `test/integration/job-output-viewer.vitest.ts`, `test/app/session-picker-content-search.vitest.ts` | no fake hint row via CR, no OSC in chrome, LF/CRLF/TAB/OSC folded onto ONE row per single-line field |
+| builtin footer + welcome chrome | `test/domain/footer-display-safety.vitest.ts`, `test/tui/experience.vitest.ts` | hostile cwd/model/branch/project/preset/version rendered through the REAL default footer and welcome card: one physical row each, no OSC/C1 at the TTY, raw workspace authority untouched |
 | TSP interaction labels | `test/app/tern-tsp-interaction.vitest.ts` | approval tool identity / question header / option labels carry no LF or control in their SDK props; question body/detail and option descriptions stay multi-line |
-| negative controls | `test/tui/footer-ansi-sanitize.test.ts`, `test/tui/terminal-title.vitest.ts`, `test/client/history-panel.vitest.ts` | the specialized contracts above still work |
+| negative controls | `test/tui/footer-ansi-sanitize.vitest.ts`, `test/tui/terminal-title.vitest.ts`, `test/client/history-panel.vitest.ts` | the specialized contracts above still work |
 
 Minimal reproduction:
 
@@ -812,8 +812,8 @@ applications are load-bearing:
   `chromeText()` projection. The Search row is user/query text and is outside
   this boundary. Never sanitize after theme styling, never sanitize the copy
   payload/DTO, and do not add a second single-line helper.
-  Proof: `test/app/task-browser-text-safety.test.ts`,
-  `test/app/task-center-refactor.test.ts`.
+  Proof: `test/app/task-browser-text-safety.vitest.ts`,
+  `test/app/task-center-refactor.vitest.ts`.
 - **Job Command / Output copy.** Output Copy sends the captured
   `JobObservedSnapshot.text` verbatim; Command Copy All sends the original
   `label` byte-exact (whitespace/TAB/CRLF/trailing newline survive); drag sends
@@ -822,6 +822,6 @@ applications are load-bearing:
   rewritten, and no payload is inferred from painted/truncated text. `Copy sent`
   proves emission only, never an OS-clipboard receipt. Authority:
   `src/tui/components/source-text-layout.ts`, `JobCommandDocument`/`Reader`,
-  `ClientActions.copySelection`. Proof: `test/app/job-workspace-visual.test.ts`
+  `ClientActions.copySelection`. Proof: `test/app/job-workspace-visual.vitest.ts`
   ("the Command page owns the EXACT selection copy", "copies only the original
   label").

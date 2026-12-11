@@ -1758,7 +1758,7 @@ not synthesize the TUI diagnostic heading.
 Authority: `src/domain/transcript/folder.ts` (the TUI card). The Markdown
 artifact authority is the official Host `formatSessionMarkdown` behind
 `SessionMarkdownPort` (see `docs/architecture/host-client.md`).
-Proof: `test/client/session-v4-tool-result.test.ts`.
+Proof: `test/client/session-v4-tool-result.vitest.ts`.
 
 ## Fullscreen jump and scroll intent
 

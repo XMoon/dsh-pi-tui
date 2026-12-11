@@ -29,6 +29,7 @@ import { TuiApp, type TuiAppEvents } from '../../src/tui-app.ts'
 import { createClientCommandRegistry } from '../../src/app/command/client-command-registry.ts'
 import { registerTuiCommandsWithDirectSeams } from '../support/register-tui-commands.ts'
 import { VirtualTerminal } from '../support/virtual-terminal.ts'
+import { waitForFrame } from '../support/frame-wait.ts'
 import { selectSettingsCategory } from '../support/settings-rail.ts'
 import { createDiag } from '../../src/runtime/process/diagnostics.ts'
 import { ThemeRegistry } from '../../src/extension/internal/theme-registry.ts'
@@ -554,6 +555,9 @@ test('rejected false AND rejected throw both stay Not saved and record only thei
 test('unloading the selected group lands on the remaining group and then retracts Extensions', async () => {
   const h = await setupEnvironment()
   try {
+    await h.open()
+    assert.match(h.header(), /Settings · Categories/u)
+    assert.doesNotMatch(h.view(), /Extensions/u, 'an empty registry publishes no Extensions category')
     const calls: string[] = []
     const alpha = await registerFiber(h.ctx, (service) => {
       service.registerSetting({
@@ -567,8 +571,10 @@ test('unloading the selected group lands on the remaining group and then retract
         onChange: (value) => { calls.push(`beta:${value}`); return true },
       })
     })
-    await h.vt.waitForRender()
-    await openExtensionsRows(h)
+    await waitForFrame(h.view, frame => /^\s+Extensions\s*$/mu.test(frame) || frame.includes('Categories (11)'), () => h.vt.waitForRender(),
+      'live registration must append Extensions without input')
+    await selectSettingsCategory(h.vt, 'Extensions')
+    await h.key('\r')
     await h.key('\t')
     assert.match(h.header(), /\[2\/2\]/u)
 
@@ -583,12 +589,12 @@ test('unloading the selected group lands on the remaining group and then retract
     assert.deepEqual(calls, [], 'no plugin callback ran during the recovery')
 
     // N -> 0: the conditional category retracts and the rail owns the
-    // keyboard again on the stable `Plugins` neighbour. (The rail pixels of the
-    // plugin-page composition are pinned by the Settings visual suite; THIS
-    // composition mounts no Plugin Manager page, so the header + the absence of
-    // the Extensions page is the L6 witness.)
+    // keyboard again on the stable `Plugins` neighbour.
     await alpha.fiber.dispose()
-    await h.vt.waitForRender()
+    // This composition deliberately has no Plugin Manager page; the full
+    // fallback body is the painted witness that Plugins owns the selection.
+    await waitForFrame(h.view, frame => frame.includes('The Plugin Manager is unavailable in this composition.'), () => h.vt.waitForRender(),
+      'unloading the last fiber must retract the category without input')
     assert.match(h.header(), /Settings · Categories/u, 'the empty directory returns the keyboard to the rail')
     assert.doesNotMatch(h.view(), /Extensions \[|Alpha level|Beta level/u,
       'no empty Extensions page row holds the frame')

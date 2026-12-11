@@ -18,9 +18,6 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import test from 'node:test'
-import { WelcomeCard } from '../../src/tui/components/welcome-card.ts'
-import { WELCOME_WHALE_VARIANTS, renderWelcomeWhaleLines, welcomeWhaleGradientColors, welcomeWhalePlainLines } from '../../src/tui/components/welcome-whale.ts'
-import { hexPaint } from '../../src/tui/theme/runtime.ts'
 
 const source = (relative: string): string =>
   readFileSync(new URL(`../../src/${relative}`, import.meta.url), 'utf8')
@@ -238,40 +235,6 @@ test('M6-1 F8: approval/sandbox facts come from the ONE observation on BOTH bran
     'the domain derive no longer reads the approval service (the observation owns the effective policy)')
 })
 
-/* ───────── S5-PR3: the transcript renderer capability, not a backend flag ─ */
-
-test('/transcript gates on the REAL mounted save UI and never on a backend capability flag', () => {
-  // The retired Direct-only `transcriptExportAvailable` business flag must not
-  // reappear: the official Markdown Port serves BOTH backends, and the only
-  // Client capability left is the mounted `TuiApp` save-location dialog.
-  for (const file of [
-    'commands.ts',
-    'app/command/surface.ts',
-    'app/bootstrap.ts',
-    'tui/commands/artifacts.ts',
-  ]) {
-    assert.equal(code(file).includes('transcriptExportAvailable'), false,
-      `${file} must not carry the retired transcript-export capability flag`)
-  }
-  const artifacts = code('tui/commands/artifacts.ts')
-  const handlerAt = artifacts.indexOf("name: 'transcript'")
-  assert.ok(handlerAt !== -1, 'the /transcript definition lives in the artifacts command owner')
-  const handler = artifacts.slice(handlerAt)
-  assert.ok(handler.includes('if (app === undefined)'),
-    'the handler refuses when the renderer mounts no TuiApp (no save location)')
-  assert.ok(handler.includes('TRANSCRIPT_SAVE_UNAVAILABLE_TEXT'),
-    'the app-less refusal returns the ONE shared fixed copy')
-  const capability = code('app/command/tsp-capability.ts')
-  assert.ok(capability.includes(
-    "export const TRANSCRIPT_SAVE_UNAVAILABLE_TEXT = 'transcript file save is unavailable on this renderer'",
-  ), 'the shared copy matches the exact plan text')
-  const controller = code('app/submission/controller.ts')
-  assert.ok(controller.includes('transcript ? TRANSCRIPT_SAVE_UNAVAILABLE_TEXT'),
-    'the real TSP pre-admission emits the same copy for /transcript')
-  assert.ok(handler.includes("'The /transcript command does not accept a path.'"),
-    'the no-argument grammar refusal is unchanged')
-})
-
 /* ── PR5 v2 §1C: origin-aware command authority guards ─────────────────── */
 
 test('the Direct compatibility mirror is NOT Host origin (registry membership ≠ ownership)', () => {
@@ -456,122 +419,6 @@ test('the rewind settlement owner is phase-specific', () => {
   // suppressed once the surface moved (runOwned already reported it).
   assert.ok(events.includes('if (!deps.rewind.isNavigationCurrent(pickerIdentity)) return'),
     'the pre-admission failure fences on the picker identity')
-})
-
-
-/* ── PR5 F2: an unavailable Remote model fact is never a business value ── */
-
-test('an absent model fact is never rendered as a business value', () => {
-  // The card renders the fact only when it is present — asserted through its
-  // REAL render in both responsive layouts, not by matching its source text
-  // (a projection refactor must not break this guard while behavior is kept).
-  const plainRows = (rows: readonly string[]): string =>
-    rows.join('\n').replace(/\x1b\[[0-9;]*m/g, '')
-  for (const width of [100, 20]) {
-    const absentCard = new WelcomeCard()
-    absentCard.setFacts({ cwd: '/ws', sessionId: 'sess1', version: '0.1.0' })
-    const absent = plainRows(absentCard.render(width))
-    assert.ok(absent.includes('sess1'), `the facts still render at width ${width}:\n${absent}`)
-    assert.equal(/\bmodel\b/u.test(absent), false, `no model line may render at width ${width}:\n${absent}`)
-    assert.equal(absent.includes('no model'), false,
-      `an unavailable projection is not the legacy "no model" literal at width ${width}`)
-
-    const presentCard = new WelcomeCard()
-    presentCard.setFacts({
-      cwd: '/ws',
-      sessionId: 'session-x',
-      model: '\u001b]52;c;YXR0YWNr\u0007p/m',
-      version: '0.1.0',
-    })
-    const present = plainRows(presentCard.render(width))
-    assert.ok(present.includes('p/m'), `a PRESENT model fact renders at width ${width}:\n${present}`)
-    assert.ok(!present.includes('YXR0YWNr'),
-      `the card's display projection still strips a hostile model fact at width ${width}`)
-  }
-  const card = code('tui/components/welcome-card.ts')
-  assert.ok(card.includes('model?: string'),
-    'the card accepts an absent model fact')
-})
-
-/* ── the shared whale: ONE source for the Welcome card and the About page ── */
-
-test('the Welcome card and the Settings About page share ONE whale source', () => {
-  const whale = code('tui/components/welcome-whale.ts')
-  const card = code('tui/components/welcome-card.ts')
-  const settings = code('tui/panels/settings-workspace-panel.ts')
-
-  // The whale PATTERN and its brand ramp live in exactly ONE module.
-  assert.ok(whale.includes('WELCOME_WHALES'), 'the shared module owns the whale variants')
-  assert.ok(whale.includes('WELCOME_WHALE_COLORS'), 'the shared module owns the brand ramp')
-  assert.equal(card.includes('WELCOME_WHALES'), false,
-    'the Welcome card never keeps a second copy of the whale variants')
-  assert.equal(card.includes('WELCOME_WHALE_COLORS'), false,
-    'the Welcome card never keeps a second copy of the brand ramp')
-  assert.equal(settings.includes('WELCOME_WHALES'), false,
-    'the Settings workspace never keeps a second copy of the whale variants')
-  assert.equal(settings.includes('WELCOME_WHALE_COLORS'), false,
-    'the Settings workspace never keeps a second copy of the brand ramp')
-
-  // Both surfaces paint through the SAME renderer and the SAME width.
-  assert.ok(card.includes('renderWelcomeWhaleLines('), 'the Welcome card paints the shared whale')
-  assert.ok(settings.includes('renderWelcomeWhaleLines('), 'the About page paints the shared whale')
-  assert.ok(card.includes('WELCOME_WHALE_WIDTH'), 'the Welcome card measures the shared whale')
-  assert.ok(settings.includes('WELCOME_WHALE_WIDTH'), 'the About page measures the shared whale')
-
-  // The variant is picked ONCE per lifetime by the shared helper.
-  assert.ok(whale.includes('pickWelcomeWhaleVariant'), 'the shared module owns the variant pick')
-  assert.ok(card.includes('pickWelcomeWhaleVariant()'), 'the Welcome card picks through the shared helper')
-  assert.ok(settings.includes('pickWelcomeWhaleVariant()'), 'the About page picks through the shared helper')
-})
-
-test('the native TSP Welcome reads the SAME whale asset as plain rows and owns no second copy', () => {
-  const whale = code('tui/components/welcome-whale.ts')
-  const welcome = code('tui/tsp/welcome-view.ts')
-  // The shared module exposes the read-only views; the TSP view consumes them.
-  assert.ok(whale.includes('export function welcomeWhalePlainLines'), 'the shared module owns the plain-row view')
-  assert.ok(whale.includes('export function welcomeWhaleGradientColors'), 'the shared module owns the ramp view')
-  assert.ok(welcome.includes('welcomeWhalePlainLines') || welcome.includes('whaleLines'),
-    'the TSP Welcome receives its rows from the shared asset')
-  assert.ok(welcome.includes('welcomeWhaleGradientColors'), 'the TSP Welcome colours its rows from the shared ramp')
-  // No second copy of either brand asset may exist in the TSP layer.
-  assert.equal(welcome.includes('WELCOME_WHALES'), false, 'the TSP view keeps no copy of the variants')
-  for (const color of welcomeWhaleGradientColors()) {
-    assert.equal(whale.split(color).length - 1, 1, `the ramp holds exactly one copy of ${color}`)
-    assert.equal(welcome.includes(color), false, `the TSP view never re-declares ${color}`)
-  }
-  // The painted ANSI path is byte-stable: every variant, every row, exactly the
-  // ramp colour of its index over its own text. The Welcome card and the About
-  // page paint THIS, so the plain view cannot change what PiTui draws.
-  const ramp = welcomeWhaleGradientColors()
-  for (let variant = 0; variant < WELCOME_WHALE_VARIANTS; variant += 1) {
-    const plain = welcomeWhalePlainLines(variant)
-    const painted = renderWelcomeWhaleLines(variant)
-    assert.equal(painted.length, plain.length, `variant ${variant}: one painted line per whale row`)
-    for (const [index, row] of plain.entries()) {
-      assert.equal(painted[index], hexPaint(ramp[Math.min(index, ramp.length - 1)]!, row),
-        `variant ${variant} row ${index} keeps the exact ramp colour over the exact text`)
-      assert.equal(//u.test(row), false, `variant ${variant} row ${index} stays ANSI-free`)
-    }
-  }
-  assert.equal(welcomeWhalePlainLines(0).some(row => row.includes('\u001b')), false,
-    'the plain view carries no escape bytes for the native renderer to leak')
-})
-
-test('the About page reads the TUI and the DSH version as TWO independent facts', () => {
-  const settings = code('tui/panels/settings-workspace-panel.ts')
-  const command = code('tui/commands/settings.ts')
-  // The panel NEVER reads a version itself: the command hands it the facts.
-  assert.equal(settings.includes('packageVersion'), false,
-    'the panel never reads the combined version helper')
-  assert.equal(settings.includes('bundleVersion'), false,
-    'the panel never reads the bundle version itself')
-  assert.ok(command.includes('bundleVersion()'), 'the command reads the bundle version')
-  assert.ok(command.includes('dshVersion()'), 'the command reads the installed DSH version')
-  // The combined helper prefers the DSH version: it may never stand in for the
-  // TUI version on the About page.
-  assert.ok(settings.includes('facts.tui'), 'the About page shows the TUI version')
-  assert.ok(settings.includes('facts.dsh'), 'the About page shows the DSH version')
-  assert.ok(settings.includes("'Unknown'"), 'an unreadable DSH version reads as Unknown')
 })
 
 

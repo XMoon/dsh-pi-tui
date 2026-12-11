@@ -2256,6 +2256,32 @@ test('the fatal catch settles only the pre-transfer diagnostics lease', async ()
     'after transfer the registered runner disposer alone owns the lease; the fatal catch must not spend it early')
 })
 
+test('pre-surface startup failure retires focus reporting before exit, even if the terminal writer throws', async () => {
+  for (const failWrite of [false, true]) {
+    const order: string[] = []
+    const lifecycle = createFatalLifecycle({
+      diag: createDiag({ filePath: undefined, stderrLevel: 'off', sinks: [{ write: () => {} }] }),
+      clearStartupStatus: () => {},
+      logFatal: () => {},
+      writeOutput: value => {
+        if (value !== '\x1b[?1004l') return
+        order.push('disable focus')
+        if (failWrite) throw new Error('EPIPE')
+      },
+      abortLifecycle: () => { order.push('abort') },
+      surfaceCleanup: () => undefined,
+      retireOwnedSession: () => undefined,
+      disposeSelectedTransport: () => undefined,
+      terminalFatal: false,
+      ownsDiagnosticScope: () => false,
+      releaseDiagnosticScope: () => {},
+      exit: () => { order.push('exit') },
+    })
+    await lifecycle.handleStartupFailure(new Error('startup failure'))
+    assert.deepEqual(order, ['disable focus', 'abort', 'exit'])
+  }
+})
+
 test('a refused Host stop publishes the SAME unconfirmed outcome the hint prints (RFL-017)', async () => {
   const outcomes: Array<{ confirmed: boolean; detail?: string }> = []
   const { requestExit, calls, exitDone, lines } = exitHarness({

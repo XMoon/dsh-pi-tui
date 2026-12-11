@@ -419,3 +419,39 @@ export function seedTurns(
     session.append('turn/end', { turn, reason: { kind: 'completed' } })
   }
 }
+
+export function testGate(): { readonly promise: Promise<void>; readonly open: () => void; readonly entered: () => boolean } {
+  let settled = false
+  let open!: () => void
+  const promise = new Promise<void>(resolve => {
+    open = () => {
+      if (settled) return
+      settled = true
+      resolve()
+    }
+  })
+  return { promise, open, entered: () => settled }
+}
+
+export async function waitForGate(gate: ReturnType<typeof testGate>, label: string): Promise<void> {
+  await waitFor(label, () => gate.entered(), 20_000)
+}
+
+/** Patch the REAL official Host controller create (the ONE create the Host
+ *  allocation service delegates). The Client no longer calls
+ *  `ClientSessions.create`, so a create-control must observe/mutate THIS seam. */
+export function patchHostSessionCreate(
+  life: TestLifecycle,
+  host: RemoteRunnerFixture['host'],
+  onCall: (request: unknown) => void | Promise<void>,
+): void {
+  const controller = host.ctx.get('sessionController') as unknown as {
+    create(request: unknown): Promise<{ readonly sessionId: string }>
+  }
+  const original = controller.create
+  controller.create = async function patched(this: unknown, request: unknown) {
+    await onCall(request)
+    return await original.call(this, request)
+  }
+  life.defer(() => { controller.create = original })
+}

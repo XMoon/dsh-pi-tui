@@ -821,10 +821,10 @@ TMPDIR="$PWD/temp/test-runs" \
 TMP="$PWD/temp/test-runs" \
 TEMP="$PWD/temp/test-runs" \
 node scripts/run-with-temp-root.mjs \
-  node --test test/tui/marquee.test.ts
+  node --test test/tooling/test-discovery.test.mjs
 ```
 
-The suite is TypeScript and runs under Node's type-stripping loader; a
+Node's `.ts` tests use its type-stripping loader; a
 `.mjs` test needs no loader. `run-with-temp-root.mjs` creates one run root
 under that base, points the child's `TMPDIR`/`TMP`/`TEMP` at it, and removes
 the root once the run settles — normal exit, handled interruption or spawn

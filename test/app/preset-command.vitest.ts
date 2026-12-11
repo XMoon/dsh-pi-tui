@@ -2,8 +2,8 @@
  * Headless tests for the /preset command surface: the sessionless Catalog
  * (no session created before one exists), the blank-session recompose path,
  * the started-session refusal, the typed verbs and the English display copy.
- * (The two-page panel itself is the subject of `preset-picker.test.ts` and the
- * real owner+UI chain of `preset-pitui-presentation.test.ts`.)
+ * (The two-page panel itself is the subject of `preset-picker.vitest.ts` and the
+ * real owner+UI chain of `preset-pitui-presentation.vitest.ts`.)
  * @module @xmoon76/dsh-pi-tui/preset-command.test
  */
 
@@ -398,6 +398,7 @@ test('the Catalog paints Current and Default as TWO atomic chips and no retired 
   const currentRow = rowOfText(t.vt, '[current]')
   assert.ok(view[currentRow]!.includes('[current] [default]'),
     `the current row must paint BOTH chips whole:\n${view.join('\n')}`)
+  assert.ok(!view.some(line => line.includes('[next session]')), 'a live subject never invents a next-session chip')
   assert.ok(!view.some(line => line.includes('← current')),
     `the retired \`← current\` prose must not be painted anywhere:\n${view.join('\n')}`)
   t.app.stop()

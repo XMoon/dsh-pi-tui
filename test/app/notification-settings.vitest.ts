@@ -331,8 +331,13 @@ test('a failed notification persistence keeps the applied mode and never claims 
 test('the parsers are the single authority (defaults unfocused/auto)', () => {
   assert.equal(parseNotificationMode(undefined), 'unfocused')
   assert.equal(parseNotificationMode('always'), 'always')
+  assert.equal(parseNotificationMode('off'), 'off')
+  assert.equal(parseNotificationMode('unfocused'), 'unfocused')
   assert.equal(parseNotificationMode('garbage'), 'unfocused')
   assert.equal(parseNotificationMethod(undefined), 'auto')
   assert.equal(parseNotificationMethod('osc9'), 'osc9')
+  assert.equal(parseNotificationMethod('osc777'), 'osc777')
+  assert.equal(parseNotificationMethod('bell'), 'bell')
+  assert.equal(parseNotificationMethod('auto'), 'auto')
   assert.equal(parseNotificationMethod('beep'), 'auto')
 })

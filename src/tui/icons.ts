@@ -8,7 +8,7 @@
  *
  * - `emoji` — the legacy colorful set (the default; before == after).
  * - `symbols` — a small, monochrome, terminal-safe set. EVERY glyph is
- *   verified by a TWO-LAYER width gate in test/icons.test.ts: it must
+ *   verified by a TWO-LAYER width gate in test/domain/icons.vitest.ts: it must
  *   measure ONE cell under the fork's `visibleWidth()` AND carry a
  *   Unicode East Asian Width class of neutral/narrow/halfwidth —
  *   EAW-ambiguous glyphs are rejected because CJK-width terminals

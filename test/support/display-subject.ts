@@ -9,7 +9,7 @@
  * StatusRuntime whose main-session derivation would override the suite's own
  * `setStatus` fixtures. The production child-status derivation itself is
  * covered end-to-end by the Direct viewer/Task L6 suite and the focused
- * `status-display-subject.test.ts`.
+ * `status-display-subject.vitest.ts`.
  * @module test/support/display-subject
  */
 

@@ -390,3 +390,14 @@ test('extension owner unload settles its pending select and closes the mounted p
     }
   }
 })
+
+test('notify: shows a transient notice', async () => {
+  const { vt, app } = await appWithBroker()
+  const broker = app.advancedUiBroker()
+  broker.notify('hello from the broker', { type: 'info' })
+  await vt.waitForRender()
+  const strip = (line: string): string => line.replace(/\x1b\[[0-9;]*m/g, '')
+  const view = vt.getViewport().map(strip).join('\n')
+  assert.ok(view.includes('hello from the broker'), `notice missing:\n${view}`)
+  app.stop()
+})

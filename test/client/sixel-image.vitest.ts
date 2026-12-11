@@ -21,6 +21,8 @@
  * @module @xmoon76/dsh-pi-tui/client/sixel-image.test
  */
 
+import { Text } from '@xmoon76/pi-tui'
+import { BulletedComponent } from '../../src/tui-app.ts'
 import assert from 'node:assert/strict'
 import { test, type TestContext, vi } from 'vitest'
 import { setImmediate as nextTurn } from 'node:timers/promises'
@@ -1023,4 +1025,15 @@ test('the Zellij normalizer runs for full and crop variants before registry admi
   assert.ok(crop.startsWith('\x1bP0;1;q'), 'the crop variant is one trusted DCS')
   assert.notEqual(harness.graphics.screen.footprint(crop), undefined, 'the crop variant is registered')
   assert.ok(harness.normalized() >= beforeCrop + 1, 'the hook ran for the full and crop encodes')
+})
+
+test('a SIXEL candidate token on a continuation row is not indented', () => {
+  // The Screen resolves an occurrence token by EXACT line lookup; the bullet's
+  // text indent would make that lookup miss and leak the marker to the terminal.
+  const token = '\u2063SIXC:abc:1\u2063'
+  const bullet = new BulletedComponent(new Text(`description\n${token}`, 0, 0), '❯ ')
+  const lines = bullet.render(20)
+  assert.ok(lines[0]!.startsWith('❯ description'), lines.join('\n'))
+  assert.equal(lines[1]!.trimEnd(), token, 'the device token keeps its bytes without the bullet indent')
+  assert.ok(!lines[1]!.startsWith(' '), 'the exact-line lookup sees no leading indent')
 })

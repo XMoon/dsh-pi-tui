@@ -13,7 +13,9 @@
 
 import assert from 'node:assert/strict'
 import { test } from 'vitest'
-import { MessageId, ToolCallId } from '@deepseek-ai/dsh-llm'
+import { createToolResultMessage, MessageId, ToolCallId } from '@deepseek-ai/dsh-llm'
+import { chartContentBlocks, chartFactFromArgs } from '../../src/domain/visual/chart.ts'
+import { svgContentBlocks, svgFactFromArgs } from '../../src/domain/visual/svg.ts'
 import { SessionSeq, type SessionEvent } from '@deepseek-ai/dsh-session'
 import { TranscriptFolder, transcriptSearchText, transcriptSearchMatchKey, transcriptSearchSourceKey, workflowReadablePhase, type TranscriptMessage, type TranscriptSearchMatch } from '../../src/transcript.ts'
 import {
@@ -131,6 +133,47 @@ function toolCall(seq: number, callId: string, name: string, args: unknown, turn
 function readToolCall(seq: number, callId: string, file: string, turn = 0): SessionEvent {
   return toolCall(seq, callId, 'read', { file }, turn)
 }
+
+test('indexed search reads durable visual content but excludes visual protocol tails only on their own tools', () => {
+  const chart = { kind: 'bars' as const, title: 'Request latency', unit: 'ms', series: [{ label: 'p50', value: 42 }, { label: 'p99', value: 70 }] }
+  const svg = {
+    title: 'Service topology', description: 'Gateway to Database',
+    svg: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 32"><text x="4" y="20">Gateway</text></svg>',
+  }
+  const ref = 'visual-ref-v2:sv2_0123456789abcdef0123'
+  const receipt = 'visual-published-v1:{"version":1,"published":[{"ref":"sv2_0123456789abcdef0123"}]}'
+  const blocks = chartContentBlocks(chartFactFromArgs(chart))
+  const result = (seq: number, id: string, content: Parameters<typeof createToolResultMessage>[0]['content']) =>
+    surfaceEvent('tool/result', {
+      turn: 0, step: 0, message: createToolResultMessage({ callId: ToolCallId(id), content, isError: false }),
+    }, seq, 'append')
+  const folder = new TranscriptFolder()
+  folder.apply([
+    turnStart(0, 0),
+    toolCall(1, 'chart', 'dsh_pi_tui_chart', chart),
+    result(2, 'chart', [blocks[0]!, { type: 'text', text: ref }, ...blocks.slice(1)]),
+    toolCall(3, 'svg', 'dsh_pi_tui_svg', svg),
+    result(4, 'svg', svgContentBlocks(svgFactFromArgs(svg))),
+    toolCall(5, 'present', 'present_visual', { visuals: [{ ref: 'sv2_0123456789abcdef0123' }] }),
+    result(6, 'present', [{ type: 'text', text: 'Selected 1 visual for presentation.' }, { type: 'text', text: receipt }]),
+  ])
+  for (const term of ['Request latency', 'p50', '42', 'Service topology', 'Gateway', '<svg', 'Selected 1 visual']) {
+    assert.ok(folder.search(term).length > 0, `durable content must be searchable: ${term}`)
+  }
+  for (const term of ['visual-ref-v2:', 'visual-v1:', 'visual-published-v1:']) {
+    assert.equal(folder.search(term).length, 0, `visual protocol tail is not user content: ${term}`)
+  }
+  folder.apply([
+    toolCall(7, 'bash', 'bash', { command: 'cat out.txt' }),
+    result(8, 'bash', [{ type: 'text', text: `${ref}\n${receipt}` }]),
+  ])
+  for (const term of ['visual-ref-v2:', 'visual-published-v1:']) {
+    const matches = folder.search(term)
+    assert.equal(matches.length, 1)
+    const card = folder.resolveSearchMatch(matches[0]!)
+    assert.ok(card?.kind === 'tool' && card.name === 'bash', 'a foreign tool keeps its literal user-searchable text')
+  }
+})
 
 /** Build an event with loosely-typed data (plugin/extension event kinds). */
 function rawEvent(type: string, data: Record<string, unknown>, seq: number): SessionEvent {

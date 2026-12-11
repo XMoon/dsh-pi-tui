@@ -11,7 +11,7 @@
  *    real result, while a supplied native presenter still owns the native path.
  *
  * The retired PiTui short SettingsList overlay no longer exists; its page is
- * owned by `test/tui/acp-access-settings-page.test.ts`.
+ * owned by `test/tui/acp-access-settings-page.vitest.ts`.
  *
  * @module @xmoon76/dsh-pi-tui/test/app/acp-access-command
  */

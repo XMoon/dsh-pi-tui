@@ -2611,7 +2611,7 @@ card semantics stay display-only).
 
 Proof: `test/runtime/direct/session-markdown-direct.vitest.ts`,
 `test/runtime/remote/remote-session-markdown.vitest.ts`,
-`test/app/remote-semantics-smoke.test.ts`, `test/app/export-command.test.ts`,
+`test/app/remote-semantics-smoke.vitest.ts`, `test/app/export-command.vitest.ts`,
 `test/extension/runner-remote-command-plane.test.ts`,
 `test/tui/session-workspace-panel.vitest.ts` and
 `test/app/session-workspace-lifecycle.vitest.ts`.
@@ -2660,7 +2660,7 @@ Proof: `test/runtime/schedule-port.test.ts`,
 `test/runtime/direct/schedule-direct.test.ts`,
 `test/runtime/remote/schedule-remote.test.ts`,
 `test/runtime/parity/schedule-management-parity.test.ts`,
-`test/app/schedule-workspace-controller.test.ts`,
+`test/app/schedule-workspace-controller.vitest.ts`,
 `test/app/schedule-host-profile.test.ts`.
 
 ## Agent Team mode

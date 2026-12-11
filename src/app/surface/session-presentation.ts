@@ -876,8 +876,7 @@ export function createSessionPresentation<Event extends SessionPresentationEvent
     const events: Event[] = opening === undefined
       ? [...snapshot.durableEvents as readonly Event[]]
       : mergeSessionEventCut(snapshot.durableEvents as readonly Event[], opening.events as readonly Event[])
-    // The working-fold proof hierarchy (M3-4 PR2 equivalence contract, see
-    // test/remote-working-fold-equivalence.test.ts):
+    // The working-fold proof hierarchy:
     // 1. A COMPLETE window (hasMore=false) proves the fold — the last visible
     //    boundary IS the global latest.
     // 2. A window with hasMore=true proves nothing about the LATEST boundary:

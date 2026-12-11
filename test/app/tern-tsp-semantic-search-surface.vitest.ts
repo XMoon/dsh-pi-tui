@@ -21,7 +21,7 @@
  * the scripted tty pane (real-client viewport/reveal evidence remains an
  * on-demand run through the retained generic Pane driver), and the routing source is
  * this harness's minimal folder holder — the REAL event→folder routing is
- * `test/app/tern-tsp-live-mount.test.ts`'s subject.
+ * `test/app/tern-tsp-live-mount.vitest.ts`'s subject.
  * @module @xmoon76/dsh-pi-tui/test/app/tern-tsp-semantic-search-surface.test
  */
 

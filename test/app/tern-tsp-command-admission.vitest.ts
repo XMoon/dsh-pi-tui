@@ -14,7 +14,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'vitest'
 import { classifyCommandLine, type CommandLineClassification } from '../../src/domain/command/policy.ts'
-import { TSP_SUPPORTED_TUI_BUILTINS, tspBuiltinAvailability, tspSelectedTuiBuiltinAvailability, type TspBuiltinPickers } from '../../src/app/command/tsp-capability.ts'
+import { TSP_B2A_RESULT_NOTICE_COMMANDS, TSP_SUPPORTED_TUI_BUILTINS, titleRefusalNoticeOwner, titleSuccessNoticeVisible, tspBuiltinAvailability, tspSelectedTuiBuiltinAvailability, type TspBuiltinPickers } from '../../src/app/command/tsp-capability.ts'
 
 /** Classify one line through the REAL classifier with explicit fact wiring. */
 function classify(facts: {
@@ -39,6 +39,29 @@ function classify(facts: {
 function bare(classification: CommandLineClassification, name: string, pickers: TspBuiltinPickers = {}) {
   return tspBuiltinAvailability(classification, name, pickers, '')
 }
+
+test('title feedback has exactly one selected owner per mounted composition', () => {
+  for (const [pituiPresentation, backendKind, refusalOwner, successNotice] of [
+    [true, 'direct', 'handler', false],
+    [false, 'direct', 'result-card', false],
+    [true, 'remote', 'submission-settlement', false],
+    [false, 'remote', 'submission-settlement', true],
+  ] as const) {
+    const facts = { pituiPresentation, backendKind }
+    assert.equal(titleRefusalNoticeOwner(facts), refusalOwner)
+    assert.equal(titleSuccessNoticeVisible(facts), successNotice)
+  }
+})
+
+test('card-less error ownership includes the explicit extra routes without admitting unsupported builtins', () => {
+  // Sibling commands own their own refusal presentation; an extra name here
+  // can duplicate it, while an omitted owner can swallow a returned error.
+  assert.deepEqual([...TSP_B2A_RESULT_NOTICE_COMMANDS].sort(),
+    [...TSP_SUPPORTED_TUI_BUILTINS, 'sessions', 'resume', 'search', 'logout', 'reload-client', 'queue', 'skill'].sort())
+  for (const name of ['skill', 'reload-client']) {
+    assert.deepEqual(bare(classify({ tuiCommand: true }), name), { kind: 'unsupported' })
+  }
+})
 
 // ── The unconditional set: the exit pair + the PR4-B2-A business builtins ───
 

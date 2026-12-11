@@ -9,7 +9,7 @@
  * ```
  *
  * The Session/Agent and the command registry are TEST PREREQUISITES (the same
- * harness family as `export-command.test.ts`): the model is scripted and the
+ * harness family as `export-command.vitest.ts`): the model is scripted and the
  * Host services are structural fakes. Everything between the official event
  * log and the terminal-bound clipboard bytes is the production composition.
  * NOT covered: a physical terminal's clipboard ACK (OSC 52 has none) or a real

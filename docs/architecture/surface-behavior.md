@@ -1032,11 +1032,11 @@ Schedule page requires its own UX design freeze and is out of this surface's
 scope. The official Web `ui-schedule` row stays the official browser UI and is
 independent of this workspace.
 
-Proof: `test/tui/schedule-workspace-panel.test.ts`,
-`test/tui/schedule-virtual-terminal.test.ts`,
-`test/app/schedule-workspace-controller.test.ts`,
-`test/app/schedule-session-navigation.test.ts`,
-`test/app/schedule-command.test.ts`.
+Proof: `test/tui/schedule-workspace-panel.vitest.ts`,
+`test/tui/schedule-virtual-terminal.vitest.ts`,
+`test/app/schedule-workspace-controller.vitest.ts`,
+`test/app/schedule-session-navigation.vitest.ts`,
+`test/app/schedule-command.vitest.ts`.
 
 ## Attachments and input completion
 

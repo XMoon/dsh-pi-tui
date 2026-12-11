@@ -289,7 +289,6 @@
       "src/tui-app.ts openPicker and categorized picker rebuild (now Host SearchablePicker)",
       "src/tui/commands/sessions.ts session picker via the TuiApp picker surface (PickerItem/PickerCategory; no direct SelectList import)",
       "src/tui/pickers/model-picker.ts /model ModelPicker (provider-grouped inline-effort model list via the Host SearchablePicker)",
-      "src/tui/pickers/subagent-model-menu.ts SubagentModelAllowlistPicker (/settings allowlist flat list via the Host SearchablePicker)",
       "advanced ui.select picker adapter"
      ],
      "notes": "The Host consumers exercise query, grouping, dynamic rows, and row budgets through TuiApp.openPicker/openCategorizedPicker, which now construct the Host SearchablePicker, and through src/tui/pickers/model-picker.ts (which constructs SearchablePicker directly for the /model provider-grouped model list (with an inline per-model effort)); the footer configurator remains a host-owned SettingsList/Input flow, not an X001 consumer. The vendor Editor's autocomplete construction is upstream-compatible and is not counted as a consumer of the extended semantics."
@@ -314,12 +313,11 @@
    },
    "tests": [
     "test/searchable-picker.test.ts: search, groups, paging, setFilter, and zero-match navigation",
-    "test/model-picker.test.ts: /model model list exercises SearchablePicker search, grouping, identity selection, row budget, and the immediate loading/in-place hydration lifecycle",
-    "test/subagent-model-menu.test.ts: /settings allowlist picker exercises SearchablePicker search, provider grouping, partial failure, row budget, and mouse/focus",
+    "test/tui/model-picker.vitest.ts: /model model list exercises SearchablePicker search, grouping, identity selection, row budget, and the immediate loading/in-place hydration lifecycle",
     "test/session-picker-loading.test.ts and picker integration coverage",
     "test/session-categories.test.ts: categorized picker query carry",
     "test/sessions.test.ts: PickerHandle.setItems and initialQuery",
-    "test/advanced-broker.test.ts and test/advanced-cordis-lifecycle.test.ts: ui.select picker lifecycle"
+    "test/integration/advanced-broker.vitest.ts: mounted ui.select selection, cancellation, abort and owner unload; test/extension/advanced-cordis-lifecycle.vitest.ts: imperative UI without a mounted surface settles immediately"
    ],
    "upstream": {
     "equivalence": "NO",
@@ -951,10 +949,9 @@
       "src/tui-app.ts OverlayBroker.disposeAll and overlay leases",
       "editor seat, panels, timers, and fullscreen surface teardown",
       "test/pi-component-compat.test.ts public component compatibility",
-      "src/tui/pickers/model-picker.ts ModelPicker ownership-safe external dispose (idempotent disposed latch; teardown never closes/applies/navigates, and a late write settlement cannot act on a dead surface)",
-      "src/tui/pickers/subagent-model-menu.ts SubagentModelAllowlistPicker ownership-safe external dispose (idempotent disposed latch; a late allowlist settle cannot repaint or toast after the submenu closed)"
+      "src/tui/pickers/model-picker.ts ModelPicker ownership-safe external dispose (idempotent disposed latch; teardown never closes/applies/navigates, and a late write settlement cannot act on a dead surface)"
      ],
-     "notes": "Host final teardown relies on exactly-once release. Post-revendor audit: the SettingsList submenu consumer (theme-menu) and the SearchablePicker-based submenu components (/settings SubagentModelAllowlistPicker and /model ModelPicker) implement ownership-safe external dispose so a late async settle cannot repaint or apply after teardown (regressions in test/model-picker.test.ts and test/subagent-model-menu.test.ts)."
+     "notes": "Host final teardown relies on exactly-once release. The /model ModelPicker implements ownership-safe external dispose so a late async settle cannot repaint or apply after teardown (regressions in test/tui/model-picker.vitest.ts)."
     },
     "publicExtension": {
      "audited": true,
@@ -981,8 +978,7 @@
     "packages/pi-tui/test/layout.test.ts: Stack entries and disposed layout behavior",
     "packages/pi-tui/test/overlay-options.test.ts: disposeOnHide ownership",
     "packages/pi-tui/test/dispose-lifecycle.test.ts: MouseRegion dispose forwarding — owned child disposed exactly once, wrapped Loader timer cleared",
-    "test/model-picker.test.ts: ModelPicker ownership-safe external dispose — dispose latches without close/apply/navigation, and a late write settlement after teardown makes no close/open decision",
-    "test/subagent-model-menu.test.ts: SubagentModelAllowlistPicker ownership-safe external dispose — dispose latches, and a write settling after the submenu closed converges the outer row through the summarize seam without a late toast",
+    "test/tui/model-picker.vitest.ts: ModelPicker ownership-safe external dispose — dispose latches without close/apply/navigation, and a late write settlement after teardown makes no close/open decision",
     "test/advanced-interactive.test.ts: an approval-preserving fullscreen swap re-projects the SAME approval seat frame; settling releases/disposes the sheet once and leaves no frame behind",
     "test/runner-viewer-task-integration.test.ts: switching sessions tears down the Job status viewer with its Task Browser (the tracked child closer)"
    ],
@@ -1083,7 +1079,7 @@
    "tests": [
     "retired: packages/pi-tui/test/terminal-colors.test.ts now runs the upstream v1.1.0 suite verbatim against the restored implementation (no DSR/CPR sentinel, no write serialization)",
     "retired: the retired serialization/sentinel tests (osc11-query.test.ts and the DA1 cross-layer describe in terminal.test.ts) were deleted rather than left asserting a mechanism that no longer exists",
-    "replacement coverage: the host-visible behavior the retirement kept lives in packages/pi-tui/test/terminal-background-query.test.ts (X060) and test/rendering.test.ts (X060)"
+    "replacement coverage: the host-visible behavior the retirement kept lives in packages/pi-tui/test/terminal-background-query.test.ts (X060) and test/app/settings-theme-boot.vitest.ts (X060)"
    ],
    "upstream": {
     "equivalence": "YES",
@@ -1107,7 +1103,7 @@
     ],
     "replacementMapping": [
      "full-query write serialization + fork sentinel -> retired; upstream queryTerminalColors is used verbatim (test: packages/pi-tui/test/terminal-colors.test.ts)",
-     "host theme detection over the full transaction -> X060 narrow OSC 11 background observation (test: packages/pi-tui/test/terminal-background-query.test.ts and test/rendering.test.ts)",
+     "host theme detection over the full transaction -> X060 narrow OSC 11 background observation (test: packages/pi-tui/test/terminal-background-query.test.ts and test/app/settings-theme-boot.vitest.ts)",
      "keyboard-negotiation DA debt window -> upstream X016 count pairing, unbounded (test: packages/pi-tui/test/terminal.test.ts)"
     ],
     "evidence": [
@@ -2023,7 +2019,7 @@
    },
    "tests": [
     "packages/pi-tui/test/tui-alt-screen.test.ts: onCellClick and double-click selection",
-    "test/tui-app.test.ts, test/domain/transcript-rendering.vitest.ts, and test/thinking-disclosure.vitest.ts: fullscreen click-to-expand host behavior",
+    "test/domain/transcript-rendering.vitest.ts and test/app/thinking-disclosure.vitest.ts: fullscreen click-to-expand host behavior; test/client/transcript-tool-cards.vitest.ts: mounted transcript gesture currentness",
     "packages/pi-tui/test/mouse-components.test.ts: stale overlay mouse targets — hidden overlay clicks and captured drags after hide()",
     "packages/pi-tui/test/mouse-components.test.ts: stale layout mouse targets — captured drags after setLayoutRoot swap and after removing a layout node mid-gesture",
     "packages/pi-tui/test/mouse-components.test.ts: stale fresh-press dispatch — removed components and replaced seat children receive no new presses, and not-yet-painted replacements receive no ghost clicks",
@@ -2037,8 +2033,8 @@
     "test/editor-seat-non-owning.test.ts: ghost click and selection-fallback cross-repaint regressions on the production EditorSeatMount path",
     "packages/pi-tui/test/tui-alt-screen.test.ts: selection press-time component snapshot lifecycle — the press snapshots the reached set and the release clears it",
     "packages/pi-tui/test/tui-alt-screen.test.ts: hidden auto scrollbar track jumps on a stationary first press; in-flight selection gesture and scrollbar drag are cancelled when the pointer lands on a capturing overlay",
-    "test/tui-app.test.ts: press a question option → keyboard advance to the next question → release on the same cell must not activate the repainted option (onCellPress records the press-time identity; the release click rejects the question-id mismatch)",
-    "test/question-flow.test.ts: an inert press that repaints into the scroll-marker row must not toggle the expanded panel (the marker is a distinct semantic target via the MARKER_ROW sentinel)",
+    "test/tui/question-flow.vitest.ts: a QuestionFlow option press followed by keyboard navigation and repaint cannot activate a different option on release",
+    "test/tui/question-flow.vitest.ts: an inert press that repaints into the scroll-marker row must not toggle the expanded panel (the marker is a distinct semantic target via the MARKER_ROW sentinel)",
     "packages/pi-tui/test/tui-alt-screen.test.ts: a centered SettingsList overlay that grows and moves after the press does not receive a ghost synthetic click at the original cell; a fresh press at the new row works",
     "packages/pi-tui/test/tui-alt-screen.test.ts: a child nested inside a padded Box overlay root still receives the synthetic click (the painted-placement check compares the ROOT placement snapshot, not the child's padding-offset origin)",
     "packages/pi-tui/test/tui-alt-screen.test.ts: a descendant that reflowed inside a stable overlay root (sibling heights changed, root bounds identical) does not receive a ghost synthetic click at the original cell; a fresh press at the new row works",
@@ -3003,7 +2999,7 @@
    "tests": [
     "packages/pi-tui/test/tui-alt-screen.test.ts: boundary, overscroll, page, scrollbar, search reset, and host-forced/host-consumed jump-to-end indicator",
     "packages/pi-tui/test/tui-shrink.test.ts and ScrollView canScroll coverage",
-    "test/home-end-keys.test.ts: bundle Home/End ownership and the fullscreen jump-to-latest indicator",
+    "test/app/home-end-keys.vitest.ts: bundle Home/End ownership and the fullscreen jump-to-latest indicator",
     "test/transcript-search-presentation.vitest.ts: host consumes the root matcher (ANSI/CJK/wrap, current vs weak style, width/text preserved)",
     "packages/pi-tui/test/tui-alt-screen.test.ts: root export constructs AltScreenSearchIndex",
     "test/transcript-search-performance.vitest.ts: Host per-message index lookup/result-cache reuse and rendered-line invalidation"
@@ -3381,7 +3377,7 @@
    },
    "tests": [
     "packages/pi-tui/test/tui-render.test.ts: width 0, -3, and 5 clamp behavior",
-    "test/frame-tiny.test.ts and narrow host render suites"
+    "test/extension/component-kit.vitest.ts and narrow host render suites"
    ],
    "upstream": {
     "equivalence": "NO",
@@ -3472,7 +3468,7 @@
    },
    "tests": [
     "packages/pi-tui/test/tui-render.test.ts: overwide, styled, CJK, and reset ordering",
-    "test/frame-tiny.test.ts and narrow host render coverage"
+    "test/extension/component-kit.vitest.ts and narrow host render coverage"
    ],
    "upstream": {
     "equivalence": "NO",
@@ -3662,7 +3658,6 @@
    "tests": [
     "packages/pi-tui/test/tui-render.test.ts: equal primitive-line frame and steady-frame performance regression",
     "packages/pi-tui/test/render-preprocess-bench.ts: 1k-10k line benchmark",
-    "test/rendering.test.ts: indirect host component-array stability only; it does not prove main-screen cache identity",
     "docs/perf-baseline.md: DIV cache A/B evidence (2026-10-11) — scripts/bench/div-cache-ab.mts, BASE vs NO_RAW_REUSE, 9 rounds x 11 workloads driven through the Regular screen class TuiMainScreen with a synthetic streaming component (the full TuiApp composition is not exercised): every real workload is slower without the fast path in 9/9 rounds (paired median 1.78x-176.8x; steady 10k 153.7x, over-wide rows 176.8x); corrected fixtures give 1% injected dirty 7.06x, 10% injected 2.79x, ASCII-only-visible corpus 4.35x, width cycle 80/120/160 1.60x (8/9 rounds), 100%-dirty control 1.00x — injection is per frame, so the adjacent-frame delta is about 2N%; the terminal write stream hashes identically across variants for all 11 workloads incl. kitty moves, append/shrink and width changes (32-bit FNV over every written byte, not a byte-for-byte comparison); instrumented probe: 10k steady = 10,014 lines processed and 130,000 reused over 14 frames, 0 reused at 100% dirty; asciiVisibleWidthEarlyExit 1-2% of preprocessing time; nearest-rank p95 with 9 rounds equals the maximum round"
    ],
    "upstream": {
@@ -3857,7 +3852,7 @@
     "test/keybinding-integration.test.ts: anti-pollution and default restore",
     "packages/pi-tui/test/keybindings.test.ts: binding registry",
     "packages/pi-tui/test/keybindings.test.ts: tui.editor.cursorLineStart keeps ctrl+home while tui.altScreen.top moves to ctrl+home (the host Home/End preset contract)",
-    "test/home-end-keys.test.ts: both Home/End presets end to end"
+    "test/app/home-end-keys.vitest.ts: live editor/viewport behavior and persistence of both Home/End presets"
    ],
    "upstream": {
     "equivalence": "NO",
@@ -4309,18 +4304,16 @@
      "items": [
       "SettingsList implements Focusable; SettingsList forwards only when a submenu structurally exposes focused."
      ],
-     "notes": "The conditional optional-method edge is real; post-v0.85.1 audit: the Host SettingsList submenu wrapper ThemeSubmenu implements Focusable and forwards the focused flag to its inner SettingsList, and the two SearchablePicker-based submenu components (/settings SubagentModelAllowlistPicker and /model ModelPicker) forward the focused flag to their ACTIVE SearchablePicker (which forwards to its search Input), so the focus edge reaches every focus-sensitive child."
+     "notes": "The optional Focusable edge remains part of the SettingsList submenu contract. The host ModelPicker forwards focus to its active SearchablePicker search Input."
     },
     "host": {
      "audited": true,
      "items": [
       "src/tui-app.ts FocusForwardingFrame and settings overlays",
-      "src/tui/pickers/theme-menu.ts SettingsList submenu wrapper",
-      "src/tui/pickers/subagent-model-menu.ts SubagentModelAllowlistPicker forwards focus to its SearchablePicker",
       "src/tui/pickers/model-picker.ts ModelPicker forwards focus to its active SearchablePicker",
-      "test/theme-picker.test.ts and test/model-picker.test.ts CURSOR_MARKER regressions"
+      "test/tui/model-picker.vitest.ts CURSOR_MARKER regressions"
      ],
-     "notes": "Host frames rely on the child accepting focus; editor-seat-holder.ts is an editor seat/draft handoff rather than a list-focus wrapper. Post-v0.85.1 audit: ThemeSubmenu forwards Focusable state to its inner SettingsList, and the /settings SubagentModelAllowlistPicker and the /model ModelPicker forward the active view's focused flag through to their SearchablePicker search Input so the IME cursor marker survives submenu/view transitions."
+     "notes": "Host frames rely on the child accepting focus; editor-seat-holder.ts is an editor seat/draft handoff rather than a list-focus wrapper. The /model ModelPicker forwards the active view's focused flag through to its SearchablePicker search Input."
     },
     "publicExtension": {
      "audited": true,
@@ -4337,15 +4330,13 @@
       "submenu receives focus only when it implements Focusable",
       "selection/description tail remains within budget"
      ],
-     "notes": "Post-v0.85.1 audit: the Host SettingsList submenu wrappers implement Focusable and forward the focused flag to their inner SettingsList, and the /model ModelPicker forwards focus to its active SearchablePicker, so the focus edge reaches every focus-sensitive child; no follow-up gap remains."
+     "notes": "SettingsList nested focus and row-budget behavior remain covered by fork tests; ModelPicker's search focus is independently covered in host tests."
     }
    },
    "tests": [
     "packages/pi-tui/test/settings-list.test.ts: focus/row-budget behavior",
-    "test/extension-focus-seat.test.ts: SurfaceSnapshot.focusedSeat state only (not SettingsList or IME)",
-    "test/theme-picker.test.ts: ThemeSubmenu forwards focused state to the search Input (CURSOR_MARKER present when focused, absent when not)",
-    "test/model-picker.test.ts: ModelPicker keeps the active search Input focused (CURSOR_MARKER present) and restores physical focus after an approval covers it",
-    "test/subagent-model-menu.test.ts: SubagentModelAllowlistPicker forwards focus to its search Input (CURSOR_MARKER) and keeps a partial-failure row inert",
+    "test/extension/extension-focus-seat.vitest.ts: SurfaceSnapshot.focusedSeat state only (not SettingsList or IME)",
+    "test/tui/model-picker.vitest.ts: ModelPicker keeps the active search Input focused (CURSOR_MARKER present) and restores physical focus after an approval covers it",
     "packages/pi-tui/test/settings-list.test.ts: description-shrink click identity (Case A), search+shrink row offset (Case B), inert chrome (Case C)",
     "packages/pi-tui/test/settings-list.test.ts: a main-list press cannot transfer into a newly-created submenu — the press-time submenu generation fences the release/click (a submenu opened by keyboard after the press never receives a fresh-looking activation)",
     "packages/pi-tui/test/settings-list.test.ts: a fresh press+click on a live-but-unpainted submenu is rejected; after the submenu is painted, a fresh press+click activates",
@@ -4390,7 +4381,7 @@
      "behavioral",
      "tests"
     ],
-    "notes": "The SelectList side of this divergence moved to the Host SearchablePicker; the record now covers only the SettingsList vendor seam. Re-audited after the v0.85.1 mouse-parity pass and re-verified for the v1.1.0 re-vendor (abe508e1, where upstream's #10067 mouse-forwarding fix was adopted in dispatchMouseEvent while the fork's focus-forwarding seam stayed): the Host SettingsList submenu wrapper ThemeSubmenu implements Focusable and forwards the focused flag to its inner SettingsList, and the SearchablePicker-based submenu components (/settings SubagentModelAllowlistPicker and /model ModelPicker) forward focus to their active SearchablePicker (which forwards to its search Input), so the focus edge reaches every focus-sensitive child; CURSOR_MARKER regressions cover ThemeSubmenu and ModelPicker, and no IME/cursor path is lost at any wrapper boundary."
+    "notes": "The SelectList side moved to Host SearchablePicker; the record covers the SettingsList vendor seam. Re-verified for the v1.1.0 re-vendor (abe508e1, where upstream #10067 was adopted while focus forwarding stayed). The old theme submenu is retired. Fork SettingsList tests guard nested focus and row-budget behavior; host ModelPicker tests guard its own SearchablePicker focus path."
    }
   },
   "X043": {
@@ -4453,7 +4444,7 @@
    "tests": [
     "packages/pi-tui/test/tui-alt-screen.test.ts: default/deferred listener registration and idempotent install",
     "test/unstable-interactive.test.ts and test/unstable-input.test.ts: host raw capture behavior",
-    "test/input-router.test.ts and test/home-end-keys.test.ts: host routing",
+    "test/extension/input-router.vitest.ts and test/app/home-end-keys.vitest.ts: host routing",
     "Missing exhaustive raw rewrite, wheel/mouse, and semantic-scroll ordering matrix"
    ],
    "upstream": {
@@ -5492,15 +5483,15 @@
    "tests": [
     "packages/pi-tui/test/tui-alt-screen.test.ts: fires onFramePainted after each painted frame and exposes the painted box of mounted components (X054)",
     "test/editor-seat-non-owning.test.ts: a click before the seat repaint reaches neither the removed editor nor the not-yet-painted occupant (ghost click)",
-    "test/tui-app.test.ts: fullscreen transcript click: a press cannot transfer to a repainted message (mouse parity)",
-    "test/tui-app.test.ts: fullscreen transcript click: a press on a local card cannot transfer to a repainted local card (per-message identity token; kind+turn is not unique for local shell cards)",
-    "test/tui-app.test.ts: fullscreen transcript click: a resize between press and release cannot act against the stale frame (release-time geometry guard)",
-    "test/tui-app.test.ts: fullscreen transcript click: a resize + repaint between press and release cannot transfer the gesture (press-frame dimensions recorded in the gesture)",
-    "test/focus-anchor.vitest.ts: a press on a Thought cannot transfer across a session switch (per-activity identity token + session-boundary gesture clear; turn numbers are session-local)",
-    "test/tui-app.test.ts: fullscreen todo: a dock press cannot run the panel action after a keyboard toggle (todo:dock vs todo:panel press identities)",
-    "test/tui-app.test.ts: fullscreen todo: a dock press cannot toggle the panel across a session switch (the session-boundary gesture clear in clearSessionOverrides; the generic todo identities have no object to tokenize)",
-    "test/tui-app.test.ts: fullscreen transcript click: a click that resolves to no cell consumes the stale latch (the identity-fence invariant is literal before every early return)",
-    "test/tui-app.test.ts: fullscreen todo: a session switch resets the click-coalescing window (a fresh click in the new session must never be swallowed by the old session's window)",
+    "test/client/transcript-tool-cards.vitest.ts: fullscreen transcript click: a press cannot transfer to a repainted message (mouse parity)",
+    "test/client/transcript-tool-cards.vitest.ts: fullscreen transcript click: a press on a local card cannot transfer to a repainted local card (per-message identity token; kind+turn is not unique for local shell cards)",
+    "test/client/transcript-tool-cards.vitest.ts: fullscreen transcript click: a resize between press and release cannot act against the stale frame (release-time geometry guard)",
+    "test/client/transcript-tool-cards.vitest.ts: fullscreen transcript click: a resize + repaint between press and release cannot transfer the gesture (press-frame dimensions recorded in the gesture)",
+    "test/tui/focus-anchor.vitest.ts: a press on a Thought cannot transfer across a session switch (per-activity identity token + session-boundary gesture clear; turn numbers are session-local)",
+    "test/tui/todo-surface.vitest.ts: a dock press cannot run the panel action after a keyboard toggle (todo:dock vs todo:panel press identities)",
+    "test/tui/todo-surface.vitest.ts: a dock press cannot toggle the panel across a session switch (the session-boundary gesture clear in clearSessionOverrides; the generic todo identities have no object to tokenize)",
+    "test/client/transcript-tool-cards.vitest.ts: fullscreen transcript click: a click that resolves to no cell consumes the stale latch (the identity-fence invariant is literal before every early return)",
+    "test/tui/todo-surface.vitest.ts: a session switch resets the click-coalescing window (a fresh click in the new session inside the old window opens the previously closed panel)",
     "test/workflow-ui.vitest.ts: a workflow member press cannot transfer to the aggregate View row after a 5→6 switch (per-row semantic hit identity)",
     "test/domain/transcript-rendering.vitest.ts: a PTC sub-call press cannot transfer after a sibling settle reflow (per-row semantic hit identity)",
     "test/client/image-collapse.vitest.ts: an attachment press cannot transfer to a sibling after an async image growth (per-row semantic hit identity)",
@@ -5727,7 +5718,7 @@
     "test/advanced-interactive.test.ts: a plugin onFocus that mounts another overlay cannot double-adopt a child (forest invariant)",
     "test/overlay-broker.test.ts: a nested mount during the mount focus keeps the logical front order",
     "test/advanced-interactive.test.ts: a nested nonCapturing HUD mounted from onFocus keeps the logical front order",
-    "test/advanced-broker.test.ts: a component that settles from onFocus never leaks the mounted overlay",
+    "test/integration/advanced-broker.vitest.ts: a component that settles from onFocus never leaks the mounted overlay",
     "test/advanced-interactive.test.ts: an explicit show whose onFocus mounts a nested overlay keeps its focus intent",
     "test/overlay-broker.test.ts: an explicit focus whose show callback mounts a nested capture keeps the front order",
     "test/overlay-broker.test.ts: a blur inside the focus callback keeps the released intent",
@@ -5753,7 +5744,7 @@
     "test/advanced-interactive.test.ts: a pending focus target blurred from its own onFocus is not installed",
     "test/advanced-interactive.test.ts: a pending focus target hidden from its own onFocus is not installed",
     "test/advanced-interactive.test.ts: a pending focus target closed from its own onFocus is not installed",
-    "test/advanced-broker.test.ts: custom: a component that settles from onBlur closes its lease exactly once",
+    "test/integration/advanced-broker.vitest.ts: custom: a component that settles from onBlur closes its lease exactly once",
     "packages/pi-tui/test/overlay-non-capturing.test.ts: a pending target hidden via hideOverlay from onBlur is not installed",
     "packages/pi-tui/test/overlay-non-capturing.test.ts: an idempotently hidden pending target is not installed",
     "packages/pi-tui/test/overlay-non-capturing.test.ts: a later release of another target does not lose an earlier pending-target release",
@@ -6082,7 +6073,7 @@
     "packages/pi-tui/test/terminal.test.ts: stop() after an explicit clear writes no second clear (X059)",
     "test/app/tern-terminal.vitest.ts: the Tern progress state needs a wait phase AND a proven Agent-blocking wait",
     "test/app/terminal-progress-lifecycle.vitest.ts: the Tern waiting_input section (real Agent approval/question positives, parked attention, the /login local negative, the CONTINUED live->continued handover negative, the FIFO handover flips, owner fence, stop/$EDITOR/fullscreen restores), the terminalProgress on/off presentation gate (disable asserts one clear and suppresses active/paused writes, re-enable reprojects the current truth, acquisition while off asserts clear, the desired state keeps folding while suppressed) and the real-OSC disposal case pinned to Ghostty (heartbeat interval + teardown)",
-    "test/terminal-progress-settings.test.ts: the terminalProgress parser default/invalid fallbacks and the /settings row (default render, invalid fallback, immediate runtime setter, whole-document persistence, reopen)"
+    "test/app/terminal-progress-settings.vitest.ts: the terminalProgress parser default/invalid fallbacks and the /settings row (default render, invalid fallback, immediate runtime setter, whole-document persistence, reopen)"
    ],
    "upstream": {
     "equivalence": "NO",
@@ -6177,9 +6168,9 @@
    },
    "tests": [
     "packages/pi-tui/test/terminal-background-query.test.ts: one OSC 11 query and no OSC 10/4/DA1/DSR traffic; coalesced concurrent calls; timeout then a consumed late reply; a late reply after a new observation counts as the current observation; stop() releases the pending observation; an unowned background reply landing on ANOTHER screen is consumed there; ordinary and modified keys plus other color replies still flow; a concurrent full query still records the reply",
-    "test/rendering.test.ts: Theme auto observes only the OSC 11 background (bright -> light, dark -> dark), COLORFGBG fallback, silent-terminal no-op, the ACTIVE screen in fullscreen, an observation that resolves before a screen switch is dropped, a late reply across a Main/Fullscreen swap in BOTH directions is never counted as user input, coalescing, shouldApply refusal, a late reply never reaches the editor, the colour opt-out issues no query, detection still works after returning from fullscreen, and a full app stop/start keeps receiving reports",
-    "test/rendering.test.ts: Mode 2031 follows the tracking choice across a Main/Fullscreen switch, and tracking never samples the terminal",
-    "test/settings-theme-boot.test.ts: the boot wiring samples once through autoDetectTheme, enables tracking without sampling, a live scheme report only changes the theme while the preference is auto (a runtime switch from a manual theme to auto included), and a live report cannot bypass the colour opt-out",
+    "test/app/settings-theme-boot.vitest.ts: narrow OSC 11 observation, bright/dark palettes, COLORFGBG fallback, silent-terminal no-op, active-screen detection, canceled observation and input isolation across Main/Fullscreen swaps in both directions, coalescing, stale observation refusal, late reply isolation, colour opt-out, return to regular, and full app stop/start live reports",
+    "test/app/settings-theme-boot.vitest.ts: Mode 2031 follows the tracking choice across a Main/Fullscreen switch, and tracking never samples the terminal",
+    "test/app/settings-theme-boot.vitest.ts: the boot wiring samples once through autoDetectTheme, enables tracking without sampling, a live scheme report only changes the theme while the preference is auto, and a live report cannot bypass the colour opt-out",
     "packages/pi-tui/test/terminal-colors.test.ts: the upstream full-query suite stays verbatim and green next to the narrow seam"
    ],
    "upstream": {
@@ -6229,7 +6220,7 @@
     "src/components/settings-list.ts",
     "src/index.ts"
    ],
-   "why": "The host's state chips (`[current]`/`[default]`) live in the vendored value slot, which truncates its text by RAW width after the label column has taken `min(36, longest label)` cells. Three defects follow from the renderer owning that layout: a chip is cut in half (`[defaul`), a separator can survive without the chip it joined, and a label wider than its column overflows the row so the value slot — the only in-row `current` signal — leaves the painted row entirely, at 120 columns as well as at the 44-column floor. The host cannot repair this through the public surface: only `render(width)` knows the final value width, so no call-site string can be shaped correctly, and duplicating the layout math in every caller would drift from the fork. Upstream has neither the structured slot nor the label clamp.",
+   "why": "The original first-party state chips (`[current]`/`[default]`) used the vendored value slot, which truncated its text by RAW width after the label column has taken `min(36, longest label)` cells. Three defects follow from the renderer owning that layout: a chip is cut in half (`[defaul`), a separator can survive without the chip it joined, and a label wider than its column overflows the row so the value slot — the only in-row `current` signal — leaves the painted row entirely, at 120 columns as well as at the 44-column floor. The host cannot repair this through the public surface: only `render(width)` knows the final value width, so no call-site string can be shaped correctly, and duplicating the layout math in every caller would drift from the fork. Upstream has neither the structured slot nor the label clamp.",
    "changedSurface": [
     "`SettingItem.valueParts?: readonly SettingValuePart[]` (`{ kind: 'chip' | 'text'; text: string }`) — a structured, whole-unit replacement for the value slot; `currentValue`, `values`, `updateValue` and `activateItem` semantics are untouched (the parts are a paint-time display fact)",
     "the value slot keeps the longest WHOLE prefix of `valueParts` that fits its budget and never cuts a part; a kept prefix never ENDS on a `text` part, so a dropped chip takes its separator with it (`fitValueParts`)",
@@ -6254,11 +6245,9 @@
     "host": {
      "audited": true,
      "items": [
-      "`src/tui/pickers/preset-presentation-pitui.ts` hands the `/preset` rows the `[current]`/`[default]` chips as parts, current before default (drop priority).",
-      "`src/tui/pickers/theme-menu.ts` hands the Theme submenu row its `[current]` chip as a part.",
-      "Every other SettingsList caller (`commands/settings.ts` rows, `commands/status.ts`, `commands/skills.ts`, `commands/utility.ts`) declares no parts and keeps the historical value path; the label clamp is the only shared change they see."
+      "src/tui-app.ts openSettings accepts the SettingItem shape and mounts SettingsList."
      ],
-     "notes": "The host is the only consumer of the structured slot today (the two PR5b pickers)."
+     "notes": "The former first-party theme and preset chip renderers no longer consume this vendor slot. The public component contract and fork behavior remain unchanged."
     },
     "publicExtension": {
      "audited": true,
@@ -6279,8 +6268,7 @@
     }
    },
    "tests": [
-    "packages/pi-tui/test/settings-list.test.ts: `keeps a state chip whole and drops the rest whole, never leaving a dangling separator` (no `[curre` and no dangling separator at 60/45/15/14 cells); `reserves one whole chip by clipping a label wider than its column (no row overflow)` (the chip survives at 40 and 120 cells); `clamps a label wider than its column even without value parts`; `leaves currentValue and the values cycle untouched (the parts are a display fact)`; `reflows both chips back after a wide → narrow → wide resize (no cached width)`",
-    "test/app/preset-command.test.ts: `the preset picker paints BOTH state chips whole and no retired prose marker (real overlay frame)`; `the preset state chips stay WHOLE at every supported frame width (real overlay frames)` (the 120/67/66/59/58/57/56/52/48/44-column matrix: one whole chip, no half chip, no separator, no row wider than the terminal); `a wide → narrow → wide resize restores both chips and keeps the row clickable` (a click on the long-name row at the narrow geometry still selects THAT row)"
+    "packages/pi-tui/test/settings-list.test.ts: `keeps a state chip whole and drops the rest whole, never leaving a dangling separator` (no `[curre` and no dangling separator at 60/45/15/14 cells); `reserves one whole chip by clipping a label wider than its column (no row overflow)` (the chip survives at 40 and 120 cells); `clamps a label wider than its column even without value parts`; `leaves currentValue and the values cycle untouched (the parts are a display fact)`; `reflows both chips back after a wide → narrow → wide resize (no cached width)`"
    ],
    "upstream": {
     "equivalence": "NO",
@@ -6381,7 +6369,7 @@
     }
    },
    "tests": [
-    "packages/pi-tui/test/editor-task-quick-boundary.test.ts: live-frame and hard/soft-wrap boundary witnesses; transient history/autocomplete/jump/paste gates; stale-width guard; native Down preservation; jump arm/no-match completion/control abort reason; and known-fact consumption and raw snapshot/map edge equivalence without a second map build; test/app/task-quick-interaction.test.ts: zero same-layout input composes/map builds, rewrap and resize correction, width-4 clamp, and coalesced same-turn payloads"
+    "packages/pi-tui/test/editor-task-quick-boundary.test.ts: live-frame and hard/soft-wrap boundary witnesses; transient history/autocomplete/jump/paste gates; stale-width guard; native Down preservation; jump arm/no-match completion/control abort reason; and known-fact consumption and raw snapshot/map edge equivalence without a second map build; test/app/task-quick-interaction.vitest.ts: zero same-layout input composes/map builds, rewrap and resize correction, width-4 clamp, and coalesced same-turn payloads"
    ],
    "upstream": {
     "equivalence": "NO",
@@ -6428,7 +6416,7 @@
    "files": [
     "src/components/settings-list.ts"
    ],
-   "why": "The host abbreviates a long row NAME (head…tail around one `…`) so the label column can hold a name that would otherwise be clipped to its head — two same-prefix names would otherwise paint identically while Enter still runs different ids. The list's own search, however, filters on `item.label` ONLY, so the abbreviation made a keyword from the MIDDLE of the name unfindable: the SettingsList rows that abbreviate for the column — today `/preset` and `/skill` — run with `enableSearch: true`, and the description never participates in search. The Theme submenu was the third such row the external review reported, but it belongs to the retired legacy settings editor's trigger scenario; today's live consumers are `/preset` and `/skill`, plus the fork's default label-only fallback for every caller that declares no `searchText`. The host cannot repair this through the public surface: one string is both painted and searched, and no call-site shaping can be the abbreviation for the column and the complete name for the filter. Upstream has neither the abbreviation need nor the split.",
+   "why": "A SettingsList caller can abbreviate a long row label for its column, but searching only item.label hides keywords from the omitted middle of the name. The optional searchText separates the complete search basis from the painted label without changing identity or label-only fallback. The original first-party pickers motivated this public component seam; their presentation owners have since changed.",
    "changedSurface": [
     "`SettingItem.searchText?: string` — an optional search basis for a row whose painted `label` is not what the user should be able to type.",
     "`SettingsList.applyFilter()` filters on `item.searchText ?? item.label`; absent `searchText` the label is the search basis byte-for-byte as before."
@@ -6450,12 +6438,9 @@
     "host": {
      "audited": true,
      "items": [
-      "`src/tui/pickers/theme-menu.ts` (Theme submenu, `enableSearch: true`) declares the complete display name as `searchText` while the label is the 25-cell abbreviation.",
-      "`src/tui/pickers/preset-presentation-pitui.ts` declares the complete `name (id)` as `searchText` while the label is the 25-cell abbreviation.",
-      "`src/tui/commands/skills.ts` declares the complete skill name as `searchText` while the label is the 34-cell abbreviation (the 44-column floor budget).",
-      "Every other SettingsList caller declares no `searchText` and keeps the historical label-as-search-basis behavior."
+      "src/tui-app.ts openSettings accepts the SettingItem shape and mounts SettingsList."
      ],
-     "notes": "The field is additive and optional, so no non-declaring caller changes behavior."
+     "notes": "The former first-party abbreviated SettingsList rows have moved to other presentation owners. SearchablePicker searchText is a separate host contract. The vendor field is optional and preserves label-only search when absent."
     },
     "publicExtension": {
      "audited": true,
@@ -6475,9 +6460,7 @@
     }
    },
    "tests": [
-    "packages/pi-tui/test/settings-list.test.ts: `filters on searchText when the painted label is an abbreviation` (a row painting `Classic Dark…l Edition v9` is still found by the middle keyword `quasar` declared in `searchText`); `keeps the label as the search basis when no searchText is declared` (the same query answers `No matching settings`), which is also the mutation witness for the split",
-    "test/app/command-catalog.test.ts: `the /skill search still finds a keyword the label abbreviation cut away (PR #309 review)` — driven through the real search input of the live `/skill` picker, whose row hands the COMPLETE name as `searchText` while its label stays the 34-cell abbreviation (the same test asserts that field on the captured row)",
-    "test/app/preset-command.test.ts: `/preset search still finds a keyword the label abbreviation cut away (PR #309 review)` — driven through the real search input of the live `/preset` overlay, whose rows declare the abbreviation's source name as `searchText`"
+    "packages/pi-tui/test/settings-list.test.ts: `filters on searchText when the painted label is an abbreviation` (a row painting `Classic Dark…l Edition v9` is still found by the middle keyword `quasar` declared in `searchText`); `keeps the label as the search basis when no searchText is declared` (the same query answers `No matching settings`), which is also the mutation witness for the split"
    ],
    "upstream": {
     "equivalence": "NO",
@@ -6510,7 +6493,7 @@
      "behavioral",
      "tests"
     ],
-    "notes": "Introduced in PR #309 (rollout PR5b) after the external review found the pre-abbreviated label had broken the search contract on three rows; the Theme submenu is the retired legacy settings editor's historical trigger scenario, and today's live consumers are `/preset` and `/skill`. Scope checked against every SettingsList caller (the abbreviated-name rows declare `searchText`; every other caller declares none and inherits the label basis), the fork's own render path (the field is filter-only), and the real pickers' search inputs."
+    "notes": "Introduced in PR #309 after the abbreviated label broke search in first-party pickers. Those first-party SettingsList rows are retired. The retained SettingsList field and label-only fallback are guarded by fork component tests, not the newer host pickers."
    }
   },
   "X064": {
@@ -6990,8 +6973,8 @@
    "tests": [
     "packages/pi-tui/test/tui-alt-screen.test.ts: X068 — selects only the visible overlay text (content spaces preserved), keeps drag and copy inside the content rectangle, does not start a selection without the opt-in, lets a consuming component keep its press and click, selects a word on double-click and the row on triple-click, never copies the frame chrome or the covered background, drops the selection when a newer overlay covers it, drops it when the placement moves, clears it through resetTextSelection, paints the highlight only inside the rectangle, refuses a release that arrives before the covering frame is painted, retires a COMPLETED (already released) selection on focus-out, on stop and on hide-before-the-next-paint through the public read/copy sink while a completed background selection keeps its upstream behavior, and the preserveClickHistory repaint path keeps the multi-click window",
     "packages/pi-tui/test/overlay-options.test.ts: X068 — the option is optional, and it is inert on the regular main screen",
-    "test/tui/delivered-files-panel.test.ts: a Files body press is unconsumed while every button press stays owned by the panel",
-    "test/tui/deliverables.test.ts: the real application chain — the painted modal, a real SGR drag, the alternate screen's selection, the injected clipboard sink — copies the overlay's own text and never the transcript behind it"
+    "test/tui/delivered-files-panel.vitest.ts: a Files body press is unconsumed while every button press stays owned by the panel",
+    "test/tui/deliverables.vitest.ts: the real application chain — the painted modal, a real SGR drag, the alternate screen's selection, the injected clipboard sink — copies the overlay's own text and never the transcript behind it"
    ],
    "upstream": {
     "equivalence": "NO",

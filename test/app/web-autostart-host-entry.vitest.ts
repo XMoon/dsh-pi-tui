@@ -5,7 +5,7 @@
  * Production startup decision with a controlled
  * Host context and record sink. The official Loader/SettingsForms persistence
  * (profile patch -> next-process read) is proven by
- * `test/integration/web-startup-preference.test.ts`; the packed split-process
+ * `test/integration/web-startup-preference.vitest.ts`; the packed split-process
  * lane proves the two real Host processes.
  *
  * The contract pinned here:
