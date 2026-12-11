@@ -44,7 +44,7 @@
  */
 
 import { mkdirSync } from 'node:fs'
-import { SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
+import { SESSION_FORMAT_VERSION, SessionId } from '@deepseek-ai/dsh-session'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { Context, type Fiber } from '@deepseek-ai/cordis'
@@ -359,6 +359,21 @@ export async function waitFor(label: string, predicate: () => boolean, timeoutMs
     await new Promise(resolve => setTimeout(resolve, 25))
   }
   throw new Error(`timed out waiting for ${label}`)
+}
+
+/** The actual persisted log, rather than a live turn/end event or a delay,
+ * owns the durability boundary before retiring a completed Direct turn. */
+export async function waitForDirectTurnEnd(fixture: DirectTspFixture, sessionId: string): Promise<void> {
+  await waitForAsync('the Direct turn terminal boundary in storage', async () => {
+    const agent = fixture.ctx.agents.get(SessionId(sessionId))
+    if (agent?.status !== 'idle' || !agent.session.snapshotEvents().some(event => event.type === 'turn/end')) return false
+    const reader = await fixture.ctx.sessionPersistence.open(SessionId(sessionId), 'read')
+    try {
+      return (await reader.read()).events.some(event => event.type === 'turn/end')
+    } finally {
+      await reader.close()
+    }
+  }, 25_000)
 }
 
 /** The async-predicate sibling of {@link waitFor}: the predicate itself reads a

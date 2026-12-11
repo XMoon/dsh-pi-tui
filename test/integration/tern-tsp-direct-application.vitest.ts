@@ -18,7 +18,7 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { test } from 'vitest'
-import { createDirectTspFixture, waitFor, waitForInputDelivery } from '../support/direct-tsp-fixture.ts'
+import { createDirectTspFixture, waitFor, waitForInputDelivery, waitForDirectTurnEnd } from '../support/direct-tsp-fixture.ts'
 import { wireNodes } from '../support/tsp-picker-wire.ts'
 import type { TspPane } from '../support/tsp-terminal-fixture.ts'
 
@@ -50,7 +50,8 @@ function latestComposerText(pane: TspPane): string | undefined {
  * CONTENT (a scripted `xclip` that answers the two questions the real probe
  * asks). DELIBERATELY ABSENT: a physical OS clipboard and a physical Tern GUI.
  */
-test('a real Ctrl+V with an image clipboard lands a composer token and submits a durable image block', { skip: process.platform !== 'linux' ? 'the Direct Ctrl+V fixture substitutes an X11 xclip helper; the macOS AppleScript probe is covered by the clipboard unit tests' : false  , timeout: 90_000 }, async (t) => {
+test('a real Ctrl+V with an image clipboard lands a composer token and submits a durable image block', { timeout: 90_000 }, async (t) => {
+  if (process.platform !== 'linux') t.skip("the Direct Ctrl+V fixture substitutes an X11 xclip helper; the macOS AppleScript probe is covered by the clipboard unit tests")
   const { chmodSync, mkdirSync, writeFileSync } = await import('node:fs')
   const { join } = await import('node:path')
   const { testLifecycle } = await import('../support/temp-lifecycle.ts')
@@ -155,7 +156,8 @@ test('a real Ctrl+V with an image clipboard lands a composer token and submits a
  * image, no image notice and no submission. The helper answers the probe with
  * a text payload only, exactly as `wl-paste`/`xclip` do for a text clipboard.
  */
-test('a real Ctrl+V with a TEXT clipboard inserts at the caret and stages no image', { skip: process.platform !== 'linux' ? 'the Direct Ctrl+V fixture substitutes an X11 xclip helper; the macOS AppleScript probe is covered by the clipboard unit tests' : false  , timeout: 90_000 }, async (t) => {
+test('a real Ctrl+V with a TEXT clipboard inserts at the caret and stages no image', { timeout: 90_000 }, async (t) => {
+  if (process.platform !== 'linux') t.skip("the Direct Ctrl+V fixture substitutes an X11 xclip helper; the macOS AppleScript probe is covered by the clipboard unit tests")
   const { chmodSync, mkdirSync, writeFileSync } = await import('node:fs')
   const { join } = await import('node:path')
   const { testLifecycle } = await import('../support/temp-lifecycle.ts')
@@ -248,8 +250,8 @@ for (const preset of ['compact', 'full', 'focus'] as const) {
       deltas: ['MODE-', 'DIRECT-', 'OK'],
       scriptedToolCall: { callId: 'call-mode-jobs', name: 'job_list', arguments: '{}' },
     })
-    let sessionEvents: (() => readonly { readonly type: string; readonly data?: unknown }[]) | undefined
-    const recorder = fixture.recordPrompts(call => { sessionEvents = call.sessionEvents })
+    let sessionId: string | undefined
+    const recorder = fixture.recordPrompts(call => { sessionId = call.sessionId })
     try {
       await waitForInputDelivery(fixture.pane)
       fixture.pane.input.type('list the background jobs')
@@ -275,7 +277,8 @@ for (const preset of ['compact', 'full', 'focus'] as const) {
             : preset === 'focus' ? wire.includes('s1-focus-msg-') : wire.includes('"k":"tool"'))
       }
       await waitFor('the real Agent tool turn and scripted reply', modeFrame, 30_000)
-      await waitFor('the official turn terminal boundary', () => sessionEvents?.().some(event => event.type === 'turn/end') === true, 30_000)
+      assert.ok(sessionId)
+      await waitForDirectTurnEnd(fixture, sessionId)
 
       const nodes = liveNodes(fixture.pane)
       const activities = nodes.filter(node => node.k === 'section' && node.p['collapsible'] === true)
@@ -473,7 +476,7 @@ test('real Direct reasoning and Tool settlement keep Full and Compact TSP identi
       const toolFrame = JSON.parse([...wire().matchAll(/\u001b_tsp;f;([\s\S]*?)\u001b\\/g)].at(-1)![1]!) as { sf: string }
       fixture.pane.input.type(`\u001b_tsp;e;${JSON.stringify({ ev: 'toggle', sf: toolFrame.sf, id: tool.id, collapsed: false, raw: {} })}\u001b\\`)
       await waitFor('the Tool body appears after its exact toggle', () => nodes().some(node => node.id === `${tool.id}.result`))
-      assert.ok(promptRecords[0]!.sessionId.length > 0, 'the real Direct writer records the controlling session')
+      await waitForDirectTurnEnd(fixture, promptRecords[0]!.sessionId)
     } finally {
       releaseLatestReasoning()
       releaseArguments()
@@ -494,7 +497,8 @@ test('the real Direct Focus stream holds its final outside the Thought until tur
     streamHold: () => heldStream,
     scriptedToolCall: { callId: 'call-focus-jobs', name: 'job_list', arguments: '{}' },
   })
-  const recorder = fixture.recordPrompts(() => {})
+  let sessionId: string | undefined
+  const recorder = fixture.recordPrompts(call => { sessionId = call.sessionId })
   try {
     await waitForInputDelivery(fixture.pane)
     fixture.pane.input.type('inspect jobs before the final')
@@ -516,6 +520,8 @@ test('the real Direct Focus stream holds its final outside the Thought until tur
     releaseStream()
     await waitFor('the authoritative Direct final reaches the Main frame', () =>
       fixture.pane.output.text().includes('FOCUS-DIRECT-FINAL'), 30_000)
+    assert.ok(sessionId)
+    await waitForDirectTurnEnd(fixture, sessionId)
     const settledNodes = liveNodes(fixture.pane)
     const roots = settledNodes.filter(node => node.k === 'section' && node.id.includes('-focus-'))
     const finals = settledNodes.filter(node => node.k === 'col'

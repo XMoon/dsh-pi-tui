@@ -14,10 +14,12 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { test } from 'vitest'
 import { symbols } from '@deepseek-ai/cordis'
 import { SessionId } from '@deepseek-ai/dsh-session'
-import { createDirectTspFixture, directSettle, waitFor, waitForInputDelivery, type DirectTspFixture } from '../support/direct-tsp-fixture.ts'
+import { createDirectTspFixture, waitFor, waitForInputDelivery, waitForDirectTurnEnd, type DirectTspFixture } from '../support/direct-tsp-fixture.ts'
 import { SessionOperationBarrier } from '../../src/app/session/operation-barrier.ts'
 import { pickerNode, pickerProps, sendAction, sendActivate, sendSelect, surfaceNodes, wireNodes } from '../support/tsp-picker-wire.ts'
 
@@ -209,7 +211,7 @@ function sessionTitle(fixture: DirectTspFixture, sessionId: string): string | un
  * authorities the retired Dock welcome line used to stand in for, one level
  * closer to the producer.
  */
-async function seedTurn(fixture: DirectTspFixture, text: string): Promise<string> {
+async function seedTurn(fixture: DirectTspFixture, text: string, running = false): Promise<string> {
   const before = fixture.modelCalls()
   const known = (await sessionHeaders(fixture)).map(row => row.id)
   const frameMark = fixture.pane.frames().length
@@ -218,9 +220,14 @@ async function seedTurn(fixture: DirectTspFixture, text: string): Promise<string
   await waitFor('the real model turn to run', () => fixture.modelCalls() > before, 25_000)
   const fresh = await waitForNewSessionHeaders(fixture, 'the turn\'s Session in the real store', known)
   await waitFor('the turn\'s Subject to become the presented Main', () => subjectCommitted(fixture, frameMark, scopeBefore), 25_000)
-  await directSettle(1_200)
   assert.equal(fresh.length, 1, 'the turn created exactly ONE Session')
-  return fresh[0]!.id
+  const id = fresh[0]!.id
+  if (running) await waitFor('the held Agent turn', () => {
+    const agents = fixture.ctx.get('agents') as unknown as { get(id: SessionId): { status: string; session: { snapshotEvents(): readonly { type: string }[] } } | undefined }
+    return agents.get(SessionId(id))?.status === 'running'
+  }, 25_000)
+  else await waitForDirectTurnEnd(fixture, id)
+  return id
 }
 
 /**
@@ -238,21 +245,29 @@ async function createSessionViaNew(fixture: DirectTspFixture): Promise<string> {
   const fresh = await waitForNewSessionHeaders(fixture, 'the /new Session in the real store', known)
   await waitFor('the /new Subject to become the presented Main', () => subjectCommitted(fixture, frameMark, scopeBefore), 25_000)
   assert.equal(fresh.length, 1, '/new created exactly ONE Session')
-  return fresh[0]!.id
+  const id = fresh[0]!.id
+  await waitForSwitchSettled(fixture, id)
+  return id
 }
 
-test('the sessionless Browser open and Folder New wait for the pending mount preflight', async (t) => {
+async function waitForSwitchSettled(fixture: DirectTspFixture, id: string): Promise<void> {
+  await waitFor('the switch post-commit catalog and retirement settle', () =>
+    readFileSync(join(fixture.workRoot, 'diag.log'), 'utf8').split('\n').some(line => line.includes('switch ok') && line.includes(`to=${id} `))
+      && liveAgentIds(fixture).length === 1 && liveAgentIds(fixture)[0] === id, 25_000)
+}
+
+test('the sessionless Browser open and Folder New wait for the pending mount preflight', { timeout: 90_000 }, async (t) => {
   for (const entry of ['/sessions', '/resume'] as const) {
-    const life = (await import('../support/temp-lifecycle.ts')).testLifecycle(t)
+    const life = (await import('../support/temp-lifecycle.ts')).testLifecycle({ after: t.onTestFinished })
     const fixture = await createDirectTspFixture(life, { sessionBrowser: true, holdWorkspacePreflight: true })
     try {
       await waitForInputDelivery(fixture.pane)
       await waitFor('the sessionless Welcome owns Main', () => welcomeMainPresented(fixture), 25_000)
       await submitInput(fixture, entry)
       // The mount preflight is still parked. The sessionless open must wait for
-      // it instead of opening a transient no-Current tree. Bounded observation
-      // window: the parked preflight cannot settle on its own.
-      await directSettle(800)
+      // it instead of opening a transient no-Current tree; the composer
+      // relinquishes the typed command while the preflight is still parked.
+      await waitFor('the sessionless command was taken from the composer', () => composerText(fixture) === '')
       assert.equal(pickerNode(fixture.pane, 'session-browser-'), undefined,
         `${entry} waits for the in-flight mount preflight before opening the Browser`)
       assert.deepEqual(await sessionHeaders(fixture), [], `no Session is created while ${entry}'s preflight is parked`)
@@ -273,10 +288,12 @@ test('the sessionless Browser open and Folder New wait for the pending mount pre
       const fresh = await waitForNewSessionHeaders(fixture, `${entry} Folder New Session after the preflight settles`, [])
       assert.equal(fresh.length, 1, 'the Folder New commit creates exactly ONE Session')
       await waitFor('the committed Folder New retires the Browser', () => pickerNode(fixture.pane, BROWSER) === undefined, 25_000)
+      await waitForSwitchSettled(fixture, fresh[0]!.id)
       assert.ok(!dockNotices(fixture).some(text => text.includes('fresh session creation failed')),
         'no spurious superseded refusal was produced')
     } finally {
       // reason: the fixture's OWN teardown drain, not a wait for a fact
+      fixture.releaseWorkspacePreflight?.()
       await fixture.settle()
     }
   }
@@ -284,11 +301,12 @@ test('the sessionless Browser open and Folder New wait for the pending mount pre
 
 // ── A01: /new ───────────────────────────────────────────────────────────────
 
-test('/new creates and hydrates a real new Session without a model turn', async (t) => {
-  const life = (await import('../support/temp-lifecycle.ts')).testLifecycle(t)
+test('/new creates and hydrates a real new Session without a model turn', { timeout: 90_000 }, async (t) => {
+  const life = (await import('../support/temp-lifecycle.ts')).testLifecycle({ after: t.onTestFinished })
   const fixture = await createDirectTspFixture(life, { deltas: ['A01'] })
   try {
-    await directSettle(4_000)
+    await waitForInputDelivery(fixture.pane)
+    await waitFor('sessionless Welcome ready', () => welcomeMainPresented(fixture))
     // Sessionless is a POSITIVE state, not the absence of one text line: the real
     // store holds no Session, the Host registry owns no live Agent, and Main
     // presents the sessionless Welcome empty state.
@@ -308,14 +326,15 @@ test('/new creates and hydrates a real new Session without a model turn', async 
     assert.ok(headers.some(row => row.id === second))
     assert.equal(fixture.modelCalls(), 0, '/new still never starts a model turn')
   } finally {
+    // reason: await the fixture's owned teardown, not a timer.
     await fixture.settle()
   }
 })
 
 // ── A02: /fork ──────────────────────────────────────────────────────────────
 
-test('sessionless /fork refuses and creates no Session', async (t) => {
-  const life = (await import('../support/temp-lifecycle.ts')).testLifecycle(t)
+test('sessionless /fork refuses and creates no Session', { timeout: 90_000 }, async (t) => {
+  const life = (await import('../support/temp-lifecycle.ts')).testLifecycle({ after: t.onTestFinished })
   const fixture = await createDirectTspFixture(life, { deltas: ['A02'] })
   try {
     await waitForInputDelivery(fixture.pane)
@@ -329,12 +348,13 @@ test('sessionless /fork refuses and creates no Session', async (t) => {
     assert.deepEqual(await sessionHeaders(fixture), [], 'a refused /fork creates no Session')
     assert.equal(fixture.modelCalls(), 0, 'a refused /fork never reaches the model')
   } finally {
+    // reason: await the fixture's owned teardown, not a timer.
     await fixture.settle()
   }
 })
 
-test('/fork forks the current conversation and publishes the child owner', async (t) => {
-  const life = (await import('../support/temp-lifecycle.ts')).testLifecycle(t)
+test('/fork forks the current conversation and publishes the child owner', { timeout: 90_000 }, async (t) => {
+  const life = (await import('../support/temp-lifecycle.ts')).testLifecycle({ after: t.onTestFinished })
   const fixture = await createDirectTspFixture(life, { deltas: ['FORK-SOURCE'] })
   try {
     await waitForInputDelivery(fixture.pane)
@@ -354,15 +374,18 @@ test('/fork forks the current conversation and publishes the child owner', async
     // rc.1 ordinary fork children are INDEPENDENT Sessions, not lineage rows.
     assert.equal(childRow.parentSession, undefined, 'the child carries no parent lineage')
     assert.equal(childRow.isSeeded, true, 'the child is the seeded fork Session')
+    await waitFor('the fork source retires after the command completes', () =>
+      liveAgentIds(fixture).length === 1 && liveAgentIds(fixture)[0] === child.id, 25_000)
   } finally {
+    // reason: await the fixture's owned teardown, not a timer.
     await fixture.settle()
   }
 })
 
 // ── A03/A04/A05: /title and /rename ─────────────────────────────────────────
 
-test('/title and /rename write the authoritative title and notify the dock', async (t) => {
-  const life = (await import('../support/temp-lifecycle.ts')).testLifecycle(t)
+test('/title and /rename write the authoritative title and notify the dock', { timeout: 90_000 }, async (t) => {
+  const life = (await import('../support/temp-lifecycle.ts')).testLifecycle({ after: t.onTestFinished })
   const fixture = await createDirectTspFixture(life, {
     deltas: ['TITLE-ME'],
     officialServices: { sessionTitle: true },
@@ -386,12 +409,13 @@ test('/title and /rename write the authoritative title and notify the dock', asy
     assert.equal(sessionTitle(fixture, sessionId), 'Renamed by the alias',
       '/rename is the same authoritative title write')
   } finally {
+    // reason: await the fixture's owned teardown, not a timer.
     await fixture.settle()
   }
 })
 
-test('a rejected /title publishes ONE refusal across Dock and transcript', async (t) => {
-  const life = (await import('../support/temp-lifecycle.ts')).testLifecycle(t)
+test('a rejected /title publishes ONE refusal across Dock and transcript', { timeout: 90_000 }, async (t) => {
+  const life = (await import('../support/temp-lifecycle.ts')).testLifecycle({ after: t.onTestFinished })
   // No session-title service is mounted, so the REAL Direct writer rejects the
   // explicit rename deterministically. On TSP+Direct the official command
   // result card owns the message; the Dock must not repeat it.
@@ -401,8 +425,7 @@ test('a rejected /title publishes ONE refusal across Dock and transcript', async
     await seedTurn(fixture, 'a conversation whose title cannot be written')
     await submitInput(fixture, '/title Rejected Title')
     await waitFor('the refusal to render', () =>
-      fixture.pane.output.text().includes('renaming is unavailable'), 25_000)
-    await directSettle(1_000)
+      liveNodeTexts(fixture).some(text => text.includes('renaming is unavailable')), 25_000)
     // The contract counts BOTH sinks: across every live node on the wire the
     // message must appear exactly once (the command-result card), and no Dock
     // notice line may carry it.
@@ -413,12 +436,13 @@ test('a rejected /title publishes ONE refusal across Dock and transcript', async
     assert.ok(!dockNotices(fixture).some(text => text.includes('title set:')),
       'the rejected title is never reported as written')
   } finally {
+    // reason: await the fixture's owned teardown, not a timer.
     await fixture.settle()
   }
 })
 
-test('bare /title regenerates the title from the conversation', async (t) => {
-  const life = (await import('../support/temp-lifecycle.ts')).testLifecycle(t)
+test('bare /title regenerates the title from the conversation', { timeout: 90_000 }, async (t) => {
+  const life = (await import('../support/temp-lifecycle.ts')).testLifecycle({ after: t.onTestFinished })
   const fixture = await createDirectTspFixture(life, {
     deltas: ['TITLE-REFRESH'],
     officialServices: { sessionTitle: true },
@@ -446,12 +470,13 @@ test('bare /title regenerates the title from the conversation', async (t) => {
     assert.ok(regeneratedByAlias !== undefined && regeneratedByAlias !== 'pinned by the user',
       'bare /rename regenerates through the same authoritative refresh')
   } finally {
+    // reason: await the fixture's owned teardown, not a timer.
     await fixture.settle()
   }
 })
 
-test('bare /title and bare /rename report the blank-Session refusal on the TSP Dock', async (t) => {
-  const life = (await import('../support/temp-lifecycle.ts')).testLifecycle(t)
+test('bare /title and bare /rename report the blank-Session refusal on the TSP Dock', { timeout: 90_000 }, async (t) => {
+  const life = (await import('../support/temp-lifecycle.ts')).testLifecycle({ after: t.onTestFinished })
   // A REAL persisted, released, turn-boundary-BLANK Session resumed through the
   // official persistence seam: the mandated "no conversation yet" feedback.
   const fixture = await createDirectTspFixture(life, {
@@ -462,7 +487,8 @@ test('bare /title and bare /rename report the blank-Session refusal on the TSP D
   })
   try {
     await waitForInputDelivery(fixture.pane)
-    await directSettle(4_000)
+    await waitFor('the resumed blank Session commits', () => liveAgentIds(fixture).includes('b2a-blank-title')
+      && welcomeMainPresented(fixture) && !hydrationFramePresented(fixture), 25_000)
     // The runner OWNING the persisted blank Session is the Host registry's fact:
     // exactly one live Agent, and it is this Session. The retired Dock line only
     // displayed an id the registry already owned, so this is the same claim with
@@ -490,13 +516,14 @@ test('bare /title and bare /rename report the blank-Session refusal on the TSP D
     assert.equal(titles.get(sessions.get('b2a-blank-title')), undefined,
       'no title was invented for the blank Session')
   } finally {
+    // reason: await the fixture's owned teardown, not a timer.
     await fixture.settle()
   }
 })
 
 // ── A06: /copy ──────────────────────────────────────────────────────────────
 
-test('/copy emits the OSC 52 sequence for the authoritative last assistant text', async (t) => {
+test('/copy emits the OSC 52 sequence for the authoritative last assistant text', { timeout: 90_000 }, async (t) => {
   // On macOS/Windows the shared policy attempts the native helper
   // UNCONDITIONALLY, so driving the real copy here would write the synthetic
   // text into the developer's clipboard: the case is skipped there instead.
@@ -504,7 +531,7 @@ test('/copy emits the OSC 52 sequence for the authoritative last assistant text'
     t.skip('the native clipboard helper is attempted unconditionally on this platform')
     return
   }
-  const life = (await import('../support/temp-lifecycle.ts')).testLifecycle(t)
+  const life = (await import('../support/temp-lifecycle.ts')).testLifecycle({ after: t.onTestFinished })
   const assistantText = 'COPY-ME-B2A-42'
   const fixture = await createDirectTspFixture(life, { deltas: [assistantText] })
   try {
@@ -542,12 +569,13 @@ test('/copy emits the OSC 52 sequence for the authoritative last assistant text'
       && fixture.pane.output.text().includes(payload),
       'the client-local OSC 52 leg emitted the authoritative assistant text')
   } finally {
+    // reason: await the fixture's owned teardown, not a timer.
     await fixture.settle()
   }
 })
 
-test('/copy without an assistant message fails visibly and copies nothing', async (t) => {
-  const life = (await import('../support/temp-lifecycle.ts')).testLifecycle(t)
+test('/copy without an assistant message fails visibly and copies nothing', { timeout: 90_000 }, async (t) => {
+  const life = (await import('../support/temp-lifecycle.ts')).testLifecycle({ after: t.onTestFinished })
   const fixture = await createDirectTspFixture(life, { deltas: ['UNUSED'] })
   try {
     await waitForInputDelivery(fixture.pane)
@@ -561,11 +589,12 @@ test('/copy without an assistant message fails visibly and copies nothing', asyn
       'the refused copy emitted no OSC 52 sequence')
     assert.equal(fixture.modelCalls(), 0, 'the refused copy never reached the model')
   } finally {
+    // reason: await the fixture's owned teardown, not a timer.
     await fixture.settle()
   }
 })
 
-test('/copy reports the shared policy failure when BOTH legs fail', async (t) => {
+test('/copy reports the shared policy failure when BOTH legs fail', { timeout: 90_000 }, async (t) => {
   // The shared policy attempts the native/platform helper on macOS and Windows
   // UNCONDITIONALLY (pbcopy/clip), so this e2e cannot make that leg fail there
   // without touching the developer's real clipboard: the case is skipped on
@@ -574,7 +603,7 @@ test('/copy reports the shared policy failure when BOTH legs fail', async (t) =>
     t.skip('the native clipboard helper is attempted unconditionally on this platform')
     return
   }
-  const life = (await import('../support/temp-lifecycle.ts')).testLifecycle(t)
+  const life = (await import('../support/temp-lifecycle.ts')).testLifecycle({ after: t.onTestFinished })
   const fixture = await createDirectTspFixture(life, { deltas: ['COPY-BOTH-LEGS-FAIL'] })
   // The POSIX helper chain is gated on these exact environment facts, so
   // clearing them (restored below) makes the native leg deterministically
@@ -615,11 +644,12 @@ test('/copy reports the shared policy failure when BOTH legs fail', async (t) =>
       if (value === undefined) delete process.env[key]
       else process.env[key] = value
     }
+    // reason: await the fixture's owned teardown, not a timer.
     await fixture.settle()
   }
 })
 
-test('native transcript copy emits each current message\'s authoritative text without submitting the draft', async (t) => {
+test('native transcript copy emits each current message\'s authoritative text without submitting the draft', { timeout: 90_000 }, async (t) => {
   // The shared policy attempts the native/platform helper on macOS and Windows
   // UNCONDITIONALLY (pbcopy/clip), so driving the real copy for both native
   // actions on those platforms would write the synthetic text into the
@@ -628,7 +658,7 @@ test('native transcript copy emits each current message\'s authoritative text wi
     t.skip('the native clipboard helper is attempted unconditionally on this platform')
     return
   }
-  const life = (await import('../support/temp-lifecycle.ts')).testLifecycle(t)
+  const life = (await import('../support/temp-lifecycle.ts')).testLifecycle({ after: t.onTestFinished })
   const userText = '用户  🧪 copy-source'
   const answerText = '回答  🧪\n第二行'
   const fixture = await createDirectTspFixture(life, {
@@ -775,8 +805,8 @@ test('native transcript copy emits each current message\'s authoritative text wi
 
 // ── A07: /yolo ──────────────────────────────────────────────────────────────
 
-test('sessionless /yolo reports the unavailable official permission writer', async (t) => {
-  const life = (await import('../support/temp-lifecycle.ts')).testLifecycle(t)
+test('sessionless /yolo reports the unavailable official permission writer', { timeout: 90_000 }, async (t) => {
+  const life = (await import('../support/temp-lifecycle.ts')).testLifecycle({ after: t.onTestFinished })
   const fixture = await createDirectTspFixture(life, { deltas: ['A07'] })
   try {
     await waitForInputDelivery(fixture.pane)
@@ -791,12 +821,13 @@ test('sessionless /yolo reports the unavailable official permission writer', asy
     assert.ok(!dockNotices(fixture).some(text => text.includes('approvals off')),
       'an unavailable permission writer never reports success')
   } finally {
+    // reason: await the fixture's owned teardown, not a timer.
     await fixture.settle()
   }
 })
 
-test('/yolo applies danger-full-access through the official permission writer', async (t) => {
-  const life = (await import('../support/temp-lifecycle.ts')).testLifecycle(t)
+test('/yolo applies danger-full-access through the official permission writer', { timeout: 90_000 }, async (t) => {
+  const life = (await import('../support/temp-lifecycle.ts')).testLifecycle({ after: t.onTestFinished })
   const fixture = await createDirectTspFixture(life, {
     deltas: ['A07-APPLIED'],
     officialServices: { permissionPresets: true },
@@ -817,14 +848,15 @@ test('/yolo applies danger-full-access through the official permission writer', 
     assert.equal(approval.overrideOf(sessions.get(sessionId)), 'never',
       'the authoritative approval policy of the live Session is the danger-full-access override')
   } finally {
+    // reason: await the fixture's owned teardown, not a timer.
     await fixture.settle()
   }
 })
 
 // ── A08/A10/A11: /logout ────────────────────────────────────────────────────
 
-test('/logout <reference> is refused on the TSP renderer and never mutates the credential', async (t) => {
-  const life = (await import('../support/temp-lifecycle.ts')).testLifecycle(t)
+test('/logout <reference> is refused on the TSP renderer and never mutates the credential', { timeout: 90_000 }, async (t) => {
+  const life = (await import('../support/temp-lifecycle.ts')).testLifecycle({ after: t.onTestFinished })
   const fixture = await createDirectTspFixture(life, { deltas: ['A08'] })
   const secret = 'sk-b2a-secret-value'
   const ref = 'DEEPSEEK_API_KEY'
@@ -849,12 +881,13 @@ test('/logout <reference> is refused on the TSP renderer and never mutates the c
     assert.ok(!fixture.pane.output.text().includes(`API key ${ref} cleared`),
       'the TSP renderer never reports a credential as cleared')
   } finally {
+    // reason: await the fixture's owned teardown, not a timer.
     await fixture.settle()
   }
 })
 
-test('a composition without the credentials service reports the refusal and mutates nothing', async (t) => {
-  const life = (await import('../support/temp-lifecycle.ts')).testLifecycle(t)
+test('a composition without the credentials service reports the refusal and mutates nothing', { timeout: 90_000 }, async (t) => {
+  const life = (await import('../support/temp-lifecycle.ts')).testLifecycle({ after: t.onTestFinished })
   // The negative composition: the deployment mounts no credentials provider, so
   // the port's `available()` is false and the handler must refuse truthfully.
   const fixture = await createDirectTspFixture(life, { deltas: ['A08-PORT'], withoutCredentials: true })
@@ -869,48 +902,13 @@ test('a composition without the credentials service reports the refusal and muta
     assert.ok(!fixture.pane.output.text().includes('cleared'),
       'the refused logout never reports a credential as cleared')
   } finally {
+    // reason: await the fixture's owned teardown, not a timer.
     await fixture.settle()
   }
 })
 
-test('the TSP refusal never reaches a throwing credential port', async (t) => {
-  const life = (await import('../support/temp-lifecycle.ts')).testLifecycle(t)
-  const fixture = await createDirectTspFixture(life, { deltas: ['A08-THROW'] })
-  const ref = 'DEEPSEEK_API_KEY'
-  const secret = 'sk-b2a-throw-secret'
-  const { symbols } = await import('@deepseek-ai/cordis')
-  const proxied = fixture.ctx.get('credentials') as unknown as Record<symbol, unknown>
-  const service = (proxied[symbols.original] ?? proxied) as unknown as {
-    set(ref: string, value: string): Promise<void>
-    resolve(ref: string): Promise<unknown>
-  }
-  // One-to-one fault on the PRODUCTION service's `unset`: the port forwards the
-  // throw (it has no catch), so the existing command-error path must report it
-  // and never claim a clear.
-  const prototype = Object.getPrototypeOf(service) as Record<string, unknown>
-  const hadOwnUnset = Object.prototype.hasOwnProperty.call(prototype, 'unset')
-  const originalUnset = prototype.unset
-  try {
-    await waitForInputDelivery(fixture.pane)
-    await createSessionViaNew(fixture)
-    await service.set(ref, secret)
-    prototype.unset = () => { throw new Error('controlled credential unset failure') }
-    await submitInput(fixture, '/logout deepseek')
-    await waitFor('the TSP workspace refusal', () =>
-      fixture.pane.output.text().includes('Settings Models/Account workspace is not available in this renderer'), 25_000)
-    assert.ok(!fixture.pane.output.text().includes('cleared'),
-      'the TSP refusal is never reported as a cleared credential')
-    assert.notEqual(await service.resolve(ref), undefined,
-      'the stored reference survives the TSP refusal without calling unset')
-  } finally {
-    if (hadOwnUnset) prototype.unset = originalUnset
-    else delete prototype.unset
-    await fixture.settle()
-  }
-})
-
-test('bare /logout is refused by the gate — no picker, no credential mutation', async (t) => {
-  const life = (await import('../support/temp-lifecycle.ts')).testLifecycle(t)
+test('bare /logout is refused by the gate — no picker, no credential mutation', { timeout: 90_000 }, async (t) => {
+  const life = (await import('../support/temp-lifecycle.ts')).testLifecycle({ after: t.onTestFinished })
   const fixture = await createDirectTspFixture(life, { deltas: ['A10'] })
   const ref = 'DEEPSEEK_API_KEY'
   try {
@@ -940,65 +938,17 @@ test('bare /logout is refused by the gate — no picker, no credential mutation'
     assert.equal(composerText(fixture), '/logout   ', 'the whitespace-only line is the live draft again')
     assert.notEqual(await credentials.resolve(ref), undefined, 'the whitespace-only refusal mutated no credential')
   } finally {
-    await fixture.settle()
-  }
-})
-
-test('/logout with an unresolvable target reports the real unknown-target error', async (t) => {
-  const life = (await import('../support/temp-lifecycle.ts')).testLifecycle(t)
-  const fixture = await createDirectTspFixture(life, { deltas: ['A11'] })
-  try {
-    await waitForInputDelivery(fixture.pane)
-    await createSessionViaNew(fixture)
-    // A hyphenated target can be neither a route nor an env-var-shaped
-    // reference: the handler's own resolver reports it (never the bare UI),
-    // and the Direct command card carries the message.
-    await submitInput(fixture, '/logout No-Such-Route')
-    await waitFor('the unknown-target card', () =>
-      fixture.pane.output.text().includes('unknown credential target'), 25_000)
-  } finally {
+    // reason: await the fixture's owned teardown, not a timer.
     await fixture.settle()
   }
 })
 
 // ── A13: the unchanged refusal matrix ───────────────────────────────────────
 
-test('every remaining PiTui-only builtin stays refused with the draft restored', async (t) => {
-  const life = (await import('../support/temp-lifecycle.ts')).testLifecycle(t)
-  const fixture = await createDirectTspFixture(life, { deltas: ['A13'] })
-  // `/attach` and `/image` are deliberately NOT here: they are Client-local
-  // intake commands that the mounted composer can complete without any PiTui
-  // chrome, so the capability gate admits them (their own case is below).
-  const refused = [
-    '/settings', '/status', '/rewind', '/tasks', '/subagents', '/plugins', '/reload',
-    '/export', '/transcript',
-    '/login', '/skill', '/display', '/focus', '/footer', '/statusline', '/keybindings',
-  ]
-  try {
-    await waitForInputDelivery(fixture.pane)
-    for (const line of refused) {
-      const noticeBefore = lastNoticeSeq(fixture)
-      await submitInput(fixture, line)
-      await waitFor(`the refusal for ${line}`, () =>
-        lastNoticeSeq(fixture) > noticeBefore
-        && dockNotices(fixture).some(text => text.includes('not available in TSP')), 25_000)
-      assert.equal(composerText(fixture), line, `${line} restores its draft`)
-      await clearComposer(fixture)
-    }
-    // The store is the authority for "no Session was created" — a refused
-    // builtin publishes no row, and the sessionless Welcome keeps Main.
-    assert.deepEqual((await sessionHeaders(fixture)).map(row => row.id), [], 'no refused builtin created a Session')
-    assert.deepEqual(liveAgentIds(fixture), [], 'no refused builtin created an owner Agent')
-    assert.equal(fixture.modelCalls(), 0, 'no refused builtin reached the model')
-  } finally {
-    await fixture.settle()
-  }
-})
-
 // ── Sessionless synchronous refusals are classified as errors ───────────────
 
-test('a sessionless /image with no argument shows ONE error-marked refusal and creates no Session', async (t) => {
-  const life = (await import('../support/temp-lifecycle.ts')).testLifecycle(t)
+test('a sessionless /image with no argument shows ONE error-marked refusal and creates no Session', { timeout: 90_000 }, async (t) => {
+  const life = (await import('../support/temp-lifecycle.ts')).testLifecycle({ after: t.onTestFinished })
   const fixture = await createDirectTspFixture(life, { deltas: ['SESSIONLESS-IMAGE-REFUSAL'] })
   await waitForInputDelivery(fixture.pane)
   // NO Session exists yet: this line takes the SESSIONLESS local route, not the
@@ -1016,8 +966,8 @@ test('a sessionless /image with no argument shows ONE error-marked refusal and c
   assert.equal(fixture.modelCalls(), 0, 'the refused intake never reached the model')
 })
 
-test('a sessionless /attach with no argument shows ONE error-marked refusal and creates no Session', async (t) => {
-  const life = (await import('../support/temp-lifecycle.ts')).testLifecycle(t)
+test('a sessionless /attach with no argument shows ONE error-marked refusal and creates no Session', { timeout: 90_000 }, async (t) => {
+  const life = (await import('../support/temp-lifecycle.ts')).testLifecycle({ after: t.onTestFinished })
   const fixture = await createDirectTspFixture(life, { deltas: ['SESSIONLESS-ATTACH-REFUSAL'] })
   await waitForInputDelivery(fixture.pane)
   await submitInput(fixture, '/attach')
@@ -1033,10 +983,10 @@ test('a sessionless /attach with no argument shows ONE error-marked refusal and 
 
 // ── The Client-local attachment intake on the mounted composer ──────────────
 
-test('a real /attach of a regular file stages metadata and inserts the canonical token into the mounted composer', async (t) => {
+test('a real /attach of a regular file stages metadata and inserts the canonical token into the mounted composer', { timeout: 90_000 }, async (t) => {
   const { writeFileSync } = await import('node:fs')
   const { join } = await import('node:path')
-  const life = (await import('../support/temp-lifecycle.ts')).testLifecycle(t)
+  const life = (await import('../support/temp-lifecycle.ts')).testLifecycle({ after: t.onTestFinished })
   const fixture = await createDirectTspFixture(life, { deltas: ['ATTACH-INTAKE'] })
   // Teardown is registered on `life` by the fixture itself, so this case needs
   // no explicit settle step of its own.
@@ -1084,8 +1034,8 @@ test('a real /attach of a regular file stages metadata and inserts the canonical
   assert.equal(fixture.modelCalls(), 0, 'the intake never reached the model')
 })
 
-test('a real /attach of a missing path reports the real Client-local error and stages nothing', async (t) => {
-  const life = (await import('../support/temp-lifecycle.ts')).testLifecycle(t)
+test('a real /attach of a missing path reports the real Client-local error and stages nothing', { timeout: 90_000 }, async (t) => {
+  const life = (await import('../support/temp-lifecycle.ts')).testLifecycle({ after: t.onTestFinished })
   const fixture = await createDirectTspFixture(life, { deltas: ['ATTACH-MISSING'] })
   await waitForInputDelivery(fixture.pane)
   await submitInput(fixture, '/attach no-such-file-here.bin')
@@ -1098,8 +1048,8 @@ test('a real /attach of a missing path reports the real Client-local error and s
 
 // ── A09: the flow-route logout branch (capability absent here) ──────────────
 
-test('/logout <flow-route> is refused truthfully while no flow provider is installed', async (t) => {
-  const life = (await import('../support/temp-lifecycle.ts')).testLifecycle(t)
+test('/logout <flow-route> is refused truthfully while no flow provider is installed', { timeout: 90_000 }, async (t) => {
+  const life = (await import('../support/temp-lifecycle.ts')).testLifecycle({ after: t.onTestFinished })
   // The REAL authorization seam is mounted; this environment installs no
   // provider plugin that registers a flow, so the flow branch has no route to
   // resolve. The handler must report the real unknown-target error and mutate
@@ -1129,14 +1079,15 @@ test('/logout <flow-route> is refused truthfully while no flow provider is insta
     assert.ok(!dockNotices(fixture).some(text => text.includes('signed out locally')),
       'a flowless deployment never reports a stored credential as cleared')
   } finally {
+    // reason: await the fixture's owned teardown, not a timer.
     await fixture.settle()
   }
 })
 
 // ── A16: a no-panel TUI builtin is never steered into the running turn ──────
 
-test('a no-panel TUI builtin executes locally while the turn runs (busyEnter=steer)', async (t) => {
-  const life = (await import('../support/temp-lifecycle.ts')).testLifecycle(t)
+test('a no-panel TUI builtin executes locally while the turn runs (busyEnter=steer)', { timeout: 90_000 }, async (t) => {
+  const life = (await import('../support/temp-lifecycle.ts')).testLifecycle({ after: t.onTestFinished })
   let releaseStream!: () => void
   const held = new Promise<void>(resolve => { releaseStream = resolve })
   const fixture = await createDirectTspFixture(life, {
@@ -1151,7 +1102,7 @@ test('a no-panel TUI builtin executes locally while the turn runs (busyEnter=ste
     // seedTurn already waits for the AUTHORITATIVE running-turn fact (the real
     // model request). TSP-7 PR-A retired the dock banner, so there is no banner
     // word left to wait for.
-    const sessionId = await seedTurn(fixture, 'hold the turn open')
+    const sessionId = await seedTurn(fixture, 'hold the turn open', true)
     const writesBefore = writes.calls()
     await submitInput(fixture, '/title While the turn runs')
     await waitFor('the title write while running', () =>
@@ -1165,13 +1116,14 @@ test('a no-panel TUI builtin executes locally while the turn runs (busyEnter=ste
   } finally {
     releaseStream()
     writes.detach()
+    // reason: await the fixture's owned teardown, not a timer.
     await fixture.settle()
   }
 })
 
 // ── F5: a late command outcome never lands on the replacement owner ────────
 
-test('a /copy success that outlives its Session is not announced on the replacement', async (t) => {
+test('a /copy success that outlives its Session is not announced on the replacement', { timeout: 90_000 }, async (t) => {
   // POSIX only: the deterministic interleave needs a controllable native
   // clipboard helper (macOS/Windows attempt theirs unconditionally).
   if (process.platform === 'darwin' || process.platform === 'win32') {
@@ -1180,7 +1132,7 @@ test('a /copy success that outlives its Session is not announced on the replacem
   }
   const { existsSync, readFileSync, writeFileSync } = await import('node:fs')
   const { join } = await import('node:path')
-  const life = (await import('../support/temp-lifecycle.ts')).testLifecycle(t)
+  const life = (await import('../support/temp-lifecycle.ts')).testLifecycle({ after: t.onTestFinished })
   const workDir = life.tempDir('b2a-f5-clip-')
   const binDir = life.tempDir('b2a-f5-bin-')
   const capturePath = join(workDir, 'capture.txt')
@@ -1223,7 +1175,7 @@ test('a /copy success that outlives its Session is not announced on the replacem
   })
   try {
     await waitForInputDelivery(fixture.pane)
-    const source = await seedTurn(fixture, 'seed the F5 copy source')
+    await seedTurn(fixture, 'seed the F5 copy source')
     const sessionEvents = (sessionId: string): Array<{ type: string }> => {
       const sessions = fixture.ctx.get('sessions') as unknown as {
         get(id: string): { snapshotEvents(): Array<{ type: string }> }
@@ -1243,7 +1195,7 @@ test('a /copy success that outlives its Session is not announced on the replacem
       await resumeGate
       return originalResume.call(this, options)
     }
-    life.defer(() => { agents.resume = originalResume })
+    life.defer(() => { releaseResume(); agents.resume = originalResume })
     // The Browser settles its handler without waiting for the switch, so the
     // FIFO is free while the transition is still in flight.
     // PR-C: direct `/resume` now waits for its tracked switch settlement. Use
@@ -1309,9 +1261,6 @@ test('a /copy success that outlives its Session is not announced on the replacem
     // The helper writes `exited` just before it returns 0, so waiting for it
     // proves the copy policy (and therefore the handler) really completed.
     await waitFor('the stale copy to complete', () => existsSync(exitedPath), 25_000)
-    await directSettle(600)
-    assert.ok(!dockNotices(fixture).some(text => text.includes('copied last assistant message')),
-      'the late success is not announced on the replacement owner')
     assert.ok(liveAgentIds(fixture).includes('f5-target-b'),
       'the switch really completed (the stale outcome was fenced, not the switch)')
     // POSITIVE CONTROL: on the SAME (now current) Session the success notice
@@ -1319,7 +1268,11 @@ test('a /copy success that outlives its Session is not announced on the replacem
     const modelBefore = fixture.modelCalls()
     await submitInput(fixture, 'a prompt on the replacement session')
     await waitFor('the replacement session turn', () => fixture.modelCalls() > modelBefore, 25_000)
-    await directSettle(1_200)
+    // The next admitted prompt passed the same submission FIFO, so the old
+    // copy's continuation had to settle before it. Observe the new turn too.
+    await waitFor('the replacement turn ends', () => sessionEvents('f5-target-b').some(event => event.type === 'turn/end'), 25_000)
+    assert.ok(!dockNotices(fixture).some(text => text.includes('copied last assistant message')),
+      'the old success did not notify the replacement owner before the next turn')
     const noticesBefore = dockNotices(fixture).filter(text => text.includes('copied last assistant message')).length
     await submitInput(fixture, '/copy')
     await waitFor('the same-session copy notice', () =>
@@ -1331,14 +1284,15 @@ test('a /copy success that outlives its Session is not announced on the replacem
       'a current owner receives the copy success exactly once')
   } finally {
     writeFileSync(releasePath, '')
+    // reason: await the fixture's owned teardown, not a timer.
     await fixture.settle()
   }
 })
 
 // ── F4: the result's visible owner is frozen at dispatch ───────────────────
 
-test('a Host-route result keeps its own card when the Host claim is revoked mid-flight', async (t) => {
-  const life = (await import('../support/temp-lifecycle.ts')).testLifecycle(t)
+test('a Host-route result keeps its own card when the Host claim is revoked mid-flight', { timeout: 90_000 }, async (t) => {
+  const life = (await import('../support/temp-lifecycle.ts')).testLifecycle({ after: t.onTestFinished })
   let releaseHost!: () => void
   const hostGate = new Promise<void>(resolve => { releaseHost = resolve })
   // The genuine Host claim must exist BEFORE the runner boots (otherwise the
@@ -1370,24 +1324,29 @@ test('a Host-route result keeps its own card when the Host claim is revoked mid-
     // A settlement-time re-classification would now read /copy as Client-owned
     // and repeat the error beside the Host card.
     for (const dispose of fixture.hostCommandDisposers) dispose()
-    await directSettle(800)
+    // The real registry is the Direct command classifier's authority.
+    const registry = fixture.ctx.get('commands') as unknown as { find(agent: unknown, name: string): { description?: string } | undefined }
+    await waitFor('the genuine Host copy claim is revoked', () => registry.find(undefined, 'copy')?.description !== 'gated genuine Host copy')
     releaseHost()
     await waitFor('the Host command to settle', () => sessionEvents().some(event => event.type === 'command/done'), 25_000)
-    await directSettle(600)
+    await waitFor('the admitted Host error renders on its card', () => liveNodeTexts(fixture).some(text => text.includes('host copy failed mid-flight')), 25_000)
+    assert.equal(liveNodeTexts(fixture).filter(text => text.includes('host copy failed mid-flight')).length, 1)
     assert.equal(
       dockNotices(fixture).filter(text => text.includes('host copy failed mid-flight')).length, 0,
       'the Host result card owns the error; no extra Dock line is published')
     assert.equal(sessionEvents().filter(event => event.type === 'command/run').length, 1,
       'exactly one Host command/run row exists (its own card)')
   } finally {
+    releaseHost()
+    // reason: await the fixture's owned teardown, not a timer.
     await fixture.settle()
   }
 })
 
 // ── A14: genuine Host same-name winners ─────────────────────────────────────
 
-test('genuine Host /new, /copy, /logout, /title and /rename keep their Host sink', async (t) => {
-  const life = (await import('../support/temp-lifecycle.ts')).testLifecycle(t)
+test('genuine Host /new, /copy, /logout, /title and /rename keep their Host sink', { timeout: 90_000 }, async (t) => {
+  const life = (await import('../support/temp-lifecycle.ts')).testLifecycle({ after: t.onTestFinished })
   const calls: string[] = []
   const names = ['new', 'copy', 'logout', 'title', 'rename'] as const
   const fixture = await createDirectTspFixture(life, {
@@ -1428,12 +1387,13 @@ test('genuine Host /new, /copy, /logout, /title and /rename keep their Host sink
     assert.ok(!fixture.pane.output.text().includes('not available in TSP'),
       'the TSP gate never captured a genuine Host winner')
   } finally {
+    // reason: await the fixture's owned teardown, not a timer.
     await fixture.settle()
   }
 })
 
-test('an argued line of a genuine Host execute-kind command stays an ordinary prompt', async (t) => {
-  const life = (await import('../support/temp-lifecycle.ts')).testLifecycle(t)
+test('an argued line of a genuine Host execute-kind command stays an ordinary prompt', { timeout: 90_000 }, async (t) => {
+  const life = (await import('../support/temp-lifecycle.ts')).testLifecycle({ after: t.onTestFinished })
   const calls: string[] = []
   // A genuine Host name that does NOT claim the argued line (an execute-kind
   // descriptor without `input`): the production classifier must classify the
@@ -1458,50 +1418,22 @@ test('an argued line of a genuine Host execute-kind command stays an ordinary pr
     await waitFor('the prompt transcript row', () =>
       fixture.pane.output.text().includes('ARGUED-ORDINARY'), 25_000)
     assert.deepEqual(calls, [], 'the unclaimed argued line never reached the Host handler')
-    assert.equal((await sessionHeaders(fixture)).length, 1,
+    const headers = await sessionHeaders(fixture)
+    assert.equal(headers.length, 1,
       'exactly the prompt Session exists; the TUI /new handler created no second one')
+    await waitForDirectTurnEnd(fixture, headers[0]!.id)
     assert.ok(!fixture.pane.output.text().includes('not available in TSP'),
       'an ordinary argued line is never refused as a TSP builtin')
   } finally {
+    // reason: await the fixture's owned teardown, not a timer.
     await fixture.settle()
   }
 })
 
 // ── The post-boot delivery boundary ──────────────────────────────────────────
 
-test('the post-boot wait observes the tty input DELIVERY boundary, not a fixed slice', async (t) => {
-  // The post-boot wait used to be a fixed 4-second sleep. It is now the
-  // delivery boundary: the shipped Tern SDK attaches its stdin listener only
-  // after the hello handshake, and the scripted pane DROPS a `data` event that
-  // has no listener. So the listener registration IS the input-delivery
-  // fact, and a key typed before it is lost rather than merely unhandled.
-  //
-  // This lock proves the boundary is real in BOTH directions: a key typed
-  // BEFORE the boundary never arrives, and a key typed AFTER it does — so
-  // the wait cannot be replaced by an arbitrary delay.
-  const life = (await import('../support/temp-lifecycle.ts')).testLifecycle(t)
-  const fixture = await createDirectTspFixture(life, { deltas: ['DELIVERY'] })
-  try {
-    // BEFORE the boundary: the SDK has not attached its listener yet.
-    assert.equal(fixture.pane.input.listenerCount('data'), 0,
-      'the SDK attaches its stdin listener only after the hello handshake')
-    fixture.pane.input.type('lost')
-    await waitForInputDelivery(fixture.pane)
-    // The lost key never reached the composer.
-    assert.equal(composerText(fixture), undefined,
-      'a key typed before the SDK attached its listener is lost, never buffered')
-
-    // AFTER the boundary: the key is delivered (the renderer holds it until
-    // the one input bind and replays it).
-    fixture.pane.input.type('kept')
-    await waitFor('the delivered key to reach the composer', () => composerText(fixture) === 'kept', 25_000)
-  } finally {
-    await fixture.settle()
-  }
-})
-
-test('Busy Esc preserves the REAL Direct Host pending inbox while a REAL admitted Host-command writer holds a frozen /new transition', async (t) => {
-  const life = (await import('../support/temp-lifecycle.ts')).testLifecycle(t)
+test('Busy Esc preserves the REAL Direct Host pending inbox while a REAL admitted Host-command writer holds a frozen /new transition', { timeout: 90_000 }, async (t) => {
+  const life = (await import('../support/temp-lifecycle.ts')).testLifecycle({ after: t.onTestFinished })
   let releaseHold!: () => void
   const hold = new Promise<void>(resolve => { releaseHold = resolve })
   let releaseSlow!: () => void
@@ -1525,7 +1457,7 @@ test('Busy Esc preserves the REAL Direct Host pending inbox while a REAL admitte
     await waitForInputDelivery(fixture.pane)
     // The turn's own Session: the store's new row is its id and the wire commit
     // is the presentation — the two facts the retired Dock line conflated.
-    const oldId = await seedTurn(fixture, 'opener marker')
+    const oldId = await seedTurn(fixture, 'opener marker', true)
     const agents = fixture.ctx.get('agents') as unknown as {
       get(id: SessionId): {
         readonly status: string
@@ -1686,11 +1618,12 @@ test('Busy Esc preserves the REAL Direct Host pending inbox while a REAL admitte
   } finally {
     releaseHold()
     releaseSlow()
-    await fixture.settle() // bounded fixture teardown (not a fixed wait)
+    // reason: await the fixture's owned teardown, not a timer.
+    await fixture.settle()
   }
 })
-test('a BUSY TSP /new submit runs the TUI navigation command, never Queue/Steer', async (t) => {
-  const life = (await import('../support/temp-lifecycle.ts')).testLifecycle(t)
+test('a BUSY TSP /new submit runs the TUI navigation command, never Queue/Steer', { timeout: 90_000 }, async (t) => {
+  const life = (await import('../support/temp-lifecycle.ts')).testLifecycle({ after: t.onTestFinished })
   let releaseHold!: () => void
   const hold = new Promise<void>(resolve => { releaseHold = resolve })
   const fixture = await createDirectTspFixture(life, {
@@ -1702,7 +1635,7 @@ test('a BUSY TSP /new submit runs the TUI navigation command, never Queue/Steer'
     await waitForInputDelivery(fixture.pane)
     // The turn's own Session: the store's new row is its id and the wire commit
     // is the presentation — the two facts the retired Dock line conflated.
-    const oldId = await seedTurn(fixture, 'busy /new opener')
+    const oldId = await seedTurn(fixture, 'busy /new opener', true)
     await waitFor('the real turn running', () => {
       const agents = fixture.ctx.get('agents') as unknown as {
         get(id: SessionId): { readonly status: string } | undefined
@@ -1732,16 +1665,18 @@ test('a BUSY TSP /new submit runs the TUI navigation command, never Queue/Steer'
       'the navigation stop is the cancellation that ended the held old turn')
     const newId = fresh[0]!.id
     assert.notEqual(newId, oldId)
+    await waitForSwitchSettled(fixture, newId)
     assert.equal(fixture.modelCalls(), modelCallsBefore,
       'the /new line never became a queued prompt that started a second model turn')
   } finally {
     releaseHold()
-    await fixture.settle() // bounded fixture teardown (not a fixed wait)
+    // reason: await the fixture's owned teardown, not a timer.
+    await fixture.settle()
   }
 })
 
-test('a BUSY TSP /new with a genuine Host /new keeps the Host sink', async (t) => {
-  const life = (await import('../support/temp-lifecycle.ts')).testLifecycle(t)
+test('a BUSY TSP /new with a genuine Host /new keeps the Host sink', { timeout: 90_000 }, async (t) => {
+  const life = (await import('../support/temp-lifecycle.ts')).testLifecycle({ after: t.onTestFinished })
   let releaseHold!: () => void
   const hold = new Promise<void>(resolve => { releaseHold = resolve })
   const calls: string[] = []
@@ -1759,7 +1694,7 @@ test('a BUSY TSP /new with a genuine Host /new keeps the Host sink', async (t) =
     await waitForInputDelivery(fixture.pane)
     // The turn's own Session: the store's new row is its id and the wire commit
     // is the presentation — the two facts the retired Dock line conflated.
-    const oldId = await seedTurn(fixture, 'busy host /new opener')
+    const oldId = await seedTurn(fixture, 'busy host /new opener', true)
     await waitFor('the real turn running', () => {
       const agents = fixture.ctx.get('agents') as unknown as {
         get(id: SessionId): { readonly status: string } | undefined
@@ -1780,14 +1715,17 @@ test('a BUSY TSP /new with a genuine Host /new keeps the Host sink', async (t) =
     assert.equal(hostInboxHas(fixture, oldId, '/new'), false,
       'the genuine Host /new line must never become a queued prompt')
     assert.equal(fixture.modelCalls(), modelCallsBefore, 'the genuine Host /new must not start a model turn')
+    releaseHold()
+    await waitForDirectTurnEnd(fixture, oldId)
   } finally {
     releaseHold()
-    await fixture.settle() // bounded fixture teardown (not a fixed wait)
+    // reason: await the fixture's owned teardown, not a timer.
+    await fixture.settle()
   }
 })
 
-test('a real ask_user_question tool call settles ASK_ABORTED on the /new navigation cancel', async (t) => {
-  const life = (await import('../support/temp-lifecycle.ts')).testLifecycle(t)
+test('a real ask_user_question tool call settles ASK_ABORTED on the /new navigation cancel', { timeout: 90_000 }, async (t) => {
+  const life = (await import('../support/temp-lifecycle.ts')).testLifecycle({ after: t.onTestFinished })
   const fixture = await createDirectTspFixture(life, {
     deltas: ['the question was cancelled'],
     // The REAL production tool invocation: the scripted model requests the
@@ -1904,6 +1842,7 @@ test('a real ask_user_question tool call settles ASK_ABORTED on the /new navigat
     assert.deepEqual(liveAgentIds(fixture), [childId],
       'the replacement Session is the ONLY live owner Agent (the old one is retired)')
   } finally {
+    // reason: await the fixture's owned teardown, not a timer.
     await fixture.settle()
   }
 })

@@ -135,7 +135,6 @@ export function parseConcurrency(args) {
 const PRODUCT_FILE_COST_SECONDS = new Map([
   ['integration/kitty-zellij-screen.test.ts', 51.3],
   ['integration/cli-session-launcher.test.ts', 50.3],
-  ['integration/tern-tsp-headless-commands.test.ts', 40.3],
   ['client/transcript-image-viewer-tui.test.ts', 35.9],
   ['client/tui-app.test.ts', 30.8],
   ['client/visual-presentation-tui.test.ts', 25.1],
