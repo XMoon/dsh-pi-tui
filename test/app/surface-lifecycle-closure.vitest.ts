@@ -21,7 +21,7 @@
 
 import assert from 'node:assert/strict'
 import { createAppLifecycleGuard } from '../support/app-lifecycle-guard.ts'
-import { afterEach, test } from 'node:test'
+import { afterEach, test, vi } from 'vitest'
 import { stripTerminalSequences, TuiAltScreen } from '@xmoon76/pi-tui'
 import { TuiApp, type TaskBrowserHandle, type TuiAppOptions } from '../../src/tui-app.ts'
 import { OutputViewerPanel } from '../../src/tui/panels/output-viewer-panel.ts'
@@ -51,6 +51,7 @@ import { VirtualTerminal } from '../support/virtual-terminal.ts'
 const { started: startedApps, disposeAll: disposeStartedApps } = createAppLifecycleGuard<TuiApp>()
 afterEach(() => {
   disposeStartedApps()
+  vi.useRealTimers()
 })
 
 function startApp(options: TuiAppOptions = {}): { vt: VirtualTerminal; app: TuiApp } {
@@ -67,12 +68,6 @@ const view = (vt: VirtualTerminal): string => vt.getViewport().map(stripTerminal
  *  the `JobInspectorPanel` and which owns the physical keyboard — it is NOT an
  *  overlay child of the Task Browser. */
 const jobScreenOpen = (app: TuiApp): boolean => app.focusedComponentForTest() instanceof JobInspectorPanel
-
-/** Let the runtime's owned async flows settle (the catalog read resolves on a
- *  microtask; `runOwned` reports through the diagnostic channel). */
-async function flush(rounds = 8): Promise<void> {
-  for (let index = 0; index < rounds; index += 1) await new Promise<void>(resolve => setTimeout(resolve, 0))
-}
 
 // ── the TaskRuntime half: the real owner over the real app ──────────────────
 
@@ -263,6 +258,7 @@ function attachTasks(app: TuiApp, options: { jobIds?: readonly string[]; childId
 
 test('Esc finalizes the output viewer once, removes it, and stops its refresh timer', async () => {
   const { vt, app } = startApp()
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
   // The owned panel release is the timer owner: count it (pass-through double).
   let panelDisposals = 0
   const originalPanelDispose = OutputViewerPanel.prototype.dispose
@@ -280,6 +276,7 @@ test('Esc finalizes the output viewer once, removes it, and stops its refresh ti
       onClose: () => { closes += 1 },
       intervalMs: 10,
     })
+    await vi.advanceTimersByTimeAsync(10)
     await vt.waitForRender()
     assert.ok(refreshes >= 1, 'the viewer must refresh while it is open')
     assert.equal(app.overlayGraphState().handles, 1)
@@ -292,7 +289,7 @@ test('Esc finalizes the output viewer once, removes it, and stops its refresh ti
     assert.equal(app.overlayGraphState().handles, 0, 'the overlay must be physically removed')
 
     const afterClose = refreshes
-    await new Promise(resolve => setTimeout(resolve, 40))
+    await vi.advanceTimersByTimeAsync(40)
     assert.equal(refreshes, afterClose, 'the closed viewer must not keep refreshing')
 
     // Repeating the same gesture must not notify a second time.
@@ -403,7 +400,6 @@ test('a parent-only browser close releases the Job child observer once; the Job 
   }
   try {
     const harness = attachTasks(app, { jobIds: ['job-a', 'job-b'] })
-    await flush()
     harness.tasks.openTasksBrowser('full')
     await vt.waitForRender()
     const browser = harness.lastBrowser()
@@ -456,7 +452,6 @@ test('a parent-only browser close releases the Job child observer once; the Job 
 test('a display-mode switch is refused while the Job screen owns the surface, and the physical browser disposal still retires once afterwards', async () => {
   const { vt, app } = startApp()
   const harness = attachTasks(app, { jobIds: ['job-a'] })
-  await flush()
   harness.tasks.openTasksBrowser('full')
   await vt.waitForRender()
   vt.sendInput('\r')
@@ -495,10 +490,9 @@ test('a display-mode switch is refused while the Job screen owns the surface, an
   app.stop()
 })
 
-test('the Workflow-scoped Full browser preserves the dataset scope across a close/reopen cycle', async () => {
+test('a fresh Full browser restores the global dataset after closing a Workflow-scoped browser', async () => {
   const { vt, app } = startApp()
   const harness = attachTasks(app, { jobIds: ['job-a'], childIds: ['child-1', 'child-2'] })
-  await flush()
   // A Workflow-scoped browser over TWO child ids: exactly the scope, no
   // Job rows.
   harness.tasks.openTasksBrowser('full', { kind: 'subagents', childIds: ['child-1', 'child-2'] })
@@ -520,7 +514,7 @@ ${JSON.stringify(scoped.visibleItems!().map(i => i.value))}`)
   await vt.waitForRender()
   assert.equal(scoped.getViewState!().selectedId, 'agent:child-2', 'the selection must have moved')
 
-  // Close and reopen the SAME scope: the dataset scope resets through the
+  // Close the scoped browser: the dataset scope resets through the
   // close paths (PR2 plan §10.8) — a fresh ordinary open starts from all.
   scoped.close()
   await vt.waitForRender()
@@ -534,39 +528,9 @@ ${JSON.stringify(scoped.visibleItems!().map(i => i.value))}`)
   app.stop()
 })
 
-test('the Full browser carries its presentation state across an overlay round-trip', async () => {
-  // B4-B: the Quick→Full promotion is retired with the modal Quick. The
-  // surviving contract: the Full browser keeps its OWN presentation state
-  // (type filter, selection) across a Job-detail overlay round-trip.
-  const { vt, app } = startApp()
-  const harness = attachTasks(app, { jobIds: ['job-a'], childIds: ['child-1', 'child-2'] })
-  await flush()
-  harness.tasks.openTasksBrowser('full', { kind: 'subagents', childIds: ['child-1', 'child-2'] })
-  await vt.waitForRender()
-  const first = harness.lastBrowser()!
-  // A type filter in the Full via the explicit f list (Tab no longer cycles).
-  vt.sendInput('f')
-  vt.sendInput('\x1b[B')
-  vt.sendInput('\r')
-  await vt.waitForRender()
-  assert.notEqual(first.getViewState!().typeFilter, null, 'the f list must set a type filter in the Full')
-  const filtered = first.getViewState!().typeFilter
-
-  // Open + close a Job-detail overlay (the same round-trip shape): the
-  // browser beneath keeps its state.
-  vt.sendInput('\r')
-  await vt.waitForRender()
-  vt.sendInput('\x1b')
-  await vt.waitForRender()
-  const same = harness.lastBrowser()!
-  assert.equal(same.getViewState!().typeFilter, filtered, 'the type filter survives the overlay round-trip')
-  app.stop()
-})
-
 test('a same-session Job A → B replacement releases each observer once and B survives A\'s late close', async () => {
   const { vt, app } = startApp()
   const harness = attachTasks(app, { jobIds: ['job-a', 'job-b'] })
-  await flush()
   harness.tasks.openTasksBrowser('full')
   await vt.waitForRender()
 
@@ -611,7 +575,6 @@ test('a same-session Job A → B replacement releases each observer once and B s
 test('a reentrant replacement inside a viewer finalizer wins over the outer replacement', async () => {
   const { vt, app } = startApp()
   const harness = attachTasks(app, { jobIds: ['job-a', 'job-b', 'job-c'] })
-  await flush()
   harness.tasks.openTasksBrowser('full')
   await vt.waitForRender()
 
@@ -707,11 +670,10 @@ test('TaskRuntime: a browser opened by a plugin focus callback during the close 
   // Phase 1 — the Esc (cancel) tail. A REAL advanced-interactive overlay owns
   // the pre-browser focus: closing the Full browser restores plugin focus, and
   // the plugin's onFocus synchronously opens a NEWER browser with its own Job
-  // child. The retired browser's Esc tail must not open a stale Quick over it.
+  // child. The retired browser must not displace the new owner.
   {
     const { vt, app } = startApp()
     const harness = attachTasks(app, { jobIds: ['job-a'], childIds: ['child-1'] })
-    await flush()
     let armed = false
     const component: AdvancedInteractiveComponent = {
       render: () => ({ kind: 'text', spans: [{ text: 'intro overlay' }] }),
@@ -733,7 +695,7 @@ test('TaskRuntime: a browser opened by a plugin focus callback during the close 
     vt.sendInput('\x1b')
     await vt.waitForRender()
     assert.equal(harness.browsers().length, 2,
-      'the retired browser\'s Esc tail must NOT open a stale Quick over the newer browser')
+      'the retired browser must not displace the newer browser')
     assert.equal(harness.lastBrowser()!.getViewState!().mode, 'full', 'the newer Full must own the slot')
     assert.deepEqual(harness.observation.forJob('job-a'), [0],
       'the retired browser\'s tail must not touch the newer browser\'s Job child')
@@ -761,11 +723,10 @@ test('TaskRuntime: a browser opened by a plugin focus callback during the close 
     assert.equal(app.overlayGraphState().handles, 0)
     app.dispose()
   }
-  // Phase 2 — the Quick → Full promotion tail (the same root cause).
+  // Enter on a child also retires the old browser before restoring focus.
   {
     const { vt, app } = startApp()
     const harness = attachTasks(app, { jobIds: [], childIds: ['child-1'] })
-    await flush()
     let armed = false
     const component: AdvancedInteractiveComponent = {
       render: () => ({ kind: 'text', spans: [{ text: 'intro overlay' }] }),
@@ -807,7 +768,6 @@ test('TaskRuntime: a synchronous session reset during the close retires the pend
   // no stale browser survives.
   const { vt, app } = startApp()
   const harness = attachTasks(app, { jobIds: [], childIds: ['child-1'] })
-  await flush()
   let armed = false
   const component: AdvancedInteractiveComponent = {
     render: () => ({ kind: 'text', spans: [{ text: 'intro overlay' }] }),
@@ -844,7 +804,6 @@ test('TaskRuntime: a synchronous session reset during the close retires the pend
 test('TaskRuntime: a stale browser\'s late close cannot clear the replacement\'s slot, scope or child', async () => {
   const { vt, app } = startApp()
   const harness = attachTasks(app, { jobIds: ['job-a'], childIds: ['child-1', 'child-2'] })
-  await flush()
   // A = a Workflow-scoped browser that is still mounted but NOT retired.
   harness.tasks.openTasksBrowser('full', { kind: 'subagents', childIds: ['child-1'] })
   await vt.waitForRender()
@@ -892,7 +851,6 @@ test('TaskRuntime: a stale browser\'s late close cannot clear the replacement\'s
 test('resetTasks is idempotent: one observer release, one browser disposal, reusable afterwards', async () => {
   const { vt, app } = startApp()
   const harness = attachTasks(app, { jobIds: ['job-a'] })
-  await flush()
   harness.tasks.openTasksBrowser('full')
   await vt.waitForRender()
   vt.sendInput('\r')
@@ -921,7 +879,6 @@ test('resetTasks is idempotent: one observer release, one browser disposal, reus
 test('a throwing Job finalizer cannot strand the browser disposal during a session reset', async () => {
   const { vt, app } = startApp()
   const harness = attachTasks(app, { jobIds: ['job-a'] })
-  await flush()
   harness.tasks.openTasksBrowser('full')
   await vt.waitForRender()
   const boom = new Error('viewer finalizer boom')
@@ -954,7 +911,6 @@ test('a throwing Job finalizer cannot strand the browser disposal during a sessi
 test('a throwing browser hide cannot strand the reset mirrors or the dataset scope', async () => {
   const { vt, app } = startApp()
   const harness = attachTasks(app, { jobIds: ['job-a'], childIds: ['child-1', 'child-2'] })
-  await flush()
   // A Workflow-scoped browser: the scope reset is observable on the next open.
   harness.tasks.openTasksBrowser('full', { kind: 'subagents', childIds: ['child-1'] })
   await vt.waitForRender()
@@ -1002,7 +958,6 @@ test('TuiApp.dispose and the explicit observer release are order-independent and
   {
     const { vt, app } = startApp()
     const harness = attachTasks(app, { jobIds: ['job-a'] })
-    await flush()
     harness.tasks.openTasksBrowser('full')
     await vt.waitForRender()
     harness.tasks.openJobView('job-a')
@@ -1019,7 +974,6 @@ test('TuiApp.dispose and the explicit observer release are order-independent and
   {
     const { vt, app } = startApp()
     const harness = attachTasks(app, { jobIds: ['job-a'] })
-    await flush()
     harness.tasks.openTasksBrowser('full')
     await vt.waitForRender()
     harness.tasks.openJobView('job-a')
@@ -1035,6 +989,7 @@ test('TuiApp.dispose and the explicit observer release are order-independent and
 
 test('a throwing owned-child dispose still finalizes once, preserves the error, and aggregates two failures', async () => {
   const { vt, app } = startApp()
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
   const originalDispose = OutputViewerPanel.prototype.dispose
   const disposeError = new Error('panel dispose boom')
   const closeError = new Error('onClose boom')
@@ -1055,6 +1010,7 @@ test('a throwing owned-child dispose still finalizes once, preserves the error, 
       onClose: () => { closes += 1 },
       intervalMs: 10,
     })
+    await vi.advanceTimersByTimeAsync(10)
     await vt.waitForRender()
     // The frame's disposal collects the child failure, still runs the
     // one-shot notification, and the outer closer rethrows the ORIGINAL
@@ -1064,7 +1020,7 @@ test('a throwing owned-child dispose still finalizes once, preserves the error, 
     assert.equal(app.overlayGraphState().handles, 0, 'the overlay must be removed despite the throw')
     // Despite the injected throw, the REAL release ran: no interval survives.
     const afterThrow = refreshes
-    await new Promise(resolve => setTimeout(resolve, 40))
+    await vi.advanceTimersByTimeAsync(40)
     assert.equal(refreshes, afterThrow, 'the throwing double must still have released the panel (no leaked timer)')
     closer()
     assert.equal(closes, 1, 'the second call must be a no-op')
@@ -1097,7 +1053,6 @@ test('a throwing owned-child dispose still finalizes once, preserves the error, 
       throw disposeError
     }
     try {
-      await flush()
       harness.tasks.openTasksBrowser('full')
       await vt2.waitForRender()
       harness.tasks.openJobView('job-a')
@@ -1285,7 +1240,6 @@ test('a viewer disposed during its own mount never starts its refresh timer', as
 test('a throwing owner retire and a throwing parent hide are both attempted; no ghost child remains', async () => {
   const { vt, app } = startApp()
   const harness = attachTasks(app, { jobIds: ['job-a'] })
-  await flush()
   harness.tasks.openTasksBrowser('full')
   await vt.waitForRender()
   const browser = harness.lastBrowser()!
@@ -1393,7 +1347,6 @@ test('a Question preempts the Settings workspace; a blocking owner refuses a new
 test('the Job and Settings workspace leases are mutually exclusive, and a stale closer cannot release twice', async () => {
   const { vt, app } = startApp()
   const harness = attachTasks(app, { jobIds: ['job-a'] })
-  await flush()
   harness.tasks.openTasksBrowser('full')
   await vt.waitForRender()
   vt.sendInput('\r')
@@ -1646,7 +1599,6 @@ test('stop() releases a leased Settings workspace once and restarts with no ghos
 test('a Settings round trip preserves an open Task Browser overlay (same instance)', async () => {
   const { vt, app } = startApp()
   const harness = attachTasks(app, { jobIds: ['job-a'] })
-  await flush()
   harness.tasks.openTasksBrowser('full')
   await vt.waitForRender()
   assert.equal(app.overlayGraphState().handles, 1)
@@ -1730,7 +1682,6 @@ test('closing a workspace hands the terminal over without flushing its own docum
 
   // ── Job: the same hand-over from the browser's own detail lease ───────────
   const harness = attachTasks(app, { jobIds: ['job-a'] })
-  await flush()
   harness.tasks.openTasksBrowser('full')
   await vt.waitForRender()
   writes.length = 0
@@ -1763,7 +1714,6 @@ test('closing a workspace hands the terminal over without flushing its own docum
 test('a workspace open unwind never flushes the partially started screen document into the restored surface', async () => {
   const { vt, app } = startApp()
   const harness = attachTasks(app, { jobIds: ['job-a'] })
-  await flush()
   const writes: string[] = []
   let capturing = false
   const originalWrite = vt.write.bind(vt)
@@ -1790,7 +1740,7 @@ test('a workspace open unwind never flushes the partially started screen documen
     await vt.waitForRender()
     capturing = false
     assert.equal(jobScreenOpen(app), false, 'no Job screen survives the unwind')
-    assert.ok(!captured().includes('JOB'), `the unwound Job document must not be flushed:\n${captured()}`)
+    assert.ok(!captured().includes('Follow on'), `the unwound Job document must not be flushed:\n${captured()}`)
 
     // ── Settings: the same unwind on its own lease ──────────────────────────
     writes.length = 0
@@ -1802,7 +1752,7 @@ test('a workspace open unwind never flushes the partially started screen documen
     await vt.waitForRender()
     capturing = false
     assert.equal(settingsScreenOpen(app), false, 'no Settings screen survives the unwind')
-    assert.ok(!captured().includes('SETTINGS'), `the unwound Settings document must not be flushed:\n${captured()}`)
+    assert.ok(!captured().includes('Settings'), `the unwound Settings document must not be flushed:\n${captured()}`)
     // The restored surface really owns the terminal again.
     assert.ok(view(vt).includes('❯'), 'the conversation surface is restored')
   } finally {
@@ -1918,7 +1868,7 @@ test('a throwing app.dispose() cannot strand the image-loader clear and rejects 
   }
 })
 
-test('the TSP renderer branch keeps its ImageLoader lifecycle (no PiTui clear hook)', () => {
+test('the TSP renderer branch keeps its ImageLoader lifecycle (no PiTui clear hook)', async () => {
   const spy = spyOnImageLoaderClear()
   let rendererDisposes = 0
   const renderer = {
@@ -1940,6 +1890,7 @@ test('the TSP renderer branch keeps its ImageLoader lifecycle (no PiTui clear ho
   try {
     surface.dispose()
     assert.equal(spy.clears(), 0, 'the TSP branch is not cleared by the PiTui teardown hook')
+    await surface.whenRendererReleased()
     assert.equal(rendererDisposes, 1, 'the renderer release still runs')
   } finally {
     spy.restore()

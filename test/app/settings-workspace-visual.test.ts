@@ -6106,7 +6106,7 @@ test('/ UX-10 pre-paint keys resolve the level, never the projection: the same w
 // The cases below are the plan's Step-D matrix (UX-01…UX-11) in one place; the
 // A-*/F* cases above carry the older evidence levels for the same component.
 // UX-12 (Job lease / Question / Approval / Save / session switch / legacy
-// handoff lifecycle) stays in `test/app/surface-lifecycle-closure.test.ts`.
+// handoff lifecycle) stays in `test/app/surface-lifecycle-closure.vitest.ts`.
 
 test('every width opens at L0, ↑↓ changes the category and Enter enters the rows level', async () => {
   for (const [columns, rows] of [[200, 40], [100, 40], [72, 24], [44, 8]] as const) {

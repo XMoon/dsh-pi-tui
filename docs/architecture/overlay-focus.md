@@ -789,7 +789,7 @@ has exactly ONE per-open finalizer, and every close route funnels through it:
   destructive-intent fence. `jobs.read()` — the consuming cursor — is never part
   of closing.
 
-Evidence: `test/app/surface-lifecycle-closure.test.ts` (Esc, returned closer, screen
+Evidence: `test/app/surface-lifecycle-closure.vitest.ts` (Esc, returned closer, screen
 swap, parent-only close, Quick/Full restore, Job A → B, session reset, final
 dispose, throwing child dispose, Sign-in notice identity) and
 `test/app/job-inspector-workspace.vitest.ts` (the workspace screen lease itself).
@@ -1645,4 +1645,4 @@ this section records only the seat/geometry mechanics:
 
 Evidence: `test/app/task-quick-interaction.vitest.ts`,
 `test/app/task-quick-accessory.vitest.ts`, `test/app/fullscreen-widget-parity.test.ts`,
-`test/app/surface-lifecycle-closure.test.ts`.
+`test/app/surface-lifecycle-closure.vitest.ts`.
