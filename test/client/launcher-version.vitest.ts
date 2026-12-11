@@ -3,11 +3,11 @@
  * the Direct CLI manifest (argv walk) or, for a real Split surface Client, the
  * official Profile launcher's install anchor — never the local-client argv or
  * this bundle's own manifest. `bundleVersion` stays the TUI's own patch level.
- * @module @xmoon76/dsh-pi-tui/launcher-version.test
+ * @module @xmoon76/dsh-pi-tui/launcher-version.vitest
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { bundleVersion, dshVersion } from '../../src/client/launcher/version.ts'
@@ -67,45 +67,30 @@ function setInvokedEntry(life: TestLifecycle, entry: string): void {
   life.defer(() => { process.argv[1] = previousArgv })
 }
 
-test('bundleVersion reads the repository manifest from the SOURCE layout', () => {
-  assert.equal(bundleVersion(), repositoryVersion(),
-    'a source-run bundle must report the repository version, never the 0.0.0 fallback')
+test('Direct version follows the invoked DSH manifest, independently of a residual Split anchor and bundle version', (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
+  const root = life.tempDir('dsh-pi-tui-launcher-version-direct-')
+  setInvokedEntry(life, writeDshBin(root))
+  const anchor = writeDshManifest(root, join('competing', 'package.json'), '9.9.9-residual')
+  setSplitEnvironment(life, undefined, anchor)
+
+  assert.equal(dshVersion(), '0.4.7-direct-a', 'the Direct launcher owns the runtime version')
+  assert.equal(bundleVersion(), repositoryVersion(), 'the bundle has its own independent source identity')
+  process.env.SPLIT_PROCESS_CLIENT_MODE = 'qualification'
+  assert.equal(dshVersion(), '0.4.7-direct-a', 'only exact surface mode selects the anchor')
 })
 
-test('Direct: dshVersion reads the CLI manifest through argv, not a residual anchor', (t) => {
-  const life = testLifecycle(t)
-  const directRoot = life.tempDir('dsh-pi-tui-launcher-version-direct-')
-  const bin = writeDshBin(directRoot)
-  setInvokedEntry(life, bin)
-  setSplitEnvironment(life, undefined, '/residual/anchor/package.json')
-
-  assert.equal(dshVersion(), '0.4.7-direct-a', 'the launcher realpath walk finds the Direct DSH manifest')
-  assert.equal(bundleVersion(), repositoryVersion(), 'the TUI version never reports the harness version')
-})
-
-test('Split surface: dshVersion reads ONLY the injected install anchor, never argv or the bundle', (t) => {
-  const life = testLifecycle(t)
-  const anchorRoot = life.tempDir('dsh-pi-tui-launcher-version-anchor-')
-  const anchor = writeDshManifest(anchorRoot, join('node_modules', '@deepseek-ai', 'dsh', 'package.json'), '0.2.2-anchor-b')
-  // argv points at a REAL bundle-shaped tree (name @xmoon76/dsh-pi-tui) so a
-  // wrong implementation that walks argv would report its version instead.
-  const bundleRoot = life.tempDir('dsh-pi-tui-launcher-version-client-entry-')
-  mkdirSync(join(bundleRoot, 'dist'), { recursive: true })
-  writeFileSync(join(bundleRoot, 'package.json'), JSON.stringify({ name: '@xmoon76/dsh-pi-tui', version: '9.9.9' }))
-  const clientEntry = join(bundleRoot, 'dist', 'local-client.mjs')
-  writeFileSync(clientEntry, '')
-  setInvokedEntry(life, clientEntry)
-  setSplitEnvironment(life, 'surface', anchor)
-
-  assert.equal(dshVersion(), '0.2.2-anchor-b',
-    'the surface Client reports the official install anchor version, not the argv package or bundle version')
-  assert.equal(bundleVersion(), repositoryVersion(), 'bundleVersion stays the true TUI package version')
-})
-
-test('Split surface: a missing or invalid install anchor is unavailable, with no fallback', (t) => {
-  const life = testLifecycle(t)
-  const root = life.tempDir('dsh-pi-tui-launcher-version-invalid-')
+test('Split surface uses only a valid install anchor, refuses unavailable or invalid manifests, and recovers on a valid read', (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
+  const root = life.tempDir('dsh-pi-tui-launcher-version-anchor-')
   const valid = writeDshManifest(root, join('valid', 'package.json'), '0.2.2-anchor-b')
+  // A readable competing Direct installation proves that falling back to argv
+  // would invent a value, not merely encounter another missing manifest.
+  setInvokedEntry(life, writeDshBin(root))
+  setSplitEnvironment(life, 'surface', valid)
+  assert.equal(dshVersion(), '0.2.2-anchor-b')
+  assert.equal(bundleVersion(), repositoryVersion())
+
   const cases: readonly { readonly name: string; readonly anchor: string | undefined }[] = [
     { name: 'missing anchor', anchor: undefined },
     { name: 'empty anchor', anchor: '' },
@@ -121,37 +106,11 @@ test('Split surface: a missing or invalid install anchor is unavailable, with no
   writeFileSync(join(root, 'wrong-name.json'), JSON.stringify({ name: '@xmoon76/dsh-pi-tui', version: '0.2.2-anchor-b' }))
   writeFileSync(join(root, 'empty-version.json'), JSON.stringify({ name: '@deepseek-ai/dsh', version: '' }))
   writeFileSync(join(root, 'number-version.json'), JSON.stringify({ name: '@deepseek-ai/dsh', version: 42 }))
-
-  const fakeBin = writeDshBin(root)
-  setInvokedEntry(life, fakeBin)
-  const previousMode = process.env.SPLIT_PROCESS_CLIENT_MODE
-  const previousAnchor = process.env.SPLIT_PROCESS_DSH_ANCHOR
-  life.defer(() => {
-    if (previousMode === undefined) delete process.env.SPLIT_PROCESS_CLIENT_MODE
-    else process.env.SPLIT_PROCESS_CLIENT_MODE = previousMode
-    if (previousAnchor === undefined) delete process.env.SPLIT_PROCESS_DSH_ANCHOR
-    else process.env.SPLIT_PROCESS_DSH_ANCHOR = previousAnchor
-  })
-  process.env.SPLIT_PROCESS_CLIENT_MODE = 'surface'
-  for (const testCase of cases) {
-    if (testCase.anchor === undefined) delete process.env.SPLIT_PROCESS_DSH_ANCHOR
-    else process.env.SPLIT_PROCESS_DSH_ANCHOR = testCase.anchor
-    assert.equal(dshVersion(), undefined,
-      `${testCase.name}: a surface Client must not fall back to argv/bundle (anchor=${String(testCase.anchor)})`)
+  for (const { name, anchor } of cases) {
+    if (anchor === undefined) delete process.env.SPLIT_PROCESS_DSH_ANCHOR
+    else process.env.SPLIT_PROCESS_DSH_ANCHOR = anchor
+    assert.equal(dshVersion(), undefined, `${name}: no fallback to the readable competing argv installation`)
   }
-  // A valid anchor still resolves in the same process: the failures above are
-  // not a sticky module state.
   process.env.SPLIT_PROCESS_DSH_ANCHOR = valid
-  assert.equal(dshVersion(), '0.2.2-anchor-b')
-})
-
-test('a non-surface residual anchor does not change the Direct argv read', (t) => {
-  const life = testLifecycle(t)
-  const directRoot = life.tempDir('dsh-pi-tui-launcher-version-direct-residual-')
-  const bin = writeDshBin(directRoot)
-  const anchorRoot = life.tempDir('dsh-pi-tui-launcher-version-residual-')
-  const anchor = writeDshManifest(anchorRoot, join('dsh', 'package.json'), '9.9.9-residual')
-  setInvokedEntry(life, bin)
-  setSplitEnvironment(life, 'qualification', anchor)
-  assert.equal(dshVersion(), '0.4.7-direct-a', 'only the exact surface mode selects the anchor branch')
+  assert.equal(dshVersion(), '0.2.2-anchor-b', 'a subsequent valid observation recovers')
 })

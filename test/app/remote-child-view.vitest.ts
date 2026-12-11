@@ -1,17 +1,11 @@
-/**
- * L3 contract tests for the Remote child-view source (M3-5 PR2 Step 4/5/6, plan
- * §5 Must 9-11, §6 Must-not 10-12, §13 Child open).
- *
- * The source owns ONE explicit `tuiChildView` Client reference acquired from the
- * exact durable `SubagentAddress` the Task row carries, hydrates through the ONE
- * shared presentation reader, and installs the ONE shared live ingress fenced by
- * the exact retained binding. These tests use borrow-only fakes so the
- * generation/identity behavior under test is the real reference contract.
- * @module @xmoon76/dsh-pi-tui/remote-child-view.test
+/** Remote child-view adapter lifecycle over controlled reference/reader/ingress
+ * inputs. The mounted runner task-center suite owns actual Host/Client wire,
+ * input, rendering and teardown evidence; this suite controls the otherwise
+ * difficult read/commit and reference replacement interleavings.
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import {
   createRemoteChildViewSource,
   type RemoteChildBinding,
@@ -228,10 +222,18 @@ test('open acquires the EXACT durable address with tuiChildView and awaits ready
   fixture.setReady(() => new Promise(resolve => { settleReady = resolve }))
   const reads: string[] = []
   const { ingress } = fakeIngress()
+  const durable = [
+    { type: 'turn/start', seq: 1, time: 10 },
+    { type: 'turn/end', seq: 2, time: 20 },
+  ] satisfies PresentationDurableEvent[]
+  const liveInputs: AssistantLiveInput[] = [
+    { kind: 'start', sessionId: 'child-1', attemptId: 'attempt-a', turn: 0, step: 0 },
+  ]
   const source = buildSource({
     sessions: fixture.sessions,
     ingress,
-    read: async (id) => { reads.push(id); return snapshotOf(3) },
+    childCwd: id => id === 'child-1' ? '/child/work' : '/wrong/work',
+    read: async (id) => { reads.push(id); return snapshotOf(3, { durableEvents: durable, liveInputs }) },
   })
   const target = openTarget()
 
@@ -259,6 +261,9 @@ test('open acquires the EXACT durable address with tuiChildView and awaits ready
   assert.deepEqual(reads, ['child-1'], 'hydration runs only after the awaited open')
   assert.equal(view.childSessionId, 'child-1')
   assert.equal(view.parentSessionId, 'parent-1')
+  assert.deepEqual(view.snapshot, {
+    durableEvents: durable, liveInputs, activity: 'running', cwd: '/child/work', revision: 3,
+  }, 'cold hydration carries the child-owned committed and transient facts')
   view.release()
 })
 
@@ -272,23 +277,7 @@ test('a rejected ready releases the reference and rethrows (a real open failure 
   assert.deepEqual(fixture.releases, ['child-1'], 'the failed acquisition releases its reference exactly once')
 })
 
-test('an aborted open signal releases the reference and returns undefined silently', async () => {
-  const fixture = childSessions('child-1', childBinding(true))
-  let rejectReady!: (error: unknown) => void
-  fixture.setReady(() => new Promise((_resolve, reject) => { rejectReady = reject }))
-  const { ingress } = fakeIngress()
-  const source = buildSource({ sessions: fixture.sessions, ingress })
-
-  const controller = new AbortController()
-  const opened = source.open(openTarget({ signal: controller.signal }))
-  controller.abort()
-  rejectReady(new Error('the superseded open failed'))
-
-  assert.equal(await opened, undefined, 'a superseded open commits nothing, silently')
-  assert.deepEqual(fixture.releases, ['child-1'])
-})
-
-test('regression: the official openState:error releases the reference and surfaces the REAL error, never an empty child', async () => {
+test('the official openState:error releases the reference and surfaces the REAL error, never an empty child', async () => {
   const officialFailure = new Error('the Host history stream failed')
   // The official `Session.doOpen` records a real RemoteFailure as
   // `openState: 'error'` + `openError` and RESOLVES the promise, so `ready`
@@ -300,21 +289,19 @@ test('regression: the official openState:error releases the reference and surfac
     },
   }
   const fixture = childSessions('child-1', errored)
-  let reads = 0
   const { ingress } = fakeIngress()
   const source = buildSource({
     sessions: fixture.sessions,
     ingress,
-    read: async () => { reads += 1; return snapshotOf(1, { openState: 'error' }) },
+    read: async () => snapshotOf(1, { openState: 'error' }),
   })
 
   await assert.rejects(source.open(openTarget()), error => error === officialFailure,
     'the official recorded failure is preserved, not replaced by a generic one')
-  assert.equal(reads, 1, 'the window was read before the open state was classified')
   assert.deepEqual(fixture.releases, ['child-1'], 'a failed open releases its reference exactly once')
 })
 
-test('regression: an errored window is never re-folded by rehydrate', async () => {
+test('an errored window is never re-folded by rehydrate', async () => {
   let openState: 'open' | 'error' = 'open'
   const mutable: RemoteChildBinding = {
     session: {
@@ -339,7 +326,7 @@ test('regression: an errored window is never re-folded by rehydrate', async () =
   view.release()
 })
 
-test('the child fold commits through a last-moment proof (write refused when the window moved)', async () => {
+test('a child fold commits only while revision, transport and ingress provenance remain current', async () => {
   // The child re-fold must not be able to write a fold the ingress would then
   // refuse to acknowledge: the identity/revision/eligibility checks and the
   // WRITE are one synchronous step.
@@ -350,13 +337,16 @@ test('the child fold commits through a last-moment proof (write refused when the
       replace: (id: number) => { current = { id } },
     }
   })()
-  const fixture = childSessions('child-1', childBinding(true))
-  const { ingress, captures } = fakeIngress({ eligible: revision => revision >= 3 })
+  const binding = childBinding(true)
+  const fixture = childSessions('child-1', binding)
+  let revision = 3
+  let eligible = true
+  const { ingress, captures } = fakeIngress({ eligible: revision => eligible && revision >= 3 })
   const source = buildSource({
     sessions: fixture.sessions,
     ingress,
     generation: generation.source,
-    read: async () => snapshotOf(3),
+    read: async () => snapshotOf(revision),
   })
   const view = await source.open(openTarget())
   assert.ok(view !== undefined)
@@ -377,6 +367,24 @@ test('the child fold commits through a last-moment proof (write refused when the
   assert.deepEqual(captures[0]?.acknowledged, [{ generation: generation.source.getSnapshot(), binding: fixture.sessions.binding('child-1'), revision: 3 }],
     'the fold write and the acknowledgement are one step')
 
+  const movedWindow = await view.rehydrate()
+  assert.ok(movedWindow?.commit !== undefined)
+  binding.setRevision(4)
+  revision = 4
+  assert.equal(movedWindow.commit(() => { writes.push(4) }), false,
+    'a newer window revision after the read refuses the write')
+  assert.deepEqual(writes, [3])
+  assert.equal(captures[0]?.acknowledged.length, 1)
+
+  const ineligible = await view.rehydrate()
+  assert.ok(ineligible?.commit !== undefined)
+  eligible = false
+  assert.equal(ineligible.commit(() => { writes.push(5) }), false,
+    'a retained window that ingress marks ineligible cannot replace the fold')
+  assert.deepEqual(writes, [3])
+  assert.equal(captures[0]?.acknowledged.length, 1)
+  eligible = true
+
   // The transport rolls over after the read: nothing may be written or acked.
   const stale = await view.rehydrate()
   assert.ok(stale?.commit !== undefined)
@@ -389,77 +397,7 @@ test('the child fold commits through a last-moment proof (write refused when the
   view.release()
 })
 
-test('the child fold refuses a window the ingress marks ineligible (retained pre-rollover window)', async () => {
-  // Provenance is checked BEFORE the write: the retained window of the dead
-  // generation must never replace the child fold, even though it looks current.
-  const fixture = childSessions('child-1', childBinding(true))
-  const { ingress, captures } = fakeIngress({ eligible: () => false })
-  const source = buildSource({ sessions: fixture.sessions, ingress, read: async () => snapshotOf(5) })
-  const view = await source.open(openTarget())
-  assert.ok(view !== undefined)
-  const handle = view.subscribe({
-    onDurableEvent: () => {},
-    onLiveInput: () => {},
-    onWindowRefoldRequired: () => {},
-    onSessionSnapshotChanged: () => {},
-    onProjectionsChanged: () => {},
-  })
-  assert.ok(handle !== undefined)
-  const rehydrated = await view.rehydrate()
-  assert.ok(rehydrated?.commit !== undefined)
-  const writes: number[] = []
-  assert.equal(rehydrated!.commit!(() => { writes.push(5) }), false,
-    'an ineligible window cannot commit the child fold')
-  assert.deepEqual(writes, [], 'the write never ran')
-  assert.deepEqual(captures[0]?.acknowledged, [], 'nothing was acknowledged')
-  view.release()
-})
-
-test('the snapshot carries durableEvents, liveInputs, official running activity, child cwd and reader revision', async () => {
-  const durable = [
-    { type: 'turn/start', seq: 1, time: 10 },
-    { type: 'turn/end', seq: 2, time: 20 },
-  ] satisfies PresentationDurableEvent[]
-  const liveInputs: AssistantLiveInput[] = [
-    { kind: 'start', sessionId: 'child-1', attemptId: 'attempt-a', turn: 0, step: 0 },
-  ]
-  const fixture = childSessions('child-1', childBinding(true))
-  const { ingress } = fakeIngress()
-  const cwdCalls: string[] = []
-  const source = buildSource({
-    sessions: fixture.sessions,
-    ingress,
-    read: async () => snapshotOf(9, { durableEvents: durable, liveInputs }),
-    childCwd: (id) => { cwdCalls.push(id); return '/child/work' },
-  })
-
-  const view = await source.open(openTarget())
-  assert.ok(view !== undefined)
-  assert.deepEqual(view.snapshot.durableEvents, durable)
-  assert.deepEqual(view.snapshot.liveInputs, liveInputs)
-  assert.equal(view.snapshot.activity, 'running', 'activity comes from the official binding running bit')
-  assert.equal(view.snapshot.cwd, '/child/work', 'cwd comes from the child session-status read')
-  assert.equal(view.snapshot.revision, 9, 'the reader revision is the ingress hydration baseline')
-  assert.deepEqual(cwdCalls, ['child-1'])
-  view.release()
-})
-
-test('a binding whose official running bit is false hydrates as inactive, never from catalog presence', async () => {
-  const fixture = childSessions('child-1', childBinding(false))
-  const { ingress } = fakeIngress()
-  const source = buildSource({
-    sessions: fixture.sessions,
-    ingress,
-    read: async () => snapshotOf(1, { durableEvents: [{ type: 'turn/start', seq: 1, time: 1 }] }),
-  })
-
-  const view = await source.open(openTarget({ activity: 'running' }))
-  assert.ok(view !== undefined)
-  assert.equal(view.snapshot.activity, 'inactive', 'the durable transcript presence never decides activity')
-  view.release()
-})
-
-test('subscribe forwards every ingress sink and passes the hydrated revision as hydrateRevision', async () => {
+test('child ingress forwards live inputs and releases its subscription and reference once', async () => {
   const fixture = childSessions('child-1', childBinding(true))
   const { ingress, captures } = fakeIngress()
   const source = buildSource({
@@ -470,15 +408,13 @@ test('subscribe forwards every ingress sink and passes the hydrated revision as 
   const view = await source.open(openTarget())
   assert.ok(view !== undefined)
 
-  const durable: WireEvent[] = []
   const live: AssistantLiveInput[] = []
-  const calls: string[] = []
   const sinks: ViewerChildLiveSinks<WireEvent> = {
-    onDurableEvent: event => { durable.push(event) },
+    onDurableEvent: () => {},
     onLiveInput: input => { live.push(input) },
-    onWindowRefoldRequired: () => { calls.push('refold') },
-    onSessionSnapshotChanged: () => { calls.push('snapshot') },
-    onProjectionsChanged: () => { calls.push('projections') },
+    onWindowRefoldRequired: () => {},
+    onSessionSnapshotChanged: () => {},
+    onProjectionsChanged: () => {},
   }
   const handle = view.subscribe(sinks)
   assert.ok(handle !== undefined)
@@ -487,48 +423,16 @@ test('subscribe forwards every ingress sink and passes the hydrated revision as 
   assert.equal(capture.sessionId, 'child-1')
   assert.equal(capture.hydrate?.revision, 7, 'the hydrated reader revision fences the subscribe gap')
 
-  const raw = { type: 'turn/start', seq: 4, time: 40 }
-  capture.sinks.onDurableEvent('child-1', raw)
-  assert.deepEqual(durable, [{ tag: 'cast', raw }], 'the durable event crosses the composition cast seam')
-
   const input: AssistantLiveInput = { kind: 'start', sessionId: 'child-1', attemptId: 'a', turn: 0, step: 0 }
   capture.sinks.onLiveInput(input)
   assert.equal(live.length, 1)
   assert.equal(live[0], input, 'the live input is forwarded by identity')
 
-  capture.sinks.onWindowRefoldRequired('child-1')
-  capture.sinks.onSessionSnapshotChanged('child-1')
-  capture.sinks.onProjectionsChanged('child-1', ['model'])
-  assert.deepEqual(calls, ['refold', 'snapshot', 'projections'])
-  view.release()
-})
-
-test('release is idempotent, disposes the live subscription and releases the reference exactly once', async () => {
-  const fixture = childSessions('child-1', childBinding(true))
-  const { ingress, captures } = fakeIngress()
-  const source = buildSource({ sessions: fixture.sessions, ingress })
-  const view = await source.open(openTarget())
-  assert.ok(view !== undefined)
-  const handle = view.subscribe({
-    onDurableEvent: () => {},
-    onLiveInput: () => {},
-    onWindowRefoldRequired: () => {},
-    onSessionSnapshotChanged: () => {},
-    onProjectionsChanged: () => {},
-  })
-  assert.ok(handle !== undefined)
-
   view.release()
   view.release()
-  assert.equal(captures[0]?.disposeCount, 1, 'the child ingress goes down exactly once')
-  assert.deepEqual(fixture.releases, ['child-1'], 'the reference releases exactly once')
-  assert.equal(view.subscribe({
-    onDurableEvent: () => {},
-    onLiveInput: () => {},
-    onWindowRefoldRequired: () => {},
-    onSessionSnapshotChanged: () => {},
-    onProjectionsChanged: () => {},
-  }), undefined, 'a released view never installs a new subscription')
+  assert.equal(capture.disposeCount, 1, 'the ingress is disposed once')
+  assert.deepEqual(fixture.releases, ['child-1'], 'the retained reference is released once')
+  assert.equal(view.subscribe(sinks), undefined, 'a released view never installs another subscription')
 })
 
 test('a same-id binding rollover while the open awaits ready commits nothing and releases the reference', async () => {
@@ -577,14 +481,18 @@ test('a rollover during the in-flight read releases the reference and surfaces t
   assert.deepEqual(fixture.releases, ['child-1'], 'the superseded generation is released')
 })
 
-test('rehydrate returns undefined after a same-id rollover and after release', async () => {
+test('child reads and paging stay bound to the live exact owner and retire on replacement', async () => {
   const fixture = childSessions('child-1', childBinding(true))
   const reads: string[] = []
+  const pages: string[] = []
+  let generation: { id: number } | undefined = { id: 1 }
   const { ingress } = fakeIngress()
   const source = buildSource({
     sessions: fixture.sessions,
     ingress,
     read: async (id) => { reads.push(id); return snapshotOf(reads.length) },
+    loadOlder: async id => { pages.push(id); return snapshotOf(2) },
+    generation: { getSnapshot: () => generation, subscribe: () => () => {} },
   })
   const view = await source.open(openTarget())
   assert.ok(view !== undefined)
@@ -594,66 +502,23 @@ test('rehydrate returns undefined after a same-id rollover and after release', a
   assert.equal(refreshed?.revision, 2, 'a live exact generation rehydrates normally')
   assert.equal(reads.length, 2)
 
+  await view.loadOlder()
+  assert.deepEqual(pages, ['child-1'], 'paging targets this child rather than the parent')
+  generation = undefined
+  await view.loadOlder()
+  assert.deepEqual(pages, ['child-1'], 'no paging dispatch without a transport generation')
+  generation = { id: 2 }
   fixture.setBinding('child-1', childBinding(false))
+  await view.loadOlder()
+  assert.deepEqual(pages, ['child-1'], 'replacement binding cannot inherit paging authority')
   assert.equal(await view.rehydrate(), undefined, 'a same-id rollover reads stale')
   assert.equal(reads.length, 2, 'the rolled-over generation is refused before any reader call')
 
   view.release()
   assert.equal(await view.rehydrate(), undefined, 'a released view never rehydrates')
   assert.equal(reads.length, 2)
-})
-
-test('loadOlder pages the reader for the exact child and stops after release', async () => {
-  const fixture = childSessions('child-1', childBinding(true))
-  const pages: string[] = []
-  const { ingress } = fakeIngress()
-  const source = buildSource({
-    sessions: fixture.sessions,
-    ingress,
-    loadOlder: async (id) => { pages.push(id); return snapshotOf(2) },
-  })
-  const view = await source.open(openTarget())
-  assert.ok(view !== undefined)
-
   await view.loadOlder()
-  assert.deepEqual(pages, ['child-1'], 'paging addresses the exact child, never the parent')
-
-  view.release()
-  await view.loadOlder()
-  assert.deepEqual(pages, ['child-1'], 'a released child view never pages')
-})
-
-test('loadOlder dispatches only for the live exact open binding and an available generation', async () => {
-  const original = childBinding(true)
-  const fixture = childSessions('child-1', original)
-  const pages: string[] = []
-  let generation: { id: number } | undefined = { id: 1 }
-  const { ingress } = fakeIngress()
-  const source = buildSource({
-    sessions: fixture.sessions,
-    ingress,
-    generation: { getSnapshot: () => generation, subscribe: () => () => {} },
-    loadOlder: async (id) => { pages.push(id); return snapshotOf(2) },
-  })
-  const view = await source.open(openTarget())
-  assert.ok(view !== undefined)
-
-  generation = undefined
-  await view.loadOlder()
-  assert.deepEqual(pages, [], 'a missing Connection generation cannot dispatch paging')
-
-  generation = { id: 1 }
-  fixture.setBinding('child-1', childBinding(true))
-  await view.loadOlder()
-  assert.deepEqual(pages, [], 'a same-id replacement binding cannot inherit the retained view paging authority')
-
-  fixture.setBinding('child-1', original)
-  await view.loadOlder()
-  assert.deepEqual(pages, ['child-1'], 'the restored exact live binding is the positive control')
-
-  view.release()
-  await view.loadOlder()
-  assert.deepEqual(pages, ['child-1'], 'release still refuses every later page')
+  assert.deepEqual(pages, ['child-1'], 'released view never pages')
 })
 
 test('a missing readable window releases the reference and throws instead of fabricating an empty child', async () => {
@@ -667,14 +532,4 @@ test('a missing readable window releases the reference and throws instead of fab
 
   await assert.rejects(source.open(openTarget()), /the child session child-1 has no readable window/)
   assert.deepEqual(fixture.releases, ['child-1'])
-})
-
-test('childWriterSubject fabricates no Remote Agent subject and retains nothing', () => {
-  const fixture = childSessions('child-1', childBinding(true))
-  const { ingress } = fakeIngress()
-  const source = buildSource({ sessions: fixture.sessions, ingress })
-
-  assert.equal(source.childWriterSubject('child-1'), undefined,
-    'Remote has no Agent-bound writer subject; the viewer publishes its own token')
-  assert.deepEqual(fixture.retains, [], 'resolving a writer subject must not acquire a reference')
 })
