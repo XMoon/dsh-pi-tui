@@ -4,7 +4,7 @@
  * Turns, the display-label disambiguation, and the declared-set filter.
  *
  * The Fold's own attribution/de-duplication rules stay covered by
- * `test/tui/deliverables.test.ts`; this module must never reinterpret them.
+ * `test/tui/deliverables.vitest.ts`; this module must never reinterpret them.
  * @module @xmoon76/dsh-pi-tui/domain/deliverables-catalog.vitest
  */
 

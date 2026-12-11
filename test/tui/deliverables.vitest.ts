@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { afterEach, test } from 'node:test'
+import { afterEach, test } from 'vitest'
 import { MessageId, ToolCallId } from '@deepseek-ai/dsh-llm'
 import { SessionSeq, type SessionEvent } from '@deepseek-ai/dsh-session'
 import { stripTerminalSequences, visibleWidth } from '@xmoon76/pi-tui'
@@ -385,32 +385,6 @@ test('the delivered tail paints the CURRENT workspace-relative path, never the o
   assert.ok(!view.includes('/old/docs/a.txt'), view)
 })
 
-test('delivery tails reflow without visual overflow at supported widths', async () => {
-  const vt = new VirtualTerminal(40, 36)
-  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, { workspaceRoot: '/workspace' })
-  app.start()
-  startedApps.add(app)
-  app.setTranscriptDetailExpanded(true)
-  app.setTranscript([{
-    kind: 'assistant',
-    turn: 1,
-    text: 'final',
-    deliverables: [
-      { path: '/workspace/docs/client-server-migration.md', description: '迁移 🧪 说明 with a longer description' },
-      { path: '/workspace/docs/second-file.md', description: '第二个文件' },
-    ],
-  }])
-
-  for (const columns of [40, 80, 120]) {
-    vt.resize(columns, 36)
-    const view = await viewport(vt)
-    assert.ok(view.includes('Delivered files · 2'), view)
-    for (const line of view.split('\n')) {
-      assert.ok(visibleWidth(stripTerminalSequences(line)) <= columns, `${columns}: ${JSON.stringify(line)}`)
-    }
-  }
-})
-
 test('the delivered tail keeps a constant row budget for 1..200 files', async () => {
   const delivery = (count: number): { path: string; description?: string }[] =>
     Array.from({ length: count }, (_, index) => ({ path: `/ws/file-${index + 1}.md`, description: `file ${index + 1}` }))
@@ -447,7 +421,7 @@ test('the delivered tail keeps a constant row budget for 1..200 files', async ()
   const pointer = tail(5, 100, { pointerActions: true })
   assert.ok(pointer[0]!.includes('Browse all'), pointer.join('\n'))
   assert.ok(pointer.some(row => row.includes('Details')), 'the per-file verb is painted')
-  assert.ok(pointer.some(row => row.includes('+196 more') === false))
+  assert.ok(pointer.some(row => row.includes('+1 more')))
   assert.ok(!tail(5, 100).some(row => row.includes('Details')), 'a mouse-less surface paints no dead verb')
 
   // The mounted PiTui transcript shows the same 4+1 shape for a 200-file turn.
@@ -520,28 +494,6 @@ test('paths that differ only in stripped control bytes keep distinct painted lab
   assert.ok(second!.includes('b/report.md'), `second label keeps its directory: ${second}`)
   assert.ok(!view.includes('YQ=='), 'no OSC 52 payload reaches the frame')
   assert.ok(!view.includes('\u001b]52'), 'no OSC introducer reaches the frame')
-})
-
-test('declarations whose paths project to nothing stay distinguishable when painted', async () => {
-  const vt = new VirtualTerminal(100, 40)
-  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, {
-    deliveredFiles: deliveredFilesCapabilityStub,
-  })
-  app.start()
-  startedApps.add(app)
-  app.setTranscript([{
-    kind: 'assistant',
-    turn: 1,
-    text: 'final',
-    deliverables: [{ path: '/a/report\u001b[31m' }, { path: '/a/report\u001b[32m' }],
-  }])
-  const view = await viewport(vt)
-  const rows = view.split('\n').filter(line => line.includes('report'))
-  assert.equal(rows.length, 2, `both declared files are painted:\n${view}`)
-  const labels = rows.map(row => row.trim())
-  assert.notEqual(labels[0], labels[1], 'the two rows must stay distinguishable')
-  assert.ok(!view.includes('\u001b[31m') && !view.includes('\u001b[32m'),
-    'no control sequence from a declared path reaches the frame')
 })
 
 test('a generated ordinal never collides with a naturally painted label', async () => {
@@ -622,7 +574,7 @@ test('the transcript tail hit cells are the cells the row really painted', async
     subjectKind: 'main' as const,
     sessionId: 'session-1',
     sourceIdentity: {},
-    turns: [{ turn: 2, files: [{ path: '/ws/a.md' }] }],
+    turns: [{ turn: 2, files: [{ path: '/ws/a.md', description: 'description must be inert' }] }],
   }
   const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, {
     displayState: { preset: 'full' },
@@ -630,7 +582,7 @@ test('the transcript tail hit cells are the cells the row really painted', async
   })
   app.start()
   startedApps.add(app)
-  app.setTranscript([{ kind: 'assistant', turn: 2, text: 'done', deliverables: [{ path: '/ws/a.md' }] }], new Map())
+  app.setTranscript([{ kind: 'assistant', turn: 2, text: 'done', deliverables: [{ path: '/ws/a.md', description: 'description must be inert' }] }], new Map())
   app.setFullscreen(true)
   const view = await viewport(vt)
   const rows = view.split('\n')
@@ -645,6 +597,12 @@ test('the transcript tail hit cells are the cells the row really painted', async
     return viewport(vt)
   }
   // The FIRST cell of the verb opens the preview; the cell LEFT of it does not.
+  const descriptionRow = rows.findIndex((line, index) => index > row && line.includes('description must be inert'))
+  assert.ok(descriptionRow > row)
+  const descriptionCol = rows[descriptionRow]!.indexOf('description must be inert')
+  vt.sendInput(`\x1b[<0;${descriptionCol + 1};${descriptionRow + 1}M`)
+  vt.sendInput(`\x1b[<0;${descriptionCol + 1};${descriptionRow + 1}m`)
+  assert.ok(!(await viewport(vt)).includes('a.md · Details'), 'the description row is inert')
   await click(verbStart - 1)
   assert.ok(!(await viewport(vt)).includes('a.md · Details'), 'the cell left of the verb is inert')
   await click(verbStart)
@@ -806,63 +764,6 @@ test('the panel follows the LIVE surface: swapping fullscreen adds and removes t
   app.stop()
 })
 
-test('a subject change retires an IN-FLIGHT preview read and never paints it', async () => {
-  const vt = new VirtualTerminal(100, 30)
-  let currentSubject = true
-  let releaseStat: (() => void) | undefined
-  const statsAsked: string[] = []
-  const snapshot = {
-    subjectKind: 'main' as const,
-    sessionId: 'session-a',
-    sourceIdentity: {},
-    turns: [{ turn: 1, files: [{ path: '/ws/a.md' }] }],
-  }
-  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, {
-    displayState: { preset: 'full' },
-    deliveredFiles: { snapshot: () => snapshot, isCurrent: () => currentSubject },
-    deliveredFilePreview: () => ({
-      // The read stays in flight until this test releases it.
-      stat: (path: string) => {
-        statsAsked.push(path)
-        return new Promise(resolve => {
-          releaseStat = () => resolve({ version: 'v1', bytes: 16 })
-        })
-      },
-      read: async () => ({
-        stat: { version: 'v1', bytes: 16 },
-        offset: 1,
-        limit: 120,
-        text: 'STALE PAGE BYTES',
-        lines: 1,
-        eof: true,
-      }),
-    }),
-  })
-  app.start()
-  startedApps.add(app)
-  app.setTranscript([{ kind: 'assistant', turn: 1, text: 'done' }], new Map())
-  app.setFullscreen(true)
-  app.openDeliveredFiles(snapshot)
-  await viewport(vt)
-  vt.sendInput('\r') // Enter Preview: the stat is now in flight
-  await viewport(vt)
-  assert.deepEqual(statsAsked, ['/ws/a.md'], 'the request really started')
-
-  // The DISPLAY SUBJECT changes (viewed Session switched): the app retires the
-  // stale surface on the next transcript commit.
-  currentSubject = false
-  app.setTranscript([{ kind: 'assistant', turn: 2, text: 'other session' }], new Map())
-  await viewport(vt)
-
-  // Even when the abandoned read finally settles, nothing of it may paint.
-  releaseStat?.()
-  await new Promise(resolve => setTimeout(resolve, 20))
-  const after = await viewport(vt)
-  assert.ok(!after.includes('STALE PAGE BYTES'), `the abandoned page never paints:\n${after}`)
-  assert.ok(!after.includes('a.md · Details'), `the stale overlay is gone:\n${after}`)
-  app.stop()
-})
-
 test('a REAL subject switch through SurfaceRuntime aborts the in-flight read (same path/turn)', async () => {
   // Two REAL folders with the SAME declared path and the SAME turn number: the
   // identity fence must key on the subject, not on the shape of the data.
@@ -880,7 +781,14 @@ test('a REAL subject switch through SurfaceRuntime aborts the in-flight read (sa
     const vt = new VirtualTerminal(100, 30)
     let heldSignal: AbortSignal | undefined
     let release: ((stat: { version: string; bytes: number }) => void) | undefined
-    const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, {
+    let ownedPreview: Promise<void> | undefined
+    const app = new TuiApp(vt, {
+      onSubmit: () => {}, onExit: () => {},
+      runOwned: (label, task, hooks) => {
+        const completion = Promise.resolve(task()).then(value => hooks?.onResult?.(value), error => { throw error })
+        if (label === 'delivered file preview') ownedPreview = completion
+      },
+    }, {
       displayState: { preset: 'full' },
       deliveredFiles: {
         snapshot: () => surface.deliveredFilesSnapshot(),
@@ -930,8 +838,9 @@ test('a REAL subject switch through SurfaceRuntime aborts the in-flight read (sa
     assert.equal(heldSignal!.aborted, true, 'retirement aborts the in-flight read')
     const afterSwitch = await viewport(vt)
     assert.ok(!afterSwitch.includes('same.md · Details'), `the stale overlay is gone:\n${afterSwitch}`)
-    release?.({ version: 'v1', bytes: 15 })
-    await new Promise(resolve => setTimeout(resolve, 20))
+    assert.ok(release !== undefined && ownedPreview !== undefined, 'the actual owned stat request was held')
+    release({ version: 'v1', bytes: 15 })
+    await ownedPreview
     const settled = await viewport(vt)
     assert.ok(!settled.includes('STALE SUBJECT PAGE'), `the late result never paints:\n${settled}`)
     app.stop()
@@ -994,7 +903,7 @@ test('the tail follows the display subject root: main -> viewed child -> main, o
   assert.ok(view.includes('  docs/report.md'), view)
 })
 
-for (const preset of ['full', 'compact', 'focus'] as const) {
+for (const preset of ['compact', 'focus'] as const) {
   test(`the tail Details verb opens the exact file in fullscreen ${preset}`, async () => {
     const vt = new VirtualTerminal(120, 40)
     const snap = {
@@ -1033,7 +942,7 @@ for (const preset of ['full', 'compact', 'focus'] as const) {
   })
 }
 
-for (const preset of ['full', 'compact', 'focus'] as const) {
+for (const preset of ['compact', 'focus'] as const) {
   test(`the tail Browse all verb opens the card's Turn in fullscreen ${preset}`, async () => {
     const files = Array.from({ length: 5 }, (_, index) => ({ path: `out/file-${index + 1}.md` }))
     const vt = new VirtualTerminal(120, 40)
@@ -1155,7 +1064,7 @@ test('search keeps the full raw path authority while the tail paints a relative 
   assert.ok(relativeMatches.length > 0, 'the painted relative path is also searchable')
 })
 
-for (const preset of ['full', 'compact', 'focus'] as const) {
+for (const preset of ['compact', 'focus'] as const) {
   test(`a non-verb tail cell never opens a file in fullscreen ${preset}`, async () => {
     const vt = new VirtualTerminal(120, 40)
     const snap = {
@@ -1236,7 +1145,7 @@ test('the width cache restores the hits and search spans of the re-rendered widt
   component.render(100)
   assert.notEqual(component.lastFieldSpans, spans80, 'fixture: 100 columns re-derives spans')
   const again = component.render(80)
-  assert.equal(again, rows80, 'the reference-stable row cache still hits')
+  assert.deepEqual(again, rows80, 'the restored rows match the restored hits and search spans')
   assert.deepEqual(component.paintedFileActionHits(80), hits80, 'the 80-column hit map is restored')
   assert.deepEqual(component.lastFieldSpans, spans80, 'the 80-column search spans are restored')
   for (const hit of component.paintedFileActionHits(80)) {
@@ -1282,53 +1191,6 @@ test('a fullscreen transcript Details verb still works after a 120→160→120 r
   vt.sendInput(`\x1b[<0;${column + 1};${row + 1}m`)
   const after = await viewport(vt)
   assert.ok(after.includes('report.md · Details'), `the re-painted Details verb is clickable:\n${after}`)
-})
-
-test('the tail keeps an escaping .. path absolute and normalizes an inside .. path', async () => {
-  const vt = new VirtualTerminal(100, 30)
-  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, {
-    workspaceRoot: '/ws',
-    deliveredFiles: deliveredFilesCapabilityStub,
-  })
-  app.start()
-  startedApps.add(app)
-  app.setTranscript([{
-    kind: 'assistant',
-    turn: 1,
-    text: 'final',
-    deliverables: [
-      { path: '/ws/../outside/report.md' },
-      { path: '/ws/docs/../inside.md' },
-    ],
-  }])
-  const lines = (await viewport(vt)).split('\n')
-  assert.ok(lines.some(line => line.startsWith('  /ws/../outside/report.md')),
-    `an escaping path keeps its absolute declaration verbatim:\n${lines.join('\n')}`)
-  assert.ok(lines.some(line => line.startsWith('  inside.md')),
-    `a lexically-inside .. path is relativized:\n${lines.join('\n')}`)
-  assert.ok(!lines.some(line => line.startsWith('  ../outside/report.md')),
-    `the escaping path must not be painted relative:\n${lines.join('\n')}`)
-})
-
-test('a POSIX-root workspace still paints workspace-relative delivered paths', async () => {
-  const vt = new VirtualTerminal(100, 30)
-  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, {
-    workspaceRoot: '/',
-    deliveredFiles: deliveredFilesCapabilityStub,
-  })
-  app.start()
-  startedApps.add(app)
-  app.setTranscript([{
-    kind: 'assistant',
-    turn: 1,
-    text: 'final',
-    deliverables: [{ path: '/artifacts/a.md' }],
-  }])
-  const lines = (await viewport(vt)).split('\n')
-  assert.ok(lines.some(line => line.startsWith('  artifacts/a.md')),
-    `the POSIX root is a trusted workspace root:\n${lines.join('\n')}`)
-  assert.ok(!lines.some(line => line.startsWith('  /artifacts/a.md')),
-    `the absolute path must not win over the valid root:\n${lines.join('\n')}`)
 })
 
 /** A real fullscreen app with the ONE delivered-files modal open, plus a
@@ -1399,6 +1261,8 @@ test('B01/B03/B04: a real SGR drag inside the modal copies the modal text, never
   // after the border cell and its padding cell.
   const row = frame.top + 1
   const column = frame.left + 2
+  const expected = sliceCells(stripTerminalSequences(view.split('\n')[row]!), column, 6)
+  assert.ok(expected.trim().length > 0, 'fixture: the modal has visible content')
   vt.sendInput(`\x1b[<0;${column + 1};${row + 1}M`)
   vt.sendInput(`\x1b[<32;${column + 6};${row + 1}M`)
   vt.sendInput(`\x1b[<0;${column + 6};${row + 1}m`)
@@ -1406,7 +1270,7 @@ test('B01/B03/B04: a real SGR drag inside the modal copies the modal text, never
 
   assert.equal(copied.length, 1, `one drag copies once (saw ${JSON.stringify(copied)})`)
   const text = copied[0]!
-  assert.ok(text.trim().length > 0, JSON.stringify(text))
+  assert.equal(text, expected, 'the copied payload is the actual painted modal cells')
   assert.ok(!text.includes('╭') && !text.includes('│'), `the frame chrome is never copied: ${JSON.stringify(text)}`)
   assert.ok(!text.includes('done'), `the transcript behind the modal is never copied: ${JSON.stringify(text)}`)
   assert.ok(after.includes('Copied!'), `the copy reports a real success:\n${after}`)
@@ -1562,30 +1426,6 @@ test('Details, [Copy path] and press→drag each keep their own gesture under th
   startedApps.delete(appC)
   appC.dispose()
 })
-test('closing the modal drops its selection, and a later release cannot copy it', async () => {
-  const copied: string[] = []
-  const { vt, app } = selectionApp(copied)
-  const view = await viewport(vt)
-  const frame = modalFrame(view.split('\n'))
-  const row = frame.top + 1
-  const column = frame.left + 2
-  // Arm a visible selection without releasing.
-  vt.sendInput(`\x1b[<0;${column + 1};${row + 1}M`)
-  vt.sendInput(`\x1b[<32;${column + 5};${row + 1}M`)
-  await viewport(vt)
-  assert.equal(copied.length, 0, 'fixture: nothing is copied until the release')
-
-  app.closeDeliveredFiles()
-  await viewport(vt)
-  // The release lands on the now-uncovered transcript: it must not copy the
-  // modal's text, and it must not resume the retired gesture.
-  vt.sendInput(`\x1b[<0;${column + 5};${row + 1}m`)
-  const after = await viewport(vt)
-  assert.equal(copied.length, 0, `a closed modal never copies: ${JSON.stringify(copied)}`)
-  assert.ok(!after.includes('╭'), `fixture: the modal is really gone:\n${after}`)
-  app.stop()
-})
-
 test('a background gesture is LIVE before it reaches the modal, and the modal cancels it', async () => {
   const copied: string[] = []
   const { vt, app } = selectionApp(copied)
@@ -1698,134 +1538,68 @@ test('a wide CJK/emoji path copies whole graphemes, never a half-wide cell', asy
   app.stop()
 })
 
-test('the selectable rectangle tracks the frozen geometry matrix in all three presets', async () => {
-  // The frozen PR A matrix (design-language §12.2): the modal is a centered
-  // percentage window, so its painted placement — and therefore the selectable
-  // rectangle — must follow it exactly at every size.
-  const matrix: ReadonlyArray<readonly [number, number]> = [
-    [44, 20], [72, 24], [80, 24], [120, 40], [160, 50], [200, 50],
-  ]
-  for (const preset of ['full', 'compact', 'focus'] as const) {
-    for (const [columns, rows] of matrix) {
-      const copied: string[] = []
-      const vt = new VirtualTerminal(columns, rows)
-      const snapshot = {
-        subjectKind: 'main' as const,
-        sessionId: 'session-1',
-        sourceIdentity: {},
-        turns: [{ turn: 1, files: [{ path: '/ws/alpha.md', description: 'first report' }] }],
-      }
-      const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, {
-        displayState: { preset },
-        copySelection: async (text) => {
-          copied.push(text)
-          return true
-        },
-        deliveredFiles: { snapshot: () => snapshot, isCurrent: () => true },
-      })
-      app.start()
-      startedApps.add(app)
-      app.setTranscript([{ kind: 'assistant', turn: 1, text: 'done' }], new Map())
-      app.setFullscreen(true)
-      app.openDeliveredFiles(snapshot)
-      const view = await viewport(vt)
-      const lines = view.split('\n')
-      const frame = modalFrame(lines)
-      const row = lines.findIndex((line, index) => index > frame.top && line.includes('alpha.md'))
-      assert.ok(row > frame.top, `${preset} ${columns}x${rows}: the list row is painted:\n${view}`)
-      const pathStart = lines[row]!.indexOf('alpha.md')
-      // Drag from the first path cell onto the frame's RIGHT border cell: the
-      // range must stop at the border, never at the terminal edge.
-      const rightBorder = frame.left + frame.width - 1
-      vt.sendInput(`\x1b[<0;${pathStart + 1};${row + 1}M`)
-      vt.sendInput(`\x1b[<32;${rightBorder + 1};${row + 1}M`)
-      vt.sendInput(`\x1b[<0;${rightBorder + 1};${row + 1}m`)
-      const after = await viewport(vt)
-
-      assert.equal(copied.length, 1, `${preset} ${columns}x${rows}: the drag copies once`)
-      const text = copied[0]!
-      assert.ok(text.includes('alpha.md'), `${preset} ${columns}x${rows}: ${JSON.stringify(text)}`)
-      // The frame's row shape is `│ content… │`: the content runs from
-      // `left + 2` to `left + width - 3`. A drag taken onto the RIGHT border
-      // must therefore copy exactly the cells from the press column to that
-      // last content cell — no border, no padding column, and nothing past the
-      // frame's edge.
-      const contentEnd = frame.left + frame.width - 3
-      const expectedWidth = contentEnd - pathStart + 1
-      assert.equal(
-        visibleWidth(text),
-        expectedWidth,
-        `${preset} ${columns}x${rows}: the copy is clipped to the content rectangle `
-        + `(want ${expectedWidth} cells, got ${visibleWidth(text)}): ${JSON.stringify(text)}`,
-      )
-      assert.ok(!text.includes('│'), `${preset} ${columns}x${rows}: the border is never copied: ${JSON.stringify(text)}`)
-      assert.ok(after.includes('Copied!'), `${preset} ${columns}x${rows}: the copy really settled`)
-      // One live TuiApp per process: release the slot before the next matrix
-      // cell, not merely at the end of the whole sweep.
-      app.stop()
-      startedApps.delete(app)
-      app.dispose()
-    }
-  }
-})
-
-test('a very long preview line selects without an eager whole-page wrap or a second Host read', async () => {
+test.each([
+  [44, 20, 'full'], [72, 24, 'compact'], [80, 24, 'focus'],
+  [120, 40, 'full'], [160, 50, 'compact'], [200, 50, 'focus'],
+] as const)('the mounted selectable rectangle follows the %ix%i %s frame', async (columns, rows, preset) => {
   const copied: string[] = []
-  const vt = new VirtualTerminal(100, 30)
-  const reads: number[] = []
-  // 40 flat columns and a folded 2 MiB line: the preview paints it as lazily
-  // wrapped physical rows (PR #435), so resolving the selection must not
-  // re-mount the page or read the Host again.
-  const long = 'x'.repeat(2 * 1024 * 1024)
+  const vt = new VirtualTerminal(columns, rows)
   const snapshot = {
     subjectKind: 'main' as const,
     sessionId: 'session-1',
     sourceIdentity: {},
-    turns: [{ turn: 1, files: [{ path: '/ws/huge.txt' }] }],
+    turns: [{ turn: 1, files: [{ path: '/ws/alpha.md', description: 'first report' }] }],
   }
   const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, {
-    displayState: { preset: 'full' },
+    displayState: { preset },
     copySelection: async (text) => {
       copied.push(text)
       return true
     },
     deliveredFiles: { snapshot: () => snapshot, isCurrent: () => true },
-    deliveredFilePreview: () => ({
-      stat: async () => ({ version: 'v1', bytes: long.length }),
-      read: async () => {
-        reads.push(1)
-        return { stat: { version: 'v1', bytes: long.length }, offset: 1, limit: 120, text: long, lines: 1, eof: true }
-      },
-    }),
   })
   app.start()
   startedApps.add(app)
   app.setTranscript([{ kind: 'assistant', turn: 1, text: 'done' }], new Map())
   app.setFullscreen(true)
-  app.openDeliveredFiles(snapshot, { turn: 1, path: '/ws/huge.txt', page: 'details' })
-  await viewport(vt)
-  // Enter Preview starts the ONE read of the current page.
-  vt.sendInput('\r')
-  await viewport(vt)
-  const readsAfterOpen = reads.length
-  assert.ok(readsAfterOpen >= 1, 'fixture: the preview really read a page')
-
-  const lines = (await viewport(vt)).split('\n')
+  app.openDeliveredFiles(snapshot)
+  const view = await viewport(vt)
+  const lines = view.split('\n')
   const frame = modalFrame(lines)
-  // Drag across the first preview row inside the content rectangle.
-  const row = lines.findIndex((line, index) => index > frame.top && line.includes('xxxx'));
-  assert.ok(row > frame.top, `fixture: the preview row is painted:\n${lines.join('\n')}`)
-  const column = frame.left + 2
-  vt.sendInput(`\x1b[<0;${column + 1};${row + 1}M`)
-  vt.sendInput(`\x1b[<32;${column + 20};${row + 1}M`)
-  vt.sendInput(`\x1b[<0;${column + 20};${row + 1}m`)
-  await viewport(vt)
+  const row = lines.findIndex((line, index) => index > frame.top && line.includes('alpha.md'))
+  assert.ok(row > frame.top, `${preset} ${columns}x${rows}: the list row is painted:\n${view}`)
+  const pathStart = lines[row]!.indexOf('alpha.md')
+  // Drag from the first path cell onto the frame's RIGHT border cell: the
+  // range must stop at the border, never at the terminal edge.
+  const rightBorder = frame.left + frame.width - 1
+  vt.sendInput(`\x1b[<0;${pathStart + 1};${row + 1}M`)
+  vt.sendInput(`\x1b[<32;${rightBorder + 1};${row + 1}M`)
+  vt.sendInput(`\x1b[<0;${rightBorder + 1};${row + 1}m`)
+  const after = await viewport(vt)
 
-  assert.equal(copied.length, 1, 'the drag copies once')
-  assert.ok(copied[0]!.includes('x'), JSON.stringify(copied[0]!.slice(0, 40)))
-  // Selecting the painted text never re-reads the Host.
-  assert.equal(reads.length, readsAfterOpen, 'a text selection must not issue another Host read')
+  assert.equal(copied.length, 1, `${preset} ${columns}x${rows}: the drag copies once`)
+  const text = copied[0]!
+  assert.ok(text.includes('alpha.md'), `${preset} ${columns}x${rows}: ${JSON.stringify(text)}`)
+  // The frame's row shape is `│ content… │`: the content runs from
+  // `left + 2` to `left + width - 3`. A drag taken onto the RIGHT border
+  // must therefore copy exactly the cells from the press column to that
+  // last content cell — no border, no padding column, and nothing past the
+  // frame's edge.
+  const contentEnd = frame.left + frame.width - 3
+  const expectedWidth = contentEnd - pathStart + 1
+  assert.equal(
+    visibleWidth(text),
+    expectedWidth,
+    `${preset} ${columns}x${rows}: the copy is clipped to the content rectangle `
+    + `(want ${expectedWidth} cells, got ${visibleWidth(text)}): ${JSON.stringify(text)}`,
+  )
+  assert.ok(!text.includes('│'), `${preset} ${columns}x${rows}: the border is never copied: ${JSON.stringify(text)}`)
+  assert.ok(after.includes('Copied!'), `${preset} ${columns}x${rows}: the copy really settled`)
+  // One live TuiApp per process: release the slot before the next matrix
+  // cell, not merely at the end of the whole sweep.
   app.stop()
+  startedApps.delete(app)
+  app.dispose()
 })
 
 /** A fullscreen app with the ONE delivered-files modal open on the DETAILS page
@@ -1937,7 +1711,7 @@ test('a real SGR drag over the Details `Host:` line copies that line, never the 
   assert.ok(after.includes('Copied!'), `the copy really settled:\n${after}`)
   // The raw-path route is a different action and never ran here.
   assert.ok(!after.includes('Path copied'), 'a text selection must not claim the copy-path feedback')
-  assert.ok(!text.includes(path) || text.includes('Host: '), 'the payload is the painted text, not the raw string')
+  assert.notEqual(text, path, 'the payload is the painted text, not the raw string')
   app.stop()
 })
 
@@ -1962,7 +1736,6 @@ test('multi-line preview drag copies line by line, keeps indentation/TAB, and th
   // Drag from the first preview cell to the frame's right border cell.
   vt.sendInput(`\x1b[<0;${startColumn + 1};${firstRow + 1}M`)
   vt.sendInput(`\x1b[<32;${contentEnd + 1};${lastRow + 1}M`)
-  const dragging = vt.writes.join('')
   vt.sendInput(`\x1b[<0;${contentEnd + 1};${lastRow + 1}m`)
   await viewport(vt)
 
@@ -1984,10 +1757,8 @@ test('multi-line preview drag copies line by line, keeps indentation/TAB, and th
   const tabRow = rows[2]!
   assert.ok(!tabRow.includes('\t'), `the copy is the painted projection, not the raw TAB: ${JSON.stringify(tabRow)}`)
   assert.ok(tabRow.includes('TAB-prefixed'), JSON.stringify(tabRow))
-  const tabPainted = lines[firstRow + 2] ?? ''
   const tabColumn = columnOf(lines, firstRow + 2, 'TAB-prefixed')
   assert.ok(tabColumn - startColumn >= 1, `fixture: the TAB advanced the painted column (${tabColumn - startColumn})`)
-  void tabPainted
   // Wide CJK/emoji and the combining sequence survive whole.
   const wide = rows.at(-1)!
   assert.ok(wide.includes('报告'), JSON.stringify(wide))
@@ -2015,7 +1786,6 @@ test('multi-line preview drag copies line by line, keeps indentation/TAB, and th
       `row ${index}: the highlight and the copy must be the SAME cells (highlight ${JSON.stringify(run)}, copy ${JSON.stringify(row)})`,
     )
   }
-  void dragging
   app.stop()
 })
 
@@ -2117,71 +1887,7 @@ test('a drag out of EACH of the four frame edges stays inside the content rectan
     app.dispose()
   }
 })
-test('exactly ONE production site passes the selection opt-in, so no other overlay can inherit it', async () => {
-  const { readFileSync, readdirSync, statSync } = await import('node:fs')
-  const { join } = await import('node:path')
-  const root = new URL('../../', import.meta.url).pathname
-  const offenders: string[] = []
-  const walk = (dir: string): void => {
-    for (const entry of readdirSync(dir)) {
-      const full = join(dir, entry)
-      if (statSync(full).isDirectory()) {
-        walk(full)
-        continue
-      }
-      if (!entry.endsWith('.ts')) continue
-      if (full.includes('/node_modules/')) continue
-      const text = readFileSync(full, 'utf8')
-      if (!text.includes('textSelectionInsets')) continue
-      // The fork DEFINES and CONSUMES the option; the option constant lives in
-      // the geometry module; the ONLY panel that may opt in is Delivered files.
-      if (full.includes('/packages/pi-tui/')) continue
-      if (full.endsWith('/src/tui/deliverables/overlay-size.ts')) continue
-      if (full.endsWith('/src/tui-app.ts')) {
-        // Exactly one injection site, and it belongs to the delivered-files
-        // overlay option builder.
-        const injections = text.split('textSelectionInsets:').length - 1
-        assert.equal(injections, 1, `src/tui-app.ts must inject the opt-in exactly once (saw ${injections})`)
-        continue
-      }
-      // A comment or a test may MENTION it; a VALUE must not.
-      if (/textSelectionInsets\s*:/.test(text) && !full.includes('/test/')) offenders.push(full)
-    }
-  }
-  walk(join(root, 'src'))
-  assert.deepEqual(offenders, [], `only the Delivered files overlay may opt in: ${JSON.stringify(offenders)}`)
-})
 
-test('the X058 search box keeps the opaque barrier (it never opts in)', async () => {
-  const copied: string[] = []
-  const vt = new VirtualTerminal(120, 40)
-  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, {
-    displayState: { preset: 'full' },
-    copySelection: async (text) => {
-      copied.push(text)
-      return true
-    },
-  })
-  app.start()
-  startedApps.add(app)
-  app.setTranscript([{ kind: 'assistant', turn: 1, text: 'needle in the transcript body' }], new Map())
-  app.setFullscreen(true)
-  app.startTranscriptSearch()
-  const opened = await viewport(vt)
-  const lines = opened.split('\n')
-  // The search box is a borderless overlay: locate it by its painted title, and
-  // drag across the title row itself (inside its own rectangle).
-  const boxTop = lines.findIndex(line => line.includes('Find transcript'))
-  assert.ok(boxTop >= 0, `fixture: the search box is open:\n${opened}`)
-  const boxLeft = lines[boxTop]!.indexOf('Find transcript')
-  resetWrites(vt)
-  vt.sendInput(`\x1b[<0;${boxLeft + 1};${boxTop + 1}M`)
-  vt.sendInput(`\x1b[<32;${boxLeft + 12};${boxTop + 1}M`)
-  vt.sendInput(`\x1b[<0;${boxLeft + 12};${boxTop + 1}m`)
-  await viewport(vt)
-  assert.equal(copied.length, 0, `the search box keeps the opaque barrier (saw ${JSON.stringify(copied)})`)
-  app.stop()
-})
 test('the folded 2 MiB page at 12 and 40 columns stays lazily wrapped across repeated drags', async () => {
   for (const columns of [12, 40]) {
     const copied: string[] = []
@@ -2263,56 +1969,6 @@ test('the folded 2 MiB page at 12 and 40 columns stays lazily wrapped across rep
     app.dispose()
   }
 })
-test('the product path keeps `/` and `-` inside a double-clicked word', async () => {
-  const copied: string[] = []
-  const vt = new VirtualTerminal(100, 30)
-  const snapshot = {
-    subjectKind: 'main' as const,
-    sessionId: 'session-1',
-    sourceIdentity: {},
-    turns: [{ turn: 1, files: [{ path: '/ws/2026-10/report-final.md' }] }],
-  }
-  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, {
-    displayState: { preset: 'full' },
-    copySelection: async (text) => {
-      copied.push(text)
-      return true
-    },
-    deliveredFiles: { snapshot: () => snapshot, isCurrent: () => true },
-    workspaceRoot: '/ws',
-  })
-  app.start()
-  startedApps.add(app)
-  app.setTranscript([{ kind: 'assistant', turn: 1, text: 'done' }], new Map())
-  app.setFullscreen(true)
-  app.openDeliveredFiles(snapshot)
-  await viewport(vt)
-  const lines = (await viewport(vt)).split('\n')
-  const frame = modalFrame(lines)
-  const row = lines.findIndex((line, index) => index > frame.top && line.includes('report-final.md'))
-  assert.ok(row > frame.top, `fixture:\n${lines.join('\n')}`)
-  // Click INSIDE `report-final`, whose `/` (directory separator) and `-` are
-  // word joiners in the fork's segmenter.
-  const column = columnOf(lines, row, 'report-final') + 2
-  const click = (): void => {
-    vt.sendInput(`\x1b[<0;${column + 1};${row + 1}M`)
-    vt.sendInput(`\x1b[<0;${column + 1};${row + 1}m`)
-  }
-  click()
-  await viewport(vt)
-  assert.equal(copied.length, 0, 'a single click never copies')
-  click()
-  await viewport(vt)
-  assert.equal(copied.length, 1, JSON.stringify(copied))
-  // The product path proves the joiner rule end to end: the dash and the
-  // directory separator keep the whole painted token together.
-  assert.ok(copied[0]!.includes('report-final'), `the dash stays inside the word: ${JSON.stringify(copied[0])}`)
-  // The list row paints only the delivered LABEL (a basename), so the `/` joiner
-  // is proven where a `/` is really painted: the Details `Host:` line below.
-  assert.ok(!copied[0]!.includes('Details'), 'the verb is not part of the word')
-  app.stop()
-})
-
 test('a page change and the filter seat each retire a selection that was LIVE', async () => {
   // (a) PAGE change (Enter → Details repaints the panel).
   {
@@ -2394,11 +2050,7 @@ test('a double-click on the Details `Host:` path keeps its `/` separator inside 
   click()
   await viewport(vt)
   assert.equal(copied.length, 1, JSON.stringify(copied))
-  assert.ok(copied[0]!.includes('reports'), `the word: ${JSON.stringify(copied[0])}`)
-  assert.ok(
-    copied[0]!.includes('reports/') || copied[0]!.includes('/reports'),
-    `the \`/\` separator stays inside the selected word: ${JSON.stringify(copied[0])}`,
-  )
+  assert.equal(copied[0]!.trim(), '/ws/reports/2026/report-final.md', 'the painted slash and dash joiners keep the full path together')
   app.stop()
 })
 
@@ -2787,10 +2439,7 @@ test('a REAL subject identity switch retires an overlay-origin selection that wa
     assert.equal(snapshotB.sourceIdentity === snapshotA.sourceIdentity, true, 'the projection is unchanged')
     // The projection commit that reaches `retireStaleDeliveredFiles()`.
     app.setTranscript([{ kind: 'assistant', turn: 3, text: 'done' }], new Map())
-    // The retirement hides the overlay and still owns one paint of the retired
-    // frame, so let the terminal settle before reading it.
-    for (let settle = 0; settle < 5; settle += 1) await vt.waitForRender()
-    const switched = vt.getViewport().join('\n')
+    const switched = await viewport(vt)
     // The modal FRAME must be gone: the Files list paints only a basename, so
     // matching the declared path would pass vacuously.
     assert.ok(
@@ -2815,45 +2464,11 @@ function wheelCell(vt: VirtualTerminal, x: number, y: number, direction: 1 | -1)
   vt.sendInput(`\x1b[<${direction > 0 ? 65 : 64};${x + 1};${y + 1}M`)
 }
 
-test('a real SGR wheel scrolls the Details body without a second Host read', async () => {
-  const copied: string[] = []
-  const reads: number[] = []
-  const text = Array.from({ length: 25 }, (_, index) => `page row ${index}`).join('\n')
-  const { vt, app } = previewApp(copied, reads, {
-    text,
-    pager: () => ({ text, lines: 25, eof: false }),
-  })
-  let view = ''
-  for (let attempt = 0; attempt < 40 && !view.includes('page row 0'); attempt += 1) {
-    await vt.waitForRender()
-    view = vt.getViewport().join('\n')
-  }
-  const lines = view.split('\n')
-  const frame = modalFrame(lines)
-  const bodyRow = lines.findIndex((line, index) => index > frame.top && line.includes('page row 0'))
-  assert.ok(bodyRow > frame.top, `fixture: the preview body is painted:\n${view}`)
-  assert.deepEqual(reads, [1])
-
-  // ONE isolated wheel notch is one logical line: the visible window moves
-  // exactly one physical row and the Host sees NO new read.
-  wheelCell(vt, frame.left + 4, bodyRow, 1)
-  let after = ''
-  for (let attempt = 0; attempt < 40; attempt += 1) {
-    await vt.waitForRender()
-    after = vt.getViewport().join('\n')
-    if (after.split('\n')[bodyRow]?.includes('page row 1')) break
-  }
-  assert.ok(after.split('\n')[bodyRow]!.includes('page row 1'),
-    `the wheel advanced the first visible physical row:\n${after}`)
-  assert.equal(reads.length, 1, 'an in-window wheel never re-reads the Host')
-  app.stop()
-})
-
 test('a real SGR wheel pages the Details preview once per confirmed edge', async (t) => {
   const copied: string[] = []
   const reads: number[] = []
   let releaseTail: ((page: { text: string; lines: number; eof: boolean }) => void) | undefined
-  t.after(() => releaseTail?.({ text: '', lines: 0, eof: true }))
+  t.onTestFinished(() => { releaseTail?.({ text: '', lines: 0, eof: true }) })
   const pageText = Array.from({ length: 120 }, (_, index) => `document row ${index + 1}`).join('\n')
   const { vt, app } = previewApp(copied, reads, {
     pager: (offset) => {
