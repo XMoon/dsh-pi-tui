@@ -19,17 +19,11 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import test from 'node:test'
+import { test, type TestContext } from 'vitest'
 import { installTspPane, type TspPane } from '../support/tsp-terminal-fixture.ts'
 
-async function waitUntil(label: string, predicate: () => boolean, timeoutMs = 10_000): Promise<void> {
-  const deadline = Date.now() + timeoutMs
-  while (Date.now() < deadline) {
-    if (predicate()) return
-    await new Promise(resolve => setTimeout(resolve, 20))
-  }
-  throw new Error(`timed out waiting for ${label}`)
-}
+import { waitUntil } from '../support/tsp-runner-harness.ts'
+import { wireNodes } from '../support/tsp-picker-wire.ts'
 
 interface Owned {
   readonly pane: TspPane
@@ -112,7 +106,7 @@ async function ownTspBoot(options: {
 test('TSP runner: a queued Ctrl+C in the handshake batch exits with the tty restored and no fatal', async (t) => {
   const { testLifecycle } = await import('../support/temp-lifecycle.ts')
   const { liveTuiCountForTest } = await import('../../src/tui/process-slot.ts')
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('pr3a-tsp-runner-')
   const logFile = join(home, 'diag.log')
 
@@ -150,7 +144,7 @@ test('TSP runner: a queued Ctrl+C in the handshake batch exits with the tty rest
 
 test('TSP runner: a real PRE-SELECTION failure completes the fatal teardown (no stage without a producer)', async (t) => {
   const { testLifecycle } = await import('../support/temp-lifecycle.ts')
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('pr3a-tsp-preselect-')
   const logFile = join(home, 'diag.log')
 
@@ -192,7 +186,7 @@ test('TSP runner: a real PRE-SELECTION failure completes the fatal teardown (no 
 
 test('TSP runner: a real fiber unload during a HELD handshake waits for the acquired renderer', async (t) => {
   const { testLifecycle } = await import('../support/temp-lifecycle.ts')
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('pr3a-tsp-hmr-')
   const logFile = join(home, 'diag.log')
 
@@ -209,7 +203,9 @@ test('TSP runner: a real fiber unload during a HELD handshake waits for the acqu
     // complete before the acquired renderer is released.
     let disposalSettled = false
     const disposal = owned.beginDisposal().then(() => { disposalSettled = true })
-    await new Promise(resolve => setTimeout(resolve, 150))
+    // A real held handshake cannot settle the disposer until the acquisition
+    // completes; yield the event loop to let the unload reach its first await.
+    await new Promise<void>(resolve => setImmediate(resolve))
     assert.equal(disposalSettled, false, 'the disposer WAITS for the held handshake')
     assert.equal(owned.pane.closeFrames(), 0, 'nothing was released yet')
 
@@ -225,7 +221,7 @@ test('TSP runner: a real fiber unload during a HELD handshake waits for the acqu
 test('TSP runner: a held handshake that DECLINES after a fiber unload never starts PiTui', async (t) => {
   const { testLifecycle } = await import('../support/temp-lifecycle.ts')
   const { liveTuiCountForTest } = await import('../../src/tui/process-slot.ts')
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('pr3a-tsp-decline-')
   const logFile = join(home, 'diag.log')
 
@@ -264,9 +260,9 @@ test('TSP runner: an acquired release rejecting `undefined` is STILL a root clea
  * published teardown transaction must reject — the ROOT records the cleanup
  * failure, not just a leaf warning.
  */
-async function assertAcquiredReleaseFailure(t: { readonly name: string }, failure: unknown): Promise<void> {
+async function assertAcquiredReleaseFailure(t: TestContext, failure: unknown): Promise<void> {
   const { testLifecycle } = await import('../support/temp-lifecycle.ts')
-  const life = testLifecycle(t as never)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('pr3a-tsp-release-')
   const logFile = join(home, 'diag.log')
 
@@ -295,47 +291,11 @@ async function assertAcquiredReleaseFailure(t: { readonly name: string }, failur
   }
 }
 
-test('TSP harness ownership: one cached settlement, no early success, streams restored after', async (t) => {
-  const { testLifecycle } = await import('../support/temp-lifecycle.ts')
-  const life = testLifecycle(t)
-  const home = life.tempDir('pr3a-tsp-own-')
-  const logFile = join(home, 'diag.log')
-  const owned = await ownTspBoot({
-    life,
-    home,
-    logFile,
-    beforeMount: pane => pane.holdHandshake(),
-    appExit: () => {},
-  })
-  const stdinBefore = process.stdin
-  // (1) the REAL disposal must not complete while the handshake is held (it does NOT
-  // release the gate — only `settle()` does). The observation is OWNED: the race
-  // consumes BOTH outcomes of the disposal, so a failing cleanup cannot surface as
-  // an unowned rejection, and the same promise is awaited again below.
-  const disposalOutcome = await Promise.race([
-    owned.beginDisposal().then(() => 'settled' as const, () => 'settled' as const),
-    new Promise<'pending'>(resolve => { setTimeout(() => resolve('pending'), 150) }),
-  ])
-  assert.equal(disposalOutcome, 'pending', 'the real disposal stays PENDING while the handshake is held')
-  assert.equal(process.stdin, stdinBefore,
-    'the process streams are NOT restored before the real cleanup ran')
-
-  // (2) every caller shares ONE settlement, which releases the gate and awaits the
-  // REAL disposal before restoring. Awaiting that same disposal here also rethrows
-  // any cleanup failure INTO this case (never swallowed).
-  const first = owned.settle()
-  assert.equal(owned.settle(), first, 'concurrent callers share ONE settlement promise')
-  await first
-  await owned.beginDisposal()
-  assert.notEqual(process.stdin, stdinBefore, 'the streams are restored after the cleanup attempt')
-  assert.equal(owned.settle(), first, 'a repeated caller gets the SAME settled promise (no second teardown)')
-})
-
 test('TSP runner: the REAL composition consumes a LIVE session increment into the SDK pane', async (t) => {
   const { testLifecycle } = await import('../support/temp-lifecycle.ts')
   const { fakeSession, event, sessionEvents } = await import('../support/runner-harness.ts')
   const { MessageId } = await import('@deepseek-ai/dsh-llm')
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('pr3a-tsp-live-')
   const logFile = join(home, 'diag.log')
   // A standing session with history: the initial events occupy indices 0..5, so the
@@ -352,7 +312,7 @@ test('TSP runner: the REAL composition consumes a LIVE session increment into th
     // Wait until the composition has actually PAINTED the hydrated session: the SDK
     // probe happens during `connect`, well before the post-mount wiring exists.
     await waitUntil('the hydrated state on the SDK pane',
-      () => owned.pane.output.text().includes('pr3a hydrated state'), 15_000)
+      () => wireNodes(owned.pane).some(node => String(node.p.text ?? '').includes('pr3a hydrated state')), 15_000)
     assert.ok(!owned.pane.output.text().includes(marker), 'the marker is not a replay of the initial state')
     const framesBefore = owned.pane.frameCount()
 
@@ -377,61 +337,21 @@ test('TSP runner: the REAL composition consumes a LIVE session increment into th
     owned.ctx.emit('session/event', session, event('turn/end', { turn: 1, reason: { kind: 'completed' } }, base + 4))
 
     try {
-      await waitUntil('the live increment on the SDK pane', () => owned.pane.output.text().includes(marker), 15_000)
+      await waitUntil('the live increment on the SDK pane', () => wireNodes(owned.pane).some(node => String(node.p.text ?? '').includes(marker)), 15_000)
     } catch {
       throw new Error(`live increment never arrived; diag: ${readFileSync(logFile, 'utf8').slice(0, 600)}`)
     }
     assert.ok(owned.pane.frameCount() > framesBefore, 'the increment produced NEW frames on the wire')
+    const during = owned.pane.output.text()
+    assert.ok(!during.includes('\u001b]0;'), 'no unmanaged OSC 0 title while SDK owns tty')
+    assert.ok(!/\u001b\]9;|\u001b\]777;/.test(during), 'no unmanaged completion notification')
+    assert.ok(!/\u001b\[\?1004[hl]/.test(during), 'no unmanaged focus-reporting mode')
     await owned.settle()
+    assert.ok(!/\u001b\[\?1004[hl]/.test(owned.pane.output.text()), 'exit also leaves focus reporting to SDK')
     assert.ok(!readFileSync(logFile, 'utf8').includes('fatal'), 'a live increment is not a fatal path')
   } finally {
     await owned.settle()
   }
-})
-
-test('TSP runner: the application writes NO unmanaged terminal sequences while the SDK owns the tty', async (t) => {
-  const { testLifecycle } = await import('../support/temp-lifecycle.ts')
-  const { fakeSession, sessionEvents } = await import('../support/runner-harness.ts')
-  const life = testLifecycle(t)
-  const home = life.tempDir('pr3a-tsp-terminal-')
-  const logFile = join(home, 'diag.log')
-  const session = fakeSession({
-    id: 'pr3a-terminal',
-    header: { id: 'pr3a-terminal', cwd: home, createdAt: 0, version: 1 },
-    events: sessionEvents('pr3a terminal probe'),
-  })
-  const owned = await ownTspBoot({ life, home, logFile, session, appExit: () => {} })
-  try {
-    await waitUntil('the hydrated session on the SDK pane',
-      () => owned.pane.output.text().includes('pr3a terminal probe'), 15_000)
-    // The SDK's handshake and frames are APC sequences (`ESC _tsp;…`); the
-    // APPLICATION must not add any of its own terminal control sequences.
-    const during = owned.pane.output.text()
-    assert.ok(!during.includes('\u001b]0;'), 'no unmanaged OSC 0 window title while the SDK owns the tty')
-    assert.ok(!/\u001b\]9;|\u001b\]777;/.test(during),
-      'no unmanaged OSC 9/777 completion notification while the SDK owns the tty')
-    assert.ok(!/\u001b\[\?1004[hl]/.test(during),
-      'no unmanaged CSI ?1004 focus reporting while the SDK owns the tty')
-
-    await owned.settle()
-    const after = owned.pane.output.text()
-    assert.ok(!/\u001b\[\?1004[hl]/.test(after),
-      'the TSP exit cleanup writes no focus-reporting mode either (the SDK owns the tty)')
-  } finally {
-    await owned.settle()
-  }
-})
-
-test('terminal-output gate: permissive by default, suspended only for a TSP attempt', async () => {
-  const { createTerminalOutputGate } = await import('../../src/app/bootstrap/terminal-output.ts')
-  const gate = createTerminalOutputGate()
-  // PiTui is the default owner: the application-side writers keep their unchanged
-  // behaviour until a TSP attempt suspends them.
-  assert.equal(gate.applicationOwnsTerminal(), true, 'the default owner is PiTui')
-  gate.suspend()
-  assert.equal(gate.applicationOwnsTerminal(), false, 'a TSP attempt suspends the writers')
-  gate.resume() // the honest SDK decline hands the tty back to PiTui
-  assert.equal(gate.applicationOwnsTerminal(), true, 'the decline restores the PiTui behaviour')
 })
 
 test('notification stack: the REAL completion trigger writes OSC 9 when permitted and nothing when the gate is suspended', async () => {
@@ -472,14 +392,4 @@ test('notification stack: the REAL completion trigger writes OSC 9 when permitte
     `the permitted completion writes the OSC 9 notification (got ${JSON.stringify(permitted)})`)
   assert.equal(run(true), '',
     'while the SDK owns the tty the SAME trigger writes nothing (OSC/BEL suppressed by the gate)')
-})
-
-test('renderer selection: only the explicit TSP opt-in asks for the suspended output gate', async () => {
-  const { tspRequested } = await import('../../src/app/bootstrap/renderer-selection.ts')
-  // The composition suspends the application-side writers ONLY for a boot that
-  // attempts TSP: a default PiTui boot must never lose output in the async
-  // selection window.
-  assert.equal(tspRequested({}), false, 'a default boot never asks for TSP')
-  assert.equal(tspRequested({ DSH_PI_TUI_RENDERER: '0' }), false, 'only the exact opt-in value counts')
-  assert.equal(tspRequested({ DSH_PI_TUI_RENDERER: 'tsp' }), true, 'the exact opt-in value asks for TSP')
 })

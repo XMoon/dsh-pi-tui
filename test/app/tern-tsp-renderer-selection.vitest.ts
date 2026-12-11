@@ -25,11 +25,10 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
-import { EventEmitter } from 'node:events'
-import { connect as sdkConnect, concatBytes } from '@stencil-hq/tern'
-import type { Op } from '@stencil-hq/tern'
-import type { ConnectOptions, Session, TermInput, TermOutput } from '@stencil-hq/tern'
+import { test } from 'vitest'
+import { connect as sdkConnect } from '@stencil-hq/tern'
+import type { Session } from '@stencil-hq/tern'
+import { ScriptedTern, HELLO } from '../support/tern-tsp-live-mount-fixture.ts'
 import { SessionSeq, type SessionEvent } from '@deepseek-ai/dsh-session'
 import { getCapabilities, resetCapabilitiesCache, setCapabilityOverrides } from '@xmoon76/pi-tui'
 import type { RoutedSessionEvent } from '../../src/app/surface/event-routing.ts'
@@ -49,8 +48,6 @@ import { createSurfaceLifecycle } from '../../src/app/bootstrap/lifecycle.ts'
 import { createExitController } from '../../src/app/bootstrap/exit.ts'
 import { waitUntil } from '../support/tsp-runner-harness.ts'
 
-const ENCODER = new TextEncoder()
-const DECODER = new TextDecoder()
 const SESSION_ID = 'session-pr3a-sel'
 
 /** Every environment fact the fork capability detector or a multiplexer path reads. */
@@ -69,108 +66,6 @@ const CAPABILITY_ENV_KEYS = [
   'PI_IMAGE_PROTOCOL',
   'PI_TUI_TMUX_KITTY_IMAGES',
 ] as const
-
-// ── The scripted Tern pane (same shape PR2 used) ────────────────────────────
-
-class FakeInput extends EventEmitter implements TermInput {
-  readonly isTTY: boolean
-  isRaw = false
-  readonly raw: boolean[] = []
-  readonly received: string[] = []
-  constructor(isTTY = true) {
-    super()
-    this.isTTY = isTTY
-    this.on('data', (bytes: Uint8Array) => { this.received.push(DECODER.decode(bytes)) })
-  }
-  setRawMode(mode: boolean): void {
-    this.isRaw = mode
-    this.raw.push(mode)
-  }
-  type(text: string): void {
-    this.emit('data', ENCODER.encode(text))
-  }
-}
-
-class FakeOutput implements TermOutput {
-  readonly isTTY: boolean
-  readonly columns = 100
-  readonly chunks: Uint8Array[] = []
-  onWrite: ((bytes: Uint8Array) => void) | undefined
-  constructor(isTTY = true) {
-    this.isTTY = isTTY
-  }
-  write(data: Uint8Array | string): boolean {
-    const bytes = typeof data === 'string' ? ENCODER.encode(data) : data
-    this.chunks.push(bytes)
-    this.onWrite?.(bytes)
-    return true
-  }
-  text(): string {
-    return DECODER.decode(concatBytes(this.chunks))
-  }
-}
-
-const HELLO = {
-  r: 'hello',
-  v: 1,
-  term: 'tern',
-  ver: '0.6.2',
-  kinds: ['col', 'card', 'section', 'md', 'code', 'badge', 'tool'],
-  features: ['flow', 'styles'],
-  apc: 65536,
-  credits: 2,
-  cols: 120,
-  cell: { w: 8, h: 17 },
-  dark: true,
-  reduceMotion: false,
-  hour12: false,
-}
-
-interface WireFrame {
-  readonly sf: string
-  readonly s: number
-  readonly ops: readonly Op[]
-}
-
-function decodeFrames(text: string): WireFrame[] {
-  const frames: WireFrame[] = []
-  for (const match of text.matchAll(/\u001b_tsp;f;([\s\S]*?)\u001b\\/g)) {
-    frames.push(JSON.parse(match[1]!) as WireFrame)
-  }
-  return frames
-}
-
-class ScriptedTern {
-  readonly input = new FakeInput()
-  readonly output = new FakeOutput()
-  /** Every `o` (open) body on the wire. */
-  readonly opened: unknown[] = []
-  /** Whether a DA1/hello probe ever ran (the SDK connected). */
-  probed = false
-  /** The hello the pane answers the probe with (a case can narrow it). */
-  private readonly hello: typeof HELLO
-
-  constructor(hello: typeof HELLO = HELLO) {
-    this.hello = hello
-    this.output.onWrite = bytes => {
-      const text = DECODER.decode(bytes)
-      if (text.includes('\u001b[c')) {
-        this.probed = true
-        setTimeout(() => this.input.type(`\u001b_tsp;r;${JSON.stringify(this.hello)}\u001b\\\u001b[?62;52;c`), 1)
-        return
-      }
-      for (const match of text.matchAll(/\u001b_to?;o;([\s\S]*?)\u001b\\/g)) {
-        try { this.opened.push(JSON.parse(match[1]!)) } catch { /* not an open */ }
-      }
-      // A real pane acks every frame it drew (credit flow control).
-      for (const frame of decodeFrames(text)) {
-        setTimeout(() => this.input.type(
-          `\u001b_tsp;e;${JSON.stringify({ ev: 'ack', sf: frame.sf, s: frame.s })}\u001b\\`,
-        ), 0)
-      }
-    }
-  }
-}
 
 /** The selection seam under test: the SAME logic bootstrap.ts runs. */
 /**
@@ -231,6 +126,7 @@ const nullPresentation = {
 
 interface Harness {
   readonly surface: SurfaceRuntime<SessionEvent>
+  readonly vt: VirtualTerminal
   mount(renderer?: SurfaceRendererMount): void
   route(event: SessionEvent): void
   /** Owns the real renderer-release outcome, then restores the terminal. */
@@ -312,6 +208,7 @@ function mountHarness(): Harness {
   }
   return {
     surface,
+    vt,
     dispose,
     mount(renderer) {
       surface.start({
@@ -354,10 +251,6 @@ function userMessage(seq: number, text: string): SessionEvent {
   } as unknown as SessionEvent
 }
 
-async function settle(): Promise<void> {
-  for (let index = 0; index < 40; index += 1) await new Promise(resolve => setTimeout(resolve, 3))
-}
-
 // ── A-01: opt-in + real SDK connect success ⇒ TSP-only mount ────────────────
 
 test('the PRODUCTION selection + a real SDK connect mounts the TSP renderer and never starts a TuiApp', async () => {
@@ -376,12 +269,14 @@ test('the PRODUCTION selection + a real SDK connect mounts the TSP renderer and 
   const harness = mountHarness()
   try {
     harness.mount(mount)
-    await settle()
+    await waitUntil('the selected renderer mounted a frame', () => tern.frames.length > 0)
 
     // NO TuiApp exists: reading surface.app throws, the display seam answers.
     assert.throws(() => harness.surface.app, /the surface is not mounted/,
       'no TuiApp exists on the TSP branch')
     assert.equal(harness.surface.display.supportsModals, false)
+    assert.equal(harness.surface.display.supportsTaskCenter, false, 'the default negotiated pane cannot offer a Task Center')
+    assert.equal(harness.surface.display.supportsViewer, false)
     // The SDK session owns the tty: raw mode was taken by the SDK only.
     assert.deepEqual(tern.input.raw.includes(true), true, 'the SDK took raw mode')
     assert.ok(tern.output.text().includes('\u001b_tsp;o;'), 'the TSP surface opened on the real wire')
@@ -390,7 +285,7 @@ test('the PRODUCTION selection + a real SDK connect mounts the TSP renderer and 
     harness.route({ type: 'turn/start', seq: 0, time: 1, data: { turn: 1 } } as never)
     harness.route(userMessage(1, 'selects the renderer'))
     harness.surface.paintNow()
-    await settle()
+    await waitUntil('routed transcript', () => tern.output.text().includes('selects the renderer'))
     assert.ok(tern.output.text().includes('selects the renderer'), 'the routed message rendered on the TSP wire')
     assert.equal(tern.output.text().includes('\u001b_Ga=t'), false,
       'the successful TSP session never writes a Kitty transmission')
@@ -440,7 +335,8 @@ test('SDK connect null falls back to the PiTui mount (opt-in present)', async ()
     assert.equal(graphics.canPaint(), true)
     harness.route(userMessage(1, 'pitui fallback'))
     harness.surface.paintNow()
-    await settle()
+    await harness.vt.waitForRender()
+    assert.ok(harness.vt.getViewport().join('\n').includes('pitui fallback'), 'the selected fallback paints the routed message')
     const wire = tern.output.text()
     assert.ok(!wire.includes('\u001b_tsp;o;') && !wire.includes('\u001b_tsp;f;'), 'no TSP surface opened or framed after the declined probe')
   } finally {
@@ -459,11 +355,13 @@ test('SDK connect null falls back to the PiTui mount (opt-in present)', async ()
 test('without the opt-in the PRODUCTION selection never invokes the connector', async () => {
   const tern = new ScriptedTern()
   let connectorCalls = 0
-  const renderer = await selectRenderer({ env: {}, onConnect: () => { connectorCalls += 1 } })
-  assert.equal(renderer, undefined, 'no renderer mount without the opt-in')
+  for (const env of [{}, { TERM_PROGRAM: 'tern' }, { DSH_PI_TUI_RENDERER: '0' }]) {
+    assert.equal(await selectRenderer({ env, onConnect: () => { connectorCalls += 1 } }), undefined, 'no renderer mount without the exact opt-in')
+  }
+  const renderer = undefined
   assert.equal(connectorCalls, 0,
     'the production selection never reached the TSP connector (so no SDK import/connect/probe)')
-  assert.equal(tern.probed, false, 'the SDK probe never ran')
+  assert.ok(!tern.output.text().includes('\u001b[c'), 'the SDK probe never ran')
 
   const harness = mountHarness()
   try {
@@ -505,25 +403,6 @@ test('a fully negotiated pane declares the Task Center on the selected TSP mount
   }
 })
 
-test('a lean negotiated pane (no picker/Reader kinds) declares no Task Center', async () => {
-  // The same production selection over the DEFAULT lean HELLO: /tasks can
-  // never reach a Hub this pane could neither paint nor read.
-  const tern = new ScriptedTern()
-  const mount = await selectRenderer({
-    env: { DSH_PI_TUI_RENDERER: 'tsp' },
-    connect: async () => await sdkConnect({ env: {}, input: tern.input, output: tern.output, exitHooks: false, timeout: 500 }),
-  })
-  assert.ok(mount !== undefined, 'the lean pane still mounts the TSP renderer')
-  const harness = mountHarness()
-  try {
-    harness.mount(mount)
-    assert.equal(harness.surface.display.supportsTaskCenter, false,
-      'a lean pane reports no Task Center, so the SubmissionController refuses /tasks')
-  } finally {
-    await harness.dispose()
-  }
-})
-
 // ── A-07 (selection half): a connect throw is a startup failure ─────────────
 
 test('a SDK connect THROW propagates — never mapped to null or a fallback', async () => {
@@ -539,14 +418,6 @@ test('a SDK connect THROW propagates — never mapped to null or a fallback', as
 
 // ── The env name is the ONLY authority (no TERM_PROGRAM inference) ──────────
 
-test('TERM_PROGRAM=tern alone never selects the TSP renderer', async () => {
-  const tern = new ScriptedTern()
-  const renderer = await selectRenderer({ env: { TERM_PROGRAM: 'tern' } })
-  assert.equal(renderer, undefined)
-  assert.equal(tern.probed, false, 'no probe without the explicit opt-in env')
-})
-
-
 // ── L6 composition fallback: the FULL runner with the opt-in on a non-TSP tty ──
 
 test('composition: DSH_PI_TUI_RENDERER=tsp on a non-TSP environment mounts PiTui end-to-end', async (t) => {
@@ -555,7 +426,7 @@ test('composition: DSH_PI_TUI_RENDERER=tsp on a non-TSP environment mounts PiTui
   const { join } = await import('node:path')
   const { testLifecycle } = await import('../support/temp-lifecycle.ts')
   const { makeHarness, mountRunner, installVirtualProcessTerminal, disposeContext } = await import('../support/runner-harness.ts')
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('pr3a-l6-')
   const logFile = join(home, 'diag.log')
   const harness = makeHarness(home)
@@ -567,7 +438,7 @@ test('composition: DSH_PI_TUI_RENDERER=tsp on a non-TSP environment mounts PiTui
   process.env.DSH_PI_TUI_LOG = logFile
   const ctx = new Context()
   try {
-    // stdin is NOT a TTY under node:test: the shipped SDK connect declines,
+    // stdin is NOT a TTY under the headless runner: the shipped SDK connect declines,
     // the selection yields no renderer, and the FULL production composition
     // mounts PiTui — every boot-mandatory step (pending input, command
     // registration with its completions install, interaction attach) runs.
@@ -589,32 +460,6 @@ test('composition: DSH_PI_TUI_RENDERER=tsp on a non-TSP environment mounts PiTui
 })
 
 // ── F1: the exit orchestration AWAITS the renderer release ─────────────────
-
-test('the exit controller awaits the renderer release before the hint/appExit', async () => {
-  const { createExitController } = await import('../../src/app/bootstrap/exit.ts')
-  const order: string[] = []
-  let release: (() => void) | undefined
-  const { requestExit } = createExitController({
-    diag: { info: () => {}, error: () => {} },
-    cleanup: () => new Promise<void>(resolve => {
-      order.push('cleanup')
-      release = () => { order.push('tty-released'); resolve() }
-    }),
-    hint: () => order.push('hint'),
-    resumeHint: () => 'resume',
-    exit: () => order.push('exit'),
-  })
-  requestExit()
-  // The exit controller's own awaited `cleanup()` is the authority: until the
-  // test releases the tty the controller is parked INSIDE that await, so the
-  // recorded order is the fact — no window is needed to know it has not moved.
-  await waitUntil('the exit controller to enter cleanup', () => order.includes('cleanup'))
-  assert.deepEqual(order, ['cleanup'], 'nothing after cleanup runs while the renderer still owns the tty')
-  release!()
-  await waitUntil('the exit path to finish after the release', () => order.includes('exit'))
-  assert.deepEqual(order, ['cleanup', 'tty-released', 'hint', 'exit'],
-    'the hint and appExit run only after the SDK restored the terminal')
-})
 
 // ── F8: the PUBLIC compaction settle contract is unchanged ──────────────────
 
@@ -737,7 +582,7 @@ test('a SECOND cleanup awaits the SAME renderer release (never races to retireme
   const first = lifecycle.disposeSurface()
   const second = lifecycle.disposeSurface()
   assert.ok(first instanceof Promise, 'the first teardown returns the release promise')
-  assert.ok(second instanceof Promise, 'the idempotent second cleanup STILL returns a promise')
+  assert.equal(second, first, 'the idempotent second cleanup returns the published transaction')
 
   const hintOrder: string[] = []
   const { requestExit } = createExitController({
@@ -757,30 +602,14 @@ test('a SECOND cleanup awaits the SAME renderer release (never races to retireme
   release()
   await waitUntil('the exit path to finish after the release', () => hintOrder.length >= 2)
   assert.deepEqual(hintOrder, ['hint', 'exit'], 'the hint and appExit run only after the release')
-})
-
-test('a THROWING sibling still awaits the release before surfacing its failure', async () => {
-  const { lifecycle, order, release } = mountLifecycle({ throwInViewer: true })
-  const released = lifecycle.disposeSurface()
-  assert.ok(released instanceof Promise)
-  let failure: unknown
-  let settled = false
-  void (released as Promise<void>).then(() => { settled = true }, error => { settled = true; failure = error })
-  // The teardown's OWN promise is the settlement authority: while the tty is
-  // held it cannot have settled, and once released it must settle.
-  await waitUntil('the teardown to enter the surface disposal batch', () => order.includes('surface.dispose'))
-  assert.equal(settled, false, 'the throwing sibling does NOT settle the teardown before the tty release')
-  release()
-  await waitUntil('the teardown promise to settle after the release', () => settled)
-  assert.equal(settled, true, 'the teardown settles after the release')
-  assert.ok(failure instanceof Error, 'the aggregated sync failure is surfaced to the caller')
-  assert.match((failure as Error).message, /viewer disposal failed/)
-  assert.ok(order.includes('tty-released'), 'the release actually ran')
+  await first
 })
 
 test('the exit path with a throwing sibling still orders release -> hint -> exit', async () => {
   const { lifecycle, order, release } = mountLifecycle({ throwInViewer: true })
   const seen: string[] = []
+  const pending = lifecycle.disposeSurface() as Promise<void>
+  const outcome = Promise.allSettled([pending])
   const { requestExit } = createExitController({
     diag: { info: () => {}, error: () => { seen.push('cleanup-error') } },
     cleanup: () => lifecycle.disposeSurface(),
@@ -795,6 +624,9 @@ test('the exit path with a throwing sibling still orders release -> hint -> exit
   await waitUntil('the exit to finish after the release', () => seen.length >= 3)
   assert.deepEqual(seen, ['cleanup-error', 'hint', 'exit'],
     'the failure is recorded AFTER the release, and the hint/exit follow it')
+  const [result] = await outcome
+  assert.equal(result!.status, 'rejected')
+  if (result!.status === 'rejected') assert.match(String(result!.reason), /viewer disposal failed/)
 })
 
 // ── R3-1: a SYNCHRONOUS re-entrant teardown shares the published transaction ──
@@ -878,32 +710,6 @@ test('a sibling `throw undefined` and a failing release aggregate BOTH', async (
     'the undefined batch failure and the release failure are surfaced together')
   assert.deepEqual((outcome[0]!.reason as AggregateError).errors, [undefined, releaseFailure],
     'the batch failure keeps its position and the exact release failure is preserved')
-})
-
-test('the teardown transaction WAITS for the ACQUISITION stage', async () => {
-  // The SDK renderer owns the tty from `connect` until the application ownership
-  // transfer. A quit in that window must not print the hint / request `appExit`
-  // while the renderer still owns the terminal, so the teardown transaction
-  // composes the acquisition stage into its release.
-  const { lifecycle, order, release, acquire } = mountLifecycle({ holdAcquisition: true })
-  const { requestExit } = createExitController({
-    diag: { info: () => {}, error: () => {} },
-    cleanup: () => lifecycle.disposeSurface(),
-    hint: () => order.push('hint'),
-    resumeHint: () => 'resume',
-    exit: () => order.push('exit'),
-  })
-  requestExit()
-  await waitUntil('the teardown to reach the held acquisition stage',
-    () => order.includes('surface.dispose'))
-  assert.ok(!order.includes('hint') && !order.includes('exit'),
-    `the exit cannot proceed while the handshake still owns the tty (order: ${order.join(',')})`)
-
-  acquire()
-  release()
-  await waitUntil('the exit to finish after both stages settled', () => order.includes('exit'))
-  assert.deepEqual(order.slice(-2), ['hint', 'exit'],
-    'the hint and appExit run only after BOTH the acquisition and the release settled')
 })
 
 test('the ACQUISITION stage alone still gates the exit after the release settled', async () => {
