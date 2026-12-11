@@ -232,11 +232,10 @@ The host needs searchable, grouped, pageable, and responsively bounded pickers w
 
 - test/searchable-picker.test.ts: search, groups, paging, setFilter, and zero-match navigation
 - test/tui/model-picker.vitest.ts: /model model list exercises SearchablePicker search, grouping, identity selection, row budget, and the immediate loading/in-place hydration lifecycle
-- test/subagent-model-menu.test.ts: /settings allowlist picker exercises SearchablePicker search, provider grouping, partial failure, row budget, and mouse/focus
 - test/session-picker-loading.test.ts and picker integration coverage
 - test/session-categories.test.ts: categorized picker query carry
 - test/sessions.test.ts: PickerHandle.setItems and initialQuery
-- test/advanced-broker.test.ts and test/advanced-cordis-lifecycle.test.ts: ui.select picker lifecycle
+- test/integration/advanced-broker.vitest.ts: mounted ui.select selection, cancellation, abort and owner unload; test/extension/advanced-cordis-lifecycle.vitest.ts: imperative UI without a mounted surface settles immediately
 
 #### Upstream comparison
 
@@ -872,7 +871,7 @@ The fork serialized the upstream full color query so a late reply could never be
 
 - retired: packages/pi-tui/test/terminal-colors.test.ts now runs the upstream v1.1.0 suite verbatim against the restored implementation (no DSR/CPR sentinel, no write serialization)
 - retired: the retired serialization/sentinel tests (osc11-query.test.ts and the DA1 cross-layer describe in terminal.test.ts) were deleted rather than left asserting a mechanism that no longer exists
-- replacement coverage: the host-visible behavior the retirement kept lives in packages/pi-tui/test/terminal-background-query.test.ts (X060) and test/rendering.test.ts (X060)
+- replacement coverage: the host-visible behavior the retirement kept lives in packages/pi-tui/test/terminal-background-query.test.ts (X060) and test/app/settings-theme-boot.vitest.ts (X060)
 
 #### Upstream comparison
 
@@ -895,7 +894,7 @@ The fork serialized the upstream full color query so a late reply could never be
 #### Replacement mapping
 
 - full-query write serialization + fork sentinel -> retired; upstream queryTerminalColors is used verbatim (test: packages/pi-tui/test/terminal-colors.test.ts)
-- host theme detection over the full transaction -> X060 narrow OSC 11 background observation (test: packages/pi-tui/test/terminal-background-query.test.ts and test/rendering.test.ts)
+- host theme detection over the full transaction -> X060 narrow OSC 11 background observation (test: packages/pi-tui/test/terminal-background-query.test.ts and test/app/settings-theme-boot.vitest.ts)
 - keyboard-negotiation DA debt window -> upstream X016 count pairing, unbounded (test: packages/pi-tui/test/terminal.test.ts)
 
 #### Retirement evidence
@@ -1656,7 +1655,7 @@ The host needs single-cell fullscreen clicks for click-to-expand. Double-click s
 #### Guarding tests
 
 - packages/pi-tui/test/tui-alt-screen.test.ts: onCellClick and double-click selection
-- test/tui-app.test.ts, test/domain/transcript-rendering.vitest.ts, and test/thinking-disclosure.vitest.ts: fullscreen click-to-expand host behavior
+- test/domain/transcript-rendering.vitest.ts and test/app/thinking-disclosure.vitest.ts: fullscreen click-to-expand host behavior; test/client/transcript-tool-cards.vitest.ts: mounted transcript gesture currentness
 - packages/pi-tui/test/mouse-components.test.ts: stale overlay mouse targets — hidden overlay clicks and captured drags after hide()
 - packages/pi-tui/test/mouse-components.test.ts: stale layout mouse targets — captured drags after setLayoutRoot swap and after removing a layout node mid-gesture
 - packages/pi-tui/test/mouse-components.test.ts: stale fresh-press dispatch — removed components and replaced seat children receive no new presses, and not-yet-painted replacements receive no ghost clicks
@@ -1670,8 +1669,8 @@ The host needs single-cell fullscreen clicks for click-to-expand. Double-click s
 - test/editor-seat-non-owning.test.ts: ghost click and selection-fallback cross-repaint regressions on the production EditorSeatMount path
 - packages/pi-tui/test/tui-alt-screen.test.ts: selection press-time component snapshot lifecycle — the press snapshots the reached set and the release clears it
 - packages/pi-tui/test/tui-alt-screen.test.ts: hidden auto scrollbar track jumps on a stationary first press; in-flight selection gesture and scrollbar drag are cancelled when the pointer lands on a capturing overlay
-- test/tui-app.test.ts: press a question option → keyboard advance to the next question → release on the same cell must not activate the repainted option (onCellPress records the press-time identity; the release click rejects the question-id mismatch)
-- test/question-flow.test.ts: an inert press that repaints into the scroll-marker row must not toggle the expanded panel (the marker is a distinct semantic target via the MARKER_ROW sentinel)
+- test/tui/question-flow.vitest.ts: a QuestionFlow option press followed by keyboard navigation and repaint cannot activate a different option on release
+- test/tui/question-flow.vitest.ts: an inert press that repaints into the scroll-marker row must not toggle the expanded panel (the marker is a distinct semantic target via the MARKER_ROW sentinel)
 - packages/pi-tui/test/tui-alt-screen.test.ts: a centered SettingsList overlay that grows and moves after the press does not receive a ghost synthetic click at the original cell; a fresh press at the new row works
 - packages/pi-tui/test/tui-alt-screen.test.ts: a child nested inside a padded Box overlay root still receives the synthetic click (the painted-placement check compares the ROOT placement snapshot, not the child's padding-offset origin)
 - packages/pi-tui/test/tui-alt-screen.test.ts: a descendant that reflowed inside a stable overlay root (sibling heights changed, root bounds identical) does not receive a ghost synthetic click at the original cell; a fresh press at the new row works
@@ -2472,7 +2471,7 @@ The host virtual transcript owns paging, search, and the jump-to-latest semantic
 
 - packages/pi-tui/test/tui-alt-screen.test.ts: boundary, overscroll, page, scrollbar, search reset, and host-forced/host-consumed jump-to-end indicator
 - packages/pi-tui/test/tui-shrink.test.ts and ScrollView canScroll coverage
-- test/home-end-keys.test.ts: bundle Home/End ownership and the fullscreen jump-to-latest indicator
+- test/app/home-end-keys.vitest.ts: bundle Home/End ownership and the fullscreen jump-to-latest indicator
 - test/transcript-search-presentation.vitest.ts: host consumes the root matcher (ANSI/CJK/wrap, current vs weak style, width/text preserved)
 - packages/pi-tui/test/tui-alt-screen.test.ts: root export constructs AltScreenSearchIndex
 - test/transcript-search-performance.vitest.ts: Host per-message index lookup/result-cache reuse and rendered-line invalidation
@@ -3015,7 +3014,6 @@ Steady transcript frames should process only changed rendered line values. The h
 
 - packages/pi-tui/test/tui-render.test.ts: equal primitive-line frame and steady-frame performance regression
 - packages/pi-tui/test/render-preprocess-bench.ts: 1k-10k line benchmark
-- test/rendering.test.ts: indirect host component-array stability only; it does not prove main-screen cache identity
 - docs/perf-baseline.md: DIV cache A/B evidence (2026-10-11) — scripts/bench/div-cache-ab.mts, BASE vs NO_RAW_REUSE, 9 rounds x 11 workloads driven through the Regular screen class TuiMainScreen with a synthetic streaming component (the full TuiApp composition is not exercised): every real workload is slower without the fast path in 9/9 rounds (paired median 1.78x-176.8x; steady 10k 153.7x, over-wide rows 176.8x); corrected fixtures give 1% injected dirty 7.06x, 10% injected 2.79x, ASCII-only-visible corpus 4.35x, width cycle 80/120/160 1.60x (8/9 rounds), 100%-dirty control 1.00x — injection is per frame, so the adjacent-frame delta is about 2N%; the terminal write stream hashes identically across variants for all 11 workloads incl. kitty moves, append/shrink and width changes (32-bit FNV over every written byte, not a byte-for-byte comparison); instrumented probe: 10k steady = 10,014 lines processed and 130,000 reused over 14 frames, 0 reused at 100% dirty; asciiVisibleWidthEarlyExit 1-2% of preprocessing time; nearest-rank p95 with 9 rounds equals the maximum round
 
 #### Upstream comparison
@@ -3176,7 +3174,7 @@ Editor submission must be remappable without changing plain Input submission. Th
 - test/keybinding-integration.test.ts: anti-pollution and default restore
 - packages/pi-tui/test/keybindings.test.ts: binding registry
 - packages/pi-tui/test/keybindings.test.ts: tui.editor.cursorLineStart keeps ctrl+home while tui.altScreen.top moves to ctrl+home (the host Home/End preset contract)
-- test/home-end-keys.test.ts: both Home/End presets end to end
+- test/app/home-end-keys.vitest.ts: live editor/viewport behavior and persistence of both Home/End presets
 
 #### Upstream comparison
 
@@ -3672,7 +3670,7 @@ Fullscreen host routing must register before the viewport listener so raw captur
 
 - packages/pi-tui/test/tui-alt-screen.test.ts: default/deferred listener registration and idempotent install
 - test/unstable-interactive.test.ts and test/unstable-input.test.ts: host raw capture behavior
-- test/input-router.test.ts and test/home-end-keys.test.ts: host routing
+- test/extension/input-router.vitest.ts and test/app/home-end-keys.vitest.ts: host routing
 - Missing exhaustive raw rewrite, wheel/mouse, and semantic-scroll ordering matrix
 
 #### Upstream comparison
@@ -4541,15 +4539,15 @@ A host that resolves a same-cell click against the frame the user actually SAW n
 
 - packages/pi-tui/test/tui-alt-screen.test.ts: fires onFramePainted after each painted frame and exposes the painted box of mounted components (X054)
 - test/editor-seat-non-owning.test.ts: a click before the seat repaint reaches neither the removed editor nor the not-yet-painted occupant (ghost click)
-- test/tui-app.test.ts: fullscreen transcript click: a press cannot transfer to a repainted message (mouse parity)
-- test/tui-app.test.ts: fullscreen transcript click: a press on a local card cannot transfer to a repainted local card (per-message identity token; kind+turn is not unique for local shell cards)
-- test/tui-app.test.ts: fullscreen transcript click: a resize between press and release cannot act against the stale frame (release-time geometry guard)
-- test/tui-app.test.ts: fullscreen transcript click: a resize + repaint between press and release cannot transfer the gesture (press-frame dimensions recorded in the gesture)
-- test/focus-anchor.vitest.ts: a press on a Thought cannot transfer across a session switch (per-activity identity token + session-boundary gesture clear; turn numbers are session-local)
-- test/tui-app.test.ts: fullscreen todo: a dock press cannot run the panel action after a keyboard toggle (todo:dock vs todo:panel press identities)
-- test/tui-app.test.ts: fullscreen todo: a dock press cannot toggle the panel across a session switch (the session-boundary gesture clear in clearSessionOverrides; the generic todo identities have no object to tokenize)
-- test/tui-app.test.ts: fullscreen transcript click: a click that resolves to no cell consumes the stale latch (the identity-fence invariant is literal before every early return)
-- test/tui-app.test.ts: fullscreen todo: a session switch resets the click-coalescing window (a fresh click in the new session must never be swallowed by the old session's window)
+- test/client/transcript-tool-cards.vitest.ts: fullscreen transcript click: a press cannot transfer to a repainted message (mouse parity)
+- test/client/transcript-tool-cards.vitest.ts: fullscreen transcript click: a press on a local card cannot transfer to a repainted local card (per-message identity token; kind+turn is not unique for local shell cards)
+- test/client/transcript-tool-cards.vitest.ts: fullscreen transcript click: a resize between press and release cannot act against the stale frame (release-time geometry guard)
+- test/client/transcript-tool-cards.vitest.ts: fullscreen transcript click: a resize + repaint between press and release cannot transfer the gesture (press-frame dimensions recorded in the gesture)
+- test/tui/focus-anchor.vitest.ts: a press on a Thought cannot transfer across a session switch (per-activity identity token + session-boundary gesture clear; turn numbers are session-local)
+- test/tui/todo-surface.vitest.ts: a dock press cannot run the panel action after a keyboard toggle (todo:dock vs todo:panel press identities)
+- test/tui/todo-surface.vitest.ts: a dock press cannot toggle the panel across a session switch (the session-boundary gesture clear in clearSessionOverrides; the generic todo identities have no object to tokenize)
+- test/client/transcript-tool-cards.vitest.ts: fullscreen transcript click: a click that resolves to no cell consumes the stale latch (the identity-fence invariant is literal before every early return)
+- test/tui/todo-surface.vitest.ts: a session switch resets the click-coalescing window (a fresh click in the new session inside the old window opens the previously closed panel)
 - test/workflow-ui.vitest.ts: a workflow member press cannot transfer to the aggregate View row after a 5→6 switch (per-row semantic hit identity)
 - test/domain/transcript-rendering.vitest.ts: a PTC sub-call press cannot transfer after a sibling settle reflow (per-row semantic hit identity)
 - test/client/image-collapse.vitest.ts: an attachment press cannot transfer to a sibling after an async image growth (per-row semantic hit identity)
@@ -4743,7 +4741,7 @@ The host temporarily suppresses a set of managed overlays (a Question / Save Loc
 - test/advanced-interactive.test.ts: a plugin onFocus that mounts another overlay cannot double-adopt a child (forest invariant)
 - test/overlay-broker.test.ts: a nested mount during the mount focus keeps the logical front order
 - test/advanced-interactive.test.ts: a nested nonCapturing HUD mounted from onFocus keeps the logical front order
-- test/advanced-broker.test.ts: a component that settles from onFocus never leaks the mounted overlay
+- test/integration/advanced-broker.vitest.ts: a component that settles from onFocus never leaks the mounted overlay
 - test/advanced-interactive.test.ts: an explicit show whose onFocus mounts a nested overlay keeps its focus intent
 - test/overlay-broker.test.ts: an explicit focus whose show callback mounts a nested capture keeps the front order
 - test/overlay-broker.test.ts: a blur inside the focus callback keeps the released intent
@@ -4769,7 +4767,7 @@ The host temporarily suppresses a set of managed overlays (a Question / Save Loc
 - test/advanced-interactive.test.ts: a pending focus target blurred from its own onFocus is not installed
 - test/advanced-interactive.test.ts: a pending focus target hidden from its own onFocus is not installed
 - test/advanced-interactive.test.ts: a pending focus target closed from its own onFocus is not installed
-- test/advanced-broker.test.ts: custom: a component that settles from onBlur closes its lease exactly once
+- test/integration/advanced-broker.vitest.ts: custom: a component that settles from onBlur closes its lease exactly once
 - packages/pi-tui/test/overlay-non-capturing.test.ts: a pending target hidden via hideOverlay from onBlur is not installed
 - packages/pi-tui/test/overlay-non-capturing.test.ts: an idempotently hidden pending target is not installed
 - packages/pi-tui/test/overlay-non-capturing.test.ts: a later release of another target does not lose an earlier pending-target release
@@ -5137,8 +5135,8 @@ The host decides Dark/Light from the terminal's default BACKGROUND only. Upstrea
 #### Guarding tests
 
 - packages/pi-tui/test/terminal-background-query.test.ts: one OSC 11 query and no OSC 10/4/DA1/DSR traffic; coalesced concurrent calls; timeout then a consumed late reply; a late reply after a new observation counts as the current observation; stop() releases the pending observation; an unowned background reply landing on ANOTHER screen is consumed there; ordinary and modified keys plus other color replies still flow; a concurrent full query still records the reply
-- test/rendering.test.ts: Theme auto observes only the OSC 11 background (bright -> light, dark -> dark), COLORFGBG fallback, silent-terminal no-op, the ACTIVE screen in fullscreen, an observation that resolves before a screen switch is dropped, a late reply across a Main/Fullscreen swap in BOTH directions is never counted as user input, coalescing, shouldApply refusal, a late reply never reaches the editor, the colour opt-out issues no query, detection still works after returning from fullscreen, and a full app stop/start keeps receiving reports
-- test/rendering.test.ts: Mode 2031 follows the tracking choice across a Main/Fullscreen switch, and tracking never samples the terminal
+- test/app/settings-theme-boot.vitest.ts: narrow OSC 11 observation, bright/dark palettes, COLORFGBG fallback, silent-terminal no-op, active-screen detection, canceled observation and input isolation across Main/Fullscreen swaps in both directions, coalescing, stale observation refusal, late reply isolation, colour opt-out, return to regular, and full app stop/start live reports
+- test/app/settings-theme-boot.vitest.ts: Mode 2031 follows the tracking choice across a Main/Fullscreen switch, and tracking never samples the terminal
 - test/app/settings-theme-boot.vitest.ts: the boot wiring samples once through autoDetectTheme, enables tracking without sampling, a live scheme report only changes the theme while the preference is auto, and a live report cannot bypass the colour opt-out
 - packages/pi-tui/test/terminal-colors.test.ts: the upstream full-query suite stays verbatim and green next to the narrow seam
 
