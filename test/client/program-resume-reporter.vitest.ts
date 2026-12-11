@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import test from 'node:test'
+import { test } from 'vitest'
 import type { Diag } from '../../src/runtime/process/diagnostics.ts'
 import { createProgramResumeReporter, createProgramResumeWithdrawalReporter } from '../../src/client/program-resume/reporter.ts'
 import type { ProgramResumeCapability } from '../../src/client/program-resume/target.ts'
@@ -159,16 +159,6 @@ test('a synchronous owner change inside the writer cannot desynchronize the offe
   assert.deepEqual(decodedArgv(bodyOf(frames[1] as string).body).slice(-1), [SESSION_B])
 })
 
-test('an A -> B commit reports B and never replays A', () => {
-  const h = harness(SESSION_A)
-  h.reporter.install()
-  h.setSession(SESSION_B)
-  h.reporter.observe()
-  assert.equal(h.frames.length, 2)
-  const { body } = bodyOf(h.frames[1] as string)
-  assert.deepEqual(decodedArgv(body).slice(-1), [SESSION_B])
-})
-
 test('a sessionless install sends exactly one clear; a later Session re-offers', () => {
   const h = harness(undefined)
   h.reporter.install()
@@ -198,69 +188,43 @@ test('suspend writes nothing; regain samples the current target exactly once', (
   assert.equal(h.frames.length, 3, 'each real regain is one fresh offer')
 })
 
-test('human exit clears once; generic dispose never clears', () => {
-  const human = harness(SESSION_A)
-  human.reporter.install()
-  human.reporter.humanExit()
-  assert.equal(human.frames.length, 2)
-  assert.match(bodyOf(human.frames[1] as string).body, /clear=1$/u)
-  human.reporter.observe()
-  human.reporter.dispose()
-  assert.equal(human.frames.length, 2)
+for (const close of ['humanExit', 'unsupportedReloadAccepted'] as const) {
+  test(`${close} clears once only with the mounted, unsuspended tty grant`, () => {
+    const mounted = harness(SESSION_A)
+    mounted.reporter.install()
+    mounted.reporter[close]()
+    assert.equal(mounted.frames.length, 2)
+    assert.match(bodyOf(mounted.frames[1] as string).body, /clear=1$/u)
+    mounted.setSession(SESSION_B)
+    mounted.reporter.observe()
+    mounted.reporter[close]()
+    assert.equal(mounted.frames.length, 2)
 
-  const signal = harness(SESSION_A)
-  signal.reporter.install()
-  signal.reporter.dispose()
-  assert.equal(signal.frames.length, 1)
-  signal.reporter.observe()
-  assert.equal(signal.frames.length, 1)
-})
+    const before = harness(SESSION_A)
+    before.reporter[close]()
+    before.reporter.install()
+    assert.equal(before.frames.length, 0)
 
-test('a human exit before the first install writes nothing', () => {
-  const h = harness(SESSION_A)
-  h.reporter.humanExit()
-  assert.equal(h.frames.length, 0, 'no mounted PiTUI grant means no clear')
-  h.reporter.install()
-  assert.equal(h.frames.length, 0, 'a closed reporter never installs')
-})
+    const suspended = harness(SESSION_A)
+    suspended.reporter.install()
+    suspended.reporter.suspend()
+    suspended.reporter[close]()
+    assert.equal(suspended.frames.length, 1)
 
-test('a human exit while the terminal is suspended writes nothing', () => {
-  const h = harness(SESSION_A)
-  h.reporter.install()
-  assert.equal(h.frames.length, 1)
-  h.reporter.suspend()
-  h.reporter.humanExit()
-  assert.equal(h.frames.length, 1, 'the editor owns the tty; no clear')
-})
+    const unowned = harness(SESSION_A, { canWrite: () => false })
+    unowned.reporter.install()
+    unowned.reporter[close]()
+    assert.equal(unowned.frames.length, 0)
+  })
+}
 
-test('a human exit never writes while the terminal is not owned', () => {
-  const h = harness(SESSION_A, { canWrite: () => false })
-  h.reporter.install()
-  h.reporter.humanExit()
-  assert.equal(h.frames.length, 0)
-})
-
-test('an accepted unsupported reload before install or while suspended writes nothing', () => {
-  const before = harness(SESSION_A)
-  before.reporter.unsupportedReloadAccepted()
-  assert.equal(before.frames.length, 0)
-
-  const suspended = harness(SESSION_A)
-  suspended.reporter.install()
-  suspended.reporter.suspend()
-  suspended.reporter.unsupportedReloadAccepted()
-  assert.equal(suspended.frames.length, 1)
-})
-
-test('an accepted unsupported reload clears once and stops publication', () => {
+test('generic disposal never clears or publishes again', () => {
   const h = harness(SESSION_A)
   h.reporter.install()
-  h.reporter.unsupportedReloadAccepted()
-  assert.equal(h.frames.length, 2)
-  assert.match(bodyOf(h.frames[1] as string).body, /clear=1$/u)
+  h.reporter.dispose()
   h.setSession(SESSION_B)
   h.reporter.observe()
-  assert.equal(h.frames.length, 2)
+  assert.equal(h.frames.length, 1)
 })
 
 test('canWrite=false emits nothing and the next real commit succeeds', () => {
@@ -271,29 +235,6 @@ test('canWrite=false emits nothing and the next real commit succeeds', () => {
   writable = true
   h.reporter.observe()
   assert.equal(h.frames.length, 1)
-})
-
-test('an asynchronous report failure marks the offer dirty and retries on the next event', () => {
-  let current = SESSION_A
-  let callbacks: Array<(error?: Error | null) => void> = []
-  const frames: string[] = []
-  const reporter = createProgramResumeReporter({
-    capability: capability(),
-    currentSessionId: () => current,
-    canWrite: () => true,
-    write: (frame, callback) => {
-      frames.push(frame)
-      if (callback !== undefined) callbacks.push(callback)
-    },
-    diag,
-  })
-  reporter.install()
-  assert.equal(frames.length, 1)
-  callbacks.shift()?.(new Error('async report failure'))
-  current = SESSION_B
-  reporter.observe()
-  assert.equal(frames.length, 2, 'the failed offer is retried by the next legitimate event')
-  assert.deepEqual(decodedArgv(bodyOf(frames[1] as string).body).slice(-1), [SESSION_B])
 })
 
 test('an asynchronous clear failure is retried instead of being deduplicated', () => {

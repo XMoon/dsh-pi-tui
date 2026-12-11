@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import {
   runFirstSessionCommit,
   runForkCommit,
@@ -178,27 +178,19 @@ test('all four production commit shapes reach the reporter with the committed ow
   reporter.dispose()
 })
 
-test('coalesced notifications publish only the final committed id', async () => {
+test('coalesced ownership changes publish only the final id, then withdraw a sessionless commit once', async () => {
   const h = harness(SESSION_A)
-  assert.equal(h.frames.length, 1)
+  assert.deepEqual(h.frames.map(sessionOf), [SESSION_A])
   h.ownership.setCurrentOwner(owner('a'), SESSION_A)
   h.ownership.setCurrentOwner(owner('b'), SESSION_B)
   await scopeSettled()
-  assert.deepEqual(h.frames.slice(1).map(sessionOf), [SESSION_B])
-  h.stop()
-})
-
-test('a sessionless commit withdraws the target once and does not duplicate', async () => {
-  const h = harness(SESSION_A)
-  ordinary(h.ownership, SESSION_A)
-  await scopeSettled()
-  assert.deepEqual(h.frames.map(sessionOf), [SESSION_A])
+  assert.deepEqual(h.frames.map(sessionOf), [SESSION_A, SESSION_B])
   h.ownership.setCurrentOwner(undefined, undefined)
   await scopeSettled()
-  assert.equal(h.frames.length, 2)
-  assert.match(h.frames[1] as string, /clear=1/u)
+  assert.equal(h.frames.length, 3)
+  assert.match(h.frames[2] as string, /clear=1/u)
   h.ownership.bumpGeneration()
   await scopeSettled()
-  assert.equal(h.frames.length, 2)
+  assert.equal(h.frames.length, 3)
   h.stop()
 })

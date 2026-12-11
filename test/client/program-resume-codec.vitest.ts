@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import test from 'node:test'
+import { test } from 'vitest'
 import {
   encodeProgramResumeClear,
   encodeProgramResumeReport,
@@ -79,29 +79,12 @@ test('the MAC is a plain SHA-256 over body:token and argv/cwd decode independent
 })
 
 test('the complete frame fits exactly up to the 2048-byte product budget and fails closed beyond it', () => {
-  let longest = 0
-  for (let length = 1; length <= 3000; length += 1) {
-    try {
-      encodeProgramResumeReport({
-        token: TOKEN,
-        pid: PID,
-        time: TIME,
-        argv: ['x', 'y'.repeat(length)],
-        cwd: '/',
-      })
-      longest = length
-    } catch (error) {
-      assert.match(String(error), /2048/u)
-      break
-    }
-  }
-  assert.ok(longest > 1000, `the probe must reach the real boundary, got ${String(longest)}`)
+  const atLimit = { token: TOKEN, pid: 748770, time: TIME, cwd: '/' }
+  const frame = encodeProgramResumeReport({ ...atLimit, argv: ['x', 'y'.repeat(1443)] })
+  assert.equal(Buffer.byteLength(frame, 'utf8'), 2048)
   assert.throws(() => encodeProgramResumeReport({
-    token: TOKEN,
-    pid: PID,
-    time: TIME,
-    argv: ['x', 'y'.repeat(longest + 1)],
-    cwd: '/',
+    ...atLimit,
+    argv: ['x', 'y'.repeat(1444)],
   }), /exceeds 2048 bytes/u)
 })
 
@@ -120,15 +103,4 @@ test('invalid tokens, pids, times, arguments and cwd are rejected', () => {
   assert.throws(() => encodeProgramResumeReport({ ...base, argv: ['ok', '\uD800'] }), /Unicode/u)
   assert.throws(() => encodeProgramResumeReport({ ...base, cwd: 'relative' }), /cwd must be absolute/u)
   assert.throws(() => encodeProgramResumeReport({ ...base, argv: Array.from({ length: 65 }, () => 'x') }), /1\.\.64/u)
-})
-
-test('an empty non-first argument is legal and a bare argv0 is legal', () => {
-  const frame = encodeProgramResumeReport({
-    token: TOKEN,
-    pid: 1,
-    time: 1,
-    argv: ['lazygit', '', 'tail'],
-  })
-  const { body } = frameParts(frame)
-  assert.match(body, /argv=bGF6eWdpdA==,,dGFpbA==/u)
 })

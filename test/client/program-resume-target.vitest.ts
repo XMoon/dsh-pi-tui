@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import test, { type TestContext } from 'node:test'
+import { test, type TestContext } from 'vitest'
 import { encodeProgramResumeHandoff } from '../../src/client/program-resume/handoff.ts'
 import {
   clientProgramResumeCapability,
@@ -29,7 +29,7 @@ interface Fixture {
 }
 
 function fixture(t: TestContext): Fixture {
-  const root = testLifecycle(t).tempDir('program-resume-target-')
+  const root = testLifecycle({ after: t.onTestFinished }).tempDir('program-resume-target-')
   const home = join(root, 'dsh-home')
   const cwd = join(root, 'launch-cwd')
   const packageRoot = join(root, 'dsh-install')
@@ -116,45 +116,37 @@ test('a leading-dash or control-bearing Profile is never placed into argv', t =>
   }
 })
 
-test('the direct capability uses only the inherited token and the exact official CLI target', t => {
+test('the inherited capability builds the exact Direct and daemon targets', t => {
   const f = fixture(t)
-  const capability = directProgramResumeCapability(directInput(f, launchFrom({
+  const input = directInput(f, launchFrom({
     OSC7577_TOKEN: { value: TOKEN, source: 'process' },
-  })))
-  assert.ok(capability)
-  assert.equal(capability.token, TOKEN)
-  assert.equal(capability.facts.ownerPid, process.pid)
-  assert.equal(capability.facts.home, f.home)
-  assert.equal(capability.facts.profile, PROFILE)
-  assert.equal(capability.facts.backend, 'direct')
-  assert.equal(capability.facts.cwd, f.cwd)
-  assert.equal(capability.facts.nodePath, process.execPath)
-  assert.equal(capability.facts.cliPath, resolveOfficialCliEntry(f.installAnchor, f.entry))
-})
-
-test('the direct target is the exact frozen argv with cwd carried separately', t => {
-  const f = fixture(t)
-  const capability = directProgramResumeCapability(directInput(f, launchFrom({
-    OSC7577_TOKEN: { value: TOKEN, source: 'process' },
-  })))
-  assert.ok(capability)
-  const target = programResumeTarget(capability, SESSION)
-  assert.ok(target)
-  assert.deepEqual(target.argv, [
-    '/usr/bin/env',
-    `DSH_HOME=${f.home}`,
-    'DSH_PI_TUI_BACKEND=direct',
-    process.execPath,
-    f.entry,
-    '--profile',
-    PROFILE,
-    '--session',
-    SESSION,
-  ])
-  assert.equal(target.cwd, f.cwd)
-  assert.equal(target.ownerPid, process.pid)
-  assert.equal(programResumeTarget(capability, 'short-id'), undefined)
-  assert.equal(programResumeTarget(capability, undefined), undefined)
+  }))
+  for (const [backend, build] of [
+    ['direct', directProgramResumeCapability],
+    ['daemon', daemonProgramResumeCapability],
+  ] as const) {
+    const capability = build(input)
+    assert.ok(capability)
+    assert.deepEqual(capability, {
+      token: TOKEN,
+      facts: {
+        version: 1, ownerPid: process.pid, home: f.home,
+        profile: PROFILE, backend, cwd: f.cwd,
+        nodePath: process.execPath, cliPath: f.entry,
+      },
+    })
+    assert.deepEqual(programResumeTarget(capability, SESSION), {
+      token: TOKEN,
+      ownerPid: process.pid,
+      cwd: f.cwd,
+      argv: [
+        '/usr/bin/env', `DSH_HOME=${f.home}`, `DSH_PI_TUI_BACKEND=${backend}`,
+        process.execPath, f.entry, '--profile', PROFILE, '--session', SESSION,
+      ],
+    })
+    assert.equal(programResumeTarget(capability, 'short-id'), undefined)
+    assert.equal(programResumeTarget(capability, undefined), undefined)
+  }
 })
 
 test('a project/user .env token never grants the capability', t => {
