@@ -13,7 +13,7 @@
 
 import assert from 'node:assert/strict'
 import { createAppLifecycleGuard } from '../support/app-lifecycle-guard.ts'
-import { afterEach, test } from 'node:test'
+import { afterEach, test, vi } from 'vitest'
 import { fakeAgentModel } from '../support/agent-model-double.ts'
 import { NativeToolExecutor } from '@deepseek-ai/dsh-tool-executor-native'
 import { executeModelToolFixture } from '@deepseek-ai/dsh-tool-testkit'
@@ -121,16 +121,13 @@ class ControlledShellExecutor extends ShellExecutor {
 const { started: startedApps, disposeAll: disposeStartedApps } = createAppLifecycleGuard<TuiApp>()
 afterEach(() => {
   disposeStartedApps()
+  vi.useRealTimers()
 })
 
 const rawView = (vt: VirtualTerminal): string[] => vt.getViewport().map(stripTerminalSequences)
 const view = (vt: VirtualTerminal): string => rawView(vt).join('\n')
 const rowOf = (vt: VirtualTerminal, needle: string): number =>
   rawView(vt).findIndex(line => line.includes(needle))
-
-async function flush(rounds = 8): Promise<void> {
-  for (let index = 0; index < rounds; index += 1) await new Promise<void>(resolve => setTimeout(resolve, 0))
-}
 
 /** Paint until the predicate holds (bounded): a UI transition whose last step is
  *  a requestRender-scheduled frame (a reveal, a chrome re-measure) needs one
@@ -338,10 +335,9 @@ test('the opening row is never a Command source: only the observed label opens C
   opening.panel.handleInput('c')
   assert.deepEqual(opening.copies, [{ source: 'output', text: '', unavailable: 'output-unavailable' }],
     'no Output copy without an observation: the UNAVAILABLE reason is reported so the app can say so')
-  opening.panel.dispose()
-
-  // The SAME instance becomes eligible once the observation arrives.
-  const live = makePanel({ opening: { jobId: 'job-a', kind: 'bash', label: 'pnpm build', status: 'running' } })
+  // The same mounted panel becomes eligible when observation arrives.
+  const live = opening
+  live.copies.length = 0
   live.panel.update(observedState({ label: 'pnpm build --watch' }))
   assert.match(paint(live, 120).join('\n'), /Expand \[Tab\]/, 'an observed Output header advertises Expand [Tab]')
   live.panel.handleInput('\t')
@@ -360,8 +356,9 @@ test('C-05/C-06 the Command page owns one body and its own viewport at every bud
     harness.panel.handleInput('\t')
     const lines = paint(harness, budget.width)
     for (const line of lines) {
-      assert.ok(stripTerminalSequences(line).length <= budget.width * 2, `no over-wide row at ${budget.width}x${budget.rows}`)
+      assert.ok(visibleWidth(line) <= budget.width, `no over-wide row at ${budget.width}x${budget.rows}`)
     }
+    assert.ok(lines.length <= budget.rows, 'the panel stays inside its row grant')
     const painted = lines.join('\n')
     assert.match(stripTerminalSequences(painted), /Output \[Esc\]/, `the Command bar is pinned at ${budget.width}x${budget.rows}`)
     assert.ok(!/Copy Output \[C\]/.test(painted), 'the Output-only copy verb is absent on the Command page')
@@ -377,13 +374,14 @@ test('C-05/C-06 the Command page owns one body and its own viewport at every bud
 })
 
 test('the two pages own independent Find state, and `C` in EDIT never copies', () => {
-  const harness = makePanel(observedState({ label: 'alpha beta gamma' }))
+  const harness = makePanel(observedState({ label: 'alphac beta gamma', text: 'beta output' }))
   // Output Find.
   harness.panel.openFind()
   harness.panel.handleInput('beta')
   harness.panel.handleInput('\r')
   const outputSearch = paint(harness).join('\n')
-  assert.match(outputSearch, /Find Output:/)
+  assert.match(outputSearch, /Find Output: beta/)
+  assert.match(outputSearch, /1\/1/)
   assert.equal(harness.copies.length, 0, 'Enter only navigates')
   // `C` while a Find owns the ordinary keys is inert.
   harness.panel.handleInput('c')
@@ -402,16 +400,21 @@ test('the two pages own independent Find state, and `C` in EDIT never copies', (
   assert.equal(harness.copies.length, 0, '`C` in Command EDIT goes to the query, never the clipboard')
   harness.panel.handleInput('\x1b')
   harness.panel.handleInput('c')
-  assert.deepEqual(harness.copies, [{ source: 'command-all', text: 'alpha beta gamma' }])
+  assert.deepEqual(harness.copies, [{ source: 'command-all', text: 'alphac beta gamma' }])
   // Back to Output: its query survived, the Command query did not transfer.
   harness.panel.handleInput('\x1b')
   harness.panel.openFind()
   assert.match(paint(harness).join('\n'), /Find Output: beta/)
   harness.panel.handleInput('\x1b')
+  harness.panel.handleInput('\t')
+  harness.panel.openFind()
+  assert.match(paint(harness).join('\n'), /Find Command: alphac/)
+  harness.panel.handleInput('\x1b')
+  harness.panel.handleInput('\x1b')
   // The fork's native copy-on-select follows the SAME page switch: suspended on
   // the Command page (its exact copy must not race a word selection), restored
   // on Output.
-  assert.deepEqual(harness.nativeCopy, [false, true], 'the native copy flag follows the reading page')
+  assert.deepEqual(harness.nativeCopy, [false, true, false, true], 'the native copy flag follows the reading page')
   harness.panel.dispose()
 })
 
@@ -472,35 +475,41 @@ test('C-16/C-06 an Output Follow/PAUSED position survives a round trip through t
   const harness = startApp()
   await openFirstJob(harness)
   const text = Array.from({ length: 80 }, (_, index) => `line ${String(index).padStart(3, '0')}`).join('\n')
-  harness.tasks.observation.latest()!.emit({ label: 'echo hello', text })
+  const label = Array.from({ length: 80 }, (_, index) => `cmd-${String(index).padStart(3, '0')}`).join('\n')
+  harness.tasks.observation.latest()!.emit({ label, text })
   await harness.vt.waitForRender()
-  await flush(2)
   // Follow on: the newest retained row is visible.
   assert.match(view(harness.vt), /Follow on/)
   assert.ok(bodyRow(harness.vt, 'line 079') >= 0)
   // Pause with PageUp and remember the topmost visible retained row.
   harness.vt.sendInput('\x1b[5~')
   await harness.vt.waitForRender()
-  await flush(2)
   assert.match(view(harness.vt), /Follow paused/)
   const pausedTop = firstBodyLine(harness.vt)
   assert.notEqual(pausedTop, '', `the paused body must still paint retained rows:\n${view(harness.vt)}`)
   // Round trip through the Command page: scrolling THERE must not touch Output.
   await openCommand(harness)
   assert.equal(rowOf(harness.vt, 'line 079'), -1, 'the Output body is not painted on the Command page')
+  const commandTop = firstRowMatching(harness.vt, /^cmd-\d{3}/)
+  assert.equal(commandTop, 'cmd-000')
   harness.vt.sendInput('\x1b[6~')
   await harness.vt.waitForRender()
+  assert.notEqual(firstRowMatching(harness.vt, /^cmd-\d{3}/), commandTop)
   harness.vt.sendInput('\x1b')
   await harness.vt.waitForRender()
-  await flush(2)
   assert.match(view(harness.vt), /Follow paused/, 'the Output page never re-arms Follow')
   assert.equal(firstBodyLine(harness.vt), pausedTop, 'the Output viewport is exactly where the user left it')
   // Physical End on the Output page is still the ONLY Follow re-arm.
   harness.vt.sendInput('\x1b[F')
   await harness.vt.waitForRender()
-  await flush(2)
   assert.match(view(harness.vt), /Follow on/)
   assert.ok(bodyRow(harness.vt, 'line 079') >= 0, 'the newest retained row is followed again')
+  await openCommand(harness)
+  harness.tasks.observation.latest()!.emit({ text: `${text}\nline 080` })
+  harness.vt.sendInput('\x1b')
+  await harness.vt.waitForRender()
+  assert.match(view(harness.vt), /Follow on/)
+  assert.ok(bodyRow(harness.vt, 'line 080') >= 0)
 })
 
 test('the header click must re-prove the same painted target; a narrowed button has no target', async () => {
@@ -508,7 +517,6 @@ test('the header click must re-prove the same painted target; a narrowed button 
   await openFirstJob(harness)
   harness.tasks.observation.latest()!.emit({ label: 'echo one' })
   await harness.vt.waitForRender()
-  await flush(2)
   const headingRow = bodyRow(harness.vt, 'Expand [Tab]')
   const expandCol = cellIndexOf(rawView(harness.vt)[headingRow]!, 'Expand [Tab]') + 2
   // Press on Expand [Tab], update with ANOTHER label, release on the same cell:
@@ -517,36 +525,33 @@ test('the header click must re-prove the same painted target; a narrowed button 
   harness.tasks.observation.latest()!.emit({ label: 'echo two' })
   await harness.vt.waitForRender()
   release(harness.vt, headingRow, expandCol)
-  await flush(4)
+  await harness.vt.waitForRender()
   assert.ok(!/Copy All \[C\]/.test(view(harness.vt)), 'a ghost click must not open a Command page')
   // Press + release on the SAME painted target DOES open it (use a neighboring
   // cell inside the same span so fork clickCount is 1 rather than a rapid double-click).
   press(harness.vt, headingRow, expandCol + 1)
   release(harness.vt, headingRow, expandCol + 1)
   await harness.vt.waitForRender()
-  await flush(2)
   assert.match(view(harness.vt), /Copy All \[C\]/)
 
   // A 4-row Command frame has no summary grant, so Copy All [C] moves to the
   // Action Bar (never duplicated on a frame that has both).
   harness.vt.resize(80, 4)
   await harness.vt.waitForRender()
-  await flush(2)
   assert.match(rawView(harness.vt).at(-1)!, /Copy All \[C\]/, 'Action Bar carries Copy All [C] when heading has no grant')
 
   // At 12 columns neither heading nor Action Bar can paint complete Copy All [C]:
   // no partial/ghost target survives, while `c` stays reachable.
   harness.vt.resize(12, 24)
   await harness.vt.waitForRender()
-  await flush(2)
   assert.ok(!/Copy All \[C\]/.test(view(harness.vt)), 'the button is not painted at 12 columns')
   const titleRow = bodyRow(harness.vt, 'Full')
   press(harness.vt, titleRow, 5)
   release(harness.vt, titleRow, 5)
-  await flush(4)
+  await harness.vt.waitForRender()
   assert.deepEqual(harness.copied, [], 'the clipped affordance leaves no click target')
   harness.vt.sendInput('c')
-  await flush(4)
+  await harness.vt.waitForRender()
   assert.deepEqual(harness.copied, ['echo two'], '`c` stays reachable')
 })
 
@@ -556,7 +561,6 @@ test('the Command reader selection overlays its search highlight without changin
   const label = 'echo needle value'
   harness.tasks.observation.latest()!.emit({ label })
   await harness.vt.waitForRender()
-  await flush(2)
   await openCommand(harness)
 
   harness.vt.sendInput('/')
@@ -564,7 +568,6 @@ test('the Command reader selection overlays its search highlight without changin
   harness.vt.sendInput('needle')
   harness.vt.sendInput('\r')
   await harness.vt.waitForRender()
-  await flush(2)
 
   const row = bodyRow(harness.vt, label)
   const original = rawView(harness.vt)[row]!
@@ -577,7 +580,6 @@ test('the Command reader selection overlays its search highlight without changin
   drag(harness.vt, row, startCol + 'needle'.length - 1)
   release(harness.vt, row, startCol + 'needle'.length - 1)
   await harness.vt.waitForRender()
-  await flush(2)
 
   const selectedRow = bodyRow(harness.vt, label)
   const selected = rawView(harness.vt)[selectedRow]!
@@ -592,7 +594,6 @@ test('a changed label or a resize cancels the gesture instead of copying stale o
   await openFirstJob(harness)
   harness.tasks.observation.latest()!.emit({ label: 'abcdef' })
   await harness.vt.waitForRender()
-  await flush(2)
   await openCommand(harness)
   const row = bodyRow(harness.vt, 'abcdef')
   // A REAL gesture, then the official label changes before the release: the old
@@ -601,19 +602,24 @@ test('a changed label or a resize cancels the gesture instead of copying stale o
   drag(harness.vt, row, 3)
   harness.tasks.observation.latest()!.emit({ label: 'zyxwvu' })
   await harness.vt.waitForRender()
-  await flush(2)
   release(harness.vt, row, 3)
-  await flush(4)
+  await harness.vt.waitForRender()
   assert.deepEqual(harness.copied, [], 'a label change cancels the in-flight selection')
   // A resize has no proven column mapping either.
-  press(harness.vt, row, 0)
-  drag(harness.vt, row, 3)
+  const replacementRow = bodyRow(harness.vt, 'zyxwvu')
+  press(harness.vt, replacementRow, 0)
+  drag(harness.vt, replacementRow, 3)
   harness.vt.resize(100, 30)
   await harness.vt.waitForRender()
-  await flush(2)
-  release(harness.vt, row, 3)
-  await flush(4)
+  release(harness.vt, replacementRow, 3)
+  await harness.vt.waitForRender()
   assert.deepEqual(harness.copied, [], 'a resize cancels the selection rather than re-mapping columns')
+  const resizedRow = bodyRow(harness.vt, 'zyxwvu')
+  press(harness.vt, resizedRow, 0)
+  drag(harness.vt, resizedRow, 3)
+  release(harness.vt, resizedRow, 3)
+  await harness.vt.waitForRender()
+  assert.deepEqual(harness.copied, ['zyxw'], 'fresh gesture after resize remains usable')
 })
 
 // ── L6: the real TuiApp + TaskRuntime + native SGR mouse ───────────────────
@@ -784,7 +790,6 @@ async function openFirstJob(harness: AppHarness): Promise<void> {
 async function openCommand(harness: AppHarness): Promise<void> {
   harness.vt.sendInput('\t')
   await harness.vt.waitForRender()
-  await flush(2)
 }
 
 const bodyRow = (vt: VirtualTerminal, needle: string): number => {
@@ -840,48 +845,25 @@ const release = (vt: VirtualTerminal, row: number, col: number): void => {
   vt.sendInput(`\x1b[<0;${col + 1};${row + 1}m`)
 }
 
-test('the official Bash label reaches the Command page and Copy All copies it exactly once', async () => {
-  const harness = startApp()
-  await openFirstJob(harness)
-  const label = '  pnpm build --watch --filter @xmoon76/dsh-pi-tui  \n'
-  harness.tasks.observation.latest()!.emit({ label })
-  await harness.vt.waitForRender()
-  await flush(2)
-  assert.equal(harness.tasks.observation.records.length, 1, 'ONE observer for the opened Job')
-
-  // Reachable by the `Tab` page toggle.
-  await openCommand(harness)
-  assert.match(view(harness.vt), /Copy All \[C\]/)
-
-  harness.vt.sendInput('c')
-  await flush(4)
-  assert.deepEqual(harness.copied, [label], 'Copy All sends the ORIGINAL label, whitespace and trailing LF included')
-  assert.equal(harness.notices.at(-1), 'Copy sent')
-  assert.equal(harness.tasks.observation.records.length, 1, 'a Command copy never opens a second observer')
-  assert.equal(harness.tasks.observation.latest()!.closes, 0, 'the copy never releases the observer')
-})
-
 test('the header Expand click opens the Command page, and Copy All clicks copy the original', async () => {
   const harness = startApp()
   await openFirstJob(harness)
   const label = 'echo hello\nworld'
   harness.tasks.observation.latest()!.emit({ label })
   await harness.vt.waitForRender()
-  await flush(2)
   const headingRow = bodyRow(harness.vt, 'Expand [Tab]')
   const expandCol = cellIndexOf(rawView(harness.vt)[headingRow]!, 'Expand [Tab]') + 2
   // A REAL same-cell click through the native SGR path.
   press(harness.vt, headingRow, expandCol)
   release(harness.vt, headingRow, expandCol)
   await harness.vt.waitForRender()
-  await flush(2)
   assert.match(view(harness.vt), /Copy All \[C\]/, 'the header Expand click opens the Command page')
   // Click the painted `Copy All [C]` button itself.
   const buttonRow = bodyRow(harness.vt, 'Copy All [C]')
   const buttonCol = rawView(harness.vt)[buttonRow]!.indexOf('Copy All [C]')
   press(harness.vt, buttonRow, buttonCol + 2)
   release(harness.vt, buttonRow, buttonCol + 2)
-  await flush(4)
+  await harness.vt.waitForRender()
   assert.deepEqual(harness.copied, [label], 'the painted button copies the ORIGINAL label')
   // UX §6.4: while Find is active on Command, Copy All [C] is hidden/disabled
   // so Find owns the workspace cleanly without hidden business actions firing.
@@ -890,17 +872,15 @@ test('the header Expand click opens the Command page, and Copy All clicks copy t
   await harness.vt.waitForRender()
   harness.vt.sendInput('hello')
   await harness.vt.waitForRender()
-  await flush(2)
   assert.match(view(harness.vt), /Find Command: hello/, 'the Command query is being edited')
   assert.ok(!/Copy All \[C\]/.test(view(harness.vt)), 'Copy All [C] is hidden while Find is active')
   press(harness.vt, buttonRow, buttonCol + 2)
   release(harness.vt, buttonRow, buttonCol + 2)
-  await flush(4)
+  await harness.vt.waitForRender()
   assert.deepEqual(harness.copied, [], 'clicking the old Copy All cell while Find is active does nothing')
   // The Search Input still owns the keyboard: the next character edits the query.
   harness.vt.sendInput('!')
   await harness.vt.waitForRender()
-  await flush(2)
   assert.match(view(harness.vt), /Find Command: hello!/, 'the inert click never stole the search input focus')
 })
 
@@ -993,7 +973,7 @@ for (const producer of [
       const buttonCol = rawView(harness.vt)[buttonRow]!.indexOf('Copy All [C]')
       press(harness.vt, buttonRow, buttonCol + 2)
       release(harness.vt, buttonRow, buttonCol + 2)
-      await flush(4)
+      await harness.vt.waitForRender()
       assert.deepEqual(harness.copied, [command], 'Direct observation and the real Command Copy All sink preserve every source byte')
       assert.equal(harness.notices.at(-1), 'Copy sent')
     } finally {
@@ -1010,7 +990,6 @@ test('a real SGR press→drag→release copies the exact original half-open rang
   const label = 'abc\ndef'
   harness.tasks.observation.latest()!.emit({ label })
   await harness.vt.waitForRender()
-  await flush(2)
   await openCommand(harness)
   const first = bodyRow(harness.vt, 'abc')
   const second = bodyRow(harness.vt, 'def')
@@ -1018,7 +997,7 @@ test('a real SGR press→drag→release copies the exact original half-open rang
   press(harness.vt, first, 0)
   drag(harness.vt, second, 0)
   release(harness.vt, second, 0)
-  await flush(4)
+  await harness.vt.waitForRender()
   assert.deepEqual(harness.copied, ['abc\nd'], 'the forward drag keeps the original hard break')
   harness.copied.length = 0
   // Backward: press on `d`, drag back onto `c`. The range is SYMMETRIC: the
@@ -1028,41 +1007,39 @@ test('a real SGR press→drag→release copies the exact original half-open rang
   press(harness.vt, second, 0)
   drag(harness.vt, first, 2)
   release(harness.vt, first, 2)
-  await flush(4)
+  await harness.vt.waitForRender()
   assert.deepEqual(harness.copied, ['c\nd'], 'the backward drag includes the pressed grapheme')
   harness.copied.length = 0
   // The two directions over one line are byte-identical (plan §2: `a -> c` and
   // `c -> a` both copy `abc`).
   harness.tasks.observation.latest()!.emit({ label: 'abc' })
   await harness.vt.waitForRender()
-  await flush(2)
   const single = bodyRow(harness.vt, 'abc')
   press(harness.vt, single, 0)
   drag(harness.vt, single, 2)
   release(harness.vt, single, 2)
-  await flush(4)
+  await harness.vt.waitForRender()
   assert.deepEqual(harness.copied, ['abc'], 'a -> c copies abc')
   harness.copied.length = 0
   press(harness.vt, single, 2)
   drag(harness.vt, single, 0)
   release(harness.vt, single, 0)
-  await flush(4)
+  await harness.vt.waitForRender()
   assert.deepEqual(harness.copied, ['abc'], 'c -> a copies the SAME bytes')
   harness.copied.length = 0
   harness.tasks.observation.latest()!.emit({ label })
   await harness.vt.waitForRender()
-  await flush(2)
   // A plain click (press + release on one cell) copies NOTHING.
   press(harness.vt, first, 1)
   release(harness.vt, first, 1)
-  await flush(4)
+  await harness.vt.waitForRender()
   assert.deepEqual(harness.copied, [], 'a click is not a copy')
   // A drag that ends BELOW the body (on the Action Bar row) is clamped to the
   // body's own last visible row and stays inside the Command body.
   press(harness.vt, first, 0)
   drag(harness.vt, bodyRow(harness.vt, 'Output [Esc]'), 10)
   release(harness.vt, bodyRow(harness.vt, 'Output [Esc]'), 10)
-  await flush(4)
+  await harness.vt.waitForRender()
   assert.deepEqual(harness.copied, [label], 'the captured gesture stays inside the Command body')
 })
 
@@ -1072,7 +1049,6 @@ test('a drag on a TAB and on CJK copies the ORIGINAL characters, not the painted
   const label = 'a\tb 中文'
   harness.tasks.observation.latest()!.emit({ label })
   await harness.vt.waitForRender()
-  await flush(2)
   await openCommand(harness)
   // `中文` is unique to the body row: the Job identity header also contains a
   // stray `a`, so the anchor must be located by content the body owns.
@@ -1081,14 +1057,14 @@ test('a drag on a TAB and on CJK copies the ORIGINAL characters, not the painted
   press(harness.vt, row, 1)
   drag(harness.vt, row, 2)
   release(harness.vt, row, 2)
-  await flush(4)
+  await harness.vt.waitForRender()
   assert.deepEqual(harness.copied, ['\t'], 'a TAB cell copies the single original tab')
   harness.copied.length = 0
   // `b 中文`: cells 4..5 `b`, 5..6 space, 6..8 `中`, 8..10 `文`.
   press(harness.vt, row, 4)
   drag(harness.vt, row, 8)
   release(harness.vt, row, 8)
-  await flush(4)
+  await harness.vt.waitForRender()
   assert.deepEqual(harness.copied, ['b 中文'], 'a wide grapheme is never cut in half')
 })
 
@@ -1098,8 +1074,8 @@ test('edge auto-scroll follows the fork gesture: drag to the visible edge row, s
   const label = Array.from({ length: 120 }, (_, index) => `cmd-${String(index).padStart(3, '0')}`).join('\n')
   harness.tasks.observation.latest()!.emit({ label })
   await harness.vt.waitForRender()
-  await flush(2)
   await openCommand(harness)
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
   const barRow = bodyRow(harness.vt, 'Output [Esc]')
   const topRow = bodyRow(harness.vt, 'cmd-000')
   assert.equal(lastRowMatching(harness.vt, /^cmd-\d{3}/), 'cmd-019',
@@ -1107,21 +1083,23 @@ test('edge auto-scroll follows the fork gesture: drag to the visible edge row, s
   // plan §6 rule 1: a press only anchors. Holding a press on the last visible
   // row must NOT start the timer.
   press(harness.vt, barRow - 1, 0)
-  await new Promise<void>(resolve => setTimeout(resolve, 200))
+  await vi.advanceTimersByTimeAsync(200)
+  await harness.vt.waitForRender()
   assert.equal(firstRowMatching(harness.vt, /^cmd-\d{3}/), 'cmd-000',
     'a press without a drag never auto-scrolls')
   release(harness.vt, barRow - 1, 0)
-  await flush(2)
+  await harness.vt.waitForRender()
   // plan §6 rule 2: once the gesture has dragged, reaching the visible LAST row
   // scrolls, and the selection grows over rows that were not visible at press.
   press(harness.vt, topRow, 0)
   const lastVisibleCmd = bodyRow(harness.vt, lastRowMatching(harness.vt, /^cmd-\d{3}/))
   drag(harness.vt, lastVisibleCmd, 0)
-  await new Promise<void>(resolve => setTimeout(resolve, 300))
+  await vi.advanceTimersByTimeAsync(300)
+  await harness.vt.waitForRender()
   assert.notEqual(firstRowMatching(harness.vt, /^cmd-\d{3}/), 'cmd-000',
     'the visible LAST row starts the downward edge scroll')
   release(harness.vt, lastVisibleCmd, 0)
-  await flush(4)
+  await harness.vt.waitForRender()
   assert.equal(harness.copied.length, 1, 'the auto-scrolled gesture still copies once')
   const grown = harness.copied[0]!
   assert.ok(grown.startsWith('cmd-000'), 'the gesture keeps its original anchor')
@@ -1132,7 +1110,8 @@ test('edge auto-scroll follows the fork gesture: drag to the visible edge row, s
   harness.copied.length = 0
   // plan §6 rule 7: a release ends the gesture — no further scrolling happens.
   const afterRelease = firstRowMatching(harness.vt, /^cmd-\d{3}/)
-  await new Promise<void>(resolve => setTimeout(resolve, 200))
+  await vi.advanceTimersByTimeAsync(200)
+  await harness.vt.waitForRender()
   assert.equal(firstRowMatching(harness.vt, /^cmd-\d{3}/), afterRelease, 'a release stops the edge timer')
 
   // plan §6 rule 6: against a document short enough to reach the real end, the
@@ -1140,24 +1119,24 @@ test('edge auto-scroll follows the fork gesture: drag to the visible edge row, s
   const short = Array.from({ length: 30 }, (_, index) => `row-${String(index).padStart(2, '0')}`).join('\n')
   harness.tasks.observation.latest()!.emit({ label: short })
   await harness.vt.waitForRender()
-  await flush(2)
   // A new (shorter) document keeps the Command viewport: Home returns to its
   // first row so the boundary phase starts from a known position.
   harness.vt.sendInput('\x1b[H')
   await harness.vt.waitForRender()
-  await flush(2)
   press(harness.vt, bodyRow(harness.vt, 'row-00'), 0)
   // Release a cell inside the last VISIBLE row's own text, so the inclusive end
   // alignment covers that whole row.
   const lastVisibleShort = bodyRow(harness.vt, lastRowMatching(harness.vt, /^row-\d{2}/))
   drag(harness.vt, lastVisibleShort, 5)
-  await new Promise<void>(resolve => setTimeout(resolve, 700))
+  await vi.advanceTimersByTimeAsync(700)
+  await harness.vt.waitForRender()
   const atBoundary = firstRowMatching(harness.vt, /^row-\d{2}/)
-  await new Promise<void>(resolve => setTimeout(resolve, 250))
+  await vi.advanceTimersByTimeAsync(250)
+  await harness.vt.waitForRender()
   assert.equal(firstRowMatching(harness.vt, /^row-\d{2}/), atBoundary,
     'the timer stops once the viewport can no longer move')
   release(harness.vt, lastVisibleShort, 5)
-  await flush(4)
+  await harness.vt.waitForRender()
   const bounded = harness.copied[0]!
   assert.ok(bounded.endsWith('row-29'), 'the boundary hold reached the LAST document row')
   assert.equal(bounded, short.slice(0, bounded.length), 'and it is still one contiguous original range')
@@ -1166,29 +1145,17 @@ test('edge auto-scroll follows the fork gesture: drag to the visible edge row, s
   const viewTop = bodyRow(harness.vt, firstRowMatching(harness.vt, /^row-\d{2}/))
   press(harness.vt, bodyRow(harness.vt, lastRowMatching(harness.vt, /^row-\d{2}/)), 3)
   drag(harness.vt, viewTop, 3)
-  await new Promise<void>(resolve => setTimeout(resolve, 250))
+  await vi.advanceTimersByTimeAsync(250)
+  await harness.vt.waitForRender()
   assert.notEqual(firstRowMatching(harness.vt, /^row-\d{2}/), atBoundary,
     'the visible FIRST row scrolls the Command viewport back up')
   release(harness.vt, viewTop, 3)
-  await flush(4)
+  await harness.vt.waitForRender()
   harness.copied.length = 0
   // The Output page's own state is untouched by any of this.
   harness.vt.sendInput('\x1b')
   await harness.vt.waitForRender()
-  await flush(2)
   assert.match(view(harness.vt), /Follow on/, 'the Output follow state is untouched')
-})
-
-test('the Output page copies the trigger-moment retained text, never the Command source', async () => {
-  const harness = startApp()
-  await openFirstJob(harness)
-  harness.tasks.observation.latest()!.emit({ label: 'echo hello', text: 'retained\n tail  ' })
-  await harness.vt.waitForRender()
-  await flush(2)
-  harness.vt.sendInput('c')
-  await flush(4)
-  assert.deepEqual(harness.copied, ['retained\n tail  '], 'the Output copy keeps the retained bytes verbatim')
-  assert.equal(harness.notices.at(-1), 'Copy sent')
 })
 
 test('the clipboard settlement is honest: false/rejection report failure, and a stale Job never notifies', async () => {
@@ -1196,24 +1163,23 @@ test('the clipboard settlement is honest: false/rejection report failure, and a 
   await openFirstJob(harness)
   harness.tasks.observation.latest()!.emit({ label: 'echo hello', text: 'tail' })
   await harness.vt.waitForRender()
-  await flush(2)
   // A strategy that reports failure.
   let result = false
   ;(harness.app as unknown as { copySelection?: (text: string) => Promise<boolean> }).copySelection =
     async () => result
   harness.vt.sendInput('c')
-  await flush(4)
+  await harness.vt.waitForRender()
   assert.equal(harness.notices.at(-1), 'Copy failed', 'a false result is reported as a failure')
   result = true
   harness.copied.length = 0
   harness.vt.sendInput('c')
-  await flush(4)
+  await harness.vt.waitForRender()
   assert.equal(harness.notices.at(-1), 'Copy sent')
   // A rejection is a failure, not a silent success.
   ;(harness.app as unknown as { copySelection?: (text: string) => Promise<boolean> }).copySelection =
     async () => { throw new Error('no clipboard backend') }
   harness.vt.sendInput('c')
-  await flush(4)
+  await harness.vt.waitForRender()
   assert.equal(harness.notices.at(-1), 'Copy failed')
   // A copy that settles AFTER the workspace closed must be silent.
   const before = harness.notices.length
@@ -1221,10 +1187,11 @@ test('the clipboard settlement is honest: false/rejection report failure, and a 
   ;(harness.app as unknown as { copySelection?: (text: string) => Promise<boolean> }).copySelection =
     () => new Promise<boolean>(resolve => { settle = resolve })
   harness.vt.sendInput('c')
+  await vi.waitFor(() => assert.ok(settle, 'clipboard delivery actually started'))
   harness.vt.sendInput('\x1b')
   await harness.vt.waitForRender()
-  settle?.(true)
-  await flush(6)
+  settle!(true)
+  await harness.vt.waitForRender()
   assert.equal(harness.notices.length, before, 'a stale settlement never notifies a newer viewer')
 })
 
@@ -1235,7 +1202,6 @@ test('Command Copy All keeps the trigger label when the observation changes befo
   const replacementLabel = 'printf different command'
   harness.tasks.observation.latest()!.emit({ label: triggerLabel, text: 'retained output' })
   await harness.vt.waitForRender()
-  await flush(2)
   await openCommand(harness)
 
   let settle: ((value: boolean) => void) | undefined
@@ -1247,17 +1213,16 @@ test('Command Copy All keeps the trigger label when the observation changes befo
   }
   try {
     harness.vt.sendInput('c')
-    await flush(4)
+    await harness.vt.waitForRender()
     assert.equal(delivered, triggerLabel, 'Copy All receives the original command bytes before delivery awaits')
 
     harness.tasks.observation.latest()!.emit({ label: replacementLabel })
     await harness.vt.waitForRender()
-    await flush(2)
     assert.ok(view(harness.vt).includes(replacementLabel), 'the newer source reaches the live Command document')
     assert.equal(delivered, triggerLabel, 'the held clipboard request stays bound to its trigger-moment source')
 
     settle?.(true)
-    await flush(6)
+    await harness.vt.waitForRender()
     assert.equal(harness.notices.at(-1), 'Copy sent')
   } finally {
     settle?.(false)
@@ -1271,7 +1236,6 @@ test('Output Copy keeps the trigger snapshot while clipboard delivery is pending
   const replacementText = 'new retained snapshot\n'
   harness.tasks.observation.latest()!.emit({ label: 'echo hello', text: triggerText })
   await harness.vt.waitForRender()
-  await flush(2)
 
   let settle: ((value: boolean) => void) | undefined
   let delivered: string | undefined
@@ -1282,17 +1246,16 @@ test('Output Copy keeps the trigger snapshot while clipboard delivery is pending
   }
   try {
     harness.vt.sendInput('c')
-    await flush(4)
+    await harness.vt.waitForRender()
     assert.equal(delivered, triggerText, 'Output Copy receives the exact retained bytes at trigger time')
 
     harness.tasks.observation.latest()!.emit({ text: replacementText })
     await harness.vt.waitForRender()
-    await flush(2)
     assert.ok(view(harness.vt).includes('new retained snapshot'), 'the newer retained snapshot reaches the live Output view')
     assert.equal(delivered, triggerText, 'the held clipboard request does not reread the newer snapshot')
 
     settle?.(true)
-    await flush(6)
+    await harness.vt.waitForRender()
     assert.equal(harness.notices.at(-1), 'Copy sent')
   } finally {
     settle?.(false)
@@ -1304,7 +1267,6 @@ test('leaving the workspace releases the observer exactly once and leaves no ges
   await openFirstJob(harness)
   harness.tasks.observation.latest()!.emit({ label: 'abc\ndef\nghi' })
   await harness.vt.waitForRender()
-  await flush(2)
   await openCommand(harness)
   const row = bodyRow(harness.vt, 'abc')
   press(harness.vt, row, 0)
@@ -1313,35 +1275,13 @@ test('leaving the workspace releases the observer exactly once and leaves no ges
   harness.vt.sendInput('\x1b')
   await harness.vt.waitForRender()
   release(harness.vt, row + 1, 1)
-  await flush(4)
+  await harness.vt.waitForRender()
   assert.deepEqual(harness.copied, [], 'a gesture cancelled by the page switch never copies')
   assert.equal(harness.tasks.observation.latest()!.closes, 0, 'the page switch never releases the observer')
   // Esc again leaves the workspace and releases the observer exactly once.
   harness.vt.sendInput('\x1b')
   await harness.vt.waitForRender()
-  await flush(2)
   assert.equal(harness.tasks.observation.latest()!.closes, 1, 'the workspace exit releases the observer exactly once')
-})
-
-test('an Output Follow (tail) survives a round trip through the Command page', async () => {
-  const harness = startApp()
-  await openFirstJob(harness)
-  const text = Array.from({ length: 80 }, (_, index) => `line ${String(index).padStart(3, '0')}`).join('\n')
-  harness.tasks.observation.latest()!.emit({ label: 'echo hello', text })
-  await harness.vt.waitForRender()
-  await flush(2)
-  const tailRow = bodyRow(harness.vt, 'line 079')
-  await openCommand(harness)
-  // The Command page never shows the Output body.
-  assert.equal(rowOf(harness.vt, 'line 079'), -1, 'the Output body is not painted on the Command page')
-  harness.vt.sendInput('\x1b')
-  await harness.vt.waitForRender()
-  assert.equal(bodyRow(harness.vt, 'line 079'), tailRow, 'the Output tail is still followed after the round trip')
-  // A producer append keeps following, and the Command page did not steal it.
-  harness.tasks.observation.latest()!.emit({ text: `${text}\nline 080` })
-  await harness.vt.waitForRender()
-  await flush(2)
-  assert.ok(bodyRow(harness.vt, 'line 080') >= 0, 'Follow on still tracks the newest retained rows')
 })
 
 test('zero-width graphemes belong to their base cell and never break the painted row', () => {
@@ -1408,45 +1348,42 @@ test('the header hit map covers ONLY painted action spans: blank padding and pre
   await openFirstJob(harness)
   harness.tasks.observation.latest()!.emit({ label: 'echo one' })
   await harness.vt.waitForRender()
-  await flush(2)
   await openCommand(harness)
   const readerRow = bodyRow(harness.vt, 'Copy All [C]')
   const buttonCol = cellIndexOf(rawView(harness.vt)[readerRow]!, 'Copy All [C]')
   press(harness.vt, readerRow, buttonCol + 2)
   release(harness.vt, readerRow, buttonCol + 2)
-  await flush(4)
+  await harness.vt.waitForRender()
   assert.deepEqual(harness.copied, ['echo one'], 'the button itself copies')
   harness.copied.length = 0
   // The `Full command` title is painted but is NOT the button.
   press(harness.vt, readerRow, 2)
   release(harness.vt, readerRow, 2)
-  await flush(4)
+  await harness.vt.waitForRender()
   assert.deepEqual(harness.copied, [], 'the Full command title is inert')
   // The padding between the title and the right-aligned button is inert too.
   press(harness.vt, readerRow, 40)
   release(harness.vt, readerRow, 40)
-  await flush(4)
+  await harness.vt.waitForRender()
   assert.deepEqual(harness.copied, [], 'the blank space left of the button is inert')
 
   // Back on Output: heading padding and preview body are inert; Expand [Tab] opens Command.
   harness.vt.sendInput('\x1b')
   await harness.vt.waitForRender()
-  await flush(2)
   const headingRow = bodyRow(harness.vt, 'Expand [Tab]')
   const previewRow = bodyRow(harness.vt, 'echo one')
   press(harness.vt, headingRow, 20)
   release(harness.vt, headingRow, 20)
-  await flush(4)
+  await harness.vt.waitForRender()
   assert.ok(!/Copy All \[C\]/.test(view(harness.vt)), 'the header padding never opens the page')
   press(harness.vt, previewRow, 2)
   release(harness.vt, previewRow, 2)
-  await flush(4)
+  await harness.vt.waitForRender()
   assert.ok(!/Copy All \[C\]/.test(view(harness.vt)), 'the passive preview body is inert')
   const entryCol = cellIndexOf(rawView(harness.vt)[headingRow]!, 'Expand [Tab]')
   press(harness.vt, headingRow, entryCol + 1)
   release(harness.vt, headingRow, entryCol + 1)
   await harness.vt.waitForRender()
-  await flush(2)
   assert.match(view(harness.vt), /Copy All \[C\]/, 'the painted Expand [Tab] span opens the page')
 })
 
@@ -1470,9 +1407,8 @@ test('an empty retained Output is refused with honest feedback, never a false Co
   await openFirstJob(harness)
   harness.tasks.observation.latest()!.emit({ label: 'echo hello', text: '' })
   await harness.vt.waitForRender()
-  await flush(2)
   harness.vt.sendInput('c')
-  await flush(4)
+  await harness.vt.waitForRender()
   assert.deepEqual(harness.copied, [], 'nothing is written for an empty retained Output')
   assert.equal(harness.notices.at(-1), 'Nothing to copy', 'the user learns why C did nothing')
 })
@@ -1483,45 +1419,12 @@ test('a refused observation reports Output unavailable, never a copy', async () 
   // UNAVAILABLE phase, which must not be reported as an empty copy.
   harness.tasks.observation.openFailure = 'no job controller'
   await openFirstJob(harness)
-  await flush(6)
+  await harness.vt.waitForRender()
   assert.match(view(harness.vt), /Retained output unavailable/, 'the unavailable phase is visible')
   harness.vt.sendInput('c')
-  await flush(4)
+  await harness.vt.waitForRender()
   assert.deepEqual(harness.copied, [], 'an unavailable Output is never written to the clipboard')
   assert.equal(harness.notices.at(-1), 'Output unavailable', 'and it names its OWN reason')
-})
-
-test('Direct L6: the official bash args.command label crosses the PRODUCTION Direct adapter into the Command copy', async () => {
-  const command = '  pnpm build\t--filter "a b"  \n    echo second-line   \n'
-  let aborted = false
-  const controller = {
-    follow: (_request: unknown, signal: AbortSignal) => (async function* () {
-      if (signal.aborted) { aborted = true; return }
-      yield {
-        type: 'opened',
-        job: { id: 'job-direct', kind: 'bash', label: command, status: 'running', output: { earliest: 0, total: 0 } },
-        from: 0,
-      }
-      yield { type: 'output', chunks: [{ text: 'direct retained\n' }], next: 16 }
-    })(),
-  }
-  const port = new DirectJobObservationPort(
-    { get: name => (name === 'jobController' ? controller : undefined) },
-    createDiag({ filePath: undefined, stderrLevel: 'off' }),
-  )
-  const harness = startApp(120, 40, ['job-direct'], port)
-  await openFirstJob(harness)
-  await flush(12)
-  assert.equal(aborted, false, 'the adapter stream stays open while the viewer observes')
-  const painted = view(harness.vt)
-  assert.ok(!/Retained output unavailable/.test(painted), `the Direct observation really opened:\n${painted}`)
-  assert.match(painted, /Command[\s\S]*pnpm build/, 'the observed label IS the official args.command')
-  assert.match(painted, /direct retained/, 'the retained output came through the same adapter')
-  await openCommand(harness)
-  harness.vt.sendInput('c')
-  await flush(6)
-  assert.deepEqual(harness.copied, [command], 'the Direct path delivers the ORIGINAL command byte for byte')
-  assert.equal(harness.notices.at(-1), 'Copy sent')
 })
 
 test('a >10,000-character / 1,200-line Command scrolls locally and keeps ONE observer', async () => {
@@ -1531,7 +1434,6 @@ test('a >10,000-character / 1,200-line Command scrolls locally and keeps ONE obs
   assert.ok(big.length > 10_000, `the fixture really is plan scale (${big.length} chars)`)
   harness.tasks.observation.latest()!.emit({ label: big })
   await harness.vt.waitForRender()
-  await flush(2)
   await openCommand(harness)
   // The page toggle's first frame measures the chrome BEFORE the layout
   // commits the real viewport (X054), so the bar's position fact starts at the
@@ -1554,19 +1456,17 @@ test('a >10,000-character / 1,200-line Command scrolls locally and keeps ONE obs
   assert.notEqual(commandTop, '', 'the Command body paints rows')
   harness.vt.sendInput('\x1b[6~')
   await harness.vt.waitForRender()
-  await flush(2)
   assert.equal(rawView(harness.vt)[0], headerBefore, 'the header never scrolls with the body')
   const scrolledTop = firstRowMatching(harness.vt, /^line-\d{4}/)
   assert.notEqual(scrolledTop, commandTop, 'PageDown really moved the Command viewport')
   harness.vt.sendInput('c')
-  await flush(6)
+  await harness.vt.waitForRender()
   assert.deepEqual(harness.copied, [big], 'Copy All still delivers the WHOLE original document')
   // Round trip to Output and back: the Command viewport survives, one observer.
   harness.vt.sendInput('\x1b')
   await harness.vt.waitForRender()
   harness.vt.sendInput('\t')
   await harness.vt.waitForRender()
-  await flush(2)
   assert.equal(firstRowMatching(harness.vt, /^line-\d{4}/), scrolledTop,
     'the Command scrollTop survives the round trip')
   assert.equal(harness.tasks.observation.records.length, 1, 'ONE observer for the whole document')
@@ -1578,7 +1478,6 @@ test('a rapid double click on Copy All [C] cannot overwrite the command copy wit
   const label = 'echo hello\nworld'
   harness.tasks.observation.latest()!.emit({ label })
   await harness.vt.waitForRender()
-  await flush(2)
   await openCommand(harness)
   const buttonRow = bodyRow(harness.vt, 'Copy All [C]')
   const buttonCol = rawView(harness.vt)[buttonRow]!.indexOf('Copy All [C]')
@@ -1588,7 +1487,7 @@ test('a rapid double click on Copy All [C] cannot overwrite the command copy wit
   release(harness.vt, buttonRow, buttonCol + 2)
   press(harness.vt, buttonRow, buttonCol + 2)
   release(harness.vt, buttonRow, buttonCol + 2)
-  await flush(6)
+  await harness.vt.waitForRender()
   assert.deepEqual(harness.copied, [label], 'the clipboard holds ONLY the original label after a double click')
   assert.ok(!harness.copied.some(text => text === 'Copy' || text === 'All'), 'the native word selection never runs')
   assert.match(view(harness.vt), /Copy All \[C\]/, 'the page never changed')
@@ -1597,13 +1496,12 @@ test('a rapid double click on Copy All [C] cannot overwrite the command copy wit
   // over the retained body still copies screen text (pre-existing B1-A behavior).
   harness.vt.sendInput('\x1b')
   await harness.vt.waitForRender()
-  await flush(2)
   harness.copied.length = 0
   const bodyRowIndex = bodyRow(harness.vt, 'retained job-a')
   press(harness.vt, bodyRowIndex, 0)
   drag(harness.vt, bodyRowIndex, 6)
   release(harness.vt, bodyRowIndex, 6)
-  await flush(4)
+  await harness.vt.waitForRender()
   assert.ok(harness.copied.length > 0, 'the Output page keeps the fork native selection copy')
   assert.notDeepEqual(harness.copied, [label], 'that native copy is screen text, not the command')
 })
@@ -1613,30 +1511,28 @@ test('the compact header keeps the fact markers and the summary padding non-inte
   await openFirstJob(harness)
   harness.tasks.observation.latest()!.emit({ label: 'ls', gapBefore: true })
   await harness.vt.waitForRender()
-  await flush(2)
   const statusRow = bodyRow(harness.vt, '[GAP]')
   press(harness.vt, statusRow, 2)
   release(harness.vt, statusRow, 2)
-  await flush(4)
+  await harness.vt.waitForRender()
   assert.ok(!/Copy All \[C\]/.test(view(harness.vt)),
     'clicking the status row never opens the Command page')
   const summaryRow = bodyRow(harness.vt, 'Command  ls')
   // The summary text and padding between summary and `Expand [Tab]` are inert.
   press(harness.vt, summaryRow, 20)
   release(harness.vt, summaryRow, 20)
-  await flush(4)
+  await harness.vt.waitForRender()
   assert.ok(!/Copy All \[C\]/.test(view(harness.vt)),
     'the summary padding never opens the Command page')
   press(harness.vt, summaryRow, 2)
   release(harness.vt, summaryRow, 2)
-  await flush(4)
+  await harness.vt.waitForRender()
   assert.ok(!/Copy All \[C\]/.test(view(harness.vt)),
     'the compact summary lead text itself is inert')
   const expandCol = cellIndexOf(rawView(harness.vt)[summaryRow]!, 'Expand [Tab]')
   press(harness.vt, summaryRow, expandCol + 1)
   release(harness.vt, summaryRow, expandCol + 1)
   await harness.vt.waitForRender()
-  await flush(2)
   assert.match(view(harness.vt), /Copy All \[C\]/,
     'the explicit Expand [Tab] affordance opens the Command page')
 })
@@ -1653,7 +1549,6 @@ test('a hostile ROSTER label is sanitized in the workspace notice row (Stop sett
   await openFirstJob(harness)
   harness.tasks.observation.latest()!.emit({ label: hostile, text: 'tail' })
   await harness.vt.waitForRender()
-  await flush(2)
   const rawWritten: string[] = []
   const originalWrite = harness.vt.write.bind(harness.vt)
   harness.vt.write = (data: string) => {
@@ -1662,7 +1557,7 @@ test('a hostile ROSTER label is sanitized in the workspace notice row (Stop sett
   }
   // The advertised Stop on the Output page drives the settlement notice.
   harness.vt.sendInput('s')
-  await flush(6)
+  await harness.vt.waitForRender()
   // The notice is asserted from the PAINTED frame, so wait out the fork's 16ms
   // frame throttle AND its terminal writes before reading the viewport: the
   // Stop's `notify()` frame is only one throttled tick away from the previous
