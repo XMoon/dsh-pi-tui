@@ -6,7 +6,7 @@
     "app/direct-command-origin.test.ts": 12,
     "app/export-command.test.ts": 15,
     "app/remote-semantics-smoke.test.ts": 4,
-    "app/runner-remote-presentation.test.ts": 2,
+    "app/runner-remote-presentation.test.ts": 1,
     "app/runner-remote-races.test.ts": 4,
     "app/runner-remote-task-center.vitest.ts": 2,
     "app/runner-session-bootstrap.vitest.ts": 26,
