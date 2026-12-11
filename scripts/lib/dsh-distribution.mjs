@@ -1092,15 +1092,3 @@ export function assertNoSourceLeak(tarball, options = {}) {
 export function loadAndValidateSourceDistribution(path, options = {}) {
   return loadDshDistributionManifest(path, options)
 }
-
-export const _test = {
-  FULL_SHA,
-  VERSION,
-  SOURCE_OVERRIDE_START,
-  SOURCE_OVERRIDE_END,
-  packageMapFromTarballs,
-  normalisePackageEntries,
-  sourceInstallPackages,
-  scanDependencySpecs,
-  packageInstallPath,
-}

@@ -312,7 +312,12 @@ for (const signal of ['SIGTERM', 'SIGINT']) {
   })
 }
 
-test('a direct child that exits normally leaves the root to a live descendant', { timeout: 30_000 }, async (t) => {
+const normalCloseCases = [
+  { name: 'a normally exiting leader lets its descendant finish cleanup before removing the root', settles: true, interrupted: false },
+  { name: 'a normally exiting leader leaves the root to a descendant that does not settle', settles: false, interrupted: false },
+  { name: 'an interruption during group settlement keeps the signal status and the live descendant root', settles: false, interrupted: true },
+]
+for (const { name, settles, interrupted } of normalCloseCases) test(name, { timeout: 30_000 }, async (t) => {
   if (POSIX_ONLY) t.skip(POSIX_ONLY)
   const life = testLifecycle({ after: t.onTestFinished })
   const dir = life.tempDir('dsh-runner-lingering-')
@@ -333,14 +338,37 @@ test('a direct child that exits normally leaves the root to a live descendant', 
 
   const ready = await waitForFileLine(marker, /ready tmpdir=/u, 20_000)
   const [, rawPid, , tmpdirField] = ready.split(' ')
-  const descendant = { kind: 'descendant', pid: Number(rawPid), startTime: startTimeOf(Number(rawPid)) }
+  const descendant = readPidRecords(join(dir, 'pids.log')).find(record => record.kind === 'descendant' && record.pid === Number(rawPid))
+  assert.ok(descendant, 'the descendant recorded its own process identity')
   const tmpRoot = tmpdirField.slice('tmpdir='.length)
+
+  if (settles || interrupted) {
+    const holderPid = Number(/^holder (\d+) ready$/mu.exec(readFileSync(marker, 'utf8'))?.[1])
+    assert.ok(Number.isInteger(holderPid) && holderPid > 0)
+    assert.deepEqual(await waitForNoExecuting([{ kind: 'holder', pid: holderPid }], 2_000), [],
+      'the direct child exited before its descendant finishes')
+    assert.equal(isExecuting(descendant), true)
+    assert.equal(existsSync(tmpRoot), true, 'the descendant still owns its temporary root')
+  }
+  if (interrupted) assert.equal(child.kill('SIGTERM'), true)
+  if (settles) {
+    process.kill(descendant.pid, 'SIGUSR1')
+    const result = await exited
+    await closed
+    assert.equal(result.code, 0, `the naturally settling group must succeed: ${stderr}`)
+    assert.match(readFileSync(marker, 'utf8'), /final cleanup complete/u)
+    assert.equal(existsSync(tmpRoot), false, 'the settled group releases its root')
+    return
+  }
 
   const result = await exited
   // The child SUCCEEDED, but the wrapper cannot prove its group is gone: that
   // is a cleanup failure, not a pass. The child's status stays diagnostic.
-  assert.equal(result.code, 1, `an unproven cleanup is a non-zero run, got ${JSON.stringify(result)}`)
-  assert.match(stderr, /cleanup unproven: keeping .*still has live members after the direct child exited \(the direct child exited 0\)/u)
+  await closed
+  assert.equal(result.code, interrupted ? 143 : 1, `an unproven cleanup is a non-zero run, got ${JSON.stringify(result)}`)
+  assert.match(stderr, /cleanup unproven: keeping /u)
+  if (interrupted) assert.doesNotMatch(readFileSync(marker, 'utf8'), /ignored SIGTERM/u,
+    'the wrapper must not signal a group after the direct child has exited')
   // The root it left behind is NOT deleted while the descendant lives.
   assert.equal(existsSync(tmpRoot), true, 'the root outlives a normally-exiting leader while a descendant uses it')
   assert.equal(isExecuting(descendant), true, 'the descendant keeps running, untouched by the wrapper')

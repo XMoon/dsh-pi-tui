@@ -29,8 +29,9 @@
  * pnpm's script processes), and the root is removed only once the whole group
  * is provably gone — a bounded grace, then ONE SIGKILL escalation. The direct
  * child's `close` alone is not the group's end, on a NORMAL exit either: a
- * command that left a descendant running keeps (and reports) its root instead
- * of deleting a directory that process still uses. On Windows there is no
+ * normally closing command gets a bounded, read-only group settlement wait;
+ * a group that has not disappeared keeps (and reports) its root instead of
+ * deleting a directory a descendant might still use. On Windows there is no
  * group id to address, so the signal is forwarded to the direct child only.
  *
  * EXIT STATUS: a clean run passes the child's status through, but an
@@ -45,7 +46,8 @@ import { spawn } from 'node:child_process'
 import { existsSync, globSync, realpathSync, rmSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { groupStillAlive, stopOwnedGroup } from './lib/owned-process-group.mjs'
+import { stopOwnedGroup, waitForGroupExit } from './lib/owned-process-group.mjs'
+import { listKernelGroupMembers } from '../src/runtime/native-process/identity.ts'
 import { createTestTempRoot } from './lib/test-temp-root.mjs'
 import { activateDarwinKoffiTestAnchor, prepareDarwinKoffiTestAnchor } from './lib/darwin-koffi-test-anchor.mjs'
 
@@ -186,6 +188,9 @@ export async function runWithTempRoot(plan, { cwd = process.cwd(), env = process
       // unproven group keeps the root and says so instead of claiming a
       // cleanup it cannot prove.
       process.stderr.write(`[run-with-temp-root] cleanup unproven: keeping ${root}: ${detail} (${describeChild()})\n`)
+      if (ownsGroup && child.pid !== undefined) {
+        console.error('[run-with-temp-root] group/session members at report time:', JSON.stringify(listKernelGroupMembers(child.pid)))
+      }
     }
     // A cleanup that cannot be proven is NOT a pass: the run gets a non-zero
     // status and the child's own result stays diagnostic. The interruption
@@ -203,24 +208,26 @@ export async function runWithTempRoot(plan, { cwd = process.cwd(), env = process
     resolveResult(receivedSignal === undefined ? 1 : exitCodeOf())
   })
 
-  child.on('close', (code, signal) => {
+  child.on('close', async (code, signal) => {
     childResult = { code, signal }
     resolveClosed()
     if (teardownStarted) return
-    // A normal close is only the DIRECT child's end. A descendant it started
-    // can still be using the root, and the root must not be deleted
-    // underneath it — the same rule the signal path follows.
-    if (ownsGroup && groupStillAlive(child)) {
-      finish(false, `process group ${child.pid} still has live members after the direct child exited`)
-      return
-    }
-    finish(true)
+    // A normal close is only the DIRECT child's end. A helper can legitimately
+    // finish on IPC disconnect after the leader exits (Vitest's watchdog does).
+    // Observe the group's actual disappearance, never signal a reaped leader's
+    // numeric group, and keep the root if the existing settle bound expires.
+    const settled = !ownsGroup || await waitForGroupExit(child)
+    finish(settled, `process group ${child.pid} still exists after the direct child exited and the settlement deadline elapsed`)
   })
 
   const onSignal = (signal) => {
-    if (teardownStarted || finished) return
-    teardownStarted = true
+    if (receivedSignal !== undefined || finished) return
     receivedSignal = signal
+    // Normal close already owns a bounded, non-signalling group observation.
+    // Preserve the interruption status without competing with that settlement
+    // or signalling a group whose leader has been reaped.
+    if (childResult !== undefined) return
+    teardownStarted = true
     void (async () => {
       let settled = true
       if (ownsGroup) {

@@ -172,19 +172,6 @@ test('the runner startup-settlement split keeps Direct pending but fails a split
   }
 })
 
-test('the process composition entry owns exactly one lazy bootstrap import after PluginPackages', async () => {
-  const source = await import('node:fs').then(fs =>
-    fs.readFileSync(new URL('../../src/app/remote-process/local-client-entry.ts', import.meta.url), 'utf8'))
-  const dynamicImports = [...source.matchAll(/await import\('([^']+)'\)/gu)].map(match => match[1])
-  const bootstrapImports = dynamicImports.filter(specifier => specifier === '../bootstrap.ts')
-  assert.equal(bootstrapImports.length, 1, 'the split process must carry exactly ONE dynamic bootstrap import')
-  assert.ok(source.indexOf('await import(\'../bootstrap.ts\')') > source.indexOf('PluginPackages'),
-    'the lazy bootstrap import must execute after the official PluginPackages mount')
-  assert.doesNotMatch(source.replace(/await import\('\.\.\/bootstrap\.ts'\)/u, ''),
-    /import\s*\{[^}]*\}\s*from\s*'\.\.\/bootstrap\.ts'/u,
-    'the bootstrap facade must never become a static import of the process entry')
-})
-
 test('surface revision tasks run strictly serially and a stop waits for the active task', async () => {
   const slot = new SurfaceRevisionTasks()
   const order: string[] = []

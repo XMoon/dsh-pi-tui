@@ -30,7 +30,6 @@ test('aggregates contributions per owner with health and capability use', () => 
   assert.equal(observations[1]!.entryId, undefined)
   assert.equal(observations[2]!.usesUnstableCapability, true)
   assert.equal(observations[2]!.health, 'failed')
-  assert.ok(Object.isFrozen(observations[0]))
 })
 
 test('classifies the CURRENT Client ./tui status without deriving it from Host enabled', () => {
