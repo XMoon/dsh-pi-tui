@@ -10,7 +10,7 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { AgentModel, modelSelectionProjectionDefinition } from '@deepseek-ai/dsh-agent'
 import type { ModelSelection } from '@deepseek-ai/dsh-agent/types'
 import { ReasoningEffortId } from '@deepseek-ai/dsh-llm/brand'
@@ -53,7 +53,7 @@ function appendHeader(
 
 /** Run one scenario against the official model and the double, asserting the
  *  same read after every step and the same number of committed appends. */
-function compare(label: string, steps: readonly ScenarioStep[], options = { provider: 'p', model: 'm' }): void {
+function compare(label: string, steps: readonly ScenarioStep[], options = { provider: 'p', model: 'm' }) {
   const officialSession = newSession(`official-${label}`)
   const doubleSession = newSession(`double-${label}`)
   const official = officialModel(officialSession, options)
@@ -66,20 +66,19 @@ function compare(label: string, steps: readonly ScenarioStep[], options = { prov
     doubleSteps[index]!({ current: () => double.current() ?? undefined, select: selection => { double.select(selection) } })
     assert.deepEqual(double.current(), official.current(),
       `${label} / step ${index + 1}: the double must read the same selection as the official AgentModel`)
-    assert.equal(doubleSession.snapshotEvents().length, officialSession.snapshotEvents().length,
-      `${label} / step ${index + 1}: the double must append exactly what the official AgentModel appends`)
+    assert.deepEqual(doubleSession.snapshotEvents().map(({ type, data }) => ({ type, data })),
+      officialSession.snapshotEvents().map(({ type, data }) => ({ type, data })),
+      `${label} / step ${index + 1}: the double must append the same semantic events`)
   }
+  return { selection: official.current(), events: officialSession.snapshotEvents() }
 }
 
 test('an adapter-defaulted reasoning effort is not a recorded selection', () => {
-  compare('adapter-default', [
+  const actual = compare('adapter-default', [
     session => () => { appendHeader(session, { provider: 'p', model: 'm', reasoningEffort: 'high' }, { reasoningEffort: true }) },
     () => model => { model.select({ provider: 'p', model: 'm' }) },
   ])
-  // Sanity that the scenario is not vacuous: the real model really stripped it.
-  const session = newSession('adapter-default-sanity')
-  appendHeader(session, { provider: 'p', model: 'm', reasoningEffort: 'high' }, { reasoningEffort: true })
-  assert.deepEqual(officialModel(session, { provider: 'p', model: 'm' }).current(),
+  assert.deepEqual(actual.selection,
     { provider: 'p', model: 'm' },
     'the official AgentModel must strip an adapter-defaulted effort')
 })
@@ -93,15 +92,11 @@ test('an explicit reasoning effort stays part of the recorded selection', () => 
 })
 
 test('select skips a duplicate recorded choice but still appends a selection equal to the options fallback', () => {
-  compare('dedupe', [
+  const actual = compare('dedupe', [
     () => model => { model.select({ provider: 'p', model: 'm' }) },
     () => model => { model.select({ provider: 'p', model: 'm' }) },
   ])
-  const session = newSession('dedupe-sanity')
-  const model = officialModel(session, { provider: 'p', model: 'm' })
-  model.select({ provider: 'p', model: 'm' })
-  model.select({ provider: 'p', model: 'm' })
-  assert.equal(session.snapshotEvents().length, 1,
+  assert.equal(actual.events.length, 1,
     'the official AgentModel records the options-equal selection once and skips the duplicate')
 })
 

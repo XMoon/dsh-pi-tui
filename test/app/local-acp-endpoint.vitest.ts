@@ -4,24 +4,17 @@
  * qualification, never by a fake ACL here.
  */
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import {
-  ACP_PIPE_PREFIX,
   acpPipeAddress,
-  isAcpPipeAddress,
   isSafeLocalAcpEndpoint,
 } from '../../src/app/remote-process/local-acp-endpoint.ts'
 
 const SCOPE_ID = '0123456789abcdef'.repeat(4)
 
-test('the endpoint helper derives the exact profile-scoped local Named Pipe address', () => {
-  assert.equal(ACP_PIPE_PREFIX, '\\\\.\\pipe\\dsh-pi-tui-acp-')
-  assert.equal(acpPipeAddress(SCOPE_ID), `\\\\.\\pipe\\dsh-pi-tui-acp-${SCOPE_ID}`)
-  assert.equal(isAcpPipeAddress(acpPipeAddress(SCOPE_ID)), true)
-})
-
 test('only the exact local product pipe is admitted as a Windows ACP endpoint', () => {
   const accepted = acpPipeAddress(SCOPE_ID)
+  assert.equal(accepted, `\\\\.\\pipe\\dsh-pi-tui-acp-${SCOPE_ID}`)
   assert.equal(isSafeLocalAcpEndpoint(accepted, 'win32'), true)
   const rejected = [
     '',

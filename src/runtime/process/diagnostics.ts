@@ -86,7 +86,7 @@ export interface Diag {
 }
 
 /** `2026-08-15T10:00:00.000+08:00` — local wall time with the zone offset. */
-export function formatDiagTime(date: Date): string {
+function formatDiagTime(date: Date): string {
   const pad = (value: number, width = 2): string => String(value).padStart(width, '0')
   const offsetMinutes = -date.getTimezoneOffset()
   const sign = offsetMinutes >= 0 ? '+' : '-'
@@ -128,13 +128,8 @@ function diagLogTarget(env: NodeJS.ProcessEnv, role: DiagRole): { readonly path:
   }
 }
 
-/** Build the default diagnostics log path for one role. */
-export function defaultDiagLogPath(env: NodeJS.ProcessEnv, role: DiagRole): string | undefined {
-  return diagLogTarget(env, role)?.path
-}
-
 /** Resolve the effective file level from `DSH_PI_TUI_LOG_LEVEL`. */
-export function diagLevelFromEnv(env: NodeJS.ProcessEnv): DiagLevel {
+function diagLevelFromEnv(env: NodeJS.ProcessEnv): DiagLevel {
   const configured = env.DSH_PI_TUI_LOG_LEVEL
   if (configured === 'debug' || configured === 'info' || configured === 'warn' || configured === 'error') return configured
   return 'info'

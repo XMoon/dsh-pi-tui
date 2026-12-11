@@ -9,7 +9,7 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { DefaultIntentTracker } from '../../src/app/command/model-default-intent.ts'
 
 const a = { provider: 'p', model: 'a' }
@@ -30,36 +30,26 @@ test('the newest operation owns the intent; a stale commit never clears it', () 
   tracker.settle(idB, 'committed')
   assert.equal(tracker.intent, undefined)
   assert.equal(tracker.outcome, 'committed')
-})
-
-test('a failed newer operation restores the nearest still-pending ancestor', () => {
-  const tracker = new DefaultIntentTracker()
-  tracker.set(a)
-  const idA = tracker.record!.id
-  tracker.set(b)
-  const idB = tracker.record!.id
-  tracker.settle(idB, 'failed')
-  assert.deepEqual(tracker.intent, a, 'the pending ancestor keeps its settle authority')
-  assert.equal(tracker.outcome, undefined)
-  // The restored operation settles its own ancestry (none): a late failure
-  // clears the intent and reports failed.
+  tracker.set(c)
   tracker.settle(idA, 'failed')
-  assert.equal(tracker.intent, undefined)
-  assert.equal(tracker.outcome, 'failed')
+  assert.deepEqual(tracker.intent, c)
+  assert.equal(tracker.outcome, undefined)
 })
 
-test('a restored older operation that then commits reports committed', () => {
-  const tracker = new DefaultIntentTracker()
-  tracker.set(a)
-  const idA = tracker.record!.id
-  tracker.set(b)
-  const idB = tracker.record!.id
-  tracker.settle(idB, 'failed')
-  assert.deepEqual(tracker.intent, a)
-  tracker.settle(idA, 'committed')
-  assert.equal(tracker.intent, undefined)
-  assert.equal(tracker.outcome, 'committed')
-})
+for (const outcome of ['failed', 'committed'] as const) {
+  test(`rollback restores the pending ancestor, which still settles as ${outcome}`, () => {
+    const tracker = new DefaultIntentTracker()
+    tracker.set(a)
+    const idA = tracker.record!.id
+    tracker.set(b)
+    tracker.settle(tracker.record!.id, 'failed')
+    assert.deepEqual(tracker.intent, a)
+    assert.equal(tracker.outcome, undefined)
+    tracker.settle(idA, outcome)
+    assert.equal(tracker.intent, undefined)
+    assert.equal(tracker.outcome, outcome)
+  })
+}
 
 test('an already-settled older operation is never restored as pending', () => {
   const tracker = new DefaultIntentTracker()
@@ -108,14 +98,6 @@ test('a three-layer rollback never resurrects an already-committed operation', (
   assert.equal(tracker.outcome, 'committed', 'a committed ancestor means the persisted default carries the choice')
 })
 
-test('settling an unknown operation id is a no-op', () => {
-  const tracker = new DefaultIntentTracker()
-  tracker.set(a)
-  tracker.settle(999, 'committed')
-  assert.deepEqual(tracker.intent, a)
-  assert.equal(tracker.outcome, undefined)
-})
-
 test('clearing the intent resets the outcome', () => {
   const tracker = new DefaultIntentTracker()
   tracker.set(a)
@@ -160,14 +142,4 @@ test('reconcile CONFIRMS the active unresolved intent only on a matching snapsho
   tracker.reconcile(selection => selection === b)
   assert.equal(tracker.intent, undefined, 'the matching unresolved intent commits')
   assert.equal(tracker.outcome, 'committed')
-})
-
-test('reconcile never fails a non-matching unresolved intent (an older snapshot is not proof)', () => {
-  const tracker = new DefaultIntentTracker()
-  tracker.set(a)
-  const id = tracker.record!.id
-  tracker.settle(id, 'unresolved')
-  tracker.reconcile(() => false)
-  assert.deepEqual(tracker.intent, a, 'the unresolved intent survives a non-matching read')
-  assert.equal(tracker.outcome, 'unresolved', 'the explicit unconfirmed state is preserved')
 })

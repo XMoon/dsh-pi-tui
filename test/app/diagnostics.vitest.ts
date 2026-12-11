@@ -5,13 +5,13 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { spawnSync } from 'node:child_process'
 import { existsSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { testLifecycle } from '../support/temp-lifecycle.ts'
-import { createDiag, defaultDiagLogPath, diagFromEnv, diagLevelFromEnv, formatDiagTime, type DiagSink } from '../../src/runtime/process/diagnostics.ts'
+import { createDiag, diagFromEnv, type DiagSink } from '../../src/runtime/process/diagnostics.ts'
 
 /** Absolute path of the module for the child-process fd-2 probes. */
 const DIAG_MODULE_PATH = fileURLToPath(new URL('../../src/runtime/process/diagnostics.ts', import.meta.url))
@@ -25,46 +25,22 @@ function collector(): { lines: string[]; sink: DiagSink } {
   }
 }
 
-test('formatDiagTime renders local wall time with offset', () => {
-  const date = new Date(2026, 7, 15, 10, 5, 3, 42) // 2026-08-15 10:05:03.042 local
-  const line = formatDiagTime(date)
-  assert.match(line, /^2026-08-15T10:05:03\.042[+-]\d{2}:\d{2}$/)
-})
-
 test('custom sinks observe every line; format and fields render', () => {
   const { lines, sink } = collector()
-  const diag = createDiag({ fileLevel: 'info', stderrLevel: 'off', sinks: [sink], now: () => new Date(2026, 7, 15, 10, 0, 0) })
-  diag.debug('a debug line')
+  const diag = createDiag({ fileLevel: 'info', stderrLevel: 'off', sinks: [sink], now: () => new Date(2026, 7, 15, 10, 5, 3, 42) })
+  diag.debug('a debug line', { fileEvents: 0, memoryEvents: 0, tags: ['a', 'b'] })
   diag.info('boot', { pid: 42 })
   diag.warn('guard diverged', { fileEvents: 5, memoryEvents: 4 })
   diag.error('resume failed', { error: 'boom' })
   assert.equal(lines.length, 4)
-  assert.match(lines[0], / DEBUG a debug line\n$/)
+  assert.match(lines[0], /^\[tui\] 2026-08-15T10:05:03\.042[+-]\d{2}:\d{2} DEBUG a debug line fileEvents=0 memoryEvents=0 tags=\["a","b"\]\n$/)
   assert.match(lines[1], / INFO boot pid=42\n$/)
   assert.match(lines[2], / WARN guard diverged fileEvents=5 memoryEvents=4\n$/)
   assert.match(lines[3], / ERROR resume failed error=boom\n$/)
 })
 
-test('debug level enables debug lines; field values render scalars and JSON', () => {
-  const { lines, sink } = collector()
-  const diag = createDiag({ fileLevel: 'debug', stderrLevel: 'off', sinks: [sink] })
-  diag.debug('guard ok', { fileEvents: 0, memoryEvents: 0, tags: ['a', 'b'] })
-  assert.equal(lines.length, 1)
-  assert.match(lines[0], / DEBUG guard ok fileEvents=0 memoryEvents=0 tags=\["a","b"\]\n$/)
-})
-
-test('stderrLevel off suppresses nothing else; diagFromEnv resolves the file level', () => {
-  assert.equal(diagLevelFromEnv({}), 'info')
-  assert.equal(diagLevelFromEnv({ DSH_PI_TUI_LOG_LEVEL: 'debug' }), 'debug')
-  assert.equal(diagLevelFromEnv({ DSH_PI_TUI_LOG_LEVEL: 'bogus' }), 'info')
-  // diagFromEnv with log off must not throw and must not write a file.
-  const diag = diagFromEnv({ DSH_PI_TUI_LOG: 'off' }, 'direct')
-  diag.info('no file sink', {})
-  diag.dispose()
-})
-
 test('file sink appends to the configured path and applies the file level', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const dir = life.tempDir('diag-test-')
   const path = join(dir, 'tui.log')
   const diag = createDiag({ fileLevel: 'info', stderrLevel: 'off', filePath: path })
@@ -139,7 +115,7 @@ test('a file write failure disables the sink without throwing', (t) => {
 })
 
 test('a file open failure disables the sink without throwing', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const dir = life.tempDir('diag-open-failure-')
   const blocker = join(dir, 'blocker')
   writeFileSync(blocker, 'not a directory')
@@ -153,7 +129,7 @@ test('a file open failure disables the sink without throwing', (t) => {
 })
 
 test('dispose is idempotent and no line is written after it', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const dir = life.tempDir('diag-dispose-')
   const filePath = join(dir, 'tui.log')
   const diag = createDiag({ fileLevel: 'info', stderrLevel: 'off', filePath })
@@ -167,20 +143,30 @@ test('dispose is idempotent and no line is written after it', (t) => {
   assert.equal(readFileSync(filePath, 'utf8'), written, 'the closed handle is never reopened')
 })
 
-test('the role default path is pure and explicit/off configuration keeps its semantics', () => {
-  const home = join(process.cwd(), 'isolated-home')
-  const pid = String(process.pid)
-  assert.equal(defaultDiagLogPath({ DSH_HOME: home }, 'direct'), join(home, 'logs', 'pi-tui-runtime', 'direct', `runtime-${pid}.log`))
-  assert.equal(defaultDiagLogPath({ DSH_HOME: home }, 'client'), join(home, 'logs', 'pi-tui-runtime', 'client', `runtime-${pid}.log`))
-  assert.equal(defaultDiagLogPath({ DSH_HOME: home }, 'host'), join(home, 'logs', 'pi-tui-runtime', 'host', `runtime-${pid}.log`))
-  assert.equal(defaultDiagLogPath({ DSH_HOME: home, DSH_PI_TUI_LOG: '/tmp/exact.log' }, 'direct'), '/tmp/exact.log',
-    'an explicit path is used exactly, with no role suffix')
-  assert.equal(defaultDiagLogPath({ DSH_HOME: home, DSH_PI_TUI_LOG: 'off' }, 'direct'), undefined)
-  assert.equal(defaultDiagLogPath({ DSH_HOME: home, DSH_PI_TUI_LOG: '' }, 'direct'), undefined)
+test('explicit file, configured level and disabled values act on the actual sink', t => {
+  const home = testLifecycle({ after: t.onTestFinished }).tempDir('diag-configured-')
+  const path = join(home, 'exact.log')
+  const fallback = diagFromEnv({ DSH_HOME: home, DSH_PI_TUI_LOG: path, DSH_PI_TUI_LOG_LEVEL: 'bogus' }, 'direct')
+  fallback.debug('filtered')
+  fallback.info('default info')
+  fallback.dispose()
+  const debug = diagFromEnv({ DSH_HOME: home, DSH_PI_TUI_LOG: path, DSH_PI_TUI_LOG_LEVEL: 'debug' }, 'host')
+  debug.debug('configured debug')
+  debug.dispose()
+  const content = readFileSync(path, 'utf8')
+  assert.match(content, / INFO default info\n/u)
+  assert.match(content, / DEBUG configured debug\n/u)
+  assert.doesNotMatch(content, /filtered/u)
+  for (const off of ['off', '']) {
+    const diag = diagFromEnv({ DSH_HOME: home, DSH_PI_TUI_LOG: off }, 'client')
+    diag.info('no ordinary file')
+    diag.dispose()
+  }
+  assert.equal(existsSync(join(home, 'logs')), false)
 })
 
 test('construction is lazy: a role channel creates the file only at its first qualifying record', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('diag-lazy-role-')
   const diag = diagFromEnv({ DSH_HOME: home }, 'direct')
   const path = join(home, 'logs', 'pi-tui-runtime', 'direct', `runtime-${process.pid}.log`)
@@ -195,17 +181,21 @@ test('construction is lazy: a role channel creates the file only at its first qu
 })
 
 test('dispose before the first record never creates the file, and a disposed sink never reopens', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('diag-dispose-before-open-')
   const path = join(home, 'logs', 'pi-tui-runtime', 'client', `runtime-${process.pid}.log`)
   const diag = diagFromEnv({ DSH_HOME: home }, 'client')
   diag.dispose()
   diag.info('after dispose')
   assert.equal(existsSync(path), false, 'a disposed never-opened sink must not create or reopen the file')
+  const current = diagFromEnv({ DSH_HOME: home }, 'client')
+  current.info('current Client')
+  current.dispose()
+  assert.match(readFileSync(path, 'utf8'), / INFO current Client\n/u)
 })
 
 test('the role log appends records from more than one channel of the same role', (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('diag-append-role-')
   const path = join(home, 'logs', 'pi-tui-runtime', 'host', `runtime-${process.pid}.log`)
   const first = diagFromEnv({ DSH_HOME: home }, 'host')

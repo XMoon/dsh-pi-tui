@@ -9,7 +9,7 @@
  * @module test/app/local-acp-host-cold-header
  */
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 
 import type { SessionTitleObservationResult } from '@deepseek-ai/dsh-session-query'
 
