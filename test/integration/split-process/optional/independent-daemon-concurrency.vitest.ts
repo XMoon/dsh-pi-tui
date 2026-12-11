@@ -199,6 +199,7 @@ test('serializes concurrent daemon controls while keeping independent profiles i
     expect(restarted.scope.liveHosts).toEqual([{ pid: restartedHost.pid, birth: restartedHost.birth }])
 
     await stopAndCheck(a, 'A stopped after restart')
+    await stopAndCheck(a, 'A repeated stop')
     const uninstall = await a.runIndependentDaemon('uninstall')
     expect(uninstall.exit).toEqual({ code: 0, signal: null })
     expect(statusFields(uninstall.stdout)).toMatchObject({
@@ -229,6 +230,16 @@ test('serializes concurrent daemon controls while keeping independent profiles i
     expect(bReadyAfter.scope.liveHosts).toEqual([{ pid: bIdentity.pid, birth: bIdentity.birth }])
     expect(bReadyAfter.scope.service, 'A management touched B definition').toBe('absent')
 
+    // A cold restart recovers its own Profile after the uninstall, then both
+    // Profiles are normally stopped and finalized.
+    const aRecovered = await a.runIndependentDaemon('start')
+    expect(aRecovered.exit).toEqual({ code: 0, signal: null })
+    const aRecoveredHost = requireHost(aRecovered, 'A cold recovery')
+    expect(aRecoveredHost.instanceId).not.toBe(restartedHost.instanceId)
+    expect(`${String(aRecoveredHost.pid)}:${String(aRecoveredHost.birth)}`)
+      .not.toBe(`${String(restartedHost.pid)}:${String(restartedHost.birth)}`)
+    expect(aRecoveredHost.authenticatedAt).toBeTypeOf('string')
+    await stopAndCheck(a, 'A final stop')
     await stopAndCheck(b, 'B final stop')
   } catch (error) {
     primary = error
