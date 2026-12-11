@@ -8518,20 +8518,24 @@ export class TuiApp {
         }
         // Every other surface keeps the ONE transcript-detail master (plan
         // §43/§44). Ctrl+O collapses what it owns: the recent-turn master, the
-        // visible Work/cluster owners it controls (regular surface only), and
-        // any explicit long-user expansion; otherwise it turns the master ON
-        // and the derived recent-turn expansion applies consistently. The
+        // visible Work/cluster owners it controls (regular surface only), any
+        // explicit long-user expansion, and the temporary plan reveal (an
+        // explicit collapse must never leave the revealed plan card pinned
+        // open); otherwise it turns the master ON and the derived recent-turn
+        // expansion applies consistently. The
         // disclosure change is viewport-safe: following the live tail keeps
         // following it, and a historical position stays on the same semantic
         // row.
         if (this.transcriptDetailExpanded || this.hasVisibleExpandedUserDisclosure()
           || this.hasVisibleRegularMasterOwnedDisclosure()
+          || this.planRevealTarget() !== undefined
           || this.hasVisibleDeliveredFilesMasterDisclosure()) {
           this.mutateTranscriptDisclosure(() => {
             this.transcriptDetailExpanded = false
             this.clearUserDisclosureOverrides()
             this.clearRegularMasterOwnedDisclosures()
             this.clearDeliveredFilesMasterDisclosure()
+            this.revokePlanInspectionLease()
             if (this.searchTarget !== undefined && isUserMessageDisclosureCandidate(this.searchTarget.message)) {
               this.suppressSearchReveal()
             }
@@ -9925,6 +9929,7 @@ export class TuiApp {
     // Rebuild the projection for the NEW surface: the regular Ctrl+O
     // derived Focus reveal must not leak into fullscreen (and vice
     // versa) — the projection re-derives from the live surface context.
+    this.syncPlanReviewRevealToSurface()
     this.rebuildMessages()
     this.publishFocusSeat()
   }
@@ -10512,6 +10517,14 @@ export class TuiApp {
     // descriptor is deliberately treated as the same corpus.
     if (windowChanged) this.fullscreen?.resetTextSelection()
     this.messages = messages
+    if (this.planReviewRevealPending && this.fullscreen === undefined) {
+      const planState = this.activeQuestions
+      if (planState === undefined || !this.questionFlowIsLive(planState) || !planState.flow.isPlanReviewFlow()) {
+        this.planReviewRevealPending = false
+      } else {
+        this.revealPlanReviewCardOnRegular(planState, false)
+      }
+    }
     if (activities !== undefined) this.turnActivities = activities
     this.streamingToolPreviews = [...(streamingToolPreviews ?? [])]
     this.transcriptWindow = window
@@ -18514,6 +18527,8 @@ export class TuiApp {
     // The one-shot plan inspection is session-scoped too: a switched-in
     // session must never inherit the old session's located card or its lease.
     this.planInspection = undefined
+    this.planReviewRegularReveal = false
+    this.planReviewRevealPending = false
     // The Workflow disclosure state, its seen-snapshots and its render-time
     // hit map are session-scoped too: a switched-in session must never
     // inherit the old session's run/phase choices or retain its messages.
@@ -31400,6 +31415,8 @@ export class TuiApp {
     this.planInspection = ptcSubCallId === undefined
       ? { message: card }
       : { message: card, subCallId: ptcSubCallId }
+    this.planReviewRegularReveal = false
+    this.planReviewRevealPending = false
     this.clearFocusLiveHeightState()
     this.rebuildMessages('focus-disclosure')
     // Prove the target's real rendered row in the fresh row map; a failure
@@ -31447,6 +31464,8 @@ export class TuiApp {
    * already batch a disclosure transaction (Focus/Work/cluster/message
    * toggles) rebuild once themselves. */
   private revokePlanInspectionLease(): void {
+    this.planReviewRegularReveal = false
+    this.planReviewRevealPending = false
     if (this.planInspection === undefined) return
     this.planInspection = undefined
     // The search navigation's explicit collapses are a DIFFERENT request's
@@ -31461,6 +31480,10 @@ export class TuiApp {
    * the transcript corpus, and it is released by the reading step / settle /
    * a failed locate / a session switch. */
   private planInspection: { readonly message: TranscriptMessage; readonly subCallId?: string } | undefined
+
+  private planReviewRegularReveal = false
+
+  private planReviewRevealPending = false
 
   /** Mount one flow into the editor seat and make it the active one. Every
    * step below that can run a synchronous callback is followed by an identity
@@ -31557,6 +31580,8 @@ export class TuiApp {
     // The suspension hands the keyboard to the seat owner and may fire a plugin
     // focus/blur callback: re-read the identity before building the frame.
     if (this.abandonIfDead(this.questionFlowIsLive(state), state)) return
+    this.revealPlanReviewCardOnRegular(state)
+    if (this.abandonIfDead(this.questionFlowIsLive(state), state)) return
     this.installPlanReviewSeam(state)
     const frame = new QuestionFrame(state.flow, () => this.terminal.rows, () => this.fullscreen !== undefined)
     state.frame = frame
@@ -31582,31 +31607,71 @@ export class TuiApp {
     this.requestRender()
   }
 
+  private revealPlanReviewCardOnRegular(state: QuestionState, rebuild = true): void {
+    if (this.fullscreen !== undefined) return
+    const callId = state.flow.planReviewQuestionForHost()?.intent?.callId
+    if (callId === undefined || callId === '') {
+      this.planReviewRevealPending = true
+      return
+    }
+    if (!this.planReviewTargetAdmitted(state, state.status?.reviewSessionId)) {
+      this.planReviewRevealPending = true
+      return
+    }
+    const located = this.locatePlanCard(callId)
+    if (located === undefined) {
+      this.planReviewRevealPending = true
+      return
+    }
+    this.planReviewRevealPending = false
+    this.planInspection = located.ptcSubCallId === undefined
+      ? { message: located.card }
+      : { message: located.card, subCallId: located.ptcSubCallId }
+    this.planReviewRegularReveal = true
+    this.clearFocusLiveHeightState()
+    if (rebuild) this.rebuildMessages('focus-disclosure')
+  }
+
+  private syncPlanReviewRevealToSurface(): void {
+    if (this.fullscreen !== undefined) {
+      if (this.planReviewRegularReveal) this.revokePlanInspectionLease()
+      return
+    }
+    const state = this.activeQuestions
+    if (state === undefined || !this.questionFlowIsLive(state)
+      || !state.flow.isPlanReviewFlow() || this.planInspection !== undefined) return
+    this.revealPlanReviewCardOnRegular(state, false)
+  }
+
   /** Install (or clear) the plan-review host seam on ONE flow. Every mount
    * path uses this: a directly presented question AND a queued successor handed
    * over after a settle. The capability is a LIVE probe (the View row reflects
    * the current Fullscreen executability) and the reading step drives the SAME
-   * transcript ScrollView; leaving the step (or settling) releases the
-   * one-shot presentation. */
+   * transcript ScrollView; Regular installs the same one-shot reveal at
+   * presentation so the running plan card is readable above the seat. Leaving
+   * the step (or settling) releases the presentation. */
   private installPlanReviewSeam(state: QuestionState): void {
     if (!state.flow.isPlanReviewFlow()) {
       state.flow.setPlanInspection(undefined)
+      this.planReviewRevealPending = false
       return
     }
     state.flow.setPlanInspection({
       canInspect: () => this.fullscreen !== undefined,
       inspect: () => this.inspectPlanReview(state, state.status?.reviewSessionId),
-      // Local card-presence probe: the SAME read-only Session/currentness
-      // admission as the inspection, then the official callId identity lookup.
-      // A provable card in the mounted transcript IS the "plan above in
-      // terminal history" that Regular's frozen ordinary layout names; an
-      // identity mismatch/unknown or no card ⇒ the question's own full-text
-      // exception entry (never an unrelated Session's card).
+      // Local card-readability probe: the SAME read-only Session/currentness
+      // admission as the inspection, then the official callId identity lookup
+      // AND the effective expansion. A card that exists but is folded is not
+      // the "plan above in terminal history" that Regular's guidance line
+      // names; an identity mismatch/unknown, no card or a folded card means
+      // the question's own full text is the reading path.
       cardPresent: () => {
         const callId = state.flow.planReviewQuestionForHost()?.intent?.callId
         if (callId === undefined || callId === '') return false
         if (!this.planReviewTargetAdmitted(state, state.status?.reviewSessionId)) return false
-        return this.locatePlanCard(callId) !== undefined
+        const located = this.locatePlanCard(callId)
+        if (located === undefined) return false
+        return this.effectiveMessageExpanded(located.card, this.expandBoundary(), this.userExpandBoundary())
       },
     })
     state.flow.onPlanReadingScroll = (direction, page) => {
@@ -31742,6 +31807,7 @@ export class TuiApp {
       () => { if (this.questionFlowIsLive(target)) this.activeScreen.setFocus(target.frame!) },
       // The next queued flow owns the seat (follow-up P1).
       () => { if (this.questionFlowIsLive(target)) this.setFocusSeat('overlay') },
+      () => { if (this.questionFlowIsLive(target)) this.revealPlanReviewCardOnRegular(target) },
       // The wait that owns the surface CHANGED — a different flow, possibly
       // with a different `agentInputWait` — while the phase stays
       // `waiting-question`, so the activity projection (and with it the

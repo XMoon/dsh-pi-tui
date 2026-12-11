@@ -1639,17 +1639,21 @@ test('Focus resolves the independent search + plan reveals once per projection a
   app.stop()
 })
 
-test('Regular WITH a provable card keeps the frozen ordinary layout (guidance + Keep default)', async () => {
-  // Section 3.4's ordinary Regular UI: the plan is the tool card already
-  // painted above in terminal history; the decision list names it and offers
-  // exactly Keep planning… / Approve plan with Keep as the default. The
-  // in-flow review row is the CARD-UNPROVABLE exception only.
+test('Regular reveals the running plan card and keeps the two-row decision list', async () => {
   const vt = new VirtualTerminal(100, 30)
   const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, { present: planDirectPresenter })
   app.start()
   startedApps.add(app)
   app.setWelcomeCard({ cwd: '/ws', sessionId: SESSION, version: 'test' })
-  app.setTranscript(planTranscript('call-plan-1'))
+  app.setTranscript([
+    { kind: 'user', turn: 0, text: 'plan the upgrade' },
+    { kind: 'assistant', turn: 0, text: 'Here is my plan.' },
+    { kind: 'tool', turn: 1, name: 'exit_plan_mode', callId: 'call-plan-1', args: JSON.stringify({ plan: PLAN_MD }), result: '', status: 'running' },
+  ])
+  await vt.waitForRender()
+  const folded = vt.getViewport().map(line => stripTerminalSequences(line)).join('\n')
+  assert.ok(folded.includes('exit_plan_mode'), `precondition: the card header is present:\n${folded}`)
+  assert.ok(!folded.includes('## Scope'), `precondition: the running card is folded:\n${folded}`)
   const settle = app.askQuestions([{
     id: 'plan-review', question: 'Approve?', header: 'Plan review', detail: PLAN_MD,
     options: [{ label: 'Approve' }, { label: 'Keep planning' }],
@@ -1657,22 +1661,251 @@ test('Regular WITH a provable card keeps the frozen ordinary layout (guidance + 
   }], undefined, { reviewSessionId: SESSION }, false)
   await vt.waitForRender()
   const frame = vt.getViewport().map(line => stripTerminalSequences(line)).join('\n')
-  assert.ok(frame.includes('Read the plan above in terminal history.'),
-    `the Regular ordinary guidance is missing:\n${frame}`)
-  assert.ok(!frame.includes('View review text'), `no exception row with a provable card:\n${frame}`)
-  assert.ok(!frame.includes('View plan'), `Regular offers no View plan:\n${frame}`)
+  assert.ok(frame.includes('## Scope'), `the plan body is revealed above the seat:\n${frame}`)
+  assert.ok(frame.includes('## Execution') && frame.includes('ship it'), `the whole plan body renders:\n${frame}`)
+  assert.ok(frame.includes('Read the plan above in terminal history.'), `the Regular guidance remains:\n${frame}`)
+  assert.ok(!frame.includes('View plan'), `Regular offers no Fullscreen View plan:\n${frame}`)
+  assert.ok(!frame.includes('View review text'), `a readable card keeps the frozen two-row layout:\n${frame}`)
   const rows = frame.split('\n').filter(line => />?\s*(View plan|View review text|Keep planning…|Approve plan)\s*│?\s*$/.test(line))
   assert.equal(rows.length, 2, `exactly two decision rows:\n${frame}`)
   assert.ok(rows[0]!.includes('> Keep planning…'), `Keep is the default:\n${frame}`)
+  assert.ok(rows[1]!.includes('Approve plan'), `Approve stays last:\n${frame}`)
   assert.ok(!rows[1]!.includes('>'), `Approve is never defaulted:\n${frame}`)
-  // Fullscreen restores the frozen three rows (View plan first).
+  vt.sendInput('\r')
+  await vt.waitForRender()
+  const feedback = vt.getViewport().map(line => stripTerminalSequences(line)).join('\n')
+  assert.ok(feedback.includes('What should be changed?'), `Enter on Keep opens the feedback step:\n${feedback}`)
+  vt.sendInput('\x1b')
+  await vt.waitForRender()
   app.setFullscreen(true)
   await vt.waitForRender()
   const fullscreenFrame = vt.getViewport().map(line => stripTerminalSequences(line)).join('\n')
-  assert.ok(fullscreenFrame.includes('View plan'), `Fullscreen offers the real View:\n${fullscreenFrame}`)
-  assert.ok(!fullscreenFrame.includes('View review text'), `no exception row in the frozen Fullscreen layout:\n${fullscreenFrame}`)
-  vt.sendInput('\x1b') // official dismiss
+  assert.ok(fullscreenFrame.includes('View plan'), `Fullscreen offers the located reading entry:\n${fullscreenFrame}`)
+  assert.ok(!fullscreenFrame.includes('View review text'), `Fullscreen keeps the frozen three-row layout:\n${fullscreenFrame}`)
+  assert.ok(!fullscreenFrame.includes('## Scope'), `the Regular-only reveal is released in Fullscreen:\n${fullscreenFrame}`)
+  vt.sendInput('\x1b')
   await settle.then(() => {}, () => {})
+  assert.equal((app as unknown as { planInspection?: unknown }).planInspection, undefined,
+    'settling releases the temporary reveal')
+  app.stop()
+})
+
+test('Regular explicit collapse of the revealed plan falls back to View review text', async () => {
+  const vt = new VirtualTerminal(100, 30)
+  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, { present: planDirectPresenter })
+  app.start()
+  startedApps.add(app)
+  app.setWelcomeCard({ cwd: '/ws', sessionId: SESSION, version: 'test' })
+  app.setTranscript([
+    { kind: 'user', turn: 0, text: 'plan the upgrade' },
+    { kind: 'assistant', turn: 0, text: 'Here is my plan.' },
+    { kind: 'tool', turn: 1, name: 'exit_plan_mode', callId: 'call-plan-1', args: JSON.stringify({ plan: PLAN_MD }), result: '', status: 'running' },
+  ])
+  const settle = app.askQuestions([{
+    id: 'plan-review', question: 'Approve?', header: 'Plan review', detail: PLAN_MD,
+    options: [{ label: 'Approve' }, { label: 'Keep planning' }],
+    intent: { kind: 'plan-review', approve: 'Approve', callId: 'call-plan-1' },
+  }], undefined, { reviewSessionId: SESSION }, false)
+  settle.catch(() => {})
+  await vt.waitForRender()
+  let frame = vt.getViewport().map(line => stripTerminalSequences(line)).join('\n')
+  assert.ok(frame.includes('## Scope'), `the plan body is revealed:\n${frame}`)
+  assert.ok(!frame.includes('View review text'), `a readable card keeps the two-row layout:\n${frame}`)
+  vt.sendInput('\x0f')
+  await vt.waitForRender()
+  frame = vt.getViewport().map(line => stripTerminalSequences(line)).join('\n')
+  assert.ok(frame.includes('View review text'), `the explicit collapse exposes the in-flow entry:\n${frame}`)
+  const rows = frame.split('\n').filter(line => />?\s*(View plan|View review text|Keep planning…|Approve plan)\s*│?\s*$/.test(line))
+  assert.equal(rows.length, 3, `exactly three decision rows after the collapse:\n${frame}`)
+  assert.ok(rows[0]!.includes('View review text') && !rows[0]!.includes('>'), `the added row never steals the cursor:\n${frame}`)
+  assert.ok(rows[1]!.includes('> Keep planning…'), `the cursor stays on the action it held:\n${frame}`)
+  vt.sendInput('\x1b[A')
+  vt.sendInput('\r')
+  await vt.waitForRender()
+  frame = vt.getViewport().map(line => stripTerminalSequences(line)).join('\n')
+  assert.ok(frame.includes('Full review text'), `the in-flow reader opens after the collapse:\n${frame}`)
+  vt.sendInput('\x1b')
+  await vt.waitForRender()
+  vt.sendInput('\x1b')
+  await settle.then(() => {}, () => {})
+  app.stop()
+})
+
+test('toggling the plan flow out of Fullscreen installs the Regular reveal', async () => {
+  const vt = new VirtualTerminal(100, 30)
+  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, { present: planDirectPresenter })
+  app.start()
+  startedApps.add(app)
+  app.setWelcomeCard({ cwd: '/ws', sessionId: SESSION, version: 'test' })
+  app.setFullscreen(true)
+  app.setTranscript([
+    { kind: 'user', turn: 0, text: 'plan the upgrade' },
+    { kind: 'assistant', turn: 0, text: 'Here is my plan.' },
+    { kind: 'tool', turn: 1, name: 'exit_plan_mode', callId: 'call-plan-1', args: JSON.stringify({ plan: PLAN_MD }), result: '', status: 'running' },
+  ])
+  const settle = app.askQuestions([{
+    id: 'plan-review', question: 'Approve?', header: 'Plan review', detail: PLAN_MD,
+    options: [{ label: 'Approve' }, { label: 'Keep planning' }],
+    intent: { kind: 'plan-review', approve: 'Approve', callId: 'call-plan-1' },
+  }], undefined, { reviewSessionId: SESSION }, false)
+  await vt.waitForRender()
+  let frame = vt.getViewport().map(line => stripTerminalSequences(line)).join('\n')
+  assert.ok(frame.includes('View plan'), `Fullscreen offers View plan before the toggle:\n${frame}`)
+  assert.ok(!frame.includes('## Scope'), `Fullscreen keeps the card folded before View:\n${frame}`)
+  app.setFullscreen(false)
+  await vt.waitForRender()
+  frame = vt.getViewport().map(line => stripTerminalSequences(line)).join('\n')
+  assert.ok(frame.includes('## Scope'), `the toggle installs the Regular reveal:\n${frame}`)
+  assert.ok(!frame.includes('View review text'), `the readable card keeps the two-row layout:\n${frame}`)
+  const rows = frame.split('\n').filter(line => />?\s*(View plan|View review text|Keep planning…|Approve plan)\s*│?\s*$/.test(line))
+  assert.equal(rows.length, 2, `exactly two decision rows after the toggle:\n${frame}`)
+  assert.ok(rows[0]!.includes('> Keep planning…'), `Keep is the default after the toggle:\n${frame}`)
+  vt.sendInput('\x1b')
+  await settle.then(() => {}, () => {})
+  app.stop()
+})
+
+test('Regular reveals a nested PTC plan card through its root disclosure', async () => {
+  const root: Extract<TranscriptMessage, { kind: 'tool' }> = {
+    kind: 'tool', turn: 1, name: 'run_code', callId: 'call-root',
+    args: '{}', result: '', status: 'running',
+    subCalls: [{
+      kind: 'tool', turn: 1, name: 'exit_plan_mode', subCallId: 'call-plan-1',
+      parentCallId: 'call-root', rootCallId: 'call-root',
+      args: JSON.stringify({ plan: PLAN_MD }), result: '', status: 'running',
+    }],
+  }
+  const vt = new VirtualTerminal(100, 30)
+  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, { present: planDirectPresenter })
+  app.start()
+  startedApps.add(app)
+  app.setWelcomeCard({ cwd: '/ws', sessionId: SESSION, version: 'test' })
+  app.setTranscript([
+    { kind: 'user', turn: 0, text: 'plan via run_code' },
+    root,
+  ])
+  await vt.waitForRender()
+  const folded = vt.getViewport().map(line => stripTerminalSequences(line)).join('\n')
+  assert.ok(folded.includes('run_code'), `precondition: the root card header is present:\n${folded}`)
+  assert.ok(!folded.includes('## Scope'), `precondition: the nested plan is folded:\n${folded}`)
+  const settle = app.askQuestions([{
+    id: 'plan-review', question: 'Approve?', header: 'Plan review', detail: PLAN_MD,
+    options: [{ label: 'Approve' }, { label: 'Keep planning' }],
+    intent: { kind: 'plan-review', approve: 'Approve', callId: 'call-plan-1' },
+  }], undefined, { reviewSessionId: SESSION }, false)
+  await vt.waitForRender()
+  const frame = vt.getViewport().map(line => stripTerminalSequences(line)).join('\n')
+  assert.ok(frame.includes('## Scope'), `the nested plan body renders through the root disclosure:\n${frame}`)
+  assert.ok(!frame.includes('View review text'), `the readable nested card keeps the two-row layout:\n${frame}`)
+  const rows = frame.split('\n').filter(line => />?\s*(View plan|View review text|Keep planning…|Approve plan)\s*│?\s*$/.test(line))
+  assert.equal(rows.length, 2, `exactly two decision rows:\n${frame}`)
+  assert.ok(rows[0]!.includes('> Keep planning…'), `Keep is the default:\n${frame}`)
+  vt.sendInput('\x1b')
+  await settle.then(() => {}, () => {})
+  app.stop()
+})
+
+test('Regular retries the plan reveal when the card arrives after the question', async () => {
+  const vt = new VirtualTerminal(100, 30)
+  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, { present: planDirectPresenter })
+  app.start()
+  startedApps.add(app)
+  app.setWelcomeCard({ cwd: '/ws', sessionId: SESSION, version: 'test' })
+  app.setTranscript([{ kind: 'user', turn: 0, text: 'plan the upgrade' }])
+  const settle = app.askQuestions([{
+    id: 'plan-review', question: 'Approve?', header: 'Plan review', detail: PLAN_MD,
+    options: [{ label: 'Approve' }, { label: 'Keep planning' }],
+    intent: { kind: 'plan-review', approve: 'Approve', callId: 'call-plan-1' },
+  }], undefined, { reviewSessionId: SESSION }, false)
+  settle.catch(() => {})
+  await vt.waitForRender()
+  let frame = vt.getViewport().map(line => stripTerminalSequences(line)).join('\n')
+  assert.ok(frame.includes('View review text'), `the missing card falls back to the in-flow entry:\n${frame}`)
+  assert.ok(!frame.includes('## Scope'), `no plan body before the card arrives:\n${frame}`)
+  app.setTranscript([
+    { kind: 'user', turn: 0, text: 'plan the upgrade' },
+    { kind: 'tool', turn: 1, name: 'exit_plan_mode', callId: 'call-plan-1', args: JSON.stringify({ plan: PLAN_MD }), result: '', status: 'running' },
+  ])
+  await vt.waitForRender()
+  frame = vt.getViewport().map(line => stripTerminalSequences(line)).join('\n')
+  assert.ok(frame.includes('## Scope'), `the late card is revealed:\n${frame}`)
+  assert.ok(!frame.includes('View review text'), `the readable card returns to the two-row layout:\n${frame}`)
+  const rows = frame.split('\n').filter(line => />?\s*(View plan|View review text|Keep planning…|Approve plan)\s*│?\s*$/.test(line))
+  assert.equal(rows.length, 2, `exactly two decision rows after the retry:\n${frame}`)
+  assert.ok(rows[0]!.includes('> Keep planning…'), `Keep is the default after the retry:\n${frame}`)
+  vt.sendInput('\x1b')
+  await settle.then(() => {}, () => {})
+  app.stop()
+})
+
+test('Regular Focus reveals the plan inside its collapsed Thought', async () => {
+  const vt = new VirtualTerminal(100, 30)
+  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, { present: planDirectPresenter })
+  app.start()
+  startedApps.add(app)
+  app.setWelcomeCard({ cwd: '/ws', sessionId: SESSION, version: 'test' })
+  app.setDisplayPreset('focus')
+  app.setTranscript([
+    { kind: 'user', turn: 0, text: 'plan the upgrade' },
+    { kind: 'assistant', turn: 0, text: 'Here is my plan.' },
+    { kind: 'tool', turn: 1, name: 'exit_plan_mode', callId: 'call-plan-1', args: JSON.stringify({ plan: PLAN_MD }), result: '', status: 'running' },
+  ])
+  await vt.waitForRender()
+  const folded = vt.getViewport().map(line => stripTerminalSequences(line)).join('\n')
+  assert.ok(!folded.includes('## Scope'), `precondition: the Focus Thought hides the running card:\n${folded}`)
+  const settle = app.askQuestions([{
+    id: 'plan-review', question: 'Approve?', header: 'Plan review', detail: PLAN_MD,
+    options: [{ label: 'Approve' }, { label: 'Keep planning' }],
+    intent: { kind: 'plan-review', approve: 'Approve', callId: 'call-plan-1' },
+  }], undefined, { reviewSessionId: SESSION }, false)
+  await vt.waitForRender()
+  const frame = vt.getViewport().map(line => stripTerminalSequences(line)).join('\n')
+  assert.ok(frame.includes('## Scope') && frame.includes('ship it'), `the reveal opens the hiding Thought:\n${frame}`)
+  assert.ok(!frame.includes('View review text'), `a readable card keeps the frozen two-row layout:\n${frame}`)
+  const rows = frame.split('\n').filter(line => />?\s*(View plan|View review text|Keep planning…|Approve plan)\s*│?\s*$/.test(line))
+  assert.equal(rows.length, 2, `exactly two decision rows:\n${frame}`)
+  assert.ok(rows[0]!.includes('> Keep planning…'), `Keep is the default:\n${frame}`)
+  vt.sendInput('\x1b')
+  await settle.then(() => {}, () => {})
+  app.stop()
+})
+
+test('a queued plan review reveals its own card when handed the seat', async () => {
+  const vt = new VirtualTerminal(100, 30)
+  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, { present: planDirectPresenter })
+  app.start()
+  startedApps.add(app)
+  app.setWelcomeCard({ cwd: '/ws', sessionId: SESSION, version: 'test' })
+  const queuedPlan = PLAN_MD.replace('# Upgrade 0.5.7', '# Queued 0.5.7').replace('ship it', 'queued tail')
+  app.setTranscript([
+    { kind: 'user', turn: 0, text: 'first plan' },
+    { kind: 'tool', turn: 1, name: 'exit_plan_mode', callId: 'call-plan-1', args: JSON.stringify({ plan: PLAN_MD }), result: '', status: 'running' },
+    { kind: 'user', turn: 2, text: 'second plan' },
+    { kind: 'tool', turn: 3, name: 'exit_plan_mode', callId: 'call-plan-2', args: JSON.stringify({ plan: queuedPlan }), result: '', status: 'running' },
+  ])
+  const question = (callId: string) => ({
+    id: 'plan-review', question: 'Approve?', header: 'Plan review', detail: PLAN_MD,
+    options: [{ label: 'Approve' }, { label: 'Keep planning' }],
+    intent: { kind: 'plan-review' as const, approve: 'Approve', callId },
+  })
+  const first = app.askQuestions([question('call-plan-1')], undefined, { reviewSessionId: SESSION }, false)
+  const second = app.askQuestions([question('call-plan-2')], undefined, { reviewSessionId: SESSION }, false)
+  first.catch(() => {})
+  second.catch(() => {})
+  await vt.waitForRender()
+  let frame = vt.getViewport().map(line => stripTerminalSequences(line)).join('\n')
+  assert.ok(frame.includes('ship it'), `the active card body is revealed:\n${frame}`)
+  assert.ok(!frame.includes('queued tail'), `the queued card body stays folded:\n${frame}`)
+  vt.sendInput('\x1b')
+  await vt.waitForRender()
+  frame = vt.getViewport().map(line => stripTerminalSequences(line)).join('\n')
+  assert.ok(frame.includes('queued tail'), `the handed-over card body is revealed:\n${frame}`)
+  assert.ok(!frame.includes('View review text'), `the handed-over readable card keeps two rows:\n${frame}`)
+  const rows = frame.split('\n').filter(line => />?\s*(View plan|View review text|Keep planning…|Approve plan)\s*│?\s*$/.test(line))
+  assert.equal(rows.length, 2, `exactly two decision rows after handover:\n${frame}`)
+  assert.ok(rows[0]!.includes('> Keep planning…'), `Keep is the default after handover:\n${frame}`)
+  vt.sendInput('\x1b')
+  await Promise.all([first.catch(() => {}), second.catch(() => {})])
   app.stop()
 })
 

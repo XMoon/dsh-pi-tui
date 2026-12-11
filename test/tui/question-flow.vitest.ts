@@ -2587,6 +2587,35 @@ test('without the inspection capability the decision list keeps Keep first (Regu
   assert.ok(keepRow >= 0 && lines[keepRow]!.trimStart().startsWith('>'), `Keep planning holds the default cursor:\n${joined}`)
 })
 
+test('Regular with an unreadable card offers View review text', () => {
+  const flow = planMakeFlow([planQuestionFixture()])
+  flow.setMaxRows(24)
+  flow.setPlanInspection(planInspectionSeam(() => false, () => false, () => false))
+  const lines = planRender(flow)
+  const joined = lines.join('\n')
+  assert.ok(joined.includes('View review text'), `the in-flow reading row is missing:\n${joined}`)
+  assert.ok(!joined.includes('View plan'), `Regular must not offer an unusable View plan:\n${joined}`)
+  assert.ok(!joined.includes('Read the plan above in terminal history.'), `an unreadable card cannot claim the transcript reading:\n${joined}`)
+  const reviewRow = lines.findIndex(line => line.includes('View review text'))
+  assert.ok(reviewRow >= 0 && lines[reviewRow]!.trimStart().startsWith('>'), `the reading row holds the default cursor:\n${joined}`)
+  flow.handleInput('\r')
+  const fallback = planRender(flow).join('\n')
+  assert.ok(fallback.includes('Full review text'), `the reading row opens the in-flow text:\n${fallback}`)
+  assert.ok(fallback.includes('# Upgrade 0.5.7'), `the complete body renders:\n${fallback}`)
+})
+
+test('Regular with a readable card keeps the guidance and Keep first', () => {
+  const flow = planMakeFlow([planQuestionFixture()])
+  flow.setMaxRows(24)
+  flow.setPlanInspection(planInspectionSeam(() => false, () => false, () => true))
+  const lines = planRender(flow)
+  const joined = lines.join('\n')
+  assert.ok(joined.includes('Read the plan above in terminal history.'), `the readable card keeps the guidance:\n${joined}`)
+  assert.ok(!joined.includes('View review text'), `no exception row for a readable card:\n${joined}`)
+  const keepRow = lines.findIndex(line => line.includes('Keep planning…'))
+  assert.ok(keepRow >= 0 && lines[keepRow]!.trimStart().startsWith('>'), `Keep is the default:\n${joined}`)
+})
+
 test('Enter on Approve answers the OFFICIAL approve label through the flow settle', () => {
   const settled: unknown[] = []
   const flow = planMakeFlow([planQuestionNoDetail()], { onDone: answers => settled.push(answers) })
