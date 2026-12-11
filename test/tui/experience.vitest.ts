@@ -4,8 +4,13 @@
  */
 
 import assert from 'node:assert/strict'
-import { createAppLifecycleGuard } from '../support/app-lifecycle-guard.ts'
-import { afterEach, test } from 'vitest'
+import { afterEach, test, vi } from 'vitest'
+import { visibleWidth, wrapTextWithAnsi } from '@xmoon76/pi-tui'
+import { darkColors } from '../../src/domain/display/theme.ts'
+import { setTheme } from '../../src/tui/theme/runtime.ts'
+import { WorkingIndicator } from '../../src/tui/components/working-indicator.ts'
+import { createRenderingHarness } from '../support/rendering-harness.ts'
+import type { TranscriptViewportAnchor } from '../../src/tui-app.ts'
 import { TuiApp } from '../../src/tui-app.ts'
 import { VirtualTerminal } from '../support/virtual-terminal.ts'
 
@@ -14,23 +19,12 @@ import { VirtualTerminal } from '../support/virtual-terminal.ts'
  * vendored keybindings are process-global) is held only by LIVE surfaces,
  * so a test that starts an app must not leak the slot into the next test
  * (see src/tui/process-slot.ts). */
-const { started: startedApps, disposeAll: disposeStartedApps } = createAppLifecycleGuard<TuiApp>()
+const { startedApps, disposeStartedApps, startApp, startAppWithWrites, viewport } = createRenderingHarness()
 afterEach(() => {
   disposeStartedApps()
+  vi.useRealTimers()
+  setTheme('dark')
 })
-
-function startApp(): { vt: VirtualTerminal; app: TuiApp } {
-  const vt = new VirtualTerminal(100, 24)
-  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} })
-  app.start()
-  startedApps.add(app)
-  return { vt, app }
-}
-
-async function viewport(vt: VirtualTerminal): Promise<string> {
-  await vt.waitForRender()
-  return vt.getViewport().join('\n')
-}
 
 test('mounted footer retains model and workspace when partial usage updates arrive', async () => {
   const { vt, app } = startApp()
@@ -156,4 +150,279 @@ test('fullscreen renders content with the editor pinned to the bottom', async ()
   await viewport(vt)
   assert.deepEqual(submissions, ['in fullscreen', 'in regular'])
   assert.deepEqual(changes, [true, false])
+})
+
+const WHALE_MARKERS = [".--'---._", '.------._', '.-------.', ".---'--.", '/ /~~~~~~']
+const hasWhale = (view: string): boolean => WHALE_MARKERS.some(marker => view.includes(marker))
+
+test('Welcome invites the first message until actual facts arrive, and reflows across its three layouts', async () => {
+  const { vt, app } = startApp()
+  app.setWelcomeIdle(true)
+  for (const width of [100, 60, 23]) {
+    vt.resize(width, 24)
+    const view = await viewport(vt)
+    const joined = view.replace(/[│╭╮╰╯]/g, '').replace(/\s+/g, ' ')
+    assert.ok(joined.includes('type a message to start a session'))
+    assert.equal(hasWhale(view), width >= 24)
+  }
+  app.setWelcomeCard({ cwd: '/ws', sessionId: 'session-1', model: 'p/m', version: '0.1.0', preset: 'code' })
+  for (const width of [23, 60, 100]) {
+    vt.resize(width, 24)
+    const view = await viewport(vt)
+    assert.equal(hasWhale(view), width >= 24)
+    assert.equal(view.includes('🐋 dsh-pi-tui'), width < 24)
+    for (const fact of ['session-1', 'p/m', 'code', '/ws', '0.1.0']) assert.ok(view.includes(fact), fact)
+    assert.ok(!view.includes('type a message to start'))
+    assert.ok(!view.includes('…'))
+    assert.ok(view.split('\n').every(row => visibleWidth(row) <= width))
+    if (width === 60) {
+      const rows = view.split('\n')
+      assert.ok(rows.findIndex(row => row.includes('dsh-pi-tui') && !row.includes('🐋')) > rows.findIndex(hasWhale))
+    }
+  }
+  app.setWelcomeCard({ cwd: '/ws', sessionId: 'session-absent-fact', version: '0.1.0' })
+  const view = await viewport(vt)
+  assert.ok(view.includes('session-absent-fact'))
+  assert.ok(!/unconfigured|no model|model[ \t]*\S|preset[ \t]*\S/.test(view))
+})
+
+test('Working animates in the active surface, follows icon changes, and removes its row when idle', async () => {
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+  const { vt, app } = startApp()
+  app.setWorking(true)
+  for (const fullscreen of [false, true, false]) {
+    app.setFullscreen(fullscreen)
+    const working = async () => {
+      const rows = (await viewport(vt)).split('\n')
+      const index = rows.findIndex(row => row.includes('Working'))
+      assert.ok(index >= 0)
+      assert.ok(rows[index + 1]?.includes('─'.repeat(10)))
+      return rows[index]!
+    }
+    const first = await working()
+    vi.advanceTimersByTime(500)
+    const second = await working()
+    assert.notEqual(first, second)
+    assert.ok(first.includes('🐋') || first.includes('🐳'))
+    assert.ok(second.includes('🐋') || second.includes('🐳'))
+  }
+  for (const style of ['symbols', 'minimal'] as const) {
+    app.setIconStyle(style)
+    const view = await viewport(vt)
+    assert.match(view, /[∙◦] +Working/)
+  }
+  app.setWorking(false)
+  assert.ok(!(await viewport(vt)).includes('Working'))
+})
+
+test('a custom Working indicator keeps its frames and owns exactly one timer through changes and disposal', () => {
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+  const renders: string[] = []
+  const indicator = new WorkingIndicator(() => renders.push(indicator.render(80).join('')), { frames: ['❄️'], intervalMs: 10 })
+  try {
+    indicator.start()
+    indicator.setIconStyleFrames(['•', '◦'])
+    assert.ok(renders.at(-1)?.includes('❄️'))
+    assert.equal(vi.getTimerCount(), 0)
+    const dark = renders.at(-1)
+    setTheme('light')
+    indicator.refresh()
+    assert.notEqual(renders.at(-1), dark)
+    indicator.setFrames(['a', 'b'])
+    indicator.start()
+    assert.equal(vi.getTimerCount(), 1)
+    const before = renders.length
+    vi.advanceTimersByTime(10)
+    assert.equal(renders.length, before + 1)
+    indicator.setFrames([])
+    assert.equal(vi.getTimerCount(), 0)
+    const cleared = renders.length
+    vi.advanceTimersByTime(100)
+    assert.equal(renders.length, cleared)
+    indicator.setFrames(['a', 'b'])
+    assert.equal(vi.getTimerCount(), 1)
+  } finally {
+    indicator.dispose()
+  }
+  assert.equal(vi.getTimerCount(), 0)
+  const stopped = renders.length
+  indicator.refresh()
+  assert.equal(renders.length, stopped)
+})
+test('welcome card shows the whale and full facts in the wide layout', async () => {
+  const { vt, app } = startApp()
+  // Values long enough to wrap inside the ~76-col side-by-side facts column.
+  const longCwd = `/very/long/working/directory/that/keeps/going/${'segment/'.repeat(12)}end`
+  const longSession = `session-${'x'.repeat(100)}`
+  app.setWelcomeCard({
+    cwd: longCwd,
+    sessionId: longSession,
+    model: 'opencode-go/deepseek-v4-flash',
+    version: '0.1.0-rc.6',
+    preset: 'standard',
+  })
+  const view = await viewport(vt)
+  // Facts render in full: the session id is never truncated, and long lines
+  // wrap instead of ending in an ellipsis. The side-by-side facts column is
+  // 72 cells at width 100 (inner 96 − widest whale 20 − gap 4); recompute
+  // the actual wrap segments (label + value) and check each survives in the
+  // stripped viewport.
+  const factsColumn = 100 - 4 - 24
+  const plain = view.split('\n').map(line => line.replace(/\x1b\[[0-9;]*m/g, '')).join('\n')
+  for (const segment of wrapTextWithAnsi(`session  ${longSession}`, factsColumn)) {
+    assert.ok(plain.includes(segment), `session id segment truncated:\n${view}`)
+  }
+  for (const segment of wrapTextWithAnsi(`cwd      ${longCwd}`, factsColumn)) {
+    assert.ok(plain.includes(segment), `cwd segment truncated:\n${view}`)
+  }
+  assert.ok(view.includes('deepseek-v4-flash'), `model missing:\n${view}`)
+  assert.ok(view.includes('standard'), `preset missing:\n${view}`)
+  assert.ok(view.includes('0.1.0-rc.6'), `version missing:\n${view}`)
+  assert.ok(!view.includes('…'), `facts ellipsized:\n${view}`)
+  // 100 >= 72: the whale mascot renders side-by-side with the facts.
+  assert.ok(hasWhale(view), `whale missing:\n${view}`)
+  // No physical row overflows the terminal width (ANSI-aware).
+  for (const line of view.split('\n')) {
+    assert.ok(visibleWidth(line) <= 100, `row overflows terminal width:\n${view}`)
+  }
+  // The full-width box frames the card.
+  assert.ok(view.includes('╭'), `box top missing:\n${view}`)
+  assert.ok(view.includes('╰'), `box bottom missing:\n${view}`)
+  assert.ok(view.includes('│'), `box sides missing:\n${view}`)
+})
+
+test('theme switch repaints the welcome card: whale gradient stays, facts follow the palette', async () => {
+  const vt = new VirtualTerminal(100, 24)
+  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} })
+  app.start()
+
+  startedApps.add(app)
+  app.setWelcomeCard({ cwd: '/ws', sessionId: 'session-x', model: 'p/m', version: '0.0.0' })
+  await vt.waitForRender()
+  const lines = vt.getViewport()
+  const whaleRow = lines.findIndex(line => WHALE_MARKERS.some(marker => line.includes(marker)))
+  assert.ok(whaleRow >= 0, `welcome card missing:\n${lines.join('\n')}`)
+  // The whale gradient is a fixed brand ramp: the first glyph of the
+  // marker row (skipping the box's `│ ` prefix) paints one of the six
+  // ramp colors (the variant is random).
+  const whaleCol = lines[whaleRow]!.slice(2).search(/\S/) + 2
+  const ramp = [0x63c7d1, 0x5dbbd4, 0x56afd7, 0x50a3d9, 0x4996da, 0x4389d8]
+  const darkWhale = vt.getCellFgRgb(whaleRow, whaleCol)
+  assert.ok(darkWhale !== undefined && ramp.includes(darkWhale), `whale must paint a brand ramp color, got ${darkWhale}:\n${lines.join('\n')}`)
+  // The facts title is the welcome card's own row (the header also reads
+  // "dsh-pi-tui", so exclude the 🐋 header row).
+  const titleRow = lines.findIndex(line => line.includes('dsh-pi-tui') && !line.includes('🐋'))
+  assert.ok(titleRow >= 0, `facts title missing:\n${lines.join('\n')}`)
+  const titleCol = lines[titleRow]!.indexOf('dsh-pi-tui')
+  assert.equal(vt.getCellFgRgb(titleRow, titleCol), 0xf5f5f5, 'dark title must be #F5F5F5 (textStrong)')
+  app.applyTheme('light')
+  await vt.waitForRender()
+  // Facts follow the live palette; the whale gradient stays fixed (the
+  // width cache must not freeze the old ANSI).
+  assert.equal(vt.getCellFgRgb(titleRow, titleCol), 0x1a1a1a, 'light title must be #1A1A1A (textStrong)')
+  assert.equal(vt.getCellFgRgb(whaleRow, whaleCol), darkWhale, 'whale gradient must survive the theme switch')
+  app.stop()
+})
+
+test('fullscreen anchor offsets follow the welcome card height across layout breakpoints', async () => {
+  const { vt, app } = startApp(100, 30)
+  const messages = [
+    { kind: 'user' as const, turn: 1, text: 'first user' },
+    { kind: 'assistant' as const, turn: 1, text: 'first answer' },
+    ...Array.from({ length: 20 }, (_, index) => ({ kind: 'assistant' as const, turn: index + 2, text: `tail ${index}` })),
+  ]
+  app.setWelcomeCard({ cwd: '/ws', sessionId: 'session-1', model: 'p/m', version: '0.1.0' })
+  app.setTranscript(messages)
+  app.setFullscreen(true)
+  await viewport(vt)
+  const anchor: TranscriptViewportAnchor = {
+    scrollTop: 0,
+    top: {
+      turn: 5,
+      rowKind: 'message',
+      occurrence: 0,
+      message: { kind: 'assistant', turn: 5, text: 'tail 3' },
+      rowOffset: 0,
+      viewportOffset: 0,
+    },
+  }
+  // The anchored message must sit at the viewport top in EVERY layout: a
+  // stale welcome height would shift the row mapping.
+  const assertAnchored = async (label: string): Promise<void> => {
+    assert.equal(app.restoreTranscriptViewportAnchor(anchor, 'top'), true)
+    const view = await viewport(vt)
+    assert.ok(view.includes('tail 3'), `${label} anchor message missing:\n${view}`)
+    assert.ok(!view.includes('tail 2'), `${label} anchor must not leave the previous message at the top:\n${view}`)
+  }
+  await assertAnchored('wide')
+  vt.resize(60, 30)
+  await assertAnchored('stacked')
+  vt.resize(23, 30)
+  await assertAnchored('compact')
+  app.stop()
+})
+
+test('hostile welcome-card facts never reach the TTY raw and stay one physical line each', async () => {
+  const { vt, app, writes } = startAppWithWrites()
+  const hostile = 'Evil\nName\r\nTabbed\tX\u001b]52;c;YXR0YWNr\u0007tail'
+  const collapsed = 'Evil Name Tabbed   Xtail'
+  // The card's facts are Session/model/preset/package metadata. `setWelcomeCard`
+  // keeps the raw cwd as the workspace-root authority; only the DISPLAY values
+  // may be projected.
+  app.setWelcomeCard({
+    cwd: `/root/${hostile}`,
+    sessionId: hostile,
+    model: `p/${hostile}`,
+    version: hostile,
+    preset: hostile,
+  })
+  const view = await viewport(vt)
+  const stream = writes.join('')
+  assert.ok(!stream.includes('YXR0YWNr'), `no OSC payload from welcome facts reaches the TTY:\n${view}`)
+  assert.ok(!stream.includes('\u009b'), 'no raw C1 byte from welcome facts reaches the TTY')
+  assert.ok(!stream.includes('\u001b]52'), 'no raw OSC introducer from welcome facts reaches the TTY')
+  const plainView = view.replace(/\x1b\[[0-9;]*m/g, '')
+  assert.ok(plainView.includes(collapsed), `the collapsed facts survive on one row:\n${plainView}`)
+  app.stop()
+})
+
+test('live theme switch recolors every surface while the content stays identical', async () => {
+  const vt = new VirtualTerminal(100, 24)
+  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} })
+  app.start()
+
+  startedApps.add(app)
+  app.setStatus({ model: 'p/m', cwd: '/ws', branch: 'main', turns: 2, steps: 3 })
+  app.setPlanMode(true)
+  app.setTodoSummary([{ content: 'fix the theme', status: 'in_progress' }])
+  app.setTasks([{ id: 'bash-1', label: 'review', status: 'running', kind: 'bash' }])
+  app.setQueueItems([{ id: 'q1', text: 'hello', mode: 'followup' }])
+  app.setWorking(true)
+  await vt.waitForRender()
+  // Locate the header row (contains the plan badge).
+  const findRow = (needle: string): number => {
+    const lines = vt.getViewport()
+    const index = lines.findIndex(line => line.includes(needle))
+    assert.ok(index !== -1, `row with ${needle} missing`)
+    return index
+  }
+  const headerRow = findRow('[plan]')
+  const badgeCol = (): number => vt.getViewport()[headerRow]!.indexOf('[plan]')
+  // Dark palette: the plan badge renders with the dark warning token.
+  assert.equal(vt.getCellFgRgb(headerRow, badgeCol()), 0xe8a838, 'dark plan badge must be #E8A838')
+  app.applyTheme('light')
+  await vt.waitForRender()
+  assert.equal(vt.getCellFgRgb(headerRow, badgeCol()), 0x92660a, 'light plan badge must be #92660A')
+  // Content is unchanged by the switch.
+  const before = vt.getViewport().join('\n')
+  app.applyTheme('dark')
+  await vt.waitForRender()
+  assert.equal(vt.getViewport().join('\n'), before, 'theme switch must not change content')
+  // A custom palette applies too; unset tokens keep the base.
+  app.applyPalette({ ...darkColors, primary: '#123456' })
+  await vt.waitForRender()
+  assert.equal(vt.getCellFgRgb(headerRow, badgeCol()), 0xe8a838, 'unset tokens keep the base palette')
+  app.applyTheme('dark')
+  app.setWorking(false)
+  app.stop()
 })
