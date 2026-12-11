@@ -3,7 +3,6 @@
   "note": "The pre-existing fixed waits in the test tree, including the calls to the SHARED fixed-wait helpers (the helper names are derived from the support modules, so a new helper is covered automatically). The New Test Policy's deterministic-async rule governs NEW tests: the guard fails when a file that is NOT in this baseline introduces a fixed wait without a stated reason, and when a baseline file's wait count GROWS. The baseline is a floor, not a target.",
   "fixedWaits": {
     "app/communication-policy.test.ts": 3,
-    "app/compaction.test.ts": 3,
     "app/direct-command-origin.test.ts": 12,
     "app/export-command.test.ts": 15,
     "app/remote-semantics-smoke.test.ts": 4,

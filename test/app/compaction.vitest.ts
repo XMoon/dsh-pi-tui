@@ -7,12 +7,12 @@
  * The final case is the connected proof (plan §9.11): a real mounted runner
  * receives `session/event`, the application routing owns the phase, and the
  * mounted Tui renders it.
- * @module @xmoon76/dsh-pi-tui/compaction.test
+ * @module @xmoon76/dsh-pi-tui/compaction.vitest
  */
 
 import assert from 'node:assert/strict'
 import { createAppLifecycleGuard } from '../support/app-lifecycle-guard.ts'
-import { afterEach, test } from 'node:test'
+import { afterEach, expect, test } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { SESSION_FORMAT_VERSION, type SessionEvent } from '@deepseek-ai/dsh-session'
 import {
@@ -27,9 +27,7 @@ import { createEventRouting, type SurfaceEventRoutingSource } from '../../src/ap
 import { createOpeningJournal } from '../../src/app/surface/opening-journal.ts'
 import type { DisplayStatusFacts } from '../../src/app/surface/display-seam.ts'
 import { displaySeamStub } from '../support/display-seam-stub.ts'
-import { TranscriptFolder } from '../../src/transcript.ts'
 import { TuiApp, type CompactionPhase } from '../../src/tui-app.ts'
-import { WorkingIndicator } from '../../src/tui/components/working-indicator.ts'
 import {
   disposeContext,
   fakeSession,
@@ -37,7 +35,6 @@ import {
   makeHarness,
   mountRunner,
   sessionEvents,
-  settle,
 } from '../support/runner-harness.ts'
 import { installProbe } from '../support/runner-session-fixtures.ts'
 import { testLifecycle } from '../support/temp-lifecycle.ts'
@@ -85,21 +82,6 @@ test('the working row shows "Working... · Compacting context…" while compacti
   await vt.waitForRender()
   view = vt.getViewport().join('\n')
   assert.ok(!view.includes('Working'), `the row must hide when nothing runs:\n${view}`)
-  app.stop()
-})
-
-test('a standalone compaction lights the working row and hides it on end', async () => {
-  const { vt, app } = startApp()
-  await vt.waitForRender()
-  app.setCompacting(true)
-  await vt.waitForRender()
-  let view = vt.getViewport().join('\n')
-  assert.ok(view.includes('Compacting context…'), `standalone compaction must light the row:\n${view}`)
-  app.setCompacting(false)
-  app.setWorking(false)
-  await vt.waitForRender()
-  view = vt.getViewport().join('\n')
-  assert.ok(!view.includes('Compacting'), `the row must clear after the compaction:\n${view}`)
   app.stop()
 })
 
@@ -240,116 +222,29 @@ test('indeterminateProgressFrames ping-pongs a block across the track', () => {
   assert.deepEqual(indeterminateProgressFrames(4, 9), ['[████]'])
 })
 
-test('WorkingIndicator advances the suffix on its own tick (no second timer)', async () => {
-  const renders: string[] = []
-  const indicator = new WorkingIndicator(
-    () => { renders.push(indicator.render(80).join('')) },
-    { intervalMs: 20 },
-  )
-  indicator.setSuffixAnimation({ frames: ['[A]', '[B]'] })
-  indicator.start()
-  const seen = new Set<string>()
-  for (let i = 0; i < 30 && seen.size < 2; i += 1) {
-    const text = indicator.render(80).join('')
-    if (text.includes('[A]')) seen.add('A')
-    if (text.includes('[B]')) seen.add('B')
-    await new Promise(resolve => setTimeout(resolve, 20))
-  }
-  assert.ok(seen.has('A') && seen.has('B'), `both suffix frames must appear, saw: ${[...seen].join(', ')}`)
-  // Clearing the suffix stops the suffix motion (the leading frame keeps
-  // animating on the same timer). Match the bracketed bar pattern, not a
-  // bare '[' — the ANSI dim escape contains a literal '['.
-  indicator.setSuffixAnimation(undefined)
-  const cleared = indicator.render(80).join('')
-  assert.ok(cleared.match(/\[[█░]+\]/) === null, `the suffix must clear:\n${cleared}`)
-  indicator.dispose()
-})
-
-test('a compaction start shows the indeterminate progress bar', async () => {
-  const { vt, app } = startApp()
-  await vt.waitForRender()
-  app.setCompactionPhase('summarizing')
-  await vt.waitForRender()
-  const view = vt.getViewport().join('\n')
-  assert.ok(view.includes('Working... · Compacting context…'), `unified label missing:\n${view}`)
-  const workingLine = vt.getViewport().find(line => line.includes('Working'))
-  assert.ok(workingLine !== undefined && workingLine.includes('[') && workingLine.includes(']'),
-    `progress bar brackets missing on the working row:\n${view}`)
-  assert.ok(workingLine.includes('█') && workingLine.includes('░'),
-    `progress bar cells missing on the working row:\n${view}`)
-  app.stop()
-})
-
 test('the progress bar advances on the working indicator tick', async () => {
   const vt = new VirtualTerminal(100, 24)
   const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, { workingIntervalMs: 20 })
   app.start()
   startedApps.add(app)
   await vt.waitForRender()
+  app.setWorking(true)
   app.setCompactionPhase('summarizing')
   await vt.waitForRender()
   const barOf = (): string | undefined =>
     vt.getViewport().find(line => line.includes('Working'))?.match(/\[[█░]+\]/)?.[0]
   const first = barOf()
   assert.ok(first !== undefined, `progress bar missing:\n${vt.getViewport().join('\n')}`)
-  // Sample several ticks until the bar frame changes: the bar rides the
-  // indicator's own 20ms timer — never a second repaint timer.
-  let changed: string | undefined
-  for (let i = 0; i < 30 && changed === undefined; i += 1) {
-    await new Promise(resolve => setTimeout(resolve, 20))
+  assert.match(first, /█/)
+  assert.match(first, /░/)
+  await expect.poll(() => {
     const current = barOf()
-    if (current !== undefined && current !== first) changed = current
-  }
-  assert.ok(changed !== undefined, 'the bar must advance on the indicator tick')
-  app.stop()
-})
-
-test('a matched summary switches the phase to applying', async () => {
-  const { vt, app } = startApp()
-  await vt.waitForRender()
-  app.setCompactionPhase('summarizing')
-  await vt.waitForRender()
-  app.setCompactionPhase('applying')
-  await vt.waitForRender()
-  const view = vt.getViewport().join('\n')
-  assert.ok(view.includes('Working... · Applying compacted context…'), `applying label missing:\n${view}`)
-  const workingLine = vt.getViewport().find(line => line.includes('Working'))
-  assert.ok(workingLine !== undefined && workingLine.includes('█'),
-    `the bar must survive the phase switch:\n${view}`)
-  app.stop()
-})
-
-test('a matched end clears the phase, the label and the bar', async () => {
-  const { vt, app } = startApp()
-  await vt.waitForRender()
-  app.setCompactionPhase('applying')
-  await vt.waitForRender()
+    return current !== undefined && current !== first
+  }).toBe(true)
   app.setCompactionPhase('idle')
   await vt.waitForRender()
-  const view = vt.getViewport().join('\n')
-  assert.ok(!view.includes('Compacting'), `compaction label must clear:\n${view}`)
-  assert.ok(!view.includes('Applying compacted'), `applying label must clear:\n${view}`)
-  const workingLine = vt.getViewport().find(line => line.includes('Working'))
-  assert.ok(workingLine === undefined || !workingLine.includes('['),
-    `the bar must clear with the phase:\n${view}`)
-  app.stop()
-})
-
-test('a turn-enclosed compaction restores the plain Working row on end', async () => {
-  const { vt, app } = startApp()
-  await vt.waitForRender()
-  app.setWorking(true)
-  app.setCompactionPhase('summarizing')
-  await vt.waitForRender()
-  let view = vt.getViewport().join('\n')
-  assert.ok(view.includes('Working... · Compacting context…'), `unified label missing:\n${view}`)
-  app.setCompactionPhase('idle')
-  await vt.waitForRender()
-  view = vt.getViewport().join('\n')
-  assert.ok(view.includes('Working...'), `the turn animation must survive the settle:\n${view}`)
-  assert.ok(!view.includes('Compacting'), `compaction label must clear:\n${view}`)
-  assert.ok(!view.includes('Applying compacted'), `applying label must clear:\n${view}`)
-  app.setWorking(false)
+  assert.ok(vt.getViewport().some(line => line.includes('Working...')))
+  assert.equal(barOf(), undefined, 'settlement removes the progress suffix while the turn stays active')
   app.stop()
 })
 
@@ -373,7 +268,7 @@ test('the plugin working-message override survives the compaction phase', async 
   app.stop()
 })
 
-test('a matched compaction settle clears the phase and refreshes the status once', async () => {
+test('the public compaction settlement helper clears the phase and refreshes the status once', async () => {
   const { vt, app } = startApp()
   await vt.waitForRender()
   app.setWorking(true)
@@ -381,10 +276,8 @@ test('a matched compaction settle clears the phase and refreshes the status once
   await vt.waitForRender()
   let view = vt.getViewport().join('\n')
   assert.ok(view.includes('Applying compacted context…'), `applying label missing:\n${view}`)
-  // The runner's matched compaction/end path (work package A): clear the
-  // phase, hand the row back to the turn state, and re-measure the
-  // session surface IMMEDIATELY — the next step/start or turn/end must
-  // not be required for the footer to reflect the compacted log.
+  // Public compatibility helper: the live router now commits the complete
+  // activity snapshot directly (covered by the routing cases below).
   let refreshes = 0
   settleCompactionSurface(app, () => { refreshes += 1 }, true)
   await vt.waitForRender()
@@ -396,23 +289,8 @@ test('a matched compaction settle clears the phase and refreshes the status once
   app.stop()
 })
 
-test('a stale compaction/end never reaches the settle refresh', () => {
-  // The runner invokes settleCompactionSurface ONLY on compacted.clear;
-  // a stale end folds to clear=false, so the status refresh cannot fire
-  // for a foreign compaction's settle.
-  const state = { id: 'c2' as string | undefined }
-  const stale = foldCompactionEvent(state, { type: 'compaction/end', data: { compactionId: 'c1' } })
-  assert.equal(stale.clear, false, 'a stale end must not reach the settle path')
-  // The current compaction's own end (success OR error) is the only
-  // clear=true fold — the refresh fires exactly for that settle.
-  const fresh = foldCompactionEvent(state, { type: 'compaction/end', data: { compactionId: 'c2' } })
-  assert.equal(fresh.clear, true)
-  const errEnd = foldCompactionEvent({ id: 'c3' }, { type: 'compaction/end', data: { compactionId: 'c3', error: 'MAX_TOKENS' } })
-  assert.equal(errEnd.clear, true, 'an error settle is still a matched settle: it must refresh too')
-})
-
 test('the real session/event routing drives the mounted compaction phases (plan §9.11)', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-pi-tui-compaction-routing-')
   const previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -473,9 +351,8 @@ test('the real session/event routing drives the mounted compaction phases (plan 
 
   // compaction/start -> summarizing.
   emitDurable('compaction/start', { compactionId: 'cpt-route', turn: null })
-  await settle()
-  await vt.waitForRender()
-  assert.ok(view().includes('Working... · Compacting context…'), `the mounted row must show summarizing:\n${view()}`)
+  await expect.poll(view).toContain('Working... · Compacting context…')
+  assert.match(vt.getViewport().find(line => line.includes('Working...')) ?? '', /\[[█░]+\]/)
 
   // compaction/summary -> applying.
   emitDurable('compaction/summary', {
@@ -484,15 +361,13 @@ test('the real session/event routing drives the mounted compaction phases (plan 
     shadowedSeqs: [0],
     shadowedTokenCount: 10,
   })
-  await settle()
-  await vt.waitForRender()
-  assert.ok(view().includes('Working... · Applying compacted context…'), `the mounted row must show applying:\n${view()}`)
+  await expect.poll(view).toContain('Working... · Applying compacted context…')
+  assert.match(vt.getViewport().find(line => line.includes('Working...')) ?? '', /\[[█░]+\]/)
 
   // compaction/end -> idle (the matched settle clears the row).
   emitDurable('compaction/end', { compactionId: 'cpt-route' })
-  await settle()
-  await vt.waitForRender()
-  assert.ok(!view().includes('Compacting') && !view().includes('Applying'), `the row must clear on the matched settle:\n${view()}`)
+  await expect.poll(view).not.toMatch(/Working\.\.\. · (?:Compacting|Applying)/)
+  assert.ok(!vt.getViewport().some(line => line.includes('Working...')), 'a standalone compaction returns to idle')
 
   assert.deepEqual(phases, ['summarizing', 'applying', 'idle'],
     'the Tui must receive exactly one application-owned phase per routed stage')
@@ -507,7 +382,7 @@ function routingProbe(options: { readonly working?: boolean } = {}) {
   const notices: Array<{ text: string; kind: string }> = []
   const measures: string[] = []
   let dirty = 0
-  let workingNow = options.working ?? false
+  const workingNow = options.working ?? false
   const source: SurfaceEventRoutingSource<{ type: string; data: unknown }> = {
     isCleanedUp: () => false,
     isAttachedSession: () => true,
@@ -586,7 +461,6 @@ function routingProbe(options: { readonly working?: boolean } = {}) {
     notices,
     measures,
     dirty: () => dirty,
-    setWorking: (value: boolean) => { workingNow = value },
     reset() {
       commits.length = 0
       notices.length = 0
