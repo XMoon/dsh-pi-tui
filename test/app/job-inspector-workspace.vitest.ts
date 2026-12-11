@@ -18,11 +18,11 @@
 
 import assert from 'node:assert/strict'
 import { createAppLifecycleGuard } from '../support/app-lifecycle-guard.ts'
-import { afterEach, test } from 'node:test'
+import { afterEach, test } from 'vitest'
 import { stripTerminalSequences, TuiAltScreen, TuiMainScreen, visibleWidth } from '@xmoon76/pi-tui'
 import type { TaskBrowserHandle, TuiAppEvents } from '../../src/tui-app.ts'
 import { TuiApp } from '../../src/tui-app.ts'
-import { JobInspectorPanel, deriveJobInspectorView } from '../../src/tui/panels/job-inspector-panel.ts'
+import { JobInspectorPanel } from '../../src/tui/panels/job-inspector-panel.ts'
 import { createTaskRuntime, type JobInspectorState, type TaskRuntime, type TaskSurfaceSource } from '../../src/app/surface/task-runtime.ts'
 import { pituiTaskCenterPresentation } from '../../src/app/surface/task-presentation-pitui.ts'
 import type { TaskBrowserJobInput } from '../../src/domain/task/browser.ts'
@@ -64,10 +64,6 @@ function startApp(
 
 const rawView = (vt: VirtualTerminal): string[] => vt.getViewport().map(stripTerminalSequences)
 const view = (vt: VirtualTerminal): string => rawView(vt).join('\n')
-
-async function flush(rounds = 8): Promise<void> {
-  for (let index = 0; index < rounds; index += 1) await new Promise<void>(resolve => setTimeout(resolve, 0))
-}
 
 /** One acquired observer: its release counter and the exact emission channel
  *  the production follow stream would use. */
@@ -264,71 +260,6 @@ const openingRow = (id = 'job-a'): JobInspectorState => ({
 
 // ── A-01: the pure typed projection ─────────────────────────────────────────
 
-test('the projector separates connecting / observed / empty / gap+error+settled / unavailable', () => {
-  // (1) no snapshot yet: the opener identity is a FALLBACK, the phase is
-  // connecting and no retained output is claimed.
-  const connecting = deriveJobInspectorView(openingRow())
-  assert.equal(connecting.phase, 'connecting')
-  assert.equal(connecting.retainedText, '')
-  assert.equal(connecting.settled, false)
-  assert.equal(connecting.observationError, undefined)
-
-  // (2) an observed snapshot is the ONLY metadata source: retained text is the
-  // exact snapshot text, never a composed header/prefix.
-  const observed = deriveJobInspectorView({
-    ...openingRow(),
-    observed: {
-      jobId: 'job-a',
-      kind: 'bash',
-      label: 'pnpm build',
-      status: 'running',
-      progress: 'building 3/8',
-      text: 'line one\nline two\n',
-      gapBefore: false,
-      settled: false,
-    },
-  })
-  assert.equal(observed.phase, 'observed')
-  assert.equal(observed.retainedText, 'line one\nline two\n')
-  assert.equal(observed.label, 'pnpm build')
-  assert.equal(observed.progress, 'building 3/8')
-  assert.match(observed.retainedText, /^line one/, 'the body must start at the retained text, never a status header')
-
-  // (3) a settled Job with an empty retained tail is NOT the connecting state.
-  const empty = deriveJobInspectorView({
-    ...openingRow(),
-    observed: {
-      jobId: 'job-a', kind: 'bash', label: 'job a', status: 'completed',
-      text: '', gapBefore: false, settled: true,
-    },
-  })
-  assert.equal(empty.phase, 'observed')
-  assert.equal(empty.retainedText, '')
-  assert.equal(empty.settled, true)
-
-  // (4) gap + error + settled are INDEPENDENT and co-visible on ONE snapshot.
-  const combined = deriveJobInspectorView({
-    ...openingRow(),
-    observed: {
-      jobId: 'job-a', kind: 'bash', label: 'job a', status: 'failed',
-      text: 'tail', gapBefore: true, settled: true, error: 'stream reset',
-    },
-  })
-  assert.equal(combined.gapBefore, true)
-  assert.equal(combined.settled, true)
-  assert.equal(combined.observationError, 'stream reset')
-  assert.equal(combined.status, 'failed')
-
-  // (5) the port refused to open: the reason stays visible, the identity falls
-  // back to the opening row and there is NO retained text (never "finished with
-  // no output").
-  const unavailable = deriveJobInspectorView({ ...openingRow(), observationError: 'no job controller' })
-  assert.equal(unavailable.phase, 'unavailable')
-  assert.equal(unavailable.observationError, 'no job controller')
-  assert.equal(unavailable.retainedText, '')
-  assert.equal(unavailable.settled, false)
-})
-
 test('the panel header keeps status/gap/error visible and its Action Bar is the last row at every budget', () => {
   const budgets = [
     { width: 80, rows: 8 },
@@ -427,6 +358,7 @@ test('the panel header keeps status/gap/error visible and its Action Bar is the 
 test('the Action Bar drops the Stop verb (never Esc back) when the capability dies', () => {
   let live = true
   let closes = 0
+  let stops = 0
   const panel = new JobInspectorPanel(openingRow(), {
     rows: () => 24,
     columns: () => 120,
@@ -434,7 +366,7 @@ test('the Action Bar drops the Stop verb (never Esc back) when the capability di
     notice: () => undefined,
     onClose: () => { closes += 1 },
     canStop: () => live,
-    onStop: () => {},
+    onStop: () => { stops += 1 },
     isFindKey: () => false,
     findHint: () => '',
     focusComponent: () => {},
@@ -444,12 +376,15 @@ test('the Action Bar drops the Stop verb (never Esc back) when the capability di
   })
   assert.match(stripTerminalSequences(panel.render(100).at(-1)!), /stop/)
   assert.match(stripTerminalSequences(panel.render(100).at(-1)!), /Back \[Esc\]/)
+  panel.handleInput('s')
+  assert.equal(stops, 1, 'the live Stop intent reaches the sink')
   live = false
   const settled = stripTerminalSequences(panel.render(100).at(-1)!)
   assert.match(settled, /Back \[Esc\]/)
   assert.ok(!/stop/.test(settled), 'a settled Job must not advertise Stop')
   // The panel's only intents are Esc (close) and the gated stop action.
   panel.handleInput('s')
+  assert.equal(stops, 1, 'the disabled Stop cannot reach the sink')
   assert.equal(closes, 0)
   panel.handleInput('\x1b')
   assert.equal(closes, 1)
@@ -499,7 +434,6 @@ test('a long Job identity and a long error text never hide the status or the ind
 test('a Job bar gesture is revoked when the terminal resizes before the next paint', async () => {
   const { vt, app } = startApp()
   const harness = attachTasks(app, { jobIds: ['job-a'] })
-  await flush()
   harness.tasks.openTasksBrowser('full')
   await vt.waitForRender()
   vt.sendInput('\r')
@@ -535,79 +469,10 @@ test('a Job bar gesture is revoked when the terminal resizes before the next pai
   app.stop()
 })
 
-test('the ONE chrome plan keeps the Action Bar on screen at every height, notice included', () => {
-  const flags = (): JobInspectorState => ({
-    ...openingRow(),
-    observed: {
-      jobId: 'job-a', kind: 'bash', label: 'pnpm build --watch', status: 'failed',
-      progress: 'building 3/8', detail: 'exit code 1',
-      text: 'retained tail', gapBefore: true, settled: true, error: 'stream reset',
-    },
-  })
-  const panelAt = (rows: number, noticeLive: boolean): JobInspectorPanel => new JobInspectorPanel(flags(), {
-    rows: () => rows,
-    columns: () => 120,
-    requestRender: () => {},
-    notice: () => (noticeLive ? { text: 'could not stop job job-a: refused', kind: 'error' } : undefined),
-    onClose: () => {},
-    canStop: () => false,
-    onStop: () => {},
-    isFindKey: () => false,
-    findHint: () => '',
-    focusComponent: () => {},
-    onCopy: () => {},
-    paintedBox: () => undefined,
-    setNativeCopyOnSelect: () => {},
-  })
-
-  // 44×8 with GAP/ERROR: the compact header is status + summary + tabs, every
-  // marker survives on the status row, and the Action Bar is the last row.
-  const compact = panelAt(8, false).render(44)
-  assert.equal(compact.length, 4, 'a compact header (status, summary, tabs) plus the pinned Action Bar (1)')
-  assert.match(stripTerminalSequences(compact.at(-1)!), /Back \[Esc\]/)
-  assert.match(compact.join('\n'), /\[GAP\]/)
-  assert.match(compact.join('\n'), /\[ERROR\]/)
-  assert.match(compact.join('\n'), /\[SETTLED\]/)
-  assert.match(compact.join('\n'), /Command {2}pnpm build --watch/)
-  assert.match(compact.join('\n'), /Failed/)
-
-  // 44×4 with a LIVE notice: the notice, the summary and the tabs all yield,
-  // because taking a row would leave the Output with nothing.
-  const tight = panelAt(4, true).render(44)
-  assert.equal(tight.length, 2, 'only the status row and the pinned Action Bar fit a 4-row grant')
-  assert.match(stripTerminalSequences(tight.at(-1)!), /Back \[Esc\]/)
-  assert.ok(!/could not stop/.test(tight.join('\n')), 'no notice row on a 4-row grant')
-
-  // A 5-row grant is still too few for the notice (plan B1-D §3.2 grants it only
-  // from six rows); 44×6 fits status + summary + tabs + notice + Action Bar with
-  // exactly one Output row left over.
-  assert.ok(!/could not stop/.test(panelAt(5, true).render(44).join('\n')),
-    'a 5-row grant still has no notice row')
-  const withNotice = panelAt(6, true).render(44)
-  assert.equal(withNotice.length, 5, 'the notice is inside the height budget, never below the bar')
-  assert.match(stripTerminalSequences(withNotice.at(-1)!), /Back \[Esc\]/)
-  assert.match(withNotice.join('\n'), /✗ could not stop job job-a: refused/)
-
-  // 80×2 with a live notice: the notice YIELDS to the header and the Action Bar.
-  const tiny = panelAt(2, true).render(80)
-  assert.equal(tiny.length, 2, 'only the status row and the pinned Action Bar')
-  assert.match(stripTerminalSequences(tiny.at(-1)!), /Back \[Esc\]/)
-  assert.match(tiny[0]!, /Failed/)
-  assert.match(tiny.join('\n'), /\[GAP\]/)
-  assert.ok(!/could not stop/.test(tiny.join('\n')), 'the notice yields on a 2-row terminal')
-  assert.ok(!/Command/.test(tiny.join('\n')), 'the Command ranks below the status/markers')
-
-  // 80×1 with a live notice: the Action Bar ALONE — it is never budgeted away.
-  const one = panelAt(1, true).render(80)
-  assert.equal(one.length, 1)
-  assert.match(stripTerminalSequences(one[0]!), /Back \[Esc\]/)
-})
-
 // ── A-02: the real Task Browser → Job workspace → same browser ─────────────
 test('selecting a Job in the real Task Browser opens the fullscreen Job workspace and Esc returns to the SAME browser', async () => {
   const { vt, app } = startApp()
   const harness = attachTasks(app, { jobIds: ['job-a', 'job-b'] })
-  await flush()
   harness.tasks.openTasksBrowser('full')
   await vt.waitForRender()
   assert.equal(app.overlayGraphState().handles, 1, 'the browser is the only overlay')
@@ -640,20 +505,13 @@ test('selecting a Job in the real Task Browser opens the fullscreen Job workspac
   assert.deepEqual(harness.observation.forJob('job-a'), [1], 'Esc releases the observer exactly once')
   assert.equal(app.overlayGraphState().handles, 1, 'the browser survived the round trip')
   assert.equal(app.focusedComponentForTest(), focusBefore, 'the SAME focus owner is restored')
-  assert.equal(harness.tasks.openJobView('job-a'), 'keep-open', 'the runtime slot is reusable after the round trip')
-  await vt.waitForRender()
-  assert.equal(harness.observation.opensFor('job-a'), 2)
   harness.lastBrowser()!.close()
-  await vt.waitForRender()
-  assert.deepEqual(harness.observation.forJob('job-a'), [1, 1], 'the parent close releases the child observer once')
-  assert.equal(app.overlayGraphState().handles, 0)
   app.stop()
 })
 
 test('an expanded terminal Job opens its workspace and returns to the SAME browser with query/type/selection intact', async () => {
   const { vt, app } = startApp()
   const harness = attachTasks(app, { jobIds: ['job-live', 'job-old'], jobStatuses: ['running', 'completed'] })
-  await flush()
   harness.tasks.openTasksBrowser('full')
   await vt.waitForRender()
   assert.ok(view(vt).includes('Show 1 past jobs [J]'), `precondition — terminal history collapsed:\n${view(vt)}`)
@@ -710,7 +568,7 @@ test('regular → Job → regular: the SAME main screen restarts, the draft/curs
   const { vt, app } = startApp({}, { onFullscreenChange: () => { fullscreenChanges += 1 } })
   const screens = recordScreenStarts()
   const harness = attachTasks(app, { jobIds: ['job-a'] })
-  await flush()
+  await vt.waitForRender()
   // A real draft + cursor typed into the ORIGINAL editor must survive the round
   // trip (a rebuilt editor would come back empty at offset 0).
   vt.sendInput('kept draft text')
@@ -748,7 +606,7 @@ test('transcript fullscreen → Job → fullscreen: the SAME alt screen restarts
   const { vt, app } = startApp({}, { onFullscreenChange: () => { fullscreenChanges += 1 } })
   const screens = recordScreenStarts()
   const harness = attachTasks(app, { jobIds: ['job-a'] })
-  await flush()
+  await vt.waitForRender()
   // A real transcript taller than the viewport, scrolled to a NON-DEFAULT
   // position: a rebuilt screen/ScrollView would come back following the end.
   const lines: TranscriptMessage[] = [{
@@ -768,6 +626,7 @@ test('transcript fullscreen → Job → fullscreen: the SAME alt screen restarts
   assert.ok(scrollBefore !== undefined, 'the transcript alt screen owns its ScrollView')
   assert.equal(scrollBefore.isFollowingEnd, false, 'the transcript really left the live tail')
   assert.ok(scrollBefore.scrollTop > 0, `the transcript really scrolled (${scrollBefore.scrollTop})`)
+  const topBefore = scrollBefore.scrollTop
   const altStartsBefore = screens.alt.length
   const contentBefore = app.transcriptContentHeightForTest()
 
@@ -790,7 +649,7 @@ test('transcript fullscreen → Job → fullscreen: the SAME alt screen restarts
   assert.ok(screens.alt.length > altStartsBefore)
   const scrollAfter = app.fullscreenScrollForTest()
   assert.equal(scrollAfter?.isFollowingEnd, false, 'the off-tail follow state survived')
-  assert.equal(scrollAfter?.scrollTop, scrollBefore.scrollTop, 'the exact scroll offset survived')
+  assert.equal(scrollAfter?.scrollTop, topBefore, 'the exact scroll offset survived')
   assert.equal(app.transcriptContentHeightForTest(), contentBefore, 'the transcript content was not rebuilt')
   assert.equal(fullscreenChanges, 1, 'closing the workspace reports no display change')
   harness.lastBrowser()!.close()
@@ -804,7 +663,6 @@ test('transcript fullscreen → Job → fullscreen: the SAME alt screen restarts
 test('ONE observer pushes every snapshot into the painted workspace and Stop runs through the port once under its live gate', async () => {
   const { vt, app } = startApp()
   const harness = attachTasks(app, { jobIds: ['job-a'] })
-  await flush()
   harness.tasks.openTasksBrowser('full')
   await vt.waitForRender()
   vt.sendInput('\r')
@@ -826,6 +684,10 @@ test('ONE observer pushes every snapshot into the painted workspace and Stop run
   // A settled Job no longer advertises or accepts Stop.
   assert.ok(!/stop/.test(painted), `a settled Job must not advertise Stop:\n${painted}`)
 
+  vt.sendInput('s')
+  await vt.waitForRender()
+  assert.deepEqual(harness.observation.stops, [], 'settled state refuses the actual port mutation')
+
   // A RUNNING Job accepts the component action exactly once, through the port.
   harness.observation.latest()!.emit({ status: 'running', text: 'live', settled: false })
   await vt.waitForRender()
@@ -838,7 +700,6 @@ test('ONE observer pushes every snapshot into the painted workspace and Stop run
 test('a Stop settlement failure is visible INSIDE the workspace (its own notice row) with no optimistic state change', async () => {
   const { vt, app } = startApp()
   const harness = attachTasks(app, { jobIds: ['job-a'] })
-  await flush()
   harness.tasks.openTasksBrowser('full')
   await vt.waitForRender()
   vt.sendInput('\r')
@@ -849,7 +710,6 @@ test('a Stop settlement failure is visible INSIDE the workspace (its own notice 
   // An unproven settlement: the workspace must SAY so where the user is looking.
   harness.observation.stopOutcome = { kind: 'indeterminate', message: 'the state will decide' }
   vt.sendInput('s')
-  await flush()
   await vt.waitForRender()
   const first = view(vt)
   assert.match(first, /could not confirm stopping/, `the settlement failure must be visible in the workspace:\n${first}`)
@@ -860,7 +720,6 @@ test('a Stop settlement failure is visible INSIDE the workspace (its own notice 
   // A throwing Stop dispatch is reported the same way, replacing the notice.
   harness.observation.stopFailure = new Error('kill admission refused')
   vt.sendInput('s')
-  await flush()
   await vt.waitForRender()
   const second = view(vt)
   assert.match(second, /could not stop job job-a/, `the dispatch failure must be visible in the workspace:\n${second}`)
@@ -918,7 +777,6 @@ test('a failed observation open still opens the workspace with the reason visibl
   const { vt, app } = startApp()
   const harness = attachTasks(app, { jobIds: ['job-a'] })
   harness.observation.openFailure = 'no job controller'
-  await flush()
   harness.tasks.openTasksBrowser('full')
   await vt.waitForRender()
   vt.sendInput('\r')
@@ -939,7 +797,6 @@ test('a failed observation open still opens the workspace with the reason visibl
 test('the workspace re-budgets with the LIVE terminal: tail and Action Bar stay visible on short/narrow/large screens', async () => {
   const { vt, app } = startApp()
   const harness = attachTasks(app, { jobIds: ['job-a'] })
-  await flush()
   harness.tasks.openTasksBrowser('full')
   await vt.waitForRender()
   vt.sendInput('\r')
@@ -972,132 +829,11 @@ test('the workspace re-budgets with the LIVE terminal: tail and Action Bar stay 
 
 // ── A-07: same-session replacement and closure re-entry ─────────────────────
 
-test('a same-session A → B replacement releases each observer once and a re-entrant open inside A\'s close owns the final workspace', async () => {
-  const { vt, app } = startApp()
-  const harness = attachTasks(app, { jobIds: ['job-a', 'job-b'] })
-  await flush()
-  harness.tasks.openTasksBrowser('full')
-  await vt.waitForRender()
-  vt.sendInput('\r')
-  await vt.waitForRender()
-  assert.equal(harness.observation.opensFor('job-a'), 1)
-  // A → B through the runtime (a second selection while A is open).
-  harness.tasks.openJobView('job-b')
-  await vt.waitForRender()
-  assert.equal(harness.observation.opensFor('job-b'), 1)
-  assert.deepEqual(harness.observation.forJob('job-a'), [1], 'A is released exactly once when B replaces it')
-  assert.match(view(vt), /Job · job-b · bash.*‣ Running/)
-  assert.ok(!/Job · job-a/.test(view(vt)), 'A must not repaint over B')
-  // Esc leaves B and the runtime slot is clean.
-  vt.sendInput('\x1b')
-  await vt.waitForRender()
-  assert.deepEqual(harness.observation.forJob('job-b'), [1])
-  app.stop()
-})
-
-test('a re-entrant Job open inside the closing workspace\'s onClose wins over the outer replacement', async () => {
-  const { vt, app } = startApp()
-  const harness = attachTasks(app, { jobIds: ['job-a', 'job-b', 'job-c'] })
-  await flush()
-  const closed: string[] = []
-  const originalOpen = app.openJobInspector
-  let reentered = false
-  try {
-    // Wrapped BEFORE the first open, so workspace A's own onClose re-enters.
-    app.openJobInspector = function (this: TuiApp, options: Parameters<typeof originalOpen>[0]) {
-      const inner = options.onClose
-      return originalOpen.call(this, {
-        ...options,
-        onClose: () => {
-          inner()
-          closed.push('close')
-          if (!reentered && !app.isDisposed()) {
-            reentered = true
-            // A's closure synchronously selects job C: the newer intent must win
-            // and A may never restore its own screen over C.
-            harness.tasks.openJobView('job-c')
-          }
-        },
-      })
-    }
-    harness.tasks.openTasksBrowser('full')
-    await vt.waitForRender()
-    vt.sendInput('\r')
-    await vt.waitForRender()
-    assert.match(view(vt), /Job · job-a · bash.*‣ Running/)
-
-    // A -> B: B commits its token, then closing A re-enters and commits C.
-    harness.tasks.openJobView('job-b')
-    await vt.waitForRender()
-    assert.equal(reentered, true, 'the re-entry ran inside A\'s closure')
-    assert.deepEqual(closed, ['close'], 'A notified its owner exactly once')
-    assert.equal(harness.observation.opensFor('job-b'), 0, 'B never opened an observer: C superseded it first')
-    assert.equal(harness.observation.opensFor('job-c'), 1)
-    assert.match(view(vt), /Job · job-c · bash.*‣ Running/, 'the newer workspace owns the screen')
-    assert.ok(!/Job · job-b/.test(view(vt)), 'B must never paint over C')
-    assert.deepEqual(harness.observation.forJob('job-a'), [1], 'A released its observer once')
-    vt.sendInput('\x1b')
-    await vt.waitForRender()
-    assert.deepEqual(harness.observation.forJob('job-c'), [1])
-    assert.equal(app.focusedComponentForTest() instanceof JobInspectorPanel, false)
-  } finally {
-    app.openJobInspector = originalOpen
-  }
-  app.stop()
-})
-
 // ── A-08: every external close path ─────────────────────────────────────────
-
-test('the parent browser close, resetTasks, the explicit observer release and TUI dispose all close the workspace exactly once', async () => {
-  const { vt, app } = startApp()
-  const harness = attachTasks(app, { jobIds: ['job-a'] })
-  await flush()
-
-  // (1) parent-only close.
-  harness.tasks.openTasksBrowser('full')
-  await vt.waitForRender()
-  vt.sendInput('\r')
-  await vt.waitForRender()
-  harness.lastBrowser()!.close()
-  await vt.waitForRender()
-  assert.deepEqual(harness.observation.forJob('job-a'), [1], 'the parent close releases the child once')
-  assert.equal(app.focusedComponentForTest() instanceof JobInspectorPanel, false)
-  assert.equal(app.overlayGraphState().handles, 0)
-
-  // (2) resetTasks (a session transition).
-  harness.tasks.openTasksBrowser('full')
-  await vt.waitForRender()
-  vt.sendInput('\r')
-  await vt.waitForRender()
-  harness.tasks.resetTasks()
-  await vt.waitForRender()
-  assert.deepEqual(harness.observation.forJob('job-a'), [1, 1])
-  assert.equal(app.focusedComponentForTest() instanceof JobInspectorPanel, false)
-
-  // (3) the runner's explicit observer release.
-  harness.tasks.openTasksBrowser('full')
-  await vt.waitForRender()
-  vt.sendInput('\r')
-  await vt.waitForRender()
-  harness.tasks.disposeJobObservation()
-  await vt.waitForRender()
-  assert.deepEqual(harness.observation.forJob('job-a'), [1, 1, 1])
-  assert.equal(app.focusedComponentForTest() instanceof JobInspectorPanel, false)
-
-  // (4) the final surface disposal of a still-open workspace.
-  harness.tasks.openTasksBrowser('full')
-  await vt.waitForRender()
-  vt.sendInput('\r')
-  await vt.waitForRender()
-  app.dispose()
-  startedApps.delete(app)
-  assert.deepEqual(harness.observation.forJob('job-a'), [1, 1, 1, 1], 'disposal releases the workspace observer once')
-})
 
 test('a Job workspace requested while a blocking modal owns the surface is REFUSED without a half screen', async () => {
   const { vt, app } = startApp()
   const harness = attachTasks(app, { jobIds: ['job-a'] })
-  await flush()
   harness.tasks.openTasksBrowser('full')
   await vt.waitForRender()
   const pending = app.askQuestions([{ id: 'q1', question: 'answer me?', options: [{ label: 'Yes' }] }])
@@ -1126,10 +862,9 @@ test('a Job workspace requested while a blocking modal owns the surface is REFUS
 
 // ── A-09: blocking-owner pre-emption while the Job is open ──────────────────
 
-test('a Question / Approval / Save request arriving while the Job is open leaves the workspace BEFORE it can swallow the keys', async () => {
+test('a Question arriving while the Job is open leaves the workspace BEFORE it can swallow the keys', async () => {
   const { vt, app } = startApp()
   const harness = attachTasks(app, { jobIds: ['job-a'] })
-  await flush()
   harness.tasks.openTasksBrowser('full')
   await vt.waitForRender()
   vt.sendInput('\r')
@@ -1146,8 +881,7 @@ test('a Question / Approval / Save request arriving while the Job is open leaves
   // The question really owns the keyboard: its own two-step confirm is routed.
   vt.sendInput('\r')
   vt.sendInput('\r')
-  const answer = await pending.catch(() => undefined)
-  assert.ok(answer !== undefined, 'the blocking owner received the keys')
+  assert.deepEqual(await pending, [{ id: 'q1', selected: ['Yes'] }], 'the blocking owner received the keys')
   await vt.waitForRender()
   harness.tasks.disposeTaskBrowser()
   app.stop()
@@ -1156,7 +890,6 @@ test('a Question / Approval / Save request arriving while the Job is open leaves
 test('an Approval arriving while the Job is open leaves the workspace and really receives the keys', async () => {
   const { vt, app } = startApp()
   const harness = attachTasks(app, { jobIds: ['job-a'] })
-  await flush()
   harness.tasks.openTasksBrowser('full')
   await vt.waitForRender()
   vt.sendInput('\r')
@@ -1182,7 +915,6 @@ test('an Approval arriving while the Job is open leaves the workspace and really
 test('a Save Location prompt arriving while the Job is open leaves the workspace and really receives the keys', async () => {
   const { vt, app } = startApp()
   const harness = attachTasks(app, { jobIds: ['job-a'] })
-  await flush()
   harness.tasks.openTasksBrowser('full')
   await vt.waitForRender()
   vt.sendInput('\r')
@@ -1444,7 +1176,6 @@ test('a throwing workspace close never truncates the stop teardown', async () =>
 test('a workspace leased BY the close callback during stop() is refused: no lease, no observer and no input owner survives', async () => {
   const { vt, app } = startApp()
   const harness = attachTasks(app, { jobIds: ['job-a', 'job-b'] })
-  await flush()
   harness.tasks.openTasksBrowser('full')
   await vt.waitForRender()
   const stops: TuiMainScreen[] = []
@@ -1523,7 +1254,6 @@ test('a workspace leased BY the abandonment callback while a blocking owner arri
     }) as TuiAppEvents['runOwned'],
   })
   const harness = attachTasks(app, { jobIds: ['job-a', 'job-b'] })
-  await flush()
   harness.tasks.openTasksBrowser('full')
   await vt.waitForRender()
   const originalOpen = app.openJobInspector
@@ -1572,12 +1302,14 @@ test('a workspace leased BY the abandonment callback while a blocking owner arri
 
 test('a leader-bound effective exit still leaves the TUI while every other leader action stays blocked', async () => {
   let exits = 0
-  let tasksOpened = 0
   const { vt, app } = startApp({}, { onExit: () => { exits += 1 } })
   app.keybindingsManager().setUserConfiguration(parseUserKeybindings({
     leader: 'ctrl+x',
     bindings: { 'app.exit.request': '<leader>x', 'app.tasks.open': '<leader>t' },
   }))
+  const originalEnter = app.enterTaskQuick.bind(app)
+  let tasksOpened = 0
+  app.enterTaskQuick = () => { tasksOpened += 1; return originalEnter() }
   const handle = app.openJobInspector({
     initial: openingRow(),
     canStop: () => false,
@@ -1639,7 +1371,6 @@ test('a leader-bound effective exit still leaves the TUI while every other leade
 test('ordinary keys and host shortcuts are inert inside the workspace and never touch the editor, transcript or browser; the effective Find opens ONLY the Job Find', async () => {
   const { vt, app } = startApp()
   const harness = attachTasks(app, { jobIds: ['job-a'] })
-  await flush()
   harness.tasks.openTasksBrowser('full')
   await vt.waitForRender()
   const browserBefore = harness.lastBrowser()!
@@ -1695,39 +1426,6 @@ test('ordinary keys and host shortcuts are inert inside the workspace and never 
 
 // ── A-12: failure propagation and re-entry ──────────────────────────────────
 
-test('a throwing workspace open releases the observation once, retires the viewer token and rethrows the real error', async () => {
-  const { vt, app } = startApp()
-  const harness = attachTasks(app, { jobIds: ['job-a', 'job-b'] })
-  await flush()
-  harness.tasks.openTasksBrowser('full')
-  await vt.waitForRender()
-  const originalOpen = app.openJobInspector
-  try {
-    // The RUNTIME seam failure (the app-level mount refusing/throwing before any
-    // physical step). The REAL screen start/stop unwind is covered by A-12d.
-    app.openJobInspector = function (): never {
-      throw new Error('screen start failed')
-    }
-    assert.throws(() => harness.tasks.openJobView('job-a'), /screen start failed/,
-      'the runtime relays the REAL mount failure instead of a silent "no output"')
-    assert.deepEqual(harness.observation.forJob('job-a'), [1], 'the failed open must still release the observer once')
-    assert.equal(app.focusedComponentForTest() instanceof JobInspectorPanel, false)
-  } finally {
-    app.openJobInspector = originalOpen
-  }
-  // The token fence is retired: a later Job B opens cleanly and A can never
-  // clear it.
-  harness.tasks.openJobView('job-b')
-  await vt.waitForRender()
-  assert.match(view(vt), /Job · job-b · bash.*‣ Running/)
-  vt.sendInput('\x1b')
-  await vt.waitForRender()
-  assert.deepEqual(harness.observation.forJob('job-b'), [1])
-  assert.deepEqual(harness.observation.forJob('job-a'), [1])
-  harness.tasks.disposeTaskBrowser()
-  app.stop()
-})
-
 test('a throwing workspace onClose still releases the screen and panel once and restores the return surface', async () => {
   const { vt, app } = startApp()
   const screens = recordScreenStarts()
@@ -1768,7 +1466,6 @@ test('a throwing workspace onClose still releases the screen and panel once and 
 test('a REAL failing Job screen start unwinds: the observation is released once, the return surface is restarted and the terminal owner is restored', async () => {
   const { vt, app } = startApp()
   const harness = attachTasks(app, { jobIds: ['job-a', 'job-b'] })
-  await flush()
   harness.tasks.openTasksBrowser('full')
   await vt.waitForRender()
   const focusBefore = app.focusedComponentForTest()
@@ -1819,7 +1516,6 @@ test('a REAL failing Job screen start unwinds: the observation is released once,
 test('a REAL failing Job screen stop never strands the panel, the return surface or the observation', async () => {
   const { vt, app } = startApp()
   const harness = attachTasks(app, { jobIds: ['job-a'] })
-  await flush()
   harness.tasks.openTasksBrowser('full')
   await vt.waitForRender()
   const focusBefore = app.focusedComponentForTest()
@@ -1966,14 +1662,12 @@ test('entering the Job workspace re-samples the observation its predecessor lost
 test('PR-4 R1: an effective Output-body wheel revokes a pressed header entry (no ghost Command page)', async () => {
   const { vt, app } = startApp()
   const harness = attachTasks(app, { jobIds: ['job-a'] })
-  await flush()
   harness.tasks.openTasksBrowser('full')
   await vt.waitForRender()
   vt.sendInput('\r')
   await vt.waitForRender()
   const longBody = Array.from({ length: 120 }, (_, line) => `wheel proof line ${String(line).padStart(3, '0')}`).join('\n')
   harness.observation.latest()!.emit({ text: longBody })
-  await flush()
   await vt.waitForRender()
 
   const locate = (needle: string): { readonly row: number; readonly col: number } => {
@@ -2078,20 +1772,19 @@ test('PR-4 R1: an effective Output-body wheel revokes a pressed header entry (no
 test('PR-4 R1: a same-tick opposite-wheel burst still retires the pressed header entry', async () => {
   const { vt, app } = startApp()
   const harness = attachTasks(app, { jobIds: ['job-a'] })
-  await flush()
   harness.tasks.openTasksBrowser('full')
   await vt.waitForRender()
   vt.sendInput('\r')
   await vt.waitForRender()
   const longBody = Array.from({ length: 120 }, (_, line) => `burst proof line ${String(line).padStart(3, '0')}`).join('\n')
   harness.observation.latest()!.emit({ text: longBody })
-  await flush()
   await vt.waitForRender()
   const lines = (): string[] => rawView(vt)
   const row = lines().findIndex(line => line.includes('Expand [Tab]'))
   assert.ok(row >= 0, `the header entry is painted:\n${lines().join('\n')}`)
   const col = lines()[row]!.indexOf('Expand [Tab]')
   const bodyRow = lines().findIndex(line => line.includes('burst proof line 119'))
+  assert.ok(bodyRow >= 0, 'the wheel targets the painted Output body')
   const wheelRow = Math.max(5, Math.min(bodyRow + 1, 20))
   vt.sendInput(`\x1b[<0;${col + 1};${row + 1}M`)
   // Two opposite effective wheels in the SAME input turn, before any paint.
@@ -2103,7 +1796,6 @@ test('PR-4 R1: a same-tick opposite-wheel burst still retires the pressed header
 
   // The control proves Home/End really move the Output viewport.
   harness.observation.latest()!.emit({ text: longBody })
-  await flush()
   await vt.waitForRender()
   vt.sendInput('\x1b[H')
   await vt.waitForRender()

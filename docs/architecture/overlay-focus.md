@@ -792,7 +792,7 @@ has exactly ONE per-open finalizer, and every close route funnels through it:
 Evidence: `test/app/surface-lifecycle-closure.test.ts` (Esc, returned closer, screen
 swap, parent-only close, Quick/Full restore, Job A → B, session reset, final
 dispose, throwing child dispose, Sign-in notice identity) and
-`test/app/job-inspector-workspace.test.ts` (the workspace screen lease itself).
+`test/app/job-inspector-workspace.vitest.ts` (the workspace screen lease itself).
 
 ## 10.1 Job workspace: a temporary physical-screen lease
 

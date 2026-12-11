@@ -1683,7 +1683,7 @@ test('Team OFF shows the enable hint with retained tasks; stale/unavailable are 
   assert.ok(!staleView.includes('No shared tasks'), `stale is never fabricated empty:\n${staleView}`)
   stale.panel.dispose()
 
-  const unavailable = makePanel([], { team: teamDto({ kind: 'unavailable', reason: 'service not installed' }, []) })
+  const unavailable = makePanel([], { team: teamDto({ kind: 'unavailable', cause: 'authority-missing', reason: 'service not installed' }, []) })
   unavailable.panel.handleInput('\t')
   const unavailableView = unavailable.rendered().map(strip).join('\n')
   assert.match(unavailableView, /unavailable: service not installed/u)
