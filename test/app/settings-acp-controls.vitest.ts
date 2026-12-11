@@ -752,10 +752,14 @@ test('an invoked ACP preference accepted by A is Could not confirm save, never a
   const aCalls = h.remote!.calls().filter(call => call.ns === 'pi-tui-acp-preferences')
   assert.equal(aCalls.length, 1)
   assert.equal(aCalls[0]!.destination, 'A')
+  assert.match(h.view(), /Saving…/u, 'the admitted A request owns the pending phase')
 
   // B exposes the SAME revision and the SAME requested On value: B's value must
   // not turn A's accepted receipt into Verified.
   h.remote!.advanceB(true, 7)
+  await settle(h, 'the pending page after the replacement', frame => /Saving…/u.test(frame))
+  assert.doesNotMatch(h.view(), /Status\s+Saved/u, 'B cannot optimistically settle A')
+  assert.equal(h.remote!.calls().filter(call => call.ns === 'pi-tui-acp-preferences').length, 1)
   h.remote!.releaseReceipt()
   await settle(h, 'the cross-generation unverified settlement', frame => /Status\s+Could not confirm save/u.test(frame))
   assert.match(h.view(), /Could not check the original Host after/u)

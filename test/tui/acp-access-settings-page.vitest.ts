@@ -9,7 +9,7 @@
  * every runtime action, the revision fence of the next-start preference and
  * the Client-local copy of the exact Profile command. The Settings lease
  * itself (root mount, typed deeplink, row ownership, pointer route) is proven
- * by `test/app/settings-workspace-visual.test.ts` and
+ * by `test/app/settings-workspace-visual.vitest.ts` and
  * `test/app/settings-acp-controls.vitest.ts`.
  *
  * @module @xmoon76/dsh-pi-tui/acp-access-settings-page.vitest

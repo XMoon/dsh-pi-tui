@@ -133,7 +133,6 @@ export function parseConcurrency(args) {
  * show a durable wall-clock improvement.
  */
 const PRODUCT_FILE_COST_SECONDS = new Map([
-  ['app/settings-workspace-visual.test.ts', 140.0],
   ['integration/kitty-zellij-screen.test.ts', 51.3],
   ['integration/cli-session-launcher.test.ts', 50.3],
   ['integration/tern-tsp-headless-commands.test.ts', 40.3],

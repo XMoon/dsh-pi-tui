@@ -5,7 +5,7 @@
  * around the two injected writers — the phase/Esc ladder, the first-focus
  * rules, the generation binding of the runtime actions and the honest outcome
  * words. The Settings lease itself (root mount, first-frame deeplink, pointer
- * route) is proven by `test/app/settings-workspace-visual.test.ts` and
+ * route) is proven by `test/app/settings-workspace-visual.vitest.ts` and
  * `test/tui/settings-workspace-panel.vitest.ts`.
  *
  * @module @xmoon76/dsh-pi-tui/web-ui-settings-page.vitest

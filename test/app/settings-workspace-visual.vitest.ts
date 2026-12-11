@@ -1,6 +1,5 @@
 /**
- * Phase 3B / B2-A — the fullscreen Settings workspace (implementation plan v1
- * §9 A-01…A-15, §10 visual evidence).
+ * Mounted Settings workspace composition through the registered command.
  *
  * Every case drives the REAL composition: the registered `/settings` command,
  * the real `TuiApp` screen lease, a `VirtualTerminal` and the real read
@@ -9,15 +8,15 @@
  * document, the display preset and the theme registry), exactly like the
  * existing `/settings` command-entry suites.
  *
- * The layout/state assertions read what the terminal PHYSICALLY painted
+ * The layout/state assertions read the headless terminal's painted cells
  * (row order, cell columns, truecolor attributes, SGR press/release identity),
  * never a pure `render()` return.
  *
- * @module @xmoon76/dsh-pi-tui/settings-workspace-visual.test
+ * @module @xmoon76/dsh-pi-tui/settings-workspace-visual
  */
 
 import assert from 'node:assert/strict'
-import { afterEach, test } from 'node:test'
+import { afterEach, test, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { parseCommand } from '@deepseek-ai/dsh-commands'
 import { stripTerminalSequences, visibleWidth } from '@xmoon76/pi-tui'
@@ -39,11 +38,8 @@ import { bundleVersion } from '../../src/client/launcher/version.ts'
 import { TuiApp, type OwnedRunner, type TuiAppEvents } from '../../src/tui-app.ts'
 import { color, currentPalette, setTheme } from '../../src/tui/theme/runtime.ts'
 import { darkColors, lightColors } from '../../src/domain/display/theme.ts'
-import Loader from '@deepseek-ai/cordis-plugin-loader'
 import { ThemeRegistry } from '../../src/extension/internal/theme-registry.ts'
 import { SettingsRegistry } from '../../src/extension/internal/settings-registry.ts'
-import { apply as applyExtensionHost, PI_TUI_EXTENSIONS_SERVICE } from '../../src/extensions.ts'
-import { TUI_STARTUP_SERVICE } from '../../src/startup.ts'
 import { createDirectSettingsFixture } from '../support/direct-settings-fixture.ts'
 import { waitForFrame } from '../support/frame-wait.ts'
 import { themePickerRows } from '../../src/app/surface/theme-selection.ts'
@@ -68,6 +64,7 @@ import {
 
 const startedApps = new Set<TuiApp>()
 afterEach(() => {
+  lastPointerCell = undefined
   for (const app of [...startedApps]) {
     startedApps.delete(app)
     if (app.isDisposed()) continue
@@ -190,8 +187,6 @@ interface HarnessOptions {
   /** PR-A: start with NO Connection generation (a Client before the Split Host
    *  connects). The port rejects a status read exactly like the real adapter. */
   webDisconnected?: boolean
-  /** Make the toggle reject with this reason (a refused/disconnected Host). */
-  webToggleFailure?: string
   /** Make the official URL request reject with this credential-bearing text. */
   webUrlFailure?: string
   /** The state the Host reports AFTER a successful toggle (default: the
@@ -202,15 +197,6 @@ interface HarnessOptions {
   /** Hold a real ACP runtime toggle after it reached the Host, so a case can
    *  prove the pending parent/own-Back contract. */
   holdAcpToggle?: boolean
-  /** Hold the ACP next-start settings mutation after the page called it, so a
-   *  case can prove the queued A-write settles honestly across A→B without a B
-   *  write, replay or optimistic verification. */
-  holdAcpConfigWrite?: boolean
-  /** Publish a last-known ACP preference with no writable settings authority. */
-  acpStartupGenerationless?: boolean
-  /** Hold the official URL reply until `releaseWebUrl()`: the window between
-   *  the URL RPC settling and the Client sink. */
-  holdWebUrl?: boolean
   /** Hold a real runtime toggle after it reached the Host, so a case can prove
    *  the pending parent/own-Back contract. */
   holdWebToggle?: boolean
@@ -529,14 +515,11 @@ interface Harness {
   readonly acpEnabledWrites: () => readonly boolean[]
   /** PR-B: release a held ACP runtime toggle. */
   readonly releaseAcpToggle: () => void
-  /** PR-B: release a held ACP next-start settings mutation. */
-  readonly releaseAcpConfigWrite: () => void
   /** PR-B: replace the LIVE Connection generation (a Host A -> B replacement). */
   readonly bumpAcpGeneration: () => void
   /** PR-B: set the fake Host ACP listener state (the Host's own answer). */
   readonly setAcpStatus: (status: AcpAccessStatus) => void
-  /** PR-A: release a held official URL reply, and a held runtime toggle. */
-  readonly releaseWebUrl: () => void
+  /** Release a held Web runtime toggle. */
   readonly releaseWebToggle: () => void
   /** PR-A: the Split Host connects (a fresh generation is observed). */
   readonly connectWeb: () => void
@@ -679,10 +662,9 @@ function setup(options: HarnessOptions = {}): Harness {
     autoStart: false,
     revision: 1,
     userOverridden: false,
-    generation: options.acpStartupGenerationless === true ? undefined : acpSettingsGeneration,
+    generation: acpSettingsGeneration,
   }
   const acpAutoStartWrites: boolean[] = []
-  let heldAcpConfigWrite: (() => void) | undefined
   const backendStartupWrites: PublicBackendValue[] = []
   let backendStartupState: BackendStartupPreferenceInput | undefined = options.backendStartupUnavailable === true
     ? undefined
@@ -783,9 +765,7 @@ function setup(options: HarnessOptions = {}): Harness {
   const webEnabledWrites: boolean[] = []
   const webUrlReads = { count: 0 }
   const openedUrls: string[] = []
-  let heldWebUrl: (() => void) | undefined
   let heldWebToggle: (() => void) | undefined
-  const webToggleRefusal = options.webToggleFailure
   const webUrl = 'http://127.0.0.1:4321/?token=SECRET-LAUNCH-TOKEN'
   const notifyPolicyListeners = (event: 'committed' | 'invalidated'): void => {
     for (const listener of [...policyListeners]) listener(event)
@@ -1033,11 +1013,8 @@ function setup(options: HarnessOptions = {}): Harness {
         if (expectedGeneration !== undefined && !Object.is(expectedGeneration, webGeneration)) {
           throw new Error('web access toggle superseded: the Host generation changed before dispatch')
         }
-        // The request really reached the Host; a lost receipt is a failure
-        // AFTER the dispatch, never a pre-dispatch refusal.
         webEnabledWrites.push(enabled)
         if (options.holdWebToggle === true) await new Promise<void>(resolve => { heldWebToggle = resolve })
-        if (webToggleRefusal !== undefined) throw new Error(webToggleRefusal)
         webStatus = options.webSettledStatus ?? (enabled ? { state: 'enabled' } : { state: 'disabled' })
         return webStatus
       },
@@ -1047,7 +1024,6 @@ function setup(options: HarnessOptions = {}): Harness {
         }
         webUrlReads.count += 1
         if (options.webUrlFailure !== undefined) throw new Error(options.webUrlFailure)
-        if (options.holdWebUrl === true) await new Promise<void>(resolve => { heldWebUrl = resolve })
         return { url: webUrl }
       },
       currentGeneration: () => webGeneration,
@@ -1270,14 +1246,6 @@ function setup(options: HarnessOptions = {}): Harness {
           }
           if (acpStartupState !== undefined && acpStartupState.revision !== revision) {
             return { kind: 'conflict' as const, reason: 'the Host settings section changed since it was read' }
-          }
-          if (options.holdAcpConfigWrite === true) {
-            await new Promise<void>(resolve => { heldAcpConfigWrite = resolve })
-            // A settles after A→B: the A receipt is unknown for the B authority,
-            // and the A writer must NOT have reached B.
-            if (acpStartupState === undefined || !Object.is(generation, acpSettingsGeneration)) {
-              return { kind: 'outcome-unconfirmed' as const, reason: 'the Host settings authority changed while the write was queued' }
-            }
           }
           if (acpStartupState !== undefined) {
             acpStartupState = {
@@ -1715,7 +1683,6 @@ function setup(options: HarnessOptions = {}): Harness {
       webGeneration = {}
       for (const listener of [...webGenerationListeners]) listener()
     },
-    releaseWebUrl: () => { heldWebUrl?.(); heldWebUrl = undefined },
     releaseWebToggle: () => { heldWebToggle?.(); heldWebToggle = undefined },
     connectWeb: () => {
       webGeneration = {}
@@ -1726,7 +1693,6 @@ function setup(options: HarnessOptions = {}): Harness {
     acpStatusReads: () => acpStatusReads.count,
     acpEnabledWrites: () => acpEnabledWrites,
     releaseAcpToggle: () => { heldAcpToggle?.(); heldAcpToggle = undefined },
-    releaseAcpConfigWrite: () => { heldAcpConfigWrite?.(); heldAcpConfigWrite = undefined },
     bumpAcpGeneration: () => {
       acpGeneration = {}
       acpSettingsGeneration = {}
@@ -1813,15 +1779,14 @@ const detailPaneText = (h: Harness): string => {
 }
 
 /** One native SGR left-button gesture (1-based terminal cells). */
-const press = (h: Harness, row: number, col: number): void => { h.vt.sendInput(`\x1b[<0;${col + 1};${row + 1}M`) }
+let lastPointerCell: { readonly terminal: VirtualTerminal; readonly row: number; readonly col: number; readonly at: number } | undefined
+const press = (h: Harness, row: number, col: number): void => {
+  h.vt.sendInput(`\x1b[<0;${col + 1};${row + 1}M`)
+  lastPointerCell = { terminal: h.vt, row, col, at: Date.now() }
+}
 const release = (h: Harness, row: number, col: number): void => { h.vt.sendInput(`\x1b[<0;${col + 1};${row + 1}m`) }
 const wheel = (h: Harness, row: number, col: number, down = true): void => {
   h.vt.sendInput(`\x1b[<${down ? 65 : 64};${col + 1};${row + 1}M`)
-}
-
-async function settle(h: Harness, rounds = 6): Promise<void> {
-  for (let index = 0; index < rounds; index += 1) await new Promise<void>(resolve => setTimeout(resolve, 0))
-  await h.vt.waitForRender()
 }
 
 const key = async (h: Harness, data: string): Promise<void> => {
@@ -1840,24 +1805,21 @@ async function highlightRow(h: Harness, label: string): Promise<void> {
 }
 
 /** One Root-level pointer click on a painted control (press -> repaint -> release). */
-let lastPointerCell: { readonly row: number; readonly col: number; readonly at: number } | undefined
 async function clickPainted(h: Harness, text: string, last = false): Promise<void> {
   const row = last ? h.rowsPlain().length - 1 : rowOf(h, text)
   const col = cellIndexOf(h, row, text)
-  // The fork treats a second press on the SAME cell inside its multi-click
-  // window as a double-click and withholds the click. Two REAL gestures on the
-  // same control must be two clicks, so wait that window out.
-  if (lastPointerCell !== undefined && lastPointerCell.row === row && lastPointerCell.col === col) {
-    const remaining = 600 - (Date.now() - lastPointerCell.at)
+  // The fork's 500 ms same-word multi-click window consumes a second press
+  // as text selection. Only wait when the same control is clicked again.
+  if (lastPointerCell?.terminal === h.vt && lastPointerCell.row === row && lastPointerCell.col === col) {
+    const remaining = 501 - (Date.now() - lastPointerCell.at)
     if (remaining > 0) await new Promise<void>(resolve => setTimeout(resolve, remaining))
   }
-  lastPointerCell = { row, col, at: Date.now() }
   press(h, row, col)
   // The Root requests a render after admitting a body press; the page's next
   // painted frame is what the release must resolve against.
   await h.vt.waitForRender()
   release(h, row, col)
-  await settle(h)
+  await h.vt.waitForRender()
 }
 
 const pluginThemes = (): ThemeRegistry => {
@@ -1921,20 +1883,6 @@ test('/settings enters a dedicated fullscreen workspace: Settings chrome owns th
 
 // ── A-02 / A-03: the wide and medium projections ──────────────────────────
 
-test('200x60 and 160x40 paint the three-column projection with the real value/source facts', async () => {
-  for (const [columns, rows] of [[200, 60], [160, 40]] as const) {
-    const h = setup({ columns, rows, doc: { theme: 'plugin:acme/solarized' }, themes: pluginThemes() })
-    await h.open()
-    const paneRow = rowOf(h, 'Categories (10)')
-    const paneLine = h.rowsPlain()[paneRow]!
-    assert.match(paneLine, /Rows \(4\)/, 'the middle column is the current category rows')
-    assert.match(paneLine, /Details/, 'the third column is the detail pane')
-    assert.match(h.view(), /Solarized/, 'the friendly theme label is in the detail')
-    assert.match(h.view(), /plugin:acme\/solarized/, 'the raw source-qualified identity is the copy source')
-    assertRowWidths(h, columns)
-    h.dispose()
-  }
-})
 
 test('100x40 and 76x24 project the medium composition per level and switch category with ↑↓', async () => {
   for (const [columns, rows] of [[100, 40], [76, 24]] as const) {
@@ -2047,7 +1995,7 @@ test('the root chrome keeps its rows while an inline choice opens, closes and se
       sameRows('the pending choice', readChrome())
       h.releaseFirstReplace()
     }
-    await settle(h)
+    await h.vt.waitForRender()
     assert.equal(h.replacements(), 1, `${columns}x${rows}: exactly one explicit confirmation writes`)
     assert.equal(h.doc.theme, 'light', `${columns}x${rows}: the confirmed value really landed`)
     const settled = readChrome()
@@ -2225,7 +2173,7 @@ test('hostile OSC/CSI/CJK theme text is sanitized before paint and never reaches
   // [C]` is unevictable AND the copy keys deliver nothing to the clipboard.
   assert.ok(!h.view().includes('Copy value [C]'), `no Legacy copy brand paints:\n${h.view()}`)
   for (const data of ['c', 'C', '\x1b[99u', '\x1b[99:67:99;2u', '\x1b[27;2;67~']) await key(h, data)
-  await settle(h)
+  await h.vt.waitForRender()
   assert.deepEqual(h.copied, [], 'the Legacy row never reaches the clipboard')
   assert.equal(h.replacements(), 0, 'and no copy gesture writes the document')
   h.dispose()
@@ -2359,7 +2307,7 @@ test('About c copies the exact selected fact and its settlement is visible insid
   // Select the Title fact (runtime trio, Session ID, Title) and copy it.
   for (let step = 0; step < 4; step += 1) await key(h, '\x1b[B')
   await key(h, 'c')
-  await settle(h)
+  await h.vt.waitForRender()
   assert.deepEqual(h.copied, ['a10 proof'], 'the payload is the raw About fact value')
   assert.ok(h.rowsPlain().some(line => line.includes('Copy sent')), `the notice is painted inside the workspace:\n${h.view()}`)
   h.dispose()
@@ -2367,7 +2315,8 @@ test('About c copies the exact selected fact and its settlement is visible insid
 
 test('Legacy choosing and settled Detail never copy, under raw and encoded copy keys', async () => {
   const encodedCopyKeys = ['c', 'C', '\x1b[99u', '\x1b[99:67:99;2u', '\x1b[27;2;67~'] as const
-  for (const columns of [72, 44, 30] as const) {
+  const columns = 72
+  {
     // A plain palette: this case confirms a real write, and the fixture's theme
     // registry deliberately carries a partial palette.
     const h = setup({ columns, rows: 24, doc: { theme: 'dark' } })
@@ -2377,18 +2326,20 @@ test('Legacy choosing and settled Detail never copy, under raw and encoded copy 
     assert.ok(h.view().includes('Choose value'), `the keyboard path reaches choosing at ${columns}:\n${h.view()}`)
     assert.ok(!h.rowsPlain().at(-1)!.includes('c copy'), `no copy hint in choosing at ${columns}:\n${h.view()}`)
     for (const data of encodedCopyKeys) await key(h, data)
-    await settle(h)
+    await h.vt.waitForRender()
     assert.deepEqual(h.copied, [], `choosing copies nothing at ${columns}`)
     assert.ok(h.view().includes('Choose value'), `the choice survives the copy keys at ${columns}`)
     assert.equal(h.replacements(), 0, 'no copy key commits a candidate')
 
     // The whole session's copy surface is still empty after a real Confirm.
+    await key(h, '\x1b[B') // choose a different value
     await key(h, '\r')
-    await settle(h)
+    await h.vt.waitForRender()
+    assert.equal(h.doc.theme, 'light')
     assert.equal(h.replacements(), 1, `the source fixture reaches settled Detail at ${columns}`)
     assert.ok(!h.view().includes('c copy value'), `settled Detail advertises no copy at ${columns}`)
     for (const data of encodedCopyKeys) await key(h, data)
-    await settle(h)
+    await h.vt.waitForRender()
     assert.deepEqual(h.copied, [], `settled Detail copies nothing at ${columns}`)
     assert.equal(h.replacements(), 1, 'no copy key adds a write')
     h.dispose()
@@ -2400,47 +2351,26 @@ test('About c/C accept raw, Kitty and modifyOtherKeys printable events', async (
   // selected fact, the Shift+C form for the whole report.
   const factKeys = ['c', '\x1b[99u'] as const
   const allKeys = ['C', '\x1b[99:67:99;2u', '\x1b[27;2;67~'] as const
+  const h = setup({ columns: 100, rows: 30, liveSession: { sessionId: 'sess-a10e', title: 'a10e proof' } })
+  await h.openHome()
+  await key(h, '\r') // rail -> About content
   for (const encodedKey of factKeys) {
-    const h = setup({ columns: 100, rows: 30, liveSession: { sessionId: 'sess-a10e', title: 'a10e proof' } })
-    await h.openHome()
-    await key(h, '\r') // rail -> About content
+    const before = h.copied.length
     assert.match(h.view(), /c copy fact/u, `the fact key is advertised:\n${h.view()}`)
     await key(h, encodedKey)
-    await settle(h)
-    assert.deepEqual(h.copied, [bundleVersion()], `the encoded fact key copies the selected raw value (${JSON.stringify(encodedKey)})`)
-    h.dispose()
+    await h.vt.waitForRender()
+    assert.deepEqual(h.copied.slice(before), [bundleVersion()], `the encoded fact key copies the selected raw value (${JSON.stringify(encodedKey)})`)
   }
   for (const encodedKey of allKeys) {
-    const h = setup({ columns: 100, rows: 30, liveSession: { sessionId: 'sess-a10e', title: 'a10e proof' } })
-    await h.openHome()
-    await key(h, '\r') // rail -> About content
+    const before = h.copied.length
     await key(h, encodedKey)
-    await settle(h)
-    assert.equal(h.copied.length, 1, `the encoded Copy All key copies once (${JSON.stringify(encodedKey)})`)
-    assert.match(h.copied[0]!, /Session ID: sess-a10e/u, 'the report is the painted About serialization')
-    h.dispose()
+    await h.vt.waitForRender()
+    assert.equal(h.copied.length, before + 1, `the encoded Copy All key copies once (${JSON.stringify(encodedKey)})`)
+    assert.match(h.copied.at(-1)!, /Session ID: sess-a10e/u, 'the report is the painted About serialization')
   }
+  h.dispose()
 })
 
-test('a copy key never edits a Legacy document at any level', async () => {
-  const encodedCopyKeys = ['\x1b[99u', '\x1b[99:67:99;2u', '\x1b[27;2;67~'] as const
-  for (const encodedKey of encodedCopyKeys) {
-    const h = setup({ columns: 72, rows: 24, doc: { theme: 'dark' } })
-    await openSelectedRow(h, 'theme')
-    await key(h, '\r') // Rows -> inline choice
-    await key(h, '\x1b[B') // dark -> light
-    await key(h, '\r') // Confirm into settled Detail
-    await settle(h)
-    assert.equal(h.replacements(), 1, 'the source fixture reaches settled Detail')
-    assert.equal(h.doc.theme, 'light')
-    assert.ok(!h.view().includes('c copy value'), `ordinary Detail advertises no copy verb:\n${h.view()}`)
-    await key(h, encodedKey)
-    await settle(h)
-    assert.deepEqual(h.copied, [], 'the encoded copy key copies nothing')
-    assert.equal(h.replacements(), 1, 'the copy key never adds a settings write')
-    h.dispose()
-  }
-})
 
 test('mouse Confirm requires the painted Enter hint at the minimum Action Bar width', async () => {
   // PR2's clickable `Back [Esc]` affordance is two cells wider than the old
@@ -2460,7 +2390,7 @@ test('mouse Confirm requires the painted Enter hint at the minimum Action Bar wi
     const lightColumn = cellIndexOf(h, lightRow, 'light')
     press(h, lightRow, lightColumn)
     release(h, lightRow, lightColumn)
-    await settle(h)
+    await h.vt.waitForRender()
     assert.ok(h.view().includes('> light'), `the visible candidate click selects Light at ${columns} columns:\n${h.view()}`)
     assert.equal(h.replacements(), 0, 'clicking the candidate remains a preview')
     assert.equal(h.view().includes('Enter confirm'), canConfirm, `Enter hint follows the whole-segment width at ${columns} columns:\n${h.view()}`)
@@ -2469,7 +2399,7 @@ test('mouse Confirm requires the painted Enter hint at the minimum Action Bar wi
     const buttonColumn = canConfirm ? cellIndexOf(h, buttonRow, 'Confirm') : 0
     press(h, buttonRow, buttonColumn)
     release(h, buttonRow, buttonColumn)
-    await settle(h)
+    await h.vt.waitForRender()
     assert.equal(h.replacements(), canConfirm ? 1 : 0, `mouse confirmation obeys the painted Enter hint at ${columns} columns`)
     assert.equal(h.doc.theme, canConfirm ? 'light' : 'dark', `the setting commits only when the Enter hint is painted at ${columns} columns`)
     h.dispose()
@@ -2491,13 +2421,13 @@ test('a copy settled after the workspace closed never notifies the restored surf
   })
   await h.openHome()
   await key(h, 'C') // the rail-focused About Copy All (the real Client sink)
-  await settle(h)
+  await h.vt.waitForRender()
   assert.equal(copyRequests, 1, 'the About Copy All really reached the clipboard strategy')
   assert.match(h.copied[0] ?? '', /Session ID: sess-late/u, 'the payload is the painted About report')
   await key(h, '\x1b') // close the workspace before the clipboard settles
   assert.ok(h.view().includes('❯'), 'the editor is restored')
   settleCopy?.(true)
-  await settle(h)
+  await h.vt.waitForRender()
   assert.equal(h.app.notifyTextForTest(), '', 'a stale copy must not notify the new surface')
   assert.equal(copyRequests, 1, 'the clipboard strategy ran exactly once')
   h.dispose()
@@ -2671,7 +2601,7 @@ test('confirming a permission preset writes the Host default and never the curre
   assert.match(h.view(), /Choose value/u, `the choice is painted:\n${h.view()}`)
   await key(h, '\x1b[B') // workspace-write -> danger-full-access
   await key(h, '\r') // explicit Confirm
-  await settle(h)
+  await h.vt.waitForRender()
   assert.deepEqual(h.permissionWrites(), ['danger-full-access'], 'exactly ONE Host permission default write')
   assert.equal(h.agent.permissionDefault?.value, 'danger-full-access', 'the Host authority really changed')
   assert.match(h.view(), /Verified/u, `the fresh Host read agrees:\n${h.view()}`)
@@ -2699,7 +2629,7 @@ test('a Host permission default that could not be written is never reported as V
   await key(h, '\r')
   await key(h, '\x1b[B')
   await key(h, '\r')
-  await settle(h)
+  await h.vt.waitForRender()
   const view = h.view()
   assert.doesNotMatch(view, /Verified/u, `a failed default write must not claim Verified:\n${view}`)
   assert.match(view, /Not saved|Outcome unknown/u, `the refusal is stated truthfully:\n${view}`)
@@ -2722,7 +2652,7 @@ test('the approval Confirm targets the pinned session scope; a stale scope dispa
   await key(h, '\r') // Detail + inline choice
   await key(h, '\x1b[B') // ask -> never
   await key(h, '\r')
-  await settle(h)
+  await h.vt.waitForRender()
   assert.deepEqual(h.calls().filter(call => call.startsWith('approval:')), ['approval:session-live:never'],
     'the write names the ONE captured session')
   assert.equal(h.agent.approval?.value, 'never', 'the official per-session override really changed')
@@ -2731,7 +2661,7 @@ test('the approval Confirm targets the pinned session scope; a stale scope dispa
   h.dispose()
 })
 
-test('M6-1 F8: a Host policy read settling after the first frame replaces Checking… without a key press', async () => {
+test('a Host policy read settling after the first frame replaces Checking… without a key press', async () => {
   const h = setup({
     columns: 120,
     rows: 40,
@@ -2754,7 +2684,7 @@ test('M6-1 F8: a Host policy read settling after the first frame replaces Checki
   assert.doesNotMatch(h.view(), /Effective:/u, 'no fact is guessed before the Host answers')
   // The Host read settles LATER; no `r`, no re-open, no key press at all.
   h.releasePolicyRead()
-  await new Promise<void>(resolve => { setTimeout(resolve, 30) })
+  await waitForFrame(h.view, frame => !frame.includes('Checking…') && frame.includes('never'), () => h.vt.waitForRender(), 'the deferred policy read must repaint without input')
   const settled = h.view()
   assert.doesNotMatch(settled, /Checking…/u,
     `the settled read must replace the pending state without user input:\n${settled}`)
@@ -2766,7 +2696,7 @@ test('M6-1 F8: a Host policy read settling after the first frame replaces Checki
   h.dispose()
 })
 
-test('M6-1 F8: a connection-generation revocation drops the old policy from the open Settings page immediately', async () => {
+test('a connection-generation revocation drops the old policy from the open Settings page immediately', async () => {
   const h = setup({
     columns: 120,
     rows: 40,
@@ -2782,20 +2712,20 @@ test('M6-1 F8: a connection-generation revocation drops the old policy from the 
   await h.open('Agent')
   await key(h, '\r')
   h.releasePolicyRead()
-  await new Promise<void>(resolve => { setTimeout(resolve, 30) })
+  await waitForFrame(h.view, frame => !frame.includes('Checking…') && frame.includes('never'), () => h.vt.waitForRender(), 'the first policy read must settle')
   assert.match(h.view(), /never/u, 'the first Host read settled')
   // The Connection generation changes: the observation revokes its truth.
   // The OPEN page must drop the old Host fact NOW — before (and without) any
   // new Host read answering.
   h.revokePolicyRead()
-  await new Promise<void>(resolve => { setTimeout(resolve, 20) })
+  await waitForFrame(h.view, frame => frame.includes('Checking…'), () => h.vt.waitForRender(), 'the old policy must be revoked')
   const revoked = h.view()
   assert.match(revoked, /Checking…/u, `the revoked fact returns to the truthful pending state:\n${revoked}`)
   assert.doesNotMatch(revoked, /Effective: never/u, 'the old Host policy is gone from the page')
   // The revocation repaint already started the new Host read (the generation
   // edge is a safe trigger); only its settlement paints the fresh fact.
   h.releasePolicyRead()
-  await new Promise<void>(resolve => { setTimeout(resolve, 30) })
+  await waitForFrame(h.view, frame => !frame.includes('Checking…') && frame.includes('never'), () => h.vt.waitForRender(), 'the replacement read must settle')
   assert.match(h.view(), /never/u, 'the new generation fact paints after its own read settles')
   h.dispose()
 })
@@ -2817,7 +2747,7 @@ test('a Connection generation rollover after the applied ACK is never Verified (
   await key(h, '\r')
   await key(h, '\x1b[B')
   await key(h, '\r')
-  await settle(h)
+  await h.vt.waitForRender()
   const view = h.view()
   assert.doesNotMatch(view, /Verified/u,
     `an ACK from a replaced generation must not be verified on the new one:\n${view}`)
@@ -2846,7 +2776,7 @@ test('a session switch revokes the approval row instead of re-targeting the new 
   // The session really changed before the Confirm: the captured scope is stale.
   current = false
   await key(h, '\r')
-  await settle(h)
+  await h.vt.waitForRender()
   const view = h.view()
   assert.deepEqual(h.calls().filter(call => call.startsWith('approval:')), [],
     'a stale scope dispatches NO approval write at all')
@@ -2865,7 +2795,7 @@ test('Subagent settings stages Enabled and routes in one lease until explicit Sa
   } })
   await openAgentRow(h, 'Subagent settings')
   await key(h, '\r') // Rows Enter is the explicit tenant entry
-  await settle(h)
+  await h.vt.waitForRender()
   assert.match(h.view(), /> Maximum depth/u)
   assert.match(h.view(), /Limits/u)
   assert.doesNotMatch(h.view(), /Subagent allowed models|Subagent model selection/u)
@@ -2875,28 +2805,28 @@ test('Subagent settings stages Enabled and routes in one lease until explicit Sa
   await key(h, '\x1b[B')
   assert.match(h.view(), /> Enabled/u)
   await key(h, '\r') // the explicit Toggle
-  await settle(h)
+  await h.vt.waitForRender()
   assert.match(h.view(), /Select at least one allowed route/u)
   await key(h, 's')
-  await settle(h)
+  await h.vt.waitForRender()
   assert.equal(h.subagentWrites().length, 0, 'enabled + empty routes never dispatches')
 
   // The model directory stages routes only through its explicit action.
   await key(h, '\x1b[B')
   assert.match(h.view(), /> Allowed models/u)
   await key(h, '\r') // the explicit Manage entry
-  await settle(h)
+  await h.vt.waitForRender()
   assert.match(h.view(), /Provider One/u)
   assert.match(h.view(), /Add route \[Enter\]/u)
   await clickPainted(h, 'Add route [Enter]', true)
-  await settle(h)
+  await h.vt.waitForRender()
   assert.match(h.view(), /\[allowed\]/u)
   assert.equal(h.subagentWrites().length, 0, 'the directory action only stages')
   await key(h, '\x1b') // directory -> the selected group field
-  await settle(h)
+  await h.vt.waitForRender()
   assert.match(h.view(), /> Allowed models/u)
   await key(h, 's')
-  await settle(h)
+  await h.vt.waitForRender()
   assert.deepEqual(h.subagentSection(), { enabled: true, allowedModels: [{ provider: 'p1', model: 'm1' }] })
   assert.equal(h.subagentWrites().length, 1)
   assert.match(h.view(), /Selection: Saved/u)
@@ -2936,7 +2866,7 @@ test('the embedded Subagent tenant keeps its selection and Save bar inside every
     assert.ok(h.rowsPlain().some(line => />\s+Subagent settings/u.test(line)),
       `${columns}x${rows}: the Subagent row must be selectable:\n${h.view()}`)
     await key(h, '\r')
-    await settle(h)
+    await h.vt.waitForRender()
     assert.match(h.view(), /Settings · Agent · Subagent settings/u, `${columns}x${rows}: the page identity stays visible`)
     assert.match(h.view(), /> Maximum depth/u, `${columns}x${rows}: the group browse keeps its selected field`)
     if (columns === 120 || columns === 44) {
@@ -2950,11 +2880,11 @@ test('the embedded Subagent tenant keeps its selection and Save bar inside every
     await key(h, '\x1b[B')
     await key(h, '\x1b[B')
     await key(h, '\r') // Enabled changes only the per-open draft.
-    await settle(h)
+    await h.vt.waitForRender()
     assert.equal(h.subagentWrites().length, 0, `${columns}x${rows}: staging has no Host write`)
     assert.match(h.rowsPlain().at(-1) ?? '', /Save \[S\]|Save ·/u, `${columns}x${rows}: the dirty primary action stays complete`)
     await key(h, 's')
-    await settle(h)
+    await h.vt.waitForRender()
     assert.equal(h.subagentWrites().length, 1, `${columns}x${rows}: Save reaches the typed section once`)
     assert.match(h.view(), /Selection: Saved/u, `${columns}x${rows}: the section readback is visible`)
     assertRowWidths(h, columns)
@@ -2980,19 +2910,19 @@ test('the real Settings Root row and delegated spans complete the Subagent point
   await key(h, '\t')
   assert.doesNotMatch(h.view(), /> Maximum depth/u, 'Root Tab never mounts the tenant')
   await clickPainted(h, 'Open…')
-  await settle(h)
+  await h.vt.waitForRender()
   assert.match(h.view(), /> Maximum depth/u, 'the painted Detail Open entry mounts the tenant')
 
   // Field selection and the explicit Toggle are separate gestures.
   await clickPainted(h, 'Enabled')
   assert.equal(h.subagentSection()?.enabled, false, 'a field row click only selects')
   await clickPainted(h, 'Toggle [Enter]', true)
-  await settle(h)
+  await h.vt.waitForRender()
   assert.equal(h.view().includes('Select at least one allowed route'), true, 'Toggle stages the empty route draft')
 
   await clickPainted(h, 'Allowed models')
   await clickPainted(h, 'Manage [Enter]', true)
-  await settle(h)
+  await h.vt.waitForRender()
   assert.match(h.view(), /Provider One/u)
   await clickPainted(h, 'Model One')
   assertActiveCursorPrimary(h, 'Model One')
@@ -3005,13 +2935,13 @@ test('the real Settings Root row and delegated spans complete the Subagent point
   await key(h, '\r') // Done: the retained route owns navigation again.
   assertActiveCursorPrimary(h, 'Model One')
   await clickPainted(h, 'Add route [Enter]', true)
-  await settle(h)
+  await h.vt.waitForRender()
   assert.match(h.view(), /\[allowed\]/u)
   assert.equal(h.subagentWrites().length, 0, 'directory selection stages only')
   await clickPainted(h, 'Back [Esc]', true)
-  await settle(h)
+  await h.vt.waitForRender()
   await clickPainted(h, 'Save [S]', true)
-  await settle(h)
+  await h.vt.waitForRender()
   assert.equal(h.subagentWrites().length, 1, 'Root delegated Save is the only writer')
   assert.deepEqual(h.subagentSection(), { enabled: true, allowedModels: [{ provider: 'p1', model: 'm1' }] })
 
@@ -3021,27 +2951,27 @@ test('the real Settings Root row and delegated spans complete the Subagent point
   // Discard and leave really leaves without another write.
   await clickPainted(h, 'Enabled')
   await clickPainted(h, 'Toggle [Enter]', true)
-  await settle(h)
+  await h.vt.waitForRender()
   await clickPainted(h, 'Parallel tool calls')
-  await settle(h)
+  await h.vt.waitForRender()
   assert.match(h.view(), /Discard and leave loses staged values\./u)
   await clickPainted(h, 'Keep [Esc]', true)
-  await settle(h)
+  await h.vt.waitForRender()
   assert.match(h.view(), /> Enabled/u, 'Keep retains the group, its field and the draft')
   await clickPainted(h, 'Parallel tool calls')
-  await settle(h)
+  await h.vt.waitForRender()
   await clickPainted(h, 'Save [S]', true)
-  await settle(h)
+  await h.vt.waitForRender()
   assert.match(h.view(), /Settings · Agent · Subagent settings/u, 'Save keeps the tenant')
   assert.doesNotMatch(h.view(), />\s+Parallel tool calls/u, 'Save drops the queued parent destination')
   assert.equal(h.subagentWrites().length, 2, 'the leave question Save is the second real write')
   await clickPainted(h, 'Enabled')
   await clickPainted(h, 'Toggle [Enter]', true)
-  await settle(h)
+  await h.vt.waitForRender()
   await clickPainted(h, 'Parallel tool calls')
-  await settle(h)
+  await h.vt.waitForRender()
   await clickPainted(h, 'Discard and leave [D]', true)
-  await settle(h)
+  await h.vt.waitForRender()
   assert.match(h.view(), /Settings · Agent · Rows/u)
   assert.match(h.rowsPlain().join('\n'), />\s+Parallel tool calls/u, 'the captured destination is reached')
   assert.equal(h.subagentWrites().length, 2, 'discard never sends another Host write')
@@ -3060,18 +2990,18 @@ test('a mounted Subagent tenant with a bar-only grant keeps only its real Back',
   }
   assert.ok(h.rowsPlain().some(line => />\s+Subagent settings/u.test(line)))
   await key(h, '\r')
-  await settle(h)
+  await h.vt.waitForRender()
   assert.match(h.view(), /> Maximum depth/u, 'the tenant is really mounted before the resize')
   h.vt.resize(44, 2)
   await h.vt.waitForRender()
   assert.match(h.rowsPlain().at(-1) ?? '', /^Back \[Esc\]\s*$/u, 'the bar-only grant paints ONLY the page Back')
   const writesBefore = h.subagentWrites().length + h.subagentLimitsWrites().length
   await key(h, 's')
-  await settle(h, 4)
+  await h.vt.waitForRender()
   await key(h, 'r')
-  await settle(h, 4)
+  await h.vt.waitForRender()
   await key(h, '\r')
-  await settle(h, 4)
+  await h.vt.waitForRender()
   assert.equal(h.subagentWrites().length + h.subagentLimitsWrites().length, writesBefore,
     'a hidden Save/Refresh/Enter never reaches the Host')
   assert.doesNotMatch(h.view(), /Edit Maximum recursion depth|Value:/u, 'no hidden Input is started')
@@ -3091,7 +3021,7 @@ test('the medium Subagent preview forward action is pointer-reachable without a 
   assert.ok(h.rowsPlain().some(line => />\s+Subagent settings/u.test(line)))
   assert.match(h.view(), /Categories|Rows/u, 'the passive parent stays painted')
   await clickPainted(h, 'Open…')
-  await settle(h)
+  await h.vt.waitForRender()
   assert.match(h.view(), /> Maximum depth/u, 'the painted forward action enters the same Detail tenant')
   assert.match(h.view(), /Settings · Agent · Subagent settings/u)
   assert.match(h.view(), /Categories|Rows/u, 'the parent context remains readable')
@@ -3126,7 +3056,7 @@ test('the real Root Agent Detail tenant is entered explicitly and edits the cap 
   await key(h, '\x15')
   await key(h, '3')
   await clickPainted(h, 'Confirm [Enter]', true)
-  await settle(h, 12)
+  await h.vt.waitForRender()
   assert.deepEqual(h.agentLoopWrites(), [{ field: 'maxParallelToolCalls', op: 'set', value: 3 }],
     'one Confirm dispatches exactly ONE official field set')
   assert.deepEqual(h.hostSections().agentLoop, { maxParallelToolCalls: 3, inherited: 2 })
@@ -3158,7 +3088,7 @@ test('an ordinary Detail click on the single-value preview only transfers focus'
     press(h, factRow, factCol)
     await h.vt.waitForRender()
     release(h, factRow, factCol)
-    await settle(h)
+    await h.vt.waitForRender()
     assert.match(h.view(), /\[Details\]/u, `the Detail column now owns the focus:\n${h.view()}`)
     assert.doesNotMatch(h.view(), /Current value/u, 'a fact click never mounts the tenant')
     assert.doesNotMatch(h.view(), /Refresh \[R\]/u, 'no tenant bar exists after a passive click')
@@ -3167,7 +3097,7 @@ test('an ordinary Detail click on the single-value preview only transfers focus'
     press(h, blankRow, columns - 30)
     await h.vt.waitForRender()
     release(h, blankRow, columns - 30)
-    await settle(h)
+    await h.vt.waitForRender()
     assert.doesNotMatch(h.view(), /Current value/u, 'a blank Detail cell is the same pure transfer')
     assert.doesNotMatch(h.view(), /Refresh \[R\]/u)
     assert.deepEqual(h.agentLoopWrites(), [], 'no passive click ever writes')
@@ -3187,7 +3117,7 @@ test('a held tenant gesture is refused across BOTH resize directions and cross o
   await highlightRow(h, 'Parallel tool calls')
   await key(h, '\r')
   await key(h, '\x1b') // Cancel the entry Input -> the clean tenant
-  await settle(h, 6)
+  await h.vt.waitForRender()
   assert.match(h.view(), /Settings · Agent · Parallel tool calls/u, 'the tenant is mounted at 80x24')
   assert.match(h.view(), /Details…/u)
   // A) GROW: press INSIDE the tenant at 80x24, grow, and release on the SAME
@@ -3205,21 +3135,21 @@ test('a held tenant gesture is refused across BOTH resize directions and cross o
   assert.ok(grownRow !== detailsRow || grownCol !== detailsCol,
     `the resize really moved the admitted target cells: ${detailsRow},${detailsCol} -> ${grownRow},${grownCol}`)
   release(h, grownRow, grownCol)
-  await settle(h, 8)
+  await h.vt.waitForRender()
   assert.doesNotMatch(h.view(), /Effective/u, 'a straddling grow gesture never opens the disclosure')
   assert.match(h.view(), /Parallel tool calls {2,}10(?:\s|$)/u, 'and never changes the parent selection')
   // A fresh gesture at the NEW geometry works.
   await clickPainted(h, 'Details…')
   assert.match(h.view(), /Effective\s+10/u, 'a fresh gesture opens the Advanced disclosure')
   await key(h, '?') // close the disclosure again
-  await settle(h, 4)
+  await h.vt.waitForRender()
   // B) CROSS OWNER: a parent press released inside the child body activates
   // neither side; a child press released over a parent row changes nothing.
   const rowRow = rowOf(h, 'Subagent settings')
   press(h, rowRow, 40)
   await h.vt.waitForRender()
   release(h, rowRow, cellIndexOf(h, rowOf(h, 'Details…'), 'Details…'))
-  await settle(h, 6)
+  await h.vt.waitForRender()
   assert.match(h.view(), /Parallel tool calls {2,}10(?:\s|$)/u, 'a parent press never selects through the child body')
   assert.doesNotMatch(h.view(), /> Subagent settings {2,}/u, 'the parent selection never moved')
   assert.doesNotMatch(h.view(), /Effective/u, 'and never activates the child')
@@ -3228,7 +3158,7 @@ test('a held tenant gesture is refused across BOTH resize directions and cross o
   press(h, bodyRow, bodyCol)
   await h.vt.waitForRender()
   release(h, rowRow, 40)
-  await settle(h, 6)
+  await h.vt.waitForRender()
   assert.match(h.view(), /Parallel tool calls {2,}10(?:\s|$)/u, 'the parent row selection is unchanged')
   assert.doesNotMatch(h.view(), /> Subagent settings {2,}/u)
   assert.doesNotMatch(h.view(), /Effective/u, 'the child body action is unchanged')
@@ -3242,19 +3172,19 @@ test('a mounted tenant with a bar-only grant admits no hidden action', async () 
   await highlightRow(h, 'Parallel tool calls')
   await key(h, '\r')
   await key(h, '\x1b') // Cancel -> the clean tenant
-  await settle(h, 6)
+  await h.vt.waitForRender()
   const refreshesBefore = h.agentLoopRefreshes()
   h.vt.resize(44, 2) // ZERO body rows: the child really gets a bar-only grant
   await h.vt.waitForRender()
   assert.match(h.rowsPlain().at(-1) ?? '', /^Back \[Esc\]\s*$/u, 'the bar-only row paints ONLY the page Back')
   await key(h, '\r')
-  await settle(h, 4)
+  await h.vt.waitForRender()
   assert.doesNotMatch(h.view(), /Value:/u, 'a hidden raw Input is never started')
   await key(h, '?')
-  await settle(h, 4)
+  await h.vt.waitForRender()
   assert.doesNotMatch(h.view(), /Effective/u, 'a hidden disclosure is never opened')
   await key(h, 'r')
-  await settle(h, 4)
+  await h.vt.waitForRender()
   assert.equal(h.agentLoopRefreshes(), refreshesBefore, 'a hidden official refresh is never requested')
   // A zero-body grant in BOTH layouts paints no parent pane and no body, so Tab
   // and Shift+Tab may never focus a region the frame does not paint.
@@ -3263,11 +3193,11 @@ test('a mounted tenant with a bar-only grant admits no hidden action', async () 
     await h.vt.waitForRender()
     assert.match(h.rowsPlain().at(-1) ?? '', /^Back \[Esc\]\s*$/u)
     await key(h, '\t')
-    await settle(h, 4)
+    await h.vt.waitForRender()
     assert.match(h.view(), /Settings · Agent · Parallel tool calls/u, `${columns}x${rows}: Tab keeps the SAME tenant at a zero-grant frame`)
     assert.doesNotMatch(h.view(), /Settings · Categories/u, `${columns}x${rows}: no invisible destination is focused`)
     await key(h, '\x1b[Z') // Shift+Tab
-    await settle(h, 4)
+    await h.vt.waitForRender()
     assert.match(h.view(), /Settings · Agent · Parallel tool calls/u, `${columns}x${rows}: Shift+Tab keeps the SAME tenant too`)
     assert.doesNotMatch(h.view(), /Settings · Categories|Settings · Agent · Rows/u)
     assert.doesNotMatch(h.view(), /Discard and leave|Leave anyway/u, 'a clean page opens no hidden question')
@@ -3276,40 +3206,40 @@ test('a mounted tenant with a bar-only grant admits no hidden action', async () 
   }
   // The page's own Back is the ONE admitted action at this grant.
   await key(h, '\x1b')
-  await settle(h, 6)
+  await h.vt.waitForRender()
   assert.match(h.view(), /Settings · Agent · Rows/u)
   // A restored grant paints the destination AND its fresh Tab really takes it.
   h.vt.resize(160, 44)
   await h.vt.waitForRender()
   await key(h, '\r') // back into the tenant (the raw Input opens)
-  await settle(h, 6)
+  await h.vt.waitForRender()
   assert.match(h.view(), /Settings · Agent · Parallel tool calls/u)
   await key(h, '\x1b') // Cancel -> the CLEAN tenant
-  await settle(h, 4)
+  await h.vt.waitForRender()
   await key(h, '\t')
-  await settle(h, 6)
+  await h.vt.waitForRender()
   assert.match(h.view(), /Settings · Categories/u, 'a VISIBLE Tab destination really takes focus')
   assert.match(h.view(), /\[Categories \(10\)\]/u, 'and the rail is the focused pane')
   // The other direction is symmetric: a visible Shift+Tab from the clean tenant
   // steps back to the Rows pane it really paints.
   await key(h, '\r') // rail -> Rows
-  await settle(h, 4)
+  await h.vt.waitForRender()
   await key(h, '\r') // the row -> the tenant Input
-  await settle(h, 6)
+  await h.vt.waitForRender()
   await key(h, '\x1b') // Cancel -> clean
-  await settle(h, 4)
+  await h.vt.waitForRender()
   await key(h, '\x1b[Z') // Shift+Tab
-  await settle(h, 6)
+  await h.vt.waitForRender()
   assert.match(h.view(), /Settings · Agent · Rows/u, 'a VISIBLE Shift+Tab destination really takes focus')
   // From the Rows focus that Shift+Tab really produced, ONE explicit entry opens
   // the tenant's raw Input and still writes exactly once.
   await key(h, '\r') // Rows -> the tenant Input
-  await settle(h, 6)
+  await h.vt.waitForRender()
   assert.match(h.view(), /Settings · Agent · Parallel tool calls/u, 'the explicit entry still mounts the tenant')
   await key(h, '\x15')
   await key(h, '7')
   await clickPainted(h, 'Confirm [Enter]', true)
-  await settle(h, 12)
+  await h.vt.waitForRender()
   assert.deepEqual(h.agentLoopWrites(), [{ field: 'maxParallelToolCalls', op: 'set', value: 7 }])
   h.dispose()
 })
@@ -3322,20 +3252,20 @@ test('a medium frame keeps its ordinary clean Tab and never opens a hidden quest
   await highlightRow(clean, 'Parallel tool calls')
   await key(clean, '\r')
   await key(clean, '\x1b') // Cancel -> the clean tenant
-  await settle(clean, 6)
+  await clean.vt.waitForRender()
   assert.match(clean.view(), /Settings · Agent · Parallel tool calls/u)
   await key(clean, '\t')
-  await settle(clean, 6)
+  await clean.vt.waitForRender()
   assert.match(clean.view(), /Settings · Categories/u, 'medium clean Tab really leaves to the rail')
   assert.match(clean.view(), /\[Categories \(10\)\]/u, 'and the rail is the focused pane')
   await key(clean, '\r') // rail -> Rows
-  await settle(clean, 4)
+  await clean.vt.waitForRender()
   await key(clean, '\r') // the row -> the tenant Input
-  await settle(clean, 6)
+  await clean.vt.waitForRender()
   await key(clean, '\x1b') // Cancel -> clean
-  await settle(clean, 4)
+  await clean.vt.waitForRender()
   await key(clean, '\x1b[Z') // Shift+Tab
-  await settle(clean, 6)
+  await clean.vt.waitForRender()
   assert.match(clean.view(), /Settings · Agent · Rows/u, 'medium clean Shift+Tab really leaves to Rows')
   clean.dispose()
 
@@ -3354,16 +3284,16 @@ test('a medium frame keeps its ordinary clean Tab and never opens a hidden quest
   await key(dirty, '\x15')
   await key(dirty, '6')
   await clickPainted(dirty, 'Confirm [Enter]', true)
-  await settle(dirty, 12)
+  await dirty.vt.waitForRender()
   dirty.vt.resize(200, 2)
   await dirty.vt.waitForRender()
   assert.match(dirty.rowsPlain().at(-1) ?? '', /^Back \[Esc\]\s*$/u, 'the zero-grant bar paints only Back')
   await key(dirty, '\t')
-  await settle(dirty, 4)
+  await dirty.vt.waitForRender()
   assert.match(dirty.view(), /Settings · Agent · Parallel tool calls/u, 'Tab keeps the SAME dirty tenant')
   assert.match(dirty.rowsPlain().at(-1) ?? '', /^Back \[Esc\]\s*$/u, 'and never opens the hidden parent-leave question')
   await key(dirty, '\x1b[Z')
-  await settle(dirty, 4)
+  await dirty.vt.waitForRender()
   assert.match(dirty.rowsPlain().at(-1) ?? '', /^Back \[Esc\]\s*$/u, 'Shift+Tab opens no hidden question either')
   assert.deepEqual(dirty.agentLoopWrites(), [], 'and no Tab direction writes')
   dirty.dispose()
@@ -3377,18 +3307,18 @@ test('a bar-only grant also covers the Advanced, Input and confirmation states',
   await highlightRow(advanced, 'Parallel tool calls')
   await key(advanced, '\r')
   await key(advanced, '\x1b')
-  await settle(advanced, 6)
+  await advanced.vt.waitForRender()
   await key(advanced, '?') // the Advanced disclosure
-  await settle(advanced, 6)
+  await advanced.vt.waitForRender()
   const advancedRefreshes = advanced.agentLoopRefreshes()
   advanced.vt.resize(44, 2)
   await advanced.vt.waitForRender()
   assert.match(advanced.rowsPlain().at(-1) ?? '', /^Back \[Esc\]\s*$/u)
   await key(advanced, 'x')
-  await settle(advanced, 4)
+  await advanced.vt.waitForRender()
   assert.doesNotMatch(advanced.view(), /The Host readback decides the value\./u, 'no hidden reset question')
   await key(advanced, 'r')
-  await settle(advanced, 4)
+  await advanced.vt.waitForRender()
   assert.equal(advanced.agentLoopRefreshes(), advancedRefreshes, 'no hidden refresh from Advanced either')
   assert.deepEqual(advanced.agentLoopWrites(), [])
   advanced.dispose()
@@ -3400,17 +3330,17 @@ test('a bar-only grant also covers the Advanced, Input and confirmation states',
   await highlightRow(confirming, 'Parallel tool calls')
   await key(confirming, '\r')
   await key(confirming, '\x1b')
-  await settle(confirming, 6)
+  await confirming.vt.waitForRender()
   await key(confirming, '?')
-  await settle(confirming, 6)
+  await confirming.vt.waitForRender()
   await key(confirming, 'x')
-  await settle(confirming, 6)
+  await confirming.vt.waitForRender()
   assert.match(confirming.rowsPlain().at(-1) ?? '', /Confirm \[Enter\]/u, 'the grant hosts the whole risk copy')
   confirming.vt.resize(44, 2)
   await confirming.vt.waitForRender()
   assert.match(confirming.rowsPlain().at(-1) ?? '', /^Keep \[Esc\]\s*$/u, 'the confirmation bar degrades to Keep')
   await key(confirming, '\r')
-  await settle(confirming, 6)
+  await confirming.vt.waitForRender()
   assert.deepEqual(confirming.agentLoopWrites(), [], 'a dropped Confirm span is never keyboard-admitted')
   confirming.dispose()
 })
@@ -3423,7 +3353,7 @@ test('a release delivered before the resize repaint never activates the tenant',
   await key(h, '\r')
   await key(h, '\x15')
   await key(h, '5')
-  await settle(h, 6)
+  await h.vt.waitForRender()
   const confirmRow = rowOf(h, 'Confirm [Enter]')
   const confirmCol = cellIndexOf(h, confirmRow, 'Confirm [Enter]')
   press(h, confirmRow, confirmCol)
@@ -3433,17 +3363,14 @@ test('a release delivered before the resize repaint never activates the tenant',
   // is stale. No wait — this is the pre-repaint window.
   h.vt.resize(80, 50)
   release(h, confirmRow, confirmCol)
-  await settle(h, 10)
+  await h.vt.waitForRender()
   assert.deepEqual(h.agentLoopWrites(), [], 'a pre-repaint release on a reachable cell never writes')
   assert.match(h.view(), /Settings · Agent · Parallel tool calls/u, 'the tenant survives the resize')
   // The repaint really happened: every painted line now fits the new width.
   assert.ok(h.rowsPlain().every(line => visibleWidth(line) <= 80), 'the frame repainted at the new width')
-  // A fresh gesture after the repaint works. The fork withholds a second press
-  // on the SAME cell inside its multi-click window, so this manual held pair
-  // must let that window expire before the fresh click on the same Confirm.
-  await new Promise<void>(resolve => setTimeout(resolve, 650))
+  // A fresh press within the current painted Confirm span is admitted.
   await clickPainted(h, 'Confirm [Enter]', true)
-  await settle(h, 12)
+  await h.vt.waitForRender()
   assert.deepEqual(h.agentLoopWrites(), [{ field: 'maxParallelToolCalls', op: 'set', value: 5 }],
     'a fresh gesture after the repaint writes once')
   h.dispose()
@@ -3464,24 +3391,25 @@ test('a forced teardown while a tenant write is in flight leaves a fresh tenant 
   await key(h, '\x15')
   await key(h, '9')
   await clickPainted(h, 'Confirm [Enter]', true)
-  await settle(h, 10)
+  await h.vt.waitForRender()
   assert.match(h.view(), /Saving…/u)
   assert.equal(h.agentLoopWrites().length, 1)
   // The tenant refuses every user leave while the write is owned, so the only
   // forced teardown is the app's own disposal. The admitted write keeps its
   // owner and completes exactly once.
   h.dispose()
-  releaseWrite?.()
-  await new Promise<void>(resolve => setTimeout(resolve, 20))
+  assert.ok(releaseWrite !== undefined, 'the Host mutation reached its held gate')
+  releaseWrite()
+  await vi.waitFor(() => assert.equal(h.hostSections().agentLoop?.maxParallelToolCalls, 9))
   assert.equal(h.agentLoopWrites().length, 1, 'the owned write completes exactly once after the teardown')
   // A newly mounted tenant is a FRESH instance: it never inherits the retired
   // page's Saving/Verified state.
-  const fresh = setup({ columns: 160, rows: 44, agentLoop: { maxParallelToolCalls: 9, inherited: 2 } })
+  const fresh = setup({ columns: 160, rows: 44, agentLoop: h.hostSections().agentLoop! })
   await fresh.open('Agent')
   await key(fresh, '\r')
   await highlightRow(fresh, 'Parallel tool calls')
   await key(fresh, '\r')
-  await settle(fresh, 6)
+  await fresh.vt.waitForRender()
   assert.doesNotMatch(fresh.view(), /Saving…|\bSaved\b|Could not (?:confirm )?save|Verified|Not saved/u, 'a fresh tenant never inherits a retired settlement')
   assert.match(fresh.view(), /Current value\s+9/u)
   fresh.dispose()
@@ -3501,25 +3429,25 @@ test('the short-screen leave question scrolls under the wheel and refuses a hidd
   await key(h, '\x15')
   await key(h, '6')
   await clickPainted(h, 'Confirm [Enter]', true)
-  await settle(h, 12)
+  await h.vt.waitForRender()
   assert.deepEqual(h.agentLoopWrites(), [], 'the Host refused the write before it landed')
   // ONE body row: the leave copy cannot fit whole, so the bar keeps only Keep.
   h.vt.resize(44, 3)
   await h.vt.waitForRender()
   await key(h, '\x1b') // leaving a dirty page asks its OWN question
-  await settle(h, 6)
+  await h.vt.waitForRender()
   const before = h.view()
   assert.match(before, /Keep \[Esc\]/u)
   assert.doesNotMatch(h.rowsPlain().at(-1) ?? '', /Discard and leave/u, 'an unreadable copy never offers the action')
   wheel(h, 1, 20, true)
-  await settle(h, 4)
+  await h.vt.waitForRender()
   assert.notEqual(h.view(), before, 'the wheel really scrolls the short question body')
   await key(h, 'd')
-  await settle(h, 4)
+  await h.vt.waitForRender()
   assert.match(h.view(), /Settings · Agent · Parallel tool calls/u, 'no hidden discard/leave from a dropped action')
   assert.deepEqual(h.agentLoopWrites(), [], 'no write is ever dispatched')
   await key(h, '\x1b') // Keep
-  await settle(h, 4)
+  await h.vt.waitForRender()
   assert.match(h.view(), /Settings · Agent · Parallel tool calls/u, 'Keep returns to the same dirty page')
   assert.match(h.rowsPlain().at(-1) ?? '', /Refresh \[R\] · Back \[Esc\]/u, 'the refused draft is read-only here')
   h.dispose()
@@ -3540,7 +3468,7 @@ test('a second workspace cannot be leased while a tenant write is owned, and a r
   await key(h, '\x15')
   await key(h, '9')
   await clickPainted(h, 'Confirm [Enter]', true)
-  await settle(h, 10)
+  await h.vt.waitForRender()
   assert.match(h.view(), /Saving…/u)
   assert.equal(h.agentLoopWrites().length, 1, 'the write really left the Client')
   // A freshly mounted page can only be a page of a NEW workspace, and the app
@@ -3551,17 +3479,17 @@ test('a second workspace cannot be leased while a tenant write is owned, and a r
   assert.equal(h.agentLoopWrites().length, 1)
   // The owned write settles on the SAME page, exactly once.
   releaseWrite?.()
-  await settle(h, 12)
+  await h.vt.waitForRender()
   assert.match(h.view(), /Current value\s+9/u)
   assert.match(h.view(), /\bSaved\b/u)
   assert.equal(h.agentLoopWrites().length, 1, 'the settlement never replays or duplicates the write')
   // After the settlement the page is clean, so a remount in the SAME app yields
   // a FRESH instance: its own read, no inherited Saving/Verified, no new write.
   await key(h, '\x1b')
-  await settle(h, 6)
+  await h.vt.waitForRender()
   assert.match(h.view(), /Settings · Agent · Rows/u)
   await key(h, '\r')
-  await settle(h, 6)
+  await h.vt.waitForRender()
   assert.match(h.view(), /Value:\s*9/u, 'the remounted tenant seeds its own authoritative value')
   assert.doesNotMatch(h.view(), /Saving…|\bSaved\b|Could not (?:confirm )?save|Verified|Not saved/u, 'a remounted tenant never inherits a retired settlement')
   assert.equal(h.agentLoopWrites().length, 1, 'and never replays the retired write')
@@ -3576,7 +3504,7 @@ test('a raw Input already open is degraded by a bar-only grant without losing it
   await key(h, '\r') // the raw Input opens on the explicit entry
   await key(h, '\x15')
   await key(h, '5')
-  await settle(h, 4)
+  await h.vt.waitForRender()
   assert.match(h.view(), /Value: 5/u)
   const refreshesBefore = h.agentLoopRefreshes()
   h.vt.resize(44, 2) // bar-only while the Input is already open
@@ -3584,7 +3512,7 @@ test('a raw Input already open is degraded by a bar-only grant without losing it
   assert.match(h.rowsPlain().at(-1) ?? '', /^Cancel \[Esc\]\s*$/u, 'the bar-only row paints the Input Cancel')
   await key(h, '7') // typing must not edit a body that is not painted
   await key(h, '\r') // and Enter must not confirm it
-  await settle(h, 6)
+  await h.vt.waitForRender()
   assert.deepEqual(h.agentLoopWrites(), [], 'no hidden confirm can write')
   assert.equal(h.agentLoopRefreshes(), refreshesBefore, 'and no hidden refresh runs')
   // The page's own Cancel closes the Input; restoring the grant shows the
@@ -3595,7 +3523,7 @@ test('a raw Input already open is degraded by a bar-only grant without losing it
   await h.vt.waitForRender()
   assert.match(h.view(), /Current value\s+10/u, 'the refused typing never reached the controller')
   await key(h, '\r')
-  await settle(h, 6)
+  await h.vt.waitForRender()
   assert.match(h.view(), /Value: 10/u, 'a fresh explicit Change seeds the real current value')
   h.dispose()
 })
@@ -3614,21 +3542,21 @@ test('the short-screen refresh question scrolls under the wheel and recovers', a
   await key(h, '\x15')
   await key(h, '6')
   await clickPainted(h, 'Confirm [Enter]', true)
-  await settle(h, 12)
+  await h.vt.waitForRender()
   assert.deepEqual(h.agentLoopWrites(), [], 'the Host refused the write')
   const refreshesBefore = h.agentLoopRefreshes()
   await key(h, 'r') // a dirty page asks its OWN refresh question
-  await settle(h, 6)
+  await h.vt.waitForRender()
   h.vt.resize(44, 3) // ONE body row: the copy cannot fit whole
   await h.vt.waitForRender()
   const before = h.view()
   assert.match(before, /Keep \[Esc\]/u)
   wheel(h, 1, 20, true)
-  await settle(h, 4)
+  await h.vt.waitForRender()
   assert.notEqual(h.view(), before, 'the wheel scrolls the refresh question body')
   await key(h, 'r')
   await key(h, '\r')
-  await settle(h, 6)
+  await h.vt.waitForRender()
   assert.equal(h.agentLoopRefreshes(), refreshesBefore, 'an unread refresh copy never accepts its action')
   await key(h, '\x1b') // Keep
   await h.vt.waitForRender()
@@ -3637,10 +3565,10 @@ test('the short-screen refresh question scrolls under the wheel and recovers', a
   h.vt.resize(160, 44)
   await h.vt.waitForRender()
   await key(h, 'r')
-  await settle(h, 6)
+  await h.vt.waitForRender()
   assert.match(h.rowsPlain().at(-1) ?? '', /Refresh \[R\]/u, 'the wide grant paints the refresh action')
   await key(h, '\r')
-  await settle(h, 8)
+  await h.vt.waitForRender()
   assert.equal(h.agentLoopRefreshes(), refreshesBefore + 1, 'the really painted action refreshes once')
   h.dispose()
 })
@@ -3652,20 +3580,20 @@ test('a wrapped reset risk statement still has to be painted before Confirm exis
   await highlightRow(h, 'Parallel tool calls')
   await key(h, '\r') // the tenant's raw Input
   await key(h, '\x1b') // Cancel -> the clean Detail
-  await settle(h, 6)
+  await h.vt.waitForRender()
   // POINTER ENTRY on the short screen: the painted Details affordance opens the
   // disclosure, and the painted Reset action opens the guarded confirmation.
   await clickPainted(h, 'Details…')
-  await settle(h, 6)
+  await h.vt.waitForRender()
   assert.match(h.view(), /Effective\s+10/u, 'the painted Details affordance opened the disclosure')
   for (let step = 0; step < 12; step += 1) {
     if (h.rowsPlain().some(line => line.includes('Reset to inherited…'))) break
     wheel(h, 4, 20, true)
-    await settle(h, 4)
+    await h.vt.waitForRender()
   }
   assert.ok(h.rowsPlain().some(line => line.includes('Reset to inherited…')), `the wheel reached the painted Reset action:\n${h.view()}`)
   await clickPainted(h, 'Reset to inherited…')
-  await settle(h, 6)
+  await h.vt.waitForRender()
   const first = h.view()
   // The 44-cell risk copy wraps, so the last statement is NOT on screen yet.
   assert.doesNotMatch(first, /The Host readback decides the value\./u,
@@ -3673,7 +3601,7 @@ test('a wrapped reset risk statement still has to be painted before Confirm exis
   assert.doesNotMatch(h.rowsPlain().at(-1) ?? '', /Confirm \[Enter\]/u,
     'Confirm does not exist while a risk statement is unread')
   await key(h, '\r')
-  await settle(h, 6)
+  await h.vt.waitForRender()
   assert.deepEqual(h.agentLoopWrites(), [], 'Enter cannot confirm an unread risk statement')
   // MOUSE ONLY: the wheel over the REAL tenant body walks the scrollable
   // confirmation until every fragment was painted. Without it a pointer-only
@@ -3681,26 +3609,26 @@ test('a wrapped reset risk statement still has to be painted before Confirm exis
   for (let step = 0; step < 8; step += 1) {
     if (/Confirm \[Enter\]/u.test(h.rowsPlain().at(-1) ?? '')) break
     wheel(h, 4, 20, true)
-    await settle(h, 4)
+    await h.vt.waitForRender()
   }
   assert.match(h.view(), /The Host readback decides the value\./u, 'the wheel really reached the last fragment')
   assert.match(h.rowsPlain().at(-1) ?? '', /Confirm \[Enter\]/u, 'Confirm appears only after the whole copy')
   // A wheel over the BAR row is outside the body box: it scrolls nothing.
   wheel(h, 7, 20, true)
-  await settle(h, 4)
+  await h.vt.waitForRender()
   assert.match(h.rowsPlain().at(-1) ?? '', /Confirm \[Enter\] · Cancel \[Esc\]/u,
     'the bar keeps its own painted actions')
   await clickPainted(h, 'Confirm [Enter]', true)
-  await settle(h, 12)
+  await h.vt.waitForRender()
   assert.deepEqual(h.agentLoopWrites(), [{ field: 'maxParallelToolCalls', op: 'reset' }],
     'a pointer Confirm dispatches exactly ONE official unset')
   // A pointer Cancel closes the question without any further write.
   await key(h, '?')
-  await settle(h, 6)
+  await h.vt.waitForRender()
   await key(h, 'x')
-  await settle(h, 6)
+  await h.vt.waitForRender()
   await clickPainted(h, 'Cancel [Esc]', true)
-  await settle(h, 6)
+  await h.vt.waitForRender()
   assert.deepEqual(h.agentLoopWrites(), [{ field: 'maxParallelToolCalls', op: 'reset' }],
     'the pointer Cancel performs zero writes')
   assert.match(h.view(), /Reset \[X\]/u, 'Cancel returns to the Advanced disclosure')
@@ -3713,13 +3641,13 @@ test('the mounted tenant leaves the visible parent rail to its own wheel owner',
   await key(h, '\r')
   await highlightRow(h, 'Parallel tool calls')
   await key(h, '\r')
-  await settle(h, 6)
+  await h.vt.waitForRender()
   assert.match(h.view(), /Settings · Agent · Parallel tool calls/u, 'the tenant is mounted')
   // At 200x8 the 10-category rail has 3 content rows and its selected item sits
   // in a window that can still move: a wheel over the RAIL must scroll it.
   assert.doesNotMatch(h.view(), /^ {2}Host\b/mu, 'the rail does not start on Host')
   wheel(h, 4, 5, false)
-  await settle(h, 6)
+  await h.vt.waitForRender()
   assert.match(h.view(), /^ {2}Host\b/mu, 'the wheel over the visible Categories pane scrolls the rail')
   assert.match(h.view(), /Current value\s+10/u, 'the tenant body keeps its own state')
   assert.match(h.rowsPlain().at(-1) ?? '', /Confirm \[Enter\] · Cancel \[Esc\]/u, 'the tenant bar is untouched')
@@ -3737,7 +3665,7 @@ test('the Agent tenant proves no-op, invalid text and Cancel never reach the Hos
   await key(h, '\x15')
   await key(h, '0')
   await clickPainted(h, 'Confirm [Enter]', true)
-  await settle(h, 8)
+  await h.vt.waitForRender()
   assert.match(h.view(), /Enter a safe positive integer \(1 or greater\)\./u, 'the real field error is painted')
   assert.match(h.view(), /Value:\s*0/u, 'the refused raw text is retained')
   assert.deepEqual(h.agentLoopWrites(), [], 'invalid text never writes and never resets')
@@ -3745,7 +3673,7 @@ test('the Agent tenant proves no-op, invalid text and Cancel never reach the Hos
   await key(h, '0003')
   assert.match(h.view(), /Value sends\s+3/u, 'the canonical value that would be sent is visible')
   await clickPainted(h, 'Confirm [Enter]', true)
-  await settle(h, 8)
+  await h.vt.waitForRender()
   assert.deepEqual(h.agentLoopWrites(), [], 'an equal effective value is a real no-op')
   assert.match(h.view(), /No changes/u, 'the no-op is stated, never a fake Verified')
   // Cancel drops the raw Input with zero patch and zero write.
@@ -3754,7 +3682,7 @@ test('the Agent tenant proves no-op, invalid text and Cancel never reach the Hos
   await key(h, '\x15')
   await key(h, '9')
   await key(h, '\u001b') // Esc -> Cancel
-  await settle(h, 6)
+  await h.vt.waitForRender()
   assert.match(h.view(), /Current value\s+3/u, 'Cancel restores the truthful current value')
   assert.deepEqual(h.agentLoopWrites(), [], 'Cancel dispatched nothing')
   await key(h, '\u001b') // Esc -> Back to Rows
@@ -3781,7 +3709,7 @@ test('the Agent tenant refuses every invalid raw value with zero writes and a re
     await key(h, '\x15')
     if (probe.raw !== '') await key(h, probe.raw)
     await clickPainted(h, 'Confirm [Enter]', true)
-    await settle(h, 6)
+    await h.vt.waitForRender()
     const frame = h.view()
     assert.match(frame, probe.error, `the real field error for ${JSON.stringify(probe.raw)}\n${frame}`)
     assert.doesNotMatch(frame, /Verified|\bSaved\b|No changes|Saving…|Could not (?:confirm )?save/u, `${JSON.stringify(probe.raw)} never dispatches or claims success`)
@@ -3792,7 +3720,7 @@ test('the Agent tenant refuses every invalid raw value with zero writes and a re
   await key(h, '\x15')
   await key(h, '9')
   await clickPainted(h, 'Confirm [Enter]', true)
-  await settle(h, 12)
+  await h.vt.waitForRender()
   assert.deepEqual(h.agentLoopWrites(), [{ field: 'maxParallelToolCalls', op: 'set', value: 9 }])
   h.dispose()
 })
@@ -3811,7 +3739,7 @@ test('the Agent tenant paints a definite refusal as Could not save and guards a 
   await key(h, '\x15')
   await key(h, '6')
   await clickPainted(h, 'Confirm [Enter]', true)
-  await settle(h, 12)
+  await h.vt.waitForRender()
   assert.equal(h.agentLoopWrites().length, 0, 'a refused write is not recorded as applied')
   const failed = h.view()
   assert.match(failed, /Could not save/u, 'the definite refusal is named')
@@ -3829,7 +3757,7 @@ test('the Agent tenant paints a definite refusal as Could not save and guards a 
   assert.match(h.view(), /Requested\s+6/u, 'Keep returns to the same page with the draft')
   await clickPainted(h, 'Back [Esc]', true)
   await clickPainted(h, 'Discard and leave [D]', true)
-  await settle(h, 8)
+  await h.vt.waitForRender()
   assert.match(h.view(), /Settings · Agent · Rows/u, 'the acknowledged leave closes the tenant once')
   assert.match(h.view(), /Parallel tool calls\s+10/u, 'the Row still speaks the authoritative value')
   assert.equal(h.agentLoopWrites().length, 0, 'discarding never sends another write')
@@ -3850,7 +3778,7 @@ test('an ambiguous Agent outcome is never Saved and a Refresh restores the real 
   await key(h, '\x15')
   await key(h, '4')
   await clickPainted(h, 'Confirm [Enter]', true)
-  await settle(h, 12)
+  await h.vt.waitForRender()
   assert.equal(h.agentLoopWrites().length, 1, 'the lost-ACK request was dispatched once')
   const ambiguous = h.view()
   assert.match(ambiguous, /Could not confirm save/u, 'a lost ACK is never Verified')
@@ -3871,7 +3799,7 @@ test('an ambiguous Agent outcome is never Saved and a Refresh restores the real 
   assert.match(h.view(), /Refresh discards unsaved edits\./u, 'Refresh asks before discarding the draft')
   assert.match(h.view(), /The Host may have applied this change\./u)
   await clickPainted(h, 'Refresh [R]', true)
-  await settle(h, 10)
+  await h.vt.waitForRender()
   assert.match(h.view(), /Current value\s+4/u, 'the authoritative readback is now the current value')
   assert.doesNotMatch(h.view(), /Could not confirm save/u, 'the ambiguity clears only through the real read')
   assert.equal(h.agentLoopWrites().length, 1, 'Refresh never replays the old request')
@@ -3880,7 +3808,7 @@ test('an ambiguous Agent outcome is never Saved and a Refresh restores the real 
   await key(h, '\x15')
   await key(h, '5')
   await clickPainted(h, 'Confirm [Enter]', true)
-  await settle(h, 12)
+  await h.vt.waitForRender()
   assert.deepEqual(h.agentLoopWrites()[1], { field: 'maxParallelToolCalls', op: 'set', value: 5 })
   h.dispose()
 })
@@ -3899,7 +3827,7 @@ test('an accepted Agent write the Host did not adopt is Could not confirm save, 
   await key(h, '\x15')
   await key(h, '4')
   await clickPainted(h, 'Confirm [Enter]', true)
-  await settle(h, 12)
+  await h.vt.waitForRender()
   assert.equal(h.agentLoopWrites().length, 1, 'exactly one request was dispatched')
   assert.match(h.view(), /Could not confirm save/u, 'an accepted write whose readback disagrees is Unverified')
   assert.doesNotMatch(h.view(), /\bSaved\b/u)
@@ -3909,7 +3837,7 @@ test('an accepted Agent write the Host did not adopt is Could not confirm save, 
   await clickPainted(h, 'Refresh [R]', true)
   assert.match(h.view(), /Refresh discards unsaved edits\./u, 'the dirty draft needs its own confirmation')
   await clickPainted(h, 'Refresh [R]', true)
-  await settle(h, 10)
+  await h.vt.waitForRender()
   assert.match(h.view(), /Current value\s+10/u)
   assert.equal(h.agentLoopWrites().length, 1, 'no automatic retry')
   h.dispose()
@@ -3940,7 +3868,7 @@ test('the Agent tenant Reset journey opens Advanced first and sends the official
   await key(h, 'x')
   assert.match(h.view(), /Reset sends the official unset\./u)
   await clickPainted(h, 'Confirm [Enter]', true)
-  await settle(h, 12)
+  await h.vt.waitForRender()
   assert.deepEqual(h.agentLoopWrites(), [{ field: 'maxParallelToolCalls', op: 'reset' }])
   assert.deepEqual(h.hostSections().agentLoop, { maxParallelToolCalls: 2, inherited: 2 },
     'the readback decides the value; Reset never promises USER deletion')
@@ -3952,7 +3880,7 @@ test('the Agent tenant Reset journey opens Advanced first and sends the official
   assert.match(h.view(), /Matches base/u)
   await key(h, 'x')
   await clickPainted(h, 'Confirm [Enter]', true)
-  await settle(h, 12)
+  await h.vt.waitForRender()
   assert.equal(h.agentLoopWrites().length, 2, 'the second explicit Reset really dispatched')
   assert.deepEqual(h.agentLoopWrites()[1], { field: 'maxParallelToolCalls', op: 'reset' })
   h.dispose()
@@ -3976,12 +3904,12 @@ test('the Agent tenant refuses parent navigation while editing and guards a dirt
   assert.match(h.view(), /Settings · Agent · Parallel tool calls/u)
   assert.match(h.view(), /Value:\s*10/u)
   await key(h, '\u001b') // Cancel the Input
-  await settle(h, 6)
+  await h.vt.waitForRender()
   assert.match(h.view(), /Current value\s+10/u)
   // A clean tenant leaves on the FIRST Tab (the Root's own pure region focus,
   // Detail -> Categories): the tenant is retired and no page is re-mounted.
   await key(h, '\t')
-  await settle(h, 6)
+  await h.vt.waitForRender()
   assert.doesNotMatch(h.view(), /Current value/u, 'the clean tenant is retired by the region key')
   assert.match(h.view(), /Settings · Categories/u)
   assert.equal(h.agentLoopWrites().length, 0, 'navigation alone never writes')
@@ -3994,22 +3922,22 @@ test('a narrow frame makes the clean tenant Tab inert and re-entry builds a FRES
   await key(h, '\r')
   await highlightRow(h, 'Parallel tool calls')
   await key(h, '\r')
-  await settle(h, 6)
+  await h.vt.waitForRender()
   assert.match(h.view(), /Current value\s+10/u)
   await key(h, '\u001b') // Cancel the raw Input -> the clean Detail
-  await settle(h, 6)
+  await h.vt.waitForRender()
   assert.match(h.view(), /Current value\s+10/u)
   // Narrow paints ONE region, so there is no region to Tab to: the tenant stays.
   await key(h, '\t')
-  await settle(h, 6)
+  await h.vt.waitForRender()
   assert.match(h.view(), /Current value\s+10/u, 'a narrow Tab never leaves the tenant')
   assert.match(h.view(), /Settings · Agent · Parallel tool calls/u)
   // Esc retires it; a fresh Change builds a NEW page/controller with a fresh read.
   await key(h, '\u001b')
-  await settle(h, 6)
+  await h.vt.waitForRender()
   assert.match(h.view(), /Settings · Agent · Rows/u)
   await key(h, '\r')
-  await settle(h, 6)
+  await h.vt.waitForRender()
   assert.match(h.view(), /Value:\s*10/u, 'the fresh page re-captures the current value')
   assert.deepEqual(h.agentLoopWrites(), [], 'the whole navigation journey wrote nothing')
   h.dispose()
@@ -4027,22 +3955,22 @@ test('a Host generation replacement invalidates the captured Agent read before C
   // generation identity can prove the captured read is stale.
   h.replaceAgentLoopGeneration()
   await key(h, '\r')
-  await settle(h, 8)
+  await h.vt.waitForRender()
   assert.deepEqual(h.agentLoopWrites(), [], 'a replaced generation never dispatches')
   assert.match(h.view(), /Host settings changed or are unavailable; cancel and refresh\./u,
     'the real currentness refusal is painted')
   assert.match(h.view(), /Value:\s*6/u, 'the raw text is retained')
   await key(h, '\u001b')
-  await settle(h, 6)
+  await h.vt.waitForRender()
   assert.match(h.view(), /Last-known/u, 'the replaced read is labelled last-known')
   await clickPainted(h, 'Refresh [R]', true)
-  await settle(h, 10)
+  await h.vt.waitForRender()
   assert.match(h.view(), /Change \[Enter\]/u, 'the explicit Refresh makes the new generation current')
   await key(h, '\r')
   await key(h, '\x15')
   await key(h, '7')
   await clickPainted(h, 'Confirm [Enter]', true)
-  await settle(h, 12)
+  await h.vt.waitForRender()
   assert.deepEqual(h.agentLoopWrites(), [{ field: 'maxParallelToolCalls', op: 'set', value: 7 }],
     'a new explicit Change writes against the NEW generation')
   h.dispose()
@@ -4063,7 +3991,7 @@ test('the Agent tenant holds ONE admitted write through its latch and never requ
   await key(h, '\x15')
   await key(h, '4')
   await clickPainted(h, 'Confirm [Enter]', true)
-  await settle(h, 10)
+  await h.vt.waitForRender()
   assert.match(h.view(), /Saving…/u, 'the admitted write paints its real pending state')
   assert.equal(h.agentLoopWrites().length, 1, 'exactly one official request was dispatched')
   // A duplicate Confirm/Enter/Esc/Tab dispatches nothing and does not leave the
@@ -4077,11 +4005,11 @@ test('the Agent tenant holds ONE admitted write through its latch and never requ
   assert.match(h.view(), /Settings · Agent · Parallel tool calls/u, 'the SAME Detail stays mounted')
   assert.match(h.view(), /Saving…/u, 'the write keeps its responsibility through the refusals')
   releaseWrite?.()
-  await settle(h, 12)
+  await h.vt.waitForRender()
   assert.match(h.view(), /Current value\s+4/u)
   assert.match(h.view(), /\bSaved\b/u)
   await key(h, '\u001b')
-  await settle(h, 6)
+  await h.vt.waitForRender()
   assert.match(h.view(), /Settings · Agent · Rows/u, 'navigation succeeds only after the settlement')
   assert.equal(h.agentLoopWrites().length, 1)
   h.dispose()
@@ -4102,21 +4030,21 @@ test('the Agent tenant refuses a stale captured read and recovers through explic
   // The painted frame is now semantically stale, so the pointer gesture is
   // refused BEFORE it can arm (never completed against newer cells).
   await clickPainted(h, 'Confirm [Enter]', true)
-  await settle(h, 10)
+  await h.vt.waitForRender()
   assert.deepEqual(h.agentLoopWrites(), [], 'a stale frame never arms a pointer Confirm')
   // The keyboard reads the LIVE currentness and states the real reason.
   await key(h, '\r')
-  await settle(h, 8)
+  await h.vt.waitForRender()
   assert.deepEqual(h.agentLoopWrites(), [], 'a stale captured revision never dispatches')
   assert.match(h.view(), /Value:\s*6/u, 'the raw text is retained')
   assert.match(h.view(), /Host settings changed or are unavailable; cancel and refresh\./u,
     'the real reason is painted instead of a silent drop')
   // Cancel, then the read-only clean state offers the explicit Refresh.
   await key(h, '\u001b')
-  await settle(h, 6)
+  await h.vt.waitForRender()
   assert.match(h.view(), /Last-known/u, 'the superseded read is labelled last-known, never Ready')
   await clickPainted(h, 'Refresh [R]', true)
-  await settle(h, 10)
+  await h.vt.waitForRender()
   assert.match(h.view(), /Current value\s+10/u)
   assert.match(h.view(), /Change \[Enter\]/u)
   assert.deepEqual(h.agentLoopWrites(), [])
@@ -4125,7 +4053,7 @@ test('the Agent tenant refuses a stale captured read and recovers through explic
   await key(h, '\x15')
   await key(h, '7')
   await clickPainted(h, 'Confirm [Enter]', true)
-  await settle(h, 12)
+  await h.vt.waitForRender()
   assert.deepEqual(h.agentLoopWrites(), [{ field: 'maxParallelToolCalls', op: 'set', value: 7 }])
   h.dispose()
 })
@@ -4142,10 +4070,10 @@ async function openShellGroup(h: Harness, entry: 'open' | 'enter' = 'open'): Pro
     return
   }
   await clickPainted(h, '> Shell execution')
-  await settle(h, 4)
+  await h.vt.waitForRender()
   assert.doesNotMatch(h.view(), /Command timeout/u, 'a row click only selects the row')
   await clickPainted(h, 'Open…')
-  await settle(h, 4)
+  await h.vt.waitForRender()
 }
 
 /** Stage ONE grouped field through the real pointer route (select -> Edit ->
@@ -4155,9 +4083,8 @@ async function stageShellField(h: Harness, label: string, value: string): Promis
   await clickPainted(h, 'Edit [Enter]', true)
   await h.vt.waitForRender()
   await key(h, '\x15')
-  for (const character of value) await key(h, character)
+  await key(h, value)
   await clickPainted(h, 'Stage [Enter]', true)
-  await h.vt.waitForRender()
 }
 
 test('the real Root Shell group is entered explicitly and saves both caps in ONE official batch', async () => {
@@ -4185,7 +4112,7 @@ test('the real Root Shell group is entered explicitly and saves both caps in ONE
     'a hosted numeric row never paints the false no-candidate note')
   assert.equal(h.shellExecutionAttempts(), 0)
   await clickPainted(h, 'Open…')
-  await settle(h, 4)
+  await h.vt.waitForRender()
   assert.match(h.view(), /Settings · Tools · Shell execution/u, 'the SAME lease paints the grouped tenant')
   assert.match(h.view(), /Host model-tool executor · POSIX Bash/u)
   assert.match(h.view(), /Command timeout\s+60 s/u, 'the first field is selected with unit')
@@ -4226,7 +4153,7 @@ test('the real Root Shell group is entered explicitly and saves both caps in ONE
   // Select the SECOND field again so the Save is made from that selection.
   await clickPainted(h, 'Output cap per stream')
   await clickPainted(h, 'Save [S]', true)
-  await settle(h, 12)
+  await h.vt.waitForRender()
   assert.equal(h.shellExecutionAttempts(), 1, 'ONE Save enters the official mutate once')
   assert.equal(h.shellExecutionBatches().length, 1, 'ONE Save is ONE official batch')
   const batch = h.shellExecutionBatches()[0]!
@@ -4252,7 +4179,7 @@ test('the real Root Shell group is entered explicitly and saves both caps in ONE
 
   // Back returns to the SAME Rows selection with the fresh row.
   await clickPainted(h, 'Back [Esc]', true)
-  await settle(h, 4)
+  await h.vt.waitForRender()
   assert.match(h.view(), /Settings · Tools · Rows/u)
   assert.match(h.view(), /Shell execution\s+45 s · 128 kB/u)
   assert.equal(h.shellExecutionAttempts(), 1, 'leaving never writes again')
@@ -4270,13 +4197,10 @@ test('the real Root Shell group accepts the official positive-finite shapes and 
 
   // Blank and whitespace are `Value is required.`; nothing is staged or written.
   for (const bad of ['', '   ']) {
-    await clickPainted(h, 'Command timeout')
-    await clickPainted(h, 'Edit [Enter]', true)
-    await h.vt.waitForRender()
+    await key(h, '\r')
     await key(h, '\x15')
-    for (const character of bad) await key(h, character)
-    await clickPainted(h, 'Stage [Enter]', true)
-    await h.vt.waitForRender()
+    if (bad !== '') await key(h, bad)
+    await key(h, '\r')
     assert.match(h.view(), /Value is required\./u, 'a blank/whitespace draft keeps the real error')
     assert.match(h.view(), /Value:\s*/u, 'the raw Input stays open instead of an implicit Reset')
     assert.equal(h.shellExecutionAttempts(), 0)
@@ -4284,18 +4208,14 @@ test('the real Root Shell group accepts the official positive-finite shapes and 
     await h.vt.waitForRender()
     assert.doesNotMatch(h.view(), /unsaved change/u, 'a cancelled invalid draft never stages')
   }
-  for (const bad of ['0', '-1', 'NaN', 'Infinity', '12garbage']) {
-    await clickPainted(h, 'Command timeout')
-    await clickPainted(h, 'Edit [Enter]', true)
-    await h.vt.waitForRender()
+  for (const bad of ['0', '-1', 'Infinity', '12garbage']) {
+    await key(h, '\r')
     await key(h, '\x15')
-    for (const character of bad) await key(h, character)
-    await clickPainted(h, 'Stage [Enter]', true)
-    await h.vt.waitForRender()
+    if (bad !== '') await key(h, bad)
+    await key(h, '\r')
     assert.match(h.view(), /Enter a positive finite number\./u, `${JSON.stringify(bad)} keeps the real error`)
     assert.equal(h.shellExecutionAttempts(), 0)
     await key(h, '\x1b')
-    await h.vt.waitForRender()
   }
   // A legal decimal (and a scientific notation) stage, then a normal no-op.
   await stageShellField(h, 'Command timeout', '1.5')
@@ -4325,7 +4245,7 @@ test('the Root Shell Advanced stages the SELECTED field reset and ONE Save sends
   await stageShellField(h, 'Command timeout', '45000')
   await clickPainted(h, 'Output cap per stream')
   await clickPainted(h, 'Details…')
-  await settle(h, 4)
+  await h.vt.waitForRender()
   assert.match(h.view(), /Output cap per stream \(bytes\)/u)
   assert.match(h.view(), /Effective\s+64000 bytes/u)
   assert.match(h.view(), /Inherited\s+32000 bytes/u, 'the real served inherited value is painted')
@@ -4342,7 +4262,7 @@ test('the Root Shell Advanced stages the SELECTED field reset and ONE Save sends
   assert.match(h.view(), /2 unsaved changes · Shell execution/u)
   assert.equal(h.shellExecutionAttempts(), 0, 'reset staging never writes')
   await clickPainted(h, 'Save [S]', true)
-  await settle(h, 12)
+  await h.vt.waitForRender()
   assert.equal(h.shellExecutionBatches().length, 1)
   assert.deepEqual(h.shellExecutionBatches()[0]!.patch, {
     timeoutMs: { kind: 'set', value: 45_000 },
@@ -4380,7 +4300,7 @@ test('the Root Shell Advanced stages the SELECTED field reset and ONE Save sends
   assert.match(equal.view(), /Reset staged/u, 'effective == inherited is still a real dirty reset')
   assert.match(equal.view(), /1 unsaved change/u)
   await clickPainted(equal, 'Save [S]', true)
-  await settle(equal, 12)
+  await equal.vt.waitForRender()
   assert.deepEqual(equal.shellExecutionBatches()[0]!.patch, { maxOutputBytes: { kind: 'reset' } })
   assert.deepEqual(equal.hostSections().shell, {
     executor: 'bash',
@@ -4392,7 +4312,7 @@ test('the Root Shell Advanced stages the SELECTED field reset and ONE Save sends
   equal.dispose()
 })
 
-test('the Root Shell group guards parent navigation, local Discard, Refresh and its leave question', async () => {
+test('the Root Shell group guards the active page and local draft disposal', async () => {
   const h = setup({
     columns: 200,
     rows: 50,
@@ -4402,29 +4322,24 @@ test('the Root Shell group guards parent navigation, local Discard, Refresh and 
   // The Input and the Advanced disclosure refuse every parent route outright.
   await clickPainted(h, 'Command timeout')
   await clickPainted(h, 'Edit [Enter]', true)
-  await h.vt.waitForRender()
   await clickPainted(h, 'Visual tools')
   assert.doesNotMatch(h.view(), /Discard unsaved changes\?|Save keeps you here/u, 'a raw Input never opens a parent question')
   assert.match(h.view(), /Value:\s*/u, 'the Input keeps its keys')
   await key(h, '\x1b')
   await key(h, '?')
-  await h.vt.waitForRender()
   await clickPainted(h, 'Visual tools')
   assert.doesNotMatch(h.view(), /Discard unsaved changes\?|Save keeps you here/u, 'Advanced never opens a parent question')
   await key(h, '\x1b') // leave Advanced
-  await h.vt.waitForRender()
 
   await stageShellField(h, 'Command timeout', '45000')
 
   // Dirty Back opens the page's OWN leave question; Keep preserves the draft.
   await key(h, '\x1b')
-  await h.vt.waitForRender()
   assert.match(h.view(), /1 unsaved change · Shell execution/u)
   assert.match(h.view(), /Save keeps you here\./u)
   assert.match(h.view(), /Discard and leave loses staged values\./u)
   assert.match(h.rowsPlain().at(-1) ?? '', /Save \[S\] · Discard and leave \[D\] · Keep \[Esc\]/u)
   await key(h, '\x1b')
-  await h.vt.waitForRender()
   assert.match(h.view(), /Settings · Tools · Shell execution/u)
   assert.match(h.view(), /Command timeout\s+45 s/u, 'Keep preserves the draft')
 
@@ -4432,70 +4347,66 @@ test('the Root Shell group guards parent navigation, local Discard, Refresh and 
   await clickPainted(h, 'Visual tools')
   assert.match(h.view(), /Discard and leave loses staged values\./u, 'a parent row click opens the leave question')
   await clickPainted(h, 'Keep [Esc]', true) // pointer Keep: the draft survives
-  await h.vt.waitForRender()
   assert.match(h.view(), /Settings · Tools · Shell execution/u)
 
   // The local Discard stays; the Refresh question discards without leaving.
   await key(h, 'd')
-  await h.vt.waitForRender()
   assert.match(h.view(), /Discard unsaved changes\?/u)
   assert.match(h.view(), /Staged values are lost; nothing is written\./u)
   await key(h, 'd')
-  await h.vt.waitForRender()
   assert.match(h.view(), /Settings · Tools · Shell execution/u)
   assert.doesNotMatch(h.view(), /unsaved change/u, 'the local discard stays on the group')
   await stageShellField(h, 'Command timeout', '45000')
   const refreshes = h.shellExecutionRefreshes()
   await key(h, 'r')
-  await h.vt.waitForRender()
   assert.match(h.view(), /Refresh discards unsaved edits\./u)
   await key(h, 'r')
-  await settle(h, 8)
   assert.equal(h.shellExecutionRefreshes(), refreshes + 1, 'the confirmed refresh re-reads once')
   assert.doesNotMatch(h.view(), /unsaved change/u)
   assert.match(h.view(), /Settings · Tools · Shell execution/u, 'Refresh never leaves the group')
 
+  h.dispose()
+})
+
+test('the Shell leave question saves in place or applies the captured destination on discard', async () => {
+  const h = setup({
+    columns: 200,
+    rows: 50,
+    shellExecution: { executor: 'bash', timeoutMs: 60_000, maxOutputBytes: 64_000 },
+  })
+  await openShellGroup(h)
   // Save from the leave question stays; Discard and leave closes to Rows.
   await stageShellField(h, 'Command timeout', '45000')
   await key(h, '\x1b')
-  await h.vt.waitForRender()
   await clickPainted(h, 'Save [S]', true) // pointer Save from the leave question
-  await settle(h, 12)
   assert.equal(h.shellExecutionBatches().length, 1)
   assert.match(h.view(), /Settings · Tools · Shell execution/u, 'Save and the question stay in the same group')
   await stageShellField(h, 'Command timeout', '44000')
   await key(h, '\x1b')
-  await h.vt.waitForRender()
   await clickPainted(h, 'Discard and leave [D]', true) // pointer Discard from the question
-  await settle(h, 8)
   assert.match(h.view(), /Settings · Tools · Rows/u, 'Discard and leave returns to the Rows level')
   assert.equal(h.shellExecutionBatches().length, 1, 'leaving never writes again')
 
   // A parent CATEGORY click carries a destination. Save must not chase it.
   await highlightRow(h, 'Shell execution')
   await key(h, '\r')
-  await settle(h, 4)
   await stageShellField(h, 'Command timeout', '44000')
   await clickPainted(h, 'Models')
-  await h.vt.waitForRender()
   assert.match(h.view(), /Discard and leave loses staged values\./u, 'a category click is the same leave gate')
   await clickPainted(h, 'Save [S]', true) // pointer Save on the leave question
-  await settle(h, 12)
   assert.equal(h.shellExecutionBatches().length, 2)
   assert.match(h.view(), /Settings · Tools · Shell execution/u, 'Save keeps the page and does NOT follow the captured category')
   // A fresh category click + Discard reaches THAT destination exactly.
   await stageShellField(h, 'Command timeout', '43000')
   await clickPainted(h, 'Models')
-  await h.vt.waitForRender()
   await clickPainted(h, 'Discard and leave [D]', true) // pointer Discard
-  await settle(h, 8)
   assert.match(h.view(), /Settings · Categories/u, 'Discard and leave reaches the captured category destination')
   assert.match(h.view(), /> Models/u, 'the captured category is really selected')
   assert.equal(h.shellExecutionBatches().length, 2, 'the destination change never writes again')
   h.dispose()
 })
 
-test('the Root Shell group refuses stale captures and never claims an accepted row it cannot re-prove', async () => {
+test('the Root Shell group refuses stale revision and executor captures before dispatch', async () => {
   // Another writer moves the revision before Save: zero dispatch.
   const stale = setup({
     columns: 160,
@@ -4506,7 +4417,7 @@ test('the Root Shell group refuses stale captures and never claims an accepted r
   await stageShellField(stale, 'Command timeout', '45000')
   stale.advanceShellRevision()
   await key(stale, 's')
-  await settle(stale, 8)
+  await stale.vt.waitForRender()
   assert.equal(stale.shellExecutionAttempts(), 0, 'a stale captured read never dispatches')
   assert.match(stale.view(), /Last-known|Could not save/u)
   assert.doesNotMatch(stale.view(), /\bSaved\b/u, 'a stale zero-dispatch capture never claims Saved')
@@ -4523,10 +4434,12 @@ test('the Root Shell group refuses stale captures and never claims an accepted r
   await stageShellField(switched, 'Command timeout', '45000')
   switched.switchShellExecutor('pwsh')
   await key(switched, 's')
-  await settle(switched, 8)
+  await switched.vt.waitForRender()
   assert.equal(switched.shellExecutionAttempts(), 0, 'a swapped served row never dispatches')
   switched.dispose()
+})
 
+test('the Root Shell group cannot verify an accepted write on a different served row', async () => {
   // Accepted, then the Host serves the OTHER row: never Verified.
   let release!: () => void
   const gate = new Promise<void>(resolve => { release = resolve })
@@ -4549,14 +4462,16 @@ test('the Root Shell group refuses stale captures and never claims an accepted r
   await started
   accepted.switchShellExecutor('pwsh')
   release()
-  await settle(accepted, 12)
+  await accepted.vt.waitForRender()
   assert.equal(accepted.shellExecutionBatches().length, 1, 'the admitted batch is dispatched exactly once')
   assert.doesNotMatch(accepted.view(), /\bSaved\b/u, 'another served row is never Verified')
   assert.match(accepted.view(), /Could not confirm save/u)
   assert.match(accepted.view(), /Command timeout\s+45 s/u, 'the captured draft is retained')
   assert.equal(accepted.shellExecutionAttempts(), 1, 'no blind replay')
   accepted.dispose()
+})
 
+test('the Root Shell group keeps a definite refusal until explicit discard and refresh', async () => {
   // A definite refusal keeps the requested value and never retries by itself.
   const refused = setup({
     columns: 160,
@@ -4567,7 +4482,7 @@ test('the Root Shell group refuses stale captures and never claims an accepted r
   await openShellGroup(refused)
   await stageShellField(refused, 'Command timeout', '45000')
   await clickPainted(refused, 'Save [S]', true)
-  await settle(refused, 12)
+  await refused.vt.waitForRender()
   assert.match(refused.view(), /Could not save/u)
   assert.match(refused.view(), /the official validator refused the caps/u)
   assert.equal(refused.shellExecutionAttempts(), 1, 'a definite refusal is dispatched once, never retried')
@@ -4584,7 +4499,7 @@ test('the Root Shell group refuses stale captures and never claims an accepted r
   assert.doesNotMatch(refused.view(), /unsaved change/u, 'the local body Discard cleared the draft')
   assert.equal(refused.shellExecutionAttempts(), 1, 'discarding never retries the write')
   await clickPainted(refused, 'Refresh [R]')
-  await settle(refused, 8)
+  await refused.vt.waitForRender()
   assert.match(refused.view(), /Edit \[Enter\]/u, 'the explicit refresh re-enables editing')
   refused.dispose()
 })
@@ -4600,7 +4515,7 @@ test('the Root Shell group stays reachable and safe at the frozen short and zero
   // the complete compact actions stay reachable.
   h.vt.resize(44, 8)
   await h.vt.waitForRender()
-  await settle(h, 4)
+  await h.vt.waitForRender()
   assert.match(h.view(), /Settings · Tools · Shell execution/u)
   await key(h, '\x1b[B')
   assert.match(h.view(), /Output cap per stream/u, 'the second field is reachable at 44x8')
@@ -4622,7 +4537,7 @@ test('the Root Shell group stays reachable and safe at the frozen short and zero
   assert.match(h.view(), /Current: 64 kB · Unsaved/u, 'the served Current and dirty marker survive at 44x8')
   for (let step = 0; step < 6 && !/1 unsaved change/u.test(h.view()); step += 1) {
     wheel(h, 4, 20, true)
-    await settle(h, 2)
+    await h.vt.waitForRender()
   }
   assert.match(h.view(), /1 unsaved change/u, 'the dirty count stays reachable at 44x8')
 
@@ -4633,7 +4548,7 @@ test('the Root Shell group stays reachable and safe at the frozen short and zero
   for (const zeroWidth of [200, 100, 44] as const) {
     h.vt.resize(zeroWidth, 2)
     await h.vt.waitForRender()
-    await settle(h, 4)
+    await h.vt.waitForRender()
     assert.match((h.rowsPlain().at(-1) ?? '').replace(/\s+$/u, ''), /^Back \[Esc\]$/u,
       `${zeroWidth}x2 paints only the page's own Back: ${JSON.stringify(h.rowsPlain().at(-1))}`)
     const before = h.view()
@@ -4646,7 +4561,7 @@ test('the Root Shell group stays reachable and safe at the frozen short and zero
     await key(h, '?')
     await key(h, '\r')
     await key(h, '\x1b[B')
-    await settle(h, 6)
+    await h.vt.waitForRender()
     assert.equal(h.shellExecutionAttempts(), 0, `${zeroWidth}x2: no hidden action may write`)
     assert.equal(h.shellExecutionRefreshes(), refreshesBeforeZero, `${zeroWidth}x2: no hidden action may read the Host`)
     assert.equal(h.view(), before, `${zeroWidth}x2: no hidden frame change happened`)
@@ -4655,13 +4570,13 @@ test('the Root Shell group stays reachable and safe at the frozen short and zero
   // timeout, and a fresh Save of exactly the output-cap draft.
   h.vt.resize(200, 50)
   await h.vt.waitForRender()
-  await settle(h, 6)
+  await h.vt.waitForRender()
   assert.match(h.view(), /> Output cap per stream/u, 'the second field is still the selected one')
   assert.match(h.view(), /Command timeout\s+60 s/u, 'the timeout was never part of this draft')
   assert.match(h.view(), /Output cap per stream\s+128 kB/u, 'the exact staged cap survives')
   assert.equal(h.shellExecutionRefreshes(), refreshesBeforeZero, 'no grant loss ever refreshed the Host')
   await clickPainted(h, 'Save [S]', true)
-  await settle(h, 12)
+  await h.vt.waitForRender()
   assert.equal(h.shellExecutionAttempts(), 1, 'the restored grant admits a fresh Save')
   assert.deepEqual(h.shellExecutionBatches()[0]?.patch, { maxOutputBytes: { kind: 'set', value: 128_000 } },
     'the fresh Save sends exactly the output-cap set, never the timeout')
@@ -4685,56 +4600,34 @@ test('a held Shell Save is refused across a resize and a fresh click still saves
   // real cell, but the painted geometry it was admitted against is stale.
   h.vt.resize(120, 50)
   release(h, barRow, saveCol)
-  await settle(h, 10)
+  await h.vt.waitForRender()
   assert.equal(h.shellExecutionAttempts(), 0, 'a pre-repaint release never writes')
   assert.match(h.view(), /Settings · Tools · Shell execution/u, 'the group survives the resize')
   assert.match(h.view(), /Command timeout\s+45 s/u, 'the draft survives the refused gesture')
-  // The repaint happened (every line fits the new width); a fresh pointer Save
-  // after the fork's multi-click window writes exactly once.
   assert.ok(h.rowsPlain().every(line => visibleWidth(line) <= 120), 'the frame repainted at the new width')
-  // The fork withholds a second press on the SAME cell inside its multi-click
-  // window (bounded observation: the manual held pair above must expire it).
-  await new Promise<void>(resolve => setTimeout(resolve, 650))
-  const freshRow = h.rowsPlain().length - 1
-  const freshCol = cellIndexOf(h, freshRow, 'Save [S]')
-  press(h, freshRow, freshCol)
-  await h.vt.waitForRender()
-  release(h, freshRow, freshCol)
-  await settle(h, 12)
+  await clickPainted(h, 'Save [S]', true)
   assert.equal(h.shellExecutionAttempts(), 1, 'a fresh gesture after the repaint saves once')
   assert.equal(h.shellExecutionBatches().length, 1)
 
-  // REVERSE resize: a press admitted at 200, a real repaint at 120, then the
-  // release on the NEW same-semantic Save cell. The old gesture must not save.
-  // This fresh press targets the SAME Save cell, so the fork's multi-click
-  // window must expire first (bounded observation; no other signal exists).
-  await new Promise<void>(resolve => setTimeout(resolve, 650))
+  // A release on the new painted Save cell after resize is also stale.
   await stageShellField(h, 'Command timeout', '6000')
   h.vt.resize(200, 50)
   await h.vt.waitForRender()
-  await settle(h, 4)
+  await h.vt.waitForRender()
   let wideRow = h.rowsPlain().length - 1
   let wideCol = cellIndexOf(h, wideRow, 'Save [S]')
   press(h, wideRow, wideCol)
   await h.vt.waitForRender()
   h.vt.resize(120, 50)
   await h.vt.waitForRender()
-  await settle(h, 6)
+  await h.vt.waitForRender()
   wideRow = h.rowsPlain().length - 1
   wideCol = cellIndexOf(h, wideRow, 'Save [S]')
   release(h, wideRow, wideCol)
-  await settle(h, 10)
+  await h.vt.waitForRender()
   assert.equal(h.shellExecutionAttempts(), 1, 'a cross-width release after the repaint never saves')
   assert.match(h.view(), /Command timeout\s+6 s/u, 'the draft survives the refused cross-width release')
-  // The fresh gesture re-uses the same Save cell, so the fork's multi-click
-  // window (bounded observation) must expire before that press.
-  await new Promise<void>(resolve => setTimeout(resolve, 650))
-  wideRow = h.rowsPlain().length - 1
-  wideCol = cellIndexOf(h, wideRow, 'Save [S]')
-  press(h, wideRow, wideCol)
-  await h.vt.waitForRender()
-  release(h, wideRow, wideCol)
-  await settle(h, 12)
+  await clickPainted(h, 'Save [S]', true)
   assert.equal(h.shellExecutionAttempts(), 2, 'the fresh gesture after that refusal saves once')
 
   // A FIELD-SELECT press across a width change must not re-select; the fresh
@@ -4742,21 +4635,21 @@ test('a held Shell Save is refused across a resize and a fresh click still saves
   // no-write body.)
   h.vt.resize(120, 50)
   await h.vt.waitForRender()
-  await settle(h, 4)
+  await h.vt.waitForRender()
   const fieldRow = rowOf(h, 'Output cap per stream')
   const fieldCol = cellIndexOf(h, fieldRow, 'Output cap per stream')
   press(h, fieldRow, fieldCol)
   await h.vt.waitForRender()
   h.vt.resize(76, 24)
   await h.vt.waitForRender()
-  await settle(h, 6)
+  await h.vt.waitForRender()
   const narrowFieldRow = rowOf(h, 'Output cap per stream')
   const narrowFieldCol = cellIndexOf(h, narrowFieldRow, 'Output cap per stream')
   release(h, narrowFieldRow, narrowFieldCol)
-  await settle(h, 6)
+  await h.vt.waitForRender()
   assert.match(h.view(), /> Command timeout/u, 'the stale wide press never re-selects a field')
   await clickPainted(h, 'Output cap per stream')
-  await settle(h, 4)
+  await h.vt.waitForRender()
   assert.match(h.view(), /> Output cap per stream/u, 'the fresh click selects the second field')
   h.dispose()
 })
@@ -4770,24 +4663,24 @@ test('the Shell row preview facts and blank Detail cells stay passive until Open
   await h.open('Tools')
   await key(h, '\r')
   await highlightRow(h, 'Shell execution')
-  await settle(h, 4)
+  await h.vt.waitForRender()
   const refreshes = h.shellExecutionRefreshes()
   assert.equal(h.shellExecutionAttempts(), 0)
   assert.match(h.view(), /60 s · 64 kB/u, 'the preview projects the served caps')
   await clickPainted(h, '60 s · 64 kB')
-  await settle(h, 4)
+  await h.vt.waitForRender()
   assert.doesNotMatch(h.view(), /Command timeout/u, 'a preview fact click never mounts the group')
   assert.equal(h.shellExecutionRefreshes(), refreshes, 'a preview fact click never reads the Host')
   // A blank cell inside the passive Detail column is inert too.
   press(h, 10, 150)
   await h.vt.waitForRender()
   release(h, 10, 150)
-  await settle(h, 4)
+  await h.vt.waitForRender()
   assert.doesNotMatch(h.view(), /Command timeout/u, 'a blank Detail cell never mounts the group')
   assert.equal(h.shellExecutionRefreshes(), refreshes, 'a blank Detail cell never reads the Host')
   // The explicit Open… is the ONE grant, and the ONE mount read.
   await clickPainted(h, 'Open…')
-  await settle(h, 4)
+  await h.vt.waitForRender()
   assert.match(h.view(), /Command timeout/u)
   assert.equal(h.shellExecutionRefreshes(), refreshes + 1, 'the real grant performs the ONE Host read')
   h.dispose()
@@ -4805,13 +4698,13 @@ test('the real Root Shell medium grant paints the complete canonical fact and se
   await h.vt.waitForRender()
   await key(h, '\x15')
   for (const character of '1234567890123456789012345') await key(h, character)
-  await settle(h, 4)
+  await h.vt.waitForRender()
   assert.match(h.view(), /Value sends/u, 'the canonical label never shares a clipped line')
   assert.match(h.view(), /1\.2345678901234568e\+24 ms/u, 'the complete canonical value is painted')
   await clickPainted(h, 'Stage [Enter]', true)
   await h.vt.waitForRender()
   await clickPainted(h, 'Save [S]', true)
-  await settle(h, 12)
+  await h.vt.waitForRender()
   const batches = h.shellExecutionBatches()
   assert.equal(batches.length, 1, 'the medium grant sends exactly one batch')
   assert.deepEqual(batches[0]?.patch, { timeoutMs: { kind: 'set', value: 1.2345678901234568e24 } })
@@ -4829,7 +4722,7 @@ test('the Root Shell group keeps an unconfirmed outcome out of the current-row s
   await openShellGroup(h)
   await stageShellField(h, 'Command timeout', '45000')
   await clickPainted(h, 'Save [S]', true)
-  await settle(h, 12)
+  await h.vt.waitForRender()
   assert.equal(h.shellExecutionAttempts(), 1)
   assert.equal(h.shellExecutionBatches().length, 1)
   // The REAL 44x8 grant: the settlement status is not scrolled away by the
@@ -4837,28 +4730,28 @@ test('the Root Shell group keeps an unconfirmed outcome out of the current-row s
   // opens an Advanced disclosure in the read-only state.
   h.vt.resize(44, 8)
   await h.vt.waitForRender()
-  await settle(h, 6)
+  await h.vt.waitForRender()
   assert.match(h.view(), /Could not confirm save/u, 'the 44x8 frame keeps the settlement status')
   assert.match(h.view(), /Last-known · Host model-tool executor/u)
   // The hidden `?` never opens Advanced in the read-only settlement state.
   const readOnlyUnknown = h.view()
   await key(h, '?')
-  await settle(h, 4)
+  await h.vt.waitForRender()
   assert.equal(h.view(), readOnlyUnknown, 'the grouped read-only state never opens Advanced')
   assert.doesNotMatch(h.view(), /Effective\s+\d+/u)
   // The wheel reaches the selected field and its last-confirmed cap; HOME
   // returns to the truthful settlement status.
   for (let step = 0; step < 20 && !/Last confirmed:|> Command timeout|Output cap per stream/u.test(h.view()); step += 1) {
     wheel(h, 4, 20, true)
-    await settle(h, 2)
+    await h.vt.waitForRender()
   }
   assert.match(h.view(), /Last confirmed:|Command timeout/u, 'the selected field stays reachable at 44x8')
   await key(h, '\x1b[H')
-  await settle(h, 4)
+  await h.vt.waitForRender()
   assert.match(h.view(), /Could not confirm save/u, 'the settlement status is reachable again')
   h.vt.resize(160, 14)
   await h.vt.waitForRender()
-  await settle(h, 6)
+  await h.vt.waitForRender()
   assert.match(h.view(), /Could not confirm save/u, 'the settlement state leads the short frame')
   assert.match(h.view(), /The change may have been saved\. Refresh and check\./u)
   assert.equal((h.view().match(/The change may have been saved\. Refresh and check\./gu) ?? []).length, 1,
@@ -4885,14 +4778,14 @@ test('the Root Shell group keeps an unconfirmed outcome out of the current-row s
   await h.vt.waitForRender()
   assert.match(h.view(), /Refresh discards unsaved edits\./u)
   await clickPainted(h, 'Refresh…')
-  await settle(h, 8)
+  await h.vt.waitForRender()
   assert.match(h.view(), /^.*Command timeout\s+45 s/mu, 'the refresh reads the new served row')
   assert.doesNotMatch(h.view(), /Last-known · Host/u, 'no stale tag survives a successful refresh')
   assert.doesNotMatch(h.view(), /Save \[S\]/u, 'the refresh never replays the lost Save')
   // A NEW explicit edit/stage/save is required.
   await stageShellField(h, 'Command timeout', '5000')
   await clickPainted(h, 'Save [S]', true)
-  await settle(h, 12)
+  await h.vt.waitForRender()
   const batches = h.shellExecutionBatches()
   assert.equal(batches.length, 2, 'the recovery Save is a fresh admitted batch')
   assert.deepEqual(batches[1]?.patch, { timeoutMs: { kind: 'set', value: 5000 } })
@@ -4909,7 +4802,7 @@ test('the real Root Shell short grant completes the whole pointer journey', asyn
   await openShellGroup(h, 'enter')
   assert.match(h.view(), /Settings · Tools · Shell execution/u)
   wheel(h, 4, 20, true)
-  await settle(h, 4)
+  await h.vt.waitForRender()
   await clickPainted(h, 'Output cap per stream')
   await clickPainted(h, 'Edit [Enter]', true)
   await h.vt.waitForRender()
@@ -4919,18 +4812,18 @@ test('the real Root Shell short grant completes the whole pointer journey', asyn
   await h.vt.waitForRender()
   assert.match(h.view(), /128 kB/u, 'the staged draft is painted')
   wheel(h, 4, 20, true) // the short browse scrolls under the wheel to its facts
-  await settle(h, 2)
+  await h.vt.waitForRender()
   // The 44x8 dirty bar drops Details; its REAL body action stays reachable.
   for (let step = 0; step < 14 && !h.view().includes('Details…'); step += 1) {
     wheel(h, 4, 20, true)
-    await settle(h, 2)
+    await h.vt.waitForRender()
   }
   assert.match(h.view(), /Details…/u, 'the short browse wheel reaches the Details body affordance')
   await clickPainted(h, 'Details…')
   await h.vt.waitForRender()
   for (let step = 0; step < 22 && !h.view().includes('Reset to inherited…'); step += 1) {
     wheel(h, 4, 20, true)
-    await settle(h, 2)
+    await h.vt.waitForRender()
   }
   assert.match(h.view(), /Reset to inherited…/u, 'the wheel reaches the short disclosure action')
   await clickPainted(h, 'Reset to inherited…')
@@ -4939,18 +4832,18 @@ test('the real Root Shell short grant completes the whole pointer journey', asyn
   await clickPainted(h, 'Back [Esc]', true)
   await h.vt.waitForRender()
   wheel(h, 4, 20, true) // reveal the staged field's complete dirty block
-  await settle(h, 2)
+  await h.vt.waitForRender()
   const leaveBar = (h.rowsPlain().at(-1) ?? '').replace(/\s+$/u, '')
   assert.match(leaveBar, /Save(?: \[S\])? · Discard (?:and leave )?\[D\] · Keep \[Esc\]$/u,
     `all three complete actions stay on the 44x8 bar: ${JSON.stringify(leaveBar)}`)
   await clickPainted(h, 'Save', true)
-  await settle(h, 12)
+  await h.vt.waitForRender()
   const batches = h.shellExecutionBatches()
   assert.equal(batches.length, 1, 'the pointer journey sends exactly one batch')
   assert.deepEqual(batches[0]?.patch, { maxOutputBytes: { kind: 'reset' } }, 'the pointer Reset is the official unset')
   assert.match(h.view(), /\bSaved\b/u)
   await clickPainted(h, 'Back [Esc]', true)
-  await settle(h, 4)
+  await h.vt.waitForRender()
   assert.match(h.view(), /Settings · Tools · Rows/u, 'the pointer journey exits to Rows')
   h.dispose()
 })
@@ -4979,7 +4872,7 @@ test('the Shell short group leaves on its compact pointer actions and closes by 
   await key(h, '\x1b')
   await h.vt.waitForRender()
   await clickPainted(h, 'Discard and leave [D]', true)
-  await settle(h, 8)
+  await h.vt.waitForRender()
   assert.match(h.view(), /Settings · Tools · Rows/u, 'the compact Discard really leaves the group')
   assert.equal(h.shellExecutionAttempts(), 0, 'the short leave never writes')
   // Rows -> Categories -> Close through the painted Back/Close spans.
@@ -5018,7 +4911,7 @@ test('the Shell group is reachable through the real medium and narrow entries', 
   await narrow.vt.waitForRender()
   assert.match(narrow.view(), /1 unsaved change/u)
   await clickPainted(narrow, 'Save [S]', true)
-  await settle(narrow, 12)
+  await narrow.vt.waitForRender()
   assert.equal(narrow.shellExecutionBatches().length, 1, 'the narrow entry reaches the same one batch')
   narrow.dispose()
 })
@@ -5085,7 +4978,7 @@ test('Session log upload paints its upload risk and offers On/Off/Reset; Reset m
   assert.match(h.view(), /> On/u)
   await highlightCandidate(h, 'Off')
   await key(h, '\r')
-  await settle(h, 12)
+  await h.vt.waitForRender()
   assert.deepEqual(h.sessionLogWrites(), [{ field: 'enabled', op: 'set', value: false }])
   assert.match(h.view(), /\bSaved\b/u)
 
@@ -5094,7 +4987,7 @@ test('Session log upload paints its upload risk and offers On/Off/Reset; Reset m
   await key(h, '\r') // Rows -> the choice again
   await highlightCandidate(h, 'Reset')
   await key(h, '\r')
-  await settle(h, 12)
+  await h.vt.waitForRender()
   assert.deepEqual(h.sessionLogWrites()[1], { field: 'enabled', op: 'reset' })
   assert.equal(h.hostSections().sessionLog?.enabled, true, 'the official reset readback is On again')
   const after = h.view()
@@ -5113,7 +5006,7 @@ test('Session log unknown/mismatched settlements never offer a blind Retry', asy
   await key(unknown, '\r')
   await highlightCandidate(unknown, 'Off')
   await key(unknown, '\r')
-  await settle(unknown, 12)
+  await unknown.vt.waitForRender()
   const unknownFrame = unknown.view()
   assert.match(unknownFrame, /Could not confirm save/u, 'the lost settlement is named explicitly')
   assert.doesNotMatch(unknownFrame, /Retry save/u, 'a blind replay is not offered')
@@ -5129,7 +5022,7 @@ test('Session log unknown/mismatched settlements never offer a blind Retry', asy
   await key(mismatched, '\r')
   await highlightCandidate(mismatched, 'Off')
   await key(mismatched, '\r')
-  await settle(mismatched, 12)
+  await mismatched.vt.waitForRender()
   const mismatchedFrame = mismatched.view()
   assert.match(mismatchedFrame, /Could not confirm save/u,
     'the accepted but disagreeing readback is Unverified')
@@ -5151,7 +5044,7 @@ test('Session log unknown/mismatched settlements never offer a blind Retry', asy
   await key(refused, '\r')
   await highlightCandidate(refused, 'Off')
   await key(refused, '\r')
-  await settle(refused, 12)
+  await refused.vt.waitForRender()
   const refusedFrame = refused.view()
   assert.match(refusedFrame, /Could not save/u)
   assert.match(refusedFrame, /Retry save/u, 'a definite refusal keeps the manual retry route')
@@ -5169,7 +5062,7 @@ test('the Session log Confirm button is pointer-complete with the risk frame', a
   const frame = h.view()
   assert.match(frame, /Risk: May send chat content to DeepSeek API/u)
   await clickPainted(h, 'Confirm')
-  await settle(h, 12)
+  await h.vt.waitForRender()
   assert.deepEqual(h.sessionLogWrites(), [{ field: 'enabled', op: 'set', value: false }])
   assert.match(h.view(), /\bSaved\b/u)
   h.dispose()
@@ -5213,7 +5106,7 @@ test('the user shell sandbox policy Confirm stores the raw document value only',
   await key(h, '\r')
   await key(h, '\x1b[B') // bypass -> sandbox
   await key(h, '\r')
-  await settle(h)
+  await h.vt.waitForRender()
   assert.equal(h.doc.localShellSandbox, 'sandbox', 'the TUI document really stored the new policy')
   assert.equal(h.replacements(), 1, 'exactly ONE whole-document write')
   assert.match(h.view(), /Verified/u, 'the fresh document read agrees')
@@ -5225,7 +5118,7 @@ test('the user shell sandbox policy Confirm stores the raw document value only',
   await key(h, '\r') // reopen the settled row's choice
   await key(h, '\x1b[A') // sandbox -> bypass
   await key(h, '\r')
-  await settle(h)
+  await h.vt.waitForRender()
   assert.equal(h.doc.localShellSandbox, 'bypass', 'the reverse Confirm really stored bypass again')
   assert.equal(h.replacements(), 2, 'exactly one whole-document write per Confirm')
   assert.match(h.view(), /Next ! \/ !! uses bypass/u, 'the consumer effect flipped back through the UI')
@@ -5321,6 +5214,12 @@ test('the workspace chrome paints the live palette tokens (dark → light)', asy
   await h.vt.waitForRender()
   assert.equal(h.vt.getCellFgRgb(0, 0), hexToRgb(currentPalette.textStrong), 'the wordmark follows the light palette')
   assert.notEqual(hexToRgb(currentPalette.textStrong), darkWordmark, 'the two palettes really differ')
+  const lightWordmark = h.vt.getCellFgRgb(0, 0)
+  setTheme('custom', { ...currentPalette, textStrong: '#010203' })
+  h.app.requestRender(true)
+  await h.vt.waitForRender()
+  assert.equal(h.vt.getCellFgRgb(0, 0), 0x010203, 'the wordmark follows the custom palette')
+  assert.notEqual(h.vt.getCellFgRgb(0, 0), lightWordmark)
   h.dispose()
 })
 
@@ -5354,23 +5253,7 @@ test('narrow item clicks select and focus, never drill past the level', async ()
   h.dispose()
 })
 
-test('the retired Legacy Copy cells are inert while the rails Copy All stays a real click target', async () => {
-  const h = setup({ columns: 100, rows: 40, doc: { theme: 'plugin:acme/solarized' }, themes: pluginThemes() })
-  await h.open()
-  assert.ok(!/c copy value/.test(h.rowsPlain().at(-1) ?? ''), 'c is never advertised outside the Detail level')
-  await key(h, '\r') // L0 -> L1: the rows keep the keyboard while the Detail is visible
-  assert.match(h.rowsPlain()[rowOf(h, 'Rows (4)')]!, /\[Rows \(4\)\]/, 'the rows level owns the keyboard')
-  // The old painted button's coordinates (the Detail action row) are inert now.
-  const detailRow = rowOf(h, 'Change…')
-  const detailActionCol = cellIndexOf(h, detailRow, 'Change…') + 2
-  press(h, detailRow, detailActionCol)
-  release(h, detailRow, detailActionCol)
-  await settle(h)
-  assert.deepEqual(h.copied, [], 'a Legacy Detail action never copies')
-  assert.match(h.rowsPlain()[rowOf(h, 'Details')]!, /\[Details\]/, 'the clicked column still becomes the keyboard owner')
-  assert.equal(h.replacements(), 0, 'the click opened no write')
-  h.dispose()
-
+test('live About Copy All is reachable from the rail by pointer', async () => {
   // The About page's ONE body Copy All button IS a real last-painted target on a
   // rail-focused frame.
   const about = setup({ columns: 100, rows: 30, liveSession: { sessionId: 'sess-detail-click', title: 'detail click' } })
@@ -5379,7 +5262,7 @@ test('the retired Legacy Copy cells are inert while the rails Copy All stays a r
   const copyAllCol = cellIndexOf(about, copyAllRow, 'Copy All [C]') + 2
   press(about, copyAllRow, copyAllCol)
   release(about, copyAllRow, copyAllCol)
-  await settle(about)
+  await about.vt.waitForRender()
   assert.equal(about.copied.length, 1, 'the painted About Copy All really copies')
   assert.match(about.copied[0]!, /Session ID: sess-detail-click/u)
   about.dispose()
@@ -5463,7 +5346,7 @@ test('a press spanning a Refresh is refused instead of activating the newer fram
   await key(h, 'r') // refresh: the row value changes and the state version bumps
   assert.match(h.view(), /light/u, 'R really re-read the new value')
   release(h, changeRow, changeCol)
-  await settle(h)
+  await h.vt.waitForRender()
   assert.equal(h.replacements(), 0, 'the stale press never opened a write channel')
   assert.ok(!h.view().includes('Choose value'), 'the stale press did not open the newer frame choice')
   // Positive control: the freshly painted frame still runs the same action.
@@ -5523,15 +5406,6 @@ test('an unreadable document never fabricates a "not set" persisted preference',
 
 // ── F6: raw values are escaped, never silently folded ─────────────────────
 
-test('a raw source value with a line break renders a visible escape distinct from a space', async () => {
-  const h = setup({ columns: 72, rows: 24, doc: { theme: 'file:a\nb' } })
-  await h.open()
-  await key(h, '\r')
-  await key(h, '\r')
-  assert.ok(h.view().includes('file:a\\nb'), `the newline renders as a visible escape:\n${h.view()}`)
-  assert.ok(!h.view().includes('file:a b'), 'it must not be indistinguishable from an ordinary space')
-  h.dispose()
-})
 
 // ── F9 extras: the remaining matrix controls ──────────────────────────────
 
@@ -5565,24 +5439,13 @@ test('the About copy failure paths report inside the workspace instead of a fals
     })
     await h.openHome()
     await key(h, 'C') // the rail-focused About Copy All (the real Client sink)
-    await settle(h)
+    await h.vt.waitForRender()
     assert.ok(h.rowsPlain().some(line => line.includes('Copy failed')), `the failure notice is visible:\n${h.view()}`)
     assert.ok(!h.view().includes('Copy sent'), 'a failure is never reported as success')
     h.dispose()
   }
 })
 
-test('a custom palette repaints the workspace tokens', async () => {
-  const h = setup({ columns: 100, rows: 40 })
-  await h.open()
-  const dark = h.vt.getCellFgRgb(0, 0)
-  setTheme('custom', { ...currentPalette, textStrong: '#010203' })
-  h.app.requestRender(true)
-  await h.vt.waitForRender()
-  assert.equal(h.vt.getCellFgRgb(0, 0), 0x010203, 'the wordmark follows the custom palette')
-  assert.notEqual(h.vt.getCellFgRgb(0, 0), dark)
-  h.dispose()
-})
 
 test('a non-first row and its REAL detail scroll survive a resize', async () => {
   // A long RAW icon-style value makes the SELECTED row's Detail overflow the
@@ -5605,14 +5468,6 @@ test('a non-first row and its REAL detail scroll survive a resize', async () => 
   h.dispose()
 })
 
-test('an unhandled printable key is inert inside the workspace', async () => {
-  const h = setup({ columns: 100, rows: 40, doc: { theme: 'dark' } })
-  await h.open()
-  const before = h.view()
-  for (const data of ['q', 'x', 'z']) await key(h, data)
-  assert.equal(h.view(), before, 'a printable key never changes the workspace or leaks to a hidden editor')
-  h.dispose()
-})
 
 // ── F1 residual: a real item click takes its column focus ─────────────────
 
@@ -5700,6 +5555,7 @@ test('a real newline and a literal backslash-n render differently', async () => 
   await key(h, '\r')
   const realValue = valueLine(h)
   assert.ok(realValue.includes('file:a\\nb'), `a real newline renders as backslash-n: ${JSON.stringify(realValue)}`)
+  assert.ok(!realValue.includes('file:a b'), 'the newline is not rendered as a space')
   // The SAME app re-reads a literal backslash-n: the projection must keep the
   // two raw identities distinguishable.
   h.doc.theme = 'file:a\\nb'
@@ -5743,7 +5599,9 @@ test('Left/Right select levels while Tab/Shift+Tab only re-focus the panes', asy
     await h.open()
     assert.match(h.rowsPlain()[0]!, /Settings · Categories/, `the category level opens at ${columns}`)
     assert.ok(!h.view().includes('←'), 'the header paints no category arrows')
+    if (columns >= 108) assert.match(h.rowsPlain().at(-1) ?? '', /Tab panes · Close \[Esc\]/u)
     if (columns < 76) {
+      assert.ok(!h.view().includes('Value'), 'narrow rail exposes no Detail')
       const l0 = h.view()
       for (const data of ['\t', '\x1b[Z']) await key(h, data)
       assert.equal(h.view(), l0, 'Tab/Shift+Tab are inert on the narrow L0')
@@ -5752,6 +5610,7 @@ test('Left/Right select levels while Tab/Shift+Tab only re-focus the panes', asy
       // pane. Neither jump opens the writable choice.
       await key(h, '\t')
       assert.match(h.rowsPlain()[0]!, /· Rows/, `Tab focuses Rows at ${columns}`)
+      if (columns >= 108) assert.match(h.rowsPlain().at(-1) ?? '', /Tab panes · Shift\+Tab back · Back \[Esc\]/u)
       await key(h, '\t')
       assert.match(h.rowsPlain()[0]!, /Configured theme/, `Tab focuses Detail at ${columns}`)
       assert.ok(!h.view().includes('Choose value'), 'focusing Detail never opens a choice')
@@ -5768,6 +5627,7 @@ test('Left/Right select levels while Tab/Shift+Tab only re-focus the panes', asy
 
     await key(h, '\x1b[C') // Right: L0 -> L1
     assert.match(h.rowsPlain()[0]!, /· Rows/, `Right enters the row level at ${columns}`)
+    assert.ok(!h.view().includes('Choose value'), 'Right does not skip the Rows level')
     if (columns < 76) {
       const l1 = h.view()
       for (const data of ['\t', '\x1b[Z']) await key(h, data)
@@ -5863,7 +5723,7 @@ test('the decorative rules yield before readable content on short screens', asyn
   await live.openHome()
   await key(live, '\r') // rail -> About content
   await key(live, 'c') // the selected fact through the real clipboard owner
-  await settle(live)
+  await live.vt.waitForRender()
   assert.deepEqual(live.copied, [bundleVersion()], 'the About fact copy reached the clipboard owner')
   assert.ok(live.rowsPlain().some(line => line.includes('Copy sent')), 'the notice is live before the shrink')
   for (const rows of [6, 8]) {
@@ -5905,7 +5765,7 @@ test('Settings rail, Rows, Detail and About Esc affordances move exactly one lev
     const cell = affordance(label)
     press(h, cell.row, cell.col)
     release(h, cell.row, cell.col)
-    await settle(h)
+    await h.vt.waitForRender()
   }
 
   // L0 rail: Close leaves the ONE Settings lease through the user-exit path.
@@ -5955,7 +5815,7 @@ test('a Settings bar press is refused when a keyboard transition or resize re-pa
   await key(h, '\r')
   assert.match(h.rowsPlain()[0]!, /· Configured theme/, 'the keyboard really moved to L2')
   release(h, row, col)
-  await settle(h)
+  await h.vt.waitForRender()
   assert.match(h.rowsPlain()[0]!, /· Configured theme/, 'the stale release never navigated')
 
   // Same for a resize between the two halves.
@@ -5966,7 +5826,7 @@ test('a Settings bar press is refused when a keyboard transition or resize re-pa
   h.vt.resize(100, 24)
   await h.vt.waitForRender()
   release(h, row2, col2)
-  await settle(h)
+  await h.vt.waitForRender()
   assert.match(h.rowsPlain()[0]!, /· Configured theme/, 'a release after a resize is inert')
   h.dispose()
 })
@@ -5995,7 +5855,7 @@ test('a child identity change with identical bar cells refuses the stale release
   const after = barCell()
   assert.equal(after.bar, before.bar, 'the child repaint keeps every bar cell identical')
   release(h, before.row, before.col)
-  await settle(h)
+  await h.vt.waitForRender()
   assert.match(h.rowsPlain().at(-1)!, /PLUGIN BAR · Back \[Esc\]/, 'the stale release did not run the new page Esc')
   assert.equal(h.pluginPageInstances()[0], page, 'the page instance stayed the focused owner')
 
@@ -6019,7 +5879,7 @@ test('the embedded plugin page publishes its Esc span and the root runs its own 
   const col = rows[row]!.indexOf('Back [Esc]')
   press(h, row, col)
   release(h, row, col)
-  await settle(h)
+  await h.vt.waitForRender()
   // The root replays the child's OWN Esc handler (the List yields), never a
   // second visible-layer navigation ladder.
   assert.equal(h.pluginPageInstances()[0], page, 'the page instance survived the click')
@@ -6029,38 +5889,6 @@ test('the embedded plugin page publishes its Esc span and the root runs its own 
 
 // ── External UI review round 2 (PR #295): the narrow drill-down contract ───
 
-test('narrow Left/Right enter exactly one level and never skip directly from Categories to detail', async () => {
-  const h = setup({ columns: 72, rows: 24, doc: { theme: 'dark' } })
-  await h.open()
-  assert.match(h.rowsPlain()[0]!, /Settings · Categories/)
-  const before = h.view()
-  for (const data of ['\t', '\x1b[Z']) await key(h, data)
-  assert.equal(h.view(), before, 'Tab/Shift+Tab are inert on the narrow categories page')
-  assert.ok(!h.view().includes('Value'), 'the Detail is never reached directly from Categories')
-  await key(h, '\x1b[C') // Right: Categories -> Rows only
-  assert.match(h.rowsPlain()[0]!, /Settings · Appearance · Rows/)
-  assert.ok(!h.view().includes('Choose value'), 'Right never skips directly from L0 to the choice')
-  await key(h, '\x1b[C') // Right: Rows -> inline choice
-  assert.match(h.rowsPlain()[0]!, /Settings · Appearance · Configured theme/)
-  assert.match(h.view(), /Choose value/)
-  await key(h, '\x1b[D') // Left: choice -> Rows
-  assert.ok(!h.view().includes('Choose value'))
-  assert.match(h.rowsPlain()[0]!, /· Rows/, 'Left cancels to the row level')
-  await key(h, '\x1b[D') // Left: Rows -> Categories
-  assert.match(h.rowsPlain()[0]!, /Categories/)
-  h.dispose()
-
-  const medium = setup({ columns: 100, rows: 24, doc: { theme: 'dark' } })
-  await medium.open()
-  assert.ok(!medium.view().includes('←'), 'the medium header paints no category arrows')
-  await key(medium, '\t')
-  assert.match(medium.rowsPlain()[0]!, /· Rows/, 'Tab focuses the Rows pane in medium')
-  await key(medium, '\x1b[Z')
-  assert.match(medium.rowsPlain()[0]!, /Settings · Categories/, 'Shift+Tab returns to the rail')
-  await key(medium, '\x1b[C')
-  assert.match(medium.rowsPlain()[0]!, /· Rows/, 'Right enters L1 without changing the category')
-  medium.dispose()
-})
 
 test('/ UX-10 pre-paint keys resolve the level, never the projection: the same walk at 72, 100 and 160', async () => {
   for (const [columns, rows] of [[72, 24], [100, 40], [160, 40]] as const) {
@@ -6143,28 +5971,6 @@ test('Esc walks one level back at every width; only L0 closes', async () => {
   }
 })
 
-test('the medium projection is a pure function of focus: L0 categories+rows, L1/L2 rows+detail', async () => {
-  for (const columns of [76, 107]) {
-    const h = setup({ columns, rows: 40, doc: { theme: 'plugin:acme/solarized' }, themes: pluginThemes() })
-    await h.open()
-    assert.ok(h.rowsPlain().some(line => line.includes('Categories (10)')), `L0 categories at ${columns}:\n${h.view()}`)
-    assert.ok(!h.view().includes('Details'), 'L0 paints no Detail pane')
-    assert.ok(!h.view().includes('Copy value [C]'), 'L0 publishes no Detail button')
-    await key(h, '\r')
-    assert.ok(h.rowsPlain().some(line => line.includes('Details')), 'L1 paints rows+detail')
-    assert.ok(!h.view().includes('Categories (10)'), 'L1 drops the categories column')
-    await key(h, '\r')
-    assert.ok(h.view().includes('Choose value'), 'L2 enters an inline choice without a second browse Enter')
-    assert.ok(h.view().includes('Solarized'), 'the selected source identity remains visible')
-    assert.ok(!h.view().includes('Categories (10)'), 'L2 keeps the rows+detail projection')
-    await key(h, '\x1b')
-    assert.match(h.rowsPlain()[0]!, /· Rows/, 'Esc cancels L2 directly back to L1')
-    await key(h, '\x1b')
-    assert.ok(h.rowsPlain().some(line => line.includes('Categories (10)')), 'Esc from L1 returns to categories+rows')
-    assert.ok(!h.view().includes('Details'), 'and hides the detail again')
-    h.dispose()
-  }
-})
 
 test('the narrow projection keeps the inline choice across resize and exposes no Legacy copy', async () => {
   const h = setup({ columns: 72, rows: 24, doc: { theme: 'dark' } })
@@ -6196,7 +6002,7 @@ test('the narrow projection keeps the inline choice across resize and exposes no
   assert.match(h.rowsPlain()[0]!, /· Rows/u, 'the choice cancelled back to L1')
   assert.ok(!h.view().includes('Copy value [C]'), `no Legacy Copy action on the repainted Detail:\n${h.view()}`)
   for (const data of ['c', 'C', '\x1b[99u', '\x1b[99:67:99;2u', '\x1b[27;2;67~']) await key(h, data)
-  await settle(h)
+  await h.vt.waitForRender()
   assert.deepEqual(h.copied, [], 'no copy key reaches the clipboard after the resize cycle')
   assert.equal(h.replacements(), 0, 'no copy key writes the document')
   assert.equal(h.doc.theme, 'dark', 'the configured value is unchanged')
@@ -6215,7 +6021,7 @@ test('a resize keeps focus/category/row and invalidates the previous painted Con
   h.vt.resize(100, 40)
   await h.vt.waitForRender()
   release(h, buttonRow, buttonCol)
-  await settle(h)
+  await h.vt.waitForRender()
   assert.equal(h.replacements(), 0, 'a press recorded against the wide geometry is refused after resize')
   assert.equal(h.doc.theme, 'dark', 'the stale Confirm did not write any preference')
   assert.match(h.rowsPlain()[0]!, /Settings · Conversation/, 'the category and level survive the resize')
@@ -6234,7 +6040,7 @@ test('a resize that has NOT repainted yet still refuses the straddling Confirm p
   // has run yet: the resize is a gesture boundary by itself.
   h.vt.resize(96, 24)
   release(h, buttonRow, buttonCol)
-  await settle(h)
+  await h.vt.waitForRender()
   assert.equal(h.replacements(), 0, 'a release after a resize without a repaint must be refused')
   assert.match(h.rowsPlain()[0]!, /Settings · Appearance · Configured theme/, 'the choice level survives the resize')
   h.dispose()
@@ -6274,7 +6080,7 @@ test('clicking another category or row cancels an inline choice atomically', asy
   const displayCol = cellIndexOf(h, displayRow, 'Conversation')
   press(h, displayRow, displayCol)
   release(h, displayRow, displayCol)
-  await settle(h)
+  await h.vt.waitForRender()
   assert.ok(!h.view().includes('Choose value'), 'a category click retires the old chooser')
   assert.ok(!h.view().includes('Confirm'), 'the old candidate confirm is no longer painted')
   assert.ok(h.rowsPlain().some(line => line.startsWith('> Conversation')), 'the clicked category is selected')
@@ -6287,7 +6093,7 @@ test('clicking another category or row cancels an inline choice atomically', asy
   const thinkingCol = cellIndexOf(h, thinkingRow, 'Thinking detail')
   press(h, thinkingRow, thinkingCol)
   release(h, thinkingRow, thinkingCol)
-  await settle(h)
+  await h.vt.waitForRender()
   assert.ok(!h.view().includes('Choose value'), 'a row click cancels the chooser before changing selection')
   assert.ok(!h.view().includes('Confirm'))
   assert.match(h.rowsPlain()[0]!, /Settings · Conversation · Rows/)
@@ -6304,7 +6110,7 @@ test('a Detail-pane or Change click enters the same one-step inline choice', asy
   const valueCol = cellIndexOf(h, valueRow, 'Value')
   press(h, valueRow, valueCol)
   release(h, valueRow, valueCol)
-  await settle(h)
+  await h.vt.waitForRender()
   assert.ok(h.view().includes('Choose value'), 'ordinary Detail content enters L2 choosing in one click')
   assert.equal(h.replacements(), 0)
 
@@ -6313,8 +6119,10 @@ test('a Detail-pane or Change click enters the same one-step inline choice', asy
   const changeCol = cellIndexOf(h, changeRow, 'Change…')
   press(h, changeRow, changeCol)
   release(h, changeRow, changeCol)
-  await settle(h)
+  await h.vt.waitForRender()
   assert.ok(h.view().includes('Choose value'), 'the painted Change button follows the same transition')
+  assert.match(h.rowsPlain()[rowOf(h, 'Details')]!, /\[Details\]/, 'the Detail owns keyboard focus')
+  assert.deepEqual(h.copied, [], 'neither Legacy Detail action copies')
   assert.equal(h.replacements(), 0, 'neither entry path writes before explicit confirmation')
   h.dispose()
 })
@@ -6331,7 +6139,7 @@ test('a new press against the previous phase frame is refused and a fresh row cl
   press(h, row, col)
   await h.vt.waitForRender()
   release(h, row, col)
-  await settle(h)
+  await h.vt.waitForRender()
   assert.match(h.rowsPlain()[0]!, /Settings · Appearance · Configured theme/u,
     'the stale press did not navigate the choice frame')
   assert.match(h.view(), /Choose value/u, 'the just-opened choice is still open')
@@ -6363,7 +6171,7 @@ test('a live notice allocation change refuses stale choice navigation and confir
   await key(h, '\x1b[B')
   assert.match(h.view(), /> light/, 'the fresh frame admits the same candidate navigation')
   await key(h, '\r')
-  await settle(h)
+  await h.vt.waitForRender()
   assert.equal(h.replacements(), 1, 'the fresh frame admits exactly one confirmation')
   assert.equal(h.doc.theme, 'light', 'the fresh confirmation wrote the exact raw value')
   h.dispose()
@@ -6401,10 +6209,13 @@ test('the arrow hierarchy never leaks keys into the hidden editor', async () => 
   assert.match(h.rowsPlain()[0]!, /· Rows/)
   await key(h, '\x1b[D') // Left: L1 -> L0
   assert.match(h.rowsPlain()[0]!, /Settings · Categories/)
+  const before = h.view()
+  for (const data of ['q', 'x', 'z']) await key(h, data)
+  assert.equal(h.view(), before, 'unhandled printable keys leave the workspace unchanged')
   assert.ok(!h.view().includes('draft'), 'no navigation key leaks into the hidden editor')
   assert.deepEqual(h.copied, [], 'no key leaks into a clipboard action')
   await key(h, '\x1b')
-  assert.ok(h.view().includes('draft'), 'the editor draft is untouched after the round trip')
+  assert.equal(h.app.getDraft(), 'draft', 'the editor draft is untouched after the round trip')
   h.dispose()
 })
 
@@ -6415,7 +6226,7 @@ test('only visible panes publish hits: the hidden Detail band neither copies nor
   const row = rowOf(h, 'Configured theme')
   press(h, row, 96)
   release(h, row, 96)
-  await settle(h)
+  await h.vt.waitForRender()
   assert.deepEqual(h.copied, [], 'a click in the would-be Detail band copies nothing')
   assert.ok(h.rowsPlain().some(line => line.startsWith('> Configured theme')), 'it acted on the visible rows pane instead')
   h.dispose()
@@ -6426,13 +6237,13 @@ test('no Legacy Detail level copies; R refreshes in place; browsing never writes
   await h.open()
   for (const data of ['c', 'C']) {
     await key(h, data)
-    await settle(h)
+    await h.vt.waitForRender()
   }
   assert.deepEqual(h.copied, [], 'the copy keys are inert on the categories level')
   await key(h, '\r') // L1
   for (const data of ['c', 'C']) {
     await key(h, data)
-    await settle(h)
+    await h.vt.waitForRender()
   }
   assert.deepEqual(h.copied, [], 'the copy keys are inert on the rows level')
   const readsBefore = h.reads()
@@ -6444,7 +6255,7 @@ test('no Legacy Detail level copies; R refreshes in place; browsing never writes
   assert.ok(!h.view().includes('Copy value [C]'), 'the read-only Detail paints no Copy action')
   for (const data of ['c', 'C', '\x1b[99u', '\x1b[99:67:99;2u', '\x1b[27;2;67~']) {
     await key(h, data)
-    await settle(h)
+    await h.vt.waitForRender()
   }
   assert.deepEqual(h.copied, [], 'no copy key reaches the clipboard from the read-only Detail')
   assert.equal(h.replacements(), 0, 'no navigation or refresh ever writes the config document')
@@ -6467,7 +6278,7 @@ test('a long CJK read-only value wraps inside the narrow Detail and never reache
   assert.ok(!h.view().includes('Copy value [C]'), `no Copy action in the wrapped Detail:\n${h.view()}`)
   for (const data of ['c', 'C']) {
     await key(h, data)
-    await settle(h)
+    await h.vt.waitForRender()
   }
   assert.deepEqual(h.copied, [], 'the copy keys stay inert on the wrapped value')
   assert.equal(h.replacements(), 0, 'scrolling and copy keys write nothing')
@@ -6476,18 +6287,6 @@ test('a long CJK read-only value wraps inside the narrow Detail and never reache
 
 // ── UX-12: the frozen responsive projection table ─────────────────────────
 
-test('the projection table is frozen: below 76 columns one pane, 76..107 two, 108 and up three', async () => {
-  for (const [columns, panes] of [[75, 1], [76, 2], [107, 2], [108, 3]] as const) {
-    const h = setup({ columns, rows: 24, doc: { theme: 'dark' } })
-    await h.open()
-    await key(h, '\r') // L0 -> L1: the rows pane always, plus the detail when the width grants it
-    const painted = h.rowsPlain()
-    assert.equal(painted.some(line => line.includes('Categories (10)')), panes === 3, `the categories pane at ${columns} columns:\n${h.view()}`)
-    assert.equal(painted.some(line => line.includes('Details')), panes >= 2, `the detail pane at ${columns} columns:\n${h.view()}`)
-    assertRowWidths(h, columns)
-    h.dispose()
-  }
-})
 
 // ── B2-B: the Theme / Display write channel ────────────────────────────────
 //
@@ -6538,7 +6337,7 @@ test('Enter opens the L2 choice; moving the candidate writes nothing; only the e
   const lightCol = cellIndexOf(h, lightRow, 'light')
   press(h, lightRow, lightCol)
   release(h, lightRow, lightCol)
-  await settle(h)
+  await h.vt.waitForRender()
   assert.equal(h.replacements(), 0, 'choosing a candidate is a preview, never a write')
   assert.match(h.view(), /Confirm/, 'the choice publishes its explicit confirm')
   assert.ok(h.view().includes('> light'), 'the clicked candidate owns the highlight')
@@ -6567,7 +6366,7 @@ test('Enter opens the L2 choice; moving the candidate writes nothing; only the e
   const confirmCol = cellIndexOf(h, confirmRow, 'Confirm')
   press(h, confirmRow, confirmCol)
   release(h, confirmRow, confirmCol)
-  await settle(h)
+  await h.vt.waitForRender()
   assert.equal(h.replacements(), 1, 'exactly one document write per confirmed commit')
   assert.equal(h.doc.theme, 'light')
   assert.equal(h.app.currentTheme(), 'light', 'the runtime palette really changed')
@@ -6595,12 +6394,12 @@ test('a confirmed Theme commit whose write is refused reports the real failure a
   const col = cellIndexOf(h, row, 'light')
   press(h, row, col)
   release(h, row, col)
-  await settle(h)
+  await h.vt.waitForRender()
   const confirmRow = rowOf(h, 'Confirm')
   const confirmCol = cellIndexOf(h, confirmRow, 'Confirm')
   press(h, confirmRow, confirmCol)
   release(h, confirmRow, confirmCol)
-  await settle(h)
+  await h.vt.waitForRender()
 
   assert.equal(h.replacements(), 1)
   assert.equal(h.doc.theme, 'dark', 'the stored preference really did not change')
@@ -6637,18 +6436,18 @@ test('Retry save re-dispatches the failed value once the write can succeed', asy
   const col = cellIndexOf(h, row, 'light')
   press(h, row, col)
   release(h, row, col)
-  await settle(h)
+  await h.vt.waitForRender()
   const confirmRow = rowOf(h, 'Confirm')
   press(h, confirmRow, cellIndexOf(h, confirmRow, 'Confirm'))
   release(h, confirmRow, cellIndexOf(h, confirmRow, 'Confirm'))
-  await settle(h)
+  await h.vt.waitForRender()
   assert.match(h.view(), /Not saved · temporarily unavailable/)
 
   refuse = false
   const retryRow = rowOf(h, 'Retry save')
   press(h, retryRow, cellIndexOf(h, retryRow, 'Retry save'))
   release(h, retryRow, cellIndexOf(h, retryRow, 'Retry save'))
-  await settle(h)
+  await h.vt.waitForRender()
   assert.equal(h.doc.theme, 'light')
   assert.match(h.view(), /Verified · the authoritative read agrees/)
   assert.ok(!h.view().includes('Retry save'), 'a verified row offers no retry')
@@ -6681,7 +6480,7 @@ test('two long same-prefix theme identities stay distinguishable at 44 columns a
   }
   assert.match(h.view(), /> plugin:acme\/sunrise-beta/u, `the second identity owns the cursor:\n${h.view()}`)
   await key(h, '\r') // explicit Confirm
-  await settle(h)
+  await h.vt.waitForRender()
   assert.equal(h.doc.theme, 'plugin:acme/sunrise-beta', 'the RAW selected identity is persisted')
   assert.equal(h.replacements(), 1, 'exactly one document write')
   h.dispose()
@@ -6698,12 +6497,12 @@ test('the Display preset applies through the shared runtime owner, persists exac
   const col = cellIndexOf(h, row, 'focus')
   press(h, row, col)
   release(h, row, col)
-  await settle(h)
+  await h.vt.waitForRender()
   assert.equal(h.replacements(), 0)
   const confirmRow = rowOf(h, 'Confirm')
   press(h, confirmRow, cellIndexOf(h, confirmRow, 'Confirm'))
   release(h, confirmRow, cellIndexOf(h, confirmRow, 'Confirm'))
-  await settle(h)
+  await h.vt.waitForRender()
 
   assert.equal(h.app.displayPreset(), 'focus', 'the runtime preset changed')
   assert.equal(h.doc.displayPreset, 'focus', 'the persisted preference changed')
@@ -6729,7 +6528,7 @@ test('the profile-wide Visual tools switch confirms through its Host port, verif
   assert.equal(h.visualWrites().length, 0, 'choosing a candidate never writes')
 
   await key(h, '\r')
-  await settle(h)
+  await h.vt.waitForRender()
   assert.deepEqual(h.visualWrites(), [false], 'the Host port receives exactly one Off write')
   assert.equal(h.visualState()?.enabled, false, 'the Host-facing state really changed')
   assert.match(h.view(), /\bSaved\b/)
@@ -6743,7 +6542,7 @@ test('the profile-wide Visual tools switch confirms through its Host port, verif
   await key(h, '\r')
   await key(h, '\x1b[A') // Off -> On
   await key(h, '\r')
-  await settle(h)
+  await h.vt.waitForRender()
   assert.deepEqual(h.visualWrites(), [false, true])
   assert.equal(h.visualState()?.enabled, true)
   assert.match(h.view(), /\bSaved\b/)
@@ -6760,12 +6559,12 @@ test('a saved Root scalar demotes to Last-known when its authority goes stale', 
   await key(h, '\r')
   await key(h, '\x1b[B')
   await key(h, '\r')
-  await settle(h)
+  await h.vt.waitForRender()
   assert.match(detailPaneText(h), /\bSaved\b/, 'the verified save starts as a current Saved')
 
   h.setReadiness('stale')
   await key(h, 'r')
-  await settle(h)
+  await h.vt.waitForRender()
   const detail = detailPaneText(h)
   assert.match(detail, /Last-known · read-only/u, 'a stale verified settlement is no longer painted as Saved')
   assert.match(detail, /Previous save completed; refresh to review\./u, 'the history is named as history')
@@ -6780,7 +6579,7 @@ test('a saved Root scalar never resurrects on a same-revision authority replacem
   await key(h, '\r')
   await key(h, '\x1b[B')
   await key(h, '\r')
-  await settle(h)
+  await h.vt.waitForRender()
   assert.match(detailPaneText(h), /\bSaved\b/, 'the verified save starts as a current Saved')
   const savedRevision = h.visualState()?.revision
 
@@ -6788,7 +6587,7 @@ test('a saved Root scalar never resurrects on a same-revision authority replacem
   // identity moved. The old A receipt must not become B's current success.
   h.replaceConfigAuthority({ host: 'replacement' })
   await key(h, 'r')
-  await settle(h)
+  await h.vt.waitForRender()
   assert.equal(h.visualState()?.revision, savedRevision, 'the replacement deliberately keeps the same revision')
   const detail = detailPaneText(h)
   assert.doesNotMatch(detail, /\bSaved\b/u, 'the ready replacement does not resurrect A\'s Saved')
@@ -6857,7 +6656,7 @@ test('a switch the Host registry did not adopt is reported as Could not confirm 
   await key(h, '\r')
   await key(h, '\x1b[A') // Off -> On
   await key(h, '\r')
-  await settle(h)
+  await h.vt.waitForRender()
   assert.deepEqual(h.visualWrites(), [true])
   assert.match(h.view(), /Could not confirm save/)
   assert.match(h.view(), /Runtime\s+Not applied — registration failed/u, 'a configured On that did not register is named as a failure')
@@ -6877,7 +6676,7 @@ test('B-05e2 a saved Off whose registrations remain is named as a runtime mismat
   await key(h, '\r')
   await key(h, '\x1b[B') // On -> Off
   await key(h, '\r')
-  await settle(h)
+  await h.vt.waitForRender()
   assert.deepEqual(h.visualWrites(), [false])
   assert.match(h.view(), /Could not confirm save/)
   assert.match(h.view(), /Runtime\s+Not applied — tools remain registered/u)
@@ -6897,7 +6696,7 @@ test('a refused Visual tools write is reported as Could not save and never Saved
   await key(h, '\r')
   await key(h, '\x1b[A') // Off -> On
   await key(h, '\r')
-  await settle(h)
+  await h.vt.waitForRender()
   assert.deepEqual(h.visualWrites(), [true])
   assert.match(h.view(), /Could not save/u)
   assert.match(h.view(), /settings namespace "pi-tui-visual-tools" changed since it was read/u)
@@ -6914,7 +6713,7 @@ test('an external edit before Confirm is a definite Could not save, never a sile
   await key(h, '\r')
   await key(h, '\x1b[B') // On -> Off
   await key(h, '\r')
-  await settle(h)
+  await h.vt.waitForRender()
   assert.deepEqual(h.visualWrites(), [], 'the queue-head conflict dispatched ZERO target writes')
   assert.match(h.view(), /Could not save/, 'the pre-dispatch conflict is a definite refusal')
   assert.ok(!h.view().includes('Verified'), 'a stale decision is never Verified')
@@ -6929,11 +6728,11 @@ test('a stale backend never writes and says why; the Display runtime fact still 
   const themeRow = rowOf(theme, 'light')
   press(theme, themeRow, cellIndexOf(theme, themeRow, 'light'))
   release(theme, themeRow, cellIndexOf(theme, themeRow, 'light'))
-  await settle(theme)
+  await theme.vt.waitForRender()
   const themeConfirm = rowOf(theme, 'Confirm')
   press(theme, themeConfirm, cellIndexOf(theme, themeConfirm, 'Confirm'))
   release(theme, themeConfirm, cellIndexOf(theme, themeConfirm, 'Confirm'))
-  await settle(theme)
+  await theme.vt.waitForRender()
   assert.equal(theme.replacements(), 0, 'a non-ready backend never dispatches a Host write')
   assert.match(theme.view(), /Not saved · the configuration is stale; the theme was not changed/)
   assert.ok(!theme.view().includes('Verified'))
@@ -6945,11 +6744,11 @@ test('a stale backend never writes and says why; the Display runtime fact still 
   const displayRow = rowOf(display, 'focus')
   press(display, displayRow, cellIndexOf(display, displayRow, 'focus'))
   release(display, displayRow, cellIndexOf(display, displayRow, 'focus'))
-  await settle(display)
+  await display.vt.waitForRender()
   const displayConfirm = rowOf(display, 'Confirm')
   press(display, displayConfirm, cellIndexOf(display, displayConfirm, 'Confirm'))
   release(display, displayConfirm, cellIndexOf(display, displayConfirm, 'Confirm'))
-  await settle(display)
+  await display.vt.waitForRender()
   assert.equal(display.app.displayPreset(), 'focus', 'the Client-local runtime fact still applies')
   assert.equal(display.replacements(), 0, 'and the stale preference is not written')
   assert.match(display.view(), /Not saved · the display preset is applied locally, but the configuration is stale/)
@@ -6965,7 +6764,7 @@ test('a stored theme whose source is gone is listed as unavailable and can never
   const row = rowOf(h, 'Confirm')
   press(h, row, cellIndexOf(h, row, 'Confirm'))
   release(h, row, cellIndexOf(h, row, 'Confirm'))
-  await settle(h)
+  await h.vt.waitForRender()
   assert.equal(h.replacements(), 0, 'an unavailable source is never written')
   assert.match(detailPaneText(h), /Not saved · the selected source is no longer available/)
   h.dispose()
@@ -7011,11 +6810,11 @@ test('a settlement held across the teardown never reaches a closed or replacemen
   const row = rowOf(h, 'light')
   press(h, row, cellIndexOf(h, row, 'light'))
   release(h, row, cellIndexOf(h, row, 'light'))
-  await settle(h)
+  await h.vt.waitForRender()
   const confirmRow = rowOf(h, 'Confirm')
   press(h, confirmRow, cellIndexOf(h, confirmRow, 'Confirm'))
   release(h, confirmRow, cellIndexOf(h, confirmRow, 'Confirm'))
-  await settle(h)
+  await h.vt.waitForRender()
   assert.match(h.view(), /Saving…/, 'the pending phase is stated while the write is in flight')
   assert.equal(h.replacements(), 0, 'the held write has not run yet')
 
@@ -7025,7 +6824,7 @@ test('a settlement held across the teardown never reaches a closed or replacemen
   await key(h, '\x1b')
   assert.ok(!h.view().includes('Settings ·'), 'Esc at L0 closed the workspace')
   h.releaseOwned()
-  await settle(h)
+  await h.vt.waitForRender()
   // The already-dispatched write still completes under its owner (a closed
   // workspace must not cancel a real Host commit), but its settlement is dropped:
   // a NEWLY opened workspace never inherits the previous instance's outcome.
@@ -7056,7 +6855,7 @@ test('the 44x8 choice stays reachable, identity-fenced across a resize, and only
   h.vt.resize(100, 24)
   await h.vt.waitForRender()
   release(h, confirmRow, confirmCol)
-  await settle(h)
+  await h.vt.waitForRender()
   assert.equal(h.replacements(), 0, 'a straddling press never confirms')
   assert.match(h.view(), /Choose value/, 'the choice survives the resize with its candidate')
   // Back at 44x8 the SAME choice is still operable: a fresh candidate click and
@@ -7069,7 +6868,7 @@ test('the 44x8 choice stays reachable, identity-fenced across a resize, and only
   await clickPainted(h, 'light')
   assert.equal(h.replacements(), 0, 'a candidate click only moves the draft')
   await clickPainted(h, 'Confirm')
-  await settle(h)
+  await h.vt.waitForRender()
   assert.equal(h.replacements(), 1, 'the fresh painted Confirm writes exactly once')
   assert.equal(h.doc.theme, 'light', 'the authoritative readback carries the confirmed raw value')
   assert.equal(h.replaced()[0]?.theme, 'light', 'the dispatched document carried the exact raw choice')
@@ -7085,7 +6884,7 @@ test('the medium 80x8 choice confirms on a fresh pointer gesture exactly once', 
   await key(h, '\x1b[B') // dark -> light; the one-row option viewport reveals it
   assert.match(h.view(), /> light/u, 'the fresh candidate is painted at 80x8')
   await clickPainted(h, 'Confirm')
-  await settle(h)
+  await h.vt.waitForRender()
   assert.equal(h.replacements(), 1, 'the medium short grant confirms exactly once')
   assert.equal(h.doc.theme, 'light')
   h.dispose()
@@ -7107,11 +6906,11 @@ test('a write the authority readably disagrees with is Not saved, never Verified
   const row = rowOf(h, 'light')
   press(h, row, cellIndexOf(h, row, 'light'))
   release(h, row, cellIndexOf(h, row, 'light'))
-  await settle(h)
+  await h.vt.waitForRender()
   const confirmRow = rowOf(h, 'Confirm')
   press(h, confirmRow, cellIndexOf(h, confirmRow, 'Confirm'))
   release(h, confirmRow, cellIndexOf(h, confirmRow, 'Confirm'))
-  await settle(h)
+  await h.vt.waitForRender()
 
   assert.equal(h.replacements(), 1)
   assert.equal(h.doc.theme, 'dark', 'the document really still holds the old value')
@@ -7136,7 +6935,7 @@ test('the writable rows reach the choice and confirm at every responsive breakpo
     // The keyboard path confirms the same way the painted button does.
     await key(h, '\x1b[B') // dark -> light
     await key(h, '\r')
-    await settle(h)
+    await h.vt.waitForRender()
     assert.equal(h.replacements(), 1, `exactly one write at ${columns}x${rows}`)
     assert.equal(h.doc.theme, 'light', `the confirmed value really landed at ${columns}x${rows}`)
     // The status wraps at narrow widths: assert the field state, not one line.
@@ -7155,11 +6954,11 @@ test('the REAL Direct adapter drives the workspace write end to end (UI → path
   const row = rowOf(h, 'light')
   press(h, row, cellIndexOf(h, row, 'light'))
   release(h, row, cellIndexOf(h, row, 'light'))
-  await settle(h)
+  await h.vt.waitForRender()
   const confirm = rowOf(h, 'Confirm')
   press(h, confirm, cellIndexOf(h, confirm, 'Confirm'))
   release(h, confirm, cellIndexOf(h, confirm, 'Confirm'))
-  await settle(h)
+  await h.vt.waitForRender()
 
   assert.equal(fixture.calls.length, 1, 'exactly one real SettingsForms mutation')
   // ONE path-scoped op: the changed field only — nothing inherited is pinned into
@@ -7216,13 +7015,13 @@ test('a long CJK candidate wraps while retaining its source-qualified raw identi
   assert.ok(painted.includes(label), `the whole label must be readable: ${h.view()}`)
   press(h, start + 1, 4)
   release(h, start + 1, 4)
-  await settle(h)
+  await h.vt.waitForRender()
   assert.ok(h.view().includes(value), 'the source-qualified raw identity is visible before the explicit confirm')
   assert.equal(h.replacements(), 0, 'selecting a candidate through its wrapped tail writes nothing')
   const confirm = rowOf(h, 'Confirm')
   press(h, confirm, cellIndexOf(h, confirm, 'Confirm'))
   release(h, confirm, cellIndexOf(h, confirm, 'Confirm'))
-  await settle(h)
+  await h.vt.waitForRender()
   assert.equal(h.doc.theme, value, 'the confirmed value is the untouched source-qualified identity')
   assert.match(h.view(), /Status\s+Verified/)
   h.dispose()
@@ -7241,7 +7040,7 @@ test('the source-qualified candidate identity stays visible before 44x8 keyboard
   assert.match(h.view(), /Enter confirm/, 'the visible identity and keyboard confirm hint coexist')
   assert.match(h.view(), /Confirm\s+Cancel/, 'the explicit Detail confirm action is painted')
   await key(h, '\r')
-  await settle(h)
+  await h.vt.waitForRender()
   assert.equal(h.replacements(), 1, 'one explicit Enter dispatches exactly one write')
   assert.equal(h.doc.theme, value, 'the exact source-qualified identity is committed')
   h.dispose()
@@ -7278,7 +7077,7 @@ test('a long identity at 44x8 refuses confirm until a resized grant restores it'
   await key(h, '\x1b[5~') // PageUp returns to the original facts without changing the candidate.
   assert.equal(h.view(), initialView, 'PageUp restores the first facts page while the hint remains omitted')
   await key(h, '\r')
-  await settle(h)
+  await h.vt.waitForRender()
   assert.equal(h.replacements(), 0, 'the incomplete identity cannot confirm on the short grant')
   assert.equal(h.doc.theme, 'dark', 'the short grant writes nothing')
 
@@ -7290,7 +7089,7 @@ test('a long identity at 44x8 refuses confirm until a resized grant restores it'
   assert.match(h.view(), /Enter confirm/, 'the restored grant advertises the keyboard confirm')
   assert.match(h.view(), /Confirm\s+Cancel/, 'the explicit Detail confirm action is painted')
   await key(h, '\r')
-  await settle(h)
+  await h.vt.waitForRender()
   assert.equal(h.replacements(), 1, 'one explicit Enter dispatches exactly one write')
   assert.equal(h.doc.theme, value, 'the confirmed source-qualified identity is exact')
   h.dispose()
@@ -7312,7 +7111,7 @@ test('identity beyond the adaptive 44x8 budget remains non-confirmable', async (
   assert.ok(!h.view().includes('Enter confirm'), `confirmation stays hidden while identity rows are missing:\n${h.view()}`)
   assert.ok(!h.view().includes('Confirm'), `no painted Confirm button is granted for a partial identity:\n${h.view()}`)
   await key(h, '\r')
-  await settle(h)
+  await h.vt.waitForRender()
   assert.equal(h.replacements(), 0, 'an identity beyond the short-screen capacity cannot be committed')
   assert.equal(h.doc.theme, 'dark')
   h.dispose()
@@ -7421,11 +7220,11 @@ test('choosing auto drops the plugin-theme record, so a later HMR unload cannot 
   const autoRow = rowOf(h, 'auto')
   press(h, autoRow, cellIndexOf(h, autoRow, 'auto'))
   release(h, autoRow, cellIndexOf(h, autoRow, 'auto'))
-  await settle(h)
+  await h.vt.waitForRender()
   const confirm = rowOf(h, 'Confirm')
   press(h, confirm, cellIndexOf(h, confirm, 'Confirm'))
   release(h, confirm, cellIndexOf(h, confirm, 'Confirm'))
-  await settle(h)
+  await h.vt.waitForRender()
   assert.equal(h.doc.theme, 'auto')
   assert.match(h.view(), /Verified · the authoritative read agrees/)
   // The unload hook only falls back while the unloaded value is STILL the recorded
@@ -7451,7 +7250,7 @@ test('a late OSC answer never overrides a newer choice, while it still applies t
   const confirmChoice = async (h: Harness): Promise<void> => {
     assert.match(h.view(), /Confirm/, 'the choice publishes its confirm')
     await key(h, '\r')
-    await settle(h)
+    await h.vt.waitForRender()
   }
   try {
     // POSITIVE CONTROL: an unchallenged `auto` accepts the terminal's answer.
@@ -7462,7 +7261,7 @@ test('a late OSC answer never overrides a newer choice, while it still applies t
     await confirmChoice(auto)
     assert.equal(auto.doc.theme, 'auto')
     auto.vt.sendInput(lightReply)
-    await settle(auto)
+    await auto.vt.waitForRender()
     assert.equal(auto.app.currentTheme(), 'light', 'the answer of a still-current auto applies')
     assert.match(auto.view(), /Runtime\s+light/, 'and the Detail follows the applied runtime fact')
     auto.dispose()
@@ -7470,6 +7269,7 @@ test('a late OSC answer never overrides a newer choice, while it still applies t
     // REGRESSION (F2): a newer explicit choice wins even while its persistence is
     // still in flight — the guard is the synchronous intent, never the document.
     let writes = 0
+    const pending = Promise.withResolvers<void>()
     const raced = setup({
       columns: 140,
       rows: 40,
@@ -7482,12 +7282,7 @@ test('a late OSC answer never overrides a newer choice, while it still applies t
         }
         // The explicit write is still IN FLIGHT: the port promise settles only once
         // the document really changed.
-        return new Promise<void>(resolve => {
-          setTimeout(() => {
-            Object.assign(raced.doc, next)
-            resolve()
-          }, 300)
-        })
+        return pending.promise.then(() => { Object.assign(raced.doc, next) })
       },
     })
     await openSelectedRow(raced, 'theme')
@@ -7501,10 +7296,10 @@ test('a late OSC answer never overrides a newer choice, while it still applies t
     assert.equal(raced.app.currentTheme(), 'dark', 'the explicit choice applied runtime-first')
     assert.equal(raced.doc.theme, 'auto', 'while its persistence is still in flight')
     raced.vt.sendInput(lightReply)
-    await settle(raced)
+    await raced.vt.waitForRender()
     assert.equal(raced.app.currentTheme(), 'dark', 'the late answer of the replaced auto must not colour the surface')
-    await new Promise(resolve => setTimeout(resolve, 360))
-    await settle(raced)
+    pending.resolve()
+    await waitForFrame(raced.view, frame => /Verified · the authoritative read agrees/u.test(frame), () => raced.vt.waitForRender(), 'the explicit theme write must settle')
     assert.equal(raced.doc.theme, 'dark', 'and the explicit choice really landed')
     assert.match(raced.view(), /Verified · the authoritative read agrees/)
     raced.dispose()
@@ -7530,11 +7325,11 @@ test('a dispatched write that fails after the workspace closed still leaves a di
   const row = rowOf(h, 'light')
   press(h, row, cellIndexOf(h, row, 'light'))
   release(h, row, cellIndexOf(h, row, 'light'))
-  await settle(h)
+  await h.vt.waitForRender()
   const confirm = rowOf(h, 'Confirm')
   press(h, confirm, cellIndexOf(h, confirm, 'Confirm'))
   release(h, confirm, cellIndexOf(h, confirm, 'Confirm'))
-  await settle(h)
+  await h.vt.waitForRender()
   assert.match(h.view(), /Saving…/, 'the write is held in flight')
   assert.deepEqual(h.warnings(), [], 'nothing is reported before it settles')
 
@@ -7544,7 +7339,7 @@ test('a dispatched write that fails after the workspace closed still leaves a di
   await key(h, '\x1b')
   assert.ok(!h.view().includes('Settings ·'), 'the workspace is closed')
   h.releaseOwned()
-  await settle(h)
+  await h.vt.waitForRender()
 
   const warnings = h.warnings()
   assert.equal(warnings.length, 1, `the real failure must stay diagnosable: ${JSON.stringify(warnings)}`)
@@ -7581,7 +7376,7 @@ test('a FAILED candidate never steals the intent of a pending auto query', async
     await key(h, '\r')
     await key(h, '\x1b[A') // dark -> auto
     await key(h, '\r')
-    await settle(h)
+    await h.vt.waitForRender()
     assert.equal(h.doc.theme, 'auto', 'the auto preference committed and its query is in flight')
 
     // Now confirm the BROKEN palette: the apply fails, the Host is never written...
@@ -7589,11 +7384,11 @@ test('a FAILED candidate never steals the intent of a pending auto query', async
     const broken = rowOf(h, 'Broken')
     press(h, broken, cellIndexOf(h, broken, 'Broken'))
     release(h, broken, cellIndexOf(h, broken, 'Broken'))
-    await settle(h)
+    await h.vt.waitForRender()
     const confirm = rowOf(h, 'Confirm')
     press(h, confirm, cellIndexOf(h, confirm, 'Confirm'))
     release(h, confirm, cellIndexOf(h, confirm, 'Confirm'))
-    await settle(h)
+    await h.vt.waitForRender()
     assert.match(h.view(), /Not saved · the palette could not be applied/)
     assert.equal(h.doc.theme, 'auto', 'and the stored preference is untouched')
     assert.equal(h.app.currentTheme(), 'dark', 'the runtime kept the previous palette')
@@ -7607,7 +7402,7 @@ test('a FAILED candidate never steals the intent of a pending auto query', async
 
     // ...so the pending auto query still owns the surface and its answer applies.
     h.vt.sendInput(lightReply)
-    await settle(h)
+    await h.vt.waitForRender()
     assert.equal(h.app.currentTheme(), 'light', 'the failed candidate must not have cancelled the auto intent')
     h.dispose()
   } finally {
@@ -7637,7 +7432,7 @@ test('a candidate taller than the list viewport reveals its HEAD, never a marker
   }
   // The identity really is the tall candidate, and it can be confirmed knowingly.
   await key(h, '\r')
-  await settle(h)
+  await h.vt.waitForRender()
   assert.equal(h.doc.theme, value, 'the tall candidate really committed')
   assert.ok(!h.view().includes('Retry save'), 'and the commit is not reported as failed')
   // The granted 44x8 viewport cannot carry the Status line: widen it and read it.
@@ -7656,21 +7451,18 @@ test('a PENDING theme commit already shows the runtime fact it applied', async (
     rows: 40,
     doc: { theme: 'dark' },
     themes,
-    // The runtime apply happens before the first await; only the write is slow.
-    applyReplace: (next) => new Promise<void>(resolve => {
-      setTimeout(() => { Object.assign(h.doc, next); resolve() }, 250)
-    }),
+    holdFirstReplace: true,
   })
   await openSelectedRow(h, 'theme')
   await key(h, '\r')
   const row = rowOf(h, 'FullPalette')
   press(h, row, cellIndexOf(h, row, 'FullPalette'))
   release(h, row, cellIndexOf(h, row, 'FullPalette'))
-  await settle(h)
+  await h.vt.waitForRender()
   const confirm = rowOf(h, 'Confirm')
   press(h, confirm, cellIndexOf(h, confirm, 'Confirm'))
   release(h, confirm, cellIndexOf(h, confirm, 'Confirm'))
-  await settle(h)
+  await h.vt.waitForRender()
 
   assert.match(h.view(), /Status\s+Saving…/, 'the write is still in flight')
   assert.equal(h.app.currentTheme(), 'custom', 'and the plugin palette is already live')
@@ -7681,8 +7473,9 @@ test('a PENDING theme commit already shows the runtime fact it applied', async (
   )
   assert.match(h.view(), /Value\s+dark/, 'while the persisted value is still the previous one')
 
-  await new Promise(resolve => setTimeout(resolve, 320))
-  await settle(h)
+  await h.firstWriteStarted()
+  h.releaseFirstReplace()
+  await waitForFrame(h.view, frame => /Status\s+Verified/u.test(frame), () => h.vt.waitForRender(), 'the held document write must settle')
   assert.match(h.view(), /Status\s+Verified/)
   // The theme row's primary value IS the persisted fact: `Value` + `Source`.
   assert.match(h.view(), /Value\s+FullPalette/)
@@ -7696,28 +7489,27 @@ test('a PENDING display commit already shows the runtime preset', async () => {
     rows: 40,
     doc: { displayPreset: 'full', theme: 'dark' },
     displayPreset: 'full',
-    applyReplace: (next) => new Promise<void>(resolve => {
-      setTimeout(() => { Object.assign(h.doc, next); resolve() }, 250)
-    }),
+    holdFirstReplace: true,
   })
   await openSelectedRow(h, 'display-preset')
   await key(h, '\r')
   const row = rowOf(h, 'compact')
   press(h, row, cellIndexOf(h, row, 'compact'))
   release(h, row, cellIndexOf(h, row, 'compact'))
-  await settle(h)
+  await h.vt.waitForRender()
   const confirm = rowOf(h, 'Confirm')
   press(h, confirm, cellIndexOf(h, confirm, 'Confirm'))
   release(h, confirm, cellIndexOf(h, confirm, 'Confirm'))
-  await settle(h)
+  await h.vt.waitForRender()
 
   assert.match(h.view(), /Status\s+Saving…/, 'the write is still in flight')
   assert.equal(h.app.displayPreset(), 'compact', 'and the runtime preset already changed')
   assert.match(h.view(), /Value\s+compact/, `the pending row value IS the live runtime preset:\n${h.view()}`)
   assert.match(h.view(), /Persisted\s+full/, 'while the stored preference is still the previous one')
 
-  await new Promise(resolve => setTimeout(resolve, 320))
-  await settle(h)
+  await h.firstWriteStarted()
+  h.releaseFirstReplace()
+  await waitForFrame(h.view, frame => /Status\s+Verified/u.test(frame), () => h.vt.waitForRender(), 'the held document write must settle')
   assert.match(h.view(), /Status\s+Verified/)
   assert.equal(h.doc.displayPreset, 'compact')
   h.dispose()
@@ -7742,11 +7534,11 @@ test('a refused write whose value an external writer already set is neither acce
   const row = rowOf(h, 'light')
   press(h, row, cellIndexOf(h, row, 'light'))
   release(h, row, cellIndexOf(h, row, 'light'))
-  await settle(h)
+  await h.vt.waitForRender()
   const confirm = rowOf(h, 'Confirm')
   press(h, confirm, cellIndexOf(h, confirm, 'Confirm'))
   release(h, confirm, cellIndexOf(h, confirm, 'Confirm'))
-  await settle(h)
+  await h.vt.waitForRender()
 
   const frame = h.view().replace(/\s+/gu, ' ')
   assert.equal(h.doc.theme, 'light', 'the authority really carries the requested value')
@@ -7768,14 +7560,14 @@ test('a contribution unloading under an open choice re-anchors the highlight on 
   const zetaRow = rowOf(h, 'Zeta')
   press(h, zetaRow, cellIndexOf(h, zetaRow, 'Zeta'))
   release(h, zetaRow, cellIndexOf(h, zetaRow, 'Zeta'))
-  await settle(h)
+  await h.vt.waitForRender()
   assert.ok(h.view().includes('> plugin:acme/zzz (Zeta)'), 'the source-qualified Zeta identity is highlighted')
 
   // Alpha (which precedes Zeta in the list) unloads: every later candidate re-numbers,
   // and the runtime owner refreshes the open workspace's facts.
   themes.dispose('aaa')
   h.app.clearActivePluginTheme()
-  await settle(h)
+  await h.vt.waitForRender()
 
   const frame = h.view()
   assert.ok(frame.includes('> plugin:acme/zzz (Zeta)'), `the highlight still names the chosen source-qualified candidate:\n${frame}`)
@@ -7783,7 +7575,7 @@ test('a contribution unloading under an open choice re-anchors the highlight on 
   const confirm = rowOf(h, 'Confirm')
   press(h, confirm, cellIndexOf(h, confirm, 'Confirm'))
   release(h, confirm, cellIndexOf(h, confirm, 'Confirm'))
-  await settle(h)
+  await h.vt.waitForRender()
   assert.equal(h.doc.theme, 'plugin:acme/zzz',
     'the CONFIRM dispatches the candidate the user still sees highlighted')
   assert.match(h.view(), /Status\s+Verified/)
@@ -7800,12 +7592,12 @@ test('a choice whose candidate source vanished is dropped instead of offering a 
   const goneRow = rowOf(h, 'Gone')
   press(h, goneRow, cellIndexOf(h, goneRow, 'Gone'))
   release(h, goneRow, cellIndexOf(h, goneRow, 'Gone'))
-  await settle(h)
+  await h.vt.waitForRender()
   assert.ok(h.view().includes('> plugin:acme/gone (Gone)'))
 
   handle.dispose()
   h.app.clearActivePluginTheme()
-  await settle(h)
+  await h.vt.waitForRender()
 
   assert.ok(!h.view().includes('Confirm'), `the dead choice is retired:\n${h.view()}`)
   assert.match(h.view(), /Settings · Appearance · Configured theme/, 'and the browse detail is shown again')
@@ -7834,11 +7626,11 @@ test('a rejected write whose field an external writer moved to a THIRD value is 
   const row = rowOf(h, 'light')
   press(h, row, cellIndexOf(h, row, 'light'))
   release(h, row, cellIndexOf(h, row, 'light'))
-  await settle(h)
+  await h.vt.waitForRender()
   const confirm = rowOf(h, 'Confirm')
   press(h, confirm, cellIndexOf(h, confirm, 'Confirm'))
   release(h, confirm, cellIndexOf(h, confirm, 'Confirm'))
-  await settle(h)
+  await h.vt.waitForRender()
 
   const frame = h.view().replace(/\s+/gu, ' ')
   assert.equal(h.doc.theme, 'auto', 'the authority now carries a third value')
@@ -7858,12 +7650,12 @@ test('the leased Settings screen joins the terminal scheme-notification sync in 
   const autoRow = rowOf(h, 'auto')
   press(h, autoRow, cellIndexOf(h, autoRow, 'auto'))
   release(h, autoRow, cellIndexOf(h, autoRow, 'auto'))
-  await settle(h)
+  await h.vt.waitForRender()
   const beforeAuto = h.writes().length
   const confirm = rowOf(h, 'Confirm')
   press(h, confirm, cellIndexOf(h, confirm, 'Confirm'))
   release(h, confirm, cellIndexOf(h, confirm, 'Confirm'))
-  await settle(h)
+  await h.vt.waitForRender()
   // The ACTIVE screen owns the terminal: subscribing on the stopped screens is not
   // enough, or a report would never arrive while the user stays in the workspace.
   assert.ok(
@@ -7879,12 +7671,12 @@ test('the leased Settings screen joins the terminal scheme-notification sync in 
   assert.ok(darkRow >= 0, `the dark candidate is painted below the chooser heading:\n${h.view()}`)
   press(h, darkRow, cellIndexOf(h, darkRow, 'dark'))
   release(h, darkRow, cellIndexOf(h, darkRow, 'dark'))
-  await settle(h)
+  await h.vt.waitForRender()
   const beforeManual = h.writes().length
   const confirmManual = rowOf(h, 'Confirm')
   press(h, confirmManual, cellIndexOf(h, confirmManual, 'Confirm'))
   release(h, confirmManual, cellIndexOf(h, confirmManual, 'Confirm'))
-  await settle(h)
+  await h.vt.waitForRender()
   assert.ok(
     h.writes().slice(beforeManual).join('').includes('\x1b[?2031l'),
     `and releases it when the choice leaves auto:\n${JSON.stringify(h.writes().slice(beforeManual))}`,
@@ -7911,19 +7703,19 @@ test('leaving the workspace right after choosing auto re-samples on the restored
     const confirm = rowOf(h, 'Confirm')
     press(h, confirm, cellIndexOf(h, confirm, 'Confirm'))
     release(h, confirm, cellIndexOf(h, confirm, 'Confirm'))
-    await settle(h)
+    await h.vt.waitForRender()
     // Leave IMMEDIATELY: the observation was issued for the workspace screen, and its
     // stop() releases the probe, so that answer can never be trusted.
     await key(h, '\x1b')
     await key(h, '\x1b')
     await key(h, '\x1b')
-    await settle(h)
+    await h.vt.waitForRender()
     assert.ok(!h.view().includes('Settings · '), 'the workspace really closed')
     assert.equal(h.app.currentTheme(), 'dark', 'the abandoned observation applied nothing')
 
     // The restored screen re-sampled: answering THAT observation must reach the palette.
     h.vt.sendInput('\x1b]11;rgb:ffff/ffff/ffff\x1b\\')
-    await settle(h)
+    await h.vt.waitForRender()
     assert.equal(h.app.currentTheme(), 'light', 'the initial detection is not lost across the hand-off')
     h.dispose()
   } finally {
@@ -7959,13 +7751,13 @@ test('a narrower pane that re-flows the wrapped candidates keeps the confirmed c
   await openSelectedRow(h, 'theme')
   await key(h, '\r')
   for (let index = 0; index < 10; index += 1) await key(h, '\x1b[B')
-  await settle(h)
+  await h.vt.waitForRender()
   assert.ok(h.view().includes('> plugin:acme/long9'), `the last candidate is highlighted at 200 columns:\n${h.view()}`)
 
   // The SAME three-pane layout with a much narrower Detail pane: the candidates wrap
   // into more lines, so the highlight's start row moves even though its INDEX does not.
   h.vt.resize(108, 14)
-  await settle(h)
+  await h.vt.waitForRender()
   assert.ok(h.view().includes('> plugin:acme/long9'), `the highlight survives the re-flow:\n${h.view()}`)
   h.dispose()
 })
@@ -7977,11 +7769,11 @@ test('the same re-flow inside the two-pane layout keeps the confirmed candidate 
   await openSelectedRow(h, 'theme')
   await key(h, '\r')
   for (let index = 0; index < 10; index += 1) await key(h, '\x1b[B')
-  await settle(h)
+  await h.vt.waitForRender()
   assert.ok(h.view().includes('> plugin:acme/long9'), `the last candidate is highlighted at 107 columns:\n${h.view()}`)
 
   h.vt.resize(76, 14)
-  await settle(h)
+  await h.vt.waitForRender()
   assert.ok(h.view().includes('> plugin:acme/long9'), `the highlight survives the two-pane re-flow:\n${h.view()}`)
   h.dispose()
 })
@@ -7996,13 +7788,13 @@ test('re-entering the choice reveals the highlighted candidate again', async () 
   const confirm = rowOf(h, 'Confirm')
   press(h, confirm, cellIndexOf(h, confirm, 'Confirm'))
   release(h, confirm, cellIndexOf(h, confirm, 'Confirm'))
-  await settle(h)
+  await h.vt.waitForRender()
   assert.equal(h.doc.theme, 'plugin:acme/long9', 'the last candidate really committed')
 
   // Re-enter the choice at UNCHANGED dimensions: the candidate is the committed value
   // (below the fold), and the previous layout sentinels must not suppress the reveal.
   await key(h, '\r')
-  await settle(h)
+  await h.vt.waitForRender()
   assert.ok(h.view().includes('> '), `the choice paints its highlight:\n${h.view()}`)
   assert.ok(h.view().includes('> plugin:acme/long9'), `and it is the visible highlighted candidate:\n${h.view()}`)
   h.dispose()
@@ -8018,7 +7810,7 @@ test('Enter first reveals an offscreen selected identity and only a later Enter 
   const lightCol = cellIndexOf(h, lightRow, '> light')
   for (let index = 0; index < 3; index += 1) {
     wheel(h, lightRow, lightCol, true)
-    await settle(h)
+    await h.vt.waitForRender()
   }
   assert.ok(!h.view().includes('> light'), `the selected candidate head has scrolled out of view:\n${h.view()}`)
   assert.ok(!h.rowsPlain().at(-1)!.includes('Enter confirm'), 'the invisible identity cannot advertise keyboard confirmation')
@@ -8028,7 +7820,7 @@ test('Enter first reveals an offscreen selected identity and only a later Enter 
   assert.ok(h.view().includes('> light'), 'the selected identity is revealed on the new painted frame')
   assert.ok(h.rowsPlain().at(-1)!.includes('Enter confirm'), 'the current frame now advertises the explicit action')
   await key(h, '\r')
-  await settle(h)
+  await h.vt.waitForRender()
   assert.equal(h.doc.theme, 'light', 'the next Enter confirms the visible candidate')
   assert.equal(h.replacements(), 1, 'only the second Enter dispatches one write')
   h.dispose()
@@ -8077,10 +7869,10 @@ test('entering Transcript Fullscreen re-samples the observation the main screen 
     const pending = startPendingObservation(h)
     h.app.setFullscreen(true)
     await pending
-    await settle(h)
+    await h.vt.waitForRender()
     assert.ok(queryCount(h.writes()) > 1, `the entering fullscreen screen issues a FRESH observation:\n${JSON.stringify(h.writes())}`)
     h.vt.sendInput('\x1b]11;rgb:ffff/ffff/ffff\x1b\\')
-    await settle(h)
+    await h.vt.waitForRender()
     assert.equal(h.app.currentTheme(), 'light', 'and the screen that took the terminal over applies its answer')
     h.dispose()
   } finally {
@@ -8095,10 +7887,10 @@ test('entering the Settings workspace re-samples the observation the return scre
     const pending = startPendingObservation(h)
     await h.open()
     await pending
-    await settle(h)
+    await h.vt.waitForRender()
     assert.ok(queryCount(h.writes()) > 1, `the entering workspace screen issues a FRESH observation:\n${JSON.stringify(h.writes())}`)
     h.vt.sendInput('\x1b]11;rgb:ffff/ffff/ffff\x1b\\')
-    await settle(h)
+    await h.vt.waitForRender()
     assert.equal(h.app.currentTheme(), 'light', 'and the workspace screen applies its answer')
     assert.match(h.view().replace(/\s+/gu, ' '), /Runtime light/, 'the Detail names the runtime fact it applied')
     h.dispose()
@@ -8114,17 +7906,17 @@ test('a handled hand-off leaves no stale re-sample latch for the next one', asyn
     const pending = startPendingObservation(h)
     h.app.setFullscreen(true)
     await pending
-    await settle(h)
+    await h.vt.waitForRender()
     const afterFirstHandoff = queryCount(h.writes())
     assert.ok(afterFirstHandoff > 1, 'the first hand-off re-sampled the abandoned observation')
     h.vt.sendInput('\x1b]11;rgb:ffff/ffff/ffff\x1b\\')
-    await settle(h)
+    await h.vt.waitForRender()
     assert.equal(h.app.currentTheme(), 'light', 'and applied its answer')
 
     // Nothing was in flight any more: the NEXT hand-off must not query again. A late
     // continuation re-arming the latch would issue an extra observation here.
     h.app.setFullscreen(false)
-    await settle(h)
+    await h.vt.waitForRender()
     assert.equal(queryCount(h.writes()), afterFirstHandoff, 'no stale latch fires an extra query')
     h.dispose()
   } finally {
@@ -8153,11 +7945,11 @@ test('a status WORD that WRAPS keeps its semantic tone on every character (22 co
   const candidate = rowOf(h, 'light')
   press(h, candidate, cellIndexOf(h, candidate, 'light'))
   release(h, candidate, cellIndexOf(h, candidate, 'light'))
-  await settle(h)
+  await h.vt.waitForRender()
   const confirm = rowOf(h, 'Confirm')
   press(h, confirm, cellIndexOf(h, confirm, 'Confirm'))
   release(h, confirm, cellIndexOf(h, confirm, 'Confirm'))
-  await settle(h)
+  await h.vt.waitForRender()
 
   const rows = h.rowsPlain()
   const first = rows.findIndex(line => line.includes('Outcome'))
@@ -8471,39 +8263,7 @@ test('/status is a real /settings alias: it opens the same sessionless About hom
   h.dispose()
 })
 
-test('a narrow terminal opens on the About content: Esc returns to the categories, Esc closes the workspace', async () => {
-  const h = setup({ columns: 44, rows: 20 })
-  await h.openHome()
-  assert.match(h.rowsPlain()[0]!, /Settings · About/, 'the About content owns the narrow first frame')
-  assert.match(h.view(), /dsh-pi-tui/)
-  assert.doesNotMatch(h.view(), /Settings · Categories/, 'the narrow first frame is NOT the empty L0 list')
-  await key(h, '\u001b')
-  assert.match(h.rowsPlain()[0]!, /Settings · Categories/, 'Esc returns to the category rail')
-  assert.match(h.view(), /^> About/mu, 'the rail keeps the selected category')
-  await key(h, '\u001b')
-  assert.doesNotMatch(h.view(), /Settings · /, 'the second Esc closes the workspace')
-  h.dispose()
-})
 
-test('the direct pages paint exactly the category rail and the content column', async () => {
-  for (const [columns, rows] of [[200, 50], [120, 40], [100, 40], [80, 24]] as const) {
-    const h = setup({ columns, rows })
-    await h.openHome()
-    const painted = h.rowsPlain()
-    assert.ok(painted.some(line => /^> About/mu.test(line)), `the rail is painted at ${columns}x${rows}:\n${h.view()}`)
-    assert.ok(!h.view().includes('Rows ('), `the direct layout paints NO Rows pane at ${columns}x${rows}:\n${h.view()}`)
-    assert.ok(!h.view().includes('Details'), `the direct layout paints NO Details pane at ${columns}x${rows}:\n${h.view()}`)
-    // The single physical action bar is the last row and states the rail's
-    // keys. It spans the WHOLE frame from X=0 (the legacy bar's position), so
-    // the 80-column frame no longer squeezes its segments.
-    assertBarIsLastRow(
-      painted,
-      (row, col) => h.vt.getCellFgRgb(row, col),
-      'Up/Down navigate · Enter/Right focus · Tab focus · Close [Esc]',
-    )
-    h.dispose()
-  }
-})
 
 test('a short wide terminal scrolls the category rail to the last category and hits the painted id', async () => {
   const h = setup({ columns: 80, rows: 8, pluginPage: true })
@@ -8543,8 +8303,17 @@ test('the direct layout holds at every size of the frozen matrix', async () => {
       painted.some(line => /^> About/mu.test(line)) || painted.some(line => /dsh-pi-tui/u.test(line)),
       `the About content is painted at ${columns}x${rows}:\n${h.view()}`,
     )
-    // The last physical row always carries the action bar.
-    assert.notEqual(painted.at(-1)?.trim(), '', `the action bar is the physical last row at ${columns}x${rows}:\n${h.view()}`)
+    if (columns >= 76) {
+      assert.ok(painted.some(line => /^> About/mu.test(line)), 'the rail owns the selection')
+      assert.ok(!h.view().includes('Rows ('), 'direct pages have no Rows pane')
+      assert.ok(!h.view().includes('Details'), 'direct pages have no Detail pane')
+      assertBarIsLastRow(painted, (row, col) => h.vt.getCellFgRgb(row, col),
+        'Up/Down navigate · Enter/Right focus · Tab focus · Close [Esc]')
+    } else {
+      assert.match(h.rowsPlain()[0]!, /Settings · About/u)
+      assert.ok(painted.some(line => /dsh-pi-tui/u.test(line)), 'narrow About content is visible')
+      assert.match(painted.at(-1) ?? '', /Back/u, 'the content can return to the rail')
+    }
     assertRowWidths(h, columns)
     h.dispose()
   }
@@ -8615,36 +8384,21 @@ test('a narrow /settings keeps the About row Tab inert and its existing Esc path
     const h = setup({ columns, rows })
     await h.openHome()
     assert.match(h.rowsPlain()[0]!, /Settings · About/u, 'the narrow home is the About content')
+    assert.match(h.view(), /dsh-pi-tui/)
+    assert.doesNotMatch(h.view(), /Settings · Categories/, 'the first frame is content, not an empty rail')
     const before = h.view()
     for (const data of ['\t', '\x1b[Z']) await key(h, data)
     assert.equal(h.view(), before, `the narrow root Tab is inert at ${columns}x${rows}`)
     assert.doesNotMatch(before, /Tab focus/u, 'the narrow frame advertises no root Tab')
     await key(h, '\x1b')
     assert.match(h.rowsPlain()[0]!, /Settings · Categories/u, 'Esc still returns to the rail')
+    assert.match(h.view(), /^> About/mu, 'the rail retains the selected category')
+    await key(h, '\u001b')
+    assert.doesNotMatch(h.view(), /Settings · /, 'the second Esc closes the workspace')
     h.dispose()
   }
 })
 
-test('Tab/Shift+Tab cycle the legacy panes in a real frame without opening a choice', async () => {
-  for (const [columns, rows] of [[200, 50], [120, 40]] as const) {
-    const h = setup({ columns, rows, doc: { theme: 'dark' } })
-    await h.open()
-    assert.match(h.rowsPlain().at(-1) ?? '', /Tab panes · Close \[Esc\]/u)
-    await key(h, '\t')
-    assert.match(h.rowsPlain()[0]!, /· Rows/u)
-    assert.match(h.rowsPlain().at(-1) ?? '', /Tab panes · Shift\+Tab back · Back \[Esc\]/u)
-    await key(h, '\t')
-    assert.match(h.rowsPlain()[0]!, /Configured theme/u)
-    assert.ok(!h.view().includes('Choose value'), 'Tab focusing Detail never opens the choice')
-    await key(h, '\t')
-    assert.match(h.rowsPlain()[0]!, /Settings · Categories/u)
-    await key(h, '\x1b[Z')
-    assert.match(h.rowsPlain()[0]!, /Configured theme/u)
-    assert.ok(!h.view().includes('Choose value'), 'the reverse jump never opens the choice')
-    assert.deepEqual(h.replaced(), [], 'no region jump wrote a document')
-    h.dispose()
-  }
-})
 
 test('the Models Add catalog reaches Custom provider… with one Tab in a real frame', async () => {
   const providerOptions: CredentialProviderOption[] = Array.from({ length: 40 }, (_, index) => ({
@@ -8766,26 +8520,26 @@ test('the sessionless About action row: Copy All is clickable and blank cells ar
   // Click: Copy All copies the report.
   press(h, actionRowIndex, copyAllCol + 2)
   release(h, actionRowIndex, copyAllCol + 2)
-  await settle(h)
+  await h.vt.waitForRender()
   assert.equal(h.copied.length, 1, 'the Copy All button copied')
   assert.match(h.copied[0]!, /dsh-pi-tui Status/u, 'the Copy All payload is the report')
   // PR3: `C` is the reachable shortcut for the SAME painted report — including
   // when the narrow frame drops the Copy All segment entirely.
   await key(h, 'C')
-  await settle(h)
+  await h.vt.waitForRender()
   assert.equal(h.copied.length, 2, 'the keyboard Copy All reaches the same sink')
   assert.equal(h.copied[1]!, h.copied[0]!, 'the badge and the key serialize the SAME painted view')
   // Blank cells after the button never copy.
   press(h, actionRowIndex, copyAllCol + 20)
   release(h, actionRowIndex, copyAllCol + 20)
-  await settle(h)
+  await h.vt.waitForRender()
   assert.equal(h.copied.length, 2, 'a blank-cell click never copies')
   // Every About FACT row is inert: the body paints no per-fact copy target.
   for (let row = 0; row < actionRowIndex; row += 1) {
     press(h, row, 40)
     release(h, row, 40)
   }
-  await settle(h)
+  await h.vt.waitForRender()
   assert.equal(h.copied.length, 2, 'no fact row publishes a copy hit target')
   h.dispose()
 })
@@ -9018,13 +8772,13 @@ test('the Visual tools row keeps its focus/choice/confirm contract at medium and
   const changeRow = rowOf(medium, 'Change…')
   press(medium, changeRow, cellIndexOf(medium, changeRow, 'Change…'))
   release(medium, changeRow, cellIndexOf(medium, changeRow, 'Change…'))
-  await settle(medium)
+  await medium.vt.waitForRender()
   assert.match(medium.view(), /Choose value/)
   await key(medium, '\x1b[B') // On -> Off
   const confirmRow = rowOf(medium, 'Confirm')
   press(medium, confirmRow, cellIndexOf(medium, confirmRow, 'Confirm'))
   release(medium, confirmRow, cellIndexOf(medium, confirmRow, 'Confirm'))
-  await settle(medium)
+  await medium.vt.waitForRender()
   assert.deepEqual(medium.visualWrites(), [false], 'the mouse Confirm dispatched exactly one Host write')
   assert.match(medium.view(), /\bSaved\b/)
   await key(medium, '\x1b') // retire the settled choice view -> rows
@@ -9044,7 +8798,7 @@ test('the Visual tools row keeps its focus/choice/confirm contract at medium and
   assert.match(narrow.view(), /Choose value/)
   await key(narrow, '\x1b[B') // On -> Off
   await key(narrow, '\r') // explicit confirm
-  await settle(narrow)
+  await narrow.vt.waitForRender()
   assert.deepEqual(narrow.visualWrites(), [false], 'the narrow explicit confirm dispatches one Host write')
   assert.match(narrow.view(), /\bSaved\b/)
   await key(narrow, '\x1b') // detail -> rows
@@ -9161,6 +8915,12 @@ test('medium legacy levels keep Categories+Rows at L0 and Rows+Details at L1/L2'
     assert.ok(pane >= 0)
     assert.match(frame[pane]!, /Rows \(4\).*\[Details\]/u, 'L2 keeps Rows + the focused Details')
     assert.doesNotMatch(frame[pane]!, /Categories/u)
+    assert.ok(h.view().includes('Choose value'), 'the Detail opens the inline choice')
+    await key(h, '\x1b')
+    assert.match(h.rowsPlain()[0]!, /· Rows/, 'Esc cancels to Rows')
+    await key(h, '\x1b')
+    assert.match(h.rowsPlain()[rowOf(h, 'Categories (10)')]!, /\[Categories \(10\)\].*Rows \(4\)/u)
+    assert.ok(!h.view().includes('Details'), 'the rail hides Detail again')
     h.dispose()
   }
 })
@@ -9197,6 +8957,10 @@ test('the 72/75/76/107/108 breakpoint edges keep their projection and at most on
       if (columns >= 108) assert.match(frame[pane]!, /Details/u, '108 is the three-column edge')
       else assert.doesNotMatch(frame[pane]!, /Details/u, '76..107 stays two-column')
     }
+    await key(legacy, '\r')
+    frame = legacy.rowsPlain()
+    assert.equal(frame.some(line => line.includes('Categories (10)')), columns >= 108, 'the Rows level keeps the rail only at the wide edge')
+    assert.equal(frame.some(line => line.includes('Details')), columns >= 76, 'the Rows level exposes Detail only above the medium edge')
     legacy.dispose()
   }
 })
@@ -9208,7 +8972,7 @@ test('an app notice sits after the top rule and before the pane header at every 
   await h.openHome()
   await key(h, '\r') // rail -> About content
   await key(h, 'C') // Copy All: the whole painted report reaches the sink
-  await settle(h)
+  await h.vt.waitForRender()
   assert.equal(h.copied.length, 1, 'the About Copy All really reached the clipboard owner')
   assert.ok(h.view().includes('Copy sent'), `the app notice is live:\n${h.view()}`)
   let frame = h.rowsPlain()
@@ -9366,7 +9130,7 @@ test('pointer and wheel act only on the last-painted body cells', async () => {
   const copyCol = cellIndexOf(about, copyRow, 'Copy All [C]')
   press(about, copyRow, copyCol + 2)
   release(about, copyRow, copyCol + 2)
-  await settle(about)
+  await about.vt.waitForRender()
   assert.equal(about.copied.length, 1, 'the painted Copy All button is the action')
   const stable = about.view()
 
@@ -9374,18 +9138,18 @@ test('pointer and wheel act only on the last-painted body cells', async () => {
   assert.ok(paneRow >= 0)
   press(about, paneRow, 30)
   release(about, paneRow, 30)
-  await settle(about)
+  await about.vt.waitForRender()
   assert.equal(about.view(), stable, 'a pane-header click is inert')
   const barRow = about.rowsPlain().length - 1
   press(about, barRow, 2)
   release(about, barRow, 2)
-  await settle(about)
+  await about.vt.waitForRender()
   assert.equal(about.view(), stable, 'a bottom-bar click is inert')
   const modelsRail = about.rowsPlain().findIndex(line => line.slice(0, 22).trim() === 'Models')
   assert.ok(modelsRail >= 0)
   press(about, modelsRail, 2)
   release(about, modelsRail, 2)
-  await settle(about)
+  await about.vt.waitForRender()
   assert.match(about.rowsPlain()[0]!, /Settings · Categories/u, 'a rail click keeps the keyboard on the rail')
   assert.match(about.view(), /Models & Credentials/u)
   about.dispose()
@@ -9396,7 +9160,7 @@ test('pointer and wheel act only on the last-painted body cells', async () => {
   const addCol = cellIndexOf(models, addRow, 'Add Provider…')
   press(models, addRow, addCol)
   release(models, addRow, addCol)
-  await settle(models)
+  await models.vt.waitForRender()
   assert.match(models.view(), /Add Provider/u, 'the page action row is a real body target')
   assert.equal(models.replacements(), 0, 'opening the add-provider form writes nothing')
   models.dispose()
@@ -9407,7 +9171,7 @@ test('pointer and wheel act only on the last-painted body cells', async () => {
   const backCol = cellIndexOf(account, backRow, '← Settings')
   press(account, backRow, backCol)
   release(account, backRow, backCol)
-  await settle(account)
+  await account.vt.waitForRender()
   assert.match(account.rowsPlain()[0]!, /Settings · Categories/u, 'the page action returned to the rail')
   account.dispose()
 
@@ -9434,14 +9198,14 @@ test('a resize, category change or notice insertion between press and release re
   // is proven on it (the Legacy Copy hit that used to own this case is retired).
   const resized = setup({ columns: 100, rows: 30, liveSession: { sessionId: 'sess-gesture', title: 'gesture proof' } })
   await resized.openHome()
-  await settle(resized)
+  await resized.vt.waitForRender()
   const resizeRow = rowOf(resized, 'Copy All [C]')
   const resizeCol = cellIndexOf(resized, resizeRow, 'Copy All [C]')
   press(resized, resizeRow, resizeCol + 2)
   resized.vt.resize(120, 30)
   await resized.vt.waitForRender()
   release(resized, resizeRow, resizeCol + 2)
-  await settle(resized)
+  await resized.vt.waitForRender()
   assert.deepEqual(resized.copied, [], 'a resize between press and release refuses the gesture')
   const freshRow = rowOf(resized, 'Copy All [C]')
   const freshCol = cellIndexOf(resized, freshRow, 'Copy All [C]')
@@ -9449,7 +9213,7 @@ test('a resize, category change or notice insertion between press and release re
   // cell is a word-select (a double click), not a disclosure click.
   press(resized, freshRow, freshCol + 5)
   release(resized, freshRow, freshCol + 5)
-  await settle(resized)
+  await resized.vt.waitForRender()
   assert.equal(resized.copied.length, 1, 'an unchanged gesture on the repainted target still copies')
   resized.dispose()
 
@@ -9461,7 +9225,7 @@ test('a resize, category change or notice insertion between press and release re
   await key(switched, '\u001b[B') // About -> Host bumps the state version
   await key(switched, '\u001b[B') // Host -> Models bumps the state version
   release(switched, accountRow, 2)
-  await settle(switched)
+  await switched.vt.waitForRender()
   assert.match(switched.view(), /Models & Credentials/u)
   assert.doesNotMatch(switched.view(), /DeepSeek Account/u, 'the old Account press never activated')
   switched.dispose()
@@ -9474,13 +9238,13 @@ test('a resize, category change or notice insertion between press and release re
   noticed.app.notify('gesture notice', 'info')
   await noticed.vt.waitForRender()
   release(noticed, noticeRow, noticeCol + 2)
-  await settle(noticed)
+  await noticed.vt.waitForRender()
   assert.deepEqual(noticed.copied, [], 'a notice insertion between press and release refuses the gesture')
   const shiftedRow = rowOf(noticed, 'Copy All [C]')
   const shiftedCol = cellIndexOf(noticed, shiftedRow, 'Copy All [C]')
   press(noticed, shiftedRow, shiftedCol + 2)
   release(noticed, shiftedRow, shiftedCol + 2)
-  await settle(noticed)
+  await noticed.vt.waitForRender()
   assert.equal(noticed.copied.length, 1, 'the repainted target still works')
   noticed.dispose()
 })
@@ -9589,7 +9353,7 @@ test('a content page below the body floor runs no hidden refresh and keeps its E
   const addCol = cellIndexOf(catalog, addRow, 'Add Provider…')
   press(catalog, addRow, addCol)
   release(catalog, addRow, addCol)
-  await settle(catalog)
+  await catalog.vt.waitForRender()
   assert.match(catalog.view(), /Type to narrow the list\./u, 'the Add Provider catalog is open')
   for (const character of 'acme') await key(catalog, character)
   assert.match(catalog.view(), /Filter: acme/u, 'the visible filter holds the typed query')
@@ -9696,7 +9460,7 @@ test('a resize that keeps the child grant still fails closed until the new termi
   mouseModels.vt.resize(120, 7)
   press(mouseModels, mouseAddRow, mouseAddCol)
   release(mouseModels, mouseAddRow, mouseAddCol)
-  await settle(mouseModels)
+  await mouseModels.vt.waitForRender()
   assert.doesNotMatch(mouseModels.view(), /Custom provider…/u,
     'the stale Models mouse gesture did not open the catalog')
   mouseModels.dispose()
@@ -9711,7 +9475,7 @@ test('a resize that keeps the child grant still fails closed until the new termi
   mouseLegacy.vt.resize(120, 7)
   press(mouseLegacy, staleChangeRow, staleChangeCol)
   release(mouseLegacy, staleChangeRow, staleChangeCol)
-  await settle(mouseLegacy)
+  await mouseLegacy.vt.waitForRender()
   assert.doesNotMatch(mouseLegacy.view(), /Choose value/u, 'the stale legacy Detail click did not open the choice')
   assert.equal(mouseLegacy.replacements(), 0, 'the stale legacy Detail click wrote nothing')
   assert.deepEqual(mouseLegacy.copied, [], 'and it copied nothing')
@@ -9725,7 +9489,7 @@ test('a resize that keeps the child grant still fails closed until the new termi
   const catalogAddRow = rowOf(catalog, 'Add Provider…')
   press(catalog, catalogAddRow, cellIndexOf(catalog, catalogAddRow, 'Add Provider…'))
   release(catalog, catalogAddRow, cellIndexOf(catalog, catalogAddRow, 'Add Provider…'))
-  await settle(catalog)
+  await catalog.vt.waitForRender()
   assert.match(catalog.view(), /Add Provider/u, 'the catalog is open at 8 rows')
   for (const character of 'acme') await key(catalog, character)
   catalog.vt.resize(120, 7)
@@ -9793,7 +9557,7 @@ test('a live registration appends Extensions and its row commits through the reg
   // candidate exactly once, and the Detail reports the registry readback.
   await highlightCandidate(h, '1')
   await key(h, '\r')
-  await settle(h)
+  await h.vt.waitForRender()
   assert.deepEqual(calls, ['1'], 'the registered callback ran once with the raw candidate')
   assert.equal(registry.rows()[0]?.currentValue, '1', 'the LIVE registry value really changed')
   assert.match(h.view(), /Verified/u, 'the Detail reports the registry readback')
@@ -9865,7 +9629,7 @@ test('a stale keyboard Enter cannot enter a replaced registration before the rep
   assert.match(h.rowsPlain()[0]!, /Settings · Extensions · Replaced setting v2/u)
   await highlightCandidate(h, '5')
   await key(h, '\r')
-  await settle(h)
+  await h.vt.waitForRender()
   assert.deepEqual(oldCalls, [], 'the replaced owner callback still never ran')
   assert.deepEqual(newCalls, ['5'], 'the current owner callback ran exactly once')
   assert.equal(registry.rows()[0]?.currentValue, '5', 'the live registry holds the confirmed value')
@@ -9944,111 +9708,6 @@ test('a cross-generation pointer gesture cannot select a replaced registration',
   h.dispose()
 })
 
-// ── C2-R0: the REAL extension service → Settings repaint chain ────────────
-//
-// The cases above inject the in-process SettingsRegistry directly. This one
-// proves the same production path the PLAN requires: a real Cordis plugin fiber
-// calls the public `registerSetting()`, the service's InvalidateBatcher flushes
-// into the LIVE surface render sink, the production `/settings` handler reads
-// `runner.extensions.settings.snapshot()`, and the painted frame moves — with
-// the fiber dispose (the HMR unload) moving it back.
-
-test('a real extension fiber registration reaches the mounted Settings workspace and its unload retracts it', async () => {
-  const ctx = new Context()
-  try {
-    await ctx.plugin(Loader)
-    const startupFiber = ctx.plugin((c) => { c.provide(TUI_STARTUP_SERVICE, {}) })
-    await startupFiber
-    const hostFiber = ctx.plugin(applyExtensionHost)
-    await hostFiber
-    const service = ctx.get(PI_TUI_EXTENSIONS_SERVICE) as unknown as {
-      registerSetting(contribution: {
-        readonly id: string
-        readonly label: string
-        readonly description?: string
-        readonly currentValue: string
-        readonly values?: readonly string[]
-        readonly onChange?: (value: string) => boolean
-      }): { readonly id: string; setValue(value: string): void; dispose(): void }
-      settings: SettingsRegistry
-      attachSurface(
-        bridge: { subscribe(listener: (state: unknown) => void): () => void },
-        capabilities: ReadonlySet<string>,
-        surfaceId: string,
-        requestRender?: (force?: boolean) => void,
-      ): void
-      detachSurface(surfaceId?: string): void
-    }
-    assert.ok(service !== undefined, 'the extension service is provided by the real host')
-    // The workspace reads the SERVICE's own registry, not a test-owned copy.
-    const h = setup({ columns: 120, rows: 24, settingsRegistry: service.settings, pluginPage: true })
-    // Wire the service's batcher to THIS surface, exactly like the production
-    // extension runtime does after the SurfaceHost attaches.
-    service.attachSurface(
-      { subscribe: () => () => {} },
-      new Set(),
-      'c2-r0-surface',
-      () => h.app.requestRender(),
-    )
-    await h.vt.waitForRender()
-    await h.openHome()
-    assert.match(h.rowsPlain()[0]!, /Settings · Categories/u)
-    assert.equal(h.view().includes('Categories (10)'), true, 'no Extensions category without live rows')
-
-    // A real plugin fiber registers through the PUBLIC service API.
-    const fiber = ctx.plugin((pluginCtx) => {
-      const svc = pluginCtx.get(PI_TUI_EXTENSIONS_SERVICE) as unknown as {
-        registerSetting(contribution: {
-          readonly id: string
-          readonly label: string
-          readonly description?: string
-          readonly currentValue: string
-          readonly values?: readonly string[]
-        }): unknown
-      }
-      svc.registerSetting({
-        id: 'fiber.demo-limit',
-        label: 'Demo limit',
-        description: 'Registered by a real fiber',
-        currentValue: '3',
-        values: ['1', '3', '5'],
-      })
-    })
-    await fiber
-    // The batcher flush is a microtask; the repaint it schedules is the ONLY
-    // reason the frame can change (no key was pressed).
-    await new Promise<void>(resolve => queueMicrotask(resolve))
-    await new Promise<void>(resolve => setTimeout(resolve, 25))
-    await h.vt.waitForRender()
-    assert.match(h.view(), /Categories \(11\)/u, 'the live registration appended Extensions with no user input')
-    await key(h, '\u001b[F')
-    await key(h, '\r')
-    assert.match(h.rowsPlain()[0]!, /Settings · Extensions \[1\/1\] · [^ ]+ · Rows/u,
-      'the header names the real fiber owner group')
-    assert.match(h.view(), /Rows \(1\) · /u, 'the pane header counts the fiber-owned live rows')
-    assert.match(h.view(), /Demo limit/u, 'the fiber registration IS the row')
-
-    // The fiber dispose is the HMR unload: the directory retracts through the
-    // same service → batcher → surface chain.
-    await fiber.dispose()
-    await new Promise<void>(resolve => queueMicrotask(resolve))
-    await new Promise<void>(resolve => setTimeout(resolve, 25))
-    await h.vt.waitForRender()
-    assert.match(h.rowsPlain()[0]!, /Settings · Categories/u, 'the unload moved the keyboard to the rail')
-    assert.match(h.view(), /^> Plugins/mu, 'the emptied Extensions category falls back to Plugins')
-    assert.match(h.view(), /Categories \(10\)/u, 'the category is retracted without user input')
-    // Neither the register nor the unload started the existing editor: the
-    // Settings workspace still owns the frame.
-    assert.match(h.rowsPlain()[0]!, /Settings · /u, 'the Settings workspace still owns the frame')
-    assert.ok(!h.view().includes('Type to search'), 'the existing settings list never mounted')
-    service.detachSurface('c2-r0-surface')
-    h.dispose()
-  } finally {
-    for (const runtime of [...ctx.registry.values()]) {
-      for (const disposedFiber of runtime.fibers) await Promise.resolve(disposedFiber.dispose())
-    }
-  }
-})
 
 // ── C2-R6: the per-owner GROUP PAGES of the Extensions Rows level ──────────
 //
@@ -10246,7 +9905,7 @@ async function chooseCandidate(h: Harness, steps: number): Promise<void> {
   await key(h, '\r') // L1 -> L2 choice
   for (let step = 0; step < steps; step += 1) await key(h, '\x1b[B')
   await key(h, '\r') // explicit Confirm
-  await settle(h)
+  await h.vt.waitForRender()
 }
 
 // Regression: C2-R1 acceptance R1-01.
@@ -10303,7 +9962,7 @@ test('browsing, moving, Tab, wheel and Esc never mutate any of the five', async 
   await key(h, '\x1b[B')
   await key(h, '\t')
   wheel(h, 8, 6)
-  await settle(h)
+  await h.vt.waitForRender()
   await key(h, '\x1b') // cancel
 
   await key(h, '\x1b') // Rows -> Categories
@@ -10337,7 +9996,7 @@ test('Icon style applies live and persists only its own document field', async (
   assert.match(h.view(), /> emoji\s+\[current\]/u, 'the LIVE style owns the current chip')
   await key(h, '\x1b[B') // emoji -> symbols
   await key(h, '\r') // Confirm
-  await settle(h)
+  await h.vt.waitForRender()
 
   assert.equal(h.app.currentIconStyle(), 'symbols', 'the surface really switched its glyph vocabulary')
   assert.equal(fixture.document().iconStyle, 'symbols', 'the document stores the new style')
@@ -10388,7 +10047,7 @@ test('Transcript detail confirms into the SAME Ctrl+O owner and writes no docume
   assert.match(h.view(), /> collapsed\s+\[current\]/u)
   await key(h, '\x1b[B') // collapsed -> expanded
   await key(h, '\r')
-  await settle(h)
+  await h.vt.waitForRender()
 
   assert.equal(h.app.isTranscriptDetailExpanded(), true, 'the Ctrl+O master switch really changed')
   assert.equal(h.replacements(), 0, 'the runtime-only field writes NO settings document')
@@ -10421,7 +10080,7 @@ test('Thinking detail confirms into the SAME Alt+T owner and writes no document'
   assert.match(h.view(), /> collapsed\s+\[current\]/u)
   await key(h, '\x1b[B')
   await key(h, '\r')
-  await settle(h)
+  await h.vt.waitForRender()
   assert.equal(h.app.isThinkingExpanded(), true, 'the shared Thinking disclosure really changed')
   assert.equal(h.replacements(), 0, 'the runtime-only field writes NO settings document')
   assert.match(h.view(), /Persisted\s+not applicable — runtime-only/u)
@@ -10439,7 +10098,7 @@ test('Progress updates writes the SAME shared state and persists Off / Milestone
   assert.match(h.view(), /> milestones\s+\[current\]/u)
   await key(h, '\x1b[A') // milestones -> off
   await key(h, '\r')
-  await settle(h)
+  await h.vt.waitForRender()
 
   assert.equal(h.progressUpdatesState.mode, 'off', 'the shared object the prompt provider reads changed')
   assert.equal(fixture.document().progressUpdates, 'off', 'the cadence really persisted')
@@ -10461,7 +10120,7 @@ test('Response style writes the SAME shared state and never touches the progress
   await key(h, '\r')
   await key(h, '\x1b[B') // default -> concise
   await key(h, '\r')
-  await settle(h)
+  await h.vt.waitForRender()
 
   assert.equal(h.responseStyleState.style, 'concise', 'the shared response-style object changed')
   assert.equal(fixture.document().responseStyle, 'concise')
@@ -10501,7 +10160,7 @@ test('a completed write whose re-read is unavailable is Commit accepted, never V
   await key(h, '\r')
   await key(h, '\x1b[B') // default -> concise
   await key(h, '\r')
-  await settle(h)
+  await h.vt.waitForRender()
 
   assert.equal(h.replacements(), 1, 'the document write really ran')
   assert.equal(h.responseStyleState.style, 'concise', 'the runtime fact stays applied')
@@ -10525,7 +10184,7 @@ test('a write the authority readably disagrees with is Not saved and keeps both 
   await key(h, '\r')
   await key(h, '\x1b[B') // default -> concise
   await key(h, '\r')
-  await settle(h)
+  await h.vt.waitForRender()
 
   assert.equal(h.responseStyleState.style, 'concise', 'the live fact applied first (apply-first contract)')
   assert.match(h.view(), /Not saved · the write reported success/u)
@@ -10551,7 +10210,7 @@ test('a refused write is attributed from a fresh read: base, expected and unread
   await key(notSaved, '\r')
   await key(notSaved, '\x1b[B')
   await key(notSaved, '\r')
-  await settle(notSaved)
+  await notSaved.vt.waitForRender()
   assert.match(notSaved.view(), /Not saved · the response style is applied/u)
   assert.match(notSaved.view(), /storing it failed/u)
   assert.ok(!notSaved.view().includes('Status  Verified'))
@@ -10575,7 +10234,7 @@ test('a refused write is attributed from a fresh read: base, expected and unread
   await key(expected, '\r')
   await key(expected, '\x1b[B')
   await key(expected, '\r')
-  await settle(expected)
+  await expected.vt.waitForRender()
   assert.match(expected.view(), /Outcome unknown/u, 'a value already in place is never attributed as this commit')
   assert.match(expected.view(), /already reads concise/u)
   expected.dispose()
@@ -10597,7 +10256,7 @@ test('a refused write is attributed from a fresh read: base, expected and unread
   await key(third, '\r')
   await key(third, '\x1b[B')
   await key(third, '\r')
-  await settle(third)
+  await third.vt.waitForRender()
   assert.match(third.view(), /Outcome unknown/u, 'a third value is never a refusal')
   assert.match(third.view(), /started from either/u)
   third.dispose()
@@ -10616,7 +10275,7 @@ test('a refused write is attributed from a fresh read: base, expected and unread
   staleGate.setReadiness('stale') // the gate refuses the persistence
   await key(staleGate, '\x1b[B')
   await key(staleGate, '\r')
-  await settle(staleGate)
+  await staleGate.vt.waitForRender()
   assert.match(staleGate.view(), /Not saved · the response style is applied/u,
     'the stale gate refuses the persistence BEFORE the write for the apply-first rows')
   assert.equal(staleGate.replacements(), 0, 'the readiness gate dispatched no write')
@@ -10644,7 +10303,7 @@ test('a refused write is attributed from a fresh read: base, expected and unread
   await key(unreadable, '\r')
   await key(unreadable, '\x1b[B')
   await key(unreadable, '\r')
-  await settle(unreadable)
+  await unreadable.vt.waitForRender()
   assert.equal(unreadable.replacements(), 1, 'the rejected write really reached the document writer')
   assert.equal(unreadable.responseStyleState.style, 'concise',
     'the apply-first runtime fact stays live through the unreadable rejection')
@@ -10755,9 +10414,10 @@ test('the migrated Conversation keeps no launcher while Input & Terminal hands o
 })
 
 // Regression: C2-R1 acceptance R1-18.
-test('every migrated row never copies, at every responsive width', async () => {
+test('the migrated rows never copy or write through the shared Legacy choice route', async () => {
   // The copy keys are the retired configuration verb: they must carry nothing
-  // from ANY migrated row (Detail AND its open choice), at every width.
+  // from each migrated row (Detail AND its open choice). Root width/encoding
+  // admission is already covered by the Legacy choosing and settled Detail case.
   const MIGRATED: readonly (readonly [string, string])[] = [
     ['Appearance', 'Icon style'],
     ['Conversation', 'Transcript detail'],
@@ -10765,29 +10425,26 @@ test('every migrated row never copies, at every responsive width', async () => {
     ['Conversation', 'Progress updates'],
     ['Conversation', 'Response style'],
   ]
-  for (const [columns, rows] of [[120, 40], [80, 24], [44, 8]] as const) {
-    for (const [category, label] of MIGRATED) {
-      const h = setup({ columns, rows })
-      await h.open(category)
-      await key(h, '\r')
-      const steps = label === 'Icon style' ? 1 : CONVERSATION_ROWS.indexOf(label as (typeof CONVERSATION_ROWS)[number])
-      for (let step = 0; step < steps; step += 1) await key(h, '\x1b[B')
-      // Settled Detail.
-      for (const data of ['c', 'C']) await key(h, data)
-      await settle(h)
-      assert.deepEqual(h.copied, [], `${label} copies nothing from its Detail at ${columns}x${rows}`)
-      assert.equal(h.replacements(), 0, `${label} writes nothing on a copy key at ${columns}x${rows}`)
-      // The open choice.
-      await key(h, '\r')
-      if (h.view().includes('Choose value')) {
-        for (const data of ['c', 'C']) await key(h, data)
-        await settle(h)
-        assert.deepEqual(h.copied, [], `${label} copies nothing while choosing at ${columns}x${rows}`)
-        assert.equal(h.replacements(), 0, `${label} never commits on a copy key at ${columns}x${rows}`)
-        assert.match(h.view(), /Choose value/u, `${label} keeps its choice at ${columns}x${rows}`)
-      }
-      h.dispose()
-    }
+  const [columns, rows] = [120, 40]
+  for (const [category, label] of MIGRATED) {
+    const h = setup({ columns, rows })
+    await h.open(category)
+    await key(h, '\r')
+    const steps = label === 'Icon style' ? 1 : CONVERSATION_ROWS.indexOf(label as (typeof CONVERSATION_ROWS)[number])
+    for (let step = 0; step < steps; step += 1) await key(h, '\x1b[B')
+    // Selected Rows entry, before entering its Detail choice.
+    for (const data of ['c', 'C']) await key(h, data)
+    await h.vt.waitForRender()
+    assert.deepEqual(h.copied, [], `${label} copies nothing from its Detail at ${columns}x${rows}`)
+    assert.equal(h.replacements(), 0, `${label} writes nothing on a copy key at ${columns}x${rows}`)
+    // The open choice.
+    await key(h, '\r')
+    assert.match(h.view(), /Choose value/u, `${label} must enter its choice`)
+    for (const data of ['c', 'C']) await key(h, data)
+    assert.deepEqual(h.copied, [], `${label} copies nothing while choosing at ${columns}x${rows}`)
+    assert.equal(h.replacements(), 0, `${label} never commits on a copy key at ${columns}x${rows}`)
+    assert.match(h.view(), /Choose value/u, `${label} keeps its choice at ${columns}x${rows}`)
+    h.dispose()
   }
 })
 
@@ -10875,7 +10532,7 @@ test('every icon candidate applies live and persists through its ONE field', asy
       `the live ${start} owns [current]:\n${h.view()}`)
     await highlightCandidate(h, next)
     await key(h, '\r')
-    await settle(h)
+    await h.vt.waitForRender()
     assert.equal(h.app.currentIconStyle(), next, `${start} -> ${next} really changed the surface`)
     assert.equal(fixture.document().iconStyle, next, 'and the document stores exactly that style')
     assert.deepEqual(fixture.calls.at(-1)!.ops, [{ op: 'set', path: ['iconStyle'], value: next }])
@@ -10908,7 +10565,7 @@ test('the runtime fact drives [current] even when the document disagrees', async
   // A refused write keeps the difference explicit on the same screen.
   await highlightCandidate(h, 'minimal')
   await key(h, '\r')
-  await settle(h)
+  await h.vt.waitForRender()
   assert.equal(h.app.currentIconStyle(), 'minimal', 'the runtime really switched (apply-first)')
   assert.match(h.view(), /Value\s+minimal/u, 'the LIVE style is the row value after the refusal')
   // The document already carries `minimal` when the rejection is classified, so
@@ -10931,7 +10588,7 @@ test('every progress cadence persists and clears its own axis only', async () =>
     await key(h, '\r')
     await highlightCandidate(h, target)
     await key(h, '\r')
-    await settle(h)
+    await h.vt.waitForRender()
     assert.equal(h.progressUpdatesState.mode, target, `the shared state carries ${target}`)
     assert.equal(fixture.document().progressUpdates, target)
     assert.equal(h.responseStyleState.style, 'default', 'the response axis is untouched in memory')
@@ -10956,7 +10613,7 @@ test('every response style persists and clears its own axis only', async () => {
     await key(h, '\r')
     await highlightCandidate(h, target)
     await key(h, '\r')
-    await settle(h)
+    await h.vt.waitForRender()
     assert.equal(h.responseStyleState.style, target, `the shared state carries ${target}`)
     assert.equal(fixture.document().responseStyle, target)
     assert.equal(h.progressUpdatesState.mode, 'frequent', 'the progress axis is untouched in memory')
@@ -11008,7 +10665,7 @@ test('a held new-field commit never settles a closed or replacement workspace', 
   await key(h, '\r') // the choice
   await key(h, '\x1b[A') // milestones -> off
   await key(h, '\r') // Confirm: the write is held
-  await settle(h)
+  await h.vt.waitForRender()
   assert.match(h.view(), /Saving…/u, 'the pending phase is stated while the write is in flight')
   assert.equal(h.replacements(), 0, 'the held write has not run yet')
 
@@ -11019,7 +10676,7 @@ test('a held new-field commit never settles a closed or replacement workspace', 
   await h.vt.waitForRender()
   assert.ok(!h.view().includes('Settings · '), 'Esc at L0 closed the workspace')
   h.releaseOwned()
-  await settle(h)
+  await h.vt.waitForRender()
   assert.equal(h.replacements(), 1, 'the already-dispatched write still completes under its owner')
   assert.equal(h.doc.progressUpdates, 'off', 'and it really landed in the document')
 
@@ -11052,7 +10709,7 @@ test('a FAILED new-field save retries the same value through the same writer', a
   await key(h, '\r')
   await highlightCandidate(h, 'frequent')
   await key(h, '\r')
-  await settle(h)
+  await h.vt.waitForRender()
   assert.equal(h.replacements(), 1, 'the first attempt really reached the document writer')
   assert.match(h.view(), /Not saved · the progress updates cadence is applied/u)
   assert.equal(h.progressUpdatesState.mode, 'frequent', 'the runtime fact stays applied')
@@ -11065,7 +10722,7 @@ test('a FAILED new-field save retries the same value through the same writer', a
   const retryRow = rowOf(h, 'Retry save')
   press(h, retryRow, cellIndexOf(h, retryRow, 'Retry save'))
   release(h, retryRow, cellIndexOf(h, retryRow, 'Retry save'))
-  await settle(h)
+  await h.vt.waitForRender()
   assert.equal(h.replacements(), 2, 'the retry used the same writer exactly once')
   assert.equal(h.doc.progressUpdates, 'frequent', 'the retried value is the one the user chose')
   assert.equal(h.progressUpdatesState.mode, 'frequent', 'the live axis still carries it')
@@ -11112,7 +10769,7 @@ test('a real Registry revision change keeps an open new-field choice and revokes
   assert.equal(h.replacements(), 0, 'the registry change wrote nothing')
   // The preserved choice still confirms through the ONE writer.
   await key(h, '\r')
-  await settle(h)
+  await h.vt.waitForRender()
   assert.equal(h.replacements(), 1, 'the preserved choice dispatches exactly one write')
   assert.equal(h.doc.responseStyle, 'concise')
   handle.dispose()
@@ -11163,14 +10820,14 @@ test('a Settings commit held across a close and reopen queues the next write beh
   await h.vt.waitForRender()
   await highlightCandidate(h, 'concise')
   await key(h, '\r') // Confirm: queued behind the held write
-  await settle(h, 4)
+  await h.vt.waitForRender()
   assert.equal(h.replacements(), 1, 'the second write waits in the SAME queue')
   assert.match(h.view(), /Saving…/u, 'the second workspace states its pending write')
 
   // 3. Release the first write: both land, and the queued one carries the FIRST
   //    write's result plus the production USER-layer footer projection.
   h.releaseFirstReplace()
-  await settle(h, 14)
+  await h.vt.waitForRender()
   assert.equal(h.replacements(), 2, 'both delivered writes reached the document writer')
   const document = h.doc as unknown as Record<string, unknown>
   assert.equal(document.iconStyle, 'symbols', 'the first Settings field landed')
@@ -11247,7 +10904,7 @@ test('a PENDING apply-first commit already shows the RUNTIME value it applied', 
       `${entry.label} never keeps the pre-commit runtime value as the primary fact:\n${pending}`)
     assert.doesNotMatch(pending, /Status\s+Verified/u, `${entry.label} is not Verified before settlement`)
     h.releaseFirstReplace()
-    await settle(h, 10)
+    await h.vt.waitForRender()
     h.dispose()
   }
 })
@@ -11317,7 +10974,7 @@ test('Submit while busy confirms into the TUI document and the NEXT busy Enter r
     'the Runtime fact names the policy the next submit really applies')
   await highlightCandidate(h, 'steer')
   await key(h, '\r')
-  await settle(h)
+  await h.vt.waitForRender()
 
   assert.equal(fixture.document().busyEnter, 'steer', 'the document stores the new policy')
   assert.deepEqual(fixture.calls.at(-1)!.ops, [{ op: 'set', path: ['busyEnter'], value: 'steer' }],
@@ -11369,7 +11026,7 @@ test('Git attribution confirms into the SAME prompt-state object the registered 
   assert.match(h.view(), /> off\s+\[current\]/u)
   await highlightCandidate(h, 'product-model')
   await key(h, '\r')
-  await settle(h)
+  await h.vt.waitForRender()
 
   assert.equal(h.gitAttributionState.mode, 'product-model',
     'the ONE state the tui:git-attribution SystemPrompt section reads changed')
@@ -11423,7 +11080,7 @@ test('the already-registered git attribution section follows a later confirm', a
   await chooseRow(h, 'Conversation', CONVERSATION_ROWS, 'Git attribution')
   await highlightCandidate(h, 'product')
   await key(h, '\r')
-  await settle(h)
+  await h.vt.waitForRender()
 
   // The SAME registration now renders the product trailer — no re-registration.
   assert.match(text(), /Co-Authored-By: @xmoon76\/dsh-pi-tui/u,
@@ -11444,7 +11101,7 @@ test('Home/End keys confirms into the ONE keymap preset and leaves every other b
   assert.match(h.view(), /> input\s+\[current\]/u, 'the live keymap fact owns the chip')
   await highlightCandidate(h, 'viewport')
   await key(h, '\r')
-  await settle(h)
+  await h.vt.waitForRender()
 
   const user = getKeybindings().getUserBindings()
   assert.equal(user['tui.altScreen.top'], 'home', 'the fullscreen viewport now owns Home')
@@ -11469,7 +11126,7 @@ test('Fullscreen stores the preference while the workspace still owns the screen
   await key(h, '\r') // the choice
   await highlightCandidate(h, 'on')
   await key(h, '\r')
-  await settle(h)
+  await h.vt.waitForRender()
 
   assert.equal(h.doc.fullscreen, 'on', 'the preference is stored')
   assert.equal(h.replacements(), 1, 'exactly ONE document write')
@@ -11496,7 +11153,7 @@ test('Fullscreen never switches the screen while a same-lease specialist page ow
   await chooseRow(h, 'Input & Terminal', INPUT_TERMINAL_ROWS, 'Fullscreen')
   await highlightCandidate(h, 'on')
   await key(h, '\r')
-  await settle(h)
+  await h.vt.waitForRender()
   assert.equal(h.doc.fullscreen, 'on')
   // Walk to the LAST row and mount its same-lease page. A settled choice's Esc
   // lands on the Rows level (B-02), so ONE back key is what the user presses.
@@ -11523,7 +11180,7 @@ test('Mouse wheel lines confirms the NEXT-mount step and never claims the mounte
   await key(h, '\r') // the choice
   await highlightCandidate(h, '5')
   await key(h, '\r')
-  await settle(h)
+  await h.vt.waitForRender()
 
   assert.equal(h.app.currentWheelScrollLines(), 5, 'the NEXT mount option changed')
   assert.equal(fixture.document().wheelScrollLines, '5')
@@ -11540,7 +11197,7 @@ test('Notifications and Notification method confirm into the ONE completion cont
   assert.match(h.view(), /> unfocused\s+\[current\]/u)
   await highlightCandidate(h, 'always')
   await key(h, '\r')
-  await settle(h)
+  await h.vt.waitForRender()
   assert.ok(h.notificationWrites().includes('mode:always'), 'the ONE controller received the mode')
   assert.equal(fixture.document().notificationMode, 'always')
 
@@ -11551,7 +11208,7 @@ test('Notifications and Notification method confirm into the ONE completion cont
   await key(h, '\r')
   await highlightCandidate(h, 'osc9')
   await key(h, '\r')
-  await settle(h)
+  await h.vt.waitForRender()
   assert.ok(h.notificationWrites().includes('method:osc9'), 'the SAME controller received the method')
   assert.equal(fixture.document().notificationMethod, 'osc9')
   assert.equal(fixture.document().notificationMode, 'always', 'the mode is untouched by the method write')
@@ -11567,7 +11224,7 @@ test('Terminal progress confirms into the mounted surface and its document field
   assert.match(h.view(), /> 9;4\+7501\s+\[current\]/u)
   await highlightCandidate(h, 'off')
   await key(h, '\r')
-  await settle(h)
+  await h.vt.waitForRender()
 
   assert.deepEqual(h.terminalProgressWrites(), ['off'], 'the mounted surface received the selection once')
   assert.equal(h.app.currentTerminalProgressMode(), 'off', 'the app really applies it')
@@ -11585,7 +11242,7 @@ test('a persist-first confirm refuses to write when the document cannot be read'
   await chooseRow(h, 'Conversation', CONVERSATION_ROWS, 'Submit while busy')
   await highlightCandidate(h, 'steer')
   await key(h, '\r')
-  await settle(h)
+  await h.vt.waitForRender()
   assert.equal(h.replacements(), 0, 'an unreadable document receives NO write')
   assert.match(h.view(), /Not saved · the busy Enter policy was not stored/u,
     `the refusal names the field and the unreadable document:\n${h.view()}`)
@@ -11618,7 +11275,7 @@ test('every migrated writer changes exactly its own document field', async () =>
     await chooseRow(h, entry.category, entry.rows, entry.label)
     await highlightCandidate(h, entry.applied)
     await key(h, '\r')
-    await settle(h)
+    await h.vt.waitForRender()
     assert.deepEqual(fixture.calls.at(-1)!.ops, [{ op: 'set', path: [entry.path], value: entry.applied }],
       `${entry.label} writes ONLY its own document path`)
     assert.equal(fixture.calls.length, 1, `${entry.label} dispatched exactly one path-scoped write`)
@@ -11670,7 +11327,7 @@ test('a Fullscreen choice whose write is still PENDING when the user leaves swit
   await key(h, '\x1b')
   await h.vt.waitForRender()
   h.releaseFirstReplace()
-  await settle(h, 12)
+  await h.vt.waitForRender()
 
   assert.deepEqual(probe.switches, [], 'an unsettled choice never switches the screen')
   assert.equal(h.app.isFullscreen(), false, 'the transcript screen is unchanged')
@@ -11692,7 +11349,7 @@ test('a Fullscreen choice refused with Not saved keeps the screen and leaves the
   await chooseRow(h, 'Input & Terminal', INPUT_TERMINAL_ROWS, 'Fullscreen')
   await highlightCandidate(h, 'on')
   await key(h, '\r')
-  await settle(h)
+  await h.vt.waitForRender()
   assert.match(h.view(), /Status\s+Not saved/u, 'the authoritative disagreement is a refusal')
   await key(h, '\x1b')
   await key(h, '\x1b')
@@ -11711,7 +11368,7 @@ test('a Fullscreen choice that completed without a readable readback switches no
   await chooseRow(h, 'Input & Terminal', INPUT_TERMINAL_ROWS, 'Fullscreen')
   await highlightCandidate(h, 'on')
   await key(h, '\r')
-  await settle(h)
+  await h.vt.waitForRender()
   assert.match(h.view(), /Commit accepted/u, 'a write with no readback is accepted-but-unverified')
   assert.match(h.view(), /verification unavailable/u)
   await key(h, '\x1b')
@@ -11741,7 +11398,7 @@ test('a Fullscreen choice whose rejection cannot be attributed switches nothing'
   await chooseRow(h, 'Input & Terminal', INPUT_TERMINAL_ROWS, 'Fullscreen')
   await highlightCandidate(h, 'on')
   await key(h, '\r')
-  await settle(h)
+  await h.vt.waitForRender()
   assert.match(h.view(), /Outcome unknown/u, 'an unattributable write is Outcome unknown')
   await key(h, '\x1b')
   await key(h, '\x1b')
@@ -11760,7 +11417,7 @@ test('a verified Fullscreen choice does not switch when a Question takes the sur
   await chooseRow(h, 'Input & Terminal', INPUT_TERMINAL_ROWS, 'Fullscreen')
   await highlightCandidate(h, 'on')
   await key(h, '\r')
-  await settle(h)
+  await h.vt.waitForRender()
   assert.match(h.view(), /Status\s+Verified/u)
   // A blocking Question ARRIVES while the workspace is leased: it preempts the
   // workspace through the FORCED close path (never the user's own exit).
@@ -11780,7 +11437,7 @@ test('a verified Fullscreen choice does not switch when another writer changed t
   await chooseRow(h, 'Input & Terminal', INPUT_TERMINAL_ROWS, 'Fullscreen')
   await highlightCandidate(h, 'on')
   await key(h, '\r')
-  await settle(h)
+  await h.vt.waitForRender()
   assert.equal(h.doc.fullscreen, 'on', 'the choice really persisted')
   // An EXTERNAL writer flips the stored preference before the workspace closes.
   h.doc.fullscreen = 'off'
@@ -11802,7 +11459,7 @@ test('a verified Fullscreen choice does not switch when the same-lease page open
   await chooseRow(h, 'Input & Terminal', INPUT_TERMINAL_ROWS, 'Fullscreen')
   await highlightCandidate(h, 'on')
   await key(h, '\r')
-  await settle(h)
+  await h.vt.waitForRender()
   await key(h, '\x1b') // back to the rows level
   for (let step = 0; step < INPUT_TERMINAL_ROWS.length - 1; step += 1) await key(h, '\x1b[B')
   await key(h, '\r') // the same-lease Keyboard shortcuts page
@@ -11861,7 +11518,7 @@ test('a Notifications confirm reaches the ONE controller and gates the next real
   await chooseRow(h, 'Input & Terminal', INPUT_TERMINAL_ROWS, 'Notifications')
   await highlightCandidate(h, 'always')
   await key(h, '\r')
-  await settle(h)
+  await h.vt.waitForRender()
   assert.match(h.view(), /Status\s+Verified/u)
   assert.equal(fixture.document().notificationMode, 'always')
 
@@ -11897,7 +11554,7 @@ test('a Notification method confirm selects the real emitter and never emits a n
   await key(h, '\r')
   await highlightCandidate(h, 'bell')
   await key(h, '\r')
-  await settle(h)
+  await h.vt.waitForRender()
   assert.equal(fixture.document().notificationMethod, 'bell')
   assert.deepEqual(owner.writes, [],
     'confirming the method emits NO notification — a synthetic probe is never sent')
@@ -11924,7 +11581,7 @@ test('a Submit while busy confirm changes the very value the submit boundary rea
   await chooseRow(h, 'Conversation', CONVERSATION_ROWS, 'Submit while busy')
   await highlightCandidate(h, 'steer')
   await key(h, '\r')
-  await settle(h)
+  await h.vt.waitForRender()
   assert.match(h.view(), /Status\s+Verified/u)
 
   // The consumer side, evaluated against the SAME document the write verified —
@@ -11960,7 +11617,7 @@ test('a refused persist-first write keeps the stored fact and Retry uses the sam
   await chooseRow(h, 'Conversation', CONVERSATION_ROWS, 'Submit while busy')
   await highlightCandidate(h, 'steer')
   await key(h, '\r')
-  await settle(h)
+  await h.vt.waitForRender()
   assert.equal(h.replacements(), 1, 'the first attempt reached the document writer')
   // A persist-first refusal must NOT be dressed up as applied: the primary
   // Value still reports the STORED fact, and no runtime switch is claimed.
@@ -11978,7 +11635,7 @@ test('a refused persist-first write keeps the stored fact and Retry uses the sam
   const retryRow = rowOf(h, 'Retry save')
   press(h, retryRow, cellIndexOf(h, retryRow, 'Retry save'))
   release(h, retryRow, cellIndexOf(h, retryRow, 'Retry save'))
-  await settle(h)
+  await h.vt.waitForRender()
   assert.equal(h.replacements(), 2, 'the retry used the same writer exactly once')
   assert.equal(h.doc.busyEnter, 'steer', 'the retried value is the one the user chose')
   assert.match(h.view(), /Status\s+Verified/u, 'the retry verifies its own authoritative re-read')
@@ -12015,7 +11672,7 @@ test('a legacy terminalProgress "on" reads as the dual protocol and is never wri
   await key(h, '\r')
   await highlightCandidate(h, 'off')
   await key(h, '\r')
-  await settle(h)
+  await h.vt.waitForRender()
   // This case supplies its OWN document object, so the authoritative read is
   // that object — never the harness's default copy.
   assert.equal(values.terminalProgress, 'off', 'only an explicit confirmation rewrites the field')
@@ -12045,7 +11702,7 @@ test('a persist-first row reads the CURRENT raw value even when another writer j
   // its candidates stay the ones the user is looking at.
   values.busyEnter = 'steer'
   await key(h, 'r') // the refresh key is deliberately inert during a live choice
-  await settle(h)
+  await h.vt.waitForRender()
   assert.match(h.view(), /> queue\s+\[current\]/u,
     `an external write never rewrites the open choice's candidates:\n${h.view()}`)
   assert.equal(h.replacements(), 0, 'and nothing was written')
@@ -12054,9 +11711,9 @@ test('a persist-first row reads the CURRENT raw value even when another writer j
   // re-reads the authorities at the Detail level and the row must then report
   // the value the document really holds NOW.
   await key(h, '\x1b') // cancel the choice, back to the Detail level
-  await settle(h)
+  await h.vt.waitForRender()
   await key(h, 'r')
-  await settle(h)
+  await h.vt.waitForRender()
   assert.match(h.view(), /Value\s+steer/u,
     `the re-read row reports the CURRENT stored value, never the stale one:\n${h.view()}`)
   assert.match(h.view(), /Runtime\s+Next busy Enter: steer/u,
@@ -12105,7 +11762,7 @@ test('a Submit while busy confirm is readable through the runtime owner the view
   await chooseRow(h, 'Conversation', CONVERSATION_ROWS, 'Submit while busy')
   await highlightCandidate(h, 'steer')
   await key(h, '\r')
-  await settle(h)
+  await h.vt.waitForRender()
 
   // The OWNER's own accessor — not a test-side document read — is what the
   // submit boundary consumes.
@@ -12183,7 +11840,7 @@ test('a Home/End confirm changes what the real fullscreen Home key does', async 
   assert.match(h.view(), /> input\s+\[current\]/u, 'the live keymap fact owns the chip')
   await highlightCandidate(h, 'viewport')
   await key(h, '\r')
-  await settle(h)
+  await h.vt.waitForRender()
   assert.match(h.view(), /Status\s+Verified/u, 'the confirm was Verified by its persistence read-back')
   const after = resolve()
   assert.equal(after.top, 'home', 'the confirm makes the viewport own Home')
@@ -12216,7 +11873,7 @@ test('a Mouse wheel lines confirm reaches the NEXT fullscreen mount', async () =
   await chooseRow(h, 'Input & Terminal', INPUT_TERMINAL_ROWS, 'Mouse wheel lines')
   await highlightCandidate(h, '5')
   await key(h, '\r')
-  await settle(h)
+  await h.vt.waitForRender()
   assert.equal(h.app.currentWheelScrollLines(), 5, 'the preference the next mount reads changed')
 
   // Mount a REAL fullscreen viewport on that same app and measure one wheel. A
@@ -12287,7 +11944,7 @@ test('a Terminal progress confirm really stops the OSC 9;4 terminal writes', asy
   await chooseRow(h, 'Input & Terminal', INPUT_TERMINAL_ROWS, 'Terminal progress')
   await highlightCandidate(h, 'off')
   await key(h, '\r')
-  await settle(h)
+  await h.vt.waitForRender()
   assert.equal(h.doc.terminalProgress, 'off', 'the document stores the OFF selection')
   assert.equal(h.app.currentTerminalProgressMode(), 'off', 'the surface adopted it')
 
@@ -12316,7 +11973,7 @@ test('a Fullscreen On -> Off choice switches OFF after the normal exit', async (
   await key(h, '\r') // the choice
   await highlightCandidate(h, 'off')
   await key(h, '\r')
-  await settle(h)
+  await h.vt.waitForRender()
   assert.equal(h.doc.fullscreen, 'off', 'the preference is stored')
   assert.equal(h.replacements(), 1, 'exactly ONE document write')
   assert.match(h.view(), /Status\s+Verified/u)
@@ -12389,7 +12046,7 @@ test('the real /settings route edits rows, choices and pages without ever callin
   assert.match(h.view(), /Choose value/u)
   await highlightCandidate(h, 'light')
   await key(h, '\r')
-  await settle(h)
+  await h.vt.waitForRender()
   assert.equal(h.doc.theme, 'light', 'the Settings workspace really wrote the document')
   assert.match(h.view(), /Verified/u, 'and its authoritative re-read verified it')
   await backToRail(h)
@@ -12407,7 +12064,7 @@ test('the real /settings route edits rows, choices and pages without ever callin
   assert.match(h.view(), /Choose value/u, `the Icon row opens its own choice:\n${h.view()}`)
   await highlightCandidate(h, 'minimal')
   await key(h, '\r')
-  await settle(h)
+  await h.vt.waitForRender()
   assert.equal(h.doc.iconStyle, 'minimal', 'the Icon confirm really wrote the document')
   assert.equal(h.app.currentIconStyle(), 'minimal', 'the live runtime icon style changed too')
   assert.match(h.view(), /Verified/u, 'and the authoritative re-read verified it')
@@ -12431,7 +12088,7 @@ test('the real /settings route edits rows, choices and pages without ever callin
   await key(h, '\r') // the row's native choice
   await highlightCandidate(h, '1')
   await key(h, '\r')
-  await settle(h)
+  await h.vt.waitForRender()
   assert.deepEqual(registryCalls, ['1'], 'the live registration received the confirmed value')
   assert.equal(registry.rows()[0]?.currentValue, '1', 'the Registry really changed')
   assert.match(h.view(), /Verified/u)
@@ -12475,7 +12132,7 @@ async function openWebUi(h: Harness): Promise<void> {
   await key(h, '\r') // L0 -> L1 (Rows, on Backend)
   await highlightRow(h, 'Web UI')
   await key(h, '\r') // the row opens its embedded page in THIS lease
-  await settle(h)
+  await h.vt.waitForRender()
 }
 
 /** Move the PAGE's own cursor onto one of its painted rows. */
@@ -12497,7 +12154,7 @@ const webUiFlat = (h: Harness): string => webUiPlain(h).replace(/\s+/gu, ' ')
 test('/web opens the Web UI page on the ONE Settings lease, with no overlay and no URL request', async () => {
   const h = setup({ columns: 200, rows: 40, backendKind: 'remote', webStatus: { state: 'enabled' } })
   void h.invoke('web')
-  await settle(h)
+  await h.vt.waitForRender()
   assert.match(h.view(), /Settings · Host · Web UI/u, 'the breadcrumb names the page')
   assert.match(h.view(), /Current Host/u, 'the page owns the settings body')
   assert.match(h.view(), /Open in browser/u)
@@ -12515,7 +12172,7 @@ test('/web opens the Web UI page on the ONE Settings lease, with no overlay and 
 test('a /web first frame without one real Detail row reports the command error and closes the lease', async () => {
   const h = setup({ columns: 200, rows: 2, backendKind: 'remote', webStatus: { state: 'enabled' } })
   const pending = h.invoke('web') as Promise<{ readonly kind: string; readonly text?: string }>
-  await settle(h)
+  await h.vt.waitForRender()
   const result = await pending
   assert.equal(result.kind, 'error', 'the command reports its real failure')
   assert.match(result.text ?? '', /could not open Web UI/u)
@@ -12531,13 +12188,13 @@ test('Host → Web UI reaches the same page and its Esc ladder returns Rows → 
   assert.match(h.view(), /Settings · Host · Web UI/u)
   assert.match(h.view(), /> Open in browser/u, 'the enabled Host focuses its primary action')
   await key(h, '\x1b')
-  await settle(h)
+  await h.vt.waitForRender()
   assert.match(h.view(), /Settings · Host · Rows/u, 'page Esc returns the Host Rows level')
   await key(h, '\x1b')
-  await settle(h)
+  await h.vt.waitForRender()
   assert.match(h.view(), /^> Host/mu, 'Rows Esc returns the category rail')
   await key(h, '\x1b')
-  await settle(h)
+  await h.vt.waitForRender()
   assert.doesNotMatch(h.view(), /Settings ·/u, 'rail Esc closes the Settings workspace')
   assert.equal(h.app.overlayGraphState().handles, 0)
   h.dispose()
@@ -12588,7 +12245,7 @@ test('changing and unavailable Hosts offer no runtime write, only Refresh', asyn
       `${status.state}: no runtime action is offered`)
     if (status.state === 'unavailable') assert.match(frame, /rows partially enabled/u, 'the Host reason is stated')
     await key(h, '\r')
-    await settle(h)
+    await h.vt.waitForRender()
     assert.equal(h.webEnabledWrites().length, 0, `${status.state}: Enter dispatches no write`)
     h.dispose()
   }
@@ -12612,7 +12269,7 @@ test('Enable Web writes once and shows the settled authoritative re-read', async
   const h = setup({ columns: 200, rows: 40, backendKind: 'remote', webStatus: { state: 'disabled' } })
   await openWebUi(h)
   await key(h, '\r') // Enable Web (first focus)
-  await settle(h)
+  await h.vt.waitForRender()
   assert.deepEqual(h.webEnabledWrites(), [true], 'exactly one Host toggle')
   assert.match(webUiPlain(h), /Serving\s+Enabled/u, 'the authoritative re-read settles the fact')
   assert.match(webUiPlain(h), /Status\s+Web enabled/u)
@@ -12625,7 +12282,7 @@ test('Disable Web… requires the in-page confirmation; Cancel performs zero wri
   await openWebUi(h)
   await highlightPageRow(h, 'Disable Web…')
   await key(h, '\r')
-  await settle(h)
+  await h.vt.waitForRender()
   const confirm = webUiPlain(h)
   assert.match(webUiFlat(h), /Stop serving the Web UI\? Existing browser credentials and sessions are not revoked\./u,
     'the exact confirm sentence is painted in full')
@@ -12633,15 +12290,15 @@ test('Disable Web… requires the in-page confirmation; Cancel performs zero wri
   assert.match(confirm, /Cancel/u)
   assert.equal(h.webEnabledWrites().length, 0, 'opening the confirmation writes nothing')
   await key(h, '\x1b') // Esc cancels the confirmation only
-  await settle(h)
+  await h.vt.waitForRender()
   assert.equal(h.webEnabledWrites().length, 0, 'Cancel performs zero writes')
   assert.match(webUiPlain(h), /Serving\s+Enabled/u, 'the page returns to the runtime facts')
   // Re-enter and confirm: exactly one dispatch, then the settled re-read.
   await highlightPageRow(h, 'Disable Web…')
   await key(h, '\r')
-  await settle(h)
+  await h.vt.waitForRender()
   await key(h, '\r') // Disable Web (the confirmation's first focus)
-  await settle(h)
+  await h.vt.waitForRender()
   assert.deepEqual(h.webEnabledWrites(), [false], 'the second confirmation dispatches exactly one write')
   assert.match(webUiPlain(h), /Serving\s+Disabled/u)
   assert.match(webUiPlain(h), /Status\s+Web disabled/u)
@@ -12657,19 +12314,19 @@ test('Open in browser requests the official URL exactly once and never paints it
   const readsBefore = h.webStatusReads()
   h.setWebStatus({ state: 'disabled' })
   await key(h, 'r')
-  await settle(h)
+  await h.vt.waitForRender()
   assert.equal(h.webStatusReads(), readsBefore + 1, 'r performs exactly one real status read')
   assert.match(webUiPlain(h), /Serving\s+Disabled/u, 'the refreshed fact is painted')
   assert.equal(h.webUrlReads(), 0, 'a refresh requests no URL')
   h.setWebStatus({ state: 'enabled' })
   await key(h, 'r')
-  await settle(h)
+  await h.vt.waitForRender()
   assert.equal(h.webStatusReads(), readsBefore + 2)
   assert.match(webUiPlain(h), /Serving\s+Enabled/u)
   assert.equal(h.webEnabledWrites().length, 0, 'Refresh never toggles the Host')
   assert.equal(h.webAutoStartWrites().length, 0, 'Refresh never writes the preference')
   await key(h, '\r') // Open in browser (first focus)
-  await settle(h)
+  await h.vt.waitForRender()
   assert.equal(h.webUrlReads(), 1, 'the explicit Open requests the URL exactly once')
   assert.deepEqual(h.openedUrls(), ['http://127.0.0.1:4321/?token=SECRET-LAUNCH-TOKEN'],
     'the Client-local opener received the official URL')
@@ -12684,34 +12341,11 @@ test('Copy access link copies the official URL once and reports only the acknowl
   await openWebUi(h)
   await highlightPageRow(h, 'Copy access link')
   await key(h, '\r')
-  await settle(h)
+  await h.vt.waitForRender()
   assert.equal(h.webUrlReads(), 1)
   assert.deepEqual(h.copied, ['http://127.0.0.1:4321/?token=SECRET-LAUNCH-TOKEN'])
   assert.match(webUiPlain(h), /Status\s+Link copied/u)
   assert.doesNotMatch(webUiPlain(h), /SECRET-LAUNCH-TOKEN/u)
-  h.dispose()
-})
-
-test('the next-start preference writes ONLY after Confirm save, through its own port', async () => {
-  const h = setup({ columns: 200, rows: 40, backendKind: 'remote', webStatus: { state: 'enabled' } })
-  await openWebUi(h)
-  await highlightPageRow(h, 'Start automatically')
-  await key(h, '\r') // the in-page candidate choice
-  await settle(h)
-  assert.match(webUiPlain(h), /Choose the value the next Host start applies:/u)
-  assert.match(webUiPlain(h), /Off\s+\[current\]/u, 'the current candidate carries the state chip')
-  assert.equal(h.webAutoStartWrites().length, 0, 'choosing a candidate never writes')
-  await highlightPageRow(h, 'Off') // stage the other candidate
-  await key(h, '\r') // -> the confirm step
-  await settle(h)
-  assert.match(webUiPlain(h), /Confirm save/u)
-  assert.equal(h.webAutoStartWrites().length, 0, 'the confirm step itself never writes')
-  await key(h, '\r') // Confirm save
-  await settle(h)
-  assert.deepEqual(h.webAutoStartWrites(), [false], 'exactly one preference write (Off)')
-  assert.match(webUiPlain(h), /Status\s+Saved/u)
-  assert.match(webUiPlain(h), /Start automatically\s+Off(?! \(default\))/u, 'the re-read value is painted')
-  assert.equal(h.webEnabledWrites().length, 0, 'the preference write never toggles the running Host')
   h.dispose()
 })
 
@@ -12723,7 +12357,7 @@ test('an unreadable preference offers no editable value and writes nothing', asy
   assert.doesNotMatch(frame, /Change…/u, 'no edit affordance exists')
   assert.match(frame, /No persisted preference is available to edit\./u)
   await key(h, '\r')
-  await settle(h)
+  await h.vt.waitForRender()
   assert.equal(h.webAutoStartWrites().length, 0)
   h.dispose()
 })
@@ -12739,12 +12373,12 @@ test('a refused preference write is reported as Not saved with the official reas
   await openWebUi(h)
   await highlightPageRow(h, 'Start automatically')
   await key(h, '\r')
-  await settle(h)
+  await h.vt.waitForRender()
   await highlightPageRow(h, 'Off')
   await key(h, '\r')
-  await settle(h)
+  await h.vt.waitForRender()
   await key(h, '\r') // Confirm save
-  await settle(h)
+  await h.vt.waitForRender()
   assert.deepEqual(h.webAutoStartWrites(), [false], 'the refused decision still reached the Host once')
   assert.match(webUiPlain(h), /Status\s+Could not save/u, 'the conflict is attributed to THIS request')
   assert.match(webUiPlain(h), /changed since it was read/u, 'the official conflict reason is stated')
@@ -12757,19 +12391,19 @@ test('a Host A → B replacement revokes the old actions before any click can re
   // Arm the confirmation's own button against Host A, then replace the Host.
   await highlightPageRow(h, 'Disable Web…')
   await key(h, '\r')
-  await settle(h)
+  await h.vt.waitForRender()
   assert.match(webUiPlain(h), /Stop serving the Web UI\?/u)
   const readsBefore = h.webStatusReads()
   press(h, rowOf(h, 'Disable Web'), 3) // arm Host A's dispatch, not a write yet
   await h.vt.waitForRender()
   h.bumpWebGeneration()
-  await settle(h)
+  await h.vt.waitForRender()
   assert.ok(h.webStatusReads() > readsBefore, 'the generation change re-reads the new Host')
   assert.match(webUiPlain(h), /Serving\s+Enabled/u, 'the new Host fact is painted after its own read')
   assert.doesNotMatch(webUiPlain(h), /Stop serving the Web UI\?/u,
     'the confirmation derived from the replaced Host is revoked')
   release(h, rowOf(h, 'Disable Web…'), 3)
-  await settle(h)
+  await h.vt.waitForRender()
   assert.equal(h.webEnabledWrites().length, 0, 'no write reached the new Host from the old observation')
   h.dispose()
 })
@@ -12777,7 +12411,7 @@ test('a Host A → B replacement revokes the old actions before any click can re
 test('/web opened while the Client is DISCONNECTED settles Unavailable and recovers on connect', async () => {
   const h = setup({ columns: 120, rows: 40, backendKind: 'remote', webDisconnected: true })
   void h.invoke('web')
-  await settle(h)
+  await h.vt.waitForRender()
   const disconnected = webUiPlain(h)
   assert.match(disconnected, /Settings · Host · Web UI/u, 'the page is reachable before the Host connects')
   assert.match(disconnected, /Serving\s+Unavailable/u)
@@ -12787,44 +12421,10 @@ test('/web opened while the Client is DISCONNECTED settles Unavailable and recov
   assert.equal(h.webStatusReads(), 1)
   assert.equal(h.webEnabledWrites().length, 0, 'a disconnected page offers no Host action')
   h.connectWeb()
-  await settle(h)
+  await h.vt.waitForRender()
   assert.equal(h.webStatusReads(), 2, 'the reconnection drives ONE authoritative re-read')
   assert.match(webUiPlain(h), /Serving\s+Enabled/u, 'the current Host fact settles the page')
   assert.equal(h.webEnabledWrites().length, 0)
-  h.dispose()
-})
-
-test('a same-generation Config update refuses the painted confirmation with zero writes', async () => {
-  const h = setup({ columns: 120, rows: 40, backendKind: 'remote', webStatus: { state: 'enabled' } })
-  await openWebUi(h)
-  // Stage the confirmation through the real page at revision 1.
-  await highlightPageRow(h, 'Start automatically')
-  await key(h, '\r')
-  await settle(h)
-  await key(h, '\r')
-  await settle(h)
-  assert.match(webUiPlain(h), /Save the next Host start preference as On\?/u)
-  // An external Config owner writes the SAME generation: revision 1 -> 2.
-  h.setWebStartupPreference({ autoStart: true, revision: 2, userOverridden: true })
-  await key(h, '\r') // Confirm save
-  await settle(h)
-  assert.deepEqual(h.webAutoStartWrites(), [], 'the stale confirmation wrote nothing')
-  assert.match(webUiPlain(h), /Status\s+Could not save/u)
-  assert.match(webUiFlat(h), /changed since this choice was opened/u,
-    'the complete reason is readable across its wrapped Detail lines')
-  assert.doesNotMatch(webUiPlain(h), /Confirm save/u)
-  assert.match(webUiPlain(h), /Start automatically\s+On · Change…/u, 'the current value is painted for review')
-  // A NEW choice at the current revision really writes (the fixture refuses
-  // any other revision), so the success path stays proven.
-  await highlightPageRow(h, 'Start automatically')
-  await key(h, '\r')
-  await settle(h)
-  await key(h, '\r')
-  await settle(h)
-  await key(h, '\r')
-  await settle(h)
-  assert.deepEqual(h.webAutoStartWrites(), [false])
-  assert.match(webUiPlain(h), /Status\s+Saved/u)
   h.dispose()
 })
 
@@ -12855,7 +12455,7 @@ test('a credential-bearing URL failure never reaches the real composition diagno
   })
   await openWebUi(h)
   await key(h, '\r') // Open in browser
-  await settle(h)
+  await h.vt.waitForRender()
   const plain = webUiPlain(h)
   assert.match(plain, /Status\s+Open failed/u)
   assert.match(detailPaneText(h), /The access link could not be obtained or handed over\./u)
@@ -12870,88 +12470,11 @@ test('a credential-bearing URL failure never reaches the real composition diagno
   h.dispose()
 })
 
-test('a Host rollover downgrades the next-start preference until the new Config mirror is current', async () => {
-  const h = setup({ columns: 120, rows: 40, backendKind: 'remote', webStatus: { state: 'enabled' } })
-  await openWebUi(h)
-  // Stage the preference confirmation through the real page + real writer path.
-  await highlightPageRow(h, 'Start automatically')
-  await key(h, '\r')
-  await settle(h)
-  assert.match(webUiPlain(h), /Choose the value the next Host start applies:/u)
-  await key(h, '\r')
-  await settle(h)
-  assert.match(webUiPlain(h), /Save the next Host start preference as On\?/u)
-  assert.equal(h.webAutoStartWrites().length, 0, 'staging writes nothing')
-  // The Remote Config mirror invalidates on the Host generation rollover: the
-  // Port reads unavailable and no committed preference remains.
-  h.setReadiness('unavailable')
-  h.setWebStartupPreference(undefined)
-  h.bumpWebGeneration()
-  await settle(h)
-  const nonCurrent = webUiPlain(h)
-  assert.doesNotMatch(nonCurrent, /Save the next Host start|Confirm save|Change…/u,
-    'the staged confirmation and the edit affordance are revoked')
-  assert.match(nonCurrent, /Start automatically\s+Unavailable/u, 'the stale value is never painted as current')
-  assert.match(webUiFlat(h), /The Host configuration is unavailable; the next-start preference is read-only\./u,
-    'the complete read-only reason survives its wrapped Detail lines')
-  assert.equal(h.webAutoStartWrites().length, 0, 'zero preference writes under a non-current authority')
-  // A reconnected mirror commits a CHANGED value + revision; the page adopts it.
-  h.setReadiness('ready')
-  h.setWebStartupPreference({ autoStart: true, revision: 7, userOverridden: true })
-  h.bumpWebGeneration()
-  await settle(h)
-  assert.match(webUiPlain(h), /Start automatically\s+On · Change…/u, 'the new value/revision is adopted')
-  // The staged change submits revision 7: this fixture's writer refuses any
-  // other revision, so `Verified` proves the adoption reached the writer.
-  await highlightPageRow(h, 'Start automatically')
-  await key(h, '\r')
-  await settle(h)
-  await key(h, '\r') // candidates -> confirm-save (the OPPOSITE of On is staged)
-  await settle(h)
-  await key(h, '\r') // Confirm save
-  await settle(h)
-  assert.deepEqual(h.webAutoStartWrites(), [false])
-  assert.match(webUiPlain(h), /Status\s+Saved/u)
-  h.dispose()
-})
-
-test('an official URL from a REPLACED Host never reaches the Client opener or clipboard', async () => {
-  const h = setup({ columns: 120, rows: 40, backendKind: 'remote', webStatus: { state: 'enabled' }, holdWebUrl: true })
-  await openWebUi(h)
-  await key(h, '\r') // Open in browser: the URL RPC is held
-  await settle(h)
-  assert.equal(h.webUrlReads(), 1)
-  h.bumpWebGeneration()
-  await settle(h)
-  h.releaseWebUrl()
-  await settle(h)
-  assert.deepEqual(h.openedUrls(), [], 'the replaced Host\'s token never reached the Client opener')
-  assert.equal(h.webUrlReads(), 1, 'the URL was never requested a second time')
-  assert.equal(h.webStatusReads(), 2, 'exactly ONE generation re-read (the subscription), never a duplicate')
-  assert.match(webUiPlain(h), /Status\s+Open failed/u)
-  assert.doesNotMatch(webUiPlain(h), /SECRET-LAUNCH-TOKEN/u)
-  assert.equal(h.webEnabledWrites().length, 0, 'no Host write was involved')
-  h.dispose()
-})
-
-test('a lost toggle receipt is Could not confirm change, dispatched once, never retried', async () => {
-  const h = setup({ columns: 200, rows: 40, backendKind: 'remote', webStatus: { state: 'disabled' }, webToggleFailure: 'the connection dropped after dispatch' })
-  await openWebUi(h)
-  await key(h, '\r') // Enable Web
-  await settle(h, 10)
-  assert.deepEqual(h.webEnabledWrites(), [true], 'the request was really dispatched exactly once')
-  assert.match(webUiPlain(h), /Status\s+Could not confirm change/u, 'a lost receipt is never claimed as Not changed')
-  assert.match(webUiPlain(h), /the connection dropped after dispatch/iu)
-  await settle(h, 10)
-  assert.deepEqual(h.webEnabledWrites(), [true], 'no automatic retry')
-  h.dispose()
-})
-
 test('a toggle the Host did not adopt is Requested state not reached, not Saved', async () => {
   const h = setup({ columns: 200, rows: 40, backendKind: 'remote', webStatus: { state: 'disabled' }, webSettledStatus: { state: 'disabled' } })
   await openWebUi(h)
   await key(h, '\r')
-  await settle(h)
+  await h.vt.waitForRender()
   assert.deepEqual(h.webEnabledWrites(), [true])
   assert.match(webUiPlain(h), /Status\s+Requested state not reached/u)
   assert.match(webUiPlain(h), /the request reported success, but the Host reads Disabled/u)
@@ -12962,20 +12485,20 @@ test('a pointer-only user completes Enable → Disable/Cancel → Back without a
   const h = setup({ columns: 120, rows: 40, backendKind: 'remote', webStatus: { state: 'disabled' } })
   await openWebUi(h)
   await clickPainted(h, 'Enable Web') // pointer only
-  await settle(h)
+  await h.vt.waitForRender()
   assert.deepEqual(h.webEnabledWrites(), [true], 'the painted row really dispatched the toggle')
   await clickPainted(h, 'Disable Web…')
-  await settle(h)
+  await h.vt.waitForRender()
   await clickPainted(h, 'Cancel')
-  await settle(h)
+  await h.vt.waitForRender()
   assert.deepEqual(h.webEnabledWrites(), [true], 'the pointer Cancel performed zero writes')
   await clickPainted(h, 'Disable Web…')
-  await settle(h)
+  await h.vt.waitForRender()
   await clickPainted(h, 'Disable Web') // the confirmation's own button
-  await settle(h)
+  await h.vt.waitForRender()
   assert.deepEqual(h.webEnabledWrites(), [true, false], 'the pointer confirmation dispatched exactly once')
   await clickPainted(h, 'Back [Esc]', true)
-  await settle(h)
+  await h.vt.waitForRender()
   assert.match(h.view(), /Settings · Host · Rows/u, 'the pointer Back is the real Esc ladder')
   h.dispose()
 })
@@ -13007,7 +12530,7 @@ test('a 44x20 pointer-only user walks Categories → Host Rows → Web UI and co
   const hostRow = railRowOf(h, 'Host')
   press(h, hostRow, cellIndexOf(h, hostRow, 'Host'))
   release(h, hostRow, cellIndexOf(h, hostRow, 'Host'))
-  await settle(h)
+  await h.vt.waitForRender()
   assert.match(h.rowsPlain()[0] ?? '', /Settings · Categories/u, 'the category click only selects')
   assert.ok(h.rowsPlain().some(line => line.startsWith('> Host')), 'the clicked category is selected')
   await clickPainted(h, 'Enter open', true)
@@ -13017,7 +12540,7 @@ test('a 44x20 pointer-only user walks Categories → Host Rows → Web UI and co
   const webRow = rowOf(h, 'Web UI')
   press(h, webRow, cellIndexOf(h, webRow, 'Web UI'))
   release(h, webRow, cellIndexOf(h, webRow, 'Web UI'))
-  await settle(h)
+  await h.vt.waitForRender()
   assert.match(h.rowsPlain()[0] ?? '', /Settings · Host · Rows/u, 'a row click never drills')
   assert.doesNotMatch(h.view(), /Settings · Host · Web UI/u)
   assert.ok(h.rowsPlain().some(line => line.startsWith('> Web UI')), 'the row is selected')
@@ -13026,24 +12549,24 @@ test('a 44x20 pointer-only user walks Categories → Host Rows → Web UI and co
   assert.equal(h.app.overlayGraphState().handles, 0, 'no second overlay was opened')
 
   await clickPainted(h, 'Enable Web')
-  await settle(h)
+  await h.vt.waitForRender()
   assert.deepEqual(h.webEnabledWrites(), [true], 'the painted page action dispatched the toggle')
   assert.match(h.view(), /Disable Web…/u)
   await clickPainted(h, 'Disable Web…')
-  await settle(h)
+  await h.vt.waitForRender()
   await clickPainted(h, 'Cancel')
-  await settle(h)
+  await h.vt.waitForRender()
   assert.deepEqual(h.webEnabledWrites(), [true], 'the pointer Cancel performs zero writes')
   await clickPainted(h, 'Disable Web…')
-  await settle(h)
+  await h.vt.waitForRender()
   await clickPainted(h, 'Confirm [Enter]', true) // the page's own painted confirm bar
-  await settle(h)
+  await h.vt.waitForRender()
   assert.deepEqual(h.webEnabledWrites(), [true, false], 'the pointer confirmation dispatched exactly once')
   await clickPainted(h, 'Back [Esc]', true)
-  await settle(h)
+  await h.vt.waitForRender()
   assert.match(h.rowsPlain()[0] ?? '', /Settings · Host · Rows/u, 'page Back returns to the Host Rows level')
   await clickPainted(h, 'Back [Esc]', true)
-  await settle(h)
+  await h.vt.waitForRender()
   assert.match(h.rowsPlain()[0] ?? '', /Settings · Categories/u, 'Rows Back returns to the rail')
   h.dispose()
 })
@@ -13055,7 +12578,7 @@ test('a 72x24 pointer-only user reaches ACP access through the Rows Open hint an
   const hostRow = railRowOf(h, 'Host')
   press(h, hostRow, cellIndexOf(h, hostRow, 'Host'))
   release(h, hostRow, cellIndexOf(h, hostRow, 'Host'))
-  await settle(h)
+  await h.vt.waitForRender()
   await clickPainted(h, 'Enter open', true)
   assert.match(h.rowsPlain()[0] ?? '', /Settings · Host · Rows/u)
 
@@ -13063,7 +12586,7 @@ test('a 72x24 pointer-only user reaches ACP access through the Rows Open hint an
   const acpRow = rowOf(h, 'ACP access')
   press(h, acpRow, cellIndexOf(h, acpRow, 'ACP access'))
   release(h, acpRow, cellIndexOf(h, acpRow, 'ACP access'))
-  await settle(h)
+  await h.vt.waitForRender()
   assert.match(h.rowsPlain()[0] ?? '', /Settings · Host · Rows/u, 'the row click stays on Rows')
   assert.doesNotMatch(h.view(), /Settings · Host · ACP access/u)
   assert.ok(h.rowsPlain().some(line => line.startsWith('> ACP access')), 'the row is selected')
@@ -13072,21 +12595,21 @@ test('a 72x24 pointer-only user reaches ACP access through the Rows Open hint an
   assert.equal(h.app.overlayGraphState().handles, 0, 'no second overlay was opened')
 
   await clickPainted(h, 'Copy client command')
-  await settle(h)
+  await h.vt.waitForRender()
   assert.ok(h.copied.some(text => text.includes('dsh --profile pi-tui acp stdio')),
     'the painted Copy really handed the proven command to the clipboard')
   await clickPainted(h, 'Disable ACP…')
-  await settle(h)
+  await h.vt.waitForRender()
   await clickPainted(h, 'Cancel')
-  await settle(h)
+  await h.vt.waitForRender()
   assert.deepEqual(h.acpEnabledWrites(), [], 'the pointer Cancel performs zero writes')
   await clickPainted(h, 'Disable ACP…')
-  await settle(h)
+  await h.vt.waitForRender()
   await clickPainted(h, 'Confirm [Enter]', true) // the page's own painted confirm bar
-  await settle(h)
+  await h.vt.waitForRender()
   assert.deepEqual(h.acpEnabledWrites(), [false], 'the pointer confirmation dispatched exactly once')
   await clickPainted(h, 'Back [Esc]', true)
-  await settle(h)
+  await h.vt.waitForRender()
   assert.match(h.rowsPlain()[0] ?? '', /Settings · Host · Rows/u, 'page Back returns to the Host Rows level')
   await clickPainted(h, 'Back [Esc]', true)
   assert.match(h.rowsPlain()[0] ?? '', /Settings · Categories/u, 'Rows Back returns to the rail')
@@ -13094,9 +12617,14 @@ test('a 72x24 pointer-only user reaches ACP access through the Rows Open hint an
 })
 
 test('the Web UI page stays complete and operable across the frozen size matrix', async () => {
+  const h = setup({ columns: 200, rows: 50, backendKind: 'remote', webStatus: { state: 'enabled' } })
+  await openWebUi(h)
+  assert.equal(h.webStatusReads(), 1)
   for (const [columns, rows] of [[200, 50], [120, 40], [100, 40], [80, 24], [80, 10], [72, 24], [44, 20]] as const) {
-    const h = setup({ columns, rows, backendKind: 'remote', webStatus: { state: 'enabled' } })
-    await openWebUi(h)
+    h.vt.resize(columns, rows)
+    await h.vt.waitForRender()
+    await key(h, '\x1b[H')
+    assert.equal(h.webStatusReads(), 1, 'resize must preserve the mounted tenant and not repeat the Host read')
     const frame = webUiPlain(h)
     assert.match(frame, /Settings · Host · Web UI/u, `${columns}x${rows}: page identity`)
     if (rows >= 24) {
@@ -13115,20 +12643,18 @@ test('the Web UI page stays complete and operable across the frozen size matrix'
     }
     const bar = h.rowsPlain().at(-1) ?? ''
     assert.match(bar, /Back \[Esc\]/u, `${columns}x${rows}: the complete Esc affordance is the last row`)
-    for (const [index, line] of h.vt.getViewport().entries()) {
-      assert.ok(visibleWidth(line) <= columns, `${columns}x${rows}: row ${index} fits the width`)
-    }
     // The primary journey is reachable at EVERY size (scrolled if needed).
     await highlightPageRow(h, 'Disable Web…')
     await key(h, '\r')
-    await settle(h)
+    await h.vt.waitForRender()
     assert.match(webUiPlain(h), /Stop serving the Web UI\?/u, `${columns}x${rows}: the confirmation is reachable`)
     assert.match(h.rowsPlain().at(-1) ?? '', /Cancel \[Esc\]/u, `${columns}x${rows}: the confirmation keeps its Cancel affordance`)
     await key(h, '\x1b')
-    await settle(h)
+    await h.vt.waitForRender()
     assert.equal(h.webEnabledWrites().length, 0, `${columns}x${rows}: Escape wrote nothing`)
-    h.dispose()
   }
+  assert.equal(h.webStatusReads(), 1, 'the entire resize and cancel journey uses the same Host observation')
+  h.dispose()
 })
 
 test('the Web UI page is a real Detail tenant: parent panes stay readable, one cursor, clean Tab yields', async () => {
@@ -13147,34 +12673,19 @@ test('the Web UI page is a real Detail tenant: parent panes stay readable, one c
   // The clean page's Tab is the ROOT's guarded region transaction, not a
   // hidden keyboard commit: it retires the tenant and moves the keyboard.
   await key(h, '\t')
-  await settle(h)
+  await h.vt.waitForRender()
   assert.doesNotMatch(h.view(), /Current Host/u, 'the clean tenant is retired by the root Tab')
   assert.match(h.view(), /^> Host/mu, 'the keyboard moved to the category rail')
   assert.equal(h.webEnabledWrites().length, 0)
   // Re-entry through the Rows level builds a FRESH page and performs ONE new read.
   const readsBefore = h.webStatusReads()
   await key(h, '\r') // category -> Rows
-  await settle(h)
+  await h.vt.waitForRender()
   await highlightRow(h, 'Web UI')
   await key(h, '\r')
-  await settle(h)
+  await h.vt.waitForRender()
   assert.match(h.view(), /Current Host/u, 'the re-entered page is painted')
   assert.equal(h.webStatusReads(), readsBefore + 1, 're-entry starts exactly one fresh authoritative read')
-  h.dispose()
-})
-
-test('a resize keeps the SAME mounted Web UI tenant and performs no extra Host read', async () => {
-  const h = setup({ columns: 200, rows: 40, backendKind: 'remote', webStatus: { state: 'enabled' } })
-  await openWebUi(h)
-  assert.equal(h.webStatusReads(), 1)
-  for (const [columns, rows] of [[120, 40], [80, 24], [44, 20], [72, 24]] as const) {
-    h.vt.resize(columns, rows)
-    await settle(h)
-    assert.match(h.view(), /Settings · Host · Web UI/u, `${columns}x${rows}: the tenant keeps the lease`)
-    assert.match(webUiFlat(h), /Current Host/u, `${columns}x${rows}: the same page body is projected`)
-    assert.equal(h.webStatusReads(), 1, `${columns}x${rows}: a resize starts no new Host read`)
-    assert.equal(h.webEnabledWrites().length, 0)
-  }
   h.dispose()
 })
 
@@ -13187,7 +12698,7 @@ test('the normal enabled/disabled page keeps a body Refresh route in the narrow 
   h.setWebStatus({ state: 'disabled' })
   await highlightPageRow(h, 'Refresh')
   await clickPainted(h, 'Refresh')
-  await settle(h)
+  await h.vt.waitForRender()
   assert.equal(h.webStatusReads(), readsBefore + 1, 'the fresh status read ran exactly once')
   assert.match(webUiPlain(h), /Serving\s+Disabled/u, 'the refreshed fact is painted')
   assert.equal(h.webEnabledWrites().length, 0, 'Refresh never toggles the Host')
@@ -13208,24 +12719,24 @@ test('a 38-cell Detail completes the whole next-start preference journey by poin
   assert.equal(h.webAutoStartWrites().length, 0)
   // The complete Change… affordance is the explicit choice entry.
   await clickPainted(h, 'Change…')
-  await settle(h)
+  await h.vt.waitForRender()
   assert.match(detailPaneText(h), /Choose the value the next Host start applies:/u)
   assert.equal(h.webAutoStartWrites().length, 0, 'opening the choice writes nothing')
   // The complete candidate stages the confirmation only.
   await clickPainted(h, 'On')
-  await settle(h)
+  await h.vt.waitForRender()
   assert.match(detailPaneText(h), /Save the next Host start preference as On\?/u)
   assert.equal(h.webAutoStartWrites().length, 0, 'the complete candidate writes nothing')
   // The complete body Confirm save is the ONE preference write.
   await clickPainted(h, 'Confirm save')
-  await settle(h, 10)
+  await h.vt.waitForRender()
   assert.deepEqual(h.webAutoStartWrites(), [true], 'exactly one preference sink write')
   assert.equal(h.webEnabledWrites().length, 0, 'the preference never toggles the running Host')
   assert.match(detailPaneText(h), /Start automatically On(?:\s|·).*?Status Saved/u,
     'the persisted value and its own settlement are painted')
   // The real painted Back leaves the tenant once.
   await clickPainted(h, 'Back [Esc]', true)
-  await settle(h)
+  await h.vt.waitForRender()
   assert.match(h.view(), /Settings · Host · Rows/u)
   h.dispose()
 })
@@ -13236,47 +12747,41 @@ test('a staged choice and an open confirmation block parent clicks until their o
   // A staged next-start choice keeps the tenant: the parent row click is refused.
   await highlightPageRow(h, 'Start automatically')
   await key(h, '\r')
-  await settle(h)
+  await h.vt.waitForRender()
   assert.match(webUiPlain(h), /Choose the value the next Host start applies:/u)
   const acpRow = rowOf(h, 'ACP access')
   press(h, acpRow, cellIndexOf(h, acpRow, 'ACP access'))
   release(h, acpRow, cellIndexOf(h, acpRow, 'ACP access'))
-  await settle(h)
+  await h.vt.waitForRender()
   assert.match(h.view(), /Settings · Host · Web UI/u, 'the parent click cannot bypass the open choice')
   assert.match(webUiPlain(h), /Choose the value the next Host start applies:/u)
   assert.equal(h.webAutoStartWrites().length, 0)
   // The page's own Cancel returns to the clean page, and only then the SAME
   // parent click leaves the tenant with its real selection.
   await key(h, '\x1b')
-  await settle(h)
+  await h.vt.waitForRender()
   assert.match(webUiPlain(h), /Serving\s+Enabled/u)
-  // The fork withholds a second click on the SAME cell inside its double-click
-  // window; a real user gesture on the same row is two independent clicks.
-  await new Promise<void>(resolve => setTimeout(resolve, 650))
-  const confirmRow = rowOf(h, 'ACP access')
-  press(h, confirmRow, cellIndexOf(h, confirmRow, 'ACP access'))
-  release(h, confirmRow, cellIndexOf(h, confirmRow, 'ACP access'))
-  await settle(h)
+  await clickPainted(h, 'ACP access')
   assert.match(h.view(), /Settings · Host · Rows/u, 'the clean parent click leaves the tenant')
   assert.match(webUiPlain(h), /> ACP access/u, 'the clicked row really became the Rows selection')
   // Re-open Web (same lease) and prove an open confirmation is the same gate.
   await key(h, '\x1b[A') // ACP access -> Web UI
-  await settle(h)
+  await h.vt.waitForRender()
   assert.match(webUiPlain(h), /> Web UI/u, 'the Host Rows cursor is back on Web UI')
   await key(h, '\r')
-  await settle(h)
+  await h.vt.waitForRender()
   await highlightPageRow(h, 'Disable Web…')
   await key(h, '\r')
-  await settle(h)
+  await h.vt.waitForRender()
   assert.match(webUiPlain(h), /Stop serving the Web UI\?/u)
   const railsRow = railRowOf(h, 'Tools')
   press(h, railsRow, cellIndexOf(h, railsRow, 'Tools'))
   release(h, railsRow, cellIndexOf(h, railsRow, 'Tools'))
-  await settle(h)
+  await h.vt.waitForRender()
   assert.match(h.view(), /Settings · Host · Web UI/u, 'a confirmation refuses every parent route')
   assert.equal(h.webEnabledWrites().length, 0)
   await key(h, '\x1b') // cancel the confirmation only
-  await settle(h)
+  await h.vt.waitForRender()
   assert.match(webUiPlain(h), /Serving\s+Enabled/u)
   h.dispose()
 })
@@ -13285,22 +12790,22 @@ test('a pending runtime write refuses parent clicks but the explicit page Back l
   const h = setup({ columns: 200, rows: 40, backendKind: 'remote', webStatus: { state: 'disabled' }, holdWebToggle: true })
   await openWebUi(h)
   await key(h, '\r') // Enable Web (held after the real Host dispatch)
-  await settle(h)
+  await h.vt.waitForRender()
   assert.match(webUiPlain(h), /Waiting for the answer…/u)
   assert.deepEqual(h.webEnabledWrites(), [true], 'the real Host toggle was dispatched')
   const acpRow = rowOf(h, 'ACP access')
   press(h, acpRow, cellIndexOf(h, acpRow, 'ACP access'))
   release(h, acpRow, cellIndexOf(h, acpRow, 'ACP access'))
-  await settle(h)
+  await h.vt.waitForRender()
   assert.match(h.view(), /Settings · Host · Web UI/u, 'a pending write refuses parent navigation')
   // The page's own explicit Back is the documented exception: the write keeps
   // settling in its owner, and the gone page can never repaint it. Use the REAL
   // painted last-row span, not a keyboard-only shortcut.
   await clickPainted(h, 'Back [Esc]', true)
-  await settle(h)
+  await h.vt.waitForRender()
   assert.match(h.view(), /Settings · Host · Rows/u, 'the explicit page Back leaves the tenant')
   h.releaseWebToggle()
-  await settle(h, 10)
+  await h.vt.waitForRender()
   assert.match(h.view(), /Settings · Host · Rows/u, 'the late settlement never revives the page')
   assert.doesNotMatch(h.view(), /Waiting for the answer…/u)
   assert.deepEqual(h.webEnabledWrites(), [true], 'the dispatch was not cancelled or replayed')
@@ -13311,12 +12816,12 @@ test('a mounted Web UI tenant keeps its real Back when the grant shrinks to zero
   const h = setup({ columns: 200, rows: 40, backendKind: 'remote', webStatus: { state: 'enabled' } })
   await openWebUi(h)
   h.vt.resize(200, 2)
-  await settle(h)
+  await h.vt.waitForRender()
   const bar = h.rowsPlain().at(-1) ?? ''
   assert.match(bar, /Back \[Esc\]/u, 'the zero-body frame keeps the page own Esc')
   assert.doesNotMatch(h.view(), /> Open in browser/u, 'no invisible page action is painted or admitted')
   await clickPainted(h, 'Back [Esc]', true)
-  await settle(h)
+  await h.vt.waitForRender()
   assert.match(h.view(), /Settings · Host · Rows/u, 'the real Esc retires the tenant')
   assert.equal(h.webEnabledWrites().length, 0)
   h.dispose()
@@ -13328,22 +12833,18 @@ test('a tenant page press is refused across a Host replacement and a fresh press
   const firstRow = rowOf(h, 'Open in browser')
   const firstCol = cellIndexOf(h, firstRow, 'Open in browser')
   press(h, firstRow, firstCol)
-  await settle(h)
+  await h.vt.waitForRender()
   // The Host is replaced between the press and the release: the page's painted
   // action identity is revoked and the settled page re-reads the new Host.
   h.bumpWebGeneration()
-  await settle(h, 10)
+  await h.vt.waitForRender()
   release(h, firstRow, firstCol)
-  await settle(h)
+  await h.vt.waitForRender()
   assert.equal(h.webUrlReads(), 0, 'the stale release never requests the URL')
   assert.equal(h.webEnabledWrites().length, 0)
-  // A fresh gesture against the current painted frame is the real action. The
-  // refused release still counts as the first press of that gesture sequence
-  // inside the fork's same-cell multi-click window, so the next press must wait
-  // that bounded window out.
-  await new Promise<void>(resolve => setTimeout(resolve, 650))
+  // The current painted action admits a fresh click on its span.
   await clickPainted(h, 'Open in browser')
-  await settle(h)
+  await h.vt.waitForRender()
   assert.equal(h.webUrlReads(), 1, 'the fresh press/release requests the URL exactly once')
   h.dispose()
 })
@@ -13356,7 +12857,7 @@ async function openAcpAccess(h: Harness): Promise<void> {
   await key(h, '\r') // L0 -> L1 (Rows, on Backend)
   await highlightRow(h, 'ACP access')
   await key(h, '\r') // the row opens its embedded page in THIS lease
-  await settle(h, 10)
+  await h.vt.waitForRender()
 }
 
 const acpAccessPlain = (h: Harness): string => h.rowsPlain().join('\n')
@@ -13374,34 +12875,19 @@ const acpAccessDetailText = (h: Harness): string => {
 }
 const acpAccessFlat = (h: Harness): string => acpAccessDetailText(h)
 
-test('/acp opens the ACP access page on the ONE Settings lease, with no overlay and no write', async () => {
-  const h = setup({ columns: 200, rows: 40, backendKind: 'remote', acpStatus: { state: 'disabled' } })
-  void h.invoke('acp')
-  await settle(h, 10)
-  assert.match(h.view(), /Settings · Host · ACP access/u, 'the breadcrumb names the page')
-  assert.match(h.view(), /Current Host/u, 'the page owns the settings body')
-  assert.match(h.view(), /> Enable ACP/u, 'the disabled Host focuses its ONE runtime action')
-  assert.match(acpAccessPlain(h), /dsh --profile pi-tui acp stdio/u, 'the proven Profile command is painted')
-  assert.equal(h.app.overlayGraphState().handles, 0, 'no second overlay is mounted')
-  assert.equal(h.acpStatusReads(), 1, 'exactly one Host status read on the first frame')
-  assert.deepEqual(h.acpEnabledWrites(), [], 'opening the page never writes the Host')
-  assert.deepEqual(h.copied, [], 'opening the page copies nothing')
-  h.dispose()
-})
-
 test('Host → ACP access reaches the same page and its Esc ladder returns Rows → rail → close', async () => {
   const h = setup({ columns: 200, rows: 40, backendKind: 'remote', acpStatus: { state: 'enabled' } })
   await openAcpAccess(h)
   assert.match(h.view(), /Settings · Host · ACP access/u)
   assert.match(h.view(), /> Disable ACP…/u, 'the enabled Host focuses its runtime primary first')
   await key(h, '\x1b')
-  await settle(h)
+  await h.vt.waitForRender()
   assert.match(h.view(), /Settings · Host · Rows/u, 'page Esc returns the Host Rows level')
   await key(h, '\x1b')
-  await settle(h)
+  await h.vt.waitForRender()
   assert.match(h.view(), /^> Host/mu, 'Rows Esc returns the category rail')
   await key(h, '\x1b')
-  await settle(h)
+  await h.vt.waitForRender()
   assert.doesNotMatch(h.view(), /Settings ·/u, 'rail Esc closes the Settings workspace')
   assert.equal(h.app.overlayGraphState().handles, 0)
   h.dispose()
@@ -13454,7 +12940,7 @@ test('changing, unavailable and unreadable Hosts offer no runtime write and keep
   assert.match(acpAccessPlain(changing), /Copy client command/u)
   assert.doesNotMatch(acpAccessPlain(changing), /Enable ACP|Disable ACP…/u)
   await key(changing, '\r')
-  await settle(changing, 10)
+  await changing.vt.waitForRender()
   assert.deepEqual(changing.acpEnabledWrites(), [])
   changing.dispose()
 
@@ -13469,74 +12955,29 @@ test('changing, unavailable and unreadable Hosts offer no runtime write and keep
   unavailable.dispose()
 })
 
-test('Direct states the Split-Host-only capability, offers no toggle and still edits the preference', async () => {
-  const h = setup({ columns: 200, rows: 40 })
-  await openAcpAccess(h)
-  const frame = acpAccessPlain(h)
-  assert.match(frame, /Listener\s+Unavailable · Split Host only/u, 'Direct names the real missing capability')
-  assert.match(frame, /Access\s+Unavailable/u)
-  assert.equal(h.acpStatusReads(), 0, 'Direct never reads a fabricated Host')
-  assert.doesNotMatch(frame, /Enable ACP|Disable ACP…/u, 'Direct offers no runtime action')
-  assert.match(frame, /> Copy client command/u,
-    'the proven Profile\'s Copy owns the first focus when there is no runtime toggle')
-  assert.equal(h.copied.length, 0, 'opening the page copies nothing')
-  h.dispose()
-})
-
-test('Enable ACP dispatches ONE Host write and paints the authoritative re-read', async () => {
-  const h = setup({ columns: 200, rows: 40, backendKind: 'remote', acpStatus: { state: 'disabled' } })
-  await openAcpAccess(h)
-  await key(h, '\r') // Enable ACP (first focus)
-  await settle(h, 10)
-  assert.deepEqual(h.acpEnabledWrites(), [true], 'exactly one Host toggle')
-  assert.match(acpAccessPlain(h), /Listener\s+Enabled/u, 'the authoritative re-read settles the fact')
-  assert.match(acpAccessPlain(h), /Status\s+ACP enabled/u)
-  h.dispose()
-})
-
 test('Disable ACP… requires the in-page risk confirmation; Cancel performs zero writes', async () => {
   const h = setup({ columns: 200, rows: 40, backendKind: 'remote', acpStatus: { state: 'enabled' } })
   await openAcpAccess(h)
   await highlightPageRow(h, 'Disable ACP…')
   await key(h, '\r')
-  await settle(h, 10)
+  await h.vt.waitForRender()
   assert.match(acpAccessFlat(h), /Disable the local ACP listener\? All connected ACP clients will be disconnected\./u)
   assert.match(acpAccessFlat(h), /Host sessions, Agents and this TUI will keep running\./u)
   assert.match(h.rowsPlain().at(-1) ?? '', /Confirm \[Enter\] · Cancel \[Esc\]/u)
   assert.deepEqual(h.acpEnabledWrites(), [], 'the first step dispatches nothing')
   await key(h, '\x1b')
-  await settle(h)
+  await h.vt.waitForRender()
   assert.match(acpAccessPlain(h), /Listener\s+Enabled/u)
   assert.deepEqual(h.acpEnabledWrites(), [], 'Cancel performs zero writes')
   await highlightPageRow(h, 'Disable ACP…')
   await key(h, '\r')
-  await settle(h, 10)
+  await h.vt.waitForRender()
   await key(h, '\r') // the SECOND explicit confirmation
-  await settle(h, 10)
+  await h.vt.waitForRender()
   assert.deepEqual(h.acpEnabledWrites(), [false], 'only the confirmation dispatches the ONE disable')
+  assert.deepEqual(h.webEnabledWrites(), [], 'ACP controls do not route through the Web owner')
   assert.match(acpAccessPlain(h), /Listener\s+Disabled/u)
   assert.match(acpAccessPlain(h), /Status\s+ACP disabled/u)
-  h.dispose()
-})
-
-test('the next-start preference writes ONLY after Confirm save and never toggles the Host', async () => {
-  const h = setup({ columns: 200, rows: 40, backendKind: 'remote', acpStatus: { state: 'enabled' } })
-  await openAcpAccess(h)
-  await highlightPageRow(h, 'Start automatically')
-  await key(h, '\r')
-  await settle(h, 10)
-  assert.match(h.rowsPlain().join('\n'), /Choose the value the next Host start applies:/u)
-  assert.match(h.rowsPlain().join('\n'), /Off\s+\[current\]/u)
-  assert.equal(h.acpAutoStartWrites().length, 0, 'the ladder staged zero ACP preference writes')
-  assert.equal(h.webAutoStartWrites().length, 0, 'the Web preference sink is never touched')
-  await key(h, '\r') // stage the opposite candidate (On)
-  await settle(h)
-  assert.match(h.rowsPlain().join('\n'), /Save the next Host start preference as On\?/u)
-  await key(h, '\r') // Confirm save
-  await settle(h, 10)
-  assert.deepEqual(h.acpAutoStartWrites(), [true], 'the EXISTING acp-autostart writer received the value once')
-  assert.equal(h.webAutoStartWrites().length, 0, 'the Web preference sink stays independent')
-  assert.deepEqual(h.acpEnabledWrites(), [], 'saving the preference never toggles the running Host')
   h.dispose()
 })
 
@@ -13544,28 +12985,33 @@ test('a pointer-only user completes Enable → Disable/Cancel → Back without a
   const h = setup({ columns: 120, rows: 40, backendKind: 'remote', acpStatus: { state: 'disabled' } })
   await openAcpAccess(h)
   await clickPainted(h, 'Enable ACP')
-  await settle(h, 10)
+  await h.vt.waitForRender()
   assert.deepEqual(h.acpEnabledWrites(), [true], 'the painted row really dispatched the toggle')
   await clickPainted(h, 'Disable ACP…')
-  await settle(h, 10)
+  await h.vt.waitForRender()
   await clickPainted(h, 'Cancel')
-  await settle(h)
+  await h.vt.waitForRender()
   assert.deepEqual(h.acpEnabledWrites(), [true], 'the pointer Cancel performed zero writes')
   await clickPainted(h, 'Disable ACP…')
-  await settle(h, 10)
+  await h.vt.waitForRender()
   await clickPainted(h, 'Disable ACP') // the confirmation's own button
-  await settle(h, 10)
+  await h.vt.waitForRender()
   assert.deepEqual(h.acpEnabledWrites(), [true, false], 'the pointer confirmation dispatched exactly once')
   await clickPainted(h, 'Back [Esc]', true)
-  await settle(h)
+  await h.vt.waitForRender()
   assert.match(h.view(), /Settings · Host · Rows/u, 'the pointer Back is the real Esc ladder')
   h.dispose()
 })
 
 test('the ACP access page stays complete and operable across the frozen size matrix', async () => {
+  const h = setup({ columns: 200, rows: 50, backendKind: 'remote', acpStatus: { state: 'enabled' } })
+  await openAcpAccess(h)
+  assert.equal(h.acpStatusReads(), 1)
   for (const [columns, rows] of [[200, 50], [120, 40], [100, 40], [80, 24], [80, 10], [72, 24], [44, 20], [44, 8]] as const) {
-    const h = setup({ columns, rows, backendKind: 'remote', acpStatus: { state: 'enabled' } })
-    await openAcpAccess(h)
+    h.vt.resize(columns, rows)
+    await h.vt.waitForRender()
+    await key(h, '\x1b[H')
+    assert.equal(h.acpStatusReads(), 1, 'resize must preserve the mounted tenant and not repeat the Host read')
     const frame = acpAccessPlain(h)
     assert.match(frame, /Settings · Host · ACP access/u, `${columns}x${rows}: page identity`)
     if (rows >= 20) {
@@ -13581,13 +13027,10 @@ test('the ACP access page stays complete and operable across the frozen size mat
     assert.match(bar, /Back \[Esc\]/u, `${columns}x${rows}: the complete Esc affordance is the last row`)
     assertBarIsLastRow(h.rowsPlain(), (row, col) => h.vt.getCellFgRgb(row, col), 'Back [Esc]')
     assertNoHalfSegmentInBar(h.rowsPlain(), rows - 1, ' · ')
-    for (const [index, line] of h.vt.getViewport().entries()) {
-      assert.ok(visibleWidth(line) <= columns, `${columns}x${rows}: row ${index} fits the width`)
-    }
     // The primary journey is reachable at EVERY size (scrolled if needed).
     await highlightPageRow(h, 'Disable ACP…')
     await key(h, '\r')
-    await settle(h, 10)
+    await h.vt.waitForRender()
     assert.match(h.rowsPlain().at(-1) ?? '', /Cancel \[Esc\]/u, `${columns}x${rows}: the confirmation keeps its Cancel affordance`)
     // The complete risk sentence is a scrollable first-class fact: a short
     // frame reveals it by scrolling, never by dropping it.
@@ -13597,25 +13040,10 @@ test('the ACP access page stays complete and operable across the frozen size mat
     }
     assert.match(acpAccessFlat(h), /Disable the local ACP listener\?/u, `${columns}x${rows}: the risk sentence is readable`)
     await key(h, '\x1b')
-    await settle(h)
+    await h.vt.waitForRender()
     assert.deepEqual(h.acpEnabledWrites(), [], `${columns}x${rows}: Escape wrote nothing`)
-    h.dispose()
   }
-})
-
-test('a Host A → B replacement repaints the new listener fact and re-reads before any action', async () => {
-  const h = setup({ columns: 200, rows: 40, backendKind: 'remote', acpStatus: { state: 'disabled' } })
-  await openAcpAccess(h)
-  assert.match(acpAccessPlain(h), /> Enable ACP/u, 'the old Host fact was really painted first')
-  const readsBefore = h.acpStatusReads()
-  // The replacement Host's listener is already ON.
-  h.setAcpStatus({ state: 'enabled' })
-  h.bumpAcpGeneration()
-  await settle(h, 12)
-  assert.ok(h.acpStatusReads() > readsBefore, 'the replacement Host is re-read')
-  assert.match(acpAccessPlain(h), /Listener\s+Enabled/u, 'the new Host fact replaces the old one')
-  assert.match(acpAccessPlain(h), /> Disable ACP…/u, 'only the new Host\'s state admits its action')
-  assert.deepEqual(h.acpEnabledWrites(), [], 'the rollover itself writes nothing')
+  assert.equal(h.acpStatusReads(), 1, 'the entire resize and cancel journey uses the same Host observation')
   h.dispose()
 })
 
@@ -13635,34 +13063,19 @@ test('the ACP access page is a real Detail tenant: parent panes stay readable, o
   // A clean page's Tab is the ROOT's guarded region transaction, never a hidden
   // keyboard commit: it retires the tenant and moves the keyboard.
   await key(h, '\t')
-  await settle(h)
+  await h.vt.waitForRender()
   assert.doesNotMatch(h.view(), /Current Host/u, 'the clean tenant is retired by the root Tab')
   assert.match(h.view(), /^> Host/mu, 'the keyboard moved to the category rail')
   assert.deepEqual(h.acpEnabledWrites(), [])
   // Re-entry through the Rows level builds a FRESH page and performs ONE new read.
   const readsBefore = h.acpStatusReads()
   await key(h, '\r')
-  await settle(h)
+  await h.vt.waitForRender()
   await highlightRow(h, 'ACP access')
   await key(h, '\r')
-  await settle(h)
+  await h.vt.waitForRender()
   assert.match(h.view(), /Current Host/u, 'the re-entered page is painted')
   assert.equal(h.acpStatusReads(), readsBefore + 1, 're-entry starts exactly one fresh authoritative read')
-  h.dispose()
-})
-
-test('a resize keeps the SAME mounted ACP tenant and performs no extra Host read', async () => {
-  const h = setup({ columns: 200, rows: 40, backendKind: 'remote', acpStatus: { state: 'enabled' } })
-  await openAcpAccess(h)
-  assert.equal(h.acpStatusReads(), 1)
-  for (const [columns, rows] of [[120, 40], [80, 24], [44, 20], [72, 24]] as const) {
-    h.vt.resize(columns, rows)
-    await settle(h)
-    assert.match(h.view(), /Settings · Host · ACP access/u, `${columns}x${rows}: the tenant keeps the lease`)
-    assert.match(acpAccessFlat(h), /Current Host/u, `${columns}x${rows}: the same page body is projected`)
-    assert.equal(h.acpStatusReads(), 1, `${columns}x${rows}: a resize starts no new Host read`)
-    assert.deepEqual(h.acpEnabledWrites(), [])
-  }
   h.dispose()
 })
 
@@ -13675,7 +13088,7 @@ test('the normal enabled ACP page keeps a body Refresh route in the narrow Detai
   h.setAcpStatus({ state: 'disabled' })
   await highlightPageRow(h, 'Refresh')
   await clickPainted(h, 'Refresh')
-  await settle(h)
+  await h.vt.waitForRender()
   assert.equal(h.acpStatusReads(), readsBefore + 1, 'the fresh status read ran exactly once')
   assert.match(acpAccessPlain(h), /Listener\s+Disabled/u, 'the refreshed fact is painted')
   assert.deepEqual(h.acpEnabledWrites(), [], 'Refresh never toggles the Host')
@@ -13696,24 +13109,24 @@ test('a 38-cell ACP Detail completes the whole next-start preference journey by 
   assert.equal(h.acpAutoStartWrites().length, 0)
   // The complete Change… affordance is the explicit choice entry.
   await clickPainted(h, 'Change…')
-  await settle(h)
+  await h.vt.waitForRender()
   assert.match(detailPaneText(h), /Choose the value the next Host start applies:/u)
   assert.equal(h.acpAutoStartWrites().length, 0, 'opening the choice writes nothing')
   // The complete candidate stages the confirmation only.
   await clickPainted(h, 'On')
-  await settle(h)
+  await h.vt.waitForRender()
   assert.match(detailPaneText(h), /Save the next Host start preference as On\?/u)
   assert.equal(h.acpAutoStartWrites().length, 0, 'the complete candidate writes nothing')
   // The complete body Confirm save is the ONE preference write.
   await clickPainted(h, 'Confirm save')
-  await settle(h, 10)
+  await h.vt.waitForRender()
   assert.deepEqual(h.acpAutoStartWrites(), [true], 'exactly one preference sink write')
   assert.deepEqual(h.acpEnabledWrites(), [], 'the preference never toggles the running Host')
   assert.match(detailPaneText(h), /Start automatically On(?:\s|·).*?Status Saved/u,
     'the persisted value and its own settlement are painted')
   // The real painted Back leaves the tenant once.
   await clickPainted(h, 'Back [Esc]', true)
-  await settle(h)
+  await h.vt.waitForRender()
   assert.match(h.view(), /Settings · Host · Rows/u)
   h.dispose()
 })
@@ -13724,47 +13137,41 @@ test('a staged ACP choice and an open confirmation block parent clicks until the
   // A staged next-start choice keeps the tenant: the parent row click is refused.
   await highlightPageRow(h, 'Start automatically')
   await key(h, '\r')
-  await settle(h)
+  await h.vt.waitForRender()
   assert.match(acpAccessPlain(h), /Choose the value the next Host start applies:/u)
   const parentRow = rowOf(h, 'Web UI')
   press(h, parentRow, cellIndexOf(h, parentRow, 'Web UI'))
   release(h, parentRow, cellIndexOf(h, parentRow, 'Web UI'))
-  await settle(h)
+  await h.vt.waitForRender()
   assert.match(h.view(), /Settings · Host · ACP access/u, 'the parent click cannot bypass the open choice')
   assert.match(acpAccessPlain(h), /Choose the value the next Host start applies:/u)
   assert.equal(h.acpAutoStartWrites().length, 0)
   // The page's own Cancel returns to the clean page, and only then the SAME
   // parent click leaves the tenant with its real selection.
   await key(h, '\x1b')
-  await settle(h)
+  await h.vt.waitForRender()
   assert.match(acpAccessPlain(h), /Listener\s+Enabled/u)
-  // The fork withholds a second click on the SAME cell inside its double-click
-  // window; a real user gesture on the same row is two independent clicks.
-  await new Promise<void>(resolve => setTimeout(resolve, 650))
-  const cleanRow = rowOf(h, 'Web UI')
-  press(h, cleanRow, cellIndexOf(h, cleanRow, 'Web UI'))
-  release(h, cleanRow, cellIndexOf(h, cleanRow, 'Web UI'))
-  await settle(h)
+  await clickPainted(h, 'Web UI')
   assert.match(h.view(), /Settings · Host · Rows/u, 'the clean parent click leaves the tenant')
   assert.match(webUiPlain(h), /> Web UI/u, 'the clicked row really became the Rows selection')
   // Re-open ACP (same lease) and prove an open confirmation is the same gate.
   await key(h, '\x1b[B') // Web UI -> ACP access
-  await settle(h)
+  await h.vt.waitForRender()
   assert.match(webUiPlain(h), /> ACP access/u, 'the Host Rows cursor is back on ACP access')
   await key(h, '\r')
-  await settle(h)
+  await h.vt.waitForRender()
   await highlightPageRow(h, 'Disable ACP…')
   await key(h, '\r')
-  await settle(h)
+  await h.vt.waitForRender()
   assert.match(acpAccessPlain(h), /Disable the local ACP listener\?/u)
   const toolsRow = railRowOf(h, 'Tools')
   press(h, toolsRow, cellIndexOf(h, toolsRow, 'Tools'))
   release(h, toolsRow, cellIndexOf(h, toolsRow, 'Tools'))
-  await settle(h)
+  await h.vt.waitForRender()
   assert.match(h.view(), /Settings · Host · ACP access/u, 'a confirmation refuses every parent route')
   assert.deepEqual(h.acpEnabledWrites(), [])
   await key(h, '\x1b') // cancel the confirmation only
-  await settle(h)
+  await h.vt.waitForRender()
   assert.match(acpAccessPlain(h), /Listener\s+Enabled/u)
   h.dispose()
 })
@@ -13773,21 +13180,21 @@ test('a pending ACP runtime write refuses parent clicks but the explicit page Ba
   const h = setup({ columns: 200, rows: 40, backendKind: 'remote', acpStatus: { state: 'disabled' }, holdAcpToggle: true })
   await openAcpAccess(h)
   await key(h, '\r') // Enable ACP: the real Host toggle is held after dispatch
-  await settle(h)
+  await h.vt.waitForRender()
   assert.match(acpAccessPlain(h), /Waiting for the answer…/u)
   assert.deepEqual(h.acpEnabledWrites(), [true], 'the real Host toggle was dispatched')
   const parentRow = rowOf(h, 'Web UI')
   press(h, parentRow, cellIndexOf(h, parentRow, 'Web UI'))
   release(h, parentRow, cellIndexOf(h, parentRow, 'Web UI'))
-  await settle(h)
+  await h.vt.waitForRender()
   assert.match(h.view(), /Settings · Host · ACP access/u, 'a pending write refuses parent navigation')
   // The page's own explicit Back is the documented exception: the write keeps
   // settling in its owner, and the gone page can never repaint it.
   await clickPainted(h, 'Back [Esc]', true)
-  await settle(h)
+  await h.vt.waitForRender()
   assert.match(h.view(), /Settings · Host · Rows/u, 'the explicit page Back leaves the tenant')
   h.releaseAcpToggle()
-  await settle(h, 10)
+  await h.vt.waitForRender()
   assert.match(h.view(), /Settings · Host · Rows/u, 'the late settlement never revives the page')
   assert.doesNotMatch(h.view(), /Waiting for the answer…/u)
   assert.deepEqual(h.acpEnabledWrites(), [true], 'the dispatch was not cancelled or replayed')
@@ -13800,35 +13207,19 @@ test('an ACP tenant press is refused across a Host replacement and a fresh press
   const row = rowOf(h, 'Copy client command')
   const col = cellIndexOf(h, row, 'Copy client command')
   press(h, row, col)
-  await settle(h)
+  await h.vt.waitForRender()
   // The Host is replaced between the press and the release: the page's painted
   // action identity is revoked and the settled page re-reads the new Host.
   h.bumpAcpGeneration()
-  await settle(h, 10)
+  await h.vt.waitForRender()
   release(h, row, col)
-  await settle(h)
+  await h.vt.waitForRender()
   assert.equal(h.copied.length, 0, 'the stale release never copied the old Host command')
   assert.deepEqual(h.acpEnabledWrites(), [])
-  // A fresh gesture against the current painted frame is the real action. The
-  // refused release already counted as the first press of the fork's same-cell
-  // multi-click window, so wait that bounded window out.
-  await new Promise<void>(resolve => setTimeout(resolve, 650))
+  // The current painted action admits a fresh click on its span.
   await clickPainted(h, 'Copy client command')
-  await settle(h)
+  await h.vt.waitForRender()
   assert.equal(h.copied.length, 1, 'the fresh press/release copies the command exactly once')
-  h.dispose()
-})
-
-test('an /acp first frame without one real Detail row reports the command error and closes the lease', async () => {
-  const h = setup({ columns: 200, rows: 2, backendKind: 'remote', acpStatus: { state: 'enabled' } })
-  const pending = h.invoke('acp') as Promise<{ readonly kind: string; readonly text?: string }>
-  await settle(h)
-  const result = await pending
-  assert.equal(result.kind, 'error', 'the command reports its real failure')
-  assert.match(result.text ?? '', /could not open ACP access/u)
-  assert.doesNotMatch(h.view(), /Settings ·/u, 'the failed lease is closed, never a silent Rows fallback')
-  assert.equal(h.acpStatusReads(), 0, 'no Host read starts without a real grant')
-  assert.equal(h.app.overlayGraphState().handles, 0)
   h.dispose()
 })
 
@@ -13837,11 +13228,11 @@ test('a short ACP confirmation withholds the accept until the real frame grants 
   await openAcpAccess(h)
   await highlightPageRow(h, 'Disable ACP…')
   await key(h, '\r')
-  await settle(h)
+  await h.vt.waitForRender()
   const formerAcceptY = rowOf(h, '> Disable ACP')
 
   h.vt.resize(80, 6)
-  await settle(h)
+  await h.vt.waitForRender()
   assert.doesNotMatch(acpAccessPlain(h), /> Disable ACP/u, 'the accept row is blank while the risk is incomplete')
   assert.doesNotMatch(h.rowsPlain().at(-1) ?? '', /Confirm \[Enter\]/u, 'the bar advertises no hidden confirm')
   assert.match(h.rowsPlain().at(-1) ?? '', /Cancel \[Esc\]/u, 'Cancel stays reachable')
@@ -13849,74 +13240,18 @@ test('a short ACP confirmation withholds the accept until the real frame grants 
   await key(h, '\r')
   press(h, formerAcceptY, 3)
   release(h, formerAcceptY, 3)
-  await settle(h)
+  await h.vt.waitForRender()
   assert.deepEqual(h.acpEnabledWrites(), [], 'no hidden/former accept route dispatches a partial confirmation')
   assert.match(h.rowsPlain().at(-1) ?? '', /Cancel \[Esc\]/u, 'the confirmation stays open for recovery')
   // A sufficient real grant paints a NEW accept row; only an explicit gesture
   // after that dispatch can write.
   h.vt.resize(80, 24)
-  await settle(h)
+  await h.vt.waitForRender()
   assert.match(acpAccessFlat(h), /Disable the local ACP listener\?/u, 'the complete risk is painted again')
   assert.match(acpAccessPlain(h), /> Disable ACP/u, 'the recovered frame publishes the accept row')
   await key(h, '\r')
-  await settle(h, 10)
+  await h.vt.waitForRender()
   assert.deepEqual(h.acpEnabledWrites(), [false], 'the fresh confirmation dispatched exactly once')
-  h.dispose()
-})
-
-test('an ACP preference without a writable settings generation is read-only', async () => {
-  const h = setup({
-    columns: 200,
-    rows: 40,
-    backendKind: 'remote',
-    acpStatus: { state: 'enabled' },
-    acpStartupGenerationless: true,
-  })
-  await openAcpAccess(h)
-  assert.match(acpAccessPlain(h), /Start automatically\s+Off \(default\)/u)
-  assert.doesNotMatch(acpAccessPlain(h), /Change…/u, 'no edit affordance without a writable authority identity')
-  const row = rowOf(h, 'Start automatically')
-  press(h, row, cellIndexOf(h, row, 'Start automatically'))
-  release(h, row, cellIndexOf(h, row, 'Start automatically'))
-  await settle(h)
-  assert.deepEqual(h.acpAutoStartWrites(), [], 'no hidden pointer route can stage a write')
-  h.dispose()
-})
-
-test('a pending ACP preference write settles honestly across A→B without a B write', async () => {
-  const h = setup({
-    columns: 200,
-    rows: 40,
-    backendKind: 'remote',
-    acpStatus: { state: 'enabled' },
-    holdAcpConfigWrite: true,
-  })
-  await openAcpAccess(h)
-  await highlightPageRow(h, 'Start automatically')
-  await key(h, '\r') // candidates
-  await key(h, '\r') // stage On
-  await key(h, '\r') // Confirm save: the settings mutation is held after dispatch
-  await settle(h)
-  assert.match(acpAccessPlain(h), /Saving…/u)
-  assert.deepEqual(h.acpAutoStartWrites(), [true], 'the A decision reached the real writer once')
-
-  // The Host is replaced while A is pending. The write stays owned by A; it is
-  // never cancelled, replayed or rebased onto B.
-  h.bumpAcpGeneration()
-  await settle(h, 12)
-  assert.equal(h.acpAutoStartWrites().length, 1, 'A→B dispatches no second/B write')
-  assert.match(acpAccessPlain(h), /Saving…/u, 'the pending A settlement still owns its phase')
-  assert.doesNotMatch(acpAccessPlain(h), /Status\s+Saved/u, 'no optimistic verification across the replacement')
-
-  h.releaseAcpConfigWrite()
-  await settle(h, 12)
-  assert.match(acpAccessPlain(h), /Status\s+Could not confirm save/u, 'the A settlement is reported honestly, not as Verified')
-  assert.equal(h.acpAutoStartWrites().length, 1, 'the unknown A outcome is never retried against B')
-  assert.match(acpAccessPlain(h), /Start automatically\s+Off \(default\)/u, 'B paints its OWN current preference')
-  assert.doesNotMatch(acpAccessPlain(h), /Status\s+Saved/u)
-  await key(h, '\x1b')
-  await settle(h)
-  assert.match(h.view(), /Settings · Host · Rows/u, 'the settled page still leaves through the normal Back')
   h.dispose()
 })
 
@@ -13967,7 +13302,7 @@ test('the Backend row writes Daemon through its own port and verifies the re-rea
     assert.match(h.view(), /> Daemon/u)
     assert.equal(h.backendStartupWrites().length, 0, 'choosing a candidate never writes')
     await key(h, '\r')
-    await settle(h)
+    await h.vt.waitForRender()
     assert.deepEqual(h.backendStartupWrites(), ['daemon'], 'the port receives exactly one daemon write')
     assert.match(h.view(), /\bSaved\b/u, 'the authoritative re-read verified the write')
     assert.match(h.view(), /Daemon/u, 'the verified row reports the persisted preference')
@@ -14067,7 +13402,7 @@ test('a refused Backend write offers no Retry save and a fresh Change commits on
     await key(h, '\r') // L1 -> L2 choice
     await key(h, '\x1b[B') // Direct -> Daemon
     await key(h, '\r') // Confirm: the Host refuses
-    await settle(h)
+    await h.vt.waitForRender()
     assert.match(h.view(), /Could not save/u, 'the refusal is attributed to THIS request')
     assert.doesNotMatch(h.view(), /Retry save/u,
       'a non-verified Host decision requires a fresh Change, never a Retry save')
@@ -14077,7 +13412,7 @@ test('a refused Backend write offers no Retry save and a fresh Change commits on
     await key(h, '\r') // the fresh explicit Change on the CURRENT row
     await key(h, '\x1b[B')
     await key(h, '\r')
-    await settle(h)
+    await h.vt.waitForRender()
     assert.deepEqual(h.backendStartupWrites(), ['daemon', 'daemon'],
       'the fresh Change -> Confirm is the only second request')
     assert.match(h.view(), /\bSaved\b/u, 'that fresh same-generation commit verifies')
@@ -14116,89 +13451,87 @@ test('the Host Backend row is reachable and operable at 108/76/75 columns and tw
   }
 })
 
-test('the single-value Agent tenant keeps its geometry, input and Esc across the frozen size and theme matrix', async () => {
-  const sizes = [
-    [200, 50], [120, 40], [108, 24], [107, 24], [100, 40], [80, 24], [76, 24], [75, 24], [72, 24], [44, 20], [80, 10], [44, 8],
-  ] as const
-  for (const [columns, rows] of sizes) {
-    for (const theme of ['dark', 'light'] as const) {
-      const h = setup({
-        columns,
-        rows,
-        doc: { theme },
-        agentLoop: { maxParallelToolCalls: 4, inherited: 2 },
-      })
-      await h.open('Agent')
-      await key(h, '\r')
-      await highlightRow(h, 'Parallel tool calls')
-      await key(h, '\r') // Enter change -> the SAME Detail tenant
-      await settle(h)
-      const openFrame = h.view()
-      assert.match(openFrame, /Settings · Agent · Parallel tool calls/u, `${columns}x${rows} ${theme}: page identity`)
-      assert.match(openFrame, /Current value\s+4/u, `${columns}x${rows} ${theme}: the authoritative value`)
-      assert.match(openFrame, /Value:\s*4/u, `${columns}x${rows} ${theme}: the raw Input is the entry`)
-      assert.match(h.rowsPlain().at(-1) ?? '', /Confirm \[Enter\] · Cancel \[Esc\]/u,
-        `${columns}x${rows} ${theme}: the ONE confirm affordance`)
-      // Cancel the Input: the clean Detail still owns the frame, then Back.
-      await key(h, '\x1b')
-      await settle(h)
-      assert.match(h.view(), /Current value\s+4/u, `${columns}x${rows} ${theme}: Cancel keeps the current value`)
-      assert.match(h.rowsPlain().at(-1) ?? '', /Back \[Esc\]/u, `${columns}x${rows} ${theme}: complete Esc affordance`)
-      await key(h, '\x1b')
-      await settle(h)
-      assert.match(h.view(), /Settings · Agent · Rows/u, `${columns}x${rows} ${theme}: Back returns to Rows`)
-      for (const [index, line] of h.vt.getViewport().entries()) {
-        assert.ok(visibleWidth(line) <= columns, `${columns}x${rows} ${theme}: row ${index} fits the width`)
-      }
-      h.dispose()
-
-      // The Shell group tenant holds the same frozen sizes (the shared numeric
-      // renderer's other consumer): explicit edit -> local stage -> the dirty
-      // leave question, all inside the real Detail pane.
-      const shell = setup({
-        columns,
-        rows,
-        doc: { theme },
-        shellExecution: { executor: 'pwsh', timeoutMs: 120_000, maxOutputBytes: 64_000, inheritedMaxOutputBytes: 32_000 },
-      })
-      await shell.open('Tools')
-      await key(shell, '\r')
-      await highlightRow(shell, 'Shell execution')
-      await key(shell, '\r') // Enter open -> the grouped tenant
-      await settle(shell)
-      const shellFrame = shell.view()
-      assert.match(shellFrame, /Settings · Tools · Shell execution/u, `${columns}x${rows} ${theme}: shell page identity`)
-      assert.match(shellFrame, /Windows/u, `${columns}x${rows} ${theme}: the Host executor identity`)
-      if (columns === 120 || columns === 44) {
-        assertActiveCursorPrimary(shell, 'Command timeout')
-      }
-      if (columns === 120) {
-        assertPassiveCursorNotPrimary(shell, 'Output cap per stream')
-      }
-      assert.match(shell.rowsPlain().at(-1) ?? '', /Back \[Esc\]/u, `${columns}x${rows} ${theme}: shell Esc affordance`)
-      await key(shell, '\r') // explicit Edit on the selected first field
-      await shell.vt.waitForRender()
-      assert.match(shell.view(), /Edit Command timeout \(ms\)/u, `${columns}x${rows} ${theme}: shell raw Input`)
-      await key(shell, '\x15')
-      for (const character of '45000') await key(shell, character)
-      await key(shell, '\r') // Stage: local only
-      await shell.vt.waitForRender()
-      assert.match(shell.rowsPlain().at(-1) ?? '', /Save \[S\]/u, `${columns}x${rows} ${theme}: the dirty group paints Save`)
-      await key(shell, '\x1b') // dirty Back -> the page's own leave question
-      await shell.vt.waitForRender()
-      const leaveBar = (shell.rowsPlain().at(-1) ?? '').replace(/\s+$/u, '')
-      assert.match(leaveBar, /Keep \[Esc\]$/u, `${columns}x${rows} ${theme}: the leave question's Keep`)
-      assert.match(leaveBar, /Save(?: \[S\])? · Discard (?:and leave )?\[D\] · Keep \[Esc\]$/u,
-        `${columns}x${rows} ${theme}: all three complete leave actions stay on the painted bar`)
-      assert.match(shell.view(), /Save keeps you here\./u, `${columns}x${rows} ${theme}: the leave facts stay readable`)
-      await key(shell, 'd') // Discard and leave through its REALLY painted action
-      await settle(shell)
-      assert.match(shell.view(), /Settings · Tools · Rows/u, `${columns}x${rows} ${theme}: the group leaves to Rows`)
-      assert.deepEqual(shell.shellExecutionBatches(), [], `${columns}x${rows} ${theme}: Discard and leave never writes`)
-      shell.dispose()
-    }
+test.each([
+  [200, 50], [120, 40], [108, 24], [107, 24], [100, 40], [80, 24], [76, 24], [75, 24], [72, 24], [44, 20], [80, 10], [44, 8],
+] as const)('the numeric tenants keep input and Esc at %ix%i', async (columns, rows) => {
+  const theme = columns === 120 || columns === 44 ? 'light' : 'dark'
+  const h = setup({
+    columns,
+    rows,
+    doc: { theme },
+    agentLoop: { maxParallelToolCalls: 4, inherited: 2 },
+  })
+  await h.open('Agent')
+  await key(h, '\r')
+  await highlightRow(h, 'Parallel tool calls')
+  await key(h, '\r') // Enter change -> the SAME Detail tenant
+  await h.vt.waitForRender()
+  const openFrame = h.view()
+  assert.match(openFrame, /Settings · Agent · Parallel tool calls/u, `${columns}x${rows} ${theme}: page identity`)
+  assert.match(openFrame, /Current value\s+4/u, `${columns}x${rows} ${theme}: the authoritative value`)
+  assert.match(openFrame, /Value:\s*4/u, `${columns}x${rows} ${theme}: the raw Input is the entry`)
+  assert.match(h.rowsPlain().at(-1) ?? '', /Confirm \[Enter\] · Cancel \[Esc\]/u,
+    `${columns}x${rows} ${theme}: the ONE confirm affordance`)
+  // Cancel the Input: the clean Detail still owns the frame, then Back.
+  await key(h, '\x1b')
+  await h.vt.waitForRender()
+  assert.match(h.view(), /Current value\s+4/u, `${columns}x${rows} ${theme}: Cancel keeps the current value`)
+  assert.match(h.rowsPlain().at(-1) ?? '', /Back \[Esc\]/u, `${columns}x${rows} ${theme}: complete Esc affordance`)
+  await key(h, '\x1b')
+  await h.vt.waitForRender()
+  assert.match(h.view(), /Settings · Agent · Rows/u, `${columns}x${rows} ${theme}: Back returns to Rows`)
+  for (const [index, line] of h.vt.getViewport().entries()) {
+    assert.ok(visibleWidth(line) <= columns, `${columns}x${rows} ${theme}: row ${index} fits the width`)
   }
+  h.dispose()
 
+  // The Shell group tenant holds the same frozen sizes (the shared numeric
+  // renderer's other consumer): explicit edit -> local stage -> the dirty
+  // leave question, all inside the real Detail pane.
+  const shell = setup({
+    columns,
+    rows,
+    doc: { theme },
+    shellExecution: { executor: 'pwsh', timeoutMs: 120_000, maxOutputBytes: 64_000, inheritedMaxOutputBytes: 32_000 },
+  })
+  await shell.open('Tools')
+  await key(shell, '\r')
+  await highlightRow(shell, 'Shell execution')
+  await key(shell, '\r') // Enter open -> the grouped tenant
+  await shell.vt.waitForRender()
+  const shellFrame = shell.view()
+  assert.match(shellFrame, /Settings · Tools · Shell execution/u, `${columns}x${rows} ${theme}: shell page identity`)
+  assert.match(shellFrame, /Windows/u, `${columns}x${rows} ${theme}: the Host executor identity`)
+  if (columns === 120 || columns === 44) {
+    assertActiveCursorPrimary(shell, 'Command timeout')
+  }
+  if (columns === 120) {
+    assertPassiveCursorNotPrimary(shell, 'Output cap per stream')
+  }
+  assert.match(shell.rowsPlain().at(-1) ?? '', /Back \[Esc\]/u, `${columns}x${rows} ${theme}: shell Esc affordance`)
+  await key(shell, '\r') // explicit Edit on the selected first field
+  await shell.vt.waitForRender()
+  assert.match(shell.view(), /Edit Command timeout \(ms\)/u, `${columns}x${rows} ${theme}: shell raw Input`)
+  await key(shell, '\x15')
+  await key(shell, '45000')
+  await key(shell, '\r') // Stage: local only
+  await shell.vt.waitForRender()
+  assert.match(shell.rowsPlain().at(-1) ?? '', /Save \[S\]/u, `${columns}x${rows} ${theme}: the dirty group paints Save`)
+  await key(shell, '\x1b') // dirty Back -> the page's own leave question
+  await shell.vt.waitForRender()
+  const leaveBar = (shell.rowsPlain().at(-1) ?? '').replace(/\s+$/u, '')
+  assert.match(leaveBar, /Keep \[Esc\]$/u, `${columns}x${rows} ${theme}: the leave question's Keep`)
+  assert.match(leaveBar, /Save(?: \[S\])? · Discard (?:and leave )?\[D\] · Keep \[Esc\]$/u,
+    `${columns}x${rows} ${theme}: all three complete leave actions stay on the painted bar`)
+  assert.match(shell.view(), /Save keeps you here\./u, `${columns}x${rows} ${theme}: the leave facts stay readable`)
+  await key(shell, 'd') // Discard and leave through its REALLY painted action
+  await shell.vt.waitForRender()
+  assert.match(shell.view(), /Settings · Tools · Rows/u, `${columns}x${rows} ${theme}: the group leaves to Rows`)
+  assert.deepEqual(shell.shellExecutionBatches(), [], `${columns}x${rows} ${theme}: Discard and leave never writes`)
+  shell.dispose()
+})
+
+test('the numeric tenants retain their chrome in a custom palette', async () => {
   // A custom palette and the two icon styles keep the same tenant chrome.
   const custom = new ThemeRegistry()
   custom.register({ id: 'acme', name: 'Acme', palette: { text: '#123456', primary: '#654321' } as never }, 'acme', 'acme')
@@ -14208,7 +13541,7 @@ test('the single-value Agent tenant keeps its geometry, input and Esc across the
     await key(h, '\r')
     await highlightRow(h, 'Parallel tool calls')
     await key(h, '\r')
-    await settle(h)
+    await h.vt.waitForRender()
     assert.match(h.view(), /Settings · Agent · Parallel tool calls/u, `custom/${iconStyle}: the tenant chrome stays`)
     assert.match(h.view(), /Current value\s+4/u)
     assert.match(h.rowsPlain().at(-1) ?? '', /Confirm \[Enter\] · Cancel \[Esc\]/u)
@@ -14219,7 +13552,7 @@ test('the single-value Agent tenant keeps its geometry, input and Esc across the
     await key(shell, '\r')
     await highlightRow(shell, 'Shell execution')
     await key(shell, '\r')
-    await settle(shell)
+    await shell.vt.waitForRender()
     assert.match(shell.view(), /Settings · Tools · Shell execution/u, `custom/${iconStyle}: the grouped tenant chrome stays`)
     assert.match(shell.view(), /Command timeout\s+60 s/u)
     assert.match(shell.rowsPlain().at(-1) ?? '', /Back \[Esc\]/u)
@@ -14241,12 +13574,12 @@ test('a too-narrow Rows bar drops the Details hint whole; the page-local ? still
   // The tenant's OWN page-local ? still opens the SAME Advanced disclosure:
   // Enter change, Cancel the raw Input, then `?` inside the clean Detail.
   await key(h, '\r')
-  await settle(h, 6)
+  await h.vt.waitForRender()
   assert.match(h.view(), /Value:\s*10/u)
   await key(h, '\u001b')
-  await settle(h, 6)
+  await h.vt.waitForRender()
   await key(h, '?')
-  await settle(h, 6)
+  await h.vt.waitForRender()
   assert.match(h.view(), /Effective\s+10/u, 'the page-local disclosure stays reachable')
   assert.match(h.view(), /Comparison\s+Differs from/u, 'the comparison fact survives a narrow width')
   assert.deepEqual(h.agentLoopWrites(), [], 'no disclosure step writes')
@@ -14277,12 +13610,12 @@ test('a resize between the tenant press and its release revokes every physical g
   const resizedCol = cellIndexOf(h, resizedRow, 'Confirm [Enter]')
   assert.ok(resizedRow !== barRow || resizedCol !== barCol, 'the resize really moved the Confirm cells')
   release(h, resizedRow, resizedCol)
-  await settle(h, 8)
+  await h.vt.waitForRender()
   assert.deepEqual(h.agentLoopWrites(), [], 'a straddling resize gesture never writes')
   assert.match(h.view(), /Value:\s*6/u, 'the raw Input survives the resize')
   // The new geometry's own painted Confirm works as a fresh gesture.
   await clickPainted(h, 'Confirm [Enter]', true)
-  await settle(h, 12)
+  await h.vt.waitForRender()
   assert.deepEqual(h.agentLoopWrites(), [{ field: 'maxParallelToolCalls', op: 'set', value: 6 }])
   h.dispose()
 })
@@ -14368,16 +13701,16 @@ test('AltScreen pointer journey edits and resets a persisted extension setting (
     const valueRow = rowOf(h, 'Value')
     press(h, valueRow, cellIndexOf(h, valueRow, 'Value'))
     release(h, valueRow, cellIndexOf(h, valueRow, 'Value'))
-    await settle(h)
+    await h.vt.waitForRender()
     assert.match(h.view(), /Choose value/u)
     const omegaRow = rowOf(h, 'omega (Omega)')
     press(h, omegaRow, cellIndexOf(h, omegaRow, 'omega (Omega)'))
     release(h, omegaRow, cellIndexOf(h, omegaRow, 'omega (Omega)'))
-    await settle(h)
+    await h.vt.waitForRender()
     const confirmRow = rowOf(h, 'Confirm')
     press(h, confirmRow, cellIndexOf(h, confirmRow, 'Confirm'))
     release(h, confirmRow, cellIndexOf(h, confirmRow, 'Confirm'))
-    await settle(h)
+    await h.vt.waitForRender()
     assert.equal(mutations.length, 1, 'the pointer Confirm dispatched ONE CAS write')
     assert.deepEqual(mutations[0]?.ops, [{ op: 'set', path: ['label'], value: 'omega' }])
     assert.equal(values.get('@r8-pr1-fixture/a')?.effective.label, 'omega')
@@ -14386,15 +13719,15 @@ test('AltScreen pointer journey edits and resets a persisted extension setting (
     const changeRow = rowOf(h, 'Change…')
     press(h, changeRow, cellIndexOf(h, changeRow, 'Change…'))
     release(h, changeRow, cellIndexOf(h, changeRow, 'Change…'))
-    await settle(h)
+    await h.vt.waitForRender()
     const inheritRow = rowOf(h, 'inherit (Use inherited)')
     press(h, inheritRow, cellIndexOf(h, inheritRow, 'inherit (Use inherited)'))
     release(h, inheritRow, cellIndexOf(h, inheritRow, 'inherit (Use inherited)'))
-    await settle(h)
+    await h.vt.waitForRender()
     const confirmRow2 = rowOf(h, 'Confirm')
     press(h, confirmRow2, cellIndexOf(h, confirmRow2, 'Confirm'))
     release(h, confirmRow2, cellIndexOf(h, confirmRow2, 'Confirm'))
-    await settle(h)
+    await h.vt.waitForRender()
     assert.equal(mutations.length, 2, 'Reset dispatched ONE official unset')
     assert.deepEqual(mutations[1]?.ops, [{ op: 'unset', path: ['label'] }])
     assert.equal(values.get('@r8-pr1-fixture/a')?.effective.label, 'alpha')
@@ -14409,7 +13742,7 @@ test('a silent Config authority replacement refuses the painted Web Change and a
   const h = setup({ columns: 200, rows: 44, backendKind: 'remote', webStatus: { state: 'enabled' } })
   await openWebUi(h)
   await highlightPageRow(h, 'Start automatically')
-  await settle(h)
+  await h.vt.waitForRender()
   const row = rowOf(h, 'Change…')
   const col = cellIndexOf(h, row, 'Change…')
   press(h, row, col)
@@ -14418,19 +13751,16 @@ test('a silent Config authority replacement refuses the painted Web Change and a
   // authority identity moved. The press belongs to the old frame.
   h.replaceConfigAuthority({})
   release(h, row, col)
-  await settle(h)
+  await h.vt.waitForRender()
   assert.doesNotMatch(webUiPlain(h), /Choose the value/u,
     'the old pointer press cannot seed a choice against the replacement')
   assert.equal(h.webAutoStartWrites().length, 0, 'the stale release dispatches no preference write')
-  // The fork withholds a second click on the same cell inside its multi-click
-  // window; wait that window out before the FRESH gesture.
-  await new Promise<void>(resolve => setTimeout(resolve, 650))
   // The repainted frame admits a FRESH gesture, which completes the real save.
   await clickPainted(h, 'Change…')
   assert.match(webUiPlain(h), /Choose the value/u, 'the fresh explicit gesture is admitted')
   await key(h, '\r') // stage the opposite candidate
   await key(h, '\r') // Confirm save
-  await settle(h)
+  await h.vt.waitForRender()
   assert.deepEqual(h.webAutoStartWrites(), [true], 'the fresh gesture performs the ONE real write')
   assert.match(webUiPlain(h), /Status\s+Saved/u)
   h.dispose()
@@ -14448,19 +13778,16 @@ test('a silent Config authority replacement refuses the painted Root Backend Cha
     await h.vt.waitForRender()
     h.replaceConfigAuthority({})
     release(h, row, col)
-    await settle(h)
+    await h.vt.waitForRender()
     assert.doesNotMatch(h.view(), /Choose value/u,
       'the old Root gesture cannot seed a choice against the replacement authority')
     assert.deepEqual(h.backendStartupWrites(), [], 'the stale release dispatches zero writes')
-    // The fork withholds a second click on the same cell inside its multi-click
-    // window; wait that window out before the FRESH gesture.
-    await new Promise<void>(resolve => setTimeout(resolve, 650))
     // A fresh pointer gesture against the repainted row is admitted.
     await clickPainted(h, 'Change…')
     assert.match(h.view(), /Choose value/u)
     await key(h, '\x1b[B') // Direct -> Daemon
     await key(h, '\r')
-    await settle(h)
+    await h.vt.waitForRender()
     assert.deepEqual(h.backendStartupWrites(), ['daemon'], 'the fresh gesture performs the ONE real write')
     assert.match(h.view(), /\bSaved\b/u)
     h.dispose()

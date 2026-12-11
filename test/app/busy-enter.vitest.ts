@@ -4,7 +4,7 @@
  * ComposerSubmissionPolicy to agent-facing input while LOCAL commands always
  * execute. The `/settings → Conversation → Submit while busy` UI, its
  * persisted/default/invalid facts and its explicit Confirm are covered by the
- * real Settings workspace suite (`settings-workspace-visual.test.ts`); the
+ * real Settings workspace suite (`settings-workspace-visual.vitest.ts`); the
  * retired `Extensions → Configure extension settings…` copies were removed in
  * C2-R6. The steer-side semantics (steerAll onlyDraft) live in steer.test.ts;
  * the accelerated chord lives in input-experience.vitest.ts.

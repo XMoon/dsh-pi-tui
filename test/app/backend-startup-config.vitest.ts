@@ -21,7 +21,7 @@
  * The UI-level A5 slice (the `Backend` row's summary/`(default)` rule, the
  * read-only environment-override line and the General-category reachability)
  * is proven end-to-end through the REAL `/settings` composition in
- * `test/app/settings-workspace-visual.test.ts`, where the workspace harness
+ * `test/app/settings-workspace-visual.vitest.ts`, where the workspace harness
  * lives; this file owns the adapter contract below it.
  *
  * @module @xmoon76/dsh-pi-tui/test/app/m6-2a-settings-backend
