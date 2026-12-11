@@ -17,9 +17,10 @@
  * @module @xmoon76/dsh-pi-tui/tern-tsp-preset-picker.vitest
  */
 import assert from 'node:assert/strict'
-import { test } from 'vitest'
+import { test, vi } from 'vitest'
 import { connect } from '@stencil-hq/tern'
 import { mountTspRenderer } from '../../src/tui/tsp/session.ts'
+import { TspPresetPicker } from '../../src/tui/tsp/preset-picker.ts'
 import { runOwned } from '../../src/runtime/process/tasks.ts'
 import type {
   PresetApplyOutcome,
@@ -532,13 +533,6 @@ test('native Preset: the footer writes once, and an admitted write offers only C
   await waitUntil('the pending frame is committed', () => props(pane).message === 'Applying preset…')
   assert.deepEqual(actionIds(pane), ['close'])
   assert.equal(hint(pane), '', 'an admitted write promises no key')
-  // Neither a stale footer token nor another card may reach the write again.
-  sendAction(pane, 'use#1', undefined, picker(pane)!.id)
-  browse(pane, 'legacy')
-  // The input fixture emits synchronously; these rejected events cannot mutate the pending owner.
-  assert.equal(props(pane).message, 'Applying preset…', 'the pending frame survives a stale token and a browse')
-  assert.equal(props(pane).selected, 'preset:reviewer', 'browsing is refused under an admitted write')
-  assert.equal(m.applies.length, 1, 'an admitted write is never re-entered')
   pane.key('\u001b')
   await waitUntil('Esc closes an admitted write', () => picker(pane) === undefined)
   assert.equal(m.applies.length, 1)
@@ -1186,11 +1180,29 @@ test('native Preset: a refused write keeps its ORIGIN page usable and states why
   browse(rejected.pane, 'reviewer')
   await waitUntil('browse', () => props(rejected.pane).selected === 'preset:reviewer')
   await tabToCatalogueAction(rejected.pane, 'use')
+  const previousUse = action(rejected.pane, 'use')?.id
+  assert.equal(typeof previousUse, 'string')
   rejected.pane.key('\r')
   await waitUntil('write admitted', () => rejected.applies.length === 1)
+  await waitUntil('the pending frame is committed', () => props(rejected.pane).message === 'Applying preset…')
+  const pendingPickerId = picker(rejected.pane)!.id
+  assert.ok(item(rejected.pane, 'legacy'), 'the pending browse names a real row')
+  const observedEvent = vi.spyOn(TspPresetPicker.prototype, 'handleEvent')
+  t.onTestFinished(() => { observedEvent.mockRestore() })
+  sendAction(rejected.pane, String(previousUse), undefined, pendingPickerId)
+  browse(rejected.pane, 'legacy')
+  // The real handler must finish the current selection while the write is held.
+  // The refusal frame then exposes the resulting selection even if frames coalesce.
+  await waitUntil('the pending select completes its real admission', () =>
+    observedEvent.mock.calls.some(([event], index) => event.ev === 'select'
+      && event.id === pendingPickerId && event.item === 'preset:legacy'
+      && observedEvent.mock.results[index]?.type === 'return'
+      && observedEvent.mock.results[index]?.value === true))
+  assert.deepEqual(rejected.applies, ['reviewer'], 'pending input admits no second write')
   rejected.settleApply({ kind: 'rejected', message: 'preset "reviewer" does not resolve' })
-  await waitUntil('refusal stays usable', () => props(rejected.pane).state === 'ready')
-  assert.equal(props(rejected.pane).message, 'preset "reviewer" does not resolve')
+  await waitUntil('the refusal frame is committed', () => props(rejected.pane).message === 'preset "reviewer" does not resolve')
+  assert.equal(props(rejected.pane).state, 'ready')
+  assert.equal(props(rejected.pane).selected, 'preset:reviewer', 'pending browse did not change the selection')
   assert.equal(picker(rejected.pane) !== undefined, true, 'the refusal stayed on the catalogue')
   assert.ok(item(rejected.pane, 'reviewer'), 'the cards survive a refused write')
 
@@ -1202,8 +1214,8 @@ test('native Preset: a refused write keeps its ORIGIN page usable and states why
   locked.pane.key('\r')
   await waitUntil('write admitted', () => locked.applies.length === 1)
   locked.settleApply({ kind: 'locked', sessionId: 'session-1' })
-  await waitUntil('locked stays usable', () => props(locked.pane).state === 'ready')
-  assert.equal(props(locked.pane).message, 'Locked: this session has already started.')
+  await waitUntil('the locked refusal frame is committed', () => props(locked.pane).message === 'Locked: this session has already started.')
+  assert.equal(props(locked.pane).state, 'ready')
 })
 
 test('native Preset: the default write is explicit, scoped and dismisses (saved and unconfirmed)', async (t) => {

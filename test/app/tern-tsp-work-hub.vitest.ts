@@ -558,11 +558,19 @@ test('a stale or bare history action never toggles the current panel; the curren
   const pickerId = pickerNode(h.pane, HUB)!.id
   const historyAction = (hubProps(h.pane).actions as Array<Record<string, unknown>>).find(action => String(action.id).startsWith('jobs-history#'))!
   const currentId = String(historyAction.id)
-  sendAction(h.pane, currentId.replace(/\d+$/u, '0'), undefined, pickerId)
-  sendAction(h.pane, 'jobs-history', undefined, pickerId)
+  const staleId = currentId.replace(/\d+$/u, '0')
+  assert.notEqual(staleId, currentId, 'the stale token differs from the current token')
+  sendAction(h.pane, staleId, undefined, pickerId)
   h.pane.key('\t')
   await waitUntil('the later key reaches the action zone', () => JSON.stringify(hubProps(h.pane).actions).includes('[Enter]'))
-  assert.equal(hubItems(h.pane).length, 1, 'stale and bare ids do not toggle')
+  assert.equal(hubItems(h.pane).length, 1, 'the stale id does not toggle')
+  assert.equal(hubProps(h.pane).selected, 'job:j1')
+  // Observe each refused toggle before sending the next, so two illegal
+  // transitions cannot cancel each other and satisfy the final collapsed view.
+  sendAction(h.pane, 'jobs-history', undefined, pickerId)
+  h.pane.key('\t')
+  await waitUntil('the later key returns to the list', () => !JSON.stringify(hubProps(h.pane).actions).includes('[Enter]'))
+  assert.equal(hubItems(h.pane).length, 1, 'the bare id does not toggle')
   assert.equal(hubProps(h.pane).selected, 'job:j1')
   sendPickerAction(h.pane, 'jobs-history', HUB)
   await waitUntil('the exact current token toggles', () => hubItems(h.pane).length === 2)
