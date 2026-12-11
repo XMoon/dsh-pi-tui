@@ -7,6 +7,7 @@ import { DraftFileStore } from '../../src/client/media/attachment/file-draft.ts'
 import type { FileAttachmentStoreLike } from '../../src/app/submission/direct-file-admission.ts'
 import { FileInputError } from '../../src/domain/media/errors.ts'
 import { probeAttachment } from '../../src/client/media/attachment/intake.ts'
+import { FILE_STREAM_CHUNK_BYTES } from '../../src/client/media/attachment/file-stream.ts'
 import { DraftImageStore } from '../../src/client/media/image/draft-store.ts'
 import { draftHasAttachments } from '../../src/client/media/draft-attachments.ts'
 import { prepareUserMessage, type DirectPrepareInputDeps } from '../../src/app/submission/direct-message-preparation.ts'
@@ -36,7 +37,7 @@ test('file-only preparation streams a generic draft and skips image capability',
   const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('dsh-file-submit-')
   const path = join(root, 'report.pdf')
-  const bytes = Buffer.from('%PDF-1.7\nreport')
+  const bytes = Buffer.alloc(FILE_STREAM_CHUNK_BYTES * 2 + 17, 7)
   await writeFile(path, bytes)
   const probe = await probeAttachment(path, root)
   assert.equal(probe.kind, 'file')
@@ -54,8 +55,13 @@ test('file-only preparation streams a generic draft and skips image capability',
     async saveFileStream({ data }: Parameters<FileAttachmentStoreLike['saveFileStream']>[0]) {
       saved += 1
       const chunks: Uint8Array[] = []
-      for await (const chunk of data) chunks.push(chunk)
-      return { attachmentId: 'sha256:file', name: draft.name, bytes: Buffer.concat(chunks.map(chunk => Buffer.from(chunk))).byteLength }
+      for await (const chunk of data) {
+        assert.ok(chunk.byteLength <= FILE_STREAM_CHUNK_BYTES)
+        chunks.push(chunk)
+      }
+      const stored = Buffer.concat(chunks.map(chunk => Buffer.from(chunk)))
+      assert.deepEqual(stored, bytes)
+      return { attachmentId: 'sha256:file', name: draft.name, bytes: stored.byteLength }
     },
   } as unknown as AttachmentsLike
   assert.equal(draftHasAttachments(draft.placeholder, new DraftImageStore(), files), true)
@@ -69,14 +75,20 @@ test('file-only preparation streams a generic draft and skips image capability',
   assert.equal((message.content[0] as { attachment: { bytes: number } }).attachment.bytes, bytes.byteLength)
 })
 
-test('mixed preparation preserves text/file/image order and recalled files are not re-saved', async () => {
+test('mixed preparation preserves text/file/image order and durable references', async (t) => {
+  const root = testLifecycle({ after: t.onTestFinished }).tempDir('dsh-file-submit-')
+  const path = join(root, 'report.pdf')
+  const bytes = Buffer.from('report')
+  await writeFile(path, bytes)
+  const probe = await probeAttachment(path, root)
+  assert.equal(probe.kind, 'file')
   const images = new DraftImageStore()
   const image = images.add({ bytes: new Uint8Array([1]), mediaType: 'image/png', width: 1, height: 1 })
   const files = new DraftFileStore()
   const file = files.add({
-    name: 'report.pdf',
-    byteLength: 4,
-    source: { type: 'recalled', ref: { attachmentId: 'sha256:existing', name: 'report.pdf', bytes: 4 } },
+    name: probe.name,
+    byteLength: probe.byteLength,
+    source: { type: 'path', path: probe.path, fingerprint: probe.fingerprint },
   })
   let imageSaves = 0
   let fileSaves = 0
@@ -86,9 +98,12 @@ test('mixed preparation preserves text/file/image order and recalled files are n
       imageSaves += 1
       return inputs.map(input => ({ attachmentId: 'sha256:image', mediaType: input.mediaType, bytes: input.data.byteLength, width: 1, height: 1 }))
     },
-    async saveFileStream() {
+    async saveFileStream({ data }: Parameters<FileAttachmentStoreLike['saveFileStream']>[0]) {
       fileSaves += 1
-      return { attachmentId: 'sha256:file', name: 'report.pdf', bytes: 4 }
+      const chunks: Uint8Array[] = []
+      for await (const chunk of data) chunks.push(chunk)
+      assert.deepEqual(Buffer.concat(chunks), bytes)
+      return { attachmentId: 'sha256:file', name: 'report.pdf', bytes: bytes.byteLength }
     },
   } as unknown as AttachmentsLike
   const message = await prepareUserMessage(`A ${file.placeholder} B ${image.placeholder} C`, images, {
@@ -97,8 +112,10 @@ test('mixed preparation preserves text/file/image order and recalled files are n
   }, { requestId: 'rpc-file', clientTimeZone: 'Europe/Paris' })
   assert.deepEqual(message.source, { kind: 'user', rpcId: 'rpc-file', clientTimeZone: 'Europe/Paris' })
   assert.deepEqual(message.content.map(block => block.type), ['text', 'file', 'text', 'image', 'text'])
+  assert.deepEqual(message.content.filter(block => block.type === 'file').map(block => block.attachment.attachmentId), ['sha256:file'])
+  assert.deepEqual(message.content.filter(block => block.type === 'image').map(block => block.attachment.attachmentId), ['sha256:image'])
   assert.equal(imageSaves, 1)
-  assert.equal(fileSaves, 0)
+  assert.equal(fileSaves, 1)
 })
 
 test('a file draft without attachment storage fails explicitly', async () => {
@@ -107,7 +124,7 @@ test('a file draft without attachment storage fails explicitly', async () => {
   const file = files.add({
     name: 'report.pdf',
     byteLength: 4,
-    source: { type: 'recalled', ref: { attachmentId: 'sha256:file', name: 'report.pdf', bytes: 4 } },
+    source: { type: 'path', path: '/unused/report.pdf', fingerprint: { dev: 1n, ino: 1n, size: 4n, mtimeNs: 1n } },
   })
   await assert.rejects(
     prepareUserMessage(file.placeholder, images, { ...deps(undefined), fileStore: files }),
