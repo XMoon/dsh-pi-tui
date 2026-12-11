@@ -32,13 +32,13 @@
  * - DELIBERATELY ABSENT: the TUI viewer surface (its submit → port wiring is
  *   proven by `test/tui/runner-viewer-task-integration.vitest.ts` F4-R1), a live
  *   network transport, and the official `time-context` row (its reading of this
- *   source is proven by `test/integration/request-time-zone.test.ts`).
+ *   source is proven by `test/integration/request-time-zone.vitest.ts`).
  *
  * @module @xmoon76/dsh-pi-tui/request-time-zone-child.test
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { LlmAdapter, type GenerateOptions, type StreamChunk } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
@@ -115,7 +115,7 @@ function textOf(message: DurableUserMessage): string {
 }
 
 test('the REAL Direct child follow-up persists the Client-sampled zone on the child source and keeps parent/child authority', async (t) => {
-  const life: TestLifecycle = testLifecycle(t)
+  const life: TestLifecycle = testLifecycle({ after: t.onTestFinished })
   const ctx = new Context()
   life.defer(() => ctx.fiber.dispose())
   await mountAgentLoopTestDependencies(ctx, { workingDirectory: true })
@@ -209,8 +209,6 @@ test('the REAL Direct child follow-up persists the Client-sampled zone on the ch
   // child prompt; the TUI-originated text itself stays byte-identical.
   const initial = userMessages(events).find(message => textOf(message).startsWith('child initial prompt'))
   assert.ok(initial !== undefined, 'the child log must carry the initial delegated prompt')
-  assert.equal(textOf(initial).startsWith('child initial prompt'), true,
-    'the initial delegated prompt stays untouched (official delegation guidance may follow it)')
   assert.equal(userMessages(events).filter(message => textOf(message) === 'child follow up').length, 1,
     'the follow-up lands on the child exactly once (no double delivery)')
 
@@ -252,4 +250,8 @@ test('the REAL Direct child follow-up persists the Client-sampled zone on the ch
   assert.notEqual(next.source?.rpcId, first.source?.rpcId, 'each human follow-up mints its own request identity')
   assert.equal(next.source?.clientTimeZone, 'Europe/Paris',
     'each follow-up carries the zone sampled for THAT submit')
+  const parent = sessions.get(SessionId(PARENT))
+  assert.ok(parent !== undefined)
+  assert.equal(userMessages(parent.snapshotEvents()).some(message => ['child follow up', 'child follow up two', 'unauthorized follow up'].includes(textOf(message))), false,
+    'child-directed human messages never enter the parent log')
 })

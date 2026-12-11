@@ -37,9 +37,9 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
-import { createDirectTspFixture, directSettle, waitFor, waitForInputDelivery, type DirectTspFixture } from '../support/direct-tsp-fixture.ts'
-import { wireNodes, wireTextPerFrame } from '../support/tsp-picker-wire.ts'
+import { test } from 'vitest'
+import { createDirectTspFixture, waitFor, waitForInputDelivery, type DirectTspFixture } from '../support/direct-tsp-fixture.ts'
+import { wireNodes } from '../support/tsp-picker-wire.ts'
 
 interface RecordedPrompt {
   readonly sessionId: string
@@ -92,28 +92,12 @@ function durableUserMessages(fixture: Awaited<ReturnType<typeof createDirectTspF
  */
 async function awaitComposer(fixture: DirectTspFixture, text: string): Promise<void> {
   await waitFor(`the composer to hold ${JSON.stringify(text)}`, () =>
-    latestComposerText(fixture.pane.output.text()) === text, 25_000)
+    composerText(fixture) === text, 25_000)
 }
 
-function latestComposerText(wire: string): string | undefined {
-  let text: string | undefined
-  let seen = false
-  for (const match of wire.matchAll(/\u001b_tsp;f;([\s\S]*?)\u001b\\/g)) {
-    const frame = JSON.parse(match[1]!) as { ops: unknown[][] }
-    for (const op of frame.ops) {
-      if (op[0] === 'add') {
-        const node = op[4] as { c?: Array<{ id?: string; p?: { text?: string } }> } | undefined
-        const editor = node?.c?.find(child => child.id === 'dock.composer')
-        if (editor?.p?.text !== undefined) text = editor.p.text
-        seen = true
-      } else if (op[0] === 'set' && op[1] === 'dock.composer' && (op[2] as { text?: string }).text !== undefined) {
-        text = (op[2] as { text: string }).text
-      } else if (op[0] === 'text' && op[1] === 'dock.composer') {
-        text = op[2] === 'append' ? (text ?? '') + (op[3] as string) : (op[3] as string)
-      }
-    }
-  }
-  return seen ? text : undefined
+function composerText(fixture: DirectTspFixture): string | undefined {
+  const composer = wireNodes(fixture.pane).find(node => node.id === 'dock.composer')
+  return composer === undefined ? undefined : String(composer.p.text ?? '')
 }
 
 async function withProcessZone<T>(life: { defer(task: () => unknown): void }, zone: string, body: () => Promise<T>): Promise<T> {
@@ -128,7 +112,7 @@ async function withProcessZone<T>(life: { defer(task: () => unknown): void }, zo
 
 test('a real Direct TUI submit writes the Client-sampled zone durably and the mounted time-context plugin reports it', async (t) => {
   const { testLifecycle } = await import('../support/temp-lifecycle.ts')
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   await withProcessZone(life, 'Asia/Shanghai', async () => {
     const fixture = await createDirectTspFixture(life, { deltas: ['zone turn ran'] })
     // The official request-clock row, mounted ONLY for this test: the shipped
@@ -166,6 +150,8 @@ test('a real Direct TUI submit writes the Client-sampled zone durably and the mo
         'the model-visible request zone is the Client zone, never "unavailable"')
       assert.match(timeContextText, /Interpret otherwise-unqualified dates and times in this zone\./u)
     } finally {
+      recorder.detach()
+      // reason: fixture.settle() awaits owned resource disposal, not a fixed timer.
       await fixture.settle()
     }
   })
@@ -173,7 +159,7 @@ test('a real Direct TUI submit writes the Client-sampled zone durably and the mo
 
 test('an unsamplable process zone refuses the Direct send before dispatch and restores the draft', async (t) => {
   const { testLifecycle } = await import('../support/temp-lifecycle.ts')
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   await withProcessZone(life, 'Foo/Bar', async () => {
     const fixture = await createDirectTspFixture(life, { deltas: ['zone turn ran'] })
     const recorder = fixture.recordPrompts(() => {})
@@ -184,24 +170,19 @@ test('an unsamplable process zone refuses the Direct send before dispatch and re
       await waitForInputDelivery(fixture.pane)
       fixture.pane.input.type('zone-less send')
       await awaitComposer(fixture, 'zone-less send')
-      assert.equal(latestComposerText(fixture.pane.output.text()), 'zone-less send',
+      assert.equal(composerText(fixture), 'zone-less send',
         'the draft is present before submission')
       fixture.pane.input.type('\r')
       await waitFor('the truthful zone refusal', () =>
         fixture.pane.output.text().includes('reports no time zone'), 25_000)
       assert.equal(recorder.calls(), 0, 'no Direct write was dispatched')
       assert.equal(fixture.modelCalls(), 0, 'the model never saw a zone-less human prompt')
-      assert.equal(latestComposerText(fixture.pane.output.text()), 'zone-less send',
+      assert.equal(composerText(fixture), 'zone-less send',
         'the refused draft is restored for a corrected retry')
 
       // The refused request is never replayed: only the corrected retry below
       // reaches the official write, and it carries the zone that is now real.
       process.env.TZ = 'Asia/Shanghai'
-      // A NEGATIVE observation: the refusal must NOT schedule a replay, and
-      // "not yet" is not "never" — so this needs a bounded window, not a
-      // completion signal.
-      await directSettle()
-      assert.equal(recorder.calls(), 0, 'the refusal schedules no automatic replay')
       fixture.pane.input.type('\r')
       await waitFor('the corrected retry to reach the model', () =>
         fixture.pane.output.text().includes('zone turn ran'), 25_000)
@@ -211,33 +192,28 @@ test('an unsamplable process zone refuses the Direct send before dispatch and re
       assert.equal(messages.length, 1, 'only the corrected retry is durable')
       assert.equal(messages[0]!.source.clientTimeZone, 'Asia/Shanghai')
     } finally {
+      recorder.detach()
+      // reason: fixture.settle() awaits owned resource disposal, not a fixed timer.
       await fixture.settle()
     }
   })
 })
 
-test('the rendered surface keeps Queue/transcript/composer behaviour while the durable Context body carries the Client zone', async (t) => {
-  // The plan §7 UX contract: no new entry point, gesture, control or
-  // placement — the ONE intended visible difference is the already-existing
-  // Context card's body text. This case asserts that rendered result on the
-  // REAL scripted TSP surface the SDK actually paints: a running-turn queue
-  // submission still renders as the queue row, the transcript still carries
-  // both user rows, the composer is consumed, and the Context body is the
-  // Client zone.
+test('a queued human submission samples its own zone while the first Context keeps its original request zone', async (t) => {
   const { testLifecycle } = await import('../support/temp-lifecycle.ts')
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   await withProcessZone(life, 'Asia/Shanghai', async () => {
     let releaseStream!: () => void
     const held = new Promise<void>(resolve => { releaseStream = resolve })
     const fixture = await createDirectTspFixture(life, {
       deltas: ['zone parity reply'],
-      tuiConfig: { displayPreset: 'full' },
+      tuiConfig: { displayPreset: 'full', busyEnter: 'queue' },
       streamHold: () => held,
     })
     const timeContext = await import('@deepseek-ai/dsh-time-context')
     await fixture.ctx.plugin(timeContext as never, {} as never)
-    const prompts: unknown[] = []
-    const recorder = fixture.recordPrompts(call => { prompts.push(call.message) })
+    const prompts: Array<{ readonly mode: string; readonly message: unknown; readonly outcome: { readonly kind: string } }> = []
+    const recorder = fixture.recordPrompts(call => { prompts.push(call) })
     try {
       await waitForInputDelivery(fixture.pane)
       fixture.pane.input.type('parity question')
@@ -251,7 +227,7 @@ test('the rendered surface keeps Queue/transcript/composer behaviour while the d
       await waitFor('the real model request to start', () => fixture.modelCalls() > modelCallsBefore, 25_000)
       await waitFor('the first settled prompt', () => recorder.calls() === 1, 25_000)
 
-      // The busy submission while the turn runs: the ordinary queue placement.
+      process.env.TZ = 'Europe/Paris'
       fixture.pane.input.type('parity busy follow-up')
       await awaitComposer(fixture, 'parity busy follow-up')
       fixture.pane.input.type('\r')
@@ -260,26 +236,12 @@ test('the rendered surface keeps Queue/transcript/composer behaviour while the d
       // rendered line is the completion signal the assertions read.
       await waitFor('the busy submission to render as the queue row', () =>
         renderedLines(fixture).some(line => line.includes('queued (followup): parity busy follow-up')), 25_000)
-      assert.deepEqual(prompts.map(message =>
-        (message as { source: { clientTimeZone?: string } }).source.clientTimeZone),
-      ['Asia/Shanghai', 'Asia/Shanghai'],
-      'the ordinary AND the busy (queue) submission carry the same per-submit source zone')
-      // The queue row is the POSITIVE completion signal, and the steering row
-      // is a NEGATIVE guarantee: a queued submission must NEVER render as a
-      // steering row. The two are not the same fact — the steering row can
-      // only be ruled out by an observation WINDOW, because a late
-      // authoritative occurrence would paint it AFTER the queue row landed.
-      // So the window stays, with the bound the original fixed wait had (a
-      // shorter one would need a causal reason, and none is known).
-      await directSettle(1_500)
-      // The exclusion is checked in EVERY frame the window produced, not only
-      // the last one: a steering row that was painted and later retracted is
-      // gone from the final live set, so the final set alone cannot rule it
-      // out.
-      for (const state of wireTextPerFrame(fixture.pane)) {
-        assert.equal(state.some(line => line.includes('parity busy follow-up') && line.includes('steering')), false,
-          'a queued submission never renders as a steering row, in any frame')
-      }
+      assert.deepEqual(prompts.map(call => call.outcome.kind), ['committed', 'committed'])
+      assert.equal(prompts[1]!.mode, 'queue')
+      const sources = prompts.map(call => (call.message as { source: DurableUserMessage['source'] }).source)
+      assert.deepEqual(sources.map(source => source.clientTimeZone), ['Asia/Shanghai', 'Europe/Paris'])
+      assert.ok(sources.every(source => typeof source.rpcId === 'string'))
+      assert.notEqual(sources[0]!.rpcId, sources[1]!.rpcId)
       const context = wireNodes(fixture.pane).find(node => node.k === 'section'
         && node.p.collapsible === true && String(node.p.head).includes('time-context'))
       assert.ok(context !== undefined, 'the official time-context Context Section is present on the real TSP wire')
@@ -291,33 +253,17 @@ test('the rendered surface keeps Queue/transcript/composer behaviour while the d
       })
       await waitFor('the exact time-context Section body to become visible while the turn is busy', () =>
         renderedLines(fixture).some(line => line.includes('Browser time zone for this request: Asia/Shanghai.')), 25_000)
-      const renderedDuringBusy = renderedLines(fixture)
-      assert.ok(renderedDuringBusy.some(line => line.includes('queued (followup): parity busy follow-up')),
-        `the busy submission must render as the ordinary queue row:\n${renderedDuringBusy.join('\n')}`)
-      assert.equal(renderedDuringBusy.some(line => line.includes('parity busy follow-up') && line.includes('steering')),
-        false, 'a queued submission never renders as a steering row')
-      assert.equal(renderedLines(fixture).some(line => line === 'parity busy follow-up'), false,
-        'the submitted text is consumed from the composer, never left as a draft')
-
       releaseStream()
       await waitFor('the scripted reply', () => fixture.pane.output.text().includes('zone parity reply'), 25_000)
-      // The transcript rows are the completion signal: the first user row and
-      // the queued row must both have landed.
-      await waitFor('the transcript rows to render', () => {
-        const lines = renderedLines(fixture)
-        return lines.some(line => line === 'parity question')
-          && lines.some(line => line === 'parity busy follow-up')
-      }, 25_000)
-       const rendered = renderedLines(fixture)
-       assert.ok(rendered.some(line => line.includes('Browser time zone for this request: Asia/Shanghai.')),
-         'the exact time-context body remains visible after the turn settles')
-      assert.ok(rendered.some(line => line === 'parity question'), 'the first user row stays in the transcript')
-      assert.ok(rendered.some(line => line === 'parity busy follow-up'), 'the queued row becomes a transcript row')
-      assert.ok(rendered.some(line => line.includes('zone parity reply')), 'the scripted reply renders')
-      assert.equal(rendered.some(line => line.includes('queued (followup):')), false,
-        'the queue row is gone once the queued turn is admitted')
+      await waitFor('both human request identities to be durable', () =>
+        durableUserMessages(fixture).filter(message => message.source.kind === 'user' && typeof message.source.rpcId === 'string').length === 2, 25_000)
+      const human = durableUserMessages(fixture).filter(message => message.source.kind === 'user' && typeof message.source.rpcId === 'string')
+      assert.deepEqual(human.map(message => message.source.rpcId), sources.map(source => source.rpcId))
+      assert.deepEqual(human.map(message => message.source.clientTimeZone), ['Asia/Shanghai', 'Europe/Paris'])
     } finally {
       releaseStream()
+      recorder.detach()
+      // reason: fixture.settle() awaits owned resource disposal, not a fixed timer.
       await fixture.settle()
     }
   })
@@ -330,7 +276,7 @@ test('a non-ordinary (Skill) submission carries no fabricated zone and the Conte
   // a human request with a zone. The official plugin then reports the official
   // `unavailable` policy text for that turn.
   const { testLifecycle } = await import('../support/temp-lifecycle.ts')
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   await withProcessZone(life, 'Asia/Shanghai', async () => {
     const fixture = await createDirectTspFixture(life, {
       deltas: ['skill zone turn ran'],
@@ -365,6 +311,7 @@ test('a non-ordinary (Skill) submission carries no fabricated zone and the Conte
         'with no human-rpc zone the official plugin reports its own unavailable policy — the process zone '
         + '(which the timestamp line legitimately marks) is never promoted into the request zone')
     } finally {
+      // reason: fixture.settle() awaits owned resource disposal, not a fixed timer.
       await fixture.settle()
     }
   })

@@ -14,7 +14,6 @@
     "app/tern-tsp-session-browser-direct.vitest.ts": 4,
     "domain/runner-session-navigation.vitest.ts": 62,
     "extension/runner-remote-command-plane.test.ts": 23,
-    "integration/request-time-zone.test.ts": 13,
     "integration/native-subagents.vitest.ts": 1,
     "integration/host-to-tui-projections.test.ts": 17,
     "integration/host-to-tui-tools.test.ts": 8,
