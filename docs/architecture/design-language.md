@@ -1173,7 +1173,7 @@ marqueeable title via `truncatePrimary`.
 Authority: `src/tui/components/marquee.ts` (`SelectedMarquee`, `marqueeStateAt`,
 `MARQUEE_STEP_MS`). Must-not: scroll the whole row, run a timer while nothing
 overflows, or add a fork divergence for the picker seam. Proof:
-`test/tui/marquee.vitest.ts`, `test/app/task-panel.test.ts`.
+`test/tui/marquee.vitest.ts`, `test/app/task-panel.vitest.ts`.
 
 ### 13.6 Visual assertion updates
 

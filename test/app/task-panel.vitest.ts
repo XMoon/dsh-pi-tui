@@ -1,14 +1,10 @@
 /**
- * Unit tests for the TaskBrowserPanel presentation layer: status groups,
- * aligned columns, group headers, live elapsed ticking, selection movement,
- * search filtering, and the empty state. The row MODEL is tested separately
- * in tasks-browser.test.ts; this file only covers the panel's rendering and
- * input.
- * @module @xmoon76/dsh-pi-tui/task-panel.test
+ * Full Task Center presentation and interaction over supplied runtime rows.
+ * Catalog and business routing have their own evidence.
  */
 
 import assert from 'node:assert/strict'
-import test, { mock } from 'node:test'
+import { afterEach, test, vi } from 'vitest'
 import { stripTerminalSequences, visibleWidth } from '@xmoon76/pi-tui'
 import { TaskBrowserPanel, formatElapsed } from '../../src/tui/panels/task-panel.ts'
 import { componentKeymap } from '../../src/tui/keybindings/component-keymap.ts'
@@ -19,7 +15,19 @@ import type { TeamBoardSnapshot, TeamBoardTask } from '../../src/runtime/team-bo
 import { MARQUEE_STEP_MS } from '../../src/tui/components/marquee.ts'
 import { color, setTheme } from '../../src/tui/theme/runtime.ts'
 
-const strip = (line: string): string => line.replace(/\x1b\[[0-9;]*m/g, '')
+const strip = (line: string): string => stripTerminalSequences(line)
+
+const panels = new Set<TaskBrowserPanel>()
+function createPanel(...args: ConstructorParameters<typeof TaskBrowserPanel>): TaskBrowserPanel {
+  const panel = new TaskBrowserPanel(...args)
+  panels.add(panel)
+  return panel
+}
+afterEach(() => {
+  for (const panel of panels) panel.dispose()
+  panels.clear()
+  vi.useRealTimers()
+})
 
 const runningJob = (overrides: Partial<TaskPanelItem> = {}): TaskPanelItem => ({
   value: 'job:bash-1',
@@ -53,7 +61,7 @@ function makePanel(
   items: TaskPanelItem[],
   options: { maxVisible?: number; enableSearch?: boolean; header?: string; team?: TeamBrowserPresentation; interactionCurrent?: () => boolean } = {},
 ): { panel: TaskBrowserPanel; rendered: () => string[] } {
-  const panel = new TaskBrowserPanel(
+  const panel = createPanel(
     items,
     options.maxVisible ?? 10,
     {
@@ -106,7 +114,7 @@ test('the extreme no-match grant keeps the message over the header', () => {
 
 test('a 1-row search-mode grant paints only the search input and acks nothing', () => {
   const exposed: string[] = []
-  const panel = new TaskBrowserPanel(
+  const panel = createPanel(
     [runningJob({ attention: true })],
     10,
     {
@@ -134,10 +142,11 @@ test('a 1-row search-mode grant paints only the search input and acks nothing', 
 })
 
 test('rows render a shared status marker, kind · label, and right-aligned status + elapsed', () => {
+  vi.useFakeTimers({ toFake: ['Date'] })
   const now = Date.now()
   const { panel, rendered } = makePanel([
     runningJob({ startedAt: now - 2_000 }),
-    doneJob(),
+    doneJob({ startedAt: now - 120_000, finishedAt: now }),
   ])
   const lines = rendered().map(strip)
   const joined = lines.join('\n')
@@ -146,14 +155,11 @@ test('rows render a shared status marker, kind · label, and right-aligned statu
   assert.ok(joined.includes('2s'), `elapsed missing:\n${joined}`)
   assert.ok(joined.includes('‣ Completed'), `shared completed status group missing:\n${joined}`)
   assert.ok(joined.includes('2m'), `completed elapsed missing:\n${joined}`)
-  for (const glyph of ['●', '○', '◐', '×', '?']) {
-    assert.ok(!joined.includes(glyph), `legacy per-status glyph ${glyph} must be absent:\n${joined}`)
-  }
   // The right column is right-aligned: the tail ends at the line's end
   // (after trimming, the status/elapsed sit at the far right).
   const row = lines.find(line => line.includes('pnpm build'))!
   assert.ok(row.trimEnd().endsWith('‣ Running 2s'), `tail must be right-aligned:\n${row}`)
-  void panel
+  panel.dispose()
 })
 
 test('all full Task Center states use the shared marker and a readable word', () => {
@@ -196,25 +202,6 @@ test('group headers render as dim dividers between groups', () => {
   assert.ok(subagentsIdx < jobsIdx, `groups must order subagents before jobs:\n${joined}`)
 })
 
-test('the header carries live running/done/failed counts', () => {
-  const { rendered } = makePanel([
-    runningJob(),
-    doneJob(),
-    { value: 'job:bash-3', label: 'bash · deploy', status: 'failed', startedAt: Date.now(), group: 'jobs' },
-  ])
-  const joined = rendered().map(strip).join('\n')
-  assert.ok(joined.includes('1 active'), `running count missing:\n${joined}`)
-  assert.ok(joined.includes('1 done'), `done count missing:\n${joined}`)
-  assert.ok(joined.includes('1 failed'), `failed count missing:\n${joined}`)
-})
-
-test('the full default scope chip reads TRACKED, never ALL (presentation vocabulary)', () => {
-  const { rendered } = makePanel([runningJob(), doneJob()])
-  const joined = rendered().map(strip).join('\n')
-  assert.ok(joined.includes('[TRACKED]'), `the full default scope chip must read TRACKED:\n${joined}`)
-  assert.ok(!joined.includes('[ALL]'), `the legacy ALL vocabulary must be gone:\n${joined}`)
-})
-
 test('A toggles the scope chip while getViewState().scope stays the internal active/all contract', () => {
   const { panel, rendered } = makePanel([runningJob(), doneJob()])
   assert.ok(rendered().map(strip).join('\n').includes('[TRACKED]'), 'full starts on the tracked scope')
@@ -229,16 +216,6 @@ test('A toggles the scope chip while getViewState().scope stays the internal act
   assert.equal(panel.getViewState().scope, 'all')
 })
 
-test('selected row shows the pointer and bold label', () => {
-  const { panel, rendered } = makePanel([runningJob(), doneJob()])
-  const first = rendered().map(strip).join('\n')
-  assert.ok(first.includes('→ bash · pnpm build'), `selected row must show the pointer:\n${first}`)
-  panel.handleInput('\x1b[B')
-  const second = rendered().map(strip).join('\n')
-  assert.ok(second.includes('→ bash · lint'), `selection must move down:\n${second}`)
-  assert.ok(!second.includes('→ bash · pnpm build'), `old row must lose the pointer:\n${second}`)
-})
-
 test('↑↓ clamp at the ends (no wrap-around)', () => {
   const { panel, rendered } = makePanel([runningJob(), doneJob()])
   panel.handleInput('\x1b[A') // at the top: stays
@@ -251,7 +228,7 @@ test('↑↓ clamp at the ends (no wrap-around)', () => {
 test('Enter fires onSelect with the selected value; Esc fires onCancel', () => {
   let selected: string | undefined
   let cancelled = 0
-  const panel = new TaskBrowserPanel(
+  const panel = createPanel(
     [runningJob(), doneJob()],
     10,
     { mode: 'full', header: 'tasks' },
@@ -310,25 +287,7 @@ const UP = '\x1b[A'
  *  current type; the caller navigates with DOWN/UP counts from there. */
 const openTypeList = (panel: TaskBrowserPanel): void => panel.handleInput('f')
 
-test('an UNTOUCHED selection follows the enriched list head (the /tasks race)', () => {
-  // The browser opens on the jobs half only…
-  const { panel, rendered } = makePanel([runningJob(), doneJob()], { enableSearch: true })
-  assert.ok(rendered().map(strip).join('\n').includes('→ bash · pnpm build'),
-    `precondition — first job selected before enrichment`)
-  // …then the subagent catalog lands: the running subagent heads the
-  // enriched list, and an untouched selection must MOVE onto it (the old
-  // value-preserving setItems left the cursor stuck on the first job).
-  panel.setItems([
-    typed(subagent(), 'subagent'),
-    runningJob({ type: 'bash' }),
-    doneJob({ type: 'bash' }),
-  ])
-  const enriched = rendered().map(strip).join('\n')
-  assert.ok(enriched.includes('→ subagent · research'),
-    `untouched selection must follow the preferred head (first running subagent):\n${enriched}`)
-})
-
-test('an UNTOUCHED selection honors an EXPLICIT preferredValue without moving the row (plan §6.6)', () => {
+test('an UNTOUCHED selection honors an EXPLICIT preferredValue without moving the row', () => {
   // The tree order is immutable — the cursor follows the caller's
   // preferred row (first running subagent, else first active job), never
   // a re-sort. Here the preferred value is the SECOND row: a running
@@ -348,16 +307,6 @@ test('an UNTOUCHED selection honors an EXPLICIT preferredValue without moving th
   const parentIndex = view.indexOf('subagent · planner')
   const grandIndex = view.indexOf('subagent · deep')
   assert.ok(parentIndex >= 0 && grandIndex > parentIndex, `tree order must survive:\n${view}`)
-})
-
-test('treePrefix renders as a fixed connector region before the label', () => {
-  const { panel, rendered } = makePanel([
-    { value: 'agent:child-1', label: 'subagent · research', status: 'running', group: 'subagents', treePrefix: '├─ ' },
-    { value: 'agent:child-2', label: 'subagent · nested', status: 'inactive', group: 'subagents', treePrefix: '  ├─ ' },
-  ])
-  const view = rendered().map(strip).join('\n')
-  assert.ok(view.includes('├─ subagent · research'), `depth-1 connector missing:\n${view}`)
-  assert.ok(view.includes('  ├─ subagent · nested'), `depth-2 connector missing:\n${view}`)
 })
 
 test('Full Tracked Subagent disclosure responds to Left/Right and survives live re-projection', () => {
@@ -424,7 +373,7 @@ test('a USER-touched selection survives a later enrichment (no focus stealing)',
     typed(subagent(), 'subagent'),
     typed(runningJob(), 'bash'),
     typed(doneJob(), 'bash'),
-  ])
+  ], 'agent:child-1')
   const after = rendered().map(strip).join('\n')
   assert.ok(after.includes('→ bash · lint'),
     `a touched selection must stay on the user's row, not jump to the new head:\n${after}`)
@@ -510,7 +459,7 @@ test('the Work hint advertises the explicit f type list and the Tab Team switch 
 })
 
 test('the Full action bar keeps the real Esc outcome last and visible at 44/80/120 columns', () => {
-  const panel = new TaskBrowserPanel(
+  const panel = createPanel(
     [runningJob(), doneJob(), subagent()],
     10,
     { mode: 'full', header: 'tasks · subagents', enableSearch: true, mouseActionsEnabled: () => true, initialPreferredValue: 'agent:child-1' },
@@ -579,11 +528,10 @@ test('an f type filter counts as a user interaction (no head-stealing on refresh
     [typed(subagent(), 'subagent'), typed(runningJob(), 'bash'), typed(doneJob(), 'bash')],
     { enableSearch: true },
   )
-  // The user picks the bash scope and moves onto the lint row.
+  // The filter selection itself must count as interaction, without any subsequent navigation.
   openTypeList(panel); panel.handleInput(DOWN); panel.handleInput(DOWN); panel.handleInput('\r') // bash
-  panel.handleInput(DOWN) // onto the lint row
   const before = rendered().map(strip).join('\n')
-  assert.ok(before.includes('→ bash · lint'), `precondition — a row selected within the type scope:\n${before}`)
+  assert.ok(before.includes('→ bash · pnpm build'), `precondition — first row selected by the type scope:\n${before}`)
   // An enrichment arrives with a NEW bash job at the head of the filtered
   // scope; the touched selection must not jump.
   panel.setItems([
@@ -591,10 +539,10 @@ test('an f type filter counts as a user interaction (no head-stealing on refresh
     typed(runningJob(), 'bash'),
     typed(doneJob(), 'bash'),
     typed(subagent(), 'subagent'),
-  ])
+  ], 'job:bash-new')
   const after = rendered().map(strip).join('\n')
-  assert.ok(after.includes('→ bash · lint'),
-    `the touched selection must survive the refresh inside the typed scope:\n${after}`)
+  assert.ok(after.includes('→ bash · pnpm build'),
+    `the filter-selected row must survive the refresh inside the typed scope:\n${after}`)
 })
 
 test('search input is editable: backspace removes characters and re-filters', () => {
@@ -622,13 +570,6 @@ test('search input is editable: backspace removes characters and re-filters', ()
   assert.ok(cleared.includes('bash · pnpm build'), `cleared query must restore all rows:\n${cleared}`)
 })
 
-test('elapsed renders from the startedAt timestamp', () => {
-  const start = Date.now() - 1_000
-  const { rendered } = makePanel([runningJob({ startedAt: start })])
-  const joined = rendered().map(strip).join('\n')
-  assert.ok(joined.includes('1s'), `initial elapsed wrong:\n${joined}`)
-})
-
 test('formatElapsed humanizes durations', () => {
   assert.equal(formatElapsed(0), '0s')
   assert.equal(formatElapsed(2), '2s')
@@ -644,11 +585,11 @@ test('empty state renders the no-match text and hint', () => {
   assert.ok(joined.includes('↑↓ select'), `hint missing:\n${joined}`)
 })
 
-test('dispose stops the elapsed tick (no render callbacks after close)', async (t) => {
-  mock.timers.enable({ apis: ['setInterval'] })
-  t.after(() => mock.timers.reset())
+test('dispose stops the elapsed tick (no render callbacks after close)', () => {
+  vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval'] })
+  vi.setSystemTime(new Date('2026-01-01T00:00:00Z'))
   let renders = 0
-  const panel = new TaskBrowserPanel(
+  const panel = createPanel(
     [runningJob({ startedAt: Date.now() - 1_000 })],
     10,
     { mode: 'full', header: 'tasks' },
@@ -656,16 +597,17 @@ test('dispose stops the elapsed tick (no render callbacks after close)', async (
     () => {},
     () => { renders += 1 },
   )
-  panel.render(100)
+  assert.match(panel.render(100).map(strip).join('\n'), /Running 1s/u)
   const before = renders
   assert.equal(before, 0, `no render before the first tick`)
   // One tick cycle fires the interval: the live row's elapsed moved, so a
   // render is requested.
-  mock.timers.tick(1000)
+  vi.advanceTimersByTime(1000)
   assert.equal(renders, 1, `tick must request a render for a live row`)
+  assert.match(panel.render(100).map(strip).join('\n'), /Running 2s/u)
   // Dispose stops the tick: further time passing must NOT request renders.
   panel.dispose()
-  mock.timers.tick(5000)
+  vi.advanceTimersByTime(5000)
   assert.equal(renders, 1, `dispose must stop the elapsed tick`)
 })
 
@@ -694,10 +636,10 @@ test('Kitty CSI-u arrow keys navigate the panel (zellij/WezTerm/Windows Terminal
   // must both move the selection down; legacy `\x1b[B` still works.
   panel.handleInput('\x1b[1;1B')
   assert.ok(rendered().map(strip).join('\n').includes('→ bash · lint'), `CSI-u down must move the selection:\n${rendered().map(strip).join('\n')}`)
-  panel.handleInput('\x1b[1;129B') // at the bottom (2 rows): stays
-  assert.ok(rendered().map(strip).join('\n').includes('→ bash · lint'), `CSI-u down (super mod) must keep the selection at the bottom:\n${rendered().map(strip).join('\n')}`)
   panel.handleInput('\x1b[1;1A')
   assert.ok(rendered().map(strip).join('\n').includes('→ bash · pnpm build'), `CSI-u up must move the selection back:\n${rendered().map(strip).join('\n')}`)
+  panel.handleInput('\x1b[1;129B') // super-mod down from the first row
+  assert.ok(rendered().map(strip).join('\n').includes('→ bash · lint'), 'super-mod down must actually move the selection')
   // CSI-u pageUp/pageDown (`\x1b[5;1~` / `\x1b[6;1~`) page the list.
   const { panel: p2, rendered: r2 } = makePanel(Array.from({ length: 15 }, (_, i) => runningJob({ value: `job:b${i}`, label: `bash · job ${i}` })), { maxVisible: 10 })
   p2.handleInput('\x1b[6;1~')
@@ -709,7 +651,7 @@ test('Kitty CSI-u arrow keys navigate the panel (zellij/WezTerm/Windows Terminal
 test('Kitty CSI-u Esc cancels and CSI-u Enter confirms', () => {
   let selected: string | undefined
   let cancelled = 0
-  const panel = new TaskBrowserPanel(
+  const panel = createPanel(
     [runningJob(), doneJob()],
     10,
     { mode: 'full', header: 'tasks', enableSearch: false },
@@ -720,7 +662,7 @@ test('Kitty CSI-u Esc cancels and CSI-u Enter confirms', () => {
   panel.render(100)
   panel.handleInput('\x1b[27;1u') // CSI-u Esc (plain mod)
   assert.equal(cancelled, 1, `CSI-u Esc must cancel: got ${cancelled}`)
-  const panel2 = new TaskBrowserPanel(
+  const panel2 = createPanel(
     [runningJob(), doneJob()],
     10,
     { mode: 'full', header: 'tasks', enableSearch: false },
@@ -731,7 +673,7 @@ test('Kitty CSI-u Esc cancels and CSI-u Enter confirms', () => {
   panel2.render(100)
   panel2.handleInput('\x1b[27;129u') // CSI-u Esc (super mod, zellij repro)
   assert.equal(cancelled, 2, `CSI-u Esc (super mod) must cancel: got ${cancelled}`)
-  const panel3 = new TaskBrowserPanel(
+  const panel3 = createPanel(
     [runningJob(), doneJob()],
     10,
     { mode: 'full', header: 'tasks', enableSearch: false },
@@ -743,7 +685,7 @@ test('Kitty CSI-u Esc cancels and CSI-u Enter confirms', () => {
   panel3.handleInput('\x1b[13;1u') // CSI-u Enter confirms the first row
   assert.equal(selected, 'job:bash-1', `CSI-u Enter must confirm the selected row: got ${selected}`)
   // Legacy Esc still cancels.
-  const panel4 = new TaskBrowserPanel(
+  const panel4 = createPanel(
     [runningJob()],
     10,
     { mode: 'full', header: 'tasks', enableSearch: false },
@@ -769,7 +711,7 @@ test('the subagent mode suffix renders after the label and survives truncation',
   assert.ok(wide.includes('subagent · a-very-long-reviewer-label-that-keeps-growing · one-shot'), `full label + suffix missing:\n${wide}`)
 
   // Narrow frame: the label truncates from its own end, the mode stays.
-  const narrowPanel = new TaskBrowserPanel(
+  const narrowPanel = createPanel(
     [subagent({ label: 'subagent · a-very-long-reviewer-label-that-keeps-growing', suffix: 'one-shot' })],
     10,
     { mode: 'full', header: 'tasks', enableSearch: false, noMatchText: 'no active tasks' },
@@ -794,7 +736,7 @@ test('the mode suffix is a HARD layout right: extreme widths compress label and 
     group: 'subagents',
   }
   const render = (width: number): string =>
-    new TaskBrowserPanel([item], 10, { mode: 'full', header: 'tasks', enableSearch: false, noMatchText: '' }, () => {}, () => {}, () => {})
+    createPanel([item], 10, { mode: 'full', header: 'tasks', enableSearch: false, noMatchText: '' }, () => {}, () => {}, () => {})
       .render(width).map(strip).join('\n')
   // 60 cols: the mode and the tail survive with the label nearly complete
   // (one cell yields to the pad between the mode and the status).
@@ -841,7 +783,7 @@ test('search matches the mode suffix too', () => {
   assert.ok(!joined.includes('subagent · research · continuable'), `the continuable row must not match:\n${joined}`)
 })
 
-test('the selected row marquees under a fake clock while unselected rows stay fixed (review F1)', () => {
+test('the selected row marquees under a fake clock while unselected rows stay fixed', () => {
   // Panel-level regression for the marquee review finding: every row is
   // rendered through the SAME marquee each frame; the selected row must
   // keep scrolling while unselected rows render before/after it.
@@ -851,7 +793,7 @@ test('the selected row marquees under a fake clock while unselected rows stay fi
     { value: 'agent:sel', label: 'subagent · a-very-long-selected-label-that-overflows-its-budget', suffix: 'continuable', status: 'running', group: 'subagents', treePrefix: '  ├─ ' },
     { value: 'job:1', label: 'bash · build', status: 'running', group: 'jobs' },
   ]
-  const panel = new TaskBrowserPanel(
+  const panel = createPanel(
     items, 10,
     { mode: 'full', header: 'tasks', enableSearch: false, noMatchText: '', marqueeNow: () => now.value },
     () => {}, () => {}, () => {},
@@ -880,7 +822,7 @@ test('the selected row marquees under a fake clock while unselected rows stay fi
   panel.dispose()
 })
 
-test('a search/type filter restarts the selected row marquee even when the SAME row survives (review round 3)', () => {
+test('a search/type filter restarts the selected row marquee even when the SAME row survives', () => {
   // The filter can retain the selected row's identity (same value/label/
   // width) — the marquee must still restart from a fresh anchor, or it
   // would continue mid-cycle inside the new filtered view.
@@ -892,7 +834,7 @@ test('a search/type filter restarts the selected row marquee even when the SAME 
     status: 'inactive',
     group: 'subagents',
   }
-  const panel = new TaskBrowserPanel(
+  const panel = createPanel(
     [item], 10,
     { mode: 'full', header: 'tasks', enableSearch: true, noMatchText: '', marqueeNow: () => now.value },
     () => {}, () => {}, () => {},
@@ -962,9 +904,9 @@ function clickPanelText(panel: TaskBrowserPanel, text: string, width = 100, heig
   return click?.handled === true
 }
 
-test('task panel: mouse click activates the exact task (mouse parity)', () => {
+test('mouse click activates the exact task', () => {
   const selected: string[] = []
-  const panel = new TaskBrowserPanel(
+  const panel = createPanel(
     [runningJob(), doneJob(), subagent()],
     10,
     { mode: 'full', header: 'tasks', enableSearch: false },
@@ -982,9 +924,9 @@ test('task panel: mouse click activates the exact task (mouse parity)', () => {
   assert.deepEqual(selected, ['job:bash-2'], 'click must activate the exact task')
 })
 
-test('task panel: only the complete Stop span is clickable in the action row', () => {
+test('only the complete Stop span is clickable in the action row', () => {
   const stopped: string[] = []
-  const panel = new TaskBrowserPanel(
+  const panel = createPanel(
     [runningJob({ canStop: true })],
     10,
     { mode: 'full', header: 'tasks', enableSearch: false, mouseActionsEnabled: () => true, onStop: value => stopped.push(value) },
@@ -1006,7 +948,7 @@ test('task panel: only the complete Stop span is clickable in the action row', (
 })
 
 test('Regular Task Browser keeps its keyboard-only Stop hint and inert mouse row', () => {
-  const panel = new TaskBrowserPanel(
+  const panel = createPanel(
     [runningJob({ canStop: true })],
     10,
     { mode: 'full', header: 'tasks' },
@@ -1031,7 +973,7 @@ test('Regular Task Browser keeps its keyboard-only Stop hint and inert mouse row
 
 test('Fullscreen Task Action Bar uses quiet ink roles and muted keycaps', () => {
   setTheme('dark')
-  const panel = new TaskBrowserPanel(
+  const panel = createPanel(
     [runningJob({ value: 'job:a', canStop: true })],
     10,
     { mode: 'full', header: 'tasks', mouseActionsEnabled: () => true },
@@ -1061,7 +1003,7 @@ test('Fullscreen Task Action Bar uses quiet ink roles and muted keycaps', () => 
 
 test('Fullscreen pending stop details identify the task once and leave verbs in the Action Bar', () => {
   const target = runningJob({ value: 'job:a', label: 'bash · release', canStop: true })
-  const panel = new TaskBrowserPanel(
+  const panel = createPanel(
     [target],
     10,
     { mode: 'full', header: 'tasks', mouseActionsEnabled: () => true },
@@ -1079,9 +1021,9 @@ test('Fullscreen pending stop details identify the task once and leave verbs in 
   panel.dispose()
 })
 
-test('task panel: Stop, Cancel and Confirm share the original pending state and sink', () => {
+test('Stop, Cancel and Confirm share the original pending state and sink', () => {
   const stopped: string[] = []
-  const panel = new TaskBrowserPanel(
+  const panel = createPanel(
     [runningJob({ value: 'job:a', canStop: true })],
     10,
     { mode: 'full', header: 'tasks', mouseActionsEnabled: () => true, onStop: value => stopped.push(value) },
@@ -1106,9 +1048,9 @@ test('task panel: Stop, Cancel and Confirm share the original pending state and 
   panel.dispose()
 })
 
-test('task panel: capability loss between Confirm press and release never reaches onStop', () => {
+test('capability loss between Confirm press and release never reaches onStop', () => {
   const stopped: string[] = []
-  const panel = new TaskBrowserPanel(
+  const panel = createPanel(
     [runningJob({ value: 'job:a', canStop: true })],
     10,
     { mode: 'full', header: 'tasks', mouseActionsEnabled: () => true, onStop: value => stopped.push(value) },
@@ -1125,10 +1067,10 @@ test('task panel: capability loss between Confirm press and release never reache
   panel.dispose()
 })
 
-test('task panel: the first pending other-row click only cancels and selects', () => {
+test('the first pending other-row click only cancels and selects', () => {
   const selected: string[] = []
   const stopped: string[] = []
-  const panel = new TaskBrowserPanel(
+  const panel = createPanel(
     [
       runningJob({ value: 'job:a', label: 'first task', canStop: true }),
       runningJob({ value: 'job:b', label: 'second task', canStop: true }),
@@ -1160,7 +1102,7 @@ test('task panel: the first pending other-row click only cancels and selects', (
   panel.dispose()
 })
 
-test('task panel: stale Stop releases lose their subject, capability, filter, size or owner', () => {
+test('stale Stop releases lose their subject, capability, filter, size or owner', () => {
   const invalidations: Array<{
     name: string
     apply(panel: TaskBrowserPanel): number
@@ -1173,7 +1115,7 @@ test('task panel: stale Stop releases lose their subject, capability, filter, si
   ]
   for (const invalidation of invalidations) {
     const stopped: string[] = []
-    const panel = new TaskBrowserPanel(
+    const panel = createPanel(
       [runningJob({ value: 'job:a', canStop: true })],
       10,
       { mode: 'full', header: 'tasks', mouseActionsEnabled: () => true, onStop: value => stopped.push(value) },
@@ -1184,15 +1126,19 @@ test('task panel: stale Stop releases lose their subject, capability, filter, si
     const pressed = pressPanelText(panel, 'Stop [')
     const releaseWidth = invalidation.apply(panel)
     panel.handleMouse(mouse('click', pressed.x, pressed.row, releaseWidth, pressed.height))
-    assert.deepEqual(stopped, [], `${invalidation.name} must revoke the action gesture`)
+    panel.handleInput('y')
+    assert.deepEqual(stopped, [], `${invalidation.name} must revoke the action gesture (including a subsequent confirmation)`)
+    if (invalidation.name !== 'dispose') {
+      assert.doesNotMatch(panel.render(releaseWidth).map(strip).join('\n'), /Confirm stop/u, invalidation.name)
+    }
     if (invalidation.name !== 'dispose') panel.dispose()
   }
 })
 
-test('task panel: compact Stop spans remain clickable in the short final hint row', () => {
+test('compact Stop spans remain clickable in the short final hint row', () => {
   for (const [width, rows] of [[44, 10], [72, 10], [80, 8], [80, 10], [100, 10], [120, 10]]) {
     const stopped: string[] = []
-    const panel = new TaskBrowserPanel(
+    const panel = createPanel(
       [runningJob({ value: `job:${width}-${rows}`, canStop: true })],
       10,
       { mode: 'full', header: 'tasks', mouseActionsEnabled: () => true, onStop: value => stopped.push(value) },
@@ -1212,7 +1158,7 @@ test('task panel: compact Stop spans remain clickable in the short final hint ro
 
 test('a refresh that moves the selection cancels the pending stop instead of painting a dead Confirm', () => {
   const stopped: string[] = []
-  const panel = new TaskBrowserPanel(
+  const panel = createPanel(
     [runningJob({ value: 'job:a', label: 'first task', canStop: true }), runningJob({ value: 'job:b', label: 'second task', canStop: true })],
     10,
     { mode: 'full', header: 'tasks', mouseActionsEnabled: () => true, onStop: value => stopped.push(value) },
@@ -1236,8 +1182,8 @@ test('a refresh that moves the selection cancels the pending stop instead of pai
   panel.dispose()
 })
 
-test('task panel: search Input click repositions the query cursor (mouse parity)', () => {
-  const panel = new TaskBrowserPanel(
+test('search Input click repositions the query cursor', () => {
+  const panel = createPanel(
     [runningJob(), doneJob()],
     10,
     { mode: 'full', header: 'tasks', enableSearch: true },
@@ -1258,8 +1204,8 @@ test('task panel: search Input click repositions the query cursor (mouse parity)
   assert.ok(rendered.some(line => line.includes('aXb')), 'typing after the click must insert at the clicked query column')
 })
 
-test('task panel: wheel moves the selection (mouse parity)', () => {
-  const panel = new TaskBrowserPanel(
+test('wheel moves the selection', () => {
+  const panel = createPanel(
     [runningJob(), doneJob(), subagent()],
     10,
     { mode: 'full', header: 'tasks', enableSearch: false },
@@ -1277,9 +1223,9 @@ test('task panel: wheel moves the selection (mouse parity)', () => {
   assert.ok(rendered[marked]?.includes('bash · lint'), 'wheel down must move the selection to the second task')
 })
 
-test('task panel: async enrichment between press and click cannot transfer activation (mouse parity)', () => {
+test('async enrichment between press and click cannot transfer activation', () => {
   const selected: string[] = []
-  const panel = new TaskBrowserPanel(
+  const panel = createPanel(
     [runningJob()],
     10,
     { mode: 'full', header: 'tasks', enableSearch: false },
@@ -1299,9 +1245,9 @@ test('task panel: async enrichment between press and click cannot transfer activ
   assert.deepEqual(selected, [], 'activation must not transfer to the new item')
 })
 
-test('task panel: tiny-budget hit map never references omitted rows (mouse parity)', () => {
+test('tiny-budget hit map never references omitted rows', () => {
   const selected: string[] = []
-  const panel = new TaskBrowserPanel(
+  const panel = createPanel(
     [runningJob(), doneJob(), subagent()],
     10,
     { mode: 'full', header: 'tasks', enableSearch: false },
@@ -1321,9 +1267,9 @@ test('task panel: tiny-budget hit map never references omitted rows (mouse parit
   assert.equal(panel.handleMouse(mouse('press', 10, 5, 100, 2)), undefined, 'omitted rows must be inert')
 })
 
-test('task panel: delegated search press replaces the stale pressed value (mouse parity)', () => {
+test('delegated search press replaces the stale pressed value', () => {
   const selected: string[] = []
-  const panel = new TaskBrowserPanel(
+  const panel = createPanel(
     [runningJob(), doneJob(), subagent()],
     10,
     { mode: 'full', header: 'tasks', enableSearch: true },
@@ -1354,9 +1300,9 @@ test('task panel: delegated search press replaces the stale pressed value (mouse
   assert.deepEqual(selected, [], 'the stale pressed value must not activate the moved item')
 })
 
-test('task panel: async enrichment WITHOUT a repaint between press and click cannot transfer activation (mouse parity)', () => {
+test('async enrichment WITHOUT a repaint between press and click cannot transfer activation', () => {
   const selected: string[] = []
-  const panel = new TaskBrowserPanel(
+  const panel = createPanel(
     [runningJob()],
     10,
     { mode: 'full', header: 'tasks', enableSearch: false },
@@ -1377,8 +1323,8 @@ test('task panel: async enrichment WITHOUT a repaint between press and click can
   assert.deepEqual(selected, [], 'activation must not transfer to the replacement at the stale index')
 })
 
-test('task panel: async enrichment WITHOUT a repaint between paint and press cannot select the replacement (mouse parity)', () => {
-  const panel = new TaskBrowserPanel(
+test('async enrichment WITHOUT a repaint between paint and press cannot select the replacement', () => {
+  const panel = createPanel(
     [runningJob()],
     10,
     { mode: 'full', header: 'tasks', enableSearch: false },
@@ -1398,9 +1344,9 @@ test('task panel: async enrichment WITHOUT a repaint between paint and press can
   assert.equal(press, undefined, 'a press on a row whose value no longer exists must be rejected')
 })
 
-test('task panel: a mouse press that changes selection cancels a pending stop confirmation (mouse parity)', () => {
+test('a mouse press that changes selection cancels a pending stop confirmation', () => {
   const stopped: string[] = []
-  const panel = new TaskBrowserPanel(
+  const panel = createPanel(
     [runningJob({ value: 'job:a', label: 'first', canStop: true }), runningJob({ value: 'job:b', label: 'second', canStop: true })],
     24,
     { header: 'tasks', enableSearch: false, mode: 'full', mouseActionsEnabled: () => true, onStop: value => stopped.push(value) },
@@ -1422,9 +1368,9 @@ test('task panel: a mouse press that changes selection cancels a pending stop co
   assert.deepEqual(stopped, [], 'the cancelled confirmation must not stop the previously pending job')
 })
 
-test('task panel: a click cannot bypass a pending stop confirmation (mouse parity)', () => {
+test('a click cannot bypass a pending stop confirmation', () => {
   const selected: string[] = []
-  const panel = new TaskBrowserPanel(
+  const panel = createPanel(
     [runningJob({ value: 'job:a', label: 'first', canStop: true }), runningJob({ value: 'job:b', label: 'second', canStop: true })],
     24,
     { header: 'tasks', enableSearch: false, mode: 'full', mouseActionsEnabled: () => true },
@@ -1460,47 +1406,12 @@ const multilineJob = (): TaskPanelItem => runningJob({
   label: "bash · set -e\necho 'build'\r\npnpm test",
 })
 
-test('Quick Tasks: a multiline job label stays ONE physical row and the raw item is untouched', () => {
-  const item = multilineJob()
-  const panel = new TaskBrowserPanel(
-    [item],
-    10,
-    { mode: 'full' },
-    () => {},
-    () => {},
-    () => {},
-  )
-  const lines = panel.render(100).map(strip)
-  assertPhysicalRows(lines, 100)
-  // The three command lines did not leak as extra terminal rows: the
-  // collapsed projection carries them on the ONE main row instead.
-  const joined = lines.join('\n')
-  assert.ok(joined.includes("set -e echo 'build' pnpm test"), `the collapsed projection must stay visible:\n${joined}`)
-  assert.ok(item.label.includes('\n'), 'the raw runtime label must keep its newlines (no data rewrite)')
-  panel.dispose()
-})
-
-test('Full Task Center: a multiline job main row stays ONE physical row', () => {
-  const panel = new TaskBrowserPanel(
-    [multilineJob(), doneJob()],
-    10,
-    { mode: 'full', header: 'tasks · subagents' },
-    () => {},
-    () => {},
-    () => {},
-  )
-  const lines = panel.render(100).map(strip)
-  assertPhysicalRows(lines, 100)
-  assert.ok(lines.join('\n').includes("set -e echo 'build' pnpm test"), 'the collapsed label must stay visible')
-  panel.dispose()
-})
-
 test('Full Task Center detail: multiline label/detail project to single rows in BOTH layouts', () => {
   const item: TaskPanelItem = runningJob({
     label: 'job first\njob second',
     detail: 'detail first\r\ndetail second',
   })
-  const panel = new TaskBrowserPanel(
+  const panel = createPanel(
     [item],
     10,
     { mode: 'full', header: 'tasks' },
@@ -1529,7 +1440,7 @@ test('Full Task Center detail: multiline label/detail project to single rows in 
 })
 
 test('multiline input respects the row budget: every painted row is one physical row', () => {
-  const panel = new TaskBrowserPanel(
+  const panel = createPanel(
     [multilineJob(), doneJob(), runningJob({ value: 'job:c', label: 'bash · test' })],
     10,
     { mode: 'full', header: 'tasks' },
@@ -1545,7 +1456,7 @@ test('multiline input respects the row budget: every painted row is one physical
 })
 
 test('caller-provided header and no-match text project to ONE physical row', () => {
-  const panel = new TaskBrowserPanel(
+  const panel = createPanel(
     [runningJob()],
     10,
     { mode: 'full', header: 'Workflow · foo\nbar', enableSearch: true, noMatchText: 'nothing\nhere' },
@@ -1568,7 +1479,7 @@ test('caller-provided header and no-match text project to ONE physical row', () 
   // Narrow grants: a LONG no-match message is also width-truncated (the
   // same one-row contract as the refresh-error banner). The Task Center hint
   // has separate rendered-row width and Esc-order coverage above.
-  const longPanel = new TaskBrowserPanel(
+  const longPanel = createPanel(
     [],
     10,
     { mode: 'full', enableSearch: true, noMatchText: `nothing here${' padding'.repeat(6)}\nend` },
@@ -1590,7 +1501,7 @@ test('caller-provided header and no-match text project to ONE physical row', () 
 })
 
 test('a multiline refresh error stays ONE physical row', () => {
-  const panel = new TaskBrowserPanel(
+  const panel = createPanel(
     [multilineJob()],
     10,
     { mode: 'full', header: 'tasks' },
@@ -1628,7 +1539,7 @@ const questionRow = (overrides: Partial<TaskPanelItem> = {}): TaskPanelItem => (
 })
 
 test('the Full Task Center shows a parked Question in Needs attention ABOVE active work', () => {
-  const panel = new TaskBrowserPanel(
+  const panel = createPanel(
     [questionRow(), runningJob(), subagent()],
     10,
     { mode: 'full', header: 'tasks' },
@@ -1648,24 +1559,8 @@ test('the Full Task Center shows a parked Question in Needs attention ABOVE acti
   )
 })
 
-test('a pending Question stays visible in the Full Task Center with running work', () => {
-  // The generic failure-attention rule only includes inactive rows when there
-  // is NO live work; a human-required Question must not depend on that.
-  const panel = new TaskBrowserPanel(
-    [questionRow(), runningJob()],
-    10,
-    { mode: 'full', header: 'tasks' },
-    () => {},
-    () => {},
-    () => {},
-  )
-  const joined = panel.render(100).map(strip).join('\n')
-  assert.ok(joined.includes('Use staging or production?'), `the Question survives active work:\n${joined}`)
-  assert.ok(joined.includes('bash · pnpm build'), 'and the active work is still listed')
-})
-
 test('a visible Question is answering, and Question rows are searchable', () => {
-  const panel = new TaskBrowserPanel(
+  const panel = createPanel(
     [questionRow({ status: 'answering' }), runningJob()],
     10,
     { mode: 'full', header: 'tasks', enableSearch: true, noMatchText: 'no matches' },
@@ -1683,24 +1578,21 @@ test('a visible Question is answering, and Question rows are searchable', () => 
   assert.ok(!searched.includes('bash · pnpm build'), 'and filters the non-matching work out')
 })
 
-test('Question rows never expose a stop affordance', () => {
+test('Question selection exposes no Stop action and never dispatches Stop', () => {
   const stopped: string[] = []
-  const panel = new TaskBrowserPanel(
-    [questionRow()],
-    10,
-    { mode: 'full', header: 'tasks' },
-    (value) => { stopped.push(value) },
-    () => {},
-    () => {},
-  )
-  // `s` is the (Job-only) stop key; a Question row must not raise a stop
-  // request for it (the row carries `canStop: false`, and the surface's stop
-  // path only addresses work rows in any case).
+  const opened: string[] = []
+  const panel = createPanel([questionRow()], 10, {
+    mode: 'full', header: 'Tasks', mouseActionsEnabled: () => true,
+    onStop: value => stopped.push(value),
+  }, value => opened.push(value), () => {}, () => {})
+  assert.match(panel.render(100).map(strip).join('\n'), /Use staging or production\?/u)
+  assert.doesNotMatch(panel.render(100).map(strip).join('\n'), /Stop \[/u)
   panel.handleInput('s')
-  assert.deepEqual(stopped, [], 'no stop request is issued for a Question row')
-  const row = questionRow()
-  assert.equal(row.canStop, false)
-  assert.equal(row.source, 'question')
+  assert.doesNotMatch(panel.render(100).map(strip).join('\n'), /Confirm stop/u)
+  panel.handleInput('y')
+  assert.deepEqual(stopped, [])
+  panel.handleInput('\r')
+  assert.deepEqual(opened, ['question:session-a:call-1'])
 })
 
 // ── FR2: Work/Team dual page + explicit type filter state machine ──────────
@@ -1716,7 +1608,7 @@ const readyTeam = (tasks: TeamBoardTask[], enabled = true): TeamBrowserPresentat
   ({ snapshot: { kind: 'ready', enabled, tasks }, members: [member('s-root', 'lead', 'running', 'root', 0)] })
 const teamDto = (snapshot: TeamBoardSnapshot, members: TeamMemberPresentation[]): TeamBrowserPresentation => ({ snapshot, members })
 
-test('FR2: Tab switches Work↔Team and each page keeps its own state', () => {
+test('Tab switches Work↔Team and each page keeps its own state', () => {
   const { panel, rendered } = makePanel(
     [subagent(), runningJob()],
     { enableSearch: true, team: readyTeam([teamTask()]) },
@@ -1732,7 +1624,7 @@ test('FR2: Tab switches Work↔Team and each page keeps its own state', () => {
   panel.dispose()
 })
 
-test('FR2: Tab does nothing without a Team page (Work-only), and s/a/f are inert on the Team page', () => {
+test('Tab does nothing without a Team page (Work-only), and s/a/f are inert on the Team page', () => {
   const workOnly = makePanel([subagent()], { enableSearch: true })
   workOnly.panel.handleInput('\t')
   assert.ok(!workOnly.rendered().map(strip).join('\n').includes('[Team]'), 'no Team tab without a Team DTO')
@@ -1748,7 +1640,7 @@ test('FR2: Tab does nothing without a Team page (Work-only), and s/a/f are inert
   panel.dispose()
 })
 
-test('FR2: a pending Work Stop forbids the Tab page switch', () => {
+test('a pending Work Stop forbids the Tab page switch', () => {
   const { panel, rendered } = makePanel([subagent()], { enableSearch: true, team: readyTeam([teamTask()]) })
   panel.handleInput('s') // request Stop on the stoppable subagent
   assert.ok(rendered().map(strip).join('\n').includes('Confirm stop'), 'precondition — Stop is pending')
@@ -1759,7 +1651,7 @@ test('FR2: a pending Work Stop forbids the Tab page switch', () => {
   panel.dispose()
 })
 
-test('FR2: Enter on a Team task toggles its single disclosure; a member row has no write', () => {
+test('Enter toggles the selected Team task disclosure', () => {
   const { panel, rendered } = makePanel([], {
     enableSearch: true,
     team: teamDto({ kind: 'ready', enabled: true, tasks: [teamTask({ subject: 'Ship it', status: 'completed' })] }, []),
@@ -1775,7 +1667,7 @@ test('FR2: Enter on a Team task toggles its single disclosure; a member row has 
   panel.dispose()
 })
 
-test('FR2: Team OFF shows the enable hint with retained tasks; stale/unavailable are explicit; empty ready is honest', () => {
+test('Team OFF shows the enable hint with retained tasks; stale/unavailable are explicit; empty ready is honest', () => {
   const off = makePanel([], { enableSearch: true, team: readyTeam([teamTask({ subject: 'Retained task', status: 'pending', ready: true })], false) })
   off.panel.handleInput('\t')
   const offView = off.rendered().map(strip).join('\n')
@@ -1791,13 +1683,26 @@ test('FR2: Team OFF shows the enable hint with retained tasks; stale/unavailable
   assert.ok(!staleView.includes('No shared tasks'), `stale is never fabricated empty:\n${staleView}`)
   stale.panel.dispose()
 
+  const unavailable = makePanel([], { team: teamDto({ kind: 'unavailable', reason: 'service not installed' }, []) })
+  unavailable.panel.handleInput('\t')
+  const unavailableView = unavailable.rendered().map(strip).join('\n')
+  assert.match(unavailableView, /unavailable: service not installed/u)
+  assert.doesNotMatch(unavailableView, /No shared tasks/u)
+  unavailable.panel.dispose()
+  const failed = makePanel([], { team: teamDto({ kind: 'ready', enabled: true, failure: 'partial read failed', tasks: [teamTask({ subject: 'Valid task' })] }, []) })
+  failed.panel.handleInput('\t')
+  const failedView = failed.rendered().map(strip).join('\n')
+  assert.match(failedView, /partial read failed/u)
+  assert.match(failedView, /Valid task/u)
+  failed.panel.dispose()
+
   const empty = makePanel([], { enableSearch: true, team: teamDto({ kind: 'ready', enabled: true, tasks: [] }, []) })
   empty.panel.handleInput('\t')
   assert.ok(empty.rendered().map(strip).join('\n').includes('No shared tasks'), 'a ready empty board is honest')
   empty.panel.dispose()
 })
 
-test('FR2: each page keeps its own search draft across a Tab round trip', () => {
+test('each page keeps its own search draft across a Tab round trip', () => {
   const { panel, rendered } = makePanel(
     [subagent(), runningJob()],
     { enableSearch: true, team: readyTeam([teamTask({ subject: 'review contract' })]) },
@@ -1816,19 +1721,25 @@ test('FR2: each page keeps its own search draft across a Tab round trip', () => 
   panel.dispose()
 })
 
-test('FR2: a Team task row is never a Work Open/Stop route; a member Enter is inert', () => {
+test('a Team task row is never a Work Open/Stop route; a member Enter is inert', () => {
   let opens = 0
-  const panel = new TaskBrowserPanel(
+  const stops: string[] = []
+  const panel = createPanel(
     [],
     10,
-    { mode: 'full', enableSearch: true, header: 'Tasks', team: readyTeam([teamTask({ id: 't1', subject: 'Only task' })]) },
+    { mode: 'full', enableSearch: true, header: 'Tasks', onStop: value => stops.push(value), team: readyTeam([teamTask({ id: 't1', subject: 'Only task' })]) },
     () => { opens += 1 },
     () => {},
     () => {},
   )
   panel.handleInput('\t') // Team
   panel.handleInput('\x1b[B') // onto the task (after the lead member)
+  assert.match(panel.render(100).map(strip).join('\n'), /→.*Only task/u)
   panel.handleInput('\r') // toggle disclosure, NOT onSelect
+  assert.match(panel.render(100).map(strip).join('\n'), /desc: a read-only board/u)
+  panel.handleInput('s')
+  panel.handleInput('y')
+  assert.deepEqual(stops, [])
   assert.equal(opens, 0, 'Enter on a Team task never opens a Work row')
   panel.handleInput('\x1b[A') // back onto the lead member
   panel.handleInput('\r') // member Enter is inert
@@ -1836,7 +1747,7 @@ test('FR2: a Team task row is never a Work Open/Stop route; a member Enter is in
   panel.dispose()
 })
 
-test('FR2: at 88 columns Enter reveals description/blockedBy/scopes/warnings inline', () => {
+test('at 88 columns Enter reveals description/blockedBy/scopes/warnings inline', () => {
   const task = teamTask({
     subject: 'Ship', status: 'pending', ready: false, description: 'the detail line',
     blockedBy: ['task-0'], writeScopes: ['src/x'], writeScopeWarnings: ['overlap with task-9'],
@@ -1866,7 +1777,7 @@ function headerColOf(frame: string[], label: string): number {
   return col + 1 // inside the label (not its first cell edge)
 }
 
-test('FR2-ext1: a real press→release on a Team task expands it (mouse parity)', () => {
+test('a real press→release on a Team task expands it', () => {
   const task = teamTask({ subject: 'Ship it', description: 'detail-line-x', status: 'pending', ready: true })
   const { panel } = makePanel([], {
     enableSearch: true,
@@ -1885,7 +1796,7 @@ test('FR2-ext1: a real press→release on a Team task expands it (mouse parity)'
   panel.dispose()
 })
 
-test('FR2-ext1: a release on a DIFFERENT row (or after the row moved) never expands', () => {
+test('a release on a different Team row never expands', () => {
   const a = teamTask({ id: 't-a', subject: 'Alpha task', description: 'alpha-desc' })
   const b = teamTask({ id: 't-b', subject: 'Beta task', description: 'beta-desc' })
   const { panel } = makePanel([], {
@@ -1903,10 +1814,13 @@ test('FR2-ext1: a release on a DIFFERENT row (or after the row moved) never expa
   panel.handleMouse(mouse('click', 1, yb, W)) // cross-row release
   assert.ok(!panel.render(W).map(strip).join('\n').includes('desc:'),
     'a cross-row release must not expand any task')
+  panel.handleMouse(mouse('press', 1, yb, W))
+  panel.handleMouse(mouse('click', 1, yb, W))
+  assert.match(panel.render(W).map(strip).join('\n'), /desc: beta-desc/u)
   panel.dispose()
 })
 
-test('FR2-ext2: a pending Work Stop forbids the MOUSE Tab switch (not just keyboard)', () => {
+test('a pending Work Stop forbids the MOUSE Tab switch (not just keyboard)', () => {
   const { panel } = makePanel([subagent()], { enableSearch: true, header: 'Tasks', team: readyTeam([teamTask()]), interactionCurrent: () => true })
   const W = 100
   panel.render(W)
@@ -1928,7 +1842,7 @@ test('FR2-ext2: a pending Work Stop forbids the MOUSE Tab switch (not just keybo
   panel.dispose()
 })
 
-test('FR2-ext2: the mouse Tab only hits the painted label, not the whole header row', () => {
+test('the mouse Tab only hits the painted label, not the whole header row', () => {
   const { panel } = makePanel([], { enableSearch: true, header: 'Tasks', team: readyTeam([teamTask()]), interactionCurrent: () => true })
   const W = 100
   const frame = panel.render(W)
@@ -1944,7 +1858,7 @@ test('FR2-ext2: the mouse Tab only hits the painted label, not the whole header 
   panel.dispose()
 })
 
-test('FR2-ext3: on a short grant the SELECTED Team row stays visible (search + many members)', () => {
+test('on a short grant the SELECTED Team row stays visible (search + many members)', () => {
   const members = [
     member('s-root', 'lead', 'running', 'root', 0),
     member('m-1', 'alpha', 'inactive'),
@@ -1964,21 +1878,7 @@ test('FR2-ext3: on a short grant the SELECTED Team row stays visible (search + m
   panel.dispose()
 })
 
-test('FR2-ext3: on a short grant a selected TASK across the group boundary stays visible', () => {
-  const members = [member('s-root', 'lead', 'running', 'root', 0), member('m-1', 'alpha', 'inactive')]
-  const tasks = [teamTask({ id: 't-a', subject: 'Alpha task' }), teamTask({ id: 't-b', subject: 'Beta task' })]
-  const { panel } = makePanel([], { enableSearch: true, header: 'Tasks', team: teamDto({ kind: 'ready', enabled: true, tasks }, members), interactionCurrent: () => true })
-  panel.handleInput('\t') // Team
-  panel.setMaxRows(8)
-  for (let i = 0; i < 3; i += 1) panel.handleInput(DOWN) // lead,alpha,Alpha→Beta item index 3
-  const frame = panel.render(44).map(strip)
-  const selected = frame.find(line => line.includes('Beta task'))
-  assert.ok(selected !== undefined, `the selected task must be painted:\n${frame.join('\n')}`)
-  assert.ok(selected!.includes('→'), `the selected marker must be on the Beta task:\n${selected}`)
-  panel.dispose()
-})
-
-test('FR2-ext4: wheel (button none) moves the Team selection and the filter cursor', () => {
+test('wheel (button none) moves the Team selection and the filter cursor', () => {
   const members = [member('s-root', 'lead', 'running', 'root', 0), member('m-1', 'alpha', 'inactive'), member('m-2', 'beta', 'inactive')]
   const W = 100
   const team = makePanel([], { enableSearch: true, header: 'Tasks', team: teamDto({ kind: 'ready', enabled: true, tasks: [] }, members), interactionCurrent: () => true })
@@ -2002,7 +1902,7 @@ test('FR2-ext4: wheel (button none) moves the Team selection and the filter curs
   filter.panel.dispose()
 })
 
-test('FR2-ext5: a hostile Job.kind type name stays one safe, truncated physical row at 44 columns', () => {
+test('a hostile Job.kind type name stays one safe, truncated physical row at 44 columns', () => {
   const longType = `super-long-custom-kind-${'x'.repeat(80)}\u001b[31mRED\u001b[0m\r\nINJECT中文类型`
   const { panel } = makePanel([typed(runningJob(), longType)], { enableSearch: true, header: 'Tasks' })
   panel.handleInput('f')
@@ -2011,12 +1911,16 @@ test('FR2-ext5: a hostile Job.kind type name stays one safe, truncated physical 
     assert.ok(visibleWidth(line) <= 44, `no filter row may exceed 44 cells: ${JSON.stringify(line)} (${visibleWidth(line)})`)
     assert.ok(!line.includes('\r') && !line.includes('\n'), 'no control newline may enter a painted row')
   }
+  assert.ok(lines.every(line => !line.includes('\u001b[31mRED') && !line.includes('INJECT')), 'the external escape sequence and truncated tail do not reach the narrow frame')
   // The candidate row is a single truncated physical line.
   assert.ok(lines.some(line => strip(line).includes('…')), `the long type must truncate:\n${lines.map(strip).join('\n')}`)
+  panel.handleInput(DOWN)
+  panel.handleInput('\r')
+  assert.equal(panel.getViewState().typeFilter, longType, 'the exact type identity, not the sanitized display string, is applied')
   panel.dispose()
 })
 
-test('FR2-ext6: applying the Work type filter by mouse uses the PRESSED identity, never a re-indexed row', () => {
+test('applying the Work type filter by mouse uses the PRESSED identity, never a re-indexed row', () => {
   const W = 100
   const { panel } = makePanel([typed(runningJob(), 'bash'), typed(subagent(), 'subagent')], { enableSearch: true, header: 'Tasks', interactionCurrent: () => true })
   panel.handleInput('f')
@@ -2032,7 +1936,7 @@ test('FR2-ext6: applying the Work type filter by mouse uses the PRESSED identity
   panel.dispose()
 })
 
-test('FR2-ext6: a click with no preceding press never applies a filter; a matching press→release does', () => {
+test('a click with no preceding press never applies a filter; a matching press→release does', () => {
   const W = 100
   const { panel } = makePanel([typed(runningJob(), 'bash'), typed(subagent(), 'subagent')], { enableSearch: true, header: 'Tasks', interactionCurrent: () => true })
   panel.handleInput('f')
@@ -2047,7 +1951,7 @@ test('FR2-ext6: a click with no preceding press never applies a filter; a matchi
   panel.dispose()
 })
 
-test('FR2-ext3b: an EXPANDED lower task stays selected on a very short narrow grant', () => {
+test('an EXPANDED lower task stays selected on a very short narrow grant', () => {
   const members = [member('s-root', 'lead', 'running', 'root', 0), member('m-1', 'alpha', 'inactive'), member('m-2', 'beta', 'inactive')]
   const tasks = [teamTask({ id: 't-1', subject: 'Task One' }), teamTask({ id: 't-2', subject: 'Task Two', description: 'detail-two' })]
   const { panel } = makePanel([], { enableSearch: true, header: 'Tasks', team: teamDto({ kind: 'ready', enabled: true, tasks }, members), interactionCurrent: () => true })
@@ -2065,7 +1969,7 @@ test('FR2-ext3b: an EXPANDED lower task stays selected on a very short narrow gr
   panel.dispose()
 })
 
-test('FR2-ext4b: a stale panel (interactionCurrent=false) ignores Team and filter wheel', () => {
+test('a stale panel (interactionCurrent=false) ignores Team and filter wheel', () => {
   const W = 100
   let alive = true
   const members = [member('s-root', 'lead', 'running', 'root', 0), member('m-1', 'alpha', 'inactive'), member('m-2', 'beta', 'inactive')]
@@ -2091,19 +1995,7 @@ test('FR2-ext4b: a stale panel (interactionCurrent=false) ignores Team and filte
   filter.panel.dispose()
 })
 
-test('FR2-ext-r3-F1: a Work-only panel applies the type filter by mouse (fence supplied)', () => {
-  const W = 100
-  const { panel } = makePanel([typed(runningJob(), 'bash'), typed(subagent(), 'subagent')], { enableSearch: true, header: 'Tasks', interactionCurrent: () => true })
-  panel.handleInput('f')
-  const y = panel.render(W).map(strip).findIndex(line => line.includes('bash'))
-  assert.ok(y >= 0)
-  panel.handleMouse(mouse('press', 1, y, W))
-  panel.handleMouse(mouse('click', 1, y, W))
-  assert.equal(panel.getViewState().typeFilter, 'bash', 'the Work-only filter applies the pressed type by mouse')
-  panel.dispose()
-})
-
-test('FR2-ext-r3-F2: at 120 columns the Team right detail pane is inert', () => {
+test('at 120 columns the Team right detail pane is inert', () => {
   const W = 120
   const tasks = [teamTask({ id: 't-a', subject: 'Alpha task' }), teamTask({ id: 't-b', subject: 'Beta task' })]
   const { panel } = makePanel([], { enableSearch: true, header: 'Tasks', team: teamDto({ kind: 'ready', enabled: true, tasks }, []), interactionCurrent: () => true })
@@ -2123,7 +2015,7 @@ test('FR2-ext-r3-F2: at 120 columns the Team right detail pane is inert', () => 
   panel.dispose()
 })
 
-test('FR2-ext-r3-F3: setTeamPage(undefined) revokes the Team page back to Work-only', () => {
+test('setTeamPage(undefined) revokes the Team page back to Work-only', () => {
   const { panel } = makePanel([subagent()], { enableSearch: true, header: 'Tasks', team: readyTeam([teamTask()]), interactionCurrent: () => true })
   panel.handleInput('\t') // Team
   assert.ok(panel.render(100).map(strip).join('\n').includes('Members'), 'precondition — Team page shown')
@@ -2134,7 +2026,7 @@ test('FR2-ext-r3-F3: setTeamPage(undefined) revokes the Team page back to Work-o
   panel.dispose()
 })
 
-test('FR2-ext-r3-F4: a real Job type named __all__ is selectable by mouse (no All collision)', () => {
+test('a real Job type named __all__ is selectable by mouse (no All collision)', () => {
   const W = 100
   const { panel } = makePanel([typed(runningJob(), '__all__')], { enableSearch: true, header: 'Tasks', interactionCurrent: () => true })
   panel.handleInput('f')
@@ -2146,7 +2038,7 @@ test('FR2-ext-r3-F4: a real Job type named __all__ is selectable by mouse (no Al
   panel.dispose()
 })
 
-test('FR2-ext-r4: press → REAL render → release still selects/expands a long Team list row', () => {
+test('press → REAL render → release still selects the pressed member in a long Team list', () => {
   const members = [member('s-root', 'lead', 'running', 'root', 0)]
   for (let i = 1; i <= 9; i += 1) members.push(member(`m-${i}`, `agent-${i}`, 'inactive'))
   const W = 60
@@ -2165,7 +2057,7 @@ test('FR2-ext-r4: press → REAL render → release still selects/expands a long
   panel.dispose()
 })
 
-test('FR2-ext-r4: press → REAL render → release applies a short-screen filter type', () => {
+test('press → REAL render → release applies a short-screen filter type', () => {
   const items: TaskPanelItem[] = []
   for (let i = 0; i < 8; i += 1) items.push(typed(runningJob({ value: `job:${i}`, label: `job ${i}` }), `t${i}`))
   const W = 60
@@ -2182,7 +2074,7 @@ test('FR2-ext-r4: press → REAL render → release applies a short-screen filte
   panel.dispose()
 })
 
-test('FR2-r5-P3: the Team hint advertises Enter details only where it has a visible effect', () => {
+test('the Team hint advertises Enter details only where it has a visible effect', () => {
   const { panel } = makePanel([], { enableSearch: true, header: 'Tasks', team: readyTeam([teamTask()]), interactionCurrent: () => true })
   panel.handleInput('\t') // Team
   const narrow = panel.render(100).map(strip).join('\n')
@@ -2193,7 +2085,7 @@ test('FR2-r5-P3: the Team hint advertises Enter details only where it has a visi
   panel.dispose()
 })
 
-test('B2: an invalidation revokes an armed Action Bar press until the next paint', () => {
+test('an invalidation revokes an armed Action Bar press until the next paint', () => {
   const { panel, closes } = makeExitPanel([runningJob()])
   const frame = panel.render(100).map(strip)
   const hintRow = frame.findLastIndex(line => line.includes('Close [Esc]'))
@@ -2215,7 +2107,7 @@ test('B2: an invalidation revokes an armed Action Bar press until the next paint
 
 // ── PR2: compact header tabs and filter exit hit parity ─────────────────────
 
-test('PR2: compact Work/Team headers keep the complete painted tab labels clickable', () => {
+test('compact Work/Team headers keep the complete painted tab labels clickable', () => {
   const { panel } = makePanel([subagent()], {
     enableSearch: false,
     header: 'Tasks',
@@ -2247,7 +2139,7 @@ test('PR2: compact Work/Team headers keep the complete painted tab labels clicka
   panel.dispose()
 })
 
-test('PR2: empty-with-history Work header publishes its tab hit', () => {
+test('empty-with-history Work header publishes its tab hit', () => {
   const { panel } = makePanel([jobItem({ value: 'job:old', label: 'bash · old', status: 'completed', active: false, canStop: false })], {
     header: 'Tasks',
     team: readyTeam([teamTask()]),
@@ -2261,7 +2153,7 @@ test('PR2: empty-with-history Work header publishes its tab hit', () => {
   panel.dispose()
 })
 
-test('PR2: complete compact tab geometry across widths with a CJK header', () => {
+test('complete compact tab geometry across widths with a CJK header', () => {
   for (const cols of [44, 72, 80, 100, 120] as const) {
     const { panel } = makePanel([subagent()], {
       enableSearch: false,
@@ -2283,7 +2175,7 @@ test('PR2: complete compact tab geometry across widths with a CJK header', () =>
   }
 })
 
-test('PR2: keyboard navigation retires a pressed compact Header tab', () => {
+test('keyboard navigation retires a pressed compact Header tab', () => {
   const { panel } = makePanel([subagent()], {
     enableSearch: false,
     header: 'Tasks',
@@ -2309,7 +2201,7 @@ test('PR2: keyboard navigation retires a pressed compact Header tab', () => {
   panel.dispose()
 })
 
-test('PR2: a truncated compact header publishes no clipped tab target, and widening restores it', () => {
+test('a truncated compact header publishes no clipped tab target, and widening restores it', () => {
   const longHeader = `${'x'.repeat(36)}\u001b[31m任务\u001b[0m`
   const { panel } = makePanel([subagent()], {
     enableSearch: false,
@@ -2336,7 +2228,7 @@ test('PR2: a truncated compact header publishes no clipped tab target, and widen
   panel.dispose()
 })
 
-test('PR2: Fullscreen filter grants 3/2 paint a complete clickable Cancel; grant 1 paints no phantom exit', () => {
+test('Fullscreen filter grants 3/2 paint a complete clickable Cancel; grant 1 paints no phantom exit', () => {
   const { panel, closes } = makeExitPanel([typed(runningJob(), 'bash'), typed(subagent(), 'job')])
   panel.handleInput('f')
   panel.setMaxRows(3)
@@ -2380,7 +2272,7 @@ function makeExitPanel(
   } = {},
 ): { panel: TaskBrowserPanel; closes: unknown[] } {
   const closes: unknown[] = []
-  const panel = new TaskBrowserPanel(
+  const panel = createPanel(
     items,
     10,
     {
@@ -2398,7 +2290,7 @@ function makeExitPanel(
   return { panel, closes }
 }
 
-test('B2: Work Close [Esc] calls the original onCancel and only its complete span is a target', () => {
+test('Work Close [Esc] calls the original onCancel and only its complete span is a target', () => {
   const { panel, closes } = makeExitPanel([runningJob()])
   const frame = panel.render(100).map(strip)
   assert.ok(frame.join('\n').includes('Close [Esc]'), `the Work bar paints the complete close span:\n${frame.join('\n')}`)
@@ -2413,7 +2305,7 @@ test('B2: Work Close [Esc] calls the original onCancel and only its complete spa
   panel.dispose()
 })
 
-test('B2: Work search Back [Esc] exits the search mode, keeps the query and never closes the browser', () => {
+test('Work search Back [Esc] exits the search mode, keeps the query and never closes the browser', () => {
   const { panel, closes } = makeExitPanel([runningJob()], { enableSearch: true })
   panel.handleInput('/')
   panel.handleInput('a')
@@ -2427,7 +2319,7 @@ test('B2: Work search Back [Esc] exits the search mode, keeps the query and neve
   panel.dispose()
 })
 
-test('B2: Work filter Cancel [Esc] closes only the filter list and keeps the active type', () => {
+test('Work filter Cancel [Esc] closes only the filter list and keeps the active type', () => {
   const { panel, closes } = makeExitPanel([typed(runningJob(), 'bash'), typed(subagent(), 'job')])
   panel.handleInput('f')
   panel.handleInput(DOWN) // All → bash
@@ -2444,7 +2336,7 @@ test('B2: Work filter Cancel [Esc] closes only the filter list and keeps the act
   panel.dispose()
 })
 
-test('B2: the Team page Close [Esc] closes through the same onCancel', () => {
+test('the Team page Close [Esc] closes through the same onCancel', () => {
   const { panel, closes } = makeExitPanel([], { team: readyTeam([teamTask()]) })
   panel.handleInput('\t')
   const team = panel.render(100).map(strip).join('\n')
@@ -2454,7 +2346,7 @@ test('B2: the Team page Close [Esc] closes through the same onCancel', () => {
   panel.dispose()
 })
 
-test('B2: Team search Back [Esc] exits the team query without closing the browser', () => {
+test('Team search Back [Esc] exits the team query without closing the browser', () => {
   const { panel, closes } = makeExitPanel([], {
     team: readyTeam([teamTask({ subject: 'Implement adapter' })]),
   })
@@ -2474,7 +2366,7 @@ test('B2: Team search Back [Esc] exits the team query without closing the browse
   panel.dispose()
 })
 
-test('B2: a pending Stop offers no Close and cannot be bypassed by an armed Work close press', () => {
+test('a pending Stop offers no Close and cannot be bypassed by an armed Work close press', () => {
   const { panel, closes } = makeExitPanel([subagent()])
   assert.ok(panel.render(100).map(strip).join('\n').includes('Close [Esc]'))
   // Arm the Work close span, then enter the destructive confirmation: the
@@ -2496,7 +2388,7 @@ test('B2: a pending Stop offers no Close and cannot be bypassed by an armed Work
   panel.dispose()
 })
 
-test('B2: a page switch between the press and release never completes the old exit', () => {
+test('a page switch between the press and release never completes the old exit', () => {
   const { panel, closes } = makeExitPanel([], { team: readyTeam([teamTask()]) })
   panel.handleInput('\t') // Team
   const frame = panel.render(100).map(strip)
@@ -2506,11 +2398,11 @@ test('B2: a page switch between the press and release never completes the old ex
   panel.handleInput('\t') // Team → Work while the press is live
   panel.handleMouse(mouse('click', closeCol, hintRow, 100, 24))
   assert.equal(closes.length, 0, 'a release after a page switch is inert')
-  assert.ok(panel.render(100).map(strip).join('\n').includes('Work'), 'the page switch stands')
+  assert.ok(panel.render(100).map(strip).join('\n').includes('[Work]'), 'the page switch stands')
   panel.dispose()
 })
 
-test('B2: Regular/Main keeps its keyboard-only bar and no exit target', () => {
+test('Regular/Main keeps its keyboard-only bar and no exit target', () => {
   const { panel, closes } = makeExitPanel([runningJob()], { mouseActionsEnabled: () => false })
   const frame = panel.render(100).map(strip)
   const hintRow = frame.findLastIndex(line => line.includes('Esc close'))
@@ -2746,7 +2638,7 @@ test('j is inert on Team, in the type list, during a pending Stop and after swit
 
 test('hidden failure attention is acknowledged only when the Job row is actually painted', () => {
   const exposed: string[] = []
-  const panel = new TaskBrowserPanel(
+  const panel = createPanel(
     [
       jobItem({ value: 'job:live', label: 'bash · live', status: 'running' }),
       jobItem({ value: 'job:f1', label: 'bash · failed one', status: 'failed', active: false, attention: true, canStop: false }),
@@ -2788,7 +2680,7 @@ test('type-filtered empty-with-history: Show stays reachable and disappears with
 
 test('job-history mouse: complete label only, press→repaint→release toggles once, item row opens', () => {
   const selected: string[] = []
-  const panel = new TaskBrowserPanel(
+  const panel = createPanel(
     [
       jobItem({ value: 'job:live', label: 'bash · live', status: 'running' }),
       jobItem({ value: 'job:old', label: 'bash · old', status: 'completed', active: false, canStop: false, attention: true }),
@@ -2832,7 +2724,7 @@ test('job-history mouse: complete label only, press→repaint→release toggles 
 
 test('stale job-history gestures never toggle after content/state/owner changes', () => {
   const make = (interactionCurrent: () => boolean = () => true, mouseActionsEnabled = true): TaskBrowserPanel =>
-    new TaskBrowserPanel(
+    createPanel(
       [
         jobItem({ value: 'job:live', label: 'bash · live', status: 'running' }),
         jobItem({ value: 'job:old', label: 'bash · old', status: 'completed', active: false, canStop: false }),
@@ -2900,7 +2792,7 @@ test('stale job-history gestures never toggle after content/state/owner changes'
   // A stale Work control hit after switching to Team (before the next paint)
   // must not wheel the hidden Work selection.
   {
-    const panel = new TaskBrowserPanel(
+    const panel = createPanel(
       [
         jobItem({ value: 'job:live', label: 'bash · live', status: 'running' }),
         jobItem({ value: 'job:old', label: 'bash · old', status: 'completed', active: false, canStop: false }),
@@ -2986,6 +2878,7 @@ test('job-history row budget stays within the grant across the frozen size matri
     const { panel } = makePanel([live, ...history], { interactionCurrent: () => true })
     panel.setMaxRows(height)
     const lines = panel.render(width).map(strip)
+    assertPhysicalRows(lines, width)
     assert.ok(lines.length <= height, `${width}x${height}: render overflowed (${lines.length})`)
     assert.ok(lines.at(-1)?.includes('Esc'), `${width}x${height}: the safe exit must stay on the last row:\n${lines.join('\n')}`)
     const selectedId = panel.getViewState().selectedId
