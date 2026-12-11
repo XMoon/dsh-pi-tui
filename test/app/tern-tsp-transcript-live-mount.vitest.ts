@@ -100,14 +100,19 @@ test('cold hydration renders the first frame; tool settle and live delta update 
 
 // ── A-05: the REAL owner gap — Loading survives the old fold's repaint ──────
 
-test('after the generation bump the Loading fence drops the OLD fold repaint (production gap)', async () => {
+test('hydration fences old transcript and Preparing rows even during an answer refresh', async () => {
   const harness = await mountTspHarness()
   try {
     harness.route(ev('turn/start', { turn: 1 }, 0))
     harness.route(userMessage(1, 'owner-a-content'))
+    harness.surface.applyAssistantInput({
+      kind: 'chunk', sessionId: SESSION_ID, attemptId: 'owner-a-attempt', turn: 1, step: 0,
+      time: T0 + 2, chunk: { type: 'tool-call-delta', index: 0, id: 'retired-preparing', name: 'bash', argumentsDelta: '{"command":"ls"}' },
+    } as never)
     harness.surface.paintNow()
     await awaitWireFact(() => mountedNodes(harness).some(node => nodeText(node).includes('owner-a-content')), 'source A committed')
     assert.ok(harness.tern.output.text().includes('owner-a-content'), 'A commits first')
+    await awaitWireFact(() => mountedNodes(harness).some(node => node.id.includes('retired-preparing')), 'A has a live Preparing row')
 
     // The PRODUCTION generation bump: `resetForGeneration()` raises the
     // hydration window BEFORE the new fold exists (the old folder is still
@@ -121,11 +126,13 @@ test('after the generation bump the Loading fence drops the OLD fold repaint (pr
     // old rows may never reappear (nor be relabelled as the new subject).
     const framesBeforeFencedRepaint = harness.tern.frames.length
     harness.surface.paintNow()
+    harness.renderer().interaction.setSettledQuestionAnswersLookup(() => [])
     // Bounded negative observation: a fenced repaint has no completion frame.
     await settle()
     assert.ok(mountedNodes(harness).some(node => nodeText(node).includes('Loading session')), 'Loading survives the retired fold repaint')
     assert.equal(harness.tern.frames.length, framesBeforeFencedRepaint,
       'the fenced old-fold repaint is DROPPED (no frame at all)')
+    assert.ok(!mountedNodes(harness).some(node => node.id.includes('retired-preparing')), 'the retired Preparing row stays absent')
     assert.ok(!harness.tern.output.text().slice(harness.tern.output.text().indexOf('Loading session…')).includes('owner-a-content'),
       'A rows never reappear after the fence')
 
@@ -133,9 +140,15 @@ test('after the generation bump the Loading fence drops the OLD fold repaint (pr
     harness.replaceMain()
     harness.route(ev('turn/start', { turn: 1 }, 0))
     harness.route(userMessage(1, 'owner-b-content'))
+    harness.surface.applyAssistantInput({
+      kind: 'chunk', sessionId: SESSION_ID, attemptId: 'owner-b-attempt', turn: 1, step: 0,
+      time: T0 + 2, chunk: { type: 'tool-call-delta', index: 0, id: 'current-preparing', name: 'read', argumentsDelta: '{"file_path":"src/b.ts"}' },
+    } as never)
     harness.surface.paintNow()
     await awaitWireFact(() => mountedNodes(harness).some(node => nodeText(node).includes('owner-b-content')), 'source B committed')
     assert.ok(harness.tern.output.text().includes('owner-b-content'), 'B renders after its own commit')
+    await awaitWireFact(() => mountedNodes(harness).some(node => node.id.includes('current-preparing')), 'B owns its new Preparing row')
+    assert.ok(!mountedNodes(harness).some(node => node.id.includes('retired-preparing')))
   } finally {
     await harness.dispose()
     await harness.session.close()

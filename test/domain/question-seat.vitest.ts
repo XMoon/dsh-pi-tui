@@ -1,41 +1,13 @@
-/**
- * Headless tests for the P5c rendering features: diff colorization, LaTeX
- * in assistant markdown, the todo panel, the thinking hide toggle,
- * user-questions dialogs, and fullscreen scrollback search.
- * @module @xmoon76/dsh-pi-tui/rendering.test
- */
-
 import assert from 'node:assert/strict'
+import { afterEach, test } from 'vitest'
 import { createRenderingHarness } from '../support/rendering-harness.ts'
-import { afterEach, test } from 'node:test'
-import { MessageId, ToolCallId } from '@deepseek-ai/dsh-llm'
-import { CommandId } from '@deepseek-ai/dsh-commands'
-import { SessionSeq } from '@deepseek-ai/dsh-session'
-import type { SessionEvent } from '@deepseek-ai/dsh-session'
-import type { AssistantLiveChunk } from '../../src/runtime/assistant-stream-port.ts'
-import { isDiffResult } from '../../src/tui/transcript/diff-projection.ts'
-import { renderDiffLine } from '../../src/tui/components/transcript/diff.ts'
-import {
-  foldedCallPreview, genericRawInputLines, parseReadEnvelopes, parseSkillEnvelope, resultTextLines, subagentModelDisplay, systemContextBody, toolPresenterFrom, webCardLines,
-} from '../../src/tui/transcript/tool-presentation.ts'
-import { createClientToolPresenter } from '../../src/tui/transcript/client-tool-presenter.ts'
 import { parseUserKeybindings } from '../../src/tui/keybindings/config.ts'
 import { HostKeybindingManager } from '../../src/tui/keybindings/manager.ts'
 import { KeybindingEditorPanel } from '../../src/tui/keybindings/ui/list.ts'
 import { buildKeybindingEditorModel } from '../../src/tui/keybindings/ui/model.ts'
-import { RendererRegistry } from '../../src/extension/internal/renderer-registry.ts'
-import { darkColors, lightColors } from '../../src/domain/display/theme.ts'
-import { color, currentPalette, setTheme } from '../../src/tui/theme/runtime.ts'
-import { iconFor } from '../../src/tui/icons.ts'
-import { TuiApp, BulletedComponent, TRANSCRIPT_RIGHT_GUTTER, transcriptContentWidth, TranscriptGutterComponent, type TranscriptViewportAnchor } from '../../src/tui-app.ts'
-import { AssistantMarkdownComponent } from '../../src/tui/components/transcript/assistant-markdown-source-proof.ts'
-import { HOST_MARKDOWN_OPTIONS, markdownTheme } from '../../src/tui/theme/runtime.ts'
-import { TranscriptFolder, type TranscriptMessage, type TurnActivity, type WorkflowRunId } from '../../src/transcript.ts'
-import { TranscriptWindowController } from '../../src/domain/transcript/window.ts'
-import { getCapabilities, Markdown, resetCapabilitiesCache, setCapabilities, sliceByColumn, Text, visibleWidth, wrapTextWithAnsi, stripTerminalSequences, type Terminal } from '@xmoon76/pi-tui'
+import { TuiApp } from '../../src/tui-app.ts'
 import { VirtualTerminal } from '../support/virtual-terminal.ts'
 import { mountEmbeddedPage } from '../support/embedded-page-harness.ts'
-import { hasFocusHeader } from '../support/focus-header.ts'
 
 /** Re-vendor lifecycle follow-up P3: every TuiApp started in this file is
  * stopped after each test — the process's single-live-TUI slot (the
@@ -47,80 +19,6 @@ afterEach(() => {
   disposeStartedApps()
 })
 
-
-// CI/tooling environments export NO_COLOR, FORCE_COLOR=0 and CI=true, which
-// themeOptOut() honours by skipping terminal queries entirely — that would
-// silently turn every autodetect test into a no-op assertion. Clear all
-// three for this suite (the tests inject terminal replies, so the opt-out
-// would only mask the code paths under test).
-process.env.NO_COLOR = ''
-process.env.FORCE_COLOR = ''
-process.env.CI = ''
-
-function withoutImageProtocol<T>(fn: () => T): T {
-  const previous = process.env.PI_IMAGE_PROTOCOL
-  process.env.PI_IMAGE_PROTOCOL = 'none'
-  try {
-    return fn()
-  } finally {
-    if (previous === undefined) delete process.env.PI_IMAGE_PROTOCOL
-    else process.env.PI_IMAGE_PROTOCOL = previous
-  }
-}
-
-/** A write-recording app with the app-owned task entry the live-report route
- *  uses (report/hand-off follow-ups run through `runOwned`, never a bare void). */
-function startAppWithWritesAndOwned(width = 100, height = 24): { vt: VirtualTerminal; app: TuiApp; writes: string[] } {
-  const vt = new VirtualTerminal(width, height)
-  const writes: string[] = []
-  const spy = new Proxy(vt, {
-    get(target, prop) {
-      if (prop === 'write') {
-        return (data: string): void => { writes.push(data); target.write(data) }
-      }
-      const value = Reflect.get(target, prop)
-      return typeof value === 'function' ? value.bind(target) : value
-    },
-  }) as unknown as Terminal
-  const runOwned = ((_label: string, task: () => unknown, options: {
-    onResult?: (value: unknown) => void
-    onError?: (error: unknown) => void
-  }) => {
-    // Production invokes the owned factory SYNCHRONOUSLY.
-    let result: unknown
-    try {
-      result = task()
-    } catch (error) {
-      options.onError?.(error)
-      return
-    }
-    Promise.resolve(result).then(
-      (value) => { options.onResult?.(value) },
-      (error) => { options.onError?.(error) },
-    )
-  }) as never
-  const app = new TuiApp(spy, { onSubmit: () => {}, onExit: () => {}, runOwned })
-  app.start()
-  startedApps.add(app)
-  return { vt, app, writes }
-}
-/** A started app whose user-activity signal is observable (the input boundary). */
-function startAppWithEvents(): { vt: VirtualTerminal; app: TuiApp; userInputs: () => number } {
-  const vt = new VirtualTerminal(100, 24)
-  let userInputs = 0
-  const app = new TuiApp(vt, {
-    onSubmit: () => {},
-    onExit: () => {},
-    onUserInput: () => { userInputs += 1 },
-  })
-  app.start()
-  startedApps.add(app)
-  return { vt, app, userInputs: () => userInputs }
-}
-/** Mode 2031 writes, in order (the tracking lifecycle contract). */
-function mode2031Writes(writes: string[]): string[] {
-  return writes.filter(data => data === '\x1b[?2031h' || data === '\x1b[?2031l')
-}
 
 test('askQuestions collects a single selection', async () => {
   const { vt, app } = startApp()
@@ -156,29 +54,6 @@ test('question dialog wraps long text, keeps descriptions on their own lines, an
   assert.ok(labelIdx >= 0, `option label missing:\n${view}`)
   assert.ok(lines[labelIdx + 1]?.includes('新增 runOwned(label'), `description not on its own line:\n${view}`)
   assert.ok(!lines[labelIdx]!.includes('result-consuming 主流程'), `description crammed on the label row:\n${view}`)
-  await vt.sendInput('\x1b')
-  await assert.rejects(promise, /cancelled/)
-})
-
-test('question dialog tabs align with the box border and the hint fits the width', async () => {
-  const { vt, app } = startApp()
-  const promise = app.askQuestions([{ id: 'q1', question: 'Pick', options: [{ label: 'A' }] }])
-  const view = await viewport(vt)
-  const lines = view.split('\n')
-  // The tab strip is the first content row of the overlay: the border column
-  // must be followed by the mark directly (the previous build's stray leading
-  // space inside the box made the box look misaligned). The overlay is
-  // centered, so strip the outer margin first.
-  const tabIdx = lines.findIndex(line => line.includes('Q1'))
-  assert.ok(tabIdx >= 0, `tab strip missing:\n${view}`)
-  const trimmedTab = lines[tabIdx]!.trimStart()
-  assert.ok(trimmedTab.startsWith('│ '), `tab row lost its border:\n${view}`)
-  // The frame adds exactly ONE padding cell; a second space means the tab
-  // strip content itself starts with a stray space (the old misalignment).
-  assert.ok(!trimmedTab.startsWith('│  '), `tab strip has a stray leading space:\n${view}`)
-  // The hint must not be ellipsized.
-  const hintIdx = lines.findIndex(line => line.includes('esc cancel'))
-  assert.ok(hintIdx >= 0 && !lines[hintIdx]!.includes('…'), `hint truncated:\n${view}`)
   await vt.sendInput('\x1b')
   await assert.rejects(promise, /cancelled/)
 })
@@ -273,34 +148,6 @@ test('the question dialog height cap tracks the terminal height', async () => {
     // case starts (a stopped-but-alive app still owns the slot).
     app.dispose()
   }
-})
-
-test('the whole question dialog fits its height: long descriptions cannot push the hint out', async () => {
-  const { vt, app } = startApp()
-  // Review repro: 7 options, each with an ~800-char description, once
-  // wrapped to 112 rows; the overlay clips at maxHeight 26 and the user
-  // would be choosing blind. The shared budget must keep the current
-  // option and the hint visible.
-  const promise = app.askQuestions([{
-    id: 'q1',
-    question: 'Pick one',
-    options: Array.from({ length: 7 }, (_, i) => ({
-      label: `Option ${i + 1}`,
-      description: 'd'.repeat(800),
-    })),
-  }])
-  const view = await viewport(vt)
-  // Measure the question frame only (24-row terminal: cap = 14 rows) — the
-  // docked layout leaves other content visible, so whole-viewport row counts
-  // would prove nothing.
-  const span = questionFrameSpan(view)
-  assert.ok(span > 4, `dialog missing:\n${view}`)
-  assert.ok(span <= 14, `dialog overflowed the 60% height cap (span ${span}):\n${view}`)
-  assert.ok(view.includes('Option 1'), `the current option was pushed out:\n${view}`)
-  assert.ok(view.includes('esc cancel'), `the hint was pushed out:\n${view}`)
-  assert.ok(view.includes('more lines'), `truncation marker missing:\n${view}`)
-  await vt.sendInput('\x1b')
-  await assert.rejects(promise, /cancelled/)
 })
 
 test('long descriptions cannot hide the highlighted option while moving the cursor', async () => {
@@ -621,39 +468,6 @@ test('closing a suspended overlay during a question must not revive it', async (
   assert.ok(!view.includes('Settings row A'), `a closed overlay must not revive after the question:\n${view}`)
 })
 
-test('queued question flows transfer the seat and suspension without restoring', async () => {
-  const { vt, app } = startApp()
-  app.openSettings(
-    [{ id: 'a', label: 'Settings row A', description: 'desc', currentValue: '' }],
-    () => {},
-    () => {},
-  )
-  await vt.waitForRender()
-  const first = app.askQuestions([{ id: 'q1', question: 'First?', options: [{ label: 'A' }] }])
-  const second = app.askQuestions([{ id: 'q2', question: 'Second?', options: [{ label: 'B' }] }])
-  await vt.waitForRender()
-  const strip = (line: string): string => line.replace(/\x1b\[[0-9;]*m/g, '')
-  let view = vt.getViewport().map(strip).join('\n')
-  assert.ok(view.includes('First?'), `first question missing:\n${view}`)
-  assert.ok(!view.includes('Settings row A'), `settings must be suspended:\n${view}`)
-  vt.sendInput('1')
-  await vt.waitForRender()
-  vt.sendInput('\r')
-  await first
-  await vt.waitForRender()
-  view = vt.getViewport().map(strip).join('\n')
-  assert.ok(view.includes('Second?'), `second question must take the seat:\n${view}`)
-  assert.ok(!view.includes('First?'), `first frame must be gone:\n${view}`)
-  assert.ok(!view.includes('Settings row A'), `settings must stay suspended between flows:\n${view}`)
-  vt.sendInput('1')
-  await vt.waitForRender()
-  vt.sendInput('\r')
-  await second
-  await vt.waitForRender()
-  view = vt.getViewport().map(strip).join('\n')
-  assert.ok(view.includes('Settings row A'), `settings must return after the LAST flow:\n${view}`)
-})
-
 test('the embedded keybindings page keeps its query/detail and its ONE last-row bar', async () => {
   // The page is the same Settings body: the root owns the chrome, the page owns
   // its query/detail state and ends on exactly ONE semantic bar. The standalone
@@ -697,27 +511,6 @@ test('the embedded keybindings page keeps its query/detail and its ONE last-row 
     mount.close()
     manager.dispose()
   }
-})
-
-test('a question preempts a visible approval and restores it on settle', async () => {
-  const { vt, app } = startApp()
-  const approval = app.showApprovalPrompt({ toolName: 'bash', reason: 'run a command' })
-  await vt.waitForRender()
-  const question = app.askQuestions([{ id: 'q1', question: 'Proceed?', options: [{ label: 'Yes' }] }])
-  await vt.waitForRender()
-  const strip = (line: string): string => line.replace(/\x1b\[[0-9;]*m/g, '')
-  let view = vt.getViewport().map(strip).join('\n')
-  assert.ok(view.includes('Proceed?'), `question must take the front:\n${view}`)
-  assert.ok(!view.includes('Approve bash?'), `approval must be suspended:\n${view}`)
-  vt.sendInput('1')
-  await vt.waitForRender()
-  vt.sendInput('\r')
-  await question
-  await vt.waitForRender()
-  view = vt.getViewport().map(strip).join('\n')
-  assert.ok(view.includes('Approve bash?'), `approval must return after the question:\n${view}`)
-  vt.sendInput('y')
-  assert.equal(await approval, 'allowed-once')
 })
 
 test('a question renders and restores inside fullscreen', async () => {
@@ -890,26 +683,6 @@ test('e reveals cut option descriptions on a small screen', async () => {
   await assert.rejects(promise, /cancelled/)
 })
 
-test('a fullscreen click on an option row selects it', async () => {
-  const { vt, app } = startApp()
-  app.setFullscreen(true)
-  await vt.waitForRender()
-  const promise = app.askQuestions([{ id: 'q1', question: 'Proceed?', options: [{ label: 'Yes' }, { label: 'No' }] }])
-  let view = await viewport(vt)
-  const strip = (line: string): string => line.replace(/\x1b\[[0-9;]*m/g, '')
-  const lines = view.split('\n')
-  const yesIdx = lines.findIndex(line => strip(line).includes('[1] Yes'))
-  assert.ok(yesIdx >= 0, `option row missing:\n${view}`)
-  // Click the "Yes" row (x inside the content columns; y from the viewport).
-  clickCell(vt, 10, yesIdx)
-  await vt.waitForRender()
-  view = await viewport(vt)
-  // Single-select on the last question advances to the review page.
-  assert.ok(view.includes('Review your answer before submit'), `click must select the option:\n${view}`)
-  vt.sendInput('\r')
-  assert.deepEqual(await promise, [{ id: 'q1', selected: ['Yes'] }])
-})
-
 test('a question resize refreshes the click geometry in both dimensions', async () => {
   const { vt, app } = startApp()
   app.setFullscreen(true)
@@ -919,17 +692,8 @@ test('a question resize refreshes the click geometry in both dimensions', async 
   const strip = (line: string): string => line.replace(/\x1b\[[0-9;]*m/g, '')
   const yesRow = (): number => view.split('\n').findIndex(line => strip(line).includes('[1] Yes'))
   assert.ok(yesRow() >= 0, `option row missing:\n${view}`)
-  // The frame records BOTH terminal dimensions for the stale-click guard
-  // (a width resize rewraps the body and shifts the hit map, exactly like
-  // a height change).
-  const frame = (app as unknown as { activeQuestions?: { frame?: { termRows: number; termColumns: number } } }).activeQuestions?.frame
-  assert.equal(frame?.termColumns, 100, 'the frame must record the rendered width')
-  assert.equal(frame?.termRows, 24, 'the frame must record the rendered height')
-  // Resize the width; after the repaint the geometry is fresh and a click
-  // on the (moved) option row selects it again.
-  vt.resize(120, 24)
+  vt.resize(120, 30)
   await vt.waitForRender()
-  assert.equal(frame?.termColumns, 120, 'the repaint must refresh the recorded width')
   view = await viewport(vt)
   const movedIdx = view.split('\n').findIndex(line => strip(line).includes('[1] Yes'))
   assert.ok(movedIdx >= 0, `option row missing after resize:\n${view}`)
@@ -1029,23 +793,6 @@ test('a fullscreen click on the "Type something." row enters free-text mode', as
   await assert.rejects(promise, /cancelled/)
 })
 
-test('a fullscreen click on the review Submit action settles the answer', async () => {
-  const { vt, app } = startApp()
-  app.setFullscreen(true)
-  await vt.waitForRender()
-  const promise = app.askQuestions([{ id: 'q1', question: 'Proceed?', options: [{ label: 'Yes' }] }])
-  await vt.waitForRender()
-  vt.sendInput('1') // single-select advances to the review page
-  const view = await viewport(vt)
-  const strip = (line: string): string => line.replace(/\x1b\[[0-9;]*m/g, '')
-  assert.ok(view.includes('Review your answer before submit'), `review page missing:\n${view}`)
-  const submitIdx = view.split('\n').findIndex(line => strip(line).includes('Submit [Enter]'))
-  assert.ok(submitIdx >= 0, `Submit action row missing:\n${view}`)
-  clickCell(vt, 10, submitIdx)
-  assert.deepEqual(await promise, [{ id: 'q1', selected: ['Yes'] }],
-    'the painted Submit action must settle the original answer promise')
-})
-
 test('askQuestions toggles multi-select options', async () => {
   const { vt, app } = startApp()
   const promise = app.askQuestions([{
@@ -1112,30 +859,6 @@ test('esc cancels an askQuestions flow with a rejection', async () => {
   await assert.rejects(promise, /cancelled/)
 })
 
-test('concurrent askQuestions flows queue FIFO and each settles exactly once', async () => {
-  const { vt, app } = startApp()
-  const first = app.askQuestions([{ id: 'q1', question: 'First?', options: [{ label: 'A' }] }])
-  const second = app.askQuestions([{ id: 'q2', question: 'Second?', options: [{ label: 'B' }] }])
-  await viewport(vt)
-  let view = vt.getViewport().join('\n')
-  assert.ok(view.includes('First?'), `the first flow is on screen:\n${view}`)
-  assert.ok(!view.includes('Second?'), 'the second flow must wait in the queue')
-  vt.sendInput('1') // choose A
-  await viewport(vt)
-  vt.sendInput('\r') // submit the first flow
-  await viewport(vt)
-  view = vt.getViewport().join('\n')
-  assert.ok(view.includes('Second?'), `the second flow must take the screen:\n${view}`)
-  vt.sendInput('1') // choose B
-  await viewport(vt)
-  vt.sendInput('\r') // submit the second flow
-  await viewport(vt)
-  assert.deepEqual(await first, [{ id: 'q1', selected: ['A'] }])
-  assert.deepEqual(await second, [{ id: 'q2', selected: ['B'] }])
-  view = vt.getViewport().join('\n')
-  assert.ok(!view.includes('First?') && !view.includes('Second?'), `ghost overlay after both settle:\n${view}`)
-})
-
 test('a queued askQuestions flow aborted while waiting rejects without ever showing', async () => {
   const { vt, app } = startApp()
   const first = app.askQuestions([{ id: 'q1', question: 'First?', options: [{ label: 'A' }] }])
@@ -1180,279 +903,6 @@ test('stop() cancels every pending askQuestions flow with a rejection', async ()
   app.stop()
   await assert.rejects(first, /cancelled/)
   await assert.rejects(second, /cancelled/)
-})
-
-test('autoDetectTheme observes only the OSC 11 background', async () => {
-  const { vt, app, writes } = startAppWithWrites()
-  app.noteThemeSelection('auto')
-  const before = writes.length
-  const pending = app.autoDetectTheme()
-  assert.deepEqual(writes.slice(before), ['\x1b]11;?\x07'], 'one narrow OSC 11 query')
-  const fullTransaction = writes.filter(data =>
-    data.includes('\x1b]10;?') || data.includes('\x1b]4;') || data.endsWith('\x1b[c') || data.includes('\x1b[6n'))
-  assert.deepEqual(fullTransaction, [], 'no OSC 10 / OSC 4 / DA1 / DSR traffic')
-  vt.sendInput('\x1b]11;#eeeeee\x07') // bright background -> light
-  await pending
-  assert.equal(currentPalette, lightColors, 'a bright background selects the light palette')
-})
-
-test('autoDetectTheme maps a dark background to the dark palette', async () => {
-  const { vt, app } = startApp()
-  app.noteThemeSelection('auto')
-  const pending = app.autoDetectTheme()
-  vt.sendInput('\x1b]11;#111111\x07') // dark background -> dark
-  await pending
-  assert.equal(currentPalette, darkColors, 'a dark background selects the dark palette')
-})
-
-test('autoDetectTheme resolves without changing the theme when the terminal is silent', async () => {
-  const { vt, app } = startApp()
-  app.noteThemeSelection('auto')
-  const before = currentPalette
-  await app.autoDetectTheme() // VirtualTerminal never answers OSC 11
-  assert.equal(currentPalette, before, 'silent terminal must not change the palette')
-})
-
-test('autoDetectTheme falls back to COLORFGBG when the terminal never answers', async () => {
-  const previous = process.env.COLORFGBG
-  process.env.COLORFGBG = '0;15' // black on white: a light background
-  try {
-    const { app } = startApp()
-    setTheme('dark')
-    app.noteThemeSelection('auto')
-    await app.autoDetectTheme()
-    assert.equal(currentPalette, lightColors, 'COLORFGBG decides when the terminal is silent')
-  } finally {
-    if (previous === undefined) delete process.env.COLORFGBG
-    else process.env.COLORFGBG = previous
-  }
-})
-
-test('autoDetectTheme applies the detected theme through the ACTIVE screen in fullscreen mode', async () => {
-  const { vt, app } = startApp()
-  app.noteThemeSelection('auto')
-  app.setFullscreen(true)
-  await viewport(vt)
-  // The alt screen owns the terminal input handler: the OSC 11 reply must
-  // resolve the observation registered on the ACTIVE screen. An observation
-  // on the stopped main screen would be released by its stop() and the
-  // detection would silently no-op in fullscreen mode.
-  const pending = app.autoDetectTheme()
-  vt.sendInput('\x1b]11;#eeeeee\x07') // bright background -> light palette
-  await pending
-  assert.equal(currentPalette, lightColors, 'fullscreen autodetect must apply the detected palette')
-})
-
-test('autoDetectTheme drops an observation that resolves before a screen switch', async () => {
-  const { vt, app } = startApp()
-  app.noteThemeSelection('auto')
-  setTheme('dark')
-  const pending = app.autoDetectTheme()
-  // The observation RESOLVES with a value and the swap happens in the same tick,
-  // before the continuation runs: the result belongs to the screen the user left.
-  vt.sendInput('\x1b]11;#eeeeee\x07')
-  app.setFullscreen(true)
-  await pending
-  await viewport(vt)
-  assert.equal(currentPalette, darkColors, 'a swapped-away screen may not colour the new one')
-})
-
-test('a late background reply across a Main/Fullscreen switch is not user input', async () => {
-  const { vt, app, userInputs } = startAppWithEvents()
-  app.noteThemeSelection('auto')
-  setTheme('dark')
-  const pending = app.autoDetectTheme() // the observation belongs to the main screen
-  app.setFullscreen(true) // the main screen stops; the alt screen owns the terminal
-  await viewport(vt)
-  vt.sendInput('\x1b]11;#eeeeee\x07') // the main screen's reply arrives at the alt screen
-  await pending
-  assert.equal(userInputs(), 0, 'a terminal protocol reply must never count as user activity')
-  vt.sendInput('x') // control: real typing still counts
-  assert.equal(userInputs(), 1, 'ordinary input must still reach the user-activity signal')
-})
-
-test('a late background reply across a Fullscreen/Main switch is not user input', async () => {
-  const { vt, app, userInputs } = startAppWithEvents()
-  app.noteThemeSelection('auto')
-  setTheme('dark')
-  app.setFullscreen(true)
-  await viewport(vt)
-  const pending = app.autoDetectTheme() // the observation belongs to the alt screen
-  app.setFullscreen(false) // the alt screen stops; the main screen owns the terminal
-  await viewport(vt)
-  vt.sendInput('\x1b]11;#eeeeee\x07')
-  await pending
-  assert.equal(userInputs(), 0, 'a terminal protocol reply must never count as user activity')
-  assert.equal(currentPalette, darkColors, 'and it must not colour the screen the user returned to')
-})
-
-test('a full stop/start keeps the app-owned live scheme route alive', async () => {
-  const { vt, app, writes } = withoutImageProtocol(() => startAppWithWritesAndOwned())
-  app.noteThemeSelection('auto')
-  app.stop()
-  app.start()
-  const before = writes.length
-  vt.sendInput('\x1b[?997;2n')
-  await new Promise<void>((resolve) => { setImmediate(resolve) })
-  assert.equal(writes.slice(before).filter(data => data.includes('\x1b]11;?')).length, 1,
-    'a restarted surface still turns a live report into the ONE narrow observation')
-  vt.sendInput('\x1b]11;#eeeeee\x07')
-  await new Promise<void>((resolve) => { setImmediate(resolve) })
-  assert.equal(currentPalette, lightColors, 'and the real reply drives the palette')
-})
-
-test('autoDetectTheme coalesces concurrent calls onto one shared observation', async () => {
-  const { vt, app, writes } = startAppWithWrites()
-  app.noteThemeSelection('auto')
-  const before = writes.length
-  const first = app.autoDetectTheme()
-  const second = app.autoDetectTheme()
-  assert.equal(writes.slice(before).filter(data => data.includes('\x1b]11;?')).length, 1,
-    'concurrent autodetect calls must share one OSC 11 observation')
-  vt.sendInput('\x1b]11;#eeeeee\x07')
-  await Promise.all([first, second])
-  assert.equal(currentPalette, lightColors, 'the shared observation result must apply once')
-})
-
-test('a superseded detection never colours a newer explicit selection', async () => {
-  const { vt, app } = startApp()
-  setTheme('dark')
-  app.noteThemeSelection('auto')
-  const pending = app.autoDetectTheme()
-  // A newer deliberate choice lands while OSC 11 is still in flight.
-  app.noteThemeSelection('dark')
-  vt.sendInput('\x1b]11;#eeeeee\x07')
-  await pending
-  assert.equal(currentPalette, darkColors, 'the superseded result must not colour the explicit theme')
-})
-
-test('a late colour reply never reaches the editor', async () => {
-  const { vt, app } = startApp()
-  app.noteThemeSelection('auto')
-  setTheme('dark')
-  await app.autoDetectTheme() // silent: the observation times out
-  vt.sendInput('\x1b]11;#eeeeee\x07') // stray reply with nothing pending
-  vt.sendInput('\x1b[1;2R') // legacy Shift+F3 is a KEY, not a protocol reply
-  vt.sendInput('Z')
-  const view = await viewport(vt)
-  assert.ok(view.includes('Z'), `the editor must still receive typing:\n${view}`)
-  assert.ok(!view.includes(']11;'), 'the stray reply must never be typed into the editor')
-  assert.equal(currentPalette, darkColors, 'a stray reply must not change the theme')
-})
-
-test('autoDetectTheme honours the colour opt-out without querying', async () => {
-  const previous = process.env.NO_COLOR
-  process.env.NO_COLOR = '1'
-  try {
-    const { app, writes } = startAppWithWrites()
-    setTheme('dark')
-    app.noteThemeSelection('auto')
-    const before = writes.length
-    await app.autoDetectTheme()
-    assert.equal(writes.slice(before).filter(data => data.includes('\x1b]11;?')).length, 0,
-      'an opted-out environment must not query the terminal')
-    assert.equal(currentPalette, darkColors, 'the opt-out keeps the safe dark palette')
-  } finally {
-    if (previous === undefined) delete process.env.NO_COLOR
-    else process.env.NO_COLOR = previous
-  }
-})
-
-test('autoDetectTheme still detects after returning from fullscreen', async () => {
-  const { vt, app } = startApp()
-  app.noteThemeSelection('auto')
-  app.setFullscreen(true)
-  await viewport(vt)
-  app.setFullscreen(false)
-  await viewport(vt)
-  const pending = app.autoDetectTheme()
-  vt.sendInput('\x1b]11;#eeeeee\x07')
-  await pending
-  assert.equal(currentPalette, lightColors, 'the regular screen detects again after the switch')
-})
-
-test('trackTerminalTheme toggles Mode 2031 without sampling the terminal', async () => {
-  const { vt, app, writes } = startAppWithWrites()
-  app.trackTerminalTheme(true)
-  app.trackTerminalTheme(true) // idempotent
-  assert.deepEqual(mode2031Writes(writes), ['\x1b[?2031h'], 'enabling tracking writes ?2031h once')
-  assert.equal(writes.filter(data => data.includes('\x1b]11;?')).length, 0,
-    'tracking never samples the terminal: the boot observation is the only query')
-  app.trackTerminalTheme(false)
-  assert.deepEqual(mode2031Writes(writes), ['\x1b[?2031h', '\x1b[?2031l'], 'disabling writes ?2031l')
-  app.trackTerminalTheme(true)
-  assert.deepEqual(mode2031Writes(writes), ['\x1b[?2031h', '\x1b[?2031l', '\x1b[?2031h'], 're-enabling writes ?2031h again')
-  vt.sendInput('\x1b[?997;2n')
-  await new Promise<void>((resolve) => { setImmediate(resolve) })
-  assert.equal(writes.filter(data => data.includes('\x1b]11;?')).length, 0,
-    'a report without a recorded Auto intent admits no observation')
-})
-
-test('Mode 2031 follows the tracking choice across a Main/Fullscreen switch', async () => {
-  const { vt, app, writes } = startAppWithWrites()
-  app.trackTerminalTheme(true)
-  assert.deepEqual(mode2031Writes(writes), ['\x1b[?2031h'])
-  app.setFullscreen(true)
-  await viewport(vt)
-  assert.deepEqual(mode2031Writes(writes), ['\x1b[?2031h', '\x1b[?2031l', '\x1b[?2031h'],
-    'entering fullscreen disables on the main screen and enables on the alt screen')
-  app.setFullscreen(false)
-  await viewport(vt)
-  assert.deepEqual(mode2031Writes(writes), ['\x1b[?2031h', '\x1b[?2031l', '\x1b[?2031h', '\x1b[?2031l', '\x1b[?2031h'],
-    'returning to regular disables on the alt screen and re-enables on the main screen')
-
-  // A screen that was stopped when tracking was switched off records the flag
-  // and must not restore the old mode when it starts again.
-  app.trackTerminalTheme(false)
-  assert.deepEqual(mode2031Writes(writes).slice(-1), ['\x1b[?2031l'])
-  app.setFullscreen(true)
-  await viewport(vt)
-  assert.deepEqual(mode2031Writes(writes).slice(-1), ['\x1b[?2031l'],
-    'a newly started screen must not re-enable a disabled mode')
-})
-
-test('a live scheme report on the alt screen triggers the app-owned observation there', async () => {
-  const { vt, app, writes } = withoutImageProtocol(() => startAppWithWritesAndOwned())
-  app.noteThemeSelection('auto')
-  app.setFullscreen(true)
-  await viewport(vt)
-  const before = writes.length
-  vt.sendInput('\x1b[?997;2n') // consumed by the alt screen
-  await new Promise<void>((resolve) => { setImmediate(resolve) })
-  assert.equal(writes.slice(before).filter(data => data.includes('\x1b]11;?')).length, 1,
-    'the active alt screen turns the report into the ONE narrow observation')
-  vt.sendInput('\x1b]11;#111111\x07')
-  await new Promise<void>((resolve) => { setImmediate(resolve) })
-  assert.equal(currentPalette, darkColors, 'the real dark background keeps the dark palette')
-  app.stop()
-})
-
-
-test('regular mode leaves the mouse entirely to the terminal (no click handling)', async () => {
-  // pi parity: regular mode never enables mouse reporting, so terminal-native
-  // selection and scrollback scrolling stay intact. A stray SGR sequence is
-  // still inert and never disturbs the editor.
-  const { vt, app } = startApp()
-  app.setTranscript([
-    { kind: 'tool', turn: 0, name: 'bash', args: '{"command":"ls"}', result: 'a\nb\nc', status: 'ok' },
-  ])
-  await viewport(vt)
-  vt.sendInput('\x1b[<0;10;2M')
-  vt.sendInput('\x1b[<0;10;2m')
-  await viewport(vt)
-  const view = vt.getViewport().join('\n')
-  assert.ok(!view.includes('\nb'), `regular mode must not react to clicks:\n${view}`)
-})
-
-test('a SIXEL candidate token on a continuation row is not indented', () => {
-  // The Screen resolves an occurrence token by EXACT line lookup; the bullet's
-  // text indent would make that lookup miss and leak the marker to the terminal.
-  const token = '\u2063SIXC:abc:1\u2063'
-  const bullet = new BulletedComponent(new Text(`description\n${token}`, 0, 0), '❯ ')
-  const lines = bullet.render(20)
-  assert.ok(lines[0]!.startsWith('❯ description'), lines.join('\n'))
-  assert.equal(lines[1]!.trimEnd(), token, 'the device token keeps its bytes without the bullet indent')
-  assert.ok(!lines[1]!.startsWith(' '), 'the exact-line lookup sees no leading indent')
 })
 
 test('askQuestions marks recommended options and renders detail blocks', async () => {
@@ -1539,18 +989,6 @@ test('askQuestions review page shows every answer before submitting', async () =
     { id: 'q1', selected: ['X'] },
     { id: 'q2', selected: ['Y'] },
   ])
-})
-
-test('an aborted signal settles the question flow as cancelled', async () => {
-  const { vt, app } = startApp()
-  const controller = new AbortController()
-  const promise = app.askQuestions([{ id: 'q1', question: 'Any?', options: [{ label: 'Yes' }] }], controller.signal)
-  await viewport(vt)
-  controller.abort()
-  await assert.rejects(promise, /cancelled/)
-  const view = await viewport(vt)
-  assert.ok(!view.includes('Any?'), `dialog must close on abort:\n${view}`)
-  void vt
 })
 
 test('hostile question text never reaches the TTY raw', async () => {

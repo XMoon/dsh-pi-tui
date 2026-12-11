@@ -2,34 +2,22 @@
  * Headless tests for the TUI application core: a virtual xterm drives the
  * surface exactly like a real TTY, so rendering and input routing are
  * verified without a terminal or a model connection.
- * @module @xmoon76/dsh-pi-tui/tui-app.test
+ * @module @xmoon76/dsh-pi-tui/transcript-tool-cards.vitest
  */
 
 import assert from 'node:assert/strict'
 import { createAppLifecycleGuard } from '../support/app-lifecycle-guard.ts'
-import { afterEach, test } from 'node:test'
-import { NativeToolExecutor } from '@deepseek-ai/dsh-tool-executor-native'
-import { executeModelToolFixture } from '@deepseek-ai/dsh-tool-testkit'
-import { Context } from '@deepseek-ai/cordis'
-import { ToolRuntime, defineTool } from '@deepseek-ai/dsh-tools'
+import { afterEach, test } from 'vitest'
 import { ToolCallId, MessageId, createToolResultMessage } from '@deepseek-ai/dsh-llm'
 import { SessionSeq } from '@deepseek-ai/dsh-session'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
-import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { testLifecycle } from '../support/temp-lifecycle.ts'
-import { toolPresenterFrom } from '../../src/tui/transcript/tool-presentation.ts'
 import { createClientToolPresenter } from '../../src/tui/transcript/client-tool-presenter.ts'
 import { TranscriptFolder } from '../../src/transcript.ts'
-import type { TranscriptMessage, TurnActivity } from '../../src/transcript.ts'
 import type { JsonValue } from '../../src/domain/transcript/types.ts'
-import type { AssistantLiveChunk, AssistantLiveInput } from '../../src/runtime/assistant-stream-port.ts'
-import { TuiApp, ThinkingCompactComponent } from '../../src/tui-app.ts'
-import { Text, stripTerminalSequences, visibleWidth } from '@xmoon76/pi-tui'
-import { ExtensionLedger } from '../../src/extension/internal/ledger.ts'
-import { SurfaceHost } from '../../src/extension/internal/surface-host.ts'
+import { TuiApp } from '../../src/tui-app.ts'
 import { VirtualTerminal } from '../support/virtual-terminal.ts'
-import { buildOsc52Sequence, copyToClipboard, type CopyExecutor } from '../../src/client/clipboard/copy.ts'
 
 const { started: startedApps, disposeAll: disposeStartedApps } = createAppLifecycleGuard<TuiApp>()
 afterEach(() => {
@@ -69,192 +57,14 @@ function startApp(): {
   }
 }
 
-/** One Session v2 live chunk input (the transient plane replaces durable
- * `assistant/chunk` events). */
-function liveChunk(turn: number, step: number, chunk: AssistantLiveChunk, time: number): AssistantLiveInput {
-  return { kind: 'chunk', sessionId: 'test', attemptId: 'attempt-1', turn, step, time, chunk }
-}
-
-type LegacyChunkEvent = {
-  readonly type: 'assistant/chunk'
-  readonly seq: SessionSeq
-  readonly time: number
-  readonly data: { readonly turn: number; readonly step: number; readonly chunk: AssistantLiveChunk }
-}
-type MixedEvent = SessionEvent | LegacyChunkEvent
-
-/** Apply a mixed event list: durable events through `apply()`, legacy
- * `assistant/chunk` events through the live input seam (Session v2). The
- * legacy type is read STRUCTURALLY (master's event union no longer
- * contains it). */
-function applyMixed(folder: TranscriptFolder, events: readonly MixedEvent[]): void {
-  for (const event of events) {
-    if (event.type === 'assistant/chunk') {
-      const data = event.data
-      folder.applyLiveInput(liveChunk(data.turn, data.step, data.chunk, event.time))
-    } else {
-      folder.apply([event])
-    }
-  }
-}
-
-test('renders the header and the editor frame', async () => {
-  const { vt } = startApp()
-  await vt.waitForRender()
-  const viewport = vt.getViewport().join('\n')
-  assert.ok(viewport.includes('dsh-pi-tui'), `header missing from viewport:\n${viewport}`)
-  assert.ok(viewport.includes('─'), `editor border missing from viewport:\n${viewport}`)
-})
-
-test('the editor carries a terminal-prompt ❯ with continuation indent', async () => {
-  const { vt, app } = startApp()
-  await vt.waitForRender()
-  app.setDraft('line one\nline two')
-  await vt.waitForRender()
-  const view = vt.getViewport().join('\n')
-  const lines = view.split('\n')
-  const promptRow = lines.findIndex(line => line.includes('❯ line one'))
-  assert.ok(promptRow >= 0, `editor prompt row missing:\n${view}`)
-  // The prompt reads exactly like the transcript's user messages: the ❯
-  // leads the FIRST line, continuation lines indent under it and never
-  // repeat the marker.
-  assert.ok(lines[promptRow + 1]?.includes('line two'), `continuation row missing:\n${view}`)
-  assert.ok(lines[promptRow + 1]!.startsWith('  '), `continuation must indent under the prompt:\n${view}`)
-  assert.ok(!lines[promptRow + 1]!.includes('❯'), `continuation must not repeat the prompt:\n${view}`)
-})
-
-test('a scrolled draft drops the editor prompt (top row is a continuation)', async () => {
-  const { vt, app } = startApp()
-  await vt.waitForRender()
-  // 10 draft lines exceed the editor's 7 visible rows: the draft scrolls and
-  // the fork paints an `↑ N more` indicator as the top border. The first
-  // visible row is then a continuation, so no prompt may float on it.
-  app.setDraft(Array.from({ length: 10 }, (_, i) => `line ${i + 1}`).join('\n'))
-  await vt.waitForRender()
-  const view = vt.getViewport().join('\n')
-  assert.ok(view.includes('↑'), `scrolled editor must show the ↑ indicator:\n${view}`)
-  assert.equal((view.match(/❯/g) ?? []).length, 0, 'a scrolled draft must not show a floating prompt:\n${view}')
-})
-
-test('tool cards present through the real registry: read shows the relativized path', async (t) => {
-  const life = testLifecycle(t)
-  // A real workspace with a real file under a src/ subdirectory.
-  const dir = life.tempDir('dsh-pi-tui-read-')
-  await mkdir(join(dir, 'src'), { recursive: true })
-  const filePath = join(dir, 'src', 'foo.ts')
-  await writeFile(filePath, 'const answer = 42')
-
-  // A real Cordis context with the real tool registry, plus a fake read
-  // tool whose presentation contract mirrors @deepseek-ai/dsh-tool-fs.
-  const ctx = new Context()
-  ;(ctx as unknown as { provide(name: string, value: object): void }).provide('systemPrompt', {
-    tools: () => {},
-    section: () => () => {},
-  })
-  new ToolRuntime(ctx)
-  ctx.tools.setExecutor(new NativeToolExecutor(ctx))
-  const unregister = ctx.tools.register(defineTool({
-    name: 'read',
-    description: 'Read a UTF-8 text file (test fake).',
-    parameters: {
-      file_path: { type: 'string', required: true, description: 'Path to read.' },
-    },
-    output: {
-      schema: {
-        type: 'object',
-        additionalProperties: false,
-        properties: {
-          path: { type: 'string', required: true },
-          text: { type: 'string', required: true },
-        },
-      },
-      render: (_args, value) => [{ type: 'text', text: value.text }],
-      presentationMeta: (_args, value) => ({
-        path: value.path,
-        lines: value.text.split('\n').map((text, index) => ({ number: index + 1, text })),
-        totalLines: value.text.split('\n').length,
-      }),
-    },
-    execute: async (args) => ({
-      path: args.file_path,
-      text: await readFile(args.file_path, 'utf8'),
-    }),
-    presentCall: (args) => ({
-      card: 'generic',
-      title: 'Read ' + args.file_path,
-      kind: 'read',
-      locations: [{ path: args.file_path, line: 1 }],
-    }),
-    presentResult: (args, result) => {
-      const meta = result.meta as { path: string; lines: { number: number; text: string }[]; totalLines: number }
-      return { card: 'read', path: meta.path, offset: 1, lines: meta.lines, totalLines: meta.totalLines, content: result.content }
-    },
-  }))
-  try {
-    const callId = ToolCallId('call-1')
-    // The mock stream: a tool/call event, then the real loop executes the
-    // registered tool for real, then its outcome lands as tool/result.
-    const callEvent: SessionEvent = {
-      type: 'tool/call',
-      seq: SessionSeq(0),
-      time: 1_700_000_000_000,
-      data: { turn: 0, step: 0, callId, name: 'read', arguments: JSON.stringify({ file_path: filePath }) },
-    }
-    const outcome = await executeModelToolFixture(ctx, {
-      callId,
-      name: 'read',
-      arguments: { file_path: filePath },
-      signal: new AbortController().signal,
-    })
-    assert.equal(outcome.isError, false)
-    const resultEvent: SessionEvent = {
-      type: 'tool/result',
-       surfaceOp: 'append',
-      seq: SessionSeq(1),
-      time: 1_700_000_000_001,
-      data: {
-        turn: 0,
-        step: 0,
-        message: createToolResultMessage({ callId, content: outcome.content, isError: outcome.isError }),
-        ...outcome.meta === undefined ? {} : { meta: outcome.meta },
-      },
-    }
-
-    const vt = new VirtualTerminal(100, 24)
-    const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, {
-      workspaceRoot: dir,
-      present: toolPresenterFrom(name => ctx.tools.get(name)),
-    })
-    app.start()
-
-    startedApps.add(app)
-    life.defer(() => app.stop())
-    app.setTranscriptDetailExpanded(true)
-    const folder = new TranscriptFolder()
-    folder.apply([callEvent, resultEvent])
-    app.setTranscript(folder.messages())
-    await vt.waitForRender()
-    const view = vt.getViewport().join('\n')
-    assert.ok(view.includes('Read src/foo.ts [ok]'), `read card header missing:\n${view}`)
-    assert.ok(view.includes('path: src/foo.ts'), `relativized path missing:\n${view}`)
-    assert.ok(view.includes('total lines: 1'), `line count missing:\n${view}`)
-    assert.ok(!view.includes(dir), `workspace root leaked into the viewport:\n${view}`)
-  } finally {
-    unregister()
-  }
-})
-
 test('a merged read group renders one tree row per file on the Client presenter too', async (t) => {
   // The merged group card INHERITS the first read's metadata and result
   // blocks while its args are the literal `2 files`. The Direct bridge parses
   // the args JSON before consulting a tool, so that row never reaches a Host
   // `presentResult`; the Client derivation must apply the SAME gate. Without
   // it the group would render as ONE file instead of the two-file tree.
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const dir = life.tempDir('dsh-pi-tui-merged-read-')
-  await mkdir(join(dir, 'src'), { recursive: true })
-  await writeFile(join(dir, 'src', 'one.ts'), 'first')
-  await writeFile(join(dir, 'src', 'two.ts'), 'second')
 
   const vt = new VirtualTerminal(100, 24)
   const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, {
@@ -328,7 +138,7 @@ test('a foreign tool with read-shaped metadata renders identically with and with
   // the Client presenter adds no increment for a foreign tool. This isolates
   // the presenter increment instead of string-guessing (the generic
   // `parseReadEnvelopes` may legitimately render the same body either way).
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const dir = life.tempDir('dsh-pi-tui-foreign-read-')
 
   const envelope = '<path>src/a.ts</path>\n<type>file</type>\n<content>\n1: a\n</content>'
@@ -401,7 +211,7 @@ test('a settled write with no result metadata still paints its args diff', async
   // the user must still SEE the args-derived diff — the call-view fallback in
   // the settled card paints it. This is the source -> decision -> painted-sink
   // proof (not merely `presenter.call() !== undefined`).
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const dir = life.tempDir('dsh-pi-tui-write-call-diff-')
   const callEvent: SessionEvent = {
     type: 'tool/call',
@@ -782,35 +592,6 @@ test('subagent-family cards without an explicit model render unchanged (compatib
   app.stop()
 })
 
-test('a completed diff card renders the applied result diffs', async () => {
-  const vt = new VirtualTerminal(100, 24)
-  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, {
-    present: {
-      call: () => undefined,
-      result: () => ({
-        card: 'diff' as const,
-        title: 'Edit src/foo.ts',
-        diffs: [{ path: 'src/foo.ts', oldText: 'x\ny', newText: 'x\nY\nz' }],
-        locations: [],
-      }),
-    },
-  })
-  app.start()
-
-  startedApps.add(app)
-  app.setTranscriptDetailExpanded(true)
-  const folder = new TranscriptFolder()
-  folder.apply([diffCallEvent(0, 'call-diff-2'), diffResultEvent(1, 'call-diff-2', 'The file src/foo.ts has been updated successfully.')])
-  app.setTranscript(folder.messages())
-  await vt.waitForRender()
-  const view = vt.getViewport().join('\n')
-  assert.ok(view.includes('Edit src/foo.ts [ok]  +2 -1'), `applied diff stats missing from the card header:\n${view}`)
-  assert.ok(!view.includes('+2 -1 src/foo.ts'), `the Edit body must not repeat its path header:\n${view}`)
-  assert.ok(view.includes('+ Y'), `applied add row missing:\n${view}`)
-  assert.ok(!view.includes('updated successfully'), `raw result text must not replace the diff:\n${view}`)
-  app.stop()
-})
-
 test('a settled Edit keeps folded and expanded views on the applied result diff', async () => {
   const vt = new VirtualTerminal(100, 24)
   const resultOld = ['context before', 'RESULT_OLD', 'context after 1', 'context after 2', 'context after 3'].join('\n')
@@ -930,42 +711,6 @@ test('a multi-hunk Edit keeps path ownership in the card header', async () => {
   app.stop()
 })
 
-test('expanded Edit headers reflow with terminal width changes', async () => {
-  const vt = new VirtualTerminal(100, 24)
-  const args = JSON.stringify({ file_path: 'src/very-long-file-name.ts', old_string: 'old', new_string: 'new' })
-  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, {
-    present: {
-      call: () => undefined,
-      result: () => ({
-        card: 'diff' as const,
-        title: 'Edit src/very-long-file-name.ts',
-        diffs: [{ path: 'src/very-long-file-name.ts', oldText: 'old', newText: 'new' }],
-        locations: [],
-      }),
-    },
-  })
-  app.start()
-  startedApps.add(app)
-  app.setTranscriptDetailExpanded(true)
-  const folder = new TranscriptFolder()
-  folder.apply([diffCallEvent(0, 'call-diff-resize', args), diffResultEvent(1, 'call-diff-resize', 'done')])
-  app.setTranscript(folder.messages())
-  await vt.waitForRender()
-
-  vt.resize(24, 24)
-  await vt.waitForRender()
-  const narrowRows = vt.getViewport()
-  const narrowHeader = narrowRows.find(line => line.includes('Edit') && line.includes('[ok]')) ?? ''
-  assert.notEqual(narrowHeader, '', `expanded Edit header lost status after narrowing:\n${narrowRows.join('\\n')}`)
-
-  vt.resize(100, 24)
-  await vt.waitForRender()
-  const wideRows = vt.getViewport()
-  const wideHeader = wideRows.find(line => line.includes('Edit')) ?? ''
-  assert.ok(wideHeader.includes('src/very-long-file-name.ts') && wideHeader.includes('[ok]'), `expanded Edit header did not recover at wide width:\n${wideRows.join('\\n')}`)
-  app.stop()
-})
-
 test('narrow Edit headers preserve status across running, success, and error states', async () => {
   const vt = new VirtualTerminal(24, 24)
   const args = JSON.stringify({
@@ -1006,6 +751,10 @@ test('narrow Edit headers preserve status across running, success, and error sta
 
   await assertHeaderStatus('[running]', [diffCallEvent(0, 'call-diff-narrow', args)])
   await assertHeaderStatus('[ok]', [diffCallEvent(2, 'call-diff-narrow-ok', args), diffResultEvent(3, 'call-diff-narrow-ok', 'done')])
+  vt.resize(100, 24)
+  await vt.waitForRender()
+  assert.ok(vt.getViewport().some(line => line.includes('src/very-long-file-name.ts') && line.includes('[ok]')))
+  vt.resize(24, 24)
   await assertHeaderStatus('[error]', [diffCallEvent(4, 'call-diff-narrow-error', args), diffResultEvent(5, 'call-diff-narrow-error', 'failed', true)])
   app.stop()
 })

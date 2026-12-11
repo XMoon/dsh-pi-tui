@@ -359,7 +359,22 @@ test('a live tool-call delta reaches the mounted TSP renderer as ONE Preparing r
     assert.equal(rows.length, 1, 'exactly one Preparing row reached the wire')
     assert.ok(rows[0]!.text.startsWith('Preparing Bash…'), `the row names the tool: ${rows[0]!.text}`)
     assert.ok(rows[0]!.text.includes('Run focused tests'), 'the owner-extracted summary is shown')
-    assert.ok(rows[0]!.text.endsWith(' B'), 'the exact byte count is shown')
+    const bytes = Buffer.byteLength('{"command":"pnpm test --filter transcript","description":"Run focused tests"}')
+    assert.ok(rows[0]!.text.endsWith(`${bytes} B`), 'the byte count comes from the actual argument input')
+    const rowId = rows[0]!.id
+    const beforeUpdate = harness.tern.frames.length
+    const extra = ' '.repeat(16)
+    assert.equal(deliverAssistantInput(harness, harness.agent(),
+      toolCallDelta('call-bash', 0, undefined, extra)), true)
+    harness.surface.paintNow()
+    await awaitWire(() => wirePreparingRows(harness.tern.output.text())
+      .some(row => row.id === rowId && row.text.endsWith(`${bytes + extra.length} B`)), 'the retained Preparing row receives the new byte count')
+    assert.equal(wireRowCount(harness), 1)
+    const updateOps = harness.tern.frames.slice(beforeUpdate).flatMap(frame => frame.ops)
+    assert.ok(updateOps.some(op => op[0] === 'text' && op[1] === `${rowId}.bytes`),
+      'the SDK updates the retained byte text')
+    assert.ok(!updateOps.some(op => op[0] === 'del' && op[1] === rowId),
+      'the SDK never deletes the row on an argument update')
 
     // The formal tool call: the owner clears the preview BEFORE the fold, so
     // ONE repaint shows the durable tool and no Preparing row.

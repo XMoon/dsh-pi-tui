@@ -46,6 +46,8 @@ import WorkingDirectory from '@deepseek-ai/dsh-working-directory'
 import { SessionSeq, type SessionEvent } from '@deepseek-ai/dsh-session'
 import { View, type JsonObject, type Tree } from '@stencil-hq/tern'
 import { TranscriptFolder } from '../../src/domain/transcript/folder.ts'
+import { TuiApp } from '../../src/tui-app.ts'
+import { VirtualTerminal } from '../support/virtual-terminal.ts'
 import type { TranscriptMessage } from '../../src/domain/transcript/types.ts'
 import { projectTranscriptStructure } from '../../src/tui/transcript/structure.ts'
 import { createClientToolPresenter } from '../../src/tui/transcript/client-tool-presenter.ts'
@@ -468,6 +470,27 @@ test('a REAL read execution yields the SAME view on both branches', async (t) =>
     assert.equal(clientView[field], directView[field], `the two branches agree on ${field}`)
   }
   assert.deepEqual(clientView.lines, directView.lines, 'the two branches agree on the lines')
+
+  const folder = new TranscriptFolder()
+  folder.apply([
+    toolCall(0, 'call-b1-real-read', 'read', { file_path: filePath }),
+    toolResult(1, 'call-b1-real-read', only.text, outcome.meta),
+  ])
+  const vt = new VirtualTerminal(100, 24)
+  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, {
+    workspaceRoot: dir,
+    present: toolPresenterFrom(registry),
+  })
+  life.defer(() => app.dispose())
+  app.start()
+  app.setTranscriptDetailExpanded(true)
+  app.setTranscript(folder.messages())
+  await vt.waitForRender()
+  const view = vt.getViewport().join('\n')
+  assert.ok(view.includes('Read src/real.ts'), view)
+  assert.ok(view.includes('path: src/real.ts'), view)
+  assert.ok(view.includes('total lines: 1'), view)
+  assert.ok(!view.includes(dir), 'the real tool result is workspace-relative on the visible surface')
 })
 
 test('a REAL settled read asked for by a RELATIVE path still claims the path kind', async () => {

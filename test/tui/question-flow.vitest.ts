@@ -2467,7 +2467,7 @@ test('onDraftChange reports every real mutation', () => {
 
 // Evidence level: component-level render output (the strings the QuestionFrame
 // paints). The real TTY-write capture for the same hostile text lives in
-// `test/domain/rendering.test.ts` ("hostile question text never reaches the TTY raw"),
+// `test/domain/question-seat.vitest.ts` ("hostile question text never reaches the TTY raw"),
 // which drives the public `TuiApp.askQuestions()` seat.
 test('hostile question, option and detail text is projected before the themed paint', () => {
   const hostile = 'evil\u001b]52;c;YXR0YWNr\u0007\u001b[2J\u009b2J\u001b[31mtext'

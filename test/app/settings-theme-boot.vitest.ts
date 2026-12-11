@@ -69,6 +69,7 @@ type ThemeHarness = {
   readonly app: TuiApp
   readonly vt: VirtualTerminal
   readonly writes: string[]
+  readonly userInputs: () => number
   readonly doc: { theme?: string; homeEndKeys?: string; wheelScrollLines?: string; fullscreen?: string }
   readonly runtime: ReturnType<typeof createSettingsRuntime>
   boot(): void
@@ -87,7 +88,8 @@ function mountThemeHarness(options: { theme?: string; doc?: Partial<ThemeHarness
       return typeof value === 'function' ? value.bind(target) : value
     },
   }) as unknown as Terminal
-  const app = new TuiApp(terminal, { onSubmit: noop, onExit: noop, runOwned })
+  let userInputs = 0
+  const app = new TuiApp(terminal, { onSubmit: noop, onExit: noop, runOwned, onUserInput: () => { userInputs += 1 } })
   app.start()
   startedApps.add(app)
   const doc = {
@@ -126,6 +128,7 @@ function mountThemeHarness(options: { theme?: string; doc?: Partial<ThemeHarness
     app,
     vt,
     writes,
+    userInputs: () => userInputs,
     doc,
     runtime,
     boot: () => { runtime.applyBootDisplay() },
@@ -444,4 +447,195 @@ test('a stored fullscreen preference is restored by the boot application', async
   h.boot()
   assert.equal(h.app.isFullscreen?.(), true, 'a stored `on` mounts the alt screen at boot')
   await settle(h.vt)
+})
+
+/** Mode 2031 writes, in order (the tracking lifecycle contract). */
+function mode2031Writes(writes: string[]): string[] {
+  return writes.filter(data => data === '\x1b[?2031h' || data === '\x1b[?2031l')
+}
+
+test('autoDetectTheme observes only the OSC 11 background', async () => {
+  const { vt, app, writes } = mountThemeHarness()
+  app.noteThemeSelection('auto')
+  const before = writes.length
+  const pending = app.autoDetectTheme()
+  assert.deepEqual(writes.slice(before), ['\x1b]11;?\x07'], 'one narrow OSC 11 query')
+  const fullTransaction = writes.filter(data =>
+    data.includes('\x1b]10;?') || data.includes('\x1b]4;') || data.endsWith('\x1b[c') || data.includes('\x1b[6n'))
+  assert.deepEqual(fullTransaction, [], 'no OSC 10 / OSC 4 / DA1 / DSR traffic')
+  vt.sendInput('\x1b]11;#eeeeee\x07') // bright background -> light
+  await pending
+  assert.equal(currentPalette, lightColors, 'a bright background selects the light palette')
+})
+
+test('autoDetectTheme resolves without changing the theme when the terminal is silent', async () => {
+  const { vt, app } = mountThemeHarness()
+  app.noteThemeSelection('auto')
+  const before = currentPalette
+  await app.autoDetectTheme() // VirtualTerminal never answers OSC 11
+  assert.equal(currentPalette, before, 'silent terminal must not change the palette')
+})
+
+test('autoDetectTheme falls back to COLORFGBG when the terminal never answers', async () => {
+  const previous = process.env.COLORFGBG
+  process.env.COLORFGBG = '0;15' // black on white: a light background
+  try {
+    const { app } = mountThemeHarness()
+    setTheme('dark')
+    app.noteThemeSelection('auto')
+    await app.autoDetectTheme()
+    assert.equal(currentPalette, lightColors, 'COLORFGBG decides when the terminal is silent')
+  } finally {
+    if (previous === undefined) delete process.env.COLORFGBG
+    else process.env.COLORFGBG = previous
+  }
+})
+
+test('autoDetectTheme applies the detected theme through the ACTIVE screen in fullscreen mode', async () => {
+  const { vt, app } = mountThemeHarness()
+  app.noteThemeSelection('auto')
+  app.setFullscreen(true)
+  await vt.waitForRender()
+  // The alt screen owns the terminal input handler: the OSC 11 reply must
+  // resolve the observation registered on the ACTIVE screen. An observation
+  // on the stopped main screen would be released by its stop() and the
+  // detection would silently no-op in fullscreen mode.
+  const pending = app.autoDetectTheme()
+  vt.sendInput('\x1b]11;#eeeeee\x07') // bright background -> light palette
+  await pending
+  assert.equal(currentPalette, lightColors, 'fullscreen autodetect must apply the detected palette')
+})
+
+test.each([false, true])('a background observation across a screen switch (from fullscreen=%s) never becomes user input', async (fromFullscreen) => {
+  const { vt, app, userInputs, writes } = mountThemeHarness()
+  app.noteThemeSelection('auto')
+  setTheme('dark')
+  app.setFullscreen(fromFullscreen)
+  await settle(vt)
+  const pending = app.autoDetectTheme()
+  const beforeHandoff = writes.length
+  app.setFullscreen(!fromFullscreen)
+  await pending
+  await settle(vt)
+  assert.equal(currentPalette, darkColors, 'the canceled observation commits nothing')
+  assert.equal(osc11Queries(writes.slice(beforeHandoff)), 1, 'the current screen re-samples once')
+  // OSC 11 carries no request identity. Once the new observation is armed,
+  // the reply is an authoritative sample on the current screen, not input.
+  vt.sendInput('\x1b]11;#eeeeee\x07')
+  await waitForPalette(lightColors)
+  assert.equal(userInputs(), 0, 'a terminal protocol reply must never count as user activity')
+  vt.sendInput('x')
+  assert.equal(userInputs(), 1, 'ordinary typing still reaches the user-activity signal')
+})
+
+test('a full stop/start keeps the app-owned live scheme route alive', async () => {
+  const { vt, app, writes } = mountThemeHarness()
+  app.noteThemeSelection('auto')
+  app.stop()
+  app.start()
+  const before = writes.length
+  vt.sendInput('\x1b[?997;2n')
+  await new Promise<void>((resolve) => { setImmediate(resolve) })
+  assert.equal(writes.slice(before).filter(data => data.includes('\x1b]11;?')).length, 1,
+    'a restarted surface still turns a live report into the ONE narrow observation')
+  vt.sendInput('\x1b]11;#eeeeee\x07')
+  await new Promise<void>((resolve) => { setImmediate(resolve) })
+  assert.equal(currentPalette, lightColors, 'and the real reply drives the palette')
+})
+
+test('autoDetectTheme coalesces concurrent calls onto one shared observation', async () => {
+  const { vt, app, writes } = mountThemeHarness()
+  app.noteThemeSelection('auto')
+  const before = writes.length
+  const first = app.autoDetectTheme()
+  const second = app.autoDetectTheme()
+  assert.equal(writes.slice(before).filter(data => data.includes('\x1b]11;?')).length, 1,
+    'concurrent autodetect calls must share one OSC 11 observation')
+  vt.sendInput('\x1b]11;#eeeeee\x07')
+  await Promise.all([first, second])
+  assert.equal(currentPalette, lightColors, 'the shared observation result must apply once')
+})
+
+test('a late colour reply never reaches the editor', async () => {
+  const { vt, app } = mountThemeHarness()
+  app.noteThemeSelection('auto')
+  setTheme('dark')
+  await app.autoDetectTheme() // silent: the observation times out
+  vt.sendInput('\x1b]11;#eeeeee\x07') // stray reply with nothing pending
+  vt.sendInput('\x1b[1;2R') // legacy Shift+F3 is a KEY, not a protocol reply
+  vt.sendInput('Z')
+  await vt.waitForRender()
+  const view = vt.getViewport().join('\n')
+  assert.ok(view.includes('Z'), `the editor must still receive typing:\n${view}`)
+  assert.ok(!view.includes(']11;'), 'the stray reply must never be typed into the editor')
+  assert.equal(currentPalette, darkColors, 'a stray reply must not change the theme')
+})
+
+test('autoDetectTheme still detects after returning from fullscreen', async () => {
+  const { vt, app } = mountThemeHarness()
+  app.noteThemeSelection('auto')
+  app.setFullscreen(true)
+  await vt.waitForRender()
+  app.setFullscreen(false)
+  await vt.waitForRender()
+  const pending = app.autoDetectTheme()
+  vt.sendInput('\x1b]11;#eeeeee\x07')
+  await pending
+  assert.equal(currentPalette, lightColors, 'the regular screen detects again after the switch')
+})
+
+test('trackTerminalTheme toggles Mode 2031 without sampling the terminal', async () => {
+  const { vt, app, writes } = mountThemeHarness()
+  app.trackTerminalTheme(true)
+  app.trackTerminalTheme(true) // idempotent
+  assert.deepEqual(mode2031Writes(writes), ['\x1b[?2031h'], 'enabling tracking writes ?2031h once')
+  assert.equal(writes.filter(data => data.includes('\x1b]11;?')).length, 0,
+    'tracking never samples the terminal: the boot observation is the only query')
+  app.trackTerminalTheme(false)
+  assert.deepEqual(mode2031Writes(writes), ['\x1b[?2031h', '\x1b[?2031l'], 'disabling writes ?2031l')
+  app.trackTerminalTheme(true)
+  assert.deepEqual(mode2031Writes(writes), ['\x1b[?2031h', '\x1b[?2031l', '\x1b[?2031h'], 're-enabling writes ?2031h again')
+  vt.sendInput('\x1b[?997;2n')
+  await new Promise<void>((resolve) => { setImmediate(resolve) })
+  assert.equal(writes.filter(data => data.includes('\x1b]11;?')).length, 0,
+    'a report without a recorded Auto intent admits no observation')
+})
+
+test('Mode 2031 follows the tracking choice across a Main/Fullscreen switch', async () => {
+  const { vt, app, writes } = mountThemeHarness()
+  app.trackTerminalTheme(true)
+  assert.deepEqual(mode2031Writes(writes), ['\x1b[?2031h'])
+  app.setFullscreen(true)
+  await vt.waitForRender()
+  assert.deepEqual(mode2031Writes(writes), ['\x1b[?2031h', '\x1b[?2031l', '\x1b[?2031h'],
+    'entering fullscreen disables on the main screen and enables on the alt screen')
+  app.setFullscreen(false)
+  await vt.waitForRender()
+  assert.deepEqual(mode2031Writes(writes), ['\x1b[?2031h', '\x1b[?2031l', '\x1b[?2031h', '\x1b[?2031l', '\x1b[?2031h'],
+    'returning to regular disables on the alt screen and re-enables on the main screen')
+
+  // A screen that was stopped when tracking was switched off records the flag
+  // and must not restore the old mode when it starts again.
+  app.trackTerminalTheme(false)
+  assert.deepEqual(mode2031Writes(writes).slice(-1), ['\x1b[?2031l'])
+  app.setFullscreen(true)
+  await vt.waitForRender()
+  assert.deepEqual(mode2031Writes(writes).slice(-1), ['\x1b[?2031l'],
+    'a newly started screen must not re-enable a disabled mode')
+})
+
+test('a live scheme report on the alt screen triggers the app-owned observation there', async () => {
+  const { vt, app, writes } = mountThemeHarness()
+  app.noteThemeSelection('auto')
+  app.setFullscreen(true)
+  await vt.waitForRender()
+  const before = writes.length
+  vt.sendInput('\x1b[?997;2n') // consumed by the alt screen
+  await new Promise<void>((resolve) => { setImmediate(resolve) })
+  assert.equal(writes.slice(before).filter(data => data.includes('\x1b]11;?')).length, 1,
+    'the active alt screen turns the report into the ONE narrow observation')
+  vt.sendInput('\x1b]11;#111111\x07')
+  await new Promise<void>((resolve) => { setImmediate(resolve) })
+  assert.equal(currentPalette, darkColors, 'the real dark background keeps the dark palette')
+  app.stop()
 })

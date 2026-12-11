@@ -656,3 +656,33 @@ test('a nonCapturing overlay does not suppress the Host shortcut ladder (↓ Tas
   assert.equal(app.isSearching(), true)
   app.stop()
 })
+
+test('the editor carries a terminal-prompt ❯ with continuation indent', async () => {
+  const { vt, app } = startApp(80, 24)
+  await vt.waitForRender()
+  app.setDraft('line one\nline two')
+  await vt.waitForRender()
+  const view = vt.getViewport().join('\n')
+  const lines = view.split('\n')
+  const promptRow = lines.findIndex(line => line.includes('❯ line one'))
+  assert.ok(promptRow >= 0, `editor prompt row missing:\n${view}`)
+  // The prompt reads exactly like the transcript's user messages: the ❯
+  // leads the FIRST line, continuation lines indent under it and never
+  // repeat the marker.
+  assert.ok(lines[promptRow + 1]?.includes('line two'), `continuation row missing:\n${view}`)
+  assert.ok(lines[promptRow + 1]!.startsWith('  '), `continuation must indent under the prompt:\n${view}`)
+  assert.ok(!lines[promptRow + 1]!.includes('❯'), `continuation must not repeat the prompt:\n${view}`)
+})
+
+test('a scrolled draft drops the editor prompt (top row is a continuation)', async () => {
+  const { vt, app } = startApp(80, 24)
+  await vt.waitForRender()
+  // 10 draft lines exceed the editor's 7 visible rows: the draft scrolls and
+  // the fork paints an `↑ N more` indicator as the top border. The first
+  // visible row is then a continuation, so no prompt may float on it.
+  app.setDraft(Array.from({ length: 10 }, (_, i) => `line ${i + 1}`).join('\n'))
+  await vt.waitForRender()
+  const view = vt.getViewport().join('\n')
+  assert.ok(view.includes('↑'), `scrolled editor must show the ↑ indicator:\n${view}`)
+  assert.equal((view.match(/❯/g) ?? []).length, 0, 'a scrolled draft must not show a floating prompt:\n${view}')
+})

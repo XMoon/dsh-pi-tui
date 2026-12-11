@@ -41,7 +41,8 @@ import { waitUntil } from '../support/tsp-runner-harness.ts'
 import { waitForInputDelivery } from '../support/direct-tsp-fixture.ts'
 import { clickNode, foldWireNodes, wireNodes, type WireNode } from '../support/tsp-picker-wire.ts'
 import { welcomeView, TSP_WELCOME_STYLES } from '../../src/tui/tsp/welcome-view.ts'
-import { WELCOME_WHALE_VARIANTS, welcomeWhaleGradientColors, welcomeWhalePlainLines } from '../../src/tui/components/welcome-whale.ts'
+import { WELCOME_WHALE_VARIANTS, renderWelcomeWhaleLines, welcomeWhaleGradientColors, welcomeWhalePlainLines } from '../../src/tui/components/welcome-whale.ts'
+import { hexPaint } from '../../src/tui/theme/runtime.ts'
 
 /**
  * The styled vocabulary a real Tern pane negotiates: `el`+`styles` for the
@@ -531,6 +532,9 @@ test('every variant carries exactly the shared plain rows and the sheet colours 
   assert.equal(colors.length, 6, 'the fixed brand ramp')
   for (let variant = 0; variant < WELCOME_WHALE_VARIANTS; variant += 1) {
     const rows = [...welcomeWhalePlainLines(variant)]
+    assert.deepEqual(renderWelcomeWhaleLines(variant),
+      rows.map((row, index) => hexPaint(colors[Math.min(index, colors.length - 1)]!, row)),
+      'the PiTui painted asset carries the same rows and brand ramp')
     const wire = JSON.stringify(welcomeView({
       tuiVersion: '1.2.3',
       whaleLines: rows,
