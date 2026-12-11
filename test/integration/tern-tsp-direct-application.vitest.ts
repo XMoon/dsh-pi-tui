@@ -308,6 +308,7 @@ for (const preset of ['compact', 'full', 'focus'] as const) {
       }
     } finally {
       recorder.detach()
+      // Await the owned teardown transaction, not a time window.
       await fixture.settle()
     }
   })
@@ -481,6 +482,7 @@ test('real Direct reasoning and Tool settlement keep Full and Compact TSP identi
       releaseLatestReasoning()
       releaseArguments()
       recorder.detach()
+      // Await the owned teardown transaction, not a time window.
       await fixture.settle()
     }
   }
@@ -533,6 +535,7 @@ test('the real Direct Focus stream holds its final outside the Thought until tur
   } finally {
     releaseStream()
     recorder.detach()
+    // Await the owned teardown transaction, not a time window.
     await fixture.settle()
   }
 })

@@ -294,6 +294,7 @@ test('the sessionless Browser open and Folder New wait for the pending mount pre
     } finally {
       // reason: the fixture's OWN teardown drain, not a wait for a fact
       fixture.releaseWorkspacePreflight?.()
+      // Await the owned teardown transaction, not a time window.
       await fixture.settle()
     }
   }

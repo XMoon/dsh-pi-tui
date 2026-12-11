@@ -4,12 +4,12 @@
  * header/dock/footer chrome; state setters mirror into the immutable
  * snapshots; disposal detaches cleanly. Regular AND fullscreen both refresh
  * through the active screen.
- * @module @xmoon76/dsh-pi-tui/surface-host-app.test
+ * @module @xmoon76/dsh-pi-tui/surface-host-app.vitest
  */
 
 import assert from 'node:assert/strict'
 import { createAppLifecycleGuard } from '../support/app-lifecycle-guard.ts'
-import { afterEach, test } from 'node:test'
+import { afterEach, test } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import Loader from '@deepseek-ai/cordis-plugin-loader'
 import { Text } from '@xmoon76/pi-tui'
@@ -41,7 +41,7 @@ function makeApp(ledger: ExtensionLedger): { vt: VirtualTerminal; app: TuiApp; h
   return { vt, app, host }
 }
 
-async function settle(): Promise<void> {
+async function flushStateNotifications(): Promise<void> {
   await Promise.resolve()
   await Promise.resolve()
 }
@@ -58,7 +58,8 @@ test('extension badges/dock/footer render into the TuiApp chrome', async () => {
   app.refreshChrome()
 
   // A plugin registers a header badge + a dock item + a footer segment.
-  ledger.register('chrome.header.badge', { id: 'ext' }, { text: 'ext', tone: 'warning' }, 'plugin-a')
+  ledger.register('chrome.header.badge', { id: 'ext', order: 1 }, { text: 'ext', tone: 'warning' }, 'plugin-a')
+  ledger.register('chrome.header.badge', { id: 'first', order: 0 }, { text: 'first' }, 'plugin-b')
   ledger.register('input.dock.item', { id: 'ext-dock' }, {
     label: [{ text: 'ext-dock-item' }],
   }, 'plugin-a')
@@ -73,6 +74,10 @@ test('extension badges/dock/footer render into the TuiApp chrome', async () => {
 
   const view = vt.getViewport().join('\n')
   assert.ok(view.includes('[ext]'), `header badge missing:\n${view}`)
+  assert.ok(view.includes('[first]') && view.indexOf('[first]') < view.indexOf('[ext]'), 'badge order reaches the screen')
+  assert.equal(host.state().surface.surfaceId, 's1')
+  assert.ok(host.capabilitiesOf().has('slot.chrome.header.badge'))
+  assert.ok(host.capabilitiesOf().has('surface.snapshot'))
   assert.ok(view.includes('ext-dock-item'), `dock item missing:\n${view}`)
   assert.ok(view.includes('EXT'), `footer segment missing:\n${view}`)
   app.stop()
@@ -93,7 +98,7 @@ test('extension state setters mirror into immutable snapshots', async () => {
   app.setQueueItems([{ id: 'q1', text: 'follow up', mode: 'followup' }])
   app.setTodoSummary([{ content: 'todo', status: 'in_progress' }])
   app.setPlanMode(true)
-  await settle()
+  await flushStateNotifications()
 
   const activity = host.state().activity
   assert.equal(activity.taskCount, 1)
@@ -113,28 +118,28 @@ test('extension state setters mirror into immutable snapshots', async () => {
     { content: 'todo one', status: 'pending' },
     { content: 'todo two', status: 'in_progress' },
   ])
-  await settle()
+  await flushStateNotifications()
   assert.equal(host.state().activity.todoCount, 2, 'setTodoSummary must mirror todoCount')
   app.setBusy(true)
-  await settle()
+  await flushStateNotifications()
   assert.equal(host.state().session.busy, true, 'setBusy must mirror busy')
   app.setWorking(true)
-  await settle()
+  await flushStateNotifications()
   assert.equal(host.state().activity.working, true, 'setWorking must mirror the working indicator')
   app.setBusy(false)
-  await settle()
+  await flushStateNotifications()
   assert.equal(host.state().session.busy, false, 'setBusy(false) must clear busy')
   app.setWorking(false)
   app.setWelcomeCard({ cwd: '/ws', sessionId: 'sid-1', model: 'm1', version: '1.0' })
-  await settle()
+  await flushStateNotifications()
   assert.equal(host.state().session.sessionId, 'sid-1')
   assert.equal(host.state().session.workspaceRoot, '/ws')
   // The surface slice tracks fullscreen + theme switches.
   app.setFullscreen(true)
-  await settle()
+  await flushStateNotifications()
   assert.equal(host.state().surface.fullscreen, true)
   app.applyTheme('light')
-  await settle()
+  await flushStateNotifications()
   assert.equal(host.state().surface.themeId, 'light')
   assert.ok(host.state().surface.themeRevision > 0)
   app.stop()
@@ -226,7 +231,7 @@ test('dispose detaches the extension host (stale outlets are inert)', async () =
   assert.equal(host.isDisposed(), true)
   // Stale outlet refresh after dispose: benign no-op.
   host.refreshOutlets()
-  await settle()
+  await flushStateNotifications()
   assert.equal(host.capabilitiesOf().size, 0)
 })
 
@@ -244,7 +249,7 @@ test('a throwing contribution recovers after a successful replace (P2: health re
     get text(): string { throw new Error('badge exploded') },
   } as unknown as HeaderBadge, 'plugin-a')
   host.refreshOutlets()
-  await settle()
+  await flushStateNotifications()
   let health = ledger.healthSnapshot().find(record => record.id === 'fragile')
   assert.equal(health?.state, 'failed', 'a throwing contribution must be recorded failed')
   assert.ok(health?.lastError?.includes('badge exploded'))
@@ -253,7 +258,7 @@ test('a throwing contribution recovers after a successful replace (P2: health re
   // clears the failure (P2: recovery — the record is active again).
   handle.replace({ text: 'recovered' })
   host.refreshOutlets()
-  await settle()
+  await flushStateNotifications()
   health = ledger.healthSnapshot().find(record => record.id === 'fragile')
   assert.equal(health?.state, 'active', 'a successful render must clear the failure (P2)')
   assert.equal(health?.errorGeneration, undefined)
@@ -263,7 +268,7 @@ test('a throwing contribution recovers after a successful replace (P2: health re
   // A NEW failure after recovery starts a NEW generation.
   handle.replace({ get text(): string { throw new Error('second boom') } } as unknown as HeaderBadge)
   host.refreshOutlets()
-  await settle()
+  await flushStateNotifications()
   health = ledger.healthSnapshot().find(record => record.id === 'fragile')
   assert.equal(health?.state, 'failed')
   assert.equal(health?.errorGeneration, 2, 'a post-recovery failure must start a NEW generation (P2)')
@@ -282,7 +287,7 @@ test('an EMPTY dock contribution recovers health too (P2-2: abdication is a succ
     get label(): never { throw new Error('dock exploded') },
   } as unknown as DockItem, 'plugin-a')
   host.refreshOutlets()
-  await settle()
+  await flushStateNotifications()
   let health = ledger.healthSnapshot().find(record => record.id === 'empty-rec')
   assert.equal(health?.state, 'failed', 'a throwing dock contribution must be recorded failed')
 
@@ -291,59 +296,12 @@ test('an EMPTY dock contribution recovers health too (P2-2: abdication is a succ
   // render and clear the failure (P2-2).
   handle.replace({ label: [] } satisfies DockItem)
   host.refreshOutlets()
-  await settle()
+  await flushStateNotifications()
   health = ledger.healthSnapshot().find(record => record.id === 'empty-rec')
   assert.equal(health?.state, 'active', 'an empty dock render must clear the failure (P2-2)')
   assert.equal(health?.errorGeneration, undefined)
   assert.equal(host.dockText(), '', 'an empty dock renders nothing')
   app.stop()
-})
-
-test('a Cordis plugin registering through the real service renders into the surface', async () => {
-  const ctx = new Context()
-  try {
-    await ctx.plugin(Loader)
-    // Mount a minimal tuiStartup provider + the extension host + a plugin.
-    const startupFiber = ctx.plugin((c) => {
-      c.provide('tuiStartup', {})
-    })
-    await startupFiber
-    const hostFiber = ctx.plugin(applyExtensionHost)
-    await hostFiber
-
-    const pluginFiber = ctx.plugin((c) => {
-      const service = c.get('piTuiExtensions') as {
-        register(slot: string, spec: { id: string }, value: { text: string }): unknown
-      }
-      service.register('chrome.header.badge', { id: 'cordis-badge' }, { text: 'cordis-badge' })
-    })
-    await pluginFiber
-
-    // The service's ledger now holds the contribution; a SurfaceHost over
-    // that ledger renders it.
-    const service = ctx.get('piTuiExtensions') as { _ledger(): ExtensionLedger }
-    const vt = new VirtualTerminal(80, 24)
-    const host = new SurfaceHost(service._ledger(), () => app.requestRender())
-    const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, { extensionHost: host })
-    app.start()
-    startedApps.add(app)
-    await vt.waitForRender()
-    host.attach({ header: new Text('', 0, 0), dock: new Text('', 0, 0), footer: new Text('', 0, 0) }, {
-      surfaceId: 's1', generation: 1, width: 80, height: 24, fullscreen: false,
-      focusedSeat: 'editor', themeId: 'dark', themeRevision: 0,
-    })
-    app.refreshChrome()
-    host.refreshOutlets()
-    app.setStatus({ model: 'm', cwd: '/w', branch: '', turns: 0, steps: 0 })
-    await vt.waitForRender()
-    const view = vt.getViewport().join('\n')
-    assert.ok(view.includes('cordis-badge'), `cordis-registered badge missing:\n${view}`)
-    app.stop()
-  } finally {
-    for (const runtime of [...ctx.registry.values()]) {
-      for (const fiber of runtime.fibers) await Promise.resolve(fiber.dispose())
-    }
-  }
 })
 
 test('surface recreation keeps caller-owned registrations alive; old handles stay live (P1-2)', async () => {
@@ -360,7 +318,7 @@ test('surface recreation keeps caller-owned registrations alive; old handles sta
   const handleA = ledger.register('chrome.header.badge', { id: 'gen-a' }, { text: 'A' }, 'plugin-a')
   hostA.refreshOutlets()
   app.refreshChrome()
-  await settle()
+  await flushStateNotifications()
   assert.ok(hostA.headerBadgeText().includes('A'))
 
   // Host B attaches (a NEW surface generation) to the SAME ledger.
@@ -370,16 +328,16 @@ test('surface recreation keeps caller-owned registrations alive; old handles sta
     focusedSeat: 'editor', themeId: 'dark', themeRevision: 0,
   })
   hostB.refreshOutlets()
-  await settle()
+  await flushStateNotifications()
   assert.ok(hostB.headerBadgeText().includes('A'), `the still-live registration must render on the NEW surface (P1-2):\n${hostB.headerBadgeText()}`)
 
   // Dispose the OLD host A: it is a LEDGER CONSUMER — dispose stops
   // consuming; the registration and the old handle stay fully live.
   hostA.dispose()
-  await settle()
+  await flushStateNotifications()
   handleA.replace({ text: 'A-mutated' } as HeaderBadge)
   hostB.refreshOutlets()
-  await settle()
+  await flushStateNotifications()
   assert.ok(hostB.headerBadgeText().includes('A-mutated'), `the OLD handle must still mutate the NEWER surface (P1-2):\n${hostB.headerBadgeText()}`)
 
   // A second recreation (host C) still sees the same live registration.
@@ -389,12 +347,12 @@ test('surface recreation keeps caller-owned registrations alive; old handles sta
     focusedSeat: 'editor', themeId: 'dark', themeRevision: 0,
   })
   hostC.refreshOutlets()
-  await settle()
+  await flushStateNotifications()
   assert.ok(hostC.headerBadgeText().includes('A-mutated'), `a second recreation must keep rendering the live registration (P1-2):\n${hostC.headerBadgeText()}`)
   // Only the caller-fiber unload (or an explicit dispose) removes it.
   handleA.dispose()
   hostC.refreshOutlets()
-  await settle()
+  await flushStateNotifications()
   assert.ok(!hostC.headerBadgeText().includes('A-mutated'), 'an explicit dispose must remove the contribution')
   app.stop()
 })
@@ -412,17 +370,17 @@ test('a plugin invalidate after attach reaches the screen WITHOUT a manual refre
   // the outlet AND re-merge the chrome on the batched flush — no manual
   // refreshOutlets/refreshChrome call.
   ledger.register('chrome.header.badge', { id: 'late' }, { text: 'late-badge', tone: 'warning' }, 'plugin-a')
-  await settle()
+  await flushStateNotifications()
   await vt.waitForRender()
   let view = vt.getViewport().join('\n')
   assert.ok(view.includes('late-badge'), `post-attach registration must reach the screen (F-17):\n${view}`)
   // A replace also re-bakes (F-16) — no manual refresh needed.
   const handle = ledger.register('chrome.header.badge', { id: 'rep' }, { text: 'v1' }, 'plugin-a')
-  await settle()
+  await flushStateNotifications()
   await vt.waitForRender()
   assert.ok(vt.getViewport().join('\n').includes('v1'))
   handle.replace({ text: 'v2', tone: 'success' } as HeaderBadge)
-  await settle()
+  await flushStateNotifications()
   await vt.waitForRender()
   view = vt.getViewport().join('\n')
   assert.ok(view.includes('v2'), `replace() must reach the screen (F-16):\n${view}`)
@@ -433,7 +391,7 @@ test('a plugin invalidate after attach reaches the screen WITHOUT a manual refre
   handle.invalidate()
   handle.invalidate()
   handle.replace({ text: 'v3' })
-  await settle()
+  await flushStateNotifications()
   assert.ok(flushes <= 2, `invalidation burst must coalesce (${flushes} flushes)`)
   // In-place mutation + invalidate() must reach the screen (round-4
   // finding 2): the handle's invalidate bumps the ledger revision. Assert
@@ -441,13 +399,13 @@ test('a plugin invalidate after attach reaches the screen WITHOUT a manual refre
   // is IN PLACE on the registration's value object (record.value.text =
   // ...), matching how a plugin mutates its own contribution object.
   const mutable = ledger.register('chrome.header.badge', { id: 'mut' }, { text: 'm1' } as HeaderBadge, 'plugin-a')
-  await settle()
+  await flushStateNotifications()
   await vt.waitForRender()
   assert.ok(host.headerBadgeText().includes('[m1]'), `m1 missing after register: ${host.headerBadgeText()}`)
   const record = ledger.snapshot<HeaderBadge>('chrome.header.badge').records.find(r => r.id === 'mut')
   ;(record!.value as { text: string }).text = 'm2'
   mutable.invalidate()
-  await settle()
+  await flushStateNotifications()
   await vt.waitForRender()
   assert.ok(host.headerBadgeText().includes('[m2]'), `invalidate() must re-bake an in-place mutation (round-4 finding 2): ${host.headerBadgeText()}`)
   assert.ok(!host.headerBadgeText().includes('[m1]'), `stale m1 survived invalidate (round-4 finding 2): ${host.headerBadgeText()}`)
@@ -520,7 +478,7 @@ test('a Cordis plugin registering BEFORE attach renders once the surface attache
       surfaceId: 's1', generation: 1, width: 80, height: 24, fullscreen: false,
       focusedSeat: 'editor', themeId: 'dark', themeRevision: 0,
     })
-    await settle()
+    await flushStateNotifications()
     await vt.waitForRender()
     const view = vt.getViewport().join('\n')
     assert.ok(view.includes('pre-attach-badge'), `pre-attach registration must render on attach:\n${view}`)
@@ -549,40 +507,19 @@ test('a repeated attach on the SAME host is idempotent (round-3 finding 1)', asy
   })
   const handle = ledger.register('chrome.header.badge', { id: 'repeat-attach' }, { text: 'R' }, 'plugin-a')
   host.refreshOutlets()
-  await settle()
+  await flushStateNotifications()
   assert.ok(host.headerBadgeText().includes('R'))
   // Dispose: the host stops consuming — the registration stays LIVE (P1-2:
   // only the owner fiber unload / explicit dispose makes it inert).
   host.dispose()
-  await settle()
+  await flushStateNotifications()
   handle.replace({ text: 'R-mutated' } as HeaderBadge)
   assert.equal(ledger.snapshot<HeaderBadge>('chrome.header.badge').records[0]?.value.text, 'R-mutated',
     'a repeated attach must not leak a sink; the caller-owned registration stays live (P1-2)')
   app.stop()
 })
 
-test('an EXPLICIT stale permission clears the extension snapshot (no stale badge)', async () => {
-  const ledger = new ExtensionLedger(() => {})
-  const { vt, app, host } = makeApp(ledger)
-  await vt.waitForRender()
-  host.attach({ header: new Text('', 0, 0), dock: new Text('', 0, 0), footer: new Text('', 0, 0) }, {
-    surfaceId: 's1', generation: 1, width: 80, height: 24, fullscreen: false,
-    focusedSeat: 'editor', themeId: 'dark', themeRevision: 0,
-  })
-  app.refreshChrome()
-  app.setStatus({ model: 'm1', cwd: '/ws', branch: 'main', turns: 2, steps: 3, permission: 'workspace-write' })
-  await settle()
-  assert.equal(host.state().session.permission, 'workspace-write', 'the permission must be set first')
-  // The runner's refreshStatus passes permission: undefined when the
-  // permission service/agent is unavailable — the extension snapshot must
-  // CLEAR the permission, never keep the stale value.
-  app.setStatus({ model: 'm1', cwd: '/ws', branch: 'main', turns: 2, steps: 3, permission: undefined })
-  await settle()
-  assert.equal(host.state().session.permission, undefined, 'a cleared permission must not stay in the extension snapshot')
-  app.stop()
-})
-
-test('whole-PR F3: a known -> missing model CLEARS the extension session snapshot (both writers)', async (t) => {
+test('extension status and welcome writers clear unavailable session facts', async (t) => {
   // The extension snapshot merge is PER FIELD, so an OMITTED model kept the
   // previous value alive: a session whose model projection became unavailable
   // (or a switch to such a session) reported the OLD model as the new session's
@@ -597,51 +534,31 @@ test('whole-PR F3: a known -> missing model CLEARS the extension session snapsho
   })
   // Writer 1 (the live status sync): the model is known, then missing.
   app.refreshChrome()
-  app.setStatus({ model: 'known-model', cwd: '/ws', branch: 'main', turns: 2, steps: 3, permission: undefined })
-  await settle()
+  app.setStatus({ model: 'known-model', cwd: '/ws', branch: 'main', turns: 2, steps: 3, permission: 'workspace-write' })
+  await flushStateNotifications()
   assert.equal(host.state().session.model, 'known-model', 'the model must be set first')
-  app.setStatus({ model: '', cwd: '/ws', branch: 'main', turns: 2, steps: 3, permission: undefined })
-  await settle()
+  assert.equal(host.state().session.permission, 'workspace-write')
+  assert.equal(host.state().session.cwd, '/ws')
+  assert.equal(host.state().session.branch, 'main')
+  app.setStatus({ model: '', cwd: '', branch: '', turns: 2, steps: 3, permission: undefined })
+  await flushStateNotifications()
   assert.equal(host.state().session.model, undefined,
     'a missing model must not keep the previous value in the extension snapshot')
+  assert.equal(host.state().session.permission, undefined)
+  assert.equal(host.state().session.cwd, '')
+  assert.equal(host.state().session.branch, undefined)
   // Writer 2 (the welcome card / session identity mirror) across a SESSION
   // SWITCH: session A is known, session B's model projection is unavailable.
   app.refreshChrome()
   app.setWelcomeCard({ cwd: '/ws', sessionId: 'session-a', model: 'model-a', version: '0.0.0' })
-  await settle()
+  await flushStateNotifications()
   assert.equal(host.state().session.sessionId, 'session-a')
   assert.equal(host.state().session.model, 'model-a')
   app.setWelcomeCard({ cwd: '/ws', sessionId: 'session-b', version: '0.0.0' })
-  await settle()
+  await flushStateNotifications()
   assert.equal(host.state().session.sessionId, 'session-b', 'the switch took effect')
   assert.equal(host.state().session.model, undefined,
     "session B must never inherit session A's model fact")
-  app.stop()
-})
-
-test('whole-PR F3 sibling: an emptied cwd/branch CLEARS the extension snapshot (same per-field merge)', async (t) => {
-  // Same root cause as the model: `updateSession` is a shallow merge, so an
-  // OMITTED field keeps its previous value. `cwd` is a required snapshot field
-  // (canonical unknown = ''), `branch` is optional (canonical clear =
-  // undefined) — both must be WRITTEN, never omitted.
-  const ledger = new ExtensionLedger(() => {})
-  const { vt, app, host } = makeApp(ledger)
-  await vt.waitForRender()
-  host.attach({ header: new Text('', 0, 0), dock: new Text('', 0, 0), footer: new Text('', 0, 0) }, {
-    surfaceId: 's1', generation: 1, width: 80, height: 24, fullscreen: false,
-    focusedSeat: 'editor', themeId: 'dark', themeRevision: 0,
-  })
-  app.refreshChrome()
-  app.setStatus({ model: 'm1', cwd: '/repo/a', branch: 'main', turns: 2, steps: 3, permission: undefined })
-  await settle()
-  assert.equal(host.state().session.cwd, '/repo/a')
-  assert.equal(host.state().session.branch, 'main')
-  app.setStatus({ model: 'm1', cwd: '', branch: '', turns: 2, steps: 3, permission: undefined })
-  await settle()
-  assert.equal(host.state().session.cwd, '',
-    'an emptied cwd must not leave the previous directory in the extension snapshot')
-  assert.equal(host.state().session.branch, undefined,
-    'an emptied branch must not leave the previous branch in the extension snapshot')
   app.stop()
 })
 
@@ -660,13 +577,13 @@ test('whole-PR R15-2: a session SWITCH keeps the NEW subject branch (the later i
   app.refreshChrome()
   app.setStatus({ model: 'm1', cwd: '/repo/a', branch: 'main', turns: 2, steps: 3, permission: undefined })
   app.setWelcomeCard({ cwd: '/repo/a', sessionId: 'session-a', model: 'model-a', version: '0.0.0' })
-  await settle()
+  await flushStateNotifications()
   assert.equal(host.state().session.sessionId, 'session-a')
   assert.equal(host.state().session.branch, 'main')
   // B's STATUS commit first (the production order), then B's identity commit.
   app.setStatus({ model: 'm2', cwd: '/repo/b', branch: 'feature-b', turns: 1, steps: 1, permission: undefined })
   app.setWelcomeCard({ cwd: '/repo/b', sessionId: 'session-b', version: '0.0.0' })
-  await settle()
+  await flushStateNotifications()
   assert.equal(host.state().session.sessionId, 'session-b', 'the switch took effect')
   assert.equal(host.state().session.cwd, '/repo/b', "the switch commits the NEW session's workspace")
   assert.equal(host.state().session.branch, 'feature-b',
@@ -688,11 +605,11 @@ test('whole-PR R15-2 control: a switch to a subject whose branch is ABSENT clear
   app.refreshChrome()
   app.setStatus({ model: 'm1', cwd: '/repo/a', branch: 'main', turns: 2, steps: 3, permission: undefined })
   app.setWelcomeCard({ cwd: '/repo/a', sessionId: 'session-a', model: 'model-a', version: '0.0.0' })
-  await settle()
+  await flushStateNotifications()
   assert.equal(host.state().session.branch, 'main')
   app.setStatus({ model: 'm2', cwd: '/repo/b', branch: '', turns: 1, steps: 1, permission: undefined })
   app.setWelcomeCard({ cwd: '/repo/b', sessionId: 'session-b', version: '0.0.0' })
-  await settle()
+  await flushStateNotifications()
   assert.equal(host.state().session.sessionId, 'session-b')
   assert.equal(host.state().session.branch, undefined,
     "session B must never inherit session A's branch when B has none")
@@ -738,7 +655,7 @@ test('the extension snapshot keeps v2 live-session semantics and publishes the d
   app.setSessionTitle('parent title')
   app.setWelcomeCard({ cwd: '/parent', sessionId: 'session-main', model: 'parent-model', version: '0.0.0' })
   app.toggleTodoPanel()
-  await settle()
+  await flushStateNotifications()
   await vt.waitForRender()
   assert.equal(host.state().session.sessionId, 'session-main')
   assert.equal(host.state().session.displaySubject, undefined, 'no display subject without a viewer')
@@ -755,7 +672,7 @@ test('the extension snapshot keeps v2 live-session semantics and publishes the d
     title: 'child-a title',
     goal: 'goal ● child-a objective',
   })
-  await settle()
+  await flushStateNotifications()
   await vt.waitForRender()
   const a = host.state()
   assert.equal(a.session.viewerMode, true)
@@ -796,7 +713,7 @@ test('the extension snapshot keeps v2 live-session semantics and publishes the d
     title: 'child-a title',
     live: { model: 'parent-model-v2', cwd: '/parent-v2', branch: 'main', turns: 9, steps: 11, permission: 'workspace-write' },
   })
-  await settle()
+  await flushStateNotifications()
   await vt.waitForRender()
   const advanced = host.state()
   assert.equal(advanced.session.turns, 9, 'the LIVE counters must keep advancing while the child is displayed')
@@ -820,7 +737,7 @@ test('the extension snapshot keeps v2 live-session semantics and publishes the d
     title: 'child-a title',
     todos: [{ content: 'child-a todo', status: 'in_progress' }],
   })
-  await settle()
+  await flushStateNotifications()
   await vt.waitForRender()
   const clearedSubject = host.state().session.displaySubject
   assert.equal(clearedSubject?.sessionId, 'child-a')
@@ -831,7 +748,7 @@ test('the extension snapshot keeps v2 live-session semantics and publishes the d
   // The MAIN todo list keeps updating behind the child: the LIVE fields follow
   // it, the displaySubject does not.
   app.setTodoSummary([{ content: 'parent todo v2', status: 'pending' }])
-  await settle()
+  await flushStateNotifications()
   await vt.waitForRender()
   const afterMainWrite = host.state()
   assert.equal(afterMainWrite.activity.todoCount, 1, 'the live session follows the hidden main write')
@@ -842,7 +759,7 @@ test('the extension snapshot keeps v2 live-session semantics and publishes the d
   // With the panel closed both summary texts exist: the LIVE activity keeps the
   // main summary (v2) and the display subject carries the child's own.
   app.toggleTodoPanel()
-  await settle()
+  await flushStateNotifications()
   await vt.waitForRender()
   const closed = host.state()
   assert.ok(closed.activity.todoSummary?.includes('parent todo v2'),
@@ -858,7 +775,7 @@ test('the extension snapshot keeps v2 live-session semantics and publishes the d
     todos: [{ content: 'child-b todo', status: 'pending' }],
     title: 'child-b title',
   })
-  await settle()
+  await flushStateNotifications()
   await vt.waitForRender()
   const b = host.state()
   assert.equal(b.session.displaySubject?.sessionId, 'child-b')
@@ -875,7 +792,7 @@ test('the extension snapshot keeps v2 live-session semantics and publishes the d
   // LATEST main state.
   exitChildDisplaySubject(app, { model: 'parent-model', cwd: '/parent', branch: 'main', turns: 2, steps: 3, permission: 'danger-full-access' })
   app.setTodoSummary([{ content: 'parent todo v3', status: 'in_progress' }])
-  await settle()
+  await flushStateNotifications()
   await vt.waitForRender()
   const main = host.state()
   assert.equal(main.session.viewerMode, false)

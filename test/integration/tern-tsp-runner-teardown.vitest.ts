@@ -34,7 +34,7 @@ interface Owned {
    * process streams/env. Idempotent: the happy path and the registered safety net
    * run the same ordered teardown.
    */
-  readonly settle: () => Promise<void>
+  readonly releaseAndDispose: () => Promise<void>
   /** The REAL Cordis/fiber disposal ALONE (no gate release, no restore). */
   readonly beginDisposal: () => Promise<void>
 }
@@ -77,7 +77,7 @@ async function ownTspBoot(options: {
   // ONE cached settlement for every caller (concurrent and repeated callers get the
   // SAME outcome, failures included — never an early "already done").
   let settlement: Promise<void> | undefined
-  const settle = (): Promise<void> => {
+  const releaseAndDispose = (): Promise<void> => {
     settlement ??= (async () => {
       pane.releaseHandshake()
       try {
@@ -93,14 +93,14 @@ async function ownTspBoot(options: {
   // Registered BEFORE the boot and RETURNING the real cleanup promise, so the temp
   // lifecycle AWAITS it (a disposer that starts an async chain and returns undefined
   // would let the hook finish while the SDK is still live).
-  life.defer(() => settle())
+  life.defer(() => releaseAndDispose())
   fiber = await mountRunner(
     ctx, options.home, harness,
     options.session === undefined ? {} : { sessionId: options.session.id },
     options.session === undefined ? {} : { sessionId: options.session.id },
     options.appExit,
   )
-  return { pane, ctx: ctx as unknown as Owned['ctx'], settle, beginDisposal }
+  return { pane, ctx: ctx as unknown as Owned['ctx'], releaseAndDispose, beginDisposal }
 }
 
 test('TSP runner: a queued Ctrl+C in the handshake batch exits with the tty restored and no fatal', async (t) => {
@@ -127,7 +127,7 @@ test('TSP runner: a queued Ctrl+C in the handshake batch exits with the tty rest
   })
   try {
     await waitUntil('the exit to complete', () => order.includes('appExit'))
-    await owned.settle()
+    await owned.releaseAndDispose()
     // The SETTLED record — the cleanup/startup aftermath lands AFTER the request.
     const log = readFileSync(logFile, 'utf8')
     assert.ok(log.includes('tsp renderer selected'),
@@ -138,7 +138,7 @@ test('TSP runner: a queued Ctrl+C in the handshake batch exits with the tty rest
     assert.equal(liveTuiCountForTest(), 0,
       'no live PiTui TuiApp remains AT SETTLEMENT (a live-app count, not a "never created" tally)')
   } finally {
-    await owned.settle()
+    await owned.releaseAndDispose()
   }
 })
 
@@ -170,7 +170,7 @@ test('TSP runner: a real PRE-SELECTION failure completes the fatal teardown (no 
     } catch {
       throw new Error(`the fatal never completed — log: ${readFileSync(logFile, 'utf8').slice(0, 900)}`)
     }
-    await owned.settle()
+    await owned.releaseAndDispose()
     const log = readFileSync(logFile, 'utf8')
     assert.ok(log.includes('injected extension attach failure'),
       `the real pre-selection failure reached the fatal path (log: ${log.slice(0, 400)})`)
@@ -180,7 +180,7 @@ test('TSP runner: a real PRE-SELECTION failure completes the fatal teardown (no 
       'a pre-attempt failure never produced an acquisition release attempt')
     assert.equal(owned.pane.probed(), false, 'the renderer attempt never started (connector calls: 0)')
   } finally {
-    await owned.settle()
+    await owned.releaseAndDispose()
   }
 })
 
@@ -203,7 +203,7 @@ test('TSP runner: a real fiber unload during a HELD handshake waits for the acqu
     // complete before the acquired renderer is released.
     let disposalSettled = false
     const disposal = owned.beginDisposal().then(() => { disposalSettled = true })
-    // A real held handshake cannot settle the disposer until the acquisition
+    // A real held handshake cannot releaseAndDispose the disposer until the acquisition
     // completes; yield the event loop to let the unload reach its first await.
     await new Promise<void>(resolve => setImmediate(resolve))
     assert.equal(disposalSettled, false, 'the disposer WAITS for the held handshake')
@@ -214,7 +214,7 @@ test('TSP runner: a real fiber unload during a HELD handshake waits for the acqu
     assert.equal(owned.pane.closeFrames(), 1, 'the acquired renderer was released exactly ONCE after the handshake')
     assert.ok(!readFileSync(logFile, 'utf8').includes('fatal'), 'the unload is not a startup fatal')
   } finally {
-    await owned.settle()
+    await owned.releaseAndDispose()
   }
 })
 
@@ -242,7 +242,7 @@ test('TSP runner: a held handshake that DECLINES after a fiber unload never star
       'no live PiTui TuiApp remains at settlement (a live-app count, not a "never created" tally; the selection log line is not a mount)')
     assert.ok(!readFileSync(logFile, 'utf8').includes('fatal'), 'a cancellation is not a fatal')
   } finally {
-    await owned.settle()
+    await owned.releaseAndDispose()
   }
 })
 
@@ -279,7 +279,7 @@ async function assertAcquiredReleaseFailure(t: TestContext, failure: unknown): P
   })
   try {
     await waitUntil('the exit to complete', () => order.includes('appExit'))
-    await owned.settle()
+    await owned.releaseAndDispose()
     const log = readFileSync(logFile, 'utf8')
     assert.ok(log.includes('tsp renderer: release failed after a cancelled startup'),
       `the leaf diagnostic records the failed acquired release (log: ${log.slice(0, 700)})`)
@@ -287,7 +287,7 @@ async function assertAcquiredReleaseFailure(t: TestContext, failure: unknown): P
       'the ROOT cleanup failure is observed — the shared outcome rejected instead of reporting success')
     assert.ok(!log.includes('fatal'), 'a cancellation is not a startup fatal')
   } finally {
-    await owned.settle()
+    await owned.releaseAndDispose()
   }
 }
 
@@ -346,11 +346,11 @@ test('TSP runner: the REAL composition consumes a LIVE session increment into th
     assert.ok(!during.includes('\u001b]0;'), 'no unmanaged OSC 0 title while SDK owns tty')
     assert.ok(!/\u001b\]9;|\u001b\]777;/.test(during), 'no unmanaged completion notification')
     assert.ok(!/\u001b\[\?1004[hl]/.test(during), 'no unmanaged focus-reporting mode')
-    await owned.settle()
+    await owned.releaseAndDispose()
     assert.ok(!/\u001b\[\?1004[hl]/.test(owned.pane.output.text()), 'exit also leaves focus reporting to SDK')
     assert.ok(!readFileSync(logFile, 'utf8').includes('fatal'), 'a live increment is not a fatal path')
   } finally {
-    await owned.settle()
+    await owned.releaseAndDispose()
   }
 })
 
