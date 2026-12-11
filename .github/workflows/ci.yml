@@ -386,7 +386,9 @@ jobs:
       - name: Test vendored pi-tui
         run: pnpm test:fork
 
+      # npm runs this same fixture against the frozen exact family in client-family-compat.
       - name: Remote Session read fixture smoke
+        if: env.DSH_MODE == 'source'
         run: pnpm smoke:remote-session-read
 
       - name: Remote Session read parity smoke
