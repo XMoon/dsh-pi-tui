@@ -187,26 +187,24 @@ compact decision component in the same editor seat:
 
 - Decision rows keep the frozen order `View plan → Keep planning… →
   <official approve label> plan` in the normal Fullscreen layout (a
-  detail-bearing request does NOT add a row there), and in the ordinary Regular
-  layout (see below). `View review text` is the §3.5 EXCEPTION entry, present
-  only where the transcript inspection cannot be executed at all (Regular has
-  no app-owned seek) AND the official card is NOT provably present in the
-  mounted transcript — the presence probe shares the inspection's READ-ONLY
-  admission (the flow is still the live seat owner, the official Question's
-  Session provably equals the current display subject, then the local
-  `intent.callId` lookup); a mismatched or unknown Session is never provable,
-  is never claimed as "the plan above", and keeps the question's own detail
-  entry. No Host service and no second Reader. With a provable card Regular
-  keeps its frozen ordinary layout
-  (the `Read the plan above in terminal history.` line plus Keep/Approve, Keep
-  default); only the card-unprovable exception replaces that line with
-  `View review text` (the complete in-flow text, never a claimed-located
-  transcript). On Fullscreen a FAILED locate degrades `View plan` to that same
-  detail page. Any further official non-approve options never add rows: the
-  FIRST non-approve option in the official order is the keep-planning class and
-  the label this branch answers with. The default cursor is the FIRST available
-  reading row (View plan, else View review text, else Keep) — never Approve.
-  Answer values are always the OFFICIAL option labels.
+  detail-bearing request does NOT add a row there). In the ordinary Regular
+  layout a READABLE card keeps the frozen `Read the plan above in terminal
+  history.` guidance plus `Keep planning… → Approve plan`; `View review text`
+  is the §3.5 EXCEPTION reading entry (the complete text, paged to the end,
+  never a claimed-located transcript), present only when the official request
+  carries a body AND the transcript card is not provably READABLE. The probe
+  shares the inspection's READ-ONLY admission (the flow is still the live seat
+  owner, the official Question's Session provably equals the current display
+  subject, then the local `intent.callId` lookup) and proves BOTH presence and
+  effective expansion — a card that merely exists but is folded is not "the
+  plan above in terminal history". A mismatched or unknown Session is never
+  provable and never claims the transcript reading. No Host service and no
+  second Reader. On Fullscreen a FAILED locate degrades `View plan` to that
+  same detail page. Any further official non-approve options never add rows:
+  the FIRST non-approve option in the official order is the keep-planning
+  class and the label this branch answers with. The default cursor is the
+  FIRST available reading row (View plan, else View review text, else Keep) —
+  never Approve. Answer values are always the OFFICIAL option labels.
 - `View plan` triggers the host's one-shot read-only inspection: it requires a
   PROVEN identity first — the official Question's own Session (the
   presentation-only `reviewSessionId` the surface controller forwards) and the
@@ -251,13 +249,21 @@ compact decision component in the same editor seat:
   container must not suppress the search grant. A plan View/reading/release
   never writes or clears a search suppression, and vice versa.
 - Regular/Main has no app-owned seek: it offers no `View plan` and never
-  claims a located reading state. With a provable card the decision list
-  carries the frozen single-line guidance `Read the plan above in terminal
-  history.` (the plan is the tool card already painted in the native
-  scrollback, expanded through the effective disclosure key) and the two
-  ordinary rows Keep/Approve; with NO provable card the question's own detail
-  keeps the full text readable in-flow through `View review text`; a
-  detail-less official shape keeps the guidance line alone.
+  claims a located reading state. On presentation the host installs the SAME
+  temporary reveal for the located plan card (no scroll owner): the running
+  `exit_plan_mode` card and any hiding Work/Focus container open, so the plan
+  body is actually painted above the decision list instead of relying on the
+  user finding the Ctrl+O master. The card remains an ordinary Process row;
+  the reveal is released when the question settles, the session switches, the
+  user explicitly collapses the card, or the surface switches to Fullscreen; a
+  toggle into Regular while the flow is still parked installs the reveal
+  again. With a provably READABLE card the
+  decision list keeps the single-line guidance `Read the plan above in terminal
+  history.` and the two ordinary rows Keep/Approve. When the reveal cannot be
+  installed, the card is folded/unmounted, or the identity is not provable,
+  the in-flow `View review text` row (the complete text, paged) replaces the
+  guidance. A detail-less official shape keeps the guidance line plus
+  Keep/Approve (no dead row).
 - Keep planning… opens the feedback input (draft survives Esc); Enter answers
   the official keep label with the optional custom text. The generic
   custom-first submit path is never used (it would clear the selected label).
