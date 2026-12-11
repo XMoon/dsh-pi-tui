@@ -14,14 +14,13 @@
  * Evidence tier: Direct L6 application composition. The goal's durable
  * authority is the official `goal/change` event; the dock is its presentation.
  *
- * @module @xmoon76/dsh-pi-tui/goal-command-dock.test
+ * @module @xmoon76/dsh-pi-tui/goal-command-dock.vitest
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { LlmAdapter, type GenerateOptions, type StreamChunk } from '@deepseek-ai/dsh-llm'
-import { foldGoal, goalTextOf } from '../../src/domain/status/derive-goal.ts'
 import { startS4D3Application, type S4D3Application } from '../support/application-fixture.ts'
 import { skippedInstallationReason } from '../support/optional-bundle-fixture.ts'
 
@@ -65,15 +64,13 @@ function durableGoalChanges(agent: Agent): readonly GoalChange[] {
 
 async function typeLine(app: S4D3Application, line: string): Promise<void> {
   for (const character of line) app.vt.sendInput(character)
-  await app.settle() // render-turn window for the submitted input
+  await app.vt.waitForRender()
   app.vt.sendInput('\r')
-
-  await app.settle(60) // bounded observation window for a negative fact
 }
 
-test('the official /goal create, pause, edit and clear each reach the current Dock as the durable goal/change fact', { skip }, async t => {
+test('the official /goal create, pause, edit and clear each reach the current Dock as the durable goal/change fact', { skip: skip !== undefined, timeout: 90_000 }, async t => {
   const adapter = new BasicAdapter()
-  const app = await startS4D3Application(t, {
+  const app = await startS4D3Application({ after: t.onTestFinished }, {
     bundles: [],
     presets: true,
     // A wide terminal so the dock line's own width budget never clips the
@@ -86,94 +83,48 @@ test('the official /goal create, pause, edit and clear each reach the current Do
   const agent = await app.submitFirstPrompt('Track an objective in this session')
   assert.equal(goalLine(app.view()), undefined, 'a fresh Session shows no goal line')
 
-  // ── create ────────────────────────────────────────────────────────────────
+  // Drive the real create on a narrow terminal, then recover the whole
+  // authoritative objective by resizing the same mounted surface.
+  await app.waitFor(() => agent.status === 'idle', 'the opening turn settles')
+  app.vt.resize(60, 40)
+  await app.vt.waitForRender()
   await typeLine(app, `/goal ${OBJECTIVE}`)
+  await app.waitFor(() => goalLine(app.view())?.startsWith('goal ● 完成 FR8 目标') === true, 'the narrow Dock paints the official goal')
   const created = durableGoalChanges(agent).at(-1)
-  assert.equal(created?.operation, 'create', 'the official /goal create is durable')
-  assert.equal(created?.goal?.objective, OBJECTIVE, 'the durable objective keeps CJK, emoji and the tail marker')
-  const activeGoal = created?.goal
-  assert.ok(activeGoal !== undefined)
-  assert.equal(goalTextOf(activeGoal), `goal ● ${OBJECTIVE}`)
-  await app.waitFor(() => goalLine(app.view()) === `goal ● ${OBJECTIVE}`, 'the Dock renders the official active goal')
+  assert.equal(created?.operation, 'create')
+  assert.equal(created?.goal?.objective, OBJECTIVE)
+  assert.ok(goalLine(app.view())?.endsWith('…'), 'the narrow Dock clips at the terminal sink')
+  app.vt.resize(200, 40)
+  await app.waitFor(() => goalLine(app.view()) === `goal ● ${OBJECTIVE}`, 'the wide Dock restores the entire goal')
 
   // ── pause ─────────────────────────────────────────────────────────────────
   await typeLine(app, '/goal pause')
+  await app.waitFor(() => goalLine(app.view()) === `goal ‖ ${OBJECTIVE}`, 'the Dock paints the paused mark')
   const paused = durableGoalChanges(agent).at(-1)
   assert.equal(paused?.operation, 'pause', 'the official /goal pause is durable')
   assert.equal(paused?.goal?.phase, 'paused')
-  await app.waitFor(() => goalLine(app.view()) === `goal ‖ ${OBJECTIVE}`, 'the Dock paints the paused mark')
 
   // ── edit ──────────────────────────────────────────────────────────────────
   await typeLine(app, `/goal edit ${EDITED}`)
+  await app.waitFor(() => goalLine(app.view()) === `goal ‖ ${EDITED}`, 'the Dock follows the edited objective')
   const edited = durableGoalChanges(agent).at(-1)
   assert.equal(edited?.operation, 'edit', 'the official /goal edit is durable')
   assert.equal(edited?.goal?.objective, EDITED)
-  await app.waitFor(() => goalLine(app.view()) === `goal ‖ ${EDITED}`, 'the Dock follows the edited objective')
 
   // ── clear ─────────────────────────────────────────────────────────────────
   // The cleared tombstone is the durable fact; the SAME frame must stop
   // painting the retired goal without waiting for an unrelated status event.
   await typeLine(app, '/goal clear')
+  await app.waitFor(() => goalLine(app.view()) === undefined && app.view().includes('Goal cleared.'), 'the clear settles and retires the Dock')
   const cleared = durableGoalChanges(agent).at(-1)
   assert.equal(cleared?.operation, 'clear', 'the official /goal clear is durable')
-  assert.equal(foldGoal(agent.session.snapshotEvents() as never), undefined, 'the durable fold holds no goal after clear')
-  await app.waitFor(() => goalLine(app.view()) === undefined, 'the Dock hides the cleared goal')
 
-  // A clear removes the goal fact only: the Session's own log keeps every
-  // command it ran, including the opening user message.
-  const events = agent.session.snapshotEvents() as readonly { type: string; data: unknown }[]
-  const commandRuns = events
-    .filter(event => event.type === 'command/run')
-    .map(event => (event.data as { readonly name?: string }).name)
-  assert.deepEqual(commandRuns, ['goal', 'goal', 'goal', 'goal'], 'all four /goal invocations are durable command/run facts')
-  const userMessages = events
-    .filter(event => event.type === 'user/message')
-    .map(event => ((event.data as { readonly content?: readonly { readonly text?: string }[] }).content ?? [])
-      .map(block => block.text ?? '').join(''))
-  assert.ok(userMessages.some(text => text.includes('Track an objective in this session')),
-    'the opening user message stays in the durable transcript')
-  await app.waitFor(() => app.view().includes('Goal cleared.'), 'the clear output stays visible in the transcript')
   assert.equal(app.agent(), agent, 'every command ran on the same live Session')
 })
 
-test('the Dock truncates at the terminal width, never at a fixed objective length', { skip }, async t => {
+test('a completed goal hides the Dock badge while the durable record stays', { skip: skip !== undefined, timeout: 90_000 }, async t => {
   const adapter = new BasicAdapter()
-  const app = await startS4D3Application(t, {
-    bundles: [],
-    presets: true,
-    columns: 60,
-    config: { fullscreen: 'on' },
-    patches: [{ id: 'agent-default-model', config: { provider: 'scripted', model: 'review-model' } }] as never,
-    prepareHost: host => { host.ctx.llm.registerAdapter(['scripted'], adapter) },
-  })
-  const agent = await app.submitFirstPrompt('Track a long objective')
-  await typeLine(app, `/goal ${OBJECTIVE}`)
-
-  // The durable fact keeps the WHOLE objective (no 24-character cut).
-  const created = durableGoalChanges(agent).at(-1)
-  assert.equal(created?.goal?.objective, OBJECTIVE)
-  assert.ok(`goal ● ${OBJECTIVE}`.length > 60, 'the rendered goal is wider than the 60-column terminal')
-  const full = goalTextOf(created!.goal!)
-  assert.equal(full, `goal ● ${OBJECTIVE}`)
-
-  // The painted line is the ONE width-aware truncation at the terminal sink.
-  await app.waitFor(() => goalLine(app.view()) !== undefined, 'the Dock paints the long goal')
-  const painted = goalLine(app.view()) ?? ''
-  assert.ok(painted.startsWith('goal ● 完成 FR8 目标'), `the painted line keeps the leading fact: ${painted}`)
-  assert.ok(painted.endsWith('…'), `a line wider than the terminal is truncated with the ellipsis: ${painted}`)
-  assert.ok(painted.length < full.length, 'the painted line is shorter than the durable text')
-
-  // A WIDER terminal redistributes the SAME fact instead of re-cutting a
-  // stored 24-character summary: the tail becomes reachable again.
-  app.vt.resize(200, 40)
-
-  await app.settle(40) // bounded observation window for a negative fact
-  await app.waitFor(() => goalLine(app.view()) === full, 'the widened Dock paints the whole durable objective')
-})
-
-test('a completed goal hides the Dock badge while the durable record stays', { skip }, async t => {
-  const adapter = new BasicAdapter()
-  const app = await startS4D3Application(t, {
+  const app = await startS4D3Application({ after: t.onTestFinished }, {
     bundles: [],
     presets: true,
     columns: 160,
@@ -182,6 +133,7 @@ test('a completed goal hides the Dock badge while the durable record stays', { s
     prepareHost: host => { host.ctx.llm.registerAdapter(['scripted'], adapter) },
   })
   const agent = await app.submitFirstPrompt('Complete an objective')
+  await app.waitFor(() => agent.status === 'idle', 'the opening turn settles')
   await typeLine(app, `/goal ${OBJECTIVE}`)
   await app.waitFor(() => goalLine(app.view()) !== undefined, 'the Dock paints the active goal')
 

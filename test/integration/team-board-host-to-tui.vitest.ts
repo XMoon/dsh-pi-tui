@@ -4,8 +4,8 @@
  * `PRODUCTION PREREQUISITES REPRODUCED`: the installed DSH rc.3 base
  * `agent-team` service and its conditional `team_task_*` tools, the shipped
  * `standard` preset, the official profile/patch reader and `boot()` Loader,
- * the production TUI runner mounted on the SAME Context, the real
- * `/model` Team row, and the existing Direct Team-board read port /
+ * the production TUI runner mounted on the SAME Context, the official Team service,
+ * and the existing Direct Team-board read port /
  * TaskRuntime / TaskPanel consumers.
  * `TEST STAND-INS`: the temporary profile/installation/home roots, a scripted
  * deterministic LLM transport that returns legal model chunks, and the
@@ -17,11 +17,11 @@
  * Evidence tier: Direct L6 application composition. The board authority is the
  * official `agentTeam` Session projection; the task tools are the ONLY writer.
  *
- * @module @xmoon76/dsh-pi-tui/team-board-host-to-tui.test
+ * @module @xmoon76/dsh-pi-tui/team-board-host-to-tui.vitest
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { createUserMessage, LlmAdapter, type GenerateOptions, type StreamChunk } from '@deepseek-ai/dsh-llm'
 import { startS4D3Application, type S4D3Application } from '../support/application-fixture.ts'
@@ -162,49 +162,30 @@ async function startHarness(t: Parameters<typeof startS4D3Application>[0]): Prom
     },
     async typeLine(line: string): Promise<void> {
       for (const character of line) app.vt.sendInput(character)
-      await app.settle() // render-turn window for the submitted input
+      await app.vt.waitForRender()
       app.vt.sendInput('\r')
-
-      await app.settle(60) // bounded observation window for a negative fact
     },
   }
-}
-
-/** Enable Team through the REAL `/model` Team row keyboard gesture. */
-async function enableTeamThroughModelPicker(harness: Harness): Promise<void> {
-  const { app } = harness
-  for (const character of '/model') app.vt.sendInput(character)
-  await app.settle() // render-turn window for the submitted input
-  app.vt.sendInput('\r')
-  await app.waitFor(() => app.view().includes('Agent Team'), 'the /model Team row')
-  // Tab focuses the Team row; Enter is the official toggle.
-  app.vt.sendInput('\t')
-  await app.settle() // render-turn window for the submitted input
-  app.vt.sendInput('\r')
-  await app.waitFor(() => harness.team.isEnabled(harness.agent), 'the official Team service turns ON')
-  await app.waitFor(() => /Agent Team\s+\[On\]\s+Off/u.test(app.view()), 'the picker reads the ON projection back')
-  // Esc returns from the Team row to the model list and closes the picker.
-  app.vt.sendInput('\x1b')
-  await app.settle() // render-turn window for the submitted input
-  app.vt.sendInput('\x1b')
-  await app.waitFor(() => !app.view().includes('Reasoning Effort'), 'the picker closes')
 }
 
 /** One real model turn whose tool call is the official Team task write. */
 async function runToolTurn(harness: Harness, script: ToolScript, prompt: string): Promise<void> {
   harness.adapter.scripts.push(script)
   harness.agent.followup(createUserMessage({ content: [{ type: 'text', text: prompt }], source: { kind: 'user' } }))
-  await harness.app.waitFor(() => harness.toolResult(script.callId) !== undefined, `the ${script.name} tool result`)
+  await harness.app.waitFor(() => harness.toolResult(script.callId) !== undefined && harness.agent.status === 'idle', `the ${script.name} tool turn settles`)
 }
 
-test('the official team_task_create/update projection renders on the mounted Team page', { skip }, async t => {
-  const harness = await startHarness(t)
+test('the official team_task_create/update projection renders on the mounted Team page', { skip: skip !== undefined, timeout: 120_000 }, async t => {
+  const harness = await startHarness({ after: t.onTestFinished })
   const { app, agent } = harness
   assert.equal(harness.team.isEnabled(agent), false, 'a fresh Root Session starts with Team OFF')
   assert.equal(harness.events().filter(event => event.type === 'team/mode').length, 0,
     'no durable team/mode exists before the user enables Team')
 
-  await enableTeamThroughModelPicker(harness)
+  // The real /model write/readback has its own mounted L5 evidence; the
+  // board consumer needs only the exact official Team authority enabled.
+  await app.waitFor(() => agent.status === 'idle', 'the opening turn settles')
+  await harness.team.setEnabled(agent, true)
   assert.ok(harness.events().some(event => event.type === 'team/mode'), 'enablement is the official durable team/mode')
 
   // Real create: the model requests it, the conditional tool executes.
@@ -277,10 +258,11 @@ test('the official team_task_create/update projection renders on the mounted Tea
   assert.equal(app.agent(), agent, 'the board stayed on the same live Session')
 })
 
-test('a Team-Off Session keeps the durable board but a different Session never borrows it', { skip }, async t => {
-  const harness = await startHarness(t)
+test('a Team-Off Session keeps the durable board but a different Session never borrows it', { skip: skip !== undefined, timeout: 120_000 }, async t => {
+  const harness = await startHarness({ after: t.onTestFinished })
   const { app, agent, secondProjections } = harness
-  await enableTeamThroughModelPicker(harness)
+  await app.waitFor(() => agent.status === 'idle', 'the opening turn settles')
+  await harness.team.setEnabled(agent, true)
   await runToolTurn(harness, {
     kind: 'tool',
     name: 'team_task_create',
@@ -312,9 +294,6 @@ test('a Team-Off Session keeps the durable board but a different Session never b
   // child/root write-authority negative is already owned by
   // `test/integration/agent-team.test.ts`; this case only proves the board
   // READ never lends one Session's tasks to another.)
-  app.vt.sendInput('\x1b')
-
-  await app.settle(20) // bounded observation window for a negative fact
   await harness.typeLine('/new')
   await app.waitFor(() => app.agent() !== undefined && String(app.agent()!.session.id) !== String(agent.session.id),
     'the production /new Session transition')
