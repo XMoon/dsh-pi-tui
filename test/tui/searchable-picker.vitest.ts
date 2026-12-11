@@ -15,6 +15,7 @@ import {
   type SearchablePickerTheme,
 } from '../../src/tui/pickers/searchable-picker.ts'
 import { VirtualTerminal } from '../support/virtual-terminal.ts'
+import { ResponsiveOverlayFrame } from '../../src/tui/components/frame.ts'
 
 const testTheme: SearchablePickerTheme = {
   selectedPrefix: (text: string) => text,
@@ -800,6 +801,46 @@ test('TUI click synthesis cannot activate a stale pressed value after a delegate
   tui.stop()
 })
 
+test('a framed extension component releases page keys as soon as its capture grant changes', async () => {
+  const terminal = new VirtualTerminal(40, 8)
+  const tui = new TuiAltScreen(terminal)
+  tui.addChild(new Text(Array.from({ length: 30 }, (_, i) => `line ${i + 1}`).join('\n'), 0, 0))
+  const inputs: string[] = []
+  // The extension supplies a Component; only its capture grant is controlled here.
+  // The production frame and screen still own keyboard dispatch.
+  const child: import('@xmoon76/pi-tui').Component = {
+    capturesViewportInput: true,
+    render: () => ['extension content'],
+    invalidate: () => {},
+    handleInput: data => { inputs.push(data) },
+  }
+  const frame = new ResponsiveOverlayFrame(child, () => ({ width: 40, maxHeight: 8, key: 'extension' }))
+  tui.addChild(frame)
+  tui.setFocus(frame)
+  tui.start()
+  try {
+    await terminal.waitForRender()
+    const top = tui.viewportTop
+    terminal.sendInput('\x1b[5~')
+    await terminal.waitForRender()
+    assert.deepEqual(inputs, ['\x1b[5~'])
+    assert.equal(tui.viewportTop, top)
+    child.capturesViewportInput = false
+    terminal.sendInput('\x1b[5~')
+    await terminal.waitForRender()
+    assert.ok(tui.viewportTop < top, 'the current grant, not the mount-time grant, decides')
+    assert.equal(inputs.length, 1)
+    const after = tui.viewportTop
+    delete child.capturesViewportInput
+    terminal.sendInput('\x1b[5~')
+    await terminal.waitForRender()
+    assert.ok(tui.viewportTop < after, 'absence also releases the page key')
+    assert.equal(inputs.length, 1)
+  } finally {
+    tui.stop()
+  }
+})
+
 test('stale-width events are rejected (mouse parity)', () => {
   const picker = new SearchablePicker(plainItems, 5, testTheme, {}, { enableSearch: true })
   picker.render(80)
@@ -1121,14 +1162,15 @@ test('a custom multiline hint projects to ONE physical row', () => {
  * comes from the focused picker, not from mounting it: the same key with no
  * focused capturer still scrolls the transcript.
  */
-test('a focused picker mounted as a component keeps page keys and the transcript stays fixed', async () => {
+test('a focused framed picker keeps page keys and the transcript stays fixed', async () => {
   const terminal = new VirtualTerminal(40, 8)
   const tui = new TuiAltScreen(terminal)
   tui.addChild(new Text(Array.from({ length: 30 }, (_, index) => `line ${index + 1}`).join('\n'), 0, 0))
   const items = Array.from({ length: 10 }, (_, index) => ({ value: `v${index}`, label: `item ${index}` }))
   const picker = new SearchablePicker(items, 3, testTheme, {}, { enableSearch: false })
-  tui.addChild(picker)
-  tui.setFocus(picker)
+  const frame = new ResponsiveOverlayFrame(picker, () => ({ width: 40, maxHeight: 8, key: 'picker' }))
+  tui.addChild(frame)
+  tui.setFocus(frame)
   tui.start()
   await terminal.waitForRender()
   const top = tui.viewportTop

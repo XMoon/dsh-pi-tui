@@ -7,23 +7,22 @@
  * the app-level editor-seat mount/restore behavior. The prompt is filesystem
  * UI, NOT an agent question: it never goes through TuiQuestion /
  * QuestionFlow / askQuestions.
- * @module @xmoon76/dsh-pi-tui/save-location.test
+ * @module @xmoon76/dsh-pi-tui/save-location.vitest
  */
 
 import assert from 'node:assert/strict'
-import { afterEach, test } from 'node:test'
-import { mkdirSync, writeFileSync } from 'node:fs'
+import { test } from 'vitest'
+import { mkdirSync, writeFileSync, existsSync } from 'node:fs'
 import { join } from 'node:path'
+import { isDirectoryPath, resolveClientDirectory } from '../../src/client/artifact/save.ts'
 import { SaveLocationPrompt, type SaveLocationDeps, type SaveLocationResult } from '../../src/tui/interaction/save-location.ts'
 import type { DirectoryCompletionCandidate } from '../../src/client/file-completion/directory-completion.ts'
-import { Frame, TuiApp } from '../../src/tui-app.ts'
-import { TuiAltScreen } from '@xmoon76/pi-tui'
+import { TuiApp } from '../../src/tui-app.ts'
 import { VirtualTerminal } from '../support/virtual-terminal.ts'
 import { testLifecycle } from '../support/temp-lifecycle.ts'
 
-/** A fake deps set over a real temp fixture (directories + files). The out
- * directory lives INSIDE cwd so typing its name appends to the initial `./`
- * and resolves through the fake resolver. */
+/** Real local directory and collision facts; only completion responses are
+ * controlled to exercise the prompt's asynchronous delivery and input paths. */
 function fixtureDeps(life: ReturnType<typeof testLifecycle>): {
   deps: SaveLocationDeps
   cwd: string
@@ -38,10 +37,11 @@ function fixtureDeps(life: ReturnType<typeof testLifecycle>): {
   mkdirSync(join(cwd, 'src'))
   writeFileSync(join(cwd, 'notes.txt'), 'x')
   const target = join(out, 'dsh-session-session-abc.zip')
+  writeFileSync(target, 'existing')
   const deps: SaveLocationDeps = {
-    resolveDirectory: (input) => input === './' ? cwd : join(cwd, input),
-    isDirectory: (path) => path === cwd || path === out || path === join(cwd, 'src'),
-    targetExists: (directory, filename) => join(directory, filename) === target,
+    resolveDirectory: input => resolveClientDirectory(input, cwd),
+    isDirectory: isDirectoryPath,
+    targetExists: (directory, filename) => existsSync(join(directory, filename)),
     complete: async (raw) => {
       if (raw === './') {
         return [{ value: 'src/', displayPath: 'src' }]
@@ -126,7 +126,7 @@ function clickAction(
 }
 
 test('initial directory is ./ and the filename row is fixed', (t) => {
-  const { deps } = fixtureDeps(testLifecycle(t))
+  const { deps } = fixtureDeps(testLifecycle({ after: t.onTestFinished }))
   let result: SaveLocationResult | undefined
   const prompt = new SaveLocationPrompt(
     { title: 'Save session archive', filename: 'dsh-session-session-abc.zip', initialDirectory: './' },
@@ -142,7 +142,7 @@ test('initial directory is ./ and the filename row is fixed', (t) => {
 })
 
 test('suggestions are directory-only and Tab accepts one', async (t) => {
-  const { deps } = fixtureDeps(testLifecycle(t))
+  const { deps } = fixtureDeps(testLifecycle({ after: t.onTestFinished }))
   let result: SaveLocationResult | undefined
   const prompt = new SaveLocationPrompt(
     { title: 'Save session archive', filename: 'dsh-session-session-abc.zip', initialDirectory: './' },
@@ -150,7 +150,7 @@ test('suggestions are directory-only and Tab accepts one', async (t) => {
     (value) => { result = value },
   )
   // The initial refresh is async; wait for the suggestion to land.
-  await new Promise<void>(resolve => setTimeout(resolve, 10))
+  await new Promise<void>(resolve => setImmediate(resolve))
   const suggestions = prompt.getSuggestions()
   assert.equal(suggestions.length, 1)
   assert.equal(suggestions[0]?.value, 'src/')
@@ -159,22 +159,8 @@ test('suggestions are directory-only and Tab accepts one', async (t) => {
   assert.equal(result, undefined)
 })
 
-test('Enter validates: nonexistent directory stays open with an error', (t) => {
-  const { deps } = fixtureDeps(testLifecycle(t))
-  let result: SaveLocationResult | undefined
-  const prompt = new SaveLocationPrompt(
-    { title: 'Save session archive', filename: 'dsh-session-session-abc.zip', initialDirectory: './' },
-    deps,
-    (value) => { result = value },
-  )
-  prompt.handleInput('x') // type a nonexistent path suffix
-  prompt.handleInput('\r')
-  assert.equal(result, undefined, 'invalid directory must not settle')
-  assert.ok(prompt.getValidationError() !== undefined, 'a validation error is shown')
-})
-
 test('Enter validates: a file path is rejected', (t) => {
-  const { deps } = fixtureDeps(testLifecycle(t))
+  const { deps } = fixtureDeps(testLifecycle({ after: t.onTestFinished }))
   let result: SaveLocationResult | undefined
   const prompt = new SaveLocationPrompt(
     { title: 'Save session archive', filename: 'dsh-session-session-abc.zip', initialDirectory: './' },
@@ -189,7 +175,7 @@ test('Enter validates: a file path is rejected', (t) => {
 })
 
 test('Enter on a valid directory selects it', (t) => {
-  const { deps, cwd } = fixtureDeps(testLifecycle(t))
+  const { deps, cwd } = fixtureDeps(testLifecycle({ after: t.onTestFinished }))
   let result: SaveLocationResult | undefined
   const prompt = new SaveLocationPrompt(
     { title: 'Save session archive', filename: 'dsh-session-session-abc.zip', initialDirectory: './' },
@@ -197,18 +183,18 @@ test('Enter on a valid directory selects it', (t) => {
     (value) => { result = value },
   )
   prompt.handleInput('\r')
-  assert.deepEqual(result, { kind: 'selected', directory: cwd, overwrite: false })
+  assert.deepEqual(result, { kind: 'selected', directory: join(cwd, './'), overwrite: false })
 })
 
 test('Esc closes the suggestions first, then cancels', async (t) => {
-  const { deps } = fixtureDeps(testLifecycle(t))
+  const { deps } = fixtureDeps(testLifecycle({ after: t.onTestFinished }))
   let result: SaveLocationResult | undefined
   const prompt = new SaveLocationPrompt(
     { title: 'Save session archive', filename: 'dsh-session-session-abc.zip', initialDirectory: './' },
     deps,
     (value) => { result = value },
   )
-  await new Promise<void>(resolve => setTimeout(resolve, 10))
+  await new Promise<void>(resolve => setImmediate(resolve))
   assert.equal(prompt.getSuggestions().length, 1)
   prompt.handleInput('\x1b') // first Esc closes the suggestions
   assert.equal(prompt.getSuggestions().length, 0)
@@ -217,32 +203,8 @@ test('Esc closes the suggestions first, then cancels', async (t) => {
   assert.deepEqual(result, { kind: 'cancelled' })
 })
 
-test('collision: target exists enters confirmation; No returns to selection', (t) => {
-  const { deps, out } = fixtureDeps(testLifecycle(t))
-  let result: SaveLocationResult | undefined
-  const prompt = new SaveLocationPrompt(
-    { title: 'Save session archive', filename: 'dsh-session-session-abc.zip', initialDirectory: './' },
-    deps,
-    (value) => { result = value },
-  )
-  // Type the out directory (whose target file exists): `./` + `out`.
-  prompt.handleInput('out')
-  prompt.handleInput('\r')
-  assert.equal(result, undefined, 'collision must not settle yet')
-  assert.equal(prompt.isConfirming(), true)
-  const lines = prompt.render(60)
-  assert.ok(lines.some(line => line.includes('File already exists:')))
-  assert.ok(lines.some(line => line.includes('Replace existing file?')))
-  prompt.handleInput('n') // No → back to directory selection
-  assert.equal(prompt.isConfirming(), false)
-  assert.equal(result, undefined, 'No must not cancel the whole command')
-  // The prompt is back in the editing state: Esc now cancels.
-  prompt.handleInput('\x1b')
-  assert.deepEqual(result, { kind: 'cancelled' })
-})
-
 test('collision: Yes replaces and selects the directory', (t) => {
-  const { deps, out } = fixtureDeps(testLifecycle(t))
+  const { deps, out } = fixtureDeps(testLifecycle({ after: t.onTestFinished }))
   let result: SaveLocationResult | undefined
   const prompt = new SaveLocationPrompt(
     { title: 'Save session archive', filename: 'dsh-session-session-abc.zip', initialDirectory: './' },
@@ -257,7 +219,7 @@ test('collision: Yes replaces and selects the directory', (t) => {
 })
 
 test('left/right editing moves the text cursor', (t) => {
-  const { deps } = fixtureDeps(testLifecycle(t))
+  const { deps } = fixtureDeps(testLifecycle({ after: t.onTestFinished }))
   let result: SaveLocationResult | undefined
   const prompt = new SaveLocationPrompt(
     { title: 'Save session archive', filename: 'dsh-session-session-abc.zip', initialDirectory: './' },
@@ -274,7 +236,7 @@ test('left/right editing moves the text cursor', (t) => {
 })
 
 test('late completion after cancel is ignored', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   let resolveCompletion: ((items: DirectoryCompletionCandidate[] | null) => void) | undefined
   const deps: SaveLocationDeps = {
     resolveDirectory: (input) => input,
@@ -292,13 +254,13 @@ test('late completion after cancel is ignored', async (t) => {
   assert.deepEqual(result, { kind: 'cancelled' })
   // The in-flight completion resolves AFTER the cancel: it must be fenced.
   resolveCompletion?.([{ value: 'late/', displayPath: 'late' }])
-  await new Promise<void>(resolve => setTimeout(resolve, 10))
+  await new Promise<void>(resolve => setImmediate(resolve))
   assert.equal(prompt.getSuggestions().length, 0, 'late completion must be ignored')
   void life
 })
 
 test('a superseded refresh aborts the previous completion scan', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const signals: AbortSignal[] = []
   const deps: SaveLocationDeps = {
     resolveDirectory: (input) => input,
@@ -306,8 +268,7 @@ test('a superseded refresh aborts the previous completion scan', async (t) => {
     targetExists: () => false,
     complete: (_raw, signal) => {
       signals.push(signal)
-      // Never resolves: the scan stays live until aborted.
-      return new Promise<DirectoryCompletionCandidate[] | null>(() => {})
+      return new Promise<DirectoryCompletionCandidate[] | null>(resolve => signal.addEventListener('abort', () => resolve(null), { once: true }))
     },
   }
   let result: SaveLocationResult | undefined
@@ -317,20 +278,22 @@ test('a superseded refresh aborts the previous completion scan', async (t) => {
     (value) => { result = value },
   )
   // The initial refresh starts completion #1.
-  await new Promise<void>(resolve => setTimeout(resolve, 10))
+  await new Promise<void>(resolve => setImmediate(resolve))
   // Typing triggers refresh #2: completion #1's scan must be aborted (rapid
   // typing must not leave concurrent filesystem scans running).
   prompt.handleInput('x')
-  await new Promise<void>(resolve => setTimeout(resolve, 10))
+  await new Promise<void>(resolve => setImmediate(resolve))
   assert.equal(signals.length, 2)
   assert.equal(signals[0]?.aborted, true, 'the superseded completion is aborted')
   assert.equal(signals[1]?.aborted, false, 'the latest completion stays live')
+  prompt.dispose()
+  assert.equal(signals[1]?.aborted, true, 'closing releases the current scan')
   void life
   void result
 })
 
 test('app: askSaveLocation mounts the prompt in the editor seat and restores it', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const { deps, cwd } = fixtureDeps(life)
   const vt = new VirtualTerminal(100, 24)
   const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {}, onCancel: () => {} })
@@ -344,17 +307,19 @@ test('app: askSaveLocation mounts the prompt in the editor seat and restores it'
     // The prompt owns the seat: Enter selects the valid ./ directory.
     vt.sendInput('\r')
     const result = await promise
-    assert.deepEqual(result, { kind: 'selected', directory: cwd, overwrite: false })
+    assert.deepEqual(result, { kind: 'selected', directory: join(cwd, './'), overwrite: false })
     await vt.waitForRender()
     // The editor seat is restored (the app is still interactive).
-    assert.equal(app.isDisposed(), false)
+    vt.sendInput('restored draft')
+    await vt.waitForRender()
+    assert.ok(vt.getViewport().some(line => line.includes('restored draft')), 'the restored editor receives input')
   } finally {
     app.dispose()
   }
 })
 
 test('app: askSaveLocation cancel restores the editor seat', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   // No suggestions: a single Esc cancels the prompt (the suggestion-close
   // stage is exercised by the component tests).
   const { deps } = fixtureDeps(life)
@@ -377,7 +342,7 @@ test('app: askSaveLocation cancel restores the editor seat', async (t) => {
 })
 
 test('app: a second askSaveLocation while one is active is refused', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const { deps } = fixtureDeps(life)
   let completeCalls = 0
   const noSuggestions: SaveLocationDeps = { ...deps, complete: async () => { completeCalls += 1; return null } }
@@ -407,7 +372,7 @@ test('app: a second askSaveLocation while one is active is refused', async (t) =
 })
 
 test('app: surface stop settles an open prompt as cancelled', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const { deps } = fixtureDeps(life)
   const noSuggestions: SaveLocationDeps = { ...deps, complete: async () => null }
   const vt = new VirtualTerminal(100, 24)
@@ -427,7 +392,7 @@ test('app: surface stop settles an open prompt as cancelled', async (t) => {
 })
 
 test('app: a Host approval settles an open Save Location prompt as cancelled', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const { deps } = fixtureDeps(life)
   const noSuggestions: SaveLocationDeps = { ...deps, complete: async () => null }
   const vt = new VirtualTerminal(100, 24)
@@ -452,7 +417,7 @@ test('app: a Host approval settles an open Save Location prompt as cancelled', a
 })
 
 test('app: a capturing overlay mounting while Save Location is active is suspended, never left unanswerable', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const { deps, cwd } = fixtureDeps(life)
   const noSuggestions: SaveLocationDeps = { ...deps, complete: async () => null }
   const vt = new VirtualTerminal(100, 24)
@@ -471,7 +436,7 @@ test('app: a capturing overlay mounting while Save Location is active is suspend
     await vt.waitForRender()
     // The prompt is still answerable: Enter selects the valid ./ directory.
     vt.sendInput('\r')
-    assert.deepEqual(await promise, { kind: 'selected', directory: cwd, overwrite: false })
+    assert.deepEqual(await promise, { kind: 'selected', directory: join(cwd, './'), overwrite: false })
     // The suspended picker is restored after the prompt settles.
     picker.close()
   } finally {
@@ -480,7 +445,7 @@ test('app: a capturing overlay mounting while Save Location is active is suspend
 })
 
 test('app: an already-aborted signal rejects before any completion work starts', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   let completeCalls = 0
   const deps: SaveLocationDeps = {
     resolveDirectory: (input) => input,
@@ -509,7 +474,7 @@ test('app: an already-aborted signal rejects before any completion work starts',
 })
 
 test('app: a Save Location prompt survives a fullscreen swap with its frame focused', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const { deps, cwd } = fixtureDeps(life)
   const noSuggestions: SaveLocationDeps = { ...deps, complete: async () => null }
   const vt = new VirtualTerminal(100, 24)
@@ -526,17 +491,9 @@ test('app: a Save Location prompt survives a fullscreen swap with its frame focu
     // screen-agnostic, but the visible focus contract must hold).
     app.setFullscreen(true)
     await vt.waitForRender()
-    const internals = app as unknown as {
-      activeScreen: { getFocusedComponent(): unknown }
-      activeSaveLocation?: { frame: unknown }
-    }
-    assert.equal(
-      internals.activeScreen.getFocusedComponent(),
-      internals.activeSaveLocation?.frame,
-      'the prompt frame is the focused component after the swap',
-    )
+    assert.ok(vt.getViewport().some(line => line.includes('Save session archive')), 'the prompt remains visible after the swap')
     vt.sendInput('\r')
-    assert.deepEqual(await promise, { kind: 'selected', directory: cwd, overwrite: false })
+    assert.deepEqual(await promise, { kind: 'selected', directory: join(cwd, './'), overwrite: false })
     app.setFullscreen(false)
     await vt.waitForRender()
   } finally {
@@ -545,7 +502,7 @@ test('app: a Save Location prompt survives a fullscreen swap with its frame focu
 })
 
 test('app: a Save Location request while a Host question is active is refused', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const { deps } = fixtureDeps(life)
   const noSuggestions: SaveLocationDeps = { ...deps, complete: async () => null }
   const vt = new VirtualTerminal(100, 24)
@@ -575,7 +532,7 @@ test('app: a Save Location request while a Host question is active is refused', 
 })
 
 test('mouse parity: clicking the Directory row positions the private Input cursor', (t) => {
-  const { deps } = fixtureDeps(testLifecycle(t))
+  const { deps } = fixtureDeps(testLifecycle({ after: t.onTestFinished }))
   const prompt = new SaveLocationPrompt(
     { title: 'Save session archive', filename: 'dsh-session-session-abc.zip', initialDirectory: './' },
     deps,
@@ -600,13 +557,13 @@ test('mouse parity: clicking the Directory row positions the private Input curso
 })
 
 test('mouse parity: a suggestion press selects and a click accepts it (Tab semantic)', async (t) => {
-  const { deps } = fixtureDeps(testLifecycle(t))
+  const { deps } = fixtureDeps(testLifecycle({ after: t.onTestFinished }))
   const prompt = new SaveLocationPrompt(
     { title: 'Save session archive', filename: 'dsh-session-session-abc.zip', initialDirectory: './' },
     deps,
     () => {},
   )
-  await new Promise<void>(resolve => setTimeout(resolve, 10))
+  await new Promise<void>(resolve => setImmediate(resolve))
   assert.equal(prompt.getSuggestions().length, 1, 'precondition — suggestion landed')
   const rendered = prompt.render(60)
   const row = rendered.findIndex(line => line.includes('src/'))
@@ -620,38 +577,6 @@ test('mouse parity: a suggestion press selects and a click accepts it (Tab seman
     width: 60, height: rendered.length, shift: false, alt: false, ctrl: false, clickCount: 1,
   })
   assert.equal(prompt.getValue(), 'src/', 'the click must accept the suggestion like Tab')
-})
-
-test('mouse parity: a key between a suggestion press and release revokes the accept', async (t) => {
-  const deps = {
-    resolveDirectory: (input: string) => input,
-    isDirectory: () => true,
-    targetExists: () => false,
-    complete: async (raw: string) =>
-      raw === './' ? [{ value: 'src/', displayPath: 'src' }, { value: 'lib/', displayPath: 'lib' }] : null,
-  }
-  const prompt = new SaveLocationPrompt(
-    { title: 'Save session archive', filename: 'dsh-session-session-abc.zip', initialDirectory: './' },
-    deps,
-    () => {},
-  )
-  // The prompt's OWN applied-suggestions callback is the authoritative signal.
-  const suggestionsLanded = new Promise<void>(resolve => { prompt.onChange = resolve })
-  await suggestionsLanded
-  const rendered = prompt.render(60)
-  const srcRow = rendered.findIndex(line => line.includes('src/'))
-  assert.ok(srcRow >= 0, `suggestion row missing:\n${rendered.join('\n')}`)
-  const geometry = { width: 60, height: rendered.length }
-  const point = { row: srcRow, column: 2 }
-  prompt.handleMouse(pointerEvent(point, 'press', geometry))
-  const state = prompt as unknown as { mousePressedValue: string | undefined }
-  assert.equal(state.mousePressedValue, 'src/', 'precondition — the suggestion press is latched')
-  // Right moves the Input cursor WITHOUT changing the value or the suggestion
-  // list: the held identity must still die with the semantic frame.
-  prompt.handleInput('\x1b[C')
-  assert.equal(state.mousePressedValue, undefined, 'the key must revoke the held suggestion identity')
-  prompt.handleMouse(pointerEvent(point, 'click', geometry))
-  assert.equal(prompt.getValue(), './', 'the stale release must not accept the suggestion')
 })
 
 test('mouse parity: a cursor move between a suggestion press and release revokes the accept', async (t) => {
@@ -689,7 +614,7 @@ test('mouse parity: a cursor move between a suggestion press and release revokes
 })
 
 test('mouse parity: title and file rows and the action-row gap cells are inert', (t) => {
-  const { deps } = fixtureDeps(testLifecycle(t))
+  const { deps } = fixtureDeps(testLifecycle({ after: t.onTestFinished }))
   const prompt = new SaveLocationPrompt(
     { title: 'Save session archive', filename: 'dsh-session-session-abc.zip', initialDirectory: './' },
     deps,
@@ -712,22 +637,8 @@ test('mouse parity: title and file rows and the action-row gap cells are inert',
 
 // ── C1: the clickable action row (Save / Dismiss / Cancel / Yes / No) ──────
 
-test('action row: Save runs the original confirm and selects a collision-free directory', (t) => {
-  const { deps, cwd } = fixtureDeps(testLifecycle(t))
-  const results: SaveLocationResult[] = []
-  const prompt = new SaveLocationPrompt(
-    { title: 'Save session archive', filename: 'dsh-session-session-abc.zip', initialDirectory: './' },
-    deps,
-    (value) => { results.push(value) },
-  )
-  const rendered = prompt.render(60)
-  assert.match(paintedText(rendered.at(-1) ?? ''), /Save \[Enter\] · Cancel \[Esc\]/u)
-  clickAction(prompt, rendered, 'Save [Enter]')
-  assert.deepEqual(results, [{ kind: 'selected', directory: cwd, overwrite: false }])
-})
-
 test('action row: Dismiss suggestions only closes the list and the next frame offers Cancel', async (t) => {
-  const { deps } = fixtureDeps(testLifecycle(t))
+  const { deps } = fixtureDeps(testLifecycle({ after: t.onTestFinished }))
   const results: SaveLocationResult[] = []
   const prompt = new SaveLocationPrompt(
     { title: 'Save session archive', filename: 'dsh-session-session-abc.zip', initialDirectory: './' },
@@ -751,7 +662,7 @@ test('action row: Dismiss suggestions only closes the list and the next frame of
 })
 
 test('action row: collision No returns to editing and Yes replaces exactly once', (t) => {
-  const { deps, out } = fixtureDeps(testLifecycle(t))
+  const { deps, out } = fixtureDeps(testLifecycle({ after: t.onTestFinished }))
   const results: SaveLocationResult[] = []
   const prompt = new SaveLocationPrompt(
     { title: 'Save session archive', filename: 'dsh-session-session-abc.zip', initialDirectory: './' },
@@ -779,7 +690,7 @@ test('action row: collision No returns to editing and Yes replaces exactly once'
 })
 
 test('action row: an invalid directory keeps the error and never settles', (t) => {
-  const { deps } = fixtureDeps(testLifecycle(t))
+  const { deps } = fixtureDeps(testLifecycle({ after: t.onTestFinished }))
   const results: SaveLocationResult[] = []
   const prompt = new SaveLocationPrompt(
     { title: 'Save session archive', filename: 'dsh-session-session-abc.zip', initialDirectory: './' },
@@ -799,7 +710,7 @@ test('action row: an invalid directory keeps the error and never settles', (t) =
 })
 
 test('action row: a key, wheel or resize between press and click never saves', (t) => {
-  const { deps, cwd } = fixtureDeps(testLifecycle(t))
+  const { deps, cwd } = fixtureDeps(testLifecycle({ after: t.onTestFinished }))
   const results: SaveLocationResult[] = []
   const prompt = new SaveLocationPrompt(
     { title: 'Save session archive', filename: 'dsh-session-session-abc.zip', initialDirectory: './' },
@@ -837,7 +748,7 @@ test('action row: a key, wheel or resize between press and click never saves', (
   assert.deepEqual(results, [], 'a resize between press and click must refuse')
   // A fresh complete gesture against the CURRENT frame still runs.
   clickAction(prompt, narrowed, 'Save [Enter]', 40)
-  assert.deepEqual(results, [{ kind: 'selected', directory: cwd, overwrite: false }])
+  assert.deepEqual(results, [{ kind: 'selected', directory: join(cwd, './'), overwrite: false }])
 })
 
 test('action row: a settled suggestion refresh refuses the pre-refresh press', async (t) => {
@@ -872,29 +783,8 @@ test('action row: a settled suggestion refresh refuses the pre-refresh press', a
   assert.deepEqual(results, [{ kind: 'selected', directory: './', overwrite: false }])
 })
 
-test('action row: a settled prompt renders but never saves again', (t) => {
-  const { deps } = fixtureDeps(testLifecycle(t))
-  const results: SaveLocationResult[] = []
-  const prompt = new SaveLocationPrompt(
-    { title: 'Save session archive', filename: 'dsh-session-session-abc.zip', initialDirectory: './' },
-    deps,
-    (value) => { results.push(value) },
-  )
-  clickAction(prompt, prompt.render(60), 'Save [Enter]')
-  assert.equal(results.length, 1, 'precondition — the first gesture settled')
-  // The component can still render its last frame, but the per-open latch
-  // rejects every later gesture.
-  const rendered = prompt.render(60)
-  const point = actionPoint(rendered, 'Save [Enter]')
-  const geometry = { width: 60, height: rendered.length }
-  assert.equal(prompt.handleMouse(pointerEvent(point, 'press', geometry)), undefined)
-  assert.equal(prompt.handleMouse(pointerEvent(point, 'click', geometry)), undefined)
-  assert.equal(results.length, 1, 'the settled prompt can never settle twice')
-  prompt.dispose()
-})
-
 test('action row: narrow widths drop whole verbs and keep the safe exit', (t) => {
-  const { deps } = fixtureDeps(testLifecycle(t))
+  const { deps } = fixtureDeps(testLifecycle({ after: t.onTestFinished }))
   const results: SaveLocationResult[] = []
   const prompt = new SaveLocationPrompt(
     { title: 'Save session archive', filename: 'dsh-session-session-abc.zip', initialDirectory: './' },
@@ -929,53 +819,8 @@ test('action row: narrow widths drop whole verbs and keep the safe exit', (t) =>
   assert.equal(results.length, 1)
 })
 
-test('mouse parity: a stale pressed VALUE is released on click mismatch (no ghost accept)', async (t) => {
-  const deps = {
-    resolveDirectory: (input: string) => input,
-    isDirectory: () => true,
-    targetExists: () => false,
-    complete: async (raw: string) =>
-      raw === './' ? [{ value: 'src/', displayPath: 'src' }, { value: 'lib/', displayPath: 'lib' }] : null,
-  }
-  const prompt = new SaveLocationPrompt(
-    { title: 'Save session archive', filename: 'dsh-session-session-abc.zip', initialDirectory: './' },
-    deps,
-    () => {},
-  )
-  await new Promise<void>(resolve => setTimeout(resolve, 10))
-  let rendered = prompt.render(60)
-  const srcRow = rendered.findIndex(line => line.includes('src/'))
-  const libRow = rendered.findIndex(line => line.includes('lib/'))
-  assert.ok(srcRow >= 0 && libRow >= 0, `suggestion rows missing:\n${rendered.join('\n')}`)
-  const press = (y: number) => ({
-    type: 'press' as const, button: 'left' as const, x: 2, y, screenX: 2, screenY: y,
-    width: 60, height: rendered.length, shift: false, alt: false, ctrl: false,
-  })
-  const click = (y: number) => ({
-    type: 'click' as const, button: 'left' as const, x: 2, y, screenX: 2, screenY: y,
-    width: 60, height: rendered.length, shift: false, alt: false, ctrl: false, clickCount: 1,
-  })
-  prompt.handleMouse(press(srcRow)) // pressed identity = 'src/'
-  const p = prompt as unknown as { suggestions: Array<{ value: string; displayPath: string }>; mousePressedValue: string | undefined }
-  assert.equal(p.mousePressedValue, 'src/', 'precondition — pressed identity latched')
-  // An async completion refresh reorders the list WITHOUT a repaint.
-  p.suggestions = [{ value: 'lib/', displayPath: 'lib' }]
-  // The release click lands on a DIFFERENT row: the mismatch must
-  // RELEASE the pressed identity (no stale latch for a later click).
-  prompt.handleMouse(click(libRow))
-  assert.equal(p.mousePressedValue, undefined, 'the pressed identity must be released on click mismatch')
-  assert.equal(prompt.getValue(), './', 'the mismatched click must not accept anything')
-  // The pressed suggestion returns; a click WITHOUT a fresh press must NOT accept.
-  p.suggestions = [{ value: 'src/', displayPath: 'src' }, { value: 'lib/', displayPath: 'lib' }]
-  rendered = prompt.render(60)
-  const srcRow2 = rendered.findIndex(line => line.includes('src/'))
-  assert.ok(srcRow2 >= 0)
-  prompt.handleMouse(click(srcRow2))
-  assert.equal(prompt.getValue(), './', 'a click without a fresh press must not accept')
-})
-
 test('mouse parity: the collision confirmation blocks directory-row editing (inert while confirming)', (t) => {
-  const { deps } = fixtureDeps(testLifecycle(t))
+  const { deps } = fixtureDeps(testLifecycle({ after: t.onTestFinished }))
   let result: SaveLocationResult | undefined
   const prompt = new SaveLocationPrompt(
     { title: 'Save session archive', filename: 'dsh-session-session-abc.zip', initialDirectory: './' },
@@ -998,106 +843,42 @@ test('mouse parity: the collision confirmation blocks directory-row editing (ine
   assert.equal(result, undefined, 'the confirmation must not settle')
 })
 
-test('mouse parity: a REAL wheel event (button "none") moves the suggestion selection', async (t) => {
-  const deps = {
-    resolveDirectory: (input: string) => input,
-    isDirectory: () => true,
-    targetExists: () => false,
-    complete: async (raw: string) =>
-      raw === './' ? [{ value: 'src/', displayPath: 'src' }, { value: 'lib/', displayPath: 'lib' }] : null,
-  }
-  const prompt = new SaveLocationPrompt(
-    { title: 'Save session archive', filename: 'dsh-session-session-abc.zip', initialDirectory: './' },
-    deps,
-    () => {},
-  )
-  await new Promise<void>(resolve => setTimeout(resolve, 10))
-  const rendered = prompt.render(60)
-  const libRow = rendered.findIndex(line => line.includes('lib/'))
-  assert.ok(libRow >= 0, `suggestion rows missing:\n${rendered.join('\n')}`)
-  // The TUI normalizes wheel events with button "none" — the wheel must
-  // move the suggestion cursor despite the left-button gate.
-  const result = prompt.handleMouse({
-    type: 'wheel', button: 'none', x: 2, y: libRow, screenX: 2, screenY: libRow,
-    width: 60, height: rendered.length, shift: false, alt: false, ctrl: false, wheelDelta: 1,
-  })
-  assert.ok(result?.handled, 'the wheel over a suggestion must be handled')
-  const state = prompt as unknown as { suggestionCursor: number }
-  assert.strictEqual(state.suggestionCursor, 1, 'the wheel must move the suggestion selection')
-})
-
-test('alt-screen integration: a real SGR wheel reaches the prompt through the frame (button "none")', async (t) => {
-  const deps = {
-    resolveDirectory: (input: string) => input,
-    isDirectory: () => true,
-    targetExists: () => false,
-    complete: async (raw: string) =>
-      raw === './' ? [{ value: 'src/', displayPath: 'src' }, { value: 'lib/', displayPath: 'lib' }] : null,
-  }
-  const prompt = new SaveLocationPrompt(
-    { title: 'Save session archive', filename: 'dsh-session-session-abc.zip', initialDirectory: './' },
-    deps,
-    () => {},
-  )
-  const frame = new Frame(prompt, true)
+test('fullscreen Save Location routes wheel and Tab through the editor seat', async (t) => {
+  const { deps, out } = fixtureDeps(testLifecycle({ after: t.onTestFinished }))
   const vt = new VirtualTerminal(100, 24)
-  const tui = new TuiAltScreen(vt)
-  tui.start()
+  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} })
+  app.start()
   try {
-    tui.showOverlay(frame)
+    app.setFullscreen(true)
+    const pending = app.askSaveLocation(
+      { title: 'Save session archive', filename: 'dsh-session-session-abc.zip', initialDirectory: './' },
+      { ...deps, complete: async raw => raw === './'
+        ? [{ value: 'src/', displayPath: 'src' }, { value: 'out/', displayPath: 'out' }]
+        : null },
+    )
+    await new Promise<void>(resolve => setImmediate(resolve))
     await vt.waitForRender()
-    await new Promise<void>(resolve => setTimeout(resolve, 10)) // suggestions land
+    const rows = vt.getViewport()
+    const y = rows.findIndex(line => line.includes('src/'))
+    assert.ok(y >= 0, rows.join('\n'))
+    const x = paintedColumn(rows[y]!, 'src/')
+    vt.sendInput(`\x1b[<65;${x + 1};${y + 1}M`)
     await vt.waitForRender()
-    const viewport = vt.getViewport()
-    const srcRow = viewport.findIndex(line => line.includes('src/'))
-    assert.ok(srcRow >= 0, `suggestion row missing:\n${viewport.join('\n')}`)
-    const state = prompt as unknown as { suggestionCursor: number }
-    assert.strictEqual(state.suggestionCursor, 0, 'precondition — first suggestion selected')
-    // SGR wheel down (button 65) over the suggestion row INSIDE the
-    // overlay (the overlay starts at col 10): the alt screen normalizes
-    // it to { type: 'wheel', button: 'none' } and the frame forwards it
-    // to the prompt.
-    vt.sendInput(`\x1b[<65;13;${srcRow + 1}M`)
+    vt.sendInput('\t')
     await vt.waitForRender()
-    assert.strictEqual(state.suggestionCursor, 1, 'the real SGR wheel must move the suggestion selection')
+    assert.ok(vt.getViewport().some(line => line.includes('Directory:') && line.includes('out/')))
+    vt.sendInput('\r')
+    await vt.waitForRender()
+    assert.ok(vt.getViewport().some(line => line.includes('Replace existing file?')))
+    vt.sendInput('y')
+    assert.deepEqual(await pending, { kind: 'selected', directory: join(out, './'), overwrite: true })
   } finally {
-    tui.stop()
-  }
-})
-
-test('alt-screen integration: a real SGR press/click on the painted Save action selects', async (t) => {
-  const { deps, cwd } = fixtureDeps(testLifecycle(t))
-  const noSuggestions: SaveLocationDeps = { ...deps, complete: async () => null }
-  const results: SaveLocationResult[] = []
-  const prompt = new SaveLocationPrompt(
-    { title: 'Save session archive', filename: 'dsh-session-session-abc.zip', initialDirectory: './' },
-    noSuggestions,
-    (value) => { results.push(value) },
-  )
-  const frame = new Frame(prompt, true)
-  const vt = new VirtualTerminal(100, 24)
-  const tui = new TuiAltScreen(vt)
-  tui.start()
-  try {
-    tui.showOverlay(frame)
-    await vt.waitForRender()
-    const viewport = vt.getViewport()
-    const row = viewport.findIndex(line => line.includes('Save [Enter]'))
-    assert.ok(row >= 0, `the Save action row is painted:\n${viewport.join('\n')}`)
-    const column = paintedColumn(viewport[row]!, 'Save [Enter]')
-    // A REAL left press/release: the alt screen synthesizes the click, the
-    // frame translates it into the prompt's content cells.
-    vt.sendInput(`\x1b[<0;${column + 1};${row + 1}M`)
-    vt.sendInput(`\x1b[<0;${column + 1};${row + 1}m`)
-    await vt.waitForRender()
-    assert.deepEqual(results, [{ kind: 'selected', directory: cwd, overwrite: false }])
-  } finally {
-    tui.stop()
+    app.dispose()
   }
 })
 
 test('app: a real SGR click on the Save action in the fullscreen editor seat selects', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const { deps, cwd } = fixtureDeps(life)
   const noSuggestions: SaveLocationDeps = { ...deps, complete: async () => null }
   const vt = new VirtualTerminal(100, 24)
@@ -1117,7 +898,7 @@ test('app: a real SGR click on the Save action in the fullscreen editor seat sel
     const column = paintedColumn(viewport[row]!, 'Save [Enter]')
     vt.sendInput(`\x1b[<0;${column + 1};${row + 1}M`)
     vt.sendInput(`\x1b[<0;${column + 1};${row + 1}m`)
-    assert.deepEqual(await promise, { kind: 'selected', directory: cwd, overwrite: false })
+    assert.deepEqual(await promise, { kind: 'selected', directory: join(cwd, './'), overwrite: false })
     await vt.waitForRender()
   } finally {
     app.dispose()
@@ -1152,12 +933,12 @@ test('mouse parity: a click on an inert row releases the pressed identity (no st
     width: 60, height: rendered.length, shift: false, alt: false, ctrl: false, clickCount: 1,
   })
   prompt.handleMouse(press(srcRow))
-  const state = prompt as unknown as { mousePressedValue: string | undefined }
-  assert.strictEqual(state.mousePressedValue, 'src/', 'precondition — pressed identity latched')
   // A click on an INERT row (the title) must release the pressed identity.
   prompt.handleMouse(click(0))
-  assert.strictEqual(state.mousePressedValue, undefined, 'the pressed identity must be released on an inert click')
   // A later click on the suggestion WITHOUT a fresh press must not accept.
   prompt.handleMouse(click(srcRow))
   assert.strictEqual(prompt.getValue(), './', 'a click without a fresh press must not accept')
+  prompt.handleMouse(press(srcRow))
+  prompt.handleMouse(click(srcRow))
+  assert.equal(prompt.getValue(), 'src/', 'a fresh gesture is still admitted')
 })

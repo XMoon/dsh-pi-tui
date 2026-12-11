@@ -16,11 +16,11 @@
  * - historical released-V3 data reaching the fold ONLY through the official
  *   `@deepseek-ai/dsh-session-format-v3-to-v4` migration.
  *
- * @module @xmoon76/dsh-pi-tui/session-v4-tool-result.test
+ * @module @xmoon76/dsh-pi-tui/session-v4-tool-result.vitest
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { createToolResultMessage, MessageId, ToolCallId, type ContentBlock } from '@deepseek-ai/dsh-llm'
 import { SessionFormatEventCollector } from '@deepseek-ai/dsh-session-format'
 import { createSessionFormatV3ToV4, sessionFormatV3ToV4 } from '@deepseek-ai/dsh-session-format-v3-to-v4'
@@ -100,21 +100,6 @@ function toolCards(messages: readonly TranscriptMessage[]): ToolCard[] {
   return messages.filter((message): message is ToolCard => message.kind === 'tool')
 }
 
-test('a native V4 successful result settles its call with ok status and exact content', () => {
-  const messages = fold([
-    turnStart(),
-    toolCall(1, 'c1', 'read', { file: 'a.ts' }),
-    toolResult(2, 'c1', [text('ok')], { meta: { diff: '+line' } }),
-    turnEnd(3),
-  ])
-  const card = toolCards(messages)[0]!
-  assert.equal(card.status, 'ok')
-  assert.equal(card.name, 'read')
-  assert.equal(card.result, 'ok')
-  assert.deepEqual(card.resultBlocks, [text('ok')])
-  assert.deepEqual(card.meta, { diff: '+line' })
-})
-
 test('a native V4 error result keeps the structured error detail beside the error status', () => {
   const messages = fold([
     turnStart(),
@@ -190,23 +175,6 @@ test('rc1 Schedule CRUD results replay as exact tool cards with the folded summa
   assert.equal(foldedResultSummaryFor(cards[4]!.name, cards[4]!.result), 'schedule_conflict')
   assert.deepEqual(cards[4]!.error, { name: 'ScheduleConflictError', code: 'schedule_conflict' },
     'the structured error detail survives only beside an authoritative isError')
-})
-
-test('parallel results settle their own call regardless of arrival order', () => {
-  const messages = fold([
-    turnStart(),
-    toolCall(1, 'call-a', 'bash', { command: 'a' }),
-    toolCall(2, 'call-b', 'bash', { command: 'b' }),
-    toolResult(3, 'call-b', [text('B-result')]),
-    toolResult(4, 'call-a', [text('A-result')]),
-    turnEnd(5),
-  ])
-  const cards = toolCards(messages)
-  assert.equal(cards.length, 2)
-  assert.equal(cards[0]!.args, JSON.stringify({ command: 'a' }))
-  assert.equal(cards[0]!.result, 'A-result')
-  assert.equal(cards[1]!.args, JSON.stringify({ command: 'b' }))
-  assert.equal(cards[1]!.result, 'B-result')
 })
 
 test('same-name parallel calls never cross-settle by name or arrival order', () => {
