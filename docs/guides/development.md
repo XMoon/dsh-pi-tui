@@ -442,7 +442,7 @@ Benchmark entry points:
 
 - `mise exec -- pnpm bench` — full sweep;
 - `mise exec -- pnpm bench:fast` — short sweep;
-- `mise exec -- pnpm bench:smoke` — reduced sweep, exercised by `test/tooling/bench-smoke.vitest.mjs`.
+- `mise exec -- pnpm bench:smoke` — reduced sweep.
 
 They are observational, manual and non-default. Compare on the same machine and
 Node version after `mise run build`; `bench:smoke` asserts no timing threshold. Never
