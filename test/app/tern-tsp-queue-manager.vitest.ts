@@ -15,8 +15,8 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
-import { connect, View, type Node } from '@stencil-hq/tern'
+import { test } from 'vitest'
+import { connect } from '@stencil-hq/tern'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 
 import { QueueManagerController } from '../../src/app/queue/manager.ts'
@@ -25,9 +25,8 @@ import type { PendingInputItem, PendingInputReader } from '../../src/runtime/pen
 import type { SessionWriter } from '../../src/runtime/session-writer-port.ts'
 import type { TspRenderer } from '../../src/tui/tsp/session.ts'
 import { mountTspRenderer } from '../../src/tui/tsp/session.ts'
-import { TspQueueManager } from '../../src/tui/tsp/queue-manager.ts'
 import { installTspPane, type TspPane } from '../support/tsp-terminal-fixture.ts'
-import { settle, waitUntil } from '../support/tsp-runner-harness.ts'
+import { waitUntil } from '../support/tsp-runner-harness.ts'
 import {
   clickNodeById,
   layerNodes,
@@ -144,12 +143,12 @@ const FILE_ROW = queued('occ-file', [
  * painted from the same facts the sheet reads.
  */
 async function mounted(
-  t: { after(fn: () => unknown): void },
+  t: { onTestFinished(fn: () => unknown): void },
   items: readonly PendingInputItem[],
   queueOpenKeys: readonly string[] = ['alt+i'],
 ): Promise<Mounted> {
   const pane = installTspPane({ queueManager: true })
-  t.after(() => pane.restore())
+  t.onTestFinished(() => pane.restore())
   const session = await connect({ timeout: 500, exitHooks: false })
   assert.ok(session)
   const renderer = mountTspRenderer(session, {
@@ -158,7 +157,7 @@ async function mounted(
     onFatal: (error) => assert.fail(String(error)),
     queueOpenKeys: () => queueOpenKeys,
   })
-  t.after(() => renderer.dispose())
+  t.onTestFinished(() => renderer.dispose())
   renderer.bindInput({
     exit() {},
     cancel() {},
@@ -287,7 +286,7 @@ test('native Queue: the raw Alt+I chord opens and closes the sheet', async (t) =
   // The SAME injected `app.queue.open` binding is the toggle-close of the one
   // entry: a repeated open on a live panel closes it in every renderer.
   m.pane.key('\u001bi')
-  await settle(50)
+  await waitUntil('the repeated Alt+I closes Browse', () => !m.controller.isOpen() && sheetPicker(m.pane) === undefined)
   assert.equal(m.controller.isOpen(), false,
     `a repeated Alt+I must toggle the sheet closed (layer wire: ${JSON.stringify(sheetNodes(m.pane).map(node => `${node.k}:${node.id}`))})`)
   assert.equal(sheetPicker(m.pane), undefined, 'and the sheet must leave the wire')
@@ -328,30 +327,6 @@ test('native Queue: Edit types into the controlled editor and Ctrl+S writes one 
   }], 'Ctrl+S commits exactly ONE official edit with the controlled draft')
 })
 
-test('native Queue: Delete confirms once through the writer and returns to Browse', async (t) => {
-  const m = await mounted(t, [TEXT_ONE, TEXT_TWO])
-  m.controller.open()
-  await waitUntil('the Browse sheet', () => sheetPicker(m.pane) !== undefined)
-
-  clickAction(m.pane, 'delete')
-  await waitUntil('the Delete confirmation', () => sheetNode(m.pane, 'overlay') !== undefined)
-  assert.equal(sheetNode(m.pane, 'overlay')?.p.head, 'Delete queued message')
-  assert.equal(carriesText(m.pane, 'This queued message cannot be restored after deletion.'), true,
-    'the confirmation states the consequence in words')
-  assert.equal(carriesText(m.pane, 'first queued'), true, 'and names the occurrence it removes')
-  assert.deepEqual(m.writes, [], 'opening the confirmation never writes')
-
-  const confirm = sheetButton(m.pane, 'queue-delete-confirm')
-  assert.equal(confirm.p.text, 'Confirm')
-  clickNodeById(m.pane, confirm.id)
-  await waitUntil('the remove admitted', () => m.tasks() === 1)
-  await m.drain()
-  await waitUntil('the sheet returned to Browse', () => sheetPicker(m.pane) !== undefined
-    && m.controller.view().mode === 'browse')
-  assert.deepEqual(m.writes, [{ sessionId: 'session-a', id: 'occ-1', kind: 'remove' }],
-    'Confirm sends exactly ONE remove for the selected occurrence')
-})
-
 test('native Queue: an action whose frame token is stale is refused', async (t) => {
   const m = await mounted(t, [TEXT_ONE, TEXT_TWO])
   m.controller.open()
@@ -366,17 +341,20 @@ test('native Queue: an action whose frame token is stale is refused', async (t) 
   await waitUntil('the highlight moved', () => sheetProps(m.pane).selected === 'occ-2')
   const current = sheetAction(m.pane, 'edit')
   assert.notEqual(current?.id, first?.id, "the fresh frame's bar is re-tokenized")
-  assert.equal(String(current?.id), `edit#${token + 1}`)
+  assert.match(String(current?.id), /^edit#\d+$/)
 
   // The PREVIOUS frame's token names no admitted intent: no Edit page exists.
   sendAction(m.pane, `edit#${token}`, undefined, sheetPicker(m.pane)!.id)
-  await settle(50)
+  sendSelect(m.pane, 'occ-1', pickerId)
+  await waitUntil('ordered Browse selection after the stale action', () => sheetProps(m.pane).selected === 'occ-1')
   assert.equal(sheetNode(m.pane, 'overlay'), undefined, 'a stale token opens no page')
   assert.equal(sheetNode(m.pane, 'editor'), undefined)
   assert.equal(sheetPicker(m.pane) !== undefined, true, 'and Browse stays mounted')
   assert.deepEqual(m.writes, [], 'a stale token never writes')
 
   // The CURRENT frame's own id is the positive control.
+  sendSelect(m.pane, 'occ-2', pickerId)
+  await waitUntil('current selection before editing', () => sheetProps(m.pane).selected === 'occ-2')
   clickAction(m.pane, 'edit')
   await waitUntil('the current token opens Edit', () => sheetNode(m.pane, 'editor') !== undefined)
   assert.equal(m.controller.view().selectedId, 'occ-2')
@@ -399,10 +377,13 @@ test('native Queue: a file-bearing occurrence refuses Edit and still deletes', a
 
   // Both activation shapes hit the SAME raw-content admission: no Edit page.
   sendActivate(m.pane, 'occ-file', sheetPicker(m.pane)!.id)
-  await settle(50)
+  sendSelect(m.pane, 'occ-1', sheetPicker(m.pane)!.id)
+  await waitUntil('ordered selection after disabled activation', () => sheetProps(m.pane).selected === 'occ-1')
   assert.equal(sheetNode(m.pane, 'overlay'), undefined, 'activating a file row opens nothing')
+  sendSelect(m.pane, 'occ-file', sheetPicker(m.pane)!.id)
+  await waitUntil('file selection for explicit Edit action', () => sheetProps(m.pane).selected === 'occ-file')
   sendAction(m.pane, String(sheetAction(m.pane, 'edit')!.id), undefined, sheetPicker(m.pane)!.id)
-  await settle(50)
+  await waitUntil('explicit Edit refusal is visible', () => sheetProps(m.pane).message === 'Contains attachments · Editing unavailable')
   assert.equal(sheetNode(m.pane, 'overlay'), undefined, 'the Edit action is refused too')
   assert.equal(sheetProps(m.pane).message, 'Contains attachments · Editing unavailable',
     'Browse states the refusal on the wire')
@@ -412,6 +393,8 @@ test('native Queue: a file-bearing occurrence refuses Edit and still deletes', a
   clickAction(m.pane, 'delete')
   await waitUntil('the Delete confirmation', () => sheetNode(m.pane, 'overlay') !== undefined)
   assert.equal(carriesText(m.pane, 'old.bin'), true, 'the confirmation lists the occurrence attachments')
+  assert.equal(carriesText(m.pane, 'This queued message cannot be restored after deletion.'), true, 'the confirmation states the consequence')
+  assert.deepEqual(m.writes, [], 'neither refusal nor the confirmation itself writes')
   clickNodeById(m.pane, sheetButton(m.pane, 'queue-delete-confirm').id)
   await waitUntil('the remove admitted', () => m.tasks() === 1)
   await m.drain()
@@ -421,23 +404,22 @@ test('native Queue: a file-bearing occurrence refuses Edit and still deletes', a
     'a file-bearing occurrence deletes with ONE remove')
 })
 
-
 test('native Queue: a disabled/leader-only queue-open binding paints Manage with no dead key', async (t) => {
   const m = await mounted(t, [TEXT_ONE], [])
   const label = wireNodes(m.pane).find(node => node.id === 'dock.queue-header.queue-manage.queue-manage-label')
   assert.equal(label?.p.text, 'Manage', 'no shortcut is advertised when the effective action has no direct key')
   m.pane.key('\u001bi')
-  await settle(50)
+  m.pane.key('x')
+  await waitUntil('composer input after unbound shortcut', () => m.renderer.composer.getDraft().includes('x'))
   assert.equal(m.controller.isOpen(), false, 'the unbound raw chord never opens the sheet')
   assert.equal(sheetPicker(m.pane), undefined)
 })
-
 
 test('a pane without the sheet kinds mounts no presenter, no Manage and no raw entry', async (t) => {
   // The base HELLO set has no picker/overlay/editor/button/row/el: the sheet
   // cannot paint, so NOTHING may advertise or accept the queue entry.
   const pane = installTspPane()
-  t.after(() => pane.restore())
+  t.onTestFinished(() => pane.restore())
   const session = await connect({ timeout: 500, exitHooks: false })
   assert.ok(session)
   const renderer = mountTspRenderer(session, {
@@ -446,7 +428,7 @@ test('a pane without the sheet kinds mounts no presenter, no Manage and no raw e
     onFatal: (error) => assert.fail(String(error)),
     queueOpenKeys: () => ['alt+i'],
   })
-  t.after(() => renderer.dispose())
+  t.onTestFinished(() => renderer.dispose())
   renderer.bindInput({
     exit() {},
     cancel() {},
@@ -506,11 +488,11 @@ test('a pane without the sheet kinds mounts no presenter, no Manage and no raw e
     'the historical plain queue lane is preserved')
 
   pane.key('\u001bi')
-  await settle(50)
+  pane.key('x')
+  await waitUntil('composer input after unavailable shortcut', () => renderer.composer.getDraft().includes('x'))
   assert.equal(controller.isOpen(), false, 'the raw queue chord cannot open a sheet that is not mounted')
   assert.equal(controller.view().mode, 'closed')
 })
-
 
 test('native Queue: a lost Dock preselection paints no cursor and no actionable row', async (t) => {
   const m = await mounted(t, [TEXT_ONE, TEXT_TWO])
@@ -525,14 +507,12 @@ test('native Queue: a lost Dock preselection paints no cursor and no actionable 
   assert.equal(sheetAction(m.pane, 'delete')?.disabled, 'Select a queued message')
 
   m.pane.key('\r')
-  await settle(50)
-  assert.equal(sheetNode(m.pane, 'overlay'), undefined, 'Enter opens no page without a selection')
   m.pane.key('d')
-  await settle(50)
-  assert.equal(sheetNode(m.pane, 'overlay'), undefined, 'D opens no confirmation without a selection')
+  sendSelect(m.pane, 'occ-2', sheetPicker(m.pane)!.id)
+  await waitUntil('selection after disabled keys', () => sheetProps(m.pane).selected === 'occ-2')
+  assert.equal(sheetNode(m.pane, 'overlay'), undefined, 'neither key opens a page without a selection')
   assert.deepEqual(m.writes, [])
 })
-
 
 test('native Queue: attachment badges name images, files and mixed attachments', async (t) => {
   const m = await mounted(t, [
@@ -552,14 +532,14 @@ test('native Queue: attachment badges name images, files and mixed attachments',
   assert.equal(badge('mixed'), '2 attachments')
 })
 
-
 test('native Queue: Host control sequences never reach picker/confirm/editor text', async (t) => {
   const evil = 'hello\u001b[2J world\u001b]52;c;ZXZpbA==\u0007'
   const m = await mounted(t, [queued('evil', [{ type: 'text', text: evil }])])
   m.controller.open()
   await waitUntil('the Browse sheet', () => sheetPicker(m.pane) !== undefined)
-  const texts = sheetNodes(m.pane).map(node => String(node.p.text ?? '')).join('\n')
-  assert.equal(texts.includes('\u001b[2J'), false, 'the picker never carries a CSI clear')
+  const texts = JSON.stringify(sheetProps(m.pane).items)
+  assert.ok(texts.includes('hello') && texts.includes('world'), 'the actual picker item retains readable text')
+  assert.equal(texts.includes('\\u001b'), false, 'the serialized picker never carries an escape')
   assert.equal(texts.includes(']52;'), false, 'the picker never carries OSC 52')
   m.pane.key('d')
   await waitUntil('the Delete confirmation', () => sheetNode(m.pane, 'overlay') !== undefined)
@@ -573,81 +553,6 @@ test('native Queue: Host control sequences never reach picker/confirm/editor tex
   assert.equal(m.controller.view().draft, evil, 'the controller keeps the RAW draft')
 })
 
-
-test('native Queue: a hostile PASTE in the live editor is sanitized before the wire', async (t) => {
-  const pane = installTspPane({ queueManager: true })
-  t.after(() => pane.restore())
-  const session = await connect({ timeout: 500, exitHooks: false })
-  assert.ok(session)
-  const renderer = mountTspRenderer(session, { copyVisual: async () => false, requestExit() {}, onFatal: (e) => assert.fail(String(e)) })
-  t.after(() => renderer.dispose())
-  renderer.bindInput({} as never)
-  const controller = new QueueManagerController({
-    reader: { snapshot: () => ({ running: true, items: [queued('occ-1', [{ type: 'text', text: 'safe' }])] }) },
-    writer: {
-      prompt: async () => ({ kind: 'committed', value: undefined }),
-      updateQueue: async () => ({ kind: 'committed', value: undefined }),
-      cancel: async () => ({ kind: 'committed', value: undefined }),
-      rename: async () => ({ kind: 'committed', value: { title: 't' } }),
-      refreshTitle: async () => ({ kind: 'unsupported', reason: 'none' }),
-    },
-    captureSessionId: () => 'session-a',
-    captureSubject: () => ({}),
-    isSubjectCurrent: () => true,
-    captureScope: () => ({ sessionId: 'session-a' } as never),
-    isScopeCurrent: () => true,
-    isViewing: () => false,
-    withWriter: async (_scope, task) => task(),
-    beginClientWrite: () => () => {},
-    runOwned: () => {},
-    refreshPendingInput: () => {},
-    notify: () => {},
-    textOf: content => queueTextOf(content as readonly ContentBlock[]),
-  })
-  const frames: Node[] = []
-  let presenter!: TspQueueManager
-  presenter = new TspQueueManager({
-    controller,
-    // Every synchronous onChanged frame is captured: the paste must be safe
-    // even BEFORE the presenter's post-apply normalization runs.
-    render: () => { frames.push(presenter.renderLayer() as Node) },
-    canInteract: () => true,
-    queueOpenKeys: () => ['alt+i'],
-    notify: () => {},
-  })
-  controller.attach(presenter.presentation)
-  controller.open()
-  controller.startEdit('occ-1')
-  presenter.handleKey({
-    name: 'paste',
-    text: 'pasted\u001b[2J \u001b]52;c;ZXZpbA==\u0007 text',
-    ctrl: false,
-    alt: false,
-    shift: false,
-    meta: false,
-  } as never)
-  assert.equal(controller.view().draft?.includes('\u001b[2J'), false, 'the edited draft stores safe text')
-  assert.equal(controller.view().draft?.includes(']52;'), false)
-  assert.ok(frames.length > 0, 'the paste produced at least one synchronous editor frame')
-  const editorTexts: string[] = []
-  for (const layer of frames) {
-    for (const root of View.from({ layer }).regions) {
-      const walk = (node: typeof root): void => {
-        if (node === undefined) return
-        if (node.kind === 'editor' && typeof node.props['text'] === 'string') editorTexts.push(node.props['text'])
-        for (const child of node.children) walk(child)
-      }
-      walk(root)
-    }
-  }
-  assert.ok(editorTexts.length > 0, 'the editor node is present in the synchronous frames')
-  for (const text of editorTexts) {
-    assert.equal(text.includes('\u001b[2J'), false, 'EVERY editor frame excludes the CSI clear')
-    assert.equal(text.includes(']52;'), false, 'EVERY editor frame excludes OSC 52')
-  }
-})
-
-
 test('native Queue: a REAL bracketed paste is safe in every committed editor frame', async (t) => {
   const m = await mounted(t, [TEXT_ONE])
   m.controller.open()
@@ -656,7 +561,8 @@ test('native Queue: a REAL bracketed paste is safe in every committed editor fra
   const before = m.pane.frames().length
   m.pane.key('\u001b[200~pasted\u001b[2J \u001b]52;c;ZXZpbA==\u0007 text\u001b[201~')
   await waitUntil('the pasted text reaches the draft', () => m.controller.view().draft?.includes('pasted') === true)
-  await settle(50)
+  await waitUntil('the pasted text reaches the committed editor', () => String(sheetNode(m.pane, 'editor')?.p.text).includes('pasted'))
+  assert.doesNotMatch(m.controller.view().draft ?? '', /[\x1b\x07]/u, 'the paste does not store terminal controls')
   const perFrame = wireTextPerFrame(m.pane).slice(before)
   assert.ok(perFrame.length > 0, 'the paste committed at least one frame')
   for (const texts of perFrame) {

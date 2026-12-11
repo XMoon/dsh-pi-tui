@@ -1062,7 +1062,7 @@ test('Todo/Dock hit follows the actual Quick heights 0, 1 and 5', async () => {
       assert.ok(h.app.isTodoPanelVisible(), `the actual Dock row opens Todo at ${scenario.name}:\n${view(h.vt)}`)
       if (scenario.expectedHeight === 5) {
         assert.ok(!h.app.isTodoPanelExpanded(), 'the panel opens compact')
-        // Real time is required here: the user gesture must be outside the 500ms Todo click-coalescing contract.
+        // The user gesture must be outside the production 500ms Todo click-coalescing window.
         await new Promise<void>(resolve => setTimeout(resolve, 600))
         const panelRow = rowOf(h.vt, 'first todo')
         assert.ok(panelRow >= 0, 'the compact panel paints the Todo row')
