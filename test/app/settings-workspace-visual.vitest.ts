@@ -1784,7 +1784,12 @@ const press = (h: Harness, row: number, col: number): void => {
   h.vt.sendInput(`\x1b[<0;${col + 1};${row + 1}M`)
   lastPointerCell = { terminal: h.vt, row, col, at: Date.now() }
 }
-const release = (h: Harness, row: number, col: number): void => { h.vt.sendInput(`\x1b[<0;${col + 1};${row + 1}m`) }
+const release = (h: Harness, row: number, col: number): void => {
+  h.vt.sendInput(`\x1b[<0;${col + 1};${row + 1}m`)
+  // AltScreen counts component clicks at release, and text clicks at press.
+  // The completed gesture bounds both clocks; a fresh click must follow it.
+  lastPointerCell = { terminal: h.vt, row, col, at: Date.now() }
+}
 const wheel = (h: Harness, row: number, col: number, down = true): void => {
   h.vt.sendInput(`\x1b[<${down ? 65 : 64};${col + 1};${row + 1}M`)
 }
@@ -1808,11 +1813,13 @@ async function highlightRow(h: Harness, label: string): Promise<void> {
 async function clickPainted(h: Harness, text: string, last = false): Promise<void> {
   const row = last ? h.rowsPlain().length - 1 : rowOf(h, text)
   const col = cellIndexOf(h, row, text)
-  // The fork's 500 ms same-word multi-click window consumes a second press
-  // as text selection. Only wait when the same control is clicked again.
+  // A second click inside the fork's inclusive 500 ms multi-click window is
+  // not a fresh gesture. Separate same-cell gestures by the actual window.
   if (lastPointerCell?.terminal === h.vt && lastPointerCell.row === row && lastPointerCell.col === col) {
-    const remaining = 501 - (Date.now() - lastPointerCell.at)
-    if (remaining > 0) await new Promise<void>(resolve => setTimeout(resolve, remaining))
+    const deadline = lastPointerCell.at + 500
+    while (Date.now() <= deadline) {
+      await new Promise<void>(resolve => setTimeout(resolve, deadline - Date.now() + 1))
+    }
   }
   press(h, row, col)
   // The Root requests a render after admitting a body press; the page's next
