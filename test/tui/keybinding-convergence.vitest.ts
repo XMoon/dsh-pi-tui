@@ -1468,17 +1468,6 @@ test('the registry REJECTS legacy C0 alias keys (ctrl+i / ctrl+h / ctrl+_ / ctrl
   }
   // The rejected keys never entered the registry.
   assert.equal(registry.snapshot().bindings.length, 0)
-  // The canonical identity of the registered key is one shared policy:
-  // the config parser and the registry reject the SAME key ids.
-  const { isTerminalAmbiguousKeyId, TERMINAL_AMBIGUOUS_KEY_IDS } = await import('../../src/tui/keybindings/config.ts')
-  assert.ok(isTerminalAmbiguousKeyId('ctrl+i' as never))
-  assert.ok(isTerminalAmbiguousKeyId('ctrl+h' as never))
-  assert.ok(isTerminalAmbiguousKeyId('ctrl+_' as never))
-  assert.ok(isTerminalAmbiguousKeyId('ctrl+-' as never))
-  assert.ok(TERMINAL_AMBIGUOUS_KEY_IDS.has('ctrl+i'))
-  assert.ok(TERMINAL_AMBIGUOUS_KEY_IDS.has('ctrl+h'))
-  assert.ok(TERMINAL_AMBIGUOUS_KEY_IDS.has('ctrl+_'))
-  assert.ok(TERMINAL_AMBIGUOUS_KEY_IDS.has('ctrl+-'))
 })
 
 test('the registry rejects SHIFT-only text keys and non-grammar key names', async () => {

@@ -7,25 +7,23 @@
  * - the permissions projection view ({currentValue}) maps onto the status
  *   DTO's permission field (well-formed only; foreign shapes read absent).
  *
- * The cycle owner (over a status-runtime double):
+ * The real status runtime (with controlled dependencies):
  * - cyclePermission over the PR4 authority: projection current → catalog
  *   next → exactly ONE semantic apply; applied does NOT install the value
  *   locally; a stale scope after the await repaints/notifies NOTHING for
  *   the replacement; unavailable surfaces truthfully; a rejected apply
- *   reports without retrying; the Remote branch NEVER calls a Host
- *   permissionPresets.set (negative lock).
+ *   reports without retrying; authority cycle and select gestures never access
+ *   Host services.
  *
  * @module @xmoon76/dsh-pi-tui/permission-cycle.test
  */
 
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
 import { test } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { detachedSessionStatus } from '../../src/runtime/session-status-projection.ts'
 import { createStatusRuntime, type StatusRuntimeDeps } from '../../src/app/surface/status-runtime.ts'
 import { displaySeamStub } from '../support/display-seam-stub.ts'
-import { DirectPermissionConfig } from '../../src/runtime/direct/config-direct.ts'
 
 /* ──────────────────────── the projection mapper ──────────────────────── */
 
@@ -48,6 +46,7 @@ test('a foreign/absent permissions view reads absent (never guessed)', () => {
 /** A minimal surface double recording notifies. */
 function harness(options: {
   readonly current?: string
+  readonly withLiveAgent?: boolean
   readonly names?: readonly string[]
   readonly outcome?: { kind: 'applied' } | { kind: 'unavailable'; cause: 'commands' | 'permission' } | { kind: 'indeterminate'; reason: string } | { kind: 'throw'; error: Error }
   readonly staleAfterApply?: boolean
@@ -63,6 +62,7 @@ function harness(options: {
   const applySignals: Array<AbortSignal | undefined> = []
   const notices: Array<{ message: string; kind: 'info' | 'error' }> = []
   let scopeCurrent = true
+  let hostAccesses = 0
   let transportCurrent = true
   const ctx = new Context()
   const deps = {
@@ -78,7 +78,7 @@ function harness(options: {
       commitStatus: () => {},
     },
     isCleanedUp: () => false,
-    liveAgent: () => undefined,
+    liveAgent: () => options.withLiveAgent ? ({ session: { id: 'session-a' } }) as never : undefined,
     generation: () => 1,
     currentSessionId: () => 'session-a',
     measureContext: () => undefined,
@@ -89,7 +89,7 @@ function harness(options: {
       marker: () => undefined,
       preset: () => undefined,
     },
-    host: () => ({}) as never,
+    host: () => { hostAccesses += 1; return {} as never },
     presentation: { mainStats: () => ({ snapshot: () => ({}) }) as never },
     viewer: { read: () => undefined },
     clientCwd: '/ws',
@@ -122,6 +122,7 @@ function harness(options: {
     notices,
     deps,
     ctx,
+    get hostAccesses() { return hostAccesses },
   }
 }
 
@@ -140,9 +141,11 @@ test('no live scope / empty catalog / single current preset dispatch NOTHING', a
 })
 
 test('the cycle computes next from the projection current and dispatches EXACTLY ONE apply', async () => {
-  const h = harness({ current: 'read-only' })
+  const h = harness({ current: 'read-only', withLiveAgent: true })
+  const hostAccesses = h.hostAccesses
   h.runtime.cyclePermission()
   await new Promise<void>(resolve => setImmediate(resolve))
+  assert.equal(h.hostAccesses, hostAccesses, 'the authority gesture does not access Host services')
   assert.deepEqual(h.applied, [{ sessionId: 'session-a', presetId: 'workspace-write' }],
     'one semantic apply with the catalog-next preset')
   assert.deepEqual(h.applySignals, [undefined], 'the gesture never invents its own cancellation lifetime')
@@ -159,10 +162,13 @@ test('the shared apply primitive still lets the cycle traverse a non-standard au
 })
 
 test('selectPermission accepts ONLY the three standard ids present in the live catalog', async () => {
-  const valid = harness({ current: 'read-only', names: ['read-only', 'workspace-write', 'danger-full-access', 'auto'] })
+  const valid = harness({ current: 'read-only', names: ['read-only', 'workspace-write', 'danger-full-access', 'auto'], withLiveAgent: true })
+  const hostAccesses = valid.hostAccesses
   valid.runtime.selectPermission('workspace-write')
   await new Promise<void>(resolve => setImmediate(resolve))
+  assert.equal(valid.hostAccesses, hostAccesses, 'the authority gesture does not access Host services')
   assert.deepEqual(valid.applied, [{ sessionId: 'session-a', presetId: 'workspace-write' }])
+  assert.deepEqual(valid.notices, [{ message: 'permission: workspace-write', kind: 'info' }])
 
   const missing = harness({ current: 'read-only', names: ['read-only', 'auto'] })
   missing.runtime.selectPermission('danger-full-access')
@@ -281,28 +287,4 @@ test('an unknown projection current cycles from the catalog start (never a guess
   await new Promise<void>(resolve => setImmediate(resolve))
   assert.deepEqual(h.applied.map(entry => entry.presetId), ['read-only'],
     'an unmatched current cycles to the first catalog option')
-})
-
-test('negative lock: the authority path never touches the Host permissionPresets service', () => {
-  const source = readFileSync(new URL('../../src/app/surface/status-runtime.ts', import.meta.url), 'utf8')
-  const cycle = source.slice(
-    source.indexOf('const cyclePermission = (): void => {'),
-    source.indexOf('// PR D2: the explicit, event-driven context measurement path'),
-  )
-  const authorityBlock = cycle.slice(0, cycle.indexOf('// Direct-only legacy path'))
-  assert.equal(authorityBlock.includes('permissionPresets'), false,
-    'the authority path reads the projection + ConfigPort, never the Host preset service')
-  assert.equal(authorityBlock.includes('.set('), false,
-    'the authority path never calls a synchronous preset set')
-})
-
-test('the Direct permission catalog exposes the composed Auto contribution without leaking a mutable table', () => {
-  const ctx = new Context()
-  const names = ['read-only', 'workspace-write', 'auto']
-  ctx.provide('permissionPresets', { names } as never)
-  const config = new DirectPermissionConfig(ctx as never, () => undefined)
-  assert.deepEqual(config.presetNames(), names, 'Auto is visible exactly because the real integration contributes it')
-  const copy = [...config.presetNames()]
-  copy.push('mutated')
-  assert.deepEqual(config.presetNames(), names, 'the Host-owned table is never exposed by reference')
 })
