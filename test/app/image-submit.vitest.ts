@@ -11,7 +11,7 @@ import { DraftImageStore } from '../../src/client/media/image/draft-store.ts'
 import { consumeDraftAttachments, draftHasImages } from '../../src/client/media/draft-attachments.ts'
 import { prepareUserMessage, type DirectPrepareInputDeps } from '../../src/app/submission/direct-message-preparation.ts'
 import { ImageAdmissionError, ModelImageUnsupportedError } from '../../src/domain/media/errors.ts'
-import type { AttachmentsLike } from '../../src/app/submission/direct-image-admission.ts'
+import type { AttachmentsLike, SaveImageAttachmentLike } from '../../src/app/submission/direct-image-admission.ts'
 import type { ImageAttachmentRefLike } from '../../src/domain/media/types.ts'
 import type { LlmLike } from '../../src/app/submission/direct-image-capability.ts'
 import type { DraftImage } from '../../src/client/media/image/types.ts'
@@ -26,13 +26,14 @@ const LIMITS = {
 }
 
 /** Fake attachments service counting batch calls. */
-function fakeAttachments(): AttachmentsLike & { callCount: () => number } {
-  let calls = 0
+function fakeAttachments(imageLimits = { ...LIMITS }): AttachmentsLike & { callCount: () => number; batches: readonly (readonly SaveImageAttachmentLike[])[] } {
+  const batches: (readonly SaveImageAttachmentLike[])[] = []
   return {
-    imageLimits: { ...LIMITS },
-    callCount: () => calls,
+    imageLimits,
+    callCount: () => batches.length,
+    batches,
     async saveImages(inputs) {
-      calls += 1
+      batches.push(inputs)
       return inputs.map((input, index): ImageAttachmentRefLike => ({
         attachmentId: `att-${index + 1}`,
         mediaType: input.mediaType,
@@ -89,10 +90,14 @@ test('a plain text draft keeps the legacy single-text-block message (no service 
 test('mixed text/image draft yields ordered blocks through one batched save', async () => {
   const store = new DraftImageStore()
   const one = staged(store, 'a.png')
-  const two = staged(store, 'b.png')
+  const two = store.add({ bytes: new Uint8Array([4, 5]), mediaType: 'image/jpeg', width: 640, height: 480, name: 'b.jpg' })
   const attachments = fakeAttachments()
   const message = await prepareUserMessage(`see ${one.placeholder} then ${two.placeholder}`, store, depsOf({ attachments }))
   assert.equal(attachments.callCount(), 1)
+  assert.deepEqual(attachments.batches[0], [
+    { data: one.bytes, mediaType: 'image/png', name: 'a.png' },
+    { data: two.bytes, mediaType: 'image/jpeg', name: 'b.jpg' },
+  ])
   assert.deepEqual(message.content.map(block => block.type), ['text', 'image', 'text', 'image'])
   const imageBlocks = message.content.filter(block => block.type === 'image')
   assert.equal((imageBlocks[0] as { attachment: { attachmentId: string } }).attachment.attachmentId, 'att-1')
@@ -117,10 +122,49 @@ test('draftHasImages reflects staged references only', () => {
 test('a declared text-only model rejects the submission before admission', async () => {
   const store = new DraftImageStore()
   const one = staged(store)
+  const attachments = fakeAttachments()
   const deps = depsOf({
+    attachments,
     llm: { async resolveModelInfo() { return { inputModalities: ['text'] } } } as LlmLike,
   })
   await assert.rejects(() => prepareUserMessage(one.placeholder, store, deps), ModelImageUnsupportedError)
+  assert.equal(attachments.callCount(), 0)
+})
+
+test.each([
+  [{ ...LIMITS, maxImagesPerMessage: 1 }, /Too many images/],
+  [{ ...LIMITS, maxMessageImageBytes: 5 }, /Images total 6 bytes/],
+] as const)('rejects drafts exceeding the live image limits before saving (%j)', async (limits, message) => {
+  const store = new DraftImageStore()
+  const one = staged(store, 'a.png')
+  const two = staged(store, 'b.png')
+  const attachments = fakeAttachments(limits)
+  await assert.rejects(() => prepareUserMessage(`${one.placeholder} ${two.placeholder}`, store, depsOf({ attachments })), { name: 'ImageAdmissionError', message })
+  assert.equal(attachments.callCount(), 0)
+})
+
+test('a Host reference-count mismatch refuses message preparation', async () => {
+  const store = new DraftImageStore()
+  const one = staged(store, 'a.png')
+  const two = staged(store, 'b.png')
+  const attachments = fakeAttachments()
+  const save = attachments.saveImages.bind(attachments)
+  attachments.saveImages = async inputs => (await save(inputs)).slice(0, 1)
+  await assert.rejects(() => prepareUserMessage(`${one.placeholder} ${two.placeholder}`, store, depsOf({ attachments })), ImageAdmissionError)
+  assert.equal(attachments.callCount(), 1)
+})
+
+test('recalled images retain their durable reference between fresh images without being saved again', async () => {
+  const store = new DraftImageStore()
+  const one = staged(store, 'a.png')
+  const two = staged(store, 'b.png')
+  const ref = { attachmentId: 'att-durable', mediaType: 'image/jpeg', bytes: 500, width: 640, height: 480, name: 'old.jpg' } as const
+  const recalled = store.add({ mediaType: 'image/jpeg', width: 640, height: 480, source: { type: 'recalled' }, recalledRef: ref })
+  const attachments = fakeAttachments()
+  const result = await prepareUserMessage(`${one.placeholder} ${recalled.placeholder} ${two.placeholder}`, store, depsOf({ attachments }))
+  assert.deepEqual(attachments.batches.map(batch => batch.map(input => input.name)), [['a.png', 'b.png']])
+  assert.deepEqual(result.content.filter(block => block.type === 'image').map(block => block.attachment.attachmentId), ['att-1', 'att-durable', 'att-2'])
+  assert.deepEqual(result.content.filter(block => block.type === 'image')[1]!.attachment, ref)
 })
 
 test('an unknown capability (no inputModalities) does not reject', async () => {
