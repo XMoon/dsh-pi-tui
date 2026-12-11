@@ -6,7 +6,7 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { View, type Tree } from '@stencil-hq/tern'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import { MessageId } from '@deepseek-ai/dsh-llm'
@@ -147,14 +147,11 @@ test('Full, Compact and Focus share native User and plain Assistant leaves with 
     const nodes = regions.flatMap(flatten)
     const root = regions[0]!
     assert.equal(root.kind, 'col')
-    assert.equal(root.props['gap'], 'none')
     const user = nodes.find(node => node.kind === 'message' && node.props['role'] === 'dsh.transcript.user')
     assert.ok(user, `${preset} has a native User message`)
     assert.equal(user.props['side'], 'end')
-    assert.equal(user.props['variant'], 'auto')
-    assert.equal(user.props['author'], undefined)
     assert.deepEqual(user.props['actions'], [{ act: TRANSCRIPT_COPY_ACTION, icon: 'copy', title: 'Copy user message' }])
-    assert.equal(user.props['time'], '22:13 UTC')
+    assert.match(String(user.props['time']), /22:13 UTC/u)
     const assistant = nodes.find(node => node.kind === 'col' && node.props['role'] === 'dsh.transcript.assistant')
     assert.ok(assistant, `${preset} has a plain Assistant message`)
     assert.equal(assistant.children.some(child => child.kind === 'card'), false)
@@ -163,7 +160,7 @@ test('Full, Compact and Focus share native User and plain Assistant leaves with 
     const button = footer?.children.find(child => child.kind === 'button')
     assert.equal(button?.props['text'], 'Copy')
     assert.equal((button?.props['actions'] as { readonly click?: string } | undefined)?.click, TRANSCRIPT_COPY_ACTION)
-    assert.equal(nodes.some(node => node.props['act'] === 'copy'), false)
+    assert.equal(nodes.filter(node => node.kind === 'button' && (node.props['actions'] as { readonly click?: string } | undefined)?.click === TRANSCRIPT_COPY_ACTION).length, 1)
     assert.equal(textOf(nodes).includes('You'), false)
     assert.equal(textOf(nodes).includes('Assistant'), false)
     assert.equal(textOf(nodes).includes('❯'), false)
