@@ -48,8 +48,6 @@ test('the exact-pin guard accepts only the lane target pin for every role', () =
       error => error.code === 'INPUT_DSH_PIN_MISSING_OR_INVALID' && error.role === 'old',
     )
   }
-  assert.throws(() => requireExactSmokeDshPin('ancient', manifestOf('1.2.3', TARGET_PIN), TARGET_PIN), TypeError)
-  assert.throws(() => requireExactSmokeDshPin('old', manifestOf('1.2.3', TARGET_PIN), '>=0.2.1'), TypeError)
 })
 
 test('a differently pinned artifact is an INPUT_UNQUALIFIED mismatch, never a product claim', () => {

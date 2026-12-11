@@ -372,259 +372,254 @@ function main() {
     const files = walkFiles(extracted)
     const has = (path) => files.includes(path)
     check('exports entry dist/extension/advanced.mjs', has('dist/extension/advanced.mjs'))
-    const fixture = process.env.TARBALL_SMOKE_FIXTURE === '1'
-    if (fixture) {
-      checks.push('skip published entry and Client Store checks — explicit synthetic fixture')
-    } else {
-      check('published bundle carries the internal Host/Client process entries',
-        has('dist/local-client.mjs') && has('dist/local-host.mjs'),
-        `local-client=${String(has('dist/local-client.mjs'))} local-host=${String(has('dist/local-host.mjs'))}`)
-      check('published bundle carries the typed Native Client entry',
-        has('dist/native-client.mjs') && has('dist/native-client.d.mts'))
-      // The headless entry is intentionally self-contained: a clean consumer
-      // can import and typecheck it without installing any DSH package.
-      const nativeConsumer = join(workDir, 'native-client-consumer')
-      const nativePackageLink = join(nativeConsumer, 'node_modules', '@xmoon76', 'dsh-pi-tui')
-      mkdirSync(join(nativeConsumer, 'node_modules', '@xmoon76'), { recursive: true })
-      symlinkSync(extracted, nativePackageLink, 'dir')
-      writeFileSync(join(nativeConsumer, 'package.json'), '{"type":"module"}\n')
-      writeFileSync(join(nativeConsumer, 'index.ts'), [
-        "import { attachNativeClient, NATIVE_CLIENT_API_VERSION, type NativeCancellableReadResult, type NativeClient, type NativeClientStatus, type NativeCreateResult, type NativeFileBytes, type NativeJob, type NativeJobFollowFrame, type NativeSessionArchiveResult, type NativeStoredImage, type NativePromptResolutionResult, type NativeSession, type NativeSessionChange, type NativeSessionConfiguration, type NativeSessionInfo, type NativeSessionPolicyRead, type NativeSessionProjections, type NativeSessionSearchResult, type NativeSessionSnapshot, type NativeSessionState, type NativeSessionView, type NativeSessionWaitResult, type NativeOpenResult, type NativeOpenSessionOptions, type NativeScopedMcpEntry, type NativeScopedMcpServer, type NativeSubagentAllowedModelRoute, type NativeSubagentModelSelection, type NativeSubagentModelSettings, type NativeSubagentModelSettingsExpected, type NativeWorkspaceRoster, type NativeWorkspaceSummary } from '@xmoon76/dsh-pi-tui/native-client'",
-                    'const version: 1 = NATIVE_CLIENT_API_VERSION',
-            'async function scopedOpen(client: NativeClient, sessionId: string) {',
-            '  const options: NativeOpenSessionOptions = { systemPromptAppend: "canary", mcpServers: [{ name: "s", command: "/bin/true", args: [], env: [] }] }',
-            '  const result: NativeOpenResult = await client.openSession(sessionId, options)',
-            '  return result.kind',
-            '}',
-            'async function plainOpen(client: NativeClient, sessionId: string) {',
-            '  const result: NativeOpenResult = await client.openSession(sessionId)',
-            '  return result.kind',
-            '}',
-        'declare const session: NativeSession',
-        'declare const client: NativeClient',
-        'async function readSkills() { return await session.skills() }',
-        'async function resolvePrompt(client: NativeClient, sessionId: string, requestId: string, signal: AbortSignal): Promise<NativePromptResolutionResult> { return await client.resolvePrompt(sessionId, requestId, { maxMessages: 50, pageLimit: 4, signal }) }',
-        'async function promptWithIdentity(session: NativeSession, marker: string) {',
-        '  let observed: string | undefined',
-        '  const result = await session.prompt({',
-        '    content: [{ type: "text", text: marker }],',
-        '    onRequestId: requestId => { observed = requestId },',
-        '  })',
-        '  if (result.kind === "accepted" || result.kind === "unknown") {',
-        '    const required: string = result.requestId',
-        '    return { required, same: observed === required }',
-        '  }',
-        '  const correlated: string | undefined = result.requestId',
-        '  return { correlated }',
-        '}',
-        'async function commandOutcome(session: NativeSession, marker: string, bytes: Uint8Array, signal: AbortSignal) {',
-        '  const result = await session.command({',
-        '    line: `/files inspect ${marker}`,',
-        '    attachments: [',
-        '      { type: "image", mediaType: "image/png", bytes },',
-        '      { type: "file", name: "native-command.txt", bytes },',
-        '    ],',
-        '    signal,',
-        '  })',
-        '  if (result.kind === "completed") {',
-        '    const commandId: string = result.commandId',
-        '    const kind: "success" | "error" = result.result.kind',
-        '    return { commandId, kind }',
-        '  }',
-        '  if (result.kind === "not-matched") return { notMatched: true } as const',
-        '  return { failure: result.code, kind: result.kind } as const',
-        '}',
-        'type CommandStringSignatureRetired = NativeSession["command"] extends (line: string) => Promise<unknown> ? false : true',
-        'const commandStringSignatureRetired: CommandStringSignatureRetired = true',
-        'type SessionResolvePromptRemoved = "resolvePrompt" extends keyof NativeSession ? false : true',
-        'const sessionResolvePromptRemoved: SessionResolvePromptRemoved = true',
-        'async function discoverWorkspaces() { const result = await client.listWorkspaces(); if (result.kind === "ok") { const roster: NativeWorkspaceRoster = result.value; const rows: readonly NativeWorkspaceSummary[] = roster.items; return rows.map(row => `${row.workspaceId}:${row.path}:${row.title}:${row.sessionIds.join(",")}:${roster.archivedSessionIds.length}:${roster.pinnedSessionIds.length}`) } return [] }',
-        'async function create(workspaceId: string): Promise<NativeCreateResult> { return await client.createSession({ workspaceId }) }',
-        'async function createInHostCwd(cwd: string): Promise<NativeCreateResult> { return await client.createSession({ cwd, agentPreset: "standard" }) }',
-        'async function archiveSession(sessionId: string): Promise<NativeSessionArchiveResult | undefined> { const result = await client.setSessionArchived(sessionId, true); return result.kind === "committed" ? result.value : undefined }',
-        'async function subagentSettings() {',
-        '  const read = await client.readSubagentModelSettings()',
-        '  if (read.kind !== "ok") return [read.kind] as const',
-        '  const expected: NativeSubagentModelSettingsExpected = read.value.expected',
-        '  const writable: boolean = read.value.writable',
-        '  const revision: number = read.value.revision',
-        '  const effective: NativeSubagentModelSelection = read.value.effective',
-        '  const inherited: NativeSubagentModelSelection = read.value.inherited',
-        '  const routes: readonly NativeSubagentAllowedModelRoute[] = effective.allowedModels',
-        '  const write = await client.setSubagentModelSettings({ expected, enabled: effective.enabled, allowedModels: routes })',
-        '  if (write.kind === "confirmed") { const fresh: NativeSubagentModelSettings = write.value; return [write.kind, fresh.revision] as const }',
-        '  if (write.kind === "accepted-unverified" || write.kind === "unknown" || write.kind === "rejected") return [write.kind, write.code] as const',
-        '  return [writable, revision, inherited.enabled, write.kind] as const',
-        '}',
-        'type NumericRevisionIsNotACapture = Parameters<NativeClient["setSubagentModelSettings"]>[0] extends { readonly expected: number } ? false : true',
-        'const numericRevisionIsNotACapture: NumericRevisionIsNotACapture = true',
-        'type ConfirmedCarriesSettings = Extract<Awaited<ReturnType<NativeClient["setSubagentModelSettings"]>>, { readonly kind: "confirmed" }> extends { readonly value: NativeSubagentModelSettings } ? true : false',
-        'const confirmedCarriesSettings: ConfirmedCarriesSettings = true',
-        'function publishedId(result: NativeCreateResult): string | undefined { return result.kind === "published-with-error" ? result.sessionId : undefined }',
-        'async function catalogKinds() { const models = await client.modelCatalog(); const presets = await client.listPresets(); const permissions = await client.permissionCatalog(); return [models.kind, presets.kind, permissions.kind] as const }',
-        'async function rootResources(client: NativeClient, sessionId: string, jobId: string, signal: AbortSignal) {',
-        '  const file: NativeCancellableReadResult<NativeFileBytes> = await client.readFile(sessionId, { path: "README.md", range: { offset: 0, length: 4 }, signal })',
-        '  const image: NativeCancellableReadResult<NativeStoredImage> = await client.readAttachment(sessionId, { attachmentId: "attachment-1", mediaType: "image/png", bytes: 1, width: 1, height: 1 }, { signal })',
-        '  const stop = await client.stopJob(sessionId, jobId)',
-        '  if (stop.kind === "accepted") { const outcome: "requested" | "already-finished" = stop.value.outcome; return { outcome } }',
-        '  const frames: string[] = []',
-        '  for await (const result of client.followJob(sessionId, jobId, { from: 0, signal })) {',
-        '    if (result.kind !== "ok") { frames.push(result.kind); continue }',
-        '    const frame: NativeJobFollowFrame = result.value',
-        '    if (frame.type === "opened") { const from: number = frame.from; const output: { readonly earliest: number; readonly total: number } = frame.job.output; frames.push(`opened:${from}:${output.earliest}:${output.total}`) }',
-        '    else if (frame.type === "output") { const next: number = frame.next; frames.push(`output:${next}:${frame.lossy === true ? "lossy" : "exact"}`) }',
-        '    else { const status: NativeJob["status"] = frame.job.status; frames.push(`status:${status}:${frame.job.output.total}`) }',
-        '  }',
-        '  const release = client.observeJobs(sessionId, result => { if (result.kind === "ok") { const rows: readonly NativeJob[] = result.value; void rows.length } })',
-        '  release()',
-        '  return { file, image, frames }',
-        '}',
-        'async function passiveReads(sessionId: string, signal: AbortSignal) {',
-        '  const list = await client.listSessions({ signal })',
-        '  const search: NativeCancellableReadResult<NativeSessionSearchResult> = await client.searchSessions("literal query", { signal })',
-        '  const info: NativeCancellableReadResult<NativeSessionInfo> = await client.readSessionInfo(sessionId, { signal })',
-        '  const state: NativeCancellableReadResult<NativeSessionState> = await client.readSessionState(sessionId, { signal })',
-        '  const wait: NativeCancellableReadResult<NativeSessionWaitResult> = await client.waitSession(sessionId, { signal, timeoutMs: 1000, afterSeq: 0, maxMessages: 1 })',
-        '  const history = await client.readSession(sessionId, { maxMessages: 10, signal })',
-        '  const configuration: NativeCancellableReadResult<NativeSessionConfiguration> = await client.readConfiguration(sessionId, { signal })',
-        '  const policy: NativeCancellableReadResult<NativeSessionPolicyRead> = await client.readSessionPolicy(sessionId, { signal })',
-        '  return [list, search, info, state, wait, history, configuration, policy] as const',
-        '}',
-        'function queueIsNullable(state: NativeSessionState): boolean { return state.queue === null || state.queue.length >= 0 }',
-        'function waitOutput(value: NativeSessionWaitResult) { const reason: "idle" | "input-required" | "timeout" = value.reason; const truncated: boolean = value.output.truncated; return { reason, truncated, records: value.output.records.length } }',
-        'function policyReady(value: NativeSessionPolicyRead): boolean { return value.kind === "ready" }',
-        'function sessionChange(view: NativeSessionView): readonly string[] {',
-        '  const change: NativeSessionChange = view.window.change',
-        '  if (change.kind === "baseline" || change.kind === "state") return [change.kind, String(view.window.entries.length), String(view.window.revision)]',
-        '  if (change.kind === "append") return [change.kind, String(change.entries.length)]',
-        '  return [change.kind, change.attemptId, change.entry === undefined ? "no-entry" : change.entry.type]',
-        '}',
-        'function projectionFace(snapshot: NativeSessionSnapshot): readonly string[] {',
-        '  const projections: NativeSessionProjections = snapshot.projections',
-        '  if (projections.state === "current") return [projections.state, projections.title === undefined ? "no-title" : String(projections.title)]',
-        '  if (projections.reason === "error") return [projections.state, projections.reason, projections.error.code]',
-        '  return [projections.state, projections.reason]',
-        '}',
-        'function sessionAccess(status: NativeClientStatus): "current" | "expired" | "closed" { return status.sessionAccess }',
-        'type NativeChangeKinds = NativeSessionChange["kind"]',
-        'type ExpectedChangeKinds = "baseline" | "state" | "append" | "settle-assistant"',
-        'type ChangeKindsMatch = [NativeChangeKinds] extends [ExpectedChangeKinds] ? ([ExpectedChangeKinds] extends [NativeChangeKinds] ? true : false) : false',
-        'const changeKindsMatch: ChangeKindsMatch = true',
-        'type RetiredSnapshotFields = Extract<"hasMore" | "loadingOlder" | "historyLoadStatus" | "promptError" | "promptAttempted", keyof NativeSessionSnapshot> extends never ? true : false',
-        'const retiredSnapshotFields: RetiredSnapshotFields = true',
-        'type RetiredViewField = "reconcileRequired" extends keyof NativeSessionView ? false : true',
-        'const retiredViewField: RetiredViewField = true',
-        'type RetiredStatusFields = Extract<"activeWrappers" | "liveSockets" | "interactionIdentityGaps", keyof NativeClientStatus> extends never ? true : false',
-        'const retiredStatusFields: RetiredStatusFields = true',
-        'type OwnedConfigurationRemoved = "configuration" extends keyof NativeSession ? false : true',
-        'type AggregatePolicyRemoved = "policy" extends keyof NativeSessionConfiguration ? false : true',
-        'type SessionOwnedResourcesRetired = Extract<"readFile" | "readAttachment" | "observeJobs", keyof NativeSession> extends never ? true : false',
-        'const sessionOwnedResourcesRetired: SessionOwnedResourcesRetired = true',
-        'const ownedConfigurationRemoved: OwnedConfigurationRemoved = true',
-        'const aggregatePolicyRemoved: AggregatePolicyRemoved = true',
-        'void passiveReads',
-        'void queueIsNullable',
-        'void waitOutput',
-        'void policyReady',
-        'void sessionChange',
-        'void projectionFace',
-        'void sessionAccess',
-        'void changeKindsMatch',
-        'void retiredSnapshotFields',
-        'void retiredViewField',
-        'void retiredStatusFields',
-        'void ownedConfigurationRemoved',
-        'void aggregatePolicyRemoved',
-        'void attachNativeClient',
-        'void version',
-        'void readSkills',
-        'void resolvePrompt',
-        'void promptWithIdentity',
-        'void commandOutcome',
-        'void commandStringSignatureRetired',
-        'void sessionResolvePromptRemoved',
-        'void discoverWorkspaces',
-        'void create',
-        'void publishedId',
-        'void catalogKinds',
-        'void rootResources',
-        'void sessionOwnedResourcesRetired',
-        '',
-      ].join('\n'))
-      const nativeImport = spawnSync(process.execPath, ['--input-type=module', '-e', [
-        "const m = await import('@xmoon76/dsh-pi-tui/native-client')",
-        "if (m.NATIVE_CLIENT_API_VERSION !== 1 || typeof m.attachNativeClient !== 'function') process.exit(1)",
-      ].join('\n')], {
-        cwd: nativeConsumer,
-        env: { ...process.env, NODE_PATH: '' },
-        encoding: 'utf8',
-      })
-      check('Native Client imports without any installed DSH package',
-        nativeImport.status === 0, nativeImport.stderr.trim())
-      const tscPath = createRequire(import.meta.url).resolve('typescript/bin/tsc')
-      const nativeTypes = spawnSync(process.execPath, [tscPath, '--noEmit', '--strict',
-        '--target', 'ES2022', '--lib', 'ES2022,DOM', '--module', 'NodeNext', '--moduleResolution', 'NodeNext', 'index.ts'], {
-        cwd: nativeConsumer,
-        env: { ...process.env, NODE_PATH: '' },
-        encoding: 'utf8',
-      })
-      check('Native Client declarations typecheck without any installed DSH package',
-        nativeTypes.status === 0, nativeTypes.stdout.trim() || nativeTypes.stderr.trim())
-      // The Client platform Store closure must be REAL build output, not a
-      // manifest promise: one reachable Client chunk carries the official Store
-      // implementation and no dist module keeps a runtime external import of the
-      // three packages. Everything else DSH stays external.
-      const distMjs = files.filter(name => name.startsWith('dist/') && name.endsWith('.mjs'))
-      const specifiersOf = text => [...text.matchAll(/(?:from\s*["']([^"']+)["']|import\(\s*["']([^"']+)["']\s*\)|import\s*["']([^"']+)["']|require\(\s*["']([^"']+)["']\s*\))/gu)]
-        .map(match => match[1] ?? match[2] ?? match[3] ?? match[4])
-      const storeClosureNames = ['@deepseek-ai/dsh-client-store', 'zustand', 'immer']
-      const externalStoreImports = []
-      const storeChunks = []
-      let externalDshImports = 0
-      let externalCordisImports = 0
-      for (const name of distMjs) {
-        const text = readFileSync(join(extracted, name), 'utf8')
-        const specifiers = specifiersOf(text)
-        for (const specifier of specifiers) {
-          if (storeClosureNames.some(packageName => specifier === packageName || specifier.startsWith(`${packageName}/`))) {
-            externalStoreImports.push(`${name}: ${specifier}`)
-          }
-          if (/^@deepseek-ai\/dsh-/u.test(specifier)) externalDshImports += 1
-          if (specifier === '@deepseek-ai/cordis') externalCordisImports += 1
+    check('published bundle carries the internal Host/Client process entries',
+      has('dist/local-client.mjs') && has('dist/local-host.mjs'),
+      `local-client=${String(has('dist/local-client.mjs'))} local-host=${String(has('dist/local-host.mjs'))}`)
+    check('published bundle carries the typed Native Client entry',
+      has('dist/native-client.mjs') && has('dist/native-client.d.mts'))
+    // The headless entry is intentionally self-contained: a clean consumer
+    // can import and typecheck it without installing any DSH package.
+    const nativeConsumer = join(workDir, 'native-client-consumer')
+    const nativePackageLink = join(nativeConsumer, 'node_modules', '@xmoon76', 'dsh-pi-tui')
+    mkdirSync(join(nativeConsumer, 'node_modules', '@xmoon76'), { recursive: true })
+    symlinkSync(extracted, nativePackageLink, 'dir')
+    writeFileSync(join(nativeConsumer, 'package.json'), '{"type":"module"}\n')
+    writeFileSync(join(nativeConsumer, 'index.ts'), [
+      "import { attachNativeClient, NATIVE_CLIENT_API_VERSION, type NativeCancellableReadResult, type NativeClient, type NativeClientStatus, type NativeCreateResult, type NativeFileBytes, type NativeJob, type NativeJobFollowFrame, type NativeSessionArchiveResult, type NativeStoredImage, type NativePromptResolutionResult, type NativeSession, type NativeSessionChange, type NativeSessionConfiguration, type NativeSessionInfo, type NativeSessionPolicyRead, type NativeSessionProjections, type NativeSessionSearchResult, type NativeSessionSnapshot, type NativeSessionState, type NativeSessionView, type NativeSessionWaitResult, type NativeOpenResult, type NativeOpenSessionOptions, type NativeScopedMcpEntry, type NativeScopedMcpServer, type NativeSubagentAllowedModelRoute, type NativeSubagentModelSelection, type NativeSubagentModelSettings, type NativeSubagentModelSettingsExpected, type NativeWorkspaceRoster, type NativeWorkspaceSummary } from '@xmoon76/dsh-pi-tui/native-client'",
+                  'const version: 1 = NATIVE_CLIENT_API_VERSION',
+          'async function scopedOpen(client: NativeClient, sessionId: string) {',
+          '  const options: NativeOpenSessionOptions = { systemPromptAppend: "canary", mcpServers: [{ name: "s", command: "/bin/true", args: [], env: [] }] }',
+          '  const result: NativeOpenResult = await client.openSession(sessionId, options)',
+          '  return result.kind',
+          '}',
+          'async function plainOpen(client: NativeClient, sessionId: string) {',
+          '  const result: NativeOpenResult = await client.openSession(sessionId)',
+          '  return result.kind',
+          '}',
+      'declare const session: NativeSession',
+      'declare const client: NativeClient',
+      'async function readSkills() { return await session.skills() }',
+      'async function resolvePrompt(client: NativeClient, sessionId: string, requestId: string, signal: AbortSignal): Promise<NativePromptResolutionResult> { return await client.resolvePrompt(sessionId, requestId, { maxMessages: 50, pageLimit: 4, signal }) }',
+      'async function promptWithIdentity(session: NativeSession, marker: string) {',
+      '  let observed: string | undefined',
+      '  const result = await session.prompt({',
+      '    content: [{ type: "text", text: marker }],',
+      '    onRequestId: requestId => { observed = requestId },',
+      '  })',
+      '  if (result.kind === "accepted" || result.kind === "unknown") {',
+      '    const required: string = result.requestId',
+      '    return { required, same: observed === required }',
+      '  }',
+      '  const correlated: string | undefined = result.requestId',
+      '  return { correlated }',
+      '}',
+      'async function commandOutcome(session: NativeSession, marker: string, bytes: Uint8Array, signal: AbortSignal) {',
+      '  const result = await session.command({',
+      '    line: `/files inspect ${marker}`,',
+      '    attachments: [',
+      '      { type: "image", mediaType: "image/png", bytes },',
+      '      { type: "file", name: "native-command.txt", bytes },',
+      '    ],',
+      '    signal,',
+      '  })',
+      '  if (result.kind === "completed") {',
+      '    const commandId: string = result.commandId',
+      '    const kind: "success" | "error" = result.result.kind',
+      '    return { commandId, kind }',
+      '  }',
+      '  if (result.kind === "not-matched") return { notMatched: true } as const',
+      '  return { failure: result.code, kind: result.kind } as const',
+      '}',
+      'type CommandStringSignatureRetired = NativeSession["command"] extends (line: string) => Promise<unknown> ? false : true',
+      'const commandStringSignatureRetired: CommandStringSignatureRetired = true',
+      'type SessionResolvePromptRemoved = "resolvePrompt" extends keyof NativeSession ? false : true',
+      'const sessionResolvePromptRemoved: SessionResolvePromptRemoved = true',
+      'async function discoverWorkspaces() { const result = await client.listWorkspaces(); if (result.kind === "ok") { const roster: NativeWorkspaceRoster = result.value; const rows: readonly NativeWorkspaceSummary[] = roster.items; return rows.map(row => `${row.workspaceId}:${row.path}:${row.title}:${row.sessionIds.join(",")}:${roster.archivedSessionIds.length}:${roster.pinnedSessionIds.length}`) } return [] }',
+      'async function create(workspaceId: string): Promise<NativeCreateResult> { return await client.createSession({ workspaceId }) }',
+      'async function createInHostCwd(cwd: string): Promise<NativeCreateResult> { return await client.createSession({ cwd, agentPreset: "standard" }) }',
+      'async function archiveSession(sessionId: string): Promise<NativeSessionArchiveResult | undefined> { const result = await client.setSessionArchived(sessionId, true); return result.kind === "committed" ? result.value : undefined }',
+      'async function subagentSettings() {',
+      '  const read = await client.readSubagentModelSettings()',
+      '  if (read.kind !== "ok") return [read.kind] as const',
+      '  const expected: NativeSubagentModelSettingsExpected = read.value.expected',
+      '  const writable: boolean = read.value.writable',
+      '  const revision: number = read.value.revision',
+      '  const effective: NativeSubagentModelSelection = read.value.effective',
+      '  const inherited: NativeSubagentModelSelection = read.value.inherited',
+      '  const routes: readonly NativeSubagentAllowedModelRoute[] = effective.allowedModels',
+      '  const write = await client.setSubagentModelSettings({ expected, enabled: effective.enabled, allowedModels: routes })',
+      '  if (write.kind === "confirmed") { const fresh: NativeSubagentModelSettings = write.value; return [write.kind, fresh.revision] as const }',
+      '  if (write.kind === "accepted-unverified" || write.kind === "unknown" || write.kind === "rejected") return [write.kind, write.code] as const',
+      '  return [writable, revision, inherited.enabled, write.kind] as const',
+      '}',
+      'type NumericRevisionIsNotACapture = Parameters<NativeClient["setSubagentModelSettings"]>[0] extends { readonly expected: number } ? false : true',
+      'const numericRevisionIsNotACapture: NumericRevisionIsNotACapture = true',
+      'type ConfirmedCarriesSettings = Extract<Awaited<ReturnType<NativeClient["setSubagentModelSettings"]>>, { readonly kind: "confirmed" }> extends { readonly value: NativeSubagentModelSettings } ? true : false',
+      'const confirmedCarriesSettings: ConfirmedCarriesSettings = true',
+      'function publishedId(result: NativeCreateResult): string | undefined { return result.kind === "published-with-error" ? result.sessionId : undefined }',
+      'async function catalogKinds() { const models = await client.modelCatalog(); const presets = await client.listPresets(); const permissions = await client.permissionCatalog(); return [models.kind, presets.kind, permissions.kind] as const }',
+      'async function rootResources(client: NativeClient, sessionId: string, jobId: string, signal: AbortSignal) {',
+      '  const file: NativeCancellableReadResult<NativeFileBytes> = await client.readFile(sessionId, { path: "README.md", range: { offset: 0, length: 4 }, signal })',
+      '  const image: NativeCancellableReadResult<NativeStoredImage> = await client.readAttachment(sessionId, { attachmentId: "attachment-1", mediaType: "image/png", bytes: 1, width: 1, height: 1 }, { signal })',
+      '  const stop = await client.stopJob(sessionId, jobId)',
+      '  if (stop.kind === "accepted") { const outcome: "requested" | "already-finished" = stop.value.outcome; return { outcome } }',
+      '  const frames: string[] = []',
+      '  for await (const result of client.followJob(sessionId, jobId, { from: 0, signal })) {',
+      '    if (result.kind !== "ok") { frames.push(result.kind); continue }',
+      '    const frame: NativeJobFollowFrame = result.value',
+      '    if (frame.type === "opened") { const from: number = frame.from; const output: { readonly earliest: number; readonly total: number } = frame.job.output; frames.push(`opened:${from}:${output.earliest}:${output.total}`) }',
+      '    else if (frame.type === "output") { const next: number = frame.next; frames.push(`output:${next}:${frame.lossy === true ? "lossy" : "exact"}`) }',
+      '    else { const status: NativeJob["status"] = frame.job.status; frames.push(`status:${status}:${frame.job.output.total}`) }',
+      '  }',
+      '  const release = client.observeJobs(sessionId, result => { if (result.kind === "ok") { const rows: readonly NativeJob[] = result.value; void rows.length } })',
+      '  release()',
+      '  return { file, image, frames }',
+      '}',
+      'async function passiveReads(sessionId: string, signal: AbortSignal) {',
+      '  const list = await client.listSessions({ signal })',
+      '  const search: NativeCancellableReadResult<NativeSessionSearchResult> = await client.searchSessions("literal query", { signal })',
+      '  const info: NativeCancellableReadResult<NativeSessionInfo> = await client.readSessionInfo(sessionId, { signal })',
+      '  const state: NativeCancellableReadResult<NativeSessionState> = await client.readSessionState(sessionId, { signal })',
+      '  const wait: NativeCancellableReadResult<NativeSessionWaitResult> = await client.waitSession(sessionId, { signal, timeoutMs: 1000, afterSeq: 0, maxMessages: 1 })',
+      '  const history = await client.readSession(sessionId, { maxMessages: 10, signal })',
+      '  const configuration: NativeCancellableReadResult<NativeSessionConfiguration> = await client.readConfiguration(sessionId, { signal })',
+      '  const policy: NativeCancellableReadResult<NativeSessionPolicyRead> = await client.readSessionPolicy(sessionId, { signal })',
+      '  return [list, search, info, state, wait, history, configuration, policy] as const',
+      '}',
+      'function queueIsNullable(state: NativeSessionState): boolean { return state.queue === null || state.queue.length >= 0 }',
+      'function waitOutput(value: NativeSessionWaitResult) { const reason: "idle" | "input-required" | "timeout" = value.reason; const truncated: boolean = value.output.truncated; return { reason, truncated, records: value.output.records.length } }',
+      'function policyReady(value: NativeSessionPolicyRead): boolean { return value.kind === "ready" }',
+      'function sessionChange(view: NativeSessionView): readonly string[] {',
+      '  const change: NativeSessionChange = view.window.change',
+      '  if (change.kind === "baseline" || change.kind === "state") return [change.kind, String(view.window.entries.length), String(view.window.revision)]',
+      '  if (change.kind === "append") return [change.kind, String(change.entries.length)]',
+      '  return [change.kind, change.attemptId, change.entry === undefined ? "no-entry" : change.entry.type]',
+      '}',
+      'function projectionFace(snapshot: NativeSessionSnapshot): readonly string[] {',
+      '  const projections: NativeSessionProjections = snapshot.projections',
+      '  if (projections.state === "current") return [projections.state, projections.title === undefined ? "no-title" : String(projections.title)]',
+      '  if (projections.reason === "error") return [projections.state, projections.reason, projections.error.code]',
+      '  return [projections.state, projections.reason]',
+      '}',
+      'function sessionAccess(status: NativeClientStatus): "current" | "expired" | "closed" { return status.sessionAccess }',
+      'type NativeChangeKinds = NativeSessionChange["kind"]',
+      'type ExpectedChangeKinds = "baseline" | "state" | "append" | "settle-assistant"',
+      'type ChangeKindsMatch = [NativeChangeKinds] extends [ExpectedChangeKinds] ? ([ExpectedChangeKinds] extends [NativeChangeKinds] ? true : false) : false',
+      'const changeKindsMatch: ChangeKindsMatch = true',
+      'type RetiredSnapshotFields = Extract<"hasMore" | "loadingOlder" | "historyLoadStatus" | "promptError" | "promptAttempted", keyof NativeSessionSnapshot> extends never ? true : false',
+      'const retiredSnapshotFields: RetiredSnapshotFields = true',
+      'type RetiredViewField = "reconcileRequired" extends keyof NativeSessionView ? false : true',
+      'const retiredViewField: RetiredViewField = true',
+      'type RetiredStatusFields = Extract<"activeWrappers" | "liveSockets" | "interactionIdentityGaps", keyof NativeClientStatus> extends never ? true : false',
+      'const retiredStatusFields: RetiredStatusFields = true',
+      'type OwnedConfigurationRemoved = "configuration" extends keyof NativeSession ? false : true',
+      'type AggregatePolicyRemoved = "policy" extends keyof NativeSessionConfiguration ? false : true',
+      'type SessionOwnedResourcesRetired = Extract<"readFile" | "readAttachment" | "observeJobs", keyof NativeSession> extends never ? true : false',
+      'const sessionOwnedResourcesRetired: SessionOwnedResourcesRetired = true',
+      'const ownedConfigurationRemoved: OwnedConfigurationRemoved = true',
+      'const aggregatePolicyRemoved: AggregatePolicyRemoved = true',
+      'void passiveReads',
+      'void queueIsNullable',
+      'void waitOutput',
+      'void policyReady',
+      'void sessionChange',
+      'void projectionFace',
+      'void sessionAccess',
+      'void changeKindsMatch',
+      'void retiredSnapshotFields',
+      'void retiredViewField',
+      'void retiredStatusFields',
+      'void ownedConfigurationRemoved',
+      'void aggregatePolicyRemoved',
+      'void attachNativeClient',
+      'void version',
+      'void readSkills',
+      'void resolvePrompt',
+      'void promptWithIdentity',
+      'void commandOutcome',
+      'void commandStringSignatureRetired',
+      'void sessionResolvePromptRemoved',
+      'void discoverWorkspaces',
+      'void create',
+      'void publishedId',
+      'void catalogKinds',
+      'void rootResources',
+      'void sessionOwnedResourcesRetired',
+      '',
+    ].join('\n'))
+    const nativeImport = spawnSync(process.execPath, ['--input-type=module', '-e', [
+      "const m = await import('@xmoon76/dsh-pi-tui/native-client')",
+      "if (m.NATIVE_CLIENT_API_VERSION !== 1 || typeof m.attachNativeClient !== 'function') process.exit(1)",
+    ].join('\n')], {
+      cwd: nativeConsumer,
+      env: { ...process.env, NODE_PATH: '' },
+      encoding: 'utf8',
+    })
+    check('Native Client imports without any installed DSH package',
+      nativeImport.status === 0, nativeImport.stderr.trim())
+    const tscPath = createRequire(import.meta.url).resolve('typescript/bin/tsc')
+    const nativeTypes = spawnSync(process.execPath, [tscPath, '--noEmit', '--strict',
+      '--target', 'ES2022', '--lib', 'ES2022,DOM', '--module', 'NodeNext', '--moduleResolution', 'NodeNext', 'index.ts'], {
+      cwd: nativeConsumer,
+      env: { ...process.env, NODE_PATH: '' },
+      encoding: 'utf8',
+    })
+    check('Native Client declarations typecheck without any installed DSH package',
+      nativeTypes.status === 0, nativeTypes.stdout.trim() || nativeTypes.stderr.trim())
+    // The Client platform Store closure must be REAL build output, not a
+    // manifest promise: one reachable Client chunk carries the official Store
+    // implementation and no dist module keeps a runtime external import of the
+    // three packages. Everything else DSH stays external.
+    const distMjs = files.filter(name => name.startsWith('dist/') && name.endsWith('.mjs'))
+    const specifiersOf = text => [...text.matchAll(/(?:from\s*["']([^"']+)["']|import\(\s*["']([^"']+)["']\s*\)|import\s*["']([^"']+)["']|require\(\s*["']([^"']+)["']\s*\))/gu)]
+      .map(match => match[1] ?? match[2] ?? match[3] ?? match[4])
+    const storeClosureNames = ['@deepseek-ai/dsh-client-store', 'zustand', 'immer']
+    const externalStoreImports = []
+    const storeChunks = []
+    let externalDshImports = 0
+    let externalCordisImports = 0
+    for (const name of distMjs) {
+      const text = readFileSync(join(extracted, name), 'utf8')
+      const specifiers = specifiersOf(text)
+      for (const specifier of specifiers) {
+        if (storeClosureNames.some(packageName => specifier === packageName || specifier.startsWith(`${packageName}/`))) {
+          externalStoreImports.push(`${name}: ${specifier}`)
         }
-        if (text.includes('createSnapshotStore') && text.includes('defineStore')) storeChunks.push(name)
+        if (/^@deepseek-ai\/dsh-/u.test(specifier)) externalDshImports += 1
+        if (specifier === '@deepseek-ai/cordis') externalCordisImports += 1
       }
-      check('the Client platform Store is bundled in exactly one Client chunk',
-        storeChunks.length === 1, storeChunks.join(', '))
-      check('no dist module keeps a runtime external Store/Zustand/Immer import',
-        externalStoreImports.length === 0, externalStoreImports.slice(0, 8).join(', '))
-      check('other DSH runtime packages remain external',
-        externalDshImports > 0 && externalCordisImports > 0,
-        `dsh=${String(externalDshImports)} cordis=${String(externalCordisImports)}`)
-      const relativeTargets = name => specifiersOf(readFileSync(join(extracted, name), 'utf8'))
-        .filter(specifier => specifier.startsWith('./'))
-        .map(specifier => `dist/${specifier.slice(2)}`)
-      const reachesStore = (entryName, storeName) => {
-        if (storeChunks.length !== 1 || !files.includes(entryName)) return false
-        const target = storeChunks[0]
-        const seen = new Set([entryName])
-        const queue = [entryName]
-        while (queue.length > 0) {
-          const current = queue.shift()
-          if (current === target) return true
-          for (const next of relativeTargets(current)) {
-            if (seen.has(next) || !files.includes(next)) continue
-            seen.add(next)
-            queue.push(next)
-          }
-        }
-        return false
-      }
-      check('the Client entry reaches the bundled Store chunk',
-        reachesStore('dist/local-client.mjs'), storeChunks[0] ?? '(none)')
-      check('the native headless entry reaches the bundled Store chunk',
-        reachesStore('dist/native-client.mjs'), storeChunks[0] ?? '(none)')
+      if (text.includes('createSnapshotStore') && text.includes('defineStore')) storeChunks.push(name)
     }
+    check('the Client platform Store is bundled in exactly one Client chunk',
+      storeChunks.length === 1, storeChunks.join(', '))
+    check('no dist module keeps a runtime external Store/Zustand/Immer import',
+      externalStoreImports.length === 0, externalStoreImports.slice(0, 8).join(', '))
+    check('other DSH runtime packages remain external',
+      externalDshImports > 0 && externalCordisImports > 0,
+      `dsh=${String(externalDshImports)} cordis=${String(externalCordisImports)}`)
+    const relativeTargets = name => specifiersOf(readFileSync(join(extracted, name), 'utf8'))
+      .filter(specifier => specifier.startsWith('./'))
+      .map(specifier => `dist/${specifier.slice(2)}`)
+    const reachesStore = (entryName, storeName) => {
+      if (storeChunks.length !== 1 || !files.includes(entryName)) return false
+      const target = storeChunks[0]
+      const seen = new Set([entryName])
+      const queue = [entryName]
+      while (queue.length > 0) {
+        const current = queue.shift()
+        if (current === target) return true
+        for (const next of relativeTargets(current)) {
+          if (seen.has(next) || !files.includes(next)) continue
+          seen.add(next)
+          queue.push(next)
+        }
+      }
+      return false
+    }
+    check('the Client entry reaches the bundled Store chunk',
+      reachesStore('dist/local-client.mjs'), storeChunks[0] ?? '(none)')
+    check('the native headless entry reaches the bundled Store chunk',
+      reachesStore('dist/native-client.mjs'), storeChunks[0] ?? '(none)')
     check('exports entry dist/extension/unstable.mjs', has('dist/extension/unstable.mjs'))
     check('types dist/extension/advanced.d.mts', has('dist/extension/advanced.d.mts'))
     check('types dist/extension/unstable.d.mts', has('dist/extension/unstable.d.mts'))
@@ -873,27 +868,20 @@ function main() {
         })
         mkdirSync(probeDir)
         const dshPeers = Object.keys(pkg.peerDependencies ?? {}).filter(isDshPackage)
-        let installLabel = 'tarball installs standalone (npm install --omit=dev)'
-        if (dshPeers.length === 0) {
-          // A synthetic fixture without a DSH peer family is not a published
-          // DSH plugin; keep the plain standalone probe.
-          writeFileSync(join(probeDir, 'package.json'), JSON.stringify({ name: 'tarball-smoke-probe', private: true }))
-        } else {
-          // The published bundle is a DSH plugin: the Host owns its peer family.
-          // A bare npm project auto-installs each DSH peer independently, mixing
-          // stale/latest and next release trains instead of testing a real Host.
-          // Include the Host and the exact DSH peers this candidate requires;
-          // this is probe-only and does not alter the published peer ranges.
-          const dshVersion = npmDshVersion()
-          const dependencies = { '@deepseek-ai/dsh': dshVersion }
-          for (const name of dshPeers) dependencies[name] = dshVersion
-          writeFileSync(join(probeDir, 'package.json'), JSON.stringify({
-            name: 'tarball-smoke-probe',
-            private: true,
-            dependencies,
-          }))
-          installLabel = 'tarball installs with exact DSH Host (npm install --omit=dev)'
-        }
+        // The published bundle is a DSH plugin: the Host owns its peer family.
+        // A bare npm project auto-installs each DSH peer independently, mixing
+        // stale/latest and next release trains instead of testing a real Host.
+        // Include the Host and the exact DSH peers this candidate requires;
+        // this is probe-only and does not alter the published peer ranges.
+        const dshVersion = npmDshVersion()
+        const dependencies = { '@deepseek-ai/dsh': dshVersion }
+        for (const name of dshPeers) dependencies[name] = dshVersion
+        writeFileSync(join(probeDir, 'package.json'), JSON.stringify({
+          name: 'tarball-smoke-probe',
+          private: true,
+          dependencies,
+        }))
+        const installLabel = 'tarball installs with exact DSH Host (npm install --omit=dev)'
         const install = run('npm', [
           'install', '--omit=dev', '--no-save',
           '--cache', npmCacheDirectory,
@@ -905,185 +893,183 @@ function main() {
       if (installSucceeded) {
         const installed = join(probeDir, 'node_modules', '@xmoon76', 'dsh-pi-tui')
         check('installed package contains dist', existsSync(join(installed, 'dist', 'index.mjs')))
-        if (!fixture) {
-          const installedImport = spawnSync(process.execPath, ['--input-type=module', '-e', [
-            "const m = await import('@xmoon76/dsh-pi-tui/native-client')",
-            "if (m.NATIVE_CLIENT_API_VERSION !== 1 || typeof m.attachNativeClient !== 'function') process.exit(1)",
-          ].join('\n')], { cwd: probeDir, encoding: 'utf8' })
-          check('installed Native Client imports through its public subpath',
-            installedImport.status === 0, installedImport.stderr.trim())
-          writeFileSync(join(probeDir, 'native-client-types.mts'), [
-            "import { attachNativeClient, NATIVE_CLIENT_API_VERSION, type NativeCancellableReadResult, type NativeClient, type NativeClientStatus, type NativeCreateResult, type NativeFileBytes, type NativeJob, type NativeJobFollowFrame, type NativeSessionArchiveResult, type NativeStoredImage, type NativePromptResolutionResult, type NativeSession, type NativeSessionChange, type NativeSessionConfiguration, type NativeSessionInfo, type NativeSessionPolicyRead, type NativeSessionProjections, type NativeSessionSearchResult, type NativeSessionSnapshot, type NativeSessionState, type NativeSessionView, type NativeSessionWaitResult, type NativeOpenResult, type NativeOpenSessionOptions, type NativeScopedMcpEntry, type NativeScopedMcpServer, type NativeSubagentAllowedModelRoute, type NativeSubagentModelSelection, type NativeSubagentModelSettings, type NativeSubagentModelSettingsExpected, type NativeWorkspaceRoster, type NativeWorkspaceSummary } from '@xmoon76/dsh-pi-tui/native-client'",
-            'const version: 1 = NATIVE_CLIENT_API_VERSION',
-            'async function scopedOpen(client: NativeClient, sessionId: string) {',
-            '  const options: NativeOpenSessionOptions = { systemPromptAppend: "canary", mcpServers: [{ name: "s", command: "/bin/true", args: [], env: [] }] }',
-            '  const result: NativeOpenResult = await client.openSession(sessionId, options)',
-            '  return result.kind',
-            '}',
-            'async function plainOpen(client: NativeClient, sessionId: string) {',
-            '  const result: NativeOpenResult = await client.openSession(sessionId)',
-            '  return result.kind',
-            '}',
-            'declare const session: NativeSession',
-            'declare const client: NativeClient',
-            'async function readSkills() { return await session.skills() }',
-            'async function resolvePrompt(client: NativeClient, sessionId: string, requestId: string, signal: AbortSignal): Promise<NativePromptResolutionResult> { return await client.resolvePrompt(sessionId, requestId, { maxMessages: 50, pageLimit: 4, signal }) }',
-        'async function promptWithIdentity(session: NativeSession, marker: string) {',
-        '  let observed: string | undefined',
-        '  const result = await session.prompt({',
-        '    content: [{ type: "text", text: marker }],',
-        '    onRequestId: requestId => { observed = requestId },',
-        '  })',
-        '  if (result.kind === "accepted" || result.kind === "unknown") {',
-        '    const required: string = result.requestId',
-        '    return { required, same: observed === required }',
-        '  }',
-        '  const correlated: string | undefined = result.requestId',
-        '  return { correlated }',
-        '}',
-        'async function commandOutcome(session: NativeSession, marker: string, bytes: Uint8Array, signal: AbortSignal) {',
-        '  const result = await session.command({',
-        '    line: `/files inspect ${marker}`,',
-        '    attachments: [',
-        '      { type: "image", mediaType: "image/png", bytes },',
-        '      { type: "file", name: "native-command.txt", bytes },',
-        '    ],',
-        '    signal,',
-        '  })',
-        '  if (result.kind === "completed") {',
-        '    const commandId: string = result.commandId',
-        '    const kind: "success" | "error" = result.result.kind',
-        '    return { commandId, kind }',
-        '  }',
-        '  if (result.kind === "not-matched") return { notMatched: true } as const',
-        '  return { failure: result.code, kind: result.kind } as const',
-        '}',
-        'type CommandStringSignatureRetired = NativeSession["command"] extends (line: string) => Promise<unknown> ? false : true',
-        'const commandStringSignatureRetired: CommandStringSignatureRetired = true',
-            'type SessionResolvePromptRemoved = "resolvePrompt" extends keyof NativeSession ? false : true',
-            'const sessionResolvePromptRemoved: SessionResolvePromptRemoved = true',
-            'async function discoverWorkspaces() { const result = await client.listWorkspaces(); if (result.kind === "ok") { const roster: NativeWorkspaceRoster = result.value; const rows: readonly NativeWorkspaceSummary[] = roster.items; return rows.map(row => `${row.workspaceId}:${row.path}:${row.title}:${row.sessionIds.join(",")}:${roster.archivedSessionIds.length}:${roster.pinnedSessionIds.length}`) } return [] }',
-            'async function create(workspaceId: string): Promise<NativeCreateResult> { return await client.createSession({ workspaceId }) }',
-        'async function createInHostCwd(cwd: string): Promise<NativeCreateResult> { return await client.createSession({ cwd, agentPreset: "standard" }) }',
-        'async function archiveSession(sessionId: string): Promise<NativeSessionArchiveResult | undefined> { const result = await client.setSessionArchived(sessionId, true); return result.kind === "committed" ? result.value : undefined }',
-        'async function subagentSettings() {',
-        '  const read = await client.readSubagentModelSettings()',
-        '  if (read.kind !== "ok") return [read.kind] as const',
-        '  const expected: NativeSubagentModelSettingsExpected = read.value.expected',
-        '  const writable: boolean = read.value.writable',
-        '  const revision: number = read.value.revision',
-        '  const effective: NativeSubagentModelSelection = read.value.effective',
-        '  const inherited: NativeSubagentModelSelection = read.value.inherited',
-        '  const routes: readonly NativeSubagentAllowedModelRoute[] = effective.allowedModels',
-        '  const write = await client.setSubagentModelSettings({ expected, enabled: effective.enabled, allowedModels: routes })',
-        '  if (write.kind === "confirmed") { const fresh: NativeSubagentModelSettings = write.value; return [write.kind, fresh.revision] as const }',
-        '  if (write.kind === "accepted-unverified" || write.kind === "unknown" || write.kind === "rejected") return [write.kind, write.code] as const',
-        '  return [writable, revision, inherited.enabled, write.kind] as const',
-        '}',
-        'type NumericRevisionIsNotACapture = Parameters<NativeClient["setSubagentModelSettings"]>[0] extends { readonly expected: number } ? false : true',
-        'const numericRevisionIsNotACapture: NumericRevisionIsNotACapture = true',
-        'type ConfirmedCarriesSettings = Extract<Awaited<ReturnType<NativeClient["setSubagentModelSettings"]>>, { readonly kind: "confirmed" }> extends { readonly value: NativeSubagentModelSettings } ? true : false',
-        'const confirmedCarriesSettings: ConfirmedCarriesSettings = true',
-            'function publishedId(result: NativeCreateResult): string | undefined { return result.kind === "published-with-error" ? result.sessionId : undefined }',
-            'async function catalogKinds() { const models = await client.modelCatalog(); const presets = await client.listPresets(); const permissions = await client.permissionCatalog(); return [models.kind, presets.kind, permissions.kind] as const }',
-        'async function rootResources(client: NativeClient, sessionId: string, jobId: string, signal: AbortSignal) {',
-        '  const file: NativeCancellableReadResult<NativeFileBytes> = await client.readFile(sessionId, { path: "README.md", range: { offset: 0, length: 4 }, signal })',
-        '  const image: NativeCancellableReadResult<NativeStoredImage> = await client.readAttachment(sessionId, { attachmentId: "attachment-1", mediaType: "image/png", bytes: 1, width: 1, height: 1 }, { signal })',
-        '  const stop = await client.stopJob(sessionId, jobId)',
-        '  if (stop.kind === "accepted") { const outcome: "requested" | "already-finished" = stop.value.outcome; return { outcome } }',
-        '  const frames: string[] = []',
-        '  for await (const result of client.followJob(sessionId, jobId, { from: 0, signal })) {',
-        '    if (result.kind !== "ok") { frames.push(result.kind); continue }',
-        '    const frame: NativeJobFollowFrame = result.value',
-        '    if (frame.type === "opened") { const from: number = frame.from; const output: { readonly earliest: number; readonly total: number } = frame.job.output; frames.push(`opened:${from}:${output.earliest}:${output.total}`) }',
-        '    else if (frame.type === "output") { const next: number = frame.next; frames.push(`output:${next}:${frame.lossy === true ? "lossy" : "exact"}`) }',
-        '    else { const status: NativeJob["status"] = frame.job.status; frames.push(`status:${status}:${frame.job.output.total}`) }',
-        '  }',
-        '  const release = client.observeJobs(sessionId, result => { if (result.kind === "ok") { const rows: readonly NativeJob[] = result.value; void rows.length } })',
-        '  release()',
-        '  return { file, image, frames }',
-        '}',
-        'async function passiveReads(sessionId: string, signal: AbortSignal) {',
-        '  const list = await client.listSessions({ signal })',
-        '  const search: NativeCancellableReadResult<NativeSessionSearchResult> = await client.searchSessions("literal query", { signal })',
-        '  const info: NativeCancellableReadResult<NativeSessionInfo> = await client.readSessionInfo(sessionId, { signal })',
-        '  const state: NativeCancellableReadResult<NativeSessionState> = await client.readSessionState(sessionId, { signal })',
-        '  const wait: NativeCancellableReadResult<NativeSessionWaitResult> = await client.waitSession(sessionId, { signal, timeoutMs: 1000, afterSeq: 0, maxMessages: 1 })',
-        '  const history = await client.readSession(sessionId, { maxMessages: 10, signal })',
-        '  const configuration: NativeCancellableReadResult<NativeSessionConfiguration> = await client.readConfiguration(sessionId, { signal })',
-        '  const policy: NativeCancellableReadResult<NativeSessionPolicyRead> = await client.readSessionPolicy(sessionId, { signal })',
-        '  return [list, search, info, state, wait, history, configuration, policy] as const',
-        '}',
-        'function queueIsNullable(state: NativeSessionState): boolean { return state.queue === null || state.queue.length >= 0 }',
-        'function waitOutput(value: NativeSessionWaitResult) { const reason: "idle" | "input-required" | "timeout" = value.reason; const truncated: boolean = value.output.truncated; return { reason, truncated, records: value.output.records.length } }',
-        'function policyReady(value: NativeSessionPolicyRead): boolean { return value.kind === "ready" }',
-        'function sessionChange(view: NativeSessionView): readonly string[] {',
-        '  const change: NativeSessionChange = view.window.change',
-        '  if (change.kind === "baseline" || change.kind === "state") return [change.kind, String(view.window.entries.length), String(view.window.revision)]',
-        '  if (change.kind === "append") return [change.kind, String(change.entries.length)]',
-        '  return [change.kind, change.attemptId, change.entry === undefined ? "no-entry" : change.entry.type]',
-        '}',
-        'function projectionFace(snapshot: NativeSessionSnapshot): readonly string[] {',
-        '  const projections: NativeSessionProjections = snapshot.projections',
-        '  if (projections.state === "current") return [projections.state, projections.title === undefined ? "no-title" : String(projections.title)]',
-        '  if (projections.reason === "error") return [projections.state, projections.reason, projections.error.code]',
-        '  return [projections.state, projections.reason]',
-        '}',
-        'function sessionAccess(status: NativeClientStatus): "current" | "expired" | "closed" { return status.sessionAccess }',
-        'type NativeChangeKinds = NativeSessionChange["kind"]',
-        'type ExpectedChangeKinds = "baseline" | "state" | "append" | "settle-assistant"',
-        'type ChangeKindsMatch = [NativeChangeKinds] extends [ExpectedChangeKinds] ? ([ExpectedChangeKinds] extends [NativeChangeKinds] ? true : false) : false',
-        'const changeKindsMatch: ChangeKindsMatch = true',
-        'type RetiredSnapshotFields = Extract<"hasMore" | "loadingOlder" | "historyLoadStatus" | "promptError" | "promptAttempted", keyof NativeSessionSnapshot> extends never ? true : false',
-        'const retiredSnapshotFields: RetiredSnapshotFields = true',
-        'type RetiredViewField = "reconcileRequired" extends keyof NativeSessionView ? false : true',
-        'const retiredViewField: RetiredViewField = true',
-        'type RetiredStatusFields = Extract<"activeWrappers" | "liveSockets" | "interactionIdentityGaps", keyof NativeClientStatus> extends never ? true : false',
-        'const retiredStatusFields: RetiredStatusFields = true',
-        'type OwnedConfigurationRemoved = "configuration" extends keyof NativeSession ? false : true',
-        'type AggregatePolicyRemoved = "policy" extends keyof NativeSessionConfiguration ? false : true',
-        'type SessionOwnedResourcesRetired = Extract<"readFile" | "readAttachment" | "observeJobs", keyof NativeSession> extends never ? true : false',
-        'const sessionOwnedResourcesRetired: SessionOwnedResourcesRetired = true',
-        'const ownedConfigurationRemoved: OwnedConfigurationRemoved = true',
-        'const aggregatePolicyRemoved: AggregatePolicyRemoved = true',
-        'void passiveReads',
-        'void queueIsNullable',
-        'void waitOutput',
-        'void policyReady',
-        'void sessionChange',
-        'void projectionFace',
-        'void sessionAccess',
-        'void changeKindsMatch',
-        'void retiredSnapshotFields',
-        'void retiredViewField',
-        'void retiredStatusFields',
-        'void ownedConfigurationRemoved',
-        'void aggregatePolicyRemoved',
-            'void attachNativeClient',
-            'void version',
-            'void readSkills',
-            'void resolvePrompt',
-        'void promptWithIdentity',
-        'void commandOutcome',
-        'void commandStringSignatureRetired',
-            'void sessionResolvePromptRemoved',
-            'void discoverWorkspaces',
-            'void create',
-            'void publishedId',
-            'void catalogKinds',
-        'void rootResources',
-        'void sessionOwnedResourcesRetired',
-            '',
-          ].join('\n'))
-          const installedTsc = createRequire(import.meta.url).resolve('typescript/bin/tsc')
-          const installedTypes = spawnSync(process.execPath, [installedTsc, '--noEmit', '--strict',
-            '--target', 'ES2022', '--lib', 'ES2022,DOM', '--module', 'NodeNext', '--moduleResolution', 'NodeNext', 'native-client-types.mts'], {
-            cwd: probeDir,
-            encoding: 'utf8',
-          })
-          check('Native Client declarations typecheck strictly in the installed DSH graph',
-            installedTypes.status === 0, installedTypes.stdout.trim() || installedTypes.stderr.trim())
-        }
+        const installedImport = spawnSync(process.execPath, ['--input-type=module', '-e', [
+          "const m = await import('@xmoon76/dsh-pi-tui/native-client')",
+          "if (m.NATIVE_CLIENT_API_VERSION !== 1 || typeof m.attachNativeClient !== 'function') process.exit(1)",
+        ].join('\n')], { cwd: probeDir, encoding: 'utf8' })
+        check('installed Native Client imports through its public subpath',
+          installedImport.status === 0, installedImport.stderr.trim())
+        writeFileSync(join(probeDir, 'native-client-types.mts'), [
+          "import { attachNativeClient, NATIVE_CLIENT_API_VERSION, type NativeCancellableReadResult, type NativeClient, type NativeClientStatus, type NativeCreateResult, type NativeFileBytes, type NativeJob, type NativeJobFollowFrame, type NativeSessionArchiveResult, type NativeStoredImage, type NativePromptResolutionResult, type NativeSession, type NativeSessionChange, type NativeSessionConfiguration, type NativeSessionInfo, type NativeSessionPolicyRead, type NativeSessionProjections, type NativeSessionSearchResult, type NativeSessionSnapshot, type NativeSessionState, type NativeSessionView, type NativeSessionWaitResult, type NativeOpenResult, type NativeOpenSessionOptions, type NativeScopedMcpEntry, type NativeScopedMcpServer, type NativeSubagentAllowedModelRoute, type NativeSubagentModelSelection, type NativeSubagentModelSettings, type NativeSubagentModelSettingsExpected, type NativeWorkspaceRoster, type NativeWorkspaceSummary } from '@xmoon76/dsh-pi-tui/native-client'",
+          'const version: 1 = NATIVE_CLIENT_API_VERSION',
+          'async function scopedOpen(client: NativeClient, sessionId: string) {',
+          '  const options: NativeOpenSessionOptions = { systemPromptAppend: "canary", mcpServers: [{ name: "s", command: "/bin/true", args: [], env: [] }] }',
+          '  const result: NativeOpenResult = await client.openSession(sessionId, options)',
+          '  return result.kind',
+          '}',
+          'async function plainOpen(client: NativeClient, sessionId: string) {',
+          '  const result: NativeOpenResult = await client.openSession(sessionId)',
+          '  return result.kind',
+          '}',
+          'declare const session: NativeSession',
+          'declare const client: NativeClient',
+          'async function readSkills() { return await session.skills() }',
+          'async function resolvePrompt(client: NativeClient, sessionId: string, requestId: string, signal: AbortSignal): Promise<NativePromptResolutionResult> { return await client.resolvePrompt(sessionId, requestId, { maxMessages: 50, pageLimit: 4, signal }) }',
+      'async function promptWithIdentity(session: NativeSession, marker: string) {',
+      '  let observed: string | undefined',
+      '  const result = await session.prompt({',
+      '    content: [{ type: "text", text: marker }],',
+      '    onRequestId: requestId => { observed = requestId },',
+      '  })',
+      '  if (result.kind === "accepted" || result.kind === "unknown") {',
+      '    const required: string = result.requestId',
+      '    return { required, same: observed === required }',
+      '  }',
+      '  const correlated: string | undefined = result.requestId',
+      '  return { correlated }',
+      '}',
+      'async function commandOutcome(session: NativeSession, marker: string, bytes: Uint8Array, signal: AbortSignal) {',
+      '  const result = await session.command({',
+      '    line: `/files inspect ${marker}`,',
+      '    attachments: [',
+      '      { type: "image", mediaType: "image/png", bytes },',
+      '      { type: "file", name: "native-command.txt", bytes },',
+      '    ],',
+      '    signal,',
+      '  })',
+      '  if (result.kind === "completed") {',
+      '    const commandId: string = result.commandId',
+      '    const kind: "success" | "error" = result.result.kind',
+      '    return { commandId, kind }',
+      '  }',
+      '  if (result.kind === "not-matched") return { notMatched: true } as const',
+      '  return { failure: result.code, kind: result.kind } as const',
+      '}',
+      'type CommandStringSignatureRetired = NativeSession["command"] extends (line: string) => Promise<unknown> ? false : true',
+      'const commandStringSignatureRetired: CommandStringSignatureRetired = true',
+          'type SessionResolvePromptRemoved = "resolvePrompt" extends keyof NativeSession ? false : true',
+          'const sessionResolvePromptRemoved: SessionResolvePromptRemoved = true',
+          'async function discoverWorkspaces() { const result = await client.listWorkspaces(); if (result.kind === "ok") { const roster: NativeWorkspaceRoster = result.value; const rows: readonly NativeWorkspaceSummary[] = roster.items; return rows.map(row => `${row.workspaceId}:${row.path}:${row.title}:${row.sessionIds.join(",")}:${roster.archivedSessionIds.length}:${roster.pinnedSessionIds.length}`) } return [] }',
+          'async function create(workspaceId: string): Promise<NativeCreateResult> { return await client.createSession({ workspaceId }) }',
+      'async function createInHostCwd(cwd: string): Promise<NativeCreateResult> { return await client.createSession({ cwd, agentPreset: "standard" }) }',
+      'async function archiveSession(sessionId: string): Promise<NativeSessionArchiveResult | undefined> { const result = await client.setSessionArchived(sessionId, true); return result.kind === "committed" ? result.value : undefined }',
+      'async function subagentSettings() {',
+      '  const read = await client.readSubagentModelSettings()',
+      '  if (read.kind !== "ok") return [read.kind] as const',
+      '  const expected: NativeSubagentModelSettingsExpected = read.value.expected',
+      '  const writable: boolean = read.value.writable',
+      '  const revision: number = read.value.revision',
+      '  const effective: NativeSubagentModelSelection = read.value.effective',
+      '  const inherited: NativeSubagentModelSelection = read.value.inherited',
+      '  const routes: readonly NativeSubagentAllowedModelRoute[] = effective.allowedModels',
+      '  const write = await client.setSubagentModelSettings({ expected, enabled: effective.enabled, allowedModels: routes })',
+      '  if (write.kind === "confirmed") { const fresh: NativeSubagentModelSettings = write.value; return [write.kind, fresh.revision] as const }',
+      '  if (write.kind === "accepted-unverified" || write.kind === "unknown" || write.kind === "rejected") return [write.kind, write.code] as const',
+      '  return [writable, revision, inherited.enabled, write.kind] as const',
+      '}',
+      'type NumericRevisionIsNotACapture = Parameters<NativeClient["setSubagentModelSettings"]>[0] extends { readonly expected: number } ? false : true',
+      'const numericRevisionIsNotACapture: NumericRevisionIsNotACapture = true',
+      'type ConfirmedCarriesSettings = Extract<Awaited<ReturnType<NativeClient["setSubagentModelSettings"]>>, { readonly kind: "confirmed" }> extends { readonly value: NativeSubagentModelSettings } ? true : false',
+      'const confirmedCarriesSettings: ConfirmedCarriesSettings = true',
+          'function publishedId(result: NativeCreateResult): string | undefined { return result.kind === "published-with-error" ? result.sessionId : undefined }',
+          'async function catalogKinds() { const models = await client.modelCatalog(); const presets = await client.listPresets(); const permissions = await client.permissionCatalog(); return [models.kind, presets.kind, permissions.kind] as const }',
+      'async function rootResources(client: NativeClient, sessionId: string, jobId: string, signal: AbortSignal) {',
+      '  const file: NativeCancellableReadResult<NativeFileBytes> = await client.readFile(sessionId, { path: "README.md", range: { offset: 0, length: 4 }, signal })',
+      '  const image: NativeCancellableReadResult<NativeStoredImage> = await client.readAttachment(sessionId, { attachmentId: "attachment-1", mediaType: "image/png", bytes: 1, width: 1, height: 1 }, { signal })',
+      '  const stop = await client.stopJob(sessionId, jobId)',
+      '  if (stop.kind === "accepted") { const outcome: "requested" | "already-finished" = stop.value.outcome; return { outcome } }',
+      '  const frames: string[] = []',
+      '  for await (const result of client.followJob(sessionId, jobId, { from: 0, signal })) {',
+      '    if (result.kind !== "ok") { frames.push(result.kind); continue }',
+      '    const frame: NativeJobFollowFrame = result.value',
+      '    if (frame.type === "opened") { const from: number = frame.from; const output: { readonly earliest: number; readonly total: number } = frame.job.output; frames.push(`opened:${from}:${output.earliest}:${output.total}`) }',
+      '    else if (frame.type === "output") { const next: number = frame.next; frames.push(`output:${next}:${frame.lossy === true ? "lossy" : "exact"}`) }',
+      '    else { const status: NativeJob["status"] = frame.job.status; frames.push(`status:${status}:${frame.job.output.total}`) }',
+      '  }',
+      '  const release = client.observeJobs(sessionId, result => { if (result.kind === "ok") { const rows: readonly NativeJob[] = result.value; void rows.length } })',
+      '  release()',
+      '  return { file, image, frames }',
+      '}',
+      'async function passiveReads(sessionId: string, signal: AbortSignal) {',
+      '  const list = await client.listSessions({ signal })',
+      '  const search: NativeCancellableReadResult<NativeSessionSearchResult> = await client.searchSessions("literal query", { signal })',
+      '  const info: NativeCancellableReadResult<NativeSessionInfo> = await client.readSessionInfo(sessionId, { signal })',
+      '  const state: NativeCancellableReadResult<NativeSessionState> = await client.readSessionState(sessionId, { signal })',
+      '  const wait: NativeCancellableReadResult<NativeSessionWaitResult> = await client.waitSession(sessionId, { signal, timeoutMs: 1000, afterSeq: 0, maxMessages: 1 })',
+      '  const history = await client.readSession(sessionId, { maxMessages: 10, signal })',
+      '  const configuration: NativeCancellableReadResult<NativeSessionConfiguration> = await client.readConfiguration(sessionId, { signal })',
+      '  const policy: NativeCancellableReadResult<NativeSessionPolicyRead> = await client.readSessionPolicy(sessionId, { signal })',
+      '  return [list, search, info, state, wait, history, configuration, policy] as const',
+      '}',
+      'function queueIsNullable(state: NativeSessionState): boolean { return state.queue === null || state.queue.length >= 0 }',
+      'function waitOutput(value: NativeSessionWaitResult) { const reason: "idle" | "input-required" | "timeout" = value.reason; const truncated: boolean = value.output.truncated; return { reason, truncated, records: value.output.records.length } }',
+      'function policyReady(value: NativeSessionPolicyRead): boolean { return value.kind === "ready" }',
+      'function sessionChange(view: NativeSessionView): readonly string[] {',
+      '  const change: NativeSessionChange = view.window.change',
+      '  if (change.kind === "baseline" || change.kind === "state") return [change.kind, String(view.window.entries.length), String(view.window.revision)]',
+      '  if (change.kind === "append") return [change.kind, String(change.entries.length)]',
+      '  return [change.kind, change.attemptId, change.entry === undefined ? "no-entry" : change.entry.type]',
+      '}',
+      'function projectionFace(snapshot: NativeSessionSnapshot): readonly string[] {',
+      '  const projections: NativeSessionProjections = snapshot.projections',
+      '  if (projections.state === "current") return [projections.state, projections.title === undefined ? "no-title" : String(projections.title)]',
+      '  if (projections.reason === "error") return [projections.state, projections.reason, projections.error.code]',
+      '  return [projections.state, projections.reason]',
+      '}',
+      'function sessionAccess(status: NativeClientStatus): "current" | "expired" | "closed" { return status.sessionAccess }',
+      'type NativeChangeKinds = NativeSessionChange["kind"]',
+      'type ExpectedChangeKinds = "baseline" | "state" | "append" | "settle-assistant"',
+      'type ChangeKindsMatch = [NativeChangeKinds] extends [ExpectedChangeKinds] ? ([ExpectedChangeKinds] extends [NativeChangeKinds] ? true : false) : false',
+      'const changeKindsMatch: ChangeKindsMatch = true',
+      'type RetiredSnapshotFields = Extract<"hasMore" | "loadingOlder" | "historyLoadStatus" | "promptError" | "promptAttempted", keyof NativeSessionSnapshot> extends never ? true : false',
+      'const retiredSnapshotFields: RetiredSnapshotFields = true',
+      'type RetiredViewField = "reconcileRequired" extends keyof NativeSessionView ? false : true',
+      'const retiredViewField: RetiredViewField = true',
+      'type RetiredStatusFields = Extract<"activeWrappers" | "liveSockets" | "interactionIdentityGaps", keyof NativeClientStatus> extends never ? true : false',
+      'const retiredStatusFields: RetiredStatusFields = true',
+      'type OwnedConfigurationRemoved = "configuration" extends keyof NativeSession ? false : true',
+      'type AggregatePolicyRemoved = "policy" extends keyof NativeSessionConfiguration ? false : true',
+      'type SessionOwnedResourcesRetired = Extract<"readFile" | "readAttachment" | "observeJobs", keyof NativeSession> extends never ? true : false',
+      'const sessionOwnedResourcesRetired: SessionOwnedResourcesRetired = true',
+      'const ownedConfigurationRemoved: OwnedConfigurationRemoved = true',
+      'const aggregatePolicyRemoved: AggregatePolicyRemoved = true',
+      'void passiveReads',
+      'void queueIsNullable',
+      'void waitOutput',
+      'void policyReady',
+      'void sessionChange',
+      'void projectionFace',
+      'void sessionAccess',
+      'void changeKindsMatch',
+      'void retiredSnapshotFields',
+      'void retiredViewField',
+      'void retiredStatusFields',
+      'void ownedConfigurationRemoved',
+      'void aggregatePolicyRemoved',
+          'void attachNativeClient',
+          'void version',
+          'void readSkills',
+          'void resolvePrompt',
+      'void promptWithIdentity',
+      'void commandOutcome',
+      'void commandStringSignatureRetired',
+          'void sessionResolvePromptRemoved',
+          'void discoverWorkspaces',
+          'void create',
+          'void publishedId',
+          'void catalogKinds',
+      'void rootResources',
+      'void sessionOwnedResourcesRetired',
+          '',
+        ].join('\n'))
+        const installedTsc = createRequire(import.meta.url).resolve('typescript/bin/tsc')
+        const installedTypes = spawnSync(process.execPath, [installedTsc, '--noEmit', '--strict',
+          '--target', 'ES2022', '--lib', 'ES2022,DOM', '--module', 'NodeNext', '--moduleResolution', 'NodeNext', 'native-client-types.mts'], {
+          cwd: probeDir,
+          encoding: 'utf8',
+        })
+        check('Native Client declarations typecheck strictly in the installed DSH graph',
+          installedTypes.status === 0, installedTypes.stdout.trim() || installedTypes.stderr.trim())
         for (const expected of DARWIN_PREBUILDS) {
           const installedNative = join(installed, darwinPrebuildPath(expected.arch))
           const sourceNative = join(PACKAGE_ROOT, 'packages', 'pi-tui', 'native', 'darwin', 'prebuilds',

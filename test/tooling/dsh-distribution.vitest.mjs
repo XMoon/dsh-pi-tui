@@ -415,6 +415,27 @@ test('exact DSH family assertion scans the resolved virtual store, not the overr
   assert.throws(() => assertInstalledDshFamily(workspace, VERSION), /newer DSH line \(0\.1\.3-alpha\.1\)/u)
 })
 
+test('source install requires every reachable DSH dependency in the local family', (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
+  const sibling = '@deepseek-ai/dsh-agent-presets'
+  const fixture = makeDistribution(life, {
+    required: [DSH_CLI_PACKAGE],
+    include: [DSH_CLI_PACKAGE, sibling],
+    metadata: { [DSH_CLI_PACKAGE]: { dependencies: { [sibling]: VERSION } } },
+  })
+  const distribution = loadDshDistributionManifest(fixture.directory, { packageJson: fixture.packageJson })
+  assert.deepEqual(sourceInstallPackages(distribution, fixture.packageJson), [DSH_CLI_PACKAGE, sibling].sort())
+
+  rmSync(join(fixture.directory, fixture.manifest.packages[sibling]))
+  delete fixture.manifest.packages[sibling]
+  writeFileSync(join(fixture.directory, 'dsh-source-distribution.json'), JSON.stringify(fixture.manifest))
+  const incomplete = loadDshDistributionManifest(fixture.directory, { packageJson: fixture.packageJson })
+  expectDistributionFailure(
+    () => sourceInstallPackages(incomplete, fixture.packageJson),
+    /@deepseek-ai\/dsh references DSH package @deepseek-ai\/dsh-agent-presets, but the source family does not contain it/u,
+  )
+})
+
 test('source install materializes local peers temporarily and restores package metadata', (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
   const required = [DSH_CLI_PACKAGE, '@deepseek-ai/dsh-agent', '@deepseek-ai/dsh-session']
