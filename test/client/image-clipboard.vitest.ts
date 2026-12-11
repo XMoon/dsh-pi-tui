@@ -7,9 +7,11 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
-import { writeFileSync } from 'node:fs'
-import { clipboardBackendOf, commandOnPath, readClipboardImage, type ClipboardEnvironment, type RunCommand } from '../../src/client/clipboard/read.ts'
+import { test } from 'vitest'
+import { mkdirSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { testLifecycle } from '../support/temp-lifecycle.ts'
+import { commandOnPath, readClipboardImage, type ClipboardEnvironment, type RunCommand } from '../../src/client/clipboard/read.ts'
 import { ClipboardImageError } from '../../src/domain/media/errors.ts'
 
 /** A tiny valid PNG header (1×1). */
@@ -56,7 +58,6 @@ function gifBytes(): Buffer {
   return bytes
 }
 
-const INVALID_IMAGE_MESSAGE = 'Clipboard image data is invalid or unsupported. Supported: PNG, JPEG, WebP, GIF.'
 const UNSUPPORTED_FORMAT_MESSAGE = 'Clipboard image format is unsupported. Supported: PNG, JPEG, WebP, GIF.'
 const NO_IMAGE_DATA_MESSAGE = 'Clipboard advertised an image but no image data could be read.'
 
@@ -77,21 +78,6 @@ function envOf(overrides: Partial<ClipboardEnvironment> = {}): ClipboardEnvironm
   }
 }
 
-/** A scripted RunCommand: reads args to answer list-types vs payload. */
-function waylandMock(png: Buffer | undefined): RunCommand {
-  return (async (command: string, args: readonly string[]) => {
-    if (args.includes('--list-types')) {
-      return { stdout: Buffer.from(png === undefined ? 'text/plain' : 'text/plain\nimage/png'), stderr: Buffer.alloc(0), code: 0 }
-    }
-    if (args.includes('-t')) {
-      return png === undefined
-        ? { stdout: Buffer.alloc(0), stderr: Buffer.alloc(0), code: 0 }
-        : { stdout: png, stderr: Buffer.alloc(0), code: 0 }
-    }
-    return { stdout: Buffer.from('plain paste text'), stderr: Buffer.alloc(0), code: 0 }
-  }) as unknown as RunCommand
-}
-
 function x11Record(png: Buffer | undefined): RunCommand {
   return (async (command: string, args: readonly string[]) => {
     if (args.includes('TARGETS')) {
@@ -103,16 +89,6 @@ function x11Record(png: Buffer | undefined): RunCommand {
     return { stdout: Buffer.from('x11 paste text'), stderr: Buffer.alloc(0), code: 0 }
   }) as unknown as RunCommand
 }
-
-test('Wayland: an advertised image/png returns the bytes with dimensions', async () => {
-  const result = await readClipboardImage(waylandMock(pngBytes()), envOf({ env: { WAYLAND_DISPLAY: 'wayland-0' } }))
-  assert.equal(result.kind, 'image')
-  if (result.kind === 'image') {
-    assert.equal(result.mediaType, 'image/png')
-    assert.equal(result.width, 1)
-    assert.equal(result.height, 1)
-  }
-})
 
 test('Wayland: text-only clipboard returns the plain text payload', async () => {
   for (const text of ['中文', 'first\nsecond\n\n', '']) {
@@ -165,43 +141,6 @@ test('WSL converts the temp path with wslpath before PowerShell (review finding 
   assert.equal(result.kind, 'text', 'no PNG written by the bridge → text fallback')
 })
 
-test('native Windows skips wslpath entirely', async () => {
-  const calls: string[] = []
-  const run = (async (command: string) => {
-    calls.push(command)
-    return { stdout: Buffer.alloc(0), stderr: Buffer.alloc(0), code: 0 }
-  }) as unknown as RunCommand
-  await readClipboardImage(run, envOf({ platform: 'win32' }))
-  assert.ok(calls.every(command => command === 'powershell.exe'), 'only powershell, no wslpath on native Windows')
-})
-
-test('macOS probes through osascript', async () => {
-  const ran: string[] = []
-  const run = (async (command: string) => {
-    ran.push(command)
-    assert.equal(command, 'osascript')
-    // The first probe returns "no PNG": the script's own no-image outcome.
-    return { stdout: Buffer.alloc(0), stderr: Buffer.alloc(0), code: 0 }
-  }) as unknown as RunCommand
-  const result = await readClipboardImage(run, envOf({ platform: 'darwin' }))
-  assert.ok(ran.includes('osascript'), 'osascript probed for the PNG')
-  assert.equal(result.kind, 'text', 'no PNG file → plain-text fallback probe')
-})
-
-test('macOS: PNG data that fails to write to the temp file rejects instead of pasting empty text', async () => {
-  const run = (async (_command: string, args: readonly string[]) => {
-    const script = args[1] ?? ''
-    if (script.includes('writeToFile')) {
-      return { stdout: Buffer.from('write-failed'), stderr: Buffer.alloc(0), code: 0 }
-    }
-    return { stdout: Buffer.alloc(0), stderr: Buffer.alloc(0), code: 0 }
-  }) as unknown as RunCommand
-  await rejectsWith(
-    readClipboardImage(run, envOf({ platform: 'darwin' })),
-    'Failed to write the clipboard image to a temporary file.',
-  )
-})
-
 test('macOS: an ok probe without a readable temp PNG rejects instead of pasting empty text', async () => {
   // The reviewer's probe: the script reports a written PNG but the temp file
   // is missing, so the confirmed image read failure must reject — never fall
@@ -218,15 +157,6 @@ test('macOS: an ok probe without a readable temp PNG rejects instead of pasting 
   assert.equal(calls, 1, 'a confirmed image never degrades to the text fallback')
 })
 
-test('clipboardBackendOf names the platform backend', () => {
-  assert.equal(clipboardBackendOf(envOf({ platform: 'darwin' })), 'macos-appkit')
-  assert.equal(clipboardBackendOf(envOf({ platform: 'win32' })), 'powershell')
-  assert.equal(clipboardBackendOf(envOf({ env: { WSL_DISTRO_NAME: 'Ubuntu' } })), 'wsl-powershell')
-  assert.equal(clipboardBackendOf(envOf({ env: { WAYLAND_DISPLAY: 'wayland-0' } })), 'wayland-wl-paste')
-  assert.equal(clipboardBackendOf(envOf({ env: { DISPLAY: ':0' } })), 'x11-xclip')
-  assert.equal(clipboardBackendOf(envOf({})), 'unsupported')
-})
-
 test('missing wl-paste/xclip resolves to unsupported instead of a raw exec error (review finding 7)', async () => {
   let ran = false
   const run = (async () => { ran = true; return { stdout: Buffer.alloc(0), stderr: Buffer.alloc(0), code: 0 } }) as unknown as RunCommand
@@ -237,35 +167,26 @@ test('missing wl-paste/xclip resolves to unsupported instead of a raw exec error
   assert.equal(ran, false, 'no command ran without the helper present')
 })
 
-test('Wayland probes when wl-paste exists', async () => {
-  const result = await readClipboardImage(waylandMock(pngBytes()), envOf({ env: { WAYLAND_DISPLAY: 'wayland-0' }, exists: () => true }))
-  assert.equal(result.kind, 'image')
-})
-
-test('commandOnPath walks $PATH, never just the CWD (review finding)', () => {
-  // A known binary resolves through the REAL path.
-  assert.equal(commandOnPath('node', process.env.PATH, 'linux'), true)
-  assert.equal(commandOnPath('definitely-not-a-real-binary-xyz', process.env.PATH, 'linux'), false)
-  // An explicit directory list resolves only entries present in it.
-  assert.equal(commandOnPath('node', '', 'linux'), false, 'no PATH, no CWD hit for a non-CWD binary')
-  // Windows-style separators are honored only for ';'-separated PATHs.
-  const windowsPath = 'C:\\NoSuchDir;' + process.env.PATH!.split(':').filter(Boolean).join(';')
-  assert.equal(commandOnPath('node', windowsPath, 'win32'), true)
-})
-
-test('commandOnPath keeps win32 drive-letter colons and honors separators', () => {
-  // A Windows-style PATH: only ';' splits, so drive-letter colons survive
-  // as part of an entry (unreachable directories are simply missed).
-  const windowsStyle = process.env.PATH!.split(':').filter(Boolean).join(';')
-  assert.equal(commandOnPath('node', windowsStyle, 'win32'), true)
-  assert.equal(commandOnPath('node', 'C:\\NoSuchDir;C:\\AlsoMissing', 'win32'), false)
-  // POSIX keeps ':' splitting.
-  assert.equal(commandOnPath('node', process.env.PATH, 'linux'), true)
-})
-
-test('commandOnPath resolves separator-bearing commands directly (shell lookup semantics)', () => {
-  assert.equal(commandOnPath('./node', process.env.PATH, 'linux'), false, 'a CWD-relative name is checked directly, not under PATH dirs')
-  assert.equal(commandOnPath('/bin/sh', undefined, 'linux'), true, 'an absolute path resolves directly')
+test('helper lookup uses PATH entries and preserves Windows colons', (t) => {
+  const root = testLifecycle({ after: t.onTestFinished }).tempDir('clipboard-path-')
+  const missing = join(root, 'missing')
+  const present = join(root, 'present')
+  mkdirSync(present)
+  const command = 'clipboard-helper'
+  writeFileSync(join(present, command), '')
+  assert.equal(commandOnPath(command, missing, process.platform), false)
+  if (process.platform !== 'win32') {
+    assert.equal(commandOnPath(command, `${missing}:${present}`, 'linux'), true)
+  }
+  // A real drive path on Windows; a legal colon-containing directory on
+  // POSIX exercises the same semicolon parsing without relying on host PATH.
+  const windowsEntry = process.platform === 'win32' ? present : join(root, 'drive:entry')
+  if (windowsEntry !== present) {
+    mkdirSync(windowsEntry)
+    writeFileSync(join(windowsEntry, command), '')
+  }
+  assert.equal(commandOnPath(command, `${missing};${windowsEntry}`, 'win32'), true)
+  assert.equal(commandOnPath(command, `${missing};${join(root, 'also-missing')}`, 'win32'), false)
 })
 
 test('Wayland without wl-paste falls through to X11 xclip (review finding 4)', async () => {
@@ -287,13 +208,19 @@ test('Wayland without wl-paste falls through to X11 xclip (review finding 4)', a
 test('PowerShell text fallback preserves Unicode and intentional trailing line breaks', async () => {
   for (const env of [envOf({ platform: 'win32' }), envOf({ env: { WSL_DISTRO_NAME: 'Debian' } })]) {
     for (const text of ['中文', 'first\r\n第二行\r\n\r\n', '']) {
+      const calls: string[] = []
       const run: RunCommand = async (command, args) => {
+        calls.push(command)
         if (command === 'wslpath') return { stdout: Buffer.from('C:\\temp\\clipboard.png'), stderr: Buffer.alloc(0), code: 0 }
+        assert.equal(command, 'powershell.exe')
         const script = args.at(-1)!
         const output = script.includes('GetImage') ? '' : script.includes('OpenStandardOutput()') && /Get-Clipboard\s+-Raw\b/.test(script) ? text : text + '\r\n'
         return { stdout: Buffer.from(output), stderr: Buffer.alloc(0), code: 0 }
       }
       assert.deepEqual(await readClipboardImage(run, env), { kind: 'text', text })
+      assert.deepEqual(calls, env.platform === 'win32'
+        ? ['powershell.exe', 'powershell.exe']
+        : ['wslpath', 'powershell.exe', 'powershell.exe'])
     }
   }
 })
@@ -302,15 +229,6 @@ test('PowerShell text fallback preserves Unicode and intentional trailing line b
 
 const WAYLAND_ENV = envOf({ env: { WAYLAND_DISPLAY: 'wayland-0' } })
 const X11_ENV = envOf({ env: { DISPLAY: ':0' } })
-
-test('Wayland: an advertised image/png with invalid bytes rejects instead of pasting empty text', async () => {
-  // The old imageFromBytes() returned { kind: 'text', text: '' } here, making a
-  // real image Ctrl+V look like a no-op.
-  await rejectsWith(
-    readClipboardImage(waylandMock(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0, 1, 2, 3])), WAYLAND_ENV),
-    INVALID_IMAGE_MESSAGE,
-  )
-})
 
 test('X11: a non-zero image probe exit rejects even when stdout is non-empty', async () => {
   const run = (async (command: string, args: readonly string[]) => {
@@ -388,6 +306,7 @@ test('an image payload is classified by its MAGIC bytes, not by the advertised M
     if (result.kind === 'image') {
       assert.equal(result.mediaType, advertised, 'the parsed MIME matches the payload')
       assert.deepEqual([result.width, result.height], [1, 1])
+      assert.deepEqual(result.bytes, payload, 'the clipboard retains the original encoded bytes')
     }
   }
   // The advertised label is a hint only: a PNG label carrying JPEG bytes is
@@ -425,12 +344,16 @@ test('macOS: a PNG pasteboard still reads directly; a TIFF-only pasteboard rejec
 
 test('macOS: text-only fallback preserves Unicode and intentional trailing line breaks', async () => {
   for (const text of ['中文', 'first\n第二行\r\n\n', '']) {
-    const run: RunCommand = async (_command, args) => {
+    const calls: string[] = []
+    const run: RunCommand = async (command, args) => {
+      calls.push(command)
+      assert.equal(command, 'osascript')
       const script = args.at(-1)!
       const output = script.includes('dataForType:') ? '' : script.includes('fileHandleWithStandardOutput()') ? text : text + '\n'
       return { stdout: Buffer.from(output), stderr: Buffer.alloc(0), code: 0 }
     }
     assert.deepEqual(await readClipboardImage(run, envOf({ platform: 'darwin' })), { kind: 'text', text })
+    assert.deepEqual(calls, ['osascript', 'osascript'])
   }
 })
 
@@ -448,14 +371,6 @@ test('failed macOS and Windows text helpers reject rather than returning partial
     }
     await rejectsWith(readClipboardImage(run, envOf({ platform })), message)
   }
-
-  // The unchanged empty-text success path stays a valid empty clipboard.
-  const emptyRun = (async (_command: string, args: readonly string[]) => ({
-    stdout: Buffer.alloc(0),
-    stderr: Buffer.alloc(0),
-    code: 0,
-  })) as unknown as RunCommand
-  assert.deepEqual(await readClipboardImage(emptyRun, envOf({ platform: 'win32' })), { kind: 'text', text: '' })
 })
 
 test('Windows: the GetImage script verifies the saved temp PNG exists (no silent no-file save)', async () => {

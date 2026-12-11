@@ -2303,7 +2303,7 @@ The former local clipboard seam is now provided by Earendil 0.84.4 through copyS
 #### Guarding tests
 
 - packages/pi-tui/test/tui-alt-screen.test.ts: selection/copy behavior
-- test/clipboard.test.ts: host callback feedback
+- test/client/transcript-reading.vitest.ts: fullscreen drag selection reaches the real clipboard policy and reports Copied!
 - test/pi-component-compat.test.ts: public surface
 
 #### Upstream comparison

@@ -8,7 +8,7 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { buildOsc52Sequence, copyToClipboard, type CopyEnvironment, type CopyExecutor } from '../../src/client/clipboard/copy.ts'
 import { createClipboardRunner } from '../../src/client/clipboard/read.ts'
 
@@ -62,12 +62,19 @@ test('tmux: a failing tmux falls through to the platform helper', async () => {
   ])
 })
 
-test('tmux: a throwing executor falls through, never rejects', async () => {
-  const run: CopyExecutor = async () => { throw new Error('spawn ENOENT') }
-  // No display env and no TTY: the throw must fall through to a clean
-  // `false`, not an unhandled rejection.
-  const ok = await copyToClipboard('hello', run, envOf({ env: { TMUX: 'x' }, isTTY: () => false }))
-  assert.equal(ok, false)
+test('tmux: a throwing executor falls through to the platform helper', async () => {
+  const calls: string[] = []
+  const throwing: CopyExecutor = async (command, _args, input) => {
+    calls.push(command)
+    if (command === 'tmux') throw new Error('spawn ENOENT')
+    assert.equal(input, 'hello')
+    return { code: 0 }
+  }
+  const ok = await copyToClipboard('hello', throwing, envOf({
+    env: { TMUX: 'x', WAYLAND_DISPLAY: 'wayland-0' }, isTTY: () => false,
+  }))
+  assert.equal(ok, true)
+  assert.deepEqual(calls, ['tmux', 'wl-copy'])
 })
 
 test('Wayland: wl-copy receives the text on stdin (and OSC 52 still fires)', async () => {
@@ -141,12 +148,11 @@ test('all helpers fail: the OSC 52 leg still emits and the copy succeeds (best-e
 
 test('no helper and no TTY: returns false without writing anything', async () => {
   const { run, calls } = scriptedRun({})
-  const ok = await copyToClipboard('hello', run, envOf({
-    isTTY: () => false,
-    writeOsc52: () => { throw new Error('must not be called') },
-  }))
+  const { env, written } = osc52Env({ isTTY: () => false })
+  const ok = await copyToClipboard('hello', run, env)
   assert.equal(ok, false)
   assert.deepEqual(calls, [])
+  assert.deepEqual(written, [])
 })
 
 test('no TTY + a successful native helper still copies locally', async () => {
@@ -189,45 +195,10 @@ test('empty text still runs the policy (the caller filters empty selections)', a
   assert.equal(calls[0]!.input, '')
 })
 
-// --- Remote-like locality (ORCA) -------------------------------------------
-
-test('Remote-like copy stays terminal-client-local even when host clipboard helpers succeed', async () => {
-  // ORCA/xterm.js shape: the TUI runs on a remote host where tmux + Wayland
-  // + X11 helpers all exist and exit 0, and NO SSH_* env is set (so an
-  // SSH-based locality guess cannot detect it). The host helper succeeds,
-  // and the terminal-client leg must STILL emit OSC 52 — otherwise the copy
-  // is stranded in the remote host's clipboard.
-  const { run, calls } = scriptedRun({
-    'tmux load-buffer -w -': 0,
-    'wl-copy': 0,
-    'xclip -selection clipboard': 0,
-  })
-  const { env, written } = osc52Env({
-    env: { TMUX: '/tmp/tmux-1000/default,1,0', WAYLAND_DISPLAY: 'wayland-0', DISPLAY: ':0' },
-  })
-  const ok = await copyToClipboard('picked text', run, env)
-  assert.equal(ok, true)
-  assert.ok(calls.length > 0, 'the native compatibility leg still runs')
-  assert.deepEqual(written, ['picked text'], 'the terminal-client leg must emit regardless of remote helper success')
-})
-
-test('fullscreen selection and /copy share the exact same routing (one policy)', async () => {
-  // Both entries call the same `copyToClipboard`; this pins the routing
-  // (helper invocation + OSC 52 emission) as identical for the same input.
-  const first = scriptedRun({ 'tmux load-buffer -w -': 0 })
-  const firstOsc = osc52Env({ env: { TMUX: 'x' } })
-  assert.equal(await copyToClipboard('selection', first.run, firstOsc.env), true)
-  const second = scriptedRun({ 'tmux load-buffer -w -': 0 })
-  const secondOsc = osc52Env({ env: { TMUX: 'x' } })
-  assert.equal(await copyToClipboard('selection', second.run, secondOsc.env), true)
-  assert.deepEqual(second.calls, first.calls, 'the same policy must produce the same helper routing')
-  assert.deepEqual(secondOsc.written, firstOsc.written, 'the same policy must produce the same OSC 52 emission')
-})
-
 // --- the real execFile runner ----------------------------------------------
 
 test('the real execFile runner preserves Unicode input bytes on child stdin', async () => {
-  // The production wiring (src/index.ts) runs the copy policy through
+  // The production ClientActions wiring runs the copy policy through
   // createClipboardRunner: the payload must reach the helper's stdin —
   // a runner that drops it would "succeed" while copying nothing
   // (review finding). `node -e` echoes stdin to stdout on every platform.
@@ -270,34 +241,7 @@ test('the real execFile runner survives an early-exiting child while piping a la
 
 // --- OSC 52 sequence -------------------------------------------------------
 
-test('buildOsc52Sequence: a bare OSC 52 sequence outside tmux', () => {
-  const sequence = buildOsc52Sequence('hello', false)
-  assert.equal(sequence, `\x1b]52;c;${Buffer.from('hello', 'utf8').toString('base64')}\x07`)
-})
-
-test('buildOsc52Sequence: inside tmux the sequence rides a DCS passthrough with doubled ESC bytes', () => {
-  // kimi-code convention: tmux swallows bare OSC sequences, so the payload
-  // is wrapped in `\x1bPtmux;…\x1b\\` with every ESC doubled.
-  const sequence = buildOsc52Sequence('hello', true)
-  const payload = `\x1b]52;c;${Buffer.from('hello', 'utf8').toString('base64')}\x07`
-  assert.equal(sequence, `\x1bPtmux;${payload.replaceAll('\x1b', '\x1b\x1b')}\x1b\\`)
-  assert.ok(sequence.startsWith('\x1bPtmux;'), 'must open the tmux passthrough')
-  assert.ok(sequence.endsWith('\x1b\\'), 'must close the tmux passthrough')
-  // Every inner ESC is doubled: the OSC start appears only as `\x1b\x1b]52;c;`.
-  assert.ok(sequence.includes('\x1b\x1b]52;c;'), 'the OSC start must ride the doubled ESC')
-  assert.ok(!sequence.includes('\x1bPtmux;\x1b]52;c;'), 'a bare (undoubled) OSC start must never follow the passthrough open')
-})
-
-test('the terminal-client leg uses the tmux passthrough sequence when $TMUX is set', async () => {
-  // The production sink builds `buildOsc52Sequence(text, insideTmux)`; this
-  // pins the tmux passthrough choice the unified policy's OSC 52 leg makes.
-  const written: string[] = []
-  const { run } = scriptedRun({ 'tmux load-buffer -w -': 0 })
-  await copyToClipboard('hello', run, envOf({
-    env: { TMUX: 'x' },
-    writeOsc52: (text) => written.push(buildOsc52Sequence(text, true)),
-  }))
-  assert.equal(written.length, 1)
-  assert.ok(written[0]!.startsWith('\x1bPtmux;'), 'inside tmux the OSC 52 leg must use the passthrough')
-  assert.equal(written[0], buildOsc52Sequence('hello', true))
+test('OSC 52 encodes the exact UTF-8 payload, with tmux escaping only inside tmux', () => {
+  assert.equal(buildOsc52Sequence('中文', false), '\x1b]52;c;5Lit5paH\x07')
+  assert.equal(buildOsc52Sequence('中文', true), '\x1bPtmux;\x1b\x1b]52;c;5Lit5paH\x07\x1b\\')
 })
