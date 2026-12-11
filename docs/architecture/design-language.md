@@ -880,7 +880,7 @@ Use these; do not build a parallel owner.
 | Overlay shells | `src/tui/components/frame.ts` (`Frame`, `FocusForwardingFrame`, `ResponsiveOverlayFrame`) | overlays keep the rounded frame; fullscreen workspaces never use it |
 | Single physical row safety | `src/tui/presentation/lines.ts` (`sanitizedPhysicalLine`, `escapedPhysicalLine`) | every chrome string passes through it |
 | Per-frame row budget | `planSettingsChrome` / `planChrome` in the owning panel | keep; do not share |
-| Real-frame tests | `test/app/settings-workspace-visual.test.ts`, `test/app/job-workspace-visual.test.ts`, `test/support/virtual-terminal.ts` | extend; never add a second screenshot framework |
+| Real-frame tests | `test/app/settings-workspace-visual.test.ts`, `test/app/job-workspace-visual.vitest.ts`, `test/support/virtual-terminal.ts` | extend; never add a second screenshot framework |
 
 **Explicitly not to be built:** a CSS-in-TS layer, a token store, a
 `SurfaceManager`/`WorkspaceRenderer`/layout DSL, a second focus manager, a modal
