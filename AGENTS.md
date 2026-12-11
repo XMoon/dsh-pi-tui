@@ -201,7 +201,7 @@ extension-facing contract.
   See `docs/architecture/surface-catalog.md`.
 - **Question flow stays in the editor seat.** Keep one unified, budgeted
   scrollport and preserve its seat/modal ownership. See
-  `test/tui/question-flow.vitest.ts` and `test/domain/rendering.test.ts`.
+  `test/tui/question-flow.vitest.ts` and `test/domain/question-seat.vitest.ts`.
 - **Managed overlays follow the overlay/focus contract.** Logical intent is
   committed before any fork call that can synchronously run a plugin callback,
   and a callback's newer operation always wins; the host derives the focused

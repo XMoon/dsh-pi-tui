@@ -289,7 +289,6 @@
       "src/tui-app.ts openPicker and categorized picker rebuild (now Host SearchablePicker)",
       "src/tui/commands/sessions.ts session picker via the TuiApp picker surface (PickerItem/PickerCategory; no direct SelectList import)",
       "src/tui/pickers/model-picker.ts /model ModelPicker (provider-grouped inline-effort model list via the Host SearchablePicker)",
-      "src/tui/pickers/subagent-model-menu.ts SubagentModelAllowlistPicker (/settings allowlist flat list via the Host SearchablePicker)",
       "advanced ui.select picker adapter"
      ],
      "notes": "The Host consumers exercise query, grouping, dynamic rows, and row budgets through TuiApp.openPicker/openCategorizedPicker, which now construct the Host SearchablePicker, and through src/tui/pickers/model-picker.ts (which constructs SearchablePicker directly for the /model provider-grouped model list (with an inline per-model effort)); the footer configurator remains a host-owned SettingsList/Input flow, not an X001 consumer. The vendor Editor's autocomplete construction is upstream-compatible and is not counted as a consumer of the extended semantics."
@@ -951,10 +950,9 @@
       "src/tui-app.ts OverlayBroker.disposeAll and overlay leases",
       "editor seat, panels, timers, and fullscreen surface teardown",
       "test/pi-component-compat.test.ts public component compatibility",
-      "src/tui/pickers/model-picker.ts ModelPicker ownership-safe external dispose (idempotent disposed latch; teardown never closes/applies/navigates, and a late write settlement cannot act on a dead surface)",
-      "src/tui/pickers/subagent-model-menu.ts SubagentModelAllowlistPicker ownership-safe external dispose (idempotent disposed latch; a late allowlist settle cannot repaint or toast after the submenu closed)"
+      "src/tui/pickers/model-picker.ts ModelPicker ownership-safe external dispose (idempotent disposed latch; teardown never closes/applies/navigates, and a late write settlement cannot act on a dead surface)"
      ],
-     "notes": "Host final teardown relies on exactly-once release. Post-revendor audit: the SettingsList submenu consumer (theme-menu) and the SearchablePicker-based submenu components (/settings SubagentModelAllowlistPicker and /model ModelPicker) implement ownership-safe external dispose so a late async settle cannot repaint or apply after teardown (regressions in test/tui/model-picker.vitest.ts and test/subagent-model-menu.test.ts)."
+     "notes": "Host final teardown relies on exactly-once release. The /model ModelPicker implements ownership-safe external dispose so a late async settle cannot repaint or apply after teardown (regressions in test/tui/model-picker.vitest.ts)."
     },
     "publicExtension": {
      "audited": true,
@@ -982,7 +980,6 @@
     "packages/pi-tui/test/overlay-options.test.ts: disposeOnHide ownership",
     "packages/pi-tui/test/dispose-lifecycle.test.ts: MouseRegion dispose forwarding — owned child disposed exactly once, wrapped Loader timer cleared",
     "test/tui/model-picker.vitest.ts: ModelPicker ownership-safe external dispose — dispose latches without close/apply/navigation, and a late write settlement after teardown makes no close/open decision",
-    "test/subagent-model-menu.test.ts: SubagentModelAllowlistPicker ownership-safe external dispose — dispose latches, and a write settling after the submenu closed converges the outer row through the summarize seam without a late toast",
     "test/advanced-interactive.test.ts: an approval-preserving fullscreen swap re-projects the SAME approval seat frame; settling releases/disposes the sheet once and leaves no frame behind",
     "test/runner-viewer-task-integration.test.ts: switching sessions tears down the Job status viewer with its Task Browser (the tracked child closer)"
    ],
@@ -4309,18 +4306,16 @@
      "items": [
       "SettingsList implements Focusable; SettingsList forwards only when a submenu structurally exposes focused."
      ],
-     "notes": "The conditional optional-method edge is real; post-v0.85.1 audit: the Host SettingsList submenu wrapper ThemeSubmenu implements Focusable and forwards the focused flag to its inner SettingsList, and the two SearchablePicker-based submenu components (/settings SubagentModelAllowlistPicker and /model ModelPicker) forward the focused flag to their ACTIVE SearchablePicker (which forwards to its search Input), so the focus edge reaches every focus-sensitive child."
+     "notes": "The optional Focusable edge remains part of the SettingsList submenu contract. The host ModelPicker forwards focus to its active SearchablePicker search Input."
     },
     "host": {
      "audited": true,
      "items": [
       "src/tui-app.ts FocusForwardingFrame and settings overlays",
-      "src/tui/pickers/theme-menu.ts SettingsList submenu wrapper",
-      "src/tui/pickers/subagent-model-menu.ts SubagentModelAllowlistPicker forwards focus to its SearchablePicker",
       "src/tui/pickers/model-picker.ts ModelPicker forwards focus to its active SearchablePicker",
       "test/tui/model-picker.vitest.ts CURSOR_MARKER regressions"
      ],
-     "notes": "Host frames rely on the child accepting focus; editor-seat-holder.ts is an editor seat/draft handoff rather than a list-focus wrapper. Post-v0.85.1 audit: ThemeSubmenu forwards Focusable state to its inner SettingsList, and the /settings SubagentModelAllowlistPicker and the /model ModelPicker forward the active view's focused flag through to their SearchablePicker search Input so the IME cursor marker survives submenu/view transitions."
+     "notes": "Host frames rely on the child accepting focus; editor-seat-holder.ts is an editor seat/draft handoff rather than a list-focus wrapper. The /model ModelPicker forwards the active view's focused flag through to its SearchablePicker search Input."
     },
     "publicExtension": {
      "audited": true,
@@ -4337,14 +4332,13 @@
       "submenu receives focus only when it implements Focusable",
       "selection/description tail remains within budget"
      ],
-     "notes": "Post-v0.85.1 audit: the Host SettingsList submenu wrappers implement Focusable and forward the focused flag to their inner SettingsList, and the /model ModelPicker forwards focus to its active SearchablePicker, so the focus edge reaches every focus-sensitive child; no follow-up gap remains."
+     "notes": "SettingsList nested focus and row-budget behavior remain covered by fork tests; ModelPicker's search focus is independently covered in host tests."
     }
    },
    "tests": [
     "packages/pi-tui/test/settings-list.test.ts: focus/row-budget behavior",
-    "test/extension-focus-seat.test.ts: SurfaceSnapshot.focusedSeat state only (not SettingsList or IME)",
+    "test/extension/extension-focus-seat.vitest.ts: SurfaceSnapshot.focusedSeat state only (not SettingsList or IME)",
     "test/tui/model-picker.vitest.ts: ModelPicker keeps the active search Input focused (CURSOR_MARKER present) and restores physical focus after an approval covers it",
-    "test/subagent-model-menu.test.ts: SubagentModelAllowlistPicker forwards focus to its search Input (CURSOR_MARKER) and keeps a partial-failure row inert",
     "packages/pi-tui/test/settings-list.test.ts: description-shrink click identity (Case A), search+shrink row offset (Case B), inert chrome (Case C)",
     "packages/pi-tui/test/settings-list.test.ts: a main-list press cannot transfer into a newly-created submenu — the press-time submenu generation fences the release/click (a submenu opened by keyboard after the press never receives a fresh-looking activation)",
     "packages/pi-tui/test/settings-list.test.ts: a fresh press+click on a live-but-unpainted submenu is rejected; after the submenu is painted, a fresh press+click activates",
@@ -4389,7 +4383,7 @@
      "behavioral",
      "tests"
     ],
-    "notes": "The SelectList side of this divergence moved to the Host SearchablePicker; the record now covers only the SettingsList vendor seam. Re-audited after the v0.85.1 mouse-parity pass and re-verified for the v1.1.0 re-vendor (abe508e1, where upstream's #10067 mouse-forwarding fix was adopted in dispatchMouseEvent while the fork's focus-forwarding seam stayed): the Host SettingsList submenu wrapper ThemeSubmenu implements Focusable and forwards the focused flag to its inner SettingsList, and the SearchablePicker-based submenu components (/settings SubagentModelAllowlistPicker and /model ModelPicker) forward focus to their active SearchablePicker (which forwards to its search Input), so the focus edge reaches every focus-sensitive child; CURSOR_MARKER regressions cover ThemeSubmenu and ModelPicker, and no IME/cursor path is lost at any wrapper boundary."
+    "notes": "The SelectList side moved to Host SearchablePicker; the record covers the SettingsList vendor seam. Re-verified for the v1.1.0 re-vendor (abe508e1, where upstream #10067 was adopted while focus forwarding stayed). The old theme submenu is retired. Fork SettingsList tests guard nested focus and row-budget behavior; host ModelPicker tests guard its own SearchablePicker focus path."
    }
   },
   "X043": {
@@ -6228,7 +6222,7 @@
     "src/components/settings-list.ts",
     "src/index.ts"
    ],
-   "why": "The host's state chips (`[current]`/`[default]`) live in the vendored value slot, which truncates its text by RAW width after the label column has taken `min(36, longest label)` cells. Three defects follow from the renderer owning that layout: a chip is cut in half (`[defaul`), a separator can survive without the chip it joined, and a label wider than its column overflows the row so the value slot — the only in-row `current` signal — leaves the painted row entirely, at 120 columns as well as at the 44-column floor. The host cannot repair this through the public surface: only `render(width)` knows the final value width, so no call-site string can be shaped correctly, and duplicating the layout math in every caller would drift from the fork. Upstream has neither the structured slot nor the label clamp.",
+   "why": "The original first-party state chips (`[current]`/`[default]`) used the vendored value slot, which truncated its text by RAW width after the label column has taken `min(36, longest label)` cells. Three defects follow from the renderer owning that layout: a chip is cut in half (`[defaul`), a separator can survive without the chip it joined, and a label wider than its column overflows the row so the value slot — the only in-row `current` signal — leaves the painted row entirely, at 120 columns as well as at the 44-column floor. The host cannot repair this through the public surface: only `render(width)` knows the final value width, so no call-site string can be shaped correctly, and duplicating the layout math in every caller would drift from the fork. Upstream has neither the structured slot nor the label clamp.",
    "changedSurface": [
     "`SettingItem.valueParts?: readonly SettingValuePart[]` (`{ kind: 'chip' | 'text'; text: string }`) — a structured, whole-unit replacement for the value slot; `currentValue`, `values`, `updateValue` and `activateItem` semantics are untouched (the parts are a paint-time display fact)",
     "the value slot keeps the longest WHOLE prefix of `valueParts` that fits its budget and never cuts a part; a kept prefix never ENDS on a `text` part, so a dropped chip takes its separator with it (`fitValueParts`)",
@@ -6253,11 +6247,9 @@
     "host": {
      "audited": true,
      "items": [
-      "`src/tui/pickers/preset-presentation-pitui.ts` hands the `/preset` rows the `[current]`/`[default]` chips as parts, current before default (drop priority).",
-      "`src/tui/pickers/theme-menu.ts` hands the Theme submenu row its `[current]` chip as a part.",
-      "Every other SettingsList caller (`commands/settings.ts` rows, `commands/status.ts`, `commands/skills.ts`, `commands/utility.ts`) declares no parts and keeps the historical value path; the label clamp is the only shared change they see."
+      "src/tui-app.ts openSettings accepts the SettingItem shape and mounts SettingsList."
      ],
-     "notes": "The host is the only consumer of the structured slot today (the two PR5b pickers)."
+     "notes": "The former first-party theme and preset chip renderers no longer consume this vendor slot. The public component contract and fork behavior remain unchanged."
     },
     "publicExtension": {
      "audited": true,
@@ -6278,8 +6270,7 @@
     }
    },
    "tests": [
-    "packages/pi-tui/test/settings-list.test.ts: `keeps a state chip whole and drops the rest whole, never leaving a dangling separator` (no `[curre` and no dangling separator at 60/45/15/14 cells); `reserves one whole chip by clipping a label wider than its column (no row overflow)` (the chip survives at 40 and 120 cells); `clamps a label wider than its column even without value parts`; `leaves currentValue and the values cycle untouched (the parts are a display fact)`; `reflows both chips back after a wide → narrow → wide resize (no cached width)`",
-    "test/app/preset-command.test.ts: `the preset picker paints BOTH state chips whole and no retired prose marker (real overlay frame)`; `the preset state chips stay WHOLE at every supported frame width (real overlay frames)` (the 120/67/66/59/58/57/56/52/48/44-column matrix: one whole chip, no half chip, no separator, no row wider than the terminal); `a wide → narrow → wide resize restores both chips and keeps the row clickable` (a click on the long-name row at the narrow geometry still selects THAT row)"
+    "packages/pi-tui/test/settings-list.test.ts: `keeps a state chip whole and drops the rest whole, never leaving a dangling separator` (no `[curre` and no dangling separator at 60/45/15/14 cells); `reserves one whole chip by clipping a label wider than its column (no row overflow)` (the chip survives at 40 and 120 cells); `clamps a label wider than its column even without value parts`; `leaves currentValue and the values cycle untouched (the parts are a display fact)`; `reflows both chips back after a wide → narrow → wide resize (no cached width)`"
    ],
    "upstream": {
     "equivalence": "NO",
@@ -6427,7 +6418,7 @@
    "files": [
     "src/components/settings-list.ts"
    ],
-   "why": "The host abbreviates a long row NAME (head…tail around one `…`) so the label column can hold a name that would otherwise be clipped to its head — two same-prefix names would otherwise paint identically while Enter still runs different ids. The list's own search, however, filters on `item.label` ONLY, so the abbreviation made a keyword from the MIDDLE of the name unfindable: the SettingsList rows that abbreviate for the column — today `/preset` and `/skill` — run with `enableSearch: true`, and the description never participates in search. The Theme submenu was the third such row the external review reported, but it belongs to the retired legacy settings editor's trigger scenario; today's live consumers are `/preset` and `/skill`, plus the fork's default label-only fallback for every caller that declares no `searchText`. The host cannot repair this through the public surface: one string is both painted and searched, and no call-site shaping can be the abbreviation for the column and the complete name for the filter. Upstream has neither the abbreviation need nor the split.",
+   "why": "A SettingsList caller can abbreviate a long row label for its column, but searching only item.label hides keywords from the omitted middle of the name. The optional searchText separates the complete search basis from the painted label without changing identity or label-only fallback. The original first-party pickers motivated this public component seam; their presentation owners have since changed.",
    "changedSurface": [
     "`SettingItem.searchText?: string` — an optional search basis for a row whose painted `label` is not what the user should be able to type.",
     "`SettingsList.applyFilter()` filters on `item.searchText ?? item.label`; absent `searchText` the label is the search basis byte-for-byte as before."
@@ -6449,12 +6440,9 @@
     "host": {
      "audited": true,
      "items": [
-      "`src/tui/pickers/theme-menu.ts` (Theme submenu, `enableSearch: true`) declares the complete display name as `searchText` while the label is the 25-cell abbreviation.",
-      "`src/tui/pickers/preset-presentation-pitui.ts` declares the complete `name (id)` as `searchText` while the label is the 25-cell abbreviation.",
-      "`src/tui/commands/skills.ts` declares the complete skill name as `searchText` while the label is the 34-cell abbreviation (the 44-column floor budget).",
-      "Every other SettingsList caller declares no `searchText` and keeps the historical label-as-search-basis behavior."
+      "src/tui-app.ts openSettings accepts the SettingItem shape and mounts SettingsList."
      ],
-     "notes": "The field is additive and optional, so no non-declaring caller changes behavior."
+     "notes": "The former first-party abbreviated SettingsList rows have moved to other presentation owners. SearchablePicker searchText is a separate host contract. The vendor field is optional and preserves label-only search when absent."
     },
     "publicExtension": {
      "audited": true,
@@ -6474,9 +6462,7 @@
     }
    },
    "tests": [
-    "packages/pi-tui/test/settings-list.test.ts: `filters on searchText when the painted label is an abbreviation` (a row painting `Classic Dark…l Edition v9` is still found by the middle keyword `quasar` declared in `searchText`); `keeps the label as the search basis when no searchText is declared` (the same query answers `No matching settings`), which is also the mutation witness for the split",
-    "test/app/command-catalog.test.ts: `the /skill search still finds a keyword the label abbreviation cut away (PR #309 review)` — driven through the real search input of the live `/skill` picker, whose row hands the COMPLETE name as `searchText` while its label stays the 34-cell abbreviation (the same test asserts that field on the captured row)",
-    "test/app/preset-command.test.ts: `/preset search still finds a keyword the label abbreviation cut away (PR #309 review)` — driven through the real search input of the live `/preset` overlay, whose rows declare the abbreviation's source name as `searchText`"
+    "packages/pi-tui/test/settings-list.test.ts: `filters on searchText when the painted label is an abbreviation` (a row painting `Classic Dark…l Edition v9` is still found by the middle keyword `quasar` declared in `searchText`); `keeps the label as the search basis when no searchText is declared` (the same query answers `No matching settings`), which is also the mutation witness for the split"
    ],
    "upstream": {
     "equivalence": "NO",
@@ -6509,7 +6495,7 @@
      "behavioral",
      "tests"
     ],
-    "notes": "Introduced in PR #309 (rollout PR5b) after the external review found the pre-abbreviated label had broken the search contract on three rows; the Theme submenu is the retired legacy settings editor's historical trigger scenario, and today's live consumers are `/preset` and `/skill`. Scope checked against every SettingsList caller (the abbreviated-name rows declare `searchText`; every other caller declares none and inherits the label basis), the fork's own render path (the field is filter-only), and the real pickers' search inputs."
+    "notes": "Introduced in PR #309 after the abbreviated label broke search in first-party pickers. Those first-party SettingsList rows are retired. The retained SettingsList field and label-only fallback are guarded by fork component tests, not the newer host pickers."
    }
   },
   "X064": {

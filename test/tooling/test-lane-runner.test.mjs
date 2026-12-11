@@ -405,22 +405,18 @@ test('weighted interleaving preserves native slots when hinted bins have unequal
     'app/c-new.test.ts',
     'app/d-new.test.ts',
     'app/e-new.test.ts',
+    'app/f-new.test.ts',
+    'app/g-new.test.ts',
     'app/runner-remote-presentation.test.ts',
-    'client/tui-app.test.ts',
-    'domain/rendering.test.ts',
     'integration/cli-session-launcher.test.ts',
   ]
   const planned = orderWeightedProductFiles(files, 4)
-  assert.deepEqual(planned, [
-    'integration/cli-session-launcher.test.ts',
-    'client/tui-app.test.ts',
-    'domain/rendering.test.ts',
-    'app/runner-remote-presentation.test.ts',
-    'app/d-new.test.ts',
-    'app/c-new.test.ts',
-    'app/b-new.test.ts',
-    'app/a-new.test.ts',
-    'app/e-new.test.ts',
+  const slots = Array.from({ length: 4 }, (_, slot) => planned.filter((_, index) => index % 4 === slot))
+  assert.deepEqual(slots, [
+    ['integration/cli-session-launcher.test.ts', 'app/f-new.test.ts', 'app/g-new.test.ts'],
+    ['app/runner-remote-presentation.test.ts', 'app/e-new.test.ts'],
+    ['app/a-new.test.ts', 'app/c-new.test.ts'],
+    ['app/b-new.test.ts', 'app/d-new.test.ts'],
   ], 'unequal final bin lengths must not shift any earlier native shard positions')
   const withoutLargestHint = files.filter(file => file !== 'integration/cli-session-launcher.test.ts')
   const changed = orderWeightedProductFiles(withoutLargestHint, 4)

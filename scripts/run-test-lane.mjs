@@ -133,30 +133,8 @@ export function parseConcurrency(args) {
  * show a durable wall-clock improvement.
  */
 const PRODUCT_FILE_COST_SECONDS = new Map([
-  ['integration/kitty-zellij-screen.test.ts', 51.3],
   ['integration/cli-session-launcher.test.ts', 50.3],
-  ['client/transcript-image-viewer-tui.test.ts', 35.9],
-  ['client/tui-app.test.ts', 30.8],
-  ['client/visual-presentation-tui.test.ts', 25.1],
-  ['app/settings-web-visual.test.ts', 24.7],
-  ['integration/sixel-direct-screen.test.ts', 23.4],
-  ['app/plugin-manager-embedded.test.ts', 21.4],
-  ['integration/kitty-native-screen.test.ts', 15.3],
-  ['domain/rendering.test.ts', 15.3],
-  ['client/image-collapse.test.ts', 14.6],
-  ['integration/kitty-tmux-screen.test.ts', 14.0],
-  ['client/herdr-reporter.test.ts', 12.7],
-  ['app/focus-ui.test.ts', 12.4],
-  ['integration/tern-tsp-remote-image-result.test.ts', 12.2],
-  ['app/settings-auth-end-to-end.test.ts', 12.0],
   ['app/runner-remote-presentation.test.ts', 11.9],
-  ['tui/transcript-search-navigation.test.ts', 11.3],
-  ['app/plugin-manager-workspace-navigation.test.ts', 11.1],
-  ['tui/transcript-search-interaction.test.ts', 11.1],
-  ['integration/kitty-tmux-product.test.ts', 11.1],
-  ['tui/transcript-search-runner.test.ts', 10.3],
-  ['integration/tern-tsp-remote-visual-result.test.ts', 10.3],
-  ['client/sixel-image.test.ts', 9.5],
 ])
 
 /**

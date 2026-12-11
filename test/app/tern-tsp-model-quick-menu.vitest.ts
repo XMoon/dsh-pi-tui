@@ -28,9 +28,10 @@
  * @module @xmoon76/dsh-pi-tui/tern-tsp-model-quick-menu.vitest
  */
 import assert from 'node:assert/strict'
-import { test } from 'vitest'
+import { test, vi } from 'vitest'
 import { connect } from '@stencil-hq/tern'
 import { mountTspRenderer, type TspRenderer } from '../../src/tui/tsp/session.ts'
+import { TspModelQuickMenu } from '../../src/tui/tsp/model-quick-menu.ts'
 import { createModelCommands, type ModelCommandDeps } from '../../src/tui/commands/models.ts'
 import type {
   ModelApplyOutcome,
@@ -525,9 +526,28 @@ test('a different model writes once with its OWN effort decision', async (t) => 
   assert.deepEqual(m.owned, ['model quick selection'], 'the write runs under the command-owned task')
   // The pending frame is VISIBLE and offers no second operation.
   await waitUntil('the pending frame painted', () => text(pane, menuNode(pane, 'notice')) === 'Selecting…')
+  const pendingFull = menuAction(pane, 'full')
+  // Observe the real SDK-dispatched intent after admission has run. The
+  // pending action must be refused BEFORE settlement can retire the menu.
+  const observedIntent = vi.spyOn(TspModelQuickMenu.prototype, 'handleIntent')
+  t.onTestFinished(() => { observedIntent.mockRestore() })
   click(pane, target)
   pane.key('\r')
-  click(pane, menuAction(pane, 'full'))
+  click(pane, pendingFull)
+  // Scripted input emits complete bytes synchronously. The SDK serializes
+  // dispatch and key delivery on its Promise chain; the renderer consumes
+  // queued keys synchronously in its async iterator. Drain that turn and
+  // prove the current Full intent actually reached the application handler.
+  await new Promise<void>(resolve => setImmediate(resolve))
+  assert.ok(observedIntent.mock.calls.some(([intent], index) =>
+    intent.kind === 'full' && observedIntent.mock.results[index]?.type === 'return'),
+  'the pending Full click completed its real admission before settlement')
+  assert.equal(menuMounted(pane), true, 'pending input must not dismiss the menu')
+  assert.equal(text(pane, menuNode(pane, 'notice')), 'Selecting…')
+  assert.equal(m.applied.length, 1, 'the held write remains the only write')
+  assert.deepEqual(m.entries.full, [], 'no Full handoff while selection is pending')
+  assert.equal(m.counts.retries, 0)
+  assert.equal(m.counts.submits, 0, 'the pending Enter never submits the composer')
   m.settle('committed')
   await waitUntil('committed dismisses the menu', () => !menuMounted(pane))
   assert.equal(m.applied.length, 1, 'pending admits no second write')

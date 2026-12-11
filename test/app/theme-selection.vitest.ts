@@ -1,52 +1,69 @@
 /** Source-qualified theme catalog, resolution and filesystem trust boundary. */
 import assert from 'node:assert/strict'
 import { test } from 'vitest'
-import { mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { mkdirSync, symlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
-import { randomUUID } from 'node:crypto'
+import { testLifecycle } from '../support/temp-lifecycle.ts'
 import { customThemesDir } from '../../src/client/theme/files.ts'
 import { ThemeRegistry } from '../../src/extension/internal/theme-registry.ts'
 import { resolveThemeSelection, themePickerRows } from '../../src/app/surface/theme-selection.ts'
 import { themeDisplayName } from '../../src/tui/pickers/theme-menu.ts'
 
-test('catalog labels stay unique without changing the selectable identities', () => {
+// Every catalog read uses the real filesystem under an owned home, never the
+// developer's theme directory. Both names are needed by os.homedir on the
+// supported platforms. The lifecycle restores them before removing the root.
+function isolatedThemeHome(t: { onTestFinished(fn: () => unknown): void }): string {
+  const life = testLifecycle({ after: t.onTestFinished })
+  const home = life.tempDir('dsh-pi-tui-theme-selection-')
+  const previous = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE }
+  life.defer(() => {
+    for (const name of ['HOME', 'USERPROFILE'] as const) {
+      if (previous[name] === undefined) delete process.env[name]
+      else process.env[name] = previous[name]
+    }
+  })
+  process.env.HOME = home
+  process.env.USERPROFILE = home
   const dir = customThemesDir()
+  assert.equal(dir, join(home, '.dsh-pi-tui', 'themes'), 'the real loader must use the owned home')
   mkdirSync(dir, { recursive: true })
+  return dir
+}
+
+test('catalog labels stay unique without changing the selectable identities', (t) => {
+  const dir = isolatedThemeHome(t)
   const files = ['dark', 'X', 'X (plugin)', 'Y']
   for (const name of files) {
     writeFileSync(join(dir, name + '.json'), JSON.stringify({ name, colors: { primary: '#112233' } }))
   }
   const registry = new ThemeRegistry()
-  try {
-    registry.register({ id: 'a', name: 'X', palette: { text: '#111111' } as never }, 'oa', 'pluginA')
-    registry.register({ id: 'b', name: 'X (plugin)', palette: { text: '#222222' } as never }, 'ob', 'pluginB')
-    registry.register({ id: 'c', name: 'Y', palette: { text: '#333333' } as never }, 'oc', 'pluginC')
-    registry.register({ id: 'd', name: 'Y (plugin)', palette: { text: '#444444' } as never }, 'od', 'pluginD')
-    const rows = themePickerRows(registry)
-    const labels = rows.map(row => row.displayName)
-    assert.equal(new Set(labels).size, labels.length)
-    assert.deepEqual(rows.slice(0, 3).map(row => [row.value, row.displayName]), [
-      ['auto', 'auto'], ['dark', 'dark'], ['light', 'light'],
-    ])
-    const label = (value: string) => rows.find(row => row.value === value)?.displayName
-    assert.equal(label('file:dark'), 'dark (file)')
-    assert.equal(label('file:X'), 'X')
-    assert.equal(label('file:X (plugin)'), 'X (plugin)')
-    assert.equal(label('plugin:pluginA/a'), 'X (plugin 2)')
-    assert.equal(label('plugin:pluginB/b'), 'X (plugin) (plugin)')
-    assert.equal(label('plugin:pluginC/c'), 'Y (plugin)')
-    assert.equal(label('plugin:pluginD/d'), 'Y (plugin) (plugin)')
-    assert.equal(resolveThemeSelection('file:X', registry)?.palette.primary, '#112233')
-    assert.equal(resolveThemeSelection('plugin:pluginA/a', registry)?.palette.text, '#111111')
-    assert.equal(resolveThemeSelection('plugin:pluginB/b', registry)?.palette.text, '#222222')
-    assert.equal(themeDisplayName('custom:dark', registry), 'dark (file)')
-    assert.equal(themeDisplayName('file:dark', registry), 'dark (file)')
-  } finally {
-    for (const name of files) rmSync(join(dir, name + '.json'), { force: true })
-  }
+  registry.register({ id: 'a', name: 'X', palette: { text: '#111111' } as never }, 'oa', 'pluginA')
+  registry.register({ id: 'b', name: 'X (plugin)', palette: { text: '#222222' } as never }, 'ob', 'pluginB')
+  registry.register({ id: 'c', name: 'Y', palette: { text: '#333333' } as never }, 'oc', 'pluginC')
+  registry.register({ id: 'd', name: 'Y (plugin)', palette: { text: '#444444' } as never }, 'od', 'pluginD')
+  const rows = themePickerRows(registry)
+  const labels = rows.map(row => row.displayName)
+  assert.equal(new Set(labels).size, labels.length)
+  assert.deepEqual(rows.slice(0, 3).map(row => [row.value, row.displayName]), [
+    ['auto', 'auto'], ['dark', 'dark'], ['light', 'light'],
+  ])
+  const label = (value: string) => rows.find(row => row.value === value)?.displayName
+  assert.equal(label('file:dark'), 'dark (file)')
+  assert.equal(label('file:X'), 'X')
+  assert.equal(label('file:X (plugin)'), 'X (plugin)')
+  assert.equal(label('plugin:pluginA/a'), 'X (plugin 2)')
+  assert.equal(label('plugin:pluginB/b'), 'X (plugin) (plugin)')
+  assert.equal(label('plugin:pluginC/c'), 'Y (plugin)')
+  assert.equal(label('plugin:pluginD/d'), 'Y (plugin) (plugin)')
+  assert.equal(resolveThemeSelection('file:X', registry)?.palette.primary, '#112233')
+  assert.equal(resolveThemeSelection('plugin:pluginA/a', registry)?.palette.text, '#111111')
+  assert.equal(resolveThemeSelection('plugin:pluginB/b', registry)?.palette.text, '#222222')
+  assert.equal(themeDisplayName('custom:dark', registry), 'dark (file)')
+  assert.equal(themeDisplayName('file:dark', registry), 'dark (file)')
 })
 
-test('a retired plugin theme identity cannot resolve to a same-label replacement', () => {
+test('a retired plugin theme identity cannot resolve to a same-label replacement', (t) => {
+  isolatedThemeHome(t)
   const registry = new ThemeRegistry()
   const old = registry.register({ id: 'solarized', name: 'Solarized', palette: { text: '#123456' } as never }, 'owner-a-owner', 'owner-a')
   const captured = themePickerRows(registry).find(row => row.value === 'plugin:owner-a/solarized')
@@ -63,67 +80,26 @@ test('a retired plugin theme identity cannot resolve to a same-label replacement
   }
 })
 
-test('a persisted `file:` value with traversal can never read outside the themes directory', () => {
-  // A `file:<name>` value survives in the settings document, so the name is
-  // UNTRUSTED input: `..`, path separators, control characters and empty
-  // names must resolve NOTHING (the deterministic missing-theme fallback),
-  // never a file outside ~/.dsh-pi-tui/themes.
-  const traversal = [
-    'file:..',
-    'file:.',
-    'file:../sibling.json',
-    'file:sub/dir',
-    'file:sub\\dir',
-    'file:',
-    'file:a\u0000b',
-    'file:a\u001fb',
-  ]
-  for (const value of traversal) {
+test('a persisted `file:` value cannot resolve a traversal or symlink outside the themes directory', (t) => {
+  const dir = isolatedThemeHome(t)
+  // Real valid files on both sides of the directory boundary: refusal must
+  // not be caused by an absent or malformed target.
+  const outside = join(dirname(dir), 'escape.json')
+  writeFileSync(outside, JSON.stringify({ name: 'escape', colors: { primary: '#0a0b0c' } }))
+  writeFileSync(join(dir, 'safe.json'), JSON.stringify({ name: 'safe', colors: { primary: '#010203' } }))
+  const selection = resolveThemeSelection('file:safe', undefined)
+  assert.equal(selection?.kind, 'file')
+  assert.equal(selection?.palette.primary, '#010203')
+
+  for (const value of [
+    'file:..', 'file:.', 'file:../escape', 'file:..\\escape',
+    'file:sub/dir', 'file:sub\\dir', 'file:', 'file:a\u0000b', 'file:a\u001fb',
+  ]) {
     assert.equal(resolveThemeSelection(value, undefined), undefined,
       `a traversal/unsafe file value must not resolve: ${JSON.stringify(value)}`)
   }
-  // The ORIGINAL traversal repro, made REAL: a valid theme JSON exists at
-  // the traversal TARGET (the themes directory's PARENT), so the pre-fix
-  // code would have RESOLVED it (join(themesDir, '../escape-probe.json')
-  // exists) — the fixed code must refuse. The value is the directory-local
-  // basename shape `escape-probe-<uuid>` reached through `..`.
-  mkdirSync(customThemesDir(), { recursive: true })
-  const escapeTarget = join(dirname(customThemesDir()), `dsh-pi-tui-escape-probe-${randomUUID()}.json`)
-  writeFileSync(escapeTarget, JSON.stringify({ name: 'escape', colors: { primary: '#0a0b0c' } }))
-  try {
-    for (const name of [`../${escapeTarget.slice(dirname(customThemesDir()).length + 1, -'.json'.length)}`, `..\\${escapeTarget.slice(dirname(customThemesDir()).length + 1, -'.json'.length)}`]) {
-      assert.equal(resolveThemeSelection(`file:${name}`, undefined), undefined,
-        `a traversal value pointing at a REAL file must not resolve: ${JSON.stringify(name)}`)
-    }
-  } finally {
-    rmSync(escapeTarget, { force: true })
-  }
-  // Safe names still work end-to-end.
-  const name = `safe-${randomUUID()}`
-  const filePath = join(customThemesDir(), `${name}.json`)
-  mkdirSync(customThemesDir(), { recursive: true })
-  writeFileSync(filePath, JSON.stringify({ name, colors: { primary: '#010203' } }))
-  try {
-    const selection = resolveThemeSelection(`file:${name}`, undefined)
-    assert.ok(selection !== undefined, 'a legitimate directory-local file still resolves')
-    assert.equal(selection.kind, 'file')
-    // A symlink inside the themes directory pointing OUTSIDE it is not
-    // honored (the themes directory is the trust boundary — the probe
-    // target lives in the PARENT directory, never inside the themes dir).
-    const outside = join(dirname(customThemesDir()), `dsh-pi-tui-escape-probe-${randomUUID()}.json`)
-    writeFileSync(outside, JSON.stringify({ name: 'outside', colors: { primary: '#040506' } }))
-    const linkPath = join(customThemesDir(), `link-${randomUUID()}.json`)
-    try {
-      symlinkSync(outside, linkPath)
-      const linkName = linkPath.slice(customThemesDir().length + 1, -'.json'.length)
-      const linkSelection = resolveThemeSelection(`file:${linkName}`, undefined)
-      assert.equal(linkSelection, undefined,
-        'a symlink escaping the themes directory must not resolve')
-    } finally {
-      rmSync(linkPath, { force: true })
-      rmSync(outside, { force: true })
-    }
-  } finally {
-    rmSync(filePath, { force: true })
-  }
+
+  symlinkSync(outside, join(dir, 'link.json'))
+  assert.equal(resolveThemeSelection('file:link', undefined), undefined,
+    'a symlink to the real valid file outside the themes directory must not resolve')
 })
