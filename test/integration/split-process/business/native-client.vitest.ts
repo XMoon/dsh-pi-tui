@@ -834,44 +834,45 @@ test('qualifies the installed Native Client attachment and realm lifecycle', { t
           }
         }
 
-        // A real pending attach acquires its socket, then the caller abort must
-        // fail closed and release that socket without touching the running Host.
+        // Fence the actual mounted startup, not the earlier HTTP authentication
+        // socket. Hold the real initial list response until the caller aborts.
         const startupAbort = new AbortController()
-        const cancelledAttach = attachNativeClient({
-          dshAnchor: scene.installation.anchor,
-          profile: 'pi-tui',
-          expectedScopeId: scene.scope.scopeId,
-          expectedInstanceId: host.ready.localHost.instanceId,
-          signal: startupAbort.signal,
-        })
-        const cancelledOutcome = cancelledAttach.then(
-          () => ({ resolved: true as const }),
-          error => ({ resolved: false as const, error }),
+        const startupFetch = globalThis.fetch
+        const heldStartupList = Promise.withResolvers<void>()
+        let startupListArrived = false
+        globalThis.fetch = async (input, init) => {
+          const response = await startupFetch(input, init)
+          if (methodOf(init) === 'session/list' && !startupListArrived) {
+            startupListArrived = true
+            await heldStartupList.promise
+          }
+          return response
+        }
+        const cancelledOutcome = attach(scene, host, { signal: startupAbort.signal }).then(
+          value => ({ kind: 'ok' as const, value }),
+          error => ({ kind: 'error' as const, error }),
         )
-        let startupCancel: { code?: string; message: string; socketAcquired: boolean; socketReleased: boolean } | undefined
         try {
+          await waitFor('startup initial list response', () => startupListArrived, value => value, 20_000)
           await waitFor('startup Socket acquired', () => hasEstablishedSocket(hostPort), acquired => acquired, 30_000)
           startupAbort.abort(new Error('startup-cancel'))
-          const outcome = await cancelledOutcome
-          expect(outcome.resolved).toBe(false)
-          if (!outcome.resolved) {
-            startupCancel = {
-              code: (outcome.error as { code?: string }).code,
-              message: outcome.error instanceof Error ? outcome.error.message : String(outcome.error),
-              socketAcquired: true,
-              socketReleased: false,
-            }
+          heldStartupList.resolve()
+          const outcome = await settleWithin(cancelledOutcome, 'startup cancellation settlement', 30_000)
+          expect(outcome.kind).toBe('error')
+          if (outcome.kind === 'error') {
+            expect((outcome.error as { code?: string }).code).not.toBe('NATIVE_CLIENT_REALM_BUSY')
+            expect(outcome.error).toBeInstanceOf(Error)
+            expect((outcome.error as Error).message).toBe('remote client runtime: aborted before initial readiness')
+            expect((outcome.error as Error).cause).toBe(startupAbort.signal.reason)
           }
           await waitFor('startup Socket released', () => !hasEstablishedSocket(hostPort), released => released, 30_000)
-          if (startupCancel !== undefined) startupCancel.socketReleased = true
         } finally {
+          globalThis.fetch = startupFetch
           startupAbort.abort(new Error('startup-cancel'))
-          await cancelledOutcome
+          heldStartupList.resolve()
+          const outcome = await settleWithin(cancelledOutcome, 'startup cancellation cleanup', 30_000)
+          if (outcome.kind === 'ok') await outcome.value.close()
         }
-        expect(startupCancel?.code).not.toBe('NATIVE_CLIENT_REALM_BUSY')
-        expect(startupCancel?.message).toContain('startup-cancel')
-        expect(startupCancel?.socketAcquired).toBe(true)
-        expect(startupCancel?.socketReleased).toBe(true)
         await expect(attachNativeClient({
           dshAnchor: scene.installation.anchor,
           profile: 'pi-tui',
