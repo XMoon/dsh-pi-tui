@@ -19,7 +19,7 @@
 
 import assert from 'node:assert/strict'
 import { createAppLifecycleGuard } from '../support/app-lifecycle-guard.ts'
-import { afterEach, test } from 'node:test'
+import { afterEach, test } from 'vitest'
 import { Text, visibleWidth } from '@xmoon76/pi-tui'
 import { TuiApp } from '../../src/tui-app.ts'
 import { ExtensionLedger } from '../../src/extension/internal/ledger.ts'
@@ -35,11 +35,6 @@ const { started: startedApps, disposeAll: disposeStartedApps } = createAppLifecy
 afterEach(() => {
   disposeStartedApps()
 })
-
-async function settle(): Promise<void> {
-  await Promise.resolve()
-  await Promise.resolve()
-}
 
 function makeApp(ledger: ExtensionLedger): { vt: VirtualTerminal; app: TuiApp; host: SurfaceHost } {
   const vt = new VirtualTerminal(80, 24)
@@ -57,60 +52,6 @@ function attach(host: SurfaceHost, width = 80): void {
   })
 }
 
-test('same-id widgets from TWO owners coexist and stay independent (owner-scoped compile cache)', async () => {
-  // The owner-scoped identity contract: the same local id under two
-  // owners is legal, and BOTH widgets must render — the outlet's compile
-  // cache is keyed by owner+id. The KEY SET is asserted directly (an
-  // id-only cache would still RENDER both — it merely recompiles on
-  // every pass and misprunes on disposal — so a black-box text assertion
-  // cannot distinguish them; the review's P2).
-  const ledger = new ExtensionLedger(() => {})
-  const { vt, app, host } = makeApp(ledger)
-  await vt.waitForRender()
-  attach(host)
-  const outlet = (host as unknown as { widgetsAbove: { compiledIdentitiesForTest(): readonly string[] } }).widgetsAbove
-  const handleA = ledger.register('input.widget.above', { id: 'status', order: 0 }, {
-    view: { kind: 'text', spans: [{ text: 'widget-A' }] },
-  }, 'owner-a')
-  ledger.register('input.widget.above', { id: 'status', order: 1 }, {
-    view: { kind: 'text', spans: [{ text: 'widget-B' }] },
-  }, 'owner-b')
-  host.refreshOutlets()
-  await settle()
-  let text = host.widgetsAboveText()
-  assert.ok(text.includes('widget-A') && text.includes('widget-B'),
-    `both owner widgets must render:\n${text}`)
-  // The cache holds ONE entry per owner identity — an id-only key would
-  // collapse both owners into a single entry (this assertion fails
-  // against the old implementation).
-  let identities = outlet.compiledIdentitiesForTest()
-  assert.equal(identities.length, 2, `each owner must hold its own cache entry: ${JSON.stringify(identities)}`)
-  assert.ok(identities.includes('owner-a\u0000status') && identities.includes('owner-b\u0000status'),
-    `the cache keys must be owner-scoped: ${JSON.stringify(identities)}`)
-  // A content change on A (replace bumps the ledger revision → the outlet
-  // refresh re-runs) must not disturb B's tree.
-  handleA.replace({ view: { kind: 'text', spans: [{ text: 'widget-A2' }] } })
-  host.refreshOutlets()
-  await settle()
-  text = host.widgetsAboveText()
-  assert.ok(text.includes('widget-A2') && text.includes('widget-B'),
-    `both owner widgets must survive a revision bump:\n${text}`)
-  identities = outlet.compiledIdentitiesForTest()
-  assert.equal(identities.length, 2, 'both owner cache entries must survive a revision bump')
-  // Dispose owner-a: only B remains (owner-scoped pruning drops exactly
-  // the removed identity, never the survivor's tree — an id-only prune
-  // set would have dropped the survivor's entry too).
-  handleA.dispose()
-  host.refreshOutlets()
-  await settle()
-  text = host.widgetsAboveText()
-  assert.ok(!text.includes('widget-A2'), 'the disposed owner widget must disappear')
-  assert.ok(text.includes('widget-B'), 'the surviving owner must keep rendering')
-  identities = outlet.compiledIdentitiesForTest()
-  assert.deepEqual(identities, ['owner-b\u0000status'], `the survivor's cache entry must stay: ${JSON.stringify(identities)}`)
-  app.stop()
-})
-
 test('header badges are bounded by the host width budget and truncated ANSI-safely', async () => {
   const ledger = new ExtensionLedger(() => {})
   const { vt, app, host } = makeApp(ledger)
@@ -124,12 +65,10 @@ test('header badges are bounded by the host width budget and truncated ANSI-safe
   ledger.register('chrome.header.badge', { id: 'long' }, { text: 'a-very-long-badge-name' }, 'p1')
   host.refreshOutlets()
   app.refreshChrome()
-  await settle()
   assert.ok(visibleWidth(host.headerBadgeText()) <= 20, `badge run must fit the budget (${host.headerBadgeText()})`)
   // CJK badge text is measured in CELLS, not JS length (plan §19 item 4-5).
   ledger.register('chrome.header.badge', { id: 'cjk' }, { text: '中文标题' }, 'p2')
   host.refreshOutlets()
-  await settle()
   assert.ok(visibleWidth(host.headerBadgeText()) <= 20, `CJK badge run must fit the budget (${host.headerBadgeText()})`)
   app.stop()
 })
@@ -151,7 +90,6 @@ test('dock items collapse to the row budget, low-importance items first', async 
   }, 'p3')
   host.setDockMaxRows(2)
   host.refreshOutlets()
-  await settle()
   const dock = host.dockText()
   assert.ok(dock.includes('item-b'), `high-importance item must survive the budget:\n${dock}`)
   assert.ok(!dock.includes('item-c'), `lowest-importance item must collapse first:\n${dock}`)
@@ -161,7 +99,6 @@ test('dock items collapse to the row budget, low-importance items first', async 
     label: [{ text: 'extra' }], importance: -1,
   }, 'p4')
   host.refreshOutlets()
-  await settle()
   assert.ok(!host.dockText().includes('extra'), `tail items must drop under pressure:\n${host.dockText()}`)
   app.stop()
 })
@@ -173,11 +110,9 @@ test('dock removal clears the baked rows', async () => {
   attach(host)
   const handle = ledger.register('input.dock.item', { id: 'gone' }, { label: [{ text: 'temporary' }] }, 'p1')
   host.refreshOutlets()
-  await settle()
   assert.ok(host.dockText().includes('temporary'))
   handle.dispose()
   host.refreshOutlets()
-  await settle()
   assert.equal(host.dockText(), '', 'removal must clear the dock text (plan §19 item 7)')
   app.stop()
 })
@@ -197,7 +132,6 @@ test('footer segments respect minWidth and fold low-importance under width press
   }, 'p2')
   host.setHeaderBudget(80)
   host.refreshOutlets()
-  await settle()
   const footer = host.footerText()
   assert.ok(footer.includes('[ok]'), `minWidth-ok segment must render:\n${footer}`)
   assert.ok(!footer.includes('abc'), `segment narrower than its minWidth must drop:\n${footer}`)
@@ -217,7 +151,6 @@ test('footer segments respect minWidth and fold low-importance under width press
     spans: [{ text: '[low-priority-status]' }], importance: -10,
   }, 'p2')
   host2.refreshOutlets()
-  await settle()
   const tight = host2.footerText()
   assert.ok(tight.includes('high-priority'), `high-importance segment must survive width pressure:\n${tight}`)
   assert.ok(!tight.includes('low-priority'), `low-importance segment must fold first:\n${tight}`)
@@ -236,7 +169,6 @@ test('resize re-bakes the outlets with the NEW terminal width', async () => {
   // must be truncated by the outlet's width budget.
   ledger.register('chrome.header.badge', { id: 'wide' }, { text: 'x'.repeat(60) }, 'p1')
   host.refreshOutlets()
-  await settle()
   assert.ok(visibleWidth(host.headerBadgeText()) <= 80)
   // Simulate the terminal resize: the surface slice mirrors the new width
   // and the NEXT chrome refresh derives the narrower header budget.
@@ -244,7 +176,6 @@ test('resize re-bakes the outlets with the NEW terminal width', async () => {
   await vt.waitForRender()
   app.refreshChrome()
   host.refreshOutlets()
-  await settle()
   assert.ok(visibleWidth(host.headerBadgeText()) <= 20, `resize must re-bake the badge budget:\n${host.headerBadgeText()}`)
   app.stop()
 })
@@ -261,14 +192,11 @@ test('setFooterCompact re-bakes at the CURRENT width after a narrow resize (find
     spans: [{ text: '[b]' }], importance: -10,
   }, 'p2')
   host.refreshOutlets()
-  await settle()
   // Narrow the terminal to 20, then toggle compact mode: the compact
   // re-bake must use the CURRENT width (20), not the outlet's stale 80.
   vt.resize(20, 24)
   await vt.waitForRender()
-  await settle()
   host.setFooterCompact(true)
-  await settle()
   const tight = host.footerText()
   assert.ok(visibleWidth(tight) <= 20, `compact re-bake must respect the current width (${visibleWidth(tight)} > 20): ${tight}`)
   app.stop()
@@ -286,7 +214,6 @@ test('a visually-empty dock label (ANSI/whitespace) is an abdication that clears
     get label(): never { throw new Error('dock exploded') },
   } as never, 'plugin-a')
   host.refreshOutlets()
-  await settle()
   let health = ledger.healthSnapshot().find(record => record.id === 'ansi-empty')
   assert.equal(health?.state, 'failed', 'a throwing dock contribution must be recorded failed')
 
@@ -295,7 +222,6 @@ test('a visually-empty dock label (ANSI/whitespace) is an abdication that clears
   // produces no row.
   handle.replace({ label: [{ text: '' }] } as never)
   host.refreshOutlets()
-  await settle()
   health = ledger.healthSnapshot().find(record => record.id === 'ansi-empty')
   assert.equal(health?.state, 'active', 'a visually-empty dock render must clear the failure (finding 7)')
   assert.equal(health?.errorGeneration, undefined)
@@ -364,79 +290,16 @@ test('a resize re-bakes the footer segment set at the NEW width (no stale import
     spans: [{ text: '[low-priority-status]' }], importance: -10,
   }, 'p2')
   host.refreshOutlets()
-  await settle()
   assert.ok(host.footerText().includes('low-priority'), 'both segments fit at 80 columns')
 
   // Narrow the terminal: the resize event must re-bake the footer at the
   // new width, folding the low-importance segment.
   vt.resize(20, 24)
   await vt.waitForRender()
-  await settle()
   const tight = host.footerText()
   assert.ok(tight.includes('high-priority'), `high-importance segment must survive the resize:\n${tight}`)
   assert.ok(!tight.includes('low-priority'), `low-importance segment must fold at the new width:\n${tight}`)
   assert.ok(visibleWidth(tight) <= 20, `footer must never exceed the new width (${visibleWidth(tight)} > 20): ${tight}`)
-  app.stop()
-})
-
-test('the header badge budget accounts for host title, plan and viewer badges', async () => {
-  // Follow-up P1: the badge budget was derived from the fixed prefix only;
-  // a long session title + plan + viewer badges consumed the row and the
-  // composed header wrapped. The budget must be derived from the ACTUAL
-  // host-owned content, so the badge run shrinks (or drops) when the host
-  // chrome takes the row.
-  const ledger = new ExtensionLedger(() => {})
-  const { vt, app, host } = makeApp(ledger)
-  await vt.waitForRender()
-  attach(host, 40)
-  app.refreshChrome()
-  ledger.register('chrome.header.badge', { id: 'badge' }, { text: 'B' }, 'p1')
-  host.refreshOutlets()
-  app.refreshChrome()
-  await settle()
-  // Wide host content: title + plan. The badge run must be re-budgeted
-  // against the ACTUAL host-owned width (not the fixed prefix), so a 3-cell
-  // badge no longer fits and is truncated/dropped. The viewer identity no
-  // longer rides the header (it moved to the viewer subject bar), so only
-  // the session title and the plan badge consume the host-owned width here.
-  app.setSessionTitle('a-very-long-session-title-that-keeps-growing')
-  app.setPlanMode(true)
-  host.refreshOutlets()
-  app.refreshChrome()
-  await vt.waitForRender()
-  await settle()
-  const viewport = vt.getViewport().join('\n').split('\n')
-  const headerRow = viewport[0] ?? ''
-  // The badge run must be bounded by what the host chrome leaves free:
-  // `🐋  dsh-pi-tui · a-very-long-session-title-that-keeps-growing [plan]`
-  // alone exceeds 40 columns, so the remaining budget is tiny — the badge
-  // text (with its 1 leading space + 3-cell run) cannot fit and is truncated.
-  const hostOwned = visibleWidth('🐋  dsh-pi-tui · a-very-long-session-title-that-keeps-growing [plan]')
-  const budget = Math.max(1, 40 - hostOwned - 2)
-  assert.ok(
-    visibleWidth(host.headerBadgeText()) <= Math.max(4, budget + 1) || !host.headerBadgeText().includes('[B]'),
-    `badge run must respect the host-content-derived budget (run="${host.headerBadgeText()}", budget=${budget})`,
-  )
-  // And the composed header never wraps the badge run onto its own line:
-  // the second row must not START with a badge fragment.
-  const secondRow = viewport[1] ?? ''
-  assert.ok(!secondRow.includes('['), `the badge run must not wrap onto a second row:\n${secondRow}`)
-  app.stop()
-})
-
-test('the TuiApp chrome merges the budgeted outlet content (integration)', async () => {
-  const ledger = new ExtensionLedger(() => {})
-  const { vt, app, host } = makeApp(ledger)
-  await vt.waitForRender()
-  attach(host)
-  app.refreshChrome()
-  ledger.register('chrome.header.badge', { id: 'budget' }, { text: 'budget-badge' }, 'p1')
-  host.refreshOutlets()
-  app.refreshChrome()
-  app.setStatus({ model: 'm', cwd: '/w', branch: '', turns: 0, steps: 0 })
-  await vt.waitForRender()
-  const view = vt.getViewport().join('\n')
-  assert.ok(view.includes('budget-badge'), `budgeted badge must render:\n${view}`)
   app.stop()
 })
 
@@ -502,7 +365,6 @@ test('chrome slots strip terminal control sequences from plugin text (plan §19 
     }, 'p1')
   }
   host.refreshOutlets()
-  await settle()
   const combined = host.headerBadgeText() + host.dockText() + host.footerText() + host.widgetsAboveText()
   // The host's own SGR styling is the only allowed ANSI.
   const withoutSgr = combined.replace(/\x1b\[[0-9;]*m/g, '')

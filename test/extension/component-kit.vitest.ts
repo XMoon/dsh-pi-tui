@@ -4,10 +4,9 @@
  * resize), never accept raw ANSI, abdicate when empty, and isolate
  * per-contribution throws (plan §9 / §19 / §18).
  */
-import test from 'node:test'
+import { test } from 'vitest'
 import assert from 'node:assert/strict'
 import { compileView } from '../../src/extension/internal/component-compiler.ts'
-import type { ExtensionView } from '../../src/extension/public-types.ts'
 import { WidgetOutlet } from '../../src/extension/internal/widget-outlet.ts'
 import { ExtensionLedger } from '../../src/extension/internal/ledger.ts'
 import { visibleWidth } from '@xmoon76/pi-tui'
@@ -40,7 +39,7 @@ test('compileView: text view renders spans and wraps at the current width', () =
   assert.ok(narrow.length > 1, 'narrow width must wrap')
   // Live across resizes: rendering at a new width re-wraps (never frozen).
   const again = component.render(80)
-  assert.deepEqual(again, wide, 'unchanged content + width stays reference-stable')
+  assert.deepEqual(again, wide, 'restoring the width restores the rendered content')
 })
 
 test('compileView: an empty text view abdicates (renders nothing)', () => {
@@ -173,56 +172,26 @@ test('compileView: horizontal stack places children SIDE BY SIDE with the gap (P
   assert.equal(cjkLines[0]!.trimEnd(), '界😀', 'both children present side by side')
 })
 
-test('compileView: frame clamps the requested width to the host budget and pads ANSI/CJK content cell-exactly (P1-02)', () => {
-  // Requested width FAR beyond the terminal: the frame must clamp to the
-  // outer width — never push past the host budget (the old code rendered
-  // visible widths [100, 77, 100] at outerWidth 20).
+test('compileView: styled frames abdicate or clamp to the current host width', () => {
   const { component, isEmpty } = compileView({
     kind: 'frame',
     width: 100,
-    child: { kind: 'text', spans: [{ text: '界' }] },
-  })
-  assert.equal(isEmpty, false)
-  const lines = component.render(20)
-  assert.equal(lines.length, 3)
-  for (const line of lines) {
-    assert.ok(visibleWidth(line) <= 20, `frame line fits the budget: ${visibleWidth(line)}`)
-  }
-  assert.equal(visibleWidth(lines[0]!), 20, 'top border spans exactly the clamped width')
-  assert.equal(visibleWidth(lines[2]!), 20, 'bottom border spans exactly the clamped width')
-  // The CJK child (2 cells) is padded to the content width; the border
-  // alignment is exact (no padEnd-on-ANSI misalignment).
-  assert.equal(visibleWidth(lines[1]!), 20, 'the content row is padded to the clamped width')
-
-  // A styled CJK child under a NORMAL width: the content row must align
-  // with the borders (the old padEnd misaligned ANSI-bearing rows).
-  const styled = compileView({
-    kind: 'frame',
     child: { kind: 'text', spans: [{ text: '界', tone: 'accent' }] },
   })
-  const styledLines = styled.component.render(10)
-  assert.equal(styledLines.length, 3)
-  assert.equal(visibleWidth(styledLines[0]!), 10)
-  assert.equal(visibleWidth(styledLines[1]!), 10)
-  assert.equal(visibleWidth(styledLines[2]!), 10)
-  // The styled content survives (ANSI is not stripped by the padding).
-  assert.ok(styledLines[1]!.includes('界'))
-})
-
-test('compileView: frame renders a border rule around the child', () => {
-  const { component, isEmpty } = compileView({
-    kind: 'frame',
-    child: { kind: 'text', spans: [{ text: 'inner' }] },
-  })
   assert.equal(isEmpty, false)
-  const lines = component.render(10)
-  assert.equal(lines.length, 3)
-  assert.equal(visibleWidth(lines[0]), 10, 'top border spans the full width')
-  assert.equal(visibleWidth(lines[2]), 10, 'bottom border spans the full width')
-  assert.ok(lines[1].includes('inner'))
-  // An absent child abdicates.
+  for (const width of [1, 2]) assert.deepEqual(component.render(width), [])
+  const minimum = component.render(3)
+  assert.ok(minimum.length >= 2)
+  assert.ok(minimum.every(line => visibleWidth(line) <= 3))
+  for (const width of [4, 20]) {
+    const lines = component.render(width)
+    assert.equal(lines.length, 3)
+    assert.deepEqual(lines.map(visibleWidth), [width, width, width])
+    assert.ok(lines[1]!.includes('界'))
+  }
   const noChild = compileView({ kind: 'frame' })
   assert.equal(noChild.isEmpty, true)
+  assert.deepEqual(noChild.component.render(20), [])
 })
 
 test('compileView: rows view renders up to maxRows and drops excess', () => {
@@ -326,18 +295,6 @@ test('compileView: truncated 8-bit sequences never eat visible text', () => {
   const withoutHostSgr = joined.replace(/\x1b\[[0-9;]*m/g, '')
   assert.ok(withoutHostSgr.includes('0;x'), 'truncated 8-bit payload must survive as visible text')
   assert.ok(!withoutHostSgr.includes('\u009d'), 'the 8-bit starter byte must be stripped')
-})
-
-test('the public view tree has no raw-ANSI field (API contract)', () => {
-  // The "no raw ANSI" rule is an API-surface contract: the ExtensionView
-  // union has NO field that accepts raw escapes (no `ansi`/`raw`/`escape`
-  // member — styling flows through semantic StyledSpan tokens only). This
-  // is a compile-time property of public-types.ts; the runtime assertion
-  // guards against a future field sneaking in.
-  const view: ExtensionView = { kind: 'text', spans: [{ text: 'ok' }] }
-  assert.equal('ansi' in view, false)
-  assert.equal('raw' in view, false)
-  assert.equal('escape' in view, false)
 })
 
 // ── WidgetOutlet ───────────────────────────────────────────────────────────

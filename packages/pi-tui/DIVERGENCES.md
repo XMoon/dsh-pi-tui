@@ -2787,7 +2787,7 @@ A non-positive width must be clamped before it reaches component repeat/padding 
 #### Guarding tests
 
 - packages/pi-tui/test/tui-render.test.ts: width 0, -3, and 5 clamp behavior
-- test/frame-tiny.test.ts and narrow host render suites
+- test/extension/component-kit.vitest.ts and narrow host render suites
 
 #### Upstream comparison
 
@@ -2862,7 +2862,7 @@ Host components can produce a line one or more columns wider than a transient te
 #### Guarding tests
 
 - packages/pi-tui/test/tui-render.test.ts: overwide, styled, CJK, and reset ordering
-- test/frame-tiny.test.ts and narrow host render coverage
+- test/extension/component-kit.vitest.ts and narrow host render coverage
 
 #### Upstream comparison
 

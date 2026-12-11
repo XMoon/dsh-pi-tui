@@ -1644,5 +1644,5 @@ this section records only the seat/geometry mechanics:
   mirrors.
 
 Evidence: `test/app/task-quick-interaction.vitest.ts`,
-`test/app/task-quick-accessory.vitest.ts`, `test/app/fullscreen-widget-parity.test.ts`,
+`test/app/task-quick-accessory.vitest.ts`, `test/app/fullscreen-widget-parity.vitest.ts`,
 `test/app/surface-lifecycle-closure.vitest.ts`.

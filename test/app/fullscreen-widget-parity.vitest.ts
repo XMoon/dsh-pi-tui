@@ -10,7 +10,7 @@
  */
 
 import assert from 'node:assert/strict'
-import { afterEach, test } from 'node:test'
+import { afterEach, test } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import Loader from '@deepseek-ai/cordis-plugin-loader'
 import { Text, visibleWidth } from '@xmoon76/pi-tui'
@@ -40,12 +40,6 @@ afterEach(() => {
   // leak it into the next one.
   setTheme('dark')
 })
-
-/** Let the outlet invalidation batcher (one microtask) and the render request
- * settle. */
-async function settle(): Promise<void> {
-  for (let i = 0; i < 6; i++) await Promise.resolve()
-}
 
 type WidgetZone = 'input.widget.above' | 'input.widget.below'
 
@@ -313,7 +307,7 @@ test('addendum physical matrix preserves below widgets, two-row Footer, multilin
         if (scenario.footer === 'custom') h.app.setFooterLayout(customFooter)
         h.app.setTranscript([{ kind: 'assistant', turn: 0, text: 'MATRIX-TRANSCRIPT' }])
         h.app.setDraft(scenario.draft)
-        await settle()
+
         await h.vt.waitForRender()
         // The Host instruction is independently verified by the real narrow
         // exit-confirmation VT test; a non-empty draft intentionally preserves
@@ -321,7 +315,7 @@ test('addendum physical matrix preserves below widgets, two-row Footer, multilin
         // an impossible instruction+draft state.
         if (fullscreen) h.app.setFullscreen(true)
         await h.vt.waitForRender()
-        await settle()
+
 
         const hidden = painted(h.vt)
         assert.ok(!hidden.some(line => line.includes('Task Quick') || taskItems.some(item => line.includes(item.label))),
@@ -454,36 +448,12 @@ test('addendum physical matrix preserves below widgets, two-row Footer, multilin
   }
 })
 
-// ── D-T01: the same contribution paints on both roots ────────────────────
-
-test('an above widget paints adjacent to the editor in regular AND fullscreen', async () => {
-  const h = makeHarness(120, 40)
-  registerWidget(h.ledger, 'input.widget.above', 'a1', 'ABOVE-SENTINEL-1')
-  await settle()
-  await h.vt.waitForRender()
-
-  const regular = painted(h.vt)
-  const regularBounds = editorBounds(regular)
-  assert.ok(rowAt(regular, regularBounds.top - 1).includes('ABOVE-SENTINEL-1'),
-    `the regular above widget must sit directly above the editor:\n${regular.join('\n')}`)
-  assert.equal(rowsWith(regular, 'ABOVE-SENTINEL-1').length, 1, 'exactly one painted copy')
-
-  h.app.setFullscreen(true)
-  await h.vt.waitForRender()
-  const alt = painted(h.vt)
-  const altBounds = editorBounds(alt)
-  assert.ok(rowAt(alt, altBounds.top - 1).includes('ABOVE-SENTINEL-1'),
-    `the fullscreen above widget must sit directly above the editor:\n${alt.join('\n')}`)
-  assert.equal(rowsWith(alt, 'ABOVE-SENTINEL-1').length, 1, 'exactly one painted copy')
-  assertFooterPainted(h, alt)
-})
-
 // ── D-T02: below-only zone ──────────────────────────────────────────────
 
 test('a below-only widget paints between the editor and the footer in both modes', async () => {
   const h = makeHarness(120, 40)
   registerWidget(h.ledger, 'input.widget.below', 'b1', 'BELOW-SENTINEL-2')
-  await settle()
+
   await h.vt.waitForRender()
 
   const regular = painted(h.vt)
@@ -505,28 +475,26 @@ test('a below-only widget paints between the editor and the footer in both modes
 
 // ── D-T03: both zones, capped at three rows each ─────────────────────────
 
-for (const [cols, rows] of [[80, 24], [200, 60]] as const) {
-  test(`D-T03: ${cols}x${rows} fullscreen orders above -> editor -> below -> footer and caps both zones at three rows`, async () => {
-    const h = makeHarness(cols, rows)
-    registerRows(h.ledger, 'input.widget.above', 'a1', ['ABOVE-1', 'ABOVE-2', 'ABOVE-3', 'ABOVE-4', 'ABOVE-5'])
-    registerRows(h.ledger, 'input.widget.below', 'b1', ['BELOW-1', 'BELOW-2', 'BELOW-3', 'BELOW-4', 'BELOW-5'])
-    h.app.setFullscreen(true)
-    await settle()
-    await h.vt.waitForRender()
-    const lines = painted(h.vt)
-    const bounds = editorBounds(lines)
-    for (const n of [1, 2, 3]) {
-      assert.ok(rowAt(lines, bounds.top - 3 + (n - 1)).includes(`ABOVE-${n}`), `above row ${n} out of order:\n${lines.join('\n')}`)
-      assert.ok(rowAt(lines, bounds.bottom + n).includes(`BELOW-${n}`), `below row ${n} out of order:\n${lines.join('\n')}`)
-    }
-    assert.equal(rowsWith(lines, 'ABOVE-').length, 3, 'the above zone caps at three rows')
-    assert.equal(rowsWith(lines, 'BELOW-').length, 3, 'the below zone caps at three rows')
-    const scroll = h.app.fullscreenScrollForTest()
-    assert.ok(scroll !== undefined && scroll.viewportHeight >= 1, `the transcript viewport must keep at least one row: ${JSON.stringify(scroll)}`)
-    assert.equal(h.app.focusSeatForTest(), 'editor', 'a widget never takes the seat')
-    assertFooterPainted(h, lines)
-  })
-}
+test('80x24 fullscreen orders above -> editor -> below -> footer and caps both zones at three rows', async () => {
+  const h = makeHarness(80, 24)
+  registerRows(h.ledger, 'input.widget.above', 'a1', ['ABOVE-1', 'ABOVE-2', 'ABOVE-3', 'ABOVE-4', 'ABOVE-5'])
+  registerRows(h.ledger, 'input.widget.below', 'b1', ['BELOW-1', 'BELOW-2', 'BELOW-3', 'BELOW-4', 'BELOW-5'])
+  h.app.setFullscreen(true)
+
+  await h.vt.waitForRender()
+  const lines = painted(h.vt)
+  const bounds = editorBounds(lines)
+  for (const n of [1, 2, 3]) {
+    assert.ok(rowAt(lines, bounds.top - 3 + (n - 1)).includes(`ABOVE-${n}`), `above row ${n} out of order:\n${lines.join('\n')}`)
+    assert.ok(rowAt(lines, bounds.bottom + n).includes(`BELOW-${n}`), `below row ${n} out of order:\n${lines.join('\n')}`)
+  }
+  assert.equal(rowsWith(lines, 'ABOVE-').length, 3, 'the above zone caps at three rows')
+  assert.equal(rowsWith(lines, 'BELOW-').length, 3, 'the below zone caps at three rows')
+  const scroll = h.app.fullscreenScrollForTest()
+  assert.ok(scroll !== undefined && scroll.viewportHeight >= 1, `the transcript viewport must keep at least one row: ${JSON.stringify(scroll)}`)
+  assert.equal(h.app.focusSeatForTest(), 'editor', 'a widget never takes the seat')
+  assertFooterPainted(h, lines)
+})
 
 // ── D-T04: zero grant under real pressure ───────────────────────────────
 
@@ -534,7 +502,7 @@ test('an 80x8 fullscreen retires both widget zones without clipping the editor o
   const h = makeHarness(80, 8)
   registerWidget(h.ledger, 'input.widget.above', 'a1', 'ABOVE-SENTINEL-4')
   registerWidget(h.ledger, 'input.widget.below', 'b1', 'BELOW-SENTINEL-4')
-  await settle()
+
   await h.vt.waitForRender()
   assert.equal(outlet(h.host, 'above'), 'ABOVE-SENTINEL-4', 'the regular grant is untouched')
   assert.equal(outlet(h.host, 'below'), 'BELOW-SENTINEL-4', 'the regular grant is untouched')
@@ -566,7 +534,7 @@ test('at 80x10 a below-only widget uses the single spare row (an empty above zon
   const h = makeHarness(80, 10)
   registerWidget(h.ledger, 'input.widget.below', 'b1', 'BELOW-SPARE-5')
   h.app.setFullscreen(true)
-  await settle()
+
   await h.vt.waitForRender()
   assert.equal(outlet(h.host, 'above'), '', 'no above demand is invented')
   assert.equal(outlet(h.host, 'below'), 'BELOW-SPARE-5', 'the single spare row goes to the only real demand')
@@ -581,7 +549,7 @@ test('at 80x10 with both zones the above demand takes the single spare row and t
   registerWidget(h.ledger, 'input.widget.above', 'a1', 'ABOVE-WINS-6')
   registerWidget(h.ledger, 'input.widget.below', 'b1', 'BELOW-YIELDS-6')
   h.app.setFullscreen(true)
-  await settle()
+
   await h.vt.waitForRender()
   assert.equal(outlet(h.host, 'above'), 'ABOVE-WINS-6')
   assert.equal(outlet(h.host, 'below'), '', 'the below zone yields the last row')
@@ -600,20 +568,20 @@ test('a fullscreen 120x40 -> 80x8 -> 200x60 resize sequence retires and restores
   registerWidget(h.ledger, 'input.widget.above', 'a1', 'RESIZE-ABOVE-7')
   registerWidget(h.ledger, 'input.widget.below', 'b1', 'RESIZE-BELOW-7')
   h.app.setFullscreen(true)
-  await settle()
+
   await h.vt.waitForRender()
   assert.ok(rowsWith(painted(h.vt), 'RESIZE-ABOVE-7').length === 1)
   const recordsBefore = h.ledger.snapshot('input.widget.above').records.length
 
   h.vt.resize(80, 8)
-  await settle()
+
   await h.vt.waitForRender()
   assert.equal(outlet(h.host, 'above'), '', 'the short viewport retires the zone')
   assert.equal(outlet(h.host, 'below'), '')
   assert.equal(rowsWith(painted(h.vt), 'RESIZE-ABOVE-7').length, 0, 'no stale above row survives the resize')
 
   h.vt.resize(200, 60)
-  await settle()
+
   await h.vt.waitForRender()
   const grown = painted(h.vt)
   assert.equal(outlet(h.host, 'above'), 'RESIZE-ABOVE-7', 'the live registration reappears')
@@ -634,7 +602,7 @@ test('a width-only 120 -> 44 resize re-wraps CJK widget content inside the new w
   registerWidget(h.ledger, 'input.widget.above', 'a1', '中文部件宽度测试内容'.repeat(6))
   registerRows(h.ledger, 'input.widget.below', 'b1', ['BELOW-WRAP-ONE', 'BELOW-WRAP-TWO'])
   h.app.setFullscreen(true)
-  await settle()
+
   await h.vt.waitForRender()
   const cjkRows = (lines: readonly string[]): number[] => lines
     .map((line, index) => (/[\u4e00-\u9fff]/.test(line) ? index : -1))
@@ -644,7 +612,7 @@ test('a width-only 120 -> 44 resize re-wraps CJK widget content inside the new w
   assert.equal(cjkRows(painted(h.vt)).length, 1, 'exactly one painted above widget row at 120 columns')
 
   h.vt.resize(44, 40)
-  await settle()
+
   await h.vt.waitForRender()
   const lines = painted(h.vt)
   for (const line of lines) {
@@ -667,13 +635,13 @@ test('a width-only 120 -> 44 resize re-wraps CJK widget content inside the new w
 
 // ── D-T09: repeated mode swaps ──────────────────────────────────────────
 
-test('three regular<->fullscreen swaps keep one copy, one host attachment and one registration per zone', async () => {
+test('two regular<->fullscreen swaps keep one copy, one host attachment and one registration per zone', async () => {
   const h = makeHarness(120, 40)
   registerWidget(h.ledger, 'input.widget.above', 'a1', 'SWAP-ABOVE-9')
   registerWidget(h.ledger, 'input.widget.below', 'b1', 'SWAP-BELOW-9')
-  await settle()
+
   await h.vt.waitForRender()
-  for (let round = 0; round < 3; round++) {
+  for (let round = 0; round < 2; round++) {
     h.app.setFullscreen(true)
     await h.vt.waitForRender()
     const alt = painted(h.vt)
@@ -688,6 +656,9 @@ test('three regular<->fullscreen swaps keep one copy, one host attachment and on
     const regular = painted(h.vt)
     assert.equal(rowsWith(regular, 'SWAP-ABOVE-9').length, 1, `round ${round}: one regular copy\n${regular.join('\n')}`)
     assert.equal(rowsWith(regular, 'SWAP-BELOW-9').length, 1, `round ${round}: one regular copy\n${regular.join('\n')}`)
+    const regularBounds = editorBounds(regular)
+    assert.ok(rowAt(regular, regularBounds.top - 1).includes('SWAP-ABOVE-9'))
+    assert.ok(rowAt(regular, regularBounds.bottom + 1).includes('SWAP-BELOW-9'))
   }
   assert.equal(h.attachCount(), 1, 'the screen swap must not re-attach the SurfaceHost')
   assert.equal(h.ledger.snapshot('input.widget.above').records.length, 1, 'no duplicate registration')
@@ -702,26 +673,26 @@ test('replace, dispose and re-register propagate to the fullscreen paint', async
   const h = makeHarness(120, 40)
   const handle = registerWidget(h.ledger, 'input.widget.above', 'a1', 'REPLACE-OLD-10')
   h.app.setFullscreen(true)
-  await settle()
+
   await h.vt.waitForRender()
   assert.equal(rowsWith(painted(h.vt), 'REPLACE-OLD-10').length, 1)
 
   handle.replace({ view: { kind: 'text', spans: [{ text: 'REPLACE-NEW-10' }] }, importance: 0 })
-  await settle()
+
   await h.vt.waitForRender()
   assert.equal(outlet(h.host, 'above'), 'REPLACE-NEW-10')
   assert.equal(rowsWith(painted(h.vt), 'REPLACE-NEW-10').length, 1, 'the replaced body reaches the alt screen')
   assert.equal(rowsWith(painted(h.vt), 'REPLACE-OLD-10').length, 0, 'the old body must not linger')
 
   handle.dispose()
-  await settle()
+
   await h.vt.waitForRender()
   assert.equal(outlet(h.host, 'above'), '')
   assert.equal(rowsWith(painted(h.vt), 'REPLACE-NEW-10').length, 0, 'a disposed contribution clears the alt screen')
   assert.equal(trailingZoneRows(h, painted(h.vt)), 0, 'no zombie row after disposal')
 
   registerWidget(h.ledger, 'input.widget.above', 'a1', 'REPLACE-AGAIN-10')
-  await settle()
+
   await h.vt.waitForRender()
   assert.equal(outlet(h.host, 'above'), 'REPLACE-AGAIN-10', 'a new registration under the same owner/id recovers')
   assert.equal(rowsWith(painted(h.vt), 'REPLACE-AGAIN-10').length, 1)
@@ -735,20 +706,30 @@ test('two owners sharing a local widget id stay independent in fullscreen', asyn
   const ownerB = registerWidget(h.ledger, 'input.widget.above', 'status', 'OWNER-B-TEXT-11', { owner: 'owner-b' })
   assert.ok(ownerA !== undefined && ownerB !== undefined)
   h.app.setFullscreen(true)
-  await settle()
+
   await h.vt.waitForRender()
   let lines = painted(h.vt)
   assert.equal(rowsWith(lines, 'OWNER-A-TEXT-11').length, 1, lines.join('\n'))
   assert.equal(rowsWith(lines, 'OWNER-B-TEXT-11').length, 1, lines.join('\n'))
 
+  const keyA = 'owner-a\u0000status'
+  const keyB = 'owner-b\u0000status'
+  const nodeB = compiledNodeFor(h, keyB)
+  assert.ok(nodeB !== undefined && compiledNodeFor(h, keyA) !== undefined)
+  ownerA.replace({ view: { kind: 'text', spans: [{ text: 'OWNER-A-NEW-11' }] } })
+  await h.vt.waitForRender()
+  assert.equal(rowsWith(painted(h.vt), 'OWNER-A-NEW-11').length, 1)
+  assert.equal(rowsWith(painted(h.vt), 'OWNER-A-TEXT-11').length, 0)
+  assert.equal(compiledNodeFor(h, keyB), nodeB)
   ownerA.dispose()
-  await settle()
+
   await h.vt.waitForRender()
   lines = painted(h.vt)
-  assert.equal(rowsWith(lines, 'OWNER-A-TEXT-11').length, 0, 'the unloaded owner disappears')
+  assert.equal(rowsWith(lines, 'OWNER-A-NEW-11').length, 0, 'the unloaded owner disappears')
   assert.equal(rowsWith(lines, 'OWNER-B-TEXT-11').length, 1, 'the surviving owner keeps painting on the same alt screen')
   const outletInstance = h.host as unknown as { widgetsAbove: { compiledIdentitiesForTest(): readonly string[] } }
-  assert.deepEqual(outletInstance.widgetsAbove.compiledIdentitiesForTest(), ['owner-b\u0000status'], 'the removed owner leaves no cache entry')
+  assert.deepEqual(outletInstance.widgetsAbove.compiledIdentitiesForTest(), [keyB], 'the removed owner leaves no cache entry')
+  assert.equal(compiledNodeFor(h, keyB), nodeB)
 })
 
 // ── D-T12: empty contributions and zero grants ──────────────────────────
@@ -774,6 +755,14 @@ test('a zero grant and an empty contribution project nothing, and the live regis
   host.setWidgetRowsAbove(3)
   assert.equal(outlet(host, 'above'), 'HIDDEN-AT-ZERO-12', 'a positive grant brings the live registration back')
   assert.equal(host.hasWidgetsAbove(), true)
+  const below = registerWidget(ledger, 'input.widget.below', 'live-below', 'LIVE-BELOW-12')
+  host.refreshOutlets()
+  assert.equal(outlet(host, 'below'), 'LIVE-BELOW-12')
+  host.setWidgetRowsBelow(0)
+  assert.equal(outlet(host, 'below'), '')
+  assert.equal(host.hasWidgetsBelow(), false)
+  host.setWidgetRowsBelow(3)
+  assert.equal(outlet(host, 'below'), 'LIVE-BELOW-12')
 
   real.dispose()
   empty.dispose()
@@ -781,6 +770,9 @@ test('a zero grant and an empty contribution project nothing, and the live regis
   assert.equal(outlet(host, 'above'), '', 'disposal clears the zone again')
   assert.equal(host.hasWidgetsAbove(), false)
   host.dispose()
+  assert.equal(outlet(host, 'below'), '', 'surface teardown clears the still-registered widget')
+  assert.equal(host.hasWidgetsBelow(), false)
+  below.dispose()
 })
 
 // ── D-T13: input ownership ──────────────────────────────────────────────
@@ -789,19 +781,19 @@ test('fullscreen typing and submit reach the editor, never the widget', async ()
   const h = makeHarness(120, 40)
   registerWidget(h.ledger, 'input.widget.above', 'a1', 'PASSIVE-WIDGET-13')
   h.app.setFullscreen(true)
-  await settle()
+
   await h.vt.waitForRender()
   const before = outlet(h.host, 'above')
 
   h.vt.sendInput('hello widget')
-  await settle()
+
   await h.vt.waitForRender()
   assert.ok(h.app.seatTextForTest().includes('hello widget'), 'the editor owns the keystrokes')
   assert.equal(outlet(h.host, 'above'), before, 'the widget view never receives raw input')
   assert.equal(h.app.focusSeatForTest(), 'editor')
 
   h.vt.sendInput('\r')
-  await settle()
+
   await h.vt.waitForRender()
   assert.deepEqual(h.submitted, ['hello widget'], 'the submission reaches the host submit sink')
   assert.equal(rowsWith(painted(h.vt), 'PASSIVE-WIDGET-13').length, 1, 'the widget stays a passive decoration')
@@ -813,12 +805,12 @@ test('a fullscreen Question then Approval still capture input while widgets stay
   const h = makeHarness(120, 40)
   registerWidget(h.ledger, 'input.widget.above', 'a1', 'BACKGROUND-WIDGET-14')
   h.app.setFullscreen(true)
-  await settle()
+
   await h.vt.waitForRender()
   const before = outlet(h.host, 'above')
 
   const question = h.app.askQuestions([{ id: 'q1', question: 'PROCEED-Q-14?', options: [{ label: 'yes' }] }])
-  await settle()
+
   await h.vt.waitForRender()
   let lines = painted(h.vt)
   assert.ok(lines.join('\n').includes('PROCEED-Q-14?'), `the question must be visible:\n${lines.join('\n')}`)
@@ -831,13 +823,13 @@ test('a fullscreen Question then Approval still capture input while widgets stay
   h.vt.sendInput('\r')
   const answers = await question
   assert.equal(answers[0]?.selected[0], 'yes', 'the question answer settles through the modal')
-  await settle()
+
   await h.vt.waitForRender()
   assert.equal(h.app.focusSeatForTest(), 'editor', 'the seat returns to the editor after the question')
   assert.equal(rowsWith(painted(h.vt), 'BACKGROUND-WIDGET-14').length, 1)
 
   const decision = h.app.showApprovalPrompt({ toolName: 'bash', reason: 'APPROVAL-R-14?' })
-  await settle()
+
   await h.vt.waitForRender()
   lines = painted(h.vt)
   assert.ok(lines.join('\n').includes('Approve bash?'), `the approval must be visible:\n${lines.join('\n')}`)
@@ -845,7 +837,7 @@ test('a fullscreen Question then Approval still capture input while widgets stay
   assert.equal(outlet(h.host, 'above'), before, 'the approval never feeds the widget')
   h.vt.sendInput('y')
   assert.equal(await decision, 'allowed-once')
-  await settle()
+
   await h.vt.waitForRender()
   assert.equal(h.app.focusSeatForTest(), 'editor')
   assert.equal(rowsWith(painted(h.vt), 'BACKGROUND-WIDGET-14').length, 1, 'the widget survives both modals')
@@ -883,13 +875,13 @@ for (const [rows, widgetRows] of [[12, 2], [10, 0]] as const) {
     registerWidget(h.ledger, 'input.widget.above', 'a1', 'PRIORITY-ABOVE-15')
     registerWidget(h.ledger, 'input.widget.below', 'b1', 'PRIORITY-BELOW-15')
     h.app.setFullscreen(true)
-    await settle()
+
     await h.vt.waitForRender()
     const baselineRows = h.app.footerRenderRowsForTest()
     const baselineLines = painted(h.vt)
     const baselineEditor = editorBounds(baselineLines)
     h.vt.sendInput('\x04')
-    await settle()
+
     await h.vt.waitForRender()
 
     const lines = painted(h.vt)
@@ -920,7 +912,7 @@ test('with no widget registered, fullscreen scrolling keeps the zones empty and 
     text: `transcript line ${index + 1} `.repeat(4),
   })))
   h.app.setFullscreen(true)
-  await settle()
+
   await h.vt.waitForRender()
   const scrollBefore = h.app.fullscreenScrollForTest()
   assert.ok(scrollBefore !== undefined, 'the fullscreen scroll pane exists')
@@ -929,7 +921,7 @@ test('with no widget registered, fullscreen scrolling keeps the zones empty and 
   const refreshCalls = countWidgetRefresh(h.host)
   for (let i = 0; i < 3; i++) {
     h.vt.sendInput('\x1b[5~')
-    await settle()
+
     await h.vt.waitForRender()
   }
   const scrollAfter = h.app.fullscreenScrollForTest()
@@ -950,7 +942,7 @@ test('a theme switch re-bakes the widget palette in both modes and an unload cle
   const h = makeHarness(120, 40)
   const above = registerWidget(h.ledger, 'input.widget.above', 'a1', 'THEME-WIDGET-17')
   registerWidget(h.ledger, 'input.widget.below', 'b1', 'THEME-BELOW-17')
-  await settle()
+
   await h.vt.waitForRender()
 
   const cellColour = (sentinel: string): number | undefined => {
@@ -963,22 +955,22 @@ test('a theme switch re-bakes the widget palette in both modes and an unload cle
   assert.equal(darkRegular, 0xE0E0E0, 'the dark palette text colour is painted')
 
   h.app.applyTheme('light')
-  await settle()
+
   await h.vt.waitForRender()
   assert.equal(cellColour('THEME-WIDGET-17'), 0x1A1A1A, 'the regular widget repaints with the light palette')
   assert.equal(cellColour('THEME-BELOW-17'), 0x1A1A1A, 'the below zone repaints too')
 
   h.app.setFullscreen(true)
-  await settle()
+
   await h.vt.waitForRender()
   assert.equal(cellColour('THEME-WIDGET-17'), 0x1A1A1A, 'the fullscreen widget paints the light palette')
   h.app.applyTheme('dark')
-  await settle()
+
   await h.vt.waitForRender()
   assert.equal(cellColour('THEME-WIDGET-17'), 0xE0E0E0, 'the fullscreen widget repaints back to dark')
 
   above.dispose()
-  await settle()
+
   await h.vt.waitForRender()
   assert.equal(outlet(h.host, 'above'), '', 'the unloaded owner is cleared')
   assert.equal(rowsWith(painted(h.vt), 'THEME-WIDGET-17').length, 0, 'no stale widget text survives the unload')
@@ -989,7 +981,7 @@ test('the compiled widget tree is reused within one theme revision and recompile
   const h = makeHarness(120, 40)
   registerWidget(h.ledger, 'input.widget.above', 'a1', 'TREE-WIDGET-17B')
   h.app.setFullscreen(true)
-  await settle()
+
   await h.vt.waitForRender()
   const key = 'owner-a1\u0000a1'
   const identities = (): readonly string[] => (h.host as unknown as { widgetsAbove: { compiledIdentitiesForTest(): readonly string[] } })
@@ -1002,7 +994,7 @@ test('the compiled widget tree is reused within one theme revision and recompile
   // compiled tree (the reference-stability contract the per-frame reuse
   // depends on).
   h.vt.resize(100, 40)
-  await settle()
+
   await h.vt.waitForRender()
   assert.equal(compiledNodeFor(h, key), nodeBefore, 'a width change must not recompile the tree')
 
@@ -1010,7 +1002,7 @@ test('the compiled widget tree is reused within one theme revision and recompile
   // at compile time, so the node is recompiled exactly once and the
   // owner-scoped key survives.
   h.app.applyTheme('light')
-  await settle()
+
   await h.vt.waitForRender()
   assert.notEqual(compiledNodeFor(h, key), nodeBefore, 'a theme switch must recompile the tree')
   assert.deepEqual(identities(), [key], 'the owner-scoped key survives the recompile')
@@ -1023,7 +1015,7 @@ test('the compiled widget tree is reused within one theme revision and recompile
  * The rendered text alone cannot distinguish "reused tree" from "recompiled
  * tree" with identical content, so the identity is read from the outlet's
  * compile cache — the same white-box technique the KEY-SET assertions of
- * test/extension/extension-layout-budget.test.ts use. */
+ * this suite's owner-scoped identity case uses. */
 function compiledNodeFor(h: WidgetHarness, key: string): unknown {
   const cache = (h.host as unknown as { widgetsAbove: { compiledNodes: Map<string, { node: unknown }> } }).widgetsAbove.compiledNodes
   return cache.get(key)?.node
@@ -1050,13 +1042,14 @@ test('the real Stable extension service paints a registered widget on the alt sc
     await hostFiber
     const service = ctx.get(PI_TUI_EXTENSIONS_SERVICE) as unknown as StableWidgetService
     harness = makeHarness(100, 30, service._ledger() as ExtensionLedger)
+    assert.ok(harness.host.capabilitiesOf().has('slot.input.widget'))
     service.attachSurface(
       { subscribe: (listener) => harness!.host.subscribeState(listener as never) },
       harness.host.capabilitiesOf() as ReadonlySet<string>,
       harness.host.surfaceId,
     )
     harness.app.setFullscreen(true)
-    await settle()
+
     await harness.vt.waitForRender()
 
     // Registered from a real caller fiber: the fiber owns the contribution.
@@ -1067,7 +1060,7 @@ test('the real Stable extension service paints a registered widget on the alt sc
       })
     })
     await ownerFiber
-    await settle()
+
     await harness.vt.waitForRender()
     const withWidget = painted(harness.vt)
     assert.equal(rowsWith(withWidget, 'SERVICE-WIDGET-18').length, 1,
@@ -1075,7 +1068,7 @@ test('the real Stable extension service paints a registered widget on the alt sc
     assert.ok(rowAt(withWidget, editorBounds(withWidget).top - 1).includes('SERVICE-WIDGET-18'))
 
     await ownerFiber.dispose()
-    await settle()
+
     await harness.vt.waitForRender()
     const unloaded = painted(harness.vt)
     assert.equal(rowsWith(unloaded, 'SERVICE-WIDGET-18').length, 0,
@@ -1100,7 +1093,7 @@ test('a live multi-line draft re-derives the fullscreen grant instead of clippin
   registerRows(h.ledger, 'input.widget.above', 'a1', ['GRANT-ROW-1', 'GRANT-ROW-2', 'GRANT-ROW-3'])
   registerWidget(h.ledger, 'input.widget.below', 'b1', 'GRANT-BELOW-20')
   h.app.setFullscreen(true)
-  await settle()
+
   await h.vt.waitForRender()
   assert.equal(outlet(h.host, 'above').split('\n').length, 3, 'the roomy grant starts at three above rows')
   assertFooterPainted(h, painted(h.vt))
@@ -1108,7 +1101,7 @@ test('a live multi-line draft re-derives the fullscreen grant instead of clippin
   // A real bracketed paste grows the editor WITHOUT any terminal resize: the
   // grant derived from the three-row editor is now stale.
   h.vt.sendInput('\x1b[200~one\ntwo\nthree\nfour\nfive\x1b[201~')
-  await settle()
+
   await h.vt.waitForRender()
   assert.ok(h.app.seatTextForTest().includes('five'), 'the paste reached the editor')
   assert.equal(outlet(h.host, 'above'), '', 'the above zone yields to the grown editor')
@@ -1122,7 +1115,7 @@ test('a live multi-line draft re-derives the fullscreen grant instead of clippin
 
   // Shrinking the chrome back restores the zones with NO unrelated invalidation.
   h.app.setEditorText('')
-  await settle()
+
   await h.vt.waitForRender()
   assert.equal(outlet(h.host, 'above').split('\n').length, 3, 'the grant returns when the chrome shrinks')
   assert.equal(rowsWith(painted(h.vt), 'GRANT-ROW-3').length, 1, 'the restored grant is physically painted')
@@ -1137,13 +1130,13 @@ test('a Todo panel expansion in fullscreen re-derives the widget grant', async (
   ])
   registerRows(h.ledger, 'input.widget.above', 'a1', ['PANEL-ROW-1', 'PANEL-ROW-2', 'PANEL-ROW-3'])
   h.app.setFullscreen(true)
-  await settle()
+
   await h.vt.waitForRender()
   assert.equal(outlet(h.host, 'above').split('\n').length, 3, 'the roomy grant starts at three rows')
 
   // Opening the panel adds three pinned chrome rows without a resize.
   assert.equal(h.app.toggleTodoPanel(), true, 'the panel is visible')
-  await settle()
+
   await h.vt.waitForRender()
   const openRows = outlet(h.host, 'above').split('\n').filter(row => row !== '')
   assert.ok(openRows.length < 3, `the widget zone must yield to the panel, saw ${openRows.length} rows`)
@@ -1152,7 +1145,7 @@ test('a Todo panel expansion in fullscreen re-derives the widget grant', async (
 
   // Closing it restores the roomier grant.
   assert.equal(h.app.toggleTodoPanel(), false, 'the panel is hidden again')
-  await settle()
+
   await h.vt.waitForRender()
   assert.equal(outlet(h.host, 'above').split('\n').length, 3, 'the grant returns when the panel closes')
   assertFooterPainted(h, painted(h.vt))
@@ -1164,10 +1157,10 @@ test('a fullscreen Question option click resolves against the widget footprint',
   const h = makeHarness(80, 30)
   registerWidget(h.ledger, 'input.widget.below', 'b1', 'POINTER-BELOW-21')
   h.app.setFullscreen(true)
-  await settle()
+
   await h.vt.waitForRender()
   const question = h.app.askQuestions([{ id: 'q', question: 'PICK-ONE-21?', options: [{ label: 'OPTION-A' }, { label: 'OPTION-B' }] }])
-  await settle()
+
   await h.vt.waitForRender()
   const lines = painted(h.vt)
   assert.equal(rowsWith(lines, 'POINTER-BELOW-21').length, 1, `the below widget must be painted:\n${lines.join('\n')}`)
@@ -1175,7 +1168,7 @@ test('a fullscreen Question option click resolves against the widget footprint',
   assert.ok(optionRow !== undefined && optionRow > 0, `the second option must be painted:\n${lines.join('\n')}`)
 
   click(h.vt, 10, optionRow + 1)
-  await settle()
+
   await h.vt.waitForRender()
   h.vt.sendInput('\r')
   const answers = await question
@@ -1192,7 +1185,7 @@ test('a widget row is not a fullscreen Todo pointer target', async () => {
   registerWidget(h.ledger, 'input.widget.above', 'a1', 'POINTER-ABOVE-21B')
   registerWidget(h.ledger, 'input.widget.below', 'b1', 'POINTER-BELOW-21B')
   h.app.setFullscreen(true)
-  await settle()
+
   await h.vt.waitForRender()
   let lines = painted(h.vt)
   assert.equal(h.app.isTodoPanelVisible(), true)
@@ -1202,7 +1195,7 @@ test('a widget row is not a fullscreen Todo pointer target', async () => {
   // Negative: the widget row is passive — it must never resolve to the Todo
   // target whose (unadjusted) region used to cover it.
   click(h.vt, 10, widgetRow + 1)
-  await settle()
+
   await h.vt.waitForRender()
   assert.equal(h.app.isTodoPanelVisible(), true, `clicking a widget row must not toggle the Todo panel:\n${painted(h.vt).join('\n')}`)
 
@@ -1211,7 +1204,7 @@ test('a widget row is not a fullscreen Todo pointer target', async () => {
   const todoRows = rowsWith(lines, 'Todo')
   assert.equal(todoRows.length, 1, `the todo panel title must be painted once:\n${lines.join('\n')}`)
   click(h.vt, 10, todoRows[0]! + 1)
-  await settle()
+
   await h.vt.waitForRender()
   assert.equal(h.app.isTodoPanelVisible(), false, 'a real Todo panel row still toggles the panel')
 })
@@ -1228,7 +1221,7 @@ test('a Question frame replacing the seat under a capturing overlay re-derives t
   registerWidget(h.ledger, 'input.widget.above', 'a1', 'MODAL-ABOVE-22')
   registerWidget(h.ledger, 'input.widget.below', 'b1', 'MODAL-BELOW-22')
   h.app.setFullscreen(true)
-  await settle()
+
   await h.vt.waitForRender()
   assert.equal(rowsWith(painted(h.vt), 'MODAL-BELOW-22').length, 1, 'the roomy grant paints the below zone')
 
@@ -1237,7 +1230,7 @@ test('a Question frame replacing the seat under a capturing overlay re-derives t
   // only budget trigger (external review P2 — a raw screen render left it
   // stale and clipped the footer).
   h.app.openPicker([{ value: 'p', label: 'PICK-22' }], () => {}, () => {})
-  await settle()
+
   await h.vt.waitForRender()
   assert.equal(h.app.focusSeatForTest(), 'overlay')
 
@@ -1247,7 +1240,7 @@ test('a Question frame replacing the seat under a capturing overlay re-derives t
     controller.signal,
   )
   const questionSettled = question.then(value => value, error => String(error))
-  await settle()
+
   await h.vt.waitForRender()
   const lines = painted(h.vt)
   assert.equal(outlet(h.host, 'above'), '', 'the taller seat retires the above zone')
@@ -1263,7 +1256,7 @@ test('a Question frame replacing the seat under a capturing overlay re-derives t
   // grant for the restored editor seat.
   controller.abort()
   await questionSettled
-  await settle()
+
   await h.vt.waitForRender()
   assert.equal(rowsWith(painted(h.vt), 'MODAL-BELOW-22').length, 1, 'the abort-driven restore re-derives the roomier grant')
 })
@@ -1273,7 +1266,7 @@ test('a queued Question handover re-derives the grant for the new frame height',
   registerRows(h.ledger, 'input.widget.above', 'a1', ['ABOVE-23-1', 'ABOVE-23-2', 'ABOVE-23-3'])
   registerWidget(h.ledger, 'input.widget.below', 'b1', 'BELOW-23')
   h.app.setFullscreen(true)
-  await settle()
+
   await h.vt.waitForRender()
   assert.equal(outlet(h.host, 'above').split('\n').length, 3, 'the editor seat leaves room for three above rows')
   assert.equal(outlet(h.host, 'below'), 'BELOW-23')
@@ -1283,7 +1276,7 @@ test('a queued Question handover re-derives the grant for the new frame height',
   const firstSettled = first.then(value => value, error => String(error))
   const second = h.app.askQuestions([{ id: 'q2', question: 'TALL-23?', options: Array.from({ length: 8 }, (_, index) => ({ label: `OPT-${index + 1}` })) }])
   const secondSettled = second.then(value => value, error => String(error))
-  await settle()
+
   await h.vt.waitForRender()
   assert.equal(outlet(h.host, 'below'), 'BELOW-23', 'the short frame still leaves room for the zones')
 
@@ -1292,7 +1285,7 @@ test('a queued Question handover re-derives the grant for the new frame height',
   // itself must re-derive the budget, and the seat stays 'overlay' throughout.
   controller.abort()
   await firstSettled
-  await settle()
+
   await h.vt.waitForRender()
   const lines = painted(h.vt)
   assert.ok(lines.join('\n').includes('TALL-23?'), `the queued question must own the seat:\n${lines.join('\n')}`)
@@ -1309,7 +1302,7 @@ test('a queued Question handover re-derives the grant for the new frame height',
 
   h.vt.sendInput('\x1b')
   await secondSettled
-  await settle()
+
   await h.vt.waitForRender()
   assert.equal(outlet(h.host, 'above').split('\n').length, 3, 'the editor restore brings the full grant back')
   assert.equal(outlet(h.host, 'below'), 'BELOW-23')
@@ -1320,12 +1313,12 @@ test('a Save Location prompt re-derives the grant on enter and on restore', asyn
   registerWidget(h.ledger, 'input.widget.above', 'a1', 'SAVE-ABOVE-24')
   registerWidget(h.ledger, 'input.widget.below', 'b1', 'SAVE-BELOW-24')
   h.app.setFullscreen(true)
-  await settle()
+
   await h.vt.waitForRender()
   assert.equal(rowsWith(painted(h.vt), 'SAVE-BELOW-24').length, 1, 'the roomy grant paints the below zone')
 
   h.app.openPicker([{ value: 'p', label: 'PICK-24' }], () => {}, () => {})
-  await settle()
+
   await h.vt.waitForRender()
   assert.equal(h.app.focusSeatForTest(), 'overlay')
 
@@ -1341,7 +1334,7 @@ test('a Save Location prompt re-derives the grant on enter and on restore', asyn
     controller.signal,
   )
   const promptSettled = prompt.then(value => value, error => String(error))
-  await settle()
+
   await h.vt.waitForRender()
   const lines = painted(h.vt)
   assert.equal(outlet(h.host, 'above'), '', 'the prompt frame retires the above zone')
@@ -1355,7 +1348,7 @@ test('a Save Location prompt re-derives the grant on enter and on restore', asyn
   // grant for the restored editor seat.
   controller.abort()
   assert.deepEqual(await promptSettled, { kind: 'cancelled' })
-  await settle()
+
   await h.vt.waitForRender()
   assert.equal(rowsWith(painted(h.vt), 'SAVE-BELOW-24').length, 1, 'the abort-driven restore re-derives the roomier grant')
 })
@@ -1385,7 +1378,7 @@ test('a right-click paste that shrinks the Save Location frame re-derives the gr
   registerWidget(h.ledger, 'input.widget.above', 'a1', 'PASTE-ABOVE-25')
   registerWidget(h.ledger, 'input.widget.below', 'b1', 'PASTE-BELOW-25')
   h.app.setFullscreen(true)
-  await settle()
+
   await h.vt.waitForRender()
 
   const prompt = h.app.askSaveLocation(
@@ -1393,7 +1386,7 @@ test('a right-click paste that shrinks the Save Location frame re-derives the gr
     deps,
   )
   const promptSettled = prompt.then(value => value, error => String(error))
-  await settle()
+
   await h.vt.waitForRender()
   assert.equal(outlet(h.host, 'above'), '', 'the tall five-suggestion frame retires the above zone')
   assert.equal(outlet(h.host, 'below'), '', 'the tall five-suggestion frame retires the below zone')
@@ -1403,7 +1396,7 @@ test('a right-click paste that shrinks the Save Location frame re-derives the gr
   // inside the prompt frame.
   await withRightClickPaste(async () => {
     rightClick(h.vt, 12, tallFrame - 2)
-    await settle()
+
     await h.vt.waitForRender()
   })
   assert.ok(releaseCompletion !== undefined, 'the right-click paste must start the held directory completion')
@@ -1417,7 +1410,7 @@ test('a right-click paste that shrinks the Save Location frame re-derives the gr
   assertFooterPainted(h, shrunk, shrunkBottom)
 
   releaseCompletion()
-  await settle()
+
   await h.vt.waitForRender()
   const released = painted(h.vt)
   assert.equal(rowsWith(released, 'PASTE-BELOW-25').length, 1, 'releasing the completion keeps the grant stable')

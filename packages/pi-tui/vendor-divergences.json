@@ -3381,7 +3381,7 @@
    },
    "tests": [
     "packages/pi-tui/test/tui-render.test.ts: width 0, -3, and 5 clamp behavior",
-    "test/frame-tiny.test.ts and narrow host render suites"
+    "test/extension/component-kit.vitest.ts and narrow host render suites"
    ],
    "upstream": {
     "equivalence": "NO",
@@ -3472,7 +3472,7 @@
    },
    "tests": [
     "packages/pi-tui/test/tui-render.test.ts: overwide, styled, CJK, and reset ordering",
-    "test/frame-tiny.test.ts and narrow host render coverage"
+    "test/extension/component-kit.vitest.ts and narrow host render coverage"
    ],
    "upstream": {
     "equivalence": "NO",

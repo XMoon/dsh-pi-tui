@@ -198,7 +198,7 @@ test('a regular -> fullscreen switch recomposes the budget (a short fullscreen l
   // so the zones retire at a ZERO grant — and the fullscreen footer still
   // receives its full effective budget. The REGULAR surface keeps its own
   // grants (it is a flowing document). The tall-screen positive parity is
-  // covered by the test below and by test/app/fullscreen-widget-parity.test.ts.
+  // covered by the test below and by test/app/fullscreen-widget-parity.vitest.ts.
   const { ExtensionLedger } = await import('../../src/extension/internal/ledger.ts')
   const { SurfaceHost } = await import('../../src/extension/internal/surface-host.ts')
   const { Text } = await import('@xmoon76/pi-tui')
