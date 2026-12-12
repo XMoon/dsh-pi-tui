@@ -112,12 +112,11 @@ state owner, lifecycle owner, IO authority, primary callers and forbidden depend
 
 ## Server/client architecture
 
-The current production backend is Direct. The durable Host/Client contract is
+The durable Host/Client contract, including backend selection, is
 `docs/architecture/host-client.md`; migration stage status lives in GitHub
 issues/PRs, not in repository docs.
 
-- Direct remains the production default until an explicit migration milestone;
-  do not silently change `dsh --profile pi-tui`, `--session`, or `--preset`, or
+- Do not silently change `dsh --profile pi-tui`, `--session`, or `--preset`, or
   implement future milestones opportunistically during unrelated work.
 - New Host-owned behavior must not add direct Host coupling outside the approved
   semantic-port boundary. `scripts/client-boundary-gate.mjs` and

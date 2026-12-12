@@ -11,7 +11,7 @@
 
 import assert from 'node:assert/strict'
 import { test } from 'vitest'
-import { createExitController, daemonResumeBackendOverride, formatDaemonDetachHint } from '../../src/app/bootstrap/exit.ts'
+import { createExitController, daemonResumeBackendOverride, formatDaemonDetachHint, formatBackendMigrationRelaunch } from '../../src/app/bootstrap/exit.ts'
 import { createExitIntentCoordinator, type ExitIntentCoordinator, type StopCurrentWorkOutcome } from '../../src/app/bootstrap/exit-intent.ts'
 import { createFatalLifecycle, createSurfaceLifecycle } from '../../src/app/bootstrap/lifecycle.ts'
 import { createExitIntentFacts } from '../../src/app/bootstrap/exit-facts.ts'
@@ -1329,6 +1329,16 @@ test('exit intent: a host modal withdrawal (dismiss) performs zero business acti
 })
 
 // --- M6 UX PR1: the fixed daemon detach hint ---
+
+test('saved-backend relaunch quotes the actual Profile for the platform shell without pinning the old backend or Session', () => {
+  const prefix = 'Relaunch using the saved backend: dsh --profile '
+  for (const platform of ['linux', 'win32'] as const) {
+    assert.equal(formatBackendMigrationRelaunch('pi-tui-dev', platform), prefix + 'pi-tui-dev')
+  }
+  assert.equal(formatBackendMigrationRelaunch("team's profile", 'linux'), prefix + "'team'\\''s profile'")
+  assert.equal(formatBackendMigrationRelaunch("team's profile", 'win32'), prefix + "'team''s profile'")
+  assert.equal(formatBackendMigrationRelaunch('team’s profile', 'win32'), prefix + "'team’’s profile'")
+})
 
 test('daemon detach hint: fixed block, real profile/session, no unobservable Host claim', () => {
   const hint = formatDaemonDetachHint({ profile: 'pi-tui-dev', sessionId: 'session-42', workStopped: false })
