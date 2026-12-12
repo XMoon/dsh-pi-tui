@@ -3,7 +3,7 @@
  *
  * These drive `runQualityGates()` with actual temporary Node gate scripts:
  * successful execution and argument passing, a real child failure with
- * fail-fast, a real spawn failure, and the release-only skip policy. They do
+ * fail-fast, a real spawn failure, and the full Product-covered skip policy. They do
  * not re-test any atomic gate's own rules and do not parse CI/package text.
  * @module quality-gates.vitest
  */
@@ -80,7 +80,7 @@ test('reports a real spawn failure as a failure', (t) => {
   }
 })
 
-test('skips only the release-covered product gate', (t) => {
+test('skips only the product-covered gate', (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
   const directory = life.tempDir('quality-gates-')
   const marker = join(directory, 'ran.log')
@@ -104,6 +104,6 @@ test('rejects a skip for any other gate', () => {
   assert.ok(other !== undefined)
   assert.throws(
     () => runQualityGates({ gates: [], skip: new Set([other.id]), log: () => {} }),
-    /not release-skippable/u,
+    /not covered by the full product suite/u,
   )
 })

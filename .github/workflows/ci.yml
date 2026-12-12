@@ -433,8 +433,10 @@ jobs:
       # classified local-preflight / ci-only / on-demand; ci-only gates
       # (for example the packed-candidate source-leak gate) keep their own
       # independent steps.
+      # The full native Product matrix runs the Pi surface compatibility file.
+      # Keep the standalone gate in local preflight and independent qualification.
       - name: Run the shared local-preflight gates
-        run: pnpm check:gates
+        run: pnpm check:gates -- --skip gate:pi-surface-compat
 
   # ---------------------------------------------------------------------------
   # Build and run the Remote Session read gates against the exact DSH version

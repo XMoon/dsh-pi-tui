@@ -360,6 +360,8 @@ diagnostic outside the routine preflight). The registry is the single source
 of truth; each entry declares its classification. Keep it that way: add new
 gates there, run local-preflight gates through `pnpm check:gates`, and keep
 the exact packed-candidate source-leak command as CI's only direct gate step.
+Local `check` runs every preflight gate; Hosted CI and `verify:release` omit
+only the duplicate Pi surface gate covered by their required full Product suite.
 
 The workspace must already be materialized: npm mode after `mise run setup` (or
 an equivalent frozen install), Source Mode after `mise run source:bootstrap`
