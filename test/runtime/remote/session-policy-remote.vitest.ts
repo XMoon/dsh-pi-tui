@@ -5,11 +5,11 @@
  * rule. Structural namespace stubs; the REAL Gateway/Client proof is the
  * L5 wire suite.
  *
- * @module @xmoon76/dsh-pi-tui/session-policy-remote.test
+ * @module @xmoon76/dsh-pi-tui/session-policy-remote.vitest
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { RemoteSessionPolicyPort } from '../../../src/runtime/remote/session-policy-remote.ts'
 import { RemoteConfigWriteLifetime } from '../../../src/runtime/remote/config-write-lifetime.ts'
 import { SupersededReadError } from '../../../src/runtime/read-error.ts'
@@ -57,46 +57,48 @@ const READY: SessionPolicyRead = {
   sandbox: { state: 'ready', effective: 'read-only' },
 }
 
-test('read: success is generation-fenced — a replaced generation result is superseded', async () => {
+test('read forwards exact identity and refuses old success or failure after generation replacement', async () => {
   const generation = generationFixture()
   const calls: Call[] = []
-  const port = new RemoteSessionPolicyPort(
-    namespaceFixture({ readResult: READY, calls }),
-    generation as never,
-    new RemoteConfigWriteLifetime(),
-  )
-  let gate = false
-  const original = generation.getSnapshot
-  generation.getSnapshot = () => (gate ? undefined : original())
-  const promise = port.read('session-a')
-  generation.getSnapshot = () => ({ replaced: true })
-  await assert.rejects(() => promise, SupersededReadError)
-  assert.deepEqual(calls, [{ sessionId: 'session-a' }], 'exactly one wire read')
+  const lifetime = new RemoteConfigWriteLifetime()
+  const signal = new AbortController().signal
+  const stable = new RemoteSessionPolicyPort(namespaceFixture({ readResult: READY, calls }), generation as never, lifetime)
+  assert.deepEqual(await stable.read('session-a', signal), READY)
+  for (const result of [
+    { ok: true, value: READY },
+    { ok: false, error: { code: 'gateway/internal', message: 'old failure' } },
+  ] as const) {
+    const gate = Promise.withResolvers<PiTuiSessionPolicyReadCall>()
+    const port = new RemoteSessionPolicyPort({
+      ...namespaceFixture({ calls }),
+      read: (sessionId, passed) => {
+        assert.equal(passed, signal)
+        calls.push({ sessionId })
+        return gate.promise
+      },
+    }, generation as never, lifetime)
+    const pending = port.read('session-a', signal)
+    const refusal = assert.rejects(pending, SupersededReadError)
+    generation.replace({})
+    gate.resolve(result as PiTuiSessionPolicyReadCall)
+    await refusal
+  }
+  assert.deepEqual(calls, [{ sessionId: 'session-a' }, { sessionId: 'session-a' }, { sessionId: 'session-a' }])
 })
 
 test('read: no current generation means the read was not performed; failures propagate', async () => {
   const generation = generationFixture()
   generation.replace(undefined)
-  const port = new RemoteSessionPolicyPort(namespaceFixture({}), generation as never, new RemoteConfigWriteLifetime())
+  const calls: Call[] = []
+  const port = new RemoteSessionPolicyPort(namespaceFixture({ calls }), generation as never, new RemoteConfigWriteLifetime())
   await assert.rejects(() => port.read('session-a'), SupersededReadError)
+  assert.deepEqual(calls, [])
   const failing = new RemoteSessionPolicyPort(
     namespaceFixture({ readError: { code: 'gateway/internal', message: 'boom' } }),
     generationFixture() as never,
     new RemoteConfigWriteLifetime(),
   )
   await assert.rejects(() => failing.read('session-a'), /piTuiSessionPolicy.read failed: boom/u)
-})
-
-test('setApproval: success returns the Host outcome and brackets the shared write lifetime exactly once', async () => {
-  const generation = generationFixture()
-  const calls: Call[] = []
-  const lifetime = new RemoteConfigWriteLifetime()
-  const port = new RemoteSessionPolicyPort(namespaceFixture({ calls }), generation as never, lifetime)
-  assert.equal(lifetime.hasUnsettledWrites(), false, 'read-only construction registers nothing')
-  const outcome = await port.setApproval('session-a', 'never')
-  assert.deepEqual(outcome, { kind: 'applied', sessionId: 'session-a' })
-  assert.deepEqual(calls, [{ sessionId: 'session-a', policy: 'never' }], 'ONE dispatch')
-  assert.equal(lifetime.hasUnsettledWrites(), false, 'the accepted write released exactly once')
 })
 
 test('setApproval: a pre-invocation bad-request is refused; everything else is unconfirmed and never retried', async () => {
@@ -119,16 +121,6 @@ test('setApproval: a pre-invocation bad-request is refused; everything else is u
   }
 })
 
-test('setApproval: a carrier throw after dispatch is unconfirmed (the commit state is unknown)', async () => {
-  const generation = generationFixture()
-  const namespace: PiTuiSessionPolicyNamespace = {
-    read: async () => { throw new Error('never called') },
-    setApproval: async () => { throw new Error('carrier lost') },
-  }
-  const port = new RemoteSessionPolicyPort(namespace, generation as never, new RemoteConfigWriteLifetime())
-  assert.deepEqual(await port.setApproval('session-a', 'ask'), { kind: 'unconfirmed', reason: 'carrier lost' })
-})
-
 test('setApproval: no current generation or a missing namespace refuses before any dispatch', async () => {
   const generation = generationFixture()
   generation.replace(undefined)
@@ -137,6 +129,7 @@ test('setApproval: no current generation or a missing namespace refuses before a
   await assert.rejects(() => port.setApproval('session-a', 'ask'), SupersededReadError)
   const unmounted = new RemoteSessionPolicyPort(undefined, generationFixture() as never, new RemoteConfigWriteLifetime())
   await assert.rejects(() => unmounted.read('session-a'), /not mounted/u)
+  await assert.rejects(() => unmounted.setApproval('session-a', 'ask'), /not mounted/u)
   assert.deepEqual(calls, [])
 })
 

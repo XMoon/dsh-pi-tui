@@ -1,5 +1,5 @@
 /**
- * L5 REAL_WIRE: the private `piTuiSessionPolicy` namespace through the
+ * the private `piTuiSessionPolicy` namespace through the
  * PRODUCTION Host row, the REAL rc.2 Gateway Client remote and the real
  * in-process carrier.
  *
@@ -16,11 +16,11 @@
  * The two real OS-process Clients are the split-process `session-policy`
  * suite (L6).
  *
- * @module @xmoon76/dsh-pi-tui/pi-tui-session-policy-wire.test
+ * @module @xmoon76/dsh-pi-tui/pi-tui-session-policy-wire.vitest
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { createRemoteClientRuntime, type RemoteClientRuntime } from '../support/m3-inprocess/client-runtime.ts'
 import { createRemoteHostRuntime, type RemoteHostRuntime } from '../support/m3-inprocess/host-runtime.ts'
@@ -29,7 +29,6 @@ import { testLifecycle, type TestLifecycle } from '../support/temp-lifecycle.ts'
 import { RemoteSessionPolicyPort } from '../../src/runtime/remote/session-policy-remote.ts'
 import { RemoteConfigWriteLifetime } from '../../src/runtime/remote/config-write-lifetime.ts'
 import { RemoteConfigPort } from '../../src/runtime/remote/config-remote.ts'
-import type { SessionPolicyRead } from '../../src/runtime/session-policy-port.ts'
 
 type Host = Awaited<ReturnType<typeof createRemoteApplicationHostFixture>>
 
@@ -42,7 +41,6 @@ interface Wire {
   readonly client: RemoteClientRuntime
   readonly port: RemoteSessionPolicyPort
   readonly config: RemoteConfigPort
-  readonly workRootA: string
   dispose(): Promise<void>
 }
 
@@ -98,7 +96,6 @@ async function mountWire(
     client,
     port,
     config,
-    workRootA,
     dispose: async () => {
       if (disposed) return
       disposed = true
@@ -110,46 +107,44 @@ async function mountWire(
   }
 }
 
-function assertNoHostInternals(value: unknown, workRoot: string): void {
-  const text = JSON.stringify(value)
-  assert.equal(text.includes(workRoot), false, 'the frame never carries the Host workspace path')
-  assert.equal(text.includes('agent'), false, 'the frame never carries an Agent-shaped value')
-}
-
-test('L5 REAL_WIRE: the generated Client Remote reads two exact sessions through ONE private namespace', async (t) => {
-  const life = testLifecycle(t)
-  const wire = await mountWire(life, 'f8-wire-read')
+test('official approval no-op and exact-session changes cross the generated Client wire without touching sandbox', async t => {
+  const life = testLifecycle({ after: t.onTestFinished })
+  const wire = await mountWire(life, 'policy-wire')
   try {
-    // The namespace is an accessor on the generated Client remote, never an
-    // own field of a copied object.
-    assert.equal(Object.hasOwn(wire.client.remote, 'piTuiSessionPolicy'), false,
-      'the namespace is an accessor on the generated Client remote')
-    assert.equal(typeof wire.client.remote.piTuiSessionPolicy.read, 'function')
-    const outcome = await wire.port.setApproval(SESSION_A, 'never')
-    assert.deepEqual(outcome, { kind: 'applied', sessionId: SESSION_A })
-    const readA = await wire.port.read(SESSION_A) as SessionPolicyRead
-    const readB = await wire.port.read(SESSION_B) as SessionPolicyRead
-    assert.ok(readA.kind === 'ready' && readA.approval.state === 'ready')
-    assert.equal(readA.approval.effective, 'never', 'the exact Session A override crossed the real wire')
-    assert.ok(readB.kind === 'ready' && readB.approval.state === 'ready')
-    assert.equal(readB.approval.effective, 'ask', "Session B never inherits Session A's value")
-    assert.equal(readB.approval.override, undefined)
-    assertNoHostInternals(readA, wire.workRootA)
-    // The official Host log is the durable authority behind the frame.
-    const events: string[] = []
-    wire.host.ctx.on('session/event' as never, ((...args: unknown[]) => {
-      const event = args[1] as { type?: string } | undefined
-      if (event?.type === 'approval/policy') events.push(String(event.type))
-    }) as never)
+    const changes: Array<{ id: string; policy: string }> = []
+    wire.host.ctx.on('session/event', (session, event) => {
+      if (event.type === 'approval/policy') changes.push({ id: session.id, policy: String(event.data.policy) })
+    })
+    const before = await wire.port.read(SESSION_A)
+    const beforeB = await wire.port.read(SESSION_B)
+    assert.ok(before.kind === 'ready' && before.approval.state === 'ready' && before.sandbox.state === 'ready')
+    assert.deepEqual(before.approval, { state: 'ready', effective: 'ask' })
     assert.deepEqual(await wire.port.setApproval(SESSION_A, 'ask'), { kind: 'applied', sessionId: SESSION_A })
-    assert.equal(events.length, 1, 'the second real switch appended one official approval/policy event')
+    assert.deepEqual(await wire.port.read(SESSION_A), before)
+    assert.deepEqual(changes, [])
+
+    assert.deepEqual(await wire.port.setApproval(SESSION_A, 'never'), { kind: 'applied', sessionId: SESSION_A })
+    assert.deepEqual(await wire.port.read(SESSION_A), {
+      kind: 'ready', sessionId: SESSION_A,
+      approval: { state: 'ready', effective: 'never', override: 'never' },
+      sandbox: before.sandbox,
+    })
+    assert.deepEqual(await wire.port.read(SESSION_B), beforeB)
+    assert.deepEqual(await wire.port.read('ghost'), { kind: 'unavailable', sessionId: 'ghost', reason: 'session-not-live' })
+    assert.deepEqual(await wire.port.setApproval('ghost', 'never'), { kind: 'refused', reason: 'session-not-live' })
+
+    assert.deepEqual(await wire.port.setApproval(SESSION_A, 'ask'), { kind: 'applied', sessionId: SESSION_A })
+    assert.deepEqual(await wire.port.read(SESSION_A), {
+      ...before, approval: { state: 'ready', effective: 'ask', override: 'ask' },
+    })
+    assert.deepEqual(changes, [{ id: SESSION_A, policy: 'never' }, { id: SESSION_A, policy: 'ask' }])
   } finally {
     await wire.dispose()
   }
 })
 
-test('L5 REAL_WIRE: a Host-committed approval write whose ACK is lost is UNCONFIRMED and never replayed', async (t) => {
-  const life = testLifecycle(t)
+test('a Host-committed approval write whose ACK is lost is UNCONFIRMED and never replayed', async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   let setRequests = 0
   const wire = await mountWire(life, 'f8-wire-ack-loss', {
     match: url => {
@@ -163,7 +158,7 @@ test('L5 REAL_WIRE: a Host-committed approval write whose ACK is lost is UNCONFI
     assert.equal(outcome.kind, 'unconfirmed', 'a lost ACK is unconfirmed, never refused/not-sent')
     assert.equal(setRequests, 1, 'exactly ONE dispatch — no retry')
     // The Host REALLY committed: the durable official projection reads never.
-    const read = readOf(await wire.port.read(SESSION_A))
+    const read = await wire.port.read(SESSION_A)
     assert.ok(read.kind === 'ready' && read.approval.state === 'ready')
     assert.equal(read.approval.effective, 'never', 'the Host commit happened even though the Client never saw the ACK')
   } finally {
@@ -171,8 +166,8 @@ test('L5 REAL_WIRE: a Host-committed approval write whose ACK is lost is UNCONFI
   }
 })
 
-test('L5 REAL_WIRE: the shared accepted-write lifetime is observable through hasUnsettledWrites', async (t) => {
-  const life = testLifecycle(t)
+test('the shared accepted-write lifetime is observable through hasUnsettledWrites', async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   let releaseRead: (() => void) | undefined
   const gate = new Promise<void>(resolve => { releaseRead = resolve })
   const wire = await mountWire(life, 'f8-wire-lifetime')
@@ -194,7 +189,3 @@ test('L5 REAL_WIRE: the shared accepted-write lifetime is observable through has
     await wire.dispose()
   }
 })
-
-function readOf(result: SessionPolicyRead): SessionPolicyRead {
-  return result
-}

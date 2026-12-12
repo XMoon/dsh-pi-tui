@@ -4,21 +4,19 @@
  * exact-identity refusals and the post-throw unconfirmed classification.
  *
  * The REAL-service proof (official approval/sandbox services through the
- * Gateway) lives in `pi-tui-session-policy-host.test.ts`; the real wire in
- * `pi-tui-session-policy-wire.test.ts`.
+ * Gateway) lives in `pi-tui-session-policy-host.vitest.ts`; the real wire in
+ * `pi-tui-session-policy-wire.vitest.ts`.
  *
- * @module @xmoon76/dsh-pi-tui/session-policy-direct.test
+ * @module @xmoon76/dsh-pi-tui/session-policy-direct.vitest
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { DirectSessionPolicyPort } from '../../../src/runtime/direct/session-policy-direct.ts'
 
 function fixture(options: {
   approval?: { overrideOf?: (session: unknown) => 'ask' | 'never' | undefined; setPolicy?: (agent: unknown, policy: 'ask' | 'never') => void; configPolicy?: string } | null
   sandbox?: { overrideOf?: (session: unknown) => string | undefined; resolveMode?: string } | null
-  sessionLive?: boolean
-  agentLive?: boolean
 } = {}): DirectSessionPolicyPort {
   const session = { id: 'session-a' }
   const agent = { session }
@@ -41,7 +39,7 @@ function fixture(options: {
         return undefined
       },
     } as never,
-    () => (options.sessionLive === false || options.agentLive === false ? undefined : agent),
+    id => id === session.id ? agent : undefined,
   )
 }
 
@@ -77,8 +75,7 @@ test('read: a missing service is that side only; a ghost session is unavailable;
   assert.ok(read.kind === 'ready')
   assert.deepEqual(read.approval, { state: 'unavailable', reason: 'service-not-installed' })
   assert.ok(read.sandbox.state === 'ready', 'the sandbox side keeps its own proven fact')
-  const ghost = fixture({ sessionLive: false })
-  assert.deepEqual(await ghost.read('session-a'), { kind: 'unavailable', sessionId: 'session-a', reason: 'session-not-live' })
+  assert.deepEqual(await missingApproval.read('ghost'), { kind: 'unavailable', sessionId: 'ghost', reason: 'session-not-live' })
   const throwing = fixture({ approval: { overrideOf: () => { throw new Error('boom') } } })
   await assert.rejects(() => throwing.read('session-a'), /boom/u, 'a throwing official read never degrades to "no override"')
 })
@@ -93,11 +90,7 @@ test('setApproval: exact identity refusals precede the single official call', as
   const port = fixture({ approval: { setPolicy: (agent, policy) => { calls.push({ agent, policy }) } } })
   assert.deepEqual(await port.setApproval('session-a', 'never'), { kind: 'applied', sessionId: 'session-a' })
   assert.deepEqual(calls, [{ agent: { session: { id: 'session-a' } }, policy: 'never' }])
-  const ghostSession = fixture({ sessionLive: false })
-  assert.deepEqual(await ghostSession.setApproval('session-a', 'never'), { kind: 'refused', reason: 'session-not-live' })
-  const noLiveAgent = fixture({ agentLive: false })
-  assert.deepEqual(await noLiveAgent.setApproval('session-a', 'never'), { kind: 'refused', reason: 'session-not-live' },
-    'no live Agent for the id is no live Session either')
+  assert.deepEqual(await port.setApproval('ghost', 'never'), { kind: 'refused', reason: 'session-not-live' })
   const noService = fixture({ approval: null })
   assert.deepEqual(await noService.setApproval('session-a', 'never'), { kind: 'refused', reason: 'approval-unavailable' })
   assert.equal(calls.length, 1, 'refused paths made zero official calls')

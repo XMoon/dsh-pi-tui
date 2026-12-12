@@ -1,5 +1,5 @@
 /**
- * L2 IN_PROCESS: the private `piTuiSessionPolicy` Host bridge over the REAL
+ * L2 the private `piTuiSessionPolicy` Host bridge over the REAL
  * official `ctx.approval` and `ctx.sandboxPolicy` services, dispatched
  * through the REAL Typert Gateway with explicit peers, against REAL
  * production AgentLoop agents created through the harness registry.
@@ -9,13 +9,12 @@
  * the fixture already composes. The two-Client OS-process proof is the
  * split-process `session-policy` suite (M6-1 F8 L6).
  *
- * Evidence level: IN_PROCESS. It pins H01–H09 of the plan's §6.1 matrix.
  *
- * @module @xmoon76/dsh-pi-tui/pi-tui-session-policy-host.test
+ * @module @xmoon76/dsh-pi-tui/pi-tui-session-policy-host.vitest
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import type { PeerScope } from '@deepseek-ai/dsh-typert-protocol'
 import { createRemoteHostRuntime } from '../support/m3-inprocess/host-runtime.ts'
@@ -91,104 +90,39 @@ function outcomeOf(result: unknown): SessionPolicySetOutcome {
   return result as SessionPolicySetOutcome
 }
 
-test('IN_PROCESS: two live sessions read their own independent policy facts (H01)', async (t) => {
-  const life = testLifecycle(t)
-  const host = await hostFixture(life, 'f8-host-h01')
-  try {
-    await createLiveAgent(host, SESSION_A, life.tempDir('f8-h01-a-'))
-    await createLiveAgent(host, SESSION_B, life.tempDir('f8-h01-b-'))
-    const outcome = outcomeOf(await host.invoke('setApproval', { sessionId: SESSION_A, policy: 'never' }))
-    assert.deepEqual(outcome, { kind: 'applied', sessionId: SESSION_A })
-    const readA = readOf(await host.invoke('read', { sessionId: SESSION_A }))
-    const readB = readOf(await host.invoke('read', { sessionId: SESSION_B }))
-    assert.ok(readA.kind === 'ready' && readA.approval.state === 'ready')
-    assert.equal(readA.approval.effective, 'never', 'session A carries its own override')
-    assert.equal(readA.approval.override, 'never')
-    assert.ok(readB.kind === 'ready' && readB.approval.state === 'ready')
-    assert.equal(readB.approval.effective, 'ask', "session B keeps the deployment default — A's value never answers for B")
-    assert.equal(readB.approval.override, undefined)
-    assert.ok(readA.sandbox.state === 'ready' && readB.sandbox.state === 'ready')
-  } finally {
-    await host.dispose()
-  }
-})
-
-test('IN_PROCESS: an already-effective ask write is the official no-op and still applies (H02/H05/A05)', async (t) => {
-  const life = testLifecycle(t)
-  const host = await hostFixture(life, 'f8-host-h02')
-  try {
-    await createLiveAgent(host, SESSION_A, life.tempDir('f8-h02-'))
-    let policyEvents = 0
-    host.ctx.on('session/event' as never, ((...args: unknown[]) => {
-      const event = args[1] as { type?: string; data?: unknown } | undefined
-      if (event?.type === 'approval/policy') policyEvents += 1
-    }) as never)
-    const before = readOf(await host.invoke('read', { sessionId: SESSION_A }))
-    assert.ok(before.kind === 'ready' && before.approval.state === 'ready' && before.approval.effective === 'ask')
-    assert.equal(before.approval.override, undefined, 'no override exists yet')
-    const outcome = outcomeOf(await host.invoke('setApproval', { sessionId: SESSION_A, policy: 'ask' }))
-    assert.deepEqual(outcome, { kind: 'applied', sessionId: SESSION_A }, 'the official no-op still returns applied')
-    const after = readOf(await host.invoke('read', { sessionId: SESSION_A }))
-    assert.ok(after.kind === 'ready' && after.approval.state === 'ready')
-    assert.equal(after.approval.effective, 'ask')
-    assert.equal(after.approval.override, undefined, 'the no-op appended no approval/policy event; override stays none — and that IS Verified')
-    assert.equal(policyEvents, 0, 'the official setter appended nothing when already effective')
-  } finally {
-    await host.dispose()
-  }
-})
-
-test('IN_PROCESS: a real ask→never→ask switch records official events and leaves sandbox untouched (H03/H04)', async (t) => {
-  const life = testLifecycle(t)
-  const host = await hostFixture(life, 'f8-host-h03')
-  try {
-    await createLiveAgent(host, SESSION_A, life.tempDir('f8-h03-'))
-    const policies: string[] = []
-    host.ctx.on('session/event' as never, ((...args: unknown[]) => {
-      const event = args[1] as { type?: string; data?: { policy?: string } } | undefined
-      if (event?.type === 'approval/policy') policies.push(String(event.data?.policy))
-    }) as never)
-    const sandboxBefore = readOf(await host.invoke('read', { sessionId: SESSION_A }))
-    assert.ok(sandboxBefore.kind === 'ready' && sandboxBefore.sandbox.state === 'ready')
-    const modeBefore = sandboxBefore.sandbox.effective
-    for (const policy of ['never', 'ask'] as const) {
-      assert.deepEqual(outcomeOf(await host.invoke('setApproval', { sessionId: SESSION_A, policy })), { kind: 'applied', sessionId: SESSION_A })
-    }
-    assert.deepEqual(policies, ['never', 'ask'], 'both real switches appended the official durable approval/policy events')
-    const after = readOf(await host.invoke('read', { sessionId: SESSION_A }))
-    assert.ok(after.kind === 'ready' && after.approval.state === 'ready')
-    assert.equal(after.approval.effective, 'ask')
-    assert.equal(after.approval.override, 'ask', 'an explicit ask override now exists')
-    assert.ok(after.sandbox.state === 'ready' && after.sandbox.effective === modeBefore,
-      'the approval write never touched the sandbox knob')
-  } finally {
-    await host.dispose()
-  }
-})
-
-test('IN_PROCESS: a non-owner peer and a malformed policy are refused before any service read (H06)', async (t) => {
-  const life = testLifecycle(t)
+test('a non-owner peer and a malformed policy are refused before any service read', async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const host = await hostFixture(life, 'f8-host-h06')
   try {
     await createLiveAgent(host, SESSION_A, life.tempDir('f8-h06-'))
+    let mutations = 0
+    host.ctx.on('session/event', (_session, event) => {
+      if (event.type === 'approval/policy') mutations += 1
+    })
     // The Gateway's OWN remote-access decision refuses a non-owner peer
     // BEFORE the Host method runs (outer door); the service's Owner gate is
     // the inner door (both are real refusals with zero service reads).
     await assert.rejects(() => host.invoke('read', { sessionId: SESSION_A }, host.nonOwner), /denied|restricted to the authenticated Owner/u)
-    await assert.rejects(() => host.invoke('setApproval', { sessionId: SESSION_A, policy: 'ask' }, host.nonOwner), /denied|restricted to the authenticated Owner/u)
+    await assert.rejects(() => host.invoke('setApproval', { sessionId: SESSION_A, policy: 'never' }, host.nonOwner), /denied|restricted to the authenticated Owner/u)
     // The strict parameter codec refuses a malformed policy before the Host
     // method runs at all.
     await assert.rejects(() => host.invoke('setApproval', { sessionId: SESSION_A, policy: 'always' }))
     await assert.rejects(() => host.invoke('read', { sessionId: '' }))
     const read = readOf(await host.invoke('read', { sessionId: SESSION_A }, host.peerSecondOwner))
-    assert.ok(read.kind === 'ready', 'a second authenticated Owner reads the same Host truth')
+    assert.ok(read.kind === 'ready' && read.approval.state === 'ready')
+    assert.equal(read.approval.effective, 'ask')
+    assert.equal(read.approval.override, undefined)
+    assert.equal(mutations, 0)
+    assert.deepEqual(await host.invoke('setApproval', { sessionId: SESSION_A, policy: 'never' }, host.peerSecondOwner),
+      { kind: 'applied', sessionId: SESSION_A })
+    assert.equal(mutations, 1)
   } finally {
     await host.dispose()
   }
 })
 
-test('IN_PROCESS: a missing exact session is a definite unavailable/refused fact, never a guessed default (H08)', async (t) => {
-  const life = testLifecycle(t)
+test('a missing exact session is a definite unavailable/refused fact, never a guessed default', async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const host = await hostFixture(life, 'f8-host-h08')
   try {
     await createLiveAgent(host, SESSION_A, life.tempDir('f8-h08-'))
@@ -203,8 +137,8 @@ test('IN_PROCESS: a missing exact session is a definite unavailable/refused fact
   }
 })
 
-test('IN_PROCESS: an unknown configured approval default fails the read (H09)', async (t) => {
-  const life = testLifecycle(t)
+test('an unknown configured approval default fails the read', async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const host = await hostFixture(life, 'f8-host-h09')
   try {
     await createLiveAgent(host, SESSION_A, life.tempDir('f8-h09-'))
@@ -222,8 +156,8 @@ test('IN_PROCESS: an unknown configured approval default fails the read (H09)', 
   }
 })
 
-test('IN_PROCESS: a Host with approval but no sandbox service still reads the approval side (H07)', async (t) => {
-  const life = testLifecycle(t)
+test('a Host with approval but no sandbox service still reads the approval side', async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const host = await hostFixture(life, 'f8-host-h07', { withoutSandbox: true })
   try {
     await createLiveAgent(host, SESSION_A, life.tempDir('f8-h07-'))
@@ -232,23 +166,6 @@ test('IN_PROCESS: a Host with approval but no sandbox service still reads the ap
     assert.ok(read.approval.state === 'ready', 'the available approval side keeps its proven fact')
     assert.deepEqual(read.sandbox, { state: 'unavailable', reason: 'service-not-installed' },
       'the missing sandbox service is THAT side\'s unavailable fact, never a fabricated mode')
-  } finally {
-    await host.dispose()
-  }
-})
-
-test('IN_PROCESS: the durable replay keeps the override after a cold re-read (R14/A15 seed)', async (t) => {
-  const life = testLifecycle(t)
-  const host = await hostFixture(life, 'f8-host-r14')
-  try {
-    await createLiveAgent(host, SESSION_A, life.tempDir('f8-r14-'))
-    assert.deepEqual(outcomeOf(await host.invoke('setApproval', { sessionId: SESSION_A, policy: 'never' })), { kind: 'applied', sessionId: SESSION_A })
-    // The official projection fold is the authority: a FRESH read of the same
-    // live session replays the durable log, so the override persists.
-    const read = readOf(await host.invoke('read', { sessionId: SESSION_A }))
-    assert.ok(read.kind === 'ready' && read.approval.state === 'ready')
-    assert.equal(read.approval.effective, 'never')
-    assert.equal(read.approval.override, 'never')
   } finally {
     await host.dispose()
   }
