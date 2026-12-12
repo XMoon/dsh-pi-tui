@@ -2612,7 +2612,7 @@ card semantics stay display-only).
 Proof: `test/runtime/direct/session-markdown-direct.vitest.ts`,
 `test/runtime/remote/remote-session-markdown.vitest.ts`,
 `test/app/remote-semantics-smoke.vitest.ts`, `test/app/export-command.vitest.ts`,
-`test/extension/runner-remote-command-plane.test.ts`,
+`test/extension/runner-remote-command-plane.vitest.ts`,
 `test/tui/session-workspace-panel.vitest.ts` and
 `test/app/session-workspace-lifecycle.vitest.ts`.
 

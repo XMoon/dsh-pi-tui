@@ -50,7 +50,7 @@
 import assert from 'node:assert/strict'
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import test, { type TestContext } from 'node:test'
+import { test, type TestContext } from 'vitest'
 import type { Fiber } from '@deepseek-ai/cordis'
 import { symbols } from '@deepseek-ai/cordis'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
@@ -64,6 +64,7 @@ import type { RemoteApplicationOverride } from '../../src/app/application-runtim
 import { createRemoteApplicationRuntime } from '../support/m3-inprocess/application-runtime.ts'
 import { PI_TUI_EXTENSIONS_SERVICE } from '../../src/extensions.ts'
 import { waitFor } from '../support/remote-application-fixture.ts'
+import { ownTransportTeardown } from '../support/transport-teardown-ownership.ts'
 import { testLifecycle, type TestLifecycle } from '../support/temp-lifecycle.ts'
 import { VirtualTerminal } from '../support/virtual-terminal.ts'
 import { LlmAdapter } from '@deepseek-ai/dsh-llm'
@@ -214,7 +215,7 @@ async function mountRunner(
       ...(sessionId === undefined ? {} : { sessionId }),
     },
   })
-  life.defer(() => aggregate.selected.disposeTransport().catch(() => {}))
+  life.defer(ownTransportTeardown(aggregate.selected).runFallback)
 
   // HOST-NEGATIVE CONTROL: a Host-context extension service carrying the
   // SAME test identity, mounted only as the ignored authority. It must be
@@ -307,19 +308,12 @@ async function mountRunner(
   const runnerFiber = runnerCtx.plugin(pluginCtx => {
     applyRunnerWithRuntime(pluginCtx, TuiConfigSchema({ fullscreen: 'off', sessionId } as never), override)
   })
+  life.defer(() => runnerFiber.dispose())
   await runnerFiber
-  life.defer(() => { runnerFiber.dispose() })
   await waitFor('remote runner mount', () => vt.getViewport().join('').length > 0, 20_000)
 
-  const appOf = async () => {
-    for (let i = 0; i < 600; i += 1) {
-      const candidate = apps.at(-1) as unknown as { setDraft?: unknown } | undefined
-      if (candidate !== undefined && typeof candidate.setDraft === 'function') return candidate as never
-      await new Promise(resolve => setTimeout(resolve, 25))
-    }
-    throw new Error('the mounted app never exposed the draft surface')
-  }
-  const app = await appOf()
+  await waitFor('mounted draft surface', () => apps.at(-1) instanceof TuiApp, 15_000)
+  const app = apps.at(-1)!
 
   return {
     host,
@@ -459,12 +453,14 @@ function captureRouteMarkdownInput(
   }
 }
 
-async function settle(ms = 60): Promise<void> {
-  await new Promise(resolve => setTimeout(resolve, ms))
+async function waitForCatalog(fixture: Fixture, name: string, description?: string): Promise<void> {
+  await waitFor(`installed command ${name}`, () =>
+    fixture.app().commandCompletionsForTest().some(command =>
+      command.name === name && (description === undefined || command.description === description)), 20_000)
 }
 
 test('TUI built-in: the Client handler runs and the Host executor is NEVER entered', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const mainId = 'm3-4-pr4-cmd-builtin'
   const fixture = await mountRunner(life, { resumeSessionId: mainId })
   submit(fixture, '/display compact')
@@ -472,13 +468,12 @@ test('TUI built-in: the Client handler runs and the Host executor is NEVER enter
     const app = fixture.app() as unknown as { displayPreset?(): string }
     return app.displayPreset?.() === 'compact'
   }, 15_000)
-  await settle()
   assert.equal(fixture.hostCommandRuns(mainId), 0,
     'a TUI built-in must never reach the Host command executor (zero command/run rows)')
 })
 
 test('sessionless /status is the real /settings alias and creates no session', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const fixture = await mountRunner(life)
   const before = fixture.host.ctx.sessions.list().length
   const app = fixture.app() as unknown as {
@@ -528,7 +523,7 @@ function recordNotifications(life: TestLifecycle): string[] {
   }
 
 test('F-UX-02 Remote: a real /fork announces the adopted child exactly once and stays off the Host executor', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const mainId = 'm3-4-pr4-cmd-fork'
   const fixture = await mountRunner(life, {
     resumeSessionId: mainId,
@@ -558,7 +553,11 @@ test('F-UX-02 Remote: a real /fork announces the adopted child exactly once and 
   const sourcesBefore = clientSessionIds(clientSessions)
   submit(fixture, '/fork')
   await waitFor('the fork success notice', () => notifications.includes('Forked to a new session'), 20_000)
-  await settle(400)
+  await waitFor('the new child owns the main view', () => {
+    const children = clientSessionIds(clientSessions).filter(id => !sourcesBefore.includes(id))
+    return children.length === 1 && retainFacts(clientSessions, children[0]!).retainedBy.tuiMainView === 1
+      && retainFacts(clientSessions, mainId).referenceCount === 0
+  }, 20_000)
 
   const childIds = clientSessionIds(clientSessions).filter(id => !sourcesBefore.includes(id))
   assert.equal(childIds.length, 1, 'the Host fork created exactly one child Session')
@@ -584,7 +583,7 @@ test('F-UX-02 Remote: a real /fork announces the adopted child exactly once and 
 })
 
 test('F-UX-05 Remote: a refused /fork keeps its failure feedback and never the success notice', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const mainId = 'm3-4-pr4-cmd-fork-refused'
   // NO completed turn: the Host has no legal fork boundary.
   const fixture = await mountRunner(life, { resumeSessionId: mainId, seed: () => {} })
@@ -593,7 +592,6 @@ test('F-UX-05 Remote: a refused /fork keeps its failure feedback and never the s
   const sessionsBefore = fixture.host.ctx.sessions.list().length
   submit(fixture, '/fork')
   await waitFor('the fork refusal', () => notifications.some(message => message.includes('session/fork-unavailable')), 20_000)
-  await settle(400)
   assert.ok(!notifications.includes('Forked to a new session'),
     `a refused fork must never announce success: ${JSON.stringify(notifications)}`)
   assert.equal(fixture.host.ctx.sessions.list().length, sessionsBefore,
@@ -626,7 +624,7 @@ function retainFacts(sessions: ClientSessionsFace, id: string): { referenceCount
 }
 
 test('a card-less /copy failure is published once and produces no Host command row', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const mainId = 'b2a-f1-copy'
   const fixture = await mountRunner(life, { resumeSessionId: mainId, seed: seedWithoutAnswer })
   await waitFor('the remote runner mount', () => fixture.vt.getViewport().join('').length > 0, 20_000)
@@ -634,7 +632,6 @@ test('a card-less /copy failure is published once and produces no Host command r
   submit(fixture, '/copy')
   await waitFor('the card-less copy refusal is published', () =>
     notifications.some(message => message.includes('no assistant message yet')), 20_000)
-  await settle(400)
   assert.equal(
     notifications.filter(message => message.includes('no assistant message yet')).length, 1,
     'the card-less refusal is published EXACTLY once')
@@ -643,7 +640,7 @@ test('a card-less /copy failure is published once and produces no Host command r
 })
 
 test('a card-less /yolo unavailability is published, never reported as applied', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const mainId = 'b2a-f1-yolo'
   const fixture = await mountRunner(life, { resumeSessionId: mainId, seed: seedWithoutAnswer })
   await waitFor('the remote runner mount', () => fixture.vt.getViewport().join('').length > 0, 20_000)
@@ -651,7 +648,6 @@ test('a card-less /yolo unavailability is published, never reported as applied',
   submit(fixture, '/yolo')
   await waitFor('the card-less permission refusal is published', () =>
     notifications.some(message => /unavailable/.test(message)), 20_000)
-  await settle(400)
   assert.ok(!notifications.some(message => message.includes('approvals off')),
     'an unavailable permission writer is never reported as applied')
   assert.equal(fixture.hostCommandRuns(mainId), 0,
@@ -659,7 +655,7 @@ test('a card-less /yolo unavailability is published, never reported as applied',
 })
 
 test('a sessionless /logout with a stale roster opens the list ONCE instead of guessing', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   // No resumed Session: a sessionless command runs through the controller's
   // local-command path. The never-read (stale) authorization roster may not
   // decide a clear target, so an ambiguous/unknown argument opens the stored
@@ -671,7 +667,6 @@ test('a sessionless /logout with a stale roster opens the list ONCE instead of g
   submit(fixture, '/logout No-Such-Route')
   await waitFor('the stale /logout opened the stored credentials list', () =>
     fixture.vt.getViewport().join('\n').includes('Stored credentials'), 20_000)
-  await settle(400)
   assert.equal(
     notifications.filter(message => message.includes('unknown credential target')).length, 0,
     'a stale roster must not turn an ambiguous target into an error page')
@@ -689,74 +684,53 @@ test('a sessionless /logout with a stale roster opens the list ONCE instead of g
  * changes mid-flight. Both directions are driven deterministically below.
  */
 test('a Client-route error is still published once when the Host catalog claims the name mid-flight', async (t) => {
-  // The POSIX helper gates are cleared (and macOS/Windows skipped) so the copy
-  // policy's failure is deterministic; the OSC 52 write is the mid-flight hook.
-  if (process.platform === 'darwin' || process.platform === 'win32') {
-    t.skip('the native clipboard helper is attempted unconditionally on this platform')
-    return
-  }
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const mainId = 'b2a-f4-client'
-  const fixture = await mountRunner(life, {
-    resumeSessionId: mainId,
-    seed: (append) => {
-      append('turn/start', { turn: 1 })
-      append('step/start', { turn: 1, step: 1 })
-      append('user/message', {
-        id: 'u-f4', role: 'user', content: [{ type: 'text', text: 'copy source prompt' }], source: { kind: 'user' },
-      }, { surfaceOp: 'append' })
-      append('assistant/message', {
-        turn: 1, step: 1,
-        message: { id: 'a-f4', role: 'assistant', content: [{ type: 'text', text: 'COPY-F4-TEXT' }], source: { kind: 'model', provider: 'smoke', model: 'smoke' } },
-        stream: [], usage: { inputTokens: 1, outputTokens: 1 },
-      }, { surfaceOp: 'append' })
-      append('step/end', { turn: 1, step: 1 })
-      append('turn/end', { turn: 1, reason: { kind: 'completed' } })
-    },
-  })
-  await waitFor('the remote runner mount', () => fixture.vt.getViewport().join('').length > 0, 20_000)
+  const fixture = await mountRunner(life, { resumeSessionId: mainId, seed: seedWithoutAnswer })
+  await waitForCatalog(fixture, 'copy')
   const notifications = recordNotifications(life)
-  const clipboardEnvKeys = ['TMUX', 'DISPLAY', 'WAYLAND_DISPLAY'] as const
-  for (const key of clipboardEnvKeys) delete process.env[key]
-  life.defer(() => {
-    for (const key of clipboardEnvKeys) delete process.env[key]
-  })
-  // MID-FLIGHT CATALOG CHANGE: the copy's own tty write registers a genuine
-  // Host `/copy` claim before the handler returns its error. The dispatch route
-  // (Client registry) is already decided, so the error must still be published.
-  let hostClaimRegistered = false
-  const stdout = process.stdout as unknown as { write(data: unknown): boolean }
-  const previousWrite = stdout.write
-  const originalWrite = previousWrite.bind(stdout)
-  stdout.write = ((data: unknown, ...rest: unknown[]): boolean => {
-    if (typeof data === 'string' && data.includes(']52;c;') && !hostClaimRegistered) {
-      hostClaimRegistered = true
-      fixture.host.ctx.commands.register({
-        name: 'copy',
-        description: 'late genuine Host copy claim',
-        handler: () => ({ kind: 'success', text: 'late host copy ran' }),
-      })
-      throw new Error('controlled tty write failure')
+  const reader = fixture.aggregate.presentation.presentationReader
+  const read = reader.read.bind(reader)
+  let entered = false
+  let release!: () => void
+  const held = new Promise<void>(resolve => { release = resolve })
+  life.defer(release)
+  reader.read = async (...args) => {
+    const snapshot = await read(...args)
+    if (args[0] === mainId && !entered) {
+      entered = true
+      await held
     }
-    return (originalWrite as (...args: unknown[]) => boolean)(data, ...rest)
-  }) as typeof stdout.write
-  life.defer(() => { stdout.write = previousWrite })
-
+    return snapshot
+  }
+  life.defer(() => { reader.read = read })
   submit(fixture, '/copy')
-  await waitFor('the Client-route copy failure is published', () =>
-    notifications.some(message => message.includes('failed to copy last assistant message')), 20_000)
-  await settle(600) // let the injected claim reach the live catalog too
-  assert.equal(hostClaimRegistered, true,
-    'the mid-flight Host claim really was registered during the command')
-  assert.equal(
-    notifications.filter(message => message.includes('failed to copy last assistant message')).length, 1,
-    'the Client-route error is published EXACTLY once, even though the catalog now claims the name')
-  assert.equal(fixture.hostCommandRuns(mainId), 0,
-    'the invocation stayed on the Client registry route (no Host command/run row)')
+  await waitFor('the Client copy entered its assistant read', () => entered, 20_000)
+  let hostCalls = 0
+  fixture.host.ctx.commands.register({
+    name: 'copy',
+    description: 'late genuine Host copy claim',
+    handler: () => { hostCalls += 1; return { kind: 'success', text: 'late host copy ran' } },
+  })
+  // The official skills/change stream invalidates the live command catalog.
+  life.defer(fixture.host.ctx.skills.register({
+    name: 'catalog-refresh-trigger',
+    description: 'Host catalog change',
+    content: '# catalog invalidation',
+    source: 'runtime',
+    invocation: { userInvocable: true, modelInvocable: false },
+  }))
+  await waitForCatalog(fixture, 'copy', 'late genuine Host copy claim')
+  release()
+  await waitFor('the Client-route refusal was published', () =>
+    notifications.some(message => message.includes('no assistant message yet')), 20_000)
+  assert.equal(notifications.filter(message => message.includes('no assistant message yet')).length, 1)
+  assert.equal(hostCalls, 0, 'the in-flight invocation retains its Client route')
+  assert.equal(fixture.hostCommandRuns(mainId), 0)
 })
 
 test('TSP: a card-less command failure reaches the TSP Dock', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const mainId = 'b2a-f1-tsp'
   const { createRemoteApplicationHostFixture } = await import('../support/remote-application-fixture.ts')
   const host = await createRemoteApplicationHostFixture(life, 'b2a-f1-tsp-preset', {
@@ -786,7 +760,7 @@ test('TSP: a card-less command failure reaches the TSP Dock', async (t) => {
     waitForHostPrerequisites: async () => {},
     clientUiStartup: { sessionId: mainId },
   })
-  life.defer(() => aggregate.selected.disposeTransport().catch(() => {}))
+  life.defer(ownTransportTeardown(aggregate.selected).runFallback)
 
   const { installTspPane } = await import('../support/tsp-terminal-fixture.ts')
   const pane = installTspPane({})
@@ -813,8 +787,8 @@ test('TSP: a card-less command failure reaches the TSP Dock', async (t) => {
   const runnerFiber = runnerCtx.plugin(pluginCtx => {
     applyRunnerWithRuntime(pluginCtx, TuiConfigSchema({ fullscreen: 'off', sessionId: mainId } as never), override)
   })
+  life.defer(() => runnerFiber.dispose())
   await runnerFiber
-  life.defer(() => { runnerFiber.dispose() })
   await waitFor('the TSP surface mounted over the Remote composition', () =>
     pane.output.text().includes('dock.composer'), 25_000)
 
@@ -830,7 +804,7 @@ test('TSP: a card-less command failure reaches the TSP Dock', async (t) => {
 })
 
 test('extension (M3-6 PR1): the CLIENT-CONTEXT callback runs through the selected Client service; the Host-context twin and the Host executor are NEVER entered', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const mainId = 'm3-4-pr4-cmd-ext'
   let clientCalls = 0
   let hostExtensionCalls = 0
@@ -864,7 +838,6 @@ test('extension (M3-6 PR1): the CLIENT-CONTEXT callback runs through the selecte
 
   submit(fixture, '/pr4ext')
   await waitFor('the CLIENT-context extension callback ran', () => clientCalls === 1, 15_000)
-  await settle()
   assert.equal(hostExtensionCalls, 0,
     'the simultaneously present Host-context extension callback executed ZERO times (ignored authority)')
   assert.equal(fixture.hostCommandRuns(mainId), 0,
@@ -872,7 +845,7 @@ test('extension (M3-6 PR1): the CLIENT-CONTEXT callback runs through the selecte
 })
 
 test('Host command: executes EXACTLY ONCE through HostCommandPort', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const mainId = 'm3-4-pr4-cmd-host'
   let calls = 0
   const fixture = await mountRunner(life, {
@@ -881,7 +854,7 @@ test('Host command: executes EXACTLY ONCE through HostCommandPort', async (t) =>
   })
   // Re-read the host catalog for the current session (the runner's refresh
   // installs the claims; the initial install is the startup prefetch).
-  await settle(120)
+  await waitForCatalog(fixture, 'pr4host')
   const app = fixture.app()
   // Drive the REAL editor completion: type the prefix through the terminal,
   // observe the live dropdown row, then accept it. The popup row itself proves
@@ -913,14 +886,13 @@ test('Host command: executes EXACTLY ONCE through HostCommandPort', async (t) =>
     const kinds = fixture.events(mainId).map(event => event.type)
     return kinds.includes('command/run') && kinds.includes('command/done')
   }, 15_000)
-  await settle()
   assert.equal(calls, 1, 'exactly one handler entry')
   assert.equal(fixture.hostCommandRuns(mainId), 1,
     'exactly ONE command/run row — the Host command is never auto-retried or double-dispatched')
 })
 
 test('a live Remote Host /compact and /plan are visible candidates in the real editor', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const mainId = 'm6-4-pr4-compact-plan-display'
   const fixture = await mountRunner(life, {
     resumeSessionId: mainId,
@@ -938,7 +910,8 @@ test('a live Remote Host /compact and /plan are visible candidates in the real e
       },
     ],
   })
-  await settle(120)
+  await waitForCatalog(fixture, 'compact', 'Compact the conversation from the Host')
+  await waitForCatalog(fixture, 'plan', 'Toggle plan mode from the Host')
   typeInEditor(fixture.vt, '/comp')
   await waitForCompletionRow(fixture, 'compact', 'the Host /compact candidate paints in the live editor')
   const compactPopup = completionRowsBelowComposer(fixture.vt).join('\n')
@@ -958,7 +931,7 @@ test('a live Remote Host /compact and /plan are visible candidates in the real e
 })
 
 test('the Remote command catalogue routes Host /sessions to its real Host sink', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const mainId = 'b1-b-remote-sessions-command'
   let calls = 0
   const fixture = await mountRunner(life, {
@@ -970,7 +943,7 @@ test('the Remote command catalogue routes Host /sessions to its real Host sink',
       handler: () => { calls += 1; return { kind: 'success', text: 'Remote Host /sessions ran' } },
     }],
   })
-  await settle(120)
+  await waitForCatalog(fixture, 'sessions', 'Host session picker from the Remote catalog')
   const catalog = await fixture.aggregate.presentation.commandSource.readCommands(mainId)
   assert.ok(catalog?.some(command => command.name === 'sessions'),
     'the genuine Remote Host /sessions descriptor is in the authoritative command catalogue')
@@ -990,14 +963,13 @@ test('the Remote command catalogue routes Host /sessions to its real Host sink',
     const kinds = fixture.events(mainId).map(event => event.type)
     return kinds.includes('command/run') && kinds.includes('command/done')
   }, 15_000)
-  await settle()
   assert.equal(calls, 1, 'the Remote Host command handler ran exactly once')
   assert.equal(fixture.hostCommandRuns(mainId) - runsBefore, 1,
     'the Remote Host winner produced exactly one official command/run row')
 })
 
 test('collision (M3-6 PR1): the Host claim wins and the same-named CLIENT-CONTEXT extension callback is never invoked', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const mainId = 'm3-4-pr4-cmd-collision'
   let hostCalls = 0
   let clientCalls = 0
@@ -1013,7 +985,9 @@ test('collision (M3-6 PR1): the Host claim wins and the same-named CLIENT-CONTEX
       handler: () => { clientCalls += 1; return { kind: 'success', text: 'client' } },
     }],
   })
-  await settle(120)
+  await waitFor('the collision catalog was installed', () => {
+    try { return readFileSync(join(fixture.host.workRoot, 'logs', 'pi-tui-runtime', 'client', `runtime-${process.pid}.log`), 'utf8').includes('catalog applied') } catch { return false }
+  }, 20_000)
   assert.deepEqual([...fixture.app().commandCompletionsForTest()], [],
     'the Host/extension collision withdraws the whole displayed candidate set')
   submit(fixture, '/pr4collide')
@@ -1031,22 +1005,12 @@ test('collision (M3-6 PR1): the Host claim wins and the same-named CLIENT-CONTEX
     console.error('[collision-dump] viewport:\n' + fixture.vt.getViewport().join('\n'))
     throw error
   }
-  await settle()
+  await waitFor('Host collision command settled', () => fixture.events(mainId).some(event => event.type === 'command/done'), 15_000)
   assert.equal(clientCalls, 0, 'the Host claim owns the line — the colliding Client callback never runs')
 })
 
-test('a sessionless TUI built-in works before the first Session and creates none', async (t) => {
-  const life = testLifecycle(t)
-  const fixture = await mountRunner(life, {})
-  const before = fixture.host.ctx.sessions.list().length
-  submit(fixture, '/settings')
-  await settle(150)
-  assert.equal(fixture.host.ctx.sessions.list().length, before,
-    'a sessionless command never creates a Session')
-})
-
 test('/copy reaches the newest assistant message OUTSIDE the initial window by paging', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const mainId = 'm3-4-pr4-cmd-copy'
   const fixture = await mountRunner(life, {
     resumeSessionId: mainId,
@@ -1097,7 +1061,7 @@ test('a REAL Host `/export` claim wins over the same-named TUI built-in', async 
   // AUTHORITATIVE HOST catalog resolves the name first — the line goes to
   // HostCommandPort (one official command/run row), and the Client built-in
   // never executes its artifact-save path for it.
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const mainId = 'm3-4-pr4-cmd-export-claim'
   const fixture = await mountRunner(life, {
     resumeSessionId: mainId,
@@ -1117,7 +1081,7 @@ test('a REAL Host `/export` claim wins over the same-named TUI built-in', async 
       append('turn/end', { turn: 1, reason: { kind: 'completed' } })
     },
   })
-  await settle(120)
+  await waitForCatalog(fixture, 'export', 'Download this Session log as a ZIP archive')
   // The HOST catalog (the official plugin's registration) resolves /export.
   const resolves = await (async () => {
     const names = (await fixture.aggregate.presentation.commandSource.readCommands(mainId))?.map(entry => entry.name)
@@ -1153,7 +1117,7 @@ test('a REAL Host `/export` claim wins over the same-named TUI built-in', async 
 })
 
 test('sessionless standing skill: a Remote Client without a confirmed Host Workspace reports the selection prompt and creates NO Session', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const fixture = await mountRunner(life, {})
   const before = fixture.host.ctx.sessions.list().length
   submit(fixture, '/reload')
@@ -1162,7 +1126,6 @@ test('sessionless standing skill: a Remote Client without a confirmed Host Works
   // selection notice itself, never a specific interleaving.
   await waitFor('the explicit standing selection prompt rendered', () =>
     fixture.vt.getViewport().join('').includes('Select a Host workspace to load skills'), 15_000)
-  await settle(150)
   assert.equal(fixture.host.ctx.sessions.list().length, before,
     'the Remote standing refresh creates NO hidden Session')
   assert.equal(fixture.vt.getViewport().join('').includes('no sessionless standing skill catalog'), false,
@@ -1191,7 +1154,7 @@ async function assertRemoteTranscriptRoute(
   // and the official authenticated `GET /api/session.markdown` route serves the
   // Host Session Query snapshot. The Host executor is never entered and the
   // saved bytes equal the official formatter output over the SAME route inputs.
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const materializeBefore = options.materializeBeforeExport !== false
   const mainId = `m3-4-pr4-transcript-${materializeBefore ? 'route-inputs' : 'absent-path'}`
   const outDir = life.tempDir('dsh-remote-transcript-')
@@ -1242,7 +1205,7 @@ async function assertRemoteTranscriptRoute(
     assert.equal(await sessions.flush(session), true,
       'the Host durability barrier materialized the artifact before the export')
   }
-  await settle(120)
+  await waitForCatalog(fixture, 'transcript')
   submit(fixture, '/transcript')
   const target = join(outDir, `dsh-session-${mainId}.md`)
   await waitFor('the Client-local Markdown file landed', () => existsSync(target), 15_000)
@@ -1292,7 +1255,7 @@ test('stale catalog (M3-6 PR2): refresh A → Connection replacement → the old
   // defined generation B triggers the CommandSurface's own generation
   // subscription — NO user /reload — and the B catalog installs and serves
   // a mounted submission through the REAL Host handler exactly once.
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const sessionA = 'm3-4-pr4-catalog-stale-a'
   let bHostRuns = 0
   let staleClientRuns = 0
@@ -1496,7 +1459,7 @@ test('stale catalog (M3-6 PR2): refresh A → Connection replacement → the old
     'the held generation-A Host descriptor never installs into the display')
   submit(fixture, '/b-fresh-cmd')
   await waitFor('the B Host command entered its real handler', () => bHostRuns === 1, 15_000)
-  await settle()
+  await waitFor('B command settled', () => fixture.events(sessionA).some(event => event.type === 'command/done'), 15_000)
   assert.equal(bHostRuns, 1, 'exactly one B Host handler entry (no auto-retry, no double dispatch)')
   assert.equal(fixture.hostCommandRuns(sessionA) - commandRunsBefore, 1,
     'exactly ONE new official command/run row for the B Host command')
@@ -1512,7 +1475,6 @@ test('stale catalog (M3-6 PR2): refresh A → Connection replacement → the old
   const runsAfterB = fixture.hostCommandRuns(sessionA)
   submit(fixture, '/stale-cmd')
   await waitFor('the retired name fell to its Client twin', () => staleClientRuns === 1, 15_000)
-  await settle()
   assert.equal(staleClientRuns, 1,
     'the retired Host command is absent from the installed B claims — the Client twin now owns the line')
   assert.equal(fixture.hostCommandRuns(sessionA), runsAfterB,
@@ -1529,7 +1491,7 @@ test('TUI local commands stay reachable while the session RUNS and busy delivery
   // its Client handler. The PR5 authority correction makes
   // `hostCatalogResolves` the only Host-NAME discriminator, so the local
   // line takes the queue placeholder and the handler RUNS.
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const mainId = 'm3-4-pr5-reach-status'
   const llm = new StubStreamingLlmAdapter()
   const release = llm.hold()
@@ -1590,11 +1552,10 @@ test('TUI local commands stay reachable while the session RUNS and busy delivery
 })
 
 test('/copy under running + steer copies (the OSC 52 leg runs), never steers', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const mainId = 'm3-4-pr5-reach-copy'
   const llm = new StubStreamingLlmAdapter()
   const release = llm.hold()
-  life.defer(release)
   const fixture = await mountRunner(life, {
     resumeSessionId: mainId,
     llmAdapter: llm,
@@ -1614,6 +1575,7 @@ test('/copy under running + steer copies (the OSC 52 leg runs), never steers', a
     },
   })
   await waitFor('the window hydrated', () => fixture.vt.getViewport().join('').includes('REACH-COPY-TEXT'), 20_000)
+  life.defer(release)
   submit(fixture, 'hold this turn open')
   await waitFor('the session is running', () =>
     fixture.aggregate.presentation.sessionFacts.running(mainId) === true, 20_000)
@@ -1632,7 +1594,7 @@ test('/copy under running + steer copies (the OSC 52 leg runs), never steers', a
 })
 
 test('/transcript while running + steer still saves the committed cut locally and never steers', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const mainId = 'm3-4-pr5-reach-transcript'
   const outDir = life.tempDir('dsh-remote-transcript-running-')
   const llm = new StubStreamingLlmAdapter()
@@ -1680,19 +1642,19 @@ test('/transcript while running + steer still saves the committed cut locally an
 })
 
 test('negative controls: agent-facing and Host-owned lines keep their delivery under the same condition', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const mainId = 'm3-4-pr5-reach-neg'
   let hostRuns = 0
   const llm = new StubStreamingLlmAdapter()
   const release = llm.hold()
-  life.defer(release)
   const fixture = await mountRunner(life, {
     resumeSessionId: mainId,
     llmAdapter: llm,
     hostCommands: [{ name: 'pr5host', handler: () => { hostRuns += 1; return { kind: 'success', text: 'host ran' } } }],
     seed: () => {},
   })
-  await settle(120)
+  life.defer(release)
+  await waitForCatalog(fixture, 'pr5host')
   submit(fixture, 'hold this turn open')
   await waitFor('the session is running', () =>
     fixture.aggregate.presentation.sessionFacts.running(mainId) === true, 20_000)
@@ -1707,13 +1669,13 @@ test('negative controls: agent-facing and Host-owned lines keep their delivery u
   app.setDraft('/pr5host')
   app.submitDraft('accelerated')
   await waitFor('the Host command ran', () => hostRuns === 1, 15_000)
-  await settle()
+  await waitFor('Host command settled', () => fixture.events(mainId).some(event => event.type === 'command/done'), 15_000)
   assert.equal(hostRuns, 1, 'the Host command executed exactly once')
   release()
 })
 
 test('/exit and /quit request the exit with NO session creation (sessionless alias parity)', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const exits: number[] = []
   const fixture = await mountRunner(life, { appExit: code => { exits.push(code) } })
   const countSessions = (): number =>
@@ -1725,7 +1687,7 @@ test('/exit and /quit request the exit with NO session creation (sessionless ali
 })
 
 test('/exit (the canonical alias) behaves identically sessionless', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const exits: number[] = []
   const fixture = await mountRunner(life, { appExit: code => { exits.push(code) } })
   const countSessions = (): number =>
