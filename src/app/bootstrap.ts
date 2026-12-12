@@ -117,7 +117,7 @@ import type { ImageLimitsLike } from '../domain/media/types.ts'
 import { consumeDraftAttachments } from '../client/media/draft-attachments.ts'
 import type { DirectPrepareInputDeps } from './submission/direct-message-preparation.ts'
 import { dshVersion } from '../client/launcher/version.ts'
-import { createExitController, daemonResumeBackendOverride, formatDaemonDetachHint } from './bootstrap/exit.ts'
+import { createExitController, daemonResumeBackendOverride, formatDaemonDetachHint, formatBackendMigrationRelaunch } from './bootstrap/exit.ts'
 import { createExitIntentCoordinator, type StopCurrentWorkOutcome } from './bootstrap/exit-intent.ts'
 import { createExitIntentFacts } from './bootstrap/exit-facts.ts'
 import { type SessionRetirementReport } from '../app/session/owner-access.ts'
@@ -540,7 +540,8 @@ export function applyRunnerWithRuntime(
     // in this root is owned by its own catch below. (The split Client's ACTUAL
     // physical-surface readiness is settled through `startupSettlement` once
     // `surface.start` returned; this Host handshake is not that proof.)
-    startup.markSurfaceMounted?.()
+    const coldReady = startup.markSurfaceMounted?.()
+    const backendLaunchSource = startupSettlement?.backendSource ?? startup.backendSource
     // M6 UX PR2: the ONE process-local daemon administration capability.
     // Split Client: the value the real Client entry already built from its
     // officially verified Profile facts. Direct: bound here from the SAME
@@ -3680,6 +3681,7 @@ export function applyRunnerWithRuntime(
         // Settings follow-up is its ONLY consumer; it never reaches a Host
         // service, the Remote wire or an extension declaration.
         ...(profileDaemonAdmin === undefined ? {} : { profileDaemonAdmin }),
+        ...(backendLaunchSource === undefined ? {} : { backendLaunchSource }),
         // M6 UX PR2: the ONE transient user-conversion intent. The Settings
         // command submits the verified transition; the exit-intent owner reads
         // it as a permission to ASK (never a command to stop).
@@ -3827,7 +3829,7 @@ export function applyRunnerWithRuntime(
       openRewindPicker: () => applicationEvents.openRewindPicker(),
       // M6 UX PR1: `/exit` and `/quit` enter the ONE exit-intent classifier
       // (the exit controller stays the final commit below).
-      requestExit: () => exitIntent.request('slash'),
+      requestExit: (entry) => exitIntent.request(entry ?? 'slash'),
       // M4 PR4: the ONE `/reload-client` implementation. The Client-local
       // safety facts are read HERE — when the user handler runs, never at
       // registration and never cached — and the process-owned request is
@@ -4456,6 +4458,7 @@ export function applyRunnerWithRuntime(
     // M6 UX PR1: whether the committed exit carries a PROVEN "current work
     // stopped" fact. The daemon detach hint prints the stopped line only then.
     let exitWorkStopped = false
+    let exitBackendMigration = false
     /**
      * M6 UX PR2: the outcome of the ONE explicit whole-Host stop (only for a
      * confirmed verdict). It is set by the final exit root's admin step and
@@ -4511,7 +4514,7 @@ export function applyRunnerWithRuntime(
               'Profile identity unavailable; resume and daemon management commands were not generated.',
             ].join('\n')
           }
-          return formatDaemonDetachHint({
+          const hint = formatDaemonDetachHint({
             profile,
             sessionId,
             workStopped: exitWorkStopped,
@@ -4528,6 +4531,7 @@ export function applyRunnerWithRuntime(
 
             ...(exitHostStop === undefined ? {} : { hostStop: exitHostStop }),
           })
+          return exitBackendMigration ? `${hint}\n${formatBackendMigrationRelaunch(profile)}` : hint
         }
         // The Direct Host's official profileContext names the profile for EVERY
         // launch form, including the positional `dsh <name>` (see
@@ -4536,7 +4540,10 @@ export function applyRunnerWithRuntime(
         // profile.
         const profile = hostRunningProfile(ctx)
         const resume = resumeCommand(profile, sessionId)
-        return resume === undefined ? undefined : `${color.textDim('To resume this session:')} ${resume}`
+        const hint = resume === undefined ? undefined : `${color.textDim('To resume this session:')} ${resume}`
+        return exitBackendMigration
+          ? [hint, formatBackendMigrationRelaunch(profile)].filter(Boolean).join('\n')
+          : hint
       },
       exit,
       // M6 UX PR2: the ONE explicit whole-Host stop, bound to the SAME
@@ -4562,13 +4569,11 @@ export function applyRunnerWithRuntime(
      * final commit. Direct `unknown` protects a still-live in-process owner;
      * Remote `unknown` refuses to pretend the Host is idle.
      */
-    const exitIntent = createExitIntentCoordinator({
-      diag,
+    const exitFacts = createExitIntentFacts({
       // The live facts are their own testable composition seam: the full
       // Session scope (sessionless generation included), the Remote transport
       // identity captured on EVERY path, the admission/shell facts and the
       // official running status. Nothing is cached between calls.
-      facts: createExitIntentFacts({
         backend: () => selectedRuntime.kind === 'direct' ? 'direct' : 'daemon',
         scopes: sessionScope,
         admissionPending: () => submission.composerHoldActive(),
@@ -4620,9 +4625,13 @@ export function applyRunnerWithRuntime(
           if (config.configReadiness() !== 'ready') return false
           return state?.backend === 'direct'
         },
-      }),
-      commit: ({ workStopped, hostStopRequested }) => {
+    })
+    const exitIntent = createExitIntentCoordinator({
+      diag,
+      facts: exitFacts,
+      commit: ({ workStopped, hostStopRequested, backendMigration }) => {
         exitWorkStopped = workStopped
+        exitBackendMigration = backendMigration === true
         // The ONE human-exit clear: BEFORE the exit controller latches and
         // before the generic disposal chain (which never clears). A signal,
         // PTY EOF, fatal, HMR or Client reexec never reaches this callback.
@@ -6458,10 +6467,31 @@ export function applyRunnerWithRuntime(
     // RBS-2: arm the ONE normal-launch Remote first-owner activation flight
     // SYNCHRONOUSLY after command registration and event wiring and BEFORE
     // `bindRendererInput()`, without awaiting Host IO in the startup path.
+    const normalOnboardingLaunch = backendLaunchSource === 'profile'
+      && configuredExactSessionId === undefined && sessionLaunch === undefined
+      && startup.presetId === undefined
+      && (remoteSources === undefined ? coldReady !== undefined : normalRemoteActivationEligible)
+    const attemptOnboarding = (): void => {
+      if (!normalOnboardingLaunch || cleanedUp || lifecycleController.signal.aborted) return
+      const facts = exitFacts.capture()
+      if (facts.activity !== 'idle' || facts.shellRunning
+        || surface.composer.getDraft() !== ''
+        || draftImages.values().length > 0 || draftFiles.values().length > 0
+        || surface.hasReloadBlockingInteraction()
+        || submission.hasUnsettledClientWrite() || backend.config.hasUnsettledWrites()
+        || ownership.gate.pending || ownership.barrier.inTransition || sessionRuntime.hasPendingForks()) return
+      try {
+        command.openBackendOnboarding()
+      } catch (error) {
+        diag.warn('startup onboarding not admitted', { error: safeErrorMessage(error) })
+      }
+    }
+    let launchActivationStarted = false
     if (shouldActivateRemoteOnLaunch
       && ownership.currentSessionId() === undefined
       && !lifecycleController.signal.aborted
       && !cleanedUp) {
+      launchActivationStarted = true
       const launchActivation = sessionRuntime.activateFirstSession('launch')
       if (!(compatibleOtherBuild && startupSettlement?.authenticatedBuilds?.initialSurface === true)) {
         surface.display.notify('Preparing session…', 'info')
@@ -6474,7 +6504,11 @@ export function applyRunnerWithRuntime(
           if (cleanedUp || lifecycleController.signal.aborted) return
           status.updateWelcomeCard()
           status.refresh()
-          if (settled.kind === 'ready' || settled.kind === 'superseded') return
+          if (settled.kind === 'ready') {
+            if (settled.joinedByInput !== true) attemptOnboarding()
+            return
+          }
+          if (settled.kind === 'superseded') return
           // If normal launch activation refused/failed before creating a live
           // owner while a confirmed Host Workspace exists, restore the standing
           // catalog path once so true sessionless capability stays available.
@@ -6514,6 +6548,16 @@ export function applyRunnerWithRuntime(
       lookupCallArgs: (callId) => presentation.toolArgs(callId),
       dangerCommand,
     })
+    if (normalOnboardingLaunch) {
+      if (remoteSources === undefined && coldReady !== undefined) {
+        runOwned('cold startup onboarding', () => coldReady, {
+          diag,
+          onResult: (granted) => { if (granted) attemptOnboarding() },
+        })
+      } else if (!launchActivationStarted) {
+        attemptOnboarding()
+      }
+    }
   }
 
   /** Report a startup-root failure before the fatal lifecycle owns it: the

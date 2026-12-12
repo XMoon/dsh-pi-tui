@@ -120,6 +120,10 @@ export function daemonResumeBackendOverride(
 }
 
 /** POSIX-safe single-argument quoting for a copy-paste shell hint. */
+export function formatBackendMigrationRelaunch(profile: string): string {
+  return `Relaunch using the saved backend: dsh --profile ${shellQuote(profile)}`
+}
+
 function shellQuote(value: string): string {
   if (/^[A-Za-z0-9_@%+=:,./-]+$/u.test(value)) return value
   return `'${value.replace(/'/gu, `'\\''`)}'`

@@ -14,16 +14,18 @@ uses the same profile-scoped local endpoint (a native Windows Named Pipe).
 
 ## Select a backend
 
-Direct is the default. To try daemon mode for a single interactive launch:
+Daemon is the default on Linux, macOS and Windows. An explicit saved Direct
+preference still takes precedence over that default. To recover or use Direct
+for a single interactive launch:
 
 ~~~sh
-DSH_PI_TUI_BACKEND=daemon dsh --profile pi-tui
+DSH_PI_TUI_BACKEND=direct dsh --profile pi-tui
 ~~~
 
 PowerShell:
 
 ~~~powershell
-$env:DSH_PI_TUI_BACKEND='daemon'; dsh --profile pi-tui
+$env:DSH_PI_TUI_BACKEND='direct'; dsh --profile pi-tui
 ~~~
 
 Alternatively, set **/settings → Host → Backend** to `daemon`
@@ -31,6 +33,14 @@ and start a new TUI. This stored setting applies on the next launch only;
 it does not change the backend of a Client already running. A one-launch
 `DSH_PI_TUI_BACKEND` override has precedence over the Profile setting and
 does not write it back.
+
+An eligible normal cold launch offers the unfinished Profile onboarding once.
+Choose Later to continue without saving a choice, or return to
+**/settings → Host → Backend → Onboarding**. A different runtime is saved for
+the next launch and requests the normal exit flow; it never hot-switches.
+The optional Daemon Setup can be completed separately without installing
+a service. Direct is planned for retirement and may be removed in the next
+release.
 
 Daemon mode requires a real interactive TTY on every supported platform. A
 supported daemon launch authenticates or starts the Profile's one Host as

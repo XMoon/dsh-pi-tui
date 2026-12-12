@@ -121,6 +121,7 @@ import type {
   WebStartupPreferenceState,
   BackendStartupPreferenceConfig,
   BackendStartupPreferenceState,
+  OnboardingIntent,
   PublicBackendValue,
   AcpStartupPreferenceConfig,
   AcpStartupPreferenceState,
@@ -2700,7 +2701,12 @@ class DirectBackendStartupPreferenceConfig implements BackendStartupPreferenceCo
       : undefined
     // Direct's settings service object identity is the Host settings authority.
     const generation = settings === undefined ? undefined : settingsAuthorityOf(settings)
-    return { backend, revision, generation, userOverridden: userSection?.backend !== undefined }
+    const onboarding = value?.onboarding
+    return {
+      backend, revision, generation, userOverridden: userSection?.backend !== undefined,
+      ...(userSection?.backend === 'daemon' ? { userDaemon: true } : {}),
+      ...(onboarding === 'pending' || onboarding === 'backend-confirmed' || onboarding === 'daemon-choice-complete' ? { onboarding } : {}),
+    }
   }
 
   async setBackend(value: PublicBackendValue, expectedRevision: number, generation: object): Promise<SectionMutationOutcome> {
@@ -2720,6 +2726,13 @@ class DirectBackendStartupPreferenceConfig implements BackendStartupPreferenceCo
     // Direct's Host is in-process: the settings service read IS the live
     // authoritative config read. There is no snapshot to force past.
     return this.read()
+  }
+
+  async confirmOnboarding(intent: OnboardingIntent, expectedRevision: number, generation: object): Promise<SectionMutationOutcome> {
+    const ops: SettingsMutationOp[] = []
+    if (intent.kind === 'backend') ops.push({ op: 'set', path: ['backend'], value: intent.backend })
+    ops.push({ op: 'set', path: ['onboarding'], value: intent.kind === 'daemon-choice-complete' ? 'daemon-choice-complete' : 'backend-confirmed' })
+    return mutateDirectSection(this.ctx, TUI_STARTUP_NS, ops, expectedRevision, generation)
   }
 }
 

@@ -609,6 +609,7 @@ function workflowStatusPill(status: WorkflowRunStatus): string {
     case 'cancelled':
     case 'interrupted': return color.warning(`[${status}]`)
   }
+
 }
 
 /** The Workflow member row mark: completed → success, running → primary,
@@ -2002,7 +2003,7 @@ interface JobWorkspaceRecord {
  * whose physical effect must wait for the user to LEAVE the workspace is
  * applied only on `user-exit`.
  */
-export type SettingsWorkspaceCloseReason = 'user-exit' | 'forced'
+export type SettingsWorkspaceCloseReason = 'user-exit' | 'forced' | 'onboarding-exit'
 
 /**
  * The opening options of ONE Settings workspace (Phase 3B / B2-A). The
@@ -2060,6 +2061,7 @@ export interface SettingsWorkspaceOpenOptions {
   /** The row this open selects first (the Web Settings return path,
    *  S2/PR-B §B3.4): a re-entry restores the SAME row instead of the default. */
   readonly initialRowId?: import('./tui/panels/settings-workspace-panel.ts').SettingsWorkspaceRowId
+  readonly initialOnboarding?: true
   /** C2-R5: the typed professional page to mount on the first real body grant
    *  (a bare `/footer` or `/keybindings` deeplink). It is valid ONLY with the
    *  exact `initialRowId`; the command layer validates the pair before leasing. */
@@ -29262,10 +29264,26 @@ export class TuiApp {
    * @param options - the pages, the write channel and the teardown notification.
    * @returns the instance-fenced handle of THIS workspace.
    */
+  /** Automatic entry may not retire another local owner or steal a draft. */
+  canOpenBackendOnboarding(): boolean {
+    return this.transcriptSearchScreenIsEligible(this.fullscreen ?? this.tui)
+      && this.workspaceLeaseFreezeDepth === 0
+      && this.ownsPhysicalKeyboard(this.editor)
+      && this.seatInputMode() === 'prompt'
+      && this.editor.getText() === ''
+      && this.events.isImageDraft?.() !== true
+      && !this.editor.isPasteCapturePending()
+      && !this.editor.isShowingAutocomplete()
+      && this.keybindings.leaderMachine()?.pending !== true
+  }
+
   openSettingsWorkspace(
     source: SettingsWorkspaceSource,
     options: SettingsWorkspaceOpenOptions,
   ): SettingsWorkspaceHandle {
+    if (options.initialOnboarding === true && !this.canOpenBackendOnboarding()) {
+      throw new Error('the surface is not available for automatic onboarding')
+    }
     this.assertWorkspaceLeaseAvailable('Settings')
     let record: WorkspaceLeaseRecord
     // The ONE close reason of THIS open (C2-R2): the panel's own L0 gesture
@@ -29281,11 +29299,11 @@ export class TuiApp {
       ...(options.aboutStatusSource === undefined ? {} : { aboutStatusSource: options.aboutStatusSource }),
       ...(options.onAboutEnter === undefined ? {} : { onAboutEnter: options.onAboutEnter }),
       ...(options.onAboutLeave === undefined ? {} : { onAboutLeave: options.onAboutLeave }),
-      onClose: () => {
+      onClose: (reason) => {
         // The user's OWN close gesture (L0 Esc / Close): record it BEFORE the
         // lease is retired, so the notification that follows the restore sees
         // the real reason.
-        closeReason = 'user-exit'
+        closeReason = reason ?? 'user-exit'
         record.close()
       },
       ...(options.onOpenPlugins === undefined ? {} : { onOpenPlugins: options.onOpenPlugins }),
@@ -29366,21 +29384,25 @@ export class TuiApp {
       },
       daemonSetup: options.daemonSetup,
       ...(options.onDaemonSetupConfirm === undefined ? {} : {
-        onDaemonSetupConfirm: (choice, settle) => options.onDaemonSetupConfirm!(choice, result => {
+        onDaemonSetupConfirm: (choice, settle, onboarding) => options.onDaemonSetupConfirm!(choice, (result, reason) => {
           if (this.disposed || this.workspaceLease !== record) return
-          settle(result)
-        }),
+          settle(result, reason)
+        }, onboarding),
       }),
     }, {
       // A typed row deeplink restores ITS row: a re-entry from a specialist
       // page (or the Web page) never lands the user on the default theme row.
       ...options.initialRowId === undefined ? {} : { initialRowId: options.initialRowId },
+      ...options.initialOnboarding === undefined ? {} : { initialOnboarding: options.initialOnboarding },
       ...options.initialSpecialist === undefined ? {} : { initialSpecialist: options.initialSpecialist },
       ...options.initialCategory === undefined ? {} : { initialCategory: options.initialCategory },
       ...options.initialModelsView === undefined ? {} : { initialModelsView: options.initialModelsView },
       ...options.initialAccountView === undefined ? {} : { initialAccountView: options.initialAccountView },
     })
-    record = this.leaseWorkspaceScreen('settings', panel, () => options.onClose?.(closeReason))
+    record = this.leaseWorkspaceScreen('settings', panel, () => options.onClose?.(
+      closeReason === 'onboarding-exit' && !this.transcriptSearchScreenIsEligible(this.fullscreen ?? this.tui)
+        ? 'forced' : closeReason,
+    ))
     const close = (): void => record.close()
     return {
       close,

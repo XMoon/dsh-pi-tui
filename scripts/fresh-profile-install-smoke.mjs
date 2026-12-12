@@ -12,7 +12,7 @@
  * It accepts an ABSOLUTE candidate tarball path (or exactly one tarball in the
  * package root) and an explicit DSH runtime pin (rc.3/rc.4/rc.5, default rc.5),
  * installs the real npm DSH family into an isolated harness, and drives the
- * PUBLIC `dsh --profile pi-tui` Direct and `DSH_PI_TUI_BACKEND=daemon` entries
+ * PUBLIC explicit Direct and default Daemon `dsh --profile pi-tui` entries
  * through real PTYs. The internal surface records are used only as structured
  * evidence for the official Client Domains readiness; the public painted
  * frames and process lifecycle remain the user-visible authority.
@@ -218,6 +218,7 @@ function writeLauncher(workDir, invocation, env, exitPath, extraEnv = {}) {
     `export pnpm_config_minimum_release_age=${shellQuote(env.pnpm_config_minimum_release_age)}`,
     `export npm_config_userconfig=${shellQuote(env.npm_config_userconfig)}`,
     `export NPM_CONFIG_USERCONFIG=${shellQuote(env.NPM_CONFIG_USERCONFIG)}`,
+    'unset DSH_PI_TUI_BACKEND',
     ...Object.entries(extraEnv).map(([key, value]) => `export ${key}=${shellQuote(value)}`),
     'export TERM="${TERM:-xterm-256color}"',
     `${shellQuote(invocation[0])} ${shellQuote(invocation[1])} --profile pi-tui`,
@@ -282,7 +283,8 @@ async function runPaintedSurface({ workDir, profileDir, harnessDir, env, label, 
     let sawFrame = false
     await waitFor(() => {
       frame = tmux.capturePane()
-      if (/[╭╮╰╯]/u.test(frame) && /type a message|New session|DeepSeek|dsh-pi-tui/u.test(frame)) { sawFrame = true; return true }
+      if (label === 'daemon' && frame.includes('Choose your runtime') && frame.includes('Later') && frame.includes('Confirm [Enter]')) { sawFrame = true; return true }
+      if (label !== 'daemon' && /[╭╮╰╯]/u.test(frame) && /type a message|New session|DeepSeek|dsh-pi-tui/u.test(frame)) { sawFrame = true; return true }
       return !tmux.hasSession()
     }, `${label} painted frame`, 180_000)
     assert(sawFrame, `${label}: no painted TUI frame; tail=${frame.replace(/[\u0000-\u001f\u007f]/gu, ' ').slice(-800)}`, 'SURFACE_BOOT_FAILURE')
@@ -593,6 +595,7 @@ async function runLiveEvidence({ profile, profileRoot, bundled, workDir, candida
     harnessDir: profile.harnessDir,
     env: profile.env,
     label: 'direct',
+    extraEnv: { DSH_PI_TUI_BACKEND: 'direct' },
   })
   const directExit = await finishPaintedSurface({ ...direct, label: 'direct' })
 
@@ -604,8 +607,10 @@ async function runLiveEvidence({ profile, profileRoot, bundled, workDir, candida
       harnessDir: profile.harnessDir,
       env: profile.env,
       label: 'daemon',
-      extraEnv: { DSH_PI_TUI_BACKEND: 'daemon' },
     })
+    assert(/>\s+Later/u.test(daemon.tmux.capturePane()), 'default onboarding does not select a management action', 'SURFACE_BOOT_FAILURE')
+    daemon.tmux.sendKey('Enter')
+    await waitFor(() => !daemon.tmux.capturePane().includes('Choose your runtime') && /❯|type a message/u.test(daemon.tmux.capturePane()), 'default onboarding Later returned to composer', 90_000)
   } catch (error) {
     await quiesceDaemon({ dsh, profile })
     throw error

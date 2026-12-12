@@ -12646,7 +12646,7 @@ async function waitForPublicProfileBackendKind(handle, label, timeoutMs = 120_00
     }
     const frame = await withProcessNativeOperation('public-daemon-profile-frame', handle.launchId,
       () => handle.terminal.text({ full: false })).catch(() => '')
-    if (publicComposerVisible(frame)) {
+    if (publicComposerVisible(frame) || publicOnboardingVisible(handle, frame)) {
       // The CLI itself paints nothing in daemon mode; the Client child must be
       // observed before a composer can exist there. One settling read avoids
       // classifying a just-spawned Client as Direct.
@@ -12716,7 +12716,7 @@ async function waitForPublicHostChildOrUsableSurface(handle, existing, label, su
           surface: { marker: 'workspace', typed: false, cleared: true, frame },
         }
       }
-    } else if (publicComposerVisible(frame)) {
+    } else if (publicComposerVisible(frame) || publicOnboardingVisible(handle, frame)) {
       return {
         kind: 'reuse',
         surface: await waitForPublicUsableSurface(handle, `${label} reused daemon surface`),
@@ -12761,6 +12761,13 @@ function publicComposerVisible(frame) {
   return PUBLIC_DAEMON_COMPOSER.test(publicFrameOf(frame))
 }
 
+function publicOnboardingVisible(handle, frame) {
+  return handle.initialSurface === 'onboarding'
+    && frame.includes('Settings · Host · Backend')
+    && (frame.includes('Choose your runtime') || frame.includes('Daemon setup'))
+    && />\s+Later/u.test(frame) && frame.includes('Confirm [Enter]')
+}
+
 async function waitForPublicFrame(handle, predicate, label, timeoutMs) {
   const started = Date.now()
   for (;;) {
@@ -12793,7 +12800,10 @@ async function waitForPublicUsableSurface(handle, label, timeoutMs = PUBLIC_DAEM
     }
     const frame = await withProcessNativeOperation('public-daemon-surface-frame', handle.launchId,
       () => handle.terminal.text({ full: false })).catch(() => '')
-    if (publicComposerVisible(frame)) {
+    if (publicOnboardingVisible(handle, frame)) {
+      return { marker: 'onboarding', typed: false, cleared: true, frame }
+    }
+    if (handle.initialSurface !== 'onboarding' && publicComposerVisible(frame)) {
       await withProcessNativeOperation('public-daemon-probe-type', handle.launchId,
         () => handle.terminal.type('x'))
       const accepted = await waitForPublicFrame(handle, text => /❯\s*x/u.test(text), `${label} composer probe`, 30_000)
@@ -13139,8 +13149,8 @@ function assertPublicLaunchInputs(message) {
   if (!Number.isInteger(cols) || cols < 20 || cols > 400) throw new Error('INPUT_UNQUALIFIED: START_PUBLIC_DAEMON cols must be an integer in 20..400')
   if (!Number.isInteger(rows) || rows < 10 || rows > 200) throw new Error('INPUT_UNQUALIFIED: START_PUBLIC_DAEMON rows must be an integer in 10..200')
   const surface = message.surface ?? 'chat'
-  if (surface !== 'chat' && surface !== 'workspace') {
-    throw new Error('INPUT_UNQUALIFIED: START_PUBLIC_DAEMON surface must be chat or workspace')
+  if (surface !== 'chat' && surface !== 'workspace' && surface !== 'onboarding') {
+    throw new Error('INPUT_UNQUALIFIED: START_PUBLIC_DAEMON surface must be chat, workspace or onboarding')
   }
   const ownWorkspace = message.ownWorkspace === true
   if (message.ownWorkspace !== undefined && message.ownWorkspace !== true) {
@@ -13873,7 +13883,7 @@ async function waitForNativeReuseSurfaceOrExit(handle, label, surface, timeoutMs
       if (frame.includes('Choose workspace') || frame.includes('Sessions')) {
         return { kind: 'surface', surface: { marker: 'workspace', typed: false, cleared: true, frame } }
       }
-    } else if (publicComposerVisible(frame)) {
+    } else if (publicComposerVisible(frame) || publicOnboardingVisible(handle, frame)) {
       return { kind: 'surface', surface: await waitForPublicUsableSurface(handle, `${label} reused native surface`) }
     }
     if (Date.now() - started >= timeoutMs) {

@@ -63,9 +63,9 @@ dsh --profile pi-tui
 
 ### 两种运行方式，同一套 DSH 会话语义
 
-| | Direct（默认） | Daemon（可选，Linux/macOS/Windows 11 x64） |
+| | Direct | Daemon（Linux/macOS/Windows 11 x64 默认） |
 |---|---|---|
-| 启动 | `dsh --profile pi-tui` | `DSH_PI_TUI_BACKEND=daemon dsh --profile pi-tui`（PowerShell：`$env:DSH_PI_TUI_BACKEND='daemon'; dsh --profile pi-tui`） |
+| 启动 | `DSH_PI_TUI_BACKEND=direct dsh --profile pi-tui`（PowerShell：`$env:DSH_PI_TUI_BACKEND='direct'; dsh --profile pi-tui`） | `dsh --profile pi-tui`（无已保存的覆盖值时） |
 | 进程 | TUI 与 Host 同进程 | Host 独立运行，TUI 是可断开的 Client |
 | 多入口 | 当前进程内的交互界面 | 多个 TUI + 官方 Web + 可选本地 ACP 访问同一 Host/Session |
 | 退出 | 结束 Direct 程序 | 默认仅断开 Client，Host 不因此自动停止 |

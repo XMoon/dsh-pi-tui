@@ -358,6 +358,19 @@ specialist-page contract below).
     Host. Leaving the view does not cancel an accepted task; a late result
     cannot repaint a successor visit or lease. Without local authority the
     view is explanatory and read-only.
+    Ordinary Backend changes and Setup do not change onboarding progress.
+    An eligible unfinished Profile can also open the same Settings lease at
+    Backend through `Onboarding [O]`, or through the normal cold-launch offer.
+    The runtime chooser starts on Later. A confirmed same-runtime Daemon
+    choice advances to the existing Setup choices; Keep Direct saves only
+    progress and returns. A different runtime uses Save and exit after an
+    authoritative verified save. In onboarding Setup, Keep current setup or
+    explicit Done on a real result saves completion using the original choice's
+    revision and generation; native failure is not success, but may still be
+    acknowledged with Done. Later, Back, selection and forced closure never
+    complete a choice. Save conflicts/unknown outcomes preserve actual
+    management results and do not retry or roll back. A retired visit cannot
+    open a successor stage or exit the Client.
   - `Git attribution`, `Home/End keys`, `Mouse wheel lines`, `Notifications`,
     `Notification method` and `Terminal progress` are APPLY-FIRST like
     `icon-style`/`progress-updates`/`response-style`, each driving its ONE

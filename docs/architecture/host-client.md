@@ -2,8 +2,9 @@
 
 This document owns the long-lived Host/Client boundary: locality, the semantic
 port contract, Direct/Remote equivalence, currentness/identity rules and the
-qualification tiers. Direct is the default public backend; `daemon` is the
-opt-in local split-process backend: the Host/Client link is supported on
+qualification tiers. `daemon` is the default public backend on the supported
+platforms; Direct remains explicitly selectable and the default elsewhere.
+The local split-process Host/Client link is supported on
 Linux, macOS and Windows (native x64, ordinary local fixed-NTFS paths), and one
 Host process plus zero or more Client processes
 (`dist/local-host.mjs` / `dist/local-client.mjs`; the Host lifetime is
@@ -191,7 +192,8 @@ second Host service or runtime graph.
 configuration authority is the official Profile Config `tui-startup.backend`
 (rendered by the startup row's `.volatile()` schema), overridable for one launch
 by the `DSH_PI_TUI_BACKEND` environment variable. The fixed precedence is
-`DSH_PI_TUI_BACKEND` > Profile backend > `direct`, and `direct` is the default.
+`DSH_PI_TUI_BACKEND` > Profile backend > the platform default
+(`daemon` on Linux, macOS and Windows; `direct` elsewhere).
 There is no `--backend` CLI flag and no `wire-local` alias: an empty or unknown
 environment value (including case variants) is an illegal input that fails
 closed with a stable reason, never a silent Direct fallback; an illegal Profile
@@ -227,6 +229,18 @@ launch" and never hot-switches the running process or restarts the Host, and an
 environment override never writes back to the Profile. The `.volatile()` Config
 value lets a Direct and a Remote TUI Client read and write the same Host Profile
 node through the official revision-checked Settings mutation.
+
+The same volatile namespace owns Profile onboarding progress:
+`pending` (default), `backend-confirmed`, or `daemon-choice-complete`.
+An absent/unknown progress projection is not pending. Explicit onboarding
+backend confirmation writes backend and progress in one official mutation;
+Keep Direct and service completion write progress alone. The official USER
+layer distinguishes an explicitly selected Daemon from inherited Daemon.
+Only normal Profile-selected cold launches can offer unfinished onboarding
+automatically, once at the mounted and registered idle surface after initial
+Session activation (if any). Explicit launch targets, overrides, HMR, reexec,
+input-owned activation and competing owners do not receive an automatic offer.
+Settings owns the manual continuation and no startup offer itself writes Config.
 
 ## Split-process local Host transport
 

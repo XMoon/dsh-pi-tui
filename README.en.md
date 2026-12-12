@@ -63,9 +63,9 @@ dsh --profile pi-tui
 
 ### Two modes, one DSH Session authority
 
-| | Direct (default) | Daemon (opt-in, Linux/macOS/Windows 11 x64) |
+| | Direct | Daemon (default on Linux/macOS/Windows 11 x64) |
 |---|---|---|
-| Launch | `dsh --profile pi-tui` | `DSH_PI_TUI_BACKEND=daemon dsh --profile pi-tui` (PowerShell: `$env:DSH_PI_TUI_BACKEND='daemon'; dsh --profile pi-tui`) |
+| Launch | `DSH_PI_TUI_BACKEND=direct dsh --profile pi-tui` (PowerShell: `$env:DSH_PI_TUI_BACKEND='direct'; dsh --profile pi-tui`) | `dsh --profile pi-tui` with no saved override |
 | Process | TUI and Host in one process | Independent Host; TUI is a detachable Client |
 | Frontends | Current in-process terminal surface | Multiple TUIs + official Web + optional local ACP on one Host/Session |
 | Exit | Ends the Direct application | Normally detaches only the Client; does not stop Host |

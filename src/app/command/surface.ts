@@ -357,6 +357,7 @@ export interface CommandSurfaceDeps<Selection extends ModelSelectionValue, Exact
     /** M6 UX PR2: the process-local daemon administration capability, when
      *  provable; forwarded unchanged to the Settings follow-up. */
     readonly profileDaemonAdmin?: TuiCommandRunner['profileDaemonAdmin']
+    readonly backendLaunchSource?: 'env' | 'profile'
     /** M6 UX PR2: the transient daemon→direct user-conversion intent. */
     readonly recordBackendExitTransition?: TuiCommandRunner['recordBackendExitTransition']
   }
@@ -481,7 +482,7 @@ export interface CommandSurfaceDeps<Selection extends ModelSelectionValue, Exact
   /** The rewind-picker entry (the runner's /rewind + double-Esc seam). */
   readonly openRewindPicker: () => void
   /** The ONE exit orchestration. */
-  readonly requestExit: () => void
+  readonly requestExit: (entry?: 'backend-migration') => void
   /**
    * M4 PR4: the split Client's ONE manual reload entry. Supplied by the
    * composition root only where a real Client process capability is mounted;
@@ -572,6 +573,7 @@ export interface CommandSurface<Selection extends ModelSelectionValue, ExactAgen
    * content, which settles inside the read owner. Only the composition root
    * calls it; a refusal states itself through the returned result.
    */
+  openBackendOnboarding(): void
   openStartupSessionBrowser(request: {
     readonly scope?: 'current' | 'all'
     readonly initialQuery: string
@@ -744,6 +746,7 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
    * public entry refuses through the existing notice path instead of opening a
    * Browser of its own.
    */
+  let backendOnboardingOpener: (() => void) | undefined
   let sessionBrowserOpener:
     ((scope?: 'current' | 'all' | {
       readonly scope?: 'current' | 'all'
@@ -1303,6 +1306,7 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
       // fact — `registerTuiCommands` supplies it only when the `/sessions`
       // registration really installed one.
       sessionBrowserOpener = installed.openSessionBrowser
+      backendOnboardingOpener = installed.openBackendOnboarding
       // Mouse PR4: the `/tasks` UI entry rides its own registration fact. An
       // absent member means THAT registration degraded (a genuine Host-owned
       // `/tasks`/`/subagents`), so the status segment's action is refused.
@@ -1681,6 +1685,7 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
       // semantic reader through the coordinator, repaint cheaply, no duplicated force).
       forceContextMeasurementResult: () => deps.status.forceContextMeasurementResult(),
       backendKind: deps.backend.kind,
+      ...(deps.backend.backendLaunchSource === undefined ? {} : { backendLaunchSource: deps.backend.backendLaunchSource }),
       // M6 UX PR2: the process-local daemon administration capability, when
       // this composition can prove the official local Profile identity.
       ...(deps.backend.profileDaemonAdmin === undefined
@@ -1999,6 +2004,7 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
     // TSP-7 Welcome D: the `/sessions` UI entry and its real availability.
     openSessionBrowser,
     openStartupSessionBrowser,
+    openBackendOnboarding: () => backendOnboardingOpener?.(),
     sessionBrowserAvailable,
     // Mouse PR4: the `/tasks` UI entry and its real availability (the
     // registration fact AND the live mounted Task Center capability).

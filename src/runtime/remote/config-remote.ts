@@ -120,6 +120,7 @@ import type {
   WebStartupPreferenceState,
   BackendStartupPreferenceConfig,
   BackendStartupPreferenceState,
+  OnboardingIntent,
   PublicBackendValue,
   AcpStartupPreferenceConfig,
   AcpStartupPreferenceState,
@@ -2282,7 +2283,12 @@ class RemoteBackendStartupPreferenceConfig implements BackendStartupPreferenceCo
     // The value/revision may be the last-known projection of a stale mirror;
     // only a CURRENT committed read owns a writable Host authority identity.
     const generation = this.mirror.readyGeneration()
-    return { backend, revision, generation, userOverridden: user?.backend !== undefined }
+    const onboarding = value?.onboarding
+    return {
+      backend, revision, generation, userOverridden: user?.backend !== undefined,
+      ...(user?.backend === 'daemon' ? { userDaemon: true } : {}),
+      ...(onboarding === 'pending' || onboarding === 'backend-confirmed' || onboarding === 'daemon-choice-complete' ? { onboarding } : {}),
+    }
   }
 
   async setBackend(value: PublicBackendValue, expectedRevision: number, generation: object): Promise<SectionMutationOutcome> {
@@ -2307,6 +2313,13 @@ class RemoteBackendStartupPreferenceConfig implements BackendStartupPreferenceCo
     // another Client is observed even before its invalidation event arrives.
     await this.mirror.describeFresh()
     return this.read()
+  }
+
+  async confirmOnboarding(intent: OnboardingIntent, expectedRevision: number, generation: object): Promise<SectionMutationOutcome> {
+    const ops: RemoteSettingsPathOp[] = []
+    if (intent.kind === 'backend') ops.push({ op: 'set', path: ['backend'], value: intent.backend })
+    ops.push({ op: 'set', path: ['onboarding'], value: intent.kind === 'daemon-choice-complete' ? 'daemon-choice-complete' : 'backend-confirmed' })
+    return mutateRemoteSection(this.mirror, TUI_STARTUP_NS, ops, expectedRevision, generation)
   }
 }
 

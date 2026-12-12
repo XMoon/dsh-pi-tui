@@ -2436,6 +2436,7 @@ async function runLocalClientEntryBody(
             normalPublicLaunch: launchEnvelope !== undefined
               && expectedHostInstanceId === undefined
               && input.mountKind === 'initial',
+            ...(launchEnvelope?.backendSource === undefined ? {} : { backendSource: launchEnvelope.backendSource.source }),
           }, launchWorkspace)
         })
         await runnerFiber

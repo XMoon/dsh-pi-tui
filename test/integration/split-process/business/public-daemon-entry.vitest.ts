@@ -723,21 +723,21 @@ test.skipIf(process.env.SPLIT_VITEST_PUBLIC_AUTHORITY_CONTROL !== '1')(
 
 const ownershipRefusalProbe = process.env.SPLIT_VITEST_PROCESS_PROBE_POINT === 'public-daemon-ownership-refused'
 
-test('keeps the default Direct launch independent of the split backend', async () => {
+test('keeps an explicit Direct launch independent of the split backend', async () => {
   const scene = await createSplitProcessScene()
   const launches: PublicDaemonLaunch[] = []
   let testError: unknown
   try {
-    // Cold default Direct must be proven with no existing split Host/Client.
+    // Cold explicit Direct must be proven with no existing split Host/Client.
     const sessionsAtStart = [...await scene.sessionIds()].sort()
     const coldScopeBefore = await scene.publicScopeState()
     expect(coldScopeBefore.registry).toBe('absent')
     expect(coldScopeBefore.launch).toBe('absent')
     expect(coldScopeBefore.hosts).toEqual([])
-    const cold = await scene.startPublicDaemon({ label: 'direct-cold-default', cols: 120, rows: 36 })
+    const cold = await scene.startPublicDaemon({ label: 'direct-cold-explicit', backend: 'direct', cols: 120, rows: 36 })
     launches.push(cold)
     expect(cold.ready, 'the cold default Direct launch reached a usable surface').toBe(true)
-    expect(cold.backend, 'the cold launch really followed the persisted default').toBeNull()
+    expect(cold.backend, 'the cold launch used the explicit Direct recovery selector').toBe('direct')
     expect(cold.host, 'a cold Direct launch owns no split Host').toBeNull()
     expect(cold.client, 'a cold Direct launch owns no split Client').toBeNull()
     expect(cold.hostAttempt, 'a cold Direct launch captured no Host attempt').toBeNull()
@@ -774,10 +774,10 @@ test('keeps the default Direct launch independent of the split backend', async (
     const launchBefore = fileDigest(join(scene.scopeDir, 'launch.json'))
     const sessionsBeforeWarmDirect = [...await scene.sessionIds()].sort()
 
-    const launch = await scene.startPublicDaemon({ label: 'direct-warm-default', cols: 120, rows: 36 })
+    const launch = await scene.startPublicDaemon({ label: 'direct-warm-explicit', backend: 'direct', cols: 120, rows: 36 })
     launches.push(launch)
     expect(launch.ready, 'the warm default Direct launch reached a usable surface').toBe(true)
-    expect(launch.backend, 'the warm launch really followed the persisted default, not an env selector').toBeNull()
+    expect(launch.backend, 'the warm launch used the explicit Direct recovery selector').toBe('direct')
     expect(launch.host, 'a Direct launch owns no split Host').toBeNull()
     expect(launch.client, 'a Direct launch owns no split Client').toBeNull()
     expect(launch.hostAttempt, 'a Direct launch captured no Host attempt').toBeNull()
@@ -1378,6 +1378,14 @@ test('persists the public daemon preference for the next launch without restarti
     await waitForFrame(current, '> Backend', 'the Backend row is focused')
     await current.press('Enter')
     await waitForFrame(current, 'Choose value', 'the Backend value chooser')
+    // The new inherited default is Daemon. Establish a genuinely different
+    // stored value before testing the explicit Daemon write below.
+    await current.press('Up')
+    await waitForFrame(current, '> Direct', 'the Direct candidate focused')
+    await current.press('Enter')
+    await waitForFrameMatch(current, f => /Value\s+Direct\b/u.test(f) && f.includes('Saved'), 'the Direct save')
+    await current.press('Enter')
+    await waitForFrame(current, 'Choose value', 'the Backend value chooser reopened')
     await current.press('Down')
     // Wait for the actual focus transition before committing. Under a loaded
     // concurrent runner the key can otherwise arrive before the chooser has
@@ -1395,6 +1403,8 @@ test('persists the public daemon preference for the next launch without restarti
       frame => !frame.includes('Daemon works without installing')
         && /Value\s+Daemon(?:\s|$)/u.test(frame) && frame.includes('Saved'),
       'the verified backend readback after declining setup')
+    await waitForFrame(current, 'Applies on next launch; current TUI/Host remains', 'the next-launch-only statement')
+    await waitForFrame(current, 'Current launch: daemon (environment override)', 'the current launch override fact')
 
     const after = await current.kernelState()
     expect(after.hostPid, 'the current Host process was not restarted').toBe(before.hostPid)
@@ -1416,8 +1426,17 @@ test('persists the public daemon preference for the next launch without restarti
     await exitPublicLaunch(current, 'settings current launch')
     await current.stopHost()
 
-    // One env-override launch followed by one unoverridden cold launch proves
-    // both precedence and persistence, without an intermediate Host generation.
+    const persisted = await scene.startPublicDaemon({ label: 'settings-persisted-daemon', surface: 'onboarding' })
+    launches.push(persisted)
+    expect(persisted.client, 'the saved Daemon preference starts a real Client without env').not.toBeNull()
+    expect(persisted.host, 'the saved Daemon preference starts/attaches a real Host without env').not.toBeNull()
+    await waitForFrame(persisted, '> Later', 'the unfinished onboarding default')
+    await persisted.press('Enter') // the observed default Later
+    await waitForFrame(persisted, '❯', 'the persisted daemon composer')
+    expect((await persisted.daemonStatus()).fields.host).toBe('ready')
+    await exitPublicLaunch(persisted, 'persisted daemon launch')
+    await persisted.stopHost()
+
     const directOverride = await scene.startPublicDaemon({ label: 'settings-env-direct', backend: 'direct' })
     launches.push(directOverride)
     expect(directOverride.host, 'the Direct env override starts no Host').toBeNull()
@@ -1425,10 +1444,12 @@ test('persists the public daemon preference for the next launch without restarti
     await waitForFrame(directOverride, '❯', 'the Direct env override composer')
     await exitPublicLaunch(directOverride, 'Direct env override')
 
-    const persistedAgain = await scene.startPublicDaemon({ label: 'settings-persisted-daemon-again' })
+    const persistedAgain = await scene.startPublicDaemon({ label: 'settings-persisted-daemon-again', surface: 'onboarding' })
     launches.push(persistedAgain)
     expect(persistedAgain.client, 'the Direct env override did not rewrite the saved Daemon preference').not.toBeNull()
     expect(persistedAgain.host, 'the persisted preference still starts a daemon Host').not.toBeNull()
+    await waitForFrame(persistedAgain, '> Later', 'the unfinished onboarding after the Direct override')
+    await persistedAgain.press('Enter') // the observed default Later
     await waitForFrame(persistedAgain, '❯', 'the persisted daemon composer after the Direct override')
     expect((await persistedAgain.daemonStatus()).fields.host).toBe('ready')
     await exitPublicLaunch(persistedAgain, 'persisted daemon after Direct')

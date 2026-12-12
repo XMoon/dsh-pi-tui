@@ -50,6 +50,103 @@ const STEP_TIMEOUT_MS = 30_000
 const NAVIGATION_TIMEOUT_MS = 120_000
 const EXIT_TIMEOUT_MS = 120_000
 
+test.skipIf(process.platform !== 'linux')(
+  'persists cold public onboarding choices and migrates through the actual exit coordinator',
+  async () => {
+    const scene = await createSplitProcessScene()
+    try {
+      const first = await scene.startPublicDaemon({ label: 'onboarding-default', surface: 'onboarding', cols: 120, rows: 40 })
+      expect(first.backend).toBeNull()
+      expect(first.client).not.toBeNull()
+      expect(first.host).not.toBeNull()
+      expect(first.surface?.marker).toBe('onboarding')
+      const host = await first.kernelState()
+      expect((await first.daemonStatus()).fields.unit).toBe('none')
+      const runtime = await waitForFrame(first, f => f.includes('Choose your runtime') && selected(f, 'Later'), 'cold default')
+      expect(runtime).toContain('Daemon (Recommended)')
+      // Explicitly choose Direct, not an automatic fallback.
+      await first.press('Up')
+      await waitForFrame(first, f => selected(f, 'Direct') && f.includes('Save and exit [Enter]'), 'migration confirmation')
+      await first.press('Enter')
+      await waitForFrame(first, f => selected(f, 'Leave daemon Host running and exit'), 'default Leave decision')
+      await first.press('Enter')
+      const exited = await first.waitForExit(EXIT_TIMEOUT_MS)
+      expect(exited.code).toBe(0)
+      expect(exited.signal).toBeNull()
+      expect(exited.text).toContain('Relaunch using the saved backend:')
+      expect((await first.kernelState()).hostBirth).toBe(host.hostBirth)
+      expect((await first.kernelState()).hostState).toBe('alive')
+      await first.close()
+
+      const direct = await scene.startPublicDaemon({ label: 'onboarding-direct-relaunch', cols: 120, rows: 40 })
+      expect(direct.backend).toBeNull()
+      expect(direct.client).toBeNull()
+      expect(direct.host).toBeNull()
+      expect(direct.surface?.marker).toBe('composer')
+      expect(await direct.text()).not.toContain('Choose your runtime')
+      const patch = join(scene.installation.profileDir, 'cordis.patch.yml')
+      const startup = () => (parseYaml(readFileSync(patch, 'utf8')) as Array<{ id: string; config?: Record<string, unknown> }>).find(row => row.id === 'tui-startup')?.config
+      expect(startup()?.backend).toBe('direct')
+      expect(startup()?.onboarding).toBe('backend-confirmed')
+
+      // The ordinary Backend write remains independent of onboarding and
+      // changes only the next-launch backend.
+      await direct.submit('/settings')
+      await waitForFrame(direct, f => f.includes('Settings · Categories'), 'Direct Settings')
+      await direct.press('Down')
+      await waitForFrame(direct, f => selected(f, 'Host'), 'Host category')
+      await direct.press('Enter')
+      await waitForFrame(direct, f => selected(f, 'Backend'), 'Backend row')
+      await direct.press('Enter')
+      await waitForFrame(direct, f => f.includes('Choose value') && selected(f, 'Direct'), 'Backend choice')
+      await direct.press('Down')
+      await waitForFrame(direct, f => selected(f, 'Daemon') && f.includes('Enter confirm'), 'Daemon candidate')
+      await direct.press('Enter')
+      await waitForFrame(direct, f => f.includes('Daemon works without installing'), 'ordinary Setup')
+      await direct.press('Escape')
+      await waitForFrame(direct, f => f.includes('Saved') && !f.includes('Daemon works without installing'), 'ordinary verified save')
+      expect(startup()?.backend).toBe('daemon')
+      expect(startup()?.onboarding).toBe('backend-confirmed')
+      for (let i = 0; i < 4; i++) {
+        const frame = await direct.text()
+        if (!frame.includes('Settings ·')) break
+        const level = frame.split('\n').find(line => line.includes('Settings ·'))
+        await direct.press('Escape')
+        await waitForFrame(direct, f => !f.includes('Settings ·') || !f.includes(level!), 'return from Settings')
+      }
+      await waitForFrame(direct, f => f.includes('❯') && !f.includes('Settings ·'), 'Direct composer')
+      await direct.submit('/exit')
+      expect((await direct.waitForExit(EXIT_TIMEOUT_MS)).code).toBe(0)
+      await direct.close()
+      // Reuse is not required across a Direct writer's separate Loader.
+      // Stop the exact old Host through the captured public authority so the
+      // next cold launch reads the actual persisted progress.
+      await first.stopHost()
+      const service = await scene.startPublicDaemon({ label: 'onboarding-service-relaunch', surface: 'onboarding', cols: 120, rows: 40 })
+      await waitForFrame(service, f => f.includes('Daemon setup') && f.includes('Keep current setup') && selected(f, 'Later'), 'resumed service choice')
+      await service.press('Up')
+      await waitForFrame(service, f => selected(f, 'Keep current setup') && f.includes('Confirm [Enter]'), 'Keep confirmation')
+      await service.press('Enter')
+      await waitForFrame(service, f => f.includes('❯') && !f.includes('Settings ·'), 'service complete')
+      expect(startup()?.onboarding).toBe('daemon-choice-complete')
+      expect((await service.daemonStatus()).fields.unit).toBe('none')
+      await service.submit('/exit')
+      expect((await service.waitForExit(EXIT_TIMEOUT_MS)).code).toBe(0)
+      await service.close()
+      await service.stopHost()
+      const complete = await scene.startPublicDaemon({ label: 'onboarding-complete-relaunch', cols: 120, rows: 40 })
+      expect(complete.surface?.marker).toBe('composer')
+      expect(await complete.text()).not.toContain('Choose your runtime')
+      await complete.submit('/exit')
+      expect((await complete.waitForExit(EXIT_TIMEOUT_MS)).code).toBe(0)
+      await complete.close()
+      await complete.stopHost()
+    } finally {
+      await scene.dispose()
+    }
+  },
+)
+
 function asError(error: unknown): Error {
   return error instanceof Error ? error : new Error(String(error))
 }

@@ -304,6 +304,7 @@ function stubRunner(ctx: Context, app: TuiApp): TuiCommandRunner {
       },
       backendStartupPreference: {
         read: () => undefined, readFresh: async () => undefined,
+        confirmOnboarding: async () => ({ kind: 'rejected', reason: 'no Host settings in this fixture' }),
         setBackend: async (_value: 'direct' | 'daemon', _revision: number, _generation: object) => ({ kind: 'accepted' as const }),
       },
       acpStartupPreference: {

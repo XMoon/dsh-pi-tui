@@ -595,7 +595,7 @@ export interface TuiCommandRunner {  ctx: Context
    * appExit; the Direct owned-session retirement runs inside the appExit
    * disposal) — shared by Ctrl+C/Ctrl+D, /exit and /quit. Command handlers
    * must NEVER stop the app, flush or exit themselves. */
-  requestExit(): void
+  requestExit(entry?: 'backend-migration'): void
   /**
    * M4 PR4: the split Client's ONE manual `/reload-client` entry. The
    * composition root supplies the implementation, which performs the
@@ -833,6 +833,7 @@ export interface TuiCommandRunner {  ctx: Context
    * guessed one from optional fields.
    */
   readonly backendKind: 'direct' | 'remote'
+  readonly backendLaunchSource?: 'env' | 'profile'
   /**
    * M6 UX PR2: the ONE process-local daemon administration capability, when
    * this composition can prove the official local Profile identity. It is the
@@ -1248,6 +1249,7 @@ export function registerTuiCommands(
    * under exactly the same degradation as `openModelPicker`.
    */
   openModelQuick?(): Promise<CommandResult>
+  openBackendOnboarding?(): void
   /**
    * TSP-7 Welcome D: the argument-free UI entry into the SAME registered
    * `/sessions` Session Browser lifecycle the typed command runs — the Welcome
@@ -2946,6 +2948,9 @@ export function registerTuiCommands(
     // identical rule as `/model` above: a Host-owned duplicate name leaves the
     // entry undefined, so the Welcome paints its disabled form instead of
     // bypassing the Host route with a second listing of its own.
+    ...(registrationFailures.some(failure => failure.startsWith('/settings:'))
+      ? {}
+      : { openBackendOnboarding: settingsCommands.openBackendOnboarding }),
     ...(registrationFailures.some(failure => failure.startsWith('/sessions:'))
       ? {}
       : {
