@@ -56,7 +56,6 @@ import {
   recoverDefaultDaemon,
   compatibilityFailureLine,
   CompatFailure,
-  delay,
   distributionArgument,
   dshInvocation,
   EXPECTED_PACKAGE_NAME,
@@ -647,10 +646,13 @@ async function main() {
     }
     assertNoPi2dshSurfaceFailures(tuiLog, tmux)
 
+    const composerHasDraft = (pane, text) => pane.split(/\r?\n/u)
+      .some(line => line.trimEnd() === (text === '' ? '❯' : `❯ ${text}`))
+    const waitForDraft = (text, label, timeout = TIMEOUTS.command) => waitUntil(label, timeout, () =>
+      tmux.hasSession() && composerHasDraft(tmux.capturePane(), text), 'COMPAT_INPUT_FAILURE')
     const submit = async text => {
       tmux.sendLiteral(text)
-      await waitUntil(`${text} composer input`, TIMEOUTS.command, () =>
-        tmux.hasSession() && tmux.capturePane().split(/\r?\n/u).some(line => line.trimEnd() === `❯ ${text}`), 'COMPAT_INPUT_FAILURE')
+      await waitForDraft(text, `${text} composer input`)
       tmux.sendKey('Enter')
     }
     await submit('/new')
@@ -708,27 +710,33 @@ async function main() {
     assertNoPi2dshSurfaceFailures(tuiLog, tmux)
 
     tmux.sendKey('q')
-    await waitUntil('Pi component dispose', TIMEOUTS.dispose, () => readEvidence(evidencePath).disposeCount === 1, 'COMPAT_DISPOSE_FAILURE')
-    await delay(250)
-    tmux.resize(99, 30)
-    await delay(250)
-    const disposedEvidence = readEvidence(evidencePath)
-    if (disposedEvidence.doneCount !== 1) fail('COMPAT_DISPOSE_FAILURE', `Pi custom component must invoke done exactly once before close: ${disposedEvidence.doneCount}`)
-    if (disposedEvidence.disposeCount !== 1) fail('COMPAT_DISPOSE_FAILURE', `component dispose count changed after close: ${disposedEvidence.disposeCount}`)
-    if (tmux.capturePane().includes('PI2DSH_COMPAT_READY')) fail('COMPAT_DISPOSE_FAILURE', 'closed Pi component remained visible after dispose')
-    assertNoPi2dshSurfaceFailures(tuiLog, tmux)
+    await waitUntil('Pi component disposed and composer restored', TIMEOUTS.dispose, () => {
+      const evidence = readEvidence(evidencePath)
+      if (evidence.doneCount > 1 || evidence.disposeCount > 1) {
+        fail('COMPAT_DISPOSE_FAILURE', 'Pi component completed or disposed more than once')
+      }
+      if (!tmux.hasSession() || evidence.doneCount !== 1 || evidence.disposeCount !== 1) return false
+      const pane = tmux.capturePane()
+      return !pane.includes('PI2DSH_COMPAT_READY') && composerHasDraft(pane, '')
+    }, 'COMPAT_DISPOSE_FAILURE')
 
+    // Exercise the restored editor after a real resize, not merely after a
+    // delay following dispose. The new draft is the positive input witness.
+    tmux.resize(99, 30)
     tmux.sendLiteral('host-ok')
-    await delay(350)
-    await waitUntil('host editor after component close', TIMEOUTS.dispose, () => tmux.capturePane().includes('host-ok'), 'COMPAT_DISPOSE_FAILURE')
+    await waitForDraft('host-ok', 'host editor after component close and resize', TIMEOUTS.dispose)
     assertNoPi2dshSurfaceFailures(tuiLog, tmux)
 
     tmux.sendKey('C-c')
-    await delay(250)
+    await waitForDraft('', 'host editor draft cleared', TIMEOUTS.input)
     await submit('/exit')
     await waitUntil('TUI shutdown', TIMEOUTS.dispose, () => !tmux.hasSession(), 'COMPAT_DISPOSE_FAILURE')
     await stopDefaultDaemon(dsh, workDir, env, daemon)
     context.daemonLaunch = undefined
+    const disposedEvidence = readEvidence(evidencePath)
+    if (disposedEvidence.doneCount !== 1 || disposedEvidence.disposeCount !== 1) {
+      fail('COMPAT_DISPOSE_FAILURE', `Pi component must complete and dispose exactly once: done=${disposedEvidence.doneCount}, dispose=${disposedEvidence.disposeCount}`)
+    }
     assertNoPi2dshSurfaceFailures(tuiLog, tmux)
     console.log(`pi2dsh compatibility smoke passed — ${basename(context.tarball)} × ${context.pairing.bridgeSpec} × DSH ${context.pairing.dshVersion}`)
     console.log(`candidate: ${context.candidatePackage.name}@${context.candidatePackage.version} sha256=${sha256(context.tarball)}`)

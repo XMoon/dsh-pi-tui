@@ -1423,6 +1423,12 @@ test('card-less preset commands report their actual Session outcome without forg
   // a developer's native clipboard. The Direct clipboard suite covers the
   // other delivery legs independently.
   if (process.platform === 'linux') {
+    // /copy reads the Client's durable window, not the live stream or Host
+    // Agent status. Wait for this Session's actual assistant message.
+    await waitFor('the Client received the durable assistant reply', () =>
+      fixture.aggregate.wire.client.sessions.binding(SessionId(sessionId))?.eventSource.getSnapshot().entries
+        .some(entry => entry.type === 'event' && entry.event.type === 'assistant/message'
+          && entry.event.data.message.content.some(block => block.type === 'text' && block.text === 'remote reply')) === true, 20_000)
     const writes: string[] = []
     const originalWrite = process.stdout.write
     const originalIsTTY = Object.getOwnPropertyDescriptor(process.stdout, 'isTTY')
