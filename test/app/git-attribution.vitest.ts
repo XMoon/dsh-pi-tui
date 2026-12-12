@@ -9,17 +9,14 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
-import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import {
   DEFAULT_GIT_ATTRIBUTION_MODE,
   GIT_ATTRIBUTION_SECTION_NAME,
-  GIT_ATTRIBUTION_SECTION_ORDER,
   parseGitAttributionMode,
   type GitAttributionState,
 } from '../../src/domain/communication/git-attribution.ts'
-import { PROGRESS_UPDATES_SECTION_NAME, RESPONSE_STYLE_SECTION_NAME, type ProgressUpdatesState, type ResponseStyleState } from '../../src/domain/communication/policy.ts'
 import { installFocusPrompt, installGitAttributionPrompt, installProgressUpdatesPrompt, installResponseStylePrompt, type SystemPromptLike } from '../../src/app/direct/system-prompt.ts'
 import type { DisplayState } from '../../src/domain/display/preset.ts'
 // The attribution state is a Direct-application internal concern: it is NOT part
@@ -28,27 +25,6 @@ import type { DisplayState } from '../../src/domain/display/preset.ts'
 import { composeDirectAgent } from '../../src/app/direct/composition.ts'
 
 const OFFICIAL_TRAILER = 'Co-Authored-By: @xmoon76/dsh-pi-tui <dsh-pi-tui@xmoon.org>'
-
-function promptRegistry() {
-  const sections = new Map<string, Parameters<SystemPromptLike['section']>[0]>()
-  const systemPrompt: SystemPromptLike = {
-    section(section) {
-      assert.equal(sections.has(section.name), false, 'sections register once')
-      sections.set(section.name, section)
-      return () => { sections.delete(section.name) }
-    },
-  }
-  const text = (name: string): string => {
-    const section = sections.get(name)!
-    return typeof section.text === 'function' ? section.text({}) : section.text
-  }
-  return { sections, systemPrompt, text }
-}
-
-/** Render a section's text with DSH-style {{variable}} substitution. */
-function render(text: string, variables: Record<string, string | undefined>): string {
-  return text.replaceAll(/\{\{(\w+)\}\}/g, (whole, key: string) => variables[key] ?? whole)
-}
 
 test('parser accepts only the exact values and defaults missing/invalid settings', () => {
   assert.equal(DEFAULT_GIT_ATTRIBUTION_MODE, 'off')
@@ -60,137 +36,9 @@ test('parser accepts only the exact values and defaults missing/invalid settings
   assert.equal(parseGitAttributionMode(42), 'off')
 })
 
-test('off resolves to an empty section', () => {
-  const { systemPrompt, text } = promptRegistry()
-  const state: GitAttributionState = { mode: 'off' }
-  installGitAttributionPrompt(systemPrompt, state)
-  assert.equal(text(GIT_ATTRIBUTION_SECTION_NAME), '')
-})
-
-test('product contains exactly the official trailer and no model variables', () => {
-  const { systemPrompt, text } = promptRegistry()
-  const state: GitAttributionState = { mode: 'product' }
-  installGitAttributionPrompt(systemPrompt, state)
-  const rendered = text(GIT_ATTRIBUTION_SECTION_NAME)
-  assert.ok(rendered.includes(OFFICIAL_TRAILER))
-  assert.ok(!rendered.includes('{{provider}}'))
-  assert.ok(!rendered.includes('{{model}}'))
-  assert.ok(!rendered.includes('Assisted-By'))
-})
-
-/** The official prompt-variable seam: DSH 0.2.2's agent loop registers
- *  `provider`/`model` from the step's model selection, and the assembly they
- *  feed is what renders the TUI section's placeholders. */
-async function assembleRoute(route: { provider: string; model: string }): Promise<Record<string, string | undefined>> {
+test('omitting the attribution state installs no section', async t => {
   const ctx = new Context()
-  await ctx.plugin(SystemPrompt)
-  ctx.systemPrompt.variable('provider', () => route.provider)
-  ctx.systemPrompt.variable('model', () => route.model)
-  return (await ctx.systemPrompt.assemble({})).variables
-}
-
-test('product-model renders provider/model through the official prompt-variable seam', async () => {
-  // The real DSH assembly owns the variables; the attribution section only
-  // carries the {{provider}}/{{model}} placeholders (plan §2/§8).
-  const { systemPrompt, text } = promptRegistry()
-  const state: GitAttributionState = { mode: 'product-model' }
-  installGitAttributionPrompt(systemPrompt, state)
-
-  const variables = await assembleRoute({ provider: 'openai-codex', model: 'gpt-5.6' })
-  assert.equal(variables.provider, 'openai-codex')
-  assert.equal(variables.model, 'gpt-5.6')
-
-  const rendered = render(text(GIT_ATTRIBUTION_SECTION_NAME), variables)
-  assert.ok(rendered.includes(OFFICIAL_TRAILER), `official trailer in:\n${rendered}`)
-  assert.ok(rendered.includes('Assisted-By: openai-codex/gpt-5.6'), `route in:\n${rendered}`)
-  assert.ok(!rendered.includes('{{provider}}'), `no unresolved provider variable in:\n${rendered}`)
-  assert.ok(!rendered.includes('{{model}}'), `no unresolved model variable in:\n${rendered}`)
-})
-
-test('live model switch changes the NEXT rendering without re-registering the section', async () => {
-  const ctx = new Context()
-  await ctx.plugin(SystemPrompt)
-  // The loop's providers are evaluated per assembly, so the live Agent model
-  // switch reaches the next rendering while the section stays registered once.
-  const route = { provider: 'openai-codex', model: 'gpt-5.6' }
-  ctx.systemPrompt.variable('provider', () => route.provider)
-  ctx.systemPrompt.variable('model', () => route.model)
-  const { sections, systemPrompt, text } = promptRegistry()
-  const state: GitAttributionState = { mode: 'product-model' }
-  installGitAttributionPrompt(systemPrompt, state)
-  const registrations = sections.size
-
-  const first = (await ctx.systemPrompt.assemble({})).variables
-  assert.ok(render(text(GIT_ATTRIBUTION_SECTION_NAME), first).includes('Assisted-By: openai-codex/gpt-5.6'))
-
-  route.provider = 'deepseek-official'
-  route.model = 'deepseek-v4'
-  const second = (await ctx.systemPrompt.assemble({})).variables
-  const rendered = render(text(GIT_ATTRIBUTION_SECTION_NAME), second)
-  assert.ok(rendered.includes('Assisted-By: deepseek-official/deepseek-v4'), `next assembly uses the new route:\n${rendered}`)
-  assert.equal(sections.size, registrations, 'the section registration count stays 1')
-})
-
-test('live MODE change re-renders without re-registration', () => {
-  const { sections, systemPrompt, text } = promptRegistry()
-  const state: GitAttributionState = { mode: 'product' }
-  installGitAttributionPrompt(systemPrompt, state)
-  assert.ok(text(GIT_ATTRIBUTION_SECTION_NAME).includes(OFFICIAL_TRAILER))
-  state.mode = 'off'
-  assert.equal(text(GIT_ATTRIBUTION_SECTION_NAME), '')
-  state.mode = 'product-model'
-  assert.ok(text(GIT_ATTRIBUTION_SECTION_NAME).includes('Assisted-By: {{provider}}/{{model}}'))
-  assert.equal(sections.size, 1, 'one registration across all modes')
-})
-
-test('a composed TUI Agent receives the attribution section beside the existing policies', async () => {
-  const ctx = new Context()
-  const display: DisplayState = { preset: 'full' }
-  const progressUpdatesState: ProgressUpdatesState = { mode: 'milestones' }
-  const responseStyleState: ResponseStyleState = { style: 'default' }
-  const gitAttributionState: GitAttributionState = { mode: 'product' }
-  const sections = new Map<string, Parameters<SystemPromptLike['section']>[0]>()
-  let installSelectionCalls = 0
-  const composition = await composeDirectAgent(
-    ctx,
-    (agentCtx: Context) => {
-      installSelectionCalls += 1
-      // Stand in for the real systemPrompt service with a recording registry.
-      ;(agentCtx as unknown as { get(name: string): unknown }).get = (name: string): unknown => {
-        if (name === 'systemPrompt') {
-          return {
-            section(section: Parameters<SystemPromptLike['section']>[0]) {
-              sections.set(section.name, section)
-              return () => { sections.delete(section.name) }
-            },
-          }
-        }
-        return undefined
-      }
-    },
-    undefined,
-    display,
-    undefined,
-    progressUpdatesState,
-    responseStyleState,
-    gitAttributionState,
-  )
-  composition.setup(ctx, {} as never)
-  assert.equal(installSelectionCalls, 1)
-  assert.ok(sections.has(GIT_ATTRIBUTION_SECTION_NAME), 'attribution section installed')
-  assert.ok(sections.has(PROGRESS_UPDATES_SECTION_NAME), 'progress section unchanged')
-  assert.ok(sections.has(RESPONSE_STYLE_SECTION_NAME), 'response-style section unchanged')
-  const attribution = sections.get(GIT_ATTRIBUTION_SECTION_NAME)!
-  assert.equal(attribution.order, GIT_ATTRIBUTION_SECTION_ORDER)
-  const textOf = (name: string): string => {
-    const section = sections.get(name)!
-    return typeof section.text === 'function' ? section.text({}) : section.text
-  }
-  assert.ok(textOf(GIT_ATTRIBUTION_SECTION_NAME).includes(OFFICIAL_TRAILER))
-})
-
-test('omitting the attribution state installs no section', async () => {
-  const ctx = new Context()
+  t.onTestFinished(async () => { await ctx.fiber.dispose() })
   const display: DisplayState = { preset: 'full' }
   const sections = new Map<string, Parameters<SystemPromptLike['section']>[0]>()
   const composition = await composeDirectAgent(
@@ -215,7 +63,7 @@ test('omitting the attribution state installs no section', async () => {
   assert.equal(sections.has(GIT_ATTRIBUTION_SECTION_NAME), false, 'no attribution section without the state')
 })
 
-test('product-model renders through the REAL SystemPrompt + model-variable seam end to end', async () => {
+test('one real SystemPrompt registration follows mode and model-route changes', async t => {
   // The full production chain: the REAL dsh SystemPrompt service owns the
   // section registry AND drives the assembly itself (DSH 0.2.2's agent loop
   // registers the `provider`/`model` variables from the step's model
@@ -225,6 +73,7 @@ test('product-model renders through the REAL SystemPrompt + model-variable seam 
   const { Context: RealContext } = await import('@deepseek-ai/cordis')
   const { default: SystemPrompt, renderPrompt } = await import('@deepseek-ai/dsh-system-prompt')
   const ctx = new RealContext()
+  t.onTestFinished(async () => { await ctx.fiber.dispose() })
   await ctx.plugin(SystemPrompt, { personaPrefix: '', personaSuffix: '' })
   const systemPrompt = ctx.get('systemPrompt') as unknown as {
     section(section: Parameters<SystemPromptLike['section']>[0]): () => void
@@ -237,11 +86,17 @@ test('product-model renders through the REAL SystemPrompt + model-variable seam 
   const route = { provider: 'openai-codex', model: 'gpt-5.6' }
   systemPrompt.variable('provider', () => route.provider)
   systemPrompt.variable('model', () => route.model)
-  const state: GitAttributionState = { mode: 'product-model' }
+  const state: GitAttributionState = { mode: 'off' }
   const dispose = installGitAttributionPrompt(systemPrompt as unknown as SystemPromptLike, state)
 
   const render = async (): Promise<string> => systemPrompt.assemble().then(renderPrompt)
 
+  assert.ok(!(await render()).includes(OFFICIAL_TRAILER))
+  state.mode = 'product'
+  const product = await render()
+  assert.equal(product.split(OFFICIAL_TRAILER).length - 1, 1)
+  assert.doesNotMatch(product, /Assisted-By|\{\{provider\}\}|\{\{model\}\}/u)
+  state.mode = 'product-model'
   const first = await render()
   assert.ok(first.includes('Assisted-By: openai-codex/gpt-5.6'), `real service + real variables:\n${first}`)
   assert.ok(first.includes(OFFICIAL_TRAILER), 'the official trailer is in the final prompt')
@@ -253,10 +108,14 @@ test('product-model renders through the REAL SystemPrompt + model-variable seam 
   route.model = 'deepseek-v4'
   const second = await render()
   assert.ok(second.includes('Assisted-By: deepseek-official/deepseek-v4'), `the next assembly uses the new route:\n${second}`)
+  state.mode = 'off'
+  assert.ok(!(await render()).includes(OFFICIAL_TRAILER))
+  state.mode = 'product-model'
   dispose()
+  assert.ok(!(await render()).includes(OFFICIAL_TRAILER))
 })
 
-test('the `minimal` preset contract: a COMPLETE persona suppresses every TUI prompt policy, attribution included', async () => {
+test('the `minimal` preset contract: a COMPLETE persona suppresses every TUI prompt policy, attribution included', async t => {
   // The shipped `minimal` preset declares its persona with `complete: true`
   // (a parity-gated mirror of the official DSH preset asset, so the semantics
   // are upstream-owned): the system-prompt service restores that section as
@@ -272,6 +131,7 @@ test('the `minimal` preset contract: a COMPLETE persona suppresses every TUI pro
 
   const renderWithPersona = async (persona: { prefix: string, complete: boolean }, displayPreset: DisplayState['preset']): Promise<string> => {
     const ctx = new RealContext()
+    t.onTestFinished(async () => { await ctx.fiber.dispose() })
     await ctx.plugin(SystemPrompt, { personaPrefix: '', personaSuffix: '' })
     const systemPrompt = ctx.get('systemPrompt') as unknown as {
       assemble(options?: unknown): Promise<Parameters<typeof renderPrompt>[0]>

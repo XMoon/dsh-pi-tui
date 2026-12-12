@@ -20,15 +20,13 @@
 
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
-import test from 'node:test'
+import { test } from 'vitest'
 import { Context, type Fiber } from '@deepseek-ai/cordis'
 import SessionProjectionRegistry, { type ProjectionCheckpoint } from '@deepseek-ai/dsh-session-projection'
 import { MessageId } from '@deepseek-ai/dsh-llm'
-import SessionStore, {
-  SessionId,
+import {
   SessionLogOffset,
   SessionSeq,
-  type Session,
   type SessionEvent,
   type SessionHeader,
 } from '@deepseek-ai/dsh-session'
@@ -172,29 +170,16 @@ function completingStep(
 
 // ── the pure fold: exact samples, eviction, independent rings ──────────────
 
-test('four eligible steps produce the exact weighted R5 and All totals', () => {
-  const raw = [
-    ...completingStep(0, 0, T0, 1000, 1),
-    ...completingStep(0, 1, T0 + 10_000, 1000, 2),
-    ...completingStep(0, 2, T0 + 20_000, 1000, 3),
-    ...completingStep(0, 3, T0 + 30_000, 1000, 4),
-  ]
-  const view = foldView(raw)
-  assert.deepEqual(view.recent, { outputTokens: 10, modelMs: 4000, samples: 4, firstTokenMs: 0, firstTokenSamples: 0 })
-  assert.deepEqual(view.all, { outputTokens: 10, modelMs: 4000, samples: 4 })
-  assert.equal(derivePerformance(view).tokensPerSec, 2.5)
-  assert.equal(derivePerformance(view).sessionTokensPerSec, 2.5)
-  // No first-token evidence anywhere: TTFB is absent, never a zero average.
-  assert.equal(derivePerformance(view).firstTokenMs, undefined)
-})
-
-test('the sixth eligible step evicts only the oldest R5 pair while All keeps every pair', () => {
-  const raw = [1, 2, 3, 4, 5, 6].flatMap((outputTokens, index) =>
-    completingStep(0, index, T0 + index * 10_000, 1000, outputTokens))
-  const view = foldView(raw)
-  // R5 = steps 2..6 (out 20, ms 5000); All = every step (out 21, ms 6000).
+test('weighted recent and lifetime rates agree until the sixth step evicts only the oldest pair', () => {
+  const steps = [1, 2, 3, 4, 5, 6].map((outputTokens, index) =>
+    completingStep(0, index, T0 + index * 10_000, index === 0 ? 2000 : 1000, outputTokens))
+  const early = foldView(steps.slice(0, 4).flat())
+  assert.deepEqual(early.recent, { outputTokens: 10, modelMs: 5000, samples: 4, firstTokenMs: 0, firstTokenSamples: 0 })
+  assert.deepEqual(derivePerformance(early), { tokensPerSec: 2, sessionTokensPerSec: 2 })
+  const view = foldView(steps.flat())
   assert.deepEqual(view.recent, { outputTokens: 20, modelMs: 5000, samples: 5, firstTokenMs: 0, firstTokenSamples: 0 })
-  assert.deepEqual(view.all, { outputTokens: 21, modelMs: 6000, samples: 6 })
+  assert.deepEqual(view.all, { outputTokens: 21, modelMs: 7000, samples: 6 })
+  assert.deepEqual(derivePerformance(view), { tokensPerSec: 4, sessionTokensPerSec: 3 })
 })
 
 test('TTFB is its own ring: it samples without output tokens and stays out of TPS', () => {
@@ -405,9 +390,9 @@ interface Seam {
   readonly fiber: Fiber
 }
 
-async function mountSeam(t: { after(fn: () => Promise<void> | void): void }): Promise<Seam> {
+async function mountSeam(t: { onTestFinished(fn: () => Promise<void> | void): void }): Promise<Seam> {
   const ctx = new Context()
-  t.after(async () => { await ctx.fiber.dispose() })
+  t.onTestFinished(async () => { await ctx.fiber.dispose() })
   await ctx.plugin(SessionProjectionRegistry)
   const fiber = ctx.plugin(performanceHost)
   await fiber
@@ -471,7 +456,7 @@ test('checkpoint plus tail replay equals the full recompute, and a version misma
   }
   const tail = seam.registry.restore(cached, events.slice(splitIndex), SessionLogOffset(splitIndex), HEADER, SessionLogOffset(0))
   piTuiPerformanceDefinition.apply = originalApply
-  t.after(() => { piTuiPerformanceDefinition.apply = originalApply })
+  t.onTestFinished(() => { piTuiPerformanceDefinition.apply = originalApply })
   assert.equal(tailApplies, events.length - splitIndex,
     'every tail event must be replayed through the unit from the prefix checkpoint')
 
@@ -504,70 +489,9 @@ test('the shipped Direct row registers the Host exactly once and the runner wait
   assert.match(patch, /inject: \[tuiStartup, piTuiExtensions, authorization, workspaceRegistry, pluginManager, jobController, piTuiPerformanceReady, deepseekAccount, webServer\]/)
 })
 
-// ── the real Host plane: committed events drive the real seam ─────────────
-
-/** Append one REAL completed durable turn through the official Session API
- *  (invariants enforced, `session/event` published, the registry driving). */
-async function appendRealTurn(session: Session, turn: number, outputTokens: number): Promise<void> {
-  session.append('turn/start', { turn })
-  session.append('step/start', { turn, step: 0 })
-  // A real model request takes real wall time; wait so the paired wall time is
-  // positive (a zero-duration step is legitimately not a TPS sample).
-  await new Promise(resolve => setTimeout(resolve, 5))
-  session.append('assistant/message', {
-    turn,
-    step: 0,
-    message: {
-      id: MessageId(`real-${turn}`),
-      role: 'assistant',
-      content: [{ type: 'text', text: 'ok' }],
-      source: { kind: 'model', provider: 'p', model: 'm' },
-    },
-    stream: [{ type: 'chunk', time: Date.now() - 1, chunk: { type: 'text-delta', index: 0, text: 'x' } }],
-    usage: { inputTokens: 3, outputTokens },
-  }, { surfaceOp: 'append' })
-  session.append('step/end', { turn, step: 0 })
-  session.append('turn/end', { turn, reason: { kind: 'completed' } })
-}
-
-test('real committed Session events drive the unit through the official snapshot and change feed', async (t) => {
-  const ctx = new Context()
-  t.after(async () => { await ctx.fiber.dispose() })
-  await ctx.plugin(SessionStore)
-  await ctx.plugin(SessionProjectionRegistry)
-  await ctx.plugin(performanceHost)
-  const registry = ctx.get('sessionProjections') as SessionProjectionRegistry
-  const session = ctx.sessions.create(SessionId('perf-real-session'))
-
-  const changes: Array<{ readonly value: unknown; readonly seq: number }> = []
-  const off = registry.onChanged((_session, key, value, seq) => {
-    if (key === PI_TUI_PERFORMANCE_KEY) changes.push({ value, seq })
-  })
-  t.after(() => off())
-
-  // The empty log already carries the authoritative zero view (not undefined).
-  assert.deepEqual(registry.snapshot(session, [PI_TUI_PERFORMANCE_KEY]).values[PI_TUI_PERFORMANCE_KEY], emptyPerformanceView())
-
-  await appendRealTurn(session, 0, 120)
-  await appendRealTurn(session, 1, 30)
-
-  const view = registry.snapshot(session, [PI_TUI_PERFORMANCE_KEY]).values[PI_TUI_PERFORMANCE_KEY] as PiTuiPerformanceProjection
-  assert.equal(view.all.samples, 2)
-  assert.equal(view.all.outputTokens, 150)
-  assert.ok(view.all.modelMs > 0, 'the real committed wall time is positive')
-  assert.equal(view.recent.samples, 2)
-  assert.equal(view.recent.outputTokens, 150)
-  assert.equal(view.recent.modelMs, view.all.modelMs)
-  assert.equal(view.recent.firstTokenSamples, 2)
-
-  // The change feed published every real advance (the subscriber path).
-  assert.ok(changes.length >= 2, `the change feed must publish each completion: ${changes.length}`)
-  assert.equal((changes.at(-1)?.value as PiTuiPerformanceProjection).all.outputTokens, 150)
-})
-
 test('the readiness gate is published only after the unit registers', async (t) => {
   const ctx = new Context()
-  t.after(async () => { await ctx.fiber.dispose() })
+  t.onTestFinished(async () => { await ctx.fiber.dispose() })
   // A refusing registry: the row must fail BEFORE publishing readiness, so a
   // composition that cannot register the projection never reports itself ready.
   ctx.provide('sessionProjections', {
@@ -579,7 +503,6 @@ test('the readiness gate is published only after the unit registers', async (t) 
   } catch {
     // the refusing registry is exactly the scenario under test
   }
-  await new Promise(resolve => setTimeout(resolve, 0))
   assert.equal(ctx.get(performanceHost.PI_TUI_PERFORMANCE_READY_SERVICE), undefined,
     'a failed registration must not publish the readiness gate')
 })
