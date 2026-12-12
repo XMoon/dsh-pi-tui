@@ -139,11 +139,6 @@ export class OfficialWorkspaceSearchPool {
     this.entries.clear()
   }
 
-  /** The number of resident indexes (cache-budget probes). */
-  get residentIndexes(): number {
-    return this.entries.size
-  }
-
   private hasIdleSlot(): boolean {
     if (this.entries.size < MAX_RESIDENT_INDEXES) return true
     for (const resident of this.entries.values()) {

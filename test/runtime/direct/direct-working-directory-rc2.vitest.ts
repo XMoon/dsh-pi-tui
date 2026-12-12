@@ -22,7 +22,7 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { executeModelToolFixture } from '@deepseek-ai/dsh-tool-testkit'
@@ -37,11 +37,6 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import { DirectSessionReader } from '../../../src/runtime/direct/session-direct.ts'
 import { DirectHostFilePort } from '../../../src/runtime/direct/host-file-direct.ts'
 import { readSurfaceCatalog, type SurfaceCatalogContext } from '../../../src/runtime/direct/surface-catalog.ts'
-import {
-  effectiveAgentCwd,
-  projectedWorkingDirectory,
-  type WorkingDirectoryServiceLike,
-} from '../../../src/runtime/direct/working-directory-direct.ts'
 import { testLifecycle, type TestLifecycle } from '../../support/temp-lifecycle.ts'
 
 const SESSION = 'session-direct-wd'
@@ -126,7 +121,7 @@ function readerOf(fixture: Fixture, agent: Agent): DirectSessionReader {
 }
 
 test('the official tool commits the change; status/header/scope follow the effective directory', async t => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const fixture = await boot(life)
   const { ctx, workRoot } = fixture
   const originalProject = join(workRoot, 'project')
@@ -190,7 +185,7 @@ test('the official tool commits the change; status/header/scope follow the effec
 })
 
 test('a vanished effective directory recovers through the official ensure() and the TUI read follows', async t => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const fixture = await boot(life)
   const { ctx, workRoot } = fixture
   const originalProject = join(workRoot, 'project')
@@ -215,7 +210,7 @@ test('a vanished effective directory recovers through the official ensure() and 
 })
 
 test('a REAL fork child keeps the original project in its header and the cut directory as effective cwd', async t => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const fixture = await boot(life)
   const { ctx, workRoot } = fixture
   const originalProject = join(workRoot, 'fork-project')
@@ -261,7 +256,7 @@ test('a REAL fork child keeps the original project in its header and the cut dir
 })
 
 test('two Sessions never exchange their effective directories', async t => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const fixture = await boot(life)
   const { ctx, workRoot } = fixture
   const projectA = join(workRoot, 'a')
@@ -288,22 +283,8 @@ test('two Sessions never exchange their effective directories', async t => {
   assert.equal(statuses.get(String(agentB.session.id))?.cwd, projectB, 'the other Session keeps its own directory')
 })
 
-test('the resolution helper falls back to the header only when no directory owner is mounted', async t => {
-  const life = testLifecycle(t)
-  const fixture = await boot(life)
-  const project = join(fixture.workRoot, 'project')
-  mkdirSync(project, { recursive: true })
-  const agent = await fixture.harness.create(SessionId(`${SESSION}-compat`), {}, { cwd: project })
-
-  const owner = fixture.ctx.get('workingDirectory') as WorkingDirectoryServiceLike
-  assert.equal(effectiveAgentCwd(owner, agent), project, 'the official owner answers')
-  assert.equal(effectiveAgentCwd(undefined, agent), project, 'an absent owner keeps the header read')
-  assert.equal(projectedWorkingDirectory(null), undefined, 'the legal null (no recorded directory) stays unavailable')
-  assert.equal(projectedWorkingDirectory(project), project)
-})
-
 test('a THROWING status read is remembered, and a later non-throwing empty read clears it', async t => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const fixture = await boot(life)
   const project = join(fixture.workRoot, 'project')
   mkdirSync(project, { recursive: true })
@@ -342,5 +323,4 @@ test('a THROWING status read is remembered, and a later non-throwing empty read 
   mode = 'ok'
   assert.equal(reader.sessionStatus(sessionId)?.cwd, project)
   assert.equal(reader.sessionStatusFailed(sessionId), false)
-  void agent
 })

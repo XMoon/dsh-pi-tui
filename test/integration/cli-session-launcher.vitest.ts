@@ -28,7 +28,7 @@ import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import test from 'node:test'
+import { test } from 'vitest'
 // @ts-expect-error -- the repository's plain-JavaScript tooling helper has no declaration file
 import { pnpmExecutable } from '../../scripts/lib/process.mjs'
 import { testLifecycle } from '../support/temp-lifecycle.ts'
@@ -138,11 +138,11 @@ function probeRecord(output: string): unknown {
   return found
 }
 
-test('the real pinned dsh launcher forwards the PR2 Session grammar to tuiStartup', async (t) => {
+test('the real pinned dsh launcher forwards the Session grammar to tuiStartup', { timeout: 1_800_000 }, async (t) => {
   assert.ok(existsSync(join(ROOT, 'dist', 'index.mjs')),
     'the product lane must run after `pnpm build`: dist/index.mjs is the bundle the isolated profile loads')
 
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-cli-launcher-home-')
   const env: NodeJS.ProcessEnv = {
     ...process.env,

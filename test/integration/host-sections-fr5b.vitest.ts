@@ -18,7 +18,7 @@
  * @module @xmoon76/dsh-pi-tui/test/integration/host-sections-fr5b
  */
 import assert from 'node:assert/strict'
-import test, { type TestContext } from 'node:test'
+import { test, type TestContext } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import Loader from '@deepseek-ai/cordis-plugin-loader'
 import SessionStore, { SessionId } from '@deepseek-ai/dsh-session'
@@ -93,6 +93,7 @@ function textStop(text: string): StreamChunk[] {
 function gatedTool() {
   const gates = new Map<string, () => void>()
   const started: string[] = []
+  const events: string[] = []
   const tool = defineContentToolFixture({
     name: 'gate',
     description: 'gated concurrency-safe tool',
@@ -100,13 +101,16 @@ function gatedTool() {
     isConcurrencySafe: () => true,
     async execute(args) {
       started.push(args.id)
+      events.push(`start:${args.id}`)
       await new Promise<void>(resolve => { gates.set(args.id, resolve) })
+      events.push(`end:${args.id}`)
       return [{ type: 'text', text: `done-${args.id}` }]
     },
   })
   return {
     tool,
     started,
+    events,
     release(id: string) { gates.get(id)?.(); gates.delete(id) },
     pending() { return [...gates.keys()] },
   }
@@ -138,8 +142,8 @@ async function boot(ctx: Context, workRoot: string, initial: Parameters<typeof m
   return mountHostSectionsPlane(ctx, workRoot, initial)
 }
 
-test('the saved Agent-loop section feeds the real next-step scheduler budget', async (t: TestContext) => {
-  const life = testLifecycle(t)
+test('the saved Agent-loop section feeds the real next-step scheduler budget', { timeout: 120_000 }, async (t: TestContext) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const ctx = new Context()
   life.defer(() => ctx.fiber.dispose())
   const plane = await boot(ctx, life.tempDir('host-sections-agent-loop-'), {
@@ -152,6 +156,7 @@ test('the saved Agent-loop section feeds the real next-step scheduler budget', a
   assert.equal(opened.effective.maxParallelToolCalls, 1, 'the bundle config is the real base')
 
   const gated = gatedTool()
+  life.defer(() => { for (const id of gated.pending()) gated.release(id) })
   ctx.tools.register(gated.tool)
   const adapter = new ScriptedAdapter([
     parallelBatch(['c1', 'c2']),
@@ -167,12 +172,13 @@ test('the saved Agent-loop section feeds the real next-step scheduler budget', a
     createUserMessage({ content: [{ type: 'text', text: 'go' }], source: { kind: 'user' } }),
   )
   await until(() => gated.started.length === 1, 'the cap-1 step must start exactly one call')
-  await new Promise(resolve => setTimeout(resolve, 10))
   assert.equal(gated.started.length, 1, 'the second parallel-safe call must not start under cap 1')
   gated.release('c1')
   await until(() => gated.started.length === 2, 'the second call starts only after the first completes')
   gated.release('c2')
   await firstIdle
+  assert.deepEqual(gated.events, ['start:c1', 'end:c1', 'start:c2', 'end:c2'],
+    'the cap-1 scheduler serializes the actual tool lifetimes')
 
   // The REAL official Settings mutation: exact revision, then an authoritative
   // readback and the live volatile config.
@@ -196,6 +202,8 @@ test('the saved Agent-loop section feeds the real next-step scheduler budget', a
   gated.release('c3')
   gated.release('c4')
   await secondIdle
+  assert.deepEqual(gated.events.slice(4, 6), ['start:c3', 'start:c4'],
+    'the cap-2 scheduler enters both tools before either settles')
 
   // Reset is the official field unset; the Host readback decides the value.
   const beforeReset = port.agentLoopSettings.read()
@@ -211,8 +219,8 @@ test('the saved Agent-loop section feeds the real next-step scheduler budget', a
   assert.equal(ctx.agentLoop.config.maxParallelToolCalls.get(), 1)
 })
 
-test('the saved Shell-execution caps reach the active executor and its next real command', async (t: TestContext) => {
-  const life = testLifecycle(t)
+test('the saved Shell-execution caps reach the active executor and its next real command', { timeout: 120_000 }, async (t: TestContext) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const ctx = new Context()
   life.defer(() => ctx.fiber.dispose())
   const plane = await boot(ctx, life.tempDir('host-sections-shell-'), {
@@ -290,8 +298,8 @@ test('the saved Shell-execution caps reach the active executor and its next real
   assert.equal(liveShell().config.maxOutputBytes.get(), 64_000)
 })
 
-test('the saved Session-log switch changes the real plugin contribution for the next request', async (t: TestContext) => {
-  const life = testLifecycle(t)
+test('the saved Session-log switch changes the real plugin contribution for the next request', { timeout: 120_000 }, async (t: TestContext) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const ctx = new Context()
   life.defer(() => ctx.fiber.dispose())
   const plane = await boot(ctx, life.tempDir('host-sections-session-log-'), { sessionLog: { enabled: true } })

@@ -13,7 +13,7 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test, vi } from 'vitest'
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import {
@@ -31,58 +31,59 @@ function fixtureRoot(life: TestLifecycle, label: string, file: string): string {
   return root
 }
 
-test('a repeated Workspace query reuses ONE resident official index', async (t) => {
-  const life = testLifecycle(t)
-  const root = fixtureRoot(life, 'reuse', 'wanted.ts')
+test('real workspace queries reuse an index and evict the least-recently-read idle index', async t => {
+  const life = testLifecycle({ after: t.onTestFinished })
+  const roots = ['a', 'b', 'c', 'd', 'e'].map(label => ({ workspaceId: label, path: fixtureRoot(life, `cap-${label}`, `${label}.ts`) }))
   const pool = new OfficialWorkspaceSearchPool()
-  try {
-    const first = await pool.list({ workspaceId: 'w', path: root }, 'wanted', abort)
-    const second = await pool.list({ workspaceId: 'w', path: root }, 'wanted', abort)
-    assert.deepEqual(second, first)
-    assert.equal(pool.residentIndexes, 1)
-  } finally {
-    pool.dispose()
-  }
-})
-
-test('the cache keeps at most FOUR resident indexes, evicting the least-recently-read', async (t) => {
-  const life = testLifecycle(t)
-  const roots = ['a', 'b', 'c', 'd', 'e'].map(label => ({ workspaceId: label, path: fixtureRoot(life, `cap-${label}`, 'x.ts') }))
-  const pool = new OfficialWorkspaceSearchPool()
+  const list = vi.spyOn(WorkspaceFileSearch.prototype, 'list')
+  const dispose = vi.spyOn(WorkspaceFileSearch.prototype, 'dispose')
   try {
     for (const root of roots.slice(0, 4)) {
-      await pool.list(root, 'x', abort)
+      assert.deepEqual(await pool.list(root, root.workspaceId, abort), [{ path: `${root.workspaceId}.ts`, kind: 'file' }])
     }
-    // Re-read the FIRST one so it is the most recent; the second is now LRU.
-    await pool.list(roots[0]!, 'x', abort)
-    assert.equal(pool.residentIndexes, 4)
-    await pool.list(roots[4]!, 'x', abort)
-    assert.equal(pool.residentIndexes, 4, 'the fifth index never grows the cache past its budget')
+    const indexes = [...list.mock.contexts]
+    assert.equal(new Set(indexes).size, 4)
+    assert.deepEqual(await pool.list(roots[0]!, 'a', abort), [{ path: 'a.ts', kind: 'file' }])
+    assert.equal(list.mock.contexts.at(-1), indexes[0], 're-read reuses the exact official index')
+    assert.deepEqual(await pool.list(roots[4]!, 'e', abort), [{ path: 'e.ts', kind: 'file' }])
+    assert.deepEqual(dispose.mock.contexts, [indexes[1]], 'the second index is now least-recently-read')
+    const fifth = list.mock.contexts.at(-1)
+    pool.dispose()
+    assert.equal(dispose.mock.contexts.length, 5)
+    assert.deepEqual(new Set(dispose.mock.contexts), new Set([...indexes, fifth]))
   } finally {
     pool.dispose()
+    list.mockRestore()
+    dispose.mockRestore()
   }
 })
 
-test('a fifth Workspace queried while all four indexes are answering runs a TEMPORARY official search', async (t) => {
-  const life = testLifecycle(t)
-  const roots = ['a', 'b', 'c', 'd', 'e'].map(label => ({ workspaceId: label, path: fixtureRoot(life, `busy-${label}`, 'busy.ts') }))
+test('all four in-flight indexes survive a fifth temporary official search', async t => {
+  const life = testLifecycle({ after: t.onTestFinished })
+  const roots = ['a', 'b', 'c', 'd', 'e'].map(label => ({ workspaceId: label, path: fixtureRoot(life, `busy-${label}`, `${label}.ts`) }))
   const pool = new OfficialWorkspaceSearchPool()
+  const list = vi.spyOn(WorkspaceFileSearch.prototype, 'list')
+  const dispose = vi.spyOn(WorkspaceFileSearch.prototype, 'dispose')
   try {
-    // Four scans are in flight synchronously (`active` increments before the
-    // official traversal await), so no slot is idle for the fifth query.
-    const busy = roots.slice(0, 4).map(root => pool.list(root, 'busy', abort))
-    const fifth = pool.list(roots[4]!, 'busy', abort)
-    const fifthItems = await fifth
-    assert.deepEqual(fifthItems, [{ path: 'busy.ts', kind: 'file' }], 'the busy case still answers from the official engine')
-    await Promise.all(busy)
-    assert.equal(pool.residentIndexes, 4, 'a live index is never interrupted and the map never exceeds the budget')
+    const answers = roots.map(root => pool.list(root, root.workspaceId, abort))
+    const settled = await Promise.allSettled(answers)
+    const indexes = [...list.mock.contexts]
+    assert.equal(new Set(indexes).size, 5)
+    assert.deepEqual(settled, roots.map(root => ({ status: 'fulfilled', value: [{ path: `${root.workspaceId}.ts`, kind: 'file' }] })))
+    assert.deepEqual(dispose.mock.contexts, [indexes[4]], 'only the temporary fifth index is released')
+    for (const [index, root] of roots.slice(0, 4).entries()) {
+      await pool.list(root, root.workspaceId, abort)
+      assert.equal(list.mock.contexts.at(-1), indexes[index], 'the busy resident was retained')
+    }
   } finally {
     pool.dispose()
+    list.mockRestore()
+    dispose.mockRestore()
   }
 })
 
 test('invalidateAll marks every resident index stale; dispose aborts and releases them', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = fixtureRoot(life, 'invalidate', 'before.ts')
   const pool = new OfficialWorkspaceSearchPool()
   const original = WorkspaceFileSearch.prototype.invalidate
@@ -112,6 +113,5 @@ test('invalidateAll marks every resident index stale; dispose aborts and release
     WorkspaceFileSearch.prototype.invalidate = original
     pool.dispose()
   }
-  assert.equal(pool.residentIndexes, 0, 'dispose released every resident index')
   await assert.rejects(pool.list({ workspaceId: 'w', path: root }, 'x', abort), /disposed/u)
 })
