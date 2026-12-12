@@ -115,7 +115,7 @@ test('the Direct startup-backend write is ONE path-level set at the decision rev
   assert.deepEqual(await config.confirmOnboarding({ kind: 'keep-direct' }, 12, authority), { kind: 'accepted' })
   assert.deepEqual(calls[2], {
     ns: 'tui-startup', revision: 12,
-    ops: [{ op: 'set', path: ['onboarding'], value: 'backend-confirmed' }],
+    ops: [{ op: 'set', path: ['onboarding'], value: 'complete' }],
   }, 'Keep does not pin the backend')
 
   const absent = directPort({ settings: { describe: () => [], mutate: async () => {} } }).backendStartupPreference

@@ -611,6 +611,10 @@ async function runLiveEvidence({ profile, profileRoot, bundled, workDir, candida
     assert(/>\s+Later/u.test(daemon.tmux.capturePane()), 'default onboarding does not select a management action', 'SURFACE_BOOT_FAILURE')
     daemon.tmux.sendKey('Enter')
     await waitFor(() => !daemon.tmux.capturePane().includes('Choose your runtime') && /❯|type a message/u.test(daemon.tmux.capturePane()), 'default onboarding Later returned to composer', 90_000)
+    daemon.tmux.sendLiteral('onboarding-probe')
+    await waitFor(() => /❯\s*onboarding-probe/u.test(daemon.tmux.capturePane()), 'real composer accepted input after Later', 90_000)
+    daemon.tmux.sendKey('C-u')
+    await waitFor(() => !daemon.tmux.capturePane().includes('onboarding-probe'), 'real composer cleared input after Later', 90_000)
   } catch (error) {
     await quiesceDaemon({ dsh, profile })
     throw error

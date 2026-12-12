@@ -44,13 +44,14 @@ import { ACTION_BAR_SEPARATOR, layoutActionBarRow, renderActionBarRow, type Acti
 import { paintActionSpan } from '../presentation/action-ink.ts'
 import { sanitizeDisplayText } from '../presentation/terminal-text.ts'
 import { sanitizedPhysicalLine } from '../presentation/lines.ts'
+import { daemonSetupResultLines, type DaemonSetupCapability, type DaemonSetupChoice, type DaemonSetupConfirm, type DaemonSetupStep } from '../presentation/daemon-setup.ts'
+import type { BackendOnboardingStage } from '../interaction/backend-onboarding.ts'
 import { color } from '../theme/runtime.ts'
 import { pickWelcomeWhaleVariant, renderWelcomeWhaleLines, WELCOME_WHALE_WIDTH } from '../components/welcome-whale.ts'
 import { aboutFactRows, serializeAboutStatus as serializeAboutStatusOf, type AboutFact, type AboutStatusView } from '../../domain/status/about.ts'
 import type { ModelsInitialView, ModelsPageExit, ModelsWorkspacePage } from './models-workspace-page.ts'
 import type { AccountInitialView, AccountWorkspacePage } from './account-workspace-page.ts'
 import type { EmbeddedPluginPage, PluginWorkspaceView } from '../plugin-manager/workspace.ts'
-import type { OnboardingIntent } from '../../runtime/config-port.ts'
 
 /** The Settings categories. `About` is the default home of the workspace;
  * `Models`, `Account` and `Plugins` are direct content pages; the
@@ -281,7 +282,6 @@ export interface SettingsWorkspaceRowFacts {
 export interface SettingsWorkspaceCommitRequest {
   readonly field: SettingsWorkspaceWritableField
   readonly value: string
-  readonly onboarding?: OnboardingIntent
   /** The revision the confirmed candidate was read at (revision-checked rows
    *  only): the writer submits it as its expected revision. */
   readonly revision?: number
@@ -315,40 +315,16 @@ export interface SettingsWorkspaceCommitOutcome {
    *  the same authority revision. */
   readonly verifiedValue?: string
   readonly followUp?: { readonly kind: 'daemon-setup' }
-    | { readonly kind: 'onboarding-service'; readonly stage: BackendOnboardingStage }
-    | { readonly kind: 'onboarding-exit'; readonly backend: 'direct' | 'daemon'; readonly revision: number; readonly generation: object }
 }
-
-export interface BackendOnboardingStage {
-  readonly kind: 'runtime-direct' | 'runtime-daemon' | 'service'
-  readonly revision: number
-  readonly generation: object
-}
-export type DaemonSetupAction = 'install-enable' | 'install-only' | 'autostart'
-export type DaemonSetupChoice = DaemonSetupAction | 'keep' | 'later'
-type SetupChoice = DaemonSetupChoice | 'choose-daemon' | 'choose-direct' | 'keep-direct'
-export type DaemonSetupCapability =
-  | { readonly profile: string; readonly choices: readonly { readonly id: DaemonSetupChoice; readonly label: string }[]; readonly risk: readonly string[] }
-  | { readonly reason: string }
-export type DaemonSetupStep =
-  | { readonly verb: 'install' | 'enable'; readonly outcome: 'reported'; readonly result: {
-    readonly code: number
-    readonly stdout: string
-    readonly stderr: string
-  } }
-  | { readonly verb: 'install' | 'enable'; readonly outcome: 'unknown' }
-  | { readonly verb: 'install' | 'enable'; readonly outcome: 'not-attempted'; readonly reason: string }
-export type DaemonSetupConfirm = (choice: DaemonSetupAction, settle: (steps: readonly DaemonSetupStep[], reason?: string) => void, onboarding?: BackendOnboardingStage) => void
 
 type DaemonSetupPhase =
-  | { kind: 'choosing'; selected: SetupChoice; riskSeen: Set<number>; riskWidth?: number }
-  | { kind: 'pending'; saving?: true; steps?: readonly DaemonSetupStep[] }
-  | { kind: 'settled'; steps: readonly DaemonSetupStep[]; failure?: string }
+  | { kind: 'choosing'; selected: DaemonSetupChoice; riskSeen: Set<number>; riskWidth?: number }
+  | { kind: 'pending' }
+  | { kind: 'settled'; steps: readonly DaemonSetupStep[] }
   | { kind: 'unavailable' }
 
 interface DaemonSetupVisit {
-  readonly origin: 'rows' | 'detail' | 'startup'
-  readonly onboarding?: BackendOnboardingStage
+  readonly origin: 'rows' | 'detail'
   phase: DaemonSetupPhase
 }
 
@@ -419,6 +395,7 @@ export interface SettingsWorkspacePanelIntents {
     readonly tui: string
     readonly dsh: string | undefined
   }
+
   /**
    * C3: the lazily built per-open About status owner. Present = the About
    * page renders its snapshot (`aboutFactRows`) with the full fact
@@ -542,7 +519,7 @@ export interface SettingsWorkspacePanelIntents {
   readonly notice: () => { readonly text: string; readonly kind: 'info' | 'error' } | undefined
   /** Esc/Backspace from the outermost level (`categories`); every layout
    *  steps one level back before it can close. */
-  readonly onClose: (reason?: 'onboarding-exit') => void
+  readonly onClose: () => void
   /** Copy the exact captured source value through the app's clipboard owner. */
   readonly onCopy: (text: string) => void
   /**
@@ -557,6 +534,7 @@ export interface SettingsWorkspacePanelIntents {
   ) => void
   readonly daemonSetup?: DaemonSetupCapability
   readonly onDaemonSetupConfirm?: DaemonSetupConfirm
+  readonly onContinueOnboarding?: (stage: BackendOnboardingStage) => boolean
 }
 
 /**
@@ -1387,7 +1365,7 @@ export class SettingsWorkspacePanel implements Component {
   private editRequestId = 0
   private daemonSetup: DaemonSetupVisit | undefined
   private paintedSetupCandidate = false
-  private setupRanges: { choice: SetupChoice; start: number; end: number }[] = []
+  private setupRanges: { choice: DaemonSetupChoice; start: number; end: number }[] = []
   /** The lazily built embedded Plugin Manager page (ONE instance per open,
    *  kept across Categories/content focus changes until the category really
    *  changes or this workspace is disposed). */
@@ -1487,7 +1465,6 @@ export class SettingsWorkspacePanel implements Component {
      *  this Workspace with its own row focused, never the default category. */
     options?: {
       readonly initialRowId?: SettingsWorkspaceRowId
-      readonly initialOnboarding?: true
       readonly initialCategory?: SettingsWorkspaceCategoryId
       readonly initialModelsView?: ModelsInitialView
       readonly initialAccountView?: AccountInitialView
@@ -1556,9 +1533,6 @@ export class SettingsWorkspacePanel implements Component {
       }
     }
     if (this.pendingInitialSpecialist === undefined) this.settleInitialSpecialist({ ok: true })
-    if (options?.initialOnboarding === true && this.selectedRow()?.onboarding !== undefined) {
-      this.openDaemonSetup(this.selectedRow()!.onboarding, true)
-    }
     // C3: subscribe THIS panel to the per-open About owner. The subscription
     // only schedules a repaint (the panel never reads during it); the
     // semantic `enter()` is the command layer's explicit post-mount hook.
@@ -2964,7 +2938,7 @@ export class SettingsWorkspacePanel implements Component {
     // Identity is BOLD textStrong and the trail is textDim (roles 1 + 2): the
     // brand word is not `primary`, because primary means active/actionable and
     // already paints the cursor, the focused label and every affordance.
-    const title = `Settings · ${breadcrumb}${this.daemonSetup === undefined ? '' : this.runtimeOnboarding() ? ' · Choose your runtime' : ' · Daemon setup'}`
+    const title = `Settings · ${breadcrumb}${this.daemonSetup === undefined ? '' : ' · Daemon setup'}`
     const lead = `${color.textStrong('Settings')}${color.textDim(title.slice('Settings'.length))}`
     // The header states which rows the workspace can really change. The narrow
     // projection is width-starved: the breadcrumb keeps the whole line there
@@ -3638,46 +3612,6 @@ export class SettingsWorkspacePanel implements Component {
     })
   }
 
-  private saveOnboarding(visit: DaemonSetupVisit, intent: OnboardingIntent): void {
-    const stage = visit.onboarding
-    if (stage === undefined || this.intents.onCommit === undefined) return
-    const steps = visit.phase.kind === 'settled' ? visit.phase.steps : undefined
-    visit.phase = { kind: 'pending', saving: true, ...(steps === undefined ? {} : { steps }) }
-    this.bumpRevision()
-    this.intents.requestRender()
-    this.intents.onCommit({
-      field: 'startup-backend', value: intent.kind === 'backend' ? intent.backend : intent.kind,
-      onboarding: intent, revision: stage.revision, generation: stage.generation,
-    }, outcome => {
-      if (this.disposed || this.daemonSetup !== visit || visit.phase.kind !== 'pending') return
-      if (outcome.outcome !== 'verified') {
-        const failure = outcome.outcome === 'not-saved'
-          ? 'Could not save'
-          : 'Could not confirm save. The choice may have been saved.'
-        visit.phase = { kind: 'settled', steps: steps ?? [], failure: `${failure} ${outcome.reason ?? 'Refresh and check.'}` }
-        this.bumpRevision()
-        this.intents.requestRender()
-        return
-      }
-      if (outcome.followUp?.kind === 'onboarding-exit') { this.intents.onClose('onboarding-exit'); return }
-      this.refresh()
-      if (outcome.followUp?.kind === 'onboarding-service') {
-        this.daemonSetup = { origin: visit.origin, onboarding: outcome.followUp.stage, phase: { kind: 'choosing', selected: 'later', riskSeen: new Set() } }
-        this.detailOffset = 0
-        this.bumpRevision()
-        this.intents.requestRender()
-      } else this.dismissDaemonSetup()
-    })
-  }
-
-  private finishDaemonSetup(): void {
-    const visit = this.daemonSetup
-    if (visit?.phase.kind !== 'settled' || visit.phase.failure !== undefined || !this.setupFrameCurrent()
-      || !this.paintedTargets.some(target => target.kind === 'bar-setup' && target.id === 'done')) return
-    if (visit.onboarding === undefined) this.dismissDaemonSetup()
-    else this.saveOnboarding(visit, { kind: 'daemon-choice-complete' })
-  }
-
   /** The writable field the panel is CHOOSING for, or undefined in every other
    *  phase. While choosing, facts and candidates share the selected row's Detail
    *  pane; leaving that level cancels the transient choice. */
@@ -3770,7 +3704,7 @@ export class SettingsWorkspacePanel implements Component {
     }
     if (row.id === 'startup-backend' && this.canOpenDaemonSetup()) {
       buttons.push({ verb: 'daemon-setup', text: 'Daemon setup…', id: row.id })
-      if (row.onboarding !== undefined) buttons.push({ verb: 'onboarding', text: 'Continue setup… [O]', id: row.id })
+      if (row.onboarding !== undefined && this.intents.onContinueOnboarding !== undefined) buttons.push({ verb: 'onboarding', text: 'Continue onboarding… [O]', id: row.id })
     }
     return buttons
   }
@@ -4097,10 +4031,10 @@ export class SettingsWorkspacePanel implements Component {
     if (setup !== undefined) {
       const phase = setup.phase
       const confirm = phase.kind === 'choosing' && this.paintedSetupCandidate
-      const done = phase.kind === 'settled' && phase.failure === undefined
+      const done = phase.kind === 'settled'
       const action = confirm ? 'confirm' : done ? 'done' : undefined
       const segments: ActionBarSegment[] = [
-        ...(confirm ? [{ text: this.runtimeOnboarding() && ((setup.onboarding?.kind === 'runtime-direct' && phase.selected === 'choose-daemon') || (setup.onboarding?.kind === 'runtime-daemon' && phase.selected === 'choose-direct')) ? 'Save and exit [Enter]' : 'Confirm [Enter]', priority: 7 }] : done ? [{ text: 'Done [Enter]', priority: 7 }] : []),
+        ...(confirm ? [{ text: 'Confirm [Enter]', priority: 7 }] : done ? [{ text: 'Done [Enter]', priority: 7 }] : []),
         ...(phase.kind === 'choosing' ? [{ text: 'Up/Down choose', priority: 4 }] : []),
         { text: 'PgUp/PgDn scroll', priority: 3 },
         { text: back, priority: 8 },
@@ -4210,7 +4144,7 @@ export class SettingsWorkspacePanel implements Component {
       : []
     const setupIndex = this.canOpenDaemonSetup() ? segments.length - 1 : -1
     if (setupIndex >= 0) segments.splice(setupIndex, 0, { text: 'Setup [S]', priority: 7.6 })
-    const onboardingIndex = setupIndex >= 0 && row?.onboarding !== undefined ? segments.length - 1 : -1
+    const onboardingIndex = setupIndex >= 0 && row?.onboarding !== undefined && this.intents.onContinueOnboarding !== undefined ? segments.length - 1 : -1
     if (onboardingIndex >= 0) segments.splice(onboardingIndex, 0, { text: 'Onboarding [O]', priority: 7.7 })
     const rendered = this.paintBar(segments, plan.width, openHints, detailsHints,
       [...setupIndex < 0 ? [] : [{ index: setupIndex, id: 'open' as const }],
@@ -6858,44 +6792,29 @@ export class SettingsWorkspacePanel implements Component {
       && this.choiceField() === undefined && this.editPhase.kind !== 'pending'
   }
 
-  private runtimeOnboarding(): boolean {
-    const kind = this.daemonSetup?.onboarding?.kind
-    return kind === 'runtime-direct' || kind === 'runtime-daemon'
-  }
-
-  private setupChoices(): readonly { readonly id: SetupChoice; readonly label: string }[] {
-    if (this.daemonSetup?.onboarding?.kind === 'runtime-direct') return [
-      { id: 'choose-daemon', label: 'Switch to Daemon (Recommended)' },
-      { id: 'keep-direct', label: 'Keep Direct for now' },
-      { id: 'later', label: 'Later' },
-    ]
-    if (this.daemonSetup?.onboarding?.kind === 'runtime-daemon') return [
-      { id: 'choose-daemon', label: 'Daemon (Recommended)' },
-      { id: 'choose-direct', label: 'Direct' },
-      { id: 'later', label: 'Later' },
-    ]
+  private setupChoices(): readonly { readonly id: DaemonSetupChoice; readonly label: string }[] {
     const setup = this.intents.daemonSetup
     return setup !== undefined && 'choices' in setup ? setup.choices : []
   }
 
   private openOnboarding(): void {
     const stage = this.selectedRow()?.onboarding
-    if (stage !== undefined) this.openDaemonSetup(stage)
+    if (stage !== undefined && this.canOpenDaemonSetup() && this.setupFrameCurrent()
+      && this.intents.onContinueOnboarding?.(stage)) this.intents.onClose()
   }
 
-  private openDaemonSetup(onboarding?: BackendOnboardingStage, initial = false): void {
+  private openDaemonSetup(): void {
     if (!this.canOpenDaemonSetup()) return
     this.daemonSetup = {
-      origin: initial ? 'startup' : this.focus === 'rows' ? 'rows' : 'detail',
-      ...(onboarding === undefined ? {} : { onboarding }),
-      phase: onboarding?.kind === 'runtime-direct' || onboarding?.kind === 'runtime-daemon' || this.setupChoices().length > 0
+      origin: this.focus === 'rows' ? 'rows' : 'detail',
+      phase: this.setupChoices().length > 0
         ? { kind: 'choosing', selected: 'later', riskSeen: new Set() }
         : { kind: 'unavailable' },
     }
     this.focus = 'detail'
     this.detailOffset = 0
     this.bumpRevision()
-    if (!initial) this.intents.requestRender()
+    this.intents.requestRender()
   }
 
   private setupFrameCurrent(): boolean {
@@ -6913,18 +6832,12 @@ export class SettingsWorkspacePanel implements Component {
       }
     }
     const setup = this.intents.daemonSetup
-    const title = this.runtimeOnboarding() ? 'Choose your runtime' : 'Daemon setup'
-    line(phase.kind === 'settled' ? `${title} · Result` : title, color.textStrong)
+    line(phase.kind === 'settled' ? 'Daemon setup · Result' : 'Daemon setup', color.textStrong)
     if (phase.kind === 'choosing') {
       if (setup === undefined || !('choices' in setup)) return { lines: [], content, viewport, buttons: [], optionRows: [], confirmCandidateVisible: false }
       line(`Profile: ${setup.profile}`, color.textDim)
       const riskStart = content.length
-      const risk = this.runtimeOnboarding()
-        ? [`Current runtime and next launch: ${visit.onboarding?.kind === 'runtime-direct' ? 'Direct' : 'Daemon'}.`,
-          'Daemon is recommended; Direct runs the TUI in-process.', 'Direct is planned for retirement and may be removed in the next release.',
-          'Changing the runtime saves the next-launch preference and exits; relaunch to apply. Daemon works without installing a service.']
-        : setup.risk
-      for (const text of risk) line(text)
+      for (const risk of setup.risk) line(risk)
       const riskEnd = content.length
       content.push('')
       this.setupRanges = []
@@ -6951,38 +6864,26 @@ export class SettingsWorkspacePanel implements Component {
           optionRows.push({ value: range.choice, line: i - offset, endCol: visibleWidth(content[i]!) })
         }
         if (range.choice === phase.selected) {
-          this.paintedSetupCandidate = (phase.selected === 'keep' && visit.onboarding === undefined) || phase.selected === 'later'
+          this.paintedSetupCandidate = phase.selected === 'keep' || phase.selected === 'later'
             || phase.riskSeen.size === riskEnd - riskStart
         }
       }
       return { lines: content.slice(offset, offset + viewport), content, viewport, buttons: [], optionRows, confirmCandidateVisible: false }
     }
-    if (phase.kind === 'pending' && phase.steps === undefined) {
-      line(phase.saving === true ? 'Saving your choice…' : 'Applying daemon setup…', color.textDim)
+    if (phase.kind === 'pending') {
+      line('Applying daemon setup…', color.textDim)
     } else if (phase.kind === 'unavailable') {
       line(setup !== undefined && 'reason' in setup ? setup.reason : 'Local Profile administration is unavailable.')
       line('See dsh daemon --help for available management commands.', color.textDim)
     } else {
-      for (const step of phase.steps ?? []) {
-        const verb = step.verb === 'install' ? 'Install' : 'Enable'
-        if (step.outcome === 'reported') {
-          line(`${verb}: ${step.result.code === 0 ? 'completed' : 'not confirmed'} (code ${step.result.code})`, step.result.code === 0 ? color.textStrong : color.error)
-          if (step.result.stdout.trim() !== '') line(step.result.stdout.trim())
-          if (step.result.stderr.trim() !== '') line(step.result.stderr.trim(), color.textDim)
-        } else {
-          line(`${verb}: ${step.outcome === 'unknown' ? 'outcome not confirmed' : 'not attempted · ' + step.reason}`, color.warning)
-        }
-      }
-      if (!this.runtimeOnboarding()) line('The current Host is unchanged.', color.textDim)
-      if (phase.kind === 'pending') line('Saving your choice…', color.textDim)
-      if (phase.kind === 'settled' && phase.failure !== undefined) line(phase.failure, color.warning)
+      content.push(...daemonSetupResultLines(phase.steps, width))
     }
     const offset = Math.min(Math.max(0, this.detailOffset), Math.max(0, content.length - viewport))
     this.detailOffset = offset
     return { lines: content.slice(offset, offset + viewport), content, viewport, buttons: [], optionRows: [], confirmCandidateVisible: false }
   }
 
-  private selectDaemonSetup(choice: SetupChoice): void {
+  private selectDaemonSetup(choice: DaemonSetupChoice): void {
     const phase = this.daemonSetup?.phase
     if (phase?.kind !== 'choosing') return
     phase.selected = choice
@@ -7001,27 +6902,18 @@ export class SettingsWorkspacePanel implements Component {
     if (visit?.phase.kind !== 'choosing' || !this.setupFrameCurrent() || !this.paintedSetupCandidate
       || !this.paintedTargets.some(target => target.kind === 'bar-setup' && target.id === 'confirm')) return
     const choice = visit.phase.selected
-    if (choice === 'later') { this.dismissDaemonSetup(); return }
-    if (choice === 'choose-daemon' || choice === 'choose-direct' || choice === 'keep-direct') {
-      this.saveOnboarding(visit, choice === 'keep-direct' ? { kind: 'keep-direct' } : { kind: 'backend', backend: choice === 'choose-daemon' ? 'daemon' : 'direct' })
-      return
-    }
-    if (choice === 'keep') {
-      if (visit.onboarding === undefined) this.dismissDaemonSetup()
-      else this.saveOnboarding(visit, { kind: 'daemon-choice-complete' })
-      return
-    }
+    if (choice === 'keep' || choice === 'later') { this.dismissDaemonSetup(); return }
     visit.phase = { kind: 'pending' }
     this.detailOffset = 0
     this.bumpRevision()
     this.intents.requestRender()
-    this.intents.onDaemonSetupConfirm!(choice, (steps, reason) => {
+    this.intents.onDaemonSetupConfirm!(choice, steps => {
       if (this.disposed || this.daemonSetup !== visit || visit.phase.kind !== 'pending') return
-      visit.phase = { kind: 'settled', steps, ...(reason === undefined ? {} : { failure: reason }) }
+      visit.phase = { kind: 'settled', steps }
       this.detailOffset = 0
       this.bumpRevision()
       this.intents.requestRender()
-    }, visit.onboarding)
+    })
   }
 
   private handleDaemonSetupInput(data: string): void {
@@ -7036,7 +6928,7 @@ export class SettingsWorkspacePanel implements Component {
     if (matchesKey(data, 'home')) return this.jump(-1)
     if (matchesKey(data, 'end')) return this.jump(1)
     if (matchesKey(data, 'enter')) {
-      if (visit.phase.kind === 'settled') this.finishDaemonSetup()
+      if (visit.phase.kind === 'settled' && this.paintedTargets.some(target => target.kind === 'bar-setup' && target.id === 'done')) this.dismissDaemonSetup()
       else this.confirmDaemonSetup()
       return
     }
@@ -7054,7 +6946,6 @@ export class SettingsWorkspacePanel implements Component {
     const visit = this.daemonSetup
     if (visit === undefined) return
     this.clearDaemonSetup()
-    if (visit.origin === 'startup') { this.intents.onClose(); return }
     this.focus = visit.origin
     this.detailOffset = 0
     this.bumpRevision()
@@ -7802,7 +7693,7 @@ export class SettingsWorkspacePanel implements Component {
         if (target.id === 'open') this.openDaemonSetup()
         else if (target.id === 'onboarding') this.openOnboarding()
         else if (target.id === 'confirm') this.confirmDaemonSetup()
-        else if (target.id === 'done') this.finishDaemonSetup()
+        else if (target.id === 'done') this.dismissDaemonSetup()
         return
       case 'pane': {
         if (!isWorkspacePage(target.id)) return

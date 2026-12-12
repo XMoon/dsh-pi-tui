@@ -12763,8 +12763,7 @@ function publicComposerVisible(frame) {
 
 function publicOnboardingVisible(handle, frame) {
   return handle.initialSurface === 'onboarding'
-    && frame.includes('Settings · Host · Backend')
-    && (frame.includes('Choose your runtime') || frame.includes('Daemon setup'))
+    && /Choose your runtime|Switch to Daemon|Daemon setup/u.test(frame)
     && />\s+Later/u.test(frame) && frame.includes('Confirm [Enter]')
 }
 

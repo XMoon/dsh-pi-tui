@@ -170,6 +170,7 @@ import type { RemoteResultLike } from './session-writer-remote.ts'
 import { classifyRemoteWriteFailure, remoteFailureCode, remoteFailureMessage } from './write-failure.ts'
 import { GATEWAY_PRE_INVOCATION_CODES, isRemoteBusinessRefusalCode } from '../write-outcome.ts'
 import type { PermissionPresetApplyOutcome } from '../config-port.ts'
+import { onboardingProgressForIntent } from '../config-port.ts'
 
 /* ------------------------------------------------------------------------- *
  * Structural official rc.2 wire faces (never a Host package import).
@@ -2287,7 +2288,7 @@ class RemoteBackendStartupPreferenceConfig implements BackendStartupPreferenceCo
     return {
       backend, revision, generation, userOverridden: user?.backend !== undefined,
       ...(user?.backend === 'daemon' ? { userDaemon: true } : {}),
-      ...(onboarding === 'pending' || onboarding === 'backend-confirmed' || onboarding === 'daemon-choice-complete' ? { onboarding } : {}),
+      ...(onboarding === 'pending' || onboarding === 'backend-confirmed' || onboarding === 'complete' ? { onboarding } : {}),
     }
   }
 
@@ -2318,7 +2319,7 @@ class RemoteBackendStartupPreferenceConfig implements BackendStartupPreferenceCo
   async confirmOnboarding(intent: OnboardingIntent, expectedRevision: number, generation: object): Promise<SectionMutationOutcome> {
     const ops: RemoteSettingsPathOp[] = []
     if (intent.kind === 'backend') ops.push({ op: 'set', path: ['backend'], value: intent.backend })
-    ops.push({ op: 'set', path: ['onboarding'], value: intent.kind === 'daemon-choice-complete' ? 'daemon-choice-complete' : 'backend-confirmed' })
+    ops.push({ op: 'set', path: ['onboarding'], value: onboardingProgressForIntent(intent) })
     return mutateRemoteSection(this.mirror, TUI_STARTUP_NS, ops, expectedRevision, generation)
   }
 }

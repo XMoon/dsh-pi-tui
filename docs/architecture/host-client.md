@@ -231,16 +231,20 @@ value lets a Direct and a Remote TUI Client read and write the same Host Profile
 node through the official revision-checked Settings mutation.
 
 The same volatile namespace owns Profile onboarding progress:
-`pending` (default), `backend-confirmed`, or `daemon-choice-complete`.
-An absent/unknown progress projection is not pending. Explicit onboarding
-backend confirmation writes backend and progress in one official mutation;
-Keep Direct and service completion write progress alone. The official USER
-layer distinguishes an explicitly selected Daemon from inherited Daemon.
-Only normal Profile-selected cold launches can offer unfinished onboarding
-automatically, once at the mounted and registered idle surface after initial
-Session activation (if any). Explicit launch targets, overrides, HMR, reexec,
-input-owned activation and competing owners do not receive an automatic offer.
-Settings owns the manual continuation and no startup offer itself writes Config.
+`pending` (default), `backend-confirmed` (explicit Daemon confirmation,
+service choice pending), or `complete` (Direct accepted or service choice
+disposed of). An absent/unknown progress projection is not pending.
+An explicit runtime choice writes backend and progress atomically; Keep
+Direct and service completion write only progress. Ordinary Backend and
+Setup operations do not write progress. A pending raw USER Daemon is
+silent; a pending inherited/default Daemon or Direct may offer the runtime
+choice. Only normal Profile-selected cold launches can automatically offer
+unfinished onboarding, once at the mounted, registered idle surface after
+initial Session activation (if any). Explicit launch targets, overrides,
+HMR, reexec, input-owned activation and competing owners do not receive an
+automatic offer. The offer is a Client Overlay; the Settings Backend entry
+can explicitly continue an eligible choice. Merely offering never writes
+Config.
 
 ## Split-process local Host transport
 

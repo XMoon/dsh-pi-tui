@@ -34,13 +34,18 @@ it does not change the backend of a Client already running. A one-launch
 `DSH_PI_TUI_BACKEND` override has precedence over the Profile setting and
 does not write it back.
 
-An eligible normal cold launch offers the unfinished Profile onboarding once.
-Choose Later to continue without saving a choice, or return to
-**/settings → Host → Backend → Onboarding**. A different runtime is saved for
-the next launch and requests the normal exit flow; it never hot-switches.
-The optional Daemon Setup can be completed separately without installing
-a service. Direct is planned for retirement and may be removed in the next
-release.
+A normal eligible cold launch offers a small runtime Overlay on the main
+surface for an unfinished default/inherited Daemon or Direct choice.
+Existing explicit Daemon users with pending progress are not prompted;
+neither are environment-override launches or completed choices.
+Choose Later to continue without saving, or use
+**/settings → Host → Backend → Continue onboarding** when available.
+A different runtime is saved for the next launch and requests the normal
+exit flow; it never hot-switches. Explicitly confirming Daemon offers
+optional service setup, resumed at the next eligible launch if unfinished.
+Keep Direct completes the migration reminder. Ordinary Daemon Setup remains
+available separately; no service is required. Direct is planned for
+retirement and may be removed in the next release.
 
 Daemon mode requires a real interactive TTY on every supported platform. A
 supported daemon launch authenticates or starts the Profile's one Host as

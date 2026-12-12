@@ -1053,11 +1053,16 @@ export interface WebStartupPreferenceConfig {
  *  `PublicBackend` uses, kept structural here so the port owns no startup
  *  import. */
 export type PublicBackendValue = 'direct' | 'daemon'
-export type OnboardingProgress = 'pending' | 'backend-confirmed' | 'daemon-choice-complete'
+export type OnboardingProgress = 'pending' | 'backend-confirmed' | 'complete'
 export type OnboardingIntent =
   | { readonly kind: 'backend'; readonly backend: PublicBackendValue }
   | { readonly kind: 'keep-direct' }
   | { readonly kind: 'daemon-choice-complete' }
+
+/** Only explicitly confirming Daemon leaves the service choice unfinished. */
+export function onboardingProgressForIntent(intent: OnboardingIntent): OnboardingProgress {
+  return intent.kind === 'backend' && intent.backend === 'daemon' ? 'backend-confirmed' : 'complete'
+}
 
 /**
  * The profile-owned startup backend (`tui-startup.backend`): which backend a

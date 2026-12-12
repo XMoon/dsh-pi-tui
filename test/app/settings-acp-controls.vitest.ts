@@ -166,7 +166,7 @@ interface RemoteConfigFixture {
 function makeRemoteConfig(
   connection: { readonly getSnapshot: () => object | undefined; readonly subscribe: (listener: () => void) => () => void },
   advanceRuntime: () => void,
-  initial: { readonly backend?: 'direct' | 'daemon'; readonly onboarding?: 'pending' | 'backend-confirmed' | 'daemon-choice-complete'; readonly inheritedBackend?: boolean } = {},
+  initial: { readonly backend?: 'direct' | 'daemon'; readonly onboarding?: 'pending' | 'backend-confirmed' | 'complete'; readonly inheritedBackend?: boolean } = {},
 ): RemoteConfigFixture {
   const ACP = 'pi-tui-acp-preferences'
   const SIBLING = 'subagent'
@@ -392,8 +392,9 @@ function setup(options: {
   readonly remoteConfig?: boolean
   /** The startup backend Host A starts with (default `direct`). */
   readonly remoteInitialBackend?: 'direct' | 'daemon'
-  readonly onboarding?: 'pending' | 'backend-confirmed' | 'daemon-choice-complete'
+  readonly onboarding?: 'pending' | 'backend-confirmed' | 'complete'
   readonly inheritedBackend?: boolean
+  readonly backendLaunchSource?: 'env' | 'profile'
 } = {}): Harness {
   const columns = options.columns ?? 200
   const rows = options.rows ?? 44
@@ -520,7 +521,7 @@ function setup(options: {
     sessionReader: { measureContext: () => undefined, sessionStatus: () => undefined },
     forceContextMeasurementResult: () => ({ value: undefined, observation: 'unavailable' as const }),
     backendKind: options.backendKind ?? 'remote',
-    backendLaunchSource: 'profile',
+    backendLaunchSource: options.backendLaunchSource ?? 'profile',
     captureSessionScope: () => generation,
     requestExit: (entry: string) => migrationExits.push(entry),
     subscribeSessionScopeInvalidation: () => () => {},
@@ -792,12 +793,102 @@ test('the registered automatic opener leaves a real draft alone, then offers the
   h.openBackendOnboarding()
   await settle(h, 'registered automatic offer', f => f.includes('Choose your runtime'))
   await key(h, ENTER)
-  await settle(h, 'Later returns to Main', f => !f.includes('Settings ·'))
+  await settle(h, 'Later returns to Main', f => !f.includes('Choose your runtime'))
   assert.equal(h.remote!.calls().length, 0)
+  await key(h, 'after-later')
+  await settle(h, 'real composer accepts input', f => f.includes('after-later'))
   h.dispose()
 })
 
-test.each(['verified', 'unapplied', 'retired'] as const)('onboarding migration %s only exits after its verified current lease closes', async scenario => {
+test.each([
+  { name: 'existing USER Daemon', onboarding: 'pending' as const, inheritedBackend: false },
+  { name: 'completed choice', onboarding: 'complete' as const, inheritedBackend: true },
+  { name: 'old Host without progress', inheritedBackend: true },
+  { name: 'environment override', onboarding: 'pending' as const, inheritedBackend: true, backendLaunchSource: 'env' as const },
+])('$name leaves the real composer available and never writes progress', async options => {
+  const calls: ProfileDaemonAdminIntent[] = []
+  const h = setup({ ...options, remoteConfig: true, remoteInitialBackend: 'daemon',
+    daemonAdmin: { profile: 'profile-a', platform: 'linux', run: async intent => {
+      calls.push(intent); return { code: 0, stdout: '', stderr: '' }
+    } },
+  })
+  await h.remote!.ready
+  h.openBackendOnboarding()
+  await key(h, 'silent-composer')
+  await settle(h, 'real composer accepts input', f => f.includes('silent-composer'))
+  assert.doesNotMatch(h.view(), /Choose your runtime|Switch to Daemon|Daemon setup/u)
+  await key(h, '\x15')
+  await openHostRows(h)
+  assert.doesNotMatch(h.view(), /Onboarding \[O\]|Continue onboarding/u)
+  await key(h, 's')
+  await settle(h, 'ordinary management is independent', f => f.includes('Keep current setup'))
+  assert.equal(h.remote!.calls().length, 0)
+  assert.deepEqual(calls, [])
+  h.dispose()
+})
+
+test('short onboarding requires risk visibility, and resize retires the painted pointer grant', async () => {
+  const calls: ProfileDaemonAdminIntent[] = []
+  const h = setup({ fullscreen: true, columns: 80, rows: 8, remoteConfig: true,
+    remoteInitialBackend: 'daemon', onboarding: 'backend-confirmed', daemonAdmin: {
+      profile: 'profile-a', platform: 'linux',
+      run: async intent => { calls.push(intent); return { code: 0, stdout: 'native-result', stderr: '' } },
+    },
+  })
+  await h.remote!.ready
+  h.openBackendOnboarding()
+  await settle(h, 'short service Overlay', f => f.includes('Daemon setup'))
+  await key(h, '\x1b[F')
+  await key(h, UP)
+  await key(h, UP)
+  assert.match(h.view(), /Install user service only/u)
+  await key(h, ENTER)
+  assert.equal(calls.length, 0, 'visible candidate alone does not grant the unread risk')
+  await key(h, '\x1b[H')
+  for (let i = 0; i < 12 && !h.view().includes('Confirm [Enter]'); i++) await key(h, '\x1b[6~')
+  assert.match(h.view(), /Confirm \[Enter\]/u)
+  const lines = h.view().split('\n')
+  const y = lines.findIndex(l => l.includes('Confirm [Enter]'))
+  const x = lines[y]!.indexOf('Confirm [Enter]') + 1
+  await key(h, `\x1b[<0;${x};${y+1}M`)
+  h.vt.resize(120, 40)
+  await h.vt.waitForRender()
+  await key(h, `\x1b[<0;${x};${y+1}m`)
+  assert.equal(calls.length, 0, 'old painted confirmation is retired by resize')
+  await settle(h, 'expanded choice', f => f.includes('Install user service only') && f.includes('Confirm [Enter]'))
+  await clickOnboarding(h, 'Confirm [Enter]')
+  await settle(h, 'actual result', f => f.includes('native-result') && f.includes('Done [Enter]'))
+  assert.deepEqual(calls, [{ verb: 'install' }])
+  assert.equal(h.remote!.calls().length, 0)
+  await clickOnboarding(h, 'Done [Enter]')
+  await settle(h, 'complete after Done', f => !f.includes('Daemon setup'))
+  assert.equal(h.remote!.configBackend.read()?.onboarding, 'complete')
+  h.dispose()
+})
+
+test('a real Question retires pending onboarding; accepted late save cannot request exit', async () => {
+  const h = setup({ fullscreen: true, columns: 120, rows: 40, remoteConfig: true, remoteInitialBackend: 'daemon', onboarding: 'pending', inheritedBackend: true })
+  await h.remote!.ready
+  h.openBackendOnboarding()
+  await settle(h, 'runtime choice', f => f.includes('Choose your runtime'))
+  await key(h, UP)
+  const receipt = h.remote!.holdReceipt()
+  await key(h, ENTER)
+  await receipt
+  const question = h.app.askQuestions([{ id: 'onboarding-question', question: 'Real competing Question?', options: [{ label: 'yes' }] }])
+  const cancelled = question.catch(() => undefined)
+  await settle(h, 'Question owns the seat', f => f.includes('Real competing Question?'))
+  h.remote!.releaseReceipt()
+  await h.settleOwned()
+  assert.deepEqual(h.migrationExits(), [])
+  await key(h, '\x1b')
+  await settle(h, 'retired Overlay does not return', f => !f.includes('Real competing Question?') && !f.includes('Choose your runtime'))
+  assert.equal(h.remote!.configBackend.read()?.onboarding, 'complete', 'an already admitted write may settle')
+  h.dispose()
+  await cancelled
+})
+
+test.each(['verified', 'unapplied', 'retired'] as const)('onboarding migration %s only exits after its verified current Overlay closes', async scenario => {
   const h = setup({ remoteConfig: true, remoteInitialBackend: 'daemon', onboarding: 'pending', inheritedBackend: true })
   await h.remote!.ready
   await openHostRows(h)
@@ -815,31 +906,30 @@ test.each(['verified', 'unapplied', 'retired'] as const)('onboarding migration %
     await h.settleOwned()
   } else {
     await key(h, ENTER)
-    await settle(h, 'migration outcome', f => scenario === 'verified' ? !f.includes('Settings ·') : f.includes('Could not confirm save'))
+    await settle(h, 'migration outcome', f => scenario === 'verified' ? !f.includes('Choose your runtime') : f.includes('Could not confirm save'))
   }
   assert.deepEqual(h.remote!.calls().map(call => call.ops), [[
     { op: 'set', path: ['backend'], value: 'direct' },
-    { op: 'set', path: ['onboarding'], value: 'backend-confirmed' },
+    { op: 'set', path: ['onboarding'], value: 'complete' },
   ]])
   assert.deepEqual(h.migrationExits(), scenario === 'verified' ? ['backend-migration'] : [])
   if (scenario === 'verified') {
     assert.deepEqual(h.backendTransitions(), ['daemon-to-direct'])
-    assert.equal(h.remote!.configBackend.read()?.onboarding, 'backend-confirmed')
+    assert.equal(h.remote!.configBackend.read()?.onboarding, 'complete')
   }
   h.dispose()
 })
 
-test.each(['done', 'back', 'superseded'] as const)('explicit USER Daemon onboarding preserves native refusal and %s controls completion', async scenario => {
+test.each(['done', 'back', 'superseded'] as const)('confirmed Daemon onboarding preserves native refusal and %s controls completion', async scenario => {
   const calls: ProfileDaemonAdminIntent[] = []
-  const h = setup({ remoteConfig: true, remoteInitialBackend: 'daemon', onboarding: 'pending',
+  const h = setup({ remoteConfig: true, remoteInitialBackend: 'daemon', onboarding: 'backend-confirmed',
     daemonAdmin: { profile: 'profile-a', platform: 'linux', run: async intent => {
       calls.push(intent)
       return { code: 3, stdout: '', stderr: 'IDENTITY_OR_OWNERSHIP_REFUSED' }
     } },
   })
   await h.remote!.ready
-  await openHostRows(h)
-  await key(h, 'o')
+  h.openBackendOnboarding()
   await settle(h, 'direct service stage', f => f.includes('Keep current setup') && !f.includes('Choose your runtime'))
   await key(h, UP)
   await key(h, UP)
@@ -850,7 +940,7 @@ test.each(['done', 'back', 'superseded'] as const)('explicit USER Daemon onboard
   await key(h, scenario === 'back' ? '\x1b' : ENTER)
   if (scenario === 'done') {
     await settle(h, 'acknowledged refusal', f => !f.includes('IDENTITY_OR_OWNERSHIP_REFUSED'))
-    assert.deepEqual(h.remote!.calls().map(call => call.ops), [[{ op: 'set', path: ['onboarding'], value: 'daemon-choice-complete' }]])
+    assert.deepEqual(h.remote!.calls().map(call => call.ops), [[{ op: 'set', path: ['onboarding'], value: 'complete' }]])
   } else if (scenario === 'superseded') {
     await settle(h, 'completion refused', f => f.includes('Could not save'))
     assert.match(h.view(), /IDENTITY_OR_OWNERSHIP_REFUSED/u)
@@ -872,10 +962,15 @@ test('same-value Daemon onboarding verifies both fields before service choice an
   await openHostRows(h)
   await key(h, 'o')
   await settle(h, 'runtime choice', frame => frame.includes('Choose your runtime') && frame.includes('Daemon (Recommended)'))
+  assert.doesNotMatch(h.view(), /Settings ·/u)
   await key(h, ENTER) // Later
+  await settle(h, 'Later closed Overlay', f => !f.includes('Choose your runtime'))
   assert.equal(h.remote!.calls().length, 0)
-  await clickOnboarding(h, 'Continue setup… [O]')
+  await openHostRows(h)
+  await clickOnboarding(h, 'Onboarding [O]')
+  await settle(h, 'pointer handoff', f => f.includes('Choose your runtime') && !f.includes('Settings ·'))
   await clickOnboarding(h, 'Daemon (Recommended)')
+  assert.equal(h.remote!.calls().length, 0, 'selection alone never writes')
   await clickOnboarding(h, 'Confirm [Enter]')
   await settle(h, 'service choice', frame => frame.includes('Keep current setup'))
   assert.deepEqual(h.remote!.calls().map(call => call.ops), [[
@@ -886,8 +981,8 @@ test('same-value Daemon onboarding verifies both fields before service choice an
   await clickOnboarding(h, 'Keep current setup')
   await clickOnboarding(h, '[Enter]')
   await settle(h, 'completed', frame => !frame.includes('Keep current setup'))
-  assert.deepEqual(h.remote!.calls().map(call => call.ops).slice(1), [[{ op: 'set', path: ['onboarding'], value: 'daemon-choice-complete' }]])
-  assert.equal(h.remote!.configBackend.read()?.onboarding, 'daemon-choice-complete')
+  assert.deepEqual(h.remote!.calls().map(call => call.ops).slice(1), [[{ op: 'set', path: ['onboarding'], value: 'complete' }]])
+  assert.equal(h.remote!.configBackend.read()?.onboarding, 'complete')
   assert.deepEqual(calls, [])
   assert.doesNotMatch(h.view(), /Onboarding \[O\]/u)
   h.dispose()
@@ -902,9 +997,9 @@ test('explicit Direct onboarding Keep confirms progress without changing the bac
   await key(h, UP)
   await key(h, ENTER)
   await settle(h, 'confirmed', frame => !frame.includes('Keep Direct for now'))
-  assert.deepEqual(h.remote!.calls().map(call => call.ops), [[{ op: 'set', path: ['onboarding'], value: 'backend-confirmed' }]])
+  assert.deepEqual(h.remote!.calls().map(call => call.ops), [[{ op: 'set', path: ['onboarding'], value: 'complete' }]])
   assert.equal(h.remote!.configBackend.read()?.backend, 'direct')
-  assert.equal(h.remote!.configBackend.read()?.onboarding, 'backend-confirmed')
+  assert.equal(h.remote!.configBackend.read()?.onboarding, 'complete')
   assert.deepEqual(h.backendTransitions(), [])
   h.dispose()
 })

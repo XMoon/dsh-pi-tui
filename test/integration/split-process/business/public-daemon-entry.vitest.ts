@@ -14,6 +14,7 @@ import { join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 
 import { expect, test } from 'vitest'
+import { parse as parseYaml } from 'yaml'
 
 import {
   createSplitProcessScene,
@@ -1426,17 +1427,13 @@ test('persists the public daemon preference for the next launch without restarti
     await exitPublicLaunch(current, 'settings current launch')
     await current.stopHost()
 
-    const persisted = await scene.startPublicDaemon({ label: 'settings-persisted-daemon', surface: 'onboarding' })
-    launches.push(persisted)
-    expect(persisted.client, 'the saved Daemon preference starts a real Client without env').not.toBeNull()
-    expect(persisted.host, 'the saved Daemon preference starts/attaches a real Host without env').not.toBeNull()
-    await waitForFrame(persisted, '> Later', 'the unfinished onboarding default')
-    await persisted.press('Enter') // the observed default Later
-    await waitForFrame(persisted, '❯', 'the persisted daemon composer')
-    expect((await persisted.daemonStatus()).fields.host).toBe('ready')
-    await exitPublicLaunch(persisted, 'persisted daemon launch')
-    await persisted.stopHost()
-
+    const startup = () => (parseYaml(readFileSync(join(scene.installation.profileDir, 'cordis.patch.yml'), 'utf8')) as Array<{ id: string; config?: Record<string, unknown> }>).find(row => row.id === 'tui-startup')?.config
+    expect(startup()?.backend).toBe('daemon')
+    // The unseeded pending default must not be rewritten just to suppress an
+    // offer for an existing USER Daemon preference.
+    expect(startup()?.onboarding ?? 'pending').toBe('pending')
+    // One env-override launch followed by one unoverridden cold launch proves
+    // both precedence and persistence, without an intermediate Host generation.
     const directOverride = await scene.startPublicDaemon({ label: 'settings-env-direct', backend: 'direct' })
     launches.push(directOverride)
     expect(directOverride.host, 'the Direct env override starts no Host').toBeNull()
@@ -1444,13 +1441,16 @@ test('persists the public daemon preference for the next launch without restarti
     await waitForFrame(directOverride, '❯', 'the Direct env override composer')
     await exitPublicLaunch(directOverride, 'Direct env override')
 
-    const persistedAgain = await scene.startPublicDaemon({ label: 'settings-persisted-daemon-again', surface: 'onboarding' })
+    const persistedAgain = await scene.startPublicDaemon({ label: 'settings-persisted-daemon-again' })
     launches.push(persistedAgain)
     expect(persistedAgain.client, 'the Direct env override did not rewrite the saved Daemon preference').not.toBeNull()
     expect(persistedAgain.host, 'the persisted preference still starts a daemon Host').not.toBeNull()
-    await waitForFrame(persistedAgain, '> Later', 'the unfinished onboarding after the Direct override')
-    await persistedAgain.press('Enter') // the observed default Later
-    await waitForFrame(persistedAgain, '❯', 'the persisted daemon composer after the Direct override')
+    expect(persistedAgain.surface?.marker).toBe('composer')
+    expect(persistedAgain.surface?.typed).toBe(true)
+    expect(persistedAgain.surface?.cleared).toBe(true)
+    expect(await persistedAgain.text()).not.toMatch(/Choose your runtime|Daemon setup/u)
+    expect(startup()?.backend).toBe('daemon')
+    expect(startup()?.onboarding ?? 'pending').toBe('pending')
     expect((await persistedAgain.daemonStatus()).fields.host).toBe('ready')
     await exitPublicLaunch(persistedAgain, 'persisted daemon after Direct')
     await persistedAgain.stopHost()

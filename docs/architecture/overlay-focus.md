@@ -1276,6 +1276,23 @@ rules; a blocking Question/Approval/Save owner refuses the lease outright.
   becomes unknown until the next authoritative read. Focus and the paused
   return surface behave exactly like the other three workspaces.
 
+### Profile onboarding Overlay
+
+The one Client-local onboarding choice is a non-remountable capturing
+`ResponsiveOverlayFrame` mounted through the ordinary OverlayBroker, never
+a leased screen. The eligible cold-start offer does not replace Main.
+An explicit Backend Continue action must retire Settings through user-exit
+before acquiring this seat. Blocking Question, Approval or Save Location,
+session/screen replacement and lost ownership retire the offer, not park it
+for later replay. Resize preserves the live phase while revoking old painted
+actions. Only an actual visible, complete confirmation with the required
+risk displayed dispatches the typed choice; selection and cancellation
+alone do nothing. Fullscreen uses the existing pointer route; Regular/Main
+retains its keyboard contract. Already admitted Config/native work may
+settle independently, but a retired seat cannot present a result, advance
+onboarding or request exit. A verified migration closes its own seat
+before requesting the existing exit coordinator on the restored surface.
+
 ## 11. Optional seat tenant: PARK / REFUSE
 A private Client-local caller may project ONE optional tenant into the editor
 seat. The seam and its arbitration are shipped; its first real tenant is

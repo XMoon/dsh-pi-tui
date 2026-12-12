@@ -141,7 +141,7 @@ import {
   projectExtensionConfigData,
   snapshotExtensionConfigOps,
 } from '../../domain/extension-config/data.ts'
-import { CANONICAL_TUI_SETTINGS_NS } from '../config-port.ts'
+import { CANONICAL_TUI_SETTINGS_NS, onboardingProgressForIntent } from '../config-port.ts'
 import {
   baseDictKeysOf,
   classifyMcpServerProvenance,
@@ -2705,7 +2705,7 @@ class DirectBackendStartupPreferenceConfig implements BackendStartupPreferenceCo
     return {
       backend, revision, generation, userOverridden: userSection?.backend !== undefined,
       ...(userSection?.backend === 'daemon' ? { userDaemon: true } : {}),
-      ...(onboarding === 'pending' || onboarding === 'backend-confirmed' || onboarding === 'daemon-choice-complete' ? { onboarding } : {}),
+      ...(onboarding === 'pending' || onboarding === 'backend-confirmed' || onboarding === 'complete' ? { onboarding } : {}),
     }
   }
 
@@ -2731,7 +2731,7 @@ class DirectBackendStartupPreferenceConfig implements BackendStartupPreferenceCo
   async confirmOnboarding(intent: OnboardingIntent, expectedRevision: number, generation: object): Promise<SectionMutationOutcome> {
     const ops: SettingsMutationOp[] = []
     if (intent.kind === 'backend') ops.push({ op: 'set', path: ['backend'], value: intent.backend })
-    ops.push({ op: 'set', path: ['onboarding'], value: intent.kind === 'daemon-choice-complete' ? 'daemon-choice-complete' : 'backend-confirmed' })
+    ops.push({ op: 'set', path: ['onboarding'], value: onboardingProgressForIntent(intent) })
     return mutateDirectSection(this.ctx, TUI_STARTUP_NS, ops, expectedRevision, generation)
   }
 }

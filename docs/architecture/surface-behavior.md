@@ -21,7 +21,7 @@ creation, history write, viewer gate or busy-Enter steer gate.
 
 **One exit-intent classification.** Every entry — `/exit`, `/quit`, the bare
 `exit` word, an effective exit key, the TSP exit gesture and the verified
-onboarding Save and exit handoff — reaches the ONE
+onboarding Save and exit handoff after its own Overlay closes — reaches the ONE
 Client-local coordinator (`src/app/bootstrap/exit-intent.ts`) with the entry
 name only as provenance. The pure classifier
 (`classifyExitIntent` in `src/domain/command/policy.ts`) reads the LIVE

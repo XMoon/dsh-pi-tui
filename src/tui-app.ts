@@ -92,6 +92,8 @@ import {
 import { runSyncDisposalSteps, runSyncDisposalStepsWithPrimary } from './runtime/process/disposal.ts'
 import { Frame, FocusForwardingFrame, ResponsiveOverlayFrame, type ResponsiveOverlayGeometry } from './tui/components/frame.ts'
 import { ExitChoicePanel } from './tui/interaction/exit-choice.ts'
+import { BackendOnboardingPanel, type BackendOnboardingOptions, type BackendOnboardingStage } from './tui/interaction/backend-onboarding.ts'
+import type { DaemonSetupCapability, DaemonSetupConfirm } from './tui/presentation/daemon-setup.ts'
 import type { ExitChoiceModel } from './app/surface/exit-choice.ts'
 import type { ExitSessionActivity } from './domain/command/policy.ts'
 import { DockQueue, type DockQueueModel } from './tui/queue/dock-queue.ts'
@@ -184,8 +186,6 @@ import { JobInspectorPanel, type JobCopyUnavailable } from './tui/panels/job-ins
 import {
   SettingsWorkspacePanel,
   type SettingsAuthPage,
-  type DaemonSetupCapability,
-  type DaemonSetupConfirm,
   type SettingsWorkspaceCategoryId,
   type SettingsWorkspaceCommitOutcome,
   type SettingsWorkspaceCommitRequest,
@@ -2003,7 +2003,7 @@ interface JobWorkspaceRecord {
  * whose physical effect must wait for the user to LEAVE the workspace is
  * applied only on `user-exit`.
  */
-export type SettingsWorkspaceCloseReason = 'user-exit' | 'forced' | 'onboarding-exit'
+export type SettingsWorkspaceCloseReason = 'user-exit' | 'forced'
 
 /**
  * The opening options of ONE Settings workspace (Phase 3B / B2-A). The
@@ -2040,6 +2040,7 @@ export interface SettingsWorkspaceOpenOptions {
   readonly onCommit?: (request: SettingsWorkspaceCommitRequest) => Promise<SettingsWorkspaceCommitOutcome>
   readonly daemonSetup?: DaemonSetupCapability
   readonly onDaemonSetupConfirm?: DaemonSetupConfirm
+  readonly onContinueOnboarding?: (stage: BackendOnboardingStage) => boolean
   /**
    * The lazy factory of the ONE embedded Plugin Manager page hosted INSIDE this
    * Settings workspace (`Settings → Plugins`). The app owner supplies it from
@@ -2061,7 +2062,6 @@ export interface SettingsWorkspaceOpenOptions {
   /** The row this open selects first (the Web Settings return path,
    *  S2/PR-B §B3.4): a re-entry restores the SAME row instead of the default. */
   readonly initialRowId?: import('./tui/panels/settings-workspace-panel.ts').SettingsWorkspaceRowId
-  readonly initialOnboarding?: true
   /** C2-R5: the typed professional page to mount on the first real body grant
    *  (a bare `/footer` or `/keybindings` deeplink). It is valid ONLY with the
    *  exact `initialRowId`; the command layer validates the pair before leasing. */
@@ -4340,6 +4340,10 @@ export class TuiApp {
     readonly epoch: number
     readonly drain: boolean
   } | undefined
+  private backendOnboardingOverlay: {
+    readonly component: BackendOnboardingPanel
+    close(): void
+  } | undefined
   private autoThemeFlightPromise: Promise<void> | undefined
   /** Whether the terminal's live scheme reports are being tracked. */
   private followingTerminalTheme = false
@@ -5258,6 +5262,7 @@ export class TuiApp {
                 // no longer describes the viewport. No option may be confirmed
                 // until the next paint recomputes the real operability.
                 this.clientExitChoiceOverlay?.component.invalidateActions()
+                this.backendOnboardingOverlay?.component.invalidateActions()
                 this.syncSurfaceGeometry()
               }
               onResize()
@@ -18447,6 +18452,7 @@ export class TuiApp {
     // across the switch. The Job lease is normally released by its Task Runtime
     // owner; this is the ONE session-scoped choke point the hydration seam calls,
     // so both leases are released here.
+    this.closeBackendOnboarding()
     this.closeLeasedWorkspaces('session switch')
     this.clearFocusLiveHeightState()
     this.expandedOverride.clear()
@@ -28641,6 +28647,51 @@ export class TuiApp {
     seat.close()
   }
 
+  /** A one-shot non-remountable Client choice, never a Settings lease. */
+  openBackendOnboarding(options: BackendOnboardingOptions, automatic: boolean): {
+    isCurrent(): boolean
+    close(): void
+  } | undefined {
+    if (!this.canOpenBackendOnboarding(automatic)) return undefined
+    const screen = this.activeScreen
+    let handle: OverlayHandle | undefined
+    const close = (): void => {
+      if (this.backendOnboardingOverlay !== seat) return
+      this.backendOnboardingOverlay = undefined
+      handle?.hide()
+    }
+    const component = new BackendOnboardingPanel(options, () => this.requestRender(), close)
+    const seat = { component, close }
+    this.backendOnboardingOverlay = seat
+    const geometryOf = (): ResponsiveOverlayGeometry => {
+      const width = Math.max(1, Math.min(this.terminal.columns, 64))
+      const maxHeight = Math.max(1, Math.min(this.terminal.rows, 20))
+      return { width, maxHeight, key: `${this.terminal.columns}:${this.terminal.rows}:${width}:${maxHeight}` }
+    }
+    const frame = new ResponsiveOverlayFrame(component, geometryOf,
+      geometry => component.setMaxRows(Math.max(1, geometry.maxHeight - 2)),
+      () => { if (this.backendOnboardingOverlay === seat) this.backendOnboardingOverlay = undefined })
+    try {
+      handle = this.showOverlayOnHost(frame, { width: 64, maxHeight: 20 })
+    } catch (error) {
+      close()
+      frame.dispose()
+      throw error
+    }
+    const isCurrent = (): boolean => this.backendOnboardingOverlay === seat
+      && handle !== undefined && this.transcriptSearchScreenIsEligible(screen, handle)
+    if (!isCurrent()) {
+      close()
+      handle.hide()
+      return undefined
+    }
+    return { isCurrent, close }
+  }
+
+  private closeBackendOnboarding(): void {
+    this.backendOnboardingOverlay?.close()
+  }
+
   /**
    * Withdraw the open Exit Choice because a real Host modal took the seat.
    * The model's dismiss() reaches the coordinator with ZERO business action
@@ -29265,13 +29316,12 @@ export class TuiApp {
    * @returns the instance-fenced handle of THIS workspace.
    */
   /** Automatic entry may not retire another local owner or steal a draft. */
-  canOpenBackendOnboarding(): boolean {
+  canOpenBackendOnboarding(automatic = true): boolean {
     return this.transcriptSearchScreenIsEligible(this.fullscreen ?? this.tui)
       && this.workspaceLeaseFreezeDepth === 0
       && this.ownsPhysicalKeyboard(this.editor)
       && this.seatInputMode() === 'prompt'
-      && this.editor.getText() === ''
-      && this.events.isImageDraft?.() !== true
+      && (!automatic || (this.editor.getText() === '' && this.events.isImageDraft?.() !== true))
       && !this.editor.isPasteCapturePending()
       && !this.editor.isShowingAutocomplete()
       && this.keybindings.leaderMachine()?.pending !== true
@@ -29281,9 +29331,6 @@ export class TuiApp {
     source: SettingsWorkspaceSource,
     options: SettingsWorkspaceOpenOptions,
   ): SettingsWorkspaceHandle {
-    if (options.initialOnboarding === true && !this.canOpenBackendOnboarding()) {
-      throw new Error('the surface is not available for automatic onboarding')
-    }
     this.assertWorkspaceLeaseAvailable('Settings')
     let record: WorkspaceLeaseRecord
     // The ONE close reason of THIS open (C2-R2): the panel's own L0 gesture
@@ -29299,11 +29346,11 @@ export class TuiApp {
       ...(options.aboutStatusSource === undefined ? {} : { aboutStatusSource: options.aboutStatusSource }),
       ...(options.onAboutEnter === undefined ? {} : { onAboutEnter: options.onAboutEnter }),
       ...(options.onAboutLeave === undefined ? {} : { onAboutLeave: options.onAboutLeave }),
-      onClose: (reason) => {
+      onClose: () => {
         // The user's OWN close gesture (L0 Esc / Close): record it BEFORE the
         // lease is retired, so the notification that follows the restore sees
         // the real reason.
-        closeReason = reason ?? 'user-exit'
+        closeReason = 'user-exit'
         record.close()
       },
       ...(options.onOpenPlugins === undefined ? {} : { onOpenPlugins: options.onOpenPlugins }),
@@ -29383,26 +29430,25 @@ export class TuiApp {
         })
       },
       daemonSetup: options.daemonSetup,
+      ...(options.onContinueOnboarding === undefined ? {} : {
+        onContinueOnboarding: stage => this.workspaceLease === record && options.onContinueOnboarding!(stage),
+      }),
       ...(options.onDaemonSetupConfirm === undefined ? {} : {
-        onDaemonSetupConfirm: (choice, settle, onboarding) => options.onDaemonSetupConfirm!(choice, (result, reason) => {
+        onDaemonSetupConfirm: (choice, settle) => options.onDaemonSetupConfirm!(choice, result => {
           if (this.disposed || this.workspaceLease !== record) return
-          settle(result, reason)
-        }, onboarding),
+          settle(result)
+        }),
       }),
     }, {
       // A typed row deeplink restores ITS row: a re-entry from a specialist
       // page (or the Web page) never lands the user on the default theme row.
       ...options.initialRowId === undefined ? {} : { initialRowId: options.initialRowId },
-      ...options.initialOnboarding === undefined ? {} : { initialOnboarding: options.initialOnboarding },
       ...options.initialSpecialist === undefined ? {} : { initialSpecialist: options.initialSpecialist },
       ...options.initialCategory === undefined ? {} : { initialCategory: options.initialCategory },
       ...options.initialModelsView === undefined ? {} : { initialModelsView: options.initialModelsView },
       ...options.initialAccountView === undefined ? {} : { initialAccountView: options.initialAccountView },
     })
-    record = this.leaseWorkspaceScreen('settings', panel, () => options.onClose?.(
-      closeReason === 'onboarding-exit' && !this.transcriptSearchScreenIsEligible(this.fullscreen ?? this.tui)
-        ? 'forced' : closeReason,
-    ))
+    record = this.leaseWorkspaceScreen('settings', panel, () => options.onClose?.(closeReason))
     const close = (): void => record.close()
     return {
       close,
@@ -29961,6 +30007,11 @@ export class TuiApp {
    * release or owner notification). A no-op when nothing is leased.
    */
   private abandonWorkspaceForBlockingOwner(): void {
+    try {
+      this.closeBackendOnboarding()
+    } catch (error) {
+      this.routeTerminalSettlementFailure('onboarding abandonment (blocking owner)', error)
+    }
     this.closeLeasedWorkspaces('blocking owner')
   }
 
