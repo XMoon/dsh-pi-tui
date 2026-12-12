@@ -9,7 +9,7 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { RemoteTeamBoardReadPort, type RemoteTeamBoardSessionsSource } from '../../../src/runtime/remote/team-board-read-remote.ts'
 import type { RemoteConnectionGenerationSource } from '../../../src/runtime/remote/session-reader-remote.ts'
 
@@ -22,7 +22,7 @@ class FakeFace {
   getSnapshot(): unknown { return this.value }
   subscribe(listener: () => void): () => void {
     this.listeners.add(listener)
-    return () => { this.listeners.delete(listener) }
+    return () => { assert.ok(this.listeners.delete(listener), 'face disposer runs once') }
   }
   set(value: unknown): void {
     this.value = value
@@ -36,7 +36,7 @@ function generation(initial: unknown): RemoteConnectionGenerationSource & { set(
   const listeners = new Set<() => void>()
   return {
     getSnapshot: () => value as never,
-    subscribe(listener: () => void) { listeners.add(listener); return () => { listeners.delete(listener) } },
+    subscribe(listener: () => void) { listeners.add(listener); return () => { assert.ok(listeners.delete(listener), 'generation disposer runs once') } },
     set(next: unknown) { value = next; for (const listener of [...listeners]) listener() },
   }
 }
@@ -90,13 +90,13 @@ const task = (overrides: Record<string, unknown> = {}): Record<string, unknown> 
 })
 
 test('Remote board reads the official projection for the root binding and detaches it', () => {
-  const { session } = makeSession({ face: new FakeFace(board([task(), task({ id: 'task-2', status: 'pending', ready: true, ownerId: 's-rev', ownerName: 'reviewer' })])) })
+  const { session } = makeSession({ face: new FakeFace(board([task(), task({ id: 'task-2', status: 'pending', ready: true, ownerId: 's-rev', ownerName: 'reviewer' }), task({ id: 'task-del', status: 'deleted' })])) })
   const s = makeSessions({ session })
   const port = new RemoteTeamBoardReadPort({ sessions: s.sessions, connection: { generation: generation({ id: 'g1' }) } })
   const snapshot = port.read('root')
   assert.equal(snapshot.kind, 'ready')
   if (snapshot.kind !== 'ready') return
-  assert.equal(snapshot.tasks.length, 2)
+  assert.deepEqual(snapshot.tasks.map(row => row.id), ['task-1', 'task-2'])
   assert.deepEqual(snapshot.tasks[1], {
     id: 'task-2', revision: 1, subject: 'Implement adapter', description: 'read-only board',
     status: 'pending', ownerId: 's-rev', ownerName: 'reviewer', ready: true,
@@ -148,14 +148,6 @@ test('Remote board fails CLOSED on an invalid status or array (never an empty bo
   const invalidArray = makeSession({ face: new FakeFace(board([task({ blockedBy: 'nope' })])) })
   const p2 = new RemoteTeamBoardReadPort({ sessions: makeSessions({ session: invalidArray.session }).sessions, connection: { generation: generation({ id: 'g' }) } })
   assert.equal(p2.read('root').kind, 'stale', 'a non-array field is never read as empty')
-})
-
-test('Remote board filters deleted tasks from the visible board', () => {
-  const { session } = makeSession({ face: new FakeFace(board([task(), task({ id: 'task-del', status: 'deleted' })])) })
-  const port = new RemoteTeamBoardReadPort({ sessions: makeSessions({ session }).sessions, connection: { generation: generation({ id: 'g' }) } })
-  const snapshot = port.read('root')
-  assert.equal(snapshot.kind, 'ready')
-  if (snapshot.kind === 'ready') assert.deepEqual(snapshot.tasks.map(t => t.id), ['task-1'])
 })
 
 test('Remote board reports stale when the connection changes during the read', () => {
@@ -234,26 +226,6 @@ test('Remote board subscribe notifies ONCE when an unknown binding resolves to a
   gen.set({ id: 'g3' })
   assert.equal(calls, 1, 'a stable child across reconnects must NOT re-notify (revoke is one-shot)')
   dispose()
-})
-
-test('Remote board disposer is idempotent even when a lower-layer off is not', () => {
-  let genOffCalls = 0
-  const gen = {
-    getSnapshot: () => ({ id: 'g' }) as never,
-    subscribe: () => () => { genOffCalls += 1; if (genOffCalls > 1) throw new Error('double generation off') },
-  }
-  let faceOffCalls = 0
-  const face = {
-    getSnapshot: () => board([task()]),
-    subscribe: () => () => { faceOffCalls += 1; if (faceOffCalls > 1) throw new Error('double face off') },
-  }
-  const session = { projections: { faceOf: (key: string) => { if (key === AGENT_TEAM) return face; throw new Error('key') } }, getSnapshot: () => ({ subagent: null }) }
-  const port = new RemoteTeamBoardReadPort({ sessions: makeSessions({ session }).sessions, connection: { generation: gen } })
-  const dispose = port.subscribe('root', () => {})
-  assert.equal(faceOffCalls, 0)
-  assert.doesNotThrow(() => { dispose(); dispose() })
-  assert.equal(genOffCalls, 1, 'the generation off runs once')
-  assert.equal(faceOffCalls, 1, 'the face off runs once')
 })
 
 test('Remote board subscribe refuses a binding-absent Session whose list origin proves a child', () => {

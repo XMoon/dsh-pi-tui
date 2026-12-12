@@ -8,7 +8,7 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { RemoteTeamModePort, type RemoteTeamModeNamespace } from '../../../src/runtime/remote/team-mode-remote.ts'
 
 const AGENT_TEAM = 'agentTeam'
@@ -132,12 +132,12 @@ function makeSessions(binding: BindingFixture['binding'] | undefined): {
 
 function makeNamespace(
   handler: (sessionId: string, enabled: boolean, signal?: AbortSignal) => Promise<unknown>,
-): { namespace: RemoteTeamModeNamespace; calls: Array<{ sessionId: string; enabled: boolean }> } {
-  const calls: Array<{ sessionId: string; enabled: boolean }> = []
+): { namespace: RemoteTeamModeNamespace; calls: Array<{ sessionId: string; enabled: boolean; signal?: AbortSignal }> } {
+  const calls: Array<{ sessionId: string; enabled: boolean; signal?: AbortSignal }> = []
   return {
     namespace: {
       setEnabled(sessionId, enabled, signal) {
-        calls.push({ sessionId, enabled })
+        calls.push({ sessionId, enabled, signal })
         return handler(sessionId, enabled, signal) as ReturnType<RemoteTeamModeNamespace['setEnabled']>
       },
     },
@@ -227,7 +227,7 @@ test('Remote Team port: the generated write settle is classified, never guessed'
   const success = makeNamespace(async () => ({ ok: true, value: undefined }))
   const okPort = portOf({ binding: makeBinding().binding, namespace: success.namespace })
   assert.deepEqual(await okPort.port.setEnabled('s1', true, signal), { kind: 'committed' })
-  assert.deepEqual(success.calls, [{ sessionId: 's1', enabled: true }])
+  assert.deepEqual(success.calls, [{ sessionId: 's1', enabled: true, signal }])
 
   // A domain refusal proves the write did not happen.
   const refused = makeNamespace(async () => ({
@@ -303,14 +303,19 @@ test('Remote Team port: subscribes the exact faces and re-arms across a rebind',
   assert.equal(notifications, 3, 'the binding replacement and generation change notify')
   assert.equal(first.team.size(), 0, 'the retired binding face is released')
   assert.equal(second.team.size(), 1)
-  second.team.set({ enabled: false, tasks: [] })
+  assert.equal(first.model.size(), 0)
+  assert.equal(second.model.size(), 1)
+  second.model.set({ lastUsed: { provider: 'p', model: 'm' } })
   assert.equal(notifications, 4)
+  second.team.set({ enabled: false, tasks: [] })
+  assert.equal(notifications, 5)
 
   dispose()
   dispose()
   assert.equal(second.team.size(), 0, 'the disposer releases every owned face')
+  assert.equal(second.model.size(), 0)
   second.team.set({ enabled: true, tasks: [] })
-  assert.equal(notifications, 4, 'the disposer is idempotent and final')
+  assert.equal(notifications, 5, 'the disposer is idempotent and final')
 })
 
 test('Remote Team port: the Session-list origin resolves Root identity when the binding cannot', () => {

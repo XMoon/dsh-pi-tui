@@ -3,7 +3,7 @@
  * `agentTeam`/`modelSelection` projections and the Root-only
  * `agentTeams.setEnabled` write, plus the structural settlement classification.
  *
- * The real-Host half follows `test/integration/agent-team.test.ts`: `dsh-base`
+ * The real-Host half follows `test/integration/agent-team.vitest.ts`: `dsh-base`
  * is booted from the provisioned official installation, the Lead runs a real
  * model request through a scripted adapter, and the port is constructed with
  * the runner-style exact live-Agent resolver.
@@ -13,7 +13,7 @@
 
 import assert from 'node:assert/strict'
 import { join } from 'node:path'
-import test from 'node:test'
+import { test } from 'vitest'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { Context } from '@deepseek-ai/cordis'
 import { createUserMessage, LlmAdapter, type GenerateOptions, type StreamChunk } from '@deepseek-ai/dsh-llm'
@@ -84,8 +84,9 @@ async function spawnChild(ctx: Context, lead: Agent): Promise<Agent> {
   return child
 }
 
-test('FR1 Direct Team port: real Host projection, Root write and modeled history', { skip }, async t => {
-  const host = await startOptionalBundleHost(t, { bundles: [], presets: true })
+test('FR1 Direct Team port: real Host projection, Root write and modeled history', async t => {
+  if (skip) t.skip(skip)
+  const host = await startOptionalBundleHost({ after: t.onTestFinished }, { bundles: [], presets: true })
   const adapter = new ScriptedAdapter()
   host.ctx.llm.registerAdapter(['scripted'], adapter)
   const presets = host.ctx.get('agentPresets') as { select(agent: unknown, preset: string): Promise<unknown> }
@@ -127,8 +128,16 @@ test('FR1 Direct Team port: real Host projection, Root write and modeled history
   assert.equal(modeEvents.length, 1, 'the official service appended exactly one team/mode record')
 
   // A real model request (never `selectModel`) records the confirmation history.
+  let historyNotified = false
+  const offHistory = port.subscribe('fr1-direct-lead', () => {
+    const state = port.read('fr1-direct-lead')
+    if (state.kind === 'ready' && state.modelRequestHistory === 'recorded') historyNotified = true
+  })
+  t.onTestFinished(offHistory)
   lead.followup(createUserMessage({ content: [{ type: 'text', text: 'FR1 real request' }], source: { kind: 'user' } }))
   await lead.whenIdle()
+  assert.equal(historyNotified, true, 'the actual modelSelection change notifies the port subscriber')
+  offHistory()
   assert.ok(adapter.requests.length > 0)
   assert.deepEqual(port.read('fr1-direct-lead'), {
     kind: 'ready',
@@ -183,8 +192,9 @@ test('FR1 Direct Team port: real Host projection, Root write and modeled history
   assert.equal(notifications, 1, 'the disposer stops notifications and is idempotent')
 })
 
-test('FR1 Direct Team port: a post-append flush AbortError is indeterminate, not cancelled', { skip }, async t => {
-  const host = await startOptionalBundleHost(t, { bundles: [], presets: true })
+test('FR1 Direct Team port: a post-append flush AbortError is indeterminate, not cancelled', async t => {
+  if (skip) t.skip(skip)
+  const host = await startOptionalBundleHost({ after: t.onTestFinished }, { bundles: [], presets: true })
   host.ctx.llm.registerAdapter(['scripted'], new ScriptedAdapter())
   const presets = host.ctx.get('agentPresets') as { select(agent: unknown, preset: string): Promise<unknown> }
   const lead = await host.createAgent(SessionId('fr1-direct-flush-abort'), {
@@ -216,8 +226,9 @@ test('FR1 Direct Team port: a post-append flush AbortError is indeterminate, not
     'the in-memory Team mode changed even though the flush failed')
 })
 
-test('FR1 Direct Team port: durable OFF survives restart and resume', { skip }, async t => {
-  const host = await startOptionalBundleHost(t, { bundles: [], presets: true })
+test('FR1 Direct Team port: durable OFF survives restart and resume', async t => {
+  if (skip) t.skip(skip)
+  const host = await startOptionalBundleHost({ after: t.onTestFinished }, { bundles: [], presets: true })
   host.ctx.llm.registerAdapter(['scripted'], new ScriptedAdapter())
   const presets = host.ctx.get('agentPresets') as { select(agent: unknown, preset: string): Promise<unknown> }
   const lead = await host.createAgent(SessionId('fr1-direct-restart-lead'), {
@@ -257,7 +268,7 @@ test('FR1 Direct Team port: durable OFF survives restart and resume', { skip }, 
   }
 })
 
-test('FR1 Direct Team port: settlement classification fails closed', () => {
+test('FR1 Direct Team port: settlement classification fails closed', async () => {
   const projections = {
     snapshot: () => ({ values: { agentTeam: { enabled: false }, modelSelection: { lastUsed: null } } }),
     onChanged: () => () => {},
@@ -266,7 +277,7 @@ test('FR1 Direct Team port: settlement classification fails closed', () => {
   const root = {
     rootOf: (candidate: unknown) => candidate,
   }
-  const create = (service: unknown, signalOverride?: AbortSignal): DirectTeamModePort => {
+  const create = (service: unknown): DirectTeamModePort => {
     const ctx = {
       get: (name: string) => name === 'sessionProjections' ? projections : name === 'subagents' ? root : service,
     }
@@ -276,28 +287,17 @@ test('FR1 Direct Team port: settlement classification fails closed', () => {
   // A flush/observation failure after the official Root admission is an
   // indeterminate write, never a refusal.
   const failing = create({ setEnabled: async () => { throw new Error('flush failed') } })
-  return failing.setEnabled('s1', true, signalOverride() ?? signal).then((outcome) => {
-    assert.equal(outcome.kind, 'indeterminate')
-    assert.match(outcome.reason, /flush failed/u)
-
-    // An aborted signal never dispatches.
-    const controller = new AbortController()
-    controller.abort()
-    return create({ setEnabled: async () => { throw new Error('must not run') } })
-      .setEnabled('s1', true, controller.signal)
-  }).then((outcome) => {
-    assert.deepEqual(outcome, { kind: 'cancelled', reason: 'the Team mode change was cancelled' })
-
-    // The official Root-only code is a proven refusal.
-    const leadRequired = Object.assign(new Error('change Team mode from the root Session'), { code: 'TEAM_LEAD_REQUIRED' })
-    return create({ setEnabled: async () => { throw leadRequired } }).setEnabled('s1', true, signal)
-  }).then((outcome) => {
-    assert.equal(outcome.kind, 'rejected')
-    assert.match(outcome.reason, /root Session/u)
-  })
+  const outcome = await failing.setEnabled('s1', true, signal)
+  assert.equal(outcome.kind, 'indeterminate')
+  assert.match(outcome.reason, /flush failed/u)
+  const controller = new AbortController()
+  controller.abort()
+  let dispatches = 0
+  const cancelled = await create({ setEnabled: async () => { dispatches++ } })
+    .setEnabled('s1', true, controller.signal)
+  assert.deepEqual(cancelled, { kind: 'cancelled', reason: 'the Team mode change was cancelled' })
+  assert.equal(dispatches, 0)
+  const leadRequired = Object.assign(new Error('change Team mode from the root Session'), { code: 'TEAM_LEAD_REQUIRED' })
+  const refused = await create({ setEnabled: async () => { throw leadRequired } }).setEnabled('s1', true, signal)
+  assert.deepEqual(refused, { kind: 'rejected', reason: 'Agent Team mode can only be changed from the root Session' })
 })
-
-/** A helper so the first classification case can share one signal instance. */
-function signalOverride(): AbortSignal {
-  return signal
-}

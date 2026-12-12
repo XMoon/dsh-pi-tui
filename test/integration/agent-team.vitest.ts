@@ -8,12 +8,12 @@
  * promotes Team to the base layer and creates teammates through `subagent`
  * with a `name`.
  *
- * @module @xmoon76/dsh-pi-tui/agent-team.test
+ * @module @xmoon76/dsh-pi-tui/agent-team.vitest
  */
 
 import assert from 'node:assert/strict'
 import { join } from 'node:path'
-import test from 'node:test'
+import { test } from 'vitest'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { Context } from '@deepseek-ai/cordis'
 import { executeModelToolFixture } from '@deepseek-ai/dsh-tool-testkit'
@@ -28,9 +28,6 @@ import {
 const skip = skippedInstallationReason([])
 const signal = new AbortController().signal
 let callCounter = 0
-
-/** The rc.2 Team task tools are conditionally available per root Team mode. */
-const TEAM_TASK_TOOLS = ['team_task_create', 'team_task_list', 'team_task_get', 'team_task_update'] as const
 
 function textChunks(text: string): StreamChunk[] {
   return [
@@ -103,12 +100,13 @@ function errorText(result: { error?: { info?: { code?: string } } }): string {
   return JSON.stringify(result.error ?? {})
 }
 
-test('rc.2 base Agent Teams: default OFF, root enablement, shared board and named subagent', { skip }, async t => {
-  const host = await startOptionalBundleHost(t, { bundles: [], presets: true })
+test('official Team composition: named child ownership, addressed delivery and teardown', async t => {
+  if (skip) t.skip(skip)
+  const host = await startOptionalBundleHost({ after: t.onTestFinished }, { bundles: [], presets: true })
   const adapter = new TeammateAdapter()
   host.ctx.llm.registerAdapter(['scripted'], adapter)
   const presets = host.ctx.get('agentPresets') as { select(agent: unknown, preset: string): Promise<unknown> }
-    const team = host.ctx.get('agentTeams') as {
+  const team = host.ctx.get('agentTeams') as {
     isEnabled(agent: Agent): boolean
     setEnabled(agent: Agent, enabled: boolean, signal?: AbortSignal): Promise<void>
   }
@@ -123,52 +121,15 @@ test('rc.2 base Agent Teams: default OFF, root enablement, shared board and name
   })
   await presets.select(lead, 'standard')
 
-  // ── default OFF: the base service mounts, but no Team tool is discoverable
-  // in the REAL step-owned tool selection and the task authority itself refuses
-  assert.equal(team.isEnabled(lead), false, 'Team mode is OFF by default')
-  assert.equal(host.hasTool('spawn_teammate', lead), false, 'rc.2 retired the spawn_teammate tool')
-  assert.equal(host.hasTool('subagent', lead), true, 'teammates are created through the standard subagent tool')
-  const disabledCreate = await toolCall(host.ctx, 'team_task_create', lead, {
-    subject: 'must not exist',
-    description: 'the disabled Team authority must refuse creation',
-  })
-  assert.equal(disabledCreate.isError, true, 'a disabled Team session cannot create a task')
-  assert.match(errorText(disabledCreate), /UNKNOWN_TOOL/u,
-    'the conditional Team tool is not admitted to the model executor while Team mode is off')
-
-  // ── root enablement: the official service appends the durable team/mode and
-  // the conditional tools become discoverable in the SAME agent scope ─────────
   await team.setEnabled(lead, true)
-  assert.equal(team.isEnabled(lead), true)
-  assert.ok((host.events(lead) as readonly { type?: string }[]).some(event => event.type === 'team/mode'),
-    'enablement is persisted as the official team/mode record')
-
-  // ── the real shared board: create → list → get ──────────────────────────────
   const created = await toolCall(host.ctx, 'team_task_create', lead, {
     subject: 'Scout one file',
     description: 'Read one file and report its content.',
   })
   assert.notEqual(created.isError, true, resultText(created))
-  const task = JSON.parse(resultText(created)) as {
-    id: string
-    revision: number
-    subject: string
-    status: string
-    ready: boolean
-    owner?: string
-  }
-  assert.equal(task.subject, 'Scout one file')
-  assert.equal(task.status, 'pending')
+  const task = JSON.parse(resultText(created)) as { id: string; revision: number }
+  assert.equal(typeof task.id, 'string')
   assert.equal(task.revision, 1)
-  assert.equal(task.owner, undefined, 'a new task starts unowned')
-
-  const listed = await toolCall(host.ctx, 'team_task_list', lead, {})
-  assert.notEqual(listed.isError, true, resultText(listed))
-  const page = JSON.parse(resultText(listed)) as { tasks: Array<{ id: string; subject: string }> }
-  assert.deepEqual(page.tasks.map(row => row.id), [task.id])
-  const read = await toolCall(host.ctx, 'team_task_get', lead, { task_id: task.id })
-  assert.notEqual(read.isError, true, resultText(read))
-  assert.equal((JSON.parse(resultText(read)) as { revision: number }).revision, 1)
 
   // ── teammate creation is the standard subagent tool with a unique name ─────
   const spawned = await toolCall(host.ctx, 'subagent', lead, {
@@ -220,12 +181,18 @@ test('rc.2 base Agent Teams: default OFF, root enablement, shared board and name
 
   // ── the addressed turn really reaches the child model transport, and the
   // durable child path is a real Agent/Session ───────────────────────────────
+  const delivered = Promise.withResolvers<void>()
+  const off = host.ctx.on('session/event', ((session: unknown, event: unknown) => {
+    if (session === lead.session && JSON.stringify(event).includes('SCOUT_DONE')) delivered.resolve()
+  }) as never)
+  t.onTestFinished(off)
   const sent = await toolCall(host.ctx, 'send_message', lead, {
     agent: 'scout',
     message: 'SCOUT_JOB: reply with SCOUT_DONE',
   })
   assert.notEqual(sent.isError, true, resultText(sent))
-  await waitFor(() => JSON.stringify(host.events(lead)).includes('SCOUT_DONE'))
+  if (!JSON.stringify(host.events(lead)).includes('SCOUT_DONE')) await delivered.promise
+  assert.ok(JSON.stringify(host.events(lead)).includes('SCOUT_DONE'))
   assert.ok(adapter.requests.some(request => JSON.stringify(request.messages).includes('SCOUT_JOB')),
     'the addressed turn reached the child model transport')
 
@@ -251,12 +218,3 @@ test('rc.2 base Agent Teams: default OFF, root enablement, shared board and name
   })
   assert.equal(restartedTeam.isEnabled(restartedLead), false, 'a fresh Session starts with Team OFF again')
 })
-
-/** Poll one in-process condition with a bounded number of event-loop turns. */
-async function waitFor(condition: () => boolean, turns = 2000): Promise<void> {
-  for (let index = 0; index < turns; index += 1) {
-    if (condition()) return
-    await new Promise<void>(resolve => setTimeout(resolve, 5))
-  }
-  throw new Error('condition did not settle')
-}

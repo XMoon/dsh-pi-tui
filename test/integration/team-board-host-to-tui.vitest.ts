@@ -294,7 +294,7 @@ test('a Team-Off Session keeps the durable board but a different Session never b
 
   // A DIFFERENT Session's Team page never shows this Session's task. (The
   // child/root write-authority negative is already owned by
-  // `test/integration/agent-team.test.ts`; this case only proves the board
+  // `test/integration/agent-team.vitest.ts`; this case only proves the board
   // READ never lends one Session's tasks to another.)
   await harness.typeLine('/new')
   await app.waitFor(() => app.agent() !== undefined && String(app.agent()!.session.id) !== String(agent.session.id),

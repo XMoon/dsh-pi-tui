@@ -2711,10 +2711,10 @@ Connection generation / binding, and needs no `agentTeams` write namespace.
 Team members are the Root (`lead`) plus the already-read official Subagent
 catalog rows (`path ?? childId`) — never a second catalog crawl.
 
-Proof: `test/runtime/direct/team-mode-direct.test.ts`,
-`test/runtime/remote/team-mode-remote.test.ts`,
-`test/runtime/direct/team-board-read-direct.test.ts`,
-`test/runtime/remote/team-board-read-remote.test.ts`.
+Proof: `test/runtime/direct/team-mode-direct.vitest.ts`,
+`test/runtime/remote/team-mode-remote.vitest.ts`,
+`test/runtime/direct/team-board-read-direct.vitest.ts`,
+`test/runtime/remote/team-board-read-remote.vitest.ts`.
 
 ## Workflow terminal-state authority
 

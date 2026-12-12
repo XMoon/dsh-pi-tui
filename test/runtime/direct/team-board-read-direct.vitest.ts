@@ -8,7 +8,7 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { DirectTeamBoardReadPort } from '../../../src/runtime/direct/team-board-read-direct.ts'
 
 interface TaskViewLike {
@@ -93,38 +93,26 @@ test('Direct board reads the official projection for the live Root and detaches 
   })
   assert.equal(Object.isFrozen(snapshot.tasks), true)
   assert.equal(Object.isFrozen(snapshot.tasks[1]!.blockedBy), true)
+  ;(projection.tasks[1]!.writeScopes as string[]).push('later')
+  assert.deepEqual(snapshot.tasks[1]!.writeScopes, ['src/runtime'])
 })
 
-test('Direct board keeps an OFF board READY with its retained tasks (never unavailable)', () => {
-  const { port } = harness({ projection: { enabled: false, tasks: [taskView({ status: 'completed' })] } })
-  const snapshot = port.read('root')
-  assert.equal(snapshot.kind, 'ready')
-  if (snapshot.kind === 'ready') {
-    assert.equal(snapshot.enabled, false)
-    assert.equal(snapshot.tasks.length, 1)
-  }
-})
-
-test('Direct board surfaces failure ALONGSIDE the retained tasks', () => {
-  const { port } = harness({ projection: { enabled: true, tasks: [taskView()], failure: 'persisted task payload is invalid' } })
-  const snapshot = port.read('root')
-  assert.equal(snapshot.kind, 'ready')
-  if (snapshot.kind === 'ready') {
-    assert.equal(snapshot.failure, 'persisted task payload is invalid')
-    assert.equal(snapshot.tasks.length, 1)
+test('Direct board keeps retained tasks when OFF or reporting a failure', () => {
+  for (const projection of [
+    { enabled: false, tasks: [taskView({ status: 'completed' })] },
+    { enabled: true, tasks: [taskView()], failure: 'persisted task payload is invalid' },
+  ]) {
+    assert.deepEqual(harness({ projection }).port.read('root'), { kind: 'ready', ...projection })
   }
 })
 
 test('Direct board refuses a child, a missing Session and a missing authority', () => {
   assert.deepEqual(harness({ isRoot: false, projection: { enabled: true, tasks: [] } }).port.read('root'),
     { kind: 'unavailable', cause: 'not-root', reason: 'The Team board is available only for the root Session' })
-  assert.equal(harness({ live: false }).port.read('root').kind, 'unavailable')
   assert.deepEqual(harness({ live: false }).port.read('root'),
     { kind: 'unavailable', cause: 'session-missing', reason: 'Session "root" is not live' })
-  assert.equal(harness({ withSubagents: false }).port.read('root').kind, 'unavailable')
-  if (harness({ withSubagents: false }).port.read('root').kind === 'unavailable') {
-    assert.equal((harness({ withSubagents: false }).port.read('root') as { cause?: string }).cause, 'authority-missing')
-  }
+  assert.deepEqual(harness({ withSubagents: false }).port.read('root'),
+    { kind: 'unavailable', cause: 'authority-missing', reason: 'Agent Team board authority is unavailable' })
 })
 
 test('Direct board reports stale when the projection value is not readable (never an empty board)', () => {
@@ -133,7 +121,7 @@ test('Direct board reports stale when the projection value is not readable (neve
 })
 
 test('Direct board subscribes to the SAME Session agentTeam changes only, and disposes idempotently', () => {
-  const { port, agent, session, changed, emit } = harness({ projection: { enabled: true, tasks: [] } })
+  const { port, session, changed, emit } = harness({ projection: { enabled: true, tasks: [] } })
   let calls = 0
   const dispose = port.subscribe('root', () => { calls += 1 })
   emit(session, 'agentTeam')
@@ -142,7 +130,6 @@ test('Direct board subscribes to the SAME Session agentTeam changes only, and di
   assert.equal(calls, 1, 'another Session never fires')
   emit(session, 'modelSelection')
   assert.equal(calls, 1, 'a different key never fires')
-  assert.equal(agent, agent)
   dispose()
   dispose()
   emit(session, 'agentTeam')
