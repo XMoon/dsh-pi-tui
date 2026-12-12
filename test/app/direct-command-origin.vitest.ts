@@ -16,7 +16,7 @@
  */
 
 import assert from 'node:assert/strict'
-import { test } from 'node:test'
+import { test } from 'vitest'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
@@ -25,6 +25,7 @@ import { TuiApp } from '../../src/tui-app.ts'
 import { TUI_STARTUP_SERVICE } from '../../src/startup.ts'
 import type { ScheduleCatalogEntry, ScheduleDeliveryHistoryRequest, ScheduleDeliveryHistoryResult, ScheduleListRequest, ScheduleListResult, ScheduleViewRequest, ScheduleViewResult } from '../../src/runtime/schedule-port.ts'
 import { fakeAgentModel } from '../support/agent-model-double.ts'
+import { waitForFrame } from '../support/frame-wait.ts'
 import { VirtualTerminal } from '../support/virtual-terminal.ts'
 import { installVirtualProcessTerminal } from '../support/runner-harness.ts'
 import { testLifecycle } from '../support/temp-lifecycle.ts'
@@ -172,12 +173,12 @@ function makeHarness(home: string) {
   }
 }
 
-async function settle(rounds = 40): Promise<void> {
-  for (let index = 0; index < rounds; index += 1) await Promise.resolve()
+async function observe(vt: VirtualTerminal, predicate: () => boolean, label: string): Promise<void> {
+  await waitForFrame(() => vt.getViewport().join('\n'), () => predicate(), () => vt.waitForRender(), label)
 }
 
 test('a successful Host-registry compatibility mirror stays CLIENT_COMMAND — /status reaches its handler under running+steer', async (t) => {
-  const home = testLifecycle(t).tempDir('pr5-direct-origin-')
+  const home = testLifecycle({ after: t.onTestFinished }).tempDir('pr5-direct-origin-')
   const harness = makeHarness(home)
   const ctx = new Context()
   const vt = new VirtualTerminal(110, 32)
@@ -207,17 +208,14 @@ test('a successful Host-registry compatibility mirror stays CLIENT_COMMAND — /
     ctx.provide('piTuiPreferences', tuiConfig)
     const started = ctx.plugin(pluginCtx => applyRunner(pluginCtx, tuiConfig))
     await started
-    await settle(200)
     return started
   })()
 
   try {
+    await observe(vt, () => apps.length > 0 && harness.commands.list().some(row => row.name === 'status'), 'mounted Client registry')
     const app = apps.at(-1)
     assert.ok(app !== undefined, 'the production runner mounted a TuiApp')
-    // Wait for the first paint (the runner's surface startup).
-    for (let index = 0; index < 200 && vt.getViewport().join('').length === 0; index += 1) {
-      await new Promise(resolve => setTimeout(resolve, 25))
-    }
+    await observe(vt, () => vt.getViewport().join('').length > 0, 'first frame')
     assert.ok(vt.getViewport().join('').length > 0, 'the surface painted its first frame')
 
     // (1) SOURCE: the production registerTuiCommands really MIRRORED /status
@@ -238,7 +236,7 @@ test('a successful Host-registry compatibility mirror stays CLIENT_COMMAND — /
     const submit = app as unknown as { setDraft(text: string): void; submitDraft(request?: string): void }
     submit.setDraft('warmup prompt')
     submit.submitDraft()
-    await settle(200)
+    await observe(vt, () => harness.live.size === 1, 'first live Agent')
     const agent = harness.live.values().next().value as unknown as {
       status: string
       inbox: { nextTurn: unknown[]; nextStep: unknown[] }
@@ -252,8 +250,7 @@ test('a successful Host-registry compatibility mirror stays CLIENT_COMMAND — /
     // command line, and must never be steered into the model.
     submit.setDraft('/status')
     submit.submitDraft('accelerated') // busyEnter default queue ⇒ accelerated resolves to STEER
-    await new Promise(resolve => setTimeout(resolve, 1200))
-    await settle(400)
+    await observe(vt, () => vt.getViewport().join('\n').includes('About'), 'Client About workspace')
 
     const frame = vt.getViewport().join('\n')
     assert.ok(frame.includes('About'),
@@ -272,7 +269,7 @@ test('a successful Host-registry compatibility mirror stays CLIENT_COMMAND — /
 })
 
 test('the production Schedule composition captures scope and switches the receipt Session through sessionRuntime', async (t) => {
-  const home = testLifecycle(t).tempDir('schedule-session-composition-')
+  const home = testLifecycle({ after: t.onTestFinished }).tempDir('schedule-session-composition-')
   const harness = makeHarness(home)
   let currentId = ''
   const receiptId = 'ux3-composition-receiver'
@@ -402,7 +399,7 @@ test('the production Schedule composition captures scope and switches the receip
 })
 
 test('a genuine Agent-SCOPED Host shadow over our global mirror stays HOST authority (winner provenance, not name)', async (t) => {
-  const home = testLifecycle(t).tempDir('pr5-direct-shadow-')
+  const home = testLifecycle({ after: t.onTestFinished }).tempDir('pr5-direct-shadow-')
   const harness = makeHarness(home)
   const ctx = new Context()
   // Bridge the fake registry's change notification to the REAL cordis
@@ -433,41 +430,32 @@ test('a genuine Agent-SCOPED Host shadow over our global mirror stays HOST autho
     ctx.provide('piTuiPreferences', tuiConfig)
     const started = ctx.plugin(pluginCtx => applyRunner(pluginCtx, tuiConfig))
     await started
-    await settle(200)
     return started
   })()
   try {
+    await observe(vt, () => apps.length > 0 && harness.commands.list().some(row => row.name === 'status'), 'mounted Client registry')
     const app = apps.at(-1)
     assert.ok(app !== undefined, 'the runner mounted')
     // A live session exists first (the scoped layer is agent-keyed).
     const submit0 = (app as unknown as { setDraft(text: string): void; submitDraft(): void })
     submit0.setDraft('scoped shadow warmup')
     submit0.submitDraft()
-    await settle(200)
+    await observe(vt, () => harness.live.size === 1, 'first live Agent')
     // (1) The TUI's own global /status mirror is registered.
     assert.ok(harness.commands.list().some(row => row.name === 'status'),
       'the global /status compatibility mirror exists in the Host registry')
     // (2) A REAL Agent-scoped Host shadow over the SAME name (a genuine
     // Host command for the live agent). The fake registry's scoped shape
     // mirrors the official one: register into the scoped layer.
-    const scoped = harness.commands as unknown as {
-      registerScoped?: (agent: unknown, definition: { name: string; description: string; handler: () => unknown }) => () => void
-    }
-    if (scoped.registerScoped === undefined) {
-      // The fake harness has no scoped layer; the semantics are locked by
-      // the ORIGIN-MAP unit test below instead. Skip the mounted half.
-      return
-    }
     const agent = harness.live.values().next().value as unknown as { session: { id: string } } | undefined
     assert.ok(agent !== undefined, 'a live agent exists for the scoped layer')
     let scopedHostRuns = 0
-    const disposeScoped = scoped.registerScoped(agent, {
+    const disposeScoped = harness.commands.registerScoped(agent, {
       name: 'status',
       description: 'the genuine agent-scoped Host /status',
       handler: () => { scopedHostRuns += 1; return { kind: 'success', text: 'HOST scoped ran' } },
     })
     // A catalog refresh re-reads the scoped view (commands/change parity).
-    await settle(150)
     // BEHAVIORAL assertion: with the SCOPED genuine Host /status as the
     // effective winner, the submission routes the line through the HOST
     // dispatch (the scoped handler runs) — the origin derivation did NOT
@@ -475,9 +463,8 @@ test('a genuine Agent-SCOPED Host shadow over our global mirror stays HOST autho
     const submit2 = (app as unknown as { setDraft(text: string): void; submitDraft(request?: string): void })
     submit2.setDraft('/status')
     submit2.submitDraft()
-    await new Promise(resolve => setTimeout(resolve, 1000))
-    await settle(400)
-    assert.ok(scopedHostRuns >= 1,
+    await observe(vt, () => scopedHostRuns > 0, 'scoped Host dispatch')
+    assert.equal(scopedHostRuns, 1,
       'the SCOPED genuine Host winner executed through the Host dispatch (name-subtraction would have misrouted it as a Client command)')
 
     // AC-1 (second half): removing the scoped shadow must RESTORE the mirror
@@ -488,11 +475,9 @@ test('a genuine Agent-SCOPED Host shadow over our global mirror stays HOST autho
     // handler never runs again.
     const before = scopedHostRuns
     disposeScoped()
-    await settle(150)
     submit2.setDraft('/status')
     submit2.submitDraft()
-    await new Promise(resolve => setTimeout(resolve, 1200))
-    await settle(400)
+    await observe(vt, () => vt.getViewport().join('\n').includes('About'), 'Client About workspace')
     assert.equal(scopedHostRuns, before,
       'the disposed scoped Host shadow no longer owns the name')
     assert.ok(vt.getViewport().join('\n').includes('About'),
