@@ -42,6 +42,7 @@ import {
 import { formatKeyId } from '../keybindings/hints.ts'
 import { ACTION_BAR_SEPARATOR, layoutActionBarRow, renderActionBarRow, type ActionBarSegment } from '../presentation/action-bar.ts'
 import { paintActionSpan } from '../presentation/action-ink.ts'
+import { sanitizeDisplayText } from '../presentation/terminal-text.ts'
 import { sanitizedPhysicalLine } from '../presentation/lines.ts'
 import { color } from '../theme/runtime.ts'
 import { pickWelcomeWhaleVariant, renderWelcomeWhaleLines, WELCOME_WHALE_WIDTH } from '../components/welcome-whale.ts'
@@ -310,23 +311,33 @@ export interface SettingsWorkspaceCommitOutcome {
    *  scalars. A receipt must not bind to a different current value even on
    *  the same authority revision. */
   readonly verifiedValue?: string
-  /**
-   * M6 UX PR2: the ONE verified-transition follow-up the command layer decided
-   * this Client may offer in the SAME lease. It is a pure presentation hand-off:
-   * the command layer already proved the verified write AND the local install
-   * capability, and the panel only paints the transient choice. Absent on every
-   * non-`verified` outcome and on every other field.
-   */
-  readonly followUp?: {
-    readonly kind: 'daemon-service-install'
-    /**
-     * Whether this composition can actually offer the install action: a local
-     * Linux/macOS platform AND a proven official Profile identity. `false`
-     * keeps the explanatory block and the truthful refusal line, but never
-     * paints an actable install control.
-     */
-    readonly installable: boolean
-  }
+  readonly followUp?: { readonly kind: 'daemon-setup' }
+}
+
+export type DaemonSetupAction = 'install-enable' | 'install-only' | 'autostart'
+export type DaemonSetupChoice = DaemonSetupAction | 'keep' | 'later'
+export type DaemonSetupCapability =
+  | { readonly profile: string; readonly choices: readonly { readonly id: DaemonSetupChoice; readonly label: string }[]; readonly risk: readonly string[] }
+  | { readonly reason: string }
+export type DaemonSetupStep =
+  | { readonly verb: 'install' | 'enable'; readonly outcome: 'reported'; readonly result: {
+    readonly code: number
+    readonly stdout: string
+    readonly stderr: string
+  } }
+  | { readonly verb: 'install' | 'enable'; readonly outcome: 'unknown' }
+  | { readonly verb: 'install' | 'enable'; readonly outcome: 'not-attempted'; readonly reason: string }
+export type DaemonSetupConfirm = (choice: DaemonSetupAction, settle: (steps: readonly DaemonSetupStep[]) => void) => void
+
+type DaemonSetupPhase =
+  | { kind: 'choosing'; selected: DaemonSetupChoice; riskSeen: Set<number>; riskWidth?: number }
+  | { kind: 'pending' }
+  | { kind: 'settled'; steps: readonly DaemonSetupStep[] }
+  | { kind: 'unavailable' }
+
+interface DaemonSetupVisit {
+  readonly origin: 'rows' | 'detail'
+  phase: DaemonSetupPhase
 }
 
 /** The row's commit status as the Detail pane paints it: the status WORD, its
@@ -532,16 +543,8 @@ export interface SettingsWorkspacePanelIntents {
     request: SettingsWorkspaceCommitRequest,
     settle: (outcome: SettingsWorkspaceCommitOutcome) => void,
   ) => void
-  /**
-   * M6 UX PR2: the ONE explicit user-confirmed Profile service install, offered
-   * only after a verified `direct → daemon` transition in the SAME lease. The
-   * command layer owns the install task and calls `settle` exactly once with the
-   * control plane's own result; the panel never retries and never invents an
-   * outcome. Absent when the composition cannot prove the local capability.
-   */
-  readonly onBackendServiceInstall?: (
-    settle: (result: { readonly ok: boolean; readonly detail?: string }) => void,
-  ) => void
+  readonly daemonSetup?: DaemonSetupCapability
+  readonly onDaemonSetupConfirm?: DaemonSetupConfirm
 }
 
 /**
@@ -863,7 +866,7 @@ interface PaneLayout {
 }
 
 interface HitTarget {
-  readonly kind: 'category' | 'row' | 'pane' | 'change' | 'details' | 'retry' | 'manage' | 'option' | 'confirm' | 'cancel' | 'about-action' | 'bar-escape' | 'bar-open' | 'bar-details' | 'bar-span' | 'service-install' | 'service-dismiss'
+  readonly kind: 'category' | 'row' | 'pane' | 'change' | 'details' | 'retry' | 'manage' | 'option' | 'confirm' | 'cancel' | 'about-action' | 'bar-escape' | 'bar-open' | 'bar-details' | 'bar-span' | 'daemon-setup' | 'bar-setup'
   /** The stable identity: a category id, a row id, the pane name, a candidate
    *  value or the button verb. */
   readonly id: string
@@ -886,6 +889,7 @@ interface PaintedBarLine {
    *  disclosure of the selected single-value row). Only a caller that really
    *  admits that segment gets it. */
   readonly detailsSpan?: { readonly startCol: number; readonly endCol: number }
+  readonly setupSpan?: { readonly id: 'open' | 'confirm' | 'done'; readonly startCol: number; readonly endCol: number }
 }
 
 /** The id every painted Esc affordance carries: it names the ONE semantic this
@@ -901,7 +905,7 @@ const BAR_DETAILS_ID = 'details'
  *  the root-owned release branch previously listed the kinds by hand, so a new
  *  bar kind could be half-wired (press armed, wheel cancel and release blind). */
 const isActionBarTargetKind = (kind: HitTarget['kind']): boolean =>
-  kind === 'bar-escape' || kind === 'bar-open' || kind === 'bar-details' || kind === 'bar-span'
+  kind === 'bar-escape' || kind === 'bar-open' || kind === 'bar-details' || kind === 'bar-span' || kind === 'bar-setup'
 /** The painted forward hints that replay the Enter ladder: the category rail's
  *  open/focus entry and the Rows level's truthful row action. Only a hint that
  *  the LAST frame really painted whole becomes a pointer target; a dropped one
@@ -918,7 +922,7 @@ const BAR_DETAILS_HINTS: readonly string[] = ['Details [?]']
 /** One painted Detail action. A button publishes a hit target ONLY when the
  *  frame really painted it inside the pane width. */
 interface DetailButton {
-  readonly verb: 'change' | 'details' | 'retry' | 'manage' | 'confirm' | 'cancel' | 'service-install' | 'service-dismiss'
+  readonly verb: 'change' | 'details' | 'retry' | 'manage' | 'confirm' | 'cancel' | 'daemon-setup'
   readonly text: string
   /** The identity the painted button acts on: the candidate it commits, or the
    *  selected row it belongs to. It is the painted hit target's id. */
@@ -943,9 +947,6 @@ interface DetailProjection {
   readonly optionRegion?: DetailRegionProjection
   /** Whether this frame paints the selected candidate's identity-bearing head. */
   readonly confirmCandidateVisible: boolean
-  /** Whether THIS frame really paints BOTH actable follow-up candidate rows
-   *  inside the granted viewport (never a clipped/off-screen action). */
-  readonly serviceInstallActionsVisible: boolean
 }
 
 /** The TEN category ids that always exist, in their visible order. `extensions`
@@ -1051,7 +1052,7 @@ const COLUMN_GAP = 2
  * can never drift from the accepted one. Making them rebindable would land with
  * the keybinding contract, and the hint would then switch to `componentKeymap`.
  */
-const SETTINGS_LOCAL_KEYS = { refresh: 'r', copy: 'c' } as const
+const SETTINGS_LOCAL_KEYS = { refresh: 'r', copy: 'c', setup: 's' } as const
 /** The Settings workspace's fixed region-key labels: this leased screen owns
  *  them (they are not remappable Host actions), so the labels come from the
  *  key-label authority instead of a hand-written chord spelling. */
@@ -1372,38 +1373,9 @@ export class SettingsWorkspacePanel implements Component {
   /** The per-open commit identity: a settlement that does not match the live
    *  request is refused (a superseded or post-close result can never repaint). */
   private editRequestId = 0
-  /**
-   * M6 UX PR2: the ONE transient post-verified service-install follow-up. It
-   * exists only inside the SAME lease that earned it (the verified
-   * `direct → daemon` commit request identity), and it is withdrawn by Esc,
-   * `Not now`, a row change, a new choice, or this workspace's teardown —
-   * never by undoing the already-verified Profile save.
-   */
-  private serviceInstall: {
-    /** The verified commit request this follow-up belongs to. */
-    readonly requestId: number
-    /** The follow-up's own installable fact from the command layer. */
-    readonly installable: boolean
-    phase: 'asking' | 'installing'
-    focus: 'not-now' | 'install'
-  } | undefined
-  /** The LAST settled install result, kept for ONE round of the same follow-up. */
-  private serviceInstallResult: { readonly ok: boolean; readonly detail: string } | undefined
-  /** Whether THIS frame really painted the follow-up's actable actions. */
-  private paintedServiceInstallActions = false
-  /** The content-index range of the follow-up block of the LAST content
-   *  projection: the grant requires the WHOLE block on screen, not just its
-   *  heading. Reset before each `detailContent` call. */
-  private serviceInstallBlock: { readonly start: number; readonly end: number } | undefined
-  /** M6 UX PR2: the follow-up risk-copy line range (heading + blast-radius
-   *  sentences) that must be READ before an install may be granted. */
-  private serviceInstallRisk: { readonly start: number; readonly end: number } | undefined
-  /** The risk line indices already scrolled into view (a jump past them does
-   *  NOT mark them read). Latched read = every risk line seen at least once. */
-  private serviceInstallRiskSeen = new Set<number>()
-  /** The projection signature (width + risk range) the seen set belongs to;
-   *  a change clears the set so a resize can never alias stale indices. */
-  private serviceInstallRiskSignature: string | undefined
+  private daemonSetup: DaemonSetupVisit | undefined
+  private paintedSetupCandidate = false
+  private setupRanges: { choice: DaemonSetupChoice; start: number; end: number }[] = []
   /** The lazily built embedded Plugin Manager page (ONE instance per open,
    *  kept across Categories/content focus changes until the category really
    *  changes or this workspace is disposed). */
@@ -1745,7 +1717,7 @@ export class SettingsWorkspacePanel implements Component {
    *  write is NOT cancelled: its owner keeps settling it, it simply has no row
    *  left to paint on, and its late settlement finds no matching request id. */
   private discardTransientEdit(): void {
-    this.clearServiceInstall()
+    this.clearDaemonSetup()
     if (this.editPhase.kind === 'browsing') return
     this.editPhase = { kind: 'browsing' }
     this.choiceOffset = 0
@@ -2066,7 +2038,7 @@ export class SettingsWorkspacePanel implements Component {
     this.paintedEnterConfirm = false
     this.paintedChoiceNavigation = false
     this.paintedChoiceFactScroll = false
-    this.paintedServiceInstallActions = false
+    this.paintedSetupCandidate = false
     // C2-R5: the typed deeplink is consumed on THIS first real frame, BEFORE the
     // direct/legacy projection is chosen. A stale/degraded snapshot that no
     // longer carries the row (or selects a direct category) therefore fails and
@@ -2144,6 +2116,9 @@ export class SettingsWorkspacePanel implements Component {
         }
         // The scoped secondary disclosure of the selected single-value row: it
         // replays the page-local `?`, never the forward Enter ladder.
+        if (bar.setupSpan !== undefined) {
+          targets.push({ kind: 'bar-setup', id: bar.setupSpan.id, row: lines.length - 1, startCol: bar.setupSpan.startCol, endCol: bar.setupSpan.endCol })
+        }
         if (bar.detailsSpan !== undefined) {
           targets.push({ kind: 'bar-details', id: BAR_DETAILS_ID, row: lines.length - 1, startCol: bar.detailsSpan.startCol, endCol: bar.detailsSpan.endCol })
         }
@@ -2803,6 +2778,7 @@ export class SettingsWorkspacePanel implements Component {
     width: number,
     openHints: readonly string[] = [],
     detailsHints: readonly string[] = [],
+    setupAction?: { readonly index: number; readonly id: 'open' | 'confirm' | 'done' },
   ): PaintedBarLine {
     const layout = layoutActionBarRow(segments, width)
     if (layout.truncated || layout.spans.length === 0) return { line: color.textMuted(layout.text) }
@@ -2813,6 +2789,7 @@ export class SettingsWorkspacePanel implements Component {
     // exactly like the Esc affordance.
     let openSpan: { startCol: number; endCol: number } | undefined
     let detailsSpan: { startCol: number; endCol: number } | undefined
+    let setupSpan: PaintedBarLine['setupSpan']
     const openSpans: Array<{ startCol: number, endCol: number }> = []
     const painted = layout.spans.map(candidate => {
       if (openHints.includes(candidate.text)) {
@@ -2820,6 +2797,10 @@ export class SettingsWorkspacePanel implements Component {
       }
       if (detailsHints.includes(candidate.text)) {
         detailsSpan = { startCol: candidate.startCol, endCol: candidate.endCol }
+      }
+      if (candidate.inputIndex === setupAction?.index) {
+        setupSpan = { id: setupAction.id, startCol: candidate.startCol, endCol: candidate.endCol }
+        return paintActionSpan(candidate.text, setupAction.id === 'confirm' ? 'primary' : 'secondary')
       }
       if (candidate.inputIndex !== escapeIndex) return color.textMuted(candidate.text)
       span = { startCol: candidate.startCol, endCol: candidate.endCol }
@@ -2839,6 +2820,7 @@ export class SettingsWorkspacePanel implements Component {
       span,
       ...(openSpan === undefined ? {} : { openSpan }),
       ...(detailsSpan === undefined ? {} : { detailsSpan }),
+      ...(setupSpan === undefined ? {} : { setupSpan }),
     }
   }
 
@@ -2965,7 +2947,7 @@ export class SettingsWorkspacePanel implements Component {
     // Identity is BOLD textStrong and the trail is textDim (roles 1 + 2): the
     // brand word is not `primary`, because primary means active/actionable and
     // already paints the cursor, the focused label and every affordance.
-    const title = `Settings · ${breadcrumb}`
+    const title = `Settings · ${breadcrumb}${this.daemonSetup === undefined ? '' : ' · Daemon setup'}`
     const lead = `${color.textStrong('Settings')}${color.textDim(title.slice('Settings'.length))}`
     // The header states which rows the workspace can really change. The narrow
     // projection is width-starved: the breadcrumb keeps the whole line there
@@ -3148,7 +3130,6 @@ export class SettingsWorkspacePanel implements Component {
       const detail = this.detailLines(pane.width, contentRows)
       detailProjection = detail
       this.paintedChoiceCandidateVisible = detail.confirmCandidateVisible
-      this.paintedServiceInstallActions = detail.serviceInstallActionsVisible
       for (const painted of detail.buttons) {
         itemHits.push({
           kind: painted.button.verb,
@@ -3276,7 +3257,6 @@ export class SettingsWorkspacePanel implements Component {
     }
     const detail = this.detailLines(width, viewport)
     this.paintedChoiceCandidateVisible = detail.confirmCandidateVisible
-    this.paintedServiceInstallActions = detail.serviceInstallActionsVisible
     panes.detail = {
       x: 0,
       width,
@@ -3394,6 +3374,7 @@ export class SettingsWorkspacePanel implements Component {
    */
   private detailLines(width: number, viewport: number): DetailProjection {
     const row = this.selectedRow()
+    if (this.daemonSetup !== undefined && row?.id === 'startup-backend') return this.daemonSetupLines(width, viewport)
     if (this.choiceField() !== undefined && row?.edit !== undefined) {
       return this.choiceLines(row, width, viewport)
     }
@@ -3452,7 +3433,6 @@ export class SettingsWorkspacePanel implements Component {
     // follows, padding last). A long projection keeps the original bounded
     // reserved action row and its scroll extent.
     const flowActions = buttons.length > 0
-      && this.serviceInstall === undefined
       && viewport >= 2
       && content.length + 1 <= viewport
     if (flowActions) {
@@ -3477,7 +3457,6 @@ export class SettingsWorkspacePanel implements Component {
         buttons: painted.painted.map(entry => ({ ...entry, row: actionRow })),
         optionRows: [],
         confirmCandidateVisible: false,
-        serviceInstallActionsVisible: false,
       }
     }
     const pinned = buttons.length > 0 && viewport >= 2 ? 1 : 0
@@ -3486,37 +3465,6 @@ export class SettingsWorkspacePanel implements Component {
     this.detailOffset = offset
     const lines: string[] = []
     for (let i = 0; i < scrollViewport; i += 1) lines.push(content[offset + i] ?? '')
-    // M6 UX PR2: the follow-up's actable rows earn their painted grant ONLY when
-    // the WHOLE risk copy has been READ (every risk line scrolled into view at
-    // least once — a jump/End past it does NOT count) AND both complete action
-    // labels land in the granted viewport. This satisfies plan §3.2 ("only a
-    // complete label is clickable") and G3 (risk fully readable before the
-    // trigger), while staying scroll-reachable on short screens (G8/RFL-006).
-    let serviceInstallActionsVisible = false
-    if (this.serviceInstall !== undefined && this.serviceInstall.installable && this.serviceInstall.phase === 'asking') {
-      // Mark the risk lines currently in view as seen (accumulates across
-      // renders; a jump past them never marks them). The set is keyed to the
-      // CURRENT projection signature (cleared on width/range change) so a
-      // resize that re-wraps the risk can never let stale indices prove a new
-      // line was read.
-      const risk = this.serviceInstallRisk
-      let riskRead = false
-      if (risk !== undefined) {
-        const lo = Math.max(offset, risk.start)
-        const hi = Math.min(offset + scrollViewport, risk.end)
-        for (let i = lo; i < hi; i += 1) this.serviceInstallRiskSeen.add(i)
-        // Every CURRENT risk line must have been seen; a stale or partial set
-        // never grants.
-        riskRead = true
-        for (let i = risk.start; i < risk.end; i += 1) {
-          if (!this.serviceInstallRiskSeen.has(i)) { riskRead = false; break }
-        }
-      }
-      const shown = lines.map(line => line.replace(/\x1b\[[0-9;]*m/gu, ''))
-      const actionsVisible = shown.some(line => /\bNot now\b/u.test(line))
-        && shown.some(line => /\bInstall service\b/u.test(line))
-      serviceInstallActionsVisible = riskRead && actionsVisible
-    }
     const painted = pinned === 1 ? this.layoutButtons(width, buttons) : { text: '', painted: [] }
     if (pinned === 1) {
       // The note rides beside the painted buttons when it fits WHOLE, and keeps
@@ -3533,7 +3481,6 @@ export class SettingsWorkspacePanel implements Component {
       buttons: painted.painted.map(entry => ({ ...entry, row: scrollViewport })),
       optionRows: [],
       confirmCandidateVisible: false,
-      serviceInstallActionsVisible,
     }
   }
 
@@ -3639,7 +3586,6 @@ export class SettingsWorkspacePanel implements Component {
         },
       }),
       confirmCandidateVisible,
-      serviceInstallActionsVisible: false,
     }
   }
 
@@ -3765,14 +3711,8 @@ export class SettingsWorkspacePanel implements Component {
         buttons.push({ verb: 'manage', text: special.label, id: row.id })
       }
     }
-    // M6 UX PR2: the follow-up's own pointer route. It exists ONLY while the
-    // follow-up is asking AND the command layer proved the local install
-    // capability; the installing phase paints no actable button (no second
-    // submission), and `Not now` is the safe dismissal.
-    if (this.serviceInstall !== undefined && row.id === 'startup-backend'
-      && this.serviceInstall.installable && this.serviceInstall.phase === 'asking') {
-      buttons.push({ verb: 'service-install', text: 'Install service', id: row.id })
-      buttons.push({ verb: 'service-dismiss', text: 'Not now', id: row.id })
+    if (row.id === 'startup-backend' && this.canOpenDaemonSetup()) {
+      buttons.push({ verb: 'daemon-setup', text: 'Daemon setup…', id: row.id })
     }
     return buttons
   }
@@ -3928,8 +3868,6 @@ export class SettingsWorkspacePanel implements Component {
     const fieldWidth = Math.min(bodyWidth, 64)
     const proseWidth = Math.min(bodyWidth, 72)
     const lines: string[] = []
-    // The follow-up block range is recomputed per projection (it may be absent).
-    this.serviceInstallBlock = undefined
     const fullFacts: string[] = []
     if (includeTitle) lines.push(color.textStrong(sanitizedPhysicalLine(row.label)))
     // Roles 3/4/5: labels are textDim, the PRIMARY field's value is `text` and
@@ -4060,69 +3998,6 @@ export class SettingsWorkspacePanel implements Component {
     field('Scope', row.scope)
     if (!abnormalFreshness) field('Freshness', freshnessText(row, this.snapshot.configReadiness))
     field('Description', row.description, color.textDim, false, proseWidth)
-    // M6 UX PR2: the ONE transient service-install follow-up, painted inside
-    // the SAME Detail lease. The explanation and the truthfulness line are the
-    // frozen copy; the actable candidate rows exist ONLY while the command
-    // layer proved the local install capability AND the follow-up is still in
-    // its asking phase. Installing locks the seat (no second submission), and
-    // a settled round keeps its one result line until it is superseded.
-    if (this.serviceInstall !== undefined && row.id === 'startup-backend') {
-      // The follow-up's risk copy is wrapped to the pane width (never a
-      // truncated sentence), and the whole block's content range is recorded
-      // so `detailLines` can prove every risk line AND both actions are on
-      // screen before any install may be confirmed.
-      const blockStart = lines.length
-      const wrapLine = (text: string): void => {
-        const parts = wrapTextWithAnsi(escapedPhysicalLine(text), width)
-        for (const part of parts.length === 0 ? [''] : parts) lines.push(part)
-      }
-      lines.push('')
-      lines.push(color.textStrong('Optional OS supervision'))
-      const riskStart = lines.length - 1
-      wrapLine('Daemon works without installing a service.')
-      wrapLine("Install creates this Profile's user service only; it does not start,")
-      wrapLine('enable, restart, stop or migrate any running Host.')
-      // The risk copy (heading + blast-radius sentences) is what must be READ
-      // before an install is granted; its line range drives the seen-tracking.
-      this.serviceInstallRisk = { start: riskStart, end: lines.length }
-      // A width/range change re-wraps the risk: clear the seen set so stale line
-      // indices can never prove a NEW risk line was read.
-      const riskSignature = `${width}|${riskStart}|${lines.length}`
-      if (this.serviceInstallRiskSignature !== riskSignature) {
-        this.serviceInstallRiskSignature = riskSignature
-        this.serviceInstallRiskSeen = new Set<number>()
-      }
-      if (this.serviceInstall.phase === 'installing') {
-        lines.push(fit(color.textDim('Status'), labelWidth) + color.textDim('Installing service…'))
-      } else if (this.serviceInstallResult !== undefined) {
-        const paint = this.serviceInstallResult.ok ? color.success : color.error
-        lines.push(fit(color.textDim('Status'), labelWidth) + paint(this.serviceInstallResult.ok
-          ? 'Service installed (or already owned) · Verified'
-          : `Install could not be verified · ${this.serviceInstallResult.detail}`))
-      } else if (!this.serviceInstall.installable) {
-        lines.push(fit(color.textDim('Status'), labelWidth) + color.textDim('Daemon service install is available on local Linux/macOS only'))
-      } else {
-        lines.push(fit(color.textDim('Status'), labelWidth) + color.textDim('Not installed by this action'))
-      }
-      if (this.serviceInstall.installable && this.serviceInstall.phase === 'asking') {
-        lines.push('')
-        for (const action of ['not-now', 'install'] as const) {
-          const label = action === 'not-now' ? 'Not now' : 'Install service'
-          // The candidate rows are fitted to the pane width like every other
-          // painted line, so a row that does not fit WHOLE is never claimed as
-          // painted (the grant check below matches the complete label).
-          const row = this.serviceInstall.focus === action
-            ? `${color.primary('> ')}${color.textStrong(label)}`
-            : `  ${color.text(label)}`
-          lines.push(fit(row, width))
-        }
-      }
-      this.serviceInstallBlock = { start: blockStart, end: lines.length }
-      // The painted grant is NOT set here: this is only the content
-      // projection, before the viewport clip. The grant is set by
-      // `detailLines` only when the WHOLE block (risk copy + both rows) really
-      // lands on screen.
-    }
     return { lines, primaryCount }
   }
 
@@ -4160,6 +4035,20 @@ export class SettingsWorkspacePanel implements Component {
     const rowAction = this.rowForwardAction(row)
     const back = this.focus === 'categories' ? 'Close [Esc]' : 'Back [Esc]'
     if (this.bodyFloor() < 1) return this.paintBar([{ text: back, priority: 8 }], plan.width)
+    const setup = this.daemonSetup
+    if (setup !== undefined) {
+      const phase = setup.phase
+      const confirm = phase.kind === 'choosing' && this.paintedSetupCandidate
+      const done = phase.kind === 'settled'
+      const action = confirm ? 'confirm' : done ? 'done' : undefined
+      const segments: ActionBarSegment[] = [
+        ...(confirm ? [{ text: 'Confirm [Enter]', priority: 7 }] : done ? [{ text: 'Done [Enter]', priority: 7 }] : []),
+        ...(phase.kind === 'choosing' ? [{ text: 'Up/Down choose', priority: 4 }] : []),
+        { text: 'PgUp/PgDn scroll', priority: 3 },
+        { text: back, priority: 8 },
+      ]
+      return this.paintBar(segments, plan.width, [], [], action === undefined ? undefined : { index: 0, id: action })
+    }
     let segments: ActionBarSegment[]
     let choiceFactScrollAvailable = false
     if (this.choiceField() !== undefined) {
@@ -4219,7 +4108,9 @@ export class SettingsWorkspacePanel implements Component {
             { text: 'Details [?]', priority: 7.4 },
           ]
           : [
-            { text: `Right ${rowAction}`, priority: 6 },
+            // Backend has two independent actions. Prefer both over the
+            // redundant Left back hint (Back [Esc] remains reachable).
+            { text: `Right ${rowAction}`, priority: this.canOpenDaemonSetup() ? 7.5 : 6 },
             { text: `Enter ${rowAction}`, priority: 5 },
           ],
         { text: `${SETTINGS_LOCAL_KEYS.refresh} refresh`, priority: 2 },
@@ -4259,7 +4150,10 @@ export class SettingsWorkspacePanel implements Component {
     const detailsHints = this.singleAgentRow(row) && (this.focus === 'rows' || this.focus === 'detail')
       ? BAR_DETAILS_HINTS
       : []
-    const rendered = this.paintBar(segments, plan.width, openHints, detailsHints)
+    const setupIndex = this.canOpenDaemonSetup() ? segments.length - 1 : -1
+    if (setupIndex >= 0) segments.splice(setupIndex, 0, { text: 'Setup [S]', priority: 7.6 })
+    const rendered = this.paintBar(segments, plan.width, openHints, detailsHints,
+      setupIndex < 0 ? undefined : { index: setupIndex, id: 'open' })
     const choosing = this.choiceField() !== undefined
     this.paintedChoiceNavigation = choosing && rendered.line.includes('Up/Down')
     this.paintedChoiceFactScroll = choosing && choiceFactScrollAvailable
@@ -4400,6 +4294,7 @@ export class SettingsWorkspacePanel implements Component {
     this.adoptSnapshot(next)
     if (!next.rows.some(row => row.id === this.rowId && row.category === this.categoryId)) {
       this.rowId = this.firstRowOf(this.categoryId)
+      this.clearDaemonSetup()
     }
     this.detailOffset = 0
     this.bumpRevision()
@@ -5899,46 +5794,9 @@ export class SettingsWorkspacePanel implements Component {
       this.handleContentInput(data)
       return
     }
-    // M6 UX PR2: the follow-up owns the SAME back/focus/commit keys the choice
-    // owns, gated by the painted grant: only actions THIS frame really painted
-    // can act. Esc and the back key withdraw the follow-up (zero admin IO, the
-    // verified save stays); the focus keys move between the two actions; Enter
-    // commits the focused one. A very small frame that dropped the candidate
-    // rows refuses every action (the painted grant is false).
-    if (this.serviceInstall !== undefined && this.focus === 'detail') {
-      const asking = this.serviceInstall.phase === 'asking' && this.serviceInstall.installable
-      const painted = asking
-        && this.paintedServiceInstallActions
-        && this.lastRenderWidth === this.intents.columns()
-        && this.lastRenderRows === this.intents.rows()
-      // Esc / the back key withdraw the follow-up in EVERY phase: zero admin IO
-      // and the verified save stays. A task already dispatched keeps its own
-      // process owner; only the transient view goes.
-      if (matchesKey(data, 'escape') || matchesKey(data, 'left') || matchesKey(data, 'backspace')) {
-        this.dismissServiceInstall()
-        return
-      }
-      // The installing seat locks the commit/focus keys: no second submission
-      // and no focus churn while the owned task runs.
-      if (this.serviceInstall.phase === 'installing'
-        && (matchesKey(data, 'enter') || matchesKey(data, 'tab') || matchesKey(data, 'shift+tab')
-          || matchesKey(data, 'up') || matchesKey(data, 'down'))) {
-        return
-      }
-      if (asking && (matchesKey(data, 'up') || matchesKey(data, 'down') || matchesKey(data, 'tab') || matchesKey(data, 'shift+tab'))) {
-        if (painted) this.serviceInstall.focus = this.serviceInstall.focus === 'not-now' ? 'install' : 'not-now'
-        this.intents.requestRender()
-        return
-      }
-      if (asking && matchesKey(data, 'enter')) {
-        if (painted) {
-          if (this.serviceInstall.focus === 'install') this.beginServiceInstall()
-          else this.dismissServiceInstall()
-        }
-        return
-      }
-      // Any other key keeps the Detail's own semantics (paging/refresh): the
-      // follow-up is a block inside the SAME scrolling pane, never a modal.
+    if (this.daemonSetup !== undefined && this.focus === 'detail') {
+      this.handleDaemonSetupInput(data)
+      return
     }
     if (matchesKey(data, 'escape')) return this.goBack()
     // §4.2 admits only the REAL Esc while the destination frame is stale (Backspace
@@ -5960,6 +5818,12 @@ export class SettingsWorkspacePanel implements Component {
     // yet. Only the back keys above are admitted. The page is the ONE owner of
     // that state, so the root asks it instead of duplicating the rule.
     if (this.categoryId === 'plugins' && this.pluginPage?.grantAwaitingPaint() === true) return
+    if (data.toLowerCase() === SETTINGS_LOCAL_KEYS.setup) {
+      if (this.canOpenDaemonSetup() && this.setupFrameCurrent()
+        && this.paintedTargets.some(target => target.kind === 'bar-setup' && target.id === 'open'
+          || target.kind === 'daemon-setup')) this.openDaemonSetup()
+      return
+    }
     // SUX-01: the selected single-value row's scoped secondary disclosure. It is
     // a page-local key, admitted ONLY from the Rows/Detail browse of the ACTUAL
     // current row with a really painted affordance; it never intercepts another
@@ -6148,7 +6012,7 @@ export class SettingsWorkspacePanel implements Component {
       this.choiceOffset = 0
       this.editRequestId += 1
     }
-    this.clearServiceInstall()
+    this.clearDaemonSetup()
     this.bumpRevision()
     this.intents.requestRender()
   }
@@ -6378,6 +6242,7 @@ export class SettingsWorkspacePanel implements Component {
     // the child seat, so it must be refused BEFORE the logical focus moves.
     if (!changed && (this.specialistRow === 'mcp-servers' || this.specialistRow === 'computer-use') && focus === 'categories'
       && this.specialistPage?.webWorkbenchCanYieldToRail?.() !== true) return
+    if (focus !== 'detail') this.clearDaemonSetup()
     this.focus = focus
     // A same-category reselect keeps the mounted workbench: project the logical
     // seat onto it synchronously, exactly like the explicit handoff helper.
@@ -6621,7 +6486,7 @@ export class SettingsWorkspacePanel implements Component {
    *  resize-driven replacement). Pending/settled phases survive: their write is
    *  already owned by the app. */
   private resetChoice(): void {
-    this.clearServiceInstall()
+    this.clearDaemonSetup()
     if (this.editPhase.kind !== 'choosing') return
     this.editPhase = { kind: 'browsing' }
     this.choiceOffset = 0
@@ -6713,7 +6578,7 @@ export class SettingsWorkspacePanel implements Component {
     this.confirmationWarningRead = false
     // A new choice withdraws the follow-up (a row change): the verified save
     // stays, only the transient follow-up block goes.
-    this.clearServiceInstall()
+    this.clearDaemonSetup()
     this.bumpRevision()
     this.intents.requestRender()
   }
@@ -6892,22 +6757,9 @@ export class SettingsWorkspacePanel implements Component {
     }
     this.editRequestId += 1
     this.choiceOffset = 0
-    // M6 UX PR2: the ONE verified-transition follow-up. It is offered exactly
-    // once per verified `direct → daemon` commit, in the SAME lease; a new
-    // follow-up supersedes any previous round's result line. Every other
-    // outcome/field leaves an existing follow-up alone.
-    if (outcome.outcome === 'verified' && field === 'startup-backend'
-      && outcome.followUp?.kind === 'daemon-service-install') {
-      this.serviceInstall = {
-        requestId: this.editRequestId,
-        installable: outcome.followUp.installable,
-        phase: 'asking',
-        focus: 'not-now',
-      }
-      this.serviceInstallResult = undefined
-      this.serviceInstallRisk = undefined
-      this.serviceInstallRiskSeen = new Set<number>()
-    }
+    const offerSetup = outcome.outcome === 'verified' && field === 'startup-backend'
+      && outcome.followUp?.kind === 'daemon-setup'
+      && this.focus === 'detail' && this.selectedRow()?.id === 'startup-backend'
     this.refresh()
     const settled = this.editPhase
     if (settled.kind === 'settled' && settled.field === field) {
@@ -6930,44 +6782,183 @@ export class SettingsWorkspacePanel implements Component {
         }
       }
     }
+    if (offerSetup && this.selectedRow()?.id === 'startup-backend') this.openDaemonSetup()
   }
 
-  /** The ONE explicit install confirmation of the follow-up. The seat locks
-   *  while the command layer's owned task runs; a late or superseded settlement
-   *  can never repaint a newer follow-up. */
-  private beginServiceInstall(): void {
-    const follow = this.serviceInstall
-    if (follow === undefined || follow.phase !== 'asking' || !follow.installable) return
-    if (this.intents.onBackendServiceInstall === undefined) return
-    const requestId = follow.requestId
-    follow.phase = 'installing'
+  private canOpenDaemonSetup(): boolean {
+    return this.daemonSetup === undefined && this.selectedRow()?.id === 'startup-backend'
+      && (this.focus === 'rows' || this.focus === 'detail')
+      && this.choiceField() === undefined && this.editPhase.kind !== 'pending'
+  }
+
+  private setupChoices(): readonly { readonly id: DaemonSetupChoice; readonly label: string }[] {
+    const setup = this.intents.daemonSetup
+    return setup !== undefined && 'choices' in setup ? setup.choices : []
+  }
+
+  private openDaemonSetup(): void {
+    if (!this.canOpenDaemonSetup()) return
+    this.daemonSetup = {
+      origin: this.focus === 'rows' ? 'rows' : 'detail',
+      phase: this.setupChoices().length > 0
+        ? { kind: 'choosing', selected: 'later', riskSeen: new Set() }
+        : { kind: 'unavailable' },
+    }
+    this.focus = 'detail'
+    this.detailOffset = 0
+    this.bumpRevision()
     this.intents.requestRender()
-    this.intents.onBackendServiceInstall(result => {
-      if (this.disposed) return
-      const current = this.serviceInstall
-      if (current === undefined || current.requestId !== requestId) return
-      current.phase = 'asking'
-      this.serviceInstallResult = { ok: result.ok, detail: result.detail ?? '' }
-      this.refresh()
+  }
+
+  private setupFrameCurrent(): boolean {
+    return this.paintedRevision === this.revision
+      && !this.terminalGeometryStale() && !this.chromeGeometryStale()
+  }
+
+  private daemonSetupLines(width: number, viewport: number): DetailProjection {
+    const visit = this.daemonSetup!
+    const phase = visit.phase
+    const content: string[] = []
+    const line = (text: string, paint = color.text): void => {
+      for (const record of sanitizeDisplayText(text).split('\n')) {
+        for (const part of wrapTextWithAnsi(record, width)) content.push(paint(part))
+      }
+    }
+    const setup = this.intents.daemonSetup
+    line(phase.kind === 'settled' ? 'Daemon setup · Result' : 'Daemon setup', color.textStrong)
+    if (phase.kind === 'choosing') {
+      if (setup === undefined || !('choices' in setup)) return { lines: [], content, viewport, buttons: [], optionRows: [], confirmCandidateVisible: false }
+      line(`Profile: ${setup.profile}`, color.textDim)
+      const riskStart = content.length
+      for (const risk of setup.risk) line(risk)
+      const riskEnd = content.length
+      content.push('')
+      this.setupRanges = []
+      for (const { id: choice, label } of this.setupChoices()) {
+        const start = content.length
+        const parts = wrapTextWithAnsi(label, Math.max(1, width - 2))
+        for (const [i, part] of parts.entries()) {
+          content.push((i === 0 && phase.selected === choice ? color.primary('> ') : '  ')
+            + (phase.selected === choice ? color.textStrong(part) : color.text(part)))
+        }
+        this.setupRanges.push({ choice, start, end: content.length })
+      }
+      const offset = Math.min(Math.max(0, this.detailOffset), Math.max(0, content.length - viewport))
+      this.detailOffset = offset
+      if (phase.riskWidth !== width) {
+        phase.riskWidth = width
+        phase.riskSeen.clear()
+      }
+      for (let i = Math.max(offset, riskStart); i < Math.min(offset + viewport, riskEnd); i++) phase.riskSeen.add(i)
+      const optionRows: { value: string; line: number; endCol: number }[] = []
+      for (const range of this.setupRanges) {
+        if (range.start < offset || range.end > offset + viewport || width < 3) continue
+        for (let i = range.start; i < range.end; i++) {
+          optionRows.push({ value: range.choice, line: i - offset, endCol: visibleWidth(content[i]!) })
+        }
+        if (range.choice === phase.selected) {
+          this.paintedSetupCandidate = phase.selected === 'keep' || phase.selected === 'later'
+            || phase.riskSeen.size === riskEnd - riskStart
+        }
+      }
+      return { lines: content.slice(offset, offset + viewport), content, viewport, buttons: [], optionRows, confirmCandidateVisible: false }
+    }
+    if (phase.kind === 'pending') {
+      line('Applying daemon setup…', color.textDim)
+    } else if (phase.kind === 'unavailable') {
+      line(setup !== undefined && 'reason' in setup ? setup.reason : 'Local Profile administration is unavailable.')
+      line('See dsh daemon --help for available management commands.', color.textDim)
+    } else {
+      for (const step of phase.steps) {
+        const verb = step.verb === 'install' ? 'Install' : 'Enable'
+        if (step.outcome === 'reported') {
+          line(`${verb}: ${step.result.code === 0 ? 'completed' : 'not confirmed'} (code ${step.result.code})`, step.result.code === 0 ? color.textStrong : color.error)
+          if (step.result.stdout.trim() !== '') line(step.result.stdout.trim())
+          if (step.result.stderr.trim() !== '') line(step.result.stderr.trim(), color.textDim)
+        } else {
+          line(`${verb}: ${step.outcome === 'unknown' ? 'outcome not confirmed' : 'not attempted · ' + step.reason}`, color.warning)
+        }
+      }
+      line('The current Host is unchanged.', color.textDim)
+    }
+    const offset = Math.min(Math.max(0, this.detailOffset), Math.max(0, content.length - viewport))
+    this.detailOffset = offset
+    return { lines: content.slice(offset, offset + viewport), content, viewport, buttons: [], optionRows: [], confirmCandidateVisible: false }
+  }
+
+  private selectDaemonSetup(choice: DaemonSetupChoice): void {
+    const phase = this.daemonSetup?.phase
+    if (phase?.kind !== 'choosing') return
+    phase.selected = choice
+    const range = this.setupRanges.find(item => item.choice === choice)
+    const rows = this.paintedPanes.detail?.contentRows ?? 0
+    if (range !== undefined && rows > 0) {
+      if (range.start < this.detailOffset) this.detailOffset = range.start
+      else if (range.end > this.detailOffset + rows) this.detailOffset = Math.max(range.start, range.end - rows)
+    }
+    this.bumpRevision()
+    this.intents.requestRender()
+  }
+
+  private confirmDaemonSetup(): void {
+    const visit = this.daemonSetup
+    if (visit?.phase.kind !== 'choosing' || !this.setupFrameCurrent() || !this.paintedSetupCandidate
+      || !this.paintedTargets.some(target => target.kind === 'bar-setup' && target.id === 'confirm')) return
+    const choice = visit.phase.selected
+    if (choice === 'keep' || choice === 'later') { this.dismissDaemonSetup(); return }
+    visit.phase = { kind: 'pending' }
+    this.detailOffset = 0
+    this.bumpRevision()
+    this.intents.requestRender()
+    this.intents.onDaemonSetupConfirm!(choice, steps => {
+      if (this.disposed || this.daemonSetup !== visit || visit.phase.kind !== 'pending') return
+      visit.phase = { kind: 'settled', steps }
+      this.detailOffset = 0
+      this.bumpRevision()
+      this.intents.requestRender()
     })
   }
 
-  /** Withdraw the follow-up (Esc / `Not now` / row change): zero admin IO and
-   *  zero change to the already-verified Profile save. */
-  private dismissServiceInstall(): void {
-    if (this.serviceInstall === undefined) return
-    this.clearServiceInstall()
+  private handleDaemonSetupInput(data: string): void {
+    const visit = this.daemonSetup!
+    if (matchesKey(data, 'escape') || matchesKey(data, 'left') || matchesKey(data, 'backspace')) {
+      this.dismissDaemonSetup()
+      return
+    }
+    if (!this.setupFrameCurrent() || this.bodyFloor() < 1) return
+    if (matchesKey(data, 'pageUp')) return this.page(-1)
+    if (matchesKey(data, 'pageDown')) return this.page(1)
+    if (matchesKey(data, 'home')) return this.jump(-1)
+    if (matchesKey(data, 'end')) return this.jump(1)
+    if (matchesKey(data, 'enter')) {
+      if (visit.phase.kind === 'settled' && this.paintedTargets.some(target => target.kind === 'bar-setup' && target.id === 'done')) this.dismissDaemonSetup()
+      else this.confirmDaemonSetup()
+      return
+    }
+    const delta = matchesKey(data, 'up') || matchesKey(data, 'shift+tab') ? -1
+      : matchesKey(data, 'down') || matchesKey(data, 'tab') ? 1 : 0
+    if (delta === 0) return
+    if (visit.phase.kind !== 'choosing') return this.scroll(delta)
+    const choices = this.setupChoices()
+    const selected = visit.phase.selected
+    const index = choices.findIndex(choice => choice.id === selected)
+    this.selectDaemonSetup(choices[Math.max(0, Math.min(choices.length - 1, index + delta))]!.id)
+  }
+
+  private dismissDaemonSetup(): void {
+    const visit = this.daemonSetup
+    if (visit === undefined) return
+    this.clearDaemonSetup()
+    this.focus = visit.origin
+    this.detailOffset = 0
+    this.bumpRevision()
     this.intents.requestRender()
   }
 
-  /** The field-only withdrawal shared by every retirement path (row change,
-   *  new choice, extension-group switch, teardown): no repaint of its own. */
-  private clearServiceInstall(): void {
-    this.serviceInstall = undefined
-    this.serviceInstallResult = undefined
-    this.serviceInstallRisk = undefined
-    this.serviceInstallRiskSeen = new Set<number>()
-    this.paintedServiceInstallActions = false
+  private clearDaemonSetup(): void {
+    this.daemonSetup = undefined
+    this.paintedSetupCandidate = false
+    this.setupRanges = []
   }
 
   // ── mouse ────────────────────────────────────────────────────────────────
@@ -7673,6 +7664,11 @@ export class SettingsWorkspacePanel implements Component {
         return
       }
       case 'option': {
+        if (this.daemonSetup !== undefined) {
+          const choice = this.setupChoices().find(candidate => candidate.id === target.id)
+          if (choice !== undefined) this.selectDaemonSetup(choice.id)
+          return
+        }
         const edit = this.selectedRow()?.edit
         const index = edit?.options.findIndex(option => option.value === target.id) ?? -1
         if (index < 0) return
@@ -7690,25 +7686,13 @@ export class SettingsWorkspacePanel implements Component {
       case 'cancel':
         this.leaveDetailTo('rows')
         return
-      case 'service-install':
-        // The painted button IS the single explicit confirmation, but the
-        // follow-up's risk copy must be on screen too: the same painted grant
-        // the keyboard uses gates the pointer, so a clipped/hidden block can
-        // never be confirmed blindly. The id must still be the row this frame
-        // selected (a newer row has already withdrawn the follow-up).
-        if (this.serviceInstall !== undefined && target.id === 'startup-backend'
-          && this.paintedServiceInstallActions
-          && this.lastRenderWidth === this.intents.columns()
-          && this.lastRenderRows === this.intents.rows()) {
-          this.takeColumnFocus('detail')
-          this.beginServiceInstall()
-        }
+      case 'daemon-setup':
+        this.openDaemonSetup()
         return
-      case 'service-dismiss':
-        if (this.serviceInstall !== undefined && target.id === 'startup-backend') {
-          this.takeColumnFocus('detail')
-          this.dismissServiceInstall()
-        }
+      case 'bar-setup':
+        if (target.id === 'open') this.openDaemonSetup()
+        else if (target.id === 'confirm') this.confirmDaemonSetup()
+        else if (target.id === 'done') this.dismissDaemonSetup()
         return
       case 'pane': {
         if (!isWorkspacePage(target.id)) return
@@ -7744,6 +7728,7 @@ export class SettingsWorkspacePanel implements Component {
     const cancelChoice = this.choiceField() !== undefined && page !== 'detail'
     if (this.focus === page && !cancelChoice && update === undefined) return
     if (cancelChoice) this.resetChoice()
+    if (page !== 'detail' || update !== undefined) this.clearDaemonSetup()
     update?.()
     this.focus = page
     this.bumpRevision()
@@ -7899,7 +7884,7 @@ export class SettingsWorkspacePanel implements Component {
     // The follow-up and its install task settlement die with the panel: a
     // late result can never repaint a newer surface, and the already-dispatched
     // install keeps its own process owner.
-    this.clearServiceInstall()
+    this.clearDaemonSetup()
     this.pressedGesture = undefined
     this.paintedTargets = []
     this.paintedPanes = {}

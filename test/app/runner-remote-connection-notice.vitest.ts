@@ -23,8 +23,9 @@ function countingDaemonAdmin(): {
     calls,
     port: {
       profile: 'pi-tui',
-      async run(verb) {
-        calls.push(verb)
+      platform: process.platform,
+      async run(intent) {
+        calls.push(intent.verb)
         return { code: 0, stdout: '', stderr: '' }
       },
     },

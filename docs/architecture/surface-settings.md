@@ -339,18 +339,25 @@ specialist-page contract below).
     dispatch boundary, so a replaced Host (even one that exposes the same
     revision and value) cannot receive the old decision. A verified NEW value may
     open ONE transient follow-up inside the SAME lease (`direct → daemon` offers
-    the optional service install; `daemon → direct` records the process-lifetime
+    Daemon setup; `daemon → direct` records the process-lifetime
     exit-transition intent). The follow-up exists ONLY for a same-generation
     `verified` result (painted `Saved`) that actually changed the value: a
     same-value save, a
     pre-dispatch refusal, an accepted-but-unverifiable readback and an unknown
-    outcome never record an intent or offer the install, and offer no `Retry
+    outcome never record an intent or automatically offer setup, and offer no `Retry
     save` — a fresh explicit `Change… → Confirm` is the only way to act again.
-    `Not now`/Esc/row change withdraws it with zero management IO, one explicit
-    `Install service` confirmation drives exactly one profile-scoped install
-    through the existing control plane (never a start/enable/migrate), and a
-    platform without the local capability paints only the truthful refusal
-    line. A stale settlement never repaints a newer follow-up.
+    The same Daemon setup view is also reachable manually from the Backend row
+    through `Setup [S]`, independently of the saved backend. Later, Keep current
+    setup, Esc and selection alone perform no management IO or Config writes.
+    An explicit confirmation of a fully painted choice after its risk copy has
+    been displayed authorizes only the bound local Profile's selected setup:
+    install, install then enable on Linux, or install with automatic startup
+    where supported. The existing native control plane owns each result;
+    enable follows only confirmed installation and is not dispatched after
+    runner shutdown begins. Setup never starts, stops or migrates the current
+    Host. Leaving the view does not cancel an accepted task; a late result
+    cannot repaint a successor visit or lease. Without local authority the
+    view is explanatory and read-only.
   - `Git attribution`, `Home/End keys`, `Mouse wheel lines`, `Notifications`,
     `Notification method` and `Terminal progress` are APPLY-FIRST like
     `icon-style`/`progress-updates`/`response-style`, each driving its ONE
@@ -898,7 +905,7 @@ Root-specific: ordinary fields wrap at 64 cells and prose at 72; a settlement
 reason keeps the pane's full width as primary exception information, while long
 identities/commands may use the whole grant; every published body action carries
 the row it really painted (only the LAST frame's row is a pointer target), and
-choice/dirty confirmation/service-install/risk seen-tracking keep their own
+choice/dirty confirmation/daemon setup/risk seen-tracking keep their own
 pinned/visibility contracts.
 
 ### Host numeric pages, Session log upload and the Host category
@@ -1461,7 +1468,7 @@ ZERO dispatch and no CAS rebase (a same-revision/same-value replacement is still
 a different authority). Only a CURRENT same-generation readback that carries the
 requested value paints `Saved`; an accepted write without that proof paints
 `Could not confirm save` + `The change may have been saved. Refresh and check.`
-and neither records the exit-transition intent nor offers the install follow-up.
+and neither records the exit-transition intent nor automatically offers Daemon setup.
 The summary marks `(default)` only while the USER
 layer does not declare the value; a Profile section that is unreadable or
 carries an illegal value is `Unavailable` and cannot be edited, never silently
