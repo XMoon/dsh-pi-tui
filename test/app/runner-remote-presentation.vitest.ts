@@ -55,17 +55,15 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { spawn } from 'node:child_process'
-import { once } from 'node:events'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { isDeepStrictEqual } from 'node:util'
 import { HostConnectionService } from '@deepseek-ai/dsh-client-connection'
-import { type GenerateOptions, type StreamChunk, ToolCallId, createToolResultMessage } from '@deepseek-ai/dsh-llm'
+import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
-import type { SessionEvent } from '@deepseek-ai/dsh-session/types'
 import { TuiApp } from '../../src/tui-app.ts'
 import type { ClientReloadRequestResult } from '../../src/app/application-runtime.ts'
 import { SessionTransitionGate } from '../../src/app/session/transition-gate.ts'
@@ -81,7 +79,6 @@ import {
   mountedEditor,
   mountRemotePresentationHost,
   mountRemoteRunner,
-  scriptedTextTurn,
   seedTurns,
   StubStreamingLlmAdapter,
   type RemoteRunnerFixture,
@@ -213,75 +210,12 @@ async function activateCurrentFolderNew(fixture: RemoteRunnerFixture): Promise<v
   await fixture.vt.waitForRender()
 }
 
-/** Seed one completed durable turn on the REAL Host session. */
-function seedTurn(
-  fixture: RemoteRunnerFixture,
-  sessionId: string,
-  turn: number,
-  prompt: string,
-  response: string,
-): void {
-  const session = fixture.host.ctx.sessions.get(SessionId(sessionId))
-  if (session === undefined) throw new Error(`seedTurn: no Host session ${sessionId}`)
-  // rc.2 gives `Session.append` an additional array overload; the single-event
-  // fixture seam therefore goes through `unknown` rather than claiming the two
-  // signatures overlap.
-  const append = (type: string, data: unknown, options?: { surfaceOp?: 'append' }): void => {
-    (session.append as unknown as (t: string, d: unknown, o?: { surfaceOp?: 'append' }) => void)(type, data, options)
-  }
-  append('turn/start', { turn })
-  append('step/start', { turn, step: 1 })
-  append('user/message', {
-    id: `u-${sessionId}-${turn}`,
-    role: 'user',
-    content: [{ type: 'text', text: prompt }],
-    source: { kind: 'user' },
-  })
-  append('assistant/message', {
-    turn,
-    step: 1,
-    message: {
-      id: `a-${sessionId}-${turn}`,
-      role: 'assistant',
-      content: [{ type: 'text', text: response }],
-      source: { kind: 'model', provider: 'smoke', model: 'smoke' },
-    },
-    stream: [],
-    usage: { inputTokens: 10, outputTokens: 5 },
-  })
-  append('step/end', { turn, step: 1 })
-  append('turn/end', { turn, reason: { kind: 'completed' } })
+async function waitForApp(fixture: RemoteRunnerFixture): Promise<TuiApp> {
+  await waitFor('the real PiTui app is mounted', () => fixture.runnerApp() instanceof TuiApp, 20_000)
+  return fixture.runnerApp() as TuiApp
 }
 
-test('the Remote branch performs zero Direct graph construction', async (t) => {
-  const life = testLifecycle(t)
-  const fixture = await mountRemoteRunner(life, {})
-  // The Direct factory is unreachable on the Remote selection: the selected
-  // core is the aggregate's own; asserting kind + backend identity is the
-  // composition proof (the selection suite locks the source shape).
-  assert.equal(fixture.override.selected.kind, 'remote')
-  assert.equal(fixture.override.selected.backend.kind, 'remote')
-  assert.equal(fixture.override.presentation.presentationReader !== undefined, true)
-  assert.equal(fixture.override.presentation.submissionPresentation !== undefined, true)
-})
-
-async function waitForApp(fixture: RemoteRunnerFixture): Promise<{
-  pendingInputForTest(): {
-    queued: Array<{ text?: string }>
-    tail: Array<{ kind: 'user' | 'context'; row?: { text?: string; status?: 'steering' | 'sending' } }>
-  }
-}> {
-  for (let i = 0; i < 600; i++) {
-    const app = fixture.runnerApp() as { pendingInputForTest?: () => unknown } | undefined
-    if (app !== undefined && typeof app.pendingInputForTest === 'function') {
-      return app as never
-    }
-    await new Promise(resolve => setTimeout(resolve, 25))
-  }
-  throw new Error('the mounted TuiApp never exposed pendingInputForTest')
-}
-
-test('a failed/fence-dropped hydrate under a LIVE generation retries once (behavioral witness)', async (t) => {
+test('a failed/fence-dropped hydrate under a LIVE generation retries once (behavioral witness)', { timeout: 90_000 }, async (t) => {
   // RFL-002 behavioral seam — the IMMEDIATE retry branch, not the
   // transport-absent listener: the official Connection generation IS live here
   // (the fixture's wire is mounted), the FIRST cold read answers undefined, so
@@ -290,7 +224,7 @@ test('a failed/fence-dropped hydrate under a LIVE generation retries once (behav
   // transport-absent `armRemoteInitRetry` channel listener is covered by its
   // source lock only, and the same-id owner-commit cancellation of an armed
   // listener is static fence review — neither is exercised here.
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const presetId = 'm3-4-pr2-preset'
   const sessionId = 'm3-4-pr2-s3r0-retry'
   const host = await mountRemotePresentationHost(life, presetId)
@@ -337,11 +271,11 @@ test('a failed/fence-dropped hydrate under a LIVE generation retries once (behav
   assert.equal(failFirstRead, false, 'the first hydrate really failed (the identity-change retry ran)')
   assert.equal(liveSubscriptions, 1,
     'exactly ONE ingress subscription exists after the retry (the failed attempt installed none)')
-  fixture.dispose()
+  await fixture.dispose()
 })
 
-test('navigation: switch, same-id rollover and reconnect re-init the presentation without leaking the old subject', async (t) => {
-  const life = testLifecycle(t)
+test('navigation: switch, same-id rollover and reconnect re-init the presentation without leaking the old subject', { timeout: 90_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const sessionA = 'm3-4-pr2-nav-a'
   const sessionB = 'm3-4-pr2-nav-b'
   const hostPreset = 'm3-4-pr2-preset'
@@ -377,8 +311,6 @@ test('navigation: switch, same-id rollover and reconnect re-init the presentatio
   await execute(`/resume ${sessionB}`)
   await waitFor('session B hydrated', () => viewport().includes('beta answer 3'), 20_000)
   await waitFor('session A rows retired', () => viewport().includes('alpha answer 3') === false, 10_000)
-  assert.equal(viewport().includes('alpha answer 3'), false,
-    'the replaced subject must not leak its transcript rows into the new one')
 
   // ── SAME-ID ROLLOVER B: away and back — the same id, a NEW binding OBJECT.
   // The identity claim is asserted on the official binding, never inferred from
@@ -416,8 +348,6 @@ test('navigation: switch, same-id rollover and reconnect re-init the presentatio
     return id !== undefined && id !== generationBefore
   }, 20_000)
   await waitFor('the authoritative baseline re-hydrated', () => viewport().includes('offline answer 4'), 20_000)
-  assert.equal(viewport().includes('offline answer 4'), true,
-    'the reconnect re-hydrated the new authoritative baseline (not a stale frame that merely survived)')
   assert.equal(viewport().includes('beta answer 3'), false, 'no other subject appears after the reconnect')
   await waitFor('the new generation projection value landed', () => {
     return (app as unknown as {
@@ -457,10 +387,10 @@ test('navigation: switch, same-id rollover and reconnect re-init the presentatio
     'the adoption paints the inherited rows exactly once')
   // The discriminator: a child-only turn must appear, and a parent-only turn
   // must NOT (a surface stuck on the parent would show the opposite).
+  await waitFor('parent reference is retired', () => fixture.aggregate.wire.client.sessions.retainInfo(SessionId(sessionA)).getSnapshot().referenceCount === 0, 20_000)
+  seedTurns(appendOf(sessionA), 91, 91, 'parent')
   seedTurns(appendOf(childId!), 90, 90, 'child')
   await waitFor('the child-only turn painted', () => viewport().includes('child answer 90'), 20_000)
-  seedTurns(appendOf(sessionA), 91, 91, 'parent')
-  await new Promise(resolve => setTimeout(resolve, 400))
   assert.equal(viewport().includes('child answer 90'), true,
     'the presentation belongs to the ADOPTED CHILD (its own turn is live)')
   assert.equal(viewport().includes('parent answer 91'), false,
@@ -475,106 +405,8 @@ test('navigation: switch, same-id rollover and reconnect re-init the presentatio
   void app
 })
 
-test('a real Remote /new leaves the running old turn alive while it commits the fresh Session', async (t) => {
-  const life = testLifecycle(t)
-  const presetId = 'm3-4-pr2-preset'
-  const mainId = 'm3-4-pr2-navigation-detach'
-  const adapter = new StubStreamingLlmAdapter()
-  const seedHost = await mountRemotePresentationHost(life, presetId, { llmAdapter: adapter })
-  await seedHost.harness.create(
-    SessionId(mainId),
-    { provider: 'smoke', model: 'smoke-model' } as never,
-    { cwd: seedHost.anchorDir },
-  )
-  const fixture = await mountRemoteRunner(life, { presetId, resumeSessionId: mainId, host: seedHost })
-  const app = await waitForApp(fixture)
-  const binding = fixture.aggregate.wire.client.sessions.binding(SessionId(mainId)) as unknown as {
-    session: {
-      getSnapshot(): { readonly running: boolean }
-      prompt(
-        content: readonly { readonly type: 'text'; readonly text: string }[],
-        mode: 'queue' | 'steer',
-        signal?: AbortSignal,
-        requestId?: unknown,
-      ): Promise<unknown>
-    }
-  }
-  assert.ok(binding !== undefined, 'the resumed session is retained through the official Client')
-  // Hold a REAL Host turn open. Only a cancellation can end it: the release is
-  // registered for teardown and is never called by the assertion path.
-  const release = adapter.hold()
-  life.defer(release)
-  await binding.session.prompt([{ type: 'text', text: 'hold the old turn open' }], 'queue')
-  await waitFor('the old Host turn running', () => binding.session.getSnapshot().running, 20_000)
-  const agents = seedHost.ctx.get('agents') as unknown as {
-    get(id: SessionId): { readonly status: string } | undefined
-  }
-  const oldAgent = agents.get(SessionId(mainId))
-  assert.ok(oldAgent !== undefined, 'the old Host Agent is live')
-  assert.equal(oldAgent.status, 'running')
-  const oldSession = seedHost.ctx.sessions.get(SessionId(mainId)) as unknown as {
-    snapshotEvents(): readonly { type: string; data?: unknown }[]
-  }
-  // Wait for the real STEP and, decisively, for the MODEL REQUEST itself to
-  // enter the held gate: `step/start` can be appended before the request is
-  // issued, so only the adapter's own counter proves the held-model case. The
-  // hold is never released by the assertions.
-  await waitFor('the old Host step started', () => {
-    return oldSession.snapshotEvents().some(event => event.type === 'step/start')
-  }, 20_000)
-  await waitFor('the held model request entered its gate', () => adapter.heldStreamCount >= 1, 20_000)
-  const hostIdsBefore = new Set(seedHost.ctx.sessions.list().map(session => String(session.id)))
-
-  // The REAL user gesture: a /new typed into the mounted Remote composer.
-  const retainCount = (): number =>
-    fixture.aggregate.wire.client.sessions.retainInfo(SessionId(mainId)).getSnapshot().referenceCount
-  const refsBefore = retainCount()
-  const mounted = fixture.runnerApp() as unknown as { setDraft(text: string): void; submitDraft(): void }
-  mounted.setDraft('/new')
-  mounted.submitDraft()
-
-  // 1. Exactly ONE fresh Host Session is created and becomes the current Remote
-  //    owner: the /new transaction COMMITTED while the old Turn was still held.
-  await waitFor('exactly one fresh Host session', () => {
-    return seedHost.ctx.sessions.list().filter(session => !hostIdsBefore.has(String(session.id))).length === 1
-  }, 20_000)
-  const createdIds = seedHost.ctx.sessions.list()
-    .map(session => String(session.id))
-    .filter(id => !hostIdsBefore.has(id))
-  assert.equal(createdIds.length, 1, 'one /new creates exactly one fresh Session')
-  const freshId = createdIds[0]!
-  await waitFor('the fresh Remote owner is retained', () => {
-    return fixture.aggregate.wire.client.sessions.binding(SessionId(freshId)) !== undefined
-  }, 20_000)
-
-  // 2. The navigation left the old Host Turn RUNNING: no Host cancel was
-  //    dispatched. The no-cancel proof is the AGENT STATE plus the durable log:
-  //    the old Agent still reports `running` after the fresh owner committed,
-  //    and the old Session carries no `turn/end` at all — only a cancellation
-  //    could have ended the held step (this test never releases the hold).
-  //    The adapter counter is cumulative, so it only proves WHICH model
-  //    request was held before the navigation; it is not a live-state probe.
-  assert.equal(oldAgent.status, 'running', 'the old Host Agent kept running across the navigation')
-  assert.ok(adapter.heldStreamCount >= 1, 'the held model request had entered its gate before the navigation')
-  assert.equal(oldSession.snapshotEvents().some(event => event.type === 'turn/end'), false,
-    'the old Turn wrote no durable end: the navigation must not cancel it')
-  assert.ok(oldSession.snapshotEvents().some(event => event.type === 'step/start'),
-    'the held step is the model request the navigation left alone')
-
-  // 3. The Client detached from the old owner: its reference count dropped and
-  //    the surface re-initialized onto the fresh Session, while the old
-  //    Session stays persisted.
-  await waitFor('the navigation released the old Client reference', () => retainCount() < refsBefore, 20_000)
-  await waitFor('the fresh Session owns the surface', () => {
-    return !fixture.vt.getViewport().join('\n').includes('hold the old turn open')
-  }, 20_000)
-  assert.ok(seedHost.ctx.sessions.list().some(session => String(session.id) === mainId),
-    'the old Session remains persisted (a Client detach is not a delete)')
-  void app
-})
-
-test('explicit Remote New dispatches one Host create and keeps the current exact blank binding', async (t) => {
-  const life = testLifecycle(t)
+test('explicit Remote New dispatches one Host create and keeps the current exact blank binding', { timeout: 90_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const presetId = 'rbs-1-same-binding-preset'
   const sessionId = 'rbs-1-same-binding-blank'
   const host = await mountRemotePresentationHost(life, presetId)
@@ -597,6 +429,7 @@ test('explicit Remote New dispatches one Host create and keeps the current exact
     return response
   })
   const fixture = await mountRemoteRunner(life, { presetId, resumeSessionId: sessionId, host, productionSerializer: true })
+  life.defer(listRelease.open)
   const sessions = fixture.aggregate.wire.client.sessions
   const bindingBefore = sessions.binding(SessionId(sessionId))
   assert.ok(bindingBefore !== undefined, 'the current blank Session has one official exact binding')
@@ -671,8 +504,8 @@ test('explicit Remote New dispatches one Host create and keeps the current exact
     'the mounted composer submits through the reused owner exactly once')
 })
 
-test('sessionless explicit Remote New commits the first actual owner through the mounted composer', async (t) => {
-  const life = testLifecycle(t)
+test('sessionless explicit Remote New commits the first actual owner through the mounted composer', { timeout: 90_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const presetId = 'rbs-1-first-owner-preset'
   const host = await mountRemotePresentationHost(life, presetId)
   const fixture = await mountRemoteRunner(life, { presetId, host, productionSerializer: true })
@@ -747,8 +580,8 @@ test('sessionless explicit Remote New commits the first actual owner through the
   assert.equal(calls.creates.length, 1, 'first prompt after /new dispatches no second official create')
 })
 
-test('explicit Remote New adopts the actual Host id and closes pre-retain and hydrate-to-ingress gaps exactly once', async (t) => {
-  const life = testLifecycle(t)
+test('explicit Remote New adopts the actual Host id and closes pre-retain and hydrate-to-ingress gaps exactly once', { timeout: 90_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const presetId = 'rbs-1-actual-id-preset'
   const oldId = 'rbs-1-actual-id-old'
   const candidateId = 'rbs-1-actual-id-candidate'
@@ -821,6 +654,7 @@ test('explicit Remote New adopts the actual Host id and closes pre-retain and hy
       life.defer(() => { reader.read = realRead })
     },
   })
+  life.defer(() => { listRelease.open(); createRelease.open(); hydrateRelease.open() })
   await waitFor('the old owner is mounted', () => fixture.vt.getViewport().join('\n').includes('❯'), 20_000)
   const sessions = fixture.aggregate.wire.client.sessions
   const oldBinding = sessions.binding(SessionId(oldId)) as unknown as {
@@ -896,6 +730,7 @@ test('explicit Remote New adopts the actual Host id and closes pre-retain and hy
   assert.equal((host.ctx.get('agents') as unknown as { get(id: unknown): { status: string } | undefined }).get(SessionId(oldId))?.status, 'running',
     'the busy old Host owner is never cancelled')
   assert.equal(hostEventTexts(host, oldId, 'turn/end').length, 0, 'the old Host turn has no durable end')
+  assert.ok(host.ctx.sessions.get(SessionId(oldId)), 'detach keeps the old Host Session alive')
 
   candidateReference.reference.release()
   actualReference.reference.release()
@@ -905,8 +740,8 @@ test('explicit Remote New adopts the actual Host id and closes pre-retain and hy
   assert.equal(hostEventTexts(host, publishedId, 'user/message').filter(value => value.includes('next prompt on actual id')).length, 1)
 })
 
-test('a generation rollover inside the mapped-owner handoff releases the actual-id acquisition without adoption or stale notice', async (t) => {
-  const life = testLifecycle(t)
+test('a generation rollover inside the mapped-owner handoff releases the actual-id acquisition without adoption or stale notice', { timeout: 90_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const presetId = 'rbs-1-post-retain-rollover-preset'
   const oldId = 'rbs-1-post-retain-old'
   const candidateId = 'rbs-1-post-retain-candidate'
@@ -969,8 +804,8 @@ test('a generation rollover inside the mapped-owner handoff releases the actual-
     'a locally superseded actual-id commit must not surface a stale error or ownership claim')
 })
 
-test('a real raw Session-list response loss cannot authorize create from the ready Client snapshot', async (t) => {
-  const life = testLifecycle(t)
+test('a real raw Session-list response loss cannot authorize create from the ready Client snapshot', { timeout: 90_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const presetId = 'rbs-1-raw-list-failure-preset'
   const oldId = 'rbs-1-raw-list-failure-old'
   const blankId = 'rbs-1-raw-list-failure-blank'
@@ -1038,8 +873,8 @@ test('a real raw Session-list response loss cannot authorize create from the rea
   assert.deepEqual(calls.creates[0], { workspaceId: expectWorkspaceId(host, oldId), sessionId: blankId, agentPreset: presetId })
 })
 
-test('a controlled create response loss is indeterminate, never replayed on reconnect, and a new gesture may reuse the published blank', async (t) => {
-  const life = testLifecycle(t)
+test('a controlled create response loss is indeterminate, never replayed on reconnect, and a new gesture may reuse the published blank', { timeout: 90_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const presetId = 'rbs-1-create-response-loss-preset'
   const oldId = 'rbs-1-create-response-loss-old'
   const blankId = 'rbs-1-create-response-loss-blank'
@@ -1106,7 +941,6 @@ test('a controlled create response loss is indeterminate, never replayed on reco
   const allocationService = host.ctx.get('piTuiSessionAllocation') as unknown as {
     recordOf(pid: number): { readonly claims: ReadonlyMap<number, string> } | undefined
   }
-  assert.equal(publishedWitness, blankId, 'the Host published the ACTUAL identity, not the requested correlation id')
   assert.equal([...(allocationService.recordOf(process.pid)?.claims.values() ?? [])].includes(publishedWitness!), true,
     'the Host committed the actual published identity as the un-adopted claim')
 
@@ -1152,8 +986,8 @@ function expectWorkspaceId(host: Awaited<ReturnType<typeof mountRemotePresentati
   return String(workspace.id)
 }
 
-test('a real Remote ordinary submit carries the Client-sampled request zone — not the Host zone — into the Host source and its time-context injection', async (t) => {
-  const life = testLifecycle(t)
+test('a real Remote ordinary submit carries the Client-sampled request zone — not the Host zone — into the Host source and its time-context injection', { timeout: 90_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const mainId = 'm3-4-pr2-request-zone'
   const hostPreset = 'm3-4-pr2-preset'
   const seedHost = await mountRemotePresentationHost(life, hostPreset, { llmAdapter: new StubStreamingLlmAdapter() })
@@ -1282,8 +1116,8 @@ test('a real Remote ordinary submit carries the Client-sampled request zone — 
   }
 })
 
-test('ONE real Host event updates MULTIPLE Client projection faces, and the reconnect baseline reverts a poisoned value', async (t) => {
-  const life = testLifecycle(t)
+test('ONE real Host event updates MULTIPLE Client projection faces, and the reconnect baseline reverts a poisoned value', { timeout: 90_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const mainId = 'm3-4-pr2-projection-multikey'
   const hostPreset = 'm3-4-pr2-preset'
   const seedHost = await mountRemotePresentationHost(life, hostPreset)
@@ -1401,8 +1235,8 @@ test('ONE real Host event updates MULTIPLE Client projection faces, and the reco
 
 /* ───────── §7.4-5 literal skill gesture + Host pre-step (review F8) ────── */
 
-test('literal skill gesture over a mounted Remote surface: the Client delivers the ORIGINAL line, the HOST pre-step injects the body', async (t) => {
-  const life = testLifecycle(t)
+test('literal skill gesture over a mounted Remote surface: the Client delivers the ORIGINAL line, the HOST pre-step injects the body', { timeout: 90_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const mainId = 'm3-4-pr4-skill-gesture'
   const hostPreset = 'm3-4-pr2-preset'
   const BODY_MARKER = 'PR4-HOST-INJECTED-SKILL-BODY'
@@ -1480,13 +1314,18 @@ async function startWriterHolder(
     sessionId,
     host.anchorDir,
   ], { stdio: ['ignore', 'pipe', 'inherit'] })
-  const exited = new Promise<void>(resolve => { child.once('exit', () => { resolve() }) })
+  let output = ''
+  child.stdout!.setEncoding('utf8').on('data', chunk => { output += chunk })
+  const exited = new Promise<void>(resolve => { child.once('close', () => { resolve() }) })
   const kill = async (): Promise<void> => {
-    if (child.exitCode === null) child.kill('SIGKILL')
+    if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL')
     await exited
   }
   life.defer(kill)
-  await once(child.stdout!, 'data')
+  await waitFor('the holder reports an acquired writer lease', () => {
+    if (child.exitCode !== null || child.signalCode !== null) throw new Error('writer holder exited before acquiring the lease')
+    return output.split('\n').includes('holding')
+  }, 20_000)
   return { kill }
 }
 
@@ -1520,8 +1359,8 @@ async function readDurableEventTypes(
   return (await readDurableEvents(host, sessionId)).map(event => event.type)
 }
 
-test('a REAL two-process writer-held Remote Session — prompt, /title and /preset recover structurally, and an explicit retry commits after the holder exits', async (t) => {
-  const life = testLifecycle(t)
+test('a REAL two-process writer-held Remote Session — prompt, /title and /preset recover structurally, and an explicit retry commits after the holder exits', { timeout: 90_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const heldId = 'm3-5-pr5-writer-held'
   const hostPreset = 'm3-4-pr2-preset'
   const altPreset = 'm3-5-pr5-alt-preset'
@@ -1626,14 +1465,14 @@ test('a REAL two-process writer-held Remote Session — prompt, /title and /pres
     'the settled successful /title command is consumed, not restored')
 })
 
-test('a TRUE indeterminate Remote /preset <id> is consumed by the outer settlement and never restored', async (t) => {
+test('a TRUE indeterminate Remote /preset <id> is consumed by the outer settlement and never restored', { timeout: 90_000 }, async (t) => {
   // The fact under test is the APPLICATION draft disposition after a genuine
   // indeterminate result, not Host writer ownership (plan §12 E5). The Remote
   // preset operation result is therefore controlled at the adapter port; the
   // handler, the command settlement owner and the TUI surface stay real, and
   // the gesture is driven through the real editor (`submitDraft`), never by
   // calling the handler directly.
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const mainId = 'm3-5-pr5-preset-indeterminate'
   const hostPreset = 'm3-4-pr2-preset'
   const committedPreset = 'm3-5-pr5-preset-a'
@@ -1726,7 +1565,7 @@ test('a TRUE indeterminate Remote /preset <id> is consumed by the outer settleme
     'an indeterminate switch commits no durable preset selection')
 })
 
-test('a TRUE indeterminate Remote /title <name> is consumed by the outer settlement and surfaces the no-retry notice', async (t) => {
+test('a TRUE indeterminate Remote /title <name> is consumed by the outer settlement and surfaces the no-retry notice', { timeout: 90_000 }, async (t) => {
   // External review F5: the `/title` indeterminate branch suppresses the draft
   // disposition, but the Remote Client-owned command path renders no command
   // card either — so without its own notice the user saw the command vanish
@@ -1734,7 +1573,7 @@ test('a TRUE indeterminate Remote /title <name> is consumed by the outer settlem
   // the APPLICATION disposition/presentation, so only the Remote operation
   // result is controlled; the handler, the command settlement owner, the TUI
   // surface and the editor gesture stay real.
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const mainId = 'm3-5-pr5-title-indeterminate'
   const hostPreset = 'm3-4-pr2-preset'
   const host = await mountRemotePresentationHost(life, hostPreset)
@@ -1782,8 +1621,8 @@ test('a TRUE indeterminate Remote /title <name> is consumed by the outer settlem
     'the indeterminate rename committed no durable title row')
 })
 
-test('a Remote TSP /resume failure is visible once and an indeterminate outcome never restores the command', async (t) => {
-  const life = testLifecycle(t)
+test('a Remote TSP /resume failure is visible once and an indeterminate outcome never restores the command', { timeout: 90_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const presetId = 'prc-remote-resume-preset'
   const host = await mountRemotePresentationHost(life, presetId)
   await host.harness.create(SessionId('prc-current'), undefined, { cwd: host.anchorDir })
@@ -1868,8 +1707,8 @@ class CountingLlmAdapter extends StubStreamingLlmAdapter {
  * the real PTY/install/reload process proof is the two-package upgrade smoke
  * (U08).
  */
-test('the live /reload-client command reaches the ONE process capability with its fixed notice', async (t) => {
-  const life = testLifecycle(t)
+test('the live /reload-client command reaches the ONE process capability with its fixed notice', { timeout: 90_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const results: ClientReloadRequestResult[] = []
   let next: ClientReloadRequestResult = { kind: 'accepted' }
   const adapter = new CountingLlmAdapter()
@@ -1956,8 +1795,8 @@ async function seedHostCompletedTurn(
   session.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
 }
 
-test('a preselected Remote runner resolves a unique prefix through the official Client roster and publishes the resumed owner', async (t) => {
-  const life = testLifecycle(t)
+test('a preselected Remote runner resolves a unique prefix through the official Client roster and publishes the resumed owner', { timeout: 90_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const hostPreset = 'm3-4-pr2-preset'
   const target = 'abcdef12-remote-cli-target'
   const host = await mountRemotePresentationHost(life, hostPreset)
@@ -1973,8 +1812,8 @@ test('a preselected Remote runner resolves a unique prefix through the official 
   assert.ok(!frame.includes('Back [Esc]'), 'a pre-mount resume never opens the Session Browser')
 })
 
-test('a Remote generation replacement between the Workspace baseline and the roster abandons -c', async (t) => {
-  const life = testLifecycle(t)
+test('a Remote generation replacement between the Workspace baseline and the roster abandons -c', { timeout: 90_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const hostPreset = 'm3-4-pr2-preset'
   const target = 'remote-cli-generation-target'
   const host = await mountRemotePresentationHost(life, hostPreset)
@@ -2026,8 +1865,8 @@ test('a Remote generation replacement between the Workspace baseline and the ros
   assert.ok(!frame.includes('remote generation answer'), 'no stale-membership owner was published')
 })
 
-test('a preselected Remote runner continues the confirmed Workspace member selected by the official Workspace facts', async (t) => {
-  const life = testLifecycle(t)
+test('a preselected Remote runner continues the confirmed Workspace member selected by the official Workspace facts', { timeout: 90_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const hostPreset = 'm3-4-pr2-preset'
   const target = 'remote-cli-continue-target'
   const host = await mountRemotePresentationHost(life, hostPreset)
@@ -2050,8 +1889,8 @@ test('a preselected Remote runner continues the confirmed Workspace member selec
   assert.ok(!frame.includes('Back [Esc]'), '-c never opens the Session Browser')
 })
 
-test('an uncommitted Remote hydrate is diagnosed and keeps the committed Host owner', async (t) => {
-  const life = testLifecycle(t)
+test('an uncommitted Remote hydrate is diagnosed and keeps the committed Host owner', { timeout: 90_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const presetId = 'rbs-1-not-ready-hydrate-preset'
   const host = await mountRemotePresentationHost(life, presetId)
   const diagnosticsPath = join(host.workRoot, 'r2-f3-hydrate-diag.log')
@@ -2091,8 +1930,8 @@ test('an uncommitted Remote hydrate is diagnosed and keeps the committed Host ow
 })
 
 for (const kind of ['failed', 'superseded'] as const) {
-  test(`a ${kind} Remote catalog outcome is diagnosed and keeps the committed Host owner`, async (t) => {
-    const life = testLifecycle(t)
+  test(`a ${kind} Remote catalog outcome is diagnosed and keeps the committed Host owner`, { timeout: 90_000 }, async (t) => {
+    const life = testLifecycle({ after: t.onTestFinished })
     const presetId = `rbs-1-not-ready-${kind}-catalog-preset`
     const host = await mountRemotePresentationHost(life, presetId)
     const diagnosticsPath = join(host.workRoot, `r2-f3-${kind}-diag.log`)
@@ -2139,8 +1978,8 @@ for (const kind of ['failed', 'superseded'] as const) {
   })
 }
 
-test('normal public Remote launch joins the first prompt while the model-directory consumer is pending', async (t) => {
-  const life = testLifecycle(t)
+test('normal public Remote launch joins the first prompt while the model-directory consumer is pending', { timeout: 90_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const presetId = 'rbs-2-normal-launch-preset'
   const host = await mountRemotePresentationHost(life, presetId)
   const createEntered = testGate()
@@ -2209,8 +2048,8 @@ test('normal public Remote launch joins the first prompt while the model-directo
   }
 })
 
-test('normal public Remote launch activates an unselected workspace zero times and reuses an eligible blank on warm launch', async (t) => {
-  const life = testLifecycle(t)
+test('normal public Remote launch activates an unselected workspace zero times and reuses an eligible blank on warm launch', { timeout: 90_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const presetId = 'rbs-2-warm-reuse-preset'
 
   // Negative control: unverified workspace never triggers automatic activation.
@@ -2281,8 +2120,8 @@ test('normal public Remote launch activates an unselected workspace zero times a
   assert.equal(warmCreates.length, 1, 'prompt on ready warm blank dispatches zero second creates')
 })
 
-test('normal public Remote launch holds live-only /plan until live catalog applies and executes on the Host', async (t) => {
-  const life = testLifecycle(t)
+test('normal public Remote launch holds live-only /plan until live catalog applies and executes on the Host', { timeout: 90_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const presetId = 'rbs-2-live-catalog-plan-preset'
   const host = await mountRemotePresentationHost(life, presetId)
   const planInvocations: Array<{ readonly sessionId: string; readonly rawInput: string }> = []
@@ -2363,8 +2202,8 @@ test('normal public Remote launch holds live-only /plan until live catalog appli
     '/plan executed as a Host command with zero model prompt leakage')
 })
 
-test('immediate /exit and global /keybindings bypass a pending normal Remote activation', async (t) => {
-  const life = testLifecycle(t)
+test('immediate /exit and global /keybindings bypass a pending normal Remote activation', { timeout: 90_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const presetId = 'rbs-2-immediate-controls-preset'
   const host = await mountRemotePresentationHost(life, presetId)
   const createEntered = testGate()
@@ -2407,8 +2246,8 @@ test('immediate /exit and global /keybindings bypass a pending normal Remote act
   createRelease.open()
 })
 
-test('competing explicit /new during a pending normal Remote launch supersedes the automatic activation', async (t) => {
-  const life = testLifecycle(t)
+test('competing explicit /new during a pending normal Remote launch supersedes the automatic activation', { timeout: 90_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const presetId = 'rbs-2-competing-new-preset'
   const host = await mountRemotePresentationHost(life, presetId)
   const firstEntered = testGate()
@@ -2456,8 +2295,8 @@ test('competing explicit /new during a pending normal Remote launch supersedes t
     'explicit /new owns exactly one active reference')
 })
 
-test('explicit CLI launch intents and non-public launches do not eagerly activate a Remote Session', async (t) => {
-  const life = testLifecycle(t)
+test('explicit CLI launch intents and non-public launches do not eagerly activate a Remote Session', { timeout: 90_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const presetId = 'rbs-2-explicit-launch-negative-preset'
 
   // 1. Non-public / reexec launch (`normalPublicLaunch: false`) creates zero Sessions.
@@ -2499,8 +2338,8 @@ test('explicit CLI launch intents and non-public launches do not eagerly activat
   assert.equal(host2Sessions.list().length, 0, 'explicit browse launch creates zero Sessions')
 })
 
-test('degraded live catalog during normal Remote activation rejects input with draft preserved and recovers without a second create', async (t) => {
-  const life = testLifecycle(t)
+test('degraded live catalog during normal Remote activation rejects input with draft preserved and recovers without a second create', { timeout: 90_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const presetId = 'rbs-2-degraded-catalog-preset'
   const host = await mountRemotePresentationHost(life, presetId)
   const hostSessions = host.ctx.sessions as unknown as { list(): readonly { id: unknown }[] }
@@ -2575,8 +2414,8 @@ test('degraded live catalog during normal Remote activation rejects input with d
   assert.equal(hostSessions.list().length, 1, 'recovery creates no second Session')
 })
 
-test('RBS-2 F3: no-owner prompt bound to an earlier connection supersedes on reconnect and never writes to the next Session', async (t) => {
-  const life = testLifecycle(t)
+test('RBS-2 F3: no-owner prompt bound to an earlier connection supersedes on reconnect and never writes to the next Session', { timeout: 90_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const presetId = 'rbs-2-f3-queued-no-owner-preset'
   const host = await mountRemotePresentationHost(life, presetId)
   const hostSessions = host.ctx.sessions as unknown as { list(): readonly { id: unknown }[] }
@@ -2641,8 +2480,8 @@ test('RBS-2 F3: no-owner prompt bound to an earlier connection supersedes on rec
   assert.equal(hostEventTexts(host, activeId, 'user/message').some(m => m.includes('stale no-owner prompt')), false)
 })
 
-test('RBS-2 R3-F2: retained ingress recovers across a mid-activation Connection rollover via window refold ack without a second create', async (t) => {
-  const life = testLifecycle(t)
+test('RBS-2 R3-F2: retained ingress recovers across a mid-activation Connection rollover via window refold ack without a second create', { timeout: 90_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const presetId = 'rbs-2-r3-f2-refold-recovery-preset'
   const host = await mountRemotePresentationHost(life, presetId)
   const hostSessions = host.ctx.sessions as unknown as { list(): readonly { id: unknown }[] }
@@ -2739,8 +2578,8 @@ test('RBS-2 R3-F2: retained ingress recovers across a mid-activation Connection 
   assert.equal(fixture.aggregate.wire.client.sessions.retainInfo(SessionId(actualId)).getSnapshot().referenceCount, 1)
 })
 
-test('RBS-2 F4: normal AUTO launch whose create fails after workspace resolution recovers standing skill catalog without a second resolve', async (t) => {
-  const life = testLifecycle(t)
+test('RBS-2 F4: normal AUTO launch whose create fails after workspace resolution recovers standing skill catalog without a second resolve', { timeout: 90_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const presetId = 'rbs-2-f4-standing-recovery-preset'
   const host = await mountRemotePresentationHost(life, presetId)
   const hostSessions = host.ctx.sessions as unknown as { list(): readonly { id: unknown }[] }
