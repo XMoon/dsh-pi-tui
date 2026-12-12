@@ -5,7 +5,7 @@
 
 import assert from 'node:assert/strict'
 import { join } from 'node:path'
-import { test } from 'vitest'
+import { test, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-subagent'
 import { SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
@@ -932,9 +932,14 @@ test('deferred-start exit retires nothing and disposes the surface only', async 
   const app = probe.apps.at(-1)
   assert.ok(app, 'the production runner must create a TuiApp')
   app.setDraft('')
+  const pending = vi.spyOn(app, 'setSubmitPending')
+  life.defer(() => { pending.mockRestore() })
   const consumed = (app as unknown as { actionDispatcher: { dispatch(action: string): boolean } }).actionDispatcher.dispatch('app.input.steer')
   assert.equal(consumed, true)
-  // The empty-payload admission is synchronous, before the submission FIFO.
+  // Admission publishes a pending ACK synchronously, before the FIFO.
+  // Observe it while the surface is alive: teardown could cancel an admitted turn.
+  assert.ok(pending.mock.calls.every(([detail]) => detail === undefined),
+    'an empty deferred steer must not admit a submission')
   assert.equal(harness.createdSessions.length, 0, 'an empty deferred steer must not create a Session')
   await fiber.dispose()
   fiber = undefined
