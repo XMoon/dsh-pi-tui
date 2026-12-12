@@ -104,8 +104,8 @@ interface Harness {
   }
   readonly copied: string[]
   readonly setReadiness: (readiness: 'ready' | 'stale' | 'unavailable') => void
-  /** Simulate a Connection generation change (Host A -> Host B). */
-  readonly bumpGeneration: () => void
+  /** Simulate a Connection generation change or loss of the connection. */
+  readonly bumpGeneration: (connected?: boolean) => void
   /** Release every held status read (the preflight and the new Host's read). */
   readonly releaseAcpReads: () => void
   /** Release one held `setEnabled` call (the real Host write). */
@@ -643,8 +643,8 @@ function setup(options: {
     pref,
     copied,
     setReadiness: next => { readiness = next },
-    bumpGeneration: () => {
-      generation = { id: ((generation as { id?: number } | undefined)?.id ?? 0) + 1 }
+    bumpGeneration: (connected = true) => {
+      generation = connected ? { id: ((generation as { id?: number } | undefined)?.id ?? 0) + 1 } : undefined
       if (pref.state !== undefined) pref.state = { ...pref.state, generation: {} }
       for (const listener of [...generationListeners]) listener()
     },
@@ -1836,13 +1836,16 @@ test('manual Linux Setup installs and enables the bound profile without a backen
 })
 
 test.each([
-  ['linux', 'install-only', 2, { verb: 'install' }],
+  ['linux', 'install-only (saved Daemon, then Config unavailable)', 2, { verb: 'install' }],
   ['darwin', 'autostart', 3, { verb: 'install', autostart: true }],
   ['darwin', 'install-only', 2, { verb: 'install' }],
   ['win32', 'autostart', 2, { verb: 'install', autostart: true }],
 ] as const)('manual %s Setup %s dispatches only the selected operation', async (platform, _choice, up, intent) => {
   const calls: ProfileDaemonAdminIntent[] = []
-  const h = setup({ remoteConfig: true, daemonAdmin: {
+  // One existing platform case also exercises the two independent manual
+  // entry contracts: a saved Daemon preference and loss of Config authority.
+  const savedDaemon = platform === 'linux'
+  const h = setup({ remoteConfig: true, ...(savedDaemon ? { remoteInitialBackend: 'daemon' as const } : {}), daemonAdmin: {
     profile: 'profile-a', platform,
     run: async request => {
       calls.push(request)
@@ -1851,14 +1854,33 @@ test.each([
   } })
   await h.remote!.ready
   await openHostRows(h)
-  await key(h, 's')
-  await settle(h, 'Setup choices', frame => frame.includes('Keep current setup'))
-  for (let i = 0; i < up; i++) await key(h, UP)
-  assert.deepEqual(calls, [])
-  await key(h, ENTER)
-  await settle(h, 'reported result', frame => frame.includes('existing definition preserved'))
-  assert.deepEqual(calls, [intent])
+  const confirmManualSetup = async (previousCalls: number): Promise<void> => {
+    await key(h, 's')
+    await settle(h, 'Setup choices', frame => frame.includes('Keep current setup'))
+    for (let i = 0; i < up; i++) await key(h, UP)
+    assert.equal(calls.length, previousCalls, 'selection alone never dispatches')
+    await key(h, ENTER)
+    await settle(h, 'reported result', frame => frame.includes('existing definition preserved'))
+    assert.deepEqual(calls, Array.from({ length: previousCalls + 1 }, () => intent))
+    await key(h, ENTER)
+    await settle(h, 'returned to Backend', frame => !frame.includes('existing definition preserved') && frame.includes('Setup [S]'))
+  }
+  if (savedDaemon) {
+    assert.match(h.view(), /Backend\s+Daemon\b/u)
+    assert.match(h.view(), /Config Ready/u)
+  }
+  await confirmManualSetup(0)
+  if (savedDaemon) {
+    h.bumpGeneration(false)
+    assert.equal(h.remote!.readiness(), 'unavailable')
+    await key(h, 'r')
+    await settle(h, 'Backend Config no longer writable', frame => frame.includes('Config Unavailable'))
+    await confirmManualSetup(1)
+    assert.equal(h.remote!.readiness(), 'unavailable', 'the second local operation does not restore Config authority')
+  }
   assert.equal(scalarCalls(h, 'tui-startup'), 0)
+  assert.equal(h.remote!.scalarForwarded().length, 0)
+  assert.deepEqual(h.backendTransitions(), [])
   h.dispose()
 })
 
