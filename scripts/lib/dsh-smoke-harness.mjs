@@ -35,6 +35,8 @@ import {
   withoutMinimumReleaseAge,
 } from './dsh-distribution.mjs'
 import { cleanupTimedOutProcessTree, pnpmExecutable } from './process.mjs'
+import { findIsolatedProcesses, killTracked, waitGone } from './split-smoke-processes.mjs'
+import { readKernelProcess, sameKernelProcess } from '../../src/runtime/native-process/identity.ts'
 import { seedProfileBuildPolicy } from './dsh-profile-build-policy.mjs'
 
 export const PNPM_COMMAND = pnpmExecutable()
@@ -277,7 +279,6 @@ export function isolatedEnvironment(workDir, home, dshHome, evidencePath) {
     DSH_HOME: dshHome,
     DSH_SMOKE_EVIDENCE: evidencePath,
     DSH_SMOKE_HEADER_EVIDENCE: join(workDir, 'header-evidence.json'),
-    DSH_SMOKE_COMMAND_EVIDENCE: join(workDir, 'command-evidence.jsonl'),
     npm_config_registry: 'https://registry.npmjs.org',
     NPM_CONFIG_REGISTRY: 'https://registry.npmjs.org',
     npm_config_minimum_release_age: '0',
@@ -438,12 +439,7 @@ export function writeHeaderProbePackage(workDir) {
     '',
     'const evidencePath = process.env.DSH_SMOKE_HEADER_EVIDENCE',
     'const inputEvidencePath = process.env.DSH_SMOKE_INPUT_EVIDENCE',
-    'const commandEvidencePath = process.env.DSH_SMOKE_COMMAND_EVIDENCE',
     'let standardSessionId',
-    'let observedSessionId',
-    'let observedSession',
-    'const observedCommandIds = new Set()',
-    'let commandProbeWriteFailed = false',
     'function writeEvidence(value) {',
     "  if (typeof evidencePath !== 'string' || evidencePath.length === 0) return",
     "  writeFileSync(evidencePath, JSON.stringify(value, null, 2) + '\\n', { encoding: 'utf8', mode: 0o600 })",
@@ -456,43 +452,6 @@ export function writeHeaderProbePackage(workDir) {
     "  if (event === 'claimed') record.turn = turn",
     "  appendFileSync(inputEvidencePath, JSON.stringify(record) + '\\n', { encoding: 'utf8', mode: 0o600 })",
     '}',
-    'function recordCommandEvidence(record) {',
-    "  if (typeof commandEvidencePath !== 'string' || commandEvidencePath.length === 0) return",
-    '  try {',
-    "    appendFileSync(commandEvidencePath, JSON.stringify(record) + '\\n', { encoding: 'utf8', mode: 0o600 })",
-    '  } catch {',
-    '    if (!commandProbeWriteFailed) {',
-    '      commandProbeWriteFailed = true',
-    "      process.stderr.write('OFFICIAL_PRESET_COMMAND_PROBE_WRITE_FAILURE\\n')",
-    '    }',
-    '  }',
-    '}',
-    'function observeCommandEvent(session, event) {',
-    "  if (session !== observedSession || String(session?.id ?? '') !== observedSessionId) return",
-    "  if (event?.type !== 'command/run' && event?.type !== 'command/done') return",
-    '  const data = event.data',
-    "  const commandId = typeof data?.commandId === 'string' ? data.commandId : ''",
-    "  const pairedRun = event.type === 'command/run' || observedCommandIds.has(commandId)",
-    "  if (event.type === 'command/run' && commandId !== '') observedCommandIds.add(commandId)",
-    '  const record = {',
-    "    recordType: 'event',",
-    '    sessionId: observedSessionId,',
-    '    seq: event.seq,',
-    '    type: event.type,',
-    '    commandId,',
-    '    observedAt: Date.now(),',
-    '    pairedRun,',
-    '  }',
-    "  if (event.type === 'command/run') {",
-    '    record.name = data.name',
-    "    if (typeof data.args === 'string') record.args = data.args",
-    '  } else {',
-    '    record.kind = data.kind',
-    "    if (typeof data.text === 'string') record.text = data.text",
-    '  }',
-    '  recordCommandEvidence(record)',
-    '}',
-    '',
     `export const name = '${packageName}'`,
     "export const inject = ['sessionQuery']",
     '',
@@ -502,8 +461,6 @@ export function writeHeaderProbePackage(workDir) {
     "    writeEvidence({ error: 'session query service unavailable' })",
     '    return',
     '  }',
-    "  ctx.on('session/event', observeCommandEvent, { global: true })",
-    "  recordCommandEvidence({ recordType: 'probe-installed', event: 'session/event', global: true, installed: true, observedAt: Date.now() })",
     "  ctx.on('agent/created', ({ agent }) => {",
     '    const session = agent?.session',
     "    if (session === undefined || session.header?.origin === 'subagent') return",
@@ -515,17 +472,7 @@ export function writeHeaderProbePackage(workDir) {
     "        const observation = await query.observeSession(session.id, { projectionMode: 'none' })",
     '        try {',
     '          const sessionId = String(observation.header.id)',
-    '          if (sessionId === String(session.id)) {',
-    '            observedSession = session',
-    '            observedSessionId = sessionId',
-    '            recordCommandEvidence({',
-    "              recordType: 'session-observed',",
-    '              sessionId,',
-    '              agentPreset: observation.header.agentPreset,',
-    '              headerConfirmed: true,',
-    '              observedAt: Date.now(),',
-    '            })',
-    '          }',
+    "          if (sessionId !== String(session.id)) throw new Error('observed Session identity mismatch')",
     "          if (observation.header.agentPreset === 'standard') standardSessionId = sessionId",
     '          writeEvidence({',
     '            sessionId,',
@@ -601,7 +548,7 @@ export function writePromptQualificationPackage(workDir, dshVersion) {
     '    const systemText = [options.system, ...(options.messages ?? []).filter(message => message?.role === \'system\').map(message => message.content)].map(textOf).join(\'\\n\')',
     '    const toolNames = Array.isArray(options.tools) ? options.tools.map(tool => tool?.name).filter(name => typeof name === \'string\').sort() : []',
     '    if (evidencePath) appendFileSync(evidencePath, JSON.stringify({ purpose: options.purpose ?? null, markerCount: systemText.split(guidanceMarker).length - 1, presentInstruction: systemText.includes(presentInstruction), presentTool: toolNames.includes(\'present\'), toolNames }) + \'\\n\', { mode: 0o600 })',
-    '    const responseText = options.purpose === \'session-title\' ? \'qualification session title\' : \'direct qualification answer\'',
+    '    const responseText = options.purpose === \'session-title\' ? \'qualification session title\' : \'standard qualification answer\'',
     "    yield { type: 'block-start', index: 0, blockType: 'text' }",
     "    yield { type: 'text-delta', index: 0, text: responseText }",
     "    yield { type: 'block-end', index: 0, block: { type: 'text', text: responseText } }",
@@ -613,7 +560,7 @@ export function writePromptQualificationPackage(workDir, dshVersion) {
   ].join('\n'), 'utf8')
   return probeDir
 }
-// The preset and external Pi bridge smokes exercise the Direct TUI lifecycle.
+// Both smokes exercise the unseeded default backend.
 export function writeLauncher(path, invocation, env, presetId) {
   const preset = presetId === undefined ? '' : ` --preset ${shellQuote(presetId)}`
   const lines = [
@@ -621,10 +568,8 @@ export function writeLauncher(path, invocation, env, presetId) {
     'set -eu',
     `export HOME=${shellQuote(env.HOME)}`,
     `export DSH_HOME=${shellQuote(env.DSH_HOME)}`,
-    'export DSH_PI_TUI_BACKEND=direct',
     `export DSH_SMOKE_EVIDENCE=${shellQuote(env.DSH_SMOKE_EVIDENCE)}`,
     `export DSH_SMOKE_HEADER_EVIDENCE=${shellQuote(env.DSH_SMOKE_HEADER_EVIDENCE)}`,
-    `export DSH_SMOKE_COMMAND_EVIDENCE=${shellQuote(env.DSH_SMOKE_COMMAND_EVIDENCE)}`,
     ...(env.DSH_SMOKE_PROMPT_EVIDENCE === undefined ? [] : [`export DSH_SMOKE_PROMPT_EVIDENCE=${shellQuote(env.DSH_SMOKE_PROMPT_EVIDENCE)}`]),
     ...(env.DSH_SMOKE_INPUT_EVIDENCE === undefined ? [] : [`export DSH_SMOKE_INPUT_EVIDENCE=${shellQuote(env.DSH_SMOKE_INPUT_EVIDENCE)}`]),
     `export npm_config_registry=${shellQuote(env.npm_config_registry)}`,
@@ -638,6 +583,82 @@ export function writeLauncher(path, invocation, env, presetId) {
     '',
   ]
   writeFileSync(path, lines.join('\n'), { encoding: 'utf8', mode: 0o700 })
+}
+
+/** Only the Linux CI topology is qualified by these real-terminal smokes. */
+export function scopedDaemonProcesses(env) {
+  if (process.platform !== 'linux') fail('COMPAT_BOOT_FAILURE', 'Linux process evidence is required')
+  // Unlike the best-effort recovery scanner, require readable /proc itself.
+  readdirSync('/proc')
+  return findIsolatedProcesses(env.DSH_HOME).flatMap(pid => {
+    try {
+      const argv = readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0')
+      const observed = readKernelProcess(pid)
+      if (observed.kind === 'gone') return []
+      if (observed.kind !== 'alive') fail('NOT_QUIESCED', `cannot establish isolated process identity: ${pid}`)
+      const identity = observed.identity
+      const kind = argv.some(arg => arg.endsWith('/local-host.mjs')) ? 'host'
+        : argv.some(arg => arg.endsWith('/local-client.mjs')) ? 'client' : undefined
+      return kind === undefined ? [] : [{ pid, identity, kind }]
+    } catch (error) {
+      if (error.code === 'ENOENT' || error.code === 'ESRCH') return []
+      throw error
+    }
+  })
+}
+
+export function assertDefaultDaemon(invocation, cwd, env) {
+  const status = runDsh(invocation, ['--profile', 'pi-tui', 'daemon', 'status'], cwd, env)
+  const fields = Object.fromEntries(resultText(status).split(/\r?\n/u)
+    .filter(line => /^[a-z-]+=[^\s]+$/u.test(line)).map(line => line.split('=')))
+  const processes = scopedDaemonProcesses(env)
+  const hosts = processes.filter(entry => entry.kind === 'host')
+  const clients = processes.filter(entry => entry.kind === 'client')
+  if (status.status !== 0 || fields.host !== 'ready' || !fields.instance
+    || hosts.length !== 1 || String(hosts[0].pid) !== fields.pid || clients.length !== 1) {
+    fail('COMPAT_BOOT_FAILURE', 'default Daemon identity/readiness not established: ' + redact(resultText(status)))
+  }
+  return { host: hosts[0], client: clients[0], instance: fields.instance }
+}
+
+function ownedProcessGone(entry) {
+  const observed = readKernelProcess(entry.pid)
+  const state = sameKernelProcess(entry.identity, observed)
+  if (state === 'unknown') fail('NOT_QUIESCED', `cannot observe isolated process ${entry.pid}`)
+  return state === 'gone' || state === 'different'
+    || (observed.kind === 'alive' && observed.identity.state === 'Z')
+}
+
+export async function stopDefaultDaemon(invocation, cwd, env, daemon) {
+  const { host, client } = daemon
+  await waitUntil('Daemon Client exited', TIMEOUTS.dispose,
+    () => ownedProcessGone(client) && scopedDaemonProcesses(env).every(entry => entry.kind !== 'client'), 'COMPAT_DISPOSE_FAILURE')
+  const remaining = scopedDaemonProcesses(env)
+  if (remaining.length !== 1 || remaining[0].pid !== host.pid
+    || sameKernelProcess(host.identity, readKernelProcess(host.pid)) !== 'same') {
+    fail('COMPAT_DISPOSE_FAILURE', 'independent Host identity changed before stop')
+  }
+  const stopped = runDsh(invocation, ['--profile', 'pi-tui', 'daemon', 'stop'], cwd, env)
+  if (stopped.status !== 0) fail('COMPAT_DISPOSE_FAILURE', 'daemon stop failed: ' + redact(resultText(stopped)))
+  await waitUntil('Daemon quiescent', TIMEOUTS.dispose,
+    () => ownedProcessGone(host) && scopedDaemonProcesses(env).length === 0, 'COMPAT_DISPOSE_FAILURE')
+}
+
+/** Failure-only recovery, never evidence of a successful natural shutdown. */
+export async function recoverDefaultDaemon(invocation, cwd, env, daemon) {
+  const known = daemon === undefined ? [] : [daemon.host, daemon.client]
+  if (known.every(ownedProcessGone) && scopedDaemonProcesses(env).length === 0) return
+  try {
+    run(invocation[0], [...invocation.slice(1), '--profile', 'pi-tui', 'daemon', 'stop'],
+      { cwd, env, timeout: SUBPROCESS_TIMEOUTS.dsh, ignoreGateDeadline: true })
+  } finally {
+    for (const entry of scopedDaemonProcesses(env)) killTracked(entry.pid, entry.identity, 'SIGTERM')
+    for (const entry of scopedDaemonProcesses(env)) {
+      if (!await waitGone(entry.pid, TIMEOUTS.dispose)) killTracked(entry.pid, entry.identity, 'SIGKILL')
+    }
+    for (const entry of scopedDaemonProcesses(env)) await waitGone(entry.pid, TIMEOUTS.dispose)
+    if (!known.every(ownedProcessGone) || scopedDaemonProcesses(env).length !== 0) fail('NOT_QUIESCED', 'isolated Daemon still alive')
+  }
 }
 
 export function tmuxRunner(socket, session, env, options = {}) {

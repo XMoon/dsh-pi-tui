@@ -658,6 +658,11 @@ same root for the initial old Profile, both side-by-side builds, later
 reload/rollback Profile installs and the explicit profile removal. The Fresh
 profile lane, Source Mode and the other smokes do not enable this cache.
 
+The official preset and published pi2dsh smokes launch the unseeded Daemon
+default on Linux and explicitly stop and observe the isolated Host after Client
+exit. The startup-strictness and direct-empty-retirement smokes retain their
+Direct-only contracts.
+
 Only pnpm's downloaded content and metadata are shared: every Scene or
 standalone run still creates its own HOME, DSH_HOME, profile, lockfile and
 `node_modules` and runs a real install. pnpm imports installed files with `copy`

@@ -51,6 +51,9 @@ import ts from 'typescript'
 import semver from 'semver'
 import {
   candidateArgument,
+  assertDefaultDaemon,
+  stopDefaultDaemon,
+  recoverDefaultDaemon,
   compatibilityFailureLine,
   CompatFailure,
   delay,
@@ -621,6 +624,7 @@ async function main() {
     const session = `compat-${process.pid}`
     const tmux = tmuxRunner(socket, session, env, { resizeFailurePhase: RESIZE_FAILURE_PHASE })
     context.tmux = tmux
+    context.daemonLaunch = { dsh, workDir, env }
     const launcher = join(workDir, 'run-tui.sh')
     writeLauncher(launcher, dsh, env)
     const started = tmux.tmux([
@@ -631,21 +635,34 @@ async function main() {
 
     await waitUntil('real TUI boot', TIMEOUTS.boot, () => {
       if (!tmux.hasSession()) return false
-      return tmux.capturePane().includes('❯')
+      return /Choose your runtime|❯/u.test(tmux.capturePane())
     }, 'COMPAT_BOOT_FAILURE')
+    const daemon = assertDefaultDaemon(dsh, workDir, env)
+    context.daemonLaunch.daemon = daemon
+    if (/Choose your runtime/u.test(tmux.capturePane())) {
+      if (!/>\s+Later/u.test(tmux.capturePane())) fail('COMPAT_BOOT_FAILURE', 'onboarding Later is not selected')
+      tmux.sendKey('Enter')
+      await waitUntil('onboarding Later returned to composer', TIMEOUTS.boot, () =>
+        !tmux.capturePane().includes('Choose your runtime') && tmux.capturePane().includes('❯'), 'COMPAT_BOOT_FAILURE')
+    }
     assertNoPi2dshSurfaceFailures(tuiLog, tmux)
 
-    tmux.sendLiteral('/new')
-    await delay(350)
-    tmux.sendKey('Enter')
-    await delay(500)
+    const submit = async text => {
+      tmux.sendLiteral(text)
+      await waitUntil(`${text} composer input`, TIMEOUTS.command, () =>
+        tmux.hasSession() && tmux.capturePane().split(/\r?\n/u).some(line => line.trimEnd() === `❯ ${text}`), 'COMPAT_INPUT_FAILURE')
+      tmux.sendKey('Enter')
+    }
+    await submit('/new')
+    await waitUntil('new Session header and live composer', TIMEOUTS.command, () => {
+      const header = readOptionalJson(headerEvidencePath)
+      return typeof header?.sessionId === 'string' && tmux.capturePane().includes(header.sessionId)
+    }, 'COMPAT_BOOT_FAILURE')
     // Negative control with a REAL TUI-owned sessionless command: `/settings`
     // opens the Settings Workspace, while the Pi fixture's `help` registration
     // must stay untouched on the Pi bridge. The retired builtin `/help` is no
     // longer a reserved name and no longer protects this route.
-    tmux.sendLiteral('/settings')
-    await delay(350)
-    tmux.sendKey('Enter')
+    await submit('/settings')
     await waitUntil('native /settings command', TIMEOUTS.command, () => {
       if (!tmux.hasSession()) return false
       const pane = tmux.capturePane()
@@ -662,9 +679,7 @@ async function main() {
     }
     assertNoPi2dshSurfaceFailures(tuiLog, tmux)
 
-    tmux.sendLiteral('/pi-help')
-    await delay(350)
-    tmux.sendKey('Enter')
+    await submit('/pi-help')
     await waitUntil('Pi /pi-help custom component marker', TIMEOUTS.command, () => {
       if (!tmux.hasSession()) return false
       return tmux.capturePane().includes('PI2DSH_COMPAT_READY')
@@ -710,10 +725,10 @@ async function main() {
 
     tmux.sendKey('C-c')
     await delay(250)
-    tmux.sendLiteral('/exit')
-    await delay(350)
-    tmux.sendKey('Enter')
+    await submit('/exit')
     await waitUntil('TUI shutdown', TIMEOUTS.dispose, () => !tmux.hasSession(), 'COMPAT_DISPOSE_FAILURE')
+    await stopDefaultDaemon(dsh, workDir, env, daemon)
+    context.daemonLaunch = undefined
     assertNoPi2dshSurfaceFailures(tuiLog, tmux)
     console.log(`pi2dsh compatibility smoke passed — ${basename(context.tarball)} × ${context.pairing.bridgeSpec} × DSH ${context.pairing.dshVersion}`)
     console.log(`candidate: ${context.candidatePackage.name}@${context.candidatePackage.version} sha256=${sha256(context.tarball)}`)
@@ -727,6 +742,14 @@ async function main() {
     throw error
   } finally {
     context.tmux?.stop?.()
+    if (context.daemonLaunch !== undefined) {
+      const { dsh, workDir, env, daemon } = context.daemonLaunch
+      try { await recoverDefaultDaemon(dsh, workDir, env, daemon) }
+      catch (cleanupError) {
+        console.error(`NOT_QUIESCED: preserved ${workDir}`)
+        throw new AggregateError([context.error, cleanupError], 'compatibility smoke and cleanup failed')
+      }
+    }
     if (context.workDir !== undefined && process.env.PI2DSH_COMPAT_KEEP !== '1') {
       rmSync(context.workDir, { recursive: true, force: true })
     }
