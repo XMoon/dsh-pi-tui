@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 
 import { composerDraft, matchesKnownDraft, observeComposer } from '../support/split-process-fixture.ts'
 
@@ -11,6 +11,8 @@ function frame(prompt: string): string {
 
 test('returns real draft text raw, including presentation-hint and stderr lookalikes', () => {
   assert.deepEqual(observeComposer(frame('')), { kind: 'empty' })
+  assert.deepEqual(observeComposer('❯ incomplete seat'), { kind: 'ambiguous' })
+  assert.equal(composerDraft('❯ incomplete seat'), undefined)
   assert.deepEqual(observeComposer(frame('……')), { kind: 'draft', text: '……' })
   assert.deepEqual(observeComposer(frame('Plan mode · describe the task')), {
     kind: 'draft',

@@ -10,11 +10,11 @@
  * It deliberately freezes only the CURRENT root surface — no API extractor, no
  * dependency, and no claim about future private implementation. Adding an
  * export is allowed; removing or renaming one is an explicit API PR.
- * @module @xmoon76/dsh-pi-tui/public-entrypoint-compat.test
+ * @module @xmoon76/dsh-pi-tui/public-entrypoint-compat.vitest
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { SurfaceCatalogContext } from '../../src/runtime/direct/surface-catalog.ts'
 import type { Diag } from '../../src/runtime/process/diagnostics.ts'
