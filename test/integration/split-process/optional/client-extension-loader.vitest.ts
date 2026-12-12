@@ -223,20 +223,20 @@ async function confirmChoice(
   settled: () => Promise<boolean>,
   timeoutMs = 60_000,
 ): Promise<void> {
+  // The extension choice's Enter dispatches the write directly. A stale
+  // painted confirmation hint is not permission to send a second Enter.
+  await waitFor(`${label}: painted choice admits confirmation`, async () =>
+    /Enter confirm/u.test(actionBarOf(await frameOf(client))), timeoutMs)
   await client.press('Enter')
   const started = Date.now()
-  let confirmed = false
   for (;;) {
-    if (await settled()) return
     const frame = await frameOf(client)
-    // The Settings editor can interpose its OWN confirmation step for a
-    // Config write. That is a distinct gesture, not a repeat of the choice.
-    if (!confirmed && /Enter confirm/u.test(actionBarOf(frame))) {
-      await client.press('Enter')
-      confirmed = true
-    }
+    // A persisted value can become visible before the Client leaves its
+    // pending edit phase. Wait for the settled Detail as well as the result.
+    if (!frame.includes('Choose value') && !frame.includes('Saving…')
+      && /\[Details\]/u.test(frame) && await settled()) return
     if (Date.now() - started >= timeoutMs) {
-      throw new Error(`${label}: the native choice never settled:\n${await frameOf(client)}`)
+      throw new Error(`${label}: the native choice never settled:\n${frame}`)
     }
     await sleep(100)
   }
