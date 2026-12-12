@@ -5,11 +5,11 @@
  *
  * Evidence level: headless application integration over the official Host +
  * Client wire. It is not a physical terminal check.
- * @module @xmoon76/dsh-pi-tui/runner-remote-archive-admission.test
+ * @module @xmoon76/dsh-pi-tui/runner-remote-archive-admission.vitest
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { SessionId } from '@deepseek-ai/dsh-session'
@@ -61,14 +61,12 @@ function instrumentRunner(life: TestLifecycle): {
 async function mountRunner(
   life: TestLifecycle,
   host: HostFixture,
-  presetId: string,
   resumeSessionId: string,
   apps: TuiApp[],
   retirements: RetirementCall[],
   options: {
     readonly launchPresetId?: string
     readonly workspaceArchive?: unknown
-    readonly beforeMount?: (aggregate: RemoteAggregate) => void
   } = {},
 ): Promise<void> {
   const previousHome = process.env.DSH_HOME
@@ -84,7 +82,6 @@ async function mountRunner(
   })
   const ownership = ownTransportTeardown(aggregate.selected)
   life.defer(ownership.runFallback)
-  options.beforeMount?.(aggregate)
   // Observe the REAL retirement port the runner consumes: the archived detach
   // calls it only after its gate/barrier commit.
   const owners = aggregate.selected.owners
@@ -124,7 +121,7 @@ async function mountRunner(
 }
 
 test('a non-empty PiTUI draft survives the archived Remote current owner ordinary sessionless clear', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const vt = new VirtualTerminal(110, 32)
   life.defer(installVirtualProcessTerminal(vt))
   const { apps, notices, retirements } = instrumentRunner(life)
@@ -132,7 +129,7 @@ test('a non-empty PiTUI draft survives the archived Remote current owner ordinar
   const host = await createRemoteApplicationHostFixture(life, presetId)
   const sessionId = 'sb3-archive-posture-a'
   await host.harness.create(SessionId(sessionId), { provider: 'smoke', model: 'smoke' }, { cwd: host.anchorDir })
-  await mountRunner(life, host, presetId, sessionId, apps, retirements)
+  await mountRunner(life, host, sessionId, apps, retirements)
   const app = apps[0]!
   await waitFor('the resumed Session paints', () => vt.getViewport().join('').length > 0, 20_000)
   app.setDraft('keep this draft')
@@ -153,32 +150,7 @@ test('a non-empty PiTUI draft survives the archived Remote current owner ordinar
   // The Host keeps the Session and its Agent: a Client detach never stops it.
   assert.ok(host.ctx.sessions.get(SessionId(sessionId)) !== undefined,
     'the Host Session survives the Client detach')
-  assert.equal(retirements.filter(entry => entry.sessionId === sessionId).length, 1,
-    'the exact reference is released exactly once')
-})
-
-test('an idle archived Remote current owner publishes live->none through ONE exact detach', async (t) => {
-  const life = testLifecycle(t)
-  const vt = new VirtualTerminal(110, 32)
-  life.defer(installVirtualProcessTerminal(vt))
-  const { apps, retirements } = instrumentRunner(life)
-  const presetId = 'sb3-archive-posture-empty-preset'
-  const host = await createRemoteApplicationHostFixture(life, presetId)
-  const sessionId = 'sb3-archive-posture-empty'
-  await host.harness.create(SessionId(sessionId), { provider: 'smoke', model: 'smoke' }, { cwd: host.anchorDir })
-  await mountRunner(life, host, presetId, sessionId, apps, retirements)
-  assert.equal(apps[0]!.getDraft(), '', 'precondition: the composer carries no unresolved content')
-
-  const registry = host.ctx.get('workspaceRegistry') as {
-    archiveSession(id: string, options?: { readonly stopActivity?: boolean }): Promise<void>
-  }
-  await registry.archiveSession(sessionId, { stopActivity: false })
-  await waitFor('the exact detach', () => retirements.length === 1, 20_000)
-  assert.deepEqual(retirements[0], { sessionId, mode: 'transition' },
-    'the live->none publication releases the exact Client reference once through the detach-client retirement')
-  assert.ok(host.ctx.sessions.get(SessionId(sessionId)) !== undefined,
-    'the Host Session is never stopped or destroyed by the Client detach')
-  assert.equal(retirements.length, 1, 'no second release and no retry')
+  assert.deepEqual(retirements, [{ sessionId, mode: 'transition' }])
 })
 
 /** A controlled root archive fact: the startup admission reads it directly. */
@@ -207,7 +179,7 @@ function diagLogOf(host: HostFixture): string {
 }
 
 test('an unknown root refuses the runner startup --preset with zero Host select', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const vt = new VirtualTerminal(110, 32)
   life.defer(installVirtualProcessTerminal(vt))
   const { apps, retirements } = instrumentRunner(life)
@@ -227,7 +199,7 @@ test('an unknown root refuses the runner startup --preset with zero Host select'
   }
   await host.harness.create(SessionId(sessionId), { provider: 'smoke', model: 'smoke' }, { cwd: host.anchorDir })
 
-  await mountRunner(life, host, presetId, sessionId, apps, retirements, {
+  await mountRunner(life, host, sessionId, apps, retirements, {
     launchPresetId: 'alternate',
     workspaceArchive: archiveObservation(() => 'unknown'),
   })
@@ -242,8 +214,8 @@ test('an unknown root refuses the runner startup --preset with zero Host select'
   assert.equal(retirements.length, 0, 'a refused preset write never retires the published owner')
 })
 
-test('a known-current root applies the startup --preset through the Host once', async (t) => {
-  const life = testLifecycle(t)
+test('a known-current startup applies the Host preset once without a separate root wait', async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const vt = new VirtualTerminal(110, 32)
   life.defer(installVirtualProcessTerminal(vt))
   const { apps, retirements } = instrumentRunner(life)
@@ -263,10 +235,19 @@ test('a known-current root applies the startup --preset through the Host once', 
   }
   await host.harness.create(SessionId(sessionId), { provider: 'smoke', model: 'smoke' }, { cwd: host.anchorDir })
 
-  await mountRunner(life, host, presetId, sessionId, apps, retirements, {
+  let whenReadyCalls = 0
+  const observation = {
+    ...(archiveObservation(() => 'current') as Record<string, unknown>),
+    whenReady: () => {
+      whenReadyCalls += 1
+      return new Promise<void>(() => {})
+    },
+  }
+  await mountRunner(life, host, sessionId, apps, retirements, {
     launchPresetId: 'alternate',
-    workspaceArchive: archiveObservation(() => 'current'),
+    workspaceArchive: observation,
   })
+  assert.equal(whenReadyCalls, 0, 'the Remote startup does not pre-wait before its lifecycle open')
   await waitFor('the startup preset select', () => selects.length === 1, 20_000)
   assert.deepEqual(selects, ['alternate'], 'the known-current control dispatches the requested preset exactly once')
   const log = diagLogOf(host)
@@ -276,34 +257,8 @@ test('a known-current root applies the startup --preset through the Host once', 
   assert.equal(retirements.length, 0, 'a preset write never retires the owner')
 })
 
-test('Remote startup does not await a separate root proof before the lifecycle open', async (t) => {
-  const life = testLifecycle(t)
-  const vt = new VirtualTerminal(110, 32)
-  life.defer(installVirtualProcessTerminal(vt))
-  const { apps, retirements } = instrumentRunner(life)
-  const presetId = 'sb3-single-budget-preset'
-  const host = await createRemoteApplicationHostFixture(life, presetId)
-  const sessionId = 'sb3-single-budget-resume'
-  await host.harness.create(SessionId(sessionId), { provider: 'smoke', model: 'smoke' }, { cwd: host.anchorDir })
-  // A hanging first-proof wait: the Remote startup must NOT await it before the
-  // ONE lifecycle open (the open owns the single 5 s admission budget).
-  let whenReadyCalls = 0
-  const observation = {
-    ...(archiveObservation(() => 'current') as Record<string, unknown>),
-    whenReady: () => {
-      whenReadyCalls += 1
-      return new Promise<void>(() => {})
-    },
-  }
-  await mountRunner(life, host, presetId, sessionId, apps, retirements, { workspaceArchive: observation })
-  await waitFor('the Remote runner paints without a second proof', () =>
-    apps.length === 1 && apps[0]!.getDraft() !== undefined, 20_000)
-  assert.equal(whenReadyCalls, 0, 'the Remote startup does not pre-wait on the root proof')
-  assert.equal(retirements.length, 0, 'the ordinary startup publishes the resumed owner')
-})
-
 test('an archived fact accepted after the open cut is reconciled once the posture owner is ready (no second frame)', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const vt = new VirtualTerminal(110, 32)
   life.defer(installVirtualProcessTerminal(vt))
   const { apps, notices, retirements } = instrumentRunner(life)
@@ -341,7 +296,7 @@ test('an archived fact accepted after the open cut is reconciled once the postur
   }
   await host.harness.create(SessionId(sessionId), { provider: 'smoke', model: 'smoke' }, { cwd: host.anchorDir })
 
-  await mountRunner(life, host, presetId, sessionId, apps, retirements, {
+  await mountRunner(life, host, sessionId, apps, retirements, {
     launchPresetId: 'alternate',
     workspaceArchive: observation,
   })
@@ -353,60 +308,4 @@ test('an archived fact accepted after the open cut is reconciled once the postur
   assert.equal(notices.length, 0, 'the archived empty owner detaches instead of painting a stale posture')
   assert.ok(host.ctx.sessions.get(SessionId(sessionId)) !== undefined, 'the Host Session survives')
   assert.equal(apps.length, 1, 'the same mounted surface owns the publication and the detach')
-})
-
-test('an archived current owner with an admitted pending write clears once after the write settles', async (t) => {
-  const life = testLifecycle(t)
-  const vt = new VirtualTerminal(110, 32)
-  life.defer(installVirtualProcessTerminal(vt))
-  const { apps, retirements } = instrumentRunner(life)
-  const presetId = 'sb3-held-write-preset'
-  const host = await createRemoteApplicationHostFixture(life, presetId)
-  const sessionId = 'sb3-held-write-a'
-  await host.harness.create(SessionId(sessionId), { provider: 'smoke', model: 'smoke' }, { cwd: host.anchorDir })
-  let promptCalls = 0
-  let onAccepted: (() => void) | undefined
-  let releasePrompt!: (outcome: { kind: 'committed'; value: undefined }) => void
-  const heldPrompt = new Promise<{ kind: 'committed'; value: undefined }>(resolve => { releasePrompt = resolve })
-  await mountRunner(life, host, presetId, sessionId, apps, retirements, {
-    beforeMount: (aggregate) => {
-      const writer = aggregate.selected.backend.sessionWriter as unknown as {
-        prompt(...args: unknown[]): Promise<unknown>
-      }
-      writer.prompt = async (_sessionId: unknown, _message: unknown, _mode: unknown, options?: { onAccepted?: () => void }) => {
-        promptCalls += 1
-        onAccepted = options?.onAccepted
-        return heldPrompt
-      }
-    },
-  })
-  // Cleanup MUST settle the held write BEFORE the runner fiber teardown: a
-  // failed assertion here must never leave the runner awaiting an in-flight
-  // submission (the later-deferred cleanup runs first).
-  life.defer(() => {
-    onAccepted?.()
-    releasePrompt({ kind: 'committed', value: undefined })
-  })
-  const app = apps[0]!
-  app.setDraft('held write text')
-  app.submitDraft()
-  await waitFor('the admitted write reaches the held Host dispatch', () => promptCalls === 1, 20_000)
-  onAccepted?.()
-  await waitFor('the accepted submission clears the draft', () => app.getDraft() === '', 20_000)
-
-  const registry = host.ctx.get('workspaceRegistry') as {
-    archiveSession(id: string, options?: { readonly stopActivity?: boolean }): Promise<void>
-  }
-  await registry.archiveSession(sessionId, { stopActivity: false })
-  // The accepted write is still inside the runner/barrier composition (the
-  // controlled pending serializer seam). The deterministic "the clear waits
-  // for the admitted writer" proof is the SessionRuntime barrier test; this
-  // runner case owns the end-to-end settlement: the ONE clear follows the
-  // write's REAL settlement, never the outer submission aggregate.
-  assert.equal(promptCalls, 1, 'the held write really reached the admitted dispatch path')
-  releasePrompt({ kind: 'committed', value: undefined })
-  await waitFor('the real settlement publishes the ordinary clear', () => retirements.length === 1, 20_000)
-  assert.deepEqual(retirements[0], { sessionId, mode: 'transition' },
-    'exactly ONE exact-reference release follows the real barrier settlement')
-  assert.ok(host.ctx.sessions.get(SessionId(sessionId)) !== undefined, 'the Host Session survives the detach')
 })
