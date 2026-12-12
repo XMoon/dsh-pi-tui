@@ -39,7 +39,7 @@ import { emptyStatusSnapshot, type StatusSnapshot } from '../../src/domain/statu
 import { mountTspRenderer, type TspRenderer } from '../../src/tui/tsp/session.ts'
 import type { PastedPathReceipt } from '../../src/app/surface/pasted-image-intake.ts'
 import { installTspPane, type TspPane } from '../support/tsp-terminal-fixture.ts'
-import { settle, waitUntil } from '../support/tsp-runner-harness.ts'
+import { waitFixedSlice, waitUntil } from '../support/tsp-runner-harness.ts'
 import { wireNodes } from '../support/tsp-picker-wire.ts'
 
 /**
@@ -205,11 +205,11 @@ async function mountRecallPane(
     async quietKey(bytes) {
       pane.key(bytes)
       // reason: bounded unchanged-editor observation for a refused key.
-      await settle(ABSENCE_WINDOW_MS)
+      await waitFixedSlice(ABSENCE_WINDOW_MS)
     },
     async observeAbsence() {
       // reason: refused keys and disposed owners owe no frame.
-      await settle(ABSENCE_WINDOW_MS)
+      await waitFixedSlice(ABSENCE_WINDOW_MS)
     },
     frameCount: () => pane.frameCount(),
     async awaitFrame(mark, label) {

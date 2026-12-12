@@ -40,7 +40,7 @@ import {
   historySearchView,
   HISTORY_SEARCH_ROLES,
 } from '../../src/tui/tsp/history-search-view.ts'
-import { settle, waitUntil } from '../support/tsp-runner-harness.ts'
+import { waitFixedSlice, waitUntil } from '../support/tsp-runner-harness.ts'
 
 interface Deferred<T> {
   readonly promise: Promise<T>
@@ -476,7 +476,7 @@ test('Down and native More continue the Host cursor once; in-flight and exhauste
   h.seat.handleIntent({ kind: 'more', page: loading.page, serial: loading.serial, revision: loading.revision })
   h.seat.handleKey(key('down'))
   // reason: bounded negative observation; a refused action owes no new request.
-  await settle(60)
+  await waitFixedSlice(60)
   assert.equal(h.port.searchRequests.length, before + 1, 'no second append was started')
   h.port.answerSearch(page([row(2, 'gamma')], 'cursor-2'))
   await waitUntil('the appended page', () => h.seat.renderState()?.rows.length === 3)
@@ -491,7 +491,7 @@ test('Down and native More continue the Host cursor once; in-flight and exhauste
   assert.equal(exhausted.moreEnabled, false)
   h.seat.handleIntent({ kind: 'more', page: exhausted.page, serial: exhausted.serial, revision: exhausted.revision })
   // reason: bounded negative observation; a refused action owes no new request.
-  await settle(60)
+  await waitFixedSlice(60)
   assert.equal(h.port.searchRequests.length, before + 2, 'the last page has no More action')
 })
 
@@ -516,7 +516,7 @@ test('Down in a failed Remote search retries the first page exactly once and sea
   // While the restarted round is searching, Down must not start a third read.
   h.seat.handleKey(key('down'))
   // reason: bounded negative observation; a refused action owes no new request.
-  await settle(60)
+  await waitFixedSlice(60)
   assert.equal(h.port.searchRequests.length, before + 1)
   h.port.answerSearch(page([row(0, 'alpha')], null))
   await waitUntil('the recovered page', () => h.seat.renderState()?.status === 'ready')
@@ -674,7 +674,7 @@ test('query and scope edits start fresh Remote rounds with the query preserved a
     kind: 'copy', selectedId: stale.selectedId, serial: stale.serial, revision: stale.revision,
   })
   // reason: bounded negative observation window — a stale painted intent owes no RPC.
-  await settle(120)
+  await waitFixedSlice(120)
   assert.equal(h.port.searchRequests.length, before, 'no stale frame started a round')
   assert.deepEqual(h.copies, [], 'no stale frame copied a newer row')
   clickRole(h.seat, HISTORY_SEARCH_ROLES.copy)
@@ -781,7 +781,7 @@ test('typed Remote states paint the shared safe message and Down retries every r
   assert.equal(tooLong.moreEnabled, false)
   h.seat.handleKey(key('down'))
   // reason: bounded negative observation window — a too-long query never dispatches.
-  await settle(120)
+  await waitFixedSlice(120)
   assert.equal(requestCount(), before, 'Down on a too-long query starts no new read')
   assert.equal(h.seat.renderState()?.status, 'too-long')
 })
@@ -805,7 +805,7 @@ test('closing or losing the captured Host scope disposes the shared owner and co
   h.seat.handleKey(key('down'))
   h.seat.handleIntent({ kind: 'retry', serial: 1, revision: 1 })
   // reason: bounded negative observation; a refused action owes no new request.
-  await settle(60)
+  await waitFixedSlice(60)
   assert.equal(h.port.searchRequests.length, requestsAfterRetire, 'a retired card acts on nothing')
   h.seat.retire()
   assert.equal(first.disposeCount(), 1, 'a second retire disposes nothing twice')
@@ -824,7 +824,7 @@ test('closing or losing the captured Host scope disposes the shared owner and co
   assert.equal(h.port.pendingReads(), 0, 'the invalidated owner aborted its body read')
   assert.equal(h.seat.handleKey(key('down')), false, 'a dead Remote scope consumes no key')
   // reason: bounded negative observation window — a disposed owner writes nothing late.
-  await settle(120)
+  await waitFixedSlice(120)
   assert.equal(h.seat.renderState(), undefined)
   assert.deepEqual(h.copies, [])
   assert.deepEqual(h.restored, [])
@@ -869,7 +869,7 @@ test('a partial first page paints progress, enables exact actions and never offe
   assert.equal(h.port.searchRequests.length, beforeSearch, 'a partial selection move starts no page load')
   h.seat.handleKey(key('down'))
   // reason: bounded negative observation; a refused action owes no new request.
-  await settle(60)
+  await waitFixedSlice(60)
   assert.equal(h.port.searchRequests.length, beforeSearch, 'Down at the partial tail never requests More')
 })
 

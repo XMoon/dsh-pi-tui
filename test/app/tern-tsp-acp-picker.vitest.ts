@@ -27,7 +27,7 @@ import type {
 } from '../../src/app/command/acp-access-presentation.ts'
 import type { AcpAccessStatus } from '../../src/runtime/acp-access-port.ts'
 import { installTspPane, type TspPane } from '../support/tsp-terminal-fixture.ts'
-import { ownTspBoot, settle, waitUntil } from '../support/tsp-runner-harness.ts'
+import { ownTspBoot, waitFixedSlice, waitUntil } from '../support/tsp-runner-harness.ts'
 import { testLifecycle } from '../support/temp-lifecycle.ts'
 import {
   clickLayerNode,
@@ -282,10 +282,10 @@ test('a revoked request closes the layer and refuses further events', async t =>
   h.pane.key('\u001b')
   // reason: a REFUSED event emits no frame, so this bounded window is the only
   // observation that the revoked request produced no command intent.
-  await settle()
+  await waitFixedSlice()
   sendPickerAction(h.pane, 'disable', A)
   // reason: the same bounded observation window as above — a refused event emits no frame.
-  await settle()
+  await waitFixedSlice()
   assert.deepEqual(h.actions, [], 'a superseded request never reaches a writer')
 })
 
@@ -342,7 +342,7 @@ test('/acp and /web are exclusive siblings: each open retires the other picker',
   sendAction(h.pane, staleActionId, undefined, stalePickerId)
   // reason: a REFUSED event emits no frame, so this bounded window is the only
   // observation that the retired panel produced no command intent.
-  await settle()
+  await waitFixedSlice()
   assert.deepEqual(acpActions, [], 'the retired /acp picker never writes')
   assert.deepEqual(webActions, [], 'the retired /acp picker cannot drive /web either')
 })

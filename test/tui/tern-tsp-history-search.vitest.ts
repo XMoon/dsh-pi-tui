@@ -44,7 +44,7 @@ import { emptyStatusSnapshot } from '../../src/domain/status/types.ts'
 import { mountTspRenderer, type TspRenderer } from '../../src/tui/tsp/session.ts'
 import { createTspHistorySearch } from '../../src/tui/tsp/history-search.ts'
 import { installTspPane, type TspPane } from '../support/tsp-terminal-fixture.ts'
-import { settle, waitUntil } from '../support/tsp-runner-harness.ts'
+import { waitFixedSlice, waitUntil } from '../support/tsp-runner-harness.ts'
 import { clickNodeById, surfaceTexts, wireNodes } from '../support/tsp-picker-wire.ts'
 
 /** The bounded observation window for this file's ABSENCE claims: one debounced
@@ -272,7 +272,7 @@ async function mountHistoryPane(
     async observeAbsence() {
       // reason: the absence contract is "no later round and no repaint", which
       // is only observable as a bounded window over the debounced round length.
-      await settle(ABSENCE_WINDOW_MS)
+      await waitFixedSlice(ABSENCE_WINDOW_MS)
     },
   }
 }
@@ -705,7 +705,7 @@ test('a Copy outcome whose captured scope went stale never announces itself onto
   resolveCopy!(true)
   // reason: a refused settlement writes no frame, so the only observation is a
   // bounded window over the copy callback plus a later committed repaint.
-  await settle(ABSENCE_WINDOW_MS)
+  await waitFixedSlice(ABSENCE_WINDOW_MS)
   assert.equal(copyNotices().length, 0, 'the stale settlement stated nothing on the dock')
 })
 
@@ -1342,7 +1342,7 @@ test('the mount wires the seat\u2019s fatal port to its own fatal owner (end-to-
   process.once('unhandledRejection', onRejection)
   pane.key(CTRL_R)
   await waitUntil('the fatal owner saw the settlement failure', () => fatal !== undefined, 10_000)
-  await settle(ABSENCE_WINDOW_MS)
+  await waitFixedSlice(ABSENCE_WINDOW_MS)
   process.off('unhandledRejection', onRejection)
   assert.match(String((fatal as Error)?.message ?? fatal ?? ''), /simulated ViewError/,
     'the PRIMARY error reached the fatal lifecycle')

@@ -28,7 +28,7 @@ import { connect } from '@stencil-hq/tern'
 import { mountTspRenderer, type TspRenderer } from '../../src/tui/tsp/session.ts'
 import { emptyStatusSnapshot, type StatusSnapshot, type StatusSnapshotReader } from '../../src/domain/status/types.ts'
 import { installTspPane, type TspPane } from '../support/tsp-terminal-fixture.ts'
-import { settle, waitUntil } from '../support/tsp-runner-harness.ts'
+import { waitFixedSlice, waitUntil } from '../support/tsp-runner-harness.ts'
 import { resolveTspNativeFooterConfig } from '../../src/domain/footer/tsp-native-config.ts'
 import { surfaceNodes, pickerNode, type WireNode } from '../support/tsp-picker-wire.ts'
 
@@ -587,7 +587,7 @@ test('an open model picker and hydration fence reject composer clicks and preser
   const behind = composerButtons(pane).get('composer-model-quick')
   assert.ok(behind, 'the base row is still in the tree behind the picker layer')
   click(pane, behind!)
-  await settle(80) // reason: rejected event owes no frame; bounded absence observation
+  await waitFixedSlice(80) // reason: rejected event owes no frame; bounded absence observation
   assert.equal(calls.modelEntries.length, 0, 'a click behind an open picker never opens a second one')
   // Close the exact live picker rather than opening another one to close it.
   picker.close()
@@ -610,7 +610,7 @@ test('an open model picker and hydration fence reject composer clicks and preser
   pane.key('typed during the window')
   click(pane, send!)
   click(pane, modelDuringSwitch!)
-  await settle(80) // reason: rejected event owes no frame; bounded absence observation
+  await waitFixedSlice(80) // reason: rejected event owes no frame; bounded absence observation
   assert.equal(calls.submits.length, 0, 'no submit during the hydration window')
   assert.equal(calls.modelEntries.length, 1,
     'and no picker entry either — the whole row is inert while the subject is being replaced')
@@ -630,7 +630,7 @@ test('composer actions: a disposed renderer never acts on a late click', async (
   // remembered ids anyway to prove the handler-side fence.
   click(pane, send!)
   click(pane, stopLike!)
-  await settle(80) // reason: rejected event owes no frame; bounded absence observation
+  await waitFixedSlice(80) // reason: rejected event owes no frame; bounded absence observation
   assert.equal(calls.submits.length, 0)
   assert.equal(calls.modelEntries.length, 0)
 })

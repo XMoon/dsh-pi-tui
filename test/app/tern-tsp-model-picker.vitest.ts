@@ -27,7 +27,7 @@ import type {
 } from '../../src/app/command/model-presentation.ts'
 import { DirectModelCatalog } from '../../src/runtime/direct/catalog-direct.ts'
 import { installTspPane, type TspPane } from '../support/tsp-terminal-fixture.ts'
-import { ownTspBoot, waitUntil, settle } from '../support/tsp-runner-harness.ts'
+import { ownTspBoot, waitUntil, waitFixedSlice } from '../support/tsp-runner-harness.ts'
 import {
   DIRECT_TSP_MODEL_TWO,
   createDirectTspFixture,
@@ -71,7 +71,7 @@ async function resize(pane: TspPane, cols: number): Promise<void> {
   // short catalogue legitimately changes nothing on the wire. The evidence the presenter
   // really processed it is the input loop's own tick.
   sendResize(pane, cols)
-  await settle(20)
+  await waitFixedSlice(20)
 }
 
 // The wire observation helpers: the REAL reconciled node tree of the frames.
@@ -449,7 +449,7 @@ async function mounted(
   // the same `md` dialog at every width (the retired wide summary had a threshold;
   // nothing has one now), and a case that needs a wider pane resizes up explicitly.
   sendResize(pane, 100)
-  await settle(20)
+  await waitFixedSlice(20)
   return {
     pane,
     renderer,
@@ -605,7 +605,7 @@ test('native Model: a row select only highlights, and only a real row can act', 
   browse(pane, 'failure:bad')
   browse(pane, 'not-a-row')
   sendActivate(pane, 'not-a-row')
-  await settle(30)
+  await waitFixedSlice(30)
   assert.equal(props(pane).scope, undefined, 'no wire shape can filter a catalogue that has no sidebar')
   assert.equal(onCatalogue(pane), true, 'nor navigate it')
   assert.equal(m.writes.length, 0, 'and none of them can write')
@@ -630,7 +630,7 @@ test('native Model: a row select only highlights, and only a real row can act', 
   // A candidate id belongs to the strip's own namespace: a catalogue select
   // carrying it resolves nowhere.
   browse(pane, stripId(pane, 'low'))
-  await settle(30)
+  await waitFixedSlice(30)
   assert.equal(onCatalogue(pane), true)
   assert.equal(m.writes.length, 0)
   // A row event only acts when the FRAME is one this pane really built AND the payload
@@ -639,14 +639,14 @@ test('native Model: a row select only highlights, and only a real row can act', 
   // and a foreign ROW id is what the payload check refuses.
   sendActivate(pane, SAME_B, 'layer.model-999')
   browse(pane, SAME_B, 'layer.model-999')
-  await settle(30)
+  await waitFixedSlice(30)
   assert.equal(onCatalogue(pane), true, 'a node this pane never built cannot navigate')
   assert.equal(props(pane).selected, SAME_A, 'and it cannot re-target the highlight either')
   assert.equal(m.writes.length, 0)
   // The frame id is REAL here and the row id is not one this page carries: a candidate
   // id belongs to the strip's namespace, so an activate carrying it resolves nowhere.
   sendActivate(pane, stripId(pane, 'low'), picker(pane)!.id)
-  await settle(30)
+  await waitFixedSlice(30)
   assert.equal(onCatalogue(pane), true, 'a candidate id cannot navigate the catalogue')
   assert.equal(props(pane).selected, SAME_A, 'and it cannot re-target the highlight')
   assert.equal(m.writes.length, 0)
@@ -860,7 +860,7 @@ test('native Model K2: Enter never writes from the list; the write is the focuse
   // A pending seat refuses every further mutation and every further write.
   action(pane, 'apply')
   pane.key('\r')
-  await settle(30)
+  await waitFixedSlice(30)
   assert.equal(m.writes.length, 1, 'pending refuses a repeated apply')
   assert.equal(actionOf(pane, 'apply')?.label, 'Selecting…')
   assert.equal(actionOf(pane, 'apply')?.disabled, true)
@@ -964,7 +964,7 @@ test('native Model: the Reader is entered from the catalogue and Back returns to
   assert.equal(readerBackNode(pane).p.actions !== undefined, true, 'its Back row is a real pointer target')
   // A forged apply from this page is refused on the wire.
   forge(pane, 'apply')
-  await settle(30)
+  await waitFixedSlice(30)
   assert.equal(m.writes.length, 0, 'a forged apply on the read-only page is refused')
   assert.equal(inDetails(pane), true, 'and it cannot navigate either')
   await backFromDetails(pane)
@@ -992,7 +992,7 @@ test('native Model: proven refusal stays usable, uncertain settlement closes, su
   // The panel opens INSIDE the loop below, so the resize is delivered before any
   // handle exists. The catalogue owns the ONE write at every width.
   sendResize(pane, 100)
-  await settle(30)
+  await waitFixedSlice(30)
   for (const outcome of ['rejected', 'cancelled', 'unsupported', 'indeterminate', 'superseded'] as const) {
     let resolve!: (outcome: ModelApplyOutcome) => void
     const handle = renderer.modelPresentation.open({
@@ -1018,7 +1018,7 @@ test('native Model: proven refusal stays usable, uncertain settlement closes, su
     resolve(outcome)
     if (outcome === 'indeterminate') await waitUntil('uncertain closes', () => picker(pane) === undefined)
     else if (outcome === 'superseded') {
-      await settle(30)
+      await waitFixedSlice(30)
       assert.equal(picker(pane)!.id, pendingId)
     } else {
       await waitUntil('refusal clears pending', () => picker(pane) !== undefined && props(pane).state === 'ready')
@@ -1050,7 +1050,7 @@ test('native Model: a refusal keeps the catalogue and the draft the strip chose'
   assert.deepEqual(actionIds(pane), ['close', 'apply'], 'a pending catalogue offers Close + the disabled write')
   assert.equal(props(pane).strip ?? undefined, undefined, 'and it paints no strip at all while the write is admitted')
   forge(pane, 'strip', stripId(pane, 'high'))
-  await settle(30)
+  await waitFixedSlice(30)
   assert.equal(m.writes.length, 1, 'a forged strip value cannot admit a second write')
   assert.equal(actionOf(pane, 'apply')?.label, 'Selecting…', 'and nothing can cancel the admitted write')
   m.settleWrite('rejected')
@@ -1084,7 +1084,7 @@ test('native Model: a failed directory read shows ONE Retry and re-reads from th
   await m.ready()
   assert.equal(picker(pane)!.id, nodeId, 'the re-read hydrates the SAME picker node')
   action(pane, 'apply', undefined, nodeId)
-  await settle(20)
+  await waitFixedSlice(20)
   assert.equal(m.writes.length, 0, 'the re-read phase admits no write')
   assert.equal(m.retries(), 1, 'one Retry is exactly one read')
 })
@@ -1124,7 +1124,7 @@ test('native Model: resize keeps the panel and every page stays reachable', asyn
   )
   // Its only interactive node is Back: Enter cannot write from the page.
   pane.key('\r')
-  await settle(20)
+  await waitFixedSlice(20)
   assert.equal(m.writes.length, 0, 'the Reader never writes')
   // Back restores the catalogue; the effort is chosen in its own strip now.
   await backFromDetails(pane)
@@ -1170,7 +1170,7 @@ test('native Model: browsing, effort, graphemes, modal and stale receiver fences
   action(pane, 'effort-page')
   browse(pane, JSON.stringify(['nope', 'nope']))
   pane.event({ ev: 'action', sf: 'retired-surface', id: picker(pane)!.id, act: 'apply' })
-  await settle(30)
+  await waitFixedSlice(30)
   assert.equal(props(pane).scope, undefined, 'a disabled provider scope never filters')
   assert.equal(m.writes.length, 0, 'unknown actions, failure scopes, foreign surfaces and unlisted rows never write')
   const oldId = picker(pane)!.id
@@ -1178,10 +1178,10 @@ test('native Model: browsing, effort, graphemes, modal and stale receiver fences
     { toolName: 'bash', reason: 'modal precedence' },
     false,
   )
-  await settle(30)
+  await waitFixedSlice(30)
   action(pane, 'apply', undefined, oldId)
   browse(pane, SAME_A, oldId)
-  await settle(30)
+  await waitFixedSlice(30)
   assert.equal(m.writes.length, 0, 'approval masks the model write seat')
   assert.equal(layerNodes(pane).length, 0, 'the modal owns the layer')
   pane.key('\u001b')
@@ -1189,7 +1189,7 @@ test('native Model: browsing, effort, graphemes, modal and stale receiver fences
   await waitUntil('model resumes', () => picker(pane) !== undefined && picker(pane)!.id === oldId && props(pane).title !== undefined)
   action(pane, 'apply', undefined, oldId)
   browse(pane, SAME_A, oldId)
-  await settle(30)
+  await waitFixedSlice(30)
   assert.equal(m.writes.length, 0, 'a pre-modal receiver stays retired after resume')
   pane.key('👩‍💻e\u0301')
   await waitUntil('grapheme query', () => props(pane).query === '👩‍💻e\u0301')
@@ -1201,7 +1201,7 @@ test('native Model: browsing, effort, graphemes, modal and stale receiver fences
   m.renderer.display.beginSessionHydration()
   await waitUntil('hydration retires panel', () => picker(pane) === undefined)
   action(pane, 'apply', undefined, beforeHydration)
-  await settle(30)
+  await waitFixedSlice(30)
   assert.equal(m.writes.length, 0)
 })
 
@@ -1258,10 +1258,10 @@ test('production /model: sessionless pending save, close/reopen and settled defa
     // id is the only thing an event carries besides its payload).
     assert.notEqual(id, firstPanel, 'a reopened panel gets its own node identity')
     browse(boot.pane, JSON.stringify(['p', 'm2']), firstPanel)
-    await settle(20)
+    await waitFixedSlice(20)
     assert.equal(picker(boot.pane)!.id, id, "the retired panel's id cannot act on the new one")
     release()
-    await settle(60)
+    await waitFixedSlice(60)
     assert.equal(picker(boot.pane)!.id, id)
     boot.pane.key('\u001b')
     await waitUntil('close again', () => picker(boot.pane) === undefined)
@@ -1494,11 +1494,8 @@ test('the combined composer trigger reaches the real command owner and writer', 
     assert.equal(props(fixture.pane).strip, undefined,
       'the real models advertise no efforts: no strip and no invented candidate')
     assert.equal(records.length, 1, 'the second open never writes')
-    for (let step = 0; step < 20 && picker(fixture.pane) !== undefined; step += 1) {
-      fixture.pane.key('\u001b')
-      await settle(30)
-    }
-    assert.equal(picker(fixture.pane), undefined, 'the picker closed')
+    fixture.pane.key('\u001b')
+    await waitFor('the reopened catalogue closed', () => picker(fixture.pane) === undefined)
     assert.equal(fixture.modelCalls(), 1, 'the whole chain dispatched no extra prompt')
   } finally {
     DirectModelCatalog.prototype.selectSessionModel = original
@@ -1599,7 +1596,7 @@ test('native Model: Esc clears the filter in a FAILED read too, and never reopen
   assert.equal(picker(pane) !== undefined, true, 'and the panel is still open')
   // An ordinary key is still refused here: the phase admits the CLEAR, not the editor.
   pane.key('x')
-  await settle(30)
+  await waitFixedSlice(30)
   assert.equal(props(pane).query, '', 'a failed read admits no search editing')
   // Nothing left to clear, so the next Esc closes.
   pane.key('\u001b')
@@ -1639,7 +1636,7 @@ test('native Model: every visible action is keyboard reachable and never a no-op
   assert.equal(second.writes.length, 0, 'no bar action ever wrote here')
   const readerBefore = readerNode(sp)?.id
   sp.key('\t')
-  await settle(20)
+  await waitFixedSlice(20)
   assert.equal(readerNode(sp)?.id, readerBefore, 'Tab cannot move the keyboard anywhere on the Reader')
   await backFromDetails(sp)
   await waitUntil('the Back row returned to the catalogue', () => onCatalogue(sp))
@@ -1666,7 +1663,7 @@ test('native Model: a phase whose bar no key can run carries no Enter cue', asyn
   assert.equal(props(pane).subtitle, '', 'a phase that refuses Enter promises no Enter')
   pane.key('\u001b[D')
   pane.key('\r')
-  await settle(30)
+  await waitFixedSlice(30)
   assert.ok(picker(pane), 'Enter ran nothing: the panel is still open')
   assert.equal(m.writes.length, 1, 'a cued Enter must never become a second write')
   pane.key('\u001b')
@@ -1686,7 +1683,7 @@ test('native Model: a phase whose bar no key can run carries no Enter cue', asyn
   assert.equal(actionOf(l.pane, 'close')?.label, 'Cancel', 'a running re-read marks no action either')
   assert.equal(props(l.pane).subtitle, '', 'a running re-read promises no key it refuses')
   l.pane.key('\r')
-  await settle(30)
+  await waitFixedSlice(30)
   assert.ok(picker(l.pane), 'Enter ran nothing while the read runs')
   assert.equal(l.retries(), 1, 'no refused key can re-read twice')
   l.pane.key('\u001b')
@@ -1718,7 +1715,7 @@ test('native Model: the catalogue carries ONE short hint and the other pages car
   assert.equal(String(props(detailsPane.pane).subtitle ?? ''), '', 'the Reader carries no hint')
   const readerBefore = readerNode(detailsPane.pane)?.id
   detailsPane.pane.key('\t')
-  await settle(20)
+  await waitFixedSlice(20)
   assert.equal(readerNode(detailsPane.pane)?.id, readerBefore, 'Tab cannot leave the Reader')
   await backFromDetails(detailsPane.pane)
   detailsPane.handle.close()
@@ -1742,7 +1739,7 @@ test('native Model: the bar never parks its focus on a disabled action', async (
   await m.ready(clean)
   for (const char of 'zzzz') {
     m.pane.key(char)
-    await settle(10)
+    await waitFixedSlice(10)
   }
   await waitUntil('no match', () => (props(m.pane).items as unknown[]).length === 0)
   assert.equal(actionOf(m.pane, 'apply')?.disabled, true, 'the Primary Action is disabled')
@@ -1809,7 +1806,7 @@ test('native Model: a failed read keeps the keyboard in the one bar it can opera
   // the state it produced rather than on a frame that need not exist.
   for (const [name, key] of [['Tab', '\t'], ['Shift+Tab', '\u001b[Z']] as const) {
     pane.key(key)
-    await settle(20)
+    await waitFixedSlice(20)
     assert.ok(focused('retry') || focused('close'),
       `${name} must not drop the cue into the inert list`)
   }
@@ -1845,7 +1842,7 @@ test('native Model: a failed read keeps the keyboard in the one bar it can opera
   forge(details.pane, 'retry')
   forge(details.pane, 'back')
   forge(details.pane, 'apply')
-  await settle(30)
+  await waitFixedSlice(30)
   assert.equal(details.retries(), 0, 'a forged Retry on the Reader never re-reads')
   assert.equal(details.writes.length, 0, 'a forged apply on the Reader never writes')
   assert.equal(inDetails(details.pane), true, 'a forged Back cannot navigate the Reader either')
@@ -1854,7 +1851,7 @@ test('native Model: a failed read keeps the keyboard in the one bar it can opera
   // page it came from: the failure is a fact ON that page, so the visible row must
   // never be a dead control and `Esc` must not close the panel out from under it.
   details.pane.key('\t')
-  await settle(20)
+  await waitFixedSlice(20)
   details.pane.key('\u001b')
   await waitUntil('Esc returns to the catalogue the Reader came from',
     () => onCatalogue(details.pane) && props(details.pane).state === 'error')
@@ -2350,7 +2347,7 @@ test('native Model: a provider called `all` and a scope-shaped effort id stay un
   for (const value of ['scope-all', 'scope:all', 'scope:vendor:供应商', undefined]) action(pane, 'scope', value)
   browse(pane, 'scope:all')
   browse(pane, 'scope-all')
-  await settle(30)
+  await waitFixedSlice(30)
   assert.equal(props(pane).scope, undefined, 'no scope shape can filter')
   assert.equal(picker(pane)!.id, frame, 'and none of them re-renders the page')
   assert.equal(m.writes.length, 0)
@@ -2377,7 +2374,7 @@ test('native Model: a provider called `all` and a scope-shaped effort id stay un
   action(pane, 'strip', 'scope:all')
   action(pane, 'strip', 'effort:nope')
   action(pane, 'strip', 'not-an-effort')
-  await settle(30)
+  await waitFixedSlice(30)
   assert.equal(picker(pane)!.id, stripFrame, 'a foreign strip value never acts')
   assert.equal(onId(), stripId(pane, 'scope:复杂🚀'), 'and never moves the draft')
   assert.equal(m.writes.length, 0)
@@ -2393,7 +2390,7 @@ test('native Model: a provider called `all` and a scope-shaped effort id stay un
     'the non-ASCII effort id reaches the Primary payload verbatim',
   )
   m.settleWrite('rejected')
-  await settle(30)
+  await waitFixedSlice(30)
   m.handle.close()
 })
 
@@ -2550,18 +2547,19 @@ test('native Model: a scroll queued behind a stalled frame credit stays a REAL R
   // long-lived node means an unchanged View sends no op at all).
   for (const notice of ['stall-1', 'stall-2', 'stall-3', 'stall-4']) {
     m.handle.setLoadError(notice)
-    await settle(40)
+    await waitFixedSlice(40)
   }
   const sentWhileStalled = pane.frameCount()
   // A real `End` on the Reader: the presenter asks the Surface to scroll the body of
   // the frame it currently holds — one of the frames the credit never sent.
   pane.key('\u001b[F')
-  await settle(30)
+  await waitFixedSlice(30)
   // One more repaint replaces the pending View BEFORE the credit is released.
   m.handle.setLoadError('stall-5')
-  await settle(40)
+  await waitFixedSlice(40)
   pane.releaseAcks()
-  await settle(80)
+  await waitUntil('the queued scroll reached the wire after credit release', () =>
+    pane.frameCount() > sentWhileStalled && scrollOps(pane).length > 0)
   const frames = pane.frames()
   // A wire `add` carries a whole SUBTREE (the node's `id` plus its nested `c`
   // children), so every delivered id is collected by walking it.
@@ -2622,7 +2620,7 @@ test('native Model: the Reader owns the native scroll op and only the Reader doe
   await backToCatalogue(pane)
   const quiet = scrollOps(pane).length
   for (const bytes of ['\u001b[6~', '\u001b[F', '\u001b[B']) pane.key(bytes)
-  await settle(30)
+  await waitFixedSlice(30)
   assert.equal(scrollOps(pane).length, quiet, 'no Reader, no scroll op')
   m.handle.close()
 })
@@ -2663,14 +2661,14 @@ test('native Model: one reading keeps its Reader identity, and a foreign frame c
   // client remount the container, which lost its scroll position and retired the app's own
   // scroll target (the runtime-gap record's F3-004).
   m.handle.setLoadError('a repaint inside the same reading')
-  await settle(30)
+  await waitFixedSlice(30)
   assert.equal(readerBackNode(pane).id, readerBack, 'a re-render keeps the reading identity')
   assert.equal(readerBodyNode(pane)?.id, readerBody, 'and its scroll-container identity')
   // The fence that replaced the per-frame ids, on the page that has no action bar: an
   // event addressed to a frame this pane never built is simply not in `targets`.
   sendActivate(pane, 'row-that-does-not-exist', 'layer.model-999')
   clickNodeById(pane, 'layer.model-999')
-  await settle(30)
+  await waitFixedSlice(30)
   assert.equal(inDetails(pane), true, 'a foreign frame cannot navigate the Reader')
   assert.equal(picker(pane), undefined, 'and it cannot page the surface away either')
   // The CURRENT frame's Back row still works, so the negatives above are not vacuous.
@@ -2705,7 +2703,7 @@ test('native Model: a scroll queued by a CLOSED Reader cannot address the next r
   // that have nothing to do with the queue).
   for (const next of [twinEffortDirectory, directory, twinEffortDirectory]) {
     m.handle.setDirectory(next)
-    await settle(40)
+    await waitFixedSlice(40)
   }
   const sentWhileStalled = pane.frameCount()
   assert.equal(sentWhileStalled, sentBefore + 2,
@@ -2713,18 +2711,20 @@ test('native Model: a scroll queued by a CLOSED Reader cannot address the next r
   // The stall is REAL now: `End` on the first reading can only be queued, and nothing more is
   // sent until the acks are released.
   pane.key('\u001b[F')
-  await settle(30)
+  await waitFixedSlice(30)
   assert.equal(pane.frameCount(), sentWhileStalled,
     `the Reader key cannot be sent while the credit is blocked (${sentWhileStalled} -> ${pane.frameCount()})`)
   // Leave the Reader and open a NEW one while the acks are still held, so the queued op can
   // only flush together with the next reading's first View.
   pane.key('\u001b')
-  await settle(30)
+  await waitFixedSlice(30)
   pane.key('\r')
-  await settle(30)
+  await waitFixedSlice(30)
   assert.equal(pane.frameCount(), sentWhileStalled, 'and the Reader switch is coalesced too')
   pane.releaseAcks()
-  await settle(80)
+  await waitUntil('the coalesced successor reading reached the wire', () =>
+    pane.frameCount() > sentWhileStalled && inDetails(pane)
+      && typeof readerBodyNode(pane)?.id === 'string' && readerBodyNode(pane)?.id !== firstBody)
   assert.ok(pane.frameCount() > sentWhileStalled, 'releasing the acks really sent the pending View')
   assert.equal(inDetails(pane), true, 'the next reading is the page after the flush')
   const secondBody = readerBodyNode(pane)?.id
@@ -2765,7 +2765,7 @@ test('native Model: the Reader keeps its own view keys through a running or fail
   // loading state is proved by WHERE the keys land afterwards: the model list
   // reports it, and a closed panel would report nothing at all.
   m.handle.setLoading()
-  await settle(30)
+  await waitFixedSlice(30)
   const runningQuiet = scrollOps(pane).length
   pane.key('\u001b[F')
   await waitUntil('the Reader still scrolls while the read runs',

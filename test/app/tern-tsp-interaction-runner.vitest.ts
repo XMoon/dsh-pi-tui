@@ -878,14 +878,10 @@ test('a real timed claim times out into the continued form (the official sink se
     await waitFor(() => overlayAdds(harness.tern.ops()).length === 1, 'the timed form opened')
     assert.ok(harness.tern.output.text().includes('Foreground wait'), 'the real countdown status is rendered')
 
-    // The Host records its own timeout bookkeeping: the call becomes continued.
-    await new Promise(resolve => setTimeout(resolve, 1_200))
-    harness.plane.markContinued('call-b3-timed', [{ id: 'q-timed', question: 'Pick', options: [{ label: 'A' }, { label: 'B' }] }])
-
-    // The controller rejected ASK_TIMED_OUT (NOT a user cancel) and re-offered
-    // the call as the continued form with its own status text.
+    // Wait for the real timeout result before publishing the Host's continued fact.
     const timedOut = await delivered
     assert.equal((timedOut as { code?: string }).code, 'ASK_TIMED_OUT')
+    harness.plane.markContinued('call-b3-timed', [{ id: 'q-timed', question: 'Pick', options: [{ label: 'A' }, { label: 'B' }] }])
     await waitFor(() => harness.tern.output.text().includes('The Agent continued'), 'the continued form was offered', 8_000)
 
     // SAME CALL, the rest of the chain: park it, reach it through the dock +
@@ -1089,11 +1085,10 @@ test('a retired request cannot touch the new session, and B gets a FRESH seat id
     // The same callId in B carries none of A's settled answers.
     for (const event of questionToolEvents('call-b3-cross', 'the recorded timeout payload')) harness.route(event as never)
     harness.surface.paintNow()
-    await new Promise(resolve => setTimeout(resolve, 150))
+    await waitFor(() => frameStrings(harness.tern.frames).includes('the recorded timeout payload'),
+      'the current Session row carries its own recorded result')
     assert.equal(frameStrings(harness.tern.frames).some(text => text.includes('ANS-ONLY-IN-A')), false,
       "another session's settled answers never reach this session's row")
-    assert.ok(frameStrings(harness.tern.frames).includes('the recorded timeout payload'),
-      'the row falls back to its own recorded result')
   } finally {
     await harness.dispose()
   }
@@ -1335,11 +1330,12 @@ test('an OPENING target\'s flow is admitted, survives the ordinary reconcile, an
       'the opening target\'s request IS admitted (a tentative opening is not a replacement)')
 
     // The ordinary activity poll must NOT treat the opening target as replaced.
+    const withdrawalsBefore = harness.withdrawalBatches.length
     harness.surface.reconcileInteractionPresentation()
-    // Give any (possibly coalesced) withdrawal frame its chance to land: the
-    // negative must rest on the AUTHORITATIVE wire fact — no withdrawal frame was
-    // ever committed — never on a timing artifact.
-    await new Promise<void>(resolve => { setTimeout(resolve, 100) })
+    // The actual presenter receives the synchronous withdrawal batch before
+    // SDK frame coalescing. No opening lifetime may be in that batch.
+    assert.equal(harness.withdrawalBatches.slice(withdrawalsBefore).reduce((sum, count) => sum + count, 0), 0,
+      'ordinary reconciliation withdraws no opening-target lifetime')
     assert.equal(harness.surface.openingJournal.isOpening('session-target'), true, 'the journal is still opening it')
     assert.equal(
       harness.tern.ops().some(op => op[0] === 'del' && /^layer\.modal-/u.test(String(op[1]))), false,
@@ -1354,6 +1350,8 @@ test('an OPENING target\'s flow is admitted, survives the ordinary reconcile, an
     harness.surface.reconcileInteractionPresentation()
     await waitFor(() => liveOverlays(harness.tern.ops()).length === 0,
       'the rolled-back target\'s flow is retired by the ordinary pass')
+    assert.equal(harness.withdrawalBatches.slice(withdrawalsBefore).reduce((sum, count) => sum + count, 0), 1,
+      'rollback withdraws exactly the previously admitted lifetime')
     assert.equal(settledAs, undefined, 'the presentation-only retirement settles nothing')
 
     abort.abort()
@@ -1889,11 +1887,9 @@ test('NATIVE chain: a timed Host Question parks, reopens through Alt+Q and answe
     }).then(value => value, (error: unknown) => error)
     await nativeFormOf(harness, 'the timed native form opened')
     assert.ok(harness.tern.output.text().includes('Foreground wait'), 'the real countdown status is rendered')
-    // The Host's own deadline window: `remainingMs` is 150, so this wait is the
-    // real timed wait elapsing before the Host records its timeout bookkeeping.
-    await new Promise(resolve => setTimeout(resolve, 1_200))  // reason: the Host deadline window elapsing
-    harness.plane.markContinued('call-native-timed', [{ id: 'q-t', question: 'Pick', options: [{ label: 'A' }, { label: 'B' }] }])
+    // Wait for the real timeout result before publishing the Host's continued fact.
     assert.equal((await delivered as { code?: string }).code, 'ASK_TIMED_OUT')
+    harness.plane.markContinued('call-native-timed', [{ id: 'q-t', question: 'Pick', options: [{ label: 'A' }, { label: 'B' }] }])
     await waitFor(() => harness.tern.output.text().includes('The Agent continued'), 'the continued form was offered', 8_000)
     const offered = await nativeFormOf(harness, 'the offered late-answer form is native')
     // One pick, then park: the draft belongs to the controller, not the client.
