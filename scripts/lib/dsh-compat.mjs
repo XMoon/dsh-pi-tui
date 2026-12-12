@@ -17,6 +17,11 @@ export const COMPAT_MATRIX = JSON.parse(
   readFileSync(join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'src', 'dsh-compat-matrix.json'), 'utf8'),
 )
 
+/** The published compatibility range, shared by the manifest and packed gates. */
+export function currentDshWindow(matrix = COMPAT_MATRIX) {
+  return `>=${matrix.matrix.at(-1).dshFrom} <${matrix.current.dshBefore}`
+}
+
 /** Resolve the exact published DSH pins qualified by this checkout's TUI line.
  * Fresh Profile's CI matrix and its CLI use this same authority. */
 export function currentDshQualification(matrix = COMPAT_MATRIX) {

@@ -6,7 +6,7 @@ import { test } from 'vitest'
 
 import { evaluatePluginCompatibility } from '@deepseek-ai/dsh-app-boot'
 
-import { COMPAT_MATRIX } from '../../scripts/lib/dsh-compat.mjs'
+import { COMPAT_MATRIX, currentDshWindow } from '../../scripts/lib/dsh-compat.mjs'
 
 const packageJson = JSON.parse(readFileSync(join(process.cwd(), 'package.json'), 'utf8'))
 // The support floor is the newest matrix row's `dshFrom` — the boundary below
@@ -15,7 +15,9 @@ const packageJson = JSON.parse(readFileSync(join(process.cwd(), 'package.json'),
 // deliberately not consulted here, so a floor move and a target move stay
 // separate decisions.
 const supportedFloor = COMPAT_MATRIX.matrix.at(-1).dshFrom
-const expectedWindow = `>=${supportedFloor}`
+const expectedWindow = currentDshWindow()
+const ceiling = COMPAT_MATRIX.current.dshBefore
+const nextCore = semver.parse(ceiling).version.split('-')[0]
 const expectedDevVersion = Object.entries(packageJson.devDependencies ?? {})
   .find(([name]) => name.startsWith('@deepseek-ai/dsh'))?.[1]
 const expectedNpmTarget = process.env.DSH_NPM_VERIFY_TARGET ?? expectedDevVersion
@@ -25,7 +27,7 @@ const dshPeerEntries = Object.entries(packageJson.peerDependencies ?? {})
 // This is a package-family contract, not a string-only policy check. The
 // boundary assertions use npm's semver evaluator so prerelease behavior is
 // tested with the same range semantics consumers use.
-test('all DSH runtime peers use the published npm lower bound', () => {
+test('all DSH runtime peers enforce the published compatibility window', () => {
   assert.ok(dshPeerEntries.length > 0, 'the bundle must declare DSH runtime peers')
   for (const [name, range] of dshPeerEntries) {
     assert.equal(range, expectedWindow, name)
@@ -35,23 +37,27 @@ test('all DSH runtime peers use the published npm lower bound', () => {
   assert.equal(semver.satisfies(supportedFloor, expectedWindow), true)
   assert.equal(semver.satisfies(below, expectedWindow), false)
   assert.equal(semver.satisfies(`${floor.major}.${floor.minor}.${floor.patch}`, expectedWindow), true)
-  assert.equal(semver.satisfies(`${floor.major}.${floor.minor}.${floor.patch + 1}`, expectedWindow), true)
-  assert.equal(semver.satisfies(`${floor.major}.${floor.minor}.${floor.patch + 1}-alpha.1`, expectedWindow), false)
+  for (const version of [ceiling, `${nextCore}-alpha.1`, nextCore, `${floor.major}.${floor.minor + 1}.0-rc.1`]) {
+    assert.equal(semver.satisfies(version, expectedWindow), false, version)
+  }
 })
 
-test('engines.dsh restates the matrix support floor and the official evaluator enforces it', () => {
+test('engines.dsh restates the matrix window and the official evaluator enforces it', () => {
   const engines = packageJson.engines
   assert.ok(engines !== null && typeof engines === 'object' && !Array.isArray(engines),
     'package.json engines must be an object')
   assert.equal(typeof engines.node, 'string', 'the existing Node engine requirement must stay declared')
-  assert.equal(engines.dsh, expectedWindow, 'engines.dsh must equal the matrix support floor')
+  assert.equal(engines.dsh, expectedWindow, 'engines.dsh must equal the matrix support window')
 
   // The official app-boot evaluator — never a local classifier — decides the
   // runtime contract: an own `engines.dsh` range decides alone (peer ranges are
   // ignored) and prereleases participate in the range.
   assert.equal(evaluatePluginCompatibility(packageJson, {}, supportedFloor), undefined,
     `the official evaluator must admit its own floor ${supportedFloor}`)
-  for (const rejected of [COMPAT_MATRIX.matrix.at(-2).versions.at(-1)]) {
+  for (const version of COMPAT_MATRIX.matrix.at(-1).versions) {
+    assert.equal(evaluatePluginCompatibility(packageJson, {}, version), undefined, version)
+  }
+  for (const rejected of [COMPAT_MATRIX.matrix.at(-2).versions.at(-1), ceiling, `${nextCore}-alpha.1`, nextCore, `${semver.major(ceiling)}.${semver.minor(ceiling) + 1}.0-rc.1`]) {
     const issue = evaluatePluginCompatibility(packageJson, {}, rejected)
     assert.notEqual(issue, undefined, `the official evaluator must reject ${rejected}`)
     assert.deepEqual(Object.keys(issue.requirements), ['engines.dsh'],

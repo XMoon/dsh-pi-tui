@@ -11,7 +11,7 @@ import { COMPAT_MATRIX, dshInstallTarget, matrixUpgradeCommandError } from '../.
 const bundleVersion = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8')).version
 /** The notice lines the boundary accepts, derived from the compat matrix the
  * same way the smoke derives them (floor and recovery target included). */
-const floorVersion = COMPAT_MATRIX.matrix[COMPAT_MATRIX.matrix.length - 1].dshFrom
+const requirement = COMPAT_MATRIX.current.requires
 const upgradeCommand = COMPAT_MATRIX.current.upgradeCommand
 
 test('runtime boundary rejects explicit and discovered symlinked candidates', (t) => {
@@ -48,7 +48,7 @@ test('the recommended upgrade command installs the exact matrix target', () => {
 
 test('runtime boundary accepts the recommended npm advisory notice', () => {
   const output = [
-    `dsh-pi-tui v${bundleVersion} requires DeepSeek Harness ${floorVersion} or later,`,
+    `dsh-pi-tui v${bundleVersion} requires ${requirement},`,
     'but this installation is running dsh 0.1.1-rc.2.',
     'Upgrade DeepSeek Harness:',
     `  ${upgradeCommand}`,
@@ -61,7 +61,7 @@ test('runtime boundary rejects a stale candidate bundle-version label', () => {
   // The real smoke passes the candidate tarball's version: a packed bundle
   // built before a version bump must fail instead of passing silently.
   const output = [
-    `dsh-pi-tui v0.0.1 requires DeepSeek Harness ${floorVersion} or later,`,
+    `dsh-pi-tui v0.0.1 requires ${requirement},`,
     'but this installation is running dsh 0.1.1-rc.2.',
     'Upgrade DeepSeek Harness:',
     `  ${upgradeCommand}`,

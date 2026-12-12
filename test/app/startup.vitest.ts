@@ -5,7 +5,7 @@
  * concurrent Loader ordering a hard startup contract. The recommended published
  * upgrade target (and its native install scripts) follows the shared compat
  * matrix, so the recovery target may be newer than the floor. Future runtime
- * lines are not rejected without evidence of a break. `--help` stays available
+ * lines outside the declared compatibility window receive recovery guidance. `--help` stays available
  * on any harness (the action never runs).
  * @module @xmoon76/dsh-pi-tui/startup.vitest
  */
@@ -209,8 +209,8 @@ test('the intermediate 0.2.1-rc.1 release is REFUSED at runtime with no TUI pair
   }
 })
 
-test('the published floor and future stable lines start normally', (t) => {
-  for (const version of ['0.2.2-rc.3', '0.2.2', '0.2.3']) {
+test('the published floor and the rest of its supported release family start normally', (t) => {
+  for (const version of ['0.2.2-rc.3', '0.2.2-rc.5', '0.2.2']) {
     const life = testLifecycle({ after: t.onTestFinished })
     const launcher = fakeLauncher(life, version)
     try {
@@ -393,8 +393,15 @@ test('harnessCompatEntryFor follows the official DSH tag matrix below the publis
     'the rc.2 row is below the published floor and claims no TUI')
   assert.equal(harnessCompatEntryFor('0.2.2-rc.1')?.fallbackTui, '0.5.6', 'the previous rc.1 line keeps its published pairing')
   assert.equal(harnessCompatEntryFor('0.2.2'), undefined, 'the stable line above the floor is supported')
-  assert.equal(harnessCompatEntryFor('0.2.3'), undefined)
-  assert.equal(harnessCompatEntryFor('1.0.0'), undefined)
+  for (const version of ['0.2.3-0', '0.2.3-alpha.1', '0.2.3-alpha.4', '0.2.3', '0.3.0-rc.1', '1.0.0']) {
+    const entry = harnessCompatEntryFor(version)
+    assert.ok(entry !== undefined, version)
+    assert.equal(entry.fallbackTui, undefined)
+    const message = incompatibleHarnessMessage(version, entry, 'tui-custom')
+    assert.ok(message.includes(EXPECTED_REQUIREMENT), version)
+    assert.ok(message.includes(EXPECTED_UPGRADE), version)
+    assert.match(message, /Install the recommended DeepSeek Harness version:/u)
+  }
 })
 
 // ── the temporary model-listing log interception ─────────────────────────

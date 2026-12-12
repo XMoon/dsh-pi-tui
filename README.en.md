@@ -21,7 +21,7 @@ English | [简体中文](README.md)
 
 ### Stable / latest
 
-**0.5.9 is the stable release described by this README (npm `@latest`).** The recommended DSH pairing is **0.2.2-rc.5**. Install DeepSeek Harness first, then the TUI bundle into the `pi-tui` profile:
+**0.6.0 is the stable release described by this README (npm `@latest`).** The recommended DSH pairing is **0.2.2-rc.5**. Install DeepSeek Harness first, then the TUI bundle into the `pi-tui` profile:
 
 ~~~sh
 npm install -g --allow-scripts=@deepseek-ai/dsh-subprocess-local,koffi,node-pty @deepseek-ai/dsh@0.2.2-rc.5
@@ -29,25 +29,25 @@ dsh plugin --profile pi-tui -- add @xmoon76/dsh-pi-tui@latest
 dsh --profile pi-tui
 ~~~
 
-### Exact version pairing (0.5.9)
+### Exact version pairing (0.6.0)
 
-**0.5.9 requires Node.js ≥24.9.0 and DSH ≥0.2.2-rc.3. DSH 0.2.2-rc.5 is recommended** (the exact qualification target for this release). For a reproducible installation, pin both package versions:
+**0.6.0 requires Node.js ≥24.9.0 and DSH `>=0.2.2-rc.3 <0.2.3-0`. DSH 0.2.2-rc.5 is recommended** (the exact qualification target for this release). For a reproducible installation, pin both package versions:
 
 ~~~sh
 npm install -g --allow-scripts=@deepseek-ai/dsh-subprocess-local,koffi,node-pty @deepseek-ai/dsh@0.2.2-rc.5
-dsh plugin --profile pi-tui -- add @xmoon76/dsh-pi-tui@0.5.9
+dsh plugin --profile pi-tui -- add @xmoon76/dsh-pi-tui@0.6.0
 dsh --profile pi-tui
 ~~~
 
 | TUI | DSH | Status |
 |---|---|---|
-| `0.5.9` | `>=0.2.2-rc.3`; recommended `0.2.2-rc.5` | **This release** |
+| `0.6.0` | `>=0.2.2-rc.3 <0.2.3-0`; recommended `0.2.2-rc.5` | **This release** |
 | `0.5.6` | `0.2.2-rc.1` | Historical compatible release |
 | `0.5.5` | `0.2.1-rc.5` | Historical compatible release |
 
 **Fresh install:** The DSH plugin command above installs the TUI without manually adding `@deepseek-ai/dsh-client-store`, `zustand` or `immer`. A failed Daemon Client startup reports its own `$DSH_HOME/logs/pi-tui-client/startup-*.log` file; `daemon logs` covers Host logs only.
 
-**Upgrade precaution:** Before changing the DSH Runtime, finish in-flight Turns/Jobs, stop the previous Host and back up Profiles, Sessions and required data. Cross-DSH schema downgrade in place is not guaranteed. Do not pair 0.5.9 with rc.2 or earlier. See the [compatibility guide](docs/guides/dsh-compatibility.md) for historical pairs and recovery.
+**Upgrade precaution:** Before changing the DSH Runtime, finish in-flight Turns/Jobs, stop the previous Host and back up Profiles, Sessions and required data. Cross-DSH schema downgrade in place is not guaranteed. Do not pair 0.6.0 with rc.2 or earlier, or the 0.2.3 and newer families (including prereleases). See the [compatibility guide](docs/guides/dsh-compatibility.md) for historical pairs and recovery.
 
 ### Next / npm line (validation)
 

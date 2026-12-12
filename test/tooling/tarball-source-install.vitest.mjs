@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
 import { test } from 'vitest'
 
-import { COMPAT_MATRIX } from '../../scripts/lib/dsh-compat.mjs'
+import { currentDshWindow } from '../../scripts/lib/dsh-compat.mjs'
 import { isInside } from '../../scripts/tarball-smoke.mjs'
 import { testLifecycle } from '../support/temp-lifecycle.ts'
 
@@ -39,7 +39,7 @@ test('source CLI selection refuses skipped installs and malformed distributions'
     name: '@xmoon76/dsh-pi-tui',
     version: '0.0.0-test',
     private: false,
-    engines: { dsh: `>=${COMPAT_MATRIX.matrix.at(-1).dshFrom}` },
+    engines: { dsh: currentDshWindow() },
   })
   tarPackage(valid, 'cli.tgz', { name: DSH_CLI, version: VERSION })
   writeFileSync(join(valid, 'dsh-source-distribution.json'), JSON.stringify({

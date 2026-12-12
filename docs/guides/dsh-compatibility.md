@@ -11,7 +11,7 @@ READMEs and release notes.
 
 | Fact | Owner |
 |---|---|
-| Published TUI identity, runtime peer ranges, `engines.dsh` floor | `package.json` (the packed manifest carries the same values) |
+| Published TUI identity, runtime peer ranges, `engines.dsh` window | `package.json` (the packed manifest carries the same values) |
 | Current DSH target and recommended upgrade command, the historical/compatible DSH rows | `src/dsh-compat-matrix.json` (`current`, `matrix`, `floor`) |
 | Tracked development mode for a branch | `test/compat/dsh-mode.json` |
 | Project DSH CLI executable and version | `mise.toml` template + `mise.lock`; the exact version comes from the `@deepseek-ai/dsh-agent` devDependency |
@@ -43,12 +43,15 @@ DSH/TUI pairing is evaluated with npm/node-semver rules plus the official
 - `engines.dsh` is preferred by DSH over peer ranges and is evaluated with
   prereleases included, so it can accept a later prerelease of a different
   release tuple that npm's peer rule excludes. Range equality with the floor
-  does not by itself qualify every such prerelease.
+  does not by itself qualify every such prerelease. To exclude a whole newer
+  release family (including prereleases), use an exclusive upper comparator
+  with its lowest prerelease, e.g. `<X.Y.Z-0`.
 - Never widen a pairing from a package peer lower bound alone. A matrix row
   without a `tui` value means no released TUI supports that DSH range.
 - The floor and the recommended target are deliberately distinct values. A
-  floor move belongs in the matrix row, the peer ranges and `engines.dsh`
-  together; the peer-window tooling test rejects a partial move. The
+  window change belongs in the matrix (the current row and its exclusive
+  upper bound), the peer ranges and `engines.dsh` together; the peer-window
+  tooling test rejects a partial move. The
   recommended upgrade command is a separate matrix field and must carry the
   converged native-script allow list.
 
