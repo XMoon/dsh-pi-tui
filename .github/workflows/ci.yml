@@ -44,13 +44,9 @@ concurrency:
 
 # PARTIAL RE-RUNS. GitHub's "Re-run failed jobs" re-executes only the failed
 # jobs (and their downstream dependents) of the SAME run: the successful jobs
-# and their artifacts are kept, so one recovered aggregate can mix an earlier
-# attempt's shard evidence with a newer attempt's. Every artifact therefore
-# keeps a STABLE name and uploads with `overwrite: true`: a re-executed
-# producer replaces its own artifact instead of failing on the name, and the
-# downstream jobs still see one artifact per name. Nothing here trusts an
-# artifact id or a name alone — the aggregate re-proves run id, checkout SHA,
-# bounded attempts, partition and applied parameters from the CONTENT.
+# and their artifacts are kept. Every artifact keeps a stable name and
+# uploads with `overwrite: true`; consumers re-prove the build or candidate
+# identity before using it.
 
 jobs:
   # ---------------------------------------------------------------------------
@@ -68,10 +64,7 @@ jobs:
       source_ref: ${{ steps.context.outputs.source_ref }}
       source_expected_version: ${{ steps.context.outputs.source_expected_version }}
       fresh_profile_matrix: ${{ steps.context.outputs.fresh_profile_matrix }}
-      # The accelerated DAG's shape, resolved and validated ONCE here. No
-      # consumer reads `vars.*` directly: a matrix built from one value and
-      # an aggregate from another would disagree about what "all shards"
-      # means, and nothing in the run would say so.
+      # The native Product matrix shape is resolved and validated once here.
       shard_total: ${{ steps.context.outputs.shard_total }}
       shards: ${{ steps.context.outputs.shards }}
       max_parallel: ${{ steps.context.outputs.max_parallel }}
@@ -477,7 +470,7 @@ jobs:
   # There is ONE physical pack entry (`pnpm pack:artifact`): it reads the
   # current build output and assembles the tgz with no lifecycle hooks. The
   # work around it is explicit and individually blocking: ONE build, ONE
-  # typecheck, N product shards joined by an aggregate proof, a candidate pack
+  # typecheck, N native product shards, a candidate pack
   # that runs no lifecycle, and a qualification that runs the eight
   # packed-artifact smokes against the exact candidate. See
   # `docs/guides/releasing.md`.
@@ -618,8 +611,7 @@ jobs:
         run: pnpm typecheck:bundle
 
   # ---------------------------------------------------------------------------
-  # THE PRODUCT SHARDS: Node's own `--test-shard`, so the partition is
-  # disjoint by construction and the aggregate only has to PROVE it.
+  # THE PRODUCT SHARDS: Vitest owns discovery and the native partition.
   # ---------------------------------------------------------------------------
   product-shard:
     name: Product shard ${{ matrix.shard }}/${{ needs.dsh-context.outputs.shard_total }}
@@ -640,8 +632,6 @@ jobs:
         shard: ${{ fromJSON(needs.dsh-context.outputs.shards) }}
     env:
       DSH_MODE: ${{ needs.dsh-context.outputs.mode }}
-      DSH_TEST_JSONL: ${{ github.workspace }}/diagnostics/cases.jsonl
-      DSH_TEST_EFFECTIVE_JSON: ${{ github.workspace }}/diagnostics/effective-params.json
 
     steps:
       - name: Checkout
@@ -685,155 +675,14 @@ jobs:
       - name: Run this shard
         env:
           DSH_ACCEPTED_SKIPS_FILE: scripts/ci-accepted-skips.txt
+          PRODUCT_WORKERS: ${{ needs.dsh-context.outputs.test_concurrency }}
         run: |
           set -euo pipefail
-          mkdir -p diagnostics
-          start=$(date +%s)
+          WORKER_ARGS=()
+          if [ "$PRODUCT_WORKERS" != "default" ]; then WORKER_ARGS+=(--maxWorkers="$PRODUCT_WORKERS"); fi
           node scripts/run-test-lane.mjs product \
             --shard=${{ matrix.shard }}/${{ needs.dsh-context.outputs.shard_total }} \
-            --test-concurrency=${{ needs.dsh-context.outputs.test_concurrency }}
-          end=$(date +%s)
-          node scripts/runner-spec.mjs \
-            --wall-clock-seconds "$((end - start))" \
-            --out diagnostics/runner-spec.json
-
-      - name: Require this shard's diagnostics
-        # A SUCCESSFUL shard that produced no provenance must not be able to
-        # let the aggregate reuse a stale same-name artifact from an earlier
-        # attempt: all three files are what prove THIS attempt ran its shard.
-        # A FAILED shard is exempt on purpose — its partial records are the
-        # diagnosis the aggregate needs, and the matrix result already rejects
-        # it. `success()` is GitHub's default for a step; it is written out so
-        # the success-only scope is explicit next to the always() upload.
-        if: success()
-        run: |
-          set -euo pipefail
-          for file in diagnostics/cases.jsonl diagnostics/runner-spec.json diagnostics/effective-params.json; do
-            if [ ! -f "$file" ]; then
-              echo "the shard succeeded without $file: its evidence is incomplete" >&2
-              exit 1
-            fi
-          done
-
-      - name: Upload this shard's records
-        # A failed test run must still deliver its RECORDS: the aggregate is
-        # what decides, and an aggregate with no records cannot tell "the
-        # shard failed" from "the shard never ran".
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: product-shard-${{ matrix.shard }}-node24
-          path: diagnostics
-          if-no-files-found: warn
-          # The SHARD SLOT, never the attempt, is the artifact identity: a
-          # re-run of this shard replaces this name, while the shards that were
-          # not re-run keep their earlier artifact. An attempt suffix would
-          # leave two directories for one slot in the aggregate.
-          overwrite: true
-          retention-days: 3
-
-  # ---------------------------------------------------------------------------
-  # THE AGGREGATE: the proof that the shards cover the residual Node cohort,
-  # and that each ran the shard it claims.
-  #
-  # `if: always()` so a FAILED or CANCELLED shard still produces a report — the
-  # report then says why the set is invalid, instead of the aggregate being
-  # skipped and the downstream jobs silently having no proof.
-  # ---------------------------------------------------------------------------
-  aggregate:
-    name: Aggregate the shards
-    needs:
-      - dsh-context
-      - product-shard
-    if: ${{ always() }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v7
-        with:
-          node-version: '24'
-          package-manager-cache: false
-
-      - name: Download every shard's records
-        uses: actions/download-artifact@v8
-        with:
-          pattern: product-shard-*
-          path: shards
-
-      - name: Require every shard job to have SUCCEEDED
-        env:
-          SHARD_RESULT: ${{ needs.product-shard.result }}
-        run: |
-          set -euo pipefail
-          # A green aggregate must never hide a failed shard. The matrix
-          # result is the authority for "the job ran and passed"; the record
-          # checks below prove the residual Node partition. Native Product uses the
-          # native shard exit and skip policy in the same matrix job.
-          if [ "$SHARD_RESULT" != "success" ]; then
-            echo "the product shard matrix result is '$SHARD_RESULT', not 'success'" >&2
-            exit 1
-          fi
-
-      - name: Prove the residual Node Product partition
-        env:
-          DSH_EXPECTED_RUN_ID: ${{ github.run_id }}
-          DSH_EXPECTED_RUN_ATTEMPT: ${{ github.run_attempt }}
-          # What the run CLAIMS it applied. The runner records what it
-          # actually put on the child's command line, and `verify-shards`
-          # compares the two: an argument accepted and then dropped is not
-          # hypothetical — five CI runs were once reported as a concurrency
-          # comparison while every one of them ran at Node's default.
-          DSH_EXPECTED_CONCURRENCY: ${{ needs.dsh-context.outputs.test_concurrency }}
-          # WHICH skip reasons are legitimate in this environment. This is a
-          # qualification boundary, not a count: it does not change when the
-          # number of tests changes, and it is what stops a case from quietly
-          # skipping itself for a reason nobody agreed to.
-          DSH_ACCEPTED_SKIPS_FILE: scripts/ci-accepted-skips.txt
-        run: |
-          set -euo pipefail
-          # What this proves, unconditionally: the shards are a PARTITION of
-          # the residual Node cohort (every file exactly once, no file twice), every case's
-          # outcome is one the qualification accepts, zero cases failed or
-          # were cancelled, every reported file contributed cases, and the
-          # identity and applied parameters are THIS run's.
-          #
-          # There is deliberately NO committed case or skip COUNT here. A
-          # hand-maintained total is a measurement device, not a delivery
-          # gate: it would have to be edited by every commit that adds a test,
-          # so an ordinary PR would fail the build for doing the right thing —
-          # and it would still not prove anything the partition does not.
-          # The totals ARE reported in `aggregate.json`, so a deliberate
-          # measurement can read them; they are not compared to a constant.
-          # A case count catches MORE than these checks do — one test that
-          # disappeared from a file that still runs others — and the two are
-          # not equivalent. It is still not here: the number would have to be
-          # edited by every commit that adds a test, which fails an ordinary
-          # PR for doing the right thing. That gap is a deliberate trade, not
-          # a claim that structure proves a total.
-          DSH_EXPECTED_SHA="$(git rev-parse HEAD)"
-          export DSH_EXPECTED_SHA
-          node scripts/verify-shards.mjs \
-            --shards shards \
-            --total "${{ needs.dsh-context.outputs.shard_total }}" \
-            --effective-config "${{ needs.dsh-context.outputs.effective_config }}" \
-            --out aggregate.json
-
-      - name: Upload the aggregate report
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: dsh-pi-tui-aggregate
-          path: aggregate.json
-          if-no-files-found: warn
-          overwrite: true
-          retention-days: 3
+            "${WORKER_ARGS[@]}"
 
   # ---------------------------------------------------------------------------
   # THE CANDIDATE: the package built from the SAME verified build through the
@@ -1456,7 +1305,7 @@ jobs:
   # ---------------------------------------------------------------------------
   # THE QUALIFIED ARTIFACT.
   #
-  # It is produced HERE, and only here: after the shard aggregate proved the
+  # It is produced HERE, and only here: after the Product matrix proved the
   # coverage, the typecheck passed, the candidate was packed from the verified
   # build, the eight smokes and the leak gate passed against that exact
   # tarball, AND every downstream gate succeeded.
@@ -1474,7 +1323,6 @@ jobs:
       - build
       - typecheck
       - product-shard
-      - aggregate
       - candidate
       - qualify
       - fresh-profile
@@ -1535,7 +1383,6 @@ jobs:
             --phase "build=${{ needs.build.result }}" \
             --phase "typecheck=${{ needs.typecheck.result }}" \
             --phase "product-shard=${{ needs.product-shard.result }}" \
-            --phase "aggregate=${{ needs.aggregate.result }}" \
             --phase "candidate=${{ needs.candidate.result }}" \
             --phase "qualify=${{ needs.qualify.result }}" \
             --phase "fresh-profile=${{ needs['fresh-profile'].result }}" \
@@ -1600,7 +1447,6 @@ jobs:
       - build
       - typecheck
       - product-shard
-      - aggregate
       - candidate
       - qualify
       - fresh-profile
@@ -1661,7 +1507,6 @@ jobs:
             --phase "build=${{ needs.build.result }}" \
             --phase "typecheck=${{ needs.typecheck.result }}" \
             --phase "product-shard=${{ needs['product-shard'].result }}" \
-            --phase "aggregate=${{ needs.aggregate.result }}" \
             --phase "candidate=${{ needs.candidate.result }}" \
             --phase "qualify=${{ needs.qualify.result }}" \
             --phase "fresh-profile=${{ needs['fresh-profile'].result }}" \

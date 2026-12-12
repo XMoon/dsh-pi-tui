@@ -142,7 +142,7 @@ test('Fresh Profile platform matrix derives DSH versions from the current compat
 // them is silent: a run that says "4 shards, concurrency 8" and actually ran
 // one shard at Node's default still produces a complete-looking report. So
 // each variable is resolved ONCE here, validated, and handed to the matrix,
-// the runner and the aggregate as one record.
+// the native matrix runner and summary as one record.
 // ---------------------------------------------------------------------------
 
 test('an ABSENT or EMPTY variable is the measured default, not zero', () => {

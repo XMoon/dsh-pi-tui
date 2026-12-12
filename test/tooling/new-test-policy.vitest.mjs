@@ -2,7 +2,7 @@
  * The New Test Policy's OBJECTIVE guard: the rules that can be checked
  * without a human judgement.
  *
- * The policy (`docs/guides/testing.md`) has six rules. Most of them are
+ * The policy (`docs/guides/testing.md`) has seven rules. Most of them are
  * review judgements — Contract First, Evidence Integrity, Ownership
  * First's judgement half, and Rule 4's narrow-fake rule (whether a fake
  * exposes more capability than its consumer USES depends on what the test is
@@ -11,15 +11,8 @@
  *
  * This suite proves the parts that ARE decidable:
  *
- *   - Rule 6 (Discoverability): synthetic test placement reaches the lane and
- *     verification entry point that owns it;
  *   - Rule 5 (Deterministic Async Testing): a fixed sleep must be either
  *     bounded by a named constant or carry a stated reason.
- *
- * It also runs the SYNTHETIC placement the policy's acceptance requires: a
- * new Domain test, a new Integration test and a new Tooling test are
- * placed in an ISOLATED root, and the policy's own rules must place them in
- * the right lane and find them in the right verification entry point.
  *
  * @module @xmoon76/dsh-pi-tui/test/tooling/new-test-policy.vitest
  */
@@ -30,9 +23,8 @@ import { join } from 'node:path'
 import { test } from 'vitest'
 import { testLifecycle } from '../support/temp-lifecycle.ts'
 
-import { discoverOrdinaryTestFiles, discoverTestFiles, resolveLane } from '../../scripts/test-discovery.mjs'
+import { discoverOrdinaryTestFiles } from '../../scripts/test-discovery.mjs'
 import { fixedWaitHelpers, fixedWaitsOf } from '../../scripts/fixed-wait-helpers.mjs'
-import { LANES } from '../../scripts/test-lanes.mjs'
 
 const REPO_ROOT = join(import.meta.dirname, '..', '..')
 const TEST_ROOT = join(REPO_ROOT, 'test')
@@ -86,22 +78,7 @@ test('the fixed-wait baseline does not reference missing files', () => {
   )
 })
 
-// ── The synthetic placement the policy's acceptance requires ───────────────
-
-/**
- * An ISOLATED test root: a disposable directory that mirrors the shape of
- * the real test tree.
- *
- * The synthetic tests must NOT be written into the REAL test tree. The
- * discovery rule, the lane resolution and the production-read guard all
- * scan the real tree at RUN time, so a synthetic file living there would be
- * picked up by a CONCURRENT runner (the product lane, the benchmark, the
- * guard itself) and would pollute the test set it discovers. The cleanup
- * that removes the file later cannot undo another process's discovery.
- *
- * The rules under test take the test root as a parameter, so the synthetic
- * placement is verified against a disposable root instead.
- */
+// Isolated inputs for the static fixed-wait checks.
 function isolatedTestRoot(t) {
   const root = testLifecycle({ after: t.onTestFinished }).tempDir('dsh-policy-probe-')
   for (const directory of ['domain', 'integration', 'tooling', 'architecture', 'support']) {
@@ -109,38 +86,6 @@ function isolatedTestRoot(t) {
   }
   return root
 }
-
-test('a new Domain, Integration and Tooling test land in the right lane', async (t) => {
-  // The policy's own acceptance: a new test in each ownership area must be
-  // PLACED correctly, DISCOVERED, and reach the right verification entry
-  // point. The three files are created in an ISOLATED root, checked, and
-  // removed again — the real test tree is never touched.
-  const additions = [
-    { rel: 'domain/synthetic-policy-probe.test.ts', lane: 'product', suffix: '.test.ts' },
-    { rel: 'integration/synthetic-policy-probe.test.mjs', lane: 'product', suffix: '.test.mjs' },
-    { rel: 'tooling/synthetic-policy-probe.test.mjs', lane: 'tooling', suffix: '.test.mjs' },
-  ]
-  const root = isolatedTestRoot(t)
-  for (const addition of additions) {
-    const path = join(root, addition.rel)
-    mkdirSync(join(path, '..'), { recursive: true })
-    writeFileSync(path, `import test from 'node:test'\ntest('synthetic policy probe', () => {})\n`)
-  }
-
-  // 1. DISCOVERED: the new files are found by the discovery rule.
-  const discovered = discoverTestFiles(root, ['.test.ts', '.test.mjs'])
-  for (const addition of additions) {
-    assert.ok(discovered.includes(addition.rel), `${addition.rel} must be discovered`)
-  }
-
-  // 2. PLACED: each new file is owned by the lane its directory names.
-  for (const addition of additions) {
-    const lane = LANES[addition.lane]
-    const files = resolveLane(root, lane.patterns, lane.suffixes, lane.exclude ?? [])
-    assert.ok(files.includes(addition.rel),
-      `${addition.lane} must own ${addition.rel} in its executable file list`)
-  }
-})
 
 test('a NEW long wait through a shared helper is caught', (t) => {
   // The regression for the review finding: the guard must see a fixed wait
@@ -150,11 +95,11 @@ test('a NEW long wait through a shared helper is caught', (t) => {
   // The probe lives in an ISOLATED root: a synthetic file in the real
   // test tree would be discovered by a CONCURRENT runner.
   const root = isolatedTestRoot(t)
-  const probe = 'integration/synthetic-long-wait-probe.test.ts'
+  const probe = 'integration/synthetic-long-wait-probe.vitest.ts'
   const path = join(root, probe)
   mkdirSync(join(path, '..'), { recursive: true })
   writeFileSync(path, [
-    "import test from 'node:test'",
+    "import { test } from 'vitest'",
     "import { directSettle } from '../support/direct-tsp-fixture.ts'",
     '',
     "test('a synthetic long wait through the shared helper', async () => {",
@@ -174,11 +119,11 @@ test('a NEW long literal wait is caught', (t) => {
   // The same regression for the literal form, so both shapes are covered by
   // the same guard.
   const root = isolatedTestRoot(t)
-  const probe = 'integration/synthetic-literal-wait-probe.test.ts'
+  const probe = 'integration/synthetic-literal-wait-probe.vitest.ts'
   const path = join(root, probe)
   mkdirSync(join(path, '..'), { recursive: true })
   writeFileSync(path, [
-    "import test from 'node:test'",
+    "import { test } from 'vitest'",
     '',
     "test('a synthetic long literal wait', async () => {",
     '  await new Promise(resolve => setTimeout(resolve, 30_000))',

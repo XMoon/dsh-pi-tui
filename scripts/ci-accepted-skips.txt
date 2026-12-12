@@ -2,7 +2,7 @@
 #
 # One regular expression per line, matched against the reason a case states
 # for not running. A skip whose reason matches NONE of these FAILS the
-# aggregate, and so does a skip that states no reason at all.
+# Product run, and so does a skip that states no reason at all.
 #
 # This is a QUALIFICATION BOUNDARY, not a measurement: it says which reasons
 # are legitimate in this environment. It carries no count, and it does not

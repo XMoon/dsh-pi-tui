@@ -49,7 +49,6 @@ export const REQUIRED_PHASES = [
   'build',
   'typecheck',
   'product-shard',
-  'aggregate',
   'candidate',
   'qualify',
   'source-checks',

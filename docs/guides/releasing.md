@@ -291,10 +291,10 @@ Do not upload the candidate, a Profile or a Session directory alongside them.
 
 To recover a failed phase on the same candidate, use GitHub's **Re-run failed
 jobs** (`gh run rerun <RUN_ID> --failed`). Successful jobs and their artifacts
-are reused within that run only. The aggregate validates the actual run,
-checkout SHA, shard coverage, attempts and parameters; failed, missing or
-incompatible evidence cannot qualify a candidate. Qualification still runs
-its verdict after upstream failure and must pass before publication.
+are reused within that run only. Native Vitest partitions the Product project;
+each shard must succeed with the accepted skip policy and verify the shared
+build digest. Qualification checks the actual matrix result and candidate
+identity, and must pass before publication.
 
 For CI-equivalent dependency resolution, especially after dependency changes,
 run the frozen install before the verification gate:

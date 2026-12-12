@@ -1,19 +1,11 @@
 #!/usr/bin/env node
-/** Ordinary lane entry: native Vitest and residual Node cohorts.
- * Shared containment owns each direct child with raw argv.
- */
-import { execFileSync } from 'node:child_process'
-import { realpathSync, writeFileSync } from 'node:fs'
-import { dirname, join, resolve } from 'node:path'
-import { run } from 'node:test'
+/** Native ordinary test entry; the shared containment owner launches the CLI. */
+import { realpathSync } from 'node:fs'
+import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-
-import { resolveLane } from './test-discovery.mjs'
-import { LANES } from './test-lanes.mjs'
 import { runWithTempRoot } from './run-with-temp-root.mjs'
 
 const ROOT = realpathSync(resolve(dirname(fileURLToPath(import.meta.url)), '..'))
-const TEST_ROOT = join(ROOT, 'test')
 
 /**
  * Ambient terminal-identity variables describe the DEVELOPER's enclosing
@@ -49,233 +41,24 @@ export function sanitizeTestEnvironment(env = process.env) {
   return sanitized
 }
 
-/** A command's trimmed output, or null when it cannot be read. */
-function commandOutput(file, args) {
-  // A fixture repository copied out of a real checkout (the lane-runner tests
-  // build one under the disposable temp root) has no `.git` above it: the SHA
-  // is genuinely unavailable there, which is recorded as null instead of
-  // spraying git's diagnostic into the lane's stderr.
-  try {
-    return execFileSync(file, args, { encoding: 'utf8', cwd: ROOT, stdio: ['ignore', 'pipe', 'ignore'] }).trim()
-  } catch {
-    return null
-  }
-}
-
-/**
- * Parse the optional `--shard=<index>/<total>` argument.
- *
- * The shard is Node's OWN `--test-shard`: it partitions the test FILES it
- * is given, so the shards of one lane are disjoint by construction and the
- * union of all of them is the whole lane. The repository does not implement
- * its own partitioning — a second, divergent partitioner could disagree
- * with the runner about which file belongs where, and the aggregate would
- * then silently lose a file.
- *
- * @param {string[]} args - the command line arguments.
- * @returns {string|undefined} the Node shard argument, or undefined.
- */
-export function parseShard(args) {
-  const argument = args.find(entry => entry.startsWith('--shard='))
-  if (argument === undefined) return undefined
-  const value = argument.slice('--shard='.length)
-  const match = /^(\d+)\/(\d+)$/u.exec(value)
-  if (match === null) {
-    throw new Error(`the shard must be written as <index>/<total>, got: ${value}`)
-  }
-  const index = Number(match[1])
-  const total = Number(match[2])
-  if (total < 1) {
-    throw new Error(`the shard total must be at least 1, got: ${total}`)
-  }
-  if (index < 1 || index > total) {
-    throw new Error(`the shard index must be between 1 and ${total}, got: ${index}`)
-  }
-  return `${index}/${total}`
-}
-
-/**
- * Parse the optional `--test-concurrency=<n>` argument.
- *
- * The concurrency is Node's OWN `--test-concurrency`: it caps how many test
- * FILES the runner keeps in flight at once. It is passed straight through,
- * so the level that is measured is the level that runs.
- *
- * The DEFAULT level is expressed by NOT passing the flag at all: Node then
- * uses `os.availableParallelism()`, which is what the repository actually
- * runs. A level of `default` therefore means "no flag", not "the number of
- * CPUs".
- *
- * @param {string[]} args - the command line arguments.
- * @returns {string|undefined} the Node concurrency argument, or undefined.
- */
-export function parseConcurrency(args) {
-  const argument = args.find(entry => entry.startsWith('--test-concurrency='))
-  if (argument === undefined) return undefined
-  const value = argument.slice('--test-concurrency='.length)
-  if (value === 'default') return undefined
-  if (!/^\d+$/u.test(value)) {
-    throw new Error(`the test concurrency must be a whole number or "default", got: ${value}`)
-  }
-  const concurrency = Number(value)
-  if (concurrency < 1) {
-    throw new Error(`the test concurrency must be at least 1, got: ${concurrency}`)
-  }
-  return `--test-concurrency=${concurrency}`
-}
-
-
-/**
- * Experimental scheduling HINTS from one successful Node 24 CI run
- * (44336051574). They are not test ownership or discovery authority.
- * Unprofiled and newly added files use a 1-second scheduling estimate;
- * removed paths are ignored. Keep this small and remove it if CI does not
- * show a durable wall-clock improvement.
- */
-const PRODUCT_FILE_COST_SECONDS = new Map([
-  ['integration/cli-session-launcher.test.ts', 50.3],
-  ['app/runner-remote-presentation.test.ts', 11.9],
-])
-
-/**
- * Reorder the discovered product files before handing them to Node's NATIVE
- * index-modulo sharding. The lane's membership and the runner's shard option
- * are unchanged; this only balances historical scheduling hints.
- *
- * Native shards pick indices i % total, so bin capacities MUST match the
- * number of positions for each index. Without this cap, unequal bin lengths
- * would shift later files into the wrong shard during interleaving.
- *
- * @param {string[]} files - sorted, POSIX test-root-relative paths.
- * @param {number} total - native shard count.
- * @returns {string[]} complete deterministic permutation of the same files.
- */
-export function orderWeightedProductFiles(files, total) {
-  // CI admits at most four product shards. Larger native shard counts must not
-  // allocate one scheduling bin per requested slot (which may be enormous).
-  if (total === 1 || total > 4) return files
-  const weight = (file) => PRODUCT_FILE_COST_SECONDS.get(file) ?? 1
-  const ranked = [...files].sort((a, b) =>
-    weight(b) - weight(a) || (a < b ? -1 : a > b ? 1 : 0))
-  const bins = Array.from({ length: total }, () => [])
-  const capacities = bins.map((_, index) => Math.ceil((files.length - index) / total))
-  const loads = bins.map(() => 0)
-
-  for (const file of ranked) {
-    let target = -1
-    for (let index = 0; index < total; index += 1) {
-      if (bins[index].length >= capacities[index]) continue
-      if (target === -1 || loads[index] < loads[target]) target = index
-    }
-    bins[target].push(file)
-    loads[target] += weight(file)
-  }
-
-  const ordered = []
-  for (let offset = 0; ordered.length < files.length; offset += 1) {
-    for (const bin of bins) {
-      if (offset < bin.length) ordered.push(bin[offset])
-    }
-  }
-  return ordered
-}
-
-/**
- * The spawned lane leader: the complete file list stays in this process, never
- * on a Windows CreateProcessW command line. Node still owns native sharding.
- */
-async function runLaneChild(laneName, args) {
-  const lane = LANES[laneName]
-  const discovered = resolveLane(TEST_ROOT, lane.patterns, lane.suffixes, lane.exclude ?? [])
-  const shard = parseShard(args)
-  const ordered = laneName === 'product' && shard !== undefined
-    ? orderWeightedProductFiles(discovered, Number(shard.split('/')[1]))
-    : discovered
-  const relativeFiles = ordered.map(rel => join('test', rel))
-  const concurrency = parseConcurrency(args)
-  const options = {
-    files: relativeFiles,
-    // Node's programmatic API defaults to serial files. TRUE preserves the
-    // CLI default of running files up to the available parallelism.
-    concurrency: concurrency === undefined ? true : Number(concurrency.slice('--test-concurrency='.length)),
-    ...(shard === undefined ? {} : {
-      shard: { index: Number(shard.split('/')[0]), total: Number(shard.split('/')[1]) },
-    }),
-  }
-
-  // Record what the child actually hands to run(), not only what CI intended.
-  // The original effective-params.json fields remain the shard aggregate's
-  // contract; argvPrefix is now the fixed, short child invocation.
-  const effective = process.env.DSH_TEST_EFFECTIVE_JSON
-  if (effective !== undefined) {
-    writeFileSync(effective, `${JSON.stringify({
-      shard: shard ?? null,
-      testConcurrency: concurrency === undefined ? null : options.concurrency,
-      laneFileCount: relativeFiles.length,
-      argvPrefix: process.argv.slice(1),
-      nodeExecPath: process.execPath,
-      nodeVersion: process.version,
-      sha: commandOutput('git', ['rev-parse', 'HEAD']),
-      runId: process.env.GITHUB_RUN_ID ?? null,
-      runAttempt: process.env.GITHUB_RUN_ATTEMPT ?? null,
-    }, null, 2)}\n`)
-  }
-
-  // Load the reporter BEFORE starting any worker: its module initialization
-  // removes DSH_TEST_JSONL from the inherited environment so nested test runs
-  // cannot write into this run's case inventory.
-  const { default: reporter } = await import('./test-case-reporter.mjs')
-  const events = run(options)
-  // The run() API does not set the host process' failure exit code as the
-  // CLI does; a failing test must still fail the lane and its CI job.
-  events.on('test:fail', () => { process.exitCode = 1 })
-  events.on('error', (error) => {
-    console.error('[run-test-lane] test runner failed:', error)
-    process.exitCode = 1
-  })
-  await reporter(events, {})
-}
-
 async function main() {
-  const laneName = process.argv[2]
-  const args = process.argv.slice(3)
-  const lanes = [...Object.keys(LANES), 'tmux'].join(', ')
-  if (laneName === undefined) {
-    console.error(`usage: node scripts/run-test-lane.mjs <lane> [--shard=<index>/<total>] [--test-concurrency=<n>]\nlanes: ${lanes}`)
+  const [lane, ...args] = process.argv.slice(2)
+  if (!['product', 'tooling', 'tmux'].includes(lane)) {
+    console.error('usage: node scripts/run-test-lane.mjs <product|tooling|tmux> [Vitest run options]')
     return 2
   }
-  const env = sanitizeTestEnvironment(process.env)
-  if (laneName === 'tmux' || laneName === 'tooling' || laneName === 'product') {
-    // tmux's Unix socket lives in the owned root. Use the system short
-    // base, not an arbitrary ambient path that can overflow sun_path.
-    const tempBase = laneName === 'tmux' && process.platform !== 'win32' ? '/tmp' : undefined
-    const bin = fileURLToPath(new URL('./vitest.mjs', import.meta.resolve('vitest/package.json')))
-    const shard = parseShard(args)
-    const concurrency = parseConcurrency(args)
-    const spawnArgs = [bin, 'run', '--config', 'vitest.config.ts', '--project', laneName, '--passWithNoTests=false']
-    const nativeEnv = { ...env }
-    delete nativeEnv.DSH_TEST_JSONL
-    delete nativeEnv.DSH_TEST_EFFECTIVE_JSON
-    if (laneName === 'product' && env.DSH_ACCEPTED_SKIPS_FILE) {
-      spawnArgs.push('--reporter=default', '--reporter=./scripts/product-skip-reporter.mjs')
-    }
-    if (shard !== undefined) spawnArgs.push(`--shard=${shard}`)
-    if (concurrency !== undefined) {
-      delete nativeEnv.VITEST_MAX_WORKERS
-      spawnArgs.push(`--maxWorkers=${concurrency.slice('--test-concurrency='.length)}`)
-    }
-    const status = await runWithTempRoot(
-      { command: process.execPath, args: spawnArgs, shell: false },
-      { cwd: ROOT, env: nativeEnv, tempBase },
-    )
-    if (status !== 0 || laneName === 'tmux') return status
+  const env = sanitizeTestEnvironment()
+  const bin = fileURLToPath(new URL('./vitest.mjs', import.meta.resolve('vitest/package.json')))
+  const spawnArgs = [bin, 'run', '--config', 'vitest.config.ts', '--project', lane, ...args, '--passWithNoTests=false']
+  if (lane === 'product' && env.DSH_ACCEPTED_SKIPS_FILE) {
+    spawnArgs.push('--reporter=default', '--reporter=./scripts/product-skip-reporter.mjs')
   }
-  if (!Object.hasOwn(LANES, laneName)) {
-    console.error(`unknown test lane: ${laneName}\nlanes: ${lanes}`)
-    return 2
-  }
-  const spawnArgs = [fileURLToPath(import.meta.url), '--lane-child', laneName, ...args]
-  return runWithTempRoot({ command: process.execPath, args: spawnArgs, shell: false }, { cwd: ROOT, env })
+  // A tmux Unix socket needs the system short base.
+  const tempBase = lane === 'tmux' && process.platform !== 'win32' ? '/tmp' : undefined
+  return runWithTempRoot(
+    { command: process.execPath, args: spawnArgs, shell: false },
+    { cwd: ROOT, env, tempBase },
+  )
 }
 
 /**
@@ -294,14 +77,6 @@ function isMainModule(scriptPath) {
   }
 }
 
-// The runner runs only when EXECUTED; tests may import its parsers.
 if (isMainModule(fileURLToPath(import.meta.url))) {
-  if (process.argv[2] === '--lane-child') {
-    void runLaneChild(process.argv[3], process.argv.slice(4)).catch(error => {
-      console.error('[run-test-lane] test runner failed:', error)
-      process.exitCode = 1
-    })
-  } else {
-    process.exitCode = await main()
-  }
+  process.exitCode = await main()
 }
