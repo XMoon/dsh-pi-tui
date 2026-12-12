@@ -57,10 +57,8 @@ async function runScene(run: (scene: UpgradeScene) => Promise<void>): Promise<vo
   let scene: UpgradeScene | undefined
   let primary: unknown
   try {
-    // The default selected A7 pair uses different versions. A genuinely
-    // compatible local/3 pair shares SemVer, so this one explicit input
-    // selection opts that selected run into the existing compatibility policy;
-    // it does not change the default project or pair admission.
+    // Wire compatibility is independent of SemVer. Only an explicitly
+    // selected same-version pair uses the compatibility admission policy.
     scene = await createUpgradeScene({
       policy: process.env.SPLIT_VITEST_UPGRADE_POLICY === 'compatibility' ? 'compatibility' : 'default',
     })

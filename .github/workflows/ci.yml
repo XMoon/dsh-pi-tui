@@ -1117,8 +1117,9 @@ jobs:
             echo "$role $ref $digest"
             echo "$role=$digest" >> "$GITHUB_OUTPUT"
           }
-          # Select real historical inputs for the current 0.5.9 / rc.5 /
-          # local/3 contract. Re-evaluate these roles on version/pin/wire changes.
+          # Real historical local/3 (compatible) and local/2 (mixed) builds
+          # for the 0.6.0 / rc.5 candidate. Only active uses the same SemVer.
+          # Re-evaluate these roles on version/pin/wire changes.
           build_old compatible 94abd03ef2481513052b901909bea8e379927dd3
           build_old mixed 03affb36b25f82a9c81f1b2c7ad9a7cb36528373
           build_old active "$(git rev-parse HEAD)"

@@ -1,5 +1,5 @@
 /**
- * Same-SemVer same-wire compatibility — the old package Client on the NEW Host.
+ * Same-wire compatibility — the old package Client on the NEW Host.
  *
  * Kept in its OWN test file so the old installed Native entry is the only
  * Native Client module graph loaded in this realm; the reverse direction (new
@@ -52,8 +52,10 @@ function committed<T>(result: { readonly kind: string; readonly code?: string; r
   return result.value as T
 }
 
-test('the old package Native Client owns an ordinary Session on the new Host across the same-SemVer pair', { timeout: 900_000 }, async () => {
-  const scene = await createUpgradeScene({ policy: 'compatibility' })
+test('the old package Native Client owns an ordinary Session on the new Host across compatible builds', { timeout: 900_000 }, async () => {
+  const scene = await createUpgradeScene({
+    policy: process.env.SPLIT_VITEST_UPGRADE_POLICY === 'compatibility' ? 'compatibility' : 'default',
+  })
   let host: OpaqueHostHandle | undefined
   let client: NativeClient | undefined
   try {
