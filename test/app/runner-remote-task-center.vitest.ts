@@ -923,7 +923,7 @@ test('one-shot B and nested C are READ-ONLY from the root surface (no interactiv
   await openReadOnly(LABEL_C, /viewing subagent: child C m3-5-pr2-child-c — continuable · nested · read-only from this parent · Esc returns/u, CHILD_C_ID, 'child C pending echo')
 })
 
-test('negative control §14: no Remote Task/child path reads the process-local subagents authority', { timeout: 120_000 }, async (t) => {
+test('Remote Task listing and child viewing never read the process-local subagents authority', { timeout: 120_000 }, async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
   const { host, fixture, app, viewport } = await mountTaskCenterFixture(life)
   // The Direct Task adapter's business authority is
@@ -934,11 +934,11 @@ test('negative control §14: no Remote Task/child path reads the process-local s
     listDescendants(...args: never[]): unknown
   }
   assert.ok(subagents !== undefined, 'the real Host subagents service must be mounted')
-  const original = subagents.listDescendants.bind(subagents)
+  const original = subagents.listDescendants
   let directAuthorityReads = 0
-  subagents.listDescendants = (...args: never[]) => {
+  subagents.listDescendants = function (this: typeof subagents, ...args: never[]) {
     directAuthorityReads += 1
-    return original(...args)
+    return original.apply(this, args)
   }
   life.defer(() => { subagents.listDescendants = original })
   // Witness wiring: the spy must actually intercept THIS exact method, or the
@@ -951,7 +951,6 @@ test('negative control §14: no Remote Task/child path reads the process-local s
   await waitFor('the task center rendered', () => viewport().includes(LABEL_A), 20_000)
   fixture.vt.sendInput('\r')
   await waitFor('the child viewer mounted', () => viewport().includes('childa answer 30'), 20_000)
-  await new Promise(resolve => setTimeout(resolve, 300))
   assert.equal(directAuthorityReads, 0,
     'the Remote Task listing and child viewer must never consult ctx.subagents.listDescendants (the Direct authority)')
   // Narrow source fence (complementing the behavioral spy): the ONE Remote Task
@@ -1986,7 +1985,12 @@ test('a main-Session switch fences the in-flight child open — no stale child o
   // A child event arriving AFTER the swap must never paint: the old subject's
   // ingress is gone, not merely hidden.
   seedTurns(appenderOf(host.ctx, CHILD_A_ID), 32, 32, 'childa-late')
-  await new Promise(resolve => setTimeout(resolve, 600))
+  // The retired reference has already synchronously disposed its ingress.
+  // Observe a fresh commit through B's real ingress after the child append,
+  // rather than guessing when a fixed delay is long enough.
+  seedTurns(appenderOf(host.ctx, MAIN_B_ID), 2, 2, 'mainb-after-swap')
+  await waitFor('the replacement main surface received its next turn', () =>
+    viewport().includes('mainb-after-swap answer 2'), 20_000)
   assert.equal(viewport().includes('childa-late answer 32'), false,
     'a late child event must not repaint the replacement main surface')
   assert.equal(retainFacts(clientSessions, CHILD_A_ID).referenceCount, 0,

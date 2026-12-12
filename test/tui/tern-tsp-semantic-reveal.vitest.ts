@@ -39,7 +39,7 @@ import { emptyStatusSnapshot } from '../../src/domain/status/types.ts'
 import { mountTspRenderer, type TspRenderer } from '../../src/tui/tsp/session.ts'
 import { installTspPane, type TspPane } from '../support/tsp-terminal-fixture.ts'
 import { testLifecycle } from '../support/temp-lifecycle.ts'
-import { settle, waitUntil } from '../support/tsp-runner-harness.ts'
+import { waitFixedSlice, waitUntil } from '../support/tsp-runner-harness.ts'
 import { clickNodeById, surfaceFocusOps, surfaceTexts, surfaceNodes } from '../support/tsp-picker-wire.ts'
 
 const T0 = 1_700_000_000_000
@@ -362,7 +362,7 @@ async function mountSearchPane(
     async painted(predicate, label) { await waitUntil(label, predicate) },
     // reason: the absence contract is a bounded observation window — no later
     // reveal op, no painted card and no composer edit within the window.
-    async absent() { await settle(120) },
+    async absent() { await waitFixedSlice(120) },
   }
 }
 

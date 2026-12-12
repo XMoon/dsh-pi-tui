@@ -1620,13 +1620,10 @@ test('the SIXEL SVG Viewer Preview/Source/Copy/resize/release path', async (t) =
 test('source safety: the Viewer sanitizes Source while Copy keeps the raw bytes', async (t) => {
   const hostile = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 32"><!-- \u001b]52;c;SGVsbG8=\u0007 --><rect width="64" height="32" fill="#3b82f6"/></svg>'
   const copies: string[] = []
-  // Production reality (measured on the native seam): the published-figure path
-  // hands the credential straight to the loader and the rasterizer is the
-  // depth-of-defense that refuses the terminal-active bytes (the resvg XML gate
-  // rejects them with `disallowed character`, so the fallback — never a raster —
-  // is what the product really does). This fixture reproduces that rejection
-  // without an OS child; the case's closing assertion pins the exact ONE
-  // request, and any other source reaching this seam fails loudly.
+  // The published-figure path hands the credential to the loader. The real
+  // rasterizer's XML admission refuses the terminal-active bytes before
+  // spawning, as svg-raster.vitest.ts proves. This fixture reproduces the
+  // rejection; the closing assertion pins the exact one request.
   let rasterRequests = 0
   const svgLoader = new SvgRasterLoader(async (source) => {
     rasterRequests += 1

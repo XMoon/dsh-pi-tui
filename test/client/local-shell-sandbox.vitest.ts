@@ -23,10 +23,6 @@ import {
   makeHarness,
   mountRunner,
   sessionEvents,
-  // The harness's settle drains microtasks and waits for the painted frame; it
-  // is imported under a name that cannot collide with the fixed-wait helper
-  // `settle(ms)` in tsp-runner-harness, which the policy scan classifies by
-  // name alone.
   settle as drainMicrotasks,
   type FakeSession,
 } from '../support/runner-harness.ts'

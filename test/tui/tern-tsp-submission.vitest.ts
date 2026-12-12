@@ -9,7 +9,7 @@ import { mountTspRenderer, type TspRenderer } from '../../src/tui/tsp/session.ts
 import { installTspPane, type TspPane } from '../support/tsp-terminal-fixture.ts'
 import { testLifecycle } from '../support/temp-lifecycle.ts'
 import { wireNodes } from '../support/tsp-picker-wire.ts'
-import { waitUntil, settle } from '../support/tsp-runner-harness.ts'
+import { waitUntil, waitFixedSlice } from '../support/tsp-runner-harness.ts'
 
 interface Harness {
   renderer: TspRenderer
@@ -106,7 +106,7 @@ test('a key HELD across a generation bump cannot submit when the bind replays it
   const harness = await mountPane(t, (text) => { submissions.push(text) }, { bind: false })
   harness.input.type('held text\r')
   // reason: held SDK input has no acknowledgement before binding.
-  await settle()
+  await waitFixedSlice()
   assert.equal(harness.renderer.composer.getDraft(), '', 'the held keys never touched the composer')
   // The surface announces the generation bump BEFORE the bind.
   harness.renderer.display.beginSessionHydration()
@@ -116,7 +116,7 @@ test('a key HELD across a generation bump cannot submit when the bind replays it
     steer: () => {}, pasteMedia: () => {}, pastedPath: () => {}, admitPastedPathDelivery: () => true, shouldRememberInput: () => true, noteUserInput: () => {}, listContinuedQuestions: () => [], reopenContinuedQuestion: () => false, openModelPicker() {}, openModelQuick() {}, openSessionBrowser() {}, sessionBrowserAvailable: () => true, openTasksBrowserUi() {}, tasksBrowserUiAvailable: () => true
   })
   // reason: a rejected held replay has no completion callback.
-  await settle()
+  await waitFixedSlice()
   assert.deepEqual(submissions, [], 'the held Enter did NOT cross the hydration fence at the replay')
 })
 
@@ -491,7 +491,7 @@ test('held submission freezes the draft, refusal unlocks it, and only acceptance
   assert.deepEqual(submissions, [])
   harness.input.type('more\r')
   // reason: consumed keys in a held seat have no callback or frame; observe both sinks before settling.
-  await settle(120)
+  await waitFixedSlice(120)
   assert.equal(harness.renderer.composer.getDraft(), 'held text')
   assert.equal(admissions, 1)
   assert.equal(submissions.length, 0)
@@ -509,7 +509,7 @@ test('held submission freezes the draft, refusal unlocks it, and only acceptance
   await awaitTyped(harness, 'held text!')
   harness.input.type('\u001b[A')
   // reason: beyond the oldest accepted row Up has no frame; the refused draft must never reappear.
-  await settle(120)
+  await waitFixedSlice(120)
   assert.equal(harness.renderer.composer.getDraft(), 'held text!')
   harness.input.type('\u001b[B')
   await awaitTyped(harness, '')

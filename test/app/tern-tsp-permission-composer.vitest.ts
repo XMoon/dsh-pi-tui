@@ -8,7 +8,7 @@ import { connect } from '@stencil-hq/tern'
 import { mountTspRenderer, type TspRenderer } from '../../src/tui/tsp/session.ts'
 import { emptyStatusSnapshot, type StatusSnapshot, type StatusSnapshotReader } from '../../src/domain/status/types.ts'
 import { installTspPane, type TspPane } from '../support/tsp-terminal-fixture.ts'
-import { settle, waitUntil } from '../support/tsp-runner-harness.ts'
+import { waitFixedSlice, waitUntil } from '../support/tsp-runner-harness.ts'
 import { wireNodes, type WireNode } from '../support/tsp-picker-wire.ts'
 
 interface Calls {
@@ -206,7 +206,7 @@ test('permission menu: only catalog-present standard presets render; an empty ro
   const unmatched = permissionTrigger(pane)
   assert.equal((unmatched.p['attrs'] as Record<string, unknown> | undefined)?.['aria-disabled'], 'true')
   click(pane, unmatched)
-  await settle(80) // reason: a disabled click owes no frame; bounded absence
+  await waitFixedSlice(80) // reason: a disabled click owes no frame; bounded absence
   assert.equal(permissionOptions(pane).length, 0)
   assert.deepEqual(m.calls.selects, [])
   await m.dispose()
@@ -216,7 +216,7 @@ test('permission menu: only catalog-present standard presets render; an empty ro
   assert.equal((emptyTrigger.p['attrs'] as Record<string, unknown> | undefined)?.['aria-disabled'], 'true',
     'no catalog options => the trigger is the documented read-only state')
   click(empty.pane, emptyTrigger)
-  await settle(80) // reason: a disabled click owes no frame; bounded absence observation
+  await waitFixedSlice(80) // reason: a disabled click owes no frame; bounded absence observation
   assert.equal(permissionOptions(empty.pane).length, 0, 'an empty catalog never opens an active menu')
   assert.deepEqual(empty.calls.selects, [])
 })
@@ -251,7 +251,7 @@ test('permission menu: hydration closes it, and a stale option then cannot act',
   m.renderer.display.beginSessionHydration()
   await waitUntil('hydration retired menu', () => permissionOptions(pane).length === 0)
   click(pane, staleOption!)
-  await settle(80) // reason: stale click during hydration owes no frame; bounded absence observation
+  await waitFixedSlice(80) // reason: stale click during hydration owes no frame; bounded absence observation
   assert.deepEqual(m.calls.selects, [])
 })
 
@@ -296,7 +296,7 @@ test('permission menu: a disposed renderer never dispatches a late option click'
   assert.ok(option)
   await m.dispose()
   pane.event({ ev: 'action', sf: pane.frames().at(-1)!.sf, id: option!.id, act: 'click' })
-  await settle(80) // reason: a disposed renderer owes no frame; bounded late-event absence observation
+  await waitFixedSlice(80) // reason: a disposed renderer owes no frame; bounded late-event absence observation
   assert.deepEqual(m.calls.selects, [])
 })
 
@@ -323,12 +323,12 @@ test('permission menu: the History seat owning the composer refuses both the ope
   await waitUntil('the history card opened', () => wireNodes(pane).some(node => /history-card-\d+$/.test(String(node.id))))
   assert.equal((permissionTrigger(pane).p['attrs'] as Record<string, unknown> | undefined)?.['aria-disabled'], 'true')
   click(pane, permissionTrigger(pane))
-  await settle(80) // reason: a refused gesture owes no frame; bounded absence before the next control
+  await waitFixedSlice(80) // reason: a refused gesture owes no frame; bounded absence before the next control
   assert.equal(permissionOptions(pane).length, 0, 'no menu opened behind the card')
   assert.equal(calls.selects.length, selectsBefore, 'and no preset was selected')
   // A stale option cell from before the card cannot write either.
   click(pane, option)
-  await settle(80) // reason: a retired click owes no frame; bounded absence before the fresh control
+  await waitFixedSlice(80) // reason: a retired click owes no frame; bounded absence before the fresh control
   assert.equal(calls.selects.length, selectsBefore, 'a stale option click writes nothing')
 
   // Once the card is gone the control behaves exactly as before.

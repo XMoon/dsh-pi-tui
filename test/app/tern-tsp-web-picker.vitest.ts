@@ -27,7 +27,7 @@ import type {
 } from '../../src/app/command/web-access-presentation.ts'
 import type { WebAccessStatus } from '../../src/runtime/web-access-port.ts'
 import { installTspPane, type TspPane } from '../support/tsp-terminal-fixture.ts'
-import { settle, waitUntil } from '../support/tsp-runner-harness.ts'
+import { waitFixedSlice, waitUntil } from '../support/tsp-runner-harness.ts'
 import {
   WEB_LAYER_PREFIX as W,
   clickLayerNode,
@@ -277,10 +277,10 @@ test('a revoked request closes the layer and refuses further events', async t =>
   h.pane.key('\u001b')
   // reason: a REFUSED event emits no frame, so this bounded window is the only
   // observation that the revoked request produced no command intent.
-  await settle()
+  await waitFixedSlice()
   sendPickerAction(h.pane, 'disable', W)
   // reason: the same bounded observation window as above — a refused event emits no frame.
-  await settle()
+  await waitFixedSlice()
   assert.deepEqual(h.actions, [], 'a superseded request never reaches a writer')
 })
 

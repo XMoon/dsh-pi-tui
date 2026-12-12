@@ -46,7 +46,7 @@ import { createPluginManagerWorkspacePanel } from '../../src/tui/plugin-manager/
 import { mountTspRenderer, type TspRenderer } from '../../src/tui/tsp/session.ts'
 import { installTspPane, type TspPane } from '../support/tsp-terminal-fixture.ts'
 import { wireNodes } from '../support/tsp-picker-wire.ts'
-import { settle, waitUntil } from '../support/tsp-runner-harness.ts'
+import { waitFixedSlice, waitUntil } from '../support/tsp-runner-harness.ts'
 import { testLifecycle, type TestLifecycle } from '../support/temp-lifecycle.ts'
 
 const CTRL_R = '\u0012'
@@ -291,7 +291,7 @@ async function mountChain(
     async observeAbsence() {
       // reason: a refused late settlement writes no frame by design, so the
       // only observation of "nothing happened" is this bounded window.
-      await settle(ABSENCE_WINDOW_MS)
+      await waitFixedSlice(ABSENCE_WINDOW_MS)
     },
     dispose,
   }

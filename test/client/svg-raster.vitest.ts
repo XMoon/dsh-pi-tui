@@ -653,6 +653,22 @@ test('the live subscriber terminal state survives arbitrary cache-history churn'
 })
 
 
+test('SVG with terminal control bytes in an XML comment is rejected before spawning', { skip: nativeRasterSkip }, async () => {
+  // The Direct Source/Copy journey also uses this exact hostile input.
+  const source = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 32"><!-- \u001b]52;c;SGVsbG8=\u0007 --><rect width="64" height="32" fill="#3b82f6"/></svg>'
+  let spawned = 0
+  const rasterize = createSvgRasterizer(((...args: Parameters<typeof spawn>) => {
+    spawned += 1
+    return spawn(...args)
+  }) as typeof spawn)
+  await assert.rejects(
+    rasterize(source, { targetWidth: 128, signal: new AbortController().signal }),
+    (error: unknown) => error instanceof SvgRasterFailure
+      && error.kind === 'rejected' && /XML:.*disallowed character/u.test(error.message),
+  )
+  assert.equal(spawned, 0, 'the real admission rejects the document without a native child or PNG')
+})
+
 const ASPECT_MISMATCH_SVG = '<svg xmlns="http://www.w3.org/2000/svg" width="1" height="4" viewBox="0 0 2048 64">'
   + '<rect width="64" height="32" fill="#ff0000"/></svg>'
 
