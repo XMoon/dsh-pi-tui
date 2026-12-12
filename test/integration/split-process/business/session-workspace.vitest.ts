@@ -1437,6 +1437,14 @@ test('manages registered workspaces without stopping or deleting their sessions'
     const hostBefore = await hostIdentity(scene, host)
     const durableABefore = durableEvents(scene, sessionA)
     const inventoryBefore = new Set(await scene.sessionIds())
+    // A third, empty registration is the SURVIVING Folder whose rename and
+    // move must persist across the restart (B's own registration is removed).
+    const survivorDir = join(scene.workDir, 'ws-survivor')
+    mkdirSync(survivorDir, { recursive: true, mode: 0o700 })
+    await scene.workspaceCreate(survivorDir)
+    // The one-shot workspace.create Peer also owns interaction listeners.
+    // Close it before a real Question is offered to the two TUI Clients.
+
     // B holds a REAL pending Question while A manages its registration: the
     // removal must neither settle nor stop that work.
     const questionCallId = await triggerQuestion(scene, host, clientB, sessionB, 'manage B held question', 'B held question')
@@ -1446,13 +1454,6 @@ test('manages registered workspaces without stopping or deleting their sessions'
     const questionWorkCut = workEvents(host).length
     const sentinel = join(dirsB.cwd, 'sb-5-sentinel.txt')
     writeFileSync(sentinel, 'kept')
-    // A third, empty registration is the SURVIVING Folder whose rename and
-    // move must persist across the restart (B's own registration is removed).
-    const survivorDir = join(scene.workDir, 'ws-survivor')
-    mkdirSync(survivorDir, { recursive: true, mode: 0o700 })
-    const survivor = await scene.workspaceCreate(survivorDir)
-    void survivor
-
     await openWorkspace(clientA, 'A opens the Workspace to manage registrations')
     await waitFramePredicate(clientA, frame => frame.includes('ws-survivor') && frame.includes('ws-b'),
       'A lists the surviving and the B-owned registrations', 60_000)
