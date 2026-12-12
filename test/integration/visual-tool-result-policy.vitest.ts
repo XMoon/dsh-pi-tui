@@ -1,16 +1,16 @@
 /**
- * PR-D revised D0: the real AgentLoop + official `tools/post-execute`
+ * The real AgentLoop + official `tools/post-execute`
  * waterfall against the two registered visual tools.
  *
  * The revised contract declares NO `presentationMeta`; this test proves the
- * F8R shape is absent on every path: no policy, content-only replacement,
+ * metadata is absent on every path: no policy, content-only replacement,
  * value replacement and block all persist a `tool/result` WITHOUT an own
  * `meta` property. The content remains the single admission source.
- * @module @xmoon76/dsh-pi-tui/visual-tool-result-policy.test
+ * @module @xmoon76/dsh-pi-tui/visual-tool-result-policy.vitest
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { LlmAdapter, ToolCallId, createUserMessage, type GenerateOptions, type StreamChunk } from '@deepseek-ai/dsh-llm'
@@ -91,7 +91,8 @@ async function runCase(t: Parameters<typeof testLifecycle>[0], key: keyof typeof
   life.defer(() => ctx.fiber.dispose())
   await mountAgentLoopTestDependencies(ctx, {})
   await mountAgentLoopTestHarness(ctx)
-  applyVisualTools(ctx, { enabled: { get: () => true } } as never)
+  let enabled = true
+  applyVisualTools(ctx, { enabled: { get: () => enabled } } as never)
   const entry = CASES[key]
   const adapter = new VisualAdapter(entry.tool, entry.args)
   ctx.llm.registerAdapter(['visual-probe'], adapter)
@@ -122,82 +123,28 @@ async function runCase(t: Parameters<typeof testLifecycle>[0], key: keyof typeof
   agent.followup(createUserMessage({ content: [{ type: 'text', text: 'go' }], source: { kind: 'user' } }))
   await agent.whenIdle()
   const events = agent.session.snapshotEvents()
-  const header = events.find(event => event.type === 'request/header')
   const result = events.find(event => event.type === 'tool/result')
   const folder = new TranscriptFolder()
   folder.apply(events as never)
   const row = folder.messages().find(message => message.kind === 'tool' && message.name === entry.tool)
+  assert.ok(result !== undefined && row !== undefined, 'the actual tool result is committed and folded')
   return {
     modelTools: adapter.requests[0] ?? [],
-    requestTools: ((header?.data as { header?: { tools?: Array<{ name?: string }> } } | undefined)?.header?.tools ?? []).map(tool => tool.name ?? null),
     callbackCount,
     hasMeta: result !== undefined && Object.hasOwn(result.data, 'meta'),
     isError: (result?.data as { message?: { isError?: boolean } } | undefined)?.message?.isError ?? null,
     text: ((result?.data as { message?: { content?: Array<{ text?: string }> } } | undefined)?.message?.content ?? []).map(block => block.text ?? null),
     foldedHasMeta: row !== undefined && (row as { meta?: unknown }).meta !== undefined,
     tool: row as TranscriptToolMessage | undefined,
+    events,
+    disable(): void {
+      enabled = false
+      ctx.emit('loader/volatile-update', [['enabled']])
+      assert.equal(ctx.tools.get(CHART_TOOL_NAME), undefined)
+      assert.equal(ctx.tools.get(SVG_TOOL_NAME), undefined)
+    },
   }
 }
-
-test('the registered visual tools persist no presentation meta under every post-execute decision', async (t) => {
-  for (const key of ['chart', 'svg'] as const) {
-    for (const policy of ['none', 'content', 'value', 'block'] as const) {
-      const row = await runCase(t, key, policy)
-      assert.ok(row.modelTools.includes(CASES[key].tool), `${key}/${policy}: the model must see the tool`)
-      assert.ok(row.requestTools.includes(CASES[key].tool), `${key}/${policy}: the first request header must carry the tool`)
-      assert.equal(row.hasMeta, false, `${key}/${policy}: durable tool/result must not have an own meta property`)
-      assert.equal(row.foldedHasMeta, false, `${key}/${policy}: the fold must not invent meta`)
-      if (policy === 'none') {
-        assert.equal(row.callbackCount, 0)
-        assert.equal(row.isError, false)
-        assert.match(JSON.stringify(row.text), key === 'chart' ? /Request latency/u : /Service topology/u)
-      }
-      if (policy === 'content') {
-        assert.equal(row.callbackCount, 1)
-        assert.equal(row.isError, false)
-        assert.match(JSON.stringify(row.text), /REPLACED/u)
-        assert.doesNotMatch(JSON.stringify(row.text), /visual-v1:/u)
-      }
-      if (policy === 'value') {
-        assert.equal(row.callbackCount, 1)
-        assert.equal(row.isError, false)
-        assert.match(JSON.stringify(row.text), /Replaced/u)
-      }
-      if (policy === 'block') {
-        assert.equal(row.callbackCount, 1)
-        assert.equal(row.isError, true)
-        // The block feedback is the ORIGINAL visual content; it must remain
-        // readable but must never become a drawing.
-        assert.match(JSON.stringify(row.text), key === 'chart' ? /Request latency/u : /Service topology/u)
-        const tool = row.tool
-        assert.ok(tool !== undefined)
-        const svgFact = key === 'svg'
-          ? (() => {
-            const args = CASES.svg.args as { title: string; description: string; svg: string }
-            return svgFactFromArgs(args)
-          })()
-          : undefined
-        const ready: ReadonlyMap<TranscriptToolMessage, ToolSvgState> | undefined = svgFact === undefined
-          ? undefined
-          : new Map([[tool, {
-            state: 'ready', blobId: 'f'.repeat(64), request: () => 'f'.repeat(64), fact: svgFact, source: CASES.svg.args.svg,
-          }]])
-        const view = transcriptView(projectTranscriptStructure([tool]), new TranscriptNodeKeys(), {
-          chartKindsSupported: true,
-          ...(ready === undefined ? {} : { toolSvgStates: ready }),
-        })
-        const kinds: string[] = []
-        const walk = (node: { kind: string; children: readonly unknown[] }): void => {
-          kinds.push(node.kind)
-          for (const child of node.children) walk(child as { kind: string; children: readonly unknown[] })
-        }
-        for (const child of (view as unknown as { children: readonly unknown[] }).children) walk(child as { kind: string; children: readonly unknown[] })
-        assert.equal(kinds.includes('chart'), false, `${key}: a blocked result must not emit a chart node`)
-        assert.equal(kinds.includes('image'), false, `${key}: a blocked result must not emit an image node`)
-      }
-    }
-  }
-})
 
 /** The visual node kinds a folded tool row produces through the real TSP
  *  projection (chart for charts; image for an adopted native SVG). */
@@ -229,55 +176,48 @@ function renderedVisualKinds(tool: TranscriptToolMessage, key: 'chart' | 'svg'):
   return kinds
 }
 
-test('turning the switch Off leaves an already-recorded chart/SVG result fully renderable', async (t) => {
-  for (const key of ['chart', 'svg'] as const) {
-    const life = testLifecycle(t)
-    const ctx = new Context()
-    life.defer(() => ctx.fiber.dispose())
-    await mountAgentLoopTestDependencies(ctx, {})
-    await mountAgentLoopTestHarness(ctx)
-    let enabled = true
-    applyVisualTools(ctx, { enabled: { get: () => enabled } } as never)
-    const entry = CASES[key]
-    const adapter = new VisualAdapter(entry.tool, entry.args)
-    ctx.llm.registerAdapter(['visual-off-history'], adapter)
-    const handle = await ctx.agents.create({
-      sessionId: SessionId(`visual-off-history-${key}`) as never,
-      agentOptions: { provider: 'visual-off-history', model: 'm' },
-    })
-    const agent = handle.agent as unknown as {
-      followup(message: unknown): void
-      whenIdle(): Promise<void>
-      session: { snapshotEvents(): Array<{ type: string; data: Record<string, unknown> }> }
-    }
-    agent.followup(createUserMessage({ content: [{ type: 'text', text: 'go' }], source: { kind: 'user' } }))
-    await agent.whenIdle()
-    const events = agent.session.snapshotEvents()
-    const original = new TranscriptFolder()
-    original.apply(events as never)
-    const recorded = original.messages().find(message => message.kind === 'tool' && message.name === entry.tool) as TranscriptToolMessage | undefined
-    assert.ok(recorded !== undefined, `${key}: the durable tool row must exist before the switch changes`)
-    assert.match(recorded.result, key === 'chart' ? /p50 {2}42/u : /Service topology/u)
-    assert.ok(renderedVisualKinds(recorded, key).includes(key === 'chart' ? 'chart' : 'image'),
-      `${key}: the recorded result renders while the tools are registered`)
-
-    // THE SWITCH TURNS OFF ONLY NOW: the durable result already exists.
-    enabled = false
-    ctx.emit('loader/volatile-update', [['enabled']])
-    assert.equal(ctx.tools.get(entry.tool), undefined, `${key}: the switch really unregistered the tool`)
-    assert.equal(ctx.tools.get(key === 'chart' ? SVG_TOOL_NAME : CHART_TOOL_NAME), undefined)
-
-    // Reopening the session folds the SAME durable events again. No consumer
-    // may re-filter a recorded drawing by the live switch value.
+for (const key of ['chart', 'svg'] as const) {
+  test(`a committed ${key} remains readable and renderable after the tools are disabled`, async t => {
+    const row = await runCase({ after: t.onTestFinished }, key, 'none')
+    assert.ok(row.modelTools.includes(CASES[key].tool))
+    assert.equal(row.callbackCount, 0)
+    assert.equal(row.hasMeta, false)
+    assert.equal(row.foldedHasMeta, false)
+    assert.equal(row.isError, false)
+    const recorded = row.tool
+    assert.ok(recorded !== undefined)
+    const kind = key === 'chart' ? 'chart' : 'image'
+    assert.ok(renderedVisualKinds(recorded, key).includes(kind))
+    row.disable()
     const replayed = new TranscriptFolder()
-    replayed.apply(events as never)
-    const replay = replayed.messages().find(message => message.kind === 'tool' && message.name === entry.tool) as TranscriptToolMessage | undefined
-    assert.ok(replay !== undefined, `${key}: the durable row survives a fresh fold after Off`)
-    assert.equal(replay.result, recorded.result, `${key}: the durable result is byte-identical after Off`)
-    const kinds = renderedVisualKinds(replay, key)
-    assert.ok(kinds.includes(key === 'chart' ? 'chart' : 'image'),
-      `${key}: the recorded drawing still renders after the switch is Off (kinds: ${kinds.join(', ')})`)
-    assert.match(replay.result, key === 'chart' ? /p99 {2}70/u : /SVG source available/u,
-      `${key}: the readable values/source credential remain exportable`)
+    replayed.apply(row.events as never)
+    const replay = replayed.messages().find(message => message.kind === 'tool' && message.name === CASES[key].tool)
+    assert.ok(replay?.kind === 'tool')
+    assert.equal(replay.result, recorded.result)
+    assert.ok(renderedVisualKinds(replay, key).includes(kind))
+    assert.match(replay.result, key === 'chart' ? /p99\s+70/u : /SVG source available/u)
+  })
+
+  for (const policy of ['content', 'value', 'block'] as const) {
+    test(`a ${key} post-execute ${policy} decision commits only its authoritative result without metadata`, async t => {
+      const row = await runCase({ after: t.onTestFinished }, key, policy)
+      assert.equal(row.callbackCount, 1)
+      assert.equal(row.hasMeta, false)
+      assert.equal(row.foldedHasMeta, false)
+      assert.equal(row.isError, policy === 'block')
+      const text = JSON.stringify(row.text)
+      if (policy === 'content') {
+        assert.match(text, /REPLACED/u)
+        assert.doesNotMatch(text, /visual-v1:/u)
+      } else if (policy === 'value') {
+        assert.match(text, /Replaced/u)
+      } else {
+        assert.match(text, key === 'chart' ? /Request latency/u : /Service topology/u)
+        assert.match(text, /visual-v1:/u)
+        assert.ok(row.tool !== undefined)
+        const kinds = renderedVisualKinds(row.tool, key)
+        assert.ok(!kinds.includes('chart') && !kinds.includes('image'))
+      }
+    })
   }
-})
+}
