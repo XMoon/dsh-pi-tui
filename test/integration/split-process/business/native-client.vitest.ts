@@ -17,6 +17,7 @@ import {
   type SplitProcessScene,
   type SessionEvent,
 } from '../../../support/split-process-fixture.ts'
+import { submitFirstPrompt } from '../../../support/split-process-skills-ui.ts'
 import { AcpRawPeer } from '../../../support/split-acp-client.ts'
 import { readKernelProcess, sameKernelProcess, type KernelProcessIdentity } from '../../../../src/runtime/native-process/identity.ts'
 import type {
@@ -834,44 +835,45 @@ test('qualifies the installed Native Client attachment and realm lifecycle', { t
           }
         }
 
-        // A real pending attach acquires its socket, then the caller abort must
-        // fail closed and release that socket without touching the running Host.
+        // Fence the actual mounted startup, not the earlier HTTP authentication
+        // socket. Hold the real initial list response until the caller aborts.
         const startupAbort = new AbortController()
-        const cancelledAttach = attachNativeClient({
-          dshAnchor: scene.installation.anchor,
-          profile: 'pi-tui',
-          expectedScopeId: scene.scope.scopeId,
-          expectedInstanceId: host.ready.localHost.instanceId,
-          signal: startupAbort.signal,
-        })
-        const cancelledOutcome = cancelledAttach.then(
-          () => ({ resolved: true as const }),
-          error => ({ resolved: false as const, error }),
+        const startupFetch = globalThis.fetch
+        const heldStartupList = Promise.withResolvers<void>()
+        let startupListArrived = false
+        globalThis.fetch = async (input, init) => {
+          const response = await startupFetch(input, init)
+          if (methodOf(init) === 'session/list' && !startupListArrived) {
+            startupListArrived = true
+            await heldStartupList.promise
+          }
+          return response
+        }
+        const cancelledOutcome = attach(scene, host, { signal: startupAbort.signal }).then(
+          value => ({ kind: 'ok' as const, value }),
+          error => ({ kind: 'error' as const, error }),
         )
-        let startupCancel: { code?: string; message: string; socketAcquired: boolean; socketReleased: boolean } | undefined
         try {
+          await waitFor('startup initial list response', () => startupListArrived, value => value, 20_000)
           await waitFor('startup Socket acquired', () => hasEstablishedSocket(hostPort), acquired => acquired, 30_000)
           startupAbort.abort(new Error('startup-cancel'))
-          const outcome = await cancelledOutcome
-          expect(outcome.resolved).toBe(false)
-          if (!outcome.resolved) {
-            startupCancel = {
-              code: (outcome.error as { code?: string }).code,
-              message: outcome.error instanceof Error ? outcome.error.message : String(outcome.error),
-              socketAcquired: true,
-              socketReleased: false,
-            }
+          heldStartupList.resolve()
+          const outcome = await settleWithin(cancelledOutcome, 'startup cancellation settlement', 30_000)
+          expect(outcome.kind).toBe('error')
+          if (outcome.kind === 'error') {
+            expect((outcome.error as { code?: string }).code).not.toBe('NATIVE_CLIENT_REALM_BUSY')
+            expect(outcome.error).toBeInstanceOf(Error)
+            expect((outcome.error as Error).message).toBe('remote client runtime: aborted before initial readiness')
+            expect((outcome.error as Error).cause).toBe(startupAbort.signal.reason)
           }
           await waitFor('startup Socket released', () => !hasEstablishedSocket(hostPort), released => released, 30_000)
-          if (startupCancel !== undefined) startupCancel.socketReleased = true
         } finally {
+          globalThis.fetch = startupFetch
           startupAbort.abort(new Error('startup-cancel'))
-          await cancelledOutcome
+          heldStartupList.resolve()
+          const outcome = await settleWithin(cancelledOutcome, 'startup cancellation cleanup', 30_000)
+          if (outcome.kind === 'ok') await outcome.value.close()
         }
-        expect(startupCancel?.code).not.toBe('NATIVE_CLIENT_REALM_BUSY')
-        expect(startupCancel?.message).toContain('startup-cancel')
-        expect(startupCancel?.socketAcquired).toBe(true)
-        expect(startupCancel?.socketReleased).toBe(true)
         await expect(attachNativeClient({
           dshAnchor: scene.installation.anchor,
           profile: 'pi-tui',
@@ -4545,6 +4547,7 @@ test('qualifies the installed Native Client business and interaction paths', { t
         // ordinary root roster recovers and an explicit offset resumes.
         const beforeLoss = ok(client.status(), 'status before exact Job mux loss')
         const rowsBeforeLoss = rowsA.length
+        const rowsBBeforeLoss = rowsB.length
         const followOpensBeforeLoss = mux.opens().filter(open => open.endpoint === 'job/follow').length
         const releasedBeforeLoss = releasedRows.length
         const oldSocket = defined(mux.terminate(), 'exact Native Job mux socket')
@@ -4588,7 +4591,18 @@ test('qualifies the installed Native Client business and interaction paths', { t
         expect(rosterRows(sameObserverRecovery, 'ordinary roster recovery').some(item => item.id === job.id)).toBe(true)
         expect(rosterRows(sameObserverRecovery, 'ordinary roster recovery keeps unowned').some(item => item.id === unownedId)).toBe(true)
         expect(rosterRows(sameObserverRecovery, 'A roster excludes the owned B Job while B exists').some(item => item.id === jobB.id)).toBe(false)
-        expect(rosterRows(rowsB.at(-1), 'B roster keeps its owned Job after A loss').some(item => item.id === jobB.id && item.status === 'running')).toBe(true)
+        // Both Session rosters share the root's lost physical carrier. A's
+        // replacement frame cannot settle B's independently delivered roster.
+        await waitFor('B Job observer stale then its own replacement rows',
+          () => rowsB.slice(rowsBBeforeLoss),
+          entries => {
+            const staleIndex = entries.findIndex(result => result.kind === 'stale')
+            return staleIndex >= 0 && entries.slice(staleIndex + 1).some(result =>
+              result.kind === 'ok'
+              && result.value.some(item => item.id === jobB.id && item.status === 'running')
+              && result.value.some(item => item.id === unownedId && item.status === 'running')
+              && !result.value.some(item => item.id === job.id))
+          })
         expect(releasedRows.length, 'the released first observer stays silent across loss').toBe(releasedBeforeLoss)
         expect(existsSync(join(host.jobWorkRoot!, 'job.release')), 'the held Job is not released by the loss').toBe(false)
         const hostAfterJobLoss = await scene.hostStatus(host)
@@ -8769,38 +8783,6 @@ async function waitForTuiTextGone(client: { text(): Promise<string> }, text: str
   }
 }
 
-async function openTuiSession(scene: SplitProcessScene, tui: SplitProcessClient, label: string): Promise<string> {
-  const before = new Set(await scene.sessionIds())
-  await tui.submit('/new')
-  const status = await tui.waitForSurfaceStatus(
-    record => record.sessionOpen === true && record.transport === 'connected'
-      && record.surfaceMounted === true && typeof record.openSessionId === 'string'
-      && !before.has(record.openSessionId),
-    `${label}: empty Session committed`,
-  )
-  const sessionId = String(status.openSessionId)
-  await scene.waitForHostSessionHeader(sessionId, `${label}: Session header`)
-  return sessionId
-}
-
-async function submitTuiPrompt(
-  scene: SplitProcessScene,
-  tui: SplitProcessClient,
-  sessionId: string,
-  prompt: string,
-  label: string,
-): Promise<number> {
-  const cut = durableEvents(scene, sessionId).length
-  await tui.type(prompt)
-  await waitForTuiText(tui, prompt.slice(0, 8), `${label}: composer prefix`)
-  await tui.press('Enter')
-  await scene.waitForSessionEvent(sessionId, cut,
-    event => event.type === 'user/message' && Array.isArray(event.data?.content)
-      && event.data.content.some((part: Record<string, any>) => part?.text === prompt),
-    `${label}: authored user message`)
-  return cut
-}
-
 async function exitTuiForTest(tui: SplitProcessClient, label: string): Promise<void> {
   if (!tui.closed) {
     await tui.signal('SIGTERM')
@@ -8827,11 +8809,23 @@ test('preserves pending interactions across native root startup and replacement'
     const nativeEntry = await loadNativeEntryForTest(scene)
     const host = await scene.startHost({ scenario: 'question', officialKeyedQuestion: true })
     const origin = defined(host.ready.localHost.origin, 'startup Host origin')
-    const tuiLabel = 'g2-pending-startup'
-    tui = await scene.startClient({ label: tuiLabel, ...clientDirectories(scene, tuiLabel) })
-    const firstSessionId = await openTuiSession(scene, tui, 'g2 startup peer')
-    await submitTuiPrompt(scene, tui, firstSessionId,
-      'interaction startup acp-question-blocking', 'g2 startup peer prompt')
+    // Each independent invocation uses a fresh sessionless TUI peer.
+    // First-prompt activation owns creation and dispatch together; /new
+    // publication alone is not the end of the navigation transaction.
+    const startPendingPeer = async (label: string, prompt: string) => {
+      if (tui !== undefined) {
+        await exitTuiForTest(tui, label)
+        tui = undefined
+      }
+      const dirs = clientDirectories(scene, label)
+      const peer = await scene.startClient({ label, ...dirs })
+      tui = peer
+      const sessionId = await submitFirstPrompt(scene, peer, dirs.cwd, prompt, label)
+      return { peer, sessionId }
+    }
+    const first = await startPendingPeer('g2-pending-startup', 'interaction startup acp-question-blocking')
+    tui = first.peer
+    const firstSessionId = first.sessionId
     const firstQuestion = await fixtureHelpers.waitForC1WorkEvent(host.workloadRoot!,
       event => event.kind === 'question-request' && event.sessionId === firstSessionId,
       'g2 startup Host question-request')
@@ -8916,9 +8910,9 @@ test('preserves pending interactions across native root startup and replacement'
     // carrier; attach fails; an unclaimed fresh attach delegates the original
     // request to the existing independent TUI peer.
     {
-      const interruptionSessionId = await openTuiSession(scene, tui, 'g2 startup-interruption')
-      await submitTuiPrompt(scene, tui, interruptionSessionId,
-        'interaction startup-interruption acp-question-blocking', 'g2 startup-interruption prompt')
+      const { peer: interruptionSessionIdPeer, sessionId: interruptionSessionId } = await startPendingPeer(
+        'g2-startup-interruption', 'interaction startup-interruption acp-question-blocking')
+      tui = interruptionSessionIdPeer
       const interruptionQuestion = await fixtureHelpers.waitForC1WorkEvent(host.workloadRoot!,
         event => event.kind === 'question-request' && event.sessionId === interruptionSessionId,
         'g2 startup-interruption Host question-request')
@@ -9041,9 +9035,9 @@ test('preserves pending interactions across native root startup and replacement'
     // A new pending Question is created while the previous Native root is
     // gone. A fresh root must answer the same original invocation; no handle
     // from the old root may survive.
-    const secondSessionId = await openTuiSession(scene, tui, 'g2 replacement peer')
-    await submitTuiPrompt(scene, tui, secondSessionId,
-      'interaction replacement acp-question-blocking', 'g2 replacement peer prompt')
+    const { peer: secondSessionIdPeer, sessionId: secondSessionId } = await startPendingPeer(
+      'g2-replacement-peer', 'interaction replacement acp-question-blocking')
+    tui = secondSessionIdPeer
     const secondQuestion = await fixtureHelpers.waitForC1WorkEvent(host.workloadRoot!,
       event => event.kind === 'question-request' && event.sessionId === secondSessionId,
       'g2 replacement Host question-request')
@@ -9104,9 +9098,9 @@ test('preserves pending interactions across native root startup and replacement'
     // Native callback is held. The Native callback signal aborts, no Native
     // result is written, and only the peer's Host settlement wins.
     {
-      const thirdSessionId = await openTuiSession(scene, tui, 'g2 peer-winner')
-      await submitTuiPrompt(scene, tui, thirdSessionId,
-        'interaction peer-winner acp-question-blocking', 'g2 peer-winner prompt')
+      const { peer: thirdSessionIdPeer, sessionId: thirdSessionId } = await startPendingPeer(
+        'g2-peer-winner', 'interaction peer-winner acp-question-blocking')
+      tui = thirdSessionIdPeer
       const thirdQuestion = await fixtureHelpers.waitForC1WorkEvent(host.workloadRoot!,
         event => event.kind === 'question-request' && event.sessionId === thirdSessionId,
         'g2 peer-winner Host question-request')
@@ -9154,9 +9148,9 @@ test('preserves pending interactions across native root startup and replacement'
     // The real root close must still abort the local attempt, leave the Host
     // pending, and allow an independent fresh root to answer the SAME callId.
     {
-      const activeSessionId = await openTuiSession(scene, tui, 'g2 active-close')
-      await submitTuiPrompt(scene, tui, activeSessionId,
-        'interaction active-close acp-question-blocking', 'g2 active-close prompt')
+      const { peer: activeSessionIdPeer, sessionId: activeSessionId } = await startPendingPeer(
+        'g2-active-close', 'interaction active-close acp-question-blocking')
+      tui = activeSessionIdPeer
       const activeQuestion = await fixtureHelpers.waitForC1WorkEvent(host.workloadRoot!,
         event => event.kind === 'question-request' && event.sessionId === activeSessionId,
         'g2 active-close Host question-request')
@@ -9231,9 +9225,9 @@ test('preserves pending interactions across native root startup and replacement'
     // transport. The old root expires; the Host remains pending; an independent
     // fresh root answers the SAME callId on the same Session.
     {
-      const carrierSessionId = await openTuiSession(scene, tui, 'g2 carrier-loss')
-      await submitTuiPrompt(scene, tui, carrierSessionId,
-        'interaction carrier-loss acp-question-blocking', 'g2 carrier-loss prompt')
+      const { peer: carrierSessionIdPeer, sessionId: carrierSessionId } = await startPendingPeer(
+        'g2-carrier-loss', 'interaction carrier-loss acp-question-blocking')
+      tui = carrierSessionIdPeer
       const carrierQuestion = await fixtureHelpers.waitForC1WorkEvent(host.workloadRoot!,
         event => event.kind === 'question-request' && event.sessionId === carrierSessionId,
         'g2 carrier-loss Host question-request')

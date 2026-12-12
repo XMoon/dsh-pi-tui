@@ -1,6 +1,6 @@
 /**
- * P4-C §4.1: the independent Host across a real LaunchAgent installation and
- * removal, and the detached re-entry after uninstall (Process + Platform).
+ * Real LaunchAgent installation/removal beside an independent Host and
+ * explicit transition to manager supervision.
  *
  * One single-candidate Process Scene reserves THIS run's launchd label while
  * no plist and no job exist, then ONE real public Client cold-starts the
@@ -9,13 +9,12 @@
  * `daemon install` beside the running independent Host creates an owned,
  * unloaded plist without migrating it; the warm CLI start still reuses the same
  * Host. `daemon uninstall` removes only the plist and the Host keeps running;
- * the explicit public daemon stop then ends that Host through the real
- * `removed` observation route. A second detached cold start begins a NEW Host,
- * an install + explicit stop keeps the plist, and only the NEXT official CLI
+ * reinstall beside the SAME Host and explicitly stop it, keeping the plist;
+ * only the NEXT official CLI
  * start launches a manager-owned Host that an active uninstall terminates.
  *
- * It does not repeat the universal independent daemon matrix already owned by
- * P4-I, nor any Session business.
+ * Ordinary detached cold recovery and stop are covered by the installed
+ * independent daemon controls; neither needs a second generation here.
  */
 
 import { realpathSync } from 'node:fs'
@@ -38,7 +37,7 @@ import {
   waitForKernelTerminal,
 } from './qualification.ts'
 
-const TEST_TITLE = 'keeps the independent Host across LaunchAgent installation and removal and starts detached again after uninstall'
+const TEST_TITLE = 'keeps the independent Host across LaunchAgent installation and removal until explicit managed startup'
 
 test(TEST_TITLE, async () => {
   const scene = await createSplitProcessScene({ native: 'launchd' })
@@ -177,34 +176,8 @@ test(TEST_TITLE, async () => {
     }, 'the status after removing only the plist beside a live independent Host')
     expect(Number(afterUninstallStatus.pid)).toBe(firstHost.pid)
 
-    // ── the explicit public daemon stop uses the real `removed` route ───────
-    await cold.stopHost()
-    await waitForKernelTerminal(firstHost.pid, firstHost.birth, 'the stopped independent Host')
-    requireStatusFields(await scene.runProfileDaemon('status'), {
-      host: 'stopped',
-      manager: 'unmanaged',
-      unit: 'none',
-      'unit-state': 'not-found',
-    }, 'the status after the explicit public daemon stop')
-
-    // ── after the historical `removed` state, a NEW detached cold start ─────
-    const recold = await scene.startPublicDaemon({ label: 'independent-recold', backend: 'daemon' })
-    launches.push(recold)
-    expect(recold.ready, 'the second detached Client never reached a usable surface').toBe(true)
-    expect(recold.host, 'the second detached cold launch captured no Host').not.toBeNull()
-    expect(recold.host!.native, 'the second independent Host was mislabelled as managed').toBe(false)
-    const secondHost = recold.host!
-    expect(secondHost.instanceId, 'the second independent Host published no instance identity').toBeTruthy()
-    expect(secondHost.pid).not.toBe(firstHost.pid)
-    expect(secondHost.instanceId).not.toBe(firstHost.instanceId)
-    expect(kernelState(secondHost.pid, secondHost.birth)).toBe('alive')
-    assertPathAbsent(reservation.unitPath)
-    expect(launchdJob(environment, reservation.unitName)).toBe('not-loaded')
-    await recold.submit('/exit')
-    expect((await recold.waitForExit(120_000)).code, 'the second detached Client did not exit 0').toBe(0)
-    await recold.close()
-
-    // ── a kept default definition; the explicit independent stop keeps it ──
+    // Reinstall beside the SAME independent Host. The definition and live
+    // identity, not the fixture's historical removed flag, select the stop.
     const secondInstall = await scene.runProfileDaemon('install')
     expect(secondInstall.exitCode, `the second default install failed: ${secondInstall.stderr}`).toBe(0)
     const installedAgain = plistSnapshot(reservation.unitPath)
@@ -215,8 +188,9 @@ test(TEST_TITLE, async () => {
       managerState: 'not-loaded',
       mainPid: null,
     })
-    await recold.stopHost()
-    await waitForKernelTerminal(secondHost.pid, secondHost.birth, 'the explicitly stopped second independent Host')
+    expect(kernelState(firstHost.pid, firstHost.birth)).toBe('alive')
+    await cold.stopHost()
+    await waitForKernelTerminal(firstHost.pid, firstHost.birth, 'the explicitly stopped independent Host')
     expect(launchdJob(environment, reservation.unitName)).toBe('not-loaded')
     expect(regularFileMode(reservation.unitPath), 'the independent stop removed the kept plist').toBe(0o600)
     expect(plistSnapshot(reservation.unitPath).bytes.equals(installedAgain.bytes),

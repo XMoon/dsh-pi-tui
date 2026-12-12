@@ -23,6 +23,7 @@ import {
   parseLinuxEnvironment,
   publicAdmissionDisposition,
   publicCaptureDisposition,
+  publicNamedEntryCandidate,
   decodePidSlots,
   publicPathPresence,
 } from '../support/split-public-process-observation.mjs'
@@ -139,7 +140,7 @@ test('Linux cmdline preserves empty interior arguments and requires a trailing N
   assert.equal(parsed.kind, 'ok')
   assert.deepEqual(parsed.argv, ['node', '', '--profile=pi-tui'])
   assert.equal(parseLinuxCommandLine(Buffer.from('node\0child')).code, 'ARGV_FRAMING')
-  assert.equal(parseLinuxCommandLine(Buffer.from('\0child\0')).code, 'ARGV_FRAMING')
+  assert.deepEqual(parseLinuxCommandLine(Buffer.from('\0child\0')), { kind: 'ok', argv: ['', 'child'] })
 })
 
 test('Linux environment keeps exact values and rejects duplicate/malformed/empty keys', () => {
@@ -269,6 +270,29 @@ test('only a positive admission mismatch may exclude a candidate', () => {
   assert.equal(publicAdmissionDisposition({ admitted: false, reason: 'parent-edge-unproven', definitive: true }), 'not-target')
   assert.equal(publicAdmissionDisposition({ admitted: false, reason: 'canonical-entry-unreadable' }), 'unknown')
   assert.equal(publicAdmissionDisposition({ admitted: false, reason: 'observation-unknown' }), 'unknown')
+})
+
+test('global product scans exclude unrelated unavailable argv paths but retain plausible named entries', t => {
+  const root = testLifecycle({ after: t.onTestFinished }).tempDir('public-entry-')
+  const unrelated = {
+    kind: 'unknown', code: 'ENTRY_UNREADABLE',
+    argv: [process.execPath, join(root, 'dist', 'unrelated.mjs')],
+  }
+  for (const role of ['local-host.mjs', 'local-client.mjs']) {
+    const missing = {
+      kind: 'unknown', code: 'ENTRY_UNREADABLE',
+      argv: [process.execPath, join(root, 'dist', role)],
+    }
+    assert.equal(publicNamedEntryCandidate(unrelated, REAL_ENTRY, role), false)
+    assert.equal(publicNamedEntryCandidate(missing, REAL_ENTRY, role), true)
+    assert.equal(publicNamedEntryCandidate({ kind: 'unknown', code: 'ARGV_UNREADABLE' }, REAL_ENTRY, role), undefined)
+    const candidate = observation({ argv: missing.argv })
+    assert.equal(publicAdmissionDisposition(admitPublicObservation(candidate, expected)), 'unknown')
+    candidate.envMap.set('DSH_HOME', '/tmp/other')
+    assert.equal(publicAdmissionDisposition(admitPublicObservation(candidate, expected)), 'not-target')
+    candidate.envMap.delete('DSH_HOME')
+    assert.equal(publicAdmissionDisposition(admitPublicObservation(candidate, expected)), 'unknown')
+  }
 })
 
 

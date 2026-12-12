@@ -214,6 +214,7 @@ let sameKernelProcess
 let listKernelGroupMembers
 let resolveDshKoffi
 let createPublicObservation
+let publicNamedEntryCandidate
 let isPublicObservationPlatformSupported
 /** The ONE test-only public observation seam, initialized from this Scene. */
 let publicObservation
@@ -454,6 +455,7 @@ const modulesReady = Promise.all([
   listKernelGroupMembers = nativeIdentity.listKernelGroupMembers
   resolveDshKoffi = nativeDarwin.resolveDshKoffi
   createPublicObservation = publicObservation.createPublicObservation
+  publicNamedEntryCandidate = publicObservation.publicNamedEntryCandidate
   isPublicObservationPlatformSupported = publicObservation.isPublicObservationPlatformSupported
   inspectInstalledProfileScope = localScope.inspectInstalledProfileScope
   materializeBuild = localScope.materializeBuild
@@ -1583,11 +1585,12 @@ function scanCrossHomeCandidates(reservation, reason) {
     if (basic.pgid !== pid) continue
     const argv = observation.argvEntry(pid)
     if (argv.kind === 'gone') continue
-    if (argv.kind !== 'ok') {
+    const candidate = publicNamedEntryCandidate(argv, reservation.entry, 'local-host.mjs')
+    if (candidate === undefined) {
       recordUnknown(pid, argv.code ?? 'ARGV_UNKNOWN')
       continue
     }
-    if (argv.entry !== reservation.entry) continue
+    if (!candidate) continue
     const captured = observation.capture(pid, {
       entry: reservation.entry,
       home: reservation.home,
@@ -13182,21 +13185,17 @@ function livePublicHostPids() {
       && !knownHostPids.has(pid)
       && light.name !== nodeName
       && light.name !== 'node') continue
-    const identity = obs.observe(pid)
-    if (identity.kind === 'gone') continue
-    if (identity.kind !== 'alive') {
-      throw new Error(`PUBLIC_COLD_SCAN_UNKNOWN: PID ${String(pid)} identity is unreadable (${String(identity.code)})`)
-    }
-    // A public Host candidate is always its own detached group/session leader.
-    // A non-leader Node process is positively not a Host candidate.
-    if (identity.pgid !== pid || identity.sid !== pid) continue
+    // A non-group-leader cannot be the detached Host. The full group/session
+    // identity is needed only when the installed entry makes it a candidate.
+    if (light.pgid !== pid) continue
     const argv = obs.argvEntry(pid)
     if (argv.kind === 'gone') continue
-    if (argv.kind !== 'ok') {
+    const candidate = publicNamedEntryCandidate(argv, entry, 'local-host.mjs')
+    if (candidate === undefined) {
       throw new Error(`PUBLIC_COLD_SCAN_UNKNOWN: PID ${String(pid)} argv is unreadable (${argv.code})`)
     }
-    if (argv.entry !== entry) continue
-    const captured = obs.capture(pid, { entry, home, uid, requireEnv: true })
+    if (!candidate) continue
+    const captured = obs.capture(pid, { entry, home, uid, requireEnv: true, groupLeader: true })
     if (captured.kind === 'captured') {
       pids.push({ pid, birth: captured.process.birth })
       continue
@@ -13232,31 +13231,13 @@ function livePublicClientPids() {
       throw new Error(`PUBLIC_CLIENT_SCAN_UNKNOWN: PID ${String(pid)} is unreadable (${String(light.code)})`)
     }
     if (uid !== undefined && light.uid !== uid) continue
-    const identity = obs.observe(pid)
-    if (identity.kind === 'gone') continue
-    if (identity.kind !== 'alive') {
-      throw new Error(`PUBLIC_CLIENT_SCAN_UNKNOWN: PID ${String(pid)} identity is unreadable (${String(identity.code)})`)
-    }
     const argv = obs.argvEntry(pid)
     if (argv.kind === 'gone') continue
-    if (argv.kind === 'ok') {
-      // No/nonabsolute/different argv[1] is positively unrelated to the exact
-      // reserved installed Client entry.
-      if (argv.entry !== entry) continue
-    } else if (argv.kind === 'unknown' && argv.code === 'ENTRY_UNREADABLE') {
-      // ENTRY_UNREADABLE means an absolute argv[1] whose canonicalization
-      // failed and carries the raw argv. Only the exact reserved absolute
-      // entry is a plausible target; any other invalid absolute entry is
-      // positively unrelated. The plausible target still goes through the
-      // full capture/admission and remains unknown on failure.
-      const raw = argv.argv
-      if (!Array.isArray(raw)) {
-        throw new Error(`PUBLIC_CLIENT_SCAN_UNKNOWN: PID ${String(pid)} ENTRY_UNREADABLE carries no argv`)
-      }
-      if (raw[1] !== entry) continue
-    } else {
+    const candidate = publicNamedEntryCandidate(argv, entry, 'local-client.mjs')
+    if (candidate === undefined) {
       throw new Error(`PUBLIC_CLIENT_SCAN_UNKNOWN: PID ${String(pid)} argv is unreadable (${String(argv.code)})`)
     }
+    if (!candidate) continue
     const captured = obs.capture(pid, { entry, home, uid, requireEnv: true })
     if (captured.kind === 'captured') {
       pids.push({ pid, birth: captured.process.birth, entry: 'local-client.mjs' })
@@ -15456,10 +15437,13 @@ function assertIndependentPreviousHostTerminalAtCapture(host, label) {
   }
 }
 
-async function independentDaemonResult(producer, host, previousHost, extras = {}) {
+async function independentDaemonResult(producer, host, previousHost, race = false) {
   if (producer.command.truncated === true) {
     throw new Error(`${producer.label}: the bounded independent CLI output was truncated`)
   }
+  // A racing producer owns its CLI result, not a concurrent snapshot of
+  // the shared Scope. Observe the final Scope once both producers settle.
+  if (race) return producer.command
   const scope = await independentDaemonScopeFacts()
   assertNoLiveSurfaceClients(scope, producer.label)
   return {
@@ -15480,7 +15464,6 @@ async function independentDaemonResult(producer, host, previousHost, extras = {}
     previousHost: previousHost === undefined || previousHost === null ? null : publicDaemonHostFacts(previousHost),
     hosts: publicHosts.map(publicDaemonHostFacts),
     scope,
-    ...extras,
   }
 }
 
@@ -15549,19 +15532,18 @@ async function runIndependentDaemonProducer(producer, backend, options = {}) {
       host.identity = authentication.identity
       commitIndependentDaemonHost(producer, files)
     }
+    if (options.race === true) return await independentDaemonResult(producer, undefined, undefined, true)
     if (producer.verb === 'start') {
       if (producer.hostCandidate !== undefined) {
         return await independentDaemonResult(producer, producer.hostCandidate)
       }
-      if (options.race !== true) {
-        const warmHost = options.warmHost
-        if (warmHost !== undefined && exit.code === 0) {
-          await assertIndependentDaemonHostCurrent(warmHost, `${producer.label} warm reuse`)
-          return await independentDaemonResult(producer, warmHost)
-        }
-        if (exit.code === 0) {
-          throw new Error(`${producer.label}: a successful cold start captured no direct Host child`)
-        }
+      const warmHost = options.warmHost
+      if (warmHost !== undefined && exit.code === 0) {
+        await assertIndependentDaemonHostCurrent(warmHost, `${producer.label} warm reuse`)
+        return await independentDaemonResult(producer, warmHost)
+      }
+      if (exit.code === 0) {
+        throw new Error(`${producer.label}: a successful cold start captured no direct Host child`)
       }
       return await independentDaemonResult(producer, undefined)
     }
@@ -15690,7 +15672,9 @@ async function handleIndependentDaemonRaceStart() {
     if (failures.length > 0) {
       throw new AggregateError(
         failures.map(outcome => outcome.reason),
-        `INDEPENDENT_DAEMON_RACE_START: ${String(failures.length)} producer(s) failed`,
+        `INDEPENDENT_DAEMON_RACE_START: ${String(failures.length)} producer(s) failed: ${[left, right]
+          .filter(producer => producer.failure !== undefined)
+          .map(producer => `${producer.label}: ${redactText(producer.failure)}`).join(' | ')}`,
       )
     }
     const winners = publicHosts.filter(host => host.reclaimed !== true && host.winner === true)
@@ -17071,7 +17055,7 @@ async function handleFinalize(message) {
       try {
         await settleIndependentDaemonHandlers('FINALIZE')
       } catch (error) {
-        preconditions.push(boundedError(error))
+        preconditions.push(redactText(boundedErrorText(error)))
       }
       for (const producer of independentDaemonProducers) {
         if (producer.settled !== true) {

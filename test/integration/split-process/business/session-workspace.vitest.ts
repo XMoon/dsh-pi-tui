@@ -15,7 +15,7 @@ import {
   type SplitProcessHostHandle,
   type SplitProcessScene,
 } from '../../../support/split-process-fixture.ts'
-import { submitLine } from '../../../support/split-process-skills-ui.ts'
+import { submitFirstPrompt, submitLine } from '../../../support/split-process-skills-ui.ts'
 
 type WorkEvent = Record<string, any>
 
@@ -353,21 +353,17 @@ async function leaveSearchToBrowse(client: SplitProcessClient, label: string): P
     `${label}: Shift+Tab restored the browse list`, 30_000)
 }
 
-/** Explicit Remote New intentionally reuses an eligible quiet blank. Give the
- * first Session one completed authored turn so the next Client's `/new` must
- * publish a distinct Session instead of adopting the same blank. */
-async function makeSessionNonblank(
-  scene: SplitProcessScene,
-  client: SplitProcessClient,
-  sessionId: string,
-  label: string,
-): Promise<void> {
-  const eventIndex = durableEvents(scene, sessionId).length
-  await submitAuthoredPrompt(scene, client, sessionId, `${label}-c1-nonblank-seed`, label)
+async function waitForSeedTurn(scene: SplitProcessScene, sessionId: string, eventIndex: number, label: string): Promise<void> {
   await scene.waitForSessionEvent(sessionId, eventIndex,
     event => event.type === 'assistant/message' && JSON.stringify(event.data ?? {}).includes('nonblank seed answer'),
     `${label}: seed answer`)
   await scene.waitForSessionEvent(sessionId, eventIndex, event => event.type === 'turn/end', `${label}: seed Turn end`)
+}
+
+async function seedSession(scene: SplitProcessScene, client: SplitProcessClient, cwd: string, label: string): Promise<string> {
+  const sessionId = await submitFirstPrompt(scene, client, cwd, `${label}-c1-nonblank-seed`, label)
+  await waitForSeedTurn(scene, sessionId, 0, label)
+  return sessionId
 }
 
 async function triggerQuestion(
@@ -444,13 +440,32 @@ test('keeps Session Workspace read-only through activity refresh until a Session
   try {
     const host = await scene.startHost({ scenario: 'question' })
     const clientA = await scene.startClient({ label: 'workspace-reader-a', ...clientDirectories(scene, 'workspace-reader-a') })
-    const sessionY = await openEmptySession(scene, clientA, 'A empty Session')
-    await makeSessionNonblank(scene, clientA, sessionY, 'A seed')
+    const sessionY = await seedSession(scene, clientA, join(scene.workDir, 'client-workspace'), 'A seed')
     const clientB = await scene.startClient({ label: 'workspace-reader-b', ...clientDirectories(scene, 'workspace-reader-b') })
-    const sessionX = await openEmptySession(scene, clientB, 'B own Session')
-    await makeSessionNonblank(scene, clientB, sessionX, 'B seed')
+    const sessionX = await seedSession(scene, clientB, join(scene.workDir, 'client-workspace'), 'B seed')
 
-    await openWorkspace(clientA, 'A opens the Session Workspace')
+    // The installed terminal's two distinct Left presses are the physical
+    // entry boundary. A separate Scene is unnecessary for this editor-only
+    // admission; the later peer Question exercises the same Workspace owner.
+    const entryEvents = durableEvents(scene, sessionY).length
+    await clientA.type('keep this draft')
+    await waitForComposerDraft(clientA, 'keep this draft', 'the nonempty draft')
+    await clientA.press('Left')
+    await sleep(LEFT_GESTURE_GAP_MS)
+    await clientA.press('Left')
+    await waitForComposerDraft(clientA, 'keep this draft', 'two Lefts preserve the draft')
+    expect((await clientA.text()).includes('Sessions ·'), 'a nonempty draft opened Workspace').toBe(false)
+    await clientA.press('End')
+    await clientA.type('!')
+    await waitForComposerDraft(clientA, 'keep this draft!', 'the editor still owns input')
+    expect((await clientA.clearComposerDraft('keep this draft!')).ok).toBe(true)
+    await clientA.press('Left')
+    await sleep(LEFT_GESTURE_GAP_MS)
+    await clientA.press('Left')
+    await waitFrame(clientA, 'Sessions ·', 'two Lefts on the cleared editor opened Workspace')
+    expect(durableEvents(scene, sessionY).slice(entryEvents).some(event =>
+      event.type === 'user/message' || event.type === 'turn/start'),
+    'the draft gesture submitted a prompt').toBe(false)
     await waitFramePredicate(clientA, frame => {
       const lines = frame.split('\n')
       return sessionRow(frame, sessionX) !== undefined && sessionRow(frame, sessionY) !== undefined
@@ -570,84 +585,6 @@ test('keeps Session Workspace read-only through activity refresh until a Session
   }
 })
 
-test('opens Session Workspace from an empty editor but preserves a nonempty draft', async () => {
-  const scene = await createSplitProcessScene()
-  let primary: unknown
-  try {
-    const host = await scene.startHost({ scenario: 'question' })
-    const clientA = await scene.startClient({ label: 'workspace-entry-a', ...clientDirectories(scene, 'workspace-entry-a') })
-    const sessionY = await openEmptySession(scene, clientA, 'A empty Session')
-    await makeSessionNonblank(scene, clientA, sessionY, 'A seed')
-    const clientB = await scene.startClient({ label: 'workspace-entry-b', ...clientDirectories(scene, 'workspace-entry-b') })
-    const sessionX = await openEmptySession(scene, clientB, 'B own Session')
-    const callId = await triggerQuestion(scene, host, clientB, sessionX,
-      'workspace editor question seed', 'peer Question')
-
-    const workIndex = workEvents(host).length
-    const eventIndex = durableEvents(scene, sessionX).length
-    const yEventIndex = durableEvents(scene, sessionY).length
-
-    // Two distinct real Left presses, not one combined key chunk.
-    await clientA.press('Left')
-    await sleep(LEFT_GESTURE_GAP_MS)
-    await clientA.press('Left')
-    await waitFrame(clientA, 'Sessions ·', 'two Lefts opened the Session Workspace')
-    await waitFramePredicate(clientA,
-      frame => sessionRow(frame, sessionX)?.includes('Needs attention') === true
-        && sessionRow(frame, sessionY) !== undefined && !frame.includes('[1] Proceed'),
-      'the empty-editor entry shows the sibling Needs row without a modal')
-    expect(lastSurfaceStatus(clientA)?.openSessionId, 'the Left gesture switched A').toBe(sessionY)
-
-    await clientA.press('Escape')
-    await waitFrameGone(clientA, 'Sessions ·', 'Esc restored the main editor')
-    expect(lastSurfaceStatus(clientA)?.openSessionId, 'Esc switched A away from its Session').toBe(sessionY)
-    await waitFrame(clientB, '[1] Proceed', 'the peer Question survived the Workspace open and close')
-
-    await clientA.type('keep this draft')
-    await waitForComposerDraft(clientA, 'keep this draft', 'exact nonempty draft typed into the editor')
-    await clientA.press('Left')
-    await sleep(LEFT_GESTURE_GAP_MS)
-    await clientA.press('Left')
-    await waitForComposerDraft(clientA, 'keep this draft', 'two Lefts preserved the exact draft')
-    expect((await clientA.text()).includes('Sessions ·'), 'a nonempty draft opened the Workspace').toBe(false)
-    // Prove the editor still owns the keyboard after the refused gesture.
-    await clientA.press('End')
-    await clientA.type('!')
-    await waitForComposerDraft(clientA, 'keep this draft!', 'the editor still accepted typed input')
-    const clearedDraft = await clientA.clearComposerDraft('keep this draft!')
-    expect(clearedDraft.ok, 'the caller-known draft did not clear').toBe(true)
-
-    // Liveness control: a fresh empty draft can still open the Workspace.
-    await clientA.press('Left')
-    await sleep(LEFT_GESTURE_GAP_MS)
-    await clientA.press('Left')
-    await waitFrame(clientA, 'Sessions ·', 'the cleared draft reopened the Workspace')
-    await clientA.press('Escape')
-    await waitFrameGone(clientA, 'Sessions ·', 'the reopened Workspace closed again')
-
-    expectNoInteractionSettlement(scene, host, sessionX, workIndex, eventIndex, callId,
-      'Workspace entry and draft controls')
-    expect(durableEvents(scene, sessionY).slice(yEventIndex).some(event =>
-      event.type === 'user/message' || event.type === 'turn/start'),
-    'the draft gesture submitted a prompt').toBe(false)
-    const hostBefore = await hostIdentity(scene, host)
-    await answerQuestion(scene, host, clientB, sessionX, callId, workIndex, eventIndex,
-      'peer answer after draft controls')
-    await waitFrameGone(clientB, '[1] Proceed', 'the peer Question was withdrawn after its answer')
-    expect((await clientA.text()).includes('workspace editor question seed'),
-      'the other Session leaked into A\'s editor').toBe(false)
-    await expectHostIdentityKept(scene, host, hostBefore, 'Workspace editor entry')
-    await exitClientNormally(clientB, 'workspace entry B')
-    await exitClientNormally(clientA, 'workspace entry A')
-    await expectHostIdentityKept(scene, host, hostBefore, 'Workspace editor entry after exits')
-    await scene.stopHost(host)
-  } catch (error) {
-    primary = error
-    throw error
-  } finally {
-    await disposeScene(scene, primary, 'Workspace editor entry')
-  }
-})
 
 test('shows a real non-current completion unread and clears it after committed navigation', async () => {
   const scene = await createSplitProcessScene()
@@ -655,12 +592,10 @@ test('shows a real non-current completion unread and clears it after committed n
   try {
     const host = await scene.startHost({ scenario: 'question' })
     const clientA = await scene.startClient({ label: 'completion-unread-a', ...clientDirectories(scene, 'completion-unread-a') })
-    const sessionY = await openEmptySession(scene, clientA, 'A keeps the current Session')
-    await makeSessionNonblank(scene, clientA, sessionY, 'A current seed')
+    const sessionY = await seedSession(scene, clientA, join(scene.workDir, 'client-workspace'), 'A current seed')
 
     const clientB = await scene.startClient({ label: 'completion-unread-b', ...clientDirectories(scene, 'completion-unread-b') })
-    const sessionX = await openEmptySession(scene, clientB, 'B runs the sibling Session')
-    await makeSessionNonblank(scene, clientB, sessionX, 'B sibling seed')
+    const sessionX = await seedSession(scene, clientB, join(scene.workDir, 'client-workspace'), 'B sibling seed')
     await exitClientNormally(clientB, 'B sibling owner exits after a real turn')
 
     // A observed X running→idle with NO Browser open: this is the B2 edge.
@@ -688,6 +623,11 @@ test('shows a real non-current completion unread and clears it after committed n
       record => record.sessionOpen === true && record.openSessionId === sessionX,
       'A committed the completed sibling',
     )
+    // The official retain fact precedes completion of the fullscreen navigation.
+    // The next gesture belongs to the returned main editor, not the old panel.
+    await waitFramePredicate(clientA, frame => !frame.includes('Sessions ·')
+      && frame.includes('B sibling seed-c1-nonblank-seed')
+      && frame.includes('nonblank seed answer'), 'A returned to the completed sibling transcript')
     await openWorkspace(clientA, 'A reopens the Workspace after the committed switch')
     await waitFramePredicate(clientA, frame => {
       const row = sessionRow(frame, sessionX)
@@ -712,9 +652,8 @@ test('paints a real running subagent as a parent Working count without a child r
   try {
     const host = await scene.startHost({ scenario: 'child', holdChild: true })
     const client = await scene.startClient({ label: 'child-count', ...clientDirectories(scene, 'child-count'), readAuthorityProof: true })
-    const parent = await openEmptySession(scene, client, 'parent delegates real work')
-    const parentCut = durableEvents(scene, parent).length
-    await submitAuthoredPrompt(scene, client, parent, 'parent delegates', 'F1 parent prompt')
+    const parent = await submitFirstPrompt(scene, client, join(scene.workDir, 'client-workspace'), 'parent delegates', 'F1 parent prompt')
+    const parentCut = 0
     await scene.waitForSessionEvent(parent, parentCut,
       event => event.type === 'turn/end', 'the delegating parent is idle while its child runs', 20_000)
     const started = await fixtureHelpers.waitForC1WorkEvent(host.workloadRoot!,
@@ -777,11 +716,9 @@ test('renames a non-current sibling through the real Actions page and reads the 
   try {
     const host = await scene.startHost({ scenario: 'question' })
     const clientA = await scene.startClient({ label: 'workspace-rename-a', ...clientDirectories(scene, 'workspace-rename-a') })
-    const sessionY = await openEmptySession(scene, clientA, 'rename A own Session')
-    await makeSessionNonblank(scene, clientA, sessionY, 'rename A seed')
+    const sessionY = await seedSession(scene, clientA, join(scene.workDir, 'client-workspace'), 'rename A seed')
     const clientB = await scene.startClient({ label: 'workspace-rename-b', ...clientDirectories(scene, 'workspace-rename-b') })
-    const sessionX = await openEmptySession(scene, clientB, 'rename B sibling Session')
-    await makeSessionNonblank(scene, clientB, sessionX, 'rename B seed')
+    const sessionX = await seedSession(scene, clientB, join(scene.workDir, 'client-workspace'), 'rename B seed')
     const durableXBefore = durableEvents(scene, sessionX)
     const durableYBefore = durableEvents(scene, sessionY)
     const inventoryBefore = new Set(await scene.sessionIds())
@@ -882,11 +819,9 @@ test('persists distinct sibling pin and archive facts across Clients and one rea
   try {
     let host = await scene.startHost({ scenario: 'question' })
     const clientA = await scene.startClient({ label: 'workspace-pin-a', ...clientDirectories(scene, 'workspace-pin-a') })
-    const sessionY = await openEmptySession(scene, clientA, 'pin A own Session')
-    await makeSessionNonblank(scene, clientA, sessionY, 'pin A seed')
+    const sessionY = await seedSession(scene, clientA, join(scene.workDir, 'client-workspace'), 'pin A seed')
     const clientB = await scene.startClient({ label: 'workspace-pin-b', ...clientDirectories(scene, 'workspace-pin-b') })
-    const sessionX = await openEmptySession(scene, clientB, 'pin B sibling Session')
-    await makeSessionNonblank(scene, clientB, sessionX, 'pin B seed')
+    const sessionX = await seedSession(scene, clientB, join(scene.workDir, 'client-workspace'), 'pin B seed')
     await scene.waitForSessionEvent(sessionY, 0, event => event.type === 'session/title',
       'archive sibling first-prompt title settled')
     const durableYBefore = durableEvents(scene, sessionY)
@@ -1156,15 +1091,13 @@ test('an external archive publishes the ordinary clear for a current draft and k
   try {
     const host = await scene.startHost({ scenario: 'question' })
     const clientA = await scene.startClient({ label: 'workspace-external-a', ...clientDirectories(scene, 'workspace-external-a') })
-    const sessionY = await openEmptySession(scene, clientA, 'external archive A Session')
-    await makeSessionNonblank(scene, clientA, sessionY, 'external archive A seed')
+    const sessionY = await seedSession(scene, clientA, join(scene.workDir, 'client-workspace'), 'external archive A seed')
     const clientB = await scene.startClient({ label: 'workspace-external-b', ...clientDirectories(scene, 'workspace-external-b') })
-    const sessionX = await openEmptySession(scene, clientB, 'external archive B Session')
-    await makeSessionNonblank(scene, clientB, sessionX, 'external archive B seed')
+    const sessionX = await seedSession(scene, clientB, join(scene.workDir, 'client-workspace'), 'external archive B seed')
 
     await clientA.type('keep this draft through the external archive')
     await waitForComposerPrefix(clientA, 'keep this draft', 'A holds a real draft')
-    // The pre-archive durable cut. `makeSessionNonblank` may seed more than one
+    // The pre-archive durable cut. The seed may produce more than one
     // durable user row; the contract here is that the archive + ordinary clear
     // submit NOTHING new, so compare the post-clear log against this cut.
     const archiveCut = durableEvents(scene, sessionY).length
@@ -1219,11 +1152,9 @@ test('an active sibling offers the explicit Stop and archive confirmation in the
   try {
     const host = await scene.startHost({ scenario: 'question' })
     const clientA = await scene.startClient({ label: 'workspace-active-a', ...clientDirectories(scene, 'workspace-active-a') })
-    const sessionY = await openEmptySession(scene, clientA, 'active archive A Session')
-    await makeSessionNonblank(scene, clientA, sessionY, 'active archive A seed')
+    const sessionY = await seedSession(scene, clientA, join(scene.workDir, 'client-workspace'), 'active archive A seed')
     const clientB = await scene.startClient({ label: 'workspace-active-b', ...clientDirectories(scene, 'workspace-active-b') })
-    const sessionX = await openEmptySession(scene, clientB, 'active archive B Session')
-    await makeSessionNonblank(scene, clientB, sessionX, 'active archive B seed')
+    const sessionX = await seedSession(scene, clientB, join(scene.workDir, 'client-workspace'), 'active archive B seed')
     await triggerQuestion(scene, host, clientB, sessionX,
       'active archive question seed', 'active archive pending Question')
 
@@ -1288,8 +1219,7 @@ test('forks a completed non-current Session with an official titled collision an
     const host = await scene.startHost({ scenario: 'question' })
     const dirsA = clientDirectories(scene, 'workspace-fork-a')
     const clientA = await scene.startClient({ label: 'workspace-fork-a', ...dirsA })
-    const sessionY = await openEmptySession(scene, clientA, 'fork A own Session')
-    await makeSessionNonblank(scene, clientA, sessionY, 'fork A seed')
+    const sessionY = await seedSession(scene, clientA, dirsA.cwd, 'fork A seed')
     // A's own current title is the REAL listed collision. It must make the
     // official source-title increment skip the already-used number.
     await clientA.submit('/title Topic (2)')
@@ -1300,8 +1230,7 @@ test('forks a completed non-current Session with an official titled collision an
 
     const dirsB = clientDirectories(scene, 'workspace-fork-b')
     const clientB = await scene.startClient({ label: 'workspace-fork-b', ...dirsB })
-    const sessionX = await openEmptySession(scene, clientB, 'fork B source Session')
-    await makeSessionNonblank(scene, clientB, sessionX, 'fork B seed')
+    const sessionX = await seedSession(scene, clientB, dirsB.cwd, 'fork B seed')
     await clientB.submit('/title Topic (1)')
     await scene.waitForSessionEvent(sessionX, 0,
       event => event.type === 'session/title'
@@ -1405,6 +1334,7 @@ test('forks a completed non-current Session with an official titled collision an
     )
     expect(lastSurfaceStatus(clientB)?.openSessionId, 'B adopted A forked child').toBe(sessionX)
 
+    await waitFrameGone(clientA, 'Sessions ·', 'the child open returned A to the main editor')
     await exitClientNormally(clientA, 'workspace fork A')
     await exitClientNormally(clientB, 'workspace fork B')
     await expectHostIdentityKept(scene, host, hostBefore, 'selected Fork after exits')
@@ -1429,29 +1359,29 @@ test('manages registered workspaces without stopping or deleting their sessions'
     const dirsB = { home: join(scene.workDir, 'clients', 'workspace-manage-b', 'home'), cwd: join(scene.workDir, 'ws-b') }
     for (const dir of [dirsA.home, dirsA.cwd, dirsB.home, dirsB.cwd]) mkdirSync(dir, { recursive: true, mode: 0o700 })
     const clientA = await scene.startClient({ label: 'workspace-manage-a', ...dirsA })
-    const sessionA = await openEmptySession(scene, clientA, 'manage A own Session')
-    await makeSessionNonblank(scene, clientA, sessionA, 'manage A seed')
+    const sessionA = await seedSession(scene, clientA, dirsA.cwd, 'manage A seed')
     const clientB = await scene.startClient({ label: 'workspace-manage-b', ...dirsB })
-    const sessionB = await openEmptySession(scene, clientB, 'manage B Session')
-    await makeSessionNonblank(scene, clientB, sessionB, 'manage B seed')
+    const sessionB = await seedSession(scene, clientB, dirsB.cwd, 'manage B seed')
     const hostBefore = await hostIdentity(scene, host)
     const durableABefore = durableEvents(scene, sessionA)
     const inventoryBefore = new Set(await scene.sessionIds())
-    // B holds a REAL pending Question while A manages its registration: the
-    // removal must neither settle nor stop that work.
-    const questionCallId = await triggerQuestion(scene, host, clientB, sessionB, 'manage B held question', 'B held question')
-    // The held Question's own durable events (tool/call, …) precede this cut:
-    // the Remove must add nothing to B's log while the Question stays pending.
-    const durableBAtRemove = durableEvents(scene, sessionB).length
-    const sentinel = join(dirsB.cwd, 'sb-5-sentinel.txt')
-    writeFileSync(sentinel, 'kept')
     // A third, empty registration is the SURVIVING Folder whose rename and
     // move must persist across the restart (B's own registration is removed).
     const survivorDir = join(scene.workDir, 'ws-survivor')
     mkdirSync(survivorDir, { recursive: true, mode: 0o700 })
-    const survivor = await scene.workspaceCreate(survivorDir)
-    void survivor
+    await scene.workspaceCreate(survivorDir)
+    // The one-shot workspace.create Peer also owns interaction listeners.
+    // Close it before a real Question is offered to the two TUI Clients.
 
+    // B holds a REAL pending Question while A manages its registration: the
+    // removal must neither settle nor stop that work.
+    const questionCallId = await triggerQuestion(scene, host, clientB, sessionB, 'manage B held question', 'B held question')
+    // The held Question has its own durable call and settlement owner.
+    // Independent automatic title publications are not Workspace mutations.
+    const durableBBefore = durableEvents(scene, sessionB)
+    const questionWorkCut = workEvents(host).length
+    const sentinel = join(dirsB.cwd, 'sb-5-sentinel.txt')
+    writeFileSync(sentinel, 'kept')
     await openWorkspace(clientA, 'A opens the Workspace to manage registrations')
     await waitFramePredicate(clientA, frame => frame.includes('ws-survivor') && frame.includes('ws-b'),
       'A lists the surviving and the B-owned registrations', 60_000)
@@ -1551,8 +1481,13 @@ test('manages registered workspaces without stopping or deleting their sessions'
     await waitFramePredicate(clientA, frame => frame.includes('Sessions ·') && !frame.includes('▸ ws-b') && !frame.includes('▾ ws-b'),
       'A no longer lists the removed B registration', 60_000)
     expect(existsSync(dirsB.cwd) && existsSync(sentinel), 'the removed registration left its directory and sentinel in place').toBe(true)
-    expect(durableEvents(scene, sessionB).length, 'remove touched the B Session log while its Question stayed pending').toBe(durableBAtRemove)
-    expect(durableEvents(scene, sessionA).length, 'remove touched the A Session log').toBe(durableABefore.length)
+    const durableBAfter = durableEvents(scene, sessionB)
+    expect(durableBAfter.slice(0, durableBBefore.length), 'remove changed previously persisted B events').toEqual(durableBBefore)
+    expect(transcriptEvents(durableBAfter), 'remove changed B transcript events while its Question stayed pending')
+      .toEqual(transcriptEvents(durableBBefore))
+    expect(transcriptEvents(durableEvents(scene, sessionA)), 'remove changed A transcript events')
+      .toEqual(transcriptEvents(durableABefore))
+    expectNoInteractionSettlement(scene, host, sessionB, questionWorkCut, durableBBefore.length, questionCallId, 'Workspace management')
     expect(new Set(await scene.sessionIds()), 'remove created or deleted a Session').toEqual(inventoryBefore)
     expect(lastSurfaceStatus(clientA)?.openSessionId, 'remove switched A').toBe(sessionA)
     expect(lastSurfaceStatus(clientB)?.openSessionId, 'remove stopped or switched B').toBe(sessionB)
@@ -1561,8 +1496,9 @@ test('manages registered workspaces without stopping or deleting their sessions'
     // B's held Question is still answerable and settles normally: nothing was
     // stopped by the registration removal.
     const workIndex = workEvents(host).length
-    await answerQuestion(scene, host, clientB, sessionB, questionCallId, workIndex, durableBAtRemove, 'B after removal')
-    await makeSessionNonblank(scene, clientB, sessionB, 'manage B after folder removal')
+    await answerQuestion(scene, host, clientB, sessionB, questionCallId, workIndex, durableBAfter.length, 'B after removal')
+    const seedCut = await submitAuthoredPrompt(scene, clientB, sessionB, 'manage B after folder removal-c1-nonblank-seed', 'manage B after folder removal')
+    await waitForSeedTurn(scene, sessionB, seedCut, 'manage B after folder removal')
     await waitFramePredicate(clientA, frame => frame.includes('ws-b') === false || frame.includes('Unassigned'),
       'A re-projects the surviving B Session under Unassigned', 60_000)
 

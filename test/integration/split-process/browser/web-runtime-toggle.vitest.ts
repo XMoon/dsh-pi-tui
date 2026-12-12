@@ -21,14 +21,13 @@ import {
   type SplitProcessHostHandle,
   type SplitProcessScene,
 } from '../../../support/split-process-fixture.ts'
-import { submitLine } from '../../../support/split-process-skills-ui.ts'
+import { submitFirstPrompt } from '../../../support/split-process-skills-ui.ts'
 import {
   closeWebPage,
   disableWeb,
   enableWeb,
   leaveToComposer,
   openWebPage,
-  waitForFrame,
 } from '../../../support/split-process-web-ui.ts'
 
 function clientDirectories(scene: SplitProcessScene, label: string): { cwd: string; home: string } {
@@ -124,28 +123,11 @@ test('the live web toggle never cancels a held turn and preserves issued browser
     const beforeOwners = protectedOwnerFingerprint(await scene.hostStatus(host))
 
     // ── The held Turn starts before Web is enabled ────────────────────────
-    client = await scene.startClient({ label: 'toggle-tui', ...clientDirectories(scene, 'toggle-tui') })
+    const dirs = clientDirectories(scene, 'toggle-tui')
+    client = await scene.startClient({ label: 'toggle-tui', ...dirs })
     const marker = `toggle-held-${Date.now().toString(36)}`
-    const step = async <T>(label: string, run: () => Promise<T>): Promise<T> => {
-      try {
-        return await run()
-      } catch (error) {
-        throw new Error(`${label}: ${error instanceof Error ? error.message : String(error)}`)
-      }
-    }
-    await step('open TUI session', () => client!.submit('/new'))
-    const surface = await step('wait TUI session', () => client!.waitForSurfaceStatus(
-      status => status.sessionOpen === true && typeof status.openSessionId === 'string',
-      'TUI Session', 120_000))
-    const sessionId = surface.openSessionId as string
-    // Type the prompt ONLY once the opened Session's real composer seat is
-    // painted; typing into the `/new` transition leaves the draft unsubmitted.
-    await waitForFrame(client, frame => frame.includes(sessionId) && /❯/u.test(frame),
-      'T3 composer ready', 60_000)
-    await step('submit prompt', () => submitLine(client!, marker, 'T3 prompt'))
-    const durableUser = await scene.waitForSessionEvent(sessionId, 0,
-      event => event.type === 'user/message' && JSON.stringify(event).includes(marker),
-      'the TUI durable user message', 120_000)
+    const sessionId = await submitFirstPrompt(scene, client, dirs.cwd, marker, 'T3 held prompt')
+    const durableUser = scene.sessionEvents(sessionId)?.find(event => event.type === 'user/message' && event.data?.source?.kind === 'user')
     expect(durableUser, 'the TUI prompt was not durable').toBeDefined()
     await waitForC1Event(heldRoot!, 'long-turn-held', 'the held Turn marker')
 
@@ -220,7 +202,7 @@ test('the live web toggle never cancels a held turn and preserves issued browser
     expect(answer.found, 'the recovered Browser never painted the Turn answer').toBe(true)
     const terminal = await scene.waitForSessionEvent(sessionId, releaseIndex,
       event => event.type === 'turn/end', 'the released Turn terminal', 120_000)
-    expect(Number(terminal.seq), 'the released Turn did not terminate').toBeGreaterThan(Number(durableUser.seq))
+    expect(Number(terminal.seq), 'the released Turn did not terminate').toBeGreaterThan(Number(durableUser!.seq))
     const tuiText = await client.text()
     expect(tuiText, 'the TUI did not paint the released Turn answer').toContain('long-turn answer')
 

@@ -32,12 +32,14 @@ test('Source Mode runs each read parity proof once with a bounded blocking step'
   }
 })
 
-test('Source Mode parity smokes build the vendored pi-tui dist first', () => {
-  const workflow = readFileSync(CI_WORKFLOW, 'utf8')
-  const build = workflow.indexOf('- name: Build vendored pi-tui before Source Mode smokes')
-  const firstSmoke = workflow.indexOf('- name: Remote Session read fixture smoke')
-  assert.ok(build >= 0, 'Source checks must build the private pi-tui export before importing projections')
-  assert.ok(firstSmoke > build, 'the vendored pi-tui build must precede every Remote smoke')
+test('Source Mode runs the Remote fixture after the vendored build, without duplicating npm compatibility', () => {
+  const { jobs } = parseYaml(readFileSync(CI_WORKFLOW, 'utf8'))
+  const steps = jobs['source-checks'].steps
+  const build = steps.findIndex(step => step.run === 'pnpm build:fork')
+  const fixture = steps.findIndex(step => step.run === 'pnpm smoke:remote-session-read')
+  assert.ok(build >= 0 && fixture > build)
+  assert.equal(steps[fixture].if, "env.DSH_MODE == 'source'")
+  assert.ok(jobs['client-family-compat'].steps.some(step => step.run === 'pnpm compat:dsh:client-family'))
 })
 
 test('Source Mode independently runs bounded fork/rewind parity', () => {

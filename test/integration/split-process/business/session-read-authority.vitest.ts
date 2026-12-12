@@ -14,6 +14,7 @@ import {
   type SplitProcessHostHandle,
   type SplitProcessScene,
 } from '../../../support/split-process-fixture.ts'
+import { submitFirstPrompt } from '../../../support/split-process-skills-ui.ts'
 
 type WorkEvent = Record<string, any>
 type ProbeRecord = Record<string, any>
@@ -347,30 +348,6 @@ async function triggerQuestion(
     event => event.kind === 'question-request' && event.sessionId === sessionId,
     `${label}: fixture question request`)
   return { sessionId, callId: callId as string }
-}
-
-/** Explicit Remote New reuses an eligible quiet blank. Complete one authored
- * turn on the first Session so a later `/new` proves a distinct Workspace
- * member rather than same-id blank adoption. */
-async function makeSessionNonblank(
-  scene: SplitProcessScene,
-  client: SplitProcessClient,
-  sessionId: string,
-  label: string,
-): Promise<void> {
-  const cut = eventCount(scene, sessionId)
-  const prompt = `${label}-c1-nonblank-seed`
-  await submitKnown(client, prompt, label)
-  // Input acceptance is the exact full durable occurrence; only after it is
-  // proven does the answer wait mean a Host answer stall rather than an input
-  // failure.
-  await scene.waitForSessionEvent(sessionId, cut,
-    event => event.type === 'user/message' && messageText(event.data) === prompt,
-    `${label}: exact authored occurrence`)
-  await scene.waitForSessionEvent(sessionId, cut,
-    event => event.type === 'assistant/message' && JSON.stringify(event.data ?? {}).includes('nonblank seed answer'),
-    `${label}: seed answer`)
-  await scene.waitForSessionEvent(sessionId, cut, event => event.type === 'turn/end', `${label}: seed Turn end`)
 }
 
 test('reads another Session without retaining it or admitting its Question', async () => {
@@ -881,11 +858,15 @@ test('follows Host Workspace membership across a replaced carrier without adopti
   let primary: unknown
   try {
     const host = await scene.startHost({ scenario: 'question' })
+    const dirsA = clientDirectories(scene, 'workspace-stream-a')
     const clientA = await scene.startClient({
-      label: 'workspace-stream-a', ...clientDirectories(scene, 'workspace-stream-a'), readAuthorityProof: true,
+      label: 'workspace-stream-a', ...dirsA, readAuthorityProof: true,
     })
-    const sessionY = await openEmptySession(scene, clientA, 'A opens a Host Workspace Session')
-    await makeSessionNonblank(scene, clientA, sessionY, 'A seed')
+    const sessionY = await submitFirstPrompt(scene, clientA, dirsA.cwd, 'A seed-c1-nonblank-seed', 'A seed')
+    await scene.waitForSessionEvent(sessionY, 0,
+      event => event.type === 'assistant/message' && JSON.stringify(event.data ?? {}).includes('nonblank seed answer'),
+      'A seed: seed answer')
+    await scene.waitForSessionEvent(sessionY, 0, event => event.type === 'turn/end', 'A seed: seed Turn end')
     const peer = clientDirectories(scene, 'workspace-peer-b')
     const clientB = await scene.startClient({
       label: 'workspace-peer-b', ...peer, readAuthorityProof: true,

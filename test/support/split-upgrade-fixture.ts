@@ -449,7 +449,7 @@ class UpgradeClient implements UpgradeClientHandle {
     try {
       const state = await this.terminal.state().catch(() => undefined)
       if (state !== undefined && state.exited !== null) {
-        if (state.exited !== 0) errors.push(new Error(`${this.label} was already exited with code ${String(state.exited)}`))
+        if (state.exited !== 0 || state.exit_signal != null) errors.push(new Error(`${this.label} was already exited with code ${String(state.exited)}, signal ${String(state.exit_signal)}`))
       } else {
         await this.terminal.submit('/exit')
         const deadline = Date.now() + 60_000
@@ -458,14 +458,18 @@ class UpgradeClient implements UpgradeClientHandle {
         while (Date.now() < deadline) {
           const current = await this.terminal.state().catch(() => undefined)
           if (current !== undefined && current.exited !== null) {
-            if (current.exited !== 0) errors.push(new Error(`${this.label} exit code was ${String(current.exited)}`))
+            if (current.exited !== 0 || current.exit_signal != null) errors.push(new Error(`${this.label} exit code was ${String(current.exited)}, signal ${String(current.exit_signal)}`))
             exited = true
             break
           }
           if (!choiceTaken) {
-            const frame = await this.terminal.text({ full: true }).catch(() => '')
-            if (frame.includes('Disconnect from dsh-pi-tui')) {
-              await this.#waitForText('Keep working and disconnect', `${this.label} busy exit choice`, 60_000, true)
+            const frame = await this.terminal.text().catch(() => '')
+            // Both daemon choices have the same title. Only the currently
+            // selected non-destructive action authorizes Enter; a historical
+            // title in scrollback does not. Keep observing real exit as well.
+            if (frame.includes('Disconnect from dsh-pi-tui')
+              && (frame.includes('> Keep working and disconnect')
+                || frame.includes('> Disconnect without stopping'))) {
               await this.terminal.press('Enter')
               choiceTaken = true
             }
@@ -552,15 +556,6 @@ class UpgradeClient implements UpgradeClientHandle {
     }
   }
 
-  async #waitForText(text: string, label: string, timeoutMs: number, full: boolean): Promise<void> {
-    const started = Date.now()
-    while (Date.now() - started < timeoutMs) {
-      const frame = await this.terminal.text({ full }).catch(() => '')
-      if (frame.includes(text)) return
-      await sleep(50)
-    }
-    throw new Error(`${label}: the terminal never showed ${JSON.stringify(text)} within ${String(timeoutMs)}ms`)
-  }
 }
 
 class Scene implements UpgradeScene {

@@ -74,6 +74,21 @@ export class PublicObservationError extends Error {
   }
 }
 
+/**
+ * Global scans of the installed public Host/Client use the named dist entry
+ * which the product actually passes to Node. A failed realpath of an
+ * unrelated absolute argument is not an unknown product process.
+ * A plausible named entry still requires full capture, including its home.
+ */
+export function publicNamedEntryCandidate(observed, entry, role) {
+  if (observed.kind === 'ok') return observed.entry === entry
+  if (observed.kind === 'unknown' && observed.code === 'ENTRY_UNREADABLE'
+    && typeof observed.argv?.[1] === 'string') {
+    return observed.argv[1] === entry || observed.argv[1].endsWith(`/dist/${role}`)
+  }
+  return undefined
+}
+
 export function isPublicObservationPlatformSupported(platform = process.platform) {
   return SUPPORTED_PLATFORMS.has(platform)
 }
@@ -137,8 +152,8 @@ export function publicPathPresence(path) {
  * Strict Linux `/proc/<pid>/cmdline` decoder.
  *
  * The kernel writes argv entries NUL-separated with one trailing NUL. Empty
- * interior arguments are preserved. A missing trailing NUL, an empty exec path
- * or invalid UTF-8 is `unknown`.
+ * arguments, including argv[0], are preserved. A missing trailing NUL or
+ * invalid UTF-8 is `unknown`.
  */
 export function parseLinuxCommandLine(buffer) {
   if (!Buffer.isBuffer(buffer) || buffer.length === 0 || buffer[buffer.length - 1] !== 0) {
@@ -156,7 +171,7 @@ export function parseLinuxCommandLine(buffer) {
     start = index + 1
   }
   // The loop above dropped the final empty segment after the trailing NUL.
-  if (argv.length === 0 || argv[0] === '') return unknown('ARGV_FRAMING')
+  if (argv.length === 0) return unknown('ARGV_FRAMING')
   return { kind: 'ok', argv }
 }
 
@@ -568,7 +583,16 @@ export function admitPublicObservation(observation, expected = {}) {
   }
   if (expected.entry !== undefined) {
     const actual = canonicalEntry(argv[1])
-    if (actual === undefined) return { admitted: false, reason: 'canonical-entry-unreadable' }
+    if (actual === undefined) {
+      // An unavailable entry in another positively identified private home
+      // cannot be this Scene's process. A missing or matching home proves
+      // no such exclusion.
+      if (expected.home !== undefined && observation.envMap?.has('DSH_HOME')
+        && observation.envMap.get('DSH_HOME') !== expected.home) {
+        return { admitted: false, reason: 'dsh-home-mismatch' }
+      }
+      return { admitted: false, reason: 'canonical-entry-unreadable' }
+    }
     if (actual !== canonicalEntry(expected.entry)) {
       return { admitted: false, reason: 'canonical-entry-mismatch' }
     }
@@ -1065,15 +1089,17 @@ export function createPublicObservation({ anchor, koffiEntry, kernel, platform =
         return stateBefore.state === 'gone' ? gone() : unknown(stateBefore.code)
       }
       const parsed = darwin.readProcargs(pid, { argvOnly: true })
-      if (parsed.kind !== 'ok') return parsed
       const stateAfter = kernelState(pid)
       if (stateAfter.state !== 'alive') {
         return stateAfter.state === 'gone' ? gone() : unknown(stateAfter.code)
       }
-      if (stateAfter.birth !== stateBefore.birth
-        || !identityTopologyMatches(stateBefore.identity, stateAfter.identity)) {
+      // Only the entry belongs to this observation. Reparenting or a group
+      // change does not change the process birth or establish a different
+      // entry. Full capture separately proves the required topology.
+      if (stateAfter.birth !== stateBefore.birth) {
         return unknown('TORN_OBSERVATION')
       }
+      if (parsed.kind !== 'ok') return parsed
       if (!Array.isArray(parsed.argv) || parsed.argv.length < 2
         || typeof parsed.argv[1] !== 'string' || parsed.argv[1] === ''
         || !isAbsolute(parsed.argv[1])) {

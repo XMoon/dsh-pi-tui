@@ -162,27 +162,15 @@ test('the pre-Ready ACP listener admits real peers, enforces capacity and retire
     expect(capacityTerminal.kind, 'the capacity refusal is a real remote close').toBe('socket-close')
     await fifth.close()
 
-    // Retire one real connection and prove its socket terminal before a fresh
-    // legal handshake. Only the already-classified capacity-release race may
-    // be observed; arbitrary initialize errors are never swallowed.
+    // The local carrier terminal is not the Host's capacity release.
+    // Wait for the real Host close record before opening the replacement.
+    const closeCut = (await scene.entryRecords(boundAttempt!)).length
     await peers[0]!.close()
-    let replacement: AcpRawPeer | undefined
-    const replacementDeadline = Date.now() + 30_000
-    for (;;) {
-      const candidate = new AcpRawPeer(await scene.openAcpRaw(boundAttempt!))
-      const message = await candidate.initialize()
-      if (message.error?.data?.code === 'LOCAL_ACP_CAPACITY_EXCEEDED') {
-        await candidate.close()
-        if (Date.now() >= replacementDeadline) {
-          throw new Error('the retired connection never freed a real ACP slot')
-        }
-        await sleep(50)
-        continue
-      }
-      expect(message.result?.protocolVersion, 'the replacement handshake answers v1').toBe(1)
-      replacement = candidate
-      break
-    }
+    await expect.poll(async () => (await scene.entryRecords(boundAttempt!)).slice(closeCut)
+      .some(record => record.m4a0 === 'diag' && record.message === 'local-acp.connection.close'
+        && record.connections === 3),
+    { timeout: 30_000, interval: 25, message: 'the Host retired one of the four admitted peers' }).toBe(true)
+    const replacement = await openBoundRawPeer(scene, boundAttempt!)
     const heldSibling = peers[1]!
     const heldBefore = await heldSibling.request('session/list', {})
     expect(Array.isArray(heldBefore.result?.sessions), 'the still-held sibling serves before the retirement').toBe(true)

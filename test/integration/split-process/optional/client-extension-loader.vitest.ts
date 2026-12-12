@@ -223,20 +223,20 @@ async function confirmChoice(
   settled: () => Promise<boolean>,
   timeoutMs = 60_000,
 ): Promise<void> {
+  // The extension choice's Enter dispatches the write directly. A stale
+  // painted confirmation hint is not permission to send a second Enter.
+  await waitFor(`${label}: painted choice admits confirmation`, async () =>
+    /Enter confirm/u.test(actionBarOf(await frameOf(client))), timeoutMs)
   await client.press('Enter')
   const started = Date.now()
-  let confirmed = false
   for (;;) {
-    if (await settled()) return
     const frame = await frameOf(client)
-    // The Settings editor can interpose its OWN confirmation step for a
-    // Config write. That is a distinct gesture, not a repeat of the choice.
-    if (!confirmed && /Enter confirm/u.test(actionBarOf(frame))) {
-      await client.press('Enter')
-      confirmed = true
-    }
+    // A persisted value can become visible before the Client leaves its
+    // pending edit phase. Wait for the settled Detail as well as the result.
+    if (!frame.includes('Choose value') && !frame.includes('Saving…')
+      && /\[Details\]/u.test(frame) && await settled()) return
     if (Date.now() - started >= timeoutMs) {
-      throw new Error(`${label}: the native choice never settled:\n${await frameOf(client)}`)
+      throw new Error(`${label}: the native choice never settled:\n${frame}`)
     }
     await sleep(100)
   }
@@ -459,14 +459,6 @@ test('installed extension packages apply and dispose through the official loader
     }
     expect(scene.hostSessionLogCount(), 'a sessionless extension command created a Host Session').toBe(sessionLogBefore)
 
-    // The official PM selection and the local ACTIVE entry are separate facts.
-    await openPluginDetail(clientA, pkgA.name, 'A plugin detail')
-    await scrollDetailTo(clientA, 'This Client ./tui', 'A plugin detail')
-    const pmDetail = await frameOf(clientA)
-    expect(pmDetail, 'the Detail must state the official profile selection').toMatch(/Host profile\s+Selected/u)
-    expect(pmDetail, 'the Detail must state this Client ./tui ACTIVE').toMatch(/This Client \.\/tui\s+Active/u)
-    await leaveSettings(clientA, 'A after plugin detail')
-
     // ── 2. Two-Client Settings stale: B loses to A's real winner ────────
     await openExtensionsRows(clientB, 'B extensions')
     await selectExtensionRow(clientB, 'R8 A label', 'B stages sigma')
@@ -495,26 +487,53 @@ test('installed extension packages apply and dispose through the official loader
       Promise.resolve(readUserData(scene.installation.profileDir, extensionConfigRowId(pkgB.name))?.limit === 11))
     expect(userLabel(scene.installation.profileDir, extensionConfigRowId(pkgA.name)), 'B independent write changed A').toBe('omega')
     await waitForText(clientB, 'Host profile · effective: 11', 'B effective limit read-back')
+    // A verified Host save schedules an asynchronous official Loader update.
+    // The old registration may still be painted until that update re-applies B.
+    // Open the next edit only after the real Client has adopted the new Config.
+    await waitForSentinel(fixtures.sentinelPath, record => record.event === 'tui-apply'
+      && record.package === pkgB.name && record.pid === pidB
+      && record.config === JSON.stringify({ label: 'bravo', limit: 11 }),
+    'B applies the saved Config before opening the reset')
     await selectExtensionRow(clientB, 'R8 B limit', 'B resets to inherited')
     await chooseOption(clientB, 2, 'inherit', 'B chose inherited')
+    const bResetCut = sentinelRecords(fixtures.sentinelPath).length
     await confirmChoice(clientB, 'B inherited reset', () =>
       Promise.resolve(readUserData(scene.installation.profileDir, extensionConfigRowId(pkgB.name))?.limit !== 11))
     await waitForText(clientB, 'Host profile · effective: 7', 'B restored inherited limit read-back')
+    await waitFor('B applies the inherited Config after reset', () =>
+      Promise.resolve(sentinelRecords(fixtures.sentinelPath).slice(bResetCut).some(record => record.event === 'tui-apply'
+        && record.package === pkgB.name && record.pid === pidB
+        && record.config === JSON.stringify({ label: 'bravo', limit: 7 }))))
     await leaveSettings(clientB, 'B after extensions')
-    // A resets its own label back to the inherited alpha.
+    // A resets its own label through the official unset, not set(alpha).
+    await waitForSentinel(fixtures.sentinelPath, record => record.event === 'tui-apply'
+      && record.package === pkgA.name && record.pid === pidA
+      && record.config === JSON.stringify({ label: 'omega', limit: 3 }),
+    'A applies the saved Config before opening the reset')
     await backToExtensionRows(clientA, 'A reset rows')
     await selectExtensionRow(clientA, 'R8 A label', 'A resets alpha')
-    await chooseOption(clientA, 0, 'alpha', 'A chose alpha')
+    await chooseOption(clientA, 0, 'inherit', 'A chose inherited')
+    const aResetCut = sentinelRecords(fixtures.sentinelPath).length
     await confirmChoice(clientA, 'A alpha reset', () => {
       const value = readUserData(scene.installation.profileDir, extensionConfigRowId(pkgA.name))?.label
       return Promise.resolve(value === undefined || value === 'alpha')
     })
     await waitForText(clientA, 'Host profile · effective: alpha', 'A restored inherited label read-back')
+    await waitFor('A applies the inherited Config after reset', () =>
+      Promise.resolve(sentinelRecords(fixtures.sentinelPath).slice(aResetCut).some(record => record.event === 'tui-apply'
+        && record.package === pkgA.name && record.pid === pidA
+        && record.config === JSON.stringify({ label: 'alpha', limit: 3 }))))
     await leaveSettings(clientA, 'A after extensions')
 
     // ── 3. Official PM disable/re-enable with independent peer reads ───
     const disposesBeforeDisable = expectedDisposeCount(fixtures.sentinelPath, pkgA.name, pidA)
     await openPluginDetail(clientA, pkgA.name, 'A disable')
+    // First inventory of this Client: no cached Detail while a remount read
+    // is pending. Official selection and local ACTIVE are distinct facts.
+    await scrollDetailTo(clientA, 'This Client ./tui', 'A plugin detail')
+    const pmDetail = await frameOf(clientA)
+    expect(pmDetail, 'the Detail must state the official profile selection').toMatch(/Host profile\s+Selected/u)
+    expect(pmDetail, 'the Detail must state this Client ./tui ACTIVE').toMatch(/This Client \.\/tui\s+Active/u)
     await scrollDetailTo(clientA, 'Disable…', 'A disable action')
     await activateDetailAction(clientA, 'Disable…', 'Enable…', 'A disable')
     await leaveSettings(clientA, 'A after disable')
@@ -528,18 +547,22 @@ test('installed extension packages apply and dispose through the official loader
     const liveA = clientA
     await waitFor(`A footer contribution is removed`, async () => !(await frameOf(liveA)).includes('R8-A-LIVE'))
     expect((await frameOf(clientA)).includes('R8-DUAL-LIVE'), 'the Dual footer disappeared with A').toBe(true)
-    // The peer observes the DISABLED Host profile through its OWN real refresh.
+    // B's first real Plugin Manager read observes the DISABLED profile.
+    // Act from that same Detail rather than remounting A against cached facts.
     const disposeBeforePeerRefresh = expectedDisposeCount(fixtures.sentinelPath, pkgA.name, pidB)
-    await refreshPluginList(clientB, 'B peer disable refresh')
+    await openPluginDetail(clientB, pkgA.name, 'B peer disabled Detail')
     await waitFor(`B disposed its stale A entry`, () =>
       Promise.resolve(expectedDisposeCount(fixtures.sentinelPath, pkgA.name, pidB) > disposeBeforePeerRefresh))
-    await leaveSettings(clientB, 'B after peer disable refresh')
-    // A re-enables the SAME installed bytes; its own Client re-applies.
+    // B re-enables the SAME installed bytes; both existing PIDs re-apply.
     const appliesBeforeEnable = expectedApplyCount(fixtures.sentinelPath, pkgA.name, pidA)
-    await openPluginDetail(clientA, pkgA.name, 'A re-enable')
-    await scrollDetailTo(clientA, 'Enable…', 'A enable action')
-    await activateDetailAction(clientA, 'Enable…', 'Disable…', 'A re-enable')
-    await leaveSettings(clientA, 'A after re-enable')
+    const appliesBeforePeerEnable = expectedApplyCount(fixtures.sentinelPath, pkgA.name, pidB)
+    await activateDetailAction(clientB, 'Enable…', 'Disable…', 'B re-enable')
+    await leaveSettings(clientB, 'B after re-enable')
+    await waitFor(`B creates a NEW fiber after re-enable`, () =>
+      Promise.resolve(expectedApplyCount(fixtures.sentinelPath, pkgA.name, pidB) > appliesBeforePeerEnable), 60_000)
+    await waitForText(clientB, 'R8-A-LIVE', 'B re-enabled A footer')
+    await refreshPluginList(clientA, 'A peer re-enable refresh')
+    await leaveSettings(clientA, 'A after peer re-enable')
     await waitFor(`A created a NEW fiber after re-enable`, () =>
       Promise.resolve(expectedApplyCount(fixtures.sentinelPath, pkgA.name, pidA) > appliesBeforeEnable))
     await waitForText(clientA, 'R8-A-LIVE', 'A footer after re-enable')
@@ -556,12 +579,6 @@ test('installed extension packages apply and dispose through the official loader
     expect((await scene.hostStatus(host)).localHost?.instanceId, 'the PM lifecycle replaced the Host').toBe(hostInstance)
     expect(protectedOwnerFingerprint(await scene.hostStatus(host)), 'the PM lifecycle re-mounted a protected Host owner')
       .toBe(protectedBefore)
-    const appliesBeforePeerEnable = expectedApplyCount(fixtures.sentinelPath, pkgA.name, pidB)
-    await refreshPluginList(clientB, 'B peer re-enable refresh')
-    await waitFor(`B re-applies the re-enabled A package`, () =>
-      Promise.resolve(expectedApplyCount(fixtures.sentinelPath, pkgA.name, pidB) > appliesBeforePeerEnable), 60_000)
-    await leaveSettings(clientB, 'B after peer re-enable')
-    await waitForText(clientB, 'R8-A-LIVE', 'B peer re-enabled A footer')
 
     // ── 5. Same-PID HMR with unchanged bytes ────────────────────────────
     // The Supervisor's SIGUSR2 replacement probe is ONE per Client, so the

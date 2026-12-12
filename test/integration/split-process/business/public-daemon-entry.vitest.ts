@@ -25,6 +25,13 @@ async function frameText(launch: PublicDaemonLaunch): Promise<string> {
   return await launch.text()
 }
 
+async function waitForCommittedTitle(scene: SplitProcessScene, sessionId: string, title: string): Promise<void> {
+  await scene.waitForSessionEvent(sessionId, 0, event => {
+    const data = event.data as { title?: string; source?: { kind?: string } } | undefined
+    return event.type === 'session/title' && data?.title === title && data.source?.kind === 'user'
+  }, `the durable user title ${title}`)
+}
+
 function fileDigest(path: string): string {
   return createHash('sha256').update(readFileSync(path)).digest('hex')
 }
@@ -269,14 +276,18 @@ test('explicit New hides quiet blanks, closes without writing, reuses the actual
       event => event.type === 'assistant/message' && JSON.stringify(event.data ?? {}).includes('stub answer'),
       'RBS-1 started history answer')
     await seeded.submit('/title Started H')
-    await waitForFrame(seeded, 'Started H', 'RBS-1 started history title')
+    await waitForCommittedTitle(scene, historyId, 'Started H')
 
     const beforeFirstBlank = new Set(await scene.sessionIds())
     await seeded.submit('/new')
     const firstBlankId = await scene.waitForNewSessionId(beforeFirstBlank, 'RBS-1 first quiet blank')
-    await waitForFrame(seeded, '❯', 'RBS-1 first blank composer')
+    // Host publication precedes Client navigation. The old composer is also
+    // visible during the transition; wait for the new blank presentation.
+    await waitForFrameMatch(seeded,
+      frame => frame.includes('❯') && !frame.includes('Started H') && !frame.includes('started history prompt'),
+      'RBS-1 first blank replaces the started presentation')
     await seeded.submit('/title Quiet B')
-    await waitForFrame(seeded, 'Quiet B', 'RBS-1 first blank title')
+    await waitForCommittedTitle(scene, firstBlankId, 'Quiet B')
     expect((scene.sessionEvents(firstBlankId) ?? []).some(event => event.type === 'turn/start'),
       'the explicit New operation itself starts no Turn').toBe(false)
     await exitPublicLaunch(seeded, 'RBS-1 first blank launch')
@@ -313,7 +324,7 @@ test('explicit New hides quiet blanks, closes without writing, reuses the actual
     const secondBlankId = await scene.waitForNewSessionId(beforeSecondBlank, 'RBS-1 second quiet blank')
     expect(secondBlankId).not.toBe(firstBlankId)
     await minimal.submit('/title Quiet C')
-    await waitForFrame(minimal, 'Quiet C', 'RBS-1 second blank title')
+    await waitForCommittedTitle(scene, secondBlankId, 'Quiet C')
     expect((scene.sessionEvents(secondBlankId) ?? []).some(event => event.type === 'turn/start'),
       'the different-preset normal launch creates a quiet blank without a Turn').toBe(false)
     await exitPublicLaunch(minimal, 'RBS-1 second blank launch')
@@ -388,7 +399,9 @@ test('explicit New hides quiet blanks, closes without writing, reuses the actual
     const freshId = await scene.waitForNewSessionId(beforeFresh, 'RBS-1 fresh actual-id create')
     expect(freshId).not.toBe(firstBlankId)
     expect(freshId).not.toBe(secondBlankId)
-    await waitForFrame(browser, '❯', 'RBS-1 fresh Session composer')
+    await waitForFrameMatch(browser,
+      frame => frame.includes('❯') && !frame.includes('Quiet B') && !frame.includes('first prompt on reused blank'),
+      'RBS-1 fresh Session replaces the started blank presentation')
     expect((scene.sessionEvents(freshId) ?? []).some(event => event.type === 'turn/start'),
       'the no-eligible-candidate New creates one quiet Session without a Turn').toBe(false)
 
@@ -437,7 +450,7 @@ test('daemon blank allocation excludes a live window, reuses on serial open/exit
     expect(hostIdentity, 'the allocation seed authenticated one Host').toBeTruthy()
     const blankId = await scene.waitForNewSessionId(beforeSeed, 'allocation seed quiet blank')
     await seed.submit('/title Alloc Q')
-    await waitForFrame(seed, 'Alloc Q', 'allocation seed blank title')
+    await waitForCommittedTitle(scene, blankId, 'Alloc Q')
     await exitPublicLaunch(seed, 'allocation seed')
     const rosterAfterSeed = [...await scene.sessionIds()].sort()
     expect(rosterAfterSeed, 'the quiet blank exists as one durable roster row').toContain(blankId)
@@ -750,6 +763,8 @@ test('keeps the default Direct launch independent of the split backend', async (
     const peer = await scene.startPublicDaemon({ label: 'direct-warm-host', backend: 'daemon' })
     launches.push(peer)
     await waitForFrame(peer, '❯', 'the warm peer composer')
+    const warmSession = await scene.waitForNewSessionId(new Set(sessionsAtStart), 'the warm peer Session')
+    await scene.waitForHostSessionHeader(warmSession, 'the warm peer Session header')
     expect(peer.host, 'the warm peer owns a real Host').not.toBeNull()
     expect(peer.client, 'the warm peer owns a real Client').not.toBeNull()
     const peerBefore = await peer.kernelState()
@@ -896,6 +911,8 @@ test('refuses illegal public backend inputs before creating a split Host', async
     const peer = await scene.startPublicDaemon({ label: 'refuse-warm-host', backend: 'daemon' })
     launches.push(peer)
     await waitForFrame(peer, '❯', 'the warm refusal peer composer')
+    const warmSession = await scene.waitForNewSessionId(new Set(beforeMutual), 'the warm peer Session')
+    await scene.waitForHostSessionHeader(warmSession, 'the warm peer Session header')
     const warmBefore = await peer.kernelState()
     expect(warmBefore.hostState).toBe('alive')
     expect(warmBefore.clientState).toBe('alive')
@@ -1367,45 +1384,40 @@ test('persists the public daemon preference for the next launch without restarti
     // applied the Down transition, leaving the chooser open.
     await waitForFrame(current, '> Daemon', 'the Daemon candidate focused')
     await current.press('Enter')
-    // The optional OS-supervision prompt is a real platform representation on
-    // macOS; Linux may write the preference directly. The transient
-    // "Status Verified" row is not the durable fact: the authoritative Value
-    // readback, the next-launch scope and the later real launch are.
+    // A verified Direct -> Daemon preference offers setup on this live
+    // Settings lease. Later declines management IO without another save.
     await waitForFrameMatch(current,
-      frame => frame.includes('Value       Daemon') || frame.includes('> Not now'),
-      'the authoritative backend readback or optional supervision prompt')
-    const installFrame = await current.text()
-    if (installFrame.includes('> Not now')) await current.press('Enter')
-    await waitForFrame(current, 'Value       Daemon', 'the authoritative backend readback')
-    await waitForFrame(current, 'Applies on next launch; current TUI/Host remains', 'the next-launch-only statement')
-    await waitForFrame(current, 'Current launch: daemon (environment override)', 'the current launch override fact')
+      frame => frame.includes('Daemon setup') && frame.includes('> Later')
+        && frame.includes('Confirm [Enter]'),
+      'the verified Backend change offers the Later setup action')
+    await current.press('Enter')
+    await waitForFrameMatch(current,
+      frame => !frame.includes('Daemon works without installing')
+        && /Value\s+Daemon(?:\s|$)/u.test(frame) && frame.includes('Saved'),
+      'the verified backend readback after declining setup')
 
     const after = await current.kernelState()
     expect(after.hostPid, 'the current Host process was not restarted').toBe(before.hostPid)
+    expect(after.hostBirth, 'the current Host birth was not replaced').toBe(before.hostBirth)
+    expect(after.hostInstanceId, 'the current Host instance was not replaced').toBe(before.hostInstanceId)
     expect(after.clientPid, 'the current Client process was not restarted').toBe(before.clientPid)
     expect(after.hostState).toBe('alive')
     expect(after.clientState).toBe('alive')
     expect((await current.daemonStatus()).fields.host).toBe('ready')
 
-    for (let attempt = 0; attempt < 4; attempt += 1) {
-      const frame = await current.text()
-      if (frame.includes('❯') && !frame.includes('Settings')) break
-      await current.press('Escape')
-      await sleep(250)
-    }
-    await waitForFrame(current, '❯', 'Settings closed back to the chat')
+    await current.press('Escape')
+    await waitForFrame(current, 'Settings · Host · Rows', 'Backend detail returned to the Host rows')
+    await current.press('Escape')
+    await waitForFrame(current, 'Settings · Categories', 'Host rows returned to the categories')
+    await current.press('Escape')
+    await waitForFrameMatch(current,
+      frame => !frame.includes('Settings ·') && frame.includes('❯'),
+      'Settings closed back to the chat')
     await exitPublicLaunch(current, 'settings current launch')
     await current.stopHost()
 
-    const persisted = await scene.startPublicDaemon({ label: 'settings-persisted-daemon' })
-    launches.push(persisted)
-    expect(persisted.client, 'the saved Daemon preference starts a real Client without env').not.toBeNull()
-    expect(persisted.host, 'the saved Daemon preference starts/attaches a real Host without env').not.toBeNull()
-    await waitForFrame(persisted, '❯', 'the persisted daemon composer')
-    expect((await persisted.daemonStatus()).fields.host).toBe('ready')
-    await exitPublicLaunch(persisted, 'persisted daemon launch')
-    await persisted.stopHost()
-
+    // One env-override launch followed by one unoverridden cold launch proves
+    // both precedence and persistence, without an intermediate Host generation.
     const directOverride = await scene.startPublicDaemon({ label: 'settings-env-direct', backend: 'direct' })
     launches.push(directOverride)
     expect(directOverride.host, 'the Direct env override starts no Host').toBeNull()
@@ -1418,6 +1430,7 @@ test('persists the public daemon preference for the next launch without restarti
     expect(persistedAgain.client, 'the Direct env override did not rewrite the saved Daemon preference').not.toBeNull()
     expect(persistedAgain.host, 'the persisted preference still starts a daemon Host').not.toBeNull()
     await waitForFrame(persistedAgain, '❯', 'the persisted daemon composer after the Direct override')
+    expect((await persistedAgain.daemonStatus()).fields.host).toBe('ready')
     await exitPublicLaunch(persistedAgain, 'persisted daemon after Direct')
     await persistedAgain.stopHost()
   } catch (error) {

@@ -18,7 +18,9 @@ import { join } from 'node:path'
 import { expect, test } from 'vitest'
 
 import { readWorkProof, waitForWorkProof } from '../../../support/split-work-proof.ts'
+import { submitLine, waitForFrame } from '../../../support/split-process-skills-ui.ts'
 import {
+  composerDraft,
   createSplitProcessScene,
   type PublicDaemonLaunch,
 } from '../../../support/split-process-fixture.ts'
@@ -173,7 +175,8 @@ test(TEST_TITLE, async () => {
         && event.exitCode === 0 && typeof event.stdout === 'string'
         && event.stdout.includes(facts!.markers!.user!) && event.stderr === '',
       'the official ctx.subprocess bare spawn for the exact Session', 180_000)
-    await managedClient.submit('/exit')
+    await waitForFrame(managedClient, frame => composerDraft(frame) === '', 'the managed PATH composer settled before exit')
+    await submitLine(managedClient, '/exit', 'the managed PATH exit')
     expect((await managedClient.waitForExit(120_000)).code, 'the managed PATH Client did not exit 0').toBe(0)
     await managedClient.close()
 
@@ -219,7 +222,8 @@ test(TEST_TITLE, async () => {
     const p6 = await runForegroundProbe(scene, inheritClient, facts!, 'path-inherit')
     assertProbeOutput(p6.text, facts!, { augmented: false, label: 'the inherit launchd Host' })
     expect(JSON.stringify(p6.events), 'the synthetic sensitive value leaked into the inherit Session').not.toContain(facts!.sentinel!)
-    await inheritClient.submit('/exit')
+    await waitForFrame(inheritClient, frame => composerDraft(frame) === '', 'the inherit PATH composer settled before exit')
+    await submitLine(inheritClient, '/exit', 'the inherit PATH exit')
     expect((await inheritClient.waitForExit(120_000)).code, 'the inherit PATH Client did not exit 0').toBe(0)
     await inheritClient.close()
 
