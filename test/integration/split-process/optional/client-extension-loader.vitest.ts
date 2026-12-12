@@ -495,21 +495,42 @@ test('installed extension packages apply and dispose through the official loader
       Promise.resolve(readUserData(scene.installation.profileDir, extensionConfigRowId(pkgB.name))?.limit === 11))
     expect(userLabel(scene.installation.profileDir, extensionConfigRowId(pkgA.name)), 'B independent write changed A').toBe('omega')
     await waitForText(clientB, 'Host profile · effective: 11', 'B effective limit read-back')
+    // A verified Host save schedules an asynchronous official Loader update.
+    // The old registration may still be painted until that update re-applies B.
+    // Open the next edit only after the real Client has adopted the new Config.
+    await waitForSentinel(fixtures.sentinelPath, record => record.event === 'tui-apply'
+      && record.package === pkgB.name && record.pid === pidB
+      && record.config === JSON.stringify({ label: 'bravo', limit: 11 }),
+    'B applies the saved Config before opening the reset')
     await selectExtensionRow(clientB, 'R8 B limit', 'B resets to inherited')
     await chooseOption(clientB, 2, 'inherit', 'B chose inherited')
+    const bResetCut = sentinelRecords(fixtures.sentinelPath).length
     await confirmChoice(clientB, 'B inherited reset', () =>
       Promise.resolve(readUserData(scene.installation.profileDir, extensionConfigRowId(pkgB.name))?.limit !== 11))
     await waitForText(clientB, 'Host profile · effective: 7', 'B restored inherited limit read-back')
+    await waitFor('B applies the inherited Config after reset', () =>
+      Promise.resolve(sentinelRecords(fixtures.sentinelPath).slice(bResetCut).some(record => record.event === 'tui-apply'
+        && record.package === pkgB.name && record.pid === pidB
+        && record.config === JSON.stringify({ label: 'bravo', limit: 7 }))))
     await leaveSettings(clientB, 'B after extensions')
-    // A resets its own label back to the inherited alpha.
+    // A resets its own label through the official unset, not set(alpha).
+    await waitForSentinel(fixtures.sentinelPath, record => record.event === 'tui-apply'
+      && record.package === pkgA.name && record.pid === pidA
+      && record.config === JSON.stringify({ label: 'omega', limit: 3 }),
+    'A applies the saved Config before opening the reset')
     await backToExtensionRows(clientA, 'A reset rows')
     await selectExtensionRow(clientA, 'R8 A label', 'A resets alpha')
-    await chooseOption(clientA, 0, 'alpha', 'A chose alpha')
+    await chooseOption(clientA, 0, 'inherit', 'A chose inherited')
+    const aResetCut = sentinelRecords(fixtures.sentinelPath).length
     await confirmChoice(clientA, 'A alpha reset', () => {
       const value = readUserData(scene.installation.profileDir, extensionConfigRowId(pkgA.name))?.label
       return Promise.resolve(value === undefined || value === 'alpha')
     })
     await waitForText(clientA, 'Host profile · effective: alpha', 'A restored inherited label read-back')
+    await waitFor('A applies the inherited Config after reset', () =>
+      Promise.resolve(sentinelRecords(fixtures.sentinelPath).slice(aResetCut).some(record => record.event === 'tui-apply'
+        && record.package === pkgA.name && record.pid === pidA
+        && record.config === JSON.stringify({ label: 'alpha', limit: 3 }))))
     await leaveSettings(clientA, 'A after extensions')
 
     // ── 3. Official PM disable/re-enable with independent peer reads ───
