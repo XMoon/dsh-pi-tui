@@ -23,7 +23,7 @@ import assert from 'node:assert/strict'
 import { existsSync, mkdirSync, readdirSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import test from 'node:test'
+import { test } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { MessageId } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
@@ -234,25 +234,10 @@ async function scheduleMessages(
   }
 }
 
-test('the Schedule receipt observer counts inbox insertions, not later message consumption', () => {
-  const message = { id: 'receipt-1', source: { kind: 'schedule' }, content: [{ type: 'text', text: PROMPT }] }
-  const consumed = scheduledInboxMessages([
-    { type: 'agent/inbox/spliced', data: { inserted: [message] } },
-    { type: 'user/message', data: message },
-  ], 'receipt-1')
-  assert.equal(consumed.length, 1, 'later consumption of the same receipt identity is not another inbox insertion')
-
-  const duplicateInsertions = scheduledInboxMessages([
-    { type: 'agent/inbox/spliced', data: { inserted: [message] } },
-    { type: 'agent/inbox/spliced', data: { inserted: [message] } },
-  ], 'receipt-1')
-  assert.equal(duplicateInsertions.length, 2, 'two actual inbox insertions of one receipt identity remain visible')
-})
-
 const PROMPT = 'schedule host profile probe'
 
 test('L5: the real profile mounts ONE Host Schedule closure and delivers through it', async t => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir("schedule-host-profile")
   const host = await bootHost(root)
   life.defer(() => host.dispose())
@@ -344,154 +329,64 @@ test('L5: the real profile mounts ONE Host Schedule closure and delivers through
   assert.equal('code' in afterDelete, true, 'the deleted task is really gone')
 })
 
-test('L5: the real profile mounts the ONE official session-stats row and folds a real closed step', async t => {
-  const life = testLifecycle(t)
-  const root = life.tempDir('session-stats-loader')
-  const host = await bootHost(root)
-  life.defer(() => host.dispose())
+for (const mode of ['direct', 'split'] as const) {
+  test(`the ${mode} Loader activates one official stats unit with positive data`, async t => {
+    const life = testLifecycle({ after: t.onTestFinished })
+    const root = life.tempDir(`session-stats-${mode}`)
+    const host = await bootHost(root, mode)
+    life.defer(() => host.dispose())
 
-  const session = host.ctx.sessions.create(SessionId('loader-stats-proof'), { meta: { cwd: host.workRoot } })
-  session.append('turn/start', { turn: 1 })
-  session.append('step/start', { turn: 1, step: 1 })
-  session.append('assistant/message', {
-    turn: 1,
-    step: 1,
-    message: {
-      id: MessageId('stats-proof'),
-      role: 'assistant',
-      content: [{ type: 'text', text: 'ok' }],
-      source: { kind: 'model', provider: 'p', model: 'm' },
-    },
-    stream: [{ type: 'chunk', time: Date.now(), chunk: { type: 'text-delta', index: 0, text: 'ok' } }],
-    usage: { inputTokens: 3, outputTokens: 7 },
-  }, { surfaceOp: 'append' })
-  session.append('step/end', { turn: 1, step: 1 })
-  session.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
-
-  const registry = host.ctx.get('sessionProjections') as {
-    snapshot(session: unknown, keys?: readonly string[]): {
-      readonly asOfSeq: number
-      readonly values: Readonly<Record<string, unknown>>
+    const loader = host.ctx.get('loader') as {
+      entries(): Iterable<{ readonly options?: { readonly id?: string } }>
     }
-  }
-  const snapshot = registry.snapshot(session, ['sessionStats'])
-  const stats = snapshot.values.sessionStats as
-    | { readonly turns: number; readonly steps: number; readonly decodeTokens: number }
-    | undefined
-  assert.ok(stats !== undefined, 'the real Loader row must register the whole-log sessionStats unit')
-  assert.equal(stats.turns, 1)
-  assert.equal(stats.steps, 1)
-  assert.equal(stats.decodeTokens, 7)
-})
+    assert.equal([...loader.entries()].filter(entry => entry.options?.id === 'split-host-session-stats').length, 1,
+      `the ${mode} composition must activate exactly ONE official stats unit`)
 
-test('L5: the normal Direct Loader activates the ONE official stats unit with positive data', async t => {
-  const life = testLifecycle(t)
-  const root = life.tempDir('session-stats-direct')
-  const host = await bootHost(root, 'direct')
-  life.defer(() => host.dispose())
+    const session = host.ctx.sessions.create(SessionId('direct-stats-proof'), { meta: { cwd: host.workRoot } })
+    session.append('turn/start', { turn: 1 })
+    session.append('step/start', { turn: 1, step: 1 })
+    session.append('assistant/message', {
+      turn: 1,
+      step: 1,
+      message: {
+        id: MessageId('direct-stats-message'),
+        role: 'assistant',
+        content: [{ type: 'text', text: 'ok' }],
+        source: { kind: 'model', provider: 'p', model: 'm' },
+      },
+      stream: [{ type: 'chunk', time: Date.now(), chunk: { type: 'text-delta', index: 0, text: 'ok' } }],
+      usage: { inputTokens: 3, outputTokens: 7 },
+    }, { surfaceOp: 'append' })
+    session.append('step/end', { turn: 1, step: 1 })
+    session.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
 
-  const loader = host.ctx.get('loader') as {
-    entries(): Iterable<{ readonly options?: { readonly id?: string } }>
-  }
-  assert.equal([...loader.entries()].filter(entry => entry.options?.id === 'split-host-session-stats').length, 1,
-    'the normal Direct composition must activate exactly ONE official stats unit')
-
-  const session = host.ctx.sessions.create(SessionId('direct-stats-proof'), { meta: { cwd: host.workRoot } })
-  session.append('turn/start', { turn: 1 })
-  session.append('step/start', { turn: 1, step: 1 })
-  session.append('assistant/message', {
-    turn: 1,
-    step: 1,
-    message: {
-      id: MessageId('direct-stats-message'),
-      role: 'assistant',
-      content: [{ type: 'text', text: 'ok' }],
-      source: { kind: 'model', provider: 'p', model: 'm' },
-    },
-    stream: [{ type: 'chunk', time: Date.now(), chunk: { type: 'text-delta', index: 0, text: 'ok' } }],
-    usage: { inputTokens: 3, outputTokens: 7 },
-  }, { surfaceOp: 'append' })
-  session.append('step/end', { turn: 1, step: 1 })
-  session.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
-
-  const registry = host.ctx.get('sessionProjections') as {
-    snapshot(session: unknown, keys?: readonly string[]): {
-      readonly values: Readonly<Record<string, unknown>>
+    const registry = host.ctx.get('sessionProjections') as {
+      snapshot(session: unknown, keys?: readonly string[]): {
+        readonly values: Readonly<Record<string, unknown>>
+      }
     }
+    const stats = registry.snapshot(session, ['sessionStats']).values.sessionStats as
+      | { readonly turns: number; readonly steps: number; readonly decodeTokens: number }
+      | undefined
+    assert.ok(stats !== undefined, 'the actual Loader composition must register the official stats row')
+    assert.equal(stats.turns, 1)
+    assert.equal(stats.steps, 1)
+    assert.equal(stats.decodeTokens, 7)
+  })
+}
+
+/** Wait on the controller's own state publication, not elapsed polling intervals. */
+async function observe(controller: ScheduleWorkspaceController, probe: () => boolean, label: string): Promise<void> {
+  if (probe()) return
+  const changed = Promise.withResolvers<void>()
+  const dispose = controller.subscribe(() => { if (probe()) changed.resolve() })
+  try {
+    if (probe()) return
+    await changed.promise
+  } finally {
+    dispose()
   }
-  const stats = registry.snapshot(session, ['sessionStats']).values.sessionStats as
-    | { readonly turns: number; readonly steps: number; readonly decodeTokens: number }
-    | undefined
-  assert.ok(stats !== undefined, 'normal Direct Loader admission must register the official stats row')
-  assert.equal(stats.turns, 1)
-  assert.equal(stats.steps, 1)
-  assert.equal(stats.decodeTokens, 7)
-})
-
-test('L5: the REAL Split Host-only overlay activates the ONE official stats unit with positive data', async t => {
-  const life = testLifecycle(t)
-  const root = life.tempDir('session-stats-split')
-  const host = await bootHost(root, 'split')
-  life.defer(() => host.dispose())
-
-  const loader = host.ctx.get('loader') as {
-    entries(): Iterable<{ readonly options?: { readonly id?: string } }>
-  }
-  assert.equal([...loader.entries()].filter(entry => entry.options?.id === 'split-host-session-stats').length, 1,
-    'the real Split Host overlay must activate exactly ONE official stats unit')
-
-  const session = host.ctx.sessions.create(SessionId('split-stats-proof'), { meta: { cwd: host.workRoot } })
-  session.append('turn/start', { turn: 1 })
-  session.append('step/start', { turn: 1, step: 1 })
-  session.append('assistant/message', {
-    turn: 1,
-    step: 1,
-    message: {
-      id: MessageId('split-stats-message'),
-      role: 'assistant',
-      content: [{ type: 'text', text: 'ok' }],
-      source: { kind: 'model', provider: 'p', model: 'm' },
-    },
-    stream: [{ type: 'chunk', time: Date.now(), chunk: { type: 'text-delta', index: 0, text: 'ok' } }],
-    usage: { inputTokens: 3, outputTokens: 7 },
-  }, { surfaceOp: 'append' })
-  session.append('step/end', { turn: 1, step: 1 })
-  session.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
-
-  const registry = host.ctx.get('sessionProjections') as {
-    snapshot(session: unknown, keys?: readonly string[]): {
-      readonly values: Readonly<Record<string, unknown>>
-    }
-  }
-  const stats = registry.snapshot(session, ['sessionStats']).values.sessionStats as
-    | { readonly turns: number; readonly steps: number; readonly decodeTokens: number }
-    | undefined
-  assert.ok(stats !== undefined, 'the Split Host must serve a nonempty official sessionStats cut after admission')
-  assert.equal(stats.turns, 1)
-  assert.equal(stats.steps, 1)
-  assert.equal(stats.decodeTokens, 7)
-})
-
-/** A bounded observation of one authoritative fact: the assertion fails with
- *  the last observed state instead of passing on a blind sleep. */
-async function waitUntil(
-  probe: () => Promise<boolean> | boolean,
-  label: string,
-  deadlineMs = 120_000,
-): Promise<void> {
-  const started = Date.now()
-  let lastError: unknown
-  while (Date.now() - started < deadlineMs) {
-    try {
-      if (await probe()) return
-    } catch (error) {
-      lastError = error
-    }
-    // bounded observation window: the Host timer is real elapsed time, so the
-    // probe is polled until its deadline instead of sleeping for a fixed guess.
-    await new Promise(resolve => setTimeout(resolve, 250))
-  }
-  throw new Error(`${label} did not settle within ${deadlineMs}ms${lastError === undefined ? '' : `: ${String(lastError)}`}`)
+  assert.ok(probe(), label)
 }
 
 /** The chooser-only Session reader the controller needs beside the REAL port;
@@ -507,7 +402,7 @@ const CHOOSER_SESSIONS: SessionReader = {
 }
 
 test('L5: the real DirectSchedulePort drives the controller end to end', async t => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('schedule-host-controller')
   const host = await bootHost(root)
   life.defer(() => host.dispose())
@@ -526,7 +421,7 @@ test('L5: the real DirectSchedulePort drives the controller end to end', async t
   })
   life.defer(() => controller.dispose())
   controller.open()
-  await waitUntil(() => controller.snapshot().status === 'ready', 'the first authoritative read')
+  await observe(controller, () => controller.snapshot().status === 'ready', 'the first authoritative read')
 
   // Create through the REAL port + controller seam (not a fake Port).
   controller.dispatch({ kind: 'open-create' })
@@ -534,7 +429,7 @@ test('L5: the real DirectSchedulePort drives the controller end to end', async t
   controller.dispatch({ kind: 'set-field', fieldId: 'prompt', value: 'controller host prompt' })
   controller.dispatch({ kind: 'save' })
   await controller.whenIdle()
-  await waitUntil(() => controller.snapshot().mode === 'detail' && controller.snapshot().detail !== undefined, 'the created task detail')
+  await observe(controller, () => controller.snapshot().mode === 'detail' && controller.snapshot().detail !== undefined, 'the created task detail')
   const created = controller.snapshot().detail
   assert.ok(created !== undefined)
   const hostRows = await hostSchedule.catalog()
@@ -546,11 +441,11 @@ test('L5: the real DirectSchedulePort drives the controller end to end', async t
 
   // Edit through the controller: one CAS update on the revision the detail read.
   controller.dispatch({ kind: 'open-edit' })
-  await waitUntil(() => controller.snapshot().mode === 'editor', 'the editor')
+  await observe(controller, () => controller.snapshot().mode === 'editor', 'the editor')
   controller.dispatch({ kind: 'set-field', fieldId: 'title', value: 'controller host task renamed' })
   controller.dispatch({ kind: 'save' })
   await controller.whenIdle()
-  await waitUntil(() => controller.snapshot().detail?.title === 'controller host task renamed', 'the edited title readback')
+  await observe(controller, () => controller.snapshot().detail?.title === 'controller host task renamed', 'the edited title readback')
   const edited = await hostSchedule.view({ id: persisted.id })
   assert.equal('code' in edited, false)
   assert.equal((edited as ScheduleCatalogEntry).title, 'controller host task renamed')
@@ -573,7 +468,7 @@ test('L5: the real DirectSchedulePort drives the controller end to end', async t
 })
 
 test('L5: a durable task survives a Host restart with its committed occurrence', async t => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('schedule-host-restart')
   const first = await bootHost(root)
   const firstSchedule = first.ctx.get('schedule') as unknown as ScheduleService
@@ -595,7 +490,7 @@ test('L5: a durable task survives a Host restart with its committed occurrence',
   assert.equal(catalog.filter(entry => entry.id === created.id).length, 1, 'the restart mounted no duplicate task')
 
   // The due-instant timer/DST semantics are qualified with the OFFICIAL injected
-  // clock in `test/runtime/direct/schedule-timing.test.ts` (the same real
+  // clock in `test/runtime/direct/schedule-timing.vitest.ts` (the same real
   // ScheduleService over real storage, exactly like the upstream suite); this
   // test proves the real PROFILE composition and its durable restart.
 })

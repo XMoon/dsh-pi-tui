@@ -21,7 +21,7 @@
  *   `@deepseek-ai/dsh-token-meter` function/service plugins are mounted ONCE on
  *   that Host because this in-process fixture does not compose the bundle's
  *   Loader rows; the standard profile row proof lives in
- *   `test/app/schedule-host-profile.test.ts`.
+ *   `test/app/schedule-host-profile.vitest.ts`.
  * - Real `Session.append` commits for two closed turns on X and a live trailing
  *   turn on Y; X is then really disposed through its owned Agent handle.
  *

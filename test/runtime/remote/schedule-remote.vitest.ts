@@ -11,7 +11,7 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import {
   RemoteSchedulePort,
   type RemoteScheduleEvents,
@@ -34,30 +34,46 @@ import type {
 } from '../../../src/runtime/remote/session-reader-remote.ts'
 
 const ENTRY: ScheduleCatalogEntry = {
-  id: 'schedule-1' as ScheduleCatalogEntry['id'],
-  kind: 'cron',
-  title: 'Cron',
+  id: 'schedule-once' as ScheduleCatalogEntry['id'],
+  kind: 'after',
+  title: 'One-shot',
   prompt: 'Prompt',
-  expression: '0 17 * * 1-5',
-  timeZone: 'UTC',
-  scheduledAt: '2026-01-01T17:00:00.000Z',
-  target: { kind: 'session', sessionId: 'session-1' as never },
-  involvedSessionIds: [],
-  status: 'active',
-  updatedAt: '2026-01-01T08:00:00.000Z',
+  afterSeconds: 60,
+  scheduledAt: '2026-01-01T00:01:00.000Z',
+  target: { kind: 'new_once', sessionId: 'session-1' as never, create: {} },
+  involvedSessionIds: ['session-1' as never],
+  status: 'ended',
+  createdAt: '2026-01-01T00:00:00.000Z',
+  updatedAt: '2026-01-01T00:01:00.100Z',
+  executionActive: true,
+  deliveryFloorEndsAt: '2026-01-01T00:02:00.000Z',
+  lastDelivery: {
+    scheduledAt: '2026-01-01T00:01:00.000Z',
+    deliveredAt: '2026-01-01T00:01:00.100Z',
+    messageId: 'message-1' as never,
+    targetSessionId: 'session-1' as never,
+  },
 }
 
 const LIST: ScheduleListResult = { items: [ENTRY], shown: 1, total: 1, limit: 100, offset: 0 }
-const VIEW: ScheduleViewResult = ENTRY
+const VIEW: ScheduleViewResult = { id: ENTRY.id, code: 'schedule_not_found' }
 const HISTORY: ScheduleDeliveryHistoryResult = {
   id: ENTRY.id,
-  records: [],
+  records: [{
+    scheduledAt: '2026-01-01T00:01:00.000Z',
+    deliveredAt: '2026-01-01T00:01:00.100Z',
+    messageId: 'message-1' as never,
+    targetSessionId: 'session-1' as never,
+    prompt: 'Prompt',
+  }],
   earlierRecordsUnavailable: true,
-  earlierRecordsPruned: false,
+  earlierRecordsPruned: true,
   retention: { days: 30, records: 200 },
+  nextBefore: 'message-1' as never,
 }
-const EDIT: ScheduleEditResult = { ...ENTRY, title: 'Renamed' }
-const RUN: ScheduleRunResult = ENTRY
+
+const EDIT: ScheduleEditResult = { id: ENTRY.id, code: 'schedule_conflict' }
+const RUN: ScheduleRunResult = { id: ENTRY.id, code: 'schedule_execution_pending' }
 
 let generationSequence = 0
 
@@ -82,6 +98,7 @@ class FakeGeneration implements RemoteConnectionGenerationSource {
 
 class FakeNamespace implements RemoteScheduleNamespace {
   readonly calls: string[] = []
+  readonly requests: unknown[] = []
   readonly signals: Array<AbortSignal | undefined> = []
   catalogImpl: () => Promise<{ ok: true; value: readonly ScheduleCatalogEntry[] } | { ok: false; error: unknown }> =
     async () => ({ ok: true, value: [ENTRY] })
@@ -93,8 +110,9 @@ class FakeNamespace implements RemoteScheduleNamespace {
     return this.catalogImpl() as ReturnType<RemoteScheduleNamespace['catalog']>
   }
 
-  create(_request: unknown, signal?: AbortSignal): ReturnType<RemoteScheduleNamespace['create']> {
+  create(request: unknown, signal?: AbortSignal): ReturnType<RemoteScheduleNamespace['create']> {
     this.calls.push('create')
+    this.requests.push(request)
     this.signals.push(signal)
     return this.createImpl() as ReturnType<RemoteScheduleNamespace['create']>
   }
@@ -109,28 +127,35 @@ class FakeNamespace implements RemoteScheduleNamespace {
     return Promise.resolve({ ok: true, value: { newSessionIntervalSeconds: 60 } })
   }
 
-  edit(): ReturnType<RemoteScheduleNamespace['edit']> {
+  edit(request: unknown, signal?: AbortSignal): ReturnType<RemoteScheduleNamespace['edit']> {
     this.calls.push('edit')
+    this.requests.push(request)
+    this.signals.push(signal)
     return Promise.resolve({ ok: true, value: EDIT })
   }
 
-  history(): ReturnType<RemoteScheduleNamespace['history']> {
+  history(request: unknown): ReturnType<RemoteScheduleNamespace['history']> {
     this.calls.push('history')
+    this.requests.push(request)
     return Promise.resolve({ ok: true, value: HISTORY })
   }
 
-  list(): ReturnType<RemoteScheduleNamespace['list']> {
+  list(request: unknown): ReturnType<RemoteScheduleNamespace['list']> {
     this.calls.push('list')
+    this.requests.push(request)
     return Promise.resolve({ ok: true, value: LIST })
   }
 
-  run(): ReturnType<RemoteScheduleNamespace['run']> {
+  run(request: unknown, signal?: AbortSignal): ReturnType<RemoteScheduleNamespace['run']> {
     this.calls.push('run')
+    this.requests.push(request)
+    this.signals.push(signal)
     return Promise.resolve({ ok: true, value: RUN })
   }
 
-  view(): ReturnType<RemoteScheduleNamespace['view']> {
+  view(request: unknown): ReturnType<RemoteScheduleNamespace['view']> {
     this.calls.push('view')
+    this.requests.push(request)
     return Promise.resolve({ ok: true, value: VIEW })
   }
 }
@@ -158,14 +183,20 @@ test('L3: every port method reaches the official generated namespace method', as
   assert.deepEqual(await port.view({ id: ENTRY.id }), VIEW)
   assert.deepEqual(await port.history({ id: ENTRY.id, limit: 20 }), HISTORY)
   assert.deepEqual(await port.deliveryLimits(), { newSessionIntervalSeconds: 60 })
-  assert.deepEqual(await port.create({ title: 'T', prompt: 'P', timing: { kind: 'after', after_seconds: 60 } }), ENTRY)
-  assert.deepEqual(await port.edit({ id: ENTRY.id, action: 'update', patch: { title: 'Renamed' } }), EDIT)
-  assert.deepEqual(await port.run({ id: ENTRY.id }), RUN)
+  const create = { title: 'T', prompt: 'P', timing: { kind: 'after' as const, after_seconds: 60 } }
+  const edit = { id: ENTRY.id, action: 'update' as const, patch: { title: 'Renamed' } }
+  const run = { id: ENTRY.id }
+  const signal = new AbortController().signal
+  assert.deepEqual(await port.create(create, signal), ENTRY)
+  assert.deepEqual(await port.edit(edit, signal), EDIT)
+  assert.deepEqual(await port.run(run, signal), RUN)
   assert.deepEqual(await port.deleteInactive(), { deleted: 2 })
   assert.deepEqual(
     namespace.calls,
     ['catalog', 'list', 'view', 'history', 'deliveryLimits', 'create', 'edit', 'run', 'deleteInactive'],
   )
+  assert.deepEqual(namespace.requests, [{ active: true }, { id: ENTRY.id }, { id: ENTRY.id, limit: 20 }, create, edit, run])
+  assert.deepEqual(namespace.signals, [signal, signal, signal])
 })
 
 test('L3: no namespace or no authenticated Connection generation is the truthful unavailable', async () => {
@@ -193,16 +224,21 @@ test('L3: a read settled in a superseded generation is superseded, never the cur
   await assert.rejects(pending, (error: unknown) => error instanceof SupersededReadError)
 })
 
-test('L3: a dispatched mutation with an unprovable outcome is unknown and is NEVER replayed', async () => {
+for (const failure of ['transport', 'cancelled'] as const) {
+  test(`a dispatched ${failure} mutation is unknown and never replayed`, async () => {
   const namespace = new FakeNamespace()
-  namespace.createImpl = async () => { throw new Error('socket closed') }
+  namespace.createImpl = async () => {
+    if (failure === 'transport') throw new Error('socket closed')
+    return { ok: false, error: { code: 'gateway/cancelled', message: 'cancelled after dispatch' } }
+  }
   const port = new RemoteSchedulePort(namespace, new FakeEvents(), new FakeGeneration())
   await assert.rejects(
     port.create({ title: 'T', prompt: 'P', timing: { kind: 'after', after_seconds: 60 } }),
     (error: unknown) => error instanceof ScheduleOutcomeUnknownError,
   )
   assert.deepEqual(namespace.calls, ['create'], 'the write is never retried')
-})
+  })
+}
 
 test('L3: a mutation settling after a generation replacement is unknown, not success', async () => {
   const namespace = new FakeNamespace()

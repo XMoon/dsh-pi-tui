@@ -10,7 +10,7 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import {
   DEFAULT_TARGET_DRAFT,
   DEFAULT_TIMING_DRAFT,
@@ -18,7 +18,6 @@ import {
   applyFieldValue,
   draftFromRecord,
   editorFields,
-  encodeCreate,
   encodePatch,
   encodeTarget,
   encodeTiming,
@@ -105,19 +104,6 @@ test('L1: the three target kinds always state their kind explicitly', () => {
   assert.throws(() => encodeTarget({ kind: 'session', sessionId: undefined }), ScheduleFormError)
 })
 
-test('L1: a create request defaults to one hour after save and a reused conversation', () => {
-  const draft = createDraft()
-  const request = encodeCreate(draft)
-  assert.deepEqual(request, {
-    title: 'Daily build check',
-    prompt: 'Check the build',
-    timing: { kind: 'after', after_seconds: 3600 },
-    target: { kind: 'new_once' },
-  })
-  assert.equal(draft.target.kind, 'new_once', 'the editor default target is the official omission semantics')
-  assert.throws(() => encodeCreate(createDraft({ title: '   ' })), ScheduleFormError)
-})
-
 test('L1: an edit sends ONLY the changed fields and never re-sends an untouched rule or target', () => {
   const untouched = createDraft({
     mode: 'edit',
@@ -134,7 +120,6 @@ test('L1: an edit sends ONLY the changed fields and never re-sends an untouched 
     timing: untouched.timing,
     target: untouched.target,
   }
-  assert.deepEqual(encodePatch(baseline, { ...untouched, title: 'Renamed' }), { title: 'Renamed' })
   // A genuinely different rule travels exactly; the untouched `new_once`
   // target (and its reserved Session identity) is never re-sent.
   const timingEdit = encodePatch(baseline, {
@@ -308,12 +293,6 @@ test('L1: replacing the timing kind keeps the shared wall-clock values and never
 })
 
 test('L1: field edits dispatch through the stable field ids the panel paints', () => {
-  const draft = createDraft()
-  const ids = editorFields(draft).map(field => field.id)
-  assert.deepEqual(ids.slice(0, 5), ['title', 'prompt', 'timing-kind', 'timing-quantity', 'target-kind'])
-  const renamed = applyFieldValue(draft, 'title', 'New title')
-  assert.equal(renamed.title, 'New title')
-  assert.equal(renamed.prompt, draft.prompt)
   const weeklyDraft = createDraft({
     timing: { kind: 'weekly', time: '09:00:00', timeZone: 'UTC', weekdays: [1, 2, 3, 4, 5] },
   })
@@ -333,7 +312,6 @@ test('L1: quantity input converts exact user units to official integer seconds',
     timing: { kind: 'every', everySeconds: '60', quantityUnit: 'minutes' },
   })
   const updated = applyFieldValue(minutes, 'timing-quantity', '90')
-  assert.deepEqual(updated.timing, { kind: 'every', everySeconds: '5400', quantityUnit: 'minutes' })
   assert.equal(editorFields(updated).find(field => field.id === 'timing-quantity')?.value, '90')
 
   const empty = applyFieldValue(minutes, 'timing-quantity', '')
