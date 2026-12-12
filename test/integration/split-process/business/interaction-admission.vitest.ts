@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { pathToFileURL } from 'node:url'
@@ -15,6 +15,7 @@ import {
   type SplitProcessHostHandle,
   type SplitProcessScene,
 } from '../../../support/split-process-fixture.ts'
+import { waitForConfirmedDirectory } from '../../../support/split-process-skills-ui.ts'
 
 type WorkEvent = Record<string, any>
 
@@ -40,7 +41,7 @@ function clientLabel(label: string): string {
   return label.toLowerCase().replace(/[^a-z0-9]+/gu, '-').replace(/(^-+|-+$)/gu, '')
 }
 
-/** Fence a prompt commit on the painted draft and the exact durable occurrence. */
+/** A single real keyboard submit; the first fresh Host occurrence proves the text. */
 async function submitAuthoredPrompt(
   scene: SplitProcessScene,
   client: SplitProcessClient,
@@ -49,15 +50,38 @@ async function submitAuthoredPrompt(
   label: string,
 ): Promise<number> {
   const cut = durableEvents(scene, sessionId).length
-  await client.type(prompt)
-  await waitForComposerDraft(client, prompt, `${label}: complete authored draft in the current composer`)
-  await client.press('Enter')
+  await client.submit(prompt)
   const authored = await scene.waitForSessionEvent(sessionId, cut,
     event => event.type === 'user/message' && event.data?.source?.kind === 'user',
     `${label}: exact authored occurrence`)
   expect(authored.data?.content?.map((part: Record<string, any>) => part?.type === 'text' ? part.text : '').join(''),
     `${label}: complete authored text at the Host`).toBe(prompt)
   return cut
+}
+
+/** Fresh setup uses the actual first-prompt activation rather than racing /new. */
+async function submitFirstPrompt(
+  scene: SplitProcessScene,
+  client: SplitProcessClient,
+  cwd: string,
+  prompt: string,
+  label: string,
+): Promise<string> {
+  expect(client.ready.sessionOpen, `${label}: starts sessionless`).toBe(false)
+  await waitForConfirmedDirectory(client, realpathSync(cwd), `${label}: confirmed Workspace`)
+  const before = new Set(await scene.sessionIds())
+  await client.submit(prompt)
+  const sessionId = await scene.waitForNewSessionId(before, `${label}: first-prompt Session`)
+  await client.waitForSurfaceStatus(record => record.sessionOpen === true
+    && record.openSessionId === sessionId && record.transport === 'connected'
+    && record.surfaceMounted === true, `${label}: committed Session`)
+  await scene.waitForHostSessionHeader(sessionId, `${label}: Session header`)
+  const authored = await scene.waitForSessionEvent(sessionId, 0,
+    event => event.type === 'user/message' && event.data?.source?.kind === 'user',
+    `${label}: exact authored occurrence`)
+  expect(authored.data?.content?.map((part: Record<string, any>) => part?.type === 'text' ? part.text : '').join(''),
+    `${label}: complete authored text at the Host`).toBe(prompt)
+  return sessionId
 }
 
 async function waitFrame(client: SplitProcessClient, text: string, label: string, timeoutMs = 120_000): Promise<string> {
@@ -283,15 +307,22 @@ async function startSharedQuestion(
   const workspace = clientLabel(label)
   const aLabel = clientLabel(`${label}-a`)
   const bLabel = clientLabel(`${label}-b`)
-  const clientA = await scene.startClient({ label: aLabel, ...clientDirectories(scene, aLabel, workspace) })
-  const sessionY = await openEmptySession(scene, clientA, `${label}: A empty Session`)
+  const dirsA = clientDirectories(scene, aLabel, workspace)
+  const dirsB = clientDirectories(scene, bLabel, workspace)
+  let clientA: SplitProcessClient
+  let clientB: SplitProcessClient
+  let sessionY: string
+  let sessionX: string
+  let cut: number
   let ySeedEvents: SessionEvent[] = []
   if (options.seedSearchTarget === true) {
+    clientB = await scene.startClient({ label: bLabel, ...dirsB })
     // Qualification-only seed: one real authored Turn makes Y a nonblank row
     // that the real title-first Search can find, without consuming the one
     // scripted Question of the scenario.
-    const seedCut = await submitAuthoredPrompt(scene, clientA, sessionY, `${label} c1-nonblank-seed`,
+    sessionY = await submitFirstPrompt(scene, clientB, dirsB.cwd, `${label} c1-nonblank-seed`,
       `${label}: Y search seed`)
+    const seedCut = 0
     await scene.waitForSessionEvent(sessionY, seedCut,
       event => event.type === 'assistant/message' && JSON.stringify(event.data ?? {}).includes('nonblank seed answer'),
       `${label}: Y nonblank seed answer`)
@@ -300,15 +331,11 @@ async function startSharedQuestion(
     await scene.waitForSessionEvent(sessionY, 0, event => event.type === 'session/title',
       `${label}: Y first-prompt title settled`)
     ySeedEvents = durableEvents(scene, sessionY)
-  }
-  const clientB = await scene.startClient({ label: bLabel, ...clientDirectories(scene, bLabel, workspace) })
-  const sessionX = await openEmptySession(scene, clientB, `${label}: B own Session`)
-  let triggerClient = clientB
-  if (options.seedSearchTarget === true) {
-    // The navigation case needs both real Clients on ONE active binding before
-    // the trigger; B's initial attach-by-sessionId wiring stays with its own
-    // public resume/attach owners.
-    await resumeSession(clientA, sessionX, `${label}: A enters the pending Session before the trigger`)
+    sessionX = await openEmptySession(scene, clientB, `${label}: B own Session`)
+    // Both real Clients must be bound before A's trigger. A starts on X via
+    // the existing startup attach, so the trigger cannot race A's /resume.
+    // B creates the searchable Y; its creator is not a navigation oracle.
+    clientA = await scene.startClient({ label: aLabel, ...dirsA, sessionId: sessionX })
     for (const [attachedClient, attachedLabel] of [[clientA, 'A'], [clientB, 'B']] as const) {
       const attached = await attachedClient.waitForSurfaceStatus(
         record => record.sessionOpen === true && record.openSessionId === sessionX
@@ -317,9 +344,14 @@ async function startSharedQuestion(
       )
       expect(attached.openSessionId).toBe(sessionX)
     }
-    triggerClient = clientA
+    cut = await submitAuthoredPrompt(scene, clientA, sessionX, `${label} question seed`, label)
+  } else {
+    clientA = await scene.startClient({ label: aLabel, ...dirsA })
+    sessionY = await openEmptySession(scene, clientA, `${label}: A empty Session`)
+    clientB = await scene.startClient({ label: bLabel, ...dirsB })
+    sessionX = await submitFirstPrompt(scene, clientB, dirsB.cwd, `${label} question seed`, label)
+    cut = 0
   }
-  const cut = await submitAuthoredPrompt(scene, triggerClient, sessionX, `${label} question seed`, label)
   const call = await scene.waitForSessionEvent(sessionX, cut,
     event => event.type === 'tool/call' && event.data?.name === 'ask_user_question',
     `${label}: question tool/call`)
@@ -361,8 +393,9 @@ async function startSharedApproval(
   })
   const aLabel = clientLabel(`${label}-a`)
   const bLabel = clientLabel(`${label}-b`)
-  const clientA = await scene.startClient({ label: aLabel, ...clientDirectories(scene, aLabel) })
-  const sessionY = await openEmptySession(scene, clientA, `${label}: A empty Session`)
+  const dirsA = clientDirectories(scene, aLabel)
+  const clientA = await scene.startClient({ label: aLabel, ...dirsA })
+  let sessionY: string
   let ySeedEvents: SessionEvent[] = []
   let seedRequestId = ''
   let seedToolCallId = ''
@@ -371,8 +404,9 @@ async function startSharedApproval(
     // proves the fixture really ran its own Y request, so the rejection can
     // never be mistaken for X's later decision.
     const seedWorkIndex = workEvents(host).length
-    const seedCut = await submitAuthoredPrompt(scene, clientA, sessionY, `${label} approval seed`,
+    sessionY = await submitFirstPrompt(scene, clientA, dirsA.cwd, `${label} approval seed`,
       `${label}: Y approval seed`)
+    const seedCut = 0
     const seedAsked = await scene.waitForSessionEvent(sessionY, seedCut,
       event => event.type === 'approval/asked', `${label}: Y approval/asked`)
     seedRequestId = String(seedAsked.data?.id)
@@ -404,10 +438,13 @@ async function startSharedApproval(
     await scene.waitForSessionEvent(sessionY, 0, event => event.type === 'session/title',
       `${label}: Y first-prompt title settled`)
     ySeedEvents = durableEvents(scene, sessionY)
+  } else {
+    sessionY = await openEmptySession(scene, clientA, `${label}: A empty Session`)
   }
-  const clientB = await scene.startClient({ label: bLabel, ...clientDirectories(scene, bLabel) })
-  const sessionX = await openEmptySession(scene, clientB, `${label}: B own Session`)
-  const cut = await submitAuthoredPrompt(scene, clientB, sessionX, `${label} approval seed`, label)
+  const dirsB = clientDirectories(scene, bLabel)
+  const clientB = await scene.startClient({ label: bLabel, ...dirsB })
+  const sessionX = await submitFirstPrompt(scene, clientB, dirsB.cwd, `${label} approval seed`, label)
+  const cut = 0
   const asked = await scene.waitForSessionEvent(sessionX, cut,
     event => event.type === 'approval/asked', `${label}: approval/asked`)
   const requestId = String(asked.data?.id)
