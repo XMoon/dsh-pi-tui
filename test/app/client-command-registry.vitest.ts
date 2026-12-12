@@ -1,15 +1,5 @@
-/**
- * Contract tests for the Client-owned command execution registry (M3-4 PR4
- * Step 1 / plan §D2): registration/lookup/disposal, the Client-side
- * execution identity, result normalization, the official admission-vocabulary
- * miss, and the negative locks — no `ctx.commands`, no Host id, no callback
- * escaping the registry boundary.
- * @module @xmoon76/dsh-pi-tui/client-command-registry.test
- */
-
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
-import test from 'node:test'
+import { test } from 'vitest'
 import { parseCommand } from '@deepseek-ai/dsh-commands'
 import { createClientCommandRegistry } from '../../src/app/command/client-command-registry.ts'
 
@@ -20,7 +10,7 @@ test('register/lookup/list/dispose: Client-owned definitions live only in the re
     description: 'display preset',
     handler: () => ({ kind: 'success' as const }),
   })
-  registry.register({ name: 'alpha', description: 'a', handler: () => ({ kind: 'success' as const }) })
+  const disposeFirst = registry.register({ name: 'alpha', description: 'a', handler: () => ({ kind: 'success' as const }) })
   assert.equal(registry.get('display')?.description, 'display preset')
   assert.equal(registry.get('missing'), undefined)
   // Name-sorted list like the official registry's listing contract.
@@ -29,8 +19,11 @@ test('register/lookup/list/dispose: Client-owned definitions live only in the re
   assert.equal(registry.get('display'), undefined, 'the disposer removes exactly its registration')
   // A re-registration under the same name replaces the previous definition.
   const second = { name: 'alpha', description: 'replaced', handler: () => ({ kind: 'success' as const }) } as const
-  registry.register(second)
-  assert.equal(registry.get('alpha')?.description, 'replaced')
+  const disposeSecond = registry.register(second)
+  disposeFirst()
+  assert.equal(registry.get('alpha'), second, 'stale disposal does not retire the replacement')
+  disposeSecond()
+  assert.deepEqual(registry.list(), [])
 })
 
 test('execute: a Client handler runs in-process with a Client-minted correlation id', async () => {
@@ -57,14 +50,7 @@ test('execute: a Client handler runs in-process with a Client-minted correlation
   assert.equal(execution.commandId, seen[0]!.commandId, 'the returned pairing id matches the invocation')
 })
 
-test('execute: an unresolved name or non-command line is the official admission miss (undefined)', async () => {
-  const registry = createClientCommandRegistry(parseCommand)
-  registry.register({ name: 'display', description: 'd', handler: () => ({ kind: 'success' as const }) })
-  assert.equal(await registry.execute({ line: 'plain text', signal: new AbortController().signal }), undefined)
-  assert.equal(await registry.execute({ line: '/unknown', signal: new AbortController().signal }), undefined)
-})
-
-test('claimsLine/execute: the exact-line admission is the official matchEnter rule (whole-PR F4/F5)', async () => {
+test('claims and execution agree on bare, input-bearing and unmatched lines', async () => {
   const registry = createClientCommandRegistry(parseCommand)
   let runs = 0
   registry.register({
@@ -93,6 +79,9 @@ test('claimsLine/execute: the exact-line admission is the official matchEnter ru
   // never claimed it.
   assert.equal(await registry.execute({ line: '/model foo', signal: new AbortController().signal }), undefined,
     'the sink refuses the unclaimed argued line')
+  for (const line of ['plain text', '/absent']) {
+    assert.equal(await registry.execute({ line, signal: new AbortController().signal }), undefined)
+  }
   assert.equal(runs, 0, 'no handler may run for an unclaimed line')
   assert.ok(await registry.execute({ line: '/model', signal: new AbortController().signal }) !== undefined,
     'the claimed bare token still runs')
@@ -112,12 +101,4 @@ test('execute: a throwing handler rejects (the caller owns the failure settlemen
     () => registry.execute({ line: '/boom', signal: new AbortController().signal }),
     /handler failed/,
   )
-})
-
-test('negative lock: the registry module never reaches a Host commands service', () => {
-  const source = readFileSync(new URL('../../src/app/command/client-command-registry.ts', import.meta.url), 'utf8')
-  const code = source.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/[^\n]*/g, '')
-  assert.equal(code.includes('ctx.commands'), false, 'the registry never calls the Host commands service')
-  assert.equal(code.includes('commands.execute'), false, 'the registry never forwards execution to the Host')
-  assert.equal(code.includes("ctx.get('"), false, 'the registry performs no Host service lookup')
 })

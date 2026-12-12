@@ -8,7 +8,7 @@
  * refresh, and the disposal fence. NOT labelled L1–L6: this is the
  * owner/component level; the mounted source→decision→sink proof lives in
  * `runner-remote-command-plane.test.ts` and the adapter delegation proof in
- * `remote-command-source.test.ts`.
+ * `remote-command-source.vitest.ts`.
  *
  * The suite drives the REAL `createCommandSurface` + the REAL
  * `CatalogRefreshCoordinator` install path (`register()` →
@@ -124,16 +124,6 @@ function controlledRemoteSource(options: {
     replace: (next) => {
       snapshot = next
       for (const listener of [...listeners]) listener()
-    },
-    read: async (sessionId: string) => {
-      reads.push({ sessionId })
-      const ordinal = readOrdinal
-      readOrdinal += 1
-      const plan = scripted[ordinal]
-      if (plan === undefined) return { commands: Object.freeze([]), skills: Object.freeze([]) } as never
-      if (plan.kind === 'reject') throw plan.error
-      const rows = normalizeRows(plan.kind === 'hold' ? await plan.gate : plan.rows)
-      return { commands: Object.freeze(rows), skills: Object.freeze([]) } as never
     },
     readCommands: async (sessionId: string) => {
       reads.push({ sessionId })

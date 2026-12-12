@@ -124,13 +124,11 @@ export interface ClientUiStartupFacts {
  */
 /**
  * The Remote branch's branch-specific command authority read (PR4 §D1):
- * Host command + human-skill metadata behind one generation-fenced
- * snapshot, declared STRUCTURALLY so the composition root stays
- * transport-clean. The real bundle is assembled inside
- * .
+ * Host command metadata and transport identity, declared structurally so
+ * the composition root stays transport-clean. Skills use the semantic
+ * catalog capability.
  */
 export interface RemoteCommandSourceFace {
-  read(sessionId: string, signal?: AbortSignal): Promise<import('../runtime/surface-authority-port.ts').SurfaceAuthoritySnapshot | undefined>
   /** The commands-only, generation-fenced metadata read (PR4 §2.2). */
   readCommands(sessionId: string, signal?: AbortSignal): Promise<import('../runtime/surface-authority-port.ts').SurfaceAuthoritySnapshot['commands'] | undefined>
   /** The §2.2/§16 admission transport identity (generation + exact

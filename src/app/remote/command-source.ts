@@ -24,21 +24,10 @@
  */
 
 import { RemoteSurfaceAuthorityReader, type RemoteSurfaceAuthoritySource } from '../../runtime/remote/surface-authority-remote.ts'
-import type { SurfaceAuthoritySnapshot } from '../../runtime/surface-authority-port.ts'
 import type { RemoteConnectionGenerationSource } from '../../runtime/remote/session-reader-remote.ts'
 
-/** The official command+skill metadata read the Remote command surface
- *  consumes (the `SurfaceAuthorityReader` contract, unchanged). */
-export type RemoteCommandCatalogRead = SurfaceAuthoritySnapshot
-
-/** The Remote command source: the ONE branch-specific command authority
- *  bundle. `read` is metadata-only and generation-fenced by the underlying
- *  `RemoteSurfaceAuthorityReader`. */
+/** The command metadata and transport-identity face for the live catalog. */
 export interface RemoteCommandSource {
-  /** Read the Host command + human-skill metadata for one session's exact
-   *  Connection generation. `undefined` = the read was superseded by a
-   *  Connection rollover (never an empty success). */
-  read(sessionId: string, signal?: AbortSignal): Promise<RemoteCommandCatalogRead | undefined>
   /** Read ONLY the Host command metadata (§2.2): the coordinator maps the
    *  command provider here and the skill provider through the semantic skill
    *  capability, so one failing provider degrades alone. */
@@ -89,7 +78,6 @@ export function createRemoteCommandSource(inputs: RemoteCommandSourceInputs): Re
     binding: inputs.bindings.binding(sessionId),
   })
   return {
-    read: (sessionId, signal) => reader.read(sessionId, signal),
     readCommands: (sessionId, signal) => reader.readCommands(sessionId, signal),
     captureTransportToken: transportOf,
     isTransportTokenCurrent: (sessionId, token) => {
