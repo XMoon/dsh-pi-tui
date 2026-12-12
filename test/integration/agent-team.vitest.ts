@@ -185,7 +185,7 @@ test('official Team composition: named child ownership, addressed delivery and t
   const off = host.ctx.on('session/event', ((session: unknown, event: unknown) => {
     if (session === lead.session && JSON.stringify(event).includes('SCOUT_DONE')) delivered.resolve()
   }) as never)
-  t.onTestFinished(off)
+  t.onTestFinished(() => { off() })
   const sent = await toolCall(host.ctx, 'send_message', lead, {
     agent: 'scout',
     message: 'SCOUT_JOB: reply with SCOUT_DONE',
