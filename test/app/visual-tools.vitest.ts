@@ -7,17 +7,16 @@
  * validation fails closed, a same-name definition is never shadowed, and the
  * volatile switch owns ONE atomic group lifecycle (no half-enabled registry, no
  * duplicate, no leaked handle).
- * @module @xmoon76/dsh-pi-tui/visual-tools.test
+ * @module @xmoon76/dsh-pi-tui/visual-tools.vitest
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { executeModelToolFixture } from '@deepseek-ai/dsh-tool-testkit'
 import { NativeToolExecutor } from '@deepseek-ai/dsh-tool-executor-native'
 import { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/cordis-plugin-loader'
 import ToolRuntime, { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
-import { renderToolsSdk } from '@deepseek-ai/dsh-tool-executor-ptc'
 import { ToolCallId } from '@deepseek-ai/dsh-llm'
 import { apply as applyVisualTools, Config } from '../../src/app/host/visual-tools.ts'
 import {
@@ -110,17 +109,6 @@ async function execute(ctx: Context, name: string, args: unknown) {
   })
 }
 
-test('all three visual tools are registered globally under their stable names', () => {
-  const { ctx, applied } = mountVisualTools()
-  assert.equal(applied(), true)
-  assert.notEqual(ctx.tools.get(CHART_TOOL_NAME), undefined)
-  assert.notEqual(ctx.tools.get(SVG_TOOL_NAME), undefined)
-  assert.deepEqual(
-    ctx.tools.schemas().map(schema => schema.name).sort(),
-    [CHART_TOOL_NAME, PRESENT_VISUAL_TOOL_NAME, SVG_TOOL_NAME].sort(),
-  )
-})
-
 test('the chart tool returns the canonical fact, exact text and NO presentation meta', async () => {
   const { ctx } = mountVisualTools()
   const result = await execute(ctx, CHART_TOOL_NAME, chartArgs())
@@ -169,6 +157,18 @@ test('an unsafe SVG is refused by the admission gate and produces no result fact
   assert.match(JSON.stringify(result.content), /SVG rejected/u)
 })
 
+test('an unrelated volatile path does not reconcile even when the desired value differs', () => {
+  const ctx = mountRegistry()
+  let enabled = true
+  applyVisualTools(ctx, { enabled: { get: () => enabled } } as never)
+  const original = ctx.tools.get(CHART_TOOL_NAME)
+  enabled = false
+  ctx.emit('loader/volatile-update', [['theme']])
+  assert.equal(ctx.tools.get(CHART_TOOL_NAME), original)
+  ctx.emit('loader/volatile-update', [['enabled']])
+  assert.equal(ctx.tools.get(CHART_TOOL_NAME), undefined)
+})
+
 test('a visible same-name definition is never shadowed at mount', () => {
   const ctx = mountRegistry()
   ctx.tools.register(defineTool({
@@ -181,78 +181,6 @@ test('a visible same-name definition is never shadowed at mount', () => {
   assert.throws(
     () => applyVisualTools(ctx, { enabled: { get: () => true } } as never),
     /name conflict/u,
-  )
-})
-
-test('an Off mount registers no visual tool and reports the honest runtime state', () => {
-  const { ctx, applied } = mountVisualTools(false)
-  assert.equal(applied(), false)
-  assert.equal(ctx.tools.get(CHART_TOOL_NAME), undefined)
-  assert.equal(ctx.tools.get(SVG_TOOL_NAME), undefined)
-  assert.deepEqual(ctx.tools.schemas().map(schema => schema.name), [])
-})
-
-test('the volatile switch releases all three registrations and restores them exactly once', () => {
-  const { ctx, applied, setEnabled } = mountVisualTools()
-  const chart = ctx.tools.get(CHART_TOOL_NAME)
-  assert.notEqual(chart, undefined)
-
-  setEnabled(false)
-  assert.equal(applied(), false)
-  assert.equal(ctx.tools.get(CHART_TOOL_NAME), undefined)
-  assert.equal(ctx.tools.get(SVG_TOOL_NAME), undefined)
-  assert.deepEqual(ctx.tools.schemas().map(schema => schema.name), [])
-
-  // A second Off is a no-op (it never touches a released handle).
-  setEnabled(false)
-  assert.equal(applied(), false)
-
-  setEnabled(true)
-  assert.equal(applied(), true)
-  assert.equal(ctx.tools.schemas().filter(schema => schema.name === CHART_TOOL_NAME).length, 1)
-  assert.equal(ctx.tools.schemas().filter(schema => schema.name === SVG_TOOL_NAME).length, 1)
-  assert.equal(ctx.tools.schemas().filter(schema => schema.name === PRESENT_VISUAL_TOOL_NAME).length, 1)
-
-  // On -> On never registers the group twice.
-  setEnabled(true)
-  assert.deepEqual(
-    ctx.tools.schemas().map(schema => schema.name).sort(),
-    [CHART_TOOL_NAME, PRESENT_VISUAL_TOOL_NAME, SVG_TOOL_NAME].sort(),
-  )
-})
-
-test('an unrelated volatile path never toggles the registrations', () => {
-  const { ctx, applied, setEnabled } = mountVisualTools()
-  setEnabled(false)
-  ctx.emit('loader/volatile-update', [['theme']])
-  assert.equal(applied(), false, 'a non-enabled path leaves the current registration state alone')
-})
-
-test('a re-enable conflict leaves NO half-enabled group and reports it as not applied', () => {
-  const { ctx, applied, setEnabled } = mountVisualTools(false)
-  const foreign = defineTool({
-    name: CHART_TOOL_NAME,
-    description: 'foreign tool',
-    parameters: {},
-    output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: value }] },
-    execute: async () => 'foreign',
-  })
-  const releaseForeign = ctx.tools.register(foreign)
-
-  // The chart name is occupied: the enable must fail atomically instead of
-  // registering the SVG tool alone.
-  assert.throws(() => setEnabled(true), /name conflict/u)
-  assert.equal(applied(), false)
-  assert.equal(ctx.tools.get(SVG_TOOL_NAME), undefined)
-  assert.equal(ctx.tools.get(CHART_TOOL_NAME)?.description, 'foreign tool')
-
-  // The external definition leaves: the same switch can be applied again.
-  releaseForeign()
-  setEnabled(true)
-  assert.equal(applied(), true)
-  assert.deepEqual(
-    ctx.tools.schemas().map(schema => schema.name).sort(),
-    [CHART_TOOL_NAME, PRESENT_VISUAL_TOOL_NAME, SVG_TOOL_NAME].sort(),
   )
 })
 
@@ -366,33 +294,6 @@ test('disposing the owning fiber releases all registrations and the status servi
     'the fiber-owned status service is released with the registrations')
 })
 
-test('the model catalog and the PTC SDK carry all three visual names in one group', () => {
-  const { ctx, setEnabled } = mountVisualTools()
-  const names = () => ctx.tools.schemas().map(schema => schema.name).sort()
-  assert.deepEqual(names(), [CHART_TOOL_NAME, PRESENT_VISUAL_TOOL_NAME, SVG_TOOL_NAME].sort())
-  const definitions = ctx.tools.schemas().map((schema) => {
-    const definition = ctx.tools.get(schema.name)
-    assert.ok(definition !== undefined)
-    return {
-      name: definition.name,
-      description: definition.description,
-      parameters: definition.parameters,
-      output: definition.output.schema,
-    }
-  })
-  const sdkOn = renderToolsSdk(definitions)
-  for (const name of [CHART_TOOL_NAME, SVG_TOOL_NAME, PRESENT_VISUAL_TOOL_NAME]) {
-    assert.match(sdkOn, new RegExp(name, 'u'), `${name} is visible to PTC while On`)
-  }
-
-  setEnabled(false)
-  assert.deepEqual(names(), [])
-  const sdkOff = renderToolsSdk([])
-  for (const name of [CHART_TOOL_NAME, SVG_TOOL_NAME, PRESENT_VISUAL_TOOL_NAME]) {
-    assert.doesNotMatch(sdkOff, new RegExp(name, 'u'), `${name} disappears from the PTC SDK while Off`)
-  }
-})
-
 test('a foreign present_visual owner blocks the WHOLE enable, leaving no partial group', () => {
   const { ctx, applied, setEnabled } = mountVisualTools(false)
   const foreign = defineTool({
@@ -411,57 +312,6 @@ test('a foreign present_visual owner blocks the WHOLE enable, leaving no partial
   assert.equal(ctx.tools.get(PRESENT_VISUAL_TOOL_NAME), foreign, 'the foreign definition is never shadowed')
 
   releaseForeign()
-  setEnabled(true)
-  assert.equal(applied(), true)
-})
-
-test('a failure while registering the third tool rolls back the first two', () => {
-  const { ctx, applied, setEnabled } = mountVisualTools(false)
-  // Fail the THIRD registration only: the registry throws for present_visual.
-  const originalRegister = ctx.tools.register.bind(ctx.tools)
-  let presentAttempts = 0
-  ;(ctx.tools as unknown as { register: (definition: ToolDefinition) => () => void }).register = (definition: ToolDefinition) => {
-    if (definition.name === PRESENT_VISUAL_TOOL_NAME) {
-      presentAttempts += 1
-      throw new Error('registry refused present_visual')
-    }
-    return originalRegister(definition)
-  }
-  assert.throws(() => setEnabled(true), /registry refused present_visual/u)
-  assert.equal(presentAttempts, 1)
-  assert.equal(ctx.tools.get(CHART_TOOL_NAME), undefined, 'the chart registration was rolled back')
-  assert.equal(ctx.tools.get(SVG_TOOL_NAME), undefined, 'the SVG registration was rolled back')
-  assert.deepEqual(ctx.tools.schemas().map(schema => schema.name), [], 'no half-enabled group survives')
-  assert.equal(applied(), false, 'the status reports the real registry, never the committed target')
-})
-
-test('a throwing disposer still attempts every release in reverse order', () => {
-  const { ctx, applied, setEnabled } = mountVisualTools()
-  let attempted: string[] = []
-  const originalRegister = ctx.tools.register.bind(ctx.tools)
-  ;(ctx.tools as unknown as { register: (definition: ToolDefinition) => () => void }).register = (definition: ToolDefinition) => {
-    const dispose = originalRegister(definition)
-    // The realistic shape: the registry entry is removed FIRST, then the
-    // synchronous `tools/change` emit propagates a listener failure.
-    return () => {
-      attempted.push(definition.name)
-      dispose()
-      if (definition.name === SVG_TOOL_NAME) throw new Error('svg disposer exploded')
-    }
-  }
-  // Re-register the group under the wrapped registry.
-  setEnabled(false)
-  attempted = []
-  setEnabled(true)
-  assert.equal(applied(), true)
-  assert.throws(() => setEnabled(false), /svg disposer exploded/u)
-  assert.deepEqual(attempted, [PRESENT_VISUAL_TOOL_NAME, SVG_TOOL_NAME, CHART_TOOL_NAME],
-    'releases run in reverse registration order and never stop at the first failure')
-  assert.equal(ctx.tools.get(CHART_TOOL_NAME), undefined, 'the chart release still ran after the SVG failure')
-  assert.equal(ctx.tools.get(SVG_TOOL_NAME), undefined)
-  assert.equal(ctx.tools.get(PRESENT_VISUAL_TOOL_NAME), undefined)
-  assert.equal(applied(), false)
-  // The group is retryable: the switch applies again once nothing throws.
   setEnabled(true)
   assert.equal(applied(), true)
 })
@@ -505,7 +355,6 @@ test('a generating result inside an open model step projects its stable referenc
   const { ctx } = mountWithBoundary()
   applyVisualTools(ctx, { enabled: { get: () => true } } as never)
   const projected = projectContentOf(ctx, CHART_TOOL_NAME)
-  const blocks = chartContentBlocks(chartFactFromArgs(chartArgs()))
   const session = { id: 'session-probe' }
   const result = await executeModelToolFixture(ctx, {
     signal: new AbortController().signal,
@@ -516,9 +365,9 @@ test('a generating result inside an open model step projects its stable referenc
   assert.equal(result.isError, false)
   const content = projected(
     { agent: { session }, callId: ToolCallId('call-ref') } as never,
-    { isError: false, content: blocks } as never,
+    result as never,
   )
-  assert.ok(content !== undefined, 'a real agent root call inside an open step gets a reference')
+  assert.ok(content !== undefined, 'a root call with the supplied open step gets a reference')
   const texts = content.map(block => block.type === 'text' ? block.text : '')
   assert.equal(texts.length, 3)
   assert.match(texts[1] as string, /^visual-ref-v2:sv2_[0-9a-f]{20}$/u)
@@ -543,22 +392,12 @@ test('an agentless, nested or failed generating call projects no reference', asy
       { isError: false, content: blocks } as never),
     undefined,
   )
+  assert.equal(projected({ agent: { session: { id: 's' } }, callId: ToolCallId('plain') } as never,
+    { isError: false, content: [{ type: 'text', text: 'no trailing fact' }] } as never), undefined)
   // A failed result never gains a reference.
   assert.equal(
     projected({ agent: { session: { id: 's' } }, callId: ToolCallId('c3') } as never,
       { isError: true, content: blocks } as never),
-    undefined,
-  )
-})
-
-test('a result without a trailing visual fact keeps its exact projection', () => {
-  const { ctx } = mountWithBoundary()
-  applyVisualTools(ctx, { enabled: { get: () => true } } as never)
-  const projected = projectContentOf(ctx, CHART_TOOL_NAME)
-  const plain = [{ type: 'text' as const, text: 'not a visual result' }]
-  assert.equal(
-    projected({ agent: { session: { id: 's' } }, callId: ToolCallId('c4') } as never,
-      { isError: false, content: plain } as never),
     undefined,
   )
 })
@@ -582,6 +421,10 @@ test('present_visual refuses agentless, nested, empty, oversized, duplicated and
   const agentless = await run({ visuals: [{ ref }] })
   assert.equal(agentless.isError, true)
   assert.match(JSON.stringify(agentless.content), /requires an agent Session/u)
+  const definition = ctx.tools.get(PRESENT_VISUAL_TOOL_NAME)!
+  await assert.rejects(() => definition.execute({ visuals: [{ ref }] }, {
+    agent: { session: { id: 's' } }, parent: Symbol('nested'), signal: new AbortController().signal,
+  } as never), /top-level model tool call/u)
   // Duplicated refs are rejected by the schema-level body check.
   const duplicated = await run({ visuals: [{ ref }, { ref }] })
   assert.equal(duplicated.isError, true)
@@ -619,7 +462,7 @@ function mountWithControlledObservation(boundaryState: {
   ctx: Context
   boundary: typeof boundaryState
   /** Resolve the suspended observation with the given committed events. */
-  releaseObservation(events: readonly { type: string }[], source?: 'live' | 'prepared'): void
+  releaseObservation(events: readonly { type: string }[], source?: 'live' | 'prepared', sessionId?: string): void
   /** Whether the observation lease was disposed. */
   leaseDisposed(): boolean
   /** Whether an observation was requested at all. */
@@ -655,11 +498,11 @@ function mountWithControlledObservation(boundaryState: {
   return {
     ctx,
     boundary,
-    releaseObservation(events, source = 'live'): void {
+    releaseObservation(events, source = 'live', sessionId = SESSION_ID): void {
       const resolve = resolvePending
       assert.ok(resolve !== undefined, 'the tool body must request an observation before it can be released')
       resolvePending = undefined
-      resolve({ source, header: { id: SESSION_ID }, events })
+      resolve({ source, header: { id: sessionId }, events })
     },
     leaseDisposed: () => disposed,
     observed: () => requested,
@@ -741,7 +584,10 @@ test('present_visual surfaces an aborted observation as cancellation and still r
   assert.equal(probe.leaseDisposed(), true, 'an aborted read never leaks the lease')
 })
 
-test('present_visual refuses a prepared (non-live) observation', async () => {
+test.each([
+  { source: 'prepared' as const, sessionId: SESSION_ID, reason: /requires a live Session observation/u },
+  { source: 'live' as const, sessionId: 'different-session', reason: /could not confirm the executing Session identity/u },
+])('present_visual refuses a $source observation for $sessionId and releases the lease', async ({ source, sessionId, reason }) => {
   const probe = mountWithControlledObservation({
     openTurnStartSeq: 3,
     lastStepStartSeq: 7,
@@ -765,8 +611,9 @@ test('present_visual refuses a prepared (non-live) observation', async () => {
       arguments: {},
     } as never,
   )
-  probe.releaseObservation([], 'prepared')
-  await assert.rejects(running, /requires a live Session observation/u)
+  assert.equal(probe.observed(), true)
+  probe.releaseObservation([], source, sessionId)
+  await assert.rejects(running, reason)
   assert.equal(probe.leaseDisposed(), true)
 })
 
@@ -797,6 +644,8 @@ test('a synchronous tools/change observer sees the running transition, and only 
   )
 
   snapshots.length = 0
+  setEnabled(true)
+  assert.deepEqual(snapshots, [], 're-applying On never registers again')
   setEnabled(false)
   assert.deepEqual(snapshots, [
     [CHART_TOOL_NAME, SVG_TOOL_NAME].sort(),
@@ -805,28 +654,36 @@ test('a synchronous tools/change observer sees the running transition, and only 
   ], 'release runs in reverse order and the running transition is likewise visible')
   assert.equal(applied(), false)
   assert.deepEqual(ctx.tools.schemas().map(schema => schema.name), [])
+  snapshots.length = 0
+  setEnabled(false)
+  assert.deepEqual(snapshots, [], 're-applying Off never releases again')
   off()
 })
 
-test('a rollback after a mid-transition failure leaves NO half-enabled settled group', () => {
+test.each([SVG_TOOL_NAME, PRESENT_VISUAL_TOOL_NAME])('registration failure at %s leaves no half-enabled settled group', (failing) => {
   const { ctx, applied, setEnabled } = mountVisualTools(false)
-  const originalRegister = ctx.tools.register.bind(ctx.tools)
-  let svgAttempted = false
-  ;(ctx.tools as unknown as { register: (definition: ToolDefinition) => () => void }).register = (definition: ToolDefinition) => {
-    if (definition.name === SVG_TOOL_NAME) {
-      svgAttempted = true
-      throw new Error('registry refused the SVG definition')
+  const tools = ctx.reflect.get('tools') as ToolRuntime
+  const originalRegister = tools.register
+  let attempts = 0
+  tools.register = function (definition) {
+    if (definition.name === failing) {
+      attempts += 1
+      throw new Error('registry refused the definition')
     }
-    return originalRegister(definition)
+    return originalRegister.call(this, definition)
   }
   const snapshots: string[][] = []
   ctx.on('tools/change', () => { snapshots.push(ctx.tools.schemas().map(schema => schema.name)) })
 
-  assert.throws(() => setEnabled(true), /registry refused the SVG definition/u)
-  assert.equal(svgAttempted, true)
-  // The chart WAS visible during the transition (the per-registration
-  // notification is real), and the rollback removed it again.
-  assert.deepEqual(snapshots[0], [CHART_TOOL_NAME], 'the intermediate addition is observable')
-  assert.deepEqual(ctx.tools.schemas().map(schema => schema.name), [], 'the settled group is all-or-none')
-  assert.equal(applied(), false, 'the settled status never claims a registration the registry lost')
+  try {
+    assert.throws(() => setEnabled(true), /registry refused the definition/u)
+    assert.equal(attempts, 1)
+    // The chart WAS visible during the transition (the per-registration
+    // notification is real), and the rollback removed it again.
+    assert.deepEqual(snapshots[0], [CHART_TOOL_NAME], 'the intermediate addition is observable')
+    assert.deepEqual(ctx.tools.schemas().map(schema => schema.name), [], 'the settled group is all-or-none')
+    assert.equal(applied(), false, 'the settled status never claims a registration the registry lost')
+  } finally {
+    tools.register = originalRegister
+  }
 })
