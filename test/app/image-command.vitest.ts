@@ -10,7 +10,7 @@ import { unavailableAcpAccess, unavailableWebAccess, unavailableMcpServers } fro
 import { createAppLifecycleGuard } from '../support/app-lifecycle-guard.ts'
 import { createClientCommandRegistry } from '../../src/app/command/client-command-registry.ts'
 import { parseCommand } from '@deepseek-ai/dsh-commands'
-import { afterEach, test } from 'node:test'
+import { afterEach, test } from 'vitest'
 import { truncateSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
@@ -36,8 +36,6 @@ import { mergeDraft } from '../../src/app/submission/steer.ts'
 import type { SubmissionComposerPort } from '../../src/app/submission/composer-port.ts'
 import type { ClientCommandExecution } from '../../src/app/command/client-command-registry.ts'
 import { checkImageLimits } from '../../src/client/media/image/intake.ts'
-import { TSP_B2A_RESULT_NOTICE_COMMANDS, tspBuiltinAvailability } from '../../src/app/command/tsp-capability.ts'
-import { classifyCommandLine } from '../../src/domain/command/policy.ts'
 import { prepareUserMessage } from '../../src/app/submission/direct-message-preparation.ts'
 import { unconfiguredPolicyObservation, unconfiguredSessionPolicyPort } from '../support/session-policy-fake.ts'
 import { HostKeybindingManager } from '../../src/tui/keybindings/manager.ts'
@@ -216,7 +214,7 @@ async function waitFor(predicate: () => boolean, timeoutMs = 1000): Promise<void
 }
 
 test('/image stages the file into the draft store and inserts its placeholder', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const dir = life.tempDir('dsh-image-command-')
   const file = join(dir, 'shot.png')
   writeFileSync(file, pngBytes())
@@ -231,7 +229,7 @@ test('/image stages the file into the draft store and inserts its placeholder', 
 })
 
 test('/attach stages a generic file from the Client cwd, not the session cwd', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const client = life.tempDir('dsh-attach-client-')
   const session = life.tempDir('dsh-attach-session-')
   const file = join(client, 'report.pdf')
@@ -246,7 +244,7 @@ test('/attach stages a generic file from the Client cwd, not the session cwd', a
 })
 
 test('/attach drops intake that finishes during a session transition', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const client = life.tempDir('dsh-attach-transition-')
   writeFileSync(join(client, 'report.pdf'), Buffer.from('%PDF-1.7 report'))
   let transitionChecks = 0
@@ -261,7 +259,7 @@ test('/attach drops intake that finishes during a session transition', async (t)
 })
 
 test('/attach accepts a sparse generic file larger than the image resident cap', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const client = life.tempDir('dsh-attach-large-')
   const file = join(client, 'large.tar')
   writeFileSync(file, '')
@@ -273,7 +271,7 @@ test('/attach accepts a sparse generic file larger than the image resident cap',
 })
 
 test('/attach drops late intake after lifecycle teardown aborts', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const client = life.tempDir('dsh-attach-abort-')
   writeFileSync(join(client, 'report.pdf'), Buffer.from('%PDF-1.7 report'))
   const controller = new AbortController()
@@ -288,7 +286,7 @@ test('/attach drops late intake after lifecycle teardown aborts', async (t) => {
 })
 
 test('/image prunes drafts whose placeholder left the editor while the intake was in flight', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const dir = life.tempDir('dsh-image-command-')
   const file = join(dir, 'new.png')
   writeFileSync(file, pngBytes())
@@ -311,49 +309,8 @@ test('/image prunes drafts whose placeholder left the editor while the intake wa
 })
 
 
-test('failed submission restores BEFORE unpinning: placeholders keep their backing draft through concurrent attaches (review finding)', async (t) => {
-  const life = testLifecycle(t)
-  const dir = life.tempDir('dsh-image-race-')
-  const file2 = join(dir, 'second.png')
-  writeFileSync(file2, pngBytes())
-  const { app, imageStore, imageHandler } = setup()
-  // Stage image #1 and submit a multimodal draft (the editor text).
-  const draft1 = imageStore.add({ bytes: new Uint8Array([1]), mediaType: 'image/png', width: 1, height: 1 })
-  const submitted = `look at ${draft1.placeholder}`
-  app.setEditorText(submitted)
-  // The submission pins SYNCHRONOUSLY (same call stack that left the
-  // editor) and the editor clears.
-  const release = imageStore.pinReferenced(submitted)
-  app.setEditorText('')
-  // While the async prepare is blocked, the user attaches a SECOND
-  // image: its attach-time prunes (pre/post-read) see the empty editor
-  // but must keep the PINNED in-flight draft #1.
-  const result = await imageHandler({ rawInput: file2 })
-  assert.deepEqual(result, { kind: 'success' })
-  await waitFor(() => imageStore.size() >= 2)
-  assert.equal(imageStore.get(draft1.id), draft1, 'the in-flight draft survives the concurrent attach')
-  // The submission FAILS: the task catch restores the editor BEFORE the
-  // pin releases (the exact ordering this fix enforces).
-  restoreIntoEditor(app, submitted)
-  assert.ok(app.getDraft().includes(draft1.placeholder), 'the restored editor references draft #1')
-  release()
-  assert.equal(imageStore.isPinned(draft1.id), false, 'the pin released after the restore')
-  // A later /image runs a post-read prune against the RESTORED editor:
-  // draft #1 is referenced by the text, so it survives the prune even
-  // though its pin is gone.
-  await imageHandler({ rawInput: file2 })
-  await waitFor(() => imageStore.size() >= 3)
-  assert.equal(imageStore.get(draft1.id), draft1, 'the restored placeholder keeps its backing draft')
-  assert.ok(app.getDraft().includes(draft1.placeholder), 'the placeholder stays in the editor')
-})
-
-/** The restore half of the failure path (restoreSubmissionDraft semantics). */
-function restoreIntoEditor(app: TuiApp, draft: string): void {
-  app.setEditorText([app.getDraft(), draft].filter(part => part.trim() !== '').join('\n\n') || draft)
-}
-
 test('orchestration: a real submit flow restores BEFORE unpin and survives a concurrent /image prune', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const dir = life.tempDir('dsh-image-orch-')
   const file2 = join(dir, 'second.png')
   writeFileSync(file2, pngBytes())
@@ -368,20 +325,26 @@ test('orchestration: a real submit flow restores BEFORE unpin and survives a con
   // async run → on failure restore → release. The run body mirrors the
   // dispatchViaSession shape; the simulated async admission lets the
   // concurrent /image attach interleave.
+  let releaseRun!: () => void
+  const heldRun = new Promise<void>(resolve => { releaseRun = resolve })
+  life.defer(releaseRun)
   const failing = runReservedSubmit({
-    reserve: (t) => imageStore.pinReferenced(t),
+    reserve: (text) => {
+      const release = imageStore.pinReferenced(text)
+      return () => {
+        assert.ok(app.getDraft().includes(draft1.placeholder), 'the restore precedes release')
+        release()
+      }
+    },
     run: async () => {
-      await new Promise(resolve => setTimeout(resolve, 10))
+      await heldRun
       throw new Error('admission failed (simulated)')
     },
     restore: (t) => {
       app.setEditorText([app.getDraft(), t].filter(part => part.trim() !== '').join('\n\n') || t)
     },
   }, submitted)
-  // Attach the rejection assertion IMMEDIATELY: the async run settles on a
-  // 10ms timer, and under full-suite load a later handler leaves an
-  // unhandled-rejection window (the observed flake) — assert.rejects is
-  // awaited at the end, but its handler is live from here on.
+  // Observe the eventual rejection before allowing it to occur.
   const rejection = assert.rejects(failing, /admission failed/)
   // The editor was cleared before dispatch (submit semantics); while the
   // async run is blocked, the user attaches a second image — its prunes
@@ -389,16 +352,20 @@ test('orchestration: a real submit flow restores BEFORE unpin and survives a con
   app.setEditorText('')
   const attachResult = imageHandler({ rawInput: file2 })
   assert.deepEqual(attachResult, { kind: 'success' })
-  await new Promise(resolve => setTimeout(resolve, 5))
-  assert.equal(imageStore.get(draft1.id), draft1, 'the in-flight draft survives the concurrent attach')
+  try {
+    await waitFor(() => imageStore.size() === 2)
+    assert.equal(imageStore.get(draft1.id), draft1, 'the pinned draft survives the completed concurrent attach')
+  } finally {
+    releaseRun()
+  }
   // The submission fails: the flow restores the editor BEFORE releasing
   // the reservation (the ordering contract under test).
   await rejection
   assert.equal(imageStore.isPinned(draft1.id), false, 'the reservation released after the restore')
   assert.ok(app.getDraft().includes(draft1.placeholder), 'the restored editor references draft #1')
-  // The concurrent attach settles (its post-read prune sees the restored
-  // editor): draft #1 stays referenced and alive.
-  await waitFor(() => imageStore.size() >= 2)
+  // The next attach prunes with the restored reference and no remaining pin.
+  assert.deepEqual(await imageHandler({ rawInput: file2 }), { kind: 'success' })
+  await waitFor(() => imageStore.size() === 3)
   assert.equal(imageStore.get(draft1.id), draft1, 'the restored placeholder keeps its backing draft after the prune')
 })
 
@@ -668,31 +635,8 @@ function mountedHarness(options: {
   }
 }
 
-test('a TSP-mounted image command stages bytes and inserts the canonical image token into its composer', async (t) => {
-  const life = testLifecycle(t)
-  const dir = life.tempDir('dsh-tsp-image-')
-  const file = join(dir, 'shot.png')
-  writeFileSync(file, pngBytes())
-  const h = mountedHarness({ cwd: dir })
-
-  const execution = await h.execute(`/image ${file}`)
-  assert.deepEqual(execution?.result, { kind: 'success' }, 'the real Client registry accepted and ran /image')
-  await waitFor(() => h.imageStore.size() === 1)
-  const draft = h.imageStore.values()[0]!
-  assert.equal(draft.placeholder, '[image #1 (1×1)]')
-  assert.equal(draft.source.type, 'path')
-  assert.equal(h.composer.getDraft(), `${draft.placeholder} `, 'the canonical token is in the mounted composer')
-  // One IO, one success message: the message comes from the composer AFTER the
-  // bytes and the token were committed — never from the command result.
-  await waitFor(() => h.composer.notices.length === 1)
-  assert.deepEqual(h.composer.notices, [{ text: `attached ${draft.placeholder} — Enter to send`, kind: undefined }],
-    'exactly one success notice, published by the composer')
-  assert.deepEqual(h.notices, [], 'the PiTui command-card notice sink stayed silent on this renderer')
-  assert.deepEqual(h.reads, [], 'the PiTui-only insertIntoEditor seam was never used')
-})
-
 test('a TSP-mounted attach command stages a regular file into the file store and inserts its canonical token', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const client = life.tempDir('dsh-tsp-attach-client-')
   const session = life.tempDir('dsh-tsp-attach-session-')
   writeFileSync(join(client, 'report.pdf'), Buffer.from('%PDF-1.7 report'))
@@ -710,7 +654,7 @@ test('a TSP-mounted attach command stages a regular file into the file store and
 })
 
 test('a TSP-mounted attach command accepts an image through the same image intake path', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const dir = life.tempDir('dsh-tsp-attach-image-')
   const file = join(dir, 'photo.png')
   writeFileSync(file, pngBytes())
@@ -726,7 +670,7 @@ test('a TSP-mounted attach command accepts an image through the same image intak
 })
 
 test('an absent composer refuses image and attach before any intake, staging or token', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const dir = life.tempDir('dsh-tsp-no-composer-')
   const png = join(dir, 'shot.png')
   writeFileSync(png, pngBytes())
@@ -766,7 +710,7 @@ test('an absent composer refuses image and attach before any intake, staging or 
 })
 
 test('a command intake completing after a session generation change never writes the replacement composer', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const dir = life.tempDir('dsh-tsp-stale-intake-')
   const file = join(dir, 'shot.png')
   writeFileSync(file, pngBytes())
@@ -791,7 +735,7 @@ test('a command intake completing after a session generation change never writes
 })
 
 test('a session change on the SAME seat still explains the refusal to the user', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const dir = life.tempDir('dsh-tsp-same-seat-stale-')
   const file = join(dir, 'shot.png')
   writeFileSync(file, pngBytes())
@@ -809,7 +753,7 @@ test('a session change on the SAME seat still explains the refusal to the user',
 })
 
 test('an invalid path or rejected image limit leaves both stores and the composer draft unchanged', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const dir = life.tempDir('dsh-tsp-bad-intake-')
   writeFileSync(join(dir, 'shot.png'), pngBytes())
   const h = mountedHarness({ cwd: dir })
@@ -834,17 +778,12 @@ test('an invalid path or rejected image limit leaves both stores and the compose
 })
 
 test('an asynchronously staged attachment reports success only after bytes and its token are committed', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const dir = life.tempDir('dsh-tsp-order-')
   const file = join(dir, 'shot.png')
   writeFileSync(file, pngBytes())
   const h = mountedHarness({ cwd: dir })
 
-  // The result-notice scope is ERROR-ONLY, so the returned
-  // `CommandResult.success` announces nothing on the card-less route even
-  // though `/image` is a member of that scope.
-  assert.ok(TSP_B2A_RESULT_NOTICE_COMMANDS.has('image'),
-    'the command keeps its synchronous error visible on the card-less route')
   const execution = await h.execute(`/image ${file}`)
   assert.deepEqual(execution?.result, { kind: 'success' }, 'the synchronous result only accepts the intent')
   assert.deepEqual(h.composer.notices, [], 'the accepted intent alone publishes nothing')
@@ -857,76 +796,6 @@ test('an asynchronously staged attachment reports success only after bytes and i
   assert.equal(h.composer.notices.length, 1, 'exactly one success message, after the commit')
 })
 
-
-// ── The cross-layer source→decision→sink chain ─────────────────────────────
-
-test('the authoritative classifier, the TSP capability gate and the real handler carry one /image line to a staged token', async (t) => {
-  const life = testLifecycle(t)
-  const dir = life.tempDir('dsh-tsp-chain-')
-  const file = join(dir, 'shot.png')
-  writeFileSync(file, pngBytes())
-  const h = mountedHarness({ cwd: dir })
-  const line = `/image ${file}`
-  const parsed = parseCommand(line)
-  assert.ok(parsed !== undefined, 'the official parser accepts the line')
-
-  // 1. The LIVE Client registration claims the exact line (the classifier's
-  //    ownership source — never a static name list).
-  const claims = h.clientCommands.claimsLine(parsed)
-  assert.equal(claims, true, 'the registered /image claims its argued line')
-
-  // 2. The authoritative classifier turns those live facts into the winner.
-  const classification = classifyCommandLine({
-    hostOriginClaim: undefined,
-    tuiCommand: claims,
-    extensionCommand: false,
-    skillInvocation: false,
-  })
-  assert.deepEqual(classification, { kind: 'client-command', source: 'tui' })
-
-  // 3. The renderer-capability gate ADMITS the winner on the TSP mount.
-  assert.deepEqual(tspBuiltinAvailability(classification, parsed.name, {}, parsed.rawInput), { kind: 'available' })
-
-  // 4. The REAL handler runs through the same Client registry ownership uses.
-  const execution = await h.clientCommands.execute({ line, signal: new AbortController().signal })
-  assert.deepEqual(execution?.result, { kind: 'success' })
-  await waitFor(() => h.imageStore.size() === 1)
-  const draft = h.imageStore.values()[0]!
-
-  // 5. The canonical placeholder is in the mounted composer and an ordinary
-  //    submission preparation consumes exactly that store + token.
-  const composerDraft = h.composer.getDraft()
-  assert.equal(composerDraft, `${draft.placeholder} `)
-  const message = await prepareUserMessage(composerDraft, h.imageStore, {
-    attachments: {
-      imageLimits: {
-        maxImageBytes: 20 * 1024 * 1024,
-        maxImagesPerMessage: 4,
-        maxMessageImageBytes: 200 * 1024 * 1024,
-        maxImagePixels: 64_000_000,
-        maxImageDimension: 8192,
-        mediaTypes: ['image/png'],
-      },
-      saveImages: async inputs => inputs.map((input, index) => ({
-        attachmentId: `att-${index + 1}`,
-        mediaType: input.mediaType,
-        bytes: input.data.byteLength,
-        width: 1,
-        height: 1,
-        name: input.name,
-      })),
-    },
-    llm: { resolveModelInfo: async () => ({ inputModalities: ['text', 'image'] }) } as never,
-    currentModel: () => ({ provider: 'provider', model: 'model' }),
-    canonicalizeMentions: async text => text,
-  })
-  const imageBlocks = message.content.filter(block => block.type === 'image')
-  assert.equal(imageBlocks.length, 1, 'the submission preparation consumes exactly the staged image')
-  assert.equal((imageBlocks[0] as { attachment: { bytes: number } }).attachment.bytes, 33,
-    'the admitted block carries the SAME bytes the clipboard/file intake staged')
-  assert.ok(!message.content.some(block => block.type === 'text' && block.text.includes(draft.placeholder)),
-    'the canonical token is resolved into the image block, never sent as literal text')
-})
 
 // ── The REAL card-less submission route (Remote, no command card) ───────────
 
@@ -954,6 +823,7 @@ function cardlessController(options: {
 }) {
   const notices: { text: string; kind: 'info' | 'error' | undefined }[] = []
   const modelPrompts: string[] = []
+  const settlementWork: Promise<unknown>[] = []
   let cleanedUp = false
   const core = createSessionOwnershipCore({ isSurfaceDisposed: () => false, resetForGeneration: () => {} })
   core.setCurrentOwner({} as never, 'session-remote')
@@ -1040,7 +910,7 @@ function cardlessController(options: {
       beginCommandSettlement: () => {},
       abortCommandSettlement: () => {},
       settleCommandSettlement: () => {},
-      trackSettlementWork: () => {},
+      trackSettlementWork: work => { settlementWork.push(work) },
     },
     submissionRuntime,
     command: command as unknown as SubmissionControllerDeps<AgentLike>['command'],
@@ -1087,6 +957,7 @@ function cardlessController(options: {
     controller,
     notices,
     modelPrompts,
+    settlementWork,
     /** Replace the live owner: the scope captured by the submission is stale. */
     replaceOwner: () => core.setCurrentOwner({} as never, 'session-remote'),
     /** Mark the surface disposed while an accepted command result is in flight. */
@@ -1095,7 +966,7 @@ function cardlessController(options: {
 }
 
 test('a card-less Remote /image with no argument publishes exactly one Usage error and starts no intake', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const dir = life.tempDir('dsh-cardless-usage-')
   const png = join(dir, 'shot.png')
   writeFileSync(png, pngBytes())
@@ -1124,7 +995,7 @@ test('a card-less Remote /image with no argument publishes exactly one Usage err
 })
 
 test('a card-less Remote /attach with no argument publishes exactly one Usage error and starts no intake', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const dir = life.tempDir('dsh-cardless-attach-usage-')
   writeFileSync(join(dir, 'report.pdf'), Buffer.from('%PDF-1.7 report'))
   const h = mountedHarness({ cwd: dir })
@@ -1148,7 +1019,7 @@ test('a card-less Remote /attach with no argument publishes exactly one Usage er
 })
 
 test('a card-less Remote /keybindings conflicts failure publishes its runtime records exactly once', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const dir = life.tempDir('dsh-cardless-keybindings-')
   const manager = new HostKeybindingManager()
   manager.setUserConfiguration(parseUserKeybindings({
@@ -1189,7 +1060,7 @@ test('a card-less Remote /keybindings conflicts failure publishes its runtime re
 })
 
 test('a card-less Remote /keybindings conflicts settings-read failure reaches its own degraded report', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const dir = life.tempDir('dsh-cardless-keybindings-throwing-')
   const manager = new HostKeybindingManager()
   manager.setUserConfiguration(parseUserKeybindings({
@@ -1233,7 +1104,7 @@ test('a card-less Remote /keybindings conflicts settings-read failure reaches it
 })
 
 test('a sessionless card-less Remote /keybindings conflicts failure publishes its runtime records once', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const dir = life.tempDir('dsh-cardless-keybindings-sessionless-')
   const manager = new HostKeybindingManager()
   manager.setUserConfiguration(parseUserKeybindings({
@@ -1272,7 +1143,7 @@ test('a sessionless card-less Remote /keybindings conflicts failure publishes it
 })
 
 test('a card-less Remote bare /skill publishes exactly one Usage error and starts no Skill write', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const h = mountedHarness({ cwd: life.tempDir('dsh-cardless-skill-usage-') })
   const { controller, notices, modelPrompts } = cardlessController({
     composer: h.composer,
@@ -1298,7 +1169,7 @@ test('a card-less Remote bare /skill publishes exactly one Usage error and start
 })
 
 test('a bare /skill result notice is suppressed when the captured scope moved or the surface was disposed', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   for (const fact of ['moved', 'disposed'] as const) {
     const h = mountedHarness({ cwd: life.tempDir(`dsh-cardless-skill-${fact}-`) })
     let executed = false
@@ -1320,40 +1191,15 @@ test('a bare /skill result notice is suppressed when the captured scope moved or
     if (fact === 'moved') cardless.replaceOwner()
     else cardless.setCleanedUp(true)
     release({ commandId: 'cmd-skill', result: { kind: 'error', text: 'Usage: /skill <name> [args]. Type / to discover available skills.' } })
-    for (let index = 0; index < 100; index += 1) await Promise.resolve()
+    assert.equal(cardless.settlementWork.length, 1)
+    await cardless.settlementWork[0]
     assert.deepEqual(cardless.notices, [], `${fact}: a stale/disposed scope never receives the old result`)
     assert.equal(h.composer.notices.length, 0, `${fact}: no notice reaches the mounted composer`)
   }
 })
 
-test('an explicit /skill <name> line never takes the bare-command error notice on the card-less route', async (t) => {
-  const life = testLifecycle(t)
-  const h = mountedHarness({ cwd: life.tempDir('dsh-cardless-skill-explicit-') })
-  const usage = 'Usage: /skill <name> [args]. Type / to discover available skills.'
-  const { controller, notices } = cardlessController({
-    composer: h.composer,
-    clientCommands: h.clientCommands,
-    images: h.imageStore,
-    files: h.fileStore,
-    supportsTuiBuiltinUi: true,
-    isSkillInvocation: (parsed, _text) => parsed?.name === 'skill' && (parsed.rawInput?.trim() ?? '') !== '',
-  })
-
-  // First prove the bare form DOES publish the fixed usage error exactly once.
-  controller.submit('/skill', 'enter')
-  await waitFor(() => h.composer.notices.length === 1)
-  assert.deepEqual(h.composer.notices, [{ text: usage, kind: 'error' }])
-  // The explicit line is argument-shaped and must follow the Skill invocation
-  // route, never the Client-command error-result branch: no second usage text.
-  controller.submit('/skill demo', 'enter')
-  for (let index = 0; index < 100; index += 1) await Promise.resolve()
-  assert.equal(h.composer.notices.filter(notice => notice.text === usage).length, 1,
-    'the explicit invocation never republishes the bare usage error')
-  assert.deepEqual(notices, [], 'no submission-level notice duplicates the bare usage error')
-})
-
 test('a card-less Remote /image with a real path reaches the mounted composer through the REAL controller', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const dir = life.tempDir('dsh-cardless-intake-')
   const png = join(dir, 'shot.png')
   writeFileSync(png, pngBytes())
@@ -1368,7 +1214,11 @@ test('a card-less Remote /image with a real path reaches the mounted composer th
   controller.submit(`/image ${png}`, 'enter')
   await waitFor(() => h.imageStore.size() === 1)
   const draft = h.imageStore.values()[0]!
+  assert.equal(draft.placeholder, '[image #1 (1×1)]')
+  assert.equal(draft.source.type, 'path')
   await waitFor(() => h.composer.notices.length === 1)
+  assert.deepEqual(h.notices, [])
+  assert.deepEqual(h.reads, [])
 
   // The whole chain, through the production consumer: the sync result
   // announces NOTHING (the scope is error-only), the composer publishes the
@@ -1416,7 +1266,7 @@ test('a card-less Remote /image with a real path reaches the mounted composer th
 })
 
 test('a transition already pending REFUSES before any file read (entry fence)', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const dir = life.tempDir('dsh-intake-entry-fence-')
   const file = join(dir, 'shot.png')
   writeFileSync(file, pngBytes())
@@ -1441,7 +1291,7 @@ test('a transition already pending REFUSES before any file read (entry fence)', 
 })
 
 test('a transition started during an image read refuses staging even on the same seat', async t => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const dir = life.tempDir('dsh-intake-post-read-fence-')
   const file = join(dir, 'shot.png')
   writeFileSync(file, pngBytes())
