@@ -137,8 +137,8 @@ export function publicPathPresence(path) {
  * Strict Linux `/proc/<pid>/cmdline` decoder.
  *
  * The kernel writes argv entries NUL-separated with one trailing NUL. Empty
- * interior arguments are preserved. A missing trailing NUL, an empty exec path
- * or invalid UTF-8 is `unknown`.
+ * arguments, including argv[0], are preserved. A missing trailing NUL or
+ * invalid UTF-8 is `unknown`.
  */
 export function parseLinuxCommandLine(buffer) {
   if (!Buffer.isBuffer(buffer) || buffer.length === 0 || buffer[buffer.length - 1] !== 0) {
@@ -156,7 +156,7 @@ export function parseLinuxCommandLine(buffer) {
     start = index + 1
   }
   // The loop above dropped the final empty segment after the trailing NUL.
-  if (argv.length === 0 || argv[0] === '') return unknown('ARGV_FRAMING')
+  if (argv.length === 0) return unknown('ARGV_FRAMING')
   return { kind: 'ok', argv }
 }
 

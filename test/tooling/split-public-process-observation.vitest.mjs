@@ -139,7 +139,7 @@ test('Linux cmdline preserves empty interior arguments and requires a trailing N
   assert.equal(parsed.kind, 'ok')
   assert.deepEqual(parsed.argv, ['node', '', '--profile=pi-tui'])
   assert.equal(parseLinuxCommandLine(Buffer.from('node\0child')).code, 'ARGV_FRAMING')
-  assert.equal(parseLinuxCommandLine(Buffer.from('\0child\0')).code, 'ARGV_FRAMING')
+  assert.deepEqual(parseLinuxCommandLine(Buffer.from('\0child\0')), { kind: 'ok', argv: ['', 'child'] })
 })
 
 test('Linux environment keeps exact values and rejects duplicate/malformed/empty keys', () => {
