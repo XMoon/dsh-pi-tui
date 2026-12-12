@@ -5,7 +5,7 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { MessageId, type AssistantStreamRecord, type ToolCallId } from '@deepseek-ai/dsh-llm'
 import type { RetryId } from '@deepseek-ai/dsh-llm-retry'
 import { SessionSeq, type SessionEvent } from '@deepseek-ai/dsh-session'
@@ -72,7 +72,7 @@ function foldStats(events: readonly SessionEvent[]): SessionStats {
   return folder.snapshot()
 }
 
-test('computes turns, steps, LLM time, and first-token latency', () => {
+test('computes turns, steps and LLM wall time at message settlement', () => {
   const t = 1_700_000_000_000
   const folder = new StatsFolder()
   folder.apply([
@@ -166,26 +166,6 @@ test('open opaque block starts do not create token, usage, or TTFT facts', () =>
   assert.equal(stats.inputTokens, 0)
   assert.equal(stats.cacheReadTokens, 0)
   assert.equal(stats.cacheWriteTokens, 0)
-})
-
-test('accumulates usage and computes cache hit rate', () => {
-  const stats = computeStats([
-    event('assistant/message', {
-      turn: 0,
-      step: 0,
-      message: {
-        id: MessageId('m-1'),
-        role: 'assistant',
-        content: [{ type: 'text', text: 'ok' }],
-        source: { kind: 'model', provider: 'p', model: 'm' },
-      },
-      usage: { inputTokens: 9_000, outputTokens: 832, cacheReadTokens: 1_000 },
-      stream: [],
-    }, 0),
-  ])
-  assert.equal(stats.inputTokens, 9_000)
-  assert.equal(stats.outputTokens, 832)
-  assert.equal(stats.cacheHitPct, 10)
 })
 
 test('assistant/message falls back to the final embedded stream usage when top-level usage is absent', () => {
@@ -315,48 +295,6 @@ test('higher turn/end advances the shared usage fence before older turn/end', ()
   assert.equal(foldStats(prefix).outputTokens, 20)
 })
 
-test('duplicate assistant messages settle timing only once', () => {
-  const t = 1_700_000_000_000
-  const message = (seq: number, time: number, outputTokens = 100): SessionEvent => event('assistant/message', {
-    turn: 0,
-    step: 0,
-    message: {
-      id: MessageId(`m-duplicate-${seq}`),
-      role: 'assistant',
-      content: [{ type: 'text', text: 'answer' }],
-      source: { kind: 'model', provider: 'p', model: 'm' },
-    },
-    usage: { inputTokens: 10, outputTokens },
-    stream: [],
-  }, seq, time)
-  const log = [
-    event('step/start', { turn: 0, step: 0 }, 0, t),
-    event('assistant/chunk', {
-      turn: 0,
-      step: 0,
-      chunk: { type: 'text-delta', index: 0, text: 'answer' },
-    }, 1, t + 100),
-    event('assistant/chunk', {
-      turn: 0,
-      step: 0,
-      chunk: { type: 'text-delta', index: 0, text: ' answer' },
-    }, 2, t + 200),
-    message(3, t + 1_100),
-    // A duplicate authoritative event is anomalous, but must not turn one
-    // model step into two timing/throughput samples.
-    message(4, t + 2_100, 200),
-    event('step/end', { turn: 0, step: 0 }, 5, t + 2_200),
-  ]
-  const oneShot = foldStats(log)
-  const folder = new StatsFolder()
-  applyMixed(folder, log)
-  assert.equal(oneShot.llmMs, 1_100)
-  // The duplicate replaced the sample in place: 200 tokens over the SAME
-  // 1000 ms decode span (first token → message; one sample, never two).
-  assert.equal(oneShot.outputTokens, 200)
-  assert.deepEqual(folder.snapshot(), oneShot)
-})
-
 test('one turn with many steps keeps late-message retention on a cheap turn fence', () => {
   const t = 1_700_000_000_000
   const events: SessionEvent[] = [event('turn/start', { turn: 0 }, 0, t)]
@@ -431,9 +369,7 @@ test('older duplicate messages cannot mutate timing after a higher turn starts',
   const oneShot = foldStats(log)
   const folder = new StatsFolder()
   applyMixed(folder, log)
-  // The late duplicate is stale for both folds: the original sample and
-  // output-token total remain authoritative. 100 tokens over the 100 ms
-  // decode span (first token → message) = 1000 tok/s.
+  // The late duplicate is stale; the original wall time and usage survive.
   assert.equal(oneShot.llmMs, 200)
   assert.equal(oneShot.outputTokens, 100)
   assert.deepEqual(folder.snapshot(), oneShot)
@@ -467,16 +403,17 @@ test('duplicate step/start preserves settled timing and a duplicate end is idemp
       chunk: { type: 'text-delta', index: 0, text: ' answer' },
     }, 3, t + 20),
     message(4, t + 110, 100),
+    message(5, t + 130, 150),
     // A duplicate start before the first end must preserve the settled timing
     // object rather than resetting its start/settled state.
-    event('step/start', { turn: 0, step: 0 }, 5, t + 150),
-    message(6, t + 210, 200),
-    event('step/end', { turn: 0, step: 0 }, 7, t + 220),
+    event('step/start', { turn: 0, step: 0 }, 6, t + 150),
+    message(7, t + 210, 200),
+    event('step/end', { turn: 0, step: 0 }, 8, t + 220),
     // The same replay can repeat both boundaries after the first end.
-    event('step/start', { turn: 0, step: 0 }, 8, t + 230),
-    message(9, t + 310, 300),
-    event('step/end', { turn: 0, step: 0 }, 10, t + 320),
-    event('turn/end', { turn: 0, reason: { kind: 'completed' } }, 11, t + 330),
+    event('step/start', { turn: 0, step: 0 }, 9, t + 230),
+    message(10, t + 310, 300),
+    event('step/end', { turn: 0, step: 0 }, 11, t + 320),
+    event('turn/end', { turn: 0, reason: { kind: 'completed' } }, 12, t + 330),
   ]
   const oneShot = foldStats(log)
   const folder = new StatsFolder()
@@ -484,8 +421,7 @@ test('duplicate step/start preserves settled timing and a duplicate end is idemp
   assert.equal(oneShot.turns, 1)
   assert.equal(oneShot.steps, 1)
   assert.equal(oneShot.llmMs, 110)
-  // The replacement settled the same step in place: 300 tokens over the
-  // SAME 100 ms decode span (first token → message) — one sample, never two.
+  // Replacement usage is authoritative, but the original wall settlement remains.
   assert.equal(oneShot.outputTokens, 300)
   assert.deepEqual(folder.snapshot(), oneShot)
 })
@@ -537,6 +473,11 @@ test('usage is counted once per step despite chunk and message both carrying it'
   assert.equal(stats.outputTokens, 832)
   assert.equal(stats.cacheReadTokens, 1_000)
   assert.equal(stats.cacheHitPct, 10)
+  assert.deepEqual(computeStats([event('assistant/message', {
+    turn: 0, step: 0,
+    message: { id: MessageId('cold-usage'), role: 'assistant', content: [], source: { kind: 'model', provider: 'p', model: 'm' } },
+    usage: { inputTokens: 9000, outputTokens: 832, cacheReadTokens: 1000 }, stream: [],
+  }, 0)]), { ...stats, llmMs: 0, steps: 0, turns: 0 })
 })
 
 test('turn/start advances the accumulator: a delayed prior-turn usage fact is stale', () => {
@@ -685,9 +626,6 @@ test('a retry accumulates attempts while settling logical-step timing once', () 
   assert.equal(stats.inputTokens, 300, 'the failed attempt and retry usage are both billed')
   assert.equal(stats.outputTokens, 14)
   assert.equal(stats.llmMs, 700, 'the retry reuses the original step start for wall time')
-  // Throughput uses ONLY the successful attempt's decode span: 9 tokens
-  // over 800 − 650 = 150 ms — never the failed attempt's tokens or the
-  // step/start → message wall.
   const cold = computeStats(events.filter(item => (item.type as string) !== 'assistant/chunk'))
   assert.equal(cold.inputTokens, 300, 'cold replay keeps both attempt totals')
   assert.equal(cold.outputTokens, 14)
@@ -828,20 +766,6 @@ test('a duplicate step/start never leaks the open step pending usage', () => {
   assert.equal(acc.sessionTotals().inputTokens, 100, 'the duplicate start must not lose the pending usage')
 })
 
-test('a durable failed attempt commits usage and retry-started opens an additive slot', () => {
-  const acc = new StepUsageAccumulator()
-  acc.onStepStart(0, 0)
-  acc.onUsageChunk(0, 0, { inputTokens: 90, outputTokens: 4 })
-  acc.onAssistantAttempt(0, 0, { inputTokens: 100, outputTokens: 5 })
-  assert.equal(acc.sessionTotals().inputTokens, 100)
-  acc.onRetryStarted(0, 0)
-  acc.onUsageChunk(0, 0, { inputTokens: 200, outputTokens: 9 })
-  acc.onAssistantMessage(0, 0, { inputTokens: 200, outputTokens: 9 })
-  acc.onStepEnd(0, 0)
-  assert.equal(acc.sessionTotals().inputTokens, 300)
-  assert.equal(acc.sessionTotals().outputTokens, 14)
-})
-
 test('discardStep drops an ABANDONED attempt\'s provisional usage without committing it', () => {
   const acc = new StepUsageAccumulator()
   acc.onStepStart(0, 0)
@@ -927,109 +851,6 @@ test('StatsFolder drops the step timing entry at step/end (no unbounded growth)'
   assert.equal(perStep.size, 0, 'the step timing entry must be dropped at step/end')
   // The settled timing survives in the snapshot.
   assert.equal(folder.snapshot().llmMs, 2_000)
-})
-
-test('llmMs spans step/start to assistant/message, not to step/end', () => {
-  const t = 1_700_000_000_000
-  const stats = computeStats([
-    event('step/start', { turn: 0, step: 0 }, 0, t),
-    event('assistant/message', {
-      turn: 0, step: 0,
-      message: {
-        id: MessageId('m-3'),
-        role: 'assistant',
-        content: [{ type: 'text', text: 'ok' }],
-        source: { kind: 'model', provider: 'p', model: 'm' },
-      },
-      stream: [],
-    }, 1, t + 2_000),
-    // A long tool run after the message must not extend the LLM wall time.
-    event('step/end', { turn: 0, step: 0 }, 2, t + 9_000),
-  ])
-  assert.equal(stats.llmMs, 2_000)
-})
-
-// ── Recent performance contract (recent-5 observable decode throughput / TTFB) ───
-
-/** One completed step with a model-source identity and usage. Every step
- * carries TWO token-bearing deltas at distinct timestamps so it is an
- * OBSERVABLE decode sample: the first at `firstDeltaMs` (or
- * `wallMs - decodeMs` when unspecified) and the second 100 ms later. The
- * decode span defaults to the full wall (`decodeMs = wallMs`), keeping the
- * pooled-rate math of the window tests on the wall scale. `tokenDeltas:
- * false` emits no deltas (a burst step / missing TTFT evidence). */
-function completedStep(
-  turn: number,
-  step: number,
-  startSeq: number,
-  startTime: number,
-  options: {
-    provider?: string
-    model?: string
-    outputTokens?: number
-    wallMs?: number
-    firstDeltaMs?: number
-    decodeMs?: number
-    tokenDeltas?: boolean
-  } = {},
-): SessionEvent[] {
-  const wallMs = options.wallMs ?? 1_000
-  const decodeMs = options.decodeMs ?? wallMs
-  const firstDeltaMs = options.firstDeltaMs ?? wallMs - decodeMs
-  const events: SessionEvent[] = [
-    event('step/start', { turn, step }, startSeq, startTime),
-  ]
-  let seq = startSeq
-  if (options.tokenDeltas !== false) {
-    seq += 1
-    events.push(event('assistant/chunk', {
-      turn,
-      step,
-      chunk: { type: 'text-delta', index: 0, text: 'answer' },
-    }, seq, startTime + firstDeltaMs))
-    seq += 1
-    events.push(event('assistant/chunk', {
-      turn,
-      step,
-      chunk: { type: 'text-delta', index: 0, text: ' answer' },
-    }, seq, startTime + firstDeltaMs + 100))
-  }
-  seq += 1
-  events.push(event('assistant/message', {
-    turn,
-    step,
-    message: {
-      id: MessageId(`m-recent-${turn}-${step}-${startSeq}`),
-      role: 'assistant',
-      content: [{ type: 'text', text: 'answer' }],
-      source: { kind: 'model', provider: options.provider ?? 'p', model: options.model ?? 'm' },
-    },
-    usage: { inputTokens: 10, outputTokens: options.outputTokens ?? 100 },
-    stream: [],
-  }, seq, startTime + wallMs))
-  seq += 1
-  events.push(event('step/end', { turn, step }, seq, startTime + wallMs + 100))
-  return events
-}
-
-test('a burst route keeps token totals identical to the pre-recent accounting', () => {
-  const t = 1_700_000_000_000
-  const log: SessionEvent[] = []
-  let seq = 0
-  for (let step = 0; step < 8; step += 1) {
-    const events = completedStep(0, step, seq, t + step * 10_000, { outputTokens: 400, wallMs: 100 })
-    log.push(...events)
-    seq += events.length
-  }
-  const stats = foldStats(log)
-  const folder = new StatsFolder()
-  applyMixed(folder, log)
-  // Observable decode throughput may exceed 1 tok/ms on fast routes —
-  // nothing clamps it (plan §11: no TPS clamps).
-  // Usage accounting is untouched by the performance window.
-  assert.equal(stats.outputTokens, 3_200)
-  assert.equal(stats.steps, 8)
-  assert.deepEqual(folder.snapshot(), stats)
 })
 
 test('sessionStatsFactsOf takes the performance groups from the Host-derived facts', () => {
