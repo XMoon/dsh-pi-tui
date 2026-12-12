@@ -4,17 +4,16 @@
  * The real kernel is injected as a controllable seam here: these cases prove
  * the owner's exclusive exact-Agent reservation, its real-terminal retirement
  * responsibility and its unconfirmed fence. The official kernel's own
- * Fiber/maintenance behavior remains covered by `local-acp-scoped-mcp.test.ts`,
+ * Fiber/maintenance behavior remains covered by `local-acp-scoped-mcp.vitest.ts`,
  * and real OS/process behavior belongs to the installed Split Process lane.
  */
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { AcpScopedMcpError, type AcpScopedMcpLease } from '../../src/app/remote-process/local-acp-scoped-mcp.ts'
 import {
   ScopedContributionError,
   ScopedContributionsOwner,
   ScopedSystemPromptAppendError,
-  SCOPED_SYSTEM_PROMPT_APPEND_SECTION_NAME,
   SCOPED_SYSTEM_PROMPT_APPEND_SECTION_ORDER,
   type ScopedContributionAgent,
   type ScopedContributionsOwnerDeps,
@@ -53,13 +52,6 @@ function makeLease(agent: FakeAgent, serverName = 's1'): AcpScopedMcpLease {
   return { agent: agent as never, session: agent.session, serverNames: [serverName], fibers: [] }
 }
 
-function deferred<T>(): { readonly promise: Promise<T>; resolve(value: T): void; reject(error: unknown): void } {
-  let resolve!: (value: T) => void
-  let reject!: (error: unknown) => void
-  const promise = new Promise<T>((res, rej) => { resolve = res; reject = rej })
-  return { promise, resolve, reject }
-}
-
 interface OwnerHarness {
   readonly owner: ScopedContributionsOwner
   readonly disposeAgent: (agent: object) => void
@@ -72,6 +64,7 @@ function harness(live: Map<string, FakeAgent>, options: {
   readonly mount?: (input: MountInput) => Promise<AcpScopedMcpLease>
   readonly retire?: (lease: AcpScopedMcpLease) => Promise<void>
   readonly verifyTerminal?: (lease: AcpScopedMcpLease) => Promise<void>
+  readonly warn?: Diag['warn']
 } = {}): OwnerHarness {
   const disposed: Array<(agent: object) => void> = []
   const owner = new ScopedContributionsOwner({
@@ -84,7 +77,7 @@ function harness(live: Map<string, FakeAgent>, options: {
       disposed.push(listener)
       return () => {}
     },
-    diag: QUIET_DIAG,
+    diag: { ...QUIET_DIAG, warn: options.warn ?? QUIET_DIAG.warn },
     ...options.mount === undefined ? {} : { mount: options.mount },
     ...options.retire === undefined ? {} : { retire: options.retire },
     ...options.verifyTerminal === undefined ? {} : { verifyTerminal: options.verifyTerminal },
@@ -99,7 +92,7 @@ function harness(live: Map<string, FakeAgent>, options: {
 test('the shared owner refuses a second exact-Agent MCP reservation until the first real terminal', async () => {
   const agent = makeAgent('OWN1')
   const live = new Map([[agent.id, agent]])
-  const mountGate = deferred<AcpScopedMcpLease>()
+  const mountGate = Promise.withResolvers<AcpScopedMcpLease>()
   let mounts = 0
   const { owner, servers } = harness(live, {
     mount: async () => {
@@ -131,7 +124,7 @@ test('the shared owner refuses a second exact-Agent MCP reservation until the fi
 test('a pending mount that fails before owning a Fiber releases its exact-Agent reservation', async () => {
   const agent = makeAgent('OWN4')
   const live = new Map([[agent.id, agent]])
-  const mountGate = deferred<AcpScopedMcpLease>()
+  const mountGate = Promise.withResolvers<AcpScopedMcpLease>()
   let mounts = 0
   let retireAttempts = 0
   const { owner, servers } = harness(live, {
@@ -166,7 +159,9 @@ test('an unconfirmed retirement keeps the record fenced until the real closure/a
   const live = new Map([[agent.id, agent]])
   let verifyCalls = 0
   let retireAttempts = 0
-  const verifyGate = deferred<void>()
+  const verifyGate = Promise.withResolvers<void>()
+  const retirementFailed = Promise.withResolvers<void>()
+  const verifyStarted = Promise.withResolvers<void>()
   const { owner, disposeAgent, servers } = harness(live, {
     mount: async input => makeLease(input.agent as FakeAgent),
     retire: async lease => {
@@ -175,15 +170,17 @@ test('an unconfirmed retirement keeps the record fenced until the real closure/a
     },
     verifyTerminal: async () => {
       verifyCalls += 1
+      verifyStarted.resolve()
       await verifyGate.promise
     },
+    warn: () => retirementFailed.resolve(),
   })
   const first = owner.reserveMcp({ agent, session: agent.session, servers, stillCurrent: () => 'current' })
   await first.ready
   first.retire()
   let retired = false
   first.retired.then(() => { retired = true })
-  await new Promise(resolve => setImmediate(resolve))
+  await retirementFailed.promise
   assert.equal(retired, false, 'an unconfirmed cleanup is not a terminal')
   assert.throws(
     () => owner.reserveMcp({ agent, session: agent.session, servers, stillCurrent: () => 'current' }),
@@ -192,7 +189,7 @@ test('an unconfirmed retirement keeps the record fenced until the real closure/a
   // The real Agent disposal is a recheck TRIGGER, not a terminal proof: the
   // owner still requires the official closure/absence verifier to confirm.
   disposeAgent(agent)
-  await new Promise(resolve => setImmediate(resolve))
+  await verifyStarted.promise
   assert.equal(verifyCalls, 1, 'a disposed Agent triggers exactly one authoritative recheck')
   assert.equal(retired, false, 'the event alone never releases the fence')
   // A DISTINCT successor Agent/Session may share only the id string. While the
@@ -231,6 +228,7 @@ test('a rejected disposed-Agent verification stays fenced after exactly ONE chec
   const live = new Map([[agent.id, agent]])
   let verifyCalls = 0
   let retireAttempts = 0
+  const verificationFailed = Promise.withResolvers<void>()
   const { owner, disposeAgent, servers } = harness(live, {
     mount: async input => makeLease(input.agent as FakeAgent),
     retire: async () => { retireAttempts += 1 },
@@ -238,14 +236,15 @@ test('a rejected disposed-Agent verification stays fenced after exactly ONE chec
       verifyCalls += 1
       throw new AcpScopedMcpError('CLEANUP_UNCONFIRMED', 'the disposed terminal is not provable yet')
     },
+    warn: () => verificationFailed.resolve(),
   })
   const first = owner.reserveMcp({ agent, session: agent.session, servers, stillCurrent: () => 'current' })
   await first.ready
   let retired = false
   first.retired.then(() => { retired = true })
   disposeAgent(agent)
-  await new Promise(resolve => setImmediate(resolve))
-  await new Promise(resolve => setImmediate(resolve))
+  await verificationFailed.promise
+  await Promise.resolve()
   assert.equal(verifyCalls, 1, 'the real Agent event performs exactly one direct verification')
   assert.equal(retireAttempts, 0, 'a dead Agent never starts a maintenance retire')
   assert.equal(retired, false, 'a rejected verification keeps the record fenced')
@@ -269,14 +268,16 @@ test('the shared S primitive registers the ONE ordinary same-name section and fa
   })
   const live = new Map([[agent.id, agent]])
   const { owner } = harness(live)
-  const handle = owner.registerSystemPromptAppend(agent, agent.session, 'literal {{kept}}', () => true)
+  let current = true
+  const handle = owner.registerSystemPromptAppend(agent, agent.session, 'literal {{kept}}', () => current)
   assert.equal(sections.length, 1)
-  assert.equal(sections[0]?.name, SCOPED_SYSTEM_PROMPT_APPEND_SECTION_NAME)
   assert.equal(sections[0]?.name, 'pi-tui:acp-system-prompt-append')
   assert.equal(sections[0]?.order, SCOPED_SYSTEM_PROMPT_APPEND_SECTION_ORDER)
   assert.equal(sections[0]?.interpolate, false)
   assert.equal(sections[0]?.text({ scope: agent }), 'literal {{kept}}', 'literal text is preserved byte-for-byte')
   assert.equal(sections[0]?.text({ scope: {} }), '', 'a sibling scope receives nothing')
+  current = false
+  assert.equal(sections[0]?.text({ scope: agent }), '', 'retired generation cannot contribute')
   handle.dispose()
   live.set(agent.id, makeAgent('OWN3'))
   assert.throws(

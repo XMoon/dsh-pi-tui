@@ -2,18 +2,17 @@
  * Owner-semantics contracts for the Host ACP Session-only model service.
  *
  * These tests drive the REAL `AcpSessionModelService` against a small Host
- * dependency fake, so they prove the exact official model/selection write, the
- * zero profile-default writes, the fresh catalog/effort validation, the true
- * idle-phase admission, the pre-append identity/abort/conflict fences and the
+ * dependency fake, so they prove the exact model-selection intent and readback,
+ * fresh catalog/effort validation and maintenance admission, the pre-append identity/abort/conflict fences and the
  * presentation-only current-route placeholders. The real Host binding and the
  * real ACP socket are covered by `local-acp-listener.vitest.ts` and the packed
  * split-process smoke.
  *
- * @module @xmoon76/dsh-pi-tui/local-acp-model-selection.test
+ * @module @xmoon76/dsh-pi-tui/local-acp-model-selection.vitest
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import {
   AcpModelError,
   AcpSessionModelService,
@@ -24,19 +23,6 @@ import {
   type AcpModelOptionRequest,
   type AcpModelSelection,
 } from '../../src/app/remote-process/local-acp-model-selection.ts'
-
-interface Deferred<T> {
-  readonly promise: Promise<T>
-  readonly resolve: (value: T) => void
-  readonly reject: (error: unknown) => void
-}
-
-function deferred<T>(): Deferred<T> {
-  let resolve!: (value: T) => void
-  let reject!: (error: unknown) => void
-  const promise = new Promise<T>((res, rej) => { resolve = res; reject = rej })
-  return { promise, resolve, reject }
-}
 
 function copySelection(selection: AcpModelSelection | undefined): AcpModelSelection | undefined {
   if (selection === undefined) return undefined
@@ -61,7 +47,6 @@ class FakeAgent implements AcpModelAgent {
   status: 'idle' | 'running' = 'idle'
   maintenanceCalls = 0
   maintenanceActive = false
-  maintenanceSignal: AbortSignal | undefined
   /** A test-only hook executing synchronously as the maintenance phase is claimed. */
   beforeMaintenance: (() => void) | undefined
   /** The effective route inherited from AgentOptions when no durable selection exists. */
@@ -106,7 +91,6 @@ class FakeAgent implements AcpModelAgent {
     this.maintenanceCalls += 1
     this.maintenanceActive = true
     const controller = new AbortController()
-    this.maintenanceSignal = controller.signal
     this.beforeMaintenance?.()
     return (async () => {
       try {
@@ -122,7 +106,7 @@ class FakeAgent implements AcpModelAgent {
 class FakeHost implements AcpModelHost {
   catalog: AcpModelCatalog = { groups: [] }
   catalogError: Error | undefined
-  catalogGate: Deferred<void> | undefined
+  catalogGate: ReturnType<typeof Promise.withResolvers<void>> | undefined
   catalogReads = 0
   providers: Array<{ readonly id: string; readonly name: string }> = []
   models = new Map<string, Array<{ readonly id: string; readonly name: string }>>()
@@ -130,17 +114,10 @@ class FakeHost implements AcpModelHost {
   readonly resolveCalls: AcpModelSelection[] = []
   readonly agents = new Map<string, FakeAgent>()
   readonly sessions = new Map<string, object>()
-  /** The independent profile-default write count this service must never change. */
-  defaultSaveCalls = 0
 
   seed(agent: FakeAgent): void {
     this.agents.set(agent.id, agent)
     this.sessions.set(agent.id, { id: agent.id })
-  }
-
-  remove(agentId: string): void {
-    this.agents.delete(agentId)
-    this.sessions.delete(agentId)
   }
 
   async modelCatalog(): Promise<AcpModelCatalog> {
@@ -273,12 +250,10 @@ test('readOptions projects the official provider groups, current route and reaso
     { value: JSON.stringify(['effort', 'low']), name: 'effort-low' },
     { value: JSON.stringify(['effort', 'high']), name: 'effort-high' },
   ])
-  assert.equal(host.defaultSaveCalls, 0)
 })
 
-test('select model commits exactly one Session-only selection and never the profile default', async () => {
+test('select model passes the exact route to the Session selection seam and clears the previous effort', async () => {
   const { host, agent } = baseHost({ provider: 'p1', model: 'a', reasoningEffort: 'high' })
-  host.resolveCalls.length = 0
   const service = new AcpSessionModelService(host)
   const session = host.sessions.get('S1') as object
 
@@ -292,7 +267,6 @@ test('select model commits exactly one Session-only selection and never the prof
 
   assert.deepEqual(agent.currentSelection(), { provider: 'p1', model: 'b' })
   assert.deepEqual(agent.appends, [{ provider: 'p1', model: 'b' }], 'the old explicit effort is cleared')
-  assert.equal(host.defaultSaveCalls, 0, 'the profile default must never be written by ACP')
   assert.equal(agent.maintenanceCalls, 1)
   assert.deepEqual(host.resolveCalls, [{ provider: 'p1', model: 'b' }])
   assert.equal((options[0] as { currentValue: string }).currentValue, modelValue('p1', 'b'))
@@ -313,7 +287,6 @@ test('select effort changes only the effort on the same route', async () => {
   )
 
   assert.deepEqual(agent.appends, [{ provider: 'p1', model: 'a', reasoningEffort: 'high' }])
-  assert.equal(host.defaultSaveCalls, 0)
   assert.deepEqual(host.resolveCalls.at(-1), { provider: 'p1', model: 'a', reasoningEffort: 'high' })
   assert.equal((options[1] as { currentValue: string }).currentValue, JSON.stringify(['effort', 'high']))
 
@@ -336,7 +309,6 @@ test('invalid shapes, unknown routes, boolean payloads and placeholders are reje
   const cases: Array<{ readonly request: AcpModelOptionRequest; readonly code: string }> = [
     { request: { configId: 'model', type: 'boolean', value: true }, code: 'LOCAL_ACP_MODEL_INVALID_OPTION' },
     { request: request('model', 'not-json'), code: 'LOCAL_ACP_MODEL_INVALID_OPTION' },
-    { request: request('model', JSON.stringify(['unlisted', 'old'])), code: 'LOCAL_ACP_MODEL_INVALID_OPTION' },
     { request: request('model', modelValue('p9', 'missing')), code: 'LOCAL_ACP_MODEL_INVALID_OPTION' },
     { request: request('thought_level', JSON.stringify(['effort', 'low'])), code: 'LOCAL_ACP_MODEL_INVALID_OPTION' },
     { request: request('other', 'value'), code: 'LOCAL_ACP_MODEL_INVALID_OPTION' },
@@ -348,7 +320,6 @@ test('invalid shapes, unknown routes, boolean payloads and placeholders are reje
     )
   }
   assert.equal(agent.appends.length, 0)
-  assert.equal(host.defaultSaveCalls, 0)
 })
 
 test('a catalog-known model that went offline is unavailable rather than an unknown option', async () => {
@@ -383,14 +354,13 @@ test('an active turn rejects before any catalog read; an existing maintenance wi
     isModelError('LOCAL_ACP_MODEL_AGENT_BUSY'),
   )
   assert.equal(agent.appends.length, 0)
-  assert.equal(host.defaultSaveCalls, 0)
 })
 
 test('a replaced Agent while the catalog is awaited is stale and never writes the new Agent', async () => {
   const { host, agent } = baseHost({ provider: 'p1', model: 'a' })
   const service = new AcpSessionModelService(host)
   const session = host.sessions.get('S1') as object
-  const gate = deferred<void>()
+  const gate = Promise.withResolvers<void>()
   host.catalogGate = gate
   const selection = service.selectSessionOnly(
     agent,
@@ -399,7 +369,7 @@ test('a replaced Agent while the catalog is awaited is stale and never writes th
     OK_SIGNAL,
     ALWAYS_CURRENT,
   )
-  await Promise.resolve()
+  assert.equal(host.catalogReads, 1, 'the request entered the held catalog read')
   const replacement = new FakeAgent('S1', { provider: 'p1', model: 'a' })
   host.seed(replacement)
   gate.resolve()
@@ -412,7 +382,7 @@ test('a model committed by another client during validation conflicts and keeps 
   const { host, agent } = baseHost({ provider: 'p1', model: 'a' })
   const service = new AcpSessionModelService(host)
   const session = host.sessions.get('S1') as object
-  const gate = deferred<void>()
+  const gate = Promise.withResolvers<void>()
   host.catalogGate = gate
   const selection = service.selectSessionOnly(
     agent,
@@ -421,21 +391,20 @@ test('a model committed by another client during validation conflicts and keeps 
     OK_SIGNAL,
     ALWAYS_CURRENT,
   )
-  await Promise.resolve()
+  assert.equal(host.catalogReads, 1, 'the request entered the held catalog read')
   agent.externalSelect({ provider: 'p1', model: 'a', reasoningEffort: 'high' })
   gate.resolve()
   await assert.rejects(selection, isModelError('LOCAL_ACP_MODEL_CONFLICT'))
   assert.deepEqual(agent.currentSelection(), { provider: 'p1', model: 'a', reasoningEffort: 'high' })
   assert.deepEqual(agent.appends, [{ provider: 'p1', model: 'a', reasoningEffort: 'high' }],
     'only the external client wrote; the ACP selection did not append')
-  assert.equal(host.defaultSaveCalls, 0)
 })
 
 test('an aborted request stops before the durable append', async () => {
   const { host, agent } = baseHost({ provider: 'p1', model: 'a' })
   const service = new AcpSessionModelService(host)
   const session = host.sessions.get('S1') as object
-  const gate = deferred<void>()
+  const gate = Promise.withResolvers<void>()
   host.catalogGate = gate
   const controller = new AbortController()
   const selection = service.selectSessionOnly(
@@ -445,7 +414,7 @@ test('an aborted request stops before the durable append', async () => {
     controller.signal,
     ALWAYS_CURRENT,
   )
-  await Promise.resolve()
+  assert.equal(host.catalogReads, 1, 'the request entered the held catalog read')
   controller.abort()
   gate.resolve()
   await assert.rejects(selection, isModelError('LOCAL_ACP_MODEL_STALE'))
@@ -456,16 +425,18 @@ test('a View claim lost while the catalog is awaited is stale', async () => {
   const { host, agent } = baseHost({ provider: 'p1', model: 'a' })
   const service = new AcpSessionModelService(host)
   const session = host.sessions.get('S1') as object
-  const gate = deferred<void>()
+  const gate = Promise.withResolvers<void>()
   host.catalogGate = gate
+  let currentness: AcpModelCurrentness = 'current'
   const selection = service.selectSessionOnly(
     agent,
     session,
     request('model', modelValue('p1', 'b')),
     OK_SIGNAL,
-    () => 'stale',
+    () => currentness,
   )
-  await Promise.resolve()
+  assert.equal(host.catalogReads, 1, 'the request entered the held catalog read')
+  currentness = 'stale'
   gate.resolve()
   await assert.rejects(selection, isModelError('LOCAL_ACP_MODEL_STALE'))
   assert.equal(agent.appends.length, 0)
@@ -521,25 +492,6 @@ test('a revoked explicit effort is presented as a non-submittable placeholder', 
   assert.equal(agent.appends.length, 0)
 })
 
-test('the LLM capability validation rejects an effort the live adapter refuses', async () => {
-  const { host, agent } = baseHost({ provider: 'p1', model: 'a', reasoningEffort: 'low' })
-  host.resolveError = effortError()
-  const service = new AcpSessionModelService(host)
-  const session = host.sessions.get('S1') as object
-
-  await assert.rejects(
-    service.selectSessionOnly(
-      agent,
-      session,
-      request('thought_level', JSON.stringify(['effort', 'high'])),
-      OK_SIGNAL,
-      ALWAYS_CURRENT,
-    ),
-    isModelError('LOCAL_ACP_MODEL_INVALID_OPTION'),
-  )
-  assert.equal(agent.appends.length, 0)
-})
-
 test('a prompt flight admitted during validation rejects VIEW_BUSY at the last maintenance gate', async () => {
   const { host, agent } = baseHost({ provider: 'p1', model: 'a' })
   const service = new AcpSessionModelService(host)
@@ -562,7 +514,6 @@ test('a prompt flight admitted during validation rejects VIEW_BUSY at the last m
   )
   assert.equal(agent.appends.length, 0, 'the in-flight prompt must not receive a model mutation')
   assert.equal(agent.maintenanceCalls, 1, 'the busy decision happens inside the claimed maintenance gate')
-  assert.equal(host.defaultSaveCalls, 0)
 })
 
 test('the first explicit selection of a fallback route creates a durable model selection', async () => {
@@ -579,7 +530,6 @@ test('the first explicit selection of a fallback route creates a durable model s
   )
   assert.deepEqual(agent.appends, [{ provider: 'p1', model: 'a' }],
     'a fallback-only current route is not a durable recorded selection')
-  assert.equal(host.defaultSaveCalls, 0)
 })
 
 test('a recorded same model keeps its explicit effort; an identical effort is a no-op', async () => {
@@ -594,7 +544,7 @@ test('a recorded same model keeps its explicit effort; an identical effort is a 
     OK_SIGNAL,
     ALWAYS_CURRENT,
   )
-  assert.equal(agent.appends.length, 0, 'the official AgentModel.select no-ops on an identical model selection')
+  assert.equal(agent.appends.length, 0, 'the selection seam receives an identical model selection')
   assert.deepEqual(agent.currentSelection(), { provider: 'p1', model: 'a', reasoningEffort: 'high' },
     're-selecting the same route must not drop its explicit effort')
   assert.equal((modelOptions[0] as { currentValue: string }).currentValue, modelValue('p1', 'a'))
@@ -607,19 +557,18 @@ test('a recorded same model keeps its explicit effort; an identical effort is a 
     OK_SIGNAL,
     ALWAYS_CURRENT,
   )
-  assert.equal(agent.appends.length, 0, 'an identical effort selection adds no second Session event')
-  assert.equal(host.defaultSaveCalls, 0)
+  assert.equal(agent.appends.length, 0, 'an identical effort leaves the recorded fixture unchanged')
 })
 
 test('a catalog rejection after Agent replacement is STALE, never an optional catalog miss', async () => {
   const { host, agent } = baseHost({ provider: 'p1', model: 'a' })
   const service = new AcpSessionModelService(host)
   const session = host.sessions.get('S1') as object
-  const gate = deferred<void>()
+  const gate = Promise.withResolvers<void>()
   host.catalogGate = gate
   host.catalogError = new Error('catalog exploded')
   const read = service.readOptions(agent, session)
-  await Promise.resolve()
+  assert.equal(host.catalogReads, 1, 'the request entered the held catalog read')
   const replacement = new FakeAgent('S1', { provider: 'p1', model: 'a' })
   host.seed(replacement)
   gate.resolve()

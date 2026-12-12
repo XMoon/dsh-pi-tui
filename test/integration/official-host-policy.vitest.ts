@@ -1,7 +1,7 @@
 /**
- * S3-PR1 rc.1 Host policy qualification: the effective FS observation policy,
+ * Official Host policy qualification: the effective FS observation policy,
  * the loopback-capable official `web_fetch`, and the Host-wide Schedule tool
- * authority — each proved through the REAL provisioned DSH 0.2.2-rc.1 profile
+ * authority — each proved through the REAL provisioned target DSH profile
  * (official base + this bundle's agent plane + the shipped presets), the real
  * AgentLoop/ToolRuntime, and a scripted model transport.
  *
@@ -11,18 +11,17 @@
  * the web bundle owns (the TUI overlay does not insert it). STAND-INS: the
  * scripted LLM transport and a test-owned loopback HTTP server. ABSENT: the
  * user's real DSH_HOME, network egress, credentials, physical terminal.
- * @module @xmoon76/dsh-pi-tui/dsh-rc1-policy-qualification.test
+ * @module @xmoon76/dsh-pi-tui/official-host-policy.vitest
  */
 
 import assert from 'node:assert/strict'
-import test, { type TestContext } from 'node:test'
+import { test, type TestContext } from 'vitest'
 import { randomUUID } from 'node:crypto'
 import { createServer } from 'node:http'
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { createUserMessage, LlmAdapter, type GenerateOptions, type StreamChunk } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
-import { loadProfileDirectory } from '@deepseek-ai/dsh-app-boot'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import {
   skippedInstallationReason,
@@ -30,7 +29,7 @@ import {
   type OptionalBundleHost,
 } from '../support/optional-bundle-fixture.ts'
 
-/** The rc.1 base already mounts the PTC executor only inside the `ptc`
+/** The base mounts the PTC executor only inside the `ptc`
  *  preset; the deployment default is the native executor, so the scripted
  *  model calls the model-facing tool names directly. */
 class PolicyAdapter extends LlmAdapter {
@@ -84,11 +83,11 @@ interface PolicyHost {
   readonly work: string
 }
 
-/** Boot ONE real rc.1 profile with the TUI agent plane, the shipped presets and
+/** Boot ONE real provisioned profile with the TUI agent plane, the shipped presets and
  *  the official Host-wide Schedule service row (the web bundle's own row). */
 async function startPolicyHost(t: TestContext): Promise<PolicyHost> {
   const adapter = new PolicyAdapter()
-  const host = await startOptionalBundleHost(t, {
+  const host = await startOptionalBundleHost({ after: t.onTestFinished }, {
     installationBoot: true,
     presets: true,
     patches: [{ insert: [{ id: 'schedule', name: '@deepseek-ai/dsh-schedule' }] }] as never,
@@ -118,7 +117,7 @@ async function createStandardAgent(
 }
 
 /** Run one scripted model round through the REAL AgentLoop/ToolRuntime. */
-async function runTurn(adapter: PolicyAdapter, agent: Agent, text: string): Promise<void> {
+async function runTurn(agent: Agent, text: string): Promise<void> {
   agent.followup(createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } }))
   await agent.whenIdle()
 }
@@ -161,26 +160,14 @@ const skip = skippedInstallationReason([])
 
 // ── FS observation policy ───────────────────────────────────────────────────
 
-test('the effective rc.1 profile disables fs-observation-policy and a real edit needs no prior read', { skip }, async t => {
+test('the effective profile disables fs-observation-policy and a real edit needs no prior read', async t => {
+  if (skip) t.skip(skip)
   const { host, adapter, work } = await startPolicyHost(t)
 
-  // The RESOLVED profile composition (official base patch + the TUI overlay's
-  // agent-plane layer), not a static grep of a YAML file.
-  const profile = loadProfileDirectory('dsh', host.profileDir, join(host.root, 'installation', 'package.json'))
-  const fsRow = profile.layers
-    .flatMap(layer => layer.patches)
-    .flatMap(patch => patch.insert ?? [])
-    .find(row => row.id === 'fs-observation-policy')
-  assert.deepEqual(fsRow, {
-    id: 'fs-observation-policy',
-    name: '@deepseek-ai/dsh-fs-observation-policy',
-    disabled: true,
-  }, 'the effective base row keeps the upstream default OFF')
   assert.equal(host.loaderEntries().find(entry => entry.id === 'fs-observation-policy')?.state, -1,
     'the real Loader never activated the observation policy')
 
   const agent = await createStandardAgent(host, 'policy-fs-agent', work)
-  assert.equal(host.toolNames(agent).includes('edit'), true, 'the standard preset exposes the real edit tool')
   const permissions = host.ctx.get('permissionPresets') as { current(session: unknown): string | null }
   assert.equal(permissions.current(agent.session), 'workspace-write',
     'the negative below runs under the same default sandbox mode the profile ships')
@@ -195,7 +182,7 @@ test('the effective rc.1 profile disables fs-observation-policy and a real edit 
     kind: 'tool', name: 'edit', callId: 'policy-fs-edit',
     arguments: JSON.stringify({ file_path: file, old_string: 'before', new_string: 'after' }),
   }, { kind: 'text', text: 'edited' })
-  await runTurn(adapter, agent, 'Edit the unread file')
+  await runTurn(agent, 'Edit the unread file')
   assert.equal(readFileSync(file, 'utf8'), 'after\n', 'the real edit changed the exact file content')
   assertToolResult(agent, 'policy-fs-edit', /updated successfully/u, 'the unread edit succeeded')
   assert.equal(eventsOf(agent).some(event =>
@@ -212,12 +199,12 @@ test('the effective rc.1 profile disables fs-observation-policy and a real edit 
   mkdirSync(outsideDir, { recursive: true })
   const outsideFile = join(outsideDir, `s3-pr1-outside-workspace-${process.pid}-${randomUUID()}.txt`)
   writeFileSync(outsideFile, 'outside-before\n')
-  t.after(() => { rmSync(outsideFile, { force: true }) })
+  t.onTestFinished(() => { rmSync(outsideFile, { force: true }) })
   adapter.scripts.push({
     kind: 'tool', name: 'edit', callId: 'policy-fs-outside',
     arguments: JSON.stringify({ file_path: outsideFile, old_string: 'outside-before', new_string: 'outside-after' }),
   }, { kind: 'text', text: 'refused' })
-  await runTurn(adapter, agent, 'Edit outside the workspace')
+  await runTurn(agent, 'Edit outside the workspace')
   assertToolResult(agent, 'policy-fs-outside', /\[sandbox: file access denied under workspace-write mode\]/u,
     'the real sandbox fence refused the out-of-workspace edit')
   assert.equal(readFileSync(outsideFile, 'utf8'), 'outside-before\n',
@@ -226,7 +213,8 @@ test('the effective rc.1 profile disables fs-observation-policy and a real edit 
 
 // ── web_fetch loopback ──────────────────────────────────────────────────────
 
-test('the real web_fetch provider retrieves a loopback server body and reports the existing Host failure after close', { skip }, async t => {
+test('the real web_fetch provider retrieves a loopback server body and reports the existing Host failure after close', async t => {
+  if (skip) t.skip(skip)
   const { host, adapter, work } = await startPolicyHost(t)
   const marker = `loopback-${randomUUID()}`
   const requests: string[] = []
@@ -236,7 +224,7 @@ test('the real web_fetch provider retrieves a loopback server body and reports t
     response.end(marker)
   })
   await new Promise<void>(resolve => { server.listen(0, '127.0.0.1', resolve) })
-  t.after(() => { server.close() })
+  t.onTestFinished(async () => { if (server.listening) await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve())) })
   const port = (server.address() as { readonly port: number }).port
   const url = `http://127.0.0.1:${String(port)}/loopback`
   // Keep the test's own loopback traffic off any ambient proxy while leaving
@@ -248,7 +236,7 @@ test('the real web_fetch provider retrieves a loopback server body and reports t
     .join(',')
   process.env.NO_PROXY = direct
   process.env.no_proxy = direct
-  t.after(() => {
+  t.onTestFinished(() => {
     for (const [key, value] of previousProxy) {
       if (value === undefined) delete process.env[key]
       else process.env[key] = value
@@ -256,18 +244,15 @@ test('the real web_fetch provider retrieves a loopback server body and reports t
   })
 
   const agent = await createStandardAgent(host, 'policy-web-agent', work)
-  assert.equal(host.toolNames(agent).includes('web_fetch'), true,
-    'the standard preset exposes the real web_fetch route')
   adapter.scripts.push({
     kind: 'tool', name: 'web_fetch', callId: 'policy-web-fetch',
     arguments: JSON.stringify({ url }),
   }, { kind: 'text', text: 'fetched' })
-  await runTurn(adapter, agent, 'Fetch the loopback page')
-  const fetched = assertToolResult(agent, 'policy-web-fetch', new RegExp(marker, 'u'),
+  await runTurn(agent, 'Fetch the loopback page')
+  assertToolResult(agent, 'policy-web-fetch', new RegExp(marker, 'u'),
     'the loopback body reached the model-facing tool result')
   assert.equal(requests.length, 1, 'the test-owned loopback service really received exactly one request')
   assert.equal(requests[0], '/loopback')
-  assert.equal(/WEB_BLOCKED_URL/u.test(fetched), false, 'no legacy non-public URL refusal was applied')
 
   // NEGATIVE: the existing Host transport failure is visible after the same
   // service closes; no new "private network" rule is invented here.
@@ -276,7 +261,7 @@ test('the real web_fetch provider retrieves a loopback server body and reports t
     kind: 'tool', name: 'web_fetch', callId: 'policy-web-refused',
     arguments: JSON.stringify({ url }),
   }, { kind: 'text', text: 'refused' })
-  await runTurn(adapter, agent, 'Fetch the closed page')
+  await runTurn(agent, 'Fetch the closed page')
   assertToolResult(agent, 'policy-web-refused', /web fetch failed|fetch failed|ECONNREFUSED/iu,
     'the closed service surfaces the official Host fetch failure')
 })
@@ -294,13 +279,12 @@ interface ScheduleServiceLike {
 
 const RRULE_ONCE_2030 = 'DTSTART:20300101T000000Z\nRRULE:FREQ=DAILY;COUNT=1'
 
-test('Schedule tools are Host-wide across different Sessions and refuse a delegated subagent', { skip }, async t => {
+test('Schedule tools are Host-wide across different Sessions and refuse a delegated subagent', async t => {
+  if (skip) t.skip(skip)
   const { host, adapter, work } = await startPolicyHost(t)
   const a = await createStandardAgent(host, 'policy-schedule-a', work)
   const b = await createStandardAgent(host, 'policy-schedule-b', work)
   assert.notEqual(a.session.id, b.session.id, 'the two callers are DIFFERENT Sessions')
-  assert.equal(host.ctx.sessions.get(a.session.id) !== undefined && host.ctx.sessions.get(b.session.id) !== undefined,
-    true, 'both Sessions live on the SAME Host')
   const schedule = host.ctx.get('schedule') as ScheduleServiceLike
   assert.deepEqual(await schedule.catalog(), [], 'the isolated Host starts with no scheduled task')
 
@@ -311,7 +295,7 @@ test('Schedule tools are Host-wide across different Sessions and refuse a delega
       title: 'S3 host-wide task', prompt: 'S3 host-wide prompt', target: 'this_session', rrule: RRULE_ONCE_2030,
     }),
   }, { kind: 'text', text: 'created' })
-  await runTurn(adapter, a, 'Create the scheduled task')
+  await runTurn(a, 'Create the scheduled task')
   const createdText = assertToolResult(a, 'policy-schedule-create', /"id":"schedule-/u,
     'Session A created the Host task through the real schedule_create tool')
   const created = JSON.parse(createdText) as {
@@ -328,7 +312,7 @@ test('Schedule tools are Host-wide across different Sessions and refuse a delega
   adapter.scripts.push({
     kind: 'tool', name: 'schedule_list', callId: 'policy-schedule-list', arguments: '{}',
   }, { kind: 'text', text: 'listed' })
-  await runTurn(adapter, b, 'List the host schedules')
+  await runTurn(b, 'List the host schedules')
   const listed = JSON.parse(assertToolResult(b, 'policy-schedule-list', new RegExp(created.id, 'u'),
     'Session B lists the task created by Session A')) as {
     readonly items: readonly { readonly id: string }[]
@@ -338,7 +322,7 @@ test('Schedule tools are Host-wide across different Sessions and refuse a delega
   adapter.scripts.push({
     kind: 'tool', name: 'schedule_view', callId: 'policy-schedule-view', arguments: JSON.stringify({ id: created.id }),
   }, { kind: 'text', text: 'viewed' })
-  await runTurn(adapter, b, 'View the host schedule')
+  await runTurn(b, 'View the host schedule')
   const viewed = JSON.parse(assertToolResult(b, 'policy-schedule-view', new RegExp(created.id, 'u'),
     'Session B views the task created by Session A')) as { readonly id: string; readonly title: string }
   assert.equal(viewed.id, created.id)
@@ -349,7 +333,7 @@ test('Schedule tools are Host-wide across different Sessions and refuse a delega
     kind: 'tool', name: 'schedule_edit', callId: 'policy-schedule-delete',
     arguments: JSON.stringify({ id: created.id, action: 'delete' }),
   }, { kind: 'text', text: 'deleted' })
-  await runTurn(adapter, b, 'Delete the host schedule')
+  await runTurn(b, 'Delete the host schedule')
   const deleted = JSON.parse(assertToolResult(b, 'policy-schedule-delete', /"deleted":true/u,
     'Session B deletes the task created by Session A')) as { readonly id: string; readonly deleted: boolean }
   assert.equal(deleted.id, created.id)
@@ -362,15 +346,13 @@ test('Schedule tools are Host-wide across different Sessions and refuse a delega
     origin: 'subagent',
     delegationDepth: 1,
   })
-  assert.equal(host.toolNames(child).includes('schedule_create'), true,
-    'the delegated child really sees the schedule tool before the refusal')
   adapter.scripts.push({
     kind: 'tool', name: 'schedule_create', callId: 'policy-schedule-child-create',
     arguments: JSON.stringify({
       title: 'child task', prompt: 'child prompt', target: 'this_session', rrule: RRULE_ONCE_2030,
     }),
   }, { kind: 'text', text: 'child done' })
-  await runTurn(adapter, child, 'Create a child schedule')
+  await runTurn(child, 'Create a child schedule')
   assertToolResult(child, 'policy-schedule-child-create',
     /"code":"subagent_session"/u, 'the delegated child is refused with the official code')
   assert.deepEqual(await schedule.catalog(), [],

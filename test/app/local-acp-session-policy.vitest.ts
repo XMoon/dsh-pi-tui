@@ -10,7 +10,7 @@
  */
 
 import assert from 'node:assert/strict'
-import { describe, test } from 'node:test'
+import { describe, test } from 'vitest'
 import {
   AcpSessionPolicyError,
   AcpSessionPolicyService,
@@ -67,12 +67,10 @@ class FakeAgent implements AcpSessionPolicyAgent {
   maintenanceBusy = false
   /** One synchronous side effect that races the maintenance admission. */
   beforeTask?: () => void
-  readonly maintenanceSignals: AbortSignal[] = []
 
   async runMaintenance<T>(task: (signal: AbortSignal) => Promise<T>): Promise<T> {
     if (this.maintenanceBusy) throw new Error('maintenance busy')
     const controller = new AbortController()
-    this.maintenanceSignals.push(controller.signal)
     this.beforeTask?.()
     this.beforeTask = undefined
     return await task(controller.signal)
@@ -94,6 +92,7 @@ function makeWorld(options: FakeWorldOptions = {}): {
   readonly mode?: FakeModeService
   readonly team?: FakeTeamService
   readonly authority: AcpSessionPolicyAuthority
+  setTeamEnabled(value: boolean): void
 } {
   const agent = new FakeAgent()
   let enabled = options.teamEnabled
@@ -114,6 +113,7 @@ function makeWorld(options: FakeWorldOptions = {}): {
     ...(options.mode === undefined ? {} : { mode: options.mode }),
     ...(options.team === undefined ? {} : { team: options.team }),
     authority,
+    setTeamEnabled: value => { enabled = value },
   }
 }
 
@@ -135,7 +135,7 @@ describe('session policy read', () => {
     assert.deepEqual(world.service.read(world.agent), {})
   })
 
-  test('root Agent Team reads the official projection boolean and a task failure does not negate it', () => {
+  test('root Agent Team reads the supplied projection boolean', () => {
     const team = new FakeTeamService()
     const world = makeWorld({ team, teamEnabled: true })
     assert.deepEqual(world.service.read(world.agent), { agentTeam: true })
@@ -268,16 +268,21 @@ describe('session policy write settlement', () => {
 
   test('a queued/cancelled official outcome is an indeterminate write, never a success', async () => {
     const mode = new FakeModeService({ active: false })
-    mode.setImpl = active => {
-      mode.state = { active: !active, pending: active }
-      return 'queued'
+    for (const outcome of ['queued', 'cancelled'] as const) {
+      mode.state = { active: false }
+      mode.setCalls.length = 0
+      mode.setImpl = active => {
+        mode.state = outcome === 'queued' ? { active: false, pending: active } : { active: false }
+        return outcome
+      }
+      const world = makeWorld({ mode })
+      await assert.rejects(
+        world.service.select(world.agent, { kind: 'mode', mode: 'plan' }, new AbortController().signal, () => 'current'),
+        error => codeOf(error) === 'LOCAL_ACP_CONFIG_WRITE_INDETERMINATE',
+      )
+      assert.deepEqual(mode.setCalls, [true])
+      assert.equal(world.service.read(world.agent).mode, 'default')
     }
-    const world = makeWorld({ mode })
-    await assert.rejects(
-      world.service.select(world.agent, { kind: 'mode', mode: 'plan' }, new AbortController().signal, () => 'current'),
-      error => codeOf(error) === 'LOCAL_ACP_CONFIG_WRITE_INDETERMINATE',
-    )
-    assert.equal(mode.setCalls.length, 1)
   })
 
   test('a throw after the official append stays indeterminate and keeps the real committed state', async () => {
@@ -297,22 +302,18 @@ describe('session policy write settlement', () => {
 
   test('Agent Team is called even for the same value and a flush rejection stays indeterminate while the commit stands', async () => {
     const team = new FakeTeamService()
-    let enabled = true
-    const world = makeWorld({ team, teamEnabled: enabled })
+    const world = makeWorld({ team, teamEnabled: false })
+    const signal = new AbortController().signal
+    await world.service.select(world.agent, { kind: 'agent-team', enabled: false }, signal, () => 'current')
     team.setImpl = async value => {
-      enabled = value
+      world.setTeamEnabled(value)
       throw new Error('flush rejected after append')
     }
     await assert.rejects(
-      world.service.select(
-        world.agent,
-        { kind: 'agent-team', enabled: true },
-        new AbortController().signal,
-        () => 'current',
-      ),
+      world.service.select(world.agent, { kind: 'agent-team', enabled: true }, signal, () => 'current'),
       error => codeOf(error) === 'LOCAL_ACP_CONFIG_WRITE_INDETERMINATE',
     )
-    assert.deepEqual(team.setCalls.map(call => call.enabled), [true])
+    assert.deepEqual(team.setCalls, [{ enabled: false, signal }, { enabled: true, signal }])
     assert.equal(world.service.read(world.agent).agentTeam, true)
   })
 
