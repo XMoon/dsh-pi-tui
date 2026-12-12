@@ -147,7 +147,7 @@ export async function waitForComposerDraft(
 
 /** Wait for one painted-frame predicate with a bounded deadline. */
 export async function waitForFrame(
-  client: SplitProcessClient,
+  client: Pick<SplitProcessClient, 'text'>,
   predicate: (frame: string) => boolean,
   label: string,
   timeoutMs = 120_000,
@@ -206,7 +206,7 @@ export async function clearComposer(
  *  type target once → exact target draft in a fresh frame. No marker, no
  *  Ctrl+U, no unknown Esc. */
 export async function replaceKnownDraft(
-  client: SplitProcessClient,
+  client: Pick<SplitProcessClient, 'type' | 'press' | 'text'>,
   from: string,
   to: string,
   label: string,
@@ -233,7 +233,7 @@ export async function replaceKnownDraft(
  *  once with the real Enter gesture. `from` is the caller-known current draft
  *  (default empty). No draft is inferred from the visible frame. */
 export async function submitLine(
-  client: SplitProcessClient,
+  client: Pick<SplitProcessClient, 'type' | 'press' | 'text'>,
   text: string,
   label: string,
   from = '',
