@@ -7,11 +7,11 @@
  * fields) and pin the ordering guards (dense revision, dense index),
  * the Agent-object identity fence, and the committed/abandoned settlement
  * vocabulary.
- * @module @xmoon76/dsh-pi-tui/assistant-stream-direct.test
+ * @module @xmoon76/dsh-pi-tui/assistant-stream-direct.vitest
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { beforeEach, test } from 'vitest'
 import {
   installAssistantStreamDirect,
   type AssistantStreamDirectHandle,
@@ -66,7 +66,7 @@ function harness(accept: (subject: unknown) => boolean): {
  * AssistantStreamAttempt.start/push/settle in @deepseek-ai/dsh-agent-loop). */
 let revision = 0
 function nextRevision(): number { return ++revision }
-test.beforeEach(() => { revision = 0 })
+beforeEach(() => { revision = 0 })
 
 function startFrame(attemptId: string, turn: number, step: number): AssistantStreamFrameLike {
   return { type: 'start', attemptId, revision: nextRevision(), turn, step }
@@ -76,7 +76,7 @@ function chunkFrame(attemptId: string, index: number, chunk: unknown): Assistant
   return { type: 'chunk', attemptId, revision: nextRevision(), index, time: 1_700_000_000_000 + index, chunk }
 }
 
-function textChunk(index: number, text: string): unknown {
+function textChunk(index: number, text: string) {
   return { type: 'text-delta', index, text }
 }
 
@@ -199,26 +199,7 @@ test('a revision gap clears open attempts, consumes dropped frames, and recovers
   }
 })
 
-test('control chunks are forwarded while dense indexes remain authoritative', () => {
-  const current = agent('e')
-  const { emit, sink, dispose } = harness(subject => subject === current)
-  try {
-    emit(current, startFrame('e1', 0, 0))
-    emit(current, chunkFrame('e1', 0, { type: 'block-start', index: 0, blockType: 'reasoning' })) // unconsumed kind
-    emit(current, chunkFrame('e1', 1, textChunk(1, 'after block-start')))
-    emit(current, chunkFrame('e1', 2, { type: 'finish', reason: { kind: 'stop' } })) // unconsumed kind
-    emit(current, chunkFrame('e1', 3, textChunk(3, 'tail')))
-    emit(current, committedEnd('e1', 4, 'assistant/message'))
-    const chunks = sink.inputs.filter(input => input.kind === 'chunk').map(input => (input as { chunk: { type: string; text?: string } }).chunk)
-    assert.deepEqual(chunks.map(chunk => chunk.type), ['block-start', 'text-delta', 'finish', 'text-delta'])
-    assert.deepEqual(chunks.map(chunk => chunk.text), [undefined, 'after block-start', undefined, 'tail'])
-    assert.deepEqual(chunks.map(chunk => (chunk as { index?: number }).index), [0, 1, undefined, 3], 'index slots remain authoritative')
-  } finally {
-    dispose()
-  }
-})
-
-test('block-end keeps the complete block and control payload fields', () => {
+test('a dense stream forwards complete block, usage and finish controls without losing adjacent text', () => {
   const current = agent('payload')
   const { emit, sink, dispose } = harness(subject => subject === current)
   try {
@@ -230,37 +211,21 @@ test('block-end keeps the complete block and control payload fields', () => {
       arguments: '{"path":"file"}',
       providerMetadata: { traceId: 'trace-1' },
     }
-    emit(current, chunkFrame('payload-1', 0, { type: 'block-end', index: 0, block }))
-    emit(current, chunkFrame('payload-1', 1, {
-      type: 'usage',
-      usage: { inputTokens: 10, outputTokens: 4, totalTokens: 14, reasoningTokens: 2 },
-    }))
-    emit(current, chunkFrame('payload-1', 2, { type: 'finish', reason: { kind: 'tool-calls' }, replayState: 'complete' }))
-    const chunks = sink.inputs.filter(input => input.kind === 'chunk').map(input => input.chunk)
-    assert.deepEqual(chunks, [
+    const chunks = [
+      { type: 'block-start', index: 0, blockType: 'tool-call' },
+      { type: 'tool-call-delta', index: 0, id: 'call-1', name: 'edit', argumentsDelta: '{"path":"file"}' },
       { type: 'block-end', index: 0, block },
       { type: 'usage', usage: { inputTokens: 10, outputTokens: 4, totalTokens: 14, reasoningTokens: 2 } },
       { type: 'finish', reason: { kind: 'tool-calls' }, replayState: 'complete' },
-    ])
-  } finally {
-    dispose()
-  }
-})
-
-test('the identity fence is EXACT Agent object identity: a retired agent is refused even for the same session', () => {
-  const current = agent('f')
-  const retired = agent('f') // same session id, DIFFERENT object
-  assert.notEqual(current, retired)
-  const { emit, sink, dispose } = harness(subject => subject === current)
-  try {
-    emit(retired, startFrame('f1', 1, 0))
-    emit(retired, chunkFrame('f1', 0, textChunk(0, 'stale stream')))
-    emit(retired, committedEnd('f1', 1, 'assistant/message'))
-    emit(current, { type: 'start', attemptId: 'f1', revision: 1, turn: 1, step: 0 })
-    emit(current, { type: 'chunk', attemptId: 'f1', revision: 2, index: 0, time: 1, chunk: textChunk(0, 'current stream') })
-    emit(current, { type: 'end', attemptId: 'f1', revision: 3, index: 1, outcome: { kind: 'committed', eventType: 'assistant/message', seq: 7 } })
-    const texts = sink.inputs.filter(input => input.kind === 'chunk').map(input => (input as { chunk: { text: string } }).chunk.text)
-    assert.deepEqual(texts, ['current stream'], 'only the exact current Agent object flows')
+      textChunk(1, 'tail'),
+    ]
+    for (const [index, chunk] of chunks.entries()) emit(current, chunkFrame('payload-1', index, chunk))
+    emit(current, committedEnd('payload-1', chunks.length, 'assistant/message'))
+    assert.deepEqual(sink.inputs.filter(input => input.kind === 'chunk').map(input => input.chunk), chunks)
+    assert.deepEqual(sink.inputs.at(-1), {
+      kind: 'end', sessionId: 'session-payload', attemptId: 'payload-1',
+      turn: 0, step: 0, status: 'committed', settlement: 'message',
+    })
   } finally {
     dispose()
   }
@@ -311,29 +276,19 @@ test('a same-session Agent rollover follows the new lifecycle without accepting 
     emit(first, { type: 'start', attemptId: 'old', revision: 1, turn: 1, step: 0 })
     emit(first, { type: 'chunk', attemptId: 'old', revision: 2, index: 0, time: 1, chunk: textChunk(0, 'old') })
     current = second
+    // A same-id replacement does not route the old Agent even before disposal.
+    emit(first, { type: 'chunk', attemptId: 'old', revision: 3, index: 1, time: 2, chunk: textChunk(1, 'unviewed old') })
+    assert.deepEqual(dispose.baselineFor(first).map(input => input.kind), ['start', 'chunk', 'chunk'])
     disposeAgent(first)
+    assert.deepEqual(dispose.baselineFor(first), [])
     // A delayed old frame is rejected by the lifecycle predicate and cannot
     // become the new Agent's baseline.
-    emit(first, { type: 'chunk', attemptId: 'old', revision: 3, index: 1, time: 2, chunk: textChunk(1, 'stale') })
+    emit(first, { type: 'start', attemptId: 'stale', revision: 4, turn: 1, step: 0 })
     assert.deepEqual(dispose.baselineFor(first), [], 'disposed Agent frames cannot recreate its baseline')
     emit(second, { type: 'start', attemptId: 'new', revision: 1, turn: 2, step: 0 })
     emit(second, { type: 'chunk', attemptId: 'new', revision: 2, index: 0, time: 3, chunk: textChunk(0, 'new') })
     assert.deepEqual(sink.inputs.filter(input => input.kind === 'chunk').map(input => (input as { chunk: { text: string } }).chunk.text), ['old', 'new'])
     assert.deepEqual(dispose.baselineFor(second).map(input => input.kind), ['start', 'chunk'])
-  } finally {
-    dispose()
-  }
-})
-
-test('agent disposal removes its late-viewer baseline', () => {
-  const child = agent('disposed')
-  const { emit, disposeAgent, dispose } = harness(() => false)
-  try {
-    emit(child, startFrame('disposed-1', 0, 0))
-    emit(child, chunkFrame('disposed-1', 0, textChunk(0, 'stale')))
-    assert.notDeepEqual(dispose.baselineFor(child), [])
-    disposeAgent(child)
-    assert.deepEqual(dispose.baselineFor(child), [])
   } finally {
     dispose()
   }
