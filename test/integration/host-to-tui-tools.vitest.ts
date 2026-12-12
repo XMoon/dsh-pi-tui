@@ -64,6 +64,10 @@ class ScriptedAdapter extends LlmAdapter {
   override async *stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
     options.signal?.throwIfAborted()
     this.requests.push(JSON.stringify(options.messages))
+    if ((options.system ?? '').includes('Create a concise title')) {
+      yield* textChunks('Tool session')
+      return
+    }
     const script = this.scripts.shift()
     if (script === undefined) {
       yield* textChunks('done')
@@ -130,7 +134,7 @@ test('the real create_worktree result and effective cwd reach the mounted TUI', 
   )
   const agent = await app.submitFirstPrompt('Create a worktree for the next task')
   await agent.whenIdle()
-  await app.waitFor(() => app.view().includes('s4d3-worktree'), 'the real tool result in the transcript')
+  await app.waitFor(() => app.view().includes('Worktree created.'), 'the completed worktree turn is painted')
   const view = app.view()
   assert.match(view, /create_worktree/u, 'the real Host tool call is painted')
   assert.match(view, /s4d3-worktree/u, 'the real branch/path result is painted')
@@ -198,19 +202,24 @@ test('the official scoped session_search results reach the PiTui Tool output, ne
 
   adapter.scripts.push(
     { kind: 'tool', name: 'session_search', callId: 's4d3-b08-hit', arguments: JSON.stringify({ query: 'ALPHA_NEEDLE_PROJECT' }) },
-    { kind: 'tool', name: 'session_event_search', callId: 's4d3-b08-event', arguments: JSON.stringify({ session_id: 's4d3-b08-beta', query: 'ALPHA_NEEDLE_PROJECT' }) },
     { kind: 'tool', name: 'session_event_read', callId: 's4d3-b08-window', arguments: JSON.stringify({ session_id: 's4d3-b08-beta', seq: 0, after: 4 }) },
     { kind: 'tool', name: 'session_search', callId: 's4d3-b08-none', arguments: JSON.stringify({ query: 'NO_SUCH_NEEDLE' }) },
     { kind: 'tool', name: 'session_search', callId: 's4d3-b08-secret', arguments: JSON.stringify({ query: 'SECRET_NEEDLE_PRIVATE' }) },
     { kind: 'text', text: 'Session query round completed.' },
   )
   const agent = await app.submitFirstPrompt('Search prior sessions in this workspace')
+  await app.waitFor(() => app.view().includes('Session query round completed.'), 'the completed search round is painted')
   await agent.whenIdle()
+  const window = toolResultOf(agent, 's4d3-b08-window')
+  assert.ok(window !== undefined, 'the requested event window is committed')
+  assert.match(window, /s4d3-b08-beta/u)
+  assert.match(window, /Target event seq 0/u)
+  const afterLines = window.split('\n').filter(line => line.startsWith('- seq '))
+  assert.ok(afterLines.length > 0 && afterLines.length <= 4, 'the requested after:4 window is bounded')
   await app.waitFor(() => app.view().includes('s4d3-b08-beta'), 'the prior-session Tool output')
   // Ctrl+O is the EXISTING global expand; the full Host result becomes
   // readable in the same Tool card.
   app.vt.sendInput('\x0f')
-  await app.settle()
   await app.waitFor(() => app.view().includes('s4d3-b08-alpha'), 'the expanded prior-session result')
   const view = app.view()
   assert.match(view, /s4d3-b08-alpha/u)
@@ -225,14 +234,12 @@ test('the official scoped session_search results reach the PiTui Tool output, ne
 
   // The Host query tool returns Tool output; it never injects its query into
   // the Session Browser's own search box.
-  for (const character of '/sessions') app.vt.sendInput(character)
-  await app.settle()
+  // The terminating space closes slash completion without accepting a
+  // suggestion; one actual Enter submits the complete command.
+  for (const character of '/sessions ') app.vt.sendInput(character)
+  await app.waitFor(() => app.view().includes('❯ /sessions'), 'the typed session workspace command')
   app.vt.sendInput('\r')
-  await app.settle()
-  if (app.view().includes('❯ /sessions')) {
-    app.vt.sendInput('\r')
-    await app.settle()
-  }
+  await app.waitFor(() => app.view().includes('Sessions ·'), 'the mounted Session Workspace')
   const browser = app.view()
   assert.match(browser, /Sessions/u, 'the fullscreen Session Workspace opens')
   // The Host query is a Tool result; opening the workspace never carries that
