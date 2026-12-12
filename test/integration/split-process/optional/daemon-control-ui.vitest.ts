@@ -84,6 +84,7 @@ test.skipIf(process.platform !== 'linux')(
       expect(direct.host).toBeNull()
       expect(direct.surface?.marker).toBe('composer')
       expect(await direct.text()).not.toContain('Choose your runtime')
+      const patch = join(scene.installation.profileDir, 'cordis.patch.yml')
       const startup = () => (parseYaml(readFileSync(patch, 'utf8')) as Array<{ id: string; config?: Record<string, unknown> }>).find(row => row.id === 'tui-startup')?.config
       expect(startup()?.backend).toBe('direct')
       expect(startup()?.onboarding).toBe('complete')
@@ -164,7 +165,6 @@ test.skipIf(process.platform !== 'linux')(
       expect(exited.signal).toBeNull()
       expect(exited.text).toContain('Relaunch using the saved backend:')
       await direct.close()
-      const patch = join(scene.installation.profileDir, 'cordis.patch.yml')
       const startup = () => (parseYaml(readFileSync(patch, 'utf8')) as Array<{ id: string; config?: Record<string, unknown> }>).find(row => row.id === 'tui-startup')?.config
       expect(startup()?.backend).toBe('daemon')
       expect(startup()?.onboarding).toBe('backend-confirmed')
