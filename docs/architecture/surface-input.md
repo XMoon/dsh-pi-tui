@@ -465,7 +465,7 @@ Authority: `src/runtime/direct/file-completion/host-discovery.ts`,
   bypass. The Client never spawns the command or supplies Host environment
   facts; on the Remote path, the Owner-only Host admission requires the exact
   live Session named by the request, and an unknown or mismatched Session fails
-  closed before execution. Direct remains the production default and serves this
+  closed before execution. Direct serves this
   contract in-process; Remote is the split-process transport of the same
   contract, including the Windows Split Host on the supported native-x64 daemon
   domain. The Windows Remote layer executes the command in the Host environment

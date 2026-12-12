@@ -93,7 +93,7 @@ src/client/** never imports the internal Remote composition
 src/tui/transcript/** never imports PiTui, Tern, TuiApp, theme/icons, the
   renderer registry or another concrete TUI mechanics module
 Remote is reached through ONE sanctioned lazy Client edge
-Direct remains the production/default backend
+Daemon is the public default on Linux, macOS and Windows; Direct remains selectable
 ```
 
 `src/client/**` is the Client-local platform capability and an INNER layer,
@@ -202,9 +202,9 @@ duplicates it (see [`../tsp/overview.md`](../tsp/overview.md)).
 
 ## Direct and Remote
 
-Direct is the current production/default provider. Remote is the internal
+Direct is the in-process provider. Remote is the internal
 split-process backend on Linux, macOS and Windows native x64, selected by the
-public `daemon` backend (`direct` remains the default): a real Host process
+public `daemon` backend (the default on those platforms): a real Host process
 plus zero or more
 real Client processes, each composing its own Context (the Host lifetime is
 independent of Client attachment). Both implement the same

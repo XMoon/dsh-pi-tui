@@ -7,7 +7,7 @@ English | [简体中文](README.md)
 
 **A terminal frontend for DeepSeek Harness. One Host, with TUI, Web and ACP clients accessing the same Agent Session.**
 
-**Direct** remains the default, ready-to-use mode. Daemon became available as an opt-in on Linux/macOS in 0.5.8, and 0.5.9 extends it to native Windows 11 x64. An independent local Host retains Sessions and ongoing work as terminal Clients disconnect and reconnect; other TUIs, the official Web frontend and local ACP clients can access Sessions on the same Host.
+**Daemon** is the default on Linux/macOS/native Windows 11 x64; **Direct** remains explicitly selectable and is the default elsewhere. An independent local Host retains Sessions and ongoing work as terminal Clients disconnect and reconnect; other TUIs, the official Web frontend and local ACP clients can access Sessions on the same Host.
 
 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) remains the authority for the Agent Loop, models, tools, persistence, permissions and concurrent writes. `dsh-pi-tui` is a third-party frontend, not a second Agent Runtime.
 

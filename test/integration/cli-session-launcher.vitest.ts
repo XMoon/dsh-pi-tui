@@ -147,6 +147,7 @@ test('the real pinned dsh launcher forwards the Session grammar to tuiStartup', 
   const env: NodeJS.ProcessEnv = {
     ...process.env,
     DSH_HOME: home,
+    DSH_PI_TUI_BACKEND: 'direct',
     NO_COLOR: '1',
     FORCE_COLOR: '0',
     CI: '1',

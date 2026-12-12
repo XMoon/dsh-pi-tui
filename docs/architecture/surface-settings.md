@@ -1482,10 +1482,10 @@ a different authority). Only a CURRENT same-generation readback that carries the
 requested value paints `Saved`; an accepted write without that proof paints
 `Could not confirm save` + `The change may have been saved. Refresh and check.`
 and neither records the exit-transition intent nor automatically offers Daemon setup.
-The summary marks `(default)` only while the USER
+The summary marks `(inherited/default)` only while the USER
 layer does not declare the value; a Profile section that is unreadable or
 carries an illegal value is `Unavailable` and cannot be edited, never silently
-shown as the shipped `direct` default. When `DSH_PI_TUI_BACKEND` is set for the
+shown as a fabricated default. When `DSH_PI_TUI_BACKEND` is set for the
 current launch, the Detail adds ONE read-only `Current launch: … (environment
 override)` fact (an illegal override value is reported too); that fact is a
 launch input only and is never written back into the persisted preference.

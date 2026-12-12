@@ -148,7 +148,7 @@ runtime publishes readiness only after the shared private contribution and every
 required service binding are live.
 
 Process roots and the sanctioned lazy edge are owned by
-[overview.md](./overview.md#composition-zone). Direct (the production default)
+[overview.md](./overview.md#composition-zone). Direct
 uses the caller's Host Context without Remote modules. The Split Client uses
 its own Context, the official transport and one pre-built semantic assembly
 and owner registry, adopted by the runner by identity (see

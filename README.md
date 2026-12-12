@@ -7,7 +7,7 @@
 
 **面向 DeepSeek Harness 的终端交互界面；一个 Host，让终端、Web 和 ACP 客户端访问同一个 Agent Session。**
 
-默认以 **Direct** 模式运行，开箱即用；从 0.5.8 起，Linux/macOS 用户可显式选择 **Daemon**，0.5.9 将 Daemon 扩展到原生 Windows 11 x64。独立的本地 Host 持有 Session 和执行中的工作，终端 Client 可以断开、重新连接；其他 TUI、官方 Web 与本地 ACP 客户端也可以访问同一 Host 的会话。
+Linux/macOS/原生 Windows 11 x64 上默认以 **Daemon** 模式运行，仍可显式选择 **Direct**；其它平台默认 Direct。独立的本地 Host 持有 Session 和执行中的工作，终端 Client 可以断开、重新连接；其他 TUI、官方 Web 与本地 ACP 客户端也可以访问同一 Host 的会话。
 
 Agent Loop、模型、工具、持久化、权限和并发写入权威都属于 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)；`dsh-pi-tui` 是第三方前端，而不是另一套 Agent Runtime。
 

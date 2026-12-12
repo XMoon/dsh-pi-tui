@@ -119,7 +119,7 @@ export function daemonResumeBackendOverride(
   return hostStop === undefined
 }
 
-/** POSIX-safe single-argument quoting for a copy-paste shell hint. */
+/** Follow the persisted backend, independently of the old Session resume hint. */
 export function formatBackendMigrationRelaunch(profile: string): string {
   return `Relaunch using the saved backend: dsh --profile ${shellQuote(profile)}`
 }
