@@ -4,9 +4,9 @@ import { spawnSync } from 'node:child_process'
 import { mkdirSync, realpathSync, writeFileSync } from 'node:fs'
 import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { testLifecycle } from '../../support/temp-lifecycle.ts'
+import { testLifecycle } from '../support/temp-lifecycle.ts'
 
-const SMOKE = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..', 'scripts', 'tarball-smoke.mjs')
+const SMOKE = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'scripts', 'tarball-smoke.mjs')
 // The repository root IS the package root after the root-package migration:
 // scripts/ sits directly under it, so two `..` from the smoke file.
 const ROOT = join(SMOKE, '..', '..')
