@@ -17,7 +17,7 @@ import {
   type SplitProcessScene,
   type SessionEvent,
 } from '../../../support/split-process-fixture.ts'
-import { waitForConfirmedDirectory } from '../../../support/split-process-skills-ui.ts'
+import { submitFirstPrompt } from '../../../support/split-process-skills-ui.ts'
 import { AcpRawPeer } from '../../../support/split-acp-client.ts'
 import { readKernelProcess, sameKernelProcess, type KernelProcessIdentity } from '../../../../src/runtime/native-process/identity.ts'
 import type {
@@ -8820,20 +8820,7 @@ test('preserves pending interactions across native root startup and replacement'
       const dirs = clientDirectories(scene, label)
       const peer = await scene.startClient({ label, ...dirs })
       tui = peer
-      expect(peer.ready.sessionOpen, `${label}: peer starts sessionless`).toBe(false)
-      await waitForConfirmedDirectory(peer, realpathSync(dirs.cwd), `${label}: confirmed Workspace`)
-      const before = new Set(await scene.sessionIds())
-      await peer.submit(prompt)
-      const sessionId = await scene.waitForNewSessionId(before, `${label}: first-prompt Session`)
-      await peer.waitForSurfaceStatus(record => record.sessionOpen === true
-        && record.openSessionId === sessionId && record.transport === 'connected'
-        && record.surfaceMounted === true, `${label}: committed peer Session`)
-      await scene.waitForHostSessionHeader(sessionId, `${label}: Session header`)
-      const authored = await scene.waitForSessionEvent(sessionId, 0,
-        event => event.type === 'user/message' && event.data?.source?.kind === 'user',
-        `${label}: authored user message`)
-      expect(authored.data?.content?.map((part: Record<string, any>) => part?.type === 'text' ? part.text : '').join(''),
-        `${label}: complete authored text at the Host`).toBe(prompt)
+      const sessionId = await submitFirstPrompt(scene, peer, dirs.cwd, prompt, label)
       return { peer, sessionId }
     }
     const first = await startPendingPeer('g2-pending-startup', 'interaction startup acp-question-blocking')

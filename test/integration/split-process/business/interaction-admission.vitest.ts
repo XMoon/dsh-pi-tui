@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { pathToFileURL } from 'node:url'
@@ -15,7 +15,7 @@ import {
   type SplitProcessHostHandle,
   type SplitProcessScene,
 } from '../../../support/split-process-fixture.ts'
-import { waitForConfirmedDirectory } from '../../../support/split-process-skills-ui.ts'
+import { submitFirstPrompt } from '../../../support/split-process-skills-ui.ts'
 
 type WorkEvent = Record<string, any>
 
@@ -57,31 +57,6 @@ async function submitAuthoredPrompt(
   expect(authored.data?.content?.map((part: Record<string, any>) => part?.type === 'text' ? part.text : '').join(''),
     `${label}: complete authored text at the Host`).toBe(prompt)
   return cut
-}
-
-/** Fresh setup uses the actual first-prompt activation rather than racing /new. */
-async function submitFirstPrompt(
-  scene: SplitProcessScene,
-  client: SplitProcessClient,
-  cwd: string,
-  prompt: string,
-  label: string,
-): Promise<string> {
-  expect(client.ready.sessionOpen, `${label}: starts sessionless`).toBe(false)
-  await waitForConfirmedDirectory(client, realpathSync(cwd), `${label}: confirmed Workspace`)
-  const before = new Set(await scene.sessionIds())
-  await client.submit(prompt)
-  const sessionId = await scene.waitForNewSessionId(before, `${label}: first-prompt Session`)
-  await client.waitForSurfaceStatus(record => record.sessionOpen === true
-    && record.openSessionId === sessionId && record.transport === 'connected'
-    && record.surfaceMounted === true, `${label}: committed Session`)
-  await scene.waitForHostSessionHeader(sessionId, `${label}: Session header`)
-  const authored = await scene.waitForSessionEvent(sessionId, 0,
-    event => event.type === 'user/message' && event.data?.source?.kind === 'user',
-    `${label}: exact authored occurrence`)
-  expect(authored.data?.content?.map((part: Record<string, any>) => part?.type === 'text' ? part.text : '').join(''),
-    `${label}: complete authored text at the Host`).toBe(prompt)
-  return sessionId
 }
 
 async function waitFrame(client: SplitProcessClient, text: string, label: string, timeoutMs = 120_000): Promise<string> {

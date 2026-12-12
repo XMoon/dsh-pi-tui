@@ -13,13 +13,12 @@ import { expect, test } from 'vitest'
 
 import {
   createSplitProcessScene,
-  composerDraft,
-  matchesKnownDraft,
   protectedOwnerFingerprint,
   type SplitProcessClient,
   type SplitProcessHostHandle,
   type SplitProcessScene,
 } from '../../../support/split-process-fixture.ts'
+import { submitFirstPrompt } from '../../../support/split-process-skills-ui.ts'
 import {
   closeWebPage,
   enableWeb,
@@ -114,29 +113,12 @@ test('a disabled web frontend serves no browser application until explicitly ena
     expect(offNegatives.api, 'the unauthenticated /api route must stay 401').toBe(401)
     expect([401, 403], 'an unauthenticated POST of /api was admitted').toContain(offNegatives.noCookiePost)
 
-    client = await scene.startClient({ label: 'web-comp', ...clientDirectories(scene, 'web-comp') })
+    const dirs = clientDirectories(scene, 'web-comp')
+    client = await scene.startClient({ label: 'web-comp', ...dirs })
     // The OFF Host must still serve the real standard TUI Session, including
     // the standard preset's present guidance on the official model request.
-    await leaveToComposer(client, 'OFF standard TUI')
-    await client.submit('/new')
-    const tuiStatus = await client.waitForSurfaceStatus(
-      status => status.sessionOpen === true && typeof status.openSessionId === 'string',
-      'the OFF TUI Session', 120_000)
-    const tuiSession = tuiStatus.openSessionId as string
-    await waitForFrame(client, frame => frame.includes(tuiSession) && /❯/u.test(frame),
-      'the OFF TUI composer', 60_000)
     const standardMarker = `t2-off-standard-${Date.now().toString(36)}`
-    // The session-open status is not a composer-readiness fact. Type the REAL
-    // target prompt once, prove it is the visible draft, then use one real Enter;
-    // the target text itself is the acceptance witness (no marker/clear proxy).
-    await client.type(standardMarker)
-    await waitForFrame(client, frame => {
-      return matchesKnownDraft(composerDraft(frame), standardMarker)
-    }, 'the OFF TUI target draft', 60_000)
-    await client.press('Enter')
-    await scene.waitForSessionEvent(tuiSession, 0,
-      event => event.type === 'user/message' && JSON.stringify(event).includes(standardMarker),
-      'the OFF TUI user message', 120_000)
+    const tuiSession = await submitFirstPrompt(scene, client, dirs.cwd, standardMarker, 'OFF standard TUI')
     const offAnswer = await scene.waitForSessionEvent(tuiSession, 0,
       event => event.type === 'assistant/message' && JSON.stringify(event).includes('stub answer'),
       'the OFF TUI answer', 120_000)

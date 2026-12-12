@@ -9,8 +9,9 @@
  * @module split-process-skills-ui
  */
 
+import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 
@@ -20,6 +21,7 @@ import {
   matchesKnownDraft,
   type SplitProcessClient,
   type SplitProcessHostHandle,
+  type SplitProcessScene,
 } from './split-process-fixture.ts'
 
 export { composerDraft } from './split-process-fixture.ts'
@@ -185,6 +187,31 @@ export async function waitForConfirmedDirectory(
       && !flat.includes('Hostdirectoryunavailable:')
       && flat.includes(flatPath)
   }, label, timeoutMs)
+}
+
+/** Fresh setup uses the actual first-prompt activation rather than racing /new. */
+export async function submitFirstPrompt(
+  scene: SplitProcessScene,
+  client: SplitProcessClient,
+  cwd: string,
+  prompt: string,
+  label: string,
+): Promise<string> {
+  assert.equal(client.ready.sessionOpen, false, `${label}: starts sessionless`)
+  await waitForConfirmedDirectory(client, realpathSync(cwd), `${label}: confirmed Workspace`)
+  const before = new Set(await scene.sessionIds())
+  await client.submit(prompt)
+  const sessionId = await scene.waitForNewSessionId(before, `${label}: first-prompt Session`)
+  await client.waitForSurfaceStatus(record => record.sessionOpen === true
+    && record.openSessionId === sessionId && record.transport === 'connected'
+    && record.surfaceMounted === true, `${label}: committed Session`)
+  await scene.waitForHostSessionHeader(sessionId, `${label}: Session header`)
+  const authored = await scene.waitForSessionEvent(sessionId, 0,
+    event => event.type === 'user/message' && event.data?.source?.kind === 'user',
+    `${label}: exact authored occurrence`)
+  assert.equal(authored.data?.content?.map((part: Record<string, any>) => part?.type === 'text' ? part.text : '').join(''),
+    prompt, `${label}: complete authored text at the Host`)
+  return sessionId
 }
 
 /** Clear ONE caller-known single-line test draft. The caller passes the exact

@@ -459,14 +459,6 @@ test('installed extension packages apply and dispose through the official loader
     }
     expect(scene.hostSessionLogCount(), 'a sessionless extension command created a Host Session').toBe(sessionLogBefore)
 
-    // The official PM selection and the local ACTIVE entry are separate facts.
-    await openPluginDetail(clientA, pkgA.name, 'A plugin detail')
-    await scrollDetailTo(clientA, 'This Client ./tui', 'A plugin detail')
-    const pmDetail = await frameOf(clientA)
-    expect(pmDetail, 'the Detail must state the official profile selection').toMatch(/Host profile\s+Selected/u)
-    expect(pmDetail, 'the Detail must state this Client ./tui ACTIVE').toMatch(/This Client \.\/tui\s+Active/u)
-    await leaveSettings(clientA, 'A after plugin detail')
-
     // ── 2. Two-Client Settings stale: B loses to A's real winner ────────
     await openExtensionsRows(clientB, 'B extensions')
     await selectExtensionRow(clientB, 'R8 A label', 'B stages sigma')
@@ -536,6 +528,12 @@ test('installed extension packages apply and dispose through the official loader
     // ── 3. Official PM disable/re-enable with independent peer reads ───
     const disposesBeforeDisable = expectedDisposeCount(fixtures.sentinelPath, pkgA.name, pidA)
     await openPluginDetail(clientA, pkgA.name, 'A disable')
+    // First inventory of this Client: no cached Detail while a remount read
+    // is pending. Official selection and local ACTIVE are distinct facts.
+    await scrollDetailTo(clientA, 'This Client ./tui', 'A plugin detail')
+    const pmDetail = await frameOf(clientA)
+    expect(pmDetail, 'the Detail must state the official profile selection').toMatch(/Host profile\s+Selected/u)
+    expect(pmDetail, 'the Detail must state this Client ./tui ACTIVE').toMatch(/This Client \.\/tui\s+Active/u)
     await scrollDetailTo(clientA, 'Disable…', 'A disable action')
     await activateDetailAction(clientA, 'Disable…', 'Enable…', 'A disable')
     await leaveSettings(clientA, 'A after disable')
@@ -549,18 +547,22 @@ test('installed extension packages apply and dispose through the official loader
     const liveA = clientA
     await waitFor(`A footer contribution is removed`, async () => !(await frameOf(liveA)).includes('R8-A-LIVE'))
     expect((await frameOf(clientA)).includes('R8-DUAL-LIVE'), 'the Dual footer disappeared with A').toBe(true)
-    // The peer observes the DISABLED Host profile through its OWN real refresh.
+    // B's first real Plugin Manager read observes the DISABLED profile.
+    // Act from that same Detail rather than remounting A against cached facts.
     const disposeBeforePeerRefresh = expectedDisposeCount(fixtures.sentinelPath, pkgA.name, pidB)
-    await refreshPluginList(clientB, 'B peer disable refresh')
+    await openPluginDetail(clientB, pkgA.name, 'B peer disabled Detail')
     await waitFor(`B disposed its stale A entry`, () =>
       Promise.resolve(expectedDisposeCount(fixtures.sentinelPath, pkgA.name, pidB) > disposeBeforePeerRefresh))
-    await leaveSettings(clientB, 'B after peer disable refresh')
-    // A re-enables the SAME installed bytes; its own Client re-applies.
+    // B re-enables the SAME installed bytes; both existing PIDs re-apply.
     const appliesBeforeEnable = expectedApplyCount(fixtures.sentinelPath, pkgA.name, pidA)
-    await openPluginDetail(clientA, pkgA.name, 'A re-enable')
-    await scrollDetailTo(clientA, 'Enable…', 'A enable action')
-    await activateDetailAction(clientA, 'Enable…', 'Disable…', 'A re-enable')
-    await leaveSettings(clientA, 'A after re-enable')
+    const appliesBeforePeerEnable = expectedApplyCount(fixtures.sentinelPath, pkgA.name, pidB)
+    await activateDetailAction(clientB, 'Enable…', 'Disable…', 'B re-enable')
+    await leaveSettings(clientB, 'B after re-enable')
+    await waitFor(`B creates a NEW fiber after re-enable`, () =>
+      Promise.resolve(expectedApplyCount(fixtures.sentinelPath, pkgA.name, pidB) > appliesBeforePeerEnable), 60_000)
+    await waitForText(clientB, 'R8-A-LIVE', 'B re-enabled A footer')
+    await refreshPluginList(clientA, 'A peer re-enable refresh')
+    await leaveSettings(clientA, 'A after peer re-enable')
     await waitFor(`A created a NEW fiber after re-enable`, () =>
       Promise.resolve(expectedApplyCount(fixtures.sentinelPath, pkgA.name, pidA) > appliesBeforeEnable))
     await waitForText(clientA, 'R8-A-LIVE', 'A footer after re-enable')
@@ -577,12 +579,6 @@ test('installed extension packages apply and dispose through the official loader
     expect((await scene.hostStatus(host)).localHost?.instanceId, 'the PM lifecycle replaced the Host').toBe(hostInstance)
     expect(protectedOwnerFingerprint(await scene.hostStatus(host)), 'the PM lifecycle re-mounted a protected Host owner')
       .toBe(protectedBefore)
-    const appliesBeforePeerEnable = expectedApplyCount(fixtures.sentinelPath, pkgA.name, pidB)
-    await refreshPluginList(clientB, 'B peer re-enable refresh')
-    await waitFor(`B re-applies the re-enabled A package`, () =>
-      Promise.resolve(expectedApplyCount(fixtures.sentinelPath, pkgA.name, pidB) > appliesBeforePeerEnable), 60_000)
-    await leaveSettings(clientB, 'B after peer re-enable')
-    await waitForText(clientB, 'R8-A-LIVE', 'B peer re-enabled A footer')
 
     // ── 5. Same-PID HMR with unchanged bytes ────────────────────────────
     // The Supervisor's SIGUSR2 replacement probe is ONE per Client, so the
