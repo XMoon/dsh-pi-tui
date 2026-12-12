@@ -66,7 +66,7 @@ import type { Diag } from '../../runtime/process/diagnostics.ts'
 import type { LocalInstanceRecord } from './local-discovery.ts'
 import type { HostShellPathLiteralDialect } from '../../runtime/host-shell-completion-port.ts'
 import type { LocalClientTransport } from './local-transport.ts'
-import type { ProfileDaemonAdmin } from './local-profile-daemon-admin.ts'
+import type { ProfileDaemonAdminPort } from '../application-runtime.ts'
 import type { SplitClientInteractionDeliveryOwner } from './client-interaction-delivery.ts'
 import {
   parseHistoryBlankDirectoryRecallRequest,
@@ -252,7 +252,7 @@ export interface LocalClientComposition {
    * port instead of constructing a second lifecycle owner. Absent on every
    * composition that cannot prove the official local Profile identity.
    */
-  readonly profileDaemonAdmin?: ProfileDaemonAdmin
+  readonly profileDaemonAdmin?: ProfileDaemonAdminPort
   /**
    * Surface-mode qualification telemetry: one structured status record on every
    * change of the observable tuple (transport, generation, `tuiMainView`

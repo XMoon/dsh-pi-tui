@@ -131,7 +131,7 @@ import type {
 } from '../app/application-runtime.ts'
 import { createPromptPresenceClient, type PromptPresenceClient } from './remote/prompt-presence-client.ts'
 import { installTuiPromptTurnLatch } from './agent/turn-policy.ts'
-import { createProfileDaemonAdmin, profileDaemonAdminRun, resolveDirectDaemonAdminProfile } from '../app/remote-process/local-profile-daemon-admin.ts'
+import { createProfileDaemonAdmin, resolveDirectDaemonAdminProfile } from '../app/remote-process/local-profile-daemon-admin.ts'
 import type { ModelSelectionDto } from '../runtime/catalog-port.ts'
 import { SupersededReadError } from '../runtime/read-error.ts'
 import { selectApplicationRuntime } from './bootstrap/runtime-selection.ts'
@@ -570,9 +570,7 @@ export function applyRunnerWithRuntime(
             installAnchor: profileContext.installAnchor,
           })
           if (adminProfile !== undefined) {
-            profileDaemonAdmin = createProfileDaemonAdmin(adminProfile, {
-              run: profileDaemonAdminRun(adminProfile),
-            })
+            profileDaemonAdmin = createProfileDaemonAdmin(adminProfile)
           }
         } catch (error) {
           diag.info('daemon admin capability unavailable', { error: safeErrorMessage(error) })
@@ -4551,7 +4549,7 @@ export function applyRunnerWithRuntime(
       ...(profileDaemonAdmin === undefined
         ? {}
         : {
-            adminStop: async () => await profileDaemonAdmin!.run('stop'),
+            adminStop: async () => await profileDaemonAdmin!.run({ verb: 'stop' }),
             // RFL-017: the exit root publishes the ONE authoritative outcome
             // (manager result AND every local refusal) to the same hint fact.
             hostStopOutcome: (outcome) => { exitHostStop = outcome },

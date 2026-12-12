@@ -74,7 +74,7 @@ import {
 } from './local-scope.ts'
 import { ensureLocalHost, type VerifiedLocalHost } from './local-discovery.ts'
 import type { DaemonControlProfile } from './local-daemon-control.ts'
-import { createProfileDaemonAdmin, profileDaemonAdminRun } from './local-profile-daemon-admin.ts'
+import { createProfileDaemonAdmin } from './local-profile-daemon-admin.ts'
 import {
   classifyLaunchWorkspace,
   type LaunchWorkspaceVerdict,
@@ -1422,9 +1422,7 @@ async function runLocalClientEntryBody(
     packageRoot,
     dshVersion: installedDshVersion,
   }
-  const profileDaemonAdmin = createProfileDaemonAdmin(daemonAdminProfile, {
-    run: profileDaemonAdminRun(daemonAdminProfile),
-  })
+  const profileDaemonAdmin = createProfileDaemonAdmin(daemonAdminProfile)
   const processStartIdentity = readProcessStartDiagnostic()
   // Surface mode separates the terminal (owned by PiTui) from the structured
   // telemetry channel (a private 0600 JSONL file). Qualification keeps the

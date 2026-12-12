@@ -25,9 +25,17 @@
  */
 
 import assert from 'node:assert/strict'
+import { mkdirSync, symlinkSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { createProfileDaemonAdmin, resolveDirectDaemonAdminProfile } from '../../src/app/remote-process/local-profile-daemon-admin.ts'
+import { inspectInstalledProfileScope } from '../../src/app/remote-process/local-scope.ts'
+import { buildUnitName, inspectOwnedProfileUnit, type SystemctlResult } from '../../src/app/remote-process/local-host-manager.ts'
+import { testLifecycle } from '../support/temp-lifecycle.ts'
 import { test, afterEach, onTestFinished } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { parseCommand } from '@deepseek-ai/dsh-commands'
+import type { ProfileDaemonAdminPort, ProfileDaemonAdminIntent } from '../../src/app/application-runtime.ts'
+import type { DaemonControlResult } from '../../src/app/remote-process/local-daemon-control.ts'
 import type { TuiCommandRunner } from '../../src/commands.ts'
 import { TuiApp, type OwnedRunner, type TuiAppEvents } from '../../src/tui-app.ts'
 import { createClientCommandRegistry } from '../../src/app/command/client-command-registry.ts'
@@ -362,6 +370,9 @@ function setup(options: {
   readonly pref?: AcpStartupPreferenceState | undefined
   readonly readiness?: 'ready' | 'stale' | 'unavailable'
   readonly profile?: string | undefined
+  readonly daemonAdmin?: ProfileDaemonAdminPort
+  readonly signal?: AbortSignal
+  readonly fullscreen?: boolean
   /** Hold every `getStatus` after the page-entry read (the live preflight). */
   readonly holdSecondAcpRead?: boolean
   /** Hold the real `setEnabled` call after it is invoked. */
@@ -390,6 +401,7 @@ function setup(options: {
   const events: TuiAppEvents = { onSubmit: () => {}, onExit: () => {}, runOwned: owned }
   const app = new TuiApp(vt, events)
   app.start()
+  if (options.fullscreen === true) app.setFullscreen(true)
   startedApps.add(app)
   const defs: { name: string; handler?: unknown }[] = []
   const commands = {
@@ -480,7 +492,7 @@ function setup(options: {
     diag: createDiag({ filePath: undefined, stderrLevel: 'off', sinks: [{ write: line => { diagnostics.push(line) } }] }),
     cwd: '/ws',
     sessionCwd: () => '/ws',
-    signal: new AbortController().signal,
+    signal: options.signal ?? new AbortController().signal,
     commandRegistry: commands,
     clientCommands: createClientCommandRegistry(parseCommand),
     recordExtensionError: () => {},
@@ -514,12 +526,13 @@ function setup(options: {
     // The Client-local clipboard of the Copy action (never a Host call).
     copyToClipboard: async (text: string) => { copied.push(text); return true },
     // The official Profile identity the composition proved for THIS launch.
-    profileDaemonAdmin: 'profile' in options && options.profile === undefined
+    profileDaemonAdmin: options.daemonAdmin ?? ('profile' in options && options.profile === undefined
       ? undefined
       : {
           profile: options.profile ?? 'pi-tui',
+          platform: process.platform,
           run: async () => ({ code: 0, stdout: '', stderr: '' }),
-        },
+        }),
     acpAccess,
     // The Split Host's live Web frontend: only the Web UI page reads it, and
     // the scalar cases never toggle it.
@@ -736,6 +749,186 @@ test('a queued ACP preference request is fenced at the real Remote queue head', 
   assert.equal(h.remote!.forwarded()[1]!.generation, h.remote!.currentGeneration(),
     'the fresh request carried the CURRENT B authority identity')
   await h.remote!.lastWrite()
+  h.dispose()
+})
+
+test('fullscreen Setup commits only a fresh painted pointer confirmation and returns through Done', async () => {
+  const calls: ProfileDaemonAdminIntent[] = []
+  const h = setup({ fullscreen: true, columns: 108, rows: 24, remoteConfig: true, daemonAdmin: {
+    profile: 'profile-a', platform: 'linux',
+    run: async intent => {
+      calls.push(intent)
+      return { code: 0, stdout: intent.verb === 'install' ? 'profile=profile-a' : 'unit-file-state=enabled', stderr: '' }
+    },
+  } })
+  const painted = (label: string): { x: number; y: number } => {
+    const rows = h.view().split('\n')
+    const row = rows.findIndex(line => line.includes(label))
+    assert.ok(row >= 0, `Missing painted ${label}:\n${h.view()}`)
+    return { x: rows[row]!.indexOf(label) + 1, y: row + 1 }
+  }
+  const pointer = ({ x, y }: { x: number; y: number }, release: boolean): void => {
+    h.vt.sendInput(`\x1b[<0;${x};${y}${release ? 'm' : 'M'}`)
+  }
+  const click = async (label: string): Promise<void> => {
+    const cell = painted(label)
+    pointer(cell, false)
+    await h.vt.waitForRender()
+    pointer(cell, true)
+    await h.vt.waitForRender()
+  }
+  await h.remote!.ready
+  await openHostRows(h)
+  await click('Setup [S]')
+  await settle(h, 'pointer opened Setup', text => text.includes('Keep current setup'))
+  await click('Install user service only')
+  assert.equal(calls.length, 0)
+  const confirm = painted('Confirm [Enter]')
+  pointer(confirm, false)
+  h.vt.resize(75, 24)
+  await h.vt.waitForRender()
+  pointer(confirm, true)
+  await h.vt.waitForRender()
+  assert.equal(calls.length, 0, 'resize retires the old confirmation')
+  // Use the other word of the same painted span: a rapid repeat on Confirm
+  // would be the fork's intentional word-selection double click.
+  await click('[Enter]')
+  await settle(h, 'pointer result', text => text.includes('Install: completed'))
+  assert.deepEqual(calls, [{ verb: 'install' }])
+  await click('Done [Enter]')
+  assert.match(h.view(), /Setup \[S\]/u)
+  assert.equal(scalarCalls(h, 'tui-startup'), 0)
+  await click('Setup [S]')
+  await click('Keep current setup')
+  await click('Confirm [Enter]')
+  assert.equal(calls.length, 1)
+  await click('Setup [S]')
+  await click('Install user service only')
+  const stale = painted('Confirm [Enter]')
+  pointer(stale, false)
+  const question = h.app.askQuestions([{ id: 'setup-question', question: 'Proceed with question?', options: [{ label: 'yes' }] }])
+  const cancelled = question.catch(() => undefined)
+  await settle(h, 'higher-priority Question', text => text.includes('Proceed with question?'))
+  pointer(stale, true)
+  await h.vt.waitForRender()
+  assert.equal(calls.length, 1, 'the retired Settings lease cannot confirm under a Question')
+  await key(h, '\x1b')
+  h.dispose()
+  await cancelled
+})
+
+test.each(['missing', 'unsupported'] as const)('manual Setup without %s local authority is read-only', async kind => {
+  const calls: ProfileDaemonAdminIntent[] = []
+  const h = setup({ remoteConfig: true, profile: undefined, ...(kind === 'unsupported' ? {
+    daemonAdmin: { profile: 'profile-a', platform: 'aix' as const, run: async (intent: ProfileDaemonAdminIntent) => {
+      calls.push(intent)
+      return { code: 0, stdout: '', stderr: '' }
+    } },
+  } : {}) })
+  await h.remote!.ready
+  await openHostRows(h)
+  await key(h, 's')
+  await settle(h, 'read-only Setup', frame => frame.includes('See dsh daemon --help'))
+  assert.doesNotMatch(h.view(), /Confirm \[Enter\]|Install user service only/u)
+  await key(h, ENTER)
+  assert.equal(calls.length, 0)
+  await key(h, '\x1b')
+  assert.match(h.view(), /Setup \[S\]/u)
+  assert.equal(scalarCalls(h, 'tui-startup'), 0)
+  h.dispose()
+})
+
+test.each(['install-unknown', 'enable-refused', 'enable-unknown', 'static'] as const)(
+  'Setup reports the original step results for %s', async scenario => {
+    const calls: ProfileDaemonAdminIntent[] = []
+    const h = setup({ remoteConfig: true, daemonAdmin: {
+      profile: 'profile-a', platform: 'linux',
+      run: async intent => {
+        calls.push(intent)
+        if (intent.verb === 'install') {
+          if (scenario === 'install-unknown') throw new Error('transport lost')
+          return { code: 0, stdout: 'profile=profile-a', stderr: '' }
+        }
+        if (scenario === 'enable-unknown') throw new Error('transport lost')
+        if (scenario === 'enable-refused') return { code: 3, stdout: '', stderr: 'IDENTITY_OR_OWNERSHIP_REFUSED' }
+        return { code: 0, stdout: 'unit-file-state=static', stderr: 'Linger could not be confirmed; query loginctl show-user <uid> -p Linger --value manually\nNo login enablement was established.' }
+      },
+    } })
+    await h.remote!.ready
+    await openHostRows(h)
+    await key(h, 's')
+    await settle(h, 'Linux choices', frame => frame.includes('Keep current setup'))
+    for (let i = 0; i < 3; i++) await key(h, UP)
+    await key(h, ENTER)
+    const frame = await settle(h, 'terminal result', text => text.includes('The current Host is unchanged.'))
+    if (scenario === 'install-unknown') {
+      assert.deepEqual(calls, [{ verb: 'install' }])
+      assert.match(frame, /Install: outcome not confirmed/u)
+      assert.match(frame, /Enable: not attempted/u)
+    } else {
+      assert.deepEqual(calls, [{ verb: 'install' }, { verb: 'enable' }])
+      assert.match(frame, /Install: completed \(code 0\)/u)
+      assert.match(frame, /profile=profile-a/u)
+      if (scenario === 'enable-unknown') assert.match(frame, /Enable: outcome not confirmed/u)
+      else if (scenario === 'enable-refused') assert.match(frame, /IDENTITY_OR_OWNERSHIP_REFUSED/u)
+      else {
+        assert.match(frame, /unit-file-state=static/u)
+        assert.match(frame, /Linger could not be confirmed/u)
+        assert.match(frame, /No login enablement was established/u)
+      }
+    }
+    await key(h, ENTER)
+    assert.equal(calls.length, scenario === 'install-unknown' ? 1 : 2)
+    h.dispose()
+  },
+)
+
+test('runner shutdown after dispatched installation does not dispatch enable', async () => {
+  const abort = new AbortController()
+  const install = Promise.withResolvers<DaemonControlResult>()
+  const calls: ProfileDaemonAdminIntent[] = []
+  onTestFinished(() => install.resolve({ code: 3, stdout: '', stderr: '' }))
+  const h = setup({ remoteConfig: true, signal: abort.signal, daemonAdmin: {
+    profile: 'profile-a', platform: 'linux',
+    run: intent => { calls.push(intent); return install.promise },
+  } })
+  await h.remote!.ready
+  await openHostRows(h)
+  await key(h, 's')
+  await settle(h, 'Linux choices', frame => frame.includes('Keep current setup'))
+  for (let i = 0; i < 3; i++) await key(h, UP)
+  await key(h, ENTER)
+  await settle(h, 'install pending', frame => frame.includes('Applying daemon setup'))
+  assert.deepEqual(calls, [{ verb: 'install' }])
+  abort.abort()
+  install.resolve({ code: 0, stdout: 'profile=profile-a', stderr: '' })
+  const frame = await settle(h, 'reported partial result', text => text.includes('Enable: not attempted'))
+  assert.match(frame, /Install: completed \(code 0\)/u)
+  assert.equal(calls.length, 1)
+  h.dispose()
+})
+
+test('a short Setup requires the painted risk before it admits a visible management choice', async () => {
+  const calls: ProfileDaemonAdminIntent[] = []
+  const h = setup({ columns: 75, rows: 8, remoteConfig: true, daemonAdmin: {
+    profile: 'profile-a', platform: 'linux',
+    run: async intent => { calls.push(intent); return { code: 0, stdout: '', stderr: '' } },
+  } })
+  await h.remote!.ready
+  await openHostRows(h)
+  await key(h, 's')
+  await settle(h, 'Setup mounted', frame => frame.includes('Daemon setup'))
+  await key(h, '\x1b[F')
+  for (let i = 0; i < 3; i++) await key(h, UP)
+  assert.match(h.view(), /Install and enable user service/u)
+  await key(h, ENTER)
+  assert.equal(calls.length, 0, 'jumping to the candidate does not read the risk')
+  await key(h, '\x1b[H')
+  for (let i = 0; i < 5 && !h.view().includes('Confirm [Enter]'); i++) await key(h, '\x1b[6~')
+  assert.match(h.view(), /Confirm \[Enter\]/u, 'the same short viewport earns the grant by scrolling')
+  await key(h, ENTER)
+  await settle(h, 'setup completed', frame => frame.includes('Install: completed'))
+  assert.deepEqual(calls, [{ verb: 'install' }, { verb: 'enable' }])
   h.dispose()
 })
 
@@ -1176,7 +1369,14 @@ test('a queued Web next-start decision is fenced at the REAL Remote queue head',
 })
 
 test('a queued Backend decision is fenced at the REAL Remote queue head and records no follow-up', async () => {
-  const h = setup({ columns: 200, rows: 44, remoteConfig: true })
+  const adminCalls: ProfileDaemonAdminIntent[] = []
+  const h = setup({ columns: 200, rows: 44, remoteConfig: true, daemonAdmin: {
+    profile: 'profile-a', platform: 'darwin',
+    run: async intent => {
+      adminCalls.push(intent)
+      return { code: 0, stdout: 'profile=profile-a', stderr: 'existing definition preserved' }
+    },
+  } })
   await h.remote!.ready
   await openBackendChoice(h)
   await key(h, DOWN) // Direct -> Daemon
@@ -1196,29 +1396,37 @@ test('a queued Backend decision is fenced at the REAL Remote queue head and reco
   await settle(h, 'the Backend queue-head refusal', frame => /Could not save/u.test(frame))
   assert.equal(scalarCalls(h, 'tui-startup'), 0, 'the old A intent dispatched ZERO startup mutations against B')
   assert.deepEqual(h.backendTransitions(), [], 'a refused A decision records no exit transition')
-  assert.doesNotMatch(h.view(), /Install service|Not now/u, 'B matching A never earns the install follow-up')
+  assert.doesNotMatch(h.view(), /Daemon setup ·|Daemon works without installing/u, 'B matching A never earns the install follow-up')
 
   await key(h, ENTER) // fresh explicit Change against the current B row
   await key(h, DOWN)
   await key(h, ENTER)
-  await settle(h, 'the fresh Backend verification', frame => /\bSaved\b/u.test(frame))
+  await settle(h, 'the verified Backend setup suggestion', frame => /Daemon works without installing/u.test(frame))
   assert.equal(scalarCalls(h, 'tui-startup'), 1, 'exactly ONE startup mutation, by the fresh B intent')
   const call = h.remote!.calls().find(entry => entry.ns === 'tui-startup')!
   assert.equal(call.revision, 6)
   assert.equal(call.destination, 'B')
   assert.deepEqual(h.backendTransitions(), [undefined], 'the fresh verified direct→daemon clears the exit intent')
 
-  // The verified transition offers its ONE follow-up; dismiss it (zero admin IO).
-  await settle(h, 'the install follow-up', frame => /Optional OS supervision/u.test(frame))
-  await key(h, '\x1b')
-  await settle(h, 'the follow-up retirement', frame => !/Optional OS supervision/u.test(frame))
+  // Only an explicit setup confirmation reaches the local admin port; the
+  // verified save itself cannot install anything or dispatch a second write.
+  assert.equal(adminCalls.length, 0)
+  assert.match(h.view(), /> Later/u)
+  for (let i = 0; i < 3; i++) await key(h, UP)
+  assert.equal(adminCalls.length, 0)
+  await key(h, ENTER)
+  await settle(h, 'the setup result', frame => frame.includes('existing definition preserved'))
+  assert.deepEqual(adminCalls, [{ verb: 'install', autostart: true }])
+  assert.equal(scalarCalls(h, 'tui-startup'), 1)
+  await key(h, ENTER)
+  await settle(h, 'the follow-up retirement', frame => !/Daemon works without installing/u.test(frame) && /\bSaved\b/u.test(frame))
 
   // Confirming the CURRENT Daemon again is a verified no-op: no NEW follow-up
   // and no new transition intent.
   await key(h, ENTER)
   await key(h, ENTER)
   await settle(h, 'the same-value Backend verification', frame => /\bSaved\b/u.test(frame))
-  assert.doesNotMatch(h.view(), /Optional OS supervision|Install service|Not now/u,
+  assert.doesNotMatch(h.view(), /Daemon setup ·|Daemon works without installing/u,
     'a same-value save never repaints the follow-up')
   assert.deepEqual(h.backendTransitions(), [undefined], 'a same-value save records no new intent')
 
@@ -1234,6 +1442,7 @@ test('a queued Backend decision is fenced at the REAL Remote queue head and reco
   assert.equal(mutations.length, 3, 'three real B mutations: Daemon, same-value Daemon, Direct')
   assert.deepEqual(mutations.map(entry => entry.destination), ['B', 'B', 'B'])
   assert.deepEqual(mutations.at(-1)!.ops, [{ op: 'set', path: ['backend'], value: 'direct' }])
+  assert.equal(adminCalls.length, 1, 'same-value and reverse saves never manage the daemon')
   h.dispose()
 })
 
@@ -1310,7 +1519,7 @@ test('an accepted Backend write whose readback belongs to B is Could not confirm
   assert.match(h.diagnostics.join('\n'),
     /settings write.*field=startup-backend value=Daemon outcome=unverified/u,
     'the command owner keeps the accepted Backend write as unverified')
-  assert.doesNotMatch(h.view(), /Install service|Not now/u, 'B matching the request never earns the follow-up')
+  assert.doesNotMatch(h.view(), /Daemon setup ·|Daemon works without installing/u, 'B matching the request never earns the follow-up')
   assert.equal(scalarCalls(h, 'tui-startup'), 1, 'A is never replayed')
   h.dispose()
 })
@@ -1532,5 +1741,185 @@ test('a pending Web preference Back does not revive or replay after its late com
   assert.doesNotMatch(h.view(), /Settings · Host · Web UI/u, 'the retired page never revives')
   assert.equal(h.remote!.calls().filter(call => call.ns === 'pi-tui-web-preferences').length, 1,
     'late completion neither replays A nor issues a B write')
+  h.dispose()
+})
+
+
+// The Settings route is real; the native manager's command transport alone is
+// replaced. The actual controller writes and verifies the owned definition.
+test('manual Linux Setup installs and enables the bound profile without a backend write or Host action', async t => {
+  if (process.platform !== 'linux') t.skip('Linux systemd user-unit tests require Linux')
+  const life = testLifecycle({ after: t.onTestFinished })
+  const root = life.tempDir('daemon-setup-')
+  const accountHome = life.tempDir('daemon-setup-account-')
+  const profileDir = join(root, 'profiles', 'profile-a')
+  const packageRoot = join(root, 'package')
+  const anchorDir = join(root, 'anchor', 'node_modules', '@deepseek-ai', 'dsh')
+  mkdirSync(join(profileDir, 'node_modules', '@xmoon76'), { recursive: true })
+  mkdirSync(join(packageRoot, 'dist'), { recursive: true })
+  mkdirSync(anchorDir, { recursive: true })
+  writeFileSync(join(profileDir, 'package.json'), JSON.stringify({ name: 'profile-a' }))
+  writeFileSync(join(packageRoot, 'package.json'), JSON.stringify({ name: '@xmoon76/dsh-pi-tui', version: '0.5.9' }))
+  writeFileSync(join(packageRoot, 'dist', 'local-host.mjs'), 'export {}\n')
+  writeFileSync(join(packageRoot, 'dist', 'local-client.mjs'), 'export {}\n')
+  writeFileSync(join(anchorDir, 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh', version: '0.2.2-rc.5' }))
+  symlinkSync(packageRoot, join(profileDir, 'node_modules', '@xmoon76', 'dsh-pi-tui'), 'dir')
+  const profile = resolveDirectDaemonAdminProfile({
+    name: 'profile-a', dir: profileDir, home: root, installAnchor: join(anchorDir, 'package.json'),
+  })!
+  const scope = inspectInstalledProfileScope({
+    dshHome: profile.home, profileDir: profile.dir, packageRoot: profile.packageRoot, dshVersion: profile.dshVersion,
+  })
+  const unitDir = join(accountHome, '.config', 'systemd', 'user')
+  const unitName = buildUnitName(profile.name, scope.scopeId)
+  const calls: string[][] = []
+  let loaded = false
+  let enabled = false
+  const reloadEntered = Promise.withResolvers<void>()
+  const reload = Promise.withResolvers<void>()
+  onTestFinished(() => reload.resolve())
+  const systemctl = async (args: readonly string[]): Promise<SystemctlResult> => {
+    calls.push([...args])
+    let stdout = ''
+    if (args.includes('UnitPath')) stdout = unitDir
+    else if (args.includes('daemon-reload')) {
+      reloadEntered.resolve()
+      await reload.promise
+      loaded = true
+    }
+    else if (args.includes('enable')) enabled = true
+    else if (args.includes('show')) stdout = [
+      `LoadState=${loaded ? 'loaded' : 'not-found'}`, 'ActiveState=inactive',
+      `FragmentPath=${loaded ? join(unitDir, unitName) : ''}`,
+      'DropInPaths=', 'MainPID=0', `UnitFileState=${enabled ? 'enabled' : 'disabled'}`, '',
+    ].join('\n')
+    else assert.fail('Unexpected native operation: ' + args.join(' '))
+    return { kind: 'exited', code: 0, stdout, stderr: '' }
+  }
+  const admin = createProfileDaemonAdmin(profile, {
+    platform: 'linux', unitDir, systemctl,
+    lingerState: async () => 'no',
+    readRecord: () => { assert.fail('Setup must not read the Host record') },
+    authenticate: async () => { assert.fail('Setup must not authenticate a Host') },
+  })
+  const h = setup({ remoteConfig: true, daemonAdmin: admin })
+  await h.remote!.ready
+  await openHostRows(h)
+  await key(h, 's')
+  await settle(h, 'manual Setup', frame => frame.includes('Install and enable user service'))
+  assert.equal(calls.length, 0)
+  await key(h, ENTER) // Later, not a manager call
+  await settle(h, 'Setup dismissed', frame => !frame.includes('Daemon works without installing'))
+  assert.equal(calls.length, 0)
+  await key(h, 's')
+  await settle(h, 'reopened Setup', frame => frame.includes('Install and enable user service'))
+  await key(h, UP)
+  await key(h, UP)
+  await key(h, UP)
+  assert.equal(calls.length, 0, 'changing the candidate never dispatches')
+  await key(h, ENTER)
+  await reloadEntered.promise
+  assert.ok(calls.some(args => args.includes('daemon-reload')))
+  assert.equal(calls.filter(args => args.includes('enable')).length, 0, 'enable waits for the actual install result')
+  reload.resolve()
+  const frame = await settle(h, 'native installation and enablement result', text => text.includes('unit-file-state=enabled'))
+  assert.match(frame, /Linger is disabled/u)
+  assert.match(frame, /profile=profile-a/u)
+  assert.equal(inspectOwnedProfileUnit(scope, profile.name, unitDir).kind, 'owned')
+  assert.equal(calls.filter(args => args.includes('enable')).length, 1)
+  assert.ok(calls.every(args => !args.some(arg => ['start', 'stop', 'restart', '--now'].includes(arg))))
+  assert.equal(scalarCalls(h, 'tui-startup'), 0)
+  await key(h, ENTER) // Done, never a second commit
+  await settle(h, 'result dismissed', text => !text.includes('unit-file-state=enabled'))
+  assert.equal(calls.filter(args => args.includes('enable')).length, 1)
+  h.dispose()
+})
+
+test.each([
+  ['linux', 'install-only', 2, { verb: 'install' }],
+  ['darwin', 'autostart', 3, { verb: 'install', autostart: true }],
+  ['darwin', 'install-only', 2, { verb: 'install' }],
+  ['win32', 'autostart', 2, { verb: 'install', autostart: true }],
+] as const)('manual %s Setup %s dispatches only the selected operation', async (platform, _choice, up, intent) => {
+  const calls: ProfileDaemonAdminIntent[] = []
+  const h = setup({ remoteConfig: true, daemonAdmin: {
+    profile: 'profile-a', platform,
+    run: async request => {
+      calls.push(request)
+      return { code: 0, stdout: 'profile=profile-a\n', stderr: 'existing definition preserved\n' }
+    },
+  } })
+  await h.remote!.ready
+  await openHostRows(h)
+  await key(h, 's')
+  await settle(h, 'Setup choices', frame => frame.includes('Keep current setup'))
+  for (let i = 0; i < up; i++) await key(h, UP)
+  assert.deepEqual(calls, [])
+  await key(h, ENTER)
+  await settle(h, 'reported result', frame => frame.includes('existing definition preserved'))
+  assert.deepEqual(calls, [intent])
+  assert.equal(scalarCalls(h, 'tui-startup'), 0)
+  h.dispose()
+})
+
+test('an install refusal reports enable not attempted and cannot dispatch again from the result', async () => {
+  const calls: ProfileDaemonAdminIntent[] = []
+  const h = setup({ remoteConfig: true, daemonAdmin: {
+    profile: 'profile-a', platform: 'linux',
+    run: async request => {
+      calls.push(request)
+      return { code: 3, stdout: '', stderr: 'IDENTITY_OR_OWNERSHIP_REFUSED: foreign unit' }
+    },
+  } })
+  await h.remote!.ready
+  await openHostRows(h)
+  await key(h, 's')
+  await settle(h, 'Linux Setup', frame => frame.includes('Install and enable user service'))
+  for (let i = 0; i < 3; i++) await key(h, UP)
+  await key(h, ENTER)
+  const frame = await settle(h, 'install refusal', text => text.includes('Enable: not attempted'))
+  assert.match(frame, /IDENTITY_OR_OWNERSHIP_REFUSED/u)
+  await key(h, ENTER)
+  assert.deepEqual(calls, [{ verb: 'install' }])
+  h.dispose()
+})
+
+test('closing a pending Setup does not cancel its authorized Linux enable or repaint a successor visit', async () => {
+  const calls: ProfileDaemonAdminIntent[] = []
+  const install = Promise.withResolvers<DaemonControlResult>()
+  const enableEntered = Promise.withResolvers<void>()
+  const enable = Promise.withResolvers<DaemonControlResult>()
+  onTestFinished(() => {
+    install.resolve({ code: 3, stdout: '', stderr: '' })
+    enable.resolve({ code: 3, stdout: '', stderr: '' })
+  })
+  const h = setup({ remoteConfig: true, daemonAdmin: {
+    profile: 'profile-a', platform: 'linux',
+    run: request => {
+      calls.push(request)
+      if (request.verb === 'enable') { enableEntered.resolve(); return enable.promise }
+      return install.promise
+    },
+  } })
+  await h.remote!.ready
+  await openHostRows(h)
+  await key(h, 's')
+  await settle(h, 'Linux Setup', frame => frame.includes('Install and enable user service'))
+  for (let i = 0; i < 3; i++) await key(h, UP)
+  await key(h, ENTER)
+  await settle(h, 'pending install', frame => frame.includes('Applying daemon setup'))
+  await key(h, ENTER)
+  assert.deepEqual(calls, [{ verb: 'install' }])
+  await key(h, '\x1b')
+  await key(h, 's')
+  await settle(h, 'successor visit', frame => frame.includes('Keep current setup'))
+  h.remote!.advanceB(false, 7, { backend: { backend: 'daemon', revision: 6 } })
+  install.resolve({ code: 0, stdout: 'profile=profile-a', stderr: '' })
+  await enableEntered.promise
+  enable.resolve({ code: 0, stdout: 'unit-file-state=enabled', stderr: '' })
+  await h.vt.waitForRender()
+  assert.deepEqual(calls, [{ verb: 'install' }, { verb: 'enable' }])
+  assert.match(h.view(), /Keep current setup/u)
+  assert.doesNotMatch(h.view(), /unit-file-state=enabled/u)
   h.dispose()
 })

@@ -452,22 +452,17 @@ export interface ProgramResumeClientHandle {
   forReexec(): import('../client/program-resume/target.ts').ProgramResumeCapability | undefined
 }
 
-/**
- * The structural daemon-administration port the composition passes (M6 UX PR2).
- * Only the two EXPLICIT, user-authorized actions exist: install this Profile's
- * optional service, and — only on a confirmed whole-Host exit — stop this
- * Profile's Host. The result is the existing control plane's own result, so the
- * caller's success claim always rests on the manager/ownership post-proof.
- */
+/** The explicitly authorized local Profile management operations. */
+export type ProfileDaemonAdminIntent =
+  | { readonly verb: 'install'; readonly autostart?: true }
+  | { readonly verb: 'enable' }
+  | { readonly verb: 'stop' }
+
+/** Process-local capability; the native controller owns all management effects. */
 export interface ProfileDaemonAdminPort {
-  /** The exact official Profile identity these actions address. */
   readonly profile: string
-  /** Run ONE already-authorized management verb for {@link profile}. */
-  run(verb: 'install' | 'stop'): Promise<{
-    readonly code: number
-    readonly stdout: string
-    readonly stderr: string
-  }>
+  readonly platform: NodeJS.Platform
+  run(intent: ProfileDaemonAdminIntent): Promise<import('./remote-process/local-daemon-control.ts').DaemonControlResult>
 }
 
 /**

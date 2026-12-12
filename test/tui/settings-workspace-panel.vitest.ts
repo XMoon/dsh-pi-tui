@@ -4426,8 +4426,8 @@ const clickBarHint = (h: Harness, hint: string): void => {
 test('the Rows bar routes the real forward action: writable chooses, specialist opens', () => {
   const h = setup({ columns: 44, rows: 20, webUiPage: true, snapshot: () => forwardActionSnapshot() })
   openForwardRows(h, 'general')
-  assert.match(paintedBar(h), /Left back · Right choose · Back \[Esc\]/u,
-    'a writable row advertises its real Choose action')
+  assert.match(paintedBar(h), /Right choose · Setup \[S\] · Back \[Esc\]/u,
+    'the Backend row retains both independent actions and Back at 44 columns')
   assert.doesNotMatch(paintedBar(h), /Enter choose/u,
     'the dropped Enter half is absent; the painted Right half is the ONE target')
 
@@ -4527,9 +4527,10 @@ test('a Rows forward hint dropped for width publishes no pointer target', () => 
   const bar = lines.at(-1) ?? ''
   assert.doesNotMatch(bar, /Right (?:open|choose|details)|Enter (?:open|choose|details)/u,
     `the too-narrow bar drops the forward hint whole:\n${bar}`)
-  // The remaining bar cells are not a hidden forward target.
-  h.panel.onCellPress(4, lines.length - 1)
-  h.panel.onCellClick(4, lines.length - 1)
+  // Actual trailing padding, not the new painted Setup action, is inert.
+  assert.ok(bar.trimEnd().length < 30, 'the narrow bar has unpainted padding')
+  h.panel.onCellPress(29, lines.length - 1)
+  h.panel.onCellClick(29, lines.length - 1)
   assert.match(header(h), /Settings · Host · Rows/u)
   assert.doesNotMatch(plain(h, 30), /Choose value/u)
 })
