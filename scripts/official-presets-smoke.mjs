@@ -171,27 +171,72 @@ export function slashCompletionSnapshot(pane) {
   const candidates = []
   let popupVisible = false
   let noMatches = false
+  let selectedName
+  let selection
   for (let index = start; index < lines.length; index += 1) {
     const line = lines[index]
     // The vendored SelectList renders the selected row as `→ <label>` and an
     // unselected row as `  <label>`; the label is the bare command name.
-    const selected = /^\s*→\s+([A-Za-z][A-Za-z0-9_-]*)(?=\s|$)/u.exec(line)
-    const unselected = /^\s{2,}([A-Za-z][A-Za-z0-9_-]*)(?=\s{2,}|$)/u.exec(line)
-    const candidate = selected ?? unselected
-    if (candidate !== null) {
-      candidates.push(candidate[1])
-      popupVisible = true
-      continue
+    const selected = /^\s*→\s+(\S+)(?=\s|$)/u.exec(line)
+    const unselected = /^\s{2,}([^\s()]+)(?=\s{2,}|$)/u.exec(line)
+    if (selected !== null) selectedName = selected[1]
+    const counter = /^\s*\((\d+)\/(\d+)\)\s*$/u.exec(line)
+    if (counter !== null && selectedName !== undefined) {
+      selection = { index: Number(counter[1]), total: Number(counter[2]) }
+      break
     }
     if (line.includes('No matching commands')) {
       popupVisible = true
       noMatches = true
       continue
     }
+    const candidate = selected ?? unselected
+    if (candidate !== null) {
+      candidates.push(candidate[1])
+      popupVisible = true
+      continue
+    }
     if (popupVisible) break
     if (line.trim() !== '') break
   }
-  return { composerInput, popupVisible, candidates, noMatches }
+  return { composerInput, popupVisible, candidates, noMatches,
+    ...(selectedName === undefined ? {} : { selectedName }),
+    ...(selection === undefined ? {} : { selection }),
+  }
+}
+
+/**
+ * An empty slash prefix returns the full live command catalog. Unlike an
+ * empty /goal frame, its actual selected row proves provider settlement.
+ * SelectList exposes its selected index and total when it scrolls.
+ */
+export async function observeSettledSlashCatalog(tmux) {
+  const deadline = Date.now() + TIMEOUTS.command
+  const read = async (label, predicate) => {
+    let snapshot
+    await waitUntil(label, Math.max(0, deadline - Date.now()), () => {
+      if (!tmux.hasSession()) return false
+      snapshot = slashCompletionSnapshot(tmux.capturePane())
+      return snapshot.composerInput === '/' && snapshot.selectedName !== undefined && predicate(snapshot)
+    }, 'COMPAT_BOOT_FAILURE')
+    return snapshot
+  }
+  const first = await read('settled slash catalog', () => true)
+  if (first.selection === undefined) return first.candidates
+  const { total } = first.selection
+  const names = [first.selectedName]
+  let index = first.selection.index
+  // Read every selected row, waiting for its actual one-based position.
+  // Down wraps at the last row; no Enter or command execution.
+  while (names.length < total) {
+    const nextIndex = index === total ? 1 : index + 1
+    tmux.sendKey('Down')
+    const next = await read('next slash catalog row', snapshot =>
+      snapshot.selection?.index === nextIndex && snapshot.selection.total === total)
+    names.push(next.selectedName)
+    index = nextIndex
+  }
+  return names
 }
 
 const PRESET_DEGRADATION_PATTERNS = [
@@ -656,21 +701,31 @@ export async function smokeOfficialPresetMounts(
       }
       await clearComposerDraft('completion-positive-control')
 
-      // Same confirmed Session/PTY: the current preset's `/goal` candidate in
-      // the live composer popup. Standard/PTC expose it; Minimal does not.
-      // Only the draft is typed — `/goal` is never executed.
-      await typeComposerDraft('/goal', 'goal-completion')
+      // Minimal's zero-match result is an async popup close, not a distinct
+      // paint receipt. Prove absence from the settled full catalog in this
+      // SAME composer, then type /goal without executing it. The empty
+      // prefix returns every command; exact goal, if registered, must occur
+      // in that catalog and match its own name. No empty-frame timing guess.
       const shouldHaveGoal = presetId !== 'minimal'
+      let settledCatalog
+      if (!shouldHaveGoal) {
+        await typeComposerDraft('/', 'catalog-negative-control')
+        failureStage = 'command-catalog'
+        settledCatalog = await observeSettledSlashCatalog(tmux)
+        if (!settledCatalog.includes('new') || settledCatalog.includes('goal')) {
+          fail('COMPAT_BOOT_FAILURE', `official preset ${presetId} settled catalog mismatch: ${JSON.stringify(settledCatalog)}`)
+        }
+        await clearComposerDraft('catalog-negative-control')
+      }
+
+      await typeComposerDraft('/goal', 'goal-completion')
       failureStage = 'command-catalog'
       try {
-        await waitUntil(`official preset ${presetId} /goal composer`, TIMEOUTS.command, () => {
-          if (!tmux.hasSession()) return false
-          return slashCompletionSnapshot(tmux.capturePane()).composerInput === '/goal'
-        }, 'COMPAT_BOOT_FAILURE')
         if (shouldHaveGoal) {
           await waitUntil(`official preset ${presetId} /goal completion`, TIMEOUTS.command, () => {
             if (!tmux.hasSession()) return false
-            return slashCompletionSnapshot(tmux.capturePane()).candidates.includes('goal')
+            const snapshot = slashCompletionSnapshot(tmux.capturePane())
+            return snapshot.composerInput === '/goal' && snapshot.candidates.includes('goal')
           }, 'COMPAT_BOOT_FAILURE')
         }
       } catch (error) {
@@ -684,17 +739,12 @@ export async function smokeOfficialPresetMounts(
       if (goalSnapshot.candidates.includes('goal') !== shouldHaveGoal) {
         fail('COMPAT_BOOT_FAILURE', `official preset ${presetId} /goal completion mismatch (expected ${String(shouldHaveGoal)}): ${JSON.stringify(goalSnapshot)}`)
       }
-      if (!shouldHaveGoal && goalSnapshot.popupVisible && !goalSnapshot.noMatches && goalSnapshot.candidates.length > 0) {
-        fail('COMPAT_BOOT_FAILURE', `official preset ${presetId} painted a non-empty popup for the absent /goal command: ${JSON.stringify(goalSnapshot)}`)
-      }
       console.log(`OFFICIAL_PRESET_COMPLETION_EVIDENCE ${JSON.stringify({
         presetId,
         positiveControl: '/new',
         composerInput: goalSnapshot.composerInput,
-        popupVisible: goalSnapshot.popupVisible,
-        candidates: goalSnapshot.candidates,
-        noMatches: goalSnapshot.noMatches,
         expectGoal: shouldHaveGoal,
+        ...(shouldHaveGoal ? { candidates: goalSnapshot.candidates } : { settledCatalog }),
       })}`)
       await clearComposerDraft('goal-completion')
       await sendComposerLine('/exit', 'exit')

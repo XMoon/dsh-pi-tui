@@ -15,6 +15,7 @@ import {
   standardPromptAnswerVisible,
   standardPromptTimeoutDiagnostic,
   officialPresetStatusPainted,
+  observeSettledSlashCatalog,
   presetDegradationLine,
   slashCompletionSnapshot,
   smokeOfficialPresetMounts,
@@ -83,6 +84,7 @@ test('official preset slash completion snapshots read the live composer popup ra
     popupVisible: true,
     candidates: ['goal', 'goalx'],
     noMatches: false,
+    selectedName: 'goal',
   })
 
   const minimalPane = [
@@ -145,7 +147,37 @@ test('official preset slash completion snapshots read the live composer popup ra
     popupVisible: true,
     candidates: ['new', 'goal'],
     noMatches: false,
+    selectedName: 'new',
   })
+})
+
+test('settled slash catalog observation waits for the popup and visits a goal beyond its first page', async () => {
+  const identity = text => text
+  const names = ['new', 'settings', 'help', 'model', 'goal', 'exit']
+  const list = new SelectList(names.map(name => ({ value: name, label: name })), 3, {
+    selectedPrefix: identity, selectedText: identity, description: identity,
+    scrollInfo: identity, noMatch: identity,
+  })
+  let pending = true
+  let index = 0
+  const composer = '────────\n❯ /\n────────'
+  const tmux = {
+    hasSession: () => true,
+    capturePane: () => {
+      if (pending) {
+        pending = false
+        return composer
+      }
+      return [composer, ...list.render(80)].join('\n')
+    },
+    sendKey: key => {
+      assert.equal(key, 'Down')
+      assert.equal(pending, false)
+      list.setSelectedIndex(++index)
+    },
+  }
+  assert.deepEqual(await observeSettledSlashCatalog(tmux), names)
+  assert.equal(index, names.length - 1, 'the initial empty paint and partial page are not absence evidence')
 })
 
 test('official preset degradation diagnostics never count as a healthy mount', () => {
