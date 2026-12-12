@@ -735,7 +735,7 @@ export interface IndependentDaemonResult {
 }
 
 export interface IndependentDaemonRaceResult {
-  producers: IndependentDaemonResult[]
+  producers: Array<Pick<IndependentDaemonResult, 'exit' | 'stdout' | 'stderr' | 'stdoutBytes' | 'stderrBytes' | 'truncated'>>
   host: PublicDaemonHostFacts
   hosts: PublicDaemonHostFacts[]
   scope: IndependentDaemonScopeFacts

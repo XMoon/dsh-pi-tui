@@ -15456,10 +15456,13 @@ function assertIndependentPreviousHostTerminalAtCapture(host, label) {
   }
 }
 
-async function independentDaemonResult(producer, host, previousHost, extras = {}) {
+async function independentDaemonResult(producer, host, previousHost, race = false) {
   if (producer.command.truncated === true) {
     throw new Error(`${producer.label}: the bounded independent CLI output was truncated`)
   }
+  // A racing producer owns its CLI result, not a concurrent snapshot of
+  // the shared Scope. Observe the final Scope once both producers settle.
+  if (race) return producer.command
   const scope = await independentDaemonScopeFacts()
   assertNoLiveSurfaceClients(scope, producer.label)
   return {
@@ -15480,7 +15483,6 @@ async function independentDaemonResult(producer, host, previousHost, extras = {}
     previousHost: previousHost === undefined || previousHost === null ? null : publicDaemonHostFacts(previousHost),
     hosts: publicHosts.map(publicDaemonHostFacts),
     scope,
-    ...extras,
   }
 }
 
@@ -15549,19 +15551,18 @@ async function runIndependentDaemonProducer(producer, backend, options = {}) {
       host.identity = authentication.identity
       commitIndependentDaemonHost(producer, files)
     }
+    if (options.race === true) return await independentDaemonResult(producer, undefined, undefined, true)
     if (producer.verb === 'start') {
       if (producer.hostCandidate !== undefined) {
         return await independentDaemonResult(producer, producer.hostCandidate)
       }
-      if (options.race !== true) {
-        const warmHost = options.warmHost
-        if (warmHost !== undefined && exit.code === 0) {
-          await assertIndependentDaemonHostCurrent(warmHost, `${producer.label} warm reuse`)
-          return await independentDaemonResult(producer, warmHost)
-        }
-        if (exit.code === 0) {
-          throw new Error(`${producer.label}: a successful cold start captured no direct Host child`)
-        }
+      const warmHost = options.warmHost
+      if (warmHost !== undefined && exit.code === 0) {
+        await assertIndependentDaemonHostCurrent(warmHost, `${producer.label} warm reuse`)
+        return await independentDaemonResult(producer, warmHost)
+      }
+      if (exit.code === 0) {
+        throw new Error(`${producer.label}: a successful cold start captured no direct Host child`)
       }
       return await independentDaemonResult(producer, undefined)
     }
@@ -15690,7 +15691,9 @@ async function handleIndependentDaemonRaceStart() {
     if (failures.length > 0) {
       throw new AggregateError(
         failures.map(outcome => outcome.reason),
-        `INDEPENDENT_DAEMON_RACE_START: ${String(failures.length)} producer(s) failed`,
+        `INDEPENDENT_DAEMON_RACE_START: ${String(failures.length)} producer(s) failed: ${[left, right]
+          .filter(producer => producer.failure !== undefined)
+          .map(producer => `${producer.label}: ${redactText(producer.failure)}`).join(' | ')}`,
       )
     }
     const winners = publicHosts.filter(host => host.reclaimed !== true && host.winner === true)
