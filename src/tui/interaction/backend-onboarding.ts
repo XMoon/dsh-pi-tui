@@ -49,12 +49,18 @@ export class BackendOnboardingPanel implements Component, Focusable {
   private disposed = false
   private hasFocus = false
   readonly capturesViewportInput = true
+  private readonly options: BackendOnboardingOptions
+  private readonly requestRender: () => void
+  private readonly close: () => void
 
   constructor(
-    private readonly options: BackendOnboardingOptions,
-    private readonly requestRender: () => void,
-    private readonly close: () => void,
+    options: BackendOnboardingOptions,
+    requestRender: () => void,
+    close: () => void,
   ) {
+    this.options = options
+    this.requestRender = requestRender
+    this.close = close
     this.stage = options.stage
   }
 
