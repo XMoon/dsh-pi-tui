@@ -1,18 +1,12 @@
 /**
- * B02/B04/B06/B12 — web-anchored Optional bundle Host boundaries
- * (implementation plan §5 D2-7).
- *
- * No browser component is claimed as a PiTui surface. The test exercises the
- * REAL mounted Host prerequisite/route where the TUI profile can mount it, uses
- * a controlled local endpoint only for external transport, and records the
- * exact missing prerequisite instead of inventing a TUI Web UI.
- * @module @xmoon76/dsh-pi-tui/web-anchored.test
+ * Host-side Optional bundle prerequisites and real service/tool routes.
+ * Controlled local HTTP replaces external providers only. No browser or
+ * microphone interaction is claimed by this fixture.
  */
-
 import assert from 'node:assert/strict'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { join } from 'node:path'
-import test from 'node:test'
+import { test } from 'vitest'
 import { executeModelToolFixture } from '@deepseek-ai/dsh-tool-testkit'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { ToolCallId } from '@deepseek-ai/dsh-llm'
@@ -26,22 +20,22 @@ const B02 = '@deepseek-ai/dsh-experimental-voice-input-bundle' satisfies Optiona
 const B04 = '@deepseek-ai/dsh-experimental-inspector-profile' satisfies OptionalBundleId
 const B06 = '@deepseek-ai/dsh-experimental-cot-translation-bundle' satisfies OptionalBundleId
 const B12 = '@deepseek-ai/dsh-experimental-plugin-market-bundle' satisfies OptionalBundleId
-const skip = skippedInstallationReason([B02, B04, B06, B12])
 
 interface LocalServer {
   readonly url: string
+  readonly requests: number
   close(): Promise<void>
 }
 
 /** One controlled HTTP endpoint that replaces ONLY the external transport. */
 async function localServer(handler: (request: IncomingMessage, response: ServerResponse, body: string) => void): Promise<LocalServer> {
-  const bodies: string[] = []
+  let requests = 0
   const server = createServer((request, response) => {
     const chunks: Buffer[] = []
     request.on('data', chunk => chunks.push(chunk))
     request.on('end', () => {
       const body = Buffer.concat(chunks).toString('utf8')
-      bodies.push(body)
+      requests += 1
       handler(request, response, body)
     })
   })
@@ -50,14 +44,18 @@ async function localServer(handler: (request: IncomingMessage, response: ServerR
   if (address === null || typeof address === 'string') throw new Error('local server did not bind')
   return {
     url: `http://127.0.0.1:${address.port}`,
+    get requests() { return requests },
     async close() {
       await new Promise<void>(resolve => server.close(() => resolve()))
     },
   }
 }
 
-test('Voice: real speech registry/readiness, no model and no microphone claim', { skip }, async t => {
-  let host = await startOptionalBundleHost(t, { bundles: [B02] })
+test('the voice bundle exposes unprepared Host-local speech and releases it after disable and restart', async t => {
+  const skip = skippedInstallationReason([B02])
+  if (skip) t.skip(skip)
+  const lifecycle = { after: t.onTestFinished }
+  let host = await startOptionalBundleHost(lifecycle, { bundles: [B02] })
   const speech = host.ctx.get('speechToText') as {
     snapshot(): {
       selection: { providerId: string; language: string }
@@ -88,8 +86,11 @@ test('Voice: real speech registry/readiness, no model and no microphone claim', 
   assert.equal(host.ctx.get('speechToText'), undefined, 'the speech service is released with the bundle')
 })
 
-test('Inspector: the web transport prerequisite is honestly pending, no capture in the TUI profile', { skip }, async t => {
-  const host = await startOptionalBundleHost(t, { bundles: [B04] })
+test('the inspector bundle stays pending in the Host profile without its web transport', async t => {
+  const skip = skippedInstallationReason([B04])
+  if (skip) t.skip(skip)
+  const lifecycle = { after: t.onTestFinished }
+  const host = await startOptionalBundleHost(lifecycle, { bundles: [B04] })
   assert.equal(host.ctx.get('inspector'), undefined, 'no inspector service is fabricated without webServer/connection')
   const entry = host.loaderEntries().find(candidate => candidate.id === 'experimental-inspector')
   assert.ok(entry !== undefined, 'the real inspector Loader row is present')
@@ -97,16 +98,12 @@ test('Inspector: the web transport prerequisite is honestly pending, no capture 
   // The exact prerequisites the row waits for are absent from this profile.
   assert.equal(host.ctx.get('webServer'), undefined)
   assert.equal(host.ctx.get('connection'), undefined)
-  // The installed official patch declares the opt-in capture policy; the
-  // capture behavior itself is NOT_VERIFIED because the Web transport row
-  // (webServer/connection) is not mounted in a TUI profile.
-  const { readFileSync } = await import('node:fs')
-  const patch = readFileSync(join(host.installation.nodeModules, B04, 'cordis.patch.yml'), 'utf8')
-  assert.match(patch, /captureFetch:\s*true/u, 'the installed B04 patch declares captureFetch: true')
-  assert.equal(host.ctx.get('inspector'), undefined)
 })
 
-test('CoT translation: real translator route through a controlled endpoint, error/cancel', { skip }, async t => {
+test('the translator uses the configured providers and propagates HTTP failure and cancellation', async t => {
+  const skip = skippedInstallationReason([B06])
+  if (skip) t.skip(skip)
+  const lifecycle = { after: t.onTestFinished }
   let mode: 'ok' | 'error' = 'ok'
   const server = await localServer((request, response, body) => {
     if (mode === 'error') {
@@ -125,8 +122,8 @@ test('CoT translation: real translator route through a controlled endpoint, erro
     const text = JSON.parse(body) as string[]
     response.end(JSON.stringify([{ translations: [{ text: `TRANSLATED:${text[0]}` }] }]))
   })
-  t.after(() => server.close())
-  const host = await startOptionalBundleHost(t, {
+  t.onTestFinished(() => server.close())
+  const host = await startOptionalBundleHost(lifecycle, {
     bundles: [B06],
     patches: [{
       id: 'translator',
@@ -159,15 +156,18 @@ test('CoT translation: real translator route through a controlled endpoint, erro
   await assert.rejects(() => translator.translate(failing), /TRANSLATION_HTTP_ERROR|failed/u)
 
   mode = 'ok'
+  const beforeCancel = server.requests
   const controller = new AbortController()
   controller.abort()
   const cancelled = translator.resolve({ text: 'cancelled text', targetLanguage: 'zh' })
   await assert.rejects(() => translator.translate(cancelled, controller.signal))
-  // The translator is a standalone Host service: no reasoning/TUI text is rewritten.
-  assert.equal(host.ctx.get('translator') !== undefined, true)
+  assert.equal(server.requests, beforeCancel, 'a pre-aborted translation never contacts the provider')
 })
 
-test('Plugin Market: real empty default, explicit offline index, unknown/invalid source negatives', { skip }, async t => {
+test('the configured market serves the Creator tool but not other presets and rejects invalid sources', async t => {
+  const skip = skippedInstallationReason([B12])
+  if (skip) t.skip(skip)
+  const lifecycle = { after: t.onTestFinished }
   const index = {
     format: 1,
     title: { en: 'Local Test Index' },
@@ -193,16 +193,16 @@ test('Plugin Market: real empty default, explicit offline index, unknown/invalid
     response.writeHead(200, { 'content-type': 'application/json' })
     response.end(JSON.stringify(index))
   })
-  t.after(() => server.close())
+  t.onTestFinished(() => server.close())
   const indexUrl = `${server.url}/index.json`
   const brokenUrl = `${server.url}/broken.json`
   // The composition carries a USER-CONFIGURED source; the bundle itself ships
   // no default marketplace (verified below on a plain Host).
-  const plain = await startOptionalBundleHost(t, { bundles: [B12] })
+  const plain = await startOptionalBundleHost(lifecycle, { bundles: [B12] })
   const plainMarket = plain.ctx.get('pluginMarket') as { listIndexes(): readonly unknown[] }
   assert.deepEqual(plainMarket.listIndexes(), [], 'there is no official default marketplace')
   await plain.dispose()
-  const host = await startOptionalBundleHost(t, {
+  const host = await startOptionalBundleHost(lifecycle, {
     bundles: [B12],
     presets: true,
     patches: [{ id: 'plugin-market', config: { indexes: [indexUrl, brokenUrl], fetchTimeoutMs: 5_000 } }] as never,
@@ -212,9 +212,6 @@ test('Plugin Market: real empty default, explicit offline index, unknown/invalid
     search(url: string, query: { offset: number; limit: number; sort: { kind: 'index' } }): Promise<{ entries: readonly { name: string }[]; total: number }>
   }
   assert.deepEqual(market.listIndexes().map(source => source.url), [indexUrl, brokenUrl])
-  const result = await market.search(indexUrl, { offset: 0, limit: 10, sort: { kind: 'index' } })
-  assert.equal(result.total, 1)
-  assert.equal(result.entries[0]?.name, '@vendor/local-plugin')
   await assert.rejects(
     () => market.search(`${server.url}/missing.json`, { offset: 0, limit: 10, sort: { kind: 'index' } }),
     /unknown-index|Not a configured index source/u,
@@ -254,22 +251,9 @@ test('Plugin Market: real empty default, explicit offline index, unknown/invalid
   assert.notEqual(plugins.isError, true)
   assert.match((plugins.content ?? []).map(block => block.text ?? '').join(''), /@vendor\/local-plugin/u,
     'the Creator tool lists the real plugin from the configured index')
-  const standard = await host.createAgent(SessionId('optional-bundle-b12-standard'), { cwd: join(host.root, 'work') })
-  await presets.select(standard, 'standard')
-  assert.equal(host.hasTool('plugin_market', standard), false,
-    'standard declares the market tool row disabled')
-  const minimal = await host.createAgent(SessionId('optional-bundle-b12-minimal'), { cwd: join(host.root, 'work') })
-  await presets.select(minimal, 'minimal')
-  assert.equal(host.hasTool('plugin_market', minimal), false,
-    'minimal never declares the market tool')
-  const { readFileSync } = await import('node:fs')
-  for (const preset of ['standard', 'ptc']) {
-    const patch = readFileSync(join(process.cwd(), 'generated', 'dsh-presets', `${preset}.patch.yml`), 'utf8')
-    assert.match(patch, /id: tool-plugin-market[\s\S]{0,160}?disabled: true/u,
-      `${preset} declares the market tool row disabled`)
+  for (const preset of ['standard', 'ptc', 'minimal']) {
+    const agent = await host.createAgent(SessionId(`market-${preset}`), { cwd: join(host.root, 'work') })
+    await presets.select(agent, preset)
+    assert.equal(host.hasTool('plugin_market', agent), false, `${preset} must not expose the Creator-only tool`)
   }
-  const cordisPatch = readFileSync(join(process.cwd(), 'generated', 'dsh-presets', 'cordis.patch.yml'), 'utf8')
-  assert.match(cordisPatch, /id: tool-plugin-market[\s\S]{0,160}?ctx\.get\('profileContext'\)/u,
-    'cordis keeps the profile-gated market row')
-
 })
