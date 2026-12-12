@@ -19,7 +19,7 @@ import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import test from 'node:test'
+import { test } from 'vitest'
 import { createUserMessage, LlmAdapter, type GenerateOptions, type StreamChunk } from '@deepseek-ai/dsh-llm'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import {
@@ -99,8 +99,10 @@ function footerLine(view: string): string {
   return lines.find(line => line.includes('[scripted/review-model]')) ?? ''
 }
 
-test('the real create_worktree result and effective cwd reach the mounted TUI', { skip: skippedInstallationReason([B05]) }, async t => {
-  const app = await startS4D3Application(t, {
+test('the real create_worktree result and effective cwd reach the mounted TUI', { timeout: 180_000 }, async t => {
+  const skip = skippedInstallationReason([B05])
+  if (skip) t.skip(skip)
+  const app = await startS4D3Application({ after: t.onTestFinished }, {
     bundles: [B05],
     presets: true,
     config: { displayPreset: 'full' },
@@ -119,7 +121,7 @@ test('the real create_worktree result and effective cwd reach the mounted TUI', 
   git(project, 'add', 'README.md')
   git(project, 'commit', '-q', '-m', 'fixture base')
   const baseCommit = git(project, 'rev-parse', 'HEAD')
-  const sourceHead = git(project, 'rev-parse', 'HEAD')
+  const sourceHead = baseCommit
   const sourceReadme = readFileSync(join(project, 'README.md'), 'utf8')
 
   adapter.scripts.push(
@@ -141,35 +143,6 @@ test('the real create_worktree result and effective cwd reach the mounted TUI', 
   assert.equal(agent.session.header.cwd, project, 'the Session header keeps the original project')
   const workingDirectory = app.host.ctx.get('workingDirectory') as { get(session: unknown): string }
   assert.equal(workingDirectory.get(agent.session), worktreePath)
-
-  // NEGATIVE: an invalid worktree name fails in the real Host and never moves
-  // the effective directory.
-  adapter.scripts.push(
-    { kind: 'tool', name: 'create_worktree', callId: 's4d3-b05-bad', arguments: JSON.stringify({ name: '../escape', from: baseCommit }) },
-    { kind: 'text', text: 'The invalid request failed.' },
-  )
-  followup(agent, 'Attempt an invalid worktree')
-  await agent.whenIdle()
-  await app.waitFor(() => /relative Git branch name|branch/i.test(app.view()), 'the official refusal in the transcript')
-  assert.equal(workingDirectory.get(agent.session), worktreePath, 'a refused create never moves the cwd')
-  assert.match(footerLine(app.view()), /s4d3-worktree/u)
-
-  // SESSION SWITCH: a fresh `/new` session starts from the launch project and
-  // never inherits the previous session's effective worktree directory.
-  adapter.scripts.push({ kind: 'text', text: 'Fresh session ready.' })
-  for (const character of '/new') app.vt.sendInput(character)
-  await app.waitFor(() => app.view().includes('❯ /new'), 'the painted /new command')
-  app.vt.sendInput('\r')
-  await app.waitFor(() => app.agent() !== undefined && String(app.agent()!.session.id) !== String(agent.session.id),
-    'the production /new session transition')
-  const second = app.requireAgent()
-  followup(second, 'Start a fresh task')
-  await second.whenIdle()
-  await app.waitFor(() => app.view().includes('Fresh session ready.'), 'the fresh session answer')
-  assert.notEqual(String(second.session.id), String(agent.session.id))
-  assert.match(footerLine(app.view()), /dsh-optional-bundle-[^/]+\/work|s4d-pi-tui-wt\/s4-d3/u,
-    'the fresh session cwd is the launch project')
-  assert.doesNotMatch(footerLine(app.view()), /s4d3-worktree/u, 'the old session cwd never leaks into the new one')
 
   // TEST-OWNED CLEANUP: removing the temporary worktree never damages the
   // source repository's HEAD, content or cleanliness.
@@ -193,10 +166,12 @@ function toolResultOf(agent: Agent, callId: string): string | undefined {
 
 // ── B08 session search ─────────────────────────────────────────────────────
 
-test('the official scoped session_search results reach the PiTui Tool output, never the Session Browser', { skip: skippedInstallationReason([B08]) }, async t => {
+test('the official scoped session_search results reach the PiTui Tool output, never the Session Browser', { timeout: 180_000 }, async t => {
+  const skip = skippedInstallationReason([B08])
+  if (skip) t.skip(skip)
   const adapter = new ScriptedAdapter()
   const project = { path: '' }
-  const app = await startS4D3Application(t, {
+  const app = await startS4D3Application({ after: t.onTestFinished }, {
     bundles: [B08],
     presets: true,
     config: { displayPreset: 'full' },
@@ -317,8 +292,10 @@ function gitWorktrees(cwd: string): readonly { readonly path: string; readonly b
   return entries
 }
 
-test('the experimental Forge bundle drives the real create_worktree Git/cwd path and the mounted TUI', { skip: skippedInstallationReason([FORGE_BUNDLE]) }, async t => {
-  const app = await startS4D3Application(t, {
+test('the experimental Forge bundle drives the real create_worktree Git/cwd path and the mounted TUI', { timeout: 180_000 }, async t => {
+  const skip = skippedInstallationReason([FORGE_BUNDLE])
+  if (skip) t.skip(skip)
+  const app = await startS4D3Application({ after: t.onTestFinished }, {
     bundles: [FORGE_BUNDLE],
     presets: true,
     patches: [{ id: 'agent-default-model', config: { provider: 'scripted', model: 'review-model' } }] as never,

@@ -17,9 +17,10 @@
 
 import assert from 'node:assert/strict'
 import { join } from 'node:path'
-import test from 'node:test'
+import { test } from 'vitest'
 import { createUserMessage, LlmAdapter, type GenerateOptions, type StreamChunk } from '@deepseek-ai/dsh-llm'
 import type { Agent } from '@deepseek-ai/dsh-agent'
+import { readSurfaceCatalog } from '../../src/runtime/direct/surface-catalog.ts'
 import {
   skippedInstallationReason,
   type OptionalBundleId,
@@ -53,6 +54,7 @@ class ScriptedAdapter extends LlmAdapter {
   readonly titleRequests: string[] = []
   readonly roundScripts: Script[] = []
   readonly roundRequests: string[] = []
+  titleHeld = false
   holdTitle: Promise<void> | undefined
   releaseTitle: (() => void) | undefined
   holdRound: Promise<void> | undefined
@@ -69,10 +71,13 @@ class ScriptedAdapter extends LlmAdapter {
     const messages = JSON.stringify(options.messages)
     if (system.includes('Create a concise title')) {
       this.titleRequests.push(messages)
+      const response = this.titleResponses.shift() ?? 'Generated Title'
       if (this.holdTitle !== undefined) {
         const hold = this.holdTitle
         this.holdTitle = undefined
-        await Promise.race([
+        this.titleHeld = true
+        try {
+          await Promise.race([
           hold,
           new Promise<never>((_resolve, reject) => {
             const signal = options.signal
@@ -80,10 +85,13 @@ class ScriptedAdapter extends LlmAdapter {
             if (signal.aborted) reject(new Error('title aborted'))
             else signal.addEventListener('abort', () => reject(new Error('title aborted')), { once: true })
           }),
-        ])
+          ])
+        } finally {
+          this.titleHeld = false
+        }
       }
       options.signal?.throwIfAborted()
-      yield* textChunks(this.titleResponses.shift() ?? 'Generated Title')
+      yield* textChunks(response)
       return
     }
     // The CHILD prompt carries the immutable objective; the parent system
@@ -171,15 +179,17 @@ function captureOscTitles(t: { after(fn: () => void): void }): string[] {
   return writes
 }
 
-test('the real all-prompts title reaches the mounted TUI title/OSC, manual wins and a late A never paints B', { skip: skippedInstallationReason([B09]) }, async t => {
+test('the real all-prompts title reaches the mounted TUI title/OSC, manual wins and a late A never paints B', { timeout: 180_000 }, async t => {
+  const skip = skippedInstallationReason([B09])
+  if (skip) t.skip(skip)
   const adapter = new ScriptedAdapter()
-  const app = await startS4D3Application(t, {
+  const app = await startS4D3Application({ after: t.onTestFinished }, {
     bundles: [B09],
     presets: true,
     patches: [{ id: 'agent-default-model', config: { provider: 'scripted', model: 'review-model' } }] as never,
     prepareHost: host => { host.ctx.llm.registerAdapter(['scripted'], adapter) },
   })
-  const titles = captureOscTitles(t)
+  const titles = captureOscTitles({ after: t.onTestFinished })
   const titleService = app.host.ctx.get('sessionTitle') as {
     get(session: unknown): { title: string; source: { kind: string; provider?: string } } | undefined
   }
@@ -192,6 +202,12 @@ test('the real all-prompts title reaches the mounted TUI title/OSC, manual wins 
   assert.equal(titleService.get(first.session)?.source.provider, 'session-title-all-prompts-llm')
   assert.ok(titles.some(title => title.includes('\u001b]0;dsh · Alpha Project\u0007')),
     `the OSC 0 title projection is written: ${JSON.stringify(titles)}`)
+
+  adapter.titleResponses.push('Beta Project')
+  adapter.scripts.push({ kind: 'text', text: 'Beta work started.' })
+  await submitPrompt(app, 'Change the project topic to beta')
+  await app.waitFor(() => headerLine(app).includes('Beta Project'), 'the new provider title after a topic change')
+  assert.equal(titleService.get(first.session)?.source.provider, 'session-title-all-prompts-llm')
 
   // Manual `/title` keeps the official user-source precedence across turns.
   for (const character of '/title Manual Title') app.vt.sendInput(character)
@@ -215,14 +231,16 @@ test('the real all-prompts title reaches the mounted TUI title/OSC, manual wins 
   const held = app.requireAgent()
   const heldId = String(held.session.id)
   assert.notEqual(heldId, String(first.session.id), 'the first /new really created a separate session')
+  adapter.titleResponses.length = 0
+  adapter.titleResponses.push('Held Alpha Title')
   adapter.holdTitle = new Promise<void>(resolve => { adapter.releaseTitle = resolve })
   // A failed assertion must never strand the held title LLM stream; the
   // release is idempotent and runs on the success path too.
-  t.after(() => { adapter.releaseTitle?.() })
+  t.onTestFinished(() => { adapter.releaseTitle?.() })
   adapter.scripts.push({ kind: 'text', text: 'Held alpha start.' })
   await submitPrompt(app, 'Hold this title request')
   await app.waitFor(() => app.view().includes('Held alpha start.'), 'the held session turn')
-  await app.waitFor(() => adapter.titleRequests.some(messages => messages.includes('Hold this title request')),
+  await app.waitFor(() => adapter.titleHeld && adapter.titleRequests.some(messages => messages.includes('Hold this title request')),
     'the held title request')
   for (const character of '/new') app.vt.sendInput(character)
   await app.settle()
@@ -242,7 +260,8 @@ test('the real all-prompts title reaches the mounted TUI title/OSC, manual wins 
     "the replacement session's settled title")
   assert.notEqual(String(replacement.session.id), heldId)
   adapter.releaseTitle?.()
-  await new Promise<void>(resolve => setTimeout(resolve, 150))
+  await app.waitFor(() => !adapter.titleHeld, 'the old title request leaves its held stream')
+  await held.whenIdle()
   await app.settle()
   assert.ok(headerLine(app).includes('Replacement Title'), 'the old session late title never paints the current session')
   assert.ok(!headerLine(app).includes('Held Alpha Title'))
@@ -277,9 +296,11 @@ async function discoverBadge(app: S4D3Application): Promise<void> {
   await app.waitFor(() => app.view().includes(BADGE_PREFIX), 'the typed skill prefix')
 }
 
-test('the real badge Skill provider reaches the /skill surface in a skills-capable preset', { skip: skippedInstallationReason([B10]) }, async t => {
+test('the real badge Skill provider reaches the /skill surface in a skills-capable preset', { timeout: 180_000 }, async t => {
+  const skip = skippedInstallationReason([B10])
+  if (skip) t.skip(skip)
   const adapter = new ScriptedAdapter()
-  const app = await startS4D3Application(t, {
+  const app = await startS4D3Application({ after: t.onTestFinished }, {
     bundles: [B10],
     presets: true,
     presetId: 'standard',
@@ -341,9 +362,11 @@ test('the real badge Skill provider reaches the /skill surface in a skills-capab
   assert.doesNotMatch(restarted.view(), /dsh-badge/u, 'the disabled bundle no longer contributes the skill')
 })
 
-test('the minimal preset never gains a model skill tool (the human /skill surface stays provider-backed)', { skip: skippedInstallationReason([B10]) }, async t => {
+test('the minimal preset never gains a model skill tool (the human /skill surface stays provider-backed)', { timeout: 180_000 }, async t => {
+  const skip = skippedInstallationReason([B10])
+  if (skip) t.skip(skip)
   const adapter = new ScriptedAdapter()
-  const app = await startS4D3Application(t, {
+  const app = await startS4D3Application({ after: t.onTestFinished }, {
     bundles: [B10],
     presets: true,
     presetId: 'minimal',
@@ -355,10 +378,16 @@ test('the minimal preset never gains a model skill tool (the human /skill surfac
   await agent.whenIdle()
   assert.equal(app.host.hasTool('skill', agent), false, 'minimal declares no model skill tool')
   assert.equal(app.host.hasTool('skill', undefined), false, 'B10 is a provider, not a global model tool')
-  assert.equal(app.host.ctx.tools.schemas(agent).some(schema => schema.name === 'skill'), false)
   // Human slash completion is independent of the model's tool roster.
   await discoverBadge(app)
   await app.waitFor(() => app.view().includes('dsh-badge'), 'the provider-backed human skill completion')
+  // PTC is independently supported: use its actual scoped preset and human catalog.
+  const ptc = await app.host.createAgent('optional-badge-ptc' as never, { cwd: join(app.host.root, 'work') })
+  const presets = app.host.ctx.get('agentPresets') as { select(agent: unknown, preset: string): Promise<unknown> }
+  await presets.select(ptc, 'ptc')
+  assert.equal(app.host.hasTool('skill', ptc), true)
+  const catalog = await readSurfaceCatalog(ptc as never, new AbortController().signal, app.host.ctx as never)
+  assert.ok(catalog.skills.some(skill => skill.name === 'dsh-badge'))
 })
 
 // ── B11 Ralph ──────────────────────────────────────────────────────────────
@@ -390,9 +419,11 @@ function ralphReport(summary: string): Script {
   }
 }
 
-test('a real bounded Ralph round reaches the transcript/Activity UI as a foreground tool without a Job', { skip: skippedInstallationReason([B11]) }, async t => {
+test('a real bounded Ralph round reaches the transcript/Activity UI as a foreground tool without a Job', { timeout: 180_000 }, async t => {
+  const skip = skippedInstallationReason([B11])
+  if (skip) t.skip(skip)
   const adapter = new ScriptedAdapter()
-  const app = await startS4D3Application(t, {
+  const app = await startS4D3Application({ after: t.onTestFinished }, {
     bundles: [B11],
     presets: true,
     config: { displayPreset: 'full' },
@@ -405,7 +436,7 @@ test('a real bounded Ralph round reaches the transcript/Activity UI as a foregro
 
   adapter.roundScripts.push(ralphReport('one bounded round completed'))
   adapter.holdRound = new Promise<void>(resolve => { adapter.releaseRound = resolve })
-  t.after(() => { adapter.releaseRound?.() })
+  t.onTestFinished(() => { adapter.releaseRound?.() })
   adapter.scripts.push(
     { kind: 'tool', name: 'ralph', callId: 's4d3-b11-run', arguments: JSON.stringify({ objective: 'Report one completed round', maxRounds: 1 }) },
     { kind: 'text', text: 'Ralph completed.' },
@@ -438,7 +469,7 @@ test('a real bounded Ralph round reaches the transcript/Activity UI as a foregro
   adapter.holdRound = new Promise<void>(resolve => { adapter.releaseRound = resolve })
   // A failed assertion must not strand the held child; the release is
   // idempotent and the abort race below also settles it.
-  t.after(() => { adapter.releaseRound?.() })
+  t.onTestFinished(() => { adapter.releaseRound?.() })
   adapter.scripts.push(
     { kind: 'tool', name: 'ralph', callId: 's4d3-b11-cancel', arguments: JSON.stringify({ objective: 'Hold then cancel', maxRounds: 1 }) },
     { kind: 'text', text: 'Cancelled run settled.' },
@@ -466,8 +497,8 @@ test('a real bounded Ralph round reaches the transcript/Activity UI as a foregro
   'ralph has no durable Workflow run card; its Activity is the generic Tool/Working/Interrupted surface')
   assert.ok(!app.view().includes('Cancelled run settled.'),
     'the aborted turn never runs the following model script')
-  await new Promise<void>(resolve => setTimeout(resolve, 250))
-  assert.equal(workflowEvents.filter(event => event === 'end').length, 2, 'no duplicate workflow/end')
+  await agent.whenIdle()
   await app.waitFor(() => app.host.ctx.agents.list().length === 1, 'no orphan child Agent after the cancelled run')
+  assert.deepEqual(workflowEvents, ['start', 'end', 'start', 'end'], 'each real workflow has exactly one terminal event')
   assert.ok(!app.view().includes('[job]'), 'no phantom Job row is painted for Ralph')
 })
