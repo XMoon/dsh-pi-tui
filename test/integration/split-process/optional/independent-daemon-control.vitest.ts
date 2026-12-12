@@ -299,9 +299,9 @@ test('controls an independent Host through the installed daemon CLI without a se
     expect(historicalLogs.stdout).not.toContain('\u001b[31m')
     expect(readFileSync(logPath).equals(historicalBytes), 'the log read rewrote the raw source').toBe(true)
 
-    // A real cold start from stopped publishes a NEW generation; then one real
-    // restart proves the old exact kernel terminal and the new authenticated
-    // identity, with no overlapping live owner.
+    // A real cold start from stopped publishes a new generation. The separate
+    // concurrency case owns the actual restart transition while a second
+    // independent Profile is live; do not start another generation here.
     const restartedFromStopped = await scene.runIndependentDaemon('start')
     expect(restartedFromStopped.exit).toEqual({ code: 0, signal: null })
     assertNoManagementEntryPendingWarnings(restartedFromStopped, 'start from stopped')
@@ -309,33 +309,6 @@ test('controls an independent Host through the installed daemon CLI without a se
     expect(generationA.instanceId).not.toBe(coldHost.instanceId)
     expect(`${String(generationA.pid)}:${String(generationA.birth)}`)
       .not.toBe(`${String(coldHost.pid)}:${String(coldHost.birth)}`)
-
-    const restarted = await scene.runIndependentDaemon('restart')
-    expect(restarted.exit).toEqual({ code: 0, signal: null })
-    assertNoManagementEntryPendingWarnings(restarted, 'restart')
-    expect(statusFields(restarted.stdout).previous, 'restart previous field').toBe(String(generationA.instanceId).slice(0, 8))
-    const generationB = requireHost(restarted, 'restart')
-    const previous = restarted.previousHost
-    expect(previous, 'restart returned no previous Host').not.toBeNull()
-    expect(previous!.instanceId).toBe(generationA.instanceId)
-    expect(previous!.reclaimed).toBe(true)
-    expect(previous!.normalStop).toBe(true)
-    expect(previous!.terminalOutcome).toBe('restart-stopped')
-    expect(generationB.instanceId).not.toBe(generationA.instanceId)
-    expect(`${String(generationB.pid)}:${String(generationB.birth)}`)
-      .not.toBe(`${String(generationA.pid)}:${String(generationA.birth)}`)
-    expect(generationB.published).toBe(true)
-    expect(generationB.authenticatedAt).toBeTypeOf('string')
-    expect(restarted.scope.liveHosts, 'restart left an overlapping live Host').toEqual([
-      { pid: generationB.pid, birth: generationB.birth },
-    ])
-    expect(statusFields(restarted.stdout)).toMatchObject({
-      host: 'ready',
-      manager: 'process',
-      compatibility: 'compatible',
-      pid: String(generationB.pid),
-      instance: String(generationB.instanceId).slice(0, 8),
-    })
 
     const finalStop = await scene.runIndependentDaemon('stop')
     expect(finalStop.exit).toEqual({ code: 0, signal: null })
