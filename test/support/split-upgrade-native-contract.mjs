@@ -1420,7 +1420,7 @@ export async function runFixedDaemonVerb({ installation, verb, autostart, abortS
       fail('NATIVE_CONTRACT_INVALID', `unsupported daemon verb hook ${name}`)
     }
   }
-  // Simulated node:test runs may shorten the real grace windows; the
+  // Simulated tests may shorten the real grace windows; the
   // Supervisor never passes `timing`, so production always uses the constants.
   const windows = timing === undefined
     ? { deadlineMs: MANAGED_DAEMON_DEADLINES[action], termGraceMs: MANAGED_DAEMON_TERM_GRACE_MS, killGraceMs: MANAGED_DAEMON_KILL_GRACE_MS }

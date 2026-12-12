@@ -513,6 +513,5 @@ compatibility.
   are acceptable).
 - Background bash jobs may ignore the `workdir` parameter; prefix them with an
   explicit `cd <repo> && ...` when the checkout matters.
-- The node `--test` spec reporter is unreliable for the full suite; for full
-  acceptance use TAP and require `# fail 0`. The spec reporter is fine for a
-  single file or a small explicit list.
+- For the vendored fork's Node runner, use TAP for full-suite acceptance and
+  require `# fail 0`; ordinary suites use native Vitest results.
