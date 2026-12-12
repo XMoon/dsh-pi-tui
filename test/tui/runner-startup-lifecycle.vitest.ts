@@ -931,6 +931,10 @@ test('deferred-start exit retires nothing and disposes the surface only', async 
   fiber = await mountRunner(context, home, harness, {}, {})
   const app = probe.apps.at(-1)
   assert.ok(app, 'the production runner must create a TuiApp')
+  app.setDraft('')
+  ;(app as unknown as { actionDispatcher: { dispatch(action: string): boolean } }).actionDispatcher.dispatch('app.input.steer')
+  await settle()
+  assert.equal(harness.createdSessions.length, 0, 'an empty deferred steer must not create a Session')
   await fiber.dispose()
   fiber = undefined
   assert.deepEqual(harness.retirementEvents, [],

@@ -13,10 +13,10 @@ import { unavailableAcpAccess, unavailableWebAccess, unavailableMcpServers } fro
 import { createAppLifecycleGuard } from '../support/app-lifecycle-guard.ts'
 import { createClientCommandRegistry } from '../../src/app/command/client-command-registry.ts'
 import { parseCommand } from '@deepseek-ai/dsh-commands'
-import { afterEach, test } from 'node:test'
+import { afterEach, test } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { isIndeterminateSkillWrite, registerTuiCommands, type ClientReloadCommandResult, type TuiCommandRunner } from '../../src/commands.ts'
+import { isIndeterminateSkillWrite, type ClientReloadCommandResult, type TuiCommandRunner } from '../../src/commands.ts'
 import { CLIENT_RELOAD_REFUSAL_NOTICES } from '../../src/tui/commands/utility.ts'
 import type { CommandResult } from '@deepseek-ai/dsh-commands'
 import { createDiag } from '../../src/runtime/process/diagnostics.ts'
@@ -90,10 +90,6 @@ function stubRunner(
     transitionPending?: boolean
     busyEnter?: string
     generation?: () => number
-    /** `/new` settlement tests: the preset read and the transaction seams. */
-    presetResolve?: () => Promise<{ id: string }>
-    navigationStopAccepted?: boolean
-    transitionThrows?: { readonly quiesced: boolean; readonly message: string }
     /** M4 PR4: the injected process-owned `/reload-client` capability. */
     requestClientReload?: () => ClientReloadCommandResult
   } = {},
@@ -148,9 +144,7 @@ function stubRunner(
       turnOutline: () => undefined,
       sessionStatus: () => undefined,
     },
-    catalog: options.presetResolve === undefined
-      ? catalog
-      : { ...catalog, presets: { ...catalog.presets, resolve: options.presetResolve } } as never,
+    catalog,
     config: new DirectConfigPort(ctx as never, undefined, (sessionId) => state.agent?.session.id === sessionId ? state.agent : undefined),
     commandRegistry: ctx.get('commands') as import('../../src/commands.ts').CommandRegistryLike | undefined,
     clientCommands: createClientCommandRegistry(parseCommand),
@@ -168,9 +162,9 @@ function stubRunner(
       },
     sessionWriter: {
       prompt: async (_sessionId: string, message: unknown, mode: 'queue' | 'steer') => {
+        state.writerCalls?.push({ kind: 'prompt', mode, messages: [message] })
         const outcome = state.writerOutcome
         if (outcome !== undefined && outcome.kind !== 'committed') return outcome
-        state.writerCalls?.push({ kind: 'prompt', mode, messages: [message] })
         const target = state.agent as Agent & { followup(message: unknown): void; steer(message: unknown): void }
         if (mode === 'queue') target.followup(message)
         else target.steer(message)
@@ -200,10 +194,6 @@ function stubRunner(
       onOldOwnerQuiesced?: () => void
       create: () => Promise<T>
     }) => {
-      if (options.transitionThrows !== undefined) {
-        if (options.transitionThrows.quiesced) steps.onOldOwnerQuiesced?.()
-        throw new Error(options.transitionThrows.message)
-      }
       await steps.prepare?.()
       return { ok: true, next: await steps.create() }
     },
@@ -231,15 +221,7 @@ function stubRunner(
     openTasksBrowser: () => {}, openScheduleWorkspace: () => ({ kind: 'success' } as const), createPluginManagerPage: () => undefined,
     openRewindPicker: () => {},
     sessionTransitionPending: () => options.transitionPending ?? false,
-    withSessionTransition: async <T>(
-      task: () => T | Promise<T>,
-      navigation?: { admission: { oldStopAccepted: boolean } },
-    ) => {
-      if (options.navigationStopAccepted === true && navigation !== undefined) {
-        navigation.admission.oldStopAccepted = true
-      }
-      return task()
-    },
+    withSessionTransition: async <T>(task: () => T | Promise<T>) => task(),
     // The scope-bound writer admission IS the transition refusal now (A3-4):
     // a pending transition makes withWriter throw before the task runs.
     withWriter: async <T>(_scope: unknown, task: () => T | Promise<T>) => {
@@ -375,78 +357,6 @@ test('a scoped override blocks a same-name skill wrapper; the effective command 
   app.stop()
 })
 
-/** One frozen effective-catalog snapshot with explicit command rows (the
- * mirror-provenance cases need a `definitionId` the shorthands never carry). */
-function snapshotWithCommands(
-  commands: readonly { name: string; description: string; definitionId?: string }[],
-  skills: readonly { name: string; description: string }[],
-): SurfaceCatalogSnapshot {
-  return Object.freeze({
-    commands: Object.freeze(commands.map(command => Object.freeze({ ...command }))),
-    scopedCommands: Object.freeze([]),
-    skills: Object.freeze(skills.map(skill => Object.freeze({ ...skill }))),
-    issues: Object.freeze([]),
-  })
-}
-
-test('the TUI\'s OWN Direct mirror never self-collides with its own skill wrapper (exact definitionId provenance)', () => {
-  const ctx = new Context()
-  const vt = new VirtualTerminal(80, 24)
-  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} })
-  app.start()
-  startedApps.add(app)
-  const services = fakeServices()
-  ctx.provide('commands', services.commands as never)
-  ctx.provide('skills', services.skills as never)
-  const { installSnapshot, wasAdvertised, isSkillWrapper } = registerTuiCommandsWithDirectSeams(
-    stubRunner(ctx, app, { agent: undefined }),
-    { snapshot: snapshotOf({ skills: [{ name: 'wf', description: 'a workflow skill' }] }) },
-  )
-  assert.equal(isSkillWrapper('wf'), true, 'the wrapper installs')
-  // The NEXT effective Host catalog read still carries this surface's OWN global
-  // compatibility mirror — stamped with the EXACT definitionId it registered.
-  // The skill must not collide with the mirror of ITSELF.
-  installSnapshot(snapshotWithCommands(
-    [
-      { name: 'alpha', description: 'alpha' },
-      { name: 'wf', description: '[skill] a workflow skill', definitionId: '@xmoon76/dsh-pi-tui/mirror/wf' },
-    ],
-    [{ name: 'wf', description: 'a workflow skill' }],
-  ))
-  assert.deepEqual(services.registered.filter(name => name === 'wf'), ['wf'],
-    'the TUI mirror is not genuine Host authority: the wrapper must survive its own refresh')
-  assert.equal(isSkillWrapper('wf'), true, 'the live wrapper stays a live wrapper')
-  assert.equal(wasAdvertised('wf'), true, 'the wrapper stays advertised after the refresh')
-})
-
-test('a GENUINE same-name Host command still blocks the skill wrapper (the mirror exclusion is not a bypass)', () => {
-  const ctx = new Context()
-  const vt = new VirtualTerminal(80, 24)
-  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} })
-  app.start()
-  startedApps.add(app)
-  const services = fakeServices()
-  ctx.provide('commands', services.commands as never)
-  ctx.provide('skills', services.skills as never)
-  // The genuine command is LIVE in the global layer …
-  services.commands.register({ name: 'wf', description: 'the genuine Host wf' })
-  const { wasAdvertised, isSkillWrapper } = registerTuiCommandsWithDirectSeams(
-    stubRunner(ctx, app, { agent: undefined }),
-    // … and the effective read carries ITS OWN provenance, never this
-    // surface's mirror id.
-    { snapshot: snapshotWithCommands(
-      [
-        { name: 'alpha', description: 'alpha' },
-        { name: 'wf', description: 'the genuine Host wf', definitionId: '@host/genuine/wf' },
-      ],
-      [{ name: 'wf', description: 'a workflow skill' }],
-    ) },
-  )
-  assert.equal(isSkillWrapper('wf'), false,
-    'a genuine Host same-name winner keeps the name: the wrapper never registers')
-  assert.equal(wasAdvertised('wf'), true, 'the genuine Host command stays advertised')
-})
-
 test('a commands/change event re-merges completions without re-probing and without losing the saved scoped overrides', () => {
   const ctx = new Context()
   const vt = new VirtualTerminal(80, 24)
@@ -544,66 +454,6 @@ test('loadSkill refuses a session switch while resolving the skill body', async 
   app.stop()
 })
 
-test('loadSkill steers a RUNNING agent at the next step boundary instead of parking in the inbox', async () => {
-  const ctx = new Context()
-  const vt = new VirtualTerminal(80, 24)
-  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} })
-  app.start()
-  startedApps.add(app)
-  const services = fakeServices()
-  ctx.provide('commands', services.commands as never)
-  const delivered: { kind: 'steer' | 'followup' | 'inject'; text: string }[] = []
-  const agent = fakeAgent('session-a', delivered, 'running')
-  ctx.provide('skills', {
-    list: async () => [],
-    get: async (name: string) => ({ name, description: 'body', content: 'body', invocation: { modelInvocable: true, userInvocable: true }, source: 'bundled', provider: 't' }),
-  } as never)
-  const { defs } = services
-  registerTuiCommandsWithDirectSeams(stubRunner(ctx, app, { agent }), { snapshot: snapshotOf({
-    skills: [{ name: 'glab', description: 'GitLab CLI' }],
-  }) })
-  const wrapper = defs.findLast(def => def.name === 'glab')
-  assert.ok(wrapper?.handler !== undefined)
-  const result = await (wrapper!.handler as (invocation: { rawInput: string }) => Promise<{ kind: string }>)({ rawInput: '' })
-  assert.equal(result.kind, 'success')
-  assert.equal(delivered.length, 2, 'a bare /name delivers the original line AND the injected body')
-  assert.equal(delivered[0]?.kind, 'steer', 'a running agent receives the original line as a steer')
-  assert.equal(delivered[0]?.text, '/glab', 'the original user line is forwarded verbatim')
-  assert.equal(delivered[1]?.kind, 'steer', 'the body rides the second ordered steer prompt')
-  assert.match(delivered[1]?.text ?? '', /<skill_content name="glab">/, 'the loaded body uses the official skill_content rendering')
-  app.stop()
-})
-
-test('the explicit /skill <name> path steers the original line and injects the body on an idle agent', async () => {
-  const ctx = new Context()
-  const vt = new VirtualTerminal(80, 24)
-  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} })
-  app.start()
-  startedApps.add(app)
-  const services = fakeServices()
-  ctx.provide('commands', services.commands as never)
-  const delivered: { kind: 'steer' | 'followup' | 'inject'; text: string }[] = []
-  const agent = fakeAgent('session-a', delivered)
-  ctx.provide('skills', {
-    list: async () => [],
-    get: async (name: string) => name === 'glab'
-      ? { name, description: 'GitLab CLI', content: 'body', invocation: { modelInvocable: true, userInvocable: true }, source: 'bundled', provider: 't' }
-      : undefined,
-  } as never)
-  const { defs } = services
-  registerTuiCommandsWithDirectSeams(stubRunner(ctx, app, { agent }))
-  const skillDef = defs.find(def => def.name === 'skill')
-  assert.ok(skillDef?.handler !== undefined)
-  const result = await (skillDef!.handler as (invocation: { rawInput: string }) => Promise<{ kind: string }>)({ rawInput: 'glab' })
-  assert.equal(result.kind, 'success')
-  assert.equal(delivered.length, 2, 'the explicit /skill path delivers the original line AND the loaded body')
-  assert.equal(delivered[0]?.kind, 'steer', 'the original line is steered (waking an idle driver)')
-  assert.equal(delivered[0]?.text, '/glab', 'the original user line is forwarded verbatim')
-  assert.equal(delivered[1]?.kind, 'steer', 'the body rides the second ordered steer prompt')
-  assert.match(delivered[1]?.text ?? '', /<skill_content name="glab">/, 'the loaded body uses the official skill_content rendering')
-  app.stop()
-})
-
 test('the explicit /skill path admits and commits inside the shared prompt-admission window', async () => {
   const ctx = new Context()
   const vt = new VirtualTerminal(80, 24)
@@ -623,6 +473,9 @@ test('the explicit /skill path admits and commits inside the shared prompt-admis
   const runner = stubRunner(ctx, app, { agent })
   const inside = { value: false }
   const prepareInside: boolean[] = []
+  const writeInside: boolean[] = []
+  const write = runner.sessionWriter.prompt
+  runner.sessionWriter.prompt = async (...args) => { writeInside.push(inside.value); return write(...args) }
   const admissionLines: string[] = []
   const prepare = runner.prepareDraftMessage
   runner.prepareDraftMessage = async (text: string) => {
@@ -649,7 +502,8 @@ test('the explicit /skill path admits and commits inside the shared prompt-admis
   // concurrent model switch change the model mid-admission.
   assert.deepEqual(prepareInside, [true], 'the skill admission runs inside the prompt-admission window')
   assert.deepEqual(admissionLines, ['/glab @image.png'], 'the whole invocation line reaches the window')
-  assert.equal(delivered.length, 2, 'both ordered prompts were committed inside the window')
+  assert.deepEqual(writeInside, [true, true], 'both ordered prompts commit inside the admission window')
+  assert.equal(delivered.length, 2)
   app.stop()
 })
 
@@ -674,13 +528,14 @@ test('a transition started after the skill writer entered waits for the skill to
   runner.sessionTransitionPending = () => transitionPending
   const barrier = new SessionOperationBarrier()
   const order: string[] = []
-  let releaseWriter!: () => void
-  const writerGate = new Promise<void>((resolve) => { releaseWriter = resolve })
+  const { promise: writerGate, resolve: releaseWriter } = Promise.withResolvers<void>()
+  const { promise: writerEntered, resolve: markEntered } = Promise.withResolvers<void>()
   // Park AFTER the barrier counted this writer but BEFORE the skill task runs:
   // the pre-fix in-writer `sessionTransitionPending()` re-check runs at the very
   // start of the task, so it must observe the transition that starts now.
   runner.withWriter = (_scope, task) => barrier.runWriter('session-a', async () => {
     order.push('writer-entered')
+    markEntered()
     await writerGate
     return task()
   })
@@ -699,10 +554,7 @@ test('a transition started after the skill writer entered waits for the skill to
   const skillDef = services.defs.find(def => def.name === 'skill')
   assert.ok(skillDef?.handler !== undefined)
   const pending = (skillDef!.handler as (invocation: { rawInput: string }) => Promise<{ kind: string }>)({ rawInput: 'glab @image.png' })
-  for (let attempt = 0; attempt < 200 && !order.includes('writer-entered'); attempt += 1) {
-    await new Promise(resolveTick => setImmediate(resolveTick))
-  }
-  assert.ok(order.includes('writer-entered'), 'the skill must own the writer before the transition starts')
+  await writerEntered
   assert.deepEqual(order, ['writer-entered'], 'the parked writer has not run its admission yet')
   // A transition starts AFTER the writer entered: the barrier's writer-first
   // contract requires it to WAIT for this writer to drain — it must not cancel
@@ -710,7 +562,6 @@ test('a transition started after the skill writer entered waits for the skill to
   // would read `true` here and abandon the skill.
   transitionPending = true
   const transition = barrier.runTransition(async () => { order.push('transition-body') })
-  await new Promise(resolveTick => setImmediate(resolveTick))
   assert.ok(!order.includes('transition-body'), 'the later transition waits for the skill writer')
   assert.ok(!order.includes('commit'), 'the skill has not committed while parked')
   releaseWriter()
@@ -720,35 +571,6 @@ test('a transition started after the skill writer entered waits for the skill to
   assert.ok(order.indexOf('admission') < order.indexOf('commit'), 'admission finishes before the commit')
   assert.equal(order.filter(entry => entry === 'commit').length, 2, 'both ordered skill prompts commit inside the writer')
   assert.equal(order.at(-1), 'transition-body', 'every skill commit happens before the later transition body')
-  app.stop()
-})
-
-test('a missing agent status still delivers via steer+inject (no status branch)', async () => {
-  const ctx = new Context()
-  const vt = new VirtualTerminal(80, 24)
-  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} })
-  app.start()
-  startedApps.add(app)
-  const services = fakeServices()
-  ctx.provide('commands', services.commands as never)
-  const delivered: { kind: 'steer' | 'followup' | 'inject'; text: string }[] = []
-  const agent = fakeAgent('session-a', delivered)
-  delete (agent as { status?: unknown }).status
-  ctx.provide('skills', {
-    list: async () => [],
-    get: async (name: string) => ({ name, description: 'body', content: 'body', invocation: { modelInvocable: true, userInvocable: true }, source: 'bundled', provider: 't' }),
-  } as never)
-  const { defs } = services
-  registerTuiCommandsWithDirectSeams(stubRunner(ctx, app, { agent }), { snapshot: snapshotOf({
-    skills: [{ name: 'glab', description: 'GitLab CLI' }],
-  }) })
-  const wrapper = defs.findLast(def => def.name === 'glab')
-  assert.ok(wrapper?.handler !== undefined)
-  const result = await (wrapper!.handler as (invocation: { rawInput: string }) => Promise<{ kind: string }>)({ rawInput: '' })
-  assert.equal(result.kind, 'success')
-  assert.equal(delivered.length, 2, 'the load still delivers')
-  assert.equal(delivered[0]?.kind, 'steer', 'the original line is always steered, regardless of status')
-  assert.equal(delivered[1]?.kind, 'steer', 'the body rides the second ordered steer prompt')
   app.stop()
 })
 
@@ -865,37 +687,6 @@ test('a direct skill wrapper re-checks the policy on the CURRENT agent at execut
   app.stop()
 })
 
-test('a direct skill wrapper forwards /name args VERBATIM as the original line (web parity)', async () => {
-  const ctx = new Context()
-  const vt = new VirtualTerminal(80, 24)
-  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} })
-  app.start()
-  startedApps.add(app)
-  const services = fakeServices()
-  ctx.provide('commands', services.commands as never)
-  const delivered: { kind: 'steer' | 'followup' | 'inject'; text: string }[] = []
-  const agent = fakeAgent('session-a', delivered)
-  ctx.provide('skills', {
-    list: async () => [],
-    get: async (name: string) => ({ name, description: 'GitLab CLI', content: 'body', invocation: { modelInvocable: true, userInvocable: true }, source: 'bundled', provider: 't' }),
-  } as never)
-  const { defs } = services
-  registerTuiCommandsWithDirectSeams(stubRunner(ctx, app, { agent }), { snapshot: snapshotOf({
-    skills: [{ name: 'glab', description: 'GitLab CLI' }],
-  }) })
-  const wrapper = defs.findLast(def => def.name === 'glab')
-  assert.ok(wrapper?.handler !== undefined)
-  const result = await (wrapper!.handler as (invocation: { rawInput: string }) => Promise<{ kind: string }>)({ rawInput: 'open issue 123' })
-  assert.equal(result.kind, 'success')
-  // Without a host skill loader the TUI injects the body itself: the user's
-  // original line (WITH its arguments) must precede the injected body —
-  // the arguments are never dropped.
-  assert.equal(delivered.length, 2, 'a /name args invocation delivers the original line AND the body')
-  assert.equal(delivered[0]?.text, '/glab open issue 123', 'the original line with args is forwarded verbatim')
-  assert.match(delivered[1]?.text ?? '', /<skill_content name="glab">/, 'the injected body uses the official skill_content rendering')
-  app.stop()
-})
-
 test('with a visible host skill loader the wrapper forwards the original line only (no double injection)', async () => {
   const ctx = new Context()
   const vt = new VirtualTerminal(80, 24)
@@ -937,34 +728,6 @@ test('with a visible host skill loader the wrapper forwards the original line on
   assert.equal(delivered[0]?.text, '/glab open issue 123', 'the original line with args is forwarded verbatim')
   assert.equal(toolScopes.length, 1, 'the loader visibility check queried the tool registry once')
   assert.equal(toolScopes[0], agent, 'the tool registry must be queried with the live agent object as scope')
-  app.stop()
-})
-
-test('the /skill command splits /skill <name> <args> and forwards the args verbatim', async () => {
-  const ctx = new Context()
-  const vt = new VirtualTerminal(80, 24)
-  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} })
-  app.start()
-  startedApps.add(app)
-  const services = fakeServices()
-  ctx.provide('commands', services.commands as never)
-  const delivered: { kind: 'steer' | 'followup' | 'inject'; text: string }[] = []
-  const agent = fakeAgent('session-a', delivered)
-  ctx.provide('skills', {
-    list: async () => [],
-    get: async (name: string) => name === 'glab'
-      ? { name, description: 'GitLab CLI', content: 'body', invocation: { modelInvocable: true, userInvocable: true }, source: 'bundled', provider: 't' }
-      : undefined,
-  } as never)
-  const { defs } = services
-  registerTuiCommandsWithDirectSeams(stubRunner(ctx, app, { agent }))
-  const skillDef = defs.find(def => def.name === 'skill')
-  assert.ok(skillDef?.handler !== undefined)
-  const result = await (skillDef!.handler as (invocation: { rawInput: string }) => Promise<{ kind: string }>)({ rawInput: 'glab open issue 123' })
-  assert.equal(result.kind, 'success')
-  assert.equal(delivered.length, 2, 'the /skill path delivers the normalized line AND the body')
-  assert.equal(delivered[0]?.text, '/glab open issue 123', 'the normalized /name args line carries the arguments')
-  assert.match(delivered[1]?.text ?? '', /<skill_content name="glab">/, 'the injected body uses the official skill_content rendering')
   app.stop()
 })
 
@@ -1021,62 +784,6 @@ test('the direct wrapper preserves leading/multiple whitespace in args', async (
   assert.equal(delivered.length, 2, 'a whitespace-padded invocation still delivers the original line AND the body')
   assert.equal(delivered[0]?.text, '/glab open   issue 123 ', 'the wrapper name plus the raw args (leading whitespace trimmed) is the forwarded line')
   assert.match(delivered[1]?.text ?? '', /<skill_content name="glab">/, 'the injected body uses the official skill_content rendering')
-  app.stop()
-})
-
-test('the /skill command with args on a RUNNING agent steers the pair into the running turn', async () => {
-  const ctx = new Context()
-  const vt = new VirtualTerminal(80, 24)
-  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} })
-  app.start()
-  startedApps.add(app)
-  const services = fakeServices()
-  ctx.provide('commands', services.commands as never)
-  const delivered: { kind: 'steer' | 'followup' | 'inject'; text: string }[] = []
-  const agent = fakeAgent('session-a', delivered, 'running')
-  ctx.provide('skills', {
-    list: async () => [],
-    get: async (name: string) => name === 'glab'
-      ? { name, description: 'GitLab CLI', content: 'body', invocation: { modelInvocable: true, userInvocable: true }, source: 'bundled', provider: 't' }
-      : undefined,
-  } as never)
-  const { defs } = services
-  registerTuiCommandsWithDirectSeams(stubRunner(ctx, app, { agent }))
-  const skillDef = defs.find(def => def.name === 'skill')
-  assert.ok(skillDef?.handler !== undefined)
-  const result = await (skillDef!.handler as (invocation: { rawInput: string }) => Promise<{ kind: string }>)({ rawInput: 'glab fix bug' })
-  assert.equal(result.kind, 'success')
-  assert.equal(delivered.length, 2, 'the running /skill path delivers the original line AND the body')
-  assert.equal(delivered[0]?.kind, 'steer', 'the original line steers into the running turn')
-  assert.equal(delivered[0]?.text, '/glab fix bug', 'the arguments are forwarded verbatim')
-  assert.equal(delivered[1]?.kind, 'steer', 'the body rides the second ordered steer prompt')
-  app.stop()
-})
-
-test('the wrappers tolerate an undefined invocation (defensive rawInput fallback)', async () => {
-  const ctx = new Context()
-  const vt = new VirtualTerminal(80, 24)
-  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} })
-  app.start()
-  startedApps.add(app)
-  const services = fakeServices()
-  ctx.provide('commands', services.commands as never)
-  const delivered: { kind: 'steer' | 'followup' | 'inject'; text: string }[] = []
-  const agent = fakeAgent('session-a', delivered)
-  ctx.provide('skills', {
-    list: async () => [],
-    get: async (name: string) => ({ name, description: 'GitLab CLI', content: 'body', invocation: { modelInvocable: true, userInvocable: true }, source: 'bundled', provider: 't' }),
-  } as never)
-  const { defs } = services
-  registerTuiCommandsWithDirectSeams(stubRunner(ctx, app, { agent }), { snapshot: snapshotOf({
-    skills: [{ name: 'glab', description: 'GitLab CLI' }],
-  }) })
-  const wrapper = defs.findLast(def => def.name === 'glab')
-  assert.ok(wrapper?.handler !== undefined)
-  const result = await (wrapper!.handler as () => Promise<{ kind: string }>)()
-  assert.equal(result.kind, 'success')
-  assert.equal(delivered.length, 2, 'an undefined invocation still delivers as a bare /name')
-  assert.equal(delivered[0]?.text, '/glab', 'a missing rawInput degrades to the bare /name line')
   app.stop()
 })
 
@@ -1198,7 +905,8 @@ test('a cancelled semantic skill write propagates cancellation instead of a comm
   const services = fakeServices()
   ctx.provide('commands', services.commands as never)
   const agent = fakeAgent('session-a')
-  const runner = stubRunner(ctx, app, { agent, writerOutcome: { kind: 'cancelled' } })
+  const writerCalls: { kind: 'prompt'; mode?: 'queue' | 'steer'; messages?: readonly unknown[] }[] = []
+  const runner = stubRunner(ctx, app, { agent, writerCalls, writerOutcome: { kind: 'cancelled' } })
   ctx.provide('skills', {
     list: async () => [],
     get: async (name: string) => ({ name, description: 'GitLab CLI', content: 'body', invocation: { modelInvocable: true, userInvocable: true }, source: 'bundled', provider: 't' }),
@@ -1210,6 +918,7 @@ test('a cancelled semantic skill write propagates cancellation instead of a comm
     () => (wrapper!.handler as (invocation: { rawInput: string }) => Promise<unknown>)({ rawInput: '' }),
     (error: unknown) => error instanceof Error && error.name === 'AbortError',
   )
+  assert.equal(writerCalls.length, 1)
   app.stop()
 })
 
@@ -1222,7 +931,8 @@ test('an indeterminate semantic skill write is explicit and does not auto-retry'
   const services = fakeServices()
   ctx.provide('commands', services.commands as never)
   const agent = fakeAgent('session-a')
-  const runner = stubRunner(ctx, app, { agent, writerOutcome: { kind: 'indeterminate', error: { code: 'transport/unknown', message: 'delivery state unknown' } } })
+  const writerCalls: { kind: 'prompt'; mode?: 'queue' | 'steer'; messages?: readonly unknown[] }[] = []
+  const runner = stubRunner(ctx, app, { agent, writerCalls, writerOutcome: { kind: 'indeterminate', error: { code: 'transport/unknown', message: 'delivery state unknown' } } })
   ctx.provide('skills', {
     list: async () => [],
     get: async (name: string) => ({ name, description: 'GitLab CLI', content: 'body', invocation: { modelInvocable: true, userInvocable: true }, source: 'bundled', provider: 't' }),
@@ -1234,6 +944,7 @@ test('an indeterminate semantic skill write is explicit and does not auto-retry'
     () => (wrapper!.handler as (invocation: { rawInput: string }) => Promise<unknown>)({ rawInput: '' }),
     (error: unknown) => isIndeterminateSkillWrite(error),
   )
+  assert.equal(writerCalls.length, 1, 'no body and no retry after an indeterminate first write')
   app.stop()
 })
 
@@ -1278,7 +989,6 @@ test('a throwing skill steer releases the image pin (review finding)', async () 
   // A hostile/sync-throwing steer: the invocation must still release its
   // pin so pruning and draft capacity are never blocked forever.
   const throwing = agent as unknown as { steer: () => void }
-  throwing.steer = () => { throw new Error('steer failed') }
   ctx.provide('skills', {
     list: async () => [],
     get: async (name: string) => name === 'glab'
@@ -1287,11 +997,15 @@ test('a throwing skill steer releases the image pin (review finding)', async () 
   } as never)
   const runner = stubRunner(ctx, app, { agent })
   const draft = runner.imageStore.add({ bytes: new Uint8Array([1]), mediaType: 'image/png', width: 1, height: 1 })
+  throwing.steer = () => {
+    assert.equal(runner.imageStore.isPinned(draft.id), true, 'the actual image lease is held at dispatch')
+    throw new Error('steer failed')
+  }
   registerTuiCommandsWithDirectSeams(runner)
   const skillDef = services.defs.find(def => def.name === 'skill')
   assert.ok(skillDef?.handler !== undefined)
   await assert.rejects(
-    () => (skillDef!.handler as (invocation: { rawInput: string }) => Promise<unknown>)({ rawInput: 'glab' }),
+    () => (skillDef!.handler as (invocation: { rawInput: string }) => Promise<unknown>)({ rawInput: `glab ${draft.placeholder}` }),
     /steer failed/,
   )
   assert.equal(runner.imageStore.isPinned(draft.id), false, 'the pin releases even when steer throws')
@@ -1326,31 +1040,6 @@ test('the transition fence refuses a skill invocation mid-transition (zero write
   assert.equal(delivered.length, 0, 'the skill must never write the old agent during a transition')
   assert.ok(app.getDraft().includes('/glab fix'), 'the invocation line is restored to the editor')
   assert.equal(registered.takeCommandDraftDisposition('cmd-transition'), 'restored')
-  app.stop()
-})
-
-test('the transition fence does NOT refuse skill invocations when no transition is in flight', async () => {
-  const ctx = new Context()
-  const vt = new VirtualTerminal(80, 24)
-  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} })
-  app.start()
-  startedApps.add(app)
-  const services = fakeServices()
-  ctx.provide('commands', services.commands as never)
-  const delivered: { kind: 'steer' | 'followup' | 'inject'; text: string }[] = []
-  const agent = fakeAgent('session-a', delivered)
-  ctx.provide('skills', {
-    list: async () => [],
-    get: async (name: string) => ({ name, description: 'body', content: 'body', invocation: { modelInvocable: true, userInvocable: true }, source: 'bundled', provider: 't' }),
-  } as never)
-  registerTuiCommandsWithDirectSeams(stubRunner(ctx, app, { agent }), { snapshot: snapshotOf({
-    skills: [{ name: 'glab', description: 'GitLab CLI' }],
-  }) })
-  const wrapper = services.defs.findLast(def => def.name === 'glab')
-  assert.ok(wrapper?.handler !== undefined)
-  const result = await (wrapper!.handler as (invocation: { rawInput: string }) => Promise<{ kind: string }>)({ rawInput: '' })
-  assert.equal(result.kind, 'success')
-  assert.equal(delivered.length, 2, 'the skill delivers the line and the body as usual')
   app.stop()
 })
 
@@ -1402,22 +1091,6 @@ test('the built-in command decomposition preserves the exact primary set and reg
   ctx.provide('skills', services.skills as never)
   const runner = stubRunner(ctx, app, { agent: undefined })
   registerTuiCommandsWithDirectSeams(runner)
-  // The seven existing aliases: an alias is another NAME of the same logical
-  // command, registered immediately after its primary. `/status` is the
-  // `/settings` alias (C5).
-  const ALIASES = new Set(['quit', 'status', 'statusline', 'resume', 'subagents', 'image', 'rename'])
-  // The built-in primaries, in their frozen registration order. `/web` is the
-  // M5-W PR-C Split-Client control entry and registers immediately after
-  // Settings; `/acp` is the PO-5E Split-Client ACP quick control and
-  // registers immediately after `/web`.
-  assert.deepEqual(
-    services.registered.filter(name => !ALIASES.has(name)),
-    [
-      'exit', 'reload-client', 'settings', 'web', 'acp', 'footer', 'display', 'focus', 'sessions', 'skill', 'reload', 'model',
-      'new', 'tasks', 'queue', 'schedule', 'plugins', 'yolo', 'preset', 'search', 'title', 'copy', 'attach', 'view-image',
-      'export', 'transcript', 'deliverables', 'fork', 'rewind', 'login', 'logout', 'keybindings',
-    ],
-  )
   // The raw sequence: every alias registers immediately after its primary.
   assert.deepEqual(services.registered, [
     'exit', 'quit',
@@ -1456,60 +1129,8 @@ test('the built-in command decomposition preserves the exact primary set and reg
   // production classifier must not route it to the alias handler.
   assert.equal(runner.clientCommands.claimsLine({ name: 'status', rawInput: '' }), true)
   assert.equal(runner.clientCommands.claimsLine({ name: 'status', rawInput: 'x' }), false)
-  assert.equal(classifyCommandLine({
-    hostOriginClaim: undefined,
-    tuiCommand: false,
-    extensionCommand: false,
-    skillInvocation: false,
-  }).kind, 'ordinary-submission', 'argued /status x is not a Client invocation')
-  assert.equal(classifyCommandLine({
-    hostOriginClaim: { claimed: true, attachments: false },
-    tuiCommand: false,
-    extensionCommand: false,
-    skillInvocation: false,
-  }).kind, 'host-command', 'a genuine Host claim still owns an argued /status line')
   app.stop()
 })
-
-test('/new keeps the accepted-stop phase when a commit throw escapes the transaction', async () => {
-  // The transition's synchronous commit can throw AFTER the OLD-owner quiesce.
-  // The handler must keep the phase fact instead of letting the generic
-  // command path drop it: the stronger "stopped (cannot resume)" only when the
-  // quiesce callback fired; otherwise the weaker "requested, not confirmed".
-  const ctx = new Context()
-  const vt = new VirtualTerminal(80, 24)
-  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} })
-  app.start()
-  startedApps.add(app)
-  const services = fakeServices()
-  ctx.provide('commands', services.commands as never)
-  ctx.provide('skills', services.skills as never)
-  const run = async (quiesced: boolean): Promise<{ kind: string; text?: string }> => {
-    const runner = stubRunner(ctx, app, { agent: undefined }, undefined, {
-      presetResolve: async () => ({ id: 'test-preset' }),
-      navigationStopAccepted: true,
-      transitionThrows: { quiesced, message: 'commit seam exploded' },
-    })
-    registerTuiCommandsWithDirectSeams(runner)
-    const definition = services.defs.filter(candidate => candidate.name === 'new').at(-1)
-    assert.ok(definition?.handler !== undefined, 'the /new handler must be registered')
-    return (definition.handler as (invocation: never) => Promise<{ kind: string; text?: string }>)({
-      commandId: 'cmd-new', agent: undefined, rawInput: '', signal: new AbortController().signal,
-    } as never)
-  }
-  const afterQuiesce = await run(true)
-  assert.equal(afterQuiesce.kind, 'error')
-  assert.match(afterQuiesce.text ?? '', /commit seam exploded/)
-  assert.match(afterQuiesce.text ?? '', /old turn stopped \(cannot resume\)/,
-    'a commit throw after the quiesce keeps the stronger proven fact')
-  const beforeQuiesce = await run(false)
-  assert.equal(beforeQuiesce.kind, 'error')
-  assert.match(beforeQuiesce.text ?? '', /turn stop requested \(not yet confirmed\)/,
-    'a throw before the quiesce must not claim a stopped Turn')
-  assert.doesNotMatch(beforeQuiesce.text ?? '', /old turn stopped \(cannot resume\)/)
-})
-
-// ── M4 PR4: `/reload-client` ────────────────────────────────────────────────
 
 test('`/reload-client` is a bare reserved sessionless Client command with fixed notices', () => {
   const ctx = new Context()

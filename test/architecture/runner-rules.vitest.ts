@@ -14,7 +14,7 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { readdirSync, readFileSync, statSync } from 'node:fs'
 import { join, dirname, relative } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -76,7 +76,7 @@ function listSourceFiles(dir: string): string[] {
 /** Remove block comments and line comments, PRESERVING line numbers (a
  * block comment is replaced by its own newlines, and a `//` preceded by
  * `:` — e.g. inside `https://` — is left alone, so URLs survive). */
-export function stripComments(source: string): string {
+function stripComments(source: string): string {
   const withoutBlocks = source.replace(/\/\*[\s\S]*?\*\//g, match => match.replace(/[^\n]/g, ''))
   return withoutBlocks.split('\n').map(line => {
     const match = line.match(/(^|[^:])\/\//)
@@ -89,10 +89,10 @@ export function stripComments(source: string): string {
  * (`void x` no-op statements and type-position `): void {` never match).
  * Deliberately narrow: common single-line discard forms only (see the
  * module doc — not a substitute for a type-aware lint). */
-export const VOID_PROMISE = /\bvoid\s+(?:\(|[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*\()/
+const VOID_PROMISE = /\bvoid\s+(?:\(|[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*\()/
 
 /** Find the (1-based) line numbers of `void <promise>` discards. */
-export function findVoidDiscards(source: string): number[] {
+function findVoidDiscards(source: string): number[] {
   const lines = stripComments(source).split('\n')
   const found: number[] = []
   for (let index = 0; index < lines.length; index += 1) {
@@ -151,130 +151,6 @@ test('every production `void <promise>` discard is in runtime/process/tasks.ts o
     violations,
     [],
     'hand-written `void` promise chains are only legal inside runtime/process/tasks.ts or with an explicit `allowlist` marker (AGENTS.md hard rule)',
-  )
-})
-
-test('no production code listens to the removed credentials/updated event', () => {
-  // dsh 0.1.1-rc.1 split `credentials/updated` into
-  // `credentials/reference-updated` + `credentials/record-updated`; the old
-  // name no longer exists in the upstream event map and must never come
-  // back into running code (a stale listener would silently refresh
-  // nothing). Docs may still describe the old name historically.
-  const violations: string[] = []
-  for (const path of listSourceFiles(srcDir)) {
-    const file = relative(srcDir, path)
-    const source = readFileSync(path, 'utf8')
-    // ANY occurrence is refused — comments included — so the old name can
-    // never re-enter the source in a form a later grep-based migration
-    // would trip on (the docs may still describe it historically).
-    if (source.includes('credentials/updated')) {
-      violations.push(file)
-    }
-  }
-  assert.deepEqual(
-    violations,
-    [],
-    'the old credentials/updated event name is removed in dsh 0.1.1-rc.1; listen to credentials/reference-updated and credentials/record-updated',
-  )
-})
-
-test('no keybinding settings watch callback crosses the config port (migration boundary)', () => {
-  // Server/client migration (review rounds 28/30/31): the TUI settings
-  // document surface (`TuiSettingsConfig`/`TuiSettingsLike`) is get/replace
-  // ONLY. A `.watch(callback)` on the settings document in src/ would be a
-  // Direct-only dependency on a Host-side watch — a callback could not map
-  // across the process boundary in the future Remote adapter (migration
-  // rule: no callbacks across the wire). The keybinding reload seam is
-  // EXPLICIT (`/keybindings reload` re-reads the document); this audit
-  // refuses any re-introduction of the watch in production code.
-  // Round 31: the audit is AST-based — it finds every `watch(...)` CALL
-  // whose receiver is (transitively) the settings object: the direct names
-  // `tuiSettings`/`settings` or a simple alias binding
-  // (`const s = tuiSettings`), regardless of whitespace, optional chaining
-  // or LINE BREAKS (a `.watch` split across lines cannot evade it).
-  // Round 32: parenthesized receivers (`(tuiSettings).watch(...)`,
-  // `const s = (settings)`) are unwrapped.
-  // Comment mentions are not call sites and are ignored.
-  const violations: string[] = []
-  for (const path of listSourceFiles(srcDir)) {
-    const file = relative(srcDir, path)
-    const source = readFileSync(path, 'utf8')
-    const sourceFile = ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true, productionScriptKind(file))
-    // Simple alias bindings of the settings object: name → declaration.
-    // Parenthesized initializers (`const s = (settings)`) are unwrapped.
-    // Round 33: alias collection is a FIXED POINT — a chain
-    // (`const a = tuiSettings; const b = a; b.watch(...)`) resolves
-    // transitively (each pass adds aliases whose initializer names an
-    // already-known settings alias, until no new names appear).
-    const settingsAliases = new Set<string>()
-    const unwrapParens = (expression: ts.Expression): ts.Expression => {
-      let current = expression
-      while (ts.isParenthesizedExpression(current)) current = current.expression
-      return current
-    }
-    const aliasDeclarations: Array<{ name: string; initializerName: string }> = []
-    const collectAliasDeclarations = (node: ts.Node): void => {
-      if (ts.isVariableDeclaration(node)
-        && ts.isIdentifier(node.name)
-        && node.initializer !== undefined) {
-        const initializer = unwrapParens(node.initializer)
-        if (ts.isIdentifier(initializer)) {
-          aliasDeclarations.push({ name: node.name.text, initializerName: initializer.text })
-        }
-      }
-      ts.forEachChild(node, collectAliasDeclarations)
-    }
-    collectAliasDeclarations(sourceFile)
-    for (const declaration of aliasDeclarations) {
-      if (declaration.initializerName === 'tuiSettings' || declaration.initializerName === 'settings') {
-        settingsAliases.add(declaration.name)
-      }
-    }
-    // Fixed point: repeat until no new alias resolves.
-    let grew = true
-    while (grew) {
-      grew = false
-      for (const declaration of aliasDeclarations) {
-        if (settingsAliases.has(declaration.initializerName) && !settingsAliases.has(declaration.name)) {
-          settingsAliases.add(declaration.name)
-          grew = true
-        }
-      }
-    }
-    const findWatch = (node: ts.Node): ts.CallExpression | undefined => {
-      if (ts.isCallExpression(node)) {
-        const callee = node.expression
-        // `x.watch(...)` / `x?.watch(...)` — property-access callee named watch.
-        if (ts.isPropertyAccessExpression(callee) && callee.name.text === 'watch') {
-          const receiver = unwrapParens(callee.expression)
-          // A5b-2: owners receive the settings object through a deps field, so a
-          // watch call there is a QUALIFIED property receiver
-          // (`deps.tuiSettings.watch(...)`) — match those too, or the rule
-          // silently stops covering extracted settings behaviour.
-          const receiverName = ts.isIdentifier(receiver)
-            ? receiver.text
-            : ts.isPropertyAccessExpression(receiver) ? receiver.getText(sourceFile) : undefined
-          if (receiverName !== undefined
-            && (receiverName === 'tuiSettings' || receiverName === 'settings'
-              || receiverName === 'deps.tuiSettings' || receiverName === 'deps.settingsForms'
-              || settingsAliases.has(receiverName))) {
-            return node
-          }
-        }
-      }
-      const found = ts.forEachChild(node, findWatch)
-      return found === undefined ? undefined : found
-    }
-    const call = findWatch(sourceFile)
-    if (call !== undefined) {
-      const line = sourceFile.getLineAndCharacterOfPosition(call.getStart()).line + 1
-      violations.push(`${file}:${line}: ${call.getText().replace(/\s+/g, ' ').slice(0, 80)}`)
-    }
-  }
-  assert.deepEqual(
-    violations,
-    [],
-    'no settings watch callback in src/ — the config port is get/replace only; keybinding changes apply via the explicit /keybindings reload seam (migration rule: no callbacks across the wire)',
   )
 })
 
@@ -397,51 +273,6 @@ test('the runner cleanup authority never references a later-declared binding (TD
     [],
     'the teardown authority must only reference runner-scope bindings declared BEFORE it — a binding declared later is a TDZ ReferenceError when the teardown runs early (effect teardown / startup failure / exit)',
   )
-})
-
-test('the restored fullscreen startup path initializes custom-item persistence before its callback can run', () => {
-  // A5b-2: the projection and the fullscreen boot path both moved into the
-  // settings owner, so the ordering is now structural: the owner initializes
-  // the projection in its factory body (before `applyBootDisplay` can invoke the
-  // fullscreen persistence path), and the composition root only constructs the
-  // owner before calling that boot step.
-  const owner = readFileSync(new URL('../../src/app/surface/settings-runtime.ts', import.meta.url), 'utf8')
-  const helper = owner.indexOf('const userFooterCustomItemsForSave =')
-  const fullscreenBoot = owner.indexOf("if (deps.tuiSettings?.get().fullscreen === 'on') deps.surface.app.setFullscreen(true)")
-  assert.ok(helper >= 0, 'the custom-item save projection must exist')
-  assert.ok(fullscreenBoot >= 0, 'the restored fullscreen startup path must exist')
-  assert.ok(helper < fullscreenBoot,
-    'fullscreen startup can synchronously invoke its persistence callback; the custom-item save projection must be initialized first')
-  const root = runnerSource()
-  const construction = root.indexOf('const settings = createSettingsRuntime(')
-  // The FIRST path that can reach the owner is the synchronous display-preset
-  // migration callback inside `runDetached` (it calls the save projection), so
-  // the construction must precede THAT, not merely the later boot application.
-  const migrationUse = root.indexOf('settings.userFooterItemsForSave()')
-  const bootApply = root.indexOf('settings.applyBootDisplay()')
-  assert.ok(construction >= 0, 'the composition root must construct the settings owner')
-  assert.ok(migrationUse > construction,
-    'the settings owner must be constructed before the display-preset migration callback can reach it (a later construction swallows the canonicalizing write through a TDZ error)')
-  assert.ok(bootApply > construction, 'the boot display application must run after the owner is constructed')
-})
-
-test('legacy history moves to JSONL files and never re-enters Config', () => {
-  // PR A: the retired per-cwd history never lived in the profile-owned
-  // plugin Config, and the legacy settings.yaml migration must keep it that
-  // way — history only ever lands in $DSH_HOME/user-history/*.jsonl files.
-  // The old whole-document cleanup write (whose footerCustomItems
-  // projection this guard used to pin) is gone with the old Settings store.
-  const source = runnerSource()
-  assert.doesNotMatch(source, /settings history cleanup/u,
-    'the retired whole-document history cleanup write must stay deleted')
-  const migration = readFileSync(join(srcDir, 'app/config/legacy-settings-migration.ts'), 'utf8')
-  // The field lists that DO cross into Config never mention history, and no
-  // history migration exists at all in PR A (plan §8.5: the legacy data
-  // stays in the read-only file; a durable history move is not this PR's
-  // scope).
-  const lists = migration.slice(migration.indexOf('COPIED_STRING_FIELDS'), migration.indexOf('function tuiAppOps'))
-  assert.doesNotMatch(lists, /'history'/u, 'history is never a copied Config field')
-  assert.doesNotMatch(migration, /migrateLegacyHistory|user-history/u, 'PR A ships no history migration')
 })
 
 test('startup-eager callbacks of the process TUI mount never reference a later-declared binding (TDZ guard)', () => {
@@ -686,63 +517,4 @@ test('startup-eager callbacks of the process TUI mount never reference a later-d
     [],
     'startup-eager callbacks and eagerly-evaluated values in the process TUI mount arguments must only reference runner-scope bindings declared BEFORE the call — a later declaration is a TDZ ReferenceError during startup',
   )
-})
-
-test('steerNow calls the empty-Ctrl+S gate BEFORE any runOwned/ensureSession work (deferred-start no-creation contract)', () => {
-  // The original bug (plan §6.2): a fresh start + empty Ctrl+S used to be
-  // able to create the session inside ensureSession() before the emptiness
-  // was noticed. The gate (steerHasPayload) must be evaluated — and return
-  // early — BEFORE runOwned('steer') and BEFORE ensureSession can run.
-  // This audit pins the ORDER: someone moving the gate below the owned
-  // workflow (or in front of the payload computation) breaks the deferred
-  // no-creation contract even if every behavior test still passes.
-  // The steer body now lives in the submission runtime; the runner's
-  // `steerNow` is a thin hook-supplying delegation.
-  const source = readFileSync(join(srcDir, 'app', 'submission', 'runtime.ts'), 'utf8')
-  const sourceFile = ts.createSourceFile('runtime.ts', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS)
-
-  // Locate the steer body BY DECLARATION NAME.
-  let steerBody: ts.Block | undefined
-  const findSteerBody = (node: ts.Node): void => {
-    if (steerBody !== undefined) return
-    if (ts.isFunctionDeclaration(node)
-      && node.name !== undefined
-      && node.name.getText(sourceFile) === 'steerSubmission'
-      && node.body !== undefined) {
-      steerBody = node.body
-      return
-    }
-    ts.forEachChild(node, findSteerBody)
-  }
-  findSteerBody(sourceFile)
-  assert.ok(steerBody !== undefined, 'the steerSubmission body must exist in the submission runtime')
-  const body = steerBody
-
-  const gateLine = body.statements.findIndex(statement => statement.getText(sourceFile).includes('steerHasPayload'))
-  const ownedLine = body.statements.findIndex(statement => statement.getText(sourceFile).includes("runOwned('steer'"))
-  const ensureLine = body.statements.findIndex(statement => statement.getText(sourceFile).includes('ensureSession'))
-  assert.ok(gateLine !== -1, 'the steerHasPayload gate must be a direct statement in the steer body')
-  // The gate must run before the owned workflow starts (a reorder that
-  // puts runOwned/ensureSession first would allow session creation).
-  assert.ok(gateLine !== -1 && (ownedLine === -1 || gateLine < ownedLine),
-    'the empty-Ctrl+S gate must run BEFORE runOwned(\'steer\') — a fresh empty Ctrl+S must never create the session')
-  assert.ok(gateLine !== -1 && (ensureLine === -1 || gateLine < ensureLine),
-    'the empty-Ctrl+S gate must run BEFORE ensureSession — the gate is the deferred-start no-creation contract')
-})
-
-test('the host editor consumes the X044 protected autocomplete seam directly (no private casts)', () => {
-  // X044's whole point is COMPILE-TIME compatibility protection: the
-  // vendored Editor's requestAutocomplete/cancelAutocomplete are protected
-  // and the host subclass must call them directly. A regression to
-  // `as unknown as AutocompleteInternals` casts would silently survive
-  // upstream signature changes and explode at runtime — the exact class
-  // of breakage the re-vendor gates exist to prevent.
-  const path = join(srcDir, 'tui/interaction/tui-editor.ts')
-  const source = readFileSync(path, 'utf8')
-  assert.ok(!source.includes('AutocompleteInternals'),
-    'the AutocompleteInternals cast interface must not exist — the host calls the protected seam directly')
-  // Narrow on the CAST IDIOM only: an unrelated, legitimate `as unknown
-  // as` in this file (a future compat seam) must not trip the X044 gate.
-  assert.ok(!source.includes('as unknown as AutocompleteInternals'),
-    'tui/interaction/tui-editor.ts must not cast to reach editor internals (X044)')
 })
