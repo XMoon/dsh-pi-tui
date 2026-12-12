@@ -14,7 +14,7 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 
 import { RemoteConfigPort } from '../../src/runtime/remote/config-remote.ts'
 import { createExitController } from '../../src/app/bootstrap/exit.ts'
@@ -70,77 +70,6 @@ function remotePort(seed: (state: {
   return { port, state, generation }
 }
 
-// The production `hostStopEligible` shape (bootstrap): a FRESH authoritative read
-// that still confirms `direct` with a ready configuration authorizes asking.
-function eligibleFactory(port: RemoteConfigPort) {
-  return async (): Promise<boolean> => {
-    // The production verify helper wraps hostStopEligible in try/catch (a read
-    // failure/throw refuses the stop); mirror that so a failure is never an
-    // authorization.
-    try {
-      const state = await port.backendStartupPreference.readFresh()
-      if (port.configReadiness() !== 'ready') return false
-      return state?.backend === 'direct'
-    } catch {
-      return false
-    }
-  }
-}
-
-test('a fresh authoritative read observes another Client\'s daemon revert (delayed notification) and refuses the Host stop', async () => {
-  // A saved daemon→direct (the profile reads `direct`); A earned the exit intent.
-  const { port, state } = remotePort(s => {
-    s.namespaces.set('tui-startup', { ns: 'tui-startup', value: { backend: 'direct' }, user: { backend: 'direct' }, revision: 3 })
-  })
-  const hostStopEligible = eligibleFactory(port)
-  // The initial fresh read confirms the transition.
-  assert.equal(await hostStopEligible(), true, 'a fresh read of `direct` authorizes asking about the old Host')
-
-  // ANOTHER Client reverts the Profile to `daemon` (its write landed on the Host),
-  // but the settings/document-updated notification is still DELAYED (not fired).
-  const ns = state.namespaces.get('tui-startup')!
-  ns.value = { backend: 'daemon' }
-  ns.user = { backend: 'daemon' }
-  ns.revision += 1
-  // No invalidation event fired: the mirror's last snapshot may still read `direct`.
-  const describesBefore = state.describeCount.n
-  // A's Stop click: the fresh authoritative read must NOT reuse the stale snapshot
-  // (or a previously-started in-flight refresh) — it forces a NEW official read and
-  // observes the revert, so the Host stop is refused.
-  assert.equal(await hostStopEligible(), false, 'a fresh read observes the revert and refuses the Host stop')
-  assert.ok(state.describeCount.n > describesBefore, 'the fresh read forced a NEW official settings describe')
-})
-
-test('a stale snapshot alone would authorize the stop — only the fresh read catches the revert', async () => {
-  const { port, state } = remotePort(s => {
-    s.namespaces.set('tui-startup', { ns: 'tui-startup', value: { backend: 'direct' }, user: { backend: 'direct' }, revision: 3 })
-  })
-  // Establish the mirror's committed snapshot as `direct`.
-  await port.backendStartupPreference.readFresh()
-  // Another Client reverts to `daemon` with a delayed notification.
-  const ns = state.namespaces.get('tui-startup')!
-  ns.value = { backend: 'daemon' }; ns.user = { backend: 'daemon' }; ns.revision += 1
-  // The STALE mirror read still shows `direct` (the notification never arrived).
-  assert.equal(port.backendStartupPreference.read()?.backend, 'direct', 'the un-refreshed snapshot is stale')
-  // Only the FRESH authoritative read observes the revert.
-  assert.equal((await port.backendStartupPreference.readFresh())?.backend, 'daemon', 'the fresh read is authoritative')
-})
-
-test('a configuration read failure never authorizes the Host stop', async () => {
-  const { port, state } = remotePort(s => {
-    s.namespaces.set('tui-startup', { ns: 'tui-startup', value: { backend: 'direct' }, revision: 3 })
-    s.describeFailure = { code: 'settings/unavailable', message: 'boom' }
-  })
-  const hostStopEligible = eligibleFactory(port)
-  assert.equal(await hostStopEligible(), false, 'a failed fresh read refuses the Host stop')
-  void state
-})
-
-
-// ── the connector F5 asked for: real Remote fresh read -> real Coordinator -> real exit root
-
-const tick = (): Promise<void> => new Promise(resolve => setImmediate(resolve))
-
 /**
  * Drive the PRODUCTION exit-intent coordinator over the REAL Remote config port
  * and let its commit enter the REAL exit controller. This is the missing seam
@@ -150,7 +79,7 @@ const tick = (): Promise<void> => new Promise(resolve => setImmediate(resolve))
  */
 async function driveHostStopThroughProduction(options: {
   readonly seed: Parameters<typeof remotePort>[0]
-  readonly revertBeforeStop: boolean
+  readonly beforeStop: 'revert' | 'read-failure' | 'unchanged' | 'entry-failure'
 }) {
   const { port, state } = remotePort(options.seed)
   const diag = createDiag({ filePath: undefined, stderrLevel: 'off', sinks: [{ write: () => {} }] })
@@ -158,18 +87,20 @@ async function driveHostStopThroughProduction(options: {
   const exitCodes: number[] = []
   const commits: Array<{ workStopped: boolean; hostStopRequested?: boolean }> = []
   const models: ExitChoiceModel[] = []
-  let open: ExitChoiceModel | undefined
+  const confirm = Promise.withResolvers<ExitChoiceModel>()
+  const exited = Promise.withResolvers<void>()
   const seam: SurfaceExitChoiceSeam = {
-    open: model => { open = model; models.push(model) },
-    update: model => { open = model; models.push(model) },
-    close: () => { open = undefined },
+    open: model => { models.push(model); if (model.kind === 'daemon-host-stop' && model.phase === 'choose') confirm.resolve(model) },
+    update: model => { models.push(model); if (model.kind === 'daemon-host-stop' && model.phase === 'choose') confirm.resolve(model) },
+    close: () => {},
   }
   const { requestExit } = createExitController({
     diag,
     cleanup: () => {},
     hint: () => {},
     resumeHint: () => undefined,
-    exit: code => { exitCodes.push(code) },
+    exit: code => { exitCodes.push(code); exited.resolve() },
+    rendererReleased: () => 'released',
     adminStop: async () => {
       adminStops.push('stop')
       return { code: 0, stdout: '', stderr: '' }
@@ -197,21 +128,27 @@ async function driveHostStopThroughProduction(options: {
     presenter: () => seam,
     stopCurrentWork: async () => ({ kind: 'stopped' }),
   })
+  if (options.beforeStop === 'entry-failure') state.describeFailure = { code: 'settings/unavailable', message: 'boom' }
   coordinator.request('slash')
-  await tick()
-  if (options.revertBeforeStop) {
-    // ANOTHER Client reverts the Profile to `daemon` with the notification still
-    // delayed, exactly like the tests above.
-    const ns = state.namespaces.get('tui-startup')!
-    ns.value = { backend: 'daemon' }
-    ns.user = { backend: 'daemon' }
-    ns.revision += 1
+  if (options.beforeStop !== 'entry-failure') {
+    const model = await confirm.promise
+    assert.equal(port.backendStartupPreference.read()?.backend, 'direct')
+    const describesBefore = state.describeCount.n
+    if (options.beforeStop === 'revert') {
+      const ns = state.namespaces.get('tui-startup')!
+      ns.value = { backend: 'daemon' }
+      ns.user = { backend: 'daemon' }
+      ns.revision += 1
+      assert.equal(port.backendStartupPreference.read()?.backend, 'direct', 'the delayed notification leaves a stale mirror')
+    } else if (options.beforeStop === 'read-failure') {
+      state.describeFailure = { code: 'settings/unavailable', message: 'boom' }
+    }
+    model.select('stop-host-and-exit')
+    await exited.promise
+    assert.ok(state.describeCount.n > describesBefore, 'acceptance forces a fresh authority read')
+  } else {
+    await exited.promise
   }
-  await tick()
-  // The user's Stop click, on whatever the coordinator decided to present.
-  if (open !== undefined) open.select('stop-host-and-exit')
-  await tick()
-  await tick()
   coordinator.dispose()
   return { adminStops, exitCodes, commits, models, state }
 }
@@ -221,7 +158,7 @@ test('the production Coordinator refuses the Stop on a fresh read that lost `dir
     seed: s => {
       s.namespaces.set('tui-startup', { ns: 'tui-startup', value: { backend: 'direct' }, user: { backend: 'direct' }, revision: 3 })
     },
-    revertBeforeStop: true,
+    beforeStop: 'revert',
   })
   assert.ok(run.models.some(model => model.kind === 'daemon-host-stop'),
     'the confirm was offered while the read still said `direct`')
@@ -236,7 +173,7 @@ test('the same connector runs exactly ONE admin stop when the fresh read still c
     seed: s => {
       s.namespaces.set('tui-startup', { ns: 'tui-startup', value: { backend: 'direct' }, user: { backend: 'direct' }, revision: 3 })
     },
-    revertBeforeStop: false,
+    beforeStop: 'unchanged',
   })
   assert.ok(run.models.some(model => model.kind === 'daemon-host-stop'),
     'the fresh read confirms the conversion, so the confirm is offered')
@@ -244,3 +181,18 @@ test('the same connector runs exactly ONE admin stop when the fresh read still c
   assert.deepEqual(run.adminStops, ['stop'], 'exactly one admin stop')
   assert.deepEqual(run.exitCodes, [0], 'the control-plane verdict is the exit code')
 })
+
+for (const beforeStop of ['entry-failure', 'read-failure'] as const) {
+  test(`an authoritative read failure (${beforeStop}) never executes an admin stop`, async () => {
+    const run = await driveHostStopThroughProduction({
+      seed: s => {
+        s.namespaces.set('tui-startup', { ns: 'tui-startup', value: { backend: 'direct' }, revision: 3 })
+      },
+      beforeStop,
+    })
+    assert.equal(run.models.some(model => model.kind === 'daemon-host-stop' && model.phase === 'choose'), beforeStop === 'read-failure')
+    assert.deepEqual(run.commits, [{ workStopped: false }])
+    assert.deepEqual(run.adminStops, [])
+    assert.deepEqual(run.exitCodes, [0])
+  })
+}

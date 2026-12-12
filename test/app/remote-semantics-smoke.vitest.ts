@@ -109,6 +109,7 @@ import { createExperimentalRemoteRuntime } from '../support/m3-inprocess/runtime
 import { createRemoteClientRuntime } from '../support/m3-inprocess/client-runtime.ts'
 import type { ExperimentalRemoteRuntime } from '../support/m3-inprocess/runtime.ts'
 import { createRemoteM3ASemantics, type RemoteM3ASemantics } from '../../src/app/remote/m3a-semantics.ts'
+import type { PreparedFile } from '../../src/runtime/prepared-prompt.ts'
 import { createRemoteBackendRuntime } from '../../src/app/remote/runtime.ts'
 import { RemoteConfigPort } from '../../src/runtime/remote/config-remote.ts'
 import { RemoteTeamModePort } from '../../src/runtime/remote/team-mode-remote.ts'
@@ -806,7 +807,17 @@ async function compose(host: HostFixture): Promise<Composed> {
 test('the M3-3A semantic bundle serves over one real Host wire', { timeout: 120_000 }, async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
   const host = await createHostFixture(life)
-  const { runtime, semantics } = await compose(host)
+  const runtime = await composeRuntime(host)
+  const uploads: Array<{ sessionId: string; file: PreparedFile; signal: AbortSignal }> = []
+  const semantics = createRemoteM3ASemantics(runtime.client, {
+    promptSerializer: stubSerializer(),
+    fileReceiptUploader: {
+      upload: async (sessionId, file, signal) => {
+        uploads.push({ sessionId, file, signal })
+        return { receiptId: 'receipt-7', file: { attachmentId: 'att-7', name: file.name, bytes: file.byteLength } }
+      },
+    },
+  })
   try {
     // The main Session is a REAL live Agent (the file-reference Host face
     // resolves the live Agent from the exact session identity); the child is
@@ -956,6 +967,18 @@ test('the M3-3A semantic bundle serves over one real Host wire', { timeout: 120_
     assert.equal(semantics.sessionReader.sessionStatus('never-created'), undefined,
       'an unretained session has no facts')
 
+    // The assembly hands the command port the same receipt uploader as the
+    // composition root. The receipt transport itself is independently tested.
+    const file: PreparedFile = {
+      name: 'report.pdf', byteLength: 4,
+      source: { kind: 'client-stream', open: async function* () { yield new Uint8Array([1, 2, 3, 4]) } },
+    }
+    const signal = new AbortController().signal
+    assert.deepEqual(await semantics.hostCommand.stageFileReceipt({ sessionId: MAIN, file, signal }), { receiptId: 'receipt-7' })
+    assert.deepEqual(uploads, [{ sessionId: MAIN, file, signal }])
+    assert.equal(uploads[0]!.file, file)
+    assert.equal(uploads[0]!.signal, signal)
+
     // P10 — reconnect/generation replacement: the OFFICIAL reconnect replaces
     // the Connection generation; the retained binding stays identity-stable,
     // the list returns to ready, and the SAME adapters keep serving on the
@@ -975,7 +998,9 @@ test('the M3-3A semantic bundle serves over one real Host wire', { timeout: 120_
     bareRef.release()
     childRef.release()
     mainRef.release()
+    assert.deepEqual(semantics.catalog.models.defaultSelection(), { provider: 'smoke', model: 'smoke-model' })
     semantics.dispose()
+    assert.equal(semantics.catalog.models.defaultSelection(), undefined, 'assembly disposal invalidates the directory before Client disposal')
   } finally {
     await runtime.dispose().catch(() => {})
   }
