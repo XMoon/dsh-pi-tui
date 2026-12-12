@@ -1089,15 +1089,17 @@ export function createPublicObservation({ anchor, koffiEntry, kernel, platform =
         return stateBefore.state === 'gone' ? gone() : unknown(stateBefore.code)
       }
       const parsed = darwin.readProcargs(pid, { argvOnly: true })
-      if (parsed.kind !== 'ok') return parsed
       const stateAfter = kernelState(pid)
       if (stateAfter.state !== 'alive') {
         return stateAfter.state === 'gone' ? gone() : unknown(stateAfter.code)
       }
-      if (stateAfter.birth !== stateBefore.birth
-        || !identityTopologyMatches(stateBefore.identity, stateAfter.identity)) {
+      // Only the entry belongs to this observation. Reparenting or a group
+      // change does not change the process birth or establish a different
+      // entry. Full capture separately proves the required topology.
+      if (stateAfter.birth !== stateBefore.birth) {
         return unknown('TORN_OBSERVATION')
       }
+      if (parsed.kind !== 'ok') return parsed
       if (!Array.isArray(parsed.argv) || parsed.argv.length < 2
         || typeof parsed.argv[1] !== 'string' || parsed.argv[1] === ''
         || !isAbsolute(parsed.argv[1])) {

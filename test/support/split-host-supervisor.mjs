@@ -13185,14 +13185,9 @@ function livePublicHostPids() {
       && !knownHostPids.has(pid)
       && light.name !== nodeName
       && light.name !== 'node') continue
-    const identity = obs.observe(pid)
-    if (identity.kind === 'gone') continue
-    if (identity.kind !== 'alive') {
-      throw new Error(`PUBLIC_COLD_SCAN_UNKNOWN: PID ${String(pid)} identity is unreadable (${String(identity.code)})`)
-    }
-    // A public Host candidate is always its own detached group/session leader.
-    // A non-leader Node process is positively not a Host candidate.
-    if (identity.pgid !== pid || identity.sid !== pid) continue
+    // A non-group-leader cannot be the detached Host. The full group/session
+    // identity is needed only when the installed entry makes it a candidate.
+    if (light.pgid !== pid) continue
     const argv = obs.argvEntry(pid)
     if (argv.kind === 'gone') continue
     const candidate = publicNamedEntryCandidate(argv, entry, 'local-host.mjs')
@@ -13200,7 +13195,7 @@ function livePublicHostPids() {
       throw new Error(`PUBLIC_COLD_SCAN_UNKNOWN: PID ${String(pid)} argv is unreadable (${argv.code})`)
     }
     if (!candidate) continue
-    const captured = obs.capture(pid, { entry, home, uid, requireEnv: true })
+    const captured = obs.capture(pid, { entry, home, uid, requireEnv: true, groupLeader: true })
     if (captured.kind === 'captured') {
       pids.push({ pid, birth: captured.process.birth })
       continue
@@ -13236,11 +13231,6 @@ function livePublicClientPids() {
       throw new Error(`PUBLIC_CLIENT_SCAN_UNKNOWN: PID ${String(pid)} is unreadable (${String(light.code)})`)
     }
     if (uid !== undefined && light.uid !== uid) continue
-    const identity = obs.observe(pid)
-    if (identity.kind === 'gone') continue
-    if (identity.kind !== 'alive') {
-      throw new Error(`PUBLIC_CLIENT_SCAN_UNKNOWN: PID ${String(pid)} identity is unreadable (${String(identity.code)})`)
-    }
     const argv = obs.argvEntry(pid)
     if (argv.kind === 'gone') continue
     const candidate = publicNamedEntryCandidate(argv, entry, 'local-client.mjs')
