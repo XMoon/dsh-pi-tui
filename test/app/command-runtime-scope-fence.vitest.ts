@@ -38,7 +38,7 @@ function harness(options: { lazy?: boolean; failEnsure?: boolean } = {}) {
       ensureSession: async () => {
         if (owner === undefined && !options.failEnsure) replace()
       },
-      withWriter: async <T>(_scope: unknown, task: () => T) => task(),
+      withWriter: async <T>(_scope: unknown, task: () => T | Promise<T>): Promise<T> => await task(),
     },
     skills: {
       resolveSkill: (id: string) => read('skill', id, { kind: 'unavailable' }),
@@ -54,7 +54,7 @@ function harness(options: { lazy?: boolean; failEnsure?: boolean } = {}) {
       lastAssistantText: (id: string) => read('text', id, 'current text'),
       refreshLiveCatalog: (id: string) => read('refresh', id, { kind: 'failed' as const, error: 'fixture' }),
       refreshStandingCatalog: async () => ({ kind: 'failed' as const, error: 'unused' }),
-      promptAdmission: async <T>(_id: string, _line: string, task: () => T) => task(),
+      promptAdmission: async <T>(_id: string, _line: string, task: () => T | Promise<T>): Promise<T> => await task(),
     },
   })
   return { runtime, authority, replace, calls, entered, hold }
