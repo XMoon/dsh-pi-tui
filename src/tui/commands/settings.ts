@@ -82,6 +82,9 @@ import { AboutStatusController } from '../../app/command/about-status.ts'
 import { bundleVersion, dshVersion } from '../../client/launcher/version.ts'
 import { openExternalUrl } from '../../client/url/open.ts'
 import type {
+  DaemonSetupStep,
+  DaemonSetupCapability,
+  DaemonSetupChoice,
   SettingsWorkspaceCategoryId,
   SettingsWorkspaceCommitOutcome,
   SettingsWorkspaceCommitRequest,
@@ -1088,6 +1091,34 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
     // hand-off applies the LAST verified choice of THIS open only. It is not a
     // second persistence authority — it is the navigation action the stored
     // preference already implies, released with the workspace.
+    const daemonAdmin = runner.profileDaemonAdmin
+    const daemonSetup: DaemonSetupCapability = (() => {
+      if (daemonAdmin === undefined) return { reason: 'Local Profile administration is unavailable.' }
+      const risk = [
+        'Daemon works without installing a service.',
+        'Setup does not start, stop or migrate the current Host.',
+      ]
+      const choices: { id: DaemonSetupChoice; label: string }[] = []
+      switch (daemonAdmin.platform) {
+        case 'linux':
+          risk.push('Enable requests automatic startup through the user manager. Boot before login and after logout depend on account Linger. Setup never enables Linger; changing it may require administrator permission.')
+          choices.push({ id: 'install-enable', label: 'Install and enable user service (Recommended)' },
+            { id: 'install-only', label: 'Install user service only' })
+          break
+        case 'darwin':
+          risk.push('Automatic startup applies to a new LaunchAgent at login and after failure; existing definitions are preserved.')
+          choices.push({ id: 'autostart', label: 'Install with automatic startup (Recommended)' },
+            { id: 'install-only', label: 'Install user service only' })
+          break
+        case 'win32':
+          risk.push('Windows registers a login-only task, not a Windows Service. Existing tasks are preserved; no boot-before-login or crash recovery is promised.')
+          choices.push({ id: 'autostart', label: 'Start daemon on login (Recommended)' })
+          break
+        default: return { reason: 'Daemon setup is not supported on this platform.' }
+      }
+      choices.push({ id: 'keep', label: 'Keep current setup' }, { id: 'later', label: 'Later' })
+      return { profile: daemonAdmin.profile, choices, risk }
+    })()
     let verifiedFullscreenIntent: 'on' | 'off' | undefined
     // R8-E PR-4: ONE per-open extension Config refresh, started only after the
     // workspace lease exists and re-entered on the explicit Refresh key. A late
@@ -1138,29 +1169,54 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
           }
           return result
         },
-        // M6 UX PR2: the ONE explicit service install. The panel guarantees a
-        // single in-flight confirmation; this owner guarantees ONE run per
-        // confirmed request through the existing process task owner, and the
-        // control plane's own result is the ONLY success/failure source. A
-        // refusal is reported as-is: no fallback install source, no start, no
-        // automatic retry. `Not now`/Esc never reach this callback.
-        onBackendServiceInstall: (settle) => {
-          const admin = runner.profileDaemonAdmin
-          if (admin === undefined) {
-            settle({ ok: false, detail: 'the local daemon administration capability is unavailable' })
-            return
-          }
-          runOwned('settings daemon service install', async () => {
-            const result = await admin.run('install')
-            settle(result.code === 0
-              ? { ok: true }
-              : { ok: false, detail: daemonInstallRefusalDetail(result) })
-          }, {
-            diag: runner.diag,
-            sessionId: () => runner.currentSessionId,
-            onError: () => settle({ ok: false, detail: 'the install task failed before the control plane reported a result' }),
-          })
-        },
+        daemonSetup,
+        ...(daemonAdmin === undefined || 'reason' in daemonSetup ? {} : {
+          onDaemonSetupConfirm: (choice, settle) => {
+            const steps: DaemonSetupStep[] = []
+            let active: 'install' | 'enable' | undefined
+            const finishUnknown = () => {
+              if (active === undefined) return
+              const verb = active
+              active = undefined
+              steps.push({ verb, outcome: 'unknown' })
+              if (verb === 'install' && choice === 'install-enable') {
+                steps.push({ verb: 'enable', outcome: 'not-attempted', reason: 'Installation was not confirmed.' })
+              }
+              settle(steps)
+            }
+            runOwned('settings daemon setup', async () => {
+              if (runner.signal.aborted) {
+                steps.push({ verb: 'install', outcome: 'not-attempted', reason: 'Client is closing.' })
+              } else {
+                active = 'install'
+                const result = await daemonAdmin.run(choice === 'autostart'
+                  ? { verb: 'install', autostart: true }
+                  : { verb: 'install' })
+                active = undefined
+                steps.push({ verb: 'install', outcome: 'reported', result })
+              }
+              if (choice === 'install-enable') {
+                const install = steps[0]
+                if (install?.outcome !== 'reported' || install.result.code !== 0 || runner.signal.aborted) {
+                  steps.push({ verb: 'enable', outcome: 'not-attempted',
+                    reason: runner.signal.aborted ? 'Client is closing.' : 'Installation was not confirmed.' })
+                } else {
+                  active = 'enable'
+                  const result = await daemonAdmin.run({ verb: 'enable' })
+                  active = undefined
+                  steps.push({ verb: 'enable', outcome: 'reported', result })
+                }
+              }
+              return steps
+            }, {
+              diag: runner.diag,
+              sessionId: () => runner.currentSessionId,
+              onResult: settle,
+              onError: finishUnknown,
+              onCancel: finishUnknown,
+            })
+          },
+        }),
         createModelsPage,
         createAccountPage,
         createHostNumericSettingsPage: (kind, done, onAuthoritativeChange, entry) => {
@@ -2392,30 +2448,10 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
     if (base.backend === 'direct' && backend === 'daemon') {
       return {
         ...verified,
-        followUp: { kind: 'daemon-service-install', installable: backendServiceInstallable() },
+        followUp: { kind: 'daemon-setup' },
       }
     }
     return verified
-  }
-
-  /**
-   * Whether THIS composition may offer the explicit service install: a local
-   * Linux/macOS platform and the process-local admin capability (which exists
-   * only when the official local Profile identity was proven). This is a
-   * capability fact, never a Host/manager probe.
-   */
-  const backendServiceInstallable = (): boolean =>
-    (process.platform === 'linux' || process.platform === 'darwin')
-    && runner.profileDaemonAdmin !== undefined
-
-  /**
-   * The safe one-line refusal summary for a failed install: the control plane
-   * already sanitizes its stderr (no argv, cookie, private path or secret), so
-   * its first line is the stable manager/ownership reason the UI may show.
-   */
-  const daemonInstallRefusalDetail = (result: { readonly stderr: string }): string => {
-    const line = result.stderr.split('\n').map(part => part.trim()).find(part => part !== '')
-    return line === undefined || line === '' ? 'the install could not be verified' : line
   }
 
   /** The TUI-settings-document writers. Deliberately NARROWER than

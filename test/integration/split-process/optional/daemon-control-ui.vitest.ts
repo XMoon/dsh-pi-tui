@@ -229,6 +229,7 @@ async function chooseBackendCandidate(
   )
   expect(focused.includes('Enter confirm'), `${label}: Enter confirm is not painted for the focused candidate`).toBe(true)
   await client.press('Enter')
+  if (target === 'Daemon') await dismissDaemonSetupFollowUp(client, label)
   await waitForFrame(
     client,
     frame => new RegExp(`Value\\s+${target}(?:\\s|$)`, 'u').test(frame) && frame.includes('Saved'),
@@ -237,30 +238,19 @@ async function chooseBackendCandidate(
   )
 }
 
-/**
- * The verified Direct→Daemon save offers the optional OS-supervision follow-up.
- * Wait for its actual painted state, dismiss it with the safe `Not now` (or the
- * contract Esc), and prove it closed. Daemon→Direct never offers this follow-up,
- * so its caller must not wait for an impossible frame.
- */
-async function dismissServiceInstallFollowUp(client: SplitProcessClient, label: string): Promise<void> {
-  const followUp = await waitForFrame(
-    client,
-    frame => frame.includes('Optional OS supervision'),
-    `${label}: optional service follow-up`,
-    15_000,
-  )
-  if (selected(followUp, 'Not now')) {
-    await client.press('Enter')
-  } else {
-    // The current contract's Esc dismissal withdraws the follow-up with zero
-    // management IO; it never confirms an install.
-    await client.press('Escape')
-  }
+/** Withdraw the verified transition suggestion without management IO. */
+async function dismissDaemonSetupFollowUp(client: SplitProcessClient, label: string): Promise<void> {
   await waitForFrame(
     client,
-    frame => !frame.includes('Optional OS supervision'),
-    `${label}: follow-up dismissed`,
+    frame => frame.includes('Daemon setup') && frame.includes('Daemon works without installing'),
+    `${label}: optional daemon setup`,
+    60_000,
+  )
+  await client.press('Escape')
+  await waitForFrame(
+    client,
+    frame => !frame.includes('Daemon works without installing') && /Value\s+Daemon(?:\s|$)/u.test(frame) && frame.includes('Saved'),
+    `${label}: restored Backend detail`,
     15_000,
   )
 }
@@ -340,7 +330,6 @@ async function saveBackendThroughUi(
   assertBackendDetail(detail, label)
   await openBackendChoice(client, label)
   await chooseBackendCandidate(client, target, label)
-  if (target === 'Daemon') await dismissServiceInstallFollowUp(client, label)
   await closeSettings(client, label)
 }
 
@@ -563,7 +552,7 @@ test.skipIf(process.platform !== 'linux')(
       const h2AfterA = await authenticateHost(sceneT, hostH2, 'isolated Host after the leaving exit')
       assertSameHostKernel(h2Before, h2AfterA, 'isolated Host after the leaving exit')
 
-      // A2: fresh Client on the SAME H1; restore Daemon (Not now) and then save
+      // A2: fresh Client on the SAME H1; restore Daemon (dismiss Setup) and then save
       // Direct again so THIS Client earns the real conversion intent.
       const clientA2 = await sceneS.startClient({
         label: 'confirming',
@@ -695,7 +684,7 @@ test.skipIf(process.platform !== 'linux')(
       assertClientReadyOnHost(clientB, host, 'peer Client')
 
       // A earns the real conversion intent while its own mirror follows its own
-      // writes: Direct -> Daemon (Not now) -> Direct.
+      // writes: Direct -> Daemon (dismiss Setup) -> Direct.
       await saveBackendThroughUi(clientA, 'Daemon', 'stale-before-offer Client direct->daemon')
       await saveBackendThroughUi(clientA, 'Direct', 'stale-before-offer Client daemon->direct')
       expect(

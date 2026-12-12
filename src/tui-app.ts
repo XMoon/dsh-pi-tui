@@ -184,6 +184,8 @@ import { JobInspectorPanel, type JobCopyUnavailable } from './tui/panels/job-ins
 import {
   SettingsWorkspacePanel,
   type SettingsAuthPage,
+  type DaemonSetupCapability,
+  type DaemonSetupConfirm,
   type SettingsWorkspaceCategoryId,
   type SettingsWorkspaceCommitOutcome,
   type SettingsWorkspaceCommitRequest,
@@ -2035,16 +2037,8 @@ export interface SettingsWorkspaceOpenOptions {
    * workspace is read-only and its edit verbs report that no writer exists.
    */
   readonly onCommit?: (request: SettingsWorkspaceCommitRequest) => Promise<SettingsWorkspaceCommitOutcome>
-  /**
-   * M6 UX PR2: the ONE explicit Profile service install, offered only after a
-   * verified `direct → daemon` transition in the SAME lease. The command layer
-   * owns the install task and settles exactly once with the control plane's own
-   * result; the app fences the settlement against THIS screen lease. Absent
-   * when the composition cannot prove the local capability.
-   */
-  readonly onBackendServiceInstall?: (
-    settle: (result: { readonly ok: boolean; readonly detail?: string }) => void,
-  ) => void
+  readonly daemonSetup?: DaemonSetupCapability
+  readonly onDaemonSetupConfirm?: DaemonSetupConfirm
   /**
    * The lazy factory of the ONE embedded Plugin Manager page hosted INSIDE this
    * Settings workspace (`Settings → Plugins`). The app owner supplies it from
@@ -29394,21 +29388,13 @@ export class TuiApp {
           },
         })
       },
-      // M6 UX PR2: the ONE explicit service install, fenced against THIS
-      // screen lease exactly like onCommit. A late or superseded settlement
-      // never repaints a newer follow-up; the command layer keeps the task's
-      // single-run ownership.
-      onBackendServiceInstall: (settle) => {
-        const install = options.onBackendServiceInstall
-        if (install === undefined) {
-          settle({ ok: false, detail: 'the local daemon administration capability is unavailable' })
-          return
-        }
-        install((result) => {
+      daemonSetup: options.daemonSetup,
+      ...(options.onDaemonSetupConfirm === undefined ? {} : {
+        onDaemonSetupConfirm: (choice, settle) => options.onDaemonSetupConfirm!(choice, result => {
           if (this.disposed || this.workspaceLease !== record) return
           settle(result)
-        })
-      },
+        }),
+      }),
     }, {
       // A typed row deeplink restores ITS row: a re-entry from a specialist
       // page (or the Web page) never lands the user on the default theme row.

@@ -1060,7 +1060,7 @@ function setup(options: HarnessOptions = {}): Harness {
     },
     // The official Profile identity the composition proved (the ACP page's ONE
     // Copy source; never an argv/cwd/env guess).
-    profileDaemonAdmin: { profile: 'pi-tui', run: async () => ({ code: 0, stdout: '', stderr: '' }) },
+    profileDaemonAdmin: { profile: 'pi-tui', platform: process.platform, run: async () => ({ code: 0, stdout: '', stderr: '' }) },
     refreshStatus: () => { calls.push('refreshStatus') },
     // M6-1 F8: the ONE session-policy observation + the transport-neutral
     // async exact-session write, on the SAME captured scope. The observation
@@ -13311,6 +13311,8 @@ test('the Backend row writes Daemon through its own port and verifies the re-rea
     await key(h, '\r')
     await h.vt.waitForRender()
     assert.deepEqual(h.backendStartupWrites(), ['daemon'], 'the port receives exactly one daemon write')
+    assert.match(h.view(), /Daemon setup/u)
+    await key(h, '\x1b')
     assert.match(h.view(), /\bSaved\b/u, 'the authoritative re-read verified the write')
     assert.match(h.view(), /Daemon/u, 'the verified row reports the persisted preference')
     h.dispose()
@@ -13422,6 +13424,8 @@ test('a refused Backend write offers no Retry save and a fresh Change commits on
     await h.vt.waitForRender()
     assert.deepEqual(h.backendStartupWrites(), ['daemon', 'daemon'],
       'the fresh Change -> Confirm is the only second request')
+    assert.match(h.view(), /Daemon setup/u)
+    await key(h, '\x1b')
     assert.match(h.view(), /\bSaved\b/u, 'that fresh same-generation commit verifies')
     h.dispose()
   } finally {
@@ -13796,6 +13800,8 @@ test('a silent Config authority replacement refuses the painted Root Backend Cha
     await key(h, '\r')
     await h.vt.waitForRender()
     assert.deepEqual(h.backendStartupWrites(), ['daemon'], 'the fresh gesture performs the ONE real write')
+    assert.match(h.view(), /Daemon setup/u)
+    await key(h, '\x1b')
     assert.match(h.view(), /\bSaved\b/u)
     h.dispose()
   } finally {

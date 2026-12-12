@@ -291,6 +291,9 @@ function depsOf(fx: Fixture, overrides: Partial<DaemonControlDeps> = {}): Daemon
     darwinAccountHome: fx.accountHome,
     readRecord: () => undefined,
     inspectProcess: () => 'dead',
+    // Synthetic Host records do not own a live ACP HTTP endpoint. Tests of
+    // ACP observation supply their own result through this existing seam.
+    observeAcpStatus: async () => undefined,
     ...overrides,
   }
 }
@@ -303,6 +306,7 @@ function darwinDepsOf(fx: Fixture, overrides: Partial<DaemonControlDeps> = {}): 
     darwinAccountHome: fx.accountHome,
     readRecord: () => undefined,
     inspectProcess: () => 'dead',
+    observeAcpStatus: async () => undefined,
     ...overrides,
   }
 }
