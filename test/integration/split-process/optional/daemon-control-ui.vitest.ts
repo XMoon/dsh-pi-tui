@@ -84,7 +84,6 @@ test.skipIf(process.platform !== 'linux')(
       expect(direct.host).toBeNull()
       expect(direct.surface?.marker).toBe('composer')
       expect(await direct.text()).not.toContain('Choose your runtime')
-      const patch = join(scene.installation.profileDir, 'cordis.patch.yml')
       const startup = () => (parseYaml(readFileSync(patch, 'utf8')) as Array<{ id: string; config?: Record<string, unknown> }>).find(row => row.id === 'tui-startup')?.config
       expect(startup()?.backend).toBe('direct')
       expect(startup()?.onboarding).toBe('complete')
@@ -143,7 +142,13 @@ test.skipIf(process.platform !== 'linux')(
   async () => {
     const scene = await createSplitProcessScene()
     try {
-      seedStartupBackend(scene, 'direct')
+      // The public launcher selects its backend before the Host-side legacy
+      // settings migration. Seed the actual persisted USER Profile layer of
+      // an existing Direct user, without an env selector or progress marker.
+      const patch = join(scene.installation.profileDir, 'cordis.patch.yml')
+      const prior = readFileSync(patch, 'utf8')
+      const document = prior.split('\n').filter(line => line.trim() !== '[]').join('\n').trimEnd()
+      writeFileSync(patch, `${document}${document === '' ? '' : '\n'}- id: tui-startup\n  config:\n    backend: direct\n`, { mode: 0o600 })
       const direct = await scene.startPublicDaemon({ label: 'old-direct', surface: 'onboarding', cols: 120, rows: 40 })
       expect(direct.backend).toBeNull()
       expect(direct.client).toBeNull()
