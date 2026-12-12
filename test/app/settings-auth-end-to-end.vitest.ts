@@ -800,12 +800,13 @@ test('/logout mykey deletes the flow RECORD, never the MYKEY reference (RFL-001 
   const h = open()
   await h.vt.waitForRender()
   h.invoke('/logout mykey')
-  await h.vt.waitForRender()
-  assert.match(h.view(), /plugin\/mykey/u)
-  assert.match(h.view(), /Clear stored credential/u)
+  await waitForFrame(h.view,
+    frame => frame.includes('plugin/mykey') && frame.includes('> Clear credential'),
+    () => h.vt.waitForRender(), 'the exact flow record is ready for clear confirmation')
   await key(h, '\r')
-  await h.vt.waitForRender()
-  assert.ok(h.calls.includes('delete:plugin/mykey'), h.calls.join(','))
+  await waitForFrame(h.view, frame => frame.includes('local stored credential cleared'),
+    () => h.vt.waitForRender(), 'the confirmed flow record deletion was read back')
+  assert.deepEqual(h.calls.filter(call => call.startsWith('delete:')), ['delete:plugin/mykey'])
   assert.equal(h.calls.some(call => call.startsWith('unset:')), false, h.calls.join(','))
   h.close()
 })
