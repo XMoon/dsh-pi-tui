@@ -462,7 +462,11 @@ export type ProfileDaemonAdminIntent =
 export interface ProfileDaemonAdminPort {
   readonly profile: string
   readonly platform: NodeJS.Platform
-  run(intent: ProfileDaemonAdminIntent): Promise<import('./remote-process/local-daemon-control.ts').DaemonControlResult>
+  run(intent: ProfileDaemonAdminIntent): Promise<{
+    readonly code: number
+    readonly stdout: string
+    readonly stderr: string
+  }>
 }
 
 /**

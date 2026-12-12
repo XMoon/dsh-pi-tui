@@ -320,7 +320,11 @@ export type DaemonSetupCapability =
   | { readonly profile: string; readonly choices: readonly { readonly id: DaemonSetupChoice; readonly label: string }[]; readonly risk: readonly string[] }
   | { readonly reason: string }
 export type DaemonSetupStep =
-  | { readonly verb: 'install' | 'enable'; readonly outcome: 'reported'; readonly result: import('../../app/remote-process/local-daemon-control.ts').DaemonControlResult }
+  | { readonly verb: 'install' | 'enable'; readonly outcome: 'reported'; readonly result: {
+    readonly code: number
+    readonly stdout: string
+    readonly stderr: string
+  } }
   | { readonly verb: 'install' | 'enable'; readonly outcome: 'unknown' }
   | { readonly verb: 'install' | 'enable'; readonly outcome: 'not-attempted'; readonly reason: string }
 export type DaemonSetupConfirm = (choice: DaemonSetupAction, settle: (steps: readonly DaemonSetupStep[]) => void) => void
