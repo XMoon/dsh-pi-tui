@@ -636,7 +636,7 @@ It requires two private inputs:
 
 The Process business project, the default/native Upgrade projects and the
 ordinary npm-mode standalone smokes (`smoke:official-presets`,
-`smoke:startup-strictness`, `smoke:job-controller-profile` and
+`smoke:startup-strictness` and
 `smoke:direct-empty-retirement`) reuse the same account-level pnpm content store
 and metadata cache. The default root is
 `<account home>/.cache/dsh-pi-tui-test/{pnpm-store,pnpm-cache}`. Set

@@ -1361,6 +1361,105 @@ async function readDurableEventTypes(
   return (await readDurableEvents(host, sessionId)).map(event => event.type)
 }
 
+test('card-less preset commands report their actual Session outcome without forging Host command events', { timeout: 90_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
+  const presetId = 'm7-c-default'
+  const alternate = 'm7-c-alternate'
+  const host = await mountRemotePresentationHost(life, presetId, {
+    presetProfile: [{ id: presetId }, { id: alternate }],
+  })
+  const fixture = await mountRemoteRunner(life, { host, presetId, productionSerializer: true })
+  const editor = mountedEditor(fixture)
+  const app = fixture.runnerApp() as TuiApp
+  const notices: Array<{ text: string; kind: 'info' | 'error' }> = []
+  const originalNotify = app.notify
+  app.notify = function (text, kind = 'info') {
+    notices.push({ text, kind })
+    originalNotify.call(this, text, kind)
+  }
+  life.defer(() => { app.notify = originalNotify })
+  const viewport = () => fixture.vt.getViewport().join('\n').replace(/\s+/gu, ' ')
+  const before = new Set(host.ctx.sessions.list().map(session => String(session.id)))
+  const submit = (text: string) => { editor.setDraft(text); editor.submitDraft() }
+  const report = async (command: string, expected: string, kind: 'info' | 'error' = 'info') => {
+    const cut = notices.length
+    submit(command)
+    await waitFor(command + ' visible result', () => viewport().includes(expected), 20_000)
+    const matching = notices.slice(cut).filter(notice => notice.text.includes(expected))
+    assert.equal(matching.length, 1)
+    assert.equal(matching[0]!.kind, kind)
+  }
+  await waitFor('sessionless composer', () => viewport().includes('❯'), 20_000)
+  const defaultId = host.ctx.get('agentPresets')!.defaultId
+  await report('/preset status', `preset: none · default: ${defaultId}`)
+  await report('/preset default', `default preset: ${defaultId}`)
+  await report('/preset missing-m7-c', 'not found', 'error')
+  await report(`/preset ${alternate}`, `new sessions will start on preset ${alternate}`)
+  assert.equal(host.ctx.sessions.list().filter(session => !before.has(String(session.id))).length, 0)
+  submit('/new')
+  let id: string | undefined
+  await waitFor('new Session uses pending preset', () => {
+    id = host.ctx.sessions.list().map(session => String(session.id)).find(value => !before.has(value))
+    return id !== undefined && fixture.aggregate.presentation.sessionFacts.sessionStatus(id)?.preset === alternate
+  }, 20_000)
+  assert.ok(id)
+  const sessionId = id
+  await report('/preset status', `preset: ${alternate} · default: ${defaultId}`)
+  await report(`/preset ${presetId}`, `session preset switched to ${presetId}`)
+  assert.equal(fixture.aggregate.presentation.sessionFacts.sessionStatus(sessionId)?.preset, presetId)
+  submit('start the preset session')
+  await waitFor('assistant turn settled', () => viewport().includes('remote reply')
+    && host.ctx.agents.get(SessionId(sessionId))?.status === 'idle', 20_000)
+  // Linux can exercise the actual terminal clipboard leg without touching
+  // a developer's native clipboard. The Direct clipboard suite covers the
+  // other delivery legs independently.
+  if (process.platform === 'linux') {
+    const writes: string[] = []
+    const originalWrite = process.stdout.write
+    const originalIsTTY = Object.getOwnPropertyDescriptor(process.stdout, 'isTTY')
+    const helperKeys = ['TMUX', 'DISPLAY', 'WAYLAND_DISPLAY'] as const
+    const saved = helperKeys.map(key => [key, process.env[key]] as const)
+    for (const key of helperKeys) delete process.env[key]
+    process.stdout.write = ((chunk: string | Uint8Array) => {
+      const value = typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8')
+      if (value.includes('\x1b]52;c;')) {
+        writes.push(value)
+        return true
+      }
+      return originalWrite.call(process.stdout, chunk)
+    }) as typeof process.stdout.write
+    Object.defineProperty(process.stdout, 'isTTY', { value: true, configurable: true })
+    try {
+      await report('/copy', 'copied last assistant message')
+      const payload = Buffer.from('remote reply', 'utf8').toString('base64')
+      assert.equal(writes.filter(value => value.includes(`\x1b]52;c;${payload}\x07`)).length, 1,
+        'one clipboard delivery carries the actual assistant text')
+    } finally {
+      process.stdout.write = originalWrite
+      if (originalIsTTY === undefined) delete (process.stdout as { isTTY?: boolean }).isTTY
+      else Object.defineProperty(process.stdout, 'isTTY', originalIsTTY)
+      for (const [key, value] of saved) {
+        if (value === undefined) delete process.env[key]
+        else process.env[key] = value
+      }
+    }
+  }
+  await report(`/preset ${alternate}`, 'has already started', 'error')
+  assert.equal(fixture.aggregate.presentation.sessionFacts.sessionStatus(sessionId)?.preset, presetId)
+  await report(`/preset default ${alternate}`, `default preset set: ${alternate}`)
+  assert.equal(host.ctx.get('agentPresets')!.defaultId, alternate)
+  assert.match(readFileSync(join(host.workRoot, 'profile', 'cordis.patch.yml'), 'utf8'),
+    new RegExp(`selectedDefault: ${alternate}`))
+  await report('/preset status', `preset: ${presetId} · default: ${alternate}`)
+  const committedSession = host.ctx.sessions.get(SessionId(sessionId))!
+  const events = committedSession.snapshotEvents().map(event => event.type)
+  assert.equal(events.filter(type => type === 'agent-preset/selected').length, 1)
+  assert.ok(!events.some(type => type === 'command/run' || type === 'command/done'))
+  const durable = await readDurableEventTypes(host, sessionId)
+  assert.ok(!durable.some(type => type === 'command/run' || type === 'command/done'))
+  assert.equal(host.ctx.sessions.list().filter(session => !before.has(String(session.id))).length, 1)
+})
+
 test('a REAL two-process writer-held Remote Session — prompt, /title and /preset recover structurally, and an explicit retry commits after the holder exits', { timeout: 90_000 }, async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
   const heldId = 'm3-5-pr5-writer-held'

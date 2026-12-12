@@ -19524,7 +19524,8 @@ async function handleRunBootstrapCli(message) {
     }
     await assertNoLiveMutationConsumers({ allowStableHost: false, label: 'RUN_BOOTSTRAP_CLI inherited-host-role' })
     response = await withBootstrapCliPatch(Buffer.from('- id: tui-app\n  disabled: true\n'), 'bootstrap CLI patch write', async () => {
-      const env = { ...installation.env, DSH_PI_TUI_ROLE: 'host' }
+      // The missing tui-app surface is a Direct-specific admission negative control.
+      const env = { ...installation.env, DSH_PI_TUI_ROLE: 'host', DSH_PI_TUI_BACKEND: 'direct' }
       delete env.DSH_PI_TUI_HOST_ENTRY
       const handle = await runTrackedOnce(installation.dshInvocation, ['--profile', 'pi-tui'],
         installation.profileDir, env, 'installed regular CLI with an inherited Host role', 180_000)

@@ -1702,8 +1702,8 @@ test('a switch paints a pre-commit command and settles one issued after the fold
  *
  * The Composer is live in both. A command submitted there must never be
  * routed against the not-yet-replaced sessionless surface: a pure read such
- * as `/preset status` would run locally and its successful text has no
- * command card to render it, so the command used to silently disappear.
+ * as `/preset status` would run locally on the wrong subject instead of
+ * reaching the newly published Session through its official command plane.
  *
  * Both barriers are the REAL production awaits (the Workspace registry create
  * and the Direct Workspace attach), never sleeps: the intent registered by the
@@ -1851,6 +1851,8 @@ test('commands submitted before /new publishes its Session run on the new Sessio
   }
   assert.ok(presetDefaultReads > readsBeforeAttach,
     'the status handlers must run after the transition settled, against the new Session')
+  assert.ok(!probe.notices.some(notice => /preset: .* · default:/u.test(notice)),
+    'the Direct live command cards own the results; no duplicate transient status notice')
 })
 
 /**

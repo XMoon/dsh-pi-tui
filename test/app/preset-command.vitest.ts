@@ -533,7 +533,7 @@ test('/preset <id> with no session surfaces the standing degradation notice', as
   assert.equal(t.pending.value, 'ptc')
   await t.view()
   const view = t.vt.getViewport().join('\n')
-  assert.ok(view.includes('preset exploded'), `degradation notice missing:\n${view}`)
+  assert.match(view.replace(/\s+/gu, ' '), /new sessions will start on preset ptc; .*preset exploded/u, 'confirmation and degradation must both survive in the painted notice')
   t.app.stop()
 })
 
@@ -569,6 +569,19 @@ test('/preset default code writes a legal custom roster entry', async () => {
   assert.deepEqual(result, { kind: 'success', text: 'default preset set: code' })
   assert.deepEqual(writes, [[{ op: 'set', path: ['selectedDefault'], value: 'code' }]])
   assert.deepEqual(t.refreshes[0]?.target, { kind: 'preset', presetId: 'code' })
+  t.app.stop()
+})
+
+test('a superseded status read never announces the previous subject on the replacement surface', async () => {
+  const state = { agent: fakeAgent('old-status', []), generation: 1 }
+  const t = setup({ state, currentPreset: () => state.generation === 1 ? 'standard' : 'minimal' })
+  const older = t.run('status')
+  state.agent = fakeAgent('new-status', [])
+  state.generation += 1
+  assert.deepEqual(await older, { kind: 'success' }, 'an outdated read has no visible result')
+  assert.ok(!(await t.view()).includes('preset: standard · default:'), 'no stale status reached the surface')
+  assert.deepEqual(await t.run('status'), { kind: 'success', text: 'preset: minimal · default: standard' })
+  assert.ok((await t.view()).includes('preset: minimal · default: standard'))
   t.app.stop()
 })
 
@@ -1205,6 +1218,7 @@ async function settlePresetThroughOuterOwner(
   await done
   await new Promise(resolve => setImmediate(resolve))
   assert.equal(acks.length, 1, 'the gesture settled exactly once')
+  const view = await t.view() // capture the refusal before the next command replaces its notice
   // Read the displayed/current preset through the REAL `/preset status`
   // handler (the production consumer of `runner.currentPreset()`), NOT by
   // echoing the fixture's own baseline back: an optimistic local preset write
@@ -1218,7 +1232,7 @@ async function settlePresetThroughOuterOwner(
     handlerText,
     selects: selects.length,
     statusText: status.text ?? '',
-    view: await t.view(),
+    view,
     pendingPreset: t.pending.value,
   }
 }

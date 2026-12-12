@@ -2108,9 +2108,8 @@ export function registerTuiCommands(
    * otherwise leave no visible line. Refusal/cancellation/indeterminate outcomes
    * are deliberately NOT re-notified for those commands — they already have an
    * owner (the Direct command card, the controller's local-command error notice,
-   * or the handler's own inline `notify`). `runner.app === undefined` is the
-   * mounted-fact discriminator ("no PiTui presentation is installed") — never a
-   * Host/Remote backend decision.
+   * or the handler's own inline `notify`). Only a Direct PiTui command card
+   * suppresses this existing success notice.
    *
    * The `/title`/`/rename` entries are split by the outcome they carry, because
    * their base behavior differs, and each mount has exactly ONE visible owner
@@ -2129,7 +2128,7 @@ export function registerTuiCommands(
   const notify: (text: string, kind?: 'info' | 'error') => void =
     presentation?.notify ?? ((text, kind) => { app?.notify(text, kind) })
   const notifyOutcome = (text: string, kind: 'info' | 'error' = 'info'): void => {
-    if (app !== undefined) return
+    if (app !== undefined && runner.backendKind === 'direct') return
     notify(text, kind)
   }
   const notifyTitleRefusal = (text: string): void => {
