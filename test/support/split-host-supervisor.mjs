@@ -214,6 +214,7 @@ let sameKernelProcess
 let listKernelGroupMembers
 let resolveDshKoffi
 let createPublicObservation
+let publicNamedEntryCandidate
 let isPublicObservationPlatformSupported
 /** The ONE test-only public observation seam, initialized from this Scene. */
 let publicObservation
@@ -454,6 +455,7 @@ const modulesReady = Promise.all([
   listKernelGroupMembers = nativeIdentity.listKernelGroupMembers
   resolveDshKoffi = nativeDarwin.resolveDshKoffi
   createPublicObservation = publicObservation.createPublicObservation
+  publicNamedEntryCandidate = publicObservation.publicNamedEntryCandidate
   isPublicObservationPlatformSupported = publicObservation.isPublicObservationPlatformSupported
   inspectInstalledProfileScope = localScope.inspectInstalledProfileScope
   materializeBuild = localScope.materializeBuild
@@ -1583,11 +1585,12 @@ function scanCrossHomeCandidates(reservation, reason) {
     if (basic.pgid !== pid) continue
     const argv = observation.argvEntry(pid)
     if (argv.kind === 'gone') continue
-    if (argv.kind !== 'ok') {
+    const candidate = publicNamedEntryCandidate(argv, reservation.entry, 'local-host.mjs')
+    if (candidate === undefined) {
       recordUnknown(pid, argv.code ?? 'ARGV_UNKNOWN')
       continue
     }
-    if (argv.entry !== reservation.entry) continue
+    if (!candidate) continue
     const captured = observation.capture(pid, {
       entry: reservation.entry,
       home: reservation.home,
@@ -13192,10 +13195,11 @@ function livePublicHostPids() {
     if (identity.pgid !== pid || identity.sid !== pid) continue
     const argv = obs.argvEntry(pid)
     if (argv.kind === 'gone') continue
-    if (argv.kind !== 'ok') {
+    const candidate = publicNamedEntryCandidate(argv, entry, 'local-host.mjs')
+    if (candidate === undefined) {
       throw new Error(`PUBLIC_COLD_SCAN_UNKNOWN: PID ${String(pid)} argv is unreadable (${argv.code})`)
     }
-    if (argv.entry !== entry) continue
+    if (!candidate) continue
     const captured = obs.capture(pid, { entry, home, uid, requireEnv: true })
     if (captured.kind === 'captured') {
       pids.push({ pid, birth: captured.process.birth })
@@ -13239,24 +13243,11 @@ function livePublicClientPids() {
     }
     const argv = obs.argvEntry(pid)
     if (argv.kind === 'gone') continue
-    if (argv.kind === 'ok') {
-      // No/nonabsolute/different argv[1] is positively unrelated to the exact
-      // reserved installed Client entry.
-      if (argv.entry !== entry) continue
-    } else if (argv.kind === 'unknown' && argv.code === 'ENTRY_UNREADABLE') {
-      // ENTRY_UNREADABLE means an absolute argv[1] whose canonicalization
-      // failed and carries the raw argv. Only the exact reserved absolute
-      // entry is a plausible target; any other invalid absolute entry is
-      // positively unrelated. The plausible target still goes through the
-      // full capture/admission and remains unknown on failure.
-      const raw = argv.argv
-      if (!Array.isArray(raw)) {
-        throw new Error(`PUBLIC_CLIENT_SCAN_UNKNOWN: PID ${String(pid)} ENTRY_UNREADABLE carries no argv`)
-      }
-      if (raw[1] !== entry) continue
-    } else {
+    const candidate = publicNamedEntryCandidate(argv, entry, 'local-client.mjs')
+    if (candidate === undefined) {
       throw new Error(`PUBLIC_CLIENT_SCAN_UNKNOWN: PID ${String(pid)} argv is unreadable (${String(argv.code)})`)
     }
+    if (!candidate) continue
     const captured = obs.capture(pid, { entry, home, uid, requireEnv: true })
     if (captured.kind === 'captured') {
       pids.push({ pid, birth: captured.process.birth, entry: 'local-client.mjs' })
@@ -17074,7 +17065,7 @@ async function handleFinalize(message) {
       try {
         await settleIndependentDaemonHandlers('FINALIZE')
       } catch (error) {
-        preconditions.push(boundedError(error))
+        preconditions.push(redactText(boundedErrorText(error)))
       }
       for (const producer of independentDaemonProducers) {
         if (producer.settled !== true) {

@@ -74,6 +74,21 @@ export class PublicObservationError extends Error {
   }
 }
 
+/**
+ * Global scans of the installed public Host/Client use the named dist entry
+ * which the product actually passes to Node. A failed realpath of an
+ * unrelated absolute argument is not an unknown product process.
+ * A plausible named entry still requires full capture, including its home.
+ */
+export function publicNamedEntryCandidate(observed, entry, role) {
+  if (observed.kind === 'ok') return observed.entry === entry
+  if (observed.kind === 'unknown' && observed.code === 'ENTRY_UNREADABLE'
+    && typeof observed.argv?.[1] === 'string') {
+    return observed.argv[1] === entry || observed.argv[1].endsWith(`/dist/${role}`)
+  }
+  return undefined
+}
+
 export function isPublicObservationPlatformSupported(platform = process.platform) {
   return SUPPORTED_PLATFORMS.has(platform)
 }
@@ -568,7 +583,16 @@ export function admitPublicObservation(observation, expected = {}) {
   }
   if (expected.entry !== undefined) {
     const actual = canonicalEntry(argv[1])
-    if (actual === undefined) return { admitted: false, reason: 'canonical-entry-unreadable' }
+    if (actual === undefined) {
+      // An unavailable entry in another positively identified private home
+      // cannot be this Scene's process. A missing or matching home proves
+      // no such exclusion.
+      if (expected.home !== undefined && observation.envMap?.has('DSH_HOME')
+        && observation.envMap.get('DSH_HOME') !== expected.home) {
+        return { admitted: false, reason: 'dsh-home-mismatch' }
+      }
+      return { admitted: false, reason: 'canonical-entry-unreadable' }
+    }
     if (actual !== canonicalEntry(expected.entry)) {
       return { admitted: false, reason: 'canonical-entry-mismatch' }
     }
