@@ -360,6 +360,8 @@ diagnostic outside the routine preflight). The registry is the single source
 of truth; each entry declares its classification. Keep it that way: add new
 gates there, run local-preflight gates through `pnpm check:gates`, and keep
 the exact packed-candidate source-leak command as CI's only direct gate step.
+Local `check` runs every preflight gate; Hosted CI and `verify:release` omit
+only the duplicate Pi surface gate covered by their required full Product suite.
 
 The workspace must already be materialized: npm mode after `mise run setup` (or
 an equivalent frozen install), Source Mode after `mise run source:bootstrap`
@@ -513,6 +515,5 @@ compatibility.
   are acceptable).
 - Background bash jobs may ignore the `workdir` parameter; prefix them with an
   explicit `cd <repo> && ...` when the checkout matters.
-- The node `--test` spec reporter is unreliable for the full suite; for full
-  acceptance use TAP and require `# fail 0`. The spec reporter is fine for a
-  single file or a small explicit list.
+- For the vendored fork's Node runner, use TAP for full-suite acceptance and
+  require `# fail 0`; ordinary suites use native Vitest results.

@@ -252,7 +252,8 @@ It runs the required checks, product tests, production audit and explicit
 qualifies the package. The release smokes and fresh-profile install must use
 the exact packed candidate; source tests alone are insufficient. The shared
 [quality-gate registry](../../scripts/run-quality-gates.mjs) owns the gate
-inventory and the release-only duplicate-test exclusion.
+inventory and the duplicate Product-test exclusion for callers that require
+the full Product suite.
 
 For everyday pre-push work use [`mise run check`](./development.md#local-pre-push-checks).
 A green preflight does not replace release verification. There is no automatic

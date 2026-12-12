@@ -736,10 +736,8 @@ test('disposal clears the REAL OSC 9;4 indicator and stops its keepalive (plan Â
   vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
   t.onTestFinished(() => { vi.useRealTimers() })
   const writes: string[] = []
-  // The stdout spy is installed ONLY around synchronous capture windows: no
-  // other task can run inside them, so the node:test child (which reports its
-  // results through stdout) can neither lose a result line nor have raw OSC
-  // bytes injected into the report.
+  // The stdout spy is installed only around synchronous capture windows;
+  // restore it before returning control to the runner.
   const captured = <T>(run: () => T): T => {
     const previousWrite = process.stdout.write
     process.stdout.write = ((chunk: unknown) => { writes.push(String(chunk)); return true }) as never

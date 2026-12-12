@@ -891,14 +891,8 @@ on that would be a false assurance, which is worse than no gate.
 
 ## 5. The operator tools
 
-Two recurring reports over the living test tree. They are read-only (the
-baseline generator excepted, and it only rewrites the recorded floor), and
-each has a package-script entry point:
-
-| Command | What it reports |
-|---|---|
-| `mise exec -- pnpm report:execution-topology` | the script → leaf → CI job mapping, and the leaves driven by more than one script |
-| `mise exec -- pnpm baseline:fixed-waits` | regenerates the fixed-wait floor the policy guard compares against |
+`mise exec -- pnpm baseline:fixed-waits` regenerates the fixed-wait floor
+the policy guard compares against.
 
 ## 6. What this document does NOT own
 

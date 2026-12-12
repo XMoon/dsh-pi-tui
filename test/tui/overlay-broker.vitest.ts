@@ -3,7 +3,7 @@
  * single suppressor, explicit visibility intent separate from suppression,
  * per-node focus intent, current logical z-order and physical rebinding across
  * a fullscreen swap. The surface-level lease capability is covered here too.
- * @module @xmoon76/dsh-pi-tui/overlay-broker.test
+ * @module @xmoon76/dsh-pi-tui/overlay-broker.vitest
  */
 
 import assert from 'node:assert/strict'
@@ -403,7 +403,6 @@ test('TuiApp: the surface dispose closes every still-owned plugin overlay lease'
 })
 
 test('TuiApp: final dispose stops the output viewer refresh timer even without the closer (X007)', async () => {
-  const { mock } = await import('node:test')
   const { VirtualTerminal } = await import('../support/virtual-terminal.ts')
   const { TuiApp } = await import('../../src/tui-app.ts')
   vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
@@ -432,7 +431,6 @@ test('TuiApp: final dispose stops the output viewer refresh timer even without t
 })
 
 test('TuiApp: openOutputViewer after final dispose mints no refresh timer (round-1 P1)', async () => {
-  const { mock } = await import('node:test')
   const { VirtualTerminal } = await import('../support/virtual-terminal.ts')
   const { TuiApp } = await import('../../src/tui-app.ts')
   vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })

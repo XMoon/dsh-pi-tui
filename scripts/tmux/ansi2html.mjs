@@ -4,7 +4,7 @@
  * page that preserves the TUI's colors, for eyeballing themes outside a
  * terminal. Usage: node ansi2html.mjs <input.ansi> <output.html> [title]
  * The conversion is exported so the color mappings are unit-testable
- * (`node --test ansi2html.test.mjs`).
+ * (`mise run test:tmux`).
  */
 import { readFileSync, writeFileSync } from 'node:fs'
 import { pathToFileURL } from 'node:url'

@@ -11,8 +11,8 @@ import { defineConfig } from 'vitest/config'
  * point and runs every configured project, including opt-in native projects
  * once their files exist.
  *
- * This config exists for split-process Vitest E2E coverage; it does not
- * replace the repository's node:test lanes. The CI `split-process` job
+ * This config owns the packed Split and Upgrade projects; ordinary projects
+ * are defined in vitest.config.ts. The CI `split-process` job
  * selects its Release cases from these projects.
  */
 export default defineConfig({
