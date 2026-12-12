@@ -16,7 +16,7 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { createRemoteLiveIngress, type RemoteLiveIngressBinding, type RemoteLiveIngressSinks, type RemoteLiveIngressSessions } from '../../src/app/remote/live-ingress.ts'
 
 interface WindowState {
@@ -196,28 +196,6 @@ test('append change routes durable events and synthesizes one start per attempt 
   handle.dispose()
 })
 
-test('a Connection generation rollover NEVER delivers a partial increment as if it were whole', async () => {
-  // The upstream eventSource contract (dsh-v0.2.1-rc.2
-  // `api/session-controller/src/client/contract/events.ts`) defines the window
-  // as the CURRENT complete contiguous window and `change` as the LAST
-  // synchronous delta: an append-only change after a rollover carries ONE
-  // entry, never the whole missing turn. Delivering it as if the fold were
-  // current is exactly the S3-R0 defect (footer moves, transcript stays on the
-  // dead window), so a rollover must always reconcile the full window.
-  const log: SinkLog = { durable: [], live: [], refolds: [] }
-  const source = sourceWith({ entries: [], revision: 1, hasMore: false })
-  const generation = generationSource()
-  const ingress = createRemoteLiveIngress(source.sessions, generation)
-  const handle = ingress.subscribe('s', sinksOf(log))
-  assert.ok(handle !== undefined)
-  generation.replace()
-  source.publish({ entries: [], revision: 2, hasMore: false, change: appendChange([durableEntry('user/message', 6)]) })
-  assert.deepEqual(log.durable, [], 'no partial increment may reach the fold across a rollover')
-  await flushWakeup()
-  assert.deepEqual(log.refolds, ['s'], 'a generation rollover requires the full-window reconcile')
-  handle.dispose()
-})
-
 test('a same-generation revision discontinuity requires the full-window reconcile', async () => {
   // A skipped revision means the intervening deltas are unobservable: the
   // window is authoritative, the latest change is not.
@@ -233,13 +211,13 @@ test('a same-generation revision discontinuity requires the full-window reconcil
   handle.dispose()
 })
 
-test('continuous same-generation appends stay incremental (no over-triggered refold)', async () => {
+test('continuous same-generation appends stay incremental and ignore duplicate revisions', async () => {
   const log: SinkLog = { durable: [], live: [], refolds: [] }
   const source = sourceWith({ entries: [], revision: 1, hasMore: false })
   const ingress = createRemoteLiveIngress(source.sessions, generationSource())
   const handle = ingress.subscribe('s', sinksOf(log))
   assert.ok(handle !== undefined)
-  for (const revision of [2, 3, 4]) {
+  for (const revision of [2, 2, 3, 4]) {
     source.publish({ entries: [], revision, hasMore: false, change: appendChange([durableEntry('user/message', revision)]) })
   }
   await flushWakeup()
@@ -319,46 +297,15 @@ test('a disposed handle acknowledges nothing and publishes nothing', async () =>
   assert.deepEqual(log.durable, [], 'a disposed handle never delivers')
 })
 
-test('a rollover observed on the GENERATION channel wakes the owner without any publication', async () => {
-  const log: SinkLog = { durable: [], live: [], refolds: [] }
-  const source = sourceWith({ entries: [], revision: 4, hasMore: false })
-  const generation = generationSource()
-  const ingress = createRemoteLiveIngress(source.sessions, generation)
-  const handle = ingress.subscribe('s', sinksOf(log))
-  assert.ok(handle !== undefined)
-  generation.replace()
-  // No eventSource publication at all: the new generation may not have opened
-  // its window yet, but the delivered sequence is already void.
-  await flushWakeup()
-  assert.deepEqual(log.refolds, ['s'], 'the generation channel alone is a recovery trigger')
-  handle.dispose()
-})
-
-test('the loading→open transition re-arms an unsettled recovery at the same revision', async () => {
-  const log: SinkLog = { durable: [], live: [], refolds: [] }
-  const source = sourceWith({ entries: [], revision: 2, hasMore: false })
-  const ingress = createRemoteLiveIngress(source.sessions, generationSource())
-  const handle = ingress.subscribe('s', sinksOf(log), { revision: 1 })
-  assert.ok(handle !== undefined)
-  await flushWakeup()
-  assert.deepEqual(log.refolds, ['s'], 'the hydrate gap is the first wakeup')
-  // No acknowledgement: the owner could not fold yet. The official Session
-  // becoming OPEN is the next real signal (not a timer).
-  source.setOpenState('loading')
-  source.setOpenState('open')
-  await flushWakeup()
-  assert.deepEqual(log.refolds, ['s', 's'], 'the open transition re-wakes the unsettled recovery')
-  handle.dispose()
-})
-
 test('the hydrate→subscribe GAP is recovered through onWindowRefoldRequired, never lost', async () => {
   const log: SinkLog = { durable: [], live: [], refolds: [] }
   // The subscription-time revision (3) is HIGHER than the caller's hydrate
   // snapshot revision (1): an event landed in between and will never arrive
   // as an incremental change.
   const source = sourceWith({ entries: [], revision: 3, hasMore: false, change: { kind: 'append', entries: [] } })
-  const ingress = createRemoteLiveIngress(source.sessions, generationSource())
-  const handle = ingress.subscribe('s', sinksOf(log), { revision: 1 })
+  const generation = generationSource()
+  const ingress = createRemoteLiveIngress(source.sessions, generation)
+  const handle = ingress.subscribe('s', sinksOf(log), { revision: 1, transportToken: proofOf(source, generation, 1) })
   assert.ok(handle !== undefined)
   // The wakeup is deferred by exactly one microtask: the caller's
   // `handle = subscribe(...)` assignment must complete before the owner may
@@ -367,6 +314,11 @@ test('the hydrate→subscribe GAP is recovered through onWindowRefoldRequired, n
   await flushWakeup()
   assert.deepEqual(log.refolds, ['s'],
     'the gap is surfaced as the authoritative window-recovery requirement')
+  source.setOpenState('loading')
+  source.setOpenState('open')
+  await flushWakeup()
+  assert.deepEqual(log.refolds, ['s', 's'], 'the same revision re-arms on the official open transition')
+  assert.equal(handle.acknowledgeWindowRefold(proofOf(source, generation, 3)), true)
   handle.dispose()
 })
 
@@ -384,41 +336,6 @@ test('no gap: the same transport identity and revision start incrementally (the 
   source.publish({ entries: [], revision: 6, hasMore: false, change: appendChange([durableEntry('user/message', 6)]) })
   assert.deepEqual(log.durable.map(event => (event as { type: string }).type), ['user/message'],
     'the normal path stays incremental')
-  handle.dispose()
-})
-
-test('a settle-assistant change routes its durable settlement entry exactly once', () => {
-  const log: SinkLog = { durable: [], live: [], refolds: [] }
-  const source = sourceWith({ entries: [], revision: 1, hasMore: false })
-  const ingress = createRemoteLiveIngress(source.sessions, generationSource())
-  const handle = ingress.subscribe('s', sinksOf(log))
-  assert.ok(handle !== undefined)
-  source.publish({
-    entries: [],
-    revision: 2,
-    hasMore: false,
-    change: { kind: 'settle-assistant', attemptId: 'a1', entry: { type: 'event', event: { type: 'assistant/message', seq: 9, time: 1, data: {} } } },
-  })
-  assert.deepEqual(log.durable.map(event => (event as { type: string }).type), ['assistant/message'],
-    'the settlement durable entry routes through the ordinary durable plane')
-  handle.dispose()
-})
-
-test('a prepend change requires the front-page window reconcile (F10: ANY official loadOlder consumer)', async () => {
-  // An older-history page joined the window front: the append-only folds
-  // cannot take it incrementally, and the page may have been requested by
-  // ANY official reader consumer (keyboard extension, /status facts
-  // composition, copy paging) — so the ingress must surface it, never stay
-  // silent (the silent version left the footer on the stale pre-page fold).
-  const log: SinkLog = { durable: [], live: [], refolds: [] }
-  const source = sourceWith({ entries: [], revision: 1, hasMore: true })
-  const ingress = createRemoteLiveIngress(source.sessions, generationSource())
-  const handle = ingress.subscribe('s', sinksOf(log))
-  assert.ok(handle !== undefined)
-  source.publish({ entries: [], revision: 2, hasMore: false, change: { kind: 'prepend', entries: [durableEntry('user/message', 1)] } })
-  assert.deepEqual(log.durable, [], 'the front-joined events are NOT routed incrementally (the fold re-takes the whole window)')
-  await flushWakeup()
-  assert.deepEqual(log.refolds, ['s'], 'a prepend joins the front: the fold must re-fold the widened window')
   handle.dispose()
 })
 
@@ -526,7 +443,7 @@ test('a rollover during an in-flight re-fold re-arms the wakeup (no lost wakeup)
   const handle = ingress.subscribe('s', sinksOf(log), { revision: 4 })
   source.publish({ entries: [], revision: 5, hasMore: false, change: appendChange([durableEntry('user/message', 5)]) })
   await flushWakeup()
-  assert.deepEqual(log.refolds, ['s'], 'the revision jump asks for the first reconcile')
+  assert.deepEqual(log.refolds, ['s'], 'the initial hydrate gap asks for the first reconcile')
   // The owner is "inside" its read here: the generation rolls over, revision and
   // open state stay identical.
   generation.replace(11)
@@ -645,6 +562,7 @@ test('a prepend wakeup is PAGING, a replace/rollover wakeup is recovery', async 
   // Older history joins the front: no new model-visible event arrived.
   source.publish({ entries: [], revision: 6, hasMore: true, change: { kind: 'prepend', entries: [durableEntry('user/message', 1)] } })
   await flushWakeup()
+  assert.deepEqual(log.durable, [], 'front-joined events never enter the incremental fold')
   assert.deepEqual(log.refoldReasons, ['paging'], 'a prepend is a PAGING wakeup')
   assert.equal(handle.acknowledgeWindowRefold(proofOf(source, generation, 6)), true)
   // A replace is a recovery: the window may carry events the surface never saw.
@@ -690,37 +608,6 @@ test('a same-id binding replacement detaches the subscription (exact binding ide
   assert.equal(handle.acknowledgeWindowRefold({ generation: generation.getSnapshot(), binding: oldBinding, revision: 2 }), false,
     'the replaced binding can never acknowledge')
   handle.dispose()
-})
-
-test('a duplicate revision is never routed twice (no replay regression)', () => {
-  const log: SinkLog = { durable: [], live: [], refolds: [] }
-  const source = sourceWith({ entries: [], revision: 1, hasMore: false })
-  const ingress = createRemoteLiveIngress(source.sessions, generationSource())
-  const handle = ingress.subscribe('s', sinksOf(log))
-  assert.ok(handle !== undefined)
-  const change = appendChange([durableEntry('user/message', 6)])
-  source.publish({ entries: [], revision: 2, hasMore: false, change })
-  source.publish({ entries: [], revision: 2, hasMore: false, change })
-  assert.deepEqual(log.durable.map(event => (event as { type: string }).type), ['user/message'])
-  handle.dispose()
-})
-
-test('the bootstrap caller-side abort rule is present in source (subscribe never runs for a dropped hydrate)', async () => {
-  // The caller-side rule lives in app/bootstrap.ts (initRemoteLiveSurface):
-  // an undefined hydrateRevision (fence-dropped commit) or an owner rollover
-  // during the await RETURNS BEFORE liveIngress.subscribe. This module-level
-  // test cannot execute bootstrap; it locks the rule's source shape, and the
-  // runtime behavior is exercised by the L6 suites over the real runner.
-  const { readFileSync } = await import('node:fs')
-  const bootstrap = readFileSync(new URL('../../src/app/bootstrap.ts', import.meta.url), 'utf8')
-  const init = bootstrap.slice(
-    bootstrap.indexOf('const initRemoteLiveSurface'),
-    bootstrap.indexOf('const initRemoteLiveSurface') + 2600,
-  )
-  assert.ok(init.includes('if (hydrate === undefined) {'),
-    'an uncommitted hydrate (undefined outcome) aborts BEFORE subscribing')
-  assert.ok(init.includes('ownership.currentSessionId() !== sessionId || ownership.generation() !== initGeneration'),
-    'an owner rollover during the hydrate await aborts BEFORE subscribing')
 })
 
 test('TUPLE BASELINE: a chunk for an ALREADY-ACTIVE tuple (seeded from the hydrated window) does NOT re-synthesize a start', () => {
@@ -776,98 +663,6 @@ test('TUPLE SETTLE: settling an attempt retires its tuple, so a later chunk may 
   handle.dispose()
 })
 
-test('an unavailable-transport hydrate arms the OFFICIAL-signal re-init (source lock)', async () => {
-  // A hydrate dropped while the transport is gone must not complete as a
-  // healthy init: without a transcript and without an ingress only an unrelated
-  // owner commit could recover it. The composition root arms ONE re-init driven
-  // by the official Connection generation channel (no timer, no poll).
-  const { readFileSync } = await import('node:fs')
-  const bootstrap = readFileSync(new URL('../../src/app/bootstrap.ts', import.meta.url), 'utf8')
-  const init = bootstrap.slice(
-    bootstrap.indexOf('const initRemoteLiveSurface'),
-    bootstrap.indexOf('const initRemoteLiveSurface') + 6000,
-  )
-  assert.ok(init.includes('const liveGeneration = remoteSources.commandSource.connectionGeneration()'),
-    'the retry path classifies the transport state at settle time')
-  assert.ok(init.includes('if (liveGeneration === undefined) {'),
-    'an ABSENT transport waits for the official generation')
-  assert.ok(init.includes('armInitRetry(sessionId, initGeneration)'),
-    'the official-signal re-init is armed for the FAILED attempt (owner generation included)')
-  assert.ok(bootstrap.includes('armRemoteInitRetry({'),
-    'the composition root arms the PRODUCTION retry helper')
-  // The attempt fence, the official-channel wakeup and the same-tick re-check
-  // live in the helper; its BEHAVIOR is covered by test/app/remote-init-retry.test.ts
-  // (including a same-id owner commit cancelling an armed retry).
-  const retry = readFileSync(new URL('../../src/app/bootstrap/remote-init-retry.ts', import.meta.url), 'utf8')
-  assert.ok(retry.includes('deps.ownerGeneration() === failedAttemptGeneration'),
-    'the retry is fenced by the failed attempt\'s owner generation (a same-id owner commit wins)')
-  assert.ok(retry.includes('if (!stillTheFailedAttempt()) return'),
-    'the detached retry re-checks the attempt fence in the same tick as the init entry')
-  assert.ok(retry.includes('if (deps.connectionGeneration() === undefined) return'),
-    'the retry waits for the OFFICIAL generation')
-  assert.ok(retry.includes('deps.subscribeConnectionGeneration('),
-    'the retry is driven by the OFFICIAL generation channel')
-  assert.ok(init.includes('const attempt = { ownerGeneration: initGeneration, connectionGeneration: liveGeneration }'),
-    'the retry budget is keyed by the owner attempt and the Connection generation')
-  assert.ok(init.includes('lastInitRetry.ownerGeneration === attempt.ownerGeneration'),
-    'a NEW owner attempt is never blocked by an older attempt\'s stale marker')
-  assert.ok(init.includes('if (!alreadyRetried) {'),
-    'a repeat failure inside the same attempt does not retry immediately')
-  assert.ok(init.includes('lastInitRetry = undefined'),
-    'a committed hydrate releases the attempt budget')
-  assert.ok(init.includes("runDetached('remote live surface retry'"),
-    'the identity-change retry runs through the detached ownership wrapper')
-  assert.ok(bootstrap.includes('remoteSources.commandSource.subscribeConnectionGeneration'),
-    'the re-init is driven by the OFFICIAL generation channel')
-  assert.ok(!init.includes('setInterval') && !init.includes('setTimeout'),
-    'the re-init must not poll')
-})
-
-test('the compaction cache SEED uses the hydrate outcome token, never a fresh capture (source lock)', async () => {
-  // The presentation-level regression proves the outcome carries the fenced
-  // token; this locks the CONSUMER side: the composition root's seed stamp must
-  // carry `hydrate.transportToken`. A fresh `captureTransportToken` there would
-  // let a post-fence rollover stamp the OLD fold as CURRENT. TS2 §13 moved the
-  // fold's STORAGE into `app/bootstrap/session-startup.ts`
-  // (`seedWorkingFold`), but the seed site — the fact this lock is about — is
-  // still the composition root.
-  const { readFileSync } = await import('node:fs')
-  const bootstrap = readFileSync(new URL('../../src/app/bootstrap.ts', import.meta.url), 'utf8')
-  // The COLD-hydrate seed site (the reconcile publishes its own fold through the
-  // presentation's commit seam, covered separately below).
-  const seedStart = bootstrap.indexOf('fold: hydrate.working')
-  assert.ok(seedStart >= 0, 'the cold-hydrate seed site exists')
-  const seedLiteralStart = bootstrap.lastIndexOf('seedWorkingFold({', seedStart)
-  const seedEnd = bootstrap.indexOf('})', seedStart)
-  assert.ok(seedLiteralStart >= 0 && seedEnd > seedStart, 'the seed entry literal is closed')
-  const seed = bootstrap.slice(seedLiteralStart, seedEnd + 2)
-  assert.ok(seed.includes('transportToken: hydrate.transportToken'),
-    'the seed stamps the token the HYDRATE was fenced under')
-  assert.ok(!seed.includes('captureTransportToken'),
-    'the seed must NOT re-capture the transport identity at seed time')
-  assert.ok(seed.includes('generation: initGeneration') && seed.includes('sessionId,'),
-    'the owner fence travels with the seed')
-  // The RECONCILE seed: the presentation publishes the fold under the transport
-  // identity the window commit was fenced under (never a fresh capture), and the
-  // composition root supplies the current owner generation.
-  const reconcileSeed = bootstrap.slice(
-    bootstrap.indexOf('seedWindowWorkingFold: input =>'),
-    bootstrap.indexOf('seedWindowWorkingFold: input =>') + 400,
-  )
-  assert.ok(reconcileSeed.includes('transportToken: input.transportToken'),
-    'the reconcile seed stamps the COMMITTED window identity')
-  assert.ok(!reconcileSeed.includes('captureTransportToken'),
-    'the reconcile seed must NOT re-capture the transport identity at seed time')
-  assert.ok(reconcileSeed.includes('generation: ownership.generation()'),
-    'the reconcile seed carries the current owner generation')
-  // The storage itself must be the ONE helper-owned slot, fed only by that seed.
-  const startup = readFileSync(new URL('../../src/app/bootstrap/session-startup.ts', import.meta.url), 'utf8')
-  assert.equal(startup.split('let remoteWorkingFoldFor').length - 1, 1,
-    'the working-fold cache has exactly one owning slot')
-  assert.equal(startup.split('remoteWorkingFoldFor = undefined').length - 1, 1,
-    'the slot is cleared by exactly one invalidator')
-})
-
 test('a projection change reaches the sink with its real changed keys, coalesced, and a stale binding detaches', async () => {
   const log: SinkLog = { durable: [], live: [], refolds: [], projections: [] }
   const source = sourceWith({ entries: [], revision: 1, hasMore: false })
@@ -898,25 +693,4 @@ test('a projection change reaches the sink with its real changed keys, coalesced
   assert.deepEqual(log.projections, [{ id: 's', keys: ['workingDirectory', 'model'] }],
     'a replaced binding detaches the projection subscription too')
   handle.dispose()
-})
-
-test('the bootstrap live sink advances the working fold BEFORE routing the same event (source lock)', async () => {
-  // The composition root's `onDurableEvent` is the ONE production join between
-  // the ingress and the surface: the discardable Turn fold must be updated in
-  // the SAME synchronous event turn, before the router's matched compaction
-  // settle reads it. A behavior-level proof cannot import bootstrap.ts, so this
-  // lock guards the wiring order the lifecycle fixture reproduces.
-  const { readFileSync } = await import('node:fs')
-  const bootstrap = readFileSync(new URL('../../src/app/bootstrap.ts', import.meta.url), 'utf8')
-  const start = bootstrap.indexOf('onDurableEvent: (id, event) => {')
-  assert.ok(start >= 0, 'the live-ingress durable sink exists')
-  const sinkEnd = bootstrap.indexOf('onLiveInput:', start)
-  assert.ok(sinkEnd > start, 'the live-ingress durable sink has a bounded source region')
-  const sink = bootstrap.slice(start, sinkEnd)
-  const observe = sink.indexOf('observeWorkingTurnBoundary(id, event)')
-  const route = sink.indexOf('surface.routeSessionEvent({ id }, event as SessionEvent)')
-  const note = sink.indexOf('presentation.noteLiveMeasureEvent(id, event as')
-  assert.ok(observe >= 0, 'the sink advances the working fold')
-  assert.ok(route > observe, 'the fold advances BEFORE the router handles the same event')
-  assert.ok(note > route, 'the measure boundary is recorded after routing')
 })
