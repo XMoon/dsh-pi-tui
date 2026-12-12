@@ -4542,7 +4542,7 @@ export class TuiApp {
   private readonly keybindingEditorPanels = new Set<Component>()
   /** M8: still-owned plugin overlay leases (closed by the final dispose —
    * plan §13.3: leases are generation-scoped). */
-  private readonly extensionOverlayLeases = new Set<import('./extension/public-types.ts').TuiOverlayHandle & { _remount(): void }>()
+  private readonly extensionOverlayLeases = new Set<import('./extension/public-types.ts').TuiOverlayHandle>()
   /** Phase 2: still-owned ADVANCED interactive overlay leases (closed by
    * the final dispose; re-mounted across fullscreen screen swaps). */
   private readonly advancedOverlayLeases = new Set<import('./extension/advanced-types.ts').AdvancedOverlayLease & { _remount(): void; _recompile(): void }>()
@@ -19473,7 +19473,7 @@ export class TuiApp {
       handle = this.showOverlayOnHost(component, mountOptions, { remountable: true, remount })
     }
     mount()
-    const lease: import('./extension/public-types.ts').TuiOverlayHandle & { _remount(): void } = {
+    const lease: import('./extension/public-types.ts').TuiOverlayHandle = {
       close: () => {
         if (closed) return
         closed = true
@@ -19838,9 +19838,6 @@ export class TuiApp {
         if (closed) return
         handle?.setHidden(false)
       },
-      // Host-internal: re-create the raw projection on the CURRENT active
-      // screen after a fullscreen swap (the broker keeps the logical node).
-      _remount: () => { if (handle !== undefined) remount(handle) },
     }
     this.unstableMountLeases.add(lease)
     return lease
