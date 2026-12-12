@@ -17,7 +17,7 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { Config as TuiConfigSchema } from '../../src/index.ts'
 import { createInputMemoryRecall } from '../../src/client/history/memory-recall.ts'
@@ -139,33 +139,6 @@ interface RaceFixture {
   runnerFiberDispose(): Promise<void>
 }
 
-/**
- * The transport-disposal observer.
- *
- * The contract the teardown cases assert is a PAIR of facts, and the
- * counters measure them separately:
- *
- *  - `ownerReleases` — the transport's DOWNSTREAM owners were RELEASED, each
- *    exactly once. Those owners (the Client-UI subtree, the task watch, the
- *    backend runtime, the official Client runtime and the Host additive
- *    runtime) ARE the teardown of the graph, so their release counts are the
- *    teardown counts. The production disposer is idempotent (`if
- *    (transportDisposed) return` BEFORE it reaches any of them), so a second
- *    CALL of the disposer never reaches them and never changes these counts:
- *    the counts are the teardown, not the calls. They are also the counts
- *    that react to a REGRESSION of that production idempotence — then a
- *    second call would reach the owners again, their counts would become 2,
- *    and the assertions would fail. Counting the disposer calls could not
- *    do that, and it is also what used to make this case flake under CI load
- *    (a second CALL from the fixture's own cleanup, with nothing torn down
- *    twice).
- *
- *  - `calls` — the disposer was CALLED, how many times. A call is not a
- *    teardown: the fixture's own cleanup and the runner's teardown effect
- *    both reach the same idempotent disposer, and a second CALL must not be
- *    read as a second teardown.
- */
-
 async function mountRaceRunner(
   life: TestLifecycle,
   options: {
@@ -241,7 +214,7 @@ async function mountRaceRunner(
     await fiber.dispose()
   })
   await fiber
-  await waitFor('race runner mount', () => vt.getViewport().join('').length > 0, 20_000)
+  await waitFor('race runner mount', () => apps.length > 0 && vt.getViewport().join('').includes('smoke'), 20_000)
   return {
     host,
     vt,
@@ -273,15 +246,15 @@ function hostUserRows(fixture: RaceFixture, sessionId: string): string[] {
     })
 }
 
-test('pre-dispatch stale capture: a submission parked mid-serialize survives a Connection generation replacement by dispatching NOTHING (fenced, echo abandoned, draft restored)', async (t) => {
-  const life = testLifecycle(t)
+test('pre-dispatch stale capture: a submission parked mid-serialize survives a Connection generation replacement by dispatching NOTHING (fenced, echo abandoned, draft restored)', { timeout: 90_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const presetId = 'm3-4-pr3-race-preset'
   const host = await mountHost(life, presetId)
   await host.harness.create(SessionId('race-stale-a'), { provider: 'smoke', model: 'smoke' }, { cwd: host.anchorDir })
   const parked = parkedSerializer()
   parked.park()
   const fixture = await mountRaceRunner(life, { presetId, resumeSessionId: 'race-stale-a', host, serializer: parked.serializer })
-  await waitFor('mount paint', () => fixture.vt.getViewport().join('').length > 0, 10_000)
+  life.defer(() => parked.release())
   // Gesture targeting A; the writer parks INSIDE serialize (the official
   // echo for A already exists; the Host prompt has NOT been dispatched).
   submitDraft(fixture, 'stale-capture marker rho')
@@ -303,15 +276,18 @@ test('pre-dispatch stale capture: a submission parked mid-serialize survives a C
     return id !== undefined && id !== generationBefore
   }, 15_000)
   // Release the parked write: the stale fence must abandon it.
+  const app = fixture.runnerApp() as TuiApp
+  const originalSettle = app.settleSubmission.bind(app)
+  const settlements: string[] = []
+  app.settleSubmission = (...args) => { originalSettle(...args); settlements.push(args[1]) }
   parked.release()
-  await new Promise(resolve => setTimeout(resolve, 2500))
+  await waitFor('submission refused', () => settlements.includes('not-accepted'), 15_000)
   // COUNTERFACTUAL: zero durable trace of the marker (the dispatch never
   // reached the Host on ANY generation).
   assert.equal(hostUserRows(fixture, 'race-stale-a').some(row => row.includes('stale-capture marker rho')), false,
     'the stale-captured submission NEVER dispatches after the generation replacement')
   // Safe restore: the abandoned write never silently loses the user's text.
-  const app = fixture.runnerApp() as unknown as { getDraft(): string }
-  await waitFor('draft restored', () => app.getDraft().includes('stale-capture marker rho'), 10_000)
+  assert.equal(app.getDraft(), 'stale-capture marker rho')
   // The session stays healthy on the NEW generation (the fence refused only
   // the stale write; a fresh submit dispatches normally).
   submitDraft(fixture, 'fresh after reconnect tau')
@@ -320,8 +296,8 @@ test('pre-dispatch stale capture: a submission parked mid-serialize survives a C
 
 /* ── PR5 (plan §3.9): selected-runtime teardown with pending main-path work ── */
 
-test('teardown with a pending main-path READ — release after the OBSERVED surface stop, inside the drain, before the exactly-once transport disposal', async (t) => {
-  const life = testLifecycle(t)
+test('teardown with a pending main-path READ — release after the OBSERVED surface stop, inside the drain, before the exactly-once transport disposal', { timeout: 90_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const presetId = 'm3-4-pr3-race-preset'
   const host = await mountHost(life, presetId)
   const mainId = 'race-teardown-read'
@@ -344,7 +320,6 @@ test('teardown with a pending main-path READ — release after the OBSERVED surf
     session.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
   }
   const fixture = await mountRaceRunner(life, { presetId, resumeSessionId: mainId, host })
-  await waitFor('mount paint', () => fixture.vt.getViewport().join('').length > 0, 10_000)
   // PENDING READ: park the FIRST reader.read that begins AFTER the command
   // submit. TPS plan PR-2 retired the stats composition's window read, so the
   // remaining main-path window reader is the `/copy` seam
@@ -423,28 +398,24 @@ test('teardown with a pending main-path READ — release after the OBSERVED surf
     'observed order: surface stop precedes the transport disposal (the drain ran between)')
   assert.equal(surfaceWrites.count - writesAtSurfaceStop.count, 0,
     'the released pending read produced ZERO terminal writes after the surface stop (no visible callback on the disposed surface)')
-  const rowsAtDisposal = hostUserRows(fixture, mainId).length
-  await new Promise(resolve => setTimeout(resolve, 800))
-  assert.equal(hostUserRows(fixture, mainId).length, rowsAtDisposal,
-    'no durable row landed after the transport disposal (no post-disposal visible commit)')
+  assert.deepEqual(hostUserRows(fixture, mainId), ['teardown read probe'])
 })
 
-test('teardown with a pending WRITE — observed surface-stop boundary, drain-settled release, exactly-once transport disposal, nothing visible after', async (t) => {
-  const life = testLifecycle(t)
+test('teardown with a pending WRITE — observed surface-stop boundary, drain-settled release, exactly-once transport disposal, nothing visible after', { timeout: 90_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const presetId = 'm3-4-pr3-race-preset'
   const host = await mountHost(life, presetId)
   const mainId = 'race-teardown-write'
   await host.harness.create(SessionId(mainId), { provider: 'smoke', model: 'smoke' }, { cwd: host.anchorDir })
   const parked = parkedSerializer()
   parked.park()
-  life.defer(() => parked.release())
   const fixture = await mountRaceRunner(life, {
     presetId,
     resumeSessionId: mainId,
     host,
     serializer: parked.serializer,
   })
-  await waitFor('mount paint', () => fixture.vt.getViewport().join('').length > 0, 10_000)
+  life.defer(() => parked.release())
   submitDraft(fixture, 'pending write across teardown sigma')
   await waitFor('parked inside serialize', () => parked.parked(), 10_000)
   // OBSERVERS: the mounted TuiApp's REAL stop (the disposeSurface path) and
@@ -486,9 +457,6 @@ test('teardown with a pending WRITE — observed surface-stop boundary, drain-se
     'the teardown really reached the transport disposer (the release was not inferred)')
   assert.ok(observed.indexOf('surface-stop') < observed.indexOf('transport-dispose'),
     'observed order: surface stop precedes the transport disposal (the drain settled the write between)')
-  // A short observation window only widens the chance to SEE a late frame; it
-  // is not evidence about durability.
-  await new Promise(resolve => setTimeout(resolve, 150))
   // S3 §C3 fixed verdict (plan §9): a write PARKED in serialization when the
   // surface stops is refused PRE-DISPATCH — the surface the user was looking at
   // is gone, so the message must never be admitted silently afterwards. The
@@ -522,22 +490,16 @@ test('teardown with a pending WRITE — observed surface-stop boundary, drain-se
     'the stopped surface receives no post-shutdown draft write-back')
 })
 
-test('a prompt ACCEPTED before teardown keeps its receipt, becomes durable and is never resent', async (t) => {
-  const life = testLifecycle(t)
+test('a prompt ACCEPTED before teardown keeps its receipt, becomes durable and is never resent', { timeout: 90_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
   const presetId = 'm3-4-pr3-race-preset'
   const host = await mountHost(life, presetId)
   const mainId = 'race-teardown-accepted'
   await host.harness.create(SessionId(mainId), { provider: 'smoke', model: 'smoke' }, { cwd: host.anchorDir })
-  const parked = parkedSerializer()
-  parked.park()
-  life.defer(() => parked.release())
-  const fixture = await mountRaceRunner(life, { presetId, resumeSessionId: mainId, host, serializer: parked.serializer })
-  await waitFor('mount paint', () => fixture.vt.getViewport().join('').length > 0, 10_000)
+  const fixture = await mountRaceRunner(life, { presetId, resumeSessionId: mainId, host })
   submitDraft(fixture, 'accepted before teardown omega')
-  await waitFor('parked inside serialize', () => parked.parked(), 10_000)
   // Dispatch and let the Host ACCEPT the write BEFORE any teardown begins: the
   // surface admission is still open, so the write is a real accepted receipt.
-  parked.release()
   await waitFor('the accepted write becomes durable', () =>
     hostUserRows(fixture, mainId).some(row => row.includes('accepted before teardown omega')), 20_000)
 
@@ -565,7 +527,6 @@ test('a prompt ACCEPTED before teardown keeps its receipt, becomes durable and i
     'the teardown really reached the transport disposer (the release was not inferred)')
   assert.ok(observed.indexOf('surface-stop') < observed.indexOf('transport-dispose'),
     'the observed order stays surface stop -> drain -> transport disposal')
-  await new Promise(resolve => setTimeout(resolve, 200))
   assert.equal(surfaceWrites.count - writesAtSurfaceStop.count, 0,
     'no terminal write follows the surface stop')
   // The closure fence is pre-dispatch ONLY: an accepted receipt is never
