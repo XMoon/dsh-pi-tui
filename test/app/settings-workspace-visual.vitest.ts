@@ -13385,7 +13385,7 @@ test('a readable startup backend without a current Host authority is read-only',
     const h = setup({ columns: 200, rows: 40, backendStartupGenerationless: true })
     await openStartupBackendRow(h)
     assert.match(h.view(), /Backend/u)
-    assert.match(h.view(), /Direct \(default\)/u, 'the readable value is still painted truthfully')
+    assert.match(h.view(), /Direct \(inherited\/default\)/u, 'the readable value is still painted truthfully')
     assert.ok(!h.view().includes('Change…'), 'a last-known value with no authority offers no Change')
     await key(h, '\r')
     assert.doesNotMatch(h.view(), /Choose value/u)

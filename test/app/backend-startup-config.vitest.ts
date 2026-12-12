@@ -58,13 +58,14 @@ function settingsDoc(
 }
 
 test('the Direct startup-backend read returns the effective value, provenance and Host authority', () => {
-  const unsetSettings = settingsDoc('tui-startup', { backend: 'daemon' }, { user: {} })
+  const unsetSettings = settingsDoc('tui-startup', { backend: 'daemon', onboarding: 'pending' }, { user: {} })
   const unset = directPort({ settings: unsetSettings }).backendStartupPreference
   assert.deepEqual(unset.read(), {
     backend: 'daemon',
     revision: 5,
     generation: unsetSettings,
     userOverridden: false,
+    onboarding: 'pending',
   })
 
   const declaredSettings = settingsDoc('tui-startup', { backend: 'direct' }, { user: { backend: 'direct' }, revision: 9 })
@@ -75,6 +76,10 @@ test('the Direct startup-backend read returns the effective value, provenance an
     generation: declaredSettings,
     userOverridden: true,
   })
+  const explicit = settingsDoc('tui-startup', { backend: 'daemon', onboarding: 'invalid' }, { user: { backend: 'daemon' } })
+  assert.deepEqual(directPort({ settings: explicit }).backendStartupPreference.read(), {
+    backend: 'daemon', revision: 5, generation: explicit, userOverridden: true, userDaemon: true,
+  }, 'invalid progress stays unknown while the backend and explicit USER provenance remain readable')
 })
 
 test('an out-of-vocabulary Profile backend is unreadable, never silently mapped to direct', () => {
@@ -102,6 +107,16 @@ test('the Direct startup-backend write is ONE path-level set at the decision rev
     ops: [{ op: 'set', path: ['backend'], value: 'daemon' }],
     revision: 12,
   }], 'the write is the exact backend path at the caller revision, never a whole-section replace')
+  assert.deepEqual(await config.confirmOnboarding({ kind: 'backend', backend: 'daemon' }, 12, authority), { kind: 'accepted' })
+  assert.deepEqual(calls[1], {
+    ns: 'tui-startup', revision: 12,
+    ops: [{ op: 'set', path: ['backend'], value: 'daemon' }, { op: 'set', path: ['onboarding'], value: 'backend-confirmed' }],
+  }, 'backend and progress use one official mutation')
+  assert.deepEqual(await config.confirmOnboarding({ kind: 'keep-direct' }, 12, authority), { kind: 'accepted' })
+  assert.deepEqual(calls[2], {
+    ns: 'tui-startup', revision: 12,
+    ops: [{ op: 'set', path: ['onboarding'], value: 'backend-confirmed' }],
+  }, 'Keep does not pin the backend')
 
   const absent = directPort({ settings: { describe: () => [], mutate: async () => {} } }).backendStartupPreference
   assert.deepEqual(
@@ -254,7 +269,7 @@ function remotePort(seed?: (state: {
 
 test('the Remote startup-backend read mirrors the Host namespace, provenance and authority', async () => {
   const { port, generation } = remotePort(current => {
-    current.namespaces.set('tui-startup', { ns: 'tui-startup', value: { backend: 'daemon' }, revision: 7 })
+    current.namespaces.set('tui-startup', { ns: 'tui-startup', value: { backend: 'daemon', onboarding: 'pending' }, revision: 7 })
   })
   assert.equal(port.backendStartupPreference.read(), undefined, 'a never-described mirror has no authority to report')
   await port.describe()
@@ -263,17 +278,19 @@ test('the Remote startup-backend read mirrors the Host namespace, provenance and
     revision: 7,
     generation: generation.source.getSnapshot()!,
     userOverridden: false,
+    onboarding: 'pending',
   })
 
   const overridden = remotePort(current => {
-    current.namespaces.set('tui-startup', { ns: 'tui-startup', value: { backend: 'direct' }, user: { backend: 'direct' }, revision: 3 })
+    current.namespaces.set('tui-startup', { ns: 'tui-startup', value: { backend: 'daemon', onboarding: 'invalid' }, user: { backend: 'daemon' }, revision: 3 })
   })
   await overridden.port.describe()
   assert.deepEqual(overridden.port.backendStartupPreference.read(), {
-    backend: 'direct',
+    backend: 'daemon',
     revision: 3,
     generation: overridden.generation.source.getSnapshot()!!,
     userOverridden: true,
+    userDaemon: true,
   })
 })
 

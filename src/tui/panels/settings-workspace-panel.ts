@@ -3651,7 +3651,10 @@ export class SettingsWorkspacePanel implements Component {
     }, outcome => {
       if (this.disposed || this.daemonSetup !== visit || visit.phase.kind !== 'pending') return
       if (outcome.outcome !== 'verified') {
-        visit.phase = { kind: 'settled', steps: steps ?? [], failure: `Choice save ${outcome.outcome}: ${outcome.reason ?? 'Refresh and check.'}` }
+        const failure = outcome.outcome === 'not-saved'
+          ? 'Could not save'
+          : 'Could not confirm save. The choice may have been saved.'
+        visit.phase = { kind: 'settled', steps: steps ?? [], failure: `${failure} ${outcome.reason ?? 'Refresh and check.'}` }
         this.bumpRevision()
         this.intents.requestRender()
         return

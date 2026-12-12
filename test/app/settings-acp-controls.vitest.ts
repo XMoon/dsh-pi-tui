@@ -85,6 +85,7 @@ interface Harness {
   readonly app: TuiApp
   readonly view: () => string
   readonly invoke: (name: string) => unknown
+  readonly openBackendOnboarding: () => void
   readonly acp: {
     status: AcpAccessStatus
     reads: number
@@ -643,7 +644,7 @@ function setup(options: {
   const runner = new Proxy(base, {
     get: (target, property) => property in target ? target[property as string] : () => undefined,
   }) as unknown as TuiCommandRunner
-  registerTuiCommandsWithDirectSeams(runner)
+  const registered = registerTuiCommandsWithDirectSeams(runner)
   const invoke = (name: string): unknown => {
     const definition = defs.find(candidate => candidate.name === name)
     assert.ok(definition?.handler !== undefined, `/${name} must be registered`)
@@ -655,6 +656,7 @@ function setup(options: {
     app,
     view,
     invoke,
+    openBackendOnboarding: () => registered.openBackendOnboarding?.(),
     acp,
     pref,
     copied,
@@ -681,6 +683,15 @@ function setup(options: {
 async function key(h: Harness, data: string): Promise<void> {
   h.vt.sendInput(data)
   await h.vt.waitForRender()
+}
+
+async function clickOnboarding(h: Harness, label: string): Promise<void> {
+  const rows = h.view().split('\n')
+  const y = rows.findIndex(line => line.includes(label))
+  assert.ok(y >= 0, `Missing painted ${label}:\n${h.view()}`)
+  const x = rows[y]!.indexOf(label) + 1
+  await key(h, `\x1b[<0;${x};${y + 1}M`)
+  await key(h, `\x1b[<0;${x};${y + 1}m`)
 }
 
 async function settle(h: Harness, label: string, predicate: (frame: string) => boolean): Promise<string> {
@@ -769,6 +780,23 @@ test('a queued ACP preference request is fenced at the real Remote queue head', 
   h.dispose()
 })
 
+test('the registered automatic opener leaves a real draft alone, then offers the pending choice on an eligible empty surface', async () => {
+  const h = setup({ remoteConfig: true, remoteInitialBackend: 'daemon', onboarding: 'pending', inheritedBackend: true })
+  await h.remote!.ready
+  await key(h, 'draft')
+  await settle(h, 'composer draft', f => f.includes('draft'))
+  h.openBackendOnboarding()
+  assert.doesNotMatch(h.view(), /Choose your runtime/u)
+  assert.match(h.view(), /draft/u)
+  await key(h, '\x15')
+  h.openBackendOnboarding()
+  await settle(h, 'registered automatic offer', f => f.includes('Choose your runtime'))
+  await key(h, ENTER)
+  await settle(h, 'Later returns to Main', f => !f.includes('Settings ·'))
+  assert.equal(h.remote!.calls().length, 0)
+  h.dispose()
+})
+
 test.each(['verified', 'unapplied', 'retired'] as const)('onboarding migration %s only exits after its verified current lease closes', async scenario => {
   const h = setup({ remoteConfig: true, remoteInitialBackend: 'daemon', onboarding: 'pending', inheritedBackend: true })
   await h.remote!.ready
@@ -787,7 +815,7 @@ test.each(['verified', 'unapplied', 'retired'] as const)('onboarding migration %
     await h.settleOwned()
   } else {
     await key(h, ENTER)
-    await settle(h, 'migration outcome', f => scenario === 'verified' ? !f.includes('Settings ·') : f.includes('Choice save unverified'))
+    await settle(h, 'migration outcome', f => scenario === 'verified' ? !f.includes('Settings ·') : f.includes('Could not confirm save'))
   }
   assert.deepEqual(h.remote!.calls().map(call => call.ops), [[
     { op: 'set', path: ['backend'], value: 'direct' },
@@ -824,7 +852,7 @@ test.each(['done', 'back', 'superseded'] as const)('explicit USER Daemon onboard
     await settle(h, 'acknowledged refusal', f => !f.includes('IDENTITY_OR_OWNERSHIP_REFUSED'))
     assert.deepEqual(h.remote!.calls().map(call => call.ops), [[{ op: 'set', path: ['onboarding'], value: 'daemon-choice-complete' }]])
   } else if (scenario === 'superseded') {
-    await settle(h, 'completion refused', f => f.includes('Choice save not-saved'))
+    await settle(h, 'completion refused', f => f.includes('Could not save'))
     assert.match(h.view(), /IDENTITY_OR_OWNERSHIP_REFUSED/u)
     assert.equal(scalarCalls(h, 'tui-startup'), 0)
   } else assert.equal(scalarCalls(h, 'tui-startup'), 0)
@@ -834,7 +862,7 @@ test.each(['done', 'back', 'superseded'] as const)('explicit USER Daemon onboard
 
 test('same-value Daemon onboarding verifies both fields before service choice and Keep saves only progress', async () => {
   const calls: ProfileDaemonAdminIntent[] = []
-  const h = setup({ remoteConfig: true, remoteInitialBackend: 'daemon', onboarding: 'pending', inheritedBackend: true,
+  const h = setup({ fullscreen: true, columns: 120, rows: 40, remoteConfig: true, remoteInitialBackend: 'daemon', onboarding: 'pending', inheritedBackend: true,
     daemonAdmin: { profile: 'profile-a', platform: 'linux', run: async intent => {
       calls.push(intent)
       return { code: 0, stdout: '', stderr: '' }
@@ -846,18 +874,17 @@ test('same-value Daemon onboarding verifies both fields before service choice an
   await settle(h, 'runtime choice', frame => frame.includes('Choose your runtime') && frame.includes('Daemon (Recommended)'))
   await key(h, ENTER) // Later
   assert.equal(h.remote!.calls().length, 0)
-  await key(h, 'o')
-  await key(h, UP)
-  await key(h, UP)
-  await key(h, ENTER)
+  await clickOnboarding(h, 'Continue setup… [O]')
+  await clickOnboarding(h, 'Daemon (Recommended)')
+  await clickOnboarding(h, 'Confirm [Enter]')
   await settle(h, 'service choice', frame => frame.includes('Keep current setup'))
   assert.deepEqual(h.remote!.calls().map(call => call.ops), [[
     { op: 'set', path: ['backend'], value: 'daemon' },
     { op: 'set', path: ['onboarding'], value: 'backend-confirmed' },
   ]])
   assert.equal(h.remote!.configBackend.read()?.onboarding, 'backend-confirmed')
-  await key(h, UP) // Keep current setup
-  await key(h, ENTER)
+  await clickOnboarding(h, 'Keep current setup')
+  await clickOnboarding(h, '[Enter]')
   await settle(h, 'completed', frame => !frame.includes('Keep current setup'))
   assert.deepEqual(h.remote!.calls().map(call => call.ops).slice(1), [[{ op: 'set', path: ['onboarding'], value: 'daemon-choice-complete' }]])
   assert.equal(h.remote!.configBackend.read()?.onboarding, 'daemon-choice-complete')
