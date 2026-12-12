@@ -932,11 +932,13 @@ test('deferred-start exit retires nothing and disposes the surface only', async 
   const app = probe.apps.at(-1)
   assert.ok(app, 'the production runner must create a TuiApp')
   app.setDraft('')
-  ;(app as unknown as { actionDispatcher: { dispatch(action: string): boolean } }).actionDispatcher.dispatch('app.input.steer')
-  await settle()
+  const consumed = (app as unknown as { actionDispatcher: { dispatch(action: string): boolean } }).actionDispatcher.dispatch('app.input.steer')
+  assert.equal(consumed, true)
+  // The empty-payload admission is synchronous, before the submission FIFO.
   assert.equal(harness.createdSessions.length, 0, 'an empty deferred steer must not create a Session')
   await fiber.dispose()
   fiber = undefined
+  assert.equal(harness.createdSessions.length, 0, 'teardown has no Session to retire')
   assert.deepEqual(harness.retirementEvents, [],
     'a sessionless exit must not cancel/drain/flush/dispose anything')
 })

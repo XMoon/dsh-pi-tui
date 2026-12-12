@@ -154,9 +154,8 @@ function followup(agent: Agent, text: string): void {
  *  editor's writer; a direct `agent.followup` bypasses that surface). */
 async function submitPrompt(app: S4D3Application, text: string): Promise<void> {
   for (const character of text) app.vt.sendInput(character)
-  await app.settle()
+  await app.waitFor(() => app.view().includes(`❯ ${text}`), 'the typed prompt is painted')
   app.vt.sendInput('\r')
-  await app.settle()
 }
 
 function headerLine(app: S4D3Application): string {
@@ -211,20 +210,21 @@ test('the real all-prompts title reaches the mounted TUI title/OSC, manual wins 
 
   // Manual `/title` keeps the official user-source precedence across turns.
   for (const character of '/title Manual Title') app.vt.sendInput(character)
-  await app.settle()
+  await app.waitFor(() => app.view().includes('❯ /title Manual Title'), 'the typed title command')
   app.vt.sendInput('\r')
   await app.waitFor(() => headerLine(app).includes('Manual Title'), 'the manual title on the TUI header')
   adapter.scripts.push({ kind: 'text', text: 'Acknowledged.' })
   followup(first, 'A follow-up acknowledgement')
+  await app.waitFor(() => app.view().includes('Acknowledged.'), 'the later turn is painted')
   await first.whenIdle()
-  await app.waitFor(() => headerLine(app).includes('Manual Title'), 'manual precedence after a later turn')
+  assert.ok(headerLine(app).includes('Manual Title'), 'manual precedence after a later turn')
   assert.equal(titleService.get(first.session)?.source.kind, 'user')
 
   // LATE TITLE ISOLATION: a NEW session A2 starts a held automatic title
   // request; a later `/new` session B settles its own title before A2 releases.
   // B's painted title must not change.
   for (const character of '/new') app.vt.sendInput(character)
-  await app.settle()
+  await app.waitFor(() => app.view().includes('❯ /new'), 'the typed new-session command')
   app.vt.sendInput('\r')
   await app.waitFor(() => app.agent() !== undefined && String(app.agent()!.session.id) !== String(first.session.id),
     'the production /new transition for A2')
@@ -243,7 +243,7 @@ test('the real all-prompts title reaches the mounted TUI title/OSC, manual wins 
   await app.waitFor(() => adapter.titleHeld && adapter.titleRequests.some(messages => messages.includes('Hold this title request')),
     'the held title request')
   for (const character of '/new') app.vt.sendInput(character)
-  await app.settle()
+  await app.waitFor(() => app.view().includes('❯ /new'), 'the typed replacement-session command')
   app.vt.sendInput('\r')
   await app.waitFor(() => app.agent() !== undefined && String(app.agent()!.session.id) !== heldId,
     'the second /new transition (different from the HELD session)')
@@ -262,7 +262,7 @@ test('the real all-prompts title reaches the mounted TUI title/OSC, manual wins 
   adapter.releaseTitle?.()
   await app.waitFor(() => !adapter.titleHeld, 'the old title request leaves its held stream')
   await held.whenIdle()
-  await app.settle()
+  await app.vt.waitForRender()
   assert.ok(headerLine(app).includes('Replacement Title'), 'the old session late title never paints the current session')
   assert.ok(!headerLine(app).includes('Held Alpha Title'))
 
@@ -292,7 +292,6 @@ const BADGE_PREFIX = '/dsh-badg'
 
 async function discoverBadge(app: S4D3Application): Promise<void> {
   for (const character of BADGE_PREFIX) app.vt.sendInput(character)
-  await app.settle()
   await app.waitFor(() => app.view().includes(BADGE_PREFIX), 'the typed skill prefix')
 }
 
@@ -315,7 +314,7 @@ test('the real badge Skill provider reaches the /skill surface in a skills-capab
   await app.waitFor(() => app.view().includes('dsh-badge'), 'the real badge skill in slash completion')
   app.vt.sendInput('\x1b') // close completion; clear the prefix before the explicit invocation
   for (const _character of BADGE_PREFIX) app.vt.sendInput('\x7f')
-  await app.settle()
+  await app.waitFor(() => !app.view().includes(BADGE_PREFIX), 'the old skill prefix is cleared')
 
   // The Host skill body is loadable and the provider name is the real one
   // (never a Web 1017 model badge or a fabricated model tool).
@@ -331,9 +330,8 @@ test('the real badge Skill provider reaches the /skill surface in a skills-capab
   // CURRENT Session; the command card and the rendered Context injection are
   // both visible, and the durable event is the skill-invocation user message.
   for (const character of '/skill dsh-badge') app.vt.sendInput(character)
-  await app.settle()
+  await app.waitFor(() => app.view().includes('❯ /skill dsh-badge'), 'the typed skill command')
   app.vt.sendInput('\r')
-  await app.settle()
   await agent.whenIdle()
   await app.waitFor(() => (agent.session.snapshotEvents() as readonly { readonly type?: string; readonly data?: unknown }[])
     .some(event => event.type === 'user/message'
@@ -358,7 +356,11 @@ test('the real badge Skill provider reaches the /skill surface in a skills-capab
   const after = await restarted.submitFirstPrompt('Start after the restart')
   await after.whenIdle()
   await discoverBadge(restarted)
-  await restarted.settle()
+  // Check the actual catalog after restart, not an arbitrary interval before
+  // completion might have populated its candidates.
+  const catalogAfter = await readSurfaceCatalog(after as never, new AbortController().signal, restarted.host.ctx as never)
+  assert.ok(!catalogAfter.skills.some(skill => skill.name === 'dsh-badge'))
+  await restarted.vt.waitForRender()
   assert.doesNotMatch(restarted.view(), /dsh-badge/u, 'the disabled bundle no longer contributes the skill')
 })
 
@@ -455,8 +457,7 @@ test('a real bounded Ralph round reaches the transcript/Activity UI as a foregro
   assert.match(app.view(), /ralph · Report one completed round \[ok\]/u, 'the same Tool/Activity card settles ok')
   assert.doesNotMatch(app.view(), /Working\.\.\./u, 'the Working activity settles with the run')
   app.vt.sendInput('\x0f')
-  await app.settle()
-  await app.waitFor(() => /status\s+complete|complete/iu.test(app.view()), 'the expanded structured report')
+  await app.waitFor(() => app.view().includes('one bounded round completed'), 'the expanded structured report')
   assert.deepEqual(workflowEvents, ['start', 'end'], 'the official workflow activity pair settled exactly once')
   assert.equal(adapter.roundRequests.length, 1, 'maxRounds:1 executed exactly one bounded child round')
   // Foreground fact, not a fabricated Job row.
