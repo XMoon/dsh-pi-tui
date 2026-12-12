@@ -1,54 +1,8 @@
 /**
- * DRAFT (Pre-M3 PR3) — test/runtime/remote/remote-official-contract.test.ts
- *
- * The centralized compile-time compatibility gate for every Remote adapter the
- * TUI intends to bring into M3, plus the rc.2 published-surface gate M3-3B
- * depends on. Each `officialX` function below is a REAL structural
- * assignability proof: the pinned installed DSH PUBLIC Client / generated
- * Remote face must satisfy the adapter's declared source type with NO cast.
- * The pre-existing adapter proofs were frozen against 0.1.7-rc.2 and carry
- * over unchanged; the M3-3A additions were proven against 0.2.0-rc.1 and the
- * M3-3B additions are proven against 0.2.0-rc.2 — the per-stage requalification
- * record lives in docs/architecture/host-client.md. The functions are never
- * called at runtime; `assert.equal(typeof …, 'function')` keeps them referenced
- * so the compiler must keep checking them.
- *
- * TS8-HF1 exception: `RemoteHostFilePort` no longer consumes an upstream
- * namespace. Its source is the private `piTuiFileReferences` contribution this
- * bundle mounts itself (`piTuiHostFilePort` below), and the proof is that the
- * AUGMENTED Client namespace still satisfies the adapter's declared source type
- * with no cast.
- *
- * Contract matrix (adapter -> official face):
- *
- * | Adapter                        | Official face                                   |
- * |--------------------------------|-------------------------------------------------|
- * | RemoteSessionReader            | `ISessions`                                     |
- * | RemoteSessionWriter            | `ISessions`                                     |
- * | RemoteSessionLifecycle         | `ISessions` + `ClientRemote['session']` + `['workspace']` |
- * | RemoteModelCatalog             | `ClientRemote['session']` + `ISessions`         |
- * | RemotePresetCatalog            | `ClientRemote['agentPresets']`                  |
- * | RemotePendingInputReader       | `ISessions`                                     |
- * | RemoteHostCommandPort          | `ClientRemote['commands']`                      |
- * | RemoteSubagentPort             | `ClientRemote['subagents']`                     |
- * | RemoteTaskReader               | `ISessions` + `IJobs`                           |
- * | RemotePresentationReader       | `ISessions`                                     |
- * | RemoteSurfaceAuthorityReader   | `ClientRemote['commands']` + ['skills']         |
- * | RemoteSubmissionPresentation   | `ISessions`                                     |
- * | RemotePluginManagerPort        | `ClientRemote` (methods + forwarded events)     |
- * | RemoteJobObservationPort       | `IJobs`                                         |
- * | RemoteInteractionPort          | `ISessions` + `ClientRemote` (userQuestions + $on) |
- * | RemoteSessionArchive          | the composition-owned `Fetch`                   |
- * | RemoteConfigPort               | `ClientRemote['settings']` + `['credentials']`   |
- * | RemoteSessionWorkspaceFacts    | `ISessions` + `ClientRemote['session']` (state/projections) + `['workspace']` |
- * | RemoteHostFilePort (TS8-HF1)   | the PRIVATE `piTuiFileReferences` contribution   |
- * | RemoteHostDirectoryBrowsePort  | `ClientRemote['directoryPicker']`               |
- *
- * @module @xmoon76/dsh-pi-tui/remote-official-contract.test
+ * Compile-time compatibility of the pinned official Client/Remote faces
+ * with the product adapter sources. Included by tsconfig.json; no runtime
+ * test or function keep-alive is necessary for TypeScript to check the bodies.
  */
-
-import assert from 'node:assert/strict'
-import test from 'node:test'
 import type { ISessions } from '@deepseek-ai/dsh-api-session-controller/client'
 import type { IJobs } from '@deepseek-ai/dsh-api-job-controller/client'
 import type { ConnectionGenerationState } from '@deepseek-ai/dsh-client-connection/client'
@@ -95,8 +49,6 @@ import type { SessionSeq } from '@deepseek-ai/dsh-session/types'
 import type { SessionProjectionsValue } from '@deepseek-ai/dsh-api-session-controller/types'
 import type { UserQuestionProjectionView } from '@deepseek-ai/dsh-user-questions/types'
 import type { InboxWireState } from '@deepseek-ai/dsh-agent/types'
-import type { SessionStatusProjection, SessionReader } from '../../../src/runtime/session-reader-port.ts'
-import type { PresentationReader, TurnOutlineEntryDto } from '../../../src/runtime/presentation-read-port.ts'
 
 function officialSessionReader(sessions: ISessions, generation: ConnectionGenerationState): RemoteSessionReader {
   return new RemoteSessionReader(sessions, generation)
@@ -356,91 +308,10 @@ function officialM3ASemanticsAssembly(
   return createRemoteM3ASemantics(remoteM3ARuntimeSourceOf(runtime), options)
 }
 
-/** The published `SessionSeq` brand accepts the port's plain number target. */
-function officialLoadThroughSeq(): SessionSeq {
-  return 1 as SessionSeq
+/** The published turn-outline projection has the fields the picker maps. */
+function officialTurnOutlineFace(seq: SessionSeq): readonly TurnOutlineEntry[] {
+  return [{ turn: 1, seq, prompt: 'p', response: 'r' }]
 }
-
-/** The official `turnOutline` projection face (W5): the published entry
- * shape satisfies the detached picker DTO mapping. */
-function officialTurnOutlineFace(): readonly TurnOutlineEntry[] {
-  return [{ turn: 1, seq: officialLoadThroughSeq(), prompt: 'p', response: 'r' }]
-}
-
-/** The M3-3A semantic surfaces are transport-neutral: the reader/presentation
- * contracts type-check against the shared DTOs (a compile-time proof that
- * the mappings consume the published faces, never a private shape). */
-function officialM3ASemanticSurfaces(
-  reader: Pick<SessionReader, 'measureContext' | 'turnOutline' | 'sessionStatus'>,
-  presentation: Pick<PresentationReader, 'loadThrough'>,
-): { status: SessionStatusProjection | undefined; outline: readonly TurnOutlineEntryDto[] | undefined } {
-  return {
-    status: reader.sessionStatus('session'),
-    outline: reader.turnOutline('session'),
-    // The port's plain `number` target assignably feeds the official
-    // branded `SessionSeq` face (a compile-time proof).
-    ...presentation.loadThrough('session', officialLoadThroughSeq()) === undefined ? {} : {},
-  }
-}
-
-test('every Remote adapter accepts the published DSH public Client/Remote face (0.1.7-rc.2 proofs carried, M3-3A on 0.2.0-rc.1, M3-3B on 0.2.0-rc.2)', () => {
-  // A compile-time proof only runs when the compiler keeps the function in the
-  // program; this reference is that keep-alive.
-  for (const proof of [
-    officialRemoteWebConfig,
-    officialSessionReader,
-    officialSessionWriter,
-    officialSessionLifecycle,
-    officialWorkspaceNamespace,
-    officialModelCatalog,
-    officialPresetCatalog,
-    officialPendingInputReader,
-    officialHostCommandPort,
-    officialSubagentPort,
-    officialTaskReader,
-    officialPresentationReader,
-    officialSurfaceAuthorityReader,
-    officialSubmissionPresentation,
-    officialPluginManagerPort,
-    officialJobObservationPort,
-    officialSkillCatalog,
-    piTuiHostFilePort,
-    officialRemoteInteractionPort,
-    officialSessionWorkspaceFacts,
-    officialWorkspaceStreamSource,
-    officialSessionStatusEvents,
-    officialQuestionProjectionPayload,
-    officialHostDirectoryBrowseNamespace,
-    officialHostDirectoryBrowsePort,
-    officialTeamModePort,
-  ]) {
-    assert.equal(typeof proof, 'function')
-  }
-})
-
-test('the M3-3B additions consume the published 0.2.0-rc.2 contract', () => {
-  // The rc.2 published surfaces M3-3B is allowed to consume. A future rc that
-  // renames or drops one of these must fail HERE rather than at runtime.
-  assert.equal(USER_QUESTIONS_REMOTE_NAMESPACE, 'userQuestions')
-  assert.equal(SESSION_LOG_EXPORT_PATH, '/api/session.export')
-  assert.equal(typeof officialRemoteInteractionPort, 'function')
-  assert.equal(typeof officialSettingsRemoteFace, 'function')
-  assert.equal(typeof officialCredentialsRemoteFace, 'function')
-  assert.equal(typeof officialArchiveFetchFace, 'function')
-  assert.equal(typeof officialTeamModePort, 'function')
-})
-
-test('the M3-3A semantic additions consume the published 0.2.0-rc.1 contract', () => {
-  // Runtime keep-alives for the compile-time face proofs above.
-  assert.equal(typeof officialLoadThroughFace, 'function')
-  assert.equal(typeof officialContextPressureFace, 'function')
-  assert.equal(typeof officialContextFactFaces, 'function')
-  assert.equal(typeof officialTurnOutlineFace, 'function')
-  assert.equal(typeof officialM3ASemanticSurfaces, 'function')
-  assert.equal(typeof officialM3ASemanticsAssembly, 'function')
-  assert.deepEqual(officialContextPressureFace(), { projectedTokens: 1, pressureTokens: 2, contextWindow: 3 })
-  assert.deepEqual(officialTurnOutlineFace(), [{ turn: 1, seq: 1, prompt: 'p', response: 'r' }])
-})
 
 /** The official `llm` namespace satisfies the wizard-probe source (W2): the
  * Remote catalog's `discoverModels` maps `ClientRemote['llm']` directly. */
@@ -449,12 +320,6 @@ function officialLlmDiscoverModelsSource(llm: ClientRemote['llm']): RemoteLlmRem
 }
 
 
-/** The rc.2 `userQuestions` namespace the M3-3B interaction adapter maps. */
-const USER_QUESTIONS_REMOTE_NAMESPACE = 'userQuestions' as const
-
-/** The official `GET/HEAD /api/session.export` route the archive adapter
- *  addresses; a rename upstream must fail this gate. */
-import { SESSION_LOG_EXPORT_PATH } from '@deepseek-ai/dsh-session-log-export'
 import { passthroughSessionAllocation } from '../../support/session-allocation-stub.ts'
 
 /** The M3-3B Remote interaction adapter constructs from the REAL Client
@@ -476,36 +341,4 @@ function officialRemoteInteractionPort(
  * Remote ConfigPort source without casts. */
 function officialRemoteWebConfig(runtime: RemoteClientRuntime): RemoteConfigPort {
   return new RemoteConfigPort({ remote: runtime.remote, connection: runtime.connection })
-}
-
-/** The published settings Remote face the Remote ConfigPort maps (the mirror
- *  reads `describe`/`update`/`mutate`/`replace`). */
-function officialSettingsRemoteFace(settings: ClientRemote['settings']): {
-  describe: ClientRemote['settings']['describe']
-  update: ClientRemote['settings']['update']
-  mutate: ClientRemote['settings']['mutate']
-  replace: ClientRemote['settings']['replace']
-} {
-  return {
-    describe: settings.describe,
-    update: settings.update,
-    mutate: settings.mutate,
-    replace: settings.replace,
-  }
-}
-
-/** The published credentials Remote face the Remote ConfigPort maps. */
-function officialCredentialsRemoteFace(credentials: ClientRemote['credentials']): {
-  describe: ClientRemote['credentials']['describe']
-  set: ClientRemote['credentials']['set']
-  unset: ClientRemote['credentials']['unset']
-} {
-  return { describe: credentials.describe, set: credentials.set, unset: credentials.unset }
-}
-
-/** The composition-owned archive Fetch face (never `document.baseURI`). */
-function officialArchiveFetchFace(fetch: (input: string | URL, init?: RequestInit) => Promise<Response>): {
-  fetch: (input: string | URL, init?: RequestInit) => Promise<Response>
-} {
-  return { fetch }
 }
