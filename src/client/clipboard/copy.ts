@@ -29,7 +29,7 @@
  *
  * Every subprocess runs through an injected {@link CopyExecutor} and every
  * platform fact through a {@link CopyEnvironment}, so the decision trees
- * are exercised with mocks in CI (test/clipboard.test.ts). The real
+ * are exercised with mocks in CI (test/client/clipboard.vitest.ts). The real
  * execFile-backed executor is wired once by the application platform owner:
  * `app/surface/client-actions.ts`.
  * @module @xmoon76/dsh-pi-tui/client/clipboard/copy

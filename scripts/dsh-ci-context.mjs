@@ -85,7 +85,7 @@ export function resolveDshMode({ eventName = '', ref = '', baseRef = '', forcedM
  *   - `CI_PRODUCT_MAX_PARALLEL` — how many of those pieces may run at once
  *     (the matrix cap). A cap larger than the shard count is allowed and
  *     simply means "no extra throttling";
- *   - `CI_PRODUCT_TEST_CONCURRENCY` — Node's OWN `--test-concurrency` INSIDE
+ *   - `CI_PRODUCT_TEST_CONCURRENCY` — Vitest's native `--maxWorkers` INSIDE
  *     one shard.
  *
  * The defaults are the measured configuration. An ABSENT variable is the
@@ -120,13 +120,10 @@ function integerVariable(name, raw, fallback, [min, max]) {
 /**
  * Resolve the accelerated DAG's shape.
  *
- * The shard INDEX LIST is derived here, once, so every consumer reads the
- * same partition: a matrix built from one value and an aggregate from another
- * would disagree about what "all shards" means.
+ * The native shard index list and count are derived together.
  *
  * `default` concurrency is preserved as the STRING `default`, never translated
- * into a core count: the runner omits Node's flag and Node uses
- * `os.availableParallelism()`, which is what the measured configuration is.
+ * into a core count: the native CLI uses its own default when the flag is omitted.
  *
  * @param {{shards?: string, maxParallel?: string, testConcurrency?: string}} raw - the raw variables.
  * @returns {{shardTotal: number, shards: number[], maxParallel: number, testConcurrency: string}} the shape.

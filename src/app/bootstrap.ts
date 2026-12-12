@@ -3536,7 +3536,6 @@ export function applyRunnerWithRuntime(
       // routing). Absent on Direct (the direct seams own that branch).
       ...(remoteSources === undefined ? {} : {
         remoteCommandSource: {
-          read: (sessionId, signal) => remoteSources.commandSource.read(sessionId, signal),
           readCommands: (sessionId, signal) => remoteSources.commandSource.readCommands(sessionId, signal),
           captureTransportToken: (sessionId) => remoteSources.commandSource.captureTransportToken(sessionId),
           isTransportTokenCurrent: (sessionId, token) => remoteSources.commandSource.isTransportTokenCurrent(sessionId, token),

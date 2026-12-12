@@ -754,7 +754,7 @@ export interface SessionHeaderFactsLike {
  * (structural). The official `SessionTitleObservation` carries the folded
  * header as `value.session` (a `structuredClone` of the durable header) plus an
  * optional `value.title`; the seam is asserted against that official result in
- * `test/app/local-acp-host-cold-header.test.ts` so a renamed field cannot fall
+ * `test/app/local-acp-host-cold-header.vitest.ts` so a renamed field cannot fall
  * through to `undefined` at runtime.
  */
 export type SessionTitleObservationLike =

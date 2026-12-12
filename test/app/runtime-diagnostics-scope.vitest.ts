@@ -9,7 +9,7 @@
  *
  * The PTY lanes run a real child under the platform `script(1)`; the redirect
  * lanes run the same kind of child with piped stdio. Headless assertions in
- * `diagnostics.test.ts` stay the owner of the pure sink/level contracts.
+ * `diagnostics.vitest.ts` stay the owner of the ordinary sink/level contracts.
  * @module @xmoon76/dsh-pi-tui/runtime/process/diagnostics.scope-test
  */
 

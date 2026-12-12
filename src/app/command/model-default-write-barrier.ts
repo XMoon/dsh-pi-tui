@@ -46,11 +46,6 @@ export class DefaultWriteBarrier {
     return this.active.size > 0
   }
 
-  /** Number of currently in-flight writes (test/diagnostic read). */
-  get size(): number {
-    return this.active.size
-  }
-
   /**
    * Await every currently in-flight write, looping while a newer one starts.
    * Aborts as soon as `signal` aborts, so a hung write can never block a caller

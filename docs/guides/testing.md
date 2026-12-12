@@ -3,7 +3,7 @@
 This document owns the rules for ADDING, CHANGING, RETAINING and RETIRING
 tests in this repository.
 It is the long-lived contract; the implementation lives in
-`scripts/test-discovery.mjs`, `scripts/test-lanes.mjs`, `vitest.config.ts` and the tests
+`scripts/test-discovery.mjs`, `vitest.config.ts` and the tests
 themselves.
 
 Read it before writing or revising a test. The seven rules below are the
@@ -172,11 +172,8 @@ shortening it breaks the cases that depend on the frame having landed.
 
 ### 6. Discoverability & Execution Cost
 
-A new test must be found by the lane that owns it. Residual Node lanes
-use patterns in `scripts/test-lanes.mjs`; migrated ordinary Vitest projects
-use native discovery in `vitest.config.ts`. Neither keeps a list of files.
-A lane that matches
-nothing FAILS CLOSED — it can never report green while discovering
+A new ordinary test must be found by the owning native Vitest project in
+`vitest.config.ts`. A project that matches nothing FAILS CLOSED — it can never report green while discovering
 nothing.
 
 Before adding an expensive test, check:
@@ -274,7 +271,6 @@ Review capability it covers, so only the milestone goes and the file becomes
 behaviour, not whether the prefix happened to be a project code.
 
 The full name is `test/<production-owner>/<contract-or-behaviour>.vitest.<ext>`
-for native Vitest tests (or `.test.<ext>` for the residual Node cohort),
 in kebab-case. The directory supplies the ownership; the basename names
 the behaviour without requiring any project history.
 
@@ -809,7 +805,7 @@ Prefer a repository-owned lane; it already owns and removes its disposable
 temp root:
 
 ```sh
-mise exec -- pnpm test:product -- --test-concurrency=4
+mise exec -- pnpm test:product -- --maxWorkers=4
 ```
 
 A single file, or a probe outside any lane, runs through the containment
@@ -821,11 +817,11 @@ TMPDIR="$PWD/temp/test-runs" \
 TMP="$PWD/temp/test-runs" \
 TEMP="$PWD/temp/test-runs" \
 node scripts/run-with-temp-root.mjs \
-  node --test test/tooling/test-discovery.test.mjs
+  node node_modules/vitest/vitest.mjs run --config vitest.config.ts \
+    --project tooling test/tooling/static-test-scan.vitest.mjs --passWithNoTests=false
 ```
 
-Node's `.ts` tests use its type-stripping loader; a
-`.mjs` test needs no loader. `run-with-temp-root.mjs` creates one run root
+`run-with-temp-root.mjs` creates one run root
 under that base, points the child's `TMPDIR`/`TMP`/`TEMP` at it, and removes
 the root once the run settles — normal exit, handled interruption or spawn
 failure. A root it cannot prove unused is kept and the run is non-zero;
@@ -881,11 +877,8 @@ test worthiness and assertion quality remain review judgements:
 
 | Rule | Guard | Where |
 |---|---|---|
-| 6 — Discoverability | every residual Node test file belongs to exactly one Node lane; ordinary static scanning also includes migrated files | `test/tooling/test-discovery.test.mjs` |
-| 6 — Discoverability (the rule itself) | the discovery rule finds the root level and every nested level, never finds the infrastructure directories, never double-discovers, and fails closed on an empty lane | `test/tooling/test-discovery.test.mjs` |
+| 6 — Static scan scope | the ordinary static scan covers native tests at every depth, excluding infrastructure and Split | `test/tooling/static-test-scan.vitest.mjs` |
 | 5 — Deterministic async | a file outside the recorded floor cannot introduce an unreasoned fixed wait, and a floor file's wait count cannot grow | `test/tooling/new-test-policy.vitest.mjs` |
-| 6 — Discoverability (placement) | a new residual Node test lands in the right lane and reaches the right verification entry point | `test/tooling/new-test-policy.vitest.mjs` |
-| 6 — Discoverability (execution) | the residual Node lane resolves its file list in its child and passes it in memory to Node's native test API, never on the process command line; native Vitest projects use their own discovery and sharding | `test/tooling/test-lane-runner.test.mjs` (residual Node) |
 | 1 — Ownership First (the read side) | every production file a test reads by path EXISTS: a renamed or moved production module can never leave a source lock silently pointing at a different file | `mise exec -- pnpm gate:production-reads` |
 
 The remaining rules (1, 2, 3 and 4) are review judgements, and they
@@ -898,20 +891,14 @@ on that would be a false assurance, which is worse than no gate.
 
 ## 5. The operator tools
 
-Three recurring reports over the living test tree. They are read-only (the
+Two recurring reports over the living test tree. They are read-only (the
 baseline generator excepted, and it only rewrites the recorded floor), and
 each has a package-script entry point:
 
 | Command | What it reports |
 |---|---|
 | `mise exec -- pnpm report:execution-topology` | the script → leaf → CI job mapping, and the leaves driven by more than one script |
-| `mise exec -- pnpm bench:parallel` | the product lane at several concurrency levels, with every run verified |
 | `mise exec -- pnpm baseline:fixed-waits` | regenerates the fixed-wait floor the policy guard compares against |
-
-The benchmark is the qualification tool for the parallel policy: it
-verifies every run (exit code, signal, a complete report, `fail === 0`)
-and requires the levels to report the SAME case counts, so a broken or
-partial run can never produce a conclusion.
 
 ## 6. What this document does NOT own
 

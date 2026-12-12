@@ -141,6 +141,8 @@ function legacyDocument() {
   wheelScrollLines: "5"
   progressUpdates: frequent
   responseStyle: concise
+  history:
+    /workspace: [legacy-only-command]
 agent-presets:
   default: minimal
 `
@@ -160,6 +162,8 @@ test('a legacy document alone migrates into the canonical row and completes mark
   assert.equal(h.writes[0]!.theme, 'dark')
   assert.equal(h.writes[0]!.displayPreset, 'compact')
   assert.equal(h.writes[0]!.legacySettingsMigrationVersion, 2)
+  assert.equal('history' in h.writes[0]!, false, 'legacy input history is not a Config preference')
+  assert.match(readFileSync(join(h.home, 'settings.yaml'), 'utf8'), /legacy-only-command/u)
   assert.deepEqual(h.mutations.filter(call => call.ns === 'agent-preset-registry').map(call => call.ops), [
     [{ op: 'set', path: ['selectedDefault'], value: 'minimal' }],
   ])

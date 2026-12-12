@@ -172,7 +172,7 @@ published identity rather than issuing a second attempt.
 
 The ONLY bare-`void` exceptions are the task helpers' own terminal sinks and
 explicitly allowed startup/exit lifecycle roots, which carry a same-line
-`allowlist` comment. The [static guard](../../test/app/rules.test.ts) detects
+`allowlist` comment. The [static guard](../../test/architecture/runner-rules.vitest.ts) detects
 common single-line discards; it is not a substitute for review or type-aware
 floating-promise detection.
 

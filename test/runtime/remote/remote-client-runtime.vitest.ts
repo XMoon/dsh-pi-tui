@@ -26,7 +26,7 @@ import { mountWorkspaceFileService } from '../../support/remote-application-fixt
 import WorkingDirectory from '@deepseek-ai/dsh-working-directory'
 import * as JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
 import { SessionId } from '@deepseek-ai/dsh-session'
-import { SESSION_LOG_EXPORT_PATH } from '@deepseek-ai/dsh-session-log-export'
+import { RemoteSessionArchive } from '../../../src/runtime/remote/session-archive-remote.ts'
 import { SqliteSessionQueryEngine } from '@deepseek-ai/dsh-session-query-sqlite'
 import Storage from '@deepseek-ai/dsh-storage'
 import * as StorageJson from '@deepseek-ai/dsh-storage-json'
@@ -631,13 +631,12 @@ test('official Session binding, projections, jobs, generation recovery and archi
     // The exporter answers from the persisted/query layer, so the known Session
     // here is one created through the official wire (controller-owned).
     const created = await client.sessions.create({ cwd: host.anchorDir })
-    const response = await hostRuntime.carrier.fetch(
-      `${SESSION_LOG_EXPORT_PATH}?sessionId=${String(created)}`,
-      { method: 'GET' },
-    )
-    assert.equal(response.status, 200, 'the session exporter route must answer, not a generic 404')
-    assert.match(response.headers.get('content-type') ?? '', /application\/zip/)
-    await response.arrayBuffer()
+    const archive = await new RemoteSessionArchive(hostRuntime.carrier).open(String(created))
+    assert.equal(archive.kind, 'ready', 'the product archive adapter reaches the installed exporter')
+    assert.ok(archive.kind === 'ready')
+    assert.match(archive.artifact.filename, /\.zip$/u)
+    const bytes = new Uint8Array(await new Response(archive.artifact.stream).arrayBuffer())
+    assert.deepEqual([...bytes.subarray(0, 4)], [0x50, 0x4b, 0x03, 0x04], 'the actual Host returned a ZIP archive')
   }
 
   { // K. reverse disposal is idempotent, leaves zero owned refs/watchers, and the ordinary Host survives

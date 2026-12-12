@@ -2303,7 +2303,7 @@ The former local clipboard seam is now provided by Earendil 0.84.4 through copyS
 #### Guarding tests
 
 - packages/pi-tui/test/tui-alt-screen.test.ts: selection/copy behavior
-- test/clipboard.test.ts: host callback feedback
+- test/client/transcript-reading.vitest.ts: fullscreen drag selection reaches the real clipboard policy and reports Copied!
 - test/pi-component-compat.test.ts: public surface
 
 #### Upstream comparison
@@ -5472,8 +5472,8 @@ The composer preview must keep a draft image's bytes alive exactly as long as th
 #### Guarding tests
 
 - packages/pi-tui/test/editor.test.ts: submitValue reserves before the clear and releases after the synchronous dispatch; a throwing hook aborts before any clear; a throwing onSubmit still releases exactly once; onUndoHistoryRetired fires after the undo clear and before onChange (Enter + the host clear seam) and never for clearHistory/setText; replaceTextUndoable records one real edit (Undo restores the removed text, surviving paste entries keep their content, unchanged text records nothing); undoImagePlaceholders reports canonical raw-text and paste-body references, ignores hand-edited tokens, drops popped/retired placeholders, and its paste cache is bounded, image-only and recomputed on a miss.
-- test/client/draft-image-preview-tui.vitest.ts: the app/store lifecycle matrix (Enter/Ctrl+Enter bridge, x→Undo→x lease idempotency, x immediately after insertion is undoable, successful Ctrl+S steer retires the history and cannot resurrect a consumed image, failed steer restores real bytes, bounded retention eviction through the owner, live-vs-retention classification, seat handoff, session switch, dispose).
-- test/client/draft-image-submit-lifecycle.test.ts: the REAL Editor→TuiApp→SubmissionController→bindSubmissionRuntime→preparePrompt→writer path for nine pinned images (success), accelerated submit, async writer rejection and deferred session-create failure (restore before release).
+- test/client/draft-image-preview-tui.vitest.ts: the app/store lifecycle (synchronous throwing submit releases the bridge, x→Undo→x lease idempotency, x immediately after insertion is undoable, successful Ctrl+S steer retires the history and cannot resurrect a consumed image, failed steer restores real bytes, bounded retention eviction through the owner, live-vs-retention classification, seat handoff, session switch, dispose).
+- test/client/draft-image-submit-lifecycle.vitest.ts: the Editor→TuiApp→SubmissionController→bindSubmissionRuntime→preparePrompt→writer path for reserved images, Enter and accelerated submit, async writer rejection and deferred session-create failure (restore before release).
 
 #### Upstream comparison
 

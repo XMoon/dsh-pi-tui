@@ -139,17 +139,6 @@ export function isTermux(env: ClipboardEnvironment): boolean {
   return env.env.TERMUX_VERSION !== undefined || env.env.PREFIX === '/data/data/com.termux/files/usr'
 }
 
-/** The platform's image-paste capability name, for diagnostics. */
-export function clipboardBackendOf(env: ClipboardEnvironment): string {
-  if (isTermux(env)) return 'unsupported (Termux)'
-  if (env.platform === 'darwin') return 'macos-appkit'
-  if (env.platform === 'win32') return 'powershell'
-  if (isWsl(env)) return 'wsl-powershell'
-  if (env.env.WAYLAND_DISPLAY !== undefined) return 'wayland-wl-paste'
-  if (env.env.DISPLAY !== undefined) return 'x11-xclip'
-  return 'unsupported'
-}
-
 /** The raster types the clipboard probe may request, in preference order. */
 const SUPPORTED_CLIPBOARD_IMAGE_TYPES = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'] as const
 

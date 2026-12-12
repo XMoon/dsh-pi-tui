@@ -114,7 +114,7 @@ export async function prepareUserMessage(
   }
   deps.signal?.throwIfAborted()
   const imageRefs: readonly ImageAttachmentRefLike[] = hasImage
-    ? (await admitDraftImages(imageSegments, deps.attachments)).refs
+    ? await admitDraftImages(imageSegments, deps.attachments)
     : []
   deps.signal?.throwIfAborted()
   const fileRefs: readonly FileAttachmentRefLike[] = hasFile

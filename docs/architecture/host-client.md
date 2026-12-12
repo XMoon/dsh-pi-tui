@@ -2612,7 +2612,7 @@ card semantics stay display-only).
 Proof: `test/runtime/direct/session-markdown-direct.vitest.ts`,
 `test/runtime/remote/remote-session-markdown.vitest.ts`,
 `test/app/remote-semantics-smoke.vitest.ts`, `test/app/export-command.vitest.ts`,
-`test/extension/runner-remote-command-plane.test.ts`,
+`test/extension/runner-remote-command-plane.vitest.ts`,
 `test/tui/session-workspace-panel.vitest.ts` and
 `test/app/session-workspace-lifecycle.vitest.ts`.
 
@@ -2656,12 +2656,12 @@ reported as a rollback; the workspace re-reads the authoritative catalog once
 the connection is current again. The delivery receipt proves a durable Session
 inbox acknowledgement, never a completed model turn.
 
-Proof: `test/runtime/schedule-port.test.ts`,
-`test/runtime/direct/schedule-direct.test.ts`,
-`test/runtime/remote/schedule-remote.test.ts`,
-`test/runtime/parity/schedule-management-parity.test.ts`,
+Proof: `test/runtime/schedule-port.vitest.ts`,
+`test/runtime/direct/schedule-direct.vitest.ts`,
+`test/runtime/remote/schedule-remote.vitest.ts`,
+`test/runtime/direct/schedule-timing.vitest.ts`,
 `test/app/schedule-workspace-controller.vitest.ts`,
-`test/app/schedule-host-profile.test.ts`.
+`test/app/schedule-host-profile.vitest.ts`.
 
 ## Agent Team mode
 
@@ -2711,10 +2711,10 @@ Connection generation / binding, and needs no `agentTeams` write namespace.
 Team members are the Root (`lead`) plus the already-read official Subagent
 catalog rows (`path ?? childId`) — never a second catalog crawl.
 
-Proof: `test/runtime/direct/team-mode-direct.test.ts`,
-`test/runtime/remote/team-mode-remote.test.ts`,
-`test/runtime/direct/team-board-read-direct.test.ts`,
-`test/runtime/remote/team-board-read-remote.test.ts`.
+Proof: `test/runtime/direct/team-mode-direct.vitest.ts`,
+`test/runtime/remote/team-mode-remote.vitest.ts`,
+`test/runtime/direct/team-board-read-direct.vitest.ts`,
+`test/runtime/remote/team-board-read-remote.vitest.ts`.
 
 ## Workflow terminal-state authority
 

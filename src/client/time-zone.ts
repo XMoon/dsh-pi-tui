@@ -31,7 +31,7 @@ const TZ_REMEDY = 'set TZ to a valid IANA zone (for example Asia/Shanghai) befor
  * @param value - the reported zone name.
  * @returns the canonical zone, or `undefined` when the reader would refuse it.
  */
-export function canonicalClientTimeZone(value: string): string | undefined {
+function canonicalClientTimeZone(value: string): string | undefined {
   if (value.length === 0 || value.trim() !== value) return undefined
   if (value !== 'UTC' && !IANA_TIME_ZONE.test(value)) return undefined
   let canonical: string

@@ -10,7 +10,7 @@
  *
  * The negative cases are verified against a DISPOSABLE test root. A
  * synthetic test file in the REAL test tree would be discovered by a
- * CONCURRENT runner (the product lane, the benchmark, this guard itself)
+ * CONCURRENT runner (the product lane, this guard itself)
  * and would pollute the test set it discovers — and the cleanup that
  * removes the file later cannot undo another process's discovery.
  *
@@ -37,7 +37,7 @@ function fixtureRoot(t, name, source) {
 
 test('the gate FAILS when a test reads a production file that does not exist', (t) => {
   const root = fixtureRoot(t, 'synthetic-missing-read.vitest.mjs', [
-    "import test from 'node:test'",
+    "import { test } from 'vitest'",
     "import { readFileSync } from 'node:fs'",
     "import { join } from 'node:path'",
     '',
@@ -56,8 +56,8 @@ test('the gate FAILS when a production read cannot be resolved statically', (t) 
   // The fail-closed case: a NEW read form the resolver does not understand
   // must not be counted as covered. A green gate must mean "every
   // production read was checked".
-  const root = fixtureRoot(t, 'synthetic-unresolved-read.test.mjs', [
-    "import test from 'node:test'",
+  const root = fixtureRoot(t, 'synthetic-unresolved-read.vitest.mjs', [
+    "import { test } from 'vitest'",
     "import { readFileSync } from 'node:fs'",
     "import { join } from 'node:path'",
     '',

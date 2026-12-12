@@ -232,10 +232,10 @@ test('SKIPPED, FAILED and CANCELLED are not success for a required phase', () =>
 })
 
 test('an ABSENT phase is a failure, not a pass', () => {
-  const phases = phasesAt('success').filter(phase => phase.name !== 'aggregate')
+  const phases = phasesAt('success').filter(phase => phase.name !== 'product-shard')
   const decision = verdict({ role: 'qualify', mode: 'npm', ref: PR_REF, phases })
   assert.equal(decision.ok, false)
-  assert.match(decision.failures.join('\n'), /'aggregate' was not reported/u)
+  assert.match(decision.failures.join('\n'), /'product-shard' was not reported/u)
 })
 
 test('a mode-dependent phase with the WRONG status is a failure', () => {
@@ -533,7 +533,7 @@ function needsOf(job) {
 
 test('the accelerated jobs have exactly one current build and candidate producer', () => {
   const jobs = workflow().jobs
-  for (const name of ['build', 'typecheck', 'product-shard', 'aggregate', 'candidate', 'qualify', 'split-process', 'qualified']) {
+  for (const name of ['build', 'typecheck', 'product-shard', 'candidate', 'qualify', 'split-process', 'qualified']) {
     assert.ok(name in jobs, `the accelerated DAG is missing '${name}'`)
   }
   // The distinct OLD inputs are built in their own worktrees and have no
@@ -659,9 +659,11 @@ test('the shard job passes BOTH the partition and the resolved concurrency', () 
   const run = step.run
   assert.equal(step.env.DSH_ACCEPTED_SKIPS_FILE, 'scripts/ci-accepted-skips.txt')
   assert.match(run, /--shard=\$\{\{ matrix\.shard \}\}\/\$\{\{ needs\.dsh-context\.outputs\.shard_total \}\}/u)
-  assert.match(run, /--test-concurrency=\$\{\{ needs\.dsh-context\.outputs\.test_concurrency \}\}/u,
-    'the claimed concurrency must reach the runner, or the run reports a level nobody applied')
-  assert.match(run, /runner-spec\.mjs/u, 'the applied parameters must be recorded for the aggregate')
+  assert.equal(step.env.PRODUCT_WORKERS, '${{ needs.dsh-context.outputs.test_concurrency }}')
+  assert.ok(run.includes('--maxWorkers="$PRODUCT_WORKERS"'), 'the explicit worker limit reaches native Vitest')
+  assert.ok(run.includes('"$PRODUCT_WORKERS" != "default"'), 'default leaves native concurrency alone')
+  assert.ok(run.includes('"${WORKER_ARGS[@]}"'))
+  assert.notEqual(job['continue-on-error'], true)
   assert.deepEqual(job.strategy['max-parallel'], '${{ fromJSON(needs.dsh-context.outputs.max_parallel) }}')
   assert.deepEqual(job.strategy.matrix.shard, '${{ fromJSON(needs.dsh-context.outputs.shards) }}')
 })
@@ -669,8 +671,8 @@ test('the shard job passes BOTH the partition and the resolved concurrency', () 
 test('every job that can be SKIPPED by mode states the mode it needs', () => {
   // `always()` suppresses the implicit success requirement. The reporting jobs
   // are the ones whose STEPS re-check the graph, so they are exempt here — and
-  // all three are asserted to delegate to a script below.
-  const reporting = new Set(['aggregate', 'summary', 'qualified'])
+  // both are asserted to delegate to a script below.
+  const reporting = new Set(['summary', 'qualified'])
   const jobs = workflow().jobs
   for (const [name, job] of Object.entries(jobs)) {
     if (typeof job.if !== 'string') continue
@@ -682,12 +684,6 @@ test('every job that can be SKIPPED by mode states the mode it needs', () => {
       }
     }
   }
-  // The aggregate reports on the MATRIX it received: a green aggregate must
-  // never hide a failed or skipped shard matrix. It no longer branches on the
-  // dependency mode — the proof is structural and mode-independent.
-  const aggregateRun = jobs.aggregate.steps.find(step => typeof step.run === 'string' && step.run.includes('SHARD_RESULT')).run
-  assert.match(aggregateRun, /if \[ "\$SHARD_RESULT" != "success" \]/u,
-    'the aggregate must refuse a shard matrix that did not succeed')
   assert.match(jobs.summary.steps.find(step => typeof step.run === 'string' && step.run.includes('ci-verdict')).run,
     /ci-verdict\.mjs summary/u)
   // The qualification job runs on a failed graph too, so its whole check is
@@ -784,39 +780,6 @@ test('every artifact upload REPLACES its name so a partial re-run can recover', 
   for (const { jobName, step } of uploads) {
     assert.equal(step.with?.overwrite, true,
       `${jobName}/${step.with?.name ?? '(unnamed)'} must overwrite a same-name artifact on a re-run`)
-  }
-
-  // The shard artifact is identified by its SLOT, never by the attempt: an
-  // attempt or run suffix would leave the previous artifact in place and give
-  // the aggregate two directories for one shard.
-  const shardUpload = workflow().jobs['product-shard'].steps.find(step => step.uses === 'actions/upload-artifact@v7')
-  assert.equal(shardUpload.with.name, 'product-shard-${{ matrix.shard }}-node24')
-  assert.doesNotMatch(shardUpload.with.name, /attempt/u,
-    'an attempt in the artifact name would defeat the stable download pattern')
-  assert.equal(shardUpload.if, 'always()', 'a failed shard must still upload its diagnosis')
-  assert.equal(shardUpload.with['if-no-files-found'], 'warn',
-    'a failed shard with no files must not turn its upload step into a different failure')
-})
-
-test('a SUCCESSFUL shard must produce complete diagnostics before uploading', () => {
-  // `if-no-files-found: warn` on the always() upload cannot distinguish "this
-  // shard succeeded and wrote evidence" from "this shard succeeded and wrote
-  // nothing". A success-path check is the gate that stops a stale same-name
-  // artifact from standing in for a shard that never recorded its run.
-  const steps = workflow().jobs['product-shard'].steps
-  const runIndex = steps.findIndex(step => typeof step.run === 'string' && step.run.includes('run-test-lane.mjs'))
-  const checkIndex = steps.findIndex(step => typeof step.run === 'string' && step.run.includes('diagnostics/cases.jsonl'))
-  const uploadIndex = steps.findIndex(step => step.uses === 'actions/upload-artifact@v7')
-  assert.ok(runIndex >= 0, 'the shard run step must exist')
-  assert.ok(checkIndex >= 0, 'the success path must check the shard diagnostics')
-  assert.ok(uploadIndex >= 0, 'the shard upload step must exist')
-  assert.ok(runIndex < checkIndex && checkIndex < uploadIndex,
-    'the completeness check must sit between the run and the upload')
-  const check = steps[checkIndex]
-  assert.equal(check.if, 'success()',
-    'the completeness check is a success-path gate; a failed shard still uploads its partial diagnosis')
-  for (const file of ['cases.jsonl', 'runner-spec.json', 'effective-params.json']) {
-    assert.ok(check.run.includes(file), `the success path must require ${file}`)
   }
 })
 
@@ -936,21 +899,3 @@ test('native Product rejects unapproved skips and todo through the real Vitest e
   assert.match(rejected.stderr, /missing no skip reason stated/u)
   assert.match(rejected.stderr, /unfinished todo/u)
 }, 30_000)
-
-test('the aggregate gates on STRUCTURE and a skip POLICY, never on a count', () => {
-  // A hand-maintained total is a MEASUREMENT device, not a delivery gate: it
-  // has to be edited by every commit that adds a test, so an ordinary PR
-  // fails the build for doing the right thing (that is exactly how PR #385
-  // was blocked). A skip REASON policy is a different thing — it is a
-  // qualification boundary, independent of any count, and it is what stops a
-  // case from quietly skipping itself for a reason nobody agreed to.
-  const step = workflow().jobs.aggregate.steps.find(entry => typeof entry.run === 'string' && entry.run.includes('verify-shards'))
-  assert.ok(step, 'the aggregate must run the shard proof')
-  // The policy IS passed, and the file it names is committed.
-  assert.equal(step.env.DSH_ACCEPTED_SKIPS_FILE, 'scripts/ci-accepted-skips.txt')
-  assert.ok(existsSync(join(ROOT, 'scripts', 'ci-accepted-skips.txt')), 'the accepted-skip policy must be committed')
-  // The identity and the claimed concurrency are what the proof rests on.
-  assert.match(step.env.DSH_EXPECTED_RUN_ID, /github\.run_id/u)
-  assert.match(step.env.DSH_EXPECTED_RUN_ATTEMPT, /github\.run_attempt/u)
-  assert.match(step.env.DSH_EXPECTED_CONCURRENCY, /outputs\.test_concurrency/u)
-})

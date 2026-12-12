@@ -7,7 +7,7 @@
  * hand-built OFFICIAL event log. The model/tool execution is a stand-in; the
  * Session snapshot, folder settlement, publication replay, planner and payload
  * are production implementations. The post-await scope fence is covered by
- * `command-runtime-scope-fence.test.ts`; this file proves the identity links.
+ * `command-runtime-scope-fence.vitest.ts`; this file proves the identity links.
  * @module @xmoon76/dsh-pi-tui/app/visual-copy-display.test
  */
 
