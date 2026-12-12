@@ -1,7 +1,8 @@
 # Preset selection in the experimental TSP renderer
 
-`/preset` has PiTui and native TSP presentation adapters. Direct and PiTui remain
-the production defaults; TSP keeps the experimental opt-in described in
+`/preset` has PiTui and native TSP presentation adapters. Daemon is the default
+backend on supported platforms; PiTui is the default renderer. TSP keeps the
+experimental opt-in described in
 [overview.md](./overview.md).
 
 The Preset surface is TWO pages:

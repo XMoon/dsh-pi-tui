@@ -413,6 +413,8 @@ export async function createRemoteApplicationHostFixture(
      * engine.
      */
     readonly presetPlugins?: readonly EntryOptions[]
+    /** Mount the real preset registry/profile SettingsForms for default writes. */
+    readonly presetProfile?: readonly { readonly id: string; readonly name?: string }[]
     /** Seed official persistence or install a latch BEFORE the Host runtime row
      *  (and its history-search bootstrap) mounts. The callback receives the
      *  real composed Context; the caller owns cleanup. */
@@ -481,8 +483,13 @@ export async function createRemoteApplicationHostFixture(
       const PluginManager = (await import('@deepseek-ai/dsh-plugin-manager')).default
       await ctx.plugin(PluginManager, {})
     }
-    await ctx.plugin(AgentPresetRegistry, { default: presetId })
-    await ctx.get('agentPresets')!.register({ id: presetId, name: `preset ${presetId}`, plugins: options.presetPlugins ?? [] })
+    if (options.presetProfile !== undefined) {
+      const { mountPresetProfile } = await import('./preset-profile-fixture.ts')
+      await mountPresetProfile(ctx, workRoot, options.presetProfile)
+    } else {
+      await ctx.plugin(AgentPresetRegistry, { default: presetId })
+      await ctx.get('agentPresets')!.register({ id: presetId, name: `preset ${presetId}`, plugins: options.presetPlugins ?? [] })
+    }
     await ctx.inject(SqliteSessionQueryEngine.inject, queryCtx => {
       new SqliteSessionQueryEngine(queryCtx, { path: ':memory:', openAt: 'first-search' })
     })

@@ -132,6 +132,7 @@ export async function mountRemotePresentationHost(
     readonly llmAdapter?: LlmAdapter
     readonly pluginManagerProfile?: boolean
     readonly beforeHostRuntime?: (ctx: Context) => Promise<void>
+    readonly presetProfile?: readonly { readonly id: string; readonly name?: string }[]
   } = {},
 ) {
   applyNoColorEnv(life)
@@ -142,6 +143,7 @@ export async function mountRemotePresentationHost(
     llmAdapter: options.llmAdapter ?? new StubStreamingLlmAdapter(),
     ...(options.pluginManagerProfile === true ? { pluginManagerProfile: true } : {}),
     ...(options.beforeHostRuntime === undefined ? {} : { beforeHostRuntime: options.beforeHostRuntime }),
+    ...(options.presetProfile === undefined ? {} : { presetProfile: options.presetProfile }),
   })
   await base.ctx.plugin(TokenMeter)
   await base.ctx.plugin(toolTodo, { allowParallelInProgress: false })

@@ -47,6 +47,7 @@ import { clientTimeZone } from '../../client/time-zone.ts'
 import { classifyCommandLine, IMMEDIATE_SESSIONLESS_COMMANDS, isBareCommandLine, isLocalCommandLine, isPlainExitPrompt, localCommandMayWrite, LOCAL_COMMANDS, SESSIONLESS_COMMANDS, SESSION_NAVIGATION_COMMANDS, shouldConsumeAdvertisedMiss, type CommandLineClassification } from '../../domain/command/policy.ts'
 import { resolveSubmitDelivery } from './command-policy.ts'
 import { isIndeterminateSkillWrite, type HostCommandClaim, type SubmitDelivery } from '../../commands.ts'
+import { TUI_PRESET_COMMAND_DEFINITION_ID } from '../command/preset-presentation.ts'
 import type { ClientCommandRegistry } from '../command/client-command-registry.ts'
 import { TRANSCRIPT_SAVE_UNAVAILABLE_TEXT, TSP_B2A_RESULT_NOTICE_COMMANDS, tspBuiltinAvailability } from '../command/tsp-capability.ts'
 import type { TuiLocalCommandHandler } from '../../extension/public-types.ts'
@@ -1993,6 +1994,8 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
       dispatchViaSession(text, persistHistory, delivery)
       return
     }
+    const presetOwnsResultNotice = bridgeHandler === undefined
+      && clientHandler?.definitionId === TUI_PRESET_COMMAND_DEFINITION_ID
     // A truly local command: the handler runs in-process, so no session is
     // needed for the EXECUTION. The row follows the call site's identity
     // (sessionless commands write an unscoped row; a local command inside
@@ -2030,7 +2033,7 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
           // `'error'`; without it the local route published the same refusal as
           // an ordinary info notice, so a renderer that marks only errors (the
           // TSP Dock's `!` prefix) showed a bare line for a real refusal.
-          deps.app().notify(result.text, 'error')
+          if (!presetOwnsResultNotice) deps.app().notify(result.text, 'error')
         } else if (bridgeCommandRef !== undefined) {
           deps.extensions.clearError(bridgeCommandRef)
         }

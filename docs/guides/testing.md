@@ -636,7 +636,7 @@ It requires two private inputs:
 
 The Process business project, the default/native Upgrade projects and the
 ordinary npm-mode standalone smokes (`smoke:official-presets`,
-`smoke:startup-strictness`, `smoke:job-controller-profile` and
+`smoke:startup-strictness` and
 `smoke:direct-empty-retirement`) reuse the same account-level pnpm content store
 and metadata cache. The default root is
 `<account home>/.cache/dsh-pi-tui-test/{pnpm-store,pnpm-cache}`. Set
@@ -657,6 +657,11 @@ keep their original environment and install path. The Upgrade projects use the
 same root for the initial old Profile, both side-by-side builds, later
 reload/rollback Profile installs and the explicit profile removal. The Fresh
 profile lane, Source Mode and the other smokes do not enable this cache.
+
+The official preset and published pi2dsh smokes launch the unseeded Daemon
+default on Linux and explicitly stop and observe the isolated Host after Client
+exit. The startup-strictness and direct-empty-retirement smokes retain their
+Direct-only contracts.
 
 Only pnpm's downloaded content and metadata are shared: every Scene or
 standalone run still creates its own HOME, DSH_HOME, profile, lockfile and

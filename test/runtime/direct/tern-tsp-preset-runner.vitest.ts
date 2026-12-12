@@ -378,7 +378,7 @@ test('the typed verbs keep their original Host routes and never open a picker', 
   const life = testLifecycle({ after: t.onTestFinished })
   const fixture = await createDirectTspFixture(life, {
     presetPicker: true,
-    presets: [{ id: 'minimal-preset', name: 'Minimal preset' }],
+    presetProfile: { presets: [{ id: 'b2-direct-preset' }, { id: 'minimal-preset', name: 'Minimal preset' }] },
   })
   const roster = DirectPresetCatalog.prototype.roster
   const resolve = DirectPresetCatalog.prototype.resolve
@@ -406,18 +406,20 @@ test('the typed verbs keep their original Host routes and never open a picker', 
   await waitFor('renderer ready', () => dockText(fixture.pane).includes('dock.composer'))
   // `/preset status` is a pure read.
   fixture.pane.key('/preset status\r')
-  await waitTo(() => node(fixture.pane) === undefined)
+  await waitFor('sessionless status is visible', () => dockText(fixture.pane).includes('preset: none · default:'))
+  assert.equal(node(fixture.pane), undefined)
   assert.equal(rosterReads, 0, 'status reads no roster')
   assert.equal(resolves, 0)
   assert.equal(selections, 0)
   // `/preset default` (no id) is a pure read too.
   fixture.pane.key('/preset default\r')
-  await waitTo(() => node(fixture.pane) === undefined)
+  await waitFor('sessionless default is visible', () => dockText(fixture.pane).includes('default preset:'))
+  assert.equal(node(fixture.pane), undefined)
   assert.equal(resolves, 0, 'the read-only default form never validates or writes')
   assert.equal(selections, 0)
   // `/preset <id>` applies through the SAME original sessionless write.
   fixture.pane.key('/preset minimal-preset\r')
-  await waitFor('original sessionless resolve', () => resolves === 1)
+  await waitFor('original sessionless resolve and acknowledgement', () => resolves === 1 && dockText(fixture.pane).includes('new sessions will start on preset minimal-preset'))
   assert.equal(selections, 0, 'a sessionless subject stages pending, it never switches a Session')
   assert.equal(node(fixture.pane), undefined, 'the typed verb never opens the picker')
   assert.equal(rosterReads, 0)

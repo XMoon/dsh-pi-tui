@@ -416,7 +416,6 @@
     "gen:web-access": "node --import tsx/esm scripts/generate-web-access-patch.mjs",
     "gate:web-access-patch": "node --import tsx/esm scripts/generate-web-access-patch.mjs --check",
     "gate:dsh-preset-parity": "node scripts/generate-dsh-presets.mjs --check",
-    "smoke:job-controller-profile": "node scripts/dsh-job-controller-profile-smoke.mjs",
     "smoke:optional-bundles": "node scripts/dsh-optional-bundles-smoke.mjs",
     "smoke:direct-empty-retirement": "node scripts/direct-empty-session-retirement-smoke.mjs",
     "pack:artifact": "rm -f xmoon76-dsh-pi-tui-*.tgz && pnpm pack --config.ignore-scripts=true --pack-destination .",

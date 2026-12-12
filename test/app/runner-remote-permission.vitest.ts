@@ -463,12 +463,23 @@ test('/yolo on a Remote live session reaches the semantic permission apply with 
   // THE REAL COMMAND: /yolo submits through the mounted editor. No Direct
   // Agent exists on this branch — the removed `agentForLiveScope` gate was
   // the only Direct-object prerequisite in the path.
+  const mountedApp = apps.at(-1) as TuiApp
+  const notify = mountedApp.notify
+  const acknowledgements: string[] = []
+  mountedApp.notify = function (text, kind) {
+    if (text === 'danger-full-access — approvals off') acknowledgements.push(text)
+    notify.call(this, text, kind)
+  }
+  life.defer(() => { mountedApp.notify = notify })
   app.setDraft('/yolo')
   app.submitDraft()
 
   // The committed permission projection owns the display.
   await waitFor('the committed projection shows danger-full-access', () =>
     app.statusStore.snapshot().access?.permissionPreset?.id === 'danger-full-access', 20_000)
+
+  await waitFor('confirmed /yolo acknowledgement is visible', () =>
+    vt.getViewport().join(' ').replace(/\s+/gu, ' ').includes('danger-full-access — approvals off'), 20_000)
 
   // Exactly ONE official /permission execution (no retry, no duplicate) and
   // no OTHER Host command rows for the line.
@@ -483,6 +494,7 @@ test('/yolo on a Remote live session reaches the semantic permission apply with 
   }).snapshotEvents()
   assert.equal(events.filter(event => event.type === 'command/run').length, 1,
     'exactly ONE official /permission command ran (never retried, never duplicated)')
+  assert.deepEqual(acknowledgements, ['danger-full-access — approvals off'])
 })
 
 test('a real pending Remote Question survives reconnect — the same flow answers exactly once, no duplicate overlay, no answer replay', { timeout: 120_000 }, async (t) => {
