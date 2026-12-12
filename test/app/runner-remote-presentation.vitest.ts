@@ -1368,7 +1368,9 @@ test('card-less preset commands report their actual Session outcome without forg
   const host = await mountRemotePresentationHost(life, presetId, {
     presetProfile: [{ id: presetId }, { id: alternate }],
   })
-  const fixture = await mountRemoteRunner(life, { host, presetId, productionSerializer: true })
+  const fixture = await mountRemoteRunner(life, {
+    host, presetId, productionSerializer: true, launchWorkspace: launchProof(host.anchorDir),
+  })
   const editor = mountedEditor(fixture)
   const app = fixture.runnerApp() as TuiApp
   const notices: Array<{ text: string; kind: 'info' | 'error' }> = []
@@ -1387,13 +1389,20 @@ test('card-less preset commands report their actual Session outcome without forg
     await waitFor(command + ' visible result', () => viewport().includes(expected), 20_000)
     const matching = notices.slice(cut).filter(notice => notice.text.includes(expected))
     assert.equal(matching.length, 1)
-    assert.equal(matching[0]!.kind, kind)
+    assert.equal(matching[0]!.kind, kind, command + ': ' + JSON.stringify(matching))
   }
   await waitFor('sessionless composer', () => viewport().includes('❯'), 20_000)
   const defaultId = host.ctx.get('agentPresets')!.defaultId
   await report('/preset status', `preset: none · default: ${defaultId}`)
   await report('/preset default', `default preset: ${defaultId}`)
   await report('/preset missing-m7-c', 'not found', 'error')
+  // A painted composer is usable before the Host Workspace preflight settles.
+  // The clean pending-preset acknowledgement requires the confirmed directory,
+  // otherwise the same successful selection legitimately reports degraded skills.
+  await waitFor('sessionless Host directory confirmed', () => {
+    const frame = viewport()
+    return frame.includes('Host directory:') && !frame.includes('Checking Host directory:')
+  }, 20_000)
   await report(`/preset ${alternate}`, `new sessions will start on preset ${alternate}`)
   assert.equal(host.ctx.sessions.list().filter(session => !before.has(String(session.id))).length, 0)
   submit('/new')
