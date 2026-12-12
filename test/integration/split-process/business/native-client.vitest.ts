@@ -11,7 +11,9 @@ import sharp from 'sharp'
 import { expect, test } from 'vitest'
 
 import {
+  composerDraft,
   createSplitProcessScene,
+  matchesKnownDraft,
   type SplitProcessClient,
   type SplitProcessHostHandle,
   type SplitProcessScene,
@@ -8805,12 +8807,14 @@ async function submitTuiPrompt(
 ): Promise<number> {
   const cut = durableEvents(scene, sessionId).length
   await tui.type(prompt)
-  await waitForTuiText(tui, prompt.slice(0, 8), `${label}: composer prefix`)
+  await waitFor(`${label}: complete authored draft in the current composer`,
+    async () => composerDraft(await tui.text()), draft => matchesKnownDraft(draft, prompt), 60_000)
   await tui.press('Enter')
-  await scene.waitForSessionEvent(sessionId, cut,
-    event => event.type === 'user/message' && Array.isArray(event.data?.content)
-      && event.data.content.some((part: Record<string, any>) => part?.text === prompt),
+  const authored = await scene.waitForSessionEvent(sessionId, cut,
+    event => event.type === 'user/message' && event.data?.source?.kind === 'user',
     `${label}: authored user message`)
+  expect(authored.data?.content?.map((part: Record<string, any>) => part?.type === 'text' ? part.text : '').join(''),
+    `${label}: complete authored text at the Host`).toBe(prompt)
   return cut
 }
 

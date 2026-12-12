@@ -7,7 +7,9 @@ import { expect, test } from 'vitest'
 
 import { readOfficialClientRecords } from '../../../support/split-process-client.ts'
 import {
+  composerDraft,
   createSplitProcessScene,
+  matchesKnownDraft,
   type SessionEvent,
   type SplitProcessClient,
   type SplitProcessHostHandle,
@@ -48,14 +50,13 @@ async function submitAuthoredPrompt(
 ): Promise<number> {
   const cut = durableEvents(scene, sessionId).length
   await client.type(prompt)
-  // Long drafts are painted with a trailing ellipsis; only a stable prefix is
-  // observable. The exact committed text is proven by the durable occurrence.
-  await waitForComposerPrefix(client, prompt.slice(0, 8), `${label}: authored prompt in the composer`)
+  await waitForComposerDraft(client, prompt, `${label}: complete authored draft in the current composer`)
   await client.press('Enter')
-  await scene.waitForSessionEvent(sessionId, cut,
-    event => event.type === 'user/message' && Array.isArray(event.data?.content)
-      && event.data.content.some((part: Record<string, any>) => part?.text === prompt),
+  const authored = await scene.waitForSessionEvent(sessionId, cut,
+    event => event.type === 'user/message' && event.data?.source?.kind === 'user',
     `${label}: exact authored occurrence`)
+  expect(authored.data?.content?.map((part: Record<string, any>) => part?.type === 'text' ? part.text : '').join(''),
+    `${label}: complete authored text at the Host`).toBe(prompt)
   return cut
 }
 
@@ -99,14 +100,6 @@ async function waitFramePredicate(
   }
 }
 
-function composerDraft(frame: string): string | undefined {
-  const lines = frame.split('\n')
-  const marker = lines.findLastIndex(line => line.trimStart().startsWith('❯'))
-  if (marker < 0) return undefined
-  const at = lines[marker]!.indexOf('❯')
-  return lines[marker]!.slice(at + '❯'.length).trim()
-}
-
 async function waitForComposerDraft(
   client: SplitProcessClient,
   expected: string,
@@ -116,26 +109,9 @@ async function waitForComposerDraft(
   const started = Date.now()
   for (;;) {
     const draft = composerDraft(await client.text())
-    if (draft === expected) return
+    if (matchesKnownDraft(draft, expected)) return
     if (Date.now() - started >= timeoutMs) {
       throw new Error(`${label}: composer draft was ${JSON.stringify(draft)}, expected ${JSON.stringify(expected)}`)
-    }
-    await sleep(25)
-  }
-}
-
-async function waitForComposerPrefix(
-  client: SplitProcessClient,
-  prefix: string,
-  label: string,
-  timeoutMs = 30_000,
-): Promise<void> {
-  const started = Date.now()
-  for (;;) {
-    const draft = composerDraft(await client.text())
-    if (draft?.includes(prefix) === true) return
-    if (Date.now() - started >= timeoutMs) {
-      throw new Error(`${label}: composer draft ${JSON.stringify(draft)} never carried ${JSON.stringify(prefix)}`)
     }
     await sleep(25)
   }
