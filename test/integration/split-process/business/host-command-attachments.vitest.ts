@@ -13,11 +13,14 @@ import { pathToFileURL } from 'node:url'
 import { expect, test } from 'vitest'
 
 import {
+  composerDraft,
   createSplitProcessScene,
+  matchesKnownDraft,
   type SessionEvent,
   type SplitProcessClient,
   type SplitProcessScene,
 } from '../../../support/split-process-fixture.ts'
+import { clearComposer, completionCandidates } from '../../../support/split-process-skills-ui.ts'
 
 type WorkEvent = Record<string, any>
 
@@ -242,32 +245,19 @@ test('delivers ordered Host command attachments once and refuses unsupported or 
       .filter(event => event.kind === 'cfr-command-invocation').length
     const runsBeforeCompletion = (scene.sessionEvents(sessionA) ?? [])
       .filter(event => event.type === 'command/run').length
-    await waitForFrame(clientA, frame => splitFrame(frame).composer.includes('❯'), 'completion composer ready')
-    const catalogDeadline = Date.now() + 60_000
-    let completionMatched = false
-    while (Date.now() < catalogDeadline) {
-      await clientA.press('Escape')
-      await clientA.press('Ctrl+U')
-      await waitForFrame(clientA, frame => !splitFrame(frame).composer.includes('/fil'), 'cleared completion query', 15_000)
-      await clientA.type('/fil')
-      const frame = await waitForFrame(clientA, f => splitFrame(f).composer.includes('/fil'), 'typed /fil', 15_000)
-      const below = splitFrame(frame).below
-      if (/(?:^|\n)\s*→\s+files\b/u.test(below) && below.includes('C1 command FILE receipt proof')) {
-        completionMatched = true
-        break
-      }
-      await sleep(150)
-    }
-    expect(completionMatched, 'Host /files command descriptor must appear in live completion dropdown').toBe(true)
+    // Observe one real query until its Host descriptor is painted. A frame
+    // that contains the draft but not yet the list does not authorize another
+    // Escape, clear or type gesture.
+    await waitForFrame(clientA, frame => composerDraft(frame) === '', 'completion composer ready')
+    await clientA.type('/fil')
+    await waitForFrame(clientA, frame => matchesKnownDraft(composerDraft(frame), '/fil')
+      && completionCandidates(frame).some(candidate => candidate.label === 'files'
+        && candidate.description.includes('C1 command FILE receipt proof')),
+    'Host /files descriptor in live completion', 60_000)
     await clientA.press('Escape')
-    await waitForFrame(
-      clientA,
-      frame => !splitFrame(frame).below.includes('C1 command FILE receipt proof'),
-      'closed /fil completion dropdown',
-      15_000,
-    )
-    await clientA.press('Ctrl+U')
-    await waitForFrame(clientA, frame => !splitFrame(frame).composer.includes('/fil'), 'cleared /fil draft', 15_000)
+    await waitForFrame(clientA, frame => matchesKnownDraft(composerDraft(frame), '/fil')
+      && completionCandidates(frame).length === 0, 'closed /fil completion dropdown', 15_000)
+    await clearComposer(clientA, '/fil', { label: 'cleared /fil draft' })
     expect(readC1WorkEvents(host.workloadRoot!).filter(e => e.kind === 'cfr-command-invocation')).toHaveLength(invocationsBeforeCompletion)
     expect((scene.sessionEvents(sessionA) ?? []).filter(e => e.type === 'command/run')).toHaveLength(runsBeforeCompletion)
 
