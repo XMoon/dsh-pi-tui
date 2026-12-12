@@ -450,7 +450,28 @@ test('keeps Session Workspace read-only through activity refresh until a Session
     const sessionX = await openEmptySession(scene, clientB, 'B own Session')
     await makeSessionNonblank(scene, clientB, sessionX, 'B seed')
 
-    await openWorkspace(clientA, 'A opens the Session Workspace')
+    // The installed terminal's two distinct Left presses are the physical
+    // entry boundary. A separate Scene is unnecessary for this editor-only
+    // admission; the later peer Question exercises the same Workspace owner.
+    const entryEvents = durableEvents(scene, sessionY).length
+    await clientA.type('keep this draft')
+    await waitForComposerDraft(clientA, 'keep this draft', 'the nonempty draft')
+    await clientA.press('Left')
+    await sleep(LEFT_GESTURE_GAP_MS)
+    await clientA.press('Left')
+    await waitForComposerDraft(clientA, 'keep this draft', 'two Lefts preserve the draft')
+    expect((await clientA.text()).includes('Sessions ·'), 'a nonempty draft opened Workspace').toBe(false)
+    await clientA.press('End')
+    await clientA.type('!')
+    await waitForComposerDraft(clientA, 'keep this draft!', 'the editor still owns input')
+    expect((await clientA.clearComposerDraft('keep this draft!')).ok).toBe(true)
+    await clientA.press('Left')
+    await sleep(LEFT_GESTURE_GAP_MS)
+    await clientA.press('Left')
+    await waitFrame(clientA, 'Sessions ·', 'two Lefts on the cleared editor opened Workspace')
+    expect(durableEvents(scene, sessionY).slice(entryEvents).some(event =>
+      event.type === 'user/message' || event.type === 'turn/start'),
+    'the draft gesture submitted a prompt').toBe(false)
     await waitFramePredicate(clientA, frame => {
       const lines = frame.split('\n')
       return sessionRow(frame, sessionX) !== undefined && sessionRow(frame, sessionY) !== undefined
@@ -570,84 +591,6 @@ test('keeps Session Workspace read-only through activity refresh until a Session
   }
 })
 
-test('opens Session Workspace from an empty editor but preserves a nonempty draft', async () => {
-  const scene = await createSplitProcessScene()
-  let primary: unknown
-  try {
-    const host = await scene.startHost({ scenario: 'question' })
-    const clientA = await scene.startClient({ label: 'workspace-entry-a', ...clientDirectories(scene, 'workspace-entry-a') })
-    const sessionY = await openEmptySession(scene, clientA, 'A empty Session')
-    await makeSessionNonblank(scene, clientA, sessionY, 'A seed')
-    const clientB = await scene.startClient({ label: 'workspace-entry-b', ...clientDirectories(scene, 'workspace-entry-b') })
-    const sessionX = await openEmptySession(scene, clientB, 'B own Session')
-    const callId = await triggerQuestion(scene, host, clientB, sessionX,
-      'workspace editor question seed', 'peer Question')
-
-    const workIndex = workEvents(host).length
-    const eventIndex = durableEvents(scene, sessionX).length
-    const yEventIndex = durableEvents(scene, sessionY).length
-
-    // Two distinct real Left presses, not one combined key chunk.
-    await clientA.press('Left')
-    await sleep(LEFT_GESTURE_GAP_MS)
-    await clientA.press('Left')
-    await waitFrame(clientA, 'Sessions ·', 'two Lefts opened the Session Workspace')
-    await waitFramePredicate(clientA,
-      frame => sessionRow(frame, sessionX)?.includes('Needs attention') === true
-        && sessionRow(frame, sessionY) !== undefined && !frame.includes('[1] Proceed'),
-      'the empty-editor entry shows the sibling Needs row without a modal')
-    expect(lastSurfaceStatus(clientA)?.openSessionId, 'the Left gesture switched A').toBe(sessionY)
-
-    await clientA.press('Escape')
-    await waitFrameGone(clientA, 'Sessions ·', 'Esc restored the main editor')
-    expect(lastSurfaceStatus(clientA)?.openSessionId, 'Esc switched A away from its Session').toBe(sessionY)
-    await waitFrame(clientB, '[1] Proceed', 'the peer Question survived the Workspace open and close')
-
-    await clientA.type('keep this draft')
-    await waitForComposerDraft(clientA, 'keep this draft', 'exact nonempty draft typed into the editor')
-    await clientA.press('Left')
-    await sleep(LEFT_GESTURE_GAP_MS)
-    await clientA.press('Left')
-    await waitForComposerDraft(clientA, 'keep this draft', 'two Lefts preserved the exact draft')
-    expect((await clientA.text()).includes('Sessions ·'), 'a nonempty draft opened the Workspace').toBe(false)
-    // Prove the editor still owns the keyboard after the refused gesture.
-    await clientA.press('End')
-    await clientA.type('!')
-    await waitForComposerDraft(clientA, 'keep this draft!', 'the editor still accepted typed input')
-    const clearedDraft = await clientA.clearComposerDraft('keep this draft!')
-    expect(clearedDraft.ok, 'the caller-known draft did not clear').toBe(true)
-
-    // Liveness control: a fresh empty draft can still open the Workspace.
-    await clientA.press('Left')
-    await sleep(LEFT_GESTURE_GAP_MS)
-    await clientA.press('Left')
-    await waitFrame(clientA, 'Sessions ·', 'the cleared draft reopened the Workspace')
-    await clientA.press('Escape')
-    await waitFrameGone(clientA, 'Sessions ·', 'the reopened Workspace closed again')
-
-    expectNoInteractionSettlement(scene, host, sessionX, workIndex, eventIndex, callId,
-      'Workspace entry and draft controls')
-    expect(durableEvents(scene, sessionY).slice(yEventIndex).some(event =>
-      event.type === 'user/message' || event.type === 'turn/start'),
-    'the draft gesture submitted a prompt').toBe(false)
-    const hostBefore = await hostIdentity(scene, host)
-    await answerQuestion(scene, host, clientB, sessionX, callId, workIndex, eventIndex,
-      'peer answer after draft controls')
-    await waitFrameGone(clientB, '[1] Proceed', 'the peer Question was withdrawn after its answer')
-    expect((await clientA.text()).includes('workspace editor question seed'),
-      'the other Session leaked into A\'s editor').toBe(false)
-    await expectHostIdentityKept(scene, host, hostBefore, 'Workspace editor entry')
-    await exitClientNormally(clientB, 'workspace entry B')
-    await exitClientNormally(clientA, 'workspace entry A')
-    await expectHostIdentityKept(scene, host, hostBefore, 'Workspace editor entry after exits')
-    await scene.stopHost(host)
-  } catch (error) {
-    primary = error
-    throw error
-  } finally {
-    await disposeScene(scene, primary, 'Workspace editor entry')
-  }
-})
 
 test('shows a real non-current completion unread and clears it after committed navigation', async () => {
   const scene = await createSplitProcessScene()
@@ -688,6 +631,11 @@ test('shows a real non-current completion unread and clears it after committed n
       record => record.sessionOpen === true && record.openSessionId === sessionX,
       'A committed the completed sibling',
     )
+    // The official retain fact precedes completion of the fullscreen navigation.
+    // The next gesture belongs to the returned main editor, not the old panel.
+    await waitFramePredicate(clientA, frame => !frame.includes('Sessions ·')
+      && frame.includes('B sibling seed-c1-nonblank-seed')
+      && frame.includes('nonblank seed answer'), 'A returned to the completed sibling transcript')
     await openWorkspace(clientA, 'A reopens the Workspace after the committed switch')
     await waitFramePredicate(clientA, frame => {
       const row = sessionRow(frame, sessionX)
@@ -1405,6 +1353,7 @@ test('forks a completed non-current Session with an official titled collision an
     )
     expect(lastSurfaceStatus(clientB)?.openSessionId, 'B adopted A forked child').toBe(sessionX)
 
+    await waitFrameGone(clientA, 'Sessions ·', 'the child open returned A to the main editor')
     await exitClientNormally(clientA, 'workspace fork A')
     await exitClientNormally(clientB, 'workspace fork B')
     await expectHostIdentityKept(scene, host, hostBefore, 'selected Fork after exits')

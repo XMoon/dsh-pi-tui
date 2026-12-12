@@ -4546,6 +4546,7 @@ test('qualifies the installed Native Client business and interaction paths', { t
         // ordinary root roster recovers and an explicit offset resumes.
         const beforeLoss = ok(client.status(), 'status before exact Job mux loss')
         const rowsBeforeLoss = rowsA.length
+        const rowsBBeforeLoss = rowsB.length
         const followOpensBeforeLoss = mux.opens().filter(open => open.endpoint === 'job/follow').length
         const releasedBeforeLoss = releasedRows.length
         const oldSocket = defined(mux.terminate(), 'exact Native Job mux socket')
@@ -4589,7 +4590,18 @@ test('qualifies the installed Native Client business and interaction paths', { t
         expect(rosterRows(sameObserverRecovery, 'ordinary roster recovery').some(item => item.id === job.id)).toBe(true)
         expect(rosterRows(sameObserverRecovery, 'ordinary roster recovery keeps unowned').some(item => item.id === unownedId)).toBe(true)
         expect(rosterRows(sameObserverRecovery, 'A roster excludes the owned B Job while B exists').some(item => item.id === jobB.id)).toBe(false)
-        expect(rosterRows(rowsB.at(-1), 'B roster keeps its owned Job after A loss').some(item => item.id === jobB.id && item.status === 'running')).toBe(true)
+        // Both Session rosters share the root's lost physical carrier. A's
+        // replacement frame cannot settle B's independently delivered roster.
+        await waitFor('B Job observer stale then its own replacement rows',
+          () => rowsB.slice(rowsBBeforeLoss),
+          entries => {
+            const staleIndex = entries.findIndex(result => result.kind === 'stale')
+            return staleIndex >= 0 && entries.slice(staleIndex + 1).some(result =>
+              result.kind === 'ok'
+              && result.value.some(item => item.id === jobB.id && item.status === 'running')
+              && result.value.some(item => item.id === unownedId && item.status === 'running')
+              && !result.value.some(item => item.id === job.id))
+          })
         expect(releasedRows.length, 'the released first observer stays silent across loss').toBe(releasedBeforeLoss)
         expect(existsSync(join(host.jobWorkRoot!, 'job.release')), 'the held Job is not released by the loss').toBe(false)
         const hostAfterJobLoss = await scene.hostStatus(host)
