@@ -6,9 +6,8 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test } from 'vitest'
 import { RemoteError } from '@deepseek-ai/dsh-typert-protocol'
-import type { CommandSubmitAttachment } from '@deepseek-ai/dsh-commands/types'
 import {
   RemoteHostCommandPort,
   type RemoteCommandsSource,
@@ -91,36 +90,15 @@ function request(overrides: Partial<HostCommandRequest> = {}): HostCommandReques
   }
 }
 
-test('the generated commands Remote accepts the structural command attachments', () => {
-  const source: RemoteCommandsSource = {
-    execute: async (_agentId, _line, attachments: readonly CommandSubmitAttachment[]) => attachments.length > 0
-      ? { ok: true as const, value: { commandId: 'c' } }
-      : { ok: true as const, value: undefined },
-  }
-  assert.equal(typeof source.execute, 'function')
-})
-
-test('the full original line, attachments, agent id, and signal are forwarded unchanged', async () => {
-  const h = harness()
-  const signal = new AbortController().signal
-  const attachments = [{ type: 'image', data: 'AAAA', name: 'shot.png' }]
-  await h.port.execute(request({ line: '/shot --flag value', attachments, signal }))
-  assert.deepEqual(h.calls, [
-    { agentId: 'session-a', line: '/shot --flag value', attachments, signal },
-  ])
-})
-
-test('an undefined official result is a committed unmatched command, never a model prompt', async () => {
-  const h = harness()
-  h.setResult({ ok: true, value: undefined })
-  assert.deepEqual(await h.port.execute(request()), { kind: 'committed', matched: false })
-})
-
-test('an official execution result is a committed matched command with its settled result', async () => {
+test('forwards the exact request and preserves matched and unmatched official settlements', async () => {
   const h = harness()
   const execution = { commandId: 'cmd-1', result: { kind: 'success', text: 'ok' } }
   h.setResult({ ok: true, value: execution })
-  const outcome = await h.port.execute(request())
+  const signal = new AbortController().signal
+  const attachments = [{ type: 'image', data: 'AAAA', name: 'shot.png' }]
+  const outcome = await h.port.execute(request({ line: '/shot --flag value', attachments, signal }))
+  assert.deepEqual(h.calls, [{ agentId: 'session-a', line: '/shot --flag value', attachments, signal }])
+  assert.equal(h.calls[0]?.signal, signal)
   // The official value is the whole `CommandExecution`; the adapter must pass
   // it through unchanged so the runner keeps `execution.commandId`.
   assert.deepEqual(outcome, {
@@ -128,15 +106,11 @@ test('an official execution result is a committed matched command with its settl
     matched: true,
     execution,
   })
-  assert.equal(outcome.kind === 'committed' && outcome.matched ? (outcome.execution as { commandId?: string }).commandId : undefined, 'cmd-1')
-})
-
-test('a business RemoteFailure is rejected with its stable code', async () => {
-  const h = harness()
-  h.setResult({ ok: false, error: new RemoteError('gateway/bad-request', 'bad line', {}) })
-  const outcome = await h.port.execute(request())
-  assert.equal(outcome.kind, 'rejected')
-  assert.equal(outcome.kind === 'rejected' ? outcome.error.code : undefined, 'gateway/bad-request')
+  assert.ok(outcome.kind === 'committed' && outcome.matched)
+  assert.equal(outcome.execution, execution)
+  h.setResult({ ok: true, value: undefined })
+  assert.deepEqual(await h.port.execute(request()), { kind: 'committed', matched: false })
+  assert.equal(h.calls.length, 2)
 })
 
 test('a gateway cancellation AFTER dispatch is indeterminate, never a known cancellation', async () => {
@@ -147,6 +121,7 @@ test('a gateway cancellation AFTER dispatch is indeterminate, never a known canc
   const outcome = await h.port.execute(request())
   assert.equal(outcome.kind, 'indeterminate')
   assert.equal(outcome.kind === 'indeterminate' ? outcome.error.code : undefined, 'gateway/cancelled')
+  assert.equal(h.calls.length, 1)
 })
 
 test('a signal aborted BEFORE dispatch is a known cancelled with no execute call', async () => {
@@ -184,6 +159,7 @@ test('an unsupported attachment payload is rejected before a text-only execution
   const attachments = [{ type: 'file', receiptId: 'unresolved-local-file' }]
   const outcome = await h.port.execute(request({ line: '/needs-file', attachments }))
   assert.equal(outcome.kind, 'rejected')
+  assert.equal(outcome.kind === 'rejected' ? outcome.error.code : undefined, 'gateway/bad-request')
   assert.equal(h.calls.length, 1)
   assert.deepEqual(h.calls[0]?.attachments, attachments)
 })
@@ -218,6 +194,8 @@ test('stageFileReceipt passes the exact session, file snapshot and signal to the
     { receiptId: 'receipt-1' },
   )
   assert.deepEqual(h.stages, [{ sessionId: 'session-a', file, signal }])
+  assert.equal(h.stages[0]?.file, file)
+  assert.equal(h.stages[0]?.signal, signal)
   assert.equal(h.calls.length, 0, 'staging never dispatches the command')
 })
 

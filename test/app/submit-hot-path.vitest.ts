@@ -828,9 +828,9 @@ test('a held ordinary prompt waits behind an earlier legacy command in the ONE s
 // real FIFO). The Host command service is a structural stand-in for the pinned
 // `CommandRuntime`: its `execute` performs the SAME synchronous entry work
 // (append `command/run`, append the paired `compaction/start`) and then holds the
-// command open. The exact official definition identity is proven at L2 in
-// `test/app/host-command-port.test.ts`; the real AgentLoop maintenance chain is
-// proven in `test/integration/compact-submission-maintenance-direct.vitest.ts`.
+// command open. The actual official definition identity and AgentLoop
+// maintenance chain are proven in
+// `test/integration/compact-submission-maintenance-direct.vitest.ts`.
 
 interface CompactCommandHarness {
   register(definition: {
@@ -1969,7 +1969,7 @@ async function bootCommandHarness(
     // runner harness proves the controller's routing/settlement and the
     // receipt-shaped command wire; it does not install the official receipt
     // resolver, so it is not wire evidence. Official minting+resolution is
-    // proven by `test/app/host-command-port.test.ts` (real Cordis FileUploads +
+    // proven by `test/app/host-command-port.vitest.ts` (real Cordis FileUploads +
     // CommandRuntime) and the Split `surface.host-command-file-receipt` lane.
     // The fake drains the real staged stream and mints a receipt id; it never
     // substitutes the plain prompt `saveFileStream` return value for one.

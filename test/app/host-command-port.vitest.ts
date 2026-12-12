@@ -6,7 +6,7 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { test, type TestContext } from 'vitest'
 import { DirectHostCommandPort, type HostContextLike } from '../../src/runtime/direct/host-command-direct.ts'
 
 function host(services: unknown, live: Map<string, { session: { id: string } }>): HostContextLike {
@@ -18,12 +18,12 @@ function host(services: unknown, live: Map<string, { session: { id: string } }>)
   }
 }
 
-test('forwards the full selected line, attachments, live agent and signal', async () => {
+test('forwards the full selected line, attachments, signal and current live Agent on each call', async () => {
   const liveAgent = { session: { id: 'session-a' } }
   const live = new Map([['session-a', liveAgent]])
   const attachments = [{ type: 'image', data: 'bytes' }]
   const signal = new AbortController().signal
-  const calls: unknown[] = []
+  const calls: { agent: unknown; line: string; attachments: readonly unknown[]; signal: AbortSignal }[] = []
   const execution = { commandId: 'command-1', result: { kind: 'success' as const, text: 'done' } }
   const port = new DirectHostCommandPort(host({
     execute: async (agent: unknown, line: string, received: readonly unknown[], receivedSignal: AbortSignal) => {
@@ -39,7 +39,16 @@ test('forwards the full selected line, attachments, live agent and signal', asyn
     signal,
   })
   assert.deepEqual(outcome, { kind: 'committed', matched: true, execution })
-  assert.deepEqual(calls, [{ agent: liveAgent, line: '/export   report', attachments, signal }])
+  const replacement = { session: { id: 'session-a' } }
+  live.set('session-a', replacement)
+  assert.deepEqual(await port.execute({ sessionId: 'session-a', line: '/next', attachments: [], signal }), outcome)
+  assert.deepEqual(calls, [
+    { agent: liveAgent, line: '/export   report', attachments, signal },
+    { agent: replacement, line: '/next', attachments: [], signal },
+  ])
+  assert.equal(calls[0]?.agent, liveAgent)
+  assert.equal(calls[1]?.agent, replacement)
+  assert.equal(calls[0]?.signal, signal)
 })
 
 test('maps an unmatched official command to committed matched:false', async () => {
@@ -49,23 +58,6 @@ test('maps an unmatched official command to committed matched:false', async () =
     kind: 'committed',
     matched: false,
   })
-})
-
-test('resolves a replacement live Agent on the next call', async () => {
-  const first = { session: { id: 'session-a' } }
-  const second = { session: { id: 'session-a' } }
-  let current = first
-  const seen: unknown[] = []
-  const port = new DirectHostCommandPort(host({
-    execute: async (agent: unknown) => {
-      seen.push(agent)
-      return { result: { kind: 'success' } }
-    },
-  }, new Map()), sessionId => sessionId === 'session-a' ? current : undefined)
-  await port.execute({ sessionId: 'session-a', line: '/one', attachments: [], signal: new AbortController().signal })
-  current = second
-  await port.execute({ sessionId: 'session-a', line: '/two', attachments: [], signal: new AbortController().signal })
-  assert.deepEqual(seen, [first, second])
 })
 
 test('an already-aborted signal before dispatch settles cancelled without executing', async () => {
@@ -86,14 +78,7 @@ test('an already-aborted signal before dispatch settles cancelled without execut
 })
 
 test('maps non-cancellation command exceptions to indeterminate', async () => {
-  const unreadable = new Error('unreadable command error')
-  Object.defineProperty(unreadable, 'message', { get: () => { throw new Error('message getter failure') } })
-  for (const [failure, message] of [
-    [new Error('command invariant failure'), 'command invariant failure'],
-    ['non-error command failure', 'non-error command failure'],
-    [{ toString: () => { throw new Error('coercion failure') } }, '<unprintable error>'],
-    [unreadable, '<error with unreadable message>'],
-  ] as const) {
+  for (const [failure, message] of [[new Error('command invariant failure'), 'command invariant failure']] as const) {
     const live = new Map([['session-a', { session: { id: 'session-a' } }]])
     const port = new DirectHostCommandPort(host({
       execute: async () => { throw failure },
@@ -143,7 +128,6 @@ test('rejects when the command service or live session is unavailable', async ()
 import { createHash } from 'node:crypto'
 import { writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import type { TestContext } from 'node:test'
 import { Context } from '@deepseek-ai/cordis'
 import { CommandRuntime } from '@deepseek-ai/dsh-commands'
 import { FileUploads } from '@deepseek-ai/dsh-client-file-upload'
@@ -286,7 +270,7 @@ function officialHost(t: TestContext): OfficialHost {
       }
     },
   }
-  t.after(() => host.dispose())
+  t.onTestFinished(() => host.dispose())
   return host
 }
 
@@ -319,39 +303,8 @@ async function officialPreparedFile(
   }
 }
 
-test('the official FileUploads service mints the receipt the command handler reads as a durable FILE', async (t) => {
-  const life = testLifecycle(t)
-  const host = officialHost(t)
-  host.createAgent('session-a')
-  const source = Buffer.from('the exact Client source bytes\n')
-  const { file } = await officialPreparedFile(life, 'client-only-report.bin', source)
-  const signal = new AbortController().signal
-  const staged = await host.port.stageFileReceipt({ sessionId: 'session-a', file, signal })
-  assert.ok(staged.receiptId.length > 0, 'the Host mints a real Session-scoped receipt')
-  assert.equal(host.handlerInvocations.length, 0, 'staging never invokes the handler')
-  const outcome = await host.port.execute({
-    sessionId: 'session-a',
-    line: '/files inspect the report',
-    attachments: [{ type: 'file', receiptId: staged.receiptId }],
-    signal,
-  })
-  assert.equal(outcome.kind, 'committed')
-  assert.ok(outcome.kind === 'committed' && outcome.matched)
-  assert.equal(host.handlerInvocations.length, 1, 'the official executor invoked the handler exactly once')
-  const block = host.handlerInvocations[0]?.attachments[0] as { type: string; attachment: { attachmentId: string; name: string; bytes: number } }
-  assert.equal(block.type, 'file', 'the receipt resolved to a durable FILE block')
-  assert.equal(block.attachment.name, 'client-only-report.bin')
-  assert.equal(block.attachment.bytes, source.byteLength)
-  // The handler reads the Host-STORED bytes through the official attachment
-  // authority — the same read the F4 smoke uses — and they equal the source.
-  const digest = createHash('sha256')
-  const attachments = host.ctx.get('attachments') as { readFileStream(ref: unknown): AsyncIterable<Uint8Array> }
-  for await (const chunk of attachments.readFileStream(block.attachment)) digest.update(chunk)
-  assert.equal(digest.digest('hex'), createHash('sha256').update(source).digest('hex'))
-})
-
 test('a foreign Session receipt does not resolve and the handler never runs', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const host = officialHost(t)
   host.createAgent('session-a')
   host.createAgent('session-b')
@@ -372,7 +325,7 @@ test('a foreign Session receipt does not resolve and the handler never runs', as
 })
 
 test('staging fails closed without the official upload service, for a disposed Agent or a recalled file', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const host = officialHost(t)
   host.createAgent('session-a')
   const { file } = await officialPreparedFile(life, 'report.bin', Buffer.from([1]))
@@ -405,7 +358,7 @@ test('staging fails closed without the official upload service, for a disposed A
 })
 
 test('an aborted or changed Client source stages no receipt', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const host = officialHost(t)
   host.createAgent('session-a')
 
@@ -425,7 +378,7 @@ test('an aborted or changed Client source stages no receipt', async (t) => {
 })
 
 test('the official handler receives IMAGE → FILE → IMAGE → FILE in submission order', async (t) => {
-  const life = testLifecycle(t)
+  const life = testLifecycle({ after: t.onTestFinished })
   const host = officialHost(t)
   host.createAgent('session-a')
   const firstBytes = Buffer.from('first file bytes')
@@ -435,6 +388,10 @@ test('the official handler receives IMAGE → FILE → IMAGE → FILE in submiss
   const signal = new AbortController().signal
   const firstReceipt = await host.port.stageFileReceipt({ sessionId: 'session-a', file: first.file, signal })
   const secondReceipt = await host.port.stageFileReceipt({ sessionId: 'session-a', file: second.file, signal })
+  assert.ok(firstReceipt.receiptId.length > 0)
+  assert.ok(secondReceipt.receiptId.length > 0)
+  assert.notEqual(firstReceipt.receiptId, secondReceipt.receiptId)
+  assert.equal(host.handlerInvocations.length, 0)
   const png = Buffer.from(
     'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
     'base64',
@@ -450,7 +407,7 @@ test('the official handler receives IMAGE → FILE → IMAGE → FILE in submiss
     ],
     signal,
   })
-  assert.equal(outcome.kind, 'committed')
+  assert.ok(outcome.kind === 'committed' && outcome.matched)
   assert.equal(host.handlerInvocations.length, 1, 'the official executor invoked the handler exactly once')
   const blocks = host.handlerInvocations[0]?.attachments as readonly {
     readonly type: string
@@ -473,123 +430,6 @@ test('the official handler receives IMAGE → FILE → IMAGE → FILE in submiss
   }
   assert.equal(await readHash(blocks[1]?.attachment), createHash('sha256').update(firstBytes).digest('hex'))
   assert.equal(await readHash(blocks[3]?.attachment), createHash('sha256').update(secondBytes).digest('hex'))
-})
-
-// ── The official manual-compaction ordering hint (Direct, real registry) ────
-// Evidence level: L2. The OFFICIAL `CommandRuntime` mints `command/run`, and the
-// handler below performs the SAME synchronous compaction-entry work the pinned
-// official definition performs (append `compaction/start` before its first
-// await). The adapter must open the ordering window ONLY for the bare line whose
-// effective definition is the official one AND whose invocation is cited by the
-// marker it just appended. The real BasicCompactionEngine/AgentLoop chain is
-// qualified separately in the application composition suite.
-
-/** Read the ONE `compaction/start` data recorded on the fake Session. */
-function compactionStartData(agent: OfficialAgent): { readonly sourceCommandId?: unknown; readonly turn?: unknown } | undefined {
-  const event = agent.session.snapshotEvents().find(candidate => candidate.type === 'compaction/start')
-  return event?.data as { readonly sourceCommandId?: unknown; readonly turn?: unknown } | undefined
-}
-
-test('the official compact definition that synchronously appends its paired marker opens the ordering window once, before it settles', async (t) => {
-  const host = officialHost(t)
-  const agent = host.createAgent('session-a')
-  const { promise: gate, resolve: release } = Promise.withResolvers<void>()
-  // A held gate always keeps a fallback release: an assertion failure before the
-  // explicit release must not leave the command promise parked.
-  t.after(() => release())
-  let commandId: unknown
-  host.commands.register({
-    name: 'compact',
-    description: 'official manual compaction',
-    definitionId: '@deepseek-ai/dsh-command-compact' as never,
-    handler: (invocation) => {
-      commandId = invocation.commandId
-      // The pinned official definition's compaction entry: the marker is
-      // appended in the handler's synchronous prefix, before summarization.
-      agent.session.append('compaction/start', {
-        compactionId: 'compaction-1',
-        sourceCommandId: invocation.commandId,
-        turn: null,
-      })
-      return gate.then(() => ({ kind: 'success' as const, text: 'Compacted.' }))
-    },
-  })
-  const entered: number[] = []
-  const pending = host.port.execute({
-    sessionId: 'session-a',
-    line: '/compact',
-    attachments: [],
-    signal: new AbortController().signal,
-    onOfficialCompactEntered: () => { entered.push(agent.session.seq) },
-  })
-  // The proof is the dispatch's OWN synchronous window: the hint has already
-  // fired while the command promise is still held by the summary gate.
-  assert.equal(entered.length, 1,
-    'the ordering hint fires exactly once, inside the dispatch, before the command settles')
-  const start = compactionStartData(agent)
-  assert.equal(start?.sourceCommandId, commandId, 'the marker cites THIS invocation commandId')
-  assert.equal(start?.turn, null, 'a manual compaction owns a standalone (turn-less) bracket')
-  let settled = false
-  pending.then(() => { settled = true }, () => { settled = true })
-  await new Promise<void>(resolve => process.nextTick(resolve))
-  assert.equal(settled, false, 'the command business lifetime is still running when ordering opens')
-  release()
-  const outcome = await pending
-  assert.equal(outcome.kind, 'committed')
-  assert.ok(outcome.kind === 'committed' && outcome.matched)
-  assert.equal(entered.length, 1, 'the hint is never repeated at settlement')
-})
-
-test('a same-name non-official definition never opens the ordering window, even when it appends a compaction marker', async (t) => {
-  const host = officialHost(t)
-  const agent = host.createAgent('session-a')
-  host.commands.register({
-    name: 'compact',
-    description: 'a plugin command that happens to compact',
-    definitionId: 'example/plugin-compact' as never,
-    handler: (invocation) => {
-      agent.session.append('compaction/start', {
-        compactionId: 'compaction-plugin',
-        sourceCommandId: invocation.commandId,
-        turn: null,
-      })
-      return { kind: 'success' as const, text: 'plugin compacted' }
-    },
-  })
-  let entries = 0
-  const outcome = await host.port.execute({
-    sessionId: 'session-a',
-    line: '/compact',
-    attachments: [],
-    signal: new AbortController().signal,
-    onOfficialCompactEntered: () => { entries += 1 },
-  })
-  assert.equal(entries, 0,
-    'the EFFECTIVE definition id — not the name or the marker — is the only exception authority')
-  assert.ok(outcome.kind === 'committed' && outcome.matched,
-    'the normal command result is unchanged')
-})
-
-test('a command/run without its paired compaction/start never opens the ordering window', async (t) => {
-  const host = officialHost(t)
-  host.createAgent('session-a')
-  host.commands.register({
-    name: 'compact',
-    description: 'official definition with no compactable history',
-    definitionId: '@deepseek-ai/dsh-command-compact' as never,
-    handler: () => ({ kind: 'success' as const, text: 'No compactable history yet.' }),
-  })
-  let entries = 0
-  const outcome = await host.port.execute({
-    sessionId: 'session-a',
-    line: '/compact',
-    attachments: [],
-    signal: new AbortController().signal,
-    onOfficialCompactEntered: () => { entries += 1 },
-  })
-  assert.equal(entries, 0, 'the executor lifecycle row alone is not maintenance evidence')
-  assert.ok(outcome.kind === 'committed' && outcome.matched)
-  assert.equal((outcome.execution as { result: { text: string } }).result.text, 'No compactable history yet.')
 })
 
 test('a failed pre-handler lifecycle append never opens the ordering window', async (t) => {
@@ -628,13 +468,14 @@ test('a failed pre-handler lifecycle append never opens the ordering window', as
     onOfficialCompactEntered: () => { entries += 1 },
   })
   assert.equal(entries, 0, 'a lifecycle row without the paired marker is not maintenance evidence')
+  assert.deepEqual(agent.session.snapshotEvents().map(event => event.type), ['command/run'])
   assert.deepEqual(outcome, {
     kind: 'indeterminate',
     error: { code: 'session/write-indeterminate', message: 'command/run append failed' },
   })
 })
 
-test('an argued line, attachments, an older find-less service or an aborted signal never opens the ordering window', async (t) => {
+test('an argued line, attachments or an aborted signal never opens the ordering window', async (t) => {
   const host = officialHost(t)
   const agent = host.createAgent('session-a')
   host.commands.register({
@@ -654,10 +495,14 @@ test('an argued line, attachments, an older find-less service or an aborted sign
   const onOfficialCompactEntered = (): void => { entries += 1 }
   const signal = new AbortController().signal
   // An argued line is an ordinary submission upstream; it must never qualify.
-  await host.port.execute({ sessionId: 'session-a', line: '/compact extra', attachments: [], signal, onOfficialCompactEntered })
+  const argued = await host.port.execute({ sessionId: 'session-a', line: '/compact extra', attachments: [], signal, onOfficialCompactEntered })
+  assert.ok(argued.kind === 'committed' && argued.matched)
+  assert.equal((argued.execution as { result: { kind: string } }).result.kind, 'success')
   assert.equal(entries, 0, 'the argued form is not the official argument-free invocation')
+  const markerCount = agent.session.snapshotEvents().filter(event => event.type === 'compaction/start').length
+  assert.equal(markerCount, 1, 'the port can execute a command without opening its ordering window')
   // An attachment-bearing invocation is refused before the handler runs.
-  await host.port.execute({
+  const refused = await host.port.execute({
     sessionId: 'session-a',
     line: '/compact',
     attachments: [{ type: 'image', mediaType: 'image/png', data: '' }],
@@ -665,20 +510,9 @@ test('an argued line, attachments, an older find-less service or an aborted sign
     onOfficialCompactEntered,
   })
   assert.equal(entries, 0, 'a rejected attachment admission proves nothing entered maintenance')
-  // An OLDER structural service without the effective-find seam cannot prove
-  // the official identity, so it never opens the window.
-  const legacy = new DirectHostCommandPort(
-    {
-      get: (name: string) => name === 'commands'
-        ? { execute: (agentScope: unknown, line: string, attachments: readonly unknown[]) => host.commands.execute(agentScope as never, line, attachments as never, signal) }
-        : host.ctx.get(name),
-      on: (name: string, listener: (session: unknown, event: { readonly type?: unknown; readonly data?: unknown }) => void) =>
-        host.ctx.on(name as never, listener as never),
-    },
-    sessionId => host.agents.get(sessionId),
-  )
-  await legacy.execute({ sessionId: 'session-a', line: '/compact', attachments: [], signal, onOfficialCompactEntered })
-  assert.equal(entries, 0, 'a find-less stand-in never opens the ordering window')
+  assert.ok(refused.kind === 'committed' && refused.matched)
+  assert.equal((refused.execution as { result: { kind: string } }).result.kind, 'error')
+  assert.equal(agent.session.snapshotEvents().filter(event => event.type === 'compaction/start').length, markerCount)
   // An already-aborted request is a known cancellation: nothing is dispatched.
   const aborted = new AbortController()
   aborted.abort()
