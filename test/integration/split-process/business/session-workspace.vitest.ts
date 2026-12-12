@@ -1440,9 +1440,10 @@ test('manages registered workspaces without stopping or deleting their sessions'
     // B holds a REAL pending Question while A manages its registration: the
     // removal must neither settle nor stop that work.
     const questionCallId = await triggerQuestion(scene, host, clientB, sessionB, 'manage B held question', 'B held question')
-    // The held Question's own durable events (tool/call, …) precede this cut:
-    // the Remove must add nothing to B's log while the Question stays pending.
-    const durableBAtRemove = durableEvents(scene, sessionB).length
+    // The held Question has its own durable call and settlement owner.
+    // Independent automatic title publications are not Workspace mutations.
+    const durableBBefore = durableEvents(scene, sessionB)
+    const questionWorkCut = workEvents(host).length
     const sentinel = join(dirsB.cwd, 'sb-5-sentinel.txt')
     writeFileSync(sentinel, 'kept')
     // A third, empty registration is the SURVIVING Folder whose rename and
@@ -1551,8 +1552,13 @@ test('manages registered workspaces without stopping or deleting their sessions'
     await waitFramePredicate(clientA, frame => frame.includes('Sessions ·') && !frame.includes('▸ ws-b') && !frame.includes('▾ ws-b'),
       'A no longer lists the removed B registration', 60_000)
     expect(existsSync(dirsB.cwd) && existsSync(sentinel), 'the removed registration left its directory and sentinel in place').toBe(true)
-    expect(durableEvents(scene, sessionB).length, 'remove touched the B Session log while its Question stayed pending').toBe(durableBAtRemove)
-    expect(durableEvents(scene, sessionA).length, 'remove touched the A Session log').toBe(durableABefore.length)
+    const durableBAfter = durableEvents(scene, sessionB)
+    expect(durableBAfter.slice(0, durableBBefore.length), 'remove changed previously persisted B events').toEqual(durableBBefore)
+    expect(transcriptEvents(durableBAfter), 'remove changed B transcript events while its Question stayed pending')
+      .toEqual(transcriptEvents(durableBBefore))
+    expect(transcriptEvents(durableEvents(scene, sessionA)), 'remove changed A transcript events')
+      .toEqual(transcriptEvents(durableABefore))
+    expectNoInteractionSettlement(scene, host, sessionB, questionWorkCut, durableBBefore.length, questionCallId, 'Workspace management')
     expect(new Set(await scene.sessionIds()), 'remove created or deleted a Session').toEqual(inventoryBefore)
     expect(lastSurfaceStatus(clientA)?.openSessionId, 'remove switched A').toBe(sessionA)
     expect(lastSurfaceStatus(clientB)?.openSessionId, 'remove stopped or switched B').toBe(sessionB)
@@ -1561,7 +1567,7 @@ test('manages registered workspaces without stopping or deleting their sessions'
     // B's held Question is still answerable and settles normally: nothing was
     // stopped by the registration removal.
     const workIndex = workEvents(host).length
-    await answerQuestion(scene, host, clientB, sessionB, questionCallId, workIndex, durableBAtRemove, 'B after removal')
+    await answerQuestion(scene, host, clientB, sessionB, questionCallId, workIndex, durableBAfter.length, 'B after removal')
     await makeSessionNonblank(scene, clientB, sessionB, 'manage B after folder removal')
     await waitFramePredicate(clientA, frame => frame.includes('ws-b') === false || frame.includes('Unassigned'),
       'A re-projects the surviving B Session under Unassigned', 60_000)
