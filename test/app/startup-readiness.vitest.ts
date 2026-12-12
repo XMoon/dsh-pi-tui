@@ -70,7 +70,7 @@ function mountStartup(t: TestContext, readiness: LauncherReadiness, exitCodes: n
   ctx.provide('profileContext', ({ name: 'tui-custom' }) as never)
   ctx.provide('appReady', readiness.service as never)
   t.onTestFinished(async () => { await ctx.fiber.dispose() })
-  applyStartup(ctx)
+  applyStartup(ctx, { backend: { get: () => 'direct' } })
   return ctx
 }
 
@@ -84,9 +84,9 @@ function captureStderr(): { lines: string[]; restore: () => void } {
 
 /** The runner's mount seam: the runner row calls it once its synchronous
  * initialization succeeded and its async startup root is established. */
-function markMounted(ctx: Context): void {
-  const startup = ctx.get(TUI_STARTUP_SERVICE) as { markSurfaceMounted?: () => void } | undefined
-  startup?.markSurfaceMounted?.()
+function markMounted(ctx: Context): void | Promise<boolean> {
+  const startup = ctx.get(TUI_STARTUP_SERVICE)
+  return startup?.markSurfaceMounted?.()
 }
 
 // ── the cold start ──────────────────────────────────────────────────────────
@@ -109,11 +109,12 @@ test('a cold startup whose TUI surface never mounts exits nonzero', (t) => {
   assert.doesNotMatch(stderr.lines.join(''), /--profile pi-tui/u, 'must not name the default Profile')
 })
 
-test('a cold startup whose TUI surface mounted does not exit', (t) => {
+test('a cold startup whose TUI surface mounted grants onboarding once and does not exit', async (t) => {
   const readiness = new LauncherReadiness()
   const exitCodes: number[] = []
   const ctx = mountStartup(t, readiness, exitCodes)
-  markMounted(ctx)
+  const grant = markMounted(ctx)
+  assert.equal(markMounted(ctx), undefined, 'a second runner receives no cold grant')
   const stderr = captureStderr()
   try {
     readiness.commit()
@@ -121,6 +122,7 @@ test('a cold startup whose TUI surface mounted does not exit', (t) => {
     stderr.restore()
   }
   assert.deepEqual(exitCodes, [], 'a mounted surface must not exit')
+  assert.equal(await grant, true)
   assert.deepEqual(stderr.lines, [])
 })
 
@@ -149,7 +151,7 @@ test('a re-applied row whose surface is never restored delivers no verdict at al
   assert.deepEqual(stderr.lines, [], 'the re-applied row must not print the missing-surface notice at runtime')
 })
 
-test('a re-applied row that IS told its surface mounted stays silent', (t) => {
+test('a re-applied row that IS told its surface mounted stays silent without a cold grant', async (t) => {
   // The positive counterpart of the runtime path: when the replacement's
   // runner does mark the surface, nothing is reported and nothing exits.
   const readiness = new LauncherReadiness()
@@ -158,7 +160,7 @@ test('a re-applied row that IS told its surface mounted stays silent', (t) => {
   const stderr = captureStderr()
   try {
     const ctx = mountStartup(t, readiness, exitCodes)
-    markMounted(ctx)
+    assert.equal(await markMounted(ctx), false)
   } finally {
     stderr.restore()
   }

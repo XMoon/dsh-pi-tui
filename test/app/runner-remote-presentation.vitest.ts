@@ -65,6 +65,8 @@ import { HostConnectionService } from '@deepseek-ai/dsh-client-connection'
 import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { TuiApp } from '../../src/tui-app.ts'
+import { PI_TUI_EXTENSIONS_SERVICE } from '../../src/extensions.ts'
+import { mountBackendStartupPlane } from '../support/backend-startup-plane.ts'
 import type { ClientReloadRequestResult } from '../../src/app/application-runtime.ts'
 import { SessionTransitionGate } from '../../src/app/session/transition-gate.ts'
 import { waitFor } from '../support/remote-application-fixture.ts'
@@ -2045,6 +2047,65 @@ test('normal public Remote launch joins the first prompt while the model-directo
   } finally {
     createRelease.open()
     catalogRelease.open()
+  }
+})
+
+test('an eligible cold onboarding offer never takes over after a Client command joins activation', { timeout: 90_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
+  const presetId = 'onboarding-joined-input'
+  const host = await mountRemotePresentationHost(life, presetId)
+  await mountBackendStartupPlane(host.ctx, join(host.workRoot, 'onboarding-plane'), 'daemon')
+  const entered = testGate()
+  const release = testGate()
+  const handled = testGate()
+  let executions = 0
+  const before = new Set(host.ctx.sessions.list().map(session => String(session.id)))
+  try {
+    const fixture = await mountRemoteRunner(life, {
+      presetId, host,
+      startupSettlement: { surfaceReady: () => {}, surfaceFailed: () => {}, normalPublicLaunch: true, backendSource: 'profile' },
+      launchWorkspace: launchProof(host.anchorDir),
+      profileDaemonAdmin: {
+        profile: 'backend-startup-profile', platform: process.platform,
+        run: async () => { throw new Error('automatic offer must not perform administration') },
+      },
+      beforeRunnerMount: async (_presentation, aggregate) => {
+        patchHostSessionCreate(life, host, async () => {
+          entered.open()
+          await release.promise
+        })
+        const config = aggregate.selected.backend.config
+        await waitFor('eligible inherited daemon preference is ready', () => {
+          const state = config.backendStartupPreference.read()
+          return config.configReadiness() === 'ready' && state?.backend === 'daemon'
+            && state.onboarding === 'pending' && !state.userDaemon && state.generation !== undefined
+        }, 20_000)
+        await aggregate.wire.client.context.plugin(ctx => {
+          ctx.get(PI_TUI_EXTENSIONS_SERVICE)!.registerCommand({
+            id: 'onboarding-join', name: 'onboarding-join', description: 'Session-bound Client command',
+            sessionless: false,
+            handler: () => { executions += 1; handled.open(); return { kind: 'success' } },
+          })
+        })
+      },
+    })
+    await waitForGate(entered, 'cold activation create held')
+    const editor = mountedEditor(fixture)
+    editor.setDraft('/onboarding-join')
+    editor.submitDraft()
+    assert.equal(executions, 0)
+    assert.equal(editor.getDraft(), '', 'joined Client command has no remaining draft')
+    release.open()
+    await waitForGate(handled, 'joined Client command executes against settled activation')
+    const created = host.ctx.sessions.list().filter(session => !before.has(String(session.id)))
+    assert.equal(created.length, 1)
+    assert.equal(executions, 1)
+    assert.equal(fixture.aggregate.wire.client.sessions.retainInfo(SessionId(String(created[0]!.id))).getSnapshot().referenceCount, 1)
+    assert.equal((fixture.runnerApp() as TuiApp).canOpenBackendOnboarding(), true,
+      'the idle composer retains keyboard ownership; no automatic onboarding captured it')
+    assert.equal(fixture.aggregate.selected.backend.config.backendStartupPreference.read()?.onboarding, 'pending')
+  } finally {
+    release.open()
   }
 })
 

@@ -53,7 +53,7 @@ import { formatShellSettingValue } from '../presentation/settings-values.ts'
 import { resolveThemeSelection, themePickerRows } from '../../app/surface/theme-selection.ts'
 import { commitPersistedSetting, readPersistedSetting, resolvePersistedSettingOwner, type PersistedSettingCommitOutcome, type PersistedSettingRecord } from '../../app/client-extensions/persisted-setting.ts'
 import { normalizePersistedTheme } from '../../domain/display/theme-selection.ts'
-import { serializeTuiSettingsMutation, type ConfigPort, type TuiSettingsDoc, type VisualToolsState, type WebProviderMutationOutcome, type WebProviderSettings, type WebStartupPreferenceState, type BackendStartupPreferenceState, type PublicBackendValue, type SectionRead, type SectionMutationOutcome, type SessionLogUpload, type AgentLoopSettings, type ShellExecutionSettings } from '../../runtime/config-port.ts'
+import { serializeTuiSettingsMutation, onboardingProgressForIntent, type OnboardingIntent, type ConfigPort, type TuiSettingsDoc, type VisualToolsState, type WebProviderMutationOutcome, type WebProviderSettings, type WebStartupPreferenceState, type BackendStartupPreferenceState, type PublicBackendValue, type SectionRead, type SectionMutationOutcome, type SessionLogUpload, type AgentLoopSettings, type ShellExecutionSettings } from '../../runtime/config-port.ts'
 import { webBillingEligibilityReason, webProviderSelectRefusal } from '../../domain/web-provider-settings.ts'
 import {
   WEB_FETCH_PROVIDER_CANDIDATES,
@@ -81,10 +81,9 @@ import { AccountWorkflow } from '../../app/command/account-workflow.ts'
 import { AboutStatusController } from '../../app/command/about-status.ts'
 import { bundleVersion, dshVersion } from '../../client/launcher/version.ts'
 import { openExternalUrl } from '../../client/url/open.ts'
+import type { BackendOnboardingStage } from '../interaction/backend-onboarding.ts'
+import type { DaemonSetupStep, DaemonSetupCapability, DaemonSetupChoice, DaemonSetupConfirm } from '../presentation/daemon-setup.ts'
 import type {
-  DaemonSetupStep,
-  DaemonSetupCapability,
-  DaemonSetupChoice,
   SettingsWorkspaceCategoryId,
   SettingsWorkspaceCommitOutcome,
   SettingsWorkspaceCommitRequest,
@@ -113,6 +112,9 @@ type SettingsCommandRunner = Pick<
   | 'backendKind'
   | 'webAccess'
   | 'captureLiveSessionScope'
+  | 'captureSessionScope'
+  | 'backendLaunchSource'
+  | 'requestExit'
   | 'catalog'
   | 'clientCommands'
   | 'config'
@@ -240,6 +242,7 @@ export interface SettingsCommandDeps {
 
 export interface SettingsCommandRegistrars {
   registerSettings(): void
+  openBackendOnboarding(): void
   registerFooter(): void
   registerDisplay(): void
   registerFocus(): void
@@ -978,6 +981,81 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
   /** FR4: the ONE open MCP page's controller (a Settings refresh re-reads it). */
   let activeMcpController: McpServersController | undefined
 
+  const daemonAdmin = runner.profileDaemonAdmin
+  const daemonSetup: DaemonSetupCapability = (() => {
+    if (daemonAdmin === undefined) return { reason: 'Local Profile administration is unavailable.' }
+    const risk = [
+      'Daemon works without installing a service.',
+      'Setup does not start, stop or migrate the current Host.',
+    ]
+    const choices: { id: DaemonSetupChoice; label: string }[] = []
+    switch (daemonAdmin.platform) {
+      case 'linux':
+        risk.push('Enable requests automatic startup through the user manager. Boot before login and after logout depend on account Linger. Setup never enables Linger; changing it may require administrator permission.')
+        choices.push({ id: 'install-enable', label: 'Install and enable user service (Recommended)' },
+          { id: 'install-only', label: 'Install user service only' })
+        break
+      case 'darwin':
+        risk.push('Automatic startup applies to a new LaunchAgent at login and after failure; existing definitions are preserved.')
+        choices.push({ id: 'autostart', label: 'Install with automatic startup (Recommended)' },
+          { id: 'install-only', label: 'Install user service only' })
+        break
+      case 'win32':
+        risk.push('Windows registers a login-only task, not a Windows Service. Existing tasks are preserved; no boot-before-login or crash recovery is promised.')
+        choices.push({ id: 'autostart', label: 'Start daemon on login (Recommended)' })
+        break
+      default: return { reason: 'Daemon setup is not supported on this platform.' }
+    }
+    choices.push({ id: 'keep', label: 'Keep current setup' }, { id: 'later', label: 'Later' })
+    return { profile: daemonAdmin.profile, choices, risk }
+  })()
+
+  const runDaemonSetup: DaemonSetupConfirm | undefined = daemonAdmin === undefined || 'reason' in daemonSetup ? undefined : (choice, settle) => {
+    const steps: DaemonSetupStep[] = []
+    let active: 'install' | 'enable' | undefined
+    const finishUnknown = () => {
+      if (active === undefined) return
+      const verb = active
+      active = undefined
+      steps.push({ verb, outcome: 'unknown' })
+      if (verb === 'install' && choice === 'install-enable') {
+        steps.push({ verb: 'enable', outcome: 'not-attempted', reason: 'Installation was not confirmed.' })
+      }
+      settle(steps)
+    }
+    runOwned('settings daemon setup', async () => {
+      if (runner.signal.aborted) {
+        steps.push({ verb: 'install', outcome: 'not-attempted', reason: 'Client is closing.' })
+      } else {
+        active = 'install'
+        const result = await daemonAdmin.run(choice === 'autostart'
+          ? { verb: 'install', autostart: true }
+          : { verb: 'install' })
+        active = undefined
+        steps.push({ verb: 'install', outcome: 'reported', result })
+      }
+      if (choice === 'install-enable') {
+        const install = steps[0]
+        if (install?.outcome !== 'reported' || install.result.code !== 0 || runner.signal.aborted) {
+          steps.push({ verb: 'enable', outcome: 'not-attempted',
+            reason: runner.signal.aborted ? 'Client is closing.' : 'Installation was not confirmed.' })
+        } else {
+          active = 'enable'
+          const result = await daemonAdmin.run({ verb: 'enable' })
+          active = undefined
+          steps.push({ verb: 'enable', outcome: 'reported', result })
+        }
+      }
+      return steps
+    }, {
+      diag: runner.diag,
+      sessionId: () => runner.currentSessionId,
+      onResult: settle,
+      onError: finishUnknown,
+      onCancel: finishUnknown,
+    })
+  }
+
   interface WorkspaceOpenSpec {
     readonly initialRowId?: SettingsWorkspaceRowId
     readonly initialCategory?: import('../panels/settings-workspace-panel.ts').SettingsWorkspaceCategoryId
@@ -1091,35 +1169,8 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
     // hand-off applies the LAST verified choice of THIS open only. It is not a
     // second persistence authority — it is the navigation action the stored
     // preference already implies, released with the workspace.
-    const daemonAdmin = runner.profileDaemonAdmin
-    const daemonSetup: DaemonSetupCapability = (() => {
-      if (daemonAdmin === undefined) return { reason: 'Local Profile administration is unavailable.' }
-      const risk = [
-        'Daemon works without installing a service.',
-        'Setup does not start, stop or migrate the current Host.',
-      ]
-      const choices: { id: DaemonSetupChoice; label: string }[] = []
-      switch (daemonAdmin.platform) {
-        case 'linux':
-          risk.push('Enable requests automatic startup through the user manager. Boot before login and after logout depend on account Linger. Setup never enables Linger; changing it may require administrator permission.')
-          choices.push({ id: 'install-enable', label: 'Install and enable user service (Recommended)' },
-            { id: 'install-only', label: 'Install user service only' })
-          break
-        case 'darwin':
-          risk.push('Automatic startup applies to a new LaunchAgent at login and after failure; existing definitions are preserved.')
-          choices.push({ id: 'autostart', label: 'Install with automatic startup (Recommended)' },
-            { id: 'install-only', label: 'Install user service only' })
-          break
-        case 'win32':
-          risk.push('Windows registers a login-only task, not a Windows Service. Existing tasks are preserved; no boot-before-login or crash recovery is promised.')
-          choices.push({ id: 'autostart', label: 'Start daemon on login (Recommended)' })
-          break
-        default: return { reason: 'Daemon setup is not supported on this platform.' }
-      }
-      choices.push({ id: 'keep', label: 'Keep current setup' }, { id: 'later', label: 'Later' })
-      return { profile: daemonAdmin.profile, choices, risk }
-    })()
     let verifiedFullscreenIntent: 'on' | 'off' | undefined
+    let continueOnboarding: { stage: BackendOnboardingStage; scope: ReturnType<SettingsCommandRunner['captureSessionScope']> } | undefined
     // R8-E PR-4: ONE per-open extension Config refresh, started only after the
     // workspace lease exists and re-entered on the explicit Refresh key. A late
     // settlement from a closed/superseded open never repaints a newer page.
@@ -1170,53 +1221,12 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
           return result
         },
         daemonSetup,
-        ...(daemonAdmin === undefined || 'reason' in daemonSetup ? {} : {
-          onDaemonSetupConfirm: (choice, settle) => {
-            const steps: DaemonSetupStep[] = []
-            let active: 'install' | 'enable' | undefined
-            const finishUnknown = () => {
-              if (active === undefined) return
-              const verb = active
-              active = undefined
-              steps.push({ verb, outcome: 'unknown' })
-              if (verb === 'install' && choice === 'install-enable') {
-                steps.push({ verb: 'enable', outcome: 'not-attempted', reason: 'Installation was not confirmed.' })
-              }
-              settle(steps)
-            }
-            runOwned('settings daemon setup', async () => {
-              if (runner.signal.aborted) {
-                steps.push({ verb: 'install', outcome: 'not-attempted', reason: 'Client is closing.' })
-              } else {
-                active = 'install'
-                const result = await daemonAdmin.run(choice === 'autostart'
-                  ? { verb: 'install', autostart: true }
-                  : { verb: 'install' })
-                active = undefined
-                steps.push({ verb: 'install', outcome: 'reported', result })
-              }
-              if (choice === 'install-enable') {
-                const install = steps[0]
-                if (install?.outcome !== 'reported' || install.result.code !== 0 || runner.signal.aborted) {
-                  steps.push({ verb: 'enable', outcome: 'not-attempted',
-                    reason: runner.signal.aborted ? 'Client is closing.' : 'Installation was not confirmed.' })
-                } else {
-                  active = 'enable'
-                  const result = await daemonAdmin.run({ verb: 'enable' })
-                  active = undefined
-                  steps.push({ verb: 'enable', outcome: 'reported', result })
-                }
-              }
-              return steps
-            }, {
-              diag: runner.diag,
-              sessionId: () => runner.currentSessionId,
-              onResult: settle,
-              onError: finishUnknown,
-              onCancel: finishUnknown,
-            })
-          },
-        }),
+        ...(runDaemonSetup === undefined ? {} : { onDaemonSetupConfirm: runDaemonSetup }),
+        onContinueOnboarding: stage => {
+          if (activeSettingsWorkspace?.token !== token || !onboardingCurrent(stage)) return false
+          continueOnboarding = { stage, scope: runner.captureSessionScope() }
+          return true
+        },
         createModelsPage,
         createAccountPage,
         createHostNumericSettingsPage: (kind, done, onAuthoritativeChange, entry) => {
@@ -1524,6 +1534,8 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
           // in-flight read are released exactly once.
           aboutController?.dispose()
           aboutController = undefined
+          const continuation = continueOnboarding
+          continueOnboarding = undefined
           // C2-R2: apply the last VERIFIED Fullscreen choice only on a real user
           // exit of the workspace that owned it, and only when the stored
           // preference still reads exactly that target. Everything else (a
@@ -1531,24 +1543,24 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
           // preference for the next mount and swaps NOTHING.
           const target = verifiedFullscreenIntent
           verifiedFullscreenIntent = undefined
-          if (!wasActive || reason !== 'user-exit' || target === undefined) return
-          if (app.isDisposed()) return
+          if (!wasActive || reason !== 'user-exit' || app.isDisposed()) return
           // The stored preference is re-read from the SAME authority the write
           // verified: a value another writer changed in the meantime (or a
           // non-ready/unreadable document) means this open no longer owns the
           // decision, so nothing is switched.
-          const settings = runner.tuiSettings
-          if (settings === undefined || runner.config.configReadiness() !== 'ready') return
-          let stored: string
-          try {
-            stored = settings.get().fullscreen
-          } catch {
-            return
+          if (target !== undefined) {
+            const settings = runner.tuiSettings
+            if (settings !== undefined && runner.config.configReadiness() === 'ready') {
+              let stored: string | undefined
+              try { stored = settings.get().fullscreen } catch { /* unavailable stored preference */ }
+              if (stored === target) {
+                app.setFullscreen(target === 'on', { persistPreference: false, onlyWhenIdle: true })
+              }
+            }
           }
-          if (stored !== target) return
-          // The app re-proves its own idle claim synchronously; a newer owner
-          // that appeared disposes the switch.
-          app.setFullscreen(target === 'on', { persistPreference: false, onlyWhenIdle: true })
+          if (continuation !== undefined && runner.isSessionScopeCurrent(continuation.scope)) {
+            openOnboarding(continuation.stage, false)
+          }
         },
       },
     )
@@ -2289,9 +2301,110 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
   const backendStartupSummaryOf = (state: BackendStartupPreferenceState | undefined): string => {
     if (state === undefined) return 'Unavailable'
     const label = state.backend === 'daemon' ? 'Daemon' : 'Direct'
-    // `(default)` marks the schema default the USER layer does not declare; the
-    // Host form's provenance is the only source for that mark.
-    return state.userOverridden ? label : `${label} (default)`
+    return state.userOverridden ? label : `${label} (inherited/default)`
+  }
+
+  const onboardingStageOf = (state: BackendStartupPreferenceState | undefined): BackendOnboardingStage | undefined => {
+    const admin = runner.profileDaemonAdmin
+    if (runner.backendLaunchSource !== 'profile' || admin === undefined
+      || (admin.platform !== 'linux' && admin.platform !== 'darwin' && admin.platform !== 'win32')
+      || runner.config.configReadiness() !== 'ready' || state?.generation === undefined) return undefined
+    const actual = runner.backendKind === 'direct' ? 'direct' : 'daemon'
+    if (state.backend !== actual) return undefined
+    const authority = { revision: state.revision, generation: state.generation }
+    if (state.onboarding === 'pending') {
+      if (actual === 'daemon' && state.userDaemon === true) return undefined
+      return { ...authority, kind: actual === 'direct' ? 'runtime-direct' : 'runtime-daemon' }
+    }
+    if (state.onboarding === 'backend-confirmed' && actual === 'daemon') return { ...authority, kind: 'service' }
+    return undefined
+  }
+
+  const onboardingCurrent = (stage: BackendOnboardingStage): boolean => {
+    const now = onboardingStageOf(runner.config.backendStartupPreference.read())
+    return now?.kind === stage.kind && now.revision === stage.revision && now.generation === stage.generation
+  }
+
+  const commitOnboarding = async (capture: BackendOnboardingStage, intent: OnboardingIntent): Promise<
+    | { outcome: 'verified'; saved: BackendStartupPreferenceState; migration: boolean }
+    | { outcome: 'not-saved' | 'indeterminate' | 'unverified'; reason?: string }
+  > => {
+    const base = runner.config.backendStartupPreference.read()
+    const stage = onboardingStageOf(base)
+    if (base === undefined || stage === undefined || stage.kind !== capture.kind
+      || stage.revision !== capture.revision || stage.generation !== capture.generation
+      || (stage.kind === 'service' ? intent.kind !== 'daemon-choice-complete'
+        : stage.kind === 'runtime-direct' ? intent.kind !== 'keep-direct' && !(intent.kind === 'backend' && intent.backend === 'daemon')
+          : intent.kind !== 'backend')) {
+      return { outcome: 'not-saved', reason: 'The Profile choice is no longer current. Refresh and choose again.' }
+    }
+    const backend = intent.kind === 'backend' ? intent.backend : base.backend
+    const progress = onboardingProgressForIntent(intent)
+    let outcome: SectionMutationOutcome
+    try {
+      outcome = await runner.config.backendStartupPreference.confirmOnboarding(intent, stage.revision, stage.generation)
+    } catch (error) {
+      return { outcome: 'indeterminate', reason: safeErrorMessage(error) }
+    }
+    if (outcome.kind !== 'accepted') return { outcome: outcome.kind === 'outcome-unconfirmed' ? 'indeterminate' : 'not-saved', reason: outcome.reason }
+    let saved: BackendStartupPreferenceState | undefined
+    try { saved = await runner.config.backendStartupPreference.readFresh() }
+    catch (error) { return { outcome: 'unverified', reason: safeErrorMessage(error) } }
+    if (runner.config.configReadiness() !== 'ready' || saved?.generation !== stage.generation
+      || saved.backend !== backend || saved.onboarding !== progress) {
+      return { outcome: 'unverified', reason: 'Could not verify the saved backend and onboarding choice with the original Host.' }
+    }
+    const transition = classifyBackendExitTransition(base.backend, backend, runner.backendKind)
+    if (transition !== 'none') runner.recordBackendExitTransition?.(transition === 'clear' ? undefined : transition)
+    return { outcome: 'verified', saved, migration: backend !== base.backend }
+  }
+
+  const openOnboarding = (stage: BackendOnboardingStage, automatic: boolean): void => {
+    if (runner.signal.aborted || app === undefined || 'reason' in daemonSetup || runDaemonSetup === undefined
+      || !onboardingCurrent(stage)) return
+    const handle = app.openBackendOnboarding({
+      stage,
+      setup: daemonSetup,
+      install: (capture, choice, settle) => {
+        if (!handle?.isCurrent() || !onboardingCurrent(capture) || runner.signal.aborted) {
+          settle([], 'Could not save: the Profile choice is no longer current. Refresh and choose again.')
+          return
+        }
+        runDaemonSetup(choice, settle)
+      },
+      save: (capture, intent, settle) => {
+        if (!handle?.isCurrent() || runner.signal.aborted) return
+        const scope = runner.captureSessionScope()
+        runOwned('backend onboarding save', () => commitOnboarding(capture, intent), {
+          diag: runner.diag,
+          sessionId: () => runner.currentSessionId,
+          onResult: result => {
+            if (!handle.isCurrent() || runner.signal.aborted || !runner.isSessionScopeCurrent(scope)) return
+            if (result.outcome !== 'verified') {
+              const prefix = result.outcome === 'not-saved' ? 'Could not save.' : 'Could not confirm save. The choice may have been saved.'
+              settle({ kind: 'failed', reason: `${prefix} ${result.reason ?? 'Refresh and check.'}` })
+              return
+            }
+            const next = onboardingStageOf(result.saved)
+            if (!result.migration && next?.kind === 'service' && onboardingCurrent(next)) {
+              settle({ kind: 'service', stage: next })
+              return
+            }
+            handle.close()
+            if (!result.migration || !app.canOpenBackendOnboarding(false) || runner.signal.aborted
+              || !runner.isSessionScopeCurrent(scope)) return
+            const state = runner.config.backendStartupPreference.read()
+            const expected = result.saved
+            if (runner.config.configReadiness() === 'ready' && state?.generation === expected.generation
+              && state?.revision === expected.revision && state?.backend === expected.backend
+              && state?.onboarding === expected.onboarding) runner.requestExit('backend-migration')
+          },
+          onError: error => {
+            if (handle.isCurrent()) settle({ kind: 'failed', reason: `Could not confirm save. The choice may have been saved. ${safeErrorMessage(error)}` })
+          },
+        })
+      },
+    }, automatic)
   }
 
   /** The read-only environment-override fact for the Detail: the `DSH_PI_TUI_BACKEND`
@@ -4460,8 +4573,11 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
           freshness: backendStartupFreshness,
           description: 'Which backend a new launch runs: Direct runs the in-process TUI; Daemon launches one '
             + 'foreground Client against a local Host. Applies to the next launch only; the current TUI/Host is not changed. '
-            + 'An explicit DSH_PI_TUI_BACKEND environment value overrides this for that launch and is shown read-only.',
+            + 'An explicit DSH_PI_TUI_BACKEND environment value overrides this for that launch and is shown read-only.'
+            + (backendStartup !== undefined && backendStartup.onboarding === undefined
+              ? ' Onboarding progress is unavailable; restart the Host when idle to use the installed version, then reopen Settings. Ordinary Backend and Daemon Setup remain available.' : ''),
           edit: backendStartupEditOf(backendStartup, configReadiness),
+          onboarding: onboardingStageOf(backendStartup),
         },
         {
           // PR-A: the ONE Web UI row. It is a NAVIGATION row whose page owns
@@ -5144,6 +5260,10 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
 
   return {
     registerSettings,
+    openBackendOnboarding: () => {
+      const stage = onboardingStageOf(runner.config.backendStartupPreference.read())
+      if (stage !== undefined) openOnboarding(stage, true)
+    },
     registerFooter,
     registerDisplay,
     registerFocus,

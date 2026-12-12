@@ -50,6 +50,175 @@ const STEP_TIMEOUT_MS = 30_000
 const NAVIGATION_TIMEOUT_MS = 120_000
 const EXIT_TIMEOUT_MS = 120_000
 
+test.skipIf(process.platform !== 'linux')(
+  'persists cold public onboarding choices and migrates through the actual exit coordinator',
+  async () => {
+    const scene = await createSplitProcessScene()
+    try {
+      const first = await scene.startPublicDaemon({ label: 'onboarding-default', surface: 'onboarding', cols: 120, rows: 40 })
+      expect(first.backend).toBeNull()
+      expect(first.client).not.toBeNull()
+      expect(first.host).not.toBeNull()
+      expect(first.surface?.marker).toBe('onboarding')
+      const host = await first.kernelState()
+      expect((await first.daemonStatus()).fields.unit).toBe('none')
+      const runtime = await waitForFrame(first, f => f.includes('Choose your runtime') && selected(f, 'Later'), 'cold default')
+      expect(runtime).toContain('Daemon (Recommended)')
+      // Explicitly choose Direct, not an automatic fallback.
+      await first.press('Up')
+      await waitForFrame(first, f => selected(f, 'Direct') && f.includes('Save and exit [Enter]'), 'migration confirmation')
+      await first.press('Enter')
+      await waitForFrame(first, f => selected(f, 'Leave daemon Host running and exit'), 'default Leave decision')
+      await first.press('Enter')
+      const exited = await first.waitForExit(EXIT_TIMEOUT_MS)
+      expect(exited.code).toBe(0)
+      expect(exited.signal).toBeNull()
+      expect(exited.text).toContain('Relaunch using the saved backend:')
+      expect((await first.kernelState()).hostBirth).toBe(host.hostBirth)
+      expect((await first.kernelState()).hostState).toBe('alive')
+      await first.close()
+
+      const direct = await scene.startPublicDaemon({ label: 'onboarding-direct-relaunch', cols: 120, rows: 40 })
+      expect(direct.backend).toBeNull()
+      expect(direct.client).toBeNull()
+      expect(direct.host).toBeNull()
+      expect(direct.surface?.marker).toBe('composer')
+      expect(await direct.text()).not.toContain('Choose your runtime')
+      const patch = join(scene.installation.profileDir, 'cordis.patch.yml')
+      const startup = () => (parseYaml(readFileSync(patch, 'utf8')) as Array<{ id: string; config?: Record<string, unknown> }>).find(row => row.id === 'tui-startup')?.config
+      expect(startup()?.backend).toBe('direct')
+      expect(startup()?.onboarding).toBe('complete')
+
+      // The ordinary Backend write remains independent of onboarding and
+      // changes only the next-launch backend.
+      await direct.submit('/settings')
+      await waitForFrame(direct, f => f.includes('Settings · Categories'), 'Direct Settings')
+      await direct.press('Down')
+      await waitForFrame(direct, f => selected(f, 'Host'), 'Host category')
+      await direct.press('Enter')
+      await waitForFrame(direct, f => selected(f, 'Backend'), 'Backend row')
+      await direct.press('Enter')
+      await waitForFrame(direct, f => f.includes('Choose value') && selected(f, 'Direct'), 'Backend choice')
+      await direct.press('Down')
+      await waitForFrame(direct, f => selected(f, 'Daemon') && f.includes('Enter confirm'), 'Daemon candidate')
+      await direct.press('Enter')
+      await waitForFrame(direct, f => f.includes('Daemon works without installing'), 'ordinary Setup')
+      await direct.press('Escape')
+      await waitForFrame(direct, f => f.includes('Saved') && !f.includes('Daemon works without installing'), 'ordinary verified save')
+      expect(startup()?.backend).toBe('daemon')
+      expect(startup()?.onboarding).toBe('complete')
+      for (let i = 0; i < 4; i++) {
+        const frame = await direct.text()
+        if (!frame.includes('Settings ·')) break
+        const level = frame.split('\n').find(line => line.includes('Settings ·'))
+        await direct.press('Escape')
+        await waitForFrame(direct, f => !f.includes('Settings ·') || !f.includes(level!), 'return from Settings')
+      }
+      await waitForFrame(direct, f => f.includes('❯') && !f.includes('Settings ·'), 'Direct composer')
+      await direct.submit('/exit')
+      expect((await direct.waitForExit(EXIT_TIMEOUT_MS)).code).toBe(0)
+      await direct.close()
+      // Reuse is not required across a Direct writer's separate Loader.
+      // Stop the exact old Host through the captured public authority so the
+      // next cold launch reads the actual persisted progress.
+      await first.stopHost()
+      const complete = await scene.startPublicDaemon({ label: 'onboarding-complete-relaunch', cols: 120, rows: 40 })
+      expect(complete.surface?.marker).toBe('composer')
+      expect(complete.surface?.typed).toBe(true)
+      expect(complete.surface?.cleared).toBe(true)
+      expect(await complete.text()).not.toMatch(/Choose your runtime|Daemon setup/u)
+      expect(startup()?.onboarding).toBe('complete')
+      await complete.submit('/exit')
+      expect((await complete.waitForExit(EXIT_TIMEOUT_MS)).code).toBe(0)
+      await complete.close()
+      await complete.stopHost()
+    } finally {
+      await scene.dispose()
+    }
+  },
+)
+
+test.skipIf(process.platform !== 'linux')(
+  'a confirmed Direct to Daemon migration resumes only unfinished service choice across cold launches',
+  async () => {
+    const scene = await createSplitProcessScene()
+    try {
+      // The public launcher selects its backend before the Host-side legacy
+      // settings migration. Seed the actual persisted USER Profile layer of
+      // an existing Direct user, without an env selector or progress marker.
+      const patch = join(scene.installation.profileDir, 'cordis.patch.yml')
+      const prior = readFileSync(patch, 'utf8')
+      const document = prior.split('\n').filter(line => line.trim() !== '[]').join('\n').trimEnd()
+      writeFileSync(patch, `${document}${document === '' ? '' : '\n'}- id: tui-startup\n  config:\n    backend: direct\n`, { mode: 0o600 })
+      const direct = await scene.startPublicDaemon({ label: 'old-direct', surface: 'onboarding', cols: 120, rows: 40 })
+      expect(direct.backend).toBeNull()
+      expect(direct.client).toBeNull()
+      expect(direct.host).toBeNull()
+      await waitForFrame(direct, f => f.includes('Switch to Daemon') && selected(f, 'Later'), 'old Direct migration offer')
+      await direct.press('Up')
+      await waitForFrame(direct, f => selected(f, 'Keep Direct for now'), 'Keep Direct candidate')
+      await direct.press('Up')
+      await waitForFrame(direct, f => selected(f, 'Switch to Daemon (Recommended)') && f.includes('Save and exit [Enter]'), 'Daemon migration confirmation')
+      await direct.press('Enter')
+      const exited = await direct.waitForExit(EXIT_TIMEOUT_MS)
+      expect(exited.code).toBe(0)
+      expect(exited.signal).toBeNull()
+      expect(exited.text).toContain('Relaunch using the saved backend:')
+      await direct.close()
+      const startup = () => (parseYaml(readFileSync(patch, 'utf8')) as Array<{ id: string; config?: Record<string, unknown> }>).find(row => row.id === 'tui-startup')?.config
+      expect(startup()?.backend).toBe('daemon')
+      expect(startup()?.onboarding).toBe('backend-confirmed')
+      const service = await scene.startPublicDaemon({ label: 'confirmed-daemon', surface: 'onboarding', cols: 120, rows: 40 })
+      expect(service.backend).toBeNull()
+      expect(service.client).not.toBeNull()
+      expect(service.host).not.toBeNull()
+      const initial = await waitForFrame(service, f => f.includes('Daemon setup') && f.includes('Keep current setup') && selected(f, 'Later'), 'resumed service choice')
+      expect(initial).not.toContain('Choose your runtime')
+      const host = await service.kernelState()
+      const unit = (await service.daemonStatus()).fields.unit
+      await service.press('Enter')
+      await waitForFrame(service, f => !f.includes('Daemon setup') && f.includes('❯'), 'Later closes service Overlay')
+      await service.type('later-probe')
+      await waitForFrame(service, f => /❯\s*later-probe/u.test(f), 'actual restored composer')
+      await service.press('Ctrl+U')
+      await waitForFrame(service, f => !f.includes('later-probe'), 'composer cleared')
+      expect(startup()?.onboarding).toBe('backend-confirmed')
+      expect((await service.daemonStatus()).fields.unit).toBe(unit)
+      await service.submit('/exit')
+      expect((await service.waitForExit(EXIT_TIMEOUT_MS)).code).toBe(0)
+      await service.close()
+
+      const resumed = await scene.startPublicDaemon({ label: 'service-choice-resumed', surface: 'onboarding', cols: 120, rows: 40 })
+      expect((await resumed.kernelState()).hostBirth).toBe(host.hostBirth)
+      await waitForFrame(resumed, f => f.includes('Daemon setup') && selected(f, 'Later'), 'unfinished service returns')
+      await resumed.press('Up')
+      await waitForFrame(resumed, f => selected(f, 'Keep current setup') && f.includes('Confirm [Enter]'), 'Keep confirmation')
+      await resumed.press('Enter')
+      await waitForFrame(resumed, f => !f.includes('Daemon setup') && f.includes('❯'), 'service complete')
+      expect(startup()?.onboarding).toBe('complete')
+      expect((await resumed.daemonStatus()).fields.unit).toBe(unit)
+      expect((await resumed.kernelState()).hostBirth).toBe(host.hostBirth)
+      await resumed.submit('/exit')
+      expect((await resumed.waitForExit(EXIT_TIMEOUT_MS)).code).toBe(0)
+      await resumed.close()
+      await resumed.stopHost()
+      const complete = await scene.startPublicDaemon({ label: 'completed-service', cols: 120, rows: 40 })
+      expect(complete.surface?.marker).toBe('composer')
+      expect(complete.surface?.typed).toBe(true)
+      expect(complete.surface?.cleared).toBe(true)
+      expect(await complete.text()).not.toMatch(/Choose your runtime|Daemon setup/u)
+      expect(startup()?.onboarding).toBe('complete')
+      expect((await complete.daemonStatus()).fields.unit).toBe(unit)
+      await complete.submit('/exit')
+      expect((await complete.waitForExit(EXIT_TIMEOUT_MS)).code).toBe(0)
+      await complete.close()
+      await complete.stopHost()
+    } finally {
+      await scene.dispose()
+    }
+  },
+)
+
 function asError(error: unknown): Error {
   return error instanceof Error ? error : new Error(String(error))
 }

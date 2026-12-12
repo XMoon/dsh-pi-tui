@@ -528,7 +528,7 @@ export interface PublicDaemonHostFacts {
 }
 
 export interface PublicDaemonSurfaceFacts {
-  marker: 'composer' | 'workspace'
+  marker: 'composer' | 'workspace' | 'onboarding'
   typed: boolean
   cleared: boolean
 }
@@ -576,7 +576,7 @@ export interface StartPublicDaemonOptions {
   cols?: number
   rows?: number
   /** The initial product surface the launch actually paints. */
-  surface?: 'chat' | 'workspace'
+  surface?: 'chat' | 'workspace' | 'onboarding'
   loaderDump?: true
   herdr?: true
   /** Replay one captured Herdr resume argv through the installed bin PATH. */

@@ -1024,10 +1024,8 @@ export interface WebStartupPreferenceState {
    *  generation through the serialized write queue to the actual adapter
    *  boundary. */
   readonly generation: object | undefined
-  /** Whether the USER profile layer declares the value. `false` means the
-   *  effective value is the schema default — the only provenance the Host form
-   *  exposes — so the UI may mark it `[default]`; the default is never
-   *  re-derived here. */
+  /** Whether the USER profile layer declares the value. Otherwise the value
+   * is inherited or the schema default. */
   readonly userOverridden: boolean
 }
 
@@ -1055,6 +1053,16 @@ export interface WebStartupPreferenceConfig {
  *  `PublicBackend` uses, kept structural here so the port owns no startup
  *  import. */
 export type PublicBackendValue = 'direct' | 'daemon'
+export type OnboardingProgress = 'pending' | 'backend-confirmed' | 'complete'
+export type OnboardingIntent =
+  | { readonly kind: 'backend'; readonly backend: PublicBackendValue }
+  | { readonly kind: 'keep-direct' }
+  | { readonly kind: 'daemon-choice-complete' }
+
+/** Only explicitly confirming Daemon leaves the service choice unfinished. */
+export function onboardingProgressForIntent(intent: OnboardingIntent): OnboardingProgress {
+  return intent.kind === 'backend' && intent.backend === 'daemon' ? 'backend-confirmed' : 'complete'
+}
 
 /**
  * The profile-owned startup backend (`tui-startup.backend`): which backend a
@@ -1069,6 +1077,8 @@ export type PublicBackendValue = 'direct' | 'daemon'
  * the persisted value.
  */
 export interface BackendStartupPreferenceState {
+  readonly onboarding?: OnboardingProgress
+  readonly userDaemon?: boolean
   /** The effective `backend` value the next cold launch will apply. */
   readonly backend: PublicBackendValue
   /** The namespace revision this state was read at; a Confirm submits it back
@@ -1117,6 +1127,7 @@ export interface BackendStartupPreferenceConfig {
    *  decision is a refusal, never a silent write to the new authority. A stale
    *  revision is the official conflict. */
   setBackend(value: PublicBackendValue, expectedRevision: number, generation: object): Promise<SectionMutationOutcome>
+  confirmOnboarding(intent: OnboardingIntent, expectedRevision: number, generation: object): Promise<SectionMutationOutcome>
 }
 
 /**

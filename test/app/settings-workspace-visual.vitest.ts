@@ -13285,7 +13285,7 @@ test('the Backend row lives in the fixed Host category and shows the profile def
     assert.match(h.view(), /^> Host/mu, 'Host is a reachable fixed category')
     await key(h, '\r') // L0 -> L1
     assert.match(h.view(), /Backend/u, 'the Host category carries the Backend row')
-    assert.match(h.view(), /Direct \(default\)/u, 'the schema default Direct is marked not user-overridden')
+    assert.match(h.view(), /Direct \(inherited\/default\)/u, 'the inherited Direct is marked not user-overridden')
     assert.match(h.view(), /Applies on next launch; current TUI\/Host remains unchanged/u,
       'the row states the next-launch lifetime instead of claiming a live effect')
     assert.doesNotMatch(h.view(), /environment override/u, 'no environment fact without the variable')
@@ -13322,7 +13322,7 @@ test('the Backend row writes Daemon through its own port and verifies the re-rea
   }
 })
 
-test('the (default) suffix follows USER provenance, not the effective value', async () => {
+test('the inherited/default suffix follows USER provenance, not the effective value', async () => {
   const declared = setup({
     columns: 200,
     rows: 40,
@@ -13330,7 +13330,7 @@ test('the (default) suffix follows USER provenance, not the effective value', as
   })
   await declared.open('Host')
   await key(declared, '\r')
-  assert.match(declared.view(), /Daemon(?! \(default\))/u, 'a USER-declared Daemon carries no default mark')
+  assert.match(declared.view(), /Daemon(?! \(inherited\/default\))/u, 'a USER-declared Daemon carries no default mark')
   declared.dispose()
 })
 
@@ -13342,7 +13342,7 @@ test('an explicit DSH_PI_TUI_BACKEND is shown read-only and never written to the
     await openStartupBackendRow(h)
     assert.match(h.view(), /Current launch: daemon \(environment override\)/u,
       'the environment override is a read-only launch fact')
-    assert.match(h.view(), /Direct \(default\)/u,
+    assert.match(h.view(), /Direct \(inherited\/default\)/u,
       'the persisted Profile value stays Direct; the environment is never written into it')
     assert.equal(h.backendStartupWrites().length, 0, 'reading the row never writes')
     h.dispose()
@@ -13385,7 +13385,7 @@ test('a readable startup backend without a current Host authority is read-only',
     const h = setup({ columns: 200, rows: 40, backendStartupGenerationless: true })
     await openStartupBackendRow(h)
     assert.match(h.view(), /Backend/u)
-    assert.match(h.view(), /Direct \(default\)/u, 'the readable value is still painted truthfully')
+    assert.match(h.view(), /Direct \(inherited\/default\)/u, 'the readable value is still painted truthfully')
     assert.ok(!h.view().includes('Change…'), 'a last-known value with no authority offers no Change')
     await key(h, '\r')
     assert.doesNotMatch(h.view(), /Choose value/u)

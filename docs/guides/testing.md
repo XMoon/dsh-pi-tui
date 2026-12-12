@@ -355,8 +355,9 @@ brand-new isolated Profile that installs the candidate ONCE with
   `immer` itself;
 - the packed Client chunk carries the Store implementation without a runtime
   external import of those three packages;
-- the real Public `dsh --profile pi-tui` Direct surface paints and exits
-  cleanly, and `DSH_PI_TUI_BACKEND=daemon` reaches the Host-ready,
+- the real Public `DSH_PI_TUI_BACKEND=direct dsh --profile pi-tui` Direct surface
+  paints and exits cleanly; unseeded `dsh --profile pi-tui` selects Daemon,
+  shows the onboarding Overlay and restores usable composer input after Later to the Host-ready,
   Client-authenticated, official-Domains-ready and painted-surface milestones
   with exactly one Host identity and one Client process while the Host
   survives the Client exit and is then explicitly stopped;

@@ -113,13 +113,15 @@ function captureStderr<T>(fn: () => T): { value: T; text: string } {
 
 // ── precedence (plan §5) ───────────────────────────────────────────────────
 
-test('no ENV and no Profile value defaults to Direct', (t) => {
-  withEnv(undefined, () => {
-    const { ctx } = mount(t, [])
-    assert.ok(ctx.get(TUI_STARTUP_SERVICE) !== undefined, 'Direct provides tuiStartup')
-    assert.equal(ctx.get(TUI_DAEMON_STARTUP_SERVICE), undefined, 'Direct never provides the daemon service')
+for (const platform of ['linux', 'darwin', 'win32', 'freebsd'] as const) {
+  test(`no ENV and no Profile value uses the platform default on ${platform}`, (t) => {
+    withEnv(undefined, () => withDaemonPlatform(platform, true, () => {
+      const { ctx } = mount(t, [])
+      assert.equal(ctx.get(TUI_STARTUP_SERVICE) !== undefined, platform === 'freebsd')
+      assert.equal(ctx.get(TUI_DAEMON_STARTUP_SERVICE) !== undefined, platform !== 'freebsd')
+    }))
   })
-})
+}
 
 test('Profile direct with no ENV resolves to Direct', (t) => {
   withEnv(undefined, () => {

@@ -275,11 +275,11 @@ function shellQuoteProfileFor(profile: string, platform: NodeJS.Platform): strin
  *  PowerShell-equivalent environment form; POSIX keeps the assignment form.
  *  `startup.ts` stays dependency-free, so this tiny hint is local rather than
  *  imported from the launcher module. */
-function daemonRerunHint(profile: string): string {
+function backendRerunHint(profile: string, backend: PublicBackend): string {
   const profileArg = shellQuoteProfileFor(profile, process.platform)
   return process.platform === 'win32'
-    ? `$env:DSH_PI_TUI_BACKEND='daemon'; dsh --profile ${profileArg}`
-    : `DSH_PI_TUI_BACKEND=daemon dsh --profile ${profileArg}`
+    ? `$env:DSH_PI_TUI_BACKEND='${backend}'; dsh --profile ${profileArg}`
+    : `DSH_PI_TUI_BACKEND=${backend} dsh --profile ${profileArg}`
 }
 
 /** The actionable compatibility notice printed when the installed harness
@@ -333,6 +333,7 @@ export type CliSessionLaunchIntent =
 
 /** What the runner row reads from {@link TUI_STARTUP_SERVICE}. */
 export interface TuiStartupValues {
+  backendSource?: 'env' | 'profile'
   /** The EXACT Session identity of the internal split-Client channel. The
    *  public `--session` grammar never fills this field: production CLI
    *  launches carry {@link sessionLaunch} instead. */
@@ -354,7 +355,7 @@ export interface TuiStartupValues {
    * explicitly requested TUI could report a successful startup that never
    * mounted. Optional so structural test providers can omit it.
    */
-  markSurfaceMounted?(): void
+  markSurfaceMounted?(): void | Promise<boolean>
 }
 
 /**
@@ -485,8 +486,13 @@ export type TuiDaemonStartupValues =
 export interface Config {
   readonly backend: { readonly get: () => string }
 }
+function defaultBackend(): PublicBackend {
+  return process.platform === 'linux' || process.platform === 'darwin' || process.platform === 'win32'
+    ? 'daemon' : 'direct'
+}
 export const Config: z<Config> = z.object({
-  backend: z.string().default('direct').volatile(),
+  backend: z.string().default(defaultBackend()).volatile(),
+  onboarding: z.string().default('pending').volatile(),
 }) as unknown as z<Config>
 
 /** A fail-closed backend-decision error: a stable code plus an actionable line.
@@ -507,7 +513,7 @@ function daemonPrerequisiteError(): BackendDecisionError | undefined {
     return {
       kind: 'error',
       code: 'unsupported-platform',
-      message: `the daemon backend is only supported on Linux, macOS and Windows (this is ${process.platform}); use DSH_PI_TUI_BACKEND=direct or unset it`,
+      message: `the daemon backend is only supported on Linux, macOS and Windows (this is ${process.platform})`,
     }
   }
   if (process.stdin.isTTY !== true || process.stdout.isTTY !== true) {
@@ -522,10 +528,10 @@ function daemonPrerequisiteError(): BackendDecisionError | undefined {
 
 /** Read the persisted Profile backend. An absent config (a structural test
  *  provider mounting the row without the Loader schema) resolves to the schema
- *  default, so a bare `apply(ctx)` keeps the historical Direct behavior. */
+ *  platform default. */
 function profileBackendOf(config: Config | undefined): string {
   const ref = config?.backend
-  if (ref === undefined || typeof ref.get !== 'function') return 'direct'
+  if (ref === undefined || typeof ref.get !== 'function') return defaultBackend()
   return ref.get()
 }
 
@@ -533,7 +539,7 @@ function profileBackendOf(config: Config | undefined): string {
  * The ONE frozen public-backend decision for a cold launch.
  *
  * Precedence is fixed (plan §5): `DSH_PI_TUI_BACKEND` > Profile backend >
- * `direct`. An empty or unknown environment value is an illegal input, never
+ * platform default. An empty or unknown environment value is an illegal input, never
  * "unset" and never a Direct fallback. An illegal Profile value fails closed
  * unless an explicit valid environment value overrides it for this launch.
  */
@@ -577,7 +583,7 @@ function coordinatorNotMountedMessage(profile: string): string {
   return [
     `dsh-pi-tui ${bundleVersionLabel(CURRENT_DSH_REQUIREMENT.since)} was invoked for the daemon backend, but the daemon launcher row did not mount.`,
     'The pi-tui-daemon-launcher row failed to import/apply or stayed pending on tuiDaemonStartup (see the loader warnings above); DSH app-boot treats that as an optional plugin failure.',
-    `This installation cannot start the daemon TUI; reinstall the profile or fix its composition, then re-run: ${daemonRerunHint(profile)}`,
+    `This installation cannot start the daemon TUI; reinstall the profile or fix its composition, then re-run: ${backendRerunHint(profile, 'daemon')}`,
   ].join('\n')
 }
 
@@ -974,6 +980,7 @@ export function apply(ctx: Context, config?: Config): void {
           : { kind: 'browse', query: '' }
     // The real M4-A0 Host-only process keeps the historical `tuiStartup` Host
     // overlay path unchanged: it never consumes the public backend selector.
+    let backendSource: TuiStartupValues['backendSource']
     if (!isHostOnlyRole()) {
       // Resolve the ONE frozen public-backend decision BEFORE any side effect
       // (no model-listing interception, no readiness handshake, no service
@@ -982,9 +989,13 @@ export function apply(ctx: Context, config?: Config): void {
       const decision = resolveBackendDecision(config)
       if (decision.kind === 'error') {
         process.stderr.write(`\ndsh-pi-tui: cannot start (${decision.code}): ${decision.message}\n\n`)
+        if (decision.code === 'unsupported-platform' || decision.code === 'no-interactive-tty') {
+          process.stderr.write(`To start Direct explicitly: ${backendRerunHint(runningProfileName(ctx), 'direct')}\n`)
+        }
         ctx.get('appExit')?.(1)
         return
       }
+      backendSource = decision.source
       if (decision.backend === 'daemon') {
         publishDaemonStartup(ctx, sessionLaunch, options.preset, { value: decision.backend, source: decision.source })
         return
@@ -1052,6 +1063,7 @@ export function apply(ctx: Context, config?: Config): void {
     // the profile's own diagnostics carry it); this row only owns the verdict
     // for a startup it witnessed, which is the cold start.
     let surfaceMounted = false
+    const coldReady = Promise.withResolvers<boolean>()
     const ready = ctx.get('appReady')
     if (!isHostOnlyRole() && ready !== undefined) {
       // The launcher's readiness contract, observed from inside this row:
@@ -1066,8 +1078,8 @@ export function apply(ctx: Context, config?: Config): void {
         // A callback that ran INSIDE `onReady` means the launcher committed
         // readiness before this row existed. This row witnessed no startup
         // and owns no startup verdict: the running application keeps running.
-        if (!registrationReturned) return
-        if (surfaceMounted) return
+        coldReady.resolve(registrationReturned && surfaceMounted)
+        if (!registrationReturned || surfaceMounted) return
         process.stderr.write(`\n${surfaceNotMountedMessage(runningProfileName(ctx))}\n\n`)
         ctx.get('appExit')?.(1)
       })
@@ -1077,12 +1089,17 @@ export function apply(ctx: Context, config?: Config): void {
       // outlive the commit; this binding therefore covers the OTHER path —
       // the row is unloaded BEFORE the commit, so the registration must be
       // cancelled instead of judging a startup the row never witnessed.
-      ctx.effect(() => () => { cancel() }, 'tui-startup readiness handshake')
-    }
+      ctx.effect(() => () => { cancel(); coldReady.resolve(false) }, 'tui-startup readiness handshake')
+    } else coldReady.resolve(false)
     ctx.provide(TUI_STARTUP_SERVICE, {
       ...(sessionLaunch !== undefined ? { sessionLaunch } : {}),
       ...(options.preset !== undefined ? { presetId: options.preset } : {}),
-      markSurfaceMounted: () => { surfaceMounted = true },
+      ...(backendSource !== undefined ? { backendSource } : {}),
+      markSurfaceMounted: () => {
+        if (surfaceMounted) return
+        surfaceMounted = true
+        return coldReady.promise
+      },
     } satisfies TuiStartupValues)
   })
   parseCmdline(ctx, program)

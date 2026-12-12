@@ -44,6 +44,8 @@ import { ACTION_BAR_SEPARATOR, layoutActionBarRow, renderActionBarRow, type Acti
 import { paintActionSpan } from '../presentation/action-ink.ts'
 import { sanitizeDisplayText } from '../presentation/terminal-text.ts'
 import { sanitizedPhysicalLine } from '../presentation/lines.ts'
+import { daemonSetupResultLines, type DaemonSetupCapability, type DaemonSetupChoice, type DaemonSetupConfirm, type DaemonSetupStep } from '../presentation/daemon-setup.ts'
+import type { BackendOnboardingStage } from '../interaction/backend-onboarding.ts'
 import { color } from '../theme/runtime.ts'
 import { pickWelcomeWhaleVariant, renderWelcomeWhaleLines, WELCOME_WHALE_WIDTH } from '../components/welcome-whale.ts'
 import { aboutFactRows, serializeAboutStatus as serializeAboutStatusOf, type AboutFact, type AboutStatusView } from '../../domain/status/about.ts'
@@ -236,6 +238,7 @@ export interface SettingsWorkspaceRow {
   /** Present ONLY on the writable pilot rows (B2-B). A row without it is never
    *  editable. */
   readonly edit?: SettingsWorkspaceEdit
+  readonly onboarding?: BackendOnboardingStage
   /** C2-R3/C2-R4: the ONE row that opens an embedded SPECIALIST page inside
    *  this same workspace body (the existing subagent allowlist picker, the Web
    *  Search / Fetch settings page). It is a presentation seam only — no
@@ -313,21 +316,6 @@ export interface SettingsWorkspaceCommitOutcome {
   readonly verifiedValue?: string
   readonly followUp?: { readonly kind: 'daemon-setup' }
 }
-
-export type DaemonSetupAction = 'install-enable' | 'install-only' | 'autostart'
-export type DaemonSetupChoice = DaemonSetupAction | 'keep' | 'later'
-export type DaemonSetupCapability =
-  | { readonly profile: string; readonly choices: readonly { readonly id: DaemonSetupChoice; readonly label: string }[]; readonly risk: readonly string[] }
-  | { readonly reason: string }
-export type DaemonSetupStep =
-  | { readonly verb: 'install' | 'enable'; readonly outcome: 'reported'; readonly result: {
-    readonly code: number
-    readonly stdout: string
-    readonly stderr: string
-  } }
-  | { readonly verb: 'install' | 'enable'; readonly outcome: 'unknown' }
-  | { readonly verb: 'install' | 'enable'; readonly outcome: 'not-attempted'; readonly reason: string }
-export type DaemonSetupConfirm = (choice: DaemonSetupAction, settle: (steps: readonly DaemonSetupStep[]) => void) => void
 
 type DaemonSetupPhase =
   | { kind: 'choosing'; selected: DaemonSetupChoice; riskSeen: Set<number>; riskWidth?: number }
@@ -407,6 +395,7 @@ export interface SettingsWorkspacePanelIntents {
     readonly tui: string
     readonly dsh: string | undefined
   }
+
   /**
    * C3: the lazily built per-open About status owner. Present = the About
    * page renders its snapshot (`aboutFactRows`) with the full fact
@@ -545,6 +534,7 @@ export interface SettingsWorkspacePanelIntents {
   ) => void
   readonly daemonSetup?: DaemonSetupCapability
   readonly onDaemonSetupConfirm?: DaemonSetupConfirm
+  readonly onContinueOnboarding?: (stage: BackendOnboardingStage) => boolean
 }
 
 /**
@@ -866,7 +856,7 @@ interface PaneLayout {
 }
 
 interface HitTarget {
-  readonly kind: 'category' | 'row' | 'pane' | 'change' | 'details' | 'retry' | 'manage' | 'option' | 'confirm' | 'cancel' | 'about-action' | 'bar-escape' | 'bar-open' | 'bar-details' | 'bar-span' | 'daemon-setup' | 'bar-setup'
+  readonly kind: 'category' | 'row' | 'pane' | 'change' | 'details' | 'retry' | 'manage' | 'option' | 'confirm' | 'cancel' | 'about-action' | 'bar-escape' | 'bar-open' | 'bar-details' | 'bar-span' | 'daemon-setup' | 'onboarding' | 'bar-setup'
   /** The stable identity: a category id, a row id, the pane name, a candidate
    *  value or the button verb. */
   readonly id: string
@@ -889,7 +879,7 @@ interface PaintedBarLine {
    *  disclosure of the selected single-value row). Only a caller that really
    *  admits that segment gets it. */
   readonly detailsSpan?: { readonly startCol: number; readonly endCol: number }
-  readonly setupSpan?: { readonly id: 'open' | 'confirm' | 'done'; readonly startCol: number; readonly endCol: number }
+  readonly setupSpans?: readonly { readonly id: 'open' | 'onboarding' | 'confirm' | 'done'; readonly startCol: number; readonly endCol: number }[]
 }
 
 /** The id every painted Esc affordance carries: it names the ONE semantic this
@@ -922,7 +912,7 @@ const BAR_DETAILS_HINTS: readonly string[] = ['Details [?]']
 /** One painted Detail action. A button publishes a hit target ONLY when the
  *  frame really painted it inside the pane width. */
 interface DetailButton {
-  readonly verb: 'change' | 'details' | 'retry' | 'manage' | 'confirm' | 'cancel' | 'daemon-setup'
+  readonly verb: 'change' | 'details' | 'retry' | 'manage' | 'confirm' | 'cancel' | 'daemon-setup' | 'onboarding'
   readonly text: string
   /** The identity the painted button acts on: the candidate it commits, or the
    *  selected row it belongs to. It is the painted hit target's id. */
@@ -2116,8 +2106,8 @@ export class SettingsWorkspacePanel implements Component {
         }
         // The scoped secondary disclosure of the selected single-value row: it
         // replays the page-local `?`, never the forward Enter ladder.
-        if (bar.setupSpan !== undefined) {
-          targets.push({ kind: 'bar-setup', id: bar.setupSpan.id, row: lines.length - 1, startCol: bar.setupSpan.startCol, endCol: bar.setupSpan.endCol })
+        for (const span of bar.setupSpans ?? []) {
+          targets.push({ kind: 'bar-setup', id: span.id, row: lines.length - 1, startCol: span.startCol, endCol: span.endCol })
         }
         if (bar.detailsSpan !== undefined) {
           targets.push({ kind: 'bar-details', id: BAR_DETAILS_ID, row: lines.length - 1, startCol: bar.detailsSpan.startCol, endCol: bar.detailsSpan.endCol })
@@ -2778,7 +2768,7 @@ export class SettingsWorkspacePanel implements Component {
     width: number,
     openHints: readonly string[] = [],
     detailsHints: readonly string[] = [],
-    setupAction?: { readonly index: number; readonly id: 'open' | 'confirm' | 'done' },
+    setupActions: readonly { readonly index: number; readonly id: 'open' | 'onboarding' | 'confirm' | 'done' }[] = [],
   ): PaintedBarLine {
     const layout = layoutActionBarRow(segments, width)
     if (layout.truncated || layout.spans.length === 0) return { line: color.textMuted(layout.text) }
@@ -2789,7 +2779,7 @@ export class SettingsWorkspacePanel implements Component {
     // exactly like the Esc affordance.
     let openSpan: { startCol: number; endCol: number } | undefined
     let detailsSpan: { startCol: number; endCol: number } | undefined
-    let setupSpan: PaintedBarLine['setupSpan']
+    const setupSpans: NonNullable<PaintedBarLine['setupSpans']>[number][] = []
     const openSpans: Array<{ startCol: number, endCol: number }> = []
     const painted = layout.spans.map(candidate => {
       if (openHints.includes(candidate.text)) {
@@ -2798,8 +2788,9 @@ export class SettingsWorkspacePanel implements Component {
       if (detailsHints.includes(candidate.text)) {
         detailsSpan = { startCol: candidate.startCol, endCol: candidate.endCol }
       }
-      if (candidate.inputIndex === setupAction?.index) {
-        setupSpan = { id: setupAction.id, startCol: candidate.startCol, endCol: candidate.endCol }
+      const setupAction = setupActions.find(action => candidate.inputIndex === action.index)
+      if (setupAction !== undefined) {
+        setupSpans.push({ id: setupAction.id, startCol: candidate.startCol, endCol: candidate.endCol })
         return paintActionSpan(candidate.text, setupAction.id === 'confirm' ? 'primary' : 'secondary')
       }
       if (candidate.inputIndex !== escapeIndex) return color.textMuted(candidate.text)
@@ -2820,7 +2811,7 @@ export class SettingsWorkspacePanel implements Component {
       span,
       ...(openSpan === undefined ? {} : { openSpan }),
       ...(detailsSpan === undefined ? {} : { detailsSpan }),
-      ...(setupSpan === undefined ? {} : { setupSpan }),
+      ...(setupSpans.length === 0 ? {} : { setupSpans }),
     }
   }
 
@@ -3713,6 +3704,7 @@ export class SettingsWorkspacePanel implements Component {
     }
     if (row.id === 'startup-backend' && this.canOpenDaemonSetup()) {
       buttons.push({ verb: 'daemon-setup', text: 'Daemon setup…', id: row.id })
+      if (row.onboarding !== undefined && this.intents.onContinueOnboarding !== undefined) buttons.push({ verb: 'onboarding', text: 'Continue onboarding… [O]', id: row.id })
     }
     return buttons
   }
@@ -4047,7 +4039,7 @@ export class SettingsWorkspacePanel implements Component {
         { text: 'PgUp/PgDn scroll', priority: 3 },
         { text: back, priority: 8 },
       ]
-      return this.paintBar(segments, plan.width, [], [], action === undefined ? undefined : { index: 0, id: action })
+      return this.paintBar(segments, plan.width, [], [], action === undefined ? [] : [{ index: 0, id: action }])
     }
     let segments: ActionBarSegment[]
     let choiceFactScrollAvailable = false
@@ -4152,8 +4144,11 @@ export class SettingsWorkspacePanel implements Component {
       : []
     const setupIndex = this.canOpenDaemonSetup() ? segments.length - 1 : -1
     if (setupIndex >= 0) segments.splice(setupIndex, 0, { text: 'Setup [S]', priority: 7.6 })
+    const onboardingIndex = setupIndex >= 0 && row?.onboarding !== undefined && this.intents.onContinueOnboarding !== undefined ? segments.length - 1 : -1
+    if (onboardingIndex >= 0) segments.splice(onboardingIndex, 0, { text: 'Onboarding [O]', priority: 7.7 })
     const rendered = this.paintBar(segments, plan.width, openHints, detailsHints,
-      setupIndex < 0 ? undefined : { index: setupIndex, id: 'open' })
+      [...setupIndex < 0 ? [] : [{ index: setupIndex, id: 'open' as const }],
+        ...onboardingIndex < 0 ? [] : [{ index: onboardingIndex, id: 'onboarding' as const }]])
     const choosing = this.choiceField() !== undefined
     this.paintedChoiceNavigation = choosing && rendered.line.includes('Up/Down')
     this.paintedChoiceFactScroll = choosing && choiceFactScrollAvailable
@@ -5824,6 +5819,12 @@ export class SettingsWorkspacePanel implements Component {
           || target.kind === 'daemon-setup')) this.openDaemonSetup()
       return
     }
+    if (data.toLowerCase() === 'o') {
+      if (this.canOpenDaemonSetup() && this.setupFrameCurrent()
+        && this.paintedTargets.some(target => target.kind === 'onboarding'
+          || target.kind === 'bar-setup' && target.id === 'onboarding')) this.openOnboarding()
+      return
+    }
     // SUX-01: the selected single-value row's scoped secondary disclosure. It is
     // a page-local key, admitted ONLY from the Rows/Detail browse of the ACTUAL
     // current row with a really painted affordance; it never intercepts another
@@ -6796,6 +6797,12 @@ export class SettingsWorkspacePanel implements Component {
     return setup !== undefined && 'choices' in setup ? setup.choices : []
   }
 
+  private openOnboarding(): void {
+    const stage = this.selectedRow()?.onboarding
+    if (stage !== undefined && this.canOpenDaemonSetup() && this.setupFrameCurrent()
+      && this.intents.onContinueOnboarding?.(stage)) this.intents.onClose()
+  }
+
   private openDaemonSetup(): void {
     if (!this.canOpenDaemonSetup()) return
     this.daemonSetup = {
@@ -6869,17 +6876,7 @@ export class SettingsWorkspacePanel implements Component {
       line(setup !== undefined && 'reason' in setup ? setup.reason : 'Local Profile administration is unavailable.')
       line('See dsh daemon --help for available management commands.', color.textDim)
     } else {
-      for (const step of phase.steps) {
-        const verb = step.verb === 'install' ? 'Install' : 'Enable'
-        if (step.outcome === 'reported') {
-          line(`${verb}: ${step.result.code === 0 ? 'completed' : 'not confirmed'} (code ${step.result.code})`, step.result.code === 0 ? color.textStrong : color.error)
-          if (step.result.stdout.trim() !== '') line(step.result.stdout.trim())
-          if (step.result.stderr.trim() !== '') line(step.result.stderr.trim(), color.textDim)
-        } else {
-          line(`${verb}: ${step.outcome === 'unknown' ? 'outcome not confirmed' : 'not attempted · ' + step.reason}`, color.warning)
-        }
-      }
-      line('The current Host is unchanged.', color.textDim)
+      content.push(...daemonSetupResultLines(phase.steps, width))
     }
     const offset = Math.min(Math.max(0, this.detailOffset), Math.max(0, content.length - viewport))
     this.detailOffset = offset
@@ -7689,8 +7686,12 @@ export class SettingsWorkspacePanel implements Component {
       case 'daemon-setup':
         this.openDaemonSetup()
         return
+      case 'onboarding':
+        this.openOnboarding()
+        return
       case 'bar-setup':
         if (target.id === 'open') this.openDaemonSetup()
+        else if (target.id === 'onboarding') this.openOnboarding()
         else if (target.id === 'confirm') this.confirmDaemonSetup()
         else if (target.id === 'done') this.dismissDaemonSetup()
         return

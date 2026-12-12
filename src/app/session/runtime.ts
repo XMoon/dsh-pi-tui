@@ -234,6 +234,7 @@ export type FirstSessionActivationSettlement =
   | {
     readonly kind: 'ready'
     readonly scope: LiveSessionScope
+    readonly joinedByInput?: boolean
   }
   | {
     readonly kind: 'committed-not-ready'
@@ -2959,6 +2960,7 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
         return {
           kind: 'ready',
           scope: committedScope,
+          ...(activationRecord.joinedByInput ? { joinedByInput: true } : {}),
         }
       } catch (error) {
         const reason = supersededReasonOf()

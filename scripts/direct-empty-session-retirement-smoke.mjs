@@ -219,6 +219,7 @@ function writeLauncher(path, invocation, env, exitCodeFile) {
     'set -u',
     `export HOME=${shellQuote(env.HOME)}`,
     `export DSH_HOME=${shellQuote(env.DSH_HOME)}`,
+    'export DSH_PI_TUI_BACKEND=direct',
     'export TERM="${TERM:-xterm-256color}"',
     // --profile is a LAUNCHER flag: it must come FIRST, because everything
     // after the first unrecognized token is handed to the booted app verbatim.

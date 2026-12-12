@@ -158,7 +158,14 @@ test('Host typed recovery commands still use the actual profile and shell-safe q
   assert.match(staging, /dsh --profile staging daemon restart/u)
   assert.doesNotMatch(staging, /dsh --profile pi-tui/u)
   const quoted = surfaceStartupFailureLine(new LocalScopeError('HOST_AUTH_FAILED', 'no cookie'), "team's profile")
-  assert.ok(quoted.includes("--profile 'team'\\''s profile' daemon restart"), quoted)
+  const arg = process.platform === 'win32' ? "'team''s profile'" : "'team'\\''s profile'"
+  assert.ok(quoted.includes(`--profile ${arg} daemon restart`), quoted)
+  for (const code of ['B1_PLATFORM_UNSUPPORTED', 'SCOPE_DIRECTORY_UNSAFE'] as const) {
+    const line = surfaceStartupFailureLine(new LocalScopeError(code, 'private /home/user/profile'), "team's profile")
+    const selector = process.platform === 'win32' ? "$env:DSH_PI_TUI_BACKEND='direct'; " : 'DSH_PI_TUI_BACKEND=direct '
+    assert.ok(line.includes(code) && line.includes(`To start Direct explicitly: ${selector}dsh --profile ${arg}`), line)
+    assert.ok(!line.includes('/home/user'), line)
+  }
 })
 
 test('an unknown surface failure is a fixed concise reason, never the raw message or Host log pointer', () => {

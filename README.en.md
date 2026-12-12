@@ -7,7 +7,7 @@ English | [简体中文](README.md)
 
 **A terminal frontend for DeepSeek Harness. One Host, with TUI, Web and ACP clients accessing the same Agent Session.**
 
-**Direct** remains the default, ready-to-use mode. Daemon became available as an opt-in on Linux/macOS in 0.5.8, and 0.5.9 extends it to native Windows 11 x64. An independent local Host retains Sessions and ongoing work as terminal Clients disconnect and reconnect; other TUIs, the official Web frontend and local ACP clients can access Sessions on the same Host.
+**Daemon** is the default on Linux/macOS/native Windows 11 x64; **Direct** remains explicitly selectable and is the default elsewhere. An independent local Host retains Sessions and ongoing work as terminal Clients disconnect and reconnect; other TUIs, the official Web frontend and local ACP clients can access Sessions on the same Host.
 
 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) remains the authority for the Agent Loop, models, tools, persistence, permissions and concurrent writes. `dsh-pi-tui` is a third-party frontend, not a second Agent Runtime.
 
@@ -63,9 +63,9 @@ dsh --profile pi-tui
 
 ### Two modes, one DSH Session authority
 
-| | Direct (default) | Daemon (opt-in, Linux/macOS/Windows 11 x64) |
+| | Direct | Daemon (default on Linux/macOS/Windows 11 x64) |
 |---|---|---|
-| Launch | `dsh --profile pi-tui` | `DSH_PI_TUI_BACKEND=daemon dsh --profile pi-tui` (PowerShell: `$env:DSH_PI_TUI_BACKEND='daemon'; dsh --profile pi-tui`) |
+| Launch | `DSH_PI_TUI_BACKEND=direct dsh --profile pi-tui` (PowerShell: `$env:DSH_PI_TUI_BACKEND='direct'; dsh --profile pi-tui`) | `dsh --profile pi-tui` with no saved override |
 | Process | TUI and Host in one process | Independent Host; TUI is a detachable Client |
 | Frontends | Current in-process terminal surface | Multiple TUIs + official Web + optional local ACP on one Host/Session |
 | Exit | Ends the Direct application | Normally detaches only the Client; does not stop Host |

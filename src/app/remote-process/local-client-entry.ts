@@ -2436,6 +2436,7 @@ async function runLocalClientEntryBody(
             normalPublicLaunch: launchEnvelope !== undefined
               && expectedHostInstanceId === undefined
               && input.mountKind === 'initial',
+            ...(launchEnvelope?.backendSource === undefined ? {} : { backendSource: launchEnvelope.backendSource.source }),
           }, launchWorkspace)
         })
         await runnerFiber
@@ -2991,7 +2992,9 @@ async function waitForStartupHold(path: string, signal: AbortSignal): Promise<vo
 /** Quote an official Profile name for a copy-pasteable shell command. */
 function shellProfileArg(profile: string): string {
   if (/^[A-Za-z0-9_.-]+$/u.test(profile)) return profile
-  return `'${profile.replace(/'/gu, "'\\''")}'`
+  return process.platform === 'win32'
+    ? `'${profile.replace(/['\u2018\u2019\u201a\u201b]/gu, character => character + character)}'`
+    : `'${profile.replace(/'/gu, "'\\''")}'`
 }
 
 /**
@@ -3005,6 +3008,10 @@ function shellProfileArg(profile: string): string {
 export function surfaceStartupFailureLine(error: unknown, profile: string, phase: ClientFatalPhase = 'client-assembly'): string {
   const daemon = (verb: string): string => `dsh --profile ${shellProfileArg(profile)} daemon ${verb}`
   if (isLocalScopeErrorValue(error)) {
+    if (error.code === 'B1_PLATFORM_UNSUPPORTED' || error.code === 'SCOPE_DIRECTORY_UNSAFE') {
+      const selector = process.platform === 'win32' ? "$env:DSH_PI_TUI_BACKEND='direct'; " : 'DSH_PI_TUI_BACKEND=direct '
+      return `split client surface: cannot establish the local Host (${error.code}); the Host was not stopped. To start Direct explicitly: ${selector}dsh --profile ${shellProfileArg(profile)}`
+    }
     if (error.code === 'HOST_PROTOCOL_INCOMPATIBLE') {
       return `HOST_PROTOCOL_INCOMPATIBLE: Another live local Host for this profile uses a different local protocol or DSH runtime. The Host has not been stopped or replaced. Inspect it with: ${daemon('status')}; read its logs with: ${daemon('logs')}. If you decide this Profile service is yours to recover, run: ${daemon('restart')}. Recovery is not guaranteed; Automatic upgrade and migration of in-memory work are not supported.`
     }

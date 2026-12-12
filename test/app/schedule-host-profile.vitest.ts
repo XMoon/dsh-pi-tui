@@ -76,6 +76,7 @@ const HEADLESS_HOST_PATCHES = [
  *  stood down; `tui-startup` stays ACTIVE, so the standard stats row resolves
  *  its production `tuiStartup` + `sessionProjections` injects unchanged. */
 const DIRECT_HOST_PATCHES = [
+  { id: 'tui-startup', config: { backend: 'direct' } },
   { id: 'hmr', disabled: true },
   { id: 'tui-app', disabled: true },
   { id: 'pi-tui-extension-host', disabled: true },

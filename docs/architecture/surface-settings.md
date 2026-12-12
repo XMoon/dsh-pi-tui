@@ -358,6 +358,15 @@ specialist-page contract below).
     Host. Leaving the view does not cancel an accepted task; a late result
     cannot repaint a successor visit or lease. Without local authority the
     view is explanatory and read-only.
+    Ordinary Backend changes and Setup do not change onboarding progress.
+    When an eligible onboarding stage exists, Backend offers
+    `Continue onboarding… [O]` (row action or footer). The explicit action
+    closes the current Settings lease through its ordinary user-exit path.
+    Only after the original surface and focus are restored may the same
+    standalone onboarding Overlay open with the captured current authority;
+    forced close or competing owners cancel the handoff. No nested Overlay
+    owns input while Settings is open. Completion or dismissal returns to
+    Main, not to a resurrected Settings lease.
   - `Git attribution`, `Home/End keys`, `Mouse wheel lines`, `Notifications`,
     `Notification method` and `Terminal progress` are APPLY-FIRST like
     `icon-style`/`progress-updates`/`response-style`, each driving its ONE
@@ -1469,10 +1478,10 @@ a different authority). Only a CURRENT same-generation readback that carries the
 requested value paints `Saved`; an accepted write without that proof paints
 `Could not confirm save` + `The change may have been saved. Refresh and check.`
 and neither records the exit-transition intent nor automatically offers Daemon setup.
-The summary marks `(default)` only while the USER
+The summary marks `(inherited/default)` only while the USER
 layer does not declare the value; a Profile section that is unreadable or
 carries an illegal value is `Unavailable` and cannot be edited, never silently
-shown as the shipped `direct` default. When `DSH_PI_TUI_BACKEND` is set for the
+shown as a fabricated default. When `DSH_PI_TUI_BACKEND` is set for the
 current launch, the Detail adds ONE read-only `Current launch: … (environment
 override)` fact (an illegal override value is reported too); that fact is a
 launch input only and is never written back into the persisted preference.

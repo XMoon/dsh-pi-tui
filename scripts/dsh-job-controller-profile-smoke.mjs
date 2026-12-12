@@ -184,6 +184,7 @@ function writeProfileLauncher(path, invocation, env) {
     'set -eu',
     `export HOME=${shellQuote(env.HOME)}`,
     `export DSH_HOME=${shellQuote(env.DSH_HOME)}`,
+    'export DSH_PI_TUI_BACKEND=direct',
     `export ${EVIDENCE_ENV}=${shellQuote(env[EVIDENCE_ENV])}`,
     `export npm_config_registry=${shellQuote(env.npm_config_registry)}`,
     `export NPM_CONFIG_REGISTRY=${shellQuote(env.NPM_CONFIG_REGISTRY)}`,

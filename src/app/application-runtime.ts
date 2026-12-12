@@ -559,6 +559,7 @@ export interface RunnerStartupSettlement {
    * reexecs and same-process surface replacements.
    */
   readonly normalPublicLaunch?: boolean
+  readonly backendSource?: 'env' | 'profile'
 }
 
 /** The neutral Session-scoped facts face. */

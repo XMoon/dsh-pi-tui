@@ -613,6 +613,7 @@ export function writePromptQualificationPackage(workDir, dshVersion) {
   ].join('\n'), 'utf8')
   return probeDir
 }
+// The preset and external Pi bridge smokes exercise the Direct TUI lifecycle.
 export function writeLauncher(path, invocation, env, presetId) {
   const preset = presetId === undefined ? '' : ` --preset ${shellQuote(presetId)}`
   const lines = [
@@ -620,6 +621,7 @@ export function writeLauncher(path, invocation, env, presetId) {
     'set -eu',
     `export HOME=${shellQuote(env.HOME)}`,
     `export DSH_HOME=${shellQuote(env.DSH_HOME)}`,
+    'export DSH_PI_TUI_BACKEND=direct',
     `export DSH_SMOKE_EVIDENCE=${shellQuote(env.DSH_SMOKE_EVIDENCE)}`,
     `export DSH_SMOKE_HEADER_EVIDENCE=${shellQuote(env.DSH_SMOKE_HEADER_EVIDENCE)}`,
     `export DSH_SMOKE_COMMAND_EVIDENCE=${shellQuote(env.DSH_SMOKE_COMMAND_EVIDENCE)}`,

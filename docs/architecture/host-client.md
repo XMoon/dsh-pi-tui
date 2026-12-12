@@ -2,8 +2,9 @@
 
 This document owns the long-lived Host/Client boundary: locality, the semantic
 port contract, Direct/Remote equivalence, currentness/identity rules and the
-qualification tiers. Direct is the default public backend; `daemon` is the
-opt-in local split-process backend: the Host/Client link is supported on
+qualification tiers. `daemon` is the default public backend on the supported
+platforms; Direct remains explicitly selectable and the default elsewhere.
+The local split-process Host/Client link is supported on
 Linux, macOS and Windows (native x64, ordinary local fixed-NTFS paths), and one
 Host process plus zero or more Client processes
 (`dist/local-host.mjs` / `dist/local-client.mjs`; the Host lifetime is
@@ -147,7 +148,7 @@ runtime publishes readiness only after the shared private contribution and every
 required service binding are live.
 
 Process roots and the sanctioned lazy edge are owned by
-[overview.md](./overview.md#composition-zone). Direct (the production default)
+[overview.md](./overview.md#composition-zone). Direct
 uses the caller's Host Context without Remote modules. The Split Client uses
 its own Context, the official transport and one pre-built semantic assembly
 and owner registry, adopted by the runner by identity (see
@@ -191,7 +192,8 @@ second Host service or runtime graph.
 configuration authority is the official Profile Config `tui-startup.backend`
 (rendered by the startup row's `.volatile()` schema), overridable for one launch
 by the `DSH_PI_TUI_BACKEND` environment variable. The fixed precedence is
-`DSH_PI_TUI_BACKEND` > Profile backend > `direct`, and `direct` is the default.
+`DSH_PI_TUI_BACKEND` > Profile backend > the platform default
+(`daemon` on Linux, macOS and Windows; `direct` elsewhere).
 There is no `--backend` CLI flag and no `wire-local` alias: an empty or unknown
 environment value (including case variants) is an illegal input that fails
 closed with a stable reason, never a silent Direct fallback; an illegal Profile
@@ -227,6 +229,22 @@ launch" and never hot-switches the running process or restarts the Host, and an
 environment override never writes back to the Profile. The `.volatile()` Config
 value lets a Direct and a Remote TUI Client read and write the same Host Profile
 node through the official revision-checked Settings mutation.
+
+The same volatile namespace owns Profile onboarding progress:
+`pending` (default), `backend-confirmed` (explicit Daemon confirmation,
+service choice pending), or `complete` (Direct accepted or service choice
+disposed of). An absent/unknown progress projection is not pending.
+An explicit runtime choice writes backend and progress atomically; Keep
+Direct and service completion write only progress. Ordinary Backend and
+Setup operations do not write progress. A pending raw USER Daemon is
+silent; a pending inherited/default Daemon or Direct may offer the runtime
+choice. Only normal Profile-selected cold launches can automatically offer
+unfinished onboarding, once at the mounted, registered idle surface after
+initial Session activation (if any). Explicit launch targets, overrides,
+HMR, reexec, input-owned activation and competing owners do not receive an
+automatic offer. The offer is a Client Overlay; the Settings Backend entry
+can explicitly continue an eligible choice. Merely offering never writes
+Config.
 
 ## Split-process local Host transport
 

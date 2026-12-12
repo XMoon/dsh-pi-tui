@@ -62,7 +62,7 @@ function mountStartup(t: TestContext, args: string[] = []): Context {
   // outlive the test. Registered BEFORE the action runs, so a throwing
   // startup cannot strand the wrapper either.
   t.onTestFinished(async () => { await ctx.fiber.dispose() })
-  applyStartup(ctx)
+  applyStartup(ctx, { backend: { get: () => 'direct' } })
   return ctx
 }
 
@@ -134,7 +134,7 @@ test('an older harness gets actionable npm upgrade guidance without a hard Loade
     // The normal action installs the process-global model-listing console
     // interception, so this row must unload like any other mounted row.
     t.onTestFinished(async () => { await ctx.fiber.dispose() })
-    assert.doesNotThrow(() => applyStartup(ctx), 'the advisory notice must not block concurrent profile mounting')
+    assert.doesNotThrow(() => applyStartup(ctx, { backend: { get: () => 'direct' } }), 'the advisory notice must not block concurrent profile mounting')
     assert.deepEqual((ctx.get(TUI_STARTUP_SERVICE) as { sessionLaunch?: unknown }).sessionLaunch, { kind: 'lookup', query: 's1' })
     const joined = stderr.lines.join('')
     assert.ok(joined.includes(`running dsh 0.1.0-rc.8`), `stderr must name the installed version:\n${joined}`)
@@ -316,7 +316,7 @@ function mountStartupWithReady(t: TestContext, args: string[] = []): {
     onReady: (listener: () => void) => { listeners.push(listener); return () => {} },
   }) as never)
   t.onTestFinished(async () => { await ctx.fiber.dispose() })
-  applyStartup(ctx)
+  applyStartup(ctx, { backend: { get: () => 'direct' } })
   return { ctx, fireReady: () => { for (const listener of [...listeners]) listener() }, exitCodes, readyListenerCount: () => listeners.length }
 }
 
