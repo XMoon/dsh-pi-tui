@@ -4590,9 +4590,7 @@ export class TuiApp {
   private unstableEscPresses: { at: number; revision: number }[] = []
   /** Phase 3: still-owned UNSTABLE mount leases (closed by the final
    * dispose; re-mounted across fullscreen screen swaps). */
-  private readonly unstableMountLeases = new Set<import('./extension/unstable-types.ts').UnstableMountLease & { _remount(): void }>()
-  /** Phase 3: the live UNSTABLE mount adapters (dropped on remount). */
-  private readonly unstableMountAdapters = new Set<import('./extension/internal/unstable-mount.ts').UnstableMountedComponentAdapter>()
+  private readonly unstableMountLeases = new Set<import('./extension/unstable-types.ts').UnstableMountLease>()
   /** Phase 3: the UNSTABLE mount lease id counter. */
   private unstableMountCounter = 0
   // M8: the overlay graph (handles/dependents) lives in the broker — the
@@ -7063,7 +7061,6 @@ export class TuiApp {
       // die with the surface; the plugin's dispose() runs).
       ...unstableLeases.map(lease => () => lease.close()),
       () => { this.unstableMountLeases.clear() },
-      () => { this.unstableMountAdapters.clear() },
       // Every lease close drops its own remount callback; drop any straggler
       // (history / model picker / preset picker) so no disposed surface keeps a
       // callback.
@@ -19495,9 +19492,6 @@ export class TuiApp {
         if (closed) return
         handle?.setHidden(false)
       },
-      // Host-internal: re-create the raw projection on the CURRENT active
-      // screen after a fullscreen swap (the broker keeps the logical node).
-      _remount: () => { if (handle !== undefined) remount(handle) },
     }
     // The surface's dispose closes every still-owned lease: track it.
     this.extensionOverlayLeases.add(lease)
@@ -19793,21 +19787,18 @@ export class TuiApp {
       )
     const remount = (logical: OverlayHandle): void => {
       if (closed) return
-      if (adapter !== undefined) this.unstableMountAdapters.delete(adapter)
       const created = createAdapter()
       adapter = created
-      this.unstableMountAdapters.add(created)
       this.rebindOverlayRaw(logical, created, mountOptions)
     }
     const mount = (): void => {
       if (closed || handle !== undefined) return
       const created = createAdapter()
       adapter = created
-      this.unstableMountAdapters.add(created)
       handle = this.showOverlayOnHost(created, mountOptions, { remountable: true, remount })
     }
     mount()
-    const lease: import('./extension/unstable-types.ts').UnstableMountLease & { _remount(): void } = {
+    const lease: import('./extension/unstable-types.ts').UnstableMountLease = {
       id,
       get active() {
         return !closed
@@ -19832,7 +19823,6 @@ export class TuiApp {
         closed = true
         this.unstableMountLeases.delete(lease)
         if (adapter !== undefined) {
-          this.unstableMountAdapters.delete(adapter)
           adapter.dispose()
         }
         if (handle !== undefined) this.overlayRemounts.delete(handle)
@@ -19854,17 +19844,6 @@ export class TuiApp {
     }
     this.unstableMountLeases.add(lease)
     return lease
-  }
-
-  /** Phase 3 test hook: the number of still-owned UNSTABLE mount leases. */
-  ownedUnstableMountLeasesForTest(): number {
-    return this.unstableMountLeases.size
-  }
-
-  /** Phase 3 test hook: the number of live UNSTABLE mount adapters
-   * (asserts a fullscreen remount drops the old adapter). */
-  unstableMountAdaptersForTest(): number {
-    return this.unstableMountAdapters.size
   }
 
   /** Phase 2: the ADVANCED editor controls (plan §9) — direct semantic

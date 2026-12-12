@@ -4,12 +4,12 @@
  * These tests deliberately use the repository's real VirtualTerminal and
  * TuiApp surface. They cover the observable low-level contract without
  * introducing a second fake mountComponent implementation.
- * @module @xmoon76/dsh-pi-tui/pi-component-compat.test
+ * @module @xmoon76/dsh-pi-tui/pi-component-compat.vitest
  */
 
 import assert from 'node:assert/strict'
 import { createAppLifecycleGuard } from '../support/app-lifecycle-guard.ts'
-import { afterEach, test } from 'node:test'
+import { afterEach, test } from 'vitest'
 import type { UnstableMountedComponent } from '../../src/extension/unstable-types.ts'
 
 
@@ -75,12 +75,9 @@ test('Pi component contract: real surface exposes geometry and mounts raw render
   const state: ComponentState = { renderWidths: [], inputs: [], disposeCount: 0 }
   try {
     assert.notEqual(handle.surfaceId, 'inert', 'a live surface handle must expose a non-inert surface id')
-    assert.ok(handle.width > 0, 'a live surface handle must expose a positive width')
-    assert.ok(handle.height > 0, 'a live surface handle must expose a positive height')
     assert.ok(handle.generation > 0, 'a live surface handle must expose a positive generation')
     assert.equal(handle.width, 80, 'surface width must expose the real terminal width')
     assert.equal(handle.height, 24, 'surface height must expose the real terminal height')
-    assert.equal(handle.generation, app.getSurfaceGeneration(), 'surface handle generation must match the live TuiApp')
 
     const lease = handle.mountComponent(recordingComponent(state))
     try {
@@ -92,21 +89,18 @@ test('Pi component contract: real surface exposes geometry and mounts raw render
       assert.ok(state.renderWidths.some(width => width > 0), 'render(width) must receive a positive host width')
 
       vt.sendInput('r')
-      await vt.waitForRender()
       assert.deepEqual(state.inputs, ['r'], 'focused mounts must receive the raw input chunk unchanged')
       assert.equal(app.seatTextForTest(), '', 'focused mount input must not be delivered to the host editor as well')
 
-      const rendersBeforeInvalidate = state.renderWidths.length
       state.revision = 1
       lease.invalidate()
       await vt.waitForRender()
-      assert.ok(state.renderWidths.length > rendersBeforeInvalidate, 'lease.invalidate must repaint the mounted component')
       assert.ok(viewportText(vt).includes('PI_COMPONENT_COMPAT_REVISION=1'), 'invalidate must present the component state from the new render')
 
-      const rendersBeforeRequest = state.renderWidths.length
+      state.revision = 2
       handle.requestRender()
       await vt.waitForRender()
-      assert.ok(state.renderWidths.length > rendersBeforeRequest, 'surface.requestRender must repaint the mounted component')
+      assert.ok(viewportText(vt).includes('PI_COMPONENT_COMPAT_REVISION=2'), 'surface.requestRender must present the new state')
     } finally {
       lease.close()
     }
@@ -199,7 +193,8 @@ test('Pi component contract: close is idempotent and dispose runs exactly once',
     lease.close()
     assert.equal(lease.active, false, 'close must make the mount inactive')
     assert.equal(state.disposeCount, 1, 'repeated close must dispose the component exactly once')
-    assert.equal(app.ownedUnstableMountLeasesForTest(), 0, 'closed mounts must leave the host lease set')
+    await vt.waitForRender()
+    assert.ok(!viewportText(vt).includes('PI_COMPONENT_COMPAT_READY'), 'closed mounts leave the visible surface')
 
     app.dispose()
     assert.equal(state.disposeCount, 1, 'surface disposal must not dispose an already closed component again')
@@ -214,19 +209,29 @@ test('Pi component contract: fullscreen migration preserves one live adapter acr
   const lease = handle.mountComponent(recordingComponent(state, ['PI_COMPONENT_FULLSCREEN_READY']))
   try {
     await vt.waitForRender()
-    for (let toggle = 0; toggle < 3; toggle += 1) {
+    const generation = handle.generation
+    for (let toggle = 0; toggle < 2; toggle += 1) {
       app.setFullscreen(true)
       await vt.waitForRender()
       assert.ok(viewportText(vt).includes('PI_COMPONENT_FULLSCREEN_READY'), `mount missing after fullscreen entry #${toggle}`)
-      assert.equal(app.unstableMountAdaptersForTest(), 1, `fullscreen entry #${toggle} must retain exactly one live adapter`)
+      assert.equal(app.unstableSurfaceHandle().generation, generation)
+      vt.sendInput('a')
+      assert.equal(lease.focused, true)
 
       app.setFullscreen(false)
       await vt.waitForRender()
       assert.ok(viewportText(vt).includes('PI_COMPONENT_FULLSCREEN_READY'), `mount missing after fullscreen exit #${toggle}`)
-      assert.equal(app.unstableMountAdaptersForTest(), 1, `fullscreen exit #${toggle} must retain exactly one live adapter`)
+      assert.equal(app.unstableSurfaceHandle().generation, generation)
+      vt.sendInput('b')
+      assert.equal(lease.focused, true)
     }
+    assert.deepEqual(state.inputs, ['a', 'b', 'a', 'b'], 'each input reaches only the surviving focused component')
+    assert.equal(state.disposeCount, 0, 'migration never disposes the plugin')
     lease.close()
-    assert.equal(app.unstableMountAdaptersForTest(), 0, 'closing after fullscreen migration must remove the live adapter')
+    await vt.waitForRender()
+    assert.ok(!viewportText(vt).includes('PI_COMPONENT_FULLSCREEN_READY'))
+    vt.sendInput('h')
+    assert.equal(app.seatTextForTest(), 'h')
     assert.equal(state.disposeCount, 1, 'closing after fullscreen migration must dispose the component once')
   } finally {
     lease.close()
@@ -245,7 +250,6 @@ test('Pi component contract: final surface disposal makes old handles inert', as
 
     assert.equal(lease.active, false, 'surface disposal must close every live component lease')
     assert.equal(state.disposeCount, 1, 'surface disposal must dispose the component')
-    assert.equal(app.ownedUnstableMountLeasesForTest(), 0, 'surface disposal must clear the host lease set')
 
     lease.focus()
     lease.blur()

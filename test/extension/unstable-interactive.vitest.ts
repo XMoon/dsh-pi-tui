@@ -2,7 +2,7 @@
  * Phase 3 tests (plan §16): the UNSTABLE raw input stage inside the host's
  * input path (BEFORE protocol decoding) and the emergency fail-safe
  * (triple-Esc, not rewritable by captures). The real low-level component
- * contract lives in pi-component-compat.test.ts.
+ * contract lives in pi-component-compat.vitest.ts.
  * @module @xmoon76/dsh-pi-tui/unstable-interactive.test
  */
 
