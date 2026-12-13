@@ -420,21 +420,47 @@ test('a delayed content-search failure after a refused resume stays within 44x20
     'a late background search failure must not overwrite the foreground resume refusal in the app notice slot')
   assert.ok(!h.notices.some(notice => notice.text.startsWith('unknown event ')),
     'background search failure must not emit a replacing app.notify over an active action notice')
-  assert.ok(visibleWidth(expectedSearchStatus) <= 40, `the error status fits the 44-column content row: ${expectedSearchStatus}`)
-  assert.ok(!expectedSearchStatus.includes(hostilePath), 'the raw-log path is omitted from the visible projection')
   assert.ok(h.diagnostics.some(line => line.includes(searchError)),
     'the full parser error and raw-log path remain in diagnostics')
   const painted = h.view()
   assert.equal(painted.split('\n').filter(line => line.includes(expectedSearchStatus)).length, 1,
     'the bounded search error paints once in the panel status row')
+  assert.ok(!painted.includes(hostilePath) && !painted.includes('(archive)'),
+    `the raw-log path is omitted from the visible projection:\n${painted}`)
   assert.ok(painted.includes('the selected Session refused'),
     `the foreground resume refusal remains visible on screen:\n${painted}`)
-  assert.ok(hostilePath.includes('(archive)'), 'the input includes a legal parenthesized path')
-  assert.ok(h.view().includes('Search all workspaces'), 'the refused resume keeps the same search workspace open')
-  assert.ok(h.view().includes('alpha'), 'the listed Session row remains visible after the delayed search failure')
+  assert.ok(painted.includes('Search all workspaces'), 'the refused resume keeps the same search workspace open')
+  assert.ok(painted.includes('alpha'), 'the listed Session row remains visible after the delayed search failure')
   for (const line of h.vt.getViewport()) {
     assert.ok(visibleWidth(line) <= 44, `the 44-column frame does not overflow: ${JSON.stringify(line)}`)
   }
+})
+
+test('a delayed content-search failure notifies normally once a prior foreground notice clears', async (t) => {
+  let rejectSearch!: (error: unknown) => void
+  const h = harness(t, {
+    rows: rows(),
+    search: async () => new Promise<SessionContentSearchPage>((_resolve, reject) => { rejectSearch = reject }),
+    switchSession: async () => 'the selected Session refused this open',
+  })
+  await h.runSearch('alpha')
+  await waitUntil(() => h.searchCalls.length === 1 && h.view().includes('alpha'))
+
+  h.vt.sendInput('\r')
+  await h.vt.waitForRender()
+  h.vt.sendInput('\r')
+  await waitUntil(() => h.app.notifyTextForTest() === 'the selected Session refused this open')
+
+  h.app.clearNotify()
+  assert.equal(h.app.notifyTextForTest(), '', 'the live notice slot is empty after clearNotify')
+
+  rejectSearch(new Error('fts backend exploded'))
+  await waitUntil(() => h.app.notifyTextForTest() === 'Search failed: fts backend exploded')
+  assert.ok(h.notices.some(notice => notice.kind === 'error' && notice.text === 'Search failed: fts backend exploded'))
+  await waitUntil(() => h.view().includes('Search failed: fts backend exploded'))
+  const painted = h.view()
+  assert.equal(painted.split('\n').filter(line => line.includes('Search failed: fts backend exploded')).length, 1,
+    'the panel status and transient notice paint once')
 })
 
 test('a projection failure uses the same bounded notice projection at 44x20', async (t) => {
