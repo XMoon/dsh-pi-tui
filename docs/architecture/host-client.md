@@ -17,7 +17,7 @@ configuration and preserves the same semantic Host/Client contract. The former i
 `src/**` into a test-only carrier and composes no production graph.
 
 `@xmoon76/dsh-pi-tui/native-client` is the public headless Client entry for
-same-user programmatic consumers on Linux and macOS. It uses the same installed
+same-user programmatic consumers on Linux, macOS and Windows x64. It uses the same installed
 DSH Client modules, authenticated transport, Store closure and Session/Writer
 authority as the Daemon TUI Client; beyond its explicit optional scoped-contribution
 holds it adds no Host RPC, and it adds no second composition root or TUI/Surface
@@ -1531,7 +1531,7 @@ or immutable-header directory, an official `workspace-id`, or the captured
 source Session — through the Host Workspace Controller, and the resulting
 official WorkspaceId, never a `cwd`, is the sole directory input to Session
 create. This WorkspaceId-only rule is the TUI/surface creation contract: the
-headless Native Client may also pass one explicit absolute Host POSIX `cwd` to
+headless Native Client may also pass one explicit absolute Host `cwd` to
 the same official Session create without any Client-side resolution, as owned
 by the [Native Client guide](../guides/native-client.md); the official create
 uses that string verbatim and records it as the Session header directory. On

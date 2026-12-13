@@ -725,7 +725,7 @@ function waitForFirstGeneration(
  * `connected` is terminal; no operation is replayed.
  */
 function assertIdentityStillCurrent(scope: LocalDiscoveryScope, expected: LocalInstanceRecord, dshAnchor: string): void {
-  const current = readLocalRecord(scope)
+  const current = readLocalRecord(scope, dshAnchor)
   if (current === undefined) {
     throw new LocalScopeError('HOST_IDENTITY_MISMATCH', 'local transport: the Host registry disappeared before connected')
   }
@@ -864,7 +864,7 @@ export async function installLocalTransport(
     if (refreshPromise === undefined) {
       refreshPromise = (async () => {
         try {
-          const launch = readLaunchMaterial(scope, host.identity)
+          const launch = readLaunchMaterial(scope, host.identity, dshAnchor)
           cookie = await connectForCookie(host.identity, launch, signal)
         } catch (error) {
           // Identity/auth/file/build failures are terminal. A transient
