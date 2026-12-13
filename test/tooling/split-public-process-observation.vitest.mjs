@@ -17,13 +17,18 @@ import { testLifecycle } from '../support/temp-lifecycle.ts'
 
 import {
   admitPublicObservation,
+  evaluatePublicGlobalCandidate,
+  formatUnknownProcessDiagnostic,
   parseDarwinProcargs,
   parseDarwinProcargsArgv,
   parseLinuxCommandLine,
   parseLinuxEnvironment,
+  processStartFacts,
   publicAdmissionDisposition,
   publicCaptureDisposition,
+  publicExecutableMatches,
   publicNamedEntryCandidate,
+  startedBeforeBaseline,
   decodePidSlots,
   publicPathPresence,
 } from '../support/split-public-process-observation.mjs'
@@ -139,7 +144,14 @@ test('Linux cmdline preserves empty interior arguments and requires a trailing N
   const parsed = parseLinuxCommandLine(Buffer.from('node\0\0--profile=pi-tui\0'))
   assert.equal(parsed.kind, 'ok')
   assert.deepEqual(parsed.argv, ['node', '', '--profile=pi-tui'])
-  assert.equal(parseLinuxCommandLine(Buffer.from('node\0child')).code, 'ARGV_FRAMING')
+  const truncated = parseLinuxCommandLine(Buffer.from('node\0child'))
+  assert.equal(truncated.code, 'ARGV_FRAMING')
+  assert.equal(truncated.cmdlineBytes, 10)
+  assert.equal(truncated.trailingByte, 'd'.charCodeAt(0))
+  const empty = parseLinuxCommandLine(Buffer.alloc(0))
+  assert.equal(empty.code, 'ARGV_FRAMING')
+  assert.equal(empty.cmdlineBytes, 0)
+  assert.equal(empty.trailingByte, null)
   assert.deepEqual(parseLinuxCommandLine(Buffer.from('\0child\0')), { kind: 'ok', argv: ['', 'child'] })
 })
 
@@ -293,6 +305,95 @@ test('global product scans exclude unrelated unavailable argv paths but retain p
     candidate.envMap.delete('DSH_HOME')
     assert.equal(publicAdmissionDisposition(admitPublicObservation(candidate, expected)), 'unknown')
   }
+})
+
+test('start-time baseline and executable prefilter exclude unrelated processes and fail closed on missing facts', () => {
+  const linuxBaseline = processStartFacts({ platform: 'linux', startTicks: '1000' })
+  assert.deepEqual(linuxBaseline, { platform: 'linux', ticks: '1000' })
+  assert.equal(startedBeforeBaseline({ platform: 'linux', startTicks: '999' }, linuxBaseline), true)
+  assert.equal(startedBeforeBaseline({ platform: 'linux', startTicks: '1000' }, linuxBaseline), false)
+  assert.equal(startedBeforeBaseline({ platform: 'linux', startTicks: '1001' }, linuxBaseline), false)
+  assert.equal(startedBeforeBaseline({ platform: 'linux' }, linuxBaseline), false)
+
+  const darwinBaseline = processStartFacts({ platform: 'darwin', startSec: '1700000000', startUsec: '500' })
+  assert.equal(startedBeforeBaseline({ platform: 'darwin', startSec: '1700000000', startUsec: '499' }, darwinBaseline), true)
+  assert.equal(startedBeforeBaseline({ platform: 'darwin', startSec: '1700000000', startUsec: '500' }, darwinBaseline), false)
+  assert.equal(startedBeforeBaseline({ platform: 'darwin' }, darwinBaseline), false)
+  assert.equal(startedBeforeBaseline({ platform: 'linux', startTicks: '1' }, darwinBaseline), false)
+  assert.equal(startedBeforeBaseline({ platform: 'darwin', startSec: '1', startUsec: '0' }, undefined), false)
+
+  assert.equal(publicExecutableMatches('/usr/bin/node', '/usr/bin/node'), true)
+  assert.equal(publicExecutableMatches('/usr/bin/bash', '/usr/bin/node'), false)
+  assert.equal(publicExecutableMatches('', '/usr/bin/node'), undefined)
+  assert.equal(publicExecutableMatches(undefined, '/usr/bin/node'), undefined)
+
+  assert.equal(
+    formatUnknownProcessDiagnostic('ARGV_FRAMING', {
+      state: 'S',
+      ppid: 1,
+      pgid: 10964,
+      comm: 'node',
+      cmdlineBytes: 0,
+      trailingByte: null,
+      secret: 'must-not-appear',
+    }),
+    'ARGV_FRAMING; state=S; ppid=1; pgid=10964; comm=node; cmdlineBytes=0; trailingByte=null',
+  )
+})
+
+test('global candidate evaluation treats executable as positive-exclusion only and falls through to argv on unknown exe', () => {
+  const unexpectedReadArgv = () => {
+    assert.fail('readArgv must not run after exe proves gone or non-target')
+  }
+  assert.deepEqual(evaluatePublicGlobalCandidate({
+    executable: { kind: 'gone' },
+    expectedExecutable: '/usr/bin/node',
+    readArgv: unexpectedReadArgv,
+    entry: REAL_ENTRY,
+    role: 'local-host.mjs',
+  }), { kind: 'gone' })
+  assert.deepEqual(evaluatePublicGlobalCandidate({
+    executable: { kind: 'ok', executable: '/usr/bin/bash' },
+    expectedExecutable: '/usr/bin/node',
+    readArgv: unexpectedReadArgv,
+    entry: REAL_ENTRY,
+    role: 'local-host.mjs',
+  }), { kind: 'not-target' })
+
+  const exeDenied = { kind: 'unknown', code: 'ACCESS_DENIED', errno: 'EACCES' }
+  assert.equal(evaluatePublicGlobalCandidate({
+    executable: exeDenied,
+    expectedExecutable: '/usr/bin/node',
+    readArgv: () => ({ kind: 'ok', entry: null, argv: ['python3', '-c', 'pass'] }),
+    entry: REAL_ENTRY,
+    role: 'local-host.mjs',
+  }).kind, 'not-target')
+  assert.equal(evaluatePublicGlobalCandidate({
+    executable: exeDenied,
+    expectedExecutable: '/usr/bin/node',
+    readArgv: () => ({ kind: 'gone' }),
+    entry: REAL_ENTRY,
+    role: 'local-host.mjs',
+  }).kind, 'gone')
+
+  const unknownArgv = evaluatePublicGlobalCandidate({
+    executable: exeDenied,
+    expectedExecutable: '/usr/bin/node',
+    readArgv: () => ({ kind: 'unknown', code: 'ARGV_FRAMING', cmdlineBytes: 0, trailingByte: null }),
+    entry: REAL_ENTRY,
+    role: 'local-host.mjs',
+  })
+  assert.equal(unknownArgv.kind, 'unknown')
+  assert.equal(unknownArgv.argv.code, 'ARGV_FRAMING')
+
+  const plausible = evaluatePublicGlobalCandidate({
+    executable: exeDenied,
+    expectedExecutable: '/usr/bin/node',
+    readArgv: () => ({ kind: 'ok', entry: REAL_ENTRY, argv: ['/usr/bin/node', REAL_ENTRY] }),
+    entry: REAL_ENTRY,
+    role: 'local-host.mjs',
+  })
+  assert.equal(plausible.kind, 'candidate')
 })
 
 
