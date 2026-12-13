@@ -252,7 +252,7 @@ The internal split-process entry is one Host process plus zero or more Client
 processes from ONE installed npm package. The Host lifetime is independent of
 Client attachment and may continue with zero active Clients. The local Host
 transport is supported on Linux, macOS and Windows for interactive Clients.
-On Windows the supported domain is native Windows 11 x64, an ordinary user and
+On Windows the supported domain is native Windows x64, an ordinary user and
 an ordinary local fixed-NTFS profile path; the same independent Host,
 management plane, official Web frontend and ACP ingress (the same profile-scoped
 local endpoint, a native Named Pipe) are available. Plain `daemon install`

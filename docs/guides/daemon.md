@@ -1,7 +1,7 @@
 # Run dsh-pi-tui in daemon mode
 
 Daemon mode gives one DSH Profile an independently running local Host and, on
-Linux, macOS and native Windows 11 x64, a terminal Client that attaches to it.
+Linux, macOS and native Windows x64, a terminal Client that attaches to it.
 The Host can keep sessions and turns alive after the terminal Client
 disconnects. It is a **local** mode, not a remote-network login or a second
 session authority. On Windows the supported domain is an ordinary (non-elevated)
