@@ -19,8 +19,7 @@
  * Direct owner, Screen trust port and Terminal bytes.
  *
  * What it does NOT prove: that Windows Terminal renders those bytes (that is the
- * WT+WSL GUI evidence) or that the packed entry reaches this code (that is
- * `sixel-packaged-path.test.ts`).
+ * WT+WSL GUI evidence) or that the packed entry reaches this code.
  *
  * PRODUCTION PREREQUISITES REPRODUCED
  * - real TuiApp creates its OWN DirectSixelGraphics and mounts its Screen/Workspace
