@@ -9,15 +9,53 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.6.0] - 2026-12-13
 
+### Compatibility and upgrade
+
+0.6.0 requires Node.js ≥24.9.0 and DSH `>=0.2.2-rc.3 <0.2.3-0`. The recommended exact pairing is DSH **0.2.2-rc.5**.
+
+**Important: this release is incompatible with DSH 0.2.3 and newer versions, including prereleases. Do not upgrade DSH independently to the latest version. DSH 0.2.2-rc.2 and older versions are also unsupported.**
+
+The internal Host/Client protocol is now `dsh-pi-tui/local/3`, incompatible with an old `local/2` Host. Finish in-flight Turns and Jobs, back up the Profile and needed data, and explicitly stop the old Host with its matching CLI before installing the new release. A new Client never automatically stops or replaces an incompatible Host. If the package has already been updated, follow the controlled stop/restart procedure in the Daemon guide. Changing DSH runtime is not a hot upgrade.
+
+```sh
+dsh --profile pi-tui daemon stop
+```
+
+```sh
+npm install -g --allow-scripts=@deepseek-ai/dsh-subprocess-local,koffi,node-pty @deepseek-ai/dsh@0.2.2-rc.5
+dsh plugin --profile pi-tui -- add @xmoon76/dsh-pi-tui@0.6.0
+dsh --profile pi-tui
+```
+
+Historical compatible pairings: `@deepseek-ai/dsh@0.2.2-rc.1` + `@xmoon76/dsh-pi-tui@0.5.6`; `@deepseek-ai/dsh@0.2.1-rc.5` + `@xmoon76/dsh-pi-tui@0.5.5`. In-place rollback across DSH data versions is not guaranteed.
+
+Direct remains available explicitly with `DSH_PI_TUI_BACKEND=direct dsh --profile pi-tui` (PowerShell: `$env:DSH_PI_TUI_BACKEND='direct'; dsh --profile pi-tui`) or `/settings → Host → Backend`; the environment override takes precedence over the Profile setting without saving it. The POSIX command prefix applies only to that invocation; the PowerShell assignment persists in the current shell, so run `Remove-Item Env:DSH_PI_TUI_BACKEND` or close that shell before returning to the Profile setting or default. If a Host still owns the Session, follow existing Writer and Host management rules for safe release rather than forcing ownership. Direct is planned for retirement and may be removed in the next release; this is not a promise of removal. The Daemon default does not automatically enable Web or ACP.
+
 ### Added
 
-- **Daemon by default and first-run guidance:** Linux, macOS and supported native Windows 11 x64 installations now start an independent Host when no backend is explicitly selected. Eligible ordinary cold launches offer a lightweight runtime choice; Later saves nothing. Existing explicit Direct users receive a one-time migration recommendation and can confirm Direct or switch to Daemon. Confirmed choices are not prompted repeatedly; existing explicit USER Daemon configurations start silently. A verified backend change requests safe exit and applies on the next launch, without a hot switch or automatic Host stop.
+#### Daemon by default
+
+- **Daemon by default and first-run guidance:** Linux, macOS and Windows now start an independent Host when no backend is explicitly selected. Eligible ordinary cold launches offer a lightweight runtime choice; Later saves nothing. Existing explicit Direct users receive a one-time migration recommendation and can confirm Direct or switch to Daemon. Confirmed choices are not prompted repeatedly; existing explicit USER Daemon configurations start silently. A verified backend change requests safe exit and applies on the next launch, without a hot switch or automatic Host stop.
 - **Unified Daemon setup:** `/settings → Host → Backend` offers optional service setup. Linux supports user-service installation and explicit login enablement; macOS offers login startup and recovery after abnormal exit; Windows registers a current ordinary user's login-only task, not a Windows Service or crash-recovery supervisor. Keep current setup and Later are available. Actual management outcomes and Linger guidance are shown without enabling Linger or automatically migrating, stopping or starting an existing Host.
-- **Session Browser archive and Pin/Unpin:** archive, unarchive, pin and unpin Sessions. Archived Sessions remain visible and read-only.
+#### Session Browser
+
+- **Session Browser archive and Pin/Unpin:** archive, unarchive, pin and unpin Sessions. Archived Sessions are read-only and can be shown or hidden using the archive filter.
 - **Selected Rename in the Session Browser:** choose Rename in a Session's Actions to edit and save that exact Session's title. The current Session reuses the existing writer admission; a cold Direct Session is told to Open first and is never implicitly opened; archived, migration-required, unknown-format and stale targets write nothing. A failed save is never retried automatically, and an unknown outcome is reported truthfully.
 - **Selected Fork in the Session Browser:** choose Fork in a Session's Actions to create a new independent Session from the selected Session's latest completed turn and report its full Session id in the original list. The current Session, draft, working queue and Workspace next intent stay unchanged; the child is never opened automatically and still requires an explicit Open. Available in Direct and Daemon modes; archived, migration-required or stale targets create nothing.
 - **Workspace management in the Session Browser:** select a registered Workspace folder and press F3 to rename it, move it up/down or remove it. Rename changes only the title; Move steps through the real Host order (the Current/Next shown-first promotion is not the Host order); Remove deletes only the registration, never its directory, files or Sessions, and stops no running task. Removing the Workspace chosen for the next new Session clears that choice to unselected.
 - **Session Browser views:** Workspace, Tree and Flat grouping, Activity/Updated sorting, and Hide/Show/Only archive filtering. These preferences are Client-local and do not write Host configuration.
+
+#### Native Client API
+
+- **Windows support:** `@xmoon76/dsh-pi-tui/native-client` now supports Windows x64, alongside Linux/macOS, attaching to a local Daemon Host with the same official Session capabilities. Supports Windows Host identity verification and native absolute working directories.
+- **Commands and subagent interaction:** Host commands with image/file attachments, and text, image and cancellation requests for native subagents (file attachments are not supported for subagents).
+- **Prompt request tracking:** obtain the Request ID before submission and use `resolvePrompt` to read the outcome for an ordinary Session; receiving an ID does not mean the Host accepted the request.
+- **Files, attachments and Jobs:** read files and image attachments without opening a Session; follow incremental Job output and request a stop.
+- **Workspaces and settings:** create Sessions by Host working directory, archive/unarchive Sessions, and read or change Subagent model-selection settings for future new Sessions.
+- **Session-scoped extensions:** System Prompt append and stdio / Streamable HTTP MCP Servers share Host resource management with ACP without changing global Profile configuration.
+- **Subscription and API changes:** improved live state, history synchronization and connection invalidation. Existing APIs including Session subscriptions, Prompt resolution, Workspace return shapes and command outcomes have changed; see the [Native Client guide](docs/guides/native-client.md).
+
+Native Client requires Node.js 24.x (≥24.9.0) and exactly DSH 0.2.2-rc.5. It attaches only to an already running same-user local Host and does not start it.
 
 ### Changed
 
@@ -34,24 +72,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Fullscreen drag-copy omits layout padding and soft wraps while preserving real line breaks and code indentation. Fixed Windows Unicode clipboard corruption and unintended addition or removal of trailing line breaks in Windows/WSL, macOS and Wayland plain-text paste paths.
 - Fixed a sessionless Daemon Client failing to exit or show whole-Host stop confirmation after saving Daemon→Direct; restored visible Remote results for `/preset` queries and changes, `/copy`, and `/yolo`.
 - Fixed rewind borrowing the next Turn's human prompt when the selected Turn has only non-human messages, and a Preset observation leak when Session opening is cancelled.
-- Fixed unreadable folded plan text during Regular-mode plan review, Footer navigation after modal dismissal, and inaccurate Task Quick Down keybinding guidance.
+- Fixed unreadable folded plan text during Regular-mode plan review, Footer navigation failing to reopen the model picker after dismissal or allowing unintended clicks while the save-location dialog is open, and inaccurate Task Quick Down keybinding guidance.
 - Fixed Linux Host-discovery classification during process-exit races and macOS Native Client identity reads with an explicit DSH installation anchor.
-
-### Compatibility and upgrade
-
-0.6.0 requires Node.js ≥24.9.0 and DSH `>=0.2.2-rc.3 <0.2.3-0`; the recommended exact pairing is DSH 0.2.2-rc.5. DSH 0.2.3 and later lines, including prereleases, are not supported by this release.
-
-```sh
-npm install -g --allow-scripts=@deepseek-ai/dsh-subprocess-local,koffi,node-pty @deepseek-ai/dsh@0.2.2-rc.5
-dsh plugin --profile pi-tui -- add @xmoon76/dsh-pi-tui@0.6.0
-dsh --profile pi-tui
-```
-
-The internal Host/Client protocol is now `dsh-pi-tui/local/3`, incompatible with an old `local/2` Host. Finish in-flight Turns and Jobs, back up the Profile and needed data, and explicitly stop the old Host with its matching CLI before installing the new release. A new Client never automatically stops or replaces an incompatible Host. If the package has already been updated, follow the controlled stop/restart procedure in the Daemon guide. Changing DSH runtime is not a hot upgrade.
-
-Direct remains available explicitly with `DSH_PI_TUI_BACKEND=direct dsh --profile pi-tui` (PowerShell: `$env:DSH_PI_TUI_BACKEND='direct'; dsh --profile pi-tui`) or `/settings → Host → Backend`; the environment override takes precedence over the Profile setting without saving it. The POSIX command prefix applies only to that invocation; the PowerShell assignment persists in the current shell, so run `Remove-Item Env:DSH_PI_TUI_BACKEND` or close that shell before returning to the Profile setting or default. If a Host still owns the Session, follow existing Writer and Host management rules for safe release rather than forcing ownership. Direct is planned for retirement and may be removed in the next release; this is not a promise of removal. The Daemon default does not automatically enable Web or ACP.
-
-Historical compatible pairings: `@deepseek-ai/dsh@0.2.2-rc.1` + `@xmoon76/dsh-pi-tui@0.5.6`; `@deepseek-ai/dsh@0.2.1-rc.5` + `@xmoon76/dsh-pi-tui@0.5.5`. In-place rollback across DSH data versions is not guaranteed.
 
 ## [0.5.9] - 2026-12-01
 
