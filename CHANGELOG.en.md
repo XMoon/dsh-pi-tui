@@ -33,6 +33,10 @@ Direct remains available explicitly with `DSH_PI_TUI_BACKEND=direct dsh --profil
 
 ### Added
 
+#### Companion CLI: dsh-pi-ctl
+
+- **Management and agent automation:** an independently installed companion for Linux, macOS and Windows x64. Manage and observe Sessions, submit prompts and handle live interactions through the same local Daemon Host without another Agent Runtime. Companion version: [dsh-pi-ctl 0.1.0](https://github.com/XMoon/dsh-pi-ctl/releases/tag/v0.1.0) ([project and release status](https://github.com/XMoon/dsh-pi-ctl)).
+
 #### Daemon by default
 
 - **Daemon by default and first-run guidance:** Linux, macOS and Windows now start an independent Host when no backend is explicitly selected. Eligible ordinary cold launches offer a lightweight runtime choice; Later saves nothing. Existing explicit Direct users receive a one-time migration recommendation and can confirm Direct or switch to Daemon. Confirmed choices are not prompted repeatedly; existing explicit USER Daemon configurations start silently. A verified backend change requests safe exit and applies on the next launch, without a hot switch or automatic Host stop.

@@ -33,6 +33,10 @@ Direct 仍可通过 `DSH_PI_TUI_BACKEND=direct dsh --profile pi-tui`（PowerShel
 
 ### 新增
 
+#### 配套 CLI：dsh-pi-ctl
+
+- **命令行管理与 Agent 自动化**：独立安装的配套工具，支持 Linux、macOS 和 Windows x64；通过同一本地 Daemon Host 管理及观察 Session、投递消息和处理实时交互，无需另一套 Agent Runtime。配套版本：[dsh-pi-ctl 0.1.0](https://github.com/XMoon/dsh-pi-ctl/releases/tag/v0.1.0)（[项目与发布状态](https://github.com/XMoon/dsh-pi-ctl)）。
+
 #### Daemon 成为默认运行模式
 
 - **Daemon 默认启动与首次引导**：Linux、macOS 和 Windows 在没有显式 Backend 选择时默认启动独立 Host。符合条件的普通冷启动通过轻量提示让用户选择运行方式；选择 Later 不保存决定。既有显式 Direct 用户会获得一次迁移提醒，可确认保留 Direct 或切换至 Daemon。确认后的选择不会反复提示；既有显式 USER Daemon 配置正常启动时不自动弹出该引导。切换在保存验证后安全退出，下一次启动生效，不自动热切换或停止 Host。

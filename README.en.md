@@ -59,6 +59,19 @@ dsh plugin --profile pi-tui -- add @xmoon76/dsh-pi-tui@next
 dsh --profile pi-tui
 ~~~
 
+## Companion CLI: management and agent automation
+
+[dsh-pi-ctl](https://github.com/XMoon/dsh-pi-ctl) is an optional, independently installed CLI for everyday management, shell scripts and AI agents.
+It supports launching, installing and upgrading PiTUI, Daemon management, Session queries and prompt submission, live observation and explicit live Question / Approval interaction.
+Native commands attach to an existing same-user local Daemon Host and share Sessions with the TUI without installing another Agent Runtime.
+
+Supports Linux, macOS and Windows x64. The recommended pairing for CTL 0.1.0 is PiTUI 0.6.0 + DSH `0.2.2-rc.5`; see the companion project for compatibility details and usage.
+
+~~~sh
+npm install -g @xmoon76/dsh-pi-ctl
+dsh-pi-ctl --help
+~~~
+
 ## Features
 
 ### Agents, tasks and sessions
