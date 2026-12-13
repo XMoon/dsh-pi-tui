@@ -512,7 +512,13 @@ async function loadPublicObservation(receipt) {
       listMembers: identity.listKernelGroupMembers,
     },
   })
-  publicObservationCache = { anchor, observation }
+  publicObservationCache = {
+    anchor,
+    observation,
+    publicNamedEntryCandidate: seam.publicNamedEntryCandidate,
+    publicExecutableMatches: seam.publicExecutableMatches,
+    formatUnknownProcessDiagnostic: seam.formatUnknownProcessDiagnostic,
+  }
   return observation
 }
 
@@ -1034,9 +1040,14 @@ function launchctlPrintExitStatus(uid, label) {
 }
 
 function probeStartFacts(identity) {
-  if (identity?.platform === 'linux') return { platform: 'linux', ticks: String(identity.startTicks) }
+  if (identity?.platform === 'linux') {
+    const ticks = identity.startTicks ?? identity.starttime
+    return typeof ticks === 'string' && /^\d+$/u.test(ticks) ? { platform: 'linux', ticks } : undefined
+  }
   if (identity?.platform === 'darwin') {
-    return { platform: 'darwin', sec: String(identity.startSec), usec: String(identity.startUsec) }
+    return typeof identity.startSec === 'string' && /^\d+$/u.test(identity.startSec)
+      && typeof identity.startUsec === 'string' && /^\d+$/u.test(identity.startUsec)
+      ? { platform: 'darwin', sec: identity.startSec, usec: identity.startUsec } : undefined
   }
   return undefined
 }
@@ -1148,6 +1159,10 @@ async function assertCrossHomeProbeTerminal(receipt, kernel, observation) {
   if (all.kind !== 'ok') fail(`cross-home probe: the alias scan cannot enumerate processes (${String(all.code ?? 'unknown')})`)
   const uid = typeof process.getuid === 'function' ? process.getuid() : undefined
   const entry = crossHomeExpectedEntry ?? realpathSync(receipt.installation.entries.host)
+  const expectedExe = obs.canonicalEntry(receipt.installation?.dshInvocation?.[0] ?? process.execPath)
+  const seamHelpers = publicObservationCache ?? await import('./split-public-process-observation.mjs')
+  const formatDiag = (code, detail) => seamHelpers.formatUnknownProcessDiagnostic
+    ? seamHelpers.formatUnknownProcessDiagnostic(code, detail) : String(code)
   const failUnknown = (pid, code) => {
     let identity
     try {
@@ -1166,18 +1181,27 @@ async function assertCrossHomeProbeTerminal(receipt, kernel, observation) {
     const basic = obs.basic(pid)
     if (basic.kind === 'gone') continue
     if (basic.kind !== 'ok') {
-      failUnknown(pid, basic.code ?? 'BASIC_UNKNOWN')
+      failUnknown(pid, formatDiag(basic.code ?? 'BASIC_UNKNOWN', basic))
       continue
     }
     if (uid !== undefined && basic.uid !== uid) continue
     if (basic.pgid !== pid) continue
-    const argv = obs.argvEntry(pid)
-    if (argv.kind === 'gone') continue
-    if (argv.kind !== 'ok') {
-      failUnknown(pid, argv.code ?? 'ARGV_UNKNOWN')
+    if (probeStartedBefore(basic, crossHomeProducerStart)) continue
+    const exe = obs.executable(pid)
+    if (exe.kind === 'gone') continue
+    if (exe.kind !== 'ok') {
+      failUnknown(pid, formatDiag(exe.code ?? 'EXE_UNKNOWN', { ...basic, ...exe }))
       continue
     }
-    if (argv.entry !== entry) continue
+    if (seamHelpers.publicExecutableMatches(exe.executable, expectedExe) === false) continue
+    const argv = obs.argvEntry(pid)
+    if (argv.kind === 'gone') continue
+    const candidate = seamHelpers.publicNamedEntryCandidate(argv, entry, 'local-host.mjs')
+    if (candidate === undefined) {
+      failUnknown(pid, formatDiag(argv.code ?? 'ARGV_UNKNOWN', { ...basic, ...argv }))
+      continue
+    }
+    if (!candidate) continue
     const captured = obs.capture(pid, {
       entry,
       home: row.aliasHome,
@@ -1190,7 +1214,7 @@ async function assertCrossHomeProbeTerminal(receipt, kernel, observation) {
     if (captured.kind === 'captured') fail(`cross-home probe: a live alias Host candidate remains: ${String(pid)}`)
     if (captured.kind === 'gone') continue
     if (captured.kind === 'unknown') {
-      failUnknown(pid, captured.code ?? 'CAPTURE_UNKNOWN')
+      failUnknown(pid, formatDiag(captured.code ?? 'CAPTURE_UNKNOWN', { ...basic, ...captured }))
       continue
     }
     const foreign = captured.reason === 'dsh-home-mismatch'
