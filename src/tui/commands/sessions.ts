@@ -205,6 +205,10 @@ export function createSessionCommands(deps: SessionCommandDeps): SessionCommandR
     disposed: boolean
     /** Per-open dedupe of the one notice each snapshot fact may surface. */
     lastNotice: string | undefined
+    /** True after an explicit foreground action on this open (e.g. a refused
+     *  resume) wrote to `app.notify`, so a late background search/projection
+     *  error cannot overwrite it; reset when the user edits the query. */
+    actionNoticeActive: boolean
   }
 
   /** The ONE PiTUI Session Workspace presentation (M5-U-C). It owns the
@@ -272,6 +276,9 @@ export function createSessionCommands(deps: SessionCommandDeps): SessionCommandR
       }
       if (open.lastNotice === key) return
       open.lastNotice = key
+      // Background search/projection errors already paint in the panel's own
+      // status row; do not overwrite a foreground action notice in `app.notify`.
+      if (open.actionNoticeActive) return
       app.notify(text, kind)
     }
 
@@ -290,6 +297,7 @@ export function createSessionCommands(deps: SessionCommandDeps): SessionCommandR
         workspaceRevision: -1,
         disposed: false,
         lastNotice: undefined,
+        actionNoticeActive: false,
       }
       // The lease is the ONLY physical owner. A refused lease throws here,
       // BEFORE any Workspace follow or Host list starts; the read owner retires
@@ -297,6 +305,7 @@ export function createSessionCommands(deps: SessionCommandDeps): SessionCommandR
       const handle = app.openSessionWorkspace({
         subject,
         onQueryChange: (raw) => {
+          state.actionNoticeActive = false
           if (!state.disposed) request.onQueryChange(raw)
         },
         onResume: (sessionId) => {
@@ -446,7 +455,10 @@ export function createSessionCommands(deps: SessionCommandDeps): SessionCommandR
 
     return {
       open,
-      notify: (message, kind) => { app.notify(message, kind) },
+      notify: (message, kind) => {
+        if (active !== undefined && !active.disposed) active.actionNoticeActive = true
+        app.notify(message, kind)
+      },
     }
   }
 

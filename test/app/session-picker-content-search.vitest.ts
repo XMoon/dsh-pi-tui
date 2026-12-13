@@ -394,7 +394,7 @@ test('a provider failure keeps the local rows and the workspace open', async (t)
   assert.ok(view.includes('alpha'), 'local rows must survive a provider failure')
 })
 
-test('a delayed content-search failure after a refused resume stays within the 44x20 notice row', async (t) => {
+test('a delayed content-search failure after a refused resume stays within 44x20 without clobbering the resume refusal', async (t) => {
   let rejectSearch!: (error: unknown) => void
   const hostilePath = `/tmp/${'long-directory-'.repeat(12)}(archive)/session.v4.jsonl.zstd`
   const searchError = `session "session-alpha" contains event type "unknown/custom-event" (seq 0) not marked ignorable; refusing to interpret the log (raw log: ${hostilePath})`
@@ -414,18 +414,21 @@ test('a delayed content-search failure after a refused resume stays within the 4
   assert.deepEqual(h.switched, ['session-alpha'], 'the refused row was the only attempted Session open')
 
   rejectSearch(new Error(searchError))
-  await waitUntil(() => h.notices.some(notice => notice.text.startsWith('unknown event ')))
-  const notice = h.notices.find(entry => entry.text.startsWith('unknown event '))!
-  assert.equal(notice.kind, 'error', 'the provider failure keeps its error classification')
-  assert.equal(notice.text, 'unknown event unknown/custom-event', 'the parser reason stays visible')
-  assert.ok(visibleWidth(notice.text) <= 40, `the error notice fits the 44-column content row: ${notice.text}`)
-  assert.ok(!notice.text.includes(hostilePath), 'the raw-log path is omitted from the visible projection')
+  const expectedSearchStatus = 'unknown event unknown/custom-event'
+  await waitUntil(() => h.view().includes(expectedSearchStatus))
+  assert.equal(h.app.notifyTextForTest(), 'the selected Session refused this open',
+    'a late background search failure must not overwrite the foreground resume refusal in the app notice slot')
+  assert.ok(!h.notices.some(notice => notice.text.startsWith('unknown event ')),
+    'background search failure must not emit a replacing app.notify over an active action notice')
+  assert.ok(visibleWidth(expectedSearchStatus) <= 40, `the error status fits the 44-column content row: ${expectedSearchStatus}`)
+  assert.ok(!expectedSearchStatus.includes(hostilePath), 'the raw-log path is omitted from the visible projection')
   assert.ok(h.diagnostics.some(line => line.includes(searchError)),
     'the full parser error and raw-log path remain in diagnostics')
-  await waitUntil(() => h.view().includes(notice.text))
   const painted = h.view()
-  assert.equal(painted.split('\n').filter(line => line.includes(notice.text)).length, 1,
-    'the identical panel status and transient notice paint only once')
+  assert.equal(painted.split('\n').filter(line => line.includes(expectedSearchStatus)).length, 1,
+    'the bounded search error paints once in the panel status row')
+  assert.ok(painted.includes('the selected Session refused'),
+    `the foreground resume refusal remains visible on screen:\n${painted}`)
   assert.ok(hostilePath.includes('(archive)'), 'the input includes a legal parenthesized path')
   assert.ok(h.view().includes('Search all workspaces'), 'the refused resume keeps the same search workspace open')
   assert.ok(h.view().includes('alpha'), 'the listed Session row remains visible after the delayed search failure')
