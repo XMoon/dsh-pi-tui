@@ -115,7 +115,7 @@ through the same gate).
 
 On top of the gate, ordinary session transitions share ONE transaction shape
 (`runner.transitionTo`), whose phase order — fixed in `src/app/session/transition.ts`
-(`runTransitionTo`, unit-tested) — is the whole point:
+(`runTransitionTo`, exercised through the Session runtime) — is the whole point:
 
 1. QUIESCE OLD — a `stop-and-quiesce` backend runs `old.whenIdle()` then the
    FINAL flush; a `detach-client` backend runs neither (the Host Turn it is
@@ -1095,7 +1095,7 @@ seconds on a silent no-feedback UI, and its one-time force-through token
 invited exactly the double-write it existed to prevent. With the old guard
 gone, the single-writer boundary is the DSH `SessionWriteLease`, and the
 submit hot path performs ZERO persistence work (a runner-level test pins
-this: `test/app/submit-hot-path.test.ts`). The web surface and other
+this: `test/app/submit-hot-path.vitest.ts`). The web surface and other
 pre-baseline TUIs are out of scope by design — they are not part of this
 project's ownership model.
 
@@ -1120,4 +1120,4 @@ the claim; a constructed app never touches the global keybindings.
 
 Authority: `src/tui/process-slot.ts` (`claimProcessTuiSlot`,
 `releaseProcessTuiSlot`) + `TuiApp.start/stop/dispose`.
-Proof: `test/tui/process-tui-slot.test.ts`.
+Proof: `test/tui/process-tui-slot.vitest.ts`.

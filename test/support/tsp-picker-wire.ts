@@ -315,7 +315,8 @@ export function scrollOps(pane: TspPane): Array<{ readonly id: string; readonly 
   return out
 }
 
-const sf = (pane: TspPane): string => pane.frames().at(-1)!.sf
+/** The live surface id of the pane (the address every event must carry). */
+export const sf = (pane: TspPane): string => pane.frames().at(-1)!.sf
 
 /** Send one picker action-bar action (the pane does this when its action bar is used). */
 export function sendAction(pane: TspPane, act: string, value?: string, id = pickerNode(pane)?.id): void {

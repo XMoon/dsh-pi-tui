@@ -195,6 +195,9 @@ function stateParts(row: SessionBrowserRow, fact: SessionWorkspaceRowFact | unde
     const status = workspaceRowStatusLabel(fact)
     if (status === 'Pending · not actionable here') parts.push('Pending unverified')
     else if (status !== '') parts.push(status)
+    // SB-4A: the SAME proven pin fact the row paints, expressed inside the
+    // existing status summary (no separate group or duplicate label).
+    if (fact.pin === 'pinned') parts.push('Pinned')
   }
   if (row.formatStatus === 'migration-required') parts.push('Migration required')
   return parts

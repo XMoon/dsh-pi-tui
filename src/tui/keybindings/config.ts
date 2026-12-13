@@ -118,7 +118,7 @@ export function isPlainPrintableKey(key: KeyId): boolean {
  * SAME canonical key ids — a plugin registration on ctrl+i would
  * otherwise resolve in the EffectiveKeymap but never match the router's
  * normalized plugin lookup (\t normalizes to `tab`, not `ctrl+i`). */
-export const TERMINAL_AMBIGUOUS_KEY_IDS: ReadonlySet<string> = new Set(
+const TERMINAL_AMBIGUOUS_KEY_IDS: ReadonlySet<string> = new Set(
   ['ctrl+[', 'ctrl+j', 'ctrl+m', 'ctrl+i', 'ctrl+h', 'ctrl+_', 'ctrl+-', 'ctrl+backspace'].map(key => canonicalizeKeyId(key as KeyId)),
 )
 

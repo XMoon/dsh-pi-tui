@@ -11,11 +11,12 @@
  */
 
 import { ReasoningEffortId } from '@deepseek-ai/dsh-llm'
-import { CommandDefinitionId, type CommandResult } from '@deepseek-ai/dsh-commands'
+import type { CommandResult } from '@deepseek-ai/dsh-commands'
 import type { TuiApp } from '../../tui-app.ts'
 import type { SessionScope } from '../../app/session/scope.ts'
 import { TransitionInProgressError } from '../../app/session/operation-barrier.ts'
 import { SessionScopeSupersededError } from '../../app/session/scope.ts'
+import { SessionArchivedAdmissionError, sessionArchivedAdmissionNotice, SESSION_ARCHIVED_NOTICE, SESSION_ARCHIVE_UNKNOWN_NOTICE } from '../../app/session/archive-admission.ts'
 import { isCancellation, runOwned, type OwnedTaskOptions } from '../../runtime/process/tasks.ts'
 import { safeErrorMessage } from '../../runtime/process/errors.ts'
 import type {
@@ -24,12 +25,13 @@ import type {
   ModelPickerTeamControl,
   ModelPresentation,
 } from '../../app/command/model-presentation.ts'
-import type {
-  PresetApplyOutcome,
-  PresetDefaultOutcome,
-  PresetDefaultSyncOutcome,
-  PresetPickerHandle,
-  PresetPresentation,
+import {
+  TUI_PRESET_COMMAND_DEFINITION_ID,
+  type PresetApplyOutcome,
+  type PresetDefaultOutcome,
+  type PresetDefaultSyncOutcome,
+  type PresetPickerHandle,
+  type PresetPresentation,
 } from '../../app/command/preset-presentation.ts'
 import { pituiModelPresentation } from '../pickers/model-presentation-pitui.ts'
 import { pituiPresetPresentation } from '../pickers/preset-presentation-pitui.ts'
@@ -71,6 +73,7 @@ type ModelCommandRunner = Pick<
   | 'updateWelcomeCard'
   | 'withSessionTransition'
   | 'withWriter'
+  | 'workspaceArchive'
 >
 
 export interface ModelCommandDeps {
@@ -81,7 +84,7 @@ export interface ModelCommandDeps {
   registerOne: RegisterOne
   recordCommandDraftDisposition: (commandId: string | undefined, disposition: 'restored' | 'suppressed') => void
   /**
-   * PR4-B2-A: the TSP-only CONFIRMED-SUCCESS notice (a no-op beside a PiTui
+   * PR4-B2-A: the card-less CONFIRMED-SUCCESS notice (a no-op beside a PiTui
    * command card). Refusal/cancellation/indeterminate outcomes keep their
    * existing owners, so no outcome is reported twice.
    */
@@ -121,13 +124,6 @@ export interface ModelCommandRegistrars {
 export function createModelCommands(deps: ModelCommandDeps): ModelCommandRegistrars {
   const { runner, app, registerOne, recordCommandDraftDisposition, notifyOutcome } = deps
   const { signal } = runner
-
-  /**
-   * The TUI-owned `/preset` command IDENTITY — the official
-   * discovery/presentation identity (0.1.6 `definitionId`), never an
-   * authorization fact.
-   */
-  const TUI_PRESET_COMMAND_DEFINITION_ID = CommandDefinitionId('@xmoon76/dsh-pi-tui/preset')
 
   // Operation ownership for `/model` (shared across handler invocations): a
   // newer selection supersedes an older one's pending-marker clear and error
@@ -382,6 +378,15 @@ export function createModelCommands(deps: ModelCommandDeps): ModelCommandRegistr
             // presenter retires its exact panel instead of stranding it.
             if (ownerLost()) return 'superseded'
             runner.setModelSelectionPending(undefined, token)
+            if (error instanceof SessionArchivedAdmissionError) {
+              // SB-3: a proven pre-dispatch archive refusal. Nothing was
+              // written; the notice states the archive fact and no retry is
+              // scheduled.
+              presentation.notify(sessionArchivedAdmissionNotice(error), 'info')
+              runner.refreshStatus()
+              runner.updateWelcomeCard()
+              return 'cancelled'
+            }
             // A transition fence is a proven pre-dispatch refusal; the write
             // may still be retried, so it must not surface as a failure.
             if (!(error instanceof TransitionInProgressError)) {
@@ -530,7 +535,10 @@ export function createModelCommands(deps: ModelCommandDeps): ModelCommandRegistr
                         () => teamModePort.setEnabled(sessionId, enabled, runner.signal),
                       )
                     } catch (error) {
-                      // Both refusals are proven pre-dispatch: nothing was sent.
+                      // All three refusals are proven pre-dispatch: nothing was sent.
+                      if (error instanceof SessionArchivedAdmissionError) {
+                        return { kind: 'cancelled', reason: sessionArchivedAdmissionNotice(error) }
+                      }
                       if (error instanceof TransitionInProgressError) {
                         return { kind: 'cancelled', reason: 'another Session operation is in progress; try again' }
                       }
@@ -670,6 +678,17 @@ export function createModelCommands(deps: ModelCommandDeps): ModelCommandRegistr
       description: 'Switch to danger-full-access (alias of /permission danger-full-access)',
       handler: async () => {
         const scope = await runner.requireLiveSessionScope()
+        // SB-3: the permission switch is a targeted Host write; an archived or
+        // unprovable Session refuses it before any dispatch.
+        const archive = runner.workspaceArchive?.archiveState(scope.sessionId) ?? 'current'
+        if (archive !== 'current') {
+          return {
+            kind: 'error' as const,
+            text: archive === 'archived'
+              ? 'Session archived — resolve or unarchive'
+              : 'Session archive state is unknown — reopen the Session to continue',
+          }
+        }
         // The permission switch is a CONFIG semantic operation (migration
         // M1.9): the Direct adapter still executes the OFFICIAL command line
         // (sandbox + live approval writer + the injected policy-change model
@@ -679,10 +698,14 @@ export function createModelCommands(deps: ModelCommandDeps): ModelCommandRegistr
         // PR4-B2-A: every terminal branch keeps its ORIGINAL message — a
         // refused/superseded/unavailable/indeterminate result is never upgraded
         // to success and never triggers an automatic retry. Only the CONFIRMED
-        // apply is supplemented below through the TSP-only outcome notice; the
+        // apply is supplemented below through the card-less outcome notice; the
         // error branches keep their existing owner (the Direct command card)
         // and add no second Dock line.
         if (outcome.ownership === 'refused') {
+          // The pre-dispatch refusal carries its REAL reason: an archive
+          // admission refusal must not be reported as a moved Session.
+          if (outcome.reason === 'archived') return { kind: 'error', text: SESSION_ARCHIVED_NOTICE }
+          if (outcome.reason === 'archive-unknown') return { kind: 'error', text: SESSION_ARCHIVE_UNKNOWN_NOTICE }
           return { kind: 'error', text: 'the session changed before the permission preset could be applied — try again' }
         }
         if (outcome.ownership === 'superseded') {
@@ -727,9 +750,6 @@ export function createModelCommands(deps: ModelCommandDeps): ModelCommandRegistr
       input: { hint: '[status|<id>|default [<id>]]' },
       handler: async (invocation) => {
         const presets = runner.catalog.presets
-        if (!presets.available()) {
-          return { kind: 'error', text: 'agent presets unavailable in this deployment' }
-        }
         // The ONE presentation seam: the native TSP preset picker when the
         // mounted renderer installed one, otherwise the original PiTui overlay.
         // It is resolved per invocation and never dereferences an `app` on the
@@ -738,6 +758,12 @@ export function createModelCommands(deps: ModelCommandDeps): ModelCommandRegistr
         const native = deps.presetPresentation
         const presentation = native ?? pituiPresetPresentation(app)
         const notify = presentation.notify
+        const cardless = invocation.agent === undefined
+        if (!presets.available()) {
+          const text = 'agent presets unavailable in this deployment'
+          if (cardless && !invocation.signal.aborted && !runner.signal.aborted) notify(text, 'error')
+          return { kind: 'error', text }
+        }
         // EVERY `/preset` invocation owns the presentation surface: a newer one
         // retires whatever panel the previous invocation opened, while an
         // already-admitted Host write still settles through its own owner. The
@@ -761,6 +787,29 @@ export function createModelCommands(deps: ModelCommandDeps): ModelCommandRegistr
          */
         const notifyOwned = (text: string, kind: 'info' | 'error'): void => {
           if (surfaceToken === presetSurfaceToken) notify(text, kind)
+        }
+        const invocationScope = runner.captureSessionScope()
+        const current = (): boolean => surfaceToken === presetSurfaceToken
+          && !invocation.signal.aborted && !runner.signal.aborted
+          && runner.isSessionScopeCurrent(invocationScope)
+        const matched = invocation.rawInput.trim().match(/^(\S+)(?:\s+(.*))?$/)
+        const verb = matched?.[1] ?? ''
+        const rest = matched?.[2]?.trim() ?? ''
+        let standingNotice: string | undefined
+        const reportStandingNotice = (text: string): void => {
+          if (cardless && verb !== '') standingNotice = text
+          else notifyOwned(text, 'error')
+        }
+        const finish = (result: CommandResult): CommandResult => {
+          if (cardless && current() && result.text) {
+            notify(standingNotice === undefined ? result.text : `${result.text}; ${standingNotice}`,
+              result.kind === 'error' || standingNotice !== undefined ? 'error' : 'info')
+          }
+          return result
+        }
+        const refuse = (text: string, directNotice = false): CommandResult => {
+          if (!cardless && directNotice) notifyOwned(text, 'error')
+          return finish({ kind: 'error', text })
         }
         // The live composition is the runner's own read (Direct ownership);
         // the roster catalog the command surface needs is the port's. Every
@@ -859,9 +908,9 @@ export function createModelCommands(deps: ModelCommandDeps): ModelCommandRegistr
           if (runner.effectivePresetId === undefined) {
             try {
               const outcome = await runner.refreshStandingCatalog(id, 'preset')
-              if (outcome.kind === 'applied' && outcome.notice !== undefined) notifyOwned(outcome.notice, 'error')
+              if (outcome.kind === 'applied' && outcome.notice !== undefined) reportStandingNotice(outcome.notice)
             } catch (error) {
-              notifyOwned(`standing catalog refresh: ${presetErrorText(error)}`, 'error')
+              reportStandingNotice(`standing catalog refresh: ${presetErrorText(error)}`)
             }
           }
           return sync
@@ -881,13 +930,18 @@ export function createModelCommands(deps: ModelCommandDeps): ModelCommandRegistr
           if (sync.kind === 'failed') return `; current blank session was not switched: ${sync.message}`
           return ''
         }
-        const matched = invocation.rawInput.trim().match(/^(\S+)(?:\s+(.*))?$/)
-        const verb = matched?.[1] ?? ''
-        const rest = matched?.[2]?.trim() ?? ''
-        if (verb === 'status') {
-          // Re-read the live preset at use time: the roster await above must not
-          // let a stale capture describe the current Session.
-          return { kind: 'success', text: `preset: ${runner.currentPreset() ?? 'none'} · default: ${await displayedDefault()}` }
+        if (verb === 'status' || (verb === 'default' && rest === '')) {
+          if (verb === 'default' && !runner.config.presetDefault.available()) return refuse('settings service unavailable')
+          try {
+            const defaultId = await displayedDefault()
+            if (!current()) return { kind: 'success' }
+            return finish({ kind: 'success', text: verb === 'status'
+              ? `preset: ${runner.currentPreset() ?? 'none'} · default: ${defaultId}`
+              : `default preset: ${defaultId}` })
+          } catch (error) {
+            if (!current() || error instanceof SupersededReadError) return { kind: 'success' }
+            throw error
+          }
         }
         // Selecting swaps the composition; only a blank session may do so — a
         // started conversation's history was produced under its preset's tools.
@@ -942,7 +996,7 @@ export function createModelCommands(deps: ModelCommandDeps): ModelCommandRegistr
             const outcome = await runner.refreshStandingCatalog(resolved.id, 'preset')
             if (token !== presetOperationToken) return superseded()
             if (!ownerCurrent()) return superseded()
-            if (outcome.kind === 'applied' && outcome.notice !== undefined) notifyOwned(outcome.notice, 'error')
+            if (outcome.kind === 'applied' && outcome.notice !== undefined) reportStandingNotice(outcome.notice)
             return { kind: 'pending', preset: resolved.id }
           }
           // The live-session preset swap runs INSIDE the session-transition
@@ -959,6 +1013,26 @@ export function createModelCommands(deps: ModelCommandDeps): ModelCommandRegistr
               return Promise.resolve<OperationResult<{ readonly preset: string }>>({
                 ownership: 'superseded',
                 outcome: { kind: 'cancelled' },
+              })
+            }
+            // SB-3: the preset switch is a targeted Host write, so the archive
+            // fact is re-read INSIDE the transition gate and in the SAME
+            // synchronous stack as the real select dispatch. The gate may wait
+            // behind a transition, during which an exact-scope archive arrives
+            // (Direct especially); a pre-gate read would admit the dispatch to
+            // an archived owner. A refusal is a PROVEN no-dispatch, so it is
+            // not marked dispatched.
+            const archive = runner.workspaceArchive?.archiveState(sessionId) ?? 'current'
+            if (archive !== 'current') {
+              return Promise.resolve<OperationResult<{ readonly preset: string }>>({
+                ownership: 'current',
+                outcome: {
+                  kind: 'rejected',
+                  error: {
+                    code: 'session/archive-admission',
+                    message: sessionArchivedAdmissionNotice(new SessionArchivedAdmissionError(sessionId, archive)),
+                  },
+                },
               })
             }
             dispatched = true
@@ -1065,33 +1139,30 @@ export function createModelCommands(deps: ModelCommandDeps): ModelCommandRegistr
           return outcome
         }
         if (verb === 'default') {
-          if (!runner.config.presetDefault.available()) return { kind: 'error', text: 'settings service unavailable' }
-          if (rest === '') {
-            return { kind: 'success', text: `default preset: ${await displayedDefault()}` }
-          }
+          if (!runner.config.presetDefault.available()) return refuse('settings service unavailable')
           let sync: PresetDefaultSyncOutcome
           try {
             sync = await setPresetDefault(rest)
           } catch (error) {
-            return { kind: 'error', text: presetErrorText(error) }
+            return refuse(presetErrorText(error))
           }
           // The Config save is authoritative even when the optional blank-
           // Session switch fails; the typed result states both facts.
-          return { kind: 'success', text: `default preset set: ${rest}${defaultSyncSuffix(sync)}` }
+          return finish({ kind: 'success', text: `default preset set: ${rest}${defaultSyncSuffix(sync)}` })
         }
         if (verb !== '') {
           try {
-            const outcome = await applyPresetSelection(verb)
+            const outcome = await applyPresetSelection(verb, invocationScope)
             if (outcome.kind === 'pending') {
-              return { kind: 'success', text: `new sessions will start on preset ${outcome.preset}` }
+              return finish({ kind: 'success', text: `new sessions will start on preset ${outcome.preset}` })
             }
             if (outcome.kind === 'switched') {
-              return {
+              return finish({
                 kind: 'success',
                 text: `session preset switched to ${outcome.preset}${outcome.refreshError === undefined
                   ? ''
                   : `; catalog refresh failed: ${outcome.refreshError}`}`,
-              }
+              })
             }
             if (outcome.kind === 'superseded') {
               // v2 §0.2.1: a superseded operation owns nothing — no notice, no
@@ -1100,8 +1171,7 @@ export function createModelCommands(deps: ModelCommandDeps): ModelCommandRegistr
             }
             if (outcome.kind === 'locked') {
               const message = lockedPresetMessage(outcome.sessionId)
-              notifyOwned(message, 'error')
-              return { kind: 'error', text: message }
+              return refuse(message, true)
             }
             if (outcome.kind === 'indeterminate') {
               // True indeterminate: the Host may have committed the switch, so
@@ -1110,20 +1180,18 @@ export function createModelCommands(deps: ModelCommandDeps): ModelCommandRegistr
               // `outcome.kind === 'rejected'` below and is restored.
               recordCommandDraftDisposition(invocation.commandId, 'suppressed')
               const message = `${outcome.message} — the displayed preset reconciles from the Session; do not retry`
-              notifyOwned(message, 'error')
-              return { kind: 'error', text: message }
+              return refuse(message, true)
             }
-            notifyOwned(outcome.message, 'error')
-            return { kind: 'error', text: outcome.message }
+            return refuse(outcome.message, true)
           } catch (error) {
-            return { kind: 'error', text: presetErrorText(error) }
+            return refuse(presetErrorText(error))
           }
         }
         // The picker belongs to the EXACT Session that opened it (the captured
         // scope pins the owner and the session id — a sessionless capture
         // included): a switch during the roster read must not paint the old
         // current preset (or the old blankness) onto the new Session's picker.
-        const pickerScope = runner.captureSessionScope()
+        const pickerScope = invocationScope
         const pickerOwnerCurrent = (): boolean => runner.isSessionScopeCurrent(pickerScope)
         // A started conversation's history was produced under its preset's
         // tools: `Use preset` is impossible, so no selectable picker opens at
@@ -1133,8 +1201,7 @@ export function createModelCommands(deps: ModelCommandDeps): ModelCommandRegistr
         // picker and lets the Host be the final authority.
         if (pickerScope.sessionId !== undefined && runner.sessionBlank() === false) {
           const message = `preset switching is only available in a new session — session "${pickerScope.sessionId}" has already started; its preset is fixed (use /new for a fresh session, or /preset default <id> for future sessions)`
-          notifyOwned(message, 'error')
-          return { kind: 'error', text: message }
+          return refuse(message, true)
         }
         // The surface token was taken at the top of this invocation. BOTH
         // presentations mount their surface in the LOADING state IMMEDIATELY
@@ -1172,7 +1239,7 @@ export function createModelCommands(deps: ModelCommandDeps): ModelCommandRegistr
           })
         } catch (error) {
           if (surfaceToken === presetSurfaceToken) activePresetPicker = undefined
-          return { kind: 'error', text: `preset picker failed to open: ${presetErrorText(error)}` }
+          return refuse(`preset picker failed to open: ${presetErrorText(error)}`)
         }
         if (surfaceToken !== presetSurfaceToken) {
           // A synchronous mount callback (focus/blur) started a NEWER

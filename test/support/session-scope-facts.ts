@@ -226,7 +226,7 @@ export function sessionScopeFacts(
       // Two INDEPENDENT axes, exactly like the production provider: a stale scope
       // BEFORE the dispatch is `refused`; a dispatched operation keeps its
       // settlement even when the surface moved on (`superseded`).
-      if (!scopeAuthority.isCurrent(scope)) return { ownership: 'refused' as const }
+      if (!scopeAuthority.isCurrent(scope)) return { ownership: 'refused' as const, reason: 'stale' as const }
       agentForLiveScope(scope)
       const outcome = permissions === undefined
         ? { kind: 'applied' as const }

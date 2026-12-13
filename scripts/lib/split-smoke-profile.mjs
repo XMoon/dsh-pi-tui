@@ -25,6 +25,7 @@ import {
   dshInvocation,
   installPlugin,
   isolatedEnvironment,
+  readCandidatePackageData,
   resolveTarball,
   runDsh,
   runPnpmInstall,
@@ -54,6 +55,25 @@ function inputRefusal(code, message) {
 
 function readJson(path) {
   return JSON.parse(readFileSync(path, 'utf8'))
+}
+
+/**
+ * Observe the ws runtime dependency the installed candidate declared and the
+ * version its own module graph actually resolves. The expected pin comes from
+ * the input artifact's manifest, so a historical upgrade source is checked
+ * against its own declaration instead of the current checkout's pin. This
+ * helper only observes an existing installation; it never installs or repairs.
+ */
+export function assertInstalledWs(profilePackage, expectedWs) {
+  assert(typeof expectedWs === 'string' && expectedWs.length > 0,
+    'the input artifact must declare its ws runtime dependency')
+  const installed = readJson(join(profilePackage, 'package.json'))
+  assert(installed.dependencies?.ws === expectedWs,
+    `the installed package declares ws ${String(installed.dependencies?.ws)}, expected ${expectedWs}`)
+  const resolved = createRequire(join(profilePackage, 'package.json')).resolve('ws/package.json')
+  const actual = readJson(resolved)
+  assert(actual.name === 'ws' && actual.version === expectedWs,
+    `the installed package resolves ${String(actual.name)}@${String(actual.version)}, expected ws@${expectedWs}`)
 }
 
 function entryPaths(profilePackage) {
@@ -354,7 +374,7 @@ export function createSplitSmokeProfile({ tarball, targetDshVersion, workDir, cl
   const manifest = readJson(join(profilePackage, 'package.json'))
   assert(manifest.bin === undefined, 'the candidate must not add a package bin')
   assert(!Object.keys(manifest.exports ?? {}).some(name => /local-(host|client)/u.test(name)), 'the internal entries must stay unexported')
-  assert(manifest.dependencies?.ws === '8.21.3', 'the installed package must declare ws@8.21.3')
+  assertInstalledWs(profilePackage, readCandidatePackageData(tarball).dependencies?.ws)
   const anchor = realpathSync(join(harnessDir, 'node_modules', '@deepseek-ai', 'dsh', 'package.json'))
   // The test-only offline Host LLM row is part of the isolated profile for
   // this whole run: the link lanes never prompt, and the surface lanes need a

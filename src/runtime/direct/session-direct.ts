@@ -29,6 +29,8 @@ import {
   type SessionSearchProviderLike,
 } from './session-search-direct.ts'
 import { cancellationError } from '../process/tasks.ts'
+import { safeErrorMessage } from '../process/errors.ts'
+import type { Diag } from '../process/diagnostics.ts'
 import { contextPressureOccupancy, type SessionContentSearchPage, type SessionProjectionSummary, type SessionReader, type SessionStatusProjection, type SessionSummary } from '../session-reader-port.ts'
 import { detachedTurnOutline, type TurnOutlineEntryDto } from '../presentation-read-port.ts'
 import { directTurnOutlineCompat } from './turn-outline-compat.ts'
@@ -134,6 +136,36 @@ function listRowMetadata(
   }
 }
 
+/** The official whole-summary projection block consumed by the selected Fork
+ *  title read. It is the SAME `summaryKeys()` corpus the official Host list
+ *  reads: a whole block exists for a row only when the source served one. */
+interface ForkTitleProjectionLike {
+  summaryKeys(): readonly string[]
+  snapshot(
+    session: unknown,
+    keys?: readonly string[],
+  ): { readonly values?: { readonly title?: string | null } } | undefined
+}
+
+/** The zero-I/O projection-cache checkpoint for a cold row's summary block. */
+interface ForkTitleCacheLike {
+  cachedSnapshot(
+    meta: SessionHeader,
+    keys?: readonly string[],
+  ): { readonly values?: { readonly title?: string | null } } | undefined
+  cachedPredecessorTitle?(
+    meta: SessionHeader,
+  ): { readonly values?: { readonly title?: string | null } } | undefined
+}
+
+/** One visible listed record: the SAME live-or-cwd corpus the picker lists. */
+interface VisibleSessionRecord {
+  readonly header: SessionHeader
+  readonly live: boolean
+  readonly session: Session | undefined
+  readonly formatStatus?: 'current' | 'migration-required'
+}
+
 /**
  * Re-exported for the adapter tests that inject this REQUIRED dependency; the
  * capability itself is declared by its owner (`model-selection-direct.ts`).
@@ -146,6 +178,7 @@ export class DirectSessionReader implements SessionReader {
   private readonly ctx: HostContextLike
   private readonly liveResolvers: DirectSessionLiveResolvers | undefined
   private readonly modelSelections: DurableModelSelectionReader
+  private readonly diag: Diag | undefined
   /**
    * The most recent listing's complete `SessionHeader` values, keyed by
    * session id. `projectionBatch` reads the projection-cache hint from these
@@ -168,10 +201,14 @@ export class DirectSessionReader implements SessionReader {
      * model with no error anywhere.
      */
     modelSelections: DurableModelSelectionReader,
+    /** The composition's diagnostics sink for selected-only per-row projection
+     *  failures (never a second logging path). */
+    diag?: Diag,
   ) {
     this.ctx = ctx
     this.liveResolvers = liveResolvers
     this.modelSelections = modelSelections
+    this.diag = diag
   }
 
   private liveAgent(sessionId: string): LiveAgentLike | undefined {
@@ -221,24 +258,17 @@ export class DirectSessionReader implements SessionReader {
     return undefined
   }
 
-  /** List the master-visible semantic session roster: live rows are retained
-   * even without cwd; cold rows require cwd before ordering/enrichment. */
-  async list(currentSessionId: string | undefined, signal?: AbortSignal): Promise<SessionSummary[] | undefined> {
+  /** The ONE visible-record enumeration shared by `list()` and the one-shot
+   *  selected-Fork taken-title read: the semantic query corpus re-read through
+   *  the live resolver, then filtered exactly like the picker (live rows stay
+   *  visible without cwd; cold rows require cwd). */
+  private async visibleRecords(signal?: AbortSignal): Promise<VisibleSessionRecord[] | undefined> {
     const query = this.ctx.get('sessionQuery') as SessionQueryLike | undefined
     signal?.throwIfAborted()
-    // The semantic corpus is the ONLY listing plane (master contract): the
-    // reader never falls back to raw persistence artifacts. An unmounted
-    // session-query service is an explicit unavailable, not a JSONL scan.
     if (query === undefined) return undefined
-    // Listing is deliberately header/live-only. Cold projection replay is a
-    // separate projectionBatch() operation so /sessions can open its first
-    // picker frame without waiting on every historical session log.
     const records = await query.listSessions(signal)
     signal?.throwIfAborted()
-    // Match DSH master ApiSessionList.list(): re-read attachment after the
-    // semantic query await, then keep live rows visible even without cwd.
-    // An unmounted cold header still needs cwd to be a resolvable picker row.
-    const currentRecords = records.map(record => {
+    const currentRecords = records.map((record): VisibleSessionRecord => {
       const live = this.liveSession(record.header.id)
       return {
         session: live,
@@ -247,9 +277,19 @@ export class DirectSessionReader implements SessionReader {
         ...(record.formatStatus === undefined ? {} : { formatStatus: record.formatStatus }),
       }
     })
+    return currentRecords.filter(record => record.live || record.header.cwd !== undefined)
+  }
+
+  /** List the master-visible semantic session roster: live rows are retained
+   * even without cwd; cold rows require cwd before ordering/enrichment. */
+  async list(currentSessionId: string | undefined, signal?: AbortSignal): Promise<SessionSummary[] | undefined> {
+    const visibleRecords = await this.visibleRecords(signal)
+    // The semantic corpus is the ONLY listing plane (master contract): the
+    // reader never falls back to raw persistence artifacts. An unmounted
+    // session-query service is an explicit unavailable, not a JSONL scan.
+    if (visibleRecords === undefined) return undefined
     // Keep filtered headers out of the enrichment snapshot so projectionBatch
     // cannot resurrect them later.
-    const visibleRecords = currentRecords.filter(record => record.live || record.header.cwd !== undefined)
     this.headerSnapshot = new Map(visibleRecords.map(record => [String(record.header.id), record.header]))
     const projections = this.ctx.get('sessionProjections') as SessionProjectionReaderLike | undefined
     const cache = this.ctx.get('sessionProjectionCache') as SessionProjectionCacheLike | undefined
@@ -276,6 +316,43 @@ export class DirectSessionReader implements SessionReader {
     signal?.throwIfAborted()
     rows.sort((a, b) => b.activity - a.activity)
     return rows.map(({ row }) => row)
+  }
+
+  /** SB-4C: the ONE action-local Host-listed durable title corpus. It reuses
+   *  the SAME visible-record enumeration and whole-summary projection block as
+   *  the official list, but it never touches the Browser's header snapshot,
+   *  never replays a cold log, never opens/retains a Session and returns a
+   *  detached set for this action only. `undefined` = a required capability or
+   *  the corpus read failed; the published child then keeps its exact id and
+   *  reports the title phase as a partial outcome instead of pretending the
+   *  taken set was empty. */
+  async forkTakenTitles(signal?: AbortSignal): Promise<ReadonlySet<string> | undefined> {
+    const records = await this.visibleRecords(signal)
+    if (records === undefined) return undefined
+    const projections = this.ctx.get('sessionProjections') as ForkTitleProjectionLike | undefined
+    if (projections === undefined) return undefined
+    const keys = projections.summaryKeys()
+    const cache = this.ctx.get('sessionProjectionCache') as ForkTitleCacheLike | undefined
+    const taken = new Set<string>()
+    for (const record of records) {
+      try {
+        const block = record.live && record.session !== undefined
+          ? projections.snapshot(record.session, keys)
+          : record.live
+            ? undefined
+            : cache?.cachedSnapshot(record.header, keys) ?? cache?.cachedPredecessorTitle?.(record.header)
+        const title = block?.values?.title
+        if (title !== undefined && title !== null) taken.add(title)
+      } catch (error) {
+        // The official per-row projection read degrades to "this row served no
+        // hints"; the whole taken set never becomes an empty claim.
+        this.diag?.warn('selected fork title projection failed', {
+          sessionId: record.header.id,
+          error: safeErrorMessage(error),
+        })
+      }
+    }
+    return taken
   }
 
   /**

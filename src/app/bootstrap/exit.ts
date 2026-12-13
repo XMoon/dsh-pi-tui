@@ -119,7 +119,14 @@ export function daemonResumeBackendOverride(
   return hostStop === undefined
 }
 
-/** POSIX-safe single-argument quoting for a copy-paste shell hint. */
+/** Follow the persisted backend, independently of the old Session resume hint. */
+export function formatBackendMigrationRelaunch(profile: string, platform: NodeJS.Platform = process.platform): string {
+  const arg = platform === 'win32'
+    ? (/^[A-Za-z0-9_.-]+$/u.test(profile) ? profile : `'${profile.replace(/['\u2018\u2019\u201a\u201b]/gu, character => character + character)}'`)
+    : shellQuote(profile)
+  return `Relaunch using the saved backend: dsh --profile ${arg}`
+}
+
 function shellQuote(value: string): string {
   if (/^[A-Za-z0-9_@%+=:,./-]+$/u.test(value)) return value
   return `'${value.replace(/'/gu, `'\\''`)}'`

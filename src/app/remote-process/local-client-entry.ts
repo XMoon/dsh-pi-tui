@@ -36,6 +36,7 @@ import { dirname, isAbsolute, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import type { Context, Fiber } from '@deepseek-ai/cordis'
 import { mergeCause } from '../remote/dispose-cause.ts'
+import { abandonDiagnosticScope, acquireDiagnosticScope, routeTerminalOutput } from '../../runtime/process/diagnostics.ts'
 import type { CliSessionLaunchIntent } from '../../startup.ts'
 import {
   encodeProgramResumeHandoff,
@@ -73,7 +74,7 @@ import {
 } from './local-scope.ts'
 import { ensureLocalHost, type VerifiedLocalHost } from './local-discovery.ts'
 import type { DaemonControlProfile } from './local-daemon-control.ts'
-import { createProfileDaemonAdmin, profileDaemonAdminRun } from './local-profile-daemon-admin.ts'
+import { createProfileDaemonAdmin } from './local-profile-daemon-admin.ts'
 import {
   classifyLaunchWorkspace,
   type LaunchWorkspaceVerdict,
@@ -93,6 +94,7 @@ import {
 } from './client-interaction-delivery.ts'
 import { createLocalClientSurfaceBridge } from './local-client-surface.ts'
 import { runDetached } from '../../runtime/process/tasks.ts'
+import { nameMainThread } from '../../runtime/process/thread-name.ts'
 import { safeErrorMessage } from '../../runtime/process/errors.ts'
 import type { ClientReloadProcessRefusal, ClientReloadRequestResult } from '../application-runtime.ts'
 
@@ -363,9 +365,10 @@ function readClientLaunchEnvelope(): ClientLaunchEnvelope | undefined {
 export function surfaceStartupFacts(
   options: LocalClientEntryOptions,
   envelope: ClientLaunchEnvelope | undefined,
-): { sessionId?: string; presetId?: string; sessionLaunch?: CliSessionLaunchIntent } {
+): { sessionId?: string; presetId?: string; sessionLaunch?: CliSessionLaunchIntent; handoffRestore?: true } {
   const sessionId = process.env.SPLIT_PROCESS_CLIENT_SESSION
   const presetId = process.env.SPLIT_PROCESS_CLIENT_PRESET
+  const expectedHostInstanceId = process.env.SPLIT_PROCESS_CLIENT_EXPECTED_INSTANCE_ID
   if (options.mode !== 'surface') return {}
   if (sessionId !== undefined && sessionId.trim() === '') {
     throw new Error('local client entry: SPLIT_PROCESS_CLIENT_SESSION must be non-empty when set')
@@ -385,6 +388,14 @@ export function surfaceStartupFacts(
     ...(sessionId === undefined || sessionId === '' ? {} : { sessionId }),
     ...(effectivePreset === undefined ? {} : { presetId: effectivePreset }),
     ...(envelope?.sessionLaunch === undefined ? {} : { sessionLaunch: envelope.sessionLaunch }),
+    // The ONLY handoff-restore marker: a real reexec child carries BOTH the
+    // expected Host instance and the confirmed exact Session. A public
+    // `--session`/`-c` launch never sets the expected instance and therefore
+    // can never masquerade as a transfer.
+    ...(sessionId !== undefined && sessionId !== ''
+      && expectedHostInstanceId !== undefined && expectedHostInstanceId !== ''
+      ? { handoffRestore: true as const }
+      : {}),
   }
 }
 
@@ -440,10 +451,6 @@ const OLD_CLIENT_ENVIRONMENT = [
   'SPLIT_PROCESS_CLIENT_HOLD_STARTUP_GATE',
   'SPLIT_PROCESS_CLIENT_EXTENSION_CONFIG_PROBE',
   'SPLIT_PROCESS_CLIENT_EXTENSION_CONFIG_PACKAGES',
-  'SPLIT_PROCESS_CLIENT_EXTENSION_LOADER_PROBE',
-  'SPLIT_PROCESS_CLIENT_EXTENSION_LOADER_PACKAGES',
-  'SPLIT_PROCESS_CLIENT_EXTENSION_LOADER_KEEP_BYTES',
-  'SPLIT_PROCESS_CLIENT_EXTENSION_LOADER_NOTICE_PROBE',
   'SPLIT_PROCESS_CLIENT_FORCE_FAILURE',
   'SPLIT_PROCESS_CLIENT_FORCE_STARTUP_FATAL',
   'SPLIT_PROCESS_CLIENT_FORCE_REFRESH_UNRESPONSIVE_ONCE',
@@ -604,6 +611,10 @@ export interface PrepareClientReexecOptions {
   readonly currentBuildId: string
   /** Qualification-only side-by-side root, already a legal installed package. */
   readonly targetPackageRootOverride?: string
+  /** Whether the Client root still holds a REAL bound main-surface claim for
+   *  the captured Session. A reexec may only promise a claim the child can
+   *  prove a transfer from; without it the old Client keeps running. */
+  hasMainSurfaceClaim(sessionId: string): boolean
 }
 
 /**
@@ -637,6 +648,9 @@ export function prepareClientReexec(options: PrepareClientReexecOptions): Client
       throw new ClientReexecRefusal('not-ready', 'local client reexec: the open Session has no authoritative id')
     }
     sessionId = open
+    if (!options.hasMainSurfaceClaim(sessionId)) {
+      throw new ClientReexecRefusal('not-ready', 'local client reexec: the open Session has no current main-surface claim')
+    }
   }
   const target = options.targetPackageRootOverride === undefined
     ? resolveProfileInstalledClientTarget(options.profileDir, options.dshVersion)
@@ -1307,6 +1321,27 @@ export async function runLocalClientEntry(options: LocalClientEntryOptions): Pro
   // existing business startup. The Host fallback receives its own scrubbed
   // environment below.
   const programResumeCapture = takeProgramResumeHandoff(process.env)
+  // A real public surface Client owns the physical terminal from before the
+  // first pre-context await until the complete teardown (including the reexec
+  // parent's wait for its successor) has finished. Only the real `surface`
+  // mode claims it: the qualification/peer channels are not interactive and
+  // must keep their frozen output behavior.
+  const releaseRootScope = options.mode === 'surface' ? acquireDiagnosticScope('client', process.env) : undefined
+  try {
+    await runLocalClientEntryBody(options, programResumeCapture)
+  } finally {
+    // Normal teardown: the scope's LAST real owner flushes necessary pending
+    // reports to the original descriptors. An unproven terminal release has
+    // already abandoned the scope (see forceExitAfterCleanupFailure), so no
+    // buffered byte is replayed into a terminal another owner still holds.
+    releaseRootScope?.()
+  }
+}
+
+async function runLocalClientEntryBody(
+  options: LocalClientEntryOptions,
+  programResumeCapture: ReturnType<typeof takeProgramResumeHandoff>,
+): Promise<void> {
   // Handoff mode is validated before ANY process seat or Context exists: a
   // contradictory environment is refused without touching a seat.
   const expectedHostInstanceId = expectedHostInstanceFromEnvironment(options.mode)
@@ -1387,9 +1422,7 @@ export async function runLocalClientEntry(options: LocalClientEntryOptions): Pro
     packageRoot,
     dshVersion: installedDshVersion,
   }
-  const profileDaemonAdmin = createProfileDaemonAdmin(daemonAdminProfile, {
-    run: profileDaemonAdminRun(daemonAdminProfile),
-  })
+  const profileDaemonAdmin = createProfileDaemonAdmin(daemonAdminProfile)
   const processStartIdentity = readProcessStartDiagnostic()
   // Surface mode separates the terminal (owned by PiTui) from the structured
   // telemetry channel (a private 0600 JSONL file). Qualification keeps the
@@ -1445,6 +1478,7 @@ export async function runLocalClientEntry(options: LocalClientEntryOptions): Pro
     return run
   }
   const diag = createEntryDiag('client', recordSink?.emit ?? (options.mode === 'surface' ? () => {} : undefined))
+  if (import.meta.main) nameMainThread('xmdsh-client', options.dshAnchor, diag)
   /** Monotonic process-relative stamp for the shutdown qualification records.
    *  Surface mode writes these ONLY to its private 0600 JSONL sink; the real
    *  terminal never carries timing JSON. */
@@ -1463,6 +1497,11 @@ export async function runLocalClientEntry(options: LocalClientEntryOptions): Pro
     return timedOut
   }
   const forceExitAfterCleanupFailure = (): void => {
+    // The teardown deadline expired or the transport cleanup failed: the
+    // physical terminal is NOT proven released, so keep the process scope (and
+    // every pending diagnostic) owned until the process dies rather than
+    // replaying bytes into a terminal another owner may still hold.
+    abandonDiagnosticScope()
     process.stdin.pause()
     // One immediate turn lets the small structured records reach the pipe; the
     // official fiber that failed to settle must not keep the process parked.
@@ -1599,7 +1638,7 @@ export async function runLocalClientEntry(options: LocalClientEntryOptions): Pro
         // The incident file records the real primary with every cleanup cause
         // collected by this ONE coordinator; the terminal classification stays
         // on the original failure so a typed scope code is never lost.
-        process.stderr.write(`${reportStopClientFatal(failure, options.profile, phase, expectedHostInstanceId !== undefined, process.env, errors)}\n`)
+        routeTerminalOutput(2, `${reportStopClientFatal(failure, options.profile, phase, expectedHostInstanceId !== undefined, process.env, errors)}\n`, text => { process.stderr.write(text) })
       }
       process.stdin.pause()
       resolveStopped?.()
@@ -2397,6 +2436,7 @@ export async function runLocalClientEntry(options: LocalClientEntryOptions): Pro
             normalPublicLaunch: launchEnvelope !== undefined
               && expectedHostInstanceId === undefined
               && input.mountKind === 'initial',
+            ...(launchEnvelope?.backendSource === undefined ? {} : { backendSource: launchEnvelope.backendSource.source }),
           }, launchWorkspace)
         })
         await runnerFiber
@@ -2469,6 +2509,7 @@ export async function runLocalClientEntry(options: LocalClientEntryOptions): Pro
           profile: options.profile,
           dshVersion: scope.dshVersion,
           currentBuildId: scope.buildId,
+          hasMainSurfaceClaim: sessionId => handle?.hasMainSurfaceClaim(sessionId) === true,
           ...(source === 'qualification' && reexecProbe && targetOverride !== undefined && targetOverride !== ''
             ? { targetPackageRootOverride: targetOverride }
             : {}),
@@ -2480,6 +2521,14 @@ export async function runLocalClientEntry(options: LocalClientEntryOptions): Pro
         canRequest: () => stopping === undefined,
         onAccepted: accepted => {
           reexecIntent = accepted
+          // The synchronous accepted hook runs BEFORE the stop request: hold
+          // the exact main-view claims across the parent teardown so the child
+          // can prove the handoff transfer. The preflight read the same bound
+          // claim in the same synchronous call stack, so a failure here is an
+          // invariant break, never a user-input outcome.
+          if (accepted.sessionId !== undefined && handle?.holdSessionForHandoff(accepted.sessionId) !== true) {
+            throw new Error('local client reexec: the open Session claim disappeared between preflight and acceptance')
+          }
           // A replacement that cannot consume v1 must not leave the old
           // supervisor record pointing at a Session the old build can no
           // longer report. This runs at ACCEPTANCE while the old surface still
@@ -2849,7 +2898,7 @@ export async function runLocalClientEntry(options: LocalClientEntryOptions): Pro
       const phase: ClientFatalPhase = handle === undefined
         ? context === undefined ? 'pre-context' : 'client-assembly'
         : 'client-runtime'
-      process.stderr.write(`${reportSurfaceClientFatal(failure, options.profile, phase, expectedHostInstanceId !== undefined, process.env, filePrimary)}\n`)
+      routeTerminalOutput(2, `${reportSurfaceClientFatal(failure, options.profile, phase, expectedHostInstanceId !== undefined, process.env, filePrimary)}\n`, text => { process.stderr.write(text) })
     }
     process.stdin.pause()
     if (cleanupErrors.length === 0 && !timedOut && !transportCleanupFailed) {
@@ -2887,7 +2936,7 @@ export async function runLocalClientEntry(options: LocalClientEntryOptions): Pro
             },
           }),
       emit,
-      stderr: line => { process.stderr.write(`${line}\n`) },
+      stderr: line => { routeTerminalOutput(2, `${line}\n`, text => { process.stderr.write(text) }) },
       onChildSpawned: child => { reexecChild = child },
     })
     if (reexecExitCode !== undefined) process.exitCode = reexecExitCode
@@ -2895,7 +2944,7 @@ export async function runLocalClientEntry(options: LocalClientEntryOptions): Pro
       recordSink?.close()
     } catch (error) {
       process.exitCode = 1
-      process.stderr.write(`local client entry: closing the surface record sink failed: ${error instanceof Error ? error.message : String(error)}\n`)
+      routeTerminalOutput(2, `local client entry: closing the surface record sink failed: ${error instanceof Error ? error.message : String(error)}\n`, text => { process.stderr.write(text) })
     }
   }
 }
@@ -2943,7 +2992,9 @@ async function waitForStartupHold(path: string, signal: AbortSignal): Promise<vo
 /** Quote an official Profile name for a copy-pasteable shell command. */
 function shellProfileArg(profile: string): string {
   if (/^[A-Za-z0-9_.-]+$/u.test(profile)) return profile
-  return `'${profile.replace(/'/gu, "'\\''")}'`
+  return process.platform === 'win32'
+    ? `'${profile.replace(/['\u2018\u2019\u201a\u201b]/gu, character => character + character)}'`
+    : `'${profile.replace(/'/gu, "'\\''")}'`
 }
 
 /**
@@ -2957,6 +3008,10 @@ function shellProfileArg(profile: string): string {
 export function surfaceStartupFailureLine(error: unknown, profile: string, phase: ClientFatalPhase = 'client-assembly'): string {
   const daemon = (verb: string): string => `dsh --profile ${shellProfileArg(profile)} daemon ${verb}`
   if (isLocalScopeErrorValue(error)) {
+    if (error.code === 'B1_PLATFORM_UNSUPPORTED' || error.code === 'SCOPE_DIRECTORY_UNSAFE') {
+      const selector = process.platform === 'win32' ? "$env:DSH_PI_TUI_BACKEND='direct'; " : 'DSH_PI_TUI_BACKEND=direct '
+      return `split client surface: cannot establish the local Host (${error.code}); the Host was not stopped. To start Direct explicitly: ${selector}dsh --profile ${shellProfileArg(profile)}`
+    }
     if (error.code === 'HOST_PROTOCOL_INCOMPATIBLE') {
       return `HOST_PROTOCOL_INCOMPATIBLE: Another live local Host for this profile uses a different local protocol or DSH runtime. The Host has not been stopped or replaced. Inspect it with: ${daemon('status')}; read its logs with: ${daemon('logs')}. If you decide this Profile service is yours to recover, run: ${daemon('restart')}. Recovery is not guaranteed; Automatic upgrade and migration of in-memory work are not supported.`
     }
@@ -3126,7 +3181,7 @@ if (import.meta.main) {
         handoff !== undefined && handoff !== '',
         process.env,
       )
-      process.stderr.write(`${line}\n`)
+      routeTerminalOutput(2, `${line}\n`, text => { process.stderr.write(text) })
     } else {
       writeEntryRecord(record)
     }

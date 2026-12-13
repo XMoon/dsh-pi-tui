@@ -17,7 +17,6 @@
  */
 
 import { chmodSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import type { TestContext } from 'node:test'
 import { join } from 'node:path'
 import { testLifecycle } from './temp-lifecycle.ts'
 
@@ -79,7 +78,7 @@ fi
  * Create an isolated fake tmux server environment whose default reply is a
  * Kitty-only topology. Native-SIXEL tests opt in through `setArgvReply`.
  */
-export function createFakeTmuxCli(t: TestContext): FakeTmuxCli {
+export function createFakeTmuxCli(t: Parameters<typeof testLifecycle>[0]): FakeTmuxCli {
   const root = testLifecycle(t).tempDir('image-7ba-tmux-')
   const binDir = join(root, 'bin')
   mkdirSync(binDir)

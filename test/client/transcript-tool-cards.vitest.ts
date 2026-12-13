@@ -1,0 +1,1106 @@
+/**
+ * Headless tests for the TUI application core: a virtual xterm drives the
+ * surface exactly like a real TTY, so rendering and input routing are
+ * verified without a terminal or a model connection.
+ * @module @xmoon76/dsh-pi-tui/transcript-tool-cards.vitest
+ */
+
+import assert from 'node:assert/strict'
+import { createAppLifecycleGuard } from '../support/app-lifecycle-guard.ts'
+import { afterEach, test } from 'vitest'
+import { ToolCallId, MessageId, createToolResultMessage } from '@deepseek-ai/dsh-llm'
+import { SessionSeq } from '@deepseek-ai/dsh-session'
+import type { SessionEvent } from '@deepseek-ai/dsh-session'
+import { join } from 'node:path'
+import { testLifecycle } from '../support/temp-lifecycle.ts'
+import { createClientToolPresenter } from '../../src/tui/transcript/client-tool-presenter.ts'
+import { TranscriptFolder } from '../../src/transcript.ts'
+import type { JsonValue } from '../../src/domain/transcript/types.ts'
+import { TuiApp } from '../../src/tui-app.ts'
+import { VirtualTerminal } from '../support/virtual-terminal.ts'
+
+const { started: startedApps, disposeAll: disposeStartedApps } = createAppLifecycleGuard<TuiApp>()
+afterEach(() => {
+  disposeStartedApps()
+})
+
+/** A `runOwned` entry for tests that open the external editor: the real
+ *  classifier with a silent diag (the owned failure path stays observable). */
+/** Re-vendor lifecycle follow-up P3: every TuiApp started in this file is
+ * stopped after each test — the process's single-live-TUI slot (the
+ * vendored keybindings are process-global) is held only by LIVE surfaces,
+ * so a test that starts an app must not leak the slot into the next test
+ * (see src/tui/process-slot.ts). */
+
+
+function startApp(): {
+  vt: VirtualTerminal
+  app: TuiApp
+  submitted: string[]
+  get exits(): number
+} {
+  const vt = new VirtualTerminal(80, 24)
+  const submitted: string[] = []
+  let exits = 0
+  const app = new TuiApp(vt, {
+    onSubmit: text => { submitted.push(text) },
+    onExit: () => { exits += 1 },
+  })
+  app.start()
+  startedApps.add(app)
+  // `exits` is a number: returning it by value would copy 0, so expose a getter.
+  return {
+    vt,
+    app,
+    submitted,
+    get exits(): number { return exits },
+  }
+}
+
+test('a merged read group renders one tree row per file on the Client presenter too', async (t) => {
+  // The merged group card INHERITS the first read's metadata and result
+  // blocks while its args are the literal `2 files`. The Direct bridge parses
+  // the args JSON before consulting a tool, so that row never reaches a Host
+  // `presentResult`; the Client derivation must apply the SAME gate. Without
+  // it the group would render as ONE file instead of the two-file tree.
+  const life = testLifecycle({ after: t.onTestFinished })
+  const dir = life.tempDir('dsh-pi-tui-merged-read-')
+
+  const vt = new VirtualTerminal(100, 24)
+  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, {
+    workspaceRoot: dir,
+    present: createClientToolPresenter(),
+  })
+  app.start()
+  startedApps.add(app)
+  life.defer(() => app.stop())
+  app.setTranscriptDetailExpanded(true)
+
+  const envelope = (path: string, text: string): string =>
+    `<path>${path}</path>\n<type>file</type>\n<content>\n1: ${text}\n</content>`
+  const meta = (path: string, text: string): JsonValue => ({
+    path,
+    offset: 1,
+    lines: [{ number: 1, text }],
+    totalLines: 1,
+  })
+  const call = (seq: number, id: string, path: string): SessionEvent => ({
+    type: 'tool/call',
+    seq: SessionSeq(seq),
+    time: 1_700_000_000_000 + seq,
+    data: { turn: 0, step: 0, callId: ToolCallId(id), name: 'read', arguments: JSON.stringify({ file_path: path }) },
+  })
+  const result = (seq: number, id: string, path: string, text: string): SessionEvent => ({
+    type: 'tool/result',
+    surfaceOp: 'append',
+    seq: SessionSeq(seq),
+    time: 1_700_000_000_001 + seq,
+    data: {
+      turn: 0,
+      step: 0,
+      message: createToolResultMessage({
+        callId: ToolCallId(id),
+        content: [{ type: 'text', text: envelope(path, text) }],
+        isError: false,
+      }),
+      meta: meta(path, text),
+    },
+  })
+
+  const folder = new TranscriptFolder()
+  folder.apply([
+    call(0, 'call-1', join(dir, 'src', 'one.ts')),
+    result(1, 'call-1', join(dir, 'src', 'one.ts'), 'first'),
+    call(2, 'call-2', join(dir, 'src', 'two.ts')),
+    result(3, 'call-2', join(dir, 'src', 'two.ts'), 'second'),
+  ])
+  const merged = folder.messages().find((m): m is Extract<typeof m, { kind: 'tool' }> =>
+    m.kind === 'tool' && m.callCount === 2)
+  assert.ok(merged !== undefined, 'the two reads merged into one card')
+
+  app.setTranscript(folder.messages())
+  await vt.waitForRender()
+  const view = vt.getViewport().join('\n')
+  assert.ok(view.includes('one.ts'), `the first file is missing:\n${view}`)
+  assert.ok(view.includes('two.ts'), `the second file is missing:\n${view}`)
+  // The group shows a tree row per file, NOT one file's lines and a count.
+  assert.ok(!view.includes('total lines: 1'), `the merged group rendered as ONE file:\n${view}`)
+})
+
+test('a foreign tool with read-shaped metadata renders identically with and without the client presenter', async (t) => {
+  // R11 Web-parity negative control on a REAL visible sink: a NON-read tool
+  // that returns valid read-shaped metadata + a file envelope must NOT gain a
+  // presenter-only Read card. Drive the SAME foreign `tool/call` +
+  // `tool/result` through two serial TuiApps — one with
+  // `createClientToolPresenter()` installed, one WITHOUT a presenter — each on
+  // its own isolated VirtualTerminal, started/stopped one at a time (the
+  // process's single-live-TUI slot). The two visible sinks must be IDENTICAL:
+  // the Client presenter adds no increment for a foreign tool. This isolates
+  // the presenter increment instead of string-guessing (the generic
+  // `parseReadEnvelopes` may legitimately render the same body either way).
+  const life = testLifecycle({ after: t.onTestFinished })
+  const dir = life.tempDir('dsh-pi-tui-foreign-read-')
+
+  const envelope = '<path>src/a.ts</path>\n<type>file</type>\n<content>\n1: a\n</content>'
+  const readMeta = { path: 'src/a.ts', offset: 1, lines: [{ number: 1, text: 'a' }], totalLines: 1 }
+  const eventsFor = (name: string): SessionEvent[] => ([
+    {
+      type: 'tool/call',
+      seq: SessionSeq(0),
+      time: 1_700_000_000_000,
+      data: { turn: 0, step: 0, callId: ToolCallId('call-1'), name, arguments: JSON.stringify({ file_path: 'src/a.ts' }) },
+    },
+    {
+      type: 'tool/result',
+      surfaceOp: 'append',
+      seq: SessionSeq(1),
+      time: 1_700_000_000_001,
+      data: {
+        turn: 0,
+        step: 0,
+        message: createToolResultMessage({ callId: ToolCallId('call-1'), content: [{ type: 'text', text: envelope }], isError: false }),
+        meta: readMeta as JsonValue,
+      },
+    },
+  ])
+
+  // Run one TuiApp to a settled viewport and release its process slot before
+  // the next (the two apps are strictly serial).
+  const run = async (name: string, present: ReturnType<typeof createClientToolPresenter> | undefined): Promise<string> => {
+    const vt = new VirtualTerminal(100, 24)
+    const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, {
+      workspaceRoot: dir,
+      ...(present === undefined ? {} : { present }),
+    })
+    app.start()
+    startedApps.add(app)
+    app.setTranscriptDetailExpanded(true)
+    const folder = new TranscriptFolder()
+    folder.apply(eventsFor(name))
+    app.setTranscript(folder.messages())
+    await vt.waitForRender()
+    const view = vt.getViewport()
+      .map(line => line.replace(/\x1b\[[0-9;]*m/g, '').replace(/\s+$/, ''))
+      .join('\n')
+    app.dispose()
+    return view
+  }
+
+  const foreignWith = await run('third_party_probe', createClientToolPresenter())
+  const foreignWithout = await run('third_party_probe', undefined)
+
+  // DECISIVE: the foreign tool's visible sink is IDENTICAL with and without
+  // the presenter — no presenter-only Read-card increment (R11-WEB-01).
+  assert.equal(foreignWith, foreignWithout,
+    `the presenter must not add a Read card for a foreign tool:\n=== with presenter ===\n${foreignWith}\n=== without presenter ===\n${foreignWithout}`)
+  // The raw result body is preserved on the generic path (not swallowed).
+  assert.ok(foreignWithout.includes('third_party_probe'), `the foreign tool row is missing:\n${foreignWithout}`)
+
+  // The same shape on the REAL `read` name still renders its Read card through
+  // the Client presenter — the dedicated read capability is intact (the
+  // positive counterpart, so tightening the foreign case cannot hide a read
+  // regression).
+  const readView = await run('read', createClientToolPresenter())
+  assert.ok(readView.includes('path: src/a.ts'), `the read card path is missing:\n${readView}`)
+  assert.ok(readView.includes('total lines: 1'), `the read card line count is missing:\n${readView}`)
+})
+
+test('a settled write with no result metadata still paints its args diff', async (t) => {
+  // Owner W05 correction: a write that succeeded but carries NO result path
+  // has no Result View (never a synthetic `args.file_path` result path), yet
+  // the user must still SEE the args-derived diff — the call-view fallback in
+  // the settled card paints it. This is the source -> decision -> painted-sink
+  // proof (not merely `presenter.call() !== undefined`).
+  const life = testLifecycle({ after: t.onTestFinished })
+  const dir = life.tempDir('dsh-pi-tui-write-call-diff-')
+  const callEvent: SessionEvent = {
+    type: 'tool/call',
+    seq: SessionSeq(0),
+    time: 1_700_000_000_000,
+    data: { turn: 0, step: 0, callId: ToolCallId('call-1'), name: 'write', arguments: JSON.stringify({ file_path: 'src/b.ts', content: 'the-written-body' }) },
+  }
+  const resultEvent: SessionEvent = {
+    type: 'tool/result',
+    surfaceOp: 'append',
+    seq: SessionSeq(1),
+    time: 1_700_000_000_001,
+    data: {
+      turn: 0,
+      step: 0,
+      message: createToolResultMessage({ callId: ToolCallId('call-1'), content: [{ type: 'text', text: 'Updated file' }], isError: false }),
+      // NO result metadata: the args diff must still be painted via the call view.
+    },
+  }
+  const vt = new VirtualTerminal(100, 24)
+  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, {
+    workspaceRoot: dir,
+    present: createClientToolPresenter(),
+  })
+  app.start()
+  startedApps.add(app)
+  life.defer(() => app.stop())
+  app.setTranscriptDetailExpanded(true)
+  const folder = new TranscriptFolder()
+  folder.apply([callEvent, resultEvent])
+  app.setTranscript(folder.messages())
+  await vt.waitForRender()
+  const view = vt.getViewport().join('\n')
+  // The args-derived diff body is painted in the settled write card.
+  assert.ok(view.includes('the-written-body'), `the settled write's args diff body is missing:\n${view}`)
+})
+
+test('fullscreen transcript click: a click that resolves to no cell consumes the stale latch (mouse parity)', async () => {
+  const { vt, app } = startApp()
+  app.setFullscreen(true)
+  await vt.waitForRender()
+  app.setTranscript([{
+    kind: 'tool', turn: 0, name: 'grep', args: '{"pattern":"AAA"}',
+    result: 'AAA', status: 'ok', resultBlocks: [],
+  }])
+  await vt.waitForRender()
+  const view = vt.getViewport()
+  const row = view.findIndex(line => line.includes('AAA'))
+  assert.ok(row >= 0, `tool message row missing:\n${view.join('\n')}`)
+  // Press the tool message row (no release): the press-time identity is A.
+  vt.sendInput(`\x1b[<0;5;${row + 1}M`)
+  await vt.waitForRender()
+  const gesture = (app as unknown as { fullscreenCellGesture: unknown }).fullscreenCellGesture
+  assert.ok(gesture !== undefined, 'the press must record a gesture')
+  // Remove the message: the release cell now resolves to no transcript
+  // cell.
+  app.setTranscript([])
+  await vt.waitForRender()
+  // Release on the same cell: the click resolves to nothing and must
+  // consume the stale latch (the identity-fence invariant is literal).
+  vt.sendInput(`\x1b[<0;5;${row + 1}m`)
+  await vt.waitForRender()
+  const after = (app as unknown as { fullscreenCellGesture: unknown }).fullscreenCellGesture
+  assert.equal(after, undefined, 'a click that resolves to no cell must consume the stale latch')
+  app.stop()
+})
+
+test('fullscreen transcript click: a press cannot transfer to a repainted message (mouse parity)', async () => {
+  const { vt, app } = startApp()
+  app.setFullscreen(true)
+  app.setTranscriptDetailExpanded(false)
+  await vt.waitForRender()
+  app.setTranscript([{
+    kind: 'tool', turn: 0, name: 'grep', args: '{"pattern":"AAA"}',
+    result: 'AAA', status: 'ok', resultBlocks: [],
+  }])
+  await vt.waitForRender()
+  const view = vt.getViewport()
+  const row = view.findIndex(line => line.includes('AAA'))
+  assert.ok(row >= 0, `tool message row missing:\n${view.join('\n')}`)
+  // Press on the tool message row (no release yet): the press-time
+  // identity is msg:tool:0.
+  vt.sendInput(`\x1b[<0;5;${row + 1}M`)
+  await vt.waitForRender()
+  // Replace the transcript with a DIFFERENT message (turn 1) and repaint:
+  // the same physical row now shows the new message.
+  app.setTranscript([{
+    kind: 'tool', turn: 1, name: 'grep', args: '{"pattern":"BBB"}',
+    result: 'BBB', status: 'ok', resultBlocks: [],
+  }])
+  await vt.waitForRender()
+  const after = vt.getViewport()
+  assert.ok((after[row] ?? '').includes('BBB'), `new message must occupy the pressed row:\n${after.join('\n')}`)
+  // Release on the SAME cell: the synthesized click must NOT toggle the
+  // new message (press identity msg:tool:0 ≠ current identity msg:tool:1).
+  vt.sendInput(`\x1b[<0;5;${row + 1}m`)
+  await vt.waitForRender()
+  const final = vt.getViewport()
+  // The new message must stay FOLDED (exactly its one header row): a
+  // stale press must not expand whatever repainted onto the cell.
+  assert.equal(final.filter(line => line.includes('BBB')).length, 1, `the repainted message must not be expanded by the stale press:\n${final.join('\n')}`)
+  app.stop()
+})
+
+test('fullscreen transcript click: a press on a local card cannot transfer to a repainted local card (mouse parity)', async () => {
+  const { vt, app } = startApp()
+  app.setFullscreen(true)
+  await vt.waitForRender()
+  // Two local shell cards share kind 'tool' AND turn Infinity — the
+  // content-derived identity is not unique; only the per-message token
+  // distinguishes them.
+  app.pushLocalMessage({
+    kind: 'tool', turn: Number.POSITIVE_INFINITY, name: 'shell',
+    args: '!first', result: 'FIRST_RESULT', status: 'ok',
+  })
+  app.pushLocalMessage({
+    kind: 'tool', turn: Number.POSITIVE_INFINITY, name: 'shell',
+    args: '!second', result: '', status: 'running',
+  })
+  await vt.waitForRender()
+  const view = vt.getViewport()
+  const row = view.findIndex(line => line.includes('!first'))
+  assert.ok(row >= 0, `first card row missing:\n${view.join('\n')}`)
+  // Press the first card's row (no release yet): the press-time identity
+  // is first's per-message token.
+  vt.sendInput(`\x1b[<0;5;${row + 1}M`)
+  await vt.waitForRender()
+  // clearSettledLocalMessages removes the settled first card; the running
+  // second card survives and shifts onto the pressed cell.
+  app.clearSettledLocalMessages()
+  await vt.waitForRender()
+  const after = vt.getViewport()
+  assert.ok((after[row] ?? '').includes('!second'), `the running card must occupy the pressed row:\n${after.join('\n')}`)
+  // Release on the SAME cell: the synthesized click must NOT expand the
+  // running card (press identity = first's token ≠ current = second's token).
+  vt.sendInput(`\x1b[<0;5;${row + 1}m`)
+  await vt.waitForRender()
+  const overrides = (app as unknown as { expandedOverride: Map<unknown, boolean> }).expandedOverride
+  assert.equal(overrides.size, 0, `the stale press must not expand the repainted card:\n${vt.getViewport().join('\n')}`)
+  app.stop()
+})
+
+test('fullscreen transcript click: a resize between press and release cannot act against the stale frame (mouse parity)', async () => {
+  const { vt, app } = startApp()
+  app.setFullscreen(true)
+  app.setTranscriptDetailExpanded(false)
+  await vt.waitForRender()
+  app.setTranscript([{
+    kind: 'tool', turn: 0, name: 'grep', args: '{"pattern":"AAA"}',
+    result: 'AAA', status: 'ok', resultBlocks: [],
+  }])
+  await vt.waitForRender()
+  const view = vt.getViewport()
+  const row = view.findIndex(line => line.includes('AAA'))
+  assert.ok(row >= 0, `tool message row missing:\n${view.join('\n')}`)
+  // Press the tool message row (no release yet).
+  vt.sendInput(`\x1b[<0;5;${row + 1}M`)
+  await vt.waitForRender()
+  // Resize WITHOUT repainting: the snapshot still reflects the old frame,
+  // so the release must not act against it (the release-time geometry
+  // guard consumes the gesture).
+  vt.resize(100, 30)
+  vt.sendInput(`\x1b[<0;5;${row + 1}m`)
+  await vt.waitForRender()
+  const final = vt.getViewport()
+  assert.equal(final.filter(line => line.includes('AAA')).length, 1, `the stale-frame release must not expand the message:\n${final.join('\n')}`)
+  app.stop()
+})
+
+test('fullscreen transcript click: a resize + repaint between press and release cannot transfer the gesture (mouse parity)', async () => {
+  const { vt, app } = startApp()
+  app.setFullscreen(true)
+  app.setTranscriptDetailExpanded(false)
+  await vt.waitForRender()
+  app.setTranscript([{
+    kind: 'tool', turn: 0, name: 'grep', args: '{"pattern":"AAA"}',
+    result: 'AAA', status: 'ok', resultBlocks: [],
+  }])
+  await vt.waitForRender()
+  const view = vt.getViewport()
+  const row = view.findIndex(line => line.includes('AAA'))
+  assert.ok(row >= 0, `tool message row missing:\n${view.join('\n')}`)
+  // Press the tool message row (no release yet): the press resolved
+  // against the 80x24 frame.
+  vt.sendInput(`\x1b[<0;5;${row + 1}M`)
+  await vt.waitForRender()
+  // Resize AND repaint: the new frame commits a snapshot at the new
+  // dimensions — the same owner/row may sit on the release cell, but the
+  // press began on the OLD geometry, so the gesture must not transfer.
+  vt.resize(100, 30)
+  await vt.waitForRender()
+  vt.sendInput(`\x1b[<0;5;${row + 1}m`)
+  await vt.waitForRender()
+  const final = vt.getViewport()
+  assert.equal(final.filter(line => line.includes('AAA')).length, 1, `the cross-frame release must not expand the message:\n${final.join('\n')}`)
+  app.stop()
+})
+
+test('fullscreen transcript click: a question-frame press clears the stale background gesture (mouse parity)', async () => {
+  const { vt, app } = startApp()
+  app.setFullscreen(true)
+  app.setTranscriptDetailExpanded(false)
+  await vt.waitForRender()
+  app.setTranscript([{
+    kind: 'tool', turn: 0, name: 'grep', args: '{"pattern":"AAA"}',
+    result: 'AAA', status: 'ok', resultBlocks: [],
+  }])
+  await vt.waitForRender()
+  const view = vt.getViewport()
+  const row = view.findIndex(line => line.includes('AAA'))
+  assert.ok(row >= 0, `tool message row missing:\n${view.join('\n')}`)
+  // Press the tool message row (no release): the press-time identity is A.
+  vt.sendInput(`\x1b[<0;5;${row + 1}M`)
+  await vt.waitForRender()
+  // A question takes over the seat (its frame covers the bottom rows).
+  const answers = app.askQuestions([{ id: 'q1', question: 'Q1', options: [{ label: 'Yes' }] }])
+  answers.catch(() => {})
+  await vt.waitForRender()
+  // Press the SAME row again while the question is up — at a DIFFERENT
+  // column (a different word, so the fork never reads a double-click):
+  // the question branch must clear the stale background gesture — a
+  // release after the question closes must not resurrect it.
+  vt.sendInput(`\x1b[<0;20;${row + 1}M`)
+  await vt.waitForRender()
+  // Esc closes the question before the mouse release.
+  vt.sendInput('\x1b')
+  await vt.waitForRender()
+  // Release on the same cell: the click must NOT toggle the background
+  // message (the stale gesture was cleared by the question-frame press).
+  vt.sendInput(`\x1b[<0;20;${row + 1}m`)
+  await vt.waitForRender()
+  const final = vt.getViewport()
+  assert.equal(final.filter(line => line.includes('AAA')).length, 1, `the stale background gesture must not toggle the message:\n${final.join('\n')}`)
+  answers.catch(() => {})
+  app.stop()
+})
+
+function diffCallArgs(): string {
+  return JSON.stringify({ file_path: 'src/foo.ts', old_string: 'a\nb\nc', new_string: 'a\nB\nc' })
+}
+
+function diffCallEvent(seq: number, callId: string, args = diffCallArgs()): SessionEvent {
+  return {
+    type: 'tool/call',
+    seq: SessionSeq(seq),
+    time: 1_700_000_000_000 + seq,
+    data: { turn: 0, step: 0, callId: ToolCallId(callId), name: 'edit', arguments: args },
+  }
+}
+
+function diffResultEvent(seq: number, callId: string, text: string, isError = false): SessionEvent {
+  return {
+    type: 'tool/result',
+       surfaceOp: 'append',
+    seq: SessionSeq(seq),
+    time: 1_700_000_000_000 + seq,
+    data: {
+      turn: 0,
+      step: 0,
+      message: createToolResultMessage({ callId: ToolCallId(callId), content: [{ type: 'text', text }], isError }),
+    },
+  }
+}
+
+function emptyResultEvent(seq: number, callId: string, isError = false): SessionEvent {
+  return {
+    type: 'tool/result',
+       surfaceOp: 'append',
+    seq: SessionSeq(seq),
+    time: 1_700_000_000_000 + seq,
+    data: {
+      turn: 0,
+      step: 0,
+      message: createToolResultMessage({ callId: ToolCallId(callId), content: [], isError }),
+    },
+  }
+}
+
+function subagentRouteCallEvent(seq: number, callId: string, args: string): SessionEvent {
+  return {
+    type: 'tool/call',
+    seq: SessionSeq(seq),
+    time: 1_700_000_000_000 + seq,
+    data: { turn: 0, step: 0, callId: ToolCallId(callId), name: 'subagent_route', arguments: args },
+  }
+}
+
+function subagentRouteResultEvent(seq: number, callId: string): SessionEvent {
+  return {
+    type: 'tool/result',
+       surfaceOp: 'append',
+    seq: SessionSeq(seq),
+    time: 1_700_000_000_000 + seq,
+    data: {
+      turn: 0,
+      step: 0,
+      message: createToolResultMessage({
+        callId: ToolCallId(callId),
+        content: [{ type: 'text', text: 'started background subagent job job-1' }],
+        isError: false,
+      }),
+    },
+  }
+}
+
+test('a running edit card renders its call-time diff', async () => {
+  const vt = new VirtualTerminal(100, 24)
+  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, {
+    present: {
+      call: () => ({
+        card: 'diff' as const,
+        title: 'Edit src/foo.ts',
+        diffs: [{ path: 'src/foo.ts', oldText: 'PRESENTER_OLD', newText: 'PRESENTER_NEW' }],
+        locations: [],
+      }),
+      result: () => undefined,
+    },
+  })
+  app.start()
+
+  startedApps.add(app)
+  app.setTranscriptDetailExpanded(true)
+  const folder = new TranscriptFolder()
+  folder.apply([diffCallEvent(0, 'call-diff-1')])
+  app.setTranscript(folder.messages())
+  await vt.waitForRender()
+  const view = vt.getViewport().join('\n')
+  assert.ok(view.includes('Edit src/foo.ts [running]  +1 -1'), `diff stats missing from the card header:\n${view}`)
+  assert.ok(!view.includes('+1 -1 src/foo.ts'), `the Edit body must not repeat its path header:\n${view}`)
+  assert.ok(view.includes('- b'), `delete row missing:\n${view}`)
+  assert.ok(view.includes('+ B'), `add row missing:\n${view}`)
+  assert.ok(!view.includes('PRESENTER_OLD') && !view.includes('PRESENTER_NEW'), `running Edit must use call-time data:\n${view}`)
+  app.stop()
+})
+
+test('subagent-family tool cards show the model/provider line when the call carries it', async () => {
+  const vt = new VirtualTerminal(100, 24)
+  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} })
+  app.start()
+
+  startedApps.add(app)
+  app.setTranscriptDetailExpanded(true)
+  // A running subagent_route dispatch with an explicit model/provider.
+  const args = JSON.stringify({ description: 'research', prompt: 'look it up', provider: 'ollama', model: 'deepseek-v4' })
+  const folder = new TranscriptFolder()
+  folder.apply([subagentRouteCallEvent(0, 'call-route-1', args)])
+  app.setTranscript(folder.messages())
+  await vt.waitForRender()
+  let view = vt.getViewport().join('\n')
+  assert.ok(view.includes('deepseek-v4 · ollama'), `running card must show the model line:\n${view}`)
+  // Settled: the line survives above the result.
+  const settled = new TranscriptFolder()
+  settled.apply([subagentRouteCallEvent(0, 'call-route-1', args), subagentRouteResultEvent(1, 'call-route-1')])
+  app.setTranscript(settled.messages())
+  await vt.waitForRender()
+  view = vt.getViewport().join('\n')
+  assert.ok(view.includes('deepseek-v4 · ollama'), `settled card must keep the model line:\n${view}`)
+  app.stop()
+})
+
+test('subagent-family cards without an explicit model render unchanged (compatibility)', async () => {
+  const vt = new VirtualTerminal(100, 24)
+  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} })
+  app.start()
+
+  startedApps.add(app)
+  app.setTranscriptDetailExpanded(true)
+  // The official subagent tool never carries model/provider in the args
+  // (deployment config owns the route): no model line, no extra row.
+  const args = JSON.stringify({ description: 'research', prompt: 'deep dive', run_in_background: false })
+  const folder = new TranscriptFolder()
+  folder.apply([subagentRouteCallEvent(0, 'call-route-2', args)])
+  app.setTranscript(folder.messages())
+  await vt.waitForRender()
+  const view = vt.getViewport().join('\n')
+  assert.ok(!view.includes('· ollama'), `no provider must not render a model line:\n${view}`)
+  assert.ok(view.includes('subagent_route'), `the card itself must still render:\n${view}`)
+  app.stop()
+})
+
+test('a settled Edit keeps folded and expanded views on the applied result diff', async () => {
+  const vt = new VirtualTerminal(100, 24)
+  const resultOld = ['context before', 'RESULT_OLD', 'context after 1', 'context after 2', 'context after 3'].join('\n')
+  const resultNew = ['context before', 'RESULT_NEW', 'context after 1', 'context after 2', 'context after 3'].join('\n')
+  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, {
+    present: {
+      call: () => ({
+        card: 'diff' as const,
+        title: 'Edit src/foo.ts',
+        diffs: [{ path: 'src/foo.ts', oldText: 'CALL_OLD', newText: 'CALL_NEW' }],
+        locations: [],
+      }),
+      result: () => ({
+        card: 'diff' as const,
+        title: 'Edit src/foo.ts',
+        diffs: [{ path: 'src/foo.ts', oldText: resultOld, newText: resultNew }],
+        locations: [],
+      }),
+    },
+  })
+  app.start()
+
+  startedApps.add(app)
+  const folder = new TranscriptFolder()
+  folder.apply([diffCallEvent(0, 'call-diff-applied'), diffResultEvent(1, 'call-diff-applied', 'The file src/foo.ts has been updated successfully.')])
+  app.setTranscript(folder.messages())
+  app.setTranscriptDetailExpanded(false)
+  await vt.waitForRender()
+  const stripAnsi = (text: string): string => text.replace(/\x1b\[[0-9;]*m/g, '')
+  const folded = stripAnsi(vt.getViewport().join('\n'))
+  assert.ok(folded.includes('Edit src/foo.ts [ok]  +1 -1'), `folded result stats missing:\n${folded}`)
+  assert.ok(folded.includes('RESULT_OLD') && folded.includes('RESULT_NEW'), `folded card must use applied diff:\n${folded}`)
+  assert.ok(!folded.includes('CALL_OLD') && !folded.includes('CALL_NEW'), `folded card used call-time diff:\n${folded}`)
+  assert.ok(!folded.includes('updated successfully'), `structured success must suppress raw result text:\n${folded}`)
+  assert.equal(folded.split('src/foo.ts').length - 1, 1, `Edit path must belong only to the card header:\n${folded}`)
+  assert.ok(folded.includes('more diff lines hidden'), `folded cap must explain hidden context:\n${folded}`)
+
+  app.setTranscriptDetailExpanded(true)
+  await vt.waitForRender()
+  const expanded = stripAnsi(vt.getViewport().join('\n'))
+  assert.ok(expanded.includes('Edit src/foo.ts [ok]  +1 -1'), `expanded result stats missing:\n${expanded}`)
+  assert.ok(expanded.includes('RESULT_OLD') && expanded.includes('RESULT_NEW') && expanded.includes('context after 3'), `expanded card must reveal the same applied diff:\n${expanded}`)
+  assert.ok(!expanded.includes('CALL_OLD') && !expanded.includes('CALL_NEW'), `expanded card switched to call-time diff:\n${expanded}`)
+  assert.equal(expanded.split('src/foo.ts').length - 1, 1, `expanded Edit path must appear once:\n${expanded}`)
+  app.stop()
+})
+
+test('a folded settled Edit caps the result diff across all hunks', async () => {
+  const vt = new VirtualTerminal(100, 40)
+  const resultDiffs = Array.from({ length: 8 }, (_, index) => ({
+    path: 'src/foo.ts',
+    oldText: `old-${index}`,
+    newText: `new-${index}`,
+  }))
+  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, {
+    present: {
+      call: () => undefined,
+      result: () => ({
+        card: 'diff' as const,
+        title: 'Edit src/foo.ts',
+        diffs: resultDiffs,
+        locations: [],
+      }),
+    },
+  })
+  app.start()
+
+  startedApps.add(app)
+  const folder = new TranscriptFolder()
+  folder.apply([diffCallEvent(0, 'call-diff-folded-hunks'), diffResultEvent(1, 'call-diff-folded-hunks', 'updated')])
+  app.setTranscript(folder.messages())
+  app.setTranscriptDetailExpanded(false)
+  await vt.waitForRender()
+  const stripAnsi = (text: string): string => text.replace(/\x1b\[[0-9;]*m/g, '')
+  const folded = stripAnsi(vt.getViewport().join('\n'))
+  const changedRows = folded.split('\n').filter(line => /(?:old|new)-\d+/.test(line))
+  assert.equal(changedRows.length, 4, `folded result body must share one global four-row budget:\n${folded}`)
+  assert.ok(folded.includes('more changes hidden'), `folded multi-hunk result must show an omission marker:\n${folded}`)
+  app.stop()
+})
+
+test('a multi-hunk Edit keeps path ownership in the card header', async () => {
+  const vt = new VirtualTerminal(100, 24)
+  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, {
+    present: {
+      call: () => ({
+        card: 'diff' as const,
+        title: 'Edit src/foo.ts',
+        diffs: [{ path: 'src/foo.ts', oldText: 'call-old', newText: 'call-new' }],
+        locations: [],
+      }),
+      result: () => ({
+        card: 'diff' as const,
+        title: 'Edit src/foo.ts',
+        diffs: [
+          { path: 'src/foo.ts', oldText: 'first-old', newText: 'first-new' },
+          { path: 'src/foo.ts', oldText: 'second-old', newText: 'second-new' },
+        ],
+        locations: [],
+      }),
+    },
+  })
+  app.start()
+
+  startedApps.add(app)
+  app.setTranscriptDetailExpanded(true)
+  const folder = new TranscriptFolder()
+  folder.apply([diffCallEvent(0, 'call-diff-multi'), diffResultEvent(1, 'call-diff-multi', 'The file src/foo.ts has been updated successfully.')])
+  app.setTranscript(folder.messages())
+  await vt.waitForRender()
+  const stripAnsi = (text: string): string => text.replace(/\x1b\[[0-9;]*m/g, '')
+  const view = stripAnsi(vt.getViewport().join('\n'))
+  assert.ok(view.includes('Edit src/foo.ts [ok]  +2 -2'), `aggregate stats missing:\n${view}`)
+  assert.ok((view.match(/\+1 -1/g) ?? []).length >= 2, `multi-hunk stats-only separators missing:\n${view}`)
+  assert.equal(view.split('src/foo.ts').length - 1, 1, `multi-hunk Edit path must appear once:\n${view}`)
+  assert.ok(!view.includes('+1 -1 src/foo.ts'), `multi-hunk body must not repeat the path:\n${view}`)
+  app.stop()
+})
+
+test('narrow Edit headers preserve status across running, success, and error states', async () => {
+  const vt = new VirtualTerminal(24, 24)
+  const args = JSON.stringify({
+    file_path: 'src/very-long-file-name.ts',
+    old_string: 'old',
+    new_string: 'new',
+  })
+  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, {
+    present: {
+      call: () => ({
+        card: 'diff' as const,
+        title: 'Edit src/very-long-file-name.ts',
+        diffs: [{ path: 'src/very-long-file-name.ts', oldText: 'old', newText: 'new' }],
+        locations: [],
+      }),
+      result: () => ({
+        card: 'diff' as const,
+        title: 'Edit src/very-long-file-name.ts',
+        diffs: [{ path: 'src/very-long-file-name.ts', oldText: 'old', newText: 'new' }],
+        locations: [],
+      }),
+    },
+  })
+  app.start()
+  startedApps.add(app)
+  app.setTranscriptDetailExpanded(true)
+  const stripAnsi = (text: string): string => text.replace(/\x1b\[[0-9;]*m/g, '')
+  const assertHeaderStatus = async (expected: string, events: SessionEvent[]): Promise<void> => {
+    const folder = new TranscriptFolder()
+    folder.apply(events)
+    app.setTranscript(folder.messages())
+    await vt.waitForRender()
+    const rows = vt.getViewport().map(stripAnsi)
+    const header = rows.find(line => line.includes('Edit')) ?? ''
+    assert.ok(header.includes(expected), `operation/path/status must stay on one header row:\n${rows.join('\n')}`)
+    assert.equal(rows.filter(line => line.includes('Edit')).length, 1, `Edit header wrapped unexpectedly:\n${rows.join('\n')}`)
+  }
+
+  await assertHeaderStatus('[running]', [diffCallEvent(0, 'call-diff-narrow', args)])
+  await assertHeaderStatus('[ok]', [diffCallEvent(2, 'call-diff-narrow-ok', args), diffResultEvent(3, 'call-diff-narrow-ok', 'done')])
+  vt.resize(100, 24)
+  await vt.waitForRender()
+  assert.ok(vt.getViewport().some(line => line.includes('src/very-long-file-name.ts') && line.includes('[ok]')))
+  vt.resize(24, 24)
+  await assertHeaderStatus('[error]', [diffCallEvent(4, 'call-diff-narrow-error', args), diffResultEvent(5, 'call-diff-narrow-error', 'failed', true)])
+  app.stop()
+})
+
+test('expanded non-Edit headers retain full wrapped descriptions', async () => {
+  const vt = new VirtualTerminal(28, 24)
+  const pattern = 'needle-that-must-wrap-12345'
+  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} })
+  app.start()
+
+  startedApps.add(app)
+  app.setTranscriptDetailExpanded(true)
+  app.setTranscript([{
+    kind: 'tool', turn: 0, name: 'grep',
+    args: JSON.stringify({ pattern, path: 'src' }),
+    result: 'match', status: 'ok', resultBlocks: [],
+  }])
+  await vt.waitForRender()
+  const view = vt.getViewport().join('\n')
+  assert.ok(view.replace(/\n/g, '').includes(pattern), `non-Edit expanded header must wrap instead of truncating:\n${view}`)
+  app.stop()
+})
+
+test('a successful Edit with a non-diff result view falls back consistently', async () => {
+  const vt = new VirtualTerminal(100, 24)
+  const args = JSON.stringify({ file_path: 'src/foo.ts', old_string: 'CALL_OLD', new_string: 'CALL_NEW' })
+  const resultErrors: boolean[] = []
+  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, {
+    present: {
+      call: () => ({
+        card: 'diff' as const,
+        title: 'Edit src/foo.ts',
+        diffs: [{ path: 'src/foo.ts', oldText: 'CALL_OLD', newText: 'CALL_NEW' }],
+        locations: [],
+      }),
+      result: (_name, _args, result) => {
+        resultErrors.push(result.isError)
+        return { card: 'generic' as const, title: 'Not an applied diff', content: [{ type: 'text', text: 'GENERIC_RESULT' }] }
+      },
+    },
+  })
+  app.start()
+
+  startedApps.add(app)
+  const folder = new TranscriptFolder()
+  folder.apply([diffCallEvent(0, 'call-diff-generic', args), diffResultEvent(1, 'call-diff-generic', 'raw result')])
+  app.setTranscript(folder.messages())
+  app.setTranscriptDetailExpanded(false)
+  await vt.waitForRender()
+  const stripAnsi = (text: string): string => text.replace(/\x1b\[[0-9;]*m/g, '')
+  const folded = stripAnsi(vt.getViewport().join('\n'))
+  assert.ok(folded.includes('CALL_OLD') && folded.includes('CALL_NEW'), `folded fallback diff missing:\n${folded}`)
+  assert.ok(!folded.includes('GENERIC_RESULT'), `folded card must not use a non-diff result view:\n${folded}`)
+
+  app.setTranscriptDetailExpanded(true)
+  await vt.waitForRender()
+  const expanded = stripAnsi(vt.getViewport().join('\n'))
+  assert.ok(expanded.includes('CALL_OLD') && expanded.includes('CALL_NEW'), `expanded fallback diff missing:\n${expanded}`)
+  assert.ok(!expanded.includes('GENERIC_RESULT'), `expanded card switched to a non-diff result view:\n${expanded}`)
+  assert.deepEqual(resultErrors, [false, false], 'each folded/expanded rebuild resolves the successful result without an error flag')
+  app.stop()
+})
+
+test('metadata-only successful Edit results render in folded and expanded views', async () => {
+  const vt = new VirtualTerminal(100, 24)
+  const args = JSON.stringify({ file_path: 'src/foo.ts', old_string: 'CALL_OLD', new_string: 'CALL_NEW' })
+  const resultErrors: boolean[] = []
+  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, {
+    present: {
+      call: () => undefined,
+      result: (_name, _args, result) => {
+        resultErrors.push(result.isError)
+        return {
+          card: 'diff' as const,
+          title: 'Edit src/foo.ts',
+          diffs: [{ path: 'src/foo.ts', oldText: 'RESULT_OLD', newText: 'RESULT_NEW' }],
+          locations: [],
+        }
+      },
+    },
+  })
+  app.start()
+
+  startedApps.add(app)
+  const folder = new TranscriptFolder()
+  folder.apply([diffCallEvent(0, 'call-diff-empty-success', args), emptyResultEvent(1, 'call-diff-empty-success')])
+  app.setTranscript(folder.messages())
+  app.setTranscriptDetailExpanded(false)
+  await vt.waitForRender()
+  const stripAnsi = (text: string): string => text.replace(/\x1b\[[0-9;]*m/g, '')
+  const folded = stripAnsi(vt.getViewport().join('\n'))
+  assert.ok(folded.includes('RESULT_OLD') && folded.includes('RESULT_NEW'), `folded metadata diff missing:\n${folded}`)
+  assert.ok(!folded.includes('CALL_OLD') && !folded.includes('CALL_NEW'), `folded view used call data over structured result:\n${folded}`)
+
+  app.setTranscriptDetailExpanded(true)
+  await vt.waitForRender()
+  const expanded = stripAnsi(vt.getViewport().join('\n'))
+  assert.ok(expanded.includes('RESULT_OLD') && expanded.includes('RESULT_NEW'), `expanded metadata diff missing:\n${expanded}`)
+  assert.ok(!expanded.includes('CALL_OLD') && !expanded.includes('CALL_NEW'), `expanded view lost the structured result diff:\n${expanded}`)
+  assert.deepEqual(resultErrors, [false, false], 'metadata-only success remains non-error in both views')
+  app.stop()
+})
+
+test('metadata-only error Edit results stay error and use the attempted call diff', async () => {
+  const vt = new VirtualTerminal(100, 24)
+  const args = JSON.stringify({ file_path: 'src/foo.ts', old_string: 'CALL_OLD', new_string: 'CALL_NEW' })
+  const resultErrors: boolean[] = []
+  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, {
+    present: {
+      call: () => ({
+        card: 'diff' as const,
+        title: 'Edit src/foo.ts',
+        diffs: [{ path: 'src/foo.ts', oldText: 'CALL_OLD', newText: 'CALL_NEW' }],
+        locations: [],
+      }),
+      result: (_name, _args, result) => {
+        resultErrors.push(result.isError)
+        return {
+          card: 'diff' as const,
+          title: 'Edit src/foo.ts',
+          diffs: [{ path: 'src/foo.ts', oldText: 'RESULT_OLD', newText: 'RESULT_NEW' }],
+          locations: [],
+        }
+      },
+    },
+  })
+  app.start()
+
+  startedApps.add(app)
+  const folder = new TranscriptFolder()
+  folder.apply([diffCallEvent(0, 'call-diff-empty-error', args), emptyResultEvent(1, 'call-diff-empty-error', true)])
+  app.setTranscript(folder.messages())
+  app.setTranscriptDetailExpanded(false)
+  await vt.waitForRender()
+  const stripAnsi = (text: string): string => text.replace(/\x1b\[[0-9;]*m/g, '')
+  const folded = stripAnsi(vt.getViewport().join('\n'))
+  assert.ok(folded.includes('Edit src/foo.ts [error]'), `folded error identity missing:\n${folded}`)
+  assert.ok(folded.includes('CALL_OLD') && folded.includes('CALL_NEW'), `folded attempted diff missing:\n${folded}`)
+  assert.ok(!folded.includes('RESULT_OLD') && !folded.includes('RESULT_NEW'), `folded error used applied data:\n${folded}`)
+  assert.ok(!folded.includes('+1 -1'), `folded error fabricated success stats:\n${folded}`)
+
+  app.setTranscriptDetailExpanded(true)
+  await vt.waitForRender()
+  const expanded = stripAnsi(vt.getViewport().join('\n'))
+  assert.ok(expanded.includes('Edit src/foo.ts [error]'), `expanded error identity missing:\n${expanded}`)
+  assert.ok(expanded.includes('CALL_OLD') && expanded.includes('CALL_NEW'), `expanded attempted diff missing:\n${expanded}`)
+  assert.ok(!expanded.includes('RESULT_OLD') && !expanded.includes('RESULT_NEW'), `expanded error used applied data:\n${expanded}`)
+  assert.deepEqual(resultErrors, [true], 'expanded error forwards isError to the presenter')
+  app.stop()
+})
+
+test('malformed Edit args never substitute presenter call diffs', async () => {
+  const vt = new VirtualTerminal(100, 24)
+  let callCount = 0
+  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, {
+    present: {
+      call: () => {
+        callCount += 1
+        return {
+          card: 'diff' as const,
+          title: 'Edit src/presenter-only.ts',
+          diffs: [{ path: 'src/presenter-only.ts', oldText: 'PRESENTER_OLD', newText: 'PRESENTER_NEW' }],
+          locations: [],
+        }
+      },
+      result: () => undefined,
+    },
+  })
+  app.start()
+
+  startedApps.add(app)
+  const folder = new TranscriptFolder()
+  folder.apply([diffCallEvent(0, 'call-malformed-edit', '{not-json'), diffResultEvent(1, 'call-malformed-edit', 'unstructured result')])
+  app.setTranscript(folder.messages())
+  app.setTranscriptDetailExpanded(false)
+  await vt.waitForRender()
+  const stripAnsi = (text: string): string => text.replace(/\x1b\[[0-9;]*m/g, '')
+  const folded = stripAnsi(vt.getViewport().join('\n'))
+  assert.ok(!folded.includes('PRESENTER_OLD') && !folded.includes('PRESENTER_NEW'), `folded malformed Edit used presenter call data:\n${folded}`)
+
+  app.setTranscriptDetailExpanded(true)
+  await vt.waitForRender()
+  const expanded = stripAnsi(vt.getViewport().join('\n'))
+  assert.ok(!expanded.includes('PRESENTER_OLD') && !expanded.includes('PRESENTER_NEW'), `expanded malformed Edit used presenter call data:\n${expanded}`)
+  assert.equal(callCount, 0, 'malformed Edit args must not invoke a presenter call diff fallback')
+  app.stop()
+})
+
+test('a completed diff card without a result view falls back to the call-time diff', async () => {
+  const vt = new VirtualTerminal(100, 24)
+  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, {
+    present: {
+      call: () => ({
+        card: 'diff' as const,
+        title: 'Edit src/foo.ts',
+        diffs: [{ path: 'src/foo.ts', oldText: 'a\nb\nc', newText: 'a\nB\nc' }],
+        locations: [],
+      }),
+      result: () => undefined, // no meta on replay: the tool attaches no view
+    },
+  })
+  app.start()
+
+  startedApps.add(app)
+  app.setTranscriptDetailExpanded(true)
+  const folder = new TranscriptFolder()
+  folder.apply([diffCallEvent(0, 'call-diff-3'), diffResultEvent(1, 'call-diff-3', 'The file src/foo.ts has been updated successfully.')])
+  app.setTranscript(folder.messages())
+  await vt.waitForRender()
+  const view = vt.getViewport().join('\n')
+  assert.ok(view.includes('Edit src/foo.ts [ok]  +1 -1'), `call diff stats missing from the card header:\n${view}`)
+  assert.ok(!view.includes('+1 -1 src/foo.ts'), `the Edit body must not repeat its path header:\n${view}`)
+  assert.ok(!view.includes('updated successfully'), `raw result text must not replace the diff:\n${view}`)
+  app.stop()
+})
+
+test('an error Edit stays an error and never renders an applied result diff', async () => {
+  const vt = new VirtualTerminal(100, 24)
+  const args = JSON.stringify({ file_path: 'src/foo.ts', old_string: 'CALL_OLD', new_string: 'CALL_NEW' })
+  const resultErrors: boolean[] = []
+  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, {
+    present: {
+      call: () => ({
+        card: 'diff' as const,
+        title: 'Edit src/foo.ts',
+        diffs: [{ path: 'src/foo.ts', oldText: 'CALL_OLD', newText: 'CALL_NEW' }],
+        locations: [],
+      }),
+      result: (_name, _args, result) => {
+        resultErrors.push(result.isError)
+        return {
+          card: 'diff' as const,
+          title: 'Edit src/foo.ts',
+          diffs: [{ path: 'src/foo.ts', oldText: 'RESULT_OLD', newText: 'RESULT_NEW' }],
+          locations: [],
+        }
+      },
+    },
+  })
+  app.start()
+
+  startedApps.add(app)
+  const folder = new TranscriptFolder()
+  folder.apply([diffCallEvent(0, 'call-diff-error', args), diffResultEvent(1, 'call-diff-error', 'edit failed', true)])
+  app.setTranscript(folder.messages())
+  app.setTranscriptDetailExpanded(false)
+  await vt.waitForRender()
+  const stripAnsi = (text: string): string => text.replace(/\x1b\[[0-9;]*m/g, '')
+  const folded = stripAnsi(vt.getViewport().join('\n'))
+  assert.ok(folded.includes('Edit src/foo.ts [error]'), `error identity missing:\n${folded}`)
+  assert.ok(folded.includes('CALL_OLD') && folded.includes('CALL_NEW'), `error card should show the attempted call diff:\n${folded}`)
+  assert.ok(!folded.includes('RESULT_OLD') && !folded.includes('RESULT_NEW'), `error card must not show an applied result diff:\n${folded}`)
+  assert.ok(!folded.includes('+1 -1'), `error card must not fabricate success stats:\n${folded}`)
+
+  app.setTranscriptDetailExpanded(true)
+  await vt.waitForRender()
+  const expanded = stripAnsi(vt.getViewport().join('\n'))
+  assert.ok(expanded.includes('Edit src/foo.ts [error]'), `expanded error identity missing:\n${expanded}`)
+  assert.ok(expanded.includes('CALL_OLD') && expanded.includes('CALL_NEW'), `expanded error card switched diff source:\n${expanded}`)
+  assert.ok(!expanded.includes('RESULT_OLD') && !expanded.includes('RESULT_NEW'), `expanded error card rendered applied data:\n${expanded}`)
+  assert.deepEqual(resultErrors, [true], 'expanded error rendering preserves isError')
+  app.stop()
+})
+
+test('an error Edit ignores non-diff result views and keeps the call diff', async () => {
+  const vt = new VirtualTerminal(100, 24)
+  const args = JSON.stringify({ file_path: 'src/foo.ts', old_string: 'CALL_OLD', new_string: 'CALL_NEW' })
+  const resultErrors: boolean[] = []
+  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, {
+    present: {
+      call: () => ({
+        card: 'diff' as const,
+        title: 'Edit src/foo.ts',
+        diffs: [{ path: 'src/foo.ts', oldText: 'CALL_OLD', newText: 'CALL_NEW' }],
+        locations: [],
+      }),
+      result: (_name, _args, result) => {
+        resultErrors.push(result.isError)
+        return { card: 'generic' as const, title: 'Failed Edit', content: [{ type: 'text', text: 'RESULT_GENERIC' }] }
+      },
+    },
+  })
+  app.start()
+
+  startedApps.add(app)
+  const folder = new TranscriptFolder()
+  folder.apply([diffCallEvent(0, 'call-diff-error-generic', args), diffResultEvent(1, 'call-diff-error-generic', 'edit failed', true)])
+  app.setTranscript(folder.messages())
+  app.setTranscriptDetailExpanded(false)
+  await vt.waitForRender()
+  const stripAnsi = (text: string): string => text.replace(/\x1b\[[0-9;]*m/g, '')
+  const folded = stripAnsi(vt.getViewport().join('\n'))
+  assert.ok(folded.includes('CALL_OLD') && folded.includes('CALL_NEW'), `folded attempted diff missing:\n${folded}`)
+  assert.ok(!folded.includes('RESULT_GENERIC'), `folded error should not show result content:\n${folded}`)
+
+  app.setTranscriptDetailExpanded(true)
+  await vt.waitForRender()
+  const expanded = stripAnsi(vt.getViewport().join('\n'))
+  assert.ok(expanded.includes('CALL_OLD') && expanded.includes('CALL_NEW'), `expanded attempted diff missing:\n${expanded}`)
+  assert.ok(!expanded.includes('RESULT_GENERIC'), `expanded error must not use a non-diff result view:\n${expanded}`)
+  assert.deepEqual(resultErrors, [true], 'expanded error forwards isError to the presenter')
+  app.stop()
+})
+
+test('a big diff card caps in the default view with an expand hint', async () => {
+  const vt = new VirtualTerminal(100, 40)
+  const newLines = Array.from({ length: 30 }, (_, i) => `new ${i}`).join('\n')
+  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, {
+    present: {
+      call: () => ({
+        card: 'diff' as const,
+        title: 'Edit src/big.ts',
+        diffs: [{ path: 'src/big.ts', oldText: null, newText: newLines }],
+        locations: [],
+      }),
+      result: () => undefined,
+    },
+  })
+  app.start()
+
+  startedApps.add(app)
+  app.setTranscriptDetailExpanded(true)
+  const folder = new TranscriptFolder()
+  folder.apply([{
+    type: 'tool/call',
+    seq: SessionSeq(0),
+    time: 1_700_000_000_000,
+    data: {
+      turn: 0,
+      step: 0,
+      callId: ToolCallId('call-diff-4'),
+      name: 'edit',
+      arguments: JSON.stringify({ file_path: 'src/big.ts', old_string: '', new_string: newLines }),
+    },
+  }])
+  app.setTranscript(folder.messages())
+  await vt.waitForRender()
+  const view = vt.getViewport().join('\n')
+  assert.ok(view.includes('Edit src/big.ts [running]  +30'), `create stats missing from the card header:\n${view}`)
+  assert.ok(!view.includes('+30 src/big.ts'), `the Edit body must not repeat its path header:\n${view}`)
+  assert.ok(view.includes('more changes hidden (click to expand)'), `cap footer missing:\n${view}`)
+  app.stop()
+})
+
+// ── PR2 composer submission hold (renderer contract) ───────────────────────
+// The fork Editor keeps the exact submitted document until the Host acceptance;
+// the host input ladder, the public disableSubmit contract and the programmatic
+// mutator fences are the ONE freeze. (Owned here with TuiApp: the product lane's
+// Windows argv budget forbids one more test file.)

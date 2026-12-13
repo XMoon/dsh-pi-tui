@@ -252,7 +252,8 @@ It runs the required checks, product tests, production audit and explicit
 qualifies the package. The release smokes and fresh-profile install must use
 the exact packed candidate; source tests alone are insufficient. The shared
 [quality-gate registry](../../scripts/run-quality-gates.mjs) owns the gate
-inventory and the release-only duplicate-test exclusion.
+inventory and the duplicate Product-test exclusion for callers that require
+the full Product suite.
 
 For everyday pre-push work use [`mise run check`](./development.md#local-pre-push-checks).
 A green preflight does not replace release verification. There is no automatic
@@ -266,31 +267,35 @@ the declared mode. Fresh Profile is required for every npm-mode candidate,
 including ordinary PRs, and is skipped only in Source Mode. Its single-package
 install in a fresh isolated Profile must prove both Direct and Daemon surfaces.
 The `pi2dsh` ecosystem check is nonblocking, not a release-qualification
-substitute. The Linux split-process smoke is required for tag publication. To exercise that exact lane against a branch's
-current candidate before tagging, use GitHub Actions **Run workflow** on an
-npm-mode remote branch and enable `Run full Host/Client Split qualification on
-the selected npm-mode branch`, leaving `split_process_case` empty. A non-empty
-case selector proves only the selected case, not the full lane. Ordinary PRs
-and Source Mode skip the Split lane; a manual request on a Source Mode or
-non-branch ref fails explicitly. See the [test guide](./testing.md#2-running-the-tests)
-for selected-case and full-lane procedures. A manual run qualifies only its
-actual candidate; it cannot replace a release-tag gate or authorize publication.
-When the Split smoke writes its bounded failure report, the job uploads
-`failure.json` as the `split-process-failure` artifact with the real error
-message/stack (Web credential values redacted). Download it before rerunning:
+substitute. The packed Split qualification (the `split-process` matrix's
+applicable native Vitest projects and platform/upgrade selections) is required
+for tag publication. To exercise that
+exact gate against a branch's current candidate before tagging, use GitHub
+Actions **Run workflow** on an npm-mode remote branch and enable **Run packed
+Host/Client Split qualification on this npm-mode branch**, leaving
+`split_process_test_file` empty. A non-empty file selector runs that one whole
+tracked Split Vitest file and proves only that file, not the Release gate.
+Ordinary PRs and Source Mode skip the Split job; a manual request on a Source
+Mode or non-branch ref fails explicitly. See the
+[test guide](./testing.md#split-process-vitest-e2e) for the selection rules. A
+manual run qualifies only its actual candidate; it cannot replace a
+release-tag gate or authorize publication. When the Split job fails, Vitest's
+own reporter output and error stacks are in the Actions log, and the job
+uploads the native Vitest JSON results as `split-process-failure-<lane>`
+artifacts. Download them before rerunning:
 
 ```sh
-gh run download <RUN_ID> --name split-process-failure --dir <destination>
+gh run download <RUN_ID> --pattern 'split-process-failure-*' --dir <destination>
 ```
 
-Raw PTY logs and credentials are not included in that artifact.
+Do not upload the candidate, a Profile or a Session directory alongside them.
 
 To recover a failed phase on the same candidate, use GitHub's **Re-run failed
 jobs** (`gh run rerun <RUN_ID> --failed`). Successful jobs and their artifacts
-are reused within that run only. The aggregate validates the actual run,
-checkout SHA, shard coverage, attempts and parameters; failed, missing or
-incompatible evidence cannot qualify a candidate. Qualification still runs
-its verdict after upstream failure and must pass before publication.
+are reused within that run only. Native Vitest partitions the Product project;
+each shard must succeed with the accepted skip policy and verify the shared
+build digest. Qualification checks the actual matrix result and candidate
+identity, and must pass before publication.
 
 For CI-equivalent dependency resolution, especially after dependency changes,
 run the frozen install before the verification gate:

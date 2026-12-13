@@ -28,6 +28,7 @@
 import type { PendingInputItem, PendingInputReader } from '../../runtime/pending-input-reader-port.ts'
 import type { SessionWriter, WriteOutcome } from '../../runtime/session-writer-port.ts'
 import { SessionScopeSupersededError, type LiveSessionScope } from '../session/scope.ts'
+import { SessionArchivedAdmissionError, sessionArchivedAdmissionNotice } from '../session/archive-admission.ts'
 import { TransitionInProgressError } from '../session/operation-barrier.ts'
 import { formatBytes } from '../../domain/media/format.ts'
 
@@ -468,6 +469,13 @@ export class QueueManagerController {
       } catch (error) {
         if (this.writeToken !== token) return
         this.pending = false
+        if (error instanceof SessionArchivedAdmissionError) {
+          // SB-3: nothing was written; the queue keeps its row and the panel
+          // states the archive fact instead of a generic failure.
+          this.notice = { text: sessionArchivedAdmissionNotice(error), kind: 'error' }
+          this.changed()
+          return
+        }
         if (error instanceof SessionScopeSupersededError) {
           // The captured owner is gone: release local state silently, never
           // notify the replacement Session.
@@ -594,6 +602,11 @@ export class QueueManagerController {
       } catch (error) {
         if (this.writeToken !== token) return
         this.pending = false
+        if (error instanceof SessionArchivedAdmissionError) {
+          this.notice = { text: sessionArchivedAdmissionNotice(error), kind: 'error' }
+          this.changed()
+          return
+        }
         if (error instanceof SessionScopeSupersededError) {
           this.reset()
           this.changed()

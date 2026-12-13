@@ -138,11 +138,10 @@ export function writeC1WorkFixture(profileDir, workDir, options = {}) {
   const fixturePath = join(profileDir, 'split-process-host-work.mjs')
   writeFileSync(fixturePath, readFileSync(source), { mode: 0o600 })
   chmodSync(fixturePath, 0o600)
-  // B0/B1: the run-owned stdio MCP server lives in the SAME isolated profile
-  // as the Host fixture, so the Host fixture can hand its absolute path to the
-  // official McpClient without ever resolving it from the checkout.
+  // The run-owned stdio MCP server lives in the same isolated profile as the
+  // Host fixture so the official MCP client can use its absolute path.
   let scopedMcpServerPath
-  if (options.scopedMcpB0 === true || options.scopedMcpB1 === true) {
+  if (options.scopedMcpB1 === true) {
     scopedMcpServerPath = join(profileDir, 'scoped-mcp-b0-server.mjs')
     writeFileSync(scopedMcpServerPath, readFileSync(join(SCRIPT_DIR, '..', 'fixtures', 'scoped-mcp-b0-server.mjs')), { mode: 0o600 })
     chmodSync(scopedMcpServerPath, 0o600)

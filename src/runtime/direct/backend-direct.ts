@@ -28,14 +28,15 @@ import type { DurableModelSelectionReader, SessionModelSelectionOwnerLike } from
 import { DirectSubagentPort } from './subagent-direct.ts'
 import { DirectSessionReader } from './session-direct.ts'
 import { DirectPendingInputReader } from './pending-input-reader-direct.ts'
-import { DirectSessionWriter } from './session-writer-direct.ts'
+import { DirectSessionWriter, directSessionTitleService } from './session-writer-direct.ts'
+import { DirectSelectedSessionTitle } from './selected-session-title-direct.ts'
 import { DirectSessionLifecycle } from './session-lifecycle-direct.ts'
 import { DirectInteractionPort } from './interaction-direct.ts'
 import { DirectCatalogPort } from './catalog-direct.ts'
 import { DirectConfigPort } from './config-direct.ts'
 import { DirectHostFilePort } from './host-file-direct.ts'
 import { DirectSessionArchive } from './session-archive-direct.ts'
-import { DirectSessionMarkdown } from './session-markdown-direct.ts'
+import { DirectSessionMarkdown, directSessionFormatStat } from './session-markdown-direct.ts'
 import { DirectHostCommandPort } from './host-command-direct.ts'
 import { DirectPluginManagerPort } from './plugin-manager-direct.ts'
 import { DirectJobObservationPort } from './job-observation-direct.ts'
@@ -46,6 +47,7 @@ import { createHostShellPathCompletionBridge } from '../remote/pi-tui-host-user-
 import type { WorkingDirectoryServiceLike } from './working-directory-direct.ts'
 import { DirectDeliveredFileReadPort } from './deliverables-direct.ts'
 import { DirectSessionWorkspaceFacts } from './session-workspace-facts-direct.ts'
+import { DirectSessionArchiveMutation } from './session-archive-mutation-direct.ts'
 import { DirectSchedulePort } from './schedule-direct.ts'
 import { DirectHostDirectoryBrowsePort } from './host-directory-browse-direct.ts'
 import { DirectSessionPolicyPort } from './session-policy-direct.ts'
@@ -73,6 +75,9 @@ export type DirectLiveAgentLike = LiveAgentLike & DirectPendingAgentLike
 export interface DirectBackendDeps {
   readonly ctx: DirectBackendContextLike
   readonly diag: Diag
+  /** SB-3: the Client-root archive fact for the open admission. The Direct
+   *  composition always supplies it; an omitted capability admits. */
+  readonly archiveEligibility?: (sessionId: string) => import('../session-workspace-facts-port.ts').SessionArchiveEligibility
   /** The persisted TUI-settings facade (absent without the Settings service). */
   readonly tuiSettings: TuiSettingsConfig | undefined
   /**
@@ -91,6 +96,8 @@ export interface DirectBackendDeps {
   readonly compose: (presetId?: string) => Promise<CompositionLike>
   /** The exact live Agent of one Session, or undefined when not mounted. */
   readonly agentFor: (sessionId: string) => DirectLiveAgentLike | undefined
+  /** SB-4B: the exact current-or-parked app-owned Agent, never an arbitrary registry lookup. */
+  readonly borrowedAgentFor: (sessionId: string) => { readonly session: { readonly id: string } } | undefined
   /** The live Agent plus the interactive continuable child currently viewed. */
   readonly queueAgentFor: (sessionId: string) => DirectLiveAgentLike | undefined
   /** The existing Direct compgen implementation, injected across the composition boundary. */
@@ -179,18 +186,38 @@ export function createDirectRuntimeBackend(deps: DirectBackendDeps): Backend {
   // projection cut/change feed; the Markdown owner owns the official cold
   // stat/observeSession primitives). The facts adapter stays free of new Host
   // service coupling.
-  const sessionReader = new DirectSessionReader(deps.ctx, deps.liveResolvers, deps.modelSelections)
+  const sessionReader = new DirectSessionReader(deps.ctx, deps.liveResolvers, deps.modelSelections, deps.diag)
+  const selectedSessionTitle = new DirectSelectedSessionTitle({
+    titles: directSessionTitleService(deps.ctx),
+    borrowedAgentFor: deps.borrowedAgentFor,
+    liveAgentFor: sessionId => deps.liveResolvers.agentOf(sessionId as never) as import('./selected-session-title-direct.ts').DirectSelectedTitleAgentLike | undefined,
+    liveSessionFor: sessionId => deps.liveResolvers.sessionOf(sessionId as never) as { readonly id: string } | undefined,
+    archiveEligibility: deps.archiveEligibility ?? (() => 'unknown'),
+  })
   const sessionMarkdown = new DirectSessionMarkdown(deps.ctx)
   // The Direct Windows Host shell completion reuses the SAME Host path bridge
   // as the split Host; POSIX Direct keeps its existing fork path provider.
   const hostPathCompletion = createHostShellPathCompletionBridge()
   return createDirectBackend(
-    new DirectSubagentPort(deps.ctx),
+    new DirectSubagentPort(deps.ctx, deps.archiveEligibility),
     sessionReader,
     new DirectPendingInputReader(deps.queueAgentFor),
     new DirectSessionWriter(deps.ctx, deps.agentFor, deps.queueAgentFor),
-    new DirectSessionLifecycle(deps.ctx, deps.compose, deps.ownerPool),
-    new DirectInteractionPort(deps.ctx, deps.agentFor),
+    new DirectSessionLifecycle(
+      deps.ctx,
+      deps.compose,
+      deps.ownerPool,
+      deps.archiveEligibility,
+      // SB-4C: the selected-only preflight/title capabilities reuse the SAME
+      // Direct reader, Markdown stat seam and official title service above.
+      {
+        liveSessionOf: sessionId => sessionReader.inspectorLiveSession(sessionId),
+        formatStat: sessionId => directSessionFormatStat(deps.ctx, sessionId),
+        forkTakenTitles: signal => sessionReader.forkTakenTitles(signal),
+        titleService: directSessionTitleService(deps.ctx),
+      },
+    ),
+    new DirectInteractionPort(deps.ctx, deps.agentFor, deps.archiveEligibility),
     new DirectCatalogPort(deps.ctx, deps.agentFor, deps.modelSelections, deps.diag),
     new DirectConfigPort(deps.ctx, deps.tuiSettings, deps.agentFor, () => mcpServers.currentGeneration()),
     new DirectHostFilePort(deps.agentFor, deps.ctx),
@@ -281,5 +308,11 @@ export function createDirectRuntimeBackend(deps: DirectBackendDeps): Backend {
     // and every settlement is generation-bound.
     mcpServers,
     cuaAccess,
+    // SB-3: the official in-process Workspace archive mutation.
+    new DirectSessionArchiveMutation(deps.ctx),
+    // SB-4B: the selected-title adapter constructed above is the actual
+    // production capability; omitting it here silently removes Rename from
+    // the whole Direct application even though its adapter exists.
+    selectedSessionTitle,
   )
 }

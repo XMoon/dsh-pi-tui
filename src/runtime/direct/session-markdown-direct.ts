@@ -47,6 +47,28 @@ interface SessionPersistenceLike {
 /** The official stable Session Query not-found machine code. */
 const SESSION_QUERY_SESSION_NOT_FOUND = 'SESSION_QUERY_SESSION_NOT_FOUND'
 
+/** The official header-only format fact used by the Inspector and the selected
+ *  Session Fork preflight. It reads the SAME `sessionPersistence.stat` seam and
+ *  never opens, retains, migrates or reads the Session log. The result keeps
+ *  "capability absent", "record absent" and "record observed" distinct so a
+ *  selected Fork never treats an unprovable format as current. */
+export type DirectSessionFormatStat =
+  | { readonly kind: 'observed'; readonly formatStatus?: 'current' | 'migration-required' }
+  | { readonly kind: 'absent' }
+  | { readonly kind: 'unavailable' }
+
+export async function directSessionFormatStat(
+  ctx: HostContextLike,
+  sessionId: string,
+  signal?: AbortSignal,
+): Promise<DirectSessionFormatStat> {
+  const persistence = ctx.get('sessionPersistence') as SessionPersistenceLike | undefined
+  if (persistence === undefined) return { kind: 'unavailable' }
+  const snapshot = await persistence.stat(SessionId(sessionId), signal === undefined ? undefined : { signal })
+  if (snapshot === undefined) return { kind: 'absent' }
+  return { kind: 'observed', ...(snapshot.formatStatus === undefined ? {} : { formatStatus: snapshot.formatStatus }) }
+}
+
 /** The Direct `SessionMarkdownPort` adapter: official Host Markdown read. */
 export class DirectSessionMarkdown implements SessionMarkdownPort {
   private readonly ctx: HostContextLike
@@ -62,9 +84,10 @@ export class DirectSessionMarkdown implements SessionMarkdownPort {
     sessionId: string,
     signal: AbortSignal,
   ): Promise<{ readonly formatStatus?: 'current' | 'migration-required' } | undefined> {
-    const persistence = this.ctx.get('sessionPersistence') as SessionPersistenceLike | undefined
-    if (persistence === undefined) return undefined
-    return persistence.stat(SessionId(sessionId), { signal })
+    const stat = await directSessionFormatStat(this.ctx, sessionId, signal)
+    return stat.kind === 'observed'
+      ? { ...(stat.formatStatus === undefined ? {} : { formatStatus: stat.formatStatus }) }
+      : undefined
   }
 
   /** Session Workspace PR2: ONE caller-owned non-activating exact observation.

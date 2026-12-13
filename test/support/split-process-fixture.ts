@@ -21,6 +21,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 
 import { readOfficialClientRecords } from './split-process-client.ts'
 import { SupervisorClient } from './split-supervisor-client.ts'
+import type { NativeServiceSnapshot } from './split-upgrade-fixture.ts'
 
 const SUPPORT_DIR = fileURLToPath(new URL('.', import.meta.url))
 const REPO_ROOT = realpathSync(join(SUPPORT_DIR, '..', '..'))
@@ -76,6 +77,8 @@ export interface SplitProcessInstallation {
   workDir: string
   dshHome: string
   profileDir: string
+  /** The installed `@xmoon76/dsh-pi-tui` package root (packed candidate). */
+  profilePackage: string
   entries: { host: string; client: string }
   anchor: string
   base: { cwd: string; env: Record<string, string> }
@@ -90,6 +93,45 @@ export interface SplitProcessScopeFacts {
   hostSeat: { kind: string; name?: string; path?: string }
 }
 
+/** The two native managers the Process native project owns. */
+export type ProcessNativeManager = 'systemd' | 'launchd'
+/** The two fixed Process work loads the native project may declare. */
+export type ProcessNativeWorkloadMode = 'held-work' | 'host-default-environment'
+
+/** The shared native IPC snapshot; the Process project adds no second schema. */
+export type ProcessNativeServiceSnapshot = NativeServiceSnapshot
+
+/** The fixed native work-load inputs the Supervisor prepared for this Scene. */
+export interface ProcessNativeWorkloadFacts {
+  mode: ProcessNativeWorkloadMode
+  fixturePath?: string
+  proofPath?: string
+  markerPath?: string
+  sessionId?: string
+  nonce?: string
+  sentinel?: string
+  hostHome?: string
+  hostWorkRoot?: string
+  explicitBin?: string
+  rawEnvironment?: Record<string, string>
+  managedEnvironment?: Record<string, string>
+  markers?: Record<string, string>
+  probeCommands?: Record<string, string>
+  rawShellControl?: string
+}
+
+/** The exact official daemon verbs the native Process bridge may execute. */
+export type ProcessManagedDaemonVerb =
+  | 'status' | 'install' | 'start' | 'restart' | 'stop' | 'uninstall'
+  | 'enable' | 'disable' | 'logs'
+
+export interface ProcessManagedDaemonOptions {
+  /** Request the ONE explicit real-product nonzero result path. */
+  expectExitFailure?: true
+  /** Install a fresh launchd definition with the explicit startup opt-in. */
+  autostart?: true
+}
+
 export type ProcessHostScenario =
   | 'long-turn' | 'job' | 'question' | 'approval-allow' | 'approval-reject'
   | 'foreground-tool' | 'child' | 'unowned-job' | 'goal-round'
@@ -100,8 +142,27 @@ export type ProcessHostScenario =
   | 'history-search' | 'history-queue'
   | 'model-defaults' | 'session-policy' | 'session-policy-replay'
   | 'f7a-authorization' | 'f7b-credential-records' | 'account-composition'
+  | 'web-provider-settings' | 'web-workspace-changes'
+  | 'mcp-server-lifecycle' | 'mcp-server-config'
+  | 'skills-catalog'
+  | 'acp-interaction' | 'acp-question'
+  | 'acp-content-input' | 'acp-content-output' | 'acp-stream'
+  | 'acp-scoped-mcp-b1'
+  | 'acp-projection' | 'acp-command' | 'acp-session-config' | 'acp-system-prompt'
 
-export type ProcessClientSettingsFault = 'model-default-ack-loss' | 'preset-roster-read'
+export type ProcessClientSettingsFault = 'model-default-ack-loss' | 'backend-stale-event'
+
+export type QualificationAcpControl =
+  | {
+      op: 'qualification-acp-access'
+      requestId: string
+      acpEnabled?: boolean
+    }
+  | {
+      op: 'qualification-acp-autostart'
+      requestId: string
+      acpAutoStart?: boolean
+    }
 
 export type QualificationTuiPreferencesControl =
   | {
@@ -126,7 +187,6 @@ export type QualificationTuiPreferencesControl =
 /** A bounded read-authority operation: the Supervisor owns the concrete wire values. */
 export type ProcessReadAuthorityRequest =
   | { readonly op: 'read' }
-  | { readonly op: 'activity'; readonly window: 'warm' | 'cold' }
   | { readonly op: 'workspaces'; readonly window: 'peer-baseline' | 'stream' | 'recovering' }
   | {
       readonly op: 'directory-browse'
@@ -134,6 +194,7 @@ export type ProcessReadAuthorityRequest =
       readonly interruption?: 'caller' | 'carrier'
     }
   | { readonly op: 'answer-continued'; readonly sessionId: string; readonly callId: string }
+  | { readonly op: 'settings-negative-writes' }
   | {
       readonly op: 'history-search'
       readonly scope: 'all'
@@ -174,6 +235,14 @@ export interface StartProcessHostOptions {
   shellCompletionLocality?: true
   holdTool?: true
   holdChild?: true
+  /** Opt-in only: one real official keyless Approval producer on approval-allow. */
+  keylessApproval?: true
+  /** Opt-in only: the official timed Question preset without a fixed deadline. */
+  officialKeyedQuestion?: true
+  /** Opt-in only: two real Sessions use the same official Question callId. */
+  sharedQuestionKey?: true
+  /** Opt-in only: the real seeded child approval/history producer. */
+  interactionChildFork?: true
   questionEligibility?: true
   timedQuestion?: true
   cancelAgent?: true
@@ -181,8 +250,32 @@ export interface StartProcessHostOptions {
   imageSha256?: string
   commandCancel?: true
   reasoningEffort?: true
+  /** Opt-in only: the isolated Web UI fixture (welcome notice/documents). */
+  webUi?: true | 'fresh'
+  /** Opt-in only: one real duplicate Web Loader owner for the refusal case. */
+  webFault?: 'duplicate-modules'
   /** Opt-in only: enable the official session-query index for this Scene's Host. */
   enableSessionSearch?: true
+  /** Opt-in only: record the Client-extension fixture sentinel for this Host. */
+  extensionFixtures?: true
+  /** Opt-in only: Supervisor-owned controlled Herdr CLI target for this Host. */
+  herdr?: true
+  /** Opt-in only: Supervisor-owned released ACP mutation barrier for one real stop window. */
+  acpMutationBarrier?: true
+  /** Opt-in only: allow one ACP stale-endpoint SIGKILL without the LLM long-turn workload. */
+  acpCrash?: true
+  /**
+   * Opt-in only: the one existing root Session whose official live registries
+   * the `acp-projection` second generation watches. The Supervisor validates
+   * the id and confirms it is a real Session of this private profile.
+   */
+  watchSessionId?: string
+  /**
+   * The ordinary Host whose real exit UI may stop it. This is one fixed
+   * admission bit, never a Scene mode: it only allows the UI-stop observer and
+   * the `host-stop-disconnect` Client terminal on THIS Host.
+   */
+  daemonUiControl?: true
 }
 
 export interface SplitProcessHostHandle {
@@ -198,6 +291,10 @@ export interface SplitProcessHostHandle {
   readonly crashSignal?: 'SIGHUP' | 'SIGKILL' | null
   readonly workloadRoot?: string | null
   readonly holdReleasePath?: string | null
+  /** The B1 scenario's Supervisor-owned control/lifecycle directories. */
+  readonly lifecycleControlPath?: string | null
+  /** The B1 scenario's real installed scoped-MCP stdio server path. */
+  readonly scopedMcpServerPath?: string | null
   readonly jobWorkRoot?: string | null
   readonly toolReleasePath?: string | null
   readonly childReleasePath?: string | null
@@ -208,6 +305,20 @@ export interface SplitProcessHostHandle {
   readonly cancelAgentBarrierPath?: string | null
   readonly imageProbePath?: string | null
   readonly commandCancelReleasePath?: string | null
+  /** Present only for a Host started with the ACP mutation barrier. */
+  readonly acpMutationBarrierPath?: string | null
+  readonly webUi?: 'acknowledged' | 'fresh' | null
+  readonly webFault?: 'duplicate-modules' | null
+  readonly webChangesNonce?: string | null
+  /** Supervisor-captured Host kernel birth, re-verified against the live PID. */
+  readonly hostBirth?: string | null
+  readonly hostStarttime?: string | number | null
+  /** The C1 fixture's official model-request evidence file. */
+  readonly promptEvidencePath?: string | null
+  /** The controlled Herdr CLI fixture of this Host's own (deliberately Pane-less) environment. */
+  readonly herdr: PublicDaemonHerdrFacts | null
+  /** The fixed exit-UI stop admission this Host was started with. */
+  readonly daemonUiControl?: boolean
   exited: boolean
   exitResult?: { code: number | null; signal: NodeJS.Signals | null }
 }
@@ -262,11 +373,28 @@ export interface SplitProcessClientExitFacts {
   terminal?: SplitProcessClientTerminal | null
   ownerPid?: number | null
   ownerExit?: { code: number | null; signal: string | null } | null
+  /** The real post-exit production hint, present only when explicitly observed. */
+  exitHint?: 'left-running' | 'stopped'
+}
+
+/** Read-only terminal facts of one ordinary Host stopped by the real exit UI. */
+export interface SplitProcessUiStoppedHostFacts {
+  hostId: string
+  actorClientId: string
+  exit: { code: number | null; signal: string | null }
+  stopRequested: { signal: 'SIGTERM'; records: number }
+  identityState: 'gone' | 'reused'
+  groupMembers: number
+  registry: 'absent'
+  launch: 'absent'
+  hostSeatHeld: boolean
+  adminSeatHeld: boolean
+  service: 'absent'
 }
 
 export type ProcessClientTerminalMode =
   | 'normal' | 'sigint' | 'hmr-failure' | 'terminal-owner-loss' | 'business-kill'
-  | 'business-hangup' | 'host-replacement-refusal'
+  | 'business-hangup' | 'host-replacement-refusal' | 'host-stop-disconnect'
 export type ProcessStartupStopStage = 'domain' | 'surface' | 'loader-gate' | 'before-start'
 export type ProcessClientExpectedFailure = 'client-domain-module-absent'
 
@@ -302,6 +430,10 @@ export interface SplitProcessClient {
   readonly sessionId: string
   readonly recordFile: string
   readonly ready: SplitProcessClientReady
+  /** The controlled Herdr CLI fixture of this Client's own Pane (opt-in only). */
+  readonly herdr: PublicDaemonHerdrFacts | null
+  /** The Client-private diagnostics log of the standing catalog (opt-in only). */
+  readonly catalogLogPath: string | null
   /** Whether this Worker already observed the normal terminal close. */
   readonly closed: boolean
   readonly exit: { code: number | null; signal: string | null } | null
@@ -323,9 +455,13 @@ export interface SplitProcessClient {
     timeoutMs?: number,
   ): Promise<Record<string, any>>
   waitForExit(timeoutMs?: number): Promise<SplitProcessClientExitFacts>
-  close(): Promise<SplitProcessClientExitFacts>
-  /** Use the existing current-frame safe /exit path, then close. */
-  exitGracefully(): Promise<void>
+  close(options?: { observeExitHint?: true }): Promise<SplitProcessClientExitFacts>
+  /** Use the existing current-frame safe /exit path, then close. `from` is the
+   *  caller-known current draft text; omitted means the caller knows the editor
+   *  is empty. */
+  exitGracefully(from?: string): Promise<void>
+  /** Clear ONE caller-known ordinary single-line draft; never an inferred one. */
+  clearComposerDraft(expected: string): Promise<{ ok: true } | { ok: false; reason: string }>
   /** Send one declared product signal to the real business Client PID. */
   signal(signal: 'SIGUSR1' | 'SIGUSR2' | 'SIGINT' | 'SIGTERM'): Promise<void>
   /** The ONE declared terminal-owner loss; returns the tagged verified fact. */
@@ -334,7 +470,6 @@ export interface SplitProcessClient {
   releaseHmrHold(): void
   readonly holdBarrierPath: string | null
   readonly serializeBarrierPath: string | null
-  readonly presetRosterFailMarkerPath: string | null
   readonly terminalKind: ProcessClientTerminalMode
   /** Send SIGKILL only to the exact live business PID of a business-kill Client. */
   killBusiness(): Promise<{ pid: number; birth: string; signal: 'SIGKILL' }>
@@ -363,6 +498,8 @@ export interface PublicProcessIdentity {
 export interface PublicDaemonHostFacts {
   pid: number
   birth: string
+  /** True only for the manager-owned Host; such a Host has no Client parent edge. */
+  native?: boolean
   instanceId?: string
   scopeId: string
   buildId: string
@@ -374,7 +511,12 @@ export interface PublicDaemonHostFacts {
   pgid: number
   sid: number
   ppidAtCapture: number
+  parentBirthAtCapture?: string | null
+  officialProfile?: string | null
+  officialAnchor?: string | null
+  reservedProfile?: string
   registeredAt: string
+  authenticatedAt?: string | null
   attemptByLaunchId?: string | null
   published?: boolean
   winner?: boolean
@@ -386,7 +528,7 @@ export interface PublicDaemonHostFacts {
 }
 
 export interface PublicDaemonSurfaceFacts {
-  marker: 'composer' | 'workspace'
+  marker: 'composer' | 'workspace' | 'onboarding'
   typed: boolean
   cleared: boolean
 }
@@ -418,6 +560,8 @@ export interface PublicDaemonLaunchFacts {
   ready: boolean
   refused: boolean
   exit: { code: number | null; signal: string | null } | null
+  /** The captured full surface text of a real product refusal. */
+  text?: string
   surface: PublicDaemonSurfaceFacts | null
   loaderRows: Array<{ id: string; disabled: boolean; state: unknown }> | null
   herdr: PublicDaemonHerdrFacts | null
@@ -432,13 +576,18 @@ export interface StartPublicDaemonOptions {
   cols?: number
   rows?: number
   /** The initial product surface the launch actually paints. */
-  surface?: 'chat' | 'workspace'
+  surface?: 'chat' | 'workspace' | 'onboarding'
   loaderDump?: true
   herdr?: true
   /** Replay one captured Herdr resume argv through the installed bin PATH. */
   replayCommand?: string[]
   /** Use one Supervisor-allocated private directory as the native launch cwd. */
   ownWorkspace?: true
+  /**
+   * Opt-in fixed environment for the native host-default-environment workload:
+   * the synthetic host env (cold/detached/Direct) or the peer Client-only env.
+   */
+  pathEnvironment?: 'host' | 'peer'
 }
 
 export interface PublicDaemonState {
@@ -498,6 +647,8 @@ export interface PublicDaemonLaunch {
   readonly registryAbsentAfter: boolean
   readonly ready: boolean
   readonly refused: boolean
+  /** The captured full surface text of a real product refusal. */
+  readonly exitText: string
   readonly surface: PublicDaemonSurfaceFacts | null
   readonly loaderRows: Array<{ id: string; disabled: boolean; state: unknown }> | null
   readonly herdr: PublicDaemonHerdrFacts | null
@@ -534,6 +685,75 @@ export interface PublicScopeStateFacts {
   registry: 'present' | 'absent'
   launch: 'present' | 'absent'
   hosts: Array<{ pid: number; birth: string }>
+}
+
+export type IndependentDaemonVerb = 'status' | 'start' | 'stop' | 'restart' | 'logs' | 'uninstall'
+export type IndependentDaemonBackend = 'omitted' | 'wire-local'
+
+export interface IndependentDaemonOptions {
+  /** Only daemon status accepts the fixed backend-override enum. */
+  backend?: IndependentDaemonBackend
+  /** Only daemon logs accepts a per-source bound in 1..1000. */
+  lines?: number
+}
+
+export interface IndependentDaemonScopeFacts {
+  scopeId: string
+  registry: 'present' | 'absent'
+  launch: 'present' | 'absent'
+  service: 'absent' | 'exists'
+  manager: 'systemd' | 'launchd'
+  unit: string | null
+  liveHosts: Array<{ pid: number; birth: string }>
+  liveClients: Array<{ pid: number; birth: string; entry: 'local-client.mjs' }>
+  hostSeatHeld: boolean
+  adminSeatHeld: boolean
+  accountScopeDir: 'present' | 'absent' | null
+  adminSeatAcquisitionPending: boolean
+}
+
+export type IndependentDaemonHostFacts = PublicDaemonHostFacts
+
+export interface IndependentDaemonResult {
+  producerId: string
+  label: string
+  verb: IndependentDaemonVerb
+  exit: { code: number | null; signal: string | null }
+  stdout: string
+  stderr: string
+  stdoutBytes: number
+  stderrBytes: number
+  truncated: boolean
+  helperEntryId: string
+  helperPid: number | null
+  helperBirth: string | null
+  helperFinished: boolean
+  host: PublicDaemonHostFacts | null
+  previousHost: PublicDaemonHostFacts | null
+  hosts: PublicDaemonHostFacts[]
+  scope: IndependentDaemonScopeFacts
+}
+
+export interface IndependentDaemonRaceResult {
+  producers: Array<Pick<IndependentDaemonResult, 'exit' | 'stdout' | 'stderr' | 'stdoutBytes' | 'stderrBytes' | 'truncated'>>
+  host: PublicDaemonHostFacts
+  hosts: PublicDaemonHostFacts[]
+  scope: IndependentDaemonScopeFacts
+}
+
+export interface IndependentDaemonSceneFacts {
+  mode: 'plain' | 'held-work'
+  fixturePath?: string
+  proofPath?: string
+  markerPath?: string
+  sessionId?: string
+}
+
+export interface IndependentAdminSeatFacts {
+  held: true
+  platform: 'linux' | 'darwin'
+  scopeId: string
+  kind: 'linux-abstract' | 'darwin-file'
 }
 
 export interface PublicDaemonTermOrder {
@@ -581,6 +801,10 @@ export interface StartProcessClientOptions {
   invalidWorkspacePath?: true
   recoverFromHostId?: string
   attachRecoveredHostId?: string
+  /** One fixed Client-extension fixture journey derived by the Supervisor. */
+  extensionFixture?: 'config-probe' | 'loader'
+  /** Opt-in only: Supervisor-owned controlled Herdr CLI target for this Pane. */
+  herdr?: true
 }
 
 /** A bounded official record match; never a Worker-supplied predicate. */
@@ -591,6 +815,7 @@ export interface EntryRecordMatch {
   phase?: string
   signal?: string
   op?: string
+  code?: string
 }
 
 export type EntryRecord = Record<string, any>
@@ -601,14 +826,12 @@ export type HostAttemptMode =
   | 'host-runtime-disabled'
   | 'tui-row-enabled'
   | 'connection-disabled'
-  | 'session-controller-disabled'
-  | 'workspace-controller-disabled'
   | 'host-runtime-absent'
   | 'host-bootstrap-absent'
   | 'scratch-removal-failure'
   | 'early-exit'
   | 'stop-during-publication'
-  | 'deepseek-account-disabled'
+  | 'acp-bound'
 
 export type QualificationClientMode =
   | 'attach'
@@ -626,6 +849,7 @@ export type QualificationClientMode =
   | 'peer-stale-question'
   | 'peer-stale-approval'
   | 'peer-preferences'
+  | 'peer-acp'
 
 export type DiscoveryRefusal =
   | 'registry-symlink'
@@ -638,6 +862,117 @@ export type DiscoveryRefusal =
   | 'protocol'
   | 'wrong-token'
   | 'scope-directory'
+
+export type AcpCliKind = 'help' | 'bare' | 'stdio-session' | 'root-help' | 'status' | 'enable' | 'disable'
+
+export interface AcpCliFacts {
+  readonly kind: AcpCliKind
+  readonly exit: { readonly code: number | null; readonly signal: string | null }
+  readonly stdout: string
+  readonly stderr: string
+  readonly stdoutBytes: number
+  readonly stderrBytes: number
+}
+
+export type AcpControlHttpStatus = number | 'timeout' | `refused:${string}`
+
+/** Sanitized observable results of the real Owner-only ACP HTTP negatives. */
+export interface AcpControlNegativesFacts {
+  readonly anonymousGet: AcpControlHttpStatus
+  readonly anonymousControl: AcpControlHttpStatus
+  readonly forgedGet: AcpControlHttpStatus
+  readonly forgedControl: AcpControlHttpStatus
+  readonly ownerStatus: AcpControlHttpStatus
+  readonly ownerState: 'enabled' | 'disabled' | 'changing' | 'unavailable' | null
+  readonly ownerInstanceId: string | null
+  readonly ownerCacheControl: string | null
+  readonly wrongInstance: AcpControlHttpStatus
+  readonly unknownOp: AcpControlHttpStatus
+  readonly extraField: AcpControlHttpStatus
+  readonly oversize: AcpControlHttpStatus
+  readonly wrongMethod: AcpControlHttpStatus
+  readonly stateAfter: 'enabled' | 'disabled' | 'changing' | 'unavailable' | null
+}
+
+export interface AcpCarrierFacts {
+  readonly carrierId: string
+  readonly kind: 'raw' | 'stdio'
+  readonly label: string
+  readonly hostId: string | null
+  readonly pid: number | null
+  readonly birth: string | null
+  readonly hostPid: number | null
+  readonly hostBirth: string | null
+  readonly scopeId: string | null
+  readonly endpoint: string | null
+  readonly bytesIn: number
+  readonly bytesOut: number
+  readonly wire: {
+    readonly bytes: number
+    readonly complete: boolean
+    readonly valid: boolean
+    readonly frames: number
+  }
+  readonly eof: boolean
+  readonly error: string | null
+  readonly stderr: string
+  readonly relayPid: number | null
+  readonly relayBirth: string | null
+  readonly relayEntry: string | null
+  readonly parentPid: number | null
+  readonly parentBirth: string | null
+}
+
+export interface AcpCarrierTerminal {
+  readonly kind: 'socket-close' | 'exit' | 'transport-error'
+  readonly code?: number | null
+  readonly signal?: string | null
+  readonly broken?: boolean
+  readonly facts?: AcpCarrierFacts
+}
+
+export interface AcpCarrier {
+  readonly carrierId: string
+  readonly kind: 'raw' | 'stdio'
+  readonly readable: ReadableStream<Uint8Array>
+  readonly writable: WritableStream<Uint8Array>
+  waitTerminal(timeoutMs?: number): Promise<AcpCarrierTerminal>
+  /** Drain the one Worker-readable stream to EOF when no SDK owns it. */
+  drainOutput(): Promise<void>
+  endInput(): Promise<void>
+  close(): Promise<void>
+  breakOutput(): Promise<void>
+  signalParent(signal: 'SIGTERM' | 'SIGINT'): Promise<void>
+  facts(): Promise<AcpCarrierFacts>
+}
+
+export interface AcpPathFacts {
+  readonly present: boolean
+  readonly isSocket: boolean
+  readonly isDirectory: boolean
+  readonly isFile: boolean
+  readonly isSymbolicLink: boolean
+  readonly dev: number | null
+  readonly ino: number | null
+  readonly uid: number | null
+  readonly mode: number | null
+  readonly size: number | null
+  readonly ctimeMs: number | null
+  readonly mtimeMs: number | null
+}
+
+export interface AcpEndpointFacts {
+  readonly scopeId: string
+  readonly endpoint: string
+  readonly scopeDir: string
+  readonly root: AcpPathFacts
+  readonly socket: AcpPathFacts
+  readonly occupant: { readonly kind: AcpOccupantKind; readonly accepted: number } | null
+}
+
+export type AcpOccupantKind = 'regular-file' | 'live-listener' | 'unsafe-root-symlink'
+
+export type AcpOccupantFacts = AcpEndpointFacts
 
 export type EntrySignal = 'SIGTERM' | 'SIGINT' | 'SIGKILL'
 
@@ -657,6 +992,8 @@ export interface EntryQualificationHandle {
 export interface HostAttemptHandle extends EntryQualificationHandle {
   readonly kind: 'host-attempt'
   readonly mode: HostAttemptMode
+  /** The Supervisor's Host identity for this attempt (equal to entryId today). */
+  readonly hostId: string
 }
 
 export interface QualificationClientHandle extends EntryQualificationHandle {
@@ -669,6 +1006,7 @@ export interface EntryStderrMarkers {
   loaderImportFailed: boolean
   moduleNotFound: boolean
   requiredTuiSurfaceMissing: boolean
+  launcherRowMissing?: boolean
 }
 
 export interface EntryRecordFacts {
@@ -699,15 +1037,17 @@ export interface EntryTerminalFacts {
 }
 
 export interface BootstrapCliFacts {
-  mode: 'inherited-host-role' | 'direct-help'
+  mode: 'inherited-host-role' | 'direct-help' | 'daemon-launcher-missing'
   entryId: string
   exit: { code: number | null; signal: string | null }
   markers: EntryStderrMarkers
   profilePatchRestored: boolean
+  /** Present for the independent-daemon launcher-missing read-only negative. */
+  scope?: IndependentDaemonScopeFacts
 }
 
 export interface InstallFaultFacts {
-  fault: 'host-runtime-absent' | 'host-bootstrap-absent' | 'client-bootstrap-drift' | 'client-domain-module-absent'
+  fault: 'host-runtime-absent' | 'host-bootstrap-absent' | 'client-bootstrap-drift' | 'client-domain-module-absent' | 'acp-stdio-entry-absent'
   target: string
   payloadHashBefore: string
   buildIdBefore: string
@@ -739,10 +1079,139 @@ export interface DiscoveredHostTerminalFacts {
 
 export type AccountCallbackControl = 'wrong-state' | 'wrong-code'
 
+/** The fixed Worker-selected Web Browser actions (no URL/selector/page). */
+export type WebBrowserAction =
+  | { readonly kind: 'login' }
+  | { readonly kind: 'login-fresh' }
+  | { readonly kind: 'reload' }
+  | { readonly kind: 'new-session'; readonly workspaceId?: string }
+  | { readonly kind: 'workspaces' }
+  | { readonly kind: 'open-session'; readonly sessionId: string }
+  | { readonly kind: 'send-prompt'; readonly text: string }
+  | { readonly kind: 'conversation'; readonly marker: string; readonly required: string[]; readonly minCount?: number }
+  | { readonly kind: 'question-read' }
+  | { readonly kind: 'question-settled'; readonly callId: string }
+  | { readonly kind: 'question-answer'; readonly option: string }
+  | { readonly kind: 'approval-read' }
+  | { readonly kind: 'approval-settled'; readonly approvalId: string }
+  | { readonly kind: 'approval-answer'; readonly button: string }
+  | { readonly kind: 'plugin-inventory' }
+  | { readonly kind: 'message-feedback' }
+  | { readonly kind: 'reference'; readonly sessionId: string; readonly candidateSessionId: string; readonly marker: string }
+  | { readonly kind: 'welcome'; readonly theme?: 'dark' | 'light'; readonly acknowledge?: true }
+  | { readonly kind: 'appearance-theme'; readonly theme: 'dark' | 'light' }
+  | { readonly kind: 'theme-read' }
+  | { readonly kind: 'upload'; readonly file: string; readonly marker: string }
+  | { readonly kind: 'workspace-shell'; readonly marker: string }
+  | { readonly kind: 'changed-files'; readonly sessionId: string }
+  | { readonly kind: 'changed-diff'; readonly sessionId: string; readonly seq: number }
+  | { readonly kind: 'offline'; readonly marks?: { readonly failed: number; readonly console: number } }
+  | { readonly kind: 'session-markdown'; readonly sessionId: string; readonly marker?: string }
+  | { readonly kind: 'old-auth-probe' }
+  | { readonly kind: 'http-negatives' }
+  | { readonly kind: 'authenticated-source-negatives' }
+  | { readonly kind: 'observation-marks' }
+  | { readonly kind: 'observation' }
+  | { readonly kind: 'body-text' }
+  | { readonly kind: 'authenticated-api' }
+  | { readonly kind: 'authenticated-local-host' }
+
+/** The official generated workspace.create result of one qualification Peer. */
+export interface SplitProcessWorkspaceCreateFacts {
+  readonly ok: true
+  readonly created: boolean
+  readonly workspaceId: string
+  readonly workspacePath: string
+  readonly peerPid: number
+}
+
+/** The five real installed Web CLI verbs. */
+export type WebCliVerb = 'status' | 'enable' | 'disable' | 'url' | 'open'
+
+export interface WebCliFacts {
+  verb: WebCliVerb
+  exit: { code: number | null; signal: string | null }
+  stdout: string
+  stderr: string
+  stderrEmpty: boolean
+  stderrCode: string | null
+  facts: Record<string, any>
+  helperEntryId: string
+}
+
+export interface DeclaredWebRow {
+  id: string
+  name: string
+  disabled: boolean
+}
+
 export type AccountBrowserAction =
   | { readonly kind: 'prepare' }
   | { readonly kind: 'complete-oauth'; readonly authorizeUrl: string; readonly holdRequest?: true }
   | { readonly kind: 'web-menu' }
+
+export type ProcessMcpFixtureMode = 'lifecycle' | 'configuration'
+
+export interface SplitProcessMcpStdioFacts {
+  readonly command: string
+  readonly script: string
+  readonly logPath: string
+  readonly args: Record<'healthy' | 'fail' | 'give-up' | 'nonclosing', string[]>
+}
+
+export interface SplitProcessMcpHttpFacts {
+  readonly url: string
+  readonly pid: number
+  readonly entryId: string
+  readonly logPath: string
+  readonly script: string
+}
+
+export interface SplitProcessMcpInheritedFacts {
+  readonly packageName: string
+  readonly serverName: string
+  readonly installedDir: string
+  readonly userPatchPath: string
+  readonly defaultKeys: string[]
+  readonly effectiveKeys: string[]
+  readonly userKeysBefore: string[]
+}
+
+/** One Supervisor-owned external MCP fixture set. */
+export interface SplitProcessMcpFixtureFacts {
+  readonly mode: ProcessMcpFixtureMode
+  readonly dir: string
+  readonly stdio: SplitProcessMcpStdioFacts
+  readonly http: SplitProcessMcpHttpFacts
+  readonly pluginLogPath: string
+  readonly unregisterPath?: string
+  readonly inherited?: SplitProcessMcpInheritedFacts
+}
+
+export type ProcessExtensionFixtureMode = 'config' | 'loader'
+
+export interface SplitProcessExtensionPackageFacts {
+  readonly name: string
+  readonly version: string
+  readonly dir: string
+  readonly tuiEntry?: string
+}
+
+/** One Supervisor-owned installed Client-extension fixture set. */
+export interface SplitProcessExtensionFixtureFacts {
+  readonly mode: ProcessExtensionFixtureMode
+  readonly dir: string
+  readonly sentinelPath: string
+  readonly packages: Partial<Record<'a' | 'b' | 'dual' | 'plain', SplitProcessExtensionPackageFacts>>
+}
+
+export interface SplitProcessExtensionBytesFacts {
+  readonly operation: 'changed' | 'original'
+  readonly path: string
+  readonly sha256: string
+  readonly bytes: number
+  readonly changed: boolean
+}
 
 export interface SplitProcessScene {
   /** The Scenario's unique Supervisor receipt/run identity. */
@@ -755,6 +1224,19 @@ export interface SplitProcessScene {
   readonly scopeDir: string
   /** The private external run base this Scene was created under. */
   readonly tmpBase: string
+  /** The fixed native work-load facts when this Scene declared one. */
+  readonly nativeWorkload?: ProcessNativeWorkloadFacts
+  /** Reserve THIS run's one systemd user unit before any native install/start. */
+  reserveManagedService(): Promise<ProcessNativeServiceSnapshot>
+  /** Read the real manager/Profile/Host facts into the one observation. */
+  verifyManagedService(): Promise<ProcessNativeServiceSnapshot>
+  /** Run ONE fixed official daemon verb against the reserved unit. */
+  runProfileDaemon(verb: ProcessManagedDaemonVerb, options?: ProcessManagedDaemonOptions): Promise<{
+    exitCode: number
+    stdout: string
+    stderr: string
+    expectedFailure?: true
+  }>
   /** Await the ONE Supervisor process exit (for an intentional failed FINALIZE). */
   waitSupervisorExit(timeoutMs?: number): Promise<{ code: number | null; signal: NodeJS.Signals | null }>
   /** The durable receipt, readable after the Supervisor exits (including failure). */
@@ -762,17 +1244,92 @@ export interface SplitProcessScene {
   /** Bounded typed Supervisor IPC, for boundary negatives on a real Scene. */
   request(type: string, payload: Record<string, unknown>, timeoutMs?: number): Promise<Record<string, any>>
   startHost(options?: StartProcessHostOptions): Promise<SplitProcessHostHandle>
+  /** Prepare THIS Scene's private MCP external fixtures (before any Host/Client). */
+  prepareMcpFixtures(mode: ProcessMcpFixtureMode): Promise<SplitProcessMcpFixtureFacts>
+  /** Stop the Supervisor-owned Streamable HTTP helper through its real close path. */
+  stopMcpFixtures(): Promise<{ http: { entryId: string; pid: number; exit: { code: number | null; signal: string | null }; closed: boolean } | null }>
+  /** Install THIS Scene's private npm-packed Client-extension fixtures. */
+  installExtensionFixtures(mode: ProcessExtensionFixtureMode): Promise<SplitProcessExtensionFixtureFacts>
+  /** Atomically replace fixture A's installed `./tui` bytes (loader mode only). */
+  setExtensionFixtureBytes(operation: 'changed' | 'original'): Promise<SplitProcessExtensionBytesFacts>
   hostStatus(host: SplitProcessHostHandle): Promise<Record<string, any>>
   /** Safe counters and booleans from the Supervisor-owned controlled Platform. */
   accountObservation(host: SplitProcessHostHandle): Promise<Record<string, any>>
   /** Fixed Browser actions; no browser object, selector or arbitrary URL leaves the Worker. */
   accountAction(host: SplitProcessHostHandle, action: AccountBrowserAction): Promise<Record<string, any>>
+  /** Fixed Web Browser actions; no page, URL, token or selector leaves the Worker. */
+  webAction(host: SplitProcessHostHandle, action: WebBrowserAction): Promise<Record<string, any>>
+  /** Adopt one canonical directory through the official generated workspace.create Remote. */
+  workspaceCreate(workspacePath: string): Promise<SplitProcessWorkspaceCreateFacts>
+  /** The installed Web row declaration, never live state. */
+  webDeclaredRows(): Promise<DeclaredWebRow[]>
+  /** Safe authenticated index/graph/SSE facts of the current Host. */
+  webServingFacts(host: SplitProcessHostHandle): Promise<Record<string, any>>
+  /** One real installed `dsh --profile pi-tui web <verb>` run. */
+  webCli(verb: WebCliVerb): Promise<WebCliFacts>
+  /** One fixed public ACP help/usage invocation (no Host probe). */
+  runAcpCli(kind: AcpCliKind): Promise<AcpCliFacts>
+  /** Real Owner-only ACP status/control HTTP negatives; no Cookie/path escapes. */
+  acpControlNegatives(): Promise<AcpControlNegativesFacts>
+  /** Fixed anonymous/wrong-source/forged-cookie probes of the Web control route. */
+  webControlNegatives(host: SplitProcessHostHandle): Promise<Record<string, any>>
   /** Fixed callback controls against the exact current Host loopback listener. */
   accountCallback(host: SplitProcessHostHandle, control: AccountCallbackControl): Promise<Record<string, any>>
   /** One SIGSTOP of the exact live Host for a one-shot Client carrier gap. */
   holdAccountHostForCarrierGap(host: SplitProcessHostHandle): Promise<Record<string, any>>
   releaseAccountHostCarrierGap(host: SplitProcessHostHandle): Promise<void>
+  /** The same hold slot for the Herdr carrier-gap journey (Herdr-enabled long-turn Host). */
+  holdHerdrHostForCarrierGap(host: SplitProcessHostHandle): Promise<Record<string, any>>
+  releaseHerdrHostCarrierGap(host: SplitProcessHostHandle): Promise<void>
   stopHost(host: SplitProcessHostHandle): Promise<SplitProcessClientExitFacts>
+  /** One Supervisor-owned raw UDS carrier to the exact current Host/attempt. */
+  openAcpRaw(host: HostAttemptHandle | SplitProcessHostHandle): Promise<AcpCarrier>
+  /** One Supervisor-owned real public stdio bridge child for the exact Host. */
+  openAcpStdio(host?: SplitProcessHostHandle): Promise<AcpCarrier>
+  /** Hold the external probe at one live raw+stdio carrier owner checkpoint. */
+  probeAcpCarrierLive(raw: AcpCarrier, stdio: AcpCarrier): Promise<void>
+  /** Hold the external probe at the native bound-before-Ready checkpoint. */
+  probeAcpBoundBeforeReady(attempt: HostAttemptHandle): Promise<void>
+  /** Read-only facts of the exact current/profile ACP root and endpoint. */
+  acpEndpointFacts(host?: HostAttemptHandle | SplitProcessHostHandle): Promise<AcpEndpointFacts>
+  /** Place one owned foreign occupant at the exact endpoint (no caller path). */
+  prepareAcpOccupant(kind: AcpOccupantKind, host?: HostAttemptHandle | SplitProcessHostHandle): Promise<AcpOccupantFacts>
+  /** Release only the occupant this Scene created after proving its identity. */
+  releaseAcpOccupant(kind?: AcpOccupantKind): Promise<AcpEndpointFacts & { released: true }>
+  /** One real kernel connect to the current endpoint with a bounded marker read. */
+  probeAcpConnect(host?: HostAttemptHandle | SplitProcessHostHandle): Promise<{
+    connected: boolean
+    code?: string
+    marker?: string
+  }>
+  /** Replace the live logical endpoint with one owned regular-file sentinel. */
+  replaceAcpPath(host: SplitProcessHostHandle): Promise<AcpEndpointFacts>
+  /** Restore the exact saved live socket after one logical-path refusal. */
+  restoreAcpPath(host: SplitProcessHostHandle): Promise<AcpEndpointFacts>
+  /** Re-arm the released ACP mutation barrier before one real stop window. */
+  rearmAcpMutationBarrier(host: SplitProcessHostHandle): Promise<void>
+  /** Release the ACP mutation barrier so the held controller mutation settles. */
+  releaseAcpMutationBarrier(host: SplitProcessHostHandle): Promise<void>
+  /** One real authenticated Peer read/write of the live listener state. */
+  acpAccess(handle: QualificationClientHandle, enabled?: boolean): Promise<{ ok: boolean; status?: string; errorCode?: string }>
+  /** One real authenticated Peer read/write of the persisted next-start preference. */
+  acpAutoStart(handle: QualificationClientHandle, value?: boolean): Promise<{
+    ok: boolean
+    autoStart?: boolean
+    revision?: number
+    userOverridden?: boolean
+    readBack?: boolean
+    errorCode?: string
+  }>
+  /**
+   * Observe (never perform) the exact ordinary Host terminal after the real
+   * exit UI stopped it. The actor must be the closed Client that requested the
+   * stop and whose post-exit hint proved it.
+   */
+  observeUiStoppedHost(
+    host: SplitProcessHostHandle,
+    actor: SplitProcessClient,
+  ): Promise<SplitProcessUiStoppedHostFacts>
   startClient(options: StartProcessClientOptions): Promise<SplitProcessClient>
   /** Stop one real Client inside the same pre-ready start transaction. */
   startClientStop(options: StartProcessClientOptions & { startupStop: ProcessStartupStopStage }): Promise<SplitProcessClientStopFacts>
@@ -792,6 +1349,15 @@ export interface SplitProcessScene {
     backend: 'daemon'
     args?: PublicDaemonArgs
   }): Promise<{ exit: { code: number | null; signal: string | null }; text: string }>
+  /** The fixed opt-in independent-daemon facts when the Scene declared one. */
+  readonly independentDaemon?: IndependentDaemonSceneFacts
+  /** One real installed public management command with a direct Host capture. */
+  runIndependentDaemon(verb: IndependentDaemonVerb, options?: IndependentDaemonOptions): Promise<IndependentDaemonResult>
+  /** Exactly two real concurrent `daemon start` children in one Supervisor call. */
+  raceIndependentDaemonStarts(): Promise<IndependentDaemonRaceResult>
+  /** Hold this Profile's real production admin seat for the BUSY negative control. */
+  holdIndependentAdminSeat(): Promise<IndependentAdminSeatFacts>
+  releaseIndependentAdminSeat(): Promise<void>
   /** The fixed opt-in authority control (no caller-controlled command/PID/env). */
   runPublicAuthorityControl(): Promise<Record<string, any>>
   startHostAttempts(options: {
@@ -804,9 +1370,9 @@ export interface SplitProcessScene {
     refusal?: DiscoveryRefusal
     foundationBarrier?: true
   }): Promise<QualificationClientHandle[]>
-  entryRecordFacts(handle: EntryQualificationHandle): Promise<EntryRecordFacts>
-  entryRecords(handle: EntryQualificationHandle): Promise<EntryRecord[]>
-  waitEntryRecord(handle: EntryQualificationHandle, match: EntryRecordMatch, timeoutMs?: number): Promise<EntryRecord>
+  entryRecordFacts(handle: EntryQualificationHandle | SplitProcessHostHandle): Promise<EntryRecordFacts>
+  entryRecords(handle: EntryQualificationHandle | SplitProcessHostHandle): Promise<EntryRecord[]>
+  waitEntryRecord(handle: EntryQualificationHandle | SplitProcessHostHandle, match: EntryRecordMatch, timeoutMs?: number): Promise<EntryRecord>
   entryStatus(handle: QualificationClientHandle): Promise<EntryRecord>
   qualificationControl(
     handle: QualificationClientHandle,
@@ -818,13 +1384,14 @@ export interface SplitProcessScene {
           workspaceResume?: true
           schedule?: true
         }
-      | QualificationTuiPreferencesControl,
+      | QualificationTuiPreferencesControl
+      | QualificationAcpControl,
   ): Promise<void>
   signalEntry(handle: EntryQualificationHandle | SplitProcessHostHandle, signal: EntrySignal | 'SIGHUP'): Promise<void>
   finishEntry(handle: EntryQualificationHandle | SplitProcessHostHandle): Promise<EntryTerminalFacts>
   acceptHostWinner(handle: HostAttemptHandle): Promise<SplitProcessHostHandle>
-  runBootstrapCli(mode: 'inherited-host-role' | 'direct-help'): Promise<BootstrapCliFacts>
-  setInstallationFault(fault: 'host-runtime-absent' | 'host-bootstrap-absent' | 'client-bootstrap-drift' | 'client-domain-module-absent'): Promise<InstallFaultFacts>
+  runBootstrapCli(mode: 'inherited-host-role' | 'direct-help' | 'daemon-launcher-missing'): Promise<BootstrapCliFacts>
+  setInstallationFault(fault: 'host-runtime-absent' | 'host-bootstrap-absent' | 'client-bootstrap-drift' | 'client-domain-module-absent' | 'acp-stdio-entry-absent'): Promise<InstallFaultFacts>
   restoreInstallation(): Promise<void>
   startIdentityWitness(kind: 'live-non-host' | 'linux-zombie'): Promise<IdentityWitnessHandle>
   finishIdentityWitness(handle: IdentityWitnessHandle): Promise<void>
@@ -919,7 +1486,35 @@ interface SupervisorReceipt {
   qualificationHelpers?: Array<Record<string, any>>
   installationMutation?: Record<string, any>
   compensation?: { attempted?: boolean; completed?: boolean; failure?: string }
-  cleanup?: { sceneRootRemoved?: boolean; hostsExited?: boolean; hostSeatFree?: boolean; qualificationSeatFree?: boolean }
+  cleanup?: {
+    sceneRootRemoved?: boolean
+    hostsExited?: boolean
+    hostSeatFree?: boolean
+    qualificationSeatFree?: boolean
+    publicHandlersJoined?: boolean
+    independentDaemonProducersJoined?: boolean
+  }
+  independentDaemon?: {
+    mode?: 'plain' | 'held-work' | null
+    adminSeatHeld?: boolean
+    producers?: Array<{
+      producerId?: string
+      label?: string
+      verb?: string
+      settled?: boolean
+      spawnedAt?: string | null
+      helper?: {
+        pid?: number | null
+        birth?: string | null
+        startedAt?: string | null
+        closedAt?: string | null
+        finished?: boolean
+        exited?: boolean
+      } | null
+      host?: PublicDaemonHostFacts | null
+      previousHost?: PublicDaemonHostFacts | null
+    }>
+  }
   processClients?: Array<{
     clientId?: string
     label?: string
@@ -968,15 +1563,143 @@ interface SupervisorReceipt {
   notes?: Array<{ event?: string; detail?: Record<string, any>; at?: string }>
 }
 
+/** The one ordinary composer observation shared by the exit and Skills helpers. */
+export type ComposerObservation =
+  | { readonly kind: 'empty' }
+  | { readonly kind: 'draft'; readonly text: string }
+  | { readonly kind: 'ambiguous' }
+
+/** A painted rule can carry a stderr notice appended after the alternate
+ *  screen closes. The rule position is structural, never a draft: strip only
+ *  the ORIGINAL `[tui]`/`[connection]` chrome from a line that already paints
+ *  the rule. Draft content is never filtered. */
+function stripRuleChrome(line: string): string {
+  return line
+    .replace(/\[tui\]\s.*$/u, '')
+    .replace(/\[connection\] connection lost, retry #\d+/gu, '')
+    .trimEnd()
+}
+
+/** Observe the exact composer seat between the painted rules. The draft is
+ *  RAW user text: never a log/placeholder whitelist decision. An ambiguous
+ *  seat is refused; no synthetic key is sent by the observer. */
+export function observeComposer(frame: string): ComposerObservation {
+  const lines = frame.split('\n')
+  const ruleLines = lines.map(line => /^─+/u.test(line.trim()) ? stripRuleChrome(line) : line)
+  const marker = lines.findLastIndex(line => line.includes('❯'))
+  if (marker < 0) return { kind: 'ambiguous' }
+  const rules: number[] = []
+  ruleLines.forEach((line, index) => { if (/^─+$/u.test(line.trim())) rules.push(index) })
+  const top = rules.filter(index => index < marker).at(-1)
+  const bottom = rules.find(index => index > marker)
+  if (top === undefined || bottom === undefined) return { kind: 'ambiguous' }
+  const composer = lines.slice(top + 1, bottom)
+  const seat = composer.findIndex(line => line.includes('❯'))
+  if (seat < 0 || composer.some((line, index) => index !== seat && line.trim() !== '')) {
+    return { kind: 'ambiguous' }
+  }
+  const row = composer[seat]!
+  const promptAt = row.indexOf('❯')
+  const afterPrompt = row.slice(promptAt + '❯'.length)
+  if (afterPrompt === '') return { kind: 'empty' }
+  if (!afterPrompt.startsWith(' ')) return { kind: 'ambiguous' }
+  const draft = afterPrompt.slice(1)
+  return draft.trim() === '' ? { kind: 'empty' } : { kind: 'draft', text: draft }
+}
+/** One Host Workspace roster row as the read-authority proof reports it. */
+export interface WorkspaceBaselineItem {
+  readonly workspaceId: string
+  readonly path: string | null
+  readonly sessionIds: string[]
+}
+
+/**
+ * Read the Host Workspace roster until the Client's initial launch-directory
+ * registration is visible. The TUI can confirm that directory before the Host
+ * roster read has settled; a before/after equality taken across that window is
+ * a false "the browse registered a Workspace" verdict.
+ */
+export async function readWorkspaceBaseline(
+  client: SplitProcessClient,
+  label: string,
+  expectedPath?: string,
+): Promise<WorkspaceBaselineItem[]> {
+  const started = Date.now()
+  for (;;) {
+    const dispatched = await client.readAuthority({ op: 'workspaces', window: 'peer-baseline' })
+    if (dispatched.op !== 'workspaces') throw new Error(`${label}: unexpected read-authority op`)
+    const frame = await client.waitForRecord(
+      record => record.m4b2s === 'qualification'
+        && record.op === 'read-authority-proof'
+        && record.nonce === dispatched.nonce
+        && record.phase === 'workspaces-frame',
+      `${label}: workspaces baseline frame`,
+    )
+    await client.waitForRecord(
+      record => record.m4b2s === 'qualification'
+        && record.op === 'read-authority-proof'
+        && record.nonce === dispatched.nonce
+        && record.phase === 'workspaces-ended',
+      `${label}: workspaces baseline terminal`,
+    )
+    const items: WorkspaceBaselineItem[] = (Array.isArray(frame.items) ? frame.items : []).map((item: Record<string, any>) => ({
+      workspaceId: String(item.workspaceId),
+      path: typeof item.path === 'string' ? canonicalExistingPath(item.path) : null,
+      sessionIds: Array.isArray(item.sessionIds) ? item.sessionIds.map(String).sort() : [],
+    }))
+    items.sort((left, right) => left.workspaceId.localeCompare(right.workspaceId))
+    if (expectedPath === undefined || items.some(item => item.path === expectedPath)) return items
+    if (Date.now() - started >= 30_000) {
+      throw new Error(`${label}: the initial Host workspace ${expectedPath} never appeared in the roster`)
+    }
+    await sleep(50)
+  }
+}
+
+/** Canonical path when the Host roster names an existing directory. */
+function canonicalExistingPath(path: string): string {
+  try {
+    return realpathSync(path)
+  } catch {
+    return path
+  }
+}
+
+/** The actual draft painted after the prompt; undefined means the composer
+ *  seat is not readable. A draft may itself contain two adjacent spaces (a
+ *  staged file chip followed by typed text), so no column split is inferred
+ *  from spacing. */
+export function composerDraft(frame: string): string | undefined {
+  const observation = observeComposer(frame)
+  if (observation.kind === 'ambiguous') return undefined
+  return observation.kind === 'empty' ? '' : observation.text.trimEnd()
+}
+
+/**
+ * True when the caller-known full draft is painted. Two display forms keep the
+ * COMPLETE target text: the live-cursor capture can mark the cursor's trailing
+ * blank cell with `…` (pressing Left removes it and leaves the same text), and
+ * the real command menu paints a bare `/command` as its own filter without the
+ * leading slash. A truncated prefix is never accepted.
+ */
+export function matchesKnownDraft(observed: string | undefined, expected: string): boolean {
+  if (observed === undefined) return false
+  const candidates = [expected]
+  if (expected.startsWith('/') && !expected.includes(' ')) candidates.push(expected.slice(1))
+  const forms = candidates.flatMap(candidate => [candidate, `${candidate}…`])
+  return forms.includes(observed)
+}
+
 class ProcessClient implements SplitProcessClient {
   readonly clientId: string
   readonly label: string
   readonly sessionId: string
   readonly recordFile: string
   readonly ready: SplitProcessClientReady
+  readonly herdr: PublicDaemonHerdrFacts | null
+  readonly catalogLogPath: string | null
   readonly holdBarrierPath: string | null
   readonly serializeBarrierPath: string | null
-  readonly presetRosterFailMarkerPath: string | null
   readonly terminalKind: ProcessClientTerminalMode
   readonly #scene: ProcessScene
   #closed = false
@@ -989,15 +1712,16 @@ class ProcessClient implements SplitProcessClient {
     this.sessionId = String(payload.sessionId)
     this.recordFile = String(payload.recordFile)
     this.ready = payload.ready as SplitProcessClientReady
+    this.herdr = payload.herdr ?? null
+    this.catalogLogPath = payload.catalogLogPath === null || payload.catalogLogPath === undefined
+      ? null
+      : String(payload.catalogLogPath)
     this.holdBarrierPath = payload.holdBarrier === null || payload.holdBarrier === undefined
       ? null
       : String(payload.holdBarrier)
     this.serializeBarrierPath = payload.serializeBarrierPath === null || payload.serializeBarrierPath === undefined
       ? null
       : String(payload.serializeBarrierPath)
-    this.presetRosterFailMarkerPath = payload.presetRosterFailMarkerPath === null || payload.presetRosterFailMarkerPath === undefined
-      ? null
-      : String(payload.presetRosterFailMarkerPath)
     this.terminalKind = (payload.terminal ?? 'normal') as ProcessClient['terminalKind']
   }
 
@@ -1160,16 +1884,27 @@ class ProcessClient implements SplitProcessClient {
     }
   }
 
-  async close(): Promise<SplitProcessClientExitFacts> {
-    if (this.#closed) return this.#exitFacts ?? { code: null, signal: null }
+  async close(options: { observeExitHint?: true } = {}): Promise<SplitProcessClientExitFacts> {
+    if (options.observeExitHint !== undefined && options.observeExitHint !== true) {
+      throw new Error(`${this.label}: close observeExitHint may only be true when set`)
+    }
+    if (this.#closed) {
+      if (options.observeExitHint === true && this.#exitFacts?.exitHint === undefined) {
+        throw new Error(`${this.label}: a closed Client cannot re-read its post-exit hint`)
+      }
+      return this.#exitFacts ?? { code: null, signal: null }
+    }
     if (this.terminalKind === 'terminal-owner-loss') {
       throw new Error(`${this.label}: the terminal-owner-loss Client must be closed by loseTerminalOwner()`)
     }
-    const payload = await this.#scene.clientRequest(this.clientId, 'CLOSE_PROCESS_CLIENT', {})
+    const payload = await this.#scene.clientRequest(this.clientId, 'CLOSE_PROCESS_CLIENT', {
+      ...(options.observeExitHint === true ? { observeExitHint: true } : {}),
+    })
     this.#closed = true
     this.#exitFacts = {
       code: payload.exitCode ?? null,
       signal: payload.exitSignal ?? null,
+      ...(payload.exitHint === null || payload.exitHint === undefined ? {} : { exitHint: payload.exitHint }),
     }
     return this.#exitFacts
   }
@@ -1189,14 +1924,49 @@ class ProcessClient implements SplitProcessClient {
    * ONLY when the CURRENT painted frame proves the default non-destructive row
    * is selected, then close. It never guesses a hidden modal state.
    */
-  async exitGracefully(): Promise<void> {
-    if (this.#closed) return
-    const current = await this.state().catch(() => undefined)
-    if (current !== undefined && current.exited) {
-      await this.close()
-      return
+  /**
+   * Clear ONE caller-known ordinary single-line draft. The caller must pass the
+   * exact text it inserted and owns; the visible frame only confirms that known
+   * text. An already-empty composer is clear; an unknown draft is refused
+   * BEFORE any Backspace. No Esc, Ctrl+U, placeholder or log whitelist is used.
+   */
+  async clearComposerDraft(expected: string): Promise<{ ok: true } | { ok: false; reason: string }> {
+    const frame = await this.text().catch(() => '')
+    const observation = observeComposer(frame)
+    if (observation.kind === 'empty') return { ok: true }
+    const draft = composerDraft(frame)
+    if (draft === undefined) return { ok: false, reason: 'the composer seat is ambiguous' }
+    if (!matchesKnownDraft(draft, expected)) {
+      return {
+        ok: false,
+        reason: `the visible draft ${JSON.stringify(draft)} is not the caller-known ${JSON.stringify(expected)}`,
+      }
     }
-    await this.submit('/exit')
+    await this.press('End')
+    await this.press(...Array.from({ length: Array.from(expected).length }, () => 'Backspace'))
+    const deadline = Date.now() + 5_000
+    for (;;) {
+      const afterFrame = await this.text().catch(() => '')
+      const afterDraft = composerDraft(afterFrame)
+      if (afterDraft === '') return { ok: true }
+      if (afterDraft !== undefined && !matchesKnownDraft(afterDraft, expected)) {
+        return { ok: false, reason: `the composer still holds ${JSON.stringify(afterDraft)}` }
+      }
+      if (Date.now() >= deadline) {
+        return {
+          ok: false,
+          reason: afterDraft !== undefined
+            ? `the composer still holds ${JSON.stringify(afterDraft)}`
+            : 'the composer seat is ambiguous',
+        }
+      }
+      await sleep(25)
+    }
+  }
+
+  /** The ONE post-gesture settlement: the real exit or its proven default
+   *  busy choice; never a guessed hidden modal row. */
+  async #awaitExitAfterGesture(gesture: string): Promise<void> {
     const deadline = Date.now() + 60_000
     let choiceTaken = false
     for (;;) {
@@ -1214,10 +1984,58 @@ class ProcessClient implements SplitProcessClient {
       }
       if (Date.now() >= deadline) {
         const frame = await this.text().catch(() => '')
-        throw new Error(`${this.label} did not exit after /exit; last frame: ${JSON.stringify(frame.slice(-2000))}`)
+        throw new Error(`${this.label} did not exit after ${gesture}; last frame: ${JSON.stringify(frame.slice(-2000))}`)
       }
       await sleep(100)
     }
+  }
+
+  async exitGracefully(from = ''): Promise<void> {
+    if (this.#closed) return
+    const current = await this.state().catch(() => undefined)
+    if (current !== undefined && current.exited) {
+      await this.close()
+      return
+    }
+    // The caller has returned to a known ordinary prompt. `from` is the exact
+    // test-owned draft it owns (empty when the caller knows the editor is
+    // empty). This helper types the full command `/exit` and accepts only that
+    // admitted command (or its own command-menu filter), never another draft.
+    if (from !== '') {
+      const frame = await this.text().catch(() => '')
+      const observation = observeComposer(frame)
+      const draft = composerDraft(frame)
+      if (!matchesKnownDraft(draft, from)) {
+        throw new Error(
+          `${this.label}: refusing /exit: the visible draft is not the caller-known ${JSON.stringify(from)} (${JSON.stringify(observation)})`,
+        )
+      }
+      await this.press('End')
+      await this.press(...Array.from({ length: Array.from(from).length }, () => 'Backspace'))
+      const changedDeadline = Date.now() + 5_000
+      for (;;) {
+        const afterDraft = composerDraft(await this.text().catch(() => ''))
+        if (afterDraft === '' || (afterDraft !== undefined && !matchesKnownDraft(afterDraft, from))) break
+        if (Date.now() >= changedDeadline) {
+          throw new Error(`${this.label}: refusing /exit: the caller-known draft did not change (${JSON.stringify(afterDraft)})`)
+        }
+        await sleep(25)
+      }
+    }
+    await this.type('/exit')
+    const commandDeadline = Date.now() + 5_000
+    let command = composerDraft(await this.text().catch(() => ''))
+    while (!matchesKnownDraft(command, '/exit')) {
+      if (Date.now() >= commandDeadline) {
+        throw new Error(
+          `${this.label}: refusing /exit: the admitted composer does not hold the exact command (${JSON.stringify(command)})`,
+        )
+      }
+      await sleep(25)
+      command = composerDraft(await this.text().catch(() => ''))
+    }
+    await this.press('Enter')
+    await this.#awaitExitAfterGesture('/exit')
   }
 }
 
@@ -1243,6 +2061,7 @@ class PublicDaemon implements PublicDaemonLaunch {
   readonly surface: PublicDaemonSurfaceFacts | null
   readonly loaderRows: Array<{ id: string; disabled: boolean; state: unknown }> | null
   readonly herdr: PublicDaemonHerdrFacts | null
+  readonly exitText: string
   readonly #scene: ProcessScene
   #closed = false
   #exitFacts: { code: number | null; signal: string | null } | undefined
@@ -1270,6 +2089,7 @@ class PublicDaemon implements PublicDaemonLaunch {
     this.surface = payload.surface ?? null
     this.loaderRows = payload.loaderRows ?? null
     this.herdr = payload.herdr ?? null
+    this.exitText = typeof payload.text === 'string' ? payload.text : ''
     if (payload.exit !== null && payload.exit !== undefined) {
       this.#exitFacts = { code: payload.exit.code ?? null, signal: payload.exit.signal ?? null }
     }
@@ -1465,10 +2285,15 @@ class ProcessScene implements SplitProcessScene {
   readonly installation: SplitProcessInstallation
   readonly scope: SplitProcessScopeFacts
   readonly scopeDir: string
+  readonly independentDaemon: IndependentDaemonSceneFacts | undefined
+  readonly nativeWorkload: ProcessNativeWorkloadFacts | undefined
   readonly #supervisor: SupervisorClient
   readonly #tmpBase: string
   readonly #clients: ProcessClient[] = []
   readonly #publicLaunches: PublicDaemon[] = []
+  readonly #acpCarriers: AcpCarrier[] = []
+  #mcpPrepared = false
+  #acpControlSequence = 0
 
   constructor(
     facts: Record<string, any>,
@@ -1482,6 +2307,8 @@ class ProcessScene implements SplitProcessScene {
     this.installation = facts.installation as SplitProcessInstallation
     this.scope = facts.scope as SplitProcessScopeFacts
     this.scopeDir = join(this.installation.dshHome, 'run', 'dsh-pi-tui', this.scope.scopeId)
+    this.independentDaemon = facts.independentDaemon as IndependentDaemonSceneFacts | undefined
+    this.nativeWorkload = facts.nativeWorkload as ProcessNativeWorkloadFacts | undefined
     this.#supervisor = supervisor
     this.#tmpBase = tmpBase
   }
@@ -1515,6 +2342,30 @@ class ProcessScene implements SplitProcessScene {
     return await this.request(type, { clientId, ...payload }, type === 'CLOSE_PROCESS_CLIENT' ? 240_000 : 120_000)
   }
 
+  async reserveManagedService(): Promise<ProcessNativeServiceSnapshot> {
+    return await this.request('NATIVE_RESERVE_MANAGED_SERVICE', {}, 240_000) as ProcessNativeServiceSnapshot
+  }
+
+  async verifyManagedService(): Promise<ProcessNativeServiceSnapshot> {
+    return await this.request('NATIVE_VERIFY_MANAGED_SERVICE', {}, 240_000) as ProcessNativeServiceSnapshot
+  }
+
+  async runProfileDaemon(
+    verb: ProcessManagedDaemonVerb,
+    options: ProcessManagedDaemonOptions = {},
+  ): Promise<{ exitCode: number; stdout: string; stderr: string; expectedFailure?: true }> {
+    return await this.request('NATIVE_RUN_PROFILE_DAEMON', {
+      verb,
+      ...(options.expectExitFailure === undefined ? {} : { expectExitFailure: options.expectExitFailure }),
+      ...(options.autostart === undefined ? {} : { autostart: options.autostart }),
+    }, verb === 'install' || verb === 'start' || verb === 'restart' ? 420_000 : 240_000) as {
+      exitCode: number
+      stdout: string
+      stderr: string
+      expectedFailure?: true
+    }
+  }
+
   async startHost(options: StartProcessHostOptions = {}): Promise<SplitProcessHostHandle> {
     const payload = await this.request('START_HOST', {
       ...(options.scenario === undefined ? {} : { scenario: options.scenario }),
@@ -1523,6 +2374,10 @@ class ProcessScene implements SplitProcessScene {
       ...(options.shellCompletionLocality === undefined ? {} : { shellCompletionLocality: options.shellCompletionLocality }),
       ...(options.holdTool === undefined ? {} : { holdTool: options.holdTool }),
       ...(options.holdChild === undefined ? {} : { holdChild: options.holdChild }),
+      ...(options.keylessApproval === undefined ? {} : { keylessApproval: options.keylessApproval }),
+      ...(options.officialKeyedQuestion === undefined ? {} : { officialKeyedQuestion: options.officialKeyedQuestion }),
+      ...(options.sharedQuestionKey === undefined ? {} : { sharedQuestionKey: options.sharedQuestionKey }),
+      ...(options.interactionChildFork === undefined ? {} : { interactionChildFork: options.interactionChildFork }),
       ...(options.questionEligibility === undefined ? {} : { questionEligibility: options.questionEligibility }),
       ...(options.timedQuestion === undefined ? {} : { timedQuestion: options.timedQuestion }),
       ...(options.cancelAgent === undefined ? {} : { cancelAgent: options.cancelAgent }),
@@ -1530,7 +2385,15 @@ class ProcessScene implements SplitProcessScene {
       ...(options.imageSha256 === undefined ? {} : { imageSha256: options.imageSha256 }),
       ...(options.commandCancel === undefined ? {} : { commandCancel: options.commandCancel }),
       ...(options.reasoningEffort === undefined ? {} : { reasoningEffort: options.reasoningEffort }),
+      ...(options.webUi === undefined ? {} : { webUi: options.webUi }),
+      ...(options.webFault === undefined ? {} : { webFault: options.webFault }),
       ...(options.enableSessionSearch === undefined ? {} : { enableSessionSearch: options.enableSessionSearch }),
+      ...(options.extensionFixtures === undefined ? {} : { extensionFixtures: options.extensionFixtures }),
+      ...(options.herdr === undefined ? {} : { herdr: options.herdr }),
+      ...(options.acpMutationBarrier === undefined ? {} : { acpMutationBarrier: options.acpMutationBarrier }),
+      ...(options.acpCrash === undefined ? {} : { acpCrash: options.acpCrash }),
+      ...(options.watchSessionId === undefined ? {} : { watchSessionId: options.watchSessionId }),
+      ...(options.daemonUiControl === undefined ? {} : { daemonUiControl: options.daemonUiControl }),
     }, 600_000)
     const host: SplitProcessHostHandle = {
       hostId: String(payload.hostId),
@@ -1545,6 +2408,8 @@ class ProcessScene implements SplitProcessScene {
       crashSignal: payload.crashSignal ?? null,
       workloadRoot: payload.workloadRoot ?? null,
       holdReleasePath: payload.holdReleasePath ?? null,
+      lifecycleControlPath: payload.lifecycleControlPath ?? null,
+      scopedMcpServerPath: payload.scopedMcpServerPath ?? null,
       jobWorkRoot: payload.jobWorkRoot ?? null,
       toolReleasePath: payload.toolReleasePath ?? null,
       childReleasePath: payload.childReleasePath ?? null,
@@ -1555,9 +2420,40 @@ class ProcessScene implements SplitProcessScene {
       cancelAgentBarrierPath: payload.cancelAgentBarrierPath ?? null,
       imageProbePath: payload.imageProbePath ?? null,
       commandCancelReleasePath: payload.commandCancelReleasePath ?? null,
+      acpMutationBarrierPath: payload.acpMutationBarrierPath ?? null,
+      webUi: payload.webUi ?? null,
+      webFault: payload.webFault ?? null,
+      webChangesNonce: payload.webChangesNonce ?? null,
+      hostBirth: payload.hostBirth ?? null,
+      hostStarttime: payload.hostStarttime ?? null,
+      promptEvidencePath: payload.promptEvidencePath ?? null,
+      herdr: payload.herdr ?? null,
+      ...(payload.daemonUiControl === true ? { daemonUiControl: true } : {}),
       exited: false,
     }
     return host
+  }
+
+  async prepareMcpFixtures(mode: ProcessMcpFixtureMode): Promise<SplitProcessMcpFixtureFacts> {
+    const payload = await this.request('PREPARE_MCP_FIXTURES', { mode }, 600_000)
+    this.#mcpPrepared = true
+    return payload as SplitProcessMcpFixtureFacts
+  }
+
+  async stopMcpFixtures(): Promise<{
+    http: { entryId: string; pid: number; exit: { code: number | null; signal: string | null }; closed: boolean } | null
+  }> {
+    return await this.request('STOP_MCP_FIXTURES', {}, 120_000) as {
+      http: { entryId: string; pid: number; exit: { code: number | null; signal: string | null }; closed: boolean } | null
+    }
+  }
+
+  async installExtensionFixtures(mode: ProcessExtensionFixtureMode): Promise<SplitProcessExtensionFixtureFacts> {
+    return await this.request('INSTALL_EXTENSION_FIXTURES', { mode }, 1_200_000) as SplitProcessExtensionFixtureFacts
+  }
+
+  async setExtensionFixtureBytes(operation: 'changed' | 'original'): Promise<SplitProcessExtensionBytesFacts> {
+    return await this.request('SET_EXTENSION_FIXTURE_BYTES', { operation }, 120_000) as SplitProcessExtensionBytesFacts
   }
 
   #entryHandle(payload: Record<string, any>): EntryQualificationHandle {
@@ -1587,7 +2483,11 @@ class ProcessScene implements SplitProcessScene {
     }, 240_000)
     const attempts = (payload.attempts as Record<string, any>[]).map(facts => {
       const handle = this.#entryHandle(facts) as HostAttemptHandle
-      return Object.assign(handle, { kind: 'host-attempt' as const, mode: facts.mode as HostAttemptMode })
+      return Object.assign(handle, {
+        kind: 'host-attempt' as const,
+        mode: facts.mode as HostAttemptMode,
+        hostId: String(facts.hostId ?? facts.entryId),
+      })
     })
     return attempts
   }
@@ -1612,7 +2512,7 @@ class ProcessScene implements SplitProcessScene {
     })
   }
 
-  async entryRecordFacts(handle: EntryQualificationHandle): Promise<EntryRecordFacts> {
+  async entryRecordFacts(handle: EntryQualificationHandle | SplitProcessHostHandle): Promise<EntryRecordFacts> {
     const payload = await this.request('ENTRY_RECORDS', { entryId: handle.entryId }, 60_000)
     return {
       entryId: String(payload.entryId),
@@ -1632,12 +2532,12 @@ class ProcessScene implements SplitProcessScene {
     }
   }
 
-  async entryRecords(handle: EntryQualificationHandle): Promise<EntryRecord[]> {
+  async entryRecords(handle: EntryQualificationHandle | SplitProcessHostHandle): Promise<EntryRecord[]> {
     return (await this.entryRecordFacts(handle)).records
   }
 
   async waitEntryRecord(
-    handle: EntryQualificationHandle,
+    handle: EntryQualificationHandle | SplitProcessHostHandle,
     match: EntryRecordMatch,
     timeoutMs = 240_000,
   ): Promise<EntryRecord> {
@@ -1662,7 +2562,8 @@ class ProcessScene implements SplitProcessScene {
           workspaceResume?: true
           schedule?: true
         }
-      | QualificationTuiPreferencesControl,
+      | QualificationTuiPreferencesControl
+      | QualificationAcpControl,
   ): Promise<void> {
     await this.request('QUALIFICATION_CLIENT_CONTROL', {
       entryId: handle.entryId,
@@ -1694,17 +2595,18 @@ class ProcessScene implements SplitProcessScene {
       scopeId: String(payload.scopeId),
       pgid: payload.pgid === null || payload.pgid === undefined ? null : Number(payload.pgid),
       entryRealpath: String(payload.entryRealpath),
+      herdr: payload.herdr ?? null,
       exited: false,
     }
     return host
   }
 
-  async runBootstrapCli(mode: 'inherited-host-role' | 'direct-help'): Promise<BootstrapCliFacts> {
+  async runBootstrapCli(mode: 'inherited-host-role' | 'direct-help' | 'daemon-launcher-missing'): Promise<BootstrapCliFacts> {
     return await this.request('RUN_BOOTSTRAP_CLI', { mode }, 240_000) as BootstrapCliFacts
   }
 
   async setInstallationFault(
-    fault: 'host-runtime-absent' | 'host-bootstrap-absent' | 'client-bootstrap-drift' | 'client-domain-module-absent',
+    fault: 'host-runtime-absent' | 'host-bootstrap-absent' | 'client-bootstrap-drift' | 'client-domain-module-absent' | 'acp-stdio-entry-absent',
   ): Promise<InstallFaultFacts> {
     return await this.request('SET_INSTALLATION_FAULT', { fault }, 180_000) as InstallFaultFacts
   }
@@ -1770,6 +2672,34 @@ class ProcessScene implements SplitProcessScene {
     return await this.request('ACCOUNT_BROWSER_ACTION', { hostId: host.hostId, action }, 180_000)
   }
 
+  async webAction(host: SplitProcessHostHandle, action: WebBrowserAction): Promise<Record<string, any>> {
+    assert(!host.exited || action.kind === 'offline', `Host ${host.hostId} is not alive`)
+    return await this.request('WEB_BROWSER_ACTION', { hostId: host.hostId, action }, 300_000)
+  }
+
+  async workspaceCreate(workspacePath: string): Promise<SplitProcessWorkspaceCreateFacts> {
+    return await this.request('WORKSPACE_CREATE', { workspacePath }, 240_000) as SplitProcessWorkspaceCreateFacts
+  }
+
+  async webDeclaredRows(): Promise<DeclaredWebRow[]> {
+    const payload = await this.request('WEB_DECLARED_ROWS', {}, 60_000)
+    return payload.rows as DeclaredWebRow[]
+  }
+
+  async webServingFacts(host: SplitProcessHostHandle): Promise<Record<string, any>> {
+    assert(!host.exited, `Host ${host.hostId} is not alive`)
+    return await this.request('WEB_SERVING_FACTS', { hostId: host.hostId }, 120_000)
+  }
+
+  async webCli(verb: WebCliVerb): Promise<WebCliFacts> {
+    return await this.request('WEB_CLI', { verb }, 300_000) as WebCliFacts
+  }
+
+  async webControlNegatives(host: SplitProcessHostHandle): Promise<Record<string, any>> {
+    assert(!host.exited, `Host ${host.hostId} is not alive`)
+    return await this.request('WEB_CONTROL_NEGATIVES', { hostId: host.hostId }, 120_000)
+  }
+
   async accountCallback(host: SplitProcessHostHandle, control: AccountCallbackControl): Promise<Record<string, any>> {
     assert(!host.exited, `Host ${host.hostId} is not alive`)
     return await this.request('ACCOUNT_CALLBACK_CONTROL', { hostId: host.hostId, control }, 90_000)
@@ -1784,6 +2714,232 @@ class ProcessScene implements SplitProcessScene {
     await this.request('RELEASE_ACCOUNT_HOST_CARRIER_GAP', { hostId: host.hostId }, 90_000)
   }
 
+  async holdHerdrHostForCarrierGap(host: SplitProcessHostHandle): Promise<Record<string, any>> {
+    assert(!host.exited, `Host ${host.hostId} is not alive`)
+    return await this.request('HOLD_HERDR_HOST_FOR_CARRIER_GAP', { hostId: host.hostId }, 90_000)
+  }
+
+  async releaseHerdrHostCarrierGap(host: SplitProcessHostHandle): Promise<void> {
+    await this.request('RELEASE_HERDR_HOST_CARRIER_GAP', { hostId: host.hostId }, 90_000)
+  }
+
+  async runAcpCli(kind: AcpCliKind): Promise<AcpCliFacts> {
+    return await this.request('RUN_ACP_CLI', { kind }, 120_000) as AcpCliFacts
+  }
+
+  async acpControlNegatives(): Promise<AcpControlNegativesFacts> {
+    return await this.request('ACP_CONTROL_NEGATIVES', {}, 120_000) as AcpControlNegativesFacts
+  }
+
+  async openAcpRaw(host: HostAttemptHandle | SplitProcessHostHandle): Promise<AcpCarrier> {
+    assert(!('exited' in host) || !host.exited, `Host ${host.hostId} is not alive`)
+    const facts = await this.request('OPEN_ACP_RAW', { hostId: host.hostId, label: host.hostId }, 120_000) as AcpCarrierFacts
+    const carrier = this.#acpCarrier(facts)
+    this.#acpCarriers.push(carrier)
+    return carrier
+  }
+
+  async openAcpStdio(host?: SplitProcessHostHandle): Promise<AcpCarrier> {
+    const facts = await this.request('OPEN_ACP_STDIO', {
+      label: `acp-stdio-${String(++this.#acpControlSequence)}`,
+      ...(host === undefined ? {} : { hostId: host.hostId }),
+    }, 120_000) as AcpCarrierFacts
+    const carrier = this.#acpCarrier(facts)
+    this.#acpCarriers.push(carrier)
+    return carrier
+  }
+
+  async probeAcpCarrierLive(raw: AcpCarrier, stdio: AcpCarrier): Promise<void> {
+    await this.request('PROBE_ACP_CARRIER_LIVE', {
+      rawCarrierId: raw.carrierId,
+      stdioCarrierId: stdio.carrierId,
+    }, 600_000)
+  }
+
+  async probeAcpBoundBeforeReady(attempt: HostAttemptHandle): Promise<void> {
+    await this.request('PROBE_ACP_BOUND_BEFORE_READY', { entryId: attempt.entryId }, 600_000)
+  }
+
+  async acpEndpointFacts(host?: HostAttemptHandle | SplitProcessHostHandle): Promise<AcpEndpointFacts> {
+    return await this.request('ACP_ENDPOINT_FACTS', {
+      ...(host === undefined ? {} : { hostId: host.hostId }),
+    }, 60_000) as AcpEndpointFacts
+  }
+
+  async prepareAcpOccupant(
+    kind: AcpOccupantKind,
+    host?: HostAttemptHandle | SplitProcessHostHandle,
+  ): Promise<AcpOccupantFacts> {
+    return await this.request('PREPARE_ACP_OCCUPANT', {
+      kind,
+      ...(host === undefined ? {} : { hostId: host.hostId }),
+    }, 120_000) as AcpOccupantFacts
+  }
+
+  async releaseAcpOccupant(kind?: AcpOccupantKind): Promise<AcpEndpointFacts & { released: true }> {
+    return await this.request('RELEASE_ACP_OCCUPANT', {
+      ...(kind === undefined ? {} : { kind }),
+    }, 120_000) as AcpEndpointFacts & { released: true }
+  }
+
+  async probeAcpConnect(host?: HostAttemptHandle | SplitProcessHostHandle): Promise<{
+    connected: boolean
+    code?: string
+    marker?: string
+  }> {
+    return await this.request('PROBE_ACP_CONNECT', {
+      ...(host === undefined ? {} : { hostId: host.hostId }),
+    }, 30_000) as { connected: boolean; code?: string; marker?: string }
+  }
+
+  async replaceAcpPath(host: SplitProcessHostHandle): Promise<AcpEndpointFacts> {
+    return await this.request('REPLACE_ACP_PATH', { hostId: host.hostId }, 60_000) as AcpEndpointFacts
+  }
+
+  async restoreAcpPath(host: SplitProcessHostHandle): Promise<AcpEndpointFacts> {
+    return await this.request('RESTORE_ACP_PATH', { hostId: host.hostId }, 60_000) as AcpEndpointFacts
+  }
+
+  #acpCarrier(facts: AcpCarrierFacts): AcpCarrier {
+    const carrierId = facts.carrierId
+    const scene = this
+    let terminal: Promise<AcpCarrierTerminal> | undefined
+    let closed = false
+    let closePromise: Promise<void> | undefined
+    const readable = new ReadableStream<Uint8Array>({
+      async pull(controller) {
+        try {
+          const chunk = await scene.request('ACP_CARRIER_READ', { carrierId }, 240_000) as { data: string; eof: boolean }
+          if (chunk.eof) {
+            controller.close()
+            return
+          }
+          controller.enqueue(Buffer.from(chunk.data, 'base64'))
+        } catch (error) {
+          controller.error(error)
+        }
+      },
+      async cancel() {
+        await scene.request('ACP_CARRIER_CLOSE', { carrierId }, 240_000).catch(() => undefined)
+      },
+    })
+    const writable = new WritableStream<Uint8Array>({
+      async write(chunk) {
+        const bytes = Buffer.from(chunk)
+        for (let offset = 0; offset < bytes.length; offset += 64 * 1024) {
+          await scene.request('ACP_CARRIER_WRITE', {
+            carrierId,
+            data: bytes.subarray(offset, offset + 64 * 1024).toString('base64'),
+          }, 120_000)
+        }
+      },
+      async close() {
+        await scene.request('ACP_CARRIER_END', { carrierId }, 60_000)
+      },
+      async abort() {
+        await scene.request('ACP_CARRIER_CLOSE', { carrierId }, 240_000).catch(() => undefined)
+      },
+    })
+    return {
+      carrierId,
+      kind: facts.kind,
+      readable,
+      writable,
+      async waitTerminal(timeoutMs = 240_000) {
+        terminal ??= scene.request('ACP_CARRIER_WAIT', { carrierId }, timeoutMs) as Promise<AcpCarrierTerminal>
+        return await terminal
+      },
+      async drainOutput() {
+        const reader = readable.getReader()
+        try {
+          for (;;) {
+            const { done } = await reader.read()
+            if (done) return
+          }
+        } finally {
+          reader.releaseLock()
+        }
+      },
+      async endInput() {
+        await scene.request('ACP_CARRIER_END', { carrierId }, 60_000)
+      },
+      async close() {
+        if (closed) return
+        closePromise ??= scene.request('ACP_CARRIER_CLOSE', { carrierId }, 240_000).then(
+          () => { closed = true },
+          error => { closePromise = undefined; throw error },
+        )
+        await closePromise
+      },
+      async breakOutput() {
+        await scene.request('ACP_CARRIER_OUTPUT_BREAK', { carrierId }, 60_000)
+      },
+      async signalParent(signal) {
+        await scene.request('ACP_CARRIER_SIGNAL_PARENT', { carrierId, signal }, 60_000)
+      },
+      async facts() {
+        return await scene.request('ACP_CARRIER_FACTS', { carrierId }, 60_000) as AcpCarrierFacts
+      },
+    }
+  }
+
+  async rearmAcpMutationBarrier(host: SplitProcessHostHandle): Promise<void> {
+    assert(!host.exited, `Host ${host.hostId} is not alive`)
+    await this.request('REARM_ACP_MUTATION_BARRIER', { hostId: host.hostId }, 60_000)
+  }
+
+  async releaseAcpMutationBarrier(host: SplitProcessHostHandle): Promise<void> {
+    assert(!host.exited, `Host ${host.hostId} is not alive`)
+    await this.request('RELEASE_ACP_MUTATION_BARRIER', { hostId: host.hostId }, 60_000)
+  }
+
+  async acpAccess(handle: QualificationClientHandle, enabled?: boolean): Promise<{ ok: boolean; status?: string; errorCode?: string }> {
+    await this.waitEntryRecord(handle, { m4a0: 'ready', phase: 'peer-ready' }, 180_000)
+    const requestId = `acp-access-${String(++this.#acpControlSequence)}-${String(Date.now())}`
+    await this.qualificationControl(handle, {
+      op: 'qualification-acp-access',
+      requestId,
+      ...(enabled === undefined ? {} : { acpEnabled: enabled }),
+    })
+    const record = await this.waitEntryRecord(handle, { m4a0: 'qualification', op: 'acp-access', requestId }, 120_000)
+    const status = typeof record.status === 'string'
+      ? record.status
+      : (typeof record.status === 'object' && record.status !== null && typeof record.status.state === 'string'
+          ? record.status.state
+          : undefined)
+    return {
+      ok: record.ok === true,
+      ...(status === undefined ? {} : { status }),
+      ...(typeof record.errorCode === 'string' ? { errorCode: record.errorCode } : {}),
+    }
+  }
+
+  async acpAutoStart(handle: QualificationClientHandle, value?: boolean): Promise<{
+    ok: boolean
+    autoStart?: boolean
+    revision?: number
+    userOverridden?: boolean
+    readBack?: boolean
+    errorCode?: string
+  }> {
+    await this.waitEntryRecord(handle, { m4a0: 'ready', phase: 'peer-ready' }, 180_000)
+    const requestId = `acp-autostart-${String(++this.#acpControlSequence)}-${String(Date.now())}`
+    await this.qualificationControl(handle, {
+      op: 'qualification-acp-autostart',
+      requestId,
+      ...(value === undefined ? {} : { acpAutoStart: value }),
+    })
+    const record = await this.waitEntryRecord(handle, { m4a0: 'qualification', op: 'acp-autostart', requestId }, 120_000)
+    return {
+      ok: record.ok === true,
+      ...(typeof record.autoStart === 'boolean' ? { autoStart: record.autoStart } : {}),
+      ...(typeof record.revision === 'number' ? { revision: record.revision } : {}),
+      ...(typeof record.userOverridden === 'boolean' ? { userOverridden: record.userOverridden } : {}),
+      ...(typeof record.readBack === 'boolean' ? { readBack: record.readBack } : {}),
+      ...(typeof record.errorCode === 'string' ? { errorCode: record.errorCode } : {}),
+    }
+  }
+
   async stopHost(host: SplitProcessHostHandle): Promise<SplitProcessClientExitFacts> {
     assert(!host.exited, `Host ${host.hostId} is not alive`)
     const payload = await this.request('STOP_HOST', { hostId: host.hostId }, 120_000)
@@ -1792,6 +2948,19 @@ class ProcessScene implements SplitProcessScene {
     assert(host.exitResult.code === 0 && host.exitResult.signal === null,
       `Host ${host.hostId} shutdown was ${JSON.stringify(host.exitResult)}`)
     return host.exitResult
+  }
+
+  async observeUiStoppedHost(
+    host: SplitProcessHostHandle,
+    actor: SplitProcessClient,
+  ): Promise<SplitProcessUiStoppedHostFacts> {
+    const payload = await this.request('OBSERVE_UI_STOPPED_HOST', {
+      hostId: host.hostId,
+      clientId: actor.clientId,
+    }, 240_000) as SplitProcessUiStoppedHostFacts
+    host.exited = true
+    host.exitResult = { code: payload.exit.code, signal: payload.exit.signal as NodeJS.Signals | null }
+    return payload
   }
 
   #processClientPayload(options: StartProcessClientOptions): Record<string, unknown> {
@@ -1814,6 +2983,8 @@ class ProcessScene implements SplitProcessScene {
       ...(options.invalidWorkspacePath === undefined ? {} : { invalidWorkspacePath: options.invalidWorkspacePath }),
       ...(options.recoverFromHostId === undefined ? {} : { recoverFromHostId: options.recoverFromHostId }),
       ...(options.attachRecoveredHostId === undefined ? {} : { attachRecoveredHostId: options.attachRecoveredHostId }),
+      ...(options.extensionFixture === undefined ? {} : { extensionFixture: options.extensionFixture }),
+      ...(options.herdr === undefined ? {} : { herdr: options.herdr }),
     }
   }
 
@@ -1860,6 +3031,7 @@ class ProcessScene implements SplitProcessScene {
       ...(options.herdr === undefined ? {} : { herdr: options.herdr }),
       ...(options.replayCommand === undefined ? {} : { replayCommand: options.replayCommand }),
       ...(options.ownWorkspace === undefined ? {} : { ownWorkspace: options.ownWorkspace }),
+      ...(options.pathEnvironment === undefined ? {} : { pathEnvironment: options.pathEnvironment }),
     }, 600_000)
     const launch = new PublicDaemon(this, payload)
     this.#publicLaunches.push(launch)
@@ -1895,6 +3067,30 @@ class ProcessScene implements SplitProcessScene {
       backend: options.backend,
       ...(options.args === undefined ? {} : { args: options.args }),
     }, 240_000) as { exit: { code: number | null; signal: string | null }; text: string }
+  }
+
+  async runIndependentDaemon(
+    verb: IndependentDaemonVerb,
+    options: IndependentDaemonOptions = {},
+  ): Promise<IndependentDaemonResult> {
+    return await this.request('INDEPENDENT_DAEMON', {
+      verb,
+      label: `independent-${verb}`,
+      ...(options.backend === undefined ? {} : { backend: options.backend }),
+      ...(options.lines === undefined ? {} : { lines: options.lines }),
+    }, 360_000) as IndependentDaemonResult
+  }
+
+  async raceIndependentDaemonStarts(): Promise<IndependentDaemonRaceResult> {
+    return await this.request('INDEPENDENT_DAEMON_RACE_START', {}, 600_000) as IndependentDaemonRaceResult
+  }
+
+  async holdIndependentAdminSeat(): Promise<IndependentAdminSeatFacts> {
+    return await this.request('INDEPENDENT_ADMIN_SEAT_HOLD', {}, 120_000) as IndependentAdminSeatFacts
+  }
+
+  async releaseIndependentAdminSeat(): Promise<void> {
+    await this.request('INDEPENDENT_ADMIN_SEAT_RELEASE', {}, 120_000)
   }
 
   async publicDaemonRequest(
@@ -1968,9 +3164,17 @@ class ProcessScene implements SplitProcessScene {
    */
   async dispose(): Promise<void> {
     const errors: Error[] = []
+    for (const carrier of [...this.#acpCarriers].reverse()) {
+      try {
+        await carrier.close()
+      } catch (error) {
+        errors.push(asError(error))
+      }
+    }
     for (const client of [...this.#clients].reverse()) {
       if (client.closed) continue
-      if (client.terminalKind === 'business-hangup' || client.terminalKind === 'host-replacement-refusal') {
+      if (client.terminalKind === 'business-hangup' || client.terminalKind === 'host-replacement-refusal'
+        || client.terminalKind === 'host-stop-disconnect') {
         // These modes have no normal `/exit` path: only their real terminal may
         // be closed with the declared contract. An unqualified one stays owned
         // by the Supervisor's FINALIZE compensation.
@@ -1998,6 +3202,16 @@ class ProcessScene implements SplitProcessScene {
         errors.push(asError(error))
       }
     }
+    if (this.#mcpPrepared) {
+      // The normal business path stops this helper explicitly and proves its
+      // own close; teardown only guarantees the Supervisor-owned resource can
+      // not outlive the Scene.
+      try {
+        await this.stopMcpFixtures()
+      } catch (error) {
+        errors.push(asError(error))
+      }
+    }
     const clientsClosed = this.#clients.every(client => client.closed)
       && this.#publicLaunches.every(launch => launch.closed)
       && errors.length === 0
@@ -2021,12 +3235,29 @@ class ProcessScene implements SplitProcessScene {
   }
 }
 
-async function createScene(options: { browser?: true } = {}): Promise<ProcessScene> {
+async function createScene(options: {
+  browser?: true
+  independentDaemon?: 'plain' | 'held-work'
+  native?: ProcessNativeManager
+  workload?: ProcessNativeWorkloadMode
+} = {}): Promise<ProcessScene> {
   const tmpBase = requireAbsoluteDirectory('SPLIT_VITEST_TMP_BASE')
   const tarball = requireCandidateTarball()
   const candidate = profileModule.inspectImmutableSplitCandidate(tarball)
   const parentRunId = process.env.SPLIT_VITEST_RUN_ID
   if (options.browser === true) accountBrowserModule.assertAccountBrowserInput()
+  if (options.browser === true && options.independentDaemon !== undefined) {
+    throw new Error('createSplitProcessScene: browser and independentDaemon are mutually exclusive')
+  }
+  if (options.native !== undefined && options.native !== 'systemd' && options.native !== 'launchd') {
+    throw new Error('createSplitProcessScene: native must be systemd or launchd')
+  }
+  if (options.native !== undefined && (options.browser === true || options.independentDaemon !== undefined)) {
+    throw new Error('createSplitProcessScene: native and browser/independentDaemon intents are mutually exclusive')
+  }
+  if (options.workload !== undefined && options.native === undefined) {
+    throw new Error('createSplitProcessScene: a workload requires the native intent')
+  }
   const runId = `split-process-${randomUUID()}`
   const supervisor = new SupervisorClient({ runId })
   try {
@@ -2035,6 +3266,9 @@ async function createScene(options: { browser?: true } = {}): Promise<ProcessSce
       expectedSha256: candidate.candidateSha256,
       tmpBase,
       ...(options.browser === undefined ? {} : { browser: options.browser }),
+      ...(options.independentDaemon === undefined ? {} : { independentDaemon: options.independentDaemon }),
+      ...(options.native === undefined ? {} : { native: options.native }),
+      ...(options.workload === undefined ? {} : { workload: options.workload }),
       workerPid: process.pid,
       workerPpid: process.ppid,
       sceneId: runId,
@@ -2059,7 +3293,12 @@ async function createScene(options: { browser?: true } = {}): Promise<ProcessSce
  * unique Supervisor receipt and a unique Scene root under the run's private
  * base.
  */
-export async function createSplitProcessScene(options: { browser?: true } = {}): Promise<SplitProcessScene> {
+export async function createSplitProcessScene(options: {
+  browser?: true
+  independentDaemon?: 'plain' | 'held-work'
+  native?: ProcessNativeManager
+  workload?: ProcessNativeWorkloadMode
+} = {}): Promise<SplitProcessScene> {
   return await createScene(options)
 }
 
@@ -2107,6 +3346,46 @@ export async function keepAndDisconnect(client: SplitProcessClient, label: strin
       throw new Error(`${label}: ${owner} owner remains (${String(inventory.owners?.[owner])})`)
     }
   }
+}
+
+/**
+ * Fingerprint the real protected Host owners through their declared
+ * `ownerEntries` ids and the live `entries` fiber UIDs. Owner entries are the
+ * Host authority; package-name guesses and tolerant nulls are never accepted.
+ */
+export const PROTECTED_OWNER_KEYS = [
+  'connection', 'apiRemotes', 'workspaceRegistry', 'workspaceController',
+  'sessionController', 'fileUpload', 'settingsController', 'typertGateway',
+  'jobController', 'cordisInspectProviders',
+] as const
+
+export function protectedOwnerFingerprint(status: Record<string, any>): string {
+  const owners = status.ownerEntries ?? {}
+  const entries = status.entries ?? []
+  const rootRuntimeOwner = status.rootRuntimeOwner
+  if (
+    rootRuntimeOwner === null
+    || typeof rootRuntimeOwner !== 'object'
+    || rootRuntimeOwner.state !== 'active'
+    || !Number.isInteger(rootRuntimeOwner.fiberUid)
+    || !Number.isInteger(rootRuntimeOwner.parentFiberUid)
+  ) {
+    throw new Error(`the Host exposes no active rootRuntimeOwner (${JSON.stringify(rootRuntimeOwner)})`)
+  }
+  return JSON.stringify([
+    ...PROTECTED_OWNER_KEYS.map(key => {
+      const ownerIds = owners[key]
+      if (!Array.isArray(ownerIds) || ownerIds.length === 0) {
+        throw new Error(`the Host exposes no protected owner ${key}`)
+      }
+      const live = ownerIds.map((id: unknown) => entries.find((entry: Record<string, any>) => entry.id === id))
+      if (live.some(entry => entry === undefined) || live.some(entry => !Number.isInteger(entry.fiberUid))) {
+        throw new Error(`the protected owner ${key} has no live entry with a fiber UID`)
+      }
+      return [key, ownerIds, live.map(entry => entry.fiberUid)]
+    }),
+    ['rootRuntimeOwner', rootRuntimeOwner.fiberUid, rootRuntimeOwner.parentFiberUid],
+  ])
 }
 
 export type { SessionEvent }

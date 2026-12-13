@@ -14,6 +14,7 @@ import { join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 
 import { expect, test } from 'vitest'
+import { parse as parseYaml } from 'yaml'
 
 import {
   createSplitProcessScene,
@@ -23,6 +24,13 @@ import {
 
 async function frameText(launch: PublicDaemonLaunch): Promise<string> {
   return await launch.text()
+}
+
+async function waitForCommittedTitle(scene: SplitProcessScene, sessionId: string, title: string): Promise<void> {
+  await scene.waitForSessionEvent(sessionId, 0, event => {
+    const data = event.data as { title?: string; source?: { kind?: string } } | undefined
+    return event.type === 'session/title' && data?.title === title && data.source?.kind === 'user'
+  }, `the durable user title ${title}`)
 }
 
 function fileDigest(path: string): string {
@@ -170,6 +178,25 @@ test('starts one real public daemon Client and Host from the installed CLI', asy
     expect(launch.hostAttempt?.winner).toBe(true)
     expect(launch.hostAttempt?.published).toBe(true)
 
+    if (process.platform === 'linux') {
+      const host = launch.host!
+      const client = launch.client!
+      const beforeNames = await launch.kernelState()
+      expect(beforeNames.hostState).toBe('alive')
+      expect(beforeNames.clientState).toBe('alive')
+      expect(beforeNames.hostPid).toBe(host.pid)
+      expect(beforeNames.hostBirth).toBe(host.birth)
+      expect(beforeNames.clientPid).toBe(client.pid)
+      expect(readFileSync(`/proc/${host.pid}/task/${host.pid}/comm`, 'utf8').trimEnd()).toBe('xmdsh-host')
+      expect(readFileSync(`/proc/${client.pid}/task/${client.pid}/comm`, 'utf8').trimEnd()).toBe('xmdsh-client')
+      const afterNames = await launch.kernelState()
+      expect(afterNames.hostState).toBe('alive')
+      expect(afterNames.clientState).toBe('alive')
+      expect(afterNames.hostPid).toBe(host.pid)
+      expect(afterNames.hostBirth).toBe(host.birth)
+      expect(afterNames.clientPid).toBe(client.pid)
+    }
+
     const sessionId = await scene.waitForNewSessionId(before, 'public cold activated Session')
     const header = await scene.waitForHostSessionHeader(sessionId, 'public cold Session header')
     expect(header.type, 'the durable Session header').toBe('session')
@@ -250,14 +277,18 @@ test('explicit New hides quiet blanks, closes without writing, reuses the actual
       event => event.type === 'assistant/message' && JSON.stringify(event.data ?? {}).includes('stub answer'),
       'RBS-1 started history answer')
     await seeded.submit('/title Started H')
-    await waitForFrame(seeded, 'Started H', 'RBS-1 started history title')
+    await waitForCommittedTitle(scene, historyId, 'Started H')
 
     const beforeFirstBlank = new Set(await scene.sessionIds())
     await seeded.submit('/new')
     const firstBlankId = await scene.waitForNewSessionId(beforeFirstBlank, 'RBS-1 first quiet blank')
-    await waitForFrame(seeded, '❯', 'RBS-1 first blank composer')
+    // Host publication precedes Client navigation. The old composer is also
+    // visible during the transition; wait for the new blank presentation.
+    await waitForFrameMatch(seeded,
+      frame => frame.includes('❯') && !frame.includes('Started H') && !frame.includes('started history prompt'),
+      'RBS-1 first blank replaces the started presentation')
     await seeded.submit('/title Quiet B')
-    await waitForFrame(seeded, 'Quiet B', 'RBS-1 first blank title')
+    await waitForCommittedTitle(scene, firstBlankId, 'Quiet B')
     expect((scene.sessionEvents(firstBlankId) ?? []).some(event => event.type === 'turn/start'),
       'the explicit New operation itself starts no Turn').toBe(false)
     await exitPublicLaunch(seeded, 'RBS-1 first blank launch')
@@ -294,7 +325,7 @@ test('explicit New hides quiet blanks, closes without writing, reuses the actual
     const secondBlankId = await scene.waitForNewSessionId(beforeSecondBlank, 'RBS-1 second quiet blank')
     expect(secondBlankId).not.toBe(firstBlankId)
     await minimal.submit('/title Quiet C')
-    await waitForFrame(minimal, 'Quiet C', 'RBS-1 second blank title')
+    await waitForCommittedTitle(scene, secondBlankId, 'Quiet C')
     expect((scene.sessionEvents(secondBlankId) ?? []).some(event => event.type === 'turn/start'),
       'the different-preset normal launch creates a quiet blank without a Turn').toBe(false)
     await exitPublicLaunch(minimal, 'RBS-1 second blank launch')
@@ -369,7 +400,9 @@ test('explicit New hides quiet blanks, closes without writing, reuses the actual
     const freshId = await scene.waitForNewSessionId(beforeFresh, 'RBS-1 fresh actual-id create')
     expect(freshId).not.toBe(firstBlankId)
     expect(freshId).not.toBe(secondBlankId)
-    await waitForFrame(browser, '❯', 'RBS-1 fresh Session composer')
+    await waitForFrameMatch(browser,
+      frame => frame.includes('❯') && !frame.includes('Quiet B') && !frame.includes('first prompt on reused blank'),
+      'RBS-1 fresh Session replaces the started blank presentation')
     expect((scene.sessionEvents(freshId) ?? []).some(event => event.type === 'turn/start'),
       'the no-eligible-candidate New creates one quiet Session without a Turn').toBe(false)
 
@@ -399,6 +432,132 @@ test('explicit New hides quiet blanks, closes without writing, reuses the actual
         throw new AggregateError([testError, ...teardown], 'the RBS-1 public business test and cleanup both failed')
       }
       throw new AggregateError(teardown, 'the RBS-1 public business test cleanup failed')
+    }
+  }
+})
+
+test('daemon blank allocation excludes a live window, reuses on serial open/exit and reclaims on real Client death', async () => {
+  const scene = await createSplitProcessScene()
+  const launches: PublicDaemonLaunch[] = []
+  let testError: unknown
+  try {
+    const beforeSeed = new Set(await scene.sessionIds())
+    // ONE eager quiet blank, created by the real cold launch and then left
+    // without a Turn by a normal Client exit.
+    const seed = await scene.startPublicDaemon({ label: 'alloc-seed', backend: 'daemon', cols: 140, rows: 40 })
+    launches.push(seed)
+    await waitForFrame(seed, '❯', 'allocation seed composer')
+    const hostIdentity = seed.host?.instanceId
+    expect(hostIdentity, 'the allocation seed authenticated one Host').toBeTruthy()
+    const blankId = await scene.waitForNewSessionId(beforeSeed, 'allocation seed quiet blank')
+    await seed.submit('/title Alloc Q')
+    await waitForCommittedTitle(scene, blankId, 'Alloc Q')
+    await exitPublicLaunch(seed, 'allocation seed')
+    const rosterAfterSeed = [...await scene.sessionIds()].sort()
+    expect(rosterAfterSeed, 'the quiet blank exists as one durable roster row').toContain(blankId)
+
+    // Window one (normal preset) reuses the only eligible blank and holds it.
+    const first = await scene.startPublicDaemon({ label: 'alloc-first-window', backend: 'daemon', cols: 140, rows: 40 })
+    launches.push(first)
+    expect(first.host?.instanceId, 'the first window attaches the same Host').toBe(hostIdentity)
+    await waitForFrame(first, '❯', 'allocation first window composer')
+    await waitForFrame(first, 'Alloc Q', 'the first window reused the eligible blank')
+    expect([...await scene.sessionIds()].sort(), 'the first window creates no additional Session')
+      .toEqual(rosterAfterSeed)
+
+    // Window two is launched while window one is alive: the claimed blank is
+    // NOT an automatic candidate, so the Host creates a different actual Session.
+    const beforeSecond = new Set(await scene.sessionIds())
+    const second = await scene.startPublicDaemon({ label: 'alloc-second-window', backend: 'daemon', cols: 140, rows: 40 })
+    launches.push(second)
+    expect(second.host?.instanceId, 'the second window attaches the same Host').toBe(hostIdentity)
+    await waitForFrame(second, '❯', 'allocation second window composer')
+    const secondId = await scene.waitForNewSessionId(beforeSecond, 'allocation second window own Session')
+    expect(secondId, 'the second window may not take the first window\'s claimed blank').not.toBe(blankId)
+    await second.submit('second window keeps its own Session')
+    await scene.waitForSessionEvent(secondId, 0,
+      event => event.type === 'user/message' && JSON.stringify(event.data ?? {}).includes('second window keeps its own Session'),
+      'allocation second window own prompt')
+    // The first window's quiet blank never starts a Turn.
+    expect((scene.sessionEvents(blankId) ?? []).some(event => event.type === 'turn/start'),
+      'the held blank stays quiet while the other window creates its own Session').toBe(false)
+    // The peer's real prompt must not disturb the quiet window's Session
+    // identity, blank title, composer or transcript.
+    const firstFrame = await first.text({ full: true })
+    expect(firstFrame, 'the quiet window still paints its blank title').toContain('Alloc Q')
+    expect(firstFrame, 'the quiet window still paints its composer').toContain('❯')
+    expect(firstFrame, 'the peer prompt is not echoed into the quiet transcript')
+      .not.toContain('second window keeps its own Session')
+    await exitPublicLaunch(second, 'allocation second window')
+    await exitPublicLaunch(first, 'allocation first window')
+
+    // Serial open/exit on the SAME quiet blank never grows the durable roster.
+    const serialRoster = [...await scene.sessionIds()].sort()
+    const relaunch = await scene.startPublicDaemon({
+      label: 'alloc-serial',
+      backend: 'daemon',
+      cols: 140,
+      rows: 40,
+    })
+    launches.push(relaunch)
+    expect(relaunch.host?.instanceId, 'serial reuse: same authenticated Host').toBe(hostIdentity)
+    await waitForFrame(relaunch, 'Alloc Q', 'serial reuse: the quiet blank is reused')
+    expect([...await scene.sessionIds()].sort(), 'serial reuse: no durable Session growth')
+      .toEqual(serialRoster)
+    await exitPublicLaunch(relaunch, 'allocation serial')
+
+    // Real Client termination is the reclaim proof: the harness sends ONE TERM
+    // to the exact CLI PID and the Supervisor's real-kernel order oracle proves
+    // the Client became terminal while that CLI birth was still live. The next
+    // cold launch then shows the same quiet blank is reusable.
+    const killed = await scene.startPublicDaemon({ label: 'alloc-killed-window', backend: 'daemon', cols: 140, rows: 40 })
+    launches.push(killed)
+    await waitForFrame(killed, 'Alloc Q', 'the killed window first held the quiet blank')
+    // The public daemon's own fault control: ONE TERM to the exact CLI PID, with
+    // the Supervisor's real-kernel order oracle proving the Client became
+    // terminal while that CLI birth was still live. No guessed PID, no ad-hoc
+    // kill and no forced Host stop.
+    const term = await killed.signalCli()
+    expect(term.outcome.clientTerminalWhileCliLive,
+      `the real Client must be terminal while the CLI birth is live: ${JSON.stringify(term.outcome)}`).toBe(true)
+    expect(term.outcome.order).toBe('client-terminal-while-cli-live')
+    const killedState = await killed.state()
+    if (!killedState.exited) await killed.waitForExit(120_000).catch(() => undefined)
+    await killed.reclaim()
+    const stillReady = await killed.daemonStatus()
+    expect(stillReady.fields.host, `the Host survives the terminated Client (${JSON.stringify(stillReady.fields)})`).toBe('ready')
+
+    const afterDeath = await scene.startPublicDaemon({ label: 'alloc-after-death', backend: 'daemon', cols: 140, rows: 40 })
+    launches.push(afterDeath)
+    await waitForFrame(afterDeath, 'Alloc Q', 'the dead window\'s quiet blank is reusable again')
+    expect([...await scene.sessionIds()].sort(), 'real Client death does not create a replacement Session while the blank is reusable')
+      .toEqual(serialRoster)
+    await exitPublicLaunch(afterDeath, 'allocation after death')
+    await afterDeath.stopHost()
+  } catch (error) {
+    testError = error
+    throw error
+  } finally {
+    const teardown: Error[] = []
+    for (const launch of [...launches].reverse()) {
+      if (launch.closed) continue
+      try {
+        await launch.reclaim()
+      } catch (error) {
+        teardown.push(asError(error))
+      }
+    }
+    try {
+      await scene.dispose()
+    } catch (error) {
+      teardown.push(asError(error))
+    }
+    if (teardown.length > 0) {
+      if (testError !== undefined) {
+        throw new AggregateError([testError, ...teardown],
+          'the daemon blank-allocation business test failed and its Scene cleanup also failed')
+      }
+      throw new AggregateError(teardown, 'the daemon blank-allocation business test cleanup failed')
     }
   }
 })
@@ -534,6 +693,7 @@ test.skipIf(process.env.SPLIT_VITEST_PUBLIC_AUTHORITY_CONTROL !== '1')(
       expect(facts.negative.duplicateEnv).toBe('DUPLICATE_ENV_KEY')
       expect(facts.negative.malformedEnv).toBe('MALFORMED_ENV_ITEM')
       expect(facts.negative.goneChild).toBe('gone')
+      expect(facts.negative.goneArgv).toBe('gone')
       expect(facts.negative.unknownRead).toMatch(/unknown/iu)
       expect(facts.registry.present).toBe('present')
       expect(facts.registry.absent).toBe('absent')
@@ -564,21 +724,21 @@ test.skipIf(process.env.SPLIT_VITEST_PUBLIC_AUTHORITY_CONTROL !== '1')(
 
 const ownershipRefusalProbe = process.env.SPLIT_VITEST_PROCESS_PROBE_POINT === 'public-daemon-ownership-refused'
 
-test('keeps the default Direct launch independent of the split backend', async () => {
+test('keeps an explicit Direct launch independent of the split backend', async () => {
   const scene = await createSplitProcessScene()
   const launches: PublicDaemonLaunch[] = []
   let testError: unknown
   try {
-    // Cold default Direct must be proven with no existing split Host/Client.
+    // Cold explicit Direct must be proven with no existing split Host/Client.
     const sessionsAtStart = [...await scene.sessionIds()].sort()
     const coldScopeBefore = await scene.publicScopeState()
     expect(coldScopeBefore.registry).toBe('absent')
     expect(coldScopeBefore.launch).toBe('absent')
     expect(coldScopeBefore.hosts).toEqual([])
-    const cold = await scene.startPublicDaemon({ label: 'direct-cold-default', cols: 120, rows: 36 })
+    const cold = await scene.startPublicDaemon({ label: 'direct-cold-explicit', backend: 'direct', cols: 120, rows: 36 })
     launches.push(cold)
     expect(cold.ready, 'the cold default Direct launch reached a usable surface').toBe(true)
-    expect(cold.backend, 'the cold launch really followed the persisted default').toBeNull()
+    expect(cold.backend, 'the cold launch used the explicit Direct recovery selector').toBe('direct')
     expect(cold.host, 'a cold Direct launch owns no split Host').toBeNull()
     expect(cold.client, 'a cold Direct launch owns no split Client').toBeNull()
     expect(cold.hostAttempt, 'a cold Direct launch captured no Host attempt').toBeNull()
@@ -604,6 +764,8 @@ test('keeps the default Direct launch independent of the split backend', async (
     const peer = await scene.startPublicDaemon({ label: 'direct-warm-host', backend: 'daemon' })
     launches.push(peer)
     await waitForFrame(peer, '❯', 'the warm peer composer')
+    const warmSession = await scene.waitForNewSessionId(new Set(sessionsAtStart), 'the warm peer Session')
+    await scene.waitForHostSessionHeader(warmSession, 'the warm peer Session header')
     expect(peer.host, 'the warm peer owns a real Host').not.toBeNull()
     expect(peer.client, 'the warm peer owns a real Client').not.toBeNull()
     const peerBefore = await peer.kernelState()
@@ -613,10 +775,10 @@ test('keeps the default Direct launch independent of the split backend', async (
     const launchBefore = fileDigest(join(scene.scopeDir, 'launch.json'))
     const sessionsBeforeWarmDirect = [...await scene.sessionIds()].sort()
 
-    const launch = await scene.startPublicDaemon({ label: 'direct-warm-default', cols: 120, rows: 36 })
+    const launch = await scene.startPublicDaemon({ label: 'direct-warm-explicit', backend: 'direct', cols: 120, rows: 36 })
     launches.push(launch)
     expect(launch.ready, 'the warm default Direct launch reached a usable surface').toBe(true)
-    expect(launch.backend, 'the warm launch really followed the persisted default, not an env selector').toBeNull()
+    expect(launch.backend, 'the warm launch used the explicit Direct recovery selector').toBe('direct')
     expect(launch.host, 'a Direct launch owns no split Host').toBeNull()
     expect(launch.client, 'a Direct launch owns no split Client').toBeNull()
     expect(launch.hostAttempt, 'a Direct launch captured no Host attempt').toBeNull()
@@ -750,6 +912,8 @@ test('refuses illegal public backend inputs before creating a split Host', async
     const peer = await scene.startPublicDaemon({ label: 'refuse-warm-host', backend: 'daemon' })
     launches.push(peer)
     await waitForFrame(peer, '❯', 'the warm refusal peer composer')
+    const warmSession = await scene.waitForNewSessionId(new Set(beforeMutual), 'the warm peer Session')
+    await scene.waitForHostSessionHeader(warmSession, 'the warm peer Session header')
     const warmBefore = await peer.kernelState()
     expect(warmBefore.hostState).toBe('alive')
     expect(warmBefore.clientState).toBe('alive')
@@ -811,7 +975,7 @@ test('refuses illegal public backend inputs before creating a split Host', async
   }
 })
 
-test('resumes a durable public Session through --session and -c without another Session', async () => {
+test('resumes a durable public Session through --session and -c and keeps the surviving peer after Client death', async () => {
   const scene = await createSplitProcessScene()
   const launches: PublicDaemonLaunch[] = []
   let testError: unknown
@@ -826,6 +990,11 @@ test('resumes a durable public Session through --session and -c without another 
     await scene.waitForSessionEvent(sessionId, 0,
       event => event.type === 'assistant/message' && JSON.stringify(event.data ?? {}).includes('stub answer'),
       'public session seed answer')
+    const seedEnd = await scene.waitForSessionEvent(sessionId, 0,
+      event => event.type === 'turn/end' && event.data?.reason?.kind === 'completed',
+      'public session seed turn end')
+    const lastTurn = seedEnd.data?.turn as number
+    expect(Number.isInteger(lastTurn), 'the real completed seed Turn has a numeric identity').toBe(true)
     const seedEvents = scene.sessionEvents(sessionId)?.length ?? 0
     expect(seedEvents, 'the seeded Session recorded its turn').toBeGreaterThan(0)
     await exitPublicLaunch(seed, 'public session seed launch')
@@ -841,7 +1010,69 @@ test('resumes a durable public Session through --session and -c without another 
     expect(full.host?.instanceId, '--session full id reused the authenticated Host').toBe(seedHost?.instanceId)
     expect(full.host?.pid).toBe(seedHost?.pid)
     expect([...(await scene.sessionIds())].sort(), '--session full id created no Session').toEqual(expectedSessions)
-    await exitPublicLaunch(full, 'public session full id')
+    // The full-id Client just proved a normal restart of the foreground
+    // owner. Reuse this exact Session for the two-peer kernel terminal proof.
+    const second = await scene.startPublicDaemon({
+      label: 'peer-second',
+      backend: 'daemon',
+      args: { session: sessionId },
+    })
+    launches.push(second)
+    await waitForFrame(second, 'public session seed', 'the second peer opened the same Session')
+    expect(second.host?.instanceId, 'both public Clients authenticate one Host').toBe(full.host?.instanceId)
+    expect(second.host?.pid).toBe(full.host?.pid)
+    expect((await second.kernelState()).hostState, 'the shared Host is live').toBe('alive')
+
+    const term = await full.signalCli()
+    // The Supervisor owns the strict order oracle: it samples the real kernel
+    // identities immediately after TERM and refuses a same-sample or CLI-first
+    // outcome itself. The Worker only consumes the recorded outcome.
+    expect(term.outcome.clientTerminalWhileCliLive,
+      `the real Client must be terminal while the exact CLI birth is live: ${JSON.stringify(term.outcome)}`).toBe(true)
+    expect(term.outcome.order).toBe('client-terminal-while-cli-live')
+    expect(term.outcome.sameSampleGone).toBe(false)
+    expect(term.outcome.cliLiveBirthAtClientTerminal).toBe(full.cli?.birth)
+    expect(term.outcome.clientGoneAt, 'a real Client terminal timestamp').not.toBeNull()
+    expect(term.outcome.cliGoneAt, 'a real CLI terminal timestamp').not.toBeNull()
+    const afterTerm = await full.kernelState()
+    expect(['gone', 'reused']).toContain(afterTerm.cliState)
+    expect(['gone', 'reused']).toContain(afterTerm.clientState)
+    const surviving = await second.kernelState()
+    expect(surviving.hostState, 'the Host survives the peer CLI TERM').toBe('alive')
+    expect(surviving.clientState, 'the surviving Client stays live').toBe('alive')
+    expect(surviving.hostInstanceId).toBe(full.host?.instanceId)
+    await full.reclaim()
+    await waitForFrame(second, 'public session seed', 'the surviving peer keeps the Session history')
+
+    const eventBoundary = (scene.sessionEvents(sessionId) ?? []).length
+    await second.submit('peer survives the detach')
+    await scene.waitForSessionEvent(sessionId, eventBoundary,
+      event => event.type === 'user/message' && JSON.stringify(event.data ?? {}).includes('peer survives the detach'),
+      'the surviving peer committed exactly one user prompt')
+    await scene.waitForSessionEvent(sessionId, eventBoundary,
+      event => event.type === 'assistant/message' && JSON.stringify(event.data ?? {}).includes('stub answer'),
+      'the surviving peer completed the new Turn')
+    await scene.waitForSessionEvent(sessionId, eventBoundary,
+      event => event.type === 'turn/end' && event.data?.turn === lastTurn + 1,
+      'the surviving peer settled the next Turn')
+    await waitForFrame(second, 'peer survives the detach', 'the surviving peer painted the new prompt')
+    await waitForFrameMatch(second, frame => {
+      const promptAt = frame.lastIndexOf('peer survives the detach')
+      const answerAt = frame.lastIndexOf('stub answer')
+      return promptAt >= 0 && answerAt > promptAt
+    }, 'the surviving peer painted the new answer below the new prompt')
+
+    const newEvents = (scene.sessionEvents(sessionId) ?? []).slice(eventBoundary)
+    expect(newEvents.filter(event => event.type === 'user/message'
+      && JSON.stringify(event.data ?? {}).includes('peer survives the detach')),
+    'the new prompt is committed exactly once').toHaveLength(1)
+    expect(newEvents.filter(event => event.type === 'turn/start' && event.data?.turn === lastTurn + 1),
+      'the new Turn starts exactly once').toHaveLength(1)
+    expect(newEvents.filter(event => event.type === 'turn/end' && event.data?.turn === lastTurn + 1),
+      'the new Turn ends exactly once').toHaveLength(1)
+    expect([...(await scene.sessionIds())].sort(), 'the peer turn created no other Session').toEqual(expectedSessions)
+
+    await exitPublicLaunch(second, 'surviving peer')
 
     const prefix = sessionId.slice(0, 'session-'.length + 8)
     const prefixed = await scene.startPublicDaemon({
@@ -898,7 +1129,9 @@ test('resumes a durable public Session through --session and -c without another 
       surface: 'workspace',
     })
     launches.push(browserTarget)
-    await waitForFrame(browserTarget, 'Workspace & dates', 'the Session Browser painted the workspace result')
+    // The current Session Browser paints interactive results with this footer;
+    // the retired internal "Workspace & dates" panel title is not a contract.
+    await waitForFrame(browserTarget, 'Results [Enter]', 'the Session Browser painted interactive results')
     await browserTarget.press('Enter')
     await waitForFrame(browserTarget, 'Open [Enter]', 'the Session Browser selected the exact result')
     await browserTarget.press('Enter')
@@ -1013,119 +1246,6 @@ test('applies --preset minimal to the first public Session header', async () => 
           'the preset test failed and its Scene cleanup also failed')
       }
       throw new AggregateError(teardown, 'the preset test cleanup failed')
-    }
-  }
-})
-
-test('keeps the surviving public peer and its Session after the other Client leaves', async () => {
-  const scene = await createSplitProcessScene()
-  const launches: PublicDaemonLaunch[] = []
-  let testError: unknown
-  try {
-    const before = new Set(await scene.sessionIds())
-    const first = await scene.startPublicDaemon({ label: 'peer-first', backend: 'daemon' })
-    launches.push(first)
-    await waitForFrame(first, '❯', 'first peer composer')
-    const sessionId = await scene.waitForNewSessionId(before, 'peer Session')
-    await first.submit('peer session seed')
-    await scene.waitForSessionEvent(sessionId, 0,
-      event => event.type === 'assistant/message' && JSON.stringify(event.data ?? {}).includes('stub answer'),
-      'peer seed answer')
-    await scene.waitForSessionEvent(sessionId, 0, event => event.type === 'turn/end', 'peer seed turn end')
-    const seededEvents = scene.sessionEvents(sessionId) ?? []
-    const seededTurns = seededEvents
-      .filter(event => event.type === 'turn/end')
-      .map(event => Number(event.data?.turn))
-      .filter(Number.isInteger)
-    const lastTurn = seededTurns.length === 0 ? 1 : Math.max(...seededTurns)
-    const expectedSessions = [...before, sessionId].sort()
-
-    const second = await scene.startPublicDaemon({
-      label: 'peer-second',
-      backend: 'daemon',
-      args: { session: sessionId },
-    })
-    launches.push(second)
-    await waitForFrame(second, 'peer session seed', 'the second peer opened the same Session')
-    expect(second.host?.instanceId, 'both public Clients authenticate one Host').toBe(first.host?.instanceId)
-    expect(second.host?.pid).toBe(first.host?.pid)
-    expect((await second.kernelState()).hostState, 'the shared Host is live').toBe('alive')
-
-    const term = await first.signalCli()
-    // The Supervisor owns the strict order oracle: it samples the real kernel
-    // identities immediately after TERM and refuses a same-sample or CLI-first
-    // outcome itself. The Worker only consumes the recorded outcome.
-    expect(term.outcome.clientTerminalWhileCliLive,
-      `the real Client must be terminal while the exact CLI birth is live: ${JSON.stringify(term.outcome)}`).toBe(true)
-    expect(term.outcome.order).toBe('client-terminal-while-cli-live')
-    expect(term.outcome.sameSampleGone).toBe(false)
-    expect(term.outcome.cliLiveBirthAtClientTerminal).toBe(first.cli?.birth)
-    expect(term.outcome.clientGoneAt, 'a real Client terminal timestamp').not.toBeNull()
-    expect(term.outcome.cliGoneAt, 'a real CLI terminal timestamp').not.toBeNull()
-    const afterTerm = await first.kernelState()
-    expect(['gone', 'reused']).toContain(afterTerm.cliState)
-    expect(['gone', 'reused']).toContain(afterTerm.clientState)
-    const surviving = await second.kernelState()
-    expect(surviving.hostState, 'the Host survives the peer CLI TERM').toBe('alive')
-    expect(surviving.clientState, 'the surviving Client stays live').toBe('alive')
-    expect(surviving.hostInstanceId).toBe(first.host?.instanceId)
-    await first.reclaim()
-    await waitForFrame(second, 'peer session seed', 'the surviving peer keeps the Session history')
-
-    const eventBoundary = (scene.sessionEvents(sessionId) ?? []).length
-    await second.submit('peer survives the detach')
-    await scene.waitForSessionEvent(sessionId, eventBoundary,
-      event => event.type === 'user/message' && JSON.stringify(event.data ?? {}).includes('peer survives the detach'),
-      'the surviving peer committed exactly one user prompt')
-    await scene.waitForSessionEvent(sessionId, eventBoundary,
-      event => event.type === 'assistant/message' && JSON.stringify(event.data ?? {}).includes('stub answer'),
-      'the surviving peer completed the new Turn')
-    await scene.waitForSessionEvent(sessionId, eventBoundary,
-      event => event.type === 'turn/end' && event.data?.turn === lastTurn + 1,
-      'the surviving peer settled the next Turn')
-    await waitForFrame(second, 'peer survives the detach', 'the surviving peer painted the new prompt')
-    await waitForFrameMatch(second, frame => {
-      const promptAt = frame.lastIndexOf('peer survives the detach')
-      const answerAt = frame.lastIndexOf('stub answer')
-      return promptAt >= 0 && answerAt > promptAt
-    }, 'the surviving peer painted the new answer below the new prompt')
-
-    const newEvents = (scene.sessionEvents(sessionId) ?? []).slice(eventBoundary)
-    expect(newEvents.filter(event => event.type === 'user/message'
-      && JSON.stringify(event.data ?? {}).includes('peer survives the detach')),
-    'the new prompt is committed exactly once').toHaveLength(1)
-    expect(newEvents.filter(event => event.type === 'turn/start' && event.data?.turn === lastTurn + 1),
-      'the new Turn starts exactly once').toHaveLength(1)
-    expect(newEvents.filter(event => event.type === 'turn/end' && event.data?.turn === lastTurn + 1),
-      'the new Turn ends exactly once').toHaveLength(1)
-    expect([...(await scene.sessionIds())].sort(), 'the peer turn created no other Session').toEqual(expectedSessions)
-
-    await exitPublicLaunch(second, 'surviving peer')
-    await second.stopHost()
-  } catch (error) {
-    testError = error
-    throw error
-  } finally {
-    const teardown: Error[] = []
-    for (const launch of [...launches].reverse()) {
-      if (launch.closed) continue
-      try {
-        await launch.reclaim()
-      } catch (error) {
-        teardown.push(asError(error))
-      }
-    }
-    try {
-      await scene.dispose()
-    } catch (error) {
-      teardown.push(asError(error))
-    }
-    if (teardown.length > 0) {
-      if (testError !== undefined) {
-        throw new AggregateError([testError, ...teardown],
-          'the public peer test failed and its Scene cleanup also failed')
-      }
-      throw new AggregateError(teardown, 'the public peer test cleanup failed')
     }
   }
 })
@@ -1259,51 +1379,61 @@ test('persists the public daemon preference for the next launch without restarti
     await waitForFrame(current, '> Backend', 'the Backend row is focused')
     await current.press('Enter')
     await waitForFrame(current, 'Choose value', 'the Backend value chooser')
+    // The new inherited default is Daemon. Establish a genuinely different
+    // stored value before testing the explicit Daemon write below.
+    await current.press('Up')
+    await waitForFrame(current, '> Direct', 'the Direct candidate focused')
+    await current.press('Enter')
+    await waitForFrameMatch(current, f => /Value\s+Direct\b/u.test(f) && f.includes('Saved'), 'the Direct save')
+    await current.press('Enter')
+    await waitForFrame(current, 'Choose value', 'the Backend value chooser reopened')
     await current.press('Down')
     // Wait for the actual focus transition before committing. Under a loaded
     // concurrent runner the key can otherwise arrive before the chooser has
     // applied the Down transition, leaving the chooser open.
     await waitForFrame(current, '> Daemon', 'the Daemon candidate focused')
     await current.press('Enter')
-    // The optional OS-supervision prompt is a real platform representation on
-    // macOS; Linux may write the preference directly. The transient
-    // "Status Verified" row is not the durable fact: the authoritative Value
-    // readback, the next-launch scope and the later real launch are.
+    // A verified Direct -> Daemon preference offers setup on this live
+    // Settings lease. Later declines management IO without another save.
     await waitForFrameMatch(current,
-      frame => frame.includes('Value       Daemon') || frame.includes('> Not now'),
-      'the authoritative backend readback or optional supervision prompt')
-    const installFrame = await current.text()
-    if (installFrame.includes('> Not now')) await current.press('Enter')
-    await waitForFrame(current, 'Value       Daemon', 'the authoritative backend readback')
+      frame => frame.includes('Daemon setup') && frame.includes('> Later')
+        && frame.includes('Confirm [Enter]'),
+      'the verified Backend change offers the Later setup action')
+    await current.press('Enter')
+    await waitForFrameMatch(current,
+      frame => !frame.includes('Daemon works without installing')
+        && /Value\s+Daemon(?:\s|$)/u.test(frame) && frame.includes('Saved'),
+      'the verified backend readback after declining setup')
     await waitForFrame(current, 'Applies on next launch; current TUI/Host remains', 'the next-launch-only statement')
     await waitForFrame(current, 'Current launch: daemon (environment override)', 'the current launch override fact')
 
     const after = await current.kernelState()
     expect(after.hostPid, 'the current Host process was not restarted').toBe(before.hostPid)
+    expect(after.hostBirth, 'the current Host birth was not replaced').toBe(before.hostBirth)
+    expect(after.hostInstanceId, 'the current Host instance was not replaced').toBe(before.hostInstanceId)
     expect(after.clientPid, 'the current Client process was not restarted').toBe(before.clientPid)
     expect(after.hostState).toBe('alive')
     expect(after.clientState).toBe('alive')
     expect((await current.daemonStatus()).fields.host).toBe('ready')
 
-    for (let attempt = 0; attempt < 4; attempt += 1) {
-      const frame = await current.text()
-      if (frame.includes('❯') && !frame.includes('Settings')) break
-      await current.press('Escape')
-      await sleep(250)
-    }
-    await waitForFrame(current, '❯', 'Settings closed back to the chat')
+    await current.press('Escape')
+    await waitForFrame(current, 'Settings · Host · Rows', 'Backend detail returned to the Host rows')
+    await current.press('Escape')
+    await waitForFrame(current, 'Settings · Categories', 'Host rows returned to the categories')
+    await current.press('Escape')
+    await waitForFrameMatch(current,
+      frame => !frame.includes('Settings ·') && frame.includes('❯'),
+      'Settings closed back to the chat')
     await exitPublicLaunch(current, 'settings current launch')
     await current.stopHost()
 
-    const persisted = await scene.startPublicDaemon({ label: 'settings-persisted-daemon' })
-    launches.push(persisted)
-    expect(persisted.client, 'the saved Daemon preference starts a real Client without env').not.toBeNull()
-    expect(persisted.host, 'the saved Daemon preference starts/attaches a real Host without env').not.toBeNull()
-    await waitForFrame(persisted, '❯', 'the persisted daemon composer')
-    expect((await persisted.daemonStatus()).fields.host).toBe('ready')
-    await exitPublicLaunch(persisted, 'persisted daemon launch')
-    await persisted.stopHost()
-
+    const startup = () => (parseYaml(readFileSync(join(scene.installation.profileDir, 'cordis.patch.yml'), 'utf8')) as Array<{ id: string; config?: Record<string, unknown> }>).find(row => row.id === 'tui-startup')?.config
+    expect(startup()?.backend).toBe('daemon')
+    // The unseeded pending default must not be rewritten just to suppress an
+    // offer for an existing USER Daemon preference.
+    expect(startup()?.onboarding ?? 'pending').toBe('pending')
+    // One env-override launch followed by one unoverridden cold launch proves
+    // both precedence and persistence, without an intermediate Host generation.
     const directOverride = await scene.startPublicDaemon({ label: 'settings-env-direct', backend: 'direct' })
     launches.push(directOverride)
     expect(directOverride.host, 'the Direct env override starts no Host').toBeNull()
@@ -1315,7 +1445,13 @@ test('persists the public daemon preference for the next launch without restarti
     launches.push(persistedAgain)
     expect(persistedAgain.client, 'the Direct env override did not rewrite the saved Daemon preference').not.toBeNull()
     expect(persistedAgain.host, 'the persisted preference still starts a daemon Host').not.toBeNull()
-    await waitForFrame(persistedAgain, '❯', 'the persisted daemon composer after the Direct override')
+    expect(persistedAgain.surface?.marker).toBe('composer')
+    expect(persistedAgain.surface?.typed).toBe(true)
+    expect(persistedAgain.surface?.cleared).toBe(true)
+    expect(await persistedAgain.text()).not.toMatch(/Choose your runtime|Daemon setup/u)
+    expect(startup()?.backend).toBe('daemon')
+    expect(startup()?.onboarding ?? 'pending').toBe('pending')
+    expect((await persistedAgain.daemonStatus()).fields.host).toBe('ready')
     await exitPublicLaunch(persistedAgain, 'persisted daemon after Direct')
     await persistedAgain.stopHost()
   } catch (error) {

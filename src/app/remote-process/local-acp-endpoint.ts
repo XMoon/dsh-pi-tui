@@ -12,7 +12,7 @@
  */
 
 /** The exact local Windows Named Pipe prefix of this product. */
-export const ACP_PIPE_PREFIX = '\\\\.\\pipe\\dsh-pi-tui-acp-'
+const ACP_PIPE_PREFIX = '\\\\.\\pipe\\dsh-pi-tui-acp-'
 
 const SCOPE_ID = /^[0-9a-f]{64}$/u
 const CONTROL_CHARS = /[\u0000-\u001f\u007f]/u
@@ -25,7 +25,7 @@ export function acpPipeAddress(scopeId: string): string {
 }
 
 /** Whether one string is EXACTLY this product's local Named Pipe address. */
-export function isAcpPipeAddress(value: string): boolean {
+function isAcpPipeAddress(value: string): boolean {
   if (!value.startsWith(ACP_PIPE_PREFIX)) return false
   const suffix = value.slice(ACP_PIPE_PREFIX.length)
   return SCOPE_ID.test(suffix)

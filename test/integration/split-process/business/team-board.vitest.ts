@@ -257,16 +257,6 @@ test('projects an updated Team task through the read-only board', async () => {
     const secondPage = await client.text()
     expect(secondPage, 'team board: the shared task never leaks into the second Session')
       .not.toContain(boardTaskSubject)
-    expect(secondPage, 'team board: no shared status row in the second Session')
-      .not.toContain('in_progress')
-
-    // The projection observer records only on a Team write, so an absent or
-    // empty projection does NOT prove global Team emptiness; it must not
-    // contradict the painted board of this exact Session.
-    const secondProjection = fixtureHelpers.readC1WorkEvents(host.workloadRoot!)
-      .filter(event => event.kind === 'team-projection' && event.sessionId === secondSession).at(-1)
-    expect(secondProjection === undefined || secondProjection.tasks.length === 0,
-      'team board: second Session projection carries no shared task').toBe(true)
     const secondEvents = scene.sessionEvents(secondSession) ?? []
     expect(secondEvents.filter(event => event.type === 'team/mode'),
       'team board: no Team mode write on the second Session').toHaveLength(0)

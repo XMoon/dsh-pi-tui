@@ -24,8 +24,10 @@
 
 import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { createHash } from 'node:crypto'
-import { spawnSync } from 'node:child_process'
-import { isAbsolute, join } from 'node:path'
+import { dirname, isAbsolute, join } from 'node:path'
+import { pathToFileURL } from 'node:url'
+import { setTimeout as abortableDelay } from 'node:timers/promises'
+import { symbols } from '@deepseek-ai/cordis'
 import { credentialKey } from '@deepseek-ai/dsh-credentials'
 import { LlmAdapter } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
@@ -33,6 +35,13 @@ import { defineTool } from '@deepseek-ai/dsh-tools'
 
 export const name = 'm4-c1-host-work'
 export const inject = ['llm', 'tools', 'jobs', 'subagents', 'agents', 'sessions', 'sessionQuery', 'workingDirectory', 'typertGateway', 'connection', 'commands', 'attachments']
+
+/**
+ * ACP-C selects this fixture through three fixed new scenarios. The flag
+ * enables ONLY the new-selector corrections; every legacy ACP scenario keeps
+ * its original marker matching, probe shape and tool command.
+ */
+const ACP_CONTENT_VITEST = process.env.C1_ACP_CONTENT_VITEST === '1'
 
 const SCENARIOS = new Set([
   'long-turn',
@@ -45,9 +54,6 @@ const SCENARIOS = new Set([
   // PO-3B: held long turns + ONE official approval tool call + the never
   // policy negative, staged against the scoped ACP cancel/approval owner.
   'acp-po3b',
-  // G-ACP1B/B0: one live Agent mounts an official Agent-scoped MCP client
-  // through `agent.runMaintenance()` and a run-owned control file sequence.
-  'acp-scoped-mcp-b0',
   // G-ACP1B/B1: the production ACP stdio MCP path. The scripted model only
   // selects the same harmless MCP tools; all admission/retirement is owned by
   // the production View, not a test fixture.
@@ -57,12 +63,6 @@ const SCENARIOS = new Set([
   // PO-4C committed output: the offline model emits standard assistant/tool
   // images that were first stored and re-verified by the official Host Store.
   'acp-po4c',
-  // G-ACP2 transient streaming: `long-turn`'s SELF-CONSISTENT twin. Its two
-  // deltas accumulate to exactly its durable block (attempt-labelled), so the
-  // ACP transient projection can settle without a divergence. `long-turn`
-  // itself keeps its original rewriting behaviour for the TUI cases that prove
-  // the authoritative-block-end supersede.
-  'long-turn-stream',
   // G-ACP2-PR2 protocol projection: the scripted provider's three real turns
   // (official `todo_write`, one real `subagent` child, provider usage, then a
   // step-pressure compaction) are the durable facts an ACP client consumes.
@@ -95,8 +95,7 @@ const SCENARIOS = new Set([
   'command-file-receipt',
   // M6-1 F6: the Skills cases only need the real Host profile; the scripted
   // model stays inert and the fault provider is gated by C1_SKILLS_FAULT_DIR.
-  'skills-standing',
-  'skills-recovery',
+  'skills-catalog',
   'native-skill',
   'command-cancel',
   // The PR2-B Host accepted-history lane only needs an ordinary text turn; it
@@ -118,12 +117,10 @@ const SCENARIOS = new Set([
   // M6-1 F3 closure: seed the official Web settings baseline + a non-functional
   // credential sentinel through the official Services (never a hand edit).
   'web-settings-f3',
-  // FR3: the MCP scene only needs the real Host composition; this row keeps the
-  // scripted model inert and the work root prepared (no Session is created).
-  'mcp-servers-fr3',
-  // FR4: the same real Host composition plus ONE plugin-registered server, so
-  // the configuration surface must classify it Plugin-owned and offer no CRUD.
-  'mcp-servers-fr4',
+  // Migrated MCP business scenes: the same real Host composition and the ONE
+  // plugin-registered server, addressed by the semantic scene name.
+  'mcp-server-lifecycle',
+  'mcp-server-config',
   // FR8: the official `exit_plan_mode` review and the official Team task board
   // driven by a real Split Client. Both scenarios only author model chunks; the
   // official ToolRuntime and the official projections do every write.
@@ -137,6 +134,8 @@ const SCENARIOS = new Set([
   // ACP v1 client system prompt append: only real scripted text answers plus
   // the sanitized model-facing system facts; the case owns every assertion.
   'acp-system-prompt',
+  // Root-owned Host Runtime active-profile live-upgrade qualification.
+  'active-profile-upgrade',
 ])
 
 /**
@@ -529,14 +528,29 @@ function acpSystemPromptRequestFacts(options, sessionId) {
   }
 }
 
-/** G-ACP1B/B0 prompt markers and the official MCP public tool names. */
-const B0_HOLD_MARKER = 'B0_HOLD_A'
-const B0_FAIL_MARKER = 'B0_FAIL_A'
-const B0_PLAIN_MARKER = 'B0_PLAIN_A'
-const B0_ECHO_TOOL = 'mcp__b0scope__echo'
-const B0_HOLD_TOOL = 'mcp__b0scope__hold'
-const B0_FAIL_TOOL = 'mcp__b0scope__fail'
-const B0_PROMPT_PATTERN = /\b(B0_(?:ECHO|HOLD|FAIL|PLAIN)_[AB])\b(?:\s+([A-Za-z0-9_-]+))?/u
+/** The Native S qualification markers the B1 model witness counts. */
+const NATIVE_S_A_MARKER = 'NATIVE_S_A_MARKER'
+const NATIVE_S_B_MARKER = 'NATIVE_S_B_MARKER'
+const NATIVE_S_LITERAL = 'NATIVE_S_{{literal}}_MARKER'
+
+/** Sanitized Native-append facts of ONE real B1 model request. */
+function nativeAppendRequestFacts(options) {
+  const systemChannel = textOf(options.system)
+  const historyChannel = (options.messages ?? [])
+    .filter(message => message?.role === 'system')
+    .map(message => textOf(message.content)).join('\n')
+  const systemText = [systemChannel, historyChannel].join('\n')
+  const counts = text => ({
+    a: text.split(NATIVE_S_A_MARKER).length - 1,
+    b: text.split(NATIVE_S_B_MARKER).length - 1,
+  })
+  return {
+    markers: counts(systemText),
+    systemChannelMarkers: counts(systemChannel),
+    historyChannelMarkers: counts(historyChannel),
+    literalPreserved: systemText.includes(NATIVE_S_LITERAL),
+  }
+}
 
 /** G-ACP1B/B1 prompt markers and the same harmless MCP public tool names. */
 const B1_ECHO_MARKER = 'B1_ECHO_A'
@@ -550,7 +564,7 @@ const B1_APPROVAL_B_MARKER = 'B1_APPROVAL_B'
 const B1_ECHO_TOOL = 'mcp__b1scope__echo'
 const B1_HOLD_TOOL = 'mcp__b1scope__hold'
 const B1_FAIL_TOOL = 'mcp__b1scope__fail'
-const B1_PROMPT_PATTERN = /\b(B1_(?:ECHO|HOLD|FAIL|PLAIN|APPROVAL)_[AB])\b(?:\s+([A-Za-z0-9_-]+))?/u
+const B1_PROMPT_PATTERN = /\b(B1_(?:ECHO|HOLD|FAIL|PLAIN|APPROVAL|QUESTION)_[AB])\b(?:\s+([A-Za-z0-9_-]+))?/u
 
 /** The newest authored B1 prompt marker and its optional nonce. */
 function b1PromptOf(messages) {
@@ -563,743 +577,6 @@ function b1PromptOf(messages) {
     if (match !== null) return { marker: match[1], nonce: match[2] }
   }
   return undefined
-}
-
-/** The newest authored B0 prompt marker and its optional nonce. */
-function b0PromptOf(messages) {
-  for (const message of [...(messages ?? [])].reverse()) {
-    if (message?.role !== 'user') continue
-    const text = (message.content ?? [])
-      .map(part => (part?.type === 'text' && typeof part.text === 'string' ? part.text : ''))
-      .join('')
-    const match = text.match(B0_PROMPT_PATTERN)
-    if (match !== null) return { marker: match[1], nonce: match[2] }
-  }
-  return undefined
-}
-
-function sleepB0(ms) {
-  return new Promise(resolveSleep => setTimeout(resolveSleep, ms))
-}
-
-function b0Alive(pid) {
-  try {
-    process.kill(pid, 0)
-    return true
-  } catch {
-    return false
-  }
-}
-
-/**
- * The live process identity used as the terminal-signal fence:
- * `pid + kernel start time + current parent`. Linux reads procfs; Darwin uses
- * `ps lstart`; any unreadable shape fails closed.
- */
-function b0ProcessIdentity(pid) {
-  if (!Number.isInteger(pid) || pid <= 0) return undefined
-  if (process.platform === 'linux') {
-    try {
-      const stat = readFileSync(`/proc/${String(pid)}/stat`, 'utf8')
-      const fields = stat.slice(stat.lastIndexOf(')') + 2).trim().split(/\s+/)
-      return { pid, ppid: Number(fields[1]), started: fields[19] }
-    } catch {
-      return undefined
-    }
-  }
-  if (process.platform === 'darwin') {
-    const result = spawnSync('ps', ['-axo', 'pid=,ppid=,lstart=,command='], {
-      encoding: 'utf8',
-      timeout: 15_000,
-      env: { ...process.env, LC_ALL: 'C' },
-    })
-    if (result.error !== undefined || result.status !== 0) return undefined
-    for (const line of result.stdout.split('\n')) {
-      const match = /^\s*(\d+)\s+(\d+)\s+(\w{3}\s+\w{3}\s+\d+\s+\d{2}:\d{2}:\d{2}\s+\d{4})\s+(.*)$/u.exec(line)
-      if (match !== null && Number(match[1]) === pid) {
-        return { pid, ppid: Number(match[2]), started: match[3].replace(/\s+/gu, ' ') }
-      }
-    }
-    return undefined
-  }
-  return undefined
-}
-
-/**
- * G-ACP1B/B0 test-owned Host workload.
- *
- * The workload owns exactly one run/one Agent A handle. It never creates an
- * Agent/Session, never registers through the global `ctx.mcpManager`, and
- * every control request is a fixed file name consumed once. All replies are
- * JSONL facts with actionId/sessionId/agentId/hostPid/kind and never carry a
- * command or env value.
- */
-function createScopedMcpB0Workload(ctx, { root, record }) {
-  const controlPath = process.env.C1_B0_CONTROL ?? join(root, 'b0-control.json')
-  const serverPath = process.env.C1_B0_MCP_SERVER
-  const proofPath = process.env.C1_B0_PROOF
-  const holdArm = process.env.C1_B0_HOLD_ARM
-  const holdRelease = process.env.C1_B0_HOLD_RELEASE
-  const runNonce = process.env.C1_B0_RUN_NONCE
-  if ([controlPath, serverPath, proofPath, holdArm, holdRelease, runNonce].some(value => typeof value !== 'string' || value === '')) {
-    throw new Error('m4-c1-host-work: acp-scoped-mcp-b0 requires C1_B0_CONTROL, C1_B0_MCP_SERVER, C1_B0_PROOF, C1_B0_HOLD_ARM, C1_B0_HOLD_RELEASE and C1_B0_RUN_NONCE')
-  }
-  const state = {
-    fiberA: undefined,
-    fiberCrash: undefined,
-    crashStatusDispose: undefined,
-    crashIdentity: undefined,
-    globalDispose: undefined,
-    stopped: false,
-    pinnedAgentA: undefined,
-    pinnedSessionA: undefined,
-    pinnedAgentB: undefined,
-    pinnedSessionB: undefined,
-    retireRequest: undefined,
-  }
-  const calls = new Map()
-  const results = new Set()
-  /** Session id -> highest observed durable turn/end turn. */
-  const lastTurnEnd = new Map()
-  let current
-  let timer
-
-  const fact = (actionId, action, fields = {}) => {
-    record('b0-fact', {
-      actionId,
-      action,
-      sessionId: fields.sessionId ?? '',
-      agentId: fields.agentId ?? '',
-      hostPid: process.pid,
-      ...fields,
-    })
-  }
-  const requireAgent = sessionId => {
-    if (typeof sessionId !== 'string' || sessionId === '') throw new Error('m4-c1-host-work: B0 control requires a sessionId')
-    const agent = ctx.agents.get(sessionId)
-    if (agent === undefined) throw new Error(`m4-c1-host-work: B0 control could not resolve live Agent ${sessionId}`)
-    return agent
-  }
-  /** Pin and re-check the exact Agent/Session object identities for one slot. */
-  const pinAgent = (sessionId, slot) => {
-    const agent = requireAgent(sessionId)
-    const sessions = ctx.reflect.get('sessions')
-    const session = sessions?.get(sessionId)
-    if (session === undefined || session !== agent.session) {
-      throw new Error(`m4-c1-host-work: B0 ${slot} requires the exact live Session store identity`)
-    }
-    const agentKey = `pinnedAgent${slot}`
-    const sessionKey = `pinnedSession${slot}`
-    if (state[agentKey] === undefined) {
-      state[agentKey] = agent
-      state[sessionKey] = session
-    } else if (!Object.is(state[agentKey], agent) || !Object.is(state[sessionKey], session)) {
-      throw new Error(`m4-c1-host-work: B0_AGENT_STALE: ${slot} Agent/Session identity changed`)
-    }
-    return agent
-  }
-  const assertPinned = slot => {
-    const agent = state[`pinnedAgent${slot}`]
-    const session = state[`pinnedSession${slot}`]
-    if (agent === undefined || session === undefined) return
-    const sessions = ctx.reflect.get('sessions')
-    const current = ctx.agents.get(String(session.id))
-    const currentSession = sessions?.get(String(session.id))
-    if (!Object.is(current, agent) || !Object.is(currentSession, session)) {
-      throw new Error(`m4-c1-host-work: B0_AGENT_STALE: ${slot} Agent/Session identity changed after await`)
-    }
-  }
-  const schemaNames = agent => ctx.tools.schemas(agent).map(schema => schema.name)
-  const proofLines = () => {
-    if (!existsSync(proofPath)) return []
-    return readFileSync(proofPath, 'utf8').split('\n').filter(Boolean).flatMap(line => {
-      try {
-        return [JSON.parse(line)]
-      } catch {
-        return []
-      }
-    })
-  }
-  const proofOf = (kind, tag) => [...proofLines()].reverse().find(line => line.kind === kind && line.tag === tag)
-  const serverStartOf = tag => proofOf('server-start', tag)
-  const activeCallsOf = sessionId => [...calls.values()].filter(call => call.sessionId === sessionId && !results.has(call.callId))
-  const waitForProcessGone = async (pid, timeoutMs = 8_000) => {
-    const deadline = Date.now() + timeoutMs
-    while (Date.now() < deadline) {
-      if (!b0Alive(pid)) return true
-      await sleepB0(25)
-    }
-    return !b0Alive(pid)
-  }
-  const clientConfig = (McpClient, agent, serverName, tag, extraEnv = {}) => {
-    // The action already resolved its exact Agent; its committed Host Session
-    // cwd is the only directory authority, never a client/request directory.
-    return McpClient.Config({
-      transport: 'stdio',
-      serverName,
-      command: process.execPath,
-      args: [serverPath],
-      env: {
-        B0_RUN_NONCE: runNonce,
-        B0_FIXTURE_PROOF: proofPath,
-        B0_HOLD_ARM: holdArm,
-        B0_HOLD_RELEASE: holdRelease,
-        B0_SERVER_TAG: tag,
-        ...(typeof process.env.C1_B0_SECRET_SENTINEL === 'string' && process.env.C1_B0_SECRET_SENTINEL !== ''
-          ? { B0_SECRET_SENTINEL: process.env.C1_B0_SECRET_SENTINEL }
-          : {}),
-        ...extraEnv,
-      },
-      cwd: realpathSync(agent.session.header.cwd),
-      toolCallTimeoutMs: 15_000,
-      startupTimeoutMs: 20_000,
-      closeTimeoutMs: 5_000,
-      expandTemplates: false,
-      failOnStartupError: true,
-      reconnect: { enabled: false, initialDelayMs: 500, maxDelayMs: 500, maxAttempts: 1 },
-    })
-  }
-
-  const handleMountA = async (request) => {
-    const agent = pinAgent(request.sessionId, 'A')
-    const sessions = ctx.reflect.get('sessions')
-    const cwd = agent.session.header.cwd
-    if (typeof cwd !== 'string' || !isAbsolute(cwd) || !existsSync(cwd)) {
-      throw new Error('m4-c1-host-work: B0 mount-A requires the existing absolute Host Session cwd')
-    }
-    const canonicalCwd = realpathSync(cwd)
-    const agentCountBefore = ctx.agents.list().length
-    const sessionCountBefore = sessions.list().length
-    const McpClient = await import('@deepseek-ai/dsh-mcp-client')
-    let handle
-    let abortDisposal
-    try {
-      await agent.runMaintenance(async signal => {
-        const onAbort = () => {
-          if (handle !== undefined) abortDisposal ??= handle.dispose().catch(() => {})
-        }
-        signal.addEventListener('abort', onAbort, { once: true })
-        try {
-          if (signal.aborted) throw signal.reason ?? new Error('B0 mount-A aborted')
-          // The exact Agent already exists; this only mounts the official
-          // plugin on its Context and never creates/replaces an Agent.
-          handle = agent.ctx.plugin(McpClient, clientConfig(McpClient, agent, 'b0scope', 'b0scope'))
-          await handle.await()
-          if (signal.aborted) throw signal.reason ?? new Error('B0 mount-A aborted')
-          const status = McpClient.connectionStatusOf(handle)?.current()
-          if (status?.state !== 'connected') {
-            throw new Error(`m4-c1-host-work: B0 mount-A fiber is ${String(status?.state)} instead of connected`)
-          }
-        } finally {
-          signal.removeEventListener('abort', onAbort)
-        }
-      })
-      assertPinned('A')
-      state.fiberA = handle
-      handle = undefined
-      const status = McpClient.connectionStatusOf(state.fiberA)?.current()
-      const server = serverStartOf('b0scope')
-      const agentCountAfter = ctx.agents.list().length
-      const sessionCountAfter = sessions.list().length
-      fact(request.actionId, 'mount-A', {
-        ok: status?.state === 'connected' && agentCountAfter === agentCountBefore && sessionCountAfter === sessionCountBefore,
-        agentCountBefore,
-        agentCountAfter,
-        sessionCountBefore,
-        sessionCountAfter,
-        sessionId: String(agent.id),
-        agentId: String(agent.id),
-        cwd: canonicalCwd,
-        toolNames: schemaNames(agent),
-        connectionState: status?.state,
-        toolCount: status?.state === 'connected' ? status.toolCount : undefined,
-        serverPid: server?.pid,
-        serverPpid: server?.ppid,
-      })
-    } catch (error) {
-      if (abortDisposal !== undefined) await abortDisposal
-      if (handle !== undefined) {
-        try { await handle.dispose() } catch { /* the failed fiber owns its rollback */ }
-      }
-      fact(request.actionId, 'mount-A', {
-        ok: false,
-        sessionId: request.sessionId,
-        agentId: String(agent.id),
-        error: error instanceof Error ? error.message : String(error),
-        errorCode: typeof error?.code === 'string' ? error.code : undefined,
-      })
-    }
-  }
-
-  const handleProbeB = async (request) => {
-    const agentA = pinAgent(request.sessionId, 'A')
-    const agentB = pinAgent(request.sessionIdB, 'B')
-    const sessions = ctx.reflect.get('sessions')
-    assertPinned('A')
-    assertPinned('B')
-    const aToolNames = schemaNames(agentA)
-    const bToolNames = schemaNames(agentB)
-    const agentCount = ctx.agents.list().length
-    const sessionCount = sessions?.list().length
-    fact(request.actionId, 'probe-B', {
-      ok: sessions !== undefined && sessions.get(request.sessionId) === agentA.session
-        && sessions.get(request.sessionIdB) === agentB.session,
-      sessionId: String(agentB.id),
-      agentId: String(agentB.id),
-      agentAId: String(agentA.id),
-      agentBId: String(agentB.id),
-      agentASessionExact: sessions?.get(request.sessionId) === agentA.session,
-      agentBSessionExact: sessions?.get(request.sessionIdB) === agentB.session,
-      agentAToolNames: aToolNames,
-      agentBToolNames: bToolNames,
-      agentAHasEcho: aToolNames.includes(B0_ECHO_TOOL),
-      agentBHasEcho: bToolNames.includes(B0_ECHO_TOOL),
-      agentCount,
-      sessionCount,
-    })
-  }
-
-  const handleMountDuplicate = async (request) => {
-    const agent = pinAgent(request.sessionId, 'A')
-    const McpClient = await import('@deepseek-ai/dsh-mcp-client')
-    const serverStartsBefore = proofLines().filter(line => line.kind === 'server-start' && line.tag === 'b0scope').length
-    let duplicate
-    let rejected = false
-    let message
-    try {
-      duplicate = agent.ctx.plugin(McpClient, clientConfig(McpClient, agent, 'b0scope', 'b0scope'))
-      await duplicate.await()
-    } catch (error) {
-      rejected = true
-      message = error instanceof Error ? error.message : String(error)
-    }
-    assertPinned('A')
-    if (duplicate !== undefined) {
-      try { await duplicate.dispose() } catch { /* rollback already owns it */ }
-    }
-    const firstStatus = state.fiberA === undefined ? undefined : McpClient.connectionStatusOf(state.fiberA)?.current()
-    const serverStartsAfter = proofLines().filter(line => line.kind === 'server-start' && line.tag === 'b0scope').length
-    const duplicateClosure = duplicate === undefined ? undefined : McpClient.connectionStatusOf(duplicate)?.closure()
-    fact(request.actionId, 'mount-duplicate-A', {
-      ok: rejected && firstStatus?.state === 'connected'
-        && serverStartsAfter === serverStartsBefore
-        && typeof message === 'string' && message.includes('serverName "b0scope" is already in use'),
-      sessionId: String(agent.id),
-      agentId: String(agent.id),
-      rejected,
-      error: message,
-      duplicateClosure,
-      serverStartsBefore,
-      serverStartsAfter,
-      firstConnectionState: firstStatus?.state,
-      firstToolNames: schemaNames(agent),
-    })
-  }
-
-  const handleGlobalShadow = async (request) => {
-    if (state.globalDispose !== undefined) throw new Error('m4-c1-host-work: B0 global shadow is already installed')
-    const agentA = pinAgent(request.sessionId, 'A')
-    const agentB = pinAgent(request.sessionIdB, 'B')
-    state.globalDispose = ctx.tools.register(defineTool({
-      name: B0_ECHO_TOOL,
-      description: 'B0 GLOBAL_ONLY shadow tool',
-      parameters: {},
-      output: {
-        schema: { type: 'string' },
-        render: () => [{ type: 'text', text: 'GLOBAL_ONLY' }],
-      },
-      async execute() {
-        return 'GLOBAL_ONLY'
-      },
-    }))
-    const aDefinition = ctx.tools.get(B0_ECHO_TOOL, agentA)
-    const bDefinition = ctx.tools.get(B0_ECHO_TOOL, agentB)
-    fact(request.actionId, 'global-shadow-A', {
-      ok: aDefinition?.description === 'B0 scoped echo tool: returns the caller nonce'
-        && bDefinition?.description === 'B0 GLOBAL_ONLY shadow tool',
-      sessionId: String(agentA.id),
-      agentId: String(agentA.id),
-      aDescription: aDefinition?.description,
-      bDescription: bDefinition?.description,
-      aToolNames: schemaNames(agentA),
-      bToolNames: schemaNames(agentB),
-      collisionGuardRequired: true,
-      marker: 'B1_COLLISION_GUARD_REQUIRED',
-    })
-  }
-
-  const handleClearGlobalShadow = async (request) => {
-    const disposer = state.globalDispose
-    if (disposer === undefined) throw new Error('m4-c1-host-work: B0 global shadow is not installed')
-    disposer()
-    state.globalDispose = undefined
-    const agentB = pinAgent(request.sessionIdB, 'B')
-    fact(request.actionId, 'clear-global-shadow', {
-      ok: !schemaNames(agentB).includes(B0_ECHO_TOOL),
-      sessionId: String(agentB.id),
-      agentId: String(agentB.id),
-      bToolNames: schemaNames(agentB),
-    })
-  }
-
-  const handleRequestRetire = async (request) => {
-    const agent = pinAgent(request.sessionId, 'A')
-    if (state.fiberA === undefined) throw new Error('m4-c1-host-work: request-retire-A requires a mounted B0 fiber')
-    const active = activeCallsOf(request.sessionId)
-    state.retireRequest = {
-      actionId: request.actionId,
-      requestedAt: Date.now(),
-      sessionId: request.sessionId,
-      activeCallIds: active.map(call => call.callId),
-      lastTurnEnd: lastTurnEnd.get(request.sessionId) ?? null,
-    }
-    fact(request.actionId, 'request-retire-A', {
-      ok: true,
-      retireRequested: true,
-      deferred: active.length > 0,
-      activeCallIds: active.map(call => call.callId),
-      sessionId: String(agent.id),
-      agentId: String(agent.id),
-      lastTurnEnd: lastTurnEnd.get(request.sessionId) ?? null,
-    })
-  }
-
-  const handleRetireAfterTerminal = async (request) => {
-    const agent = pinAgent(request.sessionId, 'A')
-    const pending = state.retireRequest
-    if (pending === undefined || pending.sessionId !== request.sessionId) {
-      fact(request.actionId, 'retire-after-terminal', {
-        ok: false,
-        reason: 'B0_RETIRE_NOT_REQUESTED',
-        sessionId: String(agent.id),
-        agentId: String(agent.id),
-      })
-      return
-    }
-    // whole-Agent quiescence is the ONLY admission before the synchronous
-    // maintenance owner; a status snapshot alone is not an atomic fact.
-    await agent.whenIdle()
-    assertPinned('A')
-    const active = activeCallsOf(request.sessionId)
-    if (active.length > 0) {
-      fact(request.actionId, 'retire-after-terminal', {
-        ok: false,
-        reason: 'B0_RETIRE_DEFERRED',
-        activeCallIds: active.map(call => call.callId),
-        sessionId: String(agent.id),
-        agentId: String(agent.id),
-      })
-      return
-    }
-    const missingTerminal = pending.activeCallIds.filter(callId => !results.has(callId))
-    const currentTurnEnd = lastTurnEnd.get(request.sessionId) ?? -1
-    if (missingTerminal.length > 0 || currentTurnEnd < (pending.lastTurnEnd ?? -1)) {
-      fact(request.actionId, 'retire-after-terminal', {
-        ok: false,
-        reason: 'B0_RETIRE_TERMINAL_UNCONFIRMED',
-        missingTerminal,
-        lastTurnEnd: currentTurnEnd,
-        requestedLastTurnEnd: pending.lastTurnEnd,
-        sessionId: String(agent.id),
-        agentId: String(agent.id),
-      })
-      return
-    }
-    if (agent.status !== 'idle') {
-      fact(request.actionId, 'retire-after-terminal', {
-        ok: false,
-        reason: 'B0_AGENT_NOT_IDLE',
-        agentStatus: agent.status,
-        sessionId: String(agent.id),
-        agentId: String(agent.id),
-      })
-      return
-    }
-    const handle = state.fiberA
-    if (handle === undefined) {
-      fact(request.actionId, 'retire-after-terminal', {
-        ok: false,
-        reason: 'B0_MCP_NOT_MOUNTED',
-        sessionId: String(agent.id),
-        agentId: String(agent.id),
-      })
-      return
-    }
-    const server = serverStartOf('b0scope')
-    const serverAliveBeforeDispose = server !== undefined && b0Alive(server.pid)
-    const McpClient = await import('@deepseek-ai/dsh-mcp-client')
-    try {
-      await agent.runMaintenance(async signal => {
-        if (signal.aborted) throw signal.reason ?? new Error('B0 retire aborted')
-        await handle.dispose()
-      })
-      assertPinned('A')
-      state.fiberA = undefined
-      state.retireRequest = undefined
-      const closure = McpClient.connectionStatusOf(handle)?.closure()
-      const toolNames = schemaNames(agent)
-      const serverExited = server === undefined ? false : await waitForProcessGone(server.pid)
-      const stdinClosed = server === undefined ? undefined : proofOf('server-stdin-closed', 'b0scope')
-      fact(request.actionId, 'retire-after-terminal', {
-        ok: closure?.closeConfirmed === true && closure?.cleanupError === undefined
-          && !toolNames.includes(B0_ECHO_TOOL) && serverAliveBeforeDispose && serverExited
-          && stdinClosed !== undefined && stdinClosed.pid === server.pid,
-        sessionId: String(agent.id),
-        agentId: String(agent.id),
-        closure,
-        toolNames,
-        serverPid: server?.pid,
-        serverAliveBeforeDispose,
-        serverExited,
-        stdinClosed: stdinClosed !== undefined,
-        lastTurnEnd: lastTurnEnd.get(request.sessionId) ?? null,
-      })
-    } catch (error) {
-      fact(request.actionId, 'retire-after-terminal', {
-        ok: false,
-        reason: 'B0_MCP_CLEANUP_UNCONFIRMED',
-        sessionId: String(agent.id),
-        agentId: String(agent.id),
-        error: error instanceof Error ? error.message : String(error),
-      })
-    }
-  }
-
-  const handleMountFailing = async (request) => {
-    const agent = pinAgent(request.sessionId, 'A')
-    const McpClient = await import('@deepseek-ai/dsh-mcp-client')
-    let handle
-    let rejected = false
-    let message
-    try {
-      handle = agent.ctx.plugin(McpClient, clientConfig(McpClient, agent, 'b0fail', 'b0fail', { B0_BOOT_FAIL: '1' }))
-      await handle.await()
-    } catch (error) {
-      rejected = true
-      message = error instanceof Error ? error.message : String(error)
-    }
-    const bootFail = proofOf('server-boot-fail', 'b0fail')
-    const childExited = bootFail === undefined ? false : await waitForProcessGone(bootFail.pid)
-    assertPinned('A')
-    const connectionLostClosure = handle === undefined ? undefined : McpClient.connectionStatusOf(handle)?.closure()
-    if (handle !== undefined) {
-      try { await handle.dispose() } catch { /* failed activation already rolled back */ }
-    }
-    const retireClosure = handle === undefined ? undefined : McpClient.connectionStatusOf(handle)?.closure()
-    fact(request.actionId, 'mount-failing-A', {
-      ok: rejected && bootFail !== undefined && childExited
-        && retireClosure?.closeConfirmed === true && retireClosure?.cleanupError === undefined,
-      rejected,
-      error: message,
-      childPid: bootFail?.pid,
-      childPpid: bootFail?.ppid,
-      childExited,
-      connectionLostClosure,
-      retireClosure,
-      sessionId: String(agent.id),
-      agentId: String(agent.id),
-    })
-  }
-
-  const handleMountCrash = async (request) => {
-    const agent = pinAgent(request.sessionId, 'A')
-    const McpClient = await import('@deepseek-ai/dsh-mcp-client')
-    state.fiberCrash = agent.ctx.plugin(McpClient, clientConfig(McpClient, agent, 'b0crash', 'b0crash'))
-    await state.fiberCrash.await()
-    assertPinned('A')
-    const status = McpClient.connectionStatusOf(state.fiberCrash)
-    state.crashStatusDispose = status?.onChange(next => {
-      record('b0-crash-status', { tag: 'b0crash', state: next.state, reason: next.reason, lastError: next.lastError })
-    })
-    const server = serverStartOf('b0crash')
-    const liveIdentity = server === undefined ? undefined : b0ProcessIdentity(server.pid)
-    if (liveIdentity === undefined || liveIdentity.ppid !== process.pid) {
-      throw new Error('m4-c1-host-work: mount-crash-A cannot prove the live MCP child parent identity')
-    }
-    state.crashIdentity = liveIdentity
-    fact(request.actionId, 'mount-crash-A', {
-      ok: status?.current().state === 'connected' && server !== undefined
-        && liveIdentity.started !== undefined && liveIdentity.ppid === process.pid,
-      sessionId: String(agent.id),
-      agentId: String(agent.id),
-      connectionState: status?.current().state,
-      serverPid: server?.pid,
-      serverPpid: liveIdentity.ppid,
-      serverStarttime: liveIdentity.started,
-    })
-  }
-
-  const handleCrashFailing = async (request) => {
-    const agent = pinAgent(request.sessionId, 'A')
-    const McpClient = await import('@deepseek-ai/dsh-mcp-client')
-    const server = serverStartOf('b0crash')
-    const recorded = state.crashIdentity
-    if (server === undefined || recorded === undefined || recorded.pid !== server.pid) {
-      throw new Error('m4-c1-host-work: B0 crash-failing-A has no recorded live child identity')
-    }
-    const live = b0ProcessIdentity(recorded.pid)
-    if (live === undefined || live.pid !== recorded.pid || live.started !== recorded.started || live.ppid !== process.pid) {
-      fact(request.actionId, 'crash-failing-A', {
-        ok: false,
-        reason: 'B0_MCP_PID_REUSED',
-        sessionId: String(agent.id),
-        agentId: String(agent.id),
-        serverPid: recorded.pid,
-        recordedStarttime: recorded.started,
-        observedStarttime: live?.started,
-        recordedPpid: recorded.ppid,
-        observedPpid: live?.ppid,
-      })
-      return
-    }
-    process.kill(recorded.pid, 'SIGKILL')
-    const deadline = Date.now() + 10_000
-    let status
-    while (Date.now() < deadline) {
-      status = McpClient.connectionStatusOf(state.fiberCrash)?.current()
-      if (status?.state === 'failed') break
-      await sleepB0(25)
-    }
-    const handle = state.fiberCrash
-    state.fiberCrash = undefined
-    const connectionLostClosure = handle === undefined ? undefined : McpClient.connectionStatusOf(handle)?.closure()
-    if (handle !== undefined) await handle.dispose()
-    const retireClosure = handle === undefined ? undefined : McpClient.connectionStatusOf(handle)?.closure()
-    if (state.crashStatusDispose !== undefined) {
-      state.crashStatusDispose()
-      state.crashStatusDispose = undefined
-    }
-    assertPinned('A')
-    const serverExited = await waitForProcessGone(recorded.pid)
-    state.crashIdentity = undefined
-    fact(request.actionId, 'crash-failing-A', {
-      ok: status?.state === 'failed' && retireClosure?.closeConfirmed === true && retireClosure?.cleanupError === undefined
-        && serverExited && !schemaNames(agent).includes('mcp__b0crash__echo'),
-      sessionId: String(agent.id),
-      agentId: String(agent.id),
-      connectionState: status?.state,
-      failureReason: status?.reason,
-      connectionLostClosure,
-      retireClosure,
-      serverPid: recorded.pid,
-      serverStarttime: recorded.started,
-      serverExited,
-    })
-  }
-
-  const runAction = async request => {
-    if (typeof request?.actionId !== 'string' || request.actionId === '') {
-      throw new Error('m4-c1-host-work: B0 control request has no actionId')
-    }
-    switch (request.action) {
-      case 'mount-A': return await handleMountA(request)
-      case 'probe-B': return await handleProbeB(request)
-      case 'mount-duplicate-A': return await handleMountDuplicate(request)
-      case 'global-shadow-A': return await handleGlobalShadow(request)
-      case 'clear-global-shadow': return await handleClearGlobalShadow(request)
-      case 'request-retire-A': return await handleRequestRetire(request)
-      case 'retire-after-terminal': return await handleRetireAfterTerminal(request)
-      case 'mount-failing-A': return await handleMountFailing(request)
-      case 'mount-crash-A': return await handleMountCrash(request)
-      case 'crash-failing-A': return await handleCrashFailing(request)
-      default:
-        throw new Error(`m4-c1-host-work: unknown B0 control action ${JSON.stringify(request.action)}`)
-    }
-  }
-
-  ctx.effect(() => {
-    timer = setInterval(() => {
-      if (state.stopped || current !== undefined || !existsSync(controlPath)) return
-      let request
-      try {
-        request = JSON.parse(readFileSync(controlPath, 'utf8'))
-      } catch (error) {
-        rmSync(controlPath, { force: true })
-        record('b0-control-invalid', { message: error instanceof Error ? error.message : String(error) })
-        return
-      }
-      // Consume the request BEFORE any action: one request means one attempt.
-      rmSync(controlPath, { force: true })
-      current = runAction(request)
-        .catch(error => {
-          fact(request?.actionId, request?.action ?? 'unknown', {
-            ok: false,
-            error: error instanceof Error ? error.message : String(error),
-            errorCode: typeof error?.code === 'string' ? error.code : undefined,
-          })
-        })
-        .finally(() => { current = undefined })
-    }, 25)
-    return async () => {
-      state.stopped = true
-      clearInterval(timer)
-      if (current !== undefined) await current
-      if (state.globalDispose !== undefined) {
-        state.globalDispose()
-        state.globalDispose = undefined
-      }
-      if (state.crashStatusDispose !== undefined) {
-        state.crashStatusDispose()
-        state.crashStatusDispose = undefined
-      }
-      for (const key of ['fiberCrash', 'fiberA']) {
-        const handle = state[key]
-        if (handle === undefined) continue
-        state[key] = undefined
-        try { await handle.dispose() } catch (error) {
-          record('b0-dispose-failed', { handle: key, message: error instanceof Error ? error.message : String(error) })
-        }
-      }
-    }
-  }, 'b0-workload-owner')
-
-  ctx.effect(() => ctx.on('session/event', (session, event) => {
-    const sessionId = String(session.id)
-    if (event?.type === 'tool/call') {
-      const callId = String(event.data?.callId)
-      calls.set(callId, {
-        callId,
-        sessionId,
-        turn: event.data?.turn,
-        step: event.data?.step,
-        name: event.data?.name,
-        arguments: event.data?.arguments,
-      })
-      record('b0-session-tool-call', {
-        sessionId,
-        callId,
-        turn: event.data?.turn,
-        name: event.data?.name,
-      })
-      return
-    }
-    if (event?.type === 'tool/result') {
-      const callId = String(event.data?.message?.toolCallId)
-      results.add(callId)
-      record('b0-session-tool-result', {
-        sessionId,
-        callId,
-        turn: event.data?.turn,
-        isError: event.data?.message?.isError === true,
-        errorCode: event.data?.error?.code,
-        text: (event.data?.message?.content ?? [])
-          .map(part => (part?.type === 'text' ? part.text : ''))
-          .join('')
-          .slice(0, 500),
-      })
-      return
-    }
-    if (event?.type === 'turn/end') {
-      lastTurnEnd.set(sessionId, event.data?.turn)
-      record('b0-session-turn-end', {
-        sessionId,
-        turn: event.data?.turn,
-        reason: event.data?.reason,
-      })
-    }
-  }), 'b0-session-event-observer')
-
-  return { state }
 }
 
 /**
@@ -1319,12 +596,73 @@ function createScopedMcpB1Workload(ctx, { root, record }) {
   let globalDispose
   let timer
   let current
+  // Capture the EXACT official AgentHandle returned by the real factory-backed
+  // registry. The controller still creates the Agent through its normal path;
+  // the wrapper only records the handle and returns the same value/receiver.
+  const capturedAgentHandles = new Map()
+  let captureAgentHandles = false
+  const rawAgents = ctx.agents[symbols.original] ?? ctx.agents
+  const originalCreateAgent = rawAgents.create
+  const originalResumeAgent = rawAgents.resume
+  const captureAgentHandle = async (original, receiver, args) => {
+    const agentHandle = await original.apply(receiver, args)
+    if (captureAgentHandles) capturedAgentHandles.set(agentHandle.agent.id, agentHandle)
+    return agentHandle
+  }
+  const createAgentCapture = function (...args) {
+    return captureAgentHandle(originalCreateAgent, this, args)
+  }
+  const resumeAgentCapture = function (...args) {
+    return captureAgentHandle(originalResumeAgent, this, args)
+  }
+  rawAgents.create = createAgentCapture
+  rawAgents.resume = resumeAgentCapture
+  ctx.effect(() => () => {
+    rawAgents.create = originalCreateAgent
+    rawAgents.resume = originalResumeAgent
+  }, 'b1-official-agent-handle-capture')
   const fact = (actionId, action, fields = {}) => {
     record('b1-fact', { actionId, action, hostPid: process.pid, ...fields })
   }
   const sessionCounts = () => {
     const sessions = ctx.reflect.get('sessions')
     return { agentCount: ctx.agents.list().length, sessionCount: sessions?.list().length }
+  }
+  const hostEntryPath = process.env.DSH_PI_TUI_HOST_ENTRY
+  const ownerModuleUrl = typeof hostEntryPath === 'string' && hostEntryPath !== ''
+    ? pathToFileURL(join(dirname(hostEntryPath), 'host-runtime-owner.mjs')).href
+    : null
+  let resolvedOwnerPlugin
+  const resolveRootOwnerPlugin = async () => {
+    if (resolvedOwnerPlugin !== undefined) return resolvedOwnerPlugin
+    if (ownerModuleUrl === null) throw new Error('m4-c1-host-work: DSH_PI_TUI_HOST_ENTRY is unavailable')
+    const loader = ctx.reflect.get('loader')
+    if (loader === undefined || typeof loader.import !== 'function' || typeof loader.unwrapExports !== 'function') {
+      throw new Error('m4-c1-host-work: the official Loader service is unavailable')
+    }
+    const namespace = await loader.import(ownerModuleUrl)
+    const plugin = loader.unwrapExports(namespace)
+    if (plugin === null || typeof plugin !== 'object' || typeof plugin.apply !== 'function') {
+      throw new Error('m4-c1-host-work: failed to unwrap the exact host-runtime-owner plugin')
+    }
+    resolvedOwnerPlugin = plugin
+    return plugin
+  }
+  const findRootOwnerFiber = async () => {
+    const plugin = await resolveRootOwnerPlugin()
+    const runtime = ctx.root.registry.get(plugin)
+    if (runtime === undefined || runtime.callback !== plugin.apply) return undefined
+    const fibers = [...(runtime.fibers ?? [])]
+    return fibers.length === 1 ? fibers[0] : undefined
+  }
+  const childFibersOf = parentFiber => {
+    const children = []
+    for (const runtime of ctx.root.registry.values()) {
+      for (const fiber of runtime.fibers ?? []) {
+        if (fiber?.parent?.fiber === parentFiber) children.push(fiber)
+      }
+    }
+    return children
   }
   const handle = async request => {
     if (request.action === 'probe') {
@@ -1358,6 +696,89 @@ function createScopedMcpB1Workload(ctx, { root, record }) {
       globalDispose()
       globalDispose = undefined
       fact(request.actionId, 'clear-global-shadow', { ok: true, ...sessionCounts() })
+      return
+    }
+    if (request.action === 'agent-capture-start') {
+      captureAgentHandles = true
+      fact(request.actionId, 'agent-capture-start', { ok: true, hostPid: process.pid })
+      return
+    }
+    if (request.action === 'agent-capture-stop') {
+      captureAgentHandles = false
+      fact(request.actionId, 'agent-capture-stop', { ok: true, hostPid: process.pid })
+      return
+    }
+    if (request.action === 'agent-dispose') {
+      const captured = capturedAgentHandles.get(request.sessionId)
+      if (captured === undefined) {
+        throw new Error(`m4-c1-host-work: no captured official AgentHandle for ${String(request.sessionId)}`)
+      }
+      const agentId = captured.agent.id
+      if (agentId !== request.sessionId
+        || ctx.agents.get(request.sessionId) !== captured.agent
+        || captured.agent.session.id !== request.sessionId) {
+        throw new Error(`m4-c1-host-work: the captured AgentHandle is not the exact live Agent ${String(request.sessionId)}`)
+      }
+      await captured.dispose()
+      capturedAgentHandles.delete(request.sessionId)
+      fact(request.actionId, 'agent-dispose', {
+        ok: true,
+        officialHandle: true,
+        sessionId: request.sessionId,
+        agentId,
+        liveAfter: ctx.agents.get(request.sessionId) !== undefined,
+        hostPid: process.pid,
+      })
+      return
+    }
+    if (request.action === 'prompt-sections') {
+      const agent = request.sessionId === undefined ? undefined : ctx.agents.get(request.sessionId)
+      if (agent === undefined) {
+        fact(request.actionId, 'prompt-sections', { ok: true, sessionId: request.sessionId, agentPresent: false, sections: [] })
+        return
+      }
+      const systemPrompt = ctx.reflect.get('systemPrompt')
+      if (systemPrompt === undefined) throw new Error('m4-c1-host-work: the official systemPrompt service is unavailable')
+      const assembly = await systemPrompt.assemble({ scope: agent })
+      const sections = assembly.sections.map(section => ({
+        name: section.name,
+        text: typeof section.text === 'string' ? section.text : '',
+      }))
+      fact(request.actionId, 'prompt-sections', {
+        ok: true,
+        sessionId: request.sessionId,
+        agentPresent: true,
+        names: sections.map(section => section.name),
+        hasA: sections.some(section => section.text.includes('NATIVE_S_A_MARKER')),
+        hasB: sections.some(section => section.text.includes('NATIVE_S_B_MARKER')),
+        hasLiteral: sections.some(section => section.text.includes('NATIVE_S_{{literal}}_MARKER')),
+      })
+      return
+    }
+    if (request.action === 'facade-withdraw') {
+      const ownerFiber = await findRootOwnerFiber()
+      if (ownerFiber === undefined) throw new Error('m4-c1-host-work: the exact root runtime owner fiber is unavailable')
+      const facade = childFibersOf(ownerFiber).find(fiber => fiber?.runtime?.name === 'pi-tui-native-contributions')
+      if (facade === undefined) throw new Error('m4-c1-host-work: the named native-contributions facade fiber is unavailable')
+      const siblingFiberUids = childFibersOf(ownerFiber)
+        .filter(fiber => fiber !== facade)
+        .map(fiber => fiber.uid ?? null)
+      const serviceBefore = ctx.reflect.get('piTuiNativeContributions') !== undefined
+      const ownerFiberUid = ownerFiber.uid ?? null
+      const facadeFiberUid = facade.uid ?? null
+      await facade.dispose()
+      fact(request.actionId, 'facade-withdraw', {
+        ok: true,
+        hostPid: process.pid,
+        hostPidAfter: process.pid,
+        ownerFiberUid,
+        ownerFiberUidAfter: ownerFiber.uid ?? null,
+        facadeFiberUid,
+        facadeFiberUidAfter: facade.uid ?? null,
+        serviceBefore,
+        serviceAfter: ctx.reflect.get('piTuiNativeContributions') !== undefined,
+        siblingFiberUids,
+      })
       return
     }
     throw new Error(`m4-c1-host-work: unknown B1 control action ${JSON.stringify(request.action)}`)
@@ -1429,6 +850,7 @@ class C1Model extends LlmAdapter {
     this.probeRegistry = probeRegistry
     this.subprocessProbe = subprocessProbe
     this.toolIssued = new Set()
+    this.childImageToolIssued = new Set()
     this.longTurnCount = new Map()
     this.failflowStep = new Map()
     // G-ACP2-PR2: the real provider step counter of the protocol-projection
@@ -1472,6 +894,9 @@ class C1Model extends LlmAdapter {
 
   async resolveModel(provider, model) {
     const po4a = this.scenario === 'acp-po4a' && process.env.C1_PO4A_IMAGE_CAPABLE === '1'
+    // The Native resource child image case uses the official read_image tool in
+    // the child's real model step; only that scenario declares the image route.
+    const childImage = this.scenario === 'child' && model === 'c1'
     // Model-S1's second offline route must be switchable by a real TUI turn:
     // the official compaction pressure check needs context capacity on the
     // target route. C1_MODEL_S1_ROUTE is a dedicated Model-S1-only switch set
@@ -1500,12 +925,18 @@ class C1Model extends LlmAdapter {
       ...modelS1Reasoning,
       ...nativeReasoning,
       ...(po4a && model === 'c1' ? { inputModalities: ['text', 'image'] } : {}),
+      ...(childImage ? { inputModalities: ['text', 'image'] } : {}),
       ...(po4a && model === 'c1-text-only' ? { inputModalities: ['text'] } : {}),
     }
   }
 
   async listModels() {
-    const models = [{ provider: 'c1-qualification', id: 'c1', name: 'c1' }]
+    const models = [{
+      provider: 'c1-qualification',
+      id: 'c1',
+      name: 'c1',
+      ...(this.scenario === 'child' ? { inputModalities: ['text', 'image'] } : {}),
+    }]
     if (this.scenario === 'acp-po4a' && process.env.C1_PO4A_IMAGE_CAPABLE === '1') {
       models.push({ provider: 'c1-qualification', id: 'c1-text-only', name: 'c1-text-only', inputModalities: ['text'] })
     }
@@ -1643,7 +1074,11 @@ class C1Model extends LlmAdapter {
       // accumulate to exactly the block-end block. The hold between them lets a
       // case observe the first ACP chunk BEFORE the durable `assistant/message`
       // append, which is the whole transient-stream settlement contract.
-      if (userText.includes('ts-inconsistent')) {
+      // The new ACP-C selector decides the divergent branch from THIS step's
+      // authored prompt only; the legacy whole-history match would keep every
+      // later turn divergent after one inconsistent prompt.
+      const markerText = ACP_CONTENT_VITEST ? phaseText : userText
+      if (markerText.includes('ts-inconsistent')) {
         // Deliberate negative control: the provider rewrites the block it
         // already streamed. ACP v1 cannot retract the provisional bytes, so the
         // View must fail the request closed instead of pretending the rewritten
@@ -1694,8 +1129,15 @@ class C1Model extends LlmAdapter {
             yield* this.textAnswer('po4e file handle missing')
             return
           }
+          // The new ACP-C selector must run on Darwin too. The Host's own Node
+          // runtime computes the digest of the official generated handle, so
+          // the proof never assumes a GNU `sha256sum`; the legacy branch keeps
+          // its original command byte-for-byte.
+          const command = ACP_CONTENT_VITEST
+            ? `${shellQuote(process.execPath)} -e ${shellQuote("const { createHash } = process.getBuiltinModule('node:crypto'); const { readFileSync } = process.getBuiltinModule('node:fs'); const p = process.argv[1]; process.stdout.write(p + ' ' + createHash('sha256').update(readFileSync(p)).digest('hex') + '\\n')")} ${shellQuote(paths[0])}`
+            : `sha256sum -- ${JSON.stringify(paths[0])}`
           yield* this.toolCall('bash', `po4e-file-${sessionId}`, {
-            command: `sha256sum -- ${JSON.stringify(paths[0])}`,
+            command,
             description: 'Read the official saved ACP file handle for the PR-A proof',
           })
           return
@@ -1724,7 +1166,11 @@ class C1Model extends LlmAdapter {
       const latestUserText = (latestUser?.content ?? [])
         .map(part => typeof part?.text === 'string' ? part.text : '')
         .join('')
-      if (latestUserText.includes('po4a-held-tui')) {
+      // The new ACP-C selector matches the TUI hold marker against THIS step's
+      // newest authored user occurrence; the legacy scenario keeps its original
+      // whole-history/last-user match.
+      const holdMarkerText = ACP_CONTENT_VITEST ? authoredUserText : latestUserText
+      if (holdMarkerText.includes('po4a-held-tui')) {
         this.record('po4a-tui-turn-held', { sessionId })
         await waitForBarrier(process.env.C1_PO4A_TUI_HOLD, signal)
         this.record('po4a-tui-turn-released', { sessionId })
@@ -2054,34 +1500,153 @@ class C1Model extends LlmAdapter {
       return
     }
 
-    if (this.scenario === 'long-turn-stream') {
-      // Same hold/turn mechanics and text vocabulary as `long-turn`, but the
-      // streamed deltas ARE the committed block: the second delta carries the
-      // attempt label the original scenario only put in its block-end.
-      const token = `long-turn-${sessionId}`
-      if (afterTool) {
+    if (this.scenario === 'active-profile-upgrade') {
+      const authoredUser = [...(options.messages ?? [])].reverse()
+        .find(message => message?.role === 'user' && message?.source?.kind === 'user')
+      const authoredText = (authoredUser?.content ?? [])
+        .map(part => (typeof part?.text === 'string' ? part.text : '')).join('')
+      if (userText.includes('upg-child-task')) {
+        this.record('child-stream-held', { sessionId, userText })
+        await waitForBarrier(process.env.C1_HOLD_CHILD, signal)
+        this.record('child-stream-released', { sessionId })
         yield { type: 'block-start', index: 0, blockType: 'text' }
-        yield { type: 'text-delta', index: 0, text: `long-turn answer ${token}` }
-        yield { type: 'block-end', index: 0, block: { type: 'text', text: `long-turn answer ${token}` } }
+        yield { type: 'text-delta', index: 0, text: `upg-child-answer ${token}` }
+        yield { type: 'block-end', index: 0, block: { type: 'text', text: `upg-child-answer ${token}` } }
         yield { type: 'finish', reason: { kind: 'stop' } }
         return
       }
-      const attempt = (this.longTurnCount.get(sessionId) ?? 0) + 1
-      this.longTurnCount.set(sessionId, attempt)
-      const first = `long-turn started ${String(attempt)} ${token} `
-      const second = `long-turn answer ${String(attempt)} ${token}`
+      if (authoredText.includes('upg:long-turn')) {
+        const attempt = (this.longTurnCount.get(sessionId) ?? 0) + 1
+        this.longTurnCount.set(sessionId, attempt)
+        yield { type: 'block-start', index: 0, blockType: 'text' }
+        yield { type: 'text-delta', index: 0, text: `long-turn started ${token}` }
+        this.record('long-turn-held', {
+          sessionId,
+          attempt,
+          userText: authoredText.slice(0, 400),
+          agentStatus: this.agentStatusOf(sessionId),
+        })
+        await waitForBarrier(process.env.C1_HOLD_LONG_TURN, signal)
+        this.record('long-turn-released', { sessionId, attempt })
+        yield { type: 'block-end', index: 0, block: { type: 'text', text: `long-turn answer ${String(attempt)} ${token}` } }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+        return
+      }
+      if (authoredText.includes('upg:job')) {
+        if (!this.toolIssued.has(sessionId)) {
+          this.toolIssued.add(sessionId)
+          const release = process.env.C1_HOLD_JOB ?? join(this.root, 'job.release')
+          const command = `while [ ! -f ${shellQuote(release)} ]; do sleep 0.05; done; printf 'upg-job-done'`
+          yield { type: 'block-start', index: 0, blockType: 'tool-call' }
+          yield {
+            type: 'block-end',
+            index: 0,
+            block: {
+              type: 'tool-call',
+              id: `upg-job-${sessionId}`,
+              name: 'bash',
+              arguments: JSON.stringify({ command, description: 'Hold active-profile upgrade job', run_in_background: true }),
+            },
+          }
+          yield { type: 'finish', reason: { kind: 'tool-calls' } }
+          return
+        }
+        yield { type: 'block-start', index: 0, blockType: 'text' }
+        yield { type: 'text-delta', index: 0, text: `upg-job-accepted ${token}` }
+        yield { type: 'block-end', index: 0, block: { type: 'text', text: `upg-job-accepted ${token}` } }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+        return
+      }
+      if (authoredText.includes('upg:child')) {
+        if (!this.toolIssued.has(sessionId)) {
+          this.toolIssued.add(sessionId)
+          yield { type: 'block-start', index: 0, blockType: 'tool-call' }
+          yield {
+            type: 'block-end',
+            index: 0,
+            block: {
+              type: 'tool-call',
+              id: `upg-child-${sessionId}`,
+              name: 'subagent',
+              arguments: JSON.stringify({ description: 'Active-profile upgrade child', prompt: `upg-child-task ${token}` }),
+            },
+          }
+          yield { type: 'finish', reason: { kind: 'tool-calls' } }
+          return
+        }
+        yield { type: 'block-start', index: 0, blockType: 'text' }
+        yield { type: 'text-delta', index: 0, text: `upg-child-delegated ${token}` }
+        yield { type: 'block-end', index: 0, block: { type: 'text', text: `upg-child-delegated ${token}` } }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+        return
+      }
+      if (authoredText.includes('upg:question')) {
+        if (!this.toolIssued.has(sessionId)) {
+          this.toolIssued.add(sessionId)
+          yield { type: 'block-start', index: 0, blockType: 'tool-call' }
+          yield {
+            type: 'block-end',
+            index: 0,
+            block: {
+              type: 'tool-call',
+              id: `upg-question-${sessionId}`,
+              name: 'ask_user_question',
+              arguments: JSON.stringify({
+                questions: [{
+                  id: 'upg-question',
+                  question: 'Confirm active-profile upgrade question?',
+                  options: [{ label: 'Proceed' }, { label: 'Cancel' }],
+                }],
+              }),
+            },
+          }
+          yield { type: 'finish', reason: { kind: 'tool-calls' } }
+          return
+        }
+        yield { type: 'block-start', index: 0, blockType: 'text' }
+        yield { type: 'text-delta', index: 0, text: `upg-question-settled ${token}` }
+        yield { type: 'block-end', index: 0, block: { type: 'text', text: `upg-question-settled ${token}` } }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+        return
+      }
+      if (authoredText.includes('upg:approval')) {
+        if (!this.toolIssued.has(sessionId)) {
+          this.toolIssued.add(sessionId)
+          const marker = join(this.root, 'upg-approval.marker')
+          const command = `printf 'upg-approval-ok' > ${shellQuote(marker)}`
+          yield { type: 'block-start', index: 0, blockType: 'tool-call' }
+          yield {
+            type: 'block-end',
+            index: 0,
+            block: {
+              type: 'tool-call',
+              id: `upg-approval-${sessionId}`,
+              name: 'bash',
+              arguments: JSON.stringify({
+                command,
+                description: 'Active-profile upgrade approval marker',
+                sandbox_permissions: 'danger-full-access',
+                justification: 'Verify pending approval survives active profile live install.',
+              }),
+            },
+          }
+          yield { type: 'finish', reason: { kind: 'tool-calls' } }
+          return
+        }
+        yield { type: 'block-start', index: 0, blockType: 'text' }
+        yield { type: 'text-delta', index: 0, text: `upg-approval-settled ${token}` }
+        yield { type: 'block-end', index: 0, block: { type: 'text', text: `upg-approval-settled ${token}` } }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+        return
+      }
+      const replyText = authoredText.includes('upg:adopted-fresh')
+        ? `upg-adopted-fresh-answer ${token}`
+        : authoredText.includes('upg:post-reload')
+          ? `upg-post-reload-answer ${token}`
+          : `upg-warm-answer ${token}`
       yield { type: 'block-start', index: 0, blockType: 'text' }
-      yield { type: 'text-delta', index: 0, text: first }
-      this.record('long-turn-held', {
-        sessionId,
-        attempt,
-        userText: userText.slice(0, 400),
-        agentStatus: this.agentStatusOf(sessionId),
-      })
-      await waitForBarrier(process.env.C1_HOLD_LONG_TURN, signal)
-      this.record('long-turn-released', { sessionId, attempt })
-      yield { type: 'text-delta', index: 0, text: second }
-      yield { type: 'block-end', index: 0, block: { type: 'text', text: `${first}${second}` } }
+      yield { type: 'text-delta', index: 0, text: replyText }
+      yield { type: 'block-end', index: 0, block: { type: 'text', text: replyText } }
       yield { type: 'finish', reason: { kind: 'stop' } }
       return
     }
@@ -2223,10 +1788,20 @@ class C1Model extends LlmAdapter {
     }
 
     if (this.scenario === 'job') {
+      const outputRequest = /native-resource-job-output\s+(\S+)/u.exec(phaseText)
+      if (outputRequest !== null && afterTool !== true) {
+        yield* this.toolCall('job_output', `c1-job-output-${sessionId}`, {
+          job_id: outputRequest[1],
+          wait: false,
+        })
+        return
+      }
       if (!this.toolIssued.has(sessionId)) {
         this.toolIssued.add(sessionId)
         const release = join(this.root, 'job.release')
-        const command = `while [ ! -f ${shellQuote(release)} ]; do sleep 0.05; done; printf 'c1-job-done'`
+        const resourceJob = phaseText.includes('native-resource-job-start')
+        const held = `while [ ! -f ${shellQuote(release)} ]; do sleep 0.05; done; printf 'c1-job-done'`
+        const command = resourceJob ? `printf 'native-job-prefix-多字节\n'; ${held}` : held
         yield { type: 'block-start', index: 0, blockType: 'tool-call' }
         yield {
           type: 'block-end',
@@ -2235,7 +1810,11 @@ class C1Model extends LlmAdapter {
             type: 'tool-call',
             id: `c1-job-${sessionId}`,
             name: 'bash',
-            arguments: JSON.stringify({ command, description: 'Hold the M4-C1 background job', run_in_background: true }),
+            arguments: JSON.stringify({
+              command,
+              description: resourceJob ? 'Native resource held job' : 'Hold the M4-C1 background job',
+              run_in_background: true,
+            }),
           },
         }
         yield { type: 'finish', reason: { kind: 'tool-calls' } }
@@ -2249,7 +1828,89 @@ class C1Model extends LlmAdapter {
     }
 
     if (this.scenario === 'child') {
+      // G2-1 permanent real producer: one seeded delegated child whose first
+      // own turn asks one official keyed Approval. The parent only creates the
+      // real fork; the child is held so the test can choose the exact policy.
+      if (phaseText.includes('interaction-child-seed')) {
+        yield* this.textAnswer(`interaction-child-seed-answer ${token}`)
+        return
+      }
+      if (phaseText.includes('interaction-child-fork') && !this.toolIssued.has(`interaction-child-fork:${sessionId}`)) {
+        this.toolIssued.add(`interaction-child-fork:${sessionId}`)
+        this.toolIssued.add(sessionId)
+        yield* this.toolCall('subagent_fork', `interaction-child-fork-${sessionId}`, {
+          description: 'G2-1 exact child approval',
+          prompt: `interaction-child-approval ${token}`,
+        })
+        return
+      }
+      if (phaseText.includes('interaction-child-fork') && afterTool === true) {
+        yield* this.textAnswer(`interaction-child-fork-complete ${token}`)
+        return
+      }
+      if (phaseText.includes('interaction-child-question-fork') && !this.toolIssued.has(`interaction-child-question-fork:${sessionId}`)) {
+        this.toolIssued.add(`interaction-child-question-fork:${sessionId}`)
+        this.toolIssued.add(sessionId)
+        yield* this.toolCall('subagent_fork', `interaction-child-question-fork-${sessionId}`, {
+          description: 'G2-1 delegated child Question refusal',
+          prompt: `interaction-child-question ${token}`,
+        })
+        return
+      }
+      if (phaseText.includes('interaction-child-question-fork')) {
+        yield* this.textAnswer(`interaction-child-question-fork-complete ${token}`)
+        return
+      }
+      if (phaseText.includes('interaction-child-question') && !phaseText.includes('interaction-child-question-fork')) {
+        if (afterTool !== true) {
+          this.toolIssued.add(sessionId)
+          yield* this.toolCall('ask_user_question', `interaction-child-question-${sessionId}`, {
+            questions: [{
+              id: 'c1-question',
+              question: 'Continue the delegated child test?',
+              options: [{ label: 'Proceed' }, { label: 'Cancel' }],
+            }],
+            timeout: -1,
+          })
+          return
+        }
+        yield* this.textAnswer(`interaction-child-question-answer ${token}`)
+        return
+      }
+      if (phaseText.includes('interaction-child-approval')) {
+        if (afterTool !== true) {
+          this.toolIssued.add(sessionId)
+          if (process.env.C1_HOLD_CHILD !== undefined && process.env.C1_HOLD_CHILD !== '') {
+            this.record('interaction-child-held', { sessionId, phaseText })
+            await waitForBarrier(process.env.C1_HOLD_CHILD, signal)
+            this.record('interaction-child-released', { sessionId })
+          }
+          yield* this.toolCall('interaction_approval_probe', `interaction-child-approval-${sessionId}`, {
+            marker: `interaction-child:${sessionId}`,
+            withCallId: true,
+          })
+          return
+        }
+        yield* this.textAnswer(`interaction-child-approval-answer ${token}`)
+        return
+      }
+      const resourceImage = /native-resource-child-image:([^:\s]+):end/u.exec(userText)
       if (userText.includes('c1-child-task')) {
+        if (resourceImage !== null) {
+          if (!this.childImageToolIssued.has(sessionId)) {
+            this.childHeld = true
+            this.record('child-stream-held', { sessionId, userText })
+            await waitForBarrier(process.env.C1_HOLD_CHILD, signal)
+            this.record('child-stream-released', { sessionId })
+            this.childImageToolIssued.add(sessionId)
+            yield* this.toolCall('read_image', `c1-child-image-${sessionId}`, {
+              file_path: decodeURIComponent(resourceImage[1]),
+            })
+            return
+          }
+          yield* this.textAnswer(`child answer ${token}`)
+          return
+        }
         this.childHeld = true
         this.record('child-stream-held', { sessionId, userText })
         await waitForBarrier(process.env.C1_HOLD_CHILD, signal)
@@ -2262,6 +1923,7 @@ class C1Model extends LlmAdapter {
       }
       if (!this.toolIssued.has(sessionId)) {
         this.toolIssued.add(sessionId)
+        const marker = /native-resource-child-image:[^\s]+/u.exec(phaseText)?.[0]
         yield { type: 'block-start', index: 0, blockType: 'tool-call' }
         yield {
           type: 'block-end',
@@ -2270,7 +1932,7 @@ class C1Model extends LlmAdapter {
             type: 'tool-call',
             id: `c1-child-${sessionId}`,
             name: 'subagent',
-            arguments: JSON.stringify({ description: 'C1 child work', prompt: `c1-child-task ${token}` }),
+            arguments: JSON.stringify({ description: 'C1 child work', prompt: `c1-child-task ${token}${marker === undefined ? '' : ` ${marker}`}` }),
           },
         }
         yield { type: 'finish', reason: { kind: 'tool-calls' } }
@@ -2306,10 +1968,10 @@ class C1Model extends LlmAdapter {
       }
       if (!this.toolIssued.has(sessionId)) {
         this.toolIssued.add(sessionId)
-        const timeout = authoredText.includes('acp-question-timed') || process.env.C1_TIMED_QUESTION === '1'
-          ? 1
-          : authoredText.includes('acp-question-blocking') || authoredText.includes('acp-question-decline')
-            ? -1
+        const timeout = authoredText.includes('acp-question-blocking') || authoredText.includes('acp-question-decline')
+          ? -1
+          : authoredText.includes('acp-question-timed') || process.env.C1_TIMED_QUESTION === '1'
+            ? 1
             : undefined
         yield { type: 'block-start', index: 0, blockType: 'tool-call' }
         yield {
@@ -2320,7 +1982,7 @@ class C1Model extends LlmAdapter {
             // Real tool-call ids are unique across turns and Host restarts. The
             // fixture must not reuse the original id when a resumed Session asks
             // its next scripted Question, or withdrawal proofs become ambiguous.
-            id: `c1-question-${sessionId}-${createHash('sha256')
+            id: process.env.C1_SHARED_QUESTION_CALL_ID ?? `c1-question-${sessionId}-${createHash('sha256')
               .update(`${sessionId}:${process.pid}:${Date.now()}`).digest('hex').slice(0, 8)}`,
             name: 'ask_user_question',
             arguments: JSON.stringify({
@@ -2425,6 +2087,18 @@ class C1Model extends LlmAdapter {
     }
 
     if (this.scenario === 'approval-allow' || this.scenario === 'approval-reject') {
+      if (process.env.C1_INTERACTION_KEYLESS_APPROVAL === '1'
+        && phaseText.includes('interaction-keyless-approval')
+        && !this.toolIssued.has(`interaction-keyless-approval:${sessionId}`)) {
+        this.toolIssued.add(`interaction-keyless-approval:${sessionId}`)
+        // Claim the scenario's single scripted tool step so the ordinary
+        // approval-allow bash branch cannot run in the same Turn.
+        this.toolIssued.add(sessionId)
+        yield* this.toolCall('interaction_approval_probe', `interaction-approval-${sessionId}`, {
+          marker: `interaction-keyless:${sessionId}`,
+        })
+        return
+      }
       if (!this.toolIssued.has(sessionId)) {
         this.toolIssued.add(sessionId)
         const marker = join(this.root, `${this.scenario}.marker`)
@@ -2456,13 +2130,20 @@ class C1Model extends LlmAdapter {
     }
 
     if (this.scenario === 'acp-po3b') {
-      // The latest queue-probe user input avoids matching an earlier Turn's
-      // marker in the assembled history. Hold before the second step's tool
-      // activation so the smoke can cancel B after it joined TUI Turn A.
-      const queueInput = (options.messages ?? [])
+      // Legacy: the latest queue-probe user input avoids matching an earlier
+      // Turn's marker in the assembled history. The ACP-B interaction selector
+      // instead reads the CURRENT authored prompt, so a historical marker can
+      // never drive a later steered Turn; legacy behavior stays byte-identical.
+      const interaction = process.env.C1_ACP_VIEW_INTERACTION === '1'
+      const legacyQueueInput = (options.messages ?? [])
         .filter(message => message?.role === 'user')
         .flatMap(message => (message.content ?? []).filter(part => part?.type === 'text').map(part => part.text))
         .findLast(text => typeof text === 'string' && /^po3b-(?:tui|acp)-q/u.test(text))
+      const queueInput = interaction
+        ? (/^po3b-(?:tui|acp)-q/u.test(phaseText) ? phaseText : undefined)
+        : legacyQueueInput
+      // Approval/never markers also read the CURRENT authored prompt only.
+      const interactionText = interaction ? phaseText : userText
       if (queueInput === 'po3b-acp-qsteer') {
         const key = `reverse-steer:${sessionId}`
         if (!this.toolIssued.has(key)) {
@@ -2492,7 +2173,7 @@ class C1Model extends LlmAdapter {
       // the marker prompt itself is answered as a plain turn, and every LATER
       // approval ask in this Session is decided by the OFFICIAL `never`
       // policy before the waterfall (no ACP question may appear).
-      if (userText.includes('po3b-never-setup') && !this.toolIssued.has(`never:${sessionId}`)) {
+      if (interactionText.includes('po3b-never-setup') && !this.toolIssued.has(`never:${sessionId}`)) {
         this.toolIssued.add(`never:${sessionId}`)
         if (this.neverSetup !== undefined) await this.neverSetup(sessionId)
         this.record('po3b-never-set', { sessionId })
@@ -2572,25 +2253,39 @@ class C1Model extends LlmAdapter {
       // the official service decides before the waterfall. Every other turn
       // is a held long turn (the C1_HOLD_LONG_TURN barrier), so the smoke can
       // stage queued-vs-running cancels against real Host facts.
-      if (userText.includes('po3b-approval') && !afterTool) {
-        const suffix = userText.includes('reject') ? 'reject' : 'allow'
+      if (interactionText.includes('po3b-approval') && !afterTool) {
+        const suffix = interactionText.includes('reject') ? 'reject' : 'allow'
         // ONE tool call per distinct ask marker: the follow-up model request
         // of the SAME turn is excluded by `afterTool`, and different asks use
         // different `po3b-*` marker words. The LAST match wins because the
-        // assembled history repeats every earlier marker.
-        const matches = userText.match(/po3b-(?:acp|tui|never)-[a-z-]+/g) ?? ['po3b-ask']
+        // assembled history repeats every earlier marker; the interaction
+        // selector reads only the CURRENT authored prompt.
+        const matches = interactionText.match(/po3b-(?:acp|tui|never)-[a-z-]+/g) ?? ['po3b-ask']
         const markerKey = `${sessionId}:${matches.at(-1)}`
         if (!this.toolIssued.has(markerKey)) {
           this.toolIssued.add(markerKey)
-          const marker = join(this.root, `po3b-${suffix}-${sessionId}.marker`)
-          const command = `printf 'po3b-${suffix}' > ${shellQuote(marker)}`
+          // The interaction selector gives every authored ask its own real
+          // call id and marker path so a cancelled grant and a later legal
+          // grant can never share a side effect. Legacy bytes stay unchanged.
+          const proofSlug = interaction
+            ? matches.at(-1).replace(/^po3b-/u, '')
+            : undefined
+          const marker = interaction
+            ? join(this.root, `po3b-${proofSlug}-${sessionId}.marker`)
+            : join(this.root, `po3b-${suffix}-${sessionId}.marker`)
+          const command = interaction
+            ? `printf 'po3b-${suffix}-${proofSlug}' > ${shellQuote(marker)}`
+            : `printf 'po3b-${suffix}' > ${shellQuote(marker)}`
+          const callId = interaction
+            ? `c1-po3b-${proofSlug}-${suffix}-${sessionId}`
+            : `c1-po3b-${suffix}-${sessionId}`
           yield { type: 'block-start', index: 0, blockType: 'tool-call' }
           yield {
             type: 'block-end',
             index: 0,
             block: {
               type: 'tool-call',
-              id: `c1-po3b-${suffix}-${sessionId}`,
+              id: callId,
               name: 'bash',
               arguments: JSON.stringify({
                 command,
@@ -2638,65 +2333,6 @@ class C1Model extends LlmAdapter {
       return
     }
 
-    if (this.scenario === 'acp-scoped-mcp-b0') {
-      const prompt = b0PromptOf(options.messages ?? [])
-      const toolNames = Array.isArray(options.tools)
-        ? options.tools.map(tool => tool?.name).filter(name => typeof name === 'string').sort()
-        : []
-      if (prompt === undefined) {
-        // The Host appends its own runtime/time context as a later user message;
-        // a request with no B0 marker is an ordinary final answer, never a call.
-        yield { type: 'block-start', index: 0, blockType: 'text' }
-        yield { type: 'text-delta', index: 0, text: `b0 plain ${token}` }
-        yield { type: 'block-end', index: 0, block: { type: 'text', text: `b0 plain ${token}` } }
-        yield { type: 'finish', reason: { kind: 'stop' } }
-        return
-      }
-      this.record('b0-model-tools', {
-        sessionId,
-        marker: prompt.marker,
-        nonce: prompt.nonce,
-        toolNames,
-        hasEchoTool: toolNames.includes(B0_ECHO_TOOL),
-        hasHoldTool: toolNames.includes(B0_HOLD_TOOL),
-        hasFailTool: toolNames.includes(B0_FAIL_TOOL),
-        afterTool,
-      })
-      if (prompt.marker === B0_PLAIN_MARKER) {
-        yield { type: 'block-start', index: 0, blockType: 'text' }
-        yield { type: 'text-delta', index: 0, text: `b0 plain settled ${prompt.nonce ?? ''} ${token}` }
-        yield { type: 'block-end', index: 0, block: { type: 'text', text: `b0 plain settled ${prompt.nonce ?? ''} ${token}` } }
-        yield { type: 'finish', reason: { kind: 'stop' } }
-        return
-      }
-      if (afterTool) {
-        yield { type: 'block-start', index: 0, blockType: 'text' }
-        yield { type: 'text-delta', index: 0, text: `b0 ${prompt.marker} settled ${prompt.nonce ?? ''} ${token}` }
-        yield { type: 'block-end', index: 0, block: { type: 'text', text: `b0 ${prompt.marker} settled ${prompt.nonce ?? ''} ${token}` } }
-        yield { type: 'finish', reason: { kind: 'stop' } }
-        return
-      }
-      const toolName = prompt.marker === B0_HOLD_MARKER
-        ? B0_HOLD_TOOL
-        : prompt.marker === B0_FAIL_MARKER
-          ? B0_FAIL_TOOL
-          : B0_ECHO_TOOL
-      const callId = `b0-${prompt.marker.toLowerCase()}-${sessionId}-${prompt.nonce ?? '0'}`
-      yield { type: 'block-start', index: 0, blockType: 'tool-call' }
-      yield {
-        type: 'block-end',
-        index: 0,
-        block: {
-          type: 'tool-call',
-          id: callId,
-          name: toolName,
-          arguments: JSON.stringify({ nonce: prompt.nonce ?? '' }),
-        },
-      }
-      yield { type: 'finish', reason: { kind: 'tool-calls' } }
-      return
-    }
-
     if (this.scenario === 'acp-scoped-mcp-b1') {
       const prompt = b1PromptOf(options.messages ?? [])
       const toolNames = Array.isArray(options.tools)
@@ -2718,7 +2354,41 @@ class C1Model extends LlmAdapter {
         hasHoldTool: toolNames.includes(B1_HOLD_TOOL),
         hasFailTool: toolNames.includes(B1_FAIL_TOOL),
         afterTool,
+        nativeSystemPrompt: nativeAppendRequestFacts(options),
       })
+      if (prompt.marker === 'B1_QUESTION_A' && !afterTool) {
+        const questionKey = `b1-question:${sessionId}`
+        if (!this.toolIssued.has(questionKey)) {
+          this.toolIssued.add(questionKey)
+          yield { type: 'block-start', index: 0, blockType: 'tool-call' }
+          yield {
+            type: 'block-end',
+            index: 0,
+            block: {
+              type: 'tool-call',
+              id: `b1-question-${sessionId}`,
+              name: 'ask_user_question',
+              arguments: JSON.stringify({
+                questions: [{
+                  id: 'c1-question',
+                  question: 'Continue the contribution-loss test?',
+                  options: [{ label: 'Proceed' }, { label: 'Cancel' }],
+                }],
+                timeout: -1,
+              }),
+            },
+          }
+          yield { type: 'finish', reason: { kind: 'tool-calls' } }
+          return
+        }
+      }
+      if (prompt.marker === 'B1_QUESTION_A' && afterTool) {
+        yield { type: 'block-start', index: 0, blockType: 'text' }
+        yield { type: 'text-delta', index: 0, text: `b1 question answer ${token}` }
+        yield { type: 'block-end', index: 0, block: { type: 'text', text: `b1 question answer ${token}` } }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+        return
+      }
       if ((prompt.marker === B1_APPROVAL_A_MARKER || prompt.marker === B1_APPROVAL_B_MARKER) && !afterTool) {
         const approvalKey = `b1-approval:${sessionId}`
         if (!this.toolIssued.has(approvalKey)) {
@@ -3002,6 +2672,14 @@ export async function apply(ctx) {
         })
         return
       }
+      if (action.action === 'interaction-child-ask') {
+        if (agent === undefined) throw new Error('m4-c1-host-work: interaction-child-ask requires the exact live child Agent')
+        const approval = ctx.reflect.get('approval')
+        if (approval === undefined) throw new Error('m4-c1-host-work: interaction-child-ask requires the official approval service')
+        approval.setPolicy(agent, 'ask')
+        record('interaction-child-ask', { requestId: action.requestId, sessionId: action.sessionId, policy: 'ask' })
+        return
+      }
       if (agent === undefined) {
         record('lifecycle-action-no-agent', { action: action.action, sessionId: action.sessionId })
         return
@@ -3082,6 +2760,31 @@ export async function apply(ctx) {
         rpcId: String(message.source.rpcId ?? ''),
       })
     }), 'po4a-discarded-observer')
+    // ACP-C input admission ceiling: the official Store limits are boot-frozen
+    // configuration. The new selector requests the SAME official limit object
+    // the production admission reads, so the >2 MiB negative is a real Store
+    // refusal instead of a source-size assertion. Legacy scenarios stay
+    // untouched (and keep the installed defaults).
+    const limitsJson = process.env.C1_PO4A_IMAGE_LIMITS_JSON
+    if (ACP_CONTENT_VITEST && typeof limitsJson === 'string' && limitsJson !== '') {
+      const requested = JSON.parse(limitsJson)
+      const current = ctx.attachments.imageLimits
+      const limits = {
+        maxImageBytes: Number(requested.maxImageBytes),
+        maxImagesPerMessage: Number(requested.maxImagesPerMessage ?? current.maxImagesPerMessage),
+        maxMessageImageBytes: Number(requested.maxMessageImageBytes ?? current.maxMessageImageBytes),
+        maxImagePixels: Number(requested.maxImagePixels ?? current.maxImagePixels),
+        maxImageDimension: Number(requested.maxImageDimension ?? current.maxImageDimension),
+        mediaTypes: current.mediaTypes,
+      }
+      for (const key of ['maxImageBytes', 'maxImagesPerMessage', 'maxMessageImageBytes', 'maxImagePixels', 'maxImageDimension']) {
+        if (!Number.isSafeInteger(limits[key]) || limits[key] <= 0) {
+          throw new Error(`m4-c1-host-work: ACP-C input requested an invalid attachment limit ${key}`)
+        }
+      }
+      ctx.attachments.imageLimits = Object.freeze(limits)
+      record('po4a-image-limits', { ...limits, mediaTypes: [...limits.mediaTypes] })
+    }
   }
 
   const imageProbe = scenario === 'acp-po4a'
@@ -3108,6 +2811,7 @@ export async function apply(ctx) {
         }
         appendFileSync(join(probeDir, 'image-probe.jsonl'), `${JSON.stringify({
           sessionId,
+          ...(ACP_CONTENT_VITEST ? { messageId: message.id, rpcId: message.source?.rpcId } : {}),
           attachmentId: stored.ref.attachmentId,
           mediaType: stored.ref.mediaType,
           bytes: stored.ref.bytes,
@@ -3126,8 +2830,11 @@ export async function apply(ctx) {
         if (expected === undefined || expected === '') {
           throw new Error('m4-c1-host-work: the PO-4B file probe requires C1_PO4B_EXPECTED_WORKSPACE')
         }
-        if (process.platform !== 'linux' || process.geteuid() === 0) {
-          throw new Error(`m4-c1-host-work: the PO-4B permission proof requires a non-root Linux Host (platform=${process.platform}, euid=${String(process.geteuid())})`)
+        if (process.platform !== 'linux' && !(ACP_CONTENT_VITEST && process.platform === 'darwin')) {
+          throw new Error(`m4-c1-host-work: the PO-4B permission proof requires non-root Linux (or the ACP-C non-root Darwin selector); platform=${process.platform}`)
+        }
+        if (process.geteuid() === 0) {
+          throw new Error(`m4-c1-host-work: the PO-4B permission proof requires a non-root Host (platform=${process.platform}, euid=${String(process.geteuid())})`)
         }
         const agent = ctx.agents.get(sessionId)
         if (agent === undefined) throw new Error('m4-c1-host-work: the PO-4B file probe could not resolve the live Agent')
@@ -3363,10 +3070,6 @@ export async function apply(ctx) {
     ctx.effect(() => () => clearInterval(timer), 'acp-system-prompt-control')
   }
 
-  if (scenario === 'acp-scoped-mcp-b0') {
-    createScopedMcpB0Workload(ctx, { root, record })
-  }
-
   if (scenario === 'acp-scoped-mcp-b1') {
     createScopedMcpB1Workload(ctx, { root, record })
   }
@@ -3392,6 +3095,18 @@ export async function apply(ctx) {
       if (typeof arm === 'string' && arm !== '' && existsSync(arm) && ref?.attachmentId === po4c.mixed.attachmentId) {
         record('po4c-read-held', { attachmentId: ref.attachmentId })
         await waitForBarrier(process.env.C1_PO4C_READ_RELEASE, new AbortController().signal)
+        if (ACP_CONTENT_VITEST) {
+          // The new selector must observe the REAL original read success. The
+          // legacy event is recorded before the await, so it cannot prove that
+          // the held Store read already returned its verified bytes.
+          const verified = await readImage.call(this, ref)
+          record('po4c-read-released', {
+            attachmentId: ref.attachmentId,
+            bytes: verified.data.byteLength,
+            sha256: createHash('sha256').update(verified.data).digest('hex'),
+          })
+          return verified
+        }
         record('po4c-read-released', { attachmentId: ref.attachmentId })
         return await readImage.call(this, ref)
       }
@@ -3459,23 +3174,29 @@ export async function apply(ctx) {
     })))
   }
 
-  if (scenario === 'mcp-servers-fr3' || scenario === 'mcp-servers-fr4') {
-    // FR3: one PLUGIN-OWNED server contributed for this Host row's lifetime.
-    // It has no settings entry, so the management surface must classify it
+  if (scenario === 'mcp-server-lifecycle' || scenario === 'mcp-server-config') {
+    // One PLUGIN-OWNED server contributed for this Host row's lifetime. It has
+    // no settings entry, so the management surface must classify it
     // Plugin-owned (never Configured) while it is registered.
     const inline = [
       "import { createInterface } from 'node:readline'",
+      "import { appendFileSync } from 'node:fs'",
+      "const pluginLog = process.env.C1_FR3_PLUGIN_LOG",
+      "const recordPlugin = (event, extra = {}) => { if (pluginLog !== undefined && pluginLog !== '') appendFileSync(pluginLog, JSON.stringify({ event, pid: process.pid, time: Date.now(), ...extra }) + '\\n') }",
+      "recordPlugin('plugin-start')",
       "const send = payload => process.stdout.write(JSON.stringify(payload) + '\\n')",
+      "process.on('SIGTERM', () => { recordPlugin('plugin-exit'); process.exit(0) })",
+      "process.stdin.on('end', () => { recordPlugin('plugin-exit'); process.exit(0) })",
       "createInterface({ input: process.stdin }).on('line', line => {",
       "  let m; try { m = JSON.parse(line) } catch { return }",
       "  if (m.id === undefined) return",
-      "  if (m.method === 'initialize') send({ jsonrpc: '2.0', id: m.id, result: { protocolVersion: m.params?.protocolVersion ?? '2024-11-05', capabilities: { tools: {} }, serverInfo: { name: 'fr3-plugin', version: '1.0.0' } } })",
+      "  if (m.method === 'initialize') { recordPlugin('plugin-initialize'); send({ jsonrpc: '2.0', id: m.id, result: { protocolVersion: m.params?.protocolVersion ?? '2024-11-05', capabilities: { tools: {} }, serverInfo: { name: 'fr3-plugin', version: '1.0.0' } } }) }",
       "  else if (m.method === 'tools/list') send({ jsonrpc: '2.0', id: m.id, result: { tools: [] } })",
       "  else if (m.method === 'ping') send({ jsonrpc: '2.0', id: m.id, result: {} })",
       "  else send({ jsonrpc: '2.0', id: m.id, error: { code: -32601, message: 'method not found' } })",
       "})",
     ].join('\n')
-    const pluginName = scenario === 'mcp-servers-fr4' ? 'fr4-plugin' : 'fr3-plugin'
+    const pluginName = 'plugin-fixture'
     const releaseRegistration = ctx.effect(() => ctx.mcpManager.register(pluginName, {
       transport: 'stdio',
       command: process.execPath,
@@ -3516,24 +3237,57 @@ export async function apply(ctx) {
   // provider keeps contributing its candidates, so the catalog can prove
   // "incomplete must not replace the same-target last-good, then a complete
   // observation recovers".
+  //
+  // The `skills-catalog` selector scopes the control files to the ONE
+  // canonical primary Host project derived from this Host's own HOME: a held or
+  // incomplete read for another cwd (the peer/Client-local projects, the live
+  // Session root) must stay a normal complete observation, so a peer/project
+  // read can never be mistaken for the primary provider's fault.
   const skillsFaultDir = process.env.C1_SKILLS_FAULT_DIR
   if (skillsFaultDir !== undefined && skillsFaultDir !== '') {
-    ctx.skills.registerProvider(() => ({
+    const canonicalPathOf = (value) => {
+      if (typeof value !== 'string' || value === '') return undefined
+      try {
+        return realpathSync(value)
+      } catch {
+        return value
+      }
+    }
+    const scopedSkillsTarget = canonicalPathOf(join(process.env.HOME ?? '', 'skills-workspace-primary'))
+    let skillsReadSequence = 0
+    ctx.skills.registerProvider((control) => ({
       name: 'c1-skills-fault',
-      list: async () => {
+      list: async (options) => {
+        const lookupCwd = typeof options?.cwd === 'string' ? options.cwd : undefined
+        const applies = lookupCwd !== undefined && canonicalPathOf(lookupCwd) === scopedSkillsTarget
+        const sequence = ++skillsReadSequence
+        const incomplete = applies && existsSync(join(skillsFaultDir, 'incomplete'))
+        const held = applies && existsSync(join(skillsFaultDir, 'slow'))
         const readsPath = join(skillsFaultDir, 'fault-reads.jsonl')
-        const record = (phase, incomplete) => appendFileSync(readsPath,
-          `${JSON.stringify({ phase, incomplete, time: Date.now() })}\n`, { mode: 0o600 })
-        const incomplete = existsSync(join(skillsFaultDir, 'incomplete'))
-        record('start', incomplete)
-        // A qualification-only HELD read: the smoke observes the painted
-        // target-change state while this discovery is provably in flight,
-        // then releases it explicitly. Production timing is untouched.
-        if (existsSync(join(skillsFaultDir, 'slow'))) {
+        const record = (phase, extra = {}) => appendFileSync(readsPath,
+          `${JSON.stringify({
+            phase,
+            incomplete,
+            ...(lookupCwd === undefined ? {} : { cwd: lookupCwd }),
+            seq: sequence,
+            ...extra,
+            time: Date.now(),
+          })}\n`, { mode: 0o600 })
+        record('start', { held })
+        if (held) {
+          // Settle on the real release or official lookup/registration abort.
           const release = join(skillsFaultDir, 'release-slow')
-          while (!existsSync(release)) await new Promise(resolve => setTimeout(resolve, 20))
+          const signals = [options?.signal, control.signal].filter(value => value !== undefined)
+          const abortSignal = signals.length === 0 ? control.signal : AbortSignal.any(signals)
+          try {
+            while (!existsSync(release)) await abortableDelay(20, undefined, { signal: abortSignal })
+          } catch (error) {
+            if (abortSignal.aborted !== true) throw error
+            record('end', { aborted: true })
+            return { candidates: [], complete: false }
+          }
         }
-        record('end', incomplete)
+        record('end', { held })
         return incomplete ? { candidates: [], complete: false } : { candidates: [], complete: true }
       },
       get: async () => undefined,
@@ -3645,90 +3399,6 @@ export async function apply(ctx) {
             .finally(() => { overrideBusy = false })
         }, 40)
         ctx.effect(() => () => clearInterval(overrideTimer))
-        // The A5 negative matrix: the smoke asks the REAL Host to move the
-        // search provider to AUTOMATIC (unset), a CUSTOM id, or an explicit
-        // official id through ONE official Settings mutation, so the inert
-        // Billing row's zero-write evidence runs on the real Host path.
-        // F8: a TEST-ONLY counter at the REAL SettingsForms mutation ingress.
-        // The Settings revision only moves when serialized row state changes,
-        // so a rejected/same-value call is invisible there; counting the
-        // ingress itself is what proves ZERO Billing mutation calls.
-        const mutationCounts = {}
-        // The op KIND and path per ingress: `set` and `unset` on the same field
-        // are different official operations, so the reset evidence cannot be
-        // inferred from a field-count / revision alone.
-        const mutationOps = []
-        const settingsService = ctx.settings
-        const originalMutate = settingsService.mutate
-        settingsService.mutate = async function countedMutate(namespace, ops, expected) {
-          const fields = Array.isArray(ops)
-            ? ops.map(op => Array.isArray(op?.path) ? op.path.join('.') : '').join(',')
-            : ''
-          mutationCounts[namespace] = (mutationCounts[namespace] ?? 0) + 1
-          mutationCounts[`${namespace}:${fields}`] = (mutationCounts[`${namespace}:${fields}`] ?? 0) + 1
-          mutationOps.push({
-            namespace,
-            ops: Array.isArray(ops)
-              ? ops.map(op => ({
-                  op: op?.op,
-                  path: Array.isArray(op?.path) ? op.path.map(String) : [],
-                }))
-              : [],
-          })
-          return originalMutate.call(this, namespace, ops, expected)
-        }
-        const webRequestPath = join(root, 'f3-web-provider-request.json')
-        let webRequestBusy = false
-        const applyWebProvider = async request => {
-          // `observe` is the AUTHORITATIVE zero-mutation probe: it never calls
-          // the official setter, and reports the namespace revision the smoke
-          // compares across an inert Enter.
-          if (request.mode !== 'observe') {
-            await ctx.settings.mutate(webNamespace, [request.mode === 'automatic'
-              ? { op: 'unset', path: ['searchProvider'] }
-              : { op: 'set', path: ['searchProvider'], value: String(request.value) }])
-          }
-          const descriptors = ctx.settings.describe()
-          const descriptor = descriptors.find(entry => entry.ns === webNamespace)
-          const apiDescriptor = descriptors.find(entry => entry.ns === apiNamespace)
-          const value = plainValue(descriptor)
-          record('f3-web-provider', {
-            nonce: request.nonce,
-            mode: request.mode,
-            searchProvider: value?.searchProvider,
-            fetchProvider: value?.fetchProvider,
-            // The Billing setters write `web-deepseek-api.searchBilling`, so the
-            // A5 zero-mutation observation must watch THAT namespace's revision
-            // (the `web` revision only tracks provider changes).
-            revision: descriptor?.revision,
-            apiRevision: apiDescriptor?.revision,
-            mutationCounts: { ...mutationCounts },
-            mutationOps: mutationOps.map(entry => ({ namespace: entry.namespace, ops: entry.ops.map(op => ({ ...op, path: [...op.path] })) })),
-          })
-        }
-        const webRequestTimer = setInterval(() => {
-          if (webRequestBusy || !existsSync(webRequestPath)) return
-          webRequestBusy = true
-          let request
-          try {
-            request = JSON.parse(readFileSync(webRequestPath, 'utf8'))
-          } catch (error) {
-            rmSync(webRequestPath, { force: true })
-            webRequestBusy = false
-            record('f3-web-provider-failed', {
-              message: error instanceof Error ? error.message : String(error),
-            })
-            return
-          }
-          rmSync(webRequestPath, { force: true })
-          void applyWebProvider(request)
-            .catch(error => record('f3-web-provider-failed', {
-              nonce: request?.nonce,
-              message: error instanceof Error ? error.message : String(error),
-            }))
-            .finally(() => { webRequestBusy = false })
-        }, 40)
-        ctx.effect(() => () => clearInterval(webRequestTimer))
         const { credentialRef } = await import('@deepseek-ai/dsh-credentials')
         const ref = credentialRef('DEEPSEEK_API_KEY')
         // The sentinel reference is fixture state on the shared lane's ONE
@@ -3844,6 +3514,9 @@ export async function apply(ctx) {
         }
       }
       if (block?.type === 'image' && block.attachment?.attachmentId !== undefined) {
+        // The Host attachment Store is the ONE authority for the durable image
+        // bytes: a metadata-only record cannot prove what was stored.
+        const stored = await ctx.attachments.readImage(block.attachment)
         return {
           order,
           type: 'image',
@@ -3852,6 +3525,9 @@ export async function apply(ctx) {
           width: block.attachment.width,
           height: block.attachment.height,
           bytes: block.attachment.bytes,
+          storedBytes: stored.data.byteLength,
+          storedMediaType: stored.ref.mediaType,
+          sha256: createHash('sha256').update(stored.data).digest('hex'),
         }
       }
       return { order, type: typeof block?.type === 'string' ? block.type : 'unknown', unsupported: true }
@@ -4061,8 +3737,42 @@ export async function apply(ctx) {
 
   // Job registry lifecycle facts. The proof carries the official job id,
   // owner, kind and the registry status; it never constructs a fake job.
+  let unownedJobController
+  let unownedJobStarted = false
+  ctx.effect(() => () => { unownedJobController?.() })
+  const startUnownedResourceJob = () => {
+    if (unownedJobStarted) return
+    unownedJobStarted = true
+    // The fixture's own controller is the official admission that lets this
+    // one real unowned producer start without an Agent owner.
+    unownedJobController = ctx.jobs.attachController('native-resource-unowned')
+    const id = ctx.jobs.start({
+      kind: 'bash',
+      label: 'Native resource unowned',
+      run(handle) {
+        handle.append('native-unowned-output\n')
+        let settle
+        const done = new Promise(resolve => { settle = resolve })
+        let cancelled = false
+        return {
+          done,
+          cancel() {
+            if (cancelled) return
+            cancelled = true
+            settle({ status: 'killed', detail: 'cancelled by the user' })
+          },
+        }
+      },
+    })
+    record('unowned-job-started', { jobId: String(id) })
+  }
   ctx.jobs.events.subscribe({ owners: 'all' }, event => {
     if (event.type === 'output') return
+    // The registry's label is the real bash command; its fixed prefix is the
+    // unique marker that identifies the Native resource main Job.
+    const startUnownedAfterRecord = event.type === 'registered'
+      && typeof event.job?.label === 'string' && event.job.label.includes('native-job-prefix-多字节')
+      && event.job?.owner !== undefined
     let output
     if (event.type === 'settled' && event.job !== undefined) {
       try {
@@ -4082,6 +3792,7 @@ export async function apply(ctx) {
       cause: event.type === 'settled' ? event.cause : undefined,
       output,
     })
+    if (startUnownedAfterRecord) startUnownedResourceJob()
   })
 
   ctx.on('subagent/start', info => {
@@ -4425,7 +4136,72 @@ export async function apply(ctx) {
     }))
   }
 
+  if ((scenario === 'approval-allow' && process.env.C1_INTERACTION_KEYLESS_APPROVAL === '1')
+    || (scenario === 'child' && process.env.C1_INTERACTION_CHILD === '1')) {
+    // G2-1 test-only real producer: one official Approval request. The keyless
+    // case omits the optional callId; the exact child case attaches the real
+    // tool-call id. The service owns policy/audit/waterfall.
+    ctx.effect(() => ctx.tools.register(defineTool({
+      name: 'interaction_approval_probe',
+      description: 'G2-1 harmless official approval producer.',
+      parameters: {
+        marker: { type: 'string', required: true, description: 'Opaque test marker.' },
+        withCallId: { type: 'boolean', description: 'Attach the real tool-call id.' },
+      },
+      output: {
+        schema: { type: 'string' },
+        render: (_args, value) => [{ type: 'text', text: String(value) }],
+      },
+      async execute(args, exec) {
+        const approval = ctx.reflect.get('approval')
+        if (approval === undefined) throw new Error('m4-c1-host-work: interaction approval probe requires the official approval service')
+        const withCallId = args?.withCallId === true
+        const outcome = await approval.request({
+          agent: exec.agent,
+          toolName: 'interaction_approval_probe',
+          reason: withCallId
+            ? 'G2-1 exact child approval with the real tool-call id.'
+            : 'G2-1 keyless approval without an optional callId.',
+          ...(withCallId ? { callId: exec.callId } : {}),
+          signal: exec.signal,
+        })
+        record('interaction-approval-outcome', {
+          sessionId: String(exec.agent.id),
+          toolCallId: String(exec.callId),
+          withCallId,
+          outcome,
+        })
+        if (outcome === 'allowed-once') {
+          writeFileSync(join(root, 'interaction-approval.marker'), 'approved\n', { mode: 0o600 })
+        }
+        return `interaction-approval-${outcome}`
+      },
+    })), 'interaction-approval-probe')
+  }
+
   if (scenario === 'foreground-tool') {
+    // Native PR3 default-cwd proof: the Host's own creation default is this
+    // process directory. The proof names the real Host PID so the Client's
+    // unrelated process cwd can never substitute for it.
+    record('native-host-cwd', { cwd: process.cwd(), hostPid: process.pid })
+    // Native PR3 archive proof needs a real non-empty pin set. The command is
+    // test-only, targets only its own invoking Session and delegates the whole
+    // mutation to the official registry; it registers no product surface.
+    ctx.effect(() => ctx.commands.register({
+      name: 'native-archive-test-pin',
+      description: 'Pin the exact invoking Session through the official registry.',
+      input: { hint: '<none>' },
+      handler: async invocation => {
+        const registry = ctx.get('workspaceRegistry')
+        if (registry === undefined) {
+          throw new Error('m4-c1-host-work: native-archive-test-pin requires the official workspaceRegistry service')
+        }
+        const sessionId = String(invocation.agent.id)
+        await registry.pinSession(sessionId)
+        record('native-archive-test-pin', { sessionId, pinnedSessionIds: [...registry.pinnedSessionIds] })
+        return { kind: 'success', text: 'native-archive-test-pin completed' }
+      },
+    }))
     ctx.effect(() => ctx.tools.register(defineTool({
       name: 'c1_foreground_tool',
       description: 'Hold one real Host tool call until the qualification barrier is released.',
@@ -4744,5 +4520,312 @@ export async function apply(ctx) {
         ],
       })
     }
+  }
+
+  if (scenario === 'active-profile-upgrade') {
+    const objectIds = new WeakMap()
+    let nextObjectId = 1
+    const objId = (value) => {
+      if (value === null || (typeof value !== 'object' && typeof value !== 'function')) return null
+      const raw = value[symbols.original] ?? value
+      let id = objectIds.get(raw)
+      if (id === undefined) {
+        id = `obj-${String(nextObjectId++)}`
+        objectIds.set(raw, id)
+      }
+      return id
+    }
+    const SERVICE_KEYS = [
+      'piTuiFileReferences',
+      'piTuiTerminalProgress',
+      'piTuiWebAccess',
+      'piTuiAcpAccess',
+      'piTuiHostUserShell',
+      'piTuiSkills',
+      'piTuiAuthorization',
+      'piTuiCredentialRecords',
+      'piTuiSessionPolicy',
+      'piTuiDefaultModel',
+      'piTuiPromptPresence',
+      'piTuiHistorySearch',
+    ]
+    const hostEntryPath = process.env.DSH_PI_TUI_HOST_ENTRY
+    const ownerModuleUrl = typeof hostEntryPath === 'string' && hostEntryPath !== ''
+      ? pathToFileURL(join(dirname(hostEntryPath), 'host-runtime-owner.mjs')).href
+      : null
+    let resolvedOwnerPlugin
+    const resolveExactOwnerPlugin = async () => {
+      if (resolvedOwnerPlugin !== undefined) return resolvedOwnerPlugin
+      if (ownerModuleUrl === null) throw new Error('active-profile-upgrade: DSH_PI_TUI_HOST_ENTRY is unavailable')
+      const loader = ctx.reflect.get('loader')
+      if (loader === undefined || typeof loader.import !== 'function' || typeof loader.unwrapExports !== 'function') {
+        throw new Error('active-profile-upgrade: official Loader service unavailable')
+      }
+      const ns = await loader.import(ownerModuleUrl)
+      const plugin = loader.unwrapExports(ns)
+      if (plugin === null || typeof plugin !== 'object' || typeof plugin.apply !== 'function') {
+        throw new Error('active-profile-upgrade: failed to unwrap exact host-runtime-owner plugin')
+      }
+      resolvedOwnerPlugin = plugin
+      return plugin
+    }
+    const findRootOwner = async () => {
+      const plugin = await resolveExactOwnerPlugin()
+      const runtime = ctx.root.registry.get(plugin)
+      if (runtime === undefined || runtime.callback !== plugin.apply) return undefined
+      const fibers = [...(runtime.fibers ?? [])]
+      return { callback: runtime.callback, runtime, fiber: fibers[0], fiberCount: fibers.length }
+    }
+    const childFibersOf = (parentFiber) => {
+      if (parentFiber === undefined) return []
+      const children = []
+      for (const runtime of ctx.root.registry.values()) {
+        for (const fiber of runtime.fibers ?? []) {
+          if (fiber?.parent?.fiber === parentFiber) children.push(fiber)
+        }
+      }
+      return children
+    }
+
+    let ownerStatusTransitions = 0
+    let childStatusTransitions = 0
+    let controlStatusTransitions = 0
+    let trackedOwnerFiber
+    let trackedChildFibers
+    let listWrapped = false
+    let origFileRefList
+    let wrappedFileRefTarget
+    const ensureObservers = async () => {
+      if (trackedOwnerFiber === undefined) {
+        const owner = await findRootOwner()
+        if (owner?.fiber !== undefined) {
+          trackedOwnerFiber = owner.fiber
+          trackedChildFibers = new Set(childFibersOf(trackedOwnerFiber))
+          ctx.effect(() => ctx.on('internal/status', fiber => {
+            if (fiber === trackedOwnerFiber) {
+              ownerStatusTransitions += 1
+              record('owner-fiber-status', {
+                fiberUid: fiber.uid ?? null,
+                state: fiber.state,
+                transitions: ownerStatusTransitions,
+              })
+            } else if (trackedChildFibers?.has(fiber)) {
+              childStatusTransitions += 1
+              record('owner-child-status', {
+                fiberUid: fiber.uid ?? null,
+                state: fiber.state,
+                transitions: childStatusTransitions,
+              })
+            } else if (fiber?.runtime?.name === 'active-profile-hmr-control') {
+              controlStatusTransitions += 1
+              record('control-fiber-status', {
+                fiberUid: fiber.uid ?? null,
+                state: fiber.state,
+                transitions: controlStatusTransitions,
+              })
+            }
+          }), 'active-profile-upgrade-owner-status')
+        }
+      }
+      if (!listWrapped) {
+        const svc = ctx.reflect.get('piTuiFileReferences')
+        const raw = svc?.[symbols.original] ?? svc
+        if (raw !== undefined && typeof raw.list === 'function') {
+          listWrapped = true
+          wrappedFileRefTarget = raw
+          origFileRefList = raw.list
+          raw.list = async function observedFileReferencesList(...args) {
+            const invocation = this?.ctx?.invocation
+            const peerId = invocation?.peer?.id ?? null
+            const principalKind = invocation?.peer?.principal?.kind ?? null
+            const result = await origFileRefList.apply(this, args)
+            const items = result?.kind === 'ok' && Array.isArray(result.items)
+              ? result.items
+              : Array.isArray(result)
+                ? result
+                : []
+            record('private-file-ref-list', {
+              sessionId: typeof args[0] === 'string' ? args[0] : null,
+              query: typeof args[1] === 'string' ? args[1] : null,
+              peerId,
+              principalKind,
+              resultKind: result?.kind ?? null,
+              paths: items.map(item => item?.path ?? item),
+            })
+            return result
+          }
+          ctx.effect(() => () => {
+            if (wrappedFileRefTarget !== undefined && origFileRefList !== undefined) {
+              wrappedFileRefTarget.list = origFileRefList
+            }
+          }, 'active-profile-upgrade-file-ref-observer')
+        }
+      }
+    }
+    const snapshotHostFacts = async (sessionId) => {
+      const owner = await findRootOwner()
+      const services = {}
+      for (const key of SERVICE_KEYS) services[key] = objId(ctx.reflect.get(key))
+      const prefs = ctx.reflect.get('piTuiPreferences')
+      const agent = typeof sessionId === 'string' && sessionId !== '' ? ctx.agents.get(sessionId) : undefined
+      const liveChildren = childFibersOf(owner?.fiber)
+      return {
+        ownerModuleUrl,
+        ownerFiberUid: owner?.fiber?.uid ?? null,
+        ownerFiberState: owner?.fiber?.state ?? null,
+        ownerFiberCount: owner?.fiberCount ?? 0,
+        ownerCallbackId: objId(owner?.callback),
+        ownerFiberId: objId(owner?.fiber),
+        childFiberCount: liveChildren.length,
+        childFiberUids: liveChildren.map(f => f.uid ?? null).sort((a, b) => Number(a) - Number(b)),
+        ownerStatusTransitions,
+        childStatusTransitions,
+        controlStatusTransitions,
+        services,
+        preferencesProviderId: objId(prefs),
+        responseStyle: prefs?.responseStyle?.get?.() ?? null,
+        agentId: objId(agent),
+        sessionObjId: objId(agent?.session),
+      }
+    }
+
+    let watchAbort
+    let watchDone
+    let disposed = false
+    let activeCommand = Promise.resolve()
+    const cmdPath = join(root, 'hmr-cmd.json')
+    let processing = false
+    const timer = setInterval(() => {
+      if (disposed || processing || !existsSync(cmdPath)) return
+      processing = true
+      activeCommand = (async () => {
+      try {
+        await ensureObservers()
+        const cmd = JSON.parse(readFileSync(cmdPath, 'utf8'))
+        rmSync(cmdPath, { force: true })
+        let result = {}
+        if (cmd.op === 'snapshot') {
+          result = await snapshotHostFacts(cmd.sessionId)
+        } else if (cmd.op === 'natural-snapshot') {
+          const hmr = ctx.reflect.get('hmr')
+          if (hmr !== undefined && typeof hmr.runExclusive === 'function') {
+            await hmr.runExclusive(() => {})
+          }
+          result = await snapshotHostFacts(cmd.sessionId)
+        } else if (cmd.op === 'start-watch') {
+          const progressSvc = ctx.reflect.get('piTuiTerminalProgress')
+          const progress = progressSvc?.[symbols.original] ?? progressSvc
+          watchAbort = new AbortController()
+          const iter = progress.watch(cmd.sessionId, watchAbort.signal)
+          watchDone = (async () => {
+            try {
+              for await (const frame of iter) {
+                record('watch-frame', {
+                  sessionId: cmd.sessionId,
+                  frameKind: frame.kind,
+                  hostEpoch: frame.hostEpoch ?? null,
+                  agentEpoch: frame.agentEpoch ?? null,
+                  revision: frame.revision ?? null,
+                  running: frame.running ?? null,
+                  outcome: frame.outcome ?? null,
+                })
+              }
+            } catch (error) {
+              if (!watchAbort.signal.aborted) {
+                record('watch-error', { error: String(error?.message ?? error) })
+              }
+            } finally {
+              record('watch-ended', { sessionId: cmd.sessionId, aborted: watchAbort.signal.aborted })
+            }
+          })()
+          result = { started: true }
+        } else if (cmd.op === 'stop-watch') {
+          watchAbort?.abort()
+          await watchDone
+          watchAbort = undefined
+          watchDone = undefined
+          result = { stopped: true }
+        } else if (cmd.op === 'reconcile') {
+          const hmr = ctx.reflect.get('hmr')
+          if (hmr === undefined) throw new Error('hmr service unavailable')
+          const outcome = await hmr.runExclusive(() => hmr.reconcileProfile())
+          result = {
+            ownerModuleUrl,
+            restartReason: outcome?.restartReason ?? null,
+            pending: Array.isArray(outcome?.pending)
+              ? outcome.pending.map(item => ({
+                url: item?.url ?? null,
+                reason: item?.reason ?? null,
+                plugin: item?.plugin ?? null,
+              }))
+              : [],
+            warnings: Array.isArray(outcome?.warnings) ? outcome.warnings : [],
+            facts: await snapshotHostFacts(cmd.sessionId),
+          }
+        } else if (cmd.op === 'settings-set') {
+          const configEditor = ctx.reflect.get('configEditor')
+          if (configEditor === undefined) throw new Error('configEditor unavailable')
+          const profileContext = ctx.reflect.get('profileContext')
+          const patchPath = typeof profileContext?.patchPath === 'string' ? profileContext.patchPath : null
+          const agent = ctx.agents.get(cmd.sessionId)
+          if (agent === undefined) throw new Error(`held agent ${String(cmd.sessionId)} not found`)
+          const readPromptStyle = async () => {
+            const promptSvc = ctx.reflect.get('systemPrompt')
+            const assembled = await promptSvc?.assemble?.({ scope: agent })
+            const text = typeof assembled === 'string'
+              ? assembled
+              : typeof assembled?.system === 'string'
+                ? assembled.system
+                : JSON.stringify(assembled ?? '')
+            const match = /# Response style:\s*([^\n"]+)/u.exec(text)
+            return match ? match[1].trim() : null
+          }
+          const entries = configEditor.entries()
+          const prefEntry = entries.find(e => e.options?.id === 'pi-tui-preferences')
+          if (prefEntry === undefined) throw new Error('pi-tui-preferences entry not found in configEditor')
+          await configEditor.edit(prefEntry, current => ({
+            ...(current && typeof current === 'object' ? current : {}),
+            responseStyle: cmd.style,
+          }))
+          const afterEntries = configEditor.entries()
+          const readback = afterEntries.find(e => e.options?.id === 'pi-tui-preferences')?.options?.config?.responseStyle ?? null
+          const live = ctx.reflect.get('piTuiPreferences')?.responseStyle?.get?.() ?? null
+          const assembledStyle = await readPromptStyle()
+          const diskPatchRaw = patchPath !== null && existsSync(patchPath) ? readFileSync(patchPath, 'utf8') : null
+          result = {
+            targetStyle: cmd.style,
+            readback,
+            live,
+            assembledStyle,
+            diskPatchRaw,
+            providerId: objId(ctx.reflect.get('piTuiPreferences')),
+          }
+        }
+        writeFileSync(
+          join(root, `hmr-cmd-result-${String(cmd.id)}.json`),
+          JSON.stringify({ ok: true, id: cmd.id, result }),
+          { mode: 0o600 },
+        )
+      } catch (error) {
+        writeFileSync(
+          join(root, `hmr-cmd-result-error.json`),
+          JSON.stringify({ ok: false, error: String(error?.message ?? error) }),
+          { mode: 0o600 },
+        )
+      } finally {
+        processing = false
+      }
+      })()
+    }, 50)
+    timer.unref?.()
+    ctx.effect(() => async () => {
+      disposed = true
+      clearInterval(timer)
+      await activeCommand
+      if (watchAbort !== undefined) {
+        watchAbort.abort()
+        await watchDone
+      }
+    }, 'active-profile-upgrade-cmd-poller')
   }
 }

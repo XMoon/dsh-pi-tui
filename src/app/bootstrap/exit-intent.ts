@@ -125,7 +125,7 @@ export interface ExitIntentCoordinatorDeps {
    * exit root runs the admin stop after the terminal is restored; it is never
    * set by an ordinary detach.
    */
-  readonly commit: (options: { readonly workStopped: boolean; readonly hostStopRequested?: boolean }) => void
+  readonly commit: (options: { readonly workStopped: boolean; readonly hostStopRequested?: boolean; readonly backendMigration?: true }) => void
   /** The mounted renderer's choice seam, or undefined before a mount. */
   readonly presenter: () => SurfaceExitChoiceSeam | undefined
   /**
@@ -155,6 +155,7 @@ export interface ExitIntentCoordinator {
 
 /** The frozen identity one open choice addresses. */
 interface CapturedChoice {
+  readonly backendMigration?: true
   readonly kind: ExitChoiceKind
   readonly backend: ExitBackendKind
   readonly scope: SessionScope
@@ -266,12 +267,14 @@ export function createExitIntentCoordinator(deps: ExitIntentCoordinatorDeps): Ex
     // synchronous close-time revert).
     if (hostStopRequested && (!deps.facts.hostStopIntentCurrent() || !deps.facts.hostStopReadinessCurrent())) {
       safeDiag('info', 'host stop declined: the transition intent or config freshness is no longer current at commit')
-      deps.commit({ workStopped })
+      deps.commit({ workStopped, ...(identity.backendMigration === true ? { backendMigration: true } : {}) })
       return
     }
-    deps.commit(hostStopRequested
-      ? { workStopped, hostStopRequested: true }
-      : { workStopped })
+    deps.commit({
+      workStopped,
+      ...(hostStopRequested ? { hostStopRequested: true } : {}),
+      ...(identity.backendMigration === true ? { backendMigration: true } : {}),
+    })
   }
 
   /**
@@ -342,13 +345,14 @@ export function createExitIntentCoordinator(deps: ExitIntentCoordinatorDeps): Ex
     facts: ReturnType<ExitIntentFacts['capture']>,
     backend: ExitBackendKind,
     workStopped: boolean,
+    backendMigration?: true,
   ): void => {
     if (disposed) return
     // Capture THIS operation's epoch and publish the guard BEFORE painting: a
     // newer request/dismiss must win, and a synchronous Host-modal preemption in
     // the update callback must not revive this withdrawn decision later.
     const epoch = operationEpoch
-    const identity: CapturedChoice = { kind: 'daemon-host-stop', backend, scope: facts.scope, live: facts.live, transportToken: facts.transportToken }
+    const identity: CapturedChoice = { kind: 'daemon-host-stop', backend, scope: facts.scope, live: facts.live, transportToken: facts.transportToken, ...(backendMigration === true ? { backendMigration } : {}) }
     const controller = new AbortController()
     stopWait = controller
     // Publish the captured identity BEFORE the seat is shown, so a scope or
@@ -388,7 +392,7 @@ export function createExitIntentCoordinator(deps: ExitIntentCoordinatorDeps): Ex
       }
       // Still THIS operation: only a current, undismissed decision opens the
       // confirm. This is the dangerous revival gate.
-      openHostStopChoice(facts, backend, workStopped)
+      openHostStopChoice(facts, backend, workStopped, backendMigration)
     }, {
       diag: deps.diag,
       onCancel: () => { if (stopWait === controller) stopWait = undefined },
@@ -596,7 +600,7 @@ export function createExitIntentCoordinator(deps: ExitIntentCoordinatorDeps): Ex
       presenter()?.update(open)
       return true
     }
-    verifyThenOpenHostStop(facts, identity.backend, workStopped)
+    verifyThenOpenHostStop(facts, identity.backend, workStopped, identity.backendMigration)
     return true
   }
 
@@ -605,6 +609,7 @@ export function createExitIntentCoordinator(deps: ExitIntentCoordinatorDeps): Ex
     kind: ExitChoiceKind,
     facts: ReturnType<ExitIntentFacts['capture']>,
     backend: ExitBackendKind,
+    backendMigration?: true,
   ): void => {
     const seam = presenter()
     if (seam === undefined) {
@@ -619,6 +624,7 @@ export function createExitIntentCoordinator(deps: ExitIntentCoordinatorDeps): Ex
     operationEpoch += 1
     captured = {
       kind,
+      ...(backendMigration === true ? { backendMigration } : {}),
       backend,
       scope: facts.scope,
       live: facts.live,
@@ -639,6 +645,7 @@ export function createExitIntentCoordinator(deps: ExitIntentCoordinatorDeps): Ex
     facts: ReturnType<ExitIntentFacts['capture']>,
     backend: ExitBackendKind,
     workStopped: boolean,
+    backendMigration?: true,
   ): void => {
     const seam = presenter()
     if (seam === undefined) {
@@ -651,6 +658,7 @@ export function createExitIntentCoordinator(deps: ExitIntentCoordinatorDeps): Ex
     pendingHostStopWorkStopped = workStopped
     captured = {
       kind: 'daemon-host-stop',
+      ...(backendMigration === true ? { backendMigration } : {}),
       backend,
       scope: facts.scope,
       live: facts.live,
@@ -713,6 +721,7 @@ export function createExitIntentCoordinator(deps: ExitIntentCoordinatorDeps): Ex
       activity: facts.activity,
       entry,
     })
+    const backendMigration = entry === 'backend-migration' ? true : undefined
     switch (decision) {
       case 'direct-exit':
       case 'client-detach': {
@@ -722,20 +731,20 @@ export function createExitIntentCoordinator(deps: ExitIntentCoordinatorDeps): Ex
         // confirms it; every ordinary exit/detach commits directly and never
         // stops a Host. A Direct exit always commits directly.
         if (backend === 'daemon' && deps.facts.hostStopIntentCurrent()) {
-          verifyThenOpenHostStop(facts, backend, false)
+          verifyThenOpenHostStop(facts, backend, false, backendMigration)
           return
         }
-        deps.commit({ workStopped: false })
+        deps.commit({ workStopped: false, ...(backendMigration === true ? { backendMigration } : {}) })
         return
       }
       case 'show-daemon-choice':
-        openChoice('daemon-busy', facts, backend)
+        openChoice('daemon-busy', facts, backend, backendMigration)
         return
       case 'show-direct-choice':
-        openChoice('direct-busy', facts, backend)
+        openChoice('direct-busy', facts, backend, backendMigration)
         return
       case 'show-unknown-choice':
-        openChoice(backend === 'daemon' ? 'daemon-unknown' : 'direct-unknown', facts, backend)
+        openChoice(backend === 'daemon' ? 'daemon-unknown' : 'direct-unknown', facts, backend, backendMigration)
         return
     }
   }

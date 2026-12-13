@@ -633,6 +633,24 @@ export async function retireAcpScopedMcp(lease: AcpScopedMcpLease): Promise<void
   }
 }
 
+/**
+ * Verify one lease's real terminal facts WITHOUT entering maintenance: every
+ * exact Fiber reports the official confirmed closure and every tool name the
+ * lease published is absent from the exact Agent view.
+ *
+ * This is the narrow verifier shared by normal retirement (inside the
+ * maintenance window) and the later-terminal rechecks owned by the shared
+ * Host-entry reservation owner (`agent/disposed`, post-driver shutdown). It
+ * never disposes a Fiber and never retries an unsafe cleanup attempt.
+ *
+ * @param lease - the exact lease whose end is being re-checked.
+ */
+export async function verifyAcpScopedMcpTerminal(lease: AcpScopedMcpLease): Promise<void> {
+  const mcp = await import('@deepseek-ai/dsh-mcp-client')
+  if (unconfirmedFibers(mcp, lease).length > 0) throw cleanupUnconfirmed(lease)
+  verifyToolAbsence(lease, leaseToolAuthority.get(lease), toolNamesOf(lease))
+}
+
 /** Confirm every tool name the lease published is absent from the exact Agent view. */
 function verifyToolAbsence(
   lease: AcpScopedMcpLease,

@@ -761,22 +761,27 @@ profile's independent `autoStart` preference enables it (see below).
     enables no Host credential/template expansion and does not change normal
     TLS or build a second network policy. Clients must trust the declared
     endpoint, use its final URL and keep sensitive diagnostics private.
-  - **MCP lease ownership and terminal facts.** The View claim is the single
-    owner of its Agent-scoped MCP lease; there is no second registry or
-    manager. `session/close`, a physical socket end/error, runtime Off and
-    Agent disposal all commit the same retirement intent. While a TUI Tool or
-    Turn that can execute those tools is still live, `{}` means only that the
-    ACP View detached: the Session, Agent and MCP transport/child remain alive
-    and the claim stays fenced until the exact Host terminal facts settle.
-    Retirement then waits for whole-Agent quiescence, regains the true idle
-    maintenance phase, disposes only its exact Fibers in reverse order and
-    requires the official `closeConfirmed` closure and tool-name absence before
-    releasing the claim. The settled resources are the local official
-    provider's own requests, streams, tools and Fibers; this does not promise
-    that a remote MCP server process, its internal resources or the global HTTP
-    keepalive pool are destroyed. `close {}` never claims that an owned
-    transport or child was killed at that instant; an unconfirmed terminal keeps the fence and
-    refuses a second View on that Session instead of failing open.
+  - **MCP ownership and terminal facts.** The exact-Agent MCP set is owned by
+    the ONE Host-entry shared scoped-contribution owner; the ACP View holds a
+    reservation reference for its own protocol claim and never a second
+    registry, manager or lease owner. The official Set is exclusive across every
+    ingress for the EXACT live Agent in `pending`, `active`, `retiring` and
+    unconfirmed-cleanup states, while ACP keeps its own protocol claim,
+    command/turn/policy terminal order and scoped cancellation. `session/close`,
+    a physical socket end/error, runtime Off and Agent disposal all commit the
+    same retirement intent. While a TUI Tool or Turn that can execute those
+    tools is still live, `{}` means only that the ACP View detached: the Session,
+    Agent and MCP transport/child remain alive and the claim stays fenced until
+    the exact Host terminal facts settle. Retirement then waits for whole-Agent
+    quiescence, regains the true idle maintenance phase, disposes only its exact
+    Fibers in reverse order and requires the official `closeConfirmed` closure
+    and tool-name absence before releasing the reservation. The settled resources
+    are the local official provider's own requests, streams, tools and Fibers;
+    this does not promise that a remote MCP server process, its internal
+    resources or the global HTTP keepalive pool are destroyed. `close {}` never
+    claims that an owned transport or child was killed at that instant; an
+    unconfirmed terminal keeps the fence and refuses a second View on that
+    Session instead of failing open.
   - `session/close` detaches ONLY this connection's exact View/reservation: it
     never disposes, flushes or resumes the Agent/Session, so a TUI referencing
     the same Session keeps working and a later connection may resume again.
@@ -1274,7 +1279,10 @@ and mean THIS View carries no client append — never a reuse of an earlier valu
 The append is ONE ordinary (never `complete`) official section named
 `pi-tui:acp-system-prompt-append`, placed after the ordinary official sections,
 registered through the EXACT borrowed Agent's own Cordis context with
-`interpolate:false` and the official `section()` effect. Its provider contributes
+`interpolate:false` and the official `section()` effect. The Native scoped
+append uses the SAME shared primitive, section name, order and budget, so the
+official same-name registration is the only exclusivity authority across both
+ingresses; the two entries never maintain a separate S map. Its provider contributes
 ONLY while the assembly scope is that exact Agent and the registration's own
 committed View generation is current; a sibling/child scope or a retired
 generation receives nothing. Registration happens after the official

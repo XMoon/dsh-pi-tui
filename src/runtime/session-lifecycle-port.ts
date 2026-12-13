@@ -119,18 +119,37 @@ export class WorkspaceSelectionError extends Error {
   }
 }
 
+/** The CLIENT-LOCAL intent of one explicitly SELECTED Session Fork (SB-4C).
+ * `canDispatch` is a one-shot admission: it is read synchronously immediately
+ * before the real Host create/fork invocation and false means zero dispatch.
+ * It never crosses the wire and never rolls back an already dispatched fork. */
+export interface ForkSessionSelectedIntent {
+  readonly canDispatch: () => boolean
+}
+
 /** Official Host-owned fork intent. The Host chooses the child identity,
  * boundary (alpha.2: an explicit `atSeq` is the exact inclusive event cut; an
  * omitted one selects the latest completed prefix), inherited prefix, repair,
  * lineage, workspace and model / preset restoration. There is deliberately no
- * signal, seed, child id or caller-owned metadata. */
-export interface ForkSessionRequest {
-  readonly sourceSessionId: string
-  /** Canonical non-negative safe event sequence from the TUI event model.
-   * Must name an existing canonical event; the Host rejects anything else as
-   * `session/fork-unavailable` (never floors or ceils it). */
-  readonly atSeq?: number
-}
+ * signal, seed, child id or caller-owned metadata.
+ *
+ * The ORDINARY request shape is unchanged. The selected arm triggers the
+ * publication-only child-title/preflight responsibility of the Session
+ * Workspace action; it is mutually exclusive with an explicit `atSeq`. */
+export type ForkSessionRequest =
+  | {
+      readonly sourceSessionId: string
+      /** Canonical non-negative safe event sequence from the TUI event model.
+       * Must name an existing canonical event; the Host rejects anything else as
+       * `session/fork-unavailable` (never floors or ceils it). */
+      readonly atSeq?: number
+      readonly selected?: never
+    }
+  | {
+      readonly sourceSessionId: string
+      readonly atSeq?: never
+      readonly selected: ForkSessionSelectedIntent
+    }
 
 /** Host fork settlement, independent from local navigation ownership. */
 export type ForkOutcome =
@@ -168,6 +187,11 @@ export interface OpenSessionRequest {
   sessionId: string
   /** Client-local open cancellation; never serialized. */
   signal?: AbortSignal
+  /** True ONLY for a real Client reexec child restoring the confirmed exact
+   *  Session. The Daemon adapter then performs the private handoff transfer
+   *  instead of an ordinary explicit-share reservation; no public
+   *  `--session`/`-c`/`--preset` launch may set it. */
+  handoffRestore?: true
 }
 
 /** A Remote-only Client Session generation owner: one official
@@ -195,6 +219,15 @@ export interface SessionHandle {
    * exactly this Client generation on retirement; the Direct runner does not
    * take it over, and a Direct backend leaves it undefined. */
   readonly client?: ClientSessionOwner
+  /**
+   * SB-3: the OPEN OPERATION's own synchronous archive currentness read. The
+   * lifecycle adapter that admitted this open owns the exact target/transport
+   * proof behind it; the application's final commit calls this immediately
+   * before publishing the owner (a newer archived fact or a replaced
+   * generation refuses the same operation). Optional: a composition without an
+   * archive capability, and non-open handles (create/fork), omit it.
+   */
+  readonly archiveCurrent?: () => boolean
 }
 
 /** The session LIFECYCLE domain port. */

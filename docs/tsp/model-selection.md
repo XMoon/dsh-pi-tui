@@ -285,15 +285,8 @@ share the same projection; neither owns a second catalogue/writer.
 
 ## Real-pane verification
 
-Reproducible runs (headless Tern pane; not part of `pnpm test`/CI):
-
-```sh
-node scripts/tern-pane-drive.mjs scripts/tern-pane-model-ux.mjs
-node scripts/tern-pane-drive.mjs scripts/tern-pane-composer-model-quick-ux.mjs
-```
-
-The flow/subject scripts mount the PRODUCTION presenter over one official inline
-surface and send real input; list/row containment claims go through the
+For changes requiring real-pane verification, use the generic harness with a
+temporary flow against the current production presenter; list/row containment claims go through the
 visibility oracle (`scripts/tern-pane-geometry.mjs`), never a node's own rect.
 The quick-menu flow is the deliberate exception: the menu is an absolutely
 positioned child of the trigger's own container, so it is intentionally OUTSIDE

@@ -35,6 +35,7 @@
 import type { DraftFileStore } from '../../client/media/attachment/file-draft.ts'
 import type { OwnedTaskOptions } from '../../runtime/process/tasks.ts'
 import { safeErrorMessage } from '../../runtime/process/errors.ts'
+import { SessionArchivedAdmissionError } from '../session/archive-admission.ts'
 import type { DraftImageStore } from '../../client/media/image/draft-store.ts'
 import { checkImageLimits } from '../../client/media/image/intake.ts'
 import { draftHasAttachments, draftHasImages, pruneUnreferencedDraftAttachments } from '../../client/media/draft-attachments.ts'
@@ -170,6 +171,9 @@ export interface ApplicationEventsOwner {
 
 /** The narrow capabilities the A5b-5 application-event owner consumes. */
 export interface ApplicationEventsDeps {
+  /** SB-3: the Client-root archive fact for the viewer child dispatch, which
+   *  bypasses the ordinary session writer barrier. Production supplies it. */
+  readonly archiveEligibility?: (sessionId: string) => import('../../runtime/session-workspace-facts-port.ts').SessionArchiveEligibility
   /** A5b-4: the user-input workflow owner. */
   readonly submission: SubmissionController
   /** PR-Q: the application-level queued-message manager opener. The events
@@ -747,6 +751,20 @@ export function createApplicationEvents(deps: ApplicationEventsDeps): Applicatio
       if (deps.lifecycle.isCleanedUp()) return
       const app = deps.surface.app
       const viewerGeneration = app.getViewerGeneration()
+      // SB-3 authority: only a depth-1 interactive DIRECT child may submit a
+      // human prompt. Nested descendants are `readonly-nested` by the viewer
+      // admission (plan §6.10), so the prompt route cannot reach a deeper
+      // ancestor chain; the port's child+parent check therefore covers every
+      // reachable human prompt. Keep the restore path for a forged/stale submit.
+      const submittedView = deps.viewer.read()
+      if (submittedView === undefined
+        || submittedView.id !== submit.childSessionId
+        || submittedView.parentSessionId !== submit.parentSessionId
+        || submittedView.access !== 'interactive-direct-child'
+        || deps.lifecycle.currentSessionId() !== submit.parentSessionId) {
+        app.restoreSubagentDraft(submit.childSessionId, submit.text)
+        return
+      }
       // The viewer editor's text becomes the prompt's content parts at the
       // client boundary (text today; image parts join with the viewer's image
       // intake). Resolve the Web composer policy against the CHILD's activity;
@@ -790,6 +808,29 @@ export function createApplicationEvents(deps: ApplicationEventsDeps): Applicatio
           if (!deps.lifecycle.isCleanedUp()) app.restoreSubagentDraft(submit.childSessionId, text)
           return false
         }
+        // SB-3: the child steer-all mutates the CHILD's inbox, so the child's
+        // own archive admission (plus the committed parent) must hold at the
+        // writer admission — the main-surface writer section only proves the
+        // parent. The dispatch thunk below re-proves it in the same synchronous
+        // stack as each write, after all async preparation.
+        const childArchiveAdmission = (): void => {
+          const child = deps.archiveEligibility?.(submit.childSessionId) ?? 'current'
+          const parent = deps.archiveEligibility?.(submit.parentSessionId) ?? 'current'
+          const blocking = child !== 'current' ? child : parent
+          if (blocking === 'current') return
+          throw new SessionArchivedAdmissionError(
+            child === 'current' ? submit.parentSessionId : submit.childSessionId,
+            blocking,
+          )
+        }
+        // SB-3 C3: a child steer is accepted LOCAL WRITE responsibility. Take
+        // the ONE submission lease synchronously, at the same point the local
+        // submission is accepted, so an archive/detach final cut can never read
+        // "empty draft + zero outer work" while the steer is preparing or
+        // waiting for its Host settlement. It is released AFTER the real steer
+        // terminal state and its draft restore (onResult/onError), never on a
+        // timer.
+        const endClientWrite = deps.submission.beginClientWrite()
         deps.lifecycle.runOwned('subagent queue steer', () => steerAll({
           currentSubject: () => deps.subagentDelivery.queueSubjectFor(submit.childSessionId),
           currentGeneration: () => app.getViewerGeneration(),
@@ -808,12 +849,30 @@ export function createApplicationEvents(deps: ApplicationEventsDeps): Applicatio
           pendingInputReader: deps.subagentDelivery.pendingInputReader,
           writer: deps.subagentDelivery.writer,
           writerSection: deps.subagentDelivery.writerSection,
+          dispatchAdmission: childArchiveAdmission,
         }, submit.text, { draftHasPayload: false }), {
           sessionId: () => deps.subagentDelivery.queueSubjectFor(submit.childSessionId)?.session.id,
+          onResult: () => { endClientWrite() },
           onError: (error) => {
-            restoreChildDraft(submit.text)
-            if (deps.lifecycle.isCleanedUp() || app.getViewerGeneration() !== childViewerGeneration) return
-            app.notify(safeErrorMessage(error), 'error')
+            try {
+              restoreChildDraft(submit.text)
+              if (deps.lifecycle.isCleanedUp() || app.getViewerGeneration() !== childViewerGeneration) return
+              app.notify(safeErrorMessage(error), 'error')
+            } finally {
+              // The restore above IS part of this write's settlement: release
+              // only after it, so the detach final cut can never overtake it.
+              endClientWrite()
+            }
+          },
+          // runOwned routes a real cancellation EXCLUSIVELY here. The steer's
+          // cancelled branch already restored the draft; the latch keeps this
+          // idempotent. Release after the restore for the same final-cut order.
+          onCancel: () => {
+            try {
+              restoreChildDraft(submit.text)
+            } finally {
+              endClientWrite()
+            }
           },
         })
         return
@@ -824,7 +883,31 @@ export function createApplicationEvents(deps: ApplicationEventsDeps): Applicatio
         delivery,
         content: [{ type: 'text', text: submit.text }],
       }
+      // SB-3: the viewed child's own archive posture (and its real immediate
+      // ancestor) gates this dispatch; an archived/unknown target keeps the
+      // exact child draft and dispatches nothing. The rejection carries the
+      // REAL archive view so the ONE settlement notice never reports an
+      // unprovable state as archived.
+      const childArchive = deps.archiveEligibility?.(submit.childSessionId) ?? 'current'
+      const parentArchive = deps.archiveEligibility?.(submit.parentSessionId) ?? 'current'
+      const blockingArchive = childArchive !== 'current' ? childArchive : parentArchive
+      if (blockingArchive !== 'current') {
+        deps.viewer.settleSubmit(
+          request,
+          submit.text,
+          { kind: 'rejected', reason: { kind: 'archived', reason: blockingArchive } },
+          viewerGeneration,
+        )
+        return
+      }
       const promptViewerAbort = deps.viewer.followUpSignal()
+      // SB-3 C3: the follow-up is accepted LOCAL WRITE responsibility. The
+      // lease is taken synchronously here and released only AFTER the official
+      // prompt settlement AND its draft restore/settlement (onResult), or after
+      // the failure restore (onError) — never when the editor happens to look
+      // empty. The adapter keeps its own child+parent archive admission at the
+      // dispatch cut; this lease covers the async prepare/hold window.
+      const endClientWrite = deps.submission.beginClientWrite()
       deps.lifecycle.runOwned('subagent prompt', () => deps.subagentDelivery.subagent.prompt(request, {
         // The caller signal owns lookup/materialization/admission only until
         // inbox acceptance (the official prompt contract): a TUI cleanup / exit,
@@ -849,13 +932,40 @@ export function createApplicationEvents(deps: ApplicationEventsDeps): Applicatio
         clientTimeZone: () => clientTimeZone(),
       }), {
         sessionId: () => deps.lifecycle.liveAgent()?.session.id,
-        onResult: (outcome) => deps.viewer.settleSubmit(request, submit.text, outcome, viewerGeneration),
-        onError: (error) => deps.viewer.settleSubmit(
-          request,
-          submit.text,
-          { kind: 'rejected', reason: { kind: 'error', message: safeErrorMessage(error) } },
-          viewerGeneration,
-        ),
+        onResult: (outcome) => {
+          try {
+            deps.viewer.settleSubmit(request, submit.text, outcome, viewerGeneration)
+          } finally {
+            endClientWrite()
+          }
+        },
+        onError: (error) => {
+          try {
+            deps.viewer.settleSubmit(
+              request,
+              submit.text,
+              { kind: 'rejected', reason: { kind: 'error', message: safeErrorMessage(error) } },
+              viewerGeneration,
+            )
+          } finally {
+            endClientWrite()
+          }
+        },
+        // The same terminal ownership for a real cancellation: the viewer
+        // follow-up never reached acceptance, so settle the pending submit
+        // and only then release the local-write lease.
+        onCancel: (error) => {
+          try {
+            deps.viewer.settleSubmit(
+              request,
+              submit.text,
+              { kind: 'rejected', reason: { kind: 'error', message: safeErrorMessage(error) } },
+              viewerGeneration,
+            )
+          } finally {
+            endClientWrite()
+          }
+        },
       })
     },
   }

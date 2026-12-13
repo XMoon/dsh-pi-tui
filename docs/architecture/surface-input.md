@@ -413,8 +413,8 @@ large tree is made when the work does not finish in time.
 
 Authority: `src/runtime/direct/file-completion/host-discovery.ts`,
 `src/app/host/features/file-reference.ts` and the private
-`piTuiFileReferences` contract. Proof: `test/client/host-file-port.test.ts`,
-`test/runtime/remote/remote-host-file-port.test.ts`.
+`piTuiFileReferences` contract. Proof: `test/client/host-file-port.vitest.ts`,
+`test/runtime/remote/remote-host-file-port.vitest.ts`.
 
 ## `!` / `!!` shell input
 
@@ -465,7 +465,7 @@ Authority: `src/runtime/direct/file-completion/host-discovery.ts`,
   bypass. The Client never spawns the command or supplies Host environment
   facts; on the Remote path, the Owner-only Host admission requires the exact
   live Session named by the request, and an unknown or mismatched Session fails
-  closed before execution. Direct remains the production default and serves this
+  closed before execution. Direct serves this
   contract in-process; Remote is the split-process transport of the same
   contract, including the Windows Split Host on the supported native-x64 daemon
   domain. The Windows Remote layer executes the command in the Host environment

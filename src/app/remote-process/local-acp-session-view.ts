@@ -110,8 +110,14 @@ import {
   AcpScopedMcpError,
   parseAcpMcpServers,
   type AcpScopedMcpCurrentness,
-  type AcpScopedMcpLease,
 } from './local-acp-scoped-mcp.ts'
+import {
+  MAX_SCOPED_SYSTEM_PROMPT_APPEND_BYTES as MAX_SYSTEM_PROMPT_APPEND_BYTES,
+  SCOPED_SYSTEM_PROMPT_APPEND_SECTION_NAME as ACP_SYSTEM_PROMPT_SECTION_NAME,
+  SCOPED_SYSTEM_PROMPT_APPEND_SECTION_ORDER as ACP_SYSTEM_PROMPT_SECTION_ORDER,
+  ScopedSystemPromptAppendError as AcpSystemPromptAppendError,
+  type ScopedMcpReservation,
+} from './local-scoped-contributions.ts'
 import {
   AcpProjectionError,
   assertFileBudget,
@@ -339,19 +345,20 @@ export interface HostAcpSessionAccess {
    */
   observePromptFacts(listener: AcpPromptFactListener): () => void
   /**
-   * Mount one standard ACP stdio/HTTP MCP declaration list on the exact Agent. The
-   * returned lease is owned by the caller; `stillCurrent` is re-checked after
-   * every asynchronous Host step.
+   * Reserve the exact Agent's ONE shared MCP set synchronously, before any
+   * await. A reservation owned by ANY ingress (ACP or Native) refuses this
+   * request; the returned reservation owns the mount settlement and the real
+   * retirement terminal.
    */
-  mountScopedMcp(
+  reserveScopedMcp(
     agent: LiveAgentViewIdentity,
     session: object,
     servers: readonly unknown[],
     stillCurrent: () => AcpScopedMcpCurrentness,
     signal?: AbortSignal,
-  ): Promise<AcpScopedMcpLease | undefined>
-  /** Request the ONE singleflight retirement of an exact scoped MCP lease. */
-  requestRetireScopedMcp(lease: AcpScopedMcpLease): Promise<void>
+  ): ScopedMcpReservation
+  /** Submit the ONE retirement intent and await its real confirmed terminal. */
+  requestRetireScopedMcp(reservation: ScopedMcpReservation): Promise<void>
   /** Read the complete standard config-option state of one exact attached Agent. */
   modelOptions(agent: LiveAgentViewIdentity, session: object): Promise<SessionConfigOption[]>
   /**
@@ -682,38 +689,18 @@ export class LocalAcpViewError extends Error {
  * Host registers in the exact Agent's Cordis scope. It is deliberately a
  * normal (never `complete`) section: the official composition keeps final text
  * authority, and a complete/custom persona may legally suppress the append.
+ *
+ * The section identity/budget and classified error live in the shared
+ * Host-entry scoped-contribution module so ACP and Native append requests use
+ * the SAME official same-section authority.
  */
-export const ACP_SYSTEM_PROMPT_SECTION_NAME = 'pi-tui:acp-system-prompt-append'
-
-/**
- * The fixed placement after the ordinary official instruction sections and
- * before the structured/harness-source tail. The numeric value is product
- * placement, not a durable external contract; the section stays ORDINARY.
- */
-export const ACP_SYSTEM_PROMPT_SECTION_ORDER = 9950
-
-/**
- * The ONE committed per-View append budget: the exact UTF-8 bytes of the
- * literal section text including the two-newline separators between blocks.
- * The ACP input frame keeps its own legacy bound; this budget only stops an
- * unbounded extra concatenation and never widens the transport frame.
- */
-export const MAX_SYSTEM_PROMPT_APPEND_BYTES = 1024 * 1024
-
-/**
- * One classified failure of the narrow Host system-prompt seam. The View maps
- * it to its stable ACP error classes; the Host never returns a prompt/error
- * text (or any client content) through it.
- */
-export class AcpSystemPromptAppendError extends Error {
-  readonly kind: 'unavailable' | 'registration-failed' | 'stale'
-
-  constructor(kind: 'unavailable' | 'registration-failed' | 'stale', message: string) {
-    super(message)
-    this.name = 'AcpSystemPromptAppendError'
-    this.kind = kind
-  }
+export {
+  ACP_SYSTEM_PROMPT_SECTION_NAME,
+  ACP_SYSTEM_PROMPT_SECTION_ORDER,
+  AcpSystemPromptAppendError,
+  MAX_SYSTEM_PROMPT_APPEND_BYTES,
 }
+export type { ScopedMcpReservation }
 
 /**
  * The minimal `session/new` request facts this module validates. A non-null
@@ -1217,10 +1204,12 @@ interface ViewClaim {
   mcpMountPending?: boolean
   /** Cancels a pending MCP Fiber startup on Close/EOF/Off/Agent disposal. */
   mcpMountAbort?: AbortController
-  /** The ONE exact Agent-scoped MCP lease this claim owns. */
-  mcpLease?: AcpScopedMcpLease
+  /** The ONE exact Agent-scoped MCP reservation this claim holds. */
+  mcpLease?: ScopedMcpReservation
   /** Close/EOF/Off committed the retirement intent for `mcpLease`. */
   mcpRetireRequested?: boolean
+  /** The ONE detached watcher awaiting this claim's confirmed MCP terminal. */
+  mcpRetireWatching?: boolean
   /**
    * The ONE transient config notification sink of this claim's connection. It
    * carries no policy fact and dies with the claim; an absent callback (or a
@@ -3577,24 +3566,23 @@ export class AcpSessionViewRegistry implements AcpPromptFactListener {
       if (signal.aborted) mountAbort.abort()
       else signal.addEventListener('abort', forwardAbort, { once: true })
     }
-    let lease: AcpScopedMcpLease | undefined
+    const clearPending = (): void => {
+      claim.mcpMountPending = false
+      claim.mcpMountAbort = undefined
+      signal?.removeEventListener('abort', forwardAbort)
+    }
+    let reservation: ScopedMcpReservation
     try {
-      lease = await access.mountScopedMcp(agent, agent.session, servers, () => {
+      // The shared owner reserves synchronously BEFORE any await. The View keeps
+      // the exact reservation reference for the whole pending window, so a
+      // late mount failure/success always retires the SAME responsibility.
+      reservation = access.reserveScopedMcp(agent, agent.session, servers, () => {
         if (signal?.aborted === true || mountAbort.signal.aborted) return 'stale'
         return this.isMcpAdmissionCurrent(state, op, claim, agent) ? 'current' : 'stale'
       }, mountAbort.signal)
     } catch (error) {
-      claim.mcpMountPending = false
-      claim.mcpMountAbort = undefined
-      signal?.removeEventListener('abort', forwardAbort)
-      if (error instanceof AcpScopedMcpError) {
-        if (error.lease !== undefined) {
-          claim.mcpLease = error.lease
-          this.requestMcpRetire(claim, access)
-          claim.detachedWithFence = true
-        }
-        throw mapScopedMcpError(error, claim.sessionId)
-      }
+      clearPending()
+      if (error instanceof AcpScopedMcpError) throw mapScopedMcpError(error, claim.sessionId)
       throw new LocalAcpViewError(
         'LOCAL_ACP_MCP_START_FAILED',
         'the scoped MCP server could not be started',
@@ -3602,10 +3590,16 @@ export class AcpSessionViewRegistry implements AcpPromptFactListener {
         { sessionId: claim.sessionId },
       )
     }
-    claim.mcpMountPending = false
-    claim.mcpMountAbort = undefined
-    signal?.removeEventListener('abort', forwardAbort)
-    if (lease === undefined) {
+    claim.mcpLease = reservation
+    try {
+      await reservation.ready
+    } catch (error) {
+      clearPending()
+      // The shared owner retains any real residual (an unconfirmed rollback is
+      // NOT clean). Submit the retirement intent and keep the claim fenced; a
+      // confirmed terminal clears the reservation through requestMcpRetire.
+      this.requestMcpRetire(claim, access)
+      if (error instanceof AcpScopedMcpError) throw mapScopedMcpError(error, claim.sessionId)
       throw new LocalAcpViewError(
         'LOCAL_ACP_MCP_START_FAILED',
         'the scoped MCP server could not be started',
@@ -3613,7 +3607,7 @@ export class AcpSessionViewRegistry implements AcpPromptFactListener {
         { sessionId: claim.sessionId },
       )
     }
-    claim.mcpLease = lease
+    clearPending()
     if (claim.mcpRetireRequested === true || !this.isMcpAdmissionCurrent(state, op, claim, agent)) {
       this.requestMcpRetire(claim, access)
       throw new LocalAcpViewError(
@@ -3626,25 +3620,20 @@ export class AcpSessionViewRegistry implements AcpPromptFactListener {
   }
 
   /**
-   * Start the ONE singleflight retirement of this claim's exact lease. The
-   * claim stays reserved/fenced until the official Fiber closure and tool
-   * absence are confirmed; a failed cleanup keeps the lease instead of
-   * allowing a second View to reuse the Session.
+   * Submit this claim's ONE retirement intent to the shared owner and release
+   * the claim only after the owner confirms the real terminal facts. A failed
+   * cleanup keeps the reservation and the claim fenced; the owner's later real
+   * terminal event (Agent disposal / post-driver shutdown) resolves it.
    */
   private requestMcpRetire(claim: ViewClaim, access: HostAcpSessionAccess): void {
-    const lease = claim.mcpLease
-    if (lease === undefined) return
-    if (claim.mcpRetireRequested === true && lease.retirePromise !== undefined) return
+    const reservation = claim.mcpLease
+    if (reservation === undefined || claim.mcpRetireWatching === true) return
     claim.mcpRetireRequested = true
+    claim.mcpRetireWatching = true
+    reservation.retire()
     runDetached('local acp: scoped MCP retirement', async () => {
-      try {
-        await access.requestRetireScopedMcp(lease)
-      } catch (error) {
-        const code = error instanceof AcpScopedMcpError ? error.code : 'CLEANUP_UNCONFIRMED'
-        this.diag.warn('local-acp.mcp-retire-unconfirmed', { code })
-        return
-      }
-      if (claim.mcpLease !== lease) return
+      await access.requestRetireScopedMcp(reservation)
+      if (claim.mcpLease !== reservation) return
       claim.mcpLease = undefined
       if (claim.mcpMountPending === true) return
       if (this.claims.get(claim.sessionId) !== claim) return
@@ -6643,6 +6632,10 @@ export class AcpSessionViewRegistry implements AcpPromptFactListener {
       if (claim.mcpMountPending === true) {
         claim.mcpRetireRequested = true
         claim.mcpMountAbort?.abort()
+        // The reservation already exists (reserve is synchronous). Start the
+        // ONE detached watcher now; the pending admission's late failure or
+        // success rejoins the SAME reservation, never a second owner.
+        if (claim.mcpLease !== undefined && bound !== undefined) this.requestMcpRetire(claim, bound)
         claim.detachedWithFence = true
         continue
       }

@@ -63,7 +63,7 @@ export interface ArtifactsCommandDeps {
   registerTuiCommand: RegisterTuiCommand
   detach: DetachTaskLike
   /**
-   * PR4-B2-A: the TSP-only CONFIRMED-SUCCESS notice (a no-op wherever a PiTui
+   * PR4-B2-A: the card-less CONFIRMED-SUCCESS notice (a no-op wherever a PiTui
    * command card already presents the outcome). Only `/copy` uses it; the
    * attachment/export/transcript routes are unchanged.
    */

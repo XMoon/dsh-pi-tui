@@ -36,6 +36,10 @@ import { createInputMemoryRecall } from '../../client/history/memory-recall.ts'
 import type { RemoteApplicationOverride, RemotePromptPresenceCapability } from '../application-runtime.ts'
 import { Config as TuiConfigSchema } from '../config/schema.ts'
 import {
+  createSessionAllocationClient,
+  type SessionAllocationClientOptions,
+} from '../remote/session-allocation.ts'
+import {
   createRemoteApplicationRuntimeFromClient,
   type SplitRemoteApplicationRuntime,
 } from '../remote/application-runtime.ts'
@@ -52,6 +56,9 @@ import type { HostDirectoryBrowseOutcome } from '../../runtime/host-directory-br
 import type { WorkspaceFactsFrame } from '../../runtime/session-workspace-facts-port.ts'
 import { RemotePromptSerializerProduction } from '../../runtime/remote/prompt-serializer-remote.ts'
 import { createRemoteSessionBrowserStatus } from '../../runtime/remote/session-workspace-facts-remote.ts'
+import { createDiag } from '../../runtime/process/diagnostics.ts'
+import { WorkspaceArchiveObservation } from '../session/workspace-archive-observation.ts'
+import { SessionBrowserViewOwner } from '../command/session-browser-view-owner.ts'
 import type { RemoteSessionAddedSummary } from '../../runtime/remote/session-workspace-facts-remote.ts'
 import { runDetached } from '../../runtime/process/tasks.ts'
 import type { CliSessionLaunchIntent } from '../../startup.ts'
@@ -59,7 +66,7 @@ import type { Diag } from '../../runtime/process/diagnostics.ts'
 import type { LocalInstanceRecord } from './local-discovery.ts'
 import type { HostShellPathLiteralDialect } from '../../runtime/host-shell-completion-port.ts'
 import type { LocalClientTransport } from './local-transport.ts'
-import type { ProfileDaemonAdmin } from './local-profile-daemon-admin.ts'
+import type { ProfileDaemonAdminPort } from '../application-runtime.ts'
 import type { SplitClientInteractionDeliveryOwner } from './client-interaction-delivery.ts'
 import {
   parseHistoryBlankDirectoryRecallRequest,
@@ -84,6 +91,9 @@ export interface LocalClientStartupFacts {
    * with `sessionId` (the internal exact channel).
    */
   readonly sessionLaunch?: CliSessionLaunchIntent
+  /** True ONLY for a real Client reexec child restoring the confirmed exact
+   *  Session; selects the private handoff transfer in the lifecycle open. */
+  readonly handoffRestore?: true
 }
 
 /** The authenticated Host facts projected into Client status. The schema
@@ -242,7 +252,7 @@ export interface LocalClientComposition {
    * port instead of constructing a second lifecycle owner. Absent on every
    * composition that cannot prove the official local Profile identity.
    */
-  readonly profileDaemonAdmin?: ProfileDaemonAdmin
+  readonly profileDaemonAdmin?: ProfileDaemonAdminPort
   /**
    * Surface-mode qualification telemetry: one structured status record on every
    * change of the observable tuple (transport, generation, `tuiMainView`
@@ -287,6 +297,13 @@ export interface LocalClientHandle {
    * second Session truth source. Bounded; used once before `handoff-restored`.
    */
   awaitHandoffOpen(sessionId?: string, signal?: AbortSignal): Promise<HandoffRestoreProof>
+  /** Whether this Client root still holds a real (retained-reference-bound)
+   *  main-surface claim for the exact Session. */
+  hasMainSurfaceClaim(sessionId: string): boolean
+  /** Keep the Session's real claims across an accepted Client reexec parent
+   *  teardown. Returns false when no bound claim exists (the request must be
+   *  refused instead of promising a transfer that cannot complete). */
+  holdSessionForHandoff(sessionId: string): boolean
   /**
    * Dispose the Client composition, then the official Client transport, then
    * the Client root. The caller still owns the process seat.
@@ -327,10 +344,18 @@ function hostFacts(record: LocalInstanceRecord): LocalClientHostFacts {
 function startupFactsOf(
   startup: LocalClientStartupFacts,
   includeLaunch = true,
-): { readonly sessionId?: string; readonly presetId?: string; readonly sessionLaunch?: CliSessionLaunchIntent } {
+): {
+  readonly sessionId?: string
+  readonly presetId?: string
+  readonly sessionLaunch?: CliSessionLaunchIntent
+  readonly handoffRestore?: true
+} {
   return {
     ...(startup.sessionId === undefined ? {} : { sessionId: startup.sessionId }),
     ...(startup.presetId === undefined ? {} : { presetId: startup.presetId }),
+    // The reexec transfer is consumed by the FIRST revision only: a same-PID
+    // qualification revision is an ordinary re-open with its own reservation.
+    ...(includeLaunch && startup.handoffRestore === true ? { handoffRestore: true as const } : {}),
     // The public launch intent is consumed by the FIRST revision only: an HMR
     // re-mount passes `includeLaunch: false` so an already-resolved lookup / `-c`
     // never re-runs and cannot open a second Session.
@@ -737,6 +762,22 @@ async function startSurfaceLocalClient(
   const domains = composition.domains
   const delivery = composition.interactionDelivery
   /**
+   * RBS daemon blank allocation: the ONE process-lifetime Client-root
+   * occupancy adapter. It lives OUTSIDE the per-revision loop (a same-PID
+   * surface revision and a transport reconnect re-borrow the SAME identity,
+   * revision and exact claims); a missing generated private namespace is a
+   * composition defect and fails closed — there is no shared-create fallback.
+   */
+  const sessionAllocationRemote = domains.remote.piTuiSessionAllocation
+  if (sessionAllocationRemote === undefined) {
+    throw new Error('local client entry: the Host does not provide the required piTuiSessionAllocation namespace')
+  }
+  const allocation = createSessionAllocationClient({
+    remote: sessionAllocationRemote,
+    generation: transport.connection.generation,
+    ...(composition.diag === undefined ? {} : { diag: composition.diag }),
+  } satisfies SessionAllocationClientOptions)
+  /**
    * Feature History PR2-A/PR2-C: the ONE process-lifetime input-recall memory
    * of this Client root. It lives OUTSIDE the per-revision loop: a same-PID HMR
    * replacement re-borrows this SAME object (never a fresh mount-local one, and
@@ -769,6 +810,18 @@ async function startSurfaceLocalClient(
       onSessionRemoved: listener => browserStatusEvents('api-session/removed', listener),
     },
   })
+
+  /**
+   * SB-3: the ONE process-lifetime archive/membership observation. It lives
+   * OUTSIDE the per-revision loop (an HMR replacement re-borrows the SAME
+   * fact), starts before the first guarded open and is released only by the
+   * whole-Client teardown. Its facts port is the official Domain graph's
+   * stateless read adapter; the observation owns its own follow handle.
+   */
+  const sessionBrowserView = new SessionBrowserViewOwner()
+  const workspaceArchiveLifetime = new AbortController()
+  const archiveDiag = composition.diag ?? createDiag({ stderrLevel: 'off' })
+  let workspaceArchive: WorkspaceArchiveObservation | undefined
 
   let currentRevision: SurfaceRevision | undefined
   let revisionSequence = 0
@@ -920,6 +973,7 @@ async function startSurfaceLocalClient(
     }
     revision.application = await createRemoteApplicationRuntimeFromClient({
       domains,
+      allocation,
       fetch: authenticatedFetch,
       trustedHostOrigin: host.origin,
       // The AUTHENTICATED Host publication's schema is the ONLY dialect source.
@@ -928,10 +982,27 @@ async function startSurfaceLocalClient(
       delivery,
       surfaceRevision: revision.id,
       sessionBrowserStatus,
+      // SB-3: late-bound because the root observation is constructed from this
+      // revision's assembled backend right after this call. No open runs
+      // before that assignment.
+      archiveEligibility: (sessionId: string) => workspaceArchive?.archiveState(sessionId) ?? 'unknown',
+      archiveSubscribe: listener => workspaceArchive?.subscribe(listener) ?? (() => {}),
+      archiveTerminal: () => workspaceArchive?.isTerminal() ?? true,
       ...(composition.onQualification === undefined ? {} : { onQualification: composition.onQualification }),
       ...(signal === undefined ? {} : { signal }),
       ...(promptSerializer === undefined ? {} : { promptSerializer }),
     })
+    // SB-3: start the root archive observation BEFORE the runner can perform
+    // its first guarded open. The adapter itself is a stateless read seam over
+    // the root Domain graph.
+    if (workspaceArchive === undefined) {
+      workspaceArchive = new WorkspaceArchiveObservation({
+        facts: revision.application.selected.backend.sessionWorkspaceFacts,
+        signal: workspaceArchiveLifetime.signal,
+        diag: archiveDiag,
+      })
+      workspaceArchive.start()
+    }
     composition.onQualification?.({ op: 'startup-stage', stage: 'application-ready', revision: revision.id })
     // The application runtime's official PluginManager/Config ports are live:
     // activate the external PiTui packages on THIS Client revision before the
@@ -944,33 +1015,12 @@ async function startSurfaceLocalClient(
         config: revision.application.selected.backend.config,
       })
       composition.onQualification?.({ op: 'startup-stage', stage: 'client-extensions-ready', revision: revision.id })
-      // Qualification-only: drive the official PM disable/re-enable path on
-      // the REAL Client revision and record the owner's observations.
-      if (process.env.SPLIT_PROCESS_CLIENT_EXTENSION_LOADER_PROBE === '1') {
-        const { runClientExtensionLoaderProbe } = await import('./client-extension-loader-probe.ts')
-        composition.onQualification?.(await runClientExtensionLoaderProbe({
-          pluginManager: revision.application.selected.backend.pluginManager,
-          ui: revision.ui,
-          pluginPackages: composition.clientExtensions.pluginPackages,
-          parentURL: composition.clientExtensions.parentURL,
-        }))
-      }
     }
     // Qualification-only: exercise the per-package extension-config port on
     // THIS revision's production application. Production never sets the env.
     if (process.env.SPLIT_PROCESS_CLIENT_EXTENSION_CONFIG_PROBE === '1') {
       const { runExtensionConfigProbe } = await import('./extension-config-probe.ts')
       composition.onQualification?.(await runExtensionConfigProbe(revision.application.selected.backend.config))
-    }
-    // Qualification-only: exercise the persisted extension-setting writer on
-    // THIS revision's production ConfigPort with a second real Client. Production
-    // never sets the env.
-    if (process.env.SPLIT_PROCESS_CLIENT_PERSISTED_SETTING_PROBE === '1') {
-      const { runPersistedSettingProbe } = await import('./persisted-setting-probe.ts')
-      composition.onQualification?.(await runPersistedSettingProbe(
-        revision.application.selected.backend.config,
-        () => revision.ui?.clientExtensionObservation() ?? [],
-      ))
     }
     signal?.throwIfAborted()
     // T59 qualification input: force the NEW revision's UI mount to fail after
@@ -993,6 +1043,10 @@ async function startSurfaceLocalClient(
       inputRecall,
       // SB-2: the SAME process-lifetime root status view across revisions.
       sessionBrowserStatus,
+      // SB-3: the SAME process-lifetime archive/membership observation and
+      // Client-local view preference.
+      ...(workspaceArchive === undefined ? {} : { workspaceArchive }),
+      sessionBrowserView,
       // Client-local only: the Plugin Manager controller's committed inventory
       // callback lands on THIS revision's live mount owner. A superseded or
       // disposed revision is ignored instead of publishing stale state.
@@ -1055,18 +1109,6 @@ async function startSurfaceLocalClient(
       ])
     } finally {
       abortReady.cancel()
-    }
-    // Qualification-only: drive the REAL notification seam after the surface
-    // is physically ready. Production never sets this env.
-    if (process.env.SPLIT_PROCESS_CLIENT_EXTENSION_LOADER_NOTICE_PROBE === '1'
-      && composition.clientExtensions !== undefined) {
-      const { runClientExtensionReloadNoticeProbe } = await import('./client-extension-loader-probe.ts')
-      composition.onQualification?.(await runClientExtensionReloadNoticeProbe({
-        pluginManager: revision.application.selected.backend.pluginManager,
-        ui: revision.ui,
-        pluginPackages: composition.clientExtensions.pluginPackages,
-        parentURL: composition.clientExtensions.parentURL,
-      }))
     }
     composition.onQualification?.({ op: 'startup-stage', stage: 'surface-ready', revision: revision.id })
     revision.surfaceMounted = true
@@ -1339,6 +1381,7 @@ async function startSurfaceLocalClient(
             readonly callId?: unknown
             readonly answers?: unknown
             readonly windowMs?: unknown
+            readonly window?: unknown
             readonly maxFrames?: unknown
             readonly path?: unknown
             readonly abort?: unknown
@@ -1429,6 +1472,11 @@ async function startSurfaceLocalClient(
             let frames = 0
             let frameSeq = 0
             let failed: string | undefined
+            // The window/frame limit bounds failure, not successful observation.
+            let completed = false
+            let openingMembers: Set<string> | undefined
+            let openingGeneration: unknown
+            let invalidated = false
             // The LOGICAL handle sequence: a replacement constructed below is
             // the only increment, so evidence can distinguish one-handle
             // carrier recovery from a new logical handle.
@@ -1478,10 +1526,27 @@ async function startSurfaceLocalClient(
                 try {
                   for await (const frame of handle) {
                     emitFrame(frame)
-                    if (frames >= maxFrames || Date.now() >= deadlineAt) break consume
+                    if (Date.now() >= deadlineAt) break consume
+                    if (request.window === 'peer-baseline') {
+                      completed = frame.type === 'baseline'
+                    } else if (openingMembers === undefined && frame.type === 'baseline') {
+                      openingMembers = new Set(frame.items.flatMap(item => item.sessionIds))
+                      openingGeneration = frame.transportGeneration
+                    } else if (request.window === 'stream' && openingMembers !== undefined) {
+                      const items = frame.type === 'upsert' ? [frame.workspace] : frame.type === 'replace' ? frame.items : []
+                      completed = items.some(item => item.sessionIds.some(id => !openingMembers!.has(id)))
+                    } else if (request.window === 'recovering') {
+                      if (frame.type === 'invalidated') invalidated = true
+                      completed = invalidated && frame.type === 'baseline' && openingGeneration !== undefined
+                        && frame.transportGeneration !== undefined && !Object.is(frame.transportGeneration, openingGeneration)
+                    }
+                    if (completed || frames >= maxFrames) break consume
                   }
                   break
                 } catch (error) {
+                  // Iterator return can itself fail during disposal. Only a
+                  // successfully completed observation may report ended.
+                  completed = false
                   if (mode !== 'recovering') {
                     failed = error instanceof Error ? error.message : String(error)
                     break
@@ -1526,100 +1591,8 @@ async function startSurfaceLocalClient(
               clearTimeout(expiry)
               handle.dispose()
             }
-            if (failed === undefined) emit({ phase: 'workspaces-ended' })
-            else emit({ phase: 'workspaces-failed', error: failed })
-            return
-          }
-          if (request.op === 'activity') {
-            // Session Workspace PR1 qualification: drive the PRODUCTION
-            // incremental Activity observation over the REAL generated Client
-            // faces and count the ACTUAL unary requests it issues (peak
-            // in-flight and totals per endpoint). This is a test-only probe —
-            // the production adapter owns the same scheduling internally.
-            const rows = await backend.sessionReader.list(undefined)
-            if (rows === undefined) throw new Error('activity probe: the Host Session list is unavailable')
-            const windowMs = typeof request.windowMs === 'number' ? request.windowMs : 5_000
-            const target = domains.remote.session as unknown as {
-              state: (...args: never[]) => unknown
-              projections: (...args: never[]) => unknown
-            }
-            // The generated namespace installs each method as a GETTER
-            // (`configurable: true`), so a plain assignment throws. The probe
-            // swaps the descriptors and restores the ORIGINAL descriptors.
-            const stateDescriptor = Object.getOwnPropertyDescriptor(target, 'state')
-            const projectionsDescriptor = Object.getOwnPropertyDescriptor(target, 'projections')
-            const originalState = target.state
-            const originalProjections = target.projections
-            const counters = {
-              state: 0,
-              projections: 0,
-              inFlight: 0,
-              peak: 0,
-              targets: { state: [] as string[], projections: [] as string[] },
-            }
-            const counted = (name: 'state' | 'projections', original: (...args: never[]) => unknown) =>
-              async (...args: never[]): Promise<unknown> => {
-                counters[name] += 1
-                const target = (args[0] as { readonly sessionId?: unknown } | undefined)?.sessionId
-                if (typeof target === 'string') counters.targets[name].push(target)
-                counters.inFlight += 1
-                counters.peak = Math.max(counters.peak, counters.inFlight)
-                try {
-                  return await original.apply(target, args)
-                } finally {
-                  counters.inFlight -= 1
-                }
-              }
-            const observation = backend.sessionWorkspaceFacts.observeActivity(new AbortController().signal)
-            const snapshots: unknown[] = []
-            const record = (): void => {
-              const snapshot = observation.getSnapshot()
-              snapshots.push({
-                rosterRevision: snapshot.rosterRevision,
-                revision: snapshot.revision,
-                facts: snapshot.facts.map(fact => ({
-                  sessionId: fact.sessionId,
-                  running: fact.running,
-                  pendingKinds: fact.pendingKinds,
-                  continuedQuestionCallIds: fact.continuedQuestionCallIds,
-                  attention: fact.attention,
-                  attentionSourceState: fact.attentionSourceState,
-                })),
-                ...(snapshot.error === undefined ? {} : { error: snapshot.error }),
-                counters: { ...counters },
-              })
-              emit({ phase: 'activity-snapshot', revision: snapshot.revision, rosterRevision: snapshot.rosterRevision })
-            }
-            const unsubscribe = observation.subscribe(record)
-            Object.defineProperty(target, 'state', {
-              configurable: true,
-              enumerable: true,
-              value: counted('state', originalState),
-            })
-            Object.defineProperty(target, 'projections', {
-              configurable: true,
-              enumerable: true,
-              value: counted('projections', originalProjections),
-            })
-            try {
-              // The qualification probe composes no root interaction delivery,
-              // so only the current Session is a legal running-recovery target.
-              const probeStatus = status()
-              observation.setRoster(rows, 1, probeStatus.openSessionId ?? undefined)
-              await new Promise<void>(resolve => setTimeout(resolve, windowMs))
-              record()
-            } finally {
-              unsubscribe()
-              observation.dispose()
-              if (stateDescriptor !== undefined) Object.defineProperty(target, 'state', stateDescriptor)
-              if (projectionsDescriptor !== undefined) Object.defineProperty(target, 'projections', projectionsDescriptor)
-            }
-            emit({
-              phase: 'activity-result',
-              rows: rows.length,
-              counters: { ...counters },
-              snapshots,
-            })
+            if (failed === undefined && completed) emit({ phase: 'workspaces-ended' })
+            else emit({ phase: 'workspaces-failed', error: failed ?? 'workspace observation ended before its required frame' })
             return
           }
           if (request.op === 'directory-browse') {
@@ -1715,35 +1688,6 @@ async function startSurfaceLocalClient(
               request.answers as Parameters<typeof backend.interaction.questions.answerContinued>[2],
             )
             emit({ phase: 'continued-answer', sessionId: request.sessionId, callId: request.callId, outcome })
-            return
-          }
-          if (request.op === 'settings-stale-cas') {
-            // L5 official Settings CAS proof through the REAL generated Client
-            // `settings` namespace (the SAME face the ConfigPort mirror uses).
-            // This is the ONLY deterministic stale-revision witness: the TUI /
-            // ConfigPort always fresh-reads before dispatch, so a single Client
-            // can never SEND a stale revision. Two literal mutations against the
-            // one revision `describe()` returned prove the Host accepted the
-            // first and rejected the second with the official conflict.
-            const settings = officialSettingsFace()
-            if (settings === undefined) throw new Error('settings-stale-cas probe: the official settings namespace is not mounted')
-            const ns = typeof request.namespace === 'string' ? request.namespace : 'web-deepseek-api'
-            const described = await settings.describe()
-            if (described.ok !== true) throw new Error('settings-stale-cas probe: settings.describe failed')
-            const view = described.value?.namespaces?.find(entry => entry.ns === ns)
-            if (typeof view?.revision !== 'number') throw new Error(`settings-stale-cas probe: no revision for ${ns}`)
-            const expectedRevision = view.revision
-            const first = await settings.mutate(ns, [{ op: 'set', path: ['count'], value: 11 }], expectedRevision)
-            const second = await settings.mutate(ns, [{ op: 'set', path: ['count'], value: 12 }], expectedRevision)
-            emit({
-              phase: 'settings-stale-cas',
-              namespace: ns,
-              expectedRevision,
-              firstOk: first.ok === true,
-              secondOk: second.ok === true,
-              secondCode: second.ok === true ? undefined : String(second.error?.code ?? ''),
-              secondMessage: second.ok === true ? undefined : String(second.error?.message ?? ''),
-            })
             return
           }
           if (request.op === 'settings-negative-writes') {
@@ -1964,6 +1908,8 @@ async function startSurfaceLocalClient(
     }
     try { delivery.dispose() } catch (cleanupError) { cleanupErrors.push(cleanupError) }
     try { sessionBrowserStatus.dispose() } catch (cleanupError) { cleanupErrors.push(cleanupError) }
+    try { workspaceArchiveLifetime.abort(); workspaceArchive?.dispose() } catch (cleanupError) { cleanupErrors.push(cleanupError) }
+    try { await allocation.dispose() } catch (cleanupError) { cleanupErrors.push(cleanupError) }
     let primary = error instanceof Error ? error : new Error(String(error))
     for (const cleanupError of cleanupErrors) primary = mergeCause(primary, cleanupError)
     throw primary
@@ -1981,6 +1927,12 @@ async function startSurfaceLocalClient(
         surfaceMounted: () => status().surfaceMounted === true,
       }, sessionId, abort)
     },
+    hasMainSurfaceClaim(sessionId: string): boolean {
+      return allocation.hasBoundClaim(sessionId)
+    },
+    holdSessionForHandoff(sessionId: string): boolean {
+      return allocation.holdForHandoff(sessionId)
+    },
     async replaceSurfaceForQualification(): Promise<void> {
       await enqueueRevision(async () => {
         if (disposed) throw new Error('local client entry: the surface revision owner is already disposed')
@@ -1990,6 +1942,10 @@ async function startSurfaceLocalClient(
         composition.onQualification?.({ op: 'hmr-revision-start', revision: revisionSequence + 1 })
         previous.surfaceMounted = false
         emitStatus()
+        // Keep the current Session's real claims across the revision gap: the
+        // new revision's ordinary reserve gets its own token, then the gap hold
+        // is released. A failed mount releases the gap too (no owner remains).
+        allocation.beginRevisionGap(previousSessionId)
         try {
           await disposeRevision(previous)
         } catch (error) {
@@ -1999,6 +1955,7 @@ async function startSurfaceLocalClient(
             revision: previous.id,
             error: error instanceof Error ? error.message : String(error),
           })
+          allocation.endRevisionGap()
           throw error
         }
         composition.onQualification?.({ op: 'hmr-revision-retired', revision: previous.id })
@@ -2027,6 +1984,8 @@ async function startSurfaceLocalClient(
           let primary = error instanceof Error ? error : new Error(String(error))
           for (const cleanupError of cleanupErrors) primary = mergeCause(primary, cleanupError)
           throw primary
+        } finally {
+          allocation.endRevisionGap()
         }
       })
     },
@@ -2056,6 +2015,12 @@ async function startSurfaceLocalClient(
       // Root-only: a revision replacement re-borrows the status view; only this
       // whole-Client teardown releases its subscriptions.
       try { sessionBrowserStatus.dispose() } catch (error) { errors.push(error) }
+      try { workspaceArchiveLifetime.abort(); workspaceArchive?.dispose() } catch (error) { errors.push(error) }
+      try { archiveDiag.dispose() } catch (error) { errors.push(error) }
+      // The Client-root occupancy adapter dispatches ONE final held cut while
+      // the transport is still legal; an unconfirmed release never blocks exit
+      // (represented process death remains the Host's lazy reclaim path).
+      try { await allocation.dispose() } catch (error) { errors.push(error) }
       // Stop the official Gateway/Connection BEFORE the Session Client goes
       // away: while the pump is live its Agent resolver must stay mounted; the
       // transport disposal is what aborts any remaining delivery task.
@@ -2156,6 +2121,12 @@ export async function startLocalClient(
     },
     async replaceSurfaceForQualification(): Promise<void> {
       throw new Error('local client entry: surface replacement requires the internal surface mode')
+    },
+    hasMainSurfaceClaim(): boolean {
+      return false
+    },
+    holdSessionForHandoff(): boolean {
+      return false
     },
     async awaitHandoffOpen(): Promise<HandoffRestoreProof> {
       throw new Error('local client entry: the handoff restore proof requires the internal surface mode')

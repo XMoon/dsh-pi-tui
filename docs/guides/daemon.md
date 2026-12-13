@@ -1,7 +1,7 @@
 # Run dsh-pi-tui in daemon mode
 
 Daemon mode gives one DSH Profile an independently running local Host and, on
-Linux, macOS and native Windows 11 x64, a terminal Client that attaches to it.
+Linux, macOS and native Windows x64, a terminal Client that attaches to it.
 The Host can keep sessions and turns alive after the terminal Client
 disconnects. It is a **local** mode, not a remote-network login or a second
 session authority. On Windows the supported domain is an ordinary (non-elevated)
@@ -14,23 +14,42 @@ uses the same profile-scoped local endpoint (a native Windows Named Pipe).
 
 ## Select a backend
 
-Direct is the default. To try daemon mode for a single interactive launch:
+Daemon is the default on Linux, macOS and Windows. An explicit saved Direct
+preference still takes precedence over that default. To recover or use Direct
+without changing the saved preference (POSIX command prefix, one invocation):
 
 ~~~sh
-DSH_PI_TUI_BACKEND=daemon dsh --profile pi-tui
+DSH_PI_TUI_BACKEND=direct dsh --profile pi-tui
 ~~~
 
 PowerShell:
 
 ~~~powershell
-$env:DSH_PI_TUI_BACKEND='daemon'; dsh --profile pi-tui
+$env:DSH_PI_TUI_BACKEND='direct'; dsh --profile pi-tui
 ~~~
+
+The PowerShell assignment persists in the current shell after dsh exits.
+To return to the Profile setting or default, run
+`Remove-Item Env:DSH_PI_TUI_BACKEND` or close that shell.
 
 Alternatively, set **/settings → Host → Backend** to `daemon`
 and start a new TUI. This stored setting applies on the next launch only;
-it does not change the backend of a Client already running. A one-launch
-`DSH_PI_TUI_BACKEND` override has precedence over the Profile setting and
+it does not change the backend of a Client already running. A
+`DSH_PI_TUI_BACKEND` override in the launch environment has precedence over the Profile setting and
 does not write it back.
+
+A normal eligible cold launch offers a small runtime Overlay on the main
+surface for an unfinished default/inherited Daemon or Direct choice.
+Existing explicit Daemon users with pending progress are not prompted;
+neither are environment-override launches or completed choices.
+Choose Later to continue without saving, or use
+**/settings → Host → Backend → Continue onboarding** when available.
+A different runtime is saved for the next launch and requests the normal
+exit flow; it never hot-switches. Explicitly confirming Daemon offers
+optional service setup, resumed at the next eligible launch if unfinished.
+Keep Direct completes the migration reminder. Ordinary Daemon Setup remains
+available separately; no service is required. Direct is planned for
+retirement and may be removed in the next release.
 
 Daemon mode requires a real interactive TTY on every supported platform. A
 supported daemon launch authenticates or starts the Profile's one Host as
@@ -82,14 +101,22 @@ edits take effect. `compatibility` describes the
 authenticated Host's required local wire/runtime compatibility, not equality with
 the installed package bytes: `ready` reports `compatible`, `incompatible` reports
 `incompatible`, `stopped`/`starting` report `compatibility=none`, and
-`unresponsive`/`unknown` report `unknown`. `status`, `logs`, `stop` and the
-headless Web/ACP controls can still manage an authenticated running Host when the
-installed package's noncritical payload is damaged or pruned. A fresh definition
-validates only the actual Node/entry/official anchor and stable-entry mapping;
-unrelated `dist` files and retired build metadata are not admission requirements.
-An independent detached start/restart retains the strict actual-build preflight,
-performed before the first stop for restart. An installed managed definition
-executes your real command without a current-CLI package preflight.
+`unresponsive`/`unknown` report `unknown`. Non-start daemon verbs (`logs`, `stop`,
+`uninstall`, existing-definition `install` reuse, `enable`/`disable`, and
+stopped `status`) do not require current
+package resolution or unused runtime version metadata when inspecting or
+managing an already-running or stopped target (live `status` reports
+`host=unknown`/`compatibility=unknown` nonzero if `dshVersion` is unavailable,
+while keeping provable `manager`/`pid`/`instance` identity); headless Web/ACP
+controls retain their original business assembly and compatibility admission
+while also not materializing the current build. A fresh
+definition validates only the actual Node/entry/official anchor and stable-entry
+mapping; unrelated `dist` files and retired build metadata are not admission
+requirements. An independent detached `start`/`restart` retains the strict
+actual-build and `dist/local-host.mjs` entry preflight, performed before the
+first stop for `restart` and before creating any scope directory. An installed
+managed definition executes your real command without a current-CLI package
+preflight.
 
 When `start` reuses an authenticated compatible Host it prints exactly
 `profile=<sanitized name>`, `host=ready`, `compatibility=compatible`,
@@ -101,7 +128,10 @@ successful `install` prints exactly `profile=<sanitized name>` and
 it does not read or authenticate a Host or perform a post-install manager
 query; the native adapter verifies its own Task Scheduler registration result.
 A Windows `uninstall` prints `profile=<sanitized name>` and `task=none`,
-whether the exact task existed or was removed. Cold `start` and `restart` retain the full status
+whether the exact task existed or was removed. A POSIX `uninstall` prints
+`host=unknown`, `manager=unmanaged`, `compatibility=unknown`, `unit=none` and
+`unit-state=not-found` (`unit-file-state=not-found` on Linux), without reading
+the Host after removing the definition. Cold `start` and `restart` retain the full status
 block; `restart` also prints `previous=` and the interruption notice. Run
 `daemon status` when you need full diagnostics.
 
@@ -110,7 +140,12 @@ status block for the independent process: an authenticated Host reports
 `manager=process`; no Host reports `manager=unmanaged`. `user-manager=not-checked`,
 `unit=none`, no `systemctl`/`launchctl`; an authenticated Host reports its real
 `acp=enabled|disabled|unavailable` state, and an enabled listener prints its
-local Named Pipe address. Warm `start` keeps the five-line Host-only output
+local Named Pipe address. The same independent `daemon status`, `stop` and
+`restart` administrative identity checks also apply on Windows when an old
+incompatible or cross-DSH Host is running in the same Profile (verified via its
+Windows process identity and per-instance stop Event rather than POSIX signals),
+while `start`, ACP/Web and Client attach refuse before authentication. Warm
+`start` keeps the five-line Host-only output
 above. Plain `install` exits 3 before any scope or manager work because Windows
 has no service manager in this contract; `install --autostart` registers the one
 login-only task, and `uninstall` removes it without reading, stopping or
@@ -255,10 +290,15 @@ Host work. Check `daemon status` and the running sessions first.
 
 From the TUI, `/settings → Host → Backend` saves the same Profile
 preference (applies on the next launch). After a verified save to `Daemon`,
-the same settings screen offers the optional service install as a separate
-explicit action — `Not now` performs zero management IO, and one `Install`
-confirmation runs exactly one profile-scoped install. The install never
-starts, enables or migrates a running Host.
+the same screen offers optional Daemon setup. Open it at any time from
+the Backend row using `Setup [S]`. Linux offers installation alone or
+installation followed by enable; macOS offers installation alone or
+installation with automatic startup for a new LaunchAgent; Windows offers
+a login-only task. Existing definitions are preserved. Linux Linger remains
+an account-level setting that setup never changes. Later, Keep current setup
+and Back perform no management IO. Only explicit confirmation runs the
+selected Profile's management operations, with actual results and notes
+shown separately. Setup never starts, stops or migrates the current Host.
 
 When a running Daemon Client saves `Direct` and then exits, it asks once
 about the old Host: `Leave daemon Host running and exit` (the default) detaches
@@ -330,11 +370,18 @@ dsh plugin --profile pi-tui -- add @xmoon76/dsh-pi-tui@<version>
 ~~~
 
 This section covers a PiTui package update within the SAME DSH runtime and
-Profile. The running Host keeps its actual build; a normal install does not
-replace it. A compatible newer Client can attach to the still-running older
-Host under the same required Host/Client wire protocol (`dsh-pi-tui/local/2`)
-and exact DSH runtime. To adopt the currently installed build as the Profile
-Host, restart it explicitly:
+Profile. For a **first adoption** from an older running Host that predates the
+root-owned Host Runtime, finish in-flight work, explicitly stop the old Host
+(`dsh --profile pi-tui daemon stop`), run the official plugin install, and start
+it again — an already-running pre-migration Host does not gain retroactive
+live-upgrade protection. Once running a Host with the root-owned runtime, a
+normal same-DSH package install does not require stopping the Host first: the
+running Host keeps its actual build, and a compatible newer Client can attach to
+it under the same required Host/Client wire protocol (`dsh-pi-tui/local/3`) and
+exact DSH runtime. This does not promise lossless hot-upgrade across arbitrary
+third-party plugins, cross-DSH runtime changes, or arbitrary package-mapping
+moves. To adopt the currently installed build as the Profile Host, restart it
+explicitly:
 
 ~~~sh
 dsh --profile pi-tui daemon restart
@@ -355,6 +402,27 @@ is no rollback, retry, fallback or dry-run parser for user-owned directives; the
 failure is reported truthfully. `restart` is an explicit user interruption: it
 can interrupt a running Session, Job or Interaction and does not promise that
 in-flight work survives the Host change.
+
+**Across the `local/2` → `local/3` protocol boundary (or a DSH runtime upgrade)**,
+the same-protocol hot-upgrade path above does not apply. A newer Client refuses
+an older or cross-DSH reachable Host with `HOST_PROTOCOL_INCOMPATIBLE` before
+authentication and never stops, replaces or starts a second Host on its own.
+Finish important work first. If the new CLI is already installed while the old
+Host is still running, `daemon status` reports it as `incompatible`. The new
+CLI's explicit `daemon stop` and `daemon restart` can stop either an independent
+Host whose administrative identity it authenticates or a verified current-Profile
+`systemd` unit or `launchd` LaunchAgent — including pre-Ready startup,
+`spawn scheduled`, `deactivating`/`reloading`, or a plist with an older
+`SPLIT_PROCESS_DSH_ANCHOR` (the stop may interrupt running work, as above).
+`daemon uninstall` removes only that verified native service definition (after
+stopping any owned native service, even before Host readiness) and never stops an
+independent Host. When `daemon restart` selects an installed service definition,
+it executes the user definition as written and fails rather than falling back to
+a detached Host if that definition vanishes or fails after the old Host stops. An
+independent Host whose identity cannot be proven, or any supervision conflict or
+unconfirmed manager state, is refused: use the matching CLI or the native manager
+directly, and never guess the PID or force-kill it. The protocol bump does not change the Session JSONL/Workspace data
+format or the package SemVer.
 
 An old physical entry is never repaired automatically. Check the actual launch
 entry before upgrading or restarting. If it still runs an old Host, the product

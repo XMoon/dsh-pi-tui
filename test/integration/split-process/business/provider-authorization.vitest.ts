@@ -21,6 +21,7 @@ import {
   type SplitProcessHostHandle,
   type SplitProcessScene,
 } from '../../../support/split-process-fixture.ts'
+import { submitLine } from '../../../support/split-process-skills-ui.ts'
 
 type WorkEvent = Record<string, any>
 
@@ -141,14 +142,6 @@ async function openProvider(client: SplitProcessClient, key: string, label: stri
   await leaveWorkspace(client, `${label} refreshed roster`)
   await submitLine(client, `/login ${key.slice(key.indexOf('/') + 1)}`, label)
   await waitForFrame(client, frame => frame.includes('Sign in (provider)'), `${label} provider detail for ${key}`)
-}
-
-async function submitLine(client: SplitProcessClient, command: string, label: string): Promise<void> {
-  await leaveWorkspace(client, `${label} command seat`)
-  await client.press('Ctrl+U')
-  await client.type(command)
-  await waitForFrame(client, frame => frame.includes(`❯ ${command}`), `${label} command echo`, 10_000)
-  await client.press('Enter')
 }
 
 async function answerFreeText(

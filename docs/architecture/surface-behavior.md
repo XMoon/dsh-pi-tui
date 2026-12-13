@@ -20,7 +20,8 @@ The decision runs at the top of submission dispatch
 creation, history write, viewer gate or busy-Enter steer gate.
 
 **One exit-intent classification.** Every entry — `/exit`, `/quit`, the bare
-`exit` word, an effective exit key and the TSP exit gesture — reaches the ONE
+`exit` word, an effective exit key, the TSP exit gesture and the verified
+onboarding Save and exit handoff after its own Overlay closes — reaches the ONE
 Client-local coordinator (`src/app/bootstrap/exit-intent.ts`) with the entry
 name only as provenance. The pure classifier
 (`classifyExitIntent` in `src/domain/command/policy.ts`) reads the LIVE
@@ -163,8 +164,10 @@ Client used a compatible Host with a different PiTui build. To adopt the
 installed Host build when work is idle: dsh --profile <profile> daemon
 restart` (the real Profile is shell-quoted by the existing policy). A confirmed
 or unconfirmed whole-Host Stop never carries that adoption suggestion, and the
-note never commands an automatic restart. A Direct exit keeps only the existing
-resume line. Fatal/sudden termination never prints the detach block.
+note never commands an automatic restart. A Direct exit keeps the existing
+resume line. An actual onboarding migration exit additionally gives a separate
+Profile relaunch command using the saved backend; it does not replace the
+existing resume/pin hint. Fatal/sudden termination never prints the detach block.
 
 ## Pending input and the queue plane
 
@@ -1032,11 +1035,11 @@ Schedule page requires its own UX design freeze and is out of this surface's
 scope. The official Web `ui-schedule` row stays the official browser UI and is
 independent of this workspace.
 
-Proof: `test/tui/schedule-workspace-panel.test.ts`,
-`test/tui/schedule-virtual-terminal.test.ts`,
-`test/app/schedule-workspace-controller.test.ts`,
-`test/app/schedule-session-navigation.test.ts`,
-`test/app/schedule-command.test.ts`.
+Proof: `test/tui/schedule-workspace-panel.vitest.ts`,
+`test/tui/schedule-virtual-terminal.vitest.ts`,
+`test/app/schedule-workspace-controller.vitest.ts`,
+`test/app/schedule-session-navigation.vitest.ts`,
+`test/app/schedule-command.vitest.ts`.
 
 ## Attachments and input completion
 

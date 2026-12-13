@@ -499,7 +499,7 @@ async function runDirectTuiQualification({ env, runRoot, stampDir, sentinel }) {
   const workDir = join(stampDir, 'direct-work')
   mkdirSync(workDir, { recursive: true })
   writeFileSync(sentinel, '')
-  const command = `env -u NO_COLOR DSH_HOME=${shellQuote(env.DSH_HOME)} TERM=xterm-256color R8_EXTENSION_CONFIG_SENTINEL=${shellQuote(sentinel)} ${shellQuote(realBinOf('dsh'))} --profile ${PROFILE}`
+  const command = `env -u NO_COLOR DSH_HOME=${shellQuote(env.DSH_HOME)} DSH_PI_TUI_BACKEND=direct TERM=xterm-256color R8_EXTENSION_CONFIG_SENTINEL=${shellQuote(sentinel)} ${shellQuote(realBinOf('dsh'))} --profile ${PROFILE}`
   const tmux = args => spawnSync('tmux', args, { encoding: 'utf8' })
   try {
     const started = tmux(['new-session', '-d', '-s', session, '-x', '140', '-y', '42', '-c', workDir])

@@ -23,7 +23,7 @@
 const BARE_READS = new Set(['tree', 'dump', 'pick', 'state', 'stats', 'layers', 'menus', 'system'])
 
 export function isRepeatableCommand(args) {
-  const [command, ...rest] = Array.isArray(args) ? args : [args]
+  const [command, ...rest] = args
   if (BARE_READS.has(command)) return true
   if (command === 'a11y') return rest.length === 0
   if (command === 'perf') return rest.length === 0 || rest[0] === 'since'

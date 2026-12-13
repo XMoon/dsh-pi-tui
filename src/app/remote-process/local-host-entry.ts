@@ -52,8 +52,10 @@ import {
 } from './local-scope.ts'
 import { createWin32StopWaiter, type Win32StopWaiter } from '../../runtime/native-process/win32.ts'
 import { runDetached } from '../../runtime/process/tasks.ts'
+import { nameMainThread } from '../../runtime/process/thread-name.ts'
 import type { ProfileConfigEditorLike } from '../config/profile-preferences-migration.ts'
 import type { SettingsFormsLike } from '../../runtime/config-port.ts'
+import type { RootRuntimeOwnerFacts } from './host-bootstrap.ts'
 import {
   PI_TUI_WEB_ACCESS_NAMESPACE,
   type PiTuiWebAccessStatus,
@@ -98,10 +100,7 @@ import {
 } from './local-acp-commands.ts'
 import {
   AcpSessionViewRegistry,
-  AcpSystemPromptAppendError,
   ACP_IMAGE_MEDIA_TYPES,
-  ACP_SYSTEM_PROMPT_SECTION_NAME,
-  ACP_SYSTEM_PROMPT_SECTION_ORDER,
   type AcpImageLimits,
   type AcpContinuedAnswerOutcome,
   type AcpCreateSessionOutcome,
@@ -136,11 +135,16 @@ import {
 } from './local-acp-session-policy.ts'
 import {
   AcpScopedMcpError,
-  mountAcpScopedMcp,
-  retireAcpScopedMcp,
-  type AcpScopedMcpAgent,
   type AcpScopedMcpToolAuthority,
 } from './local-acp-scoped-mcp.ts'
+import {
+  PI_TUI_SCOPED_CONTRIBUTIONS_OWNER,
+  ScopedContributionError,
+  ScopedContributionsOwner,
+  registerScopedSystemPromptAppend,
+  type ScopedContributionAgent,
+  type ScopedMcpReservation,
+} from './local-scoped-contributions.ts'
 
 /** The three Web roster rows whose official non-desktop values must stay fixed
  * at the Host-only layer, read from the ONE production roster
@@ -294,18 +298,13 @@ export const HOST_ONLY_PATCH = `# M4-B1 Host-only profile overlay: production Ho
       name: '@deepseek-ai/dsh-tool-cordis/host'
       inject: [cordisInspect, tools]
 
-    # The package's ONE built-in Host Runtime row: the private contribution plus
-    # the private business services. Business features are NOT separate Loader
-    # rows or package subpaths. The sandbox policy/provider are resolved PER
-    # CALL by the features that need them (M6-1 F8), so a Host without the
-    # sandbox provider still becomes Ready and reports that side truthfully.
-    #
-    # The row itself is DECLARED by the bundle patch (disabled by default), so
-    # its config stays USER-profile owned. This overlay only ENABLES it: the
-    # official ConfigEditor refuses to persist an entry whose config a home
-    # patch or command-line overlay overrides. Its legacy TUI preference fields
-    # are a migration source only; runtime behavior reads the canonical
-    # 'piTuiPreferences' service.
+    # Legacy Split Host config compatibility carrier: DECLARED by the bundle
+    # patch (disabled by default) so existing user profile config remains
+    # readable as a migration source, and enabled here for cold-start
+    # admission and hiding its retired Settings page. The actual private Host
+    # Runtime (Typert contribution, private services, prompt owner) is mounted
+    # directly on the official Host root Context after Loader settlement and
+    # canonical 'piTuiPreferences' migration.
 
 # ── Official Web composition (M5-W PR-A/PR-B/PR-C, PR-A profile-writable) ──
 # The complete Browser Web roster is declared in the BUNDLE
@@ -755,7 +754,7 @@ export interface SessionHeaderFactsLike {
  * (structural). The official `SessionTitleObservation` carries the folded
  * header as `value.session` (a `structuredClone` of the durable header) plus an
  * optional `value.title`; the seam is asserted against that official result in
- * `test/app/local-acp-host-cold-header.test.ts` so a renamed field cannot fall
+ * `test/app/local-acp-host-cold-header.vitest.ts` so a renamed field cannot fall
  * through to `undefined` at runtime.
  */
 export type SessionTitleObservationLike =
@@ -901,32 +900,6 @@ function hasContext(agent: LiveAgentViewIdentity): agent is HostAgentLike {
   return typeof (agent as { readonly ctx?: unknown }).ctx === 'object' && (agent as { readonly ctx?: unknown }).ctx !== null
 }
 
-/** The exact official scoped SystemPrompt seam this Host may borrow. */
-interface ScopedSystemPromptLike {
-  section(input: {
-    readonly name: string
-    readonly order: number
-    readonly interpolate: boolean
-    readonly text: (assembly: { readonly scope?: unknown }) => string
-  }): () => void
-}
-
-/**
- * Resolve the official `systemPrompt` service THROUGH the exact Agent's own
- * Cordis context, so `section()` registers in that Agent's scope and the
- * returned disposer is owned by that exact scope. Never the root service.
- */
-function scopedSystemPromptOf(agent: LiveAgentViewIdentity): ScopedSystemPromptLike | undefined {
-  if (!hasContext(agent)) return undefined
-  const getter = (agent.ctx as { readonly get?: unknown }).get
-  if (typeof getter !== 'function') return undefined
-  const service = (getter as (name: string) => unknown).call(agent.ctx, 'systemPrompt')
-  if (service === null || typeof service !== 'object') return undefined
-  return typeof (service as { readonly section?: unknown }).section === 'function'
-    ? service as ScopedSystemPromptLike
-    : undefined
-}
-
 /** The active modules of the exact retained preset revision. */
 function retainedInspection(
   agent: LiveAgentViewIdentity,
@@ -1043,6 +1016,7 @@ export function createHostAcpSessionAccess(
   parseCommand?: (line: string) => { readonly name: string; readonly rawInput: string } | undefined,
   compactionEngineClass?: Function,
   planModeClass?: Function,
+  scopedContributions?: ScopedContributionsOwner,
 ): HostAcpSessionAccess {
   const workspaceController = context.reflect.get('workspaceController') as WorkspaceControllerLike | undefined
   const sessionController = context.reflect.get('sessionController') as SessionControllerLike | undefined
@@ -1083,6 +1057,28 @@ export function createHostAcpSessionAccess(
   const modelCatalog = (sessionController as { readonly modelCatalog?: unknown }).modelCatalog
   if (typeof modelCatalog !== 'function') {
     throw new Error('local host entry: the Host ACP Session View requires the official sessionController.modelCatalog service')
+  }
+  const scopedTools: AcpScopedMcpToolAuthority = {
+    definitions: (scope?: object) => scope === undefined ? tools.definitions() : tools.definitions(scope),
+  }
+  // One owner per access binding: the Host entry passes its root-owned shared
+  // instance; a Headless caller that binds the access directly gets the SAME
+  // implementation with the same exact-identity/tool deps. It is lazy so a
+  // caller that never touches a scoped contribution creates no subscription.
+  let boundScoped: ScopedContributionsOwner | undefined = scopedContributions
+  const scoped = (): ScopedContributionsOwner => {
+    boundScoped ??= new ScopedContributionsOwner({
+      isExactLive: (agent, session) => {
+        return agents.get(agent.id) === agent
+          && sessions.get(agent.id) === session
+          && agent.session === session
+      },
+      tools: () => scopedTools,
+      subscribeAgentDisposed: listener => context.on('agent/disposed', payload => {
+        listener(payload.agent as object)
+      }, { global: true }),
+    })
+    return boundScoped
   }
   const modelService = new AcpSessionModelService({
     modelCatalog: async () => await sessionController.modelCatalog(),
@@ -1235,27 +1231,38 @@ export function createHostAcpSessionAccess(
     },
     contextPressure: session => projectionValueOf(sessionProjections, session, 'contextPressure'),
     sessionTodos: session => projectionValueOf(sessionProjections, session, 'todos'),
-    mountScopedMcp: async (agent, session, servers, stillCurrent, signal) => {
+    reserveScopedMcp: (agent, session, servers, stillCurrent, signal) => {
       // The exact Host identities are re-verified synchronously before the
-      // Agent-scoped maintenance window can mount any MCP transport.
+      // shared owner creates any reservation record.
       const liveAgent = agents.get(agent.id)
       const liveSession = sessions.get(agent.id)
       if (liveAgent !== agent || liveSession !== session || agent.session !== session) {
         throw new AcpScopedMcpError('STALE', 'the exact Host Agent/Session is no longer current')
       }
-      const authority: AcpScopedMcpToolAuthority = {
-        definitions: (scope?: object) => scope === undefined ? tools.definitions() : tools.definitions(scope),
+      try {
+        return scoped().reserveMcp({
+          agent: agent as unknown as ScopedContributionAgent,
+          session,
+          servers,
+          stillCurrent,
+          signal,
+        })
+      } catch (error) {
+        if (error instanceof ScopedContributionError) {
+          if (error.code === 'CONFLICT') {
+            // ACP keeps its stable busy/lease-conflict family: another ingress
+            // already owns this exact Agent's scoped MCP set.
+            throw new AcpScopedMcpError('AGENT_BUSY', 'another Host entry already owns the scoped MCP reservation')
+          }
+          throw new AcpScopedMcpError('STALE', 'the shared scoped-contribution owner is unavailable')
+        }
+        throw error
       }
-      return await mountAcpScopedMcp({
-        agent: agent as unknown as AcpScopedMcpAgent,
-        session,
-        servers,
-        tools: authority,
-        stillCurrent,
-        signal,
-      })
     },
-    requestRetireScopedMcp: async lease => await retireAcpScopedMcp(lease),
+    requestRetireScopedMcp: async (reservation: ScopedMcpReservation) => {
+      reservation.retire()
+      await reservation.retired
+    },
     // Session-only model capability: this narrow pair is the ONLY model write
     // surface the ACP View can reach. It never exposes the profile default.
     modelOptions: async (agent, session) => await modelService.readOptions(agent as unknown as AcpModelAgent, session),
@@ -1375,35 +1382,21 @@ export function createHostAcpSessionAccess(
       return service !== undefined && typeof service.section === 'function'
     },
     registerSystemPromptAppend: (agent, session, text, stillCurrent) => {
-      const liveAgent = agents.get(agent.id)
-      const liveSession = sessions.get(agent.id)
-      // The exact objects are re-proved synchronously, immediately before the
-      // official `section()` call: a replaced Agent/Session never receives a
-      // stale client contribution.
-      if (liveAgent !== agent || liveSession !== session || agent.session !== session) {
-        throw new AcpSystemPromptAppendError('stale', 'the captured Agent/Session is no longer the live Host identity')
-      }
-      const service = scopedSystemPromptOf(agent)
-      if (service === undefined) {
-        throw new AcpSystemPromptAppendError('unavailable', 'the exact Agent cannot resolve the official scoped systemPrompt service')
-      }
-      try {
-        return {
-          dispose: service.section({
-            name: ACP_SYSTEM_PROMPT_SECTION_NAME,
-            order: ACP_SYSTEM_PROMPT_SECTION_ORDER,
-            interpolate: false,
-            // Only the exact Agent's own assembly consumes the append. A
-            // sibling/child scope or a retired View generation gets an empty
-            // contribution, which the official renderer drops.
-            text: assembly => assembly?.scope === agent && stillCurrent() ? text : '',
-          }),
-        }
-      } catch {
-        // The official effect already rolled back: no live section remains. No
-        // client text, stack or service detail crosses this stable class.
-        throw new AcpSystemPromptAppendError('registration-failed', 'the official scoped systemPrompt section could not be registered')
-      }
+      // The shared primitive re-proves the exact live Agent/Session
+      // synchronously and registers the ONE ordinary section through the exact
+      // Agent's own Cordis scope. ACP and Native append requests therefore
+      // collide on the official same-section authority.
+      return registerScopedSystemPromptAppend({
+        agent: agent as unknown as ScopedContributionAgent,
+        session,
+        text,
+        stillCurrent,
+        isExactLive: (candidate, liveSession) => {
+          return agents.get(candidate.id) === candidate
+            && sessions.get(candidate.id) === liveSession
+            && candidate.session === liveSession
+        },
+      })
     },
 
     stageFile: async (agent, session, data, name, signal) => {
@@ -2338,10 +2331,13 @@ export async function runLocalHostEntry(options: LocalHostEntryOptions): Promise
 async function runLocalHostEntryOwned(options: LocalHostEntryOptions, scratchOwner: HostScratchOwner): Promise<void> {
   const dsh = await loadOfficialDsh(options.dshAnchor)
   const dshHome = dsh.resolveDshHome()
+  const installedPackageRoot = installedPackageRootFromEntry(
+    process.argv[1] === undefined ? import.meta.url : pathToFileURL(process.argv[1]).href,
+  )
   const scope = scopeFromInstalledProfile({
     dshHome,
     profileDir: dsh.resolveProfileDir(options.profile, dshHome),
-    packageRoot: installedPackageRootFromEntry(process.argv[1] === undefined ? import.meta.url : pathToFileURL(process.argv[1]).href),
+    packageRoot: installedPackageRoot,
     dshVersion: readInstalledDshVersion(options.dshAnchor),
   })
   scratchOwner.scopeDir = scope.dir
@@ -2368,6 +2364,8 @@ async function runLocalHostEntryOwned(options: LocalHostEntryOptions, scratchOwn
   let handle: Awaited<ReturnType<OfficialDshModules['runProfile']>> | undefined
   let registration: PublishedLocalHost | undefined
   let acpController: AcpControlController | undefined
+  /** The ONE shared S/M owner constructed before the root runtime mounts. */
+  let scopedContributions: ScopedContributionsOwner | undefined
   let nativeStopWaiter: Win32StopWaiter | undefined
   const instanceId = randomUUID()
   try {
@@ -2412,13 +2410,20 @@ async function runLocalHostEntryOwned(options: LocalHostEntryOptions, scratchOwn
       writeEntryRecord({
         m4a0: 'profile-booted', processRole: 'host', pid: process.pid, phase: 'profile-booted',
       })
-      const { settleHostEntries, collectHostEntryStatus } = await import('./host-bootstrap.ts')
+      const {
+        assertHostRuntimeColdAdmission,
+        collectHostEntryStatus,
+        settleHostEntries,
+        verifyRootRuntimeOwner,
+      } = await import('./host-bootstrap.ts')
       await settleHostEntries(handle.ctx)
+      assertHostRuntimeColdAdmission(handle.ctx)
       // M6 PR-A: the HOST-OWNED canonical TUI preference migration. It runs
       // after the profile settled (the canonical row and ConfigEditor exist)
-      // and BEFORE the Web/ACP startup preferences or Ready publication, so no
-      // Host business can read an unmigrated preference and a failed migration
-      // never publishes Ready. A Split Client never runs this barrier.
+      // and BEFORE the root-owned Host Runtime, Web/ACP startup preferences or
+      // Ready publication, so no Host business can read an unmigrated
+      // preference and a failed migration never publishes Ready. A Split Client
+      // never runs this barrier.
       const settled = handle
       if (settled === undefined) throw new Error('local host entry: the profile handle disappeared before migration')
       const profileContext = settled.ctx.get('profileContext') as {
@@ -2450,10 +2455,79 @@ async function runLocalHostEntryOwned(options: LocalHostEntryOptions, scratchOwn
         },
         diag: createEntryDiag('host'),
       })
+      if (handle.ctx.reflect.get('piTuiPreferences') === undefined) {
+        throw new Error('local host entry: the canonical "pi-tui-preferences" provider is not live after migration')
+      }
+      // The ONE shared scoped-contribution owner is constructed on the settled
+      // Host root BEFORE the root-owned PiTui Host Runtime mounts, so the
+      // private Native facade always resolves the same root service the ACP
+      // Session access uses. It is not a root-runtime child: a profile/facade
+      // withdrawal never disposes it, and the entry's own stop owns its
+      // quiesce/terminal recheck.
+      const contributionsAgents = handle.ctx.reflect.get('agents') as AgentRegistryLike | undefined
+      const contributionsSessions = handle.ctx.reflect.get('sessions') as SessionRegistryLike | undefined
+      const contributionsTools = handle.ctx.reflect.get('tools') as ToolsServiceLike | undefined
+      if (contributionsAgents === undefined || contributionsSessions === undefined || contributionsTools === undefined) {
+        throw new Error(
+          'local host entry: the shared scoped-contribution owner requires the live agents, sessions and tools services',
+        )
+      }
+      const scopedOwner = new ScopedContributionsOwner({
+        isExactLive: (agent, session) => {
+          return contributionsAgents.get(agent.id) === agent
+            && contributionsSessions.get(agent.id) === session
+            && agent.session === session
+        },
+        tools: () => ({
+          definitions: (scope?: object) => scope === undefined
+            ? contributionsTools.definitions()
+            : contributionsTools.definitions(scope),
+        }),
+        subscribeAgentDisposed: listener => handle!.ctx.on('agent/disposed', payload => {
+          listener(payload.agent as object)
+        }, { global: true }),
+        diag: createEntryDiag('host'),
+      })
+      handle.ctx.provide(PI_TUI_SCOPED_CONTRIBUTIONS_OWNER, scopedOwner)
+      scopedContributions = scopedOwner
+      const loader = handle.ctx.reflect.get('loader') as {
+        import(specifier: string): Promise<unknown>
+        unwrapExports(exports: unknown): unknown
+      } | undefined
+      if (loader === undefined || typeof loader.import !== 'function' || typeof loader.unwrapExports !== 'function') {
+        throw new Error('local host entry: the official Loader service is unavailable for root runtime mount')
+      }
+      const ownerModuleUrl = pathToFileURL(join(installedPackageRoot, 'dist', 'host-runtime-owner.mjs')).href
+      const ownerNamespace = await loader.import(ownerModuleUrl)
+      const ownerPlugin = loader.unwrapExports(ownerNamespace) as {
+        readonly name?: unknown
+        readonly apply?: unknown
+      } | undefined
+      if (
+        ownerPlugin === undefined
+        || ownerPlugin === null
+        || typeof ownerPlugin !== 'object'
+        || ownerPlugin.name !== 'pi-tui-host-runtime-owner'
+        || typeof ownerPlugin.apply !== 'function'
+      ) {
+        throw new Error('local host entry: invalid root-owned pi-tui-host-runtime-owner plugin module')
+      }
+      const ownerFiber = await (handle.ctx as unknown as {
+        readonly root: {
+          plugin(plugin: unknown): PromiseLike<RootRuntimeOwnerFacts['fiber']> & RootRuntimeOwnerFacts['fiber']
+        }
+      }).root.plugin(ownerPlugin)
+      const rootRuntimeOwner: RootRuntimeOwnerFacts = { fiber: ownerFiber, plugin: ownerPlugin }
+      verifyRootRuntimeOwner(handle.ctx, rootRuntimeOwner)
       // M5-W PR-C: the profile-owned Web startup preference is consumed HERE —
-      // after the profile settled, before the readiness audit and Ready.
+      // after the profile settled and root runtime mounted, before the
+      // readiness audit and Ready.
       await applyWebStartupPreference(handle.ctx)
-      const status = collectHostEntryStatus(handle.ctx, { profile: options.profile, processStartIdentity })
+      const status = collectHostEntryStatus(
+        handle.ctx,
+        { profile: options.profile, processStartIdentity },
+        rootRuntimeOwner,
+      )
       // R1: signal admission is process-lifetime and precedes the discoverable
       // registry. A signal inside the publication gap becomes ONE pending stop
       // intent; it cannot default-terminate the process and cannot create a
@@ -2471,6 +2545,9 @@ async function runLocalHostEntryOwned(options: LocalHostEntryOptions, scratchOwn
         // a concurrent `setEnabled(true)` can no longer be admitted once the one
         // official Host shutdown has begun. The actual close runs in the chain.
         acpController?.quiesce()
+        // The shared S/M owner closes admission, aborts pending acquisitions and
+        // submits every retirement intent in the SAME synchronous latch.
+        scopedContributions?.quiesce()
         stopping = (async () => {
           const errors: Array<{ step: string; error: unknown }> = []
           // PO-1B: stop accepting and retire the local ACP socket before the
@@ -2507,6 +2584,17 @@ async function runLocalHostEntryOwned(options: LocalHostEntryOptions, scratchOwn
           } catch (error) {
             errors.push({ step: 'shutdown', error })
           }
+          // The official driver shutdown (success or failure) is the only
+          // terminal that may release Agent resources. Re-check the shared
+          // owner's remaining real attempts against the exact Fiber closure and
+          // tool absence; unconfirmed responsibility stays a cleanup failure.
+          try {
+            const residual = await scopedContributions?.settleAfterShutdown() ?? []
+            for (const error of residual) errors.push({ step: 'scoped-contributions-settle', error })
+          } catch (error) {
+            errors.push({ step: 'scoped-contributions-settle', error })
+          }
+          scopedContributions?.dispose()
           if (owner !== undefined) cleanupOwnedFiles(scope, owner.identity.instanceId)
           try {
             await nativeStopWaiter?.close()
@@ -2626,6 +2714,7 @@ async function runLocalHostEntryOwned(options: LocalHostEntryOptions, scratchOwn
         dsh.parseCommand,
         dsh.compactionEngineClass,
         dsh.planModeClass,
+        scopedContributions,
       )
       acpController = createAcpController({ scope, maxConnections, diag: createEntryDiag('host'), sessionAccess })
       scratchOwner.acpController = acpController
@@ -2699,7 +2788,11 @@ async function runLocalHostEntryOwned(options: LocalHostEntryOptions, scratchOwn
           writeEntryRecord({
             m4a0: 'status',
             ...(request.requestId === undefined ? {} : { requestId: request.requestId }),
-            ...collectHostEntryStatus(handle!.ctx, { profile: options.profile, processStartIdentity }),
+            ...collectHostEntryStatus(
+              handle!.ctx,
+              { profile: options.profile, processStartIdentity },
+              rootRuntimeOwner,
+            ),
             localHost: publishedHost.identity,
           })
           return false
@@ -2728,6 +2821,10 @@ async function runLocalHostEntryOwned(options: LocalHostEntryOptions, scratchOwn
       // before the official shutdown owner runs so the A0 failure cleanup stays
       // classifiable instead of hitting the official force-exit grace path.
       let priorCleanupFailure: string | undefined
+      // The shared owner and ACP controller close admission synchronously before
+      // any failure-cleanup await; pending acquisitions are aborted here.
+      acpController?.quiesce()
+      scopedContributions?.quiesce()
       try {
         const loader = (handle.ctx as unknown as { readonly loader?: { await(): Promise<unknown> } }).loader
         if (loader !== undefined) {
@@ -2818,8 +2915,12 @@ async function runLocalHostEntryOwned(options: LocalHostEntryOptions, scratchOwn
       await finishHostFailureCleanup(
         shutdownOwner,
         writeEntryRecord,
-        priorCleanupFailure === undefined ? undefined : { priorCleanupFailure },
+        {
+          ...(priorCleanupFailure === undefined ? {} : { priorCleanupFailure }),
+          postShutdown: async () => await scopedContributions?.settleAfterShutdown() ?? [],
+        },
       )
+      scopedContributions?.dispose()
       if (registration !== undefined) cleanupOwnedFiles(scope, registration.identity.instanceId)
       process.exitCode = 1
     }
@@ -2880,6 +2981,12 @@ export async function drainHmrTransactions(
 export interface FinishHostFailureCleanupOptions {
   /** One already-reported cleanup step failure that must prevent a completed claim. */
   readonly priorCleanupFailure?: string
+  /**
+   * The Host-entry-owned post-driver settlement (the shared scoped-contribution
+   * terminal recheck). Its returned failures are real cleanup failures and MUST
+   * be observed before a completed claim can be emitted.
+   */
+  readonly postShutdown?: () => Promise<readonly unknown[]>
 }
 
 export async function finishHostFailureCleanup(
@@ -2887,31 +2994,36 @@ export async function finishHostFailureCleanup(
   emit: (record: Record<string, unknown>) => void = writeEntryRecord,
   options: FinishHostFailureCleanupOptions = {},
 ): Promise<boolean> {
+  let shutdownFailure: unknown
   try {
     await shutdownOwner.shutdown(1)
-    if (options.priorCleanupFailure !== undefined) {
-      emit({
-        m4a0: 'cleanup-failure',
-        processRole: 'host',
-        phase: 'after-boot',
-        pid: process.pid,
-        step: 'prior-cleanup',
-        error: options.priorCleanupFailure,
-      })
-      return false
-    }
+  } catch (cleanupError) {
+    shutdownFailure = cleanupError
+  }
+  let postFailures: readonly unknown[] = []
+  try {
+    postFailures = await options.postShutdown?.() ?? []
+  } catch (postError) {
+    postFailures = [postError]
+  }
+  const failure = shutdownFailure ?? options.priorCleanupFailure ?? postFailures[0]
+  if (failure === undefined) {
     emit({ m4a0: 'cleanup', processRole: 'host', phase: 'after-boot', pid: process.pid, status: 'completed' })
     return true
-  } catch (cleanupError) {
-    emit({
-      m4a0: 'cleanup-failure',
-      processRole: 'host',
-      phase: 'after-boot',
-      pid: process.pid,
-      error: cleanupError instanceof Error ? cleanupError.message : String(cleanupError),
-    })
-    return false
   }
+  emit({
+    m4a0: 'cleanup-failure',
+    processRole: 'host',
+    phase: 'after-boot',
+    pid: process.pid,
+    step: shutdownFailure !== undefined
+      ? 'shutdown'
+      : options.priorCleanupFailure !== undefined
+        ? 'prior-cleanup'
+        : 'scoped-contributions-settle',
+    error: failure instanceof Error ? failure.message : String(failure),
+  })
+  return false
 }
 
 /** Read the launcher environment; a missing anchor is a hard startup failure. */
@@ -2932,6 +3044,7 @@ function optionsFromEnvironment(): LocalHostEntryOptions {
 if (import.meta.main) {
   try {
     const options = optionsFromEnvironment()
+    nameMainThread('xmdsh-host', options.dshAnchor, createEntryDiag('host'))
     // The Host inherits the OS manager's environment, not an interactive
     // shell's. Append the common tool directories that already exist before
     // the official profile boot snapshots this process environment; the mode

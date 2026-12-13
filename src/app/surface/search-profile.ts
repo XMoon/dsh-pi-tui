@@ -20,6 +20,8 @@
  * @module @xmoon76/dsh-pi-tui/app/surface/search-profile
  */
 
+import { reportProfile } from '../../runtime/process/diagnostics.ts'
+
 /** A short-lived profiling window for ONE search operation. */
 export interface SearchProfile {
   /** Begin a window. No-op when the profiler is disabled. */
@@ -45,7 +47,7 @@ export function searchProfilingEnabled(env: NodeJS.ProcessEnv = process.env): bo
 export function createSearchProfiler(
   enabled: boolean,
   now: () => number = () => performance.now(),
-  write: (line: string) => void = line => { process.stderr.write(line) },
+  write: (line: string) => void = line => { reportProfile(line, text => { process.stderr.write(text) }) },
 ): SearchProfile {
   if (!enabled) {
     return { start: () => {}, stage: () => {}, end: () => {} }

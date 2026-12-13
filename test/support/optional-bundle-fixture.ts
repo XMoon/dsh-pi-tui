@@ -40,7 +40,6 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import { boot, getDshRuntimeVersion, loadOverlayPatches, loadProfileDirectory } from '@deepseek-ai/dsh-app-boot'
 import { OFFICIAL_ON_DEMAND_CATALOG, OPTIONAL_BUNDLES } from '@deepseek-ai/dsh-official-bundles'
 import type { SessionId } from '@deepseek-ai/dsh-session'
-import type { TestContext } from 'node:test'
 import { parseDocument, Scalar, stringify, visit } from 'yaml'
 import { testLifecycle } from './temp-lifecycle.ts'
 
@@ -573,12 +572,12 @@ function isolateEnvironment(root: string): Map<string, string | undefined> {
   return previous
 }
 
-const environmentOwners = new WeakMap<TestContext, EnvironmentOwner>()
+const environmentOwners = new WeakMap<Parameters<typeof testLifecycle>[0], EnvironmentOwner>()
 
 /** Acquire (or share) the test-context environment owner. A second concurrent
  *  host reuses the SAME original capture and points the process at its own
  *  disposable root; only the last release restores the original. */
-function acquireEnvironment(t: TestContext, root: string): EnvironmentOwner {
+function acquireEnvironment(t: Parameters<typeof testLifecycle>[0], root: string): EnvironmentOwner {
   const existing = environmentOwners.get(t)
   if (existing === undefined || existing.refs === 0) {
     const owner: EnvironmentOwner = { previous: isolateEnvironment(root), refs: 0, restored: false }
@@ -614,7 +613,7 @@ function restoreEnvironment(previous: ReadonlyMap<string, string | undefined>): 
  * refcount, so concurrent hosts restore the original only at the last release).
  */
 export async function startOptionalBundleHost(
-  t: TestContext,
+  t: Parameters<typeof testLifecycle>[0],
   settings: OptionalBundleHostOptions,
 ): Promise<OptionalBundleHost> {
   const resolution = resolveOptionalBundleInstallation(settings.bundles ?? [])

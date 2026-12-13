@@ -23,7 +23,7 @@
  * POSIX BOUNDARY: on a POSIX Host a backslash is an ordinary FILENAME character,
  * but the reused TS8-A path resolver selects its Windows dialect from the token
  * alone and normalizes the separators (a pinned cross-dialect contract of the
- * Client-local completion — `test/domain-file-completion.test.ts`). The
+ * Client-local completion — `test/domain/domain-file-completion.vitest.ts`). The
  * augmentation therefore does NOT CLAIM an ambiguous POSIX token that contains a
  * backslash: such a token is left to the official provider rather than searched
  * in a scope we cannot represent verbatim. This is a deliberate fail-closed

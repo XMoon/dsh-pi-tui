@@ -3,6 +3,18 @@ import type { SessionSummary } from '../../runtime/session-reader-port.ts'
 import type { SessionActivityFact, SessionInspectorData, SessionWorkspaceFact } from '../../runtime/session-workspace-facts-port.ts'
 import type { SessionBrowserStatusRow, SessionBrowserStatusSnapshot } from '../../runtime/session-browser-status.ts'
 import type { HostDirectoryBrowsePort } from '../../runtime/host-directory-browse-port.ts'
+import type {
+  SessionArchiveActionOutcome,
+  SessionForkActionOutcome,
+  SessionForkLiveAdmission,
+  SessionForkTarget,
+  SessionRenameActionOutcome,
+  SessionRenameIntent,
+  SessionRenameTarget,
+  WorkspaceActionOutcome,
+  WorkspaceFolderTarget,
+  WorkspaceMoveDirection,
+} from './session-archive-action.ts'
 
 export interface SessionBrowserWorkspaceMetadata {
   readonly workspaceId: string
@@ -10,10 +22,100 @@ export interface SessionBrowserWorkspaceMetadata {
   readonly path: string
 }
 
+/** SB-3: the Client-local archive view filter. `hide` is the default;
+ *  `show` keeps archived rows visible (read-only) and `only` lists just the
+ *  proven archived rows. It is presentation state, never a Host write. */
+export type SessionBrowserArchiveFilter = 'hide' | 'show' | 'only'
+
+/** SB-6: the Client-local grouping of the Browser. `workspace` is the default
+ *  one-row-per-Folder view; `tree` nests every really registered Workspace
+ *  under its nearest registered ancestor; `flat` lists the eligible corpus once
+ *  with no Folder row. It is presentation state, never a Host write. */
+export type SessionBrowserGroupMode = 'workspace' | 'tree' | 'flat'
+
+/** SB-6: the Client-local ordering. `activity` keeps the real Activity
+ *  priority then official updatedAt; `updated` orders by updatedAt only. The
+ *  official pin MRU always leads in both modes. */
+export type SessionBrowserSortMode = 'activity' | 'updated'
+
+/** SB-6: the typed identity of one View Options row. The SAME table feeds both
+ *  renderers, so neither one maintains a second label/order authority. */
+export type SessionBrowserViewOptionId =
+  | 'group:workspace'
+  | 'group:tree'
+  | 'group:flat'
+  | 'sort:activity'
+  | 'sort:updated'
+  | 'archive:hide'
+  | 'archive:show'
+  | 'archive:only'
+
+/** ONE typed single-field mutation the View Options page can apply. */
+export type SessionBrowserViewOption =
+  | { readonly kind: 'group'; readonly value: SessionBrowserGroupMode }
+  | { readonly kind: 'sort'; readonly value: SessionBrowserSortMode }
+  | { readonly kind: 'archive'; readonly value: SessionBrowserArchiveFilter }
+
+export interface SessionBrowserViewOptionDefinition {
+  readonly id: SessionBrowserViewOptionId
+  readonly section: 'Group' | 'Sort' | 'Archived'
+  readonly label: string
+  readonly option: SessionBrowserViewOption
+}
+
+/** The ONE fixed View Options table, in display order. */
+export const SESSION_BROWSER_VIEW_OPTIONS: readonly SessionBrowserViewOptionDefinition[] = [
+  { id: 'group:workspace', section: 'Group', label: 'Workspace', option: { kind: 'group', value: 'workspace' } },
+  { id: 'group:tree', section: 'Group', label: 'Tree', option: { kind: 'group', value: 'tree' } },
+  { id: 'group:flat', section: 'Group', label: 'Flat', option: { kind: 'group', value: 'flat' } },
+  { id: 'sort:activity', section: 'Sort', label: 'Activity', option: { kind: 'sort', value: 'activity' } },
+  { id: 'sort:updated', section: 'Sort', label: 'Updated', option: { kind: 'sort', value: 'updated' } },
+  { id: 'archive:hide', section: 'Archived', label: 'Hide', option: { kind: 'archive', value: 'hide' } },
+  { id: 'archive:show', section: 'Archived', label: 'Show', option: { kind: 'archive', value: 'show' } },
+  { id: 'archive:only', section: 'Archived', label: 'Only', option: { kind: 'archive', value: 'only' } },
+]
+
+/** The candidate label of one option; the section is its own heading. */
+export function sessionBrowserViewOptionLabel(option: SessionBrowserViewOptionDefinition): string {
+  return option.label
+}
+
+/** The exact option ids the THREE current values select. */
+export function currentSessionBrowserViewOptionIds(
+  groupMode: SessionBrowserGroupMode,
+  sortMode: SessionBrowserSortMode,
+  archiveFilter: SessionBrowserArchiveFilter,
+): readonly SessionBrowserViewOptionId[] {
+  return [
+    SESSION_BROWSER_VIEW_OPTIONS.find(option => option.option.kind === 'group' && option.option.value === groupMode)!.id,
+    SESSION_BROWSER_VIEW_OPTIONS.find(option => option.option.kind === 'sort' && option.option.value === sortMode)!.id,
+    SESSION_BROWSER_VIEW_OPTIONS.find(option => option.option.kind === 'archive' && option.option.value === archiveFilter)!.id,
+  ]
+}
+
+/** One row's archive posture under the accepted Client-root view. `unknown`
+ *  means the view cannot prove either state: it is never "unarchived". */
+export type SessionBrowserArchiveFact = 'current' | 'archived' | 'unknown'
+
 export type SessionBrowserRow = SessionSummary & {
   readonly title?: string
   readonly workspace?: SessionBrowserWorkspaceMetadata
+  /** The row's archive posture from the SAME accepted Workspace snapshot. */
+  readonly archive?: SessionBrowserArchiveFact
 }
+
+/** The exact title fact carried by a pre-editor admission. `empty` is a
+ *  proved no-title outcome; `unknown` never reaches an editable editor. */
+export type SessionBrowserRenameTitle =
+  | { readonly kind: 'known'; readonly value: string }
+  | { readonly kind: 'empty' }
+
+export type SessionBrowserRenameAdmission =
+  | { readonly kind: 'editable'; readonly intent: SessionRenameIntent; readonly title: SessionBrowserRenameTitle }
+  | { readonly kind: 'open-required'; readonly notice: string }
+  | { readonly kind: 'stale' }
+  | { readonly kind: 'unavailable'; readonly notice: string }
+  | { readonly kind: 'busy'; readonly notice: string }
 
 export type SessionBrowserPriority = 'needs' | 'working' | 'unread' | 'recent'
 export type SessionBrowserPending =
@@ -40,6 +142,14 @@ export interface SessionBrowserRowClassification {
   readonly source: SessionActivityFact['attentionSourceState']
   readonly browseEligible: boolean
   readonly searchEligible: boolean
+  /** The archive posture this classification was made under. */
+  readonly archive: SessionBrowserArchiveFact
+  /** Open/Resume/Return availability: never for archived or unprovable rows. */
+  readonly openable: boolean
+  /** The explicit Unarchive action: only for a proven archived row. */
+  readonly unarchivable: boolean
+  /** Whether the active archive filter admits this row (browse AND search). */
+  readonly filterEligible: boolean
 }
 
 /** Whether the Client-root eligibility proves THIS Client may answer the
@@ -85,11 +195,24 @@ function classifyPending(
  * excluded from an ordinary query, while Browse retains a proved Needs/Working
  * row as a real active-session exception. */
 export function classifySessionBrowserRow(
-  row: Pick<SessionBrowserRow, 'id' | 'origin' | 'blank'>,
+  row: Pick<SessionBrowserRow, 'id' | 'origin' | 'blank' | 'archive'>,
   activity: SessionActivityFact | undefined,
   eligibility: readonly SessionBrowserAnswerEligibility[] | undefined,
   status?: SessionBrowserStatusRow | undefined,
+  filter: SessionBrowserArchiveFilter = 'hide',
 ): SessionBrowserRowClassification {
+  const archive = row.archive ?? 'current'
+  // A proven archived row is filtered out under Hide and is the ONLY row under
+  // Only. An UNKNOWN archive fact cannot prove "archived", so Hide keeps it
+  // visible (the UI states the unknown fact) while Only excludes it; its Open
+  // action is unavailable in every filter.
+  const filterEligible = filter === 'show'
+    ? true
+    : filter === 'hide'
+      ? archive !== 'archived'
+      : archive === 'archived'
+  const openable = archive === 'current'
+  const unarchivable = archive === 'archived'
   const exactActivity = activity?.sessionId === row.id ? activity : undefined
   const exactStatus = status?.sessionId === row.id ? status : undefined
   const live = classifyLiveEligibility(row.id, eligibility)
@@ -110,8 +233,12 @@ export function classifySessionBrowserRow(
     completionUnread,
     answerable,
     source: exactActivity?.attentionSourceState ?? 'unknown',
-    browseEligible: normal && (row.blank !== true || answerable || working),
-    searchEligible: normal && row.blank !== true,
+    browseEligible: normal && filterEligible && (row.blank !== true || answerable || working),
+    searchEligible: normal && filterEligible && row.blank !== true,
+    archive,
+    openable,
+    unarchivable,
+    filterEligible,
   }
 }
 
@@ -144,6 +271,14 @@ export interface SessionBrowserWorkspaceSnapshot {
   readonly revision: number
   readonly state: 'loading' | 'ready' | 'unavailable'
   readonly facts: readonly SessionWorkspaceFact[]
+  /** The complete registry-global archive set of the accepted view. It is
+   *  meaningful only while `state === 'ready'`: an unknown view is never an
+   *  empty "nothing archived" fact, and every archive admission reads the
+   *  Client-root observation directly. */
+  readonly archivedSessionIds: ReadonlySet<string>
+  /** The complete registry-global pin set of the accepted view (same
+   *  readiness rule as {@link archivedSessionIds}). */
+  readonly pinnedSessionIds: readonly string[]
   readonly baselineProven: boolean
   readonly activityRevision?: number
   readonly activityRosterRevision?: number
@@ -193,6 +328,16 @@ export interface SessionBrowserReadSnapshot {
    *  selected (never a stats map for the whole roster). */
   readonly inspector?: SessionInspectorSnapshot
   readonly workspace?: SessionBrowserWorkspaceSnapshot
+  /** SB-3: the active Client-local archive filter of this view (presentation
+   *  state only; never a Host fact). Absent means the presentation has no
+   *  archive filter owner and every row keeps its proven posture. */
+  readonly archiveFilter?: SessionBrowserArchiveFilter
+  /** SB-6: the active Client-local grouping. Absent means this composition has
+   *  no view owner; the presentation keeps its historical Workspace mode. */
+  readonly groupMode?: SessionBrowserGroupMode
+  /** SB-6: the active Client-local ordering. Absent means no view owner and the
+   *  historical Activity order. */
+  readonly sortMode?: SessionBrowserSortMode
   readonly listError?: string
   readonly projectionError?: string
   readonly searchError?: string
@@ -262,6 +407,74 @@ export interface SessionBrowserPanelRequest {
    *  `undefined` clears. Optional solely for presenters/fixtures without the
    *  seam; both production renderers forward it. */
   readonly onInspectorSelection?: (selection: SessionInspectorSelection | undefined) => void
+  /** SB-3: the ONE archive action owner of this composition. Absent = the
+   *  presenter paints no archive/unarchive action and dispatches nothing. */
+  readonly onArchiveSession?: (sessionId: string, viewRevision: number) => Promise<SessionArchiveActionOutcome>
+  /** Whether the backend supports archiving the ACTUAL current Session.
+   *  Direct is false, so its current Archive entry is not painted; Remote is
+   *  true. Absent keeps the ordinary availability rule. */
+  readonly archiveCurrentSupported?: boolean
+  /** SB-3: the explicitly confirmed `stopActivity:true` follow-up for the
+   *  SAME painted target/view revision. */
+  readonly onConfirmArchiveStop?: (sessionId: string, viewRevision: number) => Promise<SessionArchiveActionOutcome>
+  /** SB-3: restore one proven archived Session. */
+  readonly onUnarchiveSession?: (sessionId: string, viewRevision: number) => Promise<SessionArchiveActionOutcome>
+  /** SB-4A: pin/unpin one painted Session through the ONE root action owner.
+   *  Absent = this composition cannot prove the metadata capability, so no pin
+   *  verb is painted. */
+  readonly onPinSession?: (sessionId: string, viewRevision: number) => Promise<SessionArchiveActionOutcome>
+  readonly onUnpinSession?: (sessionId: string, viewRevision: number) => Promise<SessionArchiveActionOutcome>
+  /** SB-4B: the ONE selected Rename owner of this composition. Absent = the
+   *  presenter paints no Rename entry and dispatches nothing. */
+  readonly onRenameSession?: (
+    intent: SessionRenameIntent,
+    rawTitle: string,
+    liveAdmission?: () => boolean,
+  ) => Promise<SessionRenameActionOutcome>
+  /** The pre-editor admission; absent = no Rename entry. */
+  readonly onRenameAdmission?: (
+    target: SessionRenameTarget,
+  ) => SessionBrowserRenameAdmission
+  /** SB-4C: the ONE publication-only selected Fork owner of this composition.
+   *  Absent = the presenter paints no Fork entry and dispatches nothing. The
+   *  presenter supplies its live page/seat proof; the read owner composes the
+   *  exact accepted-row/query fact and the action owner adds root archive. */
+  readonly onForkSession?: (
+    target: SessionForkTarget,
+    liveAdmission?: SessionForkLiveAdmission,
+  ) => Promise<SessionForkActionOutcome>
+  /** SB-3: copy the complete canonical Session id through the ONE shared
+   *  client clipboard policy; `true` only when that policy delivered. */
+  readonly onCopySessionId?: (sessionId: string) => Promise<boolean>
+  /** SB-5: the registered-Workspace verbs of the painted Folder. Absent = no
+   *  Folder Actions entry is painted. The target is a Host Workspace id; the
+   *  optional `liveAdmission` is the renderer's own seat proof, re-checked by
+   *  the shared owner right before the real call. */
+  readonly onRenameWorkspace?: (
+    target: WorkspaceFolderTarget,
+    rawTitle: string,
+    liveAdmission?: () => boolean,
+  ) => Promise<WorkspaceActionOutcome>
+  readonly onMoveWorkspace?: (
+    target: WorkspaceFolderTarget,
+    direction: WorkspaceMoveDirection,
+    liveAdmission?: () => boolean,
+  ) => Promise<WorkspaceActionOutcome>
+  /** Absent = no Remove entry is painted (the revocation seam is required). */
+  readonly onRemoveWorkspace?: (target: WorkspaceFolderTarget, liveAdmission?: () => boolean) => Promise<WorkspaceActionOutcome>
+  /** Whether the shared owner can move a Folder one step in the given
+   *  direction from the SAME accepted view; false paints no executable Move. */
+  readonly workspaceMoveAnchor?: (
+    target: WorkspaceFolderTarget,
+    direction: WorkspaceMoveDirection,
+  ) => { readonly beforeWorkspaceId: string | undefined; readonly crossesWorkspaceId: string; readonly hostPosition: number; readonly hostCount: number } | undefined
+  /** The raw Host position of a Folder (1-based) even when no move is legal. */
+  readonly workspaceOrderPosition?: (target: WorkspaceFolderTarget) => { readonly hostPosition: number; readonly hostCount: number } | undefined
+  /** SB-3/SB-6: the ONE Client-local view-option write. Absent = this
+   *  composition has no view owner, so F4/the View page is not painted. One
+   *  call mutates exactly one field; the shared read owner decides whether the
+   *  change is an archive re-projection or a Group/Sort-only publication. */
+  readonly onSetViewOption?: (option: SessionBrowserViewOption) => void
   readonly onClose: () => void
 }
 

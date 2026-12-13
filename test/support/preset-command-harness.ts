@@ -212,6 +212,11 @@ function stubRunner(options: {
    *  handler's only business authority). Used by the command-settlement
    *  family to script exact `WriteOutcome`s without a Host. */
   presetsPort?: PresetCatalog
+  /** SB-3: the ONE Client-local archive fact the /preset admission reads. */
+  workspaceArchive?: { archiveState(sessionId: string): 'current' | 'archived' | 'unknown' }
+  /** SB-3: a holdable session-transition gate (the production gate can wait
+   *  behind a transition while the archive fact changes). */
+  transitionGate?: <T>(task: () => T | Promise<T>) => Promise<T>
 }): { runner: TuiCommandRunner; pending: { value: string | undefined }; refreshes: CatalogRefreshRequest[] } {
   const pending = { value: undefined as string | undefined }
   const refreshes: CatalogRefreshRequest[] = []
@@ -328,8 +333,7 @@ function stubRunner(options: {
     },
     refreshStatus: () => {},
     progressUpdatesState: { mode: 'milestones' }, responseStyleState: { style: 'default' }, gitAttributionState: { mode: 'off' },
-    focusEnabled: () => false,
-    setFocusMode: () => {},
+    displayPreset: () => 'full' as const, setDisplayPreset: () => ({ kind: 'unchanged' as const, preset: 'full' as const }),
     setNotificationMode: () => {}, currentNotificationMode: () => 'unfocused', currentNotificationMethod: () => 'auto',
     setTerminalProgressMode: () => {}, setNotificationMethod: () => {},
     updateWelcomeCard: () => {},
@@ -337,7 +341,8 @@ function stubRunner(options: {
     openTasksBrowser: () => {}, openScheduleWorkspace: () => ({ kind: 'success' } as const), createPluginManagerPage: () => undefined,
     openRewindPicker: () => {},
     sessionTransitionPending: () => false,
-    withSessionTransition: async <T>(task: () => T | Promise<T>) => task(),
+    ...(options.workspaceArchive === undefined ? {} : { workspaceArchive: options.workspaceArchive as never }),
+    withSessionTransition: options.transitionGate ?? (async <T>(task: () => T | Promise<T>) => task()),
     withWriter: async <T>(_scope: unknown, task: () => T | Promise<T>) => task(),
     withPromptAdmission: async <T>(_agent: unknown, _line: string, task: () => T | Promise<T>) => task(),
     enterView: async () => {},
@@ -408,6 +413,10 @@ export function setup(options: {
   noPresets?: boolean
   /** Replace the preset catalog sub-domain with a scripted port. */
   presetsPort?: PresetCatalog
+  /** SB-3: the ONE Client-local archive fact the /preset admission reads. */
+  workspaceArchive?: { archiveState(sessionId: string): 'current' | 'archived' | 'unknown' }
+  /** SB-3: a holdable session-transition gate. */
+  transitionGate?: <T>(task: () => T | Promise<T>) => Promise<T>
   /** The runner's displayed/current Session preset read. */
   currentPreset?: () => string | undefined
   /** Replace the mounted PiTui Preset presenter (mount-window command fencing). */
@@ -475,6 +484,8 @@ export function setup(options: {
     clearExtensionError: options.clearExtensionError,
     presetsPort: options.presetsPort,
     currentPreset: options.currentPreset,
+    workspaceArchive: options.workspaceArchive,
+    transitionGate: options.transitionGate,
   })
   const surface = registerTuiCommandsWithDirectSeams(runner, undefined, options.presetPresentation)
   const def = commands.defs.find(entry => entry.name === 'preset')

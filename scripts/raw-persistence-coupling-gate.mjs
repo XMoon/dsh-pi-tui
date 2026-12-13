@@ -24,13 +24,13 @@ import { pathToFileURL } from 'node:url'
 
 /** The forbidden physical-coupling tokens, each with its fix hint. */
 export const FORBIDDEN_PATTERNS = [
-  { pattern: /\breadRaw\b/gu, label: 'readRaw', fix: 'read through sessionQuery.observeSession instead' },
-  { pattern: /\.locate\(/gu, label: '.locate(', fix: 'never resolve a physical session artifact path' },
-  { pattern: /session\.jsonl/gu, label: 'session.jsonl', fix: 'never guess the physical log filename' },
-  { pattern: /session\.v\d/gu, label: 'session.vN', fix: 'never guess a generation-suffixed log filename' },
+  { pattern: /\breadRaw\b/u, label: 'readRaw', fix: 'read through sessionQuery.observeSession instead' },
+  { pattern: /\.locate\(/u, label: '.locate(', fix: 'never resolve a physical session artifact path' },
+  { pattern: /session\.jsonl/u, label: 'session.jsonl', fix: 'never guess the physical log filename' },
+  { pattern: /session\.v\d/u, label: 'session.vN', fix: 'never guess a generation-suffixed log filename' },
 ]
 
-const SCANNABLE_EXTENSIONS = new Set(['.ts', '.mts', '.cts', '.js', '.mjs', '.cjs'])
+const SCANNABLE_EXTENSIONS = new Set(['.ts', '.tsx', '.mts', '.cts', '.js', '.mjs', '.cjs'])
 
 export function collectSourceFiles(rootDir, files = []) {
   for (const entry of readdirSync(rootDir, { withFileTypes: true })) {
@@ -83,4 +83,4 @@ function main() {
   process.exitCode = 1
 }
 
-if (process.argv[1] === pathToFileURL(import.meta.filename).href) main()
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) main()

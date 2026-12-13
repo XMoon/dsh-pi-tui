@@ -2,8 +2,9 @@
 
 This document owns the long-lived Host/Client boundary: locality, the semantic
 port contract, Direct/Remote equivalence, currentness/identity rules and the
-qualification tiers. Direct is the default public backend; `daemon` is the
-opt-in local split-process backend: the Host/Client link is supported on
+qualification tiers. `daemon` is the default public backend on the supported
+platforms; Direct remains explicitly selectable and the default elsewhere.
+The local split-process Host/Client link is supported on
 Linux, macOS and Windows (native x64, ordinary local fixed-NTFS paths), and one
 Host process plus zero or more Client processes
 (`dist/local-host.mjs` / `dist/local-client.mjs`; the Host lifetime is
@@ -16,10 +17,11 @@ configuration and preserves the same semantic Host/Client contract. The former i
 `src/**` into a test-only carrier and composes no production graph.
 
 `@xmoon76/dsh-pi-tui/native-client` is the public headless Client entry for
-same-user programmatic consumers on Linux and macOS. It uses the same installed
+same-user programmatic consumers on Linux, macOS and Windows x64. It uses the same installed
 DSH Client modules, authenticated transport, Store closure and Session/Writer
-authority as the Daemon TUI Client; it adds no Host RPC, no second composition
-root and no TUI/Surface state. `attachNativeClient` is attach-only: callers own
+authority as the Daemon TUI Client; beyond its explicit optional scoped-contribution
+holds it adds no Host RPC, and it adds no second composition root or TUI/Surface
+state. `attachNativeClient` is attach-only: callers own
 the Host lifecycle, and `close()` releases only the Client-owned resources and
 an officially claimed connection. The current DSH host may leave an unclaimed
 lightweight Peer issued before a lost `/connect` response until Host shutdown;
@@ -137,13 +139,16 @@ a staging failure proves no command was dispatched.
 
 `src/app/host/**` is the bundle's permanent Host plane: it registers with
 explicit `inject` and `ctx.reflect.get`, and consumers read only semantic DTOs or
-port values. `src/app/host/pi-tui-host-runtime.ts` is the ONE built-in Host
-Runtime Loader row; `src/app/host/features/**` are its private business
-modules, not independent plugins. The row publishes readiness only after the
-shared private contribution and every required service binding are live.
+port values. `src/app/host/pi-tui-host-runtime-owner.ts` is the ONE root-owned
+Host Runtime mounted directly on the official Host root Context;
+`src/app/host/features/**` are its private business modules, not independent
+plugins, and `src/app/host/pi-tui-host-runtime.ts` (`split-host-pi-tui-runtime`)
+is retained only as the legacy config compatibility carrier. The root-owned
+runtime publishes readiness only after the shared private contribution and every
+required service binding are live.
 
 Process roots and the sanctioned lazy edge are owned by
-[overview.md](./overview.md#composition-zone). Direct (the production default)
+[overview.md](./overview.md#composition-zone). Direct
 uses the caller's Host Context without Remote modules. The Split Client uses
 its own Context, the official transport and one pre-built semantic assembly
 and owner registry, adopted by the runner by identity (see
@@ -185,9 +190,10 @@ second Host service or runtime graph.
 
 `dsh --profile pi-tui` selects ONE backend per cold launch. The single
 configuration authority is the official Profile Config `tui-startup.backend`
-(rendered by the startup row's `.volatile()` schema), overridable for one launch
-by the `DSH_PI_TUI_BACKEND` environment variable. The fixed precedence is
-`DSH_PI_TUI_BACKEND` > Profile backend > `direct`, and `direct` is the default.
+(rendered by the startup row's `.volatile()` schema), overridable by
+`DSH_PI_TUI_BACKEND` in the launch environment. The fixed precedence is
+`DSH_PI_TUI_BACKEND` > Profile backend > the platform default
+(`daemon` on Linux, macOS and Windows; `direct` elsewhere).
 There is no `--backend` CLI flag and no `wire-local` alias: an empty or unknown
 environment value (including case variants) is an illegal input that fails
 closed with a stable reason, never a silent Direct fallback; an illegal Profile
@@ -224,13 +230,29 @@ environment override never writes back to the Profile. The `.volatile()` Config
 value lets a Direct and a Remote TUI Client read and write the same Host Profile
 node through the official revision-checked Settings mutation.
 
+The same volatile namespace owns Profile onboarding progress:
+`pending` (default), `backend-confirmed` (explicit Daemon confirmation,
+service choice pending), or `complete` (Direct accepted or service choice
+disposed of). An absent/unknown progress projection is not pending.
+An explicit runtime choice writes backend and progress atomically; Keep
+Direct and service completion write only progress. Ordinary Backend and
+Setup operations do not write progress. A pending raw USER Daemon is
+silent; a pending inherited/default Daemon or Direct may offer the runtime
+choice. Only normal Profile-selected cold launches can automatically offer
+unfinished onboarding, once at the mounted, registered idle surface after
+initial Session activation (if any). Explicit launch targets, overrides,
+HMR, reexec, input-owned activation and competing owners do not receive an
+automatic offer. The offer is a Client Overlay; the Settings Backend entry
+can explicitly continue an eligible choice. Merely offering never writes
+Config.
+
 ## Split-process local Host transport
 
 The internal split-process entry is one Host process plus zero or more Client
 processes from ONE installed npm package. The Host lifetime is independent of
 Client attachment and may continue with zero active Clients. The local Host
 transport is supported on Linux, macOS and Windows for interactive Clients.
-On Windows the supported domain is native Windows 11 x64, an ordinary user and
+On Windows the supported domain is native Windows x64, an ordinary user and
 an ordinary local fixed-NTFS profile path; the same independent Host,
 management plane, official Web frontend and ACP ingress (the same profile-scoped
 local endpoint, a native Named Pipe) are available. Plain `daemon install`
@@ -423,9 +445,12 @@ the kernel seat where one is required. The ACP ingress contract is owned by
   files are never deleted by another instance. A Client from a different
   installed build of the same protocol and DSH runtime is admitted through the
   same authenticated carrier and leaves the live Host, its work and its
-  registry/launch files untouched. A Client whose protocol or DSH runtime
-  differs is refused before authentication, also leaving the live Host
-  untouched.
+  registry/launch files untouched. Business Clients and business control paths
+  whose protocol or DSH runtime differs are refused before authentication, also
+  leaving the live Host untouched. Only `daemon status` and an explicit daemon
+  `stop`/`restart` authenticate such a Host through the administrative identity
+  carrier, to diagnose it truthfully and let the operator stop or restart it
+  safely (see [host-daemon.md](./host-daemon.md#daemon-management-commands)).
 - **Explicit Host-stop-on-exit (M6 UX PR2).** The ordinary Client detach above
   is the default and never stops a Host. ONE narrow, separately authorized
   exception exists: when a running Daemon Client has itself made a verified
@@ -447,6 +472,9 @@ the kernel seat where one is required. The ACP ingress contract is owned by
   is `indeterminate` and the next Client reconciles it from the Host's durable
   log instead of retrying. The protocol guarantees only a reconnect to the same
   Host; a Host crash is not a graceful migration.
+- **Daemon TUI main-view occupancy.** Automatic New reuse is bounded by the
+  Host-owned main-view occupancy contract below; an explicit
+  `--session`/`-c`/`/resume` remains an intentional share.
 - **Client-only reexec handoff.** Replacing the Client's own installed build
   never replaces the Host. The old Client captures its authoritative live facts
   (`connected` transport and current generation, mounted surface, the
@@ -533,6 +561,45 @@ the kernel seat where one is required. The ACP ingress contract is owned by
   remain intact. The user may retry the cancelled operation after reload.
 
 
+### Daemon TUI main-view occupancy
+
+Automatic New (`/new`, Folder `New session`, sessionless first owner, chooser
+Use/Verify) may reuse a candidate blank Session only when no OTHER live Daemon
+TUI main view claims it. Each Daemon TUI Client root owns ONE process-lifetime
+occupancy adapter keyed by its exact kernel process identity (pid plus immutable
+birth facts); it is not a second current-Session authority, navigation gate,
+Session lifetime owner or persisted store.
+
+The ONE Host-owned `piTuiSessionAllocation` authority (inside the package's
+existing private contribution; no second Gateway, route or Loader row)
+serializes the admission, the official `SessionController.create` settlement and
+the per-process claim commit in ONE Host FIFO. The Client sends every originally
+eligible blank candidate in the official raw order and never picks the winner;
+after the actual identity returns, it admits that exact id through the public
+official catalogue (at most two sequential refreshes) and retains it. The
+official `SessionController.create` remains the only creation authority — its
+blank/attach/preset/archive semantics and its errors are never re-implemented,
+and a dispatched create is never retried.
+
+- An explicit `--session`/`-c`/`/resume` remains an intentional share: the
+  target is reserved before the retain, but another window's claim does not
+  refuse it. A blank claimed by another window is no longer an automatic
+  candidate for this one.
+- Claims are per exact process birth; `unknown` (permission/native failure) is
+  never death. A normal Client exit, crash or signal loss releases the claim
+  through real process termination (lazy Host reclaim), not through a
+  heartbeat/TTL, occupancy file or database.
+- A same-Host reconnect syncs only the existing held cut once — it never
+  re-acquires or creates. A late lower-revision sync is refused and cannot
+  delete a newer acquisition; a lost sync ACK never claims the Host released.
+- An accepted Client reexec holds the exact Session's real claims across the
+  parent teardown and transfers them to the replacement child through the real
+  kernel parent relationship; the child restore is the only path allowed to use
+  the transfer. A same-PID qualification surface revision holds the claims
+  across the revision gap.
+- The Host stays the execution and durability owner; no second Session owner,
+  global Session lock or Client-side claim of global exclusivity exists.
+
 ### Profile-scoped Host process manager
 
 The daemon process-manager lifecycle and profile ownership contract are now
@@ -550,15 +617,19 @@ The ACP transport and bounded connection/session-view contract are owned by
 
 ### Local protocol and version evolution
 
-`dsh-pi-tui/local/2` is the required Host/Client wire contract. It is
+`dsh-pi-tui/local/3` is the required Host/Client wire contract. It is
 independent of the `@xmoon76/dsh-pi-tui` package version and build fingerprint:
-two builds that both name `local/2` interoperate across versions. Both sides
+two builds that both name `local/3` interoperate across versions. Both sides
 must name exactly this protocol and the same DSH runtime version; the exact
 paired DSH version is owned by the package manifest, compatibility matrix and
-release data, not by this document. `local/2` is the protocol baseline of the
-first Split-mode opening; `local/1` pairs are refused at
-connect with `HOST_PROTOCOL_INCOMPATIBLE`, and a refusal never stops, replaces
-or mutates the live Host or its running Turns.
+release data, not by this document. `local/3` is the required baseline for the
+Daemon TUI main-view occupancy contract; `local/2` (the previous Split-mode
+baseline) and `local/1` pairs are refused at connect with
+`HOST_PROTOCOL_INCOMPATIBLE`, and a refusal never stops, replaces or mutates the
+live Host or its running Turns. There is no automatic reuse of an old-protocol
+Host: adopting a new release across a `local/2` → `local/3` protocol boundary or
+a DSH runtime boundary requires stopping before upgrading or running the explicit
+safe stop/restart/install recovery procedure in the [daemon guide](../guides/daemon.md#adopt-an-installed-update-linux--macos).
 
 The Client's DSH runtime identity is the DSH installation that owns the CLI in
 Direct, or the official Profile launcher's install anchor in a Split surface
@@ -568,41 +639,80 @@ reads that ONE Client-local source. The authenticated Host record's
 never a substitute for the Client's own installed runtime version; the TUI
 bundle version is always this package's own manifest version.
 
-A v2 peer guarantees the required official Session, Turn, Job, Question and
+A v3 peer guarantees the required official Session, Turn, Job, Question and
 Approval semantics plus this package's current required private Remotes (file
 references, terminal progress and session-view presence — the last one feeds
-the prompt admission gate and is REQUIRED, never degraded). Optional read-only
+the prompt admission gate and is REQUIRED, never degraded — plus the
+Session-allocation authority, which is also REQUIRED and never degraded). Optional
 functionality may be added without a protocol bump only when its consumers
-degrade safely: losing it must not lose, rewrite or duplicate a business write,
-and a genuinely unregistered optional Remote is classified by the official
+degrade safely after the same-protocol admission: losing it must not lose,
+rewrite or duplicate a business write, and a genuinely unregistered optional
+Remote is classified by the official
 `gateway/invocation-unavailable` answer, never by turning every network,
-authentication or service failure into "unsupported". A breaking change to a
+authentication or service failure into "unsupported". The opt-in scoped
+contribution hold streams are such optional invocations: an old Host's real
+pre-invocation missing-route answer is the only unsupported discriminator, and
+a dispatched unknown, refusal or cleanup-unconfirmed fact keeps its own honest
+classification. A breaking change to a
 required wire API, or a new Client that cannot work without an RPC an old Host
 does not have, requires the next protocol version. Capability registries,
-version negotiation and probe-by-trial-write are not part of v2.
+version negotiation and probe-by-trial-write are not part of v3.
 
 Client admission and Host self-publication are different decisions: a Client
 compares only the protocol and exact DSH runtime, while the Host must publish
 its own exact protocol, bundle, DSH runtime and build fingerprint.
 Authentication then compares every identity field, including the Host buildId
 and bundle, against the registry, and generation currentness compares the same
-Host's full identity. A protocol or DSH mismatch never stops, replaces or
-mutates the live Host; the Client reports the refusal and in-memory work stays
-with the Host.
+Host's full identity. A protocol or DSH mismatch never lets a business Client
+stop, replace or mutate the live Host; the Client reports the refusal and
+in-memory work stays with the Host (explicit administrative `daemon
+stop`/`restart` identity recovery is governed separately by
+[host-daemon.md](./host-daemon.md#daemon-management-commands)).
 
 ### Host composition and the built-in PiTui runtime
 
-The Host Profile's Loader is the only Host composition authority: one
-`runProfile()` creates the Host Context, and every Host service row is owned by
-that Loader. The Host-only overlay disables the TUI surface rows, keeps the B1
-Connection and API-remotes rows, and adds exactly the official Session-serving
-rows plus ONE built-in `@xmoon76/dsh-pi-tui/host-runtime` row. That built-in row
-owns the package's ONE private Typert contribution and its private business
-services. The actual registrations and binding assertions are owned by
-[the Host Runtime](../../src/app/host/pi-tui-host-runtime.ts), not a second
-inventory here. Its feature modules are not independent Loader rows,
-configurable plugins or package subpaths. The row publishes `piTuiHostReady`
-only after every required service binding is live.
+The Host Profile's Loader is the composition authority for official Host
+services and user plugins: one `runProfile()` creates the Host Context, the
+Host-only overlay disables the TUI surface rows, keeps the B1 Connection and
+API-remotes rows, adds the official Session-serving rows, and enables the legacy
+`split-host-pi-tui-runtime` (`@xmoon76/dsh-pi-tui/host-runtime`) config
+compatibility carrier for cold-start admission, migration reads, and hiding its
+retired Settings page. That Loader row owns no private Typert contribution, no
+business services, and no root business teardown authority.
+
+After Loader settlement and canonical `pi-tui-preferences` migration, the Host
+entry mounts [the root-owned Host Runtime](../../src/app/host/pi-tui-host-runtime-owner.ts)
+once directly on the official Host root Context. That root-owned child owns the
+package's ONE private Typert contribution, its private business services, the
+Host Agent prompt owner, and the `piTuiHostReady` readiness gate (published only
+after every required service binding is live). Its feature modules are not
+independent Loader rows, configurable plugins or package subpaths.
+
+Before that mount, the SAME entry constructs the ONE shared scoped-contribution
+owner on the settled root Context and provides it as
+`piTuiScopedContributionsOwner`. The ACP Session access and the root runtime's
+private `piTuiNativeContributions` facade forward to that ONE instance, so an
+exact Agent's MCP set is exclusive across ACP and Native in pending, active,
+retiring and unconfirmed-cleanup states, while the two ingresses may hold
+different kinds of contribution concurrently. The SystemPrompt append is the ONE
+ordinary official same-name section; the Native entry does not keep a second S
+map. The two Native hold methods are optional private stream invocations in the
+same ONE Typert contribution. A Native handle's explicit close only guarantees
+its local settlement; the exact Host MCP retirement terminal, its later real
+re-check and Host-stop settlement belong to the entry owner, never to a Client
+close or a facade withdrawal. The entry's readiness audit requires the owner and
+the facade binding before Ready.
+
+Because the private Host Runtime is root-owned rather than Loader-row-owned and
+reads canonical `piTuiPreferences` live per call instead of hard-injecting it, a
+normal active-profile `@xmoon76/dsh-pi-tui` package install within the same
+exact DSH runtime does not tear down the running private Host runtime.
+Independent plugin HMR and live canonical Settings updates remain active, while
+an explicit Host restart is required to adopt a new installed Host build.
+Genuine removal or invalidation of required dependency providers still follows
+Cordis DI semantics; this contract does not guarantee uninterrupted survival
+across arbitrary dependency teardown, plugin disable/removal, or cross-DSH
+upgrades.
 
 Host Workspace authority has exactly two owners, both official bundle rows with
 the stable ids the official web bundle uses: `workspace`
@@ -743,11 +853,12 @@ are each live exactly once.
 The Host execution graph does not depend on the mutable `tui-startup` provider.
 The Host-only overlay overrides the existing `webserver`, `workspace-files`,
 `workspace-controller` and `directory-picker` rows with `inject: []` and
-removes `tuiStartup` from the eight Host-only execution rows, which keep only their real service dependencies
+removes `tuiStartup` from the Host-only execution rows, which keep only their real service dependencies
 (`split-host-connection`, `split-host-file-upload`,
 `split-host-session-stats`, `split-host-turn-outline`,
 `split-host-session-controller`, `split-host-settings-controller`,
-`split-host-session-log-download`, `split-host-pi-tui-runtime`). A variable
+`split-host-session-log-download`), while `split-host-pi-tui-runtime` stays a
+config-only carrier with no business inject. A variable
 Startup module lifetime therefore cannot own — and dispose with itself — the
 Session, Agent, Connection and attachment ownership established for accepted
 work; the row lifetimes stay with the single DSH Loader. The `tui-startup` row
@@ -800,7 +911,7 @@ operation is the one deliberate token-output exception: the CLI prints the raw
 Host-returned URL on stdout for the user's explicit `web url` action; `web
 status`, `enable` and `disable` never receive or print the URL. The adapter
 holds no status, token, persisted flag or mutation queue of its own, does not
-change the Typert Web RPC descriptors or `local/2`, and all writes still flow
+change the Typert Web RPC descriptors or the local protocol, and all writes still flow
 through the ONE `PiTuiWebAccess.setEnabled()` serialization and the live Loader
 rows. A Host build without the private route answers `404`, which the CLI
 reports as unsupported (`WEB_CLI_UNAVAILABLE`) instead of inventing a state.
@@ -1019,14 +1130,21 @@ Context and verifies the built-in runtime's readiness gates, but it never mounts
 the private contribution/services or the Performance projection, is not the
 production Host graph, and cannot be reached from `src/**`. Nothing here promises
 that an arbitrary Host business plugin reload is transparent to running work:
-the Host rows and plugin resources follow the official DSH Loader and Plugin
-Manager lifecycle, while a Client-only surface revision never touches a Host
-fiber.
+Loader-managed Host rows and user plugins follow the official DSH Loader and
+Plugin Manager lifecycle, while the root-owned PiTui Host Runtime stays mounted
+on the official Host root Context across normal same-runtime package updates
+(and a Client-only surface revision never touches a Host fiber). Because the
+installed package, a newer attached Client, and live canonical `piTuiPreferences`
+can advance ahead of the running Host process, adopting new static Host code
+requires an explicit Host restart, and no guarantee covers arbitrary dependency
+provider teardown or arbitrary package-mapping moves.
 
 The Host-only readiness audit requires every official Session-serving row and
-the built-in row to be ACTIVE and checks the official Typert
-`serviceKey`/`namespace` bindings. The built-in Host Runtime verifies its private
-bindings before publishing `piTuiHostReady`; the Host entry requires that marker,
+the legacy `split-host-pi-tui-runtime` config carrier (for cold-start
+admission) to be ACTIVE, verifies the official Typert `serviceKey`/`namespace`
+bindings, and verifies the root-owned `pi-tui-host-runtime-owner` direct root
+child singleton. The root-owned Host Runtime verifies its private bindings
+before publishing `piTuiHostReady`; the Host entry requires that marker,
 `piTuiPerformanceReady`, and the actual live required services. A missing row,
 artifact, binding or readiness gate fails Host startup before any authenticated
 B1 identity is published.
@@ -1117,7 +1235,7 @@ A Split Client re-projects its view after every navigation commit and every
 display mutation, and its prompt admission (ordinary, steer and queued) awaits
 the current revision's Host ACK before the Client starts its own new Turn; a
 refused or unconfirmed presence refuses that submission truthfully and never
-replays it. `syncView` is part of the required `dsh-pi-tui/local/2` baseline:
+replays it. `syncView` is part of the required `dsh-pi-tui/local/3` baseline:
 a same-protocol Host always serves it and the admission gate never degrades,
 while a different-protocol Host is refused at connect. Another Client is never
 delayed by an unACKed change — the Turn samples the most recent ACKed roster at
@@ -1125,11 +1243,11 @@ its start. The durable `displayPreset` profile value is a startup preference
 only; it is never a Focus voter, and a Web/ACP-only Session stays on the
 official prompt.
 
-Regression anchors: `test/app/agent-prompt-sections.test.ts` (frozen Turn on
+Regression anchors: `test/app/agent-prompt-sections.vitest.ts` (frozen Turn on
 real Session boundaries),
-`test/app/pi-tui-prompt-presence-wire.test.ts` (ACK-after-commit, peer
+`test/app/pi-tui-prompt-presence-wire.vitest.ts` (ACK-after-commit, peer
 identity, stale revision, untrusted Session, peer retirement),
-`test/integration/host-agent-prompt-parity.test.ts` (Direct/Host model-facing
+`test/integration/host-agent-prompt-parity.vitest.ts` (Direct/Host model-facing
 parity and the negative cases).
 
 ### Subagent settings authority
@@ -1412,10 +1530,16 @@ Session creation has exactly ONE directory authority. A Client's local directory
 or immutable-header directory, an official `workspace-id`, or the captured
 source Session — through the Host Workspace Controller, and the resulting
 official WorkspaceId, never a `cwd`, is the sole directory input to Session
-create. The Host registry realpaths and validates the proposed directory, and
-the Session Controller reads the durable directory from its own Workspace
-record, so the persisted `header.cwd` and the Workspace membership always agree
-and a Client can never make its own filesystem authoritative. The source-Session
+create. This WorkspaceId-only rule is the TUI/surface creation contract: the
+headless Native Client may also pass one explicit absolute Host `cwd` to
+the same official Session create without any Client-side resolution, as owned
+by the [Native Client guide](../guides/native-client.md); the official create
+uses that string verbatim and records it as the Session header directory. On
+the WorkspaceId route, the Host registry realpaths and validates the proposed
+directory, and the Session Controller reads the durable directory from its own
+Workspace record, so the persisted `header.cwd` and the Workspace membership
+always agree for that route and a Client can never make its own filesystem
+authoritative. The source-Session
 route is membership-first: `/new` asks for the captured Session's official
 membership, and only a historical Session without one falls back to that
 Session's persisted immutable header directory, re-validated by the Host
@@ -1433,10 +1557,13 @@ reads one complete `workspace.follow` baseline (including the archive set) and o
 raw `session.list` result. A failed or partial read never becomes an empty
 candidate set. Candidates are considered in raw official Session-list item order
 and must be main-origin, unarchived members with the canonical header cwd,
-`blank === true`, and no known different preset. The first eligible id is sent as
-the official create's optional reuse candidate; with none, `sessionId` is omitted.
-The Host may return that candidate or another actual identity, and only the
-returned identity is retained and committed. Every explicit New dispatches exactly
+`blank === true`, and no known different preset. Every eligible id is sent in
+that order to the Host-owned
+[Daemon TUI main-view occupancy](#daemon-tui-main-view-occupancy) authority; the
+Host skips candidates claimed by another live main view and delegates the first
+free one (or omits `sessionId` when none is free) to the ONE official create. The
+Host may return that candidate or another actual identity, and only the returned
+identity is retained and committed. Every explicit New dispatches exactly
 one official create. Owner disposition — exact-binding retention, replacement,
 first owner, stale release and degraded reporting — is owned by
 [actual-id create adoption](concurrency.md#actual-id-create-adoption-and-exact-binding-reuse).
@@ -1728,32 +1855,65 @@ workspace/question/approval store and keeps no cross-session cache.
   superseded generation is never published as the current one. The Remote
   adapter bounds per-Session passive reads (six concurrent reads) as
   backpressure; the bound never truncates the roster.
-- **Workspaces.** `followWorkspaces(signal, mode)` is one caller-owned per-open
-  observation over the official `workspace.follow` stream (Remote) or the
-  official Host `workspaceRegistry` plus `domain/changed` re-reads (Direct). The
-  forwarded frames are `baseline`/`replace`/`upsert`/`remove`/`order` plus
-  `invalidated` (the current generation's membership is no longer proven); the
-  registry-global `archived`/`pinned` sets are not Workspace membership and are
-  ignored. Every generation starts with exactly one baseline, and a baseline is
-  validated against the current Connection generation and the physical stream
-  item before it is accepted; a missing baseline is an unknown Workspace state,
-  never an empty one. The `single-generation` mode (the `-c` startup pairing
-  and explicit one-shot probes) ends the observation on a generation
-  replacement and never stitches old membership onto a new roster. The
-  `recovering` mode (the Browser) uses the official reconnecting Gateway
-  `$stream`: a physical carrier loss or a Connection loss emits `invalidated`
-  and the SAME logical handle consumes a fresh baseline from the replacement
-  generation. A resumed stream that does not prove a fresh baseline within its
+- **Workspaces.** ONE Client-root archive/membership observation is opened
+  before the first guarded open and lives for the Client-process lifetime. It
+  consumes the official `workspace.follow` stream (Remote) or the official Host
+  `workspaceRegistry` plus its committed `domain/changed` payloads (Direct), and
+  folds membership, the registry-global archive set and the pin set into ONE
+  snapshot for every consumer. A lost carrier makes the whole view `unknown`,
+  never an empty set; a later generation's baseline replaces it. The Browser
+  borrows that snapshot and subscribes; it opens no second follow. A ready
+  proof is bound to the transport generation that delivered its baseline: a
+  synchronous archive admission on a replaced generation reports `unknown`
+  until the recovering follow proves a fresh baseline, never the old view. A Direct
+  global event is read from its committed payload, never from a re-read of the
+  lagging registry getter. `followWorkspaces(signal, mode)` remains the
+  caller-owned ONE-shot read for `-c`, explicit probes and suites that must
+  prove a single generation. Every generation starts with exactly one
+  validated baseline; a missing baseline is an unknown Workspace state, never
+  an empty one. The `single-generation` mode ends the observation on a
+  generation replacement and never stitches old membership onto a new roster.
+  The `recovering` mode uses the official reconnecting Gateway `$stream`: a
+  physical carrier loss or a Connection loss emits `invalidated` and the SAME
+  logical handle consumes a fresh baseline from the replacement generation. A resumed stream that does not prove a fresh baseline within its
   bounded resume window fails truthfully instead of waiting forever; a terminal
   (non-carrier) failure ends the handle and is never retried on the same
   generation — only a NEW Connection generation may open ONE new logical
-  handle. The Browser installs its ONE per-open generation observation from the
-  moment it opens, so even an open with no usable generation rebinds when a real
-  one arrives; a duplicate opening baseline inside one physical generation is a
-  protocol error. The handle is disposed exactly once and its asynchronous SDK
-  quiescence is observed, never left floating. Workspace
+  handle. A duplicate opening baseline inside one physical generation is a protocol error. The handle is disposed exactly once with the
+  Client root and its asynchronous SDK quiescence is observed, never left
+  floating. Workspace
   identity/path/title/membership are the Host's values; the Client cwd, HOME or
   PATH is never a membership input.
+- **Archive mutation.** The official registry's archive/unarchive methods are
+  the only archive write authority. The Client reaches them through ONE
+  semantic mutation port (Direct calls `ctx.workspaceRegistry`, Remote calls the
+  generated `workspace` namespace) and reports only that operation's outcome:
+  a durable `archived`/`unarchived` ACK, a typed `workspace/session-active`
+  refusal carrying the Host's real activity, a proved refusal, or
+  `indeterminate` after a dispatched call. An archive ACK is never a stop
+  receipt, a client-visible stop failure does not exist in the supported
+  release, and an `indeterminate` result is never retried. The Client-root
+  observation, not the mutation reply, remains the archive fact for every
+  later admission. A dispatched reply is classified against the generation
+  captured before dispatch: an old-carrier success or refusal is
+  `indeterminate`, never a current-page authorization or a definite refusal.
+- **Registered Workspace mutation.** Rename, remove and reorder of a registered
+  Workspace go through the official `workspace-controller` (Direct calls the
+  mounted in-process service; Remote calls the generated `workspace` namespace)
+  over the same mutation port. The Controller owns trim, the blank check, the
+  same-name refusal, the exact id/anchor checks and the durable write; the
+  Client reports only that operation's outcome and never retries. `delete`
+  removes the registration only: the directory, its Session logs and the
+  registry-global archive/pin sets stay, and the official stream reports it as
+  a `remove` frame only to a Client that received that Workspace. The
+  Client-root observation delivers each accepted frame to its subscribers;
+  **a missing id in a same-generation `replace`/`order`, an unknown view or a
+  lost carrier is never a deletion.** A proved delete ACK and a real `remove`
+  frame each revoke the exact next-create selection through the one
+  `WorkspaceNextIntentOwner` (independently of any open Browser); after a
+  carrier loss only a selection the root had PROVEN present may be revoked by a
+  later complete baseline that no longer lists the same id/revision — it
+  claims the create authority is gone, never that the directory was deleted.
 - **Direct parity.** Direct reads the exact live Agent status and the official
   `workspaceRegistry` it already owns; it fabricates no cross-Session pending
   fact (`attention: 'unknown'`) because it owns no Gateway forwarded-event truth
@@ -1856,11 +2016,11 @@ Callbacks/components/renderers/editors/keybindings remain on their owning side;
 Host-originated declarative UI crosses only as serializable facts/tree/action
 identity.
 
-Regression anchors: `test/app/application-runtime-selection.test.ts` (one loader
+Regression anchors: `test/app/application-runtime-selection.vitest.ts` (one loader
 call, no Direct factory, no user selector),
-`test/runtime/remote/remote-plugin-manager.test.ts` (superseded mutation never paints success),
-`test/runtime/remote/remote-session-writer.test.ts` (post-dispatch generation replacement is
-indeterminate, never replayed), `test/runtime/remote/remote-client-runtime.test.ts` (one
+`test/runtime/remote/runner-remote-plugin-manager.vitest.ts` (superseded mutation never paints success),
+`test/runtime/remote/remote-session-writer.vitest.ts` (post-dispatch generation replacement is
+indeterminate, never replayed), `test/runtime/remote/remote-client-runtime.vitest.ts` (one
 materialized generation and binding identity).
 
 ## Delivered-file read (Host-owned)
@@ -2467,12 +2627,12 @@ refuse. The official Markdown is the Host formatter's text contract, not a
 byte-for-byte reproduction of the TUI Transcript cards (Workflow/Context/visual
 card semantics stay display-only).
 
-Proof: `test/runtime/direct/session-markdown-direct.test.ts`,
-`test/runtime/remote/remote-session-markdown.test.ts`,
-`test/app/remote-semantics-smoke.test.ts`, `test/app/export-command.test.ts`,
-`test/extension/runner-remote-command-plane.test.ts`,
-`test/tui/session-workspace-panel.test.ts` and
-`test/app/session-workspace-lifecycle.test.ts`.
+Proof: `test/runtime/direct/session-markdown-direct.vitest.ts`,
+`test/runtime/remote/remote-session-markdown.vitest.ts`,
+`test/app/remote-semantics-smoke.vitest.ts`, `test/app/export-command.vitest.ts`,
+`test/extension/runner-remote-command-plane.vitest.ts`,
+`test/tui/session-workspace-panel.vitest.ts` and
+`test/app/session-workspace-lifecycle.vitest.ts`.
 
 ## Host Schedule management
 
@@ -2514,12 +2674,12 @@ reported as a rollback; the workspace re-reads the authoritative catalog once
 the connection is current again. The delivery receipt proves a durable Session
 inbox acknowledgement, never a completed model turn.
 
-Proof: `test/runtime/schedule-port.test.ts`,
-`test/runtime/direct/schedule-direct.test.ts`,
-`test/runtime/remote/schedule-remote.test.ts`,
-`test/runtime/parity/schedule-management-parity.test.ts`,
-`test/app/schedule-workspace-controller.test.ts`,
-`test/app/schedule-host-profile.test.ts`.
+Proof: `test/runtime/schedule-port.vitest.ts`,
+`test/runtime/direct/schedule-direct.vitest.ts`,
+`test/runtime/remote/schedule-remote.vitest.ts`,
+`test/runtime/direct/schedule-timing.vitest.ts`,
+`test/app/schedule-workspace-controller.vitest.ts`,
+`test/app/schedule-host-profile.vitest.ts`.
 
 ## Agent Team mode
 
@@ -2569,10 +2729,10 @@ Connection generation / binding, and needs no `agentTeams` write namespace.
 Team members are the Root (`lead`) plus the already-read official Subagent
 catalog rows (`path ?? childId`) — never a second catalog crawl.
 
-Proof: `test/runtime/direct/team-mode-direct.test.ts`,
-`test/runtime/remote/team-mode-remote.test.ts`,
-`test/runtime/direct/team-board-read-direct.test.ts`,
-`test/runtime/remote/team-board-read-remote.test.ts`.
+Proof: `test/runtime/direct/team-mode-direct.vitest.ts`,
+`test/runtime/remote/team-mode-remote.vitest.ts`,
+`test/runtime/direct/team-board-read-direct.vitest.ts`,
+`test/runtime/remote/team-board-read-remote.vitest.ts`.
 
 ## Workflow terminal-state authority
 
@@ -2691,18 +2851,21 @@ Rules:
   implementation files.
 - Never present a Host-only suite as a TUI PASS, a skipped/mode-gated CI step as
   passed, or a lane green on a different snapshot.
-- The Linux split-process lane (`smoke:split-process`) and the macOS
-  public-selector lane (`smoke:macos-split`, driven from an installed npm
-  tarball inside a private macOS tmux server) are distribution-boundary proofs
-  outside L1–L6: they are the tiers that observe a real Host process plus real
-  Client OS processes. What it
-  proves is a list of durable capability classes, not one boundary row: OS
-  process admission and kernel-seat
-  uniqueness; the official authenticated loopback carrier and Host identity;
-  official Session open, durable history and live catch-up through a real
-  surface; accepted Turn/Tool/Job/Child continuity across Client death; pending
-  Question/Approval recovery; Client-only surface revision; the private Host
-  Remotes over the authenticated wire; and the fail-closed upgrade/signal paths.
-  It remains a lane-level proof: it never replaces Direct/Remote parity, it does
-  not prove a capability the lane does not exercise, and a green split lane is
-  not a TUI Session acceptance on its own.
+- The packed Split qualification (the `split-process` CI matrix and the
+  Split Vitest projects against an installed npm tarball inside private OS
+  processes) is a distribution-boundary proof outside L1–L6: it is the tier
+  that observes a real Host process plus real Client OS processes. Release tags require
+  the applicable installed process, browser, native-platform and upgrade
+  qualifications on the actual candidate. The durable capability classes
+  (OS process admission and kernel-seat uniqueness; the
+  official authenticated loopback carrier and Host identity; Session open,
+  durable history and live catch-up through a real surface; Turn/Tool/Job/
+  Child continuity across Client death; pending Question/Approval recovery;
+  Client-only surface revision; the private Host Remotes over the
+  authenticated wire; the fail-closed upgrade/signal paths) are each owned by
+  their own installed E2E files, with focused verification by that feature's
+  owner when it changes. None of it replaces
+  Direct/Remote parity, none proves a capability its file does not exercise,
+  and a green Split run is not a TUI Session acceptance on its own. The run
+  procedures live in the
+  [testing guide](../guides/testing.md#split-process-vitest-e2e).

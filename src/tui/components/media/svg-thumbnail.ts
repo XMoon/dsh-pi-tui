@@ -25,7 +25,7 @@
  * @module @xmoon76/dsh-pi-tui/tui/components/media/svg-thumbnail
  */
 
-import { Image, imageFallback, type Component } from '@xmoon76/pi-tui'
+import { bindSelectionRowMetadata, getSelectionRowMetadata, Image, imageFallback, type Component, visibleWidth } from '@xmoon76/pi-tui'
 import type { ImageGraphics, PixelBody } from '../../graphics/native-image.ts'
 import { effectiveImageProtocol, type EffectiveImageProtocol } from '../../graphics/image-capability.ts'
 import type { ImageProtocolPreference } from '../../graphics/image-protocol-preference.ts'
@@ -183,6 +183,20 @@ export class SvgThumbnail implements Component {
     this.paintedPixel = undefined
   }
 
+  /** Bind copy provenance on the exact fallback rows the producer paints.
+   * The two-cell margin is producer-known chrome; the remaining visible text
+   * is content. Pixel/protocol bodies bind no content here. */
+  private bindFallbackRows(lines: string[], width: number): string[] {
+    if (width <= 2) return lines
+    bindSelectionRowMetadata(lines, lines.map((line, row) => {
+      const end = Math.min(width, visibleWidth(line))
+      return end <= 2
+        ? { kind: 'layout' as const, spans: [], joinBefore: undefined, owner: this, row }
+        : { kind: 'content' as const, spans: [{ startCol: 2, endCol: end }], joinBefore: undefined, owner: this, row }
+    }))
+    return lines
+  }
+
   render(width: number): string[] {
     // The EFFECTIVE protocol (not the fork's process-wide detection) rides the
     // cache key: a live tmux admission may paint pixels where the fork reports
@@ -202,6 +216,14 @@ export class SvgThumbnail implements Component {
       lines = rendered.slice(0, this.fixedRows)
       while (lines.length < this.fixedRows) lines.push('')
     }
+    const sourceMetadata = getSelectionRowMetadata(rendered)
+    const metadata = lines.map((_line, index) => {
+      const source = sourceMetadata?.[index]
+      return source === undefined
+        ? { kind: 'layout' as const, spans: [], joinBefore: undefined, owner: this, row: index }
+        : { ...source, owner: this, row: index }
+    })
+    bindSelectionRowMetadata(lines, metadata)
     if (protocol === 'sixel') {
       this.cachedLines = undefined
       this.cachedKey = undefined
@@ -299,12 +321,14 @@ export class SvgThumbnail implements Component {
     }
     if (state.state === 'idle') {
       this.loader.load(this.digest, this.source, this.targetWidth)
-      return [this.theme.fallbackColor('  Rendering SVG image…')]
+      return this.bindFallbackRows([this.theme.fallbackColor('  Rendering SVG image…')], width)
     }
-    if (state.state === 'loading') return [this.theme.fallbackColor('  Rendering SVG image…')]
+    if (state.state === 'loading') {
+      return this.bindFallbackRows([this.theme.fallbackColor('  Rendering SVG image…')], width)
+    }
     // A terminal loader state (a real failure or an evicted never-painted
     // digest): never re-request from this component; the figure keeps the
     // description and the source actions.
-    return [this.theme.fallbackColor('  SVG image unavailable')]
+    return this.bindFallbackRows([this.theme.fallbackColor('  SVG image unavailable')], width)
   }
 }

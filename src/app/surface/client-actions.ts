@@ -44,6 +44,7 @@ import {
   type RunCommand,
 } from '../../client/clipboard/read.ts'
 import { parseShellWords } from '../../client/shell/words.ts'
+import { borrowDiagnosticScope } from '../../runtime/process/diagnostics.ts'
 
 /** The client-local platform policy as the rest of the application consumes it. */
 export interface ClientActions {
@@ -105,37 +106,50 @@ export function createClientActions(): ClientActions {
     if (editor === undefined) throw new Error('empty editor command')
     const file = join(tmpdir(), `dsh-pi-tui-${process.pid}-${randomUUID()}.md`)
     writeFileSync(file, draft, { mode: 0o600 })
+    // The real child INHERITS the terminal (stdio: 'inherit') while it runs.
+    // Borrow the live diagnostic scope for exactly that window: a late
+    // diagnostic or a retired app generation must not flush into the editor's
+    // terminal, and the scope's last real owner decides when pending output is
+    // safe. A non-interactive invocation has no scope (no lease, no change).
+    const terminalLease = borrowDiagnosticScope()
     try {
-      await new Promise<void>((resolve, reject) => {
-        const child = spawn(editor, [...editorArgs, file], { stdio: 'inherit' })
-        // A settled latch: `error` and `close` can both fire; the first outcome
-        // wins, exactly like the local-shell cards.
-        let settled = false
-        const finish = (error?: Error): void => {
-          if (settled) return
-          settled = true
-          if (error !== undefined) reject(error)
-          else resolve()
-        }
-        child.on('error', (error) => finish(error))
-        child.on('close', (code, childSignal) => {
-          // Only a successful editor run may produce the draft: a non-zero exit
-          // or a signal kill means the file is whatever the editor left behind,
-          // not a deliberate edit.
-          if (code === 0) {
-            finish()
-          } else if (childSignal !== null) {
-            finish(new Error(`${editor} was killed by signal ${childSignal}`))
-          } else {
-            finish(new Error(`${editor} exited with code ${code}`))
+      try {
+        await new Promise<void>((resolve, reject) => {
+          const child = spawn(editor, [...editorArgs, file], { stdio: 'inherit' })
+          // A settled latch: `error` and `close` can both fire; the first
+          // outcome wins, exactly like the local-shell cards.
+          let settled = false
+          const finish = (error?: Error): void => {
+            if (settled) return
+            settled = true
+            if (error !== undefined) reject(error)
+            else resolve()
           }
+          child.on('error', (error) => finish(error))
+          child.on('close', (code, childSignal) => {
+            // Only a successful editor run may produce the draft: a non-zero
+            // exit or a signal kill means the file is whatever the editor left
+            // behind, not a deliberate edit.
+            if (code === 0) {
+              finish()
+            } else if (childSignal !== null) {
+              finish(new Error(`${editor} was killed by signal ${childSignal}`))
+            } else {
+              finish(new Error(`${editor} exited with code ${code}`))
+            }
+          })
         })
-      })
-      // Read ONLY after the editor finished successfully (close, code 0).
-      return readFileSync(file, 'utf8')
+        // Read ONLY after the editor finished successfully (close, code 0).
+        return readFileSync(file, 'utf8')
+      } finally {
+        // Cleanup runs on EVERY path, including a failed read.
+        rmSync(file, { force: true })
+      }
     } finally {
-      // Cleanup runs on EVERY path, including a failed read.
-      rmSync(file, { force: true })
+      // The lease belongs to the editor's terminal window, not to the draft
+      // cleanup: a failing rm must not strand it (the normal root release
+      // could then never restore the console or deliver necessary reports).
+      terminalLease?.()
     }
   }
 

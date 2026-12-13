@@ -279,8 +279,6 @@ export interface StatusRuntime {
   markContextDirty(): void
   /** Measure through the semantic reader and repaint cheaply. */
   refreshContextMeasurement(reason: ContextMeasureReason): void
-  /** The explicit About/status force; returns the measured value. */
-  forceContextMeasurement(): number | undefined
   /**
    * The C3 explicit force with its OBSERVATION: ONE coordinator measurement
    * through the injected reader + exactly one cheap refresh; the returned
@@ -1224,12 +1222,11 @@ export function createStatusRuntime(deps: StatusRuntimeDeps): StatusRuntime {
   // measurement).
   
   /**
-   * The ONE shared force path (C3): mark dirty, measure through the
+   * The ONE explicit force path (C3): mark dirty, measure through the
    * coordinator ONCE, refresh cheaply exactly once, and return the attempt's
-   * observation. The legacy {@link forceContextMeasurement} delegates to this
-   * helper's `value` (no duplicated force, no semantic change).
+   * observation.
    */
-  const forceContextMeasurementShared = (): ContextMeasureResult => {
+  const forceContextMeasurementResult = (): ContextMeasureResult => {
     const session = deps.liveAgent()?.session
     const sessionId = session?.id ?? (deps.remote !== undefined ? deps.currentSessionId() : undefined)
     if (sessionId === undefined) return { value: undefined, observation: 'unavailable' }
@@ -1239,8 +1236,6 @@ export function createStatusRuntime(deps: StatusRuntimeDeps): StatusRuntime {
     refreshStatusCheap()
     return result
   }
-
-  const forceContextMeasurement = (): number | undefined => forceContextMeasurementShared().value
 
   // The initial/post-switch measurement is deferred one event-loop turn
   // past the first usable paint: cold resume must never block the first
@@ -1294,8 +1289,7 @@ export function createStatusRuntime(deps: StatusRuntimeDeps): StatusRuntime {
     selectPermission,
     markContextDirty,
     refreshContextMeasurement,
-    forceContextMeasurement,
-    forceContextMeasurementResult: forceContextMeasurementShared,
+    forceContextMeasurementResult,
     scheduleInitialMeasurement: scheduleInitialContextMeasure,
     cancelDeferred,
     setGoal,

@@ -4,7 +4,7 @@
  * page that preserves the TUI's colors, for eyeballing themes outside a
  * terminal. Usage: node ansi2html.mjs <input.ansi> <output.html> [title]
  * The conversion is exported so the color mappings are unit-testable
- * (`node --test ansi2html.test.mjs`).
+ * (`mise run test:tmux`).
  */
 import { readFileSync, writeFileSync } from 'node:fs'
 import { pathToFileURL } from 'node:url'
@@ -19,7 +19,7 @@ const ANSI16 = [
  * The xterm 256-color palette as CSS rgb: 0-15 are the ANSI 16, 16-231 the
  * 6x6x6 color cube (levels 0,95,135,175,215,255), 232-255 the grey ramp.
  */
-export function ansi256ToRgb(index) {
+function ansi256ToRgb(index) {
   if (index >= 0 && index < 16) return ANSI16[index]
   if (index >= 16 && index <= 231) {
     const n = index - 16
@@ -56,12 +56,12 @@ function stripNonSgr(raw) {
 }
 
 /** Current SGR style state. */
-export function freshStyle() {
+function freshStyle() {
   return { fg: '', bg: '', bold: false, dim: false, italic: false, underline: false, strike: false }
 }
 
 /** Apply one SGR parameter list to the style state (mutates the state). */
-export function applySgr(state, codes) {
+function applySgr(state, codes) {
   let i = 0
   while (i < codes.length) {
     const code = codes[i]
@@ -102,7 +102,7 @@ export function applySgr(state, codes) {
 }
 
 /** Render the current style as one CSS style attribute value ('' when plain). */
-export function styleCss(state) {
+function styleCss(state) {
   const styles = []
   if (state.fg) styles.push(`color:${state.fg}`)
   if (state.bg) styles.push(`background-color:${state.bg}`)

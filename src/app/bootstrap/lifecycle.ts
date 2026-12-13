@@ -122,6 +122,14 @@ export interface SurfaceLifecycleDeps {
   readonly retireOwnedSession: () => Promise<SessionRetirementReport>
   /** The selected runtime's transport disposer (awaited after the retirement). */
   readonly disposeSelectedTransport: () => Promise<void>
+  /**
+   * The runner's one-shot process-diagnostics lease. It is released only at the
+   * end of the complete teardown, and only when the SAME teardown proved the
+   * physical terminal released; an unproven release keeps the pending report
+   * buffered instead of replaying into a terminal another owner may hold.
+   */
+  readonly releaseDiagnosticScope: () => void
+  readonly abandonDiagnosticScope: () => void
   /** The Cordis fiber-effect registration (`ctx.effect`); the effect body stays here. */
   readonly registerDisposal: (dispose: () => unknown) => void
   /**
@@ -183,6 +191,8 @@ export function createSurfaceLifecycle(deps: SurfaceLifecycleDeps): SurfaceLifec
     disposeRemoteProgressGeneration,
     retireOwnedSession,
     disposeSelectedTransport,
+    releaseDiagnosticScope,
+    abandonDiagnosticScope,
     registerDisposal,
     whenRendererAcquired,
   } = deps
@@ -403,7 +413,7 @@ export function createSurfaceLifecycle(deps: SurfaceLifecycleDeps): SurfaceLifec
       // unloading fiber or race it. The retirement's settlement is the
       // returned outcome; a disposal failure is recorded, never swapped
       // in front of a retirement failure.
-      return releaseSettled.then(() => retireOwnedSession())
+      const teardown = releaseSettled.then(() => retireOwnedSession())
         .then(
           report => disposeSelectedTransport()
             .catch(error => { diag.warn('selected transport disposal failed', { error: safeErrorMessage(error) }) })
@@ -412,6 +422,19 @@ export function createSurfaceLifecycle(deps: SurfaceLifecycleDeps): SurfaceLifec
             .catch(disposeError => { diag.warn('selected transport disposal failed', { error: safeErrorMessage(disposeError) }) })
             .then(() => { throw error }),
         )
+      // The diagnostics lease is released only after the COMPLETE teardown,
+      // and only when that teardown really proved the physical terminal
+      // released. A failed/unproven release keeps the pending report buffered
+      // (abandoned) instead of replaying it into a terminal another real owner
+      // may still hold.
+      const settleDiagnosticScope = (): void => {
+        if (surfaceReleased() !== 'released') abandonDiagnosticScope()
+        releaseDiagnosticScope()
+      }
+      return teardown.then(
+        report => { settleDiagnosticScope(); return report },
+        error => { settleDiagnosticScope(); throw error },
+      )
     })
   }
 
@@ -439,6 +462,17 @@ export interface FatalLifecycleDeps {
   readonly retireOwnedSession: () => (() => Promise<SessionRetirementReport>) | undefined
   /** The selected-transport disposer, undefined until the selection seam ran. */
   readonly disposeSelectedTransport: () => (() => Promise<void>) | undefined
+  /**
+   * True only for the Direct composition: the fatal line is a user-facing
+   * terminal report and must survive a successful file write, once the
+   * terminal is really released. The Split Client runner keeps its ordinary
+   * record; its entry-level reporter remains the single human authority.
+   */
+  readonly terminalFatal: boolean
+  /** True only while the fatal path still owns the runner diagnostics lease;
+   *  after the runner disposer was registered that owner alone settles it. */
+  readonly ownsDiagnosticScope: () => boolean
+  readonly releaseDiagnosticScope: () => void
   /** The launcher's bounded exit request. */
   readonly exit: (code: number) => void
 }
@@ -463,6 +497,9 @@ export function createFatalLifecycle(deps: FatalLifecycleDeps): FatalLifecycle {
     surfaceCleanup,
     retireOwnedSession,
     disposeSelectedTransport,
+    terminalFatal,
+    ownsDiagnosticScope,
+    releaseDiagnosticScope,
     exit,
   } = deps
 
@@ -498,7 +535,7 @@ export function createFatalLifecycle(deps: FatalLifecycleDeps): FatalLifecycle {
       // The cordis logger must not block the teardown.
     }
     try {
-      diag.error('fatal', { error: message, ...(error instanceof Error && error.stack ? { stack: error.stack } : {}) })
+      diag.error('fatal', { error: message, ...(error instanceof Error && error.stack ? { stack: error.stack } : {}) }, terminalFatal)
     } catch {
       // A throwing diagnostics channel must not block the teardown.
     }
@@ -611,6 +648,15 @@ export function createFatalLifecycle(deps: FatalLifecycleDeps): FatalLifecycle {
         // The dispose must not block the process exit.
       }
     }
+    // Release the runner's diagnostics lease LAST, and ONLY when this fatal
+    // path still owns it. Once `registerRunnerDisposal()` ran, ownership was
+    // transferred: that disposer settles the lease after the complete surface
+    // → retirement → transport teardown, so spending the one-shot release here
+    // could hand late diagnostics an unprotected fd or truncate pending output.
+    // A pre-registration fatal cannot have acquired a renderer (acquisition is
+    // after registration), so its lease settles normally; the registered
+    // disposer owns the only unproven-release branch.
+    if (ownsDiagnosticScope()) releaseDiagnosticScope()
     try {
       exit(1)
     } catch {

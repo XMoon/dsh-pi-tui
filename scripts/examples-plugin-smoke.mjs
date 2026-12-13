@@ -180,7 +180,7 @@ function main() {
           module: 'NodeNext',
           moduleResolution: 'NodeNext',
           strict: true,
-          noEmit: true,
+          noEmitOnError: true,
           skipLibCheck: true,
           types: [],
         },
@@ -192,22 +192,17 @@ function main() {
         type: 'module',
       }, null, 2))
 
-      // 5. Typecheck against the packed .d.mts.
-      const tsc = run('node', [join(PACKAGE_ROOT, 'node_modules', 'typescript', 'bin', 'tsc'), '-p', join(fixtureDir, 'tsconfig.json')], { cwd: fixtureDir })
-      check(`${example.dir}: typechecks against the packed .d.mts`, tsc.status === 0,
-        tsc.status === 0 ? '' : (tsc.stdout + tsc.stderr).split('\n').slice(-6).join(' '))
-
-      // 6. Module shape.
+      // 5. Module shape.
       const moduleShape = /export const name = ['"][^'"]+['"]/s.test(fixtureSrc)
         && /export const inject = \[/s.test(fixtureSrc)
         && /export function apply\(ctx: Context\)/s.test(fixtureSrc)
       check(`${example.dir}: module shape (name/inject/apply) matches the Loader`, moduleShape)
 
-      // 7. RUNTIME LOAD: compile to JS and apply() with a mock service.
+      // 6. RUNTIME LOAD: typecheck and emit once, then apply() with a mock service.
       const emitDir = join(fixtureDir, 'dist-out')
       const emit = run('node', [join(PACKAGE_ROOT, 'node_modules', 'typescript', 'bin', 'tsc'),
-        '-p', join(fixtureDir, 'tsconfig.json'), '--noEmit', 'false', '--outDir', emitDir], { cwd: fixtureDir })
-      check(`${example.dir}: compiles to JS for the runtime probe`, emit.status === 0,
+        '-p', join(fixtureDir, 'tsconfig.json'), '--outDir', emitDir], { cwd: fixtureDir })
+      check(`${example.dir}: typechecks against packed declarations and emits JS`, emit.status === 0,
         emit.status === 0 ? '' : (emit.stdout + emit.stderr).split('\n').slice(-4).join(' '))
       if (emit.status === 0) {
         writeFileSync(join(fixtureDir, 'runtime-probe.mjs'), `
@@ -280,7 +275,7 @@ function main() {
           runtime.status === 0 ? '' : (runtime.stderr || runtime.stdout).split('\n').slice(-8).join(' '))
       }
 
-      // 8. No duplicate dsh runtime in the example tree.
+      // 7. No duplicate dsh runtime in the example tree.
       const probeReal = resolve(workDir)
       const nm = join(fixtureDir, 'node_modules', '@deepseek-ai')
       const realDirs = []

@@ -40,7 +40,7 @@ export interface LiveAgentLike {
 
 /** The structural `sessionTitle` service surface. */
 export interface SessionTitleServiceLike {
-  rename(session: unknown, title: string): { readonly title: string }
+  rename(session: unknown, title: string): { readonly title: string; readonly eventSeq: number }
   refresh(session: unknown, signal: AbortSignal): Promise<{ readonly title: string } | undefined>
 }
 
@@ -89,6 +89,13 @@ function isSessionTitleInvalid(error: unknown): error is Error {
   } catch {
     return false
   }
+}
+
+/** Resolve the official title service from the Host context. The selected
+ *  title adapter reuses THIS file's existing Host coupling instead of adding a
+ *  second allowlisted `sessionTitle` read. */
+export function directSessionTitleService(ctx: HostContextLike): SessionTitleServiceLike | undefined {
+  return ctx.get('sessionTitle') as SessionTitleServiceLike | undefined
 }
 
 /** The Direct backend's session writer: identity-based operations over the

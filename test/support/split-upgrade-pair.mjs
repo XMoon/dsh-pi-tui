@@ -30,7 +30,7 @@ export const UPGRADE_PACKAGE_NAME = '@xmoon76/dsh-pi-tui'
 export const OLD_TARBALL_ENV = 'SPLIT_VITEST_UPGRADE_OLD_TGZ'
 export const NEW_TARBALL_ENV = 'SPLIT_VITEST_UPGRADE_NEW_TGZ'
 
-export const UPGRADE_PAIR_POLICIES = Object.freeze(['default', 'native'])
+export const UPGRADE_PAIR_POLICIES = Object.freeze(['default', 'native', 'compatibility'])
 
 function inputError(code, message, facts = {}, cause) {
   const error = new SplitSmokeInputError(code, `INPUT_UNQUALIFIED: ${code} (INVALID_TEST_PAIRING, not a product regression): ${message}`, facts)
@@ -124,7 +124,7 @@ function inspectOne(rawPath, role, targetDshVersion) {
 export function inspectSplitUpgradePair(oldTgz, newTgz, options = {}) {
   const policy = options.policy ?? 'default'
   if (!UPGRADE_PAIR_POLICIES.includes(policy)) {
-    throw inputError('INPUT_PAIR_POLICY_INVALID', `the upgrade pair policy must be default or native, got ${String(policy)}`)
+    throw inputError('INPUT_PAIR_POLICY_INVALID', `the upgrade pair policy must be default, native or compatibility, got ${String(policy)}`)
   }
   const targetDshVersion = npmDshVersion()
   const old = inspectOne(oldTgz, 'old', targetDshVersion)
@@ -144,6 +144,14 @@ export function inspectSplitUpgradePair(oldTgz, newTgz, options = {}) {
   }
   if (policy === 'default' && old.version === newArtifact.version) {
     throw inputError('INPUT_PAIR_SAME_VERSION', 'the default upgrade project requires different old/new package versions', {
+      role: 'old',
+      targetDshVersion,
+    })
+  }
+  if (policy === 'compatibility' && old.version !== newArtifact.version) {
+    // This narrow test-only policy exists exactly to qualify one same-SemVer
+    // build substitution; a different-Version pair belongs to the default lane.
+    throw inputError('INPUT_PAIR_SAME_VERSION', 'the compatibility upgrade project requires the same old/new package version', {
       role: 'old',
       targetDshVersion,
     })

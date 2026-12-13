@@ -332,6 +332,95 @@ test('replaces the settled Client surface without changing the Host and submits 
   }
 })
 
+test('a quiet blank held across the same-PID HMR gap is not reusable by another live window', async () => {
+  const scene = await createSplitProcessScene()
+  let host: SplitProcessHostHandle | undefined
+  let holder: SplitProcessClient | undefined
+  let peer: SplitProcessClient | undefined
+  let primary: unknown
+  try {
+    host = await scene.startHost({ scenario: 'long-turn' })
+    const holderDirectories = clientDirectories(scene, 'hmr-blank-holder')
+    holder = await scene.startClient({
+      label: 'hmr-blank-holder',
+      ...holderDirectories,
+      hmr: 'hold',
+    })
+    expect(holder.holdBarrierPath).not.toBeNull()
+    let blankId = holder.ready.sessionOpen && holder.ready.openSessionId !== undefined
+      ? holder.ready.openSessionId
+      : undefined
+    if (blankId === undefined) {
+      await waitFrame(holder, '❯', 'blank HMR holder composer')
+      await holder.submit('/new')
+      const opened = await holder.waitForSurfaceStatus(
+        record => record.sessionOpen === true && typeof record.openSessionId === 'string',
+        'blank HMR holder open blank',
+      )
+      blankId = String(opened.openSessionId)
+    }
+    expect(blankId).toBeTruthy()
+    // No user Turn: this is the quiet blank the gap must protect.
+    expect((scene.sessionEvents(blankId) ?? []).some(event => event.type === 'turn/start')).toBe(false)
+
+    await holder.signal('SIGUSR2')
+    await holder.waitForRecord(record => record.m4b2s === 'qualification' && record.op === 'hmr-revision-start',
+      'blank HMR start')
+    await holder.waitForRecord(record => record.m4b2s === 'qualification' && record.op === 'hmr-revision-retired',
+      'blank HMR retired')
+
+    // The old revision is retired and the new one is still held. The peer uses
+    // the SAME canonical Workspace (the holder's cwd) and the same default
+    // preset, so X is a real automatic candidate for it. This packed case proves
+    // the production caller connects the gap methods and restores the same PID/
+    // Session; the decisive pre-reserve gap proof is the headless adapter test,
+    // because the surface hold sits after the new runner mount.
+    const beforePeer = new Set(await scene.sessionIds())
+    const peerDirectories = clientDirectories(scene, 'hmr-blank-peer')
+    peer = await scene.startClient({
+      label: 'hmr-blank-peer',
+      home: peerDirectories.home,
+      cwd: holderDirectories.cwd,
+    })
+    await waitFrame(peer, '❯', 'blank HMR peer composer')
+    let peerId = peer.ready.sessionOpen && peer.ready.openSessionId !== undefined
+      ? peer.ready.openSessionId
+      : undefined
+    if (peerId === undefined) {
+      await peer.submit('/new')
+      const opened = await peer.waitForSurfaceStatus(
+        record => record.sessionOpen === true && typeof record.openSessionId === 'string',
+        'blank HMR peer open Session',
+      )
+      peerId = String(opened.openSessionId)
+    }
+    expect(peerId).not.toBe(blankId)
+    await scene.waitForNewSessionId(beforePeer, 'blank HMR peer own Session')
+
+    holder.releaseHmrHold()
+    const ready = await holder.waitForRecord(
+      record => record.m4b2s === 'qualification' && record.op === 'hmr-revision-ready',
+      'blank HMR ready',
+    )
+    const after = await holder.waitForSurfaceStatus(
+      record => record.surfaceRevision === ready.revision && record.sessionOpen === true
+        && record.openSessionId === blankId,
+      'blank HMR holder still owns the blank',
+    )
+    expect(after.openSessionId).toBe(blankId)
+    expect((scene.sessionEvents(blankId) ?? []).some(event => event.type === 'turn/start')).toBe(false)
+
+    await exitChat(peer, 'blank HMR peer Client')
+    await exitChat(holder, 'blank HMR holder Client')
+    await closeHost(scene, host)
+  } catch (error) {
+    primary = error
+    throw error
+  } finally {
+    await disposeScene(scene, primary, 'blank HMR gap')
+  }
+})
+
 test('keeps a real Host Job running across HMR and observes its settlement after HMR', async () => {
   const scene = await createSplitProcessScene()
   let host: SplitProcessHostHandle | undefined
@@ -394,7 +483,6 @@ test('fails HMR closed and stops during HMR without publishing a forged Ready', 
   let host: SplitProcessHostHandle | undefined
   let failure: SplitProcessClient | undefined
   let hold: SplitProcessClient | undefined
-  let reuse: SplitProcessClient | undefined
   let primary: unknown
   try {
     host = await scene.startHost({ scenario: 'job' })
@@ -405,33 +493,31 @@ test('fails HMR closed and stops during HMR without publishing a forged Ready', 
       terminal: 'hmr-failure',
     })
     await failure.signal('SIGUSR2')
-    await failure.waitForRecord(record => record.m4b2s === 'qualification' && record.op === 'hmr-revision-start', 'T59 failure start')
-    await failure.waitForRecord(record => record.m4b2s === 'qualification' && record.op === 'hmr-revision-retired', 'T59 failure retired')
-    await failure.waitForRecord(record => record.m4b2s === 'qualification' && record.op === 'hmr-revision-failure', 'T59 failure')
-    const failureExit = await failure.waitForExit(120_000)
-    expect(failureExit).toMatchObject({ code: 1, signal: null })
-    const failureFacts = await failure.close()
-    expect(failureFacts.code).toBe(1)
-    for (const operation of ['hmr-revision-start', 'hmr-revision-retired', 'hmr-revision-failure']) {
-      expect(failure.readRecords().filter(record => record.m4b2s === 'qualification' && record.op === operation)).toHaveLength(1)
-    }
+    await failure.waitForRecord(record => record.m4b2s === 'qualification' && record.op === 'hmr-revision-start', 'HMR failure start')
+    await failure.waitForRecord(record => record.m4b2s === 'qualification' && record.op === 'hmr-revision-retired', 'HMR failure retired')
+    await failure.waitForRecord(record => record.m4b2s === 'qualification' && record.op === 'hmr-revision-failure', 'HMR mount failure')
+    await failure.waitForExit(120_000)
+    // The declared HMR-failure terminal checks the exact exit, revision records,
+    // absence of replacement Ready and released Client owners in close().
+    await failure.close()
     expect((await scene.hostStatus(host)).localHost.hostPid).toBe(host.ready.localHost.hostPid)
-    reuse = await scene.startClient({ label: 'hmr-failure-reuse', ...clientDirectories(scene, 'hmr-failure-reuse') })
-    await exitChat(reuse, 'T59 reuse Client')
-    await closeHost(scene, host)
 
-    host = await scene.startHost({ scenario: 'job' })
+    // The next Client's initial Ready is also the recovery admission after the
+    // failed revision. Exercise its distinct stop path on the same live Host.
     hold = await scene.startClient({
       label: 'hmr-hold-stop',
       ...clientDirectories(scene, 'hmr-hold-stop'),
       hmr: 'hold',
     })
+    expect(hold.ready.surfaceMounted).toBe(true)
+    expect(hold.ready.hostPid).toBe(host.ready.localHost.hostPid)
+    expect(hold.ready.instanceId).toBe(host.ready.localHost.instanceId)
     expect(hold.holdBarrierPath).not.toBeNull()
     await hold.signal('SIGUSR2')
-    await hold.waitForRecord(record => record.m4b2s === 'qualification' && record.op === 'hmr-revision-start', 'T59 hold start')
-    await hold.waitForRecord(record => record.m4b2s === 'qualification' && record.op === 'hmr-revision-retired', 'T59 hold retired')
+    await hold.waitForRecord(record => record.m4b2s === 'qualification' && record.op === 'hmr-revision-start', 'HMR hold start')
+    await hold.waitForRecord(record => record.m4b2s === 'qualification' && record.op === 'hmr-revision-retired', 'HMR hold retired')
     await hold.signal('SIGTERM')
-    await hold.waitForRecord(record => record.m4a0 === 'signal' && record.signal === 'SIGTERM', 'T59 stop signal')
+    await hold.waitForRecord(record => record.m4a0 === 'signal' && record.signal === 'SIGTERM', 'HMR hold stop signal')
     hold.releaseHmrHold()
     const stopExit = await hold.waitForExit(120_000)
     expect(stopExit).toMatchObject({ code: 0, signal: null })
@@ -447,7 +533,7 @@ test('fails HMR closed and stops during HMR without publishing a forged Ready', 
     primary = error
     throw error
   } finally {
-    await disposeScene(scene, primary, 'T59')
+    await disposeScene(scene, primary, 'HMR failure and held stop')
   }
 })
 

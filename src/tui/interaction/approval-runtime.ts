@@ -14,6 +14,7 @@
  * @module @xmoon76/dsh-pi-tui/tui/interaction/approval-runtime
  */
 
+import { SESSION_ARCHIVE_ANSWER_REFUSED_NOTICE } from '../../app/command/session-archive-action.ts'
 import { matchesKey, type OverlayHandle, type TuiInputListenerResult } from '@xmoon76/pi-tui'
 import { runSyncDisposalSteps, runSyncDisposalStepsWithPrimary } from '../../runtime/process/disposal.ts'
 import {
@@ -41,6 +42,8 @@ export interface ApprovalRuntimeHost {
   projectActivity(): void
   /** Repaint the active surface after a sheet-local reading state change. */
   requestRender(): void
+  /** SB-3: state WHY a human decision was not sent (without settling it). */
+  notify(message: string, kind: 'info' | 'error'): void
   /** The live terminal dimensions the sheet frame budget derives from. */
   terminalSize(): { readonly columns: number; readonly rows: number }
   /**
@@ -187,8 +190,8 @@ export class ApprovalRuntime {
   handleKey(data: string): TuiInputListenerResult {
     const pending = this.active
     if (pending === undefined) return undefined
-    if (matchesKey(data, 'y')) this.settle(pending, 'allowed-once')
-    else if (matchesKey(data, 'n')) this.settle(pending, 'rejected')
+    if (matchesKey(data, 'y')) this.decide(pending, 'allowed-once')
+    else if (matchesKey(data, 'n')) this.decide(pending, 'rejected')
     else if (matchesKey(data, 'escape')) this.settle(pending, 'cancelled')
     else if (matchesKey(data, 'ctrl+c')) this.settle(pending, 'cancelled')
     else if (pending.frame?.handleActionKey(data) === true) this.host.requestRender()
@@ -428,7 +431,8 @@ export class ApprovalRuntime {
         // SAME owned sink the abort listener uses instead of letting it escape
         // the terminal callback as an uncaught exception.
         try {
-          this.settle(pending, outcome)
+          if (outcome === 'cancelled') this.settle(pending, outcome)
+          else this.decide(pending, outcome)
         } catch (error) {
           this.host.routeSettlementFailure('approval pointer settlement', error)
         }
@@ -463,6 +467,21 @@ export class ApprovalRuntime {
    * already aborted on arrival) — every state must settle the promise
    * exactly once and never leave a cancelled prompt in the queue.
    */
+  /**
+   * SB-3: the REAL human decision entry. The invocation's commit admission is
+   * checked before the settled latch; a refusal is not a human settlement (no
+   * answer, no Deny), and the prompt stays with its own official lifetime.
+   * Lifecycle cancellation never enters here.
+   */
+  private decide(pending: PendingApproval, outcome: 'allowed-once' | 'rejected'): void {
+    const commit = pending.request.commit
+    if (commit !== undefined && !commit.commit()) {
+      this.host.notify(SESSION_ARCHIVE_ANSWER_REFUSED_NOTICE, 'info')
+      return
+    }
+    this.settle(pending, outcome)
+  }
+
   private settle(pending: PendingApproval, outcome: ApprovalOutcome): void {
     if (pending.settled === true) return
     pending.settled = true

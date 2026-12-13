@@ -31,6 +31,7 @@ import {
 } from './presentation-source.ts'
 import type { SplitClientInteractionDelivery } from '../../runtime/remote/interaction-remote.ts'
 import type { HostShellPathLiteralDialect } from '../../runtime/host-shell-completion-port.ts'
+import type { SessionAllocationClientPort } from '../../runtime/remote/session-allocation-port.ts'
 
 /** The ONE shared composition stage: Backend + owner registry + presentation. */
 export interface ComposedRemoteApplicationStage {
@@ -90,7 +91,15 @@ export async function composeRemoteApplicationStage(input: {
   readonly surfaceRevision?: number
   /** SB-2: the ONE process-lifetime root status view, forwarded unchanged. */
   readonly sessionBrowserStatus?: import('../../runtime/session-browser-status.ts').SessionBrowserStatusView
+  /** SB-3: the ONE process-lifetime archive fact, forwarded unchanged. */
+  readonly archiveEligibility?: (sessionId: string) => import('../../runtime/session-workspace-facts-port.ts').SessionArchiveEligibility
+  /** SB-3: the ONE root observation change subscription for an unknown open. */
+  readonly archiveSubscribe?: (listener: () => void) => () => void
+  /** SB-3: whether the ONE root follow is terminally unavailable. */
+  readonly archiveTerminal?: () => boolean
   readonly onQualification?: (record: Record<string, unknown>) => void
+  /** The ONE Client-root process occupancy port (Daemon surface root). */
+  readonly allocation?: SessionAllocationClientPort
 }): Promise<ComposedRemoteApplicationStage> {
   let backendRuntime: RemoteBackendRuntime | undefined
   let ownerServices: ReturnType<typeof createRemoteSessionOwnerServices> | undefined
@@ -124,7 +133,11 @@ export async function composeRemoteApplicationStage(input: {
       ...(input.delivery === undefined ? {} : { delivery: input.delivery }),
       ...(input.surfaceRevision === undefined ? {} : { surfaceRevision: input.surfaceRevision }),
       ...(input.sessionBrowserStatus === undefined ? {} : { sessionBrowserStatus: input.sessionBrowserStatus }),
+      ...(input.archiveEligibility === undefined ? {} : { archiveEligibility: input.archiveEligibility }),
+      ...(input.archiveSubscribe === undefined ? {} : { archiveSubscribe: input.archiveSubscribe }),
+      ...(input.archiveTerminal === undefined ? {} : { archiveTerminal: input.archiveTerminal }),
       ...(input.onQualification === undefined ? {} : { onQualification: input.onQualification }),
+      ...(input.allocation === undefined ? {} : { allocation: input.allocation }),
     })
     // ONE owner registry shared by owners + retirement (never constructed
     // independently — that would create a second owner truth).

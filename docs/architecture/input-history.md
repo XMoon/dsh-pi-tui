@@ -298,11 +298,13 @@ runner therefore writes an agent-facing submission's history row AFTER the
 session exists, with the FINAL session id — the first prompt of a deferred
 start (`dsh --profile …` without `--session`) creates the session, and a
 row written before creation would carry no sessionId and vanish from
-`Current session`. Sessionless submissions (`/settings`,
-`/sessions`, `!!` shells) persist with `sessionId: undefined` and stay
-visible in `Current directory` / `All directories`. The ordering contract
-lives in `src/app/submission/history-persist.ts` (`persistAfterSession`), pinned by
-`test/app/history-persist.test.ts` (the merge gate).
+`Current session`. Sessionless submissions (such as `/settings`,
+`/sessions` and bare `!`) persist with `sessionId: undefined` and stay
+visible in `Current directory` / `All directories`. Shell commands with
+`!!` ensure a Session before execution and persist under that Session.
+The deferred Session resolution for history persistence is covered by
+`test/app/history-persist.vitest.ts`; submission ownership is covered by
+the actual submission and recall paths.
 
 ### Bounded recent-first scanning (the perf contract)
 
@@ -351,8 +353,8 @@ the kernel's newest-first snapshot directly at each arrow. The runner therefore
 reverses the loaded entries before seeding. (The Daemon/Split Client reads its
 Session-scoped recall authority newest-first and never seeds from this file;
 see its section below.) The first `↑` must recall the MOST RECENT submission —
-this is pinned by `test/tui/input-experience.test.ts` ("seeded input history
-recalls entries with the up arrow"), `test/client/tui-app.test.ts` and the TSP
+this is pinned by `test/tui/input-experience.vitest.ts` ("seeded input history
+recalls entries with the up arrow"), `test/client/pitui-composer-recall.vitest.ts` and the TSP
 composer tests.
 
 ### The two editors' ↑/↓ presentation
@@ -640,12 +642,12 @@ reading that same snapshot on demand. A renderer that presents no recall UI
 keeps the same projection without painting it. The hydration reseed reconciles
 them:
 
-- the scope is OPEN FROM CONSTRUCTION: the SESSIONLESS POOL is a real scope (a
-  deferred start, and the Remote startup resume whose `remote.read` await leaves
-  the terminal accepting input). The first published owner ADOPTS the pool's
-  entries — a pool submission's row is written under the new Session, so the
-  snapshot cannot carry it yet — and the resume publication needs no call at all
-  (the pool is already open; that owner's reseed commits it);
+- the scope is OPEN FROM CONSTRUCTION: the SESSIONLESS POOL is a real scope
+  for a deferred start. The first published owner ADOPTS the pool's entries
+  whose submission belongs to that Session. A startup Resume publishes before
+  mount, so the application binds the mounted Direct recall scope to that
+  Session before the asynchronous cold read. Its accepted inputs are never
+  sessionless pool entries;
 - `beginInputHistoryScope(owner)` runs at the synchronous publication seam of the
   ordinary transition, the fork adoption and the first-session creation. A
   REPLACED owner's entries are dropped with the scope, so Session A's input can

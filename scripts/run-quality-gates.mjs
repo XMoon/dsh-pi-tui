@@ -70,16 +70,16 @@ export function localPreflightGates() {
 }
 
 /**
- * The ONLY gate the release path may skip: its exact test file is rerun by
- * `pack:release`'s product suite. No other gate is release-skippable.
+ * The only gate that may be omitted when the caller requires the full
+ * Product suite, which runs this exact test file.
  */
-const RELEASE_SKIPPABLE_GATE_IDS = new Set(['gate:pi-surface-compat'])
+const PRODUCT_COVERED_GATE_IDS = new Set(['gate:pi-surface-compat'])
 
-function assertReleaseSkippable(id) {
-  if (!RELEASE_SKIPPABLE_GATE_IDS.has(id)) throw new Error(`gate ${id} is not release-skippable`)
+function assertProductCoveredGate(id) {
+  if (!PRODUCT_COVERED_GATE_IDS.has(id)) throw new Error(`gate ${id} is not covered by the full product suite`)
   const gate = QUALITY_GATES.find(candidate => candidate.id === id)
   if (gate === undefined || gate.classification !== 'local-preflight') {
-    throw new Error(`release-skippable gate ${id} is not a registered local-preflight gate`)
+    throw new Error(`product-covered gate ${id} is not a registered local-preflight gate`)
   }
 }
 
@@ -97,7 +97,7 @@ function gateArgv(gate) {
  * without executing real gates.
  */
 export function runQualityGates({ gates = localPreflightGates(), skip = new Set(), spawn = spawnSync, log = console.log } = {}) {
-  for (const id of skip) assertReleaseSkippable(id)
+  for (const id of skip) assertProductCoveredGate(id)
   const selected = gates.filter(gate => !skip.has(gate.id))
   for (const gate of gates) {
     if (skip.has(gate.id)) log(`quality-gates: skipped ${gate.id}`)
@@ -127,7 +127,7 @@ export function runQualityGates({ gates = localPreflightGates(), skip = new Set(
   return 0
 }
 
-/** Parse the explicit `--skip <gate-id>` release-path exclusions. */
+/** Parse explicit `--skip <gate-id>` exclusions for full Product callers. */
 function parseSkip(rawArgs) {
   // pnpm 12 forwards the `--` separator to the script; strip it.
   const args = rawArgs[0] === '--' ? rawArgs.slice(1) : rawArgs
@@ -136,7 +136,7 @@ function parseSkip(rawArgs) {
     if (args[index] !== '--skip') throw new Error(`unknown argument ${args[index]}`)
     const id = args[index + 1]
     if (id === undefined) throw new Error('--skip requires a gate id')
-    assertReleaseSkippable(id)
+    assertProductCoveredGate(id)
     skip.add(id)
     index += 1
   }

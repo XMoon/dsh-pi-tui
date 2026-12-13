@@ -12,7 +12,6 @@
  */
 
 import { chmodSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import type { TestContext } from 'node:test'
 import { join } from 'node:path'
 import { testLifecycle } from './temp-lifecycle.ts'
 
@@ -38,7 +37,7 @@ cat "$ZELLIJ_FAKE_ROOT/text"
 `
 
 /** Create an isolated fake `zellij` program; the default is a healthy 0.45.1. */
-export function createFakeZellijCli(t: TestContext, versionText = 'zellij 0.45.1\n'): FakeZellijCli {
+export function createFakeZellijCli(t: Parameters<typeof testLifecycle>[0], versionText = 'zellij 0.45.1\n'): FakeZellijCli {
   const root = testLifecycle(t).tempDir('image-8-i8-5-zellij-')
   const binDir = join(root, 'bin')
   mkdirSync(binDir)

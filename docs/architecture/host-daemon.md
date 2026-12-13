@@ -56,7 +56,7 @@ verb and exit contracts. ACP ingress remains owned by [host-acp.md](./host-acp.m
   require the user to run `systemctl --user daemon-reload`. The unit is then
   started through exactly one `systemctl --user start <verified-name>`. An installed macOS LaunchAgent must
   be loaded by the real `gui/<uid>` launchd domain with this Profile's metadata,
-  the three official profile environment anchors and a printed source file that
+  this Profile's binding (`DSH_HOME` and `SPLIT_PROCESS_PROFILE`), and a printed source file that
   is the canonical target of the exact plist path; it is started through
   `bootstrap` (only when not loaded) plus, only while the loaded job stays
   provably PID-less idle, one `kickstart`; an already submitted native start is
@@ -138,9 +138,11 @@ verb and exit contracts. ACP ingress remains owned by [host-acp.md](./host-acp.m
   `(dev,ino,content)`. The account home is the OS account
   home, never `$HOME`/`DSH_HOME`. A live job is attributed only when
   `launchctl print` reports a `LaunchAgent` whose `path` is the canonical
-  target of that exact file, whose three official profile environment anchors
-  (`DSH_HOME`, `SPLIT_PROCESS_DSH_ANCHOR`, `SPLIT_PROCESS_PROFILE`) match the
-  installed Profile, and whose real `pid` equals the authenticated Host PID.
+  target of that exact file, whose profile binding (`DSH_HOME` and
+  `SPLIT_PROCESS_PROFILE`) matches the installed Profile, and — when a live
+  Host exists beside it — whose real `pid` equals the live Host PID;
+  `SPLIT_PROCESS_DSH_ANCHOR` belongs to startup configuration, not LaunchAgent
+  ownership.
   The program/arguments, working directory, stdout/stderr sinks, `RunAtLoad`,
   `KeepAlive`, triggers, umask and any extra environment keys are the user's
   own launchd configuration and are executed as written; they are not identity
@@ -176,8 +178,8 @@ verb and exit contracts. ACP ingress remains owned by [host-acp.md](./host-acp.m
   profile facts name and that the nearest manifest above it is this installed
   product package. An existing same-identity plist is reused byte-for-byte; a
   foreign identity, symlink, other scope/profile or foreign loaded job is
-  refused. `daemon start` proves the captured file identity and the three
-  profile launch anchors before any `bootstrap`, then executes the user's
+  refused. `daemon start` proves the captured file identity and the profile launch
+  binding (`DSH_HOME` and `SPLIT_PROCESS_PROFILE`) before any `bootstrap`, then executes the user's
   launchd configuration as written: a custom program that never becomes a real
   authenticated Host fails truthfully with no detached fallback, and no user
   runtime directive is defaulted or rewritten. A verified loaded-but-IDLE job
@@ -190,10 +192,10 @@ verb and exit contracts. ACP ingress remains owned by [host-acp.md](./host-acp.m
   rewrites a plist.
   `daemon uninstall` removes only that verified
   plist and, when the job is loaded from it, `bootout`s only that verified job
-  whose process identity is proven by the authenticated Host record; a
-  running/starting job without that proof is refused. It keeps the private
-  logs, Sessions, Workspace and credentials, and leaves a running independent
-  Host untouched.
+  after proving manager settlement and captured kernel terminal exit before
+  unlinking; a PID mismatch or an active job beside an independent Host is
+  refused. It keeps the private logs, Sessions, Workspace and credentials, and
+  leaves a running independent Host untouched.
 - **Stop/log ownership.** An independent Host writes its private `host.log` and
   has no periodic auto-restart. A supervised Host restarts only per its own
   configured native policy — the LaunchAgent's `KeepAlive` and the systemd
@@ -201,10 +203,13 @@ verb and exit contracts. ACP ingress remains owned by [host-acp.md](./host-acp.m
   this product generated the definition. Host stop remains
   the Host's own `runProfile` shutdown owner; the manager only sends the OS
   signal (`systemctl stop` or a verified `launchctl bootout`), and a Client
-  exit/crash never stops the Host. A running/starting launchd job without an
-  authenticated Host record has no proven process identity or exit proof:
-  `stop`/`restart`/`uninstall` never boot it out or replace it; only a
-  not-running, PID-less loaded definition is safe to unload.
+  exit/crash never stops the Host. A verified loaded LaunchAgent without an
+  authenticated Host record (`running` with a real PID, PID-less
+  `spawn scheduled`, or `not running` without a PID) remains explicitly
+  manageable by `stop`, `restart`, and `uninstall`: synchronous final-query and
+  kernel-identity capture proves process exit before completion, replacement
+  start, or plist removal, without claiming an interrupted live Session when
+  no running PID was present.
 
 ## Host startup environment
 
@@ -309,18 +314,31 @@ lines and never claims a startup state; when the definition already exists its
 bytes/task are preserved and stdout is unchanged, while one stderr note says the
 existing definition was preserved and the flag applies only to a new
 installation. A Windows `uninstall` prints `profile=<sanitized name>` and
-`task=none`, whether the exact task existed or was removed. A successful Linux
+`task=none`, whether the exact task existed or was removed. A POSIX
+`uninstall` prints the honest service-removal block (`profile=<sanitized name>`,
+`manager=unmanaged`, `user-manager=not-checked`, `host=unknown`, `unit=none`,
+`unit-state=not-found`, `unit-file-state=not-found` on Linux,
+`compatibility=unknown`, no `pid`/`instance`), without performing post-removal
+Host readiness, HTTP authentication, or current-package metadata queries; run
+`daemon status` to observe live Host readiness. A successful Linux
    `enable`/`disable` prints exactly `profile=<sanitized name>`,
    `unit=<verified name>` and `unit-file-state=<actual native state>` and no
    other stdout; a native exit 0 with legacy `static` is reported as `static`,
    not as a claim of automatic startup, and Linger notices are stderr hints
    only. `status`, a cold `start`
 and `restart` retain the full status block; `restart` prefixes it with
-`previous=` and prints the interruption notice. Warm `start` and `install` omit
-fields they did not query; scripts requiring full diagnostics run `status`. An
+`previous=` and prints the interruption notice. Non-start verbs (`status`,
+`logs`, `stop`, existing-definition `install` reuse, `uninstall`,
+`enable`/`disable`) resolve a metadata-free profile scope without requiring
+current package resolution or unused runtime version metadata; if `status`
+observes a live Host whose `dshVersion` is unavailable, it exits nonzero with
+`host=unknown` and `compatibility=unknown` while retaining provable
+`manager`/`pid`/`instance` identity when `/connect` succeeds. Warm `start` and
+`install` instead emit only the narrow fields they observe; scripts requiring
+full diagnostics run `status`. An
 `install` reads or authenticates no Host and performs no post-install
-Host/status/manager query; the native adapter's Task Scheduler registration
-result is the verification it owns (no extra polling).
+Host/status/manager query; only a fresh definition reads current entry/runtime
+inputs, and the native adapter verifies its own registration result.
 
 - **Status is a pure read.** The management command performs no Host
   control-plane mutation: it does not create the profile run directory or a
@@ -353,18 +371,21 @@ result is the verification it owns (no extra polling).
   no plist the command never inspects a unit path, resolves a systemd runtime
   directory or invokes `systemctl`/`journalctl`/`launchctl`, and reports
   `user-manager=not-checked`, `unit=none`, `unit-state=not-found`; an
-  authenticated live Host is `manager=process` and `host=ready`, and with no
-  Host the macOS status is `manager=unmanaged` and `host=stopped`. With an owned
+  authenticated live Host is `manager=process` alongside its Host state
+  (`host=ready`, or `host=incompatible` when administrative identity succeeds on
+  an incompatible Host), and with no live Host (or when authentication fails)
+  the macOS status is `manager=unmanaged` (`host=stopped` when stopped). With an owned
   plist it reports `unit=<label>`, the real `launchctl print` outcome as
   `user-manager=available|error`, and `unit-state` as the actual launchd job
   state (`running`, `not-running`, `spawn-scheduled`, `not-found` or `unknown`);
   `manager=launchd` only when the printed source is that plist's canonical
-  target, the three profile anchors match and the real job PID equals the
+  target, the Profile binding (`DSH_HOME` and `SPLIT_PROCESS_PROFILE`) matches and the real job PID equals the
   authenticated Host PID. A loaded job in flux or a foreign/stale source is
   never attributed and stays fail-closed. On Windows there is no service
   definition or manager query at all: `status` always reports
   `user-manager=not-checked`, `unit=none`, `unit-state=not-found`; an
-  authenticated Host is `manager=process`, and no Host is `manager=unmanaged`.
+  authenticated live Host is `manager=process` (`host=ready|incompatible`), and
+  no live Host (or unauthenticated Host) is `manager=unmanaged`.
   It never invokes `systemctl` or `launchctl`, and it never queries the Windows
   login task: that task is not a service definition and `unit`/`unit-state`
   stay `none`/`not-found`. The ACP observation is the same authenticated
@@ -372,7 +393,8 @@ result is the verification it owns (no extra polling).
   listener prints its local Named Pipe address. `manager`
   names the VERIFIED supervision attribution: `systemd` only when the loaded
   unit's `MainPID` equals the authenticated Host PID, `launchd` only when the
-  printed job source/anchors match and its real PID equals the authenticated Host
+  printed job source and Profile binding (`DSH_HOME` and `SPLIT_PROCESS_PROFILE`)
+  match and its real PID equals the authenticated Host
   PID, `process` for a verified independent Host (even when a user bus
   exists), otherwise `unmanaged`; it never means "a manager executable exists".
   `unit` is the installed service-definition fact and is independent of
@@ -416,12 +438,17 @@ result is the verification it owns (no extra polling).
   reported; if its package was removed, native start/authentication may fail
   with no detached fallback. A live unauthenticated/incompatible Host is never
   replaced or killed.
-- **stop needs proven supervision.** A loaded `active`/`activating` profile unit
-  whose `MainPID` is the authenticated Host is stopped only through
-  `systemctl --user stop <verified-name>`, followed by a bounded wait for the
-  original MainPID to exit. An independent authenticated Host — no service
-  definition, a unit reported `inactive`/`failed`, an installed but unloaded
-  unit, or a plist whose job is not loaded — is stopped
+- **stop needs proven supervision.** A loaded `active`/`activating`/
+  `deactivating`/`reloading` profile unit whose `MainPID` matches the live
+  Host (or with no live Host registry) is stopped only through
+  `systemctl --user stop <verified-name>`, after synchronous final-query and
+  kernel-identity capture, followed by a bounded wait for manager settlement
+  (`inactive`/`failed` with `MainPID=0`, or `not-found`) and original-process
+  terminal exit; while `deactivating`/`reloading` stay uncertain on `status`,
+  explicit management commands still operate on that verified unit. An
+  independent authenticated Host — no service definition, a unit reported
+  `inactive`/`failed` with `MainPID=0`, an installed but unloaded unit, or a
+  plist whose job is not loaded or `not running` without a PID — is stopped
   only by one SIGTERM to the verified original PID after re-authentication,
   re-checking the kernel starttime and the Host entry command shape; no current
   disk entry or installed manifest proof is required, and this routing does not
@@ -434,10 +461,11 @@ result is the verification it owns (no extra polling).
   `assertRecordedHostKernelIdentityCurrent()` read must prove the SAME kernel
   process, and a `gone`/`different`/`unknown` observation or a replaced registry
   instance is refused with ZERO signals. A loaded macOS LaunchAgent whose printed source and
-  profile anchors match and whose real PID is the authenticated Host is
-  stopped only through `launchctl bootout` of that verified job, followed by the
-  same bounded kernel-identity wait; a loaded job with no live Host is booted
-  out without any signal. A stop removes the current loaded job, not the
+  profile binding match is stopped only through `launchctl bootout` of that
+  verified job after synchronous final-query and kernel-birth capture, followed
+  by manager settlement and the bounded kernel-identity wait (even when no Host
+  registry exists yet); a PID-less `spawn scheduled` or idle job is cancelled or
+  booted out without claiming an interrupted live Session. A stop removes the current loaded job, not the
   installed definition: the verified plist and its login/recovery policy are
   retained, so a later GUI login or load — or an explicit `daemon start` — may
   start the Host again, and the product never disables the user's own launchd
@@ -459,21 +487,41 @@ result is the verification it owns (no extra polling).
   `shutdownOwner.shutdown()`; the management command adds no second shutdown
   owner, RPC or SIGKILL.
   No process group and no `pkill`. A live Host beside an active unit with a
-  different `MainPID`, a unit in flux, a foreign or wrong-scope unit, or an
-  unreadable manager is refused instead of being signalled. A timeout is exit 5
+  different `MainPID`, a unit in an unrecognized or contradictory state, a foreign
+  or wrong-scope unit, or an unreadable manager is refused instead of being
+  signalled. A timeout is exit 5
   and never escalates to SIGKILL or claims `stopped`.
 - **Authentication or compatibility failure is reported, not auto-recovered.**
   A live Host that fails the Cookie/identity/starttime handshake is
   `unresponsive`; one whose protocol or DSH runtime differs is `incompatible`.
-  Both are nonzero diagnostics, and the product never restarts, stops,
-  rewrites or enables a service definition on its own. An explicit `stop`,
-  `restart` or `uninstall` may still act on an already-verified current-Profile
-  service when the manager is available and its `MainPID`/printed PID is the
-  live Host PID the command is about to stop (or there is no live registry
-  Host): readiness and compatibility are Host verdicts, not the
-  service-ownership verdict. Foreign identity, wrong scope, wrong
-  `FragmentPath`/plist source, a mismatched `MainPID`/PID and an
-  independent Host without a fresh authenticated identity remain refusals.
+  `daemon status` runs the administrative identity authentication chain for an
+  incompatible Host as a read-only diagnosis: when identity proves, it keeps
+  `host=incompatible` (never `ready`), truthful `pid`/`instance`, and verified
+  supervision (`manager=process` only when proven independent, or
+  `manager=systemd`/`launchd` when the active verified unit/job PID matches);
+  when identity fails, it reports `host=incompatible` (with authentication
+  failure details) and `manager=unmanaged`. Business paths (`start`, ACP/Web,
+  Client attach) always refuse an incompatible Host before authentication. An
+  explicit `stop`/`restart` can recover an **independent** incompatible Host (no
+  owning service definition, or an ended/idle definition with no PID) only when
+  both identity authentication and OS kernel currentness succeed, delivering one
+  verified POSIX `SIGTERM` (Linux/macOS) or one Windows process handle wait plus
+  per-instance Event signal (Windows never uses `SIGTERM` or `/proc`); identity
+  or currentness failure refuses without signalling. `restart` starts a new Host
+  only after the old instance is confirmed terminal and the scope shows no live
+  successor. Both failures are nonzero diagnostics, and the product never
+  restarts, stops, rewrites or enables a service definition on its own. An
+  explicit `stop`, `restart` or `uninstall` may still act on an already-verified
+  current-Profile native service when the manager is available and its
+  `MainPID`/printed PID matches the live Host PID (or there is no live registry
+  Host), using verified systemd (`active`/`activating`/`deactivating`/
+  `reloading`) and launchd (`running`+PID / PID-less `spawn scheduled` / idle)
+  routes with synchronous final-query and kernel-identity terminal capture:
+  readiness and compatibility are Host
+  verdicts, not the service-ownership verdict. Manager inspection or query
+  failures, ownership conflicts, or unconfirmed supervision states take
+  precedence over Host diagnostics and prevent destructive action; an independent
+  target without an authenticated and current identity cannot be stopped.
   A restart still stops the old instance and proves a new authenticated Ready
   instance; a failed recovery reports the real failure. A live-Host typed
   refusal (`LocalScopeError` protocol/DSH/authentication class) prints the
@@ -497,10 +545,13 @@ result is the verification it owns (no extra polling).
   definition already uses the stable lexical entry, so a normal same-runtime
   adoption needs only an explicit restart. A user-authored command may run
   another compatible build; `compatibility=compatible` does not claim that the
-  installed bytes were adopted. On macOS an explicit `daemon restart` stops the
-  authenticated old Host, proves its kernel identity gone, proves the loaded job
-  booted out, then bootstraps the same unmodified plist and proves the new
-  authenticated Host. A managed restart can stop the old Host and then fail to
+  installed bytes were adopted. On Linux
+  and macOS, an explicit `daemon restart` stops the old target, proves its
+  kernel identity terminal, checks that no live successor remains in the scope,
+  and starts only through the selected verified service definition when one
+  exists (failing closed if that definition disappears or breaks, with zero
+  detached fallback), then verifies an authenticated Ready Host under the
+  expected native manager. A managed restart can stop the old Host and then fail to
   start a new one when the real command or target is broken; there is no
   rollback, retry, fallback or dry-run parser for user-owned directives, and the
   failure is reported through the existing committed/uncertain taxonomy.
@@ -508,9 +559,10 @@ result is the verification it owns (no extra polling).
   definition (plus the fresh `--autostart` scope/log preparation already
   specified above); it never starts, stops, enables or migrates anything, so a
   running independent Host keeps its instance and stays `manager=process`. `uninstall` is idempotent when no service definition is
-  installed; it stops only a running verified systemd unit whose `MainPID` is
-  the live Host (or a unit with no live Host) and only a verified loaded
-  LaunchAgent. On Linux it disables the owned unit natively before removal and unlinks/reloads only when that native disable left a definition in place; native disable is not a Host terminal proof. On macOS it unlinks only this Profile's verified path; any needed Linux reload follows the unlink.
+  installed; it stops only a running verified systemd unit whose `MainPID` matches
+  the live Host (or with no conflicting live Host) and only a verified loaded
+  LaunchAgent after proving manager and captured kernel terminal before removal.
+  On Linux it disables the owned unit natively before removal and unlinks/reloads only when that native disable left a definition in place; native disable is not a Host terminal proof. On macOS it unlinks only this Profile's verified path; any needed Linux reload follows the unlink.
   An existing same-scope definition is uninstallable without reinstalling the
   build that originally generated it.
   An `inactive`/unloaded unit or unloaded plist needs no Host stop: on Linux the
@@ -533,10 +585,17 @@ result is the verification it owns (no extra polling).
   failure is reported as a failure, never as a completed uninstall. A cold
   `start` never spawns a second Host beside a manager-started one and never
   silently rewrites a user-custom unit or plist. Cold `start`/`restart` exit 0
-  requires the post-transition snapshot to contain no blocking failure and the
-  expected outcome: an authenticated Ready Host, plus a new `instanceId` for
-  `restart`. `stop` needs `host=stopped`; `uninstall` needs the owned service
-  definition confirmed gone after the platform reload when one exists. Warm
+  requires post-ensure verification of the verified Host identity (fresh
+  registry, live kernel identity, expected native manager when a unit/plist was
+  targeted, plus a new `instanceId` for `restart`) without issuing a second
+  `/connect` roundtrip; detached `start`/`restart` validates
+  `dist/local-host.mjs` and materializes the build before creating a scope
+  directory or stopping a live predecessor. `stop` needs `host=stopped`
+  (confirmed from native termination and fresh registry/kernel process facts
+  without runtime compatibility checks); POSIX `uninstall` skips Host/manager
+  IO entirely when no owned definition exists, limits host registry/kernel
+  identity checks to owned-definition pre-stop fencing, and confirms removal
+  directly against the owned file/plist path. Warm
   `start` and `install` instead follow their narrow Host-only and native-adapter
   contracts above. A Ready observation never outranks a supervision/ownership
   failure, and an uninstall whose OS actions committed but whose confirmation

@@ -10,14 +10,14 @@ import ts from 'typescript'
  * The production support modules are TypeScript, so they cannot import the
  * unchecked `.mjs` gate script without an implicit-`any` error. The two copies
  * are kept in lockstep by a drift guard in
- * `test/architecture/application-architecture-gate.test.mjs` (it can import both).
+ * `test/architecture/application-architecture-gate.vitest.mjs` (it can import both).
  */
 export const PRODUCTION_SOURCE_EXTENSIONS: readonly string[] = ['.ts', '.tsx', '.mts', '.cts']
 
 /**
  * Mirror of the gate's `scriptKindOf`: `.tsx` must be parsed as TSX, or a legal
  * JSX tree hides the declarations an AST scan is looking for. Also drift-
- * guarded by `test/architecture/application-architecture-gate.test.mjs`.
+ * guarded by `test/architecture/application-architecture-gate.vitest.mjs`.
  */
 export function productionScriptKind(rel: string): ts.ScriptKind {
   return rel.endsWith('.tsx') ? ts.ScriptKind.TSX : ts.ScriptKind.TS
@@ -36,7 +36,7 @@ const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..')
  * `app/direct` keep their own locks. They are deliberately absent here because
  * this is the A5b owner-module inventory, not the whole production tree.
  * Factory declarations in earlier owners are not construction sites;
- * `composition-inventory.test.ts` checks actual constructors and calls across
+ * `composition-inventory.vitest.ts` checks actual constructors and calls across
  * the whole production tree through {@link productionSources}.
  *
  * A5b locks care about two different facts and must not conflate them:
@@ -181,8 +181,7 @@ export function ownerFile(rel: string): string {
  * This mirrors the unwrap in `scripts/application-architecture-gate.mjs`
  * (`findDirectAdapterConstructions`). It lives here, next to the production
  * walkers it guards, because BOTH A5b AST guards
- * (`test/architecture/composition-inventory.test.ts` and
- * `test/architecture/bootstrap-closure.test.ts`) share it: keeping one definition means
+ * (the composition and surface construction guards) share it: keeping one definition means
  * a wrapper the architecture gate unwraps can never silently bypass an A5b
  * scan.
  *
@@ -190,16 +189,12 @@ export function ownerFile(rel: string): string {
  * `satisfies` / `<T>` wrapper, so a caller can recognize a type that travels on
  * the wrapper rather than on the variable declaration.
  */
-export function unwrapExpression(
-  expr: ts.Expression,
-  onWrapperType?: (type: ts.TypeNode) => void,
-): ts.Expression {
+function unwrapExpression(expr: ts.Expression): ts.Expression {
   let current = expr
   while (true) {
     if (ts.isParenthesizedExpression(current) || ts.isNonNullExpression(current)) {
       current = current.expression
     } else if (ts.isAsExpression(current) || ts.isTypeAssertionExpression(current) || ts.isSatisfiesExpression(current)) {
-      onWrapperType?.(current.type)
       current = current.expression
     } else {
       return current
@@ -235,25 +230,17 @@ export function productionSources(): Array<{ rel: string; source: string }> {
 }
 
 /**
- * A parsed production source set: ONE AST per file, reusable across
- * independent symbol queries.
- *
- * The alias-aware construction scan used to re-parse the whole `src/**` tree
- * for EVERY queried symbol. The parse dominated its cost, and the parse
- * depends only on the FILE — never on the symbol. This snapshot splits the
- * two: parse once, then evaluate independent symbol queries against the same
- * immutable trees.
- *
- * The snapshot is READ-ONLY: the queries below only visit nodes, and
- * {@link unwrapExpression} only reads them. Sharing the trees between
- * queries therefore cannot leak state from one query into another.
+ * The alias declarations and construction sites of a source set. Extract
+ * these symbol-independent facts in one AST walk per file, rather than
+ * visiting every node again for each queried symbol and alias pass.
  */
 export interface ParsedSourceSet {
-  readonly files: ReadonlyArray<{ readonly rel: string; readonly file: ts.SourceFile }>
+  readonly aliases: ReadonlyArray<{ readonly from: string; readonly to: string; readonly imported: boolean }>
+  readonly sites: ReadonlyArray<{ readonly name: string; readonly rel: string }>
 }
 
 /**
- * Parse a source set into an AST snapshot.
+ * Parse a source set into a construction-site snapshot.
  *
  * The parser kind follows the FILE (`.tsx` => TSX): a `.tsx` production
  * module parsed as plain TS is not a valid module, so a legal JSX
@@ -261,12 +248,25 @@ export interface ParsedSourceSet {
  * {@link productionScriptKind}.
  */
 export function parseSources(sources: ReadonlyArray<{ readonly rel: string; readonly source: string }>): ParsedSourceSet {
-  return {
-    files: sources.map(({ rel, source }) => ({
-      rel,
-      file: ts.createSourceFile(rel, source, ts.ScriptTarget.ESNext, true, productionScriptKind(rel)),
-    })),
+  const aliases: Array<ParsedSourceSet['aliases'][number]> = []
+  const sites: Array<ParsedSourceSet['sites'][number]> = []
+  for (const { rel, source } of sources) {
+    const file = ts.createSourceFile(rel, source, ts.ScriptTarget.ESNext, false, productionScriptKind(rel))
+    const visit = (node: ts.Node): void => {
+      if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer !== undefined) {
+        const inner = unwrapExpression(node.initializer)
+        if (ts.isIdentifier(inner)) aliases.push({ from: inner.text, to: node.name.text, imported: false })
+      } else if (ts.isImportSpecifier(node) && node.propertyName !== undefined) {
+        aliases.push({ from: node.propertyName.text, to: node.name.text, imported: true })
+      } else if (ts.isCallExpression(node) || ts.isNewExpression(node)) {
+        const callee = unwrapExpression(node.expression)
+        if (ts.isIdentifier(callee)) sites.push({ name: callee.text, rel })
+      }
+      ts.forEachChild(node, visit)
+    }
+    visit(file)
   }
+  return { aliases, sites }
 }
 
 /**
@@ -287,58 +287,27 @@ export function parseSources(sources: ReadonlyArray<{ readonly rel: string; read
  * direction only — it performs no type analysis.
  *
  * ALIAS STATE IS PER SYMBOL, NOT PER SNAPSHOT: the alias set below is
- * computed inside this call, from the shared snapshot's trees, and is never
- * stored on the snapshot. Two symbols queried against the SAME snapshot
- * therefore resolve their aliases independently — sharing the parse must not
- * share the alias INTERPRETATION.
+ * computed inside this call, from the shared snapshot's declarations, and
+ * never stored on the snapshot. Import aliases bind the queried name;
+ * variable aliases may transitively follow those bindings.
  */
 export function aliasAwareConstructionSites(
   name: string,
   snapshot: ParsedSourceSet = parseSources(productionSources()),
 ): string[] {
-  const files = snapshot.files
   const aliases = new Set<string>()
   let changed = true
   while (changed) {
     changed = false
-    for (const { file } of files) {
-      const scan = (node: ts.Node): void => {
-        if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer !== undefined) {
-          const inner = unwrapExpression(node.initializer)
-          if (ts.isIdentifier(inner) && (inner.text === name || aliases.has(inner.text)) && !aliases.has(node.name.text)) {
-            aliases.add(node.name.text)
-            changed = true
-          }
-        }
-        if (
-          ts.isImportSpecifier(node)
-          && node.propertyName !== undefined
-          && node.propertyName.text === name
-          && !aliases.has(node.name.text)
-        ) {
-          aliases.add(node.name.text)
-          changed = true
-        }
-        ts.forEachChild(node, scan)
+    for (const { from, to, imported } of snapshot.aliases) {
+      if ((from === name || (!imported && aliases.has(from))) && !aliases.has(to)) {
+        aliases.add(to)
+        changed = true
       }
-      scan(file)
     }
   }
-  const sites: string[] = []
-  for (const { rel, file } of files) {
-    const visit = (node: ts.Node): void => {
-      if (ts.isCallExpression(node) || ts.isNewExpression(node)) {
-        const callee = unwrapExpression(node.expression)
-        if (ts.isIdentifier(callee) && (callee.text === name || aliases.has(callee.text))) sites.push(rel)
-      }
-      ts.forEachChild(node, visit)
-    }
-    visit(file)
-  }
-  return sites.sort()
-}
-
-/** The whole production `src/` tree joined with file banners, for count/scan locks. */
-export function productionSource(): string {
-  return productionSources().map(({ rel, source }) => `// >>> ${rel}\n${source}`).join('\n')
+  return snapshot.sites
+    .filter(site => site.name === name || aliases.has(site.name))
+    .map(site => site.rel)
+    .sort()
 }

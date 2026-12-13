@@ -36,13 +36,15 @@ import { fileURLToPath } from 'node:url'
  * The required local Host/Client wire contract, independent of package builds.
  * Both sides must name exactly this value and the same DSH runtime version.
  *
- * `local/2` is the protocol baseline of the first Split-mode opening: a v2
- * peer guarantees the v1 semantics plus the required
- * `piTuiPromptPresence/syncView` Remote the prompt admission gate depends on.
- * A different protocol is refused at connect (`HOST_PROTOCOL_INCOMPATIBLE`);
- * two builds that both name `local/2` still interoperate across versions.
+ * `local/3` is the required baseline from the daemon blank-allocation change:
+ * a v3 peer guarantees the v2 semantics plus the required
+ * `piTuiSessionAllocation` allocator (atomic Host allocation/reservation and
+ * the Client-root claim sync) every Daemon TUI surface depends on. There is no
+ * silent local/2 fallback: a different protocol is refused at connect
+ * (`HOST_PROTOCOL_INCOMPATIBLE`), and two builds that both name `local/3` still
+ * interoperate across versions.
  */
-export const LOCAL_PROTOCOL = 'dsh-pi-tui/local/2'
+export const LOCAL_PROTOCOL = 'dsh-pi-tui/local/3'
 
 /** Private scope directory below the official DSH home. */
 const RUN_ROOT_NAME = 'run'
@@ -104,13 +106,13 @@ export interface InstalledProfileFacts {
 }
 
 /**
- * The stable identity of one locally installed Profile scope. This is the only
- * input needed to find the private run directory, kernel seats and the live
- * Host's unauthenticated registry candidate. It deliberately carries no build
- * fingerprint: diagnostics that only need identity must not walk `dist`.
+ * The stable, metadata-free identity of one locally installed Profile scope.
+ * This is sufficient to find the private run directory, kernel seats and
+ * unauthenticated registry candidate without reading installed package or DSH
+ * version manifests.
  */
-export interface LocalScopeIdentity {
-  /** sha256 over UID + canonical profile directory. */
+export interface ProfileScopeIdentity {
+  /** sha256 over UID + canonical profile directory (or Win32 token SID + canonical profile directory). */
   readonly scopeId: string
   /**
    * The canonical official DSH home (`resolveDshHome()` result) the private run
@@ -127,6 +129,14 @@ export interface LocalScopeIdentity {
   readonly hostSocketName?: string
   /** Linux abstract qualification-only Client seat name (absent on Windows). */
   readonly clientSeatSocketName?: string
+}
+
+/**
+ * The full identity of one locally installed Profile scope, including the
+ * installed bundle and DSH runtime versions. It deliberately carries no build
+ * fingerprint: diagnostics that only need identity must not walk `dist`.
+ */
+export interface LocalScopeIdentity extends ProfileScopeIdentity {
   /** Installed bundle version from the package manifest. */
   readonly bundleVersion: string
   /** Installed DSH runtime version. */
@@ -588,7 +598,7 @@ export function readInstalledDshVersion(dshAnchor: string): string {
 }
 
 /** Read and validate the installed bundle manifest. */
-function readBundleVersion(packageRoot: string): string {
+export function readBundleVersion(packageRoot: string): string {
   let manifest: unknown
   try {
     manifest = JSON.parse(readFileSync(join(packageRoot, 'package.json'), 'utf8'))
@@ -704,7 +714,7 @@ export function computeBuildId(packageRoot: string, dshVersion: string): string 
 }
 
 /** Canonicalize one official Windows directory to the local fixed-NTFS domain. */
-function canonicalWin32Directory(pathValue: string, label: string): string {
+function canonicalWin32Directory(pathValue: string, label: string, dshAnchor?: string): string {
   let real: string
   try {
     real = realpathSync.native(pathValue)
@@ -717,7 +727,7 @@ function canonicalWin32Directory(pathValue: string, label: string): string {
   // Canonicalize only the drive prefix: the rest keeps the case the filesystem
   // returned, so a case-sensitive directory is never merged with another.
   const canonical = real.slice(0, 1).toUpperCase() + real.slice(1)
-  if (!isWin32LocalFixedNtfs(canonical)) {
+  if (!isWin32LocalFixedNtfs(canonical, dshAnchor)) {
     throw new LocalScopeError('SCOPE_DIRECTORY_UNSAFE', `local scope: ${label} must be on a local fixed NTFS volume`)
   }
   if (!statSync(canonical).isDirectory()) {
@@ -727,14 +737,13 @@ function canonicalWin32Directory(pathValue: string, label: string): string {
 }
 
 /** The read-only Win32 scope: SID + canonical profile path, fixed hash domain. */
-function inspectWin32ProfileScope(facts: InstalledProfileFacts): LocalScopeIdentity {
-  const dshHome = canonicalWin32Directory(facts.dshHome, 'DSH home')
-  const profileRealpath = canonicalWin32Directory(facts.profileDir, 'profile directory')
-  const sid = win32CurrentTokenSid()
+function inspectWin32ProfileScope(facts: Pick<InstalledProfileFacts, 'dshHome' | 'profileDir'>, dshAnchor?: string): ProfileScopeIdentity {
+  const dshHome = canonicalWin32Directory(facts.dshHome, 'DSH home', dshAnchor)
+  const profileRealpath = canonicalWin32Directory(facts.profileDir, 'profile directory', dshAnchor)
+  const sid = win32CurrentTokenSid(dshAnchor)
   if (sid === undefined) {
     throw new LocalScopeError('SCOPE_DIRECTORY_UNSAFE', 'local scope: the current token SID is unavailable')
   }
-  const bundleVersion = readBundleVersion(facts.packageRoot)
   const scopeId = createHash('sha256')
     .update(`dsh-pi-tui/local-scope/win32/1\0${sid}\0${profileRealpath}`)
     .digest('hex')
@@ -743,8 +752,6 @@ function inspectWin32ProfileScope(facts: InstalledProfileFacts): LocalScopeIdent
     dshHome,
     profileRealpath,
     dir: join(dshHome, RUN_ROOT_NAME, SCOPE_ROOT_NAME, scopeId),
-    bundleVersion,
-    dshVersion: facts.dshVersion,
   })
 }
 
@@ -765,22 +772,17 @@ function ensureWin32ScopeDirectory(dshHome: string, scopeId: string): string {
 }
 
 /**
- * Compute the READ-ONLY identity of one installed profile scope. The caller
- * supplies the official DSH home/profile resolution results; this module never
- * guesses a path. This function performs NO filesystem mutation: it does not
- * `mkdir`, does not touch the registry or a unit, and returns the scope with
- * `dir` as the EXPECTED private run directory path (which may not exist yet).
- * It is the single scope-id authority; `scopeFromInstalledProfile()` composes
- * the exact same computation with the one directory-creation step.
+ * Compute the READ-ONLY, metadata-free identity of one Profile scope. The
+ * caller supplies only the official DSH home and profile directory; this
+ * module never guesses a path and reads no package or DSH manifests.
  */
-export function inspectInstalledProfileScope(facts: InstalledProfileFacts): LocalScopeIdentity {
-  if (process.platform === 'win32') return inspectWin32ProfileScope(facts)
+export function inspectProfileScope(facts: Pick<InstalledProfileFacts, 'dshHome' | 'profileDir'>, dshAnchor?: string): ProfileScopeIdentity {
+  if (process.platform === 'win32') return inspectWin32ProfileScope(facts, dshAnchor)
   const uid = assertSupportedPosixScopePlatform()
   const dshHome = process.platform === 'darwin'
     ? canonicalOwnedDirectory(facts.dshHome, uid, 'DSH home')
     : canonicalDirectory(facts.dshHome, 'DSH home')
   const profileRealpath = canonicalDirectory(facts.profileDir, 'profile directory')
-  const bundleVersion = readBundleVersion(facts.packageRoot)
   // Fixed hash domain: the scope id names one canonical profile + uid pair for
   // the local protocol family. It is not a package-build compatibility key. The
   // read-only inspection uses exactly this domain; the mutation form below must
@@ -795,6 +797,23 @@ export function inspectInstalledProfileScope(facts: InstalledProfileFacts): Loca
     dir: join(dshHome, RUN_ROOT_NAME, SCOPE_ROOT_NAME, scopeId),
     hostSocketName: `${HOST_SEAT_PREFIX}${scopeId.slice(0, 40)}`,
     clientSeatSocketName: `${CLIENT_SEAT_PREFIX}${scopeId.slice(0, 40)}`,
+  })
+}
+
+/**
+ * Compute the READ-ONLY identity of one installed profile scope. The caller
+ * supplies the official DSH home/profile resolution results; this module never
+ * guesses a path. This function performs NO filesystem mutation: it does not
+ * `mkdir`, does not touch the registry or a unit, and returns the scope with
+ * `dir` as the EXPECTED private run directory path (which may not exist yet).
+ * It is the single scope-id authority; `scopeFromInstalledProfile()` composes
+ * the exact same computation with the one directory-creation step.
+ */
+export function inspectInstalledProfileScope(facts: InstalledProfileFacts, dshAnchor?: string): LocalScopeIdentity {
+  const scope = inspectProfileScope(facts, dshAnchor)
+  const bundleVersion = readBundleVersion(facts.packageRoot)
+  return Object.freeze({
+    ...scope,
     bundleVersion,
     dshVersion: facts.dshVersion,
   })
@@ -814,7 +833,7 @@ export function materializeBuild(identity: LocalScopeIdentity, packageRoot: stri
  * Create/prove the private run directory for one scope identity, preserving the
  * caller's exact scope type. This directory step does not materialize a build.
  */
-export function ensureInstalledProfileScopeDirectory<T extends LocalScopeIdentity>(scope: T): T {
+export function ensureInstalledProfileScopeDirectory<T extends ProfileScopeIdentity>(scope: T): T {
   if (process.platform === 'win32') {
     return Object.freeze({ ...scope, dir: ensureWin32ScopeDirectory(scope.dshHome, scope.scopeId) }) as T
   }
@@ -987,7 +1006,7 @@ export interface ProfileKernelSeatOptions {
 }
 
 export async function bindProfileKernelSeat(
-  scope: LocalScopeIdentity,
+  scope: ProfileScopeIdentity,
   kind: ProcessSeatKind,
   conflictCode: ProcessSeatConflictCode,
   options: ProfileKernelSeatOptions = {},

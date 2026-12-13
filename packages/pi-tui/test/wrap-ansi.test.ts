@@ -376,3 +376,141 @@ describe("wrapTextWithAnsi with OSC 8 hyperlinks", () => {
 		assert.strictEqual(closeCount, 1);
 	});
 });
+
+describe("wrapTextWithAnsiWithSelection", () => {
+	it("restores the exact dropped spaces of a soft wrap and keeps a hard newline distinct", async () => {
+		const { wrapTextWithAnsiWithSelection } = await import("../src/utils.ts");
+		const soft = wrapTextWithAnsiWithSelection("abcdefghijk  xyz", 12);
+		assert.deepEqual(soft.lines, ["abcdefghijk", "xyz"]);
+		assert.deepEqual(soft.selection.map(row => row.kind), ["content", "content"]);
+		assert.deepEqual(soft.selection[0]!.spans, [{ startCol: 0, endCol: 11 }]);
+		assert.equal(soft.selection[1]!.joinBefore, "  ");
+		assert.deepEqual(soft.selection[1]!.spans, [{ startCol: 0, endCol: 3 }]);
+
+		const hard = wrapTextWithAnsiWithSelection("abcdefghijk\nxyz", 12);
+		assert.deepEqual(hard.lines, soft.lines);
+		assert.equal(hard.selection[1]!.joinBefore, "\n");
+	});
+
+	it("keeps an empty join for a long URL split and keeps a real blank logical line", async () => {
+		const { wrapTextWithAnsiWithSelection } = await import("../src/utils.ts");
+		const url = wrapTextWithAnsiWithSelection("https://example.com/a/very/long/path", 10);
+		assert.ok(url.lines.length > 1);
+		for (const row of url.selection.slice(1)) {
+			assert.equal(row.joinBefore, "");
+		}
+
+		const blank = wrapTextWithAnsiWithSelection("alpha\n\nbeta", 12);
+		assert.deepEqual(blank.lines, ["alpha", "", "beta"]);
+		assert.deepEqual(blank.selection.map(row => row.kind), ["content", "blank", "content"]);
+		assert.equal(blank.selection[2]!.joinBefore, "\n");
+	});
+
+	it("restores the exact Unicode characters of a dropped whitespace run", async () => {
+		const { wrapTextWithAnsiWithSelection } = await import("../src/utils.ts");
+		const nbsp = wrapTextWithAnsiWithSelection("abcd\u00a0 ef", 5);
+		assert.equal(nbsp.selection[1]!.joinBefore, "\u00a0 ");
+		const em = wrapTextWithAnsiWithSelection("abcd\u2003ef", 5);
+		assert.equal(em.selection[1]!.joinBefore, "\u2003");
+	});
+
+	it("drops a prefix cell from a soft-wrap join while keeping the copyable space", async () => {
+		const { wrapTextWithAnsiWithSelection } = await import("../src/utils.ts");
+		const inherited: import("../src/selection-row-metadata.ts").RowSelectionMeta = {
+			kind: "content",
+			spans: [{ startCol: 2, endCol: 12 }],
+			joinBefore: undefined,
+			owner: {},
+			row: 0,
+		};
+		const wrapped = wrapTextWithAnsiWithSelection("[  alpha  beta", 4, [inherited]);
+		assert.deepEqual(wrapped.lines, ["[", "alph", "a", "beta"]);
+		assert.equal(wrapped.selection[1]!.joinBefore, " ");
+		assert.equal(wrapped.selection[3]!.joinBefore, "  ");
+	});
+
+	it("carries copyable trailing whitespace across a hard newline", async () => {
+		const { wrapTextWithAnsiWithSelection } = await import("../src/utils.ts");
+		const wrapped = wrapTextWithAnsiWithSelection("abcdefghijk  \nxyz", 12);
+		assert.deepEqual(wrapped.lines, ["abcdefghijk", "xyz"]);
+		assert.deepEqual(wrapped.selection[0]!.spans, [{ startCol: 0, endCol: 11 }]);
+		assert.equal(wrapped.selection[1]!.joinBefore, "  \n");
+	});
+
+	it("combines an initial carry with a prewrapped inherited boundary", async () => {
+		const { wrapTextWithAnsiWithSelection } = await import("../src/utils.ts");
+		const soft: import("../src/selection-row-metadata.ts").RowSelectionMeta = {
+			kind: "content",
+			spans: [{ startCol: 0, endCol: 2 }],
+			joinBefore: " ",
+			owner: {},
+			row: 0,
+		};
+		const wrapped = wrapTextWithAnsiWithSelection("bc", 5, [soft], undefined, "  ");
+		assert.equal(wrapped.selection[0]!.joinBefore, "   ");
+		const hard = wrapTextWithAnsiWithSelection("bc", 5, undefined, "\n", "  ");
+		assert.equal(hard.selection[0]!.joinBefore, "  \n");
+	});
+
+	it("preserves a real empty row's kind and boundary", async () => {
+		const { wrapTextWithAnsiWithSelection } = await import("../src/utils.ts");
+		const blank = wrapTextWithAnsiWithSelection("", 5, [{ kind: "blank", spans: [], joinBefore: "  \n", owner: {}, row: 0 }]);
+		assert.equal(blank.selection[0]!.kind, "blank");
+		assert.equal(blank.selection[0]!.joinBefore, "  \n");
+		const layout = wrapTextWithAnsiWithSelection("", 5, [{ kind: "layout", spans: [], joinBefore: undefined, owner: {}, row: 0 }]);
+		assert.equal(layout.selection[0]!.kind, "layout");
+		assert.equal(layout.selection[0]!.joinBefore, undefined);
+		const consumed = wrapTextWithAnsiWithSelection("", 5, undefined, "\n", "  ");
+		assert.equal(consumed.selection[0]!.joinBefore, "  \n");
+		assert.equal(consumed.carryJoin, "", "the consumed carry must not be returned again");
+	});
+
+	it("keeps a long-token gap between intermediate fragments", async () => {
+		const { wrapTextWithAnsiWithSelection } = await import("../src/utils.ts");
+		const wrapped = wrapTextWithAnsiWithSelection("abcd\u00a0efghijkl", 5);
+		assert.deepEqual(wrapped.lines, ["abcd", "efghi", "jkl"]);
+		assert.equal(wrapped.selection[1]!.joinBefore, "\u00a0");
+		assert.equal(wrapped.selection[2]!.joinBefore, "");
+		assert.equal(
+			wrapped.selection.map((row, index) => `${index === 0 ? "" : row.joinBefore}${wrapped.lines[index]}`).join(""),
+			"abcd\u00a0efghijkl",
+		);
+	});
+
+	it("decides the final fragment join after the X021 reset", async () => {
+		const { wrapTextWithAnsi, wrapTextWithAnsiWithSelection } = await import("../src/utils.ts");
+		const source = "\x1b[4mabcde\u00a0";
+		const plain = wrapTextWithAnsi(source, 5);
+		const captured = wrapTextWithAnsiWithSelection(source, 5);
+		assert.deepEqual(captured.lines, plain, "capture must not change the ANSI/paint rows");
+		assert.equal(captured.selection[1]!.joinBefore, "");
+	});
+
+	it("keeps a whitespace-only logical row as copyable cells, not a blank", async () => {
+		const { wrapTextWithAnsiWithSelection } = await import("../src/utils.ts");
+		const wrapped = wrapTextWithAnsiWithSelection("alpha\n   \nbeta", 10);
+		assert.deepEqual(wrapped.lines, ["alpha", "   ", "beta"]);
+		assert.deepEqual(wrapped.selection[1]!.spans, [{ startCol: 0, endCol: 3 }]);
+		assert.equal(wrapped.selection[1]!.kind, "content");
+		assert.equal(wrapped.selection[1]!.joinBefore, "\n");
+	});
+
+	it("tracks an inherited copyable range without treating the prefix as content", async () => {
+		const { wrapTextWithAnsiWithSelection } = await import("../src/utils.ts");
+		const inherited: import("../src/selection-row-metadata.ts").RowSelectionMeta = {
+			kind: "content",
+			spans: [{ startCol: 2, endCol: 8 }],
+			joinBefore: undefined,
+			owner: {},
+			row: 0,
+		};
+		const wrapped = wrapTextWithAnsiWithSelection(">  body text", 6, [inherited]);
+		assert.ok(wrapped.lines.length >= 2);
+		assert.deepEqual(wrapped.selection[0]!.spans, []);
+		assert.deepEqual(wrapped.selection[1]!.spans, [{ startCol: 0, endCol: 4 }]);
+		// The first painted row carried no copyable cell (only the inherited
+		// prefix); the exact copyable space belongs before the first fragment
+		// that actually carries a selected cell.
+		assert.equal(wrapped.selection[1]!.joinBefore, " ");
+	});
+});

@@ -9,7 +9,14 @@
  * @module @xmoon76/dsh-pi-tui/tui/components/transcript/chart-body
  */
 
-import { truncateToWidth, wrapTextWithAnsi, type Component } from '@xmoon76/pi-tui'
+import {
+  bindSelectionRowMetadata,
+  type RowSelectionMeta,
+  truncateToWidth,
+  visibleWidth,
+  wrapTextWithAnsiWithSelection,
+  type Component,
+} from '@xmoon76/pi-tui'
 import { chartDisplayTitle, chartTextRows, type ChartFact } from '../../../domain/visual/chart.ts'
 import { sanitizeDisplayText } from '../../presentation/terminal-text.ts'
 
@@ -38,19 +45,31 @@ export class ChartBody implements Component {
     if (cached !== undefined) return cached
     const bodyWidth = Math.max(1, safeWidth - 2)
     const rows: string[] = []
+    const metadata: RowSelectionMeta[] = []
     // External label/title/unit bytes are display material. The durable fact
     // and the copy/export authorities stay raw; this projection sanitizes
     // BEFORE the wrap/paint so an OSC/CSI/C1 sequence can never reach the tty.
     const pushRow = (row: string): void => {
       // A long label wraps instead of clipping the exact value at its tail.
-      for (const wrapped of wrapTextWithAnsi(sanitizeDisplayText(row), bodyWidth)) {
-        rows.push(truncateToWidth(this.paint(`  ${wrapped}`), safeWidth, ''))
+      const wrapped = wrapTextWithAnsiWithSelection(sanitizeDisplayText(row), bodyWidth)
+      for (let index = 0; index < wrapped.lines.length; index++) {
+        const painted = truncateToWidth(this.paint(`  ${wrapped.lines[index]!}`), safeWidth, '')
+        const width = visibleWidth(painted)
+        metadata.push({
+          kind: width > 2 ? 'content' : 'layout',
+          spans: width > 2 ? [{ startCol: 2, endCol: width }] : [],
+          joinBefore: wrapped.selection[index]!.joinBefore,
+          owner: this,
+          row: rows.length,
+        })
+        rows.push(painted)
       }
     }
     // The FINAL fact title, not the original call summary: a value replacement
     // may legitimately change the committed title.
     pushRow(chartDisplayTitle(this.fact))
     for (const row of chartTextRows(this.fact, bodyWidth)) pushRow(row)
+    bindSelectionRowMetadata(rows, metadata)
     this.cached.set(safeWidth, rows)
     return rows
   }

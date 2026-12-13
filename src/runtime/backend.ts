@@ -15,6 +15,7 @@ import type { SubagentPort } from './subagent-port.ts'
 import type { SessionReader } from './session-reader-port.ts'
 import type { PendingInputReader } from './pending-input-reader-port.ts'
 import type { SessionWriter } from './session-writer-port.ts'
+import type { SelectedSessionTitlePort } from './selected-session-title-port.ts'
 import type { SessionLifecycle } from './session-lifecycle-port.ts'
 import type { InteractionPort } from './interaction-port.ts'
 import type { Catalog } from './catalog-port.ts'
@@ -31,6 +32,7 @@ import type { DeliveredFileReadPort } from './deliverables-port.ts'
 import type { WebAccessPort } from './web-access-port.ts'
 import type { AcpAccessPort } from './acp-access-port.ts'
 import type { SessionWorkspaceFactsPort } from './session-workspace-facts-port.ts'
+import type { SessionArchiveMutationPort } from './session-archive-mutation-port.ts'
 import type { SchedulePort } from './schedule-port.ts'
 import type { HostDirectoryBrowsePort } from './host-directory-browse-port.ts'
 import type { SessionPolicyPort } from './session-policy-port.ts'
@@ -58,6 +60,8 @@ export interface Backend {
   readonly pendingInputReader: PendingInputReader
   /** The session WRITE domain port (D2.1 contract convergence). */
   readonly sessionWriter: SessionWriter
+  /** SB-4B: the narrow selected-Session title capability. */
+  readonly selectedSessionTitle?: SelectedSessionTitlePort
   /** The session LIFECYCLE domain port (D2.1 semantic open). */
   readonly sessionLifecycle: SessionLifecycle
   /** The interaction domain port (M1.6). */
@@ -106,6 +110,10 @@ export interface Backend {
    *  the caller's authorized roster plus the ONE official Workspace stream.
    *  Read-only; it owns no writer, store or cross-session cache. */
   readonly sessionWorkspaceFacts: SessionWorkspaceFactsPort
+  /** SB-3: the official Workspace archive/unarchive mutation. A backend that
+   *  cannot prove the mutation contract omits it (the archive action then
+   *  stays unavailable); production Direct and Remote both serve it. */
+  readonly sessionArchiveMutation?: SessionArchiveMutationPort
   /** The Host Schedule management port (S5-PR4): the official Host task
    *  domain with its CAS writes and delivery receipts. Direct forwards to the
    *  in-process service, Remote to the authenticated generated namespace; the
@@ -169,6 +177,8 @@ export function createDirectBackend(
   teamBoard: TeamBoardReadPort,
   mcpServers: McpServerPort,
   cuaAccess: CuaAccessPort,
+  sessionArchiveMutation: SessionArchiveMutationPort,
+  selectedSessionTitle?: SelectedSessionTitlePort,
 ): Backend {
   return {
     kind: 'direct',
@@ -177,6 +187,7 @@ export function createDirectBackend(
     sessionReader,
     pendingInputReader,
     sessionWriter,
+    ...(selectedSessionTitle === undefined ? {} : { selectedSessionTitle }),
     sessionLifecycle,
     interaction,
     catalog,
@@ -193,6 +204,7 @@ export function createDirectBackend(
     webAccess,
     acpAccess,
     sessionWorkspaceFacts,
+    sessionArchiveMutation,
     schedule,
     hostDirectoryBrowse,
     sessionPolicy,

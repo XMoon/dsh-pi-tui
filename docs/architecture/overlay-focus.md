@@ -187,26 +187,24 @@ compact decision component in the same editor seat:
 
 - Decision rows keep the frozen order `View plan → Keep planning… →
   <official approve label> plan` in the normal Fullscreen layout (a
-  detail-bearing request does NOT add a row there), and in the ordinary Regular
-  layout (see below). `View review text` is the §3.5 EXCEPTION entry, present
-  only where the transcript inspection cannot be executed at all (Regular has
-  no app-owned seek) AND the official card is NOT provably present in the
-  mounted transcript — the presence probe shares the inspection's READ-ONLY
-  admission (the flow is still the live seat owner, the official Question's
-  Session provably equals the current display subject, then the local
-  `intent.callId` lookup); a mismatched or unknown Session is never provable,
-  is never claimed as "the plan above", and keeps the question's own detail
-  entry. No Host service and no second Reader. With a provable card Regular
-  keeps its frozen ordinary layout
-  (the `Read the plan above in terminal history.` line plus Keep/Approve, Keep
-  default); only the card-unprovable exception replaces that line with
-  `View review text` (the complete in-flow text, never a claimed-located
-  transcript). On Fullscreen a FAILED locate degrades `View plan` to that same
-  detail page. Any further official non-approve options never add rows: the
-  FIRST non-approve option in the official order is the keep-planning class and
-  the label this branch answers with. The default cursor is the FIRST available
-  reading row (View plan, else View review text, else Keep) — never Approve.
-  Answer values are always the OFFICIAL option labels.
+  detail-bearing request does NOT add a row there). In the ordinary Regular
+  layout a READABLE card keeps the frozen `Read the plan above in terminal
+  history.` guidance plus `Keep planning… → Approve plan`; `View review text`
+  is the §3.5 EXCEPTION reading entry (the complete text, paged to the end,
+  never a claimed-located transcript), present only when the official request
+  carries a body AND the transcript card is not provably READABLE. The probe
+  shares the inspection's READ-ONLY admission (the flow is still the live seat
+  owner, the official Question's Session provably equals the current display
+  subject, then the local `intent.callId` lookup) and proves BOTH presence and
+  effective expansion — a card that merely exists but is folded is not "the
+  plan above in terminal history". A mismatched or unknown Session is never
+  provable and never claims the transcript reading. No Host service and no
+  second Reader. On Fullscreen a FAILED locate degrades `View plan` to that
+  same detail page. Any further official non-approve options never add rows:
+  the FIRST non-approve option in the official order is the keep-planning
+  class and the label this branch answers with. The default cursor is the
+  FIRST available reading row (View plan, else View review text, else Keep) —
+  never Approve. Answer values are always the OFFICIAL option labels.
 - `View plan` triggers the host's one-shot read-only inspection: it requires a
   PROVEN identity first — the official Question's own Session (the
   presentation-only `reviewSessionId` the surface controller forwards) and the
@@ -251,13 +249,21 @@ compact decision component in the same editor seat:
   container must not suppress the search grant. A plan View/reading/release
   never writes or clears a search suppression, and vice versa.
 - Regular/Main has no app-owned seek: it offers no `View plan` and never
-  claims a located reading state. With a provable card the decision list
-  carries the frozen single-line guidance `Read the plan above in terminal
-  history.` (the plan is the tool card already painted in the native
-  scrollback, expanded through the effective disclosure key) and the two
-  ordinary rows Keep/Approve; with NO provable card the question's own detail
-  keeps the full text readable in-flow through `View review text`; a
-  detail-less official shape keeps the guidance line alone.
+  claims a located reading state. On presentation the host installs the SAME
+  temporary reveal for the located plan card (no scroll owner): the running
+  `exit_plan_mode` card and any hiding Work/Focus container open, so the plan
+  body is actually painted above the decision list instead of relying on the
+  user finding the Ctrl+O master. The card remains an ordinary Process row;
+  the reveal is released when the question settles, the session switches, the
+  user explicitly collapses the card, or the surface switches to Fullscreen; a
+  toggle into Regular while the flow is still parked installs the reveal
+  again. With a provably READABLE card the
+  decision list keeps the single-line guidance `Read the plan above in terminal
+  history.` and the two ordinary rows Keep/Approve. When the reveal cannot be
+  installed, the card is folded/unmounted, or the identity is not provable,
+  the in-flow `View review text` row (the complete text, paged) replaces the
+  guidance. A detail-less official shape keeps the guidance line plus
+  Keep/Approve (no dead row).
 - Keep planning… opens the feedback input (draft survives Esc); Enter answers
   the official keep label with the optional custom text. The generic
   custom-first submit path is never used (it would clear the selected label).
@@ -491,12 +497,18 @@ Authority: `src/app/remote-process/client-interaction-delivery.ts`,
 `src/app/surface/interaction-runtime.ts`, `src/app/surface/runtime.ts`,
 `src/tui-app.ts`.
 
-Proof: `test/app/remote-process-client-interaction-delivery.test.ts`
-(root admission, epoch, hold, re-offer), `test/app/no-answer-navigation.test.ts`
+Proof: `test/app/remote-process-client-interaction-delivery.vitest.ts`
+(root admission, epoch, hold, re-offer), `test/app/no-answer-navigation.vitest.ts`
 (Alt+W seat withdrawal and workspace-close release),
-`test/app/interaction-navigation-yield.test.ts` (surface collect/atomic
-withdraw/settle), and the real two-PTY split-process case
-`interaction.navigation-first-answerability`.
+`test/app/interaction-navigation-yield.vitest.ts` (surface collect/atomic
+withdraw/settle), and the real two-PTY split-process cases
+`reoffers the same Question after navigating away without answering and handles peer settlement or exit during hold` and
+`reoffers the same Approval after navigating away without deciding it` in
+`test/integration/split-process/business/interaction-admission.vitest.ts`
+(the same official request is re-offered to the returning Client, settles
+exactly once, and the peer Client's view stays consistent). The running-Turn
+navigation case in `session-navigation.vitest.ts` proves held Turn/queued-work
+survival, not this interaction re-offer, and is not cited for it.
 
 
 ## 7. Regression checklist for future changes
@@ -783,10 +795,10 @@ has exactly ONE per-open finalizer, and every close route funnels through it:
   destructive-intent fence. `jobs.read()` — the consuming cursor — is never part
   of closing.
 
-Evidence: `test/app/surface-lifecycle-closure.test.ts` (Esc, returned closer, screen
+Evidence: `test/app/surface-lifecycle-closure.vitest.ts` (Esc, returned closer, screen
 swap, parent-only close, Quick/Full restore, Job A → B, session reset, final
 dispose, throwing child dispose, Sign-in notice identity) and
-`test/app/job-inspector-workspace.test.ts` (the workspace screen lease itself).
+`test/app/job-inspector-workspace.vitest.ts` (the workspace screen lease itself).
 
 ## 10.1 Job workspace: a temporary physical-screen lease
 
@@ -886,14 +898,17 @@ workspace must return to.
 ### 10.2 Command selection read-through
 
 The Command drag selection deliberately does NOT use the alt screen's own
-`getActiveSelectionText()`: that path slices the PAINTED screen rows, trims each
-row and strips a leading 1–3 cell indent (X024), so it cannot reproduce a shell
-command's TABs, trailing spaces or soft wraps. The reader keeps its own
+`getActiveSelectionText()`: for a non-opt-in view that path slices the PAINTED
+screen rows, trims each row and strips a leading 1–3 cell indent (X024), so it
+cannot reproduce a shell command's TABs, trailing spaces or soft wraps. The
+reader keeps its own
 `visual row + display cell -> original UTF-16 half-open range` mapping instead
 and asks the alt screen only for the last painted rects. It never enables a
 second global SGR parser and never installs a second selection owner, so the
 fork's scrollbar interaction, wheel routing and native selection elsewhere on the
-same screen are untouched.
+same screen are untouched. The fullscreen transcript ScrollView is the ONE view
+that opts into the logical-row X081 projection; X024 remains the Job/legacy
+physical-row contract.
 
 ### 10.3 Settings workspace: a second, mutually exclusive screen lease
 
@@ -1226,13 +1241,14 @@ through the ONE record `close()`.
   teardown still notifies the owner exactly once. The retirement callback can
   therefore never re-enter the owner that triggered it.
 - **The lease is latched before any read.** A refused lease throws before the
-  per-open official Workspace follow or the Session listing starts, and the
-  command returns one error instead of leaving a hidden reader.
-- **The per-open Workspace follow is caller-owned.** On close the token is
-  retired FIRST, then its `AbortController` is aborted, then its handle is
-  disposed exactly once, then the lease closes; every later frame is fenced by
-  the token and the captured subject, so a late baseline can never repaint a
-  replacement screen.
+  Session listing starts, and the command returns one error instead of leaving
+  a hidden reader.
+- **The archive/membership observation is Client-root, not per-open.** The
+  lease subscribes to the root snapshot and releases only its subscription; the
+  observation and its official stream outlive every Browser open. The open
+  token and captured subject still fence every frame, so a late publication can
+  never repaint a replacement screen, and the one-shot `-c`/probe read remains a
+  separate caller-owned observation.
 
 ### 10.6 Schedule workspace: the fifth leased screen
 
@@ -1259,6 +1275,23 @@ rules; a blocking Question/Approval/Save owner refuses the lease outright.
   drops every subscription; a Host write that was already dispatched simply
   becomes unknown until the next authoritative read. Focus and the paused
   return surface behave exactly like the other three workspaces.
+
+### Profile onboarding Overlay
+
+The one Client-local onboarding choice is a non-remountable capturing
+`ResponsiveOverlayFrame` mounted through the ordinary OverlayBroker, never
+a leased screen. The eligible cold-start offer does not replace Main.
+An explicit Backend Continue action must retire Settings through user-exit
+before acquiring this seat. Blocking Question, Approval or Save Location,
+session/screen replacement and lost ownership retire the offer, not park it
+for later replay. Resize preserves the live phase while revoking old painted
+actions. Only an actual visible, complete confirmation with the required
+risk displayed dispatches the typed choice; selection and cancellation
+alone do nothing. Fullscreen uses the existing pointer route; Regular/Main
+retains its keyboard contract. Already admitted Config/native work may
+settle independently, but a retired seat cannot present a result, advance
+onboarding or request exit. A verified migration closes its own seat
+before requesting the existing exit coordinator on the restored surface.
 
 ## 11. Optional seat tenant: PARK / REFUSE
 A private Client-local caller may project ONE optional tenant into the editor
@@ -1556,7 +1589,7 @@ becomes a second authority over them or over the editor seat.
   physical retirement are the contract in §11.1 below, which extends — never
   replaces — this seam.
 
-Evidence: `test/domain/editor-seat-optional-tenant.test.ts` exercises the
+Evidence: `test/domain/editor-seat-optional-tenant.vitest.ts` exercises the
 seat ownership, live input, restoration, reentrancy and failure contracts above.
 The executable suite owns its case inventory.
 
@@ -1594,13 +1627,13 @@ second authority:
   same-id transport/binding replacement in the close window keeps the keyboard
   and writes no draft. The scope is released in a `finally` after the decision.
 
-Evidence: `test/app/history-seat-lifecycle.test.ts` (H3B-01…H3B-12: the real
+Evidence: `test/app/history-seat-lifecycle.vitest.ts` (H3B-01…H3B-12: the real
 `SessionScopeAuthority` + ownership core + `bindSessionRuntime` publication over
 a real `TuiApp`/`VirtualTerminal`, Question/Approval FIFO park/restore, A→B→A
 and same-id re-owner refusal, the failed/pre-commit switch, a deferred
 search/copy settling after a switch, and the reentrant accept), plus the
-existing `test/client/ctrl-r.test.ts`, `test/client/history-panel.test.ts`,
-`test/client/history-seat-mouse.test.ts` and `test/domain/editor-seat-optional-tenant.test.ts`
+existing `test/client/ctrl-r.vitest.ts`, `test/client/history-panel.vitest.ts`,
+`test/client/history-seat-mouse.vitest.ts` and `test/domain/editor-seat-optional-tenant.vitest.ts`
 suites.
 
 ## 12. The on-demand Task Quick accessory
@@ -1633,6 +1666,6 @@ this section records only the seat/geometry mechanics:
   subscription; a session-generation reset clears it with the other Task Center
   mirrors.
 
-Evidence: `test/app/task-quick-interaction.test.ts`,
-`test/app/task-quick-accessory.test.ts`, `test/app/fullscreen-widget-parity.test.ts`,
-`test/app/surface-lifecycle-closure.test.ts`.
+Evidence: `test/app/task-quick-interaction.vitest.ts`,
+`test/app/task-quick-accessory.vitest.ts`, `test/app/fullscreen-widget-parity.vitest.ts`,
+`test/app/surface-lifecycle-closure.vitest.ts`.

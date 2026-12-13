@@ -1,0 +1,344 @@
+/**
+ * P4-B §5.6: the real Host startup environment through systemd (Process +
+ * Platform).
+ *
+ * The delivered `host-default-environment` C1 workload provides the fixed
+ * harmless probes. This file proves the LAST independent boundary that no
+ * resolver Unit or ordinary Host smoke can: the real environment of the
+ * installed Process (detached, Direct and systemd-managed), the official
+ * foreground bash tool result, one real background job settlement, one real
+ * official `ctx.subprocess` spawn and the actual Host-only `inherit` opt-out.
+ *
+ * It does NOT repeat the resolver directory/override Unit matrix; that keeps
+ * its existing owner.
+ */
+
+import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+
+import { expect, test } from 'vitest'
+
+import { readWorkProof, waitForWorkProof } from '../../../support/split-work-proof.ts'
+import {
+  createSplitProcessScene,
+  type PublicDaemonLaunch,
+} from '../../../support/split-process-fixture.ts'
+import {
+  assertProbeOutput,
+  assertRawShellControl,
+  fileMode,
+  findExactToolResult,
+  parseStatusFields,
+  requireStatusFields,
+  runForegroundProbe,
+  toolResultText,
+  waitForExactTurn,
+} from '../../../support/split-native-process-qualification.ts'
+import {
+  kernelBirth,
+  kernelState,
+  renderSystemdEnvironment,
+  requireSystemdEnvironment,
+  systemctlUser,
+  waitForKernelTerminal,
+  waitForUnitState,
+} from './qualification.ts'
+
+const TEST_TITLE = 'runs the Host tool environment from the real startup PATH and preserves the Client boundary'
+const TEST_TIMEOUT_MS = 1_200_000
+
+test(TEST_TITLE, async () => {
+  const environment = requireSystemdEnvironment()
+  const scene = await createSplitProcessScene({ native: 'systemd', workload: 'host-default-environment' })
+  let primary: unknown
+  let reserved = false
+  const launches: PublicDaemonLaunch[] = []
+  let dropInDir: string | undefined
+  let dropInPath: string | undefined
+  let dropInDirCreated = false
+  try {
+    const facts = scene.nativeWorkload
+    expect(facts, 'the Scene did not record its PATH workload facts').toBeDefined()
+    expect(facts!.mode).toBe('host-default-environment')
+    const eventsPath = join(facts!.hostWorkRoot!, 'events.jsonl')
+
+    const reservationSnapshot = await scene.reserveManagedService()
+    reserved = true
+    expect(reservationSnapshot.observation.state).toBe('reserved-but-absent')
+    const reservation = reservationSnapshot.reservation
+    const unitPath = reservation.unitPath
+
+    // ── raw-shell positive/negative control (no Host augmentation) ──────────
+    assertRawShellControl(facts!, facts!.rawEnvironment!, 'the restricted PATH workload')
+
+    // ── P1: the detached Host augments the inherited PATH ───────────────────
+    const cold = await scene.startPublicDaemon({ label: 'path-cold', backend: 'daemon', pathEnvironment: 'host' })
+    launches.push(cold)
+    expect(cold.ready, 'the detached PATH Client never reached a usable surface').toBe(true)
+    expect(cold.host, 'the detached PATH launch captured no Host').not.toBeNull()
+    expect(cold.host!.native, 'the detached PATH Host was mislabelled as manager-owned').toBe(false)
+    const detachedHostPid = cold.host!.pid
+    const detachedHostBirth = kernelBirth(detachedHostPid)
+    requireStatusFields(await scene.runProfileDaemon('status'), {
+      host: 'ready',
+      manager: 'process',
+      'user-manager': 'not-checked',
+      unit: 'none',
+    }, 'the detached PATH Host status')
+    const p1 = await runForegroundProbe(scene, cold, facts!, 'path-detached')
+    assertProbeOutput(p1.text, facts!, { augmented: true, label: 'the detached Host' })
+    expect(JSON.stringify(p1.events), 'the synthetic sensitive value leaked into the Session').not.toContain(facts!.sentinel!)
+
+    // ── P2a: the Direct process never receives the Host augmentation ────────
+    const direct = await scene.startPublicDaemon({ label: 'path-direct', backend: 'direct', pathEnvironment: 'host' })
+    launches.push(direct)
+    expect(direct.ready, 'the Direct Client never reached a usable surface').toBe(true)
+    expect(direct.host, 'the Direct backend started a Host').toBeNull()
+    const p2 = await runForegroundProbe(scene, direct, facts!, 'path-direct')
+    assertProbeOutput(p2.text, facts!, { augmented: false, label: 'the Direct backend' })
+    await direct.submit('/exit')
+    expect((await direct.waitForExit(120_000)).code, 'the Direct Client did not exit 0').toBe(0)
+    await direct.close()
+
+    // ── P2b: a different Client env shares the SAME Host ────────────────────
+    await cold.submit('/exit')
+    expect((await cold.waitForExit(120_000)).code, 'the cold PATH Client did not exit 0').toBe(0)
+    await cold.close()
+    const survivor = requireStatusFields(await scene.runProfileDaemon('status'), {
+      host: 'ready',
+      manager: 'process',
+    }, 'the detached Host after its Client exit')
+    expect(Number(survivor.pid)).toBe(detachedHostPid)
+    const peer = await scene.startPublicDaemon({ label: 'path-peer', backend: 'daemon', pathEnvironment: 'peer' })
+    launches.push(peer)
+    expect(peer.ready, 'the peer PATH Client never reached a usable surface').toBe(true)
+    expect(peer.host!.pid, 'the peer Client replaced the Host').toBe(detachedHostPid)
+    expect(peer.host!.instanceId).toBe(cold.host!.instanceId)
+    const p2b = await runForegroundProbe(scene, peer, facts!, 'path-peer')
+    assertProbeOutput(p2b.text, facts!, { augmented: true, label: 'the peer Client Host' })
+    expect(JSON.stringify(p2b.events), 'the synthetic sensitive value leaked into the Session').not.toContain(facts!.sentinel!)
+    await peer.submit('/exit')
+    expect((await peer.waitForExit(120_000)).code, 'the peer PATH Client did not exit 0').toBe(0)
+    await peer.close()
+
+    // The existing public stop ends the detached Host; no unit is involved.
+    await peer.stopHost()
+    await waitForKernelTerminal(detachedHostPid, detachedHostBirth, 'the stopped detached PATH Host')
+    requireStatusFields(await scene.runProfileDaemon('status'), { host: 'stopped', unit: 'none' }, 'the stopped detached PATH Host')
+
+    // ── P3: the real systemd startup environment and managed Host ───────────
+    const install = await scene.runProfileDaemon('install')
+    expect(install.exitCode, `the managed install failed: ${install.stderr}`).toBe(0)
+    expect((await scene.verifyManagedService()).observation).toMatchObject({ state: 'installed-inactive', mainPid: null })
+    const unitText = readFileSync(unitPath, 'utf8')
+    expect(unitText, 'the generated definition gained the test PATH').not.toContain(facts!.explicitBin!)
+    for (const anchor of ['DSH_HOME=', 'SPLIT_PROCESS_DSH_ANCHOR=', 'SPLIT_PROCESS_PROFILE=']) {
+      expect(unitText, `the generated definition lost the official anchor ${anchor}`).toContain(anchor)
+    }
+    const dropInDirCandidate = `${unitPath}.d`
+    expect(lstatOrUndefined(dropInDirCandidate), 'a foreign drop-in directory is already present').toBeUndefined()
+    mkdirSync(dropInDirCandidate, { mode: 0o700 })
+    dropInDir = dropInDirCandidate
+    dropInDirCreated = true
+    const dropInFile = join(dropInDirCandidate, '50-host-environment.conf')
+    writeFileSync(dropInFile, renderSystemdEnvironment(facts!.managedEnvironment!), { mode: 0o644 })
+    dropInPath = dropInFile
+    expect(systemctlUser(['daemon-reload'], environment).status).toBe(0)
+    assertRawShellControl(facts!, facts!.managedEnvironment!, 'the managed service PATH before start')
+    const definitionBefore = { text: unitText, mode: fileMode(unitPath) }
+    const dropInBefore = readFileSync(dropInPath)
+
+    const managed = requireStatusFields(await scene.runProfileDaemon('start'), {
+      host: 'ready',
+      manager: 'systemd',
+      unit: reservation.unitName,
+      'unit-state': 'active',
+      compatibility: 'compatible',
+    }, 'the managed PATH start')
+    const managedPid = Number(managed.pid)
+    const managedBirth = kernelBirth(managedPid)
+    expect((await scene.verifyManagedService()).observation).toMatchObject({
+      state: 'managed-active',
+      mainPid: managedPid,
+      authenticatedHostReady: true,
+    })
+    const managedEnvironmentVars = processEnvironment(managedPid)
+    expect(managedEnvironmentVars, 'the managed Host did not receive the same-session work root').toContain(`C1_WORK_ROOT=${facts!.hostWorkRoot!}`)
+    expect(managedEnvironmentVars, 'the managed Host did not receive the synthetic sensitive marker').toContain(`PR1_API_KEY=${facts!.sentinel!}`)
+    // `/proc/<pid>/environ` is the exec-time block: PATH augmentation appends
+    // only to the Host's effective child environment, which the foreground tool
+    // output below proves authoritatively. The exec block must be exactly the
+    // manager-provided inherited PATH.
+    const managedPath = managedEnvironmentVars.find(entry => entry.startsWith('PATH='))
+    expect(managedPath, `the managed Host did not receive the drop-in PATH as the inherited PATH: ${String(managedPath)}`)
+      .toBe(`PATH=${facts!.managedEnvironment!.PATH!}`)
+
+    // ── a real Client attaches; the same-call tool output is authoritative ──
+    const managedClient = await scene.startPublicDaemon({ label: 'path-managed', backend: 'daemon', pathEnvironment: 'peer' })
+    launches.push(managedClient)
+    expect(managedClient.ready, 'the managed PATH Client never reached a usable surface').toBe(true)
+    expect(managedClient.host!.pid, 'the managed PATH Client attached to another Host').toBe(managedPid)
+    const p3 = await runForegroundProbe(scene, managedClient, facts!, 'path-managed')
+    assertProbeOutput(p3.text, facts!, { augmented: true, label: 'the managed Host' })
+    expect(JSON.stringify(p3.events), 'the synthetic sensitive value leaked into the Session').not.toContain(facts!.sentinel!)
+
+    // ── one real background job settlement and one official ctx.subprocess ──
+    const backgroundPrompt = `pr1-background-probe p4-${facts!.nonce!}`
+    await managedClient.submit(backgroundPrompt)
+    const backgroundTurn = await waitForExactTurn(scene, p3.sessionId, backgroundPrompt, 'the managed background turn')
+    const backgroundResult = findExactToolResult(backgroundTurn.events, `pr1-background-${p3.sessionId}`)
+    expect((backgroundResult.data as Record<string, any>)?.message?.isError,
+      'the managed background bash tool result is an error').not.toBe(true)
+    const backgroundText = toolResultText(backgroundResult)
+    const jobId = /started background job (\S+)/u.exec(backgroundText)?.[1]
+    expect(jobId, `the managed background result carries no job id: ${backgroundText.slice(-1200)}`).toBeTruthy()
+    await waitForWorkProof(eventsPath,
+      event => event.kind === 'job-event' && event.jobId === jobId && event.event === 'settled'
+        && event.status === 'completed' && typeof event.output === 'string'
+        && event.output.includes(facts!.markers!.user!),
+      `the exact managed background job ${String(jobId)} settlement`, 180_000)
+
+    const subprocessPrompt = `pr1-subprocess-probe p4-${facts!.nonce!}`
+    await managedClient.submit(subprocessPrompt)
+    await waitForExactTurn(scene, p3.sessionId, subprocessPrompt, 'the managed subprocess turn')
+    await waitForWorkProof(eventsPath,
+      event => event.kind === 'subprocess-probe' && event.sessionId === p3.sessionId
+        && event.exitCode === 0 && typeof event.stdout === 'string'
+        && event.stdout.includes(facts!.markers!.user!) && event.stderr === '',
+      'the official ctx.subprocess bare spawn for the exact Session', 180_000)
+    await managedClient.submit('/exit')
+    expect((await managedClient.waitForExit(120_000)).code, 'the managed PATH Client did not exit 0').toBe(0)
+    await managedClient.close()
+    expect(readFileSync(unitPath, 'utf8'), 'the managed start changed the service definition').toBe(definitionBefore.text)
+    expect(fileMode(unitPath), 'the managed start changed the service definition mode').toBe(definitionBefore.mode)
+    expect(readFileSync(dropInPath).equals(dropInBefore), 'the managed start changed the test drop-in').toBe(true)
+
+    // ── the ACTUAL Host-only inherit opt-out ────────────────────────────────
+    requireStatusFields(await scene.runProfileDaemon('stop'), { host: 'stopped' }, 'the pre-inherit managed stop')
+    await waitForUnitState(environment, reservation.unitName,
+      state => state.activeState === 'inactive' && state.mainPid === 0, 'the pre-inherit stopped unit', 60_000)
+    await waitForKernelTerminal(managedPid, managedBirth, 'the pre-inherit stopped managed PATH Host')
+    writeFileSync(dropInPath, renderSystemdEnvironment({
+      ...facts!.managedEnvironment!,
+      DSH_PI_TUI_HOST_PATH_MODE: 'inherit',
+    }), { mode: 0o644 })
+    expect(systemctlUser(['daemon-reload'], environment).status).toBe(0)
+    const inherited = requireStatusFields(await scene.runProfileDaemon('start'), {
+      host: 'ready',
+      manager: 'systemd',
+      unit: reservation.unitName,
+      'unit-state': 'active',
+    }, 'the inherit cold start')
+    const inheritedPid = Number(inherited.pid)
+    const inheritedBirth = kernelBirth(inheritedPid)
+    expect((await scene.verifyManagedService()).observation).toMatchObject({ state: 'managed-active', mainPid: inheritedPid, authenticatedHostReady: true })
+    const inheritedVars = processEnvironment(inheritedPid)
+    expect(inheritedVars, 'the inherit Host did not receive the real mode').toContain('DSH_PI_TUI_HOST_PATH_MODE=inherit')
+    expect(inheritedVars.find(entry => entry.startsWith('PATH=')),
+      'the inherit Host PATH is not exactly the inherited drop-in PATH').toBe(`PATH=${facts!.managedEnvironment!.PATH!}`)
+    const inheritClient = await scene.startPublicDaemon({ label: 'path-inherit', backend: 'daemon', pathEnvironment: 'peer' })
+    launches.push(inheritClient)
+    expect(inheritClient.host!.pid, 'the inherit PATH Client attached to another Host').toBe(inheritedPid)
+    const p6 = await runForegroundProbe(scene, inheritClient, facts!, 'path-inherit')
+    assertProbeOutput(p6.text, facts!, { augmented: false, label: 'the inherit Host' })
+    await inheritClient.submit('/exit')
+    expect((await inheritClient.waitForExit(120_000)).code, 'the inherit PATH Client did not exit 0').toBe(0)
+    await inheritClient.close()
+
+    // ── closing terminal and service cleanup ────────────────────────────────
+    requireStatusFields(await scene.runProfileDaemon('stop'), { host: 'stopped' }, 'the closing inherit stop')
+    await waitForKernelTerminal(inheritedPid, inheritedBirth, 'the inherit managed Host')
+    const uninstalled = requireStatusFields(await scene.runProfileDaemon('uninstall'), {
+      unit: 'none',
+      'unit-state': 'not-found',
+      'unit-file-state': 'not-found',
+      host: 'unknown',
+      manager: 'unmanaged',
+      compatibility: 'unknown',
+    }, 'the closing PATH uninstall')
+    expect(uninstalled.pid).toBeUndefined()
+    expect(existsSync(unitPath), 'the closing uninstall did not remove the unit').toBe(false)
+    expect((await scene.verifyManagedService()).observation).toMatchObject({ state: 'removed', file: 'absent' })
+  } catch (error) {
+    primary = error
+    throw error
+  } finally {
+    const cleanupErrors: unknown[] = []
+    // A failing assertion may still own open foreground sessions or a live
+    // detached Host. Reclaim the real terminals, stop only a detached Host while
+    // the service target is absent/inactive, then let Scene cleanup own the
+    // managed unit.
+    for (const launch of [...launches].reverse()) {
+      if (launch.closed) continue
+      try {
+        await launch.reclaim()
+      } catch (error) {
+        cleanupErrors.push(new Error(`${launch.label} reclaim: ${error instanceof Error ? error.message : String(error)}`))
+      }
+    }
+    if (reserved) {
+      try {
+        const state = (await scene.verifyManagedService()).observation.state
+        if (state !== 'managed-active') {
+          const owner = [...launches].reverse().find(launch => launch.host !== null
+            && kernelState(launch.host.pid, launch.host.birth) === 'alive')
+          if (owner !== undefined) await owner.stopHost()
+        }
+      } catch (error) {
+        cleanupErrors.push(new Error(`detached Host teardown: ${error instanceof Error ? error.message : String(error)}`))
+      }
+    }
+    // The Scene's native cleanup is the ONE owner of the Host/unit terminal.
+    // Dispose FIRST; remove this run's own drop-in only after that proof. A
+    // dispose failure keeps the drop-in and the real failure visible.
+    let disposed = false
+    try {
+      await scene.dispose()
+      disposed = true
+    } catch (cleanupError) {
+      cleanupErrors.push(cleanupError)
+    }
+    if (disposed) {
+      if (dropInPath !== undefined) {
+        try {
+          unlinkSync(dropInPath)
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'ENOENT') cleanupErrors.push(error)
+        }
+      }
+      if (dropInDirCreated && dropInDir !== undefined) {
+        try {
+          const directory = lstatOrUndefined(dropInDir)
+          if (directory !== undefined && directory.isDirectory() && !directory.isSymbolicLink()
+            && readdirSync(dropInDir).length === 0) {
+            rmdirSync(dropInDir)
+          }
+        } catch (error) {
+          cleanupErrors.push(error)
+        }
+      }
+      if (dropInPath !== undefined || dropInDirCreated) {
+        const reload = systemctlUser(['daemon-reload'], environment)
+        if (reload.status !== 0) cleanupErrors.push(new Error('the drop-in cleanup daemon-reload failed'))
+      }
+    }
+    if (cleanupErrors.length > 0) {
+      const message = `the PATH case cleanup failed: ${cleanupErrors.map(error => error instanceof Error ? error.message : String(error)).join(' | ')}`
+      if (primary !== undefined) throw new AggregateError([primary, ...cleanupErrors], message)
+      throw cleanupErrors.length === 1 ? cleanupErrors[0] : new AggregateError(cleanupErrors, message)
+    }
+  }
+}, TEST_TIMEOUT_MS)
+
+function processEnvironment(pid: number): string[] {
+  return readFileSync(`/proc/${String(pid)}/environ`, 'utf8').split('\0')
+}
+
+function lstatOrUndefined(path: string): ReturnType<typeof lstatSync> | undefined {
+  try {
+    return lstatSync(path)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined
+    throw error
+  }
+}

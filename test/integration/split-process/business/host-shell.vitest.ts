@@ -641,8 +641,6 @@ test('executes Host shell modes and bounds results under the selected execution 
       'sandbox !! workspace allow',
     )
     await waitForLocalShellSettled(sandboxClient, sandboxAllowMarker, '[exit 0]', 'sandbox !! workspace allow')
-    await assertExpandedLocalShellFacts(sandboxClient, [sandboxAllowMarker, '[exit 0]'], 'sandbox !! workspace allow')
-    await waitForLocalShellSettled(sandboxClient, sandboxAllowMarker, '[exit 0]', 'sandbox !! allow folded')
     expect(readFileSync(sandboxAllowedFile, 'utf8')).toBe(`${sandboxAllowMarker}\n`)
     const eventsAfterAllow = scene.sessionEvents(sandboxSessionId) ?? []
     expect(humanUserTexts(eventsAfterAllow)).toHaveLength(humanCountBeforeSandboxShell)

@@ -44,7 +44,7 @@
  */
 
 import { mkdirSync } from 'node:fs'
-import { SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
+import { SESSION_FORMAT_VERSION, SessionId } from '@deepseek-ai/dsh-session'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { Context, type Fiber } from '@deepseek-ai/cordis'
@@ -64,6 +64,8 @@ import * as StorageDomain from '@deepseek-ai/dsh-storage-domain'
 import TypertRegistry from '@deepseek-ai/dsh-typert-registry'
 import UserQuestionService from '@deepseek-ai/dsh-user-questions'
 import WorkspaceRegistry from '@deepseek-ai/dsh-workspace'
+import WorkspaceController from '@deepseek-ai/dsh-api-workspace-controller'
+import { RemoteAccessService } from '@deepseek-ai/dsh-api-remote-access'
 import LocalJobRegistry from '@deepseek-ai/dsh-jobs-local'
 import * as toolJobs from '@deepseek-ai/dsh-tool-jobs'
 import { LlmAdapter, ReasoningEffortId, ToolCallId, type StreamChunk } from '@deepseek-ai/dsh-llm'
@@ -359,6 +361,37 @@ export async function waitFor(label: string, predicate: () => boolean, timeoutMs
   throw new Error(`timed out waiting for ${label}`)
 }
 
+/** The actual persisted log, rather than a live turn/end event or a delay,
+ * owns the durability boundary before retiring a completed Direct turn. */
+export async function waitForDirectTurnEnd(fixture: DirectTspFixture, sessionId: string): Promise<void> {
+  await waitForAsync('the Direct turn terminal boundary in storage', async () => {
+    const agent = fixture.ctx.agents.get(SessionId(sessionId))
+    if (agent?.status !== 'idle' || !agent.session.snapshotEvents().some(event => event.type === 'turn/end')) return false
+    const reader = await fixture.ctx.sessionPersistence.open(SessionId(sessionId), 'read')
+    try {
+      return (await reader.read()).events.some(event => event.type === 'turn/end')
+    } finally {
+      await reader.close()
+    }
+  }, 25_000)
+}
+
+/** The async-predicate sibling of {@link waitFor}: the predicate itself reads a
+ *  REAL authoritative seam (for example a persistence handle) and the bounded
+ *  polling stays here instead of becoming a blind sleep in a test body. */
+export async function waitForAsync(
+  label: string,
+  predicate: () => Promise<boolean>,
+  timeoutMs = 20_000,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    if (await predicate()) return
+    await new Promise(resolve => setTimeout(resolve, 25))
+  }
+  throw new Error(`timed out waiting for ${label}`)
+}
+
 /**
  * Wait until the TTY input is DELIVERABLE.
  *
@@ -413,6 +446,10 @@ export interface DirectTspFixtureOptions {
    *  before the TUI mounts, then park the NEXT `workspace.create` until the
    *  caller releases it (the sessionless mount preflight). */
   readonly holdWorkspacePreflight?: boolean
+  /** Mount the OFFICIAL in-process `workspace-controller` Host row (plus its
+   *  real `remoteAccess` dependency, in the production order) so a Direct
+   *  registered-Workspace rename/remove/move reaches the real Controller. */
+  readonly mountWorkspaceController?: boolean
   /** Hold one native tool-call argument stream before its authoritative block end. */
   readonly holdScriptedToolCallArguments?: (stepIndex: number, signal?: AbortSignal) => Promise<void>
   /** Extra TUI plugin config (e.g. `{ busyEnter: 'steer' }`) — the SAME
@@ -794,6 +831,13 @@ export async function createDirectTspFixture(
       return originalCreate(path)
     }
     releaseWorkspacePreflight = release
+  }
+  if (options.mountWorkspaceController === true) {
+    // The SAME official rows the base bundle mounts for the `workspace` Remote
+    // namespace: the Controller (injects typert + workspaceRegistry) and its
+    // real access decider, in the production order.
+    await ctx.plugin(WorkspaceController)
+    await ctx.plugin(RemoteAccessService)
   }
   if (options.withoutCredentials !== true) {
     await ctx.plugin(LocalCredentials, { path: join(workRoot, '.credentials.yaml'), watch: false })

@@ -46,7 +46,7 @@ import { titleRefusalNoticeOwner, titleSuccessNoticeVisible, type TspBuiltinPick
 import type { TspCommandCompletionInstallation, TspInlineAttachmentStager } from '../surface/runtime.ts'
 import type { DeliveredFilesSnapshot } from '../../domain/deliverables/catalog.ts'
 import { copyToClipboard } from '../../client/clipboard/copy.ts'
-import { isFocusDisplayPreset, type DisplayState } from '../../domain/display/preset.ts'
+import type { DisplayState } from '../../domain/display/preset.ts'
 import { draftHasImages } from '../../client/media/draft-attachments.ts'
 import { prepareUserMessage } from '../submission/direct-message-preparation.ts'
 import type { ModelSelectionValue } from '../../domain/session/model-selection.ts'
@@ -149,6 +149,17 @@ export interface CommandSurfaceDeps<Selection extends ModelSelectionValue, Exact
   /** The Client-root status view, read live; absent in fixtures/compositions
    *  that never installed one. Never disposed or written by this surface. */
   readonly sessionBrowserStatus?: () => import('../../runtime/session-browser-status.ts').SessionBrowserStatusView | undefined
+  /** SB-3: the Client-root archive/membership observation, read live. It is
+   *  the ONE local archive fact the Session Browser borrows and every guarded
+   *  admission reads; the surface never writes or disposes it. */
+  readonly workspaceArchive?: () => import('../session/workspace-archive-observation.ts').WorkspaceArchiveObservation | undefined
+  /** SB-3: the Client-local Session Browser view preference, read live. */
+  readonly sessionBrowserView?: () => import('./session-browser-view-owner.ts').SessionBrowserViewOwner | undefined
+  /** SB-3: the ONE archive/unarchive action owner, read live. */
+  readonly sessionArchiveAction?: () => import('./session-archive-action.ts').SessionArchiveActionOwner | undefined
+  /** SB-3: the Client-root archive fact for the write bypasses that do not run
+   *  through the session writer barrier (approval policy / permission preset). */
+  readonly archiveEligibility?: (sessionId: string) => import('../../runtime/session-workspace-facts-port.ts').SessionArchiveEligibility
   /** PR3-A: the renderer-neutral notice sink (registration/refresh failures
    *  are background-reachable under a read-only TSP renderer). */
   readonly notify: (text: string, kind?: 'error' | 'info') => void
@@ -346,6 +357,7 @@ export interface CommandSurfaceDeps<Selection extends ModelSelectionValue, Exact
     /** M6 UX PR2: the process-local daemon administration capability, when
      *  provable; forwarded unchanged to the Settings follow-up. */
     readonly profileDaemonAdmin?: TuiCommandRunner['profileDaemonAdmin']
+    readonly backendLaunchSource?: 'env' | 'profile'
     /** M6 UX PR2: the transient daemon→direct user-conversion intent. */
     readonly recordBackendExitTransition?: TuiCommandRunner['recordBackendExitTransition']
   }
@@ -380,7 +392,6 @@ export interface CommandSurfaceDeps<Selection extends ModelSelectionValue, Exact
   }
   /** The status owner seams the runner delegates to. */
   readonly status: {
-    forceContextMeasurement(): number | undefined
     forceContextMeasurementResult(): import('../../domain/status/context-measurement.ts').ContextMeasureResult
     sessionCwd(): string
     refresh(): void
@@ -471,7 +482,7 @@ export interface CommandSurfaceDeps<Selection extends ModelSelectionValue, Exact
   /** The rewind-picker entry (the runner's /rewind + double-Esc seam). */
   readonly openRewindPicker: () => void
   /** The ONE exit orchestration. */
-  readonly requestExit: () => void
+  readonly requestExit: (entry?: 'backend-migration') => void
   /**
    * M4 PR4: the split Client's ONE manual reload entry. Supplied by the
    * composition root only where a real Client process capability is mounted;
@@ -562,6 +573,7 @@ export interface CommandSurface<Selection extends ModelSelectionValue, ExactAgen
    * content, which settles inside the read owner. Only the composition root
    * calls it; a refusal states itself through the returned result.
    */
+  openBackendOnboarding(): void
   openStartupSessionBrowser(request: {
     readonly scope?: 'current' | 'all'
     readonly initialQuery: string
@@ -734,6 +746,7 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
    * public entry refuses through the existing notice path instead of opening a
    * Browser of its own.
    */
+  let backendOnboardingOpener: (() => void) | undefined
   let sessionBrowserOpener:
     ((scope?: 'current' | 'all' | {
       readonly scope?: 'current' | 'all'
@@ -1293,6 +1306,7 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
       // fact — `registerTuiCommands` supplies it only when the `/sessions`
       // registration really installed one.
       sessionBrowserOpener = installed.openSessionBrowser
+      backendOnboardingOpener = installed.openBackendOnboarding
       // Mouse PR4: the `/tasks` UI entry rides its own registration fact. An
       // absent member means THAT registration degraded (a genuine Host-owned
       // `/tasks`/`/subagents`), so the status segment's action is refused.
@@ -1339,26 +1353,39 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
           const location: StandingSkillLocation = { kind: 'host-workspace', workspaceId }
           return deps.catalog.skills.standing(presetId, location, readSignal)
         },
-        // §2.2/§16 final-install fence: the Remote target's admission
-        // transport identity (captured ONCE at refresh admission, only ever
-        // COMPARED before installSnapshot — a same-id binding rollover in
-        // the settle→install gap must not commit the retired read; review
-        // round 2's final-gap finding). The Direct agent-scoped target has
-        // no transport identity here — its reader owns the checks.
+        // §2.2/§16 final-install fence: the target's admission identity is
+        // captured ONCE at refresh admission and only ever COMPARED before
+        // installSnapshot. A live Session target is fenced by its transport
+        // token; a sessionless (standing) target is fenced by the exact none
+        // scope + generation, so a late standing read can never install under
+        // a Session published while it was in flight. The Direct agent-scoped
+        // target has no transport identity here — its reader owns the checks.
         ...(deps.remoteCommandSource === undefined ? {} : {
           captureTargetIdentity: () => {
             const sessionId = deps.ownership.currentSessionId()
-            if (sessionId === undefined) return undefined
+            if (sessionId === undefined) {
+              return { kind: 'sessionless', generation: deps.ownership.generation() }
+            }
             const connectionGeneration = deps.remoteCommandSource!.connectionGeneration()
             if (connectionGeneration === undefined) return undefined
             return {
+              kind: 'session',
               transportToken: deps.remoteCommandSource!.captureTransportToken(sessionId),
               connectionGeneration,
             }
           },
           isTargetCurrent: (identity: unknown) => {
+            const captured = identity as {
+              readonly kind?: 'session' | 'sessionless'
+              readonly generation?: number
+              readonly transportToken?: unknown
+              readonly connectionGeneration?: unknown
+            } | undefined
+            if (captured?.kind === 'sessionless') {
+              return deps.ownership.currentSessionId() === undefined
+                && deps.ownership.generation() === captured.generation
+            }
             const sessionId = deps.ownership.currentSessionId()
-            const captured = identity as { readonly transportToken?: unknown; readonly connectionGeneration?: unknown } | undefined
             if (sessionId === undefined || captured?.connectionGeneration === undefined) return false
             return Object.is(deps.remoteCommandSource!.connectionGeneration(), captured.connectionGeneration)
               && deps.remoteCommandSource!.isTransportTokenCurrent(sessionId, captured.transportToken)
@@ -1572,6 +1599,9 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
       app: deps.app(),
       get sessionBrowserPresentation() { return deps.sessionBrowserPresentation?.() },
       get sessionBrowserStatus() { return deps.sessionBrowserStatus?.() },
+      get workspaceArchive() { return deps.workspaceArchive?.() },
+      get sessionBrowserView() { return deps.sessionBrowserView?.() },
+      get sessionArchiveAction() { return deps.sessionArchiveAction?.() },
       diag: deps.diag,
       get currentSessionId() { return deps.ownership.currentSessionId() },
       // The A3-5 semantic command runtime (scope/currentness, scoped catalog,
@@ -1651,18 +1681,11 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
       ...(deps.backend.subscribeForwardedAnswerEligibility === undefined
         ? {}
         : { subscribeForwardedAnswerEligibility: deps.backend.subscribeForwardedAnswerEligibility }),
-      // PR D2: the explicit About/status force — measure NOW through the
-      // coordinator (mark dirty + semantic reader), repaint the footer
-      // cheaply, and return the fresh (or last-good) value for the panel.
-      // Panel and footer share ONE cached measurement: no duplicate reads
-      // against the coordinator's cache, no stale footer after an explicit
-      // status (round-8 finding).
-      forceContextMeasurement: () => deps.status.forceContextMeasurement(),
-      // C3: the SAME force with its observation (one coordinator measurement,
-      // no duplicated force) and the narrow status-invalidation trigger (the
-      // composition's StatusStore subscription, forwarded unchanged).
+      // C3: the explicit About/status force with its observation (mark dirty +
+      // semantic reader through the coordinator, repaint cheaply, no duplicated force).
       forceContextMeasurementResult: () => deps.status.forceContextMeasurementResult(),
       backendKind: deps.backend.kind,
+      ...(deps.backend.backendLaunchSource === undefined ? {} : { backendLaunchSource: deps.backend.backendLaunchSource }),
       // M6 UX PR2: the process-local daemon administration capability, when
       // this composition can prove the official local Profile identity.
       ...(deps.backend.profileDaemonAdmin === undefined
@@ -1750,14 +1773,11 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
       progressUpdatesState: deps.promptState.progressUpdates,
       responseStyleState: deps.promptState.responseStyle,
       gitAttributionState: deps.promptState.gitAttribution,
-      /** Canonical display surface: /display and /focus compatibility both
+      /** Canonical display surface: /display and /focus both
        * read and mutate the shared DisplayState through one setter. */
       displayPreset: () => deps.displayState.preset,
       setDisplayPreset: (preset) => deps.settings.setDisplayPreset(preset),
       onDisplayPresetMutated: () => deps.settings.onDisplayPresetMutated?.(),
-      /** @deprecated Focus compatibility facade. */
-      focusEnabled: () => isFocusDisplayPreset(deps.displayState.preset),
-      setFocusMode: (enabled) => { deps.settings.setDisplayPreset(enabled ? 'focus' : 'full') },
       get pendingPreset() { return deps.presets.pending() },
       set pendingPreset(id: string | undefined) { deps.presets.setPending(id) },
       /** The effective preset id for COLD (sessionless) reads: the run-local
@@ -1766,8 +1786,20 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
        * preset applies. */
       get effectivePresetId() { return deps.presets.pending() ?? deps.presets.launch },
       applyPermissionPreset: async (scope, presetId, presetSignal) => {
-        // A stale scope BEFORE the dispatch proves nothing ran: report `refused`.
-        if (!deps.sessionScope.isCurrent(scope)) return { ownership: 'refused' as const }
+        // A stale scope BEFORE the dispatch proves nothing ran: report `refused`
+        // with the REAL stale reason.
+        if (!deps.sessionScope.isCurrent(scope)) return { ownership: 'refused' as const, reason: 'stale' as const }
+        // SB-3: an archived/unprovable Session admits NO targeted Host write,
+        // even though this bypasses the ordinary writer barrier. Preserve the
+        // real archive view: a proven archive and an unprovable state are
+        // distinct refusals, never one generic "session changed" claim.
+        const archive = deps.archiveEligibility?.(scope.sessionId) ?? 'current'
+        if (archive !== 'current') {
+          return {
+            ownership: 'refused' as const,
+            reason: archive === 'archived' ? 'archived' as const : 'archive-unknown' as const,
+          }
+        }
         // PR5 v2 §1D: NO Direct-Agent prerequisite — the permission preset
         // apply is transport-neutral (ConfigPort → the official
         // /permission path); a Remote session must reach it without any
@@ -1795,6 +1827,19 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
         // Remote session reaches the SAME semantic through
         // `piTuiSessionPolicy/setApproval`.
         if (!deps.sessionScope.isCurrent(scope)) return { ownership: 'superseded' as const, outcome: undefined }
+        // SB-3: the same bypass admission as the permission preset, AFTER the
+        // original scope check. The real archive view is preserved: a proven
+        // archive and an unprovable state are distinct refusals.
+        const archive = deps.archiveEligibility?.(scope.sessionId) ?? 'current'
+        if (archive !== 'current') {
+          return {
+            ownership: 'current' as const,
+            outcome: {
+              kind: 'refused' as const,
+              reason: archive === 'archived' ? 'archived' as const : 'archive-unknown' as const,
+            },
+          }
+        }
         const outcome = await deps.backend.sessionPolicy.setApproval(
           scope.sessionId,
           value,
@@ -1959,6 +2004,7 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
     // TSP-7 Welcome D: the `/sessions` UI entry and its real availability.
     openSessionBrowser,
     openStartupSessionBrowser,
+    openBackendOnboarding: () => backendOnboardingOpener?.(),
     sessionBrowserAvailable,
     // Mouse PR4: the `/tasks` UI entry and its real availability (the
     // registration fact AND the live mounted Task Center capability).

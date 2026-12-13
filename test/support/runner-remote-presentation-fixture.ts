@@ -1,6 +1,8 @@
 import { statSync } from 'node:fs'
+import { vi } from 'vitest'
 import type { Context, Fiber } from '@deepseek-ai/cordis'
 import { LlmAdapter, type GenerateOptions, type StreamChunk } from '@deepseek-ai/dsh-llm'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import TokenMeter from '@deepseek-ai/dsh-token-meter'
 import * as toolTodo from '@deepseek-ai/dsh-tool-todo'
 import { Config as TuiConfigSchema } from '../../src/index.ts'
@@ -131,6 +133,7 @@ export async function mountRemotePresentationHost(
     readonly llmAdapter?: LlmAdapter
     readonly pluginManagerProfile?: boolean
     readonly beforeHostRuntime?: (ctx: Context) => Promise<void>
+    readonly presetProfile?: readonly { readonly id: string; readonly name?: string }[]
   } = {},
 ) {
   applyNoColorEnv(life)
@@ -141,6 +144,7 @@ export async function mountRemotePresentationHost(
     llmAdapter: options.llmAdapter ?? new StubStreamingLlmAdapter(),
     ...(options.pluginManagerProfile === true ? { pluginManagerProfile: true } : {}),
     ...(options.beforeHostRuntime === undefined ? {} : { beforeHostRuntime: options.beforeHostRuntime }),
+    ...(options.presetProfile === undefined ? {} : { presetProfile: options.presetProfile }),
   })
   await base.ctx.plugin(TokenMeter)
   await base.ctx.plugin(toolTodo, { allowParallelInProgress: false })
@@ -278,6 +282,7 @@ export async function mountRemoteRunner(
 
   const vt = new VirtualTerminal(100, 30)
   let pane: TspPane | undefined
+  let tspInputBound = false
   const previousRenderer = process.env.DSH_PI_TUI_RENDERER
   life.defer(() => {
     if (previousRenderer === undefined) delete process.env.DSH_PI_TUI_RENDERER
@@ -292,6 +297,22 @@ export async function mountRemoteRunner(
     })
     life.defer(() => pane?.restore())
     process.env.DSH_PI_TUI_RENDERER = 'tsp'
+    // A painted frame can precede the real input bind. Observe that bind on
+    // the production renderer, without replacing the connector or its input.
+    const tsp = await import('../../src/tui/tsp/session.ts')
+    const connect = tsp.connectTspRenderer
+    const spy = vi.spyOn(tsp, 'connectTspRenderer').mockImplementation(async options => {
+      const renderer = await connect(options)
+      if (renderer !== undefined) {
+        const bind = renderer.bindInput
+        renderer.bindInput = function (handlers) {
+          bind.call(this, handlers)
+          tspInputBound = true
+        }
+      }
+      return renderer
+    })
+    life.defer(() => spy.mockRestore())
   } else {
     const restoreTerminal = await import('./runner-harness.ts').then(m => m.installVirtualProcessTerminal(vt))
     life.defer(restoreTerminal)
@@ -330,7 +351,7 @@ export async function mountRemoteRunner(
   const aggregateRef = aggregate
   // The mounted TuiApp instance, captured exactly like the Direct runner
   // suites' probe (a `start()` patch pushing `this`) — installed BEFORE the
-  // runner fiber so the surface's `startProcessTui` call lands inside it.
+  // runner fiber so the surface's `createProcessTui`/`start()` call lands inside it.
   const apps: unknown[] = []
   const originalStart = TuiApp.prototype.start
   TuiApp.prototype.start = function patchedStart(this: unknown) {
@@ -353,14 +374,13 @@ export async function mountRemoteRunner(
     )
   })
   await runnerFiber
-  // Let the startup composition settle (mount + initial hydration).
-  await waitFor('remote runner mount', () => pane === undefined
-    ? vt.getViewport().join('').length > 0
-    : pane.frameCount() > 0, 20_000)
   const dispose = async (): Promise<void> => {
     await runnerFiber.dispose()
   }
   life.defer(dispose)
+  await waitFor('remote runner mount', () => pane === undefined
+    ? vt.getViewport().join('').length > 0
+    : pane.frameCount() > 0 && tspInputBound, 20_000)
   return {
     host,
     runnerFiber,
@@ -373,4 +393,84 @@ export async function mountRemoteRunner(
     aggregate: aggregateRef,
     dispose,
   }
+}
+
+export function hostEventTexts(
+  host: Awaited<ReturnType<typeof mountRemotePresentationHost>>,
+  sessionId: string,
+  type: string,
+): string[] {
+  const session = host.ctx.sessions.get(SessionId(sessionId)) as unknown as {
+    snapshotEvents(): readonly { readonly type: string; readonly data?: unknown }[]
+  }
+  return session.snapshotEvents().filter(event => event.type === type).map(event => JSON.stringify(event.data ?? {}))
+}
+
+export function mountedEditor(fixture: RemoteRunnerFixture): {
+  setDraft(text: string): void
+  getDraft(): string
+  getInputHistory(): readonly string[]
+  submitDraft(request?: 'enter'): void
+  notifyTextForTest(): string
+} {
+  return fixture.runnerApp() as unknown as ReturnType<typeof mountedEditor>
+}
+
+/** Seed N short completed turns on a Host session (transcript rows). */
+export function seedTurns(
+  session: { append(type: string, data: unknown, options?: { surfaceOp?: 'append' }): void },
+  from: number,
+  to: number,
+  label: string,
+): void {
+  for (let turn = from; turn <= to; turn++) {
+    session.append('turn/start', { turn })
+    session.append('step/start', { turn, step: 1 })
+    session.append('user/message', {
+      id: `u-${label}-${turn}`, role: 'user', content: [{ type: 'text', text: `${label} prompt ${turn}` }], source: { kind: 'user' },
+    }, { surfaceOp: 'append' })
+    session.append('assistant/message', {
+      turn, step: 1,
+      message: { id: `a-${label}-${turn}`, role: 'assistant', content: [{ type: 'text', text: `${label} answer ${turn}` }], source: { kind: 'model', provider: 'smoke', model: 'smoke' } },
+      stream: [], usage: { inputTokens: 1, outputTokens: 1 },
+    }, { surfaceOp: 'append' })
+    session.append('step/end', { turn, step: 1 })
+    session.append('turn/end', { turn, reason: { kind: 'completed' } })
+  }
+}
+
+export function testGate(): { readonly promise: Promise<void>; readonly open: () => void; readonly entered: () => boolean } {
+  let settled = false
+  let open!: () => void
+  const promise = new Promise<void>(resolve => {
+    open = () => {
+      if (settled) return
+      settled = true
+      resolve()
+    }
+  })
+  return { promise, open, entered: () => settled }
+}
+
+export async function waitForGate(gate: ReturnType<typeof testGate>, label: string): Promise<void> {
+  await waitFor(label, () => gate.entered(), 20_000)
+}
+
+/** Patch the REAL official Host controller create (the ONE create the Host
+ *  allocation service delegates). The Client no longer calls
+ *  `ClientSessions.create`, so a create-control must observe/mutate THIS seam. */
+export function patchHostSessionCreate(
+  life: TestLifecycle,
+  host: RemoteRunnerFixture['host'],
+  onCall: (request: unknown) => void | Promise<void>,
+): void {
+  const controller = host.ctx.get('sessionController') as unknown as {
+    create(request: unknown): Promise<{ readonly sessionId: string }>
+  }
+  const original = controller.create
+  controller.create = async function patched(this: unknown, request: unknown) {
+    await onCall(request)
+    return await original.call(this, request)
+  }
+  life.defer(() => { controller.create = original })
 }

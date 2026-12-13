@@ -48,14 +48,32 @@ production default; TSP keeps the experimental opt-in described in
   are not Workspace identity or business targets. Folder item `open` reflects
   the per-open expansion state; a collapsed Folder contributes no child or
   Show more item at all, so a manual collapse also hides confirmed active rows.
+  The SAME shared projection applies the Client-local Group: Workspace (default)
+  keeps one Folder per registered Workspace, Tree nests a registered Workspace
+  under its nearest registered ancestor by Host path spelling/segment boundary
+  (`PickerItem.depth` is the actual level and an unregistered intermediate path
+  creates nothing), and Flat lists the eligible corpus once with `depth: 0` and
+  no Folder. The Client-local Sort is Activity (default) or Updated; the proven
+  pin MRU leads both, and Updated orders the remaining rows by official
+  updatedAt only. Both are in-memory for the Client root, never persisted or
+  sent to the Host.
 - The current Workspace starts expanded with eight ordinary rows; a
   non-current Workspace with confirmed Needs/Working/Completed unread starts expanded with those
   active rows and no ordinary history; an inactive non-current Workspace starts
-  as its Folder item only. Explicit expansion of a non-current Workspace starts
-  at five ordinary rows, and `Show more` adds five more until exhausted. A
+  as its Folder item only, except that a legal pinned row default-opens it with
+  that row and zero ordinary history. Explicit manual collapse wins. Pinned rows
+  lead their Folder in official MRU order without changing Activity/status; the
+  shared projection (see [surface-session.md](../architecture/surface-session.md))
+  owns the exact order, watermark and quota rule. Explicit expansion of a
+  non-current Workspace starts at five ordinary rows, and `Show more` adds five
+  more until exhausted. Tree promotion and default expansion follow the REAL
+  ancestor chain: the Current/Next branch leads its own sibling list and opens
+  so its active/current/pinned descendant is visible, while an ancestor opened
+  only for that descendant spends none of its OWN ordinary history quota. A
   sessionless, Host-confirmed next-create Workspace is ordered first, labelled
   `Next`, and receives the same eight-row watermark without ever becoming
-  `Current`.
+  `Current`. The sessionless chooser always presents Workspace grouping and
+  never writes the saved Group.
 - A missing or failed Workspace baseline keeps the eligible listed roster usable
   as a flat fallback and states the single unavailable membership annotation; the
   same panel restores membership from the next fresh official baseline after a
@@ -64,7 +82,13 @@ production default; TSP keeps the experimental opt-in described in
   not guessed into the current Workspace.
 - Workspace folder expansion is per Browser open. Search remains global and
   ignores folder expansion; clearing the query restores the same typed
-  selection and expansion state.
+  selection and expansion state. The Search cards are the ONE painted and
+  keyboard-selected order; Browse items never substitute. Folder/Show-more
+  operations are admitted only while the current Browse projection paints
+  that exact item, so Flat or a withdrawn/collapsed target exposes none.
+- Updated remains the ONE order in the honest flat unavailable-membership
+  fallback; a missing baseline never substitutes Activity priority, and
+  explicit Flat stays root-level at every proof state.
 - A sessionless Welcome chooser opens this same Browser at its Workspace folder
   list. A retained first-submit Host refusal opens it directly in `Add
   directory` path-entry mode with the refused absolute path prefilled, after the
@@ -209,15 +233,17 @@ production default; TSP keeps the experimental opt-in described in
   toggles only that Workspace; Left/Right collapse/expand it. `Show more` is a
   selectable action row whose Enter/activate reveals the next five ordinary
   history rows. None of those folder actions can fall through to Resume of a
-  previously selected Session. A listed Current Session row's keyboard Enter or
-  native activate closes the Browser and returns to that same Session, with no
-  Resume intent and no Session switch; native `select` only selects, the Current
-  row keeps the Footer Resume action disabled with its existing reason, and the
-  Details Reader's Enter stays Back. A hidden quiet current blank paints no item
+  previously selected Session. A listed current, unarchived Session row's
+  keyboard Enter or native activate closes the Browser and returns to that same
+  Session, with no Resume intent and no Session switch; native `select` only
+  selects, the current unarchived row has no Resume primary in the compact
+  footer (an archived current row keeps Unarchive), and the Details Reader's
+  Enter stays Back. A hidden quiet current blank paints no item
   and no `current` array entry; its only Current device is the existing New
   action of the SAME proved official Folder, and the existing subtitle may keep
-  naming the captured current id. A valid non-current Session row enables the
-  primary Resume action; Details stays read-only.
+  naming the captured current id. A valid unarchived non-current Session row
+  enables the primary Resume action; an archived row uses explicit Unarchive
+  and an unknown row never opens; Details stays read-only.
 
 ## Commands and Resume
 
@@ -245,23 +271,112 @@ production default; TSP keeps the experimental opt-in described in
   `src/tui/panels/session-workspace-panel.ts`), so the main-only corpus, matcher
   and query precedence are the rule on every renderer; the PiTUI side owns only
   its physical screen and Client-local presentation, never a second Reader or
-  query owner. On both renderers the Current row's Enter/activate returns
+  query owner. On both renderers the current, unarchived row's Enter/activate returns
   (closes the Browser) while every other listed row is the pre-existing guarded
-  Resume; the read-owner admission and settlement contract above is unchanged.
-- Footer order is Close, Details, Use directory (sessionless Folder selection),
-  New session, Add directory, Resume; each unavailable action carries its own
-  reason and only enabled actions take keyboard focus. With a Folder
-  selected there is no Session target, so the inapplicable Details and Resume
-  buttons are omitted rather than painted disabled; the remaining actions keep
-  their order and labels, and Add stays pointer-contained in the narrow client
-  action bar. Show more keeps the existing disabled session actions. Resume keeps the `primary` action
-  designation when offered; it is enabled only for a listed, non-current
-  selection while no switch is pending. Loading, empty, unavailable, error, no
-  selection, current-row and pending states keep it disabled with an explicit
-  action reason. The client represents disabled Resume as `primary off`; the
-  label can be unreadable while hovered. This is an Owner-accepted external
-  client limitation: no styling change is authorized and reason-tooltip paint is
-  unverified.
+  Resume; an archived current row uses Unarchive and an unknown one never opens; the read-owner admission and settlement contract above is unchanged.
+- The native footer is ONE compact shape at every supported width: `Close`,
+  `Actions` and the ONE applicable primary — `Resume` for a normal non-current
+  Session row, `Unarchive` for an archived row, the Folder's `New session`
+  (`· Current` only on the proved hidden-current Workspace) or `Use directory`,
+  and no primary for the current unarchived row (an archived current row keeps Unarchive) or no target. A disabled Resume
+  placeholder is never painted. A missing or unprovable archive fact never
+  offers Resume. A Direct actual-current Session paints no Archive action
+  (the shared action owner refuses with `Leave the current session before
+  archiving (Direct mode)`); Unarchive stays available. A known-ready Only
+  empty corpus paints no hidden Folder New; only Close and the legal no-target
+  Actions remain.
+- Details, Copy Session ID, Archive/Unarchive, one Pin/Unpin verb, the
+  applicable Folder secondary, View Options and Add directory live in a
+  same-layer Actions Picker. The frozen Session order keeps Copy, then
+  Archive/Unarchive when legal, then Pin or Unpin when the accepted snapshot
+  proves that verb; unknown/archived facts omit it. Pointer `select` only
+  highlights; the explicit `Select`, Enter or the page-local plain `p` commits
+  the ONE captured target/view revision through the existing archive action
+  owner, shared clipboard policy or Client-local view owner. A pinned row paints
+  the native `Pinned` muted badge, leads its Workspace group in official MRU
+  order and keeps its real title-first label, Activity/status and current
+  marker. Archived rows keep the `Archived · ` label and never offer Resume,
+  Archive or a pin verb; `Unarchive` is their only recovery action. The
+  applicable actions are omitted, not painted disabled, for the current/no-target
+  states. The danger confirmation paints real native buttons with explicit
+  action ids; Cancel is the initial focus, Stop & Archive is withheld once its
+  exact target is no longer painted, and a stale/closed/replaced surface
+  dispatches nothing.
+- **Rename edits the exact painted Session title in the same native layer.** It
+  opens a same-layer non-modal overlay card (the same card surface the Actions
+  picker gets, so the inline transcript cannot show through the editor; no
+  modal-first takeover, so Back/Close ladders are unchanged) holding ONE
+  native single-line form field with the accepted raw title prefilled as the
+  field's text and caret; the client's native `edit` event updates the same
+  raw buffer, and the field's own attached `Cancel` and `Save` buttons (plus
+  the equivalent Esc / Enter keys) carry the page's revision token through
+  the shared selected-title owner. A title only a list/cache/predecessor hint
+  shows is not an editable prefill; the selected exact Inspector cut's own
+  value or proved null is the prefill. The original
+  target/context/format/archive and current page/seat remain the write
+  admission; Save does not compare the old title value. A changed
+  roster/Search target, lost edit seat or genuine identity/ownership change
+  makes Save stale. A proved empty title prefill stays empty. The row title
+  is never optimistically rewritten; the shared read owner's post-settlement
+  authoritative refresh owns the visible title and Search metadata. An empty
+  title disables Save; a pending Save disables both buttons and shows the
+  busy state. The editor needs the negotiated `input` and `field` kinds: a pane
+  without both is offered no Rename verb at all (the other Browser commands
+  stay on the base gate), never a form it cannot present. The editor has no
+  footer; Tab/Shift+Tab are left to the client's native focus behaviour.
+- **Fork is the same-layer publication-only action.** The native Actions page
+  offers `Fork session [F]` for a painted main Session whose archive is current
+  and whose format is not known migration-required; `select` only highlights,
+  and `Select`, Enter or the page-local plain `f` commits the SAME shared
+  admission as PiTUI. The original Browser query, selection and scroll context
+  are preserved, the child is never auto-opened, and the returned
+  publication/partial semantics are owned by
+  [surface-session.md](../architecture/surface-session.md).
+- **Registered Folder Actions are the same-layer native page.** `F3` (or the
+  footer `Actions`) on a painted official Folder opens `Folder Actions` with the
+  raw `Host order: n / m` in the subtitle (plus `Current/Next shown first` when
+  the promotion paints it elsewhere) and `Rename workspace [R]`, `Move up [U]` /
+  `Move down [D]` (each only while a legal raw-order anchor exists) and
+  `Remove workspace [X]` for the verbs this composition installed. `select` and
+  native `activate` only highlight; the explicit `Select`, Enter or the
+  page-local plain key commits the SAME shared admission as PiTUI. Rename opens
+  the same non-modal same-layer field prefilled with the raw official title
+  (its own `Cancel`/`Save` buttons; Enter/Esc equivalent) and returns to Browse
+  on success, keeping the edit on a real refusal. A settled Move keeps this
+  menu and re-derives both directions from the real accepted order; while its
+  follow has not landed the menu is NOT busy (the ACK already proved the
+  write): `Back` stays legal and ends the wait, and a second Move waits. A
+  Folder write in flight withholds `Back` and paints only its working label.
+  Remove opens the same-layer modal danger card with the exact title/path and
+  both risk lines in the body (never only the preview), `Cancel` carrying the
+  initial Enter; the real `Remove` button is the ONE commit. The Folder Rename
+  opens the SAME native field as the Session Rename, so the one composition
+  capability gate withholds BOTH Rename verbs on a pane that negotiated
+  neither `input` nor `field` while the editor-free Move/Remove stay. The
+  target, anchor and next-create revocation semantics are owned by
+  [surface-session.md](../architecture/surface-session.md).
+- The same-layer View Options page paints three non-selectable native group
+  headers (Group, Sort, Archived) over their eight candidate rows. Each group
+  carries its ONE current value and the page keeps one `selected` cursor;
+  `select` only highlights, while the existing Activate or explicit
+  `Select`/Enter applies exactly the addressed field and returns to the SAME
+  Browse query, selection and expansion. There is no Save/Apply step and no
+  Host write. A non-default Group/Sort/Archive value is carried in the existing
+  subtitle (the client owns its layout); Search does not imply a Browse grouping
+  or order. A proven-ready Only
+  empty result states `No archived sessions`, while an unknown or failed archive
+  view never claims an empty archived set. `F3`/`F4` are exact
+  unmodified local chords derived from `SESSION_WORKSPACE_CHORDS`; they are inert
+  in the Details Reader, the directory path editor, a suspended modal and the
+  page seats.
+- A typed active refusal opens the same-layer Stop-and-archive confirmation:
+  the exact target, the Host's real activity families, the queued-input-discard
+  risk and the retained history are readable together; Cancel is the initial
+  choice and dispatches nothing, and only an explicit `Stop & Archive` sends ONE
+  `stopActivity:true`. When the exact target is no longer in the accepted view,
+  the commit control and its admission are withheld. The archive ACK remains a
+  durable archive request, never proof that work stopped or that the queue was
+  retained.
 - The Reader owner validates the active panel, captured subject, listed target
   and pending latch. Browser events and native typed direct matches are admitted
   only for this read's listed main rows; typed direct matching is suppressed
@@ -288,8 +403,7 @@ production default; TSP keeps the experimental opt-in described in
 ## Limits
 
 The real-client runs are `REAL_TERN_HEADLESS`, not `REAL_TERN_GUI` and not a
-physical G8 acceptance. The unreadable disabled-Resume hover is an
-Owner-accepted client limitation; G8 visual acceptance is not claimed as complete.
+physical G8 acceptance. G8 visual acceptance is not claimed as complete.
 Physical GUI, IME, wheel, the real OS window's theme/chrome and physical
 PageUp/PageDown are outside this contract and are not claimed. Remote TSP
 Resume is not claimed; no Remote L5/L6 success is established. A same-id
@@ -301,27 +415,14 @@ shows the wrong Session or lets a stale event act remains a correctness defect.
 ## Regression lanes
 
 ```sh
-node --import tsx/esm --test --test-concurrency=1 \
-  test/app/tern-tsp-command-admission.test.ts \
-  test/integration/tern-tsp-direct-admission.test.ts \
-  test/runtime/direct/tern-tsp-session-browser-commands.test.ts \
-  test/app/tern-tsp-session-browser-read.test.ts \
-  test/app/tern-tsp-session-browser.test.ts \
-  test/app/tern-tsp-session-browser-direct.test.ts \
-  test/app/session-runtime-remote-owner-handoff.test.ts \
-  test/extension/runner-remote-command-plane.test.ts \
-  test/app/session-picker-content-search.test.ts \
-  test/integration/tern-tsp-runner-interactive.test.ts \
-  test/tui/sessions.test.ts
-node --import tsx/esm --test --test-name-pattern='^A-07' test/app/tern-tsp-live-mount.test.ts
-node scripts/tern-pane-drive.mjs scripts/tern-pane-session-browser-read.mjs
-node scripts/tern-pane-drive.mjs scripts/tern-pane-session-browser-direct.mjs
+node scripts/run-test-lane.mjs product \
+  test/extension/runner-remote-command-plane.vitest.ts --maxWorkers=1
+node scripts/run-with-temp-root.mjs node node_modules/vitest/vitest.mjs run --config vitest.config.ts --project product test/integration/tern-tsp-runner-interactive.vitest.ts test/app/tern-tsp-command-admission.vitest.ts test/integration/tern-tsp-direct-admission.vitest.ts test/app/session-runtime-remote-owner-handoff.vitest.ts test/app/session-browser-read-owner.vitest.ts test/app/session-picker-content-search.vitest.ts test/app/session-picker-loading.vitest.ts test/tui/session-browser-format.vitest.ts test/runtime/direct/tern-tsp-session-browser-commands.vitest.ts test/app/tern-tsp-session-browser.vitest.ts test/app/tern-tsp-session-browser-direct.vitest.ts
+node scripts/run-with-temp-root.mjs node node_modules/vitest/vitest.mjs run --config vitest.config.ts --project product -t '^dispose closes the SDK surface' test/app/tern-tsp-live-mount.vitest.ts
 ```
 
 The unit/integration lanes cover command admission, the read owner, native wire,
-Direct lifecycle and command-owner controls. The `read` flow qualifies painted
-presentation with a controlled Reader (including the read-only
-`Migration required` row detail and Details `State` at wide and narrow panes);
-the `direct` flow uses the real Tern client and production Direct composition to
-exercise the business switch and authoritative reread. Both are headless, not
-physical GUI acceptance.
+Direct lifecycle and command-owner controls. Real-client Browser geometry,
+pointer/keyboard and reconnect evidence is an on-demand run: use the retained
+generic Pane driver with a temporary flow and record it as `REAL_TERN_HEADLESS`,
+not as physical-GUI acceptance.

@@ -52,6 +52,19 @@ import type {
  * session identity inside the adapter (Direct from the request's Agent scope,
  * Remote through the official Client scope/session binding semantics).
  */
+/**
+ * SB-3: the LOCAL human-commit admission capability of one real forwarded
+ * invocation. Never serialized and never a wire DTO: it proves, synchronously
+ * and in the SAME stack as the UI settled latch, that the exact presentation
+ * attempt still owns the answer right and that the Session is still
+ * archive-eligible. A false result means the human decision must not be
+ * latched (`settled` stays unset, nothing is answered); the invocation is then
+ * ended by its own official lifetime/withdrawal, never by a fabricated answer.
+ */
+export interface ForwardedCommitAdmission {
+  commit(): boolean
+}
+
 export interface QuestionRequestView {
   readonly sessionId: string
   /** The tool call keying the card; absent for a legacy blocking request. */
@@ -60,6 +73,9 @@ export interface QuestionRequestView {
   readonly timed: boolean
   readonly questions: readonly AskUserQuestionItem[]
   readonly signal?: AbortSignal
+  /** SB-3: present only on a real forwarded invocation (the Remote delivery
+   *  record / the Direct commit admission). Absent on a Client-local form. */
+  readonly commit?: ForwardedCommitAdmission
 }
 
 /** Classify only the invocation's own typed question intent. A non-empty batch
@@ -108,6 +124,8 @@ export interface ApprovalRequestLike {
   /** The tool asking for permission (the TUI renders the prompt for it). */
   toolName: string
   reason?: string
+  /** SB-3: the human allow/deny admission (see {@link ForwardedCommitAdmission}). */
+  readonly commit?: ForwardedCommitAdmission
 }
 
 /** The approval request listener (the TUI answers through its prompt). */

@@ -170,15 +170,6 @@ export interface TspTranscriptSearchSeat {
   currentTarget(): TspTranscriptSearchTarget | undefined
   /** Whether the current target has a reachable card in the CURRENT pane. */
   currentReachable(): boolean
-  /** The seat's own diagnostics for the qualification ledger. */
-  diagnosticsForTest(): {
-    readonly opens: number
-    readonly queries: number
-    readonly snapshots: number
-    readonly reveals: number
-    readonly refreshes: number
-    readonly retired: number
-  }
 }
 
 /** The static label of one semantic source: a CLOSED vocabulary, so no query
@@ -326,7 +317,6 @@ export function createTspTranscriptSearch(
   let openSerial = 0
   /** This frame's node-key → wire-id map, resolved from the SDK's own ids. */
   let frameIds = new Map<string, string>()
-  const diagnostics = { opens: 0, queries: 0, snapshots: 0, reveals: 0, refreshes: 0, retired: 0 }
 
   const queryKeyOf = (serial: number): string => `ss${serial}-query`
   const actionKeyOf = (owner: SearchSeatState, token: string): string =>
@@ -352,7 +342,6 @@ export function createTspTranscriptSearch(
     state = undefined
     owner.retired = true
     frameIds = new Map()
-    diagnostics.retired += 1
     // The temporary disclosure grants die with the card: the Composer and the
     // user's own disclosure preferences are restored by the SAME frame that
     // re-materializes the Composer.
@@ -375,7 +364,6 @@ export function createTspTranscriptSearch(
     }
     const revision = binding.revision(owner.source)
     if (revision === undefined || revision === owner.lastRevision) return
-    diagnostics.refreshes += 1
     owner.queryRevision += 1
     // NO refinement here: the Folder revision moved, so the previous matches can
     // never satisfy the Folder's own revision check — asking for a full scan
@@ -398,7 +386,6 @@ export function createTspTranscriptSearch(
   const applySnapshot = (owner: SearchSeatState, snapshot: TspTranscriptSemanticSearchSnapshot | undefined): boolean => {
     if (snapshot === undefined) return false
     if (snapshot.source !== owner.source) return false
-    diagnostics.snapshots += 1
     const previousRepresentative = owner.targets[owner.current]?.representativeId
     // The empty query is the frozen `0 targets` state: the card never claims
     // hits before the user has typed a query, whatever a binding answers.
@@ -449,7 +436,6 @@ export function createTspTranscriptSearch(
    *  the previous round is refused by identity. */
   const schedule = (owner: SearchSeatState): void => {
     owner.queryRevision += 1
-    diagnostics.queries += 1
     // The refinement's `revision` is the FOLDER revision the current matches
     // were computed on (the Folder rejects anything else and falls back to a
     // full scan), never this seat's own fence counter.
@@ -621,7 +607,6 @@ export function createTspTranscriptSearch(
       owner.revealAttempted = true
       owner.reachable = reveal.requested
       owner.revealRootId = reveal.rootId
-      if (reveal.requested) diagnostics.reveals += 1
       // The label the card paints depends on the reveal result.
       ports.requestRender()
     }
@@ -681,7 +666,6 @@ export function createTspTranscriptSearch(
         retired: false,
       }
       state = owner
-      diagnostics.opens += 1
       // Opening is the first navigation epoch of this card.
       ports.navigationChanged()
       if (!applySnapshot(owner, snapshot)) {
@@ -741,7 +725,6 @@ export function createTspTranscriptSearch(
         : actionKeyOf(owner, control))
     },
     refresh: refreshFromRevision,
-    diagnosticsForTest: () => ({ ...diagnostics }),
   }
 }
 

@@ -46,7 +46,7 @@
 import { createHash, randomBytes } from 'node:crypto'
 import { getCapabilities, type Terminal, TuiMainScreen } from '@xmoon76/pi-tui'
 import type { Component } from '@xmoon76/pi-tui'
-import { diagFromEnv, type Diag } from '../../runtime/process/diagnostics.ts'
+import { currentDiagnosticRole, diagFromEnv, type Diag } from '../../runtime/process/diagnostics.ts'
 import { observeSettled, runDetached } from '../../runtime/process/tasks.ts'
 import { SixelEncoder } from '../../client/media/sixel/encode.ts'
 import type { SixelRaster } from '../../client/media/sixel/types.ts'
@@ -352,7 +352,10 @@ class DirectSixelGraphicsOwner implements DirectSixelGraphics {
     this.capability = capability
     this.onReadinessChanged = onReadinessChanged
     this.normalizeRasterHook = normalizeRaster
-    this.diag = diagFromEnv(process.env)
+    // The live interactive role owns this SIXEL producer's file. An isolated
+    // or virtual graphics call outside any real runner scope is Direct: never
+    // guess a Client role.
+    this.diag = diagFromEnv(process.env, currentDiagnosticRole() ?? 'direct')
     this.screen = {
       footprint: (line: string) => {
         const record = this.records.get(line)

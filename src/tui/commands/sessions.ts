@@ -23,6 +23,7 @@ import type {
 } from '../../app/command/session-browser-presentation.ts'
 import { TransitionInProgressError } from '../../app/session/operation-barrier.ts'
 import { SessionScopeSupersededError, type SessionScope } from '../../app/session/scope.ts'
+import { SessionArchivedAdmissionError, sessionArchivedAdmissionNotice } from '../../app/session/archive-admission.ts'
 import { SessionNavigationStopError, type NavigationIntent, type TransitionOutcome } from '../../app/session/transition.ts'
 import type { SessionSwitchOutcome } from '../../app/session/runtime.ts'
 import { cancellationError, isCancellation, runOwned } from '../../runtime/process/tasks.ts'
@@ -55,6 +56,7 @@ type SessionCommandRunner = Pick<
   | 'awaitWorkspacePreflight'
   | 'captureSessionScope'
   | 'catalog'
+  | 'copyToClipboard'
   | 'currentSessionId'
   | 'cwd'
   | 'diag'
@@ -73,8 +75,11 @@ type SessionCommandRunner = Pick<
   | 'sessionMarkdown'
   | 'sessionWorkspaceFacts'
   | 'sessionBrowserStatus'
+  | 'workspaceArchive'
+  | 'sessionBrowserView'
   | 'hostDirectoryBrowse'
   | 'sessionBrowserPresentation'
+  | 'sessionArchiveAction'
   | 'sessionWriter'
   | 'signal'
   | 'supersedeFirstActivation'
@@ -267,6 +272,9 @@ export function createSessionCommands(deps: SessionCommandDeps): SessionCommandR
       }
       if (open.lastNotice === key) return
       open.lastNotice = key
+      // Background search/projection errors already paint in the panel's own
+      // status row; do not overwrite an already-occupied `app.notify` slot.
+      if (app.workspaceNotice() !== undefined) return
       app.notify(text, kind)
     }
 
@@ -361,6 +369,54 @@ export function createSessionCommands(deps: SessionCommandDeps): SessionCommandR
         // PR3: the optional Host browse read crosses only when this request
         // really carries it; a missing capability stays missing.
         ...(request.onListDirectory === undefined ? {} : { onListDirectory: request.onListDirectory }),
+        ...(request.onRenameSession === undefined ? {} : { onRenameSession: request.onRenameSession }),
+        ...(request.onRenameAdmission === undefined ? {} : { onRenameAdmission: request.onRenameAdmission }),
+        ...(request.onForkSession === undefined ? {} : { onForkSession: request.onForkSession }),
+        // SB-3: the ONE archive action owner and the Client-root view filter
+        // cross ONLY when this composition really installed them. The panel
+        // paints no action whose owner could not settle it.
+        ...(runner.sessionArchiveAction === undefined ? {} : {
+          onArchiveSession: (sessionId: string, viewRevision: number) =>
+            runner.sessionArchiveAction!.archive({ sessionId, viewRevision }),
+          archiveCurrentSupported: runner.sessionArchiveAction!.archiveCurrentSupported,
+          onConfirmArchiveStop: (sessionId: string, viewRevision: number) =>
+            runner.sessionArchiveAction!.confirmStop({ sessionId, viewRevision }),
+          onUnarchiveSession: (sessionId: string, viewRevision: number) =>
+            runner.sessionArchiveAction!.unarchive({ sessionId, viewRevision }),
+          onPinSession: (sessionId: string, viewRevision: number) =>
+            runner.sessionArchiveAction!.pin({ sessionId, viewRevision }),
+          onUnpinSession: (sessionId: string, viewRevision: number) =>
+            runner.sessionArchiveAction!.unpin({ sessionId, viewRevision }),
+          // SB-5: the registered-Folder verbs cross only when the shared owner
+          // really has them; the lease below re-proves its own currentness.
+          ...(!runner.sessionArchiveAction!.workspaceActionsAvailable ? {} : {
+            onRenameWorkspace: (
+              target: import('../../app/command/session-archive-action.ts').WorkspaceFolderTarget,
+              rawTitle: string,
+              liveAdmission?: () => boolean,
+            ) => runner.sessionArchiveAction!.renameWorkspace(target, rawTitle, liveAdmission),
+            onMoveWorkspace: (
+              target: import('../../app/command/session-archive-action.ts').WorkspaceFolderTarget,
+              direction: import('../../app/command/session-archive-action.ts').WorkspaceMoveDirection,
+              liveAdmission?: () => boolean,
+            ) => runner.sessionArchiveAction!.moveWorkspace(target, direction, liveAdmission),
+            workspaceMoveAnchor: (
+              target: import('../../app/command/session-archive-action.ts').WorkspaceFolderTarget,
+              direction: import('../../app/command/session-archive-action.ts').WorkspaceMoveDirection,
+            ) => runner.sessionArchiveAction!.workspaceMoveAnchor(target, direction),
+            workspaceOrderPosition: (
+              target: import('../../app/command/session-archive-action.ts').WorkspaceFolderTarget,
+            ) => runner.sessionArchiveAction!.workspaceOrderPosition(target),
+          }),
+          ...(!runner.sessionArchiveAction!.workspaceRemoveAvailable ? {} : {
+            onRemoveWorkspace: (
+              target: import('../../app/command/session-archive-action.ts').WorkspaceFolderTarget,
+              liveAdmission?: () => boolean,
+            ) => runner.sessionArchiveAction!.removeWorkspace(target, liveAdmission),
+          }),
+        }),
+        onCopySessionId: (sessionId: string) => runner.copyToClipboard(sessionId),
+        ...(request.onSetViewOption === undefined ? {} : { onSetViewOption: request.onSetViewOption }),
         initialMode: intent?.searchRequested === true ? 'search' : 'browse',
         initialBrowseScope: intent?.scope === 'all' || subject.currentSessionId === undefined ? 'all' : 'current',
        initialDirectoryChooser: request.initialDirectoryChooser,
@@ -453,6 +509,62 @@ export function createSessionCommands(deps: SessionCommandDeps): SessionCommandR
       diag: runner.diag,
       sessionId: () => runner.currentSessionId,
       sessionWorkspaceFacts: runner.sessionWorkspaceFacts,
+      ...(runner.workspaceArchive === undefined ? {} : { workspaceArchive: runner.workspaceArchive }),
+      ...(runner.sessionBrowserView === undefined ? {} : { sessionBrowserView: runner.sessionBrowserView }),
+      // SB-3: the ONE archive action owner and the ONE shared clipboard policy
+      // cross ONLY when this composition really installed them. The TSP native
+      // presenter paints no action whose owner could not settle it.
+      ...(runner.sessionArchiveAction === undefined ? {} : {
+        onArchiveSession: (sessionId: string, viewRevision: number) =>
+          runner.sessionArchiveAction!.archive({ sessionId, viewRevision }),
+        archiveCurrentSupported: runner.sessionArchiveAction!.archiveCurrentSupported,
+        onConfirmArchiveStop: (sessionId: string, viewRevision: number) =>
+          runner.sessionArchiveAction!.confirmStop({ sessionId, viewRevision }),
+        onUnarchiveSession: (sessionId: string, viewRevision: number) =>
+          runner.sessionArchiveAction!.unarchive({ sessionId, viewRevision }),
+        onPinSession: (sessionId: string, viewRevision: number) =>
+          runner.sessionArchiveAction!.pin({ sessionId, viewRevision }),
+        onUnpinSession: (sessionId: string, viewRevision: number) =>
+          runner.sessionArchiveAction!.unpin({ sessionId, viewRevision }),
+        ...(!runner.sessionArchiveAction!.renameAvailable ? {} : {
+          onRenameSession: (target, rawTitle, liveAdmission, signal) =>
+            runner.sessionArchiveAction!.rename(target, rawTitle, liveAdmission, signal),
+          onRenameAdmission: target => runner.sessionArchiveAction!.renameAdmission(target),
+        }),
+        ...(!runner.sessionArchiveAction!.forkAvailable ? {} : {
+          onForkSession: (target, liveAdmission) =>
+            runner.sessionArchiveAction!.fork(target, liveAdmission),
+        }),
+        // SB-5: the registered-Folder verbs of the native presenter. The
+        // shared owner proves the root/anchor/business admission; the read
+        // owner adds its active-open proof.
+        ...(!runner.sessionArchiveAction!.workspaceActionsAvailable ? {} : {
+          onRenameWorkspace: (
+            target: import('../../app/command/session-archive-action.ts').WorkspaceFolderTarget,
+            rawTitle: string,
+            liveAdmission?: () => boolean,
+          ) => runner.sessionArchiveAction!.renameWorkspace(target, rawTitle, liveAdmission),
+          onMoveWorkspace: (
+            target: import('../../app/command/session-archive-action.ts').WorkspaceFolderTarget,
+            direction: import('../../app/command/session-archive-action.ts').WorkspaceMoveDirection,
+            liveAdmission?: () => boolean,
+          ) => runner.sessionArchiveAction!.moveWorkspace(target, direction, liveAdmission),
+          workspaceMoveAnchor: (
+            target: import('../../app/command/session-archive-action.ts').WorkspaceFolderTarget,
+            direction: import('../../app/command/session-archive-action.ts').WorkspaceMoveDirection,
+          ) => runner.sessionArchiveAction!.workspaceMoveAnchor(target, direction),
+          workspaceOrderPosition: (
+            target: import('../../app/command/session-archive-action.ts').WorkspaceFolderTarget,
+          ) => runner.sessionArchiveAction!.workspaceOrderPosition(target),
+        }),
+        ...(!runner.sessionArchiveAction!.workspaceRemoveAvailable ? {} : {
+          onRemoveWorkspace: (
+            target: import('../../app/command/session-archive-action.ts').WorkspaceFolderTarget,
+            liveAdmission?: () => boolean,
+          ) => runner.sessionArchiveAction!.removeWorkspace(target, liveAdmission),
+        }),
+      }),
+      onCopySessionId: (sessionId: string) => runner.copyToClipboard(sessionId),
       sessionBrowserStatus: runner.sessionBrowserStatus,
        forwardedAnswerEligibility: runner.forwardedAnswerEligibility,
        subscribeForwardedAnswerEligibility: runner.subscribeForwardedAnswerEligibility,
@@ -564,8 +676,17 @@ export function createSessionCommands(deps: SessionCommandDeps): SessionCommandR
            isCancellation: () => runner.signal.aborted || !token.isCurrent(),
            onResult: (resolved) => {
              if (!token.isCurrent()) return
-             workspaceNextIntent.commitVerifiedPath(token, resolved.workspaceId, resolved.path)
+             // The Host registered (or already knew) the directory, but that
+             // result becomes the next-create selection ONLY while this
+             // verification is still current and its Workspace was not really
+             // removed in the meantime. A revoked/deleted/replaced result is
+             // reported as not selected and never activates or refreshes.
+             const confirmed = workspaceNextIntent.commitVerifiedPath(token, resolved.workspaceId, resolved.path)
              runner.updateWelcomeCard()
+             if (confirmed === undefined) {
+               finish({ kind: 'failed', message: 'Directory verified, but the Workspace selection was revoked.' })
+               return
+             }
              if (addOptions?.activateOnSuccess === true
                && runner.backendKind === 'remote'
                && runner.currentSessionId === undefined
@@ -867,6 +988,11 @@ export function createSessionCommands(deps: SessionCommandDeps): SessionCommandR
           return { kind: 'error', text: message }
         }
       } catch (error) {
+        if (error instanceof SessionArchivedAdmissionError) {
+          const text = sessionArchivedAdmissionNotice(error)
+          notifyTitleRefusal(text)
+          return { kind: 'error', text }
+        }
         if (error instanceof TransitionInProgressError) return transitioning()
         if (error instanceof SessionScopeSupersededError) return stale()
         if (isCancellation(error)) throw error
@@ -894,6 +1020,11 @@ export function createSessionCommands(deps: SessionCommandDeps): SessionCommandR
       notify(`title regenerated: ${outcome.title}`, 'info')
       return { kind: 'success' }
     } catch (error) {
+      if (error instanceof SessionArchivedAdmissionError) {
+        const text = sessionArchivedAdmissionNotice(error)
+        notifyTitleRefusal(text)
+        return { kind: 'error', text }
+      }
       if (error instanceof TransitionInProgressError) return transitioning()
       if (error instanceof SessionScopeSupersededError) return stale()
       if (isCancellation(error)) throw error

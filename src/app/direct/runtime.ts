@@ -103,6 +103,8 @@ export interface DirectApplicationRuntimeDeps {
   readonly currentOwner: () => SessionOwnerRef | undefined
   /** Whether the runner lifecycle was aborted (shutdown cancel semantics). */
   readonly isLifecycleAborted: () => boolean
+  /** SB-3: the Client-root archive fact for the open admission. */
+  readonly archiveEligibility?: (sessionId: string) => import('../../runtime/session-workspace-facts-port.ts').SessionArchiveEligibility
   /**
    * Build one preset composition, installing the runtime's Agent-scoped model
    * selection during setup. The runner supplies its `composeAgent` closure; the
@@ -261,6 +263,13 @@ export function createDirectApplicationRuntime(deps: DirectApplicationRuntimeDep
   const owners = createDirectOwnerRegistry(deps.currentOwner)
 
   // Drain every parked owner for the exit retirement (Direct-only).
+  const borrowedAgentFor = (sessionId: string): Agent | undefined => {
+    const current = owners.currentDirectAttachment()
+    if (current?.session.id === sessionId) return current
+    const handle = parkedDirectOwners.get(sessionId)
+    return handle?.agent.session.id === sessionId ? handle.agent : undefined
+  }
+
   const takeAllParkedOwners = (): Array<{ agent: Agent; handle: AgentHandle }> => {
     const drained: Array<{ agent: Agent; handle: AgentHandle }> = []
     for (const [sessionId, handle] of parkedDirectOwners) {
@@ -293,8 +302,10 @@ export function createDirectApplicationRuntime(deps: DirectApplicationRuntimeDep
     compose: (presetId) => compose(presetId),
     agentFor,
     queueAgentFor,
+    borrowedAgentFor,
     shellCandidates: requestShellCandidates,
     liveResolvers,
+    ...(deps.archiveEligibility === undefined ? {} : { archiveEligibility: deps.archiveEligibility }),
   })
 
   const modelSelectionFacade: DirectModelSelectionFacade = {

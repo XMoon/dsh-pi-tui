@@ -360,6 +360,8 @@ diagnostic outside the routine preflight). The registry is the single source
 of truth; each entry declares its classification. Keep it that way: add new
 gates there, run local-preflight gates through `pnpm check:gates`, and keep
 the exact packed-candidate source-leak command as CI's only direct gate step.
+Local `check` runs every preflight gate; Hosted CI and `verify:release` omit
+only the duplicate Pi surface gate covered by their required full Product suite.
 
 The workspace must already be materialized: npm mode after `mise run setup` (or
 an equivalent frozen install), Source Mode after `mise run source:bootstrap`
@@ -442,7 +444,7 @@ Benchmark entry points:
 
 - `mise exec -- pnpm bench` — full sweep;
 - `mise exec -- pnpm bench:fast` — short sweep;
-- `mise exec -- pnpm bench:smoke` — reduced sweep, exercised by `test/tooling/bench-smoke.test.mjs`.
+- `mise exec -- pnpm bench:smoke` — reduced sweep.
 
 They are observational, manual and non-default. Compare on the same machine and
 Node version after `mise run build`; `bench:smoke` asserts no timing threshold. Never
@@ -452,11 +454,12 @@ machines or Node versions.
 Surviving regression gates are structural:
 
 - structural work counters and ordered production call traces (for example
-  `test/app/transcript-history-extension.test.ts` asserts
+  `test/app/transcript-history-extension.vitest.ts` asserts
   `moveOlder → capture → repaint → restore:top`, not a threshold;
-  `test/client/fullscreen-scroll-geometry-epoch.test.ts` pins the row-map contract);
-- `DSH_TUI_SCROLL_PROFILE=1` emits one stderr line per coalesced scroll frame
-  (latency, write, snapshot stages, bytes, rowsRW);
+  `test/client/fullscreen-scroll-geometry-epoch.vitest.ts` pins the row-map contract);
+- `DSH_TUI_SCROLL_PROFILE=1` emits one diagnostic line per coalesced scroll frame
+  (latency, write, snapshot stages, bytes, rowsRW) — through the protected
+  role log while an interactive terminal scope exists, otherwise stderr;
 - `DSH_TUI_RENDER_PROFILE` covers transcript presentation commits.
 
 Both profilers are opt-in diagnostics. Benchmark/probe harnesses must use
@@ -512,6 +515,5 @@ compatibility.
   are acceptable).
 - Background bash jobs may ignore the `workdir` parameter; prefix them with an
   explicit `cd <repo> && ...` when the checkout matters.
-- The node `--test` spec reporter is unreliable for the full suite; for full
-  acceptance use TAP and require `# fail 0`. The spec reporter is fine for a
-  single file or a small explicit list.
+- For the vendored fork's Node runner, use TAP for full-suite acceptance and
+  require `# fail 0`; ordinary suites use native Vitest results.

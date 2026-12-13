@@ -11,14 +11,14 @@
  */
 
 import { createRequire } from 'node:module'
-import { existsSync, realpathSync } from 'node:fs'
-import { join } from 'node:path'
+import { realpathSync } from 'node:fs'
 import { pathToFileURL } from 'node:url'
 import WebSocket from 'ws'
 import type { Context, Fiber } from '@deepseek-ai/cordis'
 import { mergeCause } from '../remote/dispose-cause.ts'
 import type { Diag } from '../../runtime/process/diagnostics.ts'
 import { runDetached } from '../../runtime/process/tasks.ts'
+import { readKernelProcess } from '../../runtime/native-process/identity.ts'
 import { LocalScopeError } from './local-scope.ts'
 import {
   assertRecordedHostKernelIdentityCurrent,
@@ -250,21 +250,6 @@ function cookieFetch(
   // never sets this variable.
   const dropModelAck = process.env.SPLIT_PROCESS_CLIENT_DROP_MODEL_ACK === '1'
   let modelAckDropped = false
-  // Qualification-only preset-roster read fault: while the named control
-  // directory contains a `fail` marker, the Client's `agentPresets/list` read
-  // fails BEFORE dispatch, so the UI must prove the real Error + Retry path and
-  // then recover through the SAME read owner once the marker is removed. The
-  // smoke owns the marker; production never sets this variable.
-  const failPresetRosterDir = process.env.SPLIT_PROCESS_CLIENT_FAIL_PRESET_ROSTER
-  const expireOperatorOnce = process.env.SPLIT_PROCESS_CLIENT_EXPIRE_OPERATOR_ONCE
-  /**
-   * Qualification-only delay before the forged operator expires: a real TTL
-   * can only elapse while the Client is already live, so the injected 401 must
-   * land mid-session instead of inside the startup request chain.
-   */
-  const expireOperatorAfterMs = Number(process.env.SPLIT_PROCESS_CLIENT_EXPIRE_OPERATOR_AFTER_MS ?? '0')
-  const installedAt = Date.now()
-  let expiredOperatorInjected = false
   return async (input, init = {}) => {
     const url = new URL(typeof input === 'string' ? input : input.href, `${origin}/`)
     if (url.origin !== origin) {
@@ -272,34 +257,7 @@ function cookieFetch(
     }
     const headers = new Headers(init.headers)
     if (includeCookie) headers.set('cookie', currentCookie())
-    // Qualification-only: forge the operator Cookie on exactly ONE replayable
-    // request whose route contains this substring ('1' matches any), so the
-    // Host answers a REAL 401 and the operator-recovery path runs against the
-    // real wire at a controlled point in the scene. Production never sets it.
-    const forgeThis = expireOperatorOnce !== undefined
-      && Date.now() - installedAt >= expireOperatorAfterMs
-      && (expireOperatorOnce === '1' || url.pathname.includes(expireOperatorOnce))
-    if (!expiredOperatorInjected && forgeThis
-      && typeof init.body === 'string' && !url.pathname.includes('$events/')) {
-      expiredOperatorInjected = true
-      const pair = currentCookie()
-      const separator = pair.indexOf('=')
-      headers.set('cookie', `${separator > 0 ? pair.slice(0, separator) : 'dsh-auth'}=qualification-forged-operator`)
-    }
     const request: LocalRequestInit = { ...init, headers, redirect: 'manual', cache: 'no-store' }
-    if (failPresetRosterDir !== undefined && failPresetRosterDir !== ''
-      && typeof init.body === 'string'
-      && existsSync(join(failPresetRosterDir, 'fail'))) {
-      let method: unknown
-      try {
-        method = (JSON.parse(init.body) as { readonly method?: unknown }).method
-      } catch {
-        method = undefined
-      }
-      if (method === 'agentPresets/list') {
-        throw new Error('local transport: qualification failed the agentPresets/list roster read before dispatch')
-      }
-    }
     if (dropPromptAck && !promptAckDropped && typeof init.body === 'string') {
       let method: unknown
       try {
@@ -766,15 +724,15 @@ function waitForFirstGeneration(
  * generation is ready. A Host replacement between authentication and
  * `connected` is terminal; no operation is replayed.
  */
-function assertIdentityStillCurrent(scope: LocalDiscoveryScope, expected: LocalInstanceRecord): void {
-  const current = readLocalRecord(scope)
+function assertIdentityStillCurrent(scope: LocalDiscoveryScope, expected: LocalInstanceRecord, dshAnchor: string): void {
+  const current = readLocalRecord(scope, dshAnchor)
   if (current === undefined) {
     throw new LocalScopeError('HOST_IDENTITY_MISMATCH', 'local transport: the Host registry disappeared before connected')
   }
   if (!sameLocalInstanceRecord(current, expected)) {
     throw new LocalScopeError('HOST_IDENTITY_MISMATCH', 'local transport: the Host identity changed before connected')
   }
-  assertRecordedHostKernelIdentityCurrent(expected)
+  assertRecordedHostKernelIdentityCurrent(expected, pid => readKernelProcess(pid, dshAnchor))
 }
 
 /**
@@ -906,7 +864,7 @@ export async function installLocalTransport(
     if (refreshPromise === undefined) {
       refreshPromise = (async () => {
         try {
-          const launch = readLaunchMaterial(scope, host.identity)
+          const launch = readLaunchMaterial(scope, host.identity, dshAnchor)
           cookie = await connectForCookie(host.identity, launch, signal)
         } catch (error) {
           // Identity/auth/file/build failures are terminal. A transient
@@ -935,9 +893,8 @@ export async function installLocalTransport(
   )
   // The official unary carrier is ONE installation-lifetime object, exactly
   // like `fetchAuthenticated`: its once-only qualification injections (the
-  // prompt/model ACK drops and the forged operator Cookie) are factory-local
-  // state. Constructing it per request would reset those flags and the
-  // AFTER_MS timer on every RPC.
+  // prompt/model ACK drops) are factory-local state. Constructing it per
+  // request would reset those flags on every RPC.
   const fetchOfficial = cookieFetch(
     origin,
     () => cookie,
@@ -1087,7 +1044,7 @@ export async function installLocalTransport(
             startupLifetime.abort()
           }
           if (fatalError !== undefined) throw fatalError
-          assertIdentityStillCurrent(scope, host.identity)
+          assertIdentityStillCurrent(scope, host.identity, dshAnchor)
           if (fatalError !== undefined) throw fatalError
           live = true
           return handle

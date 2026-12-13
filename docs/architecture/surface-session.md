@@ -60,9 +60,14 @@ is not a fallback. TSP keeps its own native Presenter over the same owner (see
   and an absent blank fact remain ordinary rows; a non-current or current quiet blank stays
   hidden even when it has a Client-local completion-unread bit, and selection or
   title enrichment never force a hidden row back into the list. Within each folder,
-  visible active priorities are Needs, Working, Completed unread, then ordinary
-  history, each ordered by official `updatedAt` with the previous order as the
-  tie-break. Working is the parent's official running OR a proven direct local
+  a proven registry-global pin set leads in official MRU order ahead of the
+  ordinary priority order, without changing a row's real Activity classification;
+  visible active priorities are then Needs, Working, Completed unread, then ordinary
+  history under the Activity sort, each ordered by official `updatedAt` with the
+  previous order as the tie-break; the Updated sort keeps the same proven pin MRU
+  and orders the remaining rows by `updatedAt` only. External Activity updates
+  may reorder Activity rows; under Updated they only change a row's real status
+  and visibility eligibility. Working is the parent's official running OR a proven direct local
   child running count; a positive count is shown whole and `0` is never painted
   as a fact. Only
   ordinary history is watermarked, and the watermark is RENDERER-LOCAL to one
@@ -70,12 +75,16 @@ is not a fallback. TSP keeps its own native Presenter over the same owner (see
   current Workspace (and a Host-confirmed next-create destination) and zero for
   every other Workspace; a non-current Workspace with confirmed Needs/Working/Completed unread
   starts expanded with those active rows and zero ordinary history; every other
-  Workspace starts as its Folder row only. A real Folder with zero visible rows
+  Workspace starts as its Folder row only, EXCEPT that a legal pinned row makes
+  its Folder default-open with that pinned row and zero ordinary history. A pin
+  never consumes the ordinary watermark and never changes an explicit manual
+  collapse. A real Folder with zero visible rows
   keeps its existing `+ New session` action. Explicit manual collapse hides EVERY
   child row, active and current ones included, and leaves the Folder row with
   its trustworthy right-aligned `N Needs`/`M Working`/`K Unread` counts; a non-zero count
   stays whole on a narrow row while zero counts yield first. `Enter`/`Right`
-  restores the automatic view, `Left` collapses again. An expanded non-current
+  restores the automatic view and enters only a real visible direct child;
+  an expanded empty Folder is inert. `Left` collapses again. An expanded non-current
   Workspace starts at five ordinary rows (the current or a Host-confirmed
   next-create destination at eight). The shared projection and TSP native keep
   that five-row manual step; this PiTUI panel's own `Show more` reveals ONE
@@ -83,6 +92,29 @@ is not a fallback. TSP keeps its own native Presenter over the same owner (see
   selects the first newly revealed ordinary history row. The operation
   disappears when history is exhausted. Folder, Session and Show more are
   separate typed targets, not PickerGroup headers.
+- **Group, Sort and the archive filter are ONE Client-local preference.** The
+  existing `SessionBrowserViewOwner` owns all three: Group is Workspace
+  (default), Tree or Flat; Sort is Activity (default) or Updated; the archive
+  filter keeps Hide (default), Show and Only. They live in memory for the Client
+  runtime root: closing/reopening the Browser, a Session switch or a surface
+  revision that keeps the root preserve them, while a new Client root starts at
+  the defaults. They never persist, never reach the Host and never add a Host
+  read; a Group/Sort change repaints the accepted cut without re-listing,
+  re-searching or changing the query generation, while an Archive change keeps
+  its existing re-projection/admission. Workspace keeps the existing
+  one-row-per-registered-Folder view. Tree nests only really registered
+  Workspaces under their nearest registered ancestor by Host path spelling and
+  segment boundary (case-sensitive; Windows drive/UNC separators are unified,
+  a POSIX backslash stays a path character), so an unregistered intermediate
+  path never creates a synthetic Folder. Flat lists the shared eligible corpus
+  once in global order with no Folder, quota or watermark; an explicit Flat is
+  distinct from the honest unavailability fallback. The Updated order applies
+  to that fallback too; missing membership proof never substitutes Activity
+  priority. The Sessionless chooser always presents Workspace grouping and
+  never writes the saved Group.
+  Current/Next and their real ancestor chain are promoted per sibling list and
+  default-open, but an ancestor expanded only for a descendant never spends its
+  own ordinary history quota.
 - **PiTUI fills spare list rows with ordinary history until the viewport or the
   real roster is exhausted.** In the ORDINARY Browse list the panel raises the
   watermark of ALREADY EXPANDED groups by ONE ordinary row per step while this
@@ -123,10 +155,15 @@ is not a fallback. TSP keeps its own native Presenter over the same owner (see
   paints no `New session` and no `Use directory` child row.
 - **Remote explicit New is reuse-or-create, not a second entry.** `/new` and the
   Folder `New session` action share the existing command-owned transaction and
-  commit only the official create's returned identity. Direct keeps its mandatory
-  pre-generated fresh identity; Browse/Close never creates. The Host candidate
-  authority and owner dispositions are owned by
-  [Host/Client workspace New](host-client.md) and
+  commit only the official create's returned identity. A blank is an automatic
+  reuse candidate only while no OTHER live Daemon TUI main view claims it; the
+  Host-owned allocation authority serializes the candidate choice with the
+  official create, and an explicit `--session`/`-c`/`/resume` share keeps the
+  Session's existing explicit-share contract instead of making it an automatic
+  candidate. Direct keeps its mandatory pre-generated fresh identity;
+  Browse/Close never creates. The Host candidate/occupancy authority and owner
+  dispositions are owned by
+  [Host/Client workspace New](host-client.md#daemon-tui-main-view-occupancy) and
   [actual-id adoption](concurrency.md#actual-id-create-adoption-and-exact-binding-reuse).
 - **The cursor is ONE typed row identity.** `> ` marks the selection; the current
   opened Session carries the neutral `[current]` state chip on its own Session
@@ -317,11 +354,11 @@ is not a fallback. TSP keeps its own native Presenter over the same owner (see
   because a classification is a fact and not a deferred animation.
 - **Workspace baseline is the membership authority.** Browse folders use official
   `workspaceId`/`sessionIds` in follow order, and every generation starts with a
-  validated baseline. The Browser consumes the official RECONNECTING follow: a
-  lost carrier invalidates membership immediately (flat fallback) and the same
-  panel restores it from the next fresh baseline without closing or reopening
-  the surface; a terminal failure is stated truthfully and is never retried on
-  the same Connection generation. cwd never proves membership. Ambiguous and
+  validated baseline. The Browser borrows the ONE Client-root observation of the
+  official RECONNECTING follow: a lost carrier invalidates membership
+  immediately (flat fallback) and the same panel restores it from the next fresh
+  baseline without closing or reopening the surface; a terminal failure is
+  stated truthfully and is never retried on the same Connection generation. cwd never proves membership. Ambiguous and
   unassigned rows are explicit only after a valid baseline. There is no `w` key
   that changes a scope selector.
 - **Attention stays inside its Workspace.** Needs/Working are row priorities inside each official Workspace folder, never a cross-folder section or a reason to filter out sibling folders. Browse scope is not narrowed, so the header paints no outside-attention count.
@@ -418,6 +455,148 @@ is not a fallback. TSP keeps its own native Presenter over the same owner (see
   the Inspector changes no Current marker, typed selection, query, Resume or
   Return authority. Its presentation and lifecycle are owned here (PiTUI) and
   in [tsp/session-browser.md](../tsp/session-browser.md) (native).
+- **Archive/Unarchive is a read-only row state with ONE explicit recovery.**
+  The official Workspace registry is the only archive authority; the Browser
+  borrows the Client-root observation and never keeps a second archive set. Hide
+  is the default filter; Show and Only present archived rows read-only and Only
+  with a ready empty result paints `No archived sessions` (an unknown archive
+  view never claims empty). A non-default Group, Sort or archive filter is named
+  in the Browse header; Search never implies a Browse grouping or order. Every
+  archived row carries the shared marker (`Archived · ` in the native label,
+  the shared archived state in PiTUI rows) and stays readable, inspectable,
+  copyable and searchable, but never Open/Resume/Return, Rename, Fork or prompt;
+  `Unarchive` is its only recovery action and never restores the pin or replays
+  an earlier intent. `F3` opens the same-lease Actions page for the painted
+  selected Session row (`Copy Session ID`, then `Archive session`/`Unarchive`
+  when legal, then one `Pin session`/`Unpin session` verb or none); a pin is the
+  Host registry-global durable pin set, not a second local store. Pin/Unpin
+  never opens, resumes, stops, retains or writes the Session; a known pinned row
+  leads its existing Workspace group in official MRU order, keeps its real
+  Activity/status and current marker, and stays visible without consuming the
+  ordinary quiet-history quota. Unknown pin facts offer no verb, archived rows
+  offer neither, archive removes a pin and unarchive never restores it. The
+  plain `p` shortcut commits the same painted verb only while the Actions page
+  owns input; Browse/Search editor text keeps `p` as text.
+  **Selected Rename edits the exact painted Session title.** The current
+  Session reuses the existing `withWriter(scope)`
+  title admission. A non-current Direct target is supported only by borrowing
+  the exact Agent already owned by this application (the current or a parked
+  owner); cold Direct targets are refused with `Open this session before
+  renaming (Direct mode)` and are never implicitly opened, resumed or
+  migrated. Remote non-current targets use exactly one official
+  `tuiOperation` reference (`retain`/`ready`/exact opened binding/`rename`/
+  `release`); `ready` alone is not open success. Archived, known
+  migration-required, unknown-format, subagent and stale targets dispatch
+  nothing. Admission mints ONE opaque original intent: Save must present that
+  same intent, never a re-resolved target, and the exact current scope, parked
+  Agent/Session, Remote binding/generation, active read panel and original
+  target/context are re-proved at dispatch and again after any busy
+  repaint/`ready` wait. A same-id replacement, lost/changed target, revoked
+  panel, changed format/archive or other genuine identity/ownership change is
+  stale and writes nothing. The editor opens only from the selected exact
+  Inspector cut's own raw title cell (a real value or a proved null);
+  list/cache/predecessor labels are display hints and never edit authority.
+  An unknown/loading title is a truthful unavailable notice, never an
+  apparently authoritative empty buffer, and a late read never rewrites user
+  input. Save does not perform a title-value compare-and-swap: the accepted
+  command writes the user's title under the proven target/ownership, and the
+  authoritative readback, not the old title value, owns the visible result.
+  Save/Cancel never rewrites the main draft or optimistically rewrites the
+  roster; the Host normalizes the accepted title, an empty local title is
+  refused, and a post-dispatch cancellation/transport loss is reported as
+  indeterminate (never retried or rolled back). A settled title write
+  requests the ONE read owner's authoritative refresh, which reconciles the
+  row/title and Search metadata through the existing generation; it never
+  creates a second roster, title store or search index.
+  **Selected Fork is publication-only.** It forks the exact painted main
+  Session from the official latest completed-turn prefix and reports the
+  canonical child id, without switching the main view, stopping or pinning the
+  current Session, adopting the child or clearing the draft. The Host owns the
+  cut, lineage, workspace membership and composition, and the child is never
+  auto-opened. Archived, unknown-archive and known migration-required targets
+  dispatch nothing; an unreported cold format is decided by the real
+  persistence preflight, never guessed from the row. A source durable title
+  comes from the Host-listed title corpus (never a display label or a cache
+  batch) and is incremented with the official ASCII/full-width `(N)` rule
+  until it avoids listed titles; no source title means no extra rename. A
+  child that was published but failed its follow-up workspace attach or title
+  adjustment keeps its exact id and is reported as that partial outcome —
+  never as a zero-write refusal, a retry or a deleted/rolled-back child. A
+  Direct child owner stays in the existing parked-owner pool until an explicit
+  Open claims it; a Remote child is catalogued without retaining it. The
+  shared read owner performs at most one trailing authoritative roster refresh
+  after a published or unknown outcome.
+  **Registered Folder Actions manage the Workspace registration, never its
+  files or Sessions.** `F3` on a painted official Folder — in Browse and in the
+  sessionless chooser, whose own Enter/Choose/expand primary stays untouched —
+  opens the same-lease `Workspace Actions` page (a synthetic or unknown Folder
+  exposes no registration write): `Rename workspace [R]`, `Move up [U]` /
+  `Move down [D]`
+  (each painted only while the raw Host order offers a legal anchor) and
+  `Remove workspace [X]`. The page names the raw Host position and, when the
+  Current/Next promotion paints the Folder elsewhere, says so; the promotion
+  never changes the registry order. The target is the Host Workspace id of a
+  Folder that is still in the accepted ready view: a lost proof or a vanished
+  Folder retires the page and dispatches nothing, while an unrelated Session
+  archive/pin or another Folder's upsert (which only bumps the root revision)
+  never drops a legitimate edit; a late event from a retired page is refused by
+  the page/seat identity, not by the root revision. Rename edits the raw
+  official title in the same-lease editor (the Host trims and refuses a
+  duplicate; a refusal keeps the edit) and returns to Browse on success. Move
+  is ONE official `insertBefore` per gesture with the anchor captured from
+  that same order (an external reorder that changed the neighbour relation
+  refuses the move rather than re-anchoring it); success keeps the menu and
+  re-derives both directions from the real accepted order, and a follow that
+  lands after the ACK is NOT busy: the ACK already proved the write, so
+  Back/Close stays legal (ending the wait without touching it) and only a
+  second Move waits until the observation presents the order or loses the
+  target. Remove opens the explicit danger page
+  (`Removes the registration, not files or sessions.` / `Does not stop running
+  tasks.`) with Cancel as the default; the Remove row exists only while the
+  whole decision fits the frame. A proved delete ACK revokes the exact
+  next-create selection through the same Client-root owner even after the page
+  closed; an unknown outcome never claims a deletion and is never retried. A
+  dispatched Folder write holds the same reload gate the queue writes use until
+  its official settlement only. Up/Down only move the highlight; `r`/`u`/`d`/`x`
+  commit only a row the frame really painted; a row click only highlights and
+  `Select [Enter]` commits a painted row through the same sink. The Folder
+  Rename editor is the SAME one-lease title editor as the selected-Session
+  Rename (one Input, cursor, painted-Save admission and Back/Cancel ladder);
+  only the verb, admission and hint differ.
+  `F4` opens the same-lease View Options page: three non-selectable group
+  headings (Group, Sort, Archived) over their eight typed candidate rows, with
+  exactly one current value per group and ONE cursor. A selection applies
+  exactly that ONE field immediately and returns to the same Browse/Search
+  context; Back applies nothing, and there is no Save/Apply step or Host write.
+  A short body windows the same grouped page, keeps every candidate
+  keyboard/wheel-reachable and keeps a real Back. Archive first performs a
+  normal write; only the Host's typed active refusal offers the explicit
+  Stop-and-Archive page, which defaults to Cancel and shows the real activity,
+  the queued-input risk and the retained history. A successful archive notice
+  distinguishes the durable archive from the requested stop, and no outcome is
+  reported as quiesced.
+- **An archived current Session keeps its exact owner until a proved exit.**
+  The same synchronous admission fence refuses NEW writes and answers before
+  the human commit. A committed Question/Approval decision is never refused
+  afterwards: its real outcome is preserved, and the official invocation is
+  never settled as cancelled. A confirmed Stop-and-Archive is a FINAL
+  admission: it re-reads the exact current target at the later dispatch, so
+  the earlier danger page's registry revision alone can never authorize a
+  stale stop. Direct keeps the exact restricted owner/handle/generation and
+  never auto-detaches, and its ACTUAL current-Session Archive action is
+  unavailable with the truthful
+  `Leave the current session before archiving (Direct mode)` notice; an
+  external archive paints one posture notice (`Archived · resolve draft`
+  otherwise `Archived · resolve`). Remote publishes the ordinary live→none
+  from the confirmed archive fact through the existing transition gate and
+  commit order: it freezes NEW writers and drains the writers already admitted
+  through the barrier, but does not wait for drafts, forwarded forms, pending
+  queue state or an outer submission aggregate. The ordinary commit drops the
+  outgoing renderer draft, commits an empty sessionless presentation (PiTUI
+  main draft retained; TSP committed clear), retires the replaced live surface
+  and its scoped catalog claims, and releases this Client's exact reference
+  once with zero Host stop. A stale owner or newer generation is never
+  touched, and Unarchive affects only the still-exact same owner.
 - **The Inspector is ONE read-only reading of the SAME admitted target.** The
   wide/mid right pane is a PASSIVE compact Overview of the same selected id;
   `F2` (the painted `Inspect [F2]` verb) opens the SAME id's full-width complete
@@ -535,9 +714,11 @@ is not a fallback. TSP keeps its own native Presenter over the same owner (see
   expands or writes. The leased root consumes every wheel, so an inert wheel never scrolls
   the background Transcript; a real navigation hit retires an old press while
   an inert wheel leaves a legal press intact.
-- **One lifecycle.** Each open keeps exactly one Workspace follow, one roster
-  read owner, one incremental Activity observation and one fullscreen lease. The
-  close path aborts list/search, disposes the observation and the follow once,
+- **One lifecycle.** The Client-root archive/membership observation outlives an
+  open; each open borrows its snapshot through ONE subscription and keeps
+  exactly one roster read owner, one incremental Activity observation and one
+  fullscreen lease. The close path aborts list/search, releases that
+  subscription (never the root follow), disposes the Activity observation once,
   stops the screen once and restores the return surface once; a late result from
   any source can never paint into a newer open. An Activity update never moves
   the cursor to another Session: the selection is preserved by Session id and
@@ -545,8 +726,9 @@ is not a fallback. TSP keeps its own native Presenter over the same owner (see
   row while the groups and statuses repaint truthfully.
 
 Authority: `TuiApp.openSessionWorkspace` + `SessionWorkspacePanel`,
-`projectPiTuiWorkspaceTree` (the ONE PiTUI action-row adapter over the shared
-visible tree), `buildSessionWorkspaceView` (the ONE pure classifier),
+`SessionBrowserViewOwner`, `projectPiTuiWorkspaceTree` (the ONE PiTUI action-row
+adapter over the shared visible tree), `buildSessionWorkspaceView` (the ONE
+pure classifier),
 `SessionBrowserReadOwner`, `SessionWorkspaceFactsPort` and the Client-root
 forwarded-answer eligibility view; sink: the leased fullscreen screen.
 

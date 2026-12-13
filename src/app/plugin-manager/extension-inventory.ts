@@ -223,15 +223,15 @@ export function observeTuiExtensions(
     .sort((left, right) => left.owner < right.owner ? -1 : left.owner > right.owner ? 1 : 0)
     .map(entry => {
       const entryId = entryIds?.get(entry.owner)
-      return Object.freeze({
+      return {
         owner: entry.owner,
         ...(entryId === undefined ? {} : { entryId }),
-        contributionKinds: Object.freeze([...entry.kinds].sort()),
+        contributionKinds: [...entry.kinds].sort(),
         contributionCount: entry.count,
         health: entry.failed === 0 ? 'active' as const : entry.active === 0 ? 'failed' as const : 'mixed' as const,
         usesAdvancedCapability: entry.advanced,
         usesUnstableCapability: entry.unstable,
-      })
+      }
     })
 }
 

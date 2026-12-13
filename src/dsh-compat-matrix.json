@@ -3,7 +3,7 @@
     "The single source of truth for the DSH Harness / dsh-pi-tui compatibility matrix.",
     "One `matrix` row = one DSH range and the TUI line that is compatible with it;",
     "`dshFrom` is the inclusive lower bound and the next row's `dshFrom` is the exclusive",
-    "upper bound, so the rows are contiguous by construction. A row without `tui` has no",
+    "upper bound; the current (last) row ends at current.dshBefore. A row without `tui` has no",
     "released compatible TUI (the runtime notice offers the upgrade only). `versions`",
     "lists the published DSH versions the row covers, oldest first. Historical rows name",
     "PUBLISHED TUI identities; the row covering the current target may instead name the",
@@ -19,19 +19,20 @@
     "must stay independently derived. Consumed by src/startup.ts (inlined by the bundler)",
     "and, through scripts/lib/dsh-compat.mjs, by the release tooling and the",
     "release-notes tests.",
-    "package.json restates the newest row's `dshFrom` as `engines.dsh` `>=<dshFrom>`; DSH",
+    "package.json restates the newest row's `dshFrom` and current.dshBefore as engines.dsh; DSH",
     "prefers that field over the DSH peer ranges and only falls back to the peers when it",
-    "is absent, so the peers keep the npm-level fallback in sync with the same floor",
+    "is absent, so the peers keep the npm-level fallback in sync with the same window",
     "rather than defining a second one. Upstream matches `engines.dsh` with prereleases",
     "included, which is broader than npm's peer prerelease-tuple rule; an equal range does",
     "not by itself qualify every such prerelease."
   ],
   "current": {
-    "since": "0.5.9",
-    "requires": "DeepSeek Harness 0.2.2-rc.3 or later",
+    "since": "0.6.0",
+    "dshBefore": "0.2.3-0",
+    "requires": "DeepSeek Harness >=0.2.2-rc.3 <0.2.3-0",
     "upgradeDsh": "0.2.2-rc.5",
     "upgradeCommand": "npm install -g --allow-scripts=@deepseek-ai/dsh-subprocess-local,koffi,node-pty @deepseek-ai/dsh@0.2.2-rc.5",
-    "guidance": "The 0.5.9 release requires DeepSeek Harness 0.2.2-rc.3 or later; this checkout validates that runtime floor and targets 0.2.2-rc.5 (validated pairing; on Hosts older than rc.5 the automatic web-search routing decision may differ). The previous 0.2.2-rc.2 and 0.2.2-rc.1 pairings are no longer claimed by this release, so finish in-flight turns and background jobs before upgrading. See README.en.md for the DSH/TUI pairing table, and docs/guides/dsh-compatibility.md for compatibility/recovery rules."
+    "guidance": "The 0.6.0 release requires DeepSeek Harness >=0.2.2-rc.3 <0.2.3-0; this checkout validates that runtime floor and targets 0.2.2-rc.5 (validated pairing; on Hosts older than rc.5 the automatic web-search routing decision may differ). The previous 0.2.2-rc.2 and 0.2.2-rc.1 pairings are no longer claimed by this release, so finish in-flight turns and background jobs before upgrading. See README.en.md for the DSH/TUI pairing table, and docs/guides/dsh-compatibility.md for compatibility/recovery rules."
   },
   "floor": {
     "below": "0.1.0-rc.8",
@@ -179,7 +180,7 @@
     },
     {
       "dshFrom": "0.2.2-rc.3",
-      "tui": "0.5.9",
+      "tui": "0.6.0",
       "versions": [
         "0.2.2-rc.3",
         "0.2.2-rc.4",

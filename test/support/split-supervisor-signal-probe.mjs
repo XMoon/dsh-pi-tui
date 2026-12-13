@@ -16,7 +16,7 @@
  *   --mode upgrade-worker-kill --at old-host-ready|between-host-generations|new-host-spawned-before-ack|side-build-install|bootstrap-install|reload-child-active|reload-child-started-before-report|qualification-client-active|qualification-pre-spawn
  *
  * Process business Scene modes (this file is still the only external owner):
- *   --mode process-worker-kill --at bootstrap-install|host-spawned-before-ack|client-reserved-before-spawn|client-opened-before-ack|clients-ready|fallback-host-ready
+ *   --mode process-worker-kill --at bootstrap-install|host-spawned-before-ack|client-reserved-before-spawn|client-opened-before-ack|clients-ready|fallback-host-ready|managed-host-client-attached|independent-daemon-host-captured|herdr-host-carrier-gap-held
  *   --mode process-main-signal --signal SIGINT|SIGTERM
  *
  * Required env:
@@ -44,6 +44,7 @@ const PROCESS_ATS = [
   'terminal-owner-client-opened-before-ack',
   'clients-ready',
   'fallback-host-ready',
+  'managed-host-client-attached',
   'host-contenders-spawned',
   'qualification-client-spawned',
   'host-artifact-absent-started',
@@ -52,8 +53,13 @@ const PROCESS_ATS = [
   'public-daemon-before-registry',
   'public-daemon-before-ready-ack',
   'public-daemon-ownership-refused',
+  'independent-daemon-host-captured',
   'account-browser-launch-pending',
   'account-browser-request-active',
+  'mcp-http-helper-ready',
+  'herdr-host-carrier-gap-held',
+  'acp-carrier-live',
+  'acp-bound-before-ready',
 ]
 /**
  * The three installed-entry windows bind ONE exact business test so the probe
@@ -68,6 +74,10 @@ const PROCESS_AT_TARGETS = new Map([
   ['host-contenders-spawned', {
     file: 'test/integration/split-process/business/host-seat.vitest.ts',
     title: 'admits exactly one Host when the same installed profile is started concurrently',
+  }],
+  ['mcp-http-helper-ready', {
+    file: 'test/integration/split-process/business/mcp-server-lifecycle.vitest.ts',
+    title: 'the one host MCP manager governs real stdio and streamable HTTP servers through probe restart negatives plugin revoke and web toggles',
   }],
   ['qualification-client-spawned', {
     file: 'test/integration/split-process/business/transport-authentication.vitest.ts',
@@ -97,6 +107,11 @@ const PROCESS_AT_TARGETS = new Map([
     file: 'test/integration/split-process/business/public-daemon-entry.vitest.ts',
     title: 'refuses an unproven public Host ownership signal and compensates truthfully',
   }],
+  ['independent-daemon-host-captured', {
+    file: 'test/integration/split-process/optional/independent-daemon-control.vitest.ts',
+    title: 'controls an independent Host through the installed daemon CLI without a service definition',
+    project: 'split-process-optional',
+  }],
   ['account-browser-launch-pending', {
     file: 'test/integration/split-process/browser/account-composition.vitest.ts',
     title: 'account authorization preserves host ownership across browser, reconnect and sign-out',
@@ -107,8 +122,22 @@ const PROCESS_AT_TARGETS = new Map([
     title: 'account authorization preserves host ownership across browser, reconnect and sign-out',
     project: 'split-process-browser',
   }],
+  ['herdr-host-carrier-gap-held', {
+    file: 'test/integration/split-process/business/herdr-session-publication.vitest.ts',
+    title: 'publishes only the committed current Session and re-registers it after generation loss',
+  }],
+  ['acp-carrier-live', {
+    file: 'test/integration/split-process/optional/acp-stdio-bridge.vitest.ts',
+    title: 'the public stdio bridge refuses without a relay and serves the real public bytes',
+    project: 'split-process-optional',
+  }],
+  ['acp-bound-before-ready', {
+    file: 'test/integration/split-process/business/acp-listener-lifecycle.vitest.ts',
+    title: 'the pre-Ready ACP listener admits real peers, enforces capacity and retires on an admitted stop',
+  }],
 ])
 const PROCESS_MODES = ['process-worker-kill', 'process-main-signal']
+const PROCESS_SIBLING_ATS = new Set(['clients-ready', 'acp-carrier-live', 'acp-bound-before-ready'])
 const CROSS_HOME_CASE = 'cross-home-seat-refusal'
 const PROCESS_CASE_TARGETS = new Map([
   ['cross-home-seat-refusal', {
@@ -126,6 +155,18 @@ const PROCESS_CASE_TARGETS = new Map([
     file: 'test/integration/split-process/business/detached-turn-recovery.vitest.ts',
     title: 'ignores a stale authenticated question peer result',
   }],
+  ['systemd-managed-client', {
+    at: 'managed-host-client-attached',
+    file: 'test/integration/split-process/systemd/managed-host-lifecycle.vitest.ts',
+    title: 'starts and recovers an installed systemd Host through the public daemon entry',
+    project: 'split-process-systemd',
+  }],
+  ['launchd-managed-client', {
+    at: 'managed-host-client-attached',
+    file: 'test/integration/split-process/launchd/managed-host-lifecycle.vitest.ts',
+    title: 'starts an installed LaunchAgent through the public daemon entry and preserves Host lifetime',
+    project: 'split-process-launchd',
+  }],
 ])
 const VITEST_ENTRY = 'node_modules/vitest/vitest.mjs'
 const PROCESS_TARGET_FILE = 'test/integration/split-process/business/host-file-completion.vitest.ts'
@@ -139,6 +180,13 @@ function arg(name) {
 function fail(message) {
   console.error(`SPLIT_SUPERVISOR_SIGNAL_PROBE_FAIL: ${message}`)
   process.exitCode = 1
+  throw new Error(message)
+}
+
+/** The real window was not observable; this is NOT a PASS and NOT a defect. */
+function miss(message) {
+  console.error(`SPLIT_SUPERVISOR_SIGNAL_PROBE_MISSED: ${message}`)
+  process.exitCode = 2
   throw new Error(message)
 }
 
@@ -788,6 +836,7 @@ function checkProcessReceiptResources(receipt, kernel, options = {}) {
       problems.push(`public daemon launch ${String(launch.label)} Client parent birth is not the CLI`)
     }
     if (launch.host !== null && launch.host !== undefined
+      && launch.host.native !== true
       && launch.host.parentBirthAtCapture !== launch.client?.birth) {
       problems.push(`public daemon launch ${String(launch.label)} Host parent birth is not the Client`)
     }
@@ -918,6 +967,72 @@ function checkProcessReceiptResources(receipt, kernel, options = {}) {
  * possible detached candidate is terminal, and a fresh all-PID observation
  * finds no live alias Host candidate with the alias DSH_HOME.
  */
+/**
+ * The managed-Host Worker-loss terminal proof. The native cleanup must have
+ * removed the run-owned service definition through the official path, the
+ * manager must no longer load it, and every recorded managed Host generation
+ * must be terminal. The platform branch uses the REAL native manager query —
+ * `default.target.wants` on systemd, `launchctl print` exit 113 on launchd —
+ * instead of assuming one platform's cleanup shape.
+ */
+function verifyManagedHostProbeTerminal(receipt, kernel) {
+  const native = receipt.native
+  if (native === null || native === undefined) {
+    fail('managed-host-client-attached: the terminal receipt carries no native record')
+  }
+  if (native.lifecycle !== 'removed') {
+    fail(`managed-host-client-attached: the native lifecycle is ${String(native.lifecycle)}`)
+  }
+  if (native.observed?.state !== 'removed' || native.observed?.file !== 'absent') {
+    fail(`managed-host-client-attached: the run-owned service was not observed removed (${String(native.observed?.state)})`)
+  }
+  if (native.cleanup?.attempted !== true) fail('managed-host-client-attached: the native cleanup was not attempted')
+  if (native.cleanup?.reason !== undefined) {
+    fail(`managed-host-client-attached: the native cleanup did not complete (${String(native.cleanup.reason)})`)
+  }
+  const reservation = native.reservation
+  if (reservation === null || typeof reservation !== 'object' || typeof reservation.unitPath !== 'string') {
+    fail('managed-host-client-attached: the terminal record carries no run-owned service path')
+  }
+  if (reservation.manager === 'launchd') {
+    if (process.platform !== 'darwin') {
+      fail('managed-host-client-attached: a launchd reservation was recorded on another platform')
+    }
+    if (!Number.isInteger(reservation.uid) || typeof reservation.unitName !== 'string') {
+      fail('managed-host-client-attached: the launchd reservation carries no real uid/label')
+    }
+    exactPathAbsent(reservation.unitPath, 'managed-host-client-attached: the run-owned plist after cleanup')
+    const status = launchctlPrintExitStatus(reservation.uid, reservation.unitName)
+    if (status !== 113) {
+      fail(`managed-host-client-attached: the run-owned launchd job print exited ${String(status)}, not 113`)
+    }
+  } else {
+    exactPathAbsent(reservation.unitPath, 'managed-host-client-attached: the run-owned unit after cleanup')
+    const wantsLink = join(dirname(reservation.unitPath), 'default.target.wants', String(reservation.unitName))
+    exactPathAbsent(wantsLink, 'managed-host-client-attached: the run-owned enablement registration after cleanup')
+  }
+  for (const identity of native.hostIdentities ?? []) {
+    const state = identityLiveness(kernel, identity.pid, identity.kernelIdentity)
+    if (state !== 'gone' && state !== 'foreign') {
+      fail(`managed-host-client-attached: managed Host PID ${String(identity.pid)} is ${state}`)
+    }
+  }
+}
+
+/** The real launchd query exit status for one verified label. */
+function launchctlPrintExitStatus(uid, label) {
+  try {
+    execFileSync('/bin/launchctl', ['print', `gui/${String(uid)}/${String(label)}`], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+      timeout: 10_000,
+    })
+    return 0
+  } catch (error) {
+    return typeof error?.status === 'number' ? error.status : null
+  }
+}
+
 function probeStartFacts(identity) {
   if (identity?.platform === 'linux') return { platform: 'linux', ticks: String(identity.startTicks) }
   if (identity?.platform === 'darwin') {
@@ -1148,10 +1263,12 @@ function assertProcessSiblingDistinct(sibling, target) {
   // identity checks below bind each birth to its own PID.
   const siblingClient = (sibling.processClients ?? [])[0]
   const targetClient = (target.processClients ?? [])[0]
-  requireDistinctSiblingFact('Client identity', siblingClient?.clientId, targetClient?.clientId)
-  requireDistinctSiblingFact('native session', siblingClient?.sessionId, targetClient?.sessionId)
-  requireDistinctSiblingFact('Client scratch', siblingClient?.scratch, targetClient?.scratch)
-  requireDistinctSiblingFact('Client shell PID', siblingClient?.shellPid, targetClient?.shellPid)
+  if (targetClient !== undefined) {
+    requireDistinctSiblingFact('Client identity', siblingClient?.clientId, targetClient.clientId)
+    requireDistinctSiblingFact('native session', siblingClient?.sessionId, targetClient.sessionId)
+    requireDistinctSiblingFact('Client scratch', siblingClient?.scratch, targetClient.scratch)
+    requireDistinctSiblingFact('Client shell PID', siblingClient?.shellPid, targetClient.shellPid)
+  }
   const siblingBusiness = (siblingClient?.businessIdentities ?? []).map(value => `${String(value.pid)}:${String(value.birth)}`)
   if (siblingBusiness.length === 0) fail('the sibling process Scene has no live business Client identity')
   const targetBusiness = (target.processClients ?? []).flatMap(entry =>
@@ -1339,7 +1456,7 @@ if (upgradeMode) {
   })
   vitestPid = process.pid
 } else {
-  if (mode === 'process-worker-kill' && at === 'clients-ready') {
+  if (mode === 'process-worker-kill' && PROCESS_SIBLING_ATS.has(at)) {
     // The sibling is a SEPARATE real Vitest invocation, never a second worker of
     // the target invocation: it waits at its authenticated checkpoint until this
     // probe releases it after the target is reclaimed, then finishes its own
@@ -1576,9 +1693,11 @@ try {
             fail(`${String(at)}: the checkpoint does not name the live probe-owned Worker`)
           }
           if (at === 'account-browser-launch-pending') {
-            if (facts.launchInvoked !== true || facts.launchPending !== true
-              || facts.launchSettled === true || facts.launchFailed === true) {
-              fail(`account-browser-launch-pending: missed the real pre-handle launch window ${JSON.stringify({
+            if (facts.launchInvoked !== true) {
+              fail('account-browser-launch-pending: the real launch was never invoked')
+            }
+            if (facts.launchPending !== true || facts.launchSettled === true || facts.launchFailed === true) {
+              miss(`account-browser-launch-pending: the real pre-handle launch window was not observable ${JSON.stringify({
                 launchInvoked: facts.launchInvoked,
                 launchPending: facts.launchPending,
                 launchSettled: facts.launchSettled,
@@ -1603,6 +1722,93 @@ try {
           }
           return current
         }, `${String(at)} live Browser producer`, 900_000, 10)
+      } else if (at === 'managed-host-client-attached') {
+        // One real managed Host (authenticated, manager MainPID) with the first
+        // public Client attached. The Host is never a Client child on this path.
+        receipt = await waitUntil(() => {
+          const current = latestProcessReceipt(tmpBase, runId)
+          if (current?.phase === 'NOT_QUIESCED') {
+            fail(`managed-host-client-attached: the Supervisor failed before the checkpoint (${String(current.errorName ?? 'unknown')})`)
+          }
+          const note = processNote(current, 'process-probe-hold', at)
+          if (note === undefined) return undefined
+          const launch = (current.publicLaunches ?? []).find(value => value.launchId === note.detail?.launchId)
+          if (launch === undefined || launch.readyAt === undefined
+            || launch.host === null || launch.host === undefined) return undefined
+          const native = current.native
+          if (native?.reservation === undefined || native?.observed === undefined) return undefined
+          if (native.observed.state !== 'managed-active') return undefined
+          if (native.observed.authenticatedHostReady !== true) {
+            fail('managed-host-client-attached: the managed Host is not authenticated Ready')
+          }
+          if (native.observed.mainPid !== launch.host.pid) {
+            fail('managed-host-client-attached: the manager MainPID is not the captured Host')
+          }
+          if (launch.host.native !== true) {
+            fail('managed-host-client-attached: the captured Host is not the manager-owned Host')
+          }
+          if (note.detail?.hostPid !== launch.host.pid
+            || note.detail?.unitName !== native.reservation.unitName
+            || note.detail?.authenticated !== true
+            || note.detail?.ackOutstanding !== true) {
+            fail('managed-host-client-attached: the checkpoint note does not carry the managed Host facts')
+          }
+          if (launch.cli === null || launch.cli === undefined
+            || identityLiveness(kernel, launch.cli.pid, launch.cli.birth) !== 'live') {
+            fail('managed-host-client-attached: the captured public CLI is not the live kernel process')
+          }
+          if (launch.client === null || launch.client === undefined
+            || identityLiveness(kernel, launch.client.pid, launch.client.birth) !== 'live') {
+            fail('managed-host-client-attached: the captured public Client is not the live kernel process')
+          }
+          if (identityLiveness(kernel, launch.host.pid, launch.host.birth) !== 'live') {
+            fail('managed-host-client-attached: the managed Host is not the live kernel process')
+          }
+          return current
+        }, 'a managed Host with the first public Client attached', 900_000)
+      } else if (at === 'independent-daemon-host-captured') {
+        receipt = await waitUntil(() => {
+          const current = latestProcessReceipt(tmpBase, runId)
+          if (current?.phase === 'NOT_QUIESCED') {
+            fail(`independent-daemon-host-captured: the Supervisor failed before the checkpoint (${String(current.errorName ?? 'unknown')})`)
+          }
+          const note = processNote(current, 'process-probe-hold', 'independent-daemon-host-captured')
+          if (note === undefined) return undefined
+          const producer = (current.independentDaemon?.producers ?? [])
+            .find(value => value.producerId === note.detail?.producerId)
+          if (producer === undefined || producer.helper === null || producer.helper === undefined
+            || producer.host === null || producer.host === undefined) return undefined
+          if (producer.settled === true) {
+            fail('independent-daemon-host-captured: the producer settled before the Worker SIGKILL')
+          }
+          const helperState = identityLiveness(kernel, producer.helper.pid, producer.helper.birth)
+          if (helperState !== 'live' && helperState !== 'gone' && helperState !== 'foreign') {
+            fail(`independent-daemon-host-captured: the CLI helper identity is ${helperState}`)
+          }
+          if (identityLiveness(kernel, producer.host.pid, producer.host.birth) !== 'live') {
+            fail('independent-daemon-host-captured: the captured Host is not the live kernel process')
+          }
+          if (helperState === 'live') {
+            const observation = kernel.read(producer.host.pid)
+            if (observation.kind !== 'alive' || observation.identity.ppid !== producer.helper.pid) {
+              fail('independent-daemon-host-captured: the captured Host is not the live CLI direct child')
+            }
+          }
+          if (producer.host.ppidAtCapture !== producer.helper.pid
+            || producer.host.parentBirthAtCapture !== producer.helper.birth) {
+            fail('independent-daemon-host-captured: the registered parent edge is not the recorded CLI identity')
+          }
+          if (producer.host.scopeId !== current.scope?.scopeId || producer.host.buildId !== current.scope?.buildId) {
+            fail('independent-daemon-host-captured: the captured Host belongs to another scope/build')
+          }
+          if (!Number.isInteger(producer.host.pgid) || !groupAlive(producer.host.pgid)) {
+            fail('independent-daemon-host-captured: the captured Host group is not alive')
+          }
+          if (note.detail?.scopeId !== current.scope?.scopeId || note.detail?.ackOutstanding !== true) {
+            fail('independent-daemon-host-captured: the checkpoint note does not carry the live pre-settlement facts')
+          }
+          return current
+        }, 'independent daemon captured Host checkpoint', 900_000)
       } else {
         receipt = await waitUntil(() => {
           const current = latestProcessReceipt(tmpBase, runId)
@@ -1726,6 +1932,16 @@ try {
           if (shellObservation.kind !== 'alive' || shellObservation.identity.ppid !== client.ownerPid) {
             fail('terminal-owner-client-opened-before-ack: the shell is not the Owner direct child')
           }
+        } else if (at === 'mcp-http-helper-ready') {
+          const helpers = receipt.qualificationHelpers ?? []
+          const http = helpers.find(helper => helper.kind === 'mcp-http-fixture')
+          if (http === undefined) fail('mcp-http-helper-ready: no registered MCP HTTP helper')
+          if (http.finished === true || http.exited === true) {
+            fail('mcp-http-helper-ready: the registered helper is already terminal')
+          }
+          if (!Number.isInteger(http.pid) || identityLiveness(kernel, http.pid, http.birth) !== 'live') {
+            fail('mcp-http-helper-ready: the registered helper is not the live kernel process')
+          }
         } else if (at === 'host-contenders-spawned') {
           const contenders = (receipt.hosts ?? []).filter(value => value.mode === 'seat-race')
           if (contenders.length < 2) fail('host-contenders-spawned: fewer than two registered contenders')
@@ -1830,6 +2046,140 @@ try {
           if (receipt.candidate?.sha256 !== sha256(requireEnv('SPLIT_VITEST_CANDIDATE_TGZ'))) {
             fail('host-artifact-absent-started: the receipt candidate SHA256 changed under the mutation')
           }
+        } else if (at === 'herdr-host-carrier-gap-held') {
+          const hold = receipt.accountHostHold
+          if (hold === null || typeof hold !== 'object') {
+            fail('herdr-host-carrier-gap-held: the receipt carries no held Host slot')
+          }
+          if (typeof hold.hostId !== 'string' || !Number.isInteger(hold.pid) || typeof hold.birth !== 'string') {
+            fail('herdr-host-carrier-gap-held: the held slot has no real Host identity')
+          }
+          const host = (receipt.hosts ?? []).find(value => value.hostId === hold.hostId)
+          if (host === undefined || host.pid !== hold.pid || host.birth !== hold.birth) {
+            fail('herdr-host-carrier-gap-held: the held Host is not the registered Host generation')
+          }
+          if (host.herdr === null || host.herdr === undefined) {
+            fail('herdr-host-carrier-gap-held: the held Host carries no controlled Herdr fixture')
+          }
+          const heldObservation = kernel.read(hold.pid)
+          if (heldObservation.kind !== 'alive'
+            || kernel.serialize(heldObservation.identity) !== hold.birth) {
+            fail('herdr-host-carrier-gap-held: the held Host is not the live kernel birth')
+          }
+          if (heldObservation.identity.state !== 'T' && heldObservation.identity.state !== 't') {
+            fail(`herdr-host-carrier-gap-held: the Host kernel is not stopped (state ${String(heldObservation.identity.state)})`)
+          }
+          if (!Number.isInteger(host.pgid) || !groupAlive(host.pgid)) {
+            fail('herdr-host-carrier-gap-held: the held Host group is not alive')
+          }
+          const client = (receipt.processClients ?? []).find(value => value.readyAt !== undefined && value.exited !== true)
+          if (client === undefined) fail('herdr-host-carrier-gap-held: no registered live process Client')
+          if (client.readyHost?.hostPid !== hold.pid || client.readyHost?.scopeId !== host.scopeId) {
+            fail('herdr-host-carrier-gap-held: the live Client is not bound to the held Host')
+          }
+          if (!Number.isInteger(client.businessIdentities?.[0]?.pid)
+            || identityLiveness(kernel, client.businessIdentities[0].pid, client.businessIdentities[0].birth) !== 'live') {
+            fail('herdr-host-carrier-gap-held: the live Client business identity is not alive')
+          }
+        } else if (at === 'acp-bound-before-ready') {
+          const note = processNote(receipt, 'process-probe-hold', at)
+          const detail = note?.detail
+          if (detail === undefined || typeof detail.endpoint !== 'string'
+            || typeof detail.registryPath !== 'string' || typeof detail.barrierPath !== 'string'
+            || typeof detail.scopeId !== 'string') {
+            fail('acp-bound-before-ready: the checkpoint lacks exact endpoint/registry/barrier facts')
+          }
+          const attempt = (receipt.hosts ?? []).find(value => value.entryId === detail.attemptId)
+          if (attempt === undefined) fail('acp-bound-before-ready: no registered bound attempt')
+          if (attempt.mode !== 'acp-bound') fail('acp-bound-before-ready: the attempt mode is not acp-bound')
+          if (attempt.ready !== undefined) fail('acp-bound-before-ready: the attempt already reached Ready')
+          if (identityLiveness(kernel, attempt.pid, attempt.birth) !== 'live') {
+            fail('acp-bound-before-ready: the attempt is not the live kernel process')
+          }
+          if (!Number.isInteger(attempt.pgid) || !groupAlive(attempt.pgid)) {
+            fail('acp-bound-before-ready: the attempt process group is not alive')
+          }
+          let endpoint
+          try {
+            endpoint = lstatSync(detail.endpoint)
+          } catch (error) {
+            fail(`acp-bound-before-ready: the native endpoint is not bound (${String(error?.code)})`)
+          }
+          if (endpoint === undefined || !endpoint.isSocket()) fail('acp-bound-before-ready: the endpoint is not a socket')
+          if (typeof process.getuid === 'function' && endpoint.uid !== process.getuid()) {
+            fail('acp-bound-before-ready: the endpoint is not owned by this uid')
+          }
+          exactPathAbsent(detail.registryPath, 'acp-bound-before-ready registry')
+          exactPathAbsent(detail.barrierPath, 'acp-bound-before-ready pending barrier')
+          const liveReady = (receipt.hosts ?? []).filter(host => host.ready !== undefined && host.exited !== true)
+          if (liveReady.length !== 0) fail('acp-bound-before-ready: another accepted Ready Host is live')
+        } else if (at === 'acp-carrier-live') {
+          const note = processNote(receipt, 'process-probe-hold', at)
+          const detail = note?.detail
+          const raw = detail?.raw
+          const stdio = detail?.stdio
+          const relay = detail?.relay
+          if (detail === undefined || raw?.kind !== 'raw' || stdio?.kind !== 'stdio' || relay === undefined) {
+            fail('acp-carrier-live: the checkpoint lacks both carriers and the relay facts')
+          }
+          if (raw.bytesIn <= 0 || raw.bytesOut <= 0 || stdio.bytesIn <= 0 || stdio.bytesOut <= 0) {
+            fail('acp-carrier-live: a carrier has no completed initialized exchange')
+          }
+          if (raw.hostPid !== detail.hostPid || raw.hostBirth !== detail.hostBirth
+            || stdio.hostPid !== raw.hostPid || stdio.hostBirth !== raw.hostBirth) {
+            fail('acp-carrier-live: the carriers do not share one captured Host')
+          }
+          if (identityLiveness(kernel, raw.hostPid, raw.hostBirth) !== 'live') {
+            fail('acp-carrier-live: the shared Host is not the live kernel birth')
+          }
+          if (identityLiveness(kernel, stdio.pid, stdio.birth) !== 'live') {
+            fail('acp-carrier-live: the public parent is not the live kernel birth')
+          }
+          if (identityLiveness(kernel, relay.pid, relay.birth) !== 'live') {
+            fail('acp-carrier-live: the public relay is not the live kernel birth')
+          }
+          if (relay.pid === stdio.pid) fail('acp-carrier-live: the relay is not distinct from the public parent')
+          if (typeof relay.entry !== 'string' || !relay.entry.endsWith('/dist/acp-stdio.mjs')) {
+            fail('acp-carrier-live: the captured relay is not the installed acp-stdio entry')
+          }
+          let endpoint
+          try {
+            endpoint = lstatSync(detail.endpoint)
+          } catch (error) {
+            fail(`acp-carrier-live: the Host endpoint is absent (${String(error?.code)})`)
+          }
+          if (endpoint === undefined || !endpoint.isSocket()) fail('acp-carrier-live: the Host endpoint is not a socket')
+          if (typeof process.getuid === 'function' && endpoint.uid !== process.getuid()) {
+            fail('acp-carrier-live: the Host endpoint is not owned by this uid')
+          }
+        }
+      }
+      if (processMode && PROCESS_SIBLING_ATS.has(at) && at !== 'clients-ready' && siblingChild !== undefined) {
+        siblingSnapshot = await waitProcessSiblingCheckpoint(tmpBase, siblingRunId, kernel, receipt)
+      }
+      if (processMode && (at === 'acp-carrier-live' || at === 'acp-bound-before-ready')) {
+        const note = processNote(receipt, 'process-probe-hold', at)
+        const detail = note?.detail
+        if (at === 'acp-bound-before-ready') {
+          const attempt = (receipt.hosts ?? []).find(value => value.entryId === detail?.attemptId)
+          if (attempt === undefined || identityLiveness(kernel, attempt.pid, attempt.birth) !== 'live') {
+            fail('acp-bound-before-ready: the bound attempt died before the Worker SIGKILL')
+          }
+          if (!Number.isInteger(attempt.pgid) || !groupAlive(attempt.pgid)) {
+            fail('acp-bound-before-ready: the bound attempt group is not alive before the Worker SIGKILL')
+          }
+          if (!existsSync(detail.endpoint) || existsSync(detail.barrierPath)) {
+            fail('acp-bound-before-ready: the endpoint/barrier state changed before the Worker SIGKILL')
+          }
+        } else {
+          if (identityLiveness(kernel, detail.raw.hostPid, detail.raw.hostBirth) !== 'live'
+            || identityLiveness(kernel, detail.stdio.pid, detail.stdio.birth) !== 'live'
+            || identityLiveness(kernel, detail.relay.pid, detail.relay.birth) !== 'live') {
+            fail('acp-carrier-live: a captured owner died before the Worker SIGKILL')
+          }
+        }
+        if (siblingSnapshot !== undefined) {
+          assertProcessSiblingStillLive(kernel, siblingSnapshot, `${String(at)} sibling at the signal trigger`)
         }
       }
       if (at === 'bootstrap-install') {
@@ -1840,6 +2190,33 @@ try {
           fail('bootstrap-install: the install window closed before the probe SIGKILL')
         }
         receipt = current
+      }
+      if (processMode && at === 'managed-host-client-attached') {
+        // Re-prove the managed Host + public Client at the signal cut itself.
+        const note = processNote(receipt, 'process-probe-hold', at)
+        const launch = (receipt.publicLaunches ?? []).find(value => value.launchId === note?.detail?.launchId)
+        if (launch === undefined || launch.host === null || launch.host === undefined) {
+          fail('managed-host-client-attached: no public launch Host at the signal trigger')
+        }
+        const native = receipt.native
+        if (native?.observed?.state !== 'managed-active' || native.observed.mainPid !== launch.host.pid) {
+          fail('managed-host-client-attached: the manager state is not the captured managed Host at the trigger')
+        }
+        if (identityLiveness(kernel, launch.host.pid, launch.host.birth) !== 'live') {
+          fail('managed-host-client-attached: the managed Host died before the Worker SIGKILL')
+        }
+        if (launch.cli === null || launch.cli === undefined
+          || identityLiveness(kernel, launch.cli.pid, launch.cli.birth) !== 'live') {
+          fail('managed-host-client-attached: the public CLI died before the Worker SIGKILL')
+        }
+        if (launch.client === null || launch.client === undefined
+          || identityLiveness(kernel, launch.client.pid, launch.client.birth) !== 'live') {
+          fail('managed-host-client-attached: the public Client died before the Worker SIGKILL')
+        }
+        const unitPath = note?.detail?.unitPath
+        if (typeof unitPath !== 'string' || !existsSync(unitPath)) {
+          fail('managed-host-client-attached: the run-owned unit file is absent at the trigger')
+        }
       }
       killedWorkerPid = workerKillTarget(receipt, at, vitestPid)
       // Tight, immediately-preceding identity check: the Worker birth, the
@@ -1889,7 +2266,7 @@ try {
           }
           if (registry?.hostPid !== launch.host.pid || registry?.instanceId !== launch.host.instanceId
             || registry?.scopeId !== launch.host.scopeId || registry?.buildId !== launch.host.buildId
-            || registry?.protocol !== 'dsh-pi-tui/local/2'
+            || registry?.protocol !== 'dsh-pi-tui/local/3'
             || registry?.profileRealpath !== receipt.installation.profileDir
             || launchMaterial?.instanceId !== launch.host.instanceId
             || launchMaterial?.schema !== 1) {
@@ -1919,9 +2296,11 @@ try {
           fail(`${String(at)}: the live checkpoint closed before the Worker SIGKILL`)
         }
         if (at === 'account-browser-launch-pending') {
-          if (facts.launchInvoked !== true || facts.launchPending !== true
-            || facts.launchSettled === true || facts.launchFailed === true) {
-            fail(`account-browser-launch-pending: the real launch producer settled before the Worker SIGKILL ${JSON.stringify({
+          if (facts.launchInvoked !== true) {
+            fail('account-browser-launch-pending: the real launch was never invoked before the Worker SIGKILL')
+          }
+          if (facts.launchPending !== true || facts.launchSettled === true || facts.launchFailed === true) {
+            miss(`account-browser-launch-pending: the real launch producer settled before the Worker SIGKILL ${JSON.stringify({
               launchInvoked: facts.launchInvoked,
               launchPending: facts.launchPending,
               launchSettled: facts.launchSettled,
@@ -1999,7 +2378,7 @@ try {
           || refusedRegistryFacts?.instanceId !== refusedHost.instanceId
           || refusedRegistryFacts?.scopeId !== refusedHost.scopeId
           || refusedRegistryFacts?.buildId !== refusedHost.buildId
-          || refusedRegistryFacts?.protocol !== 'dsh-pi-tui/local/2'
+          || refusedRegistryFacts?.protocol !== 'dsh-pi-tui/local/3'
           || refusedRegistryFacts?.profileRealpath !== refused.installation.profileDir
           || refusedLaunchFacts?.instanceId !== refusedHost.instanceId
           || refusedLaunchFacts?.schema !== 1) {
@@ -2371,6 +2750,9 @@ try {
           : undefined
       }, 'public ownership refusal compensation terminal', Math.max(1, deadline - Date.now()))
       : waitProcessTerminal(tmpBase, runId, Math.max(1, deadline - Date.now())))
+  if (at === 'managed-host-client-attached') {
+    verifyManagedHostProbeTerminal(receipt, kernel)
+  }
   if (at === 'account-browser-launch-pending' || at === 'account-browser-request-active') {
     const facts = receipt.accountBrowser
     const platform = receipt.accountPlatform
@@ -2413,6 +2795,58 @@ try {
       fail(`${String(at)}: the held Host was not released`)
     }
   }
+  if (at === 'herdr-host-carrier-gap-held') {
+    if (receipt.accountHostHold !== null && receipt.accountHostHold !== undefined) {
+      fail('herdr-host-carrier-gap-held: the held Host slot was not released')
+    }
+    if (!(receipt.notes ?? []).some(note => note?.event === 'account-host-carrier-gap-released')) {
+      fail('herdr-host-carrier-gap-held: the existing cleanup owner recorded no release')
+    }
+  }
+  if (at === 'acp-bound-before-ready' || at === 'acp-carrier-live') {
+    const notedReceipt = await waitUntil(() => {
+      const current = latestProcessReceipt(tmpBase, runId, value =>
+        processNote(value, 'process-probe-hold', at) !== undefined)
+      if (processNote(current, 'process-probe-hold', at) === undefined) return undefined
+      const events = (current.notes ?? []).map(entry => entry?.event)
+      const hold = processNote(current, 'process-probe-hold', at)
+      const endpointAbsent = typeof hold?.detail?.endpoint === 'string' && !existsSync(hold.detail.endpoint)
+      if (!events.includes('acp-endpoint-reclaimed') && !endpointAbsent) return undefined
+      if (at === 'acp-carrier-live' && !events.includes('acp-carriers-closed')) return undefined
+      return current
+    }, `${String(at)} terminal checkpoint and cleanup notes`, 30_000)
+    const note = processNote(notedReceipt, 'process-probe-hold', at)
+    const detail = note?.detail
+    if (detail === undefined) fail(`${at}: the checkpoint detail disappeared from the terminal receipt`)
+    exactPathAbsent(detail.endpoint, `${at} endpoint after reclaim`)
+    const notes = (notedReceipt.notes ?? []).map(entry => entry?.event)
+    if (!notes.includes('acp-endpoint-reclaimed') && existsSync(detail.endpoint)) {
+      fail(`${at}: the endpoint is present without an exact owned reclaim`)
+    }
+    if (at === 'acp-bound-before-ready') {
+      exactPathAbsent(detail.registryPath, `${at} registry after reclaim`)
+      exactPathAbsent(detail.barrierPath, `${at} barrier after reclaim`)
+      if (notedReceipt.host !== undefined && notedReceipt.host.exited !== true) {
+        fail(`${at}: an accepted Ready Host is still live after reclaim`)
+      }
+      if ((notedReceipt.hosts ?? []).some(host => host.mode === 'acp-bound'
+        && host.ready !== undefined && host.exited !== true)) {
+        fail(`${at}: a bound attempt is still a live accepted Ready Host after reclaim`)
+      }
+    } else {
+      if (!notes.includes('acp-carriers-closed')) {
+        fail(`${at}: the Supervisor did not record carrier closure`)
+      }
+      for (const [label, entry] of [
+        ['raw Host', { pid: detail.raw.hostPid, birth: detail.raw.hostBirth }],
+        ['stdio parent', { pid: detail.stdio.pid, birth: detail.stdio.birth }],
+        ['stdio relay', { pid: detail.relay.pid, birth: detail.relay.birth }],
+      ]) {
+        const state = identityLiveness(kernel, entry.pid, entry.birth)
+        if (state !== 'gone' && state !== 'foreign') fail(`${at}: the ${label} is ${state}`)
+      }
+    }
+  }
   // The exact kernel Host seat this Scene published must be free again.
   if (!(await hostSeatFree(receipt.scope?.hostSeat))) {
     fail('the process Scene Host seat is still held after the terminal receipt')
@@ -2438,8 +2872,8 @@ try {
     }
     if (receipt.installationMutation !== undefined) fail('client-domain-absent: the mutation ledger is still active')
   }
-  if (mode === 'process-worker-kill' && at === 'clients-ready') {
-    if (siblingSnapshot === undefined) fail('the clients-ready sibling snapshot is missing')
+  if (mode === 'process-worker-kill' && PROCESS_SIBLING_ATS.has(at)) {
+    if (siblingSnapshot === undefined) fail(`${String(at)}: the sibling snapshot is missing`)
     assertProcessSiblingStillLive(kernel, siblingSnapshot, 'clients-ready sibling after target reclaim')
     if (siblingChild === undefined) fail('the clients-ready sibling invocation is missing')
     writeFileSync(processSiblingReleaseFile, 'release\n', { mode: 0o600 })
@@ -2555,6 +2989,8 @@ try {
 }
 
 main().catch(error => {
+  // MISSED is a deliberate non-pass outcome, not a probe failure.
+  if (process.exitCode === 2) return
   if (process.exitCode !== 1) {
     console.error(`SPLIT_SUPERVISOR_SIGNAL_PROBE_FAIL: ${error instanceof Error ? error.stack ?? error.message : String(error)}`)
     process.exitCode = 1

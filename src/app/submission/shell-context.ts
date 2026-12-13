@@ -20,6 +20,7 @@ import { cancellationError } from '../../runtime/process/tasks.ts'
 import type { SessionWriter } from '../../runtime/session-writer-port.ts'
 import { TransitionInProgressError } from '../session/operation-barrier.ts'
 import { SessionScopeSupersededError, type LiveSessionScope } from '../session/scope.ts'
+import { SessionArchivedAdmissionError, sessionArchivedAdmissionNotice } from '../session/archive-admission.ts'
 
 export type ShellSubmitOutcome = 'ok' | 'stale' | 'indeterminate'
 
@@ -52,6 +53,12 @@ export async function submitShellResult(deps: ShellSubmitDeps, text: string): Pr
     } catch (error) {
       if (error instanceof TransitionInProgressError) {
         deps.notify(deps.fenceNotice !== undefined ? deps.fenceNotice() : deps.staleNotice(), 'info')
+        return 'stale'
+      }
+      if (error instanceof SessionArchivedAdmissionError) {
+        // SB-3: the shell command was not dispatched; the exact result stays
+        // with the caller and the notice states the archive fact.
+        deps.notify(sessionArchivedAdmissionNotice(error), 'info')
         return 'stale'
       }
       if (error instanceof SessionScopeSupersededError) {

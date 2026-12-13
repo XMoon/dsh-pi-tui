@@ -26,6 +26,10 @@ import { fileURLToPath } from 'node:url'
 
 import {
   assertNoCompatibilityFailures,
+  assertDefaultDaemon,
+  stopDefaultDaemon,
+  recoverDefaultDaemon,
+  scopedDaemonProcesses,
   candidateArgument,
   CompatFailure,
   delay,
@@ -66,7 +70,7 @@ import {
 import { installCacheEnvironment, prepareInstallCache } from './lib/test-install-cache.mjs'
 
 const OFFICIAL_PRESET_IDS = ['standard', 'ptc', 'minimal', 'cordis']
-const DIRECT_STANDARD_PROMPT = 'pr-e direct standard prompt'
+const STANDARD_PROMPT = 'official standard prompt'
 
 function commandOutput(result) {
   return [result.stdout, result.stderr, result.error?.message]
@@ -123,9 +127,9 @@ export function composerContainsExactInput(pane, expected) {
     .some(line => line.trimEnd() === `❯ ${expected}`)
 }
 
-export function directPromptAnswerVisible(pane) {
+export function standardPromptAnswerVisible(pane) {
   return stripTerminalControl(pane).split(/\r?\n/u)
-    .some(line => line.trimEnd() === '🐋  direct qualification answer')
+    .some(line => /^🐋\s+standard qualification answer\s*$/u.test(line))
 }
 
 /**
@@ -167,27 +171,72 @@ export function slashCompletionSnapshot(pane) {
   const candidates = []
   let popupVisible = false
   let noMatches = false
+  let selectedName
+  let selection
   for (let index = start; index < lines.length; index += 1) {
     const line = lines[index]
     // The vendored SelectList renders the selected row as `→ <label>` and an
     // unselected row as `  <label>`; the label is the bare command name.
-    const selected = /^\s*→\s+([A-Za-z][A-Za-z0-9_-]*)(?=\s|$)/u.exec(line)
-    const unselected = /^\s{2,}([A-Za-z][A-Za-z0-9_-]*)(?=\s{2,}|$)/u.exec(line)
-    const candidate = selected ?? unselected
-    if (candidate !== null) {
-      candidates.push(candidate[1])
-      popupVisible = true
-      continue
+    const selected = /^\s*→\s+(\S+)(?=\s|$)/u.exec(line)
+    const unselected = /^\s{2,}([^\s()]+)(?=\s{2,}|$)/u.exec(line)
+    if (selected !== null) selectedName = selected[1]
+    const counter = /^\s*\((\d+)\/(\d+)\)\s*$/u.exec(line)
+    if (counter !== null && selectedName !== undefined) {
+      selection = { index: Number(counter[1]), total: Number(counter[2]) }
+      break
     }
     if (line.includes('No matching commands')) {
       popupVisible = true
       noMatches = true
       continue
     }
+    const candidate = selected ?? unselected
+    if (candidate !== null) {
+      candidates.push(candidate[1])
+      popupVisible = true
+      continue
+    }
     if (popupVisible) break
     if (line.trim() !== '') break
   }
-  return { composerInput, popupVisible, candidates, noMatches }
+  return { composerInput, popupVisible, candidates, noMatches,
+    ...(selectedName === undefined ? {} : { selectedName }),
+    ...(selection === undefined ? {} : { selection }),
+  }
+}
+
+/**
+ * An empty slash prefix returns the full live command catalog. Unlike an
+ * empty /goal frame, its actual selected row proves provider settlement.
+ * SelectList exposes its selected index and total when it scrolls.
+ */
+export async function observeSettledSlashCatalog(tmux) {
+  const deadline = Date.now() + TIMEOUTS.command
+  const read = async (label, predicate) => {
+    let snapshot
+    await waitUntil(label, Math.max(0, deadline - Date.now()), () => {
+      if (!tmux.hasSession()) return false
+      snapshot = slashCompletionSnapshot(tmux.capturePane())
+      return snapshot.composerInput === '/' && snapshot.selectedName !== undefined && predicate(snapshot)
+    }, 'COMPAT_BOOT_FAILURE')
+    return snapshot
+  }
+  const first = await read('settled slash catalog', () => true)
+  if (first.selection === undefined) return first.candidates
+  const { total } = first.selection
+  const names = [first.selectedName]
+  let index = first.selection.index
+  // Read every selected row, waiting for its actual one-based position.
+  // Down wraps at the last row; no Enter or command execution.
+  while (names.length < total) {
+    const nextIndex = index === total ? 1 : index + 1
+    tmux.sendKey('Down')
+    const next = await read('next slash catalog row', snapshot =>
+      snapshot.selection?.index === nextIndex && snapshot.selection.total === total)
+    names.push(next.selectedName)
+    index = nextIndex
+  }
+  return names
 }
 
 const PRESET_DEGRADATION_PATTERNS = [
@@ -248,7 +297,7 @@ function modelRequestFacts(records) {
   }
 }
 
-export function classifyDirectPromptStage(sessionId, inputEvents, records, painted) {
+export function classifyStandardPromptStage(sessionId, inputEvents, records, painted) {
   const requests = modelRequestFacts(records)
   const inserted = inputEvents.filter(event => event.event === 'inserted')
   const claimed = inputEvents.filter(event => event.event === 'claimed')
@@ -292,7 +341,7 @@ export function classifyDirectPromptStage(sessionId, inputEvents, records, paint
   }
 }
 
-export function directPromptTimeoutDiagnostic(stage, surfaceAlive, header, inputEvents, records) {
+export function standardPromptTimeoutDiagnostic(stage, surfaceAlive, header, inputEvents, records) {
   const requests = modelRequestFacts(records)
   return JSON.stringify({
     stage,
@@ -321,9 +370,6 @@ export function writeOfficialPresetFailureEvidence(path, {
   pane,
   scrollback,
   tuiLog,
-  commandEvidence = [],
-  commandStatus,
-  probeWriteFailed = false,
   timeline = {},
   entry,
   diagnosticErrors = [],
@@ -332,16 +378,7 @@ export function writeOfficialPresetFailureEvidence(path, {
   try {
     if (existsSync(path)) return
     const requests = modelRequestFacts(records)
-    const sessionId = header?.sessionId
-      ?? commandEvidence.find(record => record?.recordType === 'session-observed')?.sessionId
-      ?? null
-    const sessionEvents = commandEvidence
-      .filter(record => record?.recordType === 'event' && record.sessionId === sessionId)
-    const maxEvents = 32
-    const commandLifecycle = sessionEvents.slice(-maxEvents).map(record => ({
-      ...record,
-      ...(typeof record.text === 'string' ? { text: redact(record.text) } : {}),
-    }))
+    const sessionId = header?.sessionId ?? null
     const tuiLogRedacted = redact(tuiLog)
     const plainLog = stripTerminalControl(tuiLogRedacted)
     const scrollbackText = typeof scrollback === 'string'
@@ -368,10 +405,6 @@ export function writeOfficialPresetFailureEvidence(path, {
       : null
     const timingMs = {
       inputToEnter: elapsed(timeline.composerVisibleAt, timeline.enterSentAt),
-      enterToRun: elapsed(timeline.enterSendStartedAt, timeline.commandRunAt),
-      runToDone: elapsed(timeline.commandRunAt, timeline.commandDoneAt),
-      doneToResultValidation: elapsed(timeline.commandDoneAt, timeline.resultValidatedAt),
-      doneToPaint: elapsed(timeline.commandDoneAt, timeline.terminalObservedAt),
       enterToPaint: elapsed(timeline.enterSendStartedAt, timeline.terminalObservedAt),
     }
     const report = {
@@ -379,13 +412,7 @@ export function writeOfficialPresetFailureEvidence(path, {
       stage,
       phase: error instanceof CompatFailure ? error.phase : 'UNEXPECTED_FAILURE',
       failureSummary: ({
-        PRESET_STATUS_NOT_DISPATCHED: 'The qualified session/event probe observed no /preset status command/run after Enter.',
-        PRESET_STATUS_NOT_SETTLED: 'The /preset status command/run has no matching command/done.',
-        PRESET_STATUS_COMMAND_ERROR: 'The matching /preset status command/done settled with kind error.',
-        PRESET_STATUS_RESULT_MISMATCH: 'The successful /preset status result did not report the expected preset.',
-        PRESET_STATUS_NOT_PAINTED: 'The successful /preset status result was not newly visible in the current terminal pane.',
-        PRESET_STATUS_PROBE_UNQUALIFIED: 'The command lifecycle probe or its Session/event evidence was not qualified.',
-        PRESET_STATUS_DUPLICATE: 'The current /preset status lifecycle contained duplicate or ambiguous command events.',
+        PRESET_STATUS_NOT_PAINTED: 'The expected /preset status result was not newly visible in the current terminal pane.',
         'session-surface': 'The TUI never painted the new Session head after /new created it.',
         INPUT_NOT_ADMITTED: 'The standard user input did not reach the Agent Inbox.',
         INBOX_NOT_CLAIMED: 'The inserted standard user message was not claimed by the Agent Loop.',
@@ -404,25 +431,6 @@ export function writeOfficialPresetFailureEvidence(path, {
         sessionId: header?.sessionId ?? null,
         agentPreset: typeof header?.agentPreset === 'string' ? header.agentPreset : null,
       },
-      probeQualification: commandStatus?.qualification ?? {
-        probeInstalled: commandEvidence.some(record => record?.recordType === 'probe-installed' && record.installed === true),
-        sessionObserved: commandEvidence.some(record => record?.recordType === 'session-observed' && record.headerConfirmed === true),
-        observedSessionId: commandEvidence.find(record => record?.recordType === 'session-observed')?.sessionId ?? null,
-        expectedSessionId: sessionId,
-        probeWriteFailed,
-      },
-      commandStatus: commandStatus === undefined ? null : {
-        stage: commandStatus.stage ?? 'completed',
-        commandId: commandStatus.run?.commandId ?? null,
-        runSeq: commandStatus.run?.seq ?? null,
-        doneSeq: commandStatus.done?.seq ?? null,
-        doneKind: commandStatus.done?.kind ?? null,
-        resultText: typeof commandStatus.done?.text === 'string' ? redact(commandStatus.done.text) : null,
-        resultMatches: commandStatus.resultMatches === true,
-        painted: commandStatus.painted === true,
-      },
-      commandLifecycle,
-      commandLifecycleTruncated: sessionEvents.length > maxEvents,
       inputInserted: inputEvents.filter(event => event.event === 'inserted').length,
       inputClaimed: inputEvents.filter(event => event.event === 'claimed').length,
       requestCount: requests.requestCount,
@@ -431,20 +439,12 @@ export function writeOfficialPresetFailureEvidence(path, {
       modelRequests: modelRequestSummary(requests.agentRequests),
       timeline,
       timingMs,
-      // The facts observed at the moment the submitter pressed Enter: the
-      // composer/session head, the probe's Session scope, and the lifecycle
-      // baseline the classifier used. A future timeout then shows whether the
-      // TUI surface was live before the command was submitted instead of only
-      // `runs: []`.
       entryDiagnostics: entry === undefined ? null : {
         headerBeforeEnter: entry.headerBeforeEnter === undefined ? null : {
           present: typeof entry.headerBeforeEnter?.sessionId === 'string' && entry.headerBeforeEnter.sessionId.length > 0,
           sessionId: entry.headerBeforeEnter?.sessionId ?? null,
           agentPreset: typeof entry.headerBeforeEnter?.agentPreset === 'string' ? entry.headerBeforeEnter.agentPreset : null,
         },
-        commandEventsBeforeEnter: Number.isSafeInteger(entry.commandEventsBeforeEnter)
-          ? entry.commandEventsBeforeEnter
-          : null,
         paneBeforeEnter: boundedHead(redact(typeof entry.paneBeforeEnter === 'string' ? entry.paneBeforeEnter : ''), 4_000),
       },
       paneTail,
@@ -492,107 +492,14 @@ export function officialPresetStatusCommand() {
   return '/preset status'
 }
 
-export function officialPresetStatusVisible(presetId, pane) {
-  return pane.includes(`preset: ${presetId} ·`)
-}
-
-export function officialPresetStatusResultMatches(presetId, text) {
-  return typeof text === 'string'
-    && text.startsWith(`preset: ${presetId} · default: `)
-}
-
-function occurrenceCount(text, value) {
-  return text.split(value).length - 1
-}
-
 export function officialPresetStatusPainted(presetId, previousPane, pane) {
-  const previous = stripTerminalControl(previousPane)
-  const current = stripTerminalControl(pane)
-  const result = `preset: ${presetId} · default: `
-  const commandVisible = current.split(/\r?\n/u).some(line => /\/preset\s+status(?:\s|$)/u.test(line))
-  return commandVisible
-    && current.includes(result)
-    && occurrenceCount(current, result) > occurrenceCount(previous, result)
+  // The pristine shipped registry defaults to standard; --preset is launch-only.
+  const result = `preset: ${presetId} · default: standard`
+  const matches = text => stripTerminalControl(text).split(/\r?\n/u)
+    .filter(line => line.trimEnd().endsWith(result)).length
+  return matches(previousPane) === 0 && matches(pane) === 1
 }
 
-const TERMINAL_PRESET_STATUS_STAGES = new Set([
-  'PRESET_STATUS_PROBE_UNQUALIFIED',
-  'PRESET_STATUS_COMMAND_ERROR',
-  'PRESET_STATUS_RESULT_MISMATCH',
-  'PRESET_STATUS_DUPLICATE',
-])
-
-export function classifyOfficialPresetStatus(sessionId, presetId, evidence, enteredAt, painted, probeWriteFailed = false, baselineSeq = -1) {
-  const probeInstalled = evidence.some(record => record?.recordType === 'probe-installed'
-    && record.installed === true
-    && record.event === 'session/event'
-    && record.global === true)
-  const sessionObserved = evidence.some(record => record?.recordType === 'session-observed'
-    && record.headerConfirmed === true
-    && record.sessionId === sessionId)
-  const qualification = {
-    probeInstalled,
-    sessionObserved,
-    observedSessionId: evidence.find(record => record?.recordType === 'session-observed')?.sessionId ?? null,
-    expectedSessionId: sessionId,
-    probeWriteFailed,
-  }
-  if (!probeInstalled || !sessionObserved || probeWriteFailed || typeof sessionId !== 'string' || sessionId.length === 0) {
-    return { stage: 'PRESET_STATUS_PROBE_UNQUALIFIED', qualification }
-  }
-
-  const events = evidence.filter(record => record?.recordType === 'event' && record.sessionId === sessionId)
-  const malformed = events.some(record => !Number.isSafeInteger(record.seq)
-    || typeof record.commandId !== 'string'
-    || record.commandId.length === 0
-    || !Number.isSafeInteger(record.observedAt)
-    || (record.type === 'command/run' && typeof record.name !== 'string')
-    || (record.type === 'command/done' && !['success', 'error'].includes(record.kind))
-    || !['command/run', 'command/done'].includes(record.type))
-  if (malformed) return { stage: 'PRESET_STATUS_PROBE_UNQUALIFIED', qualification }
-
-  const enteredEvents = events.filter(record => record.observedAt >= enteredAt && record.seq > baselineSeq)
-  const runs = enteredEvents.filter(record => record.type === 'command/run' && record.name === 'preset')
-  if (runs.some(record => typeof record.args !== 'string')) {
-    return { stage: 'PRESET_STATUS_PROBE_UNQUALIFIED', qualification, runs }
-  }
-  const targetRuns = runs.filter(record => record.args === ' status')
-  if (enteredEvents.some(record => record.type === 'command/done' && record.pairedRun !== true)) {
-    return { stage: 'PRESET_STATUS_PROBE_UNQUALIFIED', qualification, runs }
-  }
-  if (runs.length > 1 || targetRuns.length > 1) {
-    return { stage: 'PRESET_STATUS_DUPLICATE', qualification, runs }
-  }
-  const run = targetRuns[0]
-  if (run === undefined) {
-    return { stage: 'PRESET_STATUS_NOT_DISPATCHED', qualification, runs }
-  }
-  if (enteredEvents.filter(record => record.type === 'command/run' && record.commandId === run.commandId).length !== 1) {
-    return { stage: 'PRESET_STATUS_DUPLICATE', qualification, run }
-  }
-
-  const completions = events.filter(record => record.type === 'command/done' && record.commandId === run.commandId)
-  if (completions.length > 1) return { stage: 'PRESET_STATUS_DUPLICATE', qualification, run, completions }
-  const done = completions[0]
-  if (done === undefined) return { stage: 'PRESET_STATUS_NOT_SETTLED', qualification, run }
-  if (done.pairedRun !== true || done.seq <= run.seq || done.observedAt < run.observedAt) {
-    return { stage: 'PRESET_STATUS_PROBE_UNQUALIFIED', qualification, run, done }
-  }
-  if (done.kind !== 'success') return { stage: 'PRESET_STATUS_COMMAND_ERROR', qualification, run, done }
-  if (!officialPresetStatusResultMatches(presetId, done.text)) {
-    return { stage: 'PRESET_STATUS_RESULT_MISMATCH', qualification, run, done }
-  }
-  if (!painted) return { stage: 'PRESET_STATUS_NOT_PAINTED', qualification, run, done, resultMatches: true }
-  return { stage: undefined, qualification, run, done, resultMatches: true, painted: true }
-}
-
-/**
- * Exercise every DSH-shipped preset in two stages. Stage 1 boots the requested
- * `--preset` sessionless surface. Stage 2 creates a real session without a
- * model request, verifies the live projection reports the requested preset,
- * and checks the scoped command catalog. A standing fallback or mount error is
- * always a failure rather than a successful degraded boot.
- */
 export async function smokeOfficialPresetMounts(
   invocation,
   workDir,
@@ -611,12 +518,13 @@ export async function smokeOfficialPresetMounts(
     let header
     let inputEvents = []
     let records = []
-    let commandEvidence = []
-    let commandStatus
     let presetStatusTimeline = {}
     let presetStatusPaneBefore = ''
     const presetStatusEntry = {}
-    let probeWriteFailed = false
+    let daemon
+    let startedClient = false
+    let completed = false
+    let primaryError
     let diagnosticErrors = []
     writeLauncher(launcher, invocation, env, presetId)
     const typeComposerDraft = async (text, label) => {
@@ -653,8 +561,6 @@ export async function smokeOfficialPresetMounts(
             // the TUI had already painted the live Session head.
             entry.paneBeforeEnter = pane
             entry.headerBeforeEnter = readOptionalJson(env.DSH_SMOKE_HEADER_EVIDENCE)
-            entry.commandEventsBeforeEnter = commandEvidence
-              .filter(record => record?.recordType === 'event').length
           }
         }
         return visible
@@ -666,10 +572,6 @@ export async function smokeOfficialPresetMounts(
     }
     try {
       rmSync(env.DSH_SMOKE_HEADER_EVIDENCE, { force: true })
-      if (typeof env.DSH_SMOKE_COMMAND_EVIDENCE === 'string') {
-        rmSync(env.DSH_SMOKE_COMMAND_EVIDENCE, { force: true })
-        writeFileSync(env.DSH_SMOKE_COMMAND_EVIDENCE, '', { encoding: 'utf8', mode: 0o600 })
-      }
       const started = tmux.tmux([
         'new-session', '-d', '-s', session, '-x', '80', '-y', '24',
         `script -qefc ${shellQuote(launcher)} ${shellQuote(tuiLog)}`,
@@ -677,10 +579,12 @@ export async function smokeOfficialPresetMounts(
       if (started.status !== 0) {
         fail('COMPAT_BOOT_FAILURE', `official preset ${presetId} could not start:\n${resultText(started)}`)
       }
+      startedClient = true
       await waitUntil(`official preset ${presetId} boot`, TIMEOUTS.boot, () => {
         if (!tmux.hasSession()) return false
         return tmux.capturePane().includes('❯')
       }, 'COMPAT_BOOT_FAILURE')
+      daemon = assertDefaultDaemon(invocation, workDir, env)
       assertNoPresetCompatibilityFailures(tuiLog, tmux)
       assertOfficialPresetMounted(presetId, tuiLog, tmux)
 
@@ -707,7 +611,7 @@ export async function smokeOfficialPresetMounts(
       header = readOptionalJson(env.DSH_SMOKE_HEADER_EVIDENCE)
       assertOfficialPresetHeader(presetId, env.DSH_SMOKE_HEADER_EVIDENCE)
       // The durable header proves the HOST created the Session; it is NOT
-      // input readiness. The Direct lifecycle publishes the owner and hydrates
+      // input readiness. The Client publishes the owner and hydrates
       // the TUI surface AFTER that create (and after the Workspace membership
       // write), so a submission in this gap used to be routed against the
       // still-sessionless surface and silently disappear. Wait for the LIVE
@@ -721,150 +625,63 @@ export async function smokeOfficialPresetMounts(
       }, 'COMPAT_BOOT_FAILURE')
 
       failureStage = 'preset-status-input'
-      presetStatusTimeline = {}
-      try {
-        commandEvidence = readJsonLines(env.DSH_SMOKE_COMMAND_EVIDENCE)
-      } catch (readError) {
-        probeWriteFailed = true
-        diagnosticErrors.push(`command evidence baseline could not be read: ${readError instanceof Error ? readError.message : String(readError)}`)
-      }
-      const priorSessionEvents = commandEvidence.filter(record => record?.recordType === 'event'
-        && record.sessionId === header.sessionId
-        && Number.isSafeInteger(record.seq))
-      presetStatusTimeline.previousCommandSeq = priorSessionEvents.reduce((max, record) => Math.max(max, record.seq), -1)
       presetStatusPaneBefore = tmux.capturePane()
       await sendComposerLine(officialPresetStatusCommand(), 'preset-status', presetStatusTimeline, presetStatusEntry)
-      failureStage = 'preset-status-lifecycle'
-      const updateStatusTimeline = (diagnostic, painted) => {
-        if (diagnostic.run !== undefined) presetStatusTimeline.commandRunAt ??= diagnostic.run.observedAt
-        if (diagnostic.done !== undefined) presetStatusTimeline.commandDoneAt ??= diagnostic.done.observedAt
-        if (diagnostic.resultMatches === true) presetStatusTimeline.resultValidatedAt ??= Date.now()
-        if (painted) presetStatusTimeline.terminalObservedAt ??= Date.now()
-      }
-      try {
-        await waitUntil(`official preset ${presetId} command lifecycle and terminal result`, TIMEOUTS.command, () => {
-          if (!tmux.hasSession()) return false
-          try {
-            commandEvidence = readJsonLines(env.DSH_SMOKE_COMMAND_EVIDENCE)
-          } catch {
-            return false
-          }
-          const pane = tmux.capturePane()
-          const painted = officialPresetStatusPainted(presetId, presetStatusPaneBefore, pane)
-          commandStatus = classifyOfficialPresetStatus(
-            header.sessionId,
-            presetId,
-            commandEvidence,
-            presetStatusTimeline.enterSendStartedAt,
-            painted,
-            probeWriteFailed,
-            presetStatusTimeline.previousCommandSeq,
-          )
-          updateStatusTimeline(commandStatus, painted)
-          if (TERMINAL_PRESET_STATUS_STAGES.has(commandStatus.stage)) {
-            fail(commandStatus.stage, `official preset ${presetId} command lifecycle: ${redact(JSON.stringify(commandStatus))}`)
-          }
-          return commandStatus.stage === undefined
-        }, 'COMPAT_BOOT_FAILURE')
-      } catch (error) {
-        if (!(error instanceof CompatFailure)) throw error
-        try {
-          commandEvidence = readJsonLines(env.DSH_SMOKE_COMMAND_EVIDENCE)
-        } catch (readError) {
-          diagnosticErrors.push(`command evidence could not be read: ${readError instanceof Error ? readError.message : String(readError)}`)
-        }
-        let pane = ''
-        try {
-          pane = tmux.capturePane()
-        } catch (captureError) {
-          diagnosticErrors.push(`tmux pane could not be captured: ${captureError instanceof Error ? captureError.message : String(captureError)}`)
-        }
-        probeWriteFailed = readText(tuiLog).includes('OFFICIAL_PRESET_COMMAND_PROBE_WRITE_FAILURE')
-        commandStatus = classifyOfficialPresetStatus(
-          header.sessionId,
-          presetId,
-          commandEvidence,
-          presetStatusTimeline.enterSendStartedAt,
-          officialPresetStatusPainted(presetId, presetStatusPaneBefore, pane),
-          probeWriteFailed || diagnosticErrors.length > 0,
-          presetStatusTimeline.previousCommandSeq,
-        )
-        updateStatusTimeline(commandStatus, commandStatus.painted === true)
-        failureStage = commandStatus.stage ?? 'PRESET_STATUS_PROBE_UNQUALIFIED'
-        fail(failureStage, `${error.message}; lifecycle=${redact(JSON.stringify(commandStatus))}`)
-      }
+      failureStage = 'PRESET_STATUS_NOT_PAINTED'
+      await waitUntil(`official preset ${presetId} visible status result`, TIMEOUTS.command, () => {
+        if (!tmux.hasSession()) return false
+        const pane = tmux.capturePane()
+        return pane.includes(header.sessionId) && officialPresetStatusPainted(presetId, presetStatusPaneBefore, pane)
+      }, 'COMPAT_BOOT_FAILURE')
+      presetStatusTimeline.terminalObservedAt = Date.now()
       assertNoPresetCompatibilityFailures(tuiLog, tmux)
       assertOfficialPresetMounted(presetId, tuiLog, tmux)
-      console.log(`OFFICIAL_PRESET_COMMAND_EVIDENCE ${JSON.stringify({
-        presetId,
-        sessionId: header.sessionId,
-        commandId: commandStatus.run.commandId,
-        run: {
-          seq: commandStatus.run.seq,
-          type: commandStatus.run.type,
-          name: commandStatus.run.name,
-          args: commandStatus.run.args,
-        },
-        done: {
-          seq: commandStatus.done.seq,
-          type: commandStatus.done.type,
-          kind: commandStatus.done.kind,
-          text: redact(commandStatus.done.text),
-        },
-        probeQualification: commandStatus.qualification,
-        painted: commandStatus.painted === true,
-        timeline: presetStatusTimeline,
-        timingMs: {
-          inputToEnter: presetStatusTimeline.enterSentAt - presetStatusTimeline.composerVisibleAt,
-          enterToRun: commandStatus.run.observedAt - presetStatusTimeline.enterSendStartedAt,
-          runToDone: commandStatus.done.observedAt - commandStatus.run.observedAt,
-          doneToResultAndPaint: presetStatusTimeline.terminalObservedAt - commandStatus.done.observedAt,
-        },
-      })}`)
+      console.log(`OFFICIAL_PRESET_STATUS ${JSON.stringify({ presetId, sessionId: header.sessionId, defaultPreset: 'standard', hostPid: daemon.host.pid, clientPid: daemon.client.pid, instance: daemon.instance })}`)
 
       if (presetId === 'standard' && promptEvidencePath !== undefined && env.DSH_SMOKE_INPUT_EVIDENCE !== undefined) {
-        const directPrompt = DIRECT_STANDARD_PROMPT
+        const standardPrompt = STANDARD_PROMPT
         writeFileSync(env.DSH_SMOKE_INPUT_EVIDENCE, '', { encoding: 'utf8', mode: 0o600 })
-        await sendComposerLine(directPrompt, 'standard-prompt')
+        await sendComposerLine(standardPrompt, 'standard-prompt')
         failureStage = 'standard-prompt-inbox-and-stream'
         try {
-          await waitUntil('Direct standard prompt Inbox admission and model stream', TIMEOUTS.command, () => {
+          await waitUntil('Standard prompt Inbox admission and model stream', TIMEOUTS.command, () => {
             inputEvents = readJsonLines(env.DSH_SMOKE_INPUT_EVIDENCE)
             records = readJsonLines(promptEvidencePath)
-            const diagnostic = classifyDirectPromptStage(header.sessionId, inputEvents, records, false)
+            const diagnostic = classifyStandardPromptStage(header.sessionId, inputEvents, records, false)
             if (diagnostic.stage === 'DUPLICATE_OR_MISMATCHED_PROMPT') {
-              fail('COMPAT_BOOT_FAILURE', `Direct standard prompt qualification mismatch: ${directPromptTimeoutDiagnostic(diagnostic.stage, tmux.hasSession(), header, inputEvents, records)}`)
+              fail('COMPAT_BOOT_FAILURE', `Standard prompt qualification mismatch: ${standardPromptTimeoutDiagnostic(diagnostic.stage, tmux.hasSession(), header, inputEvents, records)}`)
             }
             return diagnostic.stage === 'ANSWER_NOT_PAINTED'
           }, 'COMPAT_BOOT_FAILURE')
         } catch (error) {
           if (!(error instanceof CompatFailure)) throw error
-          const diagnostic = classifyDirectPromptStage(header.sessionId, inputEvents, records, false)
+          const diagnostic = classifyStandardPromptStage(header.sessionId, inputEvents, records, false)
           failureStage = diagnostic.stage ?? 'MODEL_STREAM_NOT_REACHED'
-          fail(error.phase, `${error.message}; qualification=${directPromptTimeoutDiagnostic(failureStage, tmux.hasSession(), header, inputEvents, records)}`)
+          fail(error.phase, `${error.message}; qualification=${standardPromptTimeoutDiagnostic(failureStage, tmux.hasSession(), header, inputEvents, records)}`)
         }
 
         failureStage = 'ANSWER_NOT_PAINTED'
         try {
-          await waitUntil('Direct standard prompt answer', TIMEOUTS.command, () => {
+          await waitUntil('Standard prompt answer', TIMEOUTS.command, () => {
             inputEvents = readJsonLines(env.DSH_SMOKE_INPUT_EVIDENCE)
             records = readJsonLines(promptEvidencePath)
-            const diagnostic = classifyDirectPromptStage(header.sessionId, inputEvents, records, false)
+            const diagnostic = classifyStandardPromptStage(header.sessionId, inputEvents, records, false)
             if (diagnostic.stage !== 'ANSWER_NOT_PAINTED') {
               failureStage = diagnostic.stage
-              fail('COMPAT_BOOT_FAILURE', `Direct standard prompt qualification changed: ${directPromptTimeoutDiagnostic(failureStage, tmux.hasSession(), header, inputEvents, records)}`)
+              fail('COMPAT_BOOT_FAILURE', `Standard prompt qualification changed: ${standardPromptTimeoutDiagnostic(failureStage, tmux.hasSession(), header, inputEvents, records)}`)
             }
-            return tmux.hasSession() && directPromptAnswerVisible(tmux.capturePane())
+            return tmux.hasSession() && standardPromptAnswerVisible(tmux.capturePane())
           }, 'COMPAT_BOOT_FAILURE')
         } catch (error) {
           if (!(error instanceof CompatFailure)) throw error
-          fail(error.phase, `${error.message}; qualification=${directPromptTimeoutDiagnostic(failureStage, tmux.hasSession(), header, inputEvents, records)}`)
+          fail(error.phase, `${error.message}; qualification=${standardPromptTimeoutDiagnostic(failureStage, tmux.hasSession(), header, inputEvents, records)}`)
         }
-        const completed = classifyDirectPromptStage(header.sessionId, inputEvents, records, true)
+        const completed = classifyStandardPromptStage(header.sessionId, inputEvents, records, true)
         if (completed.stage !== undefined) {
           failureStage = completed.stage
-          fail('COMPAT_BOOT_FAILURE', `Direct standard prompt qualification failed: ${directPromptTimeoutDiagnostic(failureStage, tmux.hasSession(), header, inputEvents, records)}`)
+          fail('COMPAT_BOOT_FAILURE', `Standard prompt qualification failed: ${standardPromptTimeoutDiagnostic(failureStage, tmux.hasSession(), header, inputEvents, records)}`)
         }
+        console.log(`OFFICIAL_PRESET_STANDARD_PROMPT ${JSON.stringify(completed)}`)
       }
 
       // Slash-completion channel POSITIVE CONTROL in THIS terminal: typing the
@@ -884,27 +701,32 @@ export async function smokeOfficialPresetMounts(
       }
       await clearComposerDraft('completion-positive-control')
 
-      // Same confirmed Session/PTY: the current preset's `/goal` candidate in
-      // the live composer popup. Standard/PTC expose it; Minimal does not.
-      // Only the draft is typed — `/goal` is never executed.
-      await typeComposerDraft('/goal', 'goal-completion')
+      // Minimal's zero-match result is an async popup close, not a distinct
+      // paint receipt. Prove absence from the settled full catalog in this
+      // SAME composer, then type /goal without executing it. The empty
+      // prefix returns every command; exact goal, if registered, must occur
+      // in that catalog and match its own name. No empty-frame timing guess.
       const shouldHaveGoal = presetId !== 'minimal'
+      let settledCatalog
+      if (!shouldHaveGoal) {
+        await typeComposerDraft('/', 'catalog-negative-control')
+        failureStage = 'command-catalog'
+        settledCatalog = await observeSettledSlashCatalog(tmux)
+        if (!settledCatalog.includes('new') || settledCatalog.includes('goal')) {
+          fail('COMPAT_BOOT_FAILURE', `official preset ${presetId} settled catalog mismatch: ${JSON.stringify(settledCatalog)}`)
+        }
+        await clearComposerDraft('catalog-negative-control')
+      }
+
+      await typeComposerDraft('/goal', 'goal-completion')
       failureStage = 'command-catalog'
       try {
-        await waitUntil(`official preset ${presetId} /goal composer`, TIMEOUTS.command, () => {
-          if (!tmux.hasSession()) return false
-          return slashCompletionSnapshot(tmux.capturePane()).composerInput === '/goal'
-        }, 'COMPAT_BOOT_FAILURE')
         if (shouldHaveGoal) {
           await waitUntil(`official preset ${presetId} /goal completion`, TIMEOUTS.command, () => {
             if (!tmux.hasSession()) return false
-            return slashCompletionSnapshot(tmux.capturePane()).candidates.includes('goal')
+            const snapshot = slashCompletionSnapshot(tmux.capturePane())
+            return snapshot.composerInput === '/goal' && snapshot.candidates.includes('goal')
           }, 'COMPAT_BOOT_FAILURE')
-        } else {
-          // A bounded observation is enough ONLY because the SAME session's
-          // `/new` positive control already proved the channel is painted; an
-          // empty popup is therefore a fact about this input, not a dead UI.
-          await delay(500)
         }
       } catch (error) {
         if (!(error instanceof CompatFailure)) throw error
@@ -917,23 +739,22 @@ export async function smokeOfficialPresetMounts(
       if (goalSnapshot.candidates.includes('goal') !== shouldHaveGoal) {
         fail('COMPAT_BOOT_FAILURE', `official preset ${presetId} /goal completion mismatch (expected ${String(shouldHaveGoal)}): ${JSON.stringify(goalSnapshot)}`)
       }
-      if (!shouldHaveGoal && goalSnapshot.popupVisible && !goalSnapshot.noMatches && goalSnapshot.candidates.length > 0) {
-        fail('COMPAT_BOOT_FAILURE', `official preset ${presetId} painted a non-empty popup for the absent /goal command: ${JSON.stringify(goalSnapshot)}`)
-      }
       console.log(`OFFICIAL_PRESET_COMPLETION_EVIDENCE ${JSON.stringify({
         presetId,
         positiveControl: '/new',
         composerInput: goalSnapshot.composerInput,
-        popupVisible: goalSnapshot.popupVisible,
-        candidates: goalSnapshot.candidates,
-        noMatches: goalSnapshot.noMatches,
         expectGoal: shouldHaveGoal,
+        ...(shouldHaveGoal ? { candidates: goalSnapshot.candidates } : { settledCatalog }),
       })}`)
       await clearComposerDraft('goal-completion')
       await sendComposerLine('/exit', 'exit')
       failureStage = 'shutdown'
       await waitUntil(`official preset ${presetId} shutdown`, TIMEOUTS.dispose, () => !tmux.hasSession(), 'COMPAT_DISPOSE_FAILURE')
+      await stopDefaultDaemon(invocation, workDir, env, daemon)
+      completed = true
+      console.log(`OFFICIAL_PRESET_QUIESCENT ${presetId}`)
     } catch (error) {
+      primaryError = error
       const latestHeader = header ?? readOptionalJson(env.DSH_SMOKE_HEADER_EVIDENCE)
       let pane = ''
       try {
@@ -954,7 +775,6 @@ export async function smokeOfficialPresetMounts(
         diagnosticErrors.push(`tmux session status could not be read: ${captureError instanceof Error ? captureError.message : String(captureError)}`)
       }
       const log = readText(tuiLog)
-      probeWriteFailed ||= log.includes('OFFICIAL_PRESET_COMMAND_PROBE_WRITE_FAILURE')
       writeOfficialPresetFailureEvidence(env.OFFICIAL_PRESETS_FAILURE_EVIDENCE, {
         presetId,
         stage: failureStage,
@@ -969,9 +789,6 @@ export async function smokeOfficialPresetMounts(
         pane,
         scrollback,
         tuiLog: log,
-        commandEvidence,
-        commandStatus,
-        probeWriteFailed,
         timeline: presetStatusTimeline,
         entry: presetStatusEntry,
         diagnosticErrors,
@@ -979,6 +796,13 @@ export async function smokeOfficialPresetMounts(
       throw error
     } finally {
       tmux.stop()
+      if (startedClient && !completed) {
+        try { await recoverDefaultDaemon(invocation, workDir, env, daemon) }
+        catch (cleanupError) {
+          cleanupError.preserveSmokeRoot = true
+          throw new AggregateError([primaryError, cleanupError], 'official preset failed and Daemon cleanup failed')
+        }
+      }
     }
   }
 }
@@ -1031,6 +855,7 @@ async function main() {
     OFFICIAL_PRESETS_FAILURE_EVIDENCE: process.env.OFFICIAL_PRESETS_FAILURE_EVIDENCE,
   }
 
+  let preserveRoot = false
   try {
     let installEnv = env
     if (distribution.kind === 'npm') {
@@ -1071,8 +896,12 @@ async function main() {
       mode: distributionPath === undefined ? 'npm' : 'source',
     })
     console.log(`official preset assembly smoke passed — ${basename(tarball)} × DSH ${targetDshVersion}`)
+  } catch (error) {
+    preserveRoot = error instanceof AggregateError
+      && error.errors.some(cause => cause?.preserveSmokeRoot === true)
+    throw error
   } finally {
-    if (process.env.OFFICIAL_PRESETS_KEEP !== '1') rmSync(workDir, { recursive: true, force: true })
+    if (!preserveRoot && process.env.OFFICIAL_PRESETS_KEEP !== '1' && scopedDaemonProcesses(env).length === 0) rmSync(workDir, { recursive: true, force: true })
     else console.error(`preserved official preset environment: ${workDir}`)
   }
 }

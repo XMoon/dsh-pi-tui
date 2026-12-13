@@ -97,10 +97,17 @@ export interface RemoteSessionFacts {
    *  for the session / the generation is absent. */
   running(sessionId: string): boolean | undefined
   /**
-   * The §6.5 transport identity token (the Connection generation snapshot +
-   * the exact binding object at capture time). `isTransportTokenCurrent`
-   * compares BOTH: a Connection/binding rollover that did not commit a new
-   * TUI owner still invalidates a pending visible commit.
+   * The §6.5 transport identity token. For a REAL Session it carries the
+   * Connection generation snapshot plus the exact binding object at capture
+   * time. The empty Session id is the documented sessionless sentinel: such a
+   * surface has no Session binding BY DEFINITION, so its token carries the
+   * generation plus an explicit sessionless kind — never an absent binding that
+   * a currentness check could mistake for a normal (or missing) binding.
+   * `isTransportTokenCurrent` compares the exact identity either way: a
+   * Connection rollover invalidates both kinds, and a real Session additionally
+   * requires the same binding object. Current Session ownership is NOT inferred
+   * from this sentinel: the application facts check the SessionScope authority
+   * before this transport identity.
    */
   captureTransportToken(sessionId: string): unknown
   /** Whether the captured transport token still matches the live identity. */
@@ -130,6 +137,22 @@ export interface RemoteSessionFacts {
   subscribeWorkingDirectory(sessionId: string, listener: () => void): (() => void) | undefined
   /** The exact retained binding's current `workingDirectory` face value. */
   workingDirectory(sessionId: string): string | undefined
+}
+
+/**
+ * The documented empty-Session sentinel used by the application facts that
+ * describe a sessionless surface. It is never an official Session id; this
+ * transport-identity owner maps it to an EXPLICIT sessionless token kind instead
+ * of a token whose binding merely happens to be absent.
+ */
+const SESSIONLESS_TRANSPORT_ID = ''
+
+/** The explicit sessionless transport identity: the Connection generation and
+ *  the sessionless sentinel kind. Current Session ownership is fenced by the
+ *  separate SessionScope authority and is never inferred from this token. */
+interface SessionlessTransportToken {
+  readonly generation: unknown
+  readonly sessionless: true
 }
 
 /** The structural binding face the projection/running reads borrow. */
@@ -265,10 +288,15 @@ export function createRemotePresentationSource(
         if (!Object.is(captured, generation.getSnapshot())) return undefined
         return running
       },
-      captureTransportToken: (sessionId: string): unknown => ({
-        generation: generation.getSnapshot(),
-        binding: sessions.binding(sessionId as never) as object | undefined,
-      }),
+      captureTransportToken: (sessionId: string): unknown => sessionId === SESSIONLESS_TRANSPORT_ID
+        // A sessionless surface is a REAL identity state: no Session is bound
+        // by definition. The explicit kind keeps "nothing is bound" distinct
+        // from a real Session whose binding is currently missing.
+        ? { generation: generation.getSnapshot(), sessionless: true } satisfies SessionlessTransportToken
+        : {
+            generation: generation.getSnapshot(),
+            binding: sessions.binding(sessionId as never) as object | undefined,
+          },
       sessionStatsProjection(sessionId: string): unknown {
         if (generation.getSnapshot() === undefined) return undefined
         const binding = planSource.binding(sessionId)
@@ -276,10 +304,23 @@ export function createRemotePresentationSource(
         return binding.session.projections.faceOf('sessionStats').getSnapshot()
       },
       isTransportTokenCurrent(sessionId: string, token: unknown): boolean {
-        const captured = token as RemoteTransportLifetime | undefined
+        const captured = token as (RemoteTransportLifetime & { readonly sessionless?: unknown }) | undefined
         if (captured === undefined || typeof captured !== 'object') return false
-        if (captured.generation === undefined || captured.binding === undefined) return false
+        // The Connection generation fences BOTH identity kinds. A missing
+        // generation is never a current transport.
+        if (captured.generation === undefined) return false
         if (!Object.is(captured.generation, generation.getSnapshot())) return false
+        if (captured.sessionless === true) {
+          // The sessionless kind proves the transport generation and the
+          // sentinel identity. It does NOT prove current Surface Session
+          // ownership: the application facts check the SessionScope authority
+          // first and refuse a captured sessionless scope once a subject
+          // appears.
+          return sessionId === SESSIONLESS_TRANSPORT_ID
+        }
+        // A REAL Session identity requires the exact binding object; a missing
+        // binding is NOT a current transport (the pre-fix fallback).
+        if (captured.binding === undefined) return false
         return sessions.binding(sessionId as never) === captured.binding
       },
       mainViewRetained(sessionId: string): boolean {

@@ -9,26 +9,22 @@
 import { appendFileSync } from 'node:fs'
 
 const sentinel = process.env.R8_EXTENSION_CONFIG_SENTINEL
-const fault = process.env.R8_EXTENSION_CLIENT_FAULT
 
 function record(event, extra = {}) {
   if (sentinel === undefined || sentinel === '') return
   appendFileSync(sentinel, `${JSON.stringify({ event, package: '@r8-pr1-fixture/a', pid: process.pid, ...extra })}\n`)
 }
 
-if (fault === 'a-import') throw new Error('r8-extension-client-a-import-fault')
 record('tui-import')
 
 export const name = 'r8-pr1-fixture-a-tui'
 export const inject = ['piTuiExtensions']
 
 export function apply(ctx, config) {
-  if (fault === 'a-apply') throw new Error('r8-extension-client-a-apply-fault')
   void config
   record('tui-apply', { config: JSON.stringify(config ?? null) })
   ctx.effect(() => () => {
     record('tui-dispose')
-    if (fault === 'a-dispose') throw new Error('r8-extension-client-a-dispose-fault')
   })
   const service = ctx.piTuiExtensions
   service.register('chrome.footer.status', {

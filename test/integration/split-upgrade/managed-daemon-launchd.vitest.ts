@@ -427,10 +427,7 @@ test('LaunchAgent restart adopts the installed build without losing user customi
 
     // ── A. Old Profile, non-managed seed Host, durable Turn and credentials ──
     const oldProfile = scene.initialOldProfile
-    if (scene.pair.old.version !== '0.5.8') {
-      throw Object.assign(new TypeError('INPUT_UNQUALIFIED: the managed launchd scene requires the stable v0.5.8 old artifact'),
-        { code: 'INPUT_UNQUALIFIED' })
-    }
+    assert.equal(scene.pair.policy, 'native', 'the Scene did not select the native pair policy')
 
     const seedHost = await scene.startHost({ source: 'profile', scenario: 'long-turn' })
     assert.equal(seedHost.generation, 1, 'the seed Host is not generation 1')
@@ -621,9 +618,9 @@ test('LaunchAgent restart adopts the installed build without losing user customi
     let oldEntryStable = false
     try {
       oldEntryStable = realpathSync(oldEntry[1] as string) === realpathSync(stableEntry)
-    } catch { /* the fixed v0.5.8 entry is unqualified below */ }
+    } catch { /* the baseline entry check is qualified below */ }
     if (!oldEntryStable) {
-      throw Object.assign(new TypeError('INPUT_UNQUALIFIED: the old v0.5.8 plist does not name the stable Profile entry'),
+      throw Object.assign(new TypeError('INPUT_UNQUALIFIED: the old baseline plist does not name the stable Profile entry'),
         { code: 'INPUT_UNQUALIFIED' })
     }
     const restart = await scene.runProfileDaemon('restart')
@@ -697,8 +694,14 @@ test('LaunchAgent restart adopts the installed build without losing user customi
     assertDaemon(await scene.runProfileDaemon('stop'), { host: 'stopped' },
       'the explicit stop before the rollback uninstall')
     await waitForPidGone(h1Pid!, 'managed Host H1 after the explicit stop')
-    const preRollbackUninstall = await scene.runProfileDaemon('uninstall')
-    assert.equal(preRollbackUninstall.exitCode, 0, `the pre-rollback NEW service uninstall failed: ${preRollbackUninstall.stderr.slice(-500)}`)
+    const preRollbackUninstall = assertDaemon(await scene.runProfileDaemon('uninstall'), {
+      host: 'unknown',
+      manager: 'unmanaged',
+      compatibility: 'unknown',
+      unit: 'none',
+      unitState: 'not-found',
+    }, 'the pre-rollback NEW service uninstall')
+    assert.equal(preRollbackUninstall.pid, undefined, 'the pre-rollback uninstall published a Host PID')
     assert.equal(existsSync(plistPath), false, 'the pre-rollback uninstall did not remove the NEW plist')
     assertJobAbsent(label)
     const removed = await scene.verifyManagedService()
@@ -765,12 +768,16 @@ test('LaunchAgent restart adopts the installed build without losing user customi
     // ── F. Official close and independent resource cleanup ───────────────────
     assertDaemon(await scene.runProfileDaemon('stop'), { host: 'stopped' }, 'the closing managed stop')
     await waitForPidGone(h2Pid!, 'rollback managed Host H2 after the closing stop')
+    // Closing uninstall runs after rolling back to the OLD build, which may
+    // report either pre-DAC-3 `stopped` or DAC-3 `unknown` for `host`.
     const uninstalled = assertDaemon(await scene.runProfileDaemon('uninstall'), {
-      host: 'stopped',
+      manager: 'unmanaged',
       unit: 'none',
       unitState: 'not-found',
     }, 'the closing managed uninstall')
-    assert.equal(uninstalled.manager, 'unmanaged', 'the closing uninstall still reports a managed service')
+    assert.ok(uninstalled.host === 'stopped' || uninstalled.host === 'unknown',
+      `the closing uninstall reported unexpected host=${uninstalled.host}`)
+    assert.equal(uninstalled.pid, undefined, 'the closing uninstall published a Host PID')
     assert.equal(existsSync(plistPath), false, 'the closing uninstall did not remove the managed plist')
     assertJobAbsent(label)
     assertNoHost(scene, 'after the closing uninstall')

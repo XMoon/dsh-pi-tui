@@ -2,8 +2,8 @@
  * Shared M3-4 PR1 remote-application test fixture: the ordinary rc.2 Host
  * Context (the same base shape as the M3-1 L5 suite), the unsupported
  * prompt-serializer stand-in, and the bounded wait helper. Consumers:
- * test/app/remote-application-runtime.test.ts (the aggregate) and
- * test/app/application-runtime-selection.test.ts (the real selection chain).
+ * test/app/remote-application-runtime.vitest.ts (the application stage) and
+ * test/app/application-runtime-selection.vitest.ts (the real selection chain).
  *
  * FIXTURE MANIFEST (L5 evidence governance; see each consuming suite's own
  * header for the per-suite view):
@@ -87,11 +87,12 @@ import WorkspaceController from '@deepseek-ai/dsh-api-workspace-controller'
 import LocalJobRegistry from '@deepseek-ai/dsh-jobs-local'
 import * as toolJobs from '@deepseek-ai/dsh-tool-jobs'
 import { LlmAdapter } from '@deepseek-ai/dsh-llm'
-import * as piTuiHostRuntime from '../../src/app/host/pi-tui-host-runtime.ts'
+import * as piTuiHostRuntimeOwner from '../../src/app/host/pi-tui-host-runtime-owner.ts'
 import { PreferencesConfig as CanonicalPreferencesConfig } from '../../src/app/config/schema.ts'
 import * as performanceHost from '../../src/app/host/performance-host.ts'
 import type { RemotePromptSerializer } from '../../src/runtime/remote/session-writer-remote.ts'
 import { testLifecycle, type TestLifecycle } from './temp-lifecycle.ts'
+import { installRealKernelReader } from './session-allocation-stub.ts'
 
 /** The unsupported prompt serializer stand-in: the plan-sanctioned
  *  prompt-serializer substitution (the only PR1-specific SEMANTIC
@@ -412,6 +413,8 @@ export async function createRemoteApplicationHostFixture(
      * engine.
      */
     readonly presetPlugins?: readonly EntryOptions[]
+    /** Mount the real preset registry/profile SettingsForms for default writes. */
+    readonly presetProfile?: readonly { readonly id: string; readonly name?: string }[]
     /** Seed official persistence or install a latch BEFORE the Host runtime row
      *  (and its history-search bootstrap) mounts. The callback receives the
      *  real composed Context; the caller owns cleanup. */
@@ -480,8 +483,13 @@ export async function createRemoteApplicationHostFixture(
       const PluginManager = (await import('@deepseek-ai/dsh-plugin-manager')).default
       await ctx.plugin(PluginManager, {})
     }
-    await ctx.plugin(AgentPresetRegistry, { default: presetId })
-    await ctx.get('agentPresets')!.register({ id: presetId, name: `preset ${presetId}`, plugins: options.presetPlugins ?? [] })
+    if (options.presetProfile !== undefined) {
+      const { mountPresetProfile } = await import('./preset-profile-fixture.ts')
+      await mountPresetProfile(ctx, workRoot, options.presetProfile)
+    } else {
+      await ctx.plugin(AgentPresetRegistry, { default: presetId })
+      await ctx.get('agentPresets')!.register({ id: presetId, name: `preset ${presetId}`, plugins: options.presetPlugins ?? [] })
+    }
     await ctx.inject(SqliteSessionQueryEngine.inject, queryCtx => {
       new SqliteSessionQueryEngine(queryCtx, { path: ':memory:', openAt: 'first-search' })
     })
@@ -515,7 +523,10 @@ export async function createRemoteApplicationHostFixture(
     // the same canonical references a real Host profile would.
     ctx.provide('piTuiPreferences', CanonicalPreferencesConfig({ ...(options.preferences ?? {}) } as never))
     if (options.beforeHostRuntime !== undefined) await options.beforeHostRuntime(ctx)
-    if (options.withoutHostRuntime !== true) await ctx.plugin(piTuiHostRuntime, { sessionId: '' } as never)
+    if (options.withoutHostRuntime !== true) await ctx.plugin(piTuiHostRuntimeOwner)
+    // The in-process Host shares this test process: keep its allocation kernel
+    // reads on the REAL platform even while a UI suite stubs `process.platform`.
+    installRealKernelReader(ctx)
     await ctx.plugin(performanceHost)
     // The official `workspace` Remote owner (the `workspace-controller` Host
     // row): an ordinary Remote create names a Host WorkspaceId, so the Host must

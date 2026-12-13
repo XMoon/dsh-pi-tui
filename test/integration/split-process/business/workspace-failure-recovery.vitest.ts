@@ -391,9 +391,9 @@ test('a refused new Session opens the Workspace tree and creates only after an e
     await waitForFrame(target, frame => !frame.includes('Sessions ·'), 'new-recovery Browser closed after commit')
 
     expect([...await scene.sessionIds()].sort()).toEqual([...sessionsBefore, newSessionId].sort())
-    expect(scene.hostSessionLogCount()).toBe(logCountBefore + 1)
     const header = await scene.waitForHostSessionHeader(newSessionId, 'new-recovery durable header')
     expect((header as Record<string, any>).cwd).toBe(canonicalDest)
+    expect(scene.hostSessionLogCount()).toBe(logCountBefore + 1)
     const events = scene.sessionEvents(newSessionId) ?? []
     expect(events.some(event => event.type === 'user/message')).toBe(false)
 

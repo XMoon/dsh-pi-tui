@@ -3,7 +3,7 @@
 This document owns the rules for ADDING, CHANGING, RETAINING and RETIRING
 tests in this repository.
 It is the long-lived contract; the implementation lives in
-`scripts/test-discovery.mjs`, `scripts/test-lanes.mjs` and the tests
+`scripts/test-discovery.mjs`, `vitest.config.ts` and the tests
 themselves.
 
 Read it before writing or revising a test. The seven rules below are the
@@ -109,7 +109,7 @@ end state. A test that observes only the final state cannot distinguish
 
 ### 4. Minimal Test Infrastructure
 
-Prefer an existing narrow fixture and Node's own test runner. Avoid:
+Prefer an existing narrow fixture and the lane's native test runner. Avoid:
 
 - a universal fake or a universal fixture builder;
 - re-implementing production logic inside the test;
@@ -172,10 +172,8 @@ shortening it breaks the cases that depend on the frame having landed.
 
 ### 6. Discoverability & Execution Cost
 
-A new test must be found by the lane that owns it. The lanes are PATTERNS
-in `scripts/test-lanes.mjs`, not a list of files, so a test that moves
-into an ownership directory keeps being discovered. A lane that matches
-nothing FAILS CLOSED — it can never report green while discovering
+A new ordinary test must be found by the owning native Vitest project in
+`vitest.config.ts`. A project that matches nothing FAILS CLOSED — it can never report green while discovering
 nothing.
 
 Before adding an expensive test, check:
@@ -272,7 +270,7 @@ Review capability it covers, so only the milestone goes and the file becomes
 `auto-review.test.ts`. The test is whether the name lets a reader find the
 behaviour, not whether the prefix happened to be a project code.
 
-The full name is `test/<production-owner>/<contract-or-behaviour>.test.<ext>`
+The full name is `test/<production-owner>/<contract-or-behaviour>.vitest.<ext>`
 in kebab-case. The directory supplies the ownership; the basename names
 the behaviour without requiring any project history.
 
@@ -316,7 +314,7 @@ to keep the repository's pinned Node/pnpm toolchain.
 |---|---|
 | `mise run test:product` | the product behaviour suite (the packaging safety gate) |
 | `mise run test:tooling` | the development and release tooling suite |
-| `mise run test:tmux` | the tmux terminal-tooling suite |
+| `mise run test:tmux` | the native Vitest tmux terminal-tooling suite (real PTY cases require tmux and Python on POSIX) |
 | `mise run test:fork` | the vendored `packages/pi-tui` suite |
 | `mise run test` | all of the above |
 | `mise run verify:release` | the full explicit release pipeline |
@@ -326,110 +324,27 @@ to keep the repository's pinned Node/pnpm toolchain.
 artifact path: the artifact must never depend on the developer git/CI
 environment.
 
-`mise exec -- pnpm smoke:split-process` is a real two-process distribution proof, not part
-of `verify:release`. The no-selector DEFAULT form (the complete qualification
-lane) is Linux-only: on any other OS it is refused
-(`INPUT_PLATFORM_FULL_UNSUPPORTED`) before the candidate is inspected. The
-`--list` / `--case` / `--suite` selector forms run on Linux and macOS, where
-macOS executes the SAME registry cases through its own real tmux PTY driver.
-GitHub CI runs the Linux full lane automatically only on an npm release tag;
-an ordinary PR's `skipped` status is not the proof. Any npm-mode remote
-`refs/heads/...` branch can run the same full, candidate-backed proof
-explicitly: use GitHub Actions **Run workflow** on that branch and enable
-`Run full Host/Client Split qualification on the selected npm-mode branch`
-(`run_split_process=true`). The verdict then requires the Split job to succeed
-on that run. The manual input stays opt-in, and Source Mode is rejected rather
-than silently skipped. Host/Client split-process development work may also run
-the lane manually against the actual candidate tarball and record the package
-SHA, DSH version, command, and PASS/FAIL (or `NOT_RUN`).
+The packed Split qualification is the CI `split-process` matrix: native
+Vitest projects and platform-specific process, browser, manager and upgrade
+qualifications against the ONE downloaded candidate tarball, required on
+every npm release-tag push. Ordinary PRs, branch pushes and Source Mode skip
+it; a skipped status is never the proof. Upgrade roles use distinct, qualified
+pair inputs and the current candidate, not a replacement release tarball.
 
-The lane has one command entry with a strict selector. The DEFAULT form (no
-selector) is the complete qualification of the DEFAULT LANE: it runs every
-registry case that is not marked selectable-only, in registry order, and emits
-T60 only from the actual successful case results. Environment-gated native real-OS
-cases (for example the `managed-host` systemd suite) carry `defaultLane: false`;
-the default lane never invokes them and reports
-`managed-host native cases NOT_RUN (selectable-only)`, so it stays safe and stable
-on hosts without native-manager opt-in or a usable current-user manager. Run
-those cases explicitly with `--case` / `--suite`:
-
-```sh
-mise exec -- pnpm smoke:split-process -- <candidate.tgz>               # complete lane (Linux only)
-mise exec -- pnpm smoke:split-process -- --list                        # the selectable registry (Linux + macOS)
-mise exec -- pnpm smoke:split-process -- <candidate.tgz> --suite <suite>
-mise exec -- pnpm smoke:split-process -- <candidate.tgz> --case <id>
-mise exec -- pnpm smoke:macos-split -- --list                          # macOS: the SAME registry, no legacy scene
-mise exec -- pnpm smoke:macos-split -- <candidate.tgz> --case <id>     # macOS: the shared selected runner
-mise exec -- pnpm smoke:macos-split -- <candidate.tgz> --suite <suite>
-mise exec -- pnpm smoke:macos-split -- <candidate.tgz>                 # macOS: the legacy A/P/M/L parity scene (no selector)
-```
-
-The GitHub Actions `CI` workflow also accepts an optional
-`split_process_case` dispatch input: when set together with
-`run_split_process: true` on an npm-mode branch dispatch, the Linux Split job
-runs that ONE registered case instead of the full lane (the ordinary empty
-input keeps the full lane unchanged). This is the repeatable Linux evidence
-path for a selectable-only case that cannot run on a developer's non-Linux
-host.
-
-`--list` prints the full selectable registry — including the selectable-only
-native cases — (`SPLIT_PROCESS_SELECTABLE_CASES scope=SELECTABLE_ONLY`) with a
-trailing `platforms=` fact per row (the registry's executable support range),
-and exits without resolving a candidate, creating a work root or installing
-anything. `--suite` and `--case` run only the registered cases of that
-suite/id through their own isolated installation and print, AFTER the scoped
-servers/processes/work root are quiesced, one
-`SPLIT_PROCESS_SELECTED_PASS id=… scope=SELECTABLE_ONLY platform=<os>` per case
-followed by `SPLIT_PROCESS_SELECTED_FACTS` with the real Host/Client identities
-and the quiescence fact; a non-quiesced run prints neither. That output names
-the selectable subset only — it never claims the complete inventory, a `T60`
-result or a Browser/Web product qualification. A case that deliberately skips
-one qualified boundary (a scene the lane cannot run honestly) prints
-`SPLIT_PROCESS_BOUNDARY_NOT_VERIFIED` with its blocker; it is never silently
-counted as covered. Platform eligibility is a
-registry fact, not a user API: every selected case — and a whole `--suite`,
-refused as a unit, never silently filtered — must support the current OS, and
-an unsupported selection fails closed as
-`INPUT_UNQUALIFIED` / `INPUT_PLATFORM_CASE_UNSUPPORTED` before the candidate is
-inspected, a work root exists or anything is installed. Only the audited shared
-cases whose registry row lists `platforms=linux,darwin` are qualified on both
-Linux and macOS; every other case stays Linux-only until real native evidence
-exists. On macOS the no-selector form of
-`smoke:macos-split` is the legacy A/P/M/L parity scene, unchanged; a
-`--list`/`--case`/`--suite` selector on either entry point dispatches the ONE
-shared registry and the same selected runner, never a macOS copy of the cases
-or the legacy scene. A selector accepts at most one candidate and exactly one
-`--case` or `--suite` (never both, never repeated); `--list` takes neither.
-Unknown options, a missing or repeated selector, an extra positional, and a
-required Browser qualification flag (`SPLIT_PROCESS_REQUIRE_WEB_BROWSER` /
-`SPLIT_PROCESS_REQUIRE_WEB_PRODUCT`) combined with any selection other than
-`--suite web` all fail closed as `INPUT_UNQUALIFIED` /
-`INPUT_SMOKE_SELECTION_INVALID` before any scene exists. The full-only
-whole-lane mutation control (`SPLIT_PROCESS_SMOKE_MUTATION`) is refused in
-selector modes instead of being silently applied.
-
-A selected Web case owns its own Browser requirement: `web.official-composition`
-and `web.runtime-toggle` require the real pinned Playwright Chromium,
-`web.product-browser-tui` requires the complete Browser×TUI Product subset,
-and `web.startup-preference` has no Browser requirement. A missing Playwright
-install is a failure/NOT_RUN, never `SPLIT_PROCESS_SELECTED_PASS`. The
-`--suite web` form may carry both Browser require flags; a Full run without
-those flags keeps the PA/PB Host/HTTP/TTY checks mandatory while their Browser
-case may be `NOT_RUN`, and the Product case may be `NOT_RUN`. Full with the
-require flags demands real Chromium PA/PB PASS and the Product Browser subset
-PASS.
-
-`web.product-browser-tui` proves the current Browser×Split Host/TUI differential
-subset: one packed official Web Browser and a real Split TUI sharing a Host,
-competing writes, stale refusals, crash recovery and three-way file locality.
-It is not an inventory of every official Web UI feature and does not claim the
-real Tern GUI/TSP native gesture path, which remains `NOT_VERIFIED` under its
-separate owner.
+To exercise the same gate on an npm-mode branch before tagging, use GitHub
+Actions **Run workflow** on that branch with **Run packed Host/Client Split
+qualification on this npm-mode branch** (`run_split_process=true`). An empty
+**Optional Split Vitest file** runs the full Release qualification; a non-empty
+value runs ONE whole
+`test/integration/split-process/{business,optional,browser}/*.vitest.ts` file
+and proves only that file. On failure the Vitest reporter output is in the
+Actions log and the native JSON results are uploaded as the
+`split-process-failure-<lane>` artifacts.
 
 ### Fresh single-package installation smoke
 
 `mise exec -- pnpm smoke:fresh-profile -- <absolute-candidate.tgz> [--dsh <qualified-target>]`
-is a DIFFERENT distribution proof from the preseed Split smoke above. The Split
+is a DIFFERENT distribution proof from the packed Split qualification above. The Split
 lane starts with a Profile that already declares the three Client platform
 packages and proves the Host/Client business lifecycle; the Fresh lane creates a
 brand-new isolated Profile that installs the candidate ONCE with
@@ -440,8 +355,9 @@ brand-new isolated Profile that installs the candidate ONCE with
   `immer` itself;
 - the packed Client chunk carries the Store implementation without a runtime
   external import of those three packages;
-- the real Public `dsh --profile pi-tui` Direct surface paints and exits
-  cleanly, and `DSH_PI_TUI_BACKEND=daemon` reaches the Host-ready,
+- the real Public `DSH_PI_TUI_BACKEND=direct dsh --profile pi-tui` Direct surface
+  paints and exits cleanly; unseeded `dsh --profile pi-tui` selects Daemon,
+  shows the onboarding Overlay and restores usable composer input after Later to the Host-ready,
   Client-authenticated, official-Domains-ready and painted-surface milestones
   with exactly one Host identity and one Client process while the Host
   survives the Client exit and is then explicitly stopped;
@@ -464,9 +380,11 @@ brand-new isolated Profile that installs the candidate ONCE with
   succeeds: successful reclamation is resource proof, never transport proof.
 
 The ACP SDK client is a test-only consumer here: this lane does not create a
-Turn and does not prove the Session/Turn/approval business matrix. The packed
-`acp.stdio-bridge-a1` Split selected case owns that matrix and runs against the
-same candidate; the Fresh lane owns the single-package distribution entry, its
+Turn and does not prove the Session/Turn/approval business matrix. The
+split-process business ACP files (`acp-content-input.vitest.ts`,
+`acp-content-output.vitest.ts`, `acp-command-invocation.vitest.ts` and their
+siblings) own that matrix against the installed candidate through the real SDK;
+the Fresh lane owns the single-package distribution entry, its
 default-off/missing-Host fail-closed boundaries and its coexistence with the
 running Host.
 
@@ -488,11 +406,11 @@ packages built from this repository or the candidate under test, not a
 supported historical user release; the suite does not promise user upgrade or
 rollback compatibility with early unpublished development snapshots.
 
-The complete Split Process lane and the opt-in Upgrade Vitest scenes install
+The split-process Vitest projects and the opt-in Upgrade scenes install
 packaged payloads and drive real Host/Client processes over a PTY, so they
-share the same exact-runtime input rule. A selected Process case runs only the
-resources its own contract needs — the `bootstrap.host-runtime-disabled`
-negative starts one real Host and deliberately no TUI Client. The DSH runtime
+share the same exact-runtime input rule. A case runs only the
+resources its own contract needs — a refusal case may start one real Host and
+deliberately no TUI Client. The DSH runtime
 of a run is the exact `@deepseek-ai/dsh-agent` development pin of this
 checkout, and every artifact must declare that SAME pin in its own
 `package/package.json` — not a range, not a floor, and not the version a file
@@ -502,31 +420,21 @@ produce the behaviour these lanes assert. Such a pairing stops before any work
 root, install or process exists and is reported as `INPUT_UNQUALIFIED` with the
 role, the artifact identity, both exact versions and the reason: it is an
 invalid test pairing, not a product regression, and the fix is to rebuild the
-artifact against the current pin. The full and selected Process entries use the
-same preflight; a selected case installs nothing until that preflight has
-qualified the exact pin. The Upgrade Vitest projects run the same pair guard
-before their Scene root exists.
+artifact against the current pin. A case installs nothing until that preflight
+has qualified the exact pin. The Upgrade Vitest projects run the same pair
+guard on both artifacts before their Scene root exists.
 
-A default Split Process run is diagnosable without extra environment variables.
-The lane prints the qualified candidate, scoped progress and the real caught
-error (including its stack when available). On failure it retains a private
-`failure.json` (0600 in a 0700 directory outside the disposable work root),
-with the failing scope and bounded diagnostics. A report-write failure
-is reported separately and never turns failure into success or prevents cleanup.
-A passing run writes no failure report.
-
-The [diagnostics implementation](../../scripts/lib/split-smoke-diagnostics.mjs)
-owns the report format, trusted assertion sites, error codes and scoped
-credential redaction (Web and Account cases). Diagnostics do not collect raw
-terminal bytes, record contents or Session text on their own.
-`SPLIT_PROCESS_TRACE=<path>` enables optional JSONL business facts; it is not
-needed to see the failure. `SPLIT_PROCESS_SMOKE_KEEP=1` retains the private
-work root, not the error message. Keep that root local: never upload the
-profile, Session logs or private telemetry. Follow
+A failing case is diagnosed by its own output: the native Vitest reporter
+prints the caught assertion, its stack and the Scene's cleanup result, and a
+retained Scene prints its evidence root. Keep that root local — never upload
+the profile, Session logs or private telemetry — and follow
 [retained failure artifact cleanup](#retained-failure-artifacts-investigate-then-clean-up).
+The [shared classification module](../../scripts/lib/split-smoke-diagnostics.mjs)
+owns the exact-pin guard and the closed error/notice vocabularies the waiters
+raise; it collects nothing on its own.
 
 Record a lane result exactly as the lane reports it: the candidate package
-SHA256, the exact DSH pin, the command, and the PASS/FAIL with the checkpoint a
+SHA256, the exact DSH pin, the command, and the PASS/FAIL with the case a
 failure reached. Synthetic manifest-only tarballs are input-preflight
 fixtures; they never qualify a pairing.
 
@@ -562,22 +470,44 @@ non-zero; unrun cases stay `NOT_VERIFIED`. The private JSON report (candidate
 and runtime identities, anonymized Session/tool/Question/attachment digests,
 image dimensions and cleanup facts, never screenshot bytes or credentials) is
 written `0600` under `MACOS_CUA_EVIDENCE_DIR` or a fresh private directory.
-The lane is never part of `mise run test`, `pack:release`, the Split smoke or a
+The lane is never part of `mise run test`, `pack:release`, the packed Split
+qualification or a
 Linux CI lane. Its L0 input/opt-in guard is
-`test/tooling/macos-cua-parity.test.mjs`.
+`test/tooling/macos-cua-parity.vitest.mjs`.
 
 ### Split-process Vitest E2E
 
+To run one file, select its real project and let the native CLI discover it:
+
+```sh
+mise exec -- pnpm exec vitest list --config vitest.split.config.ts --project <project> --filesOnly
+mise exec -- pnpm exec vitest run --config vitest.split.config.ts --project <project> <repo-file> [--testNamePattern '^<title>$']
+```
+
+A name pattern filters the other cases out; a filtered-out or skipped case is
+not a pass, and an unrun project is `NOT_VERIFIED`. Every project needs the
+private `SPLIT_VITEST_TMP_BASE` base; the Process projects take one immutable
+`SPLIT_VITEST_CANDIDATE_TGZ`, the Upgrade projects take their own two-artifact
+pair described below, and the Browser project also needs the external
+Playwright inputs.
+
 `mise exec -- pnpm test:split:upgrade` selects only the `split-upgrade` project.
-It requires `SPLIT_VITEST_TMP_BASE` plus two absolute, single-hard-link `.tgz`
-artifacts from genuinely different builds: `SPLIT_VITEST_UPGRADE_OLD_TGZ` and
+The explicit `split-upgrade-compatibility` project is for same-SemVer pairs,
+kept out of the default different-version admission. It requires
+`SPLIT_VITEST_TMP_BASE` plus two absolute, single-hard-link `.tgz` artifacts
+from genuinely different builds: `SPLIT_VITEST_UPGRADE_OLD_TGZ` and
 `SPLIT_VITEST_UPGRADE_NEW_TGZ`. Both packages must name
 `@xmoon76/dsh-pi-tui`, declare a readable SemVer version and the same exact
 `@deepseek-ai/dsh-agent` development pin as this checkout; the default project
 requires different package versions and different SHA256 digests. The pair is
 qualified before any Scene root, profile install or Host exists; an invalid
-pair is `INPUT_UNQUALIFIED`, not a product regression. The default project
-uses real file parallelism and starts no native manager. The native projects
+pair is `INPUT_UNQUALIFIED`, not a product regression. A selected scenario's
+input precondition governs qualification: same-wire positive scenarios require
+genuinely compatible installed artifacts, the historical missing-route scenario
+requires the actual appropriate old/new capability topology, and mixed-pair
+refusal is selected through the existing client-reload case. A wrong input
+topology is `INPUT_UNQUALIFIED`, never a PASS or a product regression. The
+default project uses real file parallelism and starts no native manager. The native projects
 (`test:split:upgrade:systemd`, `test:split:upgrade:launchd`) are explicit
 opt-in entries and serialize work in their own manager conflict domains.
 Systemd needs a usable current-user Linux manager; launchd needs a real macOS
@@ -613,6 +543,24 @@ fails rather than skipping or downloading when that tool is absent. The
 `account-browser-request-active` exercise the Supervisor-owned browser through
 the same external probe entry point; ordinary business scenes do not require a
 browser.
+
+`mise exec -- pnpm test:split:process:systemd` selects only the
+`split-process-systemd` Vitest project
+(`test/integration/split-process/systemd/**/*.vitest.ts`). It is the Linux-native
+single-candidate entry and requires a real non-root uid, a usable
+`systemctl --user` channel and the explicit
+`SPLIT_PROCESS_MANAGED_HOST_ISOLATED=1` opt-in. A missing prerequisite is a
+nonzero `NOT_VERIFIED`, never a skipped pass.
+
+`mise exec -- pnpm test:split:process:launchd` selects only the
+`split-process-launchd` Vitest project
+(`test/integration/split-process/launchd/**/*.vitest.ts`). It is the macOS-native
+single-candidate entry and requires the current ordinary user's real
+`gui/<uid>` launchd domain, a non-root uid, the explicit
+`SPLIT_VITEST_LAUNCHD_ISOLATED=1` opt-in and the same private
+`SPLIT_VITEST_TMP_BASE` / `SPLIT_VITEST_CANDIDATE_TGZ` inputs. It is opt-in and
+is not part of `mise run test`, `mise run check` or `verify:release`. A missing
+prerequisite is a nonzero `NOT_VERIFIED`, never a skipped pass.
 
 The bounded `readAuthority` probe includes directory browsing with typed,
 Supervisor-owned Host targets and caller/carrier interruption on the fixture
@@ -688,7 +636,7 @@ It requires two private inputs:
 
 The Process business project, the default/native Upgrade projects and the
 ordinary npm-mode standalone smokes (`smoke:official-presets`,
-`smoke:startup-strictness`, `smoke:job-controller-profile` and
+`smoke:startup-strictness` and
 `smoke:direct-empty-retirement`) reuse the same account-level pnpm content store
 and metadata cache. The default root is
 `<account home>/.cache/dsh-pi-tui-test/{pnpm-store,pnpm-cache}`. Set
@@ -709,6 +657,11 @@ keep their original environment and install path. The Upgrade projects use the
 same root for the initial old Profile, both side-by-side builds, later
 reload/rollback Profile installs and the explicit profile removal. The Fresh
 profile lane, Source Mode and the other smokes do not enable this cache.
+
+The official preset and published pi2dsh smokes launch the unseeded Daemon
+default on Linux and explicitly stop and observe the isolated Host after Client
+exit. The startup-strictness and direct-empty-retirement smokes retain their
+Direct-only contracts.
 
 Only pnpm's downloaded content and metadata are shared: every Scene or
 standalone run still creates its own HOME, DSH_HOME, profile, lockfile and
@@ -794,6 +747,8 @@ case-specific selection must use its declared mode/window pairing; for example:
 ```sh
 mise exec -- node test/support/split-supervisor-signal-probe.mjs \
   --mode process-worker-kill --at qualification-client-spawned --case cross-home-seat-refusal
+mise exec -- node test/support/split-supervisor-signal-probe.mjs \
+  --mode process-worker-kill --at managed-host-client-attached --case launchd-managed-client
 ```
 
 A Worker-kill proof requires an independently observed real live checkpoint
@@ -846,9 +801,9 @@ Additional reusable rules shared by the `split-process-business` and
   unrun optional lane is `NOT_VERIFIED`, and passing it does not retire legacy
   cold-proof-hit or sentinel qualifications.
 
-This Project is not the release full lane. `smoke:split-process` and
-`smoke:macos-split` remain the separate distribution-boundary lanes described
-above.
+The projects also support opt-in development runs. The Release gate above
+executes the applicable full projects and platform-specific selections through
+the native CLI; a focused run proves only its actual selection.
 
 ### Isolated single-file and probe runs
 
@@ -856,7 +811,7 @@ Prefer a repository-owned lane; it already owns and removes its disposable
 temp root:
 
 ```sh
-mise exec -- pnpm test:product -- --test-concurrency=4
+mise exec -- pnpm test:product -- --maxWorkers=4
 ```
 
 A single file, or a probe outside any lane, runs through the containment
@@ -868,11 +823,11 @@ TMPDIR="$PWD/temp/test-runs" \
 TMP="$PWD/temp/test-runs" \
 TEMP="$PWD/temp/test-runs" \
 node scripts/run-with-temp-root.mjs \
-  node --test test/tui/marquee.test.ts
+  node node_modules/vitest/vitest.mjs run --config vitest.config.ts \
+    --project tooling test/tooling/static-test-scan.vitest.mjs --passWithNoTests=false
 ```
 
-The suite is TypeScript and runs under Node's type-stripping loader; a
-`.mjs` test needs no loader. `run-with-temp-root.mjs` creates one run root
+`run-with-temp-root.mjs` creates one run root
 under that base, points the child's `TMPDIR`/`TMP`/`TEMP` at it, and removes
 the root once the run settles — normal exit, handled interruption or spawn
 failure. A root it cannot prove unused is kept and the run is non-zero;
@@ -928,11 +883,8 @@ test worthiness and assertion quality remain review judgements:
 
 | Rule | Guard | Where |
 |---|---|---|
-| 6 — Discoverability | every discovered test file belongs to exactly one lane; the lanes never overlap; the infrastructure directories are never part of a lane | `test/tooling/test-discovery.test.mjs` |
-| 6 — Discoverability (the rule itself) | the discovery rule finds the root level and every nested level, never finds the infrastructure directories, never double-discovers, and fails closed on an empty lane | `test/tooling/test-discovery.test.mjs` |
-| 5 — Deterministic async | a file outside the recorded floor cannot introduce an unreasoned fixed wait, and a floor file's wait count cannot grow | `test/tooling/new-test-policy.test.mjs` |
-| 6 — Discoverability (placement) | a new Domain, Integration or Tooling test lands in the right lane and reaches the right verification entry point | `test/tooling/new-test-policy.test.mjs` |
-| 6 — Discoverability (execution) | the lane runner resolves the file list in its child and passes it in memory to Node's native test API, never on the process command line; Node still owns sharding, and the child runs from the repository root | `test/tooling/test-lane-runner.test.mjs` |
+| 6 — Static scan scope | the ordinary static scan covers native tests at every depth, excluding infrastructure and Split | `test/tooling/static-test-scan.vitest.mjs` |
+| 5 — Deterministic async | a file outside the recorded floor cannot introduce an unreasoned fixed wait, and a floor file's wait count cannot grow | `test/tooling/new-test-policy.vitest.mjs` |
 | 1 — Ownership First (the read side) | every production file a test reads by path EXISTS: a renamed or moved production module can never leave a source lock silently pointing at a different file | `mise exec -- pnpm gate:production-reads` |
 
 The remaining rules (1, 2, 3 and 4) are review judgements, and they
@@ -945,21 +897,8 @@ on that would be a false assurance, which is worse than no gate.
 
 ## 5. The operator tools
 
-Four recurring reports over the living test tree. They are read-only (the
-baseline generator excepted, and it only rewrites the recorded floor), and
-each has a package-script entry point:
-
-| Command | What it reports |
-|---|---|
-| `mise exec -- pnpm report:execution-topology` | the script → leaf → CI job mapping, and the leaves driven by more than one script |
-| `mise exec -- pnpm report:zero-consumer-exports` | the shared-helper exports that no consumer reads |
-| `mise exec -- pnpm bench:parallel` | the product lane at several concurrency levels, with every run verified |
-| `mise exec -- pnpm baseline:fixed-waits` | regenerates the fixed-wait floor the policy guard compares against |
-
-The benchmark is the qualification tool for the parallel policy: it
-verifies every run (exit code, signal, a complete report, `fail === 0`)
-and requires the levels to report the SAME case counts, so a broken or
-partial run can never produce a conclusion.
+`mise exec -- pnpm baseline:fixed-waits` regenerates the fixed-wait floor
+the policy guard compares against.
 
 ## 6. What this document does NOT own
 

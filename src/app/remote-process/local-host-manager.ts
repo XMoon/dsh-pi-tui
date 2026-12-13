@@ -48,7 +48,15 @@ import { userInfo } from 'node:os'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { scrubProgramResumeEnvironment } from '../../client/program-resume/handoff.ts'
-import { installedPackageRootFromEntry, LocalScopeError, materializeBuild, type LocalScope, type LocalScopeIdentity } from './local-scope.ts'
+import {
+  installedPackageRootFromEntry,
+  LocalScopeError,
+  materializeBuild,
+  readBundleVersion,
+  type LocalScope,
+  type LocalScopeIdentity,
+  type ProfileScopeIdentity,
+} from './local-scope.ts'
 import { win32PrivateFileStatus } from '../../runtime/native-process/win32.ts'
 import {
   inspectOwnedLaunchdUnit,
@@ -56,6 +64,7 @@ import {
   type LaunchdAdapterDeps,
   type LaunchdProfileFacts,
   type LaunchdUnitFacts,
+  type OwnedLaunchdUnit,
 } from './local-host-launchd.ts'
 
 /** The system manager executable resolved through PATH (distribution-agnostic). */
@@ -84,18 +93,55 @@ export type SystemctlResult =
   | { readonly kind: 'spawn-error'; readonly error: NodeJS.ErrnoException }
   | { readonly kind: 'output-overflow' }
 
-/** The installed facts a managed Host start needs; the same shape the process fallback reads. */
-export interface HostStartOptions {
-  readonly scope: LocalScopeIdentity
-  /** Installed `dist/local-host.mjs` of this same package. */
-  readonly hostEntryPath: string
-  /** Installed `@deepseek-ai/dsh/package.json` anchor. */
-  readonly dshAnchor: string
+/** An already-selected native definition that a restart must execute without falling back to detached spawn. */
+export type RequiredNativeTarget =
+  | { readonly kind: 'systemd'; readonly unit: OwnedProfileUnit }
+  | { readonly kind: 'launchd'; readonly unit: OwnedLaunchdUnit; readonly facts: LaunchdProfileFacts }
+
+/** Runtime-bearing Profile scope accepted by Host start/ensure entrypoints. */
+export type RuntimeProfileScope = ProfileScopeIdentity & { readonly dshVersion: string }
+
+/** Shared fields for Host start options across detached and native routes. */
+export interface BaseHostStartOptions {
+  readonly scope: RuntimeProfileScope
   /** Installed profile name. */
   readonly profile: string
   /** The public start policy. Only `public` may consult an installed manager
    *  job; internal/peer/reexec launches keep the detached process path. */
   readonly hostStartPolicy?: 'public' | 'public-managed'
+}
+
+/** Detached Host start options (requires an installed `local-host.mjs` entry). */
+export type DetachedHostStartOptions = BaseHostStartOptions & {
+  /** Installed `dist/local-host.mjs` of this same package. */
+  readonly hostEntryPath: string
+  /** Installed `@deepseek-ai/dsh/package.json` anchor. */
+  readonly dshAnchor: string
+  readonly requiredNativeTarget?: undefined
+}
+
+/** Native service Host start options (executes the verified native target). */
+export type NativeHostStartOptions = BaseHostStartOptions & {
+  readonly hostEntryPath?: undefined
+  readonly dshAnchor?: string
+  /** Internal restart/start binding: execute this selected native target or fail without detached fallback. */
+  readonly requiredNativeTarget: RequiredNativeTarget
+}
+
+/** The installed facts a managed Host start needs; the same shape the process fallback reads. */
+export type HostStartOptions = DetachedHostStartOptions | NativeHostStartOptions
+
+/** Fresh-only inputs required when creating a new Linux systemd unit. */
+export interface FreshUnitStartInputs {
+  readonly hostEntryPath: string
+  readonly dshAnchor: string
+  readonly dshVersion: string
+}
+
+/** Stable target identity for installing or inspecting a Profile systemd unit. */
+export interface ProfileHostInstallTarget {
+  readonly scope: ProfileScopeIdentity
+  readonly profile: string
 }
 
 /** The validated facts ONE unit file is rendered from. */
@@ -314,12 +360,32 @@ function assertEntrySelfLocation(
   entryPath: string,
   code: 'HOST_MANAGER_UNIT_CONFLICT' | 'HOST_START_FAILED',
   label: string,
-): void {
+): string {
   try {
-    installedPackageRootFromEntry(pathToFileURL(entryPath).href)
+    return installedPackageRootFromEntry(pathToFileURL(entryPath).href)
   } catch (error) {
     throw new LocalScopeError(code, `managed Host: the ${label} cannot locate its installed package root`, error)
   }
+}
+
+/**
+ * Prove one detached Host entry exists as an absolute readable regular file and
+ * resolves its installed `@xmoon76/dsh-pi-tui` package root once.
+ */
+export function verifyDetachedHostEntry(hostEntryPath: string): string {
+  if (!isAbsolute(hostEntryPath)) {
+    throw new LocalScopeError('HOST_START_FAILED', 'managed Host: the installed Host entry path must be absolute')
+  }
+  let realEntry: string
+  try {
+    realEntry = realpathSync(hostEntryPath)
+  } catch (error) {
+    throw new LocalScopeError('HOST_START_FAILED', 'managed Host: the installed Host entry is not readable', error)
+  }
+  if (!lstatSync(realEntry).isFile()) {
+    throw new LocalScopeError('HOST_START_FAILED', 'managed Host: the installed Host entry must be a regular file')
+  }
+  return assertEntrySelfLocation(hostEntryPath, 'HOST_START_FAILED', 'installed Host entry')
 }
 
 /**
@@ -402,7 +468,9 @@ function readVerifiedDshAnchor(path: string, dshVersion: string): string {
 }
 
 /** Collect and validate the exact installed facts one service definition is rendered from. */
-export function collectUnitFacts(options: HostStartOptions): UnitFacts {
+export function collectUnitFacts(
+  options: Pick<DetachedHostStartOptions, 'scope' | 'hostEntryPath' | 'dshAnchor' | 'profile'>,
+): UnitFacts {
   // The Node interpreter is a system executable: trust absolute + executable.
   const nodePath = inspectTrustedExecutable(process.execPath, 'node executable')
   // The Host entry and DSH anchor are installed package files. A legal package
@@ -433,7 +501,7 @@ export function collectUnitFacts(options: HostStartOptions): UnitFacts {
  * CURRENT install, so this path survives a package update where a frozen pnpm
  * store path does not.
  */
-function stableProfileHostEntry(scope: LocalScopeIdentity): string {
+function stableProfileHostEntry(scope: ProfileScopeIdentity): string {
   return join(scope.profileRealpath, 'node_modules', PROFILE_PACKAGE_NAME, ...PROFILE_HOST_ENTRY)
 }
 
@@ -443,7 +511,7 @@ function stableProfileHostEntry(scope: LocalScopeIdentity): string {
  * launcher's real `createRequire` resolution result; a different real target
  * means this profile layout is not the official one and must not be written.
  */
-export function resolveStableProfileHostEntry(scope: LocalScopeIdentity, installedHostEntryPath: string): string {
+export function resolveStableProfileHostEntry(scope: ProfileScopeIdentity, installedHostEntryPath: string): string {
   const namedEntry = stableProfileHostEntry(scope)
   let installedReal: string
   let namedReal: string
@@ -727,10 +795,6 @@ export interface OwnedProfileUnitState {
 export interface StopOwnedProfileUnitResult {
   /** True when a running unit was asked to stop and its main process exited. */
   readonly stopped: boolean
-  /** True when the unit was already inactive; the caller reports an idempotent no-op. */
-  readonly alreadyInactive: boolean
-  /** The MainPID observed before the stop request (`0` when none). */
-  readonly mainPid: number
 }
 
 /** The stable stop-settlement window (systemd TimeoutStopSec is 15s). */
@@ -813,7 +877,7 @@ function readUnitFileIdentity(filePath: string): {
 }
 
 /** Runtime directives belong to the user and systemd; only owner and full scope prove identity. */
-function inspectUnitIdentity(content: string, scope: LocalScopeIdentity): void {
+function inspectUnitIdentity(content: string, scope: ProfileScopeIdentity): void {
   const lines = content.split('\n')
   if (readUnitMetadata(lines, 'X-DshPiTuiOwner') !== UNIT_OWNER_MARKER) {
     throw new LocalScopeError('HOST_MANAGER_UNIT_CONFLICT', 'managed Host: the unit is not owned by this product')
@@ -835,7 +899,7 @@ function assertUnitFileIdentity(unit: OwnedProfileUnit): void {
 }
 
 /** Inspect the exact Profile unit path, following a user-created configuration link. */
-export function inspectOwnedProfileUnit(scope: LocalScopeIdentity, profile: string, unitDir?: string): OwnedProfileUnitInspection {
+export function inspectOwnedProfileUnit(scope: ProfileScopeIdentity, profile: string, unitDir?: string): OwnedProfileUnitInspection {
   const dir = unitDir ?? inspectExistingUserUnitDir()
   if (dir === undefined) return { kind: 'none' }
   const unitName = buildUnitName(profile, scope.scopeId)
@@ -877,29 +941,29 @@ export async function queryOwnedProfileUnit(
 
 /**
  * Stop ONE verified owned profile unit through the user manager and wait for
- * its original MainPID to actually disappear. This never falls back to a PID
- * signal: the manager is the only supervision authority. A timeout is the
- * stable `HOST_STOP_TIMEOUT`, never a claimed stop.
+ * the manager to settle (`not-found` or `inactive`/`failed` with `MainPID=0`),
+ * then await the caller's synchronous terminal capture when provided. This
+ * never falls back to a PID signal: the manager is the only supervision
+ * authority. A timeout is the stable `HOST_STOP_TIMEOUT`, never a claimed stop.
  */
 export async function stopOwnedProfileUnit(
   unit: OwnedProfileUnit,
   runtimeDir: string | undefined,
   systemctl: SystemctlRunner,
   timeoutMs: number = UNIT_STOP_TIMEOUT_MS,
+  capture: (final: OwnedProfileUnitState) => () => Promise<void>,
 ): Promise<StopOwnedProfileUnitResult> {
   const before = await queryOwnedProfileUnit(unit, runtimeDir, systemctl)
-  // Only a state systemd itself reports as ENDED is a stop no-op. A transition
-  // state (`activating`/`deactivating`/`reloading`) or an unrecognized state
-  // must go through `systemctl stop` even with MainPID not yet assigned —
-  // an `activating` unit with MainPID=0 can still finish starting a Host, and
-  // returning early there would claim success while the Host comes up.
-  const ended = before.activeState === 'inactive' || before.activeState === 'failed'
-  if (ended) {
-    return { stopped: false, alreadyInactive: true, mainPid: before.mainPid }
-  }
-  if (before.activeState !== 'active' && before.activeState !== 'activating'
+  const ended = before.loadState === 'not-found'
+    || ((before.activeState === 'inactive' || before.activeState === 'failed') && before.mainPid === 0)
+  const waitTerminal = capture(before)
+  if (!ended && before.activeState !== 'active' && before.activeState !== 'activating'
     && before.activeState !== 'deactivating' && before.activeState !== 'reloading') {
     throw new LocalScopeError('HOST_MANAGER_START_FAILED', `managed Host: the unit is in an unrecognized state (${before.activeState})`)
+  }
+  if (ended) {
+    await waitTerminal()
+    return { stopped: false }
   }
   assertUnitFileIdentity(unit)
   const stop = await systemctl(['--user', '--no-pager', '--no-ask-password', 'stop', unit.unitName], runtimeDir)
@@ -916,10 +980,10 @@ export async function stopOwnedProfileUnit(
       throw new LocalScopeError(error.code, `managed Host stop may already be committed; final verification failed. Run daemon status before retrying. ${error.message}`, error)
     }
     const settled = after.loadState === 'not-found'
-      || after.activeState === 'inactive'
-      || after.activeState === 'failed'
-    if (settled && (after.mainPid === 0 || after.mainPid !== before.mainPid)) {
-      return { stopped: true, alreadyInactive: false, mainPid: before.mainPid }
+      || ((after.activeState === 'inactive' || after.activeState === 'failed') && after.mainPid === 0)
+    if (settled) {
+      await waitTerminal()
+      return { stopped: true }
     }
     if (Date.now() >= deadline) {
       throw new LocalScopeError('HOST_STOP_TIMEOUT', 'managed Host stop may already be committed; final verification failed. Run daemon status before retrying. The unit did not stop within the bounded window')
@@ -1063,7 +1127,8 @@ function requireLinuxUid(): number {
  * enables or restarts a unit and never creates a Client/Host.
  */
 export async function installProfileHostUnit(
-  options: HostStartOptions,
+  target: ProfileHostInstallTarget,
+  freshInputs: () => FreshUnitStartInputs,
   deps: HostManagerDeps = {},
 ): Promise<ProfileHostUnitInstall> {
   const uid = requireLinuxUid()
@@ -1083,21 +1148,24 @@ export async function installProfileHostUnit(
       throw new LocalScopeError('HOST_MANAGER_UNIT_CONFLICT', 'managed Host: the unit directory is not accessible', error)
     }
   }
-  const unitName = buildUnitName(options.profile, options.scope.scopeId)
-  let unit = inspectOwnedProfileUnit(options.scope, options.profile, unitDir)
+  const unitName = buildUnitName(target.profile, target.scope.scopeId)
+  let unit = inspectOwnedProfileUnit(target.scope, target.profile, unitDir)
   let created = false
   if (unit.kind === 'none') {
     // A FRESH unit launches the stable lexical Profile entry, never the frozen
     // physical store path the official resolution currently happens to expose.
+    const fresh = freshInputs()
     const content = renderUnitContent(collectUnitFacts({
-      ...options,
-      hostEntryPath: resolveStableProfileHostEntry(options.scope, options.hostEntryPath),
+      scope: { ...target.scope, dshVersion: fresh.dshVersion },
+      profile: target.profile,
+      dshAnchor: fresh.dshAnchor,
+      hostEntryPath: resolveStableProfileHostEntry(target.scope, fresh.hostEntryPath),
     }))
     // A fresh file may otherwise SHADOW a same-named unit the manager already
     // runs from a lower-priority path; refuse that before any write/reload.
     await assertFreshUnitNameIsNotShadowed(unitName, unitDir, runtimeDir, systemctl)
     created = installProfileUnit({ unitDir, unitName, content }).created
-    unit = inspectOwnedProfileUnit(options.scope, options.profile, unitDir)
+    unit = inspectOwnedProfileUnit(target.scope, target.profile, unitDir)
   }
   if (unit.kind !== 'owned') {
     throw new LocalScopeError('HOST_MANAGER_UNIT_CONFLICT', 'managed Host: the installed unit could not be confirmed')
@@ -1209,26 +1277,12 @@ function rollbackFreshUnit(unit: OwnedProfileUnit): Error | undefined {
   }
 }
 
-/**
- * Start the public daemon Host candidate. The ONE decision input is the
- * installed unit fact: no unit means the basic detached Host immediately, with
- * no user-manager probe and no systemctl call; an installed unit must be loaded
- * by the real manager with a matching FragmentPath, and is then started through
- * exactly one `systemctl --user start`. A manager failure or unit
- * conflict is thrown and NEVER degrades to a detached process; this function
- * never writes a unit.
- */
-export async function startPublicHostCandidate(
-  options: HostStartOptions,
-  deps: HostManagerDeps = {},
+/** Verify and start ONE already-inspected systemd profile unit without detached fallback. */
+async function startVerifiedProfileUnit(
+  unit: OwnedProfileUnit,
+  runtimeDir: string | undefined,
+  systemctl: SystemctlRunner,
 ): Promise<HostStartObservation> {
-  const uid = requireLinuxUid()
-  const unitDir = deps.unitDir !== undefined ? deps.unitDir(uid) : inspectExistingUserUnitDir()
-  if (unitDir === undefined) return spawnHostCandidate(options)
-  const unit = inspectOwnedProfileUnit(options.scope, options.profile, unitDir)
-  if (unit.kind === 'none') return spawnHostCandidate(options)
-  const systemctl = deps.systemctl ?? runSystemctl
-  const runtimeDir = selectRuntimeDir(uid)
   const state = await queryOwnedProfileUnit(unit, runtimeDir, systemctl)
   if (state.loadState === 'not-found') {
     throw new LocalScopeError('HOST_MANAGER_START_FAILED', 'managed Host: the installed unit is not loaded by the manager')
@@ -1242,14 +1296,34 @@ export async function startPublicHostCandidate(
 }
 
 /**
- * Validate only the canonical DSH anchor and profile facts needed to read an
- * installed LaunchAgent. This deliberately does not validate the current Node,
- * Host entry or build.
+ * Start the public daemon Host candidate. The ONE decision input is the
+ * installed unit fact: no unit means the basic detached Host immediately, with
+ * no user-manager probe and no systemctl call; an installed unit must be loaded
+ * by the real manager with a matching FragmentPath, and is then started through
+ * exactly one `systemctl --user start`. A manager failure or unit
+ * conflict is thrown and NEVER degrades to a detached process; this function
+ * never writes a unit.
+ */
+export async function startPublicHostCandidate(
+  options: DetachedHostStartOptions,
+  deps: HostManagerDeps = {},
+): Promise<HostStartObservation> {
+  const uid = requireLinuxUid()
+  const unitDir = deps.unitDir !== undefined ? deps.unitDir(uid) : inspectExistingUserUnitDir()
+  if (unitDir === undefined) return spawnHostCandidate(options)
+  const unit = inspectOwnedProfileUnit(options.scope, options.profile, unitDir)
+  if (unit.kind === 'none') return spawnHostCandidate(options)
+  return await startVerifiedProfileUnit(unit, selectRuntimeDir(uid), deps.systemctl ?? runSystemctl)
+}
+
+/**
+ * Collect only the profile ownership facts needed to inspect or control an
+ * installed LaunchAgent. This deliberately does not validate the current DSH
+ * anchor, Node, Host entry or build.
  */
 export function collectLaunchdProfileFacts(
-  scope: LocalScopeIdentity,
+  scope: ProfileScopeIdentity,
   profile: string,
-  dshAnchor: string,
 ): LaunchdProfileFacts {
   return {
     dshHome: scope.dshHome,
@@ -1257,12 +1331,13 @@ export function collectLaunchdProfileFacts(
     profileRealpath: scope.profileRealpath,
     profile,
     scopeId: scope.scopeId,
-    dshAnchor: readVerifiedDshAnchor(dshAnchor, scope.dshVersion),
   }
 }
 
 /** Collect the validated installed facts needed to render a new LaunchAgent. */
-export function collectLaunchdUnitFacts(options: HostStartOptions): LaunchdUnitFacts {
+export function collectLaunchdUnitFacts(
+  options: Pick<DetachedHostStartOptions, 'scope' | 'hostEntryPath' | 'dshAnchor' | 'profile'>,
+): LaunchdUnitFacts {
   const facts = collectUnitFacts(options)
   return {
     ...facts,
@@ -1284,6 +1359,25 @@ export async function startManagedHostCandidate(
   options: HostStartOptions,
   deps: HostManagerDeps = {},
 ): Promise<HostStartObservation> {
+  if (options.requiredNativeTarget !== undefined) {
+    if (options.requiredNativeTarget.kind === 'systemd') {
+      const uid = requireLinuxUid()
+      return await startVerifiedProfileUnit(
+        options.requiredNativeTarget.unit,
+        selectRuntimeDir(uid),
+        deps.systemctl ?? runSystemctl,
+      )
+    }
+    if (process.platform !== 'darwin') {
+      throw new LocalScopeError('B1_PLATFORM_UNSUPPORTED', 'managed Host: this LaunchAgent target requires macOS')
+    }
+    await startLaunchdService(
+      options.requiredNativeTarget.facts,
+      options.requiredNativeTarget.unit,
+      deps.launchd ?? {},
+    )
+    return () => undefined
+  }
   if (process.platform === 'win32') {
     // Windows has no OS service-manager owner in PR2: the public start is the
     // same detached process path as the internal qualification/peer path.
@@ -1292,7 +1386,7 @@ export async function startManagedHostCandidate(
   if (process.platform === 'darwin') {
     if (options.hostStartPolicy !== 'public') return spawnHostCandidate(options)
     const launchdDeps = deps.launchd ?? {}
-    const facts = collectLaunchdProfileFacts(options.scope, options.profile, options.dshAnchor)
+    const facts = collectLaunchdProfileFacts(options.scope, options.profile)
     const inspected = inspectOwnedLaunchdUnit(facts, launchdDeps)
     if (inspected.kind === 'none') return spawnHostCandidate(options)
     await startLaunchdService(facts, inspected.unit, launchdDeps)
@@ -1334,23 +1428,16 @@ export function hostCandidateEnvironment(
  * the canonical profile as cwd, detaches/unrefs and never claims a periodic
  * auto-restart (that is systemd-only).
  */
-export function spawnHostCandidate(options: HostStartOptions): HostStartObservation {
-  if (!isAbsolute(options.hostEntryPath)) {
-    throw new LocalScopeError('HOST_START_FAILED', 'managed Host: the installed Host entry path must be absolute')
-  }
-  let realEntry: string
-  try {
-    realEntry = realpathSync(options.hostEntryPath)
-  } catch (error) {
-    throw new LocalScopeError('HOST_START_FAILED', 'managed Host: the installed Host entry is not readable', error)
-  }
-  if (!lstatSync(realEntry).isFile()) {
-    throw new LocalScopeError('HOST_START_FAILED', 'managed Host: the installed Host entry must be a regular file')
-  }
-  assertEntrySelfLocation(options.hostEntryPath, 'HOST_START_FAILED', 'installed Host entry')
+export function spawnHostCandidate(options: DetachedHostStartOptions): HostStartObservation {
+  const packageRoot = verifyDetachedHostEntry(options.hostEntryPath)
   const scope = 'buildId' in options.scope
     ? options.scope as LocalScope
-    : materializeBuild(options.scope, installedPackageRootFromEntry(pathToFileURL(options.hostEntryPath).href))
+    : materializeBuild(
+        'bundleVersion' in options.scope
+          ? options.scope as LocalScopeIdentity
+          : Object.freeze({ ...options.scope, bundleVersion: readBundleVersion(packageRoot) }),
+        packageRoot,
+      )
   const logPath = join(scope.dir, 'host.log')
   let fd: number | undefined
   try {

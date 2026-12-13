@@ -7,7 +7,7 @@
  * emitted by the production Backend port via the bounded read-authority probe.
  */
 
-import { existsSync, mkdirSync, realpathSync, writeFileSync } from 'node:fs'
+import { mkdirSync, realpathSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 
@@ -15,21 +15,12 @@ import { expect, test } from 'vitest'
 
 import {
   createSplitProcessScene,
+  readWorkspaceBaseline,
   type SplitProcessClient,
   type SplitProcessScene,
 } from '../../../support/split-process-fixture.ts'
 
 type ProbeRecord = Record<string, any>
-
-interface WorkspaceSnapshotItem {
-  workspaceId: string
-  path: string | null
-  sessionIds: string[]
-}
-
-function canonicalExistingPath(path: string): string {
-  return existsSync(path) ? realpathSync(path) : path
-}
 
 async function waitForConfirmedDirectory(
   client: SplitProcessClient,
@@ -61,31 +52,6 @@ async function waitForConfirmedDirectory(
     }
     await sleep(50)
   }
-}
-
-async function readWorkspaceBaseline(client: SplitProcessClient, label: string): Promise<WorkspaceSnapshotItem[]> {
-  const dispatched = await client.readAuthority({ op: 'workspaces', window: 'peer-baseline' })
-  expect(dispatched.op, `${label}: unexpected read-authority op`).toBe('workspaces')
-  const frame = await client.waitForRecord(
-    record => record.m4b2s === 'qualification'
-      && record.op === 'read-authority-proof'
-      && record.nonce === dispatched.nonce
-      && record.phase === 'workspaces-frame',
-    `${label}: workspaces baseline frame`,
-  )
-  await client.waitForRecord(
-    record => record.m4b2s === 'qualification'
-      && record.op === 'read-authority-proof'
-      && record.nonce === dispatched.nonce
-      && record.phase === 'workspaces-ended',
-    `${label}: workspaces baseline terminal`,
-  )
-  const items: WorkspaceSnapshotItem[] = (Array.isArray(frame.items) ? frame.items : []).map((item: ProbeRecord) => ({
-    workspaceId: String(item.workspaceId),
-    path: typeof item.path === 'string' ? canonicalExistingPath(item.path) : null,
-    sessionIds: Array.isArray(item.sessionIds) ? item.sessionIds.map(String).sort() : [],
-  }))
-  return items.sort((left, right) => left.workspaceId.localeCompare(right.workspaceId))
 }
 
 async function directoryBrowseProbe(
@@ -168,7 +134,7 @@ test('lists only Host directories and rejects interrupted reads without register
 
     const sessionsBefore = [...await scene.sessionIds()].sort()
     const logCountBefore = scene.hostSessionLogCount()
-    const workspacesBefore = await readWorkspaceBaseline(client, 'directory-browse before')
+    const workspacesBefore = await readWorkspaceBaseline(client, 'directory-browse before', canonicalClientCwd)
 
     // Typed IPC boundary: an arbitrary raw path field is refused before any
     // probe record or signal is dispatched, and subsequent valid reads succeed.

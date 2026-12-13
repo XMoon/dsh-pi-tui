@@ -110,12 +110,12 @@ function dirname(path) {
   return index <= 0 ? '/' : path.slice(0, index)
 }
 
-/** All pi-tui diagnostic logs under the isolated $DSH_HOME/logs. */
+/** The isolated Direct role's runtime diagnostics logs (append instances). */
 function piTuiLogs(dshHome) {
-  const logsDir = join(dshHome, 'logs')
+  const logsDir = join(dshHome, 'logs', 'pi-tui-runtime', 'direct')
   if (!existsSync(logsDir)) return []
   return readdirSync(logsDir)
-    .filter(name => name.startsWith('pi-tui-') && name.endsWith('.log'))
+    .filter(name => name.startsWith('runtime-') && name.endsWith('.log'))
     .map(name => ({ name, text: readFileSync(join(logsDir, name), 'utf8') }))
 }
 
@@ -167,8 +167,8 @@ function assertProfileComposition({ profileDir, tarball, invocation, env }) {
 
   // The user patch layer: a POSITIVE allowlist, never an enumeration of the
   // patch operations we happen to remember. The only acceptable layer is the
-  // empty list or the candidate's own shipped `tui-app` config row, so every
-  // other row form (insert / disabled / override / name / group / intercept /
+  // empty list, so every row (including the candidate's own config row) and
+  // other form (insert / disabled / override / name / group / intercept /
   // isolate) and any unknown row key fails.
   const userPatchPath = join(profileDir, 'cordis.patch.yml')
   if (!existsSync(userPatchPath)) {
@@ -219,6 +219,7 @@ function writeLauncher(path, invocation, env, exitCodeFile) {
     'set -u',
     `export HOME=${shellQuote(env.HOME)}`,
     `export DSH_HOME=${shellQuote(env.DSH_HOME)}`,
+    'export DSH_PI_TUI_BACKEND=direct',
     'export TERM="${TERM:-xterm-256color}"',
     // --profile is a LAUNCHER flag: it must come FIRST, because everything
     // after the first unrecognized token is handed to the booted app verbatim.
@@ -319,7 +320,9 @@ function userPatchViolations(text) {
     .split(/\r?\n/u)
     .map(line => line.trim())
     .filter(line => line !== '' && !line.startsWith('#'))
-  return lines.filter(line => line !== '[]')
+  const violations = lines.filter(line => line !== '[]')
+  if (violations.length > 0) return violations
+  return lines.length === 1 ? [] : ['expected exactly one empty list']
 }
 
 /** Find the durable JSONL artifact of one session under $DSH_HOME/sessions.

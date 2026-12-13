@@ -15,7 +15,7 @@ import { readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { discoverTestFiles } from './test-discovery.mjs'
+import { discoverOrdinaryTestFiles } from './test-discovery.mjs'
 import { fixedWaitHelpers, fixedWaitsOf } from './fixed-wait-helpers.mjs'
 
 const ROOT = join(fileURLToPath(new URL('.', import.meta.url)), '..')
@@ -24,7 +24,7 @@ const TEST_ROOT = join(ROOT, 'test')
 function main() {
   const helpers = fixedWaitHelpers()
   const fixedWaits = {}
-  for (const rel of discoverTestFiles(TEST_ROOT, ['.test.ts', '.test.mjs'])) {
+  for (const rel of discoverOrdinaryTestFiles(TEST_ROOT)) {
     const count = fixedWaitsOf(rel, TEST_ROOT, helpers).length
     if (count > 0) fixedWaits[rel] = count
   }

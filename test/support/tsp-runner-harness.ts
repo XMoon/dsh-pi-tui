@@ -26,8 +26,8 @@ export async function waitUntil(label: string, predicate: () => boolean, timeout
   throw new Error(`timed out waiting for ${label}`)
 }
 
-/** Wait a fixed slice so the renderer/application frames can settle. */
-export async function settle(millis = 600): Promise<void> {
+/** Fixed observation slice; not a business or resource settlement signal. */
+export async function waitFixedSlice(millis = 600): Promise<void> {
   await new Promise(resolve => setTimeout(resolve, millis))
 }
 

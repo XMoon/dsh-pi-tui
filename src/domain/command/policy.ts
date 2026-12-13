@@ -434,7 +434,7 @@ export type ExitSessionActivity = 'working' | 'idle' | 'unknown'
 
 /** The user entry that raised one exit intent (provenance only — never a
  *  relaxation of the safety classification). */
-export type ExitIntentEntry = 'slash' | 'plain' | 'keyboard'
+export type ExitIntentEntry = 'slash' | 'plain' | 'keyboard' | 'backend-migration'
 
 /**
  * The one classified outcome of an exit intent. `direct-exit` leaves the

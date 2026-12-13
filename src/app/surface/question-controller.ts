@@ -126,6 +126,10 @@ export interface QuestionControllerDeps {
    * an ordinary poll.
    */
   readonly isAdmissibleSession: (sessionId: string) => boolean
+  /** SB-3: the Client-root archive fact for the continued late answer. Absent
+   *  only in a composition without the archive observation (fixtures), where
+   *  the legacy continued behavior is preserved with no fabricated fact. */
+  readonly archiveEligibility?: (sessionId: string) => import('../../runtime/session-workspace-facts-port.ts').SessionArchiveEligibility
   /** Monotonic-enough local clock (tests inject). */
   readonly now?: () => number
   /** Countdown tick interval (tests inject a short one). */
@@ -647,7 +651,10 @@ export class QuestionSurfaceController {
     // The official request's OWN Session identity travels as presentation-only
     // state: a plan-review inspection can then prove it belongs to the subject
     // this surface is showing (it never reaches the flow logic or the answer).
-    const status: TuiQuestionStatus = { reviewSessionId: request.sessionId }
+    const status: TuiQuestionStatus = {
+      reviewSessionId: request.sessionId,
+      ...(request.commit === undefined ? {} : { commit: () => request.commit!.commit() }),
+    }
     const local = new AbortController()
     const signal = request.signal === undefined ? local.signal : AbortSignal.any([local.signal, request.signal])
     let timedOut = false
@@ -888,8 +895,16 @@ export class QuestionSurfaceController {
       text: 'The Agent continued. Your answer will arrive as a new turn; Esc to answer later.',
       // Keep the user's progress live while they work, and restore it when this
       // is a reopen of the SAME call (§6).
-      onDraftChange: (draft) => { entry.draft = draft },
+      onDraftChange: (draft) => {
+        entry.draft = draft
+      },
       ...entry.draft === undefined ? {} : { initialDraft: entry.draft },
+      // SB-3: a human continued answer may only latch while the Session is
+      // archive-eligible. A refusal keeps the form open; the answer is never
+      // dispatched on the user's behalf.
+      ...(this.deps.archiveEligibility === undefined
+        ? {}
+        : { commit: () => this.deps.archiveEligibility!(entry.sessionId) === 'current' }),
     }
     try {
       // The panel is withdrawn through THIS signal when authority changes or
@@ -897,6 +912,25 @@ export class QuestionSurfaceController {
       // The Agent CONTINUED: the answer arrives as a new turn, so this form is
       // not an Agent-blocking wait even though it came from the Agent channel.
       const answers = await this.deps.ask(entry.questions.map(toTuiQuestion), controller.signal, status, false)
+      // SB-3: re-prove the archive posture IMMEDIATELY before the official
+      // continued dispatch (an archive can land after the local latch). The
+      // answer is preserved on the entry and never dispatched.
+      const archive = this.deps.archiveEligibility?.(entry.sessionId) ?? 'current'
+      if (archive !== 'current') {
+        this.deps.notify(
+          archive === 'archived'
+            ? 'Session archived — resolve or unarchive'
+            : 'Session archive state is unknown — reopen the Session to continue',
+          'error',
+        )
+        // The local form has already settled by this second cut, so the entry
+        // must return to the SAME parked state a refused/bad answer uses:
+        // its draft and question survive, and the Task Center can reopen it
+        // after Unarchive. Leaving it `visible` would falsely report an on-screen
+        // form whose flow is already gone (reopen would only repaint).
+        this.park(entry)
+        return
+      }
       const outcome = await this.deps.port.answerContinued(
         entry.sessionId,
         entry.callId,

@@ -1,7 +1,8 @@
 # Preset selection in the experimental TSP renderer
 
-`/preset` has PiTui and native TSP presentation adapters. Direct and PiTui remain
-the production defaults; TSP keeps the experimental opt-in described in
+`/preset` has PiTui and native TSP presentation adapters. Daemon is the default
+backend on supported platforms; PiTui is the default renderer. TSP keeps the
+experimental opt-in described in
 [overview.md](./overview.md).
 
 The Preset surface is TWO pages:
@@ -204,9 +205,6 @@ A real-pane run is a headless client; it says nothing about OS input methods or
 desktop font resolution. Layout parameters measured on one client build are not
 universal no-clipping guarantees; reachability is the contract.
 
-```sh
-node scripts/tern-pane-drive.mjs scripts/tern-pane-preset-ux.mjs
-```
-
-See [the harness guide](../guides/tern-pane-testing.md) for run preconditions,
-visibility-oracle rules and evidence tiers.
+For changes requiring real-pane verification, use a temporary flow against the
+current production presenter with [the harness guide](../guides/tern-pane-testing.md)
+for run preconditions, visibility-oracle rules and evidence tiers.

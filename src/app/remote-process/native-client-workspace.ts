@@ -3,6 +3,7 @@ import type {
   NativeReadFailure,
   NativeReadResult,
   NativeStaleFailure,
+  NativeWorkspaceRoster,
   NativeWorkspaceSummary,
 } from './native-client.ts'
 
@@ -35,7 +36,7 @@ function staleResult(): NativeStaleFailure {
 }
 
 type WorkspaceReadCandidate =
-  | { readonly kind: 'ok'; readonly value: readonly NativeWorkspaceSummary[] }
+  | { readonly kind: 'ok'; readonly value: NativeWorkspaceRoster }
   | { readonly kind: 'invalid' }
   | { readonly kind: 'unavailable' }
   | { readonly kind: 'closed' }
@@ -62,11 +63,24 @@ function workspaceSummaryOf(value: unknown): NativeWorkspaceSummary {
   }
 }
 
+/**
+ * Validate and detach one official registry-global Session-id list. The same
+ * official shape is used by the Workspace baseline sets and the archive result.
+ */
+export function nativeSessionIdListOf(value: unknown, label: string): readonly string[] {
+  if (!Array.isArray(value)) throw new TypeError(`${label}: expected an array`)
+  const ids = value as readonly unknown[]
+  if (ids.some(sessionId => typeof sessionId !== 'string' || sessionId === '')) {
+    throw new TypeError(`${label}: expected non-empty Session ids`)
+  }
+  return [...ids] as string[]
+}
+
 /** Read exactly one official baseline, including actual iterator teardown. */
 export async function readNativeWorkspaceBaseline(
   source: NativeWorkspaceReadSource,
   classifyReadFailure: (error: unknown) => NativeReadFailure,
-): Promise<NativeReadResult<readonly NativeWorkspaceSummary[]>> {
+): Promise<NativeReadResult<NativeWorkspaceRoster>> {
   if (source.isClosed()) return closedResult()
   const captured = source.generation.getSnapshot()
   if (captured === undefined) {
@@ -113,10 +127,15 @@ export async function readNativeWorkspaceBaseline(
               candidate = { kind: 'invalid' }
               break
             }
+            const record = baseline as Record<string, unknown>
             try {
               candidate = {
                 kind: 'ok',
-                value: ((baseline as Record<string, unknown>).items as unknown[]).map(workspaceSummaryOf),
+                value: {
+                  items: (record.items as unknown[]).map(workspaceSummaryOf),
+                  archivedSessionIds: nativeSessionIdListOf(record.archivedSessionIds, 'Workspace archive set'),
+                  pinnedSessionIds: nativeSessionIdListOf(record.pinnedSessionIds, 'Workspace pin set'),
+                },
               }
             } catch {
               candidate = { kind: 'invalid' }

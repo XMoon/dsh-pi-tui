@@ -114,6 +114,10 @@ export type QueueChordId = keyof typeof QUEUE_CHORDS
 export const SESSION_WORKSPACE_CHORDS = {
   folderCycle: { keys: ['tab', 'shift+tab'], label: 'Tab/Shift+Tab' },
   inspect: { keys: ['f2'], label: 'F2' },
+  /** SB-3: the same-lease Actions page for the selected Session row. */
+  actions: { keys: ['f3'], label: 'F3' },
+  /** SB-3: the same-lease Archived-sessions view filter. */
+  view: { keys: ['f4'], label: 'F4' },
 } as const
 
 /** The display name of a bare (unmodified) key id. */

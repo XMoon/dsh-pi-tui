@@ -112,12 +112,11 @@ state owner, lifecycle owner, IO authority, primary callers and forbidden depend
 
 ## Server/client architecture
 
-The current production backend is Direct. The durable Host/Client contract is
+The durable Host/Client contract, including backend selection, is
 `docs/architecture/host-client.md`; migration stage status lives in GitHub
 issues/PRs, not in repository docs.
 
-- Direct remains the production default until an explicit migration milestone;
-  do not silently change `dsh --profile pi-tui`, `--session`, or `--preset`, or
+- Do not silently change `dsh --profile pi-tui`, `--session`, or `--preset`, or
   implement future milestones opportunistically during unrelated work.
 - New Host-owned behavior must not add direct Host coupling outside the approved
   semantic-port boundary. `scripts/client-boundary-gate.mjs` and
@@ -201,14 +200,14 @@ extension-facing contract.
   See `docs/architecture/surface-catalog.md`.
 - **Question flow stays in the editor seat.** Keep one unified, budgeted
   scrollport and preserve its seat/modal ownership. See
-  `test/tui/question-flow.test.ts` and `test/domain/rendering.test.ts`.
+  `test/tui/question-flow.vitest.ts` and `test/domain/question-seat.vitest.ts`.
 - **Managed overlays follow the overlay/focus contract.** Logical intent is
   committed before any fork call that can synchronously run a plugin callback,
   and a callback's newer operation always wins; the host derives the focused
   seat from the live physical focus. See `docs/architecture/overlay-focus.md`.
 - **Context presentation does not rewrite model input.** Keep model-facing bytes
   untouched; render parsed skill/system envelopes, never raw XML. See
-  `test/domain/rendering.test.ts`.
+  `test/domain/transcript-rendering.vitest.ts`.
 - **Prove lifecycle invariants with a probe, not with intuition.** For
   generation/lease, proxy-receiver, attachment and teardown-idempotence changes,
   confirm the real numbers and identities (a targeted probe or test) instead of

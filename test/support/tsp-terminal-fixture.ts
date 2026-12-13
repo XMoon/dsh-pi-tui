@@ -248,7 +248,9 @@ export function installTspPane(options: {
     ...(options.modelQuick === true ? ['input'] : []),
     ...(options.presetPicker === true ? ['picker', 'row', 'overlay', 'text', 'md', 'kv'] : []),
     ...(options.webPicker === true ? ['picker', 'row', 'overlay', 'text'] : []),
-    ...(options.sessionBrowser === true ? ['picker', 'row', 'overlay', 'text', 'kv'] : []),
+    // The native Rename editor is a `field` wrapping an `input`; both are part
+    // of the Session Browser's own negotiated set now.
+    ...(options.sessionBrowser === true ? ['picker', 'row', 'overlay', 'text', 'kv', 'input', 'field'] : []),
     ...(options.workDetails === true ? ['row', 'text'] : []),
     ...(options.nativeImages === true ? ['image'] : []),
     ...(options.nativeChart === true ? ['chart'] : []),

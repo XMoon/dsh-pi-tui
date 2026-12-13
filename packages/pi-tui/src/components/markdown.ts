@@ -2,6 +2,13 @@ import { Marked, type Token, Tokenizer, type TokenizerExtension, type Tokens, ty
 import markedCjkFriendly from "marked-cjk-friendly";
 import type { AltScreenSearchSegment } from "../alt-screen-search.ts";
 import { renderLatex } from "../latex.ts";
+import {
+	bindSelectionRowMetadata,
+	type CellSpan,
+	getSelectionRowMetadata,
+	type RowSelectionMeta,
+	shiftSelectionRow,
+} from "../selection-row-metadata.ts";
 import { getCapabilities, hyperlink, isImageLine } from "../terminal-image.ts";
 import type { Component } from "../tui.ts";
 import {
@@ -13,6 +20,7 @@ import {
 	stripTerminalSequences,
 	visibleWidth,
 	wrapTextWithAnsi,
+	wrapTextWithAnsiWithSelection,
 } from "../utils.ts";
 
 const STRICT_STRIKETHROUGH_REGEX = /^(~~)(?=[^\s~])((?:\\.|[^\\])*?(?:\\.|[^\s~\\]))\1(?=[^~]|$)/;
@@ -872,6 +880,7 @@ export class Markdown implements Component {
 		const blocks = new Map<string, RenderedBlock>();
 		if (!proofMode) this.blocks = new WeakRef(blocks);
 		const contentLines: string[] = [];
+		const contentMetadata: RowSelectionMeta[] = [];
 		for (let i = 0; i < tokens.length; i++) {
 			const token = tokens[i];
 			const nextTokenType = tokens[i + 1]?.type;
@@ -887,13 +896,20 @@ export class Markdown implements Component {
 			// (including their highlighted-code cache) exactly like an ordinary render.
 			const readPrevious = proofMode || reuseBlocks;
 			const reused = readPrevious && !proofTarget ? (blocks.get(key) ?? previousBlocks?.get(key)) : undefined;
-			const block = reused ?? { width: -1, nextTokenType, lines: [], highlightedCode: new Map() };
+			const block: RenderedBlock = reused ?? { width: -1, nextTokenType, lines: [], highlightedCode: new Map() };
 			if (block.width !== width || block.nextTokenType !== nextTokenType) {
 				this.renderBlock(block, token, nextTokenType, width, contentWidth);
 			}
 			if (reuseBlocks || this.primingProofBlocks) blocks.set(key, block);
-			for (const line of block.lines) {
-				contentLines.push(line);
+			const blockSelection = getSelectionRowMetadata(block.lines);
+			for (let row = 0; row < block.lines.length; row++) {
+				const selectionRow = blockSelection?.[row];
+				contentMetadata.push(
+					selectionRow === undefined
+						? { kind: "legacy", spans: [], joinBefore: undefined, owner: this, row: contentLines.length }
+						: { ...selectionRow, owner: this, row: contentLines.length },
+				);
+				contentLines.push(block.lines[row]!);
 			}
 		}
 
@@ -909,6 +925,24 @@ export class Markdown implements Component {
 
 		// Combine top padding, content, and bottom padding
 		const result = emptyLines.concat(contentLines, emptyLines);
+		const metadata: RowSelectionMeta[] = [
+			...emptyLines.map((_line, index) => ({
+				kind: "layout" as const,
+				spans: [],
+				joinBefore: undefined,
+				owner: this,
+				row: index,
+			})),
+			...contentMetadata,
+			...emptyLines.map((_line, index) => ({
+				kind: "layout" as const,
+				spans: [],
+				joinBefore: undefined,
+				owner: this,
+				row: contentLines.length + this.paddingY + index,
+			})),
+		];
+		if (result.length > 0) bindSelectionRowMetadata(result, metadata);
 
 		return result.length > 0 ? result : [""];
 	}
@@ -1394,12 +1428,25 @@ export class Markdown implements Component {
 		const rightMargin = " ".repeat(this.paddingX);
 		const bgFn = this.defaultTextStyle?.bgColor;
 		const lines: string[] = [];
-		for (const line of this.renderToken(token, contentWidth, nextTokenType)) {
+		const metadata: RowSelectionMeta[] = [];
+		const tokenLines = this.renderToken(token, contentWidth, nextTokenType);
+		const tokenMetadata = getSelectionRowMetadata(tokenLines);
+		let carryJoin = "";
+		for (let index = 0; index < tokenLines.length; index++) {
+			const line = tokenLines[index]!;
+			const sourceRow = tokenMetadata?.[index];
 			if (isImageLine(line)) {
 				lines.push(line);
+				metadata.push({ kind: "layout", spans: [], joinBefore: undefined, owner: this, row: metadata.length });
+				carryJoin = "";
 				continue;
 			}
-			for (const wrappedLine of wrapTextWithAnsi(line, contentWidth)) {
+			const initialJoin = index === 0 ? undefined : "\n";
+			const wrap = wrapTextWithAnsiWithSelection(line, contentWidth, sourceRow === undefined ? undefined : [sourceRow], initialJoin, carryJoin);
+			carryJoin = wrap.carryJoin;
+			for (let wrappedIndex = 0; wrappedIndex < wrap.lines.length; wrappedIndex++) {
+				const wrappedLine = wrap.lines[wrappedIndex]!;
+				const trace = wrap.selection[wrappedIndex]!;
 				const lineWithMargins = leftMargin + wrappedLine + rightMargin;
 				if (bgFn) {
 					lines.push(applyBackgroundToLine(lineWithMargins, width, bgFn));
@@ -1408,11 +1455,25 @@ export class Markdown implements Component {
 					const paddingNeeded = Math.max(0, width - visibleWidth(lineWithMargins));
 					lines.push(lineWithMargins + " ".repeat(paddingNeeded));
 				}
+				metadata.push({
+					kind: trace.kind,
+					spans:
+						trace.kind === "content"
+							? trace.spans.map((span) => ({
+									startCol: span.startCol + this.paddingX,
+									endCol: span.endCol + this.paddingX,
+								}))
+							: [],
+					joinBefore: trace.joinBefore,
+					owner: this,
+					row: metadata.length,
+				});
 			}
 		}
 		this.blockHighlightedCode = undefined;
 		flattenLines(lines);
 		block.lines = lines;
+		bindSelectionRowMetadata(lines, metadata);
 		block.width = width;
 		block.nextTokenType = nextTokenType;
 	}
@@ -1500,6 +1561,44 @@ export class Markdown implements Component {
 		};
 	}
 
+	/** Append one token-level row plus its copy provenance (X081). */
+	private pushSelectionRow(
+		lines: string[],
+		metadata: RowSelectionMeta[],
+		line: string,
+		options: {
+			kind?: RowSelectionMeta["kind"];
+			spans?: readonly CellSpan[];
+			joinBefore?: string;
+		} = {},
+	): void {
+		const kind = options.kind ?? "content";
+		const spans = kind === "content" ? (options.spans ?? [{ startCol: 0, endCol: visibleWidth(line) }]) : [];
+		lines.push(line);
+		metadata.push({ kind, spans, joinBefore: options.joinBefore, owner: this, row: metadata.length });
+	}
+
+	/** Append a nested renderer's rows, preserving (and optionally shifting) its provenance. */
+	private appendSelectionRows(
+		lines: string[],
+		metadata: RowSelectionMeta[],
+		rows: readonly string[],
+		shift = 0,
+	): void {
+		const source = getSelectionRowMetadata(rows);
+		for (let index = 0; index < rows.length; index++) {
+			const row = metadata.length;
+			const meta = source?.[index];
+			lines.push(rows[index]!);
+			if (meta === undefined) {
+				metadata.push({ kind: "legacy", spans: [], joinBefore: undefined, owner: this, row });
+			} else {
+				const shifted = shift === 0 ? meta : shiftSelectionRow(meta, shift);
+				metadata.push({ ...shifted, owner: this, row });
+			}
+		}
+	}
+
 	private renderToken(
 		token: Token,
 		width: number,
@@ -1507,6 +1606,7 @@ export class Markdown implements Component {
 		styleContext?: InlineStyleContext,
 	): string[] {
 		const lines: string[] = [];
+		const metadata: RowSelectionMeta[] = [];
 
 		switch (token.type) {
 			case "heading": {
@@ -1530,25 +1630,25 @@ export class Markdown implements Component {
 
 				const headingText = this.renderInlineTokens(token.tokens || [], headingStyleContext);
 				const styledHeading = headingLevel >= 3 ? headingStyleFn(headingPrefix) + headingText : headingText;
-				lines.push(styledHeading);
+				this.pushSelectionRow(lines, metadata, styledHeading);
 				if (nextTokenType && nextTokenType !== "space") {
-					lines.push(""); // Add spacing after headings (unless space token follows)
+					this.pushSelectionRow(lines, metadata, "", { kind: "blank" }); // Add spacing after headings (unless space token follows)
 				}
 				break;
 			}
 
 			case "paragraph": {
 				const paragraphText = this.renderInlineTokens(token.tokens || [], styleContext);
-				lines.push(paragraphText);
+				this.pushSelectionRow(lines, metadata, paragraphText);
 				// Don't add spacing if next token is space or list
 				if (nextTokenType && nextTokenType !== "list" && nextTokenType !== "space") {
-					lines.push("");
+					this.pushSelectionRow(lines, metadata, "", { kind: "blank" });
 				}
 				break;
 			}
 
 			case "text":
-				lines.push(this.renderInlineTokens([token], styleContext));
+				this.pushSelectionRow(lines, metadata, this.renderInlineTokens([token], styleContext));
 				break;
 
 			case "latexBlock": {
@@ -1563,18 +1663,21 @@ export class Markdown implements Component {
 				}
 				const tracedRendered = this.proofWrapRendered(token, rendered, latexToken.pending === true);
 				for (const line of tracedRendered.split("\n")) {
-					lines.push(this.applyDefaultStyle(line));
+					this.pushSelectionRow(lines, metadata, this.applyDefaultStyle(line));
 				}
 				if (nextTokenType && nextTokenType !== "space") {
-					lines.push("");
+					this.pushSelectionRow(lines, metadata, "", { kind: "blank" });
 				}
 				break;
 			}
 
 			case "code": {
 				const indent = this.theme.codeBlockIndent ?? "  ";
+				const indentWidth = visibleWidth(indent);
 				const trace = this.proofCodeTrace(token);
-				lines.push(this.theme.codeBlockBorder(`\`\`\`${token.lang || ""}`));
+				this.pushSelectionRow(lines, metadata, this.theme.codeBlockBorder(`\`\`\`${token.lang || ""}`), {
+					kind: "layout",
+				});
 				const codeLines = token.text.split("\n");
 				if (this.theme.highlightCode) {
 					const key = `${token.lang ?? ""}\0${token.text}`;
@@ -1591,7 +1694,14 @@ export class Markdown implements Component {
 						if (trace !== undefined && highlighted.length === codeLines.length && trace.lineIndex === index) {
 							hlLine = this.insertProofRange(hlLine, codeLines[index]!, trace.start, trace.end, "code-highlight-mismatch");
 						}
-						lines.push(`${indent}${hlLine}`);
+						const codeWidth = visibleWidth(hlLine);
+						this.pushSelectionRow(lines, metadata, `${indent}${hlLine}`, {
+							kind: codeWidth === 0 ? "blank" : "content",
+							spans:
+								codeWidth === 0
+									? []
+									: [{ startCol: indentWidth, endCol: indentWidth + codeWidth }],
+						});
 					}
 				} else {
 					// Split code by newlines and style each line
@@ -1600,19 +1710,26 @@ export class Markdown implements Component {
 						if (trace !== undefined && trace.lineIndex === index) {
 							codeLine = this.insertProofRange(codeLine, codeLines[index]!, trace.start, trace.end, "code-style-mismatch");
 						}
-						lines.push(`${indent}${codeLine}`);
+						const codeWidth = visibleWidth(codeLine);
+						this.pushSelectionRow(lines, metadata, `${indent}${codeLine}`, {
+							kind: codeWidth === 0 ? "blank" : "content",
+							spans:
+								codeWidth === 0
+									? []
+									: [{ startCol: indentWidth, endCol: indentWidth + codeWidth }],
+						});
 					}
 				}
-				lines.push(this.theme.codeBlockBorder("```"));
+				this.pushSelectionRow(lines, metadata, this.theme.codeBlockBorder("```"), { kind: "layout" });
 				if (nextTokenType && nextTokenType !== "space") {
-					lines.push(""); // Add spacing after code blocks (unless space token follows)
+					this.pushSelectionRow(lines, metadata, "", { kind: "blank" });
 				}
 				break;
 			}
 
 			case "list": {
 				const listLines = this.renderList(token as Tokens.List, 0, width, styleContext);
-				lines.push(...listLines);
+				this.appendSelectionRows(lines, metadata, listLines);
 				// Don't add spacing after lists if a space token follows
 				// (the space token will handle it)
 				break;
@@ -1620,7 +1737,7 @@ export class Markdown implements Component {
 
 			case "table": {
 				const tableLines = this.renderTable(token as Tokens.Table, width, nextTokenType, styleContext);
-				lines.push(...tableLines);
+				this.appendSelectionRows(lines, metadata, tableLines);
 				break;
 			}
 
@@ -1641,9 +1758,11 @@ export class Markdown implements Component {
 				if (width < 3) {
 					const quoteTokens = token.tokens || [];
 					for (let i = 0; i < quoteTokens.length; i++) {
-						for (const line of this.renderToken(quoteTokens[i], width, quoteTokens[i + 1]?.type, styleContext)) {
-							lines.push(line);
-						}
+						this.appendSelectionRows(
+							lines,
+							metadata,
+							this.renderToken(quoteTokens[i], width, quoteTokens[i + 1]?.type, styleContext),
+						);
 					}
 					break;
 				}
@@ -1660,41 +1779,63 @@ export class Markdown implements Component {
 				};
 				const quoteTokens = token.tokens || [];
 				const renderedQuoteLines: string[] = [];
+				const renderedQuoteMetadata: RowSelectionMeta[] = [];
 				for (let i = 0; i < quoteTokens.length; i++) {
 					const quoteToken = quoteTokens[i];
 					const nextQuoteToken = quoteTokens[i + 1];
-					for (const line of this.renderToken(
-						quoteToken,
-						quoteContentWidth,
-						nextQuoteToken?.type,
-						quoteInlineStyleContext,
-					)) {
-						renderedQuoteLines.push(line);
-					}
+					this.appendSelectionRows(
+						renderedQuoteLines,
+						renderedQuoteMetadata,
+						this.renderToken(quoteToken, quoteContentWidth, nextQuoteToken?.type, quoteInlineStyleContext),
+					);
 				}
 
 				// Avoid rendering an extra empty quote line before the outer blockquote spacing.
 				while (renderedQuoteLines.length > 0 && renderedQuoteLines[renderedQuoteLines.length - 1] === "") {
 					renderedQuoteLines.pop();
+					renderedQuoteMetadata.pop();
 				}
 
-				for (const quoteLine of renderedQuoteLines) {
+				let quoteCarry = "";
+				for (let index = 0; index < renderedQuoteLines.length; index++) {
+					const quoteLine = renderedQuoteLines[index]!;
+					const quoteMeta = renderedQuoteMetadata[index]!;
 					const styledLine = applyQuoteStyle(quoteLine);
-					const wrappedLines = wrapTextWithAnsi(styledLine, quoteContentWidth);
-					for (const wrappedLine of wrappedLines) {
-						lines.push(this.theme.quoteBorder("│ ") + wrappedLine);
+					const initialJoin = index === 0 ? undefined : "\n";
+					const wrap = wrapTextWithAnsiWithSelection(styledLine, quoteContentWidth, [quoteMeta], initialJoin, quoteCarry);
+					quoteCarry = wrap.carryJoin;
+					for (let wrappedIndex = 0; wrappedIndex < wrap.lines.length; wrappedIndex++) {
+						const trace = wrap.selection[wrappedIndex]!;
+						this.pushSelectionRow(
+							lines,
+							metadata,
+							this.theme.quoteBorder("│ ") + wrap.lines[wrappedIndex]!,
+							{
+								kind: trace.kind,
+								spans:
+									trace.kind === "content"
+										? trace.spans.map((span) => ({
+												startCol: span.startCol + 2,
+												endCol: span.endCol + 2,
+											}))
+										: [],
+								joinBefore: trace.joinBefore,
+							},
+						);
 					}
 				}
 				if (nextTokenType && nextTokenType !== "space") {
-					lines.push(""); // Add spacing after blockquotes (unless space token follows)
+					this.pushSelectionRow(lines, metadata, "", { kind: "blank" });
 				}
 				break;
 			}
 
 			case "hr":
-				lines.push(this.theme.hr("─".repeat(Math.min(width, 80))));
+				this.pushSelectionRow(lines, metadata, this.theme.hr("─".repeat(Math.min(width, 80))), {
+					kind: "layout",
+				});
 				if (nextTokenType && nextTokenType !== "space") {
-					lines.push(""); // Add spacing after horizontal rules (unless space token follows)
+					this.pushSelectionRow(lines, metadata, "", { kind: "blank" });
 				}
 				break;
 
@@ -1702,23 +1843,24 @@ export class Markdown implements Component {
 				// Render HTML as plain text (escaped for terminal)
 				this.proofUnsupported(token);
 				if ("raw" in token && typeof token.raw === "string") {
-					lines.push(this.applyDefaultStyle(token.raw.trim()));
+					this.pushSelectionRow(lines, metadata, this.applyDefaultStyle(token.raw.trim()));
 				}
 				break;
 
 			case "space":
 				// Space tokens represent blank lines in markdown
-				lines.push("");
+				this.pushSelectionRow(lines, metadata, "", { kind: "blank" });
 				break;
 
 			default:
 				// Handle any other token types as plain text
 				this.proofUnsupported(token);
 				if ("text" in token && typeof token.text === "string") {
-					lines.push(token.text);
+					this.pushSelectionRow(lines, metadata, token.text);
 				}
 		}
 
+		bindSelectionRowMetadata(lines, metadata);
 		return lines;
 	}
 
@@ -1852,6 +1994,7 @@ export class Markdown implements Component {
 	 */
 	private renderList(token: Tokens.List, depth: number, width: number, styleContext?: InlineStyleContext): string[] {
 		const lines: string[] = [];
+		const metadata: RowSelectionMeta[] = [];
 		const indent = "    ".repeat(depth);
 		// Use the list's start property (defaults to 1 for ordered lists)
 		const startNumber = typeof token.start === "number" ? token.start : 1;
@@ -1872,19 +2015,68 @@ export class Markdown implements Component {
 			const continuationPrefix = indent + " ".repeat(visibleWidth(marker));
 			const itemWidth = Math.max(1, width - visibleWidth(firstPrefix));
 			let renderedAnyLine = false;
+			let itemCarry = "";
 
 			for (const itemToken of item.tokens) {
 				if (itemToken.type === "list") {
-					lines.push(...this.renderList(itemToken as Tokens.List, depth + 1, width, styleContext));
+					this.appendSelectionRows(
+						lines,
+						metadata,
+						this.renderList(itemToken as Tokens.List, depth + 1, width, styleContext),
+					);
 					renderedAnyLine = true;
 					continue;
 				}
 
 				const itemLines = this.renderToken(itemToken, itemWidth, undefined, styleContext);
-				for (const line of itemLines) {
-					for (const wrappedLine of wrapTextWithAnsi(line, itemWidth)) {
-						const linePrefix = renderedAnyLine ? continuationPrefix : firstPrefix;
-						lines.push(linePrefix + wrappedLine);
+				const itemMetadata = getSelectionRowMetadata(itemLines);
+				for (let lineIndex = 0; lineIndex < itemLines.length; lineIndex++) {
+					const line = itemLines[lineIndex]!;
+					const sourceRow = itemMetadata?.[lineIndex];
+					const initialJoin = lineIndex === 0 ? undefined : "\n";
+					const wrap = wrapTextWithAnsiWithSelection(
+						line,
+						itemWidth,
+						sourceRow === undefined ? undefined : [sourceRow],
+						initialJoin,
+						itemCarry,
+					);
+					itemCarry = wrap.carryJoin;
+					for (let wrappedIndex = 0; wrappedIndex < wrap.lines.length; wrappedIndex++) {
+						const trace = wrap.selection[wrappedIndex]!;
+						const firstRow = !renderedAnyLine;
+						const linePrefix = firstRow ? firstPrefix : continuationPrefix;
+						const prefixWidth = visibleWidth(linePrefix);
+						lines.push(linePrefix + wrap.lines[wrappedIndex]!);
+						if (trace.kind === "content") {
+							// The first row keeps the list marker (semantic structure) but must
+							// not re-include a prefix the child already excluded (a quote border
+							// inside the item). Continuation rows only take the child's spans.
+							const shiftedSpans = trace.spans.map((span) => ({
+								startCol: span.startCol + prefixWidth,
+								endCol: span.endCol + prefixWidth,
+							}));
+							const spans = firstRow
+								? prefixWidth > 0
+									? [{ startCol: 0, endCol: prefixWidth }, ...shiftedSpans]
+									: shiftedSpans
+								: shiftedSpans;
+							metadata.push({
+								kind: "content",
+								spans,
+								joinBefore: trace.joinBefore,
+								owner: this,
+								row: metadata.length,
+							});
+						} else {
+							metadata.push({
+								kind: trace.kind,
+								spans: [],
+								joinBefore: trace.joinBefore,
+								owner: this,
+								row: metadata.length,
+							});
+						}
 						renderedAnyLine = true;
 					}
 				}
@@ -1892,13 +2084,22 @@ export class Markdown implements Component {
 
 			if (!renderedAnyLine) {
 				lines.push(firstPrefix);
+				metadata.push({
+					kind: "content",
+					spans: [{ startCol: 0, endCol: visibleWidth(firstPrefix) }],
+					joinBefore: undefined,
+					owner: this,
+					row: metadata.length,
+				});
 			}
 
 			if (token.loose && !isLastItem) {
 				lines.push("");
+				metadata.push({ kind: "blank", spans: [], joinBefore: undefined, owner: this, row: metadata.length });
 			}
 		}
 
+		bindSelectionRowMetadata(lines, metadata);
 		return lines;
 	}
 
@@ -1943,10 +2144,30 @@ export class Markdown implements Component {
 		styleContext?: InlineStyleContext,
 	): string[] {
 		const lines: string[] = [];
+		const metadata: RowSelectionMeta[] = [];
+		const push = (
+			line: string,
+			kind: RowSelectionMeta["kind"] = "content",
+			spans?: readonly CellSpan[],
+			joinBefore?: string,
+		): void => {
+			lines.push(line);
+			metadata.push({
+				kind,
+				spans: kind === "content" ? (spans ?? [{ startCol: 0, endCol: visibleWidth(line) }]) : [],
+				joinBefore,
+				owner: this,
+				row: metadata.length,
+			});
+		};
+		const finish = (): string[] => {
+			bindSelectionRowMetadata(lines, metadata);
+			return lines;
+		};
 		const numCols = token.header.length;
 
 		if (numCols === 0) {
-			return lines;
+			return finish();
 		}
 
 		// Calculate border overhead: "│ " + (n-1) * " │ " + " │"
@@ -1955,11 +2176,17 @@ export class Markdown implements Component {
 		const availableForCells = availableWidth - borderOverhead;
 		if (availableForCells < numCols) {
 			// Too narrow to render a stable table. Fall back to raw markdown.
-			const fallbackLines = token.raw ? wrapTextWithAnsi(token.raw, availableWidth) : [];
-			if (nextTokenType && nextTokenType !== "space") {
-				fallbackLines.push("");
+			if (token.raw) {
+				const wrap = wrapTextWithAnsiWithSelection(token.raw, availableWidth);
+				for (let index = 0; index < wrap.lines.length; index++) {
+					const trace = wrap.selection[index]!;
+					push(wrap.lines[index]!, trace.kind, trace.spans, trace.joinBefore);
+				}
 			}
-			return fallbackLines;
+			if (nextTokenType && nextTokenType !== "space") {
+				push("", "blank");
+			}
+			return finish();
 		}
 
 		const maxUnbrokenWordWidth = 30;
@@ -2066,7 +2293,7 @@ export class Markdown implements Component {
 
 		// Render top border
 		const topBorderCells = columnWidths.map((w) => "─".repeat(w));
-		lines.push(`┌─${topBorderCells.join("─┬─")}─┐`);
+		push(`┌─${topBorderCells.join("─┬─")}─┐`);
 
 		// Render header with wrapping
 		const headerCellLines: string[][] = token.header.map((cell, i) => {
@@ -2081,13 +2308,13 @@ export class Markdown implements Component {
 				const padded = text + " ".repeat(Math.max(0, columnWidths[colIdx] - visibleWidth(text)));
 				return this.theme.bold(padded);
 			});
-			lines.push(`│ ${rowParts.join(" │ ")} │`);
+			push(`│ ${rowParts.join(" │ ")} │`);
 		}
 
 		// Render separator
 		const separatorCells = columnWidths.map((w) => "─".repeat(w));
 		const separatorLine = `├─${separatorCells.join("─┼─")}─┤`;
-		lines.push(separatorLine);
+		push(separatorLine);
 
 		// Render rows with wrapping
 		for (let rowIndex = 0; rowIndex < token.rows.length; rowIndex++) {
@@ -2103,21 +2330,21 @@ export class Markdown implements Component {
 					const text = cellLines[lineIdx] || "";
 					return text + " ".repeat(Math.max(0, columnWidths[colIdx] - visibleWidth(text)));
 				});
-				lines.push(`│ ${rowParts.join(" │ ")} │`);
+				push(`│ ${rowParts.join(" │ ")} │`);
 			}
 
 			if (rowIndex < token.rows.length - 1) {
-				lines.push(separatorLine);
+				push(separatorLine);
 			}
 		}
 
 		// Render bottom border
 		const bottomBorderCells = columnWidths.map((w) => "─".repeat(w));
-		lines.push(`└─${bottomBorderCells.join("─┴─")}─┘`);
+		push(`└─${bottomBorderCells.join("─┴─")}─┘`);
 
 		if (nextTokenType && nextTokenType !== "space") {
-			lines.push(""); // Add spacing after table
+			push("", "blank"); // Add spacing after table
 		}
-		return lines;
+		return finish();
 	}
 }

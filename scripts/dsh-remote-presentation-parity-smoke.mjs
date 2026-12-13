@@ -586,6 +586,7 @@ async function main() {
       assert.equal(outcome.status, 'compared')
       assert.equal(outcome.report.comparable, true)
       assert.deepEqual(outcome.report.mismatches, [])
+      assert.deepEqual(outcome.report.skipped, [])
       const pageProjection = projectPresentationSnapshot(remoteSnapshot, { focusMode: true, windowTurns: 100 })
       const pageClosing = pageProjection.messages.find(message => message.kind === 'assistant' && message.text === `answer ${BOUNDARY_TURN}`)
       if (pageClosing?.deliverables !== undefined) {

@@ -35,7 +35,7 @@ export interface LlmLike {
  * Whether a resolved model can accept image input: unknown metadata is
  * treated as capable (the harness still re-checks at admission).
  */
-export function modelSupportsImages(info: ResolvedModelInfoLike): boolean {
+function modelSupportsImages(info: ResolvedModelInfoLike): boolean {
   if (info.inputModalities === undefined) return true
   return info.inputModalities.includes('image')
 }

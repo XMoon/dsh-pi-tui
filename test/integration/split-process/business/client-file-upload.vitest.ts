@@ -240,7 +240,15 @@ async function stageAttachment(
   await waitForFrame(client, frame => splitFrame(frame).composer.includes('❯'), `${label}: composer ready`)
   const draft = `${command} ${filePath}`
   await client.type(draft)
-  await waitForFrame(client, frame => splitFrame(frame).composer.includes(draft), `${label}: typed ${command}`)
+  await waitForFrame(client, frame => {
+    const [first, ...continuations] = splitFrame(frame).composer.split('\n').map(line => line.trimEnd())
+    // These fixture paths are single tokens. The editor may wrap the token
+    // after the command and across several indented display rows.
+    return (first === `❯ ${draft}` && continuations.length === 0)
+      || (first === `❯ ${command}` && continuations.length > 0
+        && continuations.every(line => line.startsWith('  '))
+        && continuations.map(line => line.slice(2)).join('') === filePath)
+  }, `${label}: typed ${command}`)
   await client.press('Enter')
   const pattern = placeholderKind === 'image' ? /\[image #\d+ \([^)]+\)\]/u : /\[file #\d+ \([^)]+\)\]/u
   const frame = await waitForFrame(

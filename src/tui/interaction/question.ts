@@ -456,7 +456,9 @@ export function planReviewOf(
  * LIVE executability probe (Fullscreen can toggle while the flow stays parked
  * in the seat), `inspect` the one-shot transcript locate, and `cardPresent` a
  * local read-only probe answering whether the reviewed plan card is provably
- * present in the mounted transcript (the "plan above in terminal history"). */
+ * READABLE in the mounted transcript — present AND effectively expanded, so a
+ * present but folded card is never claimed as "the plan above in terminal
+ * history". */
 interface PlanInspectionSeam {
   canInspect: () => boolean
   inspect: () => boolean
@@ -733,24 +735,24 @@ export class QuestionFlow implements Component, Focusable {
   }
 
   /** The plan decision rows in FIXED order: `View plan` first (Fullscreen
-   * only, offered by the host through {@link beginPlanInspection}), then
-   * `Keep planning…` (feedback), then the official approve label last. The
-   * approve row is never the default cursor. */
+   * only, offered by the host through {@link setPlanInspection}), then the
+   * `View review text` exception when the transcript card is not provably
+   * readable, then `Keep planning…` (feedback), then the official approve
+   * label last. The approve row is never the default cursor. */
   private planDecisionRows(): { action: 'view' | 'review' | 'keep' | 'approve'; label: string }[] {
     if (this.planReview === undefined) return []
     const rows: { action: 'view' | 'review' | 'keep' | 'approve'; label: string }[] = []
-    if (this.planInspection?.canInspect() === true) rows.push({ action: 'view', label: 'View plan' })
+    const canInspect = this.planInspection?.canInspect() === true
+    if (canInspect) rows.push({ action: 'view', label: 'View plan' })
     // 3.5's EXCEPTION, not a normal row: the in-flow full text is the reading
-    // entry ONLY where the transcript cannot be read by this surface (Regular
-    // has no app-owned seek) AND the official card is NOT provably present in
-    // the mounted transcript. With a provable card Regular keeps the frozen
-    // 3.4 ordinary layout (the plan above in terminal history); in Fullscreen
-    // the frozen three-row layout stands and a FAILED locate degrades View
-    // plan to this same detail page.
+    // entry only where the transcript cannot be read by this surface (Regular
+    // has no app-owned seek) AND the official card is not provably READABLE in
+    // the mounted transcript (the probe proves presence AND effective
+    // expansion, not mere existence). In Fullscreen the frozen three-row
+    // layout stands and a FAILED locate degrades View plan to this same page.
     const detail = this.planReview.question.detail
-    const cardProvable = this.planInspection?.cardPresent() === true
-    if (this.planInspection?.canInspect() !== true && !cardProvable
-      && detail !== undefined && detail.trim() !== '') {
+    const cardReadable = !canInspect && this.planInspection?.cardPresent() === true
+    if (!canInspect && !cardReadable && detail !== undefined && detail.trim() !== '') {
       rows.push({ action: 'review', label: 'View review text' })
     }
     // The official request may offer several non-approve options; the frozen
@@ -2522,14 +2524,14 @@ export class QuestionFlow implements Component, Focusable {
       : color.textStrong(title))
     lines.push('')
     // §3.4 ordinary UI: without the Fullscreen inspection there is no
-    // app-owned seek, so the decision list names the plan ALREADY painted
-    // above in the native terminal scrollback (the tool card; expand it with
-    // the effective disclosure key). The in-flow `View review text` exception
-    // row (rendered only when the card is NOT provably present) replaces this
-    // line, so the two never claim the same reading path.
+    // app-owned seek, so the decision list names the plan revealed above in
+    // the native terminal scrollback. The in-flow `View review text`
+    // exception row replaces this line when the card is not provably
+    // readable, so the two never claim the same reading path.
     const detailBody = (this.planReview?.question.detail ?? '').trim() !== ''
-    const cardProvable = this.planInspection?.cardPresent() === true
-    if (this.planInspection?.canInspect() !== true && (cardProvable || !detailBody)) {
+    const canInspect = this.planInspection?.canInspect() === true
+    const cardReadable = !canInspect && this.planInspection?.cardPresent() === true
+    if (!canInspect && (cardReadable || !detailBody)) {
       lines.push(color.textDim(truncateToWidth('Read the plan above in terminal history.', Math.max(1, width), '…')))
     }
     const rows = this.planDecisionRows()

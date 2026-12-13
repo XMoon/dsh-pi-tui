@@ -25,7 +25,7 @@ import { lstatSync, realpathSync } from 'node:fs'
 import { isAbsolute, dirname, join, posix, sep } from 'node:path'
 import { installedDshManifest, readManifestObject } from '../../runtime/native-process/installed-dsh.ts'
 import { win32CurrentTokenSid, win32SystemDirectory } from '../../runtime/native-process/win32.ts'
-import { LocalScopeError, type LocalScopeIdentity } from './local-scope.ts'
+import { LocalScopeError, type ProfileScopeIdentity } from './local-scope.ts'
 
 /** The deterministic task-name prefix; the full scope id is the suffix. */
 const WINDOWS_LOGIN_TASK_PREFIX = 'dsh-pi-tui-login-'
@@ -45,13 +45,10 @@ const OFFICIAL_DSH_BIN = 'lib/bin.js'
 /** Safe operator hint for a possibly-committed uninstall. */
 const WINDOWS_UNINSTALL_UNCERTAIN = 'the Task Scheduler uninstall may already be committed; inspect the native Task Scheduler task before deciding'
 
-/** The structural Profile facts this adapter consumes (never guessed paths). */
+/** The structural Profile facts this adapter consumes for a fresh task. */
 export interface WindowsLoginProfile {
   readonly name: string
-  readonly dir: string
-  readonly home: string
   readonly installAnchor: string
-  readonly packageRoot: string
   readonly dshVersion: string
 }
 
@@ -395,7 +392,7 @@ interface WindowsLoginFreshFacts {
 }
 
 /** Validate the current installed Node/official-CLI/Profile facts for a FRESH task. */
-function freshFacts(profile: WindowsLoginProfile, scope: LocalScopeIdentity, deps: WindowsLoginAdapterDeps): WindowsLoginFreshFacts {
+function freshFacts(profile: WindowsLoginProfile, scope: ProfileScopeIdentity, deps: WindowsLoginAdapterDeps): WindowsLoginFreshFacts {
   const node = absoluteRegularFile(deps.nodePath ?? process.execPath, 'Node executable')
   const anchor = installedDshManifest(profile.installAnchor)
   if (anchor === undefined) {
@@ -511,7 +508,7 @@ function safeReason(value: unknown, fallback: string): string {
 
 /** Inspect the exact login task for one profile. */
 export async function inspectWindowsLoginTask(
-  scope: LocalScopeIdentity,
+  scope: ProfileScopeIdentity,
   deps: WindowsLoginAdapterDeps = {},
 ): Promise<WindowsLoginInspection> {
   const taskName = buildWindowsLoginTaskName(scope.scopeId)
@@ -552,7 +549,7 @@ export async function inspectWindowsLoginTask(
 
 /** Create one FRESH login task with COM TASK_CREATE (never overwrite). */
 export async function createWindowsLoginTask(
-  scope: LocalScopeIdentity,
+  scope: ProfileScopeIdentity,
   profile: WindowsLoginProfile,
   deps: WindowsLoginAdapterDeps = {},
 ): Promise<WindowsLoginCreateResult> {
@@ -607,8 +604,7 @@ export async function createWindowsLoginTask(
 
 /** Uninstall the exact login task; missing is an idempotent absence. */
 export async function uninstallWindowsLoginTask(
-  scope: LocalScopeIdentity,
-  profile: WindowsLoginProfile,
+  scope: ProfileScopeIdentity,
   deps: WindowsLoginAdapterDeps = {},
 ): Promise<WindowsLoginUninstallResult> {
   const taskName = buildWindowsLoginTaskName(scope.scopeId)

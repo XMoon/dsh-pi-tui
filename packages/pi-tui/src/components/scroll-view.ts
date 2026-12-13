@@ -1,4 +1,5 @@
 import { LAYOUT_NODE, type ScrollLayoutNode } from "../layout-node.ts";
+import { copySelectionRowMetadata } from "../selection-row-metadata.ts";
 import { type Component, Container } from "../tui.ts";
 
 export type ScrollViewScrollbar = "hidden" | "auto" | "always";
@@ -12,6 +13,13 @@ export interface ScrollViewOptions {
 	scrollbarTrackStyle?: (text: string) => string;
 	scrollbarThumbStyle?: (text: string) => string;
 	scrollbarHideDelayMs?: number;
+	/**
+	 * Internal opt-in: this view's selection copies the logical displayed text
+	 * (row provenance sidecar) instead of the historical physical-row heuristic.
+	 * Only the host transcript fullscreen view sets it; this is not a setting.
+	 * (dsh-pi-tui divergence X081.)
+	 */
+	selectionCopy?: "logical";
 }
 
 export interface ScrollViewScrollToOptions {
@@ -24,6 +32,7 @@ export class ScrollView extends Container {
 	readonly followEnd: boolean;
 	readonly primary: boolean;
 	readonly overscroll: "chain" | "contain";
+	readonly selectionCopy: "logical" | undefined;
 	readonly scrollbarTrackStyle: (text: string) => string;
 	readonly scrollbarThumbStyle: (text: string) => string;
 	private currentScrollbar: ScrollViewScrollbar;
@@ -49,6 +58,7 @@ export class ScrollView extends Container {
 		this.followingEnd = this.followEnd;
 		this.primary = options.primary ?? false;
 		this.overscroll = options.overscroll ?? "chain";
+		this.selectionCopy = options.selectionCopy;
 		this.currentScrollbar = options.scrollbar ?? "hidden";
 		this.scrollbarTrackStyle = options.scrollbarTrackStyle ?? ((text) => `\x1b[90m${text}\x1b[39m`);
 		this.scrollbarThumbStyle = options.scrollbarThumbStyle ?? ((text) => `\x1b[37m${text}\x1b[39m`);
@@ -248,7 +258,9 @@ export class ScrollView extends Container {
 	override render(width: number): string[] {
 		const contentWidth = this.getContentWidth(width);
 		const lines = this.child.render(contentWidth);
-		return contentWidth === width ? lines : lines.map((line) => `${line} `);
+		if (contentWidth === width) return lines;
+		const padded = lines.map((line) => `${line} `);
+		return copySelectionRowMetadata(padded, lines);
 	}
 
 	[LAYOUT_NODE](): ScrollLayoutNode {

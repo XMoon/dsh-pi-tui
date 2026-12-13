@@ -12,6 +12,7 @@
  */
 
 import {
+  copySelectionRowMetadata,
   findAltScreenSearchMatches,
   getGraphemeSegmenter,
   sliceByColumn,
@@ -548,7 +549,7 @@ export function highlightSearchLines(
     }
     result = highlightColumnRanges(result, rangesByRow)
   }
-  return result
+  return copySelectionRowMetadata(result, lines)
 }
 
 /** The REAL visible anchor of a rendered card: its first non-empty, non-image

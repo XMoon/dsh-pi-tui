@@ -110,6 +110,9 @@ export interface ClientUiStartupFacts {
    * stays transport-neutral and never pulls the startup row's runtime deps.
    */
   readonly sessionLaunch?: import('../startup.ts').CliSessionLaunchIntent
+  /** True ONLY for a real Client reexec child restoring the confirmed exact
+   *  Session: the lifecycle performs the private handoff transfer. */
+  readonly handoffRestore?: true
 }
 
 /**
@@ -121,13 +124,11 @@ export interface ClientUiStartupFacts {
  */
 /**
  * The Remote branch's branch-specific command authority read (PR4 §D1):
- * Host command + human-skill metadata behind one generation-fenced
- * snapshot, declared STRUCTURALLY so the composition root stays
- * transport-clean. The real bundle is assembled inside
- * .
+ * Host command metadata and transport identity, declared structurally so
+ * the composition root stays transport-clean. Skills use the semantic
+ * catalog capability.
  */
 export interface RemoteCommandSourceFace {
-  read(sessionId: string, signal?: AbortSignal): Promise<import('../runtime/surface-authority-port.ts').SurfaceAuthoritySnapshot | undefined>
   /** The commands-only, generation-fenced metadata read (PR4 §2.2). */
   readCommands(sessionId: string, signal?: AbortSignal): Promise<import('../runtime/surface-authority-port.ts').SurfaceAuthoritySnapshot['commands'] | undefined>
   /** The §2.2/§16 admission transport identity (generation + exact
@@ -334,6 +335,12 @@ export interface SplitClientInteractionDeliveryControl {
   /** Observe eligibility add/remove. A UI invalidation notification, never a
    *  Host event subscription: it never answers and never creates a request. */
   subscribeEligibility(listener: () => void): () => void
+  /** SB-3: bind the Client-root archive fact; the root delivery refuses to
+   *  PRESENT a forwarded request for an archived/unknown Session. Rebinding
+   *  wakes every held admission. */
+  bindArchiveEligibility(
+    eligibility: (sessionId: string) => import('../runtime/session-workspace-facts-port.ts').SessionArchiveEligibility,
+  ): void
   /**
    * Bind the ONE committed-Session authority of the application hosting the
    * current surface revision. A replacement revision replaces the binding; the
@@ -383,6 +390,18 @@ export interface RemoteApplicationOverride {
    * disposal. The runner binds its committed current Session through this seam.
    */
   readonly sessionBrowserStatus?: import('../runtime/session-browser-status.ts').SessionBrowserStatusView
+  /**
+   * Split-Client only (SB-3): the ONE Client-root archive/membership
+   * observation. Every surface revision borrows it; the Client root owns its
+   * lifetime and disposal, and it starts before the first guarded open.
+   */
+  readonly workspaceArchive?: import('./session/workspace-archive-observation.ts').WorkspaceArchiveObservation
+  /**
+   * Split-Client only (SB-3): the ONE Client-local Session Browser view
+   * preference (archive filter). Every surface revision borrows it; it holds
+   * no Host fact and is never persisted.
+   */
+  readonly sessionBrowserView?: import('./command/session-browser-view-owner.ts').SessionBrowserViewOwner
   /** Split-Client only: the Client-root interaction delivery owner. */
   readonly interactionDelivery?: SplitClientInteractionDeliveryControl
   /**
@@ -431,18 +450,17 @@ export interface ProgramResumeClientHandle {
   forReexec(): import('../client/program-resume/target.ts').ProgramResumeCapability | undefined
 }
 
-/**
- * The structural daemon-administration port the composition passes (M6 UX PR2).
- * Only the two EXPLICIT, user-authorized actions exist: install this Profile's
- * optional service, and — only on a confirmed whole-Host exit — stop this
- * Profile's Host. The result is the existing control plane's own result, so the
- * caller's success claim always rests on the manager/ownership post-proof.
- */
+/** The explicitly authorized local Profile management operations. */
+export type ProfileDaemonAdminIntent =
+  | { readonly verb: 'install'; readonly autostart?: true }
+  | { readonly verb: 'enable' }
+  | { readonly verb: 'stop' }
+
+/** Process-local capability; the native controller owns all management effects. */
 export interface ProfileDaemonAdminPort {
-  /** The exact official Profile identity these actions address. */
   readonly profile: string
-  /** Run ONE already-authorized management verb for {@link profile}. */
-  run(verb: 'install' | 'stop'): Promise<{
+  readonly platform: NodeJS.Platform
+  run(intent: ProfileDaemonAdminIntent): Promise<{
     readonly code: number
     readonly stdout: string
     readonly stderr: string
@@ -541,6 +559,7 @@ export interface RunnerStartupSettlement {
    * reexecs and same-process surface replacements.
    */
   readonly normalPublicLaunch?: boolean
+  readonly backendSource?: 'env' | 'profile'
 }
 
 /** The neutral Session-scoped facts face. */

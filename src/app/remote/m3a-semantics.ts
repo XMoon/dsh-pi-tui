@@ -35,6 +35,8 @@ import type { RemotePendingSessionsSource } from '../../runtime/remote/pending-i
 import type { RemoteWriteSessionsSource } from '../../runtime/remote/session-writer-remote.ts'
 import type { RemoteSerializerSessionsSource } from '../../runtime/remote/prompt-serializer-remote.ts'
 import type { RemoteLifecycleSessions, RemoteWorkspaceNamespaceLike } from '../../runtime/remote/session-lifecycle-remote.ts'
+import type { SessionAllocationClientPort } from '../../runtime/remote/session-allocation-port.ts'
+import type { PiTuiSessionAllocationNamespace } from '../../runtime/remote/pi-tui-session-allocation-contract.ts'
 import type { RemoteSubagentSource } from '../../runtime/remote/subagent-remote.ts'
 import type { RemotePresetRemotes } from '../../runtime/remote/preset-remote.ts'
 import type { RemoteSkillRemotes } from '../../runtime/remote/skill-remote.ts'
@@ -53,6 +55,10 @@ import { RemotePluginManagerPort } from '../../runtime/remote/plugin-manager-rem
 import { RemoteDeliveredFileReadPort } from '../../runtime/remote/deliverables-remote.ts'
 import type { RemoteWorkspaceFilesNamespace } from '../../runtime/remote/deliverables-remote.ts'
 import type { SessionWorkspaceFactsPort } from '../../runtime/session-workspace-facts-port.ts'
+import {
+  RemoteSessionArchiveMutation,
+  type RemoteWorkspaceArchiveNamespaceLike,
+} from '../../runtime/remote/session-archive-mutation-remote.ts'
 import {
   RemoteSessionWorkspaceFacts,
   type RemoteSessionFactsRemotes,
@@ -122,6 +128,9 @@ export interface RemoteM3ASemantics {
   /** The UI-neutral read-authority port (M5-U-A): passive Session activity
    *  facts and the official Workspace follow stream. Read-only. */
   readonly sessionWorkspaceFacts: SessionWorkspaceFactsPort
+  /** SB-3: the official generated Workspace archive/unarchive mutation over
+   *  the SAME authenticated Connection and generation. */
+  readonly sessionArchiveMutation: import('../../runtime/session-archive-mutation-port.ts').SessionArchiveMutationPort
   /** The Host Schedule management port (S5-PR4): the official generated
    *  `schedule` namespace over the SAME authenticated Connection. */
   readonly schedule: SchedulePort
@@ -150,8 +159,33 @@ export interface RemoteM3ASemanticsOptions {
   readonly surfaceRevision?: number
   /** SB-2: the root-lifetime status view, borrowed by this adapter. */
   readonly sessionBrowserStatus?: import('../../runtime/session-browser-status.ts').SessionBrowserStatusView
+  /** SB-3: the Client-root archive fact for the open admission (late-bound by
+   *  the Client composition; absent only in fixtures without an archive view). */
+  readonly archiveEligibility?: (sessionId: string) => import('../../runtime/session-workspace-facts-port.ts').SessionArchiveEligibility
+  /** SB-3: the ONE root observation change subscription for an unknown open. */
+  readonly archiveSubscribe?: (listener: () => void) => () => void
+  /** SB-3: whether the ONE root follow is terminally unavailable. */
+  readonly archiveTerminal?: () => boolean
   /** Qualification-only telemetry forwarded to the Remote interaction port. */
   readonly onQualification?: (record: Record<string, unknown>) => void
+  /** The ONE Client-root process occupancy port (Daemon surface root). A
+   *  composition without it fails closed on the first create/open; it is never
+   *  a silent shared-create fallback. */
+  readonly allocation?: SessionAllocationClientPort
+}
+
+/** Fail-closed default: a Remote composition that never received the Daemon
+ *  Client-root occupancy port refuses every acquisition instead of degrading
+ *  to a shared `ClientSessions.create`. */
+const UNAVAILABLE_ALLOCATION: SessionAllocationClientPort = {
+  beginAcquisition(): never {
+    throw new Error('session allocation: this Remote composition has no Daemon Client-root occupancy port')
+  },
+  hasBoundClaim: () => false,
+  holdForHandoff: () => false,
+  beginRevisionGap: () => {},
+  endRevisionGap: () => {},
+  dispose: async () => {},
 }
 
 /** The ONE shared Client sessions service: the intersection of every
@@ -207,6 +241,9 @@ export interface RemoteM3ARuntimeSource {
      *  The SAME mounted contribution publishes it; the Remote model catalog is
      *  its only consumer. */
     readonly piTuiDefaultModel: PiTuiDefaultModelNamespace
+    /** The PRIVATE `piTuiSessionAllocation` namespace (RBS blank allocation):
+     *  the ONE Host-owned atomic allocation/reservation authority. */
+    readonly piTuiSessionAllocation: PiTuiSessionAllocationNamespace
     /** The PRIVATE `piTuiWebAccess` namespace (M5-W PR-C): the Split-Client
      *  Web frontend control (`/web`). The SAME mounted contribution publishes
      *  it; `/web` is its only consumer. */
@@ -329,6 +366,10 @@ export function createRemoteM3ASemantics(
     ...(options.onQualification === undefined ? {} : { onQualification: options.onQualification }),
   })
   const presetCatalog = new RemotePresetCatalog(remote.agentPresets, generation)
+  const sessionArchiveMutation = new RemoteSessionArchiveMutation(
+    remote.workspace as unknown as RemoteWorkspaceArchiveNamespaceLike,
+    generation,
+  )
   const sessionWorkspaceFacts = new RemoteSessionWorkspaceFacts({
     sessions,
     remote: { session: remote.session, workspace: remote.workspace },
@@ -365,8 +406,12 @@ export function createRemoteM3ASemantics(
       generation,
       remote.workspace,
       remote.session,
+      options.allocation ?? UNAVAILABLE_ALLOCATION,
+      options.archiveEligibility,
+      options.archiveSubscribe,
+      options.archiveTerminal,
     ),
-    subagent: new RemoteSubagentPort(remote.subagents),
+    subagent: new RemoteSubagentPort(remote.subagents, options.archiveEligibility),
     catalog: {
       models: modelCatalog,
       presets: presetCatalog,
@@ -386,6 +431,7 @@ export function createRemoteM3ASemantics(
     // generated namespace and the official `workspace.follow` stream. Its
     // adapter lifetime owns only its own subscriptions and queued reads.
     sessionWorkspaceFacts,
+    sessionArchiveMutation,
     // S5-PR4: the official generated `schedule` namespace over the SAME
     // Client Remote and the SAME Connection generation; a missing namespace is
     // a truthful unavailable, never a Direct fallback.

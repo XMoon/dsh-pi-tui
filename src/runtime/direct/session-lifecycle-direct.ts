@@ -19,18 +19,23 @@
  */
 
 import { randomUUID } from 'node:crypto'
+import type { SessionArchiveEligibility } from '../session-workspace-facts-port.ts'
 import type { Context } from '@deepseek-ai/cordis'
 import { SessionId, SessionLogOffset, SessionSeq } from '@deepseek-ai/dsh-session'
 import { buildForkSeed } from '@deepseek-ai/dsh-session/fork'
+import { foldSessionTitle } from '@deepseek-ai/dsh-session-title'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import type { Agent, AgentHandle, AgentOptions } from '@deepseek-ai/dsh-agent'
 import { ReasoningEffortId } from '@deepseek-ai/dsh-llm'
 import { recordedSessionPreset } from './session-preset-direct.ts'
+import type { SessionTitleServiceLike } from './session-writer-direct.ts'
+import type { DirectSessionFormatStat } from './session-markdown-direct.ts'
 import { safeErrorMessage } from '../process/errors.ts'
 import type {
   CreateResult,
   CreateSessionRequest,
   ForkResult,
+  ForkSessionRequest,
   OpenResult,
   OpenSessionRequest,
   ResolvedWorkspaceSelection,
@@ -153,6 +158,75 @@ export interface DirectOwnerPoolLike {
   waitForRelease?(sessionId: string): Promise<void>
 }
 
+/** The selected-Session Fork capabilities supplied by the ONE existing Direct
+ *  read/write composition (SB-4C). They are the same real Direct composition's
+ *  existing seams: the required wiring is present in production and old test
+ *  fixtures are updated mechanically rather than adding a production
+ *  compatibility branch. */
+export interface DirectSelectedForkDeps {
+  /** The SAME live Session identity resolver the reader's Inspector uses
+   *  (presence is the only fact this preflight needs). */
+  readonly liveSessionOf: (sessionId: string) => { readonly id: unknown } | undefined
+  /** The official header-only persistence `stat` (format preflight). */
+  readonly formatStat: (sessionId: string) => Promise<DirectSessionFormatStat>
+  /** The one-shot Host-listed durable title corpus for this action. */
+  readonly forkTakenTitles: (signal?: AbortSignal) => Promise<ReadonlySet<string> | undefined>
+  /** The existing official title writer, when the Host mounts it. A fork with
+   *  no source title does not need it; a titled source reports a title-phase
+   *  partial if it is really absent. */
+  readonly titleService: SessionTitleServiceLike | undefined
+}
+
+/** The official fork-title increment (same plain helper as the pinned upstream
+ *  client): an ASCII `(N)` or full-width `（N）` suffix is incremented with
+ *  BigInt while preserving the bracket shape; otherwise ` (1)` is appended.
+ *  Exported for the one pure algorithm test; no service, counter or table. */
+function incrementedTitle(title: string): string {
+  const ascii = /^(.*?)\((\d+)\)$/u.exec(title)
+  if (ascii?.[1] !== undefined && ascii[2] !== undefined) return `${ascii[1]}(${BigInt(ascii[2]) + 1n})`
+  const full = /^(.*?)（(\d+)）$/u.exec(title)
+  if (full?.[1] !== undefined && full[2] !== undefined) return `${full[1]}（${BigInt(full[2]) + 1n}）`
+  return `${title} (1)`
+}
+
+/** Increment until the Host-listed taken set no longer contains the candidate.
+ *  The Host title service owns normalization; this only selects the name. */
+export function increasedForkTitle(title: string, taken: ReadonlySet<string>): string {
+  let next = incrementedTitle(title)
+  while (taken.has(next)) next = incrementedTitle(next)
+  return next
+}
+
+/** A refusal that names the one pre-dispatch capability gap of a SELECTED
+ *  fork, without changing the ordinary refusal taxonomy. */
+function selectedForkUnavailable(message: string): ForkResult {
+  return { ownership: 'current', outcome: { kind: 'unavailable', message } }
+}
+
+/** A published child whose selected-only title step failed: the exact id and
+ *  Direct handle stay authoritative so the runner parks/retires it like any
+ *  other published child. */
+function selectedForkTitleFailure(
+  child: {
+    readonly session: { readonly id: string }
+    readonly direct: { readonly agent: Agent; readonly ownerHandle: AgentHandle }
+  },
+  detail: string,
+): ForkResult {
+  return {
+    ownership: 'current',
+    outcome: {
+      kind: 'published-with-error',
+      sessionId: child.session.id,
+      handle: child,
+      error: {
+        code: 'session/fork-child-title-failed',
+        message: `Session "${child.session.id}" was forked but its title adjustment failed: ${detail}`,
+      },
+    },
+  }
+}
+
 /** The Direct backend's session lifecycle: the `ctx.agents` service behind
  * the semantic `SessionLifecycle` interface. The preset composition (and
  * with it the agent-setup callback) is resolved here from the request's
@@ -164,15 +238,26 @@ export class DirectSessionLifecycle implements SessionLifecycle {
   private readonly ctx: HostContextLike
   private readonly compose: (presetId?: string) => Promise<CompositionLike>
   private readonly ownerPool: DirectOwnerPoolLike | undefined
+  private readonly archiveEligibility: (sessionId: string) => SessionArchiveEligibility
+  private readonly selectedFork: DirectSelectedForkDeps
 
   constructor(
     ctx: HostContextLike,
     compose: (presetId?: string) => Promise<CompositionLike>,
-    ownerPool?: DirectOwnerPoolLike,
+    ownerPool: DirectOwnerPoolLike | undefined,
+    /** SB-3: the Client-root archive fact. The Direct composition always
+     *  supplies it; an omitted capability admits (no archive feature exists
+     *  without the root observation). */
+    archiveEligibility: ((sessionId: string) => SessionArchiveEligibility) | undefined,
+    /** SB-4C: the same real Direct composition's selected-only read/title
+     *  capabilities. Required wiring, not an optional production branch. */
+    selectedFork: DirectSelectedForkDeps,
   ) {
     this.ctx = ctx
     this.compose = compose
     this.ownerPool = ownerPool
+    this.archiveEligibility = archiveEligibility ?? (() => 'current')
+    this.selectedFork = selectedFork
   }
 
   /** The in-process activation fallback: the COMPLETE Host global default,
@@ -381,6 +466,19 @@ export class DirectSessionLifecycle implements SessionLifecycle {
 
   /** Release a published-but-unadoptable Direct owner. Returns a secondary
    *  cleanup failure message, or undefined when the handoff succeeded. */
+  private archiveOpenRefusal(sessionId: string): OpenResult {
+    const archive = this.archiveEligibility(sessionId)
+    return {
+      ownership: 'current',
+      outcome: {
+        kind: 'unavailable',
+        message: archive === 'archived'
+          ? `session "${sessionId}" is archived; unarchive it before opening`
+          : `session "${sessionId}" cannot be opened: the archive state is unknown`,
+      },
+    }
+  }
+
   private async releasePublishedOwner(handle: AgentHandle): Promise<string | undefined> {
     if (this.ownerPool !== undefined) {
       this.ownerPool.park(handle)
@@ -422,15 +520,38 @@ export class DirectSessionLifecycle implements SessionLifecycle {
 
   async open(request: OpenSessionRequest): Promise<OpenResult> {
     if (Boolean(request.signal?.aborted)) return { ownership: 'current', outcome: { kind: 'cancelled' } }
+    // SB-3: an archived (or unprovable) target is refused BEFORE a parked owner
+    // is claimed or `agents.resume` runs. Nothing is acquired, so there is
+    // nothing to release and no retry to schedule.
+    const archive = this.archiveEligibility(request.sessionId)
+    if (archive !== 'current') {
+      return {
+        ownership: 'current',
+        outcome: {
+          kind: 'unavailable',
+          message: archive === 'archived'
+            ? `session "${request.sessionId}" is archived; unarchive it before opening`
+            : `session "${request.sessionId}" cannot be opened: the archive state is unknown`,
+        },
+      }
+    }
     // A successful Direct fork whose navigation was superseded already owns a
     // live Agent and SessionWriteLease. Claim it before any cold observation or
     // `agents.resume()` so opening the parked child never creates a second
     // writer for the same Session.
+    const archiveCurrent = (): boolean => this.archiveEligibility(request.sessionId) === 'current'
     const parked = this.ownerPool?.claim(request.sessionId)
     if (parked !== undefined) {
       return {
         ownership: 'current',
-        outcome: { kind: 'opened', handle: { session: { id: String(parked.agent.session.id) }, direct: { agent: parked.agent, ownerHandle: parked } } },
+        outcome: {
+          kind: 'opened',
+          handle: {
+            session: { id: String(parked.agent.session.id) },
+            direct: { agent: parked.agent, ownerHandle: parked },
+            archiveCurrent,
+          },
+        },
       }
     }
     const agents = this.ctx.get('agents') as AgentsServiceLike | undefined
@@ -450,12 +571,20 @@ export class DirectSessionLifecycle implements SessionLifecycle {
     if (!await this.waitForReleaseOrAbort(request.sessionId, request.signal)) {
       return { ownership: 'current', outcome: { kind: 'cancelled' } }
     }
+    if (this.archiveEligibility(request.sessionId) !== 'current') {
+      return this.archiveOpenRefusal(request.sessionId)
+    }
     try {
       // The Direct adapter owns the persisted-preset lookup the official open
       // semantic needs in-process: the recorded preset wins (a session that
       // switched while blank ran every turn under the newer composition).
       const recorded = await recordedSessionPreset(this.ctx, request.sessionId, request.signal)
       const composition = await this.compose(recorded)
+      // The archive fact can change during the persisted-preset/compose awaits.
+      // The SAME target must still be current before the resume acquires it.
+      if (this.archiveEligibility(request.sessionId) !== 'current') {
+        return this.archiveOpenRefusal(request.sessionId)
+      }
       // `resume` is deliberately the Direct service call; `open` is the
       // transport-neutral semantic exposed to the runner and future clients.
       const handle = await agents.resume({
@@ -464,9 +593,32 @@ export class DirectSessionLifecycle implements SessionLifecycle {
         setup: composition.setup,
         signal: request.signal,
       })
+      // Post-acquire cut: an archive/unknown fact observed while the resume
+      // was in flight never publishes an opened target. The fresh handle is
+      // parked (or disposed without an owner pool), never silently leaked.
+      if (this.archiveEligibility(request.sessionId) !== 'current') {
+        const cleanup = await this.releasePublishedOwner(handle)
+        if (cleanup !== undefined) {
+          return {
+            ownership: 'current',
+            outcome: {
+              kind: 'unavailable',
+              message: `session "${request.sessionId}" is no longer openable and its owner cleanup failed: ${cleanup}`,
+            },
+          }
+        }
+        return this.archiveOpenRefusal(request.sessionId)
+      }
       return {
         ownership: 'current',
-        outcome: { kind: 'opened', handle: { session: { id: String(handle.agent.session.id) }, direct: { agent: handle.agent, ownerHandle: handle } } },
+        outcome: {
+          kind: 'opened',
+          handle: {
+            session: { id: String(handle.agent.session.id) },
+            direct: { agent: handle.agent, ownerHandle: handle },
+            archiveCurrent,
+          },
+        },
       }
     } catch (error) {
       // A mid-open abort is a client-local cancellation, not an unavailable
@@ -481,13 +633,23 @@ export class DirectSessionLifecycle implements SessionLifecycle {
    * OFFICIAL `buildForkSeed()` called here, immediately next to
    * `agents.create`; commands and the semantic port see only the source id and
    * optional exact event cut. */
-  async fork(request: { readonly sourceSessionId: string; readonly atSeq?: number }): Promise<ForkResult> {
+
+  async fork(request: ForkSessionRequest): Promise<ForkResult> {
     // The semantic port supplies a canonical event sequence; reject forged
     // non-canonical values consistently with the Remote adapter.
     const atSeq = request.atSeq
     if (atSeq !== undefined
       && (!Number.isSafeInteger(atSeq) || atSeq < 0)) {
       return currentForkRejected('gateway/bad-request', 'atSeq must be a non-negative safe integer')
+    }
+    const selected = request.selected
+    if (selected !== undefined) {
+      // Reject an already-invalid gesture BEFORE any async preflight read.
+      if (!selected.canDispatch()) {
+        return selectedForkUnavailable('the Session view changed before fork dispatch')
+      }
+      const refusal = await this.selectedForkPreflight(request.sourceSessionId)
+      if (refusal !== undefined) return refusal
     }
     const agents = this.ctx.get('agents') as AgentsServiceLike | undefined
     if (agents === undefined) return currentForkRejected('gateway/internal', 'agents service unavailable')
@@ -526,6 +688,10 @@ export class DirectSessionLifecycle implements SessionLifecycle {
             : `event ${String(atSeq)} does not exist in session "${request.sourceSessionId}" (last seq: ${lastSeq === -1 ? 'none' : String(lastSeq)})`,
         )
       }
+      // Selected-only: the source's LATEST durable title from the SAME exact
+      // observation (never the display label, a cache hint or the truncated
+      // seed title). No title means no taken scan and no rename.
+      const sourceTitle = selected === undefined ? undefined : foldSessionTitle(source.events)?.title
 
       let workspace: WorkspaceEntityLike | undefined
       try {
@@ -569,6 +735,13 @@ export class DirectSessionLifecycle implements SessionLifecycle {
         const forkAgentOptions = fallback.provider === undefined || fallback.model === undefined
           ? {}
           : { provider: fallback.provider, model: fallback.model }
+        if (selected !== undefined && !selected.canDispatch()) {
+          // The FINAL synchronous admission, after every async preflight and
+          // with the complete create arguments already built. The same combined
+          // predicate already carries the root archive/row/seat facts; this
+          // adapter does not re-derive them.
+          return selectedForkUnavailable('the Session view changed before fork dispatch')
+        }
         handle = await agents.create({
           sessionId: SessionId(`session-${randomUUID()}`),
           seed,
@@ -604,10 +777,83 @@ export class DirectSessionLifecycle implements SessionLifecycle {
           }
         }
       }
+      // Selected-only, AFTER a successful attach (an attach failure keeps its
+      // existing partial outcome and never issues a rename). The child is
+      // already published: a title failure below keeps its exact id/handle and
+      // the real durable seed title, and is NEVER retried or rolled back.
+      if (selected !== undefined && sourceTitle !== undefined) {
+        const titleFailure = await this.applySelectedForkTitle(
+          child,
+          sourceTitle,
+          this.selectedFork,
+        )
+        if (titleFailure !== undefined) return titleFailure
+      }
       return { ownership: 'current', outcome: { kind: 'forked', handle: child } }
     } finally {
       source[Symbol.dispose]()
     }
+  }
+
+  /** The selected-only cold-format preflight, mirroring the upstream
+   *  `stored?.formatStatus === 'migration-required' && stillCold` refusal: a
+   *  KNOWN migration-required COLD source is refused before any observation,
+   *  resume or create. A live source is already opened/migrated, so it needs no
+   *  stat. An unreported format or an absent stat is not a new refusal: the
+   *  real observation answers existence/readability and its real error. A stat
+   *  read failure propagates as a pre-dispatch failure instead of continuing. */
+  private async selectedForkPreflight(sourceSessionId: string): Promise<ForkResult | undefined> {
+    if (this.selectedFork.liveSessionOf(sourceSessionId) !== undefined) return undefined
+    // A real persistence read failure is a pre-dispatch FAILURE, not a
+    // capability absence: it propagates to the existing lifecycle failure
+    // observation instead of being hidden as a generic `unavailable`. Only the
+    // typed absent-capability result maps to unavailable.
+    const stat: DirectSessionFormatStat = await this.selectedFork.formatStat(sourceSessionId)
+    if (stat.kind === 'unavailable') {
+      return selectedForkUnavailable('the source Session format could not be read')
+    }
+    if (stat.kind === 'observed' && stat.formatStatus === 'migration-required'
+      && this.selectedFork.liveSessionOf(sourceSessionId) === undefined) {
+      return currentForkRejected(
+        'session/migration-required',
+        `open session "${sourceSessionId}" to complete migration before forking`,
+      )
+    }
+    return undefined
+  }
+
+  /** The selected-only child title step. It runs ONLY after the child was
+   *  created and its workspace attach succeeded. The Host-listed taken corpus
+   *  is read once; a failed read or rename keeps the REAL published child and
+   *  reports the title phase as a partial outcome — never a second fork, a
+   *  rename retry, a rollback or a hidden zero-write claim. */
+  private async applySelectedForkTitle(
+    child: {
+      readonly session: { readonly id: string }
+      readonly direct: { readonly agent: Agent; readonly ownerHandle: AgentHandle }
+    },
+    sourceTitle: string,
+    deps: DirectSelectedForkDeps,
+  ): Promise<ForkResult | undefined> {
+    let taken: ReadonlySet<string> | undefined
+    const titles = deps.titleService
+    if (titles === undefined) {
+      return selectedForkTitleFailure(child, 'the Host Session title service is not mounted')
+    }
+    try {
+      taken = await deps.forkTakenTitles()
+    } catch (error) {
+      return selectedForkTitleFailure(child, `the Host-listed Session titles could not be read: ${safeErrorMessage(error)}`)
+    }
+    if (taken === undefined) {
+      return selectedForkTitleFailure(child, 'the Host-listed Session titles could not be read')
+    }
+    try {
+      titles.rename(child.direct.agent.session, increasedForkTitle(sourceTitle, taken))
+    } catch (error) {
+      return selectedForkTitleFailure(child, safeErrorMessage(error))
+    }
+    return undefined
   }
 
   private async forkWorkspace(source: ForkObservationLike): Promise<WorkspaceEntityLike | undefined> {

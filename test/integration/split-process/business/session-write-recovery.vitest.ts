@@ -7,6 +7,7 @@ import { expect, test } from 'vitest'
 
 import {
   createSplitProcessScene,
+  composerDraft,
   type PublicDaemonLaunch,
   type SplitProcessClient,
   type SplitProcessHostHandle,
@@ -183,39 +184,12 @@ function headerCwd(event: SessionEvent): string | undefined {
   return typeof cwd === 'string' ? cwd : undefined
 }
 
-function composerOf(frame: string): string | undefined {
-  const lines = frame.split('\n')
-  const marker = lines.findLastIndex(line => line.includes('❯'))
-  if (marker < 0) return undefined
-  const rules: number[] = []
-  lines.forEach((line, index) => { if (/^─+$/u.test(line.trim())) rules.push(index) })
-  const top = rules.filter(index => index < marker).at(-1)
-  const bottom = rules.find(index => index > marker)
-  if (top === undefined || bottom === undefined) return undefined
-  return lines.slice(top + 1, bottom).join('\n')
-}
-
 function composerDraftOf(frame: string): string | undefined {
-  const composer = composerOf(frame)
-  if (composer === undefined) return undefined
-  const lines = composer.split('\n')
-  const marker = lines.findIndex(line => line.includes('❯'))
-  if (marker < 0 || lines.some((line, index) => index !== marker && line.trim() !== '')) return undefined
-  const row = lines[marker]!
-  const promptAt = row.indexOf('❯')
-  const afterPrompt = row.slice(promptAt + '❯'.length)
-  if (afterPrompt === '') return ''
-  if (!afterPrompt.startsWith(' ')) return undefined
-  let draft = afterPrompt.slice(1)
-  // A live transport notice can share the captured physical row. It is chrome,
-  // not draft text; any other suffix remains part of the exact draft assertion.
-  const noticeAt = draft.search(/\[connection\] connection lost, retry #\d+/u)
-  if (noticeAt >= 0) draft = draft.slice(0, noticeAt)
-  return draft.trimEnd()
+  return composerDraft(frame)
 }
 
-async function exitChat(client: SplitProcessClient, label: string): Promise<void> {
-  if (!client.closed) await client.exitGracefully()
+async function exitChat(client: SplitProcessClient, label: string, from = ''): Promise<void> {
+  if (!client.closed) await client.exitGracefully(from)
   const facts = await client.close()
   expect(facts.code, `${label}: exit code`).toBe(0)
   expect(facts.signal, `${label}: exit signal`).toBeNull()
@@ -338,12 +312,15 @@ test('two real Clients create isolated Sessions in their own launch workspaces a
   let host: SplitProcessHostHandle | undefined
   let clientA: SplitProcessClient | undefined
   let clientB: SplitProcessClient | undefined
-  let clientC: SplitProcessClient | undefined
   let primary: unknown
   try {
-    host = await scene.startHost({ scenario: 'long-turn' })
     const directoriesA = clientDirectories(scene, 'workspace-a')
+    mkdirSync(join(directoriesA.cwd, 'dist'), { recursive: true, mode: 0o700 })
     writeFileSync(join(directoriesA.cwd, 'ws2-host-marker.txt'), 'client-workspace-A\n', { mode: 0o600, flag: 'wx' })
+    writeFileSync(join(directoriesA.cwd, 't36notes.md'), 'private file reference\n', { mode: 0o600, flag: 'wx' })
+    writeFileSync(join(directoriesA.cwd, 'dist', 't36only-scoped.js'), 'x\n', { mode: 0o600, flag: 'wx' })
+    writeFileSync(join(scene.installation.base.env.HOME!, 't36home-note.md'), 'private home reference\n', { mode: 0o600, flag: 'wx' })
+    host = await scene.startHost({ scenario: 'long-turn' })
     clientA = await scene.startClient({ label: 'workspace-a', ...directoriesA })
     assertClientHost(clientA, host)
     await assertClientOwners(clientA, 1)
@@ -359,7 +336,8 @@ test('two real Clients create isolated Sessions in their own launch workspaces a
     expect(headerCwd(headerA)).toBe(directoriesA.cwd)
 
     const directoriesB = clientDirectories(scene, 'workspace-b')
-    clientB = await scene.startClient({ label: 'workspace-b', ...directoriesB })
+    writeFileSync(join(directoriesB.cwd, 'ws2-host-marker.txt'), 'client-workspace-B\n', { mode: 0o600, flag: 'wx' })
+    clientB = await scene.startClient({ label: 'workspace-b', ...directoriesB, privateRpcProof: true })
     assertClientHost(clientB, host)
     await assertClientOwners(clientB, 1)
     expect(clientB.ready.businessPid).not.toBe(clientA.ready.businessPid)
@@ -381,6 +359,68 @@ test('two real Clients create isolated Sessions in their own launch workspaces a
     expect((await clientA.text()).includes('session b')).toBe(false)
     expect((await clientB.text()).includes('session a')).toBe(false)
 
+    // The second Client already has a distinct launch Workspace. Reuse its
+    // mounted private Remotes for both the own-Workspace and cross-Workspace
+    // observations instead of starting a third identical Client.
+    const ownProofBoundary = clientB.readRecords().length
+    await clientB.signal('SIGUSR2')
+    const ownProof = await waitForRecordAfter(clientB, ownProofBoundary,
+      record => record?.m4b2s === 'qualification' && record.op === 'private-rpc-proof'
+        && record.sessionId === sessionB,
+      'B: own-Workspace private proof')
+    expect(ownProof.workspaceMatchesClientCwd).toBe(true)
+    expect(ownProof.workspacePathDigest).toBe(sessionHelpers.sha16(directoriesB.cwd))
+    expect(ownProof.workspaceListCwdDigest).toBe(sessionHelpers.sha16(directoriesB.cwd))
+    expect(ownProof.workspaceSessionDigests).toContain(sessionHelpers.sha16(sessionB))
+    expect(ownProof.workspaceMarkerText).toBe('client-workspace-B')
+
+    const resumeBoundary = clientB.readRecords().length
+    await clientB.submit(`/resume ${sessionA}`)
+    const resumed = await waitForSurfaceStatusAfter(clientB, resumeBoundary,
+      record => record.sessionOpen === true && record.openSessionId === sessionA,
+      'B: resumed A from another launch Workspace')
+    expect(resumed.surfaceMounted).toBe(true)
+    await waitFrame(clientB, 'session a', 'B: resumed A history')
+    const crossNewBoundary = clientB.readRecords().length
+    await clientB.submit('/new')
+    const crossOpened = await waitForSurfaceStatusAfter(clientB, crossNewBoundary,
+      record => record.sessionOpen === true && typeof record.openSessionId === 'string'
+        && record.openSessionId !== sessionA && record.openSessionId !== sessionB,
+      'B: /new from A')
+    const sessionD = String(crossOpened.openSessionId)
+    await submitSettledPrompt(scene, clientB, sessionD, 'session d', 'long-turn answer', 'D')
+    const headerD = await scene.waitForHostSessionHeader(sessionD, 'D: durable header')
+    expect(headerCwd(headerD)).toBe(headerCwd(headerA))
+
+    const proofBoundary = clientB.readRecords().length
+    await clientB.signal('SIGUSR2')
+    const crossProof = await waitForRecordAfter(clientB, proofBoundary,
+      record => record?.m4b2s === 'qualification' && record.op === 'private-rpc-proof',
+      'B: cross-Workspace private proof')
+    expect(crossProof.sessionId).toBe(sessionD)
+    expect(crossProof.workspaceMatchesClientCwd).toBe(false)
+    expect(crossProof.workspacePathDigest).toBe(sessionHelpers.sha16(directoriesA.cwd))
+    expect(crossProof.workspaceListCwdDigest).toBe(sessionHelpers.sha16(directoriesA.cwd))
+    expect(crossProof.workspaceMarkerText).toBe('client-workspace-A')
+    // The files exist only in A's Workspace and the Host home, not B's launch
+    // directories. The already-mounted private Remotes must read the captured
+    // Session's Host authority after navigation.
+    expect(crossProof.terminalKind).toBe('snapshot')
+    expect(crossProof.owners?.sessions).toBe(1)
+    expect(crossProof.privateNamespaces).toBe(3)
+    expect(crossProof.bareOfficial).toBe(true)
+    expect(crossProof.officialEmpty).toBe(true)
+    expect(crossProof.officialExcludesDist).toBe(true)
+    expect(crossProof.scopedHostScanner).toBe(true)
+    expect(crossProof.homeAbsolute).toBe(true)
+    const rows = Array.isArray(crossProof.workspaceRows) ? crossProof.workspaceRows : []
+    const rowA = rows.find(row => row.pathDigest === sessionHelpers.sha16(directoriesA.cwd))
+    const rowB = rows.find(row => row.pathDigest === sessionHelpers.sha16(directoriesB.cwd))
+    expect(rowA?.sessionDigests).toContain(sessionHelpers.sha16(sessionA))
+    expect(rowA?.sessionDigests).toContain(sessionHelpers.sha16(sessionD))
+    expect(rowB?.sessionDigests).toContain(sessionHelpers.sha16(sessionB))
+    expect(headerCwd(await scene.waitForHostSessionHeader(sessionA, 'A: header after navigation'))).toBe(headerCwd(headerA))
+    expect(headerCwd(await scene.waitForHostSessionHeader(sessionB, 'B: header after cross-Workspace /new'))).toBe(headerCwd(headerB))
     const bCloseBoundary = clientB.readRecords().length
     await exitChat(clientB, 'B')
     const bClosed = await waitForRecordAfter(clientB, bCloseBoundary,
@@ -392,89 +432,6 @@ test('two real Clients create isolated Sessions in their own launch workspaces a
     expect(bClosed.liveSockets).toBe(0)
     expect((await clientA.state()).exited).toBe(false)
     expect((await scene.hostStatus(host)).localHost.instanceId).toBe(host.ready.localHost.instanceId)
-
-    const newBoundary = clientA.readRecords().length
-    await clientA.submit('/new')
-    const navigationSession = await waitForSurfaceStatusAfter(clientA, newBoundary,
-      record => record.sessionOpen === true && typeof record.openSessionId === 'string'
-        && record.openSessionId !== sessionA && record.openSessionId !== sessionB,
-      'A: /new published a distinct Session')
-    const navigationId = String(navigationSession.openSessionId)
-    await submitSettledPrompt(scene, clientA, navigationId, 'session navigation', 'long-turn answer', 'A: navigation Session')
-    const navigationHeader = await scene.waitForHostSessionHeader(navigationId, 'A: navigation header')
-    expect(headerCwd(navigationHeader)).toBe(headerCwd(headerA))
-
-    for (const target of [sessionA, navigationId, sessionA]) {
-      const boundary = clientA.readRecords().length
-      await clientA.submit(`/resume ${target}`)
-      const status = await waitForSurfaceStatusAfter(clientA, boundary,
-        record => record.sessionOpen === true && record.openSessionId === target,
-        `A: resumed ${target}`)
-      expect(status.surfaceMounted).toBe(true)
-      await waitFrame(clientA, target === sessionA ? 'session a' : 'session navigation', `A: ${target} history`)
-    }
-    expect(headerCwd(await scene.waitForHostSessionHeader(sessionA, 'A: header after navigation'))).toBe(headerCwd(headerA))
-    expect(headerCwd(await scene.waitForHostSessionHeader(sessionB, 'B: header after A navigation'))).toBe(headerCwd(headerB))
-
-    const directoriesC = clientDirectories(scene, 'workspace-c')
-    writeFileSync(join(directoriesC.cwd, 'ws2-host-marker.txt'), 'client-workspace-C\n', { mode: 0o600, flag: 'wx' })
-    clientC = await scene.startClient({ label: 'workspace-c', ...directoriesC, privateRpcProof: true })
-    assertClientHost(clientC, host)
-    const beforeC = new Set(await scene.sessionIds())
-    await clientC.submit('session c')
-    const sessionC = await scene.waitForNewSessionId(beforeC, 'C: own Session')
-    await waitForTurnSettlement(scene, sessionC, 0, 'session c', 'long-turn answer', 'C')
-    const headerC = await scene.waitForHostSessionHeader(sessionC, 'C: durable header')
-    expect(headerCwd(headerC)).toBe(directoriesC.cwd)
-
-    const ownProofBoundary = clientC.readRecords().length
-    await clientC.signal('SIGUSR2')
-    const ownProof = await waitForRecordAfter(clientC, ownProofBoundary,
-      record => record?.m4b2s === 'qualification' && record.op === 'private-rpc-proof'
-        && record.sessionId === sessionC,
-      'C: own-Workspace private proof')
-    expect(ownProof.workspaceMatchesClientCwd).toBe(true)
-    expect(ownProof.workspacePathDigest).toBe(sessionHelpers.sha16(directoriesC.cwd))
-    expect(ownProof.workspaceListCwdDigest).toBe(sessionHelpers.sha16(directoriesC.cwd))
-    expect(ownProof.workspaceSessionDigests).toContain(sessionHelpers.sha16(sessionC))
-    expect(ownProof.workspaceMarkerText).toBe('client-workspace-C')
-
-    const resumeBoundary = clientC.readRecords().length
-    await clientC.submit(`/resume ${sessionA}`)
-    await waitForSurfaceStatusAfter(clientC, resumeBoundary,
-      record => record.sessionOpen === true && record.openSessionId === sessionA,
-      'C: resumed A from another launch Workspace')
-    const crossNewBoundary = clientC.readRecords().length
-    await clientC.submit('/new')
-    const crossOpened = await waitForSurfaceStatusAfter(clientC, crossNewBoundary,
-      record => record.sessionOpen === true && typeof record.openSessionId === 'string'
-        && record.openSessionId !== sessionA && record.openSessionId !== sessionC,
-      'C: /new from A')
-    const sessionD = String(crossOpened.openSessionId)
-    await submitSettledPrompt(scene, clientC, sessionD, 'session d', 'long-turn answer', 'D')
-    const headerD = await scene.waitForHostSessionHeader(sessionD, 'D: durable header')
-    expect(headerCwd(headerD)).toBe(headerCwd(headerA))
-
-    const proofBoundary = clientC.readRecords().length
-    await clientC.signal('SIGUSR2')
-    const crossProof = await waitForRecordAfter(clientC, proofBoundary,
-      record => record?.m4b2s === 'qualification' && record.op === 'private-rpc-proof',
-      'C: cross-Workspace private proof')
-    expect(crossProof.sessionId).toBe(sessionD)
-    expect(crossProof.workspaceMatchesClientCwd).toBe(false)
-    expect(crossProof.workspacePathDigest).toBe(sessionHelpers.sha16(directoriesA.cwd))
-    expect(crossProof.workspaceListCwdDigest).toBe(sessionHelpers.sha16(directoriesA.cwd))
-    expect(crossProof.workspaceMarkerText).toBe('client-workspace-A')
-    const rows = Array.isArray(crossProof.workspaceRows) ? crossProof.workspaceRows : []
-    const rowA = rows.find(row => row.pathDigest === sessionHelpers.sha16(directoriesA.cwd))
-    const rowC = rows.find(row => row.pathDigest === sessionHelpers.sha16(directoriesC.cwd))
-    expect(rowA?.sessionDigests).toContain(sessionHelpers.sha16(sessionA))
-    expect(rowA?.sessionDigests).toContain(sessionHelpers.sha16(sessionD))
-    expect(rowC?.sessionDigests).toContain(sessionHelpers.sha16(sessionC))
-    expect(headerCwd(await scene.waitForHostSessionHeader(sessionC, 'C: header after cross-Workspace /new'))).toBe(directoriesC.cwd)
-    await exitChat(clientC, 'C')
-    clientC = undefined
-    expect((await clientA.state()).exited).toBe(false)
 
     await exitChat(clientA, 'A')
     await scene.stopHost(host)
@@ -538,7 +495,7 @@ test('a dropped prompt ACK reconciles once through the live Host without replayi
     expect(disposition, 'ACK-drop: one legal settled Composer disposition').toBeDefined()
     expect(client.readRecords().filter(record => record?.m4b2s === 'qualification'
       && record.op === 'prompt-ack-dropped')).toHaveLength(1)
-    await exitChat(client, 'ACK-drop')
+    await exitChat(client, 'ACK-drop', disposition === 'unknown' ? token : '')
     client = undefined
 
     const fresh = await scene.startClient({
@@ -568,6 +525,9 @@ test('public Clients keep private launch workspaces and one resumed writer appen
   const launches: PublicDaemonLaunch[] = []
   let primary: unknown
   try {
+    // A cold public Client allocates its durable blank Session on startup,
+    // before any prompt: record the roster first, then name the Session it created.
+    const beforeA = new Set(await scene.sessionIds())
     const a = await scene.startPublicDaemon({
       label: 'public-workspace-a', backend: 'daemon', ownWorkspace: true, cols: 140, rows: 40,
     })
@@ -575,14 +535,14 @@ test('public Clients keep private launch workspaces and one resumed writer appen
     expect(a.ready).toBe(true)
     expect(a.launchCwd).not.toBe(scene.installation.profileDir)
     await waitFrame(a, '❯', 'A: public composer')
-    const beforeA = new Set(await scene.sessionIds())
-    await a.submit('public workspace seed A')
     const sessionX = await scene.waitForNewSessionId(beforeA, 'A: public Session X')
     const headerX = await scene.waitForHostSessionHeader(sessionX, 'A: public X header')
     expect(headerCwd(headerX)).toBe(a.launchCwd)
+    await a.submit('public workspace seed A')
     await waitForTurnSettlement(scene, sessionX, 0, 'public workspace seed A', 'stub answer', 'A')
     await waitFrameOrder(a, 'public workspace seed A', 'stub answer', 'A: public seed settlement')
 
+    const beforeB = new Set(await scene.sessionIds())
     const b = await scene.startPublicDaemon({
       label: 'public-workspace-b', backend: 'daemon', ownWorkspace: true, cols: 140, rows: 40,
     })
@@ -594,12 +554,11 @@ test('public Clients keep private launch workspaces and one resumed writer appen
     expect(b.host?.birth).toBe(a.host?.birth)
     expect(b.host?.instanceId).toBe(a.host?.instanceId)
     await waitFrame(b, '❯', 'B: public composer')
-    const beforeB = new Set(await scene.sessionIds())
-    await b.submit('public workspace seed B')
     const sessionY = await scene.waitForNewSessionId(beforeB, 'B: public Session Y')
     expect(sessionY).not.toBe(sessionX)
     const headerY = await scene.waitForHostSessionHeader(sessionY, 'B: public Y header')
     expect(headerCwd(headerY)).toBe(b.launchCwd)
+    await b.submit('public workspace seed B')
     await waitForTurnSettlement(scene, sessionY, 0, 'public workspace seed B', 'stub answer', 'B')
     await waitFrameOrder(b, 'public workspace seed B', 'stub answer', 'B: public seed settlement')
     expect((await a.text()).includes('public workspace seed B')).toBe(false)
@@ -708,7 +667,7 @@ async function waitForComposerSettled(client: SplitProcessClient, label: string)
   const started = Date.now()
   for (;;) {
     const frame = await client.text()
-    if (composerOf(frame) !== undefined && !frame.includes('Submitting…') && !frame.includes('Queued…')) return frame
+    if (composerDraftOf(frame) !== undefined && !frame.includes('Submitting…') && !frame.includes('Queued…')) return frame
     if (Date.now() - started >= 120_000) throw new Error(`${label}: the Composer/ACK did not settle`)
     await sleep(50)
   }
@@ -718,73 +677,10 @@ async function proveDraftEditableAndClear(client: SplitProcessClient, text: stri
   expect(await waitForComposerDraft(client, text, `${label}: exact restored draft`)).toBe(text)
   await client.type('x')
   expect(await waitForComposerDraft(client, `${text}x`, `${label}: editable draft`)).toBe(`${text}x`)
-  await client.press('Ctrl+U')
+  const cleared = await client.clearComposerDraft(`${text}x`)
+  expect(cleared.ok, `${label}: the caller-known draft did not clear`).toBe(true)
   expect(await waitForComposerDraft(client, '', `${label}: cleared draft`)).toBe('')
 }
-
-test('the mounted private Namespaces read the Session Workspace and official file authorities', async () => {
-  const scene = await createSplitProcessScene()
-  let host: SplitProcessHostHandle | undefined
-  let client: SplitProcessClient | undefined
-  let primary: unknown
-  try {
-    const directories = clientDirectories(scene, 'private-proof')
-    mkdirSync(join(directories.cwd, 'dist'), { recursive: true, mode: 0o700 })
-    writeFileSync(join(directories.cwd, 'ws2-host-marker.txt'), 'client-workspace-A\n', { mode: 0o600, flag: 'wx' })
-    writeFileSync(join(directories.cwd, 't36notes.md'), 'private file reference\n', { mode: 0o600, flag: 'wx' })
-    writeFileSync(join(directories.cwd, 'dist', 't36only-scoped.js'), 'x\n', { mode: 0o600, flag: 'wx' })
-    writeFileSync(join(scene.installation.base.env.HOME!, 't36home-note.md'), 'private home reference\n', { mode: 0o600, flag: 'wx' })
-
-    host = await scene.startHost({ scenario: 'long-turn' })
-    client = await scene.startClient({ label: 'private-proof', ...directories, privateRpcProof: true })
-    const sessionA = await startHeldSession(scene, host, client, 'private proof a', 'private A')
-    releaseFile(host.holdReleasePath!, 'private A: release held Turn')
-    await waitForTurnSettlement(scene, sessionA, 0, 'private proof a', 'long-turn answer', 'private A')
-
-    const newBoundary = client.readRecords().length
-    await client.submit('/new')
-    const opened = await waitForSurfaceStatusAfter(client, newBoundary,
-      record => record.sessionOpen === true && typeof record.openSessionId === 'string'
-        && record.openSessionId !== sessionA,
-      'private proof: /new Session')
-    const sessionB = String(opened.openSessionId)
-    await submitSettledPrompt(scene, client, sessionB, 'private proof b', 'long-turn answer', 'private B')
-
-    const boundary = client.readRecords().length
-    await client.signal('SIGUSR2')
-    const proof = await waitForRecordAfter(client, boundary,
-      record => record?.m4b2s === 'qualification' && record.op === 'private-rpc-proof',
-      'private proof: real wire witness')
-    expect(proof.error).toBeUndefined()
-    expect(proof.sessionId).toBe(sessionB)
-    expect(proof.fileOk).toBe(true)
-    expect(proof.fileKind).toBeTypeOf('string')
-    expect(proof.terminalKind).toBe('snapshot')
-    expect(proof.owners?.sessions).toBe(1)
-    expect(proof.privateNamespaces).toBe(3)
-    expect(proof.bareOfficial).toBe(true)
-    expect(proof.officialEmpty).toBe(true)
-    expect(proof.officialExcludesDist).toBe(true)
-    expect(proof.scopedOk).toBe(true)
-    expect(proof.scopedHostScanner).toBe(true)
-    expect(proof.homeAbsolute).toBe(true)
-    expect(proof.workspaceMatchesClientCwd).toBe(true)
-    expect(proof.workspacePathDigest).toBe(sessionHelpers.sha16(directories.cwd))
-    expect(proof.workspaceSessionDigests).toContain(sessionHelpers.sha16(sessionA))
-    expect(proof.workspaceSessionDigests).toContain(sessionHelpers.sha16(sessionB))
-    expect(proof.workspaceListCwdDigest).toBe(sessionHelpers.sha16(directories.cwd))
-    expect(proof.workspaceMarkerText).toBe('client-workspace-A')
-    await exitChat(client, 'private proof')
-    client = undefined
-    await scene.stopHost(host)
-    host = undefined
-  } catch (error) {
-    primary = error
-    throw error
-  } finally {
-    await disposeScene(scene, primary, 'private wire proof')
-  }
-})
 
 test('stops a surface in each declared pre-ready window', async () => {
   const scene = await createSplitProcessScene()

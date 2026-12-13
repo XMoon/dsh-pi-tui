@@ -4,7 +4,6 @@
  * and the durable model/selection event builder. */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
 import { Context } from '@deepseek-ai/cordis'
 import { SessionSeq, type SessionEvent } from '@deepseek-ai/dsh-session'
 import { StatsFolder } from '../../src/domain/status/stats.ts'
@@ -31,7 +30,11 @@ export type LiveStreamFrame =
   }
 
 let liveStreamRevision = 0
-test.beforeEach(() => { liveStreamRevision = 0 })
+
+/** Start the dense revision sequence for a newly mounted stream source. */
+export function resetLiveStreamRevision(): void {
+  liveStreamRevision = 0
+}
 
 /** The next dense live-stream revision. The counter is shared by every frame
  * builder below AND by suites that emit a hand-shaped frame (the runner fences

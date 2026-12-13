@@ -2,8 +2,12 @@
  *  write, scope and default-config owner; presenters hold only local UI state.
  * @module app/command/preset-presentation
  */
+import { CommandDefinitionId } from '@deepseek-ai/dsh-commands'
 import type { PresetRosterDto } from '../../runtime/catalog-port.ts'
 import type { OwnedTaskOptions } from '../../runtime/process/tasks.ts'
+
+/** The selected built-in definition owns its card-less result presentation. */
+export const TUI_PRESET_COMMAND_DEFINITION_ID = CommandDefinitionId('@xmoon76/dsh-pi-tui/preset')
 
 /**
  * The write subject, captured by the command at `open()`: whether the user was

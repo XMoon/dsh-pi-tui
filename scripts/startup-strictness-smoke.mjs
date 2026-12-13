@@ -5,11 +5,11 @@
  * 0.1.6 app-boot fails fast only for the launcher's OWN required entry ids;
  * every other inactive or failed entry is an OPTIONAL warning and healthy
  * siblings continue. Because `--profile pi-tui` explicitly asks for the TUI
- * surface, the bundle must exit nonzero when the `tui-app` row never mounts.
+ * surface, the Direct bundle must exit nonzero when the `tui-app` row never mounts.
  *
  * This smoke installs the candidate into an isolated profile, disables the
  * `tui-app` row through the profile's own user patch layer, runs the REAL CLI
- * with stdin at EOF, and requires a nonzero exit that names the missing
+ * explicitly in Direct mode with stdin at EOF, and requires a nonzero exit that names the missing
  * surface — never a silent success, a warning-only success, or a lingering
  * process. It fails against a bundle that does not own this strictness.
  *
@@ -73,11 +73,11 @@ function disableTuiAppRow(profileDir) {
   writeFileSync(patchPath, `${body}${separator}- id: tui-app\n  disabled: true\n`, 'utf8')
 }
 
-/** Run the real CLI with stdin at EOF so a mounted surface would exit on its own. */
+/** Exercise the Direct readiness handshake, not the default Daemon TTY admission. */
 function runCliToCompletion(dsh, cwd, env, timeoutMs) {
   return spawnSync(dsh[0], [...dsh.slice(1), '--profile', 'pi-tui'], {
     cwd,
-    env,
+    env: { ...env, DSH_PI_TUI_BACKEND: 'direct' },
     encoding: 'utf8',
     timeout: timeoutMs,
     stdio: ['ignore', 'pipe', 'pipe'],

@@ -18,7 +18,7 @@ function pathInside(path, parent) {
 }
 
 /** Create an independent runner-owned directory; never return a checkout child. */
-export function createTestTempRoot(checkoutRoot) {
+export function createTestTempRoot(checkoutRoot, preferredBase = tmpdir()) {
   const checkout = realpathSync(checkoutRoot)
   const fallbackBases = process.platform === 'win32'
     ? [
@@ -28,7 +28,7 @@ export function createTestTempRoot(checkoutRoot) {
     : ['/tmp', '/var/tmp']
   const rejected = []
 
-  for (const candidate of new Set([tmpdir(), ...fallbackBases])) {
+  for (const candidate of new Set([preferredBase, ...fallbackBases])) {
     let base
     try {
       base = realpathSync(candidate)

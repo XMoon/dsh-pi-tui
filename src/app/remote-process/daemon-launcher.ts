@@ -878,7 +878,7 @@ function applyAcpStdio(
   profileContext: ProfileContextLike,
   appExit: (code: number) => void,
 ): void {
-  const profile = managementProfile(profileContext)
+  const profile = businessManagementProfile(profileContext)
   const runner = new AcpStdioRunner({
     profileName: profile.name,
     preflight: async signal => {
@@ -912,8 +912,34 @@ function applyAcpStdio(
   ctx.effect(() => () => runner.dispose(), 'pi-tui-acp-stdio lifecycle')
 }
 
-/** The official Profile facts the one-shot management runners need. */
+/**
+ * The official Profile facts for daemon management, resolving `packageRoot` and
+ * `dshVersion` on demand so non-start verbs do not fail on unneeded metadata.
+ */
 function managementProfile(profileContext: ProfileContextLike): {
+  readonly name: string
+  readonly dir: string
+  readonly home: string
+  readonly installAnchor: string
+  readonly packageRoot: string
+  readonly dshVersion: string
+} {
+  return {
+    name: profileContext.name,
+    dir: profileContext.dir,
+    home: profileContext.home,
+    installAnchor: profileContext.installAnchor,
+    get packageRoot(): string {
+      return resolveProfilePackageRoot(profileContext.dir)
+    },
+    get dshVersion(): string {
+      return readInstalledDshVersion(profileContext.installAnchor)
+    },
+  }
+}
+
+/** Eager business profile facts preserving the original assembly failure order. */
+function businessManagementProfile(profileContext: ProfileContextLike): {
   readonly name: string
   readonly dir: string
   readonly home: string
@@ -994,7 +1020,7 @@ function applyAcpControl(
   profileContext: ProfileContextLike,
   appExit: (code: number) => void,
 ): void {
-  const profile = managementProfile(profileContext)
+  const profile = businessManagementProfile(profileContext)
   const controller = new AbortController()
   const runner = new DaemonControlRunner({
     run: async () => {
@@ -1022,7 +1048,7 @@ function applyWebControl(
   profileContext: ProfileContextLike,
   appExit: (code: number) => void,
 ): void {
-  const profile = managementProfile(profileContext)
+  const profile = businessManagementProfile(profileContext)
   const controller = new AbortController()
   const runner = new DaemonControlRunner({
     run: async () => {

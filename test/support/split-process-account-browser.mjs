@@ -1,70 +1,33 @@
+/**
+ * The DeepSeek Account consumer of the ONE Supervisor-owned Browser resource.
+ *
+ * The controlled OAuth Platform and the Account business workflow stay here;
+ * launch, connection, context, page and close ownership belong to
+ * `split-process-browser.mjs`, which the Web consumer shares. The Account
+ * facade keeps its existing replacement semantics: every OAuth/web-menu action
+ * opens a fresh connection/context/page and joins its producers on close.
+ *
+ * This module must not expose a Page, connection, URL or selector through the
+ * Worker IPC.
+ *
+ * @module support/split-process-account-browser
+ */
+
 import { createHash } from 'node:crypto'
-import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import { createServer } from 'node:http'
-import { createRequire } from 'node:module'
-import { dirname, isAbsolute, join } from 'node:path'
-import { setTimeout as sleep } from 'node:timers/promises'
+
+import { assertBrowserInput, createBrowserResource } from './split-process-browser.mjs'
 
 const ACCOUNT_GRANT = 'p3b-account-grant'
 const F7B_ACCOUNT_GRANT = 'f7b-account-token-sentinel-20261112'
 const ACCOUNT_PROFILE = 'M6 Account'
-const BROWSER_CLOSE_TIMEOUT_MS = 10_000
 
 function assert(condition, message) {
   if (!condition) throw new Error(message)
 }
 
-function browserInputs() {
-  const root = process.env.SPLIT_PROCESS_PLAYWRIGHT_ROOT
-  const browsers = process.env.SPLIT_PROCESS_PLAYWRIGHT_BROWSERS ?? (root === undefined ? undefined : join(root, 'browsers'))
-  assert(typeof root === 'string' && root !== '' && isAbsolute(root),
-    'INPUT_UNQUALIFIED: SPLIT_PROCESS_PLAYWRIGHT_ROOT must be an absolute path')
-  assert(typeof browsers === 'string' && browsers !== '' && isAbsolute(browsers),
-    'INPUT_UNQUALIFIED: SPLIT_PROCESS_PLAYWRIGHT_BROWSERS must be an absolute path')
-  let canonicalRoot
-  let canonicalBrowsers
-  try {
-    canonicalRoot = realpathSync(root)
-    canonicalBrowsers = realpathSync(browsers)
-  } catch (error) {
-    throw new Error(`INPUT_UNQUALIFIED: configured Browser tool paths are not readable (${String(error?.code ?? 'unknown')})`)
-  }
-  process.env.PLAYWRIGHT_BROWSERS_PATH = canonicalBrowsers
-  const chromiumLibs = process.env.SPLIT_PROCESS_CHROMIUM_LIBS
-  if (chromiumLibs !== undefined && chromiumLibs !== '') {
-    process.env.LD_LIBRARY_PATH = `${chromiumLibs}${process.env.LD_LIBRARY_PATH === undefined ? '' : `:${process.env.LD_LIBRARY_PATH}`}`
-  }
-  assert(statSync(canonicalRoot).isDirectory(), 'INPUT_UNQUALIFIED: Playwright root is not a directory')
-  assert(statSync(canonicalBrowsers).isDirectory(), 'INPUT_UNQUALIFIED: Playwright browsers path is not a directory')
-  const require = createRequire(join(canonicalRoot, 'package.json'))
-  const playwright = require('playwright')
-  const packageJson = require('playwright/package.json')
-  const playwrightRequire = createRequire(require.resolve('playwright'))
-  const corePath = dirname(playwrightRequire.resolve('playwright-core'))
-  const browserJson = JSON.parse(readFileSync(join(corePath, 'browsers.json'), 'utf8'))
-  const chromium = browserJson.browsers.find(browser => browser.name === 'chromium')
-  assert(typeof chromium?.revision === 'string' && typeof chromium.browserVersion === 'string',
-    'INPUT_UNQUALIFIED: Playwright has no paired Chromium browser entry')
-  assert(typeof playwright.chromium.launchServer === 'function' && typeof playwright.chromium.connect === 'function',
-    'INPUT_UNQUALIFIED: the installed Playwright lacks launchServer/connect')
-  const executablePath = playwright.chromium.executablePath()
-  assert(executablePath.includes(`chromium-${chromium.revision}`) || executablePath.includes(`chromium_headless_shell-${chromium.revision}`),
-    'INPUT_UNQUALIFIED: Playwright did not resolve the matching Chromium executable')
-  assert(existsSync(executablePath), 'INPUT_UNQUALIFIED: the Chromium executable is absent')
-  return {
-    root: canonicalRoot,
-    browsers: canonicalBrowsers,
-    playwright,
-    versions: {
-      playwright: packageJson.version,
-      chromiumRevision: chromium.revision,
-      chromiumVersion: chromium.browserVersion,
-    },
-  }
-}
-
 export function assertAccountBrowserInput() {
-  browserInputs()
+  assertBrowserInput()
 }
 
 function reply(response, data) {
@@ -425,175 +388,82 @@ export function createAccountPlatform({ expectedDshVersion, onCheckpoint } = {})
   }
 }
 
-export function createAccountBrowser({ platform, captureKernelIdentity, browserProcessTerminal, onCheckpoint } = {}) {
+/**
+ * The Account facade over the shared Browser resource.
+ *
+ * `browser` defaults to a resource created for this facade; the Supervisor
+ * passes the ONE shared resource so Account and Web cannot own two Chromium
+ * launches. The Account action semantics keep the existing replacement rule:
+ * each call opens a fresh connection/context/page.
+ */
+export function createAccountBrowser({
+  platform,
+  captureKernelIdentity,
+  browserProcessTerminal,
+  onCheckpoint,
+  browser,
+} = {}) {
+  const resource = browser ?? createBrowserResource({
+    checkpointPrefix: 'account-browser',
+    captureKernelIdentity,
+    browserProcessTerminal,
+    onCheckpoint: (point, detail) => publish(point, detail),
+  })
   const facts = {
-    launchInvoked: false,
-    launchPending: false,
-    launchSettled: false,
-    launchFailed: false,
-    browserPid: null,
-    browserBirth: null,
-    browserClosed: false,
-    browserTerminal: 'open',
-    browserGone: false,
     navigationPending: false,
     navigationSettled: false,
-    closeConfirmationSettled: null,
-    browserForcedClose: false,
-    toolVersions: null,
-    operationsJoined: 0,
   }
-  let inputs
-  let launchPromise
-  let browserServer
-  let browser
   let context
-  let navigationPromise
-  let closePromise
-  let admissionOpen = true
-  const operations = new Set()
 
-  function track(operation) {
-    if (!admissionOpen) throw new Error('the Browser resource admission is closed')
-    let resolveOperation
-    let rejectOperation
-    const promise = new Promise((resolve, reject) => {
-      resolveOperation = resolve
-      rejectOperation = reject
+  const publish = (point = 'account-browser-state', detail) => {
+    const browserFacts = resource.observation()
+    onCheckpoint?.(point, {
+      workerPid: process.pid,
+      ...browserFacts,
+      ...facts,
+      browserForcedClose: browserFacts.browserForcedClose === true,
+      closeConfirmationSettled: browserFacts.closeConfirmationSettled ?? null,
+      ...(detail ?? {}),
+      platform: platform.observation(),
     })
-    operations.add(promise)
-    void promise.finally(() => operations.delete(promise)).catch(() => undefined)
-    try {
-      resolveOperation(operation())
-    } catch (error) {
-      rejectOperation(error)
-    }
-    return promise
-  }
-
-  const publish = (point = 'account-browser-state') => onCheckpoint?.(point, {
-    workerPid: process.pid,
-    ...facts,
-    platform: platform.observation(),
-  })
-
-  const waitForBrowserTerminal = async () => {
-    assert(typeof browserProcessTerminal === 'function', 'the Browser has no kernel terminal observer')
-    const deadline = Date.now() + BROWSER_CLOSE_TIMEOUT_MS
-    for (;;) {
-      const terminal = browserProcessTerminal(facts.browserPid, facts.browserBirth)
-      facts.browserTerminal = terminal
-      if (terminal === 'gone' || terminal === 'reused') return terminal
-      if (Date.now() >= deadline) throw new Error(`the Browser process terminal state is ${terminal}`)
-      await sleep(50)
-    }
-  }
-
-  const closeBrowserResource = async (resource, label, abnormal, closePromises) => {
-    const promise = Promise.resolve().then(() => resource.close())
-    closePromises.push(promise)
-    if (!abnormal) {
-      await promise
-      return false
-    }
-    let timer
-    let timedOut = false
-    try {
-      await Promise.race([
-        promise,
-        new Promise((resolve, reject) => {
-          timer = setTimeout(() => {
-            timedOut = true
-            reject(new Error(`${label} close did not settle within ${String(BROWSER_CLOSE_TIMEOUT_MS)}ms`))
-          }, BROWSER_CLOSE_TIMEOUT_MS)
-        }),
-      ])
-      return false
-    } catch (error) {
-      if (!timedOut) throw error
-      return true
-    } finally {
-      clearTimeout(timer)
-    }
-  }
-
-  const ensureStarted = async () => {
-    if (browserServer !== undefined) return
-    if (launchPromise !== undefined) return await launchPromise
-    inputs ??= browserInputs()
-    facts.toolVersions = inputs.versions
-    facts.launchPending = true
-    facts.launchInvoked = true
-    launchPromise = track(async () => {
-      let server
-      try {
-        server = await inputs.playwright.chromium.launchServer({
-          host: '127.0.0.1',
-          port: 0,
-          headless: true,
-        })
-      } catch (error) {
-        facts.launchFailed = true
-        facts.launchPending = false
-        publish()
-        throw error
-      }
-      browserServer = server
-      facts.launchSettled = true
-      facts.launchPending = false
-      publish()
-      const child = server.process()
-      facts.browserPid = child.pid
-      facts.browserBirth = captureKernelIdentity?.(child.pid) ?? null
-      assert(facts.browserBirth !== null, 'the Browser process has no captured kernel identity')
-      publish()
-      return server
-    })
-    publish('account-browser-launch-pending')
-    return await launchPromise
   }
 
   const openPage = async () => {
-    await ensureStarted()
-    return await track(async () => {
-      if (context !== undefined) {
-        const ownedContext = context
-        await ownedContext.close()
-        context = undefined
-      }
-      if (browser !== undefined) {
-        const ownedBrowser = browser
-        await ownedBrowser.close()
-        browser = undefined
-      }
-      browser = await inputs.playwright.chromium.connect(browserServer.wsEndpoint())
-      context = await browser.newContext({ viewport: { width: 1400, height: 900 } })
-      return await context.newPage()
-    })
+    if (context !== undefined) {
+      const ownedContext = context
+      context = undefined
+      await resource.closeContext(ownedContext)
+    }
+    await resource.disposeConnection?.()
+    context = await resource.newContext({ viewport: { width: 1400, height: 900 } })
+    return await resource.newPage(context)
   }
-
 
   return {
     async prepare() {
-      await ensureStarted()
-      return facts
+      await resource.prepare()
+      publish('account-browser-state')
+      return this.observation()
     },
     async completeOAuth(authorizeUrl, { holdRequest = false } = {}) {
-      return await track(async () => {
+      return await resource.track(async () => {
         const url = new URL(authorizeUrl)
         assert(url.origin === platform.origin && url.pathname === '/dsh/authorize'
           && platform.matchesCurrentAuthorizeUrl(url.href),
         'the Browser did not receive the exact current Platform attempt')
-        if (holdRequest) platform.holdAuthorize({ browserPid: facts.browserPid, browserBirth: facts.browserBirth })
-        const page = await openPage()
+        if (holdRequest) platform.holdAuthorize({
+          browserPid: resource.observation().browserPid,
+          browserBirth: resource.observation().browserBirth,
+        })
+        const ownedPage = await openPage()
         facts.navigationPending = true
         publish()
-        navigationPromise = page.goto(url.href, { waitUntil: 'load', timeout: 60_000 })
+        const navigation = ownedPage.goto(url.href, { waitUntil: 'load', timeout: 60_000 })
         try {
-          const response = await navigationPromise
+          const response = await navigation
           assert(response?.status() === 200, 'the Browser callback chain did not reach the authorized page')
-          await page.waitForURL(url => new URL(url).pathname === '/dsh/authorized', { timeout: 30_000 })
-          await page.getByText('Authorization complete.', { exact: true }).waitFor({ timeout: 30_000 })
+          await ownedPage.waitForURL(candidate => new URL(candidate).pathname === '/dsh/authorized', { timeout: 30_000 })
+          await ownedPage.getByText('Authorization complete.', { exact: true }).waitFor({ timeout: 30_000 })
           return true
         } catch {
           throw new Error('the Browser authorization navigation did not settle successfully')
@@ -605,19 +475,19 @@ export function createAccountBrowser({ platform, captureKernelIdentity, browserP
       })
     },
     async readWebAccountMenu(authenticatedUrl) {
-      return await track(async () => {
+      return await resource.track(async () => {
         const url = new URL(authenticatedUrl)
         assert(url.protocol === 'http:' && url.hostname === '127.0.0.1' && url.pathname === '/',
           'the Web Account URL is not the current loopback Host index')
-        const page = await openPage()
+        const ownedPage = await openPage()
         let response
         try {
-          response = await page.goto(url.href, { waitUntil: 'load', timeout: 60_000 })
+          response = await ownedPage.goto(url.href, { waitUntil: 'load', timeout: 60_000 })
         } catch {
           throw new Error('the authenticated Host Web index did not load')
         }
         assert(response?.status() === 200, 'the authenticated Host Web index did not load')
-        const control = await page.evaluate(spec => {
+        const control = await ownedPage.evaluate(spec => {
           const candidates = [...document.querySelectorAll('button')].filter(node => {
             const label = (node.getAttribute('aria-label') ?? '').trim()
             const text = (node.textContent ?? '').replace(/\s+/gu, ' ').trim()
@@ -632,7 +502,7 @@ export function createAccountBrowser({ platform, captureKernelIdentity, browserP
           }
           return null
         }, { aria: 'Account menu' })
-        const point = control ?? await page.evaluate(spec => {
+        const point = control ?? await ownedPage.evaluate(spec => {
           const candidates = [...document.querySelectorAll('button')].filter(node =>
             (node.textContent ?? '').replace(/\s+/gu, ' ').trim() === spec.text)
           for (const node of candidates) {
@@ -644,100 +514,25 @@ export function createAccountBrowser({ platform, captureKernelIdentity, browserP
           return null
         }, { text: 'More' })
         assert(point !== null, 'the Web shell has no Account menu control')
-        await page.mouse.click(point.x, point.y)
-        await page.getByText('Sign out').first().waitFor({ timeout: 30_000 })
+        await ownedPage.mouse.click(point.x, point.y)
+        await ownedPage.getByText('Sign out').first().waitFor({ timeout: 30_000 })
         return { signedOutVisible: true }
       })
     },
     observation() {
-      return { ...facts, platform: platform.observation() }
+      const browserFacts = resource.observation()
+      return {
+        ...browserFacts,
+        ...facts,
+        browserForcedClose: browserFacts.browserForcedClose === true,
+        closeConfirmationSettled: browserFacts.closeConfirmationSettled ?? null,
+        platform: platform.observation(),
+      }
     },
     async close({ abnormal = false } = {}) {
-      if (closePromise !== undefined) return await closePromise
-      admissionOpen = false
-      closePromise = (async () => {
-        platform.interruptHeldAuthorize()
-        const producers = [...new Set([launchPromise, navigationPromise, ...operations]
-          .filter(promise => promise !== undefined))]
-        await Promise.allSettled(producers)
-        facts.operationsJoined = producers.length
-        launchPromise = undefined
-        navigationPromise = undefined
-        if (browserServer !== undefined) {
-          const child = browserServer.process()
-          if (child.pid !== facts.browserPid) throw new Error('the BrowserServer process handle is not the captured Browser')
-        }
-        const closePromises = []
-        let forced = false
-        if (context !== undefined) {
-          forced = await closeBrowserResource(context, 'Browser context', abnormal, closePromises)
-        }
-        if (!forced && browser !== undefined) {
-          forced = await closeBrowserResource(browser, 'Browser connection', abnormal, closePromises)
-        }
-        if (!forced && browserServer !== undefined) {
-          forced = await closeBrowserResource(browserServer, 'BrowserServer', abnormal, closePromises)
-        }
-        if (forced) {
-          facts.browserForcedClose = true
-          assert(browserServer !== undefined, 'the forced Browser terminal has no owned BrowserServer')
-          assert(typeof browserProcessTerminal === 'function', 'the Browser has no kernel terminal observer')
-          const child = browserServer.process()
-          if (child.pid !== facts.browserPid) throw new Error('the forced Browser terminal handle is not the captured Browser')
-          const before = browserProcessTerminal(facts.browserPid, facts.browserBirth)
-          facts.browserTerminal = before
-          if (before === 'live') {
-            try {
-              if (child.kill('SIGKILL') === false) throw new Error('the owned Browser process signal was not sent')
-            } catch (error) {
-              if (error?.code !== 'ESRCH') throw error
-            }
-          } else if (before !== 'gone' && before !== 'reused') {
-            throw new Error(`the owned Browser process identity is ${before} before the forced signal`)
-          }
-          await waitForBrowserTerminal()
-          // The forced process terminal is the owned proof. A public close that
-          // was already hung on the same resource is allowed to stay unsettled;
-          // record that fact instead of waiting on that confirmation forever.
-          let timer
-          let settled = true
-          try {
-            await Promise.race([
-              Promise.allSettled(closePromises),
-              new Promise(resolve => {
-                timer = setTimeout(() => {
-                  settled = false
-                  resolve()
-                }, BROWSER_CLOSE_TIMEOUT_MS)
-              }),
-            ])
-          } finally {
-            clearTimeout(timer)
-          }
-          facts.closeConfirmationSettled = settled
-          // A forced process terminal alone does not prove that the acquired
-          // connection/context/server resources reached their own terminal.
-          if (!settled) {
-            throw new Error('the forced Browser close did not confirm the owned connection and server terminal')
-          }
-        } else if (browserServer !== undefined) {
-          await waitForBrowserTerminal()
-          facts.closeConfirmationSettled = true
-        } else if (facts.browserPid === null) {
-          facts.browserTerminal = 'not-launched'
-          facts.closeConfirmationSettled = true
-        } else {
-          throw new Error('the captured Browser process has no owned BrowserServer')
-        }
-        facts.browserGone = true
-        browserServer = undefined
-        context = undefined
-        browser = undefined
-        facts.browserClosed = true
-        facts.navigationPending = false
-        publish()
-      })()
-      return await closePromise
+      platform.interruptHeldAuthorize()
+      await resource.close({ abnormal })
+      publish()
     },
   }
 }

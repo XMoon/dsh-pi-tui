@@ -11,7 +11,7 @@ READMEs and release notes.
 
 | Fact | Owner |
 |---|---|
-| Published TUI identity, runtime peer ranges, `engines.dsh` floor | `package.json` (the packed manifest carries the same values) |
+| Published TUI identity, runtime peer ranges, `engines.dsh` window | `package.json` (the packed manifest carries the same values) |
 | Current DSH target and recommended upgrade command, the historical/compatible DSH rows | `src/dsh-compat-matrix.json` (`current`, `matrix`, `floor`) |
 | Tracked development mode for a branch | `test/compat/dsh-mode.json` |
 | Project DSH CLI executable and version | `mise.toml` template + `mise.lock`; the exact version comes from the `@deepseek-ai/dsh-agent` devDependency |
@@ -24,8 +24,8 @@ Runtime checks consume those files directly. Documentation must not become a
 second copy of the matrix: when a version changes, update the manifest/matrix
 and the tests that derive their expectations from them.
 
-The public `@xmoon76/dsh-pi-tui/native-client` entry is a Linux/macOS consumer
-boundary, not a change to the global DSH floor or the Windows/TUI/ACP backend
+The public `@xmoon76/dsh-pi-tui/native-client` entry is a Linux/macOS/Windows x64 consumer
+boundary, not a change to the global DSH floor or the TUI/ACP backend
 matrix. It requires the same installed DSH runtime family as the Daemon Client
 and keeps the package-root floor unchanged; a consumer must supply the exact
 installed DSH anchor and profile rather than resolving a second runtime copy.
@@ -43,12 +43,15 @@ DSH/TUI pairing is evaluated with npm/node-semver rules plus the official
 - `engines.dsh` is preferred by DSH over peer ranges and is evaluated with
   prereleases included, so it can accept a later prerelease of a different
   release tuple that npm's peer rule excludes. Range equality with the floor
-  does not by itself qualify every such prerelease.
+  does not by itself qualify every such prerelease. To exclude a whole newer
+  release family (including prereleases), use an exclusive upper comparator
+  with its lowest prerelease, e.g. `<X.Y.Z-0`.
 - Never widen a pairing from a package peer lower bound alone. A matrix row
   without a `tui` value means no released TUI supports that DSH range.
 - The floor and the recommended target are deliberately distinct values. A
-  floor move belongs in the matrix row, the peer ranges and `engines.dsh`
-  together; the peer-window tooling test rejects a partial move. The
+  window change belongs in the matrix (the current row and its exclusive
+  upper bound), the peer ranges and `engines.dsh` together; the peer-window
+  tooling test rejects a partial move. The
   recommended upgrade command is a separate matrix field and must carry the
   converged native-script allow list.
 
@@ -102,8 +105,9 @@ the published npm ecosystem and requires online registry access; `--distribution
 INVESTIGATIVE manual run that ignores only the bridge's DSH peers; it is never
 used in CI and never produces a published compatibility claim.
 
-The checks are optional external-ecosystem signals: the `ecosystem-compat` job
-uses Job-level `continue-on-error`, is not a dependency of the release
+The `ecosystem-compat` job is disabled by default. To run it, use CI's **Run
+workflow** with `run_pi2dsh_compat` enabled (npm or Source Mode). It
+uses job-level `continue-on-error`, is not a dependency of the release
 qualification graph, and its own job/log/debug artifact is the only authority
 for its result. The official preset, runtime-boundary and Source Mode lanes
 remain the hard gates for this repository's own qualification.
@@ -199,7 +203,7 @@ removed with the temporary validation workspace and must never be committed to
 - The optional `ecosystem-compat` job resolves the current published
   `pi2dsh@latest` / DSH intersection and runs the real PTY smoke; it is visible
   but not part of release qualification.
-- `test/tooling/dsh-peer-window.test.mjs` and `test/tooling/release-notes.test.mjs`
+- `test/tooling/dsh-peer-window.vitest.mjs` and `test/tooling/release-notes.vitest.mjs`
   prove the manifest/matrix-derived compatibility and release guidance; a stale
   matrix fails the release-notes gate
   instead of publishing a mixed install.

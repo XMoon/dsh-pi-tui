@@ -14,7 +14,7 @@
  * can be instantiated once per authority WITHOUT becoming a second authority:
  * one shared interval semantics, two input adapters (plan §4, §5.4).
  *
- * Invariants (plan §5.2), each proven by `test/terminal-progress-interval.test.ts`:
+ * Invariants (plan §5.2), each proven by `test/domain/terminal-progress-interval.vitest.ts`:
  *
  * - a `done`/`error` claim REQUIRES a `turn/end` that matched the turn the
  *   current running interval actually opened; an open-but-unclosed turn, an

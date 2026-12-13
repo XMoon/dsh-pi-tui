@@ -3,12 +3,11 @@
  *
  * BSD `script(1)` cannot take a live keystroke stream from a Node pipe parent
  * (`pty-script.mjs` records the measured `tcgetattr` failure), so the Darwin
- * surface driver uses the ALREADY QUALIFIED macOS tmux pattern from
- * `scripts/smoke/macos-split-parity.mjs`: ONE private tmux server per run
- * (`-L <random> -f /dev/null`), one real pane per surface Client, real
- * keystrokes through `send-keys`, and the real painted frame through
- * `capture-pane`. This module owns terminal and process lifecycle ONLY: every
- * business assertion stays in the shared registry cases.
+ * surface driver uses the ALREADY QUALIFIED macOS tmux pattern: ONE private
+ * tmux server per run (`-L <random> -f /dev/null`), one real pane per surface
+ * Client, real keystrokes through `send-keys`, and the real painted frame
+ * through `capture-pane`. This module owns terminal and process lifecycle
+ * ONLY: every business assertion stays in the Vitest scene that drives it.
  *
  * The driver never reads `/proc` (absent on Darwin), never pkills, and never
  * signals a process it did not learn from its own pane's JSONL records. An

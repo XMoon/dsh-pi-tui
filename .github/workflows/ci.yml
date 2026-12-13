@@ -11,8 +11,13 @@ on:
   pull_request:
   workflow_dispatch:
     inputs:
+      run_pi2dsh_compat:
+        description: Run optional external pi2dsh compatibility smoke
+        required: false
+        type: boolean
+        default: false
       run_split_process:
-        description: Run full Host/Client Split qualification on the selected npm-mode branch
+        description: Run packed Host/Client Split qualification on this npm-mode branch
         required: false
         type: boolean
         default: false
@@ -21,8 +26,8 @@ on:
         required: false
         type: boolean
         default: false
-      split_process_case:
-        description: Optional registered Split case id for the manual qualification (empty runs the full lane)
+      split_process_test_file:
+        description: Optional Split Vitest file (empty runs the full release qualification)
         required: false
         type: string
         default: ''
@@ -34,18 +39,14 @@ permissions:
 
 # Cancel superseded branch/PR runs, but never cancel release-tag runs.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}${{ github.event_name == 'workflow_dispatch' && inputs.run_split_process && '-split-manual' || '' }}${{ github.event_name == 'workflow_dispatch' && inputs.run_macos_fresh_profile && '-macos-manual' || '' }}
+  group: ${{ github.workflow }}-${{ github.ref }}${{ github.event_name == 'workflow_dispatch' && inputs.run_split_process && '-split-manual' || '' }}${{ github.event_name == 'workflow_dispatch' && inputs.run_macos_fresh_profile && '-macos-manual' || '' }}${{ github.event_name == 'workflow_dispatch' && inputs.run_pi2dsh_compat && '-pi2dsh-manual' || '' }}
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 # PARTIAL RE-RUNS. GitHub's "Re-run failed jobs" re-executes only the failed
 # jobs (and their downstream dependents) of the SAME run: the successful jobs
-# and their artifacts are kept, so one recovered aggregate can mix an earlier
-# attempt's shard evidence with a newer attempt's. Every artifact therefore
-# keeps a STABLE name and uploads with `overwrite: true`: a re-executed
-# producer replaces its own artifact instead of failing on the name, and the
-# downstream jobs still see one artifact per name. Nothing here trusts an
-# artifact id or a name alone — the aggregate re-proves run id, checkout SHA,
-# bounded attempts, partition and applied parameters from the CONTENT.
+# and their artifacts are kept. Every artifact keeps a stable name and
+# uploads with `overwrite: true`; consumers re-prove the build or candidate
+# identity before using it.
 
 jobs:
   # ---------------------------------------------------------------------------
@@ -63,10 +64,7 @@ jobs:
       source_ref: ${{ steps.context.outputs.source_ref }}
       source_expected_version: ${{ steps.context.outputs.source_expected_version }}
       fresh_profile_matrix: ${{ steps.context.outputs.fresh_profile_matrix }}
-      # The accelerated DAG's shape, resolved and validated ONCE here. No
-      # consumer reads `vars.*` directly: a matrix built from one value and
-      # an aggregate from another would disagree about what "all shards"
-      # means, and nothing in the run would say so.
+      # The native Product matrix shape is resolved and validated once here.
       shard_total: ${{ steps.context.outputs.shard_total }}
       shards: ${{ steps.context.outputs.shards }}
       max_parallel: ${{ steps.context.outputs.max_parallel }}
@@ -381,30 +379,35 @@ jobs:
       - name: Test vendored pi-tui
         run: pnpm test:fork
 
+      # npm runs this same fixture against the frozen exact family in client-family-compat.
       - name: Remote Session read fixture smoke
+        if: env.DSH_MODE == 'source'
         run: pnpm smoke:remote-session-read
 
-      # The D1 closure gate OWNS the four same-Host parity proofs: it spawns
-      # each of them itself and aggregates their results into the explicit
-      # read-gap ledger (the known-skips set and the per-domain pass/comparable
-      # /mismatch summary). Running them as separate CI steps as well made the
-      # SAME proof execute TWICE per Source Mode run — once standalone and
-      # once inside the closure.
-      #
-      # Each proof script stays independently invocable (`pnpm
-      # smoke:remote-session-read-parity` and friends), so a developer can
-      # still run one proof on its own while debugging; only the CI GRAPH
-      # runs it once.
-      #
-      # A failing proof still fails the job: the closure rethrows the child's
-      # non-zero exit with the script name and the tail of its output.
-      - name: D1 closure gate
+      - name: Remote Session read parity smoke
         if: env.DSH_MODE == 'source'
-        run: pnpm smoke:remote-read-capability-closure
+        timeout-minutes: 2
+        run: pnpm smoke:remote-session-read-parity
 
-      - name: D2 closure smoke
+      - name: Remote surface authority parity smoke
         if: env.DSH_MODE == 'source'
-        run: pnpm smoke:remote-fork-rewind-closure
+        timeout-minutes: 2
+        run: pnpm smoke:remote-surface-authority-parity
+
+      - name: Remote task read parity smoke
+        if: env.DSH_MODE == 'source'
+        timeout-minutes: 2
+        run: pnpm smoke:remote-task-read-parity
+
+      - name: Remote presentation parity smoke
+        if: env.DSH_MODE == 'source'
+        timeout-minutes: 2
+        run: pnpm smoke:remote-presentation-parity
+
+      - name: Fork/rewind parity smoke
+        if: env.DSH_MODE == 'source'
+        timeout-minutes: 2
+        run: pnpm smoke:remote-fork-rewind-parity
 
       # The tmux terminal-tooling suite. The lane was historically named
       # `test:docs`, but it never tested `docs/**`: it proves the tmux
@@ -432,8 +435,10 @@ jobs:
       # classified local-preflight / ci-only / on-demand; ci-only gates
       # (for example the packed-candidate source-leak gate) keep their own
       # independent steps.
+      # The full native Product matrix runs the Pi surface compatibility file.
+      # Keep the standalone gate in local preflight and independent qualification.
       - name: Run the shared local-preflight gates
-        run: pnpm check:gates
+        run: pnpm check:gates -- --skip gate:pi-surface-compat
 
   # ---------------------------------------------------------------------------
   # Build and run the Remote Session read gates against the exact DSH version
@@ -469,7 +474,7 @@ jobs:
   # There is ONE physical pack entry (`pnpm pack:artifact`): it reads the
   # current build output and assembles the tgz with no lifecycle hooks. The
   # work around it is explicit and individually blocking: ONE build, ONE
-  # typecheck, N product shards joined by an aggregate proof, a candidate pack
+  # typecheck, N native product shards, a candidate pack
   # that runs no lifecycle, and a qualification that runs the eight
   # packed-artifact smokes against the exact candidate. See
   # `docs/guides/releasing.md`.
@@ -610,8 +615,7 @@ jobs:
         run: pnpm typecheck:bundle
 
   # ---------------------------------------------------------------------------
-  # THE PRODUCT SHARDS: Node's own `--test-shard`, so the partition is
-  # disjoint by construction and the aggregate only has to PROVE it.
+  # THE PRODUCT SHARDS: Vitest owns discovery and the native partition.
   # ---------------------------------------------------------------------------
   product-shard:
     name: Product shard ${{ matrix.shard }}/${{ needs.dsh-context.outputs.shard_total }}
@@ -632,8 +636,6 @@ jobs:
         shard: ${{ fromJSON(needs.dsh-context.outputs.shards) }}
     env:
       DSH_MODE: ${{ needs.dsh-context.outputs.mode }}
-      DSH_TEST_JSONL: ${{ github.workspace }}/diagnostics/cases.jsonl
-      DSH_TEST_EFFECTIVE_JSON: ${{ github.workspace }}/diagnostics/effective-params.json
 
     steps:
       - name: Checkout
@@ -675,154 +677,16 @@ jobs:
         run: node scripts/build-digest.mjs --verify build-digest.json
 
       - name: Run this shard
+        env:
+          DSH_ACCEPTED_SKIPS_FILE: scripts/ci-accepted-skips.txt
+          PRODUCT_WORKERS: ${{ needs.dsh-context.outputs.test_concurrency }}
         run: |
           set -euo pipefail
-          mkdir -p diagnostics
-          start=$(date +%s)
+          WORKER_ARGS=()
+          if [ "$PRODUCT_WORKERS" != "default" ]; then WORKER_ARGS+=(--maxWorkers="$PRODUCT_WORKERS"); fi
           node scripts/run-test-lane.mjs product \
             --shard=${{ matrix.shard }}/${{ needs.dsh-context.outputs.shard_total }} \
-            --test-concurrency=${{ needs.dsh-context.outputs.test_concurrency }}
-          end=$(date +%s)
-          node scripts/runner-spec.mjs \
-            --wall-clock-seconds "$((end - start))" \
-            --out diagnostics/runner-spec.json
-
-      - name: Require this shard's diagnostics
-        # A SUCCESSFUL shard that produced no provenance must not be able to
-        # let the aggregate reuse a stale same-name artifact from an earlier
-        # attempt: all three files are what prove THIS attempt ran its shard.
-        # A FAILED shard is exempt on purpose — its partial records are the
-        # diagnosis the aggregate needs, and the matrix result already rejects
-        # it. `success()` is GitHub's default for a step; it is written out so
-        # the success-only scope is explicit next to the always() upload.
-        if: success()
-        run: |
-          set -euo pipefail
-          for file in diagnostics/cases.jsonl diagnostics/runner-spec.json diagnostics/effective-params.json; do
-            if [ ! -f "$file" ]; then
-              echo "the shard succeeded without $file: its evidence is incomplete" >&2
-              exit 1
-            fi
-          done
-
-      - name: Upload this shard's records
-        # A failed test run must still deliver its RECORDS: the aggregate is
-        # what decides, and an aggregate with no records cannot tell "the
-        # shard failed" from "the shard never ran".
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: product-shard-${{ matrix.shard }}-node24
-          path: diagnostics
-          if-no-files-found: warn
-          # The SHARD SLOT, never the attempt, is the artifact identity: a
-          # re-run of this shard replaces this name, while the shards that were
-          # not re-run keep their earlier artifact. An attempt suffix would
-          # leave two directories for one slot in the aggregate.
-          overwrite: true
-          retention-days: 3
-
-  # ---------------------------------------------------------------------------
-  # THE AGGREGATE: the proof that the shards are the whole lane, and that each
-  # one ran the shard it claims.
-  #
-  # `if: always()` so a FAILED or CANCELLED shard still produces a report — the
-  # report then says why the set is invalid, instead of the aggregate being
-  # skipped and the downstream jobs silently having no proof.
-  # ---------------------------------------------------------------------------
-  aggregate:
-    name: Aggregate the shards
-    needs:
-      - dsh-context
-      - product-shard
-    if: ${{ always() }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v7
-        with:
-          node-version: '24'
-          package-manager-cache: false
-
-      - name: Download every shard's records
-        uses: actions/download-artifact@v8
-        with:
-          pattern: product-shard-*
-          path: shards
-
-      - name: Require every shard job to have SUCCEEDED
-        env:
-          SHARD_RESULT: ${{ needs.product-shard.result }}
-        run: |
-          set -euo pipefail
-          # A green aggregate must never hide a failed shard. The matrix
-          # result is the authority for "the job ran and passed"; the record
-          # checks below are the authority for "it covered its files".
-          if [ "$SHARD_RESULT" != "success" ]; then
-            echo "the product shard matrix result is '$SHARD_RESULT', not 'success'" >&2
-            exit 1
-          fi
-
-      - name: Prove the shards are the whole lane
-        env:
-          DSH_EXPECTED_RUN_ID: ${{ github.run_id }}
-          DSH_EXPECTED_RUN_ATTEMPT: ${{ github.run_attempt }}
-          # What the run CLAIMS it applied. The runner records what it
-          # actually put on the child's command line, and `verify-shards`
-          # compares the two: an argument accepted and then dropped is not
-          # hypothetical — five CI runs were once reported as a concurrency
-          # comparison while every one of them ran at Node's default.
-          DSH_EXPECTED_CONCURRENCY: ${{ needs.dsh-context.outputs.test_concurrency }}
-          # WHICH skip reasons are legitimate in this environment. This is a
-          # qualification boundary, not a count: it does not change when the
-          # number of tests changes, and it is what stops a case from quietly
-          # skipping itself for a reason nobody agreed to.
-          DSH_ACCEPTED_SKIPS_FILE: scripts/ci-accepted-skips.txt
-        run: |
-          set -euo pipefail
-          # What this proves, unconditionally: the shards are a PARTITION of
-          # the lane (every file exactly once, no file twice), every case's
-          # outcome is one the qualification accepts, zero cases failed or
-          # were cancelled, every reported file contributed cases, and the
-          # identity and applied parameters are THIS run's.
-          #
-          # There is deliberately NO committed case or skip COUNT here. A
-          # hand-maintained total is a measurement device, not a delivery
-          # gate: it would have to be edited by every commit that adds a test,
-          # so an ordinary PR would fail the build for doing the right thing —
-          # and it would still not prove anything the partition does not.
-          # The totals ARE reported in `aggregate.json`, so a deliberate
-          # measurement can read them; they are not compared to a constant.
-          # A case count catches MORE than these checks do — one test that
-          # disappeared from a file that still runs others — and the two are
-          # not equivalent. It is still not here: the number would have to be
-          # edited by every commit that adds a test, which fails an ordinary
-          # PR for doing the right thing. That gap is a deliberate trade, not
-          # a claim that structure proves a total.
-          DSH_EXPECTED_SHA="$(git rev-parse HEAD)"
-          export DSH_EXPECTED_SHA
-          node scripts/verify-shards.mjs \
-            --shards shards \
-            --total "${{ needs.dsh-context.outputs.shard_total }}" \
-            --effective-config "${{ needs.dsh-context.outputs.effective_config }}" \
-            --out aggregate.json
-
-      - name: Upload the aggregate report
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: dsh-pi-tui-aggregate
-          path: aggregate.json
-          if-no-files-found: warn
-          overwrite: true
-          retention-days: 3
+            "${WORKER_ARGS[@]}"
 
   # ---------------------------------------------------------------------------
   # THE CANDIDATE: the package built from the SAME verified build through the
@@ -982,8 +846,10 @@ jobs:
         run: |
           set -euo pipefail
           if [ "$RUNNER_OS" = "Linux" ]; then
-            sudo apt-get update
-            sudo apt-get install -y tmux
+            if ! command -v tmux >/dev/null 2>&1; then
+              sudo apt-get update
+              sudo apt-get install -y tmux
+            fi
           else
             command -v tmux >/dev/null 2>&1 || brew install tmux
           fi
@@ -1071,7 +937,7 @@ jobs:
       - name: Setup pnpm and Node.js
         uses: pnpm/setup@v2
         with:
-          runtime: node@24
+          runtime: ${{ needs.dsh-context.outputs.mode == 'npm' && 'node@24.9.0' || 'node@24' }}
           cache: true
           install: false
 
@@ -1180,175 +1046,271 @@ jobs:
           retention-days: 3
 
   # ---------------------------------------------------------------------------
-  # THE SPLIT-PROCESS QUALIFICATION, as its own job.
+  # THE PACKED SPLIT QUALIFICATION, as its own job.
   #
-  # Its real-OS probe takes ~5 minutes. It only needs the candidate artifact,
-  # so it runs in parallel with `qualify` and the product shards. `qualified`
-  # still refuses publication unless this job succeeded on a release tag, and
-  # the digest is re-proven before and after the run so the probe can never
-  # qualify a tarball other than the one every other gate saw.
-  #
-  # The smoke is npm-only and required on release tags. Any npm-mode
-  # refs/heads/... branch may run the same candidate-backed proof through
-  # workflow_dispatch when the explicit boolean input is enabled; ordinary
-  # pushes, PRs and Source Mode skip it.
-  # ---------------------------------------------------------------------------
-  split-process:
-    name: Host/Client split-process bootstrap
+  # Build only the genuinely distinct OLD inputs required by the full
+  # Split qualification. The candidate job remains the sole NEW producer.
+  split-upgrade-inputs:
+    name: Prepare Split upgrade inputs
     needs:
       - dsh-context
       - candidate
-    # `always()` suppresses the implicit all-needs success check: npm mode
-    # skips the transitive source-pack need. Tags always run the proof; a manual
-    # run is allowed on any npm-mode refs/heads/... branch with the explicit
-    # boolean input. The verdict receives the same event/input facts and
-    # requires success when requested.
-    if: ${{ always() && needs.dsh-context.result == 'success' && needs.candidate.result == 'success' && needs.dsh-context.outputs.mode == 'npm' && ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')) || (github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/heads/') && inputs.run_split_process)) }}
+    if: ${{ always() && needs.dsh-context.result == 'success' && needs.candidate.result == 'success' && needs.dsh-context.outputs.mode == 'npm' && ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')) || (github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/heads/') && inputs.run_split_process && inputs.split_process_test_file == '')) }}
     runs-on: ubuntu-latest
-    timeout-minutes: 60
-    env:
-      DSH_MODE: ${{ needs.dsh-context.outputs.mode }}
-      # The ONE pinned Playwright version of the product Browser qualification.
-      # It is a qualification tool only: never a product dependency.
-      PLAYWRIGHT_VERSION: 1.64.1
-
+    timeout-minutes: 30
+    outputs:
+      compatible: ${{ steps.pairs.outputs.compatible }}
+      mixed: ${{ steps.pairs.outputs.mixed }}
+      active: ${{ steps.pairs.outputs.active }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7
         with:
           persist-credentials: false
-
+          fetch-depth: 0
       - name: Setup pnpm and Node.js
         uses: pnpm/setup@v2
         with:
           runtime: node@24
           cache: true
           install: false
-
-      - name: Prepare DSH dependency environment
-        env:
-          DSH_MODE_RESOLVED: ${{ needs.dsh-context.outputs.mode }}
-        run: |
-          set -euo pipefail
-          node scripts/ci-deps.mjs \
-            --mode "$DSH_MODE_RESOLVED" \
-            --distribution "$RUNNER_TEMP/dsh-source-pack" \
-            --workspace "$GITHUB_WORKSPACE"
-
-      # The A14 Settings scene drives the real public CLI through a normal tmux
-      # terminal because the raw `script` PTY splits a legacy arrow. This is a
-      # qualification prerequisite only; tmux never enters the product tarball or
-      # the runtime dependency graph.
-      - name: Install tmux for the normal-terminal Settings driver
-        run: |
-          set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y tmux
-
-      # The product Browser x real Split TUI qualification runs on the SAME
-      # release-tag job as the packed smoke, against the SAME downloaded
-      # candidate. Playwright Chromium lives in an isolated tools directory and
-      # never enters the product tarball or the runtime dependency graph.
-      - name: Install the isolated Playwright Chromium qualification tools
-        if: ${{ github.event_name != 'workflow_dispatch' || inputs.split_process_case == '' }}
-        run: |
-          set -euo pipefail
-          TOOLS="$RUNNER_TEMP/m5-web-product-tools"
-          mkdir -p "$TOOLS"
-          npm install --prefix "$TOOLS" --no-save --no-audit --no-fund --ignore-scripts "playwright@$PLAYWRIGHT_VERSION"
-          PLAYWRIGHT_BROWSERS_PATH="$TOOLS/browsers" "$TOOLS/node_modules/.bin/playwright" install --with-deps chromium
-          node -e "console.log('qualified Playwright ' + require(process.argv[1] + '/node_modules/playwright/package.json').version)" "$TOOLS"
-          {
-            echo "SPLIT_PROCESS_PLAYWRIGHT_ROOT=$TOOLS"
-            echo "SPLIT_PROCESS_PLAYWRIGHT_BROWSERS=$TOOLS/browsers"
-            echo "SPLIT_PROCESS_REQUIRE_WEB_BROWSER=1"
-            echo "SPLIT_PROCESS_REQUIRE_WEB_PRODUCT=1"
-            echo "M5_WEB_PRODUCT_EVIDENCE=$RUNNER_TEMP/m5-web-product-evidence"
-          } >> "$GITHUB_ENV"
-
       - name: Download the candidate
         uses: actions/download-artifact@v8
         with:
           name: dsh-pi-tui-candidate
-          path: candidate
-
-      - name: Prove the candidate is the tarball the pack job produced
+          path: ${{ runner.temp }}/split-new
+      - name: Build distinct upgrade inputs
+        id: pairs
         env:
           EXPECTED_SHA256: ${{ needs.candidate.outputs.sha256 }}
           EXPECTED_TARBALL: ${{ needs.candidate.outputs.tarball }}
         run: |
           set -euo pipefail
-          mapfile -t TARBALLS < <(find candidate -maxdepth 1 -type f -name 'xmoon76-dsh-pi-tui-*.tgz' -print | sort)
-          if [ "${#TARBALLS[@]}" -ne 1 ]; then
-            echo "Expected exactly one downloaded tarball, found ${#TARBALLS[@]}" >&2
-            exit 1
-          fi
-          ACTUAL="$(sha256sum "${TARBALLS[0]}" | cut -d' ' -f1)"
-          if [ "$ACTUAL" != "$EXPECTED_SHA256" ]; then
-            echo "the downloaded tarball is $ACTUAL, not the produced $EXPECTED_SHA256" >&2
-            exit 1
-          fi
-          if [ "$(basename "${TARBALLS[0]}")" != "$EXPECTED_TARBALL" ]; then
-            echo "the downloaded tarball is $(basename "${TARBALLS[0]}"), not $EXPECTED_TARBALL" >&2
-            exit 1
-          fi
-          echo "CANDIDATE=${TARBALLS[0]}" >> "$GITHUB_ENV"
-          echo "the candidate is the produced tarball ($ACTUAL)"
-
-      - name: Prepare private Split failure evidence directory
-        run: |
-          set -euo pipefail
-          EVIDENCE_DIR="$RUNNER_TEMP/dsh-pi-tui-split-failure"
-          install -d -m 700 "$EVIDENCE_DIR"
-          echo "SPLIT_PROCESS_FAILURE_EVIDENCE=$EVIDENCE_DIR/failure.json" >> "$GITHUB_ENV"
-
-      - name: Host/Client split-process bootstrap
-        id: split_smoke
-        env:
-          SPLIT_PROCESS_CASE: ${{ inputs.split_process_case }}
-        run: |
-          set -euo pipefail
-          if [ -n "${SPLIT_PROCESS_CASE}" ]; then
-            pnpm smoke:split-process -- --case "$SPLIT_PROCESS_CASE" "$CANDIDATE"
-          else
-            pnpm smoke:split-process -- "$CANDIDATE"
-          fi
-
-      - name: Upload sanitized Split smoke failure report
-        if: always()
+          NEW="$RUNNER_TEMP/split-new/$EXPECTED_TARBALL"
+          echo "$EXPECTED_SHA256  $NEW" | sha256sum -c -
+          chmod 0444 "$NEW"
+          inputs="$(mktemp -d "$RUNNER_TEMP/split-upgrade-inputs.XXXXXXXX")"
+          echo "SPLIT_UPGRADE_INPUTS=$inputs" >> "$GITHUB_ENV"
+          build_old() {
+            local role="$1" ref="$2"
+            local tree="$inputs/worktree-$role"
+            git worktree add --detach "$tree" "$ref"
+            (
+              cd "$tree"
+              node scripts/ci-deps.mjs --mode npm --workspace "$PWD"
+              if [[ "$role" == active ]]; then
+                # Real loaded module changes in a non-publishable build of
+                # the current source, not a product runtime test switch.
+                for file in src/app/host/pi-tui-host-runtime-owner.ts src/app/config/preferences.ts; do
+                  printf '\nexport const qualificationBuildMarker = "b6-g-u-old"\n' >> "$file"
+                done
+              fi
+              pnpm build
+              pnpm pack:artifact
+              tarballs=(xmoon76-dsh-pi-tui-*.tgz)
+              test "${#tarballs[@]}" = 1
+              mv "${tarballs[0]}" "$inputs/$role.tgz"
+            )
+            git worktree remove --force "$tree"
+            chmod 0444 "$inputs/$role.tgz"
+            digest="$(sha256sum "$inputs/$role.tgz" | cut -d' ' -f1)"
+            echo "$role $ref $digest"
+            echo "$role=$digest" >> "$GITHUB_OUTPUT"
+          }
+          # Real historical local/3 (compatible) and local/2 (mixed) builds
+          # for the 0.6.0 / rc.5 candidate. Only active uses the same SemVer.
+          # Re-evaluate these roles on version/pin/wire changes.
+          build_old compatible 94abd03ef2481513052b901909bea8e379927dd3
+          build_old mixed 03affb36b25f82a9c81f1b2c7ad9a7cb36528373
+          build_old active "$(git rev-parse HEAD)"
+          python3 - "$inputs/active.tgz" "$NEW" <<'PY'
+          import sys, tarfile
+          with tarfile.open(sys.argv[1]) as old, tarfile.open(sys.argv[2]) as new:
+              assert old.extractfile('package/package.json').read() == new.extractfile('package/package.json').read(), 'INPUT_UNQUALIFIED: active pair manifest'
+              for name in ('host-runtime-owner.mjs', 'preferences.mjs'):
+                  a = old.extractfile('package/dist/' + name).read()
+                  b = new.extractfile('package/dist/' + name).read()
+                  assert a != b and b'b6-g-u-old' in a and b'b6-g-u-old' not in b, 'INPUT_UNQUALIFIED: loaded module ' + name
+          PY
+      - name: Upload compatible OLD
         uses: actions/upload-artifact@v7
         with:
-          name: split-process-failure
-          path: ${{ runner.temp }}/dsh-pi-tui-split-failure/failure.json
-          if-no-files-found: ignore
+          name: split-compatible-old
+          path: ${{ env.SPLIT_UPGRADE_INPUTS }}/compatible.tgz
+          if-no-files-found: error
           overwrite: true
-          retention-days: 7
-
-      - name: Upload the product Browser qualification evidence
-        if: always()
+          retention-days: 3
+      - name: Upload mixed OLD
         uses: actions/upload-artifact@v7
         with:
-          name: m5-web-product-evidence
-          path: ${{ runner.temp }}/m5-web-product-evidence
-          if-no-files-found: ignore
+          name: split-mixed-old
+          path: ${{ env.SPLIT_UPGRADE_INPUTS }}/mixed.tgz
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 3
+      - name: Upload active OLD
+        uses: actions/upload-artifact@v7
+        with:
+          name: split-active-old
+          path: ${{ env.SPLIT_UPGRADE_INPUTS }}/active.tgz
+          if-no-files-found: error
           overwrite: true
           retention-days: 3
 
+  # The required Release gate uses native project discovery and sharding;
+  # a manual nonempty selector proves only its one discovered file.
+  split-process:
+    name: Host/Client packed Split (${{ matrix.lane }})
+    needs:
+      - dsh-context
+      - candidate
+      - split-upgrade-inputs
+    if: ${{ always() && needs.dsh-context.result == 'success' && needs.candidate.result == 'success' && needs.dsh-context.outputs.mode == 'npm' && ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')) || (github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/heads/') && inputs.run_split_process)) && ((github.event_name == 'workflow_dispatch' && inputs.split_process_test_file != '' && needs['split-upgrade-inputs'].result == 'skipped') || ((github.event_name != 'workflow_dispatch' || inputs.split_process_test_file == '') && needs['split-upgrade-inputs'].result == 'success')) }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(github.event_name == 'workflow_dispatch' && inputs.split_process_test_file != '' && '{"include":[{"lane":"selected","os":"ubuntu-latest"}]}' || '{"include":[{"lane":"business-1","os":"ubuntu-latest","shard":"1/3"},{"lane":"business-2","os":"ubuntu-latest","shard":"2/3"},{"lane":"business-3","os":"ubuntu-latest","shard":"3/3"},{"lane":"optional","os":"ubuntu-latest"},{"lane":"browser","os":"ubuntu-latest"},{"lane":"systemd","os":"ubuntu-latest","compatible":true},{"lane":"upgrade","os":"ubuntu-latest","compatible":true,"mixed":true},{"lane":"active-upgrade","os":"ubuntu-latest","active":true},{"lane":"darwin-business","os":"macos-latest"},{"lane":"darwin-optional","os":"macos-latest"},{"lane":"darwin-browser","os":"macos-latest"},{"lane":"launchd","os":"macos-latest","compatible":true},{"lane":"darwin-cross","os":"macos-latest","compatible":true}]}') }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    env:
+      DSH_MODE: ${{ needs.dsh-context.outputs.mode }}
+      SPLIT_LANE: ${{ matrix.lane }}
+      SPLIT_SHARD: ${{ matrix.shard }}
+      SPLIT_PROCESS_TEST_FILE: ${{ inputs.split_process_test_file }}
+      PLAYWRIGHT_VERSION: 1.65.1
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Setup pnpm and Node.js
+        uses: pnpm/setup@v2
+        with:
+          runtime: node@24
+          cache: true
+          install: false
+      - name: Prepare DSH dependency environment
+        run: node scripts/ci-deps.mjs --mode npm --workspace "$GITHUB_WORKSPACE"
+      - name: Allocate private qualification directories
+        run: |
+          set -euo pipefail
+          test "$(id -u)" != 0
+          root="$(mktemp -d "$HOME/.split.XXXXXXXX")"
+          root="$(cd "$root" && pwd -P)"
+          mkdir -m 700 "$root"/{inputs,scenes,cache,reports,tools}
+          {
+            echo "SPLIT_ROOT=$root"
+            echo "SPLIT_VITEST_PNPM_CACHE_ROOT=$root/cache"
+          } >> "$GITHUB_ENV"
+      - name: Install real terminal prerequisites
+        run: |
+          set -euo pipefail
+          command -v lsof
+          if ! command -v tmux; then
+            if [[ "$RUNNER_OS" == macOS ]]; then brew install tmux
+            else sudo apt-get update && sudo apt-get install -y tmux; fi
+          fi
+          tmux -V
+      - name: Resolve the real Darwin DSH anchor
+        if: runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          pin="$(node -p "require('./package.json').devDependencies['@deepseek-ai/dsh-agent']")"
+          npm install --prefix "$SPLIT_ROOT/tools/dsh" --no-audit --no-fund --loglevel=error "@deepseek-ai/dsh@$pin"
+          anchor="$(node -p "require('node:fs').realpathSync(process.argv[1])" "$SPLIT_ROOT/tools/dsh/node_modules/@deepseek-ai/dsh/package.json")"
+          test "$(node -p 'require(process.argv[1]).version' "$anchor")" = "$pin"
+          export SPLIT_PROCESS_DSH_ANCHOR="$anchor"
+          node --input-type=module -e '
+            import { resolveDshKoffi } from "./src/runtime/native-process/installed-dsh.ts";
+            import { readKernelProcess } from "./src/runtime/native-process/identity.ts";
+            resolveDshKoffi(process.env.SPLIT_PROCESS_DSH_ANCHOR);
+            if (readKernelProcess(process.pid).kind !== "alive") throw Error("NOT_VERIFIED_DARWIN_KERNEL");
+          '
+          echo "SPLIT_PROCESS_DSH_ANCHOR=$anchor" >> "$GITHUB_ENV"
+      - name: Install isolated Playwright Chromium qualification tools
+        if: matrix.lane == 'browser' || matrix.lane == 'darwin-browser' || (matrix.lane == 'selected' && startsWith(inputs.split_process_test_file, 'test/integration/split-process/browser/'))
+        run: |
+          set -euo pipefail
+          tools="$SPLIT_ROOT/tools/browser"
+          npm install --prefix "$tools" --no-save --no-audit --no-fund --ignore-scripts "playwright@$PLAYWRIGHT_VERSION"
+          export PLAYWRIGHT_BROWSERS_PATH="$tools/browsers"
+          if [[ "$RUNNER_OS" == macOS ]]; then "$tools/node_modules/.bin/playwright" install chromium
+          else "$tools/node_modules/.bin/playwright" install --with-deps chromium; fi
+          {
+            echo "SPLIT_PROCESS_PLAYWRIGHT_ROOT=$tools"
+            echo "SPLIT_PROCESS_PLAYWRIGHT_BROWSERS=$tools/browsers"
+          } >> "$GITHUB_ENV"
+      - name: Download the candidate
+        uses: actions/download-artifact@v8
+        with:
+          name: dsh-pi-tui-candidate
+          path: ${{ env.SPLIT_ROOT }}/inputs/new
+      - name: Download compatible OLD
+        if: matrix.compatible
+        uses: actions/download-artifact@v8
+        with:
+          name: split-compatible-old
+          path: ${{ env.SPLIT_ROOT }}/inputs
+      - name: Download mixed OLD
+        if: matrix.mixed
+        uses: actions/download-artifact@v8
+        with:
+          name: split-mixed-old
+          path: ${{ env.SPLIT_ROOT }}/inputs
+      - name: Download active OLD
+        if: matrix.active
+        uses: actions/download-artifact@v8
+        with:
+          name: split-active-old
+          path: ${{ env.SPLIT_ROOT }}/inputs
+      - name: Prove immutable qualification inputs
+        env:
+          EXPECTED_SHA256: ${{ needs.candidate.outputs.sha256 }}
+          EXPECTED_TARBALL: ${{ needs.candidate.outputs.tarball }}
+          COMPATIBLE_SHA: ${{ needs['split-upgrade-inputs'].outputs.compatible }}
+          MIXED_SHA: ${{ needs['split-upgrade-inputs'].outputs.mixed }}
+          ACTIVE_SHA: ${{ needs['split-upgrade-inputs'].outputs.active }}
+          NEED_COMPATIBLE: ${{ matrix.compatible }}
+          NEED_MIXED: ${{ matrix.mixed }}
+          NEED_ACTIVE: ${{ matrix.active }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          tarballs=("$SPLIT_ROOT/inputs/new/"xmoon76-dsh-pi-tui-*.tgz)
+          test "${#tarballs[@]}" = 1
+          test "$(basename "${tarballs[0]}")" = "$EXPECTED_TARBALL"
+          echo "$EXPECTED_SHA256  ${tarballs[0]}" | shasum -a 256 -c -
+          chmod 0444 "${tarballs[0]}"
+          echo "SPLIT_VITEST_CANDIDATE_TGZ=${tarballs[0]}" >> "$GITHUB_ENV"
+          verify_old() {
+            local role="$1" required="$2" digest="$3"
+            if [[ "$required" == true ]]; then
+              echo "$digest  $SPLIT_ROOT/inputs/$role.tgz" | shasum -a 256 -c -
+              chmod 0444 "$SPLIT_ROOT/inputs/$role.tgz"
+            fi
+          }
+          verify_old compatible "$NEED_COMPATIBLE" "$COMPATIBLE_SHA"
+          verify_old mixed "$NEED_MIXED" "$MIXED_SHA"
+          verify_old active "$NEED_ACTIVE" "$ACTIVE_SHA"
+      - name: Run packed Split qualification
+        run: bash scripts/ci-split-qualification.sh
+      - name: Upload the Split qualification failure reports
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: split-process-failure-${{ matrix.lane }}
+          path: ${{ env.SPLIT_ROOT }}/reports/*.json
+          if-no-files-found: ignore
+          overwrite: true
+          retention-days: 7
       - name: Re-prove the candidate was not replaced during qualification
         env:
           EXPECTED_SHA256: ${{ needs.candidate.outputs.sha256 }}
-        run: |
-          set -euo pipefail
-          ACTUAL="$(sha256sum "$CANDIDATE" | cut -d' ' -f1)"
-          if [ "$ACTUAL" != "$EXPECTED_SHA256" ]; then
-            echo "the candidate changed during qualification: $ACTUAL, not $EXPECTED_SHA256" >&2
-            exit 1
-          fi
+        run: echo "$EXPECTED_SHA256  $SPLIT_VITEST_CANDIDATE_TGZ" | shasum -a 256 -c -
 
   # ---------------------------------------------------------------------------
   # THE QUALIFIED ARTIFACT.
   #
-  # It is produced HERE, and only here: after the shard aggregate proved the
+  # It is produced HERE, and only here: after the Product matrix proved the
   # coverage, the typecheck passed, the candidate was packed from the verified
   # build, the eight smokes and the leak gate passed against that exact
   # tarball, AND every downstream gate succeeded.
@@ -1366,7 +1328,6 @@ jobs:
       - build
       - typecheck
       - product-shard
-      - aggregate
       - candidate
       - qualify
       - fresh-profile
@@ -1427,7 +1388,6 @@ jobs:
             --phase "build=${{ needs.build.result }}" \
             --phase "typecheck=${{ needs.typecheck.result }}" \
             --phase "product-shard=${{ needs.product-shard.result }}" \
-            --phase "aggregate=${{ needs.aggregate.result }}" \
             --phase "candidate=${{ needs.candidate.result }}" \
             --phase "qualify=${{ needs.qualify.result }}" \
             --phase "fresh-profile=${{ needs['fresh-profile'].result }}" \
@@ -1492,7 +1452,6 @@ jobs:
       - build
       - typecheck
       - product-shard
-      - aggregate
       - candidate
       - qualify
       - fresh-profile
@@ -1506,7 +1465,6 @@ jobs:
       - security-audit
       - release-context
       - release-metadata
-      - release-packed-check
       - publish
       - release
     if: ${{ always() }}
@@ -1553,7 +1511,6 @@ jobs:
             --phase "build=${{ needs.build.result }}" \
             --phase "typecheck=${{ needs.typecheck.result }}" \
             --phase "product-shard=${{ needs['product-shard'].result }}" \
-            --phase "aggregate=${{ needs.aggregate.result }}" \
             --phase "candidate=${{ needs.candidate.result }}" \
             --phase "qualify=${{ needs.qualify.result }}" \
             --phase "fresh-profile=${{ needs['fresh-profile'].result }}" \
@@ -1566,7 +1523,6 @@ jobs:
             --phase "qualified=${{ needs.qualified.result }}" \
             --phase "release-context=${{ needs['release-context'].result }}" \
             --phase "release-metadata=${{ needs['release-metadata'].result }}" \
-            --phase "release-packed-check=${{ needs['release-packed-check'].result }}" \
             --phase "publish=${{ needs.publish.result }}" \
             --phase "release=${{ needs.release.result }}" \
             | tee pipeline-summary.txt
@@ -1589,9 +1545,9 @@ jobs:
   #            DSH CLI's own `engines.node` floor)
   #   26     = current/newer supported major
   #
-  # Node 24 used during qualification already runs every packed-artifact smoke.
-  # The matrix additionally performs a clean fresh install; Source Mode injects
-  # the validated local DSH tarball closure into that probe.
+  # npm qualification already performs the full fresh install on the Node floor.
+  # Only the newer major needs another install. Source qualification is offline,
+  # so both Node boundaries still need a real install with the local DSH closure.
   # ---------------------------------------------------------------------------
   compat-smoke:
     name: Tarball smoke / Node ${{ matrix.node }}
@@ -1609,9 +1565,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        node:
-          - '24.9.0'
-          - '26'
+        node: ${{ fromJSON(needs.dsh-context.outputs.mode == 'npm' && '["26"]' || '["24.9.0","26"]') }}
 
     steps:
       - name: Checkout
@@ -1692,7 +1646,8 @@ jobs:
 
   # ---------------------------------------------------------------------------
   # Test the EXACT provisional candidate against the CURRENT published pi2dsh
-  # latest release and a real Pi component in a real pseudo-terminal. This is
+  # latest release and a real Pi component in a real pseudo-terminal, only on
+  # explicit manual opt-in. This is
   # intentionally outside the packed-artifact runner: local packing stays
   # offline and non-interactive. The published ecosystem is evaluated in BOTH
   # modes: every run resolves `pi2dsh@latest` from the public registry and the
@@ -1707,7 +1662,7 @@ jobs:
     needs:
       - dsh-context
       - candidate
-    if: ${{ always() && needs.dsh-context.result == 'success' && needs.candidate.result == 'success' }}
+    if: ${{ always() && github.event_name == 'workflow_dispatch' && inputs.run_pi2dsh_compat && needs.dsh-context.result == 'success' && needs.candidate.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     # pi2dsh is an optional external ecosystem, not a hard release dependency:
@@ -1881,8 +1836,10 @@ jobs:
 
       - name: Install tmux
         run: |
-          sudo apt-get update
-          sudo apt-get install -y tmux
+          if ! command -v tmux >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y tmux
+          fi
 
       - name: Run official preset assembly smoke
         shell: bash
@@ -2067,86 +2024,6 @@ jobs:
           retention-days: 14
 
   # ---------------------------------------------------------------------------
-  # F6b — the packed SIXEL release gate.
-  #
-  # The one place this check belongs: on a release tag, against the FINAL tarball
-  # that `publish` will publish, BEFORE publication. It proves the artifact
-  # through the REAL loader: tarball → standalone install → `dsh plugin add` into
-  # an isolated DSH_HOME → the `dsh` CLI under a PTY → `/image` → the Screen's DCS
-  # → decoded pixels. A failure here blocks `publish`.
-  #
-  # It is deliberately NOT a per-PR product-lane case: that lane provisions
-  # neither a packed tarball nor the `dsh` CLI, and a qualification lane must not
-  # carry a skip for a capability it cannot provide.
-  # ---------------------------------------------------------------------------
-  release-packed-check:
-    name: Packed SIXEL release check (F6b)
-    needs:
-      - dsh-context
-      - qualified
-    if: ${{ always() && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/') && needs.dsh-context.result == 'success' && needs.qualified.result == 'success' && needs.dsh-context.outputs.mode == 'npm' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-
-      - name: Setup pnpm and Node.js
-        uses: pnpm/setup@v2
-        with:
-          runtime: node@24
-          cache: true
-          install: false
-
-      - name: Install the workspace (npm mode)
-        run: |
-          set -euo pipefail
-          printf 'registry=https://registry.npmjs.org/\n' > "$RUNNER_TEMP/dsh-npmrc"
-          NPM_CONFIG_REGISTRY=https://registry.npmjs.org/ \
-            npm_config_registry=https://registry.npmjs.org/ \
-            NPM_CONFIG_USERCONFIG="$RUNNER_TEMP/dsh-npmrc" \
-            npm_config_userconfig="$RUNNER_TEMP/dsh-npmrc" \
-            PNPM_CONFIG_VERIFY_DEPS_BEFORE_RUN=false \
-            PNPM_CONFIG_MANAGE_PACKAGE_MANAGER_VERSIONS=false \
-            pnpm install --frozen-lockfile
-          {
-            echo 'NPM_CONFIG_REGISTRY=https://registry.npmjs.org/'
-            echo 'npm_config_registry=https://registry.npmjs.org/'
-            echo "NPM_CONFIG_USERCONFIG=$RUNNER_TEMP/dsh-npmrc"
-            echo "npm_config_userconfig=$RUNNER_TEMP/dsh-npmrc"
-          } >> "$GITHUB_ENV"
-
-      - name: Download the qualified tarball
-        uses: actions/download-artifact@v8
-        with:
-          name: dsh-pi-tui-tarball
-          path: tarball
-
-      - name: Provision the matrix's DSH CLI
-        run: |
-          set -euo pipefail
-          VERSION="$(node --input-type=module -e "import('./scripts/lib/dsh-compat.mjs').then(m => process.stdout.write(m.COMPAT_MATRIX.current.upgradeDsh))")"
-          echo "dsh CLI version: $VERSION"
-          npm install --prefix "$RUNNER_TEMP/dsh-cli" --no-audit --no-fund --loglevel=error "@deepseek-ai/dsh@$VERSION"
-          echo "$RUNNER_TEMP/dsh-cli/node_modules/.bin" >> "$GITHUB_PATH"
-
-      - name: Prove the packed artifact carries the SIXEL chain
-        run: |
-          set -euo pipefail
-          mapfile -t TARBALLS < <(
-            find tarball -maxdepth 1 -type f -name 'xmoon76-dsh-pi-tui-*.tgz' -print | sort
-          )
-          if [ "${#TARBALLS[@]}" -ne 1 ]; then
-            echo "Expected exactly one tarball, found ${#TARBALLS[@]}" >&2
-            printf '%s\n' "${TARBALLS[@]}" >&2
-            exit 1
-          fi
-          node --import tsx/esm scripts/sixel-packed-verification.mjs "${TARBALLS[0]}"
-
-  # ---------------------------------------------------------------------------
   # Publish the EXACT artifact produced by `qualified` — never the provisional
   # one, and never a rebuild.
   #
@@ -2162,7 +2039,7 @@ jobs:
   publish:
     name: Publish to npm
 
-    if: ${{ always() && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/') && needs.dsh-context.result == 'success' && needs.release-context.result == 'success' && needs.source-checks.result == 'success' && needs.fresh-profile.result == 'success' && needs.qualified.result == 'success' && needs.client-family-compat.result == 'success' && needs.compat-smoke.result == 'success' && needs.official-preset-assembly.result == 'success' && needs.runtime-boundary.result == 'success' && needs.security-audit.result == 'success' && needs.release-metadata.result == 'success' && needs.release-packed-check.result == 'success' && needs.dsh-context.outputs.mode == 'npm' }}
+    if: ${{ always() && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/') && needs.dsh-context.result == 'success' && needs.release-context.result == 'success' && needs.source-checks.result == 'success' && needs.fresh-profile.result == 'success' && needs.qualified.result == 'success' && needs.client-family-compat.result == 'success' && needs.compat-smoke.result == 'success' && needs.official-preset-assembly.result == 'success' && needs.runtime-boundary.result == 'success' && needs.security-audit.result == 'success' && needs.release-metadata.result == 'success' && needs.dsh-context.outputs.mode == 'npm' }}
 
     needs:
       - dsh-context
@@ -2176,7 +2053,6 @@ jobs:
       - runtime-boundary
       - security-audit
       - release-metadata
-      - release-packed-check
 
     runs-on: ubuntu-latest
     timeout-minutes: 5

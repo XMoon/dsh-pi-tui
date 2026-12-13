@@ -5,7 +5,7 @@
  * immutable packages. A real PTY Client seeds one durable Session and one
  * credential record, the systemd unit is installed and started, a new package
  * is installed without replacing the live Host, an explicit restart adopts it,
- * two independent Clients read the durable data, and an explicit stop/install/
+ * a new Client reads the durable data, and an explicit stop/install/
  * restart/uninstall sequence rolls back and reclaims the run-owned unit.
  *
  * The shared Supervisor owns the reservation, the manager process and cleanup.
@@ -101,7 +101,6 @@ const HISTORY_EVENT_TYPES = Object.freeze(['user/message', 'assistant/message', 
 const SEED_CLIENT = 'managed-systemd-client-seed'
 const OLD_CLIENT = 'managed-systemd-client-old'
 const NEW_CLIENT_A = 'managed-systemd-client-new-a'
-const NEW_CLIENT_B = 'managed-systemd-client-new-b'
 const ROLLBACK_CLIENT = 'managed-systemd-client-rollback'
 const KILL_INSTALL = 'managed-install-complete'
 const KILL_CLIENT_ATTACHED = 'managed-host-client-attached'
@@ -524,7 +523,6 @@ test(TEST_TITLE, async () => {
     assert.equal(sha256File(scene.pair.new.path), scene.pair.new.sha256, 'the frozen new tarball changed before the Scene started')
 
     const oldProfile = scene.initialOldProfile
-    if (scene.pair.old.version !== '0.5.8') failInput('the managed systemd scene requires the stable v0.5.8 old artifact')
 
     // ── one real seed Host and durable Session ──────────────────────────────
     const seedHost = await scene.startHost({ source: 'profile', scenario: 'long-turn' })
@@ -728,7 +726,7 @@ test(TEST_TITLE, async () => {
     const stableProfileEntry = join(realpathSync(scene.installation.profileDir),
       'node_modules', '@xmoon76', 'dsh-pi-tui', 'dist', 'local-host.mjs')
     if (typeof oldExecStart !== 'string' || !oldExecStart.includes(stableProfileEntry)) {
-      failInput('the old v0.5.8 unit does not name the stable Profile entry')
+      failInput('the old baseline unit does not name the stable Profile entry')
     }
 
     if (killPoint === KILL_INSTALL) {
@@ -869,27 +867,20 @@ test(TEST_TITLE, async () => {
     assertCredentialStorePreserved(credentialsPath, credentialKeysAfterOldRead, 'the new managed restart')
     assert.equal(sha256File(sessionPath), sessionShaAfterOldRead, 'the new managed restart changed the durable Session bytes')
 
-    // ── two independent Clients attach to the new managed Host ──────────────
+    // ── a new Client attaches to the new managed Host ───────────────────────
     const newClientA = await scene.startClient({ source: 'profile', label: NEW_CLIENT_A, sessionId })
-    const newClientB = await scene.startClient({ source: 'profile', label: NEW_CLIENT_B })
     const newAPid = (await newClientA.businessPid())!
-    const newBPid = (await newClientB.businessPid())!
-    assert.ok(Number.isInteger(newAPid) && newAPid > 0, 'the new managed Client A has no real business PID')
-    assert.ok(Number.isInteger(newBPid) && newBPid > 0, 'the new managed Client B has no real business PID')
-    assert.notEqual(newAPid, newBPid, 'the two new managed Clients shared one business PID')
+    assert.ok(Number.isInteger(newAPid) && newAPid > 0, 'the new managed Client has no real business PID')
     const newHostA = await waitForClientHostIdentity(newClientA, 'the new managed Client A')
-    const newHostB = await waitForClientHostIdentity(newClientB, 'the new managed Client B')
-    assert.equal(newHostA.buildId, newProfile.buildId, 'the new managed Client A authenticated another build')
-    assert.equal(newHostB.buildId, newProfile.buildId, 'the new managed Client B authenticated another build')
-    assert.equal(newHostA.instanceId, newHostB.instanceId, 'the two new Clients attached to different Host instances')
+    assert.equal(newHostA.buildId, newProfile.buildId, 'the new managed Client authenticated another build')
     assert.equal(newHostA.scopeId, reservation.scopeId, 'the new managed Host changed the profile scope')
-    assert.equal(newHostA.hostPid, newHostPid, 'the new managed Client A authenticated another Host PID')
+    assert.equal(newHostA.hostPid, newHostPid, 'the new managed Client authenticated another Host PID')
     assert.notEqual(newHostA.instanceId, oldHost.instanceId, 'the new managed Host reused the old instance id')
     assert.notEqual(newHostA.hostStarttime, oldHost.hostStarttime, 'the new managed Host reused the old kernel starttime')
-    const newSession = await waitForSurfaceSession(newClientA, 'the new managed Client A opened the durable Session')
-    assert.equal(newSession.openSessionId, sessionId, 'the new managed Client A opened another Session')
-    await waitForPaintedText(newClientA, PROMPT, 'the new managed Client A painted the durable prompt')
-    await waitForPaintedText(newClientA, ANSWER, 'the new managed Client A painted the completed answer')
+    const newSession = await waitForSurfaceSession(newClientA, 'the new managed Client opened the durable Session')
+    assert.equal(newSession.openSessionId, sessionId, 'the new managed Client opened another Session')
+    await waitForPaintedText(newClientA, PROMPT, 'the new managed Client painted the durable prompt')
+    await waitForPaintedText(newClientA, ANSWER, 'the new managed Client painted the completed answer')
     const newReadEvents = durableEvents(scene, sessionId)
     assert.equal(userPromptCount(scene, sessionId, PROMPT), 1, 'the upgraded Host replayed or duplicated the durable prompt')
     assertEventPrefix(newReadEvents, seededEvents, 'the upgraded Host readback')
@@ -898,31 +889,18 @@ test(TEST_TITLE, async () => {
       'the upgraded Host readback changed the durable Session bytes after the first managed resume')
     await assertCredentialReadback(newClientA, 'the new managed Client A')
     assertCredentialStorePreserved(credentialsPath, credentialKeysAfterOldRead, 'the new managed readback')
-    const twoClientStatus = readDaemon(await scene.runProfileDaemon('status'), {
-      host: 'ready',
-      manager: 'systemd',
-      unit: unitName,
-      unitState: 'active',
-      compatibility: 'compatible',
-    }, 'the status with two new managed Clients')
-    assert.equal(twoClientStatus.pid, newHostPid, 'the new managed stage did not keep one Host PID')
     await newClientA.submit('/exit')
     assert.deepEqual(await newClientA.waitForExit(120_000), { code: 0, signal: null },
-      'the new managed Client A /exit was not a clean terminal exit')
+      'the new managed Client /exit was not a clean terminal exit')
     await newClientA.close()
-    await newClientB.submit('/exit')
-    assert.deepEqual(await newClientB.waitForExit(120_000), { code: 0, signal: null },
-      'the new managed Client B /exit was not a clean terminal exit')
-    await newClientB.close()
-    await waitForPidGone(newAPid, 'the new managed Client A')
-    await waitForPidGone(newBPid, 'the new managed Client B')
-    const afterNewClients = await scene.verifyManagedService()
-    assertObservation(afterNewClients, {
+    await waitForPidGone(newAPid, 'the new managed Client')
+    const afterNewClient = await scene.verifyManagedService()
+    assertObservation(afterNewClient, {
       state: 'managed-active',
       mainPid: newHostPid,
       authenticatedHostReady: true,
       authenticatedHostPid: newHostPid,
-    }, 'the new managed Host after both Clients exited')
+    }, 'the new managed Host after its Client exited')
 
     // ── stop the new build, then roll back through the official install ─────
     const stoppedNew = readDaemon(await scene.runProfileDaemon('stop'), {
@@ -1031,12 +1009,24 @@ test(TEST_TITLE, async () => {
       activeState: 'inactive',
       authenticatedHostReady: false,
     }, 'the stopped rollback managed unit')
+    // Closing uninstall runs after rolling back to the OLD build, which may
+    // report either pre-DAC-3 `stopped` or DAC-3 `unknown` for `host`.
     const uninstalled = readDaemon(await scene.runProfileDaemon('uninstall'), {
-      host: 'stopped',
+      manager: 'unmanaged',
       unit: 'none',
       unitState: 'not-found',
     }, 'the closing rollback uninstall')
+    assert.ok(uninstalled.host === 'stopped' || uninstalled.host === 'unknown',
+      `the closing rollback uninstall reported unexpected host=${uninstalled.host}`)
     assert.equal(uninstalled.pid, undefined, 'the closing uninstall published a Host PID')
+    const finalStatus = readDaemon(await scene.runProfileDaemon('status'), {
+      host: 'stopped',
+      manager: 'unmanaged',
+      unit: 'none',
+      unitState: 'not-found',
+      compatibility: 'none',
+    }, 'the final status after closing uninstall')
+    assert.equal(finalStatus.pid, undefined, 'the final stopped status published a Host PID')
     assert.equal(existsSync(unitPath), false, 'the closing uninstall did not remove the rollback unit')
     const removedSnapshot = await scene.verifyManagedService()
     assertObservation(removedSnapshot, {

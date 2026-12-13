@@ -38,6 +38,7 @@ import type { ModelSelection } from '@deepseek-ai/dsh-agent'
 import type { CommandInvocation, CommandResult, CommandDescriptor, CommandDefinition } from '@deepseek-ai/dsh-commands'
 import { CommandDefinitionId } from '@deepseek-ai/dsh-commands'
 import { TransitionInProgressError } from './app/session/operation-barrier.ts'
+import { SessionArchivedAdmissionError, sessionArchivedAdmissionNotice } from './app/session/archive-admission.ts'
 import { SessionScopeSupersededError, type LiveSessionScope, type SessionScope } from './app/session/scope.ts'
 import type { WorkspaceNextIntentOwner } from './app/session/workspace-next-intent.ts'
 import type { SessionSwitchOutcome } from './app/session/runtime.ts'
@@ -299,7 +300,11 @@ export type PermissionPresetOutcome =
  * dispatched operation may already have applied to the previous owner.
  */
 export type PermissionPresetResult =
-  | { readonly ownership: 'refused' }
+  /** Nothing was dispatched. `reason` keeps the REAL pre-dispatch refusal:
+   *  `stale` is a moved scope; `archived`/`archive-unknown` are the Client's
+   *  archive admission (a proven archive is never reported as unknown and
+   *  vice versa). */
+  | { readonly ownership: 'refused'; readonly reason: 'stale' | 'archived' | 'archive-unknown' }
   | { readonly ownership: OperationOwnership; readonly outcome: PermissionPresetOutcome }
 
 /**
@@ -327,6 +332,16 @@ export interface TuiCommandRunner {  ctx: Context
   /** The Client-root read-only Session Browser status view, when the composition
    *  installed one. Never a second Session owner or a Host fact store. */
   readonly sessionBrowserStatus?: import('./runtime/session-browser-status.ts').SessionBrowserStatusView
+  /** The Client-root archive/membership observation (SB-3). The Browser borrows
+   *  its snapshot; the writer/answer admission reads it as the ONE local
+   *  archive fact. Never a second registry or a Host write. */
+  readonly workspaceArchive?: import('./app/session/workspace-archive-observation.ts').WorkspaceArchiveObservation
+  /** The Client-local Session Browser view preference (archive filter). */
+  readonly sessionBrowserView?: import('./app/command/session-browser-view-owner.ts').SessionBrowserViewOwner
+  /** The ONE archive/unarchive action owner (SB-3). It captures the painted
+   *  target, applies the current-Session content pre-check and dispatches the
+   *  ONE official mutation; absent = this composition cannot mutate. */
+  readonly sessionArchiveAction?: import('./app/command/session-archive-action.ts').SessionArchiveActionOwner
   /** The runner's diagnostics channel (stderr + $DSH_HOME/logs). */
   diag: Diag
   /** The current session id. SYNC display/diagnostics ONLY — never an operation
@@ -580,7 +595,7 @@ export interface TuiCommandRunner {  ctx: Context
    * appExit; the Direct owned-session retirement runs inside the appExit
    * disposal) — shared by Ctrl+C/Ctrl+D, /exit and /quit. Command handlers
    * must NEVER stop the app, flush or exit themselves. */
-  requestExit(): void
+  requestExit(entry?: 'backend-migration'): void
   /**
    * M4 PR4: the split Client's ONE manual `/reload-client` entry. The
    * composition root supplies the implementation, which performs the
@@ -802,20 +817,13 @@ export interface TuiCommandRunner {  ctx: Context
     signal?: AbortSignal,
   ): Promise<{ ownership: 'current' | 'superseded'; outcome: import('./runtime/session-policy-port.ts').SessionPolicySetOutcome | undefined }>
   refreshStatus(): void
-  /** PR D2: the explicit About/status context force — measures NOW through
-   * the runner's context coordinator (mark dirty + semantic SessionReader),
-   * repaints the footer cheaply, and returns the fresh (or last-good)
-   * value for the panel. Panel and footer share ONE cached measurement —
-   * a caller SHOULD prefer this over a direct sessionReader read (which
-   * would bypass the cache and could duplicate an in-flight measurement).
-   * Optional: stubs without the coordinator fall back to a direct
-   * sessionReader read. */
-  forceContextMeasurement?(): number | undefined
   /**
-   * C3: the explicit force with its OBSERVATION — the SAME coordinator
-   * measurement as {@link forceContextMeasurement}, plus the attempt's own
-   * classification (`fresh` / `last-known` / `unavailable`). REQUIRED: the
-   * About projection must never relabel a cached value as a fresh read.
+   * C3: the explicit About/status context force with its OBSERVATION —
+   * measures NOW through the runner's context coordinator (mark dirty +
+   * semantic SessionReader), repaints the footer cheaply, and returns the
+   * attempt's classification (`fresh` / `last-known` / `unavailable`).
+   * REQUIRED: the About projection must never relabel a cached value as a
+   * fresh read.
    */
   forceContextMeasurementResult(): import('./domain/status/context-measurement.ts').ContextMeasureResult
   /**
@@ -825,6 +833,7 @@ export interface TuiCommandRunner {  ctx: Context
    * guessed one from optional fields.
    */
   readonly backendKind: 'direct' | 'remote'
+  readonly backendLaunchSource?: 'env' | 'profile'
   /**
    * M6 UX PR2: the ONE process-local daemon administration capability, when
    * this composition can prove the official local Profile identity. It is the
@@ -859,18 +868,14 @@ export interface TuiCommandRunner {  ctx: Context
   /** Shared with prompt assembly; settings changes take effect on the next step. */
   readonly gitAttributionState: GitAttributionState
   /** The canonical display preset (the authoritative runtime state). */
-  displayPreset?(): DisplayPreset
+  displayPreset(): DisplayPreset
   /** Apply a canonical display preset through the shared setter. */
-  setDisplayPreset?(preset: DisplayPreset): DisplayPresetApplyResult
+  setDisplayPreset(preset: DisplayPreset): DisplayPresetApplyResult
   /** M6 PR-C C3: fired after a display-preset mutation whose local state
    * update bypassed the shared `settings.setDisplayPreset` seam (the Settings
    * workspace commit path applies through the app directly). The Split-Client
    * presence owner re-projects the new view to the Host. */
   onDisplayPresetMutated?(): void
-  /** @deprecated Compatibility facade for existing command-only callers. */
-  focusEnabled(): boolean
-  /** @deprecated Compatibility facade; production commands use setDisplayPreset. */
-  setFocusMode(enabled: boolean): void
   /** Apply the completion-notification MODE ('unfocused' | 'always' |
    * 'off') to the runtime controller (the /settings panel write; the
    * panel persists the raw string through the config port). */
@@ -1244,6 +1249,7 @@ export function registerTuiCommands(
    * under exactly the same degradation as `openModelPicker`.
    */
   openModelQuick?(): Promise<CommandResult>
+  openBackendOnboarding?(): void
   /**
    * TSP-7 Welcome D: the argument-free UI entry into the SAME registered
    * `/sessions` Session Browser lifecycle the typed command runs — the Welcome
@@ -2102,9 +2108,8 @@ export function registerTuiCommands(
    * otherwise leave no visible line. Refusal/cancellation/indeterminate outcomes
    * are deliberately NOT re-notified for those commands — they already have an
    * owner (the Direct command card, the controller's local-command error notice,
-   * or the handler's own inline `notify`). `runner.app === undefined` is the
-   * mounted-fact discriminator ("no PiTui presentation is installed") — never a
-   * Host/Remote backend decision.
+   * or the handler's own inline `notify`). Only a Direct PiTui command card
+   * suppresses this existing success notice.
    *
    * The `/title`/`/rename` entries are split by the outcome they carry, because
    * their base behavior differs, and each mount has exactly ONE visible owner
@@ -2123,7 +2128,7 @@ export function registerTuiCommands(
   const notify: (text: string, kind?: 'info' | 'error') => void =
     presentation?.notify ?? ((text, kind) => { app?.notify(text, kind) })
   const notifyOutcome = (text: string, kind: 'info' | 'error' = 'info'): void => {
-    if (app !== undefined) return
+    if (app !== undefined && runner.backendKind === 'direct') return
     notify(text, kind)
   }
   const notifyTitleRefusal = (text: string): void => {
@@ -2442,6 +2447,15 @@ export function registerTuiCommands(
           return { kind: 'error', text: message }
         }
       } catch (error) {
+        if (error instanceof SessionArchivedAdmissionError) {
+          // SB-3: nothing was written. Restore the exact invocation line and
+          // state the archive fact; no retry is scheduled.
+          const liveApp = app as TuiApp
+          const merged = mergeDraft(liveApp.getDraft(), line)
+          liveApp.setEditorText(merged)
+          recordCommandDraftDisposition(commandId, 'restored')
+          return { kind: 'error', text: sessionArchivedAdmissionNotice(error) }
+        }
         if (error instanceof TransitionInProgressError) {
           const liveApp = app as TuiApp
           const merged = mergeDraft(liveApp.getDraft(), line)
@@ -2933,6 +2947,9 @@ export function registerTuiCommands(
     // identical rule as `/model` above: a Host-owned duplicate name leaves the
     // entry undefined, so the Welcome paints its disabled form instead of
     // bypassing the Host route with a second listing of its own.
+    ...(registrationFailures.some(failure => failure.startsWith('/settings:'))
+      ? {}
+      : { openBackendOnboarding: settingsCommands.openBackendOnboarding }),
     ...(registrationFailures.some(failure => failure.startsWith('/sessions:'))
       ? {}
       : {

@@ -1,9 +1,7 @@
 /**
  * The production TSP transcript mapper (PR3-A): the pure
  * `TranscriptStructureBlock[] -> TSP view` mapper and its one
- * presentation-local identity allocator, moved verbatim from the PR1 spike
- * (`scripts/support/tern-tsp-transcript-view.ts`, which now re-exports this
- * module so the spike and its tests keep the SAME oracle).
+ * presentation-local identity allocator.
  *
  * It reads the canonical transcript structure produced by the production
  * projector and emits official `@stencil-hq/tern` nodes. It owns no event

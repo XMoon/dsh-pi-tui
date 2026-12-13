@@ -22,6 +22,7 @@ import { RemoteCuaAccessPort, type RemoteCuaAccessNamespace } from '../../runtim
 import { RemoteSessionArchive } from '../../runtime/remote/session-archive-remote.ts'
 import { RemoteSessionMarkdown } from '../../runtime/remote/session-markdown-remote.ts'
 import { createRemoteBackend } from '../../runtime/remote/backend-remote.ts'
+import { RemoteSelectedSessionTitle } from '../../runtime/remote/selected-session-title-remote.ts'
 import { RemotePromptSerializerProduction } from '../../runtime/remote/prompt-serializer-remote.ts'
 import { createRemoteFileReceiptUploader } from '../../runtime/remote/file-upload-remote.ts'
 import { RemoteHostUserShellPort } from '../../runtime/remote/host-user-shell-remote.ts'
@@ -32,6 +33,7 @@ import { mergeCause } from './dispose-cause.ts'
 import { createRemoteM3ASemantics, remoteM3ARuntimeSourceOf, type RemoteM3ARuntimeSource, type RemoteM3ASemantics } from './m3a-semantics.ts'
 import type { SplitClientInteractionDelivery } from '../../runtime/remote/interaction-remote.ts'
 import type { HostShellPathLiteralDialect } from '../../runtime/host-shell-completion-port.ts'
+import type { SessionAllocationClientPort } from '../../runtime/remote/session-allocation-port.ts'
 
 /** Compile-time proof that the shared Client runtime source satisfies the
  *  Remote ConfigPort's narrow source face (never called; referenced by the
@@ -62,8 +64,17 @@ export interface RemoteBackendRuntimeOptions {
   readonly surfaceRevision?: number
   /** SB-2: the ONE Client-root status view, borrowed by every revision. */
   readonly sessionBrowserStatus?: import('../../runtime/session-browser-status.ts').SessionBrowserStatusView
+  /** SB-3: the ONE Client-root archive fact, borrowed by every revision. */
+  readonly archiveEligibility?: (sessionId: string) => import('../../runtime/session-workspace-facts-port.ts').SessionArchiveEligibility
+  /** SB-3: the ONE root observation change subscription for an unknown open. */
+  readonly archiveSubscribe?: (listener: () => void) => () => void
+  /** SB-3: whether the ONE root follow is terminally unavailable (an unknown
+   *  open must settle instead of waiting for a proof that cannot arrive). */
+  readonly archiveTerminal?: () => boolean
   /** Qualification-only telemetry forwarded to the Remote interaction port. */
   readonly onQualification?: (record: Record<string, unknown>) => void
+  /** The ONE Client-root process occupancy port (Daemon surface root). */
+  readonly allocation?: SessionAllocationClientPort
   /** The ONE shared Client runtime source every adapter consumes: the M3-1
    *  Client runtime or the real split Client's mounted official Domains —
    *  never a second graph. */
@@ -141,6 +152,11 @@ export async function createRemoteBackendRuntime(
     // authenticated raw-upload route. A test-injected prompt serializer must
     // not cost the command path its staging capability.
     const uploader = createRemoteFileReceiptUploader(options.fetch)
+    const selectedSessionTitle = new RemoteSelectedSessionTitle({
+      sessions: options.runtime.sessions as never,
+      generation: options.runtime.connection.generation,
+      archiveEligibility: options.archiveEligibility ?? (() => 'unknown'),
+    })
     const semantics = createRemoteM3ASemantics(remoteM3ARuntimeSourceOf(options.runtime), {
       // The production serializer is the DEFAULT (M3-4 PR3): it consumes the
       // application PreparedPrompt and reads recalled durable images through
@@ -154,7 +170,11 @@ export async function createRemoteBackendRuntime(
       ...(options.delivery === undefined ? {} : { delivery: options.delivery }),
       ...(options.surfaceRevision === undefined ? {} : { surfaceRevision: options.surfaceRevision }),
       ...(options.sessionBrowserStatus === undefined ? {} : { sessionBrowserStatus: options.sessionBrowserStatus }),
+      ...(options.archiveEligibility === undefined ? {} : { archiveEligibility: options.archiveEligibility }),
+      ...(options.archiveSubscribe === undefined ? {} : { archiveSubscribe: options.archiveSubscribe }),
+      ...(options.archiveTerminal === undefined ? {} : { archiveTerminal: options.archiveTerminal }),
       ...(options.onQualification === undefined ? {} : { onQualification: options.onQualification }),
+      ...(options.allocation === undefined ? {} : { allocation: options.allocation }),
     })
     unwind.push(() => semantics.dispose())
     // M6-1 F8: the ONE shared accepted-write lifetime. The ConfigPort's
@@ -197,6 +217,7 @@ export async function createRemoteBackendRuntime(
     }
     return {
       backend: createRemoteBackend({
+        selectedSessionTitle,
         ...semantics,
         config,
         ...(options.delivery === undefined ? {} : {

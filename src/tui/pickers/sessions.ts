@@ -1,31 +1,8 @@
-/**
- * Session-picker support for `/sessions`: pure row assembly and
- * presentation. The row model mirrors the kimicode web session rail — a
- * short id, a relative age, an optional title, and a workspace group —
- * rendered as one line per session in the TUI picker.
- *
- * This module is PURE presentation: it never touches `$DSH_HOME`, never
- * stats or reads session logs, and never folds a title — Host-owned session
- * derived state (titles, presets) arrives through the `SessionReader`
- * projection port (`src/runtime/session-reader-port.ts`); the Direct
- * adapter in `src/runtime/direct/` owns the official DSH projection,
- * cache, and observation semantics.
- * @module @xmoon76/dsh-pi-tui/tui/pickers/sessions
- */
+/** Shared Session Browser display projections. */
 
 import { sanitizedPhysicalLine } from '../presentation/lines.ts'
-import {
-  buildSessionTree,
-  findSessionMatch,
-  sameWorkspace,
-  sanitizeSessionSearchInput,
-  sessionRowMatchesQuery,
-  shortSessionId,
-} from '../../domain/session/browser.ts'
 export {
-  buildSessionTree,
   findSessionMatch,
-  sameWorkspace,
   sanitizeSessionSearchInput,
   SESSION_SEARCH_QUERY_MAX_CHARS,
   sessionRowMatchesQuery,
@@ -82,22 +59,6 @@ export interface SessionPickerRow {
   live: boolean
 }
 
-/** One picker row: value is the session id, group drives the workspace headers. */
-export interface SessionPickerItem {
-  value: string
-  label: string
-  description: string
-  group: string
-}
-
-/** One content-search hit merged onto an already-listed picker row (the
- * Host page's bounded snippet; the row identity always comes from the
- * list, never from the search page). */
-export interface SessionContentHit {
-  /** Host-selected bounded plain-text excerpt. */
-  readonly snippet: string
-}
-
 /** Strip terminal control characters from untrusted text before it enters
  * the picker presentation. The shared presentation projection removes every
  * complete ANSI/OSC/APC sequence (including C1 8-bit forms and unterminated
@@ -119,48 +80,4 @@ export function sessionBrowserErrorNotice(kind: 'search' | 'projection', message
   return unknownEvent === undefined
     ? `${kind === 'search' ? 'Search failed' : 'Session details unavailable'}: ${safe}`
     : `unknown event ${unknownEvent}`
-}
-
-/** Assemble one session row for the picker, marking the current session.
- * @param indent - tree depth for the "All" category: rows hang under their
- *   parent with a `└─` prefix so subagent lineage reads at a glance.
- * @param contentHit - optional Host content-search hit for this row: the
- *   snippet joins the description so the local filter (which matches
- *   descriptions) surfaces content-only hits.
- */
-export function sessionPickerItem(row: SessionPickerRow, currentId: string, indent = 0, contentHit?: SessionContentHit): SessionPickerItem {
-  const marker = row.id === currentId ? '● ' : ''
-  const treePrefix = indent <= 0 ? '' : `${'  '.repeat(indent)}└─ `
-  // The ID-derived display copy (never the picker `value`, which stays the raw
-  // session id) is projected like every other Host-derived label.
-  const meta: string[] = [sanitizeTerminalText(shortSessionId(row.id)), formatSessionAge(row.createdAt ?? row.updatedAt)]
-  if (row.origin === 'subagent') meta.push('sub')
-  // `fork` is HISTORICAL ordinary-fork metadata only. A real subagent never
-  // gets it, and an rc.1 ordinary fork carries no parent at all.
-  else if (row.parentSession !== undefined) meta.push('fork')
-  if (row.preset !== undefined) meta.push(`preset:${sanitizeTerminalText(row.preset)}`)
-  if (row.live) meta.push('live')
-  if (contentHit !== undefined) meta.push(`…${sanitizeTerminalText(contentHit.snippet)}…`)
-  return {
-    value: row.id,
-    label: `${treePrefix}${marker}${row.title === undefined ? sanitizeTerminalText(shortSessionId(row.id)) : sanitizeTerminalText(row.title)}`,
-    description: meta.join(' · '),
-    group: workspaceKey(row.cwd),
-  }
-}
-
-/**
- * Split a session picker label into its FIXED presentation prefix (tree
- * connector + current-session marker) and the marqueeable title (plan
- * §7.7): the selected-row marquee scrolls only the title — the lineage
- * prefix and the `●` marker are layout regions that never move. The
- * derivation mirrors {@link sessionPickerItem}'s construction (never
- * guesses arbitrary prefixes).
- */
-export function sessionLabelParts(label: string): { prefix: string; title: string } {
-  const treeMatch = /^((?:  )+└─ )/.exec(label)
-  const tree = treeMatch?.[1] ?? ''
-  const rest = label.slice(tree.length)
-  const marker = rest.startsWith('● ') ? '● ' : ''
-  return { prefix: tree + marker, title: rest.slice(marker.length) }
 }

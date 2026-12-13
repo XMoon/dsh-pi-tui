@@ -33,7 +33,7 @@ interface SplitUpgradePairModule {
   inspectSplitUpgradePair(
     oldTgz: string,
     newTgz: string,
-    options?: { policy?: 'default' | 'native' },
+    options?: { policy?: 'default' | 'native' | 'compatibility' },
   ): UpgradePairFacts
   readSplitUpgradePairEnvironment(): { oldTgz: string; newTgz: string }
 }
@@ -60,7 +60,7 @@ export interface UpgradePairFacts {
   old: UpgradePackageFacts
   new: UpgradePackageFacts
   targetDshVersion: string
-  policy: 'default' | 'native'
+  policy: 'default' | 'native' | 'compatibility'
 }
 
 /** The two supported native manager kinds of the shared bridge. */
@@ -203,6 +203,13 @@ export interface UpgradeClientHandle {
    * replacement-child fault may call it.
    */
   closeExpectedFailure(expectedCode: number): Promise<void>
+  /**
+   * Reclaim a normally started Client whose replacement child failed closed
+   * (for example the accepted `local/2` → `local/3` handoff refusal). The old
+   * Client exits with the replacement child's nonzero code; that is a product
+   * fact, not an injected startup fault.
+   */
+  closeAfterHandoffFailure(expectedCode: number): Promise<void>
   close(): Promise<void>
 }
 
@@ -251,6 +258,12 @@ export interface UpgradeScene {
     startupExpectation?: 'ready' | 'expected-failure'
   }): Promise<UpgradeClientHandle>
   installNewProfileForReload(): Promise<InstalledPackageFacts>
+  installNewProfileWhileHostActive(host: OpaqueHostHandle): Promise<InstalledPackageFacts & {
+    readonly oldRealpath: string
+    readonly newRealpath: string
+    readonly ownerBytesChanged: boolean
+    readonly preferencesBytesChanged: boolean
+  }>
   activateNewProfileAfterOldStopped(): Promise<InstalledPackageFacts>
   /**
    * Run ONE real new-build qualification Client process against the live old
@@ -436,7 +449,7 @@ class UpgradeClient implements UpgradeClientHandle {
     try {
       const state = await this.terminal.state().catch(() => undefined)
       if (state !== undefined && state.exited !== null) {
-        if (state.exited !== 0) errors.push(new Error(`${this.label} was already exited with code ${String(state.exited)}`))
+        if (state.exited !== 0 || state.exit_signal != null) errors.push(new Error(`${this.label} was already exited with code ${String(state.exited)}, signal ${String(state.exit_signal)}`))
       } else {
         await this.terminal.submit('/exit')
         const deadline = Date.now() + 60_000
@@ -445,14 +458,18 @@ class UpgradeClient implements UpgradeClientHandle {
         while (Date.now() < deadline) {
           const current = await this.terminal.state().catch(() => undefined)
           if (current !== undefined && current.exited !== null) {
-            if (current.exited !== 0) errors.push(new Error(`${this.label} exit code was ${String(current.exited)}`))
+            if (current.exited !== 0 || current.exit_signal != null) errors.push(new Error(`${this.label} exit code was ${String(current.exited)}, signal ${String(current.exit_signal)}`))
             exited = true
             break
           }
           if (!choiceTaken) {
-            const frame = await this.terminal.text({ full: true }).catch(() => '')
-            if (frame.includes('Disconnect from dsh-pi-tui')) {
-              await this.#waitForText('Keep working and disconnect', `${this.label} busy exit choice`, 60_000, true)
+            const frame = await this.terminal.text().catch(() => '')
+            // Both daemon choices have the same title. Only the currently
+            // selected non-destructive action authorizes Enter; a historical
+            // title in scrollback does not. Keep observing real exit as well.
+            if (frame.includes('Disconnect from dsh-pi-tui')
+              && (frame.includes('> Keep working and disconnect')
+                || frame.includes('> Disconnect without stopping'))) {
               await this.terminal.press('Enter')
               choiceTaken = true
             }
@@ -471,6 +488,29 @@ class UpgradeClient implements UpgradeClientHandle {
 
   async waitForExit(timeoutMs = 120_000): Promise<{ code: number | null; signal: string | null }> {
     return await waitForTerminalExit(this.terminal, this.label, timeoutMs)
+  }
+
+  async closeAfterHandoffFailure(expectedCode: number): Promise<void> {
+    assert(Number.isInteger(expectedCode) && expectedCode !== 0,
+      `closeAfterHandoffFailure: ${this.label} requires a nonzero expected exit code`)
+    assert(!this.closed, `closeAfterHandoffFailure: ${this.label} is already closed`)
+    const errors: Error[] = []
+    try {
+      const exit = await this.waitForExit()
+      if (exit.code !== expectedCode || exit.signal !== null) {
+        errors.push(new Error(`${this.label} exited ${JSON.stringify(exit)}; expected code ${String(expectedCode)} with no signal`))
+      }
+    } catch (error) {
+      errors.push(asError(error))
+    }
+    await this.#teardownNative(errors)
+    try {
+      await this.#refreshBusinessPids()
+    } catch (error) {
+      errors.push(asError(error))
+    }
+    this.closed = true
+    if (errors.length > 0) throw new AggregateError(errors, `${this.label} refused-handoff close failed`)
   }
 
   async closeExpectedFailure(expectedCode: number): Promise<void> {
@@ -516,15 +556,6 @@ class UpgradeClient implements UpgradeClientHandle {
     }
   }
 
-  async #waitForText(text: string, label: string, timeoutMs: number, full: boolean): Promise<void> {
-    const started = Date.now()
-    while (Date.now() - started < timeoutMs) {
-      const frame = await this.terminal.text({ full }).catch(() => '')
-      if (frame.includes(text)) return
-      await sleep(50)
-    }
-    throw new Error(`${label}: the terminal never showed ${JSON.stringify(text)} within ${String(timeoutMs)}ms`)
-  }
 }
 
 class Scene implements UpgradeScene {
@@ -810,6 +841,20 @@ class Scene implements UpgradeScene {
 
   async installNewProfileForReload(): Promise<InstalledPackageFacts> {
     return await this.#supervisor.request('UPGRADE_INSTALL_NEW_PROFILE_FOR_RELOAD', {}, { timeoutMs: 600_000 })
+  }
+
+  async installNewProfileWhileHostActive(host: OpaqueHostHandle): Promise<InstalledPackageFacts & {
+    readonly oldRealpath: string
+    readonly newRealpath: string
+    readonly ownerBytesChanged: boolean
+    readonly preferencesBytesChanged: boolean
+  }> {
+    this.#assertHost(host)
+    return await this.#supervisor.request(
+      'UPGRADE_INSTALL_NEW_PROFILE_WHILE_ACTIVE',
+      { hostId: host.hostId },
+      { timeoutMs: 600_000 },
+    )
   }
 
   async activateNewProfileAfterOldStopped(): Promise<InstalledPackageFacts> {
@@ -1141,10 +1186,11 @@ function requireAbsoluteDirectory(name: string): string {
  * Supervisor is forked, so an invalid pairing creates no scene root, install
  * or Host process.
  */
-export async function createUpgradeScene(): Promise<UpgradeScene> {
+export async function createUpgradeScene(options: { policy?: 'default' | 'compatibility' } = {}): Promise<UpgradeScene> {
+  const policy = options.policy ?? 'default'
   const tmpBase = requireAbsoluteDirectory('SPLIT_VITEST_TMP_BASE')
   const { oldTgz, newTgz } = splitUpgradePair.readSplitUpgradePairEnvironment()
-  const pair = splitUpgradePair.inspectSplitUpgradePair(oldTgz, newTgz, { policy: 'default' })
+  const pair = splitUpgradePair.inspectSplitUpgradePair(oldTgz, newTgz, { policy })
   const sceneId = randomUUID()
   const parentRunId = process.env.SPLIT_VITEST_RUN_ID
   const runId = `${parentRunId === undefined || parentRunId === '' ? 'split-upgrade' : parentRunId}-${sceneId}`
@@ -1154,6 +1200,7 @@ export async function createUpgradeScene(): Promise<UpgradeScene> {
       oldTgz: pair.old.path,
       newTgz: pair.new.path,
       expectedPairSha: { old: pair.old.sha256, new: pair.new.sha256 },
+      ...policy === 'default' ? {} : { policy },
       tmpBase,
       workerPid: process.pid,
       workerPpid: process.ppid,

@@ -32,7 +32,17 @@ const SUPPORT_DIR = fileURLToPath(new URL('.', import.meta.url))
 /** The two supported native manager kinds. */
 export const NATIVE_MANAGER_KINDS = Object.freeze(['systemd', 'launchd'])
 /** The exact public daemon verbs this bridge may execute. */
-export const MANAGED_DAEMON_VERBS = Object.freeze(['status', 'install', 'start', 'restart', 'stop', 'uninstall'])
+export const MANAGED_DAEMON_VERBS = Object.freeze([
+  'status', 'install', 'start', 'restart', 'stop', 'uninstall', 'enable', 'disable', 'logs',
+])
+/**
+ * The fixed extra argv of a verb that needs one. `logs` is the one read-only
+ * bounded historical source read; no caller supplies a path, line count or
+ * arbitrary option.
+ */
+const MANAGED_DAEMON_FIXED_ARGS = Object.freeze({
+  logs: Object.freeze(['--lines', '20']),
+})
 /** The fixed platform helper file names the platform PRs create. */
 export const NATIVE_MANAGER_HELPER_FILES = Object.freeze({
   systemd: 'split-upgrade-systemd-manager.mjs',
@@ -46,6 +56,9 @@ export const MANAGED_DAEMON_DEADLINES = Object.freeze({
   stop: 180_000,
   uninstall: 180_000,
   restart: 240_000,
+  enable: 60_000,
+  disable: 60_000,
+  logs: 60_000,
 })
 /** The shared stdout/stderr byte cap of ONE daemon CLI child. */
 export const MANAGED_DAEMON_OUTPUT_LIMIT_BYTES = 32 * 1024
@@ -255,9 +268,9 @@ export async function loadNativeManagerAdapter(manager, options = {}) {
  * the real OS and a real non-root uid before any Scene root or install exists.
  */
 export function nativeBootstrapAdmission({ policy, manager, platform = process.platform, uid } = {}) {
-  if (policy === 'default') {
+  if (policy === 'default' || policy === 'compatibility') {
     if (manager !== undefined && manager !== null) {
-      fail('INPUT_UNQUALIFIED', 'the default upgrade policy does not accept a native manager')
+      fail('INPUT_UNQUALIFIED', `the ${policy} upgrade policy does not accept a native manager`)
     }
     return Object.freeze({ native: false, manager: null })
   }
@@ -291,8 +304,9 @@ export function nativeUnitTarget(manager, accountHome, scopeId) {
 
 /**
  * Build ONE immutable native reservation from Supervisor-owned authoritative
- * inputs. `scopeId` comes from the officially stopped seed Host; `oldBuildId`
- * comes from this run's own old Profile install receipt.
+ * inputs. `scopeId` comes from the Process Scene's installed scope or the
+ * Upgrade Scene's officially stopped seed Host; `oldBuildId` is this run's own
+ * installed Profile build id (the actual build for a single-candidate Scene).
  */
 export function buildReservationFacts(input) {
   const source = requireObject(input, 'reservation input')
@@ -542,6 +556,8 @@ export function isAcceptedCustomizedObservation(observation) {
  * The ONE admission/terminal decision for one daemon verb. Every mutating verb
  * requires a reservation and a strict, owner-verified observation; unknown,
  * foreign or unverifiable service state never authorizes a manager mutation.
+ * `status` and the bounded `logs` source read are pure observations and need no
+ * admission; `enable`/`disable` mutate only an already installed owned unit.
  */
 export function allowNativeMutation({ reservation, observation, verb, cliBusy = false } = {}) {
   validateReservationFacts(reservation)
@@ -551,7 +567,7 @@ export function allowNativeMutation({ reservation, observation, verb, cliBusy = 
   const denied = reason => Object.freeze({ allowed: false, reason })
   const allowed = Object.freeze({ allowed: true, reason: null })
   if (cliBusy) return denied('NATIVE_CLI_BUSY')
-  if (action === 'status') return allowed
+  if (action === 'status' || action === 'logs') return allowed
   if (observed.state === 'unverifiable') return denied('NATIVE_SERVICE_UNVERIFIABLE')
   if (observed.state === 'reserved-but-absent' || observed.state === 'removed') {
     return action === 'install' ? allowed : denied('NATIVE_SERVICE_NOT_INSTALLED')
@@ -1371,18 +1387,30 @@ export function combineNativeFailures(primary, cleanup) {
  * The exact official daemon CLI child. `onIssued` is the commit point: the
  * Supervisor persists `phase=ISSUED` BEFORE the spawn. Only this exact child is
  * ever signalled on timeout/abort; a timeout never escalates to a service PID.
+ *
+ * `autostart` is the ONE optional real product install parameter: only a fresh
+ * Darwin `install` may carry it, and it is appended as the fixed
+ * `--autostart` flag. Any other combination is refused before the spawn, so
+ * this primitive never becomes an arbitrary argv channel.
  */
-export async function runFixedDaemonVerb({ installation, verb, abortSignal = null, hooks = {}, spawnImpl = spawn, timing } = {}) {
+export async function runFixedDaemonVerb({ installation, verb, autostart, abortSignal = null, hooks = {}, spawnImpl = spawn, timing } = {}) {
   const action = requireManagedDaemonVerb(verb)
   const source = requireObject(installation, 'installation', 'NATIVE_DAEMON_INSTALLATION_INVALID')
   if (!Array.isArray(source.dshInvocation) || source.dshInvocation.length < 2
     || source.dshInvocation.some(value => typeof value !== 'string' || value === '')) {
     fail('NATIVE_DAEMON_INSTALLATION_INVALID', 'installation.dshInvocation must be the executable plus its entry')
   }
+  if (autostart !== undefined && autostart !== false && autostart !== true) {
+    fail('NATIVE_DAEMON_AUTOSTART_INVALID', 'autostart must be omitted, true or false')
+  }
+  const platform = source.platform ?? process.platform
+  if (autostart === true && (action !== 'install' || platform !== 'darwin')) {
+    fail('NATIVE_DAEMON_AUTOSTART_INVALID', 'autostart is admitted only for the Darwin install verb')
+  }
   const profileDir = requireAbsolutePath(source.profileDir, 'installation.profileDir', 'NATIVE_DAEMON_INSTALLATION_INVALID')
   const env = buildNativeDaemonEnvironment({
     baseEnv: source.env,
-    platform: source.platform ?? process.platform,
+    platform,
     runtimeDir: source.runtimeDir ?? null,
     busPath: source.busPath ?? null,
   })
@@ -1392,7 +1420,7 @@ export async function runFixedDaemonVerb({ installation, verb, abortSignal = nul
       fail('NATIVE_CONTRACT_INVALID', `unsupported daemon verb hook ${name}`)
     }
   }
-  // Simulated node:test runs may shorten the real grace windows; the
+  // Simulated tests may shorten the real grace windows; the
   // Supervisor never passes `timing`, so production always uses the constants.
   const windows = timing === undefined
     ? { deadlineMs: MANAGED_DAEMON_DEADLINES[action], termGraceMs: MANAGED_DAEMON_TERM_GRACE_MS, killGraceMs: MANAGED_DAEMON_KILL_GRACE_MS }
@@ -1418,7 +1446,9 @@ export async function runFixedDaemonVerb({ installation, verb, abortSignal = nul
     error.issued = false
     throw error
   }
-  const argv = [...source.dshInvocation.slice(1), '--profile', NATIVE_PROFILE, 'daemon', action]
+  const argv = [...source.dshInvocation.slice(1), '--profile', NATIVE_PROFILE, 'daemon', action,
+    ...(MANAGED_DAEMON_FIXED_ARGS[action] ?? []),
+    ...(autostart === true ? ['--autostart'] : [])]
   await hooks.onIssued?.({ verb: action, at: new Date().toISOString() })
 
   let child
@@ -1599,7 +1629,17 @@ export async function runFixedDaemonVerb({ installation, verb, abortSignal = nul
     throw contractError('NATIVE_DAEMON_SIGNALLED', `daemon ${action} exited on signal ${String(exit.signal)}`)
   }
   if (exit.code !== 0) {
-    throw contractError('NATIVE_DAEMON_FAILED', `daemon ${action} exited with code ${String(exit.code)}`)
+    const failed = contractError('NATIVE_DAEMON_FAILED', `daemon ${action} exited with code ${String(exit.code)}`)
+    // The child really exited. Carry its exact terminal facts so the ONE
+    // explicit negative-control path can return the product's own nonzero
+    // result instead of inventing one; no other failure gains these fields.
+    Object.assign(failed, {
+      exitCode: exit.code,
+      signal: null,
+      stdout: sanitizeDaemonOutput(stdout),
+      stderr: sanitizeDaemonOutput(stderr),
+    })
+    throw failed
   }
   return Object.freeze({
     exitCode: exit.code,

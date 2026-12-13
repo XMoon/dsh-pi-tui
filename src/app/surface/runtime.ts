@@ -19,7 +19,7 @@
  *
  * Ownership kept here (plan §7/§11/§12/§37):
  *
- * - the mounted `TuiApp` is CREATED here (`startProcessTui`) and disposed here;
+ * - the mounted `TuiApp` is CREATED here (`createProcessTui`) and disposed here;
  * - the opening-session journal instance and the status projection store are
  *   surface-owned concrete state;
  * - the surface-local TuiApp OPTION wiring lives here (image loader, history
@@ -97,7 +97,7 @@
  */
 
 import {
-  startProcessTui,
+  createProcessTui,
   type ComposerSubmitRequest,
   type DisplaySubjectPresentation,
   type HistoryOpenScope,
@@ -675,7 +675,8 @@ export interface TspHistorySearchBinding {
  */
 export interface SurfaceRendererMount {
   /**
-   * Mount the renderer. Runs at the exact original `startProcessTui` position;
+   * Mount the renderer at the original process-TUI mount position
+   * (`createProcessTui` + the caller-owned `start()`);
    * a throw is the runner's fatal path (never a silent PiTui fallback).
    *
    * PR-C: the mount receives the ONE image binding of this surface BEFORE the
@@ -936,6 +937,8 @@ export interface AgentContextIdentitySource {
 export interface SurfaceRuntimeOptions {
   /** The TUI package version rendered in the initial status snapshot. */
   readonly tuiVersion: string
+  /** SB-3: the Client-root archive fact for the continued late answer. */
+  readonly archiveEligibility?: (sessionId: string) => import('../../runtime/session-workspace-facts-port.ts').SessionArchiveEligibility
   /**
    * The concrete terminal notification presentation (TS5 §14.3): the
    * composition zone selects the TUI implementation and injects it here, so no
@@ -952,7 +955,7 @@ export interface SurfaceRuntimeOptions {
    * H1: a READ-ONLY observer of the main-Agent logical program status the
    * mounted PiTui surface derives for itself. It is a Client-local notification
    * (the external Pane reporter), never a Backend port, and is forwarded into
-   * the existing `startProcessTui` mount unchanged. The TSP renderer branch has
+   * the existing PiTui mount unchanged. The TSP renderer branch has
    * no `TuiApp` and therefore never calls it.
    */
   readonly onProgramStatus?: (status: ProgramStatus) => void
@@ -999,15 +1002,6 @@ export interface SurfaceRuntimeOptions {
    * `This Client ./tui` facts; it is never part of the Host snapshot.
    */
   readonly clientExtensionObservation?: () => import('../client-extensions/mount-owner.ts').ClientExtensionObservationSource | undefined
-  /**
-   * PR2 (experimental, absent on the production path): a READ-ONLY observer of
-   * the active transcript projection the surface has ALREADY selected and
-   * committed. It is not an event/fold/window owner and must not drive the
-   * application: it only reads the frame the mounted app just received. The
-   * production composition root does not inject it, so `dsh --profile pi-tui`
-   * keeps its exact behaviour and no TSP code enters the product build graph.
-   */
-  readonly onTranscriptProjected?: (frame: TranscriptProjectionFrame) => void
   /**
    * The ONE read-only visual-event supply the transcript projection consults.
    *
@@ -1098,39 +1092,6 @@ interface ProjectionTarget {
   readonly controller: TranscriptWindowController
   readonly subjectKind: 'main' | 'viewed-child'
   readonly subjectId: string | undefined
-}
-
-/**
- * PR2: one already-SELECTED, already-windowed transcript projection, published
- * to the optional {@link SurfaceRuntimeOptions.onTranscriptProjected} observer
- * AFTER the mounted app received it.
- *
- * The frame is a READ-ONLY snapshot of existing authorities: the messages are
- * the exact array `setTranscript()` was called with, `subjectId`/`subjectKind`
- * come from the SAME active-target selection the repaint used, and
- * `sourceIdentity` is an opaque per-source token, for `===` comparison only.
- * It carries no generation of its own and is never a Host/Session identity.
- */
-export interface TranscriptProjectionFrame {
-  /** The presentation subject the projection was selected for. */
-  readonly subjectKind: 'main' | 'viewed-child'
-  /**
-   * The active display subject id: the mounted viewed child, else the live
-   * main session. Undefined while the surface has no session yet — the frame's
-   * key scope is {@link sourceIdentity}, not this id.
-   */
-  readonly subjectId: string | undefined
-  /**
-   * The OPAQUE identity of the projection source: the SAME bare object for
-   * every frame projected from one `TranscriptFolder`, a DIFFERENT one once
-   * that fold is replaced (session commit, cold rehydrate, viewer switch).
-   * Compare with `===` only. It is deliberately not the fold instance — the
-   * read-only observer can reach no application method through it — and it is
-   * not a Host generation.
-   */
-  readonly sourceIdentity: object
-  /** The windowed messages, exactly as committed to the mounted app. */
-  readonly messages: readonly TranscriptMessage[]
 }
 
 /** The surface owner the runner/bootstrap consumes. */
@@ -2045,6 +2006,7 @@ export function createSurfaceRuntime<Event extends RoutedSessionEvent>(options: 
     currentSessionId: () => options.committedSessionId === undefined
       ? routingSource?.currentSessionId()
       : options.committedSessionId?.(),
+    ...(options.archiveEligibility === undefined ? {} : { archiveEligibility: options.archiveEligibility }),
     // ADMISSION/PRESENTATION currentness (B3 findings F10/F12/F13): the surface's
     // OWN authority — the Session it shows, plus a Session it is currently
     // OPENING (a tentative opening is not an owner replacement, so its request is
@@ -2131,16 +2093,10 @@ export function createSurfaceRuntime<Event extends RoutedSessionEvent>(options: 
   }
 
   /**
-   * PR2: the optional read-only projection observer. Absent on the production
-   * path; released by {@link dispose} before the mounted app dies.
-   */
-  let projectionObserver = options.onTranscriptProjected
-  /**
-   * PR2: the opaque per-source identity tokens handed to the observer. One bare
-   * object per projection source: the SAME fold always maps to the SAME token
-   * (so the observer can re-scope its keys by `===`), and the weak map lets a
-   * replaced fold's token be collected. This deliberately does NOT give the
-   * read-only observer the mutable fold instance.
+   * PR2: the opaque per-source identity tokens handed to the display seam. One
+   * bare object per projection source: the SAME fold always maps to the SAME
+   * token, and the weak map lets a replaced fold's token be collected. This
+   * deliberately does NOT give a renderer the mutable fold instance.
    */
   const projectionTokens = new WeakMap<object, object>()
   const projectionTokenFor = (source: object): object => {
@@ -2283,30 +2239,6 @@ export function createSurfaceRuntime<Event extends RoutedSessionEvent>(options: 
         && (minted.subjectKind !== target.subjectKind || minted.subjectId !== target.subjectId)) return undefined
       return target.folder.searchRevision()
     },
-  }
-
-  /**
-   * PR2: publish ONE already-computed projection to the optional read-only
-   * observer. It never re-windows, re-folds or re-reads the log: it hands over
-   * the SAME messages the mounted app just received. The CAPTURED target must
-   * still be the live one in ALL FOUR parts — the source instances AND the
-   * subject identity: `setTranscript()` can synchronously run plugin/modal
-   * callbacks that hand the session over to another owner while the previous
-   * subject's fold/window are still mounted, and those messages must never be
-   * relabelled with the new subject's id. The frame carries the CAPTURED
-   * identity, never a re-read one; a torn-down surface publishes nothing.
-   */
-  const publishProjected = (target: ProjectionTarget, messages: readonly TranscriptMessage[]): void => {
-    if (projectionObserver === undefined || isCleanedUp()) return
-    const current = captureProjectionTarget(activeFolder(), activeWindow())
-    if (current.folder !== target.folder || current.controller !== target.controller
-      || current.subjectKind !== target.subjectKind || current.subjectId !== target.subjectId) return
-    projectionObserver({
-      subjectKind: target.subjectKind,
-      subjectId: target.subjectId,
-      sourceIdentity: projectionTokenFor(target.folder),
-      messages,
-    })
   }
 
   /**
@@ -2629,9 +2561,8 @@ export function createSurfaceRuntime<Event extends RoutedSessionEvent>(options: 
         }
     onProjected?.()
     // Capture the subject identity and its source at ONE instant BEFORE the
-    // commit; both the visual sidecars and the read-only observer are scoped to
-    // this exact selection.
-    const needsTarget = projectionObserver !== undefined || options.visualEventSnapshotFor !== undefined
+    // commit; the visual sidecars are scoped to this exact selection.
+    const needsTarget = options.visualEventSnapshotFor !== undefined
     const target = needsTarget ? captureProjectionTarget(folder, controller) : undefined
     const activities = folder.turnActivities()
     const visualRows = target === undefined
@@ -2675,7 +2606,6 @@ export function createSurfaceRuntime<Event extends RoutedSessionEvent>(options: 
     } else {
       for (const message of visualRows) clearAssistantVisualPresentation(message)
     }
-    publishProjected(target, projection.messages)
   }
   /** Repaint the ACTIVE target (main or the mounted viewed child). */
   const repaintActive = (
@@ -4025,12 +3955,17 @@ export function createSurfaceRuntime<Event extends RoutedSessionEvent>(options: 
       // handed INTO the construction (plan addendum §25): the FIRST terminal
       // acquisition already asserts the final state, instead of writing idle
       // and being corrected one write later (an idle -> working flash).
-      app = startProcessTui(events, {
+      // SAVE the constructed app BEFORE `start()`: a throw from start() after
+      // the raw-mode/process-slot acquisition must still be reachable by the
+      // surface teardown below (the previous single helper returned only a
+      // successfully started app, so a partial start stranded the terminal).
+      app = createProcessTui(events, {
         ...buildOptions(deps, imageLoader, rasterLoader),
         initialTerminalProgress: interval.snapshot().active,
         terminalProgressMode: parseTerminalProgressMode(options.terminalProgress),
         ...(options.onProgramStatus === undefined ? {} : { onProgramStatus: options.onProgramStatus }),
       })
+      app.start()
       display = pituiDisplaySeam(app)
       exitChoiceSeam = pituiExitChoiceSeam(app)
       if (queueManager !== undefined) app.attachQueueManager(queueManager)
@@ -4084,10 +4019,6 @@ export function createSurfaceRuntime<Event extends RoutedSessionEvent>(options: 
     dispose() {
       if (disposed) return
       disposed = true
-      // PR2: drop the optional read-only projection observer BEFORE the mounted
-      // app dies, so no synchronous teardown callback can publish another frame
-      // to a sink that is about to be released.
-      projectionObserver = undefined
       // PR3-A: retire the non-PiTui renderer's disposer slot (it is STARTED
       // below, after the interaction owner's logical cancellation); the seam
       // object itself stays readable so a late scheduled repaint after dispose
@@ -4126,6 +4057,13 @@ export function createSurfaceRuntime<Event extends RoutedSessionEvent>(options: 
       // plugin keybinding sync, the theme-unload hook release or the extension
       // surface detach. The process slot is NOT released here — TuiApp remains
       // its sole owner.
+      //
+      // A PiTui final-dispose failure is NOT a batch failure: it becomes the
+      // ONE renderer-release verdict (`whenRendererReleased`), so a sibling
+      // synchronous cleanup failure can never be confused with a terminal that
+      // is still owned.
+      let pituiDisposeFailed = false
+      let pituiDisposeFailure: unknown
       runSyncDisposalSteps('surface runtime disposal', [
         // Cancel the identity enrichment's pending title batch BEFORE the
         // mounted app dies: a late batch must never publish into a dying
@@ -4146,7 +4084,19 @@ export function createSurfaceRuntime<Event extends RoutedSessionEvent>(options: 
         // classification (ASK_ABORTED/ASK_CANCELLED) instead of manufacturing a
         // user cancellation.
         () => interaction.dispose(),
-        () => app?.dispose(),
+        () => {
+          if (app === undefined) return
+          // Capture, rather than rethrow into the synchronous aggregate: the
+          // SAME failure is published as the renderer-release verdict below.
+          // Adding it to both would double-report one error and let a real
+          // synchronous sibling failure be confused with the tty verdict.
+          try {
+            app.dispose()
+          } catch (error) {
+            pituiDisposeFailed = true
+            pituiDisposeFailure = error
+          }
+        },
         // PR-C/Image-6A (Owner-approved minimal scope extension): retire the
         // PiTui mount's ONE image loader. `clear()` bumps the global epoch and
         // drops raw/derived caches, recorded failures and every QUEUED preview
@@ -4170,7 +4120,23 @@ export function createSurfaceRuntime<Event extends RoutedSessionEvent>(options: 
         // deliberately NOT caught here, because a renderer cleanup failure must
         // reach those callers' error aggregation instead of being swallowed.
         () => {
-          rendererRelease = releaseRenderer === undefined ? Promise.resolve() : releaseRenderer()
+          // The ONE renderer-release promise. The TSP branch owns its own
+          // disposer; the PiTui branch's FINAL app dispose is this verdict —
+          // its synchronous throw becomes this promise's rejection so the
+          // existing `surfaceReleased()`/`whenRendererReleased()` authority
+          // never reports a terminal released by a half-torn-down app. An
+          // unacquired renderer (no app, no TSP mount) still resolves.
+          if (releaseRenderer !== undefined) {
+            try {
+              rendererRelease = releaseRenderer()
+            } catch (error) {
+              // A synchronous disposer throw is a release failure too, never
+              // a successful renderer release.
+              rendererRelease = Promise.reject(error)
+            }
+          } else {
+            rendererRelease = pituiDisposeFailed ? Promise.reject(pituiDisposeFailure) : Promise.resolve()
+          }
         },
         () => extension.dispose(),
       ])

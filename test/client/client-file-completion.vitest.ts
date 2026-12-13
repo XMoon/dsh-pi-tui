@@ -1,0 +1,415 @@
+/**
+ * The Client-local file-completion adapter pins (TS8-A §16.3): the Client
+ * process's OWN filesystem behind the neutral `LocalDiscoveryDriver` contract —
+ * finder preference and pinning, finder argv/parsing, the bounded fallback,
+ * `.git` exclusion, symlink facts, abort and root-child completeness. These
+ * tests deliberately never instantiate the Direct Host adapter: the Client
+ * capability must stand alone under a future Remote attach.
+ * @module @xmoon76/dsh-pi-tui/client-file-completion.test
+ */
+
+import assert from 'node:assert/strict'
+import { test, vi } from 'vitest'
+import { chmodSync, existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { homedir } from 'node:os'
+import {
+  ClientLocalDiscoveryDriver,
+  clientPathQueryEnvironment,
+  resolveFdPath,
+} from '../../src/client/file-completion/local-discovery.ts'
+import { discoverForQuery, MAX_FALLBACK_SCAN } from '../../src/domain/file-completion/discovery-policy.ts'
+import { rankPathCandidates } from '../../src/domain/file-completion/ranking.ts'
+import { resolvePathQuery, type PathQueryEnvironment } from '../../src/domain/file-completion/query.ts'
+import { testLifecycle, type TestLifecycle } from '../support/temp-lifecycle.ts'
+
+const ENV: PathQueryEnvironment = { homeDir: '/home/fixture', windowsHost: false }
+const abort = new AbortController().signal
+
+/** A pinned fake CLIENT finder: records its argv and prints the given stdout. */
+function fakeFinder(life: TestLifecycle, body: string): { path: string; argsFile: string } {
+  const dir = life.tempDir('dsh-client-fd-')
+  const path = join(dir, 'fd')
+  const argsFile = join(dir, 'args.txt')
+  writeFileSync(path, `#!/bin/sh\nprintf '%s\\n' "$@" > ${JSON.stringify(argsFile)}\n${body}\n`)
+  chmodSync(path, 0o755)
+  return { path, argsFile }
+}
+
+/**
+ * A pinned fake CLIENT finder over a scripted record list. It records its argv
+ * and honours fd's OWN `--max-results` bound, so an early-output cutoff in the
+ * production argument list is observable as BEHAVIOUR (a capped finder really
+ * omits the late record), not only as an argument-list string. The records
+ * arrive through a file so legal filename bytes (newlines, spaces, UTF-8) stay
+ * verbatim.
+ */
+function scriptedFinder(life: TestLifecycle, records: readonly string[]): { path: string; argsFile: string } {
+  const dir = life.tempDir('dsh-client-fd-scripted-')
+  const recordFile = join(dir, 'records.bin')
+  writeFileSync(recordFile, records.map(record => `${record}\0`).join(''))
+  const path = join(dir, 'fd')
+  const argsFile = join(dir, 'args.txt')
+  writeFileSync(path, `#!/usr/bin/env node
+const fs = require('node:fs')
+const args = process.argv.slice(2)
+fs.writeFileSync(${JSON.stringify(argsFile)}, args.join('\\n'))
+const maxIndex = args.indexOf('--max-results')
+const max = maxIndex === -1 ? Infinity : Number(args[maxIndex + 1])
+const records = fs.readFileSync(${JSON.stringify(recordFile)}, 'utf8').split('\\u0000')
+if (records.at(-1) === '') records.pop()
+process.stdout.write(records.slice(0, max).map(record => record + '\\u0000').join(''))
+`)
+  chmodSync(path, 0o755)
+  return { path, argsFile }
+}
+
+/** The Client environment facts are the CLIENT process's own. */
+test('the Client query environment reports the Client process facts', () => {
+  const environment = clientPathQueryEnvironment()
+  assert.equal(environment.homeDir, homedir())
+  assert.equal(environment.windowsHost, process.platform === 'win32')
+})
+
+test('resolveFdPath prefers fd on the Client PATH, falls back to fdfind and honors PATHEXT', (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
+  const savedPath = process.env.PATH
+  const savedPathExt = process.env.PATHEXT
+  try {
+    const dir = life.tempDir('dsh-client-fd-pref-')
+    const fd = join(dir, 'fd')
+    const fdfind = join(dir, 'fdfind')
+    writeFileSync(fd, '#!/bin/sh\nexit 0\n')
+    writeFileSync(fdfind, '#!/bin/sh\nexit 0\n')
+    chmodSync(fd, 0o755)
+    chmodSync(fdfind, 0o755)
+    process.env.PATH = dir
+    assert.equal(resolveFdPath(), fd, 'fd wins over fdfind')
+    const only = life.tempDir('dsh-client-fdfind-')
+    const justFdfind = join(only, 'fdfind')
+    writeFileSync(justFdfind, '#!/bin/sh\nexit 0\n')
+    chmodSync(justFdfind, 0o755)
+    mkdirSync(join(only, 'fd'))
+    process.env.PATH = only
+    assert.equal(resolveFdPath(), justFdfind, 'fdfind is the Debian fallback')
+    process.env.PATH = '/nonexistent-dir'
+    assert.equal(resolveFdPath(), null, 'no finder on PATH yields null')
+    // PATHEXT-style suffixes make the same probe work on a Windows host.
+    const extDir = life.tempDir('dsh-client-fd-ext-')
+    const fdExe = join(extDir, 'fd.exe')
+    writeFileSync(fdExe, '#!/bin/sh\nexit 0\n')
+    chmodSync(fdExe, 0o755)
+    process.env.PATH = extDir
+    process.env.PATHEXT = '.EXE'
+    assert.equal(resolveFdPath()?.toLowerCase(), fdExe.toLowerCase())
+  } finally {
+    if (savedPath === undefined) delete process.env.PATH
+    else process.env.PATH = savedPath
+    if (savedPathExt === undefined) delete process.env.PATHEXT
+    else process.env.PATHEXT = savedPathExt
+  }
+})
+
+test('a pinned Client finder drives the fast path; the literal term is regex-escaped and the .git/.hidden contract holds', async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
+  const cwd = life.tempDir('dsh-client-fastpath-')
+  writeFileSync(join(cwd, 'file[+].ts'), 'x')
+  const finder = fakeFinder(life, `printf '%s\\0' './file[+].ts'`)
+  const driver = new ClientLocalDiscoveryDriver(finder.path)
+  const query = resolvePathQuery('file[+]', cwd, ENV)
+  const candidates = await discoverForQuery(query, driver, abort)
+  assert.ok(candidates.some(candidate => candidate.path === 'file[+].ts' && candidate.kind === 'file'),
+    `the finder candidates flow through as path-only facts:\n${JSON.stringify(candidates)}`)
+  const args = readFileSync(finder.argsFile, 'utf8').split(/\r?\n/)
+  assert.ok(args.includes('--full-path'), 'the finder matches the full relative path')
+  assert.ok(args.includes('--print0'), 'the finder emits NUL-delimited records')
+  assert.ok(args.includes('--hidden'), 'hidden files are part of the completion contract')
+  assert.ok(args.includes('file\\[\\+\\]'), `the literal term is regex-escaped: ${JSON.stringify(args)}`)
+})
+
+test('a strong finder match emitted after 100 weaker records still reaches the ranked set', async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
+  const cwd = life.tempDir('dsh-client-uncapped-')
+  // 150 weaker prefix matches (score 80) stream out first; the EXACT basename
+  // match (score 100) is emitted LAST, i.e. beyond the retired 100-record cap.
+  const records = Array.from({ length: 150 }, (_value, index) =>
+    `nested/needle-${String(index).padStart(3, '0')}.txt`)
+  records.push('needle')
+  const finder = scriptedFinder(life, records)
+  const driver = new ClientLocalDiscoveryDriver(finder.path)
+  const candidates = await discoverForQuery(resolvePathQuery('needle', cwd, ENV), driver, abort)
+  const ranked = rankPathCandidates(candidates, 'needle')
+  assert.equal(ranked[0]?.path, 'needle',
+    `the late exact match must win the ranked presentation set: ${JSON.stringify(ranked)}`)
+  assert.equal(ranked.length, 50, 'the presentation cap stays the existing 50')
+})
+
+test('null pins the bounded fallback: no finder is probed and the scan answers', async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
+  const cwd = life.tempDir('dsh-client-null-')
+  mkdirSync(join(cwd, 'src'))
+  writeFileSync(join(cwd, 'src', 'main.ts'), 'x')
+  writeFileSync(join(cwd, '.env'), 'x')
+  mkdirSync(join(cwd, '.git'))
+  writeFileSync(join(cwd, '.git', 'config'), 'x')
+  const driver = new ClientLocalDiscoveryDriver(null)
+  assert.equal(await driver.find(cwd, 'main', abort), null, 'a null pin forces the fallback')
+  const listing = await discoverForQuery(resolvePathQuery('', cwd, ENV), driver, abort)
+  assert.ok(listing.some(candidate => candidate.path === 'src' && candidate.kind === 'directory'))
+  assert.ok(listing.some(candidate => candidate.path === '.env'), 'a hidden file stays a candidate')
+  assert.ok(!listing.some(candidate => candidate.path === '.git'), '.git must never be listed')
+  const nested = await discoverForQuery(resolvePathQuery('main', cwd, ENV), driver, abort)
+  assert.ok(nested.some(candidate => candidate.path === 'src/main.ts'), 'the bounded subtree scan finds nested files')
+})
+
+test('the finder preserves UTF-8 and whitespace, classifies symlinks and excludes .git', async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
+  const cwd = life.tempDir('dsh-client-parse-')
+  mkdirSync(join(cwd, 'real'))
+  symlinkSync(join(cwd, 'real'), join(cwd, 'needle-link'))
+  const nul = fakeFinder(life, `printf '%s\\0' './ leading  大文件\nneedle.txt' './.git/needle' './needle-link'`)
+  // Parsing and classification have no timing contract; budget tests own that separately.
+  const nulCandidates = await new ClientLocalDiscoveryDriver(nul.path, undefined, () => 0).find(cwd, 'needle', abort)
+  assert.ok(nulCandidates !== null)
+  assert.deepEqual(new Set(nulCandidates), new Set([
+    { path: ' leading  大文件\nneedle.txt', kind: 'file' },
+    { path: 'needle-link', kind: 'directory' },
+  ]))
+  // A fake/older finder that ignores --print0 is accepted through the newline fallback.
+  const lines = fakeFinder(life, `printf 'a-t.txt\\nmy t-file.txt\\n'`)
+  const lineCandidates = await new ClientLocalDiscoveryDriver(lines.path, undefined, () => 0).find(cwd, 't', abort)
+  assert.deepEqual(lineCandidates?.map(candidate => candidate.path), ['a-t.txt', 'my t-file.txt'])
+})
+
+test('a non-zero finder exit discards its partial matches and the bounded fallback answers', async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
+  const cwd = life.tempDir('dsh-client-nonzero-')
+  writeFileSync(join(cwd, 'fallback-needle.txt'), 'x')
+  const finder = fakeFinder(life, `printf '%s\\0' 'fake-only-needle.txt'; exit 3`)
+  const driver = new ClientLocalDiscoveryDriver(finder.path)
+  const candidates = await discoverForQuery(resolvePathQuery('needle', cwd, ENV), driver, abort)
+  const paths = candidates.map(candidate => candidate.path)
+  assert.ok(paths.includes('fallback-needle.txt'), `the bounded fallback answers: ${JSON.stringify(paths)}`)
+  assert.ok(!paths.includes('fake-only-needle.txt'), 'a failed finder contributes no partial match')
+})
+
+test('a truncated --print0 record is a finder failure, never a partial success', async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
+  const cwd = life.tempDir('dsh-client-truncated-')
+  writeFileSync(join(cwd, 'fallback-needle.txt'), 'x')
+  // One terminated record then an unterminated tail: the run was cut off.
+  const finder = fakeFinder(life, `printf '%s\\0' 'fake-only-needle.txt'; printf '%s' 'partial-needle'`)
+  const driver = new ClientLocalDiscoveryDriver(finder.path)
+  const candidates = await discoverForQuery(resolvePathQuery('needle', cwd, ENV), driver, abort)
+  const paths = candidates.map(candidate => candidate.path)
+  assert.ok(paths.includes('fallback-needle.txt'), `the bounded fallback answers: ${JSON.stringify(paths)}`)
+  assert.ok(!paths.includes('fake-only-needle.txt') && !paths.includes('partial-needle'),
+    'a cut-off finder stream is a failure, never a partial success')
+})
+
+test('an unterminated record over the IO bound is a finder failure with the fallback answer', async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
+  const cwd = life.tempDir('dsh-client-overbound-')
+  writeFileSync(join(cwd, 'fallback-needle.txt'), 'x')
+  // 70000 NUL-free code units exceed the 65_536 guard: the child is killed and
+  // the run fails instead of accumulating an unbounded candidate string.
+  const finder = fakeFinder(life, `dd if=/dev/zero bs=70000 count=1 2>/dev/null | tr '\\0' 'a'`)
+  const driver = new ClientLocalDiscoveryDriver(finder.path)
+  const candidates = await discoverForQuery(resolvePathQuery('needle', cwd, ENV), driver, abort)
+  assert.ok(candidates.some(candidate => candidate.path === 'fallback-needle.txt'),
+    `the bounded fallback answers after the guard trips: ${JSON.stringify(candidates.map(candidate => candidate.path))}`)
+})
+
+test('a single terminated record over the IO bound is a finder failure with the fallback answer', async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
+  const cwd = life.tempDir('dsh-client-overbound-terminated-')
+  writeFileSync(join(cwd, 'fallback-needle.txt'), 'x')
+  // One NUL-terminated record longer than the guard: the completion and its
+  // NUL arrive inside the same chunk, so only the completed-record check can
+  // catch it. The run fails and the bounded fallback answers.
+  const finder = scriptedFinder(life, ['x'.repeat(65_600)])
+  const driver = new ClientLocalDiscoveryDriver(finder.path)
+  const candidates = await discoverForQuery(resolvePathQuery('needle', cwd, ENV), driver, abort)
+  const paths = candidates.map(candidate => candidate.path)
+  assert.ok(paths.includes('fallback-needle.txt'),
+    `the bounded fallback answers after the guard trips: ${JSON.stringify(paths)}`)
+  assert.ok(!paths.some(path => path.length > 65_536),
+    'the over-bound record never surfaces as a candidate')
+})
+
+test('a finder run over the wall budget is a failure: the bounded fallback answers, never a partial result', async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
+  const cwd = life.tempDir('dsh-client-budget-')
+  writeFileSync(join(cwd, 'fallback-needle.txt'), 'x')
+  // A finder that never finishes inside the budget (amendment D4): the run is
+  // killed and settles as a FAILURE, so the existing bounded fallback answers
+  // and no streamed partial candidate is presented as success. A short
+  // injected budget keeps the test fast and deterministic (sleep 5 >> 50ms).
+  const finder = fakeFinder(life, `printf '%s\\0' 'finder-only-needle.txt'; exec sleep 5`)
+  const driver = new ClientLocalDiscoveryDriver(finder.path, 50)
+  const candidates = await discoverForQuery(resolvePathQuery('needle', cwd, ENV), driver, abort)
+  const paths = candidates.map(candidate => candidate.path)
+  assert.ok(paths.includes('fallback-needle.txt'),
+    `the bounded fallback answers after the budget: ${JSON.stringify(paths)}`)
+  assert.ok(!paths.includes('finder-only-needle.txt'),
+    'a killed finder contributes no partial match')
+})
+
+test('a record burst crossing its processing deadline discards the partial finder result', async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
+  const cwd = life.tempDir('dsh-client-budget-burst-')
+  writeFileSync(join(cwd, 'fallback-needle.txt'), 'x')
+  const records = Array.from({ length: 128 }, (_, index) => 'nested/needle-' + index)
+  const finder = fakeFinder(life, "printf '%s\\0' " + records.join(' ') + '; exec sleep 5')
+  let calls = 0
+  // Keep the child open: the close handler cannot supply the deadline proof.
+  // The first call sets the deadline; the next per-record check crosses it.
+  const driver = new ClientLocalDiscoveryDriver(finder.path, 500, () => ++calls === 1 ? 0 : 501)
+  const controller = new AbortController()
+  let result: Awaited<ReturnType<typeof discoverForQuery>> | undefined
+  const pending = discoverForQuery(resolvePathQuery('needle', cwd, ENV), driver, controller.signal)
+    .then(value => { result = value })
+  try {
+    await vi.waitFor(() => assert.deepEqual(result, [{ path: 'fallback-needle.txt', kind: 'file' }]),
+      { timeout: 2000 })
+  } finally {
+    controller.abort()
+    await pending
+  }
+})
+
+test('an active finder abort cancels without fallback or late results', async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
+  const cwd = life.tempDir('dsh-client-budget-abort-')
+  writeFileSync(join(cwd, 'visible.txt'), 'x')
+  const ready = join(cwd, 'finder-ready')
+  const finder = fakeFinder(life, 'touch ' + JSON.stringify(ready) + '; exec sleep 5')
+  const driver = new ClientLocalDiscoveryDriver(finder.path, 5000)
+  const controller = new AbortController()
+  const pending = discoverForQuery(resolvePathQuery('visible', cwd, ENV), driver, controller.signal)
+  try {
+    await vi.waitFor(() => assert.ok(existsSync(ready)), { timeout: 2000 })
+  } finally {
+    controller.abort()
+    assert.deepEqual(await pending, [])
+  }
+  assert.deepEqual(await discoverForQuery(resolvePathQuery('', cwd, ENV), new ClientLocalDiscoveryDriver(null), controller.signal), [])
+})
+
+test('a NUL-free run that crosses the budget inside finish() is a failure, never a partial success', async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
+  const cwd = life.tempDir('dsh-client-budget-newline-')
+  writeFileSync(join(cwd, 'fallback-needle.txt'), 'x')
+  // Decisive RFL-005 witness: the finder closes WHILE THE BUDGET IS STILL
+  // OPEN, and the clock crosses the deadline only while finish() synchronously
+  // classifies its NUL-free records. An injected clock makes the timing exact:
+  // without the post-finish deadline re-check the run would publish its
+  // partial collector as success. The fake finder exits immediately; the
+  // imported real adapter owns the whole close → finish → settle path.
+  const finder = fakeFinder(life,
+    `printf 'needle-one\\nneedle-two\\nneedle-three\\n'`)
+  // The injected clock establishes the deadline (call 1) and is still inside
+  // budget at the close handler's pre-finish check (call 2: 100 < 100+500).
+  // `finish()` emits its newline records synchronously WITHOUT calling the
+  // clock; the third call is the post-finish check, which sees an over-budget
+  // time (1000 >= 600) and is the ONLY decision point that can fail this run.
+  // Removing that check makes this test fail with the finder's partial
+  // records published as a successful answer.
+  let calls = 0
+  const scriptedNow = (): number => {
+    calls += 1
+    return calls <= 2 ? 100 : 1000
+  }
+  const driver = new ClientLocalDiscoveryDriver(finder.path, 500, scriptedNow)
+  const candidates = await discoverForQuery(resolvePathQuery('needle', cwd, ENV), driver, abort)
+  const paths = candidates.map(candidate => candidate.path)
+  assert.ok(paths.includes('fallback-needle.txt'),
+    `the bounded fallback answers after the finish() budget crossing: ${JSON.stringify(paths)}`)
+  assert.ok(!paths.some(path => path.startsWith('needle-')),
+    'the over-budget newline run contributes no partial match')
+})
+
+test('a successful finder with no matches is a valid empty result, never a fallback scan', async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
+  const cwd = life.tempDir('dsh-client-empty-')
+  mkdirSync(join(cwd, 'sub'))
+  writeFileSync(join(cwd, 'sub', 'needle.txt'), 'x')
+  // A no-op fake finder exits 0 with no output: the finder's answer is
+  // authoritative, so the bounded subtree scan must not fabricate a candidate.
+  const finder = fakeFinder(life, ':')
+  const driver = new ClientLocalDiscoveryDriver(finder.path)
+  assert.deepEqual(await discoverForQuery(resolvePathQuery('needle', cwd, ENV), driver, abort), [],
+    'a valid empty finder result does not rescan the tree')
+})
+
+test('symlink facts: a symlinked directory is a candidate but is never descended, at the root or below', async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
+  const cwd = life.tempDir('dsh-client-symlink-')
+  mkdirSync(join(cwd, 'real'))
+  writeFileSync(join(cwd, 'real', 'inside.ts'), 'x')
+  symlinkSync('real', join(cwd, 'linkdir'))
+  mkdirSync(join(cwd, 'dir'))
+  symlinkSync(join('..', 'real'), join(cwd, 'dir', 'nested-link'))
+  // A link that points OUTSIDE the scan root must not widen the traversal. The
+  // target is a lifecycle-owned directory (`tempDir` creates directly under
+  // `os.tmpdir()`, so `join(cwd, '..')` would be a shared, never-cleaned path).
+  const outside = life.tempDir('dsh-client-symlink-outside-')
+  writeFileSync(join(outside, 'outside.ts'), 'x')
+  symlinkSync(outside, join(cwd, 'escape'))
+  const driver = new ClientLocalDiscoveryDriver(null)
+  // The adapter reports the FACT (a symlink to a directory IS a directory
+  // candidate) and whether the neutral policy may descend it.
+  const root = await driver.listDirectory(cwd, '', abort)
+  assert.ok(root !== null)
+  assert.deepEqual(root.find(entry => entry.name === 'linkdir'),
+    { name: 'linkdir', kind: 'directory', descendable: false })
+  assert.deepEqual(root.find(entry => entry.name === 'real'),
+    { name: 'real', kind: 'directory', descendable: true })
+  assert.deepEqual(root.find(entry => entry.name === 'escape'),
+    { name: 'escape', kind: 'directory', descendable: false })
+  // Fuzzy: the symlink stays a DIRECTORY candidate (a `@linkdir/` accept still
+  // continues into the link), while its target's children are never enumerated —
+  // at the search root and below it alike (the pre-TS8-A root pass used
+  // Dirent.isDirectory(), which is false for a symlink, so it never descended
+  // one either).
+  const hits = await discoverForQuery(resolvePathQuery('inside', cwd, ENV), driver, abort)
+  const paths = hits.map(candidate => candidate.path)
+  assert.ok(paths.includes('real/inside.ts'), `the real directory is traversed: ${JSON.stringify(paths)}`)
+  assert.ok(paths.includes('linkdir'), `the root symlink is still a directory candidate: ${JSON.stringify(paths)}`)
+  assert.ok(paths.includes('dir/nested-link'), `the deeper symlink is still a candidate: ${JSON.stringify(paths)}`)
+  assert.ok(!paths.includes('linkdir/inside.ts'), `a root symlinked directory must not be descended: ${JSON.stringify(paths)}`)
+  assert.ok(!paths.includes('dir/nested-link/inside.ts'), `a below-root symlinked directory must not be descended: ${JSON.stringify(paths)}`)
+  assert.ok(!paths.some(path => path.startsWith('escape/')), `a symlink must not widen the scan outside the root: ${JSON.stringify(paths)}`)
+})
+
+test('root direct children stay complete over a bounded deep fallback', async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
+  const cwd = life.tempDir('dsh-client-large-')
+  mkdirSync(join(cwd, 'src'))
+  writeFileSync(join(cwd, 'src', 'wanted.ts'), 'x')
+  const filler = join(cwd, 'filler')
+  mkdirSync(filler)
+  for (let index = 0; index < MAX_FALLBACK_SCAN + 40; index += 1) {
+    writeFileSync(join(filler, `f-${index}.txt`), 'x')
+  }
+  const driver = new ClientLocalDiscoveryDriver(null)
+  // The root's direct children are outside the traversal bound, so a
+  // root-level `src` is found even though the workspace holds more entries
+  // than the fallback may descend.
+  //
+  // `discoverForQuery` returns the raw traversal set for an unscoped query (the
+  // ranking/filtering happens in the consumer), so the bound is directly
+  // observable: the two root children (never capped) plus EXACTLY
+  // MAX_FALLBACK_SCAN descended entries — the 40 surplus filler entries are
+  // never enumerated. Which directory supplies the descended entries depends on
+  // the filesystem's readdir order, so the assertion is on the deep total.
+  const scanned = await discoverForQuery(resolvePathQuery('zzz-nothing-matches', cwd, ENV), driver, abort)
+  const paths = scanned.map(candidate => candidate.path)
+  assert.ok(paths.includes('src'), `the root-level directory survives the bound: ${JSON.stringify(paths.slice(0, 4))}`)
+  assert.equal(scanned.length, MAX_FALLBACK_SCAN + 2, 'root children + the bounded deep traversal only')
+  assert.equal(scanned.filter(candidate => candidate.path.includes('/')).length, MAX_FALLBACK_SCAN,
+    'the deep traversal stops exactly at the bound')
+  // A scoped listing of that directory is never a whole-tree scan.
+  const children = await discoverForQuery(resolvePathQuery('src/', cwd, ENV), driver, abort)
+  assert.deepEqual(children.map(candidate => candidate.path), ['wanted.ts'])
+})

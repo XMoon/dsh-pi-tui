@@ -1271,7 +1271,7 @@ function fillUnreachedCases(report) {
 //
 // The WHOLE structural audit of one settled controlled program, as a pure
 // function of its trace so the real judging code can be replayed against
-// synthetic traces (test/tooling/macos-cua-trace-audit.test.mjs) instead of
+// synthetic traces (test/tooling/macos-cua-trace-audit.vitest.mjs) instead of
 // only being exercised by whatever a model happened to emit. Two async facts
 // are injected because they come from the live event stream: the JSON payload
 // of a dispatch result, and the settlement of the FINAL segment's own typeText.
@@ -2330,7 +2330,7 @@ async function main() {
   // The packaged INPUT is qualified before any host-level prerequisite: an
   // invalid tarball must be refused before a Host, helper, tmux server or even
   // the macOS account preflight can have a side effect. The input policy test
-  // (test/tooling/macos-cua-parity.test.mjs) depends on this ordering.
+  // (test/tooling/macos-cua-parity.vitest.mjs) depends on this ordering.
   let candidate
   try {
     candidate = inspectSplitCandidate(args.candidate)
@@ -2559,7 +2559,7 @@ async function main() {
 
 try {
   // Importing this module must not start a qualification: the trace audit is
-  // replayed directly by test/tooling/macos-cua-trace-audit.test.mjs.
+  // replayed directly by test/tooling/macos-cua-trace-audit.vitest.mjs.
   if (process.argv[1] !== undefined && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
     await main()
   }

@@ -33,6 +33,7 @@ import {
   readProcessStarttime,
   type LocalScope,
   type LocalScopeIdentity,
+  type ProfileScopeIdentity,
 } from './local-scope.ts'
 import {
   readKernelProcess,
@@ -43,7 +44,7 @@ import {
   type Win32KernelProcessIdentity,
 } from '../../runtime/native-process/identity.ts'
 import { win32PrivateFileStatus } from '../../runtime/native-process/win32.ts'
-import { spawnHostCandidate, startManagedHostCandidate } from './local-host-manager.ts'
+import { spawnHostCandidate, startManagedHostCandidate, type HostStartOptions } from './local-host-manager.ts'
 
 /** Registry file name inside the private scope directory. */
 const REGISTRY_FILE = 'instance.json'
@@ -129,14 +130,7 @@ export interface VerifiedLocalHost {
 }
 
 /** Options for one bounded local Host ensure. */
-export interface EnsureLocalHostOptions {
-  readonly scope: LocalScopeIdentity
-  /** Installed `dist/local-host.mjs` of this same package. */
-  readonly hostEntryPath: string
-  /** Installed `@deepseek-ai/dsh/package.json` anchor. */
-  readonly dshAnchor: string
-  /** Installed profile name. */
-  readonly profile: string
+export type EnsureLocalHostOptions = HostStartOptions & {
   /**
    * Client-handoff expectation: this Client must attach to THIS authenticated
    * Host instance and never spawn or replace a Host. The ordinary ensure path
@@ -146,15 +140,6 @@ export interface EnsureLocalHostOptions {
   /** The caller's startup/lifecycle cancellation. A cancelled ensure never
    *  commits an authentication result and never signals a Host. */
   readonly signal?: AbortSignal
-  /**
-   * How a cold Client with no reusable Host asks for the Host to be started.
-   * `undefined` is the internal detached process spawn (qualification/peer/
-   * manual/reexec paths). `public` is the public daemon path: an installed,
-   * manager-loaded profile unit is started through systemd; with no installed
-   * unit the basic detached Host starts immediately and the user manager is
-   * never probed. It never changes the wire, business or readiness semantics.
-   */
-  readonly hostStartPolicy?: 'public' | 'public-managed'
 }
 
 /** Exact Linux registry keys; unknown fields are rejected, not ignored. */
@@ -624,9 +609,9 @@ export function assertHostPublicationIdentity(record: LocalInstanceRecord, scope
  * `undefined` for a missing file; every unreadable or malformed file is a hard
  * failure.
  */
-function readPrivateJsonFile(path: string, maxBytes: number, label: string): unknown | undefined {
+function readPrivateJsonFile(path: string, maxBytes: number, label: string, dshAnchor?: string): unknown | undefined {
   if (process.platform === 'win32') {
-    const status = win32PrivateFileStatus(path)
+    const status = win32PrivateFileStatus(path, dshAnchor)
     if (status === 'missing') return undefined
     if (status !== 'private') {
       throw new LocalScopeError('LOCAL_FILE_UNSAFE', `local discovery: ${label} must be a private regular file`)
@@ -677,15 +662,15 @@ function readPrivateJsonFile(path: string, maxBytes: number, label: string): unk
  * Strictly read `<scope>/instance.json`. The record is an unauthenticated
  * candidate only; this function performs no liveness or build decision.
  */
-export function readLocalRecord(scope: LocalDiscoveryScope): LocalInstanceRecord | undefined {
-  const value = readPrivateJsonFile(join(scope.dir, REGISTRY_FILE), MAX_REGISTRY_BYTES, 'instance.json')
+export function readLocalRecord(scope: Pick<ProfileScopeIdentity, 'dir' | 'scopeId' | 'profileRealpath'>, dshAnchor?: string): LocalInstanceRecord | undefined {
+  const value = readPrivateJsonFile(join(scope.dir, REGISTRY_FILE), MAX_REGISTRY_BYTES, 'instance.json', dshAnchor)
   if (value === undefined) return undefined
   return parseRecord(value, scope)
 }
 
 /** Strictly read `<scope>/launch.json` after its registry candidate matched. */
-export function readLaunchMaterial(scope: Pick<LocalScopeIdentity, 'dir'>, record: LocalInstanceRecord): LocalLaunchMaterial {
-  const value = readPrivateJsonFile(join(scope.dir, LAUNCH_FILE), MAX_LAUNCH_BYTES, 'launch.json')
+export function readLaunchMaterial(scope: Pick<ProfileScopeIdentity, 'dir'>, record: LocalInstanceRecord, dshAnchor?: string): LocalLaunchMaterial {
+  const value = readPrivateJsonFile(join(scope.dir, LAUNCH_FILE), MAX_LAUNCH_BYTES, 'launch.json', dshAnchor)
   if (value === undefined) {
     throw new LocalScopeError('LOCAL_FILE_UNSAFE', 'local discovery: instance.json has no matching launch.json')
   }
@@ -726,8 +711,9 @@ function assertConnectUrl(connectUrl: string, record: LocalInstanceRecord): void
 
 /**
  * Liveness is a negative selection fact, never readiness. A missing
- * `/proc/<pid>/stat` (ENOENT) is a definite dead PID; an unreadable or
- * malformed file is UNKNOWN and is a hard failure, never permission to spawn.
+ * `/proc/<pid>/stat` (ENOENT) or a reaped process's stat read (ESRCH) proves
+ * absence; other unreadable or malformed data is UNKNOWN and is a hard
+ * failure, never permission to spawn.
  * `procRoot` exists only so the fail-closed classification is testable.
  */
 export function inspectHostProcess(
@@ -753,7 +739,8 @@ export function inspectHostProcess(
   try {
     stat = readFileSync(join(procRoot, String(record.hostPid), 'stat'), 'utf8')
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return 'dead'
+    const code = (error as NodeJS.ErrnoException).code
+    if (code === 'ENOENT' || code === 'ESRCH') return 'dead'
     throw new LocalScopeError(
       'PROCESS_STARTTIME_UNAVAILABLE',
       `local discovery: /proc/${String(record.hostPid)}/stat is not readable`,
@@ -975,14 +962,15 @@ export function readHostProcessIdentity(pid: number = process.pid): HostProcessI
  */
 export async function authenticateLocalHost(
   record: LocalInstanceRecord,
-  scope: Pick<LocalScopeIdentity, 'dir'>,
+  scope: Pick<ProfileScopeIdentity, 'dir'>,
   signal?: AbortSignal,
+  dshAnchor?: string,
 ): Promise<VerifiedLocalHost> {
-  const launch = readLaunchMaterial(scope, record)
+  const launch = readLaunchMaterial(scope, record, dshAnchor)
   const cookie = await connectForCookie(record, launch, signal)
   const identity = await readAuthenticatedIdentity(record, cookie, signal)
   signal?.throwIfAborted()
-  assertRecordedHostKernelIdentityCurrent(identity)
+  assertRecordedHostKernelIdentityCurrent(identity, pid => readKernelProcess(pid, dshAnchor))
   return { record, cookie, identity }
 }
 
@@ -1029,7 +1017,9 @@ export async function ensureLocalHost(options: EnsureLocalHostOptions): Promise<
   // no owned LaunchAgent is installed and otherwise starts through it. A direct
   // startPublicHostCandidate call here would reject Darwin before any Host
   // could be spawned.
-  const spawnFailure = options.hostStartPolicy === 'public' || options.hostStartPolicy === 'public-managed'
+  const spawnFailure = options.hostStartPolicy === 'public'
+    || options.hostStartPolicy === 'public-managed'
+    || options.requiredNativeTarget !== undefined
     ? await startManagedHostCandidate(options)
     : spawnHostCandidate(options)
   const deadline = Date.now() + REGISTRY_WAIT_TIMEOUT_MS

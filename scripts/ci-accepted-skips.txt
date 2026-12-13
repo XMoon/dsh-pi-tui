@@ -2,7 +2,7 @@
 #
 # One regular expression per line, matched against the reason a case states
 # for not running. A skip whose reason matches NONE of these FAILS the
-# aggregate, and so does a skip that states no reason at all.
+# Product run, and so does a skip that states no reason at all.
 #
 # This is a QUALIFICATION BOUNDARY, not a measurement: it says which reasons
 # are legitimate in this environment. It carries no count, and it does not
@@ -58,3 +58,8 @@ the launchd public-start route requires macOS
 the native launchd lifecycle requires macOS
 the launchd manager uses the macOS native plist decoder
 the native plist decoder is macOS-only
+
+# Native thread naming uses pthread_setname_np on Darwin and
+# SetThreadDescription on Windows. Neither platform API can run on the
+# Linux product runner; actual native readback remains platform qualification.
+^native thread naming requires macOS or Windows$

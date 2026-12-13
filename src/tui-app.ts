@@ -2,7 +2,7 @@
  * The dsh-pi-tui application core: the interactive surface over the pi-tui
  * framework. The terminal is injected so tests can drive a headless
  * virtual terminal (@xterm/headless) instead of a real TTY; the process
- * entry point (startProcessTui) supplies ProcessTerminal.
+ * entry point (`createProcessTui`) supplies ProcessTerminal.
  *
  * Surface layout (regular mode): header (todo status), message transcript,
  * editor, footer status line. Fullscreen mode renders the same component
@@ -42,7 +42,6 @@ import {
   stripTerminalSequences,
   truncateToWidth,
   visibleWidth,
-  wrapTextWithAnsi,
   type Component,
   type Focusable,
   isFocusable,
@@ -63,7 +62,14 @@ import {
   dispatchMouseEvent,
   type AltScreenSearchMatch,
   type AltScreenSearchSegment,
+  type RowSelectionMeta,
+  wrapTextWithAnsiWithSelection,
 } from '@xmoon76/pi-tui'
+import {
+  layoutSelectionRowsForText,
+  legacySelectionRowsForText,
+  prefixedSelectionRows,
+} from './tui/components/transcript/selection-provenance.ts'
 import {
   SearchablePicker,
   type SearchablePickerTruncatePrimaryContext,
@@ -86,6 +92,8 @@ import {
 import { runSyncDisposalSteps, runSyncDisposalStepsWithPrimary } from './runtime/process/disposal.ts'
 import { Frame, FocusForwardingFrame, ResponsiveOverlayFrame, type ResponsiveOverlayGeometry } from './tui/components/frame.ts'
 import { ExitChoicePanel } from './tui/interaction/exit-choice.ts'
+import { BackendOnboardingPanel, type BackendOnboardingOptions, type BackendOnboardingStage } from './tui/interaction/backend-onboarding.ts'
+import type { DaemonSetupCapability, DaemonSetupConfirm } from './tui/presentation/daemon-setup.ts'
 import type { ExitChoiceModel } from './app/surface/exit-choice.ts'
 import type { ExitSessionActivity } from './domain/command/policy.ts'
 import { DockQueue, type DockQueueModel } from './tui/queue/dock-queue.ts'
@@ -170,7 +178,7 @@ import {
 import { darkColors, detectThemeFromBackground, lightColors, type ColorPalette } from './domain/display/theme.ts'
 import { detectThemeFromColorFgBg, themeOptOut } from './client/theme/environment.ts'
 import { isDiffResult, summarizeDiffs } from './tui/transcript/diff-projection.ts'
-import { renderDiffLines, renderDiffView } from './tui/components/transcript/diff.ts'
+import { renderDiffLines, renderDiffView, renderDiffViewRows } from './tui/components/transcript/diff.ts'
 import { ENABLE_FOCUS_REPORTING, isFocusReport } from './tui/notification/terminal-focus.ts'
 import { TaskBrowserPanel } from './tui/panels/task-panel.ts'
 import { planTaskQuickLayout, TaskQuickAccessory } from './tui/panels/task-quick-accessory.ts'
@@ -194,6 +202,7 @@ import type {
   SessionBrowserSubject,
   SessionInspectorSelection,
 } from './app/command/session-browser-presentation.ts'
+import { SESSION_ARCHIVE_ANSWER_REFUSED_NOTICE } from './app/command/session-archive-action.ts'
 import type { WorkspaceFactsFrame } from './runtime/session-workspace-facts-port.ts'
 import type { SessionMarkdownReadResult } from './runtime/session-markdown-port.ts'
 import type { ScheduleIntent, ScheduleWorkspaceSnapshot } from './app/schedule/presentation.ts'
@@ -600,6 +609,7 @@ function workflowStatusPill(status: WorkflowRunStatus): string {
     case 'cancelled':
     case 'interrupted': return color.warning(`[${status}]`)
   }
+
 }
 
 /** The Workflow member row mark: completed → success, running → primary,
@@ -992,10 +1002,12 @@ function preview(text: string, lines: number): string {
  * original no-body shape for an empty reasoning source. */
 function expandedThinkingTextComponent(safeBodyText: string | undefined, iconStyle: IconStyle): Text {
   const head = color.textDim(`${iconLead('thinking', iconStyle)}Thinking`)
-  const body = safeBodyText === undefined
-    ? ''
-    : safeBodyText.split('\n').map(line => `  ${line}`).join('\n')
-  return new Text([head, color.textDimItalic(body)].filter(line => line !== '').join('\n'), 0, 0)
+  const bodyLines = safeBodyText === undefined ? [] : safeBodyText.split('\n')
+  const plainLines = [head, ...bodyLines.map(line => `  ${line}`)]
+  const body = bodyLines.length === 0 ? '' : color.textDimItalic(plainLines.slice(1).join('\n'))
+  const text = body === '' ? head : `${head}\n${body}`
+  const prefixes = plainLines.map((_line, index) => (index === 0 ? 0 : 2))
+  return new Text(text, 0, 0, undefined, prefixedSelectionRows(plainLines, prefixes))
 }
 
 
@@ -1129,7 +1141,8 @@ class PendingUserComponent implements Component {
     )
     this.container = new Container()
     this.container.addChild(this.bubble)
-    this.container.addChild(new Text(color.textDim(`  ${pendingUserStatusText(row, running)}`), 0, 0))
+    const status = `  ${pendingUserStatusText(row, running)}`
+    this.container.addChild(new Text(color.textDim(status), 0, 0, undefined, layoutSelectionRowsForText(status)))
   }
 
   render(width: number): string[] {
@@ -1642,6 +1655,14 @@ export interface TuiQuestionStatus {
   /** Local progress to seed the flow with (reopening the SAME parked call). */
   initialDraft?: QuestionFlowDraft
   /**
+   * SB-3: the LIVE invocation's human-commit admission. Called in the SAME
+   * synchronous stack as this flow's `settled` latch, BEFORE any reentrant
+   * presentation callback. `false` refuses the human decision: the flow stays
+   * unsettled and the invocation ends through its own official lifetime —
+   * never a fabricated answer, never a Deny/answer on its behalf.
+   */
+  commit?: () => boolean
+  /**
    * The OFFICIAL Question's owning Session identity (presentation-only). A
    * plan-review inspection compares it with the CURRENT display subject before
    * locating a tool card, so a question of another Session can never navigate
@@ -2017,16 +2038,9 @@ export interface SettingsWorkspaceOpenOptions {
    * workspace is read-only and its edit verbs report that no writer exists.
    */
   readonly onCommit?: (request: SettingsWorkspaceCommitRequest) => Promise<SettingsWorkspaceCommitOutcome>
-  /**
-   * M6 UX PR2: the ONE explicit Profile service install, offered only after a
-   * verified `direct → daemon` transition in the SAME lease. The command layer
-   * owns the install task and settles exactly once with the control plane's own
-   * result; the app fences the settlement against THIS screen lease. Absent
-   * when the composition cannot prove the local capability.
-   */
-  readonly onBackendServiceInstall?: (
-    settle: (result: { readonly ok: boolean; readonly detail?: string }) => void,
-  ) => void
+  readonly daemonSetup?: DaemonSetupCapability
+  readonly onDaemonSetupConfirm?: DaemonSetupConfirm
+  readonly onContinueOnboarding?: (stage: BackendOnboardingStage) => boolean
   /**
    * The lazy factory of the ONE embedded Plugin Manager page hosted INSIDE this
    * Settings workspace (`Settings → Plugins`). The app owner supplies it from
@@ -2208,6 +2222,31 @@ export interface SessionWorkspaceOpenOptions {
   /** Session Workspace PR3: the ONE optional read-only Host directory browse
    *  seam. Installed on the panel ONLY when this open really carries it. */
   readonly onListDirectory?: SessionWorkspacePanelHost['onListDirectory']
+  /** SB-3: the ONE archive action owner behind the same-lease Actions page. */
+  readonly onArchiveSession?: SessionWorkspacePanelHost['onArchiveSession']
+  /** SB-3: the explicitly confirmed Stop-and-Archive follow-up. */
+  readonly archiveCurrentSupported?: SessionWorkspacePanelHost['archiveCurrentSupported']
+  readonly onConfirmArchiveStop?: SessionWorkspacePanelHost['onConfirmArchiveStop']
+  /** SB-3: restore one proven archived Session. */
+  readonly onUnarchiveSession?: SessionWorkspacePanelHost['onUnarchiveSession']
+  /** SB-4A: pin/unpin the exact painted Session through the ONE root owner. */
+  readonly onPinSession?: SessionWorkspacePanelHost['onPinSession']
+  readonly onUnpinSession?: SessionWorkspacePanelHost['onUnpinSession']
+  /** SB-4B: the ONE selected Rename owner behind the same-lease editor. */
+  readonly onRenameSession?: SessionWorkspacePanelHost['onRenameSession']
+  readonly onRenameAdmission?: SessionWorkspacePanelHost['onRenameAdmission']
+  /** SB-4C: the ONE publication-only selected Fork owner. */
+  readonly onForkSession?: SessionWorkspacePanelHost['onForkSession']
+  /** SB-3: copy the complete canonical Session id through the shared policy. */
+  readonly onCopySessionId?: SessionWorkspacePanelHost['onCopySessionId']
+  /** SB-5: the registered-Folder verbs behind the same-lease Folder Actions. */
+  readonly onRenameWorkspace?: SessionWorkspacePanelHost['onRenameWorkspace']
+  readonly onMoveWorkspace?: SessionWorkspacePanelHost['onMoveWorkspace']
+  readonly onRemoveWorkspace?: SessionWorkspacePanelHost['onRemoveWorkspace']
+  readonly workspaceMoveAnchor?: SessionWorkspacePanelHost['workspaceMoveAnchor']
+  readonly workspaceOrderPosition?: SessionWorkspacePanelHost['workspaceOrderPosition']
+  /** SB-3/SB-6: apply ONE Client-local view option (F4 View Options page). */
+  readonly onSetViewOption?: SessionWorkspacePanelHost['onSetViewOption']
   /** The physical lease's ONE close notification (user Esc, blocking-owner
    *  pre-emption or surface teardown). An owner-origin `close()` suppresses it. */
   readonly onClose: () => void
@@ -2514,7 +2553,7 @@ export interface TuiAppOptions {
   /**
    * Whether the injected terminal is Tern (`TERM_PROGRAM=tern`). A terminal
    * IDENTITY FACT read once by the process entry point
-   * ({@link startProcessTui}) — `src/tui/terminal/tern.ts` owns the single
+   * ({@link createProcessTui}) — `src/tui/terminal/tern.ts` owns the single
    * detection rule. Tern is the only terminal that receives the OSC 7 cwd
    * projection and the OSC 9;4 paused (`waiting_input`) refinement; every
    * other terminal — and every direct `new TuiApp(...)` construction — keeps
@@ -3939,6 +3978,7 @@ export class TuiApp {
     cancelLeader: () => this.keybindings.cancelLeader(),
     projectActivity: () => this.projectActivity(),
     requestRender: () => this.requestRender(),
+    notify: (message, kind) => this.notify(message, kind),
     terminalSize: () => ({ columns: this.terminal.columns, rows: this.terminal.rows }),
     mountApprovalFrame: (pending) => this.mountApprovalSeat(pending),
     releaseApprovalFrame: (pending) => this.releaseApprovalSeat(pending),
@@ -4300,6 +4340,10 @@ export class TuiApp {
     readonly epoch: number
     readonly drain: boolean
   } | undefined
+  private backendOnboardingOverlay: {
+    readonly component: BackendOnboardingPanel
+    close(): void
+  } | undefined
   private autoThemeFlightPromise: Promise<void> | undefined
   /** Whether the terminal's live scheme reports are being tracked. */
   private followingTerminalTheme = false
@@ -4498,7 +4542,7 @@ export class TuiApp {
   private readonly keybindingEditorPanels = new Set<Component>()
   /** M8: still-owned plugin overlay leases (closed by the final dispose —
    * plan §13.3: leases are generation-scoped). */
-  private readonly extensionOverlayLeases = new Set<import('./extension/public-types.ts').TuiOverlayHandle & { _remount(): void }>()
+  private readonly extensionOverlayLeases = new Set<import('./extension/public-types.ts').TuiOverlayHandle>()
   /** Phase 2: still-owned ADVANCED interactive overlay leases (closed by
    * the final dispose; re-mounted across fullscreen screen swaps). */
   private readonly advancedOverlayLeases = new Set<import('./extension/advanced-types.ts').AdvancedOverlayLease & { _remount(): void; _recompile(): void }>()
@@ -4546,9 +4590,7 @@ export class TuiApp {
   private unstableEscPresses: { at: number; revision: number }[] = []
   /** Phase 3: still-owned UNSTABLE mount leases (closed by the final
    * dispose; re-mounted across fullscreen screen swaps). */
-  private readonly unstableMountLeases = new Set<import('./extension/unstable-types.ts').UnstableMountLease & { _remount(): void }>()
-  /** Phase 3: the live UNSTABLE mount adapters (dropped on remount). */
-  private readonly unstableMountAdapters = new Set<import('./extension/internal/unstable-mount.ts').UnstableMountedComponentAdapter>()
+  private readonly unstableMountLeases = new Set<import('./extension/unstable-types.ts').UnstableMountLease>()
   /** Phase 3: the UNSTABLE mount lease id counter. */
   private unstableMountCounter = 0
   // M8: the overlay graph (handles/dependents) lives in the broker — the
@@ -5220,6 +5262,7 @@ export class TuiApp {
                 // no longer describes the viewport. No option may be confirmed
                 // until the next paint recomputes the real operability.
                 this.clientExitChoiceOverlay?.component.invalidateActions()
+                this.backendOnboardingOverlay?.component.invalidateActions()
                 this.syncSurfaceGeometry()
               }
               onResize()
@@ -7019,7 +7062,6 @@ export class TuiApp {
       // die with the surface; the plugin's dispose() runs).
       ...unstableLeases.map(lease => () => lease.close()),
       () => { this.unstableMountLeases.clear() },
-      () => { this.unstableMountAdapters.clear() },
       // Every lease close drops its own remount callback; drop any straggler
       // (history / model picker / preset picker) so no disposed surface keeps a
       // callback.
@@ -7443,6 +7485,14 @@ export class TuiApp {
       this.clearExitConfirmation()
       if (wasExitArmed && footerFramesWereCurrent && mouse !== undefined && !mouse.release && mouse.button === 0) {
         this.rebasePointerFrameAfterExitClear(mouse)
+      }
+      // A newly admitted Footer navigation press is not a continuation of
+      // text selection. Retire the fork's previous click history BEFORE its
+      // viewport listener classifies the press (including a prior blocked
+      // background click behind a modal). The actual press/release callbacks
+      // still own the gesture and re-prove admission.
+      if (mouse !== undefined && !mouse.release && mouse.button === 0) {
+        this.resolveFooterPress(mouse.x, mouse.y)?.screen.resetTextSelection()
       }
       return undefined
     }
@@ -8466,20 +8516,24 @@ export class TuiApp {
         }
         // Every other surface keeps the ONE transcript-detail master (plan
         // §43/§44). Ctrl+O collapses what it owns: the recent-turn master, the
-        // visible Work/cluster owners it controls (regular surface only), and
-        // any explicit long-user expansion; otherwise it turns the master ON
-        // and the derived recent-turn expansion applies consistently. The
+        // visible Work/cluster owners it controls (regular surface only), any
+        // explicit long-user expansion, and the temporary plan reveal (an
+        // explicit collapse must never leave the revealed plan card pinned
+        // open); otherwise it turns the master ON and the derived recent-turn
+        // expansion applies consistently. The
         // disclosure change is viewport-safe: following the live tail keeps
         // following it, and a historical position stays on the same semantic
         // row.
         if (this.transcriptDetailExpanded || this.hasVisibleExpandedUserDisclosure()
           || this.hasVisibleRegularMasterOwnedDisclosure()
+          || this.planRevealTarget() !== undefined
           || this.hasVisibleDeliveredFilesMasterDisclosure()) {
           this.mutateTranscriptDisclosure(() => {
             this.transcriptDetailExpanded = false
             this.clearUserDisclosureOverrides()
             this.clearRegularMasterOwnedDisclosures()
             this.clearDeliveredFilesMasterDisclosure()
+            this.revokePlanInspectionLease()
             if (this.searchTarget !== undefined && isUserMessageDisclosureCandidate(this.searchTarget.message)) {
               this.suppressSearchReveal()
             }
@@ -9111,26 +9165,6 @@ export class TuiApp {
     return this.recallSnapshot()
   }
 
-  /** HEADLESS-TEST HOOK: the number of positions the LAST recall reconcile
-   *  visited. Production never reads it; it exists so the frozen plan's O(100)
-   *  bound is pinned by a number instead of by the shape of the code. */
-  reconcileStepsForTest(): number {
-    if (this.historyRecall === undefined) {
-      throw new Error('the Split Client recall memory has no Direct scope reconcile to report')
-    }
-    return this.historyRecall.reconcileStepsForTest()
-  }
-
-  /** HEADLESS-TEST HOOK: the number of durable per-occurrence settlement facts
-   *  the open scope currently holds — it must stay bounded by the scope's own
-   *  occurrence cap, never by how many submissions the window saw. */
-  scopeFactCountForTest(): number {
-    if (this.historyRecall === undefined) {
-      throw new Error('the Split Client recall memory has no Direct scope facts to report')
-    }
-    return this.historyRecall.scopeFactCountForTest()
-  }
-
   /** Capture the source row and accepted display order at the submit gesture. */
   captureLocalShellPlacement(): UserShellPresentationPlacement {
     const acceptedOrder = ++this.localShellAcceptedOrder
@@ -9638,6 +9672,10 @@ export class TuiApp {
         follow: 'end',
         primary: true,
         scrollbar: 'auto',
+        // The ONE transcript view whose selection copies the logical displayed
+        // text (fork divergence X081). Every other ScrollView keeps the
+        // historical physical-row copy contract.
+        selectionCopy: 'logical',
       })
       // Scroll profiler (diagnostic): a scroll request opens a frame window
       // that closes at the next paint-snapshot commit, so coalesced frames
@@ -9889,6 +9927,7 @@ export class TuiApp {
     // Rebuild the projection for the NEW surface: the regular Ctrl+O
     // derived Focus reveal must not leak into fullscreen (and vice
     // versa) — the projection re-derives from the live surface context.
+    this.syncPlanReviewRevealToSurface()
     this.rebuildMessages()
     this.publishFocusSeat()
   }
@@ -10476,6 +10515,14 @@ export class TuiApp {
     // descriptor is deliberately treated as the same corpus.
     if (windowChanged) this.fullscreen?.resetTextSelection()
     this.messages = messages
+    if (this.planReviewRevealPending && this.fullscreen === undefined) {
+      const planState = this.activeQuestions
+      if (planState === undefined || !this.questionFlowIsLive(planState) || !planState.flow.isPlanReviewFlow()) {
+        this.planReviewRevealPending = false
+      } else {
+        this.revealPlanReviewCardOnRegular(planState, false)
+      }
+    }
     if (activities !== undefined) this.turnActivities = activities
     this.streamingToolPreviews = [...(streamingToolPreviews ?? [])]
     this.transcriptWindow = window
@@ -10601,11 +10648,6 @@ export class TuiApp {
     this.refreshSettingsWorkspaceFacts()
     this.requestRender()
     return { kind: 'applied', preset }
-  }
-
-  /** @deprecated Use setDisplayPreset; retained for existing headless callers. */
-  setFocusMode(enabled: boolean): DisplayPresetApplyResult {
-    return this.setDisplayPreset(enabled ? 'focus' : 'full')
   }
 
   /** Switch the structural icon palette at runtime (the /settings write
@@ -13365,7 +13407,7 @@ export class TuiApp {
         : truncateToWidth(` ${summary}`, remaining, '…')
       return color.textDim(`${headShown}${summaryShown}${tailShown}`)
     })
-    return new Text(lines.join('\n'), 0, 0)
+    return new Text(lines.join('\n'), 0, 0, undefined, layoutSelectionRowsForText(lines.join('\n')))
   }
 
   /** The presenter bridge for one collapsed Action source
@@ -15002,7 +15044,7 @@ export class TuiApp {
           this.messagesView.addChild(gutter)
           if (entry.truncatedMarker) {
             const marker = truncateToWidth(color.textMuted('  (output may be truncated)'), width, '…')
-            this.messagesView.addChild(new TranscriptGutterComponent(new Text(marker, 0, 0)))
+            this.messagesView.addChild(new TranscriptGutterComponent(new Text(marker, 0, 0, undefined, prefixedSelectionRows([marker], [2]))))
           }
           if (index < renderedBlocks.length - 1) {
             this.messagesView.addChild(new Spacer())
@@ -15026,7 +15068,8 @@ export class TuiApp {
     if (mount) {
       chromeHeight = 0
       if (this.transcriptWindowHint !== '') {
-        const hint = new TranscriptGutterComponent(new Text(color.textDim(this.transcriptWindowHint), 0, 0))
+        const hintText = color.textDim(this.transcriptWindowHint)
+        const hint = new TranscriptGutterComponent(new Text(hintText, 0, 0, undefined, layoutSelectionRowsForText(hintText)))
         this.messagesView.addChild(hint)
         chromeHeight += hint.render(this.terminal.columns).length
       }
@@ -15043,7 +15086,7 @@ export class TuiApp {
         const line = this.notifyKind === 'info'
           ? color.textDim(`ℹ ${noticeText}`)
           : color.error(`✗ ${noticeText}`)
-        const notice = new TranscriptGutterComponent(new Text(line, 0, 0))
+        const notice = new TranscriptGutterComponent(new Text(line, 0, 0, undefined, layoutSelectionRowsForText(line)))
         this.messagesView.addChild(notice)
         chromeHeight += notice.render(this.terminal.columns).length
       }
@@ -16373,31 +16416,36 @@ export class TuiApp {
    * truncated/dropped item, child-subject, command-mode, blocked owner) is
    * inert and never falls through to the transcript/todo ladder. */
   private beginFooterPress(x: number, y: number): boolean {
+    if (!this.isInertFooterClickCell(x, y)) return false
+    this.footerPressGesture = this.resolveFooterPress(x, y)
+    return true
+  }
+
+  /** Shared, read-only admission for the pre-viewport selection reset and
+   * the actual press callback. Only a current navigation target is eligible;
+   * neither a modal's own text nor ordinary transcript selection is reset. */
+  private resolveFooterPress(x: number, y: number): FooterPressGesture | undefined {
     const painted = this.footerPaintedProjection
-    if (painted === undefined) return false
-    if (this.fullscreen !== painted.screen || this.activeScreen !== painted.screen) return false
-    if (this.terminal.columns !== painted.columns || this.terminal.rows !== painted.termRows) return false
-    const inBox = y >= painted.top && y < painted.top + painted.height
-      && x >= painted.left && x < painted.left + painted.width
-    if (!inBox) return false
+    if (painted === undefined || !this.isInertFooterClickCell(x, y)) return undefined
     // A composition newer than the painted frame consumes the press without
     // starting a gesture: the press may never name a hit of a footer the
     // app has already replaced on its side.
     const pending = this.footerPendingProjection
-    if (pending === undefined || pending.revision !== painted.revision) return true
+    if (pending === undefined || pending.revision !== painted.revision) return undefined
     // Inside the painted footer box the press is CONSUMED even when no hit
     // applies: the footer is not a transcript surface.
-    if (painted.subjectKind !== 'main') return true
+    if (painted.subjectKind !== 'main') return undefined
     // The transcript-search box's passthrough exception belongs to transcript
     // inspection ONLY: any visible modal — search included — blocks footer
     // navigation, as does a non-capturing overlay actually painted here.
-    if (this.overlayBroker.hasVisibleModalOverlay()) return true
-    if (this.taskQuick.focused || this.optionalSeatOwnsKeyboard()) return true
-    if (this.overlayBroker.coversVisibleNonCapturingCell(x, y)) return true
+    if (this.activeQuestions !== undefined || this.approvals.isActive() || this.activeSaveLocation !== undefined) return undefined
+    if (this.overlayBroker.hasVisibleModalOverlay()) return undefined
+    if (this.taskQuick.focused || this.optionalSeatOwnsKeyboard()) return undefined
+    if (this.overlayBroker.coversVisibleNonCapturingCell(x, y)) return undefined
     const hit = painted.hits.find(candidate =>
       candidate.row === y && x >= candidate.startCol && x < candidate.endCol)
-    if (hit === undefined) return true
-    this.footerPressGesture = {
+    if (hit === undefined) return undefined
+    return {
       screen: painted.screen,
       compositionRevision: painted.revision,
       subjectKind: 'main',
@@ -16411,7 +16459,6 @@ export class TuiApp {
       columns: painted.columns,
       termRows: painted.termRows,
     }
-    return true
   }
 
   /** PR3: complete (or reject) the ONE footer press gesture. The gesture is
@@ -16433,7 +16480,7 @@ export class TuiApp {
     if (painted.subjectKind !== 'main') return
     if (this.statusStore.snapshot().view.subject.kind !== 'main') return
     if (this.taskQuick.focused || this.optionalSeatOwnsKeyboard()) return
-    if (this.activeQuestions !== undefined || this.approvals.isActive()) return
+    if (this.activeQuestions !== undefined || this.approvals.isActive() || this.activeSaveLocation !== undefined) return
     if (this.overlayBroker.hasVisibleModalOverlay()) return
     if (this.overlayBroker.coversVisibleNonCapturingCell(x, y)) return
     // The release must be the SAME cell of the SAME hit the press resolved.
@@ -18405,6 +18452,7 @@ export class TuiApp {
     // across the switch. The Job lease is normally released by its Task Runtime
     // owner; this is the ONE session-scoped choke point the hydration seam calls,
     // so both leases are released here.
+    this.closeBackendOnboarding()
     this.closeLeasedWorkspaces('session switch')
     this.clearFocusLiveHeightState()
     this.expandedOverride.clear()
@@ -18478,6 +18526,8 @@ export class TuiApp {
     // The one-shot plan inspection is session-scoped too: a switched-in
     // session must never inherit the old session's located card or its lease.
     this.planInspection = undefined
+    this.planReviewRegularReveal = false
+    this.planReviewRevealPending = false
     // The Workflow disclosure state, its seen-snapshots and its render-time
     // hit map are session-scoped too: a switched-in session must never
     // inherit the old session's run/phase choices or retain its messages.
@@ -19425,7 +19475,7 @@ export class TuiApp {
       handle = this.showOverlayOnHost(component, mountOptions, { remountable: true, remount })
     }
     mount()
-    const lease: import('./extension/public-types.ts').TuiOverlayHandle & { _remount(): void } = {
+    const lease: import('./extension/public-types.ts').TuiOverlayHandle = {
       close: () => {
         if (closed) return
         closed = true
@@ -19444,9 +19494,6 @@ export class TuiApp {
         if (closed) return
         handle?.setHidden(false)
       },
-      // Host-internal: re-create the raw projection on the CURRENT active
-      // screen after a fullscreen swap (the broker keeps the logical node).
-      _remount: () => { if (handle !== undefined) remount(handle) },
     }
     // The surface's dispose closes every still-owned lease: track it.
     this.extensionOverlayLeases.add(lease)
@@ -19742,21 +19789,18 @@ export class TuiApp {
       )
     const remount = (logical: OverlayHandle): void => {
       if (closed) return
-      if (adapter !== undefined) this.unstableMountAdapters.delete(adapter)
       const created = createAdapter()
       adapter = created
-      this.unstableMountAdapters.add(created)
       this.rebindOverlayRaw(logical, created, mountOptions)
     }
     const mount = (): void => {
       if (closed || handle !== undefined) return
       const created = createAdapter()
       adapter = created
-      this.unstableMountAdapters.add(created)
       handle = this.showOverlayOnHost(created, mountOptions, { remountable: true, remount })
     }
     mount()
-    const lease: import('./extension/unstable-types.ts').UnstableMountLease & { _remount(): void } = {
+    const lease: import('./extension/unstable-types.ts').UnstableMountLease = {
       id,
       get active() {
         return !closed
@@ -19781,7 +19825,6 @@ export class TuiApp {
         closed = true
         this.unstableMountLeases.delete(lease)
         if (adapter !== undefined) {
-          this.unstableMountAdapters.delete(adapter)
           adapter.dispose()
         }
         if (handle !== undefined) this.overlayRemounts.delete(handle)
@@ -19797,23 +19840,9 @@ export class TuiApp {
         if (closed) return
         handle?.setHidden(false)
       },
-      // Host-internal: re-create the raw projection on the CURRENT active
-      // screen after a fullscreen swap (the broker keeps the logical node).
-      _remount: () => { if (handle !== undefined) remount(handle) },
     }
     this.unstableMountLeases.add(lease)
     return lease
-  }
-
-  /** Phase 3 test hook: the number of still-owned UNSTABLE mount leases. */
-  ownedUnstableMountLeasesForTest(): number {
-    return this.unstableMountLeases.size
-  }
-
-  /** Phase 3 test hook: the number of live UNSTABLE mount adapters
-   * (asserts a fullscreen remount drops the old adapter). */
-  unstableMountAdaptersForTest(): number {
-    return this.unstableMountAdapters.size
   }
 
   /** Phase 2: the ADVANCED editor controls (plan §9) — direct semantic
@@ -22594,7 +22623,8 @@ export class TuiApp {
       if (message.interrupted) {
         const interrupted = new Container()
         interrupted.addChild(body)
-        interrupted.addChild(new Text(color.textDimItalic('  (interrupted)'), 0, 0))
+        const interruptedRow = color.textDimItalic('  (interrupted)')
+        interrupted.addChild(new Text(interruptedRow, 0, 0, undefined, layoutSelectionRowsForText(interruptedRow)))
         bodyWithStatus = interrupted
       }
       const withFiles = this.withDeliveredFiles(bodyWithStatus, message, expanded)
@@ -22663,7 +22693,8 @@ export class TuiApp {
         const icon = iconPrefix(message.icon ?? 'context-generic', this.iconStyle)
         const label = sanitizedPhysicalLine(message.label)
         if (expanded) {
-          row.addChild(new Text(color.textMuted(`${icon}Context injection ${label}`), 0, 0))
+          const injectionHead = color.textMuted(`${icon}Context injection ${label}`)
+          row.addChild(new Text(injectionHead, 0, 0, undefined, layoutSelectionRowsForText(injectionHead)))
           if (isPtcImageContext(message)) {
             // The producer's structured content is the ONE display authority
             // for an image-bearing PTC Context: text and images render in
@@ -22709,11 +22740,12 @@ export class TuiApp {
           // truncation uses the transcript CONTENT width (the gutter
           // contract), so the baked line fits the paint width exactly and
           // the row can never wrap.
-          row.addChild(new Text(truncateToWidth(
+          const foldedContext = truncateToWidth(
             color.textMuted(`${icon}Context injection ${label}${summary} (${this.expandHint(expandHint)} to expand)`),
             width,
             '…',
-          ), 0, 0))
+          )
+          row.addChild(new Text(foldedContext, 0, 0, undefined, legacySelectionRowsForText(foldedContext)))
         }
         return row
       }
@@ -22721,11 +22753,16 @@ export class TuiApp {
       const text = expanded
         ? `${color.textMuted('§')} ${color.textDim(unwrapped)}`
         : color.textMuted(`§ ${truncateToWidth(preview(unwrapped, 2), Math.max(1, width - 22), '…')} (${this.expandHint(expandHint)} to expand)`)
-      return new Text(text, 0, 0)
+      const rows = text.split('\n')
+      const prefixes = expanded
+        ? rows.map((_row, index) => (index === 0 ? 2 : 0))
+        : rows.map(() => 2)
+      return new Text(text, 0, 0, undefined, prefixedSelectionRows(rows, prefixes))
     }
     if (message.kind === 'summary') {
       // Windowing: turns older than the display window collapse to one line.
-      return new Text(color.textDim(sanitizeDisplayText(message.text)), 0, 0)
+      const summaryText = color.textDim(sanitizeDisplayText(message.text))
+      return new Text(summaryText, 0, 0)
     }
     if (message.kind === 'compaction') {
       // Compaction card (web CompactionItem parity): a title row with the
@@ -22760,9 +22797,12 @@ export class TuiApp {
         ? `Compacted ${message.items} history item${message.items === 1 ? '' : 's'} (~${message.tokens} tokens)`
         : ''
       const card = new Container()
-      card.addChild(new Text(title, 0, 0))
+      card.addChild(new Text(title, 0, 0, undefined, layoutSelectionRowsForText(title)))
       if (expanded) {
-        if (counts !== '') card.addChild(new Text(color.textDim(counts), 0, 0))
+        if (counts !== '') {
+          const countsText = color.textDim(counts)
+          card.addChild(new Text(countsText, 0, 0, undefined, layoutSelectionRowsForText(countsText)))
+        }
         if (message.text !== '') {
           card.addChild(new Markdown(sanitizeDisplayText(message.text), 0, 0, markdownTheme, undefined, HOST_MARKDOWN_OPTIONS))
         } else if (failed !== undefined && failed !== '') {
@@ -22848,14 +22888,16 @@ export class TuiApp {
         else this.searchSourceRegionsByMessage.delete(message)
       }
       if (expanded) {
-        card.addChild(new Text(`${headIdentity}${statusPart}`, 0, 0))
+        const commandHead = `${headIdentity}${statusPart}`
+        card.addChild(new Text(commandHead, 0, 0, undefined, layoutSelectionRowsForText(commandHead)))
         const body = outcomeText ?? ''
         if (body !== '') {
           const outcomeColor = message.outcome?.kind === 'error' ? color.error : undefined
           card.addChild(new Markdown(outcomeColor === undefined ? body : outcomeColor(body), 0, 0, markdownTheme, undefined, HOST_MARKDOWN_OPTIONS))
         }
       } else {
-        card.addChild(new Text(`${visibleIdentity}${visibleStatus}`, 0, 0))
+        const foldedCommandHead = `${visibleIdentity}${visibleStatus}`
+        card.addChild(new Text(foldedCommandHead, 0, 0, undefined, layoutSelectionRowsForText(foldedCommandHead)))
         if (outcomePreview !== undefined) {
           // A disclosure hint appears ONLY when content was actually cut
           // (more lines than the preview, or a width truncation) — a fully
@@ -22868,7 +22910,15 @@ export class TuiApp {
           const hint = truncated ? color.textDim(` (${this.expandHint(expandHint)} to expand)`) : ''
           const previewBudget = hint === '' ? width : Math.max(2, width - visibleWidth(hint))
           const preview = truncateToWidth(`  ${outcomeColor(outcomePreview)}`, previewBudget, '…')
-          card.addChild(new Text(truncateToWidth(`${preview}${hint}`, width, '…'), 0, 0))
+          const previewRow = truncateToWidth(`${preview}${hint}`, width, '…')
+          const previewEnd = Math.min(visibleWidth(previewRow), 2 + visibleWidth(outcomePreview))
+          card.addChild(new Text(previewRow, 0, 0, undefined, [{
+            kind: 'content',
+            spans: previewEnd > 2 ? [{ startCol: 2, endCol: previewEnd }] : [],
+            joinBefore: undefined,
+            owner: this,
+            row: 0,
+          }]))
         }
       }
       return card
@@ -22886,9 +22936,7 @@ export class TuiApp {
         : `Tool request not started · ${sanitizedPhysicalLine(toolTitle(message.name))}`
       card.addChild(new Text(color.error(truncateToWidth(identity, width, '…')), 0, 0))
       if (expanded && message.result !== '') {
-        for (const line of message.result.split('\n')) {
-          card.addChild(new Text(color.textDim(sanitizeDisplayText(line)), 0, 0))
-        }
+        this.addContiguousTextRows(card, message.result.split('\n').map(line => color.textDim(sanitizeDisplayText(line))))
       }
       return card
     }
@@ -22989,7 +23037,7 @@ export class TuiApp {
       // Action headers and payloads are live width-aware components; every
       // other host card keeps its existing Text path and cache behavior.
       card.addChild(action === undefined
-        ? new Text(expandedHead, 0, 0)
+        ? new Text(expandedHead, 0, 0, undefined, layoutSelectionRowsForText(expandedHead))
         : new CompactTextPreview(head, 1, ''))
       // An explicitly expanded card renders diff bodies in full; the
       // default recent-turn view caps them (kimi parity). The flag is
@@ -23036,6 +23084,11 @@ export class TuiApp {
         return card
       }
       const rows: string[] = []
+      const rowPrefixes: Array<{ prefix: number; kind: 'content' | 'layout' | 'legacy' }> = []
+      const pushRow = (text: string, prefix = 0, kind: 'content' | 'layout' | 'legacy' = 'content'): void => {
+        rows.push(text)
+        rowPrefixes.push({ prefix, kind })
+      }
       // The header already carries friendly summaries (todo counts, web
       // query/url via SUMMARY_KEYS, skill name via the first string arg),
       // so the folded preview only adds a tool identity when the header
@@ -23139,41 +23192,54 @@ export class TuiApp {
       if (callPreview?.kind === 'bash' && callPreview.command !== '') {
         // The command row owns the result preview's separate line (kimi
         // ShellExecution layout), so the head row carries no result text.
-        rows.push(truncateToWidth(`${head}${callHead}`, width, '…'))
+        pushRow(truncateToWidth(`${head}${callHead}`, width, '…'), 0, 'layout')
         const commandLines = sanitizeDisplayText(callPreview.command).split('\n')
         const shown = commandLines.slice(0, FOLDED_COMMAND_LINES)
         const prompt = color.shellMode('$ ')
         const indent = '  '
         const contentWidth = Math.max(1, width - visibleWidth(indent) - visibleWidth(prompt))
-        rows.push(`${indent}${prompt}${truncateToWidth(color.textDim(shown[0] ?? ''), contentWidth, '…')}`)
+        pushRow(`${indent}${prompt}${truncateToWidth(color.textDim(shown[0] ?? ''), contentWidth, '…')}`, visibleWidth(indent) + visibleWidth(prompt))
         for (const line of shown.slice(1)) {
-          rows.push(`${indent}${' '.repeat(visibleWidth(prompt))}${truncateToWidth(color.textDim(line), contentWidth, '…')}`)
+          pushRow(`${indent}${' '.repeat(visibleWidth(prompt))}${truncateToWidth(color.textDim(line), contentWidth, '…')}`, visibleWidth(indent) + visibleWidth(prompt))
         }
         if (commandLines.length > FOLDED_COMMAND_LINES) {
-          rows.push(color.textDim(`${indent}… ${commandLines.length - FOLDED_COMMAND_LINES} more command lines (${this.expandHint(expandHint)} to expand)`))
+          pushRow(color.textDim(`${indent}… ${commandLines.length - FOLDED_COMMAND_LINES} more command lines (${this.expandHint(expandHint)} to expand)`), 2)
         }
         // The result preview gets its own row so the command never shares a
         // line with output (kimi ShellExecution layout).
         if (resultPreview !== '') {
-          rows.push(color.textDim(`  ${resultPreview}`))
+          pushRow(color.textDim(`  ${resultPreview}`), 2)
         }
       } else if (diffBody !== undefined && diffBody.length > 0) {
-        rows.push(truncateToWidth(`${headWithPreview}`, width, '…'))
-        for (const line of renderDiffView(diffBody, this.workspaceRoot, {
+        pushRow(truncateToWidth(`${headWithPreview}`, width, '…'), 0, 'legacy')
+        for (const diffRow of renderDiffViewRows(diffBody, this.workspaceRoot, {
           maxLines: FOLDED_DIFF_LINES,
           expandHint: `${this.expandHint(expandHint)} to expand`,
           headerMode: message.name === 'edit'
             ? diffBody.length === 1 ? 'none' : 'stats-only'
             : 'full',
         })) {
-          rows.push(`  ${line}`)
+          if (diffRow.kind === 'layout') pushRow(`  ${diffRow.line}`, 0, 'layout')
+          else pushRow(`  ${diffRow.line}`, 2 + diffRow.prefixWidth)
         }
       } else if (structuredEditDiff) {
-        rows.push(truncateToWidth(`${headWithPreview}`, width, '…'))
+        pushRow(truncateToWidth(`${headWithPreview}`, width, '…'), 0, 'legacy')
       } else {
-        rows.push(truncateToWidth(headWithPreview, width, '…'))
+        pushRow(truncateToWidth(headWithPreview, width, '…'), 0, 'legacy')
       }
-      card.addChild(new Text(rows.join('\n'), 0, 0))
+      const foldedSelectionRows: RowSelectionMeta[] = rows.map((row, index) => {
+        const meta = rowPrefixes[index]!
+        if (meta.kind === 'layout' || meta.kind === 'legacy') {
+          return { kind: meta.kind, spans: [], joinBefore: undefined, owner: this, row: index }
+        }
+        const width = visibleWidth(row)
+        // A folded diff/command source blank paints only its gutter/prefix.
+        // It is still a real source line and must contribute a hard newline.
+        return width <= meta.prefix
+          ? { kind: 'blank', spans: [], joinBefore: undefined, owner: this, row: index }
+          : { kind: 'content', spans: [{ startCol: meta.prefix, endCol: width }], joinBefore: undefined, owner: this, row: index }
+      })
+      card.addChild(new Text(rows.join('\n'), 0, 0, undefined, foldedSelectionRows))
     }
     // PTC nested sub-calls (`tool/ptc-dispatch` events): recursively
     // attached to the parent card, never top-level surface items. The child
@@ -23241,7 +23307,8 @@ export class TuiApp {
     const icon = iconPrefix(toolIconSemantic(child.name), this.iconStyle)
     const head = color.textDim(`${disclosure} ${icon}${subTitle}${subSummary === '' ? '' : ` ${subSummary}`}`)
     const pad = ' '.repeat(indent)
-    card.addChild(new Text(truncateToWidth(`${pad}${head} ${pill}`, width, '…'), 0, 0))
+    const subHeadRow = truncateToWidth(`${pad}${head} ${pill}`, width, '…')
+    card.addChild(new Text(subHeadRow, 0, 0, undefined, prefixedSelectionRows([subHeadRow], [visibleWidth(pad)])))
     hits.push({ top: row, height: 1, subCallId: child.subCallId ?? '' })
     // Proven regions for this child's fields. Header row: the title is the
     // tool NAME and the summary its ARGS; the executed `$ command` row below is
@@ -23266,7 +23333,9 @@ export class TuiApp {
       // the description, so the real command must never be lost.
       const command = this.terminalCommand(child.name, child.args)
       if (command !== '') {
-        card.addChild(new Text(truncateToWidth(`${pad}  ${this.shellPrompt(child.name)}${color.textDim(sanitizedPhysicalLine(command))}`, width, '…'), 0, 0))
+        const commandPrefix = `${pad}  ${this.shellPrompt(child.name)}`
+        const commandRow = truncateToWidth(`${commandPrefix}${color.textDim(sanitizedPhysicalLine(command))}`, width, '…')
+        card.addChild(new Text(commandRow, 0, 0, undefined, prefixedSelectionRows([commandRow], [visibleWidth(commandPrefix)])))
         rows += 1
       }
       // A sub-call with a PRESENTER generic body (the official plan-review
@@ -23281,15 +23350,51 @@ export class TuiApp {
         // The body WRAPS at the nested content width (the top-level generic
         // card's `Text` does the same): a long plan paragraph must never lose
         // its tail to a one-line truncation — the reading step has to reach the
-        // complete plan, including its last words.
+        // complete plan, including its last words. One Text per block carries
+        // a local prewrap group identity so a soft-wrapped fragment joins back
+        // to its real source row instead of becoming a hard row. (X081.)
         const contentWidth = Math.max(1, width - visibleWidth(pad) - 2)
+        const bodyPrefix = `${pad}  `
         for (const block of callView.content ?? []) {
           const body = block.type === 'text' ? block.text : this.blockDisplayText(block)
-          for (const line of sanitizeDisplayText(body).split('\n')) {
-            for (const wrappedLine of wrapTextWithAnsi(line, contentWidth)) {
-              card.addChild(new Text(`${pad}  ${color.textDim(wrappedLine)}`, 0, 0))
+          const bodyLines: string[] = []
+          const bodyMetadata: RowSelectionMeta[] = []
+          let carryJoin = ''
+          const logicalLines = sanitizeDisplayText(body).split('\n')
+          for (let lineIndex = 0; lineIndex < logicalLines.length; lineIndex++) {
+            const line = logicalLines[lineIndex]!
+            // The base presentation created one Text per prewrapped fragment;
+            // a pure empty fragment painted no row. Keep that omission at this
+            // production seam while retaining the per-block Text and its carry.
+            if (line === '') continue
+            const initialJoin = lineIndex === 0 ? undefined : '\n'
+            const wrapped = wrapTextWithAnsiWithSelection(line, contentWidth, undefined, initialJoin, carryJoin)
+            carryJoin = wrapped.carryJoin
+            for (let wrappedIndex = 0; wrappedIndex < wrapped.lines.length; wrappedIndex++) {
+              const trace = wrapped.selection[wrappedIndex]!
+              const styled = color.textDim(wrapped.lines[wrappedIndex]!)
+              if (styled === '') continue
+              const bodyRow = `${bodyPrefix}${styled}`
+              bodyLines.push(bodyRow)
+              const bodyWidth = visibleWidth(bodyRow)
+              const prefixWidth = visibleWidth(bodyPrefix)
+              const kind = trace.kind === 'layout'
+                ? 'layout'
+                : bodyWidth <= prefixWidth
+                  ? 'blank'
+                  : 'content'
+              bodyMetadata.push({
+                kind,
+                spans: kind === 'content' ? [{ startCol: prefixWidth, endCol: bodyWidth }] : [],
+                joinBefore: trace.joinBefore,
+                owner: this,
+                row: bodyMetadata.length,
+              })
               contentRows += 1
             }
+          }
+          if (bodyLines.length > 0) {
+            card.addChild(new Text(bodyLines.join('\n'), 0, 0, undefined, bodyMetadata))
           }
         }
         if (contentRows > 0) {
@@ -23315,8 +23420,10 @@ export class TuiApp {
         // whitelisted SGR (`sanitizeDisplayLog`), plain text and image identity
         // are escape-free. Re-projecting here with `sanitizedPhysicalLine` would
         // strip that SGR and change the established terminal-output contract.
+        const resultPrefix = `${pad}  `
         for (const line of resultLines) {
-          card.addChild(new Text(truncateToWidth(`${pad}  ${color.textDim(line)}`, width, '…'), 0, 0))
+          const resultRow = truncateToWidth(`${resultPrefix}${color.textDim(line)}`, width, '…')
+          card.addChild(new Text(resultRow, 0, 0, undefined, prefixedSelectionRows([resultRow], [visibleWidth(resultPrefix)])))
           rows += 1
         }
       }
@@ -23446,10 +23553,31 @@ export class TuiApp {
     if (command === '') return
     const styledPrompt = color.shellMode(prompt)
     const lines = sanitizeDisplayText(command).split('\n')
+    const rows: string[] = []
+    const prefixes: number[] = []
     for (const [index, line] of lines.entries()) {
       const prefix = index === 0 ? styledPrompt : ' '.repeat(visibleWidth(styledPrompt))
-      card.addChild(new Text(`${prefix}${color.textDim(line)}`, 0, 0))
+      rows.push(`${prefix}${color.textDim(line)}`)
+      prefixes.push(visibleWidth(prefix))
     }
+    this.addContiguousTextRows(card, rows, prefixes)
+  }
+
+  /** One Text for a contiguous displayed source run, so the existing wrapper
+   * owns a trailing hard-LF carry across the next retained row. Rows whose
+   * whole text is empty keep the old per-line Text omission; styled whitespace
+   * remains visible content. */
+  private addContiguousTextRows(card: Container, rows: readonly string[], prefixes?: readonly number[]): void {
+    const keptRows: string[] = []
+    const keptPrefixes: number[] = []
+    for (let index = 0; index < rows.length; index++) {
+      const row = rows[index]!
+      if (row.trim() === '') continue
+      keptRows.push(row)
+      keptPrefixes.push(prefixes?.[index] ?? 0)
+    }
+    if (keptRows.length === 0) return
+    card.addChild(new Text('', 0, 0, undefined, prefixedSelectionRows(keptRows, keptPrefixes), keptRows))
   }
 
   /** The bash/pwsh command from the raw args ('' when not a terminal call). */
@@ -23484,12 +23612,14 @@ export class TuiApp {
     const indent = '  '
     const contentWidth = Math.max(1, width - visibleWidth(indent) - 2)
     const rows = [truncateToWidth(head, width, '…')]
+    const rowPrefixes = [0]
     // The command row (kimi ShellExecution layout): the local shell card's
     // `args` IS the raw command string (never JSON).
     const prompt = color.shellMode('$ ')
     rows.push(`${indent}${prompt}${truncateToWidth(color.textDim(sanitizedPhysicalLine(message.args)), contentWidth, '…')}`)
+    rowPrefixes.push(visibleWidth(indent) + visibleWidth(prompt))
     if (running) {
-      card.addChild(new Text(rows.join('\n'), 0, 0))
+      card.addChild(new Text(rows.join('\n'), 0, 0, undefined, prefixedSelectionRows(rows, rowPrefixes)))
       return
     }
     const body = sanitizeDisplayLog(message.result)
@@ -23516,8 +23646,9 @@ export class TuiApp {
     const suffix = showHint ? color.textDim(suffixText) : ''
     if (summary !== '' || markerText !== '') {
       rows.push(`${indent}${truncateToWidth(color.textDim(summary), summaryBudget, '…')}${markerText === '' ? '' : color.textDim(markerText)}${suffix}`)
+      rowPrefixes.push(visibleWidth(indent))
     }
-    card.addChild(new Text(rows.join('\n'), 0, 0))
+    card.addChild(new Text(rows.join('\n'), 0, 0, undefined, prefixedSelectionRows(rows, rowPrefixes)))
   }
 
   /** The ONE settled fact the folded shell card paints: an authoritative
@@ -23596,7 +23727,14 @@ export class TuiApp {
     const pushFieldRegion = (sourceKey: string, row: number, startCol: number, endCol: number, sourceText: string): void => {
       if (endCol > startCol) regions.push({ sourceKey, anchorRow: row, rowStart: row, rowEnd: row + 1, columns: { startCol, endCol }, sourceText })
     }
-    rows.push(truncateToWidth(head, width, '…'))
+    const rowPrefixes: number[] = []
+    const rowKinds: Array<'content' | 'layout'> = []
+    const pushWorkflowRow = (text: string, prefix: number, kind: 'content' | 'layout' = 'content'): void => {
+      rows.push(text)
+      rowPrefixes.push(prefix)
+      rowKinds.push(kind)
+    }
+    pushWorkflowRow(truncateToWidth(head, width, '…'), 0, 'layout')
     hits.push({ top: 0, height: 1, hit: { kind: 'run', runId } })
     // The run header row carries the kind word, the run name and the status
     // pill: distinct visible-column spans so each semantic field maps to its
@@ -23616,7 +23754,7 @@ export class TuiApp {
     // members stay hidden, the aggregate never does).
     const runSummary = workflowRunSummaryText(workflowStatusCounts(message.members))
     if (runSummary !== '') {
-      rows.push(truncateToWidth(color.textDim(`  ${runSummary}`), width, '…'))
+      pushWorkflowRow(truncateToWidth(color.textDim(`  ${runSummary}`), width, '…'), 2)
     }
     if (runOpen) {
       const phases = workflowPhasePresentations(message.members)
@@ -23625,11 +23763,11 @@ export class TuiApp {
         const phaseDisclosure = phaseOpen ? '▼' : '▶'
         const phaseLabel = sanitizedPhysicalLine(phase.label)
         const countLabel = phase.members.length === 1 ? '1 agent' : `${phase.members.length} agents`
-        rows.push(truncateToWidth(
+        pushWorkflowRow(truncateToWidth(
           `${color.textDim(`  ${phaseDisclosure} ${phaseLabel}`)} ${color.textMuted(countLabel)}`,
           width,
           '…',
-        ))
+        ), 4)
         hits.push({ top: rows.length - 1, height: 1, hit: { kind: 'phase', runId, phaseKey: phase.key } })
         const phasePrefix = `  ${phaseDisclosure} `
         const phaseSpan = fieldSpans(phasePrefix, phaseLabel, undefined)
@@ -23643,11 +23781,11 @@ export class TuiApp {
             const prefix = `    ${workflowMemberMark(member.status)} `
             const memberLabel = sanitizedPhysicalLine(member.label)
             const memberStatus = sanitizedPhysicalLine(member.status)
-            rows.push(truncateToWidth(
+            pushWorkflowRow(truncateToWidth(
               `${prefix}${memberLabel} — ${color.textDim(memberStatus)}`,
               width,
               '…',
-            ))
+            ), visibleWidth(prefix))
             const spans = fieldSpans(prefix, memberLabel, memberStatus)
             const memberBase = `workflow-member.${phase.key}.${member.seq}`
             pushFieldRegion(`${memberBase}.label`, rows.length - 1, spans.labelStart, spans.labelEnd, member.label)
@@ -23661,12 +23799,12 @@ export class TuiApp {
           // viewer entry — never a dynamic running top-N (plan §5.3).
           const counts = workflowCountsText(phase.counts)
           if (counts !== '') {
-            rows.push(truncateToWidth(color.textDim(`    ${counts}`), width, '…'))
+            pushWorkflowRow(truncateToWidth(color.textDim(`    ${counts}`), width, '…'), 4)
           }
           for (const member of phase.anomalyPreview) {
             const prefix = `    ${workflowMemberMark(member.status)} `
             const memberLabel = sanitizedPhysicalLine(member.label)
-            rows.push(truncateToWidth(`${prefix}${memberLabel}`, width, '…'))
+            pushWorkflowRow(truncateToWidth(`${prefix}${memberLabel}`, width, '…'), visibleWidth(prefix))
             // The anomaly-preview row IS the visible row for that member (the
             // context row is deliberately suppressed for previewed members).
             // Its status text is not rendered, so only the label region exists.
@@ -23674,9 +23812,9 @@ export class TuiApp {
             pushFieldRegion(`workflow-member.${phase.key}.${member.seq}.label`, rows.length - 1, spans.labelStart, spans.labelEnd, member.label)
           }
           if (phase.hiddenAnomalyCount > 0) {
-            rows.push(truncateToWidth(color.textDim(`    … ${phase.hiddenAnomalyCount} more abnormal`), width, '…'))
+            pushWorkflowRow(truncateToWidth(color.textDim(`    … ${phase.hiddenAnomalyCount} more abnormal`), width, '…'), 4)
           }
-          rows.push(truncateToWidth(`    ${color.textDim('›')} View ${phase.members.length} agents`, width, '…'))
+          pushWorkflowRow(truncateToWidth(`    ${color.textDim('›')} View ${phase.members.length} agents`, width, '…'), 0, 'layout')
           hits.push({ top: rows.length - 1, height: 1, hit: { kind: 'phase-agents', runId, phaseKey: phase.key } })
           // Search-only context row (plan §6.6): a member hidden by the large
           // phase's aggregate still gets ONE visible, highlightable row while
@@ -23690,11 +23828,11 @@ export class TuiApp {
             const prefix = `    ${color.textDim('↳')} `
             const contextLabel = sanitizedPhysicalLine(context.label)
             const contextStatus = sanitizedPhysicalLine(context.status)
-            rows.push(truncateToWidth(
+            pushWorkflowRow(truncateToWidth(
               `${prefix}${contextLabel} — ${color.textDim(contextStatus)}`,
               width,
               '…',
-            ))
+            ), visibleWidth(prefix))
             const spans = fieldSpans(prefix, contextLabel, contextStatus)
             const memberBase = `workflow-member.${phase.key}.${context.seq}`
             pushFieldRegion(`${memberBase}.label`, rows.length - 1, spans.labelStart, spans.labelEnd, context.label)
@@ -23703,11 +23841,20 @@ export class TuiApp {
         }
       }
       if (workflowRunViewAllVisible(message.members.length, phases.length)) {
-        rows.push(truncateToWidth(`  ${color.textDim('›')} View all ${message.members.length} agents`, width, '…'))
+        pushWorkflowRow(truncateToWidth(`  ${color.textDim('›')} View all ${message.members.length} agents`, width, '…'), 0, 'layout')
         hits.push({ top: rows.length - 1, height: 1, hit: { kind: 'run-agents', runId } })
       }
     }
-    card.addChild(new Text(rows.join('\n'), 0, 0))
+    const workflowSelectionRows: RowSelectionMeta[] = rows.map((row, index) => {
+      if (rowKinds[index] === 'layout') {
+        return { kind: 'layout', spans: [], joinBefore: undefined, owner: this, row: index }
+      }
+      const width = visibleWidth(row)
+      return width <= rowPrefixes[index]!
+        ? { kind: 'blank', spans: [], joinBefore: undefined, owner: this, row: index }
+        : { kind: 'content', spans: [{ startCol: rowPrefixes[index]!, endCol: width }], joinBefore: undefined, owner: this, row: index }
+    })
+    card.addChild(new Text(rows.join('\n'), 0, 0, undefined, workflowSelectionRows))
     this.workflowHitsByMessage.set(message, { hits, total: rows.length })
     this.searchSourceRegionsByMessage.set(message, regions)
     return card
@@ -23771,7 +23918,8 @@ export class TuiApp {
       // reason; an error/block already carries the policy/tool reason and must
       // not be relabelled as a drawing failure.
       if (message.status === 'ok') {
-        card.addChild(new Text(color.textMuted(sanitizeDisplayText(`  Drawing unavailable — ${authorization.reason}`)), 0, 0))
+        const unavailable = color.textMuted(sanitizeDisplayText(`  Drawing unavailable — ${authorization.reason}`))
+        card.addChild(new Text(unavailable, 0, 0, undefined, prefixedSelectionRows([unavailable], [2])))
       }
       return
     }
@@ -23789,7 +23937,8 @@ export class TuiApp {
       ))
     }
     if (explicitlyExpanded) {
-      card.addChild(new Text(color.textMuted('  SVG source'), 0, 0))
+      const sourceHead = color.textMuted('  SVG source')
+      card.addChild(new Text(sourceHead, 0, 0, undefined, layoutSelectionRowsForText(sourceHead)))
       card.addChild(new CompactTextPreview(sanitizeDisplayText(authorization.source), 4000, '  ', true))
     }
   }
@@ -23905,9 +24054,7 @@ export class TuiApp {
     if (isLocalShellCard(message)) {
       this.addTerminalCommandRow(card, sanitizeDisplayText(message.args), '$ ')
       if (message.result !== '') {
-        for (const line of sanitizeDisplayLog(message.result).split('\n')) {
-          card.addChild(new Text(color.textDim(line), 0, 0))
-        }
+        this.addContiguousTextRows(card, sanitizeDisplayLog(message.result).split('\n').map(line => color.textDim(line)))
       }
       return
     }
@@ -24047,7 +24194,8 @@ export class TuiApp {
         if (answerLines !== undefined) {
           for (const line of answerLines) {
             const answerLine = sanitizeDisplayText(line.text)
-            card.addChild(new Text(`  ${line.skipped ? color.textMuted(answerLine) : color.textDim(answerLine)}`, 0, 0))
+            const row = `  ${line.skipped ? color.textMuted(answerLine) : color.textDim(answerLine)}`
+            card.addChild(new Text(row, 0, 0, undefined, prefixedSelectionRows([row], [2])))
           }
         }
         return
@@ -24094,30 +24242,43 @@ export class TuiApp {
     if (resultView !== undefined && !ignoreEditErrorResult) {
       switch (resultView.card) {
         case 'read': {
+          const readRows: string[] = []
+          const readPrefixes: number[] = []
           for (const line of resultView.lines) {
-            card.addChild(new Text(color.textDim(`  ${line.number} │ ${sanitizeDisplayText(line.text)}`), 0, 0))
+            const prefix = `  ${line.number} │ `
+            readRows.push(color.textDim(`${prefix}${sanitizeDisplayText(line.text)}`))
+            readPrefixes.push(visibleWidth(prefix))
           }
-          card.addChild(new Text(color.textMuted(`  path: ${sanitizeDisplayText(relativizeToCwd(resultView.path, this.workspaceRoot))}`), 0, 0))
-          card.addChild(new Text(color.textMuted(`  total lines: ${resultView.totalLines}`), 0, 0))
+          this.addContiguousTextRows(card, readRows, readPrefixes)
+          const pathRow = color.textMuted(`  path: ${sanitizeDisplayText(relativizeToCwd(resultView.path, this.workspaceRoot))}`)
+          const totalRow = color.textMuted(`  total lines: ${resultView.totalLines}`)
+          card.addChild(new Text(pathRow, 0, 0, undefined, layoutSelectionRowsForText(pathRow)))
+          card.addChild(new Text(totalRow, 0, 0, undefined, layoutSelectionRowsForText(totalRow)))
           return
         }
         case 'search': {
           if (resultView.shape === 'matches') {
             for (const file of resultView.files) {
-              card.addChild(new Text(color.textMuted(`  ${sanitizeDisplayText(relativizeToCwd(file.path, this.workspaceRoot))}`), 0, 0))
+              const fileRow = color.textMuted(`  ${sanitizeDisplayText(relativizeToCwd(file.path, this.workspaceRoot))}`)
+              card.addChild(new Text(fileRow, 0, 0, undefined, layoutSelectionRowsForText(fileRow)))
               for (const match of file.matches) {
-                card.addChild(new Text(color.textDim(`    ${match.lineNumber} │ ${sanitizeDisplayText(match.line)}`), 0, 0))
+                const prefix = `    ${match.lineNumber} │ `
+                const row = color.textDim(`${prefix}${sanitizeDisplayText(match.line)}`)
+                card.addChild(new Text(row, 0, 0, undefined, prefixedSelectionRows([row], [visibleWidth(prefix)])))
               }
             }
             if (resultView.truncated) {
-              card.addChild(new Text(color.textMuted(`  … truncated — ${resultView.total} total matches`), 0, 0))
+              const row = color.textMuted(`  … truncated — ${resultView.total} total matches`)
+              card.addChild(new Text(row, 0, 0, undefined, prefixedSelectionRows([row], [2])))
             }
           } else {
             for (const path of resultView.paths) {
-              card.addChild(new Text(color.textDim(`  ${sanitizeDisplayText(relativizeToCwd(path, this.workspaceRoot))}`), 0, 0))
+              const row = color.textDim(`  ${sanitizeDisplayText(relativizeToCwd(path, this.workspaceRoot))}`)
+              card.addChild(new Text(row, 0, 0, undefined, prefixedSelectionRows([row], [2])))
             }
             if (resultView.truncated) {
-              card.addChild(new Text(color.textMuted(`  … truncated — ${resultView.total} total paths`), 0, 0))
+              const row = color.textMuted(`  … truncated — ${resultView.total} total paths`)
+              card.addChild(new Text(row, 0, 0, undefined, prefixedSelectionRows([row], [2])))
             }
           }
           return
@@ -24128,16 +24289,15 @@ export class TuiApp {
           // stays visible when the card expands).
           this.addTerminalCommandRow(card, this.terminalCommand(message.name, message.args), this.shellPrompt(message.name))
           if (resultView.output !== undefined && resultView.output !== '') {
-            for (const line of sanitizeDisplayLog(resultView.output).split('\n')) {
-              card.addChild(new Text(color.textDim(line), 0, 0))
-            }
+            this.addContiguousTextRows(card, sanitizeDisplayLog(resultView.output).split('\n').map(line => color.textDim(line)))
           }
           const exit = resultView.exitCode !== undefined
             ? `[exit ${resultView.exitCode}]`
             : resultView.signal !== undefined
               ? `[signal ${resultView.signal}]`
               : ''
-          if (exit !== '') card.addChild(new Text(color.textDim(exit), 0, 0))
+          const exitText = color.textDim(exit)
+          if (exit !== '') card.addChild(new Text(exitText, 0, 0, undefined, layoutSelectionRowsForText(exitText)))
           return
         }
         case 'diff': {
@@ -24257,22 +24417,30 @@ export class TuiApp {
       if (envelopes.length > 0) {
         if (envelopes.length === 1) {
           const envelope = envelopes[0] as (typeof envelopes)[number]
+          const envelopeRows: string[] = []
+          const envelopePrefixes: number[] = []
           for (const line of envelope.lines) {
-            card.addChild(new Text(color.textDim(`  ${line.number} │ ${sanitizeDisplayText(line.text)}`), 0, 0))
+            const prefix = `  ${line.number} │ `
+            envelopeRows.push(color.textDim(`${prefix}${sanitizeDisplayText(line.text)}`))
+            envelopePrefixes.push(visibleWidth(prefix))
           }
+          this.addContiguousTextRows(card, envelopeRows, envelopePrefixes)
           if (envelope.path !== '') {
-            card.addChild(new Text(color.textMuted(`  path: ${sanitizeDisplayText(relativizeToCwd(envelope.path, this.workspaceRoot))}`), 0, 0))
+            const pathRow = color.textMuted(`  path: ${sanitizeDisplayText(relativizeToCwd(envelope.path, this.workspaceRoot))}`)
+            card.addChild(new Text(pathRow, 0, 0, undefined, layoutSelectionRowsForText(pathRow)))
           }
           if (envelope.totalLines !== undefined) {
-            card.addChild(new Text(color.textMuted(`  total lines: ${envelope.totalLines}`), 0, 0))
+            const totalRow = color.textMuted(`  total lines: ${envelope.totalLines}`)
+            card.addChild(new Text(totalRow, 0, 0, undefined, layoutSelectionRowsForText(totalRow)))
           }
         } else {
           envelopes.forEach((envelope, index) => {
             const branch = index === envelopes.length - 1 ? '└─' : '├─'
             const count = envelope.totalLines ?? (envelope.lines.length > 0 ? envelope.lines.length : undefined)
-            card.addChild(new Text(color.textDim(
+            const treeRow = color.textDim(
               `  ${branch} ${sanitizeDisplayText(relativizeToCwd(envelope.path, this.workspaceRoot))}${count === undefined ? '' : ` · ${count} lines`}`,
-            ), 0, 0))
+            )
+            card.addChild(new Text(treeRow, 0, 0, undefined, layoutSelectionRowsForText(treeRow)))
           })
         }
         return
@@ -24287,10 +24455,9 @@ export class TuiApp {
       // renders its instructions body + name, never the raw XML.
       const envelope = parseSkillEnvelope(message.result)
       if (envelope !== undefined) {
-        card.addChild(new Text(color.textMuted(`  skill: ${sanitizeDisplayText(envelope.name)}`), 0, 0))
-        for (const line of sanitizeDisplayText(envelope.instructions).split('\n')) {
-          card.addChild(new Text(color.textDim(line), 0, 0))
-        }
+        const skillHead = color.textMuted(`  skill: ${sanitizeDisplayText(envelope.name)}`)
+        card.addChild(new Text(skillHead, 0, 0, undefined, layoutSelectionRowsForText(skillHead)))
+        this.addContiguousTextRows(card, sanitizeDisplayText(envelope.instructions).split('\n').map(line => color.textDim(line)))
         return
       }
       if (message.status === 'ok') return
@@ -24303,8 +24470,10 @@ export class TuiApp {
       // below the summary (the envelope summary + the actual pixels).
       const envelope = parseImageEnvelope(message.result)
       if (envelope !== undefined) {
-        card.addChild(new Text(color.textDim(`  ${sanitizeDisplayText(envelope.summary)}`), 0, 0))
-        card.addChild(new Text(color.textMuted(`  path: ${sanitizeDisplayText(relativizeToCwd(envelope.path, this.workspaceRoot))}`), 0, 0))
+        const summaryRow = color.textDim(`  ${sanitizeDisplayText(envelope.summary)}`)
+        const pathRow = color.textMuted(`  path: ${sanitizeDisplayText(relativizeToCwd(envelope.path, this.workspaceRoot))}`)
+        card.addChild(new Text(summaryRow, 0, 0, undefined, prefixedSelectionRows([summaryRow], [2])))
+        card.addChild(new Text(pathRow, 0, 0, undefined, layoutSelectionRowsForText(pathRow)))
         this.renderResultImageBlocks(card, message.resultBlocks, message)
         return
       }
@@ -24318,9 +24487,10 @@ export class TuiApp {
       // renders its verb + path, never the raw XML (read-card rule).
       const envelope = parseWriteEnvelope(message.result)
       if (envelope !== undefined) {
-        card.addChild(new Text(color.textDim(
+        const writeRow = color.textDim(
           `  ${sanitizeDisplayText(envelope.verb)} ${sanitizeDisplayText(relativizeToCwd(envelope.path, this.workspaceRoot))}`,
-        ), 0, 0))
+        )
+        card.addChild(new Text(writeRow, 0, 0, undefined, prefixedSelectionRows([writeRow], [2])))
         return
       }
       if (message.status === 'ok') return
@@ -24331,9 +24501,7 @@ export class TuiApp {
       // re-apply the plain policy (that would strip the safe colors).
       const terminal = TERMINAL_RESULT_TOOLS.has(message.name)
       const diffSource = terminal ? sanitizeDisplayLog(message.result) : sanitizeDisplayText(message.result)
-      for (const line of renderDiffLines(diffSource, terminal)) {
-        card.addChild(new Text(line, 0, 0))
-      }
+      this.addContiguousTextRows(card, renderDiffLines(diffSource, terminal))
     } else {
       // Bash/pwsh keep the `$ command` row above the raw output even
       // without a presenter (the folded card's preview source).
@@ -24385,16 +24553,22 @@ export class TuiApp {
             imageIndex += 1
           }
         }
-        const lines = blocks.length > 0
-          ? resultTextLines(blocks, message.status === 'error' ? { name: 'error', code: 'tool' } : undefined)
-          : [message.result]
-        // A captured terminal stream keeps whitelisted SGR; every other
-        // external result is plain text.
-        const projectedLines = TERMINAL_RESULT_TOOLS.has(message.name)
-          ? lines.map(sanitizeDisplayLog)
-          : lines.map(sanitizeDisplayText)
-        for (const line of projectedLines) {
-          card.addChild(new Text(color.textDim(line), 0, 0))
+        const project = TERMINAL_RESULT_TOOLS.has(message.name) ? sanitizeDisplayLog : sanitizeDisplayText
+        if (blocks.length > 0) {
+          // Keep actual block records independent: a text block is the one
+          // contiguous run; process/file/image/unknown records render as their
+          // original single Text entries. Every block projects to at least one
+          // record, so no zero-record fallback exists on this branch.
+          for (const block of blocks) {
+            const records = resultTextLines([block])
+            if (block.type === 'text') {
+              this.addContiguousTextRows(card, records.map(line => color.textDim(project(line))))
+            } else {
+              for (const line of records) card.addChild(new Text(color.textDim(project(line)), 0, 0))
+            }
+          }
+        } else {
+          card.addChild(new Text(color.textDim(project(message.result)), 0, 0))
         }
       }
     }
@@ -24454,13 +24628,21 @@ export class TuiApp {
     explicitlyExpanded: boolean,
     toolName: string,
   ): void {
-    for (const line of renderDiffView(diffs, this.workspaceRoot, {
+    for (const row of renderDiffViewRows(diffs, this.workspaceRoot, {
       maxLines: explicitlyExpanded ? undefined : DIFF_PREVIEW_LINES,
       headerMode: toolName === 'edit'
         ? diffs.length === 1 ? 'none' : 'stats-only'
         : 'full',
     })) {
-      card.addChild(new Text(line, 0, 0))
+      card.addChild(new Text(
+        row.line,
+        0,
+        0,
+        undefined,
+        row.kind === 'layout'
+          ? layoutSelectionRowsForText(row.line)
+          : prefixedSelectionRows([row.line], [row.prefixWidth]),
+      ))
     }
   }
 
@@ -25796,6 +25978,16 @@ export class TuiApp {
    * restores, re-entry seed); the visible text is the CURRENT-session
    * truth. A one-shot viewer returns the preserved main draft (already
    * the wire form). */
+  mainDraft(): string {
+    // The MAIN Session's draft. While an interactive viewer owns the visible
+    // editor, `getDraft()` is the CHILD's draft and the main draft is the
+    // parked slot this same owner keeps; the archive posture must not mistake
+    // an empty child draft for an empty main A.
+    return this.viewerMode === undefined
+      ? this.expandedSeatWireDraft()
+      : (this.mainDraftBeforeViewer ?? '')
+  }
+
   getDraft(): string {
     const target = this.viewerMode
     if (target === undefined) return this.expandedSeatWireDraft()
@@ -28455,6 +28647,51 @@ export class TuiApp {
     seat.close()
   }
 
+  /** A one-shot non-remountable Client choice, never a Settings lease. */
+  openBackendOnboarding(options: BackendOnboardingOptions, automatic: boolean): {
+    isCurrent(): boolean
+    close(): void
+  } | undefined {
+    if (!this.canOpenBackendOnboarding(automatic)) return undefined
+    const screen = this.activeScreen
+    let handle: OverlayHandle | undefined
+    const close = (): void => {
+      if (this.backendOnboardingOverlay !== seat) return
+      this.backendOnboardingOverlay = undefined
+      handle?.hide()
+    }
+    const component = new BackendOnboardingPanel(options, () => this.requestRender(), close)
+    const seat = { component, close }
+    this.backendOnboardingOverlay = seat
+    const geometryOf = (): ResponsiveOverlayGeometry => {
+      const width = Math.max(1, Math.min(this.terminal.columns, 64))
+      const maxHeight = Math.max(1, Math.min(this.terminal.rows, 20))
+      return { width, maxHeight, key: `${this.terminal.columns}:${this.terminal.rows}:${width}:${maxHeight}` }
+    }
+    const frame = new ResponsiveOverlayFrame(component, geometryOf,
+      geometry => component.setMaxRows(Math.max(1, geometry.maxHeight - 2)),
+      () => { if (this.backendOnboardingOverlay === seat) this.backendOnboardingOverlay = undefined })
+    try {
+      handle = this.showOverlayOnHost(frame, { width: 64, maxHeight: 20 })
+    } catch (error) {
+      close()
+      frame.dispose()
+      throw error
+    }
+    const isCurrent = (): boolean => this.backendOnboardingOverlay === seat
+      && handle !== undefined && this.transcriptSearchScreenIsEligible(screen, handle)
+    if (!isCurrent()) {
+      close()
+      handle.hide()
+      return undefined
+    }
+    return { isCurrent, close }
+  }
+
+  private closeBackendOnboarding(): void {
+    this.backendOnboardingOverlay?.close()
+  }
+
   /**
    * Withdraw the open Exit Choice because a real Host modal took the seat.
    * The model's dismiss() reaches the coordinator with ZERO business action
@@ -29078,6 +29315,18 @@ export class TuiApp {
    * @param options - the pages, the write channel and the teardown notification.
    * @returns the instance-fenced handle of THIS workspace.
    */
+  /** Automatic entry may not retire another local owner or steal a draft. */
+  canOpenBackendOnboarding(automatic = true): boolean {
+    return this.transcriptSearchScreenIsEligible(this.fullscreen ?? this.tui)
+      && this.workspaceLeaseFreezeDepth === 0
+      && this.ownsPhysicalKeyboard(this.editor)
+      && this.seatInputMode() === 'prompt'
+      && (!automatic || (this.editor.getText() === '' && this.events.isImageDraft?.() !== true))
+      && !this.editor.isPasteCapturePending()
+      && !this.editor.isShowingAutocomplete()
+      && this.keybindings.leaderMachine()?.pending !== true
+  }
+
   openSettingsWorkspace(
     source: SettingsWorkspaceSource,
     options: SettingsWorkspaceOpenOptions,
@@ -29180,21 +29429,16 @@ export class TuiApp {
           },
         })
       },
-      // M6 UX PR2: the ONE explicit service install, fenced against THIS
-      // screen lease exactly like onCommit. A late or superseded settlement
-      // never repaints a newer follow-up; the command layer keeps the task's
-      // single-run ownership.
-      onBackendServiceInstall: (settle) => {
-        const install = options.onBackendServiceInstall
-        if (install === undefined) {
-          settle({ ok: false, detail: 'the local daemon administration capability is unavailable' })
-          return
-        }
-        install((result) => {
+      daemonSetup: options.daemonSetup,
+      ...(options.onContinueOnboarding === undefined ? {} : {
+        onContinueOnboarding: stage => this.workspaceLease === record && options.onContinueOnboarding!(stage),
+      }),
+      ...(options.onDaemonSetupConfirm === undefined ? {} : {
+        onDaemonSetupConfirm: (choice, settle) => options.onDaemonSetupConfirm!(choice, result => {
           if (this.disposed || this.workspaceLease !== record) return
           settle(result)
-        })
-      },
+        }),
+      }),
     }, {
       // A typed row deeplink restores ITS row: a re-entry from a specialist
       // page (or the Web page) never lands the user on the default theme row.
@@ -29303,6 +29547,115 @@ export class TuiApp {
             return Promise.reject(new Error('the Session Workspace lease was released'))
           }
           return options.onListDirectory!(path, signal)
+        },
+      }),
+      ...(options.onArchiveSession === undefined ? {} : {
+        onArchiveSession: (sessionId: string, viewRevision: number) => {
+          if (this.disposed || this.workspaceLease !== record) {
+            return Promise.resolve({ kind: 'unavailable', notice: 'Archive unavailable' } as const)
+          }
+          return options.onArchiveSession!(sessionId, viewRevision)
+        },
+      }),
+      ...(options.archiveCurrentSupported === undefined ? {} : { archiveCurrentSupported: options.archiveCurrentSupported }),
+      ...(options.onConfirmArchiveStop === undefined ? {} : {
+        onConfirmArchiveStop: (sessionId: string, viewRevision: number) => {
+          if (this.disposed || this.workspaceLease !== record) {
+            return Promise.resolve({ kind: 'unavailable', notice: 'Archive unavailable' } as const)
+          }
+          return options.onConfirmArchiveStop!(sessionId, viewRevision)
+        },
+      }),
+      ...(options.onUnarchiveSession === undefined ? {} : {
+        onUnarchiveSession: (sessionId: string, viewRevision: number) => {
+          if (this.disposed || this.workspaceLease !== record) {
+            return Promise.resolve({ kind: 'unavailable', notice: 'Archive unavailable' } as const)
+          }
+          return options.onUnarchiveSession!(sessionId, viewRevision)
+        },
+      }),
+      ...(options.onPinSession === undefined ? {} : {
+        onPinSession: (sessionId: string, viewRevision: number) => {
+          if (this.disposed || this.workspaceLease !== record) {
+            return Promise.resolve({ kind: 'unavailable', notice: 'Pin unavailable' } as const)
+          }
+          return options.onPinSession!(sessionId, viewRevision)
+        },
+      }),
+      ...(options.onUnpinSession === undefined ? {} : {
+        onUnpinSession: (sessionId: string, viewRevision: number) => {
+          if (this.disposed || this.workspaceLease !== record) {
+            return Promise.resolve({ kind: 'unavailable', notice: 'Pin unavailable' } as const)
+          }
+          return options.onUnpinSession!(sessionId, viewRevision)
+        },
+      }),
+      ...(options.onRenameSession === undefined ? {} : {
+        onRenameSession: (target, rawTitle, liveSeat) => {
+          if (this.disposed || this.workspaceLease !== record) {
+            return Promise.resolve({ kind: 'unavailable', notice: 'Rename unavailable' } as const)
+          }
+          const live = (): boolean => (liveSeat === undefined || liveSeat())
+            && !this.disposed && this.workspaceLease === record
+          if (!live()) return Promise.resolve({ kind: 'stale' } as const)
+          return options.onRenameSession!(target, rawTitle, live)
+        },
+      }),
+      ...(options.onRenameAdmission === undefined ? {} : {
+        onRenameAdmission: (target) => {
+          if (this.disposed || this.workspaceLease !== record) return { kind: 'unavailable', notice: 'Rename unavailable' } as const
+          return options.onRenameAdmission!(target)
+        },
+      }),
+      ...(options.onForkSession === undefined ? {} : {
+        onForkSession: (target, liveSeat) => {
+          if (this.disposed || this.workspaceLease !== record) {
+            return Promise.resolve({ kind: 'unavailable', notice: 'Fork unavailable' } as const)
+          }
+          const live = (): boolean => (liveSeat === undefined || liveSeat())
+            && !this.disposed && this.workspaceLease === record
+          return options.onForkSession!(target, live)
+        },
+      }),
+      ...(options.onCopySessionId === undefined ? {} : {
+        onCopySessionId: (sessionId: string) => {
+          if (this.disposed || this.workspaceLease !== record) return Promise.resolve(false)
+          return options.onCopySessionId!(sessionId)
+        },
+      }),
+      ...(options.onRenameWorkspace === undefined ? {} : {
+        onRenameWorkspace: (target, rawTitle, liveSeat) => {
+          if (this.disposed || this.workspaceLease !== record) {
+            return Promise.resolve({ kind: 'unavailable', notice: 'Workspace action unavailable' } as const)
+          }
+          const live = (): boolean => (liveSeat === undefined || liveSeat()) && !this.disposed && this.workspaceLease === record
+          return options.onRenameWorkspace!(target, rawTitle, live)
+        },
+      }),
+      ...(options.onMoveWorkspace === undefined ? {} : {
+        onMoveWorkspace: (target, direction, liveSeat) => {
+          if (this.disposed || this.workspaceLease !== record) {
+            return Promise.resolve({ kind: 'unavailable', notice: 'Workspace action unavailable' } as const)
+          }
+          const live = (): boolean => (liveSeat === undefined || liveSeat()) && !this.disposed && this.workspaceLease === record
+          return options.onMoveWorkspace!(target, direction, live)
+        },
+      }),
+      ...(options.onRemoveWorkspace === undefined ? {} : {
+        onRemoveWorkspace: (target, liveSeat) => {
+          if (this.disposed || this.workspaceLease !== record) {
+            return Promise.resolve({ kind: 'unavailable', notice: 'Workspace action unavailable' } as const)
+          }
+          const live = (): boolean => (liveSeat === undefined || liveSeat()) && !this.disposed && this.workspaceLease === record
+          return options.onRemoveWorkspace!(target, live)
+        },
+      }),
+      ...(options.workspaceMoveAnchor === undefined ? {} : { workspaceMoveAnchor: options.workspaceMoveAnchor }),
+      ...(options.workspaceOrderPosition === undefined ? {} : { workspaceOrderPosition: options.workspaceOrderPosition }),
+      ...(options.onSetViewOption === undefined ? {} : {
+        onSetViewOption: (option) => {
+          if (this.disposed || this.workspaceLease !== record) return
+          options.onSetViewOption!(option)
         },
       }),
     }
@@ -29654,6 +30007,11 @@ export class TuiApp {
    * release or owner notification). A no-op when nothing is leased.
    */
   private abandonWorkspaceForBlockingOwner(): void {
+    try {
+      this.closeBackendOnboarding()
+    } catch (error) {
+      this.routeTerminalSettlementFailure('onboarding abandonment (blocking owner)', error)
+    }
     this.closeLeasedWorkspaces('blocking owner')
   }
 
@@ -31092,6 +31450,8 @@ export class TuiApp {
     this.planInspection = ptcSubCallId === undefined
       ? { message: card }
       : { message: card, subCallId: ptcSubCallId }
+    this.planReviewRegularReveal = false
+    this.planReviewRevealPending = false
     this.clearFocusLiveHeightState()
     this.rebuildMessages('focus-disclosure')
     // Prove the target's real rendered row in the fresh row map; a failure
@@ -31139,6 +31499,8 @@ export class TuiApp {
    * already batch a disclosure transaction (Focus/Work/cluster/message
    * toggles) rebuild once themselves. */
   private revokePlanInspectionLease(): void {
+    this.planReviewRegularReveal = false
+    this.planReviewRevealPending = false
     if (this.planInspection === undefined) return
     this.planInspection = undefined
     // The search navigation's explicit collapses are a DIFFERENT request's
@@ -31153,6 +31515,10 @@ export class TuiApp {
    * the transcript corpus, and it is released by the reading step / settle /
    * a failed locate / a session switch. */
   private planInspection: { readonly message: TranscriptMessage; readonly subCallId?: string } | undefined
+
+  private planReviewRegularReveal = false
+
+  private planReviewRevealPending = false
 
   /** Mount one flow into the editor seat and make it the active one. Every
    * step below that can run a synchronous callback is followed by an identity
@@ -31249,6 +31615,8 @@ export class TuiApp {
     // The suspension hands the keyboard to the seat owner and may fire a plugin
     // focus/blur callback: re-read the identity before building the frame.
     if (this.abandonIfDead(this.questionFlowIsLive(state), state)) return
+    this.revealPlanReviewCardOnRegular(state)
+    if (this.abandonIfDead(this.questionFlowIsLive(state), state)) return
     this.installPlanReviewSeam(state)
     const frame = new QuestionFrame(state.flow, () => this.terminal.rows, () => this.fullscreen !== undefined)
     state.frame = frame
@@ -31274,31 +31642,71 @@ export class TuiApp {
     this.requestRender()
   }
 
+  private revealPlanReviewCardOnRegular(state: QuestionState, rebuild = true): void {
+    if (this.fullscreen !== undefined) return
+    const callId = state.flow.planReviewQuestionForHost()?.intent?.callId
+    if (callId === undefined || callId === '') {
+      this.planReviewRevealPending = true
+      return
+    }
+    if (!this.planReviewTargetAdmitted(state, state.status?.reviewSessionId)) {
+      this.planReviewRevealPending = true
+      return
+    }
+    const located = this.locatePlanCard(callId)
+    if (located === undefined) {
+      this.planReviewRevealPending = true
+      return
+    }
+    this.planReviewRevealPending = false
+    this.planInspection = located.ptcSubCallId === undefined
+      ? { message: located.card }
+      : { message: located.card, subCallId: located.ptcSubCallId }
+    this.planReviewRegularReveal = true
+    this.clearFocusLiveHeightState()
+    if (rebuild) this.rebuildMessages('focus-disclosure')
+  }
+
+  private syncPlanReviewRevealToSurface(): void {
+    if (this.fullscreen !== undefined) {
+      if (this.planReviewRegularReveal) this.revokePlanInspectionLease()
+      return
+    }
+    const state = this.activeQuestions
+    if (state === undefined || !this.questionFlowIsLive(state)
+      || !state.flow.isPlanReviewFlow() || this.planInspection !== undefined) return
+    this.revealPlanReviewCardOnRegular(state, false)
+  }
+
   /** Install (or clear) the plan-review host seam on ONE flow. Every mount
    * path uses this: a directly presented question AND a queued successor handed
    * over after a settle. The capability is a LIVE probe (the View row reflects
    * the current Fullscreen executability) and the reading step drives the SAME
-   * transcript ScrollView; leaving the step (or settling) releases the
-   * one-shot presentation. */
+   * transcript ScrollView; Regular installs the same one-shot reveal at
+   * presentation so the running plan card is readable above the seat. Leaving
+   * the step (or settling) releases the presentation. */
   private installPlanReviewSeam(state: QuestionState): void {
     if (!state.flow.isPlanReviewFlow()) {
       state.flow.setPlanInspection(undefined)
+      this.planReviewRevealPending = false
       return
     }
     state.flow.setPlanInspection({
       canInspect: () => this.fullscreen !== undefined,
       inspect: () => this.inspectPlanReview(state, state.status?.reviewSessionId),
-      // Local card-presence probe: the SAME read-only Session/currentness
-      // admission as the inspection, then the official callId identity lookup.
-      // A provable card in the mounted transcript IS the "plan above in
-      // terminal history" that Regular's frozen ordinary layout names; an
-      // identity mismatch/unknown or no card ⇒ the question's own full-text
-      // exception entry (never an unrelated Session's card).
+      // Local card-readability probe: the SAME read-only Session/currentness
+      // admission as the inspection, then the official callId identity lookup
+      // AND the effective expansion. A card that exists but is folded is not
+      // the "plan above in terminal history" that Regular's guidance line
+      // names; an identity mismatch/unknown, no card or a folded card means
+      // the question's own full text is the reading path.
       cardPresent: () => {
         const callId = state.flow.planReviewQuestionForHost()?.intent?.callId
         if (callId === undefined || callId === '') return false
         if (!this.planReviewTargetAdmitted(state, state.status?.reviewSessionId)) return false
-        return this.locatePlanCard(callId) !== undefined
+        const located = this.locatePlanCard(callId)
+        if (located === undefined) return false
+        return this.effectiveMessageExpanded(located.card, this.expandBoundary(), this.userExpandBoundary())
       },
     })
     state.flow.onPlanReadingScroll = (direction, page) => {
@@ -31434,6 +31842,7 @@ export class TuiApp {
       () => { if (this.questionFlowIsLive(target)) this.activeScreen.setFocus(target.frame!) },
       // The next queued flow owns the seat (follow-up P1).
       () => { if (this.questionFlowIsLive(target)) this.setFocusSeat('overlay') },
+      () => { if (this.questionFlowIsLive(target)) this.revealPlanReviewCardOnRegular(target) },
       // The wait that owns the surface CHANGED — a different flow, possibly
       // with a different `agentInputWait` — while the phase stays
       // `waiting-question`, so the activity projection (and with it the
@@ -31452,6 +31861,13 @@ export class TuiApp {
   /** Resolve the question flow with its answers, or reject on cancel/abort. */
   private settleQuestions(state: QuestionState, answers: TuiQuestionAnswer[] | undefined): void {
     if (this.activeQuestions !== state || state.settled === true) return
+    // SB-3: a HUMAN answer must pass the invocation's commit admission in this
+    // exact synchronous stack. A refusal is not a user settlement: nothing is
+    // latched, nothing is answered, and the flow is left to its own lifetime.
+    if (answers !== undefined && state.status?.commit !== undefined && !state.status.commit()) {
+      this.notify(SESSION_ARCHIVE_ANSWER_REFUSED_NOTICE, 'info')
+      return
+    }
     state.settled = true
     // The successor the LIVE queue yielded, recorded BEFORE the handover runs.
     let handover: QuestionState | undefined
@@ -31830,17 +32246,19 @@ import { imageIdentityText, toolRowImageBlocks, toolRowProjectsImages } from './
 import { color } from './tui/theme/runtime.ts'
 
 /**
- * Start the TUI on the process terminal (raw-mode stdin/stdout). The runner
- * passes the presentation bridge and workspace root through the options. This
- * is the process ENTRY POINT, so it is also where the terminal identity fact
- * is read: `TERM_PROGRAM=tern` enables the Tern cwd/progress projections (a
- * direct `new TuiApp(...)` keeps them off for deterministic headless tests).
+ * Construct the TUI on the process terminal (raw-mode stdin/stdout), without
+ * starting it. The runner passes the presentation bridge and workspace root
+ * through the options. The caller SAVES the returned app BEFORE calling
+ * `start()`, so a throw from `start()` after the terminal/process-slot
+ * acquisition is still reachable by the surface teardown.
+ *
+ * This is the process ENTRY POINT, so it is also where the terminal identity
+ * fact is read: `TERM_PROGRAM=tern` enables the Tern cwd/progress projections
+ * (a direct `new TuiApp(...)` keeps them off for deterministic headless tests).
  */
-export function startProcessTui(events: TuiAppEvents, options: TuiAppOptions = {}): TuiApp {
-  const app = new TuiApp(new ProcessTerminal(), events, {
+export function createProcessTui(events: TuiAppEvents, options: TuiAppOptions = {}): TuiApp {
+  return new TuiApp(new ProcessTerminal(), events, {
     ...options,
     ternTerminal: options.ternTerminal ?? isTernTerminal(),
   })
-  app.start()
-  return app
 }

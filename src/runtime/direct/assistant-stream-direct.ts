@@ -17,7 +17,7 @@
  * `assistant/message` / `assistant/attempt` continue to arrive through the
  * ordinary `session/event` plane.
  *
- * Full contract: docs/architecture/host-client.md + docs/architecture/host-client.md.
+ * Full contract: docs/architecture/concurrency.md.
  * @module @xmoon76/dsh-pi-tui/runtime/direct/assistant-stream-direct
  */
 
@@ -92,7 +92,7 @@ interface AttemptRecord {
  * across attempts, including retries, and therefore survives closed records. */
 interface AgentState {
   revision: number
-  readonly attempts: Map<string, AttemptRecord>
+  attempt: AttemptRecord | undefined
 }
 
 /** The adapter's dependencies. */
@@ -285,17 +285,14 @@ export interface AssistantStreamDirectHandle {
  * open attempts, while chunk indexes remain dense within each attempt.
  */
 export function installAssistantStreamDirect(deps: AssistantStreamDirectDeps): AssistantStreamDirectHandle {
-  /** Agent object → attemptId → open attempt. Bounded: an entry lives only
-   * between its `start` and terminal `end`; the cap is a safety net for a
-   * lost terminal frame (an agent dying mid-attempt). */
+  /** Each exact Agent owns at most one open attempt. */
   const stateByAgent = new WeakMap<object, AgentState>()
   const disposedAgents = new WeakSet<object>()
-  const AGENT_ATTEMPT_CAP = 64
 
   const stateFor = (agent: object): AgentState => {
     let state = stateByAgent.get(agent)
     if (state === undefined) {
-      state = { revision: 0, attempts: new Map() }
+      state = { revision: 0, attempt: undefined }
       stateByAgent.set(agent, state)
     }
     return state
@@ -308,7 +305,7 @@ export function installAssistantStreamDirect(deps: AssistantStreamDirectDeps): A
   const baselineFor = (agent: object): readonly AssistantLiveInput[] => {
     const state = stateByAgent.get(agent)
     if (state === undefined) return []
-    return [...state.attempts.values()].flatMap(attempt => attempt.baseline)
+    return state.attempt?.baseline.slice() ?? []
   }
 
   const acceptRevision = (state: AgentState, revision: number): boolean => {
@@ -316,7 +313,7 @@ export function installAssistantStreamDirect(deps: AssistantStreamDirectDeps): A
     // means the local listener can no longer trust any open attempt record;
     // reset it just like the master accumulator and drop the gap frame.
     if (revision !== state.revision + 1) {
-      state.attempts.clear()
+      state.attempt = undefined
       state.revision = revision
       return false
     }
@@ -325,21 +322,7 @@ export function installAssistantStreamDirect(deps: AssistantStreamDirectDeps): A
   }
 
   const recordFor = (state: AgentState, attemptId: string): AttemptRecord | undefined => {
-    return state.attempts.get(attemptId)
-  }
-
-  const openAttempt = (state: AgentState, record: AttemptRecord): void => {
-    if (state.attempts.size >= AGENT_ATTEMPT_CAP && !state.attempts.has(record.attemptId)) {
-      // Safety net: evict the oldest open attempt (its terminal frame was
-      // lost). Maps preserve insertion order.
-      const oldest = state.attempts.keys().next().value
-      if (oldest !== undefined) state.attempts.delete(oldest)
-    }
-    state.attempts.set(record.attemptId, record)
-  }
-
-  const closeAttempt = (state: AgentState, attemptId: string): void => {
-    state.attempts.delete(attemptId)
+    return state.attempt?.attemptId === attemptId ? state.attempt : undefined
   }
 
   const handler = (payload: unknown): void => {
@@ -364,7 +347,6 @@ export function installAssistantStreamDirect(deps: AssistantStreamDirectDeps): A
         if (existing !== undefined) return
         // The official per-Agent accumulator has one active attempt. A new
         // start replaces a lost/late prior attempt without replaying both.
-        state.attempts.clear()
         const input: AssistantLiveInput = {
           kind: 'start',
           sessionId: String((agent as { session?: { id?: unknown } }).session?.id ?? ''),
@@ -372,13 +354,13 @@ export function installAssistantStreamDirect(deps: AssistantStreamDirectDeps): A
           turn: frame.turn,
           step: frame.step,
         }
-        openAttempt(state, {
+        state.attempt = {
           attemptId,
           turn: frame.turn,
           step: frame.step,
           chunkCount: 0,
           baseline: [input],
-        })
+        }
         emit(agent, input)
         break
       }
@@ -393,14 +375,14 @@ export function installAssistantStreamDirect(deps: AssistantStreamDirectDeps): A
         if (!acceptRevision(state, frame.revision)) return
         const record = recordFor(state, attemptId)
         if (record === undefined) {
-          state.attempts.clear()
+          state.attempt = undefined
           return
         }
         // The dense position advances for EVERY accepted valid frame — kinds
         // the presentation does not consume (block-start, finish, ...) still
         // occupy an index slot upstream.
         if (frame.index !== record.chunkCount) {
-          state.attempts.clear()
+          state.attempt = undefined
           return
         }
         record.chunkCount += 1
@@ -435,12 +417,12 @@ export function installAssistantStreamDirect(deps: AssistantStreamDirectDeps): A
         if (!acceptRevision(state, frame.revision)) return
         const record = recordFor(state, attemptId)
         if (record === undefined) {
-          state.attempts.clear()
+          state.attempt = undefined
           return
         }
         // The terminal index is the next dense position after all chunks.
         if (frame.index !== record.chunkCount) {
-          state.attempts.clear()
+          state.attempt = undefined
           return
         }
         const input: AssistantLiveInput = {
@@ -453,7 +435,9 @@ export function installAssistantStreamDirect(deps: AssistantStreamDirectDeps): A
           ...(settlement === undefined ? {} : { settlement }),
         }
         emit(agent, input)
-        closeAttempt(state, attemptId)
+        // The sink may synchronously deliver another start. Only retire the
+        // attempt whose terminal input was just emitted.
+        if (state.attempt?.attemptId === attemptId) state.attempt = undefined
         break
       }
     }

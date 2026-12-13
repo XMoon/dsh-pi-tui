@@ -826,7 +826,7 @@ async function main(): Promise<void> {
   markPhase('startup')
 
   try {
-    app.setFocusMode(true)
+    app.setDisplayPreset('focus')
     app.setFullscreen(true)
     app.setWorking(true)
     show()

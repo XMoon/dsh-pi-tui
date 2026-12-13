@@ -1,8 +1,8 @@
 # Image-6A transcript image fixtures
 
 Real, decodable raster fixtures for the Kitty JPEG/WebP preview tests
-(`test/client/kitty-thumbnail.test.ts`, `test/client/image-thumbnail.test.ts`,
-`test/client/image-transcript.test.ts`, `test/client/transcript-image-viewer-tui.test.ts`).
+(`test/client/kitty-thumbnail.vitest.ts`, `test/client/image-thumbnail.vitest.ts`,
+`test/client/image-transcript.vitest.ts`, `test/client/transcript-image-viewer-tui.vitest.ts`).
 They were generated once OUTSIDE the repository with Pillow 11.1.0 and are
 committed as bytes; no test synthesizes a header-only or truncated "valid"
 image.

@@ -47,6 +47,7 @@ import { clientTimeZone } from '../../client/time-zone.ts'
 import { classifyCommandLine, IMMEDIATE_SESSIONLESS_COMMANDS, isBareCommandLine, isLocalCommandLine, isPlainExitPrompt, localCommandMayWrite, LOCAL_COMMANDS, SESSIONLESS_COMMANDS, SESSION_NAVIGATION_COMMANDS, shouldConsumeAdvertisedMiss, type CommandLineClassification } from '../../domain/command/policy.ts'
 import { resolveSubmitDelivery } from './command-policy.ts'
 import { isIndeterminateSkillWrite, type HostCommandClaim, type SubmitDelivery } from '../../commands.ts'
+import { TUI_PRESET_COMMAND_DEFINITION_ID } from '../command/preset-presentation.ts'
 import type { ClientCommandRegistry } from '../command/client-command-registry.ts'
 import { TRANSCRIPT_SAVE_UNAVAILABLE_TEXT, TSP_B2A_RESULT_NOTICE_COMMANDS, tspBuiltinAvailability } from '../command/tsp-capability.ts'
 import type { TuiLocalCommandHandler } from '../../extension/public-types.ts'
@@ -307,7 +308,7 @@ export interface SubmissionControllerDeps<ExactAgent extends SubmissionAgentLike
   readonly supportsTaskCenterUi?: () => boolean
   /**
    * PR3-B §7.3 (F2): whether this renderer RETAINS a stale submission's
-   * draft restore across a session switch. PiTui = true (steer.test.ts's
+   * draft restore across a session switch. PiTui = true (steer.vitest.ts's
    * restore family is its contract); the TSP renderer = false (its
    * committed switch drops the outgoing active draft, so a late stale
    * restore is suppressed instead of reseeding the new session's composer).
@@ -1002,7 +1003,9 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
       release: () => {
         if (businessReleased) return
         businessReleased = true
-        if (countsClientWrite) unsettledClientWrites -= 1
+        if (countsClientWrite) {
+          unsettledClientWrites -= 1
+            }
         // Only the original owner may close the window it opened.
         if (officialCompactSettlement?.owner === turn) {
           const settled = officialCompactSettlement
@@ -1424,7 +1427,13 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
         // session; a resolution that resolves undefined (sessionless)
         // persists a row without a sessionId.
         const resolveSession = async (): Promise<string | undefined> => {
-          if (submittedAgent !== undefined && !deps.captureMatches(submittedSubject)) return undefined
+          if (submittedAgent !== undefined && !deps.captureMatches(submittedSubject)) {
+            // The submitted Session A was replaced/cleared before this run
+            // reached ensureSession: use the ORIGINAL stale restore/ack path,
+            // never continue as a sessionless write under a successor.
+            activationSuperseded = true
+            return undefined
+          }
           if (capturedActivation !== undefined) {
             const settled: FirstSessionActivationSettlement = await capturedActivation.promise
             if (deps.isCleanedUp()) return undefined
@@ -1461,6 +1470,17 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
         }
         const sessionId = await resolveSession()
         if (deps.isCleanedUp()) return
+        // The FINAL outer cut: the exact subject and an accepted activation
+        // scope are re-proved after the LAST await of resolveSession, before
+        // history persistence or the no-agent early exit. A Session cleared in
+        // the resolve-return -> continuation gap still takes the original
+        // stale restore/ack/hold settlement instead of losing the text.
+        if (submittedAgent !== undefined && !deps.captureMatches(submittedSubject)) {
+          activationSuperseded = true
+        }
+        if (activatedScope !== undefined && !deps.scope.isCurrent(activatedScope)) {
+          activationSuperseded = true
+        }
         if (activationSuperseded) {
           if (!lifetimeOwnsSurface()) return
           const restored = restoreStaleDraft(text, submittedSubject, submitRequestId)
@@ -1974,6 +1994,8 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
       dispatchViaSession(text, persistHistory, delivery)
       return
     }
+    const presetOwnsResultNotice = bridgeHandler === undefined
+      && clientHandler?.definitionId === TUI_PRESET_COMMAND_DEFINITION_ID
     // A truly local command: the handler runs in-process, so no session is
     // needed for the EXECUTION. The row follows the call site's identity
     // (sessionless commands write an unscoped row; a local command inside
@@ -2011,7 +2033,7 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
           // `'error'`; without it the local route published the same refusal as
           // an ordinary info notice, so a renderer that marks only errors (the
           // TSP Dock's `!` prefix) showed a bare line for a real refusal.
-          deps.app().notify(result.text, 'error')
+          if (!presetOwnsResultNotice) deps.app().notify(result.text, 'error')
         } else if (bridgeCommandRef !== undefined) {
           deps.extensions.clearError(bridgeCommandRef)
         }
@@ -2593,6 +2615,27 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
       const shellPlacement = deps.shell.capturePlacement()
       const shellActivation = deps.session.capturePendingFirstActivation?.({ joinedByInput: true })
         ?? (deps.liveAgent() === undefined ? deps.session.activateFirstSession?.('input') : undefined)
+      // The exact live subject/scope accepted at THIS gesture. The
+      // non-activation shell path re-checks it BEFORE and AFTER ensureSession:
+      // a captured A that already left must never create a successor, and one
+      // that leaves during the deferred create takes the same stale restore.
+      const submittedShellAgent = deps.liveAgent()
+      const submittedShellScope = deps.scope.captureLive()
+      const shellSubjectCurrent = (): boolean => {
+        const live = deps.liveAgent()
+        return submittedShellScope !== undefined
+          ? deps.scope.isCurrent(submittedShellScope)
+            && live !== undefined
+            && live.session.id === submittedShellScope.sessionId
+          : live === submittedShellAgent
+      }
+      const settleStaleShell = (): void => {
+        endShellWrite()
+        if (!lifetimeOwnsSurface()) return
+        deps.app().setEditorText(mergeDraft(deps.app().getDraft(), text))
+        settleLocalSubmitAck('user shell stale', { token: shellAckToken, terminal: true })
+        deps.app().notify('the session changed before running the shell command — try again', 'error')
+      }
       // An owned workflow: the session creation failure restores the draft
       // (failSubmission) — runOwned (AGENTS.md), never a bare void. The
       // history row is written AFTER the session exists (the
@@ -2632,8 +2675,21 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
           deps.shell.run(text, shellAckToken, endShellWrite, shellPlacement)
           return
         }
+        // The accepted shell runs inside the existing deferred-start gate.
+        // The captured subject must still hold BEFORE the deferred create can
+        // run (a stale A never creates a successor), and again after
+        // ensureSession for the await itself. Only a genuinely sessionless
+        // gesture (no captured subject) may create.
+        if (submittedShellAgent !== undefined && !shellSubjectCurrent()) {
+          settleStaleShell()
+          return
+        }
         await deps.session.ensureSession()
-        persistHistory(deps.liveAgent()?.session.id)
+        if (submittedShellAgent !== undefined && !shellSubjectCurrent()) {
+          settleStaleShell()
+          return
+        }
+        persistHistory(submittedShellAgent?.session.id ?? deps.liveAgent()?.session.id)
         deps.shell.run(text, shellAckToken, endShellWrite, shellPlacement)
       }, {
         diag: deps.diag,
