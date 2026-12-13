@@ -54,7 +54,7 @@ function committed<T>(result: { readonly kind: string; readonly code?: string; r
 
 test('the old package Native Client owns an ordinary Session on the new Host across compatible builds', { timeout: 900_000 }, async () => {
   const scene = await createUpgradeScene({
-    policy: process.env.SPLIT_VITEST_UPGRADE_POLICY === 'compatibility' ? 'compatibility' : 'default',
+    policy: process.env.SPLIT_VITEST_UPGRADE_POLICY === 'default' ? 'default' : 'compatibility',
   })
   let host: OpaqueHostHandle | undefined
   let client: NativeClient | undefined

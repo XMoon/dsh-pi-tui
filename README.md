@@ -65,13 +65,13 @@ dsh --profile pi-tui
 
 | | Direct | Daemon（Linux/macOS/Windows 11 x64 默认） |
 |---|---|---|
-| 启动 | `DSH_PI_TUI_BACKEND=direct dsh --profile pi-tui`（PowerShell：`$env:DSH_PI_TUI_BACKEND='direct'; dsh --profile pi-tui`） | `dsh --profile pi-tui`（无已保存的覆盖值时） |
+| 启动 | `DSH_PI_TUI_BACKEND=direct dsh --profile pi-tui`（PowerShell：`$env:DSH_PI_TUI_BACKEND='direct'; dsh --profile pi-tui`） | `dsh --profile pi-tui`（无环境变量或已保存的 Direct 覆盖值时） |
 | 进程 | TUI 与 Host 同进程 | Host 独立运行，TUI 是可断开的 Client |
 | 多入口 | 当前进程内的交互界面 | 多个 TUI + 官方 Web + 可选本地 ACP 访问同一 Host/Session |
 | 退出 | 结束 Direct 程序 | 默认仅断开 Client，Host 不因此自动停止 |
 | 系统服务 | 无需额外管理 | 可选 Linux systemd 用户服务 / macOS LaunchAgent / Windows 登录任务 |
 
-Daemon 的选择也可以在 `/settings → Host → Backend` 保存，**下一次冷启动**生效；`DSH_PI_TUI_BACKEND` 仅覆盖本次启动、不写回设置。安装系统服务不是 Daemon 的前提，切换后端也不会热迁移 Host。所有实例仍由同一 Profile 和 DSH 官方 Session/Agent 权威管理。
+Daemon 的选择也可以在 `/settings → Host → Backend` 保存，**下一次冷启动**生效；`DSH_PI_TUI_BACKEND` 优先于 Profile 设置、不写回设置。POSIX 命令前缀仅作用于该次调用；PowerShell 赋值在当前 shell 中持续有效，返回 Profile 设置或默认值前请执行 `Remove-Item Env:DSH_PI_TUI_BACKEND` 或关闭该 shell。安装系统服务不是 Daemon 的前提，切换后端也不会热迁移 Host。所有实例仍由同一 Profile 和 DSH 官方 Session/Agent 权威管理。
 
 ### Agent、任务与会话
 

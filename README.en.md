@@ -65,13 +65,13 @@ dsh --profile pi-tui
 
 | | Direct | Daemon (default on Linux/macOS/Windows 11 x64) |
 |---|---|---|
-| Launch | `DSH_PI_TUI_BACKEND=direct dsh --profile pi-tui` (PowerShell: `$env:DSH_PI_TUI_BACKEND='direct'; dsh --profile pi-tui`) | `dsh --profile pi-tui` with no saved override |
+| Launch | `DSH_PI_TUI_BACKEND=direct dsh --profile pi-tui` (PowerShell: `$env:DSH_PI_TUI_BACKEND='direct'; dsh --profile pi-tui`) | `dsh --profile pi-tui` without an environment override or saved Direct preference |
 | Process | TUI and Host in one process | Independent Host; TUI is a detachable Client |
 | Frontends | Current in-process terminal surface | Multiple TUIs + official Web + optional local ACP on one Host/Session |
 | Exit | Ends the Direct application | Normally detaches only the Client; does not stop Host |
 | Service | No separate management | Optional Linux systemd user service / macOS LaunchAgent / Windows login task |
 
-You can also save `Daemon` under `/settings → Host → Backend` for the **next cold launch**. `DSH_PI_TUI_BACKEND` overrides that preference for one launch without saving it. Selecting a backend does not hot-migrate a Host. Installing an OS user service is optional, not a prerequisite. Sessions and Agents remain Host-owned.
+You can also save `Daemon` under `/settings → Host → Backend` for the **next cold launch**. `DSH_PI_TUI_BACKEND` takes precedence over the Profile setting without saving it. The POSIX command prefix applies only to that invocation; the PowerShell assignment persists in the current shell, so run `Remove-Item Env:DSH_PI_TUI_BACKEND` or close that shell before returning to the Profile setting or default. Selecting a backend does not hot-migrate a Host. Installing an OS user service is optional, not a prerequisite. Sessions and Agents remain Host-owned.
 
 ### Agents, tasks and sessions
 

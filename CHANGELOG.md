@@ -49,7 +49,7 @@ dsh --profile pi-tui
 
 本版本内部 Host/Client 协议为 `dsh-pi-tui/local/3`，与旧 `local/2` Host 不兼容。升级前完成在途 Turn/Job，备份 Profile 与所需数据，并使用匹配旧 Host 的 CLI 显式停止旧 Host，再安装新版本。新 Client 不会自动停止或替换不兼容 Host；如已先更新，请按 Daemon 指南执行受控停止/重启。跨 DSH Runtime 不是热升级。
 
-Direct 仍可通过 `DSH_PI_TUI_BACKEND=direct dsh --profile pi-tui`（PowerShell：`$env:DSH_PI_TUI_BACKEND='direct'; dsh --profile pi-tui`）或 `/settings → Host → Backend` 显式选择；环境变量仅覆盖本次启动。恢复时若 Session 仍由 Host 持有，请先按现有 Writer 与 Host 管理规则安全释放，不强制抢占。Direct 计划退休，下一版本可能移除，但这不是移除承诺。Web 和 ACP 不会因默认 Daemon 而自动启用。
+Direct 仍可通过 `DSH_PI_TUI_BACKEND=direct dsh --profile pi-tui`（PowerShell：`$env:DSH_PI_TUI_BACKEND='direct'; dsh --profile pi-tui`）或 `/settings → Host → Backend` 显式选择；环境变量优先于 Profile 设置，但不写回设置。POSIX 命令前缀仅作用于该次调用；PowerShell 赋值在当前 shell 中持续有效，返回 Profile 设置或默认值前请执行 `Remove-Item Env:DSH_PI_TUI_BACKEND` 或关闭该 shell。恢复时若 Session 仍由 Host 持有，请先按现有 Writer 与 Host 管理规则安全释放，不强制抢占。Direct 计划退休，下一版本可能移除，但这不是移除承诺。Web 和 ACP 不会因默认 Daemon 而自动启用。
 
 历史兼容配对：`@deepseek-ai/dsh@0.2.2-rc.1` + `@xmoon76/dsh-pi-tui@0.5.6`；`@deepseek-ai/dsh@0.2.1-rc.5` + `@xmoon76/dsh-pi-tui@0.5.5`。跨 DSH 数据版本不保证原地回退。
 
