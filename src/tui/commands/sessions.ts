@@ -272,6 +272,9 @@ export function createSessionCommands(deps: SessionCommandDeps): SessionCommandR
       }
       if (open.lastNotice === key) return
       open.lastNotice = key
+      // Background search/projection errors already paint in the panel's own
+      // status row; do not overwrite an already-occupied `app.notify` slot.
+      if (app.workspaceNotice() !== undefined) return
       app.notify(text, kind)
     }
 
