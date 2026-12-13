@@ -49,6 +49,27 @@ dsh --profile pi-tui
 
 The npm `@latest` tag follows the published stable line; use the exact pairing above for reproducible 0.6.0 installations. See the [compatibility guide](docs/guides/dsh-compatibility.md) for historical pairings.
 
+### Install and upgrade with dsh-pi-ctl
+
+With a compatible DSH already installed, the optional companion CLI [dsh-pi-ctl](https://github.com/XMoon/dsh-pi-ctl) selects a PiTUI version using the actual DSH version and published compatibility matrix, without manually looking up a pairing.
+
+First installation and launch:
+
+~~~sh
+npm install -g @xmoon76/dsh-pi-ctl --registry=https://registry.npmjs.org
+dsh-pi-ctl --profile pi-tui install
+dsh-pi-ctl --profile pi-tui tui
+~~~
+
+For an existing PiTUI installation, check the recommended version first, then follow the safe upgrade requirements above:
+
+~~~sh
+dsh-pi-ctl --profile pi-tui upgrade --check
+dsh-pi-ctl --profile pi-tui upgrade
+~~~
+
+To pin installation or upgrade to 0.6.0, use `dsh-pi-ctl --profile pi-tui install 0.6.0` or `dsh-pi-ctl --profile pi-tui upgrade 0.6.0`. CTL does not automatically upgrade DSH or start, stop or restart the Host during installation or upgrade.
+
 ### Next / npm line (validation)
 
 The TUI `@next` channel and DSH `@alpha` channel are independent moving pointers. Verify their actual published versions and peer/engine ranges before combining them:
@@ -67,10 +88,7 @@ Native commands attach to an existing same-user local Daemon Host and share Sess
 
 Supports Linux, macOS and Windows x64. The recommended pairing for CTL 0.1.0 is PiTUI 0.6.0 + DSH `0.2.2-rc.5`; see the companion project for compatibility details and usage.
 
-~~~sh
-npm install -g @xmoon76/dsh-pi-ctl
-dsh-pi-ctl --help
-~~~
+See the installation and upgrade instructions above; run `dsh-pi-ctl --help` for available commands.
 
 ## Features
 

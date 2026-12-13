@@ -27,6 +27,23 @@ dsh plugin --profile pi-tui -- add @xmoon76/dsh-pi-tui@0.6.0
 dsh --profile pi-tui
 ```
 
+**Install or upgrade with the companion CLI:** with a compatible DSH already installed, [dsh-pi-ctl](https://github.com/XMoon/dsh-pi-ctl) can check compatibility and install the specified version:
+
+```sh
+npm install -g @xmoon76/dsh-pi-ctl@0.1.0 --registry=https://registry.npmjs.org
+dsh-pi-ctl --profile pi-tui install 0.6.0
+dsh-pi-ctl --profile pi-tui tui
+```
+
+For an existing PiTUI installation, use:
+
+```sh
+dsh-pi-ctl --profile pi-tui upgrade 0.6.0 --check
+dsh-pi-ctl --profile pi-tui upgrade 0.6.0
+```
+
+CTL does not automatically upgrade DSH or start, stop or restart the Host during installation or upgrade; follow the safe upgrade requirements above.
+
 Historical compatible pairings: `@deepseek-ai/dsh@0.2.2-rc.1` + `@xmoon76/dsh-pi-tui@0.5.6`; `@deepseek-ai/dsh@0.2.1-rc.5` + `@xmoon76/dsh-pi-tui@0.5.5`. In-place rollback across DSH data versions is not guaranteed.
 
 Direct remains available explicitly with `DSH_PI_TUI_BACKEND=direct dsh --profile pi-tui` (PowerShell: `$env:DSH_PI_TUI_BACKEND='direct'; dsh --profile pi-tui`) or `/settings → Host → Backend`; the environment override takes precedence over the Profile setting without saving it. The POSIX command prefix applies only to that invocation; the PowerShell assignment persists in the current shell, so run `Remove-Item Env:DSH_PI_TUI_BACKEND` or close that shell before returning to the Profile setting or default. If a Host still owns the Session, follow existing Writer and Host management rules for safe release rather than forcing ownership. Direct is planned for retirement and may be removed in the next release; this is not a promise of removal. The Daemon default does not automatically enable Web or ACP.

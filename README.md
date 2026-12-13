@@ -49,6 +49,27 @@ dsh --profile pi-tui
 
 npm `@latest` 跟随已发布的稳定线；需要精确复现 0.6.0 时请使用上述固定版本。历史配对见[兼容性指南](docs/guides/dsh-compatibility.md)。
 
+### 使用 dsh-pi-ctl 安装与升级
+
+已有兼容的 DSH 时，也可以使用配套 CLI [dsh-pi-ctl](https://github.com/XMoon/dsh-pi-ctl)，根据实际 DSH 版本和发布兼容矩阵选择 PiTUI 版本，无需手动查找配对。
+
+首次安装并启动：
+
+~~~sh
+npm install -g @xmoon76/dsh-pi-ctl --registry=https://registry.npmjs.org
+dsh-pi-ctl --profile pi-tui install
+dsh-pi-ctl --profile pi-tui tui
+~~~
+
+已有 PiTUI 时，先检查推荐版本，再按上文的安全升级要求执行：
+
+~~~sh
+dsh-pi-ctl --profile pi-tui upgrade --check
+dsh-pi-ctl --profile pi-tui upgrade
+~~~
+
+需要固定安装或升级至 0.6.0 时，可使用 `dsh-pi-ctl --profile pi-tui install 0.6.0` 或 `dsh-pi-ctl --profile pi-tui upgrade 0.6.0`。CTL 不会自动升级 DSH，也不会在安装或升级时自动启动、停止或重启 Host。
+
 ### Next / npm 线（验证）
 
 `@next` 与 DSH `@alpha` 是独立移动的验证渠道，不承诺始终互相兼容；安装前确认实际版本及 peer/engine 范围：
@@ -67,10 +88,7 @@ Native 业务命令接入同一用户已运行的本地 Daemon Host，与 TUI �
 
 支持 Linux、macOS 和 Windows x64；CTL 0.1.0 的推荐配对为 PiTUI 0.6.0 + DSH `0.2.2-rc.5`，详细兼容性和使用方式见配套项目。
 
-~~~sh
-npm install -g @xmoon76/dsh-pi-ctl
-dsh-pi-ctl --help
-~~~
+安装与升级方式见上文；执行 `dsh-pi-ctl --help` 查看命令。
 
 ## 功能
 

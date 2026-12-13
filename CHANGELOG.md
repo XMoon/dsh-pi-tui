@@ -27,6 +27,23 @@ dsh plugin --profile pi-tui -- add @xmoon76/dsh-pi-tui@0.6.0
 dsh --profile pi-tui
 ```
 
+**使用配套 CLI 安装或升级**：已安装兼容 DSH 时，也可以使用 [dsh-pi-ctl](https://github.com/XMoon/dsh-pi-ctl) 检查兼容性并安装指定版本：
+
+```sh
+npm install -g @xmoon76/dsh-pi-ctl@0.1.0 --registry=https://registry.npmjs.org
+dsh-pi-ctl --profile pi-tui install 0.6.0
+dsh-pi-ctl --profile pi-tui tui
+```
+
+已有 PiTUI 的用户可改用：
+
+```sh
+dsh-pi-ctl --profile pi-tui upgrade 0.6.0 --check
+dsh-pi-ctl --profile pi-tui upgrade 0.6.0
+```
+
+CTL 不会自动升级 DSH，也不会在安装或升级时自动启动、停止或重启 Host；仍须遵循上文的安全升级要求。
+
 历史兼容配对：`@deepseek-ai/dsh@0.2.2-rc.1` + `@xmoon76/dsh-pi-tui@0.5.6`；`@deepseek-ai/dsh@0.2.1-rc.5` + `@xmoon76/dsh-pi-tui@0.5.5`。跨 DSH 数据版本不保证原地回退。
 
 Direct 仍可通过 `DSH_PI_TUI_BACKEND=direct dsh --profile pi-tui`（PowerShell：`$env:DSH_PI_TUI_BACKEND='direct'; dsh --profile pi-tui`）或 `/settings → Host → Backend` 显式选择；环境变量优先于 Profile 设置，但不写回设置。POSIX 命令前缀仅作用于该次调用；PowerShell 赋值在当前 shell 中持续有效，返回 Profile 设置或默认值前请执行 `Remove-Item Env:DSH_PI_TUI_BACKEND` 或关闭该 shell。恢复时若 Session 仍由 Host 持有，请先按现有 Writer 与 Host 管理规则安全释放，不强制抢占。Direct 计划退休，下一版本可能移除，但这不是移除承诺。Web 和 ACP 不会因默认 Daemon 而自动启用。
