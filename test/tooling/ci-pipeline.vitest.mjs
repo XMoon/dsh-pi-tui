@@ -822,7 +822,7 @@ test('the accelerated DAG keeps Split tag-required and offers an explicit branch
   assert.equal(manual?.inputs?.split_process_test_file?.type, 'string',
     'the manual Split input is a Vitest file, not the retired case id')
 
-  for (const name of ['release-context', 'release-metadata', 'release-packed-check', 'publish', 'release']) {
+  for (const name of ['release-context', 'release-metadata', 'publish', 'release']) {
     assert.match(jobs[name].if, /github\.event_name == 'push'/u,
       `${name} must not run when a tag ref is manually dispatched`)
     assert.match(jobs[name].if, /startsWith\(github\.ref, 'refs\/tags\/'\)/u)

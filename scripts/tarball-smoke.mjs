@@ -1148,6 +1148,14 @@ console.log('installed Darwin native helper exposes the pinned five-function API
         ], { cwd: probeDir })
         check('all exports entries import', importRun.status === 0 && importRun.stdout.includes('imports-ok'),
           importRun.status === 0 ? '' : importRun.stderr.slice(0, 200))
+        const sixelLoad = run(process.execPath, ['--input-type=module', '-e', [
+          "import { createRequire } from 'node:module'",
+          `const require = createRequire(${JSON.stringify(join(installed, 'dist', 'index.mjs'))})`,
+          "const codec = require(require.resolve('sixel'))",
+          "if (typeof codec.sixelEncode !== 'function' || typeof codec.introducer !== 'function') throw new Error('missing SIXEL codec functions')",
+        ].join('\n')], { cwd: probeDir })
+        check('installed SIXEL codec loads from the published bundle',
+          sixelLoad.status === 0, sixelLoad.status === 0 ? '' : resultDetail(sixelLoad))
         // The native helper is lazy: merely importing the package must not
         // dlopen the Darwin addon, and on a non-Darwin runner the shipped
         // Mach-O files must never be loaded.
