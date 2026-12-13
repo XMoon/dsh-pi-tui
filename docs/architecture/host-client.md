@@ -190,8 +190,8 @@ second Host service or runtime graph.
 
 `dsh --profile pi-tui` selects ONE backend per cold launch. The single
 configuration authority is the official Profile Config `tui-startup.backend`
-(rendered by the startup row's `.volatile()` schema), overridable for one launch
-by the `DSH_PI_TUI_BACKEND` environment variable. The fixed precedence is
+(rendered by the startup row's `.volatile()` schema), overridable by
+`DSH_PI_TUI_BACKEND` in the launch environment. The fixed precedence is
 `DSH_PI_TUI_BACKEND` > Profile backend > the platform default
 (`daemon` on Linux, macOS and Windows; `direct` elsewhere).
 There is no `--backend` CLI flag and no `wire-local` alias: an empty or unknown

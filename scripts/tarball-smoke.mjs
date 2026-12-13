@@ -66,7 +66,7 @@ import {
   restoreDshInstall,
   sourceInstallPackages,
 } from './lib/dsh-distribution.mjs'
-import { COMPAT_MATRIX } from './lib/dsh-compat.mjs'
+import { currentDshWindow } from './lib/dsh-compat.mjs'
 import { pnpmExecutable } from './lib/process.mjs'
 import { prepareNpmInstallCache } from './lib/test-install-cache.mjs'
 
@@ -352,8 +352,8 @@ function main() {
     // range in preference to the DSH peer ranges, so a manifest that only has
     // the field in the working tree would ship a different floor than the one
     // the build and the matrix gate verified.
-    const expectedDshEngine = `>=${COMPAT_MATRIX.matrix.at(-1).dshFrom}`
-    check('published manifest restates the matrix floor as engines.dsh',
+    const expectedDshEngine = currentDshWindow()
+    check('published manifest restates the matrix window as engines.dsh',
       pkg.engines?.dsh === expectedDshEngine, `engines.dsh=${String(pkg.engines?.dsh)}`)
     const storeClosure = ['@deepseek-ai/dsh-client-store', 'zustand', 'immer']
     check('published manifest does not declare the Store closure as runtime dependencies',

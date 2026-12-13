@@ -7,11 +7,23 @@
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-13
+
 ### 新增
 
+- **Daemon 默认启动与首次引导**：Linux、macOS 和受支持的原生 Windows 11 x64 环境在没有显式 Backend 选择时默认启动独立 Host。符合条件的普通冷启动通过轻量提示让用户选择运行方式；选择 Later 不保存决定。既有显式 Direct 用户会获得一次迁移提醒，可确认保留 Direct 或切换至 Daemon。确认后的选择不会反复提示；既有显式 USER Daemon 配置正常启动时不自动弹出该引导。切换在保存验证后安全退出，下一次启动生效，不自动热切换或停止 Host。
+- **统一 Daemon 管理入口**：`/settings → Host → Backend` 提供可选服务设置；Linux 可安装用户服务并显式启用登录自启，macOS 可选择登录自启与异常退出恢复，Windows 可注册当前普通用户的登录任务（不是 Windows Service，不提供异常退出自动恢复）。支持保留现状或稍后处理。显示实际管理结果及 Linger 提示，不自动开启 Linger，不自动迁移、停止或启动已有 Host。
+- **Session Browser 归档与 Pin/Unpin**：支持归档、取消归档和固定、取消固定会话；归档会话保持可见且只读。
 - **Session Browser 选中重命名**：在 Session Browser 的 Actions 中选择 Rename，可直接编辑已绘制 Session 的标题并保存。当前 Session 复用既有写入路径；Direct 冷 Session 会提示先显式 Open，不会隐式打开；归档、迁移、格式未知或已失效的目标不会被写入。保存失败不会自动重试，结果未知时明确提示。
 - **Session Browser 选中 Fork**：在 Session Browser 的 Actions 中选择 Fork，可从选中 Session 的最近完成前缀创建一个新的独立 Session，并在原列表反馈其完整 Session ID。当前 Session、草稿、工作队列和 Workspace 选择意图保持不变，新 Session 不会自动打开，仍需显式 Open。Direct 与 Daemon 模式均适用；已归档、迁移中或已失效的目标不会创建。
 - **Session Browser Workspace 管理**：在 Session Browser 中选中已注册的 Workspace 文件夹并按 F3，可重命名、上移/下移或移除该 Workspace 注册。重命名只改标题；移动按 Host 真实顺序逐格进行（Current/Next 置顶显示不被视为 Host 顺序）；移除只删除注册，不删除目录、文件或 Session，也不会停止正在运行的任务。若移除的是下次新建 Session 的目标 Workspace，该选择会自动清除为未选择。
+- **Session Browser 视图**：支持 Workspace、Tree、Flat 三种分组，Activity / Updated 排序，以及归档 Hide / Show / Only 筛选；视图选择属于当前 Client，不写入 Host 配置。
+
+### 改进
+
+- Daemon 自动新建会话使用 Host 的独占空白 Session 分配，避免两个普通 TUI 窗口意外复用同一空白会话。显式恢复或选择已有 Session 仍允许有意共享。
+- 改善原生 Daemon 管理的身份核验、状态分类、停止及显式重启；保留已有 systemd、launchd 定义和用户自定义配置。无法证明目标身份或启动条件不满足时明确拒绝，不猜测 PID、不自动回退。
+- 改善运行诊断与交互式终端隔离，普通运行日志按 Direct、Client、Host 分角色写入 `$DSH_HOME/logs/pi-tui-runtime/` 下的私有文件，避免诊断输出破坏活跃 TUI 或外部编辑器画面。
 
 ### 安全
 
@@ -19,8 +31,27 @@
 
 ### 修复
 
-- Fullscreen 拖选复制去除布局补白和软折行，保留真实换行与代码缩进。
-- Daemon 模式：修复无会话 Client 在 Settings 保存 Daemon→Direct 后退出时不显示整机 Host 停止确认、且无法退出的问题。
+- Fullscreen 拖选复制去除布局补白和软折行，保留真实换行与代码缩进；修复 Windows Unicode 复制乱码，以及 Windows/WSL、macOS、Wayland 文本粘贴路径中附加或误删末尾换行的问题。
+- 修复 Daemon 模式无会话 Client 保存 Daemon→Direct 后无法正常退出或缺少整机 Host 停止确认的问题；恢复 Remote 中 `/preset` 查询/设置、`/copy`、`/yolo` 的可见结果反馈。
+- 修复回退到仅含非人工消息的 Turn 时误借下一轮输入、创建错误 Fork 的问题；修复取消 Session 打开时未释放 Preset 观察的问题。
+- 修复 Regular 模式计划审批时计划内容仍被折叠不可读、Modal 关闭后 Footer 导航可能失效，以及 Task Quick Down 快捷键说明与实际行为不一致的问题。
+- 修复 Linux 进程退出竞态中的 Host 发现分类，以及 macOS Native Client 使用明确 DSH 安装入口时的身份读取问题。
+
+### 兼容性与升级
+
+0.6.0 要求 Node.js ≥24.9.0，DSH `>=0.2.2-rc.3 <0.2.3-0`，推荐固定使用 DSH 0.2.2-rc.5；不支持 0.2.3 或后续系列（包括预发行版本）。
+
+```sh
+npm install -g --allow-scripts=@deepseek-ai/dsh-subprocess-local,koffi,node-pty @deepseek-ai/dsh@0.2.2-rc.5
+dsh plugin --profile pi-tui -- add @xmoon76/dsh-pi-tui@0.6.0
+dsh --profile pi-tui
+```
+
+本版本内部 Host/Client 协议为 `dsh-pi-tui/local/3`，与旧 `local/2` Host 不兼容。升级前完成在途 Turn/Job，备份 Profile 与所需数据，并使用匹配旧 Host 的 CLI 显式停止旧 Host，再安装新版本。新 Client 不会自动停止或替换不兼容 Host；如已先更新，请按 Daemon 指南执行受控停止/重启。跨 DSH Runtime 不是热升级。
+
+Direct 仍可通过 `DSH_PI_TUI_BACKEND=direct dsh --profile pi-tui`（PowerShell：`$env:DSH_PI_TUI_BACKEND='direct'; dsh --profile pi-tui`）或 `/settings → Host → Backend` 显式选择；环境变量优先于 Profile 设置，但不写回设置。POSIX 命令前缀仅作用于该次调用；PowerShell 赋值在当前 shell 中持续有效，返回 Profile 设置或默认值前请执行 `Remove-Item Env:DSH_PI_TUI_BACKEND` 或关闭该 shell。恢复时若 Session 仍由 Host 持有，请先按现有 Writer 与 Host 管理规则安全释放，不强制抢占。Direct 计划退休，下一版本可能移除，但这不是移除承诺。Web 和 ACP 不会因默认 Daemon 而自动启用。
+
+历史兼容配对：`@deepseek-ai/dsh@0.2.2-rc.1` + `@xmoon76/dsh-pi-tui@0.5.6`；`@deepseek-ai/dsh@0.2.1-rc.5` + `@xmoon76/dsh-pi-tui@0.5.5`。跨 DSH 数据版本不保证原地回退。
 
 ## [0.5.9] - 2026-12-01
 
@@ -1911,7 +1942,8 @@ dsh --profile pi-tui
 - 全屏布局、Ctrl+F 搜索、主题系统。
 - 单包发布模型。
 
-[Unreleased]: https://github.com/XMoon/dsh-pi-tui/compare/v0.5.9...HEAD
+[Unreleased]: https://github.com/XMoon/dsh-pi-tui/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/XMoon/dsh-pi-tui/compare/v0.5.9...v0.6.0
 [0.5.9]: https://github.com/XMoon/dsh-pi-tui/compare/v0.5.8...v0.5.9
 [0.5.8]: https://github.com/XMoon/dsh-pi-tui/compare/v0.5.6...v0.5.8
 [0.5.6]: https://github.com/XMoon/dsh-pi-tui/compare/v0.5.5...v0.5.6

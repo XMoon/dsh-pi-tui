@@ -143,7 +143,7 @@ function installCandidate(invocation, tarball, harnessDir, env) {
 function floorNoticeFor(oldVersion) {
   if (semver.lt(oldVersion, FLOOR_DSH_VERSION)) {
     return {
-      requires: FLOOR_DSH_VERSION,
+      requires: COMPAT_MATRIX.current.requires,
       // Derived from the matrix's own upgrade command, so a floor or target
       // move cannot leave this smoke asserting a stale recovery string.
       upgradeCommand: COMPAT_MATRIX.current.upgradeCommand,
@@ -163,12 +163,12 @@ function assertBoundary(output, status, oldVersion = OLD_DSH_VERSION, expectedBu
   const notice = floorNoticeFor(oldVersion)
   if (notice === undefined) throw new Error(`no floor notice tier for DSH ${oldVersion}`)
   const friendly = output.includes(`running dsh ${oldVersion}`)
-    && output.includes(`DeepSeek Harness ${notice.requires} or later`)
+    && output.includes(notice.requires)
   if (friendly) {
     const required = [
       'dsh-pi-tui',
       `running dsh ${oldVersion}`,
-      `DeepSeek Harness ${notice.requires} or later`,
+      notice.requires,
       notice.upgradeCommand,
       'dsh --profile pi-tui',
     ]

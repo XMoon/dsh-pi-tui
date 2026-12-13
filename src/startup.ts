@@ -137,13 +137,9 @@ export const inject = ['cmdlineArgs']
  * it is shown as the fallback version label (`>= <since>`) when the
  * bundle's own version cannot be read, so the message stays truthful.
  *
- * The current line has a minimum of the published npm release
- * dsh-v0.2.1-rc.2 and a recommended upgrade target of the newer
- * dsh-v0.2.1-rc.5. The recovery guidance names the recommended published
- * upgrade target — which may be NEWER than the floor — and allows its native
- * install scripts. The already-published 0.5.0 line keeps its own
- * rc.1-era contract and remains the compatible fallback for a
- * dsh-v0.2.0-rc.1 runtime.
+ * The current matrix defines both bounds and the recommended published DSH
+ * target. Recovery guidance names that target and allows its native install
+ * scripts. Historical compatible TUI lines remain available below the floor.
  */
 export interface HarnessCompatEntry {
   /** Inclusive lower bound of the incompatible range; absent = unbounded below. */
@@ -154,7 +150,7 @@ export interface HarnessCompatEntry {
   since: string
   /** Human-readable requirement, e.g. `DeepSeek Harness 0.1.7-alpha.2 or later`. */
   requires: string
-  /** The target DSH version to install when the current runtime is too old. */
+  /** The recommended DSH version to install outside the supported window. */
   upgradeDsh?: string
   /** An exact install command when the target needs install-script flags. */
   upgradeCommand?: string
@@ -179,6 +175,7 @@ interface CompatMatrixRow {
 interface CompatMatrix {
   current: {
     since: string
+    dshBefore: string
     requires: string
     upgradeDsh: string
     upgradeCommand: string
@@ -206,7 +203,7 @@ const CURRENT_DSH_REQUIREMENT: HarnessCompatEntry = {
  * oldest to newest so `harnessCompatEntryFor()` can return the first matching
  * range. The oldest entry is the catch-all floor; each matrix row contributes
  * a range that ends at the NEXT row's lower bound (the last row is the current
- * supported line and produces no incompatible entry).
+ * supported line ends at current.dshBefore).
  *
  * Two boundaries are worth keeping in mind: cross-core prereleases do not
  * satisfy an older TUI package's semver peer range, and the official
@@ -220,6 +217,7 @@ export const HARNESS_COMPAT: readonly HarnessCompatEntry[] = [
     max: COMPAT.matrix[index + 1].dshFrom,
     ...(row.tui === undefined ? {} : { fallbackTui: row.tui }),
   })),
+  { ...CURRENT_DSH_REQUIREMENT, min: COMPAT.current.dshBefore },
 ]
 
 /** The compat entry covering the installed dsh version, or undefined when
@@ -291,7 +289,7 @@ export function incompatibleHarnessMessage(installed: string, entry: HarnessComp
   const recovery: string[] = []
   if (entry.upgradeDsh !== undefined) {
     recovery.push(
-      'Upgrade DeepSeek Harness:',
+      entry.max === undefined ? 'Install the recommended DeepSeek Harness version:' : 'Upgrade DeepSeek Harness:',
       `  ${entry.upgradeCommand ?? `npm install -g @deepseek-ai/dsh@${entry.upgradeDsh}`}`,
     )
   }

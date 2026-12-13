@@ -65,13 +65,13 @@ case "$SPLIT_LANE" in
     pair "$MIXED" "$NEW" default
     run_selected mixed-reload split-upgrade "$U/client-reload.vitest.ts" \
       "$reload_title" 'an old local/2 Client refuses a live local/3 Host without authenticating or mutating its Turn'
-    pair "$COMPATIBLE" "$NEW" compatibility
+    pair "$COMPATIBLE" "$NEW" default
     run_selected compatible-reload split-upgrade "$U/client-reload.vitest.ts" "$reload_title"
     run_full cross-build split-upgrade "$U/cross-build-compatibility.vitest.ts"
     run_full native-old-client split-upgrade-compatibility "$U/native-compatibility-old-client.vitest.ts"
     # This case removes the installed target of the running current build.
     # The second artifact admits a distinct pair; it is not a downgrade proof.
-    pair "$NEW" "$COMPATIBLE" compatibility
+    pair "$NEW" "$COMPATIBLE" default
     run_selected target-invalid split-upgrade "$U/client-reload.vitest.ts" \
       'the destructive target-invalid refusal keeps the live old Host, Session and held Turn'
     ;;
@@ -115,7 +115,7 @@ case "$SPLIT_LANE" in
     run_full upgrade-launchd split-upgrade-launchd
     ;;
   darwin-cross)
-    pair "$COMPATIBLE" "$NEW" compatibility
+    pair "$COMPATIBLE" "$NEW" default
     run_full darwin-cross split-upgrade "$U/cross-build-compatibility.vitest.ts"
     ;;
   selected)

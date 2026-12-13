@@ -16,7 +16,7 @@ uses the same profile-scoped local endpoint (a native Windows Named Pipe).
 
 Daemon is the default on Linux, macOS and Windows. An explicit saved Direct
 preference still takes precedence over that default. To recover or use Direct
-for a single interactive launch:
+without changing the saved preference (POSIX command prefix, one invocation):
 
 ~~~sh
 DSH_PI_TUI_BACKEND=direct dsh --profile pi-tui
@@ -28,10 +28,14 @@ PowerShell:
 $env:DSH_PI_TUI_BACKEND='direct'; dsh --profile pi-tui
 ~~~
 
+The PowerShell assignment persists in the current shell after dsh exits.
+To return to the Profile setting or default, run
+`Remove-Item Env:DSH_PI_TUI_BACKEND` or close that shell.
+
 Alternatively, set **/settings → Host → Backend** to `daemon`
 and start a new TUI. This stored setting applies on the next launch only;
-it does not change the backend of a Client already running. A one-launch
-`DSH_PI_TUI_BACKEND` override has precedence over the Profile setting and
+it does not change the backend of a Client already running. A
+`DSH_PI_TUI_BACKEND` override in the launch environment has precedence over the Profile setting and
 does not write it back.
 
 A normal eligible cold launch offers a small runtime Overlay on the main

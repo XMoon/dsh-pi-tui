@@ -1,4 +1,5 @@
 import { statSync } from 'node:fs'
+import { vi } from 'vitest'
 import type { Context, Fiber } from '@deepseek-ai/cordis'
 import { LlmAdapter, type GenerateOptions, type StreamChunk } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
@@ -281,6 +282,7 @@ export async function mountRemoteRunner(
 
   const vt = new VirtualTerminal(100, 30)
   let pane: TspPane | undefined
+  let tspInputBound = false
   const previousRenderer = process.env.DSH_PI_TUI_RENDERER
   life.defer(() => {
     if (previousRenderer === undefined) delete process.env.DSH_PI_TUI_RENDERER
@@ -295,6 +297,22 @@ export async function mountRemoteRunner(
     })
     life.defer(() => pane?.restore())
     process.env.DSH_PI_TUI_RENDERER = 'tsp'
+    // A painted frame can precede the real input bind. Observe that bind on
+    // the production renderer, without replacing the connector or its input.
+    const tsp = await import('../../src/tui/tsp/session.ts')
+    const connect = tsp.connectTspRenderer
+    const spy = vi.spyOn(tsp, 'connectTspRenderer').mockImplementation(async options => {
+      const renderer = await connect(options)
+      if (renderer !== undefined) {
+        const bind = renderer.bindInput
+        renderer.bindInput = function (handlers) {
+          bind.call(this, handlers)
+          tspInputBound = true
+        }
+      }
+      return renderer
+    })
+    life.defer(() => spy.mockRestore())
   } else {
     const restoreTerminal = await import('./runner-harness.ts').then(m => m.installVirtualProcessTerminal(vt))
     life.defer(restoreTerminal)
@@ -356,14 +374,13 @@ export async function mountRemoteRunner(
     )
   })
   await runnerFiber
-  // Let the startup composition settle (mount + initial hydration).
-  await waitFor('remote runner mount', () => pane === undefined
-    ? vt.getViewport().join('').length > 0
-    : pane.frameCount() > 0, 20_000)
   const dispose = async (): Promise<void> => {
     await runnerFiber.dispose()
   }
   life.defer(dispose)
+  await waitFor('remote runner mount', () => pane === undefined
+    ? vt.getViewport().join('').length > 0
+    : pane.frameCount() > 0 && tspInputBound, 20_000)
   return {
     host,
     runnerFiber,

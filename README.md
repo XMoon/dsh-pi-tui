@@ -21,7 +21,7 @@ Agent Loop、模型、工具、持久化、权限和并发写入权威都属于 
 
 ### Stable / latest
 
-**0.5.9 是本 README 对应的稳定发布版本（npm `@latest`）**。推荐搭配 **DSH 0.2.2-rc.5**；先安装 DeepSeek Harness，再将 TUI 添加到 `pi-tui` Profile：
+**0.6.0 是本 README 对应的稳定发布版本（npm `@latest`）**。推荐搭配 **DSH 0.2.2-rc.5**；先安装 DeepSeek Harness，再将 TUI 添加到 `pi-tui` Profile：
 
 ~~~sh
 npm install -g --allow-scripts=@deepseek-ai/dsh-subprocess-local,koffi,node-pty @deepseek-ai/dsh@0.2.2-rc.5
@@ -29,25 +29,25 @@ dsh plugin --profile pi-tui -- add @xmoon76/dsh-pi-tui@latest
 dsh --profile pi-tui
 ~~~
 
-### 精确版本配对（0.5.9）
+### 精确版本配对（0.6.0）
 
-**0.5.9 要求 Node.js ≥24.9.0、DSH ≥0.2.2-rc.3，推荐使用 DSH 0.2.2-rc.5**（本版本的精确验证目标）。需要可复现安装时，固定两个包的版本：
+**0.6.0 要求 Node.js ≥24.9.0、DSH `>=0.2.2-rc.3 <0.2.3-0`，推荐使用 DSH 0.2.2-rc.5**（本版本的精确验证目标）。需要可复现安装时，固定两个包的版本：
 
 ~~~sh
 npm install -g --allow-scripts=@deepseek-ai/dsh-subprocess-local,koffi,node-pty @deepseek-ai/dsh@0.2.2-rc.5
-dsh plugin --profile pi-tui -- add @xmoon76/dsh-pi-tui@0.5.9
+dsh plugin --profile pi-tui -- add @xmoon76/dsh-pi-tui@0.6.0
 dsh --profile pi-tui
 ~~~
 
 | TUI | DSH | 状态 |
 |---|---|---|
-| `0.5.9` | `>=0.2.2-rc.3`；推荐 `0.2.2-rc.5` | **本发布版本** |
+| `0.6.0` | `>=0.2.2-rc.3 <0.2.3-0`；推荐 `0.2.2-rc.5` | **本发布版本** |
 | `0.5.6` | `0.2.2-rc.1` | 历史兼容版本 |
 | `0.5.5` | `0.2.1-rc.5` | 历史兼容版本 |
 
 **干净安装**：只需执行上面的 DSH 插件安装命令，不需要手动安装 `@deepseek-ai/dsh-client-store`、`zustand` 或 `immer`。Daemon Client 自身启动失败时会提供 `$DSH_HOME/logs/pi-tui-client/startup-*.log` 诊断文件位置；`daemon logs` 仅查看 Host 日志。
 
-**升级注意**：跨 DSH Runtime 升级必须先完成正在运行的 Turn/Job、停止旧 Host 并备份 Profile、Session 与所需数据；不保证跨 DSH 数据 Schema 的原地回退。不要将 0.5.9 配到 DSH rc.2 或更早版本。完整配对和恢复方法见[兼容性指南](docs/guides/dsh-compatibility.md)。
+**升级注意**：跨 DSH Runtime 升级必须先完成正在运行的 Turn/Job、停止旧 Host 并备份 Profile、Session 与所需数据；不保证跨 DSH 数据 Schema 的原地回退。不要将 0.6.0 配到 DSH rc.2 或更早版本，也不要配到 0.2.3 或更新系列（包括预发行版本）。完整配对和恢复方法见[兼容性指南](docs/guides/dsh-compatibility.md)。
 
 ### Next / npm 线（验证）
 
@@ -65,13 +65,13 @@ dsh --profile pi-tui
 
 | | Direct | Daemon（Linux/macOS/Windows 11 x64 默认） |
 |---|---|---|
-| 启动 | `DSH_PI_TUI_BACKEND=direct dsh --profile pi-tui`（PowerShell：`$env:DSH_PI_TUI_BACKEND='direct'; dsh --profile pi-tui`） | `dsh --profile pi-tui`（无已保存的覆盖值时） |
+| 启动 | `DSH_PI_TUI_BACKEND=direct dsh --profile pi-tui`（PowerShell：`$env:DSH_PI_TUI_BACKEND='direct'; dsh --profile pi-tui`） | `dsh --profile pi-tui`（无环境变量或已保存的 Direct 覆盖值时） |
 | 进程 | TUI 与 Host 同进程 | Host 独立运行，TUI 是可断开的 Client |
 | 多入口 | 当前进程内的交互界面 | 多个 TUI + 官方 Web + 可选本地 ACP 访问同一 Host/Session |
 | 退出 | 结束 Direct 程序 | 默认仅断开 Client，Host 不因此自动停止 |
 | 系统服务 | 无需额外管理 | 可选 Linux systemd 用户服务 / macOS LaunchAgent / Windows 登录任务 |
 
-Daemon 的选择也可以在 `/settings → Host → Backend` 保存，**下一次冷启动**生效；`DSH_PI_TUI_BACKEND` 仅覆盖本次启动、不写回设置。安装系统服务不是 Daemon 的前提，切换后端也不会热迁移 Host。所有实例仍由同一 Profile 和 DSH 官方 Session/Agent 权威管理。
+Daemon 的选择也可以在 `/settings → Host → Backend` 保存，**下一次冷启动**生效；`DSH_PI_TUI_BACKEND` 优先于 Profile 设置、不写回设置。POSIX 命令前缀仅作用于该次调用；PowerShell 赋值在当前 shell 中持续有效，返回 Profile 设置或默认值前请执行 `Remove-Item Env:DSH_PI_TUI_BACKEND` 或关闭该 shell。安装系统服务不是 Daemon 的前提，切换后端也不会热迁移 Host。所有实例仍由同一 Profile 和 DSH 官方 Session/Agent 权威管理。
 
 ### Agent、任务与会话
 
