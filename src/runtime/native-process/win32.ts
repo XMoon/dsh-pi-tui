@@ -156,7 +156,8 @@ const PROTECTED_DACL_SECURITY_INFORMATION = 0x80000000
 const SE_DACL_PRESENT = 0x0004
 const SDDL_REVISION_1 = 1
 
-let loaded: { readonly ok: true; readonly bridge: Win32Bridge } | { readonly ok: false; readonly code: Win32NativeFailure } | undefined
+type BridgeLoad = { readonly ok: true; readonly bridge: Win32Bridge } | { readonly ok: false; readonly code: Win32NativeFailure }
+let loaded: { readonly anchor: string | undefined; readonly result: BridgeLoad } | undefined
 
 type NativeCall = (...args: never[]) => unknown
 
@@ -164,11 +165,11 @@ function bind(context: BindingContext, library: ReturnType<typeof import('koffi'
   return library.func('__stdcall', name, result, [...args]) as unknown as NativeCall
 }
 
-function loadBridge(): { readonly ok: true; readonly bridge: Win32Bridge } | { readonly ok: false; readonly code: Win32NativeFailure } {
-  if (loaded !== undefined) return loaded
-  let result: { readonly ok: true; readonly bridge: Win32Bridge } | { readonly ok: false; readonly code: Win32NativeFailure }
+function loadBridge(dshAnchor?: string): BridgeLoad {
+  if (loaded !== undefined && loaded.anchor === dshAnchor) return loaded.result
+  let result: BridgeLoad
   try {
-    const anchor = installedDshAnchor()
+    const anchor = dshAnchor ?? installedDshAnchor()
     if (anchor === undefined) throw new Error('native win32: no installed DSH anchor')
     const koffi = createRequire(import.meta.url)(resolveDshKoffi(anchor)) as typeof import('koffi')
     const kernel32 = koffi.load('kernel32.dll')
@@ -211,7 +212,7 @@ function loadBridge(): { readonly ok: true; readonly bridge: Win32Bridge } | { r
   } catch {
     result = { ok: false, code: 'NATIVE_UNAVAILABLE' }
   }
-  loaded = result
+  loaded = { anchor: dshAnchor, result }
   return result
 }
 
@@ -249,8 +250,8 @@ export function win32SystemDirectory(): string | undefined {
 }
 
 /** The SID of the token's real user (TokenUser), never a username or environment value. */
-export function win32CurrentTokenSid(): string | undefined {
-  const load = loadBridge()
+export function win32CurrentTokenSid(dshAnchor?: string): string | undefined {
+  const load = loadBridge(dshAnchor)
   if (!load.ok) return undefined
   const bridge = load.bridge
   const processHandle = bridge.openProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, false, process.pid)
@@ -277,20 +278,20 @@ export function win32CurrentTokenSid(): string | undefined {
 }
 
 /** Read the current kernel identity of one pid through Win32. */
-export function readWin32KernelProcessObservation(pid: number): KernelObservation {
+export function readWin32KernelProcessObservation(pid: number, dshAnchor?: string): KernelObservation {
   if (process.platform !== 'win32') return { kind: 'unknown', code: 'NATIVE_UNAVAILABLE' }
-  const opened = openWin32Process(pid)
+  const opened = openWin32Process(pid, dshAnchor)
   if (opened.kind !== 'ok') return opened
   try {
     return { kind: 'alive', identity: opened.capture.identity }
   } finally {
-    closeWin32Handle(opened.capture.handle)
+    closeWin32Handle(opened.capture.handle, dshAnchor)
   }
 }
 
 /** Open a process handle and return its exact identity after one live observation. */
-export function openWin32Process(pid: number): Win32ProcessOpen {
-  const load = loadBridge()
+export function openWin32Process(pid: number, dshAnchor?: string): Win32ProcessOpen {
+  const load = loadBridge(dshAnchor)
   if (!load.ok) return { kind: 'unknown', code: load.code }
   const bridge = load.bridge
   const handle = bridge.openProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, false, pid)
@@ -353,8 +354,8 @@ export function openWin32Process(pid: number): Win32ProcessOpen {
 }
 
 /** Close one Win32 handle; callers track ownership exactly once. */
-export function closeWin32Handle(handle: Win32Handle): void {
-  const load = loadBridge()
+export function closeWin32Handle(handle: Win32Handle, dshAnchor?: string): void {
+  const load = loadBridge(dshAnchor)
   if (!load.ok) return
   load.bridge.closeHandle(handle)
 }
@@ -374,8 +375,8 @@ export async function waitWin32Handle(handle: Win32Handle, timeoutMs: number): P
 }
 
 /** Read the security descriptor of one open kernel/file handle. */
-function readSecurityInfo(handle: Win32Handle, objectType: number): Win32SecurityView | undefined {
-  const load = loadBridge()
+function readSecurityInfo(handle: Win32Handle, objectType: number, dshAnchor?: string): Win32SecurityView | undefined {
+  const load = loadBridge(dshAnchor)
   if (!load.ok) return undefined
   const bridge = load.bridge
   const owner = Buffer.alloc(8)
@@ -684,8 +685,8 @@ export function createWin32StopWaiter(scopeId: string, instanceId: string): Win3
 }
 
 /** Whether a path is on a local fixed NTFS volume (the PR2 supported domain). */
-export function isWin32LocalFixedNtfs(path: string): boolean {
-  const load = loadBridge()
+export function isWin32LocalFixedNtfs(path: string, dshAnchor?: string): boolean {
+  const load = loadBridge(dshAnchor)
   if (!load.ok) return false
   const bridge = load.bridge
   const root = path.slice(0, 2) + '\\'
@@ -699,8 +700,8 @@ export function isWin32LocalFixedNtfs(path: string): boolean {
 }
 
 /** Read Win32 file attributes; undefined when the path is absent or unreadable. */
-export function win32FileAttributes(path: string): { readonly directory: boolean; readonly reparse: boolean } | undefined {
-  const load = loadBridge()
+export function win32FileAttributes(path: string, dshAnchor?: string): { readonly directory: boolean; readonly reparse: boolean } | undefined {
+  const load = loadBridge(dshAnchor)
   if (!load.ok) return undefined
   const value = load.bridge.getFileAttributesW(path) >>> 0
   if (value === 0xffffffff) return undefined
@@ -711,8 +712,8 @@ export function win32FileAttributes(path: string): { readonly directory: boolean
 }
 
 /** Open one existing path for a security-descriptor read without following a final reparse. */
-function openExistingPath(path: string): Win32Handle | undefined {
-  const load = loadBridge()
+function openExistingPath(path: string, dshAnchor?: string): Win32Handle | undefined {
+  const load = loadBridge(dshAnchor)
   if (!load.ok) return undefined
   const handle = load.bridge.createFileW(path, READ_CONTROL | FILE_READ_ATTRIBUTES, FILE_SHARE_ALL, null, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, null)
   return handle === null || handle === undefined ? undefined : handle
@@ -733,16 +734,16 @@ export function win32PrivateDirectorySafe(path: string): boolean {
 }
 
 /** Verify one existing product file is a real, non-reparse, private object. */
-export function win32PrivateFileSafe(path: string): boolean {
-  const attributes = win32FileAttributes(path)
+export function win32PrivateFileSafe(path: string, dshAnchor?: string): boolean {
+  const attributes = win32FileAttributes(path, dshAnchor)
   if (attributes === undefined || attributes.directory || attributes.reparse) return false
-  const handle = openExistingPath(path)
+  const handle = openExistingPath(path, dshAnchor)
   if (handle === undefined) return false
   try {
-    const sid = win32CurrentTokenSid()
-    return sid !== undefined && isOwnerPrivateAcl(readSecurityInfo(handle, SE_FILE_OBJECT), sid)
+    const sid = win32CurrentTokenSid(dshAnchor)
+    return sid !== undefined && isOwnerPrivateAcl(readSecurityInfo(handle, SE_FILE_OBJECT, dshAnchor), sid)
   } finally {
-    closeWin32Handle(handle)
+    closeWin32Handle(handle, dshAnchor)
   }
 }
 
@@ -750,7 +751,7 @@ export function win32PrivateFileSafe(path: string): boolean {
  * true missing path is `missing`; every other lstat/open/type/ACL failure is
  * `unsafe` so a caller cannot treat a dangling link or unreadable target as
  * absent. */
-export function win32PrivateFileStatus(path: string): 'missing' | 'private' | 'unsafe' {
+export function win32PrivateFileStatus(path: string, dshAnchor?: string): 'missing' | 'private' | 'unsafe' {
   let info
   try {
     info = lstatSync(path)
@@ -758,7 +759,7 @@ export function win32PrivateFileStatus(path: string): 'missing' | 'private' | 'u
     return (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'missing' : 'unsafe'
   }
   if (info.isSymbolicLink() || !info.isFile()) return 'unsafe'
-  return win32PrivateFileSafe(path) ? 'private' : 'unsafe'
+  return win32PrivateFileSafe(path, dshAnchor) ? 'private' : 'unsafe'
 }
 
 /** Create one directory with a protected owner-only DACL; an already existing

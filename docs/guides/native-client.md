@@ -2,9 +2,10 @@
 
 `@xmoon76/dsh-pi-tui/native-client` is the typed, headless ESM entry for a
 same-user local process that attaches to an already-running PiTUI daemon Host.
-It is supported on Node 24, Linux and macOS with the exact qualified DSH
+It is supported on Node 24, Linux, macOS and Windows x64 (ordinary
+local fixed-NTFS profiles) with the exact qualified DSH
 `0.2.2-rc.5` runtime and the existing `local/3` Host/Client contract. It does not
-change the package-wide DSH floor or the Windows/TUI/ACP support matrix.
+change the package-wide DSH floor or the TUI/ACP support matrix.
 
 The entry imports inertly. It does not start a TUI, PTY, Web frontend, ACP
 listener or Host, and it does not expose a Context, Store, Remote, Cookie,
@@ -35,7 +36,9 @@ One Node realm may have one pending or established Native Client; a second
 attach fails with `NATIVE_CLIENT_REALM_BUSY`.
 
 The returned identity contains the scope, instance, Host PID, real kernel birth
-discriminator, protocol and DSH/PiTUI build facts. `status()` and
+discriminator, protocol and DSH/PiTUI build facts. On Windows, the kernel
+identity has platform `win32`, PID, owner SID and decimal-string creation
+FILETIME (`creationFiletime`). `status()` and
 `subscribeStatus()` expose the carrier transport, the current generation id,
 `sessionAccess`, the number of pending interaction deliveries and the identity;
 they never return the Host home, origin, token, registry or credentials.
@@ -345,7 +348,7 @@ its literal `/name ...` prompt; the Host owns skill-body admission.
 `{ items, archivedSessionIds, pinnedSessionIds }`. `items` preserves Host order
 and each row's official Session membership; the archive and pin sets are
 registry-global facts, not per-row membership. `createSession` takes exactly one
-location: an official `workspaceId` or one absolute Host POSIX `cwd`. The cwd
+location: an official `workspaceId` or one absolute Host `cwd` (for example, `C:\work\project` on Windows). The cwd
 string is sent verbatim; the Client never trims, resolves, stats or rewrites it
 to its own filesystem. Omitting both keeps the official Host default. The
 WorkspaceId-only rule in

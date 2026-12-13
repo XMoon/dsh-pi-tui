@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { createRequire } from 'node:module'
 import { readFileSync, realpathSync } from 'node:fs'
-import { isAbsolute, join, posix } from 'node:path'
+import { isAbsolute, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import type { Context, Fiber } from '@deepseek-ai/cordis'
 import type { IJobs } from '@deepseek-ai/dsh-api-job-controller/client'
@@ -292,6 +292,7 @@ export interface NativeDarwinKernelIdentity {
 export type NativeHostKernelIdentity =
   | { readonly platform: 'linux'; readonly hostStarttime: string }
   | NativeDarwinKernelIdentity
+  | { readonly platform: 'win32'; readonly pid: number; readonly ownerSid: string; readonly creationFiletime: string }
 
 export interface NativeHostIdentity {
   readonly scopeId: string
@@ -1133,8 +1134,8 @@ function validateProfileName(profile: string): void {
 }
 
 function validateNodeAndPlatform(): void {
-  if (process.platform !== 'linux' && process.platform !== 'darwin') {
-    throw nativeError('NATIVE_CLIENT_UNSUPPORTED_PLATFORM', 'Native Client supports Linux and macOS only')
+  if (process.platform !== 'linux' && process.platform !== 'darwin' && !(process.platform === 'win32' && process.arch === 'x64')) {
+    throw nativeError('NATIVE_CLIENT_UNSUPPORTED_PLATFORM', 'Native Client supports Linux, macOS and Windows x64')
   }
   const match = /^(\d+)\.(\d+)\.(\d+)$/u.exec(process.versions.node)
   if (match === null || Number(match[1]) !== 24 || Number(match[2]) < 9) {
@@ -1220,7 +1221,7 @@ function projectIdentity(identity: LocalInstanceRecord): NativeHostIdentity {
   if (identity.schema === 2) {
     return Object.freeze({ ...shared, kernel: Object.freeze({ ...identity.hostKernelIdentity, platform: 'darwin' as const }) })
   }
-  throw nativeError('NATIVE_CLIENT_UNSUPPORTED_PLATFORM', 'the authenticated Host uses an unsupported kernel identity schema')
+  return Object.freeze({ ...shared, kernel: Object.freeze({ ...identity.hostKernelIdentity }) })
 }
 
 function failureOf(error: unknown, fallbackCode: string, fallbackMessage: string, officialMessage: boolean): NativeFailure {
@@ -5061,18 +5062,18 @@ export async function attachNativeClient(options: NativeAttachOptions): Promise<
       profileDir,
       packageRoot,
       dshVersion: readInstalledDshVersion(dshAnchor),
-    })
+    }, dshAnchor)
     if (options.expectedScopeId !== undefined && scope.scopeId !== options.expectedScopeId) {
       throw nativeError('NATIVE_CLIENT_SCOPE_MISMATCH', 'the resolved profile scope does not match expectedScopeId')
     }
-    const record = readLocalRecord(scope)
+    const record = readLocalRecord(scope, dshAnchor)
     if (record === undefined) throw nativeError('NATIVE_CLIENT_HOST_UNAVAILABLE', 'the target Host is not running')
     if (inspectHostProcess(record, undefined, readKernel) !== 'alive') throw nativeError('NATIVE_CLIENT_HOST_STALE', 'the target Host process is not alive')
     if (options.expectedInstanceId !== undefined && record.instanceId !== options.expectedInstanceId) {
       throw nativeError('NATIVE_CLIENT_INSTANCE_MISMATCH', 'the target Host instance does not match expectedInstanceId')
     }
     assertClientHostCompatible(record, scope)
-    const host = await authenticateLocalHost(record, scope, options.signal, readKernel)
+    const host = await authenticateLocalHost(record, scope, options.signal, dshAnchor)
     assertRecordedHostKernelIdentityCurrent(host.identity, readKernel)
     options.signal?.throwIfAborted()
 
@@ -5312,8 +5313,8 @@ export async function attachNativeClient(options: NativeAttachOptions): Promise<
           throw nativeError('NATIVE_CLIENT_INVALID_INPUT', 'createSession accepts workspaceId or cwd, not both')
         }
         if (workspaceId !== undefined) requireNonEmpty(workspaceId, 'workspaceId')
-        if (cwd !== undefined && (typeof cwd !== 'string' || cwd === '' || cwd.includes('\0') || !posix.isAbsolute(cwd))) {
-          throw nativeError('NATIVE_CLIENT_INVALID_INPUT', 'cwd must be an absolute Host POSIX path')
+        if (cwd !== undefined && (typeof cwd !== 'string' || cwd === '' || cwd.includes('\0') || !isAbsolute(cwd))) {
+          throw nativeError('NATIVE_CLIENT_INVALID_INPUT', 'cwd must be an absolute Host path')
         }
         if (input?.agentPreset !== undefined) requireNonEmpty(input.agentPreset, 'agentPreset')
         const requestedSessionId = input?.sessionId === undefined ? `session-${randomUUID()}` : requireNonEmpty(input.sessionId, 'sessionId')

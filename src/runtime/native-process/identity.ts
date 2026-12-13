@@ -249,7 +249,7 @@ function readDarwinKernelProcess(pid: number, dshAnchor?: string): KernelObserva
 export function readKernelProcess(pid: number, dshAnchor?: string): KernelObservation {
   if (process.platform === 'linux') return readLinuxKernelProcess(pid)
   if (process.platform === 'darwin') return readDarwinKernelProcess(pid, dshAnchor)
-  if (process.platform === 'win32') return readWin32KernelProcessObservation(pid)
+  if (process.platform === 'win32') return readWin32KernelProcessObservation(pid, dshAnchor)
   return { kind: 'unknown', code: 'NATIVE_UNAVAILABLE' }
 }
 

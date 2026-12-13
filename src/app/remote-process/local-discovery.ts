@@ -609,9 +609,9 @@ export function assertHostPublicationIdentity(record: LocalInstanceRecord, scope
  * `undefined` for a missing file; every unreadable or malformed file is a hard
  * failure.
  */
-function readPrivateJsonFile(path: string, maxBytes: number, label: string): unknown | undefined {
+function readPrivateJsonFile(path: string, maxBytes: number, label: string, dshAnchor?: string): unknown | undefined {
   if (process.platform === 'win32') {
-    const status = win32PrivateFileStatus(path)
+    const status = win32PrivateFileStatus(path, dshAnchor)
     if (status === 'missing') return undefined
     if (status !== 'private') {
       throw new LocalScopeError('LOCAL_FILE_UNSAFE', `local discovery: ${label} must be a private regular file`)
@@ -662,15 +662,15 @@ function readPrivateJsonFile(path: string, maxBytes: number, label: string): unk
  * Strictly read `<scope>/instance.json`. The record is an unauthenticated
  * candidate only; this function performs no liveness or build decision.
  */
-export function readLocalRecord(scope: Pick<ProfileScopeIdentity, 'dir' | 'scopeId' | 'profileRealpath'>): LocalInstanceRecord | undefined {
-  const value = readPrivateJsonFile(join(scope.dir, REGISTRY_FILE), MAX_REGISTRY_BYTES, 'instance.json')
+export function readLocalRecord(scope: Pick<ProfileScopeIdentity, 'dir' | 'scopeId' | 'profileRealpath'>, dshAnchor?: string): LocalInstanceRecord | undefined {
+  const value = readPrivateJsonFile(join(scope.dir, REGISTRY_FILE), MAX_REGISTRY_BYTES, 'instance.json', dshAnchor)
   if (value === undefined) return undefined
   return parseRecord(value, scope)
 }
 
 /** Strictly read `<scope>/launch.json` after its registry candidate matched. */
-export function readLaunchMaterial(scope: Pick<ProfileScopeIdentity, 'dir'>, record: LocalInstanceRecord): LocalLaunchMaterial {
-  const value = readPrivateJsonFile(join(scope.dir, LAUNCH_FILE), MAX_LAUNCH_BYTES, 'launch.json')
+export function readLaunchMaterial(scope: Pick<ProfileScopeIdentity, 'dir'>, record: LocalInstanceRecord, dshAnchor?: string): LocalLaunchMaterial {
+  const value = readPrivateJsonFile(join(scope.dir, LAUNCH_FILE), MAX_LAUNCH_BYTES, 'launch.json', dshAnchor)
   if (value === undefined) {
     throw new LocalScopeError('LOCAL_FILE_UNSAFE', 'local discovery: instance.json has no matching launch.json')
   }
@@ -964,13 +964,13 @@ export async function authenticateLocalHost(
   record: LocalInstanceRecord,
   scope: Pick<ProfileScopeIdentity, 'dir'>,
   signal?: AbortSignal,
-  readKernel: (pid: number) => KernelObservation = readKernelProcess,
+  dshAnchor?: string,
 ): Promise<VerifiedLocalHost> {
-  const launch = readLaunchMaterial(scope, record)
+  const launch = readLaunchMaterial(scope, record, dshAnchor)
   const cookie = await connectForCookie(record, launch, signal)
   const identity = await readAuthenticatedIdentity(record, cookie, signal)
   signal?.throwIfAborted()
-  assertRecordedHostKernelIdentityCurrent(identity, readKernel)
+  assertRecordedHostKernelIdentityCurrent(identity, pid => readKernelProcess(pid, dshAnchor))
   return { record, cookie, identity }
 }
 

@@ -714,7 +714,7 @@ export function computeBuildId(packageRoot: string, dshVersion: string): string 
 }
 
 /** Canonicalize one official Windows directory to the local fixed-NTFS domain. */
-function canonicalWin32Directory(pathValue: string, label: string): string {
+function canonicalWin32Directory(pathValue: string, label: string, dshAnchor?: string): string {
   let real: string
   try {
     real = realpathSync.native(pathValue)
@@ -727,7 +727,7 @@ function canonicalWin32Directory(pathValue: string, label: string): string {
   // Canonicalize only the drive prefix: the rest keeps the case the filesystem
   // returned, so a case-sensitive directory is never merged with another.
   const canonical = real.slice(0, 1).toUpperCase() + real.slice(1)
-  if (!isWin32LocalFixedNtfs(canonical)) {
+  if (!isWin32LocalFixedNtfs(canonical, dshAnchor)) {
     throw new LocalScopeError('SCOPE_DIRECTORY_UNSAFE', `local scope: ${label} must be on a local fixed NTFS volume`)
   }
   if (!statSync(canonical).isDirectory()) {
@@ -737,10 +737,10 @@ function canonicalWin32Directory(pathValue: string, label: string): string {
 }
 
 /** The read-only Win32 scope: SID + canonical profile path, fixed hash domain. */
-function inspectWin32ProfileScope(facts: Pick<InstalledProfileFacts, 'dshHome' | 'profileDir'>): ProfileScopeIdentity {
-  const dshHome = canonicalWin32Directory(facts.dshHome, 'DSH home')
-  const profileRealpath = canonicalWin32Directory(facts.profileDir, 'profile directory')
-  const sid = win32CurrentTokenSid()
+function inspectWin32ProfileScope(facts: Pick<InstalledProfileFacts, 'dshHome' | 'profileDir'>, dshAnchor?: string): ProfileScopeIdentity {
+  const dshHome = canonicalWin32Directory(facts.dshHome, 'DSH home', dshAnchor)
+  const profileRealpath = canonicalWin32Directory(facts.profileDir, 'profile directory', dshAnchor)
+  const sid = win32CurrentTokenSid(dshAnchor)
   if (sid === undefined) {
     throw new LocalScopeError('SCOPE_DIRECTORY_UNSAFE', 'local scope: the current token SID is unavailable')
   }
@@ -776,8 +776,8 @@ function ensureWin32ScopeDirectory(dshHome: string, scopeId: string): string {
  * caller supplies only the official DSH home and profile directory; this
  * module never guesses a path and reads no package or DSH manifests.
  */
-export function inspectProfileScope(facts: Pick<InstalledProfileFacts, 'dshHome' | 'profileDir'>): ProfileScopeIdentity {
-  if (process.platform === 'win32') return inspectWin32ProfileScope(facts)
+export function inspectProfileScope(facts: Pick<InstalledProfileFacts, 'dshHome' | 'profileDir'>, dshAnchor?: string): ProfileScopeIdentity {
+  if (process.platform === 'win32') return inspectWin32ProfileScope(facts, dshAnchor)
   const uid = assertSupportedPosixScopePlatform()
   const dshHome = process.platform === 'darwin'
     ? canonicalOwnedDirectory(facts.dshHome, uid, 'DSH home')
@@ -809,8 +809,8 @@ export function inspectProfileScope(facts: Pick<InstalledProfileFacts, 'dshHome'
  * It is the single scope-id authority; `scopeFromInstalledProfile()` composes
  * the exact same computation with the one directory-creation step.
  */
-export function inspectInstalledProfileScope(facts: InstalledProfileFacts): LocalScopeIdentity {
-  const scope = inspectProfileScope(facts)
+export function inspectInstalledProfileScope(facts: InstalledProfileFacts, dshAnchor?: string): LocalScopeIdentity {
+  const scope = inspectProfileScope(facts, dshAnchor)
   const bundleVersion = readBundleVersion(facts.packageRoot)
   return Object.freeze({
     ...scope,
