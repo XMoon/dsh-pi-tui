@@ -214,10 +214,9 @@ let sameKernelProcess
 let listKernelGroupMembers
 let resolveDshKoffi
 let createPublicObservation
-let publicNamedEntryCandidate
+let evaluatePublicGlobalCandidate
 let processStartFacts
 let startedBeforeBaseline
-let publicExecutableMatches
 let formatUnknownProcessDiagnostic
 let isPublicObservationPlatformSupported
 /** The ONE test-only public observation seam, initialized from this Scene. */
@@ -459,10 +458,9 @@ const modulesReady = Promise.all([
   listKernelGroupMembers = nativeIdentity.listKernelGroupMembers
   resolveDshKoffi = nativeDarwin.resolveDshKoffi
   createPublicObservation = publicObservation.createPublicObservation
-  publicNamedEntryCandidate = publicObservation.publicNamedEntryCandidate
+  evaluatePublicGlobalCandidate = publicObservation.evaluatePublicGlobalCandidate
   processStartFacts = publicObservation.processStartFacts
   startedBeforeBaseline = publicObservation.startedBeforeBaseline
-  publicExecutableMatches = publicObservation.publicExecutableMatches
   formatUnknownProcessDiagnostic = publicObservation.formatUnknownProcessDiagnostic
   isPublicObservationPlatformSupported = publicObservation.isPublicObservationPlatformSupported
   inspectInstalledProfileScope = localScope.inspectInstalledProfileScope
@@ -1577,21 +1575,18 @@ function scanCrossHomeCandidates(reservation, reason) {
     if (uid !== undefined && basic.uid !== uid) continue
     if (basic.pgid !== pid) continue
     if (startedBeforeReservation(basic, reservation)) continue
-    const exe = observation.executable(pid)
-    if (exe.kind === 'gone') continue
-    if (exe.kind !== 'ok') {
-      recordUnknown(pid, formatUnknownProcessDiagnostic(exe.code ?? 'EXE_UNKNOWN', { ...basic, ...exe }))
+    const decision = evaluatePublicGlobalCandidate({
+      executable: observation.executable(pid),
+      expectedExecutable: expectedExe,
+      readArgv: () => observation.argvEntry(pid),
+      entry: reservation.entry,
+      role: 'local-host.mjs',
+    })
+    if (decision.kind === 'gone' || decision.kind === 'not-target') continue
+    if (decision.kind === 'unknown') {
+      recordUnknown(pid, formatUnknownProcessDiagnostic(decision.argv?.code ?? 'ARGV_UNKNOWN', { ...basic, ...decision.argv }))
       continue
     }
-    if (publicExecutableMatches(exe.executable, expectedExe) === false) continue
-    const argv = observation.argvEntry(pid)
-    if (argv.kind === 'gone') continue
-    const candidate = publicNamedEntryCandidate(argv, reservation.entry, 'local-host.mjs')
-    if (candidate === undefined) {
-      recordUnknown(pid, formatUnknownProcessDiagnostic(argv.code ?? 'ARGV_UNKNOWN', { ...basic, ...argv }))
-      continue
-    }
-    if (!candidate) continue
     const captured = observation.capture(pid, {
       entry: reservation.entry,
       home: reservation.home,
@@ -13202,19 +13197,17 @@ function scanLivePublicRolePids({ role, label, errorCode, groupLeader }) {
     if (uid !== undefined && light.uid !== uid) continue
     if (groupLeader && light.pgid !== pid) continue
     if (startedBeforeBaseline(light, baseline)) continue
-    const exe = obs.executable(pid)
-    if (exe.kind === 'gone') continue
-    if (exe.kind !== 'ok') {
-      throw new Error(`${errorCode}: PID ${String(pid)} executable is unreadable (${formatUnknownProcessDiagnostic(exe.code, { ...light, ...exe })})`)
+    const decision = evaluatePublicGlobalCandidate({
+      executable: obs.executable(pid),
+      expectedExecutable: expectedExe,
+      readArgv: () => obs.argvEntry(pid),
+      entry,
+      role,
+    })
+    if (decision.kind === 'gone' || decision.kind === 'not-target') continue
+    if (decision.kind === 'unknown') {
+      throw new Error(`${errorCode}: PID ${String(pid)} argv is unreadable (${formatUnknownProcessDiagnostic(decision.argv?.code, { ...light, ...decision.argv })})`)
     }
-    if (publicExecutableMatches(exe.executable, expectedExe) === false) continue
-    const argv = obs.argvEntry(pid)
-    if (argv.kind === 'gone') continue
-    const candidate = publicNamedEntryCandidate(argv, entry, role)
-    if (candidate === undefined) {
-      throw new Error(`${errorCode}: PID ${String(pid)} argv is unreadable (${formatUnknownProcessDiagnostic(argv.code, { ...light, ...argv })})`)
-    }
-    if (!candidate) continue
     const captured = obs.capture(pid, { entry, home, uid, requireEnv: true, ...(groupLeader ? { groupLeader: true } : {}) })
     if (captured.kind === 'captured') {
       pids.push(role === 'local-client.mjs'

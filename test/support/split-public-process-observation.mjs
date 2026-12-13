@@ -131,6 +131,27 @@ export function publicExecutableMatches(observedExe, expectedExe) {
   return observedExe === expectedExe
 }
 
+/**
+ * Classify a same-user process in a global scan as `gone`, `not-target`,
+ * `candidate` (must proceed to full capture), or `unknown`.
+ *
+ * `executable` is a positive-exclusion prefilter only: an unreadable exe
+ * (for example Linux `PR_SET_DUMPABLE=0` returning EACCES) never fails the
+ * scan on its own and falls through to `readArgv()` + `publicNamedEntryCandidate`.
+ */
+export function evaluatePublicGlobalCandidate({ executable, expectedExecutable, readArgv, entry, role }) {
+  if (executable?.kind === 'gone') return { kind: 'gone' }
+  if (executable?.kind === 'ok' && publicExecutableMatches(executable.executable, expectedExecutable) === false) {
+    return { kind: 'not-target' }
+  }
+  const argv = readArgv()
+  if (argv?.kind === 'gone') return { kind: 'gone' }
+  const candidate = publicNamedEntryCandidate(argv, entry, role)
+  if (candidate === undefined) return { kind: 'unknown', argv }
+  if (!candidate) return { kind: 'not-target', argv }
+  return { kind: 'candidate', argv }
+}
+
 /** Format non-sensitive kernel metadata for an unverifiable process error. */
 export function formatUnknownProcessDiagnostic(code, detail = {}) {
   const parts = [String(code ?? 'UNKNOWN')]

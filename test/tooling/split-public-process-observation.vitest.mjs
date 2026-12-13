@@ -17,6 +17,7 @@ import { testLifecycle } from '../support/temp-lifecycle.ts'
 
 import {
   admitPublicObservation,
+  evaluatePublicGlobalCandidate,
   formatUnknownProcessDiagnostic,
   parseDarwinProcargs,
   parseDarwinProcargsArgv,
@@ -338,6 +339,61 @@ test('start-time baseline and executable prefilter exclude unrelated processes a
     }),
     'ARGV_FRAMING; state=S; ppid=1; pgid=10964; comm=node; cmdlineBytes=0; trailingByte=null',
   )
+})
+
+test('global candidate evaluation treats executable as positive-exclusion only and falls through to argv on unknown exe', () => {
+  const unexpectedReadArgv = () => {
+    assert.fail('readArgv must not run after exe proves gone or non-target')
+  }
+  assert.deepEqual(evaluatePublicGlobalCandidate({
+    executable: { kind: 'gone' },
+    expectedExecutable: '/usr/bin/node',
+    readArgv: unexpectedReadArgv,
+    entry: REAL_ENTRY,
+    role: 'local-host.mjs',
+  }), { kind: 'gone' })
+  assert.deepEqual(evaluatePublicGlobalCandidate({
+    executable: { kind: 'ok', executable: '/usr/bin/bash' },
+    expectedExecutable: '/usr/bin/node',
+    readArgv: unexpectedReadArgv,
+    entry: REAL_ENTRY,
+    role: 'local-host.mjs',
+  }), { kind: 'not-target' })
+
+  const exeDenied = { kind: 'unknown', code: 'ACCESS_DENIED', errno: 'EACCES' }
+  assert.equal(evaluatePublicGlobalCandidate({
+    executable: exeDenied,
+    expectedExecutable: '/usr/bin/node',
+    readArgv: () => ({ kind: 'ok', entry: null, argv: ['python3', '-c', 'pass'] }),
+    entry: REAL_ENTRY,
+    role: 'local-host.mjs',
+  }).kind, 'not-target')
+  assert.equal(evaluatePublicGlobalCandidate({
+    executable: exeDenied,
+    expectedExecutable: '/usr/bin/node',
+    readArgv: () => ({ kind: 'gone' }),
+    entry: REAL_ENTRY,
+    role: 'local-host.mjs',
+  }).kind, 'gone')
+
+  const unknownArgv = evaluatePublicGlobalCandidate({
+    executable: exeDenied,
+    expectedExecutable: '/usr/bin/node',
+    readArgv: () => ({ kind: 'unknown', code: 'ARGV_FRAMING', cmdlineBytes: 0, trailingByte: null }),
+    entry: REAL_ENTRY,
+    role: 'local-host.mjs',
+  })
+  assert.equal(unknownArgv.kind, 'unknown')
+  assert.equal(unknownArgv.argv.code, 'ARGV_FRAMING')
+
+  const plausible = evaluatePublicGlobalCandidate({
+    executable: exeDenied,
+    expectedExecutable: '/usr/bin/node',
+    readArgv: () => ({ kind: 'ok', entry: REAL_ENTRY, argv: ['/usr/bin/node', REAL_ENTRY] }),
+    entry: REAL_ENTRY,
+    role: 'local-host.mjs',
+  })
+  assert.equal(plausible.kind, 'candidate')
 })
 
 
