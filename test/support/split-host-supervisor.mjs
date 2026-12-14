@@ -214,7 +214,10 @@ let sameKernelProcess
 let listKernelGroupMembers
 let resolveDshKoffi
 let createPublicObservation
-let publicNamedEntryCandidate
+let evaluatePublicGlobalCandidate
+let processStartFacts
+let startedBeforeBaseline
+let formatUnknownProcessDiagnostic
 let isPublicObservationPlatformSupported
 /** The ONE test-only public observation seam, initialized from this Scene. */
 let publicObservation
@@ -455,7 +458,10 @@ const modulesReady = Promise.all([
   listKernelGroupMembers = nativeIdentity.listKernelGroupMembers
   resolveDshKoffi = nativeDarwin.resolveDshKoffi
   createPublicObservation = publicObservation.createPublicObservation
-  publicNamedEntryCandidate = publicObservation.publicNamedEntryCandidate
+  evaluatePublicGlobalCandidate = publicObservation.evaluatePublicGlobalCandidate
+  processStartFacts = publicObservation.processStartFacts
+  startedBeforeBaseline = publicObservation.startedBeforeBaseline
+  formatUnknownProcessDiagnostic = publicObservation.formatUnknownProcessDiagnostic
   isPublicObservationPlatformSupported = publicObservation.isPublicObservationPlatformSupported
   inspectInstalledProfileScope = localScope.inspectInstalledProfileScope
   materializeBuild = localScope.materializeBuild
@@ -1480,25 +1486,9 @@ function validateCrossHomeConflict(reservation, records, reason) {
   return { pid: conflict.pid, scopeId: conflict.scopeId, error: conflict.error }
 }
 
-/** The comparable kernel start instant of one live process. */
-function processStartFacts(identity) {
-  if (identity?.platform === 'linux') return { platform: 'linux', ticks: String(identity.startTicks) }
-  if (identity?.platform === 'darwin') {
-    return { platform: 'darwin', sec: String(identity.startSec), usec: String(identity.startUsec) }
-  }
-  return undefined
-}
-
 /** Positive proof that `identity` started strictly before the producer. */
 function startedBeforeReservation(identity, reservation) {
-  const baseline = reservation.producerStart
-  if (baseline === undefined) return false
-  const current = processStartFacts(identity)
-  if (current === undefined || current.platform !== baseline.platform) return false
-  if (current.platform === 'linux') return BigInt(current.ticks) < BigInt(baseline.ticks)
-  const currentMicros = BigInt(current.sec) * 1_000_000n + BigInt(current.usec)
-  const baselineMicros = BigInt(baseline.sec) * 1_000_000n + BigInt(baseline.usec)
-  return currentMicros < baselineMicros
+  return startedBeforeBaseline(identity, reservation.producerStart)
 }
 
 /** Read the live start instant of one PID; gone/unknown is never absence. */
@@ -1559,6 +1549,7 @@ function scanCrossHomeCandidates(reservation, reason) {
     throw new Error(`${reason}: the alias scan cannot enumerate processes (${String(all.code ?? 'unknown')})`)
   }
   const uid = typeof process.getuid === 'function' ? process.getuid() : undefined
+  const expectedExe = observation.canonicalEntry(scene.installation.dshInvocation[0])
   const found = []
   const unknown = []
   const recordUnknown = (pid, code) => {
@@ -1578,19 +1569,24 @@ function scanCrossHomeCandidates(reservation, reason) {
     const basic = observation.basic(pid)
     if (basic.kind === 'gone') continue
     if (basic.kind !== 'ok') {
-      recordUnknown(pid, basic.code ?? 'BASIC_UNKNOWN')
+      recordUnknown(pid, formatUnknownProcessDiagnostic(basic.code ?? 'BASIC_UNKNOWN', basic))
       continue
     }
     if (uid !== undefined && basic.uid !== uid) continue
     if (basic.pgid !== pid) continue
-    const argv = observation.argvEntry(pid)
-    if (argv.kind === 'gone') continue
-    const candidate = publicNamedEntryCandidate(argv, reservation.entry, 'local-host.mjs')
-    if (candidate === undefined) {
-      recordUnknown(pid, argv.code ?? 'ARGV_UNKNOWN')
+    if (startedBeforeReservation(basic, reservation)) continue
+    const decision = evaluatePublicGlobalCandidate({
+      executable: observation.executable(pid),
+      expectedExecutable: expectedExe,
+      readArgv: () => observation.argvEntry(pid),
+      entry: reservation.entry,
+      role: 'local-host.mjs',
+    })
+    if (decision.kind === 'gone' || decision.kind === 'not-target') continue
+    if (decision.kind === 'unknown') {
+      recordUnknown(pid, formatUnknownProcessDiagnostic(decision.argv?.code ?? 'ARGV_UNKNOWN', { ...basic, ...decision.argv }))
       continue
     }
-    if (!candidate) continue
     const captured = observation.capture(pid, {
       entry: reservation.entry,
       home: reservation.home,
@@ -1610,7 +1606,7 @@ function scanCrossHomeCandidates(reservation, reason) {
     }
     if (captured.kind === 'gone') continue
     if (captured.kind === 'unknown') {
-      recordUnknown(pid, captured.code ?? 'CAPTURE_UNKNOWN')
+      recordUnknown(pid, formatUnknownProcessDiagnostic(captured.code ?? 'CAPTURE_UNKNOWN', { ...basic, ...captured }))
       continue
     }
     const foreign = captured.reason === 'dsh-home-mismatch'
@@ -13163,100 +13159,75 @@ function assertPublicLaunchInputs(message) {
 }
 
 /**
- * No foreign/live public Host may own the fresh process scope before a cold
- * start. The global scan is a witness only: an unreadable same-user Node
- * process is `OBSERVATION_UNQUALIFIED`, never silently skipped.
+ * Shared bounded global scan for live public Host or surface-Client processes
+ * belonging to this Scene's private home.
+ *
+ * Unrelated OS processes are excluded before `argv` parsing using two
+ * kernel-authoritative facts:
+ *   1. Processes started strictly before this Supervisor cannot own this
+ *      Scene's fresh private `dshHome`.
+ *   2. Processes whose kernel executable path is positively not the Scene's
+ *      Node binary cannot be a public Host or Client.
+ *
+ * Any remaining same-user Node candidate with unreadable identity/argv/capture
+ * still fails closed with redacted kernel metadata.
  */
-function livePublicHostPids() {
-  const obs = requirePublicObservation('public global Host scan')
+function scanLivePublicRolePids({ role, label, errorCode, groupLeader }) {
+  const obs = requirePublicObservation(label)
   const listing = obs.allPids()
   if (listing.kind !== 'ok') {
-    throw new Error(`PUBLIC_COLD_SCAN_UNKNOWN: the global pid enumeration is ${listing.kind}/${String(listing.code)}`)
+    throw new Error(`${errorCode}: the global pid enumeration is ${listing.kind}/${String(listing.code)}`)
   }
-  const entry = publicInstalledEntry('local-host.mjs')
+  const entry = publicInstalledEntry(role)
+  const expectedExe = obs.canonicalEntry(scene.installation.dshInvocation[0])
+  const baseline = readProcessStartFacts(process.pid).start
   const home = scene.installation.dshHome
   const uid = typeof process.getuid === 'function' ? process.getuid() : undefined
-  const nodeName = scene.installation.dshInvocation[0].split('/').at(-1)
-  const knownHostPids = new Set(publicHosts.map(host => host.pid))
   const pids = []
   for (const pid of listing.pids) {
     if (pid === process.pid) continue
     const light = obs.basic(pid)
     if (light.kind === 'gone') continue
     if (light.kind !== 'ok') {
-      throw new Error(`PUBLIC_COLD_SCAN_UNKNOWN: PID ${String(pid)} is unreadable (${light.code})`)
+      const start = readProcessStartFacts(pid)
+      if (start.kind === 'gone') continue
+      if (start.kind === 'alive' && startedBeforeBaseline(start.identity, baseline)) continue
+      throw new Error(`${errorCode}: PID ${String(pid)} is unreadable (${formatUnknownProcessDiagnostic(light.code, light)})`)
     }
     if (uid !== undefined && light.uid !== uid) continue
-    // Linux comm is mutable and cannot prove a non-target executable. The
-    // qualified Darwin path keeps its existing advisory prefilter; Linux is
-    // classified by the actual detached leader + argv entry + capture below.
-    if (process.platform === 'darwin'
-      && !knownHostPids.has(pid)
-      && light.name !== nodeName
-      && light.name !== 'node') continue
-    // A non-group-leader cannot be the detached Host. The full group/session
-    // identity is needed only when the installed entry makes it a candidate.
-    if (light.pgid !== pid) continue
-    const argv = obs.argvEntry(pid)
-    if (argv.kind === 'gone') continue
-    const candidate = publicNamedEntryCandidate(argv, entry, 'local-host.mjs')
-    if (candidate === undefined) {
-      throw new Error(`PUBLIC_COLD_SCAN_UNKNOWN: PID ${String(pid)} argv is unreadable (${argv.code})`)
+    if (groupLeader && light.pgid !== pid) continue
+    if (startedBeforeBaseline(light, baseline)) continue
+    const decision = evaluatePublicGlobalCandidate({
+      executable: obs.executable(pid),
+      expectedExecutable: expectedExe,
+      readArgv: () => obs.argvEntry(pid),
+      entry,
+      role,
+    })
+    if (decision.kind === 'gone' || decision.kind === 'not-target') continue
+    if (decision.kind === 'unknown') {
+      throw new Error(`${errorCode}: PID ${String(pid)} argv is unreadable (${formatUnknownProcessDiagnostic(decision.argv?.code, { ...light, ...decision.argv })})`)
     }
-    if (!candidate) continue
-    const captured = obs.capture(pid, { entry, home, uid, requireEnv: true, groupLeader: true })
+    const captured = obs.capture(pid, { entry, home, uid, requireEnv: true, ...(groupLeader ? { groupLeader: true } : {}) })
     if (captured.kind === 'captured') {
-      pids.push({ pid, birth: captured.process.birth })
+      pids.push(role === 'local-client.mjs'
+        ? { pid, birth: captured.process.birth, entry: role }
+        : { pid, birth: captured.process.birth })
       continue
     }
     if (captured.kind === 'unknown') {
-      throw new Error(`PUBLIC_COLD_SCAN_UNKNOWN: PID ${String(pid)} did not admit (${captured.code})`)
+      throw new Error(`${errorCode}: PID ${String(pid)} did not admit (${formatUnknownProcessDiagnostic(captured.code, { ...light, ...captured })})`)
     }
   }
   return pids
 }
 
-/**
- * The current scope's real surface-Client observation. A surface Client holds
- * no qualification seat and is not a detached group leader, so it needs its
- * own exact installed-entry/private-home identity filter over the SAME public
- * process observer. An unreadable same-user candidate is unknown, never absent.
- */
+function livePublicHostPids() {
+  return scanLivePublicRolePids({ role: 'local-host.mjs', label: 'public global Host scan', errorCode: 'PUBLIC_COLD_SCAN_UNKNOWN', groupLeader: true })
+}
+
 function livePublicClientPids() {
-  const obs = requirePublicObservation('public global Client scan')
-  const listing = obs.allPids()
-  if (listing.kind !== 'ok') {
-    throw new Error(`PUBLIC_CLIENT_SCAN_UNKNOWN: the global pid enumeration is ${listing.kind}/${String(listing.code)}`)
-  }
-  const entry = publicInstalledEntry('local-client.mjs')
-  const home = scene.installation.dshHome
-  const uid = typeof process.getuid === 'function' ? process.getuid() : undefined
-  const pids = []
-  for (const pid of listing.pids) {
-    if (pid === process.pid) continue
-    const light = obs.basic(pid)
-    if (light.kind === 'gone') continue
-    if (light.kind !== 'ok') {
-      throw new Error(`PUBLIC_CLIENT_SCAN_UNKNOWN: PID ${String(pid)} is unreadable (${String(light.code)})`)
-    }
-    if (uid !== undefined && light.uid !== uid) continue
-    const argv = obs.argvEntry(pid)
-    if (argv.kind === 'gone') continue
-    const candidate = publicNamedEntryCandidate(argv, entry, 'local-client.mjs')
-    if (candidate === undefined) {
-      throw new Error(`PUBLIC_CLIENT_SCAN_UNKNOWN: PID ${String(pid)} argv is unreadable (${String(argv.code)})`)
-    }
-    if (!candidate) continue
-    const captured = obs.capture(pid, { entry, home, uid, requireEnv: true })
-    if (captured.kind === 'captured') {
-      pids.push({ pid, birth: captured.process.birth, entry: 'local-client.mjs' })
-      continue
-    }
-    if (captured.kind === 'unknown') {
-      throw new Error(`PUBLIC_CLIENT_SCAN_UNKNOWN: PID ${String(pid)} did not admit (${captured.code})`)
-    }
-  }
-  return pids
+  return scanLivePublicRolePids({ role: 'local-client.mjs', label: 'public global Client scan', errorCode: 'PUBLIC_CLIENT_SCAN_UNKNOWN', groupLeader: false })
 }
 
 /** The real profile-scoped admin seat descriptor (same primitives as the product). */
