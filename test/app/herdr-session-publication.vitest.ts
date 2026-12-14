@@ -66,7 +66,7 @@ interface Observation {
  */
 function compose(
   t: Parameters<typeof createHerdrCliFixture>[0],
-  target: HerdrResumeTarget = { kind: 'direct', profile: 'pi-tui' },
+  target: HerdrResumeTarget = { profile: 'pi-tui' },
 ): Observation {
   const fixture = createHerdrCliFixture(t, { sessionDelayMs: 10 })
   const reporter = createHerdrReporter(fixture.env, true)
@@ -223,7 +223,7 @@ test('all four production commit shapes report the committed canonical Session a
   for (const invocation of observation.fixture.sessions()) {
     assert.deepEqual(invocation.resumeArgv,
       ['dsh', '--profile', 'pi-tui', '--session', invocation.sessionId],
-      'Direct reports the exact public cold-open argv')
+      'reports the exact public cold-open argv')
   }
   const commands = observation.starts().map(entry => entry.argv?.[1])
   assert.equal(commands[0], 'report-agent', 'the H1 status must register the Pane before any Session')
@@ -231,8 +231,8 @@ test('all four production commit shapes report the committed canonical Session a
   for (let index = 1; index < seqs.length; index += 1) assert.ok(seqs[index] > seqs[index - 1])
 })
 
-test('a daemon Client reports the pinned seven-argument argv and follows A to B through the real reporter', async (t) => {
-  const observation = compose({ after: t.onTestFinished }, { kind: 'daemon', profile: 'tui-custom' })
+test('a daemon Client reports the public five-argument argv and follows A to B through the real reporter', async (t) => {
+  const observation = compose({ after: t.onTestFinished }, { profile: 'tui-custom' })
   observation.reporter.publish({ state: 'idle' })
   await observation.waitForStates(1, 'the initial idle state')
 
@@ -247,7 +247,7 @@ test('a daemon Client reports the pinned seven-argument argv and follows A to B 
     'the delivered Session sequence is the committed A then B')
   for (const fact of facts) {
     assert.deepEqual(fact.resumeArgv,
-      ['env', 'DSH_PI_TUI_BACKEND=daemon', 'dsh', '--profile', 'tui-custom', '--session', fact.sessionId],
+      ['dsh', '--profile', 'tui-custom', '--session', fact.sessionId],
       'the daemon Client reports the exact public daemon argv after --')
   }
   assert.equal(facts.some(fact => fact.resumeArgv?.includes('pi-tui')), false,
@@ -271,7 +271,7 @@ test('a startup resume committed before the observer install is sampled once', a
     dispose: () => reporter.dispose(),
   }
   const publishCurrent = (): void => {
-    recording.observeSession(herdrSessionProjection(ownership.currentSessionId(), { kind: 'direct', profile: 'pi-tui' }))
+    recording.observeSession(herdrSessionProjection(ownership.currentSessionId(), { profile: 'pi-tui' }))
   }
   // Drain the commit's coalesced notification BEFORE subscribing, so the ONLY
   // thing that can deliver the pre-install resume to the observer is the
@@ -415,7 +415,7 @@ test('a failed cleanup withdrawal is retried by the next real owner commit and t
   assert.ok(reporter !== undefined)
   const ownership = createSessionOwnershipCore({ isSurfaceDisposed: () => false, resetForGeneration: () => {} })
   const publishCurrent = (): void => {
-    reporter.observeSession(herdrSessionProjection(ownership.currentSessionId(), { kind: 'direct', profile: 'pi-tui' }))
+    reporter.observeSession(herdrSessionProjection(ownership.currentSessionId(), { profile: 'pi-tui' }))
   }
   ownership.subscribeScopeInvalidation(publishCurrent)
   // The install-time sample is what the composition performs after subscribing.
@@ -469,7 +469,7 @@ test('a first registration failure is repaired by a Session-only commit with no 
   assert.ok(reporter !== undefined)
   const ownership = createSessionOwnershipCore({ isSurfaceDisposed: () => false, resetForGeneration: () => {} })
   ownership.subscribeScopeInvalidation(() => {
-    reporter.observeSession(herdrSessionProjection(ownership.currentSessionId(), { kind: 'direct', profile: 'pi-tui' }))
+    reporter.observeSession(herdrSessionProjection(ownership.currentSessionId(), { profile: 'pi-tui' }))
   })
   fixture.env.HERDR_FAKE_EXIT_CODE = '3'
   reporter.publish({ state: 'idle' })

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Run the eight packed-artifact smokes against ONE exact tarball.
+ * Run the packed-artifact smokes against ONE exact tarball.
  *
  * This is the only qualification runner for a packed candidate. It is a thin
  * orchestrator: each smoke keeps its own install and assertion logic, and the

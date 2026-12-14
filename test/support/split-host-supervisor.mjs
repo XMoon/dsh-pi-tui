@@ -12608,69 +12608,6 @@ async function waitForPublicProcess(rootPid, marker, label, timeoutMs, options =
  * provably still-live existing Host; a new Host child wins if the product
  * actually started one.
  */
-/**
- * A launch with NO backend environment fact follows the persisted Profile. The
- * CLI supervisor paints nothing, so a painted composer with no local-client.mjs
- * child is Direct; an actual Client child is Daemon. Both are observed real
- * facts, never inferred from the absence of an env value.
- */
-async function waitForPublicProfileBackendKind(handle, label, timeoutMs = 120_000) {
-  const started = Date.now()
-  let lastUnknown = []
-  for (;;) {
-    assertPublicAdmissionOpen(label)
-    const scan = scanPublicProcessTree(handle.cli.pid, 'local-client.mjs', `${label} profile Client`, {
-      expectedEntry: publicInstalledEntry('local-client.mjs'),
-      receiptEntry: 'local-client.mjs',
-      expectedProfile: undefined,
-      profile: handle.profile,
-      parentPid: handle.cli.pid,
-      parentBirth: handle.cli.birth,
-      tty: { kind: 'foreground', shell: handle.shellTty },
-    })
-    if (scan.kind === 'found') return { kind: 'daemon', client: scan.process }
-    if (scan.kind === 'none') lastUnknown = scan.unknown
-    const state = await withProcessNativeOperation('public-daemon-profile-state', handle.launchId,
-      () => handle.terminal.state()).catch(() => undefined)
-    if (state !== undefined && state.exited !== null) {
-      return {
-        kind: 'exit',
-        exit: { code: state.exited, signal: state.exit_signal ?? null },
-        text: await withProcessNativeOperation('public-daemon-profile-text', handle.launchId,
-          () => handle.terminal.text({ full: true })).catch(() => ''),
-      }
-    }
-    const frame = await withProcessNativeOperation('public-daemon-profile-frame', handle.launchId,
-      () => handle.terminal.text({ full: false })).catch(() => '')
-    if (publicComposerVisible(frame) || publicOnboardingVisible(handle, frame)) {
-      // The CLI itself paints nothing in daemon mode; the Client child must be
-      // observed before a composer can exist there. One settling read avoids
-      // classifying a just-spawned Client as Direct.
-      await sleep(50)
-      const late = scanPublicProcessTree(handle.cli.pid, 'local-client.mjs', `${label} profile Client`, {
-        expectedEntry: publicInstalledEntry('local-client.mjs'),
-        receiptEntry: 'local-client.mjs',
-        profile: handle.profile,
-        parentPid: handle.cli.pid,
-        parentBirth: handle.cli.birth,
-        tty: { kind: 'foreground', shell: handle.shellTty },
-      })
-      if (late.kind === 'found') return { kind: 'daemon', client: late.process }
-      if (late.kind === 'none' && late.unknown.length === 0) return { kind: 'direct' }
-      lastUnknown = late.kind === 'none' ? late.unknown : [{ code: late.code ?? 'unknown' }]
-      if (Date.now() - started >= timeoutMs) {
-        throw new Error(`${label}: a painted composer has unresolved client-read unknowns within ${String(timeoutMs)}ms: ${JSON.stringify(lastUnknown)}`)
-      }
-      await sleep(25)
-      continue
-    }
-    if (Date.now() - started >= timeoutMs) {
-      throw new Error(`${label}: neither a real Client nor a painted Direct composer appeared within ${String(timeoutMs)}ms${lastUnknown.length === 0 ? '' : `; unresolved unknown reads: ${JSON.stringify(lastUnknown)}`}`)
-    }
-    await sleep(25)
-  }
-}
-
 async function waitForPublicHostChildOrUsableSurface(handle, existing, label, surface) {
   const started = Date.now()
   let lastUnknown = []
@@ -13991,9 +13928,9 @@ async function startPublicLaunch(message, pair) {
       throw new Error('INPUT_UNQUALIFIED: START_PUBLIC_DAEMON replayCommand must be a string array')
     }
     const captured = message.replayCommand
-    const expected = ['env', 'DSH_PI_TUI_BACKEND=daemon', 'dsh', '--profile', profileName, '--session']
-    if (captured.length !== 7 || expected.some((value, index) => captured[index] !== value)
-      || typeof captured[6] !== 'string' || captured[6] === '') {
+    const expected = ['dsh', '--profile', profileName, '--session']
+    if (captured.length !== 5 || expected.some((value, index) => captured[index] !== value)
+      || typeof captured[4] !== 'string' || captured[4] === '') {
       throw new Error(`INPUT_UNQUALIFIED: the captured Herdr resume argv is not the declared public shape: ${JSON.stringify(captured)}`)
     }
     const binDir = join(launchDir, 'bin')
@@ -14001,8 +13938,8 @@ async function startPublicLaunch(message, pair) {
     writeFileSync(join(binDir, 'dsh'), `#!/bin/sh
 exec ${JSON.stringify(scene.installation.dshInvocation[0])} ${JSON.stringify(scene.installation.dshInvocation[1])} "$@"
 `, { mode: 0o700 })
-    program = 'env'
-    argv = captured
+    program = join(binDir, 'dsh')
+    argv = captured.slice(1)
     aliasPath = aliasPath ?? join(scene.installation.dshHome, 'profiles', profileName)
   } else {
     const built = publicCliArgs(message, profileName)
@@ -14010,7 +13947,7 @@ exec ${JSON.stringify(scene.installation.dshInvocation[0])} ${JSON.stringify(sce
     argv = [...scene.installation.dshInvocation.slice(1), ...built.argv]
   }
   const pathEnv = pathEnvironment === 'host'
-    ? (backend === 'direct' ? nativeProcessWorkload.directEnvironment : nativeProcessWorkload.detachedEnvironment)
+    ? nativeProcessWorkload.detachedEnvironment
     : pathEnvironment === 'peer'
       ? nativeProcessWorkload.peerClientEnvironment
       : {}
@@ -14160,38 +14097,15 @@ exec ${JSON.stringify(scene.installation.dshInvocation[0])} ${JSON.stringify(sce
       cliBirth: handle.cli.birth,
     })
     writeReceipt({})
-    if (handle.backend === 'direct') {
-      handle.surfaceProbe = surface === 'workspace'
-        ? await waitForPublicWorkspaceSurface(handle, `${label} direct workspace surface`)
-        : await waitForPublicUsableSurface(handle, `${label} direct surface`)
-      handle.readyAt = now()
-      syncPublicLaunchReceipt({ phase: 'PUBLIC_DAEMON_READY' })
-      return publicLaunchReturnFacts(handle)
-    }
-    let clientOutcome
-    if (handle.backend === null) {
-      const kind = await waitForPublicProfileBackendKind(handle, label)
-      if (kind.kind === 'exit') return finishPublicRefusal(handle, kind)
-      if (kind.kind === 'direct') {
-        handle.surfaceProbe = surface === 'workspace'
-          ? await waitForPublicWorkspaceSurface(handle, `${label} persisted-direct workspace surface`)
-          : await waitForPublicUsableSurface(handle, `${label} persisted-direct surface`)
-        handle.readyAt = now()
-        syncPublicLaunchReceipt({ phase: 'PUBLIC_DAEMON_READY' })
-        return publicLaunchReturnFacts(handle)
-      }
-      clientOutcome = { kind: 'process', process: kind.client }
-    } else {
-      clientOutcome = await waitForPublicProcessOrExit(handle, handle.cli.pid,
-        'local-client.mjs', `${label} public Client`, 120_000, {
-          expectedEntry: publicInstalledEntry('local-client.mjs'),
-          receiptEntry: 'local-client.mjs',
-          profile: handle.profile,
-          parentPid: handle.cli.pid,
-          parentBirth: handle.cli.birth,
-          tty: { kind: 'foreground', shell: handle.shellTty },
-        })
-    }
+    const clientOutcome = await waitForPublicProcessOrExit(handle, handle.cli.pid,
+      'local-client.mjs', `${label} public Client`, 120_000, {
+        expectedEntry: publicInstalledEntry('local-client.mjs'),
+        receiptEntry: 'local-client.mjs',
+        profile: handle.profile,
+        parentPid: handle.cli.pid,
+        parentBirth: handle.cli.birth,
+        tty: { kind: 'foreground', shell: handle.shellTty },
+      })
     if (clientOutcome.kind === 'exit') return finishPublicRefusal(handle, clientOutcome)
     handle.client = clientOutcome.process
     if (handle.client.ppid !== handle.cli.pid || handle.client.parentBirth !== handle.cli.birth) {
@@ -14938,8 +14852,7 @@ function prepareHostDefaultEnvironmentWorkload(root, installation) {
   const hostHome = join(root, 'pr1-host-home')
   const clientHomeB = join(root, 'pr1-client-home-b')
   const hostWorkRoot = join(root, 'pr1-host-work')
-  const directWorkRoot = join(root, 'pr1-direct-work')
-  for (const dir of [hostHome, clientHomeB, hostWorkRoot, directWorkRoot]) {
+  for (const dir of [hostHome, clientHomeB, hostWorkRoot]) {
     mkdirSync(dir, { recursive: true, mode: 0o700 })
     chmodSync(dir, 0o700)
   }
@@ -14953,7 +14866,6 @@ function prepareHostDefaultEnvironmentWorkload(root, installation) {
     C1_WORK_ROOT: hostWorkRoot,
     PR1_API_KEY: sentinel,
   }
-  const directEnvironment = { ...detachedEnvironment, C1_WORK_ROOT: directWorkRoot }
   const peerClientEnvironment = { HOME: clientHomeB, PATH: `${probes.clientOnlyBin}:/usr/bin:/bin` }
   // Every tool override is pinned at the run-owned service boundary, so a
   // manager environment cannot change which candidate this Scene exercises.
@@ -14971,12 +14883,10 @@ function prepareHostDefaultEnvironmentWorkload(root, installation) {
     hostHome,
     clientHomeB,
     hostWorkRoot,
-    directWorkRoot,
     explicitBin: probes.explicitBin,
     clientOnlyBin: probes.clientOnlyBin,
     rawEnvironment,
     detachedEnvironment,
-    directEnvironment,
     peerClientEnvironment,
     managedEnvironment,
     markers: {
@@ -17655,8 +17565,8 @@ function entryStderrMarkers(handle) {
   return {
     loaderImportFailed: /split-host-pi-tui-runtime \(@xmoon76\/dsh-pi-tui\/host-runtime\): failed to import/u.test(text),
     moduleNotFound: /ERR_MODULE_NOT_FOUND/u.test(text),
-    requiredTuiSurfaceMissing: /required TUI surface did not mount/u.test(text)
-      || /required TUI surface did not mount/u.test(handle.outputText ?? ''),
+    interactiveTtyRequired: /requires an interactive terminal/u.test(text)
+      || /requires an interactive terminal/u.test(handle.outputText ?? ''),
   }
 }
 
@@ -19230,7 +19140,7 @@ async function handleWaitEntryRecord(message) {
   return record
 }
 
-const BOOTSTRAP_CLI_MODES = new Set(['inherited-host-role', 'direct-help', 'daemon-launcher-missing'])
+const BOOTSTRAP_CLI_MODES = new Set(['inherited-host-role', 'public-help', 'daemon-launcher-missing'])
 const IDENTITY_WITNESS_KINDS = new Set(['live-non-host', 'linux-zombie'])
 
 /** Mutation admission: no live Client/helper/fallback may consume the target. */
@@ -19494,21 +19404,16 @@ async function handleRunBootstrapCli(message) {
       throw codedInputError('INPUT_BOOTSTRAP_CLI_MODE', 'RUN_BOOTSTRAP_CLI inherited-host-role is not available in an independent daemon Scene')
     }
     await assertNoLiveMutationConsumers({ allowStableHost: false, label: 'RUN_BOOTSTRAP_CLI inherited-host-role' })
-    response = await withBootstrapCliPatch(Buffer.from('- id: tui-app\n  disabled: true\n'), 'bootstrap CLI patch write', async () => {
-      // The missing tui-app surface is a Direct-specific admission negative control.
-      const env = { ...installation.env, DSH_PI_TUI_ROLE: 'host', DSH_PI_TUI_BACKEND: 'direct' }
-      delete env.DSH_PI_TUI_HOST_ENTRY
-      const handle = await runTrackedOnce(installation.dshInvocation, ['--profile', 'pi-tui'],
-        installation.profileDir, env, 'installed regular CLI with an inherited Host role', 180_000)
-      const markers = entryStderrMarkers(handle)
-      if (handle.terminal.exit.code === 0) {
-        throw new Error('RUN_BOOTSTRAP_CLI: an inherited DSH_PI_TUI_ROLE=host must not turn a missing TUI into success')
-      }
-      if (!markers.requiredTuiSurfaceMissing) {
-        throw new Error('RUN_BOOTSTRAP_CLI: the real CLI never reported the missing required TUI surface')
-      }
-      return { mode, entryId: handle.entryId, exit: handle.terminal.exit, markers }
-    })
+    const env = { ...installation.env, DSH_PI_TUI_ROLE: 'host' }
+    delete env.DSH_PI_TUI_HOST_ENTRY
+    delete env.DSH_PI_TUI_BACKEND
+    const handle = await runTrackedOnce(installation.dshInvocation, ['--profile', 'pi-tui'],
+      installation.profileDir, env, 'installed regular CLI with an inherited Host role', 180_000)
+    const markers = entryStderrMarkers(handle)
+    if (handle.terminal.exit.code === 0 || handle.terminal.exit.signal !== null || !markers.interactiveTtyRequired) {
+      throw new Error('RUN_BOOTSTRAP_CLI: inherited Host role did not preserve the regular CLI TTY refusal')
+    }
+    response = { mode, entryId: handle.entryId, exit: handle.terminal.exit, markers }
   } else if (mode === 'daemon-launcher-missing') {
     if (independentDaemonSceneMode === undefined) {
       throw codedInputError('INPUT_BOOTSTRAP_CLI_MODE', 'RUN_BOOTSTRAP_CLI daemon-launcher-missing requires an independentDaemon Scene')
@@ -19547,9 +19452,9 @@ async function handleRunBootstrapCli(message) {
       throw codedInputError('INPUT_BOOTSTRAP_CLI_MODE', `RUN_BOOTSTRAP_CLI ${mode} is not available in an independent daemon Scene`)
     }
     const handle = await runTrackedOnce(installation.dshInvocation, ['--profile', 'pi-tui', '--help'],
-      installation.profileDir, installation.env, 'installed Direct help', 180_000)
+      installation.profileDir, installation.env, 'installed public help', 180_000)
     if (handle.terminal.exit.code !== 0 || handle.terminal.exit.signal !== null) {
-      throw new Error(`RUN_BOOTSTRAP_CLI: the Direct --help positive exited ${JSON.stringify(handle.terminal.exit)}`)
+      throw new Error(`RUN_BOOTSTRAP_CLI: the public --help positive exited ${JSON.stringify(handle.terminal.exit)}`)
     }
     response = { mode, entryId: handle.entryId, exit: handle.terminal.exit, markers: handle.terminal.markers }
   }

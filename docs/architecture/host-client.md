@@ -1641,9 +1641,8 @@ the next Session.)
 
 Herdr Session-restore reporting is Client-local. The Client process owns the
 one Herdr reporter; the Host never creates one. A Split/daemon Client builds
-the reported resume command from the entry's officially verified Profile and
-pins `DSH_PI_TUI_BACKEND=daemon` with `env`, because the Profile may later be
-saved back to Direct while the Hosted Session still lives. The reported command
+the reported resume command from the entry's officially verified Profile,
+without a backend override. The reported command
 names a persisted Session, not the old Client process: Herdr restarting a Pane
 does not preserve that Client's OS PID/TTY or a running Turn, and publishing
 the command does not prove the original Host instance. A live Host is reused

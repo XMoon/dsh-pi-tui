@@ -55,7 +55,7 @@
  */
 
 import assert from 'node:assert/strict'
-import { test } from 'vitest'
+import { test, vi } from 'vitest'
 import { spawn } from 'node:child_process'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -68,6 +68,7 @@ import { TuiApp } from '../../src/tui-app.ts'
 import { PI_TUI_EXTENSIONS_SERVICE } from '../../src/extensions.ts'
 import { mountBackendStartupPlane } from '../support/backend-startup-plane.ts'
 import type { ClientReloadRequestResult } from '../../src/app/application-runtime.ts'
+import type { ScheduleCatalogEntry } from '../../src/runtime/schedule-port.ts'
 import { SessionTransitionGate } from '../../src/app/session/transition-gate.ts'
 import { waitFor } from '../support/remote-application-fixture.ts'
 import { testLifecycle, type TestLifecycle } from '../support/temp-lifecycle.ts'
@@ -1797,6 +1798,156 @@ test('a Remote TSP /resume failure is visible once and an indeterminate outcome 
       'an indeterminate open is not restored as a retryable command')
   } finally {
     lifecycle.open = originalOpen
+  }
+})
+
+test('Schedule History navigates to the receipt Session, releasing only the old Client reference', { timeout: 90_000 }, async t => {
+  const life = testLifecycle({ after: t.onTestFinished })
+  const source = 'schedule-source'
+  const receipt = 'schedule-receipt-target'
+  const taskTarget = 'schedule-current-target'
+  const presetId = 'schedule-navigation-preset'
+  const llm = new StubStreamingLlmAdapter()
+  const release = llm.hold()
+  life.defer(release)
+  const host = await mountRemotePresentationHost(life, presetId, { llmAdapter: llm })
+  await seedBlankWorkspaceSessions(host, [source, receipt, taskTarget])
+  const entry: ScheduleCatalogEntry = {
+    id: 'schedule-navigation' as never,
+    kind: 'daily',
+    title: 'Morning report',
+    prompt: 'Current task prompt',
+    time: '09:00:00',
+    timeZone: 'UTC',
+    scheduledAt: '2026-06-01T09:00:00.000Z',
+    target: { kind: 'session', sessionId: taskTarget as never },
+    lastDelivery: {
+      scheduledAt: '2026-06-01T09:00:00.000Z',
+      deliveredAt: '2026-06-01T09:01:00.000Z',
+      messageId: 'receipt-message' as never,
+      targetSessionId: receipt as never,
+    },
+    involvedSessionIds: [],
+    status: 'active',
+    updatedAt: '2026-06-01T08:00:00.000Z',
+  }
+  const fixture = await mountRemoteRunner(life, {
+    host, presetId, resumeSessionId: source, productionSerializer: true,
+    beforeRunnerMount: (_presentation, aggregate) => {
+      const port = aggregate.selected.backend.schedule
+      assert.ok(port)
+      vi.spyOn(port, 'catalog').mockResolvedValue([entry])
+      vi.spyOn(port, 'deliveryLimits').mockResolvedValue({ newSessionIntervalSeconds: 60 })
+      vi.spyOn(port, 'list').mockResolvedValue({ items: [entry], shown: 1, total: 1, limit: 20, offset: 0 })
+      vi.spyOn(port, 'view').mockResolvedValue(entry)
+      vi.spyOn(port, 'history').mockResolvedValue({
+        id: entry.id,
+        records: [{ ...entry.lastDelivery!, prompt: 'Stored delivery instruction' }],
+        earlierRecordsUnavailable: false,
+        earlierRecordsPruned: false,
+        retention: { days: 30, records: 200 },
+      })
+      vi.spyOn(port, 'onChanged').mockReturnValue(() => {})
+    },
+  })
+  const editor = mountedEditor(fixture)
+  const view = () => fixture.vt.getViewport().join('\n')
+  const refs = (id: string) => fixture.aggregate.wire.client.sessions.retainInfo(SessionId(id)).getSnapshot().referenceCount
+  const running = () => fixture.aggregate.presentation.sessionFacts.running(source)
+  try {
+    editor.setDraft('hold source turn')
+    editor.submitDraft()
+    await waitFor('source turn running', () => llm.heldStreamCount === 1 && running() === true, 20_000)
+    assert.equal(refs(source), 1)
+    editor.setDraft('/schedule')
+    editor.submitDraft()
+    await waitFor('Schedule catalog', () => view().includes('Morning report'), 20_000).catch(error => {
+      throw new Error(view(), { cause: error })
+    })
+    fixture.vt.sendInput('\r')
+    await waitFor('Schedule details', () => view().includes('Schedule · Details'), 20_000)
+    fixture.vt.sendInput('h')
+    await waitFor('receipt history', () => view().includes('Stored delivery instruction'), 20_000)
+    fixture.vt.sendInput('\r')
+    await waitFor('receipt adopted and Schedule lease closed', () =>
+      refs(receipt) === 1 && refs(source) === 0 && !view().includes('Schedule · History'), 20_000)
+    assert.equal(refs(taskTarget), 0)
+    assert.equal(llm.heldStreamCount, 1)
+    assert.equal(host.ctx.sessions.get(SessionId(source))!.snapshotEvents().some(e => e.type === 'turn/end'), false,
+      'navigation did not stop the original Host turn')
+    // A new ordinary submission must use the adopted receipt owner.
+    release()
+    editor.setDraft('prompt after receipt navigation')
+    editor.submitDraft()
+    await waitForHostText(host, receipt, 'user/message', 'prompt after receipt navigation')
+  } finally {
+    release()
+  }
+})
+
+test('Remote TSP ordinary and accelerated input route busy delivery and preserve queued work on cancel', { timeout: 120_000 }, async t => {
+  const life = testLifecycle({ after: t.onTestFinished })
+  const sessionId = SessionId('tsp-busy-cancel')
+  const presetId = 'tsp-busy-preset'
+  const llm = new StubStreamingLlmAdapter()
+  const release = llm.hold()
+  life.defer(release)
+  const host = await mountRemotePresentationHost(life, presetId, { llmAdapter: llm })
+  await host.harness.create(sessionId, { provider: 'smoke', model: 'smoke' }, { cwd: host.anchorDir })
+  const fixture = await mountRemoteRunner(life, { host, presetId, resumeSessionId: String(sessionId), renderer: 'tsp', productionSerializer: true })
+  const pane = fixture.pane
+  assert.ok(pane)
+  const composerText = () => wireNodes({ frames: () => pane.frames() }).find(node => node.id === 'dock.composer')?.p.text
+  const submit = async (marker: string, gesture = '\r') => {
+    await waitFor('composer clear', () => composerText() === '', 20_000)
+    pane.input.type(marker)
+    await waitFor(`composer accepts ${marker}`, () => composerText() === marker, 20_000)
+    pane.input.type(gesture)
+  }
+  const events = () => host.ctx.sessions.get(sessionId)!.snapshotEvents()
+  const occurrences = (marker: string) => events().flatMap(event =>
+    event.type === 'agent/inbox/spliced' ? event.data.inserted
+      .filter(row => row.content.some(part => part.type === 'text' && part.text === marker))
+      .map(row => ({ target: event.data.target, rpcId: row.source && 'rpcId' in row.source ? row.source.rpcId : undefined, id: row.id })) : [])
+  const messages = (marker: string) => events().filter(event => event.type === 'user/message'
+    && event.data.content.some(part => part.type === 'text' && part.text === marker))
+  const running = () => fixture.aggregate.presentation.sessionFacts.running(String(sessionId))
+  try {
+    await submit('held opener')
+    await waitFor('held model stream', () => llm.heldStreamCount === 1 && running() === true, 20_000)
+    const initial = occurrences('held opener')
+    assert.equal(initial.length, 1)
+    assert.ok(initial[0]!.rpcId)
+    await submit('ordinary busy input')
+    await waitFor('ordinary busy accepted', () => occurrences('ordinary busy input').length > 0, 20_000)
+    await submit('accelerated busy input', '\u001b[13;5u')
+    await waitFor('accelerated busy accepted', () => occurrences('accelerated busy input').length > 0, 20_000)
+    const queue = occurrences('ordinary busy input')
+    const steer = occurrences('accelerated busy input')
+    assert.equal(queue.length, 1)
+    assert.equal(steer.length, 1)
+    assert.equal(queue[0]!.target, 'next-turn')
+    assert.equal(steer[0]!.target, 'next-step')
+    assert.ok(queue[0]!.rpcId && steer[0]!.rpcId)
+    assert.equal(new Set([initial[0]!.rpcId, queue[0]!.rpcId, steer[0]!.rpcId]).size, 3)
+    assert.equal(running(), true)
+    await waitFor('composer clear before cancel', () => composerText() === '', 20_000)
+    pane.input.type('\u001b')
+    await waitFor('the held turn is canceled', () => running() === false && events().some(e => e.type === 'turn/end'), 20_000)
+    const end = events().find(e => e.type === 'turn/end')
+    assert.deepEqual(end?.data.reason, { kind: 'aborted', reason: { kind: 'user' } })
+    await waitFor('preserved queue in official pending projection', () =>
+      fixture.aggregate.selected.backend.pendingInputReader.snapshot(String(sessionId))?.items
+        .some(item => JSON.stringify(item).includes('ordinary busy input')) === true, 20_000)
+    assert.equal(events().filter(e => e.type === 'agent/inbox/spliced' && JSON.stringify(e.data).includes('"outcome":"canceled"')).length, 0)
+    release()
+    await submit('wake after cancel')
+    await waitFor('preserved queue and wake settle durably', () =>
+      messages('ordinary busy input').length === 1 && messages('wake after cancel').length === 1 && running() === false, 20_000)
+    assert.equal(messages('ordinary busy input').length, 1)
+    assert.equal(messages('wake after cancel').length, 1)
+  } finally {
+    release()
   }
 })
 

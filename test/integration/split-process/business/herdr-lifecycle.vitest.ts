@@ -316,7 +316,7 @@ test.skipIf(process.platform !== 'linux')('withdraws the stale Herdr pane after 
       .some(report => report.sessionId === fresh.sessionId), 'herdr lifecycle D Session publication')
     for (const report of herdrSessionReports(paneD.invocations())) {
       expect(report.resumeArgv, 'the fresh Session report is not the exact daemon target').toEqual(
-        ['env', 'DSH_PI_TUI_BACKEND=daemon', 'dsh', '--profile', 'pi-tui', '--session', fresh.sessionId],
+        ['dsh', '--profile', 'pi-tui', '--session', fresh.sessionId],
       )
     }
     writeFileSync(holdPath(successor), 'release\n', { mode: 0o600, flag: 'wx' })

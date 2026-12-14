@@ -394,14 +394,14 @@ test('a refused Windows kill is not mistaken for an actual exit', async () => {
   assert.ok(fatalLines.some(line => /did not exit after forced process termination/u.test(line)), 'the abnormal result is reported')
 })
 
-test('a Windows spawn throw prints the PowerShell environment hint, never the POSIX one', async () => {
+test('a Windows spawn throw prints the public rerun command without a backend override', async () => {
   const spawnImpl = (() => { throw Object.assign(new Error('spawn EPERM'), { code: 'EPERM' }) }) as unknown as typeof import('node:child_process').spawn
   const fatalLines: string[] = []
   const c = coordinator([], [], spawnImpl, { reportFatal: (line: string) => { fatalLines.push(line) } })
   await withPlatform('win32', async () => { c.start() })
   assert.equal(fatalLines.length, 1)
-  assert.match(fatalLines[0], /\$env:DSH_PI_TUI_BACKEND='daemon'; dsh --profile pi-tui/u)
-  assert.doesNotMatch(fatalLines[0], /DSH_PI_TUI_BACKEND=daemon dsh/u)
+  assert.match(fatalLines[0], /dsh --profile pi-tui/u)
+  assert.doesNotMatch(fatalLines[0], /DSH_PI_TUI_BACKEND/u)
 })
 
 // ── R7-01: qualification dump file safety + lifecycle ────────────────────

@@ -265,7 +265,7 @@ statuses. CI qualifies the exact candidate bytes (SHA-256, never a rebuilt
 substitute); all required jobs must succeed and mode-dependent skips must match
 the declared mode. Fresh Profile is required for every npm-mode candidate,
 including ordinary PRs, and is skipped only in Source Mode. Its single-package
-install in a fresh isolated Profile must prove both Direct and Daemon surfaces.
+install in a fresh isolated Profile must prove the public Daemon surface.
 The `pi2dsh` ecosystem check is nonblocking, not a release-qualification
 substitute. The packed Split qualification (the `split-process` matrix's
 applicable native Vitest projects and platform/upgrade selections) is required

@@ -1637,20 +1637,30 @@ test('the REAL /settings workspace commits through the Remote adapter over the w
     // rejection it cannot prove. The Host service is patched in place (the unbound
     // originals are restored in the finally), so the failure really happens on the
     // production read/write path.
-    const forms = (host.ctx as unknown as {
-      settings: {
-        describe(...args: never[]): unknown
-        mutate(...args: never[]): Promise<unknown>
-      }
-    }).settings
+    const forms = host.ctx.get('settings')!
     const originalDescribe = forms.describe
     const originalMutate = forms.mutate
-    let failMutate = false
+    let loseReplyAfterConcurrentWrite = false
+    let observeAbaDispatches = false
+    let abaDispatches = 0
+    let abaCommits = 0
     let failRefresh = false
-    forms.mutate = function (this: unknown, ...args: never[]): Promise<unknown> {
-      if (failMutate) {
-        failMutate = false
-        throw new Error('settings write refused (injected)')
+    forms.mutate = async function (this: typeof forms, ...args: Parameters<typeof originalMutate>) {
+      if (observeAbaDispatches) abaDispatches++
+      if (loseReplyAfterConcurrentWrite) {
+        loseReplyAfterConcurrentWrite = false
+        await originalMutate.apply(this, args)
+        abaCommits++
+        const committed = originalDescribe.call(this).find(row => row.ns === 'pi-tui-preferences')!
+        assert.equal((committed.value as Record<string, unknown>).displayPreset, 'focus')
+        await originalMutate.call(this, 'pi-tui-preferences', [
+          { op: 'set', path: ['displayPreset'], value: 'full' },
+        ], committed.revision)
+        abaCommits++
+        const restored = originalDescribe.call(this).find(row => row.ns === 'pi-tui-preferences')!
+        assert.equal((restored.value as Record<string, unknown>).displayPreset, 'full')
+        assert.notEqual(restored.revision, committed.revision)
+        throw new Error('injected post-commit failure after independent writer')
       }
       const accepted = originalMutate.apply(this, args)
       // Arm the authoritative refresh from the moment THIS write is ACCEPTED (the
@@ -1660,7 +1670,7 @@ test('the REAL /settings workspace commits through the Remote adapter over the w
       void Promise.resolve(accepted).then(() => { failRefresh = true })
       return accepted
     }
-    forms.describe = function (this: unknown, ...args: never[]): unknown {
+    forms.describe = function (this: typeof forms, ...args: Parameters<typeof originalDescribe>) {
       if (failRefresh) throw new Error('settings read unavailable (injected)')
       return originalDescribe.apply(this, args)
     }
@@ -1677,26 +1687,19 @@ test('the REAL /settings workspace commits through the Remote adapter over the w
       await fixture.settleUntil(expected, label)
     }
     try {
-      // A Host `forms.mutate` throw is mapped by SettingsController to `settings/rejected`
-      // (a post-dispatch failure): under P13 it is `Outcome unknown` even when the readback
-      // still reads `full` (ABA prevents proving the request did not commit), while the
-      // Host authority stays intact.
-      failMutate = true
-      await chooseFocusPreset(/Status\s+Outcome unknown/, 'the rejected display-preset write')
-      const rejectedFrame = fixture.view().replace(/\s+/gu, ' ')
-      // The details column interleaves its own labels between the sentence
-      // fragments, so assert the facts independently instead of one
-      // column-layout-dependent sentence.
-      for (const fragment of [
-        'Outcome unknown · the display preset is',
-        'settings.mutate(pi-tui-preferences)',
-        'settings write refused',
-        'the authority currently',
-        'reads full',
-      ]) {
-        assert.ok(rejectedFrame.includes(fragment), `a post-dispatch rejected write must report "${fragment}":\n${fixture.view()}`)
-      }
-      assert.equal(hostDescriptor()?.value?.displayPreset, 'full', 'the rejected write never mutated the Host')
+      // The first real Host commit succeeds; an independent CAS restores the
+      // base before the original request returns a failure. Current readback
+      // therefore cannot prove the first request was rejected.
+      loseReplyAfterConcurrentWrite = true
+      observeAbaDispatches = true
+      await chooseFocusPreset(/Status\s+Outcome unknown/, 'the post-commit ABA display-preset write')
+      assert.match(fixture.view(), /Outcome unknown/)
+      assert.doesNotMatch(fixture.view(), /Status\s+Not saved/)
+      assert.equal(abaDispatches, 1, 'the Client dispatched the original write only once')
+      assert.equal(abaCommits, 2, 'both official Host mutations committed')
+      assert.equal(hostDescriptor()?.value?.displayPreset, 'full', 'the independent writer restored the base')
+      assert.equal(tuiSettings.get().displayPreset, 'full', 'the authoritative Client readback also returned to base')
+      observeAbaDispatches = false
 
       // A rejected write whose authoritative readback cannot complete must never be
       // called `Not saved`, and must never be called `Verified`: the official service
@@ -1724,7 +1727,7 @@ test('the REAL /settings workspace commits through the Remote adapter over the w
         `and it is not misreported as a refusal:\n${fixture.view()}`)
     } finally {
       failRefresh = false
-      failMutate = false
+      loseReplyAfterConcurrentWrite = false
       forms.describe = originalDescribe
       forms.mutate = originalMutate
     }
@@ -1744,6 +1747,100 @@ test('the REAL /settings workspace commits through the Remote adapter over the w
         }
       }
     }
+  }
+})
+
+test('confirmed Host busy-submit preference changes ordinary Enter delivery in both directions', { timeout: 90_000 }, async t => {
+  const { mountRemoteRunner, StubStreamingLlmAdapter, mountedEditor } = await import('../support/runner-remote-presentation-fixture.ts')
+  const life = testLifecycle({ after: t.onTestFinished })
+  class HeldModel extends StubStreamingLlmAdapter {
+    override listModels(provider: string) {
+      return Promise.resolve([{ provider, id: 'smoke-model', name: 'Smoke Model' }])
+    }
+  }
+  const llm = new HeldModel()
+  const release = llm.hold()
+  life.defer(release)
+  const host = await createHostFixture(life, { configPlane: true, llmAdapter: llm })
+  await host.ctx.plugin((await import('@deepseek-ai/dsh-api-workspace-controller')).default)
+  await host.ctx.plugin(SubagentRuntime)
+  const sessionId = SessionId('busy-enter-preference')
+  await host.harness.create(sessionId, { provider: 'smoke', model: 'smoke-model' }, { cwd: host.anchorDir })
+  const fixture = await mountRemoteRunner(life, { presetId: PRESET, resumeSessionId: String(sessionId), host, productionSerializer: true })
+  fixture.vt.resize(120, 40)
+  const editor = mountedEditor(fixture)
+  const frame = () => fixture.vt.getViewport().join('\n')
+  const key = async (value: string) => { fixture.vt.sendInput(value); await fixture.vt.waitForRender() }
+  const descriptor = () => host.ctx.get('settings')!.describe().find(row => row.ns === 'pi-tui-preferences')
+  const config = fixture.aggregate.selected.backend.config
+  const busyEnter = () => (descriptor()?.value as Record<string, unknown>)?.busyEnter
+  const running = () => fixture.aggregate.presentation.sessionFacts.running(String(sessionId))
+  const events = () => host.ctx.sessions.get(sessionId)!.snapshotEvents()
+  const insertions = (marker: string) => events().flatMap(event =>
+    event.type === 'agent/inbox/spliced' ? event.data.inserted
+      .filter(row => row.content.some(part => part.type === 'text' && part.text === marker))
+      .map(row => ({ target: event.data.target, id: row.id, rpcId: row.source && 'rpcId' in row.source ? row.source.rpcId : undefined })) : [])
+  const messages = (marker: string) => events().filter(event => event.type === 'user/message'
+    && event.data.content.some(part => part.type === 'text' && part.text === marker))
+  const send = async (line: string) => {
+    editor.setDraft(line)
+    assert.equal(editor.getDraft(), line)
+    await key('\r')
+  }
+  const rpcIds = new Set<string>()
+  const submitBusy = async (marker: string, target: 'next-turn' | 'next-step') => {
+    assert.equal(running(), true)
+    await send(marker)
+    await waitFor(`durable inbox insertion for ${marker}`, () => insertions(marker).length > 0)
+    const hits = insertions(marker)
+    assert.equal(hits.length, 1)
+    assert.equal(hits[0]!.target, target)
+    assert.ok(hits[0]!.id)
+    const rpcId = hits[0]!.rpcId
+    assert.ok(rpcId && !rpcIds.has(rpcId))
+    rpcIds.add(rpcId)
+    assert.equal(running(), true)
+  }
+  const select = async (pattern: RegExp, direction = '\x1b[B') => {
+    for (let i = 0; i < 12; i++) {
+      if (fixture.vt.getViewport().some(line => pattern.test(line))) return
+      await key(direction)
+    }
+    assert.fail(`selection missing: ${pattern}\n${frame()}`)
+  }
+  const save = async (value: 'queue' | 'steer') => {
+    await send('/settings')
+    await waitFor('Settings categories', () => frame().includes('Settings ·'))
+    await select(/^\s*>\s*Conversation\b/u)
+    await key('\r')
+    await select(/>\s*Submit while busy\b/u)
+    await key('\r')
+    await select(new RegExp('>\\s*' + value + '\\b', 'u'), value === 'queue' ? '\x1b[A' : '\x1b[B')
+    await key('\r')
+    await waitFor(`committed Host and Client busy-submit preference ${value}`, () =>
+      busyEnter() === value && config.configReadiness() === 'ready' && config.tuiSettings?.get().busyEnter === value)
+    assert.equal((descriptor()?.user as Record<string, unknown>).busyEnter, value)
+    await waitFor('Settings verified', () => /Status\s+Verified/u.test(frame()))
+    for (let i = 0; i < 4 && frame().includes('Settings ·'); i++) await key('\x1b')
+    await waitFor('composer restored', () => !frame().includes('Settings ·') && frame().includes('❯'))
+  }
+  try {
+    await waitFor('ready Remote preferences', () => config.configReadiness() === 'ready' && config.tuiSettings?.get().busyEnter === 'queue')
+    assert.equal(busyEnter(), 'queue')
+    await waitFor('mounted composer', () => frame().includes('❯'))
+    await send('held opener')
+    await waitFor('held model stream', () => llm.heldStreamCount === 1 && running() === true)
+    await submitBusy('queued before change', 'next-turn')
+    await save('steer')
+    await submitBusy('steered after change', 'next-step')
+    await save('queue')
+    await submitBusy('queued after restoration', 'next-turn')
+    release()
+    const markers = ['queued before change', 'steered after change', 'queued after restoration']
+    await waitFor('all accepted messages settle durably', () => markers.every(marker => messages(marker).length === 1) && running() === false, 20_000)
+    for (const marker of markers) assert.equal(messages(marker).length, 1)
+  } finally {
+    release()
   }
 })
 

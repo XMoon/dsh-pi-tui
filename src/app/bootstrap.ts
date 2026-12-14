@@ -592,7 +592,7 @@ export function applyRunnerWithRuntime(
     if (herdrReporter !== undefined) {
       const resumeTarget: HerdrResumeTarget | undefined = profileDaemonAdmin === undefined
         ? undefined
-        : { kind: 'daemon', profile: profileDaemonAdmin.profile }
+        : { profile: profileDaemonAdmin.profile }
       const observeCurrentSession = (): void => {
         herdrReporter.observeSession(herdrSessionProjection(ownership.currentSessionId(), resumeTarget))
       }

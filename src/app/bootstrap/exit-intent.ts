@@ -250,7 +250,7 @@ export function createExitIntentCoordinator(deps: ExitIntentCoordinatorDeps): Ex
     if (model === undefined || identity === undefined) return
     // The Stop-in-flight window is locked: repeated confirmations must never
     // dispatch a second cancel.
-    if (model.phase === 'stopping' || model.phase === 'verifying') return
+    if (model.phase === 'stopping') return
     // Only an option the CURRENT model really offered may act. A renderer
     // cannot reach a business path its painted frame never presented.
     if (!model.options.some(candidate => candidate.id === option)) {

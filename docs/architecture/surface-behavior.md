@@ -154,8 +154,7 @@ the presentation contract.
 `Disconnected from dsh-pi-tui (daemon client).` block with the REAL effective
 profile and Session (no Session line without a Session) plus `daemon status`,
 `daemon logs` and `daemon stop` commands; it never claims a Host state, PID or
-Turn outcome it cannot observe. The resume command preserves a temporary
-`DSH_PI_TUI_BACKEND=daemon` override (the Profile may still be Direct) and
+Turn outcome it cannot observe. The resume command needs no backend override and
 shell-quotes the profile/session arguments so the hint is copy-paste safe. A verified Stop may add the one
 `Current work: stopped.` line. A Client that used a compatible different-build
 Host adds one past-tense note in the same block, after the ordinary

@@ -1005,7 +1005,7 @@ export interface QualificationClientHandle extends EntryQualificationHandle {
 export interface EntryStderrMarkers {
   loaderImportFailed: boolean
   moduleNotFound: boolean
-  requiredTuiSurfaceMissing: boolean
+  interactiveTtyRequired: boolean
   launcherRowMissing?: boolean
 }
 
@@ -1037,7 +1037,7 @@ export interface EntryTerminalFacts {
 }
 
 export interface BootstrapCliFacts {
-  mode: 'inherited-host-role' | 'direct-help' | 'daemon-launcher-missing'
+  mode: 'inherited-host-role' | 'public-help' | 'daemon-launcher-missing'
   entryId: string
   exit: { code: number | null; signal: string | null }
   markers: EntryStderrMarkers
@@ -1390,7 +1390,7 @@ export interface SplitProcessScene {
   signalEntry(handle: EntryQualificationHandle | SplitProcessHostHandle, signal: EntrySignal | 'SIGHUP'): Promise<void>
   finishEntry(handle: EntryQualificationHandle | SplitProcessHostHandle): Promise<EntryTerminalFacts>
   acceptHostWinner(handle: HostAttemptHandle): Promise<SplitProcessHostHandle>
-  runBootstrapCli(mode: 'inherited-host-role' | 'direct-help' | 'daemon-launcher-missing'): Promise<BootstrapCliFacts>
+  runBootstrapCli(mode: 'inherited-host-role' | 'public-help' | 'daemon-launcher-missing'): Promise<BootstrapCliFacts>
   setInstallationFault(fault: 'host-runtime-absent' | 'host-bootstrap-absent' | 'client-bootstrap-drift' | 'client-domain-module-absent' | 'acp-stdio-entry-absent'): Promise<InstallFaultFacts>
   restoreInstallation(): Promise<void>
   startIdentityWitness(kind: 'live-non-host' | 'linux-zombie'): Promise<IdentityWitnessHandle>
@@ -2601,7 +2601,7 @@ class ProcessScene implements SplitProcessScene {
     return host
   }
 
-  async runBootstrapCli(mode: 'inherited-host-role' | 'direct-help' | 'daemon-launcher-missing'): Promise<BootstrapCliFacts> {
+  async runBootstrapCli(mode: 'inherited-host-role' | 'public-help' | 'daemon-launcher-missing'): Promise<BootstrapCliFacts> {
     return await this.request('RUN_BOOTSTRAP_CLI', { mode }, 240_000) as BootstrapCliFacts
   }
 

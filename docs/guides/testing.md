@@ -25,9 +25,7 @@ that owns the behaviour it proves:
 | `test/domain/` | UI-neutral policy, fold, projection |
 | `test/extension/` | the public extension semantics |
 | `test/integration/` | cross-owner real composition, wire, release-package qualification |
-| `test/runtime/direct/` | the Direct adapter |
 | `test/runtime/remote/` | the Remote adapter |
-| `test/runtime/parity/` | the cross-adapter parity proofs |
 | `test/tooling/` | the development and release tooling itself |
 | `test/support/` | shared test harness — NOT test files |
 | `test/fixtures/` | test input and data — NOT test files |
@@ -355,10 +353,9 @@ brand-new isolated Profile that installs the candidate ONCE with
   `immer` itself;
 - the packed Client chunk carries the Store implementation without a runtime
   external import of those three packages;
-- the real Public `DSH_PI_TUI_BACKEND=direct dsh --profile pi-tui` Direct surface
-  paints and exits cleanly; unseeded `dsh --profile pi-tui` selects Daemon,
-  shows the onboarding Overlay and restores usable composer input after Later to the Host-ready,
-  Client-authenticated, official-Domains-ready and painted-surface milestones
+- unseeded `dsh --profile pi-tui` starts Daemon, reaches the Host-ready,
+  Client-authenticated, official-Domains-ready and painted-surface milestones,
+  and accepts and clears real composer input without backend onboarding,
   with exactly one Host identity and one Client process while the Host
   survives the Client exit and is then explicitly stopped;
 - the Client process resolves no Store closure from the Profile or the source
@@ -396,7 +393,7 @@ that live inventory. F0 is the pristine release gate and does not pre-seed
 `allowBuilds.koffi`; the report says `controlledKoffi: "NO"` and `pristine:
 true`. Historical F1/F2 upgrades may retain an old Profile's existing policy.
 `pack:release` runs this gate against the same single packed tarball after the
-eight public-package smokes.
+public-package smokes.
 
 The internal Upgrade qualification is the opt-in Vitest suite described under
 [Split-process Vitest E2E](#split-process-vitest-e2e); it has no selector-based
@@ -437,19 +434,6 @@ Record a lane result exactly as the lane reports it: the candidate package
 SHA256, the exact DSH pin, the command, and the PASS/FAIL with the case a
 failure reached. Synthetic manifest-only tarballs are input-preflight
 fixtures; they never qualify a pairing.
-
-`mise exec -- pnpm smoke:direct-empty-retirement -- <candidate.tgz>` is a Linux/PTY-only
-real-DSH smoke for the Direct session-retirement contract: it boots the
-candidate tarball in a fully isolated `DSH_HOME` (official dsh + dsh-base +
-candidate only, no model calls) and drives `/new`/`/exit` transitions,
-verifying that no retirement phase hits an already-closed write handle, that
-a committed empty session is durable through the official persistence
-artifact plus a real resume, and that a no-session exit materializes
-nothing. It also asserts the isolated profile composition (exactly the base
-and candidate bundles, an empty user patch layer, the shipped bundle patch,
-no `--patch` overlay), an isolated tmux socket, and the DSH process exit
-status. The candidate tarball argument is required (no published-package
-fallback); it is a manual qualification lane, not part of `verify:release`.
 
 `mise exec -- pnpm smoke:macos-cua -- <candidate.tgz>` is an explicitly selected,
 operator-assisted macOS native qualification for the official Computer use
@@ -635,9 +619,7 @@ It requires two private inputs:
   or replaced input is `INPUT_CANDIDATE_CHANGED`.
 
 The Process business project, the default/native Upgrade projects and the
-ordinary npm-mode standalone smokes (`smoke:official-presets`,
-`smoke:startup-strictness` and
-`smoke:direct-empty-retirement`) reuse the same account-level pnpm content store
+ordinary npm-mode `smoke:official-presets` reuse the same account-level pnpm content store
 and metadata cache. The default root is
 `<account home>/.cache/dsh-pi-tui-test/{pnpm-store,pnpm-cache}`. Set
 `SPLIT_VITEST_PNPM_CACHE_ROOT` for the Process/Upgrade projects, or
@@ -649,9 +631,7 @@ account home itself. The two overrides are separate test-run inputs with no
 fallback to each other; the standalone smokes use the same default root when
 their override is unset. The override is not a product setting; it is not passed
 to the Host/Client/daemon runtime environment, and Scene cleanup never removes
-the cache. The standalone `smoke:direct-empty-retirement` keeps its
-checkout-local work root, so its cache override must stay outside that root and
-the checkout. `smoke:official-presets` reads the standalone override only in its
+the cache. `smoke:official-presets` reads the standalone override only in its
 npm distribution branch; its source-pack branch and every smoke not listed here
 keep their original environment and install path. The Upgrade projects use the
 same root for the initial old Profile, both side-by-side builds, later
@@ -660,8 +640,7 @@ profile lane, Source Mode and the other smokes do not enable this cache.
 
 The official preset and published pi2dsh smokes launch the unseeded Daemon
 default on Linux and explicitly stop and observe the isolated Host after Client
-exit. The startup-strictness and direct-empty-retirement smokes retain their
-Direct-only contracts.
+exit.
 
 Only pnpm's downloaded content and metadata are shared: every Scene or
 standalone run still creates its own HOME, DSH_HOME, profile, lockfile and
@@ -704,7 +683,7 @@ An independent npm-mode smoke uses:
 
 ```sh
 DSH_TEST_INSTALL_CACHE_ROOT=/absolute/private/cache \
-  mise exec -- pnpm smoke:startup-strictness -- /absolute/immutable/candidate.tgz
+  mise exec -- pnpm smoke:official-presets -- /absolute/immutable/candidate.tgz
 ```
 
 A Split Process run still uses:
