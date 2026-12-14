@@ -17056,7 +17056,7 @@ const HOST_ATTEMPT_MODES = new Set([
   'seat-race',
   'seat-conflict',
   'host-runtime-disabled',
-  'tui-row-enabled',
+  'forbidden-ui-row-inserted',
   'connection-disabled',
   'host-runtime-absent',
   'host-bootstrap-absent',
@@ -17109,7 +17109,7 @@ const ENTRY_SIGNALS = new Set(['SIGTERM', 'SIGINT', 'SIGKILL'])
 
 const HOST_ATTEMPT_PATCHES = new Map([
   ['host-runtime-disabled', '- id: split-host-pi-tui-runtime\n  disabled: true\n'],
-  ['tui-row-enabled', '- id: tui-app\n  disabled: false\n'],
+  ['forbidden-ui-row-inserted', "- insert:\n    - id: pi-tui-extension-host\n      name: '@xmoon76/dsh-pi-tui/extensions'\n"],
   ['connection-disabled', '- id: split-host-connection\n  disabled: true\n'],
 ])
 
@@ -18484,8 +18484,8 @@ async function validateHostAttemptTerminal(handle, exit) {
   const errorText = String(failure.error ?? '')
   if (mode === 'host-runtime-disabled') {
     expect(/expected exactly one active piTuiHostRuntimeConfig owner row, found 0/u.test(errorText), 'the real product failure did not match its declared startup class')
-  } else if (mode === 'tui-row-enabled') {
-    expect(/forbidden TUI\/Client-UI rows are (?:active|not disabled): tui-app/u.test(errorText), 'the real product failure did not match its declared startup class')
+  } else if (mode === 'forbidden-ui-row-inserted') {
+    expect(/forbidden TUI\/Client-UI rows are (?:active|not disabled): pi-tui-extension-host/u.test(errorText), 'the real product failure did not match its declared startup class')
   } else if (mode === 'connection-disabled') {
     expect(/connection owner row, found 0/u.test(errorText), 'the real product failure did not match its declared startup class')
   } else if (mode === 'host-runtime-absent') {

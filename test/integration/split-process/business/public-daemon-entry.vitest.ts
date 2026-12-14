@@ -149,10 +149,9 @@ test('starts one real public daemon Client and Host from the installed CLI', asy
     for (const id of [
       'session', 'session-persistence-jsonl', 'storage-json', 'jobs', 'typert-gateway',
       'remote-access', 'deepseek-account', 'authorization', 'credentials', 'workspace',
-      'job-controller', 'webserver', 'pi-tui-extension-host', 'pi-tui-builtins',
-      'pi-tui-performance-host', 'workspace-files', 'tui-app', 'workspace-controller',
-      'directory-picker', 'pi-tui-schedule', 'pi-tui-direct-connection',
-      'pi-tui-direct-file-upload', 'pi-tui-direct-session-controller',
+      'job-controller', 'webserver',
+      'pi-tui-performance-host', 'workspace-files', 'workspace-controller',
+      'directory-picker', 'pi-tui-schedule',
     ]) {
       const row = rowOf(id)
       expect(row, `the real parent Loader row ${id} (actual ids: ${[...byId.keys()].join(',')})`).toBeDefined()

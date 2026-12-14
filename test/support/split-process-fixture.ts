@@ -800,7 +800,7 @@ export type HostAttemptMode =
   | 'seat-race'
   | 'seat-conflict'
   | 'host-runtime-disabled'
-  | 'tui-row-enabled'
+  | 'forbidden-ui-row-inserted'
   | 'connection-disabled'
   | 'host-runtime-absent'
   | 'host-bootstrap-absent'
