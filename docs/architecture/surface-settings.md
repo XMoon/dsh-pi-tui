@@ -249,7 +249,7 @@ specialist-page contract below).
   `Input & Terminal`, `Tools`, and the conditional `Extensions`) keep their
   three-level browse (L0 categories, L1 rows, L2 detail). `About`, `Models`,
   `Account` and `Plugins` remain direct content pages. `Host` is the USER-facing
-  title of the internal `general` category: it holds the startup backend, the
+  title of the internal `general` category: it holds Daemon setup, the
   `Web UI` page entry, the `ACP access` page entry and the official
   session-log upload switch in one frozen order.
 - Configuration rows keep their distinct writer kinds: the configured theme,
@@ -257,9 +257,9 @@ specialist-page contract below).
   response style, Git attribution, Home/End keys, Mouse wheel lines,
   Notifications, Notification method, Terminal progress and `Agent` user-shell
   sandbox policy are persisted through the ONE serialized TUI settings document;
-  the profile-wide `Visual tools` switch and `Host` startup backend
-  (`Direct`/`Daemon`) selector are the Host profile's revision-checked form
-  sections (`pi-tui-visual-tools` and `tui-startup.backend`); `Agent`'s
+  the profile-wide `Visual tools` switch is the Host profile's revision-checked
+  form section (`pi-tui-visual-tools`); Daemon setup is a manual native action,
+  not a persisted selector. `Agent`'s
   `Approval policy` is the official per-Session durable policy event,
   `Default permission` is the Host permission default, and its single
   `Subagent settings` entry stages the Host-owned limits and model-selection
@@ -332,23 +332,10 @@ specialist-page contract below).
     surface receives ONE physical switch with the preference persistence
     skipped. A forced teardown, a newer blocking owner or any unverified outcome
     switches nothing; the stored preference then applies at the next TUI mount.
-  - `Backend` (`startup-backend`) is a NEXT cold-launch fact only: a save never
-    switches the running TUI/Host. Its L2 decision captures the Host form
-    section's revision AND its opaque settings-authority generation; both travel
-    with the request through the ONE serialized Config write queue to the
-    dispatch boundary, so a replaced Host (even one that exposes the same
-    revision and value) cannot receive the old decision. A verified NEW value may
-    open ONE transient follow-up inside the SAME lease (`direct → daemon` offers
-    Daemon setup; `daemon → direct` records the process-lifetime
-    exit-transition intent). The follow-up exists ONLY for a same-generation
-    `verified` result (painted `Saved`) that actually changed the value: a
-    same-value save, a
-    pre-dispatch refusal, an accepted-but-unverifiable readback and an unknown
-    outcome never record an intent or automatically offer setup, and offer no `Retry
-    save` — a fresh explicit `Change… → Confirm` is the only way to act again.
-    The same Daemon setup view is also reachable manually from the Backend row
-    through `Setup [S]`, independently of the saved backend. Later, Keep current
-    setup, Esc and selection alone perform no management IO or Config writes.
+  - `Daemon setup` is a non-editable manual action under Host, opening the
+    setup view through `Setup [S]` within the same Settings lease. Later,
+    Keep current setup, Esc and selection alone perform no management IO or
+    Config writes.
     An explicit confirmation of a fully painted choice after its risk copy has
     been displayed authorizes only the bound local Profile's selected setup:
     install, install then enable on Linux, or install with automatic startup
@@ -358,20 +345,9 @@ specialist-page contract below).
     Host. Leaving the view does not cancel an accepted task; a late result
     cannot repaint a successor visit or lease. Without local authority the
     view is explanatory and read-only.
-    Ordinary Backend changes and Setup do not change onboarding progress.
-    When an eligible onboarding stage exists, Backend offers
-    `Continue onboarding… [O]` (row action or footer). The explicit action
-    closes the current Settings lease through its ordinary user-exit path.
-    Only after the original surface and focus are restored may the same
-    standalone onboarding Overlay open with the captured current authority;
-    forced close or competing owners cancel the handoff. No nested Overlay
-    owns input while Settings is open. Completion or dismissal returns to
-    Main, not to a resurrected Settings lease.
-  - `Git attribution`, `Home/End keys`, `Mouse wheel lines`, `Notifications`,
-    `Notification method` and `Terminal progress` are APPLY-FIRST like
-    `icon-style`/`progress-updates`/`response-style`, each driving its ONE
-    existing owner: the shared `gitAttributionState` the registered
-    `tui:git-attribution` SystemPrompt section reads, the keymap bindings the
+  - `Home/End keys`, `Mouse wheel lines`, `Notifications`, `Notification method`
+    and `Terminal progress` are APPLY-FIRST like `icon-style`, each driving its
+    existing Client owner: the keymap bindings the
     fullscreen viewport really resolves, the NEXT alt-screen mount option, the
     one completion controller's mode/method, and the terminal-native progress
     protocol selection. `Mouse wheel lines` applies to the NEXT fullscreen entry
@@ -381,21 +357,20 @@ specialist-page contract below).
     never confused with the Agent's `Progress updates` narration cadence. A
     legacy `on` terminal-progress value is a READ compatibility only and is
     never written back without an explicit confirmation.
-  - `icon-style`, `progress-updates` and `response-style` are APPLY-FIRST: the
-    live owner changes immediately, the document write follows, and a failed
-    persistence never rolls the runtime back. Their Detail keeps two separately
-    named facts — the value that already took effect as the primary `Value`, and
-    the `Persisted` stored value. While such a commit is pending, that primary
-    `Value` already shows the applied value (the projection is re-read when the
-    owner changes, not at settlement), and the `Persisted` fact keeps reporting
-    the stored value until an authoritative re-read agrees.
+  - `icon-style` is APPLY-FIRST: the live glyph vocabulary changes immediately,
+    the document write follows, and a failed persistence never rolls the runtime
+    back. Detail separates the live `Value` from the `Persisted` value.
   - The explicit `Runtime` label is a property of the row's PRIMARY fact, not of
     its writer kind: the panel paints it only when `edit.primary` is the
     PERSISTED fact, because then `Value` is the stored fact and the live one
-    needs its own name. Exactly two rows are built that way — `theme` and the
-    Host-authority `visual-tools` switch; every other document row
-    (`display-preset` included) is runtime-primary and therefore paints
-    `Value` + `Persisted` with no `Runtime` row.
+    needs its own name. `Progress updates`, `Response style` and `Git attribution`
+    use the stored-primary persist-first path: only a ready, readable canonical
+    Host preference admits confirmation. Pending shows the known old value;
+    `Verified` requires an authoritative equal readback and does not prove a
+    model request adopted the preference. The Host prompt owner reads these
+    preferences at eligible prompt assembly; there is no Client prompt shadow
+    state. Proven refusal is `Not saved`; unattributable settlement is
+    `Outcome unknown`; missing readback is unverified. No automatic retry.
   - `[current]` is a SEPARATE decision from `Value`/`Runtime`: it marks the
     candidate the row considers current, and the two must not be conflated.
     `theme` and `display-preset` keep their pre-existing semantics unchanged —
@@ -1456,35 +1431,12 @@ dispatched write, attribute an unknown outcome from a fresh read, treat a stale
 Config mirror as a current preference, offer a Confirm the writer must refuse,
 guess the Profile name, or mount a second overlay/lease/Settings screen.
 
-### Startup backend (Host)
+### Daemon setup (Host)
 
-`/settings → Host → Backend` is the FIRST of the four `Host` rows; the `Web
-UI` page entry, the `ACP access` page entry and the `Session log upload` switch
-follow it in that order. Its candidates are `Direct` and `Daemon`, persisted to the official
-Profile Config `tui-startup.backend` (`direct`/`daemon`) through the same
-revision-checked Settings mutation the other Host form rows use; an explicit
-`Direct` or `Daemon` choice is the sole persisted authority and the current
-process's backend is never read from this row.
-
-The value is a NEXT cold-launch fact. The `Runtime` half always states
-`Applies on next launch; current TUI/Host remains unchanged`: a verified write
-never hot-switches the running process, never spawns or stops a Host, and never
-changes the current backend. The L2 decision carries the section revision and
-the opaque Host settings-authority generation from ONE observation; the shared
-serialized Config queue re-proves both at its head, so a queued decision whose
-authority was replaced behind a predecessor is painted `Could not save` with
-ZERO dispatch and no CAS rebase (a same-revision/same-value replacement is still
-a different authority). Only a CURRENT same-generation readback that carries the
-requested value paints `Saved`; an accepted write without that proof paints
-`Could not confirm save` + `The change may have been saved. Refresh and check.`
-and neither records the exit-transition intent nor automatically offers Daemon setup.
-The summary marks `(inherited/default)` only while the USER
-layer does not declare the value; a Profile section that is unreadable or
-carries an illegal value is `Unavailable` and cannot be edited, never silently
-shown as a fabricated default. When `DSH_PI_TUI_BACKEND` is set for the
-current launch, the Detail adds ONE read-only `Current launch: … (environment
-override)` fact (an illegal override value is reported too); that fact is a
-launch input only and is never written back into the persisted preference.
+`/settings → Host → Daemon setup` is the first Host row, followed by `Web UI`,
+`ACP access` and `Session log upload`. Setup is manual and stays within the
+existing Settings lease. It never changes runtime mode or starts or stops the
+current Host. The confirmation and native operation rules above apply.
 
 ### Models page
 

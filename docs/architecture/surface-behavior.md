@@ -20,24 +20,22 @@ The decision runs at the top of submission dispatch
 creation, history write, viewer gate or busy-Enter steer gate.
 
 **One exit-intent classification.** Every entry — `/exit`, `/quit`, the bare
-`exit` word, an effective exit key, the TSP exit gesture and the verified
-onboarding Save and exit handoff after its own Overlay closes — reaches the ONE
+`exit` word, an effective exit key or the TSP exit gesture — reaches the ONE
 Client-local coordinator (`src/app/bootstrap/exit-intent.ts`) with the entry
 name only as provenance. The pure classifier
-(`classifyExitIntent` in `src/domain/command/policy.ts`) reads the LIVE
-backend, the exact current Session presence and its authoritative activity on
-every request AND every confirmation; it never treats an unobservable state as
-idle and never keeps a second Host-running cache.
+(`classifyExitIntent` in `src/domain/command/policy.ts`) reads the exact current
+Session presence and its authoritative activity on every request and confirmation;
+it never treats an unobservable state as idle or keeps a second Host-running cache.
 
-| Intent | Direct | Daemon Client |
-|---|---|---|
-| no Session (no open submission admission) | exit the process | detach this Client |
-| proven `idle` | exit the process | detach this Client |
-| proven `working` | Direct Busy Choice (`Stop current work and exit` / `Stay`, Stay default) | Daemon Busy Choice (`Keep working and disconnect` default / `Stop current work and disconnect` / `Stay`) |
-| `unknown` | Direct Unknown Choice (`Exit and retire local Host` / `Stay`) | Daemon Unknown Choice (`Disconnect without stopping` / `Stay`) |
+| Intent | Daemon Client |
+|---|---|
+| no Session (no open submission admission) | detach this Client |
+| proven `idle` | detach this Client |
+| proven `working` | Busy Choice (`Keep working and disconnect` default / `Stop current work and disconnect` / `Stay`) |
+| `unknown` | Unknown Choice (`Disconnect without stopping` / `Stay`) |
 
-`working` is the exact current owner's official status (the Direct Agent's
-`running`, the Remote `SessionSnapshot.running === true`) or a live application
+`working` is the exact current owner's official status
+(`SessionSnapshot.running === true`) or a live application
 admission that cannot be called idle (an in-flight submission holding the
 composer, a running user shell). A pending submission without a Session is
 `working`; background first-owner activation on a normal Remote launch does not
@@ -52,10 +50,8 @@ settlement. A live owner without an observable status, a missing Remote
 row and any cached busy flag are never the authority.
 
 **Exit is not Host stop.** A daemon Client exit never stops the daemon Host: the
-Keep path sends no Host write at all, and leaving releases only this Client. The
-Direct path keeps its existing exit controller (owned-session retirement inside
-the `appExit` disposal). There is no second exit controller, no new Host RPC,
-and no `/detach`/`/shutdown` command.
+Keep path sends no Host write at all, and leaving releases only this Client. There
+is no second exit controller, no new Host RPC, and no `/detach`/`/shutdown` command.
 
 **A running user shell is not an Agent Turn.** While a `!` / `!!` Host user
 shell is in flight the choice keeps the normal exit options but adds the
@@ -96,7 +92,7 @@ reachable. The seat is remountable across a fullscreen screen swap, so an open
 decision can never become an invisible one; a Host Question/Approval withdraws
 it with no business action and it is never restored automatically.
 
-**Choice currentness.** A choice captures the backend, the full Session scope
+**Choice currentness.** A choice captures the full Session scope
 (the sessionless generation included) and the Remote transport identity at open. Any confirmation re-reads them first: a
 Session/connection rollover retires the old choice with zero side effects (the
 user re-triggers the intent), an Idle→Working transition re-opens the Busy
@@ -108,21 +104,6 @@ can act. A real Host Question/Approval withdraws
 the Client choice with zero business action. `Esc` and `Ctrl+C` inside the choice
 mean `Stay`; no Host work is cancelled by either. The exit controller is called
 only at the final commit.
-
-**Whole-Host stop confirm (M6 UX PR2).** A Daemon Client that itself made a
-verified `daemon → direct` Profile transition earns ONE transient exit
-permission; only when the PR1 exit decision has already committed to leaving
-AND the LIVE Profile facts still prove the transition does the SAME coordinator
-open the `daemon-host-stop` confirm. It is strictly NOT a Turn stop: its three
-options are `Leave daemon Host running and exit` (the safe default, the ordinary
-detach), `Stop daemon Host and exit` (the ONE explicit Profile-management
-authorization, handed to the final exit root which runs the authenticated
-`daemon stop` after the terminal restore), and `Stay in the TUI` (the whole exit
-is withdrawn; the permission stays for the next exit). The confirm names the
-full blast radius (ALL connected Clients, Sessions, Jobs and pending
-interactions) and never claims a stop before the control plane's own proof. A
-Host Question/Approval preempts it with zero management writes, exactly like the
-PR1 choice.
 
 **Keyboard rule.** Effective exit keys use same-key 3-second confirmation.
 Default physical Ctrl+C first clears an editable non-empty draft (including
@@ -161,12 +142,9 @@ Host adds one past-tense note in the same block, after the ordinary
 stop/current-work summary and before the Resume/Manage blocks: `Note: This
 Client used a compatible Host with a different PiTui build. To adopt the
 installed Host build when work is idle: dsh --profile <profile> daemon
-restart` (the real Profile is shell-quoted by the existing policy). A confirmed
-or unconfirmed whole-Host Stop never carries that adoption suggestion, and the
-note never commands an automatic restart. A Direct exit keeps the existing
-resume line. An actual onboarding migration exit additionally gives a separate
-Profile relaunch command using the saved backend; it does not replace the
-existing resume/pin hint. Fatal/sudden termination never prints the detach block.
+restart` (the real Profile is shell-quoted by the existing policy). The note
+never commands an automatic restart. Fatal/sudden termination never prints the
+detach block.
 
 ## Pending input and the queue plane
 

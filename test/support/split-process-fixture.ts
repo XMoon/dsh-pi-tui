@@ -150,7 +150,7 @@ export type ProcessHostScenario =
   | 'acp-scoped-mcp-b1'
   | 'acp-projection' | 'acp-command' | 'acp-session-config' | 'acp-system-prompt'
 
-export type ProcessClientSettingsFault = 'model-default-ack-loss' | 'backend-stale-event'
+export type ProcessClientSettingsFault = 'model-default-ack-loss'
 
 export type QualificationAcpControl =
   | {
@@ -270,12 +270,6 @@ export interface StartProcessHostOptions {
    * the id and confirms it is a real Session of this private profile.
    */
   watchSessionId?: string
-  /**
-   * The ordinary Host whose real exit UI may stop it. This is one fixed
-   * admission bit, never a Scene mode: it only allows the UI-stop observer and
-   * the `host-stop-disconnect` Client terminal on THIS Host.
-   */
-  daemonUiControl?: true
 }
 
 export interface SplitProcessHostHandle {
@@ -318,7 +312,6 @@ export interface SplitProcessHostHandle {
   /** The controlled Herdr CLI fixture of this Host's own (deliberately Pane-less) environment. */
   readonly herdr: PublicDaemonHerdrFacts | null
   /** The fixed exit-UI stop admission this Host was started with. */
-  readonly daemonUiControl?: boolean
   exited: boolean
   exitResult?: { code: number | null; signal: NodeJS.Signals | null }
 }
@@ -373,28 +366,11 @@ export interface SplitProcessClientExitFacts {
   terminal?: SplitProcessClientTerminal | null
   ownerPid?: number | null
   ownerExit?: { code: number | null; signal: string | null } | null
-  /** The real post-exit production hint, present only when explicitly observed. */
-  exitHint?: 'left-running' | 'stopped'
-}
-
-/** Read-only terminal facts of one ordinary Host stopped by the real exit UI. */
-export interface SplitProcessUiStoppedHostFacts {
-  hostId: string
-  actorClientId: string
-  exit: { code: number | null; signal: string | null }
-  stopRequested: { signal: 'SIGTERM'; records: number }
-  identityState: 'gone' | 'reused'
-  groupMembers: number
-  registry: 'absent'
-  launch: 'absent'
-  hostSeatHeld: boolean
-  adminSeatHeld: boolean
-  service: 'absent'
 }
 
 export type ProcessClientTerminalMode =
   | 'normal' | 'sigint' | 'hmr-failure' | 'terminal-owner-loss' | 'business-kill'
-  | 'business-hangup' | 'host-replacement-refusal' | 'host-stop-disconnect'
+  | 'business-hangup' | 'host-replacement-refusal'
 export type ProcessStartupStopStage = 'domain' | 'surface' | 'loader-gate' | 'before-start'
 export type ProcessClientExpectedFailure = 'client-domain-module-absent'
 
@@ -455,7 +431,7 @@ export interface SplitProcessClient {
     timeoutMs?: number,
   ): Promise<Record<string, any>>
   waitForExit(timeoutMs?: number): Promise<SplitProcessClientExitFacts>
-  close(options?: { observeExitHint?: true }): Promise<SplitProcessClientExitFacts>
+  close(): Promise<SplitProcessClientExitFacts>
   /** Use the existing current-frame safe /exit path, then close. `from` is the
    *  caller-known current draft text; omitted means the caller knows the editor
    *  is empty. */
@@ -528,7 +504,7 @@ export interface PublicDaemonHostFacts {
 }
 
 export interface PublicDaemonSurfaceFacts {
-  marker: 'composer' | 'workspace' | 'onboarding'
+  marker: 'composer' | 'workspace'
   typed: boolean
   cleared: boolean
 }
@@ -576,7 +552,7 @@ export interface StartPublicDaemonOptions {
   cols?: number
   rows?: number
   /** The initial product surface the launch actually paints. */
-  surface?: 'chat' | 'workspace' | 'onboarding'
+  surface?: 'chat' | 'workspace'
   loaderDump?: true
   herdr?: true
   /** Replay one captured Herdr resume argv through the installed bin PATH. */
@@ -585,7 +561,7 @@ export interface StartPublicDaemonOptions {
   ownWorkspace?: true
   /**
    * Opt-in fixed environment for the native host-default-environment workload:
-   * the synthetic host env (cold/detached/Direct) or the peer Client-only env.
+   * the synthetic Host env (cold/detached) or the peer Client-only env.
    */
   pathEnvironment?: 'host' | 'peer'
 }
@@ -1321,15 +1297,6 @@ export interface SplitProcessScene {
     readBack?: boolean
     errorCode?: string
   }>
-  /**
-   * Observe (never perform) the exact ordinary Host terminal after the real
-   * exit UI stopped it. The actor must be the closed Client that requested the
-   * stop and whose post-exit hint proved it.
-   */
-  observeUiStoppedHost(
-    host: SplitProcessHostHandle,
-    actor: SplitProcessClient,
-  ): Promise<SplitProcessUiStoppedHostFacts>
   startClient(options: StartProcessClientOptions): Promise<SplitProcessClient>
   /** Stop one real Client inside the same pre-ready start transaction. */
   startClientStop(options: StartProcessClientOptions & { startupStop: ProcessStartupStopStage }): Promise<SplitProcessClientStopFacts>
@@ -1884,27 +1851,18 @@ class ProcessClient implements SplitProcessClient {
     }
   }
 
-  async close(options: { observeExitHint?: true } = {}): Promise<SplitProcessClientExitFacts> {
-    if (options.observeExitHint !== undefined && options.observeExitHint !== true) {
-      throw new Error(`${this.label}: close observeExitHint may only be true when set`)
-    }
+  async close(): Promise<SplitProcessClientExitFacts> {
     if (this.#closed) {
-      if (options.observeExitHint === true && this.#exitFacts?.exitHint === undefined) {
-        throw new Error(`${this.label}: a closed Client cannot re-read its post-exit hint`)
-      }
       return this.#exitFacts ?? { code: null, signal: null }
     }
     if (this.terminalKind === 'terminal-owner-loss') {
       throw new Error(`${this.label}: the terminal-owner-loss Client must be closed by loseTerminalOwner()`)
     }
-    const payload = await this.#scene.clientRequest(this.clientId, 'CLOSE_PROCESS_CLIENT', {
-      ...(options.observeExitHint === true ? { observeExitHint: true } : {}),
-    })
+    const payload = await this.#scene.clientRequest(this.clientId, 'CLOSE_PROCESS_CLIENT', {})
     this.#closed = true
     this.#exitFacts = {
       code: payload.exitCode ?? null,
       signal: payload.exitSignal ?? null,
-      ...(payload.exitHint === null || payload.exitHint === undefined ? {} : { exitHint: payload.exitHint }),
     }
     return this.#exitFacts
   }
@@ -2393,7 +2351,6 @@ class ProcessScene implements SplitProcessScene {
       ...(options.acpMutationBarrier === undefined ? {} : { acpMutationBarrier: options.acpMutationBarrier }),
       ...(options.acpCrash === undefined ? {} : { acpCrash: options.acpCrash }),
       ...(options.watchSessionId === undefined ? {} : { watchSessionId: options.watchSessionId }),
-      ...(options.daemonUiControl === undefined ? {} : { daemonUiControl: options.daemonUiControl }),
     }, 600_000)
     const host: SplitProcessHostHandle = {
       hostId: String(payload.hostId),
@@ -2428,7 +2385,6 @@ class ProcessScene implements SplitProcessScene {
       hostStarttime: payload.hostStarttime ?? null,
       promptEvidencePath: payload.promptEvidencePath ?? null,
       herdr: payload.herdr ?? null,
-      ...(payload.daemonUiControl === true ? { daemonUiControl: true } : {}),
       exited: false,
     }
     return host
@@ -2950,19 +2906,6 @@ class ProcessScene implements SplitProcessScene {
     return host.exitResult
   }
 
-  async observeUiStoppedHost(
-    host: SplitProcessHostHandle,
-    actor: SplitProcessClient,
-  ): Promise<SplitProcessUiStoppedHostFacts> {
-    const payload = await this.request('OBSERVE_UI_STOPPED_HOST', {
-      hostId: host.hostId,
-      clientId: actor.clientId,
-    }, 240_000) as SplitProcessUiStoppedHostFacts
-    host.exited = true
-    host.exitResult = { code: payload.exit.code, signal: payload.exit.signal as NodeJS.Signals | null }
-    return payload
-  }
-
   #processClientPayload(options: StartProcessClientOptions): Record<string, unknown> {
     return {
       label: options.label,
@@ -3173,8 +3116,7 @@ class ProcessScene implements SplitProcessScene {
     }
     for (const client of [...this.#clients].reverse()) {
       if (client.closed) continue
-      if (client.terminalKind === 'business-hangup' || client.terminalKind === 'host-replacement-refusal'
-        || client.terminalKind === 'host-stop-disconnect') {
+      if (client.terminalKind === 'business-hangup' || client.terminalKind === 'host-replacement-refusal') {
         // These modes have no normal `/exit` path: only their real terminal may
         // be closed with the declared contract. An unqualified one stays owned
         // by the Supervisor's FINALIZE compensation.

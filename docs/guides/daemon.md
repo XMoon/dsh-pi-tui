@@ -42,9 +42,8 @@ In daemon mode, `/exit` (alias `/quit`) closes the terminal Client; it is
 may still have active work. For a deliberate Host shutdown use
 `dsh --profile pi-tui daemon stop`.
 
-This distinction is different in Direct mode, where the TUI owns its
-in-process session lifecycle. Do not use a process kill or a guessed PID
-as a replacement for the authenticated Profile control commands.
+Do not use a process kill or a guessed PID as a replacement for the
+authenticated Profile control commands.
 
 ## Inspect and manage one Profile
 

@@ -82,8 +82,8 @@ Consequences that are part of the contract:
   `selectionRevision` is an admission epoch that never crosses the wire. The
   draft external editor stays Client-local; a future Host-filesystem
   editor/open is a separate capability.
-- `!`/`!!` execution is ONE Host-owned one-shot authority on both backends. A
-  POSIX Host keeps the raw Bash argv; a Windows Direct or Split Host uses the
+- `!`/`!!` execution is ONE Host-owned one-shot authority. A
+  POSIX Host keeps the raw Bash argv; a Windows Host uses the
   live official `ctx.shell.pwshPath` with the official composed PowerShell argv
   (`-NoLogo -NoProfile -NonInteractive -Command` with the public
   `ENCODING_PREAMBLE` and `ENV_OVERRIDES`) and accepts the official ACL
@@ -112,8 +112,7 @@ Host service resolution belongs to:
 
 `SessionWriter.prompt` carries one OPTIONAL acceptance notification
 (`options.onAccepted`) beside its `WriteOutcome` result. It proves the HOST
-accepted the message — Direct after the live Agent's synchronous Inbox
-insertion committed, Remote through the official
+accepted the message through the official
 `beginSubmission.onAccept` (re-checked against the captured connection
 generation and the exact pinned binding) — and it is not the write's terminal
 state: an accepted prompt can still fail during execution. A write result is
@@ -127,9 +126,8 @@ split is owned by
 
 `HostCommandPort` has ONE official-receipt seam beside `execute`:
 `stageFileReceipt`. It stores ONE Client file snapshot under the receiving
-Session and returns the Host-minted `receiptId` the command wire cites — Direct
-uses the official `fileUploads.uploadStream` (whose resolver `commands.execute`
-consumes), Remote reuses the SAME composition-owned authenticated receipt
+Session and returns the Host-minted `receiptId` the command wire cites. It
+reuses the SAME composition-owned authenticated receipt
 uploader as the prompt path. There is no second upload transport, no Client-side
 receipt registry and no fallback to a durable attachment reference; staging is
 admitted inside the ONE Session writer section against the ACTUAL Session id, so
@@ -146,8 +144,7 @@ runtime publishes readiness only after the shared private contribution and every
 required service binding are live.
 
 Process roots and the sanctioned lazy edge are owned by
-[overview.md](./overview.md#composition-zone). Direct
-uses the caller's Host Context without Remote modules. The Split Client uses
+[overview.md](./overview.md#composition-zone). The Split Client uses
 its own Context, the official transport and one pre-built semantic assembly
 and owner registry, adopted by the runner by identity (see
 [Client composition](#client-composition-session-references-and-the-real-surface)).
@@ -168,7 +165,6 @@ Must-not:
 - Expose a Host service object, profile path, package manifest, Cordis Context
   or transport object through a port.
 - Import the bootstrap composition zone from an owner.
-- Construct a Direct semantic adapter in `src/app/surface/**`.
 - Mount a second copy of a base prerequisite to satisfy Remote composition or a
   test.
 - Create a second Client Context/Host graph/semantic bundle inside one process
@@ -176,30 +172,21 @@ Must-not:
   contract).
 - Spread a generated Remote namespace or detach a receiver-sensitive method
   (`const on = source.remote.$on; on(...)`).
-- Add a public backend or Remote selector beyond the authorized
-  `DSH_PI_TUI_BACKEND` / `tui-startup.backend` (`direct | daemon`) contract in
-  "Public backend selection" below, and never a `--backend` CLI flag.
+- Add another public backend or Remote selector, including a `--backend` CLI flag.
 
 Generated Client/Remote objects must keep their identity and prototype
 accessors; a fixture must reproduce production prerequisites without adding a
 second Host service or runtime graph.
 
-## Public backend selection (`direct | daemon`)
+## Public backend selection
 
-`dsh --profile pi-tui` selects ONE backend per cold launch. The single
-configuration authority is the official Profile Config `tui-startup.backend`
-(rendered by the startup row's `.volatile()` schema), overridable by
-`DSH_PI_TUI_BACKEND` in the launch environment. The fixed precedence is
-`DSH_PI_TUI_BACKEND` > Profile backend > the platform default
-(`daemon` on Linux, macOS and Windows; `direct` elsewhere).
-There is no `--backend` CLI flag and no `wire-local` alias: an empty or unknown
-environment value (including case variants) is an illegal input that fails
-closed with a stable reason, never a silent Direct fallback; an illegal Profile
-value fails closed unless a valid environment value overrides it for that launch.
+Daemon is the sole public interactive backend. `DSH_PI_TUI_BACKEND` unset
+or exactly `daemon` selects it; `direct` is refused as `retired-backend`,
+and empty or other values fail closed. Legacy Profile backend and onboarding
+values are ignored without migration or rewriting. There is no backend editor,
+automatic onboarding, `--backend` CLI flag or `wire-local` alias.
 
-The startup row publishes exactly one service. `direct` publishes the existing
-`tuiStartup` (the in-process Direct TUI). `daemon` publishes
-`tuiDaemonStartup`, and the `pi-tui-daemon-launcher` row spawns exactly ONE
+The startup row publishes `tuiDaemonStartup`, and the `pi-tui-daemon-launcher` row spawns exactly ONE
 foreground Client (`dist/local-client.mjs`) that authenticates the local Host and
 mounts the real surface, then the CLI process waits for that Client's real exit.
 The daemon supervisor owns no Host: the Client entry authenticates/ensures the
@@ -222,27 +209,9 @@ fixed-NTFS Profile): it requires a real interactive TTY, and any unsupported OS
 or a non-interactive launch fails closed. Public Host startup and optional OS
 supervision follow
 [the daemon process-manager contract](./host-daemon.md#profile-scoped-host-process-manager).
-Selection is cold-launch only: writing the Profile value shows "applies on next
-launch" and never hot-switches the running process or restarts the Host, and an
-environment override never writes back to the Profile. The `.volatile()` Config
-value lets a Direct and a Remote TUI Client read and write the same Host Profile
-node through the official revision-checked Settings mutation.
-
-The same volatile namespace owns Profile onboarding progress:
-`pending` (default), `backend-confirmed` (explicit Daemon confirmation,
-service choice pending), or `complete` (Direct accepted or service choice
-disposed of). An absent/unknown progress projection is not pending.
-An explicit runtime choice writes backend and progress atomically; Keep
-Direct and service completion write only progress. Ordinary Backend and
-Setup operations do not write progress. A pending raw USER Daemon is
-silent; a pending inherited/default Daemon or Direct may offer the runtime
-choice. Only normal Profile-selected cold launches can automatically offer
-unfinished onboarding, once at the mounted, registered idle surface after
-initial Session activation (if any). Explicit launch targets, overrides,
-HMR, reexec, input-owned activation and competing owners do not receive an
-automatic offer. The offer is a Client Overlay; the Settings Backend entry
-can explicitly continue an eligible choice. Merely offering never writes
-Config.
+The optional service setup is a manual Settings action, not a backend change.
+Headless help, version and management routes retain their separate admission
+contracts. See [surface-settings.md](./surface-settings.md) for setup ownership.
 
 ## Split-process local Host transport
 
@@ -1630,14 +1599,9 @@ never terminates Host work that the Host already accepted. The Host's exact
 Agent, Turn, Tool, Job and Child objects keep their own Host lifetimes; a new
 Client attaches through the official authenticated Session reference and reads
 the durable Session log plus the live event stream. Only an explicit human
-Stop sends the Host Agent cancel. Leaving a Session through the Client's
-`/new`, a session switch or `/resume` is a Client detach too: it releases the
-Client's `tuiMainView` reference and transport, never a Host cancel in
-disguise, so the Host Turn the Client was watching keeps running and
-persisting. (The Direct backend inside the Host process is the exception, and
-it belongs to `docs/architecture/concurrency.md`: there the adapter owns the
-Agent lifecycle, so its navigation stops the replaced owner before creating
-the next Session.)
+Stop sends the Host Agent cancel. `/new`, a session switch or `/resume` releases
+the replaced `tuiMainView` reference, not the shared transport or Host owner.
+It never stops the old Host Turn, which continues running and persisting.
 
 Herdr Session-restore reporting is Client-local. The Client process owns the
 one Herdr reporter; the Host never creates one. A Split/daemon Client builds
@@ -1651,7 +1615,7 @@ whatever the public daemon CLI starts for that Profile. The Host remains the
 sole Session owner throughout.
 
 OSC 7577 program-resume reporting is the Client-local terminal counterpart of
-that Session fact. Direct reports from its own process; the public daemon
+that Session fact. The public daemon
 supervisor gives an admitted foreground Client ONE versioned, non-secret
 launch-facts handoff plus the protocol token, and the record's owning PID is
 the stable supervisor PID (not the disposable Client or Host PID). The Client
@@ -1983,16 +1947,12 @@ without touching the roster summary or the activity sample:
 
 Authority: `src/runtime/session-workspace-facts-port.ts`,
 `src/runtime/remote/session-workspace-facts-remote.ts`,
-`src/runtime/direct/session-workspace-facts-direct.ts`,
 `src/runtime/session-inspector-projection.ts`; the port is a required
-read-only `Backend` member served once by the Direct assembly and the ONE
-Remote M3A assembly.
+read-only `Backend` member served by the Remote assembly.
 
-## Direct/Remote semantic equivalence
+## Remote semantic authority
 
-Direct and Remote implement the SAME port and share the SAME pure
-mapping/controller for a feature, so semantics cannot drift. Parity is asserted
-on semantic outcomes, not internal shape. The official Client Runtime owns
+The official Client Runtime owns
 Connection/Gateway/Remote namespaces/Sessions/Jobs/subscriptions and transport
 state; the TUI owns presentation/fold only and keeps no second event fold or
 transport copy.
@@ -2029,7 +1989,6 @@ Client-local:
 | --- | --- |
 | Locality | Host-owned (the file lives in the Host workspace) |
 | Semantic port | `DeliveredFileReadPort` — `stat(sessionId, path, signal)` and `read(sessionId, path, offset, signal)`: the caller chooses the OFFSET only, the page bound is the port's own (`DELIVERED_FILE_PAGE_LINES`, one page per read) |
-| Direct adapter | `runtime/direct/deliverables-direct.ts` over the in-process official Host file service |
 | Remote adapter | `runtime/remote/deliverables-remote.ts` over the official generated `workspaceFiles` namespace |
 | Host service | `@deepseek-ai/dsh-api-workspace-files` (`workspaceFiles`), mounted ONCE by the bundle's `cordis.patch.yml` row and reused by the Remote Host graph |
 | Wire story | the official `workspaceFiles/stat` and `workspaceFiles/read` Remotes — no TUI-specific RPC, DTO or transport state |
@@ -2843,9 +2802,8 @@ Rules:
   `DELIBERATELY ABSENT`. A fixture missing a production prerequisite documents
   it and never grants composition ownership; a blocked fixture reports
   `BLOCKED`, never a local same-name substitute.
-- Every migration PR leaves the Direct path green. Remote L6/contract smokes and
-  the `smoke:remote-*` lanes are the wire/application evidence, not
-  implementation files.
+- Remote L6/contract smokes and the `smoke:remote-*` lanes supply the
+  wire/application evidence, not implementation files.
 - Never present a Host-only suite as a TUI PASS, a skipped/mode-gated CI step as
   passed, or a lane green on a different snapshot.
 - The packed Split qualification (the `split-process` CI matrix and the
@@ -2861,8 +2819,7 @@ Rules:
   Client-only surface revision; the private Host Remotes over the
   authenticated wire; the fail-closed upgrade/signal paths) are each owned by
   their own installed E2E files, with focused verification by that feature's
-  owner when it changes. None of it replaces
-  Direct/Remote parity, none proves a capability its file does not exercise,
+  owner when it changes. None of it proves a capability its file does not exercise,
   and a green Split run is not a TUI Session acceptance on its own. The run
   procedures live in the
   [testing guide](../guides/testing.md#split-process-vitest-e2e).

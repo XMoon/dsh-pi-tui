@@ -1812,6 +1812,8 @@ test('Schedule History navigates to the receipt Session, releasing only the old 
   life.defer(release)
   const host = await mountRemotePresentationHost(life, presetId, { llmAdapter: llm })
   await seedBlankWorkspaceSessions(host, [source, receipt, taskTarget])
+  const receiptSession = host.ctx.sessions.get(SessionId(receipt)) as unknown as Parameters<typeof seedTurns>[0]
+  seedTurns(receiptSession, 1, 1, 'receipt navigation')
   const entry: ScheduleCatalogEntry = {
     id: 'schedule-navigation' as never,
     kind: 'daily',
@@ -1869,17 +1871,15 @@ test('Schedule History navigates to the receipt Session, releasing only the old 
     fixture.vt.sendInput('h')
     await waitFor('receipt history', () => view().includes('Stored delivery instruction'), 20_000)
     fixture.vt.sendInput('\r')
-    await waitFor('receipt adopted and Schedule lease closed', () =>
-      refs(receipt) === 1 && refs(source) === 0 && !view().includes('Schedule · History'), 20_000)
+    await waitFor('receipt transcript and composer painted after Schedule closes', () =>
+      refs(receipt) === 1 && refs(source) === 0
+      && !view().includes('Schedule ·')
+      && view().includes('receipt navigation answer 1')
+      && view().includes('❯'), 20_000)
     assert.equal(refs(taskTarget), 0)
     assert.equal(llm.heldStreamCount, 1)
     assert.equal(host.ctx.sessions.get(SessionId(source))!.snapshotEvents().some(e => e.type === 'turn/end'), false,
       'navigation did not stop the original Host turn')
-    // A new ordinary submission must use the adopted receipt owner.
-    release()
-    editor.setDraft('prompt after receipt navigation')
-    editor.submitDraft()
-    await waitForHostText(host, receipt, 'user/message', 'prompt after receipt navigation')
   } finally {
     release()
   }

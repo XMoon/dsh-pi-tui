@@ -5,7 +5,7 @@ the dependency direction and the source-placement policy. It does not track
 stage progress, per-PR inventories or migration history; the source tree, the
 gates and the tests are the authority for implementation state.
 
-Host business coupling, locality and Direct/Remote semantics are owned by
+Host business coupling, locality and Host/Client semantics are owned by
 [host-client.md](./host-client.md). Session lifecycle and writer safety are
 owned by [concurrency.md](./concurrency.md) and the async failure model by
 [failure-model.md](./failure-model.md).
@@ -24,8 +24,8 @@ runtime subzones below clarify responsibilities within their respective layers:
 | `src/app/command/**` | Application command authority, catalog and execution |
 | `src/app/surface/**` | Mounted surface and application-presentation ownership |
 | `src/app/plugin-manager/**` | Plugin Manager application state, policy, controller and model |
-| `src/app/direct/**`, `src/app/remote/**` | Direct-only and internal split-process Remote composition/owners |
-| `src/runtime/**` | Transport-neutral semantic ports/contracts and Direct/Remote adapters |
+| `src/app/remote/**` | Internal split-process Client composition/owners |
+| `src/runtime/**` | Transport-neutral semantic ports/contracts and Remote adapters |
 | `src/runtime/process/**` | Process-lifetime primitives: detached/owned tasks, diagnostics, synchronous disposal, total error observation |
 | `src/domain/**` | Transport/UI-neutral semantic models, policies, folds and derived state |
 | `src/client/**` | Client-local non-TUI platform capabilities (media, clipboard, artifact IO, local completion, history IO, themes, launcher/git reads) |
@@ -49,8 +49,8 @@ A feature may span several layers when the responsibilities differ — for
 example file completion owns neutral ranking/discovery policy in
 `domain/file-completion/**`, the Client-local filesystem capability in
 `client/file-completion/**`, terminal trigger/presentation in
-`tui/file-completion/**` and Direct Host WORKSPACE IO in
-`runtime/direct/file-completion/**`. Do not recreate the retired mixed
+`tui/file-completion/**` and Host WORKSPACE IO in
+`runtime/remote/file-completion/**`. Do not recreate the retired mixed
 `src/file-completion/**` directory. Choose placement by the owning layer, not
 by the feature noun. Do not recreate a parallel root feature tree, move code
 only for visual symmetry, or hide cross-layer dependencies behind a generic
@@ -59,7 +59,7 @@ Context/Services bag.
 ## Dependency direction
 
 ```text
-src/index.ts
+src/app/remote-process/local-client-entry.ts
   ↓
 src/app/bootstrap.ts + src/app/bootstrap/**
   ↓
@@ -67,13 +67,13 @@ src/app/** owners
   ↓
 src/runtime/** semantic contracts
   ↓
-selected Direct / Remote implementations
+Remote implementations
 
 presentation/TUI
   ↓
 application-facing callbacks / semantic read models
   ↓
-never Direct/Remote implementation internals
+never Remote implementation internals
 ```
 
 Load-bearing rules:
@@ -83,7 +83,7 @@ src/runtime/** never imports src/app/**
 src/runtime/** never imports src/tui/**
 src/runtime/** never imports src/client/**
 src/runtime/process/** never imports src/app/**, src/tui/**, src/client/** or
-  the Direct/Remote adapters, and never loads a DSH business/service
+  the Remote adapters, and never loads a DSH business/service
   implementation package (a fully erased type face and Node built-ins only)
 application owners never import the bootstrap composition zone
 application owners never import src/tui/** implementation
@@ -93,7 +93,7 @@ src/client/** never imports the internal Remote composition
 src/tui/transcript/** never imports PiTui, Tern, TuiApp, theme/icons, the
   renderer registry or another concrete TUI mechanics module
 Remote is reached through ONE sanctioned lazy Client edge
-Daemon is the public default on Linux, macOS and Windows; Direct remains selectable
+Daemon is the sole public backend on Linux, macOS and Windows
 ```
 
 `src/client/**` is the Client-local platform capability and an INNER layer,
