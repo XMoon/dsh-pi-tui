@@ -20,7 +20,10 @@ import { CatalogRefreshCoordinator } from '../../src/app/command/catalog-refresh
 import { registerTuiCommands, type TuiCommandRunner } from '../../src/commands.ts'
 import { TransitionInProgressError } from '../../src/app/session/operation-barrier.ts'
 import { SessionScopeSupersededError } from '../../src/app/session/scope.ts'
-import { readSurfaceCatalog, type SurfaceCatalogContext } from '../../src/runtime/direct/surface-catalog.ts'
+import type { SurfaceCatalogSnapshot } from '../../src/domain/catalog/surface.ts'
+import type { Catalog, ModelSelectionDto } from '../../src/runtime/catalog-port.ts'
+import type { ConfigPort } from '../../src/runtime/config-port.ts'
+import type { HostFilePort } from '../../src/runtime/host-file-port.ts'
 import { createDiag } from '../../src/runtime/process/diagnostics.ts'
 import { darkColors, lightColors } from '../../src/domain/display/theme.ts'
 import { currentPalette } from '../../src/tui/theme/runtime.ts'
@@ -29,12 +32,9 @@ import { SettingsRegistry } from '../../src/extension/internal/settings-registry
 import { DraftImageStore } from '../../src/client/media/image/draft-store.ts'
 import { VirtualTerminal } from '../support/virtual-terminal.ts'
 import { sessionScopeFacts } from '../support/session-scope-facts.ts'
-import { DirectCatalogPort } from '../../src/runtime/direct/catalog-direct.ts'
 import { DefaultIntentTracker } from '../../src/app/command/model-default-intent.ts'
-import { DirectModelSelectionOwner } from '../../src/runtime/direct/model-selection-direct.ts'
-import { DirectConfigPort } from '../../src/runtime/direct/config-direct.ts'
-import { DirectHostFilePort } from '../../src/runtime/direct/host-file-direct.ts'
 import { registerTuiCommandsWithDirectSeams } from '../support/register-tui-commands.ts'
+import { settingsDirectPageConfig } from '../support/settings-direct-page-stubs.ts'
 import {
   confirmSettingsChoice,
   openSettingsChoice,
@@ -169,7 +169,64 @@ function stubRunner(
   // The REAL pure intent machine (the same class the production runner uses),
   // so the command-level tests exercise the authoritative state machine.
   const defaultIntent = new DefaultIntentTracker<ModelSelection>()
-  const owner = new DirectModelSelectionOwner()
+  const sessionSelections = new Map<string, ModelSelectionDto>()
+  const catalogPort: Catalog & { models: Catalog['models'] & { sessionSelection(id: string): ModelSelectionDto | undefined } } = {
+    models: {
+      available: () => ctx.get('llm') !== undefined && ctx.get('agentDefaultModel') !== undefined,
+      loadDirectory: async () => {
+        const llm = ctx.get('llm') as {
+          listProviders?(): Array<{ id: string; name: string }>
+          listModels?(id: string): Promise<Array<{ id: string; name?: string; description?: string }>>
+        } | undefined
+        const def = (ctx.get('agentDefaultModel') as { currentSelection?(): ModelSelectionDto } | undefined)?.currentSelection?.()
+          ?? { provider: '', model: '' }
+        const providers = llm?.listProviders?.() ?? []
+        const groups = []
+        for (const provider of providers) {
+          const models = (await llm?.listModels?.(provider.id)) ?? []
+          groups.push({ id: provider.id, name: provider.name, models: models.map(m => ({ id: m.id, name: m.name ?? m.id, description: m.description })) })
+        }
+        return {
+          default: def,
+          routableProviders: groups.filter(g => g.models.length > 0).map(g => g.id),
+          groups,
+          failures: [],
+        }
+      },
+      defaultSelection: () => (ctx.get('agentDefaultModel') as { currentSelection?(): ModelSelectionDto } | undefined)?.currentSelection?.(),
+      saveDefaultSelection: async (next: ModelSelectionDto) => {
+        const defSvc = ctx.get('agentDefaultModel') as { saveSelection?(n: ModelSelectionDto): Promise<void> } | undefined
+        if (defSvc?.saveSelection === undefined) return { kind: 'unsupported' as const, reason: 'agentDefaultModel unavailable' }
+        try {
+          await defSvc.saveSelection(next)
+          return { kind: 'committed' as const, value: undefined }
+        } catch (error) {
+          return { kind: 'indeterminate' as const, error: { code: 'write/indeterminate', message: error instanceof Error ? error.message : String(error) } }
+        }
+      },
+      selectSessionModel: async (sessionId: string, next: ModelSelectionDto) => {
+        const llm = ctx.get('llm') as { resolveCallConfig?(n: ModelSelectionDto): Promise<ModelSelectionDto> } | undefined
+        const resolved = llm?.resolveCallConfig ? await llm.resolveCallConfig(next) : next
+        sessionSelections.set(sessionId, resolved)
+        const defSvc = ctx.get('agentDefaultModel') as { saveSelection?(n: ModelSelectionDto): Promise<void> } | undefined
+        if (defSvc?.saveSelection !== undefined) {
+          void Promise.resolve().then(() => defSvc.saveSelection!(resolved)).catch(() => { /* best-effort global default save */ })
+        }
+        return { kind: 'committed' as const, value: resolved }
+      },
+      sessionSelection: (sessionId: string) => {
+        const recorded = sessionSelections.get(sessionId)
+        if (recorded !== undefined) return recorded
+        const agent = state.agent?.session.id === sessionId ? state.agent : undefined
+        const opts = (agent as unknown as { options?: ModelSelectionDto } | undefined)?.options
+        return opts
+      },
+      discoverModels: async () => [],
+      listConfigurableProviders: () => undefined,
+    } as unknown as Catalog['models'] & { sessionSelection(id: string): ModelSelectionDto | undefined },
+    presets: { list: async () => ({ default: undefined, presets: [] }), selectBlank: async () => ({ kind: 'unavailable' as const, reason: 'test' }) },
+    skills: { standing: async () => ({ catalog: { skills: [], complete: true } }), session: async () => ({ catalog: { skills: [], complete: true } }) },
+  } as unknown as Catalog & { models: Catalog['models'] & { sessionSelection(id: string): ModelSelectionDto | undefined } }
   return {
     beginClientWrite: () => () => {},
     ctx,
@@ -180,6 +237,7 @@ function stubRunner(
     mcpServers: unavailableMcpServers(),
     diag,
     ...sessionScopeFacts(() => state.agent, () => state.generation),
+    backendKind: 'remote' as const,
     sessionPolicy: unconfiguredSessionPolicyPort(),
     sessionMarkdown: { read: async () => ({ kind: 'unavailable' }) },
     policy: unconfiguredPolicyObservation(),
@@ -202,11 +260,42 @@ function stubRunner(
       turnOutline: () => undefined,
       sessionStatus: () => undefined,
     },
-    catalog: new DirectCatalogPort(ctx as never, (sessionId) => state.agent?.session.id === sessionId ? state.agent : undefined, owner),
-    config: new DirectConfigPort(ctx as never, undefined, (sessionId) => state.agent?.session.id === sessionId ? state.agent : undefined),
-    commandRegistry: ctx.get('commands') as import('../../src/commands.ts').CommandRegistryLike | undefined,
-    clientCommands: createClientCommandRegistry(parseCommand),
-    hostFile: new DirectHostFilePort((sessionId) => state.agent?.session.id === sessionId ? state.agent : undefined),
+    catalog: catalogPort,
+    config: settingsDirectPageConfig({
+      configReadiness: () => 'ready' as const,
+      footerCustomItems: {
+        rawForPersistence: () => {
+          const svc = ctx.get('settings') as { describe?(): Array<{ ns?: string; user?: { footerCustomItems?: unknown } }> } | undefined
+          if (svc?.describe === undefined) return { kind: 'unavailable' as const }
+          const row = svc.describe().find(entry => entry.ns === 'pi-tui-preferences')
+          if (row === undefined) return { kind: 'unavailable' as const }
+          return { kind: 'available' as const, value: row.user?.footerCustomItems }
+        },
+      },
+      permissions: { presetNames: () => [], defaultPreset: () => undefined, approvalOverrideOf: () => undefined },
+      subagentLimits: { read: () => ({ kind: 'unavailable' as const, reason: 'not mounted' }), refresh: async () => {}, mutate: async () => ({ kind: 'rejected' as const, reason: 'not mounted' }) },
+      subagentModelSelection: { read: () => ({ kind: 'unavailable' as const, reason: 'not mounted' }), refresh: async () => {}, mutate: async () => ({ kind: 'rejected' as const, reason: 'not mounted' }) },
+      mcpServerSources: { read: () => ({ kind: 'unavailable' as const, reason: 'not mounted' }), refresh: async () => {} },
+      mcpServerConfiguration: { read: () => ({ kind: 'unavailable' as const, reason: 'not mounted' }), refresh: async () => {}, mutate: async () => ({ kind: 'failed' as const, failure: { kind: 'rejected' as const, reason: 'not mounted' } }) },
+      web: { available: () => false },
+      credentials: { available: () => false },
+    }) as unknown as ConfigPort,
+    commandRegistry: undefined,
+    clientCommands: (() => {
+      const registry = createClientCommandRegistry(parseCommand)
+      const observer = ctx.get('commands') as { register?: (def: unknown) => () => void } | undefined
+      if (observer?.register === undefined) return registry
+      const register = registry.register.bind(registry)
+      return {
+        ...registry,
+        register: (def) => {
+          const disposeReg = register(def)
+          const disposeObs = observer.register!(def)
+          return () => { disposeObs(); disposeReg() }
+        },
+      }
+    })(),
+    hostFile: { discover: async () => ({ kind: 'unavailable', reason: 'test' }), canonicalizeMentions: async (_scope: unknown, text: string) => text } as unknown as HostFilePort,
     hostShellCompletion: { pathAuthority: 'client', pathLiteralDialect: 'bash', complete: async () => ({ kind: 'ok', candidates: [] }) },
     interaction: {
       questions: {
@@ -244,7 +333,7 @@ function stubRunner(
     copyToClipboard: async () => true,
     imageLimits: () => undefined,
     insertIntoEditor: () => {},
-    prepareDraftMessage: async (text) => ({ role: 'user', id: `u:${text}`, content: [{ type: 'text', text }], source: { kind: 'user' } }) as never,
+    prepareTransportMessage: async (text: string) => ({ role: 'user', id: `u:${text}`, content: [{ type: 'text', text }], source: { kind: 'user' } }) as never,
     signal: new AbortController().signal,
     switchSession: async () => undefined,
     transitionTo: async <T>(steps: { target?: { id: string; header?: { cwd?: string } }; prepare?: () => Promise<void> | void; create: () => Promise<T> }) => {
@@ -266,7 +355,6 @@ function stubRunner(
     },
     sessionBlank: () => undefined,
     refreshStatus: () => {},
-    progressUpdatesState: { mode: 'milestones' }, responseStyleState: { style: 'default' }, gitAttributionState: { mode: 'off' },
     displayPreset: () => 'full' as const, setDisplayPreset: () => ({ kind: 'unchanged' as const, preset: 'full' as const }),
     setNotificationMode: () => {}, currentNotificationMode: () => 'unfocused', currentNotificationMethod: () => 'auto',
     setTerminalProgressMode: () => {}, setNotificationMethod: () => {},
@@ -599,7 +687,19 @@ test('a stale catalog refresh cannot install commands into a newer session', asy
   const installed = registerTuiCommandsWithDirectSeams(stubRunner(ctx, app, state))
   // A coordinator over the real surface hooks: the post-mount refresh owner.
   const coordinator = new CatalogRefreshCoordinator({
-    readAgent: (agent, signal) => readSurfaceCatalog(agent as never, signal, ctx as unknown as SurfaceCatalogContext),
+    readAgent: async (_agent, signal) => {
+      const cmds = (ctx.get('commands') as { list?(): Array<{ name: string; description?: string }> } | undefined)?.list?.() ?? []
+      const skillsSvc = ctx.get('skills') as { list?(options: { scope?: unknown }): Promise<Array<{ name: string; description?: string; invocation?: { userInvocable?: boolean } }>> } | undefined
+      const issues: SurfaceCatalogSnapshot['issues'][number][] = []
+      let skills: SurfaceCatalogSnapshot['skills'][number][] = []
+      try {
+        const listed = (await skillsSvc?.list?.({ scope: _agent })) ?? []
+        skills = listed.map(s => ({ name: s.name, description: s.description ?? '', userInvocable: s.invocation?.userInvocable ?? true })) as never
+      } catch (error) {
+        issues.push({ provider: 'skills', message: error instanceof Error ? error.message : String(error) } as never)
+      }
+      return { commands: cmds as never, scopedCommands: [], skills, issues } as unknown as SurfaceCatalogSnapshot
+    },
     readStanding: async () => { throw new Error('not used') },
     installSnapshot: installed.installSnapshot,
     enterCatalogTransition: installed.enterTransition,
@@ -734,7 +834,7 @@ test('a failed global-default save keeps the durable Session choice (a live writ
     await vt.waitForRender()
     await Promise.resolve()
     assert.deepEqual(unhandled, [], 'the save rejection must not leak as an unhandled rejection')
-    const sessionSelection = (proxy.catalog as DirectCatalogPort).models.sessionSelection('session-a')
+    const sessionSelection = (proxy.catalog as { models: { sessionSelection(id: string): ModelSelectionDto | undefined } }).models.sessionSelection('session-a')
     assert.deepEqual(sessionSelection, { provider: 'p', model: 'm1' },
       'the durable Session choice must stand even when the global-default save fails')
     assert.equal(proxy.defaultIntent, undefined,
@@ -809,7 +909,7 @@ test('a FAILED global-default save still commits the live Session choice (no ses
     assert.ok(saveM1 !== undefined, 'save(m1) must have started')
     // The durable Session append already committed and the picker never waits
     // for the background default save to settle.
-    const catalog = proxy.catalog as DirectCatalogPort
+    const catalog = proxy.catalog as { models: { sessionSelection(id: string): ModelSelectionDto | undefined } }
     assert.deepEqual(catalog.models.sessionSelection('session-a'), { provider: 'p', model: 'm1' },
       'the durable append must commit the Session choice before the save settles')
     assert.ok(!vt.getViewport().join('\n').includes('Selecting'),
@@ -880,7 +980,7 @@ test('a failed live default save after a session switch never mutates any Sessio
     // A live Session write is NOT a sessionless global-default intent: the
     // DefaultIntentTracker is reserved for the sessionless path.
     assert.equal(proxy.defaultIntent, undefined, 'a live Session write never enters the default-intent tracker')
-    const catalog = proxy.catalog as DirectCatalogPort
+    const catalog = proxy.catalog as { models: { sessionSelection(id: string): ModelSelectionDto | undefined } }
     assert.deepEqual(catalog.models.sessionSelection('session-a'), { provider: 'p', model: 'm1' },
       'the durable append must commit the Session choice before the save settles')
     // The user switches to another Session while the save is pending. A live
@@ -1103,7 +1203,19 @@ test('a failing skill catalog refresh degrades to a detached issue, never an unh
     const state = { agent: fakeAgent('session-a'), generation: 1 }
     const installed = registerTuiCommandsWithDirectSeams(stubRunner(ctx, app, state, diag))
     const coordinator = new CatalogRefreshCoordinator({
-      readAgent: (agent, signal) => readSurfaceCatalog(agent as never, signal, ctx as unknown as SurfaceCatalogContext),
+      readAgent: async (_agent, signal) => {
+      const cmds = (ctx.get('commands') as { list?(): Array<{ name: string; description?: string }> } | undefined)?.list?.() ?? []
+      const skillsSvc = ctx.get('skills') as { list?(options: { scope?: unknown }): Promise<Array<{ name: string; description?: string; invocation?: { userInvocable?: boolean } }>> } | undefined
+      const issues: SurfaceCatalogSnapshot['issues'][number][] = []
+      let skills: SurfaceCatalogSnapshot['skills'][number][] = []
+      try {
+        const listed = (await skillsSvc?.list?.({ scope: _agent })) ?? []
+        skills = listed.map(s => ({ name: s.name, description: s.description ?? '', userInvocable: s.invocation?.userInvocable ?? true })) as never
+      } catch (error) {
+        issues.push({ provider: 'skills', message: error instanceof Error ? error.message : String(error) } as never)
+      }
+      return { commands: cmds as never, scopedCommands: [], skills, issues } as unknown as SurfaceCatalogSnapshot
+    },
       readStanding: async () => { throw new Error('not used') },
       installSnapshot: installed.installSnapshot,
       enterCatalogTransition: installed.enterTransition,
@@ -2097,7 +2209,7 @@ test('a /model picker opened on S1 cannot apply to S2 after a session switch (su
   await Promise.resolve()
   await Promise.resolve()
   assert.deepEqual(saved, [], 'a stale picker must not dispatch any model write')
-  const catalog = proxy.catalog as DirectCatalogPort
+  const catalog = proxy.catalog as { models: { sessionSelection(id: string): ModelSelectionDto | undefined } }
   assert.deepEqual(catalog.models.sessionSelection('session-b'), { provider: 'p', model: 'default-model' },
     'a stale picker must never apply its selection to the new Session')
   app.stop()
@@ -2148,7 +2260,7 @@ test('a sessionless /model picker cannot write a Session that appeared in the sa
   await Promise.resolve()
   await Promise.resolve()
   assert.deepEqual(saved, [], 'the stale sessionless picker must not dispatch any model write')
-  const catalog = proxy.catalog as DirectCatalogPort
+  const catalog = proxy.catalog as { models: { sessionSelection(id: string): ModelSelectionDto | undefined } }
   assert.deepEqual(catalog.models.sessionSelection('session-new'), { provider: 'p', model: 'default-model' },
     'the stale sessionless picker must not write the new Session')
   app.stop()

@@ -139,7 +139,7 @@ test('surface mode rejects every missing composition input before mounting any g
   }
 })
 
-test('the runner startup-settlement split keeps Direct pending but fails a split-Client override without tuiStartup', async () => {
+test('the runner startup-settlement split fails a split-Client override without tuiStartup', async () => {
   const context = new Context()
   context.provide('appExit', () => {})
   try {
@@ -149,8 +149,6 @@ test('the runner startup-settlement split keeps Direct pending but fails a split
       presentation: {},
       extensionService: {},
     } as never
-    // Direct: the loader row keeps ownership of the pending startup service.
-    assert.doesNotThrow(() => applyRunnerWithRuntime(context, config, undefined))
     // Split Client: a missing Client-local tuiStartup is a composition break,
     // never a fabricated ready surface.
     assert.throws(

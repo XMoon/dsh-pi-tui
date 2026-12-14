@@ -80,6 +80,7 @@ test('`/quit` exits through the registered alias (the true catalog claim)', asyn
   let exited = false
   const owned = await ownTspBoot({ life, home, logFile, appExit: () => { exited = true } })
   try {
+    await waitUntil('the initial composer', () => latestComposerText(owned.pane) === '')
     // /quit is /exit's canonical registered alias: the gate must let it through
     // and the REAL registry must resolve it to the exit orchestration.
     owned.pane.input.type('/quit')
@@ -171,7 +172,10 @@ test('an unregistered slash line reaches the ordinary committed application subm
         (event as { type?: string }).type === 'user/message')
     }, 15_000)
     const delivered = owned.harness.createdSessions[0]!.snapshotEvents()
-      .filter(event => (event as { type?: string }).type === 'user/message')
+      .filter(event => {
+        const record = event as { type?: string; data?: { source?: { kind?: string } } }
+        return record.type === 'user/message' && record.data?.source?.kind === 'user'
+      })
     assert.equal(owned.harness.createdSessions.length, 1)
     assert.ok(!owned.pane.output.text().includes('not available in TSP'))
     assert.equal(delivered.length, 1, 'exactly ONE prompt occurrence was committed (no double-send)')

@@ -2687,7 +2687,7 @@ test('a notice-form injection records its one-line summary', () => {
       content: [{ type: 'text', text: '3 files written' }],
       // The official notice carrier is any ContextFormed producer kind;
       // `plan-mode` declares form 'notice' with its one-line summary.
-      source: { kind: 'plan-mode', form: 'notice', summary: 'saved the todo list' },
+      source: { kind: 'plan-mode', form: 'notice', summary: 'saved the todo list' } as never,
     }, 0),
   ])
   const system = messages[0]

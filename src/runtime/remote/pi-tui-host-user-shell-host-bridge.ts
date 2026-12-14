@@ -15,8 +15,8 @@ import {
 } from '../../domain/file-completion/discovery-policy.ts'
 import {
   hostPathQueryEnvironment,
-  DirectHostDiscoveryDriver,
-} from '../direct/file-completion/host-discovery.ts'
+  HostDiscoveryDriver,
+} from './file-completion/host-discovery.ts'
 import {
   reattachDisplayBase,
   resolvePathQuery,
@@ -51,7 +51,7 @@ export function createHostShellPathCompletionBridge(options: {
   readonly driver?: LocalDiscoveryDriver
   readonly environment?: PathQueryEnvironment
 } = {}): HostShellPathCompletionBridge {
-  const driver = options.driver ?? new DirectHostDiscoveryDriver()
+  const driver = options.driver ?? new HostDiscoveryDriver()
   const environment = options.environment ?? hostPathQueryEnvironment()
   return {
     async complete(cwd, prefix, signal) {

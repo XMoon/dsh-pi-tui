@@ -30,9 +30,8 @@ import { ThemeRegistry } from '../../src/extension/internal/theme-registry.ts'
 import { DraftImageStore } from '../../src/client/media/image/draft-store.ts'
 import { TuiApp } from '../../src/tui-app.ts'
 import { createAppLifecycleGuard } from './app-lifecycle-guard.ts'
-import { DirectCatalogPort } from '../../src/runtime/direct/catalog-direct.ts'
-import { DirectConfigPort } from '../../src/runtime/direct/config-direct.ts'
-import { DirectHostFilePort } from '../../src/runtime/direct/host-file-direct.ts'
+import { classifyRemotePresetFailure } from '../../src/runtime/remote/preset-remote.ts'
+import { settingsDirectPageConfig } from './settings-direct-page-stubs.ts'
 import { fakeAgentModel } from './agent-model-double.ts'
 import { registerTuiCommandsWithDirectSeams } from './register-tui-commands.ts'
 import { sessionScopeFacts } from './session-scope-facts.ts'
@@ -220,11 +219,54 @@ function stubRunner(options: {
 }): { runner: TuiCommandRunner; pending: { value: string | undefined }; refreshes: CatalogRefreshRequest[] } {
   const pending = { value: undefined as string | undefined }
   const refreshes: CatalogRefreshRequest[] = []
-  const catalog = new DirectCatalogPort(options.ctx as never, (sessionId) => {
-    const live = options.state !== undefined ? options.state.agent : options.agent
-    return live?.session.id === sessionId ? live : undefined
-  })
-  if (options.presetsPort !== undefined) Object.assign(catalog, { presets: options.presetsPort })
+  const presetServiceRef = () => options.ctx.get('agentPresets') as {
+    readonly defaultId?: string
+    remoteExportList?: () => Promise<{ readonly presets?: readonly { readonly id: string; readonly isDefault?: boolean; readonly name?: string; readonly description?: string; readonly broken?: string }[] }>
+    resolve?: (id?: string) => Promise<{ readonly id?: string }>
+    select?: (agent: unknown, id: string) => Promise<string>
+  } | undefined
+  const defaultPresets: PresetCatalog = {
+    available: () => presetServiceRef() !== undefined,
+    roster: async () => {
+      const svc = presetServiceRef()
+      if (svc?.remoteExportList === undefined) return { presets: [], ...(svc?.defaultId === undefined ? {} : { defaultId: svc.defaultId }) }
+      const raw = await svc.remoteExportList()
+      const rows = (raw?.presets ?? []).map(row => ({
+        id: row.id,
+        ...(row.name === undefined ? {} : { name: row.name }),
+        ...(row.description === undefined ? {} : { description: row.description }),
+        ...(row.broken === undefined ? {} : { broken: row.broken }),
+      }))
+      const defaultId = raw?.presets?.find(row => row.isDefault)?.id ?? svc.defaultId
+      return { presets: rows, ...(defaultId === undefined ? {} : { defaultId }) }
+    },
+    resolve: async (id?: string) => {
+      const svc = presetServiceRef()
+      if (svc?.resolve === undefined) return { id: undefined }
+      const resolved = await svc.resolve(id) as { readonly id?: string; readonly broken?: string }
+      if (typeof resolved?.broken === 'string' && resolved.broken !== '') throw new Error(resolved.broken)
+      return { id: resolved?.id }
+    },
+    defaultId: () => presetServiceRef()?.defaultId,
+    selectSessionPreset: async (sessionId, presetId, signal) => {
+      if (signal?.aborted) return { ownership: 'current', outcome: { kind: 'cancelled' } }
+      const svc = presetServiceRef()
+      if (svc?.select === undefined) return { ownership: 'current', outcome: { kind: 'rejected', error: { code: 'agent-preset/unavailable', message: 'presets unavailable' } } }
+      const live = options.state !== undefined ? options.state.agent : options.agent
+      if (live?.session.id !== sessionId) return { ownership: 'current', outcome: { kind: 'rejected', error: { code: 'session/not-found', message: 'session not found' } } }
+      try {
+        const preset = await svc.select(live, presetId)
+        return { ownership: 'current', outcome: { kind: 'committed', value: { preset } } }
+      } catch (error) {
+        return { ownership: 'current', outcome: classifyRemotePresetFailure(error) }
+      }
+    },
+  }
+  const catalog = {
+    models: { available: () => false },
+    presets: options.presetsPort ?? defaultPresets,
+    skills: { list: async () => ({ skills: [], complete: true }) },
+  } as unknown as TuiCommandRunner['catalog']
   const runner: TuiCommandRunner = {
     webAccess: unavailableWebAccess(),
     acpAccess: unavailableAcpAccess(),
@@ -238,6 +280,7 @@ function stubRunner(options: {
       () => options.state !== undefined ? options.state.agent : options.agent,
       () => options.state?.generation ?? 0,
     ),
+    backendKind: 'remote',
     sessionPolicy: unconfiguredSessionPolicyPort(),
     sessionMarkdown: { read: async () => ({ kind: 'unavailable' }) },
     policy: unconfiguredPolicyObservation(),
@@ -260,10 +303,12 @@ function stubRunner(options: {
     sessionBlank: () => options.sessionBlank,
     tuiSettings: options.tuiSettings,
     applyFooterSettings: () => {},
-    agents: options.agents ?? {
+    agents: {
+      captureWorkspaceNewConversation: () => ({ connectionGeneration: {} } as never),
       resolveWorkspace: async () => ({ workspaceId: 'ws-a', path: '/ws' }),
       create: async () => ({}) as never,
       open: async () => ({}) as never,
+      ...options.agents,
     },
     sessionReader: {
       list: async () => [],
@@ -274,10 +319,50 @@ function stubRunner(options: {
        ...options.sessionReader,
     },
     catalog,
-    config: new DirectConfigPort(options.ctx as never, undefined, () => undefined),
-    commandRegistry: options.ctx.get('commands') as import('../../src/commands.ts').CommandRegistryLike | undefined,
-    clientCommands: createClientCommandRegistry(parseCommand),
-    hostFile: new DirectHostFilePort(() => undefined),
+    config: settingsDirectPageConfig({
+      configReadiness: () => 'ready' as const,
+      permissions: { presetNames: () => [], defaultPreset: () => undefined, approvalOverrideOf: () => undefined },
+      footerCustomItems: { get: () => ({ items: [], invalidCount: 0, userCommandItemActivationIds: new Set(), userCommandItemFallbackActivationIds: new Set() }), rawForPersistence: () => ({ kind: 'available' as const, value: undefined }) },
+      web: { available: () => false, read: async () => undefined },
+      subagentLimits: { read: () => ({ kind: 'unavailable' as const, reason: 'unavailable' }) },
+      subagentModelSelection: { read: () => ({ kind: 'unavailable' as const, reason: 'unavailable' }) },
+      presetDefault: {
+        available: () => {
+          const svc = options.ctx.get('settings') as { mutate?: unknown } | undefined
+          return typeof svc?.mutate === 'function'
+        },
+        get: () => {
+          const svc = options.ctx.get('settings') as { get?: (ns: string) => unknown } | undefined
+          const raw = svc?.get?.('agent-preset-registry') as { selectedDefault?: unknown } | undefined
+          return typeof raw?.selectedDefault === 'string' && raw.selectedDefault !== ''
+            ? raw.selectedDefault
+            : presetServiceRef()?.defaultId
+        },
+        set: async (id: string) => {
+          const svc = options.ctx.get('settings') as { mutate?: (ns: string, patch: unknown[]) => Promise<unknown> } | undefined
+          if (typeof svc?.mutate !== 'function') throw new Error('settings service unavailable')
+          await svc.mutate('agent-preset-registry', [{ op: 'set', path: ['selectedDefault'], value: id }])
+        },
+      },
+    }) as never,
+    commandRegistry: undefined,
+    clientCommands: (() => {
+      const base = createClientCommandRegistry(parseCommand)
+      const cmdSvc = options.ctx.get('commands') as { register?: (d: unknown) => () => void } | undefined
+      return {
+        ...base,
+        register: (def: Parameters<typeof base.register>[0]) => {
+          const d1 = base.register(def)
+          const d2 = cmdSvc?.register?.(def)
+          return () => { d2?.(); d1() }
+        },
+      }
+    })(),
+    hostFile: {
+      listReferences: async () => ({ kind: 'unavailable' as const, reason: 'no workspace' }),
+      resolveReference: async () => ({ kind: 'unavailable' as const, reason: 'no workspace' }),
+      canonicalizeMentions: async (_scope: unknown, text: string) => text,
+    },
     hostShellCompletion: { pathAuthority: 'client', pathLiteralDialect: 'bash', complete: async () => ({ kind: 'ok', candidates: [] }) },
     interaction: {
       questions: {
@@ -302,10 +387,14 @@ function stubRunner(options: {
     copyToClipboard: async () => true,
     imageLimits: () => undefined,
     insertIntoEditor: () => {},
-    prepareDraftMessage: async (text) => ({ role: 'user', id: `u:${text}`, content: [{ type: 'text', text }], source: { kind: 'user' } }) as never,
+    prepareTransportMessage: async (text) => ({ role: 'user', id: `u:${text}`, content: [{ type: 'text', text }], source: { kind: 'user' } }) as never,
     signal: new AbortController().signal,
     switchSession: async () => undefined,
     transitionTo: async <T>(steps: { target?: { id: string; header?: { cwd?: string } }; prepare?: () => Promise<void> | void; create: () => Promise<T> }) => {
+      await steps.prepare?.()
+      return { ok: true, next: await steps.create() }
+    },
+    transitionToActualId: async <T>(steps: { prepare?: () => Promise<void> | void; create: () => Promise<T> }) => {
       await steps.prepare?.()
       return { ok: true, next: await steps.create() }
     },
@@ -332,7 +421,6 @@ function stubRunner(options: {
       return options.refreshCatalog?.(request) ?? { kind: 'failed', error: 'not wired in tests' }
     },
     refreshStatus: () => {},
-    progressUpdatesState: { mode: 'milestones' }, responseStyleState: { style: 'default' }, gitAttributionState: { mode: 'off' },
     displayPreset: () => 'full' as const, setDisplayPreset: () => ({ kind: 'unchanged' as const, preset: 'full' as const }),
     setNotificationMode: () => {}, currentNotificationMode: () => 'unfocused', currentNotificationMethod: () => 'auto',
     setTerminalProgressMode: () => {}, setNotificationMethod: () => {},

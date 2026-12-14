@@ -319,15 +319,9 @@ function buildSessionFixture(life: TestLifecycle, options: {
   }
 
   const retirement: SessionOwnerRetirement = {
-    navigationKind: 'stop-and-quiesce',
     whenIdleOrAbort: async () => false,
     cancel: async () => ({ kind: 'committed', value: undefined }),
-    cancelForNavigation: async () => ({ kind: 'committed' as const }),
-    flush: async () => {},
-    preCancel: () => {},
     retire: async () => ({ failures: [], durabilityFailure: undefined }),
-    park: () => {},
-    retireParked: async () => ({ failures: [], durabilityFailure: undefined }),
   }
 
   const lifecycle = {

@@ -1288,3 +1288,32 @@ test('switching live Host shell policy refuses the old Client policy and admits 
     await ctx.fiber.dispose()
   }
 })
+
+test('effective cwd mutation during sandbox prepare vetoes before spawn with scope-unavailable and zero spawn', async () => {
+  let effectiveCwd = process.cwd()
+  const subprocess = fakeSubprocess(() => fakeHandle())
+  const { deps } = hostDeps({
+    shellPolicy: () => 'sandbox',
+    workingDirectory: () => ({ get: () => effectiveCwd }),
+    sandboxPolicy: () => ({
+      resolve: async () => {
+        effectiveCwd = `${process.cwd()}/mutated-during-prepare`
+        return { mode: 'workspace-write', workspaceRoot: process.cwd() }
+      },
+    }),
+    sandbox: () => ({
+      confine: async () => fullConfined(['/bin/sh', '-c', 'echo hi']),
+    }),
+    subprocess: () => subprocess.subprocess,
+  })
+  const { service, ctx } = await mount(deps, ownerInvocation())
+  try {
+    const outcome = await run(service, { policy: 'sandbox', cwd: process.cwd() })
+    assert.equal(outcome.kind, 'refused')
+    if (outcome.kind !== 'refused') throw new Error('expected beforeSpawn refusal')
+    assert.equal(outcome.reason, 'scope-unavailable')
+    assert.equal(subprocess.spawns.length, 0)
+  } finally {
+    await ctx.fiber.dispose()
+  }
+})

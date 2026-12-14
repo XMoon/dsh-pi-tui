@@ -19,10 +19,9 @@ import { createUserMessage, LlmAdapter, type GenerateOptions, type StreamChunk }
 import { parse } from 'yaml'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { DirectPermissionConfig } from '../../src/runtime/direct/config-direct.ts'
-import { DirectPluginManagerPort } from '../../src/runtime/direct/plugin-manager-direct.ts'
+import { detachPluginManagerSnapshot } from '../../src/runtime/plugin-manager-mapping.ts'
+import type { PluginManagerPort } from '../../src/runtime/plugin-manager-port.ts'
 import { AUTO_REVIEW_BUNDLE } from '../../src/app/plugin-manager/model.ts'
-import { DirectSessionPolicyPort } from '../../src/runtime/direct/session-policy-direct.ts'
 import { openWorkspace } from '../support/plugin-workspace-harness.ts'
 import {
   profileSelectsBundle,
@@ -372,37 +371,35 @@ async function waitFor(condition: () => boolean, turns = 200): Promise<void> {
   throw new Error('condition did not settle')
 }
 
-test('/permission: the real Auto preset is visible and applies through the Direct port', { timeout: 120_000 }, async t => {
-  if (skip) t.skip(skip)
-  const context = { after: t.onTestFinished }
-  const host = await startOptionalBundleHost(context, { bundles: [B03], presets: false })
-  const sessionId = 'optional-bundle-b03-permission'
-  const agent = await host.createAgent(SessionId(sessionId), { provider: 'scripted', model: 'review-model', cwd: join(host.root, 'work') })
-  const config = new DirectPermissionConfig(host.ctx as never, id => id === sessionId ? agent : undefined)
-  assert.ok(config.presetNames().includes('auto'), 'the real composed catalog exposes Auto to the Direct port')
-  assert.deepEqual(await config.applyPermissionPreset(sessionId, 'auto', new AbortController().signal), { kind: 'applied' })
-  const permissions = host.ctx.get('permissionPresets') as { current(session: unknown): string | null }
-  assert.equal(permissions.current(agent.session), 'auto', 'the official apply really selected Auto')
-  // M6-1 F8: the independent approval fact moved to the session-policy port;
-  // the same official projection is read there.
-  const policy = new DirectSessionPolicyPort(host.ctx as never, id => id === sessionId ? agent : undefined)
-  const read = await policy.read(sessionId)
-  assert.ok(read.kind === 'ready' && read.approval.state === 'ready' && read.approval.effective === 'ask',
-    'the official Auto spec pinned the ask policy')
-})
-
-test('/permission: without the bundle the Auto id is not offered and cannot be applied', { timeout: 120_000 }, async t => {
-  if (skip) t.skip(skip)
-  const context = { after: t.onTestFinished }
-  const host = await startOptionalBundleHost(context, { bundles: [] })
-  const sessionId = 'optional-bundle-b03-permission-off'
-  const agent = await host.createAgent(SessionId(sessionId), { provider: 'scripted', model: 'review-model', cwd: join(host.root, 'work') })
-  const config = new DirectPermissionConfig(host.ctx as never, id => id === sessionId ? agent : undefined)
-  assert.equal(config.presetNames().includes('auto'), false, 'Auto is advertised only while the real integration is mounted')
-  assert.deepEqual(await config.applyPermissionPreset(sessionId, 'auto', new AbortController().signal), { kind: 'unavailable', cause: 'permission' })
-  const permissions = host.ctx.get('permissionPresets') as { current(session: unknown): string | null }
-  assert.equal(permissions.current(agent.session), 'workspace-write', 'a refused apply never changes the session')
-})
+function pluginManagerPortOf(ctx: { get(name: string): unknown }): PluginManagerPort {
+  const service = ctx.get('pluginManager') as {
+    snapshot(): Promise<unknown>
+    inspect(spec: string, registry?: string | null, signal?: AbortSignal): Promise<unknown>
+    setBundleEnabled(name: string, enabled: boolean): Promise<unknown>
+    setPluginEnabled(id: string, enabled: boolean): Promise<unknown>
+    removeBundle(name: string): Promise<unknown>
+    startInstall(request: unknown): Promise<unknown>
+    waitForInstall(requestId: string): Promise<unknown>
+    cancelInstall(requestId: string): Promise<unknown>
+    listVersions(name: string, signal?: AbortSignal): Promise<unknown>
+    updateBundle(name: string, version: string, registry: string | null, requestId: string): Promise<unknown>
+  }
+  return {
+    snapshot: async () => detachPluginManagerSnapshot(await service.snapshot() as never),
+    inspect: async (spec, registry, signal) => await service.inspect(spec, registry, signal) as never,
+    setBundleEnabled: async (name, enabled) => await service.setBundleEnabled(name, enabled) as never,
+    setPluginEnabled: async (id, enabled) => await service.setPluginEnabled(id, enabled) as never,
+    removeBundle: async (name) => await service.removeBundle(name) as never,
+    startInstall: async (request) => await service.startInstall(request) as never,
+    waitForInstall: async (requestId) => await service.waitForInstall(requestId) as never,
+    cancelInstall: async (requestId) => await service.cancelInstall(requestId) as never,
+    subscribeInstall: () => () => {},
+    listVersions: async (name, signal) => await service.listVersions(name, signal) as never,
+    updateBundle: async (name, version, registry, requestId) => await service.updateBundle(name, version, registry, requestId) as never,
+    subscribeUpdate: () => () => {},
+    subscribeInvalidation: () => () => {},
+  }
+}
 
 test('real Host card → controller confirmation → real profile write', { timeout: 120_000 }, async t => {
   if (skip) t.skip(skip)
@@ -411,7 +408,7 @@ test('real Host card → controller confirmation → real profile write', { time
   const beforePatch = existsSync(join(host.profileDir, 'cordis.patch.yml'))
     ? readFileSync(join(host.profileDir, 'cordis.patch.yml'), 'utf8')
     : ''
-  const port = new DirectPluginManagerPort(host.ctx as never)
+  const port = pluginManagerPortOf(host.ctx as never)
   const harness = await openWorkspace({ columns: 140, rows: 40, port })
   t.onTestFinished(() => { try { harness.app.dispose() } catch {} })
   await harness.waitForFrame()
@@ -467,7 +464,7 @@ test('real Host row disable: shared confirmation → real setPluginEnabled', { t
   const beforePatch = existsSync(join(host.profileDir, 'cordis.patch.yml'))
     ? readFileSync(join(host.profileDir, 'cordis.patch.yml'), 'utf8')
     : ''
-  const port = new DirectPluginManagerPort(host.ctx as never)
+  const port = pluginManagerPortOf(host.ctx as never)
   const harness = await openWorkspace({ columns: 140, rows: 40, port })
   t.onTestFinished(() => { try { harness.app.dispose() } catch {} })
   await harness.waitForFrame()

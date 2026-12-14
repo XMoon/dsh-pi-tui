@@ -16,7 +16,7 @@ import { parseCommand } from '@deepseek-ai/dsh-commands'
 import { afterEach, test } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { isIndeterminateSkillWrite, type ClientReloadCommandResult, type TuiCommandRunner } from '../../src/commands.ts'
+import { isIndeterminateSkillWrite, registerTuiCommands, type ClientReloadCommandResult, type InitialCommandCatalog, type TuiCommandRunner } from '../../src/commands.ts'
 import { CLIENT_RELOAD_REFUSAL_NOTICES } from '../../src/tui/commands/utility.ts'
 import type { CommandResult } from '@deepseek-ai/dsh-commands'
 import { createDiag } from '../../src/runtime/process/diagnostics.ts'
@@ -29,10 +29,11 @@ import { TuiApp } from '../../src/tui-app.ts'
 import { DraftImageStore } from '../../src/client/media/image/draft-store.ts'
 import { VirtualTerminal } from '../support/virtual-terminal.ts'
 import { sessionScopeFacts } from '../support/session-scope-facts.ts'
-import { DirectCatalogPort } from '../../src/runtime/direct/catalog-direct.ts'
-import { DirectConfigPort } from '../../src/runtime/direct/config-direct.ts'
-import { DirectHostFilePort } from '../../src/runtime/direct/host-file-direct.ts'
-import { registerTuiCommandsWithDirectSeams } from '../support/register-tui-commands.ts'
+import { settingsDirectPageConfig } from '../support/settings-direct-page-stubs.ts'
+const registerTuiCommandsWithDirectSeams = (runner: TuiCommandRunner, initial?: InitialCommandCatalog) =>
+  registerTuiCommands(runner, initial, {
+    listGlobalCommands: () => (runner.ctx.get('commands') as unknown as { list(): readonly SurfaceCommandSummary[] } | undefined)?.list() ?? [],
+  })
 import { unconfiguredPolicyObservation, unconfiguredSessionPolicyPort } from '../support/session-policy-fake.ts'
 
 
@@ -97,7 +98,37 @@ function stubRunner(
   let displayPreset: 'focus' | 'compact' | 'full' = 'full'
   // The scope-bound skill facades delegate to this REAL catalog port (exactly
   // like the production provider).
-  const catalog = new DirectCatalogPort(ctx as never, (sessionId) => state.agent?.session.id === sessionId ? state.agent : undefined)
+  const catalog: TuiCommandRunner['catalog'] = {
+    models: { available: () => false } as never,
+    presets: { available: () => false } as never,
+    skills: {
+      standing: async () => ({ catalog: { skills: [], issues: [] } }),
+      listHumanSkills: async () => {
+        const skills = ctx.get('skills') as { list?: (agent: unknown) => Promise<readonly { name: string; description: string; invocation?: { userInvocable?: unknown } }[]> } | undefined
+        if (skills?.list === undefined) return undefined
+        const raw = await skills.list(state.agent)
+        const visible = raw.filter(entry => entry.invocation?.userInvocable !== false)
+        return { skills: visible.map(entry => ({ name: entry.name, description: entry.description })), issues: [] }
+      },
+      resolveSkill: async (_sessionId: string, name: string) => {
+        const skills = ctx.get('skills') as { get?: (skillName: string, scope?: unknown) => Promise<unknown> } | undefined
+        if (skills?.get === undefined) return { kind: 'unavailable' as const }
+        const loaded = await skills.get(name, state.agent) as Record<string, unknown> | undefined
+        if (loaded === undefined) return { kind: 'unknown' as const }
+        if (typeof loaded !== 'object' || loaded === null || typeof loaded.name !== 'string' || typeof loaded.description !== 'string') {
+          return { kind: 'malformed' as const }
+        }
+        return { kind: 'found' as const, skill: loaded as never }
+      },
+      hostLoadsSkillBody: () => {
+        const tools = ctx.get('tools') as { get?: (name: string, scope?: unknown) => { execute?: unknown } | undefined } | undefined
+        if (tools?.get === undefined || state.agent === undefined) return false
+        const skillTool = tools.get('skill', state.agent)
+        return typeof skillTool?.execute === 'function'
+      },
+      onSkillsChange: () => () => {},
+    } as never,
+  }
   return {
     beginClientWrite: () => () => {},
     ctx,
@@ -108,6 +139,7 @@ function stubRunner(
     mcpServers: unavailableMcpServers(),
     diag,
     ...sessionScopeFacts(() => state.agent, () => options.generation?.() ?? 1, catalog.skills),
+    backendKind: 'remote',
     sessionPolicy: unconfiguredSessionPolicyPort(),
     sessionMarkdown: { read: async () => ({ kind: 'unavailable' }) },
     policy: unconfiguredPolicyObservation(),
@@ -145,10 +177,21 @@ function stubRunner(
       sessionStatus: () => undefined,
     },
     catalog,
-    config: new DirectConfigPort(ctx as never, undefined, (sessionId) => state.agent?.session.id === sessionId ? state.agent : undefined),
+    config: settingsDirectPageConfig({ configReadiness: () => 'ready' as const, permissions: { presetNames: () => [], defaultPreset: () => undefined, approvalOverrideOf: () => undefined } }) as never,
     commandRegistry: ctx.get('commands') as import('../../src/commands.ts').CommandRegistryLike | undefined,
-    clientCommands: createClientCommandRegistry(parseCommand),
-    hostFile: new DirectHostFilePort((sessionId) => state.agent?.session.id === sessionId ? state.agent : undefined),
+    clientCommands: (() => {
+      const base = createClientCommandRegistry(parseCommand)
+      const cmdSvc = ctx.get('commands') as { register?: (d: unknown) => () => void } | undefined
+      return {
+        ...base,
+        register: (def: Parameters<typeof base.register>[0]) => {
+          const d1 = base.register(def)
+          const d2 = cmdSvc?.register?.(def)
+          return () => { d2?.(); d1() }
+        },
+      }
+    })(),
+    hostFile: { listReferences: async () => ({ kind: 'unavailable' as const, reason: 'no workspace' }), resolveReference: async () => ({ kind: 'unavailable' as const, reason: 'no workspace' }), canonicalizeMentions: async (_scope: unknown, text: string) => text },
     hostShellCompletion: { pathAuthority: 'client', pathLiteralDialect: 'bash', complete: async () => ({ kind: 'ok', candidates: [] }) },
     interaction: {
       questions: {
@@ -185,7 +228,7 @@ function stubRunner(
     copyToClipboard: async () => true,
     imageLimits: () => undefined,
     insertIntoEditor: () => {},
-    prepareDraftMessage: async (text) => ({ role: 'user', id: `u:${text}`, content: [{ type: 'text', text }], source: { kind: 'user' } }) as never,
+    prepareTransportMessage: async (text: string) => ({ role: 'user', id: `u:${text}`, content: [{ type: 'text', text }], source: { kind: 'user' } }) as never,
     signal: new AbortController().signal,
     switchSession: async () => undefined,
     transitionTo: async <T>(steps: {
@@ -213,7 +256,6 @@ function stubRunner(
       displayPreset = preset
       return { kind: 'applied', preset }
     },
-    progressUpdatesState: { mode: 'milestones' }, responseStyleState: { style: 'default' }, gitAttributionState: { mode: 'off' },
     setNotificationMode: () => {}, currentNotificationMode: () => 'unfocused', currentNotificationMethod: () => 'auto',
     setTerminalProgressMode: () => {}, setNotificationMethod: () => {},
     updateWelcomeCard: () => {},
@@ -477,10 +519,10 @@ test('the explicit /skill path admits and commits inside the shared prompt-admis
   const write = runner.sessionWriter.prompt
   runner.sessionWriter.prompt = async (...args) => { writeInside.push(inside.value); return write(...args) }
   const admissionLines: string[] = []
-  const prepare = runner.prepareDraftMessage
-  runner.prepareDraftMessage = async (text: string) => {
+  const prepare = runner.prepareTransportMessage
+  runner.prepareTransportMessage = async (text: string, requestId: string) => {
     prepareInside.push(inside.value)
-    return prepare(text)
+    return prepare(text, requestId)
   }
   runner.withPromptAdmission = async <T>(_agent: unknown, line: string, task: () => Promise<T> | T): Promise<T> => {
     admissionLines.push(line)
@@ -539,10 +581,10 @@ test('a transition started after the skill writer entered waits for the skill to
     await writerGate
     return task()
   })
-  const prepare = runner.prepareDraftMessage
-  runner.prepareDraftMessage = async (text: string) => {
+  const prepare = runner.prepareTransportMessage
+  runner.prepareTransportMessage = async (text: string, requestId: string) => {
     order.push('admission')
-    return prepare(text)
+    return prepare(text, requestId)
   }
   const writer = runner.sessionWriter
   const originalPrompt = writer.prompt

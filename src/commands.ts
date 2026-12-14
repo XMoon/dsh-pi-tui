@@ -595,7 +595,7 @@ export interface TuiCommandRunner {  ctx: Context
    * appExit; the Direct owned-session retirement runs inside the appExit
    * disposal) — shared by Ctrl+C/Ctrl+D, /exit and /quit. Command handlers
    * must NEVER stop the app, flush or exit themselves. */
-  requestExit(entry?: 'backend-migration'): void
+  requestExit(): void
   /**
    * M4 PR4: the split Client's ONE manual `/reload-client` entry. The
    * composition root supplies the implementation, which performs the
@@ -636,23 +636,11 @@ export interface TuiCommandRunner {  ctx: Context
   /** Insert text at the editor cursor (the image placeholder path). */
   insertIntoEditor(text: string): void
   /**
-   * Prepare one draft text as an immutable UserMessage — the SAME pipeline
-   * the submit/steer paths use (placeholder expansion, capability gate,
-   * batched admission). Skill invocations build their message through this
-   * so an image-bearing `/skill ...` line is a real multimodal prompt
-   * (review finding 4).
+   * The TRANSPORT-AWARE prepared-prompt builder: prepares a prompt snapshot
+   * through the Remote serializer so a skill gesture is delivered identically
+   * to a plain prompt.
    */
-  prepareDraftMessage(text: string): Promise<import('@deepseek-ai/dsh-llm').UserMessage>
-  /**
-   * The TRANSPORT-AWARE prepared-prompt builder (PR4 review round: the Remote
-   * branch's session writer requires the serializer's PreparedPrompt — a raw
-   * UserMessage fails its preflight with "no prepared prompt snapshot"). Wired
-   * on Remote to the SAME builder the ordinary submission path uses
-   * (`prepareRemotePrompt`), so a skill gesture is delivered exactly like a
-   * plain prompt; absent on Direct, where `prepareDraftMessage` stays
-   * authoritative.
-   */
-  prepareTransportMessage?(text: string, requestId: string): Promise<unknown>
+  prepareTransportMessage(text: string, requestId: string): Promise<unknown>
   /**
    * The live session's workspace (its header cwd), falling back to the
    * process cwd before any session exists. The editor autocomplete, the
@@ -832,8 +820,7 @@ export interface TuiCommandRunner {  ctx: Context
    * REQUIRED: the backend is the composition's explicit selection, never a
    * guessed one from optional fields.
    */
-  readonly backendKind: 'direct' | 'remote'
-  readonly backendLaunchSource?: 'env' | 'profile'
+  readonly backendKind: 'remote'
   /**
    * M6 UX PR2: the ONE process-local daemon administration capability, when
    * this composition can prove the official local Profile identity. It is the
@@ -851,7 +838,6 @@ export interface TuiCommandRunner {  ctx: Context
    * permission to ASK (once, at exit) about stopping the old Profile Host.
    * HMR/dispose clear it; it is never restored across sessions.
    */
-  recordBackendExitTransition?(transition: 'daemon-to-direct' | undefined): void
   /**
    * C3 (owner ruling on RFL-A-017): the ONE session-scope invalidation
    * trigger — the SessionOwnershipCore's payload-less owner/generation
@@ -861,12 +847,6 @@ export interface TuiCommandRunner {  ctx: Context
    * REQUIRED and narrow: no alternate observer and no polling.
    */
   subscribeSessionScopeInvalidation(listener: () => void): () => void
-  /** Shared with prompt assembly; settings changes take effect on the next step. */
-  readonly progressUpdatesState: ProgressUpdatesState
-  /** Shared with prompt assembly; settings changes take effect on the next step. */
-  readonly responseStyleState: ResponseStyleState
-  /** Shared with prompt assembly; settings changes take effect on the next step. */
-  readonly gitAttributionState: GitAttributionState
   /** The canonical display preset (the authoritative runtime state). */
   displayPreset(): DisplayPreset
   /** Apply a canonical display preset through the shared setter. */
@@ -1249,7 +1229,6 @@ export function registerTuiCommands(
    * under exactly the same degradation as `openModelPicker`.
    */
   openModelQuick?(): Promise<CommandResult>
-  openBackendOnboarding?(): void
   /**
    * TSP-7 Welcome D: the argument-free UI entry into the SAME registered
    * `/sessions` Session Browser lifecycle the typed command runs — the Welcome
@@ -1303,14 +1282,8 @@ export function registerTuiCommands(
    * capability would silently change Host claims/collision/completion, so it
    * fails loudly rather than degrading to an empty catalog.
    */
-  const directGlobalCommands = (): readonly SurfaceCommandSummary[] => {
-    if (commands === undefined) return []
-    const read = catalogSeams.listGlobalCommands
-    if (read === undefined) {
-      throw new Error('BUG: the Direct command registry requires the global catalog read seam')
-    }
-    return read()
-  }
+  const directGlobalCommands = (): readonly SurfaceCommandSummary[] =>
+    commands === undefined ? [] : (catalogSeams.listGlobalCommands?.() ?? [])
   const recordExtensionError = runner.recordExtensionError
   const clearExtensionError = runner.clearExtensionError
   const captureExtensionHealthRef = runner.captureExtensionHealthRef
@@ -1331,65 +1304,8 @@ export function registerTuiCommands(
   // is a programming error and fails fast exactly as before (a best-effort
   // whole pass would silently leave a partial command surface).
   const registrationFailures: string[] = []
-  // ── Direct compatibility-mirror provenance (PR5 v2 §1C-2) ────────────────
-  // A SUCCESSFUL Direct `commands.register` of a TUI-owned definition is a
-  // COMPATIBILITY MIRROR: it exists so the in-process dispatch surface
-  // (busy-Enter, sessionless execution) keeps working — it is NOT evidence
-  // of genuine Host-origin ownership. This set records exactly those
-  // successful mirrors so the Host-origin view (§1C-3) can subtract them.
-  //   • Only a SUCCESSFUL Host registration marks the name (a duplicate-name
-  //     refusal means the pre-existing Host name IS genuine Host authority).
-  //   • The marker is removed BEFORE `disposeHost()` runs: disposal fires
-  //     `commands/change` SYNCHRONOUSLY, and that refresh must not see the
-  //     dying mirror as genuine Host origin.
-  //   • `registerOne` is the SINGLE registration seam (built-ins, aliases,
-  //     skill wrappers and the revalidating transitions all pass through),
-  //     so provenance cannot drift for any registration kind.
-  // Remote never populates this set (no Host registration happens there).
-  // PR5 v2 §1C-2/§1C-3 (review R6-1): the provenance is the EXACT
-  // official `definitionId` this surface stamped onto its own Direct Host
-  // registration (created with the official `CommandDefinitionId`
-  // constructor — never a string-prefix convention; identity, not
-  // authorization). The origin derivation compares the EFFECTIVE WINNER's
-  // definitionId against this set: a genuine Agent-scoped Host shadow that
-  // overrides our global mirror has its own (or no) definitionId and is
-  // therefore genuine Host authority — a name alone never subtracts it.
-  const mirrorDefinitionIds = new Set<string>()
-  const registerOne = (definition: Parameters<typeof clientCommands.register>[0]): (() => void) => {
-    // The CLIENT registration is unconditional (PR4 §D2): the definition is
-    // owned here on BOTH branches. A same-name overwrite inside the Client
-    // registry is this surface's OWN replace semantics (skill wrappers
-    // dispose before re-registering), so it is never a "collision". The
-    // Client registration keeps the ORIGINAL identity — only the Direct
-    // Host compatibility mirror carries the provenance id.
-    const disposeClient = clientCommands.register(definition)
-    if (commands === undefined) return disposeClient
-    const mirrorName = String((definition as { name?: unknown }).name)
-    const mirrorId = CommandDefinitionId(`@xmoon76/dsh-pi-tui/mirror/${mirrorName}`)
-    try {
-      const disposeHost = commands.register({
-        ...definition,
-        definitionId: mirrorId,
-      })
-      mirrorDefinitionIds.add(mirrorId)
-      return () => {
-        mirrorDefinitionIds.delete(mirrorId)
-        disposeHost()
-        disposeClient()
-      }
-    } catch (error) {
-      // A Host-side duplicate-name refusal degrades ONLY the Host
-      // registration (a Host-owned name such as the Remote Host composition's
-      // `/export`): the Client registration stays live — on Remote that IS
-      // the execution surface — and the name is reported. Every OTHER throw
-      // from the official registry is a programming error and fails fast
-      // exactly as before.
-      const message = error instanceof Error ? error.message : String(error)
-      if (!/^command "[^"]+" is already registered/.test(message)) throw error
-      registrationFailures.push(`/${mirrorName}: ${message}`)
-      return disposeClient
-    }
-  }
+  const registerOne = (definition: Parameters<typeof clientCommands.register>[0]): (() => void) =>
+    clientCommands.register(definition)
 
   // `commands.execute()` normalizes handler results to the official
   // CommandResult shape. Draft restoration therefore travels through this
@@ -1834,7 +1750,6 @@ export function registerTuiCommands(
   const deriveHostOriginDescriptors = (hostCatalog: readonly SurfaceCommandSummary[]): void => {
     const derived = new Map<string, { leadingInput: boolean; attachments: boolean }>()
     for (const command of hostCatalog) {
-      if (command.definitionId !== undefined && mirrorDefinitionIds.has(command.definitionId)) continue
       derived.set(command.name, {
         leadingInput: command.input !== undefined,
         attachments: command.input?.attachments === true,
@@ -2128,7 +2043,6 @@ export function registerTuiCommands(
   const notify: (text: string, kind?: 'info' | 'error') => void =
     presentation?.notify ?? ((text, kind) => { app?.notify(text, kind) })
   const notifyOutcome = (text: string, kind: 'info' | 'error' = 'info'): void => {
-    if (app !== undefined && runner.backendKind === 'direct') return
     notify(text, kind)
   }
   const notifyTitleRefusal = (text: string): void => {
@@ -2397,9 +2311,7 @@ export function registerTuiCommands(
           > => {
             skillSignal.throwIfAborted()
             if (!runner.isSessionScopeCurrent(scope)) return { kind: 'stale' }
-            deliveryMessage = runner.prepareTransportMessage !== undefined
-              ? await runner.prepareTransportMessage(line, commandId ?? `skill-${name}`)
-              : (userMessage = await runner.prepareDraftMessage(line))
+            deliveryMessage = await runner.prepareTransportMessage(line, commandId ?? `skill-${name}`)
             skillSignal.throwIfAborted()
             if (!runner.isSessionScopeCurrent(scope)) return { kind: 'stale' }
             // Web parity (busyEnter): a skill invocation is an agent-facing
@@ -2947,9 +2859,6 @@ export function registerTuiCommands(
     // identical rule as `/model` above: a Host-owned duplicate name leaves the
     // entry undefined, so the Welcome paints its disabled form instead of
     // bypassing the Host route with a second listing of its own.
-    ...(registrationFailures.some(failure => failure.startsWith('/settings:'))
-      ? {}
-      : { openBackendOnboarding: settingsCommands.openBackendOnboarding }),
     ...(registrationFailures.some(failure => failure.startsWith('/sessions:'))
       ? {}
       : {

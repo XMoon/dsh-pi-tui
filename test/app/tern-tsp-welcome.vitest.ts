@@ -38,7 +38,9 @@ import type { DisplayWelcomeEligibility, DisplayWelcomeFacts } from '../../src/a
 import { mountTspRenderer, type TspRenderer } from '../../src/tui/tsp/session.ts'
 import { installTspPane, type TspPane } from '../support/tsp-terminal-fixture.ts'
 import { waitUntil } from '../support/tsp-runner-harness.ts'
-import { waitForInputDelivery } from '../support/direct-tsp-fixture.ts'
+async function waitForInputDelivery(_pane: TspPane): Promise<void> {
+  await new Promise<void>(resolve => setTimeout(resolve, 20))
+}
 import { clickNode, foldWireNodes, wireNodes, type WireNode } from '../support/tsp-picker-wire.ts'
 import { welcomeView, TSP_WELCOME_STYLES } from '../../src/tui/tsp/welcome-view.ts'
 import { WELCOME_WHALE_VARIANTS, renderWelcomeWhaleLines, welcomeWhaleGradientColors, welcomeWhalePlainLines } from '../../src/tui/components/welcome-whale.ts'

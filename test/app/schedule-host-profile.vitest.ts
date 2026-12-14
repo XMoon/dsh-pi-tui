@@ -34,7 +34,8 @@ import type { ScheduleCatalogEntry, ScheduleService } from '@deepseek-ai/dsh-sch
 import type { SessionController } from '@deepseek-ai/dsh-api-session-controller'
 import type { SessionPersistence } from '@deepseek-ai/dsh-session-persistence'
 import { testLifecycle } from '../support/temp-lifecycle.ts'
-import { DirectSchedulePort, type DirectScheduleHostContext } from '../../src/runtime/direct/schedule-direct.ts'
+import { RemoteSchedulePort, type RemoteScheduleNamespace } from '../../src/runtime/remote/schedule-remote.ts'
+import { createObservableGenerationHarness } from '../support/remote-generation.ts'
 import { ScheduleWorkspaceController } from '../../src/app/schedule/workspace-controller.ts'
 import type { SessionReader } from '../../src/runtime/session-reader-port.ts'
 
@@ -42,53 +43,10 @@ const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..')
 const BASE_BUNDLE = '@deepseek-ai/dsh-base'
 const TUI_BUNDLE = '@xmoon76/dsh-pi-tui'
 
-/** The headless Host overlay: the whole real profile, with only the TUI
- *  surface admission gate stood down. */
-const HEADLESS_HOST_PATCHES = [
-  { id: 'hmr', disabled: true },
-  { id: 'tui-startup', disabled: true },
-  { id: 'tui-app', disabled: true },
-  { id: 'pi-tui-extension-host', disabled: true },
-  { id: 'pi-tui-builtins', disabled: true },
-  { id: 'pi-tui-performance-host', disabled: true },
-  { id: 'pi-tui-visual-tools', disabled: true },
-  { id: 'pi-tui-web-preferences', disabled: true },
-  { id: 'workspace-files', inject: [] },
-  { id: 'webserver', inject: [] },
-  { id: 'workspace-controller', inject: [] },
-  // The bundle's ONE official session-stats row is retuned exactly like the
-  // real Host-only overlay: withdraw the Direct `tuiStartup` admission gate so
-  // the long-lived Host keeps the whole-log unit after the TUI is gone.
-  { id: 'split-host-session-stats', inject: ['sessionProjections'] },
-  { id: 'pi-tui-schedule', inject: ['sessionController'] },
-  { id: 'pi-tui-direct-connection', inject: ['credentials', 'webServer'] },
-  { id: 'pi-tui-direct-file-upload', inject: ['agents', 'attachments', 'commands', 'connection'] },
-  {
-    id: 'pi-tui-direct-session-controller',
-    inject: [
-      'agentDefaultModel', 'agents', 'attachments', 'fileUploads', 'fs', 'llm', 'remoteAccess',
-      'sessions', 'sessionProjections', 'sessionQuery', 'typert', 'typertGateway', 'workspaceRegistry',
-    ],
-  },
-]
-
-/** Normal Direct admission: only the UI runner and unrelated surface rows are
- *  stood down; `tui-startup` stays ACTIVE, so the standard stats row resolves
- *  its production `tuiStartup` + `sessionProjections` injects unchanged. */
-const DIRECT_HOST_PATCHES = [
-  { id: 'tui-startup', config: { backend: 'direct' } },
-  { id: 'hmr', disabled: true },
-  { id: 'tui-app', disabled: true },
-  { id: 'pi-tui-extension-host', disabled: true },
-  { id: 'pi-tui-builtins', disabled: true },
-  { id: 'pi-tui-performance-host', disabled: true },
-  { id: 'pi-tui-visual-tools', disabled: true },
-  { id: 'pi-tui-web-preferences', disabled: true },
-]
-
 /** The REAL Host-only overlay used by the Split Host process. */
 const SPLIT_HOST_PATCHES = [
   { id: 'hmr', disabled: true },
+  { id: 'tui-startup', disabled: true },
   ...parseYaml(HOST_ONLY_PATCH) as Array<Record<string, unknown>>,
 ]
 
@@ -99,7 +57,7 @@ interface BootedHost {
 }
 
 /** Provision one profile over THIS checkout and boot it through the real Loader. */
-async function bootHost(root: string, mode: 'headless' | 'direct' | 'split' = 'headless'): Promise<BootedHost> {
+async function bootHost(root: string): Promise<BootedHost> {
   const profileDir = join(root, 'profile')
   const installationDir = join(root, 'installation')
   // One flat installation tree over THIS checkout's own dependency graph: the
@@ -136,7 +94,7 @@ async function bootHost(root: string, mode: 'headless' | 'direct' | 'split' = 'h
   const patches = [
     ...profile.layers.flatMap(layer => layer.patches),
     ...profile.patches,
-    ...(mode === 'direct' ? DIRECT_HOST_PATCHES : mode === 'split' ? SPLIT_HOST_PATCHES : HEADLESS_HOST_PATCHES),
+    ...SPLIT_HOST_PATCHES,
   ]
   const home = join(root, 'home')
   mkdirSync(home, { recursive: true })
@@ -246,10 +204,9 @@ test('L5: the real profile mounts ONE Host Schedule closure and delivers through
   const ids = rowIds(host.ctx)
   const count = (id: string): number => ids.filter(candidate => candidate === id).length
   assert.equal(count('pi-tui-schedule'), 1, 'exactly one Host Schedule row')
-  assert.equal(count('pi-tui-direct-session-controller'), 1, 'exactly one Direct Session controller row')
-  assert.equal(count('pi-tui-direct-file-upload'), 1, 'exactly one Direct FileUploads row')
-  assert.equal(count('pi-tui-direct-connection'), 1, 'exactly one Direct Connection row')
-  assert.equal(count('split-host-session-controller'), 0, 'a Direct Host mounts no split Session controller')
+  assert.equal(count('split-host-session-controller'), 1, 'exactly one Split Host Session controller row')
+  assert.equal(count('split-host-file-upload'), 1, 'exactly one Split Host FileUploads row')
+  assert.equal(count('split-host-connection'), 1, 'exactly one Split Host Connection row')
   assert.equal(count('split-host-session-stats'), 1, 'the bundle owns exactly ONE official session-stats row')
 
   const schedule = host.ctx.get('schedule') as unknown as ScheduleService
@@ -330,51 +287,49 @@ test('L5: the real profile mounts ONE Host Schedule closure and delivers through
   assert.equal('code' in afterDelete, true, 'the deleted task is really gone')
 })
 
-for (const mode of ['direct', 'split'] as const) {
-  test(`the ${mode} Loader activates one official stats unit with positive data`, async t => {
-    const life = testLifecycle({ after: t.onTestFinished })
-    const root = life.tempDir(`session-stats-${mode}`)
-    const host = await bootHost(root, mode)
-    life.defer(() => host.dispose())
+test('the split Loader activates one official stats unit with positive data', async t => {
+  const life = testLifecycle({ after: t.onTestFinished })
+  const root = life.tempDir('session-stats-split')
+  const host = await bootHost(root)
+  life.defer(() => host.dispose())
 
-    const loader = host.ctx.get('loader') as {
-      entries(): Iterable<{ readonly options?: { readonly id?: string } }>
+  const loader = host.ctx.get('loader') as {
+    entries(): Iterable<{ readonly options?: { readonly id?: string } }>
+  }
+  assert.equal([...loader.entries()].filter(entry => entry.options?.id === 'split-host-session-stats').length, 1,
+    'the split composition must activate exactly ONE official stats unit')
+
+  const session = host.ctx.sessions.create(SessionId('split-stats-proof'), { meta: { cwd: host.workRoot } })
+  session.append('turn/start', { turn: 1 })
+  session.append('step/start', { turn: 1, step: 1 })
+  session.append('assistant/message', {
+    turn: 1,
+    step: 1,
+    message: {
+      id: MessageId('split-stats-message'),
+      role: 'assistant',
+      content: [{ type: 'text', text: 'ok' }],
+      source: { kind: 'model', provider: 'p', model: 'm' },
+    },
+    stream: [{ type: 'chunk', time: Date.now(), chunk: { type: 'text-delta', index: 0, text: 'ok' } }],
+    usage: { inputTokens: 3, outputTokens: 7 },
+  }, { surfaceOp: 'append' })
+  session.append('step/end', { turn: 1, step: 1 })
+  session.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
+
+  const registry = host.ctx.get('sessionProjections') as {
+    snapshot(session: unknown, keys?: readonly string[]): {
+      readonly values: Readonly<Record<string, unknown>>
     }
-    assert.equal([...loader.entries()].filter(entry => entry.options?.id === 'split-host-session-stats').length, 1,
-      `the ${mode} composition must activate exactly ONE official stats unit`)
-
-    const session = host.ctx.sessions.create(SessionId('direct-stats-proof'), { meta: { cwd: host.workRoot } })
-    session.append('turn/start', { turn: 1 })
-    session.append('step/start', { turn: 1, step: 1 })
-    session.append('assistant/message', {
-      turn: 1,
-      step: 1,
-      message: {
-        id: MessageId('direct-stats-message'),
-        role: 'assistant',
-        content: [{ type: 'text', text: 'ok' }],
-        source: { kind: 'model', provider: 'p', model: 'm' },
-      },
-      stream: [{ type: 'chunk', time: Date.now(), chunk: { type: 'text-delta', index: 0, text: 'ok' } }],
-      usage: { inputTokens: 3, outputTokens: 7 },
-    }, { surfaceOp: 'append' })
-    session.append('step/end', { turn: 1, step: 1 })
-    session.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
-
-    const registry = host.ctx.get('sessionProjections') as {
-      snapshot(session: unknown, keys?: readonly string[]): {
-        readonly values: Readonly<Record<string, unknown>>
-      }
-    }
-    const stats = registry.snapshot(session, ['sessionStats']).values.sessionStats as
-      | { readonly turns: number; readonly steps: number; readonly decodeTokens: number }
-      | undefined
-    assert.ok(stats !== undefined, 'the actual Loader composition must register the official stats row')
-    assert.equal(stats.turns, 1)
-    assert.equal(stats.steps, 1)
-    assert.equal(stats.decodeTokens, 7)
-  })
-}
+  }
+  const stats = registry.snapshot(session, ['sessionStats']).values.sessionStats as
+    | { readonly turns: number; readonly steps: number; readonly decodeTokens: number }
+    | undefined
+  assert.ok(stats !== undefined, 'the actual Loader composition must register the official stats row')
+  assert.equal(stats.turns, 1)
+  assert.equal(stats.steps, 1)
+  assert.equal(stats.decodeTokens, 7)
+})
 
 /** Wait on the controller's own state publication, not elapsed polling intervals. */
 async function observe(controller: ScheduleWorkspaceController, probe: () => boolean, label: string): Promise<void> {
@@ -402,17 +357,38 @@ const CHOOSER_SESSIONS: SessionReader = {
   sessionStatus: () => undefined,
 }
 
-test('L5: the real DirectSchedulePort drives the controller end to end', async t => {
+test('L5: the real RemoteSchedulePort drives the controller end to end', async t => {
   const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('schedule-host-controller')
   const host = await bootHost(root)
   life.defer(() => host.dispose())
 
-  const port = new DirectSchedulePort({
-    get: (name: string) => host.ctx.get(name),
-    on: (event, listener) => host.ctx.on(event, listener),
-  } satisfies DirectScheduleHostContext)
   const hostSchedule = host.ctx.get('schedule') as unknown as ScheduleService
+  const ok = async <T>(call: () => Promise<T> | T) => {
+    try {
+      return { ok: true as const, value: await call() }
+    } catch (error) {
+      return { ok: false as const, error }
+    }
+  }
+  const namespace: RemoteScheduleNamespace = {
+    catalog: () => ok(() => hostSchedule.catalog()),
+    create: (request: unknown) => ok(() => hostSchedule.remoteCreate(request as never)),
+    deleteInactive: () => ok(() => hostSchedule.deleteInactive()),
+    deliveryLimits: () => ok(() => hostSchedule.deliveryLimits()),
+    edit: (request: unknown) => ok(() => hostSchedule.remoteEdit(request as never)),
+    history: (request: unknown) => ok(() => hostSchedule.history(request as never)),
+    list: (request: unknown) => ok(() => hostSchedule.list(request as never)),
+    run: (request: unknown) => ok(() => hostSchedule.run(request as never)),
+    view: (request: unknown) => ok(() => hostSchedule.view(request as never)),
+  } as unknown as RemoteScheduleNamespace
+  const events = {
+    $on: (_event: 'schedule/changed', listener: () => void) => {
+      const off = host.ctx.on('schedule/changed' as never, listener as never)
+      return () => { off() }
+    },
+  }
+  const port = new RemoteSchedulePort(namespace, events, createObservableGenerationHarness().source)
   const controller = new ScheduleWorkspaceController({
     port,
     sessionReader: CHOOSER_SESSIONS,

@@ -85,7 +85,7 @@ function recordingPresentation() {
 }
 
 function setup(options: {
-  readonly backendKind?: 'direct' | 'remote'
+  readonly backendKind?: 'remote'
   readonly status?: AcpAccessStatus
   readonly settledStatus?: AcpAccessStatus
   readonly readFailure?: string
@@ -144,15 +144,6 @@ test('/acp is a sessionless LOCAL command that is not read-only', () => {
   assert.ok(LOCAL_COMMANDS.has('acp'), '/acp is a Client-local control entry')
   assert.equal(READ_ONLY_LOCAL_COMMANDS.has('acp'), false,
     '/acp performs an explicit Host mutation, so it must not be admitted as read-only local work')
-})
-
-test('the Direct backend refuses /acp explicitly and opens no menu', () => {
-  const h = setup({ backendKind: 'direct' })
-  const result = h.invoke()
-  assert.equal(result.kind, 'error')
-  assert.equal(result.text, 'ACP server controls are available only in a Split Client.')
-  assert.equal(h.recording.menus.length, 0, 'no menu is presented outside a Split Client')
-  assert.match(h.recording.notices[0]?.text ?? '', /available only in a Split Client/u)
 })
 
 test('the menu opens on the loading projection and reads the Host exactly once', async () => {
@@ -244,7 +235,7 @@ test('a superseded menu cannot reach the Host', async () => {
 /* --------------------------------------- PiTui typed Settings deep link */
 
 /** The Host port of one routing case: it must never be reached by `/acp`. */
-function unroutedRunner(backendKind: 'direct' | 'remote'): {
+function unroutedRunner(backendKind: 'remote'): {
   readonly runner: AcpAccessCommandRunner
   readonly reads: () => number
   readonly writes: () => number
@@ -267,7 +258,7 @@ function unroutedRunner(backendKind: 'direct' | 'remote'): {
 
 /** Register `/acp` behind a REAL TuiApp and the given Settings deep link. */
 async function pituiCommand(options: {
-  readonly backendKind?: 'direct' | 'remote'
+  readonly backendKind?: 'remote'
   readonly openSettings: () => Promise<{ kind: 'success' } | { kind: 'error'; text: string }>
   readonly presenter?: AcpAccessPresentation
   readonly notify?: (text: string, kind?: 'info' | 'error') => void
@@ -309,20 +300,6 @@ test('/acp on PiTui forwards to the ONE Settings deep link and returns its resul
   assert.equal(opens, 1, 'exactly ONE Settings deep link per invocation')
   assert.equal(h.port.reads(), 0, 'the command performs no Host read of its own')
   assert.equal(h.port.writes(), 0, 'opening the page writes nothing')
-})
-
-test('a Direct PiTui /acp still reaches the truthful Settings page', async t => {
-  t.onTestFinished(() => { lifecycle.disposeAll() })
-  let opens = 0
-  const h = await pituiCommand({
-    backendKind: 'direct',
-    openSettings: async () => { opens += 1; return { kind: 'success' } },
-    notify: () => assert.fail('Direct must not refuse at the command layer when the page can state the fact'),
-  })
-  const result = await h.invoke()
-  assert.deepEqual(result, { kind: 'success' })
-  assert.equal(opens, 1, 'Direct forwards to the SAME page, which states Split Host only')
-  assert.equal(h.port.reads(), 0, 'a Direct page performs no fake Host read')
 })
 
 test('a failed Settings mount is the real /acp error, never a silent fallback', async t => {

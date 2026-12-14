@@ -418,47 +418,6 @@ test('a SDK connect THROW propagates — never mapped to null or a fallback', as
 
 // ── The env name is the ONLY authority (no TERM_PROGRAM inference) ──────────
 
-// ── L6 composition fallback: the FULL runner with the opt-in on a non-TSP tty ──
-
-test('composition: DSH_PI_TUI_RENDERER=tsp on a non-TSP environment mounts PiTui end-to-end', async (t) => {
-  const { Context } = await import('@deepseek-ai/cordis')
-  const { readFileSync } = await import('node:fs')
-  const { join } = await import('node:path')
-  const { testLifecycle } = await import('../support/temp-lifecycle.ts')
-  const { makeHarness, mountRunner, installVirtualProcessTerminal, disposeContext } = await import('../support/runner-harness.ts')
-  const life = testLifecycle({ after: t.onTestFinished })
-  const home = life.tempDir('pr3a-l6-')
-  const logFile = join(home, 'diag.log')
-  const harness = makeHarness(home)
-  const vt = new VirtualTerminal(110, 32)
-  const restoreTerminal = installVirtualProcessTerminal(vt)
-  const previousRenderer = process.env.DSH_PI_TUI_RENDERER
-  const previousLog = process.env.DSH_PI_TUI_LOG
-  process.env.DSH_PI_TUI_RENDERER = 'tsp'
-  process.env.DSH_PI_TUI_LOG = logFile
-  const ctx = new Context()
-  try {
-    // stdin is NOT a TTY under the headless runner: the shipped SDK connect declines,
-    // the selection yields no renderer, and the FULL production composition
-    // mounts PiTui — every boot-mandatory step (pending input, command
-    // registration with its completions install, interaction attach) runs.
-    const fiber = await mountRunner(ctx, home, harness, {}, {})
-    await disposeContext(ctx)
-    await fiber.dispose()
-    const log = readFileSync(logFile, 'utf8')
-    assert.ok(log.includes('tsp renderer unavailable (SDK declined); mounting PiTui'),
-      'the selection logged the honest decline')
-    assert.ok(!log.includes('fatal'),
-      'the composition reached no fatal path with the opt-in present')
-  } finally {
-    if (previousRenderer === undefined) delete process.env.DSH_PI_TUI_RENDERER
-    else process.env.DSH_PI_TUI_RENDERER = previousRenderer
-    if (previousLog === undefined) delete process.env.DSH_PI_TUI_LOG
-    else process.env.DSH_PI_TUI_LOG = previousLog
-    restoreTerminal()
-  }
-})
-
 // ── F1: the exit orchestration AWAITS the renderer release ─────────────────
 
 // ── F8: the PUBLIC compaction settle contract is unchanged ──────────────────

@@ -254,14 +254,11 @@ function startHarness(options: { pendingTransition?: boolean } = {}): Harness {
     },
     session: {
       ensureSession: async () => {},
-      beginCommandSettlement: () => {},
-      abortCommandSettlement: () => {},
-      settleCommandSettlement: () => {},
       trackSettlementWork: () => {},
     },
     submissionRuntime,
     command: command as unknown as SubmissionControllerDeps<AgentLike>['command'],
-    commandPlane: { available: () => false, execute: async () => undefined, findHandler: () => undefined },
+    commandPlane: { available: () => false, execute: async () => undefined },
     backendKind: 'remote',
     backend: {
       hostFile: { canonicalizeMentions: async (_scope: unknown, text: string) => text } as never,

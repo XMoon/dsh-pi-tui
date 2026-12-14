@@ -13,16 +13,11 @@ function harness() {
   let transport: object | undefined = {}
   const noop = () => {}
   const helpers = createSessionStartupHelpers({
-    isRemote: true,
     pendingPresetId: () => undefined,
     launchPresetId: () => undefined,
     resolvePresetRoster: () => undefined,
     warn: noop,
     diag: { info: noop, warn: noop, error: noop, debug: noop, dispose: noop } as unknown as Diag,
-    composeDirect: async () => { throw new Error('Remote never composes a Direct agent') },
-    currentAgent: () => undefined,
-    composedPresetRoster: () => undefined,
-    recordedPresetOf: () => undefined,
     currentSessionId: () => sessionId,
     sessionPresetProjectionOf: () => undefined,
     sessionBlankOf: () => undefined,

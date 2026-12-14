@@ -25,9 +25,9 @@ import { TuiApp } from '../../src/tui-app.ts'
 import { DraftImageStore } from '../../src/client/media/image/draft-store.ts'
 import { VirtualTerminal } from '../support/virtual-terminal.ts'
 import { sessionScopeFacts } from '../support/session-scope-facts.ts'
-import { DirectCatalogPort } from '../../src/runtime/direct/catalog-direct.ts'
-import { DirectConfigPort } from '../../src/runtime/direct/config-direct.ts'
-import { DirectHostFilePort } from '../../src/runtime/direct/host-file-direct.ts'
+import type { Catalog } from '../../src/runtime/catalog-port.ts'
+import type { ConfigPort } from '../../src/runtime/config-port.ts'
+import type { HostFilePort } from '../../src/runtime/host-file-port.ts'
 import type { SessionReader } from '../../src/runtime/session-reader-port.ts'
 import { registerTuiCommandsWithDirectSeams } from '../support/register-tui-commands.ts'
 import type { SessionSwitchOutcome } from '../../src/app/session/runtime.ts'
@@ -119,6 +119,7 @@ function harness(
     diag,
     get defaultIntentOutcome() { return undefined },
     ...sessionScopeFacts(() => state.agent, () => 1),
+    backendKind: 'remote' as const,
     sessionPolicy: unconfiguredSessionPolicyPort(),
     sessionMarkdown: { read: async () => ({ kind: 'unavailable' }) },
     policy: unconfiguredPolicyObservation(),
@@ -151,11 +152,15 @@ function harness(
       },
       onApprovalRequest: () => {},
       },
-    catalog: new DirectCatalogPort(ctx as never, () => undefined),
-    config: new DirectConfigPort(ctx as never, undefined, () => undefined),
-    commandRegistry: ctx.get('commands') as never,
+    catalog: {
+      models: { readDirectory: async () => ({ default: undefined, providers: [], groups: [], errors: [] }), setSessionModel: async () => ({ kind: 'unavailable', reason: 'test' }), readSessionDefault: () => undefined, readLastUsed: () => undefined },
+      presets: { list: async () => ({ default: undefined, presets: [] }), selectBlank: async () => ({ kind: 'unavailable', reason: 'test' }) },
+      skills: { standing: async () => ({ catalog: { skills: [], complete: true } }), session: async () => ({ catalog: { skills: [], complete: true } }) },
+    } as unknown as Catalog,
+    config: { configReadiness: () => 'ready' } as unknown as ConfigPort,
+    commandRegistry: undefined,
     clientCommands: createClientCommandRegistry(parseCommand),
-    hostFile: new DirectHostFilePort(() => undefined),
+    hostFile: { discover: async () => ({ kind: 'unavailable', reason: 'test' }), canonicalizeMentions: async (_scope: unknown, text: string) => text } as unknown as HostFilePort,
     hostShellCompletion: { pathAuthority: 'client', pathLiteralDialect: 'bash', complete: async () => ({ kind: 'ok', candidates: [] }) },
     requestExit: () => {},
     cwd: '/ws',
@@ -164,7 +169,7 @@ function harness(
     copyToClipboard: async () => true,
     imageLimits: () => undefined,
     insertIntoEditor: () => {},
-    prepareDraftMessage: async (text) => ({ role: 'user', id: `u:${text}`, content: [{ type: 'text', text }], source: { kind: 'user' } }) as never,
+    prepareTransportMessage: async (text: string) => ({ role: 'user', id: `u:${text}`, content: [{ type: 'text', text }], source: { kind: 'user' } }) as never,
     signal: new AbortController().signal,
     switchSession: async (id: string): Promise<string | undefined> => {
       switched.push(id)
@@ -191,7 +196,6 @@ function harness(
     sessionBlank: () => undefined,
     refreshStatus: () => {},
     applyFooterSettings: () => {},
-    progressUpdatesState: { mode: 'milestones' }, responseStyleState: { style: 'default' }, gitAttributionState: { mode: 'off' },
     displayPreset: () => 'full' as const, setDisplayPreset: () => ({ kind: 'unchanged' as const, preset: 'full' as const }),
     setNotificationMode: () => {}, currentNotificationMode: () => 'unfocused', currentNotificationMethod: () => 'auto',
     setTerminalProgressMode: () => {}, setNotificationMethod: () => {},
@@ -208,10 +212,10 @@ function harness(
     exit: () => {},
   }
   const installed = registerTuiCommandsWithDirectSeams(runner)
-  const def = defs.find(entry => entry.name === 'sessions')
+  const def = runner.clientCommands?.get('sessions')
   assert.ok(def?.handler !== undefined, 'sessions handler missing')
   // /resume registers as its own command carrying the alias handler.
-  const resumeDef = defs.find(entry => entry.name === 'resume')
+  const resumeDef = runner.clientCommands?.get('resume')
   assert.ok(resumeDef?.handler !== undefined, 'resume alias handler missing')
   const invoke = (handler: unknown, rawInput: string) =>
     (handler as (inv: { commandId: string; agent: never; rawInput: string; signal: AbortSignal }) => Promise<unknown>)({

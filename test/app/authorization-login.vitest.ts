@@ -21,10 +21,36 @@ import {
   mergeLoginTargets,
   type AuthorizationSurface,
 } from '../../src/app/command/authorization.ts'
-import { authorizationTargets, credentialOptionOf } from '../../src/runtime/direct/config-direct.ts'
-import { getPath, providerOptionsFor, providerProfileProjectionOf, type ProviderCatalogEntry } from '../../src/domain/catalog/provider.ts'
+import type { AuthorizationFlowTarget, CredentialProviderOption } from '../../src/runtime/config-port.ts'
+import { getPath, providerOptionsFor, providerProfileProjectionOf, type ProviderOption, type ProviderCatalogEntry } from '../../src/domain/catalog/provider.ts'
 import { QuestionFlow, type QuestionFlowQuestion } from '../../src/tui/interaction/question.ts'
 import { stripTerminalSequences } from '@xmoon76/pi-tui'
+
+function credentialOptionOf(option: ProviderOption): CredentialProviderOption {
+  return {
+    route: option.route,
+    label: option.label,
+    ref: option.ref,
+    configured: option.configured,
+    declared: option.declared,
+    namesCredential: option.namesCredential,
+    group: option.group,
+    canProvisionProfile: option.settingsNs === 'llm-pi-ai',
+  }
+}
+
+function authorizationTargets(
+  raw: readonly { readonly key: string; readonly label: string; readonly methods: readonly { id: string; label: string }[]; readonly inFlight: boolean }[],
+): AuthorizationFlowTarget[] {
+  return raw.map(entry => ({
+    kind: 'authorization',
+    ...(entry.key.startsWith('llm-pi-ai/') ? { route: entry.key.slice('llm-pi-ai/'.length) } : {}),
+    key: entry.key,
+    label: entry.label,
+    methods: entry.methods,
+    inFlight: entry.inFlight,
+  }))
+}
 
 /** The flow's response chain is promise-based; a check-phase barrier observes all queued continuations. */
 async function flushAuthEvents(): Promise<void> {

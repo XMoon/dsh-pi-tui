@@ -325,7 +325,7 @@ test('/new honors the launch-time effective preset', async () => {
     },
   })
   const result = await t.runCommand('new') as { kind: string; text?: string }
-  assert.deepEqual(result, { kind: 'success', text: 'started a fresh session' })
+  assert.deepEqual(result, { kind: 'success', text: 'Session ready' })
   assert.deepEqual(t.presets.resolved, ['minimal'])
   assert.deepEqual(created, [{ agentPreset: 'minimal' }])
   t.app.stop()

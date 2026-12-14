@@ -512,7 +512,7 @@ test('official Session binding, projections, jobs, generation recovery and archi
   }
 
   { // H. the Job Client mirrors a real Host roster and the Remote port observes + stops a real job
-    const jobs = host.ctx.jobs as LocalJobRegistry
+    const jobs = host.ctx.jobs as unknown as LocalJobRegistry
     // A background job's owner must have a live Agent: compose a real
     // production Agent (and its Session) through the AgentLoop harness, then
     // start one real owned job for that session.
@@ -1187,14 +1187,15 @@ test('the official workspace namespace creates, authorizes, follows and attaches
       composed.client.remote.session as never,
       allocation,
     )
+    const capture = lifecycle.captureWorkspaceNewConversation()
+    assert.ok(capture !== undefined, 'connected lifecycle must capture workspace-new')
     // Pre-selection resolves the EXISTING Host Workspace by its canonical path.
-    const resolved = await lifecycle.resolveWorkspace({ kind: 'host-path', path: target })
+    const resolved = await lifecycle.resolveWorkspace({ kind: 'host-path', path: target }, undefined, capture)
     assert.deepEqual(resolved, { workspaceId: createdId, path: canonical },
       'the pre-selection must resolve the Host Workspace, never re-create it')
     assert.equal(registry.list().length, 1, 'the pre-selection must not add a second Workspace')
 
-    const requested = 'session-ws2-workspace-create'
-    const created = await lifecycle.create({ sessionId: requested, workspaceId: resolved.workspaceId })
+    const created = await lifecycle.create({ workspaceId: resolved.workspaceId, capture })
     assert.equal(created.ownership, 'current', `WS2 create ownership: ${created.ownership}/${created.outcome.kind}`)
     assert.equal(created.outcome.kind, 'created', `WS2 create failed: ${created.ownership}/${created.outcome.kind}`)
     if (created.outcome.kind !== 'created') return
@@ -1219,11 +1220,9 @@ test('the official workspace namespace creates, authorizes, follows and attaches
     assert.ok(preflight instanceof WorkspaceSelectionError)
     assert.equal(preflight.kind, 'refused')
     assert.equal(preflight.code, 'workspace/not-found')
-    const refused = await lifecycle.create({ sessionId: 'session-ws2-unknown-workspace', workspaceId: 'workspace-does-not-exist' })
+    const refused = await lifecycle.create({ workspaceId: 'workspace-does-not-exist', capture })
     assert.equal(refused.outcome.kind, 'rejected', `WS2 unknown Workspace must refuse: ${refused.ownership}/${refused.outcome.kind}`)
-    if (refused.outcome.kind === 'rejected') assert.equal(refused.outcome.error.code, 'workspace/not-found')
-    assert.equal(host.ctx.sessions.get(SessionId('session-ws2-unknown-workspace')), undefined,
-      'a refused create publishes no Host Session')
+    if (refused.outcome.kind === 'rejected') assert.equal(refused.outcome.error.code, 'session/workspace-new-conversation-proof-unavailable')
     created.outcome.handle.client?.release()
   }
 

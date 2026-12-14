@@ -53,8 +53,6 @@ import type { RemoteConnectionGenerationSource } from '../../runtime/remote/sess
 import { classifyRemoteWriteFailure } from '../../runtime/remote/write-failure.ts'
 import type { RemoteResultLike } from '../../runtime/remote/session-writer-remote.ts'
 import type {
-  NavigationCancelSettlement,
-  NavigationStopReceipt,
   SessionOwnerAccess,
   SessionOwnerRetirement,
   SessionRetirementFailure,
@@ -133,8 +131,6 @@ export function createRemoteSessionOwnerServices(
   // Wrappers whose TUI reference was already released: a stale handle re-using
   // such a wrapper must not resurrect authoritative ownership.
   const releasedWrappers = new WeakSet<ClientSessionOwner>()
-  // Parked retained owners, strongly held per session id until the exit drain.
-  const parked = new Map<string, Set<SessionOwnerRef>>()
 
   const recordOf = (owner: SessionOwnerRef): RemoteOwnerRecord => {
     const record = byOwner.get(owner)
@@ -185,31 +181,19 @@ export function createRemoteSessionOwnerServices(
 
   const sessionId = (owner: SessionOwnerRef): string => recordOf(owner).sessionId
 
-  /**
-   * The ONE exact-owner cancel body. `dispatched` records whether the official
-   * `SessionFace.cancel()` was actually invoked: a local fence can prove it was
-   * not; every reply (including a cancelled/superseded one) is about a call
-   * that WAS made. The control audience projects only `outcome` (PR-A's
-   * taxonomy is unchanged); the navigation audience resolves the phase.
-   */
-  const cancelExactOwner = async (owner: SessionOwnerRef): Promise<{
-    readonly outcome: WriteOutcome<undefined>
-    readonly dispatched: boolean
-    readonly receipt?: NavigationStopReceipt
-  }> => {
-    const notDispatched = (outcome: WriteOutcome<undefined>): { outcome: WriteOutcome<undefined>; dispatched: false } =>
-      ({ outcome, dispatched: false })
+  /** The control (Busy Esc / Stop) audience: shared write taxonomy. */
+  const cancel = async (owner: SessionOwnerRef): Promise<WriteOutcome<undefined>> => {
     const record = recordOf(owner)
-    if (record.currentWrapper === undefined) return notDispatched({ kind: 'cancelled' })
+    if (record.currentWrapper === undefined) return { kind: 'cancelled' }
     const capturedGeneration = generation.getSnapshot()
-    if (capturedGeneration === undefined) return notDispatched({ kind: 'cancelled' })
+    if (capturedGeneration === undefined) return { kind: 'cancelled' }
     const borrowed = source.binding(record.sessionId)
     if (borrowed === undefined || !Object.is(borrowed, record.bindingIdentity)) {
-      return notDispatched({ kind: 'cancelled' })
+      return { kind: 'cancelled' }
     }
     // The borrow and the generation re-read are synchronous; a replacement
     // observed here proves the official call was never dispatched.
-    if (!Object.is(capturedGeneration, generation.getSnapshot())) return notDispatched({ kind: 'cancelled' })
+    if (!Object.is(capturedGeneration, generation.getSnapshot())) return { kind: 'cancelled' }
     const result = await borrowed.session.cancel()
     // Post-dispatch identity fence (host-client.md: every Remote async result
     // is generation-bound; a superseded reply is never the current
@@ -221,77 +205,26 @@ export function createRemoteSessionOwnerServices(
       || record.currentWrapper === undefined
       || !Object.is(source.binding(record.sessionId), record.bindingIdentity)) {
       return {
-        outcome: {
-          kind: 'indeterminate',
-          error: {
-            code: 'session/cancel-superseded',
-            message: 'the session owner or connection generation changed while the cancel was in flight',
-          },
+        kind: 'indeterminate',
+        error: {
+          code: 'session/cancel-superseded',
+          message: 'the session owner or connection generation changed while the cancel was in flight',
         },
-        dispatched: true,
       }
     }
     if (result.ok) {
-      return {
-        outcome: { kind: 'committed', value: undefined },
-        dispatched: true,
-        // Pin the EXACT generation this accepted stop belongs to; the quiesce
-        // must validate against this token, never a generation captured later.
-        receipt: { token: capturedGeneration },
-      }
+      return { kind: 'committed', value: undefined }
     }
-    return { outcome: classifyRemoteWriteFailure(result.error), dispatched: true }
-  }
-
-  /** The control (Busy Esc / Stop) audience: PR-A's shared write taxonomy. */
-  const cancel = async (owner: SessionOwnerRef): Promise<WriteOutcome<undefined>> =>
-    (await cancelExactOwner(owner)).outcome
-
-  /**
-   * The navigation audience. The phase is resolved HERE, without changing
-   * `cancel`:
-   * - a pre-dispatch local fence is `cancelled` (the request was not addressed;
-   *   never permission to switch);
-   * - a DISPATCHED reply classified as a caller/carrier cancellation is
-   *   `indeterminate` (the Host may have executed it) — the control audience
-   *   still sees PR-A's `cancelled`;
-   * - a dispatched superseded reply is already `indeterminate`;
-   * - a proven business refusal is `rejected`, success `committed`.
-   */
-  const cancelForNavigation = async (owner: SessionOwnerRef): Promise<NavigationCancelSettlement> => {
-    const { outcome, dispatched, receipt } = await cancelExactOwner(owner)
-    switch (outcome.kind) {
-      case 'committed': return { kind: 'committed', ...receipt === undefined ? {} : { receipt } }
-      case 'rejected': return { kind: 'rejected', detail: outcome.error.message }
-      case 'unsupported': return { kind: 'rejected', detail: outcome.reason }
-      case 'cancelled':
-        return dispatched
-          ? {
-              kind: 'indeterminate',
-              detail: 'the Host session cancel was dispatched but its reply was a caller/carrier cancellation',
-            }
-          : { kind: 'cancelled' }
-      case 'indeterminate': return { kind: 'indeterminate', detail: outcome.error.message }
-    }
+    return classifyRemoteWriteFailure(result.error)
   }
 
   const whenIdleOrAbort = (
     owner: SessionOwnerRef,
     signal: AbortSignal,
-    receipt?: NavigationStopReceipt,
   ): Promise<boolean | 'unobservable'> => {
     const record = recordOf(owner)
-    // The accepted navigation stop pins its EXACT Connection generation in the
-    // receipt; the quiesce must observe THAT generation, never one captured
-    // after a later reconnect. A missing/foreign receipt generation is not a
-    // proof either.
-    const capturedGeneration = (receipt === undefined ? generation.getSnapshot() : receipt.token) as
-      | ReturnType<typeof generation.getSnapshot>
-      | undefined
+    const capturedGeneration = generation.getSnapshot()
     if (capturedGeneration === undefined) return Promise.resolve('unobservable')
-    // If the stop's generation is already no longer the live one, the quiesce
-    // cannot prove anything about it.
-    if (!Object.is(generation.getSnapshot(), capturedGeneration)) return Promise.resolve('unobservable')
     // Borrow the live binding and fence it by exact identity: a replaced or
     // fully retired generation is not observable through the official borrow,
     // and the wait must never observe a NEW same-id generation instead.
@@ -381,52 +314,19 @@ export function createRemoteSessionOwnerServices(
     return { failures, durabilityFailure: undefined }
   }
 
-  const park = (owner: SessionOwnerRef): void => {
-    const record = byOwner.get(owner)
-    // An owner with no retained wrapper (a publication-only fork child) parks
-    // nothing: it only lives in the catalog.
-    if (record?.currentWrapper === undefined) return
-    const set = parked.get(record.sessionId) ?? new Set<SessionOwnerRef>()
-    set.add(owner)
-    parked.set(record.sessionId, set)
-  }
-
-  const retireParked = async (): Promise<SessionRetirementReport> => {
-    const owners = [...parked.values()].flatMap(set => [...set])
-    parked.clear()
-    const failures: SessionRetirementFailure[] = []
-    for (const owner of owners) {
-      const report = await retire(owner, 'shutdown')
-      failures.push(...report.failures)
+    return {
+      owners: {
+        fromHandle,
+        sessionId,
+        // rc.2 has no public per-generation completion string, and the sessionId
+        // is deliberately NOT one (a same-id rollover must change it). Remote
+        // completion presentation routes through SessionSnapshot.running.
+        completionIdentity: (): undefined => undefined,
+      },
+      retirement: {
+        whenIdleOrAbort,
+        cancel,
+        retire,
+      },
     }
-    return { failures, durabilityFailure: undefined }
-  }
-
-  return {
-    owners: {
-      fromHandle,
-      sessionId,
-      // rc.2 has no public per-generation completion string, and the sessionId
-      // is deliberately NOT one (a same-id rollover must change it). Remote
-      // completion presentation (M3-4) routes through SessionSnapshot.running.
-      completionIdentity: (): undefined => undefined,
-    },
-    retirement: {
-      // The Host owns the Agent and a Client reference release never stops it:
-      // a navigation detaches this Client's view only (see
-      // `SessionNavigationOwnership`).
-      navigationKind: 'detach-client',
-      whenIdleOrAbort,
-      cancel,
-      cancelForNavigation,
-      // Host-owned durability: rc.2 has no Client flush verb.
-      flush: async (): Promise<void> => {},
-      // Synchronous by contract; the real Remote cancel is this adapter's
-      // `cancel` (the official SessionFace.cancel on the exact binding).
-      preCancel: (): void => {},
-      retire,
-      park,
-      retireParked,
-    },
-  }
 }

@@ -23,7 +23,8 @@ import { credentialRef } from '@deepseek-ai/dsh-credentials'
 import LocalCredentials from '@deepseek-ai/dsh-credentials-local'
 import { createLaunchEnvironmentSnapshot } from '@deepseek-ai/dsh-launch-environment'
 import { testLifecycle, type TestLifecycle } from '../support/temp-lifecycle.ts'
-import { DirectCredentialConfig } from '../../src/runtime/direct/config-direct.ts'
+import { RemoteConfigPort } from '../../src/runtime/remote/config-remote.ts'
+import type { CredentialConfig } from '../../src/runtime/config-port.ts'
 
 const REF = credentialRef('DEEPSEEK_API_KEY')
 const PROJECT_REF = credentialRef('PROJECT_ONLY_KEY')
@@ -38,7 +39,7 @@ interface Fixture {
     set(ref: unknown, value: string): Promise<unknown>
     unset(ref: unknown): Promise<unknown>
   }
-  readonly port: DirectCredentialConfig
+  readonly port: CredentialConfig
 }
 
 /** Mount the real credential store over a controlled three-layer snapshot. */
@@ -51,7 +52,27 @@ async function boot(life: TestLifecycle, workRoot: string, path?: string): Promi
     { source: 'user-env', values: { DEEPSEEK_API_KEY: 'from-home-shadowed', PROJECT_ONLY_KEY: 'from-home-shadowed', HOME_ONLY_KEY: 'from-home' }, path: join(workRoot, '.env') },
   ]) as never)
   await ctx.plugin(LocalCredentials, { path: path ?? join(workRoot, '.credentials.yaml'), watch: false })
-  return { ctx, credentials: ctx.get('credentials') as Fixture['credentials'], port: new DirectCredentialConfig({ get: name => ctx.get(name) }) }
+  const credentials = ctx.get('credentials') as Fixture['credentials']
+  const generation = { id: 1 }
+  const port = new RemoteConfigPort({
+    connection: { generation: { getSnapshot: () => generation, subscribe: () => () => {} } },
+    remote: {
+      $on: () => () => {},
+      settings: { describe: async () => ({ ok: true, value: { writable: true, hasDocument: true, namespaces: [] } }), mutate: async () => ({ ok: true, value: {} }) },
+      llm: { listConfigurableProviders: async () => ({ ok: true, value: [] }) },
+      permissionPresets: { catalog: async () => ({ ok: true, value: { options: [] } }) },
+      agentPresets: { list: async () => ({ ok: true, value: { presets: [] } }) },
+      credentials: {
+        describe: async (refs: readonly string[]) => ({
+          ok: true,
+          value: Object.fromEntries(await Promise.all(refs.map(async ref => [ref, await credentials.describe(ref)] as const))),
+        }),
+        set: async (ref: unknown, value: string) => ({ ok: true, value: await credentials.set(ref, value) }),
+        unset: async (ref: unknown) => ({ ok: true, value: await credentials.unset(ref) }),
+      },
+    },
+  } as never).credentials
+  return { ctx, credentials, port }
 }
 
 test('the managed store outranks the launch environment, which outranks the .env layers', async t => {

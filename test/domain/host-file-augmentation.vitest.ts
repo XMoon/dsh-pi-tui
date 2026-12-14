@@ -18,13 +18,13 @@ import { Context } from '@deepseek-ai/cordis'
 import LocalFileSystem from '@deepseek-ai/dsh-fs-local'
 import type { PathQueryEnvironment } from '../../src/domain/file-completion/query.ts'
 import type { LocalDirectoryEntry } from '../../src/domain/file-completion/discovery-policy.ts'
-import { DirectHostDiscoveryDriver } from '../../src/runtime/direct/file-completion/host-discovery.ts'
+import { HostDiscoveryDriver as DirectHostDiscoveryDriver } from '../../src/runtime/remote/file-completion/host-discovery.ts'
 import {
   listPiTuiHostFileReferences,
   type FileReferencesServiceLike,
   type LiveAgentLike,
   type PiTuiHostFileReferenceDeps,
-} from '../../src/runtime/direct/host-file-augmentation-direct.ts'
+} from '../../src/runtime/remote/host-file-augmentation.ts'
 import type { HostFileListResult } from '../../src/runtime/host-file-port.ts'
 import { testLifecycle, type TestLifecycle } from '../support/temp-lifecycle.ts'
 

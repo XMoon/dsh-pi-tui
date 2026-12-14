@@ -38,9 +38,7 @@ import { parseCommand } from '@deepseek-ai/dsh-commands'
 import type { TuiCommandRunner, TuiSettingsLike } from '../../src/commands.ts'
 import type { SurfaceCommandSummary } from '../../src/domain/catalog/surface.ts'
 import type { PermissionPresetApplyOutcome } from '../../src/runtime/config-port.ts'
-import { DirectCatalogPort } from '../../src/runtime/direct/catalog-direct.ts'
-import { DirectConfigPort } from '../../src/runtime/direct/config-direct.ts'
-import { DirectHostFilePort } from '../../src/runtime/direct/host-file-direct.ts'
+import { settingsDirectPageConfig } from '../support/settings-direct-page-stubs.ts'
 import { DraftImageStore } from '../../src/client/media/image/draft-store.ts'
 import type { ModelSelectionValue } from '../../src/domain/session/model-selection.ts'
 import { unconfiguredPolicyObservation, unconfiguredSessionPolicyPort } from '../support/session-policy-fake.ts'
@@ -244,12 +242,15 @@ function fakeRunnerDeps(options: {
     get: () => ({ theme: 'auto', footer: 'full', fullscreen: 'off', busyEnter: 'queue', localShellSandbox: 'bypass', history: {} }) as never,
     replace: () => undefined,
   }
-  const config = new DirectConfigPort(ctx as never, undefined, () => undefined)
-  if (options.applyPermissionPreset !== undefined) {
-    ;(config.permissions as unknown as {
-      applyPermissionPreset: NonNullable<typeof options.applyPermissionPreset>
-    }).applyPermissionPreset = options.applyPermissionPreset
-  }
+  const config = settingsDirectPageConfig({
+    configReadiness: () => 'ready' as const,
+    permissions: {
+      presetNames: () => [],
+      defaultPreset: () => undefined,
+      approvalOverrideOf: () => undefined,
+      ...(options.applyPermissionPreset === undefined ? {} : { applyPermissionPreset: options.applyPermissionPreset }),
+    },
+  }) as never
   // Client-context extension contributions through the REAL CommandBridge.
   // The health recorder mirrors the production extension-health ledger shape
   // so a collision's fail-loud record and its recovery are observable.
@@ -305,6 +306,7 @@ function fakeRunnerDeps(options: {
     app,
     diag,
     ...sessionScopeFacts(() => undefined, generation),
+    backendKind: 'remote',
     recordExtensionError,
     clearExtensionError,
     sessionPolicy: unconfiguredSessionPolicyPort(),
@@ -328,12 +330,22 @@ function fakeRunnerDeps(options: {
       projectionBatch: async () => new Map(), blank: () => undefined, measureContext: () => undefined,
       turnOutline: () => undefined, sessionStatus: () => undefined,
     },
-    catalog: new DirectCatalogPort(ctx as never, () => undefined),
+    catalog: {
+      models: { available: () => false, sessionSelection: () => undefined },
+      presets: { available: () => false },
+      skills: {
+        standing: async () => ({ catalog: { skills: [], issues: [] } }),
+        listHumanSkills: async () => undefined,
+        resolveSkill: async () => ({ kind: 'unavailable' as const }),
+        hostLoadsSkillBody: () => false,
+        onSkillsChange: () => () => {},
+      },
+    } as never,
     config,
     // The Remote branch shape: no Host registry mirror (Client-only view).
     commandRegistry: undefined,
     clientCommands: createClientCommandRegistry(parseCommand),
-    hostFile: new DirectHostFilePort(() => undefined),
+    hostFile: { listReferences: async () => ({ kind: 'unavailable' as const, reason: 'no workspace' }), resolveReference: async () => ({ kind: 'unavailable' as const, reason: 'no workspace' }), canonicalizeMentions: async (_scope: unknown, text: string) => text },
     hostShellCompletion: { pathAuthority: 'host' as const, pathLiteralDialect: 'bash', complete: async () => ({ kind: 'unavailable' as const, reason: 'test Host unavailable' }) },
     interaction: {
       questions: {
@@ -355,7 +367,7 @@ function fakeRunnerDeps(options: {
     copyToClipboard: async () => true,
     imageLimits: () => undefined,
     insertIntoEditor: () => {},
-    prepareDraftMessage: async (text) => ({ role: 'user', id: `u:${text}`, content: [{ type: 'text', text }], source: { kind: 'user' } }) as never,
+    prepareTransportMessage: async (text: string) => ({ role: 'user', id: `u:${text}`, content: [{ type: 'text', text }], source: { kind: 'user' } }),
     signal: options.signal ?? new AbortController().signal,
     switchSession: async () => undefined,
     transitionTo: async <T>(steps: { prepare?: () => Promise<void> | void; create: () => Promise<T> }) => {
@@ -373,7 +385,6 @@ function fakeRunnerDeps(options: {
     sessionBlank: () => undefined,
     refreshStatus: () => {},
     displayPreset: () => 'full' as const, setDisplayPreset: () => ({ kind: 'unchanged' as const, preset: 'full' as const }),
-    progressUpdatesState: { mode: 'milestones' }, responseStyleState: { style: 'default' }, gitAttributionState: { mode: 'off' },
     setNotificationMode: () => {}, currentNotificationMode: () => 'unfocused', currentNotificationMethod: () => 'auto',
     setTerminalProgressMode: () => {}, setNotificationMethod: () => {},
     updateWelcomeCard: () => {},
@@ -421,16 +432,6 @@ function fakeRunnerDeps(options: {
         sessionStatus: () => undefined,
       },
     }),
-    direct: {
-      listScopedCommands: () => [],
-      sessionStats: async () => undefined,
-      lastAssistantText: async () => undefined,
-      promptAdmission: async (_agent, _hasImages, task) => task(),
-    },
-    directCatalog: {
-      readSurfaceCatalog: async () => ({ commands: [], scopedCommands: [], skills: [], issues: [] }),
-      listGlobalCommands: () => [],
-    },
     catalog: runner.catalog as never,
     toCatalogAgent: (agent) => agent as never,
     presets: {
@@ -461,7 +462,7 @@ function fakeRunnerDeps(options: {
       tspCommandPickerCapabilities: () => ({}),
     },
     backend: {
-      kind: options.remoteSource === undefined ? 'direct' : 'remote',
+      kind: 'remote',
       sessionReader: runner.sessionReader,
       sessionMarkdown: runner.sessionMarkdown,
       sessionWorkspaceFacts: runner.sessionWorkspaceFacts,
@@ -530,15 +531,16 @@ function fakeRunnerDeps(options: {
       runCopyCommand: undefined as never,
       copyEnv: undefined as never,
     },
+    direct: {
+      listScopedCommands: () => [],
+      sessionStats: async () => undefined,
+      lastAssistantText: async () => undefined,
+      promptAdmission: async (_agent, _hasImages, task) => task(),
+    },
+    prepareTransportMessage: async (text: string) => ({ role: 'user', id: `u:${text}`, content: [{ type: 'text', text }], source: { kind: 'user' } }),
     submission: {
       beginClientWrite: () => () => {},
-      prepareDeps: () => ({}) as never,
       settleQueueRecalls: () => {},
-    },
-    promptState: {
-      progressUpdates: runner.progressUpdatesState,
-      responseStyle: runner.responseStyleState,
-      gitAttribution: runner.gitAttributionState,
     },
     tuiSettings,
     displayState: { preset: 'full' } as never,
@@ -1661,39 +1663,6 @@ test('B2-STREAM-ERROR: a failed invalidation stream is visible and an explicit r
     source.script([['host-a']])
     await harness.surface.refreshLiveCatalogById('session-live')
     assert.equal(rearms.count, 1, 'an explicit Live Session refresh re-arms the failed stream')
-  } finally {
-    harness.dispose()
-  }
-})
-
-test('B2-DIRECT: a Direct invalidation never waits for a Remote Workspace preflight and keeps its co-located standing read', async () => {
-  let preflightAwaited = 0
-  const harness = fakeRunnerDeps({
-    remoteSource: undefined,
-    currentSessionId: () => undefined,
-    awaitWorkspacePreflight: () => {
-      preflightAwaited += 1
-      return new Promise<void>(() => {})
-    },
-  })
-  const standings = recordStandingReads(harness)
-  const skills = harness.runner.catalog.skills as unknown as {
-    onSkillsChange: (listener: () => void, onError: (error: unknown) => void) => () => void
-  }
-  let frame: (() => void) | undefined
-  const original = skills.onSkillsChange
-  skills.onSkillsChange = (listener, onError) => {
-    frame = listener
-    return original.call(skills, listener, onError)
-  }
-  try {
-    harness.register()
-    assert.ok(frame !== undefined)
-    frame()
-    await waitUntil(() => standings.length === 1, 'the Direct standing read')
-    assert.deepEqual(standings[0]?.location, { kind: 'co-located-directory', cwd: '/ws' },
-      'Direct keeps its co-located directory and never reads a Host WorkspaceId')
-    assert.equal(preflightAwaited, 0, 'the Direct branch never consumes the Remote preflight seam')
   } finally {
     harness.dispose()
   }

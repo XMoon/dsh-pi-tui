@@ -14,22 +14,28 @@ import { join } from 'node:path'
 import { TuiApp } from '../../src/tui-app.ts'
 import { suggestPathArgument } from '../../src/tui/file-completion/path-argument.ts'
 import { VirtualTerminal } from '../support/virtual-terminal.ts'
-import { DirectHostFilePort } from '../../src/runtime/direct/host-file-direct.ts'
-import type { HostFileScope } from '../../src/runtime/host-file-port.ts'
+import { RemoteHostFilePort } from '../../src/runtime/remote/host-file-remote.ts'
+import { createPiTuiHostFileReferenceRuntime } from '../../src/runtime/remote/pi-tui-file-reference-host-bridge.ts'
+import type { HostFilePort, HostFileScope } from '../../src/runtime/host-file-port.ts'
 
 /** The fixture's confirmed Workspace scope + registry over its root. */
 const EDITOR_WORKSPACE_ID = 'workspace-editor'
 
-function workspacePort(cwd: string): DirectHostFilePort {
-  return new DirectHostFilePort(() => undefined, null, {
-    get: (name: string) => name === 'workspaceRegistry'
-      ? {
-          create: async () => { throw new Error('the fixture never creates a workspace') },
-          list: () => [],
-          get: (id: string) => id === EDITOR_WORKSPACE_ID ? { path: cwd } : undefined,
-        }
-      : undefined,
+function workspacePort(cwd: string): HostFilePort {
+  const runtime = createPiTuiHostFileReferenceRuntime({
+    agentFor: () => undefined,
+    official: () => undefined,
+    fdPath: null,
+    workspaces: () => ({ get: (id: string) => id === EDITOR_WORKSPACE_ID ? { path: cwd } : undefined }),
   })
+  const generation = { id: 1 }
+  return new RemoteHostFilePort(
+    {
+      list: async (sessionId, query, signal) => ({ ok: true, value: await runtime.list(sessionId, query, signal ?? new AbortController().signal) }),
+      listWorkspace: async (workspaceId, query, signal) => ({ ok: true, value: await runtime.listWorkspace(workspaceId, query, signal ?? new AbortController().signal) }),
+    },
+    { getSnapshot: () => generation, subscribe: () => () => {} },
+  )
 }
 
 function workspaceScope(): HostFileScope {

@@ -312,9 +312,10 @@ test('the Host-only overlay declares the official Host service rows and only ENA
   // B1 rows unchanged.
   assert.equal(row('split-host-connection').name, '@deepseek-ai/dsh-client-connection')
   assert.deepEqual(row('split-host-api-remotes').inject, ['typertGateway', 'connection'])
-  // TUI/Client-UI rows are disabled by declaration.
+  // Retired Direct TUI/Client-UI rows are absent from both bundle and overlay.
   for (const id of ['tui-app', 'pi-tui-extension-host', 'pi-tui-builtins']) {
-    assert.equal(row(id).disabled, true, `${id} must stay disabled`)
+    assert.equal(BUNDLE_ROWS.some(candidate => candidate.id === id), false, `${id} must be absent from bundle`)
+    assert.equal(OVERLAY_ROWS.some(candidate => candidate.id === id), false, `${id} must be absent from overlay`)
   }
   // The two B1 rows, seven official service rows and the enable-only runtime row.
   assert.equal(OVERLAY_ROWS.filter(candidate => candidate.id.startsWith('split-host-')).length, 10,
@@ -676,8 +677,7 @@ function assertWebOwnerDedupe(
     assert.equal(owners[0].id, id, `the "${pkg}" authority must stay on the enabled "${id}" row`)
   }
   for (const direct of DIRECT_SCHEDULE_PREREQUISITE_IDS) {
-    assert.equal(composed.some(row => row.id === direct), true, `the bundle keeps the "${direct}" declaration`)
-    assert.equal(overlayDisabled.has(direct), true, `the Host-only overlay must disable "${direct}"`)
+    assert.equal(composed.some(row => row.id === direct), false, `retired Direct row "${direct}" must not exist in composed graph`)
   }
   const overlayIds = overlayRows.map(candidate => candidate.id)
   assert.equal(new Set(overlayIds).size, overlayIds.length, 'the Host-only overlay must own exactly one row per id')

@@ -61,9 +61,6 @@ import {
   RemoteSessionWorkspaceFacts,
   type RemoteSessionFactsRemotes,
 } from '../../src/runtime/remote/session-workspace-facts-remote.ts'
-import { DirectSessionWorkspaceFacts } from '../../src/runtime/direct/session-workspace-facts-direct.ts'
-import { DirectSessionReader } from '../../src/runtime/direct/session-direct.ts'
-import { DirectSessionMarkdown } from '../../src/runtime/direct/session-markdown-direct.ts'
 import type { SessionWorkspaceFactsPort } from '../../src/runtime/session-workspace-facts-port.ts'
 import { createRemoteApplicationHostFixture, waitFor, testLifecycle } from '../support/remote-application-fixture.ts'
 import { createRemoteHostRuntime } from '../support/m3-inprocess/host-runtime.ts'
@@ -192,34 +189,7 @@ test('the exact Inspector read is cold, non-activating, retained-safe and reconn
     return ids.includes(X) && ids.includes(Y)
   })
 
-  // ── Direct cold read: exact, no retain, no activation, no migration ───────
-  // X is cold here, so this fixture needs no live-registry resolver; the cold
-  // stat/observation primitives are the SAME production owners the Direct
-  // backend injects.
-  const directReader = new DirectSessionReader(host.ctx, undefined, {
-    durableProjectionForSession: () => ({ lastUsed: null, next: null }),
-  })
-  const directMarkdown = new DirectSessionMarkdown(host.ctx)
-  const directFacts = new DirectSessionWorkspaceFacts(
-    host.ctx,
-    id => (host.ctx as any).agents.get(SessionId(id)),
-    id => (host.ctx as any).agents.get(SessionId(id)),
-    {
-      liveSession: id => directReader.inspectorLiveSession(id),
-      snapshot: (session, keys) => directReader.inspectorSnapshot(session, keys),
-      onProjectionChanged: listener => directReader.inspectorOnChanged(listener) ?? (() => {}),
-      stat: (id, signal) => directMarkdown.inspectorStat(id, signal),
-      observe: (id, signal) => directMarkdown.inspectorObservation(id, signal),
-    },
-  )
   const xRetainBefore = client.sessions.retainInfo(SessionId(X)).getSnapshot()
-  const directSource = directFacts.openInspector(X, () => {})
-  const directResult = await directSource.read(new AbortController().signal).finally(() => directSource.dispose())
-  assert.equal(directResult.kind, 'ready')
-  if (directResult.kind === 'ready') {
-    assert.deepEqual(directResult.data, expected,
-      'the Direct cold observation reads the SAME exact projection cut the Host registry held')
-  }
 
   // ── Remote cold read: ONE official unary, same detached DTO ───────────────
   const inspectorRpc: string[] = []

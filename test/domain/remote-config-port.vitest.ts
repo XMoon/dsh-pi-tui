@@ -19,7 +19,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'vitest'
 import { RemoteConfigPort } from '../../src/runtime/remote/config-remote.ts'
-import { DirectWebProviderConfig, type HostContextLike } from '../../src/runtime/direct/config-direct.ts'
 import type { ProviderCatalogEntry } from '../../src/domain/catalog/provider.ts'
 import { serializeTuiSettingsMutation, type ProviderProfileConfig, type TuiSettingsDoc } from '../../src/runtime/config-port.ts'
 import { UNPARSEABLE_WEB_OVERRIDE_URL } from '../../src/domain/web-provider-settings.ts'
@@ -2186,51 +2185,20 @@ test('a stale provider intent is refused after the Remote mirror already refresh
   assert.equal(state.namespaces.get(WEB_NS)?.value.searchProvider, 'custom-search')
 })
 
-test('invalid Remote Web candidates match Direct validation and never read or mutate the Host', async () => {
+test('invalid Remote Web candidates are rejected before reading or mutating the Host', async () => {
   const remote = createBackend()
-  const direct = new DirectWebProviderConfig({ get: (_name: string) => undefined } satisfies HostContextLike)
   // The invalid-value guards throw before the capture is consulted; the object
   // only satisfies the compile-time write contract.
   const dummyCapture = { authority: { generation: {}, webRevision: 0, apiRevision: 0 } } as WebProviderSettings
   for (const count of [0, 51, 2.5, Number.NaN]) {
-    let remoteMessage = ''
-    let directMessage = ''
-    await assert.rejects(remote.port.web.setSearchApiCount(count, dummyCapture), error => {
-      remoteMessage = (error as Error).message
-      return true
-    })
-    await assert.rejects(direct.setSearchApiCount(count, dummyCapture), error => {
-      directMessage = (error as Error).message
-      return true
-    })
-    assert.equal(remoteMessage, directMessage)
+    await assert.rejects(remote.port.web.setSearchApiCount(count, dummyCapture))
   }
-  // The billing mode is the official closed enum on BOTH backends, with the
-  // same refusal vocabulary and zero Host contact. The invalid values are cast
-  // through the enum type on purpose: the RUNTIME guard is the subject.
+  // The billing mode is the official closed enum, with zero Host contact.
+  // The invalid values are cast through the enum type on purpose: the RUNTIME
+  // guard is the subject.
   for (const mode of ['subscription', 'AUTO', 'api_key', ''] as readonly string[]) {
-    let remoteSearchMessage = ''
-    let remoteFetchMessage = ''
-    let directSearchMessage = ''
-    let directFetchMessage = ''
-    await assert.rejects(remote.port.web.setSearchBilling(mode as 'auto' | 'account' | 'api-key', dummyCapture), error => {
-      remoteSearchMessage = (error as Error).message
-      return true
-    })
-    await assert.rejects(remote.port.web.setFetchBilling(mode as 'auto' | 'account' | 'api-key', dummyCapture), error => {
-      remoteFetchMessage = (error as Error).message
-      return true
-    })
-    await assert.rejects(direct.setSearchBilling(mode as 'auto' | 'account' | 'api-key', dummyCapture), error => {
-      directSearchMessage = (error as Error).message
-      return true
-    })
-    await assert.rejects(direct.setFetchBilling(mode as 'auto' | 'account' | 'api-key', dummyCapture), error => {
-      directFetchMessage = (error as Error).message
-      return true
-    })
-    assert.equal(remoteSearchMessage, directSearchMessage)
-    assert.equal(remoteFetchMessage, directFetchMessage)
+    await assert.rejects(remote.port.web.setSearchBilling(mode as 'auto' | 'account' | 'api-key', dummyCapture))
+    await assert.rejects(remote.port.web.setFetchBilling(mode as 'auto' | 'account' | 'api-key', dummyCapture))
   }
   assert.equal(remote.state.describeCalls, 0)
   assert.deepEqual(remote.state.mutateCalls, [])
@@ -2458,16 +2426,14 @@ test('a queued Remote reset is refused when the deployment default moved before 
   assert.equal(state.namespaces.get(WEB_NS)?.base?.searchProvider, 'deepseek-official')
 })
 
-test('the three Remote scalar reads reject a malformed numeric revision', async () => {
+test('the Remote scalar reads reject a malformed numeric revision', async () => {
   const { port } = createBackend(current => {
     current.namespaces.set('pi-tui-visual-tools', { ns: 'pi-tui-visual-tools', value: { enabled: true }, revision: -1 })
     current.namespaces.set('pi-tui-web-preferences', { ns: 'pi-tui-web-preferences', value: { autoStart: false }, revision: -1 })
-    current.namespaces.set('tui-startup', { ns: 'tui-startup', value: { backend: 'direct' }, revision: -1 })
   })
   await port.describe()
   assert.equal(port.visualTools.read(), undefined)
   assert.equal(port.webStartupPreference.read(), undefined)
-  assert.equal(port.backendStartupPreference.read(), undefined)
 })
 
 // ── SUX-06A: Billing dependency and unrelated-namespace isolation ───────────

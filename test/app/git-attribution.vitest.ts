@@ -10,19 +10,20 @@
 
 import assert from 'node:assert/strict'
 import { test } from 'vitest'
-import { Context } from '@deepseek-ai/cordis'
 import {
   DEFAULT_GIT_ATTRIBUTION_MODE,
-  GIT_ATTRIBUTION_SECTION_NAME,
   parseGitAttributionMode,
   type GitAttributionState,
 } from '../../src/domain/communication/git-attribution.ts'
-import { installFocusPrompt, installGitAttributionPrompt, installProgressUpdatesPrompt, installResponseStylePrompt, type SystemPromptLike } from '../../src/app/direct/system-prompt.ts'
+import {
+  installFocusSection,
+  installGitAttributionSection,
+  installProgressUpdatesSection,
+  installResponseStyleSection,
+  liveDisplayTurnPolicy,
+  type SystemPromptLike,
+} from '../../src/app/agent/prompt-sections.ts'
 import type { DisplayState } from '../../src/domain/display/preset.ts'
-// The attribution state is a Direct-application internal concern: it is NOT part
-// of the public composeAgent() surface, so the composition regressions exercise
-// the internal owner directly.
-import { composeDirectAgent } from '../../src/app/direct/composition.ts'
 
 const OFFICIAL_TRAILER = 'Co-Authored-By: @xmoon76/dsh-pi-tui <dsh-pi-tui@xmoon.org>'
 
@@ -34,33 +35,6 @@ test('parser accepts only the exact values and defaults missing/invalid settings
   assert.equal(parseGitAttributionMode(undefined), 'off')
   assert.equal(parseGitAttributionMode('nope'), 'off')
   assert.equal(parseGitAttributionMode(42), 'off')
-})
-
-test('omitting the attribution state installs no section', async t => {
-  const ctx = new Context()
-  t.onTestFinished(async () => { await ctx.fiber.dispose() })
-  const display: DisplayState = { preset: 'full' }
-  const sections = new Map<string, Parameters<SystemPromptLike['section']>[0]>()
-  const composition = await composeDirectAgent(
-    ctx,
-    (agentCtx: Context) => {
-      ;(agentCtx as unknown as { get(name: string): unknown }).get = (name: string): unknown => {
-        if (name === 'systemPrompt') {
-          return {
-            section(section: Parameters<SystemPromptLike['section']>[0]) {
-              sections.set(section.name, section)
-              return () => { sections.delete(section.name) }
-            },
-          }
-        }
-        return undefined
-      }
-    },
-    undefined,
-    display,
-  )
-  composition.setup(ctx, {} as never)
-  assert.equal(sections.has(GIT_ATTRIBUTION_SECTION_NAME), false, 'no attribution section without the state')
 })
 
 test('one real SystemPrompt registration follows mode and model-route changes', async t => {
@@ -87,7 +61,7 @@ test('one real SystemPrompt registration follows mode and model-route changes', 
   systemPrompt.variable('provider', () => route.provider)
   systemPrompt.variable('model', () => route.model)
   const state: GitAttributionState = { mode: 'off' }
-  const dispose = installGitAttributionPrompt(systemPrompt as unknown as SystemPromptLike, state)
+  const dispose = installGitAttributionSection(systemPrompt as unknown as SystemPromptLike, liveDisplayTurnPolicy({ preset: 'full' }), () => state)
 
   const render = async (): Promise<string> => systemPrompt.assemble().then(renderPrompt)
 
@@ -147,11 +121,12 @@ test('the `minimal` preset contract: a COMPLETE persona suppresses every TUI pro
     })
     const display: DisplayState = { preset: displayPreset }
     const scopedPrompt = scoped.ctx.get('systemPrompt') as unknown as SystemPromptLike
-    installGitAttributionPrompt(scopedPrompt, { mode: 'product' })
-    installProgressUpdatesPrompt(scopedPrompt, display, { mode: 'frequent' })
-    installResponseStylePrompt(scopedPrompt, { style: 'concise' })
+    const turn = liveDisplayTurnPolicy(display)
+    installGitAttributionSection(scopedPrompt, turn, () => ({ mode: 'product' }))
+    installProgressUpdatesSection(scopedPrompt, turn, () => ({ mode: 'frequent' }))
+    installResponseStyleSection(scopedPrompt, turn, () => ({ style: 'concise' }))
     // Production composition installs Focus whenever a display state exists.
-    installFocusPrompt(scopedPrompt, display)
+    installFocusSection(scopedPrompt, turn)
     return renderPrompt(await systemPrompt.assemble({ scope: scopeKey }))
   }
   const MINIMAL_PERSONA = { prefix: 'You are a helpful software engineer assistant.', complete: true }

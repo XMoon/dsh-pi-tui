@@ -80,7 +80,6 @@ export function encodeLaunchEnvelope(startup: TuiDaemonClientStartup): string {
     version: 1,
     ...(startup.sessionLaunch === undefined ? {} : { sessionLaunch: startup.sessionLaunch }),
     ...(startup.presetId === undefined ? {} : { presetId: startup.presetId }),
-    ...(startup.backendSource === undefined ? {} : { backendSource: startup.backendSource }),
   })
 }
 

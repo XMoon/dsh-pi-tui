@@ -20,7 +20,7 @@ import {
   FOCUS_SECTION_NAME,
   FOCUS_SECTION_ORDER,
 } from '../../src/domain/communication/focus.ts'
-import { installDirectTuiSystemPromptSections } from '../../src/app/direct/system-prompt.ts'
+import { installFocusSection, liveDisplayTurnPolicy, type SystemPromptLike } from '../../src/app/agent/prompt-sections.ts'
 import { resolveDisplayPreset, type DisplayState } from '../../src/domain/display/preset.ts'
 import {
   FocusActivityComponent,
@@ -4118,21 +4118,28 @@ function fakeAgentCtx(sections: Array<{ name: string; order: number; text: strin
   }
 }
 
-test('the Direct system-prompt installer registers ONE dynamic Focus section with the TUI-private name', () => {
-  const sections: Array<{ name: string; order: number; text: string | (() => string); complete?: boolean }> = []
-  const agentCtx = fakeAgentCtx(sections)
+test('the Focus system-prompt installer registers ONE dynamic Focus section with the TUI-private name', () => {
+  const sections: Array<Parameters<SystemPromptLike['section']>[0]> = []
+  const systemPrompt: SystemPromptLike = {
+    section(section) {
+      sections.push(section)
+      return () => {
+        const index = sections.indexOf(section)
+        if (index !== -1) sections.splice(index, 1)
+      }
+    },
+  }
   const displayState: DisplayState = { preset: 'full' }
-  const disposers = installDirectTuiSystemPromptSections(agentCtx as never, { displayState })
-  const dispose = disposers[0]
+  const dispose = installFocusSection(systemPrompt, liveDisplayTurnPolicy(displayState))
   assert.ok(dispose !== undefined)
   assert.equal(sections.length, 1)
   assert.equal(sections[0]!.name, FOCUS_SECTION_NAME)
   assert.equal(sections[0]!.order, FOCUS_SECTION_ORDER)
   assert.equal(sections[0]!.complete, undefined, 'never a complete section')
   const text = sections[0]!.text
-  assert.equal(typeof text === 'function' ? text() : text, '', 'off → empty text')
+  assert.equal(typeof text === 'function' ? text(undefined) : text, '', 'off → empty text')
   displayState.preset = 'focus'
-  assert.equal(typeof text === 'function' ? text() : '', FOCUS_MODE_PROMPT, 'on → the exact instruction')
+  assert.equal(typeof text === 'function' ? text(undefined) : '', FOCUS_MODE_PROMPT, 'on → the exact instruction')
   const prompt = FOCUS_MODE_PROMPT.toLowerCase()
   assert.match(prompt, /self-contained/, 'questions must be self-contained')
   assert.match(prompt, /did not see hidden/, 'questions must account for hidden context')
@@ -4147,27 +4154,12 @@ test('the Direct system-prompt installer registers ONE dynamic Focus section wit
   )
   // The same registered section flips without re-registration.
   displayState.preset = 'compact'
-  assert.equal(typeof text === 'function' ? text() : '', '', 'reserved Compact must not enable the Focus prompt')
+  assert.equal(typeof text === 'function' ? text(undefined) : '', '', 'reserved Compact must not enable the Focus prompt')
   displayState.preset = 'full'
-  assert.equal(typeof text === 'function' ? text() : '', '', 'off again without re-registering')
+  assert.equal(typeof text === 'function' ? text(undefined) : '', '', 'off again without re-registering')
   assert.equal(sections.length, 1, 'no re-registration on toggles')
-  dispose?.()
+  dispose()
   assert.equal(sections.length, 0, 'the disposer removes the section')
-})
-
-test('the Direct system-prompt installer degrades gracefully when the service is missing', () => {
-  const disposers = installDirectTuiSystemPromptSections({ get: () => undefined } as never, { displayState: { preset: 'focus' } })
-  assert.deepEqual(disposers, [], 'no service → no section, no throw')
-})
-
-test('the Direct system-prompt installer tolerates a throwing Focus registration', () => {
-  const agentCtx = {
-    get: (name: string) => name === 'systemPrompt'
-      ? { section: () => { throw new Error('duplicate name') } }
-      : undefined,
-  }
-  const disposers = installDirectTuiSystemPromptSections(agentCtx as never, { displayState: { preset: 'focus' } })
-  assert.deepEqual(disposers, [])
 })
 
 // ── Collapsed Focus Action slot (post-F6 presentation-convergence addendum v2 §51) ────────

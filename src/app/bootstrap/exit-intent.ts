@@ -44,10 +44,8 @@ import {
 } from '../../domain/command/policy.ts'
 import {
   exitChoiceAsking,
-  exitChoiceHostStop,
   exitChoiceStopping,
   exitChoiceUnconfirmed,
-  exitChoiceVerifying,
   type ExitChoiceKind,
   type ExitChoiceModel,
   type ExitChoiceOption,
@@ -88,29 +86,6 @@ export interface ExitIntentFacts {
   }
   /** Whether a captured scope still pins the live owner AND its transport. */
   isScopeCurrent(scope: SessionScope, transportToken: unknown): boolean
-  /**
-   * M6 UX PR2: the SYNC local part of the whole-Host-stop eligibility — the
-   * process-lifetime transient daemon→direct intent, the daemon backend and
-   * the admin capability. It decides whether to intercept at all; the FRESH
-   * authoritative read runs in {@link hostStopEligible}.
-   */
-  hostStopIntentCurrent(): boolean
-  /**
-   * M6 UX PR2: the close-time freshness re-check — the config's current
-   * readiness. It never replaces the fresh read (hostStopEligible); it only
-   * prevents committing a verdict that a close-time invalidation made stale.
-   */
-  hostStopReadinessCurrent(): boolean
-  /**
-   * M6 UX PR2: whether THIS Client may ask, at exit, about stopping the old
-   * Profile Host. It re-reads the LIVE facts on every check: the process must
-   * still run the daemon backend, the process-lifetime transient
-   * daemon→direct conversion intent must still hold, and a FRESH authoritative
-   * Profile preference read (never a stale mirror snapshot) must still read
-   * `direct` with a ready configuration. It is a permission to ASK — never a
-   * command to stop. Async because the fresh read is a Host round-trip.
-   */
-  hostStopEligible(): Promise<boolean>
 }
 
 /** The narrow dependencies of the coordinator. */
@@ -120,12 +95,9 @@ export interface ExitIntentCoordinatorDeps {
   /**
    * The ONE final exit commit — the existing `createExitController.requestExit`.
    * `workStopped` is true ONLY after the captured owner's authoritative idle
-   * proof, and only that commit may print the stopped line. `hostStopRequested`
-   * is the ONE explicit whole-Host stop authorization (M6 UX PR2): the final
-   * exit root runs the admin stop after the terminal is restored; it is never
-   * set by an ordinary detach.
+   * proof, and only that commit may print the stopped line.
    */
-  readonly commit: (options: { readonly workStopped: boolean; readonly hostStopRequested?: boolean; readonly backendMigration?: true }) => void
+  readonly commit: (options: { readonly workStopped: boolean }) => void
   /** The mounted renderer's choice seam, or undefined before a mount. */
   readonly presenter: () => SurfaceExitChoiceSeam | undefined
   /**
@@ -155,7 +127,6 @@ export interface ExitIntentCoordinator {
 
 /** The frozen identity one open choice addresses. */
 interface CapturedChoice {
-  readonly backendMigration?: true
   readonly kind: ExitChoiceKind
   readonly backend: ExitBackendKind
   readonly scope: SessionScope
@@ -175,12 +146,6 @@ export function createExitIntentCoordinator(deps: ExitIntentCoordinatorDeps): Ex
   let captured: CapturedChoice | undefined
   /** The in-flight daemon Stop wait, if any (owned by the open choice). */
   let stopWait: AbortController | undefined
-  /**
-   * M6 UX PR2: the workStopped fact of the PR1 decision that led into the
-   * whole-Host stop confirm. The confirm itself commits nothing until the user
-   * chooses; `stay` drops it and the next exit re-decides from live facts.
-   */
-  let pendingHostStopWorkStopped = false
   /**
    * Monotonic identity of the LATEST exit operation/decision. Every request,
    * dismissal, stale retirement and dispose bumps it, so a close-time focus
@@ -220,7 +185,6 @@ export function createExitIntentCoordinator(deps: ExitIntentCoordinatorDeps): Ex
     stopWait = undefined
     open = undefined
     captured = undefined
-    pendingHostStopWorkStopped = false
   }
 
   /** Hide the open choice and return to the idle state. */
@@ -251,157 +215,12 @@ export function createExitIntentCoordinator(deps: ExitIntentCoordinatorDeps): Ex
    * Session owner. The newer operation always wins: an old confirmation never
    * exits a surface it no longer owns.
    */
-  const commitAfterClose = (identity: CapturedChoice, workStopped: boolean, epoch: number, hostStopRequested = false): void => {
+  const commitAfterClose = (identity: CapturedChoice, workStopped: boolean, epoch: number): void => {
     closeChoice()
-    // The close may synchronously restore another owner's focus and run
-    // callbacks that start (and even withdraw) a NEWER operation. Only the
-    // SAME operation epoch, still-current identity and a live coordinator may
-    // commit; a newer request/dismiss/retire/dispose always wins.
     if (disposed) return
     if (operationEpoch !== epoch) return
     if (!identityCurrent(identity)) return
-    // A Host-stop verdict must ALSO survive the close-time re-read: a close
-    // callback can change the local intent OR invalidate the config freshness,
-    // and an unproven transition must never execute the stop (the FRESH
-    // authoritative read already ran just before this commit; this catches a
-    // synchronous close-time revert).
-    if (hostStopRequested && (!deps.facts.hostStopIntentCurrent() || !deps.facts.hostStopReadinessCurrent())) {
-      safeDiag('info', 'host stop declined: the transition intent or config freshness is no longer current at commit')
-      deps.commit({ workStopped, ...(identity.backendMigration === true ? { backendMigration: true } : {}) })
-      return
-    }
-    deps.commit({
-      workStopped,
-      ...(hostStopRequested ? { hostStopRequested: true } : {}),
-      ...(identity.backendMigration === true ? { backendMigration: true } : {}),
-    })
-  }
-
-  /**
-   * M6 UX PR2: the non-repeatable verification wait. Runs ONE owned async
-   * fresh authoritative Backend read on the SAME seat/operation (no epoch
-   * bump), then commits. A failure/disconnect/rollover/abort degrades to the
-   * ordinary detach and never executes the Host stop. The verdict is captured
-   * for the final exit root; the OS stop itself runs only after the terminal
-   * restore.
-   */
-  const verifyThenAcceptStop = (identity: CapturedChoice, workStopped: boolean, epoch: number): void => {
-    if (disposed) return
-    // Publish the guard BEFORE painting: a synchronous Host-modal preemption in
-    // the update callback must not let the later read run as if still current.
-    const controller = new AbortController()
-    stopWait = controller
-    open = exitChoiceVerifying(select, dismiss)
-    presenter()?.open(open)
-    // The update callback may synchronously dismiss (a Host modal) and start a
-    // NEWER operation: abort this verification rather than read/commit for a
-    // decision the user already withdrew.
-    if (disposed || stopWait !== controller || operationEpoch !== epoch) {
-      if (stopWait === controller) stopWait = undefined
-      return
-    }
-    runOwned('exit intent host-stop verify', async () => {
-      let ok = false
-      try {
-        ok = await deps.facts.hostStopEligible()
-      } catch {
-        ok = false
-      }
-      // A newer operation or a dispose owns the seat now: this late settlement
-      // must NEVER touch it. Only clear/close the seat THIS wait still owns
-      // (RFL-011 regression guard).
-      if (disposed || stopWait !== controller || operationEpoch !== epoch) return
-      stopWait = undefined
-      if (!ok) {
-        safeDiag('info', 'host stop declined: the fresh authoritative Backend read did not confirm the transition')
-        commitAfterClose(identity, workStopped, epoch)
-        return
-      }
-      if (!identityCurrent(identity)) {
-        // The identity went stale while THIS wait still owns the seat: retire it
-        // cleanly rather than leave it locked.
-        closeChoice()
-        return
-      }
-      commitAfterClose(identity, workStopped, epoch, true)
-    }, {
-      diag: deps.diag,
-      onCancel: () => { if (stopWait === controller) stopWait = undefined },
-      onError: (error) => {
-        if (stopWait === controller) stopWait = undefined
-        safeDiag('error', 'host stop verification failed', { error: safeErrorMessage(error) })
-        if (!disposed && operationEpoch === epoch) commitAfterClose(identity, workStopped, epoch)
-      },
-    })
-  }
-
-  /**
-   * M6 UX PR2: verify BEFORE offering the whole-Host stop confirm. The
-   * non-repeatable verifying seat shows while the fresh authoritative read
-   * settles; only a confirmed transition opens the dangerous confirm, otherwise
-   * the exit commits the ordinary detach with zero Host management.
-   */
-  const verifyThenOpenHostStop = (
-    facts: ReturnType<ExitIntentFacts['capture']>,
-    backend: ExitBackendKind,
-    workStopped: boolean,
-    backendMigration?: true,
-  ): void => {
-    if (disposed) return
-    // Capture THIS operation's epoch and publish the guard BEFORE painting: a
-    // newer request/dismiss must win, and a synchronous Host-modal preemption in
-    // the update callback must not revive this withdrawn decision later.
-    const epoch = operationEpoch
-    const identity: CapturedChoice = { kind: 'daemon-host-stop', backend, scope: facts.scope, live: facts.live, transportToken: facts.transportToken, ...(backendMigration === true ? { backendMigration } : {}) }
-    const controller = new AbortController()
-    stopWait = controller
-    // Publish the captured identity BEFORE the seat is shown, so a scope or
-    // transport change during the pending read can retire this wait
-    // (retireIfStale) instead of leaving it locked forever.
-    captured = identity
-    open = exitChoiceVerifying(select, dismiss)
-    presenter()?.open(open)
-    // The update callback may synchronously dismiss (a Host modal) and start a
-    // NEWER operation: abort this verification rather than revive it.
-    if (disposed || stopWait !== controller || operationEpoch !== epoch) {
-      if (stopWait === controller) stopWait = undefined
-      return
-    }
-    runOwned('exit intent host-stop verify', async () => {
-      let ok = false
-      try {
-        ok = await deps.facts.hostStopEligible()
-      } catch {
-        ok = false
-      }
-      // The read settled. A newer operation or a dispose owns the seat now: its own
-      // seat is managed by it, so this late settlement must NEVER touch it. Only
-      // clear/close the seat THIS wait still owns (RFL-010 regression guard).
-      if (disposed || stopWait !== controller || operationEpoch !== epoch) return
-      stopWait = undefined
-      if (!ok) {
-        safeDiag('info', 'host stop declined: the fresh authoritative Backend read did not confirm the transition')
-        commitAfterClose(identity, workStopped, epoch)
-        return
-      }
-      if (!identityCurrent(identity)) {
-        // The identity went stale while THIS wait still owns the seat: retire it
-        // cleanly rather than leave it locked.
-        closeChoice()
-        return
-      }
-      // Still THIS operation: only a current, undismissed decision opens the
-      // confirm. This is the dangerous revival gate.
-      openHostStopChoice(facts, backend, workStopped, backendMigration)
-    }, {
-      diag: deps.diag,
-      onCancel: () => { if (stopWait === controller) stopWait = undefined },
-      onError: (error) => {
-        if (stopWait === controller) stopWait = undefined
-        safeDiag('error', 'host stop verification failed', { error: safeErrorMessage(error) })
-        if (!disposed && operationEpoch === epoch) commitAfterClose(identity, workStopped, epoch)
-      },
-    })
+    deps.commit({ workStopped })
   }
 
   /** Show the same-seat unconfirmed state; never a stopped claim. */
@@ -492,69 +311,29 @@ export function createExitIntentCoordinator(deps: ExitIntentCoordinatorDeps): Ex
       closeChoice()
       return
     }
-    // `stop-and-exit` runs the EXISTING Direct controller: its owned-session
-    // retirement is the only Direct cancel. Nothing is claimed as stopped here.
-    if (option === 'stop-and-exit' || option === 'exit-local') {
-      commitAfterClose(identity, false, epoch)
-      return
-    }
-    // M6 UX PR2: the whole-Host stop confirm. `Leave` is the ordinary PR1
-    // Client detach (zero Host management), `Stop` is the ONE explicit
-    // Profile-management authorization handed to the final exit root — the
-    // admin stop runs only after the terminal is restored, and never twice.
-    if (option === 'leave-host-and-exit') {
-      commitAfterClose(identity, pendingHostStopWorkStopped, epoch)
-      return
-    }
-    if (option === 'stop-host-and-exit') {
-      // The verdict is only valid after a FRESH authoritative Backend read
-      // confirms the daemon→direct transition. A revert by another Client, a
-      // stale/unknown configuration or a Direct re-read must NOT execute the
-      // Host stop: the exit degrades to the ordinary detach (plan §3.3 — never
-      // treat unknown as verified). The check runs on the SAME seat/operation
-      // with a non-repeatable verifying state.
-      verifyThenAcceptStop(identity, pendingHostStopWorkStopped, epoch)
-      return
-    }
     if (option === 'keep-and-disconnect' || option === 'disconnect-without-stop') {
-      if (interceptHostStopConfirm(identity, facts, false, epoch)) return
       commitAfterClose(identity, false, epoch)
       return
     }
     if (option === 'stop-and-disconnect') {
       const kind = identity.kind
       if (kind !== 'daemon-busy') {
-        // Defensive: an option never offered by this family. Retire untouched.
         closeChoice()
         return
       }
       if (facts.activity === 'idle') {
-        // The exact owner became idle by itself: the SAME captured identity is
-        // already proven current above, so detach without sending a cancel.
-        // A running user shell is not proven by the Agent waiter: no stopped claim.
-        if (interceptHostStopConfirm(identity, facts, !facts.shellRunning, epoch)) return
         commitAfterClose(identity, !facts.shellRunning, epoch)
         return
       }
       if (facts.activity === 'unknown') {
-        // The running state became unobservable between open and confirm: the
-        // captured choice is invalid, and no Stop can be proven. Retire it.
         safeDiag('info', 'exit choice retired: the running state became unobservable')
         closeChoice()
         return
       }
       if (identity.live === undefined) {
-        // No live Session remains: nothing to stop; detach without a cancel.
-        if (interceptHostStopConfirm(identity, facts, false, epoch)) return
         commitAfterClose(identity, false, epoch)
         return
       }
-      // The WHOLE async Stop task (both presenter calls and the exact-owner
-      // operation) is one owned task. The task's own AbortSignal + typed
-      // outcomes express legitimate cancellation; a THROWN cancellation-shaped
-      // error is not a business cancellation of the decision, so BOTH terminal
-      // routes settle through the same controller fence. An old task can only
-      // record diagnostics, never rewrite a newer choice or clear its wait.
       const controller = new AbortController()
       stopWait = controller
       runOwned('exit intent stop', () => runStop(identity, epoch, controller), {
@@ -569,102 +348,26 @@ export function createExitIntentCoordinator(deps: ExitIntentCoordinatorDeps): Ex
     safeDiag('error', 'exit choice received an unsupported option', { option })
   }
 
-  /**
-   * M6 UX PR2: the ONE post-decision gate. Before ANY PR1 commit that leaves
-   * the daemon Client, check the transient conversion intent against the LIVE
-   * Profile facts; when it holds, replace the direct commit with the whole-Host
-   * stop confirm (which itself commits nothing until the user chooses). The
-   * epoch of this confirmation is the NEW choice's epoch, so the old
-   * confirmation can never commit behind it. Returns true when the confirm
-   * took over; the caller must NOT commit.
-   */
-  const interceptHostStopConfirm = (
-    identity: CapturedChoice,
-    facts: ReturnType<ExitIntentFacts['capture']>,
-    workStopped: boolean,
-    _epoch: number,
-  ): boolean => {
-    // Only a daemon Client has an old shared Host to ask about; a Direct exit
-    // always commits directly even if a stale intent somehow lingers. The
-    // cheap SYNC intent check decides whether to intercept at all; the FRESH
-    // authoritative read runs in verifyThenOpenHostStop before the option is
-    // ever shown.
-    if (identity.backend !== 'daemon') return false
-    if (!deps.facts.hostStopIntentCurrent()) return false
-    // The SAME identity, revalidated live; the confirm is a NEW operation.
-    if (facts.shellRunning && open?.shellRunning !== true) {
-      // A user shell reminder must be seen before the dangerous confirm too;
-      // refresh the SAME phase with the reminder and let the next confirmation
-      // reach this gate again.
-      open = exitChoiceAsking(identity.kind, select, dismiss, true)
-      presenter()?.update(open)
-      return true
-    }
-    verifyThenOpenHostStop(facts, identity.backend, workStopped, identity.backendMigration)
-    return true
-  }
-
   /** Present the ONE asking-phase choice for one captured identity. */
   const openChoice = (
     kind: ExitChoiceKind,
     facts: ReturnType<ExitIntentFacts['capture']>,
     backend: ExitBackendKind,
-    backendMigration?: true,
   ): void => {
     const seam = presenter()
     if (seam === undefined) {
-      // Fail closed: a composition without a mounted choice surface must never
-      // degrade a dangerous choice into an immediate exit or an implicit Stay
-      // claim. Nothing is committed and nothing is written.
       safeDiag('error', 'exit intent requires a choice but no surface is mounted')
       return
     }
-    // A new choice is a NEWER operation: any earlier confirmation still
-    // unwinding can no longer commit after it.
     operationEpoch += 1
     captured = {
       kind,
-      ...(backendMigration === true ? { backendMigration } : {}),
       backend,
       scope: facts.scope,
       live: facts.live,
       transportToken: facts.transportToken,
     }
     open = exitChoiceAsking(kind, select, dismiss, facts.shellRunning)
-    seam.open(open)
-  }
-
-  /**
-   * M6 UX PR2: present the ONE whole-Host stop confirm. It is a NEW operation
-   * over the SAME captured identity: the epoch bump fences any earlier
-   * confirmation, and the choice itself performs ZERO Host management on open.
-   * `pendingHostStopWorkStopped` carries the PR1 decision's proof forward so
-   * the final commit keeps its truthful wording.
-   */
-  const openHostStopChoice = (
-    facts: ReturnType<ExitIntentFacts['capture']>,
-    backend: ExitBackendKind,
-    workStopped: boolean,
-    backendMigration?: true,
-  ): void => {
-    const seam = presenter()
-    if (seam === undefined) {
-      // Fail closed exactly like the PR1 choice: with no surface the exit is
-      // NOT committed and NOTHING is stopped.
-      safeDiag('error', 'exit intent requires the host-stop choice but no surface is mounted')
-      return
-    }
-    operationEpoch += 1
-    pendingHostStopWorkStopped = workStopped
-    captured = {
-      kind: 'daemon-host-stop',
-      ...(backendMigration === true ? { backendMigration } : {}),
-      backend,
-      scope: facts.scope,
-      live: facts.live,
-      transportToken: facts.transportToken,
-    }
-    open = exitChoiceHostStop(select, dismiss, facts.shellRunning)
     seam.open(open)
   }
 
@@ -700,7 +403,6 @@ export function createExitIntentCoordinator(deps: ExitIntentCoordinatorDeps): Ex
       // The Agent idle proof does not prove a Client-owned shell finished; the
       // stopped line is withheld while a shell is still running.
       const workStopped = !deps.facts.capture().shellRunning
-      if (interceptHostStopConfirm(identity, deps.facts.capture(), workStopped, epoch)) return
       commitAfterClose(identity, workStopped, epoch)
       return
     }
@@ -721,30 +423,15 @@ export function createExitIntentCoordinator(deps: ExitIntentCoordinatorDeps): Ex
       activity: facts.activity,
       entry,
     })
-    const backendMigration = entry === 'backend-migration' ? true : undefined
     switch (decision) {
-      case 'direct-exit':
-      case 'client-detach': {
-        // M6 UX PR2: the ONE post-decision confirm. Only a daemon Client that
-        // earned the transient daemon→direct conversion intent is asked about
-        // the old Host, and only after a FRESH authoritative Backend read
-        // confirms it; every ordinary exit/detach commits directly and never
-        // stops a Host. A Direct exit always commits directly.
-        if (backend === 'daemon' && deps.facts.hostStopIntentCurrent()) {
-          verifyThenOpenHostStop(facts, backend, false, backendMigration)
-          return
-        }
-        deps.commit({ workStopped: false, ...(backendMigration === true ? { backendMigration } : {}) })
+      case 'client-detach':
+        deps.commit({ workStopped: false })
         return
-      }
       case 'show-daemon-choice':
-        openChoice('daemon-busy', facts, backend, backendMigration)
-        return
-      case 'show-direct-choice':
-        openChoice('direct-busy', facts, backend, backendMigration)
+        openChoice('daemon-busy', facts, backend)
         return
       case 'show-unknown-choice':
-        openChoice(backend === 'daemon' ? 'daemon-unknown' : 'direct-unknown', facts, backend, backendMigration)
+        openChoice('daemon-unknown', facts, backend)
         return
     }
   }

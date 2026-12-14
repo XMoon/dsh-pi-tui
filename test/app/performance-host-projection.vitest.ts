@@ -480,13 +480,11 @@ test('checkpoint plus tail replay equals the full recompute, and a version misma
 
 // ── the shipped composition rows ──────────────────────────────────────────
 
-test('the shipped Direct row registers the Host exactly once and the runner waits for its gate', () => {
+test('the shipped bundle row registers the performance Host projection exactly once', () => {
   const patch = readFileSync(new URL('../../cordis.patch.yml', import.meta.url), 'utf8')
   assert.match(patch, /- id: pi-tui-performance-host\r?\n\s+name: '@xmoon76\/dsh-pi-tui\/performance-host'\r?\n\s+inject: \[tuiStartup, sessionProjections\]/)
-  // One Host Context registers the key once: no second Direct row.
+  // One Host Context registers the key once: no second declaration.
   assert.equal((patch.match(/- id: pi-tui-performance-host\b/g) ?? []).length, 1)
-  // The runner must not mount without its performance authority.
-  assert.match(patch, /inject: \[tuiStartup, piTuiExtensions, authorization, workspaceRegistry, pluginManager, jobController, piTuiPerformanceReady, deepseekAccount, webServer\]/)
 })
 
 test('the readiness gate is published only after the unit registers', async (t) => {

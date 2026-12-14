@@ -26,9 +26,7 @@ import { TuiApp } from '../../src/tui-app.ts'
 import { DraftImageStore } from '../../src/client/media/image/draft-store.ts'
 import { VirtualTerminal } from '../support/virtual-terminal.ts'
 import { sessionScopeFacts } from '../support/session-scope-facts.ts'
-import { DirectCatalogPort } from '../../src/runtime/direct/catalog-direct.ts'
-import { DirectConfigPort } from '../../src/runtime/direct/config-direct.ts'
-import { DirectHostFilePort } from '../../src/runtime/direct/host-file-direct.ts'
+import { settingsDirectPageConfig } from '../support/settings-direct-page-stubs.ts'
 import { registerTuiCommandsWithDirectSeams } from '../support/register-tui-commands.ts'
 import { SettingsRegistry } from '../../src/extension/internal/settings-registry.ts'
 import { ThemeRegistry } from '../../src/extension/internal/theme-registry.ts'
@@ -134,6 +132,7 @@ function setup(options: { busyEnter?: string; localShellSandbox?: string; extens
     app,
     diag: createDiag({ filePath: undefined, stderrLevel: 'off' }),
         ...sessionScopeFacts(() => undefined, () => 0),
+    backendKind: 'remote',
         sessionPolicy: unconfiguredSessionPolicyPort(),
         sessionMarkdown: { read: async () => ({ kind: 'unavailable' }) },
         policy: unconfiguredPolicyObservation(),
@@ -155,11 +154,11 @@ function setup(options: { busyEnter?: string; localShellSandbox?: string; extens
       turnOutline: () => undefined,
       sessionStatus: () => undefined,
     },
-    catalog: new DirectCatalogPort(ctx as never, () => undefined),
-    config: new DirectConfigPort(ctx as never, undefined, () => undefined),
+    catalog: { models: { available: () => false }, presets: { available: () => false }, skills: { list: async () => ({ skills: [], complete: true }) } } as never,
+    config: settingsDirectPageConfig({ configReadiness: () => 'ready' as const, permissions: { presetNames: () => [], defaultPreset: () => undefined, approvalOverrideOf: () => undefined }, footerCustomItems: { get: () => ({ items: [], invalidCount: 0, userCommandItemActivationIds: new Set(), userCommandItemFallbackActivationIds: new Set() }), rawForPersistence: () => ({ kind: 'available' as const, value: undefined }) } }) as never,
     commandRegistry: ctx.get('commands') as import('../../src/commands.ts').CommandRegistryLike | undefined,
     clientCommands: createClientCommandRegistry(parseCommand),
-    hostFile: new DirectHostFilePort(() => undefined),
+    hostFile: { listReferences: async () => ({ kind: 'unavailable' as const, reason: 'no workspace' }), resolveReference: async () => ({ kind: 'unavailable' as const, reason: 'no workspace' }), canonicalizeMentions: async (_scope: unknown, text: string) => text },
     hostShellCompletion: { pathAuthority: 'client', pathLiteralDialect: 'bash', complete: async () => ({ kind: 'ok', candidates: [] }) },
     interaction: {
       questions: {
@@ -184,7 +183,7 @@ function setup(options: { busyEnter?: string; localShellSandbox?: string; extens
     copyToClipboard: async () => true,
     imageLimits: () => undefined,
     insertIntoEditor: () => {},
-    prepareDraftMessage: async (text) => ({ role: 'user', id: `u:${text}`, content: [{ type: 'text', text }], source: { kind: 'user' } }) as never,
+    prepareTransportMessage: async (text: string) => ({ role: 'user', id: `u:${text}`, content: [{ type: 'text', text }], source: { kind: 'user' } }),
     signal: new AbortController().signal,
     switchSession: async () => undefined,
     transitionTo: async <T>(steps: { target?: { id: string; header?: { cwd?: string } }; prepare?: () => Promise<void> | void; create: () => Promise<T> }) => {
@@ -202,7 +201,6 @@ function setup(options: { busyEnter?: string; localShellSandbox?: string; extens
     reconcileDefaultIntent: () => {},
     sessionBlank: () => undefined,
     refreshStatus: () => {},
-    progressUpdatesState: { mode: 'milestones' }, responseStyleState: { style: 'default' }, gitAttributionState: { mode: 'off' },
     displayPreset: () => 'full' as const, setDisplayPreset: () => ({ kind: 'unchanged' as const, preset: 'full' as const }),
     setNotificationMode: () => {}, currentNotificationMode: () => 'unfocused', currentNotificationMethod: () => 'auto',
     setTerminalProgressMode: () => {}, setNotificationMethod: () => {},
@@ -221,10 +219,17 @@ function setup(options: { busyEnter?: string; localShellSandbox?: string; extens
     extensions: (options.extensions ?? { themes: new ThemeRegistry(), settings: new SettingsRegistry() }) as never,
     exit: () => {},
   }
-  const installed = registerTuiCommandsWithDirectSeams(runner)
+  const installed = registerTuiCommands(runner, undefined, {
+    listGlobalCommands: () => commands.service.list().map(def => ({
+      name: def.name,
+      description: def.description ?? '',
+      ...(def.definitionId === undefined ? {} : { definitionId: def.definitionId }),
+      ...(def.input === undefined ? {} : { input: def.input }),
+    })),
+  })
   // Run ANY registered command (`/settings` and the host-claim cases use it).
   const runCommand = async (name: string, rawInput = ''): Promise<unknown> => {
-    const found = commands.defs.find(entry => entry.name === name)
+    const found = runner.clientCommands.get(name) ?? commands.defs.find(entry => entry.name === name)
     assert.ok(found?.handler !== undefined, `${name} handler missing`)
     return (found!.handler as (inv: { commandId: string; agent: never; rawInput: string; signal: AbortSignal }) => unknown)({
       commandId: CommandId('cmd-test-1'),
@@ -237,38 +242,8 @@ function setup(options: { busyEnter?: string; localShellSandbox?: string; extens
     await vt.waitForRender()
     return vt.getViewport().join('\n')
   }
-  return { vt, app, ctx, runCommand, view, settings, installed, commands, registered: commands.defs.map(def => def.name) }
+  return { vt, app, ctx, runCommand, view, settings, installed, commands, registered: runner.clientCommands.list().map(def => def.name) }
 }
-
-test('only the winner stamped with THIS surface\'s mirror id is subtracted', () => {
-  const t = setup()
-  try {
-    // The Direct compatibility mirror for /status carries the stamped
-    // provenance id and is therefore NOT Host origin.
-    const mirror = t.commands.defs.find(def => def.name === 'status')
-    assert.ok(mirror?.definitionId !== undefined,
-      'the Direct Host mirror carries the stamped provenance id')
-    assert.equal(t.installed.hostCatalogResolves('status'), false,
-      'a mirrored name is not Host origin')
-    assert.equal(t.installed.hostOriginClaimOf({ name: 'status' }), undefined,
-      'no Host-origin line claim for a mirrored name')
-    // A GENUINE Host command now takes the same name (its own identity — no
-    // stamped id). The effective winner is genuine Host authority: a
-    // name-based subtraction would have wrongly removed it (the R6-1 bug).
-    t.commands.defs.push({
-      name: 'status',
-      handler: () => ({ kind: 'success' }),
-      input: { hint: '<x>', attachments: true },
-    })
-    t.ctx.emit('commands/change')
-    assert.equal(t.installed.hostCatalogResolves('status'), true,
-      'the genuine Host winner IS Host origin — a name alone never subtracts it')
-    assert.deepEqual(t.installed.hostOriginClaimOf({ name: 'status' }), { claimed: true, attachments: true },
-      'the origin claim reads the WINNING Host descriptor, never the mirror underneath')
-  } finally {
-    t.app.stop()
-  }
-})
 
 test('the sessionless origin derives from the PURE Host view; the advertised union may differ', () => {
   const t = setup()

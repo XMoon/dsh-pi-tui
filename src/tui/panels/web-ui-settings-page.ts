@@ -333,17 +333,10 @@ export class WebUiSettingsPage implements EmbeddedSpecialistPage {
     this.intents = intents
     this.preferenceReadiness = intents.configReadiness()
     this.preference = intents.readPreference()
-    if (intents.backendKind === 'direct') {
-      // The Direct process owns no Split Host Web frontend: state the real
-      // missing capability and never read a fake Host.
-      this.host = { kind: 'split-host-only' }
-      this.phase = 'ready'
-    } else {
-      this.host = { kind: 'checking' }
-      this.phase = 'loading'
-    }
+    this.host = { kind: 'checking' }
+    this.phase = 'loading'
     this.unsubscribe = intents.subscribeGeneration(() => { this.onGenerationChanged() })
-    if (this.host.kind === 'checking') this.startStatusRead()
+    this.startStatusRead()
   }
 
   get focused(): boolean { return this._focused }

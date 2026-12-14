@@ -12,44 +12,19 @@ Host at logon and never supervises or restarts it. The same independent Host,
 management commands and official Web frontend work as on Linux/macOS, and ACP
 uses the same profile-scoped local endpoint (a native Windows Named Pipe).
 
-## Select a backend
+## Daemon-only runtime
 
-Daemon is the default on Linux, macOS and Windows. An explicit saved Direct
-preference still takes precedence over that default. To recover or use Direct
-without changing the saved preference (POSIX command prefix, one invocation):
+Daemon is the sole runtime mode on Linux, macOS and Windows. The former
+in-process Direct backend has been removed:
 
-~~~sh
-DSH_PI_TUI_BACKEND=direct dsh --profile pi-tui
-~~~
-
-PowerShell:
-
-~~~powershell
-$env:DSH_PI_TUI_BACKEND='direct'; dsh --profile pi-tui
-~~~
-
-The PowerShell assignment persists in the current shell after dsh exits.
-To return to the Profile setting or default, run
-`Remove-Item Env:DSH_PI_TUI_BACKEND` or close that shell.
-
-Alternatively, set **/settings → Host → Backend** to `daemon`
-and start a new TUI. This stored setting applies on the next launch only;
-it does not change the backend of a Client already running. A
-`DSH_PI_TUI_BACKEND` override in the launch environment has precedence over the Profile setting and
-does not write it back.
-
-A normal eligible cold launch offers a small runtime Overlay on the main
-surface for an unfinished default/inherited Daemon or Direct choice.
-Existing explicit Daemon users with pending progress are not prompted;
-neither are environment-override launches or completed choices.
-Choose Later to continue without saving, or use
-**/settings → Host → Backend → Continue onboarding** when available.
-A different runtime is saved for the next launch and requests the normal
-exit flow; it never hot-switches. Explicitly confirming Daemon offers
-optional service setup, resumed at the next eligible launch if unfinished.
-Keep Direct completes the migration reminder. Ordinary Daemon Setup remains
-available separately; no service is required. Direct is planned for
-retirement and may be removed in the next release.
+- `DSH_PI_TUI_BACKEND=direct` fails closed with `retired-backend` and never
+  falls back.
+- `DSH_PI_TUI_BACKEND=daemon` (or unset) launches in Daemon mode.
+- Legacy Profile `tui-startup.backend: direct` entries are ignored and launch
+  in Daemon mode without prompting.
+- **/settings → Host** exposes the non-editable **Daemon setup** entry for
+  optional OS service installation (`daemon install` / `daemon uninstall` /
+  `daemon enable` / `daemon disable`); no service is required to run.
 
 Daemon mode requires a real interactive TTY on every supported platform. A
 supported daemon launch authenticates or starts the Profile's one Host as

@@ -248,7 +248,7 @@ function setupProof(options: ProofOptions): SinkHarness {
     isSessionScopeCurrent: (scope: never) => ownershipCore.isSessionScopeCurrent(scope),
     sessionReader,
     forceContextMeasurementResult: forceResult,
-    backendKind: 'direct' as const,
+    backendKind: 'remote' as const,
     subscribeSessionScopeInvalidation: (listener: () => void) => {
       fireInvalidation = listener
       return () => {}
@@ -275,11 +275,6 @@ function setupProof(options: ProofOptions): SinkHarness {
       webStartupPreference: {
         read: () => ({ autoStart: false, revision: 1, userOverridden: false }),
         setAutoStart: async (_value: boolean, _revision: number, _generation: object) => ({ kind: 'accepted' as const }),
-      },
-      backendStartupPreference: {
-        read: () => ({ backend: 'direct' as const, revision: 1, userOverridden: false }),
-        readFresh: async () => undefined,
-        setBackend: async (_value: 'direct' | 'daemon', _revision: number, _generation: object) => ({ kind: 'accepted' as const }),
       },
       acpStartupPreference: {
         read: () => ({ autoStart: false, revision: 1, userOverridden: false, generation: ACP_STARTUP_PREFERENCE_GENERATION }),
@@ -385,7 +380,7 @@ function setupProof(options: ProofOptions): SinkHarness {
   }
 }
 
-test('Direct About copies the captured whole-session statistics and context report', async () => {
+test('About copies the captured whole-session statistics and context report', async () => {
   const h = setupProof({
     session: 'proof-sess-1',
     stats: { turns: 7, llmMs: 91_500, tokens: { input: 1000, output: 200, cacheRead: 300, cacheWrite: 0, cacheHitPct: 23.1 } },

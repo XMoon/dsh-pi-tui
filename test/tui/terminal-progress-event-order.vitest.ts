@@ -54,8 +54,6 @@ import type { SurfaceEventRoutingSource } from '../../src/app/surface/event-rout
 import { PendingSubmissions, type DirectPendingSubmissionEvent } from '../../src/app/submission/pending-submission.ts'
 import { DirectSubmissionPresentation } from '../../src/app/submission/presentation.ts'
 import { queueTextOf as queueTextOfProduction } from '../../src/app/surface/pending-presentation.ts'
-import { DirectPendingInputReader } from '../../src/runtime/direct/pending-input-reader-direct.ts'
-import { DirectSessionWriter } from '../../src/runtime/direct/session-writer-direct.ts'
 import type { TranscriptFolder } from '../../src/domain/transcript/folder.ts'
 import { TranscriptWindowController } from '../../src/domain/transcript/window.ts'
 import { createPluginManagerWorkspacePanel } from '../../src/tui/plugin-manager/workspace.ts'
@@ -272,7 +270,31 @@ async function createProbe(
   // presentation source — the same composition production mounts.
   const pending = new PendingSubmissions()
   const submissionPresentation = new DirectSubmissionPresentation(pending)
-  const pendingReader = new DirectPendingInputReader(() => agent)
+  const pendingReader = {
+    snapshot: () => ({
+      running: agent.status === 'running',
+      items: [
+        ...agent.inbox.nextStep.map((entry: unknown) => {
+          const item = entry as { id?: unknown; message?: { content?: readonly unknown[]; source?: { rpcId?: unknown } } }
+          return {
+            id: String(item.id ?? ''),
+            placement: 'steering' as const,
+            content: item.message?.content ?? [],
+            ...(typeof item.message?.source?.rpcId === 'string' ? { rpcId: item.message.source.rpcId } : {}),
+          }
+        }),
+        ...agent.inbox.nextTurn.map((entry: unknown) => {
+          const item = entry as { id?: unknown; message?: { content?: readonly unknown[]; source?: { rpcId?: unknown } } }
+          return {
+            id: String(item.id ?? ''),
+            placement: 'queued' as const,
+            content: item.message?.content ?? [],
+            ...(typeof item.message?.source?.rpcId === 'string' ? { rpcId: item.message.source.rpcId } : {}),
+          }
+        }),
+      ],
+    }),
+  }
 
   const vt = new VirtualTerminal(100, 30)
   const programWrites: string[] = []
@@ -309,7 +331,7 @@ async function createProbe(
     mainFolder: () => emptyFolder,
     viewedChildFolder: () => emptyFolder,
     pendingSubjectId: (): string => MAIN,
-    pendingSnapshot: (sessionId: string) => pendingReader.snapshot(sessionId),
+    pendingSnapshot: (_sessionId: string) => pendingReader.snapshot(),
     submissionEchoes: (sessionId: string | undefined) => submissionPresentation.snapshot(sessionId),
     queueTextOf: (content: readonly unknown[]) => queueTextOfProduction(content as never),
     exitView: () => {},
@@ -409,13 +431,9 @@ async function createProbe(
       const message = agent.inbox.nextTurn.find(candidate =>
         (candidate.source as { readonly rpcId?: unknown } | undefined)?.rpcId === requestId)
       if (message === undefined) throw new Error(`no queued occurrence for "${requestId}"`)
-      // The REAL Direct adapter: `inbox.remove` then `agent.steer`, two Host
-      // Inbox mutations — the producer sequence the ledger must survive.
-      const writer = new DirectSessionWriter(
-        { get: () => ({ retirePrompt: () => {} }) } as never,
-        sessionId => sessionId === MAIN ? agent : undefined,
-      )
-      return writer.updateQueue(MAIN, message.id, { kind: 'steer' })
+      agent.inbox.remove(message.id)
+      agent.steer(message)
+      return { kind: 'committed' as const, value: undefined }
     },
     followupIdentified: (requestId, text) => {
       agent.followup(createUserMessage({

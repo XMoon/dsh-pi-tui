@@ -5,7 +5,6 @@ import { ownerFile } from '../support/owner-modules.ts'
 
 test('composition connectors preserve live writer, viewer and nested child identity', () => {
   const root = compositionFile('src/app/bootstrap.ts')
-  assert.match(root, /getViewedQueueAgent: \(\) => viewerRef\?\.viewedQueueAuthority\(\)/u)
   assert.match(root, /viewer\.enterView\(childId, label, mode, parentSessionId, activity, depth\)/u)
   assert.ok(root.includes('submission.withWriterSection(task)'))
   assert.ok(root.includes('submission.withShellWriterSection(scope, task)'))

@@ -118,12 +118,6 @@ function instrumentAggregate(
     observed.push('retirement-settled')
     return report
   }
-  const originalRetireParked = retirement.retireParked.bind(retirement)
-  retirement.retireParked = async () => {
-    const report = await originalRetireParked()
-    observed.push('retirement-settled')
-    return report
-  }
   return { transport: observeTransportDisposal(aggregate, observed) }
 }
 

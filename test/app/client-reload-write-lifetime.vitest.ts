@@ -170,14 +170,11 @@ function startHarness(): Harness {
     },
     session: {
       ensureSession: async () => {},
-      beginCommandSettlement: () => {},
-      abortCommandSettlement: () => {},
-      settleCommandSettlement: () => {},
       trackSettlementWork: () => {},
     },
     submissionRuntime,
     command: command as unknown as SubmissionControllerDeps<AgentLike>['command'],
-    commandPlane: { available: () => true, execute: async () => undefined, findHandler: () => undefined },
+    commandPlane: { available: () => true, execute: async () => undefined },
     backendKind: 'remote',
     backend: {
       hostFile: { canonicalizeMentions: async (_scope: unknown, text: string) => text } as never,
@@ -577,14 +574,11 @@ function startShellHarness(composerOverride?: unknown): ShellHarness {
     },
     session: {
       ensureSession: () => ensureGate ?? Promise.resolve(),
-      beginCommandSettlement: () => {},
-      abortCommandSettlement: () => {},
-      settleCommandSettlement: () => {},
       trackSettlementWork: () => {},
     },
     submissionRuntime,
     command: command as unknown as SubmissionControllerDeps<AgentLike>['command'],
-    commandPlane: { available: () => true, execute: async () => undefined, findHandler: () => undefined },
+    commandPlane: { available: () => true, execute: async () => undefined },
     backendKind: 'remote',
     backend: {
       hostFile: { canonicalizeMentions: async (_scope: unknown, text: string) => text } as never,

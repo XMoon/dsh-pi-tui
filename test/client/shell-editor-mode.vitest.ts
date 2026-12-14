@@ -25,23 +25,28 @@ import { createDiag } from '../../src/runtime/process/diagnostics.ts'
 import { resetCommandCacheForTest, requestShellCandidates, setCompgenRunnerForTest } from '../../src/client/shell/compgen.ts'
 import { parseShellWords } from '../../src/client/shell/words.ts'
 import type { HostShellCompletionPort, HostShellCompletionRequest } from '../../src/runtime/host-shell-completion-port.ts'
-import { DirectHostShellCompletionPort } from '../../src/runtime/direct/host-shell-completion-direct.ts'
-import { DirectHostFilePort } from '../../src/runtime/direct/host-file-direct.ts'
-import type { HostFileScope } from '../../src/runtime/host-file-port.ts'
+import { RemoteHostFilePort } from '../../src/runtime/remote/host-file-remote.ts'
+import { createPiTuiHostFileReferenceRuntime } from '../../src/runtime/remote/pi-tui-file-reference-host-bridge.ts'
+import type { HostFilePort, HostFileScope } from '../../src/runtime/host-file-port.ts'
 
 /** The fixture's confirmed Workspace scope + registry over its root. */
 const SHELL_WORKSPACE_ID = 'workspace-shell'
 
-function workspacePort(cwd: string): DirectHostFilePort {
-  return new DirectHostFilePort(() => undefined, null, {
-    get: (name: string) => name === 'workspaceRegistry'
-      ? {
-          create: async () => { throw new Error('the fixture never creates a workspace') },
-          list: () => [],
-          get: (id: string) => id === SHELL_WORKSPACE_ID ? { path: cwd } : undefined,
-        }
-      : undefined,
+function workspacePort(cwd: string): HostFilePort {
+  const runtime = createPiTuiHostFileReferenceRuntime({
+    agentFor: () => undefined,
+    official: () => undefined,
+    fdPath: null,
+    workspaces: () => ({ get: (id: string) => id === SHELL_WORKSPACE_ID ? { path: cwd } : undefined }),
   })
+  const generation = { id: 1 }
+  return new RemoteHostFilePort(
+    {
+      list: async (sessionId, query, signal) => ({ ok: true, value: await runtime.list(sessionId, query, signal ?? new AbortController().signal) }),
+      listWorkspace: async (workspaceId, query, signal) => ({ ok: true, value: await runtime.listWorkspace(workspaceId, query, signal ?? new AbortController().signal) }),
+    },
+    { getSnapshot: () => generation, subscribe: () => () => {} },
+  )
 }
 
 function workspaceScope(): HostFileScope {
@@ -70,12 +75,22 @@ const owned = <T>(label: string, task: () => T | Promise<T>, options: Omit<Owned
   runOwned(label, task, { ...options, diag })
 }
 
-const directShellCompletion = new DirectHostShellCompletionPort(
-  () => process.cwd(),
-  id => ({ session: { id } }),
-  requestShellCandidates,
-  { complete: async () => { throw new Error('POSIX Direct must use its own path provider') } },
-)
+const directShellCompletion: HostShellCompletionPort = {
+  pathAuthority: 'client',
+  pathLiteralDialect: 'bash',
+  async complete({ request, signal }) {
+    signal.throwIfAborted()
+    if (request.kind === 'paths') throw new Error('POSIX test port uses client path provider')
+    const candidates = await requestShellCandidates(
+      request.kind === 'commands' ? { kind: 'commands' }
+        : request.kind === 'variables' ? { kind: 'variables', prefix: request.prefix }
+        : { kind: 'subcommands', command: request.command },
+      process.cwd(),
+      signal,
+    )
+    return { kind: 'ok', candidates }
+  },
+}
 
 
 /** A throwaway workspace (completion fixtures live under the cwd). */

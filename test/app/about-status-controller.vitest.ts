@@ -55,7 +55,7 @@ function harness(initialSession: string | undefined = undefined): OpsHarness {
   let subscriptionReleases = 0
   const current = (captured: SessionScope): boolean => scope !== undefined && captured === (scope as unknown as SessionScope)
   const ops: AboutStatusControllerOps = {
-    backendKind: 'direct',
+    backendKind: 'remote',
     // The capture is IDEMPOTENT per scope state: the same live state yields
     // the SAME captured object (the production authority caches its capture
     // until the owner/generation changes), so scope identity comparisons see
@@ -150,7 +150,7 @@ test('sessionless enter(): no reads, no scope request, the immediate No-active-s
   assert.equal(h.contextCalls(), 0, 'a sessionless entry performs ZERO context forces')
   const view = controller.snapshotView()
   assert.equal(view.session.kind, 'none')
-  assert.equal(view.runtime.backend, 'direct')
+  assert.equal(view.runtime.backend, 'remote')
   assert.equal(view.epoch, 1)
   assert.deepEqual(published, ['none'])
 })
@@ -428,7 +428,7 @@ test('PRODUCTION identity: a re-minted capture of the SAME owner+generation is N
   let statsCalls = 0
   let fire: () => void = () => {}
   const ops: AboutStatusControllerOps = {
-    backendKind: 'direct',
+    backendKind: 'remote',
     captureLiveSessionScope: () => sessionId === undefined
       ? undefined
       : ({ sessionId, subject: { owner: { id: sessionId } }, generation } as unknown as LiveSessionScope),
@@ -545,7 +545,7 @@ test('CONTENT-EQUAL A→B via the REAL ownership core: setCurrentOwner → micro
   let sessionId: string | undefined
   let statsCalls = 0
   const controller = new AboutStatusController({
-    backendKind: 'direct',
+    backendKind: 'remote',
     captureLiveSessionScope: () => sessionId === undefined
       ? undefined
       : ({ sessionId, subject: { owner: { id: sessionId } }, generation: core.generation() } as unknown as LiveSessionScope),
@@ -754,7 +754,7 @@ test('REAL core: close (dispose) after a queued notification never reads', async
   let sessionId: string | undefined = 'sess-a'
   let statsCalls = 0
   const controller = new AboutStatusController({
-    backendKind: 'direct',
+    backendKind: 'remote',
     captureLiveSessionScope: () => sessionId === undefined
       ? undefined
       : ({ sessionId, subject: { owner: { id: sessionId } }, generation: core.generation() } as unknown as LiveSessionScope),
@@ -815,7 +815,7 @@ test('REAL core: pending-A replaced by B through the scope invalidation; a late 
   let releaseA: ((value: { lifetime: { turns: number } }) => void) | undefined
   let statsCalls = 0
   const controller = new AboutStatusController({
-    backendKind: 'direct',
+    backendKind: 'remote',
     captureLiveSessionScope: () => sessionId === undefined
       ? undefined
       : ({ sessionId, subject: { owner: { id: sessionId } }, generation } as unknown as LiveSessionScope),

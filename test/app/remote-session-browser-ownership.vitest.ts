@@ -253,7 +253,6 @@ test('borrowed binding release and same-id rebind drive exact Activity reads thr
 test('selected Rename commits exact bound and cold targets, fences retired intents and preserves lost-response truth', async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
   const host = await createRemoteApplicationHostFixture(life, 'l5-selected-rename')
-  const currentSessionId = SessionId('l5-rename-current')
   const persistence = host.ctx.get('sessionPersistence') as unknown as {
     create(header: unknown, options?: unknown): Promise<{
       append(events: readonly unknown[]): Promise<void>
@@ -382,9 +381,13 @@ test('selected Rename commits exact bound and cold targets, fences retired inten
   } as never)
   const { RemoteSessionLifecycle } = await import('../../src/runtime/remote/session-lifecycle-remote.ts')
   const lifecycle = new RemoteSessionLifecycle(client.sessions, client.connection.generation, client.remote.workspace, client.remote.session, allocation)
-  const workspace = await lifecycle.resolveWorkspace({ kind: 'host-path', path: host.anchorDir })
-  const created = await lifecycle.create({ sessionId: String(currentSessionId), workspaceId: workspace.workspaceId })
+  const capture = lifecycle.captureWorkspaceNewConversation()
+  assert.ok(capture !== undefined)
+  const workspace = await lifecycle.resolveWorkspace({ kind: 'host-path', path: host.anchorDir }, undefined, capture)
+  const created = await lifecycle.create({ workspaceId: workspace.workspaceId, capture })
   assert.equal(created.outcome.kind, 'created')
+  if (created.outcome.kind !== 'created') throw new Error('unreachable')
+  const currentSessionId = SessionId(created.outcome.handle.session.id)
   await client.sessions.refresh()
   const currentSession = host.ctx.sessions.get(currentSessionId)
   assert.ok(currentSession, 'the current Session is created through the official post-controller lifecycle')
@@ -815,7 +818,6 @@ test('a selected Rename of cold B leaves the running A turn, its queued input an
   const release = llm.hold()
   const host = await createRemoteApplicationHostFixture(life, 'l5-held-current-rename', { llmAdapter: llm })
   life.defer(release)
-  const currentSessionId = SessionId('l5-held-current')
   const coldId = SessionId('l5-held-cold')
   const persistence = host.ctx.get('sessionPersistence') as unknown as {
     create(header: unknown, options?: unknown): Promise<{
@@ -852,9 +854,13 @@ test('a selected Rename of cold B leaves the running A turn, its queued input an
   } as never)
   const { RemoteSessionLifecycle } = await import('../../src/runtime/remote/session-lifecycle-remote.ts')
   const lifecycle = new RemoteSessionLifecycle(client.sessions, client.connection.generation, client.remote.workspace, client.remote.session, allocation)
-  const workspace = await lifecycle.resolveWorkspace({ kind: 'host-path', path: host.anchorDir })
-  const created = await lifecycle.create({ sessionId: String(currentSessionId), workspaceId: workspace.workspaceId })
+  const capture = lifecycle.captureWorkspaceNewConversation()
+  assert.ok(capture !== undefined)
+  const workspace = await lifecycle.resolveWorkspace({ kind: 'host-path', path: host.anchorDir }, undefined, capture)
+  const created = await lifecycle.create({ workspaceId: workspace.workspaceId, capture })
   assert.equal(created.outcome.kind, 'created')
+  if (created.outcome.kind !== 'created') throw new Error('unreachable')
+  const currentSessionId = SessionId(created.outcome.handle.session.id)
   await client.sessions.refresh()
   await waitFor('the official list is ready', () => client.sessions.list.getSnapshot().phase === 'ready')
   await waitFor('the cold row is listed', () => client.sessions.list.getSnapshot().ids.includes(coldId))

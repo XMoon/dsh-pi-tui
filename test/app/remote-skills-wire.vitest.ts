@@ -39,7 +39,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'vitest'
 import { RemoteSkillCatalog } from '../../src/runtime/remote/skill-remote.ts'
-import { DirectSkillCatalog } from '../../src/runtime/direct/catalog-direct.ts'
 import { createRemoteClientRuntime, type RemoteClientRuntime } from '../support/m3-inprocess/client-runtime.ts'
 import { createRemoteHostRuntime, type RemoteHostRuntime } from '../support/m3-inprocess/host-runtime.ts'
 import {
@@ -101,10 +100,7 @@ test('a real Host Workspace standing read returns only human skill metadata with
   const wire = await mountSkillsWire(life, 'f6-wire-standing')
   try {
     const catalog = new RemoteSkillCatalog(wire.client.remote.skills, wire.client.remote.piTuiSkills, wire.client.connection.generation)
-    const direct = new DirectSkillCatalog(wire.host.ctx, () => undefined)
     const read = await catalog.standing('f6-wire-standing', { kind: 'host-workspace', workspaceId: wire.workspaceId })
-    const directRead = await direct.standing('f6-wire-standing', { kind: 'co-located-directory', cwd: wire.host.anchorDir })
-    assert.deepEqual(read, directRead)
     assert.equal(read.catalog.complete, true)
     assert.deepEqual(wire.host.ctx.sessions.list(), [])
     const value = read.catalog

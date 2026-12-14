@@ -384,31 +384,6 @@ jobs:
         if: env.DSH_MODE == 'source'
         run: pnpm smoke:remote-session-read
 
-      - name: Remote Session read parity smoke
-        if: env.DSH_MODE == 'source'
-        timeout-minutes: 2
-        run: pnpm smoke:remote-session-read-parity
-
-      - name: Remote surface authority parity smoke
-        if: env.DSH_MODE == 'source'
-        timeout-minutes: 2
-        run: pnpm smoke:remote-surface-authority-parity
-
-      - name: Remote task read parity smoke
-        if: env.DSH_MODE == 'source'
-        timeout-minutes: 2
-        run: pnpm smoke:remote-task-read-parity
-
-      - name: Remote presentation parity smoke
-        if: env.DSH_MODE == 'source'
-        timeout-minutes: 2
-        run: pnpm smoke:remote-presentation-parity
-
-      - name: Fork/rewind parity smoke
-        if: env.DSH_MODE == 'source'
-        timeout-minutes: 2
-        run: pnpm smoke:remote-fork-rewind-parity
-
       # The tmux terminal-tooling suite. The lane was historically named
       # `test:docs`, but it never tested `docs/**`: it proves the tmux
       # terminal tooling (the ANSI→HTML renderer and the demo driver).

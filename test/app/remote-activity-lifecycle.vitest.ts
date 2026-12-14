@@ -354,16 +354,11 @@ async function mountLifecycleHarness(options: {
   })
 
   const startup = createSessionStartupHelpers({
-    isRemote: true,
     pendingPresetId: () => undefined,
     launchPresetId: () => undefined,
     resolvePresetRoster: () => undefined,
     warn: noop,
     diag: SILENT_DIAG,
-    composeDirect: async () => { throw new Error('the Remote branch never composes a Direct agent') },
-    currentAgent: () => undefined,
-    composedPresetRoster: () => undefined,
-    recordedPresetOf: () => undefined,
     currentSessionId: () => fixture.currentSessionId(),
     sessionPresetProjectionOf: () => undefined,
     sessionBlankOf: () => undefined,

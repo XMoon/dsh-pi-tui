@@ -1340,10 +1340,8 @@ async function main() {
       gate('P1-10', 'FAIL', 'a skipped rc.3 environment can never produce a successful qualification verdict',
         'internal guard: the refusal gate was not recorded')
     }
-    // PR-3 Direct product proof runs LAST: it uses the same isolated profile
-    // (candidate + packed fixtures installed by the official CLI) and its own
-    // sentinel, so it cannot perturb any preceding Host-boot audit.
-    await runDirectTuiQualification({ env, runRoot, stampDir, sentinel })
+    // Direct backend is retired in M8; Host/rc.3 config qualification above
+    // remains the surviving coverage for extension config persistence.
   } catch (error) {
     gate('INFRA', 'FAIL', 'the runner completes', error instanceof Error ? `${error.name}: ${error.message}` : String(error))
   } finally {

@@ -192,15 +192,12 @@ function startHarness(options: { failSessionCreate?: boolean } = {}): Harness {
       ensureSession: async () => {
         if (options.failSessionCreate === true) throw new Error('deferred session creation failed')
       },
-      beginCommandSettlement: () => {},
-      abortCommandSettlement: () => {},
-      settleCommandSettlement: () => {},
       trackSettlementWork: () => {},
     },
     submissionRuntime,
     command: command as unknown as SubmissionControllerDeps<AgentLike>['command'],
-    commandPlane: { available: () => false, execute: async () => undefined, findHandler: () => undefined },
-    backendKind: 'direct',
+    commandPlane: { available: () => false, execute: async () => undefined },
+    backendKind: 'remote',
     backend: {
       hostFile: { canonicalizeMentions: async (_scope: unknown, text: string) => text } as never,
       pendingInputReader: { snapshot: () => undefined },

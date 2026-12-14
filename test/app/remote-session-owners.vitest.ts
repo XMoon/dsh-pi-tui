@@ -426,33 +426,6 @@ test('retire releases the active Client reference exactly once across modes', as
   assert.ok(!h.isLive('session-a'), 'the generation is fully retired')
 })
 
-test('flush and preCancel invent no Host action', async () => {
-  const h = harness()
-  const { handle } = retainedHandle(h, 'session-a')
-  const owner = h.ownerOf(handle)
-  h.bindingOf('session-a')!.setRunning(true)
-  await h.services.retirement.flush(owner)
-  h.services.retirement.preCancel(owner)
-  assert.equal(h.bindingOf('session-a')!.cancelCalls(), 0, 'preCancel and flush never call Host cancel')
-  assert.ok(h.bindingOf('session-a')!.session.getSnapshot().running)
-  assert.deepEqual(h.calls.releases, [], 'neither call releases the reference')
-  assert.equal(h.bindingOf('session-a')!.subscribeCalls(), 0, 'neither call subscribes')
-})
-
-test('a parked retained owner is drained exactly once', async () => {
-  const h = harness()
-  const { handle } = retainedHandle(h, 'session-a')
-  const owner = h.ownerOf(handle)
-  h.services.retirement.park(owner)
-  assert.ok(h.isLive('session-a'), 'a parked owner is strongly held')
-  const report = await h.services.retirement.retireParked()
-  assert.deepEqual(report.failures, [])
-  assert.deepEqual(h.calls.releases, ['session-a'], 'the parked owner is released once')
-  const second = await h.services.retirement.retireParked()
-  assert.deepEqual(second.failures, [])
-  assert.deepEqual(h.calls.releases, ['session-a'], 'a drained park never releases twice')
-})
-
 test('a release failure is contained as a phase failure and never re-released', async () => {
   const h = harness()
   const { handle } = retainedHandle(h, 'session-a')

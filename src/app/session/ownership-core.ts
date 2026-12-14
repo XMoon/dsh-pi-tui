@@ -43,12 +43,6 @@ export interface NavigationIdentity {
   readonly navigationEpoch: number
 }
 
-/** A `/fork` admission pin plus the retirement-owned release state. */
-export interface ForkSourcePin {
-  readonly state: { retirementOwnsRelease: boolean }
-  release(): void
-}
-
 /** The session ownership authority consumed by the runner. */
 export interface SessionOwnershipCore {
   readonly gate: SessionTransitionGate
@@ -69,11 +63,6 @@ export interface SessionOwnershipCore {
   subject(): SessionSubject | undefined
   captureSubject(): SessionSubject | undefined
   isSubjectCurrent(subject: SessionSubject): boolean
-
-  /** The one release ledger: a backend's owner pool reads it through this seam. */
-  beginOwnerRelease(sessionId: string): () => void
-  waitForOwnerRelease(sessionId: string): Promise<void>
-  beginForkSourcePin(sessionId: string): ForkSourcePin
 
   /**
    * C3 (owner ruling on RFL-A-017): the ONE payload-less session-scope
@@ -97,48 +86,6 @@ export function createSessionOwnershipCore(deps: SessionOwnershipCoreDeps): Sess
   let currentOwner: SessionOwnerRef | undefined
   let currentSessionId: string | undefined
   let navigationEpoch = 0
-
-  // Release ledger: owners whose retirement is IN FLIGHT, keyed by session id.
-  // A reopen must follow that release (the persistence write claim is
-  // exclusive, and the retirement's `dispose` is what closes it). The release
-  // is registered the moment a fork QUEUES the retirement, so a reopen admitted
-  // before the retirement starts still waits.
-  const pendingOwnerReleases = new Map<string, Set<Promise<void>>>()
-
-  const beginOwnerRelease = (sessionId: string): (() => void) => {
-    let resolve!: () => void
-    const promise = new Promise<void>(settle => { resolve = settle })
-    const releases = pendingOwnerReleases.get(sessionId) ?? new Set<Promise<void>>()
-    releases.add(promise)
-    pendingOwnerReleases.set(sessionId, releases)
-    return () => {
-      releases.delete(promise)
-      if (releases.size === 0) pendingOwnerReleases.delete(sessionId)
-      resolve()
-    }
-  }
-
-  const waitForOwnerRelease = async (sessionId: string): Promise<void> => {
-    // Loop: another release for the same id may be registered while waiting.
-    while (true) {
-      const releases = pendingOwnerReleases.get(sessionId)
-      if (releases === undefined || releases.size === 0) return
-      await Promise.allSettled([...releases])
-    }
-  }
-
-  const beginForkSourcePin = (sessionId: string): ForkSourcePin => {
-    const finish = beginOwnerRelease(sessionId)
-    const state = { released: false, retirementOwnsRelease: false }
-    return {
-      state,
-      release: (): void => {
-        if (state.released) return
-        state.released = true
-        finish()
-      },
-    }
-  }
 
   const subjectAuthority = createSessionSubjectAuthority(() =>
     currentOwner === undefined ? undefined : { owner: currentOwner, generation })
@@ -212,9 +159,6 @@ export function createSessionOwnershipCore(deps: SessionOwnershipCoreDeps): Sess
     subject: () => subjectAuthority.current(),
     captureSubject: () => subjectAuthority.capture(),
     isSubjectCurrent: (subject) => subjectAuthority.isCurrent(subject),
-    beginOwnerRelease,
-    waitForOwnerRelease,
-    beginForkSourcePin,
     subscribeScopeInvalidation: (listener) => {
       scopeListeners.add(listener)
       return () => {

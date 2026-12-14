@@ -28,7 +28,6 @@ import { SessionId } from '@deepseek-ai/dsh-session'
 import { createRemoteClientRuntime } from '../support/m3-inprocess/client-runtime.ts'
 import { createRemoteHostRuntime } from '../support/m3-inprocess/host-runtime.ts'
 import { DeliveredFileReadError } from '../../src/runtime/deliverables-port.ts'
-import { DirectDeliveredFileReadPort } from '../../src/runtime/direct/deliverables-direct.ts'
 import { DeliveredFilesPanel } from '../../src/tui/deliverables/delivered-files-panel.ts'
 import { stripTerminalSequences } from '@xmoon76/pi-tui'
 import { RemoteDeliveredFileReadPort } from '../../src/runtime/remote/deliverables-remote.ts'
@@ -63,26 +62,21 @@ test('the generated workspaceFiles Remote and Direct serve the same Host file an
   life.defer(() => client.dispose())
 
   // The generated namespace is exercised through the production semantic port.
-  // Direct and Remote read the same Session and raw declared path.
-  const direct = new DirectDeliveredFileReadPort(host.ctx)
   const port = new RemoteDeliveredFileReadPort(client.remote.workspaceFiles, client.connection.generation)
   const declared = 'docs/report.md'
   const stat = await port.stat(sessionId, declared, abort)
   assert.equal(typeof stat.version, 'string')
   assert.equal(stat.bytes, Buffer.byteLength(content))
-  assert.deepEqual(stat, await direct.stat(sessionId, declared, abort))
   const viaPort = await port.read(sessionId, declared, 1, abort)
   assert.deepEqual(viaPort, {
     stat, offset: 1, limit: 120, lines: 3, eof: true,
     text: 'line one\nline two\nline three',
   })
-  assert.deepEqual(viaPort, await direct.read(sessionId, declared, 1, abort))
   const past = await port.read(sessionId, declared, 4, abort)
   assert.deepEqual(past, { stat, offset: 4, limit: 120, lines: 0, eof: true, text: '' })
 
   const missingPath = join(workspace, 'missing.md')
   await assertRejectsCode(port.stat(sessionId, missingPath, abort), 'not-found')
-  await assertRejectsCode(direct.stat(sessionId, missingPath, abort), 'not-found')
   const binaryPath = join(workspace, 'binary.bin')
   writeFileSync(binaryPath, Buffer.from([0x61, 0x00, 0x62]))
   await assertRejectsCode(port.read(sessionId, binaryPath, 1, abort), 'not-text')
@@ -189,7 +183,11 @@ test('126 delivered files: only the SELECTED file reaches the Host, counted at t
     return originalRead.apply(this, args)
   }
   try {
-    const port = new DirectDeliveredFileReadPort(host.ctx)
+    const hostRuntime = await createRemoteHostRuntime(host.ctx)
+    life.defer(() => hostRuntime.dispose())
+    const client = await createRemoteClientRuntime({ carrier: hostRuntime.carrier })
+    life.defer(() => client.dispose())
+    const port = new RemoteDeliveredFileReadPort(client.remote.workspaceFiles, client.connection.generation)
     const bound = {
       stat: (path: string, signal: AbortSignal) => port.stat(sessionId, path, signal),
       read: (path: string, offset: number, signal: AbortSignal) => port.read(sessionId, path, offset, signal),

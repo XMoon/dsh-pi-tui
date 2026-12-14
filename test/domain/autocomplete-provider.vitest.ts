@@ -14,7 +14,9 @@ import { MentionProvider } from '../../src/tui/interaction/autocomplete/provider
 import { suggestPathArgument } from '../../src/tui/file-completion/path-argument.ts'
 import { extractAtPrefix } from '../../src/tui/file-completion/context.ts'
 import { MAX_LOCAL_COMPLETION_SUGGESTIONS } from '../../src/domain/file-completion/ranking.ts'
-import { DirectHostFilePort } from '../../src/runtime/direct/host-file-direct.ts'
+import { RemoteHostFilePort } from '../../src/runtime/remote/host-file-remote.ts'
+import { createPiTuiHostFileReferenceRuntime, type PiTuiHostFileReferenceBridgeDeps } from '../../src/runtime/remote/pi-tui-file-reference-host-bridge.ts'
+import type { HostFilePort } from '../../src/runtime/host-file-port.ts'
 import { EMPTY_DIRECT_SHELL_COMPLETION } from '../support/host-shell-completion.ts'
 import { WorkspaceFileSearch, DEFAULT_FILE_SEARCH_EXCLUDED_DIRECTORIES } from '@deepseek-ai/dsh-file-reference-local/search'
 import { testLifecycle, type TestLifecycle } from '../support/temp-lifecycle.ts'
@@ -38,38 +40,48 @@ const abort = new AbortController().signal
  * fixture tree (`WorkspaceFileSearch`: path text after `@`, deterministic
  * ranked path-only candidates — the Host authority's own order). `queries`
  * records the official-form query each service call received. */
-function officialSeam(root: string, queries?: string[]): DirectHostFilePort {
+function hostFilePort(deps: PiTuiHostFileReferenceBridgeDeps): HostFilePort {
+  const runtime = createPiTuiHostFileReferenceRuntime(deps)
+  const generation = { id: 1 }
+  return new RemoteHostFilePort(
+    {
+      list: async (sessionId, query, signal) => ({ ok: true, value: await runtime.list(sessionId, query, signal ?? new AbortController().signal) }),
+      listWorkspace: async (workspaceId, query, signal) => ({ ok: true, value: await runtime.listWorkspace(workspaceId, query, signal ?? new AbortController().signal) }),
+    },
+    { getSnapshot: () => generation, subscribe: () => () => {} },
+  )
+}
+
+function officialSeam(root: string, queries?: string[]): HostFilePort {
   const search = new WorkspaceFileSearch(root, {
     maxResults: 20,
     maxEntries: 50_000,
     excludedDirectories: [...DEFAULT_FILE_SEARCH_EXCLUDED_DIRECTORIES],
   })
-  return new DirectHostFilePort(() => ({ session: { header: { cwd: root } } }), null, {
-    get: (name: string) => name === 'fileReferences'
-      ? {
-          list: (agent: unknown, query: string, signal: AbortSignal) => {
-            queries?.push(query)
-            return search.list(query, signal)
-          },
-        }
-      : undefined,
+  return hostFilePort({
+    agentFor: () => ({ session: { header: { cwd: root } } }),
+    official: () => ({
+      list: (_agent: unknown, query: string, signal: AbortSignal) => {
+        queries?.push(query)
+        return search.list(query, signal)
+      },
+    }),
+    fdPath: null,
+    workspaces: () => undefined,
   })
 }
 
-/** A sessionless WORKSPACE seam over one fixture root: the Direct adapter's
+/** A sessionless WORKSPACE seam over one fixture root: the Host adapter's
  * official workspace discovery resolved through a fixture registry. */
 const FALLBACK_WORKSPACE_ID = 'workspace-fallback'
 
-function fallbackSeam(root: string): { readonly port: DirectHostFilePort; readonly scope: import('../../src/runtime/host-file-port.ts').HostFileScope } {
+function fallbackSeam(root: string): { readonly port: HostFilePort; readonly scope: import('../../src/runtime/host-file-port.ts').HostFileScope } {
   return {
-    port: new DirectHostFilePort(() => undefined, null, {
-      get: (name: string) => name === 'workspaceRegistry'
-        ? {
-            create: async () => { throw new Error('the fixture never creates a workspace') },
-            list: () => [],
-            get: (id: string) => id === FALLBACK_WORKSPACE_ID ? { path: root } : undefined,
-          }
-        : undefined,
+    port: hostFilePort({
+      agentFor: () => undefined,
+      official: () => undefined,
+      fdPath: null,
+      workspaces: () => ({ get: (id: string) => id === FALLBACK_WORKSPACE_ID ? { path: root } : undefined }),
     }),
     scope: { kind: 'workspace', workspaceId: FALLBACK_WORKSPACE_ID, selectionRevision: 1 },
   }
@@ -135,8 +147,13 @@ test('the session scope completes @ mentions through the OFFICIAL Host service o
  * (fd pinned OFF for determinism). No official provider is mounted, so a BARE
  * query is unavailable — every assertion below therefore proves the scoped
  * route. */
-function scopedSeam(root: string): DirectHostFilePort {
-  return new DirectHostFilePort(() => ({ session: { header: { cwd: root } } }), null)
+function scopedSeam(root: string): HostFilePort {
+  return hostFilePort({
+    agentFor: () => ({ session: { header: { cwd: root } } }),
+    official: () => undefined,
+    fdPath: null,
+    workspaces: () => undefined,
+  })
 }
 
 test('the session scope completes an EXPLICIT scoped query through the Host scanner (TS8-HF1)', async (t) => {
@@ -159,16 +176,17 @@ test('the session scope completes an EXPLICIT scoped query through the Host scan
 /** An official-service stand-in that returns FIXED candidates in a FIXED
  * order (the Host authority's answer for a query), for order/subsequence
  * preservation proofs. */
-function fixedOfficialSeam(candidates: readonly { path: string; kind: 'file' | 'directory' }[], calls?: string[]): DirectHostFilePort {
-  return new DirectHostFilePort(() => ({ session: { header: { cwd: '/ws' } } }), null, {
-    get: (name: string) => name === 'fileReferences'
-      ? {
-          list: async (_agent: unknown, query: string, _signal: AbortSignal) => {
-            calls?.push(query)
-            return candidates
-          },
-        }
-      : undefined,
+function fixedOfficialSeam(candidates: readonly { path: string; kind: 'file' | 'directory' }[], calls?: string[]): HostFilePort {
+  return hostFilePort({
+    agentFor: () => ({ session: { header: { cwd: '/ws' } } }),
+    official: () => ({
+      list: async (_agent: unknown, query: string, _signal: AbortSignal) => {
+        calls?.push(query)
+        return candidates
+      },
+    }),
+    fdPath: null,
+    workspaces: () => undefined,
   })
 }
 

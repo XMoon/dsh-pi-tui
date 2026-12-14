@@ -27,7 +27,6 @@ import type { AcpStartupPreferenceState } from '../../src/runtime/config-port.ts
 interface PageHarnessOptions {
   readonly columns?: number
   readonly rows?: number
-  readonly backendKind?: 'direct' | 'remote'
   readonly status?: AcpAccessStatus
   readonly readFailure?: string
   /** The officially proven Profile identity; `undefined` = not proven. */
@@ -114,7 +113,7 @@ async function mount(options: PageHarnessOptions = {}): Promise<PageHarness> {
   const heldReads: Array<(result: AcpAccessStatus | Error) => void> = []
   const tasks: Promise<void>[] = []
   const intents: AcpAccessSettingsPageIntents = {
-    backendKind: options.backendKind ?? 'remote',
+    backendKind: 'remote',
     readStatus: async () => {
       reads += 1
       // The real Remote adapter's single-call fence rejects a read while no
@@ -317,20 +316,18 @@ test('with no proven Profile the Copy target is absent and stated unavailable', 
   h.close()
 })
 
-test('Direct states Split Host only, offers no toggle and still edits the preference', async () => {
-  const h = await mount({ backendKind: 'direct', profile: undefined })
-  assert.match(h.frame(), /Listener\s+Unavailable · Split Host only/u)
-  assert.match(h.frame(), /Access\s+Unavailable/u)
-  assert.doesNotMatch(h.frame(), /Enable ACP|Disable ACP/u, 'Direct owns no local ACP listener')
-  assert.equal(h.reads(), 0, 'Direct performs no fake Host read')
+test('with no runtime toggle the Copy target or editable preference is the first focus, else Refresh', async () => {
+  const h = await mount({ status: { state: 'unavailable', reason: 'not available' }, profile: undefined })
+  assert.match(h.frame(), /Listener\s+Unavailable/u)
+  assert.doesNotMatch(h.frame(), /Enable ACP|Disable ACP/u, 'unavailable listener offers no toggle')
   assert.match(h.frame(), /^> Start automatically/mu, 'the editable preference owns the focus')
   h.close()
-  const direct = await mount({ backendKind: 'direct', profile: 'pi-tui' })
-  assert.match(direct.frame(), /^> Copy client command/mu,
+  const withProfile = await mount({ status: { state: 'unavailable', reason: 'not available' }, profile: 'pi-tui' })
+  assert.match(withProfile.frame(), /^> Copy client command/mu,
     'the proven Profile\'s Copy is the first focus when no runtime toggle exists')
-  assert.match(direct.frame(), /dsh --profile pi-tui acp stdio/u)
-  direct.close()
-  const noPreference = await mount({ backendKind: 'direct', preference: undefined, readiness: 'unavailable', profile: undefined })
+  assert.match(withProfile.frame(), /dsh --profile pi-tui acp stdio/u)
+  withProfile.close()
+  const noPreference = await mount({ status: { state: 'unavailable', reason: 'not available' }, preference: undefined, readiness: 'unavailable', profile: undefined })
   assert.match(noPreference.frame(), /^> Refresh/mu, 'with no editable preference, Refresh owns the focus')
   assert.match(noPreference.frame(), /Start automatically\s+Unavailable/u, 'the value is never defaulted')
   noPreference.close()

@@ -27,7 +27,7 @@ import { test } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import Loader from '@deepseek-ai/cordis-plugin-loader'
 import { parse as parseYaml } from 'yaml'
-import { DirectConfigPort } from '../../src/runtime/direct/config-direct.ts'
+import { RemoteConfigPort } from '../../src/runtime/remote/config-remote.ts'
 import {
   mountAcpPreferencesSettingsPlane,
   ACP_PREFERENCES_ROW_ID as ROW_ID,
@@ -36,9 +36,37 @@ import { testLifecycle, type TestLifecycle } from '../support/temp-lifecycle.ts'
 
 interface Plane {
   readonly ctx: Context
-  readonly port: DirectConfigPort
+  readonly port: RemoteConfigPort
   readonly patchPath: string
   dispose(): Promise<void>
+}
+
+async function remoteConfigPortFor(ctx: Context): Promise<RemoteConfigPort> {
+  const settings = (ctx as unknown as {
+    settings: {
+      describe(): readonly unknown[]
+      mutate(ns: string, ops: readonly unknown[], revision?: number): Promise<unknown>
+    }
+  }).settings
+  const generation = { id: 1 }
+  const port = new RemoteConfigPort({
+    connection: { generation: { getSnapshot: () => generation, subscribe: () => () => {} } },
+    remote: {
+      $on: () => () => {},
+      settings: {
+        describe: async () => ({ ok: true, value: { writable: true, hasDocument: true, namespaces: settings.describe() } }),
+        mutate: async (ns: string, ops: readonly unknown[], revision?: number) => {
+          try { return { ok: true, value: await settings.mutate(ns, ops, revision) } }
+          catch (error) { return { ok: false, error } }
+        },
+      },
+      llm: { listConfigurableProviders: async () => ({ ok: true, value: [] }) },
+      permissionPresets: { catalog: async () => ({ ok: true, value: { options: [] } }) },
+      agentPresets: { list: async () => ({ ok: true, value: { presets: [] } }) },
+    },
+  } as never)
+  await port.describe()
+  return port
 }
 
 async function bootPlane(
@@ -58,7 +86,7 @@ async function bootPlane(
   life.defer(dispose)
   return {
     ctx,
-    port: new DirectConfigPort(ctx, undefined, () => undefined),
+    port: await remoteConfigPortFor(ctx),
     patchPath: plane.patchPath,
     dispose,
   }
@@ -137,5 +165,5 @@ test('a DISABLED preference row contributes no writable section', async t => {
   assert.equal(plane.port.acpStartupPreference.read(), undefined, 'and the adapter must not fabricate the default')
   const rejected = await plane.port.acpStartupPreference.setAutoStart(true, 1, {})
   assert.equal(rejected.kind, 'rejected', 'a write against the missing section is refused, never silently applied')
-  assert.match(rejected.kind === 'rejected' ? rejected.reason : '', /is not mounted/u)
+  assert.match(rejected.kind === 'rejected' ? rejected.reason : '', /not available in this deployment/u)
 })

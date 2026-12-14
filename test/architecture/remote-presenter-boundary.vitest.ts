@@ -21,21 +21,13 @@ test('the Remote presentation bridge is Client-derived (no Host registry, no pre
 
   const bootstrap = code('app/bootstrap.ts')
   const selection = bootstrap.slice(
-    bootstrap.indexOf('const present = remoteSources === undefined'),
+    bootstrap.indexOf('const present = createClientToolPresenter()'),
     bootstrap.indexOf('const signal = lifecycleController.signal'),
   )
-  assert.ok(selection.includes('toolPresenterFrom('),
-    'the Direct branch keeps the Host presenter compatibility')
   assert.ok(selection.includes('createClientToolPresenter()'),
-    'the Remote branch mounts the Client-derived presenter')
-  // Review F7: the Host tools registry LOOKUP must sit inside the Direct
-  // branch's lazy resolver — the Remote bootstrap path never resolves it.
-  const directBranch = selection.slice(
-    selection.indexOf('toolPresenterFrom('),
-    selection.indexOf('createClientToolPresenter()'),
-  )
-  assert.ok(directBranch.includes("ctx.get('tools')"),
-    'the Host tools lookup lives inside the Direct-only resolver')
-  assert.equal(selection.slice(selection.indexOf('createClientToolPresenter()')).includes('ctx.get'), false,
+    'the composition mounts the Client-derived presenter')
+  assert.equal(selection.includes('toolPresenterFrom('), false,
+    'Direct Host tool presenter compatibility is retired')
+  assert.equal(selection.includes('ctx.get'), false,
     'the Remote presenter path performs no ctx.get lookup')
 })

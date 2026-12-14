@@ -4,7 +4,7 @@ import assert from 'node:assert/strict'
 import { test } from 'vitest'
 import { TuiApp } from '../../src/tui-app.ts'
 import { FOCUS_MODE_PROMPT } from '../../src/domain/communication/focus.ts'
-import { installFocusPrompt, type SystemPromptLike } from '../../src/app/direct/system-prompt.ts'
+import { installFocusSection, liveDisplayTurnPolicy, type SystemPromptLike } from '../../src/app/agent/prompt-sections.ts'
 import { StatusStore } from '../../src/domain/status/store.ts'
 import { VirtualTerminal } from '../support/virtual-terminal.ts'
 import {
@@ -34,7 +34,7 @@ test('a live display change drives the same prompt and footer authority, with no
   const systemPrompt = {
     section: (section: { text: string | (() => string) }) => { sections.push(section); return () => {} },
   } as unknown as SystemPromptLike
-  const disposePrompt = installFocusPrompt(systemPrompt, displayState)
+  const disposePrompt = installFocusSection(systemPrompt, liveDisplayTurnPolicy(displayState))
   assert.ok(disposePrompt !== undefined)
   let notifications = 0
   const unsubscribe = statusStore.subscribe(() => { notifications += 1 })

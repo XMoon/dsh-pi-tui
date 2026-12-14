@@ -69,7 +69,6 @@ function recordingPresentation() {
 }
 
 function setup(options: {
-  readonly backendKind?: 'direct' | 'remote'
   readonly status?: WebAccessStatus
   readonly settledStatus?: WebAccessStatus
   readonly toggleReply?: WebAccessStatus
@@ -90,7 +89,7 @@ function setup(options: {
   const openedUrls: string[] = []
   const urlReads: number[] = []
   const runner: WebAccessCommandRunner = {
-    backendKind: options.backendKind ?? 'remote',
+    backendKind: 'remote',
     webAccess: {
       getStatus: async () => {
         statusReads.push(1)
@@ -156,15 +155,6 @@ async function readInto(entry: MenuRecord): Promise<void> {
 test('/web is a sessionless LOCAL command name', () => {
   assert.ok(SESSIONLESS_COMMANDS.has('web'), 'a first-boot /web must never create a Session')
   assert.ok(LOCAL_COMMANDS.has('web'), '/web is a Client-local control entry')
-})
-
-test('the Direct backend refuses the TSP /web explicitly and opens no menu', async () => {
-  const h = setup({ backendKind: 'direct' })
-  const result = await h.invoke()
-  assert.equal(result.kind, 'error')
-  assert.equal(result.text, 'Web frontend controls are available only in a Split Client.')
-  assert.equal(h.recording.menus.length, 0, 'no menu is presented outside a Split Client')
-  assert.match(h.recording.notices[0]?.text ?? '', /available only in a Split Client/u)
 })
 
 test('the menu opens on the loading projection and the request read reaches the Host once', async () => {
@@ -278,14 +268,6 @@ test('the PiTui /web is the ONE Settings deep link: zero Host read, zero URL, ze
   assert.deepEqual(h.copied, [], 'no launch URL is requested or copied')
   assert.deepEqual(h.openedUrls, [], 'no URL is opened')
   assert.equal(h.recording.menus.length, 0, 'no overlay is presented any more')
-})
-
-test('the PiTui /web reaches the page on Direct too (the page states the capability)', async () => {
-  const h = setup({ pitui: true, backendKind: 'direct' })
-  const result = await h.invoke()
-  assert.deepEqual(result, { kind: 'success' }, 'Direct no longer refuses the entry')
-  assert.deepEqual(h.settingsOpens, [1])
-  assert.equal(h.recording.notices.length, 0, 'no unsupported notice is emitted by the command')
 })
 
 test('a failed Settings page mount is returned as the real command error', async () => {

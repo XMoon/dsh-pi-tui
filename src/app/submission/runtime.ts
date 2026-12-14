@@ -1731,9 +1731,6 @@ export interface HostCommandSubmissionDeps {
     readonly preparedAttachments: PreparedCommandAttachments
     readonly signal: AbortSignal
   }) => Promise<HostCommandOutcome>
-  readonly beginCommandSettlement: () => void
-  readonly abortCommandSettlement: () => void
-  readonly settleCommandSettlement: () => void
   readonly trackSettlementWork: (work: Promise<unknown>) => void
   readonly captureCommandHealthRef: () => unknown
   readonly clearCommandHealthError: (ref: unknown) => void
@@ -1870,27 +1867,14 @@ export function executeHostCommandSubmission(
     if (commandPlaneLine && tuiOwnedCommand) {
       finishNavigationIntent = deps.beginNavigationIntent(input.parsedName)
     }
-    // The post-command-settlement window opens HERE.
-    deps.beginCommandSettlement()
-    let settled: Promise<HostCommandOutcome>
-    try {
-      settled = Promise.resolve(deps.invokeCommandPlane({
-        toggled,
-        commandPlaneLine,
-        tuiOwnedCommand,
-        hostAttachmentsDeclared,
-        preparedAttachments: input.preparedCommandAttachments,
-        signal: deps.commandSignal(),
-      }))
-    } catch (error) {
-      // A SYNCHRONOUS throw means the handler never ran: close the window
-      // synchronously and rethrow.
-      deps.abortCommandSettlement()
-      throw error
-    }
-    settled = settled.then(outcome => {
-      return outcome
-    }).finally(deps.settleCommandSettlement)
+    const settled = Promise.resolve(deps.invokeCommandPlane({
+      toggled,
+      commandPlaneLine,
+      tuiOwnedCommand,
+      hostAttachmentsDeclared,
+      preparedAttachments: input.preparedCommandAttachments,
+      signal: deps.commandSignal(),
+    }))
     deps.trackSettlementWork(settled)
     return settled
   }, {

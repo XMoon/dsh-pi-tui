@@ -25,9 +25,9 @@ import { WorkspaceArchiveObservation } from '../../src/app/session/workspace-arc
 import { SupersededReadError } from '../../src/runtime/read-error.ts'
 import { TuiApp, type EditorWorkspaceEntryControl, type SubagentViewerTarget } from '../../src/tui-app.ts'
 import { DraftImageStore } from '../../src/client/media/image/draft-store.ts'
-import { DirectCatalogPort } from '../../src/runtime/direct/catalog-direct.ts'
-import { DirectConfigPort } from '../../src/runtime/direct/config-direct.ts'
-import { DirectHostFilePort } from '../../src/runtime/direct/host-file-direct.ts'
+import type { Catalog } from '../../src/runtime/catalog-port.ts'
+import type { ConfigPort } from '../../src/runtime/config-port.ts'
+import type { HostFilePort } from '../../src/runtime/host-file-port.ts'
 import { createClientCommandRegistry } from '../../src/app/command/client-command-registry.ts'
 import type { SessionContentSearchPage, SessionReader, SessionSummary } from '../../src/runtime/session-reader-port.ts'
 import type { SessionMarkdownReadResult } from '../../src/runtime/session-markdown-port.ts'
@@ -600,7 +600,7 @@ function harness(options: {
     get defaultIntentOutcome() { return undefined },
     openScheduleWorkspace: () => ({ kind: 'success' } as const),
     ...sessionScopeFacts(() => state.agent, () => 1),
-    backendKind: options.backendKind ?? 'direct',
+    backendKind: 'remote' as const,
     sessionPolicy: unconfiguredSessionPolicyPort(),
     sessionMarkdown: {
       read: (sessionId, signal) => {
@@ -632,7 +632,10 @@ function harness(options: {
     defaultIntentRecord: undefined,
     settleIntent: () => {},
     tuiSettings: undefined,
-    agents: { ...(options.agents ?? {}) } as never,
+    agents: {
+      captureWorkspaceNewConversation: () => ({ generation: { id: 1 } }),
+      ...(options.agents ?? {}),
+    } as never,
     sessionReader,
     sessionWriter: {
       prompt: async () => ({ kind: 'committed' as const, value: undefined }),
@@ -651,11 +654,15 @@ function harness(options: {
       },
       onApprovalRequest: () => {},
       },
-    catalog: new DirectCatalogPort(ctx as never, () => undefined),
-    config: new DirectConfigPort(ctx as never, undefined, () => undefined),
-    commandRegistry: ctx.get('commands') as never,
+    catalog: {
+      models: { readDirectory: async () => ({ default: undefined, providers: [], groups: [], errors: [] }), setSessionModel: async () => ({ kind: 'unavailable', reason: 'test' }), readSessionDefault: () => undefined, readLastUsed: () => undefined },
+      presets: { list: async () => ({ default: undefined, presets: [] }), resolve: async () => ({}), selectBlank: async () => ({ kind: 'unavailable', reason: 'test' }) },
+      skills: { standing: async () => ({ catalog: { skills: [], complete: true } }), session: async () => ({ catalog: { skills: [], complete: true } }) },
+    } as unknown as Catalog,
+    config: { configReadiness: () => 'ready' } as unknown as ConfigPort,
+    commandRegistry: undefined,
     clientCommands: createClientCommandRegistry(parseCommand),
-    hostFile: options.hostFile ?? new DirectHostFilePort(() => undefined),
+    hostFile: options.hostFile ?? ({ discover: async () => ({ kind: 'unavailable', reason: 'test' }), canonicalizeMentions: async (_scope: unknown, text: string) => text } as unknown as HostFilePort),
     hostShellCompletion: { pathAuthority: 'client', pathLiteralDialect: 'bash', complete: async () => ({ kind: 'ok', candidates: [] }) },
     requestExit: () => {},
     cwd: '/ws',
@@ -664,7 +671,7 @@ function harness(options: {
     copyToClipboard: async () => true,
     imageLimits: () => undefined,
     insertIntoEditor: () => {},
-    prepareDraftMessage: async (text) => ({ role: 'user', id: `u:${text}`, content: [{ type: 'text', text }], source: { kind: 'user' } }) as never,
+    prepareTransportMessage: async (text: string) => ({ role: 'user', id: `u:${text}`, content: [{ type: 'text', text }], source: { kind: 'user' } }) as never,
     signal: options.signal ?? new AbortController().signal,
     switchSession: async () => undefined,
     switchSessionOutcome: async (id: string, scope?: SessionScope): Promise<SessionSwitchOutcome> => {
@@ -672,7 +679,7 @@ function harness(options: {
       return new Promise<SessionSwitchOutcome>((resolve) => { pendingSwitch = resolve })
     },
     transitionTo: options.transitionTo ?? (async <T>(steps: { create: () => Promise<T> }) => ({ ok: true, next: await steps.create() })),
-    ...(options.transitionToActualId === undefined ? {} : { transitionToActualId: options.transitionToActualId }),
+    transitionToActualId: (options.transitionToActualId ?? options.transitionTo ?? (async <T>(steps: { create: () => Promise<T> }) => ({ ok: true, next: await steps.create() }))) as TuiCommandRunner['transitionToActualId'],
     ...(options.activateFirstSession === undefined ? {} : { activateFirstSession: options.activateFirstSession }),
     ...(options.supersedeFirstActivation === undefined ? {} : { supersedeFirstActivation: options.supersedeFirstActivation }),
     currentPreset: () => undefined,
@@ -685,9 +692,6 @@ function harness(options: {
     sessionBlank: () => undefined,
     refreshStatus: () => {},
     applyFooterSettings: () => {},
-    progressUpdatesState: { mode: 'milestones' },
-    responseStyleState: { style: 'default' },
-    gitAttributionState: { mode: 'off' },
     displayPreset: () => 'full' as const, setDisplayPreset: () => ({ kind: 'unchanged' as const, preset: 'full' as const }),
     setNotificationMode: () => {},
     currentNotificationMode: () => 'unfocused',
@@ -708,7 +712,7 @@ function harness(options: {
     exit: () => {},
   }
   const installed = registerTuiCommandsWithDirectSeams(runner)
-  const def = defs.find(entry => entry.name === 'sessions')
+  const def = runner.clientCommands?.get('sessions')
   assert.ok(def?.handler !== undefined, 'the sessions command must register')
   type CommandOutcome = { kind: 'success' } | { kind: 'error'; text: string }
   const invokeDefinition = (target: { handler?: unknown }, rawInput: string): Promise<CommandOutcome> =>
@@ -764,7 +768,7 @@ function harness(options: {
     settleSwitch: (outcome) => { assert.ok(pendingSwitch !== undefined, 'no accepted resume is pending'); pendingSwitch(outcome) },
     runSessions: invoke,
     runCommand: (name, rawInput = '') => {
-      const command = defs.find(entry => entry.name === name)
+      const command = runner.clientCommands?.get(name)
       assert.ok(command?.handler !== undefined, `the ${name} command must register`)
       return invokeDefinition(command!, rawInput)
     },
@@ -1183,26 +1187,6 @@ test('a thrown superseded actual commit is UI-silent and consumes no staged refs
     const result = await h.runCommand('new')
     assert.deepEqual(result, { kind: 'success' })
     assert.equal(cleared, 0)
-  } finally {
-    h.close()
-  }
-})
-
-test('successful Direct sessionless New keeps the original unpinned cleanup', async () => {
-  let cleared = 0
-  const h = harness({
-    backendKind: 'direct',
-    currentSessionId: undefined,
-    agents: {
-      resolveWorkspace: (async () => ({ workspaceId: 'ws-a', path: '/ws' })) as never,
-      create: (async (options: { sessionId?: string }) => ({ session: { id: String(options.sessionId) } })) as never,
-    },
-  })
-  h.runner.imageStore.clearUnpinned = () => { cleared += 1 }
-  try {
-    const result = await h.runCommand('new')
-    assert.equal(result.kind, 'success', JSON.stringify(result))
-    assert.equal(cleared, 1)
   } finally {
     h.close()
   }

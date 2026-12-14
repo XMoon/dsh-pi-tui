@@ -37,7 +37,6 @@ import { runReservedSubmit } from './submit-flow.ts'
 
 import type { DraftImageStore } from '../../client/media/image/draft-store.ts'
 import { consumeDraftAttachments, draftHasAttachments, draftHasImages, pinDraftAttachments } from '../../client/media/draft-attachments.ts'
-import { prepareUserMessage, type DirectPrepareInputDeps } from './direct-message-preparation.ts'
 import {
   serializeCommandAttachments,
   snapshotCommandAttachments,
@@ -90,11 +89,8 @@ export type LocalCommandHandler = (invocation: LocalCommandInvocation) => Return
 export interface SubmissionCommandPlane<ExactAgent> {
   /** Whether the composition provides a command service at all. */
   available(): boolean
-  /** Execute one TUI-owned command line in-process (Direct compatibility:
-   *  the exact Direct Agent the line was captured against). */
+  /** Execute one TUI-owned command line in-process (when available). */
   execute(agent: ExactAgent, line: string, attachments: readonly unknown[], signal: AbortSignal): Promise<HostCommandExecution | undefined>
-  /** The command-service fallback handler for one local command name. */
-  findHandler(name: string): LocalCommandHandler | undefined
 }
 
 /** The A5b-3 command authority seams the submission path consumes. */
@@ -185,9 +181,6 @@ export interface SubmissionControllerDeps<ExactAgent extends SubmissionAgentLike
     capturePendingFirstActivation?(options?: { readonly joinedByInput?: boolean }): FirstSessionActivationAttempt | undefined
     isFirstActivationPending?(): boolean
     isFirstOwnerDegraded?(): boolean
-    beginCommandSettlement(): void
-    abortCommandSettlement(): void
-    settleCommandSettlement(): void
     trackSettlementWork(work: Promise<unknown>): void
   }
   /** The bound submission runtime (the SOLE writer/admission owner). */
@@ -318,10 +311,9 @@ export interface SubmissionControllerDeps<ExactAgent extends SubmissionAgentLike
   readonly model: {
     readonly selected: { readonly current: { readonly provider: string; readonly model: string } | undefined }
   }
-  /** The Direct submission services (read at construction, like the old site). */
   readonly image: {
-    attachments(): DirectPrepareInputDeps['attachments']
-    llm(): DirectPrepareInputDeps['llm']
+    attachments(): unknown
+    llm(): unknown
   }
   /** The Direct TUI-settings facade (read live). */
   readonly tuiSettings: { get(): TuiSettingsDoc } | undefined
@@ -426,8 +418,6 @@ export interface SubmissionController {
   observeDurable(rpcId: string): void
   /** The client-local presentation echoes for one session. */
   snapshotEchoes(sessionId: string | undefined): readonly import('./presentation.ts').SubmissionPresentationItem[] | undefined
-  /** The image submission deps the command runner consumes. */
-  prepareDeps(): DirectPrepareInputDeps
   /** Publish one local submission echo. The composition root resolves the
    *  exact Agent and reports the facts; the OWNER derives the placement. */
   beginLocalSubmission(input: {
@@ -862,37 +852,6 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
     // (review finding).
     const prefix = deps.liveAgent() === undefined ? 'could not start a session' : 'submission failed'
     deps.app().notify(`${prefix}: ${message}`, 'error')
-  }
-
-  /** The Direct submission surface (plan §13): the live attachment/llm
-   * services + the CURRENT provider/model, re-read at submit time (the
-   * TUI supports runtime model switching — never a startup snapshot). */
-  
-  const submitDeps: DirectPrepareInputDeps = {
-    attachments: deps.image.attachments(),
-    get fileStore() { return deps.drafts.files },
-    signal: deps.signal,
-    llm: deps.image.llm(),
-    // The `@`-mention send seam (M1.10 → M3-3A official semantics): the
-    // submitted text stays LITERAL — the Host's FILE_REFERENCE_PROMPT owns
-    // relative-path resolution — and the seam routes through the port so a
-    // future official carrier (if one ever exists) lands in one place.
-    canonicalizeMentions: (text) => deps.backend.hostFile.canonicalizeMentions({ kind: 'session', sessionId: deps.liveAgent()?.session.id ?? '' }, text),
-    currentModel: () => {
-      // The AUTHORITATIVE model for the next step is the mutable
-      // selection's `current` (/model writes it; prompt assembly reads
-      // it) — never `agentNow().options`, which holds the agent's launch
-      // configuration and does not move on /model (review finding 1).
-      const current = deps.model.selected.current
-      if (current !== undefined) return { provider: current.provider, model: current.model }
-      // No selection assembled yet (pre-/model or a sessionless start):
-      // fall back to the agent's launch options as the best known pair.
-      const agent = deps.liveAgent()
-      if (agent === undefined) return undefined
-      // (Renamed local: `model` is the model-selection owner in this scope.)
-      const { provider, model: launchModel } = agent.options
-      return provider === undefined || launchModel === undefined ? undefined : { provider, model: launchModel }
-    },
   }
 
   // Every accepted user submission takes one FIFO turn before async
@@ -1711,21 +1670,6 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
                 return Promise.resolve({ kind: 'committed', matched: false } as HostCommandOutcome)
               }
               if (tuiOwnedCommand) {
-                // PR4 §1.3 — the explicit TUI_BUILTIN/SKILL_WRAPPER route.
-                // A REAL Direct Agent (the branch where the in-process
-                // command service owns the dispatch surface) keeps the
-                // existing executor path unchanged; the Remote structural
-                // projection executes through the CLIENT registry — the
-                // projected agent must never reach `ctx.commands.execute`.
-                if (directAgent !== undefined) {
-                  // A TUI-owned/client line refuses staged attachments in the
-                  // composer policy; its command plane never receives a wire.
-                  return deps.commandPlane.execute(directAgent, commandLine, [], commandSignal).then((execution: HostCommandExecution | undefined) => {
-                    return execution === undefined
-                      ? { kind: 'committed', matched: false } as const
-                      : { kind: 'committed', matched: true, execution } as const
-                  })
-                }
                 // F1/F4: THIS branch is the card-less route. The Client command
                 // registry appends no `command/run` row, so nothing renders the
                 // handler's `CommandResult.text` — publish a returned error once,
@@ -1794,9 +1738,6 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
                 })
               })
             }),
-          beginCommandSettlement: () => deps.session.beginCommandSettlement(),
-          abortCommandSettlement: () => deps.session.abortCommandSettlement(),
-          settleCommandSettlement: () => deps.session.settleCommandSettlement(),
           trackSettlementWork: (work) => deps.session.trackSettlementWork(work),
           captureCommandHealthRef: () => {
             // RE-CAPTURE at invocation time: the runOwned factory runs
@@ -1970,10 +1911,7 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
     const clientHandler = deps.command.clientClaimsLine(parsed)
       ? deps.command.clientCommands.get(parsed.name)
       : undefined
-    const planeHandler = clientHandler === undefined && deps.backendKind === 'direct'
-      ? deps.commandPlane.findHandler(parsed.name)
-      : undefined
-    if (bridgeHandler === undefined && clientHandler === undefined && planeHandler === undefined) {
+    if (bridgeHandler === undefined && clientHandler === undefined) {
       // The "sessionless" command is actually unknown: it falls back to
       // a session dispatch — the history row goes through the
       // deferred-start gate (persist AFTER the session exists, with the
@@ -1987,9 +1925,8 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
       rawInput: parsed.rawInput,
       signal: deps.signal,
     } as LocalCommandInvocation
-    const handler = (bridgeHandler ?? (clientHandler !== undefined
-      ? (invocation: LocalCommandInvocation) => clientHandler.handler(invocation as never)
-      : planeHandler!)) as LocalCommandHandler
+    const handler = (bridgeHandler ?? ((invocation: LocalCommandInvocation) =>
+      clientHandler!.handler(invocation as never))) as LocalCommandHandler
     if (handler === undefined) {
       dispatchViaSession(text, persistHistory, delivery)
       return
@@ -3389,10 +3326,12 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
    *  `SessionFace.prompt()` owns that request field. `async` keeps the declared
    *  Promise contract for the sampling throw (a refusal is a rejection, never a
    *  synchronous throw from a Promise-returning entry). */
-  const prepareMessage = async (text: string, requestId: string): Promise<unknown> =>
-    deps.prepareTransport !== undefined
-      ? deps.prepareTransport(text, requestId)
-      : prepareUserMessage(text, deps.drafts.images, submitDeps, { requestId, clientTimeZone: clientTimeZone() })
+  const prepareMessage = async (text: string, requestId: string): Promise<unknown> => {
+    if (deps.prepareTransport === undefined) {
+      throw new Error('submission controller requires prepareTransport')
+    }
+    return deps.prepareTransport(text, requestId)
+  }
 
   return {
     submit,
@@ -3428,7 +3367,6 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
     markLatency: (sessionId, phase) => { submitLatencyTracker.mark(sessionId, phase) },
     observeDurable: (rpcId) => pendingSubmissions.observeDurable(rpcId),
     snapshotEchoes: (sessionId) => submissionPresentation.snapshot(sessionId),
-    prepareDeps: () => submitDeps,
     beginLocalSubmission: ({ requestId, text, mode, running, sessionId, generation, ackToken }) =>
       installLocalEcho(requestId, text, submissionPlacement(mode, running), sessionId, generation, ackToken),
     settleLocalSubmission: (requestId) => settleLocalSubmission(requestId),

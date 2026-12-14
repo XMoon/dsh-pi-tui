@@ -24,7 +24,52 @@ import type { TuiCommandRunner } from '../../src/commands.ts'
 import { createDiag } from '../../src/runtime/process/diagnostics.ts'
 import { TuiApp } from '../../src/tui-app.ts'
 import type { TuiSettingsLike } from '../../src/commands.ts'
-import { createDirectSettingsFixture, type DirectSettingsFixture } from '../support/direct-settings-fixture.ts'
+import type { TuiSettingsDoc, TuiSettingsPathOp } from '../../src/runtime/config-port.ts'
+import { isDeepStrictEqual } from 'node:util'
+
+interface DirectSettingsCall {
+  readonly ns: string
+  readonly ops: readonly TuiSettingsPathOp[]
+  readonly revision: number | undefined
+}
+interface DirectSettingsFixture {
+  readonly settings: TuiSettingsLike
+  readonly calls: readonly DirectSettingsCall[]
+  readonly document: () => TuiSettingsDoc
+  readonly revision: () => number
+}
+const SETTINGS_FIELD_DEFAULTS: Record<string, unknown> = {
+  theme: 'auto', iconStyle: 'emoji', footer: 'full', footerFallbackMode: 'default',
+  fullscreen: 'off', busyEnter: 'queue', localShellSandbox: 'bypass', homeEndKeys: 'input',
+  displayPreset: 'full', progressUpdates: 'milestones', responseStyle: 'default',
+  gitAttribution: 'off', notificationMode: 'unfocused', notificationMethod: 'auto',
+  terminalProgress: '9;4+7501', wheelScrollLines: '1',
+  footerLayout: undefined, footerCustomItems: undefined, footerCommand: undefined, keybindings: undefined,
+}
+function createDirectSettingsFixture(overrides: Record<string, unknown> = {}): DirectSettingsFixture {
+  const values: Record<string, unknown> = { ...SETTINGS_FIELD_DEFAULTS, ...overrides }
+  const calls: DirectSettingsCall[] = []
+  let revision = 7
+  const get = (): TuiSettingsDoc => ({ ...values } as unknown as TuiSettingsDoc)
+  const settings: TuiSettingsLike = {
+    get,
+    replace: async (next: TuiSettingsDoc) => {
+      const nextRecord = next as unknown as Record<string, unknown>
+      const keys = new Set([...Object.keys(values), ...Object.keys(nextRecord)])
+      const ops: TuiSettingsPathOp[] = []
+      for (const key of keys) {
+        if (isDeepStrictEqual(values[key], nextRecord[key])) continue
+        if (nextRecord[key] === undefined) { ops.push({ op: 'unset', path: [key] }); delete values[key] }
+        else { ops.push({ op: 'set', path: [key], value: nextRecord[key] }); values[key] = nextRecord[key] }
+      }
+      if (ops.length > 0) {
+        calls.push({ ns: 'pi-tui-preferences', ops, revision })
+        revision += 1
+      }
+    },
+  }
+  return { settings, calls, document: get, revision: () => revision }
+}
 import { registerTuiCommandsWithDirectSeams } from '../support/register-tui-commands.ts'
 import { DEFAULT_FOOTER_LAYOUT } from '../../src/domain/footer/presets.ts'
 import { parseUserKeybindings } from '../../src/tui/keybindings/config.ts'

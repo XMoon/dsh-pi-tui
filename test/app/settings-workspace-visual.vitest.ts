@@ -21,8 +21,7 @@ import { Context } from '@deepseek-ai/cordis'
 import { parseCommand } from '@deepseek-ai/dsh-commands'
 import { stripTerminalSequences, visibleWidth } from '@xmoon76/pi-tui'
 import { createClientCommandRegistry } from '../../src/app/command/client-command-registry.ts'
-import { registerTuiCommands, resolveComposerDelivery, type TuiCommandRunner } from '../../src/commands.ts'
-import { installGitAttributionPrompt, type SystemPromptLike } from '../../src/app/direct/system-prompt.ts'
+import { registerTuiCommands, resolveComposerDelivery, type TuiCommandRunner, type TuiSettingsLike } from '../../src/commands.ts'
 import { createNotificationRuntime } from '../../src/app/surface/notification-runtime.ts'
 import { resolveSubmitDelivery } from '../../src/app/submission/command-policy.ts'
 import { createSettingsRuntime } from '../../src/app/surface/settings-runtime.ts'
@@ -40,13 +39,52 @@ import { color, currentPalette, setTheme } from '../../src/tui/theme/runtime.ts'
 import { darkColors, lightColors } from '../../src/domain/display/theme.ts'
 import { ThemeRegistry } from '../../src/extension/internal/theme-registry.ts'
 import { SettingsRegistry } from '../../src/extension/internal/settings-registry.ts'
-import { createDirectSettingsFixture } from '../support/direct-settings-fixture.ts'
+import { isDeepStrictEqual } from 'node:util'
 import { waitForFrame } from '../support/frame-wait.ts'
 import { themePickerRows } from '../../src/app/surface/theme-selection.ts'
-import type { CredentialProviderOption, ExtensionConfigsConfig, TuiSettingsDoc, VisualToolsState, WebStartupPreferenceState, BackendStartupPreferenceState, PublicBackendValue, AcpStartupPreferenceState } from '../../src/runtime/config-port.ts'
+import type { CredentialProviderOption, ExtensionConfigsConfig, TuiSettingsDoc, TuiSettingsPathOp, VisualToolsState, WebStartupPreferenceState, AcpStartupPreferenceState } from '../../src/runtime/config-port.ts'
+type PublicBackendValue = 'direct' | 'daemon'
+interface BackendStartupPreferenceState {
+  readonly backend: PublicBackendValue
+  readonly revision: number
+  readonly generation?: object
+  readonly userOverridden?: boolean
+}
+function createDirectSettingsFixture(overrides: Record<string, unknown> = {}) {
+  const values: Record<string, unknown> = {
+    theme: 'auto', iconStyle: 'emoji', footer: 'full', footerFallbackMode: 'default',
+    fullscreen: 'off', busyEnter: 'queue', localShellSandbox: 'bypass', homeEndKeys: 'input',
+    displayPreset: 'full', progressUpdates: 'milestones', responseStyle: 'default',
+    gitAttribution: 'off', notificationMode: 'unfocused', notificationMethod: 'auto',
+    terminalProgress: '9;4+7501', wheelScrollLines: '1',
+    footerLayout: undefined, footerCustomItems: undefined, footerCommand: undefined, keybindings: undefined,
+    ...overrides,
+  }
+  const calls: Array<{ readonly ns: string; readonly ops: readonly TuiSettingsPathOp[]; readonly revision: number | undefined }> = []
+  let revision = 7
+  const get = (): TuiSettingsDoc => ({ ...values } as unknown as TuiSettingsDoc)
+  const settings: TuiSettingsLike = {
+    get,
+    replace: async (next: TuiSettingsDoc) => {
+      const nextRecord = next as unknown as Record<string, unknown>
+      const keys = new Set([...Object.keys(values), ...Object.keys(nextRecord)])
+      const ops: TuiSettingsPathOp[] = []
+      for (const key of keys) {
+        if (isDeepStrictEqual(values[key], nextRecord[key])) continue
+        if (nextRecord[key] === undefined) { ops.push({ op: 'unset', path: [key] }); delete values[key] }
+        else { ops.push({ op: 'set', path: [key], value: nextRecord[key] }); values[key] = nextRecord[key] }
+      }
+      if (ops.length > 0) {
+        calls.push({ ns: 'pi-tui-preferences', ops, revision })
+        revision += 1
+      }
+    },
+  }
+  return { settings, calls, document: get, revision: () => revision }
+}
 import type { WebAccessStatus } from '../../src/runtime/web-access-port.ts'
 import type { AcpAccessStatus } from '../../src/runtime/acp-access-port.ts'
-import { serializeTuiSettingsMutation } from '../../src/runtime/config-port.ts'
+import { SETTINGS_WRITE_NOT_DISPATCHED_CODE, serializeTuiSettingsMutation } from '../../src/runtime/config-port.ts'
 import { registerTuiCommandsWithDirectSeams } from '../support/register-tui-commands.ts'
 import { VirtualTerminal } from '../support/virtual-terminal.ts'
 import type {
@@ -4944,12 +4982,12 @@ test('an unavailable or unreadable Shell section stays a truthful read-only grou
   unreadable.dispose()
 })
 
-test('Host owns Backend, the Web UI page, the ACP access page and Session log; Tools keeps no duplicate row', async () => {
+test('Host owns Daemon setup, the Web UI page, the ACP access page and Session log; Tools keeps no duplicate row', async () => {
   const h = setup({ columns: 200, rows: 50, sessionLog: { enabled: true, inherited: true } })
   await h.open('Host')
   await key(h, '\r')
   const general = h.rowsPlain()
-  const order = ['Backend', 'Web UI', 'ACP access', 'Session log upload']
+  const order = ['Daemon setup', 'Web UI', 'ACP access', 'Session log upload']
     .map(label => general.findIndex(line => line.includes(label)))
   for (const [index, row] of order.entries()) {
     assert.ok(row >= 0, `Host paints ${JSON.stringify(order[index])}:\n${h.view()}`)
@@ -6393,7 +6431,7 @@ test('a confirmed Theme commit whose write is refused reports the real failure a
     rows: 40,
     doc: { theme: 'dark' },
     themes: pluginThemes(),
-    applyReplace: () => { throw new Error('settings namespace "tui-app" changed since it was read') },
+    applyReplace: () => { throw Object.assign(new Error('settings namespace "tui-app" changed since it was read'), { code: SETTINGS_WRITE_NOT_DISPATCHED_CODE }) },
   })
   await openSelectedRow(h, 'theme')
   await key(h, '\r')
@@ -6433,7 +6471,7 @@ test('Retry save re-dispatches the failed value once the write can succeed', asy
     doc: { theme: 'dark' },
     themes: pluginThemes(),
     applyReplace: (next) => {
-      if (refuse) throw new Error('temporarily unavailable')
+      if (refuse) throw Object.assign(new Error('temporarily unavailable'), { code: SETTINGS_WRITE_NOT_DISPATCHED_CODE })
       Object.assign(h.doc, next)
     },
   })
@@ -6921,10 +6959,10 @@ test('a write the authority readably disagrees with is Not saved, never Verified
 
   assert.equal(h.replacements(), 1)
   assert.equal(h.doc.theme, 'dark', 'the document really still holds the old value')
-  // The write RETURNED SUCCESS and the authority READABLY disagrees: the value is not
-  // stored, so it is a failure — "verification unavailable" would claim the readback
-  // could not be performed, which is false here.
-  assert.match(h.view(), /Not saved · the write reported success, but the authoritative document reads dark/)
+  // The write RETURNED SUCCESS and the authority READABLY disagrees: state that
+  // the document currently reads the old value without claiming the accepted
+  // mutation was refused.
+  assert.match(detailsPaneText(h), /Commit accepted · verification unavailable · the write reported success, but the authoritative document currently reads dark/)
   assert.ok(!h.view().includes('Verified'), 'an unconfirmed value is never Verified')
   assert.match(h.view(), /Retry save/, 'and the row offers the explicit retry')
   h.dispose()
@@ -7325,7 +7363,7 @@ test('a dispatched write that fails after the workspace closed still leaves a di
     doc: { theme: 'dark' },
     themes: pluginThemes(),
     holdOwned: true,
-    applyReplace: () => { throw new Error('settings namespace "tui-app" changed since it was read') },
+    applyReplace: () => { throw Object.assign(new Error('settings namespace "tui-app" changed since it was read'), { code: SETTINGS_WRITE_NOT_DISPATCHED_CODE }) },
   })
   await openSelectedRow(h, 'theme')
   await key(h, '\r')
@@ -7552,7 +7590,7 @@ test('a refused write whose value an external writer already set is neither acce
   assert.match(frame, /Outcome unknown/, `the attribution is stated as unknown:\n${h.view()}`)
   assert.doesNotMatch(frame, /Commit accepted/, 'this request was never accepted')
   assert.doesNotMatch(frame, /Not saved · (settings|the)/, 'and it is not presented as a refusal either')
-  assert.match(frame, /already reads light/, 'the reachable fact (the authority matches) is reported')
+  assert.match(frame, /currently reads light/, 'the reachable fact (the authority matches) is reported')
   assert.ok(h.view().includes('Retry save'), 'a retry stays available')
   h.dispose()
 })
@@ -7642,8 +7680,8 @@ test('a rejected write whose field an external writer moved to a THIRD value is 
   const frame = h.view().replace(/\s+/gu, ' ')
   assert.equal(h.doc.theme, 'auto', 'the authority now carries a third value')
   assert.match(frame, /Outcome unknown ·/, `the outcome is not attributed:\n${h.view()}`)
-  assert.match(frame, /no longer reads the value/, 'and the reason names the third-value fact')
-  assert.match(frame, /request started from either/, 'and the un-attributable outcome')
+  assert.match(frame, /currently reads auto/, 'and the reason names the third-value fact')
+  assert.match(frame, /cannot be confirmed/, 'and the un-attributable outcome')
   assert.doesNotMatch(frame, /Not saved/, 'this is not a provable refusal')
   assert.doesNotMatch(frame, /Commit accepted/, 'and not a claimed acceptance either')
   assert.ok(h.view().includes('Retry save'), 'a retry stays available')
@@ -10107,12 +10145,10 @@ test('Progress updates writes the SAME shared state and persists Off / Milestone
   await key(h, '\r')
   await h.vt.waitForRender()
 
-  assert.equal(h.progressUpdatesState.mode, 'off', 'the shared object the prompt provider reads changed')
   assert.equal(fixture.document().progressUpdates, 'off', 'the cadence really persisted')
   assert.equal(fixture.document().responseStyle, 'default', 'the OTHER prompt axis is untouched')
-  assert.equal(h.responseStyleState.style, 'default', 'the live response style is untouched')
   assert.match(h.view(), /Status\s+Verified/u)
-  assert.match(h.view(), /Persisted\s+off/u, 'the persisted fact follows the stored value')
+  assert.match(h.view(), /Value\s+off/u, 'the persisted fact follows the stored value')
   h.dispose()
 })
 
@@ -10120,7 +10156,6 @@ test('Progress updates writes the SAME shared state and persists Off / Milestone
 test('Response style writes the SAME shared state and never touches the progress axis', async () => {
   const fixture = createDirectSettingsFixture({ progressUpdates: 'frequent', responseStyle: 'default' })
   const h = setup({ columns: 140, rows: 40, tuiSettings: fixture.settings })
-  h.progressUpdatesState.mode = 'frequent'
   await h.open('Conversation')
   await key(h, '\r')
   for (let step = 0; step < 4; step += 1) await key(h, '\x1b[B') // -> Response style
@@ -10129,10 +10164,8 @@ test('Response style writes the SAME shared state and never touches the progress
   await key(h, '\r')
   await h.vt.waitForRender()
 
-  assert.equal(h.responseStyleState.style, 'concise', 'the shared response-style object changed')
   assert.equal(fixture.document().responseStyle, 'concise')
-  assert.equal(h.progressUpdatesState.mode, 'frequent', 'the progress axis is untouched in memory')
-  assert.equal(fixture.document().progressUpdates, 'frequent', 'and untouched in the document')
+  assert.equal(fixture.document().progressUpdates, 'frequent', 'the progress axis is untouched in the document')
   assert.match(h.view(), /Status\s+Verified/u)
   h.dispose()
 })
@@ -10170,7 +10203,6 @@ test('a completed write whose re-read is unavailable is Commit accepted, never V
   await h.vt.waitForRender()
 
   assert.equal(h.replacements(), 1, 'the document write really ran')
-  assert.equal(h.responseStyleState.style, 'concise', 'the runtime fact stays applied')
   assert.match(h.view(), /Commit accepted/u, 'a completed write without a readback is accepted, not verified')
   assert.match(h.view(), /verification unavailable/u)
   assert.ok(!h.view().includes('Status  Verified'), 'an unperformed readback is never Verified')
@@ -10178,7 +10210,7 @@ test('a completed write whose re-read is unavailable is Commit accepted, never V
 })
 
 // Regression: C2-R1 acceptance R1-11.
-test('a write the authority readably disagrees with is Not saved and keeps both facts apart', async () => {
+test('a write the authority readably disagrees with is Commit accepted and never Verified', async () => {
   const h = setup({
     columns: 140,
     rows: 40,
@@ -10193,11 +10225,9 @@ test('a write the authority readably disagrees with is Not saved and keeps both 
   await key(h, '\r')
   await h.vt.waitForRender()
 
-  assert.equal(h.responseStyleState.style, 'concise', 'the live fact applied first (apply-first contract)')
-  assert.match(h.view(), /Not saved · the write reported success/u)
-  assert.match(h.view(), /authoritative document reads/u)
-  assert.match(h.view(), /Value\s+concise/u, 'the runtime fact is still shown as applied')
-  assert.match(h.view(), /Persisted\s+default/u, 'the stored fact still reads the old value')
+  assert.match(detailsPaneText(h), /Commit accepted · verification unavailable · the write reported success/u)
+  assert.match(detailsPaneText(h), /authoritative document currently reads/u)
+  assert.match(h.view(), /Value\s+default/u, 'the stored fact still reads the old value')
   assert.match(h.view(), /Retry save/u)
   assert.ok(!h.view().includes('Status  Verified'))
   h.dispose()
@@ -10209,7 +10239,7 @@ test('a refused write is attributed from a fresh read: base, expected and unread
     columns: 140,
     rows: 40,
     doc: { responseStyle: 'default' },
-    applyReplace: () => { throw new Error('settings namespace "tui-app" changed since it was read') },
+    applyReplace: () => { throw Object.assign(new Error('settings namespace "tui-app" changed since it was read'), { code: SETTINGS_WRITE_NOT_DISPATCHED_CODE }) },
   })
   await notSaved.open('Conversation')
   await key(notSaved, '\r')
@@ -10218,10 +10248,8 @@ test('a refused write is attributed from a fresh read: base, expected and unread
   await key(notSaved, '\x1b[B')
   await key(notSaved, '\r')
   await notSaved.vt.waitForRender()
-  assert.match(notSaved.view(), /Not saved · the response style is applied/u)
-  assert.match(notSaved.view(), /storing it failed/u)
+  assert.match(notSaved.view(), /Not saved · storing the response style failed/u)
   assert.ok(!notSaved.view().includes('Status  Verified'))
-  assert.equal(notSaved.responseStyleState.style, 'concise', 'the refused persistence keeps the applied runtime')
   notSaved.dispose()
 
   // A rejection whose fresh read already carries the REQUESTED value: neither
@@ -10243,7 +10271,7 @@ test('a refused write is attributed from a fresh read: base, expected and unread
   await key(expected, '\r')
   await expected.vt.waitForRender()
   assert.match(expected.view(), /Outcome unknown/u, 'a value already in place is never attributed as this commit')
-  assert.match(expected.view(), /already reads concise/u)
+  assert.match(expected.view(), /currently reads concise/u)
   expected.dispose()
 
   // A rejection whose fresh read carries a THIRD value: someone else wrote in
@@ -10265,11 +10293,11 @@ test('a refused write is attributed from a fresh read: base, expected and unread
   await key(third, '\r')
   await third.vt.waitForRender()
   assert.match(third.view(), /Outcome unknown/u, 'a third value is never a refusal')
-  assert.match(third.view(), /started from either/u)
+  assert.match(third.view(), /currently reads explanatory/u)
   third.dispose()
 
-  // A non-ready backend is refused BEFORE the write: the runtime still applies,
-  // and NO document write is dispatched (the readiness gate, not the classifier).
+  // A non-ready backend is refused BEFORE the write: NO document write is
+  // dispatched (the readiness gate, not the classifier).
   const staleGate = setup({
     columns: 140,
     rows: 40,
@@ -10283,8 +10311,8 @@ test('a refused write is attributed from a fresh read: base, expected and unread
   await key(staleGate, '\x1b[B')
   await key(staleGate, '\r')
   await staleGate.vt.waitForRender()
-  assert.match(staleGate.view(), /Not saved · the response style is applied/u,
-    'the stale gate refuses the persistence BEFORE the write for the apply-first rows')
+  assert.match(detailsPaneText(staleGate), /Not saved · the configuration is stale; the response style was not stored/u,
+    'the stale gate refuses the persistence BEFORE the write')
   assert.equal(staleGate.replacements(), 0, 'the readiness gate dispatched no write')
   staleGate.dispose()
 
@@ -10312,8 +10340,6 @@ test('a refused write is attributed from a fresh read: base, expected and unread
   await key(unreadable, '\r')
   await unreadable.vt.waitForRender()
   assert.equal(unreadable.replacements(), 1, 'the rejected write really reached the document writer')
-  assert.equal(unreadable.responseStyleState.style, 'concise',
-    'the apply-first runtime fact stays live through the unreadable rejection')
   assert.match(unreadable.view(), /Outcome unknown/u,
     'a rejection whose readback is unavailable cannot be attributed to this commit')
   assert.match(detailPaneText(unreadable), /post-write describe failed/u, 'the real failure reason is stated')
@@ -10579,7 +10605,7 @@ test('the runtime fact drives [current] even when the document disagrees', async
   // the outcome is NOT attributed to this commit: it is `Outcome unknown`, never
   // a false `Not saved` for a value the authority really holds.
   assert.match(h.view(), /Outcome unknown/u)
-  assert.match(h.view(), /already reads minimal/u)
+  assert.match(h.view(), /currently reads minimal/u)
   assert.match(h.view(), /Retry save/u, 'the explicit retry stays reachable')
   h.dispose()
 })
@@ -10596,10 +10622,8 @@ test('every progress cadence persists and clears its own axis only', async () =>
     await highlightCandidate(h, target)
     await key(h, '\r')
     await h.vt.waitForRender()
-    assert.equal(h.progressUpdatesState.mode, target, `the shared state carries ${target}`)
     assert.equal(fixture.document().progressUpdates, target)
-    assert.equal(h.responseStyleState.style, 'default', 'the response axis is untouched in memory')
-    assert.equal(fixture.document().responseStyle, 'concise', 'and untouched in the document')
+    assert.equal(fixture.document().responseStyle, 'concise', 'the response axis is untouched in the document')
     assert.match(h.view(), /Status\s+Verified/u)
     h.dispose()
   }
@@ -10613,7 +10637,6 @@ test('every response style persists and clears its own axis only', async () => {
       responseStyle: target === 'concise' ? 'default' : 'concise',
     })
     const h = setup({ columns: 140, rows: 40, tuiSettings: fixture.settings })
-    h.progressUpdatesState.mode = 'frequent'
     await h.open('Conversation')
     await key(h, '\r')
     for (let step = 0; step < 4; step += 1) await key(h, '\x1b[B')
@@ -10621,10 +10644,8 @@ test('every response style persists and clears its own axis only', async () => {
     await highlightCandidate(h, target)
     await key(h, '\r')
     await h.vt.waitForRender()
-    assert.equal(h.responseStyleState.style, target, `the shared state carries ${target}`)
     assert.equal(fixture.document().responseStyle, target)
-    assert.equal(h.progressUpdatesState.mode, 'frequent', 'the progress axis is untouched in memory')
-    assert.equal(fixture.document().progressUpdates, 'frequent', 'and untouched in the document')
+    assert.equal(fixture.document().progressUpdates, 'frequent', 'the progress axis is untouched in the document')
     assert.match(h.view(), /Status\s+Verified/u)
     h.dispose()
   }
@@ -10706,7 +10727,7 @@ test('a FAILED new-field save retries the same value through the same writer', a
     rows: 40,
     doc: { progressUpdates: 'milestones' },
     applyReplace: (next) => {
-      if (refuse) throw new Error('settings namespace "tui-app" changed since it was read')
+      if (refuse) throw Object.assign(new Error('settings namespace "tui-app" changed since it was read'), { code: SETTINGS_WRITE_NOT_DISPATCHED_CODE })
       Object.assign(h.doc, next)
     },
   })
@@ -10718,8 +10739,7 @@ test('a FAILED new-field save retries the same value through the same writer', a
   await key(h, '\r')
   await h.vt.waitForRender()
   assert.equal(h.replacements(), 1, 'the first attempt really reached the document writer')
-  assert.match(h.view(), /Not saved · the progress updates cadence is applied/u)
-  assert.equal(h.progressUpdatesState.mode, 'frequent', 'the runtime fact stays applied')
+  assert.match(detailsPaneText(h), /Not saved · storing the progress updates cadence failed/u)
   assert.match(h.view(), /Retry save/u, 'the failed row offers the explicit retry')
 
   // The write can succeed now: Retry must re-dispatch the SAME value through the
@@ -10732,7 +10752,6 @@ test('a FAILED new-field save retries the same value through the same writer', a
   await h.vt.waitForRender()
   assert.equal(h.replacements(), 2, 'the retry used the same writer exactly once')
   assert.equal(h.doc.progressUpdates, 'frequent', 'the retried value is the one the user chose')
-  assert.equal(h.progressUpdatesState.mode, 'frequent', 'the live axis still carries it')
   assert.match(h.view(), /Status\s+Verified/u, 'the retry verifies its own authoritative re-read')
   assert.ok(!h.view().includes('Retry save'), 'a verified row offers no retry')
   h.dispose()
@@ -10868,51 +10887,36 @@ test('a PENDING apply-first commit already shows the RUNTIME value it applied', 
       runtimeFact: /Value\s+symbols/u,
       persistedFact: /Persisted\s+emoji/u,
     },
-    {
-      label: 'Progress updates',
-      category: 'Conversation',
-      steps: 3,
-      applied: 'off',
-      doc: { progressUpdates: 'milestones' } as Partial<TuiSettingsDoc>,
-      runtimeFact: /Value\s+off/u,
-      persistedFact: /Persisted\s+milestones/u,
-    },
-    {
-      label: 'Response style',
-      category: 'Conversation',
-      steps: 4,
-      applied: 'concise',
-      doc: { responseStyle: 'default' } as Partial<TuiSettingsDoc>,
-      runtimeFact: /Value\s+concise/u,
-      persistedFact: /Persisted\s+default/u,
-    },
   ] as const
 
   for (const entry of cases) {
     const h = setup({ columns: 140, rows: 40, doc: entry.doc, holdFirstReplace: true })
-    await h.open(entry.category)
-    await key(h, '\r')
-    for (let step = 0; step < entry.steps; step += 1) await key(h, '\x1b[B')
-    await key(h, '\r') // Detail -> the choice
-    await h.vt.waitForRender()
-    await highlightCandidate(h, entry.applied)
-    await key(h, '\r') // Confirm: the document write is held
-    await h.firstWriteStarted()
-    const pending = h.view()
-    assert.match(pending, /Saving…/u, `${entry.label} states the pending phase:\n${pending}`)
-    // For an apply-first row `primary` is `runtime`, so this field's RUNTIME fact
-    // is painted as `Value` and the OTHER fact carries its explicit label
-    // (`Persisted`) — the Detail never re-labels one as the other.
-    assert.match(pending, entry.runtimeFact,
-      `${entry.label} already shows the runtime value it applied, not the stale snapshot:\n${pending}`)
-    assert.match(pending, entry.persistedFact,
-      `${entry.label} still reports the stored value separately while pending:\n${pending}`)
-    assert.doesNotMatch(pending, /Value\s+(?:emoji|milestones|default)\b/u,
-      `${entry.label} never keeps the pre-commit runtime value as the primary fact:\n${pending}`)
-    assert.doesNotMatch(pending, /Status\s+Verified/u, `${entry.label} is not Verified before settlement`)
-    h.releaseFirstReplace()
-    await h.vt.waitForRender()
-    h.dispose()
+    try {
+      await h.open(entry.category)
+      await key(h, '\r')
+      for (let step = 0; step < entry.steps; step += 1) await key(h, '\x1b[B')
+      await key(h, '\r') // Detail -> the choice
+      await h.vt.waitForRender()
+      await highlightCandidate(h, entry.applied)
+      await key(h, '\r') // Confirm: the document write is held
+      await h.firstWriteStarted()
+      const pending = h.view()
+      assert.match(pending, /Saving…/u, `${entry.label} states the pending phase:\n${pending}`)
+      // For an apply-first row `primary` is `runtime`, so this field's RUNTIME fact
+      // is painted as `Value` and the OTHER fact carries its explicit label
+      // (`Persisted`) — the Detail never re-labels one as the other.
+      assert.match(pending, entry.runtimeFact,
+        `${entry.label} already shows the runtime value it applied, not the stale snapshot:\n${pending}`)
+      assert.match(pending, entry.persistedFact,
+        `${entry.label} still reports the stored value separately while pending:\n${pending}`)
+      assert.doesNotMatch(pending, /Value\s+(?:emoji|milestones|default)\b/u,
+        `${entry.label} never keeps the pre-commit runtime value as the primary fact:\n${pending}`)
+      assert.doesNotMatch(pending, /Status\s+Verified/u, `${entry.label} is not Verified before settlement`)
+    } finally {
+      h.releaseFirstReplace()
+      await h.vt.waitForRender()
+      h.dispose()
+    }
   }
 })
 
@@ -11026,7 +11030,7 @@ test('Submit while busy never presents a missing or invalid stored value as the 
 })
 
 // Regression: C2-R2 acceptance R2-05.
-test('Git attribution confirms into the SAME prompt-state object the registered section reads', async () => {
+test('Git attribution persists into the TUI settings document and verifies the re-read', async () => {
   const fixture = createDirectSettingsFixture({ theme: 'dark', gitAttribution: 'off' })
   const h = setup({ columns: 140, rows: 40, tuiSettings: fixture.settings })
   await chooseRow(h, 'Conversation', CONVERSATION_ROWS, 'Git attribution')
@@ -11035,64 +11039,9 @@ test('Git attribution confirms into the SAME prompt-state object the registered 
   await key(h, '\r')
   await h.vt.waitForRender()
 
-  assert.equal(h.gitAttributionState.mode, 'product-model',
-    'the ONE state the tui:git-attribution SystemPrompt section reads changed')
-  assert.equal(fixture.document().gitAttribution, 'product-model', 'and the document stores it')
+  assert.equal(fixture.document().gitAttribution, 'product-model', 'the document stores it')
   assert.deepEqual(fixture.calls.at(-1)!.ops, [{ op: 'set', path: ['gitAttribution'], value: 'product-model' }])
   assert.match(h.view(), /Status\s+Verified/u)
-  // The REGISTERED section reads that SAME object: prove the registered
-  // provider's text really changed (source -> decision -> prompt sink), with
-  // provider/model staying the official DSH variables, never a TUI copy.
-  //
-  // ORDER IS LOAD-BEARING: registering AFTER the confirm would pass even for a
-  // provider that snapshotted the text at registration time. The section is
-  // therefore registered on the OFF text above… — see the sibling case
-  // `the already-registered git attribution section follows a later confirm`,
-  // which registers BEFORE the change and reads the text back after it.
-  type Section = Parameters<SystemPromptLike['section']>[0]
-  const lateRegistered = new Map<string, Section>()
-  installGitAttributionPrompt({
-    section: (section) => { lateRegistered.set(section.name, section); return () => { lateRegistered.delete(section.name) } },
-  }, h.gitAttributionState)
-  const lateText = (): string => {
-    const text = lateRegistered.get('tui:git-attribution')!.text
-    return typeof text === 'function' ? (text as () => string)() : String(text)
-  }
-  assert.match(lateText(), /Co-Authored-By: @xmoon76\/dsh-pi-tui/u)
-  assert.match(lateText(), /Assisted-By: \{\{provider\}\}\/\{\{model\}\}/u)
-  h.dispose()
-})
-
-// Regression: C2-R2 acceptance R2-05 (dynamic follow-up of a REGISTERED section).
-test('the already-registered git attribution section follows a later confirm', async () => {
-  // The registered provider is installed FIRST, while the mode is still `off`,
-  // and it is never re-registered. Reading it after the workspace confirm is
-  // what proves the section is DYNAMIC: a provider that snapshotted its text at
-  // registration time would keep returning the empty off-text here.
-  type Section = Parameters<SystemPromptLike['section']>[0]
-  const registered = new Map<string, Section>()
-  const state: { mode: 'off' | 'product' | 'product-model' } = { mode: 'off' }
-  installGitAttributionPrompt({
-    section: (section) => { registered.set(section.name, section); return () => { registered.delete(section.name) } },
-  }, state as never)
-  const text = (): string => {
-    const value = registered.get('tui:git-attribution')!.text
-    return typeof value === 'function' ? (value as () => string)() : String(value)
-  }
-  // Reverse control: the pre-change registration really renders the OFF text.
-  assert.equal(text(), '', 'the off mode renders no section text at all')
-
-  const fixture = createDirectSettingsFixture({ theme: 'dark', gitAttribution: 'off' })
-  const h = setup({ columns: 140, rows: 40, tuiSettings: fixture.settings, gitAttributionState: state })
-  await chooseRow(h, 'Conversation', CONVERSATION_ROWS, 'Git attribution')
-  await highlightCandidate(h, 'product')
-  await key(h, '\r')
-  await h.vt.waitForRender()
-
-  // The SAME registration now renders the product trailer — no re-registration.
-  assert.match(text(), /Co-Authored-By: @xmoon76\/dsh-pi-tui/u,
-    'the already-registered section follows the change dynamically')
-  assert.doesNotMatch(text(), /Assisted-By/u, 'the product mode adds no Assisted-By trailer')
   h.dispose()
 })
 
@@ -11349,8 +11298,8 @@ test('a Fullscreen choice refused with Not saved keeps the screen and leaves the
     columns: 140,
     rows: 40,
     doc: { theme: 'dark', fullscreen: 'off' },
-    // The write "succeeds" but the authority keeps reading the old value.
-    applyReplace: () => {},
+    // A proven pre-dispatch refusal leaves the stored preference untouched.
+    applyReplace: () => { throw Object.assign(new Error('fullscreen write refused'), { code: SETTINGS_WRITE_NOT_DISPATCHED_CODE }) },
   })
   probe.setup(h)
   await chooseRow(h, 'Input & Terminal', INPUT_TERMINAL_ROWS, 'Fullscreen')
@@ -11617,7 +11566,7 @@ test('a refused persist-first write keeps the stored fact and Retry uses the sam
     rows: 40,
     doc: { theme: 'dark', busyEnter: 'queue' },
     applyReplace: (next) => {
-      if (refuse) throw new Error('settings namespace "tui-app" changed since it was read')
+      if (refuse) throw Object.assign(new Error('settings namespace "tui-app" changed since it was read'), { code: SETTINGS_WRITE_NOT_DISPATCHED_CODE })
       Object.assign(h.doc, next)
     },
   })
@@ -12256,20 +12205,6 @@ test('changing and unavailable Hosts offer no runtime write, only Refresh', asyn
     assert.equal(h.webEnabledWrites().length, 0, `${status.state}: Enter dispatches no write`)
     h.dispose()
   }
-})
-
-test('Direct states the Split-Host-only capability and still shows the next-start preference', async () => {
-  const h = setup({ columns: 200, rows: 40 })
-  await openWebUi(h)
-  const frame = webUiPlain(h)
-  assert.match(frame, /Serving\s+Unavailable · Split Host only/u, 'Direct names the real missing capability')
-  assert.match(frame, /Access\s+Unavailable/u)
-  assert.equal(h.webStatusReads(), 0, 'Direct never reads a fabricated Host')
-  assert.doesNotMatch(frame, /Enable Web|Open in browser|Copy access link|Disable Web…/u,
-    'Direct offers no runtime action')
-  assert.match(frame, /> Start automatically\s+Off \(default\) · Change…/u,
-    'the next-start preference stays available and is the first focus')
-  h.dispose()
 })
 
 test('Enable Web writes once and shows the settled authoritative re-read', async () => {
@@ -13270,195 +13205,22 @@ test('a short ACP confirmation withholds the accept until the real frame grants 
 // picks, the port write that persists it and the authoritative re-read. An
 // explicit `DSH_PI_TUI_BACKEND` is a separate LAUNCH fact shown read-only.
 
-/** Open the `Host` category and enter its single `Backend` row body (L1). */
-async function openStartupBackendRow(h: Harness): Promise<void> {
-  await h.open('Host')
-  await key(h, '\r') // L0 categories -> L1 rows (on Backend)
-}
-
-test('the Backend row lives in the fixed Host category and shows the profile default', async () => {
-  const saved = process.env.DSH_PI_TUI_BACKEND
-  delete process.env.DSH_PI_TUI_BACKEND
-  try {
-    const h = setup({ columns: 200, rows: 40 })
-    await h.open('Host')
-    assert.match(h.view(), /^> Host/mu, 'Host is a reachable fixed category')
-    await key(h, '\r') // L0 -> L1
-    assert.match(h.view(), /Backend/u, 'the Host category carries the Backend row')
-    assert.match(h.view(), /Direct \(inherited\/default\)/u, 'the inherited Direct is marked not user-overridden')
-    assert.match(h.view(), /Applies on next launch; current TUI\/Host remains unchanged/u,
-      'the row states the next-launch lifetime instead of claiming a live effect')
-    assert.doesNotMatch(h.view(), /environment override/u, 'no environment fact without the variable')
-    h.dispose()
-  } finally {
-    if (saved === undefined) delete process.env.DSH_PI_TUI_BACKEND
-    else process.env.DSH_PI_TUI_BACKEND = saved
-  }
-})
-
-test('the Backend row writes Daemon through its own port and verifies the re-read', async () => {
-  const saved = process.env.DSH_PI_TUI_BACKEND
-  delete process.env.DSH_PI_TUI_BACKEND
-  try {
-    const h = setup({ columns: 200, rows: 40 })
-    await openStartupBackendRow(h)
-    await key(h, '\r') // writable L1 -> L2 inline choice
-    assert.match(h.view(), /Choose value/u)
-    assert.match(h.view(), /> Direct/u, 'the current candidate carries the highlight')
-    await key(h, '\x1b[B') // Direct -> Daemon
-    assert.match(h.view(), /> Daemon/u)
-    assert.equal(h.backendStartupWrites().length, 0, 'choosing a candidate never writes')
-    await key(h, '\r')
-    await h.vt.waitForRender()
-    assert.deepEqual(h.backendStartupWrites(), ['daemon'], 'the port receives exactly one daemon write')
-    assert.match(h.view(), /Daemon setup/u)
-    await key(h, '\x1b')
-    assert.match(h.view(), /\bSaved\b/u, 'the authoritative re-read verified the write')
-    assert.match(h.view(), /Daemon/u, 'the verified row reports the persisted preference')
-    h.dispose()
-  } finally {
-    if (saved === undefined) delete process.env.DSH_PI_TUI_BACKEND
-    else process.env.DSH_PI_TUI_BACKEND = saved
-  }
-})
-
-test('the inherited/default suffix follows USER provenance, not the effective value', async () => {
-  const declared = setup({
-    columns: 200,
-    rows: 40,
-    backendStartupPreference: { backend: 'daemon', revision: 2, userOverridden: true },
-  })
-  await declared.open('Host')
-  await key(declared, '\r')
-  assert.match(declared.view(), /Daemon(?! \(inherited\/default\))/u, 'a USER-declared Daemon carries no default mark')
-  declared.dispose()
-})
-
-test('an explicit DSH_PI_TUI_BACKEND is shown read-only and never written to the persisted value', async () => {
-  const saved = process.env.DSH_PI_TUI_BACKEND
-  try {
-    process.env.DSH_PI_TUI_BACKEND = 'daemon'
-    const h = setup({ columns: 200, rows: 40 })
-    await openStartupBackendRow(h)
-    assert.match(h.view(), /Current launch: daemon \(environment override\)/u,
-      'the environment override is a read-only launch fact')
-    assert.match(h.view(), /Direct \(inherited\/default\)/u,
-      'the persisted Profile value stays Direct; the environment is never written into it')
-    assert.equal(h.backendStartupWrites().length, 0, 'reading the row never writes')
-    h.dispose()
-  } finally {
-    if (saved === undefined) delete process.env.DSH_PI_TUI_BACKEND
-    else process.env.DSH_PI_TUI_BACKEND = saved
-  }
-})
-
-test('an invalid DSH_PI_TUI_BACKEND is reported as a read-only fact, never hidden', async () => {
-  const saved = process.env.DSH_PI_TUI_BACKEND
-  try {
-    process.env.DSH_PI_TUI_BACKEND = 'garbage'
-    const h = setup({ columns: 200, rows: 40 })
-    await openStartupBackendRow(h)
-    assert.match(h.view(), /Current launch: invalid value "garbage" \(environment override\)/u,
-      'an illegal environment value is still reported as a real launch fact')
-    h.dispose()
-  } finally {
-    if (saved === undefined) delete process.env.DSH_PI_TUI_BACKEND
-    else process.env.DSH_PI_TUI_BACKEND = saved
-  }
-})
-
-test('an unreadable startup backend offers no confirmable candidate', async () => {
-  const h = setup({ columns: 200, rows: 40, backendStartupUnavailable: true })
-  await openStartupBackendRow(h)
-  assert.match(h.view(), /Backend/u)
-  assert.match(h.view(), /Unavailable/u, 'an absent section is reported, never the schema default')
-  await key(h, '\r')
-  assert.doesNotMatch(h.view(), /Choose value/u, 'no candidate exists without an authoritative read')
-  assert.equal(h.backendStartupWrites().length, 0)
-  h.dispose()
-})
-
-test('a readable startup backend without a current Host authority is read-only', async () => {
-  const saved = process.env.DSH_PI_TUI_BACKEND
-  delete process.env.DSH_PI_TUI_BACKEND
-  try {
-    const h = setup({ columns: 200, rows: 40, backendStartupGenerationless: true })
-    await openStartupBackendRow(h)
-    assert.match(h.view(), /Backend/u)
-    assert.match(h.view(), /Direct \(inherited\/default\)/u, 'the readable value is still painted truthfully')
-    assert.ok(!h.view().includes('Change…'), 'a last-known value with no authority offers no Change')
-    await key(h, '\r')
-    assert.doesNotMatch(h.view(), /Choose value/u)
-    assert.equal(h.backendStartupWrites().length, 0, 'zero writes')
-    h.dispose()
-  } finally {
-    if (saved === undefined) delete process.env.DSH_PI_TUI_BACKEND
-    else process.env.DSH_PI_TUI_BACKEND = saved
-  }
-})
-
-test('a refused Backend write offers no Retry save and a fresh Change commits once', async () => {
-  const saved = process.env.DSH_PI_TUI_BACKEND
-  delete process.env.DSH_PI_TUI_BACKEND
-  try {
-    const options: Parameters<typeof setup>[0] = {
-      columns: 200,
-      rows: 44,
-      backendStartupWriteFailure: 'the Host refused the startup backend write',
-    }
-    const h = setup(options)
-    await openStartupBackendRow(h)
-    await key(h, '\r') // L1 -> L2 choice
-    await key(h, '\x1b[B') // Direct -> Daemon
-    await key(h, '\r') // Confirm: the Host refuses
-    await h.vt.waitForRender()
-    assert.match(h.view(), /Could not save/u, 'the refusal is attributed to THIS request')
-    assert.doesNotMatch(h.view(), /Retry save/u,
-      'a non-verified Host decision requires a fresh Change, never a Retry save')
-    assert.deepEqual(h.backendStartupWrites(), ['daemon'], 'exactly the refused request was dispatched')
-
-    options.backendStartupWriteFailure = undefined
-    await key(h, '\r') // the fresh explicit Change on the CURRENT row
-    await key(h, '\x1b[B')
-    await key(h, '\r')
-    await h.vt.waitForRender()
-    assert.deepEqual(h.backendStartupWrites(), ['daemon', 'daemon'],
-      'the fresh Change -> Confirm is the only second request')
-    assert.match(h.view(), /Daemon setup/u)
-    await key(h, '\x1b')
-    assert.match(h.view(), /\bSaved\b/u, 'that fresh same-generation commit verifies')
-    h.dispose()
-  } finally {
-    if (saved === undefined) delete process.env.DSH_PI_TUI_BACKEND
-    else process.env.DSH_PI_TUI_BACKEND = saved
-  }
-})
-
-test('the Host Backend row is reachable and operable at 108/76/75 columns and two heights', async () => {
-  const saved = process.env.DSH_PI_TUI_BACKEND
-  delete process.env.DSH_PI_TUI_BACKEND
-  try {
-    for (const columns of [108, 76, 75] as const) {
-      for (const rows of [24, 40] as const) {
-        const h = setup({ columns, rows })
-        await h.open('Host')
-        if (columns >= 76) {
-          assert.match(h.view(), /Tab (?:focus|panes)/u, `the Tab hint is advertised at ${columns}x${rows}`)
-        } else {
-          // A narrow rail owns a single pane, so Tab is inert there and must not
-          // advertise a working pane switch.
-          assert.doesNotMatch(h.view(), /Tab (?:focus|panes)/u, `a narrow rail advertises no pane Tab at ${columns}x${rows}`)
-        }
-        await key(h, '\r') // L0 -> L1 (the Backend row)
-        assert.match(h.view(), /Backend/u, `the Backend row is reachable at ${columns}x${rows}`)
-        await key(h, '\r') // L1 -> L2 candidate choice
-        assert.match(h.view(), /Choose value/u, `the Backend row opens its candidate choice at ${columns}x${rows}`)
-        h.dispose()
+test('the Host Daemon setup row is reachable at 108/76/75 columns and two heights', async () => {
+  for (const columns of [108, 76, 75] as const) {
+    for (const rows of [24, 40] as const) {
+      const h = setup({ columns, rows })
+      await h.open('Host')
+      if (columns >= 76) {
+        assert.match(h.view(), /Tab (?:focus|panes)/u, `the Tab hint is advertised at ${columns}x${rows}`)
+      } else {
+        // A narrow rail owns a single pane, so Tab is inert there and must not
+        // advertise a working pane switch.
+        assert.doesNotMatch(h.view(), /Tab (?:focus|panes)/u, `a narrow rail advertises no pane Tab at ${columns}x${rows}`)
       }
+      await key(h, '\r') // L0 -> L1 (the Daemon setup row)
+      assert.match(h.view(), /Daemon setup/u, `the Daemon setup row is reachable at ${columns}x${rows}`)
+      h.dispose()
     }
-  } finally {
-    if (saved === undefined) delete process.env.DSH_PI_TUI_BACKEND
-    else process.env.DSH_PI_TUI_BACKEND = saved
   }
 })
 
@@ -13777,35 +13539,27 @@ test('a silent Config authority replacement refuses the painted Web Change and a
   h.dispose()
 })
 
-test('a silent Config authority replacement refuses the painted Root Backend Change through the real pointer route', async () => {
-  const saved = process.env.DSH_PI_TUI_BACKEND
-  delete process.env.DSH_PI_TUI_BACKEND
-  try {
-    const h = setup({ columns: 200, rows: 44 })
-    await openStartupBackendRow(h)
-    const row = rowOf(h, 'Change…')
-    const col = cellIndexOf(h, row, 'Change…')
-    press(h, row, col)
-    await h.vt.waitForRender()
-    h.replaceConfigAuthority({})
-    release(h, row, col)
-    await h.vt.waitForRender()
-    assert.doesNotMatch(h.view(), /Choose value/u,
-      'the old Root gesture cannot seed a choice against the replacement authority')
-    assert.deepEqual(h.backendStartupWrites(), [], 'the stale release dispatches zero writes')
-    // A fresh pointer gesture against the repainted row is admitted.
-    await clickPainted(h, 'Change…')
-    assert.match(h.view(), /Choose value/u)
-    await key(h, '\x1b[B') // Direct -> Daemon
-    await key(h, '\r')
-    await h.vt.waitForRender()
-    assert.deepEqual(h.backendStartupWrites(), ['daemon'], 'the fresh gesture performs the ONE real write')
-    assert.match(h.view(), /Daemon setup/u)
-    await key(h, '\x1b')
-    assert.match(h.view(), /\bSaved\b/u)
-    h.dispose()
-  } finally {
-    if (saved === undefined) delete process.env.DSH_PI_TUI_BACKEND
-    else process.env.DSH_PI_TUI_BACKEND = saved
-  }
+test('a silent Config authority replacement refuses the painted Root Visual tools Change through the real pointer route', async () => {
+  const h = setup({ columns: 200, rows: 44 })
+  await h.open('Tools')
+  await key(h, '\r') // L0 categories -> L1 rows (on Visual tools)
+  const row = rowOf(h, 'Change…')
+  const col = cellIndexOf(h, row, 'Change…')
+  press(h, row, col)
+  await h.vt.waitForRender()
+  h.replaceConfigAuthority({})
+  release(h, row, col)
+  await h.vt.waitForRender()
+  assert.doesNotMatch(h.view(), /Choose value/u,
+    'the old Root gesture cannot seed a choice against the replacement authority')
+  assert.deepEqual(h.visualWrites(), [], 'the stale release dispatches zero writes')
+  // A fresh pointer gesture against the repainted row is admitted.
+  await clickPainted(h, 'Change…')
+  assert.match(h.view(), /Choose value/u)
+  await key(h, '\x1b[B') // On -> Off
+  await key(h, '\r')
+  await h.vt.waitForRender()
+  assert.deepEqual(h.visualWrites(), [false], 'the fresh gesture performs the ONE real write')
+  assert.match(h.view(), /\bSaved\b/u)
+  h.dispose()
 })

@@ -28,9 +28,7 @@ import { createSurfaceRuntime } from '../../src/app/surface/runtime.ts'
 import { createCommandSurface } from '../../src/app/command/surface.ts'
 import { registerTuiCommands, type TuiCommandRunner } from '../../src/commands.ts'
 import { createClientCommandRegistry } from '../../src/app/command/client-command-registry.ts'
-import { DirectCatalogPort } from '../../src/runtime/direct/catalog-direct.ts'
-import { DirectConfigPort } from '../../src/runtime/direct/config-direct.ts'
-import { DirectHostFilePort } from '../../src/runtime/direct/host-file-direct.ts'
+import { settingsDirectPageConfig } from '../support/settings-direct-page-stubs.ts'
 import { unavailableAcpAccess, unavailableWebAccess, unavailableMcpServers } from '../support/web-access-fake.ts'
 import { sessionScopeFacts } from '../support/session-scope-facts.ts'
 import { installVirtualProcessTerminal } from '../support/runner-harness.ts'
@@ -339,11 +337,33 @@ async function startHarness(options: {
       projectionBatch: async () => new Map(), blank: () => undefined, measureContext: () => undefined,
       turnOutline: () => undefined, sessionStatus: () => undefined,
     } as never,
-    catalog: new DirectCatalogPort(liveCtx, () => undefined),
-    config: new DirectConfigPort(liveCtx as never, undefined, () => undefined),
+    catalog: {
+      models: {
+        available: () => true,
+        loadDirectory: async () => ({
+          default: defaultSelection ?? { provider: 'deepseek', model: 'deepseek-v4-flash' },
+          routableProviders: ['deepseek'],
+          groups: [{
+            id: 'deepseek',
+            name: 'DeepSeek',
+            models: [{ id: 'deepseek-v4-flash', name: 'DeepSeek V4 Flash' }],
+          }],
+          failures: [],
+        }),
+        defaultSelection: () => defaultSelection,
+        sessionSelection: () => undefined,
+        saveDefaultSelection: async (next: { provider: string; model: string }) => { defaultSelection = next; return { kind: 'committed' as const, value: undefined } },
+        resolveCallConfig: async (config: { provider: string; model: string }) => config,
+        discoverModels: async () => [],
+        listConfigurableProviders: () => [],
+      },
+      presets: { available: () => false },
+      skills: { list: async () => ({ skills: [], complete: true }) },
+    } as never,
+    config: settingsDirectPageConfig({ configReadiness: () => 'ready' as const, permissions: { presetNames: () => [], defaultPreset: () => undefined, approvalOverrideOf: () => undefined } }) as never,
     commandRegistry: undefined,
     clientCommands: createClientCommandRegistry(parseCommand),
-    hostFile: new DirectHostFilePort(() => undefined),
+    hostFile: { listReferences: async () => ({ kind: 'unavailable' as const, reason: 'no workspace' }), resolveReference: async () => ({ kind: 'unavailable' as const, reason: 'no workspace' }), canonicalizeMentions: async (_scope: unknown, text: string) => text },
     hostShellCompletion: { pathAuthority: 'host' as const, pathLiteralDialect: 'bash', complete: async () => ({ kind: 'unavailable' as const, reason: 'test Host unavailable' }) },
     interaction: {
       questions: {
@@ -363,7 +383,6 @@ async function startHarness(options: {
     copyToClipboard: async () => true,
     imageLimits: () => undefined,
     insertIntoEditor: () => {},
-    prepareDraftMessage: async (text: string) => ({ role: 'user', id: `u:${text}`, content: [{ type: 'text', text }], source: { kind: 'user' } }) as never,
     signal: new AbortController().signal,
     switchSession: async () => undefined,
     transitionTo: async <T>(steps: { prepare?: () => Promise<void> | void; create: () => Promise<T> }) => {
@@ -415,17 +434,29 @@ async function startHarness(options: {
     transition: { pending: () => false, run: async (task: () => unknown) => task() },
     commandsRegistry: () => undefined,
     clientCommands: runnerBase.clientCommands,
+    remoteCommandSource: (() => {
+      const gen = { id: 1 }
+      return {
+        readCommands: async () => catalogRows.rows.map(row => ({ ...row })),
+        captureTransportToken: () => gen,
+        isTransportTokenCurrent: (_id: string, token: unknown) => token === gen,
+        connectionGeneration: () => gen,
+        subscribeConnectionGeneration: () => () => {},
+      }
+    })(),
     direct: {
       listScopedCommands: () => [],
       sessionStats: async () => undefined,
       lastAssistantText: async () => undefined,
       promptAdmission: async (_agent: unknown, _hasImages: boolean, task: () => unknown) => task(),
     },
-    directCatalog: {
-      readSurfaceCatalog: async () => ({ commands: catalogRows.rows, scopedCommands: [], skills: [], issues: [] }),
-      listGlobalCommands: () => [],
-    },
-    catalog: runnerBase.catalog as never,
+    catalog: {
+      ...runnerBase.catalog,
+      skills: {
+        ...runnerBase.catalog.skills,
+        listHumanSkills: async () => ({ skills: [], complete: true }),
+      },
+    } as never,
     toCatalogAgent: (agent: unknown) => agent as never,
     presets: {
       launch: undefined,
@@ -448,7 +479,7 @@ async function startHarness(options: {
       tspCommandPickerCapabilities: () => (options.taskCenterCapability === true ? { taskCenter: true } : {}),
     },
     backend: {
-      kind: 'direct',
+      kind: 'remote',
       sessionReader: runnerBase.sessionReader,
       sessionWorkspaceFacts: scopeFacts.sessionWorkspaceFacts,
       hostDirectoryBrowse: scopeFacts.hostDirectoryBrowse,
@@ -499,11 +530,11 @@ async function startHarness(options: {
     extensions: { current: () => undefined, recordError: () => {}, clearError: () => {} },
     pluginManager: { page: () => undefined },
     client: { runCopyCommand: undefined as never, copyEnv: undefined as never },
-    submission: { beginClientWrite: () => () => {}, prepareDeps: () => ({}) as never, settleQueueRecalls: () => {} },
+    submission: { beginClientWrite: () => () => {}, settleQueueRecalls: () => {} },
     promptState: {
-      progressUpdates: runnerBase.progressUpdatesState,
-      responseStyle: runnerBase.responseStyleState,
-      gitAttribution: runnerBase.gitAttributionState,
+      progressUpdates: { mode: 'milestones' },
+      responseStyle: { style: 'default' },
+      gitAttribution: { mode: 'off' },
     },
     tuiSettings: tuiSettings as never,
     displayState: { preset: 'full' } as never,
@@ -551,7 +582,7 @@ async function startHarness(options: {
   // Count the real handler's reads by wrapping the catalog's loadDirectory
   // (the command's own read owner) AFTER registration — late binding means
   // the handler calls the same member every time.
-  const catalog = runnerBase.catalog as DirectCatalogPort
+  const catalog = runnerBase.catalog as { models: { loadDirectory: (signal?: AbortSignal) => Promise<unknown> } }
   const originalLoad = catalog.models.loadDirectory
   const reads: string[] = []
   catalog.models.loadDirectory = async (signal?: AbortSignal) => {
@@ -1314,12 +1345,8 @@ test('the Tasks UI entry follows the LIVE Host-origin authority, not the startup
     assert.equal(h.command.tasksBrowserUiAvailable(), true,
       'a clean startup installs the real registered entry')
     const refresh = async (): Promise<string> => {
-      const outcome = await h.command.requestCatalogRefresh({
-        source: 'invalidation',
-        target: { kind: 'agent', key: 0 },
-        agent: {} as never,
-      })
-      return outcome.kind
+      const outcome = await h.command.refreshLiveCatalogById('sess-main')
+      return outcome?.kind ?? 'none'
     }
 
     // 1. A genuine Host /tasks becomes the WINNER after startup.

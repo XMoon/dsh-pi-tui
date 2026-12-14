@@ -325,7 +325,7 @@ function fixtureWorkspace(life: TestLifecycle): string {
 test('MentionProvider completes shell command words on ! lines', async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
   const root = fixtureWorkspace(life)
-  const provider = new MentionProvider([], root, new DirectHostFilePort(() => undefined, null), undefined, undefined, undefined, undefined, [], directShellPort(root))
+  const provider = new MentionProvider([], root, unavailableHostFilePort(), undefined, undefined, undefined, undefined, [], directShellPort(root))
   const suggestions = await provider.getSuggestions(['!gi'], 0, 3, { signal: abort })
   assert.ok(suggestions !== null, 'command-name completion must run through the provider')
   assert.ok(suggestions.items.some(item => item.value === 'git'), 'git must be suggested')
@@ -334,7 +334,7 @@ test('MentionProvider completes shell command words on ! lines', async (t) => {
 test('MentionProvider still completes paths on ! lines (path positions reach the fork)', async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
   const root = fixtureWorkspace(life)
-  const provider = new MentionProvider([], root, new DirectHostFilePort(() => undefined, null), undefined, undefined, undefined, undefined, [], directShellPort(root))
+  const provider = new MentionProvider([], root, unavailableHostFilePort(), undefined, undefined, undefined, undefined, [], directShellPort(root))
   const suggestions = await provider.getSuggestions(['!cat src/de'], 0, 11, { signal: abort })
   assert.ok(suggestions !== null, 'a path position on a ! line must reach the fork provider')
   assert.ok(suggestions.items.some(item => item.value.includes('deep-nested.ts')), `deep-nested.ts missing from ${JSON.stringify(suggestions.items.slice(0, 5))}`)
@@ -345,7 +345,7 @@ test('a backend without Host shell facts (Remote) shows NO shell suggestions at 
   const root = fixtureWorkspace(life)
   // hostShellCompletion=false models the Remote backend: no compgen AND no
   // fd-backed Client-filesystem path completion may answer a shell line.
-  const provider = new MentionProvider([], root, new DirectHostFilePort(() => undefined, null))
+  const provider = new MentionProvider([], root, unavailableHostFilePort())
   const commandSeat = await provider.getSuggestions(['!gi'], 0, 3, { signal: abort, force: true })
   assert.equal(commandSeat, null, 'command-name completion must stay silent without Host shell facts')
   const pathSeat = await provider.getSuggestions(['!cat src/de'], 0, 11, { signal: abort, force: true })
@@ -357,7 +357,7 @@ test('a backend without Host shell facts (Remote) shows NO shell suggestions at 
 test('MentionProvider applies a shell item as a plain word replacement', async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
   const root = fixtureWorkspace(life)
-  const provider = new MentionProvider([], root, new DirectHostFilePort(() => undefined, null), undefined, undefined, undefined, undefined, [], directShellPort(root))
+  const provider = new MentionProvider([], root, unavailableHostFilePort(), undefined, undefined, undefined, undefined, [], directShellPort(root))
   // A Shell item is accepted only when it came from the CURRENT request: the
   // suggestion set for this exact document/cursor supplies it.
   const commandSuggestions = await provider.getSuggestions(['!gi'], 0, 3, { signal: abort, force: true })
@@ -511,16 +511,33 @@ test('a natural trigger on a leading / in a shell mode stays quiet (never slash 
 // be cached, and the spawn/cache must be testable without real bash) ---
 
 import { resetCommandCacheForTest, requestShellCandidates, setCompgenRunnerForTest, type CompgenRun } from '../../src/client/shell/compgen.ts'
-import { DirectHostFilePort } from '../../src/runtime/direct/host-file-direct.ts'
-import { DirectHostShellCompletionPort } from '../../src/runtime/direct/host-shell-completion-direct.ts'
+import type { HostFilePort } from '../../src/runtime/host-file-port.ts'
+
+function unavailableHostFilePort(): HostFilePort {
+  return {
+    listReferences: async () => ({ kind: 'unavailable', reason: 'test double' }),
+    resolveReference: async () => ({ kind: 'unavailable', reason: 'test double' }),
+    canonicalizeMentions: async (_scope, text) => text,
+  }
+}
 
 function directShellPort(root: string): HostShellCompletionPort {
-  return new DirectHostShellCompletionPort(
-    () => root,
-    id => ({ session: { id } }),
-    requestShellCandidates,
-    { complete: async () => { throw new Error('POSIX Direct must use its own path provider') } },
-  )
+  return {
+    pathAuthority: 'client',
+    pathLiteralDialect: 'bash',
+    async complete({ request, signal }) {
+      signal.throwIfAborted()
+      if (request.kind === 'paths') throw new Error('POSIX test port uses client path provider')
+      const candidates = await requestShellCandidates(
+        request.kind === 'commands' ? { kind: 'commands' }
+          : request.kind === 'variables' ? { kind: 'variables', prefix: request.prefix }
+          : { kind: 'subcommands', command: request.command },
+        root,
+        signal,
+      )
+      return { kind: 'ok', candidates }
+    },
+  }
 }
 
 function fakeRunner(script: (expression: string, prefix: string) => CompgenRun): {
@@ -649,7 +666,7 @@ test('Remote shell commands and paths use only Host candidates and fail closed o
     },
   }
   const scope = () => ({ kind: 'session' as const, sessionId: 'session-a' })
-  const provider = new MentionProvider([], root, new DirectHostFilePort(() => undefined, null), undefined, scope, null, root, [], hostPort)
+  const provider = new MentionProvider([], root, unavailableHostFilePort(), undefined, scope, null, root, [], hostPort)
   const commandLine = '!host'
   const commandSuggestions = await provider.getSuggestions([commandLine], 0, commandLine.length, { signal: abort, force: true })
   assert.ok(commandSuggestions?.items.some(item => item.value === 'host-only-command'))
@@ -663,7 +680,7 @@ test('Remote shell commands and paths use only Host candidates and fail closed o
     pathLiteralDialect: 'bash',
     async complete() { return { kind: 'unavailable', reason: 'Host shell unavailable' } },
   }
-  const closed = new MentionProvider([], root, new DirectHostFilePort(() => undefined, null), undefined, scope, null, root, [], unavailableHost)
+  const closed = new MentionProvider([], root, unavailableHostFilePort(), undefined, scope, null, root, [], unavailableHost)
   assert.equal(await closed.getSuggestions([pathLine], 0, pathLine.length, { signal: abort, force: true }), null,
     'Remote must not fall back to the Client filesystem when Host paths are unavailable')
 })

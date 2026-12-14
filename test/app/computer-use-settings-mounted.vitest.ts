@@ -27,7 +27,6 @@ import { createClientCommandRegistry } from '../../src/app/command/client-comman
 import type { TuiCommandRunner } from '../../src/commands.ts'
 import { createDiag } from '../../src/runtime/process/diagnostics.ts'
 import { TuiApp } from '../../src/tui-app.ts'
-import { createDirectSettingsFixture } from '../support/direct-settings-fixture.ts'
 import { registerTuiCommandsWithDirectSeams } from '../support/register-tui-commands.ts'
 import { sessionScopeFacts } from '../support/session-scope-facts.ts'
 import { settingsDirectPageConfig } from '../support/settings-direct-page-stubs.ts'
@@ -35,7 +34,7 @@ import { selectSettingsCategory } from '../support/settings-rail.ts'
 import { VirtualTerminal } from '../support/virtual-terminal.ts'
 import type { CuaAccessPort, CuaApplicationState, CuaApplicationFact, CuaPtcConfiguration, CuaSystemStatus } from '../../src/runtime/cua-access-port.ts'
 import type { PluginManagerPort } from '../../src/runtime/plugin-manager-port.ts'
-import type { PresetDefaultConfig } from '../../src/runtime/config-port.ts'
+import type { PresetDefaultConfig, TuiSettingsDoc, TuiSettingsLike } from '../../src/runtime/config-port.ts'
 import type { EmbeddedSpecialistPage } from '../../src/tui/panels/settings-workspace-panel.ts'
 
 const startedApps = new Set<TuiApp>()
@@ -179,8 +178,11 @@ function setup(options: {
     execute: async () => undefined,
   } as never)
 
-  const fixture = createDirectSettingsFixture({ footer: 'default' })
-  const settings = fixture.settings
+  let settingsDoc: TuiSettingsDoc = { footer: 'default' } as TuiSettingsDoc
+  const settings: TuiSettingsLike = {
+    get: () => settingsDoc,
+    replace: (next) => { settingsDoc = next },
+  }
   const base: Record<string, unknown> = {
     ctx,
     app,

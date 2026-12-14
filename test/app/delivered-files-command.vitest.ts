@@ -611,15 +611,12 @@ test('a typed /deliverables reaches the panel through the REAL submission contro
     session: {
       // The sessionless contract: `/deliverables` must never create a Session.
       ensureSession: async () => { sessionsCreated.push('created') },
-      beginCommandSettlement: () => {},
-      abortCommandSettlement: () => {},
-      settleCommandSettlement: () => {},
       trackSettlementWork: () => {},
     },
     submissionRuntime,
     command: command as never,
-    commandPlane: { available: () => false, execute: async () => undefined, findHandler: () => undefined },
-    backendKind: 'direct',
+    commandPlane: { available: () => false, execute: async () => undefined },
+    backendKind: 'remote',
     backend: {
       hostFile: { canonicalizeMentions: async (_scope: unknown, text: string) => text } as never,
       pendingInputReader: { snapshot: () => undefined },

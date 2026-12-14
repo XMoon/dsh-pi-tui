@@ -21,19 +21,41 @@ import { resolvePathQuery } from '../../src/domain/file-completion/query.ts'
 import { discoverForQuery } from '../../src/domain/file-completion/discovery-policy.ts'
 import { presentPathCandidate } from '../../src/tui/file-completion/presentation.ts'
 import { MentionProvider } from '../../src/tui/interaction/autocomplete/provider.ts'
-import type { HostFileScope } from '../../src/runtime/host-file-port.ts'
+import type { HostFilePort, HostFileScope } from '../../src/runtime/host-file-port.ts'
+import { RemoteHostFilePort } from '../../src/runtime/remote/host-file-remote.ts'
+import { createPiTuiHostFileReferenceRuntime, type PiTuiHostFileReferenceBridgeDeps } from '../../src/runtime/remote/pi-tui-file-reference-host-bridge.ts'
+import { HostDiscoveryDriver, resolveFdPath } from '../../src/runtime/remote/file-completion/host-discovery.ts'
+import { testLifecycle, type TestLifecycle } from '../support/temp-lifecycle.ts'
+
+function hostFilePort(deps: PiTuiHostFileReferenceBridgeDeps): HostFilePort {
+  const runtime = createPiTuiHostFileReferenceRuntime(deps)
+  const generation = { id: 1 }
+  return new RemoteHostFilePort(
+    {
+      list: async (sessionId, query, signal) => ({ ok: true, value: await runtime.list(sessionId, query, signal ?? new AbortController().signal) }),
+      listWorkspace: async (workspaceId, query, signal) => ({ ok: true, value: await runtime.listWorkspace(workspaceId, query, signal ?? new AbortController().signal) }),
+    },
+    { getSnapshot: () => generation, subscribe: () => () => {} },
+  )
+}
+
+function unavailableHostFilePort(): HostFilePort {
+  return hostFilePort({
+    agentFor: () => undefined,
+    official: () => undefined,
+    fdPath: null,
+    workspaces: () => undefined,
+  })
+}
 
 /** The official workspace-scope fixture: a registry that resolves the id to
- *  the fixture root (the Direct adapter's ONLY root authority). */
-function workspacePort(root: string): DirectHostFilePort {
-  return new DirectHostFilePort(() => undefined, null, {
-    get: (name: string) => name === 'workspaceRegistry'
-      ? {
-          create: async () => { throw new Error('the fixture never creates a workspace') },
-          list: () => [],
-          get: (id: string) => id === root ? { path: root } : undefined,
-        }
-      : undefined,
+ *  the fixture root. */
+function workspacePort(root: string): HostFilePort {
+  return hostFilePort({
+    agentFor: () => undefined,
+    official: () => undefined,
+    fdPath: null,
+    workspaces: () => ({ get: (id: string) => id === root ? { path: root } : undefined }),
   })
 }
 
@@ -42,29 +64,27 @@ function workspaceScope(root: string, revision = 1): HostFileScope {
 }
 
 /** A Workspace registry resolving SEVERAL roots by their own id. */
-function workspacePortFor(roots: readonly string[]): DirectHostFilePort {
-  return new DirectHostFilePort(() => undefined, null, {
-    get: (name: string) => name === 'workspaceRegistry'
-      ? {
-          create: async () => { throw new Error('the fixture never creates a workspace') },
-          list: () => [],
-          get: (id: string) => roots.includes(id) ? { path: id } : undefined,
-        }
-      : undefined,
+function workspacePortFor(roots: readonly string[]): HostFilePort {
+  return hostFilePort({
+    agentFor: () => undefined,
+    official: () => undefined,
+    fdPath: null,
+    workspaces: () => ({ get: (id: string) => roots.includes(id) ? { path: id } : undefined }),
   })
 }
 
 /** A live SESSION scope over one Host agent cwd: the explicit path route
  *  (`@../`, `@../../`, `@~/`) keeps the Host scanner semantics. */
-function sessionPort(cwd: string): DirectHostFilePort {
-  return new DirectHostFilePort((sessionId) =>
-    sessionId === 'session-live' ? { session: { header: { cwd } } } : undefined, null)
+function sessionPort(cwd: string): HostFilePort {
+  return hostFilePort({
+    agentFor: (sessionId) => sessionId === 'session-live' ? { session: { header: { cwd } } } : undefined,
+    official: () => undefined,
+    fdPath: null,
+    workspaces: () => undefined,
+  })
 }
 
 const SESSION_SCOPE: HostFileScope = { kind: 'session', sessionId: 'session-live' }
-import { DirectHostFilePort, resolveFdPath } from '../../src/runtime/direct/host-file-direct.ts'
-import { DirectHostDiscoveryDriver } from '../../src/runtime/direct/file-completion/host-discovery.ts'
-import { testLifecycle, type TestLifecycle } from '../support/temp-lifecycle.ts'
 
 /** Re-vendor lifecycle follow-up P3: every TuiApp started in this file is
  * disposed after each test — the process slot (the vendored fork
@@ -250,7 +270,7 @@ test('matrix: attachment commands share the scoped forms (../, ~/, absolute, dir
   const provider = new MentionProvider(
     [{ name: 'image', description: 'Attach', getArgumentCompletions: () => null }],
     workspace,
-    new DirectHostFilePort(() => undefined, null),
+    unavailableHostFilePort(),
   )
   // ../.. scope.
   const up = await provider.getSuggestions(['/image ../../alpha/pics/a'], 0, '/image ../../alpha/pics/a'.length, { signal: abort })
@@ -311,7 +331,7 @@ test('substring ranking is shared between @ and /image', async (t) => {
   const imageProvider = new MentionProvider(
     [],
     root,
-    new DirectHostFilePort(() => undefined, null),
+    unavailableHostFilePort(),
     undefined,
     undefined,
     null,
@@ -451,7 +471,7 @@ printf '%s\\0' './src/deep-nested.png' './ leading nested file.txt'
   chmodSync(fakeFd, 0o755)
   // The Direct Host finder remains the SESSION explicit route's engine; cover
   // it at its owning seam (a bare query now belongs to the official provider).
-  const driver = new DirectHostDiscoveryDriver(fakeFd)
+  const driver = new HostDiscoveryDriver(fakeFd)
   const nested = await driver.find(root, 'nested', abort)
   assert.ok(nested !== null, 'full-path fd matching must find nested files')
   assert.ok(nested.some(item => item.path === 'src/deep-nested.png'))
@@ -472,7 +492,7 @@ dd if=/dev/zero bs=1024 count=128 >&2 2>/dev/null
 printf '%s\\0' './visible.txt'
 `)
   chmodSync(fakeFd, 0o755)
-  const driver = new DirectHostDiscoveryDriver(fakeFd)
+  const driver = new HostDiscoveryDriver(fakeFd)
   const result = await driver.find(root, 'visible', abort)
   assert.ok(result !== null, 'noisy fd stderr must not block completion')
   assert.ok(result.some(item => item.path === 'visible.txt'))
@@ -559,7 +579,7 @@ test('review finding 1: a quoted /image argument completes inside the quotes', a
   const provider = new MentionProvider(
     [{ name: 'image', description: 'Attach', getArgumentCompletions: () => null }],
     root,
-    new DirectHostFilePort(() => undefined, null),
+    unavailableHostFilePort(),
   )
   const result = await provider.getSuggestions(['/image "my'], 0, '/image "my'.length, { signal: abort })
   assert.ok(result !== null, `/image "my must suggest:\n${JSON.stringify(result)}`)
@@ -581,7 +601,7 @@ test('review finding 3: an indented /image command still classifies its argument
   const provider = new MentionProvider(
     [{ name: 'image', description: 'Attach', getArgumentCompletions: () => null }],
     root,
-    new DirectHostFilePort(() => undefined, null),
+    unavailableHostFilePort(),
   )
   const result = await provider.getSuggestions(['  /image file'], 0, '  /image file'.length, { signal: abort })
   assert.ok(result !== null, `an indented /image must complete its argument:\n${JSON.stringify(result)}`)
@@ -629,7 +649,7 @@ test('a /image argument surfaces a high-score directory emitted after 100 finder
   const provider = new MentionProvider(
     [{ name: 'image', description: 'Attach', getArgumentCompletions: () => null }],
     root,
-    new DirectHostFilePort(() => undefined, null),
+    unavailableHostFilePort(),
     undefined,
     undefined,
     finder.path,
@@ -674,8 +694,7 @@ test('review finding (round 5): fd matches case-insensitively (aligned with the 
   // must not fail the suite — the fallback path is tested separately).
   // Do NOT pin `null` here: that would force the fallback and make the
   // availability check below skip this case unconditionally.
-  const port = new DirectHostFilePort(() => ({ session: { header: { cwd: root } } }))
-  const fd = port.fdPathAvailableForTest()
+  const fd = resolveFdPath()
   if (fd === null) {
     t.skip('no fd/fdfind on PATH: the real-fd case test cannot run')
     return
@@ -683,7 +702,7 @@ test('review finding (round 5): fd matches case-insensitively (aligned with the 
   // fd's smart-case default (case-SENSITIVE for an uppercase query) would
   // return only Foo.txt; the -i flag returns both. The explicit SESSION route
   // owns the Host finder.
-  const driver = new DirectHostDiscoveryDriver(fd)
+  const driver = new HostDiscoveryDriver(fd)
   const upper = await driver.find(root, 'FOO', abort)
   assert.ok(upper !== null, '@FOO must find files')
   assert.ok(
@@ -708,7 +727,7 @@ test('review finding (round 4): failed fd falls back to the bounded scan', async
   chmodSync(fakeFd, 0o755)
   // The explicit `../sibling` session route through the failing finder: the
   // neutral discovery policy runs the bounded scan when the finder fails.
-  const driver = new DirectHostDiscoveryDriver(fakeFd)
+  const driver = new HostDiscoveryDriver(fakeFd)
   const resolved = resolvePathQuery('../sibling/fal', root, { homeDir: homedir(), windowsHost: false })
   const found = await discoverForQuery(resolved, driver, abort)
   assert.ok(found.some(item => item.path.includes('fallback-scan.ts')), `fallback missing: ${JSON.stringify(found)}`)
@@ -735,7 +754,7 @@ test('review finding (verified): multi-space /image separator applies without du
   const provider = new MentionProvider(
     [{ name: 'image', description: 'Attach', getArgumentCompletions: () => null }],
     root,
-    new DirectHostFilePort(() => undefined, null),
+    unavailableHostFilePort(),
   )
   // pathArgumentOf slices AFTER the first separator; completePathArgument
   // re-prefixes the value with the REMAINING separator whitespace. The
@@ -757,7 +776,7 @@ test('review finding: a CLOSED quoted /image token never completes further (no t
   const provider = new MentionProvider(
     [{ name: 'image', description: 'Attach', getArgumentCompletions: () => null }],
     root,
-    new DirectHostFilePort(() => undefined, null),
+    unavailableHostFilePort(),
   )
   // A closed quote with trailing text: completing would replace the whole
   // argument range and DELETE the trailing text — stay quiet.

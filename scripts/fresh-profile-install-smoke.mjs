@@ -283,8 +283,7 @@ async function runPaintedSurface({ workDir, profileDir, harnessDir, env, label, 
     let sawFrame = false
     await waitFor(() => {
       frame = tmux.capturePane()
-      if (label === 'daemon' && frame.includes('Choose your runtime') && frame.includes('Later') && frame.includes('Confirm [Enter]')) { sawFrame = true; return true }
-      if (label !== 'daemon' && /[╭╮╰╯]/u.test(frame) && /type a message|New session|DeepSeek|dsh-pi-tui/u.test(frame)) { sawFrame = true; return true }
+      if (/[╭╮╰╯]/u.test(frame) && /type a message|New session|DeepSeek|dsh-pi-tui|❯/u.test(frame)) { sawFrame = true; return true }
       return !tmux.hasSession()
     }, `${label} painted frame`, 180_000)
     assert(sawFrame, `${label}: no painted TUI frame; tail=${frame.replace(/[\u0000-\u001f\u007f]/gu, ' ').slice(-800)}`, 'SURFACE_BOOT_FAILURE')
@@ -589,15 +588,6 @@ function daemonStatus(dsh, profileDir, env) {
 
 async function runLiveEvidence({ profile, profileRoot, bundled, workDir, candidate, acpStdio }) {
   const dsh = dshInvocation(profile.harnessDir)
-  const direct = await runPaintedSurface({
-    workDir,
-    profileDir: profile.profileDir,
-    harnessDir: profile.harnessDir,
-    env: profile.env,
-    label: 'direct',
-    extraEnv: { DSH_PI_TUI_BACKEND: 'direct' },
-  })
-  const directExit = await finishPaintedSurface({ ...direct, label: 'direct' })
 
   let daemon
   try {
@@ -608,13 +598,11 @@ async function runLiveEvidence({ profile, profileRoot, bundled, workDir, candida
       env: profile.env,
       label: 'daemon',
     })
-    assert(/>\s+Later/u.test(daemon.tmux.capturePane()), 'default onboarding does not select a management action', 'SURFACE_BOOT_FAILURE')
-    daemon.tmux.sendKey('Enter')
-    await waitFor(() => !daemon.tmux.capturePane().includes('Choose your runtime') && /❯|type a message/u.test(daemon.tmux.capturePane()), 'default onboarding Later returned to composer', 90_000)
-    daemon.tmux.sendLiteral('onboarding-probe')
-    await waitFor(() => /❯\s*onboarding-probe/u.test(daemon.tmux.capturePane()), 'real composer accepted input after Later', 90_000)
+    assert(!daemon.tmux.capturePane().includes('Choose your runtime'), 'daemon startup must not open retired backend onboarding', 'SURFACE_BOOT_FAILURE')
+    daemon.tmux.sendLiteral('composer-probe')
+    await waitFor(() => /❯\s*composer-probe/u.test(daemon.tmux.capturePane()), 'real composer accepted input on daemon startup', 90_000)
     daemon.tmux.sendKey('C-u')
-    await waitFor(() => !daemon.tmux.capturePane().includes('onboarding-probe'), 'real composer cleared input after Later', 90_000)
+    await waitFor(() => !daemon.tmux.capturePane().includes('composer-probe'), 'real composer cleared input', 90_000)
   } catch (error) {
     await quiesceDaemon({ dsh, profile })
     throw error
@@ -866,7 +854,6 @@ async function runLiveEvidence({ profile, profileRoot, bundled, workDir, candida
     return {
       profileRoot,
       bundled,
-      direct: { painted: true, exitCode: directExit },
       daemon: {
         painted: true,
         hostReady: status.fields.host === 'ready',

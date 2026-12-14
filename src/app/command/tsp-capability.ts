@@ -264,25 +264,15 @@ export function tspSelectedTuiBuiltinAvailability(
  */
 export function titleRefusalNoticeOwner(facts: {
   readonly pituiPresentation: boolean
-  readonly backendKind: 'direct' | 'remote'
+  readonly backendKind: 'remote'
 }): 'handler' | 'result-card' | 'submission-settlement' {
-  if (facts.backendKind !== 'direct') return 'submission-settlement'
-  return facts.pituiPresentation ? 'handler' : 'result-card'
+  void facts
+  return 'submission-settlement'
 }
 
-/**
- * PR4-B2-A: whether a CONFIRMED `/title`/`/rename` write must publish its own
- * notice. The base handler never announced success (the Direct card carries it),
- * so the only place that needs the line is the card-less TSP path: the Remote
- * Client command registry with no PiTui presentation. PiTui keeps its previous
- * silence, and the TSP Direct mount lets the card own the text.
- *
- * @param facts - whether a PiTui presentation is mounted and which command
- *   plane executes the invocation.
- */
 export function titleSuccessNoticeVisible(facts: {
   readonly pituiPresentation: boolean
-  readonly backendKind: 'direct' | 'remote'
+  readonly backendKind: 'remote'
 }): boolean {
-  return !facts.pituiPresentation && facts.backendKind !== 'direct'
+  return !facts.pituiPresentation
 }

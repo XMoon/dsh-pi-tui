@@ -7,7 +7,7 @@
 
 **面向 DeepSeek Harness 的终端交互界面，支持独立后台运行、多客户端共享会话及程序化接入。**
 
-Linux、macOS 和 Windows 在未显式选择后端时默认使用 **Daemon**：独立的本地 Host 管理 Session、Agent 和后台工作，终端 Client 可以随时断开并重新连接。多个 TUI、官方 Web、本地 ACP 及 Native Client 可接入同一 Host。
+`dsh-pi-tui` 在 Linux、macOS 和 Windows 上运行于 **Daemon** 模式：独立的本地 Host 管理 Session、Agent 和后台工作，终端 Client 可以随时断开并重新连接。多个 TUI、官方 Web、本地 ACP 及 Native Client 可接入同一 Host。Direct 运行模式已移除。
 
 Agent Loop、模型、工具、持久化、权限和并发写入权威都属于 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)；`dsh-pi-tui` 是第三方前端，而不是另一套 Agent Runtime。
 
@@ -98,7 +98,7 @@ Native 业务命令接入同一用户已运行的本地 Daemon Host，与 TUI �
 - **Session Browser 与 Workspace**：`/sessions` 支持 Workspace / Tree / Flat 视图、Activity / Updated 排序、归档筛选、Pin/Unpin、重命名和 Fork。按 `F2` 查看详情，`Space` 阅读已提交 Transcript，无需切换会话；选中已注册 Workspace 后按 `F3` 重命名、调整顺序或移除注册（不删除目录、文件或 Session）。支持 `/new`、`/resume`、`/fork`、`/rewind`、`--session` 和 `--continue`。Daemon 自动新建可复用符合条件且未被其他 TUI 占用的空白会话；显式恢复仍可有意共享。
 - **Team / Subagent / Job**：`/model` 可控制 Root Agent Team；`/tasks` 显示 Work/Team、嵌套 Subagent 和 Job。Subagent 默认展开，已完成的 Job 历史可以按需展开。
 - **Preset**：裸 `/preset` 打开两页 Catalog + Details——搜索、Built-in/Custom 分组与状态标记，阅读与打开详情不会写入；只有底部的 `Use next` / `Use session` 和 `Set default` 显式动作才会应用预设或保存新会话默认值。`/preset status`、`/preset default [<id>]` 与 `/preset <id>` 保留。
-- **输入与终端操作**：`@file` 补全、图片/普通文件附件、`Ctrl+V` 图片粘贴、`!` 和 `!!` Shell、外部编辑器和可编辑的 Footer。Windows Direct 与 Daemon 下 `!`/`!!` 均在 Host 使用官方 PowerShell；sandbox 使用 DSH ACL 后端（partial enforcement），Windows 没有原生命令/变量/git 补全（普通路径补全保留）。
+- **输入与终端操作**：`@file` 补全、图片/普通文件附件、`Ctrl+V` 图片粘贴、`!` 和 `!!` Shell、外部编辑器和可编辑的 Footer。Windows 下 `!`/`!!` 在 Host 使用官方 PowerShell；sandbox 使用 DSH ACL 后端（partial enforcement），Windows 没有原生命令/变量/git 补全（普通路径补全保留）。
 - **阅读与搜索**：`/display` 切换 Full / Focus / Compact（未配置时默认 Compact，已有显式偏好不变）；Transcript View / Full 搜索、卡片折叠、`Ctrl+R` 历史输入搜索。Daemon 使用 Host 历史，支持跨 Client 搜索、增量结果及自动分页；上下方向键召回当前 Session 的输入，未使用的空白 Session 可临时借用同目录历史。
 - **Settings / 插件**：统一自适应 Settings 布局、分组配置编辑、Web Search / Fetch 与 MCP 工作台、Computer Use 应用管理、Provider 登录和凭据、审批、Plugin Manager、动态 Extension Settings 及 Client-local `./tui` 扩展加载。
 - **图像与交付**：受终端能力约束的图片、静态 SVG、图表、`/view-image`、`/deliverables`、`/export`；支持 Kitty、SIXEL 和受支持的 iTerm2 图像路径。

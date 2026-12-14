@@ -22,38 +22,13 @@ import type { RemoteRefoldReason } from './remote/live-ingress.ts'
 import type { ContextMeasureReason } from '../domain/status/context-measurement.ts'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent, ModelSelection } from '@deepseek-ai/dsh-agent'
-import type { AttachmentId, ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import type { SessionEvent } from '@deepseek-ai/dsh-session/types'
-import type {} from '@deepseek-ai/dsh-agent-default-model'
-import type {} from '@deepseek-ai/dsh-subagent'
-import type {} from '@deepseek-ai/dsh-agent-preset-registry'
-import type {} from '@deepseek-ai/dsh-tool-todo'
-import type {} from '@deepseek-ai/cordis-plugin-loader'
-import type {} from '@deepseek-ai/dsh-cmdline'
-import type {} from '@deepseek-ai/dsh-user-approval'
-import type {} from '@deepseek-ai/dsh-commands'
-import type {} from '@deepseek-ai/dsh-skill'
-import type {} from '@deepseek-ai/dsh-settings'
-import type {} from '@deepseek-ai/dsh-user-questions'
-import type {} from '@deepseek-ai/dsh-plan-mode'
-import type {} from '@deepseek-ai/dsh-session-persistence'
-import type {} from '@deepseek-ai/dsh-goal'
-import type {} from '@deepseek-ai/dsh-llm-retry'
-import type {} from '@deepseek-ai/dsh-jobs'
-import type {} from '@deepseek-ai/dsh-permission-presets'
-import type {} from '@deepseek-ai/dsh-sandbox-policy'
-import type {} from '@deepseek-ai/dsh-shell'
-import type {} from '@deepseek-ai/dsh-credentials'
-import type {} from '@deepseek-ai/dsh-token-meter'
-import { selectBlankSessionPreset, sessionPresetOf } from '../runtime/direct/session-preset-direct.ts'
-import { DirectTuiSettings, type SettingsFormsLike } from '../runtime/direct/tui-settings-direct.ts'
 import { foldSessionTitle } from '@deepseek-ai/dsh-session-title'
 import { TUI_STARTUP_SERVICE } from '../startup.ts'
 import { createSessionPresentation } from './surface/session-presentation.ts'
 import { createStatusRuntime, type StatusRuntime } from './surface/status-runtime.ts'
 import { createSessionPolicyObservation } from './command/session-policy-observation.ts'
-import { createInputHistory, type InputHistory } from './surface/input-history.ts'
 import { createSettingsRuntime } from './surface/settings-runtime.ts'
 import { QueueManagerController, queueManagerCommandResult } from './queue/manager.ts'
 import { createApplicationEvents, type ApplicationEventsOwner } from './surface/application-events.ts'
@@ -65,41 +40,26 @@ import { createClientReloadCommandRequest } from './command/client-reload.ts'
 import { createArtifactSaveOwner } from './command/artifacts.ts'
 import { createUserShell, type UserShellOwner } from './submission/user-shell.ts'
 import { preparePrompt } from './submission/prepared-prompt.ts'
-import { createSubmissionController, type LocalCommandHandler } from './submission/controller.ts'
+import { createSubmissionController } from './submission/controller.ts'
 import { createViewerRuntime, type ViewerChildSource, type ViewerRuntime } from './surface/viewer-runtime.ts'
-import { createDirectChildViewSource } from './direct/child-view.ts'
-import { toolPresenterFrom, toolSummaryKeys, type ToolDefinitionLike } from '../tui/transcript/tool-presentation.ts'
+import { toolSummaryKeys } from '../tui/transcript/tool-presentation.ts'
 import { setTerminalTitle, terminalTitleOf } from '../tui/terminal/title.ts'
 import { createClientToolPresenter } from '../tui/transcript/client-tool-presenter.ts'
-import { parseProgressUpdates, parseResponseStyle, type ProgressUpdatesState, type ResponseStyleState } from '../domain/communication/policy.ts'
-import { parseGitAttributionMode, type GitAttributionState } from '../domain/communication/git-attribution.ts'
-import { isFocusDisplayPreset, resolveDisplayPreset, type DisplayState } from '../domain/display/preset.ts'
+import { resolveDisplayPreset, type DisplayState } from '../domain/display/preset.ts'
 import { guardedStreamWriter } from '../tui/notification/terminal-notifier.ts'
 import { createTerminalNotificationPresentation } from '../tui/notification/runtime.ts'
-import { sessionStatsFactsOf } from '../domain/status/stats.ts'
-import { derivePerformance } from '../domain/status/performance-view.ts'
 import { isAssistantTokenDelta } from '../domain/transcript/usage.ts'
-import { projectedPlanActive, type PlanProjectionLike } from '../domain/status/derive-plan.ts'
-import {
-  migrateProfileTuiPreferences,
-  type ProfileConfigEditorLike,
-} from './config/profile-preferences-migration.ts'
-import type { TuiConfigRefs } from '../runtime/direct/tui-settings-direct.ts'
 import { color } from '../tui/theme/runtime.ts'
 import type { TuiApp } from '../tui-app.ts'
-import { PI_TUI_EXTENSIONS_SERVICE, type PiTuiExtensionService } from '../extensions.ts'
-import { type CommandRegistryLike, type TuiCommandRunner } from '../commands.ts'
-import { acquireDiagnosticScope, abandonDiagnosticScope, diagFromEnv, dshHome, routeTerminalOutput, type Diag, type DiagRole } from '../runtime/process/diagnostics.ts'
+import { type PiTuiExtensionService } from '../extensions.ts'
+import { type TuiCommandRunner } from '../commands.ts'
+import { acquireDiagnosticScope, abandonDiagnosticScope, diagFromEnv, routeTerminalOutput, type Diag, type DiagRole } from '../runtime/process/diagnostics.ts'
 import { runDetached, runOwned } from '../runtime/process/tasks.ts'
 import { captureScheduleSessionSwitch, openScheduleWorkspace } from './schedule/runtime.ts'
-import { FileHistorySearchSource } from '../client/history/search.ts'
 import { createHerdrReporter } from '../client/herdr/reporter.ts'
 import { createProgramResumeReporter, createProgramResumeWithdrawalReporter, type ProgramResumeReporter } from '../client/program-resume/reporter.ts'
 import {
-  directProgramResumeCapability,
   type ProgramResumeCapability,
-  type ProgramResumeLaunchEnvironment,
-  type ProgramResumeProfileContext,
   type ProgramResumeWithdrawal,
 } from '../client/program-resume/target.ts'
 import { herdrSessionProjection, type HerdrResumeTarget } from '../client/herdr/session.ts'
@@ -111,36 +71,29 @@ import { DraftFileStore } from '../client/media/attachment/file-draft.ts'
 import { openExternalUrl } from '../client/url/open.ts'
 import { createStartupStatus } from '../tui/startup/status.ts'
 import { iconStyleOf } from '../domain/display/icons.ts'
-import { checkImageLimits } from '../client/media/image/intake.ts'
 import { ImageLoadError } from '../domain/media/errors.ts'
-import type { ImageLimitsLike } from '../domain/media/types.ts'
 import { consumeDraftAttachments } from '../client/media/draft-attachments.ts'
-import type { DirectPrepareInputDeps } from './submission/direct-message-preparation.ts'
 import { dshVersion } from '../client/launcher/version.ts'
-import { createExitController, daemonResumeBackendOverride, formatDaemonDetachHint, formatBackendMigrationRelaunch } from './bootstrap/exit.ts'
+import { createExitController, formatDaemonDetachHint } from './bootstrap/exit.ts'
 import { createExitIntentCoordinator, type StopCurrentWorkOutcome } from './bootstrap/exit-intent.ts'
 import { createExitIntentFacts } from './bootstrap/exit-facts.ts'
 import { type SessionRetirementReport } from '../app/session/owner-access.ts'
-import { mergeDraft, refuseByTransitionFence, type SteerSubjectLike } from './submission/steer.ts'
-import { createDirectApplicationRuntime, type DirectApplicationRuntime } from '../app/direct/runtime.ts'
+import { mergeDraft, refuseByTransitionFence } from './submission/steer.ts'
 import type {
   RemoteApplicationOverride,
   RemoteTransportLifetime,
   RunnerStartupSettlement,
   ProfileDaemonAdminPort,
 } from '../app/application-runtime.ts'
-import { createPromptPresenceClient, type PromptPresenceClient } from './remote/prompt-presence-client.ts'
-import { installTuiPromptTurnLatch } from './agent/turn-policy.ts'
-import { createProfileDaemonAdmin, resolveDirectDaemonAdminProfile } from '../app/remote-process/local-profile-daemon-admin.ts'
+import { createPromptPresenceClient } from './remote/prompt-presence-client.ts'
 import type { ModelSelectionDto } from '../runtime/catalog-port.ts'
 import { SupersededReadError } from '../runtime/read-error.ts'
-import { selectApplicationRuntime } from './bootstrap/runtime-selection.ts'
 import { WorkspaceArchiveObservation } from './session/workspace-archive-observation.ts'
 import { SessionBrowserViewOwner } from './command/session-browser-view-owner.ts'
 import { SessionArchiveActionOwner } from './command/session-archive-action.ts'
 import { createPresentationBridge } from './bootstrap/presentation-bridge.ts'
 import { createTaskSource } from './bootstrap/task-source.ts'
-import { installRuntimeEventWiring, installSessionEventWiring } from './bootstrap/event-wiring.ts'
+import { installRuntimeEventWiring } from './bootstrap/event-wiring.ts'
 import { armRemoteInitRetry } from './bootstrap/remote-init-retry.ts'
 import { armRemoteProgressWatchGeneration } from './bootstrap/remote-progress-watch.ts'
 import {
@@ -168,40 +121,27 @@ import type { NavigationIntent } from '../app/session/transition.ts'
 import { bindSubmissionRuntime, type SubmissionRuntime } from '../app/submission/runtime.ts'
 import type { SessionOwnerRef, SessionSubject } from '../app/session/subject.ts'
 import { createSurfaceRuntime } from '../app/surface/runtime.ts'
-import { createClientExtensionMountOwner, type ClientExtensionMountOwner } from '../app/client-extensions/mount-owner.ts'
-import { createVisualEventSnapshotProvider, type VisualEventSnapshotProvider } from './bootstrap/visual-snapshot.ts'
 import type { SurfaceRendererMount } from '../app/surface/runtime.ts'
 import { productionTspConnector, selectRendererMount, tspRequested } from './bootstrap/renderer-selection.ts'
-import { admitProgramResume } from './program-resume-admission.ts'
 import { createTerminalOutputGate } from './bootstrap/terminal-output.ts'
 import {
   createPluginManagerWorkspacePanel,
   type EmbeddedPluginPage,
 } from '../tui/plugin-manager/workspace.ts'
-import { type SessionQueryLike } from '../runtime/direct/session-direct.ts'
-import { type WorkingDirectoryServiceLike } from '../runtime/direct/working-directory-direct.ts'
-import { serializeTuiSettingsMutation, type TuiSettingsDoc } from '../runtime/config-port.ts'
-import type { AssistantLiveInput } from '../runtime/assistant-stream-port.ts'
+import { type TuiSettingsDoc } from '../runtime/config-port.ts'
 import { requireCreated, requireOpened, type SessionHandle, type WorkspaceSelectionIntent } from '../runtime/session-lifecycle-port.ts'
-import { listGlobalCommands, readSurfaceCatalog, type SurfaceCatalogContext, type SurfaceCommandsService } from '../runtime/direct/surface-catalog.ts'
-import { commandSummaryOf, type InitialCatalogResolution, type SurfaceCatalogSnapshot } from '../domain/catalog/surface.ts'
 import { parseCommand } from '@deepseek-ai/dsh-commands'
 import { createClientCommandRegistry } from './command/client-command-registry.ts'
 import { composeRemoteSessionStats, composeRemoteLastAssistantText } from './remote/session-facts-compose.ts'
 import { consumeRemoteTerminalProgress } from './remote/terminal-progress-source.ts'
-import { type HumanSkillCatalog } from '../domain/catalog/skill.ts'
 import { dangerCommand } from '../domain/shell/danger.ts'
-import { resolveInitialCatalog } from './direct/initial-catalog.ts'
 import { subagentJobTranscriptId, taskRowSelectionDisposition, subagentJobViewHint } from './surface/task-presentation.ts'
 import { queueTextOf } from '../app/surface/pending-presentation.ts'
 import { HostKeybindingManager } from '../tui/keybindings/manager.ts'
 import { parseUserKeybindings } from '../tui/keybindings/config.ts'
 import { bundleVersion } from '../client/launcher/version.ts'
-import { resumeCommand } from '../client/launcher/profile.ts'
-import { hostRunningProfile, type ProfileContextReadLike } from './bootstrap/profile.ts'
 
 import type { Config } from './config/schema.ts'
-import { composeDirectAgent, type DirectAgentComposition } from '../app/direct/composition.ts'
 
 /**
  * The package entry re-exports the authoritative running-profile read through
@@ -264,43 +204,14 @@ export function initialWorkspaceIntentFromEnvironment(
   return { kind: 'host-path', path: override === undefined || override === '' ? launchCwd : override }
 }
 
-export function applyRunner(ctx: Context, config: Config): void {
-  applyRunnerWithRuntime(ctx, config, undefined)
-}
-
 /**
- * The internal L6 composition entry (M3-4 PR2 plan §7.4): `applyRunner`
- * passes `override === undefined`, which keeps the frozen production
- * selection (`kind: 'direct'` through the seam — the source-locked form).
- * An internal/test caller may pass a pre-selected REMOTE application
- * runtime (the aggregate from `createRemoteApplicationRuntime`); the body
- * then selects Remote THROUGH THE SAME SEAM (no second construction path)
- * and consumes the aggregate's presentation source bundle. There is no
- * public/config/env selector: this parameter is reachable only from
- * process-internal composition code and tests.
+ * The internal Split-Client composition entry: adopts the pre-selected Remote
+ * application runtime (`override`) and mounts the application owners over it.
  */
-/** The canonical live preference references the Direct runner consumes. The
- * `tui-app` Loader row hard-injects `piTuiPreferences`, so an absent service is
- * a broken composition, never a reason to fall back to the legacy row or to
- * schema defaults. */
-function canonicalPreferenceRefs(ctx: Context): TuiConfigRefs {
-  const refs = ctx.get('piTuiPreferences') as TuiConfigRefs | undefined
-  if (refs === undefined) {
-    throw new Error('tui-runner: the canonical "piTuiPreferences" service is missing from the Direct composition')
-  }
-  return refs
-}
-
-/**
- * M6 UX PR2: the safe one-line refusal summary for a failed whole-Host stop.
- * The control plane already sanitizes its stderr (no argv, cookie, private path
- * or secret), so its first line is the stable reason the terminal may show.
- */
-
 export function applyRunnerWithRuntime(
   ctx: Context,
   config: Config,
-  override: RemoteApplicationOverride | undefined,
+  override: RemoteApplicationOverride,
   startupSettlement?: RunnerStartupSettlement,
   launchWorkspace?: LaunchWorkspaceVerdict,
 ): void {
@@ -312,72 +223,29 @@ export function applyRunnerWithRuntime(
   }
   const startup = ctx.get(TUI_STARTUP_SERVICE)
   if (startup === undefined) {
-    // Direct keeps the frozen loader-row shape (a pending startup service is
-    // the launcher's own failure to report). A split-Client runner has no
-    // loader row: a missing startup service there is a real composition break
-    // and reporting it as "ready" would be a fabricated surface.
-    if (override !== undefined) {
-      throw new Error('tui-runner: the split Client runner requires the Client-local tuiStartup service')
-    }
-    return
+    throw new Error('tui-runner: the split Client runner requires the Client-local tuiStartup service')
   }
-  // M6 compatible-cross-build UX: ONE derived constant over the two
-  // AUTHENTICATED build identities supplied by the real Client composition.
-  // Direct and every composition without the pair stay silent, and two equal
-  // builds are not a "different build". This is a pure derived fact, never
-  // persistent state and never a second compatibility authority: the existing
-  // protocol/DSH/Cookie/kernel admission already completed before this mount.
-  const compatibleOtherBuild = override !== undefined
-    && startupSettlement?.authenticatedBuilds !== undefined
+  const compatibleOtherBuild = startupSettlement?.authenticatedBuilds !== undefined
     && startupSettlement.authenticatedBuilds.clientBuildId !== startupSettlement.authenticatedBuilds.hostBuildId
   const configuredExactSessionId = config.sessionId !== undefined && config.sessionId !== '' ? config.sessionId : startup.sessionId
-  // Two startup Session targets are mutually exclusive. The exact
-  // `config.sessionId` / internal split-Client `startup.sessionId` identity and
-  // the public CLI launch intent must never silently override one another, so
-  // this refuses BEFORE any Host session or roster read AND before the
-  // diagnostics/log composition (a refused startup owns no side effect).
   if (startup.sessionLaunch !== undefined && configuredExactSessionId !== undefined) {
     throw new Error('tui-runner: an exact configured session cannot be combined with a CLI Session launch intent')
   }
-  // The semantic backend (server/client migration M1): the TUI consumes
-  // Host domains through narrow ports, never ctx.* directly. Direct is the
-  // only backend today; remote/wire adapters join in later milestones
-  // behind the SAME port interfaces.
-  // Process diagnostics: role-scoped log file under
-  // `$DSH_HOME/logs/pi-tui-runtime/<role>/`, lazily opened on the first
-  // qualifying record, plus stderr while no protected terminal scope exists.
-  // The cordis logger has no exporter in this process, so it is NOT the
-  // troubleshooting channel — diag is (see runtime/process/diagnostics.ts).
-  // The role is the REAL composition path: Direct composes Host+TUI in this
-  // process; the internal Split Client runner is always the Client role.
-  const diagRole: DiagRole = override === undefined ? 'direct' : 'client'
+  const diagRole: DiagRole = 'client'
   const diag: Diag = diagFromEnv(process.env, diagRole)
-  // The patch row carries a static config; the real session id comes from the
-  // startup service (no `!!js` expression, so loader hot-reloads cannot race
-  // the service's availability while evaluating the row).
   const launchWorkspaceIntent = initialWorkspaceIntentFromEnvironment(process.cwd())
   if (launchWorkspaceIntent.kind !== 'host-path') throw new Error('the launch workspace intent must be a Host path')
-  // The sessionless next-create proposal (M6-1/F5-B):
-  // - Direct/sessionless: the launch directory IS this Host process's own
-  //   directory, so it keeps its historical `proposed` default.
-  // - Remote: only a VERIFIED local Client/Host directory equivalence may
-  //   propose the Client launch cwd automatically (one-shot `auto`); anything
-  //   else starts UNSELECTED and the Welcome routes to the existing Browser.
-  // - The internal qualification override stays a MANUAL Host path proposal
-  //   (the OS lane's invalid-path negative control — never equivalence proof).
   const surfaceWorkspaceOverride = process.env.SPLIT_PROCESS_CLIENT_MODE === 'surface'
     ? process.env.SPLIT_PROCESS_CLIENT_WORKSPACE_INTENT_PATH
     : undefined
   const manualWorkspaceOverride = surfaceWorkspaceOverride === undefined || surfaceWorkspaceOverride === ''
     ? undefined
     : surfaceWorkspaceOverride
-  const remoteLaunch = override === undefined
-    ? { path: launchWorkspaceIntent.path, provenance: 'launch' as const }
-    : manualWorkspaceOverride !== undefined
-      ? { path: manualWorkspaceOverride, provenance: 'manual' as const }
-      : launchWorkspace?.kind === 'verified' && launchWorkspace.launchCwd !== undefined
-        ? { path: launchWorkspace.launchCwd, provenance: 'auto' as const }
-        : undefined
+  const remoteLaunch = manualWorkspaceOverride !== undefined
+    ? { path: manualWorkspaceOverride, provenance: 'manual' as const }
+    : launchWorkspace?.kind === 'verified' && launchWorkspace.launchCwd !== undefined
+      ? { path: launchWorkspace.launchCwd, provenance: 'auto' as const }
+      : undefined
   const workspaceNextIntent = createWorkspaceNextIntentOwner(remoteLaunch?.path, remoteLaunch?.provenance)
   // The auto evidence must be re-observed at the first create boundary: a
   // Host restart / mount-view change between the mount and the create revokes
@@ -484,30 +352,9 @@ export function applyRunnerWithRuntime(
    * safety instead of fabricating a mounted-surface cleanup.
    */
   let disposeSurfaceRef: (() => void) | undefined
-  /**
-   * Direct only: the ONE Client-extension mount owner of this runner fiber and
-   * the late-bound reconcile entry its surface Plugin Manager callback uses.
-   * Both stay undefined on the Split branch (its surface revision owns them).
-   */
-  let directClientExtensionOwner: ClientExtensionMountOwner | undefined
-  let directClientExtensionReconcile: ((snapshot: import('../runtime/plugin-manager-port.ts').PluginManagerSnapshot) => void) | undefined
-  /** The initial Direct activation task, awaited right before the first surface attach. */
-  let directClientExtensionActivation: Promise<void> | undefined
-  /**
-   * The runner's ONE process-diagnostics lease (acquired synchronously before
-   * the startup root). Ownership TRANSFERS to the registered runner disposer
-   * only when `surfaceLifecycle.registerRunnerDisposal()` really ran; a startup
-   * root that never reached that point releases it in its own settlement.
-   */
   let releaseRunnerScope: (() => void) | undefined
   let runnerDisposalRegistered = false
 
-  /**
-   * The terminal-total fatal catch (TS2 §11): the orchestration is owned by
-   * `app/bootstrap/lifecycle.ts`; the three late-bound owner refs above stay
-   * owned by this composition root and are read through getters, so a failure
-   * before an owner exists keeps its minimal focus/abort safety.
-   */
   const fatalLifecycle = createFatalLifecycle({
     diag,
     clearStartupStatus: () => startupStatus.clear(),
@@ -517,132 +364,27 @@ export function applyRunnerWithRuntime(
     surfaceCleanup: () => disposeSurfaceRef,
     retireOwnedSession: () => retireOwnedSessionRef,
     disposeSelectedTransport: () => disposeSelectedTransportRef,
-    terminalFatal: override === undefined,
+    terminalFatal: false,
     ownsDiagnosticScope: () => !runnerDisposalRegistered,
     releaseDiagnosticScope: () => { releaseRunnerScope?.() },
     exit,
   })
 
-  /**
-   * Settle the internal split-Client startup seam as CANCELLED: the runtime
-   * aborted/disposed this boot before a physical surface existed. The caller's
-   * bridge must not hang on a startup that will never mount; no fake surface
-   * readiness is published.
-   */
   const settleSurfaceCancelled = (stage: string): void => {
     startupSettlement?.surfaceFailed(new Error(`tui-runner: startup was cancelled before the surface mounted (${stage})`))
   }
 
   const startRunner = async (): Promise<void> => {
-    // The TUI required surface is committed to running: synchronous init
-    // succeeded and this async root is established, so the startup row's
-    // readiness handshake must not report a missing surface. A later failure
-    // in this root is owned by its own catch below. (The split Client's ACTUAL
-    // physical-surface readiness is settled through `startupSettlement` once
-    // `surface.start` returned; this Host handshake is not that proof.)
-    const coldReady = startup.markSurfaceMounted?.()
-    const backendLaunchSource = startupSettlement?.backendSource ?? startup.backendSource
-    // M6 UX PR2: the ONE process-local daemon administration capability.
-    // Split Client: the value the real Client entry already built from its
-    // officially verified Profile facts. Direct: bound here from the SAME
-    // official Host `profileContext` the CLI cold-control path consumes, with
-    // the SAME installed-package resolution. Construction proves the local
-    // capability but performs NO manager IO — the existing control plane is
-    // reached only when the user explicitly chooses `Install service` or the
-    // confirmed whole-Host exit stop.
-    let profileDaemonAdmin: ProfileDaemonAdminPort | undefined = override?.profileDaemonAdmin
-    if (profileDaemonAdmin === undefined && override === undefined) {
-      const profileContext = ctx.get('profileContext') as {
-        readonly name?: string
-        readonly dir?: string
-        readonly home?: string
-        readonly installAnchor?: string
-      } | undefined
-      if (profileContext?.name !== undefined && profileContext.dir !== undefined
-        && profileContext.home !== undefined && profileContext.installAnchor !== undefined) {
-        // A failure to PROVE the installed bundle is a capability refusal, not
-        // a startup failure: the TUI must still launch and simply offer no
-        // install/stop action (fail closed, never a guessed identity).
-        try {
-          const adminProfile = resolveDirectDaemonAdminProfile({
-            name: profileContext.name,
-            dir: profileContext.dir,
-            home: profileContext.home,
-            installAnchor: profileContext.installAnchor,
-          })
-          if (adminProfile !== undefined) {
-            profileDaemonAdmin = createProfileDaemonAdmin(adminProfile)
-          }
-        } catch (error) {
-          diag.info('daemon admin capability unavailable', { error: safeErrorMessage(error) })
-        }
-      }
-    }
-    /**
-     * M6 UX PR2: the ONE process-lifetime transient user-conversion intent.
-     * Only a verified `daemon → direct` Profile save made by THIS Client (while
-     * it runs the daemon backend) sets it; a verified reverse save clears it.
-     * It is never persisted and never a configuration value: it only grants the
-     * exit-intent owner permission to ASK, at exit, about stopping the old
-     * Profile Host. HMR/dispose clear it through the owner below.
-     */
-    let backendExitTransition: 'daemon-to-direct' | undefined
-    const isRemote = override !== undefined
-    if (!isRemote) {
-      // Loader siblings mount concurrently. Await the complete application
-      // before creating an Agent so its scoped tools and adapters are not
-      // half-composed. The wait is unbounded and must stay unbounded (no TUI
-      // timeout, no skipping a pending row, no half-composed Agent): the only
-      // thing this layer owes the user is that the wait is VISIBLE.
-      //
-      // The split Client has NO Host Profile Loader: its official Client
-      // domains and Client UI subtree were mounted and awaited by the Client
-      // process composition root BEFORE this runner started. A missing Loader
-      // there is correct, never a missing Host to fabricate or wait for.
-      startupStatus.show('Starting DSH…')
-      try {
-        await ctx.get('loader')?.await()
-      } finally {
-        // The barrier owns the terminal row only while it is waiting: release
-        // it on EVERY exit, including a rejected Loader. Leaving it up would
-        // let the fatal log land on the same row (`Starting DSH…[tui] … ERROR
-        // fatal …`) and the later clear would then erase part of that error
-        // line — a TTY shares one cursor between stdout and stderr.
-        startupStatus.clear()
-      }
-    }
+    const profileDaemonAdmin: ProfileDaemonAdminPort | undefined = override.profileDaemonAdmin
     if (lifecycleController.signal.aborted) {
-      // Pre-mount unload before any Agent existed: nothing to retire; close
-      // the diagnostics handle (the early cancellation disposer no longer
-      // owns it — see the effect registration above).
       diag.dispose()
       settleSurfaceCancelled('pre-runner abort')
       return
     }
-    if (isRemote) {
-      // The split Client's ONE authority is the pre-mounted official Client
-      // data plane plus the adopted Remote selected core. Never resolve (or
-      // fabricate) Host agents/sessions/default-model services here.
-      const remoteSelection = override.selected
-      if (remoteSelection.kind !== 'remote' || remoteSelection.backend.kind !== 'remote') {
-        throw new Error('tui-runner: the split Client runner requires the selected Remote application runtime')
-      }
+    const remoteSelection = override.selected
+    if (remoteSelection.kind !== 'remote' || remoteSelection.backend.kind !== 'remote') {
+      throw new Error('tui-runner: the split Client runner requires the selected Remote application runtime')
     }
-    const hostAgents = isRemote ? undefined : ctx.get('agents')
-    const hostDefaultModel = isRemote ? undefined : ctx.get('agentDefaultModel')
-    const hostSessions = isRemote ? undefined : ctx.get('sessions')
-    // Early process shutdown can dispose the tree while settlement is pending.
-    if (!isRemote && (hostAgents === undefined || hostDefaultModel === undefined || hostSessions === undefined)) {
-      diag.dispose()
-      return
-    }
-    // Direct-only Host authorities. On the Remote selection these are absent
-    // BY CONSTRUCTION; every consumer below is either branch-guarded, reads
-    // them inside a Direct-only callback, or resolves the Remote equivalent
-    // from `remoteSources`/the semantic backend.
-    const agents = hostAgents as NonNullable<typeof hostAgents>
-    const defaultModel = hostDefaultModel as NonNullable<typeof hostDefaultModel>
-    const sessions = hostSessions as NonNullable<typeof hostSessions>
     // The transition gate / operation barrier are declared BEFORE the
     // first Agent can exist so the retirement coordinator below (and the
     // fatal catch through retireOwnedSessionRef) is installed before any
@@ -716,84 +458,14 @@ export function applyRunnerWithRuntime(
     // The abort-aware quiesce mechanism lives in the Direct owner retirement;
     // the runner only decides WHEN to quiesce.
 
-    // Persisted TUI preferences: the canonical `pi-tui-preferences` row's
-    // profile-owned volatile Config references are the ONE runtime authority —
-    // the Direct facade unwraps them into the settings document the runner
-    // surface already consumes, and converts whole-document get→modify→replace
-    // cycles into path-scoped SettingsForms mutations. The Host-owned canonical
-    // migration (legacy profile rows + settings.yaml(.imported)) runs FIRST —
-    // before any display/progress/response/notification startup state
-    // resolution and before any agent compose/resume — so the first model
-    // prompt assembly already sees the migrated Focus/display state. Reads always work off the plugin references; without
-    // the Settings service there is no persistence surface, and a write
-    // attempt fails explicitly instead of silently skipping.
-    const settingsForms = ctx.get('settings') as SettingsFormsLike | undefined
-    // The split Client adopts the preassembled Remote settings port. It has
-    // no Host Settings service of its own; a Direct writer here would read
-    // schema defaults and reject every preference save.
-    const tuiSettings = override === undefined
-      ? new DirectTuiSettings(canonicalPreferenceRefs(ctx), settingsForms)
-      : override.selected.backend.config.tuiSettings
-    // The TUI ships its own /settings surface: keep the Settings service's
-    // auto-generated page off the legacy `tui-app` entry (it would also expose
-    // the internal legacy-migration marker). The canonical row hides its own
-    // page in `app/config/preferences.ts`, and the Host Runtime row hides the
-    // retired Split entry in `app/host/pi-tui-host-runtime.ts`.
-    ctx.inject(['settings'], (child) => {
-      child.effect(() => child.settings.configure({ auto: false }, ctx.fiber))
-    })
-    // The Host-owned migration into the canonical preference row: it reads
-    // the Host Profile / legacy settings document and writes the Host Settings
-    // service. The split Client has neither (its config plane is the Remote
-    // ConfigPort), so this step is Direct-only; running it there would report
-    // a missing Host service on every Client start and read a Host-profile
-    // path Client-side. MUST settle before the first display/Agent read.
-    if (override === undefined) {
-      const profileContext = ctx.get('profileContext') as {
-        readonly home?: string
-        readonly patchPath?: string
-      } | undefined
-      await migrateProfileTuiPreferences({
-        patchPath: profileContext?.patchPath ?? '',
-        configEditor: ctx.get('configEditor') as ProfileConfigEditorLike | undefined,
-        forms: settingsForms,
-        home: profileContext?.home ?? dshHome(process.env),
-        resolvePreset: async (id) => {
-          const presets = ctx.get('agentPresets') as { resolve(id?: string): Promise<{ broken?: string }> } | undefined
-          if (presets === undefined) throw new Error('agent presets unavailable in this deployment')
-          // §8.8: the current registry validates BOTH existence and
-          // usability — a declared-but-broken preset is not a valid legacy
-          // default (the official resolve returns it carrying `broken`).
-          const resolved = await presets.resolve(id)
-          if (resolved.broken !== undefined) {
-            throw Object.assign(new Error(resolved.broken), { code: 'agent-preset/invalid' })
-          }
-        },
-        diag,
-      })
-    }
-    // Resolve the canonical display state before the first compose/resume so
-    // the first model prompt and the first transcript frame agree.
+    const tuiSettings = override.selected.backend.config.tuiSettings
     const persistedTuiSettings = tuiSettings?.get() as unknown as TuiSettingsDoc | undefined
     const displayResolution = resolveDisplayPreset({
       displayPreset: persistedTuiSettings?.displayPreset,
     })
     const displayState: DisplayState = { preset: displayResolution.preset }
-    // Two independent live authorities, resolved before the first compose.
-    const progressUpdatesState: ProgressUpdatesState = { mode: parseProgressUpdates(persistedTuiSettings?.progressUpdates) }
-    const responseStyleState: ResponseStyleState = { style: parseResponseStyle(persistedTuiSettings?.responseStyle) }
-    // Git attribution is Agent guidance only (one prompt section, no Git
-    // enforcement): the live holder is resolved before the first compose and
-    // the section reads it on every assembly.
-    const gitAttributionState: GitAttributionState = { mode: parseGitAttributionMode(persistedTuiSettings?.gitAttribution) }
 
-    // M6 PR-C C3: the ONE Client-local session-view presence owner (Split
-    // Client only). The Host folds ACKed per-Peer presence into the per-Turn
-    // TUI prompt decision; the view is re-projected on every navigation commit
-    // and every display mutation, and every prompt admission awaits the
-    // current revision's ACK. Direct leaves the capability absent: its local
-    // fold needs no wire ACK.
-    const promptPresence = override?.promptPresence === undefined
+    const promptPresence = override.promptPresence === undefined
       ? undefined
       : createPromptPresenceClient({
         capability: override.promptPresence,
@@ -802,16 +474,7 @@ export function applyRunnerWithRuntime(
           displayPreset: displayState.preset,
         }),
         signal: lifecycleController.signal,
-        // The Peer-lifetime revision scope: the Host stores one strictly
-        // increasing revision per authenticated Peer, and the Client
-        // CONNECTION root (passed through the mount seam) outlives the
-        // qualification-only Surface replacement — the runner's own plugin
-        // fiber is a FRESH object per Surface revision and would reset the
-        // counter into a `stale-revision` refusal.
         peerScope: startupSettlement?.presencePeerScope ?? ctx,
-        // The existing transport identity capture/compare pair: an ACK carried
-        // by a superseded Connection generation or a replaced binding must
-        // never confirm this Client's presence.
         transport: {
           capture: (sessionId) => override.presentation.sessionFacts.captureTransportToken(sessionId) as
             | { readonly generation: unknown; readonly binding: unknown }
@@ -822,11 +485,6 @@ export function applyRunnerWithRuntime(
         diag,
       })
     if (promptPresence !== undefined) {
-      // Resample AFTER the synchronous navigation commit (the coalesced
-      // microtask of the official scope invalidation) and once initially for a
-      // startup Resume that already committed before this subscription. The
-      // owner sends its best-effort withdraw and retires on the lifecycle
-      // abort; the authoritative removal is the old Peer's signal abort.
       const unsubscribePresence = ownership.subscribeScopeInvalidation(() => promptPresence.resample())
       lifecycleController.signal.addEventListener('abort', () => { unsubscribePresence() }, { once: true })
       promptPresence.resample()
@@ -853,18 +511,7 @@ export function applyRunnerWithRuntime(
      * second repaint. Remote stays undefined because it has no trusted
      * complete-log seam.
      */
-    let visualEventSnapshotProvider: VisualEventSnapshotProvider | undefined
-    const visualEventSnapshotFor = (subject: {
-      readonly subjectKind: 'main' | 'viewed-child'
-      readonly subjectId: string | undefined
-    }) => {
-      visualEventSnapshotProvider ??= createVisualEventSnapshotProvider({
-        isRemote: () => remoteSources !== undefined,
-        mainAgent: () => agentNow(),
-        viewedChildAgent: () => viewerRef?.viewedChildAgent(),
-      })
-      return visualEventSnapshotProvider(subject)
-    }
+    const visualEventSnapshotFor = () => undefined
 
     // A4: the mounted surface's ONE application owner. It owns the concrete
     // surface state (the opening journal + the unified status projection store,
@@ -941,29 +588,11 @@ export function applyRunnerWithRuntime(
      * The composition root (this function) is the ONLY creator: the Split Host
      * never imports or constructs a reporter.
      */
-    const herdrReporter = createHerdrReporter(process.env, override === undefined, diag)
-    /**
-     * H2: the ONE Client-local bridge from the committed main-owner Session to
-     * the H1 reporter. The Direct branch pins the ACTUAL running profile once.
-     * The Split Client uses the SAME process-local `profileDaemonAdmin.profile`
-     * the Client entry derived from its officially verified Profile options,
-     * and reports a daemon resume command that pins the daemon backend: the
-     * Profile may later be saved back to Direct, while the Hosted Session this
-     * recover target belongs to still lives. Without that port only the
-     * Session id is reported — the default Profile is never guessed.
-     *
-     * The owner notification is the official `SessionOwnershipCore` scope
-     * invalidation (coalesced after every successful create/resume/switch/fork
-     * commit and generation-only bump). The initial sample covers a startup
-     * Resume that committed before this subscription; the reporter dedupes the
-     * immediately following notification.
-     */
+    const herdrReporter = createHerdrReporter(process.env, false, diag)
     if (herdrReporter !== undefined) {
-      const resumeTarget: HerdrResumeTarget | undefined = override === undefined
-        ? { kind: 'direct', profile: hostRunningProfile(ctx) }
-        : profileDaemonAdmin === undefined
-          ? undefined
-          : { kind: 'daemon', profile: profileDaemonAdmin.profile }
+      const resumeTarget: HerdrResumeTarget | undefined = profileDaemonAdmin === undefined
+        ? undefined
+        : { kind: 'daemon', profile: profileDaemonAdmin.profile }
       const observeCurrentSession = (): void => {
         herdrReporter.observeSession(herdrSessionProjection(ownership.currentSessionId(), resumeTarget))
       }
@@ -976,37 +605,9 @@ export function applyRunnerWithRuntime(
       }, { once: true })
       observeCurrentSession()
     }
-    /**
-     * OSC 7577 is a Client-local terminal capability. Direct proves it from the
-     * official launch snapshot/profile context; a Split Client receives the
-     * already-admitted private handoff through the in-process composition.
-     * An absent/unsupported provenance creates no reporter, no writer and no
-     * background resource. The reporter observes the SAME committed ownership
-     * source as the Herdr projection.
-     */
-    const clientProgramResume = override === undefined ? undefined : startupSettlement?.programResume
-    const programResumeCapability: ProgramResumeCapability | undefined = override === undefined
-      ? admitProgramResume(process.env, () => {
-          const profileContext = ctx.get('profileContext') as ProgramResumeProfileContext | undefined
-          const launchEnvironment = ctx.get('launchEnvironment') as ProgramResumeLaunchEnvironment | undefined
-          if (profileContext === undefined || launchEnvironment === undefined) return undefined
-          return directProgramResumeCapability({
-            profileContext,
-            launch: launchEnvironment,
-            presetId: (startup as { readonly presetId?: string }).presetId,
-            env: process.env,
-            execArgv: process.execArgv,
-            argv: process.argv,
-            execPath: process.execPath,
-            stdinIsTTY: process.stdin.isTTY === true,
-            stdoutIsTTY: process.stdout.isTTY === true,
-            platform: process.platform,
-          })
-        })
-      : clientProgramResume?.capability
-    const programResumeWithdrawal: ProgramResumeWithdrawal | undefined = override === undefined
-      ? undefined
-      : clientProgramResume?.withdrawal
+    const clientProgramResume = startupSettlement?.programResume
+    const programResumeCapability: ProgramResumeCapability | undefined = clientProgramResume?.capability
+    const programResumeWithdrawal: ProgramResumeWithdrawal | undefined = clientProgramResume?.withdrawal
     const programResumeReporter: ProgramResumeReporter | undefined = programResumeCapability !== undefined
       ? createProgramResumeReporter({
           capability: programResumeCapability,
@@ -1037,43 +638,17 @@ export function applyRunnerWithRuntime(
       // Only the Client process has this surface; the TSP renderer branch
       // mounts no TuiApp and therefore never publishes through it.
       ...(herdrReporter === undefined ? {} : { onProgramStatus: status => herdrReporter.publish(status) }),
-      // R1 §5.3: exactly ONE adapter owns the main terminal outcome. Direct
-      // keeps the local durable-event evidence; the Remote branch hands the
-      // outcome to the Host evidence stream, so the Remote durable ingress
-      // feeds the transcript without ever racing the Host for the same fact.
-      // The internal selection seam passes `override` ONLY for the Remote
-      // composition (the surface is created before `remoteSources` below).
-      mainProgressAuthority: override === undefined ? 'local-events' : 'host-snapshot',
-      initialSearchCoverage: override === undefined ? 'entire-session' : 'loaded-history',
-      // Split-Client only: the PiTUI forwarded-interaction admission narrows to
-      // this application's ONE committed Session (the runner's authoritative
-      // owner publication), never the unconditional Direct delegation.
-      ...(override === undefined ? {} : { committedSessionId: () => ownership.currentSessionId() }),
-      // The terminal-progress evidence fold reports an unknown upstream
-      // `turn/end.reason.kind` here instead of guessing an outcome.
+      mainProgressAuthority: 'host-snapshot',
+      initialSearchCoverage: 'loaded-history',
+      committedSessionId: () => ownership.currentSessionId(),
       diag,
-      // TS4 §10: the composition zone selects the CONCRETE Plugin Manager panel
-      // implementation; the application surface owner consumes only the injected
-      // factory and never imports `tui/**` itself.
       createPluginManagerPanel: createPluginManagerWorkspacePanel,
-      // The Plugin Manager controller's ONE committed-inventory callback:
-      // Direct feeds this runner's own mount owner; a Split Client forwards it
-      // to the CURRENT surface revision through the process-local override.
       onPluginInventoryCommitted: snapshot => {
-        if (override !== undefined) {
-          const reconcile = override.reconcilePluginInventory
-          if (reconcile === undefined) return
-          runDetached('remote client extension inventory reconcile', () => reconcile(snapshot), { diag })
-          return
-        }
-        directClientExtensionReconcile?.(snapshot)
+        const reconcile = override.reconcilePluginInventory
+        if (reconcile === undefined) return
+        runDetached('remote client extension inventory reconcile', () => reconcile(snapshot), { diag })
       },
-      // R8-E PR-4: the CURRENT Client's real per-package Loader observations,
-      // late-bound (Direct owns the runner-local mount owner; the internal Split
-      // Client reads its current surface revision through the override seam).
-      clientExtensionObservation: () => override === undefined
-        ? directClientExtensionOwner
-        : override.clientExtensionObservationSource?.(),
+      clientExtensionObservation: () => override.clientExtensionObservationSource?.(),
       // The PR2 read-only visual snapshot supply: Direct main attachment or the
       // mounted viewed child's exact Session, undefined on Remote.
       visualEventSnapshotFor,
@@ -1148,147 +723,30 @@ export function applyRunnerWithRuntime(
     // §10.2). Direct-only consumers below read it through the lazy
     // `directRuntime()` accessor; on the Direct branch the factory has already
     // run, so the accessor never constructs twice.
-    let constructedDirectRuntime: DirectApplicationRuntime | undefined
-    const createDirectRuntime = (): DirectApplicationRuntime => {
-      if (constructedDirectRuntime === undefined) {
-        throw new Error('tui-runner: the Direct application runtime is only available on the Direct selection')
-      }
-      return constructedDirectRuntime
-    }
-    /**
-     * The Direct-only accessor, total on BOTH branches (M3-4 PR2): the
-     * Remote selection constructs no Direct graph, so every Direct-shaped
-     * read below resolves `undefined` and its Remote equivalent (the
-     * `remoteSources` bundle) supplies the fact. A loud throw here would
-     * make the whole composition unreachable on Remote; the branch checks
-     * stay explicit at each consumer instead.
-     */
-    const directRuntime: () => DirectApplicationRuntime | undefined =
-      override === undefined ? createDirectRuntime : (): undefined => undefined
-    /**
-     * SB-3: the Client-root archive observation, declared BEFORE the Direct
-     * runtime construction so the lifecycle open admission can read it
-     * late-bound. It is assigned immediately after the selected runtime exists
-     * and before any guarded open.
-     */
     let workspaceArchiveRef: WorkspaceArchiveObservation | undefined
-    const createDirectApplication = (): DirectApplicationRuntime => {
-      constructedDirectRuntime = createDirectApplicationRuntime({
-        ctx,
-        diag,
-        tuiSettings,
-        sessionCwd: () => status.sessionCwd(),
-        // The Direct owner pool is built and owned inside the Direct runtime; it
-        // reads the ONE ownership-core release ledger through these two seams.
-        waitForRelease: ownership.waitForOwnerRelease,
-        currentOwner: () => ownership.owner(),
-        isLifecycleAborted: () => lifecycleController.signal.aborted,
-      // SB-3: late-bound because the Client-root observation is constructed
-      // from this runtime's backend after the runtime exists. No open runs
-      // before that assignment.
-      archiveEligibility: (sessionId: string) => workspaceArchiveRef !== undefined && workspaceArchiveRef !== null
-        ? workspaceArchiveRef.archiveState(sessionId)
-        : 'unknown',
-        // Behavior preserved: the same `composeDirectAgent` wiring, now with the
-        // runtime's Agent-scoped model-selection install.
-        compose: (installSelection, presetId) =>
-          composeDirectAgent(ctx, installSelection, presetId, displayState, diag, progressUpdatesState, responseStyleState, gitAttributionState, {
-            // M6 PR-C C2: production Direct installs the FROZEN per-Turn latch
-            // (the public `composeAgent` compatibility entry keeps its
-            // pre-C2 live-display semantics). Eligible = the committed local
-            // main view is exactly this Agent's Session; Focus = the current
-            // local display preset — never a Profile default, never another
-            // Session's or a subagent's view.
-            installTurnPolicy: (agentCtx, agent) => {
-              // A Direct Agent created AFTER the runner lifecycle aborted (a
-              // late non-cooperative transition child) has no live runner
-              // scope: the Session event plane is gone, and subscribing would
-              // register an effect on an INACTIVE context (Cordis
-              // INACTIVE_EFFECT). Fail closed with no policy — the late owner
-              // is retired, never prompted.
-              if (ctx.fiber.uid === null) return { currentTurn: () => undefined }
-              const latch = installTuiPromptTurnLatch(
-                { on: (_event, listener, listenerOptions) => ctx.on('session/event', listener, listenerOptions) },
-                agent.session,
-                () => ({
-                  eligible: ownership.currentSessionId() === agent.session.id,
-                  focus: isFocusDisplayPreset(displayState.preset),
-                }),
-              )
-              agentCtx.effect(() => () => latch.dispose(), 'direct-tui-turn-latch')
-              return latch
-            },
-          }),
-        getViewedQueueAgent: () => viewerRef?.viewedQueueAuthority(),
-      })
-      return constructedDirectRuntime
-    }
-    // The internal application runtime-selection seam. The selected core is the
-    // ONE common input the transport-neutral session runtime consumes
-    // (`owners`/`retirement`/`backend`); Direct-only helpers stay behind
-    // `directRuntime()`. Normal package `apply()` stays Direct: there is no CLI
-    // option, config field, env var, cordis.patch row or public root export that
-    // selects Remote. The internal split Client passes its FULLY ASSEMBLED core
-    // as `preselected`; the Direct factory runs INSIDE the seam, so adopting a
-    // pre-selected Remote core constructs no Direct graph at all.
-    const selectedRuntime = await selectApplicationRuntime({
-      kind: 'direct',
-      createDirect: createDirectApplication,
-      // The internal split Client's pre-assembled core. The Direct root passes
-      // no override, so this stays `undefined` in every product boot.
-      ...(override === undefined ? {} : { preselected: override.selected }),
-    })
-    /**
-     * The Remote-branch application presentation sources (M3-4 PR2): the
-     * reader/echo-source/ingress/status-facts bundle from the SAME aggregate
-     * the selection adopted. Undefined on the Direct branch; every
-     * Direct-shaped read below checks the selected kind before touching it.
-     */
-    // SB-3: the ONE Client-root archive/membership observation. A Split Client
-    // root hands its process-lifetime instance through the override (it starts
-    // before the first guarded open and outlives surface revisions); Direct
-    // owns the observation in this process. It opens ONE official recovering
-    // Workspace follow and is the ONLY local archive fact every new
-    // write/answer intent and every archived-target admission reads.
-    // SB-3: the ONE Client-local Session Browser view preference (archive
-    // filter). Root ownership mirrors the archive observation: Direct keeps it
-    // in this process, a Split Client hands its instance through the override.
-    const sessionBrowserView = override?.sessionBrowserView ?? new SessionBrowserViewOwner()
-    const workspaceArchive = override?.workspaceArchive
+    const selectedRuntime = remoteSelection
+    const sessionBrowserView = override.sessionBrowserView ?? new SessionBrowserViewOwner()
+    const workspaceArchive = override.workspaceArchive
       ?? new WorkspaceArchiveObservation({
         facts: selectedRuntime.backend.sessionWorkspaceFacts,
         signal: lifecycleController.signal,
         diag,
       })
     workspaceArchiveRef = workspaceArchive
-    if (override?.workspaceArchive === undefined) {
+    if (override.workspaceArchive === undefined) {
       workspaceArchive.start()
       lifecycleController.signal.addEventListener('abort', () => {
         workspaceArchive.dispose()
       }, { once: true })
     }
-    // SB-5: the ONE root→next-intent consumer. A really removed confirmed
-    // next-create Workspace loses its create authority even with no Browser
-    // open; a carrier loss or a transient order omission never claims a
-    // deletion. It outlives every surface and is disposed with the runner.
     lifecycleController.signal.addEventListener(
       'abort',
       bindWorkspaceRemovalToNextIntent(workspaceArchive, workspaceNextIntent),
       { once: true },
     )
-    const remoteSources = override === undefined ? undefined : override.presentation
-    /**
-     * Feature History PR2-A: the Split Client root's process-lifetime input
-     * recall memory (absent on Direct). The SAME object is forwarded to the
-     * PiTui mount options and to the TSP connector below; the Direct branch
-     * keeps its scoped kernel and never receives one.
-     */
-    const inputRecall = override?.inputRecall
-    // SB-2: the ONE committed-Session authority is borrowed as a READ-ONLY
-    // binding. The root view owns its data across revisions/HMR; this revision
-    // only lends its getter and payload-less invalidation, and its detach is
-    // identity-fenced so an older revision cannot clear the newer binding.
-    const rootStatus = override?.sessionBrowserStatus ?? directRuntime()?.sessionBrowserStatus
+    const remoteSources = override.presentation
+    const inputRecall = override.inputRecall
+    const rootStatus = override.sessionBrowserStatus
     const statusCurrentLease = rootStatus?.bindCurrent({
       getSessionId: () => ownership.currentSessionId(),
       subscribe: listener => ownership.subscribeScopeInvalidation(listener),
@@ -1296,20 +754,9 @@ export function applyRunnerWithRuntime(
     if (statusCurrentLease !== undefined) {
       lifecycleController.signal.addEventListener('abort', () => {
         statusCurrentLease.detach()
-        // The Remote root owns its view across revisions and disposes it at the
-        // Client root. A Direct runtime's view dies with this runner.
-        if (override?.sessionBrowserStatus === undefined) rootStatus?.dispose()
       }, { once: true })
     }
-    /**
-     * Feature History PR2-C: the exact recall ROOT scope of this Client root —
-     * the authenticated carrier identity (Connection generation + exact binding
-     * object) plus the published Session id. The Session runtime binds it at
-     * every synchronous publication seam (including the pre-mount resume), and
-     * the seed read below re-proves the same facts before committing.
-     */
     const recallCarrierOf = (sessionId: string | undefined): { readonly connection: unknown; readonly binding: unknown } => {
-      if (remoteSources === undefined) return { connection: undefined, binding: undefined }
       const token = sessionId === undefined
         ? undefined
         : remoteSources.sessionFacts.captureTransportToken(sessionId) as { readonly binding?: unknown } | undefined
@@ -1320,123 +767,25 @@ export function applyRunnerWithRuntime(
     }
     const bindRecallScope = (owner: string | undefined): boolean =>
       inputRecall?.bindScope({ sessionId: owner, carrier: recallCarrierOf(owner) }) ?? false
-    /**
-     * The lazy Direct-only accessor: the Direct helpers below read the ONE
-     * Direct runtime the selection seam constructed. On the Direct branch
-     * (the only branch bootstrap selects in PR1) it is already constructed.
-     */
-    /**
-     * The selected runtime's transport disposer, hoisted so every teardown
-     * path (the fiber disposer, the pre-mount abort, the fatal catch) can
-     * reach it AFTER the session retirement completes. Direct is a no-op; a
-     * future selected Remote transport disposes adapters -> Client -> Host
-     * fibers, never the current Session (that stays `app/session` ownership).
-     */
     const disposeSelectedTransport = (): Promise<void> => selectedRuntime.disposeTransport()
     disposeSelectedTransportRef = disposeSelectedTransport
-    /**
-     * D12 (TS8-C): the Direct Host image policy is read ONLY on the Direct
-     * backend. Remote Client intake receives `undefined` and therefore uses its
-     * own safety/resident limits; the exact Session's official `imageLimits`
-     * projection is re-applied later by the Remote serializer before the Host
-     * `session/prompt`, which remains the final admission authority.
-     */
-    const directImageLimits = (): ImageLimitsLike | undefined =>
-      selectedRuntime.kind === 'direct'
-        ? ctx.get('attachments')?.imageLimits as ImageLimitsLike | undefined
-        : undefined
-    /**
-     * The Direct attachment of the CURRENT owner (A2 transitional projection):
-     * a DERIVED read of the ownership core through the Direct registry, never a
-     * stored second current-agent truth. Direct DATA/OPERATION reads only —
-     * identity/currentness goes through the ownership subject.
-     */
-    const agentNow = (): Agent | undefined => directRuntime()?.owners.currentDirectAttachment()
 
-    /**
-     * The application presentation bridge (TS2 §8): the branch-selection glue
-     * connecting the selected runtime + the existing Direct presentation reader
-     * + the existing Remote source bundle to the narrow reads this root
-     * consumes. It owns NO presentation semantics (no fold, no search, no
-     * viewport, no status derivation).
-     */
-    // The existing main Folder is created LATER in this composition (the
-    // presentation owner below); the bridge reads it through this late-bound
-    // seam only when a display `/copy` must prove the final-row identity. No
-    // second Folder is instantiated.
-    let mainFolderForBridge: (() => ReturnType<typeof presentation.mainFolder>) | undefined
     const presentationBridge = createPresentationBridge({
       remoteSources,
       currentSessionId: () => ownership.currentSessionId(),
-      currentDirectAgent: () => agentNow(),
-      assistantStreamBaselineFor: (agent) => assistantStreamBaselineFor(agent),
-      directSessionFor: (sessionId) => command.attachmentForSession(sessionId).session,
-      mainFolder: () => mainFolderForBridge?.(),
-      currentGeneration: () => ownership.generation(),
-      mainVisualSnapshot: () => visualEventSnapshotFor({
-        subjectKind: 'main',
-        subjectId: ownership.currentSessionId(),
-      }),
     })
-    /**
-     * Whether the ownership subject captured at ADMISSION is still the CURRENT
-     * one (exact owner + generation). `captureSubject()` is undefined for a
-     * sessionless capture, which must match a still-sessionless slot.
-     */
     const captureMatches = (subject: SessionSubject | undefined): boolean =>
       subject === undefined ? ownership.owner() === undefined : ownership.isSubjectCurrent(subject)
-    /**
-     * PR3-B §7.3 (B2 F2): whether the OWNER a captured subject pinned has
-     * been REPLACED by a different one (opaque owner-ref comparison through
-     * the ownership core's subject authority — never a session-id
-     * comparison, which A→B→A and a same-id re-publication would defeat).
-     */
     const ownerWasReplaced = (subject: SessionSubject | undefined): boolean =>
       ownership.subjectAuthority.ownerReplaced(subject)
-    /**
-     * Whether one exact Direct Agent object IS the current owner: the ownership
-     * core is the identity authority, the registry resolves its attachment.
-     */
-    const isCurrentOwnerAgent = (candidate: Agent): boolean => {
-      const owner = ownership.owner()
-      return owner !== undefined && directRuntime()?.owners.attachmentOf(owner)?.agent === candidate
-    }
-    /**
-     * The Direct attachment of one opaque owner: the runner IS the Direct
-     * composition root, and the session layer only ever hands it an `OwnerRef`.
-     */
-    const directAgentOfOwner = (owner: SessionOwnerRef): Agent | undefined =>
-      directRuntime()?.owners.attachmentOf(owner)?.agent
-    /**
-     * The BOUND session runtime (A2 plan §1.1 phase 3): the session layer owns
-     * the session orchestration; the runner supplies the surface operations, the
-     * user-facing reporting and the in-flight-work view (the ledgers move into
-     * the runtime with the fork / command-settlement flows in 3b-3 / 3b-5).
-     */
-    // A5b-3: the model-selection owner (sessionless default intent + write
-    // barrier + the in-flight "selecting" marker + the TUI-only selection
-    // facade). Constructed before the session runtime, whose deps read the
-    // write barrier.
     const model = createModelSelectionOwner<ModelSelection>({
-      liveAgent: () => agentNow(),
-      // The marker follows the SESSION owner: Direct's live Agent or the split
-      // Remote Client's retained main Session (which has no in-process Agent).
-      hasSession: () =>
-        agentNow() !== undefined
-        || (remoteSources !== undefined && ownership.currentSessionId() !== undefined),
+      liveAgent: () => undefined,
+      hasSession: () => ownership.currentSessionId() !== undefined,
       generation: () => ownership.generation(),
-      // Direct reads the live Host default-model service. Remote reads the
-      // SAME Host-authoritative default through the official Client model
-      // directory (`catalog.models`, already a semantic port over the ONE
-      // Client data plane); no Host service, no guessed default.
-      currentDefault: () => remoteSources === undefined
-        ? defaultModel.currentSelection() as ModelSelection | undefined
-        : detachedModelSelection(backend.catalog.models.defaultSelection()),
-      currentOf: (agent) => directRuntime()?.modelSelections.current(agent as Agent),
-      setCurrentOf: (agent, next) => { directRuntime()?.modelSelections.select(agent as Agent, next as ModelSelection) },
-      // Only the Remote backend adopts the bounded pre-create wait (see
-      // ModelSelectionOwner); Direct keeps its abort-aware wait-all contract.
-      boundedDefaultWriteWait: remoteSources !== undefined,
+      currentDefault: () => detachedModelSelection(backend.catalog.models.defaultSelection()),
+      currentOf: () => undefined,
+      setCurrentOf: () => {},
+      boundedDefaultWriteWait: true,
     })
     const sessionRuntime = bindSessionRuntime(ownership, {
       // M3-4 PR1: the common session-runtime inputs come from the selected
@@ -1448,14 +797,10 @@ export function applyRunnerWithRuntime(
       lifecycleSignal: lifecycleController.signal,
       archiveEligibility: sessionId => workspaceArchive.archiveState(sessionId),
       workspaceNextIntent,
-      // M6-1/F5-B: the AUTO launch-cwd candidate's live re-proof (absent for a
-      // Direct/sessionless launch proposal, whose cwd IS this Host process's).
       ...(autoWorkspaceRevalidate === undefined ? {} : { autoWorkspaceRevalidate }),
-      ...(remoteSources === undefined ? {} : {
-        isConnectionGenerationCurrent: (connectionGeneration: unknown) =>
-          connectionGeneration !== undefined
-          && Object.is(remoteSources.commandSource.connectionGeneration(), connectionGeneration),
-      }),
+      isConnectionGenerationCurrent: (connectionGeneration: unknown) =>
+        connectionGeneration !== undefined
+        && Object.is(remoteSources.commandSource.connectionGeneration(), connectionGeneration),
       surface: {
         warnRetirement: (report) => {
           // The SEMANTIC outcome decides the wording; the backend's phase labels
@@ -1501,56 +846,28 @@ export function applyRunnerWithRuntime(
         retireStaleModelPicker: () => surface.retireStaleModelPicker(),
         setCompletionOwner: (identity) => surface.setCompletionOwner(identity),
         initLiveSession: (owner, readiness) => {
-          // PR3-B B3 (findings C/F6): the committed owner takes the
-          // presentation BEFORE its first frame. A replaced subject's live
-          // Question form AND live approval prompt are withdrawn from the modal
-          // seat here (presentation only — each official request keeps its own
-          // lifetime), so no stale form, count, prompt or input seat can survive
-          // into the new session's presentation.
           surface.reconcileInteractionPresentation()
-          const agent = directAgentOfOwner(owner)
-          if (agent === undefined) {
-            // M3-4 PR2: a Remote-owned generation initializes its whole
-            // presentation through the semantic reader window + the live
-            // ingress — never a Direct Agent read. Absent remote sources
-            // (a non-Remote selection without a Direct attachment) stay the
-            // M3-2 staging no-op.
-            if (remoteSources === undefined) {
-              readiness?.notReady('remote live surface sources are unavailable')
-              return Promise.resolve()
-            }
-            const sessionId = selectedRuntime.owners.sessionId(owner)
-            return initRemoteLiveSurface(sessionId, readiness)
-          }
-          return presentation.initLiveSession(agent)
+          const sessionId = selectedRuntime.owners.sessionId(owner)
+          return initRemoteLiveSurface(sessionId, readiness)
         },
         refreshLiveCatalog: (owner, readiness) => {
-          const agent = directAgentOfOwner(owner)
-          // PR4 §2.2: the Remote branch refreshes the catalog through the
-          // command source keyed by the committed session id (the coordinator
-          // target wraps it; no Direct Agent exists to resolve).
-          if (agent === undefined) {
-            const sessionId = selectedRuntime.owners.sessionId(owner)
-            if (sessionId === undefined) {
-              readiness?.notReady('committed Remote owner has no session id')
-              return Promise.resolve()
-            }
-            return command.refreshLiveCatalogById(sessionId).then(outcome => {
-              if (outcome === undefined) {
-                readiness?.notReady('catalog refresh unavailable')
-              } else if (outcome.kind !== 'applied') {
-                readiness?.notReady(`catalog refresh ${outcome.kind}`)
-              }
-            })
+          const sessionId = selectedRuntime.owners.sessionId(owner)
+          if (sessionId === undefined) {
+            readiness?.notReady('committed Remote owner has no session id')
+            return Promise.resolve()
           }
-          return command.refreshLiveCatalog(agent)
+          return command.refreshLiveCatalogById(sessionId).then(outcome => {
+            if (outcome === undefined) {
+              readiness?.notReady('catalog refresh unavailable')
+            } else if (outcome.kind !== 'applied') {
+              readiness?.notReady(`catalog refresh ${outcome.kind}`)
+            }
+          })
         },
         reportSwitch: (from, to) => {
-          const agent = directAgentOfOwner(to)
           diag.info('switch ok', {
             from: from ?? '(none)',
-            to: agent?.session.id,
-            seq: agent === undefined ? undefined : Number(agent.session.seq),
+            to: selectedRuntime.owners.sessionId(to),
           })
         },
         clearUnpinnedDrafts: () => {
@@ -1877,51 +1194,17 @@ export function applyRunnerWithRuntime(
     // display/theme application).
     const settings = createSettingsRuntime({
       surface,
-      // Late-bound: the runner lifetime signal and the status owner are
-      // declared later in the composition; both are read only when the boot
-      // steps below actually apply settings.
       get signal() { return lifecycleController.signal },
       tuiSettings,
-      settingsForms,
+      settingsForms: undefined,
       backend,
       diag,
       isCleanedUp: () => cleanedUp,
       status: { refresh: () => status.refresh() },
       extensions: () => extensionService,
     })
-    /** Resolve one preset composition through the runtime's model-selection install. */
-    const compose = (presetId?: string): Promise<DirectAgentComposition> => {
-      const runtime = directRuntime()
-      if (runtime === undefined) throw new Error('tui-runner: preset composition is Direct-only (the Remote branch composes through the official create path)')
-      return runtime.compose(presetId)
-    }
 
-    // Migrate legacy/invalid display settings without delaying composition or
-    // changing the initial frame. The canonical field always wins at boot;
-    // this best-effort write only makes the chosen runtime value durable.
-    if (displayResolution.canonicalize && override === undefined && settingsForms !== undefined && tuiSettings !== undefined) {
-      runDetached('display preset migration', () => serializeTuiSettingsMutation(
-        tuiSettings,
-        () => tuiSettings.replace({
-          ...tuiSettings.get(),
-          footerCustomItems: settings.userFooterItemsForSave(),
-          displayPreset: displayState.preset,
-        }),
-      ), { diag })
-    }
-
-    // Launch-time preset entry: `--preset` wins over $DSH_PI_TUI_PRESET, and
-    // both fall back to the saved default (the registry's merged policy)
-    // when absent. A fresh session starts on it; a
-    // resumed BLANK session may still be re-composed onto it; a resumed
-    // started session keeps its recorded preset (warned, never overridden).
     const launchPreset = startup.presetId ?? (process.env.DSH_PI_TUI_PRESET?.trim() || undefined)
-    // Run-local preset override chosen with /preset before any session
-    // exists (deferred start): the next session composes on it, ahead of
-    // launchPreset and the saved default — the web's "applies to sessions
-    // you start from now on" model scoped to this process. It stays until
-    // changed or the TUI exits; sessions that already exist ignore it
-    // (their composition is fixed).
     let pendingPreset: string | undefined
     diag.info('boot', {
       pid: process.pid,
@@ -1930,22 +1213,11 @@ export function applyRunnerWithRuntime(
       cwd: process.cwd(),
       session: startupResumeSessionId ?? (sessionLaunch === undefined ? '(deferred)' : `(launch:${sessionLaunch.kind})`),
       preset: launchPreset ?? 'default',
-      // The LOCAL Cordis services this OS process actually observes. Each one
-      // degrades locally when absent (presets → default composition, commands
-      // → plain messages, shell → spawn fallback), so this line is diagnostic,
-      // not a mount gate — the TUI never fails to mount without explanation.
-      // This is NOT a roster of Remote Host capabilities: a Split Client's own
-      // Context sees only its Client-local domains.
       localCordisServices: [
         'sessionPersistence', 'agents', 'commands', 'tools', 'shell', 'llm',
         'settings', 'skills', 'userQuestions', 'approval', 'permissionPresets',
       ].filter(name => ctx.get(name as never) !== undefined).join(','),
     })
-    // Session startup/resume/create composition helpers (TS2 §13): the
-    // branch-neutral launch intent/composition, the preset reads, the blank
-    // read and the Remote working-fold memo are owned by
-    // `app/bootstrap/session-startup.ts`; this root injects only the narrow
-    // readbacks (every `ctx.get(...)` Host resolution stays here).
     const {
       launchComposition,
       currentPreset,
@@ -1955,16 +1227,11 @@ export function applyRunnerWithRuntime(
       seedWorkingFold,
       invalidateWorkingFold,
     } = createSessionStartupHelpers({
-      isRemote: remoteSources !== undefined,
       pendingPresetId: () => pendingPreset,
       launchPresetId: () => launchPreset,
       resolvePresetRoster: () => ctx.get('agentPresets') as { resolve(id?: string): Promise<{ broken?: string }> } | undefined,
       warn: (message) => { ctx.logger.warn(message) },
       diag,
-      composeDirect: compose,
-      currentAgent: () => agentNow(),
-      composedPresetRoster: () => ctx.get('agentPresets') as { composedPreset?: (agentCtx: unknown) => unknown } | undefined,
-      recordedPresetOf: (session) => sessionPresetOf(ctx, session as Parameters<typeof sessionPresetOf>[1]),
       currentSessionId: () => ownership.currentSessionId(),
       sessionPresetProjectionOf: (id) => backend.sessionReader.sessionStatus(id)?.preset,
       sessionBlankOf: (id) => backend.sessionReader.blank(id),
@@ -1990,121 +1257,32 @@ export function applyRunnerWithRuntime(
     /** The recorded preset of the Session the publication actually committed. */
     let publishedPreset: string | undefined
     if (startupResumeSessionId !== undefined) {
-      // SB-3: a Direct baseline is already synchronously queued in the root
-      // observation; this yields until it is applied before the first guarded
-      // open reads the archive fact. The wait is BOUNDED and cancellable: a
-      // follow that never proves a baseline must not hang startup forever or
-      // leave a stray waiter behind. The Remote branch has no pre-wait here:
-      // its ONE lifecycle open owns the single absolute 5 s admission budget
-      // below, so startup can never spend two consecutive proofs.
-      if (remoteSources === undefined) {
-        const archiveProofDeadline = 5_000
-        const proofWait = new AbortController()
-        const archiveProofTimer = setTimeout(() => proofWait.abort(), archiveProofDeadline)
-        try {
-          await workspaceArchive.whenReady(proofWait.signal)
-        } finally {
-          clearTimeout(archiveProofTimer)
-        }
-      }
       if (lifecycleController.signal.aborted) {
         diag.dispose()
         settleSurfaceCancelled('archive admission')
         return
       }
-      // The explicit-resume path is the ONLY pre-mount wait worth
-      // explaining: deferred / sessionless starts have nothing to resume.
       startupStatus.show('Resuming session…')
       try {
         if (lifecycleController.signal.aborted) {
-          // No owner exists yet and the full fiber disposer is not
-          // registered: close the diagnostics handle (idempotent).
           diag.dispose()
           settleSurfaceCancelled('resume admission')
           return
         }
-        // The Direct adapter resolves the recorded preset and the Host
-        // default activation fallback internally from the official
-        // observation seam; the cross-backend open request carries only the
-        // Session identity.
         handle = requireOpened(await backend.sessionLifecycle.open({
           sessionId: String(startupResumeSessionId),
           signal: lifecycleController.signal,
           ...(startup.handoffRestore === true ? { handoffRestore: true as const } : {}),
         }))
         resumeResolved = true
-        // Suspend the pre-mount status before ANY ordinary log output
-        // (uniform rule): the status owns the current terminal line, and
-        // a logger/diag write on a TTY shares the cursor — the status
-        // must be cleared first so the log line is clean and the later
-        // clear can never erase the wrong line. The 'Preparing
-        // conversation…' stage re-arms it.
         startupStatus.clear()
-        // The ACTUAL resumed composition, read from the LIVE projection AFTER
-        // open — never a second pre-open observation. The `--preset` override
-        // decision and the diagnostic therefore cannot disagree with what the
-        // adapter actually mounted. On the Remote branch there is no Direct
-        // Agent: the recorded preset reads the official `agentPreset`
-        // projection through the semantic SessionReader, and the launch
-        // preset applies through `PresetCatalog.selectSessionPreset` while
-        // the session is blank (M3-4 PR5 §3.5; the Host owns the
-        // `agent-preset/locked` refusal for a started Session).
-        // SB-3 §2.7: the startup preset is a NEW write. Its admission is
-        // decided on THIS synchronous stack — a KNOWN-current root plus the
-        // open's own currentness read; an unknown root is NOT admitted here
-        // (the open's bounded proof covers the open, not a new write). No
-        // await separates this decision from the preset dispatch below.
         const startupArchiveState = handle === undefined
           ? undefined
           : workspaceArchive.archiveState(String(startupResumeSessionId))
         const presetArchiveAdmitted = handle !== undefined
           && startupArchiveState === 'current'
           && (handle.archiveCurrent === undefined || handle.archiveCurrent())
-        const resumedDirectAgent = handle === undefined
-          ? undefined
-          : handle.direct === undefined ? undefined : (handle.direct.agent as Agent | undefined)
-        if (resumedDirectAgent !== undefined) {
-          const recorded = sessionPresetOf(ctx, resumedDirectAgent.session)
-          publishedPreset = recorded ?? 'default'
-          // A launch-time preset may still apply while the session is blank;
-          // the Host owns the blank check and refuses a started Session with
-          // `agent-preset/locked`. An archive-refused preset dispatches nothing
-          // and states the real refusal on the same `--preset` channel.
-          if (launchPreset !== undefined && launchPreset !== recorded && !presetArchiveAdmitted) {
-            const reason = startupArchiveState === 'archived'
-              ? 'the Session is archived'
-              : 'the Session archive state is unknown'
-            const message = `--preset ${launchPreset} not applied on resume: ${reason}`
-            ctx.logger.warn(`tui-runner: ${message}`)
-            diag.warn('preset refused on resume by archive admission', {
-              session: startupResumeSessionId,
-              preset: launchPreset,
-              state: startupArchiveState,
-            })
-          } else if (launchPreset !== undefined && launchPreset !== recorded) {
-            try {
-              await selectBlankSessionPreset(ctx, resumedDirectAgent, launchPreset)
-              publishedPreset = launchPreset
-            } catch (error) {
-              startupStatus.clear()
-              if (presetErrorCode(error) === 'agent-preset/locked') {
-                const message = `session ${startupResumeSessionId} has started; its agent preset ${recorded} is fixed, ignoring --preset ${launchPreset}`
-                ctx.logger.warn(`tui-runner: ${message}`)
-                diag.warn('preset ignored on resume', { session: startupResumeSessionId, preset: launchPreset })
-              } else {
-                const message = `--preset ${launchPreset} not applied on resume: ${safeErrorMessage(error)}`
-                ctx.logger.warn(`tui-runner: ${message}`)
-                diag.warn('preset not applied on resume', { session: startupResumeSessionId, preset: launchPreset, error: safeErrorMessage(error) })
-              }
-            }
-          }
-        } else if (handle !== undefined) {
-          // Remote resume (M3-4 PR5 §3.5): the official `agentPreset`
-          // projection is the recorded-preset authority. The launch-preset
-          // write is expressed through the SAME semantic
-          // `PresetCatalog.selectSessionPreset` port the /preset command
-          // uses — the Host owns blankness and the `agent-preset/locked`
-          // refusal; a started Session keeps its recorded preset and warns.
+        if (handle !== undefined) {
           const sessionIdText = String(startupResumeSessionId)
           const recorded = backend.sessionReader.sessionStatus(sessionIdText)?.preset
           publishedPreset = recorded ?? 'default'
@@ -2129,14 +1307,9 @@ export function applyRunnerWithRuntime(
             const settled = outcome.outcome
             if (settled.kind === 'committed') {
               if (outcome.ownership === 'current') {
-                // The authoritative projection becomes the display truth (the
-                // projection channel repaints the footer/welcome).
                 publishedPreset = launchPreset
                 diag.info('preset applied on remote resume', { session: sessionIdText, preset: launchPreset })
               } else {
-                // committed + superseded: the write landed Host-side but this
-                // startup no longer owns the visible subject — no stale
-                // success mutation, and never a retry.
                 diag.warn('preset applied on remote resume superseded', { session: sessionIdText, preset: launchPreset })
               }
             } else if (settled.kind === 'rejected' && settled.error.code === 'agent-preset/locked') {
@@ -2147,17 +1320,11 @@ export function applyRunnerWithRuntime(
               ctx.logger.warn(`tui-runner: --preset ${launchPreset} not applied on resume: ${settled.error.message}`)
               diag.warn('preset not applied on remote resume', { session: sessionIdText, preset: launchPreset, error: settled.error.message })
             } else if (settled.kind === 'cancelled') {
-              // Honor startup cancellation: the abort path below owns the
-              // unwind; a cancelled preset write is not an error.
               diag.debug('preset write cancelled on remote resume', { session: sessionIdText, preset: launchPreset })
             } else if (settled.kind === 'indeterminate') {
               ctx.logger.warn(`tui-runner: --preset ${launchPreset} result on resume is indeterminate; not retrying`)
               diag.warn('preset write indeterminate on remote resume', { session: sessionIdText, preset: launchPreset, error: settled.error.message })
             } else {
-              // unsupported: this frozen Remote composition advertises
-              // selectSessionPreset — an unsupported answer is a contract
-              // failure, surfaced truthfully (never retried, never
-              // translated into `locked`).
               ctx.logger.warn(`tui-runner: --preset ${launchPreset} not applied on resume: ${settled.reason}`)
               diag.warn('preset write unsupported on remote resume', { session: sessionIdText, preset: launchPreset, reason: settled.reason })
             }
@@ -2240,16 +1407,7 @@ export function applyRunnerWithRuntime(
     const resumeQuiesce = quiesceResumedOwner<SessionOwnerRef>(handle, {
       publishResumedOwner: (handle, preMountQuiesce) => sessionRuntime.publishResumedOwner(handle, preMountQuiesce),
       showPreparingStage: () => startupStatus.show('Preparing conversation…'),
-      // A Remote Client resumes against the official live Session binding: a
-      // Host Turn that is waiting on a pending Question/Approval must NOT
-      // block the pre-mount quiesce, because the newly mounted Client is the
-      // surface that answers it. The wait would deadlock (Turn running →
-      // surface not mounted → no answer → Turn still running). Direct keeps
-      // its in-process pre-mount idle wait unchanged; the Remote binding is
-      // observable through the official event stream after mount.
-      whenIdleOrAbort: (owner, signal) => selectedRuntime.kind === 'remote'
-        ? Promise.resolve('unobservable' as const)
-        : selectedRuntime.retirement.whenIdleOrAbort(owner, signal),
+      whenIdleOrAbort: () => Promise.resolve('unobservable' as const),
       signal: lifecycleController.signal,
     })
     if (resumeQuiesce !== undefined) await resumeQuiesce
@@ -2260,107 +1418,29 @@ export function applyRunnerWithRuntime(
         preset: effectivePreset ?? publishedPreset ?? 'default',
       })
     }
-    // Surface catalog resolution BEFORE the TUI mounts (the ready barrier):
-    // a resumed agent prefetches its effective catalog (a live read emits no
-    // session events); the deferred start reads the cold HUMAN SKILL catalog
-    // through the effective preset's STANDING SCOPE — no Agent, no session,
-    // no turn, no durable artifact. `initialSnapshot` is undefined for the
-    // deferred start; `initialSkills` carries the cold catalog; `surfaceNotice`
-    // carries the one-shot degradation message on any failure.
-    let initialSnapshot: SurfaceCatalogSnapshot | undefined
-    let initialSkills: HumanSkillCatalog | undefined
-    let surfaceNotice: string | undefined
-    {
-      // The effective preset for the cold standing read — the SAME
-      // precedence ensureSession uses (pendingPreset → launch → default).
-      // A failing launch preset falls back to the default inside
-      // launchComposition; a fully broken roster must not block startup —
-      // the cold read then uses the deployment default (and degrades
-      // inside resolveColdSkillTarget if that is broken too), and
-      // ensureSession surfaces the preset failure on the first input.
-      let effectivePresetId: string | undefined
-      if (agentNow() === undefined) {
-        // Only a deferred/fresh start resolves the LAUNCH preset. A live
-        // resumed agent already runs its recorded composition, so resolving
-        // `--preset` here would spuriously degrade a healthy resume when the
-        // launch preset is invalid (the catalog read uses the live projection).
-        try {
-          const launched = await launchComposition()
-          if (launched.failure !== undefined) resumeFailure = launched.failure
-          effectivePresetId = launched.composition.agentPreset
-        } catch (error) {
-          // Suspend the status before the log. The "fresh start stays silent"
-          // contract holds on this failure path; ensureSession surfaces the
-          // preset failure on the first input.
-          startupStatus.clear()
-          diag.warn('preset resolution failed at startup', { error: safeErrorMessage(error) })
-        }
+    if (ownership.currentSessionId() === undefined) {
+      try {
+        const launched = await launchComposition()
+        if (launched.failure !== undefined) resumeFailure = launched.failure
+      } catch (error) {
+        startupStatus.clear()
+        diag.warn('preset resolution failed at startup', { error: safeErrorMessage(error) })
       }
-      // The pre-mount cold read is DIRECT-only: on the Remote branch there is no
-      // Direct agent and no Host-authoritative workspace yet, so reading the
-      // Client process cwd here would present Client filesystem as Host
-      // catalog authority. The Remote standing catalog installs through the
-      // coordinator once a Host Workspace is confirmed (and the live catalog
-      // through `refreshLiveCatalogById` for a resumed Session).
-      const resolution: InitialCatalogResolution = remoteSources === undefined
-        ? await resolveInitialCatalog({
-          liveAgent: agentNow(),
-          presetId: effectivePresetId,
-          signal: lifecycleController.signal,
-          ctx: ctx as unknown as SurfaceCatalogContext,
-          diag,
-          // The catalog read may emit its own failure warn: suspend the
-          // status right before it (the barrier itself keeps the status
-          // on screen).
-          onLog: () => startupStatus.clear(),
-        })
-        : {}
-      initialSnapshot = resolution.snapshot
-      initialSkills = resolution.skills
-      surfaceNotice = resolution.notice
     }
-    // Feature History PR2-B: the file-backed input-history owner and Ctrl+R
-    // source are the DIRECT backend's contract only. The Split Client has no
-    // JSONL writer, dedupe anchor, known-cwd set or file read; its ↑/↓ recall
-    // is the process memory and Ctrl+R is the Host accepted-history read. The
-    // owner is constructed here (before the presentation owner) so the SAME
-    // object backs both the Direct History panel source and the hydration seed.
-    // Late-bound Direct-only file owners: their construction needs the live
-    // surface/status/cwd, which are created later in this composition. The
-    // presentation capability below only closes over these slots; on the Split
-    // Client both stay undefined and no file capability is injected at all.
-    let history: InputHistory | undefined
-    let historySearchSource: FileHistorySearchSource | undefined
-    // A5b-1: the live-session presentation owner (main transcript/stats folds,
-    // the main presentation target, the generation reset and the ONE cold
-    // hydration path) is constructed here, where its folds used to live.
-    // `viewerRef` is the late-binding seam for the generation reset: the
-    // presentation owner owns the reset ORDER, the viewer owner owns its own
-    // teardown.
     let viewerRef: ViewerRuntime<SessionEvent> | undefined
     const presentation = createSessionPresentation<SessionEvent>({
       surface,
       diag,
-      // The Preparing projection extracts argument summaries with the
-      // canonical TUI presentation policy, injected here (Direct and Remote
-      // share it).
       summaryKeys: toolSummaryKeys,
       isCleanedUp: () => cleanedUp,
       lifecycleSignal: lifecycleController.signal,
       refreshStatusCheap: () => status.refresh(),
       folds: { title: (events) => foldSessionTitle(events)?.title },
       direct: {
-        installModelSelection: (agent) => { directRuntime()?.modelSelections.installForAgent(agent as Agent) },
-        assistantStreamBaselineFor: (agent) => assistantStreamBaselineFor(agent as Agent),
-        planActive: (agent) => projectedPlanActive(
-          ctx.get('sessionProjections') as PlanProjectionLike | undefined,
-          (agent as unknown as Agent).session,
-        ) ?? false,
-        // The hydrated workspace cwd is the Session's EFFECTIVE directory
-        // (the official working-directory projection the `working_directory`
-        // tool commits into), never the immutable header project.
-        effectiveCwd: (agent) => (ctx.get('workingDirectory') as WorkingDirectoryServiceLike | undefined)
-          ?.get((agent as unknown as Agent).session),
+        installModelSelection: () => {},
+        assistantStreamBaselineFor: () => [],
+        planActive: () => false,
+        effectiveCwd: () => undefined,
       },
       status: {
         setGoalText: (text) => status.setGoal(text),
@@ -2372,83 +1452,32 @@ export function applyRunnerWithRuntime(
         markContextDirty: () => status.markContextDirty(),
         refreshContextMeasurement: (reason: ContextMeasureReason) => status.refreshContextMeasurement(reason),
       },
-      // The Direct-only file capability is late-bound to the owners created
-      // after the surface/status/cwd exist. On the Split Client this property
-      // is absent, so hydration never remembers a cwd, reads a file or
-      // schedules a cold recall.
-      ...(override === undefined ? {
-        history: {
-          rememberCwd: (dir) => {
-            if (history === undefined) throw new Error('the Direct input-history owner is not constructed')
-            history.rememberCwd(dir)
-          },
-          currentCwd: () => status.sessionCwd(),
-          records: (dir) => {
-            if (history === undefined) throw new Error('the Direct input-history owner is not constructed')
-            return history.records(dir)
-          },
-          setLastContent: (content) => {
-            if (history === undefined) throw new Error('the Direct input-history owner is not constructed')
-            history.setLastContent(content)
-          },
-          // The cold cross-cwd session recall read is the DIRECT backend's
-          // contract only; the Split Client has no file capability at all.
-          readSessionRecall: (sessionId, signal) => {
-            if (historySearchSource === undefined) throw new Error('the Direct history source is not constructed')
-            return historySearchSource.readSessionRecall(sessionId, signal)
-          },
-        },
-      } : {}),
-      // The exact ownership fence for the asynchronous cold recall read. The
-      // generation is captured before the read and re-checked after it.
       currentness: {
         captureGeneration: () => ownership.generation(),
         isStillCurrent: (sessionId, generation) =>
           ownership.currentSessionId() === sessionId && ownership.generation() === generation,
       },
-      commands: { register: () => command.register({ snapshot: initialSnapshot, skills: initialSkills }) },
+      commands: { register: () => command.register({}) },
       submission: { clearPending: () => submission.clearPending() },
       viewer: {
         resetAutoPop: () => viewerRef?.resetAutoPop(),
         teardownForSessionSwap: () => viewerRef?.teardownForSessionSwap(),
       },
-      // M3-4 PR2: the Remote-branch presentation reads — the semantic reader
-      // window (bounded coverage, official hasMore/loadingOlder), the exact
-      // binding's official `running` bit, and the `plan` projection read.
-      // Absent on Direct (the `direct` bundle above is the Direct source).
-      ...(remoteSources === undefined ? {} : {
-        remote: {
+      remote: {
           read: (sessionId) => remoteSources.presentationReader.read(sessionId, lifecycleController.signal),
           running: (sessionId) => presentationBridge.remoteRunningOf(sessionId),
           plan: (sessionId) => remoteSources.sessionFacts.plan(sessionId),
-          // The §6.5 visible-commit fence (EXACT GENERATION, never
-          // sessionId alone): the token is captured before the reader
-          // await; every owner commit — switch/new/fork/resume, INCLUDING a
-          // same-id binding rollover — bumps the ownership generation, so a
-          // committed replacement always invalidates an in-flight hydrate.
           captureGeneration: () => ownership.generation(),
           isStillCurrent: (sessionId, generation) =>
             ownership.currentSessionId() === sessionId && ownership.generation() === generation,
-          // The REMOTE TRANSPORT half of the §6.5 fence (Connection
-          // generation + exact binding object): a transport rollover without
-          // a TUI owner commit still invalidates a pending visible commit.
           captureTransportToken: (sessionId) => remoteSources.sessionFacts.captureTransportToken(sessionId),
           isTransportTokenCurrent: (sessionId, token) =>
             remoteSources.sessionFacts.isTransportTokenCurrent(sessionId, token),
-          // S3-R0: the read→commit revision/identity proof of a window re-fold
-          // (the caller acknowledges the ingress with it).
           windowRefoldProof: (sessionId, revision) => {
-            // S3-R0 provenance PRE-commit fence: a window read at the revision the
-            // DEAD generation published is not eligible to replace the fold at
-            // all (acknowledging afterwards would already have overwritten it).
             const handle = remoteIngressHandle
             if (handle !== undefined && !handle.refoldEligible(revision)) return undefined
             return remoteSources.sessionFacts.windowRefoldProof(sessionId, revision)
           },
-          // S3-R0: a window reconcile publishes the SAME proven working/busy
-          // fold the cold hydrate does, stamped with the transport identity the
-          // commit was fenced under and the CURRENT owner generation — the cache
-          // is never left invalidated behind the official-`running` fallback.
           seedWindowWorkingFold: input => {
             seedWorkingFold({
               generation: ownership.generation(),
@@ -2458,15 +1487,8 @@ export function applyRunnerWithRuntime(
               proven: input.proven,
             })
           },
-          // The official CURRENT-VALUE facts a bounded window cannot own. A
-          // field is included ONLY when its projection answered: an absent
-          // field means "unavailable" (the owner falls back to the window
-          // fold), while a legal `null` goal/todos is a real answer.
           facts: (sessionId) => {
             const status = remoteSources.sessionFacts.sessionStatus(sessionId)
-            // TOTAL: an unretained/unanswered session yields an EMPTY fact set,
-            // and the owner then OMITS those facts instead of folding them from
-            // the bounded window (a recent window is not a current value).
             if (status === undefined) return {}
             return {
               ...status.cwd === undefined ? {} : { cwd: status.cwd },
@@ -2475,8 +1497,7 @@ export function applyRunnerWithRuntime(
               ...status.todos === undefined ? {} : { todos: status.todos },
             }
           },
-        },
-      }),
+      },
     })
     commitSessionlessPresentation = () => {
       presentation.commitSessionlessPresentation()
@@ -2514,7 +1535,7 @@ export function applyRunnerWithRuntime(
         },
       })
     }
-    mainFolderForBridge = () => presentation.mainFolder()
+    // presentation owner initialized above
 
     /**
      * The Remote branch's live ingress handle for the CURRENT session
@@ -3323,25 +2344,11 @@ export function applyRunnerWithRuntime(
     // without a creation-order cycle (the status runtime is constructed
     // after this block).
     let statusRuntimeRef: StatusRuntime | undefined
-    // The Direct branch's stand-in generation identity: one frozen object per
-    // process. Direct has no Connection generation to compare; the per-boot
-    // singleton keeps the observation's identity comparison total (the
-    // process IS the generation boundary there).
-    const directPolicyGenerationToken = {}
     const sessionPolicyObservation = createSessionPolicyObservation({
       read: (sessionId, signal) => backend.sessionPolicy.read(sessionId, signal),
-      // Direct has no Connection generation object; a per-boot singleton
-      // token stands in so the identity comparison stays meaningful (a
-      // Direct reboot is a new process anyway).
-      generation: (): object | undefined => remoteSources === undefined
-        ? directPolicyGenerationToken
-        : (remoteSources.commandSource.connectionGeneration() as object | undefined),
+      generation: (): object | undefined =>
+        remoteSources.commandSource.connectionGeneration() as object | undefined,
       isSubjectCurrent: sessionId => ownership.currentSessionId() === sessionId || viewerRef?.read()?.id === sessionId,
-      // The F8 read-admission fence: a transition/owner commit holds the
-      // gate, so its callbacks only paint `checking`; the next safe display
-      // refresh starts the controlled read. This is the SECOND sanctioned
-      // reader of the transition gate (the other is the attachments intake UX
-      // fence); writer admission stays with SessionRuntime.withWriter.
       canStartRead: () => !ownership.gate.busy,
       diag,
     })
@@ -3493,64 +2500,38 @@ export function applyRunnerWithRuntime(
       // surface getter.
       acpPresentation: () => surface.acpPresentation,
               sessionBrowserPresentation: () => surface.sessionBrowserPresentation,
-      sessionBrowserStatus: () => override?.sessionBrowserStatus ?? directRuntime()?.sessionBrowserStatus,
+      sessionBrowserStatus: () => override.sessionBrowserStatus,
       workspaceArchive: () => workspaceArchive,
       sessionBrowserView: () => sessionBrowserView,
       sessionArchiveAction: () => sessionArchiveAction,
       archiveEligibility: (sessionId: string) => workspaceArchive.archiveState(sessionId),
       presetPresentation: () => surface.presetPresentation,
-      // PR3-A: registration/refresh failures are background-reachable under a
-      // read-only TSP renderer; the notice goes through the display seam.
       notify: (text, kind) => surface.display.notify(text, kind),
-      liveAgent: () => agentNow(),
+      liveAgent: () => undefined,
       sessionScope,
       ownership,
       transition: {
         pending: () => ownership.gate.busy,
-        // A user navigation goes through the session runtime's admission:
-        // after the barrier freeze it applies the BACKEND's navigation
-        // ownership — a `stop-and-quiesce` backend stops the captured old
-        // generation BEFORE the admitted-writer drain, while a `detach-client`
-        // backend dispatches no Host stop and waits for no Host idle. The
-        // admitted writers then drain. Everything else (`/preset`, and any
-        // transition that is not a user leaving its Session) keeps the plain
-        // admission and never cancels the owner it replaces.
         run: <T>(task: () => Promise<T> | T, navigation?: NavigationIntent): Promise<T> =>
           navigation === undefined
             ? ownership.gate.run(() => ownership.barrier.runTransition(async () => task()))
             : sessionRuntime.withNavigation(navigation, task),
       },
-      // PR4 §1.2: the Host-registry dependency is RETIRED on the Remote
-      // branch — the TUI's OWN definitions register into the Client command
-      // registry there; the Host `ctx.commands` stays metadata-only
-      // (RemoteSurfaceAuthorityReader + HostCommandPort own its reads).
-      commandsRegistry: () => remoteSources === undefined ? ctx.get('commands') : undefined,
-      // PR4 review round: the SAME transport-aware prompt preparation the
-      // ordinary submission uses (Remote needs the serializer's
-      // PreparedPrompt; the skill-gesture delivery rides it).
-      ...(remoteSources === undefined ? {} : {
-        prepareTransportMessage: (text: string, requestId: string) => prepareRemotePrompt(text, requestId),
-      }),
+      commandsRegistry: () => undefined,
+      prepareTransportMessage: (text: string, requestId: string) => prepareRemotePrompt(text, requestId),
       clientCommands: createClientCommandRegistry(parseCommand),
-      // PR4 §2.1/§2.2: the Remote branch's command authority read + the
-      // official Session facts the command runtime consumes (running,
-      // routing). Absent on Direct (the direct seams own that branch).
-      ...(remoteSources === undefined ? {} : {
-        remoteCommandSource: {
-          readCommands: (sessionId, signal) => remoteSources.commandSource.readCommands(sessionId, signal),
-          captureTransportToken: (sessionId) => remoteSources.commandSource.captureTransportToken(sessionId),
-          isTransportTokenCurrent: (sessionId, token) => remoteSources.commandSource.isTransportTokenCurrent(sessionId, token),
-          // M3-6 PR2 §13.2: the SAME official generation observable, exposed
-          // to the CommandSurface as the reconnect invalidation hint.
-          connectionGeneration: () => remoteSources.commandSource.connectionGeneration(),
-          subscribeConnectionGeneration: (listener: () => void) =>
-            remoteSources.commandSource.subscribeConnectionGeneration(listener),
-        },
-        remoteFacts: {
-          running: (sessionId) => remoteSources.sessionFacts.running(sessionId),
-          sessionStatus: (sessionId) => remoteSources.sessionFacts.sessionStatus(sessionId),
-        },
-      }),
+      remoteCommandSource: {
+        readCommands: (sessionId, signal) => remoteSources.commandSource.readCommands(sessionId, signal),
+        captureTransportToken: (sessionId) => remoteSources.commandSource.captureTransportToken(sessionId),
+        isTransportTokenCurrent: (sessionId, token) => remoteSources.commandSource.isTransportTokenCurrent(sessionId, token),
+        connectionGeneration: () => remoteSources.commandSource.connectionGeneration(),
+        subscribeConnectionGeneration: (listener: () => void) =>
+          remoteSources.commandSource.subscribeConnectionGeneration(listener),
+      },
+      remoteFacts: {
+        running: (sessionId) => remoteSources.sessionFacts.running(sessionId),
+        sessionStatus: (sessionId) => remoteSources.sessionFacts.sessionStatus(sessionId),
+      },
       catalog: backend.catalog,
       toCatalogAgent: (agent) => agent,
       presets: {
@@ -3673,44 +2654,22 @@ export function applyRunnerWithRuntime(
         acpAccess: backend.acpAccess,
         // FR3: the ONE official Host MCP manager port for the Settings page.
         mcpServers: backend.mcpServers,
-        // The selected backend's live semantic completion authority. Direct
-        // compgen stays on the in-process compatibility path; Remote calls Host.
         hostShellCompletion: backend.hostShellCompletion,
-        // M6 UX PR2: the process-local daemon administration capability, when
-        // this composition proved the official local Profile identity. The
-        // Settings follow-up is its ONLY consumer; it never reaches a Host
-        // service, the Remote wire or an extension declaration.
         ...(profileDaemonAdmin === undefined ? {} : { profileDaemonAdmin }),
-        ...(backendLaunchSource === undefined ? {} : { backendLaunchSource }),
-        // M6 UX PR2: the ONE transient user-conversion intent. The Settings
-        // command submits the verified transition; the exit-intent owner reads
-        // it as a permission to ASK (never a command to stop).
-        recordBackendExitTransition: (transition) => {
-          if (lifecycleController.signal.aborted) return
-          backendExitTransition = transition
-        },
       },
       session: {
         workspaceNextIntent,
         ensureSession: () => sessionRuntime.ensureSession(),
-        // The COMPLETE navigation-pending observation for UX admission: an
-        // accepted /new still in its pre-gate Workspace resolution, a queued or
-        // executing transition, and an in-transition barrier. `gate.busy`
-        // alone would miss the accepted-intent window.
         navigationPending: () => ownership.gate.pending || ownership.barrier.inTransition,
-        ...(remoteSources === undefined ? {} : {
-          activateFirstSession: (trigger) => sessionRuntime.activateFirstSession(trigger),
-          supersedeFirstActivation: (reason) => sessionRuntime.supersedeFirstActivation(reason),
-          // The READ-ONLY first-activation pending fact the shared `/model`
-          // command admission consumes (Remote only; Direct has no activation).
-          isFirstActivationPending: () => sessionRuntime.isFirstActivationPending(),
-          onLiveCatalogApplied: (generation, connectionGeneration) => {
-            const owner = ownership.owner()
-            if (owner !== undefined && ownership.generation() === generation && connectionGeneration !== undefined) {
-              sessionRuntime.markLiveCatalogReady(owner, generation, connectionGeneration)
-            }
-          },
-        }),
+        activateFirstSession: (trigger) => sessionRuntime.activateFirstSession(trigger),
+        supersedeFirstActivation: (reason) => sessionRuntime.supersedeFirstActivation(reason),
+        isFirstActivationPending: () => sessionRuntime.isFirstActivationPending(),
+        onLiveCatalogApplied: (generation, connectionGeneration) => {
+          const owner = ownership.owner()
+          if (owner !== undefined && ownership.generation() === generation && connectionGeneration !== undefined) {
+            sessionRuntime.markLiveCatalogReady(owner, generation, connectionGeneration)
+          }
+        },
         awaitWorkspacePreflight: () => sessionRuntime.awaitWorkspacePreflight(),
         // M6-1/F5-B (review P2): the create-side AUTO evidence check the `/new`
         // path consults at its own consumption boundary.
@@ -3776,23 +2735,9 @@ export function applyRunnerWithRuntime(
             editors: service.editors,
             api: () => service.api(),
             health: () => service._ledger().healthSnapshot(),
-            // R8-E PR-4: the CURRENT Client's exact ownership facts. Direct
-            // reads its runner-owned mount owner; the internal Split Client
-            // reads the current surface revision's process-local owner through
-            // the existing override seam (never the Host wire).
             ownerEntryIds: () => service._ownerEntryIds(),
-            clientObservations: () => override === undefined
-              ? directClientExtensionOwner?.observation() ?? []
-              : override.clientExtensionObservationSource?.()?.observation() ?? [],
+            clientObservations: () => override.clientExtensionObservationSource?.()?.observation() ?? [],
             refreshClientExtensions: () => {
-              if (override === undefined) {
-                const reconcile = directClientExtensionReconcile
-                if (reconcile === undefined) return
-                runDetached('direct client extension config re-read', async () => {
-                  reconcile(await backend.pluginManager.snapshot())
-                }, { diag })
-                return
-              }
               const reconcile = override.reconcilePluginInventory
               if (reconcile === undefined) return
               runDetached('client extension config re-read', async () => {
@@ -3817,38 +2762,23 @@ export function applyRunnerWithRuntime(
         get copyEnv() { return clientActions.copyEnv },
       },
       submission: {
-        prepareDeps: () => submission.prepareDeps(),
         settleQueueRecalls: (committed) => submissionRuntime.settleQueueRecalls(committed),
         beginClientWrite: () => submission.beginClientWrite(),
       },
-      promptState: { progressUpdates: progressUpdatesState, responseStyle: responseStyleState, gitAttribution: gitAttributionState },
       tuiSettings,
       displayState,
       get agents() { return lifecycleAgents },
-      imageLimits: () => directImageLimits(),
+      imageLimits: () => undefined,
       openRewindPicker: () => applicationEvents.openRewindPicker(),
-      // M6 UX PR1: `/exit` and `/quit` enter the ONE exit-intent classifier
-      // (the exit controller stays the final commit below).
-      requestExit: (entry) => exitIntent.request(entry ?? 'slash'),
-      // M4 PR4: the ONE `/reload-client` implementation. The Client-local
-      // safety facts are read HERE — when the user handler runs, never at
-      // registration and never cached — and the process-owned request is
-      // invoked in the SAME synchronous stack (no await between the decision
-      // and the sink, so no new local input can slip in).
+      requestExit: () => exitIntent.request('slash'),
       requestClientReload: createClientReloadCommandRequest({
         facts: {
-          // Windows reload is DEFERRED_BY_OWNER (2026-11-27): the reexec spawn
-          // context cannot start a replacement; refuse before any intent/teardown.
           supported: () => process.platform !== 'win32',
-          capable: () => startupSettlement?.requestClientReload !== undefined && remoteSources !== undefined,
+          capable: () => startupSettlement?.requestClientReload !== undefined,
           ready: () => !cleanedUp && !lifecycleController.signal.aborted,
           draftText: () => surface.composer.getDraft(),
           stagedImageCount: () => draftImages.values().length,
           stagedFileCount: () => draftFiles.values().length,
-          // A persisted configuration write is accepted work too: the config
-          // port registers its own write sinks (Remote settings/credentials),
-          // so a sessionless `/preset default`, `/settings`, `/login`, … can
-          // never be cut off by a Client retirement.
           hasUnsettledUserWrite: () =>
             submission.hasUnsettledClientWrite() || backend.config.hasUnsettledWrites(),
           hasUnsettledInteraction: () => surface.hasReloadBlockingInteraction(),
@@ -3860,92 +2790,34 @@ export function applyRunnerWithRuntime(
         request: () => startupSettlement!.requestClientReload!(),
       }),
       exit,
-      // A5b-3: the narrow Direct seams the (command-owned) runtime binding
-      // needs. They stay here because they read the in-process Host session log
-      // and the Host command registry.
       direct: {
-        listScopedCommands: () => {
-          const commands = ctx.get('commands') as CommandRegistryLike | undefined
-          if (commands === undefined) throw new Error('commands service unavailable')
-          return commands.list(agentNow()).map(commandSummaryOf)
+        listScopedCommands: () => [],
+        sessionStats: (sessionId, signal) => {
+          const status = remoteSources.sessionFacts.sessionStatus(sessionId)
+          return composeRemoteSessionStats({
+            sessionId,
+            fence: presentationBridge.remoteTransportFenceOf(sessionId),
+            facts: {
+              sessionStats: presentationBridge.sessionStatsProjectionOf(sessionId),
+              usage: status?.usage,
+              contextWindow: status?.context?.contextWindow,
+              performance: status?.performance,
+            },
+            signal,
+          })
         },
-        // TPS plan PR-2: the measured performance values come from the SAME
-        // Session's own Host `piTuiPerformance` projection on BOTH branches —
-        // the About subject is the session id this seam was asked about.
-        sessionStats: (sessionId, signal) => remoteSources === undefined
-          ? Promise.resolve(sessionStatsFactsOf(
-              presentationBridge.directSessionStats(sessionId),
-              derivePerformance(backend.sessionReader.sessionStatus(sessionId)?.performance),
-            ))
-          : (() => {
-              const status = remoteSources.sessionFacts.sessionStatus(sessionId)
-              return composeRemoteSessionStats({
-                sessionId,
-                fence: presentationBridge.remoteTransportFenceOf(sessionId),
-                facts: {
-                  sessionStats: presentationBridge.sessionStatsProjectionOf(sessionId),
-                  usage: status?.usage,
-                  contextWindow: status?.context?.contextWindow,
-                  performance: status?.performance,
-                },
-                signal,
-              })
-            })(),
-        lastAssistantText: (sessionId, signal) => remoteSources === undefined
-          ? Promise.resolve(presentationBridge.directLastAssistantText(sessionId))
-          : composeRemoteLastAssistantText({
+        lastAssistantText: (sessionId, signal) =>
+          composeRemoteLastAssistantText({
             sessionId,
             reader: remoteSources.presentationReader,
             fence: presentationBridge.remoteTransportFenceOf(sessionId),
             signal,
           }),
-        promptAdmission: (agent, hasImages, task) => {
-          const runtime = directRuntime()
-          if (runtime === undefined) return Promise.resolve(task())
-          return runtime.withPromptAdmission(agent, hasImages, async () => task())
-        },
-        // M3-4 PR3 (§10.2): on the Remote branch the Direct-Agent admission
-        // hook is RETIRED — scope/writer admission stays in
-        // SessionRuntime.withWriter, Client preflight stays Client-local, and
-        // Host business admission happens inside the official Session write
-        // path. The hook therefore never resolves a Direct attachment there.
-        ...(remoteSources === undefined ? {} : {
-          promptAdmission: <T>(_agent: unknown, _hasImages: boolean, task: () => Promise<T> | T): Promise<T> =>
-            Promise.resolve(task()) as Promise<T>,
-        }),
+        promptAdmission: <T>(_agent: unknown, _hasImages: boolean, task: () => Promise<T> | T): Promise<T> =>
+          Promise.resolve(task()) as Promise<T>,
       },
-      // M6-1 F8: the ONE per-runner session-policy observation owner. The
-      // SAME object reference goes to the status runtime (footer access
-      // facts) and the command runtime (the Settings approval row) — one
-      // snapshot source, never two. Reads ride the backend's neutral
-      // SessionPolicyPort; currentness keys on the Connection generation
-      // (Remote) and the session-scope authority (both branches).
       policy: sessionPolicyObservation,
-      // M6-1 F8: the SAME Connection generation identity the observation
-      // fences on — the Settings write chain binds its ACK/readback to it.
-      policyGeneration: () => remoteSources === undefined
-        ? undefined
-        : remoteSources.commandSource.connectionGeneration(),
-      // TS8-E: the narrow Direct catalog capability. The Direct catalog context
-      // and the in-process `commands.list(undefined)` convention are captured
-      // ONCE here and adapted into neutral-DTO operations, so the application
-      // command owner never imports a `runtime/direct/**` path. Absent on the
-      // Remote branch (its read goes through the generation-fenced source).
-      ...(remoteSources === undefined ? {
-        directCatalog: {
-          readSurfaceCatalog: (agent: Agent, signal: AbortSignal) =>
-            readSurfaceCatalog(
-              agent as unknown as Parameters<typeof readSurfaceCatalog>[0],
-              signal,
-              ctx as unknown as SurfaceCatalogContext,
-            ),
-          listGlobalCommands: () => {
-            const commands = ctx.get('commands') as SurfaceCommandsService | undefined
-            if (commands === undefined) return []
-            return listGlobalCommands(commands).map(commandSummaryOf)
-          },
-        },
-      } : {}),
+      policyGeneration: () => remoteSources.commandSource.connectionGeneration(),
       logError: (message) => ctx.logger.error(message),
     })
     // A5b-2: the surface status owner (footer/status derivation, the context
@@ -3969,20 +2841,11 @@ export function applyRunnerWithRuntime(
         setTerminalTitle(terminalTitleOf(context))
       },
       isCleanedUp: () => cleanedUp,
-      liveAgent: () => agentNow(),
-      // PR4 §6.2/§6.3: the permission-cycle authority — the projection's
-      // committed value, the ConfigPort catalog, and the ConfigPort write.
-      // Provided on BOTH branches (the semantic is shared); a composition
-      // without a live preset catalog degrades to a no-op cycle.
+      liveAgent: () => undefined,
       permissionCycle: {
         captureLiveScope: () => sessionScope.captureLive(),
         isScopeCurrent: (scope) => sessionScope.isCurrent(scope),
-        // §6.3 transport fence: captured in the SAME synchronous admission
-        // step as the scope. Direct reads `undefined` (no transport
-        // identity); Remote captures the Connection generation + exact
-        // binding so a same-id rollover during the apply reads stale.
         captureTransportToken: () => {
-          if (remoteSources === undefined) return undefined
           const sessionId = ownership.currentSessionId()
           return sessionId === undefined
             ? undefined
@@ -3990,16 +2853,13 @@ export function applyRunnerWithRuntime(
         },
         isTransportTokenCurrent: (token) => token === undefined
           ? true
-          : remoteSources !== undefined && remoteSources.sessionFacts.isTransportTokenCurrent(ownership.currentSessionId() ?? '', token),
+          : remoteSources.sessionFacts.isTransportTokenCurrent(ownership.currentSessionId() ?? '', token),
         currentPermission: () => {
           const sessionId = ownership.currentSessionId()
           if (sessionId === undefined) return undefined
           return backend.sessionReader.sessionStatus(sessionId)?.permission
         },
         presetNames: () => [...backend.config.permissions.presetNames()],
-        // The cycle gesture owns no cancellation controller of its own: its
-        // write rides THIS runner's existing lifetime signal. An explicit
-        // caller signal (when one exists) still wins.
         apply: (sessionId, presetId, signal) =>
           backend.config.permissions.applyPermissionPreset(
             sessionId,
@@ -4010,69 +2870,31 @@ export function applyRunnerWithRuntime(
       generation: () => ownership.generation(),
       currentSessionId: () => ownership.currentSessionId(),
       measureContext: (sessionId) => backend.sessionReader.measureContext(sessionId),
-      // M3-5 PR1 §9.2: the ONE shared Session-scoped status read, bound to
-      // the semantic `SessionReader.sessionStatus` port on BOTH branches (on
-      // Remote this is the same function the branch facts used to expose).
-      // The subject id is ALWAYS explicit: selection belongs to StatusRuntime.
       sessionStatus: (sessionId) => backend.sessionReader.sessionStatus(sessionId),
       sessionStatusFailed: (sessionId) => backend.sessionReader.sessionStatusFailed?.(sessionId) === true,
       model: {
         selection: () => model.selected.current,
         currentOf: (agent) => model.currentOf(agent),
-        ...(remoteSources === undefined ? {} : {
-          effectiveSelection: (sessionId: string) => detachedModelSelection(
-            backend.catalog.models.displaySessionSelection?.(sessionId),
-          ),
-          displayEffort: (selection) => backend.catalog.models.displayEffort?.(selection),
-        }),
+        effectiveSelection: (sessionId: string) => detachedModelSelection(
+          backend.catalog.models.displaySessionSelection?.(sessionId),
+        ),
+        displayEffort: (selection) => backend.catalog.models.displayEffort?.(selection),
         defaultSelection: () => model.currentDefault(),
         defaultUnavailable: () => model.defaultUnavailable(),
         marker: () => model.currentMarker(),
         preset: () => currentPreset(),
       },
-      host: () => ({
-        permissionPresets: ctx.get('permissionPresets'),
-        sandboxPolicy: ctx.get('sandboxPolicy'),
-        approval: ctx.get('approval'),
-        planMode: ctx.get('planMode'),
-        sessionProjections: ctx.get('sessionProjections'),
-      }),
+      host: () => ({ planMode: undefined, sessionProjections: undefined }),
       presentation: {
         mainStats: () => presentation.mainStats(),
       },
       viewer: { read: () => viewerRef?.read() },
       clientCwd: cwd,
       nextWorkspaceIntent: () => workspaceNextIntent.snapshot(),
-       // M3-4 PR2: the Remote-ONLY official Session facts (the plan wire view).
-      // The SessionStatus read is the shared `sessionStatus` capability above.
-      ...(remoteSources === undefined ? {} : {
-        remote: {
-          plan: (sessionId) => sessionId === undefined ? undefined : remoteSources.sessionFacts.plan(sessionId),
-        },
-      }),
+      remote: {
+        plan: (sessionId) => sessionId === undefined ? undefined : remoteSources.sessionFacts.plan(sessionId),
+      },
     })
-    if (override === undefined) {
-      // Feature History PR2-B: the file-backed owner and Ctrl+R source are the
-      // DIRECT backend's contract only. The Split Client has no JSONL writer,
-      // dedupe anchor, known-cwd set or file read; its ↑/↓ recall is the
-      // process memory and Ctrl+R is the Host accepted-history read.
-      history = createInputHistory({
-        // Late-bound: the seam exists only after `surface.start`; the owner
-        // reads it inside `activateBootRecall` (a post-mount step).
-        surface: { get display() { return surface.display } },
-        clientCwd: cwd,
-        sessionCwd: () => status.sessionCwd(),
-        diag,
-        isCleanedUp: () => cleanedUp,
-      })
-      historySearchSource = new FileHistorySearchSource({
-        dshHome: dshHome(process.env),
-        // A RESOLVER, not a snapshot: the all-scope search must see the newest
-        // known cwds (sessions created/switched after startup).
-        knownCwds: () => history?.knownCwds() ?? new Map(),
-        diagnostics: event => diag.warn('history source diagnostic', { ...event }),
-      })
-    }
     // TSP-7 PR-E: arm the Permission UI owner BEFORE `bindRendererInput()`
     // can deliver the first click/key. The renderer only reaches this owner
     // through the narrow surface seam above.
@@ -4185,30 +3007,15 @@ export function applyRunnerWithRuntime(
     // resolved lazily inside the Direct branch's lookup, never on the Remote
     // path (Step 5 forbids a Remote bootstrap tools lookup; the guard
     // asserts the lookup sits behind the branch discriminator).
-    const present = remoteSources === undefined
-      ? toolPresenterFrom(name => {
-        const agent = agentNow()
-        if (agent === undefined) return undefined
-        const tools = ctx.get('tools') as { get(name: string, scope?: object): ToolDefinitionLike | undefined } | undefined
-        return tools?.get(name, agent)
-      })
-      : createClientToolPresenter()
-    // Stable signal snapshot of the runner-owned lifecycle controller.
+    const present = createClientToolPresenter()
     const signal = lifecycleController.signal
-    // Draft stores are Client-local UI state. Image bytes are bounded in
-    // memory; generic files retain metadata/fingerprints only and stream at
-    // submit time.
     const draftImages = new DraftImageStore()
     const draftFiles = new DraftFileStore()
-    // The ONE application intake owner of a terminal bracketed pasted image
-    // file path (Tern/Hedr paste a local path as text; Ctrl+V is a different
-    // input source and keeps its own owner). Client-local by contract: the
-    // file is read on THIS machine and never through a Host path.
     const pastedImageIntake = createPastedImageIntakeOwner({
       drafts: { get images() { return draftImages }, get files() { return draftFiles } },
       composer: () => surface.composer,
       clientCwd: () => cwd,
-      imageLimits: () => directImageLimits(),
+      imageLimits: () => undefined,
       lifecycle: {
         generation: () => ownership.generation(),
         currentSessionId: () => ownership.currentSessionId(),
@@ -4240,14 +3047,10 @@ export function applyRunnerWithRuntime(
       notify: (message, kind) => surface.display.notify(message, kind),
       diag,
       isCleanedUp: () => cleanedUp,
-      liveAgent: () => agentNow(),
+      liveAgent: () => undefined,
       ownership: { generation: () => ownership.generation() },
       session: {
         withWriter: (scope, task) => sessionRuntime.withWriter(scope, task),
-        // The Busy Esc / extension `cancel-activity` turn cancel is the ONE
-        // scope-bound CONTROL admission: it must still reach the exact
-        // captured owner while a navigation transition holds the ordinary
-        // writer barrier.
         interrupt: (scope) => sessionRuntime.interrupt(scope),
       },
       requireLiveScope,
@@ -4255,11 +3058,9 @@ export function applyRunnerWithRuntime(
       isLiveScopeCurrent: scope => sessionScope.isCurrent(scope),
       writerSection: (scope, task) => submission.withShellWriterSection(scope, task),
       writer: backend.sessionWriter,
-      ...(remoteSources === undefined ? {} : {
-        prepareTransportMessage: async (sessionId: string, text: string) => preparePrompt(sessionId, text, {
-          images: { values: () => [] },
-          files: { values: () => [] },
-        }),
+      prepareTransportMessage: async (sessionId: string, text: string) => preparePrompt(sessionId, text, {
+        images: { values: () => [] },
+        files: { values: () => [] },
       }),
       status: { sessionCwd: () => status.sessionCwd() },
       tuiSettings,
@@ -4283,10 +3084,6 @@ export function applyRunnerWithRuntime(
       readonly archived: boolean
     } | undefined
     const maybeDetachArchived = (currentId: string): boolean => {
-      if (remoteSources === undefined) return false
-      // A scope invalidation microtask may still carry the publishing
-      // transition's AsyncLocalStorage store. Exit it explicitly: the clear is
-      // an EXTERNAL task admission, never a re-entrant gate call.
       ownership.gate.runOutside(() => {
         runDetached('session archive detach', async () => {
           const outcome = await sessionRuntime.detachArchivedCurrent(currentId)
@@ -4455,188 +3252,49 @@ export function applyRunnerWithRuntime(
           : 'The wait for the session to become idle was aborted.',
       }
     }
-    // M6 UX PR1: whether the committed exit carries a PROVEN "current work
-    // stopped" fact. The daemon detach hint prints the stopped line only then.
     let exitWorkStopped = false
-    let exitBackendMigration = false
-    /**
-     * M6 UX PR2: the outcome of the ONE explicit whole-Host stop (only for a
-     * confirmed verdict). It is set by the final exit root's admin step and
-     * read by the resume hint so the two texts never contradict each other.
-     */
-    let exitHostStop: { readonly confirmed: boolean; readonly detail?: string } | undefined
-    // The ONE exit orchestration, shared by every exit entry (the exit keys,
-    // /exit, /quit): latch once → dispose/restore the Client surface →
-    // synchronously pre-cancel the exact current Direct owner → resume-hint
-    // policy → request appExit. A later request while one is in flight is a
-    // no-op (createExitController latches), so a command plus a key can never
-    // double-cleanup or double-exit. Only the FIRST cancel is brought forward;
-    // the full retirement (idle → descendants → flush → dispose) is still NOT
-    // awaited here — it runs inside the application-tree disposal that appExit
-    // starts, under the DSH process-shutdown watchdog (see docs/architecture/concurrency.md).
     const { requestExit } = createExitController({
       diag,
       cleanup: surfaceLifecycle.disposeSurface,
-      prepareRetirement: sessionRuntime.preCancelOwnedSession,
-      // M6 UX PR2 (F3): the ONE installed B1 Client transport, released only on
-      // the explicit whole-Host Stop path, after the TTY restore and before the
-      // control plane runs. Idempotent: the Client root teardown reuses it.
-      ...(override?.releaseTransport === undefined ? {} : { releaseTransport: override.releaseTransport }),
-      // M6 UX PR2 (N1): the destructive Host stop requires the PROVEN terminal
-      // restore, so the exit root asks the SAME teardown transaction the TTY
-      // release settled on — never a second teardown owner.
-      rendererReleased: surfaceLifecycle.surfaceReleased,
-      // The resume hint is a necessary human line on stdout: a redirected
-      // stdout keeps the original writer, while a protected TTY defers it to
-      // the final proven terminal release (never into a surface/editor that
-      // still owns the physical terminal).
       hint: (message) => routeTerminalOutput(1, `\n${message}\n`, text => { process.stdout.write(text) }),
       resumeHint: () => {
-        const sessionId = ownership.currentSessionId() ?? agentNow()?.session.id ?? ''
-        // M6 UX PR1: leaving a daemon Client is NOT stopping the Host. Print
-        // the exact management facts and never claim a Host state or PID the
-        // Client cannot observe. Direct keeps its original resume line.
-        if (selectedRuntime.kind === 'remote') {
-          // A Split Client's profile identity is the official Client launch
-          // fact carried by its process-local admin port. hostRunningProfile()
-          // would read the Host profileContext (absent here) or the internal
-          // local-client.mjs argv (which never carries the outer CLI flag),
-          // and would answer the pi-tui default for a non-default Profile.
-          const profile = profileDaemonAdmin?.profile
-          if (profile === undefined) {
-            // The optional port is absent only for a composition that cannot
-            // prove the local Profile identity. Never guess pi-tui, and never
-            // throw here: the exit controller deliberately contains a hint
-            // failure, so this visible line is the only honest channel.
-            diag.warn('daemon resume hint: profile identity unavailable', {})
-            return [
-              'Disconnected from dsh-pi-tui (daemon client).',
-              'Profile identity unavailable; resume and daemon management commands were not generated.',
-            ].join('\n')
-          }
-          const hint = formatDaemonDetachHint({
-            profile,
-            sessionId,
-            workStopped: exitWorkStopped,
-            // M6 compatible-cross-build UX: the SAME derived fact that produced
-            // the initial notice; a whole-Host Stop (verified or unknown) never
-            // carries the adoption suggestion.
-            compatibleOtherBuild,
-            // RFL-016C: the pin answers "how do I get back to the Host this
-            // Client left" and must NOT trust the last-known config mirror.
-            // Leave/ordinary detach pin; a confirmed stop never does; an
-            // unconfirmed stop is UNKNOWN and follows the Profile with a
-            // `daemon status` pointer instead.
-            backendOverride: daemonResumeBackendOverride(exitHostStop),
-
-            ...(exitHostStop === undefined ? {} : { hostStop: exitHostStop }),
-          })
-          return exitBackendMigration ? `${hint}\n${formatBackendMigrationRelaunch(profile)}` : hint
+        const sessionId = ownership.currentSessionId() ?? ''
+        const profile = profileDaemonAdmin?.profile
+        if (profile === undefined) {
+          diag.warn('daemon resume hint: profile identity unavailable', {})
+          return [
+            'Disconnected from dsh-pi-tui (daemon client).',
+            'Profile identity unavailable; resume and daemon management commands were not generated.',
+          ].join('\n')
         }
-        // The Direct Host's official profileContext names the profile for EVERY
-        // launch form, including the positional `dsh <name>` (see
-        // hostRunningProfile): the argv scrape alone would answer the pi-tui
-        // fallback there and hand the user a resume command for the wrong
-        // profile.
-        const profile = hostRunningProfile(ctx)
-        const resume = resumeCommand(profile, sessionId)
-        const hint = resume === undefined ? undefined : `${color.textDim('To resume this session:')} ${resume}`
-        return exitBackendMigration
-          ? [hint, formatBackendMigrationRelaunch(profile)].filter(Boolean).join('\n')
-          : hint
+        return formatDaemonDetachHint({
+          profile,
+          sessionId,
+          workStopped: exitWorkStopped,
+          compatibleOtherBuild,
+        })
       },
       exit,
-      // M6 UX PR2: the ONE explicit whole-Host stop, bound to the SAME
-      // process-local admin port the Settings follow-up uses. It runs ONLY for
-      // a confirmed verdict, after the terminal restore; the control plane's
-      // own pre/post proof is the ONLY success source, and the result feeds
-      // both the truthful hint and the exit code. A thrown call still records
-      // the truthful "not confirmed" state so the hint never claims a stop.
-      ...(profileDaemonAdmin === undefined
-        ? {}
-        : {
-            adminStop: async () => await profileDaemonAdmin!.run({ verb: 'stop' }),
-            // RFL-017: the exit root publishes the ONE authoritative outcome
-            // (manager result AND every local refusal) to the same hint fact.
-            hostStopOutcome: (outcome) => { exitHostStop = outcome },
-          }),
     })
-    /**
-     * M6 UX PR1: the ONE exit-intent coordinator. It reads the live backend /
-     * exact Session scope / authoritative activity on EVERY request and
-     * confirmation (never a cached Host-running fact), opens the ONE
-     * Client-local choice when needed, and calls the exit controller only at
-     * final commit. Direct `unknown` protects a still-live in-process owner;
-     * Remote `unknown` refuses to pretend the Host is idle.
-     */
     const exitFacts = createExitIntentFacts({
-      // The live facts are their own testable composition seam: the full
-      // Session scope (sessionless generation included), the Remote transport
-      // identity captured on EVERY path, the admission/shell facts and the
-      // official running status. Nothing is cached between calls.
-        backend: () => selectedRuntime.kind === 'direct' ? 'direct' : 'daemon',
-        scopes: sessionScope,
-        admissionPending: () => submission.composerHoldActive(),
-        shellRunning: () => localShell.isRunning(),
-        ...(selectedRuntime.kind === 'remote'
-          ? {
-            remote: {
-              running: (sessionId: string) => remoteSources?.sessionFacts.running(sessionId),
-              captureTransportToken: (sessionId: string) => remoteSources?.sessionFacts.captureTransportToken(sessionId),
-              isTransportTokenCurrent: (sessionId: string, token: unknown) =>
-                remoteSources?.sessionFacts.isTransportTokenCurrent(sessionId, token) === true,
-            },
-          }
-          : {}),
-        ...(selectedRuntime.kind === 'direct'
-          ? {
-            directAgentRunning: () => {
-              const agent = agentNow()
-              return agent === undefined ? undefined : agent.status === 'running'
-            },
-          }
-          : {}),
-        // M6 UX PR2: the whole-Host stop eligibility. The SYNC intent check decides
-        // whether to intercept at all (transient daemon→direct intent + daemon
-        // backend + the admin capability to actually run the stop). It is
-        // deliberately PERMISSIVE about readiness: a transiently stale mirror at
-        // exit must still reach the fresh read, which re-earns readiness.
-        hostStopIntentCurrent: () => selectedRuntime.kind === 'remote'
-          && backendExitTransition === 'daemon-to-direct'
-          && profileDaemonAdmin !== undefined,
-        // The close-time freshness re-check: it does NOT replace the fresh read
-        // (hostStopEligible does that before the verdict), but it catches the
-        // fresh result being invalidated DURING the close (a
-        // settings/document-updated or disconnect that leaves the config stale).
-        // An unready config must never COMMIT the Host stop.
-        hostStopReadinessCurrent: () => selectedRuntime.kind === 'remote'
-          && backend.config.configReadiness() === 'ready',
-        hostStopEligible: async () => {
-          if (selectedRuntime.kind !== 'remote') return false
-          if (backendExitTransition !== 'daemon-to-direct') return false
-          if (profileDaemonAdmin === undefined) return false
-          const config = backend.config
-          // The FRESH authoritative read: forces a new official settings read on
-          // Remote (or the live Host read on Direct), never just the snapshot.
-          const state = await config.backendStartupPreference.readFresh()
-          // The generation/revision evidence: only a current, ready config that
-          // still reads `direct` confirms the transition. A stale/unready read
-          // is NOT verified and must never authorize the Host stop.
-          if (config.configReadiness() !== 'ready') return false
-          return state?.backend === 'direct'
-        },
+      backend: () => 'daemon',
+      scopes: sessionScope,
+      admissionPending: () => submission.composerHoldActive(),
+      shellRunning: () => localShell.isRunning(),
+      remote: {
+        running: (sessionId: string) => remoteSources.sessionFacts.running(sessionId),
+        captureTransportToken: (sessionId: string) => remoteSources.sessionFacts.captureTransportToken(sessionId),
+        isTransportTokenCurrent: (sessionId: string, token: unknown) =>
+          remoteSources.sessionFacts.isTransportTokenCurrent(sessionId, token) === true,
+      },
     })
     const exitIntent = createExitIntentCoordinator({
       diag,
       facts: exitFacts,
-      commit: ({ workStopped, hostStopRequested, backendMigration }) => {
+      commit: ({ workStopped }) => {
         exitWorkStopped = workStopped
-        exitBackendMigration = backendMigration === true
-        // The ONE human-exit clear: BEFORE the exit controller latches and
-        // before the generic disposal chain (which never clears). A signal,
-        // PTY EOF, fatal, HMR or Client reexec never reaches this callback.
         programResumeReporter?.humanExit()
-        requestExit(hostStopRequested === true ? { hostStopRequested: true } : undefined)
+        requestExit()
       },
       presenter: () => surface.exitChoice,
       stopCurrentWork: stopDaemonWorkForExit,
@@ -4658,77 +3316,25 @@ export function applyRunnerWithRuntime(
     // the fatal startup path.
     if (lifecycleController.signal.aborted) {
       startupStatus.clear()
-      // A pre-mount unload AFTER the resume succeeded: the fiber disposer
-      // below was never registered, so retire the Direct owner here before
-      // returning (the transition gate / barrier / retirement helper are
-      // all defined by this point — the resume that produced the live
-      // agent ran after them). Without a live owner there is nothing to
-      // retire; close the diagnostics handle either way (idempotent).
-      if (ownership.owner() !== undefined || directRuntime()?.hasParkedOwners() === true || sessionRuntime.hasPendingForks()) {
+      if (ownership.owner() !== undefined || sessionRuntime.hasPendingForks()) {
         await sessionRuntime.retireOwnedSession()
       } else {
         diag.dispose()
       }
-      // M3-4 PR1: the selected transport disposes after the session
-      // retirement on this pre-mount path too (Direct: no-op).
       await disposeSelectedTransport()
       settleSurfaceCancelled('pre-mount unload')
       return
     }
-    // Stop the TUI when this fiber is disposed (a loader hot-reload unloads
-    // the row; the reloaded row starts its own instance in the same process).
-    // The disposer is ASYNC: the fiber unload awaits it (Cordis contract), so
-    // an HMR unload retires the Direct owned session exactly like an
-    // interactive exit — surface cleanup first, then the Host retirement.
-    // A throwing surface step must NEVER skip the retirement: the surface
-    // teardown is protected, the error is recorded (diag is still open —
-    // retireOwnedSession closes it last), and the retirement promise is
-    // always returned.
     surfaceLifecycle.registerRunnerDisposal()
-    // Ownership TRANSFER: from this point the registered disposer owns the
-    // runner's diagnostics lease and releases it after the complete teardown.
-    // The startup settlement below must not release it a second time.
     runnerDisposalRegistered = true
-    // The Direct stream adapter keeps active prefixes for Agents that were not
-    // being displayed yet; enterView replays this exact-agent baseline before
-    // mounting the child surface.
-    let assistantStreamBaselineFor: (agent: object) => readonly AssistantLiveInput[] = () => []
-    // A5b-1: the subagent viewer owner. The ONE ViewerRuntime keeps its state
-    // machine; only its injected child-view SOURCE is backend-selected — the
-    // Direct in-process read (live/cold Session + Agent registry + live
-    // assistant baseline) or the Remote retained `tuiChildView` reference with
-    // the shared presentation reader/ingress. The Direct source is constructed
-    // ONLY on the Direct branch (it would otherwise bind never-called
-    // in-process reads on Remote).
-    const childView: ViewerChildSource<SessionEvent> = remoteSources === undefined
-      ? createDirectChildViewSource<SessionEvent>({
-        childSession: (childId) => sessions.get(SessionId(childId)),
-        observeChild: (childId) => {
-          const query = ctx.get('sessionQuery') as SessionQueryLike | undefined
-          if (query?.observeSession === undefined) return undefined
-          // `projectionMode: 'all'` carries the official projection baseline
-          // (including `workingDirectory`) at the SAME cut as the log: the
-          // child's displayed directory must be its effective one, which the
-          // header alone does not follow.
-          return query.observeSession(SessionId(childId), { projectionMode: 'all' })
-        },
-        childAgent: (childId) => agents.get(SessionId(childId)),
-        childEffectiveCwd: (childId) => {
-          const session = sessions.get(SessionId(childId))
-          if (session === undefined) return undefined
-          return (ctx.get('workingDirectory') as WorkingDirectoryServiceLike | undefined)?.get(session)
-        },
-        assistantStreamBaselineFor: (agent) => assistantStreamBaselineFor(agent),
-      })
-      : remoteSources.childView as unknown as ViewerChildSource<SessionEvent>
+    const childView: ViewerChildSource<SessionEvent> =
+      remoteSources.childView as unknown as ViewerChildSource<SessionEvent>
     const viewer = createViewerRuntime<SessionEvent>({
       surface,
       isCleanedUp: () => cleanedUp,
       summaryKeys: toolSummaryKeys,
       currentSessionId: () => ownership.currentSessionId(),
-      // Remote branch: the live pending subject is the CURRENT owner's
-      // session (no Direct Agent exists to name it).
-      liveParentSessionId: () => agentNow()?.session.id ?? (remoteSources !== undefined ? ownership.currentSessionId() : undefined),
+      liveParentSessionId: () => ownership.currentSessionId(),
       childView,
       refreshStatus: () => status.refresh(),
       restoreMainTranscriptAnchor: () => presentation.restoreMainTranscriptAnchor(),
@@ -4738,15 +3344,7 @@ export function applyRunnerWithRuntime(
       }),
     })
     viewerRef = viewer
-    // A5b-4: the submission/input controller — the submit FIFO turn, the local
-    // submit acknowledgement + latency timeline, the client-local echoes, the
-    // session/command dispatch and the Alt+Up pull-back. Writer authority stays
-    // in SubmissionRuntime + SessionRuntime.withWriter; this owner only
-    // supplies the semantic hooks.
     const submission = createSubmissionController<Agent>({
-      // PR3-B §3.1: the composer projection — the live PiTui `TuiApp` on the
-      // default branch (structural compatibility), the renderer's own
-      // composer on a TSP branch. The controller never reads chrome members.
       app: () => surface.composer,
       diag,
       signal,
@@ -4758,11 +3356,7 @@ export function applyRunnerWithRuntime(
           // The cordis logger must not block the notice.
         }
       },
-      // Transport-neutral live-session facts (M3-4 PR3 §11): the Direct
-      // branch reads the exact Agent; the Remote branch projects the CURRENT
-      // owner's session id + official running bit — the controller consumes
-      // only { session.id, status }, never a Direct Agent identity.
-      liveAgent: () => agentNow() ?? (presentationBridge.remoteLiveSessionFacts() as Agent | undefined),
+      liveAgent: () => presentationBridge.remoteLiveSessionFacts() as Agent | undefined,
       ownership: {
         generation: () => ownership.generation(),
         captureSubject: () => ownership.captureSubject(),
@@ -4779,15 +3373,10 @@ export function applyRunnerWithRuntime(
       },
       session: {
         ensureSession: () => sessionRuntime.ensureSession(),
-        ...(remoteSources === undefined ? {} : {
-          activateFirstSession: (trigger) => sessionRuntime.activateFirstSession(trigger),
-          capturePendingFirstActivation: (options) => sessionRuntime.capturePendingFirstActivation(options),
-          isFirstActivationPending: () => sessionRuntime.isFirstActivationPending(),
-          isFirstOwnerDegraded: () => sessionRuntime.isFirstOwnerDegraded(),
-        }),
-        beginCommandSettlement: () => sessionRuntime.beginCommandSettlement(),
-        abortCommandSettlement: () => sessionRuntime.abortCommandSettlement(),
-        settleCommandSettlement: () => sessionRuntime.settleCommandSettlement(),
+        activateFirstSession: (trigger) => sessionRuntime.activateFirstSession(trigger),
+        capturePendingFirstActivation: (options) => sessionRuntime.capturePendingFirstActivation(options),
+        isFirstActivationPending: () => sessionRuntime.isFirstActivationPending(),
+        isFirstOwnerDegraded: () => sessionRuntime.isFirstOwnerDegraded(),
         trackSettlementWork: (work) => sessionRuntime.trackSettlementWork(work),
       },
       submissionRuntime: {
@@ -4795,24 +3384,13 @@ export function applyRunnerWithRuntime(
         submitPrompt: (promptSubmission, options) => submissionRuntime.submitPrompt(promptSubmission, options),
         deferQueueRecall: (recall) => submissionRuntime.deferQueueRecall(recall),
         settleQueueRecalls: (committed) => submissionRuntime.settleQueueRecalls(committed),
-        // M4 PR4: the runtime's OWN accepted-write read (a write that bypasses
-        // the controller's FIFO still counts). Read at gesture time only.
         hasUnsettledClientWrite: () => submissionRuntime.hasUnsettledClientWrite(),
       },
       command,
-      backendKind: selectedRuntime.kind,
+      backendKind: 'remote',
       commandPlane: {
-        available: () => ctx.get('commands') !== undefined,
-        execute: (agent, line, attachments, commandSignal) => {
-          const service = ctx.get('commands')
-          if (service === undefined) return Promise.resolve(undefined)
-          return service.execute(agent as Agent, line, attachments as Parameters<typeof service.execute>[2], commandSignal)
-        },
-        findHandler: (name) => {
-          const service = ctx.get('commands')
-          const definition = service?.find(undefined as unknown as Agent, name)
-          return definition?.handler as unknown as LocalCommandHandler | undefined
-        },
+        available: () => false,
+        execute: () => Promise.resolve(undefined),
       },
       backend: {
         hostFile: backend.hostFile,
@@ -4820,21 +3398,12 @@ export function applyRunnerWithRuntime(
         sessionWriter: backend.sessionWriter,
         hostCommand: backend.hostCommand,
       },
-      // M3-4 PR2: the Remote branch reads its optimistic echoes from the
-      // official `SessionSnapshot.pendingSubmissions` (the ONE optimistic
-      // identity there); Direct keeps its ledger (no second TUI identity).
-      ...(remoteSources === undefined ? {} : { submissionPresentation: remoteSources.submissionPresentation }),
-      // M3-4 PR3 (§12): steer shares the plain prompt's per-transport
-      // preparation authority — the Remote branch produces the SAME
-      // PreparedPrompt (a Direct UserMessage would be refused by the
-      // production Remote serializer's preflight).
-      ...(remoteSources === undefined ? {} : { prepareTransport: (text: string, requestId: string) => prepareRemotePrompt(text, requestId) }),
+      submissionPresentation: remoteSources.submissionPresentation,
+      prepareTransport: (text: string, requestId: string) => prepareRemotePrompt(text, requestId),
       drafts: {
         get images() { return draftImages },
         get files() { return draftFiles },
       },
-      // The final fail-closed pasted-image delivery gate (the editor-side
-      // pre-clear admission is the normal one; this catches a bypass).
       pendingPastedPath: (text) => pastedImageIntake.blocksDelivery(text),
       status: { sessionCwd: () => status.sessionCwd() },
       surface: {
@@ -4853,12 +3422,6 @@ export function applyRunnerWithRuntime(
            openRegisteredSessionBrowser?.()
          },
        },
-      ...(history === undefined ? {} : {
-        history: {
-          persist: (record) => history.persist(record),
-          persistAfterSession: (resolve, persist) => history.persistAfterSession(resolve, persist),
-        },
-      }),
       viewer: { isViewing: () => viewer.isViewing() },
       extensions: {
         findContribution: (name) => extensionService?.commands.find(name),
@@ -4876,70 +3439,30 @@ export function applyRunnerWithRuntime(
         interrupt: () => localShell.interrupt(),
         cancelRun: () => localShell.cancelRun(),
       },
-      // PR3-B B2-5: the TSP renderer has no local-shell cards; the
-      // SubmissionController refuses `!`/`!!` at its ORIGINAL shell-branch
-      // admission. Read LIVE (the renderer is selected after this owner is
-      // constructed); the SDK-decline fallback mounts PiTui, so the cards
-      // stay available there.
       get supportsLocalShellCards() { return !tspRendererActive },
-      // PR3-B B2-3: the TSP renderer has no PiTui builtin panels/pickers, so
-      // Only renderer-supported TUI builtins pass post-classification
-      // admission. The native Model presenter is supplied separately below.
       get supportsTuiBuiltinUi() { return !tspRendererActive },
       supportsModelPickerUi: () => surface.modelPresentation !== undefined,
       supportsPresetPickerUi: () => surface.presetPresentation !== undefined,
-      // PO-5E: the native `/acp` presenter, present only where the mounted TUI
-      // renderer negotiated its kinds (a PiTui Direct mount has no TSP overlay,
-      // so it never reports it). On the Direct backend the registered handler
-      // still refuses the Split-only operation explicitly; an unnegotiated TSP
-      // pane refuses before the handler.
       supportsAcpPickerUi: () => surface.acpPresentation !== undefined,
-       supportsSessionBrowserUi: () => surface.sessionBrowserPresentation !== undefined,
-      // B3-A3: the ONE Task Center capability of the CURRENTLY mounted display
-      // seam (PiTui = true, TSP = its negotiated kinds). Read live at the
-      // post-classification admission, so the SDK-decline PiTui fallback keeps
-      // its own truth instead of an env-string guess.
+      supportsSessionBrowserUi: () => surface.sessionBrowserPresentation !== undefined,
       supportsTaskCenterUi: () => surface.display.supportsTaskCenter,
-      // PR3-B §7.3 (F2): PiTui retains a stale submission's draft restore
-      // across a switch (its contract); the TSP renderer's committed switch
-      // DROPPED the outgoing draft, so the stale restore is suppressed.
       get retainsStaleDraftRestore() { return !tspRendererActive },
       model: { selected: { get current() { return model.selected.current } } },
       image: {
-        // D12 (TS8-C): the Direct Host attachment/model services are injected
-        // ONLY on the Direct backend. The Remote submission path goes through
-        // `prepareTransport`/PreparedPrompt and must never call
-        // `ctx.attachments.saveImages` or `ctx.llm.resolveModelInfo`.
-        attachments: () => selectedRuntime.kind === 'direct'
-          ? ctx.get('attachments') as DirectPrepareInputDeps['attachments']
-          : undefined,
-        llm: () => selectedRuntime.kind === 'direct'
-          ? ctx.get('llm') as DirectPrepareInputDeps['llm']
-          : undefined,
+        attachments: () => undefined,
+        llm: () => undefined,
       },
       tuiSettings,
       captureMatches,
       ownerWasReplaced,
       direct: {
-        withPromptAdmission: (agent, hasImages, task) => {
-          const runtime = directRuntime()
-          if (runtime === undefined) return Promise.resolve(task())
-          return runtime.withPromptAdmission(agent as Agent, hasImages, task)
-        },
+        withPromptAdmission: (_agent, _hasImages, task) => Promise.resolve(task()),
       },
-      // M6 PR-C C3: the Split-Client presence prerequisite for the steer/queue
-      // admission (absent on Direct).
       ...(promptPresence === undefined ? {} : { ackPromptView: () => promptPresence.ackCurrentView() }),
-      // M6 UX PR1: the bare `exit` word uses the `plain` entry of the SAME
-      // exit-intent decision (it can never bypass a Busy Choice).
       requestExit: () => exitIntent.request('plain'),
-      isPlanActive: (agent) => projectedPlanActive(ctx.get('sessionProjections') as PlanProjectionLike | undefined, (agent as Agent).session) === true,
+      isPlanActive: () => false,
     })
 
-
-    // A5b-3c: the client-local artifact-save workflow (`/export` +
-    // `/transcript`), including its in-flight dedupe set and save-location
-    // dialog. Consumed by the session dispatch below.
     const artifacts = createArtifactSaveOwner<Agent>({
       app: () => app as TuiApp,
       isCleanedUp: () => cleanedUp,
@@ -4949,72 +3472,8 @@ export function applyRunnerWithRuntime(
       sessionMarkdown: backend.sessionMarkdown,
       clientCwd: cwd,
     })
-    // M3 runner wiring (F-1): when the extension host service is mounted,
-    // the TUI surface attaches a SurfaceHost over its ledger — extensions
-    // (including the first-party builtins) render into the chrome. Without
-    // the service the surface runs exactly as before (host fallbacks). A4-5:
-    // the host and its generation-leased theme-unload hook are surface-owned;
-    // the runner only resolves the service (it never becomes a service
-    // locator inside `app/surface`).
-    // M3-6 PR1: the branch discriminator is `override === undefined` — the
-    // SAME internal Remote composition discriminator the presentation
-    // sources use. Direct resolves the existing Host/profile service; Remote
-    // consumes the aggregate's SELECTED Client-local service through the
-    // override and NEVER evaluates the Host lookup as its extension
-    // authority (no `??` fallback in either direction).
-    extensionService = override === undefined
-      ? ctx.get(PI_TUI_EXTENSIONS_SERVICE) as typeof extensionService
-      : override.extensionService as typeof extensionService
+    extensionService = override.extensionService as typeof extensionService
     if (extensionService !== undefined) surface.attachExtensionHost(extensionService)
-    // Direct is its own Client logical seat: activate external PiTui `./tui`
-    // packages on THIS Host process's existing Context/Loader/package table.
-    // The owner belongs to this runner fiber (`ctx.effect` awaits its disposal)
-    // and never writes `cordis.patch.yml` or a Host plugin row.
-    if (override === undefined && extensionService !== undefined) {
-      const pluginPackages = ctx.get('pluginPackages' as never) as unknown as
-        import('./client-extensions/discovery.ts').CurrentClientPackageLookup | undefined
-      const loader = ctx.get('loader')
-      if (pluginPackages !== undefined && loader !== undefined) {
-        const owner = createClientExtensionMountOwner({
-          context: ctx,
-          loader,
-          pluginPackages,
-          config: backend.config.extensionConfigs,
-          // This module's own installed file is inside the profile tree, so
-          // Node's lookup order already anchors on the profile package table —
-          // never a guessed profile path or a second resolver.
-          parentURL: import.meta.url,
-          notifyReloadRequired: packageName => {
-            ;(extensionService as unknown as {
-              _advancedUiNotify?: (message: string, options?: { readonly type?: 'info' | 'error' }) => void
-            })._advancedUiNotify?.(`Client reload required: restart this Client to load ${packageName}`, { type: 'error' })
-          },
-          signal: lifecycleController.signal,
-          diag,
-        })
-        directClientExtensionOwner = owner
-        directClientExtensionReconcile = snapshot => {
-          runDetached('direct client extension inventory reconcile', () => owner.reconcile(snapshot), { diag })
-        }
-        ctx.effect(async () => {
-          return async () => {
-            directClientExtensionReconcile = undefined
-            if (directClientExtensionOwner === owner) directClientExtensionOwner = undefined
-            await owner.dispose()
-          }
-        }, 'direct client extension mount owner')
-        directClientExtensionActivation = (async () => {
-          try {
-            const snapshot = await backend.pluginManager.snapshot()
-            await owner.reconcile(snapshot)
-          } catch (error) {
-            // External UI packages are an additive Client capability: a failed
-            // inventory read never blocks the already-authoritative Direct TUI.
-            diag.warn('direct client extension activation failed', { error: safeErrorMessage(error) })
-          }
-        })()
-      }
-    }
     // The TUI is about to mount: the pre-mount status line must be gone
     // before the first frame (no stale scrollback line after mount).
     if (lifecycleController.signal.aborted) {
@@ -5074,52 +3533,27 @@ export function applyRunnerWithRuntime(
       client: clientActions,
       drafts: { get images() { return draftImages }, get files() { return draftFiles } },
       pastedImageIntake,
-      imageLimits: () => directImageLimits() as Parameters<typeof checkImageLimits>[2] | undefined,
+      imageLimits: () => undefined,
       rewind: {
-        // PR4 §4: the whole-log picker authority + the loadThrough detail
-        // read, both behind the semantic SessionReader port (Direct reads
-        // the Host projection / the full-log adapter; Remote reads the
-        // exact retained binding's projection + the official jump loop).
-        // §4.1: the picker authority is the semantic read — ONE contract on
-        // both branches. (The Direct adapter owns its §18.4 compatibility
-        // fallback internally; this owner never branches.)
         turnOutline: (sessionId) => backend.sessionReader.turnOutline(sessionId),
         loadThrough: async (sessionId, seq, signal) => {
           const snapshot = await presentationBridge.loadThrough(sessionId, seq, signal)
           return snapshot === undefined ? undefined : snapshot.durableEvents
         },
-        // §2.2/§16: the transport identity is captured ONCE at picker open
-        // (Direct reads `undefined`); the post-await check only COMPARES that
-        // frozen token, so a same-id binding rollover while the picker was
-        // open invalidates the pending selection — it can never re-capture
-        // the replacement binding as current.
-        captureSelectionIdentity: (sessionId) => remoteSources === undefined
-          ? undefined
-          : remoteSources.sessionFacts.captureTransportToken(sessionId),
+        captureSelectionIdentity: (sessionId) => remoteSources.sessionFacts.captureTransportToken(sessionId),
         isSelectionCurrent: (sessionId, identity) => identity === undefined
           ? true
-          : remoteSources !== undefined
-            && remoteSources.sessionFacts.isTransportTokenCurrent(sessionId, identity),
+          : remoteSources.sessionFacts.isTransportTokenCurrent(sessionId, identity),
         forkSession: (sourceSessionId, atSeq, onAdopted, pickerIdentity) =>
           sessionRuntime.forkSession(sourceSessionId, atSeq, onAdopted, pickerIdentity),
-        // PR5 v2 §3C: the navigation-currency check the final rewind
-        // settlement consults (the runtime's own identity authority).
         isNavigationCurrent: (expected) => sessionRuntime.isNavigationCurrent(expected),
       },
-      // The subagent viewer's delivery ports (the viewer STATE stays in the
-      // A5b-1 viewer owner). The queue subject is transport-neutral: Direct
-      // resolves the exact live child Agent; Remote reads the viewer's own
-      // published writer-subject token (the write itself goes through the
-      // backend-selected PendingInputReader/SessionWriter by child id).
       subagentDelivery: {
         queueSubjectFor: (childId) => {
-          if (remoteSources !== undefined) {
-            const authority = viewer.viewedQueueAuthority()
-            return authority !== undefined && authority.childSessionId === childId
-              ? authority.subject
-              : undefined
-          }
-          return directRuntime()?.queueAgentFor(childId) as unknown as SteerSubjectLike | undefined
+          const authority = viewer.viewedQueueAuthority()
+          return authority !== undefined && authority.childSessionId === childId
+            ? authority.subject
+            : undefined
         },
         pendingInputReader: backend.pendingInputReader,
         writer: backend.sessionWriter,
@@ -5127,25 +3561,16 @@ export function applyRunnerWithRuntime(
         subagent: backend.subagent,
         hostFile: backend.hostFile,
       },
-      // The few runner lifetime/identity callbacks (diag pre-attached once).
       lifecycle: {
         runOwned: (label, task, options) => runOwned(label, task, {
           ...options,
           diag,
-          sessionId: options?.sessionId ?? (() => agentNow()?.session.id),
+          sessionId: options?.sessionId ?? (() => ownership.currentSessionId()),
         }),
         isCleanedUp: () => cleanedUp,
-        // M6 UX PR1: the keyboard exit path (`onExit`) is one entry of the SAME
-        // exit-intent decision; the final commit stays `requestExit` below.
         requestExit: () => exitIntent.request('keyboard'),
-        // PR4 §4: the application-event owner's live-agent face is
-        // transport-neutral — the Remote branch has no Direct Agent, so the
-        // identity falls back to the CURRENT owner's session id (the rewind
-        // owner consumes only session.id since §4.1).
         liveAgent: () => {
-          const agent = agentNow()
-          if (agent !== undefined) return agent
-          const sessionId = remoteSources === undefined ? undefined : ownership.currentSessionId()
+          const sessionId = ownership.currentSessionId()
           return sessionId === undefined ? undefined : { session: { id: sessionId } }
         },
         generation: () => ownership.generation(),
@@ -5307,8 +3732,7 @@ export function applyRunnerWithRuntime(
     // admission and MUST NOT be upgraded by the new gate; the unbound delivery
     // therefore preserves its pre-G567 behavior. The binding is installed
     // before `surface.attachInteraction()` registers the providers.
-    const interactionDeliveryBinding = override !== undefined
-      && rendererMount === undefined
+    const interactionDeliveryBinding = rendererMount === undefined
       && interactionDelivery !== undefined
       ? interactionDelivery.bindCommittedSession(
           () => ownership.currentSessionId(),
@@ -5318,24 +3742,9 @@ export function applyRunnerWithRuntime(
     if (interactionDeliveryBinding !== undefined) {
       ctx.effect(function* () { yield interactionDeliveryBinding })
     }
-    // A4: mount through the surface owner. The surface builds the surface-local
-    // option wiring (image loader, history-search binding, clipboard/link
-    // capabilities, extension registries + input routes, resize/workflow hooks)
-    // from these narrow injected capabilities and owns the mounted TuiApp from
-    // here on.
-    // Direct external `./tui` entries must exist before the first surface
-    // attach; later refreshes reconcile through the Plugin Manager callback.
-    if (directClientExtensionActivation !== undefined) await directClientExtensionActivation
-    // The concrete seat module is deliberately loaded only on the Remote
-    // branch and never statically from the public runner facade.
-    const historySeatFactory = remoteSources === undefined
-      ? undefined
-      : (await import('../runtime/history-search-seat.ts')).createRemoteHistorySeat
+    const historySeatFactory = (await import('../runtime/history-search-seat.ts')).createRemoteHistorySeat
     try {
       surface.start({
-      // M6 UX PR1: the LIVE authoritative activity fact for the renderer-level
-      // exit key rule. It is a read, never a cache, and is shared by PiTui and
-      // the TSP input binding.
       events: { ...applicationEvents.events, sessionActivity: () => exitIntent.activity() },
       ...(programResumeReporter === undefined
         ? {}
@@ -5348,22 +3757,12 @@ export function applyRunnerWithRuntime(
       terminalPastedPath: pastedImageIntake,
       ...(rendererMount === undefined ? {} : { renderer: rendererMount }),
       workspaceRoot: cwd,
-      // The structural icon palette: read ONCE at startup from the persisted
-      // document; runtime switches go through app.setIconStyle (the /settings
-      // write path) — never a deep settings read per render.
       iconStyle: iconStyleOf(tuiSettings?.get().iconStyle),
       displayState,
-      // Ctrl+R input-history search: the runner owns the IO (the ONE
-      // file-backed source + the known-cwd identity map), the surface owns the
-      // panel lifecycle (plan §27 — TuiApp never touches the filesystem). The
-      // SAME source instance also backs the cold session-recall reader above.
-      historySearchSource,
-      ...(remoteSources === undefined ? {} : { historySearchRead: remoteSources.historySearch }),
-      ...(historySeatFactory === undefined ? {} : { historySeatFactory }),
-      ...(remoteSources === undefined ? {} : { historySearchDiag: diag }),
-      // Feature History PR2-A: the Split Client's process recall memory. The
-      // surface forwards it to the PiTui mount options; Direct passes nothing
-      // and keeps its scoped kernel.
+      historySearchSource: undefined,
+      historySearchRead: remoteSources.historySearch,
+      historySeatFactory,
+      historySearchDiag: diag,
       ...(inputRecall === undefined ? {} : { inputRecall }),
       // The durable-image read (plan M8/M10): history images resolve through
       // `ctx.attachments.readImage` only — never the draft store. The read
@@ -5424,54 +3823,28 @@ export function applyRunnerWithRuntime(
         return imageScopeChild
       },
       readImage: (ref, context) => {
-        if (remoteSources !== undefined) {
-          const subject = context as
-            { readonly sessionId?: unknown; readonly transportToken?: unknown } | undefined
-          if (subject === undefined || typeof subject !== 'object' || typeof subject.sessionId !== 'string') {
-            throw new ImageLoadError(
-              'The image request carries no presentation scope — the Remote image read requires the owning presentation\'s subject.',
-            )
-          }
-          if (subject.transportToken === undefined || typeof subject.transportToken !== 'object') {
-            throw new ImageLoadError(
-              'The image request carries no presentation lifetime — the Remote image read requires the exact binding the owning presentation was authorized under.',
-            )
-          }
-          return remoteSources.attachments.readDurableImage(
-            subject.sessionId,
-            ref,
-            subject.transportToken as RemoteTransportLifetime,
+        const subject = context as
+          { readonly sessionId?: unknown; readonly transportToken?: unknown } | undefined
+        if (subject === undefined || typeof subject !== 'object' || typeof subject.sessionId !== 'string') {
+          throw new ImageLoadError(
+            'The image request carries no presentation scope — the Remote image read requires the owning presentation\'s subject.',
           )
         }
-        const attachments = ctx.get('attachments')
-        if (attachments === undefined) {
-          throw new ImageLoadError('Image attachments are unavailable in this deployment.')
+        if (subject.transportToken === undefined || typeof subject.transportToken !== 'object') {
+          throw new ImageLoadError(
+            'The image request carries no presentation lifetime — the Remote image read requires the exact binding the owning presentation was authorized under.',
+          )
         }
-        // The Direct seam is the official AttachmentStore: brand the opaque,
-        // already-verified id and pass the FULL reference (the store verifies
-        // id/mediaType/bytes/width/height, so a partial object must never be
-        // synthesized here).
-        return attachments.readImage({
-          ...ref,
-          attachmentId: ref.attachmentId as AttachmentId,
-        } satisfies ImageAttachmentRef)
+        return remoteSources.attachments.readDurableImage(
+          subject.sessionId,
+          ref,
+          subject.transportToken as RemoteTransportLifetime,
+        )
       },
       present,
       sessionCwd: () => status.sessionCwd(),
-      // Phase 3B / B3-B: the ONE atomic History currentness bridge. It captures
-      // the runtime's single `SessionScopeAuthority` scope ONCE per Ctrl+R open
-      // and hands the TUI only `{ sessionId, isCurrent }`; PR5 v2 §2.12: the
-      // SELECTED OWNERSHIP authority is the source (transport-neutral — a Remote
-      // session has no Direct agent), never `agentNow()`.
       captureHistoryScope: () => {
         const scope = sessionScope.capture()
-        if (remoteSources === undefined) {
-          return { sessionId: scope.sessionId, isCurrent: () => sessionScope.isCurrent(scope) }
-        }
-        // The Remote branch adds the exact Host scope (the per-open cwd face and
-        // the sessionless confirmed Workspace baseline). The capture owns its
-        // subscriptions and is disposed by the seat; `isCurrent` includes the
-        // ONE SessionScopeAuthority pair.
         const remote = createRemoteHistoryOpenScope({
           sessionId: scope.sessionId,
           isScopeCurrent: () => sessionScope.isCurrent(scope),
@@ -5590,22 +3963,8 @@ export function applyRunnerWithRuntime(
       if (cleanedUp) return
       throw error
     }
-    // The ownership transfer is COMPLETE on both branches: the TSP renderer (if
-    // any) now belongs to the surface's ordered teardown, and the PiTui branch
-    // acquired no renderer at all. The exit/fatal/HMR transaction may proceed.
     rendererTransferred = rendererMount !== undefined
     settleAcquisition?.()
-    // Direct startup Resume published its owner before the renderer existed.
-    // Bind the mounted recall scope now, before input can interleave with the
-    // detached cold read. A deferred start keeps its sessionless pool.
-    const resumedRecallOwner = ownership.currentSessionId()
-    if (history !== undefined && resumedRecallOwner !== undefined) {
-      surface.display.beginInputHistoryScope(resumedRecallOwner)
-    }
-    // The physical surface now exists and owns the tty (PiTui mount returned,
-    // or the TSP renderer transferred ownership). This — not the synchronous
-    // Host handshake at the top of this root — is the split Client's real
-    // surface-readiness proof.
     startupSettlement?.surfaceReady()
     // OSC 7577 starts only at the REAL mounted PiTUI boundary. The initial
     // sample covers a startup Resume that committed before this subscription;
@@ -5674,80 +4033,17 @@ export function applyRunnerWithRuntime(
       settings.applyBootDisplay()
       settings.applyFooterSettings()
     }
-    // The editor recall seed is a formal boot fact of the mounted surface, not
-    // PiTui-only chrome: PiTui and TSP share the same InputHistory owner and
-    // display seam. A startup RESUME already published its Session owner before
-    // this point, so the guard keeps the cwd pool out of a live-session reseed
-    // window. A fresh/sessionless start has no owner and receives the launch
-    // cwd's recall seed.
-    if (ownership.currentSessionId() === undefined) history?.activateBootRecall()
-    // Fresh/deferred startup title: no session yet — cwd identity only. The
-    // terminal-local cwd is published alongside it (OSC 7; no-op off Tern).
     status.refreshTerminalTitle()
     status.refreshTerminalCwd()
-    /** Persist one completed turn. Direct keeps its durability hint; the
-     *  Remote branch is a DELIBERATE no-op (plan §7.9: no public Client
-     *  flush verb exists — the Host owns durability; never a hidden Host
-     *  `sessions.flush` fallback).
-     *
-     *  Declared BEFORE `attachEventRouting` because the registered handlers
-     *  can run during the SAME startup: the Remote event firehose delivers
-     *  events while the first hydration is still open, and `turn/end` calls
-     *  this through the routing source. It must therefore already be
-     *  initialized — a `const` arrow here used to raise a temporal-dead-zone
-     *  error inside the firehose subscriber instead of the documented no-op. */
-    const flushTurn = (): void => {
-      if (remoteSources !== undefined) return
-      const agent = agentNow()
-      if (agent === undefined) return
-      const flushed = agent.session
-      runDetached('turn flush', () => sessions.flush(flushed), {
-        diag,
-        sessionId: () => flushed.id,
-        notify: (message) => surface.display.notify(
-          `session persistence failed: ${message} — the session log was removed externally; this session can no longer be persisted (restart to recover)`,
-          'error',
-        ),
-        recoverable: (error) => (error as NodeJS.ErrnoException | undefined)?.code === 'ENOENT',
-      })
-    }
     surface.attachEventRouting({
       isCleanedUp: () => cleanedUp,
-      isAttachedSession: (session) => {
-        // Remote branch: the routed session object carries only the id, and
-        // the "attached" fence is the CURRENT owner identity (the ownership
-        // core already fenced the ingress subscription to the exact binding
-        // generation — the routing-side fence keeps the same owner truth;
-        // an opening target's PRE-COMMIT events never reach this routing
-        // because the ingress subscribes only after the owner commit).
-        // M3-5 PR2: the VIEWED CHILD is routed through the same surface path
-        // (the child ingress publishes into `routeSessionEvent`), so the fence
-        // must admit the exact child currently mounted by the ONE viewer.
-        if (remoteSources !== undefined) {
-          return ownership.currentSessionId() === session.id
-            || viewer.read()?.id === session.id
-        }
-        const attachedSession = sessions.get(SessionId(session.id))
-        return attachedSession === undefined || attachedSession === session
-      },
+      isAttachedSession: (session) =>
+        ownership.currentSessionId() === session.id
+        || viewer.read()?.id === session.id,
       currentSessionId: () => ownership.currentSessionId(),
-      hasLiveAgent: () => remoteSources !== undefined
-        ? ownership.currentSessionId() !== undefined
-        : agentNow() !== undefined,
-      completionOwnerId: () => {
-        const owner = ownership.owner()
-        return owner === undefined ? undefined : directRuntime()?.owners.completionIdentity(owner)
-      },
-      // Direct bookkeeping (plan §16): model-selection observation, the
-      // request-header consume, the call-args cache, the pending-subagent feed
-      // and the viewed-child settle map all stay runner-owned.
-      observeMainEvent: (sessionId, event) => {
-        // Direct-only: the Host Agent registry. The Remote branch's events
-        // carry no in-process Agent; the presentation/viewer bookkeeping below
-        // is transport-neutral and still runs for them.
-        const runtimeAgent = remoteSources !== undefined
-          ? undefined
-          : agents.get(SessionId(sessionId)) as Agent | undefined
+      hasLiveAgent: () => ownership.currentSessionId() !== undefined,
+      completionOwnerId: () => undefined,
+      observeMainEvent: (_sessionId, event) => {
         let settledViewChildId: string | undefined
         let refreshAgents = false
         if (event.type === 'tool/call') {
@@ -5755,12 +4051,6 @@ export function applyRunnerWithRuntime(
             ? event.data.arguments
             : JSON.stringify(event.data.arguments))
           if (typeof event.data.name === 'string' && event.data.name.startsWith('subagent')) {
-            // The subagent-refresh DECISION is surface-owned (A4-7 P2): report
-            // the presentation intent; `routeSessionEvent` performs the
-            // refresh. The intent is recorded at the ORIGINAL position (before
-            // the description parse/push); the refresh schedules async catalog
-            // work and reads no state this bookkeeping mutates, so the
-            // observable order is unchanged.
             refreshAgents = true
             let description = ''
             try {
@@ -5774,8 +4064,6 @@ export function applyRunnerWithRuntime(
             viewer.noteSubagentCall(event.data.callId, description)
           }
         } else if (event.type === 'tool/result') {
-          // Session V4: the durable tool-role message owns the call identity
-          // directly (no user-role wrapper to unwrap).
           const callId = event.data.message.toolCallId
           presentation.deleteToolArgs(callId)
           settledViewChildId = viewer.settleSubagentCall(callId)
@@ -5869,36 +4157,17 @@ export function applyRunnerWithRuntime(
       settleLocalSubmitAck: (reason) => submission.settleLocalSubmitAck(reason),
       markSubmitLatency: (sessionId, phase) => { submission.markLatency(sessionId, phase) },
       observeDurableSubmission: (rpcId) => submission.observeDurable(rpcId),
-      // PR1: the Direct pending-echo terminal reconciliation. The official
-      // receipt/index/seq lifecycle is mapped onto the Direct ledger ONLY;
-      // the Remote branch consumes the official Client
-      // `pendingSubmissions` source, so its routing answers false and no
-      // second Direct-style observer ever runs beside it.
-      observeDirectPendingSubmissionEvent: (event, sessionId) => {
-        if (remoteSources !== undefined) return false
-        if (event.type !== 'agent/inbox/spliced'
-          && event.type !== 'request/context'
-          && event.type !== 'turn/end') return false
-        return submission.observeDirectHostEvent(event, sessionId)
-      },
+      observeDirectPendingSubmissionEvent: () => false,
       markContextDirty: () => status.markContextDirty(),
       refreshContextMeasurement: (reason) => status.refreshContextMeasurement(reason),
-      // Bound late: these helpers are declared AFTER the startup calls that
-      // read the routing source (they only run from the live event firehose).
       currentWorkingFromLog: () => currentWorkingFromLog(),
-      flushTurn: () => flushTurn(),
-      // The assistant-stream routing's exact-Agent facts (never a Direct import
-      // in the surface).
-      registeredAgentIs: (sessionId, agent) => directRuntime()?.registeredAgentFor(sessionId) === agent,
-      isCurrentOwnerAgent: (agent) => isCurrentOwnerAgent(agent as Agent),
+      flushTurn: () => {},
+      registeredAgentIs: () => false,
+      isCurrentOwnerAgent: () => false,
       viewedChildAgent: () => viewer.viewedChildAgent(),
       setViewedChildAgent: (agent) => viewer.setViewedChildAgent(agent),
       setViewedQueueAgent: (agent) => viewer.setViewedQueueAgent(agent),
-      // Direct-only Host Agent registry read (the assistant-stream admission);
-      // the Remote branch's live input arrives through the eventSource ingress.
-      agentForSession: (sessionId) => remoteSources !== undefined
-        ? undefined
-        : agents.get(SessionId(sessionId)),
+      agentForSession: () => undefined,
       applyViewedChildAssistantInput: (input) => viewer.applyAssistantInput(input),
       applyMainAssistantInput: (input, sessionId) => {
         presentation.applyAssistantInput(input)
@@ -5907,56 +4176,18 @@ export function applyRunnerWithRuntime(
         }
       },
     })
-    // A4-6: the Task Browser + Job viewer wiring is surface-owned. The runner
-    // injects the narrow production capability the surface needs (plan §15.2):
-    // the live session id, the ownership-subject fence, the jobs registry reads,
-    // the subagent `TaskBrowserRuntime` hooks, the child viewer + the
-    // writer-admitted interrupt, the selected-Job observation port and the root
-    // row-disposition helpers. No new Backend port and no second task model.
-    const jobs = remoteSources === undefined ? ctx.get('jobs') : undefined
-    const subagents = remoteSources === undefined ? ctx.get('subagents') : undefined
-    // The selected Task read source: the branch composition lives in
-    // `app/bootstrap/task-source.ts` (TS2 §9); the Host service lookups above
-    // stay HERE and the helper receives the already-resolved narrow values.
     const taskSource = createTaskSource({
       remoteSources,
-      subagents: subagents === undefined ? undefined : {
-        listDescendants: (sessionId, signal) => subagents.listDescendants(sessionId as SessionId, signal),
-      },
-      jobs: jobs === undefined ? undefined : {
-        list: (caller) => jobs.list(caller as SessionId) ?? [],
-      },
-      // Constructed for both branches; only the Direct reader ever calls it.
-      agents: {
-        get: (sessionId) => remoteSources !== undefined ? undefined : agents.get(SessionId(sessionId)),
-      },
       currentSessionId: () => ownership.currentSessionId(),
       generation: () => ownership.generation(),
       isCleanedUp: () => cleanedUp,
-      currentDirectSessionId: () => agentNow()?.session.id,
     })
     surface.attachTasks({
-      // The Task Center's owner session id is the TRANSPORT-NEUTRAL ownership
-      // read: the Direct live Agent's session, or (Remote) the current owner
-      // session — no Direct attachment is required to open /tasks or to read
-      // the roster on the Remote branch.
-      sessionId: () => agentNow()?.session.id ?? ownership.currentSessionId(),
+      sessionId: () => ownership.currentSessionId(),
       captureSubject: () => ownership.captureSubject(),
       subjectMatches: (subject) => captureMatches(subject),
-      // The viewer target carries the row's OWN parent; only a direct child
-      // falls back to the live main session (already resolved in the surface).
-      // `depth` is the nested-authority input the viewer owner turns into the
-      // read-only `readonly-nested` access; it is the optional 6th parameter
-      // `TaskSurfaceSource.enterView` declares, so it must be forwarded — never
-      // defaulted at the composition seam.
       enterView: (childId: string, label: string | undefined, mode: 'one-shot' | 'continuable', parentSessionId: string, activity: 'running' | 'inactive', depth?: number) =>
         viewer.enterView(childId, label, mode, parentSessionId, activity, depth),
-      // The scope-bound CONTROL admission stays in the runner: the Task-Center
-      // subagent interrupt is not a submission write, and a legitimate Stop
-      // must not be refused merely because a navigation transition froze the
-      // ordinary writers. The exact parent/child authority stays with the
-      // backend's durable subagent relation; the captured live scope still
-      // refuses a superseded parent before dispatch.
       interruptSubagent: (parentSessionId, childSessionId) =>
         sessionRuntime.withControl(requireLiveScope(), () => backend.subagent.interrupt({
           parentSessionId: parentSessionId as SessionId,
@@ -5967,46 +4198,17 @@ export function applyRunnerWithRuntime(
       subagentJobTranscriptId,
       subagentJobViewHint,
       jobObservation: backend.jobObservation,
-      // The roster feed ONLY on both backends: the selected-Job detail and
-      // Stop come from `backend.jobObservation` (M3-5 PR3), so this capability
-      // never carries a registry get/kill. Direct reads the Host registry;
-      // Remote reads the official Client Jobs model under the task reader's
-      // retained root watch.
-      jobs: remoteSources === undefined
-        ? jobs === undefined ? undefined : {
-          // Job ownership is the Session id (DSH 0.1.7 JobRegistry); the caller
-          // may be omitted (the unowned-only view) when no session is live.
-          list: (sessionId) => jobs.list(sessionId as SessionId | undefined),
-          subscribe: (listener) => jobs.events.subscribe({ owners: 'scope' }, listener),
-        }
-        : {
-          list: (sessionId) => sessionId === undefined ? [] : remoteSources.task.jobs(sessionId),
-          // The official Jobs model is one observable: any snapshot change is a
-          // roster/status invalidation hint (the authoritative answer is always
-          // the next semantic read).
-          subscribe: (listener) => remoteSources.task.subscribeJobs(() => listener({ type: 'state' })),
-        },
+      jobs: {
+        list: (sessionId) => sessionId === undefined ? [] : remoteSources.task.jobs(sessionId),
+        subscribe: (listener) => remoteSources.task.subscribeJobs(() => listener({ type: 'state' })),
+      },
       taskRead: taskSource.taskRead,
-      // FR2: the READ-ONLY Team board of the exact captured Root Session. The
-      // board is an official `agentTeam` projection read, never a Team write
-      // (the `/model` Team mode keeps the ONE write, FR1).
       teamBoard: backend.teamBoard,
     }, {
       diag,
       isCleanedUp: () => cleanedUp,
     })
-    if (remoteSources !== undefined) {
-      // M3-5 PR2 Step 2/§D3: the Remote Task Center invalidation is
-      // observable-driven — the official Session list (catalog membership and
-      // the per-session running fact) and the official Jobs state (roster
-      // changes) feed the EXISTING coalesced refresh gate. No timer, no poll.
-      //
-      // The Jobs half is subscribed EXACTLY ONCE, through the surface's own
-      // `TaskSurfaceJobs.subscribe` (which the runner maps onto the official Jobs
-      // state and which routes a roster/status change to `refreshTasks()` +
-      // `refreshAgents()`). A second direct subscription here would deliver the
-      // SAME change twice: the second entry would mark the in-flight catalog
-      // refresh dirty and force a trailing traversal for one state change.
+    {
       const disposeTaskSessions = remoteSources.task.subscribeSessions(() => surface.refreshAgents())
       lifecycleController.signal.addEventListener('abort', () => {
         disposeTaskSessions()
@@ -6087,13 +4289,7 @@ export function applyRunnerWithRuntime(
         consumeDraftAttachments: (text) => consumeDraftAttachments(text, draftImages, draftFiles),
         markDispatch: (sessionId) => submission.markDispatch(sessionId),
         beginLocalSubmission: ({ requestId, text, scope, generation, ackToken }) => {
-          // M3-4 PR3: the echo's running fact is transport-neutral — the
-          // Remote branch reads the CURRENT owner's session id + official
-          // running bit through the same projection the controller uses;
-          // the exact-Direct-owner resolution stays Direct-only.
-          const agent = remoteSources === undefined
-            ? command.agentForLiveScope(scope)
-            : presentationBridge.liveSessionFactsFor(scope)
+          const agent = presentationBridge.liveSessionFactsFor(scope)
           if (agent === undefined) return
           submission.beginLocalSubmission({
             requestId,
@@ -6114,112 +4310,49 @@ export function applyRunnerWithRuntime(
           (t) => surface.composer.setEditorText(t),
           (m, k) => surface.display.notify(m, k),
         ),
-        prepareMessage: (text, requestId) => remoteSources === undefined
-          // Direct: the Direct UserMessage preparation runs the Host
-          // attachment admission inline (app/submission/direct-message-preparation.ts).
-          ? submission.prepareMessage(text, requestId)
-          // Remote (M3-4 PR3): the Remote application builder snapshots the
-          // drafts into the immutable PreparedPrompt; the Remote serializer
-          // then performs the preflight/encoding/wire mapping over the official
-          // Client contract. Both branches share canonicalization + strict
-          // placeholder semantics, not one preparation authority.
-          : prepareRemotePrompt(text, requestId),
+        prepareMessage: (text, requestId) => prepareRemotePrompt(text, requestId),
         prompt: (sessionId, message, options) =>
           backend.sessionWriter.prompt(sessionId, message, 'queue', options),
       },
     })
-    // RBS-2: normal public daemon launch eligibility is derived solely from
-    // the Client root's launch provenance and the ORIGINAL CLI/config inputs
-    // (never from `startupResumeSessionId === undefined` after a failed/missed
-    // explicit launch or from `programResume` capability).
-    const normalRemoteActivationEligible = remoteSources !== undefined
-      && startupSettlement?.normalPublicLaunch === true
+    const normalRemoteActivationEligible = startupSettlement?.normalPublicLaunch === true
       && configuredExactSessionId === undefined
       && sessionLaunch === undefined
     const shouldActivateRemoteOnLaunch = normalRemoteActivationEligible
       && ownership.currentSessionId() === undefined
       && workspaceNextIntent.snapshot().intent !== undefined
-    // The startup surface: a resumed session initializes everything; the
-    // deferred path shows the pre-session invitation until the first message.
-    const startupAgent = agentNow()
-    if (remoteSources !== undefined) {
-      // M3-4 PR2: the startup resume published a Remote owner — initialize
-      // its whole presentation through the reader window + live ingress.
-      const startupSessionId = ownership.currentSessionId()
-      if (startupSessionId !== undefined) {
-        await initRemoteLiveSurface(startupSessionId)
-      } else {
-        // Sessionless Remote start (no `--session`): the split Client's real
-        // surface opens on the same Welcome invitation the Direct deferred
-        // start shows. The Remote branch must NOT fall through to the Direct
-        // `else` (there is no Agent), and an empty transcript would otherwise
-        // look like a dead surface.
-        surface.display.setWelcomeIdle(true)
-        status.refresh()
-        status.refreshTerminalTitle()
-        status.refreshTerminalCwd()
-        if (!shouldActivateRemoteOnLaunch) {
-          runDetached('first workspace preflight', async () => {
-            await sessionRuntime.preflightWorkspace()
-            status.updateWelcomeCard()
-          }, { diag, sessionId: () => ownership.currentSessionId() })
-        }
-      }
-    } else if (startupAgent !== undefined) {
-      // The initial owner's catalog was prefetched before mount: no
-      // duplicate refresh.
-      await presentation.initLiveSession(startupAgent)
+    const startupSessionId = ownership.currentSessionId()
+    if (startupSessionId !== undefined) {
+      await initRemoteLiveSurface(startupSessionId)
     } else {
       surface.display.setWelcomeIdle(true)
       status.refresh()
       status.refreshTerminalTitle()
       status.refreshTerminalCwd()
-      runDetached('first workspace preflight', async () => {
-        await sessionRuntime.preflightWorkspace()
-        status.updateWelcomeCard()
-      }, { diag, sessionId: () => ownership.currentSessionId() })
+      if (!shouldActivateRemoteOnLaunch) {
+        runDetached('first workspace preflight', async () => {
+          await sessionRuntime.preflightWorkspace()
+          status.updateWelcomeCard()
+        }, { diag, sessionId: () => ownership.currentSessionId() })
+      }
     }
-    // Command registration is sessionless: it must run on BOTH startup
-    // surfaces (resume path registers inside initLiveSession; the deferred
-    // path registers here so /exit /settings work before any message).
-    // The pre-mount snapshot installs SYNCHRONOUSLY inside registration —
-    // the first terminal input cannot arrive before this call stack unwinds.
-    command.register({ snapshot: initialSnapshot, skills: initialSkills })
-    if (remoteSources !== undefined) {
-      // The model directory is a mounted-surface observation, not a startup or
-      // activation barrier. Its adapter installs event subscriptions before the
-      // initial asynchronous read; this seam supplies only task ownership.
-      disposeModelDirectory = backend.catalog.models.subscribeDirectoryChanges?.(() => {
-        if (cleanedUp) return
-        status.refresh()
-        status.updateWelcomeCard()
-      }, (label, task) => {
-        runOwned(label, task, {
-          diag,
-          sessionId: () => ownership.currentSessionId(),
-          isCancellation: error => error instanceof SupersededReadError || lifecycleController.signal.aborted,
-          onResult: () => {},
-        })
+    command.register({})
+    disposeModelDirectory = backend.catalog.models.subscribeDirectoryChanges?.(() => {
+      if (cleanedUp) return
+      status.refresh()
+      status.updateWelcomeCard()
+    }, (label, task) => {
+      runOwned(label, task, {
+        diag,
+        sessionId: () => ownership.currentSessionId(),
+        isCancellation: error => error instanceof SupersededReadError || lifecycleController.signal.aborted,
+        onResult: () => {},
       })
-    }
-    // Remote sessionless startup: the FIRST standing read waits for the Host
-    // Workspace preflight to commit the confirmed WorkspaceId, then runs the
-    // SAME coordinator refresh the Sessions directory actions use. Without a
-    // confirmed Workspace the read stays a local incomplete projection (the
-    // command surface never sends the Client cwd to the Host).
-    // RBS-2: skip the standing refresh on normal launch activation — the
-    // activation transaction itself installs the live catalog for the actual
-    // committed owner.
-    if (remoteSources !== undefined && ownership.currentSessionId() === undefined && !shouldActivateRemoteOnLaunch) {
+    })
+    if (ownership.currentSessionId() === undefined && !shouldActivateRemoteOnLaunch) {
       runOwned('sessionless standing catalog refresh', async () => {
         await sessionRuntime.awaitWorkspacePreflight()
-        // A Session committed while the preflight awaited owns the live
-        // catalog: the standing read must never replace it.
         if (ownership.currentSessionId() !== undefined) return undefined
-        // The automatic sessionless read is admitted only for a confirmed
-        // Host-issued WorkspaceId. Without one the Welcome/Workspace UX owns
-        // the prompt, and this automatic refresh must not paint a stale
-        // selection notice against a surface that is legitimately unselected.
         if (workspaceNextIntent.snapshot().intent?.kind !== 'workspace-id') return undefined
         return command.runner().refreshStandingCatalog(
           command.runner().effectivePresetId,
@@ -6343,30 +4476,19 @@ export function applyRunnerWithRuntime(
     // through the command source now (before the first input). Without this
     // the Host claims are unknown and a same-named Client contribution would
     // shadow a real Host command — the exact §D3 violation.
-    if (remoteSources !== undefined) {
+    {
       const resumedSessionId = ownership.currentSessionId()
       if (resumedSessionId !== undefined) {
         try {
           await command.refreshLiveCatalogById(resumedSessionId)
         } catch (error) {
-          // The coordinator owns degradation (last-good/notice); a failed
-          // install must not block the mount.
           diag.warn('remote startup catalog refresh failed', { error: safeErrorMessage(error) })
         }
       }
     }
-    // M6 compatible-cross-build UX: ONE non-blocking info notice on the
-    // INITIAL physical Surface mount of a Client that authenticated a Host
-    // with a different PiTui build. It runs BEFORE every startup notice path
-    // below — including the CLI Session Browser admission — so any real
-    // startup error/notice replaces it in the PiTui single notify slot.
     if (compatibleOtherBuild && startupSettlement?.authenticatedBuilds?.initialSurface === true) {
       surface.display.notify(COMPATIBLE_OTHER_BUILD_NOTICE, 'info')
     }
-    // CLI startup Browser: the ONE admission AFTER `command.register(...)` and
-    // BEFORE the first `bindRendererInput()`. The request is consumed exactly
-    // once; the opener resolves on presenter/lease admission, never on the
-    // list/search content. A refusal is reported once and never retried.
     if (startupSessionBrowserRequest !== undefined) {
       const request = startupSessionBrowserRequest
       startupSessionBrowserRequest = undefined
@@ -6382,10 +4504,6 @@ export function applyRunnerWithRuntime(
         surface.display.notify(`session browser unavailable: ${refusal}`, 'error')
       }
     }
-    if (surfaceNotice !== undefined) {
-      surface.display.notify(surfaceNotice, 'error')
-      surfaceNotice = undefined
-    }
     if (startupLaunchNotice !== undefined) {
       surface.display.notify(startupLaunchNotice.text, startupLaunchNotice.kind)
       startupLaunchNotice = undefined
@@ -6394,104 +4512,13 @@ export function applyRunnerWithRuntime(
       surface.display.notify(resumeFailure, 'error')
       resumeFailure = undefined
     }
-    // A4-7 (plan §16): the presentation event routing is SURFACE-owned. The
-    // routing source (and its main/viewed-child presentation targets) are
-    // attached EARLIER, before `surface.attachTasks` and the startup
-    // `surface.refreshPendingInput()` calls, because the A4-4/A4-8 surface
-    // methods read the source during startup.
-    // The six application-level Host subscriptions (TS2 §10): installation is
-    // owned by `app/bootstrap/event-wiring.ts`; each handler stays a thin
-    // delegation into the surface-owned routing methods. The Direct-only
-    // durable/runtime channels and the capability-optional refresh
-    // subscriptions keep their existing branch split.
-    // FROZEN STARTUP ORDER: the registration is TWO phases because the baseline
-    // interleaved them with the Direct live-assistant-stream acquire — phase 1
-    // (`session/event`) here, phase 2 (the other five) AFTER the stream install
-    // and its abort binding. A throwing stream install must therefore leave
-    // exactly the listeners the baseline had installed.
-    installSessionEventWiring({ ctx, direct: remoteSources === undefined, surface })
-    // Session v2 live assistant streams: the TRANSIENT plane
-    // (`agent/assistant-stream` frames mapped through the neutral port).
-    // Live model output never rides the durable log; the runner routes the
-    // neutral input by session id — the main folder/stats/previews for the
-    // live agent, the viewer's own folder/stats/previews for a viewed
-    // child — and stamps the first-token latency. The identity fence
-    // re-reads the live surface so a stale stream from a retired agent
-    // never reaches the presentation.
-    // M3-4 PR2: the live assistant ingress is BRANCH-SPECIFIC. Direct keeps
-    // the process-local `agent/assistant-stream` install (A4-7: the routing
-    // bodies are surface-owned, the Direct install stays Direct-owned); the
-    // Remote branch subscribes the official eventSource through the
-    // presentation-source ingress (identity = the exact binding object +
-    // Connection generation, never an Agent object — plan §7.6).
-    // Direct keeps its install unconditionally-shaped; the Remote branch
-    // reaches this line with `directRuntime()` undefined and skips it (the
-    // eventSource ingress owns its live assistant plane instead).
-    const directAssistantRuntime = directRuntime()
-    if (directAssistantRuntime !== undefined) {
-      const assistantStreamHandle = directAssistantRuntime.installAssistantStream({
-        isCurrentAgent: (agent) => surface.isCurrentAssistantAgent(agent),
-        onInput: (input) => surface.applyAssistantInput(input),
-      })
-      assistantStreamBaselineFor = assistantStreamHandle.baselineFor
-      lifecycleController.signal.addEventListener('abort', assistantStreamHandle, { once: true })
-    }
-    // Phase 2 of the frozen startup order (see the phase-1 comment above): the
-    // remaining five application-level Host subscriptions are installed AFTER
-    // the Direct assistant-stream acquire and its abort binding, exactly where
-    // the baseline registered them.
-    installRuntimeEventWiring({ ctx, direct: remoteSources === undefined, surface })
-    // The credential event wiring is the config port's (migration M1.9):
-    // reference- and record-updated both change the same surface. The
-    // subscription is DISPOSED on teardown — a remount/HMR must never
-    // accumulate duplicate Host listeners (review finding).
+    installRuntimeEventWiring({ ctx, direct: false, surface })
     const disposeCredentialSubscription = backend.config.credentials.onChanged(() => surface.routeProviderRefresh())
     lifecycleController.signal.addEventListener('abort', disposeCredentialSubscription, { once: true })
-    // Plan, busy, title, compaction, and todo bootstrap state are installed by
-    // initLiveSession together with the two hydrated projections. Keeping all
-    // session-owned bootstrap work there avoids a second full-log scan on
-    // resume and also makes session switches restore the same state.
-
-    // The approval/question presentation providers are A4-7 surface-owned
-    // (`surface.attachInteraction`, plan §13.3/§16). The runner injects only
-    // the narrow presentation inputs: the paired tool-call argument lookup
-    // (the surface never reads the session-event feed) and the pure
-    // dangerous-command predicate.
-    // PR3-B §3.3: the ONE input bind. It runs here because the renderer's held
-    // pre-bind keys must be consumed against READY facts: the renderer
-    // capability settled before the mount, the command catalog is registered
-    // (`/exit`, `/quit` and every Host claim are live) and the runtime event
-    // wiring is installed. The Question/Approval attach just below is NOT a
-    // prerequisite — it owns modals, not the input projection. A no-op on the
-    // PiTui branch.
-    // RBS-2: arm the ONE normal-launch Remote first-owner activation flight
-    // SYNCHRONOUSLY after command registration and event wiring and BEFORE
-    // `bindRendererInput()`, without awaiting Host IO in the startup path.
-    const normalOnboardingLaunch = backendLaunchSource === 'profile'
-      && configuredExactSessionId === undefined && sessionLaunch === undefined
-      && startup.presetId === undefined
-      && (remoteSources === undefined ? coldReady !== undefined : normalRemoteActivationEligible)
-    const attemptOnboarding = (): void => {
-      if (!normalOnboardingLaunch || cleanedUp || lifecycleController.signal.aborted) return
-      const facts = exitFacts.capture()
-      if (facts.activity !== 'idle' || facts.shellRunning
-        || surface.composer.getDraft() !== ''
-        || draftImages.values().length > 0 || draftFiles.values().length > 0
-        || surface.hasReloadBlockingInteraction()
-        || submission.hasUnsettledClientWrite() || backend.config.hasUnsettledWrites()
-        || ownership.gate.pending || ownership.barrier.inTransition || sessionRuntime.hasPendingForks()) return
-      try {
-        command.openBackendOnboarding()
-      } catch (error) {
-        diag.warn('startup onboarding not admitted', { error: safeErrorMessage(error) })
-      }
-    }
-    let launchActivationStarted = false
     if (shouldActivateRemoteOnLaunch
       && ownership.currentSessionId() === undefined
       && !lifecycleController.signal.aborted
       && !cleanedUp) {
-      launchActivationStarted = true
       const launchActivation = sessionRuntime.activateFirstSession('launch')
       if (!(compatibleOtherBuild && startupSettlement?.authenticatedBuilds?.initialSurface === true)) {
         surface.display.notify('Preparing session…', 'info')
@@ -6504,14 +4531,7 @@ export function applyRunnerWithRuntime(
           if (cleanedUp || lifecycleController.signal.aborted) return
           status.updateWelcomeCard()
           status.refresh()
-          if (settled.kind === 'ready') {
-            if (settled.joinedByInput !== true) attemptOnboarding()
-            return
-          }
-          if (settled.kind === 'superseded') return
-          // If normal launch activation refused/failed before creating a live
-          // owner while a confirmed Host Workspace exists, restore the standing
-          // catalog path once so true sessionless capability stays available.
+          if (settled.kind === 'ready' || settled.kind === 'superseded') return
           if (ownership.currentSessionId() === undefined
             && workspaceNextIntent.snapshot().intent?.kind === 'workspace-id') {
             runOwned('refused activation standing catalog refresh', () => command.runner().refreshStandingCatalog(
@@ -6539,25 +4559,10 @@ export function applyRunnerWithRuntime(
       })
     }
     surface.bindRendererInput()
-    // The approval/question presentation providers are A4-7 surface-owned
-    // (`surface.attachInteraction`, plan §13.3/§16). The runner injects only
-    // the narrow presentation inputs: the paired tool-call argument lookup
-    // (the surface never reads the session-event feed) and the pure
-    // dangerous-command predicate.
     surface.attachInteraction(backend.interaction, {
       lookupCallArgs: (callId) => presentation.toolArgs(callId),
       dangerCommand,
     })
-    if (normalOnboardingLaunch) {
-      if (remoteSources === undefined && coldReady !== undefined) {
-        runOwned('cold startup onboarding', () => coldReady, {
-          diag,
-          onResult: (granted) => { if (granted) attemptOnboarding() },
-        })
-      } else if (!launchActivationStarted) {
-        attemptOnboarding()
-      }
-    }
   }
 
   /** Report a startup-root failure before the fatal lifecycle owns it: the

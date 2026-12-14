@@ -383,10 +383,9 @@ async function runClientCommandErrorAcrossOwnerChange(options: {
     },
     session: {
       ensureSession: async () => {},
-      beginCommandSettlement: () => { settlementSinks.push('begin') },
-      abortCommandSettlement: () => { settlementSinks.push('abort') },
-      settleCommandSettlement: () => { settlementSinks.push('settle') },
-      trackSettlementWork: () => {},
+      trackSettlementWork: (work: Promise<unknown>) => {
+        void work.finally(() => { settlementSinks.push('settle') })
+      },
     },
     submissionRuntime: {
       withWriter: async (_scope: unknown, task: () => Promise<unknown>) => task(),

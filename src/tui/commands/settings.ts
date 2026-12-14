@@ -16,8 +16,6 @@ import type { CommandResult } from '@deepseek-ai/dsh-commands'
 import type { TuiApp } from '../../tui-app.ts'
 import { applyHomeEndKeyMode, homeEndKeysModeOf } from '../keybindings/home-end-mode.ts'
 import { isDisplayPreset, isDisplayPresetAvailable, type DisplayPreset, type DisplayPresetApplyResult } from '../../domain/display/preset.ts'
-import { parseProgressUpdates, parseResponseStyle } from '../../domain/communication/policy.ts'
-import { parseGitAttributionMode } from '../../domain/communication/git-attribution.ts'
 import { parseNotificationMethod, parseNotificationMode } from '../../domain/notification/settings.ts'
 import { parseTerminalProgressMode } from '../../domain/terminal-progress/settings.ts'
 import { localShellSandboxPreferenceOf } from '../../app/submission/shell-context.ts'
@@ -53,7 +51,8 @@ import { formatShellSettingValue } from '../presentation/settings-values.ts'
 import { resolveThemeSelection, themePickerRows } from '../../app/surface/theme-selection.ts'
 import { commitPersistedSetting, readPersistedSetting, resolvePersistedSettingOwner, type PersistedSettingCommitOutcome, type PersistedSettingRecord } from '../../app/client-extensions/persisted-setting.ts'
 import { normalizePersistedTheme } from '../../domain/display/theme-selection.ts'
-import { serializeTuiSettingsMutation, onboardingProgressForIntent, type OnboardingIntent, type ConfigPort, type TuiSettingsDoc, type VisualToolsState, type WebProviderMutationOutcome, type WebProviderSettings, type WebStartupPreferenceState, type BackendStartupPreferenceState, type PublicBackendValue, type SectionRead, type SectionMutationOutcome, type SessionLogUpload, type AgentLoopSettings, type ShellExecutionSettings } from '../../runtime/config-port.ts'
+import { SETTINGS_WRITE_NOT_DISPATCHED_CODE, serializeTuiSettingsMutation, type ConfigPort, type TuiSettingsDoc, type VisualToolsState, type WebProviderMutationOutcome, type WebProviderSettings, type WebStartupPreferenceState, type SectionRead, type SectionMutationOutcome, type SessionLogUpload, type AgentLoopSettings, type ShellExecutionSettings } from '../../runtime/config-port.ts'
+import { GATEWAY_PRE_INVOCATION_CODES } from '../../runtime/write-outcome.ts'
 import { webBillingEligibilityReason, webProviderSelectRefusal } from '../../domain/web-provider-settings.ts'
 import {
   WEB_FETCH_PROVIDER_CANDIDATES,
@@ -81,7 +80,6 @@ import { AccountWorkflow } from '../../app/command/account-workflow.ts'
 import { AboutStatusController } from '../../app/command/about-status.ts'
 import { bundleVersion, dshVersion } from '../../client/launcher/version.ts'
 import { openExternalUrl } from '../../client/url/open.ts'
-import type { BackendOnboardingStage } from '../interaction/backend-onboarding.ts'
 import type { DaemonSetupStep, DaemonSetupCapability, DaemonSetupChoice, DaemonSetupConfirm } from '../presentation/daemon-setup.ts'
 import type {
   SettingsWorkspaceCategoryId,
@@ -113,7 +111,6 @@ type SettingsCommandRunner = Pick<
   | 'webAccess'
   | 'captureLiveSessionScope'
   | 'captureSessionScope'
-  | 'backendLaunchSource'
   | 'requestExit'
   | 'catalog'
   | 'clientCommands'
@@ -134,12 +131,9 @@ type SettingsCommandRunner = Pick<
   | 'extensions'
   | 'mcpServers'
   | 'forceContextMeasurementResult'
-  | 'gitAttributionState'
   | 'isSessionScopeCurrent'
   | 'onDisplayPresetMutated'
-  | 'progressUpdatesState'
   | 'refreshStatus'
-  | 'responseStyleState'
   | 'sessionCwd'
   | 'sessionReader'
   | 'setDisplayPreset'
@@ -152,29 +146,7 @@ type SettingsCommandRunner = Pick<
   | 'copyToClipboard'
   | 'tuiSettings'
   | 'profileDaemonAdmin'
-  | 'recordBackendExitTransition'
 >
-
-/**
- * M6 UX PR2 Step D: the ONE decision rule for the transient user-conversion
- * intent. Only a verified `daemon → direct` save made by a process that is
- * STILL running the daemon backend grants the exit-intent owner permission to
- * ASK at exit; a verified reverse save clears it. A same-value confirm, a
- * Direct-process save, or any other combination is `none` — it never fakes a
- * conversion the user did not make.
- * @param base - the authoritative Profile value BEFORE the write.
- * @param saved - the value the write committed.
- * @param backendKind - the CURRENT process backend ('remote' == daemon).
- */
-export function classifyBackendExitTransition(
-  base: 'direct' | 'daemon',
-  saved: 'direct' | 'daemon',
-  backendKind: 'direct' | 'remote',
-): 'daemon-to-direct' | 'clear' | 'none' {
-  if (base === 'daemon' && saved === 'direct' && backendKind === 'remote') return 'daemon-to-direct'
-  if (base === 'direct' && saved === 'daemon') return 'clear'
-  return 'none'
-}
 
 /** The R1 candidate identities, in their FROZEN order: the raw values the
  *  document stores and the commit sends. The labels are the same lowercase
@@ -242,7 +214,6 @@ export interface SettingsCommandDeps {
 
 export interface SettingsCommandRegistrars {
   registerSettings(): void
-  openBackendOnboarding(): void
   registerFooter(): void
   registerDisplay(): void
   registerFocus(): void
@@ -1170,7 +1141,6 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
     // second persistence authority — it is the navigation action the stored
     // preference already implies, released with the workspace.
     let verifiedFullscreenIntent: 'on' | 'off' | undefined
-    let continueOnboarding: { stage: BackendOnboardingStage; scope: ReturnType<SettingsCommandRunner['captureSessionScope']> } | undefined
     // R8-E PR-4: ONE per-open extension Config refresh, started only after the
     // workspace lease exists and re-entered on the explicit Refresh key. A late
     // settlement from a closed/superseded open never repaints a newer page.
@@ -1222,11 +1192,6 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
         },
         daemonSetup,
         ...(runDaemonSetup === undefined ? {} : { onDaemonSetupConfirm: runDaemonSetup }),
-        onContinueOnboarding: stage => {
-          if (activeSettingsWorkspace?.token !== token || !onboardingCurrent(stage)) return false
-          continueOnboarding = { stage, scope: runner.captureSessionScope() }
-          return true
-        },
         createModelsPage,
         createAccountPage,
         createHostNumericSettingsPage: (kind, done, onAuthoritativeChange, entry) => {
@@ -1534,8 +1499,6 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
           // in-flight read are released exactly once.
           aboutController?.dispose()
           aboutController = undefined
-          const continuation = continueOnboarding
-          continueOnboarding = undefined
           // C2-R2: apply the last VERIFIED Fullscreen choice only on a real user
           // exit of the workspace that owned it, and only when the stored
           // preference still reads exactly that target. Everything else (a
@@ -1557,9 +1520,6 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
                 app.setFullscreen(target === 'on', { persistPreference: false, onlyWhenIdle: true })
               }
             }
-          }
-          if (continuation !== undefined && runner.isSessionScopeCurrent(continuation.scope)) {
-            openOnboarding(continuation.stage, false)
           }
         },
       },
@@ -1634,7 +1594,12 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
    * definitions during a downgrade or a fail-soft read. */
   function withUserFooterCustomItems(doc: TuiSettingsDoc, config: ConfigPort): TuiSettingsDoc {
     const raw = config.footerCustomItems.rawForPersistence()
-    if (raw.kind === 'unavailable') throw new Error('custom footer definitions unavailable; settings write aborted')
+    if (raw.kind === 'unavailable') {
+      throw Object.assign(
+        new Error('custom footer definitions unavailable; settings write aborted'),
+        { code: SETTINGS_WRITE_NOT_DISPATCHED_CODE },
+      )
+    }
     return { ...doc, footerCustomItems: raw.value }
   }
 
@@ -1914,7 +1879,7 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
    * `[current]` lights up only on an exact raw match.
    */
   const persistedOnlyEditOf = (
-    field: 'busy-enter' | 'fullscreen' | 'local-shell-sandbox' | 'footer-mode',
+    field: 'progress-updates' | 'response-style' | 'git-attribution' | 'busy-enter' | 'fullscreen' | 'local-shell-sandbox' | 'footer-mode',
     candidates: readonly string[],
     raw: string | undefined,
     readable: boolean,
@@ -2291,282 +2256,6 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
     return { outcome: 'verified', verifiedValue: expected ? 'On' : 'Off' }
   }
 
-  /**
-   * The profile-owned startup backend (`tui-startup.backend`). It is a NEXT
-   * cold-launch fact only: this row never reports or switches the CURRENT
-   * process's backend, and committing it never spawns or stops a Host. An
-   * explicit `DSH_PI_TUI_BACKEND` override is a separate LAUNCH fact shown
-   * read-only; it is never written into the persisted value.
-   */
-  const backendStartupSummaryOf = (state: BackendStartupPreferenceState | undefined): string => {
-    if (state === undefined) return 'Unavailable'
-    const label = state.backend === 'daemon' ? 'Daemon' : 'Direct'
-    return state.userOverridden ? label : `${label} (inherited/default)`
-  }
-
-  const onboardingStageOf = (state: BackendStartupPreferenceState | undefined): BackendOnboardingStage | undefined => {
-    const admin = runner.profileDaemonAdmin
-    if (runner.backendLaunchSource !== 'profile' || admin === undefined
-      || (admin.platform !== 'linux' && admin.platform !== 'darwin' && admin.platform !== 'win32')
-      || runner.config.configReadiness() !== 'ready' || state?.generation === undefined) return undefined
-    const actual = runner.backendKind === 'direct' ? 'direct' : 'daemon'
-    if (state.backend !== actual) return undefined
-    const authority = { revision: state.revision, generation: state.generation }
-    if (state.onboarding === 'pending') {
-      if (actual === 'daemon' && state.userDaemon === true) return undefined
-      return { ...authority, kind: actual === 'direct' ? 'runtime-direct' : 'runtime-daemon' }
-    }
-    if (state.onboarding === 'backend-confirmed' && actual === 'daemon') return { ...authority, kind: 'service' }
-    return undefined
-  }
-
-  const onboardingCurrent = (stage: BackendOnboardingStage): boolean => {
-    const now = onboardingStageOf(runner.config.backendStartupPreference.read())
-    return now?.kind === stage.kind && now.revision === stage.revision && now.generation === stage.generation
-  }
-
-  const commitOnboarding = async (capture: BackendOnboardingStage, intent: OnboardingIntent): Promise<
-    | { outcome: 'verified'; saved: BackendStartupPreferenceState; migration: boolean }
-    | { outcome: 'not-saved' | 'indeterminate' | 'unverified'; reason?: string }
-  > => {
-    const base = runner.config.backendStartupPreference.read()
-    const stage = onboardingStageOf(base)
-    if (base === undefined || stage === undefined || stage.kind !== capture.kind
-      || stage.revision !== capture.revision || stage.generation !== capture.generation
-      || (stage.kind === 'service' ? intent.kind !== 'daemon-choice-complete'
-        : stage.kind === 'runtime-direct' ? intent.kind !== 'keep-direct' && !(intent.kind === 'backend' && intent.backend === 'daemon')
-          : intent.kind !== 'backend')) {
-      return { outcome: 'not-saved', reason: 'The Profile choice is no longer current. Refresh and choose again.' }
-    }
-    const backend = intent.kind === 'backend' ? intent.backend : base.backend
-    const progress = onboardingProgressForIntent(intent)
-    let outcome: SectionMutationOutcome
-    try {
-      outcome = await runner.config.backendStartupPreference.confirmOnboarding(intent, stage.revision, stage.generation)
-    } catch (error) {
-      return { outcome: 'indeterminate', reason: safeErrorMessage(error) }
-    }
-    if (outcome.kind !== 'accepted') return { outcome: outcome.kind === 'outcome-unconfirmed' ? 'indeterminate' : 'not-saved', reason: outcome.reason }
-    let saved: BackendStartupPreferenceState | undefined
-    try { saved = await runner.config.backendStartupPreference.readFresh() }
-    catch (error) { return { outcome: 'unverified', reason: safeErrorMessage(error) } }
-    if (runner.config.configReadiness() !== 'ready' || saved?.generation !== stage.generation
-      || saved.backend !== backend || saved.onboarding !== progress) {
-      return { outcome: 'unverified', reason: 'Could not verify the saved backend and onboarding choice with the original Host.' }
-    }
-    const transition = classifyBackendExitTransition(base.backend, backend, runner.backendKind)
-    if (transition !== 'none') runner.recordBackendExitTransition?.(transition === 'clear' ? undefined : transition)
-    return { outcome: 'verified', saved, migration: backend !== base.backend }
-  }
-
-  const openOnboarding = (stage: BackendOnboardingStage, automatic: boolean): void => {
-    if (runner.signal.aborted || app === undefined || 'reason' in daemonSetup || runDaemonSetup === undefined
-      || !onboardingCurrent(stage)) return
-    const handle = app.openBackendOnboarding({
-      stage,
-      setup: daemonSetup,
-      install: (capture, choice, settle) => {
-        if (!handle?.isCurrent() || !onboardingCurrent(capture) || runner.signal.aborted) {
-          settle([], 'Could not save: the Profile choice is no longer current. Refresh and choose again.')
-          return
-        }
-        runDaemonSetup(choice, settle)
-      },
-      save: (capture, intent, settle) => {
-        if (!handle?.isCurrent() || runner.signal.aborted) return
-        const scope = runner.captureSessionScope()
-        runOwned('backend onboarding save', () => commitOnboarding(capture, intent), {
-          diag: runner.diag,
-          sessionId: () => runner.currentSessionId,
-          onResult: result => {
-            if (!handle.isCurrent() || runner.signal.aborted || !runner.isSessionScopeCurrent(scope)) return
-            if (result.outcome !== 'verified') {
-              const prefix = result.outcome === 'not-saved' ? 'Could not save.' : 'Could not confirm save. The choice may have been saved.'
-              settle({ kind: 'failed', reason: `${prefix} ${result.reason ?? 'Refresh and check.'}` })
-              return
-            }
-            const next = onboardingStageOf(result.saved)
-            if (!result.migration && next?.kind === 'service' && onboardingCurrent(next)) {
-              settle({ kind: 'service', stage: next })
-              return
-            }
-            handle.close()
-            if (!result.migration || !app.canOpenBackendOnboarding(false) || runner.signal.aborted
-              || !runner.isSessionScopeCurrent(scope)) return
-            const state = runner.config.backendStartupPreference.read()
-            const expected = result.saved
-            if (runner.config.configReadiness() === 'ready' && state?.generation === expected.generation
-              && state?.revision === expected.revision && state?.backend === expected.backend
-              && state?.onboarding === expected.onboarding) runner.requestExit('backend-migration')
-          },
-          onError: error => {
-            if (handle.isCurrent()) settle({ kind: 'failed', reason: `Could not confirm save. The choice may have been saved. ${safeErrorMessage(error)}` })
-          },
-        })
-      },
-    }, automatic)
-  }
-
-  /** The read-only environment-override fact for the Detail: the `DSH_PI_TUI_BACKEND`
-   *  value a cold launch would really consume. It is NEVER part of the persisted
-   *  preference and NEVER editable. An invalid value is still reported (it is a
-   *  real launch fact), so the row never hides an illegal environment override. */
-  const backendLaunchOverrideOf = (): string | undefined => {
-    const raw = process.env.DSH_PI_TUI_BACKEND
-    if (raw !== undefined) {
-      if (raw === 'direct' || raw === 'daemon') return `Current launch: ${raw} (environment override)`
-      return `Current launch: invalid value ${JSON.stringify(raw)} (environment override)`
-    }
-    // A daemon Client is launched with DSH_PI_TUI_BACKEND cleared from its own
-    // environment (it must never recurse into backend selection); the read-only
-    // launch source rides SPLIT_PROCESS_CLIENT_LAUNCH_BACKEND instead. Only an
-    // `env`-sourced value is an environment override; a `profile`-sourced value
-    // is the persisted preference itself and shows no override.
-    const internal = process.env.SPLIT_PROCESS_CLIENT_LAUNCH_BACKEND
-    if (internal !== undefined) {
-      try {
-        const parsed = JSON.parse(internal) as { value?: unknown; source?: unknown }
-        if (parsed.source === 'env' && (parsed.value === 'direct' || parsed.value === 'daemon')) {
-          return `Current launch: ${parsed.value} (environment override)`
-        }
-      } catch {
-        // An unreadable internal fact is not a launch override.
-      }
-    }
-    return undefined
-  }
-
-  const backendStartupEditOf = (
-    state: BackendStartupPreferenceState | undefined,
-    readiness: 'ready' | 'stale' | 'unavailable',
-  ): SettingsWorkspaceEdit => {
-    const editable = state !== undefined && readiness === 'ready' && state.generation !== undefined
-    const launchOverride = backendLaunchOverrideOf()
-    return {
-      field: 'startup-backend',
-      primary: 'persisted',
-      ...(state === undefined ? {} : { revision: state.revision }),
-      ...(state === undefined || state.generation === undefined ? {} : { generation: state.generation }),
-      options: editable
-        ? [
-            { value: 'Direct', label: 'Direct', available: true, current: state.backend === 'direct' },
-            { value: 'Daemon', label: 'Daemon', available: true, current: state.backend === 'daemon' },
-          ]
-        : [],
-      // The live effect statement: the preference applies to the NEXT cold
-      // launch and leaves the running TUI/Host exactly as it is.
-      runtime: 'Applies on next launch; current TUI/Host remains unchanged',
-      ...(launchOverride === undefined ? {} : { runtimeEffect: launchOverride }),
-      persisted: backendStartupSummaryOf(state),
-      // A non-verified outcome requires a fresh explicit Change -> Confirm;
-      // Retry must not re-dispatch a Host decision whose authority may have
-      // been replaced.
-      retryable: false,
-    }
-  }
-
-  const backendStartupFreshnessOf = (
-    state: BackendStartupPreferenceState | undefined,
-    readiness: 'ready' | 'stale' | 'unavailable',
-  ): SettingsWorkspaceFreshness => state === undefined
-    ? 'unavailable'
-    : readiness === 'ready' ? 'ready' : 'last-known'
-
-  /** A candidate identity ('Direct'/'Daemon') as the public backend value. */
-  const backendStartupValueOf = (value: string): PublicBackendValue | undefined =>
-    value === 'Direct' ? 'direct' : value === 'Daemon' ? 'daemon' : undefined
-
-  /** The authoritative re-read of the committed PREFERENCE (never the current
-   *  process's backend, which this row does not own). `Verified` requires a
-   *  CURRENT same-generation readback carrying the requested value; an accepted
-   *  write this read cannot attribute is `unverified`. */
-  const verifyCommittedBackendStartup = (
-    expected: PublicBackendValue,
-    generation: object,
-  ): SettingsWorkspaceCommitOutcome => {
-    const readiness = runner.config.configReadiness()
-    if (readiness !== 'ready') {
-      return { outcome: 'unverified', reason: `The configuration is ${readiness}; the save could not be checked.` }
-    }
-    const state = runner.config.backendStartupPreference.read()
-    if (state === undefined || state.generation === undefined || !Object.is(state.generation, generation)) {
-      return { outcome: 'unverified', reason: 'Could not check the original Host after saving.' }
-    }
-    if (state.backend !== expected) {
-      return {
-        outcome: 'unverified',
-        reason: `The Host now reads ${state.backend === 'daemon' ? 'Daemon' : 'Direct'}.`,
-      }
-    }
-    return { outcome: 'verified', verifiedValue: expected === 'daemon' ? 'Daemon' : 'Direct' }
-  }
-
-  /** Commit the next-launch backend through the official revision- and
-   *  generation-checked settings write. It never spawns/stops a Host or
-   *  switches the current TUI. */
-  const commitBackendStartup = async (
-    value: string,
-    revision: number | undefined,
-    generation: object | undefined,
-  ): Promise<SettingsWorkspaceCommitOutcome> => {
-    const backend = backendStartupValueOf(value)
-    if (backend === undefined) {
-      return { outcome: 'not-saved', reason: `"${value}" is not a startup backend candidate` }
-    }
-    if (revision === undefined) {
-      return { outcome: 'not-saved', reason: 'the Host setting exposed no revision this choice could be based on' }
-    }
-    if (generation === undefined) {
-      return { outcome: 'not-saved', reason: 'the Host setting exposed no current authority generation this choice could be based on' }
-    }
-    const readiness = runner.config.configReadiness()
-    if (readiness !== 'ready') {
-      return { outcome: 'not-saved', reason: `the configuration is ${readiness}; the startup backend was not changed` }
-    }
-    const base = runner.config.backendStartupPreference.read()
-    if (base === undefined) {
-      return { outcome: 'not-saved', reason: 'the Host startup backend preference is unavailable; nothing was changed' }
-    }
-    if (base.generation === undefined || !Object.is(base.generation, generation) || base.revision !== revision) {
-      return { outcome: 'not-saved', reason: 'the Host settings authority changed since this choice was read; nothing was changed' }
-    }
-    let outcome: SectionMutationOutcome
-    try {
-      outcome = await runner.config.backendStartupPreference.setBackend(backend, revision, generation)
-    } catch (error) {
-      return { outcome: 'indeterminate', reason: safeErrorMessage(error) }
-    }
-    switch (outcome.kind) {
-      case 'accepted': break
-      case 'rejected': return { outcome: 'not-saved', reason: outcome.reason }
-      case 'conflict': return { outcome: 'not-saved', reason: outcome.reason }
-      case 'outcome-unconfirmed': return { outcome: 'indeterminate', reason: outcome.reason }
-    }
-    const verified = verifyCommittedBackendStartup(backend, generation)
-    if (verified.outcome !== 'verified') return verified
-    // M6 UX PR2 Step D: record the ONE process-lifetime transient
-    // user-conversion intent. Only a verified transition made by THIS Client
-    // from the value the decision was read at matters; an unproven or
-    // same-value save never touches it.
-    const transition = classifyBackendExitTransition(base.backend, backend, runner.backendKind)
-    if (runner.recordBackendExitTransition !== undefined && transition !== 'none') {
-      runner.recordBackendExitTransition(transition === 'clear' ? undefined : 'daemon-to-direct')
-    }
-    // M6 UX PR2: the ONE verified-transition follow-up. Only a NEW value that
-    // the official same-generation readback confirmed (direct → daemon) may
-    // offer the optional service install in the SAME lease; a same-value
-    // confirm, a failed write or a Daemon→Direct save never does. `installable`
-    // folds the platform and the proven local Profile capability into one fact
-    // the panel presents; the command layer keeps the install task's only owner.
-    if (base.backend === 'direct' && backend === 'daemon') {
-      return {
-        ...verified,
-        followUp: { kind: 'daemon-setup' },
-      }
-    }
-    return verified
-  }
-
   /** The TUI-settings-document writers. Deliberately NARROWER than
    *  {@link SettingsWorkspaceWritableField}: the Host visual-tools switch and
    *  the two runtime-only disclosure fields have no document field at all, so
@@ -2669,51 +2358,53 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
       // unverified (the plan's `Commit accepted · verification unavailable`).
       return { outcome: 'unverified', reason: readback.reason }
     }
-    // The write returned success and the authority READABLY disagrees: the value is
-    // not stored, so this is a failure — never "verification unavailable", which
-    // would claim the readback could not be performed.
+    // The write returned success and the authority READABLY disagrees: state
+    // that the current document value does not match without claiming the
+    // accepted mutation was refused or rolling back Client-local apply-first.
     return {
-      outcome: 'not-saved',
-      reason: `the write reported success, but the authoritative document reads ${readback.actual === undefined || readback.actual === '' ? 'no value' : readback.actual}`,
+      outcome: 'unverified',
+      reason: `the write reported success, but the authoritative document currently reads ${readback.actual === undefined || readback.actual === '' ? 'no value' : readback.actual}`,
     }
   }
 
   /**
-   * Classify a replace() REJECTION. A failed write is not proof of a refusal: the
-   * official Remote service applies the edit and then performs its own post-write
-   * describe, reporting a failure of that read as an error even though the write
-   * committed — and the Direct backend's failure is a real conflict. The authority is
-   * therefore re-read (the Remote adapter re-reads it on the failed RPC itself):
-   *  - a current authority still carrying the value this request started from (the
-   *    BASE) REFUTES it (`not-saved`),
-   *  - a current authority carrying a THIRD value (neither the base nor the requested
-   *    one) shows that someone else wrote in between, so this request's outcome cannot
-   *    be attributed (`indeterminate`),
-   *  - a current authority already carrying the requested value proves only that the
-   *    value is in place — an external writer may have set it before this request was
-   *    refused — so neither acceptance nor refusal is attributed to THIS commit
-   *    (`indeterminate`), and the same holds when the authority cannot be read.
-   * Never a `Saved`, and never an acceptance/refusal claim the Client cannot support.
+   * Classify a replace() rejection using causal write-path facts (P13):
+   * - proven not-dispatched locally (`settings/write-not-dispatched`) or proven
+   *   pre-mutation Host refusal (`settings/conflict`, Gateway pre-invocation
+   *   codes) -> `not-saved`;
+   * - any other dispatched failure -> `indeterminate` (Outcome unknown),
+   *   regardless of whether a subsequent readback happens to match the base
+   *   value (ABA concurrent writes can return the document to base after this
+   *   request actually committed).
    */
   const classifyRejectedWrite = (
     field: TuiSettingsField,
     expected: string,
-    base: string | undefined,
-    failureReason: string,
+    error: unknown,
     prefix: string,
   ): SettingsWorkspaceCommitOutcome => {
-    const readback = readCommittedField(field, expected)
-    if (readback.kind === 'differs') {
-      if (readback.actual === base) return { outcome: 'not-saved', reason: `${prefix}${failureReason}` }
-      return {
-        outcome: 'indeterminate',
-        reason: `${prefix}${failureReason}; the authority no longer reads the value this request started from either, so its outcome cannot be attributed`,
-      }
+    const failureReason = safeErrorMessage(error)
+    const code = typeof error === 'object' && error !== null && 'code' in error
+      ? (error as { code?: unknown }).code
+      : undefined
+    if (
+      code === SETTINGS_WRITE_NOT_DISPATCHED_CODE
+      || code === 'settings/conflict'
+      || (typeof code === 'string' && GATEWAY_PRE_INVOCATION_CODES.has(code))
+    ) {
+      return { outcome: 'not-saved', reason: `${prefix}${failureReason}` }
     }
+    const readback = readCommittedField(field, expected)
     if (readback.kind === 'agrees') {
       return {
         outcome: 'indeterminate',
-        reason: `${prefix}${failureReason}; the authority already reads ${expected}, so this request was either refused after that write or committed and not confirmed`,
+        reason: `${prefix}${failureReason}; the authority currently reads ${expected}, so this request's outcome cannot be confirmed`,
+      }
+    }
+    if (readback.kind === 'differs') {
+      return {
+        outcome: 'indeterminate',
+        reason: `${prefix}${failureReason}; the authority currently reads ${readback.actual === undefined || readback.actual === '' ? 'no value' : readback.actual}, so this request's outcome cannot be confirmed`,
       }
     }
     return { outcome: 'indeterminate', reason: `${prefix}${failureReason}; ${readback.reason}` }
@@ -2761,7 +2452,6 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
         case 'visual-tools': return commitVisualTools(request.value, request.revision, request.generation)
         case 'web-autostart': return commitWebAutostart(request.value, request.revision, request.generation)
         case 'session-log-upload': return commitSessionLogUpload(request.value, request.revision, request.generation)
-        case 'startup-backend': return commitBackendStartup(request.value, request.revision, request.generation)
         case 'acp-autostart': return commitAcpAutostart(request.value, request.revision, request.generation)
         case 'display-preset': return commitDisplayPreset(request.value)
         case 'theme': return commitTheme(request.value)
@@ -2999,27 +2689,9 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
     if (!isCandidateOf(value, PROGRESS_UPDATES_CANDIDATES)) {
       return { outcome: 'not-saved', reason: `"${value}" is not a progress updates candidate` }
     }
-    const settings = runner.tuiSettings
-    const base = persistedValueOf('progress-updates')
-    // The ONE shared prompt-state object the registered SystemPrompt provider
-    // reads on its next step: no section is re-registered and no second state
-    // is created.
-    runner.progressUpdatesState.mode = parseProgressUpdates(value)
-    // The Detail's `Runtime` fact is a PULL projection of this same object: a
-    // pending commit must show the cadence that already took effect, while
-    // `Persisted` keeps reporting the stored value.
-    app.refreshSettingsWorkspaceRuntimeFacts()
-    if (settings === undefined) {
-      return {
-        outcome: 'not-saved',
-        reason: 'the progress updates cadence is applied locally, but no authoritative TUI settings document is available to store it',
-      }
-    }
-    return commitAppliedTuiField({
-      settings,
+    return commitPersistedOnlyField({
       field: 'progress-updates',
       value,
-      base,
       document: doc => ({ ...doc, progressUpdates: value }),
       localNoun: 'the progress updates cadence',
     })
@@ -3029,24 +2701,9 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
     if (!isCandidateOf(value, RESPONSE_STYLE_CANDIDATES)) {
       return { outcome: 'not-saved', reason: `"${value}" is not a response style candidate` }
     }
-    const settings = runner.tuiSettings
-    const base = persistedValueOf('response-style')
-    // The ONE shared prompt-state object, exactly like progress updates and
-    // deliberately independent of it.
-    runner.responseStyleState.style = parseResponseStyle(value)
-    // Same rule as progress updates: the live axis reaches the pending row now.
-    app.refreshSettingsWorkspaceRuntimeFacts()
-    if (settings === undefined) {
-      return {
-        outcome: 'not-saved',
-        reason: 'the response style is applied locally, but no authoritative TUI settings document is available to store it',
-      }
-    }
-    return commitAppliedTuiField({
-      settings,
+    return commitPersistedOnlyField({
       field: 'response-style',
       value,
-      base,
       document: doc => ({ ...doc, responseStyle: value }),
       localNoun: 'the response style',
     })
@@ -3088,8 +2745,7 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
       return classifyRejectedWrite(
         spec.field,
         spec.value,
-        spec.base,
-        safeErrorMessage(error),
+        error,
         `${spec.localNoun} is applied locally, but storing it failed: `,
       )
     }
@@ -3120,12 +2776,8 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
     if (readiness !== 'ready') {
       return { outcome: 'not-saved', reason: `the configuration is ${readiness}; ${spec.localNoun} was not stored` }
     }
-    // A persist-first field has NO runtime half to fall back on: the write is
-    // only allowed against a document that can really be read NOW, and the
-    // current value is the base a rejection is attributed from.
-    let base: string | undefined
     try {
-      base = readDocumentField(settings.get(), spec.field)
+      readDocumentField(settings.get(), spec.field)
     } catch (error) {
       return {
         outcome: 'not-saved',
@@ -3142,8 +2794,7 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
       return classifyRejectedWrite(
         spec.field,
         spec.value,
-        base,
-        safeErrorMessage(error),
+        error,
         `storing ${spec.localNoun} failed: `,
       )
     }
@@ -3163,24 +2814,9 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
     if (!isCandidateOf(value, GIT_ATTRIBUTION_CANDIDATES)) {
       return { outcome: 'not-saved', reason: `"${value}" is not a Git attribution candidate` }
     }
-    const settings = runner.tuiSettings
-    const base = persistedValueOf('git-attribution')
-    // The ONE state the registered `tui:git-attribution` SystemPrompt section
-    // reads on its next assembly: no section is re-registered and no second
-    // state is created.
-    runner.gitAttributionState.mode = parseGitAttributionMode(value)
-    app.refreshSettingsWorkspaceRuntimeFacts()
-    if (settings === undefined) {
-      return {
-        outcome: 'not-saved',
-        reason: 'the Git attribution guidance is applied locally, but no authoritative TUI settings document is available to store it',
-      }
-    }
-    return commitAppliedTuiField({
-      settings,
+    return commitPersistedOnlyField({
       field: 'git-attribution',
       value,
-      base,
       document: doc => ({ ...doc, gitAttribution: value }),
       localNoun: 'the Git attribution guidance',
     })
@@ -3392,7 +3028,12 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
         : doc.footerLayout
       : doc.footerLayout
     const raw = runner.config.footerCustomItems.rawForPersistence()
-    if (raw.kind === 'unavailable') throw new Error('custom footer definitions unavailable; settings write aborted')
+    if (raw.kind === 'unavailable') {
+      throw Object.assign(
+        new Error('custom footer definitions unavailable; settings write aborted'),
+        { code: SETTINGS_WRITE_NOT_DISPATCHED_CODE },
+      )
+    }
     await settings.replace({
       ...doc,
       footer: value,
@@ -3464,7 +3105,7 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
     try {
       next = await writeFooterModeDocument(value, settings)
     } catch (error) {
-      return classifyRejectedWrite('footer-mode', value, base, safeErrorMessage(error), 'storing the footer mode failed: ')
+      return classifyRejectedWrite('footer-mode', value, error, 'storing the footer mode failed: ')
     }
     if (app.isDisposed()) {
       return { outcome: 'unverified', reason: 'the footer mode was stored, but the surface was disposed before it could be applied' }
@@ -3668,8 +3309,7 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
       return classifyRejectedWrite(
         'display-preset',
         value,
-        base,
-        safeErrorMessage(error),
+        error,
         'the display preset is applied locally, but storing it failed: ',
       )
     }
@@ -3739,7 +3379,7 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
     } catch (error) {
       // The plan's failure wording is `Not saved · <the actual failure>`; a theme is a
       // Host-persisted preference with no separate local fact to name.
-      return classifyRejectedWrite('theme', value, base, safeErrorMessage(error), '')
+      return classifyRejectedWrite('theme', value, error, '')
     }
     return verifyCommittedField('theme', value)
   }
@@ -3862,11 +3502,10 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
     // normalization (`iconStyleOf`) is what puts a legal value into the app.
     const runtimeIcon = app.currentIconStyle()
     const expand = app.isTranscriptDetailExpanded() ? 'expanded' : 'collapsed'
-    const runtimeProgress = runner.progressUpdatesState.mode
-    const runtimeResponse = runner.responseStyleState.style
-    // C2-R2: the SIX apply-first live owners, read from the same authorities
-    // their writers mutate. The document's raw value stays a SEPARATE fact.
-    const runtimeGitAttribution = runner.gitAttributionState.mode
+    const storedProgressUpdates = storedCandidateFactOf(doc?.progressUpdates, doc !== undefined, PROGRESS_UPDATES_CANDIDATES, 'unknown — document unavailable')
+    const storedResponseStyle = storedCandidateFactOf(doc?.responseStyle, doc !== undefined, RESPONSE_STYLE_CANDIDATES, 'unknown — document unavailable')
+    const storedGitAttribution = storedCandidateFactOf(doc?.gitAttribution, doc !== undefined, GIT_ATTRIBUTION_CANDIDATES, 'unknown — document unavailable')
+    const hostPromptRuntimeNote = 'Host reads this preference on eligible prompt assembly'
     const runtimeHomeEnd = homeEndLiveModeOf()
     const runtimeNotificationMode = runner.currentNotificationMode()
     const runtimeNotificationMethod = runner.currentNotificationMethod()
@@ -3936,11 +3575,6 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
     // the shipped default.
     const visualTools = runner.config.visualTools.read()
     const visualToolsFreshness = visualToolsFreshnessOf(visualTools, configReadiness)
-    // The startup backend selection has its OWN authority (the `tui-startup`
-    // Config section), read on this same snapshot: an unavailable or illegal
-    // Profile value is never presented as the shipped `direct` default.
-    const backendStartup = runner.config.backendStartupPreference.read()
-    const backendStartupFreshness = backendStartupFreshnessOf(backendStartup, configReadiness)
     // FR5-B: the official Agent-loop, active-shell and session-log sections.
     // Each read reports its own unavailable/unreadable state; no schema default
     // is ever substituted for a failed read.
@@ -4244,43 +3878,41 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
           edit: disclosureEditOf('thinking', thinking),
         },
         {
-          // R1: apply-first + persisted. The live cadence is read from the ONE
-          // shared prompt-state object the Agent's prompt provider reads.
           id: 'progress-updates',
           category: 'conversation',
           label: 'Progress updates',
-          summary: runtimeProgress,
-          value: runtimeProgress,
-          scope: 'Client runtime · optional TUI preference persistence',
-          freshness: 'runtime',
+          summary: storedProgressUpdates,
+          ...doc === undefined || doc.progressUpdates === undefined ? {} : { value: doc.progressUpdates },
+          scope: 'Host profile preference · read on eligible prompt assembly',
+          freshness: configuredFreshness,
           description: 'How often the agent narrates its work: Off (no progress narration), Milestones (one update per completed phase), '
-            + 'or Frequent (updates as meaningful findings settle). Focus suppresses the effective narration without changing the selected cadence.',
-          edit: persistedPreferenceEditOf(
+            + 'or Frequent (updates as meaningful findings settle). Stored in the canonical Host preferences; Focus suppresses the effective narration without changing the selected cadence.',
+          edit: persistedOnlyEditOf(
             'progress-updates',
-            runtimeProgress,
             PROGRESS_UPDATES_CANDIDATES,
-            progressRaw,
+            doc?.progressUpdates,
             doc !== undefined,
+            hostPromptRuntimeNote,
+            storedProgressUpdates,
           ),
         },
         {
-          // R1: apply-first + persisted. Independent of progress updates: this
-          // axis shapes the visible answer, not the work narration.
           id: 'response-style',
           category: 'conversation',
           label: 'Response style',
-          summary: runtimeResponse,
-          value: runtimeResponse,
-          scope: 'Client runtime · optional TUI preference persistence',
-          freshness: 'runtime',
+          summary: storedResponseStyle,
+          ...doc === undefined || doc.responseStyle === undefined ? {} : { value: doc.responseStyle },
+          scope: 'Host profile preference · read on eligible prompt assembly',
+          freshness: configuredFreshness,
           description: 'The density and explanation depth of visible answers: Default, Concise (result-first, no filler), '
-            + 'or Explanatory (rationale, constraints and tradeoffs). Independent of Progress updates.',
-          edit: persistedPreferenceEditOf(
+            + 'or Explanatory (rationale, constraints and tradeoffs). Stored in the canonical Host preferences; independent of Progress updates.',
+          edit: persistedOnlyEditOf(
             'response-style',
-            runtimeResponse,
             RESPONSE_STYLE_CANDIDATES,
-            responseRaw,
+            doc?.responseStyle,
             doc !== undefined,
+            hostPromptRuntimeNote,
+            storedResponseStyle,
           ),
         },
         {
@@ -4308,24 +3940,23 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
           ),
         },
         {
-          // C2-R2: APPLY-FIRST. The ONE `gitAttributionState` object the
-          // registered `tui:git-attribution` SystemPrompt section reads.
           id: 'git-attribution',
           category: 'conversation',
           label: 'Git attribution',
-          summary: runtimeGitAttribution,
-          value: runtimeGitAttribution,
-          scope: 'Client runtime · optional TUI preference persistence',
-          freshness: 'runtime',
+          summary: storedGitAttribution,
+          ...doc === undefined || doc.gitAttribution === undefined ? {} : { value: doc.gitAttribution },
+          scope: 'Host profile preference · read on eligible prompt assembly',
+          freshness: configuredFreshness,
           description: 'Prompt guidance for Git commits the Agent creates: Off, Product (the official Co-Authored-By trailer), '
-            + 'or Product + model (also Assisted-By provider/model). Guidance only — no Git hooks and no automatic commit edits; '
+            + 'or Product + model (also Assisted-By provider/model). Stored in the canonical Host preferences; guidance only — no Git hooks and no automatic commit edits; '
             + 'presets with a complete persona (minimal) receive no TUI prompt guidance.',
-          edit: persistedPreferenceEditOf(
+          edit: persistedOnlyEditOf(
             'git-attribution',
-            runtimeGitAttribution,
             GIT_ATTRIBUTION_CANDIDATES,
             doc?.gitAttribution,
             doc !== undefined,
+            hostPromptRuntimeNote,
+            storedGitAttribution,
           ),
         },
         {
@@ -4561,23 +4192,14 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
           specialist: 'shell-execution-settings',
         },
         {
-          // M6-2A A5: the NEXT cold-launch backend selection. A Host profile
-          // setting, not the current process backend: saving it never switches
-          // the running TUI/Host. An explicit DSH_PI_TUI_BACKEND override is a
-          // separate, read-only launch fact reported in the Detail.
           id: 'startup-backend',
           category: 'general',
-          label: 'Backend',
-          summary: backendStartupSummaryOf(backendStartup),
-          scope: 'DSH Host profile · next cold launch',
-          freshness: backendStartupFreshness,
-          description: 'Which backend a new launch runs: Direct runs the in-process TUI; Daemon launches one '
-            + 'foreground Client against a local Host. Applies to the next launch only; the current TUI/Host is not changed. '
-            + 'An explicit DSH_PI_TUI_BACKEND environment value overrides this for that launch and is shown read-only.'
-            + (backendStartup !== undefined && backendStartup.onboarding === undefined
-              ? ' Onboarding progress is unavailable; restart the Host when idle to use the installed version, then reopen Settings. Ordinary Backend and Daemon Setup remain available.' : ''),
-          edit: backendStartupEditOf(backendStartup, configReadiness),
-          onboarding: onboardingStageOf(backendStartup),
+          label: 'Daemon setup',
+          summary: 'reason' in daemonSetup ? 'Unavailable' : 'Install / enable OS service',
+          scope: 'Local OS service · optional login startup',
+          freshness: 'runtime',
+          description: 'Install or enable an optional OS service definition (systemd, launchd or Windows login task) for this Profile daemon Host. '
+            + 'Running the daemon TUI does not require an OS service; setup never starts, stops or migrates the current Host.',
         },
         {
           // PR-A: the ONE Web UI row. It is a NAVIGATION row whose page owns
@@ -4830,7 +4452,12 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
             // Re-read the detached USER value at the commit point so queued saves
             // do not erase intervening future data.
             const raw = runner.config.footerCustomItems.rawForPersistence()
-            if (raw.kind === 'unavailable') throw new Error('custom footer definitions unavailable; settings write aborted')
+            if (raw.kind === 'unavailable') {
+      throw Object.assign(
+        new Error('custom footer definitions unavailable; settings write aborted'),
+        { code: SETTINGS_WRITE_NOT_DISPATCHED_CODE },
+      )
+    }
             const persistedCustomItems = mergeFooterCustomItemsForSave(raw.value, savedCustomItems)
             await currentSettings.replace({
               ...currentSettings.get(),
@@ -5260,10 +4887,6 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
 
   return {
     registerSettings,
-    openBackendOnboarding: () => {
-      const stage = onboardingStageOf(runner.config.backendStartupPreference.read())
-      if (stage !== undefined) openOnboarding(stage, true)
-    },
     registerFooter,
     registerDisplay,
     registerFocus,

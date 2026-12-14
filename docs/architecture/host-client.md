@@ -1,20 +1,18 @@
-# Host/client architecture and Direct/Remote contract
+# Host/client architecture and Daemon contract
 
 This document owns the long-lived Host/Client boundary: locality, the semantic
-port contract, Direct/Remote equivalence, currentness/identity rules and the
-qualification tiers. `daemon` is the default public backend on the supported
-platforms; Direct remains explicitly selectable and the default elsewhere.
-The local split-process Host/Client link is supported on
-Linux, macOS and Windows (native x64, ordinary local fixed-NTFS paths), and one
-Host process plus zero or more Client processes
+port contract, currentness/identity rules and the qualification tiers.
+`daemon` is the sole public backend on the supported platforms (Linux, macOS
+and Windows native x64, ordinary local fixed-NTFS paths); the former in-process
+Direct runtime is retired. One Host process plus zero or more Client processes
 (`dist/local-host.mjs` / `dist/local-client.mjs`; the Host lifetime is
-independent of Client attachment) over an authenticated loopback HTTP/WebSocket
-carrier, entered through ONE lazy Client edge
+independent of Client attachment) communicate over an authenticated loopback
+HTTP/WebSocket carrier, entered through ONE lazy Client edge
 (`app/remote-process/local-client-entry.ts -> app/bootstrap.ts`) after
-the official PluginPackages resolution. The split transport is not a separate `remote` public backend, package export,
-bin or Session surface: `daemon` is selected through the official startup
-configuration and preserves the same semantic Host/Client contract. The former in-process composition is retired from
-`src/**` into a test-only carrier and composes no production graph.
+the official PluginPackages resolution. The split transport is not a separate
+`remote` public backend, package export, bin or Session surface. The former
+in-process composition is retired from `src/**` into a test-only carrier and
+composes no production graph.
 
 `@xmoon76/dsh-pi-tui/native-client` is the public headless Client entry for
 same-user programmatic consumers on Linux, macOS and Windows x64. It uses the same installed
@@ -108,8 +106,8 @@ database, state machine or transport.
 
 Host service resolution belongs to:
 
-- the Direct semantic adapters in `src/runtime/direct/**`;
-- the Direct runtime policy/facades in `src/app/direct/**`;
+- the Split Host feature/runtime modules in `src/app/host/**` and `src/app/remote-process/local-host-entry.ts`;
+- the Remote semantic adapters in `src/runtime/remote/**`;
 - the application composition root `src/app/bootstrap.ts`.
 
 `SessionWriter.prompt` carries one OPTIONAL acceptance notification

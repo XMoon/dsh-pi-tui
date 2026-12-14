@@ -42,8 +42,6 @@ function bare(classification: CommandLineClassification, name: string, pickers: 
 
 test('title feedback has exactly one selected owner per mounted composition', () => {
   for (const [pituiPresentation, backendKind, refusalOwner, successNotice] of [
-    [true, 'direct', 'handler', false],
-    [false, 'direct', 'result-card', false],
     [true, 'remote', 'submission-settlement', false],
     [false, 'remote', 'submission-settlement', true],
   ] as const) {

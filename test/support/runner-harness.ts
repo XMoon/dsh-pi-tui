@@ -5,10 +5,7 @@ import { MessageId } from '@deepseek-ai/dsh-llm'
 import { SESSION_FORMAT_VERSION, SessionSeq, type SessionEvent } from '@deepseek-ai/dsh-session'
 import { ProcessTerminal } from '@xmoon76/pi-tui'
 import { fakeAgentModel } from './agent-model-double.ts'
-import { apply as applyRunner, Config as TuiConfigSchema } from '../../src/index.ts'
-import { TUI_STARTUP_SERVICE } from '../../src/startup.ts'
 import type { VirtualTerminal } from './virtual-terminal.ts'
-import { provideFakeHostWorkspaceRegistry } from './workspace-registry.ts'
 
 /** Build a minimal event envelope for tests. The type parameter is widened
  * to any string so legacy v1 `assistant/chunk` events (absent from master's
@@ -551,60 +548,4 @@ export function installVirtualProcessTerminal(vt: VirtualTerminal): () => void {
       else Object.defineProperty(prototype, name, descriptor)
     }
   }
-}
-
-export async function mountRunner(
-  ctx: Context,
-  home: string,
-  harness: RunnerHarness,
-  startup: { sessionId?: string; presetId?: string; sessionLaunch?: unknown },
-  /** Plain plugin-config input; resolved through the exported schema so the
-   * live preference fields arrive as volatile references, exactly like a
-   * Loader-mounted row. `fullscreen` defaults to OFF to preserve the
-   * historical degraded-mount baseline these suites were written against
-   * (a settings-less mount used to resolve no document at all); tests that
-   * exercise the fullscreen surface pass it explicitly. */
-  config: Record<string, unknown> = {},
-  appExit: () => void = () => {},
-  /** Host Loader stand-in for the pre-mount readiness barrier. Defaults to an
-   * already-settled barrier; tests that exercise the startup-status behavior
-   * inject a controllable one to hold the barrier open. */
-  loader: { await(): Promise<unknown> } = { await: async () => {} },
-  /** Receives the RESOLVED volatile config references (the object the runner's
-   *  document reads through). A test that must move a persisted preference
-   *  without a Settings service uses this to reach the same reference the
-   *  consumer reads, instead of asserting on a copied value. */
-  onResolvedConfig?: (config: unknown) => void,
-  /** The Workspace registry stand-in, when a test must control the real
-   *  pre-publication await (the Direct Workspace `attachSession`). */
-  workspaceRegistry?: Parameters<typeof provideFakeHostWorkspaceRegistry>[1],
-) {
-  ctx.provide('appExit', appExit)
-  ctx.provide(TUI_STARTUP_SERVICE, { ...startup, shippedPresetRoot: home })
-  ctx.provide('sessionPersistence', harness.persistence as never)
-  ctx.provide('sessionQuery', harness.sessionQuery as never)
-  // WS-2: the official Host Workspace registry stand-in (the ONE authority the
-  // Direct lifecycle resolves before an ordinary create).
-  provideFakeHostWorkspaceRegistry(ctx, workspaceRegistry)
-  ctx.provide('agents', harness.agents as never)
-  ctx.provide('sessions', harness.sessions as never)
-  ctx.provide('agentDefaultModel', harness.defaultModel as never)
-  ctx.provide('llm', harness.llm as never)
-  ctx.provide('commands', harness.commands as never)
-  if (harness.subagents !== undefined) ctx.provide('subagents', harness.subagents as never)
-  if (harness.jobs !== undefined) ctx.provide('jobs', harness.jobs as never)
-  if (harness.shell !== undefined) ctx.provide('shell', harness.shell as never)
-  if (harness.subprocess !== undefined) ctx.provide('subprocess', harness.subprocess as never)
-  else await ctx.plugin(LocalSubprocessRuntime)
-  ctx.provide('loader', loader as never)
-  const resolved = TuiConfigSchema({ fullscreen: 'off', ...config } as never)
-  // The canonical preferences row publishes the live references the Direct
-  // runner consumes. Tests that used to drive only the legacy `tui-app` schema
-  // now provide the SAME resolved references under the canonical service key.
-  ctx.provide('piTuiPreferences', resolved)
-  onResolvedConfig?.(resolved)
-  const fiber = ctx.plugin((pluginCtx) => applyRunner(pluginCtx, resolved))
-  await fiber
-  await settle()
-  return fiber
 }

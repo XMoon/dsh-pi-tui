@@ -29,26 +29,6 @@
 
 import type { OperationOwnership, WriteError } from './write-outcome.ts'
 
-/** One ordinary fresh create request. The Host owns the durable header shape;
- * these are the only ordinary semantic inputs the TUI supplies. The durable
- * working directory is NOT a request input: a Session is created in a Host
- * Workspace, and the Host resolves that Workspace's canonical path itself.
- * `signal` is client-local and never serialized. */
-export interface FreshCreateSessionRequest {
-  /** The pre-generated identity for an ordinary fresh Session. */
-  sessionId: string
-  /** Official Host Workspace identity the new Session belongs to. Mandatory:
-   * the request cannot also carry a `cwd`, and there is no missing-`cwd`
-   * fallback. */
-  workspaceId: string
-  /** Semantic preset intent; the Direct adapter resolves its setup. */
-  agentPreset?: string
-  /** Client-local creation cancellation; never serialized. */
-  signal?: AbortSignal
-  /** Discriminant for the Remote explicit-New branch. */
-  capture?: undefined
-}
-
 /** One Client-local Remote explicit-New operation. The capture pins the official
  * Connection generation at the user gesture; the adapter keeps the matching
  * Workspace/raw-list proof only for this operation. Neither object crosses the
@@ -67,10 +47,9 @@ export interface WorkspaceNewConversationRequest {
   agentPreset?: string
   signal?: AbortSignal
   capture: WorkspaceNewConversationCapture
-  sessionId?: undefined
 }
 
-export type CreateSessionRequest = FreshCreateSessionRequest | WorkspaceNewConversationRequest
+export type CreateSessionRequest = WorkspaceNewConversationRequest
 
 /** One CLIENT-LOCAL workspace pre-selection intent. Resolving it never creates
  * a Session and never moves the current surface: it only asks the Host which
@@ -159,9 +138,6 @@ export type ForkOutcome =
       readonly kind: 'published-with-error'
       readonly sessionId: string
       readonly error: WriteError
-      /** Direct-only owner returned when publication succeeded before a later
-       * workspace/reconcile step failed; the runner must retain it. */
-      readonly handle?: SessionHandle
     }
   | { readonly kind: 'indeterminate'; readonly error: WriteError }
   /** A CLIENT-LOCAL pre-dispatch refusal: nothing reached the Host, so there is
@@ -203,21 +179,13 @@ export interface ClientSessionOwner {
   release(): void
 }
 
-/** The lightweight outcome of a lifecycle operation — the cross-backend
- * session identity. A backend additionally carries its ownership escape:
- * Direct the live Agent and real AgentHandle, Remote the exact Client
- * generation reference. Both are optional and mutually exclusive. */
+/** The lightweight outcome of a lifecycle operation — the Session identity
+ * paired with an optional Client generation owner (publication-only outcomes
+ * such as `fork` or superseded results omit `client`). */
 export interface SessionHandle {
   readonly session: { readonly id: string }
-  /** Direct-only ownership escape. The runner disposes the real owner handle
-   * on retirement; a Remote backend leaves it undefined. */
-  readonly direct?: {
-    readonly agent: unknown
-    readonly ownerHandle: unknown
-  }
-  /** Remote-only ownership escape. A composing Remote caller must release
-   * exactly this Client generation on retirement; the Direct runner does not
-   * take it over, and a Direct backend leaves it undefined. */
+  /** Exact Client generation owner to release on retirement. Absent for
+   * publication-only outcomes. */
   readonly client?: ClientSessionOwner
   /**
    * SB-3: the OPEN OPERATION's own synchronous archive currentness read. The
@@ -360,31 +328,12 @@ export function requireOpened(result: OpenResult): SessionHandle {
   }
 }
 
-/** Extract the Direct ownership handle (the real AgentHandle with
- * `dispose()`) from a lifecycle result. Accepts both the converged
- * SessionHandle and a legacy AgentHandle so transition code cannot lose the
- * ownership capability. Remote handles lack `direct` and yield undefined. */
-export function ownerHandleOf(next: unknown): unknown {
-  const handle = next as { dispose?: unknown; direct?: { ownerHandle?: unknown } }
-  if (handle.direct?.ownerHandle !== undefined) return handle.direct.ownerHandle
-  if (typeof handle.dispose === 'function') return handle
-  return undefined
-}
-
-/** Extract the live in-process agent from a lifecycle result (the Direct
- * SessionHandle via `direct.agent`, or a legacy AgentHandle's `agent`).
- * Remote handles yield undefined. */
-export function directAgentOf(next: unknown): unknown {
-  const handle = next as { agent?: unknown; direct?: { agent?: unknown } }
-  return handle.direct?.agent ?? handle.agent
-}
-
 /** Extract the Remote Client generation owner from a lifecycle result. A
- * Direct handle yields undefined. A composing Remote caller must release it
- * exactly once on retirement — including when a superseded transition discards
- * the handle. The Remote session-owner provider (`app/remote/session-owners.ts`)
- * consumes it as the sole ownership mapping source; the Direct runner never
- * interprets it. */
+ * publication-only handle yields undefined. A composing Remote caller must
+ * release it exactly once on retirement — including when a superseded
+ * transition discards the handle. The Remote session-owner provider
+ * (`app/remote/session-owners.ts`) consumes it as the sole ownership mapping
+ * source. */
 export function clientOwnerOf(next: unknown): ClientSessionOwner | undefined {
   const handle = next as { client?: ClientSessionOwner }
   return handle.client

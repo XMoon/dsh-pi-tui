@@ -11,11 +11,9 @@
 
 import assert from 'node:assert/strict'
 import { test } from 'vitest'
-import { DIRECT_CUA_ACCESS_REASON, DirectCuaAccessPort } from '../../src/runtime/direct/cua-access-direct.ts'
 import { CuaAccessUnavailableError, type CuaApplicationState, type CuaPtcConfiguration, type CuaSystemStatus } from '../../src/runtime/cua-access-port.ts'
 import { RemoteCuaAccessPort, type RemoteCuaAccessNamespace } from '../../src/runtime/remote/cua-access-remote.ts'
 import { SupersededReadError } from '../../src/runtime/read-error.ts'
-import { Context, Service } from '@deepseek-ai/cordis'
 
 const STATUS: CuaSystemStatus = {
   platform: 'darwin',
@@ -32,83 +30,6 @@ const APPLICATIONS: CuaApplicationState = {
 }
 const PTC: CuaPtcConfiguration = { persistent: false, writable: true }
 
-
-test('the Direct observation is stable across real Cordis lookups and changes with provider replacement', async ({ onTestFinished }) => {
-  const ctx = new Context()
-  onTestFinished(() => ctx.fiber.dispose())
-  class Provider extends Service {
-    constructor(ctx: Context) { super(ctx, 'cuaAccess') }
-    async systemStatus() { return STATUS }
-  }
-  const port = new DirectCuaAccessPort(ctx)
-  assert.equal(port.observation.readSnapshot(), undefined)
-  const first = new Provider(ctx)
-  assert.equal(port.observation.readSnapshot(), first)
-  assert.equal(port.observation.readSnapshot(), first)
-  assert.deepEqual(await port.readSystemStatus(), STATUS)
-  const next = { systemStatus: async () => ({ ...STATUS, accessibility: true }) }
-  ctx.set('cuaAccess', next)
-  assert.notEqual(port.observation.readSnapshot(), first)
-  assert.deepEqual(await port.readSystemStatus(), { ...STATUS, accessibility: true })
-})
-
-test('Direct CUA access resolves the official service per call and fails closed without it', async () => {
-  let service: {
-    systemStatus(): Promise<CuaSystemStatus>
-    applications(): Promise<CuaApplicationState>
-    applicationIcons(): Promise<Record<string, string>>
-    ptcConfiguration(): CuaPtcConfiguration
-    requestPermission(permission: string, locale: string): Promise<CuaSystemStatus>
-    openSettings(permission: string, locale: string): Promise<void>
-    enablePersistentPtc(): Promise<void>
-    revoke(id: string): Promise<void>
-    retryApproval(id: string): Promise<void>
-  } | undefined
-  const calls: string[] = []
-  const ctx = { get: (name: string): unknown => name === 'cuaAccess' ? service : undefined }
-  const port = new DirectCuaAccessPort(ctx)
-
-  await assert.rejects(port.readSystemStatus(), (error: unknown) =>
-    error instanceof CuaAccessUnavailableError && error.message === DIRECT_CUA_ACCESS_REASON)
-
-  service = {
-    systemStatus: async () => { calls.push('systemStatus'); return STATUS },
-    applications: async () => { calls.push('applications'); return APPLICATIONS },
-    applicationIcons: async () => { calls.push('applicationIcons'); return { '/TextEdit': 'icon' } },
-    ptcConfiguration: () => { calls.push('ptcConfiguration'); return PTC },
-    requestPermission: async (permission: string, locale: string) => { calls.push(`requestPermission:${permission}:${locale}`); return STATUS },
-    openSettings: async (permission: string, locale: string) => { calls.push(`openSettings:${permission}:${locale}`) },
-    enablePersistentPtc: async () => { calls.push('enablePersistentPtc') },
-    revoke: async (id: string) => { calls.push(`revoke:${id}`) },
-    retryApproval: async (id: string) => { calls.push(`retryApproval:${id}`) },
-  }
-
-  assert.deepEqual(await port.readSystemStatus(), STATUS)
-  assert.deepEqual(await port.readApplications(), APPLICATIONS)
-  assert.deepEqual(await port.readApplicationIcons(), { '/TextEdit': 'icon' })
-  assert.deepEqual(await port.readPtcConfiguration(), PTC)
-  assert.deepEqual(await port.requestPermission('accessibility', 'zh'), STATUS)
-  await port.openSettings('screenRecording', 'zh')
-  await port.enablePersistentPtc()
-  await port.revoke('app-1')
-  await port.retryApproval('app-2')
-  assert.deepEqual(calls, [
-    'systemStatus',
-    'applications',
-    'applicationIcons',
-    'ptcConfiguration',
-    'requestPermission:accessibility:zh',
-    'openSettings:screenRecording:zh',
-    'enablePersistentPtc',
-    'revoke:app-1',
-    'retryApproval:app-2',
-  ])
-
-  // The bundle can unload after the first use: the NEXT call re-resolves and
-  // fails closed instead of pinning the stale service.
-  service = undefined
-  await assert.rejects(port.readApplications(), CuaAccessUnavailableError)
-})
 
 test('Remote CUA access unwraps the official generated result and fences a superseded generation', async () => {
   let generation: { readonly id: number } = { id: 1 }

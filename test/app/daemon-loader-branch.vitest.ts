@@ -83,38 +83,36 @@ test('the web-preferences schema row is NOT disabled (it only projects Config)',
 })
 
 /**
- * The Direct-only TUI/Host rows that gated ONLY on `tuiStartup`. Under the
- * daemon backend the supervisor never publishes that service, so the old graph
- * left them pending and printed the misleading `waiting for tuiStartup`
- * warning. Each row must now carry the SAME daemon disable used by the other
- * Host-business rows, and keep its original injection for Direct/Host-only.
- *
- * The list is the KNOWN bug set, not a permanent roster constraint: a future
- * row with different semantics must be classified on its own owner, and this
- * test must not fail merely because another `tuiStartup` row exists.
+ * The Host rows that gate on `tuiStartup`. Under the daemon backend the
+ * supervisor never publishes that service, so each row carries the SAME daemon
+ * disable used by the other Host-business rows, and keeps its original
+ * injection for Host-only graphs.
  */
-const DIRECT_ONLY_DAEMON_DISABLED: ReadonlyArray<readonly [string, RegExp]> = [
-  ['pi-tui-extension-host', /inject: \[tuiStartup\]/u],
-  ['pi-tui-builtins', /inject: \[tuiStartup, piTuiExtensions\]/u],
+const HOST_TUI_STARTUP_DAEMON_DISABLED: ReadonlyArray<readonly [string, RegExp]> = [
   ['pi-tui-performance-host', /inject: \[tuiStartup, sessionProjections\]/u],
   ['workspace-files', /inject: \[tuiStartup\]/u],
-  ['tui-app', /inject: \[tuiStartup, /u],
   ['workspace-controller', /inject: \[tuiStartup\]/u],
   ['directory-picker', /inject: \[tuiStartup\]/u],
   ['pi-tui-schedule', /inject: \[tuiStartup, sessionController\]/u],
-  ['pi-tui-direct-connection', /inject: \[tuiStartup, credentials, webServer\]/u],
-  ['pi-tui-direct-file-upload', /inject: \[tuiStartup, agents, attachments, commands, connection\]/u],
-  ['pi-tui-direct-session-controller', /inject: \[tuiStartup, agentDefaultModel,/u],
 ]
 
-test('every Direct-only tuiStartup row is conditionally disabled in the daemon supervisor', () => {
-  for (const [id, inject] of DIRECT_ONLY_DAEMON_DISABLED) {
+test('every Host tuiStartup row is conditionally disabled in the daemon supervisor', () => {
+  for (const [id, inject] of HOST_TUI_STARTUP_DAEMON_DISABLED) {
     const block = rowBlock(id)
     assert.ok(block.includes(DAEMON_DISABLED),
       `${id} must be absent from the daemon supervisor instead of pending on tuiStartup`)
-    // The Direct / Host-only graphs must keep the exact original dependency:
-    // the disable condition is an ADDITION, never a replacement.
-    assert.match(block, inject, `${id} must keep its Direct/Host-only injection`)
+    assert.match(block, inject, `${id} must keep its Host-only injection`)
+  }
+  for (const retired of [
+    'tui-app',
+    'pi-tui-extension-host',
+    'pi-tui-builtins',
+    'pi-tui-direct-connection',
+    'pi-tui-direct-file-upload',
+    'pi-tui-direct-session-controller',
+  ]) {
+    assert.equal(patch.split('\n').some(line => line.trim() === `- id: ${retired}`), false,
+      `retired Direct row ${retired} must not exist in cordis.patch.yml`)
   }
 })
 

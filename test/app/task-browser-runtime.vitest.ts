@@ -35,12 +35,9 @@ test('the Remote Task source keys reads by live owner generation and session', a
     remoteSources: {
       task: { readDescendants: async (sessionId: string) => { reads.push(sessionId); return undefined } },
     } as never,
-    subagents: undefined, jobs: undefined,
-    agents: { get: () => undefined },
     currentSessionId: () => id,
     generation: () => generation,
     isCleanedUp: () => cleaned,
-    currentDirectSessionId: () => undefined,
   })
   assert.ok(taskRead)
   const first = taskRead.currentKey()

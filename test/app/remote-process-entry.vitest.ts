@@ -76,33 +76,24 @@ test('a successful native stop waiter requests stop once and does not report fai
   assert.equal(failures, 0)
 })
 
-test('the Host-only overlay disables the TUI runner and the Client UI rows only', () => {
-  // The value matters as much as the id: matching only `- id:` lets a broken
-  // `disabled: false` silently leave a Client UI row mounted.
+test('the Host-only overlay disables no retired Direct rows and leaves tui-startup untouched', () => {
+  // Retired Direct rows are removed from cordis.patch.yml, so the Host-only
+  // overlay no longer carries top-level `disabled: true` overrides for them.
   const disabled = [...HOST_ONLY_PATCH.matchAll(/^- id: (\S+)\n  disabled: true$/gmu)].map(match => match[1])
-  // The three TUI surface rows plus the three Direct-only Schedule activation
-  // prerequisites: the overlay mounts the split-host owners instead, so a
-  // Host-only PID holds exactly ONE Connection/FileUploads/SessionController.
-  assert.deepEqual(disabled, [
+  assert.deepEqual(disabled, [])
+  assert.doesNotMatch(HOST_ONLY_PATCH, /id: tui-startup/u,
+    'the overlay must not disable or redefine the tui-startup row itself')
+  for (const retired of [
     'tui-app',
     'pi-tui-extension-host',
     'pi-tui-builtins',
     'pi-tui-direct-connection',
     'pi-tui-direct-file-upload',
     'pi-tui-direct-session-controller',
-  ])
-  // The 59 default-disabled official Web rows live inside the INSERTED Web
-  // group (owned by the foundation composition test), so they are not
-  // top-level declarations of this overlay.
-  assert.equal((HOST_ONLY_PATCH.match(/^- id: \S+\n  disabled: true$/gmu) ?? []).length, 6)
-  assert.doesNotMatch(HOST_ONLY_PATCH, /id: tui-startup/u,
-    'the overlay must not disable or redefine the tui-startup row itself')
-
-  // Negative control: if any one disabled value is broken, this same assertion
-  // no longer sees all six rows.
-  const broken = HOST_ONLY_PATCH.replace('disabled: true', 'disabled: false')
-  const stillDisabled = [...broken.matchAll(/^- id: (\S+)\n  disabled: true$/gmu)].map(match => match[1])
-  assert.notDeepEqual(stillDisabled, disabled)
+  ]) {
+    assert.doesNotMatch(HOST_ONLY_PATCH, new RegExp(`id: ${retired}\\b`, 'u'),
+      `retired Direct row ${retired} must not appear in HOST_ONLY_PATCH`)
+  }
 })
 
 test('the shared Host prerequisite gate names the first missing service', () => {

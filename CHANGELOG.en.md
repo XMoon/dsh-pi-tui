@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Breaking changes and migration
+
+- **Direct runtime mode removed (Daemon-only):** `dsh-pi-tui` now runs exclusively in Daemon mode (independent local Host + terminal Client). Passing `DSH_PI_TUI_BACKEND=direct` fails closed with an actionable error; legacy Profile `tui-startup.backend: direct` entries are ignored and launch in Daemon mode; startup backend onboarding is removed; `/settings → Host` retains only the `Daemon setup` management entry; and exit confirmation retains only Daemon detach / stop-current-work choices.
+- **Public package-root exports narrowed:** `@xmoon76/dsh-pi-tui` removes Direct in-process runner exports (`apply`, `name`, `inject`, `composeAgent`, `recordedPreset`, `resolveInitialCatalog`, and their Direct-only types). All other non-Direct root exports, `@xmoon76/dsh-pi-tui/extensions`, and `@xmoon76/dsh-pi-tui/native-client` remain available.
+
 ## [0.6.0] - 2026-12-13
 
 ### Compatibility and upgrade

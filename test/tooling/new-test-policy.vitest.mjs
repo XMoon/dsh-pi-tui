@@ -88,27 +88,29 @@ function isolatedTestRoot(t) {
 }
 
 test('a NEW long wait through a shared helper is caught', (t) => {
-  // The regression for the review finding: the guard must see a fixed wait
-  // that goes through a SHARED helper (`directSettle(ms)`), not only a
-  // literal `setTimeout` in the test file. A new test that waits 30 seconds
-  // through the helper must be caught exactly like a literal one.
-  // The probe lives in an ISOLATED root: a synthetic file in the real
-  // test tree would be discovered by a CONCURRENT runner.
   const root = isolatedTestRoot(t)
+  const supportDir = join(root, 'support')
+  mkdirSync(supportDir, { recursive: true })
+  writeFileSync(join(supportDir, 'synthetic-wait.ts'), [
+    'export async function syntheticSettle(ms: number): Promise<void> {',
+    '  await new Promise(resolve => setTimeout(resolve, ms))',
+    '}',
+    '',
+  ].join('\n'))
   const probe = 'integration/synthetic-long-wait-probe.vitest.ts'
   const path = join(root, probe)
   mkdirSync(join(path, '..'), { recursive: true })
   writeFileSync(path, [
     "import { test } from 'vitest'",
-    "import { directSettle } from '../support/direct-tsp-fixture.ts'",
+    "import { syntheticSettle } from '../support/synthetic-wait.ts'",
     '',
     "test('a synthetic long wait through the shared helper', async () => {",
-    '  await directSettle(30_000)',
+    '  await syntheticSettle(30_000)',
     '})',
     '',
   ].join('\n'))
-  const helpers = fixedWaitHelpers(join(TEST_ROOT, 'support'))
-  assert.ok(helpers.has('directSettle'),
+  const helpers = fixedWaitHelpers(supportDir)
+  assert.ok(helpers.has('syntheticSettle'),
     'the shared fixed-wait helper must be discovered from the support modules')
   const waits = fixedWaitsOf(probe, root, helpers)
   assert.deepEqual(waits, [5],

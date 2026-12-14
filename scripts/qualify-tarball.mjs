@@ -35,7 +35,6 @@ const SMOKE_SCRIPTS = [
   'scripts/unstable-plugin-smoke.mjs',
   'scripts/vim-plugin-smoke.mjs',
   'scripts/examples-plugin-smoke.mjs',
-  'scripts/compose-agent-compat-smoke.mjs',
 ]
 
 function fail(message) {

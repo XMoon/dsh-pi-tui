@@ -159,17 +159,29 @@ async function mountChain(): Promise<Chain> {
     transition: { pending: () => false, run: async (task: () => unknown) => task() },
     commandsRegistry: () => undefined,
     clientCommands: (base.clientCommands as never),
+    remoteCommandSource: (() => {
+      const gen = { id: 1 }
+      return {
+        readCommands: async () => hostRows.rows.map(row => ({ ...row })),
+        captureTransportToken: () => gen,
+        isTransportTokenCurrent: (_id: string, token: unknown) => token === gen,
+        connectionGeneration: () => gen,
+        subscribeConnectionGeneration: () => () => {},
+      }
+    })(),
     direct: {
       listScopedCommands: () => [],
       sessionStats: async () => undefined,
       lastAssistantText: async () => undefined,
       promptAdmission: async (_agent: unknown, _hasImages: boolean, task: () => unknown) => task(),
     },
-    directCatalog: {
-      readSurfaceCatalog: async () => ({ commands: hostRows.rows, scopedCommands: [], skills: [], issues: [] }),
-      listGlobalCommands: () => [],
-    },
-    catalog: { skills: { onSkillsChange: () => () => {}, standing: async () => ({ catalog: { skills: [], complete: true } }) } } as never,
+    catalog: {
+      skills: {
+        onSkillsChange: () => () => {},
+        standing: async () => ({ catalog: { skills: [], complete: true } }),
+        listHumanSkills: async () => ({ skills: [], complete: true }),
+      },
+    } as never,
     toCatalogAgent: (agent: unknown) => agent as never,
     presets: { launch: undefined, pending: () => undefined, setPending: () => {}, current: () => undefined, blank: () => undefined },
     clientCwd: '/tmp',
@@ -187,7 +199,7 @@ async function mountChain(): Promise<Chain> {
       tspCommandPickerCapabilities: () => ({ taskCenter: surface.display.supportsTaskCenter }),
     },
     backend: {
-      kind: 'direct',
+      kind: 'remote',
       sessionReader: {
         list: async () => [],
         search: async () => ({ items: [], hasMore: false }),
@@ -316,12 +328,8 @@ test('a Host command takeover repaints the badge by itself, and the withdrawal r
     //    refresh runs the REAL coordinator -> CommandSurface -> renderer chain;
     //    NO status commit follows it.
     chain.setHostCommands([{ name: 'tasks', description: 'a genuine Host command' }])
-    const taken = await chain.command.requestCatalogRefresh({
-      source: 'invalidation',
-      target: { kind: 'agent', key: 0 },
-      agent: {} as never,
-    })
-    assert.equal(taken.kind, 'applied', 'the Host catalog committed')
+    const taken = await chain.command.refreshLiveCatalogById(SESSION_ID)
+    assert.equal(taken?.kind, 'applied', 'the Host catalog committed')
     assert.equal(chain.command.tasksBrowserUiAvailable(), false, 'the live authority flipped')
     await waitUntil('the committed frame retracts the badge action by itself', () => chain.tasksActionId() === undefined)
 
@@ -333,12 +341,8 @@ test('a Host command takeover repaints the badge by itself, and the withdrawal r
 
     // 2. The Host releases the name: the SAME catalog path repaints the action.
     chain.setHostCommands([])
-    const released = await chain.command.requestCatalogRefresh({
-      source: 'invalidation',
-      target: { kind: 'agent', key: 0 },
-      agent: {} as never,
-    })
-    assert.equal(released.kind, 'applied')
+    const released = await chain.command.refreshLiveCatalogById(SESSION_ID)
+    assert.equal(released?.kind, 'applied')
     assert.equal(chain.command.tasksBrowserUiAvailable(), true)
     await waitUntil('the committed frame restores the badge action by itself', () => chain.tasksActionId() !== undefined)
 

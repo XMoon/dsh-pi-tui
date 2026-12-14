@@ -56,7 +56,6 @@ import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import { registerTuiCommands, type TuiCommandRunner } from '../../src/commands.ts'
 import { commandSummaryOf, type SurfaceCommandSummary } from '../../src/domain/catalog/surface.ts'
 import type { HumanSkillSummary } from '../../src/domain/catalog/skill.ts'
-import { listGlobalCommands } from '../../src/runtime/direct/surface-catalog.ts'
 import { createClientCommandRegistry } from '../../src/app/command/client-command-registry.ts'
 import { CommandBridge } from '../../src/extension/internal/command-bridge.ts'
 import type { TuiAutocompleteQuery, TuiAutocompleteSuggestions } from '../../src/extension/public-types.ts'
@@ -1014,7 +1013,7 @@ async function mountChain(
     { skills: { skills: [...SKILL_ROWS], complete: true } },
     options.remoteCommandCatalog === true
       ? {}
-      : { listGlobalCommands: () => listGlobalCommands(registry as never).map(commandSummaryOf) },
+      : { listGlobalCommands: () => (registry.list() as readonly never[]).map(commandSummaryOf) },
     undefined,
     undefined,
     {

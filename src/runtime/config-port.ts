@@ -1048,87 +1048,9 @@ export interface WebStartupPreferenceConfig {
   setAutoStart(value: boolean, expectedRevision: number, generation: object): Promise<SectionMutationOutcome>
 }
 
-/** The public backend a cold launch runs: the in-process Direct TUI or the
- *  foreground daemon Client. This is the SAME vocabulary the launcher's
- *  `PublicBackend` uses, kept structural here so the port owns no startup
- *  import. */
-export type PublicBackendValue = 'direct' | 'daemon'
-export type OnboardingProgress = 'pending' | 'backend-confirmed' | 'complete'
-export type OnboardingIntent =
-  | { readonly kind: 'backend'; readonly backend: PublicBackendValue }
-  | { readonly kind: 'keep-direct' }
-  | { readonly kind: 'daemon-choice-complete' }
-
-/** Only explicitly confirming Daemon leaves the service choice unfinished. */
-export function onboardingProgressForIntent(intent: OnboardingIntent): OnboardingProgress {
-  return intent.kind === 'backend' && intent.backend === 'daemon' ? 'backend-confirmed' : 'complete'
-}
-
-/**
- * The profile-owned startup backend (`tui-startup.backend`): which backend a
- * NEW cold launch runs. It is a CONFIGURATION fact, never the current process's
- * backend — the running TUI/Host is fixed at launch and saving this preference
- * never switches it.
- *
- * FAIL-CLOSED: a Profile value outside {@link PublicBackendValue} is NOT a
- * read: `read()` returns `undefined` (unreadable) rather than silently mapping
- * it to `direct`. An explicit `DSH_PI_TUI_BACKEND` override is a launch-time
- * fact read separately by the UI; it never enters this state and never changes
- * the persisted value.
- */
-export interface BackendStartupPreferenceState {
-  readonly onboarding?: OnboardingProgress
-  readonly userDaemon?: boolean
-  /** The effective `backend` value the next cold launch will apply. */
-  readonly backend: PublicBackendValue
-  /** The namespace revision this state was read at; a Confirm submits it back
-   *  as the official `expectedRevision`, so an external write between the read
-   *  and the Confirm is a conflict instead of a silent last-write-wins. */
-  readonly revision: number
-  /** The opaque Host settings authority this observation belongs to. It is
-   *  `undefined` when the last-known value is not current; an `undefined` value
-   *  is displayable but NEVER writable, and the mutation carries the captured
-   *  generation through the serialized write queue to the actual adapter
-   *  boundary. */
-  readonly generation: object | undefined
-  /** Whether the USER profile layer declares the value. `false` means the
-   *  effective value is the schema default — the only provenance the Host form
-   *  exposes — so the UI may mark it `[default]`; the default is never
-   *  re-derived here. */
-  readonly userOverridden: boolean
-}
-
-/**
- * The profile-wide startup backend. The write is the official revision- and
- * generation-checked settings mutation of the `tui-startup` entry's `backend`
- * field. A resolved write is NOT a read-back: the caller must
- * {@link BackendStartupPreferenceConfig.read} again and only a same-generation
- * read earns `Verified`.
- */
-export interface BackendStartupPreferenceConfig {
-  /** The current Host preference, or `undefined` when the profile section
-   *  cannot be read at all OR carries an invalid backend (fail-closed). Never a
-   *  fabricated default. */
-  read(): BackendStartupPreferenceState | undefined
-  /**
-   * A FRESH authoritative read for the exit-time dangerous whole-Host-stop
-   * gate. It must reflect the Host state AFTER the call, not merely the last
-   * observed snapshot: Direct reads the live in-process Host config authority;
-   * Remote forces a NEW official `settings.describe()` (never just a
-   * previously-started in-flight mirror refresh). The caller still checks
-   * `configReadiness() === 'ready'` afterwards for the generation/revision
-   * evidence — a stale/unready result is NOT a verified read and must never
-   * authorize the Host stop.
-   */
-  readFresh(): Promise<BackendStartupPreferenceState | undefined>
-  /** Persist `backend` through the official settings write at the revision and
-   *  Host authority the user's decision was read at. The generation travels to
-   *  the actual mutation/queue boundary: a replaced Host or a superseded queued
-   *  decision is a refusal, never a silent write to the new authority. A stale
-   *  revision is the official conflict. */
-  setBackend(value: PublicBackendValue, expectedRevision: number, generation: object): Promise<SectionMutationOutcome>
-  confirmOnboarding(intent: OnboardingIntent, expectedRevision: number, generation: object): Promise<SectionMutationOutcome>
-}
+/** Stable internal error code attached when a generic TUI settings document
+ *  write fails locally BEFORE dispatching the Host `settings.mutate` RPC. */
+export const SETTINGS_WRITE_NOT_DISPATCHED_CODE = 'settings/write-not-dispatched'
 
 /**
  * The profile-owned ACP startup preference (`pi-tui-acp-preferences.autoStart`):
@@ -1511,8 +1433,6 @@ export interface ConfigPort {
   readonly visualTools: VisualToolsConfig
   /** The profile-owned Web startup preference for the NEXT Split Host launch. */
   readonly webStartupPreference: WebStartupPreferenceConfig
-  /** The profile-owned startup backend for the NEXT cold launch. */
-  readonly backendStartupPreference: BackendStartupPreferenceConfig
   /** The profile-owned ACP startup preference for the NEXT Split Host launch. */
   readonly acpStartupPreference: AcpStartupPreferenceConfig
   /** The per-package extension configuration (R8-E PR-2). */

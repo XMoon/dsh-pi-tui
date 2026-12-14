@@ -1180,10 +1180,8 @@ export function createSessionCommands(deps: SessionCommandDeps): SessionCommandR
           scope: runner.captureSessionScope(),
           admission: { oldStopAccepted: false },
         }
-        // Remote explicit New pins the official Connection generation at the
-        // gesture. Direct keeps the ordinary pre-generated fresh-id path.
         const workspaceNewCapture: WorkspaceNewConversationCapture | undefined =
-          runner.backendKind === 'remote' ? runner.agents.captureWorkspaceNewConversation?.() : undefined
+          runner.agents.captureWorkspaceNewConversation?.()
         // The quiesce callback is the ONLY proof that the old Turn reached
         // idle. An accepted stop is just a REQUEST until then.
         let oldOwnerQuiesced = false
@@ -1207,7 +1205,7 @@ export function createSessionCommands(deps: SessionCommandDeps): SessionCommandR
           return error.ownership === 'superseded' ? { kind: 'success' } : undefined
         }
         try {
-          if (runner.backendKind === 'remote' && workspaceNewCapture === undefined) {
+          if (workspaceNewCapture === undefined) {
             return done({ kind: 'error', text: 'fresh session creation failed: the remote connection is not connected' })
           }
           // WS-2 Workspace pre-selection BEFORE the navigation transition: a
@@ -1306,10 +1304,6 @@ export function createSessionCommands(deps: SessionCommandDeps): SessionCommandR
             // (no published child to roll back).
             // The concrete preset id is resolved ONCE and rides the create (a
             // rejected create is NEVER retried — the old session stays current).
-            // The preset COMPOSITION (setup callback) is resolved inside the
-            // Direct session lifecycle from this id — the command surface only
-            // ever sees the identity (migration M1.11).
-            const freshSessionId = workspaceNewCapture === undefined ? newSessionId() : undefined
             let resolved
             try {
               resolved = await runner.catalog.presets.resolve(runner.effectivePresetId, runner.signal)
@@ -1341,17 +1335,11 @@ export function createSessionCommands(deps: SessionCommandDeps): SessionCommandR
               return { kind: 'error', text: `fresh session creation failed: ${safeErrorMessage(error)}${stopNote()}` }
             }
             const steps = {
-              // Remote explicit New has no candidate-owned identity: the Host's
-              // returned id is the only committed target. Direct keeps its
-              // pre-generated fresh id and existing opening journal.
-              target: freshSessionId === undefined
-                ? { header: { cwd: workspace.path } }
-                : { id: String(freshSessionId), header: { cwd: workspace.path } },
+              target: { header: { cwd: workspace.path } },
               onOldOwnerQuiesced: () => { oldOwnerQuiesced = true },
               create: async () => {
                 // Re-wait immediately before dispatch: a newer sessionless /model may
-                // have started between the first wait and here, and the Direct
-                // adapter activates the Agent from the persisted Host default.
+                // have started between the first wait and here.
                 await runner.awaitPendingDefaultWrite(signal)
                 if (nextIntentCapture !== undefined && !nextIntentCapture.isCurrent()) {
                   throw new WorkspaceSelectionError('superseded', 'workspace selection changed before fresh session creation')
@@ -1376,44 +1364,25 @@ export function createSessionCommands(deps: SessionCommandDeps): SessionCommandR
                 if (nextIntentCapture !== undefined && !nextIntentCapture.isCurrent()) {
                   throw new WorkspaceSelectionError('superseded', 'workspace selection changed before fresh session creation')
                 }
-                if (workspaceNewCapture !== undefined) {
-                  return runner.agents.create({
-                    workspaceId: workspace.workspaceId,
-                    agentPreset: resolved.id,
-                    capture: workspaceNewCapture,
-                    signal,
-                  })
-                }
-                if (freshSessionId === undefined) throw new Error('fresh Session id was not generated')
                 return runner.agents.create({
-                  sessionId: String(freshSessionId),
-                  // The official Host Workspace identity is the ONE directory
-                  // authority; no cwd crosses this request. The Host resolves
-                  // the durable directory from its own registry.
                   workspaceId: workspace.workspaceId,
-                  // The semantic `agentPreset` is the SINGLE preset authority; the
-                  // Direct adapter persists the actually composed preset into the
-                  // durable header. Never duplicate it into generic meta.
                   agentPreset: resolved.id,
+                  capture: workspaceNewCapture,
+                  signal,
                 })
               },
             }
-            let result: TransitionOutcome<unknown>
-            if (freshSessionId === undefined) {
-              const transition = runner.transitionToActualId
-              if (transition === undefined) throw new Error('actual-id session transition is unavailable')
-              result = await transition({
-                ...steps,
-                target: { header: { cwd: workspace.path } },
-                isCommitCurrent: () => !signal.aborted
-                  && !runner.signal.aborted
-                  && runner.isSessionScopeCurrent(navigation.scope)
-                  && (nextIntentCapture?.isCurrent() ?? true)
-                  && (workspaceNewCapture?.isCurrent?.() ?? true),
-              })
-            } else {
-              result = await runner.transitionTo({ ...steps, target: { id: String(freshSessionId), header: { cwd: workspace.path } } })
-            }
+            const transition = runner.transitionToActualId
+            if (transition === undefined) throw new Error('actual-id session transition is unavailable')
+            const result: TransitionOutcome<unknown> = await transition({
+              ...steps,
+              target: { header: { cwd: workspace.path } },
+              isCommitCurrent: () => !signal.aborted
+                && !runner.signal.aborted
+                && runner.isSessionScopeCurrent(navigation.scope)
+                && (nextIntentCapture?.isCurrent() ?? true)
+                && (workspaceNewCapture.isCurrent?.() ?? true),
+            })
             if (!result.ok) {
               if (result.error instanceof LifecycleError) {
                 const settled = typedCreateSettlement(result.error)
@@ -1433,15 +1402,13 @@ export function createSessionCommands(deps: SessionCommandDeps): SessionCommandR
             // Exact-binding reuse and the sessionless first-owner path keep the
             // active draft and staged attachments. Direct fresh New keeps its
             // pre-PR successful-cleanup condition; `ownerReplaced` is Remote-only.
-            if (freshSessionId !== undefined || result.ownerReplaced === true) {
+            if (result.ownerReplaced === true) {
               runner.imageStore.clearUnpinned()
               runner.fileStore?.clearUnpinned()
             }
             return {
               kind: 'success',
-              text: freshSessionId === undefined
-                ? result.degraded === true ? 'Session committed' : 'Session ready'
-                : 'started a fresh session',
+              text: result.degraded === true ? 'Session committed' : 'Session ready',
             }
           }, navigation))
         } catch (error) {

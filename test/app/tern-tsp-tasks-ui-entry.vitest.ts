@@ -98,24 +98,6 @@ test('Tasks UI, command and alias each dispatch their registered handler once', 
   }
 })
 
-test('a Host-owned /tasks name leaves the UI entry undefined; other commands still register', () => {
-  const { installed, clientDefinitions } = assemble(['tasks'])
-  assert.equal(installed.openTasksBrowserUi, undefined,
-    'a genuine Host /tasks command must not be shadowed by a TUI UI entry')
-  assert.ok(installed.registrationFailures.some(failure => failure.startsWith('/tasks:')),
-    'the degraded registration is reported, never silent')
-  // The alias still registered and every other builtin still installed.
-  assert.ok(clientDefinitions.some(definition => definition.name === 'subagents'))
-  assert.ok(clientDefinitions.some(definition => definition.name === 'model'))
-  assert.ok(clientDefinitions.some(definition => definition.name === 'sessions'))
-})
-
-test('Mouse PR4: a Host-owned /subagents alias name also disables the UI entry', () => {
-  const { installed } = assemble(['subagents'])
-  assert.equal(installed.openTasksBrowserUi, undefined,
-    'the alias is part of the same command family; a Host alias owner refuses the entry')
-})
-
 test('concurrent UI intents are admitted independently by the command owner', async () => {
   const { installed, admissions, browsers } = assemble()
   const entry = installed.openTasksBrowserUi!

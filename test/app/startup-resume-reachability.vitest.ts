@@ -30,182 +30,14 @@
 
 import assert from 'node:assert/strict'
 import { test } from 'vitest'
-import { Context } from '@deepseek-ai/cordis'
-import { SessionId, SESSION_FORMAT_VERSION, type SessionEvent } from '@deepseek-ai/dsh-session'
-import { createUserMessage, LlmAdapter, MessageId, type GenerateOptions, type LlmResolvedModelInfo, type StreamChunk } from '@deepseek-ai/dsh-llm'
-import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
-import * as JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
-import { SqliteSessionQueryEngine } from '@deepseek-ai/dsh-session-query-sqlite'
-import { CommandRuntime } from '@deepseek-ai/dsh-commands'
+import { SessionId } from '@deepseek-ai/dsh-session'
+import { createUserMessage, LlmAdapter, type GenerateOptions, type LlmResolvedModelInfo, type StreamChunk } from '@deepseek-ai/dsh-llm'
 import { RemoteSessionLifecycle } from '../../src/runtime/remote/session-lifecycle-remote.ts'
 import { createExperimentalRemoteRuntime } from '../support/m3-inprocess/runtime.ts'
 import { createRemoteSessionOwnerServices } from '../../src/app/remote/session-owners.ts'
-import { apply as applyRunner, Config as TuiConfigSchema } from '../../src/index.ts'
-import { TUI_STARTUP_SERVICE } from '../../src/startup.ts'
-import {
-  disposeContext,
-  event,
-  installVirtualProcessTerminal,
-  makeHarness,
-  settle,
-} from '../support/runner-harness.ts'
-import { installProbe } from '../support/runner-session-fixtures.ts'
 import { createRemoteApplicationHostFixture, waitFor } from '../support/remote-application-fixture.ts'
 import { testLifecycle } from '../support/temp-lifecycle.ts'
-import { provideFakeHostWorkspaceRegistry } from '../support/workspace-registry.ts'
-import { VirtualTerminal } from '../support/virtual-terminal.ts'
 import { createSessionAllocationClient } from '../../src/app/remote/session-allocation.ts'
-
-/** Bounded wait on a real state, never a blind sleep. */
-async function waitUntil(predicate: () => boolean, label: string, timeoutMs = 15_000, stepMs = 10): Promise<void> {
-  const start = Date.now()
-  for (;;) {
-    if (predicate()) return
-    if (Date.now() - start > timeoutMs) throw new Error(`${label}: waitUntil timed out after ${timeoutMs}ms`)
-    await new Promise<void>(resolve => setTimeout(resolve, stepMs))
-  }
-}
-
-/** The exact crash shape: a durable turn whose `turn/end` never landed. */
-function openTurnEvents(): SessionEvent[] {
-  return [
-    event('turn/start', { turn: 1 }, 0),
-    event('step/start', { turn: 1, step: 1 }, 1),
-    event('user/message', {
-      id: MessageId('startup-resume-user'),
-      role: 'user',
-      content: [{ type: 'text', text: 'the interrupted prompt' }],
-      source: { kind: 'user' },
-    }, 2, 'append'),
-    // The keepInbox crash shape: a durable pending prompt stays parked. A
-    // resume must NOT auto-wake it into a fresh turn during startup.
-    event('agent/inbox/spliced', {
-      target: 'next-turn',
-      start: 0,
-      inserted: [{
-        id: MessageId('startup-resume-parked'),
-        role: 'user',
-        content: [{ type: 'text', text: 'the parked prompt' }],
-        source: { kind: 'user' },
-      }],
-    }, 3),
-  ]
-}
-
-test('a REAL Direct resume of an interrupted-turn session mounts without waiting on a busy owner', async (t) => {
-  const life = testLifecycle({ after: t.onTestFinished })
-  const root = life.tempDir('dsh-prd-real-resume-root-')
-  const home = life.tempDir('dsh-prd-real-resume-home-')
-  const previousHome = process.env.DSH_HOME
-  process.env.DSH_HOME = home
-  life.defer(() => {
-    if (previousHome === undefined) delete process.env.DSH_HOME
-    else process.env.DSH_HOME = previousHome
-  })
-  const vt = new VirtualTerminal(100, 30)
-  life.defer(installVirtualProcessTerminal(vt))
-  const probe = installProbe()
-  life.defer(probe.restore)
-
-  // Boot 1: the PREVIOUS process leaves a real durable log whose tail turn is
-  // open (the crash shape). The seeding context is disposed before the resume,
-  // exactly as a process restart separates the two.
-  const seedContext = new Context()
-  life.defer(() => disposeContext(seedContext))
-  await mountAgentLoopTestDependencies(seedContext, { workingDirectory: true })
-  await seedContext.plugin(JsonlSessionPersistence, { root })
-  const sessionId = SessionId('prd-real-resume-interrupted')
-  const persistence = seedContext.get('sessionPersistence') as unknown as {
-    create(init: {
-      readonly id: ReturnType<typeof SessionId>
-      readonly createdAt: number
-      readonly version: number
-      readonly cwd: string
-      readonly isSeeded: boolean
-      readonly delegationDepth: number
-    }): Promise<{
-      append(events: readonly SessionEvent[], options?: unknown): Promise<void>
-      flush(): Promise<void>
-      close(): Promise<void>
-    }>
-  }
-  const handle = await persistence.create({
-    id: sessionId,
-    createdAt: 1_700_000_000_000,
-    version: SESSION_FORMAT_VERSION,
-    cwd: '/work',
-    isSeeded: false,
-    delegationDepth: 0,
-  })
-  await handle.append(openTurnEvents())
-  await handle.flush()
-  await handle.close()
-  await disposeContext(seedContext)
-
-  // Boot 2: the REAL production topology resumes that stored Session.
-  const context = new Context()
-  life.defer(() => disposeContext(context))
-  await mountAgentLoopTestDependencies(context, { workingDirectory: true })
-  await context.plugin(JsonlSessionPersistence, { root })
-  await context.inject(SqliteSessionQueryEngine.inject, queryCtx => {
-    new SqliteSessionQueryEngine(queryCtx, { path: ':memory:', openAt: 'first-search' })
-  })
-  context.provide('appExit', () => {})
-  context.provide(TUI_STARTUP_SERVICE, { sessionId: String(sessionId), shippedPresetRoot: home })
-  await context.plugin(CommandRuntime)
-  const peripherals = makeHarness(home, [], { provider: 'p', model: 'm' })
-  context.provide('agentDefaultModel', peripherals.defaultModel as never)
-  context.provide('loader', { await: async () => {} } as never)
-  await mountAgentLoopTestHarness(context)
-
-  // SB-3: the real Host exposes the official Workspace registry; this
-  // minimal real topology provides the same stand-in the runner harness uses
-  // so the Client-root archive observation can prove its baseline.
-  provideFakeHostWorkspaceRegistry(context)
-  const tuiConfig = TuiConfigSchema({ fullscreen: 'off', sessionId: String(sessionId) } as never)
-  context.provide('piTuiPreferences', tuiConfig)
-  const fiber = await context.plugin(pluginCtx => applyRunner(pluginCtx, tuiConfig))
-  life.defer(() => fiber.dispose())
-
-  // The pre-mount quiesce resolved: the real runner painted its first frame.
-  await waitUntil(() => vt.getViewport().join('\n').includes('dsh-pi-tui'), 'the real runner first frame')
-  assert.equal(probe.apps.length, 1, 'the real Direct resume mounted exactly one TuiApp')
-
-  const agents = context.get('agents') as unknown as {
-    get(id: ReturnType<typeof SessionId>): {
-      readonly status: string
-      readonly inbox: { readonly nextTurn: readonly unknown[] }
-      whenIdle(): Promise<void>
-    } | undefined
-  }
-  const agent = agents.get(sessionId)
-  assert.ok(agent !== undefined, 'the official resume published a live Agent')
-  assert.equal(agent.status, 'idle', 'the crash-recovered resume publishes an IDLE owner (not a busy turn)')
-  assert.equal(agent.inbox.nextTurn.length, 1,
-    'the durable parked prompt remains in the recovered inbox instead of auto-waking a startup turn')
-
-  // The official recovery fact: the open turn is closed with an `interrupted`
-  // reason at resume time, which is exactly why whenIdle has no work to await.
-  const live = context.sessions.get(sessionId) as unknown as {
-    snapshotEvents(): readonly SessionEvent[]
-  }
-  const lastTurnEnd = live.snapshotEvents().filter(candidate => candidate.type === 'turn/end').at(-1)
-  assert.ok(lastTurnEnd !== undefined, 'the resumed log gained a terminal turn event')
-  assert.deepEqual((lastTurnEnd.data as { reason?: unknown }).reason, { kind: 'interrupted' },
-    'the synthetic closer records the crash-recovery reason, never a claimed completion')
-
-  // The pre-mount wait must not own or consume the resumed owner's input seat:
-  // Esc on an idle resumed session is a normal no-op, and the surface stays up.
-  vt.sendInput('\x1b')
-  await settle() // bounded microtask drain, not a wall-clock wait
-  await vt.waitForRender()
-  assert.equal(probe.apps.length, 1, 'Esc never tears down the mounted startup surface')
-  assert.equal(agent.status, 'idle', 'Esc on an idle resumed owner does not fabricate activity')
-
-  // HMR/exit retires the exact resumed owner once the surface is live.
-  await fiber.dispose()
-  await waitUntil(() => agents.get(sessionId) === undefined, 'the resumed owner retirement')
-})
 
 /** A held official Host endpoint: the real AgentLoop turn stays running until
  *  the official Client cancel aborts the request. */
@@ -255,12 +87,13 @@ test('an official Remote running binding keeps the pre-mount idle wait open unti
   })
   life.defer(() => allocation.dispose())
   const lifecycle = new RemoteSessionLifecycle(sessions, runtime.client.connection.generation, runtime.client.remote.workspace, runtime.client.remote.session, allocation)
-  const id = 'prd-remote-startup-running'
-  const workspaceId = (await lifecycle.resolveWorkspace({ kind: 'host-path', path: host.anchorDir })).workspaceId
-  const created = await lifecycle.create({ sessionId: id, workspaceId })
+  const capture = { generation: runtime.client.connection.generation.getSnapshot() }
+  const workspaceId = (await lifecycle.resolveWorkspace({ kind: 'host-path', path: host.anchorDir }, undefined, capture)).workspaceId
+  const created = await lifecycle.create({ workspaceId, capture })
   assert.equal(created.outcome.kind, 'created', `the official create must commit: ${created.ownership}/${created.outcome.kind}`)
   if (created.outcome.kind !== 'created') return
   const handle = created.outcome.handle
+  const id = handle.session.id
   assert.ok(handle.client !== undefined, 'the official create must carry its exact Client owner')
 
   const agents = host.ctx.get('agents') as unknown as {
