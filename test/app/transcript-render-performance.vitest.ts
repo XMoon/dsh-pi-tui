@@ -192,6 +192,46 @@ test('ordinary assistant streaming replaces only the dirty mounted block', async
   assert.equal(diagnostics(app).contentCommits, 0)
 })
 
+
+test('unchanged pending tails leave live Thinking updates to transcript publication', async () => {
+  const { app, terminal } = startApp(100, 40)
+  const folder = startLiveFolder()
+  app.setDisplayPreset('full')
+  folder.applyLiveInput(liveReasoning('initial reasoning'))
+  showFolder(app, folder)
+  app.toggleThinkingExpanded()
+  app.setPendingInputPresentation({ queued: [], tail: [], running: true })
+  await terminal.waitForRender()
+  assert.ok(terminal.getViewport().join('\n').includes('initial reasoning'))
+
+  const context = { kind: 'context' as const, row: { id: 'ctx', text: 'pending context' } }
+  const scenarios = [
+    { queued: [], tail: [], running: true },
+    { queued: [{ id: 'q', text: 'queued followup', mode: 'followup' as const }], tail: [], running: true },
+    { queued: [], tail: [context], running: true },
+  ]
+  for (const [index, presentation] of scenarios.entries()) {
+    if (index === 2) {
+      app.setPendingInputPresentation(presentation)
+      await terminal.waitForRender()
+      assert.ok(terminal.getViewport().join('\n').includes(context.row.text))
+    }
+    const delta = 'reasoning-witness-' + index
+    folder.applyLiveInput(liveReasoning('\n' + delta))
+    app.setPendingInputPresentation(structuredClone(presentation))
+    await terminal.waitForRender()
+    const view = terminal.getViewport().join('\n')
+    assert.ok(view.includes('initial reasoning'), 'the expanded Thinking card remains visible')
+    assert.ok(!view.includes(delta), 'a pending-only refresh must not publish an unpublished Thinking delta')
+    if (index === 1) assert.ok(view.includes('queued followup'), 'the changed queue still paints')
+    if (index === 2) assert.ok(view.includes(context.row.text), 'the unchanged pending context remains visible')
+
+    showFolder(app, folder)
+    await terminal.waitForRender()
+    assert.ok(terminal.getViewport().join('\n').includes(delta), 'normal transcript publication paints the delta')
+  }
+})
+
 test('Focus collapsed and expanded streaming stays on the content path', () => {
   const { app } = startApp()
   const folder = startLiveFolder()
