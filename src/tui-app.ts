@@ -306,7 +306,6 @@ import { longMessageDisclosureWindow } from './tui/transcript/long-message-discl
 import { HistoryPanel } from './tui/panels/history-panel.ts'
 import type { HistorySearchSource } from './client/history/search.ts'
 import type { Diag } from './runtime/process/diagnostics.ts'
-import { createHistoryRecallScope, type HistoryRecallScope, type HistoryScopeSettlement } from './client/history/recall-scope.ts'
 import type { InputMemoryRecall } from './client/history/memory-recall.ts'
 import { QuestionFlow, QuestionFrame, type QuestionFlowDraft } from './tui/interaction/question.ts'
 import { ApprovalRuntime, type PendingApproval } from './tui/interaction/approval-runtime.ts'
@@ -1352,11 +1351,7 @@ export interface TuiAppEventsBase {
   /** The user submitted a line in the editor, with the request it was
    * raised by (the delivery mode is the RUNNER's to resolve — see
    * {@link ComposerSubmitRequest}). */
-  /** Submit one editor line. `scopeToken` is the accepted occurrence of the
-   *  OPEN editor-recall scope (see {@link TuiApp.rememberInput}), threaded into
-   *  the submission's persistence record so its settlement can be attributed to
-   *  exactly that occurrence; absent when no scope occurrence was recorded. */
-  onSubmit: (text: string, request: ComposerSubmitRequest, scopeToken?: number) => void
+  onSubmit: (text: string, request: ComposerSubmitRequest) => void
   /**
    * PR2/R5-1: the surface presents again after a stop() window that had
    * parked a draft-restore obligation (a legacy command's failed line whose
@@ -1374,7 +1369,7 @@ export interface TuiAppEventsBase {
    * keeps the pre-PR2 (clear-first) behavior for compositions that do not
    * provide the admission.
    */
-  beginComposerSubmission?: (text: string, request: ComposerSubmitRequest | 'steer', scopeToken?: number) => 'held' | 'legacy' | 'refused'
+  beginComposerSubmission?: (text: string, request: ComposerSubmitRequest | 'steer') => 'held' | 'legacy' | 'refused'
   /**
    * Clipboard paste with image intake (the paste-media action, plan M3):
    * the host consumed the key and asks the runner to probe the clipboard — an image lands as a draft
@@ -1393,12 +1388,10 @@ export interface TuiAppEventsBase {
    */
   onTerminalPastedPath?: (receipt: PastedPathReceipt) => void
   /**
-   * Whether a submitted line may enter the EDITOR history (both the
-   * in-memory recall and the editor's own stack; the runner's persisted
-   * JSONL history has its own guard). A multimodal line whose image
-   * placeholders die with their drafts must NOT be recalled as text —
-   * re-sending it would silently drop the images (review finding).
-   * Optional; absent keeps the unconditional behavior.
+   * Whether a submitted line may enter the process recall (and its editor
+   * mirror). A multimodal line whose image placeholders die with their drafts
+   * must NOT be recalled as text — re-sending it would silently drop the
+   * images. Optional; absent keeps the unconditional behavior.
    */
   shouldRememberInput?: (text: string) => boolean
   /**
@@ -2776,13 +2769,13 @@ export interface TuiAppOptions {
    */
   unstableFailSafeRelease?: () => void
   /**
-   * Ctrl+R input-history search (plan §27): the injected search source. The
-   * runner wires the file-backed implementation; the host owns the open/
-   * close/refresh/scope/accept lifecycle and never reads the filesystem
-   * itself. Optional — absent, Ctrl+R falls through unbound.
+   * Ctrl+R input-history search: the optional narrow local search source seam
+   * consumed by isolated surface tests. Production supplies the Host
+   * accepted-history read (`historySearchRead`) instead; the host owns the
+   * open/close/refresh/scope/accept lifecycle.
    */
   historySearchSource?: import('./client/history/search.ts').HistorySearchSource
-  /** The Remote-only private Host accepted-history read; absent on Direct.
+  /** The private Host accepted-history read.
    *  Kept opaque in the public options surface: the concrete port and its
    *  private wire contract must not enter the published declaration graph. */
   historySearchRead?: unknown
@@ -2792,13 +2785,10 @@ export interface TuiAppOptions {
    *  private wire contract never enters the published declaration graph. */
   historySeatFactory?: unknown
   /**
-   * Feature History PR2-A: the Split/Daemon Client root's process-lifetime
-   * input-recall memory, injected by the composition root. When present this
-   * mount holds THAT object instead of creating a Direct scoped kernel: the
-   * editor stack is its disposable mirror, and the recall projection survives
-   * the renderer's own HMR replacement. Absent on Direct (and on any mount
-   * whose history is not process-scoped), which keeps the existing scoped
-   * kernel unchanged.
+   * The Client root's process-lifetime input-recall memory, injected by the
+   * composition root. The editor stack is its disposable mirror, and the
+   * recall projection survives the renderer's own HMR replacement. A mount
+   * without it owns no recall authority.
    */
   inputRecall?: InputMemoryRecall
   /**
@@ -4121,19 +4111,7 @@ export class TuiApp {
   private readonly localMessages: LocalShellEntry[] = []
   /** Monotonic display order captured at the accepted Shell gesture. */
   private localShellAcceptedOrder = 0
-  /**
-   * The ONE Client-local input-recall kernel of this mount (TSP I-A): the
-   * recall projection, the OPEN scope's occurrences, the write owner's
-   * settlements and the hydration reseed reconcile all live there. The editor
-   * keeps its own ↑/↓ stack, rebuilt from the kernel's snapshot — never a
-   * second mirror and never a scope ledger on the app.
-   *
-   * Feature History PR2-A: absent when the composition root injected the
-   * Split Client's process-lifetime {@link memoryRecall} instead. Exactly one
-   * of the two recall authorities is present.
-   */
-  private readonly historyRecall: HistoryRecallScope | undefined
-  /** Feature History PR2-A: the Split Client root's process recall memory. */
+  /** The Client root's process recall memory; the editor stack mirrors it. */
   private readonly memoryRecall: InputMemoryRecall | undefined
   /** Ctrl+O master switch: expand the most recent turns' collapsible
    * entries (the ordinary fold) — and, in REGULAR Focus, the DERIVED
@@ -4510,8 +4488,8 @@ export class TuiApp {
     preempted: boolean
     close(): void
   } | undefined
-  /** The injected Ctrl+R search source (the runner wires the file-backed
-   * implementation; the host never touches the filesystem). */
+  /** The optional narrow local Ctrl+R search source (isolated surface tests);
+   *  production uses the Host accepted-history read instead. */
   private readonly historySearchSource: HistorySearchSource | undefined
   private readonly historySearchRead: unknown
   private readonly historySearchDiag: Diag | undefined
@@ -5744,7 +5722,7 @@ export class TuiApp {
       // `pwd` and turn a local-only command into a normal prompt submit.
       const serialized = serializeEditorInput(this.editor.getInputMode(), text)
       // P0 (empty-submission semantics): an EMPTY serialized wire form is
-      // a no-op — no history row, no session creation, no followup/steer,
+      // a no-op — no session creation, no followup/steer,
       // no queue mutation. Emptiness is judged on the WIRE form: a bare
       // `!` / `!!` shell mode has an empty BODY but serializes to a
       // non-empty prefix, so it passes exactly like the literal prefix
@@ -5776,7 +5754,7 @@ export class TuiApp {
         })
         return
       }
-      const scopeToken = this.rememberInput(serialized)
+      this.rememberInput(serialized)
       // Fresh user input supersedes any transient notice (a stale error
       // from the previous submission must not outlive the next one).
       this.clearNotify()
@@ -5790,7 +5768,7 @@ export class TuiApp {
       // scoped bridge holds the submitted images until this dispatch returns;
       // the business owner (runReservedSubmit/dispatchViaSession) takes its own
       // synchronous attachment reservation inside this call.
-      this.events.onSubmit(serialized, 'enter', scopeToken)
+      this.events.onSubmit(serialized, 'enter')
     }
     this.editor.onChange = () => {
       // FIRST: exact browse lifecycle. A recalled-row setText is the ONLY
@@ -5889,14 +5867,10 @@ export class TuiApp {
     this.imageTheme = options.imageTheme
     this.svgRasterLoader = options.svgRasterLoader
     this.historySearchSource = options.historySearchSource
-    // Feature History PR2-A: the SELECTED recall authority for this mount. An
-    // injected process memory means the Split Client backend: this renderer
-    // owns only the disposable editor mirror, never a mount-local ledger, so
-    // a same-PID HMR replacement re-projects the SAME store through the new
-    // editor stack instead of re-reading a file. Direct keeps its scoped
-    // kernel untouched.
+    // The injected process memory is the ONE recall authority: this renderer
+    // owns only the disposable editor mirror, so a same-PID HMR replacement
+    // re-projects the SAME store through the new editor stack.
     this.memoryRecall = options.inputRecall
-    this.historyRecall = options.inputRecall === undefined ? createHistoryRecallScope() : undefined
     if (this.memoryRecall !== undefined) {
       // First projection happens before any deliverable input can arrive.
       this.restoreEditorRecall(false)
@@ -6219,23 +6193,17 @@ export class TuiApp {
     }
     this.surfaceStopped = false
     // RFL009: complete the FULL accepted commit that settled while the
-    // surface was stopped — the recall/history row first (the text is still
+    // surface was stopped — the recall row first (the text is still
     // in the hold record), then the clear. The screen paints its FIRST
     // post-restart frame below, so the cleared composer is the only frame
     // the user ever sees; the stopped screen itself was never repainted.
     if (this.deferredAcceptedSettle !== undefined) {
       const deferred = this.deferredAcceptedSettle
       this.deferredAcceptedSettle = undefined
-      if (this.memoryRecall === undefined) {
-        if (deferred.remember) {
-          this.editor.addToHistory(deferred.text.trim())
-          this.historyRecall!.rememberAccepted(deferred.text)
-        }
-      } else if (deferred.remember) {
-        // Feature History PR2-A: the process memory was ALREADY committed at
-        // the logical settlement (record-after-callback must not depend on the
-        // physical screen). Re-presenting only re-projects that snapshot into
-        // the restarted mirror — the same owner is never remembered twice.
+      if (deferred.remember && this.memoryRecall !== undefined) {
+        // The process memory was ALREADY committed at the logical settlement
+        // (record-after-callback must not depend on the physical screen).
+        // Re-presenting only re-projects that snapshot into the restarted mirror.
         this.restoreEditorRecall(false)
       }
       this.clearSubmittedDraft()
@@ -8402,11 +8370,11 @@ export class TuiApp {
         // onChange, whose retention reconcile must never evict an image the
         // steer dispatch is about to hand to the business owner. Released after
         // the synchronous steer dispatch, like the submit paths.
-        // Feature History PR2-A (Split Client only): the same legacy record as
-        // the editor-action steer — once, before its clear, and only for a
-        // real deliverable MAIN-composer draft (an empty accelerated gesture
-        // sweeps the queue and delivers nothing). A child viewer is never the
-        // main composer, so its steer is not a parent recall input.
+        // The same process-recall record as the editor-action steer — once,
+        // before its clear, and only for a real deliverable MAIN-composer
+        // draft (an empty accelerated gesture sweeps the queue and delivers
+        // nothing). A child viewer is never the main composer, so its steer is
+        // not a parent recall input.
         if (this.memoryRecall !== undefined
           && this.viewerMode === undefined
           && serializedDraftHasPayload(serialized)) {
@@ -8613,7 +8581,7 @@ export class TuiApp {
         return true
       },
       openHistorySearch: () => {
-        // Input-history search: unbound (no historySearchSource) is a
+        // Input-history search: unbound (no Host read and no local source) is a
         // HOST-GUARDED NO-OP — the host owns Ctrl+R and consumes it even
         // when there is nothing to search; it must NEVER fall through to a
         // plugin for that reason (convergence §4.9: only GENUINE feature
@@ -8962,37 +8930,27 @@ export class TuiApp {
     }
   }
 
-  /** Record a submitted line into the editor history and the recall kernel.
-   * The host may REFUSE via `shouldRememberInput` (e.g. a multimodal draft
-   * whose placeholders die with their drafts — recalling it would re-send dead
-   * placeholders as plain text; review finding). The accepted occurrence's
-   * OCCURRENCE token comes from the shared kernel, never from the History IO. */
-  private rememberInput(text: string): number | undefined {
+  /** Record a submitted line into the injected process recall and mirror it
+   * into the editor stack. The host may REFUSE via `shouldRememberInput` (e.g.
+   * a multimodal draft whose placeholders die with their drafts — recalling it
+   * would re-send dead placeholders as plain text). */
+  private rememberInput(text: string): void {
     const trimmed = text.trim()
-    if (trimmed === '') return undefined
-    if (this.events.shouldRememberInput?.(text) === false) return undefined
-    if (this.memoryRecall !== undefined) {
-      // Feature History PR2-A: the process store is the authority and the
-      // editor stack is its disposable mirror. The legacy clear-first path
-      // owns no scope occurrence, so it returns no token: the write owner's
-      // row settlement has nothing to attribute in this backend.
-      this.memoryRecall.remember(trimmed)
-      // The root may evict an older candidate when its bounded window is full;
-      // never unshift an independent editor row that the authoritative root no
-      // longer projects.
-      this.restoreEditorRecall(false)
-      return undefined
-    }
-    this.editor.addToHistory(trimmed)
-    return this.historyRecall!.rememberAccepted(trimmed)
+    if (trimmed === '') return
+    if (this.events.shouldRememberInput?.(text) === false) return
+    if (this.memoryRecall === undefined) return
+    this.memoryRecall.remember(trimmed)
+    // The root may evict an older candidate when its bounded window is full;
+    // never unshift an independent editor row that the authoritative root no
+    // longer projects.
+    this.restoreEditorRecall(false)
   }
 
   /**
-   * Re-project the selected recall authority into the renderer after an
-   * ASYNCHRONOUS same-scope seed commit. The authority itself (the Split
-   * Client's root memory) already committed the new projection; this only
-   * rebuilds the disposable editor mirror and restores an active browse draft.
-   * Direct never calls it (its reseed path goes through `resetInputHistory`).
+   * Re-project the injected process recall into the renderer after an
+   * asynchronous same-scope seed commit. The root memory already committed the
+   * new projection; this only rebuilds the disposable editor mirror and
+   * restores an active browse draft.
    */
   reseedInputRecall(): void {
     if (this.memoryRecall === undefined || this.disposed) return
@@ -9008,19 +8966,18 @@ export class TuiApp {
     this.restoreEditorRecall(false)
   }
 
-  /** The selected recall authority's newest-first projection. */
+  /** The injected process recall's newest-first projection. */
   private recallSnapshot(): readonly string[] {
-    return this.memoryRecall?.snapshot() ?? this.historyRecall!.snapshot()
+    return this.memoryRecall?.snapshot() ?? []
   }
 
-  /** Rebuild the editor's ↑/↓ stack from the selected recall authority's
-   *  newest-first snapshot (the Direct kernel or the Split Client process
-   *  memory). `addToHistory` unshifts, so the snapshot is fed oldest→newest;
-   *  the authority already collapsed consecutive duplicates and applied the
-   *  cap, so the editor ends up holding exactly the projection it owns. Called
-   *  for a whole-context replacement (scope publish/hydration/reset) and for a
-   *  live accepted rpcId merge that can remove a previously projected Host row;
-   *  a non-browse settlement keeps the visible draft untouched. */
+  /** Rebuild the editor's ↑/↓ stack from the injected process recall's
+   *  newest-first snapshot. `addToHistory` unshifts, so the snapshot is fed
+   *  oldest→newest; the authority already collapsed consecutive duplicates and
+   *  applied the cap, so the editor ends up holding exactly the projection it
+   *  owns. Called for a whole-context replacement (scope publish/reset) and for
+   *  a live accepted rpcId merge that can remove a previously projected Host
+   *  row; a non-browse settlement keeps the visible draft untouched. */
   private restoreEditorRecall(restoreBrowseDraft: boolean): void {
     // A cold hydration reseed may land while the user is browsing the
     // provisional recall with their own non-empty draft. The base editor owns
@@ -9028,9 +8985,6 @@ export class TuiApp {
     // host copy FIRST and restore it after the list replacement. A formal
     // owner publication must always DROP it (never restore A's draft into B).
     const browseDraft = this.editor.takeHistoryBrowseDraft()
-    if (!restoreBrowseDraft) {
-      // The take above cleared any bookmark; a publication never restores it.
-    }
     this.editor.clearHistory()
     const entries = this.recallSnapshot()
     for (let index = entries.length - 1; index >= 0; index -= 1) {
@@ -9056,104 +9010,18 @@ export class TuiApp {
   }
 
   /**
-   * Seed the editor's recall history from persisted entries (newest first).
-   * The kernel snapshot is filled with the SAME semantics as the editor (only
-   * consecutive duplicates collapse, the 100-entry cap applies), so the
-   * snapshot always equals what ↑/↓ can recall — non-consecutive repeats like
-   * `['a', 'b', 'a']` are legal history and must survive the round-trip.
-   * An APPEND, never a replace: it does not open or close a scope.
-   * @param entries - persisted entries, most recent first.
-   */
-  seedInputHistory(entries: readonly string[]): void {
-    // Feature History PR2-C: the Split Client's recall authority is the scoped
-    // root (real admitted inputs plus its Host seed). An external Direct file
-    // seed must never enter it, so this import path is inert there.
-    if (this.memoryRecall !== undefined) return
-    // addToHistory unshifts, so seed oldest→newest to keep the persisted order.
-    for (let index = entries.length - 1; index >= 0; index -= 1) {
-      const entry = entries[index]
-      if (entry === undefined) continue
-      const trimmed = entry.trim()
-      if (trimmed !== '') this.editor.addToHistory(trimmed)
-    }
-    this.historyRecall!.seed(entries)
-  }
-
-  /**
-   * REPLACE the whole recall history (editor + kernel snapshot) with the
-   * entries of the CURRENT workspace. Session switches must not recall the
-   * previous workspace's inputs nor pollute the new workspace's persisted
-   * history, so the host resets on every session change. The OPEN scope's
-   * occurrences ride along: every successful write keeps its own row once, a
-   * policy-skipped occurrence is inserted where its settlement placed it, and
-   * a still-unsettled occurrence keeps its rank in the scope's submission
-   * order (the kernel's own reconcile). The commit closes the scope, so
-   * ordinary submissions use the plain {@link rememberInput} path again.
-   * Feature History PR2-A: Direct-only. On the Split Client this method is not
-   * a recall import entry — the root is written by real admitted inputs and
-   * its bounded Host seed alone, so a cold Direct reseed cannot change the list
-   * or the live draft.
-   * @param entries - the new workspace's persisted entries, newest first.
-   * @param owner - the owner whose hydration committed this reseed. The
-   *   sessionless boot seed passes no owner: it only seeds the recall pool and
-   *   leaves the scope open (boot is not a published Session).
-   */
-  resetInputHistory(entries: readonly string[], owner?: string, writeIds?: readonly (string | undefined)[]): void {
-    if (this.memoryRecall !== undefined) return
-    // The kernel is the ONLY recall state: reset it first, then mirror its
-    // snapshot into the editor. Re-seeding through `seedInputHistory` here
-    // would feed the kernel twice. The PREVIOUS snapshot is the browse's own
-    // entry list (needed to recognise/restore an active browse draft).
-    this.historyRecall!.reset(entries, owner, writeIds)
-    this.restoreEditorRecall(true)
-  }
-
-  /**
    * Open the EDITOR-RECALL SCOPE of the owner a commit section is publishing
    * (ordinary transition, fork adoption) or creating (the first Session). The
-   * owner's hydration reseeds ↕ recall from its disk rows afterwards, so inputs
-   * accepted in that gap belong to the new owner and must survive the reseed.
-   * A REPLACED owner's pending submissions are dropped with the scope — that is
-   * what keeps Session A's input out of Session B's recall — while the
-   * SESSIONLESS pool's entries are ADOPTED by the first published owner (that
-   * submission is persisted under the new Session; there is no outgoing owner
-   * to fence).
-   * Feature History PR2-C: the root is bound to the published carrier+Session
-   * by the application before this renderer call; the renderer only drops the
-   * outgoing browse bookmark and rebuilds from the current root projection.
-   * @param owner - the published Session's id.
+   * root is bound to the published carrier+Session by the application before
+   * this renderer call; the renderer drops the outgoing browse bookmark and
+   * rebuilds its disposable mirror from the current root projection.
+   * @param _owner - the published Session's id.
    */
-  beginInputHistoryScope(owner: string | undefined): void {
-    if (this.memoryRecall !== undefined) {
-      this.restoreEditorRecall(false)
-      return
-    }
-    this.historyRecall!.begin(owner)
+  beginInputHistoryScope(_owner: string | undefined): void {
     this.restoreEditorRecall(false)
   }
 
-  /**
-   * Record ONE settlement of the OPEN scope, in append order, straight into
-   * this mount's recall kernel. The input-history owner calls this from the
-   * SAME synchronous stack as its append (the detached task's factory is
-   * invoked synchronously) and ALSO when its write policy skips a submission,
-   * and it carries the submission's occurrence token whenever the settled
-   * submission was a scope Enter. That token — not the text — is what
-   * attributes the settlement to exactly one occurrence, so repeated identical
-   * submissions stay distinguishable, and the ordering of the settled
-   * submissions is what places them against every other session-history writer
-   * (a steer, a shell line, a sessionless command). Never touches the draft or
-   * replays a UI key.
-   * @param settlement - the settlement facts (see {@link HistoryScopeSettlement}).
-   */
-  settleScopeInput(settlement: HistoryScopeSettlement): void {
-    // Feature History PR2-A: the process memory has no scope ledger to settle
-    // (its input was committed at the renderer's accepted boundary) and the
-    // Split Client writer reports no occurrence token. Direct keeps the ledger.
-    this.historyRecall?.settle(settlement)
-  }
-
-  /** The current recall snapshot (newest first) for persistence. */
+  /** The current recall snapshot (newest first). */
   getInputHistory(): readonly string[] {
     return this.recallSnapshot()
   }
@@ -10142,11 +10010,11 @@ export class TuiApp {
   }
 
   /**
-   * Ctrl+R input-history search (Phase 3B / B3-A): replace the EDITOR SEAT with
-   * the History tenant. The Transcript keeps rendering above it, the ordinary
-   * footer keeps rendering below it and no overlay/screen is created. The host
-   * owns only the tenant lease; the panel owns the query/scope/results/Preview
-   * state and the injected search source owns the filesystem.
+   * Ctrl+R input-history search: replace the EDITOR SEAT with the History
+   * tenant. The Transcript keeps rendering above it, the ordinary footer keeps
+   * rendering below it and no overlay/screen is created. The host owns only
+   * the tenant lease; the panel owns the query/scope/results/Preview state and
+   * the injected Host or local search source owns the reads.
    *
    * A second Ctrl+R while the panel is up is a no-op, and a live blocking owner
    * (Question / Approval / Save Location) makes the request a SILENT REFUSE —
@@ -25916,9 +25784,6 @@ export class TuiApp {
           // text, or ↑ would still consume the obsolete row.
           this.memoryRecall.remember(hold.text, officialRequestId)
           this.restoreEditorRecall(false)
-        } else {
-          this.editor.addToHistory(hold.text.trim())
-          this.historyRecall!.rememberAccepted(hold.text)
         }
       } else if (hostAccepted && this.memoryRecall !== undefined) {
         this.restoreEditorRecall(true)
@@ -26064,7 +25929,7 @@ export class TuiApp {
       // draft intact and does NOT fire a parent submit.
       return
     }
-    const scopeToken = this.rememberInput(serialized)
+    this.rememberInput(serialized)
     // The SCOPED bridge: reserve the submitted images BEFORE the clear (which
     // retires the seat's undo history) and release after the synchronous
     // submit dispatch. The business owner takes its own submission pin inside
@@ -26079,7 +25944,7 @@ export class TuiApp {
       // Reset BEFORE the dispatch: a synchronous rejection restores the
       // serialized text (and with it the mode) through setEditorText.
       this.resetEditorMode()
-      this.events.onSubmit(serialized, request, scopeToken)
+      this.events.onSubmit(serialized, request)
       this.requestRender()
     } finally {
       bridgeRelease?.()

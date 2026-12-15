@@ -34,10 +34,9 @@ import { loadProfileDirectory, mountRootInclude } from '@deepseek-ai/dsh-app-boo
 import { unzipEntries } from '../support/zip-entries.ts'
 import { parseCommand } from '@deepseek-ai/dsh-commands'
 import { TuiApp, type OwnedRunner } from '../../src/tui-app.ts'
-import type { TuiCommandRunner } from '../../src/commands.ts'
+import { registerTuiCommands, type TuiCommandRunner } from '../../src/commands.ts'
 import { createClientCommandRegistry } from '../../src/app/command/client-command-registry.ts'
 import { createDiag } from '../../src/runtime/process/diagnostics.ts'
-import { registerTuiCommandsWithDirectSeams } from '../support/register-tui-commands.ts'
 import { settingsDirectPageConfig } from '../support/settings-direct-page-stubs.ts'
 import type { WebProviderSettings } from '../../src/runtime/config-port.ts'
 
@@ -648,18 +647,7 @@ async function mountSettingsWorkspace(
   }
   const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {}, runOwned: owned }, {})
   app.start()
-  const defs: { name: string; handler?: (invocation: { rawInput: string }) => unknown }[] = []
-  const commands = {
-    register: (definition: { name: string; handler?: (invocation: { rawInput: string }) => unknown }) => {
-      defs.push(definition)
-      return () => {}
-    },
-    list: () => [],
-    find: () => undefined,
-    execute: async () => undefined,
-  }
-  const ctx = new Context()
-  ctx.provide('commands', commands as never)
+    const ctx = new Context()
   ctx.provide('skills', { list: async () => [], get: async () => undefined, find: () => undefined, execute: async () => undefined } as never)
   const base: Record<string, unknown> = {
     ctx,
@@ -675,7 +663,6 @@ async function mountSettingsWorkspace(
     currentNotificationMode: () => 'unfocused' as const,
     currentNotificationMethod: () => 'auto' as const,
     signal: new AbortController().signal,
-    commandRegistry: commands,
     clientCommands: createClientCommandRegistry(parseCommand),
     recordExtensionError: () => {},
     clearExtensionError: () => {},
@@ -695,7 +682,6 @@ async function mountSettingsWorkspace(
     forceContextMeasurementResult: () => ({ value: undefined, observation: 'unavailable' as const }),
     backendKind,
     subscribeSessionScopeInvalidation: () => () => {},
-    listScopedCommands: () => [],
     displayPreset: () => app.displayPreset(),
     setDisplayPreset: () => ({ kind: 'unchanged' as const, preset: 'full' as const }),
     refreshStatus: () => {},
@@ -721,7 +707,7 @@ async function mountSettingsWorkspace(
   const runner = new Proxy(base, {
     get: (target, property) => property in target ? target[property as string] : () => undefined,
   }) as unknown as TuiCommandRunner
-  registerTuiCommandsWithDirectSeams(runner)
+  registerTuiCommands(runner)
   const view = (): string => vt.getViewport().map(line => line.replace(/\x1b\[[0-9;]*m/g, '')).join('\n')
   /**
    * Wait for the workspace's SETTLED status word.
@@ -755,9 +741,9 @@ async function mountSettingsWorkspace(
   }
   return {
     async open(): Promise<void> {
-      const definition = defs.find(candidate => candidate.name === 'settings')
+      const definition = runner.clientCommands.get('settings')
       assert.ok(definition?.handler !== undefined, '/settings must be registered')
-      definition.handler({ rawInput: '' })
+      ;(definition.handler as unknown as (invocation: { rawInput: string }) => unknown)({ rawInput: '' })
       await vt.waitForRender()
     },
     async key(data: string): Promise<void> {

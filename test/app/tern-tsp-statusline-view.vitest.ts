@@ -376,8 +376,6 @@ async function mountStatuslineHarness(options: {
     extendLoadedHistory: () => false,
     settleLocalSubmitAck: () => {},
     markSubmitLatency: () => {},
-    observeDurableSubmission: () => {},
-    observeDirectPendingSubmissionEvent: () => false,
     markContextDirty: () => {},
     refreshContextMeasurement: () => {},
     currentWorkingFromLog: () => false,
@@ -1116,4 +1114,261 @@ test('a hidden Tasks placement paints nothing, so no action survives', () => {
   }))
   const rows = nativeStatuslineRows(tasksSnapshot(), presentation, undefined, { tasksAction: TASKS_ACTION })
   assert.deepEqual(rows, [], 'the hidden placement produces no status row at all')
+})
+
+// ── Remote USER custom footer mount witness (F23) ───────────────────────────
+
+test('a Remote USER custom footer mounts through production selection, ignores merged PROJECT command content, and keeps its captured config and legal notices', async () => {
+  const pane = installTspPane({ kinds: ['col', 'card', 'section', 'md', 'code', 'badge', 'tool', 'status', 'seg'] })
+  try {
+    const session = await openOn(pane)
+    const { RemoteConfigPort } = await import('../../src/runtime/remote/config-remote.ts')
+    const { createSettingsRuntime } = await import('../../src/app/surface/settings-runtime.ts')
+    const { selectRendererMount, productionTspConnector } = await import('../../src/app/bootstrap/renderer-selection.ts')
+
+    const layout = {
+      schemaVersion: 1,
+      rows: [{
+        left: [{ id: 'cwd' }, { id: 'git-branch' }, { id: 'user:environment' }],
+        right: [{ id: 'context', format: 'percent' }],
+        separator: { text: '|' },
+      }],
+    }
+    // The same id exists as a hostile PROJECT-only command in the merged
+    // document and as a USER text definition. Only the USER layer is trusted,
+    // and the TSP projection must never carry the merged command content.
+    const projectCommand = {
+      schemaVersion: 1 as const,
+      id: 'user:environment',
+      kind: 'command' as const,
+      command: 'printf PROJECT_ONLY_FOOTER_MARKER',
+    }
+    const merged = {
+      footer: 'command',
+      footerFallbackMode: 'custom',
+      footerLayout: layout,
+      footerCustomItems: [projectCommand],
+    }
+    const user = {
+      footer: 'command',
+      footerFallbackMode: 'custom',
+      footerLayout: layout,
+      footerCustomItems: [
+        { schemaVersion: 1 as const, id: 'user:environment', kind: 'text' as const, text: 'prod-cluster' },
+        { schemaVersion: 2, id: 'user:stale-schema', kind: 'text' as const, text: 'ignored' },
+        { schemaVersion: 1 as const, id: 'user:bad-kind', kind: 'unknown' },
+      ],
+    }
+    const rawMerged = JSON.stringify(merged)
+    const rawUser = JSON.stringify(user)
+    const generation = { id: 1 }
+    let describeCalls = 0
+    let mutateCalls = 0
+    const port = new RemoteConfigPort({
+      connection: { generation: { getSnapshot: () => generation, subscribe: () => () => {} } },
+      remote: {
+        $on: () => () => {},
+        settings: {
+          describe: async () => {
+            describeCalls += 1
+            return {
+              ok: true as const,
+              value: {
+                writable: true,
+                hasDocument: true,
+                namespaces: [{
+                  ns: 'pi-tui-preferences',
+                  value: structuredClone(merged),
+                  user: structuredClone(user),
+                  revision: 1,
+                }],
+              },
+            }
+          },
+          mutate: async () => {
+            mutateCalls += 1
+            return { ok: true as const, value: { revision: 2 } }
+          },
+        },
+        llm: { listConfigurableProviders: async () => ({ ok: true as const, value: [] }) },
+        permissionPresets: { catalog: async () => ({ ok: true as const, value: { options: [] } }) },
+        agentPresets: { list: async () => ({ ok: true as const, value: { presets: [] } }) },
+      },
+    } as never)
+    await port.describe()
+    assert.equal(port.configReadiness(), 'ready', 'the real Remote ConfigPort is ready')
+    const tuiSettings = port.tuiSettings
+    assert.ok(tuiSettings !== undefined, 'the Remote TUI settings namespace is projected')
+    let userItemReads = 0
+    let tuiDocReads = 0
+    const readUserItems = port.footerCustomItems.get
+    port.footerCustomItems.get = () => {
+      userItemReads += 1
+      return readUserItems.call(port.footerCustomItems)
+    }
+    const readTuiSettings = tuiSettings.get
+    tuiSettings.get = () => {
+      tuiDocReads += 1
+      return readTuiSettings.call(tuiSettings)
+    }
+    const settings = createSettingsRuntime({
+      surface: {
+        app: { notify: () => {} } as never,
+        status: { snapshot: () => emptyStatusSnapshot(), subscribe: () => () => {} },
+      },
+      signal: new AbortController().signal,
+      tuiSettings,
+      settingsForms: undefined,
+      isCleanedUp: () => false,
+      backend: { config: port },
+      diag: { info: () => {}, warn: () => {}, error: () => {}, debug: () => {}, dispose: () => {} } as never,
+      status: { refresh: () => {} },
+      extensions: () => undefined,
+    } as never)
+
+    const mount = await selectRendererMount({
+      log: () => {},
+      env: { DSH_PI_TUI_RENDERER: 'tsp' },
+      resolveFooterConfig: () => settings.resolveTspFooterConfig(),
+      connectTsp: productionTspConnector({
+        copyVisual: async () => false,
+        displayState: { preset: 'full' },
+        requestExit: () => {},
+        onFatal: () => {},
+        log: () => {},
+        logError: () => {},
+        connect: async () => session,
+      }),
+    })
+    assert.ok(mount !== undefined, 'the production selection produced a mount')
+
+    const surface = createSurfaceRuntime({
+      tuiVersion: '0.0.0-test',
+      notificationPresentation: nullPresentation,
+      notificationMode: undefined,
+      notificationMethod: undefined,
+      mainProgressAuthority: 'host-snapshot',
+      terminalProgress: undefined,
+      createPluginManagerPanel: createPluginManagerWorkspacePanel,
+    })
+    const expectedNotices = [
+      'Invalid custom footer items were skipped.',
+      'TSP cannot run command footer; saved native fallback shown.',
+      'Custom footer separators are not supported in TSP; settings were preserved.',
+    ]
+    const dockNotices = (): string[] => wireNodes(pane)
+      .filter(node => node.k === 'text')
+      .map(node => String(node.p.text ?? ''))
+      .map(text => (text.startsWith('! ') ? text.slice(2) : text))
+    const assertLegalNotices = (phase: string): void => {
+      const texts = dockNotices()
+      for (const notice of expectedNotices) {
+        assert.equal(texts.filter(text => text === notice).length, 1,
+          `${phase}: "${notice}" exactly once in ${JSON.stringify(texts)}`)
+      }
+      assert.ok(!texts.some(text => text.includes('Some footer items are unavailable in TSP')),
+        `${phase}: the valid USER text placement adds no fourth notice`)
+    }
+    try {
+      surface.start({
+        events: { onSubmit: () => {}, onExit: () => {} },
+        renderer: mount,
+        workspaceRoot: '/tmp',
+        iconStyle: 'emoji',
+        displayState: { preset: 'full' },
+        historySearchSource: { search: () => Promise.reject(new Error('not exercised')) },
+        readImage: () => Promise.reject(new Error('not exercised')),
+        imageScope: () => undefined,
+        present: { call: () => undefined, result: () => undefined },
+        sessionCwd: () => '/tmp',
+        captureHistoryScope: () => ({ sessionId: 'remote-footer-chain', isCurrent: () => true }),
+        onTerminalResize: () => {},
+        copySelection: async () => false,
+        deliveredFiles: { snapshot: () => undefined, isCurrent: () => false },
+        openExternalUrl: () => {},
+        readClipboardText: async () => undefined,
+        imageFallbackColor: (text: string): string => text,
+      } as never)
+      await drawn('the three legal Remote footer notices on the dock', () =>
+        expectedNotices.every(notice => dockNotices().filter(text => text === notice).length === 1))
+      assertLegalNotices('at mount')
+      const readsAtMount = { user: userItemReads, doc: tuiDocReads }
+      assert.equal(readsAtMount.user, 1, 'the mount reads the USER custom items once')
+      assert.equal(readsAtMount.doc, 1, 'the mount resolves the settings document once')
+
+      const base = emptyStatusSnapshot()
+      const status = (cwd: string, branch: string, percent: number): StatusSnapshot => ({
+        ...base,
+        workspace: { cwd, branch },
+        usage: {
+          ...base.usage,
+          tokens: { input: 1_000, output: 200, cacheRead: 0, cacheWrite: 0 },
+          context: { usedTokens: percent * 10_000, windowTokens: 1_000_000, percent },
+        },
+      } as unknown as StatusSnapshot)
+      surface.commitStatus(status('/workspaces/REMOTE_FIRST_WS', 'REMOTE_FIRST_BRANCH', 72) as never, {}, undefined)
+      await drawn('the Remote USER text and status facts on the wire', () =>
+        liveStatusRows(pane).some(row => row.segs.some(seg => seg.text === 'prod-cluster'))
+          && liveStatusRows(pane).some(row => row.segs.some(seg => seg.text.includes('REMOTE_FIRST_BRANCH'))))
+      const initialRows = liveStatusRows(pane)
+      assert.equal(initialRows.length, 1, 'the USER custom fallback layout mounts one status row')
+      assert.deepEqual(initialRows[0]!.segs.map(seg => seg.key),
+        ['footer-r1-l0', 'footer-r1-l1', 'footer-r1-l2', 'footer-r1-r0'])
+      assert.ok(initialRows[0]!.segs.some(seg => seg.text === 'prod-cluster'),
+        'the distinguishable USER text item is painted')
+      assert.ok(initialRows[0]!.segs.some(seg => seg.text.includes('72%')),
+        'the custom layout context placement is painted')
+      const painted = [
+        ...dockNotices(),
+        ...initialRows.flatMap(row => row.segs.map(seg => seg.text)),
+      ].join(' | ')
+      assert.ok(!painted.includes('PROJECT_ONLY_FOOTER_MARKER'),
+        'the merged PROJECT-only command string never reaches the wire')
+      assert.ok(!painted.includes('Unavailable: environment'),
+        'the USER text definition wins, not a command-unavailable marker')
+      assertLegalNotices('after the first status commit')
+
+      surface.display.notify('a later transient notice')
+      await drawn('the first transient notice', () =>
+        dockNotices().some(text => text.includes('a later transient notice')))
+      assertLegalNotices('after a transient notice')
+
+      surface.display.commitDisplaySubject({}, {}, undefined)
+      surface.display.notify('a second transient notice')
+      await drawn('the second transient notice after a repaint', () =>
+        dockNotices().some(text => text.includes('a second transient notice')))
+      assertLegalNotices('after a repaint and second transient notice')
+
+      const describeAtMount = describeCalls
+      surface.commitStatus(status('/workspaces/REMOTE_LATE_WS', 'REMOTE_LATE_BRANCH', 73) as never, {}, undefined)
+      await drawn('the late status commit keeps the captured custom footer', () =>
+        liveStatusRows(pane).some(row => row.segs.some(seg => seg.text.includes('REMOTE_LATE_BRANCH'))))
+      const lateRows = liveStatusRows(pane)
+      assert.equal(lateRows.length, 1, 'the captured layout still mounts one row')
+      assert.deepEqual(lateRows[0]!.segs.map(seg => seg.key),
+        ['footer-r1-l0', 'footer-r1-l1', 'footer-r1-l2', 'footer-r1-r0'])
+      assert.ok(lateRows[0]!.segs.some(seg => seg.text === 'prod-cluster'),
+        'the captured USER text survives the late status commit')
+      assert.ok(lateRows[0]!.segs.some(seg => seg.text.includes('73%')),
+        'the late status facts project through the captured custom layout')
+      assert.ok(!lateRows[0]!.segs.some(seg => seg.text.includes('REMOTE_FIRST_BRANCH')),
+        'the old status facts leave the committed row')
+      assertLegalNotices('after the late status commit')
+      assert.equal(userItemReads, readsAtMount.user,
+        'the mount uses its one captured USER config; the late status commit does not re-read it')
+      assert.equal(tuiDocReads, readsAtMount.doc,
+        'the mount uses its one captured settings document; the late status commit does not re-read it')
+      assert.equal(describeCalls, describeAtMount,
+        'the mount captured its footer config; a late status commit does not refresh Remote settings')
+      assert.equal(mutateCalls, 0, 'the TSP footer projection writes no settings')
+      assert.equal(JSON.stringify(merged), rawMerged, 'the merged settings document stays byte-identical')
+      assert.equal(JSON.stringify(user), rawUser, 'the USER settings document stays byte-identical')
+    } finally {
+      surface.dispose()
+      await surface.whenRendererReleased()
+      port.dispose()
+    }
+  } finally {
+    pane.restore()
+  }
 })

@@ -110,7 +110,7 @@ function startHarness(): Harness {
     },
     consumeDraftAttachments: () => {},
     markDispatch: () => {},
-    beginLocalSubmission: () => {},
+    prepareSubmissionFeedback: () => {},
     settleLocalSubmission: () => {},
     settleSubmitAck: () => {},
     notify: (message) => { notices.push(message) },
@@ -174,8 +174,6 @@ function startHarness(): Harness {
     },
     submissionRuntime,
     command: command as unknown as SubmissionControllerDeps<AgentLike>['command'],
-    commandPlane: { available: () => true, execute: async () => undefined },
-    backendKind: 'remote',
     backend: {
       hostFile: { canonicalizeMentions: async (_scope: unknown, text: string) => text } as never,
       // A live, empty semantic queue projection (the steer read).
@@ -193,10 +191,7 @@ function startHarness(): Harness {
     drafts: { images, files },
     status: { sessionCwd: () => '/tmp' },
     surface: { refreshPendingInput: () => {} },
-    history: {
-      persist: () => {},
-      persistAfterSession: async (resolveSession, persist) => { persist?.(await resolveSession()) },
-    },
+    submissionPresentation: { snapshot: () => undefined },
     viewer: { isViewing: () => false },
     extensions: {
       findContribution: () => undefined,
@@ -480,7 +475,7 @@ function startShellHarness(composerOverride?: unknown): ShellHarness {
     },
     consumeDraftAttachments: () => {},
     markDispatch: () => {},
-    beginLocalSubmission: () => {},
+    prepareSubmissionFeedback: () => {},
     settleLocalSubmission: () => {},
     settleSubmitAck: () => {},
     notify: (message) => { notices.push(message) },
@@ -578,8 +573,6 @@ function startShellHarness(composerOverride?: unknown): ShellHarness {
     },
     submissionRuntime,
     command: command as unknown as SubmissionControllerDeps<AgentLike>['command'],
-    commandPlane: { available: () => true, execute: async () => undefined },
-    backendKind: 'remote',
     backend: {
       hostFile: { canonicalizeMentions: async (_scope: unknown, text: string) => text } as never,
       pendingInputReader: { snapshot: () => ({ running: true, items: [] }) },
@@ -589,10 +582,7 @@ function startShellHarness(composerOverride?: unknown): ShellHarness {
     drafts: { images, files },
     status: { sessionCwd: () => '/tmp' },
     surface: { refreshPendingInput: () => {} },
-    history: {
-      persist: () => {},
-      persistAfterSession: async (resolveSession, persist) => { persist?.(await resolveSession()) },
-    },
+    submissionPresentation: { snapshot: () => undefined },
     viewer: { isViewing: () => false },
     extensions: {
       findContribution: () => undefined,

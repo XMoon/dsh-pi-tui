@@ -9,31 +9,19 @@
  *   live-session commit);
  * - the main presentation target the surface event routing mutates, and the
  *   main ephemeral streaming-tool-preview map;
- * - the approval-preview tool-arguments cache fed by the Direct/domain
- *   bookkeeping;
- * - the session-generation reset (the synchronous A2 seam: presentation state,
- *   the viewer teardown and the local submission echoes all drop before the
- *   new owner is published);
- * - `initLiveSession`: the ONE cold-hydration path of a live session (the
- *   transcript/stats folds, the goal/working/plan/title/todo folds, the
- *   resumed compaction projection, the footer/status refresh, the per-session
- *   editor recall and the late-bound command registration).
+ * - the approval-preview tool-arguments cache fed by the durable event route;
+ * - the synchronous session-generation reset before the new owner is published;
+ * - the cold hydration of the official Reader window and current-value projections.
  *
- * The module is deliberately neutral: it never imports a Host session/agent
- * package and never performs a Host lookup. The official DSH session
- * semantics this owner needs (the Session log, the session-title fold, the
- * session-projection plan read, the in-process model-selection install, the
- * live assistant-stream baseline) arrive through narrow injected capabilities,
- * so the Direct adapter stays the only place that maps official semantics onto
- * the current in-process implementation.
+ * The owner never imports a Host Agent or performs a Host lookup. Its reader,
+ * live inputs, current-value facts and currentness tokens arrive through the
+ * existing Remote composition.
  * @module @xmoon76/dsh-pi-tui/app/surface/session-presentation
  */
 
 import { compactionBracketFromLog, foldLiveMeasureEvent, measureEventKey, workingFromLog } from './compaction-presentation.ts'
 import type { ContextMeasureReason } from '../../domain/status/context-measurement.ts'
-import { foldGoal, goalTextOf } from '../../domain/status/derive-goal.ts'
-import { HISTORY_RECALL_LIMIT, type ParsedHistoryRecord } from '../../client/history/store.ts'
-import type { SessionRecallSeed } from '../../client/history/search.ts'
+import { goalTextOf } from '../../domain/status/derive-goal.ts'
 import { hydrateSessionUi } from './session-ui-hydrate.ts'
 import { StatsFolder } from '../../domain/status/stats.ts'
 import { applyStreamingToolPreviewEvent, applyStreamingToolPreviewInput, clearStreamingToolPreviewsForStep, type StreamingToolPreview, type ToolSummaryKeys } from './streaming-tool-preparing.ts'
@@ -45,25 +33,21 @@ import type {
   PresentationReadSnapshot,
   PresentationWindowRefoldProof,
 } from '../../runtime/presentation-read-port.ts'
-import type { TodoItem } from '../../tui-app.ts'
-import { runDetached } from '../../runtime/process/tasks.ts'
 import type { SurfaceDisplaySeam } from './display-seam.ts'
 import type { RoutedSessionEvent, SurfaceMainPresentation, SurfaceRuntime } from './runtime.ts'
 
 /**
  * The official CURRENT-VALUE facts of a session (M3-4 PR2) that a bounded
  * event window cannot own, because their source event may precede the window:
- * the title, the goal, the todo list and the workspace cwd. Each field is
+ * the title, the goal and the todo list. Each field is
  * present only when its official projection ANSWERED, and this object is
- * supplied on the Remote branch ALWAYS (an empty one means "the projections
+ * supplied by the official projections (an empty one means "the projections
  * cannot answer right now"): an absent field is therefore OMITTED — the
  * bounded window NEVER stands in for it (a recent window is not a session's
  * current value). A legal `null` (no goal / no todo write yet) hides the fact
- * the same way. Only the DIRECT branch folds these facts from its COMPLETE log
- * (there the object is absent altogether).
+ * the same way.
  */
 export interface PresentationCurrentFacts {
-  readonly cwd?: string
   readonly title?: string
   readonly goal?: { readonly objective: string; readonly phase: 'active' | 'paused' | 'blocked' | 'complete' } | null
   readonly todos?: readonly { readonly content: string; readonly status: 'pending' | 'in_progress' | 'completed' }[] | null
@@ -108,19 +92,7 @@ export interface RemoteWindowRehydrateOutcome {
  *  so the composition root instantiates the owner with the official type. */
 export type SessionPresentationEvent = (Parameters<TranscriptFolder['apply']>[0] extends readonly (infer E)[] ? E : never) & RoutedSessionEvent
 
-/** The structural live-session Agent facts this owner hydrates from. The
- *  object stays opaque: only the session id/header/log are its contract. */
-export interface LiveSessionAgent<Event> {
-  readonly session: {
-    readonly id: string
-    readonly header: { readonly cwd?: string }
-    snapshotEvents(): readonly Event[]
-  }
-}
-
-/** The narrow capabilities the presentation owner consumes. Nothing here is a
- *  Host lookup: the composition root maps each one onto the current in-process
- *  owner (Direct, status, history, command, submission, viewer). */
+/** The narrow presentation capabilities supplied by the Remote composition. */
 export interface SessionPresentationDeps<Event extends SessionPresentationEvent> {
   /** The mounted surface owner (its `app` is the live TuiApp once mounted). */
   readonly surface: SurfaceRuntime<Event>
@@ -133,32 +105,12 @@ export interface SessionPresentationDeps<Event extends SessionPresentationEvent>
   readonly summaryKeys: ToolSummaryKeys
   /** True once the runner is disposing: no hydration may start. */
   readonly isCleanedUp: () => boolean
-  /** The runner lifecycle signal: teardown aborts any in-flight cold history
-   *  scan (the per-hydration controller covers session replacement). */
-  readonly lifecycleSignal?: AbortSignal
   /** F10 (round 4): re-derive the footer status from the CURRENT folds —
    *  the composition root's `refreshStatusCheap` (it owns the semantic
    *  derivation and the commit). The re-hydrate path calls it after
    *  replacing the stats fold, so the footer never keeps rendering the
    *  pre-page figures. */
   readonly refreshStatusCheap: () => void
-  /** Official DSH log folds the composition root owns. */
-  readonly folds: {
-    readonly title: (events: readonly Event[]) => string | undefined
-  }
-  /** The in-process Direct facts (never a Direct import in this owner). */
-  readonly direct: {
-    /** Install the live session's model-selection projection. */
-    readonly installModelSelection: (agent: LiveSessionAgent<Event>) => void
-    /** The exact Agent's live assistant-stream baseline. */
-    readonly assistantStreamBaselineFor: (agent: LiveSessionAgent<Event>) => readonly AssistantLiveInput[]
-    /** Whether the live session is in plan mode (official session projection). */
-    readonly planActive: (agent: LiveSessionAgent<Event>) => boolean
-    /** The Session's EFFECTIVE working directory (official `workingDirectory`
-     *  projection read of the exact Session), or `undefined` when the
-     *  composition mounts no directory owner — never a Client-side guess. */
-    readonly effectiveCwd: (agent: LiveSessionAgent<Event>) => string | undefined
-  }
   /** The footer/status projections owned by the surface status owner (A5b-2). */
   readonly status: {
     readonly setGoalText: (text: string | undefined) => void
@@ -174,26 +126,6 @@ export interface SessionPresentationDeps<Event extends SessionPresentationEvent>
     readonly markContextDirty: () => void
     readonly refreshContextMeasurement: (reason: ContextMeasureReason) => void
   }
-  /** The per-session client-local input history (A5b-2 owns it; Direct only). */
-  readonly history?: {
-    readonly rememberCwd: (cwd: string) => void
-    readonly currentCwd: () => string
-    readonly records: (cwd: string) => readonly ParsedHistoryRecord[]
-    readonly setLastContent: (content: string | undefined) => void
-    /** The SAME Client-local history source's cold cross-cwd session recall
-     * reader (no content dedupe, all client history files). Feature History
-     * PR2-A: DIRECT only — the Split Client recalls from its process memory,
-     * so it injects no cold reader and the hydration tail never schedules one. */
-    readonly readSessionRecall?: (sessionId: string, signal?: AbortSignal) => Promise<SessionRecallSeed>
-  }
-  /**
-   * The exact ownership currentness fence for the asynchronous history read:
-   * the generation is captured BEFORE the await and re-checked after it.
-   */
-  readonly currentness: {
-    readonly captureGeneration: () => number
-    readonly isStillCurrent: (sessionId: string, generation: number) => boolean
-  }
   /** Late-bound command catalog registration (A5b-3 owns it). */
   readonly commands: {
     readonly register: () => void
@@ -207,14 +139,8 @@ export interface SessionPresentationDeps<Event extends SessionPresentationEvent>
     readonly resetAutoPop: () => void
     readonly teardownForSessionSwap: () => void
   }
-  /**
-   * The Remote-branch presentation reads (M3-4 PR2): absent on Direct. When
-   * present, `initLiveSession` hydrates through the semantic reader (the
-   * bounded official window + the live baseline) instead of a Direct Agent
-   * full-log snapshot, and the working/busy fallback reads the official
-   * `running` bit when the bounded window cannot prove a turn boundary.
-   */
-  readonly remote?: {
+  /** The official Reader and Session projections. */
+  readonly remote: {
     /** Read the current official window snapshot for the session. */
     readonly read: (sessionId: string) => Promise<PresentationReadSnapshot | undefined>
     /** The official `running` bit of the exact retained binding. */
@@ -222,7 +148,7 @@ export interface SessionPresentationDeps<Event extends SessionPresentationEvent>
     /** The official `plan` projection wire view (`{active, pending}`) of the
      *  exact retained binding (absent capability reads inactive). */
     readonly plan?: (sessionId: string) => { readonly active: boolean; readonly pending: boolean } | undefined
-    /** The official CURRENT-VALUE facts (title/goal/todos/cwd) of the exact
+    /** The official CURRENT-VALUE facts (title/goal/todos) of the exact
      *  retained session: their source events may precede the bounded window,
      *  so the projection — never the window — owns them. On the Remote branch
      *  this ALWAYS answers: an empty object means "the projections cannot
@@ -234,8 +160,7 @@ export interface SessionPresentationDeps<Event extends SessionPresentationEvent>
     readonly captureGeneration?: () => number
     /**
      * The §6.5 REMOTE TRANSPORT token capture (Connection generation +
-     * exact binding object), taken before the reader await. Absent on a
-     * Direct-shaped remote group.
+     * exact binding object), taken before the reader await.
      */
     readonly captureTransportToken?: (sessionId: string) => unknown
     /** Whether the captured transport token still matches the live identity
@@ -292,15 +217,7 @@ export interface SessionPresentation<Event extends SessionPresentationEvent> {
   toolArgs(callId: string): string | undefined
   /** Restore the main transcript's semantic latest/history anchor. */
   restoreMainTranscriptAnchor(): void
-  /** Rebuild every live-session surface after resume, create or swap. */
-  initLiveSession(agent: LiveSessionAgent<Event>): Promise<void>
-  /**
-   * The Remote-branch cold hydration (M3-4 PR2): the same ONE cold-hydration
-   * path over the semantic `PresentationReader` window (bounded coverage,
-   * official hasMore/loadingOlder), the opening-journal merge, the live
-   * baseline replay and the same presentation-only folds. Absent remote
-   * deps make this a no-op (the Direct branch owns `initLiveSession`).
-   */
+  /** Hydrate the official window and current projections after a Session publication. */
   initLiveRemoteSession(sessionId: string): Promise<RemoteHydrationOutcome | undefined>
   /** Re-apply the OFFICIAL current-value facts (title/goal/todos) of one
    *  session — the projection store's own change channel. The cold hydrate,
@@ -380,7 +297,7 @@ export function createSessionPresentation<Event extends SessionPresentationEvent
   deps: SessionPresentationDeps<Event>,
 ): SessionPresentation<Event> {
   // Incremental fold state for the live session's log; reset on switch. A
-  // resumed session is hydrated only by initLiveSession below, so startup
+  // resumed session is hydrated only by initLiveRemoteSession below, so startup
   // wiring never pre-folds the same event log a second time.
   
   let folder = new TranscriptFolder()
@@ -401,14 +318,13 @@ export function createSessionPresentation<Event extends SessionPresentationEvent
   const mainStreamingToolPreviews = new Map<string, StreamingToolPreview>()
 
   // The TUI-owned slash commands are registered by registerCommands()
-  // inside initLiveSession, exactly once after the first session exists.
+  // inside initLiveRemoteSession, after the Session becomes available.
   // The initial status projection is committed after session hydration (or
   // in the deferred branch below), so a resumed session never paints a
   // temporary empty stats projection.
   // A4-7 (plan §16): the presentation event routing is SURFACE-owned. The
-  // runner keeps only the Cordis registrations (thin delegations) plus the
-  // Direct assistant-stream INSTALL and the Direct/domain bookkeeping
-  // supplied through this narrow capability bundle. A4-4/A4-8: the same
+  // runner supplies the official live event route through the existing
+  // capability bundle. A4-4/A4-8: the same
   // bundle also carries the pending-input capabilities, the presentation
   // targets (folder/window/previews) and the repaint/search refresh
   // coordination, so it is attached BEFORE the startup calls into
@@ -425,11 +341,6 @@ export function createSessionPresentation<Event extends SessionPresentationEvent
   // Tool-call arguments by callId, for the approval-preview dialog.
   
   const callArgs = new Map<string, string>()
-
-  /** The ONE in-flight cold history scan of the current hydration. A session
-   *  replacement, a generation bump or teardown aborts it; its stale seed can
-   *  never reach the newer owner's recall kernel. */
-  let historyRecallController: AbortController | undefined
 
   /** The newest compaction boundary each session's LAST COMMITTED window showed.
    *  A reconcile compares against it to notice a lifecycle event the outage
@@ -461,8 +372,6 @@ export function createSessionPresentation<Event extends SessionPresentationEvent
   }
 
   const resetForGeneration = (): void => {
-    historyRecallController?.abort()
-    historyRecallController = undefined
     callArgs.clear()
     lastCommittedMeasureEvent.clear()
     liveMeasureBracket.clear()
@@ -473,7 +382,7 @@ export function createSessionPresentation<Event extends SessionPresentationEvent
     deps.viewer.resetAutoPop()
     // Remote current coverage is subject-owned: never carry another Session's
     // `hasMore` fact across a generation while the new Reader hydrates.
-    if (deps.remote !== undefined) deps.surface.setTranscriptSearchCoverage('loaded-history')
+    deps.surface.setTranscriptSearchCoverage('loaded-history')
     // A4-8: the search presentation state is surface-owned.
     deps.surface.resetSearchPresentation()
     windowController.latest()
@@ -523,8 +432,6 @@ export function createSessionPresentation<Event extends SessionPresentationEvent
    *  owners; the SAME surface repaint commits the new projection source and
    *  its empty transcript, then the Welcome/status projections settle. */
   const commitSessionlessPresentation = (): void => {
-    historyRecallController?.abort()
-    historyRecallController = undefined
     callArgs.clear()
     lastCommittedMeasureEvent.clear()
     liveMeasureBracket.clear()
@@ -563,106 +470,15 @@ export function createSessionPresentation<Event extends SessionPresentationEvent
    * plus every switch await the coordinator refresh themselves.
    */
   
-  /** The exact identity a cold history read was started under. */
-  interface HydrationRecallFence {
-    readonly generation: number
-  }
-
-  /** A cold history seed paired with the identity it was read under. */
-  interface FencedSessionRecallSeed {
-    readonly seed: SessionRecallSeed
-    readonly fence: HydrationRecallFence
-    /** A global reader failure was replaced by the current-cwd fallback. */
-    readonly degraded?: boolean
-  }
-
-  /**
-   * Read the cold cross-cwd session recall seed under ONE exact ownership
-   * fence (DIRECT only; Feature History PR2-A). The generation is captured
-   * BEFORE the read; the caller re-validates the returned fence in the SAME
-   * synchronous stack as the recall commit. A global read failure is
-   * diagnosed and falls back to the SAME session's current-cwd records (still
-   * passed through the kernel's writeId normalization) — never to an empty
-   * history and never to an unfiltered cwd pool.
-   */
-  const readSessionRecallForHydration = async (
-    sessionId: string,
-    signal: AbortSignal,
-  ): Promise<FencedSessionRecallSeed | undefined> => {
-    const readSessionRecall = deps.history?.readSessionRecall
-    if (readSessionRecall === undefined) return undefined
-    const fence: HydrationRecallFence = {
-      generation: deps.currentness.captureGeneration(),
-    }
-    try {
-      return { seed: await readSessionRecall(sessionId, signal), fence }
-    } catch (error) {
-      if (isAbortError(error)) return undefined
-      deps.diag.warn('session recall read failed; falling back to the current cwd file', {
-        sessionId,
-        error: error instanceof Error ? `${error.name}: ${error.message}` : String(error),
-      })
-      return { seed: currentCwdSessionRecallSeed(sessionId), fence, degraded: true }
-    }
-  }
-
-  /** Whether the captured cold-read identity is still the exact current owner.
-   *  MUST be called synchronously just before the recall commit — never before
-   *  an await. */
-  const isHistoryRecallFenceCurrent = (sessionId: string, fence: HydrationRecallFence): boolean => {
-    if (deps.isCleanedUp()) return false
-    return deps.currentness.isStillCurrent(sessionId, fence.generation)
-  }
-
-  /** The current cwd file's session rows in the seed shape (the documented
-   *  fallback when the cross-cwd reader fails globally). */
-  const currentCwdSessionRecallSeed = (sessionId: string): SessionRecallSeed => {
-    const history = deps.history
-    if (history === undefined) return { entries: [], writeIds: [] }
-    const records = history.records(history.currentCwd())
-    const scoped = records.filter(record => record.sessionId === sessionId).slice(-HISTORY_RECALL_LIMIT)
-    const newestFirst = [...scoped].reverse()
-    return {
-      entries: newestFirst.map(record => record.content),
-      writeIds: newestFirst.map(record => record.writeId),
-    }
-  }
-
-  /**
-   * The shared cold-hydrate body both branches converge on (M3-4 PR2): fold
-   * the events into the transcript/stats folders, replay the live baseline,
-   * derive the presentation-only folds (goal/working/plan/title/todo/
-   * compaction) and commit/repaint. The CALLER owns the event-source
-   * resolution (Direct: the full Agent log + its live baseline; Remote: the
-   * bounded reader window + its live inputs) and the working/plan values.
-   *
-   * `onLiveFoldInstalled` is the ONE internal Fold-ready handoff seam: it runs
-   * SYNCHRONOUSLY, within this body, at the exact statement where the hydrated
-   * folder/window/stats become the live routing targets (before the first
-   * `await` — this body has none). The Direct caller closes the opening journal
-   * there; see `initLiveSession` for the lost-event window that placement
-   * closes. Remote passes nothing: its live ingress owns delivery and the
-   * composition root closes the journal after the subscription installs.
-   */
+  /** Install the official bounded window and its current-value projections. */
   const hydratePresentation = async (input: {
     readonly sessionId: string
-    readonly cwd: string | undefined
     readonly events: readonly Event[]
     readonly liveBaseline: readonly AssistantLiveInput[]
-    /** The official plan fact. Direct folds the logged state (boolean); the
-     * Remote branch carries the projection's pending state too when the
-     * official source reports it. */
-    readonly planActive: boolean | { readonly effective: boolean; readonly pending?: boolean }
+    readonly planActive: { readonly effective: boolean; readonly pending?: boolean }
     readonly working: boolean
-    /**
-     * The official CURRENT-VALUE facts (M3-4 PR2). Present on the Remote
-     * branch, where `events` is only a BOUNDED window: the title/goal/todos of
-     * a long session may have been written before the window and must come
-     * from the projection, not from a fold that would read them as absent.
-     * Absent on Direct, whose `events` is the complete log.
-     */
-    readonly facts?: PresentationCurrentFacts
-  }, onLiveFoldInstalled?: () => void): Promise<void> => {
+    readonly facts: PresentationCurrentFacts
+  }): Promise<void> => {
     const events = input.events
     // This is the single cold-hydration path for a live session. Do not
     // pre-apply the same event log during runner wiring: a resumed session
@@ -675,17 +491,6 @@ export function createSessionPresentation<Event extends SessionPresentationEvent
     for (const liveInput of input.liveBaseline) {
       applyAssistantLiveInput(folder, statsFolder, mainStreamingToolPreviews, liveInput, deps.summaryKeys)
     }
-    // THE HANDOFF BOUNDARY (Direct): `folder`/`windowController`/`statsFolder`
-    // above are now the live routing targets, so a `session/event` delivered
-    // from this point on is applied incrementally by `routeSessionEvent`.
-    // Closing the opening journal HERE — still inside this synchronous body,
-    // never after `await hydratePresentation()` and never at the end of the
-    // `/new` transaction — makes cut → fold-install → close atomic: an event
-    // that arrives while the transition still settles its catalog/presentation
-    // tail is delivered once, in seq order, instead of being recorded into a
-    // journal whose cut was already consumed (and then discarded by
-    // `clearOpening`).
-    onLiveFoldInstalled?.()
     deps.diag.debug('session bootstrap scan', {
       scan: 'transcript',
       eventCount: events.length,
@@ -697,26 +502,8 @@ export function createSessionPresentation<Event extends SessionPresentationEvent
       elapsedMs: Number(hydrated.scanTimings.statsMs.toFixed(3)),
     })
     deps.surface.display.commitStatusFacts(planFacts(input.planActive))
-    if (input.facts !== undefined) {
-      // REMOTE: the official projections ARE the current-value authority. An
-      // unavailable one is OMITTED — the bounded window never stands in for a
-      // session-global fact (a recent window is not a session's current title,
-      // goal or standing todo list).
-      applyCurrentFacts(input.facts, deps.status, deps.surface.display)
-    } else {
-      // DIRECT: the COMPLETE log is the fold authority for the same facts.
-      deps.status.setGoalText(timedBootstrapScan(deps.diag, 'goal', events.length, () => foldGoal(events)))
-      deps.surface.display.commitStatusFacts({
-        sessionTitle: timedBootstrapScan(deps.diag, 'title', events.length, () => deps.folds.title(events)),
-        todos: timedBootstrapScan(deps.diag, 'todo', events.length, () => {
-          for (let index = events.length - 1; index >= 0; index -= 1) {
-            const event = events[index]
-            if (event?.type === 'todo/write') return (event.data as { readonly todos: readonly TodoItem[] }).todos
-          }
-          return []
-        }),
-      })
-    }
+    // Current values belong to the official projections, never to a bounded window.
+    applyCurrentFacts(input.facts, deps.status, deps.surface.display)
     // A resumed session may be mid-compaction. Reset the old phase first;
     // then re-arm only the newest live bracket, matching the log fold.
     const resumedCompaction = timedBootstrapScan(deps.diag, 'compaction', events.length, () => compactionBracketFromLog(events))
@@ -751,95 +538,12 @@ export function createSessionPresentation<Event extends SessionPresentationEvent
     // or subagents on screen until the next registry event.
     deps.surface.refreshTasks()
     deps.surface.refreshAgents()
-    // The session's own workspace joins the known-cwd set (Rule 2 for
-    // the all-directory search): a legacy-only history file in this cwd
-    // becomes recoverable immediately, even if it predates this process.
-    // The file-backed recall/dedupe anchor exists only on Direct (Feature
-    // History PR2-B); the Split Client has no JSONL capability at all.
-    const history = deps.history
-    if (history !== undefined) {
-      if (input.cwd !== undefined && input.cwd !== '') history.rememberCwd(input.cwd)
-      // The current cwd file's ACTUAL last row remains the persistence dedupe
-      // anchor (the write policy stays cwd-scoped). It is deliberately NOT used
-      // as the cross-cwd recall seed: the session's rows may live in several
-      // cwd files, and its true newest rows are the async reader's job below.
-      const historyCwd = history.currentCwd()
-      const historyRecords = history.records(historyCwd)
-      history.setLastContent(historyRecords.at(-1)?.content)
-    }
     // Session identity commit (create/resume/switch): the title AND the
     // terminal-local cwd follow the NEW session.
     deps.status.refreshTerminalTitle()
     deps.status.refreshTerminalCwd()
     deps.status.updateWelcomeCard()
     deps.commands.register()
-    // Cold cross-cwd session recall (Direct): ONE detached read per hydration.
-    // The synchronous hydration (first frame, command registration, input
-    // acceptance) is never blocked on the history scan; the scope stays open
-    // and keeps its accepted inputs provisional until this read commits. A
-    // superseded read is dropped before it can touch the kernel.
-    historyRecallController?.abort()
-    historyRecallController = undefined
-    // Feature History PR2-A: the cold cross-cwd recall scan is the DIRECT
-    // contract. The Split Client's ↑/↓ projection is its process memory, so
-    // it schedules no read, opens no abort controller and commits no reset —
-    // the anchor read above is the only file touch of this hydration.
-    if (deps.remote === undefined && deps.history?.readSessionRecall !== undefined && input.sessionId !== undefined) {
-      const sessionId = input.sessionId
-      const controller = new AbortController()
-      historyRecallController = controller
-      // Teardown (lifecycle abort) and owner replacement (controller.abort())
-      // both cancel the scan; the fence below rejects a result that survived
-      // an abort race.
-      const signal = deps.lifecycleSignal === undefined
-        ? controller.signal
-        : AbortSignal.any([controller.signal, deps.lifecycleSignal])
-      runDetached('session history recall', async () => {
-        const result = await readSessionRecallForHydration(sessionId, signal)
-        if (result === undefined || historyRecallController !== controller) return
-        // SAME synchronous stack as the commit: no await between this exact
-        // generation re-check and the kernel reset.
-        if (!isHistoryRecallFenceCurrent(sessionId, result.fence)) return
-        if (result.degraded === true) {
-          deps.surface.display.notify(
-            'Input history recall could not read every directory; using the current directory.',
-            'error',
-          )
-        }
-        deps.surface.display.resetInputHistory(result.seed.entries, sessionId, result.seed.writeIds)
-      }, { diag: deps.diag, sessionId: () => sessionId })
-    }
-  }
-
-  const initLiveSession = async (agent: LiveSessionAgent<Event>): Promise<void> => {
-    if (deps.isCleanedUp()) return
-    // Session transitions invalidate transient keyboard confirmation before
-    // any asynchronous hydration or bootstrap work begins, and open the
-    // hydration window (PR3-A: Loading + retired-source fence until the new
-    // fold's first commit).
-    deps.surface.display.beginSessionHydration()
-    // Setup installs this before publication; the idempotent call also
-    // covers test/direct adapters that hand an already-live Agent back to
-    // the runner. Its fold is the resume source of truth.
-    deps.direct.installModelSelection(agent)
-    const opening = deps.surface.openingJournal.cut(agent.session.id)
-    const events = opening === undefined
-      ? agent.session.snapshotEvents()
-      : mergeSessionEventCut(agent.session.snapshotEvents(), opening.events)
-    await hydratePresentation({
-      sessionId: agent.session.id,
-      cwd: deps.direct.effectiveCwd(agent),
-      events,
-      liveBaseline: deps.direct.assistantStreamBaselineFor(agent),
-      planActive: deps.direct.planActive(agent),
-      working: workingFromLog(events),
-      // The Direct opening journal stops RECORDING at the exact Fold-install
-      // boundary of this hydration: the rest of the transition (the awaited
-      // catalog refresh, the switch report) may legitimately produce Session
-      // events, and those must route into the freshly installed live folds
-      // instead of an already-consumed cut. `clearOpening(token)` keeps its
-      // final cleanup job (it drops the entry itself).
-    }, () => deps.surface.openingJournal.close(agent.session.id))
   }
 
   /**
@@ -853,7 +557,6 @@ export function createSessionPresentation<Event extends SessionPresentationEvent
    */
   const initLiveRemoteSession = async (sessionId: string): Promise<RemoteHydrationOutcome | undefined> => {
     if (deps.isCleanedUp()) return undefined
-    if (deps.remote === undefined) return undefined
     // PR3-A: the same hydration-window signal on the Remote branch.
     deps.surface.display.beginSessionHydration()
     // The fence tokens are captured BEFORE the await (plan §7.5 order:
@@ -895,16 +598,14 @@ export function createSessionPresentation<Event extends SessionPresentationEvent
     // PR-2): they come from the Session's own Host `piTuiPerformance`
     // projection, so a truncated window can no longer make the footer's
     // recent figures unknown.
-    // The official CURRENT-VALUE facts (title/goal/todos/cwd) — their source
+    // The official CURRENT-VALUE facts (title/goal/todos) — their source
     // events may precede this bounded window, so the projection owns them.
-    const facts = deps.remote.facts?.(sessionId)
+    const facts = deps.remote.facts(sessionId)
     await hydratePresentation({
       sessionId,
-      // The session's OWN workspace fact: the bounded window cannot carry it.
-      cwd: facts?.cwd,
       events,
       liveBaseline: snapshot.liveInputs,
-      ...(facts === undefined ? {} : { facts }),
+      facts,
       // The `plan` projection is the plan authority on the Remote branch;
       // its absence reads inactive (the projection capability is absent),
       // which hydratePresentation expresses through the injected value.
@@ -933,7 +634,7 @@ export function createSessionPresentation<Event extends SessionPresentationEvent
   const planActiveRemote = (
     sessionId: string,
   ): { readonly effective: boolean; readonly pending?: boolean } => {
-    const plan = deps.remote?.plan?.(sessionId)
+    const plan = deps.remote.plan?.(sessionId)
     if (plan === undefined) return { effective: false }
     return plan.pending ? { effective: plan.active, pending: true } : { effective: plan.active }
   }
@@ -942,11 +643,9 @@ export function createSessionPresentation<Event extends SessionPresentationEvent
    * boolean mode and (only when the official view reports it) the pending
    * selection. */
   const planFacts = (
-    plan: boolean | { readonly effective: boolean; readonly pending?: boolean },
+    plan: { readonly effective: boolean; readonly pending?: boolean },
   ): { planMode: boolean; planPending?: boolean } =>
-    typeof plan === 'boolean'
-      ? { planMode: plan }
-      : { planMode: plan.effective, ...(plan.pending === undefined ? {} : { planPending: plan.pending }) }
+    ({ planMode: plan.effective, ...(plan.pending === undefined ? {} : { planPending: plan.pending }) })
 
   /**
    * Re-hydrate the main transcript from the CURRENT reader window after an
@@ -957,7 +656,6 @@ export function createSessionPresentation<Event extends SessionPresentationEvent
    * rebuilds the transcript/stats presentation and repaints.
    */
   const applySessionCurrentFacts = (sessionId: string): void => {
-    if (deps.remote === undefined) return
     applyCurrentFacts(deps.remote.facts(sessionId), deps.status, deps.surface.display)
   }
 
@@ -966,7 +664,6 @@ export function createSessionPresentation<Event extends SessionPresentationEvent
     options?: { readonly measure?: boolean },
   ): Promise<RemoteWindowRehydrateOutcome | undefined> => {
     if (deps.isCleanedUp()) return undefined
-    if (deps.remote === undefined) return undefined
     const fenceGeneration = deps.remote.captureGeneration?.()
     const fenceTransport = deps.remote.captureTransportToken?.(sessionId)
     const snapshot = await deps.remote.read(sessionId)
@@ -1097,7 +794,6 @@ export function createSessionPresentation<Event extends SessionPresentationEvent
     deleteToolArgs,
     toolArgs,
     restoreMainTranscriptAnchor,
-    initLiveSession,
     initLiveRemoteSession,
     applySessionCurrentFacts,
     rehydrateFromWindow,
@@ -1105,9 +801,4 @@ export function createSessionPresentation<Event extends SessionPresentationEvent
     resetForGeneration,
     commitSessionlessPresentation,
   }
-}
-
-/** An aborted async read is a discarded read, never a failure to report. */
-function isAbortError(error: unknown): boolean {
-  return error instanceof Error && error.name === 'AbortError'
 }

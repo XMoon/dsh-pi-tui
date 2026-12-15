@@ -11,6 +11,7 @@
 
 - **移除 Direct 运行模式（仅保留 Daemon）**：`dsh-pi-tui` 现在仅以 Daemon（独立本地 Host + 终端 Client）模式运行。显式传入 `DSH_PI_TUI_BACKEND=direct` 将明确报错并退出（不再回退）；已有 Profile 中残留的 `tui-startup.backend: direct` 配置会被静默忽略并改以 Daemon 启动；启动不再弹出运行模式引导，`/settings → Host` 仅保留只读的 `Daemon setup` 管理入口，退出确认仅保留 Daemon 断开/停止当前工作语义。
 - **公开根出口收敛**：包根 `@xmoon76/dsh-pi-tui` 移除了 Direct 进程内运行器专用出口（`apply`、`name`、`inject`、`composeAgent`、`recordedPreset`、`resolveInitialCatalog` 及相关类型），其余非 Direct 公开出口与 `@xmoon76/dsh-pi-tui/extensions`、`@xmoon76/dsh-pi-tui/native-client` 保持兼容。
+- **旧 Direct 本地输入历史不再导入或展示**：Daemon 只使用 Host 已接受的输入历史；旧 Direct 本地输入历史 JSONL 原文件保留在磁盘上，不导入、不显示，也不删除。
 
 ## [0.6.0] - 2026-12-13
 

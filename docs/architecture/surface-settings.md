@@ -270,7 +270,7 @@ specialist-page contract below).
   `Fullscreen` and `Agent` user-shell sandbox are PERSIST-FIRST rows (see below).
   Browsing never writes, and the configuration rows expose no copy verb at all.
 - A Host-form scalar whose writer is revision-and-authority checked (Visual
-  tools, the startup Backend, the Web next-start preference, Session log
+  tools, the Web next-start preference, Session log
   upload) carries that section's revision AND its opaque settings-authority
   generation as ONE captured decision. The L2 fence is never rebased from a
   later refresh, and the shared serialized Config queue re-proves both at its
@@ -283,8 +283,8 @@ specialist-page contract below).
   re-proves that the row it painted still addresses the same authority after
   its refresh; otherwise the old gesture
   stays browsing and a new explicit gesture is required.
-- **Host-configuration save feedback.** The three Host-configuration scalars
-  (`Backend`, `Tools · Visual tools`, `Host · Session log upload`), the hosted
+- **Host-configuration save feedback.** The two Host-configuration scalars
+  (`Tools · Visual tools`, `Host · Session log upload`), the hosted
   Agent/Shell/Subagent writers, the `Web Search / Fetch` page and the
   `Web UI`/`ACP access` pages project the SAME internal settlement as one
   short, scope-local result: `Saving…` for a
@@ -558,12 +558,9 @@ specialist-page contract below).
   On restores the original definitions; already-recorded results and their
   rendering, copy, search and export are unaffected. A missing, unreadable or
   non-current authority keeps the category and row visible but offers no
-  candidate and refuses the write (never a fabricated default). On a Direct
-  backend `Saved` also requires the Host row's live registration fact to agree;
-  a stored On/Off the registry did not adopt paints `Could not confirm save`
-  with the specific `Tools are not active` / `Tools are still active` reason.
-  Remote has no registry read and states the runtime half as unobservable
-  instead of claiming success.
+  candidate and refuses the write (never a fabricated default). The page has no
+  registry read and states the runtime half as unobservable instead of claiming
+  success.
 - `Web Search / Fetch` is the ONE Adaptive Web WORKBENCH inside this same
   workspace lease: `Enter`/`Right` on the Tools row (or its ONE painted
   `Configure Web…` action) mounts it once under the same header/metadata/notice
@@ -637,8 +634,8 @@ specialist-page contract below).
   `WebProviderConfig` read and its provider/count/question/Billing setters. A
   ready read carries the opaque Host settings-authority generation and both
   namespace revisions; page entry, explicit `r`, queue admission and post-write
-  verification use `readFresh()` (Direct: a real descriptor read; Remote: an
-  official `describeFresh`), never a cached mirror. A synchronous currentness
+  verification use `readFresh()` (an official `describeFresh`), never a cached
+  mirror. A synchronous currentness
   fact compares a cached observation with the adapter's known generation and
   revisions; a non-current observation paints `Last-known · read-only` for the
   affected row, offers no Confirm and cannot authorize a write. Count/question
@@ -1092,7 +1089,7 @@ scientific text are legal, and the browse paints the canonical number).
   write.
 - The category's USER-visible title is `Host`; the internal category id stays
   `general` (routing, serialization and every row id are unchanged). `Host`
-  paints `Backend`, `Web UI`, `ACP access` and `Session log upload` in that
+  paints `Daemon setup`, `Web UI`, `ACP access` and `Session log upload` in that
   frozen order. `Web UI` and `ACP access` are NAVIGATION rows: they carry no
   inline candidate and open the `Web UI` and `ACP access` pages described
   below. The ACP listener runtime state and the persisted next-split-Host
@@ -1151,9 +1148,7 @@ Two authorities are painted as two separate reading groups and are NEVER merged:
   distinct from any write settlement. Every runtime action is qualified by a
   CURRENT observation; a generation change revokes the actions, the staged
   next-start intent, the link request and the pointer map, paints `Checking…`
-  and re-reads before a new action is offered. On Direct the page states
-  `Unavailable · Split Host only` and offers no runtime action; it never reads
-  a fake Host.
+  and re-reads before a new action is offered.
 - `Next Host Start` is the persisted PROFILE preference
   (`pi-tui-web-preferences.autoStart`, default Off) for the NEXT Split Host
   start, read through the ConfigPort and written ONLY by the existing
@@ -1290,9 +1285,7 @@ merged:
   dispatches ZERO writes and states `Not changed`. A dispatched request whose
   receipt/read-back is lost (transport failure, Host replacement, unreadable
   read-back) paints `Could not confirm change` + `Refresh and check.` and is
-  never retried; a `changing` read-back is unconfirmed too. On Direct the page states
-  `Unavailable · Split Host only` and `Access Unavailable`, offers no runtime
-  action and reads no fake Host.
+  never retried; a `changing` read-back is unconfirmed too.
 - `Next Host Start` is the persisted PROFILE preference
   (`pi-tui-acp-preferences.autoStart`, default Off) for the NEXT Split Host
   start, read through the ConfigPort and written ONLY by the existing
@@ -1657,7 +1650,7 @@ The page never infers a stored key from a route/profile.
   is pending or unavailable, Sign out is disabled and the distinct status is
   visible. An unavailable result offers `Retry task check`; only a current known
   result enables the destructive action. The check's Host authority and
-  Direct/Remote semantics belong to [host-client.md](./host-client.md#provider-credentials-and-deepseek-account).
+  Host/Client semantics belong to [host-client.md](./host-client.md#provider-credentials-and-deepseek-account).
 - A successful SignIn/Cancel/SignOut call ends local `busy`; until the next complete Watch
   snapshot arrives, the prior view and its details are last-known and cannot
   authorize another mutation. A failed or unconfirmed mutation shows an explicit
@@ -1981,8 +1974,8 @@ existing Plugin Manager roster, the saved default preset from the existing
 `ConfigPort.presetDefault`, and system permissions, the official helper /
 launch-application identity, PTC execution and persisted application decisions
 come from the official provider through the ONE semantic `cuaAccess` port
-(Direct: the live Host service resolved per call; Split: the official generated
-`@deepseek-ai/dsh-cua/remote` namespace with connection-generation fencing).
+(the official generated `@deepseek-ai/dsh-cua/remote` namespace with
+connection-generation fencing).
 The page owns only the per-open observation identity, one serialized action and
 its cursor/scroll/confirmation/help state.
 
@@ -1992,9 +1985,9 @@ painted frame read, refuses BEFORE dispatch when either moved (the old decision
 is never rebased onto a replacement Host), and paints a confirmed result only
 from a fresh same-authority observation whose effective default is `ptc`. The
 caller's Computer Use observation is an independent authority at that boundary:
-Direct re-proves it immediately before the official mutation and the Remote
-mirror re-proves it inside the serialized queue head, so a write queued behind
-an unrelated settings mutation dispatches nothing once the page observation was
+the Remote mirror re-proves it inside the serialized queue head, so a write
+queued behind an unrelated settings mutation dispatches nothing once the page
+observation was
 superseded. An unproven effective default paints Unknown and offers no write. The
 ordinary one-argument preset write and its `/preset default` caller are
 unchanged, and this page never starts or switches a Session. Persistent PTC is

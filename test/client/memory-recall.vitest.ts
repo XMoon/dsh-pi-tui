@@ -11,8 +11,8 @@
 
 import assert from 'node:assert/strict'
 import { test } from 'vitest'
-import { INPUT_RECALL_LIMIT } from '../../src/client/history/recall-scope.ts'
 import {
+  INPUT_RECALL_LIMIT,
   createInputMemoryRecall,
   type InputRecallScope,
 } from '../../src/client/history/memory-recall.ts'

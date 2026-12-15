@@ -29,7 +29,6 @@ import type { Catalog } from '../../src/runtime/catalog-port.ts'
 import type { ConfigPort } from '../../src/runtime/config-port.ts'
 import type { HostFilePort } from '../../src/runtime/host-file-port.ts'
 import type { SessionReader } from '../../src/runtime/session-reader-port.ts'
-import { registerTuiCommandsWithDirectSeams } from '../support/register-tui-commands.ts'
 import type { SessionSwitchOutcome } from '../../src/app/session/runtime.ts'
 import type { SessionBrowserPanelRequest, SessionBrowserPresentation, SessionBrowserReadSnapshot } from '../../src/app/command/session-browser-presentation.ts'
 import { unconfiguredPolicyObservation, unconfiguredSessionPolicyPort } from '../support/session-policy-fake.ts'
@@ -88,17 +87,6 @@ function harness(
     notices.push({ text, kind })
     recordNotify(text, kind)
   }
-  const defs: { name: string; handler?: unknown }[] = []
-  const commands = {
-    register: (def: { name: string; handler?: unknown }): (() => void) => {
-      defs.push(def)
-      return () => {}
-    },
-    list: () => [],
-    find: () => undefined,
-    execute: async () => undefined,
-  }
-  ctx.provide('commands', commands as never)
   const state: { agent: Agent | undefined } = {
     agent: currentSessionId === undefined
       ? undefined
@@ -158,7 +146,6 @@ function harness(
       skills: { standing: async () => ({ catalog: { skills: [], complete: true } }), session: async () => ({ catalog: { skills: [], complete: true } }) },
     } as unknown as Catalog,
     config: { configReadiness: () => 'ready' } as unknown as ConfigPort,
-    commandRegistry: undefined,
     clientCommands: createClientCommandRegistry(parseCommand),
     hostFile: { discover: async () => ({ kind: 'unavailable', reason: 'test' }), canonicalizeMentions: async (_scope: unknown, text: string) => text } as unknown as HostFilePort,
     hostShellCompletion: { pathAuthority: 'client', pathLiteralDialect: 'bash', complete: async () => ({ kind: 'ok', candidates: [] }) },
@@ -211,7 +198,7 @@ function harness(
     extensions: undefined,
     exit: () => {},
   }
-  const installed = registerTuiCommandsWithDirectSeams(runner)
+  const installed = registerTuiCommands(runner)
   const def = runner.clientCommands?.get('sessions')
   assert.ok(def?.handler !== undefined, 'sessions handler missing')
   // /resume registers as its own command carrying the alias handler.

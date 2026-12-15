@@ -68,10 +68,8 @@ export interface PromptSubmission {
   readonly requestId: string
   /** The gesture's submit-ack epoch token. */
   readonly ackToken: number
-  /** The generation captured with the submission identity (echo bookkeeping). */
-  readonly generation: number
-  /** Whether the caller already installed the local echo synchronously. */
-  readonly echoInstalled: boolean
+  /** Whether the caller already prepared submission feedback synchronously. */
+  readonly feedbackPrepared: boolean
   /**
    * PR3-B §7.3 (F2): the ownership SUBJECT the submission pinned (the
    * stale-restore policy's owner-replacement discriminator). Optional for
@@ -175,16 +173,13 @@ export interface SubmissionRuntimeSurface {
   consumeDraftAttachments(text: string): void
   /** Start the latency dispatch mark for one session. */
   markDispatch(sessionId: string): void
-  /** Publish one local submission echo (the runner owns its placement). */
-  beginLocalSubmission(input: {
-    readonly requestId: string
-    readonly text: string
+  /** Refresh the pending presentation and settle a running gesture's submit ack. */
+  prepareSubmissionFeedback(input: {
     readonly scope: LiveSessionScope
-    readonly generation: number
     readonly ackToken: number
   }): void
-  /** Remove one local submission echo on a known terminal exit. */
-  settleLocalSubmission(requestId: string): void
+  /** Refresh the pending presentation on a known terminal exit. */
+  settleLocalSubmission(): void
   /** Settle the local submit-ack row for one gesture token. */
   settleSubmitAck(reason: string, options: { readonly token: number; readonly terminal: true }): void
   notify(message: string, kind: 'error'): void
@@ -324,7 +319,7 @@ export function bindSubmissionRuntime(deps: SubmissionRuntimeDeps): SubmissionRu
     noticeFor: (outcome: SubmissionRefusalOutcome) => string,
   ): void => {
     if (surface.ownsComposerHold?.(submission.requestId) === true) {
-      surface.settleLocalSubmission(submission.requestId)
+      surface.settleLocalSubmission()
       surface.settleSubmitAck(ackReason, { token: submission.ackToken, terminal: true })
       surface.notify(noticeFor('held'), 'error')
       attempt?.rejected()
@@ -332,14 +327,14 @@ export function bindSubmissionRuntime(deps: SubmissionRuntimeDeps): SubmissionRu
     }
     if (surface.composerHoldActive?.() === true) {
       const restored = surface.restoreStaleDraftIntoEditor(submission.text, submission.staleSubject, submission.requestId)
-      surface.settleLocalSubmission(submission.requestId)
+      surface.settleLocalSubmission()
       surface.settleSubmitAck(ackReason, { token: submission.ackToken, terminal: true })
       surface.notify(restored === 'dropped' ? noticeFor('delayed-dropped') : noticeFor('delayed'), 'error')
       attempt?.rejected()
       return
     }
     const restored = surface.restoreStaleDraftIntoEditor(submission.text, submission.staleSubject, submission.requestId)
-    surface.settleLocalSubmission(submission.requestId)
+    surface.settleLocalSubmission()
     surface.settleSubmitAck(ackReason, { token: submission.ackToken, terminal: true })
     surface.notify(
       restored === 'merged-verbatim' ? noticeFor('merged-verbatim')
@@ -403,7 +398,7 @@ export function bindSubmissionRuntime(deps: SubmissionRuntimeDeps): SubmissionRu
     // keeps its own count; two layers may overlap, and each releases once.
     const endWrite = beginClientWrite()
     const { text, scope, requestId, ackToken } = submission
-    let echoInstalled = submission.echoInstalled
+    let feedbackPrepared = submission.feedbackPrepared
     const sessionId = scope.sessionId
     // PR2: the attempt settle gate — exactly one of the three hooks fires.
     const attempt = options?.attempt === undefined ? undefined : (() => {
@@ -429,7 +424,7 @@ export function bindSubmissionRuntime(deps: SubmissionRuntimeDeps): SubmissionRu
       // ack/echo rows settle truthfully, and nothing is dispatched or replayed.
       const refuseForPresence = (ack: Exclude<PromptViewAck, { readonly kind: 'confirmed' }>): void => {
         restoreDraft(text, requestId, submission.staleSubject)
-        surface.settleLocalSubmission(requestId)
+        surface.settleLocalSubmission()
         surface.settleSubmitAck(
           ack.kind === 'refused' ? 'session view refused' : 'session view unconfirmed',
           { token: ackToken, terminal: true },
@@ -460,12 +455,13 @@ export function bindSubmissionRuntime(deps: SubmissionRuntimeDeps): SubmissionRu
           }
         }
         return surface.withPromptAdmission(scope, text, async () => {
-        // Install the local echo before the first async admission await when
-        // the gesture did not already install it synchronously (a deferred
-        // start, or a line the final catalog resolved as an ordinary prompt).
-        if (!echoInstalled) {
-          surface.beginLocalSubmission({ requestId, text, scope, generation: submission.generation, ackToken })
-          echoInstalled = true
+        // Prepare submission feedback before the first async admission await
+        // when the gesture did not already prepare it synchronously (a
+        // deferred start, or a line the final catalog resolved as an ordinary
+        // prompt).
+        if (!feedbackPrepared) {
+          surface.prepareSubmissionFeedback({ scope, ackToken })
+          feedbackPrepared = true
         }
         const message = await surface.prepareMessage(text, requestId)
         if (surface.isDisposed()) return
@@ -512,7 +508,7 @@ export function bindSubmissionRuntime(deps: SubmissionRuntimeDeps): SubmissionRu
               surface.settleSubmitAck('session write settled after Host acceptance', { token: ackToken, terminal: true })
               return
             }
-            surface.settleLocalSubmission(requestId)
+            surface.settleLocalSubmission()
             surface.settleSubmitAck('session write result indeterminate', { token: ackToken, terminal: true })
             surface.notify('session write result is indeterminate — do not retry automatically', 'error')
             attempt?.unknown()
@@ -526,7 +522,7 @@ export function bindSubmissionRuntime(deps: SubmissionRuntimeDeps): SubmissionRu
             if (attempt?.isAccepted() === true) {
               options?.releaseReservation?.()
               surface.consumeDraftAttachments(text)
-              surface.settleLocalSubmission(requestId)
+              surface.settleLocalSubmission()
               surface.settleSubmitAck('session write cancelled after acceptance', { token: ackToken, terminal: true })
               return
             }
@@ -552,7 +548,7 @@ export function bindSubmissionRuntime(deps: SubmissionRuntimeDeps): SubmissionRu
             // the live document (no-op), while another attempt's hold defers
             // this restore to that hold's settlement.
             restoreDraft(text, requestId, submission.staleSubject)
-            surface.settleLocalSubmission(requestId)
+            surface.settleLocalSubmission()
             surface.settleSubmitAck(`session write rejected: ${outcome.error.code}`, { token: ackToken, terminal: true })
             surface.notify(outcome.error.message, 'error')
             // A pre-acceptance refusal is only a Composer rejection when the
@@ -573,7 +569,7 @@ export function bindSubmissionRuntime(deps: SubmissionRuntimeDeps): SubmissionRu
         // official onAccept), so this only guards an adapter that ignored it.
         if (attempt !== undefined && !attempt.isAccepted()) {
           if (!attempt.hasSettled()) attempt.unknown()
-          surface.settleLocalSubmission(requestId)
+          surface.settleLocalSubmission()
           surface.settleSubmitAck('session write committed without acceptance proof', { token: ackToken, terminal: true })
           surface.notify('the session write committed without Host acceptance proof — review the draft before retrying', 'error')
           return
@@ -601,7 +597,7 @@ export function bindSubmissionRuntime(deps: SubmissionRuntimeDeps): SubmissionRu
         return
       }
       if (error instanceof TransitionInProgressError) {
-        surface.settleLocalSubmission(requestId)
+        surface.settleLocalSubmission()
         surface.settleSubmitAck('submit refused by transition fence', { token: ackToken, terminal: true })
         // PR2: THIS attempt's held draft is still the live editor document —
         // the fence's restore would duplicate it; the hold settle unlocks the
@@ -780,13 +776,10 @@ export type PullableQueueBlock =
   | { readonly type: 'file'; readonly attachment: unknown }
 
 /** One pullable queued occurrence (the runner's semantic queue projection).
- * `content` stays structural: the runner projects the Host content blocks.
- * `rpcId` is the occurrence's exact request identity when it has one: the
- * recall's committed removal retires that local echo by identity. */
+ * `content` stays structural: the runner projects the Host content blocks. */
 export interface PullableQueueMessage {
   readonly id: string
   readonly content: readonly unknown[]
-  readonly rpcId?: string
 }
 
 /** The runner-supplied operations the Alt+Up queue pull-back drives. */
@@ -816,11 +809,6 @@ export interface PullBackQueueDeps {
   ) => Promise<WriteOutcome>
   /** Park one confirmed recall until its transition settles. */
   readonly deferQueueRecall: (recall: PendingQueueRecall) => void
-  /** Retire the local echo of one occurrence a COMMITTED recall removal
-   *  removed. A removal only proves the occurrence left the inbox, so a
-   *  genuine removal settles its exact identity here — the canceled splice
-   *  itself is never treated as a business terminal. */
-  readonly dismissLocalSubmission?: (rpcId: string) => void
   /** Stage one durable queued image as a recalled draft; returns its id + placeholder. */
   readonly stageRecalledImage: (attachment: unknown) => { readonly id: number; readonly placeholder: string }
   /** Drop one staged recalled draft. */
@@ -976,10 +964,6 @@ export function pullBackQueue(deps: PullBackQueueDeps): void {
         outcomes.push(next)
         if (next.kind !== 'committed') break
         settledRemovals += 1
-        // The committed removal is the ONLY business terminal for this
-        // occurrence: retire its exact local echo now (a canceled splice alone
-        // never proves a business cancel).
-        if (message.rpcId !== undefined) deps.dismissLocalSubmission?.(message.rpcId)
       }
       const outcome = outcomes[outcomes.length - 1]!
       const confirmed = recalledEntries.slice(0, settledRemovals)
@@ -1162,23 +1146,15 @@ export interface SteerSubmissionDeps {
   ) => 'merged-verbatim' | 'merged' | 'dropped'
   readonly notify: (message: string, kind: 'info' | 'error') => void
   readonly acceptSubmitAck: () => number
-  readonly settleLocalSubmission: (requestId: string) => void
+  readonly settleLocalSubmission: () => void
   readonly settleSubmitAck: (reason: string, options: { readonly token: number; readonly terminal: true }) => void
-  /** Install the local steer echo with the gesture-resolved delivery mode. */
-  readonly beginLocalSteerEcho: (input: {
-    readonly requestId: string
-    readonly text: string
+  /** Prepare pending feedback with the gesture-resolved running state. */
+  readonly prepareSubmissionFeedback: (input: {
     readonly running: boolean
-    readonly sessionId: string
-    readonly generation: number
     readonly ackToken: number
   }) => void
   readonly takeSubmitTurn: () => { readonly wait: Promise<void>; readonly release: () => void }
   readonly pinDraftAttachments: (text: string) => () => void
-  readonly persistAfterSession?: (
-    resolveSession: () => Promise<string | undefined>,
-    persist?: (sessionId: string | undefined) => void,
-  ) => Promise<void>
   readonly ensureSession: () => Promise<void>
   readonly activateFirstSession?: (
     trigger: import('../session/runtime.ts').FirstSessionActivationTrigger,
@@ -1207,22 +1183,17 @@ export interface SteerSubmissionDeps {
   readonly diag: Diag
 }
 
-/** One steer gesture: the draft, whether it is the busy-Enter DRAFT-ONLY
- * gesture, and the call site's history-persist closure. */
+/** One steer gesture: the draft and whether it is the busy-Enter DRAFT-ONLY
+ * gesture. */
 export interface SteerSubmissionInput {
   readonly text: string
   readonly onlyDraft: boolean
-  readonly persistHistory?: (sessionId: string | undefined) => void
   /** PR2: the composer submission attempt this draft-steer belongs to (the
    *  ordinary-prompt attempt opened by the renderer admission). Absent keeps
    *  the historical (pre-PR2) settlement. */
   readonly attempt?: PromptAttemptHooks
-  /** PR2: registers an effect that must run at the Host ACCEPTANCE boundary
-   *  (the history row write). Only meaningful with {@link attempt}. */
-  readonly deferAccepted?: (effect: () => void) => void
-  /** PR2: hands the minted submission identity to the attempt owner (the
-   *  acceptance publishes THAT local echo). Only meaningful with
-   *  {@link attempt}. */
+  /** PR2: hands the minted request identity to the attempt owner. Only
+   *  meaningful with {@link attempt}. */
   readonly onRequestIdentity?: (requestId: string) => void
 }
 
@@ -1244,7 +1215,6 @@ export function deliverBusy(deps: SteerSubmissionDeps, input: Omit<SteerSubmissi
 function steerSubmission(deps: SteerSubmissionDeps, input: SteerSubmissionInput): void {
   const text = input.text
   const onlyDraft = input.onlyDraft
-  const persistHistory = input.persistHistory
   // PR2: one settle gate for this gesture's attempt (exactly-one hook).
   let attemptSettled = false
   let attemptWasAccepted = false
@@ -1329,8 +1299,7 @@ function steerSubmission(deps: SteerSubmissionDeps, input: SteerSubmissionInput)
   // The steered draft's correlation identity, minted before the first
   // asynchronous preparation await.
   const steerRequestId = randomUUID()
-  // PR2: bind the gesture's echo identity to its attempt (the acceptance
-  // publishes exactly this record).
+  // PR2: bind the gesture's request identity to its attempt.
   if (input.attempt !== undefined) input.onRequestIdentity?.(steerRequestId)
   // The delivery mode RESOLVED AT THE GESTURE for the draft prompt.
   let steerDelivery: 'queue' | 'steer' | undefined
@@ -1338,14 +1307,7 @@ function steerSubmission(deps: SteerSubmissionDeps, input: SteerSubmissionInput)
     const running = submittedAgent.status === 'running'
     steerDelivery = running ? 'steer' : 'queue'
     if (draftHasPayload) {
-      deps.beginLocalSteerEcho({
-        requestId: steerRequestId,
-        text,
-        running,
-        sessionId: submittedAgent.session.id,
-        generation: submittedGeneration,
-        ackToken: steerAckToken,
-      })
+      deps.prepareSubmissionFeedback({ running, ackToken: steerAckToken })
     }
   }
   const submitTurn = deps.takeSubmitTurn()
@@ -1378,21 +1340,19 @@ function steerSubmission(deps: SteerSubmissionDeps, input: SteerSubmissionInput)
     run: async (_text, releaseReservation) => {
       await submitTurn.wait
       if (deps.isDisposed()) return
-      // The deferred-start gate: the steered draft's history row is written
-      // AFTER the session exists, with the FINAL session id. The Split Client
-      // has no file writer, but its resolver still runs so session creation,
-      // FIFO and owner-token ordering are identical.
-      const resolveSession = async (): Promise<string | undefined> => {
+      // Resolve/create the Session through the deferred-start gate so session
+      // creation, FIFO and owner-token ordering stay identical.
+      const resolveSession = async (): Promise<void> => {
         if (capturedActivation !== undefined) {
           const settled = await capturedActivation.promise
-          if (deps.isDisposed()) return undefined
+          if (deps.isDisposed()) return
           if (settled.kind === 'ready') {
             activatedScope = settled.scope
-            return settled.scope.sessionId
+            return
           }
           if (settled.kind === 'superseded') {
             if (settled.reason !== 'lifecycle-aborted') activationSuperseded = true
-            return undefined
+            return
           }
           if (settled.kind === 'committed-not-ready') {
             throw new Error(settled.message)
@@ -1400,24 +1360,12 @@ function steerSubmission(deps: SteerSubmissionDeps, input: SteerSubmissionInput)
           throw settled.error instanceof Error ? settled.error : new Error(settled.message)
         }
         await deps.ensureSession()
-        if (deps.isDisposed()) return undefined
-        if (submittedAgent !== undefined && !deps.isOwnerTokenCurrent(submittedSubject)) return undefined
-        return deps.currentAgent()?.session.id
-      }
-      const persist = (sessionId: string | undefined): void => {
         if (deps.isDisposed()) return
         if (submittedAgent !== undefined && !deps.isOwnerTokenCurrent(submittedSubject)) return
-        // PR2: the accepted-history row completes at the Host acceptance,
-        // never at the attempt's dispatch (a proven-unreceived prompt
-        // leaves no "sent" row).
-        if (input.attempt !== undefined && input.deferAccepted !== undefined) {
-          input.deferAccepted(() => { persistHistory?.(sessionId) })
-        } else {
-          persistHistory?.(sessionId)
-        }
+        // Resolve the live Agent identity (the post-await gate re-proves it).
+        deps.currentAgent()
       }
-      if (deps.persistAfterSession === undefined) await resolveSession()
-      else await deps.persistAfterSession(resolveSession, persist)
+      await resolveSession()
       if (deps.isDisposed()) return
       if (activationSuperseded
         || (activatedScope !== undefined && deps.isLiveScopeCurrent !== undefined && !deps.isLiveScopeCurrent(activatedScope))
@@ -1427,7 +1375,7 @@ function steerSubmission(deps: SteerSubmissionDeps, input: SteerSubmissionInput)
         // drafts at committed switches (the implementation decides; a
         // same-owner invalidation still restores).
         const restored = deps.restoreStaleDraftIntoEditor(text, submittedSubject, steerRequestId)
-        deps.settleLocalSubmission(steerRequestId)
+        deps.settleLocalSubmission()
         deps.settleSubmitAck('steer stale', { token: steerAckToken, terminal: true })
         deps.notify(restored === 'merged-verbatim' ? 'the session changed while sending — try again'
           : restored === 'merged' ? 'the draft changed while sending — review it before submitting again (the earlier text was preserved below)'
@@ -1439,7 +1387,7 @@ function steerSubmission(deps: SteerSubmissionDeps, input: SteerSubmissionInput)
       if (steerAgent === undefined) {
         // Nothing can be sent (degraded resolve after a successful creation):
         // the ack row must not outlive the submission.
-        deps.settleLocalSubmission(steerRequestId)
+        deps.settleLocalSubmission()
         deps.settleSubmitAck('steer resolved without an agent', { token: steerAckToken, terminal: true })
         attemptRejected()
         return
@@ -1448,19 +1396,12 @@ function steerSubmission(deps: SteerSubmissionDeps, input: SteerSubmissionInput)
       const generationForSteer = submittedAgent === undefined ? deps.currentGeneration() : submittedGeneration
       const steerSubject = submittedAgent === undefined ? deps.captureOwnerToken() : submittedSubject
       // A deferred start now has its session identity: resolve the gesture's
-      // delivery mode and install the local echo before the async admission.
+      // delivery mode and prepare pending feedback before the async admission.
       if (submittedAgent === undefined && (draftHasPayload || onlyDraft)) {
         const running = agentForSteer.status === 'running'
         steerDelivery = running ? 'steer' : 'queue'
         if (draftHasPayload) {
-          deps.beginLocalSteerEcho({
-            requestId: steerRequestId,
-            text,
-            running,
-            sessionId: agentForSteer.session.id,
-            generation: generationForSteer,
-            ackToken: steerAckToken,
-          })
+          deps.prepareSubmissionFeedback({ running, ackToken: steerAckToken })
         }
       }
       // The draft message is prepared BEFORE the send: admission is async I/O.
@@ -1473,7 +1414,7 @@ function steerSubmission(deps: SteerSubmissionDeps, input: SteerSubmissionInput)
       const refuseSteerForPresence = (ack: Exclude<PromptViewAck, { readonly kind: 'confirmed' }>): void => {
         deps.restoreSubmissionDraft(text, steerRequestId, steerSubject)
         steerRestored = true
-        deps.settleLocalSubmission(steerRequestId)
+        deps.settleLocalSubmission()
         deps.settleSubmitAck(
           ack.kind === 'refused' ? 'steer session view refused' : 'steer session view unconfirmed',
           { token: steerAckToken, terminal: true },
@@ -1510,7 +1451,7 @@ function steerSubmission(deps: SteerSubmissionDeps, input: SteerSubmissionInput)
             // when the pinned owner was genuinely REPLACED and the renderer
             // drops drafts at committed switches.
             const restored = deps.restoreStaleDraftIntoEditor(text, steerSubject, steerRequestId)
-            deps.settleLocalSubmission(steerRequestId)
+            deps.settleLocalSubmission()
             deps.settleSubmitAck('steer stale', { token: steerAckToken, terminal: true })
             deps.notify(restored === 'merged-verbatim' ? 'the session changed while sending — try again'
               : restored === 'merged' ? 'the draft changed while sending — review it before submitting again (the earlier text was preserved below)'
@@ -1627,7 +1568,7 @@ function steerSubmission(deps: SteerSubmissionDeps, input: SteerSubmissionInput)
       // Only a NON-delivered steer settles the ack row here: 'ok' waits for the
       // authoritative inbox event.
       if (outcome !== 'ok') {
-        deps.settleLocalSubmission(steerRequestId)
+        deps.settleLocalSubmission()
         deps.settleSubmitAck(
           steerRejectionCode === undefined ? `steer ${outcome}` : `steer rejected: ${steerRejectionCode}`,
           { token: steerAckToken, terminal: true },
@@ -1668,7 +1609,7 @@ function steerSubmission(deps: SteerSubmissionDeps, input: SteerSubmissionInput)
     sessionId: () => deps.currentAgent()?.session.id,
     onError: (error) => {
       if (deps.isDisposed()) return
-      deps.settleLocalSubmission(steerRequestId)
+      deps.settleLocalSubmission()
       deps.settleSubmitAck('failure', { token: steerAckToken, terminal: true })
       deps.notifySubmissionFailure(error)
       // PR2: an accepted draft's late failure still transfers its attachments
@@ -1678,7 +1619,7 @@ function steerSubmission(deps: SteerSubmissionDeps, input: SteerSubmissionInput)
     },
     onCancel: () => {
       if (deps.isDisposed()) return
-      deps.settleLocalSubmission(steerRequestId)
+      deps.settleLocalSubmission()
       deps.settleSubmitAck('steer cancelled', { token: steerAckToken, terminal: true })
       if (attemptWasAccepted) deps.consumeDraftAttachments(text)
       attemptRejected()
@@ -1704,7 +1645,7 @@ export interface HostCommandSubmissionDeps {
   readonly restoreSubmissionDraft: (text: string, ownerRequestId?: string, originSubject?: unknown) => void
   readonly consumeDraftAttachments: (text: string) => void
   readonly pinDraftAttachments: (text: string) => () => void
-  readonly settleLocalSubmission: (requestId: string) => void
+  readonly settleLocalSubmission: () => void
   readonly settleSubmitAck: (reason: string, options: { readonly token: number; readonly terminal: true }) => void
   readonly notifySubmissionFailure: (error: unknown) => void
   readonly isScopeCurrent: (scope: LiveSessionScope) => boolean
@@ -1766,7 +1707,7 @@ export interface HostCommandSubmissionDeps {
    * PR2: the line the FINAL catalog claims as a command takes over the
    * composer through the legacy pre-clear (the command's restore-on-failure
    * contract assumes an emptied editor); this is NOT a prompt acceptance —
-   * no prompt history row, no ledger publication, no attachment transfer.
+   * no attachment transfer.
    */
   readonly handComposerHoldToLegacyCommand?: () => void
   readonly commandSessionId: () => string
@@ -1781,8 +1722,7 @@ export interface HostCommandSubmissionInput {
   readonly scope: LiveSessionScope
   readonly submitRequestId: string
   readonly submitAckToken: number
-  readonly generation: number
-  readonly localEchoInstalled: boolean
+  readonly feedbackPrepared: boolean
   readonly wasAdvertisedAtSubmit: boolean
   readonly parsedName: string | undefined
   readonly submitTurn: { readonly wait: Promise<void>; readonly release: () => void }
@@ -1804,7 +1744,7 @@ export function executeHostCommandSubmission(
   deps: HostCommandSubmissionDeps,
   input: HostCommandSubmissionInput,
 ): void {
-  const { text, toggled, scope, submitRequestId, submitAckToken, generation, localEchoInstalled, submitTurn } = input
+  const { text, toggled, scope, submitRequestId, submitAckToken, feedbackPrepared, submitTurn } = input
   // HANDSHAKE PIN: the outer task's pin releases when it returns, but the
   // nested fallback pin is only established inside onResult — acquire it HERE,
   // transfer it to the nested fallback, and release it on every other exit.
@@ -1818,7 +1758,7 @@ export function executeHostCommandSubmission(
     fallbackPin()
     deps.restoreSubmissionDraft(text, submitRequestId, input.staleSubject)
     deps.notify(lateRefusal, 'error')
-    deps.settleLocalSubmission(submitRequestId)
+    deps.settleLocalSubmission()
     deps.settleSubmitAck('attachments refused by the command declaration', { token: submitAckToken, terminal: true })
     // PR2: the gesture is refused (the draft stays editable for the retry) —
     // a held composer must be unlocked or it would stay frozen forever.
@@ -1904,11 +1844,11 @@ export function executeHostCommandSubmission(
         submitTurn.release()
         deps.settleComposerHold?.(outcome.kind === 'indeterminate' ? 'unknown' : 'rejected')
         if (outcome.kind === 'cancelled') {
-          deps.settleLocalSubmission(submitRequestId)
+          deps.settleLocalSubmission()
           deps.settleSubmitAck('command execution cancelled', { token: submitAckToken, terminal: true })
           return
         }
-        deps.settleLocalSubmission(submitRequestId)
+        deps.settleLocalSubmission()
         deps.settleSubmitAck(
           outcome.kind === 'indeterminate' ? 'command result indeterminate' : 'command execution refused',
           { token: submitAckToken, terminal: true },
@@ -1957,7 +1897,7 @@ export function executeHostCommandSubmission(
       // down here — never before execute() resolved, so the fallback followup
       // keeps its pending row.
       if (execution !== undefined) {
-        deps.settleLocalSubmission(submitRequestId)
+        deps.settleLocalSubmission()
         deps.settleSubmitAck('submit consumed by a command', { token: submitAckToken, terminal: true })
       }
       // An advertised command the real session's catalog lacks: consume the
@@ -1973,7 +1913,7 @@ export function executeHostCommandSubmission(
       if (deps.shouldConsumeAdvertisedMiss(execution, planeAdvertised)) {
         deps.restoreSubmissionDraft(text, submitRequestId, input.staleSubject)
         deps.notify(`/${input.parsedName ?? '?'} is not available in the created session`, 'error')
-        deps.settleLocalSubmission(submitRequestId)
+        deps.settleLocalSubmission()
         deps.settleSubmitAck('submit consumed by an unadvertised command', { token: submitAckToken, terminal: true })
         deps.settleComposerHold?.('rejected')
         fallbackPin()
@@ -1992,8 +1932,7 @@ export function executeHostCommandSubmission(
                 scope,
                 requestId: submitRequestId,
                 ackToken: submitAckToken,
-                generation,
-                echoInstalled: localEchoInstalled,
+                feedbackPrepared,
                 staleSubject: input.staleSubject,
               }, { releaseReservation }),
               restore: (t) => deps.restoreSubmissionDraft(t, submitRequestId, input.staleSubject),
@@ -2008,14 +1947,14 @@ export function executeHostCommandSubmission(
             onResult: () => { submitTurn.release() },
             onError: (error) => {
               submitTurn.release()
-              deps.settleLocalSubmission(submitRequestId)
+              deps.settleLocalSubmission()
               deps.settleSubmitAck('failure', { token: submitAckToken, terminal: true })
               deps.notifySubmissionFailure(error)
               deps.settleComposerHold?.('rejected')
             },
             onCancel: () => {
               submitTurn.release()
-              deps.settleLocalSubmission(submitRequestId)
+              deps.settleLocalSubmission()
               deps.settleSubmitAck('submit cancelled', { token: submitAckToken, terminal: true })
               deps.settleComposerHold?.('rejected')
             },
@@ -2024,7 +1963,7 @@ export function executeHostCommandSubmission(
           fallbackPin()
           submitTurn.release()
           const verbatim = deps.mergeDraftIntoEditor(text)
-          deps.settleLocalSubmission(submitRequestId)
+          deps.settleLocalSubmission()
           deps.settleSubmitAck('submit stale', { token: submitAckToken, terminal: true })
           deps.settleComposerHold?.('rejected')
           deps.notify(verbatim
@@ -2070,7 +2009,7 @@ export function executeHostCommandSubmission(
         // SB-3: nothing was dispatched. The exact draft is restored like the
         // transition refusal, with the truthful archive notice.
         deps.restoreSubmissionDraft(text, submitRequestId, input.staleSubject)
-        deps.settleLocalSubmission(submitRequestId)
+        deps.settleLocalSubmission()
         deps.settleSubmitAck('submit refused by archive admission', { token: submitAckToken, terminal: true })
         deps.settleComposerHold?.('rejected')
         deps.notify(sessionArchivedAdmissionNotice(error), 'error')
@@ -2078,7 +2017,7 @@ export function executeHostCommandSubmission(
       }
       if (error instanceof TransitionInProgressError) {
         deps.refuseByTransitionFence(text)
-        deps.settleLocalSubmission(submitRequestId)
+        deps.settleLocalSubmission()
         deps.settleSubmitAck('submit refused by transition fence', { token: submitAckToken, terminal: true })
         deps.settleComposerHold?.('rejected')
         return
@@ -2088,7 +2027,7 @@ export function executeHostCommandSubmission(
       if (!indeterminateSkill && draftDisposition !== 'restored' && draftDisposition !== 'suppressed') {
         deps.restoreSubmissionDraft(text, submitRequestId, input.staleSubject)
       }
-      deps.settleLocalSubmission(submitRequestId)
+      deps.settleLocalSubmission()
       deps.settleSubmitAck(
         indeterminateSkill ? 'skill write result indeterminate' : 'command execution failed',
         { token: submitAckToken, terminal: true },
@@ -2118,7 +2057,7 @@ export function executeHostCommandSubmission(
       if (draftDisposition !== 'restored' && draftDisposition !== 'suppressed') {
         deps.restoreSubmissionDraft(text, submitRequestId, input.staleSubject)
       }
-      deps.settleLocalSubmission(submitRequestId)
+      deps.settleLocalSubmission()
       deps.settleSubmitAck('command execution cancelled', { token: submitAckToken, terminal: true })
       deps.settleComposerHold?.('rejected')
     },

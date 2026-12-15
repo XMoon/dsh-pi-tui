@@ -5,8 +5,8 @@
  * → `startRunner`) with the TSP opt-in over the scripted pane (see
  * `test/support/tsp-runner-harness.ts`): the shipped SDK connect,
  * `productionTspConnector`, `selectRendererMount`, `SurfaceRuntime`, the real
- * `SubmissionController` and the Direct Host stand-in services all execute for
- * real. Only the tty boundary and the Host stand-in services are simulated —
+ * `SubmissionController` and the Remote application runtime execute for
+ * real. Only the tty boundary and fixture dependencies are simulated —
  * no hand-built business state, and no assertion is allowed to be satisfied by
  * a frame that predates the business action it claims to prove (the B2 review's
  * F5).
@@ -94,23 +94,15 @@ test('`/quit` exits through the registered alias (the true catalog claim)', asyn
   }
 })
 
-// ── The local user-shell refusal (no Host process, no session, no history) ──
+// ── The user-shell refusal before Session creation ──
 
 for (const line of ['!echo hi', '!!echo hi']) {
-  test(`\`${line}\` is refused before any Host shell run or Session`, async (t) => {
+  test(`\`${line}\` is refused with draft restored and no Session`, async (t) => {
     const { testLifecycle } = await import('../support/temp-lifecycle.ts')
     const life = testLifecycle({ after: t.onTestFinished })
     const home = life.tempDir('pr3b-tsp-interactive-')
     const logFile = join(home, 'diag.log')
-    // A recorder shell executor: the refusal must reach it ZERO times.
-    const shellRuns: string[] = []
-    const shell = {
-      execute: async (request: { command: string }) => {
-        shellRuns.push(request.command)
-        return { kind: 'unavailable', reason: new Error('the recorder shell never executes') }
-      },
-    }
-    const owned = await ownTspBoot({ life, home, logFile, shell })
+    const owned = await ownTspBoot({ life, home, logFile })
     try {
       await waitUntil('the initial composer', () => latestComposerText(owned.pane) === '')
       owned.pane.input.type(line)
@@ -118,7 +110,6 @@ for (const line of ['!echo hi', '!!echo hi']) {
       owned.pane.input.type('\r')
       await waitUntil('the shell refusal', () =>
         owned.pane.output.text().includes('User-shell UI is not available in TSP'))
-      assert.deepEqual(shellRuns, [], 'the Host shell executor was never reached')
       assert.equal(owned.harness.createdSessions.length, 0,
         'the refusal created no Session (it sits before ensureSession)')
       assert.equal(latestComposerText(owned.pane), line,
@@ -189,29 +180,21 @@ test('an unregistered slash line reaches the ordinary committed application subm
 
 // ── The startup window: a held Enter must NOT bypass the refusals ───────────
 
-test('a `!` HELD with the SDK handshake is refused too — no shell/session side effects at the bind', async (t) => {
+test('a `!` held with the SDK handshake is refused without creating a Session', async (t) => {
   const { testLifecycle } = await import('../support/temp-lifecycle.ts')
   const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('pr3b-tsp-interactive-')
   const logFile = join(home, 'diag.log')
-  const shellRuns: string[] = []
-  const shell = {
-    execute: async (request: { command: string }) => {
-      shellRuns.push(request.command)
-      return { kind: 'unavailable', reason: new Error('the recorder shell never executes') }
-    },
-  }
   // The keys arrive in the SAME chunk as the hello reply: the renderer holds
   // them until the application binding, and the binding must already know this
   // is the TSP renderer (the B2 review's F2 ordering defect).
   const owned = await ownTspBoot({
-    life, home, logFile, shell,
+    life, home, logFile,
     beforeMount: pane => { pane.queueWithHandshake('!echo held\r') },
   })
   try {
     await waitUntil('the held shell refusal', () =>
       owned.pane.output.text().includes('User-shell UI is not available in TSP'), 15_000)
-    assert.deepEqual(shellRuns, [], 'the held `!` never reached the Host shell executor')
     assert.equal(owned.harness.createdSessions.length, 0,
       'the held `!` created no Session at the bind replay')
   } finally {

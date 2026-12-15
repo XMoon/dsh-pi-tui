@@ -10,6 +10,7 @@ import { createAppLifecycleGuard } from '../support/app-lifecycle-guard.ts'
 import { afterEach, test, vi } from 'vitest'
 import { parseUserKeybindings } from '../../src/tui/keybindings/config.ts'
 import { TuiApp, type TuiAppEvents, type TuiAppEventsBase } from '../../src/tui-app.ts'
+import { createInputMemoryRecall } from '../../src/client/history/memory-recall.ts'
 import { runOwned, type OwnedTaskOptions } from '../../src/runtime/process/tasks.ts'
 import { createDiag } from '../../src/runtime/process/diagnostics.ts'
 import { VirtualTerminal } from '../support/virtual-terminal.ts'
@@ -31,17 +32,23 @@ const owned = <T>(label: string, task: () => T | Promise<T>, options: Omit<Owned
   runOwned(label, task, { ...options, diag })
 }
 
-function startApp(overrides: Partial<TuiAppEventsBase> = {}): { vt: VirtualTerminal; app: TuiApp; submitted: string[] } {
+function startApp(overrides: Partial<TuiAppEventsBase> = {}): {
+  vt: VirtualTerminal
+  app: TuiApp
+  submitted: string[]
+  recall: ReturnType<typeof createInputMemoryRecall>
+} {
   const vt = new VirtualTerminal(80, 24)
   const submitted: string[] = []
+  const recall = createInputMemoryRecall()
   const app = new TuiApp(vt, {
     onSubmit: (text) => submitted.push(text),
     onExit: () => {},
     ...overrides,
-  })
+  }, { inputRecall: recall })
   app.start()
   startedApps.add(app)
-  return { vt, app, submitted }
+  return { vt, app, submitted, recall }
 }
 
 async function viewport(vt: VirtualTerminal): Promise<string> {
@@ -73,8 +80,13 @@ test('kill ring yanks back killed text (ctrl+k, ctrl+y)', async () => {
 })
 
 test('seeded input history recalls entries with the up arrow', async () => {
-  const { vt, app, submitted } = startApp()
-  app.seedInputHistory(['second', 'first']) // newest first, as persisted
+  const { vt, app, submitted, recall } = startApp()
+  recall.bindScope({ carrier: { connection: {}, binding: {} }, sessionId: 'input-experience' })
+  recall.applySeed([
+    { messageId: 'seed-newest', text: 'second' },
+    { messageId: 'seed-oldest', text: 'first' },
+  ], 'input-experience')
+  app.reseedInputRecall()
   vt.sendInput('\x1b[A') // up
   vt.sendInput('\r')
   await viewport(vt)

@@ -489,8 +489,6 @@ async function mountTspSurface(
     extendLoadedHistory: () => false,
     settleLocalSubmitAck: () => {},
     markSubmitLatency: () => {},
-    observeDurableSubmission: () => {},
-    observeDirectPendingSubmissionEvent: () => false,
     markContextDirty: () => {},
     refreshContextMeasurement: () => {},
     currentWorkingFromLog: () => false,

@@ -1,13 +1,12 @@
 /** Official in-process Host/Client recall composition; real input and history authorities,
  * scripted terminal and model endpoint. Not separate-process qualification. */
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import { test } from 'vitest'
-import { mkdirSync, readFileSync, readdirSync, statSync } from 'node:fs'
+import { mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { waitFor } from '../support/remote-application-fixture.ts'
-import { appendHistoryRecord, historyFilePath } from '../../src/client/history/store.ts'
-import { FileHistorySearchSource } from '../../src/client/history/search.ts'
 import { dshHome } from '../../src/runtime/process/diagnostics.ts'
 import { testLifecycle } from '../support/temp-lifecycle.ts'
 import { wireNodes } from '../support/tsp-picker-wire.ts'
@@ -50,19 +49,6 @@ test('the resumed Remote startup accepts and recalls an input while its hydratio
   let releaseRead!: () => void
   const readGate = new Promise<void>(resolve => { releaseRead = resolve })
   let gated = false
-  // Negative control: the Split Client never executes the Direct cold
-  // cross-cwd recall read — at boot, at hydration, or from the settlement.
-  const coldReads: string[] = []
-  const realHistoryRead = FileHistorySearchSource.prototype.readSessionRecall
-  FileHistorySearchSource.prototype.readSessionRecall = async function countedColdRead(
-    this: FileHistorySearchSource,
-    sessionId: string,
-    signal?: AbortSignal,
-  ) {
-    coldReads.push(sessionId)
-    return realHistoryRead.call(this, sessionId, signal)
-  }
-  life.defer(() => { FileHistorySearchSource.prototype.readSessionRecall = realHistoryRead })
   const fixture = await mountRemoteRunner(life, {
     presetId: hostPreset,
     resumeSessionId: mainId,
@@ -70,12 +56,17 @@ test('the resumed Remote startup accepts and recalls an input while its hydratio
     productionSerializer: true,
     beforeRunnerMount: (presentation) => {
       // The legacy Ctrl+R writer's data for this exact Session already exists
-      // on disk; the process recall must not import it.
-      appendHistoryRecord(
-        historyFilePath(dshHome(process.env), process.cwd()),
-        { v: 2, content: 'disk-only client-cwd prompt', cwd: process.cwd(), ts: Date.now(), sessionId: mainId },
-        undefined,
+      // on disk at the historical md5-named per-cwd JSONL path; the process
+      // recall must not import it.
+      const legacyFile = join(
+        dshHome(process.env),
+        'user-history',
+        `${createHash('md5').update(process.cwd(), 'utf-8').digest('hex')}.jsonl`,
       )
+      mkdirSync(dirname(legacyFile), { recursive: true, mode: 0o700 })
+      writeFileSync(legacyFile, `${JSON.stringify({
+        v: 2, content: 'disk-only client-cwd prompt', cwd: process.cwd(), ts: Date.now(), sessionId: mainId,
+      })}\n`, { mode: 0o600, flag: 'wx' })
       const reader = presentation.presentationReader as unknown as {
         read(sessionId: string, signal?: AbortSignal): Promise<unknown>
       }
@@ -100,7 +91,11 @@ test('the resumed Remote startup accepts and recalls an input while its hydratio
     getDraft(): string
     getInputHistory(): readonly string[]
   }
-  const diskFile = historyFilePath(dshHome(process.env), process.cwd())
+  const diskFile = join(
+    dshHome(process.env),
+    'user-history',
+    `${createHash('md5').update(process.cwd(), 'utf-8').digest('hex')}.jsonl`,
+  )
   const diskBefore = readFileSync(diskFile)
   try {
     assert.deepEqual([...editor.getInputHistory()], [],
@@ -127,7 +122,6 @@ test('the resumed Remote startup accepts and recalls an input while its hydratio
       [...editor.getInputHistory()].includes('earlier remote turn'), 20_000)
     assert.deepEqual([...editor.getInputHistory()], ['first remote prompt', 'earlier remote turn'],
       'local accepted input first, then the Host seed; no Client file row')
-    assert.deepEqual(coldReads, [], 'the Split Client never runs the Direct cold cross-cwd recall read')
 
     // The REAL ↑ sink recalls the acceptance-boundary input.
     fixture.vt.sendInput('\x1b[A')
@@ -135,7 +129,6 @@ test('the resumed Remote startup accepts and recalls an input while its hydratio
       editor.getDraft() === 'first remote prompt', 5_000)
   } finally {
     releaseRead()
-    FileHistorySearchSource.prototype.readSessionRecall = realHistoryRead
     await fixture.dispose()
   }
 })
@@ -154,25 +147,27 @@ test('a resumed Remote Session recalls current Host and locally accepted inputs,
   }
   seedTurns(appendOf(mainId), 1, 1, 'resume')
   seedTurns(appendOf(otherId), 1, 1, 'switch')
-  // The OLD cold-seed data: rows for the SAME Session in two cwds. A resumed
-  // Session used to import these; the process recall must not.
-  const currentFile = historyFilePath(host.workRoot, host.anchorDir)
-  mkdirSync(dirname(currentFile), { recursive: true })
-  appendHistoryRecord(currentFile, { v: 2, content: 'current cwd disk row', cwd: host.anchorDir, ts: 10, sessionId: mainId }, undefined)
-  const otherFile = historyFilePath(host.workRoot, '/client-other-cwd')
-  mkdirSync(dirname(otherFile), { recursive: true })
-  appendHistoryRecord(otherFile, { v: 2, content: 'other cwd disk row', cwd: '/client-other-cwd', ts: 20, sessionId: mainId }, undefined)
-  const coldReads: string[] = []
-  const realHistoryRead = FileHistorySearchSource.prototype.readSessionRecall
-  FileHistorySearchSource.prototype.readSessionRecall = async function countedColdRead(
-    this: FileHistorySearchSource,
-    sessionId: string,
-    signal?: AbortSignal,
-  ) {
-    coldReads.push(sessionId)
-    return realHistoryRead.call(this, sessionId, signal)
-  }
-  life.defer(() => { FileHistorySearchSource.prototype.readSessionRecall = realHistoryRead })
+  // The OLD cold-seed data: rows for the SAME Session in two cwds at the
+  // historical md5-named JSONL paths. A resumed Session used to import these;
+  // the process recall must not.
+  const currentFile = join(
+    host.workRoot,
+    'user-history',
+    `${createHash('md5').update(host.anchorDir, 'utf-8').digest('hex')}.jsonl`,
+  )
+  mkdirSync(dirname(currentFile), { recursive: true, mode: 0o700 })
+  writeFileSync(currentFile, `${JSON.stringify({
+    v: 2, content: 'current cwd disk row', cwd: host.anchorDir, ts: 10, sessionId: mainId,
+  })}\n`, { mode: 0o600, flag: 'wx' })
+  const otherFile = join(
+    host.workRoot,
+    'user-history',
+    `${createHash('md5').update('/client-other-cwd', 'utf-8').digest('hex')}.jsonl`,
+  )
+  mkdirSync(dirname(otherFile), { recursive: true, mode: 0o700 })
+  writeFileSync(otherFile, `${JSON.stringify({
+    v: 2, content: 'other cwd disk row', cwd: '/client-other-cwd', ts: 20, sessionId: mainId,
+  })}\n`, { mode: 0o600, flag: 'wx' })
   const seeds: string[] = []
   const fixture = await mountRemoteRunner(life, {
     presetId, resumeSessionId: mainId, host, productionSerializer: true,
@@ -204,7 +199,6 @@ test('a resumed Remote Session recalls current Host and locally accepted inputs,
       [...editor.getInputHistory()].includes('resume prompt 1'), 20_000)
     assert.deepEqual([...editor.getInputHistory()], ['resume prompt 1'],
       'the resumed Session seeds ITS OWN accepted Host history, never a Client file row')
-    assert.deepEqual(coldReads, [], 'the Split Client never runs the Direct cold cross-cwd recall read')
 
     // The official Host seed reaches the REAL ↑ sink before any local entry.
     fixture.vt.sendInput('\x1b[A')
@@ -292,9 +286,7 @@ test('a resumed Remote Session recalls current Host and locally accepted inputs,
     fixture.vt.sendInput('\x1b[A')
     await waitFor('↑ still recalls B\'s accepted input after the reconnect', () =>
       editor.getDraft() === 'switch prompt 1', 5_000)
-    assert.deepEqual(coldReads, [], 'no reconnect path reads a history file for recall')
   } finally {
-    FileHistorySearchSource.prototype.readSessionRecall = realHistoryRead
     await fixture.dispose()
   }
 })
@@ -559,23 +551,24 @@ test('a resumed Remote TSP composer recalls current Host and locally accepted in
   appendOf(mainId).append('step/end', { turn: 1, step: 1 })
   appendOf(mainId).append('turn/end', { turn: 1, reason: { kind: 'completed' } })
   seedTurns(appendOf(otherId), 1, 1, 'tsp-b')
-  const currentFile = historyFilePath(host.workRoot, host.anchorDir)
-  mkdirSync(dirname(currentFile), { recursive: true })
-  appendHistoryRecord(currentFile, { v: 2, content: 'current cwd disk row', cwd: host.anchorDir, ts: 10, sessionId: mainId }, undefined)
-  const otherFile = historyFilePath(host.workRoot, '/client-other-cwd')
-  mkdirSync(dirname(otherFile), { recursive: true })
-  appendHistoryRecord(otherFile, { v: 2, content: 'other cwd disk row', cwd: '/client-other-cwd', ts: 20, sessionId: mainId }, undefined)
-  const coldReads: string[] = []
-  const realHistoryRead = FileHistorySearchSource.prototype.readSessionRecall
-  FileHistorySearchSource.prototype.readSessionRecall = async function countedColdRead(
-    this: FileHistorySearchSource,
-    sessionId: string,
-    signal?: AbortSignal,
-  ) {
-    coldReads.push(sessionId)
-    return realHistoryRead.call(this, sessionId, signal)
-  }
-  life.defer(() => { FileHistorySearchSource.prototype.readSessionRecall = realHistoryRead })
+  const currentFile = join(
+    host.workRoot,
+    'user-history',
+    `${createHash('md5').update(host.anchorDir, 'utf-8').digest('hex')}.jsonl`,
+  )
+  mkdirSync(dirname(currentFile), { recursive: true, mode: 0o700 })
+  writeFileSync(currentFile, `${JSON.stringify({
+    v: 2, content: 'current cwd disk row', cwd: host.anchorDir, ts: 10, sessionId: mainId,
+  })}\n`, { mode: 0o600, flag: 'wx' })
+  const otherFile = join(
+    host.workRoot,
+    'user-history',
+    `${createHash('md5').update('/client-other-cwd', 'utf-8').digest('hex')}.jsonl`,
+  )
+  mkdirSync(dirname(otherFile), { recursive: true, mode: 0o700 })
+  writeFileSync(otherFile, `${JSON.stringify({
+    v: 2, content: 'other cwd disk row', cwd: '/client-other-cwd', ts: 20, sessionId: mainId,
+  })}\n`, { mode: 0o600, flag: 'wx' })
   const fixture = await mountRemoteRunner(life, {
     presetId,
     resumeSessionId: mainId,
@@ -605,7 +598,6 @@ test('a resumed Remote TSP composer recalls current Host and locally accepted in
     await waitFor('the TSP composer is painted', () =>
       wireNodes({ frames: () => pane.frames() }).some(candidate => candidate.id === 'dock.composer'), 20_000)
     assert.equal(composerText(), '', 'a new process recall paints no recalled draft')
-    assert.deepEqual(coldReads, [], 'the Split Client never runs the Direct cold cross-cwd recall read')
 
     // DECISIVE fresh-draft negative: the isolated launch-cwd files already hold
     // disk rows. A real TSP ↑ on the empty composer must be a no-op; the typed
@@ -658,9 +650,7 @@ test('a resumed Remote TSP composer recalls current Host and locally accepted in
       hostTextsOf(otherId).filter(text => text === submitted).length === 0, 5_000)
     assert.equal(hostTextsOf(otherId).filter(text => text === submitted).length, 0,
       'the old Session A input never leaks into Session B')
-    assert.deepEqual(coldReads, [], 'no hydration path read a history file for recall')
   } finally {
-    FileHistorySearchSource.prototype.readSessionRecall = realHistoryRead
     await fixture.dispose()
   }
 })
@@ -671,13 +661,16 @@ test('Remote A: Ctrl+R reads the Host accepted history, leaves the legacy JSONL 
   const presetId = 'm3-4-r11-remote-ctrlr-preset'
   const host = await mountRemotePresentationHost(life, presetId, { pluginManagerProfile: true })
   const agent = await host.harness.create(SessionId(mainId), { provider: 'smoke', model: 'smoke' }, { cwd: host.anchorDir })
-  const currentFile = historyFilePath(host.workRoot, host.anchorDir)
-  const historyDirectory = dirname(currentFile)
-  mkdirSync(historyDirectory, { recursive: true })
+  const historyDirectory = join(host.workRoot, 'user-history')
+  mkdirSync(historyDirectory, { recursive: true, mode: 0o700 })
   const sentinel = 'legacy jsonl sentinel never a remote ctrl r row'
-  appendHistoryRecord(currentFile, {
+  const currentFile = join(
+    historyDirectory,
+    `${createHash('md5').update(host.anchorDir, 'utf-8').digest('hex')}.jsonl`,
+  )
+  writeFileSync(currentFile, `${JSON.stringify({
     v: 2, content: sentinel, cwd: host.anchorDir, ts: 10, sessionId: mainId,
-  }, undefined)
+  })}\n`, { mode: 0o600, flag: 'wx' })
   const sentinelBytes = readFileSync(currentFile)
   const sentinelStat = statSync(currentFile)
   const filesBefore = readdirSync(historyDirectory).sort()
@@ -827,13 +820,16 @@ test('a blank Remote Session borrows same-directory peer history until its own p
   const mainPrompt = 'main own prompt after directory borrowing'
   const host = await mountRemotePresentationHost(life, presetId, { pluginManagerProfile: true })
   await host.harness.create(SessionId(peerId), { provider: 'smoke', model: 'smoke' }, { cwd: host.anchorDir })
-  const currentFile = historyFilePath(host.workRoot, host.anchorDir)
-  const historyDirectory = dirname(currentFile)
-  mkdirSync(historyDirectory, { recursive: true })
+  const historyDirectory = join(host.workRoot, 'user-history')
+  mkdirSync(historyDirectory, { recursive: true, mode: 0o700 })
   const sentinel = 'legacy jsonl sentinel for blank directory borrowing'
-  appendHistoryRecord(currentFile, {
+  const currentFile = join(
+    historyDirectory,
+    `${createHash('md5').update(host.anchorDir, 'utf-8').digest('hex')}.jsonl`,
+  )
+  writeFileSync(currentFile, `${JSON.stringify({
     v: 2, content: sentinel, cwd: host.anchorDir, ts: 10, sessionId: mainId,
-  }, undefined)
+  })}\n`, { mode: 0o600, flag: 'wx' })
   const sentinelBytes = readFileSync(currentFile)
   const sentinelStat = statSync(currentFile)
   const filesBefore = readdirSync(historyDirectory).sort()

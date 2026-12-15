@@ -1,7 +1,7 @@
 # Model selection in the experimental TSP renderer
 
-`/model` has PiTui and native TSP presentation adapters. Direct and PiTui remain
-the production defaults; TSP keeps the experimental opt-in described in
+`/model` has PiTui and native TSP presentation adapters. PiTui remains the
+production default; TSP keeps the experimental opt-in described in
 [overview.md](./overview.md). This document owns the current TSP `/model`
 product contract and the single read/write owner.
 
@@ -192,8 +192,7 @@ semantic operation directly for a live Session (see *Composer quick menu*).
   On this renderer they mean: no native pane is mounted and no directory is read
   while an entry is refused; the existing full-panel `Save default` bar stays
   the only sessionless default write; and closing the pending panel is
-  presentation dismissal, never cancellation. Direct keeps its overlapping
-  default-write contract.
+  presentation dismissal, never cancellation.
 - No blind retry: an unknown post-dispatch outcome is reconciled by
   authoritative reread, never claimed as success.
 

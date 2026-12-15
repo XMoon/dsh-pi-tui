@@ -10,7 +10,6 @@ function harness(list: RemoteSurfaceAuthoritySource['commands']['list']) {
   let binding: typeof initial | undefined = initial
   const reader = new RemoteSurfaceAuthorityReader({
     commands: { list },
-    skills: { list: async () => { assert.fail('the command reader must not read skills') } },
   }, clock.source, { binding: () => binding })
   return { reader, clock, replaceBinding: (value: typeof initial | undefined) => { binding = value } }
 }

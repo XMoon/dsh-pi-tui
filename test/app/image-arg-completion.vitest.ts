@@ -27,7 +27,6 @@ import { VirtualTerminal } from '../support/virtual-terminal.ts'
 import { sessionScopeFacts } from '../support/session-scope-facts.ts'
 import { settingsDirectPageConfig } from '../support/settings-direct-page-stubs.ts'
 import { testLifecycle, type TestLifecycle } from '../support/temp-lifecycle.ts'
-import { registerTuiCommandsWithDirectSeams } from '../support/register-tui-commands.ts'
 import { unconfiguredPolicyObservation, unconfiguredSessionPolicyPort } from '../support/session-policy-fake.ts'
 
 
@@ -40,21 +39,6 @@ afterEach(() => {
   disposeStartedApps()
 })
 
-/** A fake commands service whose list() returns the registered defs (the
- * real dsh service answers commands.list(undefined) with the global layer —
- * the merge the runner's installCompletions consumes). */
-function fakeCommands(): { commands: { register: (def: { name: string; handler?: unknown; description?: string; input?: { hint?: string } }) => () => void; list: () => { name: string; description?: string; input?: { hint?: string } }[] } } {
-  const defs: { name: string; handler?: unknown; description?: string; input?: { hint?: string } }[] = []
-  const commands = {
-    register: (def: { name: string; handler?: unknown; description?: string; input?: { hint?: string } }): (() => void) => {
-      defs.push(def)
-      return () => {}
-    },
-    list: () => [...defs],
-  }
-  return { commands }
-}
-
 /** A sessionless runner + a workspace with image-named fixtures; the TUI
  * commands are registered through the real entry (registerTuiCommands). */
 function setup(life: TestLifecycle): { vt: VirtualTerminal; app: TuiApp } {
@@ -65,8 +49,6 @@ function setup(life: TestLifecycle): { vt: VirtualTerminal; app: TuiApp } {
   startedApps.add(app)
   life.defer(() => app.stop())
   const ctx = new Context()
-  const { commands } = fakeCommands()
-  ctx.provide('commands', commands as never)
   mkdirSync(join(root, 'subdir'))
   writeFileSync(join(root, 'shot.png'), 'x')
   writeFileSync(join(root, 'notes.txt'), 'x')
@@ -107,7 +89,6 @@ function setup(life: TestLifecycle): { vt: VirtualTerminal; app: TuiApp } {
     },
     catalog: { models: { available: () => false }, presets: { available: () => false }, skills: { list: async () => ({ skills: [], complete: true }) } } as never,
     config: settingsDirectPageConfig({ configReadiness: () => 'ready' as const, permissions: { presetNames: () => [], defaultPreset: () => undefined, approvalOverrideOf: () => undefined } }) as never,
-    commandRegistry: undefined,
     clientCommands: createClientCommandRegistry(parseCommand),
     hostFile: { listReferences: async () => ({ kind: 'unavailable' as const, reason: 'no workspace' }), resolveReference: async () => ({ kind: 'unavailable' as const, reason: 'no workspace' }), canonicalizeMentions: async (_scope: unknown, text: string) => text },
     hostShellCompletion: { pathAuthority: 'client', pathLiteralDialect: 'bash', complete: async () => ({ kind: 'ok', candidates: [] }) },
@@ -166,7 +147,7 @@ function setup(life: TestLifecycle): { vt: VirtualTerminal; app: TuiApp } {
     extensions: undefined,
     exit: () => {},
   }
-  registerTuiCommandsWithDirectSeams(runner)
+  registerTuiCommands(runner)
   return { vt, app }
 }
 

@@ -224,8 +224,6 @@ async function startHarness(options: {
     extendLoadedHistory: () => false,
     settleLocalSubmitAck: () => {},
     markSubmitLatency: () => {},
-    observeDurableSubmission: () => {},
-    observeDirectPendingSubmissionEvent: () => false,
     markContextDirty: () => {},
     refreshContextMeasurement: () => {},
     currentWorkingFromLog: () => false,
@@ -361,7 +359,6 @@ async function startHarness(options: {
       skills: { list: async () => ({ skills: [], complete: true }) },
     } as never,
     config: settingsDirectPageConfig({ configReadiness: () => 'ready' as const, permissions: { presetNames: () => [], defaultPreset: () => undefined, approvalOverrideOf: () => undefined } }) as never,
-    commandRegistry: undefined,
     clientCommands: createClientCommandRegistry(parseCommand),
     hostFile: { listReferences: async () => ({ kind: 'unavailable' as const, reason: 'no workspace' }), resolveReference: async () => ({ kind: 'unavailable' as const, reason: 'no workspace' }), canonicalizeMentions: async (_scope: unknown, text: string) => text },
     hostShellCompletion: { pathAuthority: 'host' as const, pathLiteralDialect: 'bash', complete: async () => ({ kind: 'unavailable' as const, reason: 'test Host unavailable' }) },
@@ -432,7 +429,6 @@ async function startHarness(options: {
     },
     ownership: { generation: () => 0, currentSessionId: () => 'sess-main' },
     transition: { pending: () => false, run: async (task: () => unknown) => task() },
-    commandsRegistry: () => undefined,
     clientCommands: runnerBase.clientCommands,
     remoteCommandSource: (() => {
       const gen = { id: 1 }
@@ -445,7 +441,6 @@ async function startHarness(options: {
       }
     })(),
     direct: {
-      listScopedCommands: () => [],
       sessionStats: async () => undefined,
       lastAssistantText: async () => undefined,
       promptAdmission: async (_agent: unknown, _hasImages: boolean, task: () => unknown) => task(),

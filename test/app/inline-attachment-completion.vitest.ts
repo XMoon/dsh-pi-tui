@@ -38,7 +38,6 @@ import { VirtualTerminal } from '../support/virtual-terminal.ts'
 import { sessionScopeFacts } from '../support/session-scope-facts.ts'
 import { settingsDirectPageConfig } from '../support/settings-direct-page-stubs.ts'
 import { testLifecycle, type TestLifecycle } from '../support/temp-lifecycle.ts'
-import { registerTuiCommandsWithDirectSeams } from '../support/register-tui-commands.ts'
 import {
   createClientCommandRegistry,
   type ClientCommandExecution,
@@ -68,20 +67,6 @@ function pngBytes(width = 1, height = 1): Uint8Array {
   set32(20, height)
   return bytes
 }
-
-function fakeCommands(): { commands: { register: (def: { name: string; handler?: unknown; description?: string; input?: { hint?: string } }) => () => void; list: () => { name: string; handler?: unknown; description?: string; input?: { hint?: string } }[] } } {
-  const defs: { name: string; handler?: unknown; description?: string; input?: { hint?: string } }[] = []
-  return {
-    commands: {
-      register: (def) => {
-        defs.push(def)
-        return () => {}
-      },
-      list: () => [...defs],
-    },
-  }
-}
-
 /** One recorded staging call on a REAL draft store (`add` return value). */
 interface StagedRecord {
   readonly id: number
@@ -294,8 +279,6 @@ function setup(
   const clientCommands = createClientCommandRegistry(parseCommand)
   const ctx = new Context()
   const scopeFacts = sessionScopeFacts(() => undefined, () => sessionGeneration)
-  const { commands } = fakeCommands()
-  ctx.provide('commands', commands as never)
   const runner: TuiCommandRunner = {
     webAccess: unavailableWebAccess(),
     acpAccess: unavailableAcpAccess(),
@@ -331,7 +314,6 @@ function setup(
     },
     catalog: { models: { available: () => false }, presets: { available: () => false }, skills: { list: async () => ({ skills: [], complete: true }) } } as never,
     config: settingsDirectPageConfig({ configReadiness: () => 'ready' as const, permissions: { presetNames: () => [], defaultPreset: () => undefined, approvalOverrideOf: () => undefined } }) as never,
-    commandRegistry: undefined,
     clientCommands,
     hostFile: { listReferences: async () => ({ kind: 'unavailable' as const, reason: 'no workspace' }), resolveReference: async () => ({ kind: 'unavailable' as const, reason: 'no workspace' }), canonicalizeMentions: async (_scope: unknown, text: string) => text },
     hostShellCompletion: { pathAuthority: 'client', pathLiteralDialect: 'bash', complete: async () => ({ kind: 'ok', candidates: [] }) },
@@ -397,7 +379,7 @@ function setup(
     extensions: undefined,
     exit: () => {},
   }
-  registerTuiCommandsWithDirectSeams(runner)
+  registerTuiCommands(runner)
   return {
     vt,
     app,

@@ -14,7 +14,7 @@ import { join } from 'node:path'
 import { testLifecycle } from '../support/temp-lifecycle.ts'
 import { Context } from '@deepseek-ai/cordis'
 import { TuiApp } from '../../src/tui-app.ts'
-import { type TuiCommandRunner, type TuiSettingsLike } from '../../src/commands.ts'
+import { registerTuiCommands, type TuiCommandRunner, type TuiSettingsLike } from '../../src/commands.ts'
 import { COMPACT_FOOTER_LAYOUT } from '../../src/domain/footer/presets.ts'
 import type { FooterLayoutV1 } from '../../src/tui/footer/presentation-types.ts'
 import { FooterCommandRunner } from '../../src/tui/footer/command-runner.ts'
@@ -25,7 +25,6 @@ import { settingsDirectPageConfig } from '../support/settings-direct-page-stubs.
 import { emptyStatusSnapshot } from '../../src/domain/status/types.ts'
 import { VirtualTerminal } from '../support/virtual-terminal.ts'
 import { sessionScopeFacts } from '../support/session-scope-facts.ts'
-import { registerTuiCommandsWithDirectSeams } from '../support/register-tui-commands.ts'
 import { selectSettingsCategory } from '../support/settings-rail.ts'
 import { waitForFrame } from '../support/frame-wait.ts'
 import { unconfiguredPolicyObservation, unconfiguredSessionPolicyPort } from '../support/session-policy-fake.ts'
@@ -90,23 +89,6 @@ function readyConfig(port: TuiCommandRunner['config']): TuiCommandRunner['config
   })
 }
 
-/** A fake commands service capturing registrations. */
-function fakeCommands(): { defs: Array<{ name: string; handler?: unknown }>; service: unknown } {
-  const defs: Array<{ name: string; handler?: unknown }> = []
-  return {
-    defs,
-    service: {
-      register: (def: { name: string; handler?: unknown }): (() => void) => {
-        defs.push(def)
-        return () => {}
-      },
-      list: () => [],
-      find: () => undefined,
-      execute: async () => undefined,
-    },
-  }
-}
-
 type Doc = ReturnType<TuiSettingsLike['get']>
 type PendingWrite = { next: Doc; resolve: () => void; reject: (error: Error) => void }
 
@@ -124,8 +106,6 @@ function mount(initial: Partial<Doc> = {}) {
   })
   app.start()
   startedApps.add(app)
-  const commands = fakeCommands()
-  ctx.provide('commands', commands.service as never)
   let doc: Doc = {
     theme: 'auto', iconStyle: 'emoji', footer: 'default', fullscreen: 'on',
     busyEnter: 'queue', localShellSandbox: 'bypass', homeEndKeys: 'viewport', wheelScrollLines: '1',
@@ -215,7 +195,6 @@ function mount(initial: Partial<Doc> = {}) {
     catalog: { models: { available: () => false }, presets: { available: () => false }, skills: { list: async () => ({ skills: [], complete: true }) } } as never,
     config,
     hostFile: { listReferences: async () => ({ kind: 'unavailable' as const, reason: 'no workspace' }), resolveReference: async () => ({ kind: 'unavailable' as const, reason: 'no workspace' }), canonicalizeMentions: async (_scope: unknown, text: string) => text },
-    commandRegistry: undefined,
     clientCommands: createClientCommandRegistry(parseCommand),
     cwd: '/ws',
     sessionCwd: () => '/ws',
@@ -257,7 +236,7 @@ function mount(initial: Partial<Doc> = {}) {
     exit: () => {},
     applyFooterSettings: runtime.applyFooterSettings,
   }
-  registerTuiCommandsWithDirectSeams(runner)
+  registerTuiCommands(runner)
   const invoke = async (name: string) => {
     const handler = runner.clientCommands.get(name)?.handler
     assert.ok(handler !== undefined, `missing command ${name}`)

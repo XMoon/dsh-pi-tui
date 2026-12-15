@@ -1174,13 +1174,15 @@ test('the official workspace namespace creates, authorizes, follows and attaches
     }
   }
 
+  let lifecycle!: RemoteSessionLifecycle
+  let releaseFirstCreated: (() => void) | undefined
   { // an ordinary Remote create names the Host WorkspaceId and attaches the Session
     const allocation = createSessionAllocationClient({
       remote: composed.client.remote.piTuiSessionAllocation,
       generation: composed.client.connection.generation,
     })
     life.defer(() => allocation.dispose())
-    const lifecycle = new RemoteSessionLifecycle(
+    lifecycle = new RemoteSessionLifecycle(
       composed.client.sessions,
       composed.client.connection.generation,
       remote as never,
@@ -1223,7 +1225,8 @@ test('the official workspace namespace creates, authorizes, follows and attaches
     const refused = await lifecycle.create({ workspaceId: 'workspace-does-not-exist', capture })
     assert.equal(refused.outcome.kind, 'rejected', `WS2 unknown Workspace must refuse: ${refused.ownership}/${refused.outcome.kind}`)
     if (refused.outcome.kind === 'rejected') assert.equal(refused.outcome.error.code, 'session/workspace-new-conversation-proof-unavailable')
-    created.outcome.handle.client?.release()
+    const createdHandle = created.outcome.kind === 'created' ? created.outcome.handle : undefined
+    releaseFirstCreated = () => { createdHandle?.client?.release() }
   }
 
   { // dispose ends the iterator and a new stream restores the complete Host baseline
@@ -1245,6 +1248,76 @@ test('the official workspace namespace creates, authorizes, follows and attaches
     } finally {
       second.dispose()
     }
+  }
+
+  { // a historical nonmember Session resolves from the official Host list cwd
+    // into a real Host Workspace; only the fresh child joins that Workspace.
+    const historicalDir = join(host.workRoot, 'workspace-historical-nonmember')
+    mkdirSync(historicalDir)
+    const canonicalHistorical = realpathSync(historicalDir)
+    const historicalId = 'm5-ws1-historical-nonmember'
+    host.ctx.sessions.create(SessionId(historicalId), { meta: { cwd: historicalDir } })
+    assert.equal(
+      registry.list().some(workspace => workspace.sessionIds.map(String).includes(historicalId)),
+      false,
+      'the historical Session starts with no Host Workspace membership',
+    )
+
+    const sessionRemote = composed.client.remote.session as unknown as {
+      list(
+        request: { readonly cursor?: string },
+        signal?: AbortSignal,
+      ): Promise<{ readonly ok: boolean; readonly value?: { readonly items: readonly { readonly sessionId: string; readonly cwd?: string }[] } }>
+    }
+    const listed = await sessionRemote.list({})
+    assert.equal(listed.ok, true, 'the official Host session.list must answer')
+    const listedRow = listed.value?.items.find(item => item.sessionId === historicalId)
+    assert.ok(listedRow !== undefined, 'the official Host session.list must include the historical Session')
+    assert.equal(listedRow.cwd, canonicalHistorical,
+      'the official list row must carry the historical Session immutable header cwd')
+
+    const historicalSelection = await lifecycle.resolveWorkspace({
+      kind: 'source-session',
+      sessionId: historicalId,
+    })
+    assert.equal(historicalSelection.path, canonicalHistorical)
+    assert.notEqual(historicalSelection.workspaceId, '', 'the Host must assign the historical Workspace id')
+    const historicalWorkspace = registry.list().find(
+      workspace => String(workspace.id) === historicalSelection.workspaceId,
+    )
+    assert.ok(historicalWorkspace !== undefined, 'the Host registry must own the historical Workspace')
+    assert.equal(historicalWorkspace.path, canonicalHistorical)
+    assert.deepEqual([...historicalWorkspace.sessionIds].map(String), [],
+      'resolving the historical cwd must not silently attach the historical Session')
+
+    const capture = lifecycle.captureWorkspaceNewConversation()
+    assert.ok(capture !== undefined, 'connected lifecycle must capture workspace-new')
+    const capturedSelection = await lifecycle.resolveWorkspace({
+      kind: 'source-session',
+      sessionId: historicalId,
+    }, undefined, capture)
+    assert.deepEqual(capturedSelection, historicalSelection)
+    const created = await lifecycle.create({ workspaceId: capturedSelection.workspaceId, capture })
+    const createFailure = created.outcome.kind === 'rejected'
+      ? `: ${created.outcome.error.code} ${created.outcome.error.message}`
+      : ''
+    assert.equal(created.outcome.kind, 'created',
+      `historical-child create failed: ${created.ownership}/${created.outcome.kind}${createFailure}`)
+    if (created.outcome.kind !== 'created') return
+    const childId = created.outcome.handle.session.id
+    const childHeader = host.ctx.sessions.get(SessionId(childId))?.header
+    assert.equal(childHeader?.cwd, canonicalHistorical,
+      'the fresh child header cwd must be the historical Workspace canonical path')
+    const workspaceAfter = registry.list().find(
+      workspace => String(workspace.id) === historicalSelection.workspaceId,
+    )
+    assert.ok(workspaceAfter !== undefined)
+    assert.deepEqual([...workspaceAfter.sessionIds].map(String), [childId],
+      'only the fresh child joins the resulting Workspace; the historical Session remains nonmember')
+    assert.equal(host.ctx.sessions.get(SessionId(historicalId))?.header.cwd, canonicalHistorical,
+      'the historical Session header cwd stays unchanged')
+    created.outcome.handle.client?.release()
+    releaseFirstCreated?.()
   }
 })
 

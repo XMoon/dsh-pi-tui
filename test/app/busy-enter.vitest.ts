@@ -27,7 +27,6 @@ import { DraftImageStore } from '../../src/client/media/image/draft-store.ts'
 import { VirtualTerminal } from '../support/virtual-terminal.ts'
 import { sessionScopeFacts } from '../support/session-scope-facts.ts'
 import { settingsDirectPageConfig } from '../support/settings-direct-page-stubs.ts'
-import { registerTuiCommandsWithDirectSeams } from '../support/register-tui-commands.ts'
 import { SettingsRegistry } from '../../src/extension/internal/settings-registry.ts'
 import { ThemeRegistry } from '../../src/extension/internal/theme-registry.ts'
 import { unconfiguredPolicyObservation, unconfiguredSessionPolicyPort } from '../support/session-policy-fake.ts'
@@ -80,37 +79,6 @@ function fakeTuiSettings(busyEnter: string, localShellSandbox = 'bypass'): { val
   }
 }
 
-/** A fake commands service recording the registered definitions. */
-function fakeCommands() {
-  const defs: { name: string; handler?: unknown; definitionId?: string; input?: { hint: string; attachments?: boolean } }[] = []
-  return {
-    defs,
-    service: {
-      register: (def: { name: string; handler?: unknown; definitionId?: string; input?: { hint: string; attachments?: boolean } }): (() => void) => {
-        defs.push(def)
-        return () => {}
-      },
-      // The completion list mirrors the registry (like the real service's
-      // effective view), so the advertised-claim surface sees registrations —
-      // INCLUDING the descriptor's input kind: fabricating an `input` for an
-      // execute-kind command would erase the DSH distinction between a
-      // `leadingInput` command (`/goal <objective>`) and a bare one
-      // (`/compact`) and make the claim tests pass for the wrong reason.
-      list: () => defs.map(def => ({
-        name: def.name,
-        description: 'a command',
-        // The official descriptor carries the registration's own
-        // `definitionId` through (PR5 v2 §1C: the origin derivation compares
-        // the effective winner's id against this surface's stamped mirrors).
-        ...(def.definitionId === undefined ? {} : { definitionId: def.definitionId }),
-        ...(def.input === undefined ? {} : { input: def.input }),
-      })),
-      find: () => undefined,
-      execute: async () => undefined,
-    },
-  }
-}
-
 /** Register the TUI commands with a stubbed runner and return /settings. */
 function setup(options: { busyEnter?: string; localShellSandbox?: string; extensions?: unknown } = {}) {
   const ctx = new Context()
@@ -118,8 +86,6 @@ function setup(options: { busyEnter?: string; localShellSandbox?: string; extens
   const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} })
   app.start()
   startedApps.add(app)
-  const commands = fakeCommands()
-  ctx.provide('commands', commands.service as never)
   ctx.provide('settings', { describe: () => [{ ns: 'pi-tui-preferences', user: {} }] } as never)
   const settings = fakeTuiSettings(options.busyEnter ?? 'queue', options.localShellSandbox ?? 'bypass')
   const runner: TuiCommandRunner = {
@@ -156,7 +122,6 @@ function setup(options: { busyEnter?: string; localShellSandbox?: string; extens
     },
     catalog: { models: { available: () => false }, presets: { available: () => false }, skills: { list: async () => ({ skills: [], complete: true }) } } as never,
     config: settingsDirectPageConfig({ configReadiness: () => 'ready' as const, permissions: { presetNames: () => [], defaultPreset: () => undefined, approvalOverrideOf: () => undefined }, footerCustomItems: { get: () => ({ items: [], invalidCount: 0, userCommandItemActivationIds: new Set(), userCommandItemFallbackActivationIds: new Set() }), rawForPersistence: () => ({ kind: 'available' as const, value: undefined }) } }) as never,
-    commandRegistry: ctx.get('commands') as import('../../src/commands.ts').CommandRegistryLike | undefined,
     clientCommands: createClientCommandRegistry(parseCommand),
     hostFile: { listReferences: async () => ({ kind: 'unavailable' as const, reason: 'no workspace' }), resolveReference: async () => ({ kind: 'unavailable' as const, reason: 'no workspace' }), canonicalizeMentions: async (_scope: unknown, text: string) => text },
     hostShellCompletion: { pathAuthority: 'client', pathLiteralDialect: 'bash', complete: async () => ({ kind: 'ok', candidates: [] }) },
@@ -219,19 +184,12 @@ function setup(options: { busyEnter?: string; localShellSandbox?: string; extens
     extensions: (options.extensions ?? { themes: new ThemeRegistry(), settings: new SettingsRegistry() }) as never,
     exit: () => {},
   }
-  const installed = registerTuiCommands(runner, undefined, {
-    listGlobalCommands: () => commands.service.list().map(def => ({
-      name: def.name,
-      description: def.description ?? '',
-      ...(def.definitionId === undefined ? {} : { definitionId: def.definitionId }),
-      ...(def.input === undefined ? {} : { input: def.input }),
-    })),
-  })
+  const installed = registerTuiCommands(runner)
   // Run ANY registered command (`/settings` and the host-claim cases use it).
   const runCommand = async (name: string, rawInput = ''): Promise<unknown> => {
-    const found = runner.clientCommands.get(name) ?? commands.defs.find(entry => entry.name === name)
+    const found = runner.clientCommands.get(name)
     assert.ok(found?.handler !== undefined, `${name} handler missing`)
-    return (found!.handler as (inv: { commandId: string; agent: never; rawInput: string; signal: AbortSignal }) => unknown)({
+    return (found!.handler as unknown as (inv: { commandId: string; agent: never; rawInput: string; signal: AbortSignal }) => unknown)({
       commandId: CommandId('cmd-test-1'),
       agent: undefined as never,
       rawInput,
@@ -242,21 +200,20 @@ function setup(options: { busyEnter?: string; localShellSandbox?: string; extens
     await vt.waitForRender()
     return vt.getViewport().join('\n')
   }
-  return { vt, app, ctx, runCommand, view, settings, installed, commands, registered: runner.clientCommands.list().map(def => def.name) }
+  return { vt, app, ctx, runCommand, view, settings, installed, registered: runner.clientCommands.list().map(def => def.name) }
 }
 
 test('the sessionless origin derives from the PURE Host view; the advertised union may differ', () => {
   const t = setup()
   try {
     // A genuine Host /export declares attachments; the TUI's own Client
-    // definition of the same name declares none. In the OLD sessionless
-    // merge the Client definition overwrote the Host descriptor.
-    t.commands.defs.push({
-      name: 'export',
-      handler: () => ({ kind: 'success' }),
-      input: { hint: '<path>', attachments: true },
+    // definition of the same name declares none.
+    t.installed.installSnapshot({
+      commands: [{ name: 'export', description: 'Host export', input: { hint: '<path>', attachments: true } }],
+      scopedCommands: [],
+      skills: [],
+      issues: [],
     })
-    t.ctx.emit('commands/change')
     // The ADVERTISED union (completion/advertised-miss semantics) still lets
     // the Client definition overwrite the Host one — this is exactly why the
     // sibling gates had to move off it.
@@ -291,18 +248,26 @@ test('resolveSubmitDelivery: /skill <name> with args follows the policy; the bar
 
 test('hostClaimOf claims the LINE an advertised host command owns, never a skill wrapper (PR115-fix problem 1)', () => {
   const t = setup()
-  // A Host command (e.g. /compact) registered by the Host WITHOUT an input
-  // descriptor is execute-kind: it claims the BARE token only, exactly like
-  // the DSH client's `matchEnter` decision table.
-  t.commands.service.register({ name: 'compact', handler: () => ({ kind: 'success' }) })
-  t.installed.installSnapshot({ commands: [], scopedCommands: [], skills: [], issues: [] })
+  // A Host command (e.g. /compact) WITHOUT an input descriptor is
+  // execute-kind: it claims the BARE token only, exactly like the DSH client's
+  // `matchEnter` decision table.
+  t.installed.installSnapshot({
+    commands: [{ name: 'compact', description: 'Host compact' }],
+    scopedCommands: [],
+    skills: [],
+    issues: [],
+  })
   assert.deepEqual(t.installed.hostClaimOf({ name: 'compact', rawInput: '' }), { claimed: true, attachments: false },
     'the bare token of an advertised Host command must be claimed')
   assert.deepEqual(t.installed.hostClaimOf({ name: 'compact', rawInput: ' extra' }), { claimed: false },
     'an argued line of an execute-kind command is NOT a command invocation')
   // A leadingInput descriptor claims its argued line too.
-  t.commands.service.register({ name: 'goal', handler: () => ({ kind: 'success' }), input: { hint: '<objective>' } })
-  t.installed.installSnapshot({ commands: [], scopedCommands: [], skills: [], issues: [] })
+  t.installed.installSnapshot({
+    commands: [{ name: 'goal', description: 'Host goal', input: { hint: '<objective>' } }],
+    scopedCommands: [],
+    skills: [],
+    issues: [],
+  })
   assert.deepEqual(t.installed.hostClaimOf({ name: 'goal', rawInput: ' ship it' }), { claimed: true, attachments: false },
     'a leadingInput command claims its argued line (without an attachment declaration)')
   // A TUI-owned skill wrapper is advertised too, but it is an agent-facing
@@ -336,9 +301,15 @@ test('hostClaimOf keeps HOST AUTHORITY: a client contribution never removes a ho
       commands: { find: (name: string) => contributions.get(name) },
     },
   })
-  t.commands.service.register({ name: 'deploy', handler: () => ({ kind: 'success' }), input: { hint: '<target>' } })
-  t.commands.service.register({ name: 'compact', handler: () => ({ kind: 'success' }) })
-  t.installed.installSnapshot({ commands: [], scopedCommands: [], skills: [], issues: [] })
+  t.installed.installSnapshot({
+    commands: [
+      { name: 'deploy', description: 'Host deploy', input: { hint: '<target>' } },
+      { name: 'compact', description: 'Host compact' },
+    ],
+    scopedCommands: [],
+    skills: [],
+    issues: [],
+  })
   assert.deepEqual(t.installed.hostClaimOf({ name: 'deploy', rawInput: ' prod' }), { claimed: true, attachments: false },
     'a host command keeps its claim even when a client contribution shares the name')
   assert.deepEqual(t.installed.hostClaimOf({ name: 'compact', rawInput: '' }), { claimed: true, attachments: false },

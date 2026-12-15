@@ -3,11 +3,9 @@
  * calls.
  *
  * The entry must be the SAME function the registered command (and its
- * `/subagents` alias) runs — one Session admission, one Task Runtime opener —
- * and it must not exist at all when a genuine Host command owns the name. The
- * behaviour is exercised through the REAL registration pass: a Client registry
- * and a Host-side `commands.register` that refuses a duplicate exactly like the
- * official one, with only the unrelated runner members stubbed.
+ * `/subagents` alias) runs — one Session admission, one Task Runtime opener.
+ * The behaviour is exercised through the REAL registration pass with only the
+ * unrelated runner members stubbed.
  *
  * @module @xmoon76/dsh-pi-tui/app/tern-tsp-tasks-ui-entry.test
  */
@@ -20,9 +18,6 @@ import { registerTuiCommands, type TuiCommandRunner } from '../../src/commands.t
 import { createClientCommandRegistry } from '../../src/app/command/client-command-registry.ts'
 import { createDiag } from '../../src/runtime/process/diagnostics.ts'
 
-/** The name collision message the official Host registry raises. */
-const collisionOf = (name: string): string => `command "${name}" is already registered`
-
 interface Assembly {
   readonly installed: ReturnType<typeof registerTuiCommands>
   /** The registration specs the CLIENT registry really received. */
@@ -31,19 +26,14 @@ interface Assembly {
   readonly browsers: number[]
 }
 
-/**
- * Run the production registration pass. `hostOwned` names commands a genuine
- * Host composition already registered, so the Direct compatibility mirror of
- * the TUI registration degrades exactly as it does in production.
- */
-function assemble(hostOwned: readonly string[] = []): Assembly {
+/** Run the production registration pass. */
+function assemble(): Assembly {
   const ctx = new Context()
   const admissions: number[] = []
   const browsers: number[] = []
   const clientDefinitions: Array<{ readonly name: string; readonly handler?: unknown }> = []
   const clientCommands = createClientCommandRegistry(parseCommand)
   const registerClient = clientCommands.register.bind(clientCommands)
-  const hostOwnedNames = new Set(hostOwned)
   const runnerBase: Record<string, unknown> = {
     ctx,
     // A TSP-shaped composition: no PiTui app owns a terminal here.
@@ -52,7 +42,6 @@ function assemble(hostOwned: readonly string[] = []): Assembly {
     signal: new AbortController().signal,
     cwd: '/ws',
     sessionCwd: () => '/ws',
-    listScopedCommands: () => [],
     clientCommands: {
       register: (definition: { name: string; handler?: unknown }) => {
         clientDefinitions.push(definition)
@@ -63,22 +52,13 @@ function assemble(hostOwned: readonly string[] = []): Assembly {
       get: (name: string) => clientCommands.get(name),
       execute: (request: never) => clientCommands.execute(request),
     },
-    commandRegistry: {
-      register: (definition: { name: string }) => {
-        if (hostOwnedNames.has(definition.name)) throw new Error(collisionOf(definition.name))
-        return () => {}
-      },
-      list: () => [],
-      find: () => undefined,
-      execute: async () => undefined,
-    },
     requireLiveSessionScope: async () => { admissions.push(1) },
     openTasksBrowser: () => { browsers.push(1) },
   }
   const runner = new Proxy(runnerBase, {
     get: (target, property) => property in target ? target[property as string] : () => undefined,
   }) as unknown as TuiCommandRunner
-  const installed = registerTuiCommands(runner, undefined, { listGlobalCommands: () => [] })
+  const installed = registerTuiCommands(runner)
   return { installed, clientDefinitions, admissions, browsers }
 }
 

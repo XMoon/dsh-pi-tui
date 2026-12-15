@@ -464,15 +464,15 @@ export function createApplicationEvents(deps: ApplicationEventsDeps): Applicatio
     // ONE submission entry: the request (the Enter gesture, the accelerated
     // chord, or the explicit queue action) rides along — the boundary resolves
     // its delivery mode.
-    onSubmit: (text, request, scopeToken) => deps.submission.submit(text, request, scopeToken),
+    onSubmit: (text, request) => deps.submission.submit(text, request),
     // PR2/R5-1: the surface presents again after a stop() window that parked a
     // draft-restore obligation — the owner replays it on the writable composer.
     onDeferredDraftRestore: () => deps.submission.replayDeferredDraftRestores(),
     // PR2: the renderer's synchronous submit admission — ONE classification
     // shared with the dispatch. `'held'` proves the attempt was registered
     // and its delivery started; the renderer must not clear/submit itself.
-    beginComposerSubmission: (text, request, scopeToken) =>
-      deps.submission.beginComposerSubmission(text, request, scopeToken),
+    beginComposerSubmission: (text, request) =>
+      deps.submission.beginComposerSubmission(text, request),
     // The image-only submit gate (plan §11.1): an empty-text draft with staged
     // images is a real submission.
     isImageDraft: () => draftHasImages(deps.surface.composer.getDraft(), deps.drafts.images),
@@ -636,7 +636,7 @@ export function createApplicationEvents(deps: ApplicationEventsDeps): Applicatio
           // synchronous Composer admission as Ctrl+S (PR2/F4): 'held' has
           // already opened the attempt, frozen the renderer and started the
           // steer — the draft stays until the Host accepts it; 'refused' is a
-          // silent no-op (no second request id, no writer call, no history row);
+          // silent no-op (no second request id, no writer call);
           // only 'legacy' keeps the pre-PR2 clear-then-steer contract.
           const text = deps.surface.app.getDraft()
           const admission = deps.submission.beginComposerSubmission(text, 'steer')

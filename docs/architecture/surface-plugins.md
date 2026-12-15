@@ -56,7 +56,7 @@ hidden.
 
 ### Host authority is owned elsewhere
 
-The Host package/profile authority, semantic port, Direct/Remote mapping and
+The Host package/profile authority, semantic port, Remote mapping and
 Connection generation fencing are owned by [host-client.md](./host-client.md).
 This surface owns the controller/read-epoch/state-machine/workspace behavior; it
 never invents catalog facts, and a `@deepseek-ai/` scope or `experimental`

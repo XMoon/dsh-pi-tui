@@ -152,25 +152,10 @@ detach block.
   one semantic pending-input reader. The queue pane shows only authoritative
   `queued` rows in projection order; a client-local `sending…` echo stays until
   the matching authoritative occurrence arrives.
-- A Direct echo is correlated with the authoritative Host Inbox by exact
-  `rpcId` only: the matching insertion records that occurrence's target/index
-  and durable event seq, later splices move or clear that receipt, and a
-  reinsertion of the same identity — in the same mutation (edit/replace) or a
-  later one (a queued message promoted to steering) — rebinds it. An Inbox
-  removal, including the producer's `canceled` splice marker, proves only that
-  the occurrence left its list; it is never a business terminal by itself, and
-  a promoted occurrence follows the authoritative steering placement.
-- A Direct echo whose Inbox occurrence was claimed (removed from the inbox) and
-  whose receipt seq is strictly earlier than a later `request/context` or
-  `turn/end`, with no durable `user/message` for that identity, retires as
-  failed: the local row stops claiming to send. A genuine queue removal this
-  Client issued retires only that exact echo at the committed write settlement
-  (application identity, never the splice marker). This is not a generic
-  `turn/end` clear — `compaction/end`, `agent/error`, status changes, unrelated
-  turn boundaries, still-queued or claimed-but-not-yet-ended occurrences, and
-  same-text different identities never retire an echo, and no timeout ever
-  guesses a terminal state. Remote still delegates its echo and retirement
-  entirely to the official Client `pendingSubmissions`.
+- The Client's optimistic echo and retirement are delegated to the official
+  Client `pendingSubmissions` projection. Identity correlation is exact
+  (`rpcId`/`requestId`), never text; a non-user `context` occurrence never
+  correlates with a local echo, and no timeout guesses a terminal state.
 - Steering and non-user Context render in ONE ordered ephemeral tail. They are
   never folded into the durable TranscriptFolder, never durable, and never part
   of transcript search.
@@ -233,14 +218,15 @@ detach block.
   first and drop whole low-priority segments, a bar too narrow for the whole
   `Esc` paints no token, and deletion still requires its own confirmation.
 - `Alt+Up` refuses the WHOLE recall when ANY queued occurrence carries a durable
-  generic FILE: no draft is staged and no occurrence is removed (both Direct and
-  Remote). The notification names `/queue` as the way to remove the file-bearing
+  generic FILE: no draft is staged and no occurrence is removed. The notification
+  names `/queue` as the way to remove the file-bearing
   occurrence before recalling again. This is not a transport capability
   difference: no official Client can re-bind a stored file's upload receipt.
 
 Authority: `src/app/surface/pending-presentation.ts`
-(`buildPendingPresentation`, `foldQueueRows`) over the Direct/Remote
-`PendingSubmissions` seam; the per-occurrence owner is
+(`buildPendingPresentation`, `foldQueueRows`) over the semantic pending-input
+reader and the official Client `pendingSubmissions` projection; the
+per-occurrence owner is
 `src/app/queue/manager.ts` over `PendingInputReader` + `SessionWriter.updateQueue`;
 sink: `TuiApp.setPendingInputPresentation` and the shared Queue panel/sheet.
 
@@ -278,13 +264,13 @@ through ONE Client-local submission attempt owned by `src/app/submission/**`:
   delivery or viewer submit keeps its pre-existing clear-first contract: this
   transaction covers ordinary prompts only.
 - The ONLY normal authority that clears the committed draft is the Host
-  accepting the message: Direct's successful synchronous inbox insertion, or
-  the official Remote `beginSubmission.onAccept` (either the receipt or the
-  Inbox row may prove it first). The accepted handoff clears the draft through
+  accepting the message through the official Remote `beginSubmission.onAccept`
+  (either the receipt or the Inbox row may prove it first). The accepted handoff
+  clears the draft through
   the renderer's own undo-retiring clear, retires nothing of a sibling's
   attachment leases, records the accepted input into that renderer's recall
-  history and publishes the local pending echo, whose presentation stays hidden
-  until this moment (the live draft was the pre-acceptance presentation).
+  history. The official Client pending-submission projection supplies the
+  accepted echo (the live draft was the pre-acceptance presentation).
   Acceptance is one-way: an accepted prompt that later errors is an EXECUTION
   failure — the draft is not restored and nothing is re-sent.
 - A proven pre-acceptance refusal (`WriteOutcome.rejected` before dispatch,
@@ -298,25 +284,24 @@ through ONE Client-local submission attempt owned by `src/app/submission/**`:
   second submit gesture is a no-op (no request identity, no history row, no
   second writer). Empty-input gestures never create an attempt, and the empty
   Ctrl+S queue sweep keeps its existing per-occurrence steer behavior.
-- The history row (and the renderer's recall occurrence) completes at the
-  acceptance boundary: the original submit timestamp and the FINAL session id
-  are preserved, and a proven-unreceived prompt leaves no "sent" row. A late
-  acceptance never writes into another Session's history.
+- Host accepted-input history and the renderer's process-local recall are
+  distinct authorities. A proven-unreceived prompt leaves no accepted-input
+  record, and an old attempt never seeds a successor Session's recall.
 - A line the final command catalog claims after an ordinary admission is
   handed to that command's own contract (its draft disposition and terminal
   settlement stay authoritative); it never fabricates a prompt acceptance.
 
-The Host-owned side of the same handoff — writer ownership, the pending echo
-ledger and the Host pending projection — is documented in
+The Host writer ownership, official Client pending-submission projection and
+Host pending projection are documented in
 `docs/architecture/host-client.md`; the process-local ownership and generation
 fences are in `docs/architecture/concurrency.md`.
 
 Authority: `src/app/submission/controller.ts` (`beginComposerSubmission`, the
 composer attempt), `src/app/submission/runtime.ts` (`submitPrompt` /
 `steerSubmission` acceptance settlement), `src/runtime/session-writer-port.ts`
-(`prompt({onAccepted})`) with `src/runtime/direct/session-writer-direct.ts` and
-`src/runtime/remote/session-writer-remote.ts`, `src/app/submission/pending-submission.ts`
-(hidden registration → `accept`), and the renderer ports
+(`prompt({onAccepted})`) with
+`src/runtime/remote/session-writer-remote.ts`, the official projection adapter
+`src/app/remote/submission-presentation.ts`, and the renderer ports
 `src/app/submission/composer-port.ts` (`holdSubmission`/`settleSubmission`)
 implemented by `src/tui-app.ts` and `src/tui/tsp/session.ts`.
 
@@ -628,13 +613,10 @@ The command has TWO renderers and ONE business authority:
   presentation contract (runtime vs next-launch authority, actions, confirm,
   generation binding, `Esc` ladder) is owned by
   [surface-settings.md](./surface-settings.md#web-ui-page-host); this section
-  owns only the command semantics. Direct shows the page with
-  `Unavailable · Split Host only` and no runtime action; it no longer refuses
-  the entry.
+  owns only the command semantics.
 - **TSP**: the existing native picker plus ONE read-only Details Reading over
   the same application-level presentation request, so the action vocabulary
-  cannot fork between renderers. On a Direct backend that renderer keeps its
-  `Web frontend controls are available only in a Split Client.` receipt.
+  cannot fork between renderers.
 
 Every operation is committed by the command, never by a presenter: one Host
 call, then ONE authoritative status re-read whose result is what the surface
@@ -686,9 +668,8 @@ explicit `setEnabled`, one authoritative read-back) and the persisted
 `pi-tui-acp-preferences.autoStart` preference (default `Off (default)`, a
 revision-checked user patch that applies only to the NEXT Split Host start).
 The two authorities are never merged, saving the preference never changes the
-current listener, and a runtime toggle never writes it. On Direct the page
-states `Unavailable · Split Host only` and still offers the editable preference
-for the Split Host the user may start later. The page contract (phases, first
+current listener, and a runtime toggle never writes it. The page contract
+(phases, first
 focus, risk confirmation, Esc ladder, short/narrow behavior) is owned by
 [surface-settings.md](./surface-settings.md#acp-access-page-host); this document
 owns only the command entry and its TSP-native sibling.
@@ -697,10 +678,10 @@ owns only the command entry and its TSP-native sibling.
 
 `/acp` is ONE local, sessionless Client command that opens the Client's ACP
 listener control. It never creates a Session or Agent, submits a prompt, opens
-a browser or a Host, changes the default backend or disconnects the TUI. On the
+a browser or a Host, or disconnects the TUI. On the
 PiTui renderer it is a TYPED SETTINGS DEEPLINK: the command takes the SAME
 Settings workspace lease and mounts `Settings · Host · ACP access` on its first
-really-painted frame (Direct included). There is no PiTui overlay, no second
+really-painted frame. There is no PiTui overlay, no second
 settings screen and no silent Rows-level fallback: a mount failure closes the
 lease and is the command's real error. The TSP renderer keeps its ONE native
 `ui.picker` plus ONE read-only Details Reading over the ORIGINAL
@@ -719,7 +700,7 @@ On the page the Host state admits exactly:
 | `enabled` | Copy client command, Disable ACP…, Refresh | the confirmation's own `setEnabled(false)` after ONE live preflight |
 | `changing` | Copy client command, Refresh (no write) | nothing concurrent is submitted |
 | `unavailable` | Copy client command, Refresh (the reason is shown) | no implicit recovery or retry |
-| connection unreadable / Direct | Copy (when the Profile is proven), Refresh | no guessed Off, no runtime write |
+| connection unreadable | Copy (when the Profile is proven), Refresh | no guessed Off, no runtime write |
 
 Every runtime operation is committed by the page's command owner, never by a
 presenter or a cached projection: a current observation, one live preflight,

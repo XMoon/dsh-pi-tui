@@ -85,7 +85,6 @@ function createDirectSettingsFixture(overrides: Record<string, unknown> = {}) {
 import type { WebAccessStatus } from '../../src/runtime/web-access-port.ts'
 import type { AcpAccessStatus } from '../../src/runtime/acp-access-port.ts'
 import { SETTINGS_WRITE_NOT_DISPATCHED_CODE, serializeTuiSettingsMutation } from '../../src/runtime/config-port.ts'
-import { registerTuiCommandsWithDirectSeams } from '../support/register-tui-commands.ts'
 import { VirtualTerminal } from '../support/virtual-terminal.ts'
 import type {
   EmbeddedPluginPage,
@@ -934,14 +933,7 @@ function setup(options: HarnessOptions = {}): Harness {
   }
   startedApps.add(app)
   const defs: { name: string; handler?: unknown }[] = []
-  const commands = {
-    register: (definition: { name: string; handler?: unknown }) => { defs.push(definition); return () => {} },
-    list: () => [],
-    find: () => undefined,
-    execute: async () => undefined,
-  }
-  const ctx = new Context()
-  ctx.provide('commands', commands as never)
+    const ctx = new Context()
   ctx.provide('skills', { list: async () => [], get: async () => undefined, find: () => undefined, execute: async () => undefined } as never)
   const base: Record<string, unknown> = {
     ctx,
@@ -983,7 +975,6 @@ function setup(options: HarnessOptions = {}): Harness {
       app.setTerminalProgressMode(mode as Parameters<TuiApp['setTerminalProgressMode']>[0])
     },
     signal: new AbortController().signal,
-    commandRegistry: commands,
     clientCommands: createClientCommandRegistry(parseCommand),
     recordExtensionError: () => {},
     clearExtensionError: () => {},
@@ -1021,7 +1012,6 @@ function setup(options: HarnessOptions = {}): Harness {
       : { value: options.liveSession.contextUsed, observation: 'fresh' as const },
     backendKind: options.backendKind ?? 'direct',
     subscribeSessionScopeInvalidation: () => () => {},
-    listScopedCommands: () => [],
     displayPreset: () => app.displayPreset(),
     // The production `/display` owner would dispatch its OWN detached write;
     // recording the call proves the B2-B writer never routes through it (a
@@ -1604,9 +1594,9 @@ function setup(options: HarnessOptions = {}): Harness {
   const runner = new Proxy(base, {
     get: (target, property) => property in target ? target[property as string] : () => undefined,
   }) as unknown as TuiCommandRunner
-  registerTuiCommandsWithDirectSeams(runner)
+  registerTuiCommands(runner)
   const invoke = (name = 'settings', rawInput = ''): unknown => {
-    const definition = defs.find(candidate => candidate.name === name)
+    const definition = runner.clientCommands.get(name)
     assert.ok(definition?.handler !== undefined, `/${name} must be registered`)
     return (definition.handler as (invocation: { rawInput: string }) => unknown)({ rawInput })
   }
@@ -8636,14 +8626,7 @@ test('a narrow Account deeplink → rail-browse About reads nothing; Enter reads
   app.start()
   startedApps.add(app)
   const defs: { name: string; handler?: unknown }[] = []
-  const commands = {
-    register: (definition: { name: string; handler?: unknown }) => { defs.push(definition); return () => {} },
-    list: () => [],
-    find: () => undefined,
-    execute: async () => undefined,
-  }
-  const ctx = new Context()
-  ctx.provide('commands', commands as never)
+    const ctx = new Context()
   ctx.provide('skills', { list: async () => [], get: async () => undefined, find: () => undefined, execute: async () => undefined } as never)
   const base: Record<string, unknown> = {
     ctx,
@@ -8655,7 +8638,6 @@ test('a narrow Account deeplink → rail-browse About reads nothing; Enter reads
     responseStyleState: { style: 'default' },
     gitAttributionState: { mode: 'off' },
     signal: new AbortController().signal,
-    commandRegistry: commands,
     clientCommands: createClientCommandRegistry(parseCommand),
     recordExtensionError: () => {},
     clearExtensionError: () => {},
@@ -8683,7 +8665,6 @@ test('a narrow Account deeplink → rail-browse About reads nothing; Enter reads
     },
     backendKind: 'direct' as const,
     subscribeSessionScopeInvalidation: () => () => {},
-    listScopedCommands: () => [],
     displayPreset: () => app.displayPreset(),
     setDisplayPreset: () => ({ kind: 'unchanged', preset: 'default' }),
     refreshStatus: () => {},
@@ -8725,9 +8706,9 @@ test('a narrow Account deeplink → rail-browse About reads nothing; Enter reads
   const runner = new Proxy(base, {
     get: (target, property) => property in target ? target[property as string] : () => undefined,
   }) as unknown as TuiCommandRunner
-  registerTuiCommandsWithDirectSeams(runner)
+  registerTuiCommands(runner)
   const invoke = (name = 'settings', rawInput = ''): unknown => {
-    const definition = defs.find(candidate => candidate.name === name)
+    const definition = runner.clientCommands.get(name)
     assert.ok(definition?.handler !== undefined, `/${name} must be registered`)
     return (definition.handler as (invocation: { rawInput: string }) => unknown)({ rawInput })
   }
@@ -10206,6 +10187,41 @@ test('a completed write whose re-read is unavailable is Commit accepted, never V
   assert.match(h.view(), /Commit accepted/u, 'a completed write without a readback is accepted, not verified')
   assert.match(h.view(), /verification unavailable/u)
   assert.ok(!h.view().includes('Status  Verified'), 'an unperformed readback is never Verified')
+  assert.doesNotMatch(h.view(), /Retry save/u)
+  h.dispose()
+})
+
+test('canonical prompt rows are read-only without ready readable preferences', async () => {
+  const cases = [
+    { label: 'Progress updates', readiness: 'stale' as const },
+    { label: 'Response style', readiness: 'unavailable' as const },
+    { label: 'Git attribution', throwOnGet: true },
+  ]
+  for (const { label, ...options } of cases) {
+    const h = setup({ columns: 140, rows: 40, ...options })
+    await chooseRow(h, 'Conversation', CONVERSATION_ROWS, label)
+    assert.doesNotMatch(h.view(), /Choose value|Change…|Retry save/u, label)
+    await key(h, '\r')
+    assert.equal(h.replacements(), 0, label)
+    h.dispose()
+  }
+})
+
+test('footer mode write success with disagreeing readback is unverified', async () => {
+  const h = setup({
+    columns: 140,
+    rows: 40,
+    doc: { footer: 'compact', footerFallbackMode: 'compact' },
+    applyReplace: () => {}, // another authoritative value survives the successful write
+  })
+  await chooseRow(h, 'Appearance', APPEARANCE_ROWS, 'Status line mode')
+  await highlightCandidate(h, 'default')
+  await key(h, '\r')
+  await h.vt.waitForRender()
+  assert.equal(h.replacements(), 1)
+  assert.equal(h.doc.footer, 'compact')
+  assert.match(detailsPaneText(h), /Commit accepted · verification unavailable · the write reported success/u)
+  assert.doesNotMatch(h.view(), /Not saved|Status\s+Verified/u)
   h.dispose()
 })
 
@@ -10228,7 +10244,7 @@ test('a write the authority readably disagrees with is Commit accepted and never
   assert.match(detailsPaneText(h), /Commit accepted · verification unavailable · the write reported success/u)
   assert.match(detailsPaneText(h), /authoritative document currently reads/u)
   assert.match(h.view(), /Value\s+default/u, 'the stored fact still reads the old value')
-  assert.match(h.view(), /Retry save/u)
+  assert.doesNotMatch(h.view(), /Retry save/u)
   assert.ok(!h.view().includes('Status  Verified'))
   h.dispose()
 })
@@ -10720,7 +10736,7 @@ test('a held new-field commit never settles a closed or replacement workspace', 
 })
 
 // Regression: C2-R1 acceptance R1-16.
-test('a FAILED new-field save retries the same value through the same writer', async () => {
+test('a refused prompt preference requires a fresh explicit confirmation', async () => {
   let refuse = true
   const h = setup({
     columns: 140,
@@ -10740,19 +10756,20 @@ test('a FAILED new-field save retries the same value through the same writer', a
   await h.vt.waitForRender()
   assert.equal(h.replacements(), 1, 'the first attempt really reached the document writer')
   assert.match(detailsPaneText(h), /Not saved · storing the progress updates cadence failed/u)
-  assert.match(h.view(), /Retry save/u, 'the failed row offers the explicit retry')
+  assert.doesNotMatch(h.view(), /Retry save/u)
+  assert.equal(h.doc.progressUpdates, 'milestones')
 
-  // The write can succeed now: Retry must re-dispatch the SAME value through the
-  // ONE commit channel and really verify it. `Retry save` is a PAINTED button,
-  // so it is activated the way a user activates it.
+  // The previous intent is not replayed. A new choice can select a different value.
   refuse = false
-  const retryRow = rowOf(h, 'Retry save')
-  press(h, retryRow, cellIndexOf(h, retryRow, 'Retry save'))
-  release(h, retryRow, cellIndexOf(h, retryRow, 'Retry save'))
+  await key(h, '\r')
+  assert.match(h.view(), /Choose value/u)
+  await highlightCandidate(h, 'off')
+  assert.equal(h.replacements(), 1, 'opening and selecting do not write')
+  await key(h, '\r')
   await h.vt.waitForRender()
-  assert.equal(h.replacements(), 2, 'the retry used the same writer exactly once')
-  assert.equal(h.doc.progressUpdates, 'frequent', 'the retried value is the one the user chose')
-  assert.match(h.view(), /Status\s+Verified/u, 'the retry verifies its own authoritative re-read')
+  assert.equal(h.replacements(), 2, 'the new confirmation used the writer exactly once')
+  assert.equal(h.doc.progressUpdates, 'off')
+  assert.match(h.view(), /Status\s+Verified/u, 'the new confirmation verifies its own authoritative re-read')
   assert.ok(!h.view().includes('Retry save'), 'a verified row offers no retry')
   h.dispose()
 })

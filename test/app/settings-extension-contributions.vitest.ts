@@ -27,7 +27,6 @@ import Loader from '@deepseek-ai/cordis-plugin-loader'
 import { stripTerminalSequences } from '@xmoon76/pi-tui'
 import { TuiApp, type TuiAppEvents } from '../../src/tui-app.ts'
 import { createClientCommandRegistry } from '../../src/app/command/client-command-registry.ts'
-import { registerTuiCommandsWithDirectSeams } from '../support/register-tui-commands.ts'
 import { VirtualTerminal } from '../support/virtual-terminal.ts'
 import { waitForFrame } from '../support/frame-wait.ts'
 import { selectSettingsCategory } from '../support/settings-rail.ts'
@@ -38,7 +37,7 @@ import { apply as applyExtensionHost, PI_TUI_EXTENSIONS_SERVICE } from '../../sr
 import { TUI_STARTUP_SERVICE } from '../../src/startup.ts'
 import type { TuiSettingsDoc } from '../../src/runtime/config-port.ts'
 import type { ContributionHealth } from '../../src/extension/public-types.ts'
-import type { TuiCommandRunner } from '../../src/commands.ts'
+import { registerTuiCommands, type TuiCommandRunner } from '../../src/commands.ts'
 import { unconfiguredPolicyObservation } from '../support/session-policy-fake.ts'
 
 /** The concrete extension service members this case drives (the public
@@ -194,15 +193,7 @@ async function setupEnvironment(): Promise<Harness> {
   const app = new TuiApp(vt, events)
   app.start()
 
-  const defs: { name: string; handler?: unknown }[] = []
-  const commands = {
-    register: (definition: { name: string; handler?: unknown }) => { defs.push(definition); return () => {} },
-    list: () => [],
-    find: () => undefined,
-    execute: async () => undefined,
-  }
-  const commandCtx = new Context()
-  commandCtx.provide('commands', commands as never)
+    const commandCtx = new Context()
   commandCtx.provide('skills', {
     list: async () => [],
     get: async () => undefined,
@@ -226,7 +217,6 @@ async function setupEnvironment(): Promise<Harness> {
     responseStyleState: { style: 'default' as const },
     gitAttributionState: { mode: 'off' as const },
     signal: new AbortController().signal,
-    commandRegistry: commands,
     clientCommands: createClientCommandRegistry(parseCommand),
     // The captured-REF health bridge the production runner exposes: both
     // settlements land on the REAL owner-scoped ledger.
@@ -251,7 +241,6 @@ async function setupEnvironment(): Promise<Harness> {
     forceContextMeasurementResult: () => ({ value: undefined, observation: 'unavailable' as const }),
     backendKind: 'direct' as const,
     subscribeSessionScopeInvalidation: () => () => {},
-    listScopedCommands: () => [],
     displayPreset: () => app.displayPreset(),
     setDisplayPreset: (preset: string) => ({ kind: 'unchanged' as const, preset }),
     copyToClipboard: async () => true,
@@ -333,7 +322,7 @@ async function setupEnvironment(): Promise<Harness> {
   const runner = new Proxy(base, {
     get: (target, property) => property in target ? target[property as string] : () => undefined,
   }) as unknown as TuiCommandRunner
-  registerTuiCommandsWithDirectSeams(runner)
+  registerTuiCommands(runner)
   // The service's InvalidateBatcher flushes into THIS surface, exactly like the
   // production SurfaceHost attachment.
   service.attachSurface(
@@ -344,7 +333,7 @@ async function setupEnvironment(): Promise<Harness> {
   )
 
   const invoke = (name = 'settings'): unknown => {
-    const definition = defs.find(candidate => candidate.name === name)
+    const definition = runner.clientCommands.get(name)
     assert.ok(definition?.handler !== undefined, `/${name} must be registered`)
     return (definition.handler as (invocation: { rawInput: string }) => unknown)({ rawInput: '' })
   }

@@ -40,11 +40,7 @@ export interface OwnedTspRunner {
   readonly pane: TspPane
   readonly harness: {
     readonly createdSessions: ReadonlyArray<{ snapshotEvents(): readonly unknown[] }>
-    readonly retirementEvents: readonly string[]
-    readonly promptAcceptance: { value: boolean }
   }
-  readonly delivered: ReadonlyArray<{ readonly mode: 'queue' | 'steer'; readonly message: unknown; readonly sessionId: string }>
-  setAgentStatus(status: 'idle' | 'running'): void
   readonly settle: () => Promise<void>
 }
 
@@ -76,15 +72,10 @@ export async function ownTspBoot(options: {
   readonly life: import('./temp-lifecycle.ts').TestLifecycle
   readonly home: string
   readonly logFile: string
-  readonly session?: { readonly id: string } | readonly { readonly id: string }[]
   readonly resumeId?: string
-  readonly provide?: (ctx: { provide(name: string, value: unknown): void }) => unknown
-  readonly shell?: unknown
   readonly appExit?: () => void
   readonly acceptPrompts?: boolean
   readonly config?: Record<string, unknown>
-  readonly whenIdleGate?: (sessionId: string) => Promise<void>
-  readonly createGate?: () => Promise<unknown>
   readonly beforeMount?: (pane: TspPane) => void
   readonly modelPicker?: boolean
   readonly presetPicker?: boolean
@@ -160,7 +151,7 @@ export async function ownTspBoot(options: {
       ...(options.resumeId === undefined ? {} : { sessionId: options.resumeId }),
     },
   })
-  life.defer(() => aggregate.selected.disposeTransport().catch(() => {}))
+  life.defer(() => aggregate.selected.disposeTransport())
   await waitUntil('remote client connected', () => aggregate.wire.client.connection.generation.getSnapshot() !== undefined)
   if (options.acceptPrompts === true) {
     await aggregate.wire.client.remote.workspace.create({ path: process.cwd() })
@@ -193,27 +184,18 @@ export async function ownTspBoot(options: {
       launchProof(process.cwd()),
     )
   })
+  // Register before the first await. Explicit settlement and the test
+  // lifecycle observe the same disposal, including its failure.
+  let settlement: Promise<void> | undefined
+  const settle = (): Promise<void> => settlement ??= runnerFiber.dispose()
+  life.defer(settle)
   if (options.beforeMount === undefined) await runnerFiber
-  let settled = false
-  const settle = async (): Promise<void> => {
-    if (settled) return
-    settled = true
-    await runnerFiber.dispose()
-    await aggregate.selected.disposeTransport().catch(() => {})
-    await host.dispose()
-    pane.restore()
-  }
-  life.defer(() => settle().catch(() => {}))
 
   return {
     pane,
     harness: {
       get createdSessions() { return listCreatedSessions() },
-      retirementEvents: [],
-      promptAcceptance: { value: options.acceptPrompts === true },
     },
-    delivered: [],
-    setAgentStatus: () => {},
     settle,
   }
 }

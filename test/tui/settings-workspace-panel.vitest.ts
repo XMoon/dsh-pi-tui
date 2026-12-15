@@ -65,8 +65,8 @@ const SNAPSHOT: SettingsWorkspaceSnapshot = {
       label: 'Icon style',
       summary: 'symbols',
       value: 'symbols',
-      scope: 'Client runtime · optional TUI preference persistence',
-      freshness: 'runtime',
+      scope: 'Host profile preference · read on eligible prompt assembly',
+      freshness: 'ready',
       description: 'glyph vocabulary',
       edit: {
         field: 'icon-style',
@@ -177,14 +177,15 @@ const SNAPSHOT: SettingsWorkspaceSnapshot = {
       label: 'Progress updates',
       summary: 'milestones',
       value: 'milestones',
-      scope: 'Client runtime · optional TUI preference persistence',
-      freshness: 'runtime',
+      scope: 'Host profile preference · read on eligible prompt assembly',
+      freshness: 'ready',
       description: 'mid-turn update cadence',
       edit: {
         field: 'progress-updates',
-        primary: 'runtime',
-        runtime: 'milestones',
-        persisted: 'not set',
+        primary: 'persisted',
+        runtime: 'Host reads this preference on eligible prompt assembly',
+        persisted: 'milestones',
+        retryable: false,
         options: [
           { value: 'off', label: 'off', available: true, current: false },
           { value: 'milestones', label: 'milestones', available: true, current: true },
@@ -198,14 +199,15 @@ const SNAPSHOT: SettingsWorkspaceSnapshot = {
       label: 'Response style',
       summary: 'default',
       value: 'default',
-      scope: 'Client runtime · optional TUI preference persistence',
-      freshness: 'runtime',
+      scope: 'Host profile preference · read on eligible prompt assembly',
+      freshness: 'ready',
       description: 'visible-answer density',
       edit: {
         field: 'response-style',
-        primary: 'runtime',
-        runtime: 'default',
+        primary: 'persisted',
+        runtime: 'Host reads this preference on eligible prompt assembly',
         persisted: 'default',
+        retryable: false,
         options: [
           { value: 'default', label: 'default', available: true, current: true },
           { value: 'concise', label: 'concise', available: true, current: false },
@@ -244,9 +246,10 @@ const SNAPSHOT: SettingsWorkspaceSnapshot = {
       description: 'Git trailer prompt guidance',
       edit: {
         field: 'git-attribution',
-        primary: 'runtime',
-        runtime: 'off',
+        primary: 'persisted',
+        runtime: 'Host reads this preference on eligible prompt assembly',
         persisted: 'off',
+        retryable: false,
         options: [
           { value: 'off', label: 'off', available: true, current: true },
           { value: 'product', label: 'product', available: true, current: false },
@@ -2783,12 +2786,12 @@ test('the confirm request carries the chosen candidate identity', () => {
   assert.equal(h.commits(), 1)
   assert.deepEqual(h.committed, [{ field: 'progress-updates', value: 'frequent' }],
     'the exact raw candidate identity is sent, with no revision fence on a document-shaped row')
-  // A refusal is reported, and the row keeps the explicit retry affordance.
+  // A refusal is reported without offering to replay the previous intent.
   h.settlements[0]!({ outcome: 'not-saved', reason: 'the document write was refused' })
   const refused = plain(h)
   assert.match(refused, /Not saved · the document write was/u, 'the real refusal reason is painted')
   assert.match(refused, /refused/u)
-  assert.match(refused, /Retry save/u, 'the refused row offers the explicit retry')
+  assert.doesNotMatch(refused, /Retry save/u, 'a fresh confirmation is required')
   assert.equal(h.commits(), 1, 'painting the settlement dispatches nothing')
 })
 
@@ -2803,9 +2806,8 @@ test('the runtime-only rows state that no document holds them', () => {
   const persisted = setup({ columns: 120, rows: 40 })
   plain(persisted)
   walkToConversationRow(persisted, 'Progress updates')
-  assert.match(plain(persisted), /Persisted\s+not set/u, 'a persisted document row names its stored fact')
-  // The primary fact of a document-shaped row IS its live runtime value.
-  assert.match(plain(persisted), /Value\s+milestones/u, 'the row value stays the live runtime fact')
+  assert.match(plain(persisted), /Value\s+milestones/u, 'the primary value is the stored preference')
+  assert.match(plain(persisted), /Host reads this preference/u, 'the runtime note names the Host consumer')
 })
 
 test('an app-driven fact reread that discovers an empty directory recovers before it paints', () => {

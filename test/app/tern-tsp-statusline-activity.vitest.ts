@@ -154,8 +154,6 @@ async function mountActivityHarness(interactive = false): Promise<Harness> {
     extendLoadedHistory: () => false,
     settleLocalSubmitAck: () => {},
     markSubmitLatency: () => {},
-    observeDurableSubmission: () => {},
-    observeDirectPendingSubmissionEvent: () => false,
     markContextDirty: () => { contextDirty += 1 },
     refreshContextMeasurement: (reason: string) => { contextMeasures.push(reason) },
     currentWorkingFromLog: () => workingFromLog,

@@ -1466,7 +1466,7 @@ test('the formal History-scope commits retire an open card and leave the compose
   h.key(CTRL_R)
   await h.painted(() => h.selected().length === 1, 'the card is up')
   const requestsBefore = h.requests.length
-  h.renderer.display.beginInputHistoryScope({ sessionId: 'ses_b' } as never)
+  h.renderer.display.beginInputHistoryScope('ses_b')
   assert.equal(h.cardPainted(), true, 'the seam is PURE STATE: it owes no frame of its own')
   h.renderer.display.setTranscript([], undefined, undefined, undefined, undefined, {})
   await h.painted(() => !h.cardPainted(), 'the outer commit carries the frame with no card')
@@ -1486,9 +1486,9 @@ test('an asynchronous hydration recall reseed keeps the SAME owner History card,
   await h.painted(() => h.queryField()?.text === 'tern' && h.selected()[0]?.includes('beta two') === true, 'the query and its result committed')
   const beforeSelection = h.selected()
   const beforeSerial = h.cardSerials()
-  // The cold cross-cwd seed lands after hydration: it replaces the recall
-  // projection but the NEW owner's open search card must survive untouched.
-  h.renderer.display.resetInputHistory(['reseeded row'], 'ses_a')
+  // An asynchronous same-owner recall reseed lands after hydration: it
+  // replaces the recall projection but the open search card must survive.
+  h.renderer.display.reseedInputRecall()
   // The seam itself is pure state; the next outer frame proves whether the
   // seat was retired. It must not be.
   h.renderer.display.commitDisplaySubject({}, {}, undefined)

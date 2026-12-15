@@ -10,8 +10,8 @@
  * @module @xmoon76/dsh-pi-tui/app/remote/submission-presentation
  */
 
-import type { PendingSubmissionPlacement } from '../submission/pending-submission.ts'
 import type {
+  PendingSubmissionPlacement,
   PresentationAttachment,
   SubmissionPresentationItem,
   SubmissionPresentationSource,

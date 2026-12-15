@@ -1,10 +1,10 @@
 /**
- * End-to-end Ctrl+R integration tests (Phase 3B / B3-A): the host mounts the
- * History panel as the OPTIONAL editor-seat tenant, the Transcript stays visible
- * above it, Enter fills the CURRENT editor WITHOUT submitting, Esc leaves the
+ * End-to-end Ctrl+R integration tests: the host mounts the History panel as
+ * the OPTIONAL editor-seat tenant, the Transcript stays visible above it, Enter
+ * fills the CURRENT editor WITHOUT submitting, Esc leaves the
  * draft/cursor/mode untouched, a live blocking owner REFUSES the request and a
- * capturing overlay keeps its own keys. A real `FileHistorySearchSource` over a
- * temp dsh home drives the search.
+ * capturing overlay keeps its own keys. A narrow in-memory search source drives
+ * the panel through the shared UI seam.
  * @module @xmoon76/dsh-pi-tui/ctrl-r.test
  */
 
@@ -12,10 +12,8 @@ import assert from 'node:assert/strict'
 import { createAppLifecycleGuard } from '../support/app-lifecycle-guard.ts'
 import { afterEach, test } from 'vitest'
 import { testLifecycle, type TestLifecycle } from '../support/temp-lifecycle.ts'
-import { mkdirSync, writeFileSync } from 'node:fs'
-import { FileHistorySearchSource } from '../../src/client/history/search.ts'
+import type { HistorySearchRequest, HistorySearchResult, HistorySearchSource } from '../../src/client/history/search.ts'
 import { createRemoteHistorySeat, type RemoteHistorySeatOptions } from '../../src/runtime/history-search-seat.ts'
-import { historyFilePath } from '../../src/client/history/store.ts'
 
 
 /** Re-vendor lifecycle follow-up P3: every TuiApp constructed in this file
@@ -28,32 +26,54 @@ afterEach(() => {
   disposeStartedApps()
 })
 
-function tempHome(life: TestLifecycle): string {
-  return life.tempDir('pi-tui-ctrl-r-')
+interface StubRow {
+  readonly content: string
+  readonly ts: number
+  readonly cwd: string
+  readonly sessionId?: string
 }
 
-function seedHistory(home: string, cwd: string, rows: Array<{ content: string; ts: number; sessionId?: string }>): void {
-  const file = historyFilePath(home, cwd)
-  mkdirSync(file.slice(0, file.lastIndexOf('/')), { recursive: true })
-  writeFileSync(file, rows.map(row => JSON.stringify({
-    v: 2, content: row.content, cwd, ts: row.ts,
-    ...(row.sessionId !== undefined ? { sessionId: row.sessionId } : {}),
-  })).join('\n') + '\n', { mode: 0o600 })
+function row(content: string, ts: number, cwd = '/work/a', sessionId?: string): StubRow {
+  return { content, ts, cwd, ...(sessionId === undefined ? {} : { sessionId }) }
+}
+
+/** Narrow UI search seam over in-memory rows: the panel owns all presentation
+ * and currentness semantics, the stub only returns the rows for a request. */
+function narrowSource(rows: readonly StubRow[]): HistorySearchSource {
+  return {
+    search: async (request: HistorySearchRequest) => {
+      const results: HistorySearchResult[] = rows
+        .filter(candidate => request.scope === 'session'
+          ? request.sessionId !== undefined && candidate.sessionId === request.sessionId
+          : request.scope === 'current'
+            ? candidate.cwd === request.cwd
+            : true)
+        .filter(candidate => request.query === ''
+          || candidate.content.toLowerCase().includes(request.query.toLowerCase()))
+        .sort((left, right) => right.ts - left.ts)
+        .slice(0, request.limit)
+        .map((candidate, index) => ({
+          id: `${candidate.cwd}:${candidate.content}:${index}`,
+          content: candidate.content,
+          cwd: candidate.cwd,
+          ts: candidate.ts,
+          ...(candidate.sessionId === undefined ? {} : { sessionId: candidate.sessionId }),
+          sourceFile: 'stub',
+          sourceByteOffset: index,
+        }))
+      return { results, exhausted: true }
+    },
+  }
 }
 
 async function makeApp(
   life: TestLifecycle,
-  home: string,
   cwd = '/work/a',
   copyImpl?: (text: string) => Promise<boolean>,
-  sourceImpl?: import('../../src/client/history/search.ts').HistorySearchSource,
+  sourceImpl?: HistorySearchSource,
 ) {
   const { VirtualTerminal } = await import('../support/virtual-terminal.ts')
   const { TuiApp } = await import('../../src/tui-app.ts')
-  seedHistory(home, cwd, [
-    { content: 'fix nginx reload', ts: 3 },
-    { content: 'old prompt from yesterday', ts: 1 },
-  ])
   const vt = new VirtualTerminal(80, 24)
   const submitted: string[] = []
   const copied: string[] = []
@@ -71,7 +91,10 @@ async function makeApp(
         .then(result => options.onResult?.(result), error => options.onError?.(error)))
     },
   }, {
-    historySearchSource: sourceImpl ?? new FileHistorySearchSource({ dshHome: home }),
+    historySearchSource: sourceImpl ?? narrowSource([
+      row('fix nginx reload', 3, cwd),
+      row('old prompt from yesterday', 1, cwd),
+    ]),
     historySearchCwd: () => cwd,
     // No Session bound in this harness: the captured scope is sessionless and
     // stays current (a controllable pair; the currentness tests below inject
@@ -111,8 +134,7 @@ async function waitFor(
 
 test('Ctrl+R mounts the History seat; Enter fills the CURRENT editor and does NOT submit', async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
-  const home = tempHome(life)
-  const { vt, app, submitted } = await makeApp(life, home)
+  const { vt, app, submitted } = await makeApp(life)
   app.setDraft('existing draft')
   app.setTranscript([{ kind: 'assistant', turn: 0, text: 'transcript stays visible above the seat' }])
   await vt.waitForRender()
@@ -139,8 +161,7 @@ test('Ctrl+R mounts the History seat; Enter fills the CURRENT editor and does NO
 
 test('Esc closes the seat and leaves the original draft, cursor and input mode untouched', async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
-  const home = tempHome(life)
-  const { vt, app, submitted } = await makeApp(life, home)
+  const { vt, app, submitted } = await makeApp(life)
   // A shell-mode draft with a cursor: the cancellation must restore ALL of it.
   app.setDraft('!ls -la')
   await vt.waitForRender()
@@ -165,7 +186,6 @@ test('Esc closes the seat and leaves the original draft, cursor and input mode u
 
 test('an active transcript-search overlay keeps its keys (Ctrl+R never opens a second surface)', async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
-  const home = tempHome(life)
   const { VirtualTerminal } = await import('../support/virtual-terminal.ts')
   const { TuiApp } = await import('../../src/tui-app.ts')
   const vt = new VirtualTerminal(80, 24)
@@ -173,7 +193,7 @@ test('an active transcript-search overlay keeps its keys (Ctrl+R never opens a s
     onSubmit: () => {},
     onExit: () => {},
   }, {
-    historySearchSource: new FileHistorySearchSource({ dshHome: home }),
+    historySearchSource: narrowSource([]),
     historySearchCwd: () => '/work/a',
     captureHistoryScope: () => ({ sessionId: undefined, isCurrent: () => true }),
   })
@@ -196,8 +216,7 @@ test('an active transcript-search overlay keeps its keys (Ctrl+R never opens a s
 
 test('a live blocking Question REFUSES Ctrl+R (silent no-op, question untouched)', async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
-  const home = tempHome(life)
-  const { vt, app } = await makeApp(life, home)
+  const { vt, app } = await makeApp(life)
   const question = app.askQuestions([{ id: 'q1', question: 'block the history?', options: [{ label: 'Yes' }] }])
   await vt.waitForRender()
   assert.ok(strip(vt.getViewport()).includes('block the history?'), 'the question owns the seat')
@@ -261,18 +280,18 @@ test('a REFUSED Remote History open acquires no Host scope or reader', async (t)
 
 test('Ctrl+R resolves the Current Directory at OPEN time (a session switch moves the scope)', async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
-  const home = tempHome(life)
   const { VirtualTerminal } = await import('../support/virtual-terminal.ts')
   const { TuiApp } = await import('../../src/tui-app.ts')
-  seedHistory(home, '/work/a', [{ content: 'prompt from a', ts: 1 }])
-  seedHistory(home, '/work/b', [{ content: 'prompt from b', ts: 2 }])
   const vt = new VirtualTerminal(80, 24)
   let liveCwd = '/work/a'
   const app = new TuiApp(vt, {
     onSubmit: () => {},
     onExit: () => {},
   }, {
-    historySearchSource: new FileHistorySearchSource({ dshHome: home }),
+    historySearchSource: narrowSource([
+      row('prompt from a', 1, '/work/a'),
+      row('prompt from b', 2, '/work/b'),
+    ]),
     // The runner wires the LIVE session cwd getter — it must be read at
     // open time, not captured at construction.
     historySearchCwd: () => liveCwd,
@@ -295,20 +314,18 @@ test('Ctrl+R resolves the Current Directory at OPEN time (a session switch moves
 
 test('Ctrl+R captures the session identity at OPEN time (a session switch moves the scope)', async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
-  const home = tempHome(life)
   const { VirtualTerminal } = await import('../support/virtual-terminal.ts')
   const { TuiApp } = await import('../../src/tui-app.ts')
-  seedHistory(home, '/work/a', [
-    { content: 'prompt from A', ts: 1, sessionId: 'ses_a' },
-    { content: 'prompt from B', ts: 2, sessionId: 'ses_b' },
-  ])
   const vt = new VirtualTerminal(80, 24)
   let liveSessionId: string | undefined = 'ses_a'
   const app = new TuiApp(vt, {
     onSubmit: () => {},
     onExit: () => {},
   }, {
-    historySearchSource: new FileHistorySearchSource({ dshHome: home }),
+    historySearchSource: narrowSource([
+      row('prompt from A', 1, '/work/a', 'ses_a'),
+      row('prompt from B', 2, '/work/a', 'ses_b'),
+    ]),
     historySearchCwd: () => '/work/a',
     // The runner wires the LIVE session identity getter.
     captureHistoryScope: () => {
@@ -338,22 +355,20 @@ test('Ctrl+R captures the session identity at OPEN time (a session switch moves 
 
 test('Ctrl+R Session scope searches the session across cwds; Enter fills the draft and Directory stays single-cwd', async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
-  const home = tempHome(life)
   const { VirtualTerminal } = await import('../support/virtual-terminal.ts')
   const { TuiApp } = await import('../../src/tui-app.ts')
-  // The SAME session submitted from two working directories: one file per cwd.
-  seedHistory(home, '/work/a', [{ content: 'current cwd prompt', ts: 1, sessionId: 'ses_a' }])
-  seedHistory(home, '/work/b', [
-    { content: 'old cwd prompt', ts: 2, sessionId: 'ses_a' },
-    { content: 'other session in old cwd', ts: 3, sessionId: 'ses_b' },
-  ])
+  // The SAME session submitted from two working directories.
   const vt = new VirtualTerminal(80, 24)
   const submitted: string[] = []
   const app = new TuiApp(vt, {
     onSubmit: (text) => submitted.push(text),
     onExit: () => {},
   }, {
-    historySearchSource: new FileHistorySearchSource({ dshHome: home }),
+    historySearchSource: narrowSource([
+      row('current cwd prompt', 1, '/work/a', 'ses_a'),
+      row('old cwd prompt', 2, '/work/b', 'ses_a'),
+      row('other session in old cwd', 3, '/work/b', 'ses_b'),
+    ]),
     historySearchCwd: () => '/work/a',
     captureHistoryScope: () => ({ sessionId: 'ses_a', isCurrent: () => true }),
   })
@@ -395,16 +410,14 @@ test('Ctrl+R Session scope searches the session across cwds; Enter fills the dra
 
 test('Ctrl+R on a TINY terminal (8 rows) keeps the header and Esc usable', async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
-  const home = tempHome(life)
   const { VirtualTerminal } = await import('../support/virtual-terminal.ts')
   const { TuiApp } = await import('../../src/tui-app.ts')
-  seedHistory(home, '/work/a', [{ content: 'fix nginx reload', ts: 3 }])
   const vt = new VirtualTerminal(80, 8)
   const app = new TuiApp(vt, {
     onSubmit: () => {},
     onExit: () => {},
   }, {
-    historySearchSource: new FileHistorySearchSource({ dshHome: home }),
+    historySearchSource: narrowSource([row('fix nginx reload', 3, '/work/a')]),
     historySearchCwd: () => '/work/a',
     captureHistoryScope: () => ({ sessionId: undefined, isCurrent: () => true }),
   })
@@ -426,8 +439,7 @@ test('Ctrl+R on a TINY terminal (8 rows) keeps the header and Esc usable', async
 
 test('Alt+C copies the selected entry through the app clipboard owner', async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
-  const home = tempHome(life)
-  const { vt, app, copied, tasks } = await makeApp(life, home)
+  const { vt, app, copied, tasks } = await makeApp(life)
   vt.sendInput('\x12')
   await vt.waitForRender()
   await waitFor(() => vt.getViewport().some(line => line.includes('fix nginx reload')))
@@ -441,8 +453,7 @@ test('Alt+C copies the selected entry through the app clipboard owner', async (t
 
 test('a second Ctrl+R while the seat is open is a no-op (ONE History instance)', async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
-  const home = tempHome(life)
-  const { vt, app } = await makeApp(life, home)
+  const { vt, app } = await makeApp(life)
   vt.sendInput('\x12')
   await vt.waitForRender()
   vt.sendInput('nginx')
@@ -456,8 +467,7 @@ test('a second Ctrl+R while the seat is open is a no-op (ONE History instance)',
 
 test('a pending Approval REFUSES Ctrl+R (silent no-op, approval untouched)', async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
-  const home = tempHome(life)
-  const { vt, app } = await makeApp(life, home)
+  const { vt, app } = await makeApp(life)
   const approval = app.showApprovalPrompt({ toolName: 'bash', reason: 'block the history?' })
   await vt.waitForRender()
   assert.ok(strip(vt.getViewport()).includes('block the history?'), 'the approval owns the seat')
@@ -473,13 +483,12 @@ test('a pending Approval REFUSES Ctrl+R (silent no-op, approval untouched)', asy
 
 test('a clipboard failure reports Copy failed, and a settle after the seat closed stays silent', async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
-  const home = tempHome(life)
   const notices: string[] = []
   const payloads: string[] = []
   let mode: 'fail' | 'deferred' = 'fail'
   let release: ((ok: boolean) => void) | undefined
   const deferred = new Promise<boolean>((resolve) => { release = resolve })
-  const { vt, app, tasks } = await makeApp(life, home, '/work/a',
+  const { vt, app, tasks } = await makeApp(life, '/work/a',
     text => { payloads.push(text); return mode === 'fail' ? Promise.resolve(false) : deferred })
   const originalNotify = app.notify.bind(app)
   app.notify = (text: string, kind?: 'info' | 'error'): void => {
@@ -516,8 +525,7 @@ test('a clipboard failure reports Copy failed, and a settle after the seat close
 
 test('a REAL large-paste registry entry survives a History round trip (expanded payload identity)', async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
-  const home = tempHome(life)
-  const { vt, app, submitted } = await makeApp(life, home)
+  const { vt, app, submitted } = await makeApp(life)
   // A REAL large paste through the fork editor's bracketed-paste path: >10 lines
   // makes the editor store the payload in its paste REGISTRY and insert a marker
   // token (never an inline body).
@@ -549,12 +557,11 @@ test('a REAL large-paste registry entry survives a History round trip (expanded 
 
 test('currentness: a copy settling while the seat is PARKED notifies nothing', async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
-  const home = tempHome(life)
   const notices: string[] = []
   let release: ((ok: boolean) => void) | undefined
   const deferred = new Promise<boolean>((resolve) => { release = resolve })
   const payloads: string[] = []
-  const { vt, app, tasks } = await makeApp(life, home, '/work/a', text => { payloads.push(text); return deferred })
+  const { vt, app, tasks } = await makeApp(life, '/work/a', text => { payloads.push(text); return deferred })
   const originalNotify = app.notify.bind(app)
   app.notify = (text: string, kind?: 'info' | 'error'): void => {
     notices.push(text)
@@ -582,7 +589,6 @@ test('currentness: a copy settling while the seat is PARKED notifies nothing', a
 
 test('currentness: a session switch while a search is in flight never publishes the old session page', async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
-  const home = tempHome(life)
   let resolveSearch: ((page: import('../../src/client/history/search.ts').HistorySearchPage) => void) | undefined
   const pending = new Promise<import('../../src/client/history/search.ts').HistorySearchPage>((resolve) => {
     resolveSearch = resolve
@@ -644,8 +650,6 @@ test('currentness: a session switch while a search is in flight never publishes 
 
 test('currentness: a copy settling after a SESSION SWITCH notifies nothing', async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
-  const home = tempHome(life)
-  seedHistory(home, '/work/a', [{ content: 'fix nginx reload', ts: 3, sessionId: 'ses_a' }])
   const notices: string[] = []
   const payloads: string[] = []
   const tasks: Promise<unknown>[] = []
@@ -664,7 +668,7 @@ test('currentness: a copy settling after a SESSION SWITCH notifies nothing', asy
         .then(result => options.onResult?.(result), error => options.onError?.(error)))
     },
   }, {
-    historySearchSource: new FileHistorySearchSource({ dshHome: home }),
+    historySearchSource: narrowSource([row('fix nginx reload', 3, '/work/a', 'ses_a')]),
     historySearchCwd: () => '/work/a',
     captureHistoryScope: () => {
       const capturedId = liveSessionId
@@ -699,7 +703,6 @@ test('currentness: a copy settling after a SESSION SWITCH notifies nothing', asy
 
 test('a throwing PiTui History close releases the preserved Remote scope exactly once and writes no draft', async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
-  const home = tempHome(life)
   const { VirtualTerminal } = await import('../support/virtual-terminal.ts')
   const { TuiApp } = await import('../../src/tui-app.ts')
   const vt = new VirtualTerminal(80, 24)

@@ -29,7 +29,6 @@ import {
   parseGitAttributionMode,
 } from '../../src/domain/communication/git-attribution.ts'
 import { installGitAttributionSection, liveDisplayTurnPolicy, type SystemPromptLike } from '../../src/app/agent/prompt-sections.ts'
-import { registerTuiCommandsWithDirectSeams } from '../support/register-tui-commands.ts'
 import { confirmSettingsChoice, openSettingsRows, paintedSelectedRowCell, selectSettingsRow } from '../support/settings-workspace-navigation.ts'
 import { SettingsRegistry } from '../../src/extension/internal/settings-registry.ts'
 import { ThemeRegistry } from '../../src/extension/internal/theme-registry.ts'
@@ -77,16 +76,6 @@ function setupSettings(options: { gitAttribution?: string; failWrite?: boolean }
   })
   app.start()
   startedApps.add(app)
-  const defs: { name: string; handler?: unknown }[] = []
-  ctx.provide('commands', {
-    register: (def: { name: string; handler?: unknown }): (() => void) => {
-      defs.push(def)
-      return () => {}
-    },
-    list: () => [],
-    find: () => undefined,
-    execute: async () => undefined,
-  } as never)
   ctx.provide('settings', { describe: () => [{ ns: 'pi-tui-preferences', user: {} }] } as never)
   const settings = fakeSettings({
     theme: 'auto',
@@ -147,7 +136,6 @@ function setupSettings(options: { gitAttribution?: string; failWrite?: boolean }
     },
     catalog: { models: { available: () => false }, presets: { available: () => false }, skills: { list: async () => ({ skills: [], complete: true }) } } as never,
     config: settingsDirectPageConfig({ configReadiness: () => 'ready' as const, permissions: { presetNames: () => [], defaultPreset: () => undefined, approvalOverrideOf: () => undefined }, footerCustomItems: { get: () => ({ items: [], invalidCount: 0, userCommandItemActivationIds: new Set(), userCommandItemFallbackActivationIds: new Set() }), rawForPersistence: () => ({ kind: 'available' as const, value: undefined }) }, web: { available: () => false, read: async () => undefined }, subagentLimits: { read: () => ({ kind: 'unavailable' as const, reason: 'unavailable' }) }, subagentModelSelection: { read: () => ({ kind: 'unavailable' as const, reason: 'unavailable' }) } }) as never,
-    commandRegistry: undefined,
     clientCommands: createClientCommandRegistry(parseCommand),
     hostFile: { listReferences: async () => ({ kind: 'unavailable' as const, reason: 'no workspace' }), resolveReference: async () => ({ kind: 'unavailable' as const, reason: 'no workspace' }), canonicalizeMentions: async (_scope: unknown, text: string) => text },
     hostShellCompletion: { pathAuthority: 'client', pathLiteralDialect: 'bash', complete: async () => ({ kind: 'ok', candidates: [] }) },
@@ -211,7 +199,7 @@ function setupSettings(options: { gitAttribution?: string; failWrite?: boolean }
     extensions: { themes: new ThemeRegistry(), settings: new SettingsRegistry() } as never,
     exit: () => {},
   }
-  registerTuiCommandsWithDirectSeams(runner)
+  registerTuiCommands(runner)
   const def = runner.clientCommands.get('settings')
   assert.ok(def?.handler !== undefined, 'settings handler missing')
   const invoke = (): unknown => def!.handler({

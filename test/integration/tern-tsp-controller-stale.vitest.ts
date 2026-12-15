@@ -88,8 +88,8 @@ async function runQueuedSubmitAcrossOwnerChange(options: {
   /** Resolved when the submission REALLY reached the parked session resolution.
    *
    *  The editor is cleared synchronously by `submit()`, but the production path
-   *  awaits `submitTurn.wait` BEFORE `persistAfterSession`
-   *  (src/app/submission/controller.ts:954). Clearing alone therefore does not
+   *  awaits `submitTurn.wait` BEFORE resolving/ensuring the Session
+   *  (src/app/submission/controller.ts). Clearing alone therefore does not
    *  prove the write is parked, and switching the owner before that await lands
    *  would exercise a different (earlier) interleaving than the case names. */
   let resolutionEntered!: () => void
@@ -156,13 +156,6 @@ async function runQueuedSubmitAcrossOwnerChange(options: {
       settleQueueRecalls: () => {},
     },
     command: deepInert,
-    commandPlane: { available: () => false, execute: async () => undefined },
-    backendKind: 'direct',
-    history: {
-      // The revised controller persists only after the Session resolution;
-      // the observable parking point moved to `ensureSession` above.
-      persist: () => {},
-    },
     drafts: { images: new DraftImageStore(), files: new DraftFileStore() },
     direct: { withPromptAdmission: async (_agent: unknown, _hasImages: boolean, task: () => Promise<unknown>) => task() },
     requestExit: () => {},
@@ -171,6 +164,7 @@ async function runQueuedSubmitAcrossOwnerChange(options: {
     extensions: { findContribution: () => undefined, clearError: () => {}, recordError: () => {} },
     status: { sessionCwd: () => '/tmp' },
     surface: { refreshPendingInput: () => {} },
+    submissionPresentation: { snapshot: () => undefined },
     backend: {
       hostFile: deepInert,
       pendingInputReader: { snapshot: () => undefined },
@@ -222,7 +216,7 @@ async function runQueuedSubmitAcrossOwnerChange(options: {
   // The ENDED-lifetime scenario is the ONE branch with NO positive sink: its
   // whole contract is that the continuation writes and announces NOTHING.
   //
-  // The continuation after `persistAfterSession` is a pure synchronous chain —
+  // The continuation after the session-resolution gate is a pure synchronous chain —
   // `isCleanedUp()` / `captureMatches()` reads and the notice — with NO timer,
   // retry or detached task (src/app/submission/controller.ts). Draining the
   // microtask queue therefore reaches its end, and one macrotask turn proves no
@@ -412,18 +406,6 @@ async function runClientCommandErrorAcrossOwnerChange(options: {
         },
       },
     },
-    commandPlane: { available: () => false, execute: async () => undefined },
-    backendKind: 'remote',
-    history: {
-      persist: () => {},
-      persistAfterSession: async (
-        resolveSession: () => Promise<string | undefined>,
-        persist: (sessionId: string | undefined) => void,
-      ) => {
-        const sessionId = await resolveSession()
-        persist(sessionId)
-      },
-    },
     drafts: { images: new DraftImageStore(), files: new DraftFileStore() },
     direct: { withPromptAdmission: async (_agent: unknown, _hasImages: boolean, task: () => Promise<unknown>) => task() },
     requestExit: () => {},
@@ -439,6 +421,7 @@ async function runClientCommandErrorAcrossOwnerChange(options: {
     },
     status: { sessionCwd: () => '/tmp' },
     surface: { refreshPendingInput: () => {} },
+    submissionPresentation: { snapshot: () => undefined },
     backend: {
       hostFile: deepInert,
       pendingInputReader: { snapshot: () => undefined },

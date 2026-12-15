@@ -1,7 +1,7 @@
 /**
- * Read-only Remote implementation of the live Session surface-authority port.
+ * Read-only Remote implementation of the live Session command metadata read.
  *
- * The source faces mirror the pinned DSH generated Remotes structurally. This
+ * The source face mirrors the pinned DSH generated Remote structurally. This
  * module has no Host runtime imports and never executes a command, loads a
  * skill body, creates a Session, or installs TUI state.
  *
@@ -9,10 +9,7 @@
  */
 
 import { safeErrorMessage } from '../process/errors.ts'
-import type {
-  SurfaceAuthorityReader,
-  SurfaceAuthoritySnapshot,
-} from '../surface-authority-port.ts'
+import type { SurfaceCommandSummary } from '../../domain/catalog/surface.ts'
 import type {
   RemoteConnectionGeneration,
   RemoteConnectionGenerationSource,
@@ -30,30 +27,10 @@ export interface RemoteCommandDescriptor {
   }
 }
 
-/** Human-invocable skill metadata returned by the official skill Remote. */
-export interface RemoteSkillEntry {
-  readonly path?: string
-  readonly name: string
-  readonly description: string
-  readonly whenToUse?: string
-  readonly modelInvocable: boolean
-}
-
-/** Value returned by `ctx.remote.skills.list({ sessionId }, signal)`. */
-export interface RemoteSkillListValue {
-  readonly skills: readonly RemoteSkillEntry[]
-}
-
-/** The two generated Remote namespaces consumed by this adapter. */
+/** The generated Remote commands namespace consumed by this adapter. */
 export interface RemoteSurfaceAuthoritySource {
   readonly commands: {
     list(sessionId: string): Promise<RemoteReadResult<readonly RemoteCommandDescriptor[]>>
-  }
-  readonly skills: {
-    list(
-      request: { readonly sessionId: string },
-      signal: AbortSignal,
-    ): Promise<RemoteReadResult<RemoteSkillListValue>>
   }
 }
 
@@ -98,7 +75,7 @@ function unwrapRemote<T>(operation: string, result: RemoteReadResult<T>): T {
   return result.value
 }
 
-function commandSummaryOf(descriptor: RemoteCommandDescriptor) {
+function commandSummaryOf(descriptor: RemoteCommandDescriptor): SurfaceCommandSummary {
   return Object.freeze({
     ...(descriptor.definitionId === undefined ? {} : { definitionId: descriptor.definitionId }),
     name: descriptor.name,
@@ -111,17 +88,6 @@ function commandSummaryOf(descriptor: RemoteCommandDescriptor) {
             ...(descriptor.input.attachments === true ? { attachments: true } : {}),
           }),
         }),
-  })
-}
-
-function skillSummaryOf(skill: RemoteSkillEntry) {
-  return Object.freeze({
-    name: skill.name,
-    description: skill.description,
-    ...(typeof skill.whenToUse === 'string' && skill.whenToUse !== ''
-      ? { whenToUse: skill.whenToUse }
-      : {}),
-    modelInvocable: skill.modelInvocable,
   })
 }
 
@@ -147,8 +113,8 @@ function pinExistingBinding(
   return binding === undefined ? undefined : { binding }
 }
 
-/** Read command and human-skill authority for one current Connection generation. */
-export class RemoteSurfaceAuthorityReader implements SurfaceAuthorityReader {
+/** Read command metadata authority for one current Connection generation. */
+export class RemoteSurfaceAuthorityReader {
   private readonly source: RemoteSurfaceAuthoritySource
   private readonly generation: RemoteConnectionGenerationSource
   private readonly bindings: RemoteAuthorityBindingSource | undefined
@@ -173,7 +139,7 @@ export class RemoteSurfaceAuthorityReader implements SurfaceAuthorityReader {
   async readCommands(
     sessionId: string,
     signal?: AbortSignal,
-  ): Promise<readonly import('../surface-authority-port.ts').SurfaceAuthoritySnapshot['commands'][number][] | undefined> {
+  ): Promise<readonly SurfaceCommandSummary[] | undefined> {
     signal?.throwIfAborted()
     const capturedGeneration = this.generation.getSnapshot()
     if (capturedGeneration === undefined) return undefined
@@ -195,46 +161,6 @@ export class RemoteSurfaceAuthorityReader implements SurfaceAuthorityReader {
     }
     if (!this.stillCurrent(capturedGeneration, sessionId, pinned)) return undefined
     return Object.freeze(descriptors.map(commandSummaryOf))
-  }
-
-  async read(sessionId: string, signal?: AbortSignal): Promise<SurfaceAuthoritySnapshot | undefined> {
-    signal?.throwIfAborted()
-    const capturedGeneration = this.generation.getSnapshot()
-    if (capturedGeneration === undefined) return undefined
-    const pinned = this.bindings === undefined ? undefined : pinExistingBinding(this.bindings, sessionId)
-    if (this.bindings !== undefined && pinned === undefined) return undefined
-    const requestSignal = signal ?? new AbortController().signal
-
-    // Unwrap each RemoteResult before aggregation so a failed provider settles
-    // this read immediately; the other promise remains observed by Promise.all.
-    const commands = Promise.resolve()
-      .then(() => this.source.commands.list(sessionId))
-      .then(result => unwrapRemote('commands/list', result))
-      .catch(error => { throw remoteReadError('commands/list', error) })
-    const skills = Promise.resolve()
-      .then(() => this.source.skills.list({ sessionId }, requestSignal))
-      .then(result => unwrapRemote('skills/list', result))
-      .catch(error => { throw remoteReadError('skills/list', error) })
-
-    let commandDescriptors: readonly RemoteCommandDescriptor[]
-    let skillEntries: readonly RemoteSkillEntry[]
-    try {
-      const [resolvedCommands, resolvedSkills] = await Promise.all([commands, skills])
-      commandDescriptors = resolvedCommands
-      skillEntries = resolvedSkills.skills
-      requestSignal.throwIfAborted()
-    } catch (error) {
-      requestSignal.throwIfAborted()
-      if (!this.stillCurrent(capturedGeneration, sessionId, pinned)) return undefined
-      throw error
-    }
-    if (!this.stillCurrent(capturedGeneration, sessionId, pinned)) return undefined
-
-    const snapshot = {
-      commands: Object.freeze(commandDescriptors.map(commandSummaryOf)),
-      skills: Object.freeze(skillEntries.map(skillSummaryOf)),
-    }
-    return Object.freeze(snapshot)
   }
 
   /** The combined §2.2/§16 fence: the Connection generation AND (when a

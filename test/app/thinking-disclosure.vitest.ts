@@ -36,7 +36,6 @@ import { findFocusHeaderRow, hasFocusHeader } from '../support/focus-header.ts'
 import type { Catalog } from '../../src/runtime/catalog-port.ts'
 import type { ConfigPort } from '../../src/runtime/config-port.ts'
 import type { HostFilePort } from '../../src/runtime/host-file-port.ts'
-import { registerTuiCommandsWithDirectSeams } from '../support/register-tui-commands.ts'
 import { settingsDirectPageConfig } from '../support/settings-direct-page-stubs.ts'
 import { confirmSettingsChoice, openSettingsRows, paintedDetailsText, paintedSelectedRowCell, selectSettingsRow } from '../support/settings-workspace-navigation.ts'
 import { SettingsRegistry } from '../../src/extension/internal/settings-registry.ts'
@@ -551,16 +550,6 @@ function setupSettings() {
   })
   app.start()
   startedApps.add(app)
-  const defs: { name: string; handler?: unknown }[] = []
-  ctx.provide('commands', {
-    register: (def: { name: string; handler?: unknown }): (() => void) => {
-      defs.push(def)
-      return () => {}
-    },
-    list: () => [],
-    find: () => undefined,
-    execute: async () => undefined,
-  } as never)
   const settings = fakeTuiSettings()
   const runner: TuiCommandRunner = {
     webAccess: unavailableWebAccess(),
@@ -613,7 +602,6 @@ function setupSettings() {
     }) as unknown as ConfigPort,
     hostFile: { discover: async () => ({ kind: 'unavailable', reason: 'test' }), canonicalizeMentions: async (_scope: unknown, text: string) => text } as unknown as HostFilePort,
     hostShellCompletion: { pathAuthority: 'client', pathLiteralDialect: 'bash', complete: async () => ({ kind: 'ok', candidates: [] }) },
-    commandRegistry: undefined,
     clientCommands: createClientCommandRegistry(parseCommand),
     interaction: {
       questions: {
@@ -673,7 +661,7 @@ function setupSettings() {
     extensions: { themes: new ThemeRegistry(), settings: new SettingsRegistry() } as never,
     exit: () => {},
   }
-  registerTuiCommandsWithDirectSeams(runner)
+  registerTuiCommands(runner)
   const def = runner.clientCommands?.get('settings')
   assert.ok(def?.handler !== undefined, 'settings handler missing')
   const invoke = (): unknown => def!.handler({

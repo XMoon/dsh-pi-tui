@@ -346,14 +346,3 @@ test('an explicit rearm after a stream failure opens ONE replacement stream and 
   assert.equal(streams.length, 2)
   dispose()
 })
-
-test('the Client skill-body read stays unavailable', async () => {
-  const { catalog } = harness()
-  assert.deepEqual(await catalog.resolveSkill('s', 'review-fix-loop'), { kind: 'unavailable' })
-})
-
-test('hostLoadsSkillBody is a composition fact, not a wire probe', () => {
-  const { catalog, calls } = harness()
-  assert.equal(catalog.hostLoadsSkillBody('s'), true)
-  assert.deepEqual(calls, [], 'the composition fact never dispatches a Host call')
-})

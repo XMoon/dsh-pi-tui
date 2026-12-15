@@ -24,7 +24,6 @@ import { registerTuiCommands, type TuiCommandRunner } from '../../src/commands.t
 import { createDiag } from '../../src/runtime/process/diagnostics.ts'
 import { TuiApp, type OwnedRunner, type TuiAppEvents } from '../../src/tui-app.ts'
 import type { AccountObservation, AccountObservationLease, AccountView, AuthorizationFlowTarget, CredentialProviderOption } from '../../src/runtime/config-port.ts'
-import { registerTuiCommandsWithDirectSeams } from '../support/register-tui-commands.ts'
 import { waitForFrame } from '../support/frame-wait.ts'
 import { testLifecycle } from '../support/temp-lifecycle.ts'
 import { VirtualTerminal } from '../support/virtual-terminal.ts'
@@ -117,15 +116,7 @@ function open(width = 120, height = 40, authorizationOverride?: unknown): Harnes
   const app = new TuiApp(vt, events, { copySelection: async () => true })
   app.start()
   startedApps.add(app)
-  const defs: { name: string; handler?: unknown }[] = []
-  const commands = {
-    register: (definition: { name: string; handler?: unknown }) => { defs.push(definition); return () => {} },
-    list: () => [],
-    find: () => undefined,
-    execute: async () => undefined,
-  }
-  const ctx = new Context()
-  ctx.provide('commands', commands as never)
+    const ctx = new Context()
   ctx.provide('skills', { list: async () => [], get: async () => undefined, find: () => undefined, execute: async () => undefined } as never)
   const accountState: { view: AccountView } = { view: SIGNED_OUT }
   const currentAccountLeases = new Set<AccountObservationLease>()
@@ -181,7 +172,6 @@ function open(width = 120, height = 40, authorizationOverride?: unknown): Harnes
     currentNotificationMode: () => 'unfocused' as const,
     currentNotificationMethod: () => 'auto' as const,
     signal: new AbortController().signal,
-    commandRegistry: commands,
     clientCommands: createClientCommandRegistry(parseCommand),
     recordExtensionError: () => {},
     clearExtensionError: () => {},
@@ -195,7 +185,6 @@ function open(width = 120, height = 40, authorizationOverride?: unknown): Harnes
     forceContextMeasurementResult: () => ({ value: undefined, observation: 'unavailable' as const }),
     backendKind: 'direct' as const,
     subscribeSessionScopeInvalidation: () => () => {},
-    listScopedCommands: () => [],
     displayPreset: () => app.displayPreset(),
     setDisplayPreset: (preset: string) => ({ kind: 'unchanged', preset }),
     refreshStatus: () => {},
@@ -383,10 +372,10 @@ function open(width = 120, height = 40, authorizationOverride?: unknown): Harnes
   const runner = new Proxy(base, {
     get: (target, property) => property in target ? target[property as string] : () => undefined,
   }) as unknown as TuiCommandRunner
-  registerTuiCommandsWithDirectSeams(runner)
+  registerTuiCommands(runner)
   const invoke = (line: string): unknown => {
     const [name, ...rest] = line.replace(/^\//u, '').split(/\s+/u)
-    const definition = defs.find(candidate => candidate.name === name)
+    const definition = runner.clientCommands.get(name)
     assert.ok(definition?.handler !== undefined, `/${name} must be registered`)
     return (definition.handler as (invocation: { rawInput: string }) => unknown)({ rawInput: rest.join(' ') })
   }

@@ -1,6 +1,6 @@
 # Transcript display disclosure contract
 
-This document defines the display foundation shared by the Direct and Remote
+This document defines the display foundation shared by the PiTui and TSP
 presentation paths. It is a Client-local presentation contract: the Host owns
 session facts, while the TUI owns how those facts are disclosed.
 
@@ -901,14 +901,13 @@ the existing clipboard sink; copy truth is the displayed projection, never
 byte-exact Session/tool source. Regular/Main terminal-native selection, the X068
 overlay selection and every other independent view are unchanged.
 
-## Direct and Remote parity
+## Shared display semantics
 
 Display semantics are Client-local and must not become a second wire protocol.
-Direct and Remote readers consume the same semantic projection and the same
-canonical display-preset vocabulary. The presentation-read shadow additionally
-compares the deterministic default Compact projection at both readers. Remote
-parity options may select the client-local preset, but they do not create
-Host-owned display state or a Remote-only disclosure behavior.
+The PiTui and TSP readers consume the same semantic projection and the same
+canonical display-preset vocabulary. A renderer may select the client-local
+preset; it does not create Host-owned display state or a renderer-only
+disclosure behavior.
 
 ## Disclosure ownership and search reveal
 
@@ -1193,8 +1192,8 @@ taking a transcript row away:
   disclosure.
 - **Full** searches the active `TranscriptFolder` semantic corpus and retains
   the raw semantic occurrence identity, virtual-window navigation and its
-  existing presentation proof/reveal rules. Direct has a complete Session fold.
-  Remote search is limited to the official Reader snapshot already loaded for the
+  existing presentation proof/reveal rules. Search is limited to the official
+  Reader snapshot already loaded for the
   current subject: label it `Loaded history`, and when that same current snapshot
   proves `hasMore`, say that earlier history was not searched. A missing or stale
   snapshot is never interpreted as complete coverage. Full never adopts a View
@@ -1500,19 +1499,17 @@ Every card renders through the Web parity render intents in
   the fixed title with an empty summary, never the generic first-string
   derivation. An unparseable result or an unproven shape drops the summary
   instead of falling back to raw JSON. The live tool-authored
-  `presentCall` remains the preferred Direct presentation; this fallback covers
+  `presentCall` remains the preferred presentation; this fallback covers
   replay after definition unload and Remote logs, where no Host definition is
   available.
-- `exit_plan_mode` (plan review): the Direct branch renders the Host
-  `presentCall`'s generic card (the plan's first heading as the title, the
-  complete plan markdown as the content). The plan body belongs to the CALL for
+- `exit_plan_mode` (plan review): the Remote Client presenter derives the
+  generic card presentation-only from the logged call arguments (`plan` a
+  non-empty string starting with a `#` heading; anything else keeps the generic
+  tool row). The plan body belongs to the CALL for
   the card's WHOLE life: it stays visible while the call runs AND after it
   settles (the settled result is the review OUTCOME shown beside the plan, never
   a replacement for it), so a replayed Session keeps its long-term reading
-  entry. The Remote Client presenter derives the SAME generic card
-  presentation-only from the logged call arguments (`plan` a non-empty string
-  starting with a `#` heading; anything else keeps the generic tool row), so
-  replay and the Remote branch show the same card. A PTC-dispatched
+  entry. A PTC-dispatched
   `exit_plan_mode` sub-call renders the presenter's generic body inside its
   nested card for the same reason (the plan body lives in the call arguments,
   so a running child is readable before its result exists). The card is the
@@ -1579,8 +1576,9 @@ display never reads an ancestor Session.
   `sv2_`. The same tuple in an independent Session may compute the same locator,
   but it grants nothing without a local committed source and successful receipt
   pair; a bare marker or receipt is never publication authority.
-- The Direct snapshot entry validates the official seed facts before serving a
-  log: a boolean `header.isSeeded`, a non-negative safe-integer
+- When a visual snapshot entry is available, it validates the official seed
+  facts before serving a log: a boolean `header.isSeeded`, a non-negative
+  safe-integer
   `inheritedEventCount` that fits the real log, and — for a non-empty cut — the
   official `session/end-seed { inherited: true }` marker at exactly that seq.
   Inconsistent metadata makes the visual snapshot unavailable (fail closed)

@@ -130,7 +130,7 @@ export interface ClientUiStartupFacts {
  */
 export interface RemoteCommandSourceFace {
   /** The commands-only, generation-fenced metadata read (PR4 §2.2). */
-  readCommands(sessionId: string, signal?: AbortSignal): Promise<import('../runtime/surface-authority-port.ts').SurfaceAuthoritySnapshot['commands'] | undefined>
+  readCommands(sessionId: string, signal?: AbortSignal): Promise<readonly import('../domain/catalog/surface.ts').SurfaceCommandSummary[] | undefined>
   /** The §2.2/§16 admission transport identity (generation + exact
    *  binding), captured ONCE before the provider reads. */
   captureTransportToken(sessionId: string): unknown

@@ -44,6 +44,7 @@ import type { StatusSnapshot } from '../../src/domain/status/types.ts'
 import { emptyStatusSnapshot } from '../../src/domain/status/types.ts'
 import type { HumanSkillSummary } from '../../src/domain/catalog/skill.ts'
 import { mountTspRenderer, type TspRenderer } from '../../src/tui/tsp/session.ts'
+import { createInputMemoryRecall } from '../../src/client/history/memory-recall.ts'
 import type {
   TspCommandCompletionInstallation,
   TspInlineAttachmentStake,
@@ -103,6 +104,7 @@ interface SlashPane {
   readonly session: Session
   readonly calls: SeatCalls
   readonly composerId: string
+  readonly recall: ReturnType<typeof createInputMemoryRecall>
   /** The Host-file port this mount was installed with (a counting stub). */
   readonly hostFileCalls: () => number
   editor(): { text: string; cursor: number }
@@ -278,10 +280,12 @@ async function mountSlashPane(
       ? countingHostFilePort(() => { hostFileCalls += 1 })
       : null
   const localCwd = options.localCwd ?? '/work'
+  const recall = createInputMemoryRecall()
   const renderer = mountTspRenderer(session, {
     copyVisual: async () => false,
     requestExit: () => { calls.exits += 1 },
     onFatal: (error) => assert.fail(`the mount routed a fatal: ${String(error)}`),
+    inputRecall: recall,
   })
   life.defer(() => renderer.dispose())
   renderer.bindInput({
@@ -359,6 +363,7 @@ async function mountSlashPane(
     session,
     calls,
     composerId,
+    recall,
     hostFileCalls: () => hostFileCalls,
     editor() {
       const node = nodes().find(candidate => candidate.id === composerId)
@@ -647,8 +652,13 @@ test('with one candidate, Tab accepts that one candidate and still submits nothi
 
 test('arrows walk the candidate list while it is open and never touch the history recall', async (t) => {
   const m = await mountSlashPane(t, { chrome: true })
-  // Seed history through the mount's OWN seam, so a browse would be observable.
-  m.renderer.display.resetInputHistory(['newest draft', 'older draft'], 'scope-a')
+  // Seed history in the injected process recall, so a browse would be observable.
+  m.recall.bindScope({ carrier: { connection: {}, binding: {} }, sessionId: 'scope-a' })
+  m.recall.applySeed([
+    { messageId: 'seed-newest', text: 'newest draft' },
+    { messageId: 'seed-older', text: 'older draft' },
+  ], 'scope-a')
+  m.renderer.display.reseedInputRecall()
   await m.key('/mo')
   await waitUntil('the candidate list painted', () => m.rows().length > 0)
   assert.deepEqual(m.rows().map(node => m.rowText(node)), ['›/modelChoose a model', ' /more'])
@@ -662,7 +672,7 @@ test('arrows walk the candidate list while it is open and never touch the histor
   assert.equal(m.rowText(m.highlighted()[0]!), '›/more', '↑ from the first row wraps to the last')
   await m.key(DOWN)
   assert.equal(m.rowText(m.highlighted()[0]!), '›/modelChoose a model', '↓ wraps back')
-  // The history kernel is untouched: with the list closed the arrows are still
+  // The history recall is untouched: with the list closed the arrows are still
   // the I-B recall, and the first ↑ from a non-zero caret is the line Home that
   // I-B defines before the browse begins.
   await m.key(ESCAPE)
@@ -1658,15 +1668,15 @@ test('Enter at a body inline action whose token already names the action complet
 
 // ── Formal lifecycle seams ──────────────────────────────────────────────────
 
-test('an asynchronous hydration recall reseed keeps the SAME owner completion list live', async (t) => {
+test('an asynchronous recall reseed keeps the SAME owner completion list live', async (t) => {
   const m = await mountSlashPane(t, { chrome: true })
   await m.type('/mo')
   await m.key(TAB)
   await waitUntil('the candidate list painted', () => m.rows().length > 0)
   const rows = m.rows()
-  // The cold cross-cwd seed lands AFTER hydration; it is a projection replace,
-  // not a scope publication, so the already-open NEW-owner list survives.
-  m.renderer.display.resetInputHistory(['reseeded row'], 'owner-c')
+  // An asynchronous same-owner recall reseed is a projection replace, not a
+  // scope publication, so the already-open completion list survives.
+  m.renderer.display.reseedInputRecall()
   await m.click(rows[0]!, true)
   await waitUntil('surviving row accepted', () => m.editor().text === '/model ')
   assert.deepEqual(m.editor(), { text: '/model ', cursor: 7 },

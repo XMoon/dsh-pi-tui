@@ -16,9 +16,8 @@
  *    `ModelPickerRequest` is the command's BOUNDARY STUB: it records the payload
  *    `apply` received and settles with an outcome the test chooses. Nothing here
  *    pre-computes a decision the presenter is supposed to make.
- * 2. the official Direct composition (`createDirectTspFixture`) with the REAL
- *    registered `/model` command, the real `DirectModelCatalog` and the real
- *    durable Session writer, recorded at that port.
+ * 2. the mounted Remote runner with the REAL registered `/model` command,
+ *    official Client and durable Host Session selection.
  * 3. the command owner itself (`createModelCommands`) to prove the quick and full
  *    presentations share one read, one writer and one request.
  *
@@ -1088,8 +1087,6 @@ function commandOwner(options: {
   readonly activationPending?: () => boolean
   /** The session transition pending fact (the sessionless opener refusal). */
   readonly transitionPending?: () => boolean
-  /** The selected backend kind (Direct overlapping default writes). */
-  readonly backendKind?: 'direct' | 'remote'
   /** The model default-write barrier's narrow pending fact. */
   readonly defaultWritePending?: () => boolean
 }): OwnerProbe {
@@ -1150,7 +1147,6 @@ function commandOwner(options: {
     settleIntent() {},
     ...(options.activationPending === undefined ? {} : { isFirstActivationPending: options.activationPending }),
     sessionNavigationPending: () => options.transitionPending?.() === true,
-    backendKind: options.backendKind ?? 'direct',
     modelDefaultWritePending: () => options.defaultWritePending?.() === true,
   }
   const presentation: ModelPresentation = {
@@ -1435,48 +1431,6 @@ test('a sessionless apply is refused before dispatch when a transition starts af
   assert.ok(probe.calls.notices[0]!.includes('Preparing session'), probe.calls.notices.join('\n'))
 })
 
-test('the Direct backend keeps its overlapping sessionless default writes', async () => {
-  let saves = 0
-  let release!: () => void
-  const held = new Promise<void>((resolve) => { release = resolve })
-  const port: QuickPort = {
-    available: () => true,
-    loadDirectory: async () => ({
-      default: { provider: 'p', model: 'one' },
-      routableProviders: ['p'],
-      groups: [],
-      failures: [],
-    }),
-    sessionSelection: () => undefined,
-    selectSessionModel: async () => { throw new Error('a sessionless apply must not select a Session model') },
-    saveDefaultSelection: async () => {
-      saves += 1
-      if (saves === 1) await held
-      return { kind: 'committed', value: undefined }
-    },
-  }
-  const recorder = recordingPresenter()
-  const probe = commandOwner({
-    sessionless: true,
-    presentation: recorder.presentation,
-    port,
-    backendKind: 'direct',
-    defaultWritePending: () => true,
-  })
-  await probe.commands.openModel('models')
-  const request = recorder.lastRequest()
-  assert.ok(request)
-  // Direct intentionally allows overlapping writes (the fenced correction owns
-  // their ordering); the Remote duplicate refusal must not leak here.
-  const first = request!.apply({ provider: 'p', model: 'one' })
-  assert.equal(await request!.apply({ provider: 'p', model: 'two' }), 'committed')
-  assert.equal(saves, 2)
-  release()
-  // The newer operation owns the display token, so the older settlement reports
-  // `superseded` presentation ownership — while both raw writes really settled.
-  assert.equal(await first, 'superseded')
-})
-
 /* ================= native capable entry → shared activation admission */
 
 test('the capable native TSP model control refuses the held pre-C activation, then opens the live quick menu', async (t) => {
@@ -1581,6 +1535,34 @@ test('the capable native TSP model control refuses the held pre-C activation, th
     assert.equal(wireNodes(pane!).filter(node => node.k === 'picker').length, 0,
       'a live Session uses the quick menu, never the full pane')
     assert.equal(creates, 1, 'exactly one create across the held activation')
+    const created = host.ctx.sessions.list().find(session => !before.has(String(session.id)))
+    assert.ok(created)
+    const events = () => created.snapshotEvents()
+    const selectionsBefore = events().filter(event => event.type === 'model/selection').length
+    const promptsBefore = events().filter(event => event.type === 'user/message').length
+    click(pane!, menuAction(pane!, 'o0'))
+    await waitUntil('the real directory model page paints', () =>
+      bodyLabels(pane!).some(label => label === 'Alt Model'), 20_000)
+    const alternate = menuBodyRows(pane!).find(node => text(pane!, node) === 'Alt Model')
+    assert.ok(alternate)
+    click(pane!, alternate)
+    await waitFor('native selection reaches the official Session projection', () =>
+      fixture.aggregate.presentation.sessionFacts.sessionStatus(String(created.id))?.model?.model === 'smoke-alt', 20_000)
+    await waitUntil('the native model trigger reflects the selected model', () =>
+      /smoke-alt|Alt Model/u.test(text(pane!, trigger())), 20_000)
+    assert.equal(events().filter(event => event.type === 'model/selection').length, selectionsBefore + 1)
+    assert.equal(events().filter(event => event.type === 'user/message').length, promptsBefore)
+    assert.equal(defaultSaves, 0, 'live model selection never writes the Host default')
+    assert.equal(creates, 1)
+    await waitUntil('the successful selection closes the quick menu', () => !menuMounted(pane!), 20_000)
+    clickTrigger(pane!)
+    await waitUntil('the reopened quick root reflects the committed selection', () =>
+      bodyLabels(pane!).some(label => label.startsWith('Model Alt Model')), 20_000)
+    click(pane!, menuAction(pane!, 'o0'))
+    await waitUntil('the reopened model page marks the new selection', () =>
+      bodyLabels(pane!).includes('Alt Model ✓'), 20_000)
+    assert.equal(attrOf(menuBodyRows(pane!).find(node => text(pane!, node) === 'Alt Model ✓'), 'data-selected'), 'true')
+    assert.equal(events().filter(event => event.type === 'model/selection').length, selectionsBefore + 1)
   } finally {
     releaseWorkspace()
   }

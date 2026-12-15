@@ -5,18 +5,16 @@
  * `@stencil-hq/tern` SDK and the scripted tty pane: the key the composer sees is
  * the SDK's OWN decoded `Key`, and the assertion reads the reconciled wire node
  * props (`text` plus the UTF-16 `cursor`) of the ONE dock editor. The history
- * the recall shows is committed through the mount's own display seam — the same
- * calls the Session publication and the hydration reseed make in production —
- * so a scope change, a reseed or a settlement is proven on the surface the user
- * reads, never on a renderer-local copy.
+ * the recall shows comes from an injected `InputMemoryRecall` and is re-projected
+ * through the mount's own display seam — the same scope publication and reseed
+ * calls the Session owner makes in production — so scope changes and reseeds are
+ * proven on the surface the user reads, never on a renderer-local copy.
  *
  * EVIDENCE LEVEL: SDK mount + wire. STANDS-IN: the scripted pane is not a
  * physical Tern client, and the application above the mount is the renderer's
  * own bound input handlers, not the `SurfaceRuntime` — the real
- * `SubmissionController`, the real `InputHistory` and the real JSONL are
- * `test/app/tern-tsp-history-recall-composition.vitest.ts`. Historical
- * real-client qualification is recorded in PR #527; new client claims require
- * an actual client run.
+ * `SubmissionController` and mounted recall composition are
+ * `test/app/tern-tsp-history-recall-composition.vitest.ts`.
  *
  * Seat priority proves ONE fact per seat here: while a higher owner holds the
  * keys, no arrow reaches the composer. Each seat's own navigation stays with its
@@ -36,6 +34,7 @@ import type { SessionBrowserReadSnapshot } from '../../src/app/command/session-b
 import type { TaskPanelItem } from '../../src/app/surface/task-presentation.ts'
 import type { TaskBrowserPresentationOpen } from '../../src/app/surface/task-presentation-port.ts'
 import { emptyStatusSnapshot, type StatusSnapshot } from '../../src/domain/status/types.ts'
+import { createInputMemoryRecall } from '../../src/client/history/memory-recall.ts'
 import { mountTspRenderer, type TspRenderer } from '../../src/tui/tsp/session.ts'
 import type { PastedPathReceipt } from '../../src/app/surface/pasted-image-intake.ts'
 import { installTspPane, type TspPane } from '../support/tsp-terminal-fixture.ts'
@@ -65,7 +64,7 @@ const BRACKET_BEGIN = '\u001b[200~'
 const BRACKET_END = '\u001b[201~'
 
 interface RecallCalls {
-  readonly submits: Array<{ text: string; gesture: string; token: number | undefined }>
+  readonly submits: Array<{ text: string; gesture: string }>
   readonly admits: string[]
   readonly remembers: string[]
   readonly receipts: PastedPathReceipt[]
@@ -97,8 +96,10 @@ interface RecallPane {
   frameCount(): number
   /** Wait until the pane records another frame after `mark`. */
   awaitFrame(mark: number, label: string): Promise<void>
-  /** Commit history rows through the mount's own display seam. */
-  seed(entries: readonly string[], owner?: string): void
+  /** Commit history rows into the injected process recall and re-project. */
+  seed(entries: readonly string[]): void
+  /** Bind a new recall root scope and retire the outgoing browse. */
+  switchScope(sessionId: string): void
   /** Replace the committed status snapshot and land its frame. */
   commitStatus(snapshot: StatusSnapshot): Promise<void>
   dispose(): Promise<void>
@@ -138,16 +139,22 @@ async function mountRecallPane(
     submits: [], admits: [], remembers: [], receipts: [],
     notes: 0, cancels: 0, exits: 0, steers: 0,
   }
+  const recall = createInputMemoryRecall()
+  let sessionId = 'session-a'
+  const scopeOf = (id: string) => ({ carrier: { connection: {}, binding: {} }, sessionId: id })
+  recall.bindScope(scopeOf(sessionId))
+  let seedSeq = 0
   const renderer = rendererOwned = mountTspRenderer(session, {
     copyVisual: async () => false,
     requestExit: () => { calls.exits += 1 },
     onFatal: (error) => assert.fail(`the mount routed a fatal: ${String(error)}`),
+    inputRecall: recall,
   })
   renderer.bindInput({
     exit: () => { calls.exits += 1 },
     cancel: () => { calls.cancels += 1 },
-    submit: (text, request, scopeToken) => {
-      calls.submits.push({ text, gesture: String(request), token: scopeToken })
+    submit: (text, request) => {
+      calls.submits.push({ text, gesture: String(request) })
     },
     steer: () => { calls.steers += 1 },
     pasteMedia: () => {},
@@ -215,8 +222,17 @@ async function mountRecallPane(
     async awaitFrame(mark, label) {
       await waitUntil(`${label} painted its frame`, () => pane.frameCount() > mark)
     },
-    seed(entries, owner) {
-      renderer.display.resetInputHistory(entries, owner)
+    seed(entries) {
+      recall.applySeed(
+        entries.map((text, index) => ({ messageId: `seed-${String(++seedSeq)}-${String(index)}`, text })),
+        sessionId,
+      )
+      renderer.display.reseedInputRecall()
+    },
+    switchScope(next) {
+      sessionId = next
+      recall.bindScope(scopeOf(next))
+      renderer.display.resetInputRecallScope()
     },
     async commitStatus(snapshot) {
       const before = pane.frameCount()
@@ -436,58 +452,40 @@ test('a TSP browse bookmark restores a multi-line Unicode draft and exact caret'
   assert.deepEqual(h.editor(), { text: draft, cursor: 14 }, 'the browse is closed, not left half-active')
 })
 
-test('a formal scope begin or reseed retires the open browse so an outgoing draft cannot be walked back in', async (t) => {
+test('a formal scope begin or recall reseed retires the open browse so an outgoing draft cannot be walked back in', async (t) => {
   const h = await mountRecallPane(t)
-  // Boot: the sessionless launch-cwd pool is a real scope.
   h.seed(['cwd row'])
   await h.key(UP)
-  assert.deepEqual(h.editor(), { text: 'cwd row', cursor: 0 }, 'a deferred start recalls the cwd immediately')
+  assert.deepEqual(h.editor(), { text: 'cwd row', cursor: 0 }, 'the seeded row recalls immediately')
 
-  h.renderer.display.beginInputHistoryScope('session-a')
-  h.renderer.display.resetInputHistory(['a row'], 'session-a')
+  h.switchScope('session-b')
+  h.renderer.display.beginInputHistoryScope('session-b')
+  h.seed(['b row'])
   // The formal seam is a state commit, not a render. The documented absence
   // window bounds the unchanged-row assertion that follows.
   await h.observeAbsence()
   assert.deepEqual(h.editor(), { text: 'cwd row', cursor: 0 }, 'the seam commits state only — it never rewrites the visible text')
   await h.key(DOWN)
   assert.deepEqual(h.editor(), { text: 'cwd row', cursor: 7 },
-    'the pool browse was retired: ↓ moves the caret, it cannot restore a replaced projection')
+    'the outgoing browse was retired: ↓ moves the caret, it cannot restore a replaced projection')
   await h.key(UP)
   await h.key(UP)
-  assert.deepEqual(h.editor(), { text: 'a row', cursor: 0 }, 'A\'s own rows are what the browse walks now')
+  assert.deepEqual(h.editor(), { text: 'b row', cursor: 0 }, 'B\'s own rows are what the browse walks now')
 
-  // B is published while A's row is on screen: A's browse must not follow.
-  h.renderer.composer.setDraft('typed in a')
-  await waitUntil('the composer holds the A draft', () => h.editor().text === 'typed in a')
+  // A same-scope asynchronous reseed keeps an active browse bookmark intact.
+  h.renderer.composer.setDraft('typed in b')
+  await waitUntil('the composer holds the B draft', () => h.editor().text === 'typed in b')
   await h.key(UP)
   await h.key(UP)
-  assert.equal(h.editor().text, 'a row', 'the draft is bookmarked inside A')
-  h.renderer.display.beginInputHistoryScope('session-b')
-  h.renderer.display.resetInputHistory(['b row'], 'session-b')
-  // Publication retires A's browse without painting; the next ↓ supplies the
-  // authoritative frame in which the unchanged A row is read.
-  await h.observeAbsence()
-  await h.key(DOWN)
-  assert.deepEqual(h.editor(), { text: 'a row', cursor: 5 },
-    'B\'s publication retired the browse: the A draft cannot come back')
-  await h.key(UP)
-  await h.key(UP)
-  assert.deepEqual(h.editor(), { text: 'b row', cursor: 0 }, 'B recalls only B\'s rows')
-
-  // And back to A (A→B→A): A's rows are recallable again, B's browse is gone.
-  h.renderer.display.beginInputHistoryScope('session-a')
-  h.renderer.display.resetInputHistory(['a row'], 'session-a')
-  // A→B→A: the third commit retires B's browse. The next ↓ waits its real
-  // frame, so retirement is observed on the authoritative wire.
-  await h.observeAbsence()
-  await h.key(DOWN)
-  assert.equal(h.editor().text, 'b row', 'the B bookmark died with the publication')
-  await h.key(UP)
-  await h.key(UP)
-  assert.deepEqual(h.editor(), { text: 'a row', cursor: 0 }, 'A recalls its own rows again after the switch back')
+  assert.equal(h.editor().text, 'b row', 'the draft is bookmarked inside B')
+  const mark = h.frameCount()
+  h.seed(['b reseeded'])
+  await h.awaitFrame(mark, 'the same-scope reseed restored the bookmarked draft')
+  assert.deepEqual(h.editor(), { text: 'typed in b', cursor: 10 },
+    'the same-scope reseed restores the bookmarked draft')
 })
 
-test('a real accepted-token settlement and status/Welcome commits never cancel the open browse', async (t) => {
+test('status and Welcome repaints never cancel an open TSP recall browse', async (t) => {
   const h = await mountRecallPane(t)
   h.renderer.display.beginInputHistoryScope('session-x')
   for (const text of ['older', 'newest', 'accepted prompt']) {
@@ -496,14 +494,10 @@ test('a real accepted-token settlement and status/Welcome commits never cancel t
     h.pane.key(ENTER)
     await waitUntil('accepted occurrence and cleared editor', () => h.calls.submits.length === count + 1 && h.editor().text === '')
   }
-  const token = h.calls.submits[2]!.token
-  assert.equal(typeof token, 'number')
   await h.key('mine')
   await h.key(UP)
   await h.key(UP)
   assert.deepEqual(h.editor(), { text: 'accepted prompt', cursor: 0 })
-  h.renderer.display.settleScopeInput({ token, owner: 'session-x', outcome: 'written', text: 'accepted prompt' })
-  assert.equal(h.renderer.scopeFactCountForTest(), 1, 'the actual accepted occurrence settled')
   await h.observeAbsence()
   assert.deepEqual(h.editor(), { text: 'accepted prompt', cursor: 0 })
   await h.key(UP)
@@ -554,19 +548,13 @@ test('the hydration window drops arrows like every other edit, and the browse th
     'the browse the window preserved still returns the draft it replaced')
 })
 
-test('a disposed mount takes no late arrow and commits no late recall state', async (t) => {
+test('a disposed mount takes no late arrow or late display seam call', async (t) => {
   const h = await mountRecallPane(t)
   h.seed(['newest'])
   await h.key(UP)
   assert.deepEqual(h.editor(), { text: 'newest', cursor: 0 })
-  h.renderer.display.beginInputHistoryScope('late-owner')
   h.renderer.composer.setDraft('late row')
   await waitUntil('the unsettled input is painted', () => h.editor().text === 'late row')
-  h.pane.key(ENTER)
-  await waitUntil('the real Enter hands over its open-scope occurrence', () => h.calls.submits.length === 1)
-  const token = h.calls.submits[0]!.token
-  assert.equal(typeof token, 'number')
-  assert.equal(h.renderer.scopeFactCountForTest(), 0)
   await h.renderer.dispose()
   const frames = h.pane.frames().length
 
@@ -574,12 +562,12 @@ test('a disposed mount takes no late arrow and commits no late recall state', as
   await h.quietKey(UP)
   assert.equal(h.pane.frames().length, frames, 'no key after the release paints a frame')
 
-  h.renderer.display.resetInputHistory(['late row'], 'late-owner')
-  h.renderer.display.settleScopeInput({ token, owner: 'late-owner', outcome: 'written', text: 'late row' })
+  h.renderer.display.beginInputHistoryScope('late-owner')
+  h.renderer.display.reseedInputRecall()
+  h.renderer.display.resetInputRecallScope()
   // Disposed seams are explicitly no-ops, with no event to await. The named
   // absence window bounds the "no state, no frame" assertions.
   await h.observeAbsence()
-  assert.equal(h.renderer.scopeFactCountForTest(), 0, 'a disposed mount commits no recall state')
   assert.equal(h.pane.frames().length, frames, 'and the late seam commits still painted nothing')
 })
 
@@ -629,8 +617,6 @@ test('the arrows never become a submit, a steer or a cancel: the existing gestur
   h.pane.key(ENTER)
   await waitUntil('the recalled row reached the application submit entry', () => h.calls.submits.length === 1)
   assert.equal(h.calls.submits[0]!.text, 'older', 'Enter submits the row the browse is sitting on and nothing else')
-  assert.equal(typeof h.calls.submits[0]!.token, 'number',
-    'the accepted Enter still mints its occurrence token in the same mount kernel')
   assert.deepEqual(h.editor(), { text: '', cursor: 0 }, 'the draft cleared exactly as it did before the recall')
 
   h.pane.key(CTRL_C)

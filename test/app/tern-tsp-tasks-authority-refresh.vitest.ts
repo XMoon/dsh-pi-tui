@@ -133,9 +133,7 @@ async function mountChain(): Promise<Chain> {
     cwd: '/tmp',
     sessionCwd: () => '/tmp',
     signal: new AbortController().signal,
-    commandRegistry: undefined,
     clientCommands: createClientCommandRegistry(parseCommand),
-    listScopedCommands: () => (runnerSessionId === undefined ? [] : hostRows.rows),
     requireLiveSessionScope: async () => ({}) as never,
     openTasksBrowser: () => { tasksOpens.push(1) },
     ensureSession: async () => {},
@@ -157,7 +155,6 @@ async function mountChain(): Promise<Chain> {
     sessionScope: { capture: () => undefined, captureLive: () => undefined, isCurrent: () => true },
     ownership: { generation: () => 0, currentSessionId: () => runnerSessionId ?? SESSION_ID },
     transition: { pending: () => false, run: async (task: () => unknown) => task() },
-    commandsRegistry: () => undefined,
     clientCommands: (base.clientCommands as never),
     remoteCommandSource: (() => {
       const gen = { id: 1 }
@@ -170,7 +167,6 @@ async function mountChain(): Promise<Chain> {
       }
     })(),
     direct: {
-      listScopedCommands: () => [],
       sessionStats: async () => undefined,
       lastAssistantText: async () => undefined,
       promptAdmission: async (_agent: unknown, _hasImages: boolean, task: () => unknown) => task(),

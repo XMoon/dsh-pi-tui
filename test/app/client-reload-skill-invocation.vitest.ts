@@ -32,7 +32,6 @@ import { VirtualTerminal } from '../support/virtual-terminal.ts'
 import { TuiApp } from '../../src/tui-app.ts'
 import { createClientCommandRegistry } from '../../src/app/command/client-command-registry.ts'
 import { createClientReloadCommandRequest } from '../../src/app/command/client-reload.ts'
-import { registerTuiCommandsWithDirectSeams } from '../support/register-tui-commands.ts'
 import { sessionScopeFacts } from '../support/session-scope-facts.ts'
 import { createClientReloadLifetimeOwner } from '../support/client-reload-lifetime-owner.ts'
 import { CLIENT_RELOAD_REFUSAL_NOTICES } from '../../src/tui/commands/utility.ts'
@@ -41,7 +40,7 @@ import { settingsDirectPageConfig } from '../support/settings-direct-page-stubs.
 import { DraftImageStore } from '../../src/client/media/image/draft-store.ts'
 import { DraftFileStore } from '../../src/client/media/attachment/file-draft.ts'
 import { SessionScopeSupersededError } from '../../src/app/session/scope.ts'
-import type { TuiCommandRunner } from '../../src/commands.ts'
+import { registerTuiCommands, type TuiCommandRunner } from '../../src/commands.ts'
 import { unconfiguredPolicyObservation, unconfiguredSessionPolicyPort } from '../support/session-policy-fake.ts'
 
 const { started: startedApps, disposeAll: disposeStartedApps } = createAppLifecycleGuard<TuiApp>()
@@ -89,11 +88,6 @@ function setup(mode: Mode): Harness {
     session: { id: 'session-a', header: { cwd: '/ws' }, seq: 0, eventAt: () => undefined, snapshotEvents: () => [] },
     options: {},
   } as never
-  const skillSource = {
-    resolveSkill: async () => ({ kind: 'found' as const, skill: { name: 'demo', description: 'Demo', content: 'body' } }),
-    hostLoadsSkillBody: () => true,
-  }
-
   const runner: TuiCommandRunner = {
 
     webAccess: unavailableWebAccess(),
@@ -105,7 +99,7 @@ function setup(mode: Mode): Harness {
     ctx,
     app,
     diag: createDiag({ filePath: undefined, stderrLevel: 'off' }),
-    ...sessionScopeFacts(() => agent, () => 1, skillSource as never),
+    ...sessionScopeFacts(() => agent, () => 1),
     sessionPolicy: unconfiguredSessionPolicyPort(),
     sessionMarkdown: { read: async () => ({ kind: 'unavailable' }) },
     policy: unconfiguredPolicyObservation(),
@@ -130,7 +124,6 @@ function setup(mode: Mode): Harness {
     } as never,
     catalog: { models: { available: () => false }, presets: { available: () => false }, skills: { list: async () => ({ skills: [], complete: true }) } } as never,
     config: settingsDirectPageConfig({ configReadiness: () => 'ready' as const, permissions: { presetNames: () => [], defaultPreset: () => undefined, approvalOverrideOf: () => undefined } }) as never,
-    commandRegistry: undefined,
     clientCommands: createClientCommandRegistry(parseCommand),
     hostFile: { listReferences: async () => ({ kind: 'unavailable' as const, reason: 'no workspace' }), resolveReference: async () => ({ kind: 'unavailable' as const, reason: 'no workspace' }), canonicalizeMentions: async (_scope: unknown, text: string) => text },
     hostShellCompletion: { pathAuthority: 'client', pathLiteralDialect: 'bash', complete: async () => ({ kind: 'ok', candidates: [] }) },
@@ -225,7 +218,7 @@ function setup(mode: Mode): Harness {
       },
     }),
   }
-  registerTuiCommandsWithDirectSeams(runner)
+  registerTuiCommands(runner)
   const skill = runner.clientCommands.get('skill')
   const reloadCommand = runner.clientCommands.get('reload-client')
   assert.ok(skill !== undefined, '/skill registered')

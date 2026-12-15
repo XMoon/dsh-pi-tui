@@ -275,7 +275,7 @@ a generic command failure.
   stale owner as a frozen transition.
 - The [submission runtime](../../src/app/submission/runtime.ts) owns write
   outcome classification and draft/queue/card settlement. The caller workflow
-  owns ordering, acknowledgements, local echo, dispatch and shell card lifetime.
+  owns ordering, acknowledgements, dispatch and shell card lifetime.
   All semantic writes enter through `SessionRuntime.withWriter`; writer-held
   handling belongs to the submission owner, not individual write sites.
 
@@ -426,16 +426,14 @@ and delete) remains a Host Inbox mutation under ordinary writer admission,
 independent of the submit FIFO. Consumed occurrences are no longer pending.
 
 A TUI-owned SESSIONLESS command (`/preset`, `/model`, `/settings`, ...) is
-routed by `liveAgent()`: with a live Agent it executes through the Session's
-command service, without one it executes locally and creates no Session. While
-an accepted navigation is unsettled, `liveAgent() === undefined` is a
-TRANSIENT fact, so the route is deferred until `SessionTransitionGate.whenSettled()`
-resolves and then decided against the settled surface. Running the line locally
-in that window would execute it against a surface the navigation is replacing,
-and a pure read such as `/preset status` has no command card to render its
-text — the user's command would silently disappear. A failed create still
-settles to a genuinely sessionless surface, so the local route remains the
-fallback.
+executed by the Client command registry and never creates a Session. While
+an accepted navigation is unsettled, the sessionless route is deferred until
+`SessionTransitionGate.whenSettled()` resolves and then decided against the
+settled surface. Running the line in that window would execute it against a
+surface the navigation is replacing, and a pure read such as `/preset status`
+has no command card to render its text — the user's command would silently
+disappear. A failed create still settles to a genuinely sessionless surface,
+so the sessionless route remains available.
 
 The observation window starts at the navigation's FIRST synchronous step, not
 at the gate: `/new` awaits its Workspace pre-selection before it may enter the
@@ -665,11 +663,11 @@ send. It was removed: its cost grew with the session history
 (`readFrom(id, 0)` parses the whole artifact), long submissions sat for
 seconds on a silent no-feedback UI, and its one-time force-through token
 invited exactly the double-write it existed to prevent. With the old guard
-gone, the single-writer boundary is the DSH `SessionWriteLease`, and the
-submit hot path performs ZERO persistence work (a runner-level test pins
-this: `test/app/submit-hot-path.vitest.ts`). The web surface and other
-pre-baseline TUIs are out of scope by design — they are not part of this
-project's ownership model.
+gone, the single-writer boundary is the DSH `SessionWriteLease`, and prompt
+admission performs no whole-history reread or consistency scan. Host
+acceptance/persistence and the normal currentness reads are not this guard.
+The web surface and other pre-baseline TUIs are out of scope by design — they
+are not part of this project's ownership model.
 
 ## Counting events in a session file (trap)
 

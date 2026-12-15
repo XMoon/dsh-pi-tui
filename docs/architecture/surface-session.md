@@ -160,9 +160,8 @@ is not a fallback. TSP keeps its own native Presenter over the same owner (see
   Host-owned allocation authority serializes the candidate choice with the
   official create, and an explicit `--session`/`-c`/`/resume` share keeps the
   Session's existing explicit-share contract instead of making it an automatic
-  candidate. Direct keeps its mandatory pre-generated fresh identity;
-  Browse/Close never creates. The Host candidate/occupancy authority and owner
-  dispositions are owned by
+  candidate. Browse/Close never creates. The Host candidate/occupancy authority
+  and owner dispositions are owned by
   [Host/Client workspace New](host-client.md#daemon-tui-main-view-occupancy) and
   [actual-id adoption](concurrency.md#actual-id-create-adoption-and-exact-binding-reuse).
 - **The cursor is ONE typed row identity.** `> ` marks the selection; the current
@@ -247,11 +246,10 @@ is not a fallback. TSP keeps its own native Presenter over the same owner (see
   Folder (the existing Folder-New transaction owns that create). The sessionless
   first ordinary submit follows the same admission only after the submission
   owner restored the exact draft and its attachment references: it enters the
-  existing inline Host editor prefilled with the refused proposal; on Direct,
-  Verify only commits the next-create Workspace, while on Remote with no owner
-  chooser Verify activates a blank Session for that confirmed Workspace, and in
-  both cases the user must submit again to send the prompt (never
-  auto-resubmitted). `unavailable` (a disconnected or unreadable Host)
+  existing inline Host editor prefilled with the refused proposal; with no
+  owner chooser Verify activates a blank Session for that confirmed Workspace,
+  and the user must submit again to send the prompt (never auto-resubmitted).
+  `unavailable` (a disconnected or unreadable Host)
   and `superseded` (a newer generation or selection) never navigate, an unknown
   refusal code is never guessed into one, and no post-selection create failure,
   cancellation, teardown or dropped draft opens a chooser or replays the earlier
@@ -311,8 +309,6 @@ is not a fallback. TSP keeps its own native Presenter over the same owner (see
 - **An unprovable launch directory never degrades into a guess.** A failed,
   unavailable or revoked directory-object proof leaves the surface unselected;
   the user chooses through the SAME Browser/Add flow.
-  A Direct/sessionless surface keeps its historical launch-directory proposal —
-  there the process IS the Host.
 - **The first submit without a selection refuses before any Host write.** An
   unselected sessionless submit creates no Workspace and no Session, keeps the
   draft with the submission owner, states the missing Host workspace, and opens
@@ -479,17 +475,13 @@ is not a fallback. TSP keeps its own native Presenter over the same owner (see
   owns input; Browse/Search editor text keeps `p` as text.
   **Selected Rename edits the exact painted Session title.** The current
   Session reuses the existing `withWriter(scope)`
-  title admission. A non-current Direct target is supported only by borrowing
-  the exact Agent already owned by this application (the current or a parked
-  owner); cold Direct targets are refused with `Open this session before
-  renaming (Direct mode)` and are never implicitly opened, resumed or
-  migrated. Remote non-current targets use exactly one official
+  title admission. A non-current target uses exactly one official
   `tuiOperation` reference (`retain`/`ready`/exact opened binding/`rename`/
   `release`); `ready` alone is not open success. Archived, known
   migration-required, unknown-format, subagent and stale targets dispatch
   nothing. Admission mints ONE opaque original intent: Save must present that
-  same intent, never a re-resolved target, and the exact current scope, parked
-  Agent/Session, Remote binding/generation, active read panel and original
+  same intent, never a re-resolved target, and the exact current scope,
+  binding/generation, active read panel and original
   target/context are re-proved at dispatch and again after any busy
   repaint/`ready` wait. A same-id replacement, lost/changed target, revoked
   panel, changed format/archive or other genuine identity/ownership change is
@@ -522,10 +514,9 @@ is not a fallback. TSP keeps its own native Presenter over the same owner (see
   child that was published but failed its follow-up workspace attach or title
   adjustment keeps its exact id and is reported as that partial outcome —
   never as a zero-write refusal, a retry or a deleted/rolled-back child. A
-  Direct child owner stays in the existing parked-owner pool until an explicit
-  Open claims it; a Remote child is catalogued without retaining it. The
-  shared read owner performs at most one trailing authoritative roster refresh
-  after a published or unknown outcome.
+  published child is catalogued without retaining it until an explicit Open
+  claims it. The shared read owner performs at most one trailing authoritative
+  roster refresh after a published or unknown outcome.
   **Registered Folder Actions manage the Workspace registration, never its
   files or Sessions.** `F3` on a painted official Folder — in Browse and in the
   sessionless chooser, whose own Enter/Choose/expand primary stays untouched —
@@ -582,14 +573,11 @@ is not a fallback. TSP keeps its own native Presenter over the same owner (see
   never settled as cancelled. A confirmed Stop-and-Archive is a FINAL
   admission: it re-reads the exact current target at the later dispatch, so
   the earlier danger page's registry revision alone can never authorize a
-  stale stop. Direct keeps the exact restricted owner/handle/generation and
-  never auto-detaches, and its ACTUAL current-Session Archive action is
-  unavailable with the truthful
-  `Leave the current session before archiving (Direct mode)` notice; an
-  external archive paints one posture notice (`Archived · resolve draft`
-  otherwise `Archived · resolve`). Remote publishes the ordinary live→none
-  from the confirmed archive fact through the existing transition gate and
-  commit order: it freezes NEW writers and drains the writers already admitted
+  stale stop. An external archive paints one posture notice
+  (`Archived · resolve draft` otherwise `Archived · resolve`). The ordinary
+  live→none publication comes from the confirmed archive fact through the
+  existing transition gate and commit order: it freezes NEW writers and drains
+  the writers already admitted
   through the barrier, but does not wait for drafts, forwarded forms, pending
   queue state or an outer submission aggregate. The ordinary commit drops the
   outgoing renderer draft, commits an empty sessionless presentation (PiTUI

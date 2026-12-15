@@ -31,7 +31,6 @@ import type { Catalog } from '../../src/runtime/catalog-port.ts'
 import type { ConfigPort } from '../../src/runtime/config-port.ts'
 import type { HostFilePort } from '../../src/runtime/host-file-port.ts'
 import { wheelScrollLinesOf } from '../../src/domain/display/wheel-scroll.ts'
-import { registerTuiCommandsWithDirectSeams } from '../support/register-tui-commands.ts'
 import { settingsDirectPageConfig } from '../support/settings-direct-page-stubs.ts'
 import { confirmSettingsChoice, openSettingsRows, paintedSelectedRowCell, selectSettingsRow } from '../support/settings-workspace-navigation.ts'
 import { SettingsRegistry } from '../../src/extension/internal/settings-registry.ts'
@@ -105,16 +104,6 @@ function setupSettings(options: { wheelScrollLines?: string } = {}) {
   })
   startedApps.add(app)
   app.start()
-  const defs: { name: string; handler?: unknown }[] = []
-  ctx.provide('commands', {
-    register: (def: { name: string; handler?: unknown }): (() => void) => {
-      defs.push(def)
-      return () => {}
-    },
-    list: () => [],
-    find: () => undefined,
-    execute: async () => undefined,
-  } as never)
   ctx.provide('settings', { describe: () => [{ ns: 'pi-tui-preferences', user: {} }] } as never)
   // The fake document starts from the FULL default shape. When no
   // wheelScrollLines is passed, the field is OMITTED entirely — the exact
@@ -176,7 +165,6 @@ function setupSettings(options: { wheelScrollLines?: string } = {}) {
       web: { available: () => false },
       credentials: { available: () => false },
     }) as unknown as ConfigPort,
-    commandRegistry: undefined,
     clientCommands: createClientCommandRegistry(parseCommand),
     hostFile: { discover: async () => ({ kind: 'unavailable', reason: 'test' }), canonicalizeMentions: async (_scope: unknown, text: string) => text } as unknown as HostFilePort,
     hostShellCompletion: { pathAuthority: 'client', pathLiteralDialect: 'bash', complete: async () => ({ kind: 'ok', candidates: [] }) },
@@ -240,7 +228,7 @@ function setupSettings(options: { wheelScrollLines?: string } = {}) {
     extensions: { themes: new ThemeRegistry(), settings: new SettingsRegistry() } as never,
     exit: () => {},
   }
-  registerTuiCommandsWithDirectSeams(runner)
+  registerTuiCommands(runner)
   // The production surface runtime applies the persisted NEXT-mount step at
   // startup (`settings-runtime.ts`), so the live fact is not a blank default.
   app.setWheelScrollLines(wheelScrollLinesOf(options.wheelScrollLines))

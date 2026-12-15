@@ -566,7 +566,7 @@ test('a typed /deliverables reaches the panel through the REAL submission contro
     restoreStaleDraftIntoEditor: () => 'merged-verbatim' as const,
     consumeDraftAttachments: () => {},
     markDispatch: () => {},
-    beginLocalSubmission: () => {},
+    prepareSubmissionFeedback: () => {},
     settleLocalSubmission: () => {},
     settleSubmitAck: () => {},
     notify: (message: string) => { notices.push(message) },
@@ -615,8 +615,6 @@ test('a typed /deliverables reaches the panel through the REAL submission contro
     },
     submissionRuntime,
     command: command as never,
-    commandPlane: { available: () => false, execute: async () => undefined },
-    backendKind: 'remote',
     backend: {
       hostFile: { canonicalizeMentions: async (_scope: unknown, text: string) => text } as never,
       pendingInputReader: { snapshot: () => undefined },
@@ -626,7 +624,7 @@ test('a typed /deliverables reaches the panel through the REAL submission contro
     drafts: { images: draftImages, files: draftFiles },
     status: { sessionCwd: () => '/ws' },
     surface: { refreshPendingInput: () => {} },
-    history: { persist: () => {}, persistAfterSession: async (resolveSession, persist) => { persist?.(await resolveSession()) } },
+    submissionPresentation: { snapshot: () => undefined },
     viewer: { isViewing: () => false },
     extensions: {
       findContribution: () => undefined,
@@ -653,7 +651,7 @@ test('a typed /deliverables reaches the panel through the REAL submission contro
   const controller = createSubmissionController<AgentLike>(deps)
 
   app = new TuiApp(vt, {
-    onSubmit: (text, request, scopeToken) => { controller.submit(text, request, scopeToken) },
+    onSubmit: (text, request) => { controller.submit(text, request) },
     onExit: () => {},
   }, {
     deliveredFiles: {

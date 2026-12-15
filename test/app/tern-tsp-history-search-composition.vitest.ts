@@ -12,13 +12,10 @@
  * never by a pre-answered `isCurrent: () => true` boolean.
  *
  * EVIDENCE LEVEL: application-composed / SDK wire. The `SurfaceRuntime`, its
- * mount, the ownership core, the scope authority, the search source, the TSP
- * renderer and the SDK are PRODUCTION. STANDS-IN: the scripted tty, and the
- * submit sink below `events.onSubmit` is this composition's recorder — the
- * REAL `SubmissionController`, `DirectSessionWriter` and prompt-count witness
- * are `test/integration/tern-tsp-history-search-direct.test.ts`. Historical
- * real-client qualification is recorded in PR #566; new client claims require
- * an actual client run.
+ * mount, the ownership core, the scope authority, the TSP renderer and the SDK
+ * are production code; the search source is a narrow UI-seam stub and the
+ * scripted tty stands in for a physical client. The real Host accepted-history
+ * read and controller composition have their own integration witnesses.
  *
  * What THIS file owns and no other lane proves: the mount receives the SAME
  * search source the surface was given, the scope is captured exactly once per
@@ -30,8 +27,6 @@
 
 import assert from 'node:assert/strict'
 import { test } from 'vitest'
-import { mkdirSync, writeFileSync } from 'node:fs'
-import { dirname, join } from 'node:path'
 import { connect as sdkConnect } from '@stencil-hq/tern'
 import type { Session } from '@stencil-hq/tern'
 import { createSessionOwnershipCore } from '../../src/app/session/ownership-core.ts'
@@ -39,9 +34,7 @@ import { createSessionScopeAuthority } from '../../src/app/session/scope.ts'
 import { createSurfaceRuntime, type SurfaceRendererMount } from '../../src/app/surface/runtime.ts'
 import type { SurfaceEventRoutingSource } from '../../src/app/surface/event-routing.ts'
 import type { ComposerSubmitRequest } from '../../src/tui-app.ts'
-import { FileHistorySearchSource } from '../../src/client/history/search.ts'
-import type { HistorySearchPage, HistorySearchRequest } from '../../src/client/history/search.ts'
-import { historyFilePath } from '../../src/client/history/store.ts'
+import type { HistorySearchPage, HistorySearchRequest, HistorySearchResult, HistorySearchSource } from '../../src/client/history/search.ts'
 import { createPluginManagerWorkspacePanel } from '../../src/tui/plugin-manager/workspace.ts'
 import { mountTspRenderer, type TspRenderer } from '../../src/tui/tsp/session.ts'
 import { installTspPane, type TspPane } from '../support/tsp-terminal-fixture.ts'
@@ -69,6 +62,8 @@ interface ChainHarness {
   /** The real source object this composition handed to `surface.start`. */
   /** The object the surface forwarded to the mount (identity witness). */
   readonly boundSource: unknown
+  /** Add rows to the narrow in-memory search seam. */
+  addRows(rows: readonly StubRow[]): void
   /** Publishes a NEW owner through the REAL ownership core. */
   publishOwner(sessionId: string): void
   /** Parks the next read the seat issues; `releaseHeld` settles it late. */
@@ -87,14 +82,43 @@ interface ChainHarness {
   dispose(): Promise<void>
 }
 
-/** Three real v2 rows for one cwd, written through the store's own path. */
-function seedHistory(home: string, cwd: string, sessionId: string, rows: readonly string[]): string {
-  const file = historyFilePath(home, cwd)
-  mkdirSync(dirname(file), { recursive: true })
-  writeFileSync(file, `${rows.map((content, index) => JSON.stringify({
-    v: 2, content, cwd, ts: 1_700_000_000_000 + index, sessionId,
-  })).join('\n')}\n`)
-  return file
+/** One row of the narrow in-memory History search seam. */
+interface StubRow {
+  readonly content: string
+  readonly cwd: string
+  readonly sessionId: string
+  readonly ts: number
+}
+
+function stubRow(content: string, cwd: string, sessionId: string, ts: number): StubRow {
+  return { content, cwd, sessionId, ts }
+}
+
+function narrowSource(rows: readonly StubRow[]): HistorySearchSource {
+  return {
+    search: async (request: HistorySearchRequest): Promise<HistorySearchPage> => {
+      const results: HistorySearchResult[] = rows
+        .filter(candidate => request.scope === 'session'
+          ? request.sessionId !== undefined && candidate.sessionId === request.sessionId
+          : request.scope === 'current'
+            ? candidate.cwd === request.cwd
+            : true)
+        .filter(candidate => request.query === ''
+          || candidate.content.toLowerCase().includes(request.query.toLowerCase()))
+        .sort((left, right) => right.ts - left.ts || left.content.localeCompare(right.content))
+        .slice(0, request.limit)
+        .map((candidate, index) => ({
+          id: `${candidate.cwd}:${candidate.content}:${String(index)}`,
+          content: candidate.content,
+          cwd: candidate.cwd,
+          ts: candidate.ts,
+          sessionId: candidate.sessionId,
+          sourceFile: 'stub',
+          sourceByteOffset: index,
+        }))
+      return { results, exhausted: true }
+    },
+  }
 }
 
 async function mountChain(
@@ -109,7 +133,11 @@ async function mountChain(
     if (previousHome === undefined) delete process.env.DSH_HOME
     else process.env.DSH_HOME = previousHome
   })
-  seedHistory(home, home, sessionId0, ['alpha one prompt', 'beta two prompt about tern', 'gamma three prompt'])
+  const rows: StubRow[] = [
+    stubRow('alpha one prompt', home, sessionId0, 1_700_000_000_000),
+    stubRow('beta two prompt about tern', home, sessionId0, 1_700_000_000_001),
+    stubRow('gamma three prompt', home, sessionId0, 1_700_000_000_002),
+  ]
 
   const pane = installTspPane({ composerActions: true, historySearch: true })
   life.defer(() => pane.restore())
@@ -119,11 +147,11 @@ async function mountChain(
   let rendererOwned = false
   life.defer(async () => { if (!rendererOwned) await session.close() })
 
-  const source = new FileHistorySearchSource({ dshHome: home })
+  const source = narrowSource(rows)
   const requests: HistorySearchRequest[] = []
   let hold = false
   let release: ((page: HistorySearchPage) => void) | undefined
-  const heldSource = {
+  const heldSource: HistorySearchSource = {
     search(request: HistorySearchRequest): Promise<HistorySearchPage> {
       requests.push(request)
       if (hold) return new Promise(resolve => { release = resolve })
@@ -196,7 +224,6 @@ async function mountChain(
     queueTextOf: () => '', exitView: () => {}, refreshStatusCheap: () => {}, refreshStatusAndWelcome: () => {},
     refreshWorkspaceFacts: () => {}, applyGoalChange: () => {}, sessionTitleOf: () => undefined,
     extendLoadedHistory: () => false, settleLocalSubmitAck: () => {}, markSubmitLatency: () => {},
-    observeDurableSubmission: () => {}, observeDirectPendingSubmissionEvent: () => false, markContextDirty: () => {}, refreshContextMeasurement: () => {},
     currentWorkingFromLog: () => false, flushTurn: () => {}, registeredAgentIs: () => false,
     isCurrentOwnerAgent: () => false, viewedChildAgent: () => undefined, setViewedChildAgent: () => {},
     setViewedQueueAgent: () => {}, agentForSession: () => undefined,
@@ -263,6 +290,7 @@ async function mountChain(
     copies,
     submits,
     boundSource: heldSource,
+    addRows(added) { rows.push(...added) },
     publishOwner(sessionId) {
       // The synchronous publication seam itself: a NEW owner object under the
       // id. `setCurrentOwner` bumps the generation the older capture pinned,
@@ -414,24 +442,21 @@ test('one mount forwards the real source and one captured scope per open through
   assert.equal(h.captures.count, 2)
 })
 
-test('Session scope searches this session across cwd files; Restore never submits and Directory stays single-file', async (t) => {
+test('Session scope searches this session across directories; Restore never submits and Directory stays single-directory', async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
   const h = await mountChain(life, 'ses_a')
   {
-    const home = process.env.DSH_HOME!
     // Read ONLY the history card's own nodes: the Composer is visible above the
     // card and legitimately keeps the restored draft text.
     const cardTexts = (): string[] => wireNodes(h.pane)
       .filter(node => String(node.p.role ?? '').startsWith('dsh.history.'))
       .flatMap(node => typeof node.p.text === 'string' && node.p.text !== '' ? [node.p.text] : [])
-    // The SAME session also submitted from another working directory (its own
-    // FILE), together with a different session's row in that file.
-    const oldFile = historyFilePath(home, '/old-workspace')
-    mkdirSync(dirname(oldFile), { recursive: true })
-    writeFileSync(oldFile, [
-      JSON.stringify({ v: 2, content: 'cross cwd prompt from ses_a', cwd: '/old-workspace', ts: 1_700_000_000_900, sessionId: 'ses_a' }),
-      JSON.stringify({ v: 2, content: 'distractor from ses_b', cwd: '/old-workspace', ts: 1_700_000_000_950, sessionId: 'ses_b' }),
-    ].join('\n') + '\n', { mode: 0o600 })
+    // The SAME session also submitted from another working directory,
+    // together with a different session's row in that directory.
+    h.addRows([
+      stubRow('cross cwd prompt from ses_a', '/old-workspace', 'ses_a', 1_700_000_000_900),
+      stubRow('distractor from ses_b', '/old-workspace', 'ses_b', 1_700_000_000_950),
+    ])
     h.type(CTRL_R)
     await waitUntil('the card opened', () => h.cardPainted())
     await waitUntil('all four session rows painted', () => cardTexts().some(text => text.startsWith('Results · 4 shown')))

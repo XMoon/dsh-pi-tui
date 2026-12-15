@@ -226,8 +226,8 @@ anything else (a started turn, an unknown read, a
    viewed child, the hydration window)                -> hidden
 ```
 
-- The one blank authority is `SessionReader.blank` (Direct: the official
-  turn-boundary projection; Remote: the official Client session-summary bit).
+- The one blank authority is `SessionReader.blank` (the official Client
+  session-summary bit).
   An unknown read is never inferred from the rendered window, a row count or a
   running state, and the bounded display window is never the history: a fold
   that already carries a turn vetoes the empty state, while an empty window
@@ -318,8 +318,7 @@ existing native Main to the card that owns the hit.
   opaque source token it returns is a per-fold identity, so a same-id cold
   rehydration is a NEW source and every older snapshot, resolution and
   currentness check is refused.
-- **Coverage is the officially committed fact.** A Direct surface owns a
-  complete log and labels itself `Entire`. A Remote surface starts at the
+- **Coverage is the officially committed fact.** A surface starts at the
   loaded history its authorized Reader delivered, and only an acknowledged
   official hydrate/refold may widen it to `Older not searched`; a match count
   never widens it and another subject's `hasMore` is never lent to a new one.

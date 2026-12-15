@@ -31,13 +31,9 @@ import { readTspBlobMessages, type ObservedTspBlob } from '../support/tsp-blob-w
 import type { ImageAttachmentRefLike } from '../../src/domain/media/types.ts'
 import { svgContentBlocks, svgFactFromArgs } from '../../src/domain/visual/svg.ts'
 import { testLifecycle } from '../support/temp-lifecycle.ts'
-import { createInputHistory } from '../../src/app/surface/input-history.ts'
 import type { SurfaceDisplaySeam } from '../../src/app/surface/display-seam.ts'
-import type { HistoryScopeSettlement } from '../../src/client/history/recall-scope.ts'
-import { historyFilePath, loadHistoryRecords } from '../../src/client/history/store.ts'
 import { createDiag } from '../../src/runtime/process/diagnostics.ts'
 import { waitUntil } from '../support/tsp-runner-harness.ts'
-import { createInputMemoryRecall, type InputMemoryRecall } from '../../src/client/history/memory-recall.ts'
 
 import {
   SESSION_ID,

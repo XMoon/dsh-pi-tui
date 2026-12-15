@@ -66,11 +66,9 @@ export function pituiDisplaySeam(app: TuiApp): SurfaceDisplaySeam {
       // text always comes back to the user (steer.vitest.ts's restore family).
       return true
     },
-    resetInputHistory: (entries, owner, writeIds) => app.resetInputHistory(entries, owner, writeIds),
     beginInputHistoryScope: owner => app.beginInputHistoryScope(owner),
     reseedInputRecall: () => app.reseedInputRecall(),
     resetInputRecallScope: () => app.resetInputRecallScope(),
-    settleScopeInput: settlement => app.settleScopeInput(settlement),
     setSearchResult: (index, count) => app.setSearchResult(index, count),
     notify: (text, kind) => app.notify(text, kind),
     setDockNotice(notice) {

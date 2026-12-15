@@ -30,7 +30,6 @@ import { DraftImageStore } from '../../src/client/media/image/draft-store.ts'
 import { testLifecycle } from '../support/temp-lifecycle.ts'
 import { VirtualTerminal } from '../support/virtual-terminal.ts'
 import { sessionScopeFacts } from '../support/session-scope-facts.ts'
-import { registerTuiCommandsWithDirectSeams } from '../support/register-tui-commands.ts'
 import type { SessionMarkdownPort } from '../../src/runtime/session-markdown-port.ts'
 import { unconfiguredPolicyObservation, unconfiguredSessionPolicyPort } from '../support/session-policy-fake.ts'
 
@@ -117,8 +116,6 @@ function stubRunner(ctx: Context, app: TuiApp): TuiCommandRunner {
       skills: {
         standing: async () => ({ catalog: { skills: [], complete: true } }),
         listHumanSkills: async () => undefined,
-        resolveSkill: async () => ({ kind: 'unavailable' as const }),
-        hostLoadsSkillBody: () => false,
         onSkillsChange: () => () => {},
       },
     },
@@ -257,19 +254,7 @@ function stubRunner(ctx: Context, app: TuiApp): TuiCommandRunner {
     },
     hostFile: { listReferences: async () => ({ kind: 'unavailable' as const, reason: 'no workspace' }), resolveReference: async () => ({ kind: 'unavailable' as const, reason: 'no workspace' }), canonicalizeMentions: async (_scope: unknown, text: string) => text },
     hostShellCompletion: { pathAuthority: 'client', pathLiteralDialect: 'bash', complete: async () => ({ kind: 'ok', candidates: [] }) },
-    commandRegistry: undefined,
-    clientCommands: (() => {
-      const base = createClientCommandRegistry(parseCommand)
-      const cmdSvc = ctx.get('commands') as { register?: (d: unknown) => () => void } | undefined
-      return {
-        ...base,
-        register: (def: Parameters<typeof base.register>[0]) => {
-          const d1 = base.register(def)
-          const d2 = cmdSvc?.register?.(def)
-          return () => { d2?.(); d1() }
-        },
-      }
-    })(),
+    clientCommands: createClientCommandRegistry(parseCommand),
     requestExit: () => {},
     cwd: '/ws',
     sessionCwd: () => '/ws',
@@ -311,79 +296,54 @@ function stubRunner(ctx: Context, app: TuiApp): TuiCommandRunner {
   }
 }
 
-/** A fake commands service recording the registered definitions. */
-function fakeCommands() {
-  const defs: { name: string; handler?: unknown }[] = []
-  return {
-    defs,
-    service: {
-      register: (def: { name: string; handler?: unknown }): (() => void) => {
-        defs.push(def)
-        return () => {
-          const index = defs.indexOf(def)
-          if (index !== -1) defs.splice(index, 1)
-        }
-      },
-      list: () => defs.map(({ name }) => ({ name, description: '' })),
-      execute: async () => undefined,
-    },
-  }
-}
-
 // ── 23.1 command grammar ──────────────────────────────────────────────────
 
 test('/export accepts no arguments: bare and whitespace-only succeed, any argument errors', () => {
   const ctx = new Context()
-  const commands = fakeCommands()
-  ctx.provide('commands', commands.service as never)
   const vt = new VirtualTerminal(100, 24)
   const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {}, onCancel: () => {} })
   startedApps.add(app)
-  registerTuiCommandsWithDirectSeams(stubRunner(ctx, app))
-  const defs = commands.defs
+  const runner = stubRunner(ctx, app)
+  registerTuiCommands(runner)
 
-  const bare = awaitHandler(defs, 'export', '')
+  const bare = awaitHandler(runner.clientCommands, 'export', '')
   assert.equal(bare.kind, 'success')
   assert.equal(bare.text, 'Session log download requested.')
 
-  const whitespace = awaitHandler(defs, 'export', '   ')
+  const whitespace = awaitHandler(runner.clientCommands, 'export', '   ')
   assert.equal(whitespace.kind, 'success')
 
-  const md = awaitHandler(defs, 'export', 'md')
+  const md = awaitHandler(runner.clientCommands, 'export', 'md')
   assert.equal(md.kind, 'error')
 
-  const path = awaitHandler(defs, 'export', './foo.zip')
+  const path = awaitHandler(runner.clientCommands, 'export', './foo.zip')
   assert.equal(path.kind, 'error')
 })
 
 test('/transcript accepts no arguments: bare and whitespace-only succeed, any argument errors', () => {
   const ctx = new Context()
-  const commands = fakeCommands()
-  ctx.provide('commands', commands.service as never)
   const vt = new VirtualTerminal(100, 24)
   const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {}, onCancel: () => {} })
   startedApps.add(app)
-  registerTuiCommandsWithDirectSeams(stubRunner(ctx, app))
-  const defs = commands.defs
+  const runner = stubRunner(ctx, app)
+  registerTuiCommands(runner)
 
   // A mounted PiTui app is the real save-dialog capability; the refused
   // app-less renderer branch is locked separately below, and the mounted
   // Remote success path by the L6 Remote suite.
-  const bare = awaitHandler(defs, 'transcript', '')
+  const bare = awaitHandler(runner.clientCommands, 'transcript', '')
   assert.equal(bare.kind, 'success')
   assert.equal(bare.text, 'Transcript export requested.')
 
-  const whitespace = awaitHandler(defs, 'transcript', '   ')
+  const whitespace = awaitHandler(runner.clientCommands, 'transcript', '   ')
   assert.equal(whitespace.kind, 'success')
 
-  const path = awaitHandler(defs, 'transcript', 'foo.md')
+  const path = awaitHandler(runner.clientCommands, 'transcript', 'foo.md')
   assert.equal(path.kind, 'error')
 })
 
 test('/transcript refuses explicitly on a renderer without a mounted TuiApp (no post-success save can start)', () => {
   const ctx = new Context()
-  const commands = fakeCommands()
-  ctx.provide('commands', commands.service as never)
   const vt = new VirtualTerminal(100, 24)
   const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {}, onCancel: () => {} })
   startedApps.add(app)
@@ -395,8 +355,8 @@ test('/transcript refuses explicitly on a renderer without a mounted TuiApp (no 
     ...stubRunner(ctx, app),
     app: undefined,
   }
-  registerTuiCommandsWithDirectSeams(runner)
-  const refused = awaitHandler(commands.defs, 'transcript', '')
+  registerTuiCommands(runner)
+  const refused = awaitHandler(runner.clientCommands, 'transcript', '')
   assert.equal(refused.kind, 'error')
   assert.equal(refused.text, 'transcript file save is unavailable on this renderer')
 })
@@ -404,13 +364,13 @@ test('/transcript refuses explicitly on a renderer without a mounted TuiApp (no 
 // The grammar handlers are synchronous acknowledgements; the helper keeps
 // the async shape for parity with the other handler invocations.
 function awaitHandler(
-  defs: { name: string; handler?: unknown }[],
+  clientCommands: ReturnType<typeof createClientCommandRegistry>,
   name: string,
   rawInput: string,
 ): { kind: string; text?: string } {
-  const def = defs.find(candidate => candidate.name === name)
+  const def = clientCommands.get(name)
   assert.ok(def?.handler !== undefined, `command /${name} must be registered`)
-  const result = (def.handler as (invocation: { rawInput: string }) => { kind: string; text?: string })({ rawInput })
+  const result = (def.handler as unknown as (invocation: { rawInput: string }) => { kind: string; text?: string })({ rawInput })
   return result
 }
 

@@ -250,12 +250,12 @@ export function createRemotePresentationSource(
       generation,
     ),
     // PR4 §D1: the branch-specific command authority read, assembled from the
-    // SAME wire faces (the generated commands/skills namespaces + the ONE
-    // Connection generation) — never a second graph.
+    // SAME wire face (the generated commands namespace + the ONE Connection
+    // generation) — never a second graph.
     commandSource: createRemoteCommandSource({
-      // The generated namespaces (commands/skills) exist because the Client
-      // runtime mounted their /remote contributions; the structural source
-      // face is the same one remote-official-contract.test.ts proves.
+      // The generated commands namespace exists because the Client runtime
+      // mounted its /remote contribution; the structural source face is the
+      // same one remote-official-contract.test.ts proves.
       authority: client.remote,
       generation,
       // §16: the SAME shared sessions service is the exact-binding fence

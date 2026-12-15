@@ -52,7 +52,6 @@ import {
 } from '../transcript/workflow-disclosure.ts'
 import type { WorkflowMemberView, WorkflowRunId, WorkflowRunStatus } from '../../domain/transcript/workflow-projection.ts'
 import { TSP_WORKFLOW_BROWSE_ACTION } from './workflow-actions.ts'
-import { createHistoryRecallScope } from '../../client/history/recall-scope.ts'
 import type { InputMemoryRecall } from '../../client/history/memory-recall.ts'
 import type {
   DisplayDockNotice,
@@ -295,13 +294,8 @@ export interface TspInputHandlers {
    * (so a synchronous failure restoration merges into the empty/current
    * draft), and never applies a stale pre-callback snapshot afterwards.
    *
-   * TSP I-A: `scopeToken` is the OCCURRENCE this mount's recall kernel
-   * assigned to the accepted input (see `historyRecall`), forwarded verbatim
-   * into the SAME existing submission entry so the write owner settles exactly
-   * that occurrence. It is `undefined` when the recall refused the input — the
-   * submission itself is unaffected and still runs its original path.
    */
-  submit(text: string, request: ComposerSubmitRequest, scopeToken?: number): void
+  submit(text: string, request: ComposerSubmitRequest): void
   /**
    * PR2: the SYNCHRONOUS submit admission shared with the application. The
    * renderer calls it BEFORE any composer mutation: `'held'` means the
@@ -482,10 +476,8 @@ export interface TspRendererOptions {
    */
   readonly queueOpenKeys?: () => readonly string[]
   /**
-   * Feature History PR2-A: the Split/Daemon Client root's process-lifetime
-   * input-recall memory. When present the composer's ↑/↓ reads THAT snapshot
-   * and this mount creates no scope kernel; absent (Direct) keeps the existing
-   * mount-private kernel unchanged.
+   * The Client root's process-lifetime input-recall memory. The composer's
+   * ↑/↓ reads that snapshot; a mount without it owns no recall authority.
    */
   readonly inputRecall?: InputMemoryRecall
   /**
@@ -657,8 +649,6 @@ export interface TspRenderer extends TspInputBinding {
    * callers awaiting it can safely touch the terminal afterwards.
    */
   readonly dispose: () => Promise<void>
-  /** Headless witness of this mount's Direct recall kernel settlement facts. */
-  scopeFactCountForTest(): number
 }
 
 /**
@@ -950,29 +940,13 @@ export function mountTspRenderer(session: Session, options: TspRendererOptions):
   /** The application's pending-submit fact, surfaced as a dock line. */
   let pendingSubmit: SubmitPendingDetail | undefined
   /**
-   * TSP I-A: the ONE Client-local input-recall kernel of THIS mount (see
-   * `src/client/history/recall-scope.ts`). It is mount-private, never a module
-   * global: the recall projection, the OPEN scope's occurrences, the write
-   * owner's settlements and the hydration reseed reconcile all live here, and
-   * the mount's Enter/Send occurrences are tokened from it. It holds no
-   * persistence, no Session identity, no timer and no subscription — the row
-   * owner (`InputHistory.persist`) and the publication authority
-   * (`SessionRuntime`) stay where they are and only REPORT into this kernel
-   * through the existing display seam. I-A added no visible recall surface;
-   * TSP I-B made the composer's ↑/↓ read exactly this projection — the composer
-   * owns only the short-lived browse position and the draft it replaced.
-   * Feature History PR2-A: absent when the Split Client injected its process
-   * memory — that backend has no leased occurrences, settlements or reseeds to
-   * reconcile, so it owns no kernel at all.
+   * The injected Client-root recall memory's newest-first projection. The
+   * process memory is the owner across mounts (a same-PID HMR replacement
+   * reads the SAME object); the composer owns only the short-lived browse
+   * position and the draft it replaced. A mount without injected memory owns
+   * no recall authority and projects an empty list.
    */
-  const historyRecall = options.inputRecall === undefined ? createHistoryRecallScope() : undefined
-  /**
-   * Feature History PR2-A: the SELECTED recall authority's newest-first
-   * projection. The Split Client's process memory is the owner across mounts
-   * (a same-PID HMR replacement reads the SAME object); Direct keeps this
-   * mount's kernel. Exactly one of the two exists.
-   */
-  const recallSnapshot = (): readonly string[] => options.inputRecall?.snapshot() ?? historyRecall!.snapshot()
+  const recallSnapshot = (): readonly string[] => options.inputRecall?.snapshot() ?? []
   /**
    * PR2: the live submission attempt freezing the composer, or undefined.
    * Set ONLY by the application's `holdSubmission` (through the composer
@@ -4482,32 +4456,12 @@ export function mountTspRenderer(session: Session, options: TspRendererOptions):
       // composer — the stale-settle sites skip the merge and notify instead.
       return false
     },
-    resetInputHistory(entries, owner, writeIds) {
-      // TSP I-A: a real kernel commit, NOT the old no-op. This records the
-      // reseed/reconcile into THIS mount's recall projection only: no render,
-      // no draft/caret touch, no seat or Focus change, no second read of the
-      // history file.
-      // This is a PROJECTION replace, not a scope publication: `beginInputHistoryScope`
-      // (the owner publication seam) is what retires an outgoing owner's
-      // completion/search seats. Since the cold cross-cwd seed is committed
-      // ASYNCHRONOUSLY after hydration, the user may already have opened the
-      // NEW owner's search card or completion list; this reseed must not tear
-      // either down. Only the editor's positional recall browse is invalidated,
-      // because its indices point at the replaced projection. Pure state.
-      if (disposed) return
-      // Feature History PR2-A: the Split Client has no scoped kernel to reseed
-      // and no external recall import entry — the process memory is written by
-      // real admitted inputs alone. The composer seat stays untouched.
-      if (historyRecall === undefined) return
-      composer.reseatRecallAfterReseed()
-      historyRecall.reset(entries, owner, writeIds)
-    },
     reseedInputRecall() {
       // The application's root recall memory already committed the merged
       // projection; reseat only the composer's local browse indices (the live
       // `entries` getter reads the same authority on demand). Pure state.
       if (disposed) return
-      if (historyRecall === undefined) composer.reseatRecallAfterReseed()
+      composer.reseatRecallAfterReseed()
     },
     resetInputRecallScope() {
       // A real carrier/Session scope change invalidates the composer's
@@ -4516,33 +4470,14 @@ export function mountTspRenderer(session: Session, options: TspRendererOptions):
       if (disposed) return
       composer.invalidateRecallNavigation()
     },
-    beginInputHistoryScope(owner) {
-      // TSP I-A: the formal Session publication the application already owns.
-      // Pure kernel state; nothing here is inferred from a received Session id.
-      // TSP I-B: the same synchronous commit retires the open browse, so a
-      // browse of Session A can never return A's draft under Session B.
+    beginInputHistoryScope() {
+      // The formal Session publication the application already owns: retire
+      // the open browse, the completion browse and the History card before any
+      // older subject's state could return under the incoming one.
       if (disposed) return
       composer.invalidateRecallNavigation()
-      // TSP I-C: a newly published Owner also ends the completion browse (the
-      // scope its candidates were resolved under is the outgoing one).
       completion.retire()
-      // TSP I-E: a newly published Owner retires the card before any older
-      // subject's rows could be restored into the incoming one.
       historySearch?.retire()
-      // Feature History PR2-A: the process memory is NOT a Session scope, so a
-      // publication keeps the same list — only the browse positions above die.
-      historyRecall?.begin(owner)
-    },
-    settleScopeInput(settlement) {
-      // TSP I-A: the row owner's synchronous append/skip report, in append
-      // order. Kernel state only — a settlement never re-renders or re-seats.
-      // TSP I-B: and it never retires an open browse either: what the user is
-      // reading is the projection of the moment, and a settlement only updates
-      // the ledger the NEXT reseed reconciles with.
-      if (disposed) return
-      // Feature History PR2-A: the Split Client writer reports no occurrence
-      // into a process memory (there is no scope ledger to reconcile).
-      historyRecall?.settle(settlement)
     },
     setSearchResult() {
       // Search chrome is PiTui-only (input-gated); nothing to present.
@@ -4910,16 +4845,13 @@ export function mountTspRenderer(session: Session, options: TspRendererOptions):
     // would advertise a submission that cannot run. The submission itself
     // still takes its ORIGINAL path either way.
     const eligible = !serializedDraft.startsWith('!') && handlers.shouldRememberInput(serializedDraft)
-    let scopeToken: number | undefined
     if (eligible) {
-      // Feature History PR2-A: the Split Client's process memory has no leased
-      // occurrence to settle later — the accepted legacy gesture is committed
-      // here, once, and carries no token into the write owner.
-      if (options.inputRecall === undefined) scopeToken = historyRecall!.rememberAccepted(serializedDraft)
-      else options.inputRecall.remember(serializedDraft)
+      // The accepted legacy gesture is committed to the injected process
+      // memory here, once; no occurrence token enters the submission boundary.
+      options.inputRecall?.remember(serializedDraft)
     }
     composer.setDraft('')
-    handlers.submit(serializedDraft, gesture, scopeToken)
+    handlers.submit(serializedDraft, gesture)
   }
 
   /**
@@ -6387,8 +6319,7 @@ export function mountTspRenderer(session: Session, options: TspRendererOptions):
         // Feature History PR2-A: the Split Client's process memory is committed
         // in this same accepted stack — exactly once, never on refusal/unknown.
         if (hold.remember) {
-          if (options.inputRecall === undefined) historyRecall!.rememberAccepted(hold.text)
-          else options.inputRecall.remember(hold.text, officialRequestId)
+          options.inputRecall?.remember(hold.text, officialRequestId)
         } else if (hostAccepted && options.inputRecall !== undefined) {
           composer.reseatRecallAfterReseed()
         }
@@ -6538,11 +6469,6 @@ export function mountTspRenderer(session: Session, options: TspRendererOptions):
         dock.footerNotices = footerNotices
         render()
       }
-    },
-    // The Split Client recall memory has no Direct scope facts to report.
-    scopeFactCountForTest: () => {
-      if (historyRecall === undefined) throw new Error('the Split Client recall memory has no Direct scope facts to report')
-      return historyRecall.scopeFactCountForTest()
     },
     installCommandCompletions: (installation) => {
       // A disposed mount installs nothing and never re-acquires anything: the

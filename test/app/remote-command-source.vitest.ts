@@ -15,7 +15,6 @@ test('the transport admission pins exact Connection and same-id binding; generat
   const source = createRemoteCommandSource({
     authority: {
       commands: { list: async () => ({ ok: true, value: [] }) },
-      skills: { list: async () => ({ ok: true, value: { skills: [] } }) },
     },
     generation: generation.source,
     bindings: { binding: () => binding },
@@ -53,7 +52,6 @@ test('a live catalog read retains last-good failed fields, adopts successful fie
           ? { ok: false, error: new Error('commands/list exploded') }
           : { ok: true, value: [{ name: command, description: command }] },
       },
-      skills: { list: async () => ({ ok: true, value: { skills: [] } }) },
     },
     generation: generation.source,
     bindings: { binding: () => binding },
@@ -118,7 +116,6 @@ test('catalog composition refuses an old binding when the other provider settles
   const source = createRemoteCommandSource({
     authority: {
       commands: { list: async () => { commandsReached.resolve(); return { ok: true, value: [{ name: 'old', description: 'old' }] } } },
-      skills: { list: async () => ({ ok: true, value: { skills: [] } }) },
     },
     generation: generation.source,
     bindings: { binding: () => binding },

@@ -35,13 +35,12 @@ import { test, afterEach } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { parseCommand } from '@deepseek-ai/dsh-commands'
 import { visibleWidth } from '@xmoon76/pi-tui'
-import type { TuiCommandRunner } from '../../src/commands.ts'
+import { registerTuiCommands, type TuiCommandRunner } from '../../src/commands.ts'
 import { TuiApp } from '../../src/tui-app.ts'
 import { createClientCommandRegistry } from '../../src/app/command/client-command-registry.ts'
 import { createDiag } from '../../src/runtime/process/diagnostics.ts'
 import { currentPalette, setTheme } from '../../src/tui/theme/runtime.ts'
 import type { TuiSettingsDoc, WebProviderSettings } from '../../src/runtime/config-port.ts'
-import { registerTuiCommandsWithDirectSeams } from '../support/register-tui-commands.ts'
 import { waitForFrame } from '../support/frame-wait.ts'
 import { VirtualTerminal } from '../support/virtual-terminal.ts'
 import { settingsDirectPageConfig } from '../support/settings-direct-page-stubs.ts'
@@ -145,14 +144,7 @@ function setup(options: {
     options.iconStyle === undefined ? undefined : { iconStyle: options.iconStyle })
   app.start()
   startedApps.add(app)
-  const defs: { name: string; handler?: unknown }[] = []
-  const commands = {
-    register: (definition: { name: string; handler?: unknown }) => { defs.push(definition); return () => {} },
-    list: () => [],
-    find: () => undefined,
-    execute: async () => undefined,
-  }
-  const bumpAuthority = (ns: 'web' | 'api'): void => {
+    const bumpAuthority = (ns: 'web' | 'api'): void => {
     const authority = store.web.authority
     store.web.authority = ns === 'web'
       ? { ...authority, webRevision: authority.webRevision + 1 }
@@ -169,7 +161,6 @@ function setup(options: {
     return { kind: 'accepted' }
   }
   const ctx = new Context()
-  ctx.provide('commands', commands as never)
   const base: Record<string, unknown> = {
     ctx,
     app,
@@ -177,7 +168,6 @@ function setup(options: {
     cwd: '/ws',
     sessionCwd: () => '/ws',
     signal: new AbortController().signal,
-    commandRegistry: commands,
     clientCommands: createClientCommandRegistry(parseCommand),
     recordExtensionError: () => {},
     clearExtensionError: () => {},
@@ -191,7 +181,6 @@ function setup(options: {
     forceContextMeasurementResult: () => ({ value: undefined, observation: 'unavailable' as const }),
     backendKind: 'direct' as const,
     subscribeSessionScopeInvalidation: () => () => {},
-    listScopedCommands: () => [],
     displayPreset: () => app.displayPreset(),
     setDisplayPreset: () => ({ kind: 'unchanged' }),
     refreshStatus: () => {},
@@ -331,9 +320,9 @@ function setup(options: {
   const runner = new Proxy(base, {
     get: (target, property) => property in target ? target[property as string] : () => undefined,
   }) as unknown as TuiCommandRunner
-  registerTuiCommandsWithDirectSeams(runner)
+  registerTuiCommands(runner)
   const invoke = (name = 'settings'): unknown => {
-    const definition = defs.find(candidate => candidate.name === name)
+    const definition = runner.clientCommands.get(name)
     assert.ok(definition?.handler !== undefined, `/${name} must be registered`)
     return (definition.handler as (invocation: { rawInput: string }) => unknown)({ rawInput: '' })
   }

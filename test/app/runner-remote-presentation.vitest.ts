@@ -57,8 +57,9 @@
 import assert from 'node:assert/strict'
 import { test, vi } from 'vitest'
 import { spawn } from 'node:child_process'
-import { readFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { mkdirSync, readFileSync, realpathSync } from 'node:fs'
+import { createRequire } from 'node:module'
+import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { isDeepStrictEqual } from 'node:util'
 import { HostConnectionService } from '@deepseek-ai/dsh-client-connection'
@@ -68,8 +69,10 @@ import { TuiApp } from '../../src/tui-app.ts'
 import { PI_TUI_EXTENSIONS_SERVICE } from '../../src/extensions.ts'
 import { mountBackendStartupPlane } from '../support/backend-startup-plane.ts'
 import type { ClientReloadRequestResult } from '../../src/app/application-runtime.ts'
+import type { LaunchWorkspaceVerdict } from '../../src/app/remote-process/local-workspace-equivalence.ts'
 import type { ScheduleCatalogEntry } from '../../src/runtime/schedule-port.ts'
 import { SessionTransitionGate } from '../../src/app/session/transition-gate.ts'
+import { SESSION_WRITER_HELD_GUIDANCE } from '../../src/runtime/remote/write-failure.ts'
 import { waitFor } from '../support/remote-application-fixture.ts'
 import { testLifecycle, type TestLifecycle } from '../support/temp-lifecycle.ts'
 import { wireNodes } from '../support/tsp-picker-wire.ts'
@@ -106,6 +109,30 @@ function observeSharedFetch(
     }
   }
   life.defer(() => { HostConnectionService.prototype.createSharedFetchHandler = original })
+}
+
+/** A verified launch verdict whose Host Workspace proposal is intentionally
+ *  refused by the real Host registry (the path does not exist). */
+function refusedLaunchProof(path: string): LaunchWorkspaceVerdict {
+  return {
+    kind: 'verified',
+    launchCwd: path,
+    instanceId: 'in-process-fixture-host',
+    hostPid: process.pid,
+    device: '0',
+    inode: '0',
+    revalidate: async () => true,
+  }
+}
+
+async function stagedPngBytes(): Promise<Uint8Array> {
+  const require = createRequire(import.meta.url)
+  const storeDir = dirname(require.resolve('@deepseek-ai/dsh-attachment-local/package.json'))
+  const sharpPath = require.resolve('sharp', { paths: [storeDir] })
+  const sharp = require(sharpPath) as { (input: unknown): { png(): { toBuffer(): Promise<Buffer> } } }
+  return new Uint8Array(await sharp({
+    create: { width: 1, height: 1, channels: 3, background: '#c0ffee' },
+  }).png().toBuffer())
 }
 
 async function seedBlankWorkspaceSessions(
@@ -1483,6 +1510,11 @@ test('a REAL two-process writer-held Remote Session — prompt, /title and /pres
   const altPreset = 'm3-5-pr5-alt-preset'
   const promptText = 'a prompt against a held writer'
   const host = await mountRemotePresentationHost(life, hostPreset)
+  let selectModelCalls = 0
+  observeSharedFetch(life, async (pathname, response) => {
+    if (pathname.endsWith('/session/selectModel')) selectModelCalls += 1
+    return response
+  })
   // FAIL-CLOSED PRECONDITION: another process owns the kernel write lease.
   const holder = await startWriterHolder(life, host, heldId)
   // The runner resumes the EXTERNALLY persisted cold Session: the read/open is
@@ -1561,6 +1593,31 @@ test('a REAL two-process writer-held Remote Session — prompt, /title and /pres
     'the refused switch did not repaint the displayed Session preset')
   assert.equal(renderedPresetRow(), heldRenderedBefore,
     'the refused switch did not repaint the rendered welcome-card preset row')
+
+  // ---- E5: surviving model adapter against the SAME real holder ----------
+  const models = fixture.aggregate.selected.backend.catalog.models
+  await waitFor('the held Session retains its readable Client binding', () =>
+    fixture.aggregate.wire.client.sessions.binding(SessionId(heldId)) !== undefined, 20_000)
+  const heldBinding = fixture.aggregate.wire.client.sessions.binding(SessionId(heldId))!
+  const selectionFaceBefore = heldBinding.session.projections.faceOf('modelSelection').getSnapshot()
+  const selectionBefore = models.sessionSelection(heldId)
+  const durableBeforeModel = await readDurableEvents(host, heldId)
+  const modelOutcome = await models.selectSessionModel(heldId, { provider: 'smoke', model: 'smoke-alt' })
+  assert.equal(modelOutcome.ownership, 'current')
+  assert.equal(modelOutcome.outcome.kind, 'rejected',
+    `the held model selection must be refused: ${modelOutcome.ownership}/${modelOutcome.outcome.kind}`)
+  if (modelOutcome.outcome.kind === 'rejected') {
+    assert.equal(modelOutcome.outcome.error.code, 'session/writer-held')
+    assert.deepEqual(modelOutcome.outcome.error.details, { sessionId: heldId })
+    assert.equal(modelOutcome.outcome.error.message, SESSION_WRITER_HELD_GUIDANCE)
+  }
+  assert.equal(selectModelCalls, 1, 'the exact model refusal dispatches ONE Host call and never retries')
+  assert.deepEqual(models.sessionSelection(heldId), selectionBefore,
+    'the refused model switch must not change the displayed selection')
+  assert.deepEqual(heldBinding.session.projections.faceOf('modelSelection').getSnapshot(), selectionFaceBefore,
+    'the official modelSelection projection stays unchanged')
+  assert.deepEqual(await readDurableEvents(host, heldId), durableBeforeModel,
+    'the refused model switch appends no durable model/selection event')
 
   // ---- D4: explicit recovery positive control ----------------------------
   await holder.kill()
@@ -2895,4 +2952,386 @@ test('RBS-2 F4: normal AUTO launch whose create fails after workspace resolution
   assert.equal(hostSessions.list().length, 0, 'refused create leaves zero live Sessions')
   assert.equal(resolveCalls, 1, 'standing recovery reuses the verified Workspace without a second resolve RPC')
   assert.equal(standingCalls >= 1, true, 'standing skill catalog runs with the confirmed host-workspace id')
+})
+
+test('ordinary Remote fork cuts completed prefix with standalone title before queued future input and continues under the Host default model', { timeout: 90_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
+  const hostPreset = 'fork-boundary-host-preset'
+  const sourcePreset = 'fork-boundary-source-preset'
+  const sourceId = 'fork-boundary-source'
+  const historyTitle = 'Fork boundary title'
+  const futureInput = 'fork boundary queued future input'
+  const childPrompt = 'fork child independent continuation'
+  const host = await mountRemotePresentationHost(life, hostPreset)
+  const agent = await host.harness.create(
+    SessionId(sourceId),
+    { provider: 'smoke', model: 'smoke-alt' } as never,
+    { cwd: host.anchorDir },
+  )
+  const sourceSession = agent.session as unknown as {
+    append(type: string, data: unknown, options?: { surfaceOp?: 'append' }): void
+    snapshotEvents(): readonly { readonly type: string; readonly seq: number; readonly data?: unknown }[]
+  }
+  const registry = host.ctx.get('workspaceRegistry') as unknown as {
+    create(path: string): Promise<{ readonly path: string; attachSession(id: unknown): Promise<void> }>
+  }
+  const workspace = await registry.create(host.anchorDir)
+  await workspace.attachSession(SessionId(sourceId))
+  sourceSession.append('agent-preset/selected', { agentPreset: sourcePreset })
+  seedTurns(sourceSession as never, 1, 1, 'boundary')
+  sourceSession.append('session/title', {
+    title: historyTitle,
+    messageSeqs: [],
+    source: { kind: 'user' },
+  })
+  sourceSession.append('agent/inbox/spliced', {
+    target: 'next-turn',
+    start: 0,
+    inserted: [{
+      id: 'fork-boundary-future-message',
+      role: 'user',
+      content: [{ type: 'text', text: futureInput }],
+      source: { kind: 'user', rpcId: 'fork-boundary-future-rpc' },
+    }],
+  })
+  const sourceBeforeFork = sourceSession.snapshotEvents()
+  let forkCalls = 0
+  observeSharedFetch(life, async (pathname, response) => {
+    if (pathname.endsWith('/session/fork')) forkCalls += 1
+    return response
+  })
+  const fixture = await mountRemoteRunner(life, {
+    presetId: hostPreset,
+    host,
+    resumeSessionId: sourceId,
+    productionSerializer: true,
+    extraPresetIds: [sourcePreset],
+  })
+  const editor = mountedEditor(fixture)
+  await waitFor('the source Session displays its recorded preset', () =>
+    fixture.aggregate.presentation.sessionFacts.sessionStatus(sourceId)?.preset === sourcePreset, 20_000)
+  editor.setDraft('/fork')
+  editor.submitDraft()
+  let childId: string | undefined
+  await waitFor('the ordinary fork publishes one adopted child with the source preset', () => {
+    const children = host.ctx.sessions.list().filter(session => String(session.id) !== sourceId)
+    if (children.length !== 1) return false
+    childId = String(children[0]!.id)
+    return fixture.aggregate.wire.client.sessions.binding(SessionId(childId)) !== undefined
+      && fixture.vt.getViewport().join('\n').includes('boundary answer 1')
+  }, 20_000)
+  assert.ok(childId !== undefined, 'the ordinary fork publishes a real child Session id')
+  assert.equal(forkCalls, 1, 'the official fork dispatch happens exactly once')
+  assert.equal(host.ctx.sessions.list().length, 2, 'the fork adds exactly one child Session')
+  assert.deepEqual(sourceSession.snapshotEvents(), sourceBeforeFork, 'the fork leaves the source log unchanged')
+  const child = host.ctx.sessions.get(SessionId(childId)) as unknown as {
+    readonly header: { readonly isSeeded?: boolean; readonly parentSession?: unknown; readonly cwd?: string }
+    snapshotEvents(): readonly { readonly type: string; readonly seq: number; readonly data?: unknown }[]
+  }
+  assert.equal(child.header.isSeeded, true, 'the ordinary fork child is seeded')
+  assert.equal(child.header.parentSession, undefined, 'the ordinary fork child has no parent lineage')
+  assert.equal(child.header.cwd, workspace.path, 'the fork child keeps the source Workspace directory')
+  const childEvents = child.snapshotEvents()
+  const seedIndex = childEvents.findIndex(event =>
+    event.type === 'session/end-seed'
+    && (event.data as { readonly inherited?: unknown } | undefined)?.inherited === true)
+  assert.ok(seedIndex >= 0, 'the child carries the official inherited end-seed marker')
+  const inherited = childEvents.slice(0, seedIndex)
+  const titleEvent = inherited.find(event =>
+    event.type === 'session/title'
+    && (event.data as { readonly title?: unknown } | undefined)?.title === historyTitle)
+  assert.ok(titleEvent !== undefined, 'the inherited prefix includes the standalone durable title')
+  const lastTurnEnd = inherited.findLast(event => event.type === 'turn/end')
+  assert.ok(lastTurnEnd !== undefined && titleEvent.seq > lastTurnEnd.seq,
+    'the standalone title follows the completed turn in the inherited prefix')
+  assert.equal(JSON.stringify(childEvents).includes(futureInput), false,
+    'the inherited prefix excludes queued future input')
+  assert.equal(JSON.stringify(childEvents).includes('agent/inbox/spliced'), false,
+    'no queued inbox splice enters the child')
+  assert.equal(fixture.aggregate.presentation.sessionFacts.sessionStatus(childId)?.preset, sourcePreset,
+    'the child preserves the observed source preset')
+
+  editor.setDraft(childPrompt)
+  editor.submitDraft()
+  await waitFor('the child completes its independent continuation', () => {
+    const events = child.snapshotEvents()
+    return events.some(event => event.type === 'user/message' && JSON.stringify(event.data).includes(childPrompt))
+      && events.some(event => event.type === 'request/header')
+      && events.filter(event => event.type === 'assistant/message').length >= 2
+  }, 20_000)
+  const childAfter = child.snapshotEvents()
+  assert.equal(childAfter.filter(event =>
+    event.type === 'user/message' && JSON.stringify(event.data).includes(childPrompt)).length, 1,
+  'the child continuation is accepted exactly once')
+  assert.equal(childAfter.filter(event => event.type === 'request/header').length, 1,
+    'the child continuation issues one model request')
+  const requestHeader = childAfter.find(event => event.type === 'request/header')
+  const requestConfig = (requestHeader?.data as {
+    readonly header?: { readonly config?: { readonly provider?: string; readonly model?: string } }
+  } | undefined)?.header?.config
+  assert.deepEqual(
+    { provider: requestConfig?.provider, model: requestConfig?.model },
+    { provider: 'smoke', model: 'smoke' },
+    'the first child model request uses the current Host default, not the source agent options',
+  )
+  const continuationEvent = childAfter.find(event =>
+    event.type === 'user/message' && JSON.stringify(event.data).includes(childPrompt))
+  assert.ok(continuationEvent !== undefined && continuationEvent.seq > childEvents[seedIndex]!.seq,
+    'the child continuation follows the inherited seed marker')
+  assert.equal(hostEventTexts(host, sourceId, 'user/message')
+    .some(text => text.includes(childPrompt)), false,
+  'the child continuation never reaches the source Session')
+  assert.deepEqual(sourceSession.snapshotEvents(), sourceBeforeFork,
+    'the child continuation leaves the source log unchanged')
+})
+
+test('an attachment-bearing first-submit Workspace refusal keeps the exact placeholder and explicit Verify creates the blank before the deliberate Enter delivers the attachment once', { timeout: 120_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
+  const presetId = 'f25-attachment-first-submit-preset'
+  const refusedPath = `/dsh-pi-tui-f25-attachment-refused-${process.pid}-${Date.now()}`
+  const host = await mountRemotePresentationHost(life, presetId)
+  const validDir = join(host.workRoot, 'attachment-recovered-workspace')
+  mkdirSync(validDir)
+  const canonicalValidDir = realpathSync(validDir)
+  const prematureCalls: string[] = []
+  let observePremature = true
+  observeSharedFetch(life, async (pathname, response) => {
+    if (observePremature && (
+      pathname.endsWith('/piTuiSessionAllocation/allocate')
+      || pathname.endsWith('/session/prompt')
+      || pathname.endsWith('/session/uploadFileBinary')
+      || pathname.endsWith('/session/create')
+    )) prematureCalls.push(pathname)
+    return response
+  })
+  const fixture = await mountRemoteRunner(life, {
+    presetId,
+    host,
+    productionSerializer: true,
+    launchWorkspace: refusedLaunchProof(refusedPath),
+  })
+  const editor = mountedEditor(fixture)
+  const app = fixture.runnerApp() as unknown as {
+    getDraft(): string
+    setDraft(text: string): void
+    submitDraft(): void
+    draftImageStoreForTest?: import('../../src/client/media/image/draft-store.ts').DraftImageStore
+  }
+  const viewport = (): string => fixture.vt.getViewport().join('\n')
+  await waitFor('the launch Workspace refusal is visible before the first submit', () =>
+    viewport().includes('Host directory unavailable') && viewport().includes(refusedPath), 20_000)
+  assert.ok(app.draftImageStoreForTest !== undefined, 'the mounted app exposes its live image draft store')
+  const store = app.draftImageStoreForTest
+  const pngBytes = await stagedPngBytes()
+  const staged = store.add({
+    bytes: pngBytes,
+    mediaType: 'image/png',
+    width: 1,
+    height: 1,
+    name: 'f25-proof.png',
+  })
+  const promptText = `attachment first submit ${staged.placeholder}`
+  app.setDraft(promptText)
+  app.submitDraft()
+  await waitFor('the refused first submit opens the existing inline Workspace chooser with the refused Host path', () =>
+    viewport().includes('Host directory:') && viewport().includes(refusedPath), 20_000)
+  assert.equal(app.getDraft(), promptText, 'the exact attachment-bearing draft and placeholder survive the refusal')
+  const stagedAfterRefusal = store.values().find(entry => entry.placeholder === staged.placeholder)
+  assert.ok(stagedAfterRefusal !== undefined, 'the original staged image reference stays readable in the draft store')
+  assert.deepEqual(Buffer.from(stagedAfterRefusal.bytes).toString('hex'), Buffer.from(pngBytes).toString('hex'),
+    'the staged bytes remain the original attachment bytes')
+  assert.equal(stagedAfterRefusal.name, 'f25-proof.png')
+  assert.deepEqual(prematureCalls, [], 'the refused first submit dispatches zero create/prompt/upload')
+  assert.equal(host.ctx.sessions.list().length, 0, 'the refusal publishes zero Sessions')
+  observePremature = false
+  fixture.vt.sendInput('\x15')
+  await fixture.vt.waitForRender()
+  fixture.vt.sendInput(validDir)
+  await fixture.vt.waitForRender()
+  fixture.vt.sendInput('\r')
+  await waitFor('Verify creates the authoritative blank owner after the real Host resolution', () => {
+    const sessions = host.ctx.sessions.list()
+    return sessions.length === 1
+      && fixture.aggregate.wire.client.sessions.binding(SessionId(String(sessions[0]!.id))) !== undefined
+  }, 20_000)
+  const blankId = String(host.ctx.sessions.list()[0]!.id)
+  const blankSession = host.ctx.sessions.get(SessionId(blankId)) as unknown as {
+    readonly header: { readonly cwd?: string }
+    snapshotEvents(): readonly { readonly type: string; readonly data?: unknown }[]
+  }
+  assert.equal(blankSession.header.cwd, canonicalValidDir, 'the verified Workspace is the authoritative blank directory')
+  assert.equal(blankSession.snapshotEvents().some(event => event.type === 'user/message' || event.type === 'turn/start'), false,
+    'Verify creates a blank Session with no prompt or Turn replay')
+  const verifiedWorkspace = host.ctx.workspaceRegistry.list().find(workspace => workspace.path === canonicalValidDir)
+  assert.ok(verifiedWorkspace !== undefined, 'the verified Host Workspace is registered')
+  assert.deepEqual([...verifiedWorkspace.sessionIds].map(String), [blankId],
+    'the authoritative blank belongs to the verified Workspace')
+  assert.equal(app.getDraft(), promptText, 'the attachment-bearing draft is still exact after Verify')
+  const stagedAfterVerify = store.values().find(entry => entry.placeholder === staged.placeholder)
+  assert.ok(stagedAfterVerify !== undefined, 'the original staged attachment remains readable before deliberate Enter')
+  assert.deepEqual(Buffer.from(stagedAfterVerify.bytes).toString('hex'), Buffer.from(pngBytes).toString('hex'),
+    'the staged bytes remain unchanged after Verify')
+  assert.deepEqual(prematureCalls, [], 'Verify dispatches no premature create/prompt/upload before the authoritative blank')
+  await waitFor('the restored composer paints the retained attachment placeholder', () =>
+    viewport().includes(staged.placeholder), 20_000)
+  app.submitDraft()
+  await waitFor('the deliberate Enter delivers the retained attachment once', () => {
+    const events = blankSession.snapshotEvents()
+    return events.some(event => event.type === 'user/message'
+      && JSON.stringify(event.data).includes('attachment first submit')
+      && JSON.stringify(event.data).includes('image'))
+  }, 20_000)
+  const userEvents = blankSession.snapshotEvents().filter(event => event.type === 'user/message') as Array<{ readonly data?: unknown }>
+  const authored = userEvents.filter(event =>
+    (event.data as { readonly source?: { readonly kind?: string } } | undefined)?.source?.kind === 'user')
+  assert.equal(authored.length, 1, 'the deliberate Enter delivers one user-authored prompt message')
+  const block = (authored[0]!.data as {
+    readonly content?: Array<{
+      readonly type: string
+      readonly attachment?: { readonly attachmentId?: string; readonly mediaType?: string; readonly width?: number; readonly height?: number; readonly bytes?: number }
+    }>
+  }).content?.find(part => part.type === 'image')
+  assert.ok(block?.attachment?.attachmentId !== undefined, 'the durable user row carries a Host attachment id')
+  assert.equal(block.attachment.mediaType, 'image/png')
+  assert.equal(block.attachment.width, 1)
+  assert.equal(block.attachment.height, 1)
+  const binding = fixture.aggregate.wire.client.sessions.binding(SessionId(blankId)) as unknown as {
+    readonly session: {
+      readAttachment(attachment: unknown): Promise<{ readonly ok: boolean; readonly value?: { readonly data: Uint8Array } }>
+    }
+  }
+  assert.ok(binding !== undefined, 'the delivered blank keeps its official Client binding')
+  const read = await binding.session.readAttachment(block!.attachment)
+  assert.ok(read.ok, 'the official authorized attachment read succeeds')
+  if (read.ok) {
+    assert.deepEqual(
+      Buffer.from(read.value!.data).toString('hex'),
+      Buffer.from(pngBytes).toString('hex'),
+      'the delivered durable attachment bytes equal the original staged bytes',
+    )
+  }
+  assert.equal(host.ctx.sessions.list().length, 1, 'the recovered blank is the only Session')
+  await waitFor('the accepted attachment draft is consumed once', () => editor.getDraft() === '', 10_000)
+})
+
+test('a stale first-submit Workspace refusal after an ordinary Browser Add keeps the draft and the newer intent without a second chooser or wrong-target write', { timeout: 120_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
+  const presetId = 'f25-stale-next-intent-preset'
+  const refusedPath = `/dsh-pi-tui-f25-stale-refused-${process.pid}-${Date.now()}`
+  const host = await mountRemotePresentationHost(life, presetId)
+  const validDir = join(host.workRoot, 'stale-newer-workspace')
+  mkdirSync(validDir)
+  const canonicalValidDir = realpathSync(validDir)
+  const resolveEntered = testGate()
+  const resolveRelease = testGate()
+  life.defer(resolveRelease.open)
+  let holdNextResolve = false
+  const fixture = await mountRemoteRunner(life, {
+    presetId,
+    host,
+    productionSerializer: true,
+    launchWorkspace: refusedLaunchProof(refusedPath),
+    beforeRunnerMount: (_presentation, aggregate) => {
+      const lifecycle = aggregate.selected.backend.sessionLifecycle
+      const origResolve = lifecycle.resolveWorkspace
+      lifecycle.resolveWorkspace = async function patchedResolve(
+        this: unknown,
+        ...args: Parameters<typeof origResolve>
+      ) {
+        if (holdNextResolve) {
+          holdNextResolve = false
+          resolveEntered.open()
+          await resolveRelease.promise
+        }
+        return origResolve.apply(this, args)
+      }
+      life.defer(() => { lifecycle.resolveWorkspace = origResolve })
+    },
+  })
+  const originalOpenWorkspace = TuiApp.prototype.openSessionWorkspace
+  let workspaceOpens = 0
+  TuiApp.prototype.openSessionWorkspace = function patchedOpenWorkspace(
+    this: TuiApp,
+    ...args: Parameters<typeof originalOpenWorkspace>
+  ) {
+    workspaceOpens += 1
+    return originalOpenWorkspace.apply(this, args)
+  }
+  life.defer(() => { TuiApp.prototype.openSessionWorkspace = originalOpenWorkspace })
+  const app = fixture.runnerApp() as unknown as {
+    getDraft(): string
+    setDraft(text: string): void
+    submitDraft(): void
+    notifyTextForTest(): string
+    events: { onSubmit(text: string, request?: 'enter'): void }
+  }
+  const viewport = (): string => fixture.vt.getViewport().join('\n')
+  await waitFor('the launch Workspace refusal is visible before the stale first submit', () =>
+    viewport().includes('Host directory unavailable') && viewport().includes(refusedPath), 20_000)
+  const promptText = 'stale first submit keeps its draft and the newer workspace intent'
+  app.setDraft(promptText)
+  holdNextResolve = true
+  app.submitDraft()
+  await waitForGate(resolveEntered, 'the first-submit resolve enters the real lifecycle gate')
+  assert.equal(app.getDraft(), promptText, 'the held first submit keeps its exact draft')
+  app.events.onSubmit('/sessions', 'enter')
+  await waitFor('the ordinary read-only Browser opens during the held first submit', () =>
+    viewport().includes('Sessions ·'), 20_000)
+  fixture.vt.sendInput('\x1b[H')
+  await fixture.vt.waitForRender()
+  fixture.vt.sendInput('\r')
+  await fixture.vt.waitForRender()
+  await waitFor('the ordinary Browser Add opens the inline Host directory editor', () =>
+    viewport().includes('Host directory:'), 20_000)
+  fixture.vt.sendInput('\x15')
+  await fixture.vt.waitForRender()
+  fixture.vt.sendInput(validDir)
+  await fixture.vt.waitForRender()
+  fixture.vt.sendInput('\r')
+  await waitFor('the ordinary Browser Add verifies the newer Host Workspace without creating a Session', () =>
+    viewport().includes('Directory added:')
+    && host.ctx.workspaceRegistry.list().some(workspace => workspace.path === canonicalValidDir), 20_000)
+  assert.equal(workspaceOpens, 1, 'the ordinary Browser owns the one Workspace lease')
+  assert.equal(host.ctx.sessions.list().length, 0, 'Browser Add creates no Session')
+  assert.equal(app.getDraft(), promptText, 'Browser Add leaves the first-submit draft untouched')
+  resolveRelease.open()
+  await waitFor('the released old refusal settles as stale beside the newer intent', () =>
+    app.notifyTextForTest().includes('the session changed while waiting for submission'), 20_000)
+  assert.equal(workspaceOpens, 1, 'the stale refusal opens no second recovery Browser')
+  assert.equal(app.getDraft(), promptText, 'the exact original draft survives the stale refusal')
+  assert.equal(host.ctx.sessions.list().length, 0, 'the stale refusal dispatches zero Session create')
+  assert.equal(host.ctx.workspaceRegistry.list().some(workspace => workspace.path === refusedPath), false,
+    'the refused launch path was never registered')
+  const newerWorkspace = host.ctx.workspaceRegistry.list().find(workspace => workspace.path === canonicalValidDir)
+  assert.ok(newerWorkspace !== undefined, 'the newer Workspace survives the stale refusal')
+  assert.deepEqual([...newerWorkspace.sessionIds].map(String), [], 'the stale refusal attaches no Session to the newer Workspace')
+  assert.ok(viewport().includes('Sessions ·'), 'the existing Browser stays open; no stale chooser replaced it')
+  fixture.vt.sendInput('\x1b')
+  await fixture.vt.waitForRender()
+  await waitFor('the Browser closes back to the retained composer draft', () =>
+    !viewport().includes('Sessions ·') && viewport().includes('❯'), 20_000)
+  assert.equal(app.getDraft(), promptText, 'the exact original draft remains editable after the Browser closes')
+  app.submitDraft()
+  let newSessionId: string | undefined
+  await waitFor('the deliberate retry creates the Session in the newer confirmed Workspace', () => {
+    const sessions = host.ctx.sessions.list()
+    if (sessions.length !== 1) return false
+    newSessionId = String(sessions[0]!.id)
+    return host.ctx.sessions.get(SessionId(newSessionId))?.snapshotEvents()
+      .some(event => event.type === 'user/message' && JSON.stringify(event.data).includes(promptText)) === true
+  }, 20_000)
+  assert.ok(newSessionId !== undefined)
+  const newSession = host.ctx.sessions.get(SessionId(newSessionId))!
+  assert.equal(newSession.header.cwd, canonicalValidDir,
+    'the deliberate retry uses the newer verified Workspace, never the refused target')
+  const finalWorkspace = host.ctx.workspaceRegistry.list().find(workspace => workspace.path === canonicalValidDir)
+  assert.ok(finalWorkspace !== undefined)
+  assert.deepEqual([...finalWorkspace.sessionIds].map(String), [newSessionId],
+    'the new Session belongs to the newer Workspace')
+  assert.equal(host.ctx.workspaceRegistry.list().some(workspace => workspace.path === refusedPath), false,
+    'no wrong-target Workspace was ever created')
+  assert.equal(hostEventTexts(host, newSessionId, 'user/message')
+    .filter(text => text.includes(promptText)).length, 1,
+  'the deliberate retry delivers the original prompt exactly once')
+  assert.equal(workspaceOpens, 1, 'no stale second chooser ever opens')
 })

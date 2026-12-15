@@ -59,7 +59,6 @@ import { createWorkspaceNextIntentOwner } from '../../src/app/session/workspace-
 import { LifecycleError, WorkspaceSelectionError } from '../../src/runtime/session-lifecycle-port.ts'
 import type { HostDirectoryBrowseOutcome } from '../../src/runtime/host-directory-browse-port.ts'
 import type { DirectoryListing } from '@deepseek-ai/dsh-host-directory-picker/types'
-import { registerTuiCommandsWithDirectSeams } from '../support/register-tui-commands.ts'
 import { unavailableAcpAccess, unavailableWebAccess, unavailableMcpServers } from '../support/web-access-fake.ts'
 import { VirtualTerminal } from '../support/virtual-terminal.ts'
 import { unconfiguredPolicyObservation, unconfiguredSessionPolicyPort } from '../support/session-policy-fake.ts'
@@ -528,18 +527,7 @@ function harness(options: {
     return (originalOpenPicker as (...inner: never[]) => unknown)(...args)
   }) as typeof app.openPicker
 
-  const defs: { name: string; handler?: unknown }[] = []
-  const commands = {
-    register: (def: { name: string; handler?: unknown }): (() => void) => {
-      defs.push(def)
-      return () => {}
-    },
-    list: () => [],
-    find: () => undefined,
-    execute: async () => undefined,
-  }
-  const ctx = new Context()
-  ctx.provide('commands', commands as never)
+    const ctx = new Context()
   const state: { agent: Agent | undefined } = {
     agent: options.currentSessionId === undefined
       ? undefined
@@ -660,7 +648,6 @@ function harness(options: {
       skills: { standing: async () => ({ catalog: { skills: [], complete: true } }), session: async () => ({ catalog: { skills: [], complete: true } }) },
     } as unknown as Catalog,
     config: { configReadiness: () => 'ready' } as unknown as ConfigPort,
-    commandRegistry: undefined,
     clientCommands: createClientCommandRegistry(parseCommand),
     hostFile: options.hostFile ?? ({ discover: async () => ({ kind: 'unavailable', reason: 'test' }), canonicalizeMentions: async (_scope: unknown, text: string) => text } as unknown as HostFilePort),
     hostShellCompletion: { pathAuthority: 'client', pathLiteralDialect: 'bash', complete: async () => ({ kind: 'ok', candidates: [] }) },
@@ -711,7 +698,7 @@ function harness(options: {
     extensions: undefined,
     exit: () => {},
   }
-  const installed = registerTuiCommandsWithDirectSeams(runner)
+  const installed = registerTuiCommands(runner)
   const def = runner.clientCommands?.get('sessions')
   assert.ok(def?.handler !== undefined, 'the sessions command must register')
   type CommandOutcome = { kind: 'success' } | { kind: 'error'; text: string }

@@ -262,23 +262,15 @@ independent running Host untouched.
 The `daemon stop`, `restart` and `uninstall` operations can interrupt
 Host work. Check `daemon status` and the running sessions first.
 
-From the TUI, `/settings → Host → Backend` saves the same Profile
-preference (applies on the next launch). After a verified save to `Daemon`,
-the same screen offers optional Daemon setup. Open it at any time from
-the Backend row using `Setup [S]`. Linux offers installation alone or
-installation followed by enable; macOS offers installation alone or
-installation with automatic startup for a new LaunchAgent; Windows offers
-a login-only task. Existing definitions are preserved. Linux Linger remains
-an account-level setting that setup never changes. Later, Keep current setup
-and Back perform no management IO. Only explicit confirmation runs the
-selected Profile's management operations, with actual results and notes
+From the TUI, `/settings → Host → Daemon setup` exposes the optional OS
+service setup (`Setup [S]` or the painted `Daemon setup…` entry). Linux offers
+installation alone or installation followed by enable; macOS offers
+installation alone or installation with automatic startup for a new LaunchAgent;
+Windows offers a login-only task. Existing definitions are preserved. Linux
+Linger remains an account-level setting that setup never changes. Later, Keep
+current setup and Back perform no management IO. Only explicit confirmation runs
+the selected Profile's management operations, with actual results and notes
 shown separately. Setup never starts, stops or migrates the current Host.
-
-When a running Daemon Client saves `Direct` and then exits, it asks once
-about the old Host: `Leave daemon Host running and exit` (the default) detaches
-without touching the Host, and only the explicit `Stop daemon Host and exit`
-runs the authenticated `daemon stop` after the terminal is restored. The stop
-interrupts every connected Client, Session and Job of that Profile's Host.
 
 ## Host tool discovery (PATH)
 
@@ -449,8 +441,7 @@ listener state without creating a Session or updating the next-launch
 preference. The headless `acp status|enable|disable` commands do the same from
 an ordinary terminal without opening a TUI or starting a Host; the
 [daemon management contract](../architecture/host-daemon.md#headless-acp-cli)
-owns their exact stdout/exit behavior. The Direct backend refuses that runtime
-control.
+owns their exact stdout/exit behavior.
 
 ### External ACP client over stdio
 

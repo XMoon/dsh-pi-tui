@@ -112,12 +112,11 @@ import type { LaunchWorkspaceVerdict } from './remote-process/local-workspace-eq
 import { createWorkspaceNextIntentOwner } from '../app/session/workspace-next-intent.ts'
 import { bindWorkspaceRemovalToNextIntent } from '../app/session/workspace-removal-next-intent.ts'
 import { createRemoteHistoryOpenScope } from './remote/history-scope.ts'
-import { createSessionScopeAuthority, SessionScopeSupersededError, type LiveSessionScope } from '../app/session/scope.ts'
+import { createSessionScopeAuthority, SessionScopeSupersededError, type LiveSessionScope, type SessionScope } from '../app/session/scope.ts'
 import { SessionArchivedAdmissionError } from '../app/session/archive-admission.ts'
 import { TransitionInProgressError } from '../app/session/operation-barrier.ts'
 import type { SelectedSessionTitleAdmission } from '../runtime/selected-session-title-port.ts'
 import type { SessionRenameStoredIntent } from './command/session-archive-action.ts'
-import type { NavigationIntent } from '../app/session/transition.ts'
 import { bindSubmissionRuntime, type SubmissionRuntime } from '../app/submission/runtime.ts'
 import type { SessionOwnerRef, SessionSubject } from '../app/session/subject.ts'
 import { createSurfaceRuntime } from '../app/surface/runtime.ts'
@@ -1433,15 +1432,7 @@ export function applyRunnerWithRuntime(
       diag,
       summaryKeys: toolSummaryKeys,
       isCleanedUp: () => cleanedUp,
-      lifecycleSignal: lifecycleController.signal,
       refreshStatusCheap: () => status.refresh(),
-      folds: { title: (events) => foldSessionTitle(events)?.title },
-      direct: {
-        installModelSelection: () => {},
-        assistantStreamBaselineFor: () => [],
-        planActive: () => false,
-        effectiveCwd: () => undefined,
-      },
       status: {
         setGoalText: (text) => status.setGoal(text),
         refresh: () => status.refresh(),
@@ -1451,11 +1442,6 @@ export function applyRunnerWithRuntime(
         scheduleInitialMeasurement: (sessionId) => status.scheduleInitialMeasurement(sessionId),
         markContextDirty: () => status.markContextDirty(),
         refreshContextMeasurement: (reason: ContextMeasureReason) => status.refreshContextMeasurement(reason),
-      },
-      currentness: {
-        captureGeneration: () => ownership.generation(),
-        isStillCurrent: (sessionId, generation) =>
-          ownership.currentSessionId() === sessionId && ownership.generation() === generation,
       },
       commands: { register: () => command.register({}) },
       submission: { clearPending: () => submission.clearPending() },
@@ -1491,7 +1477,6 @@ export function applyRunnerWithRuntime(
             const status = remoteSources.sessionFacts.sessionStatus(sessionId)
             if (status === undefined) return {}
             return {
-              ...status.cwd === undefined ? {} : { cwd: status.cwd },
               ...status.title === undefined ? {} : { title: status.title },
               ...'goal' in status ? { goal: status.goal } : {},
               ...status.todos === undefined ? {} : { todos: status.todos },
@@ -2291,11 +2276,11 @@ export function applyRunnerWithRuntime(
     // retirement coordinator is fully wired before any owner is created.)
 
     /** The ordinary session-transition transaction. Its canonical ordering
-     * lives in `runTransitionTo` (app/session/transition.ts — unit-tested): quiesce and
-     * flush the old owner, run caller preflight, create/open the child, commit
-     * the visible handle synchronously, then retire the old Direct owner and
-     * refresh the child surface. Published children are never treated as if
-     * they did not exist, and callers use this only inside the gate. */
+     * lives in `runTransitionTo` (app/session/transition.ts — unit-tested): run
+     * caller preflight, create/open the child, commit the visible handle
+     * synchronously, then release the replaced Client reference and refresh the
+     * child surface. Published children are never treated as if they did not
+     * exist, and callers use this only inside the gate. */
 
 /** Extract the live in-process agent from a transition next value: the
  * Direct SessionHandle carries it via direct.agent; an AgentHandle IS the
@@ -2512,12 +2497,11 @@ export function applyRunnerWithRuntime(
       ownership,
       transition: {
         pending: () => ownership.gate.busy,
-        run: <T>(task: () => Promise<T> | T, navigation?: NavigationIntent): Promise<T> =>
-          navigation === undefined
+        run: <T>(task: () => Promise<T> | T, navigationScope?: SessionScope): Promise<T> =>
+          navigationScope === undefined
             ? ownership.gate.run(() => ownership.barrier.runTransition(async () => task()))
-            : sessionRuntime.withNavigation(navigation, task),
+            : sessionRuntime.withNavigation(navigationScope, task),
       },
-      commandsRegistry: () => undefined,
       prepareTransportMessage: (text: string, requestId: string) => prepareRemotePrompt(text, requestId),
       clientCommands: createClientCommandRegistry(parseCommand),
       remoteCommandSource: {
@@ -2791,7 +2775,6 @@ export function applyRunnerWithRuntime(
       }),
       exit,
       direct: {
-        listScopedCommands: () => [],
         sessionStats: (sessionId, signal) => {
           const status = remoteSources.sessionFacts.sessionStatus(sessionId)
           return composeRemoteSessionStats({
@@ -3387,11 +3370,6 @@ export function applyRunnerWithRuntime(
         hasUnsettledClientWrite: () => submissionRuntime.hasUnsettledClientWrite(),
       },
       command,
-      backendKind: 'remote',
-      commandPlane: {
-        available: () => false,
-        execute: () => Promise.resolve(undefined),
-      },
       backend: {
         hostFile: backend.hostFile,
         pendingInputReader: backend.pendingInputReader,
@@ -3516,7 +3494,6 @@ export function applyRunnerWithRuntime(
       runOwned: (label, task) => { runOwned(label, task, { diag }) },
       refreshPendingInput: () => surface.refreshPendingInput(),
       notify: (message, kind) => surface.display.notify(message, kind),
-      dismissLocalSubmission: rpcId => submission.settleLocalSubmission(rpcId),
       textOf: content => queueTextOf(content as readonly import('@deepseek-ai/dsh-llm').ContentBlock[]),
     })
     surface.attachQueueManager(queueManager)
@@ -4156,8 +4133,6 @@ export function applyRunnerWithRuntime(
       },
       settleLocalSubmitAck: (reason) => submission.settleLocalSubmitAck(reason),
       markSubmitLatency: (sessionId, phase) => { submission.markLatency(sessionId, phase) },
-      observeDurableSubmission: (rpcId) => submission.observeDurable(rpcId),
-      observeDirectPendingSubmissionEvent: () => false,
       markContextDirty: () => status.markContextDirty(),
       refreshContextMeasurement: (reason) => status.refreshContextMeasurement(reason),
       currentWorkingFromLog: () => currentWorkingFromLog(),
@@ -4288,20 +4263,12 @@ export function applyRunnerWithRuntime(
         },
         consumeDraftAttachments: (text) => consumeDraftAttachments(text, draftImages, draftFiles),
         markDispatch: (sessionId) => submission.markDispatch(sessionId),
-        beginLocalSubmission: ({ requestId, text, scope, generation, ackToken }) => {
+        prepareSubmissionFeedback: ({ scope, ackToken }) => {
           const agent = presentationBridge.liveSessionFactsFor(scope)
           if (agent === undefined) return
-          submission.beginLocalSubmission({
-            requestId,
-            text,
-            mode: 'queue',
-            running: agent.status === 'running',
-            sessionId: agent.session.id,
-            generation,
-            ackToken,
-          })
+          submission.prepareSubmissionFeedback({ running: agent.status === 'running', ackToken })
         },
-        settleLocalSubmission: (requestId) => submission.settleLocalSubmission(requestId),
+        settleLocalSubmission: () => submission.settleLocalSubmission(),
         settleSubmitAck: (reason, options) => submission.settleLocalSubmitAck(reason, options),
         notify: (message, kind) => surface.display.notify(message, kind),
         refuseByTransitionFence: (text) => refuseByTransitionFence(

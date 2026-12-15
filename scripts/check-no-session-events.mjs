@@ -67,8 +67,6 @@ export const DEPRECATED_READER_PATTERNS = [
 // `src/app/bootstrap.ts`; the debt moved WITH them, never doubled and never
 // absorbed by the surface.
 export const DEPRECATED_READER_ALLOWLIST = [
-  { file: 'src/app/surface/session-presentation.ts', call: 'snapshotEvents', site: '? agent.session.snapshotEvents()', why: 'live-session resume history branch (A5b-1 presentation owner)' },
-  { file: 'src/app/surface/session-presentation.ts', call: 'snapshotEvents', site: ': mergeSessionEventCut(agent.session.snapshotEvents(), opening.events)', why: 'live-session resume history merge branch (A5b-1 presentation owner)' },
   { file: 'src/app/bootstrap/visual-snapshot.ts', call: 'snapshotEvents', site: 'const rawEvents = session.snapshotEvents()', why: 'published-visual final-answer projection reads the EXACT current Session log and validates the official seed/cut; Remote returns undefined (no complete-log seam)' },
 ]
 

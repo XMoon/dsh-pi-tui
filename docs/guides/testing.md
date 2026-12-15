@@ -246,14 +246,13 @@ of the log has neither: `PR4 F2b.2 (review round 4): …` becomes
 The CODE is what goes: `A5b`, `B4A-07`, `PR5`, `§1C-3`, `step 8`, `finding C`,
 `assertion 7`, `A:`. Everything the title says ABOUT the behaviour stays.
 
-**Evidence levels are not title prefixes.** `L1`–`L6` are the
-Host/Client qualification tiers defined in
-[host-client.md](../architecture/host-client.md#qualification-tiers); most
-tests in this repository are not Host/Client evidence at all, and a
-`[L1]`-style prefix on an ordinary TUI, tooling or static test is a false
-label. A test that could be mistaken for a higher tier states its real
-evidence once, in the enclosing `describe()` or at the top of the file, in
-one sentence. Do not add a `Contract:` / `Evidence:` template to every
+**Evidence levels are not title prefixes.** The Host/Client qualification tiers
+defined in [host-client.md](../architecture/host-client.md#qualification-tiers)
+are not title prefixes; most tests in this repository are not Host/Client
+evidence at all, and a `[L1]`-style prefix on an ordinary TUI, tooling or static
+test is a false label. A test that could be mistaken for a higher tier states
+its real evidence once, in the enclosing `describe()` or at the top of the
+file, in one sentence. Do not add a `Contract:` / `Evidence:` template to every
 case, and do not add a comment to a case whose title already says it.
 
 **Files are named by owner, not by the case.** A test file's name states

@@ -25,7 +25,6 @@ import { testLifecycle } from '../support/temp-lifecycle.ts'
 import { VirtualTerminal } from '../support/virtual-terminal.ts'
 import { sessionScopeFacts } from '../support/session-scope-facts.ts'
 import { settingsDirectPageConfig } from '../support/settings-direct-page-stubs.ts'
-import { registerTuiCommandsWithDirectSeams } from '../support/register-tui-commands.ts'
 import { createSubmissionController, type SubmissionControllerDeps } from '../../src/app/submission/controller.ts'
 import { bindSubmissionRuntime } from '../../src/app/submission/runtime.ts'
 import { createSessionOwnershipCore } from '../../src/app/session/ownership-core.ts'
@@ -59,19 +58,6 @@ function pngBytes(): Buffer {
   return bytes
 }
 
-/** A fake commands service capturing the registered /image handler. */
-function fakeCommands(): { commands: { register: (def: { name: string; handler?: unknown }) => () => void; list: () => { name: string }[] }; defs: { name: string; handler?: unknown }[] } {
-  const defs: { name: string; handler?: unknown }[] = []
-  const commands = {
-    register: (def: { name: string; handler?: unknown }): (() => void) => {
-      defs.push(def)
-      return () => {}
-    },
-    list: () => [],
-  }
-  return { commands, defs }
-}
-
 function setup(options: { cwd?: string; sessionCwd?: string; signal?: AbortSignal; transitionPending?: () => boolean; tuiSettings?: unknown } = {}): {
   app: TuiApp
   runner: TuiCommandRunner
@@ -85,8 +71,6 @@ function setup(options: { cwd?: string; sessionCwd?: string; signal?: AbortSigna
   app.start()
   startedApps.add(app)
   const ctx = new Context()
-  const services = fakeCommands()
-  ctx.provide('commands', services.commands as never)
   const store = new DraftImageStore()
   const fileStore = new DraftFileStore()
   const clientCwd = options.cwd ?? '/ws'
@@ -125,19 +109,7 @@ function setup(options: { cwd?: string; sessionCwd?: string; signal?: AbortSigna
     },
     catalog: { models: { available: () => false }, presets: { available: () => false }, skills: { list: async () => ({ skills: [], complete: true }) } } as never,
     config: settingsDirectPageConfig({ configReadiness: () => 'ready' as const, permissions: { presetNames: () => [], defaultPreset: () => undefined, approvalOverrideOf: () => undefined } }) as never,
-    commandRegistry: undefined,
-    clientCommands: (() => {
-      const base = createClientCommandRegistry(parseCommand)
-      const cmdSvc = ctx.get('commands') as { register?: (d: unknown) => () => void } | undefined
-      return {
-        ...base,
-        register: (def: Parameters<typeof base.register>[0]) => {
-          const d1 = base.register(def)
-          const d2 = cmdSvc?.register?.(def)
-          return () => { d2?.(); d1() }
-        },
-      }
-    })(),
+    clientCommands: createClientCommandRegistry(parseCommand),
     hostFile: { listReferences: async () => ({ kind: 'unavailable' as const, reason: 'no workspace' }), resolveReference: async () => ({ kind: 'unavailable' as const, reason: 'no workspace' }), canonicalizeMentions: async (_scope: unknown, text: string) => text },
     hostShellCompletion: { pathAuthority: 'client' as const, pathLiteralDialect: 'bash', complete: async () => ({ kind: 'ok' as const, candidates: [] }) },
     interaction: {
@@ -197,9 +169,9 @@ function setup(options: { cwd?: string; sessionCwd?: string; signal?: AbortSigna
     extensions: undefined,
     exit: () => {},
   }
-  registerTuiCommandsWithDirectSeams(runner)
-  const image = services.defs.find(def => def.name === 'image')
-  const attach = services.defs.find(def => def.name === 'attach')
+  registerTuiCommands(runner)
+  const image = runner.clientCommands.get('image')
+  const attach = runner.clientCommands.get('attach')
   assert.ok(image !== undefined, '/image registered')
   assert.ok(attach !== undefined, '/attach registered')
   return {
@@ -499,8 +471,6 @@ function mountedHarness(options: {
   supportsTuiBuiltinUi?: boolean
 }): MountedHarness {
   const ctx = new Context()
-  const services = fakeCommands()
-  ctx.provide('commands', services.commands as never)
   const imageStore = new DraftImageStore()
   const fileStore = new DraftFileStore()
   const notices: { text: string; kind: 'info' | 'error' | undefined }[] = []
@@ -554,19 +524,7 @@ function mountedHarness(options: {
     },
     catalog: { models: { available: () => false }, presets: { available: () => false }, skills: { list: async () => ({ skills: [], complete: true }) } } as never,
     config: settingsDirectPageConfig({ configReadiness: () => 'ready' as const, permissions: { presetNames: () => [], defaultPreset: () => undefined, approvalOverrideOf: () => undefined } }) as never,
-    commandRegistry: undefined,
-    clientCommands: (() => {
-      const base = createClientCommandRegistry(parseCommand)
-      const cmdSvc = ctx.get('commands') as { register?: (d: unknown) => () => void } | undefined
-      return {
-        ...base,
-        register: (def: Parameters<typeof base.register>[0]) => {
-          const d1 = base.register(def)
-          const d2 = cmdSvc?.register?.(def)
-          return () => { d2?.(); d1() }
-        },
-      }
-    })(),
+    clientCommands: createClientCommandRegistry(parseCommand),
     hostFile: { listReferences: async () => ({ kind: 'unavailable' as const, reason: 'no workspace' }), resolveReference: async () => ({ kind: 'unavailable' as const, reason: 'no workspace' }), canonicalizeMentions: async (_scope: unknown, text: string) => text },
     hostShellCompletion: { pathAuthority: 'host' as const, pathLiteralDialect: 'bash', complete: async () => ({ kind: 'unavailable' as const, reason: 'test Host unavailable' }) },
     interaction: {
@@ -631,9 +589,8 @@ function mountedHarness(options: {
     exit: () => {},
   }
   // The REAL registration pass with the internal presentation seams the
-  // production `createCommandSurface` supplies. The fake Host service holds no
-  // global-layer commands, so the Direct catalog seam is empty.
-  registerTuiCommands(runner, undefined, { listGlobalCommands: () => [] }, undefined, undefined, {
+  // production `createCommandSurface` supplies.
+  registerTuiCommands(runner, undefined, undefined, undefined, {
     notify: (text, kind) => { notices.push({ text, kind }) },
     titleRefusalNoticeOwner: 'result-card',
     titleSuccessNoticeVisible: false,
@@ -877,7 +834,7 @@ function cardlessController(options: {
       restoreStaleDraftIntoEditor: () => 'merged-verbatim' as const,
       consumeDraftAttachments: () => {},
       markDispatch: () => {},
-      beginLocalSubmission: () => {},
+    prepareSubmissionFeedback: () => {},
       settleLocalSubmission: () => {},
       settleSubmitAck: () => {},
       notify: (message: string, kind?: 'info' | 'error') => { notices.push({ text: message, kind }) },
@@ -931,9 +888,6 @@ function cardlessController(options: {
     },
     submissionRuntime,
     command: command as unknown as SubmissionControllerDeps<AgentLike>['command'],
-    commandPlane: { available: () => false, execute: async () => undefined },
-    // REMOTE: the TUI-owned route executes through the Client registry.
-    backendKind: 'remote',
     backend: {
       hostFile: { canonicalizeMentions: async (_scope: unknown, text: string) => text } as never,
       pendingInputReader: { snapshot: () => undefined },
@@ -943,10 +897,7 @@ function cardlessController(options: {
     drafts: { images: options.images, files: options.files },
     status: { sessionCwd: () => '/ws' },
     surface: { refreshPendingInput: () => {} },
-    history: {
-      persist: () => {},
-      persistAfterSession: async (resolveSession, persist) => { persist?.(await resolveSession()) },
-    },
+    submissionPresentation: { snapshot: () => undefined },
     viewer: { isViewing: () => false },
     extensions: {
       findContribution: () => undefined,

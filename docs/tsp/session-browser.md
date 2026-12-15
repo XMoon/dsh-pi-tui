@@ -27,8 +27,8 @@ production default; TSP keeps the experimental opt-in described in
   metadata matches and Host content results, including the rows Browse's proved
   Needs/Working exception makes visible.
 - The Browser does not scan Client/Host files, read session logs, add a
-  persistence format or change the `SessionReader` contract. Direct and Remote
-  adapters keep their existing semantics.
+  persistence format or change the `SessionReader` contract. The `SessionReader`
+  contract and adapter keep their existing semantics.
 - `currentSessionId` and `currentCwd` are captured from the opening subject.
   `current`, `selected` and `live` are different facts: selection never changes
   the Current marker or supplies session-transition authority.
@@ -280,10 +280,8 @@ production default; TSP keeps the experimental opt-in described in
   (`· Current` only on the proved hidden-current Workspace) or `Use directory`,
   and no primary for the current unarchived row (an archived current row keeps Unarchive) or no target. A disabled Resume
   placeholder is never painted. A missing or unprovable archive fact never
-  offers Resume. A Direct actual-current Session paints no Archive action
-  (the shared action owner refuses with `Leave the current session before
-  archiving (Direct mode)`); Unarchive stays available. A known-ready Only
-  empty corpus paints no hidden Folder New; only Close and the legal no-target
+  offers Resume. A known-ready Only empty corpus paints no hidden Folder New;
+  only Close and the legal no-target
   Actions remain.
 - Details, Copy Session ID, Archive/Unarchive, one Pin/Unpin verb, the
   applicable Folder secondary, View Options and Add directory live in a
@@ -417,12 +415,12 @@ shows the wrong Session or lets a stale event act remains a correctness defect.
 ```sh
 node scripts/run-test-lane.mjs product \
   test/extension/runner-remote-command-plane.vitest.ts --maxWorkers=1
-node scripts/run-with-temp-root.mjs node node_modules/vitest/vitest.mjs run --config vitest.config.ts --project product test/integration/tern-tsp-runner-interactive.vitest.ts test/app/tern-tsp-command-admission.vitest.ts test/integration/tern-tsp-direct-admission.vitest.ts test/app/session-runtime-remote-owner-handoff.vitest.ts test/app/session-browser-read-owner.vitest.ts test/app/session-picker-content-search.vitest.ts test/app/session-picker-loading.vitest.ts test/tui/session-browser-format.vitest.ts test/runtime/direct/tern-tsp-session-browser-commands.vitest.ts test/app/tern-tsp-session-browser.vitest.ts test/app/tern-tsp-session-browser-direct.vitest.ts
+node scripts/run-with-temp-root.mjs node node_modules/vitest/vitest.mjs run --config vitest.config.ts --project product test/integration/tern-tsp-runner-interactive.vitest.ts test/app/tern-tsp-command-admission.vitest.ts test/app/session-runtime-remote-owner-handoff.vitest.ts test/app/session-browser-read-owner.vitest.ts test/app/session-picker-content-search.vitest.ts test/app/session-picker-loading.vitest.ts test/tui/session-browser-format.vitest.ts test/app/tern-tsp-session-browser.vitest.ts
 node scripts/run-with-temp-root.mjs node node_modules/vitest/vitest.mjs run --config vitest.config.ts --project product -t '^dispose closes the SDK surface' test/app/tern-tsp-live-mount.vitest.ts
 ```
 
-The unit/integration lanes cover command admission, the read owner, native wire,
-Direct lifecycle and command-owner controls. Real-client Browser geometry,
+The unit/integration lanes cover command admission, the read owner, native wire
+and command-owner controls. Real-client Browser geometry,
 pointer/keyboard and reconnect evidence is an on-demand run: use the retained
 generic Pane driver with a temporary flow and record it as `REAL_TERN_HEADLESS`,
 not as physical-GUI acceptance.

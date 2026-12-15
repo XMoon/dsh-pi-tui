@@ -20,7 +20,7 @@ import { Context } from '@deepseek-ai/cordis'
 import { parseCommand } from '@deepseek-ai/dsh-commands'
 import { stripTerminalSequences, visibleWidth } from '@xmoon76/pi-tui'
 import { createClientCommandRegistry } from '../../src/app/command/client-command-registry.ts'
-import type { TuiCommandRunner } from '../../src/commands.ts'
+import { registerTuiCommands, type TuiCommandRunner } from '../../src/commands.ts'
 import { createDiag } from '../../src/runtime/process/diagnostics.ts'
 import { TuiApp } from '../../src/tui-app.ts'
 import type { TuiSettingsLike } from '../../src/commands.ts'
@@ -70,7 +70,6 @@ function createDirectSettingsFixture(overrides: Record<string, unknown> = {}): D
   }
   return { settings, calls, document: get, revision: () => revision }
 }
-import { registerTuiCommandsWithDirectSeams } from '../support/register-tui-commands.ts'
 import { DEFAULT_FOOTER_LAYOUT } from '../../src/domain/footer/presets.ts'
 import { parseUserKeybindings } from '../../src/tui/keybindings/config.ts'
 import { sessionScopeFacts } from '../support/session-scope-facts.ts'
@@ -92,30 +91,12 @@ afterEach(() => {
   }
 })
 
-interface Def {
-  readonly name: string
-  readonly handler?: (invocation: { rawInput: string }) => unknown
-}
-
 interface Harness {
   readonly vt: VirtualTerminal
   readonly app: TuiApp
   readonly fixture: DirectSettingsFixture | undefined
   readonly invoke: (name: string, rawInput?: string) => Promise<unknown>
   readonly view: () => string
-}
-
-function makeCommands(): { defs: Def[]; service: unknown } {
-  const defs: Def[] = []
-  return {
-    defs,
-    service: {
-      register: (definition: Def) => { defs.push(definition); return () => {} },
-      list: () => [],
-      find: () => undefined,
-      execute: async () => undefined,
-    },
-  }
 }
 
 /** The live raw footer custom-item projection the Footer writers consume. */
@@ -127,7 +108,6 @@ function rawFooterItems(fixture: DirectSettingsFixture | undefined): { kind: 'de
 function makeRunner(
   app: TuiApp,
   ctx: Context,
-  commands: unknown,
   settings: TuiSettingsLike | undefined,
   fixture: DirectSettingsFixture | undefined,
   rawUnavailable = false,
@@ -186,7 +166,6 @@ function makeRunner(
       web: { available: () => false },
       credentials: { available: () => false },
     }) as never,
-    commandRegistry: ctx.get('commands') as never,
     clientCommands: createClientCommandRegistry(parseCommand),
     cwd: '/ws', sessionCwd: () => '/ws', imageStore: {} as never,
     copyToClipboard: async () => true, imageLimits: () => undefined, insertIntoEditor: () => {},
@@ -239,10 +218,8 @@ function makeRunner(
     hostShellCompletion: { pathAuthority: 'client', pathLiteralDialect: 'bash', complete: async () => ({ kind: 'ok', candidates: [] }) },
     forceContextMeasurementResult: () => ({ value: undefined, observation: 'unavailable' as const }),
     subscribeSessionScopeInvalidation: () => () => {},
-    listScopedCommands: () => [],
     recordExtensionError: () => {}, clearExtensionError: () => {},
   }
-  void commands
   return new Proxy(base, {
     get: (target, property) => property in target ? target[property as string] : () => undefined,
   }) as unknown as TuiCommandRunner
@@ -274,8 +251,6 @@ function setup(options: {
   })
   app.start()
   startedApps.add(app)
-  const commands = makeCommands()
-  ctx.provide('commands', commands.service as never)
   ctx.provide('settings', {
     describe: () => [{
       ns: 'pi-tui-preferences',
@@ -287,23 +262,23 @@ function setup(options: {
   } as never)
   const fixture = options.fixture ?? createDirectSettingsFixture({ footer: 'default' })
   const settings = options.settings === null ? undefined : options.settings ?? fixture.settings
-  registerTuiCommandsWithDirectSeams(makeRunner(
+  const runner = makeRunner(
     app,
     ctx,
-    commands.service,
     settings,
     fixture,
     options.rawUnavailable === true,
     options.backendKind ?? 'direct',
-  ))
+  )
+  registerTuiCommands(runner)
   return {
     vt,
     app,
     fixture: options.fixture ?? fixture,
     invoke: async (name, rawInput = '') => {
-      const definition = commands.defs.find(candidate => candidate.name === name)
+      const definition = runner.clientCommands.get(name)
       assert.ok(definition?.handler !== undefined, `${name} must be registered`)
-      return (definition.handler as (invocation: { rawInput: string }) => unknown)({ rawInput })
+      return (definition.handler as unknown as (invocation: { rawInput: string }) => unknown)({ rawInput })
     },
     view: () => vt.getViewport().map(stripTerminalSequences).join('\n'),
   }

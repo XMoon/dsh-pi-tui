@@ -120,9 +120,9 @@ The `./tui` module is an ordinary Cordis plugin (`name`, optional `inject`,
 selected in the active profile AND its trusted Config row is mounted, the
 CURRENT Client loads it through that Client's EXISTING official Loader:
 
-- Direct loads it in the Direct session's Client scope; a Split Client loads
-  it in its own Client Context. The Host never imports `./tui`, and the
-  official Host Plugin Manager remains the only install/selection authority.
+- The Client loads it in its own Client Context. The Host never imports `./tui`,
+  and the official Host Plugin Manager remains the only install/selection
+  authority.
 - `config` is the Config row's effective `data` value verbatim — `null`,
   `false`, `0`, arrays and absent values are real values. A failed read is
   reported as unavailable, its live contributions are unloaded, and the value
@@ -139,8 +139,7 @@ CURRENT Client loads it through that Client's EXISTING official Loader:
   `reload-required` even when a thin entry file is unchanged. Changed `./tui`
   bytes are never hot-imported in the same process: the old code keeps running
   and the package reports `reload-required`; a Split Client sees an actionable
-  `/reload-client` notice, while Direct requires an explicit application
-  restart.
+  `/reload-client` notice.
 
 A malformed opt-in, missing `./tui` export, missing/wrong Config row, or a
 failed import/apply only costs that package's PiTui Client status. It never

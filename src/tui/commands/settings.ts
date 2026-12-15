@@ -3070,9 +3070,9 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
         && JSON.stringify(readLayout) === JSON.stringify(writtenLayout))
     if (doc.footer === value && doc.footerFallbackMode === value && layoutAgrees) return { outcome: 'verified' }
     return {
-      outcome: 'not-saved',
+      outcome: 'unverified',
       reason: `the write reported success, but the authoritative document reads footer ${doc.footer}, fallback ${doc.footerFallbackMode ?? 'not set'}`
-        + (value === 'custom' && !layoutAgrees ? ', with no valid custom layout' : ''),
+        + (value === 'custom' && !layoutAgrees ? ', and the custom layout does not match' : ''),
     }
   }
 
@@ -3887,14 +3887,17 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
           freshness: configuredFreshness,
           description: 'How often the agent narrates its work: Off (no progress narration), Milestones (one update per completed phase), '
             + 'or Frequent (updates as meaningful findings settle). Stored in the canonical Host preferences; Focus suppresses the effective narration without changing the selected cadence.',
-          edit: persistedOnlyEditOf(
-            'progress-updates',
-            PROGRESS_UPDATES_CANDIDATES,
-            doc?.progressUpdates,
-            doc !== undefined,
-            hostPromptRuntimeNote,
-            storedProgressUpdates,
-          ),
+          edit: {
+            ...persistedOnlyEditOf(
+              'progress-updates',
+              configuredFreshness === 'ready' ? PROGRESS_UPDATES_CANDIDATES : [],
+              doc?.progressUpdates,
+              doc !== undefined,
+              hostPromptRuntimeNote,
+              storedProgressUpdates,
+            ),
+            retryable: false,
+          },
         },
         {
           id: 'response-style',
@@ -3906,14 +3909,17 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
           freshness: configuredFreshness,
           description: 'The density and explanation depth of visible answers: Default, Concise (result-first, no filler), '
             + 'or Explanatory (rationale, constraints and tradeoffs). Stored in the canonical Host preferences; independent of Progress updates.',
-          edit: persistedOnlyEditOf(
-            'response-style',
-            RESPONSE_STYLE_CANDIDATES,
-            doc?.responseStyle,
-            doc !== undefined,
-            hostPromptRuntimeNote,
-            storedResponseStyle,
-          ),
+          edit: {
+            ...persistedOnlyEditOf(
+              'response-style',
+              configuredFreshness === 'ready' ? RESPONSE_STYLE_CANDIDATES : [],
+              doc?.responseStyle,
+              doc !== undefined,
+              hostPromptRuntimeNote,
+              storedResponseStyle,
+            ),
+            retryable: false,
+          },
         },
         {
           // C2-R2: PERSIST-FIRST. The document is the authority; the consumer
@@ -3950,14 +3956,17 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
           description: 'Prompt guidance for Git commits the Agent creates: Off, Product (the official Co-Authored-By trailer), '
             + 'or Product + model (also Assisted-By provider/model). Stored in the canonical Host preferences; guidance only — no Git hooks and no automatic commit edits; '
             + 'presets with a complete persona (minimal) receive no TUI prompt guidance.',
-          edit: persistedOnlyEditOf(
-            'git-attribution',
-            GIT_ATTRIBUTION_CANDIDATES,
-            doc?.gitAttribution,
-            doc !== undefined,
-            hostPromptRuntimeNote,
-            storedGitAttribution,
-          ),
+          edit: {
+            ...persistedOnlyEditOf(
+              'git-attribution',
+              configuredFreshness === 'ready' ? GIT_ATTRIBUTION_CANDIDATES : [],
+              doc?.gitAttribution,
+              doc !== undefined,
+              hostPromptRuntimeNote,
+              storedGitAttribution,
+            ),
+            retryable: false,
+          },
         },
         {
           // C2-R2: APPLY-FIRST. The live fact is the chord the keymap really

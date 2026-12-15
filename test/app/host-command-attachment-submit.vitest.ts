@@ -169,7 +169,7 @@ function startHarness(options: { readonly sessionId?: string } = {}): Harness {
     },
     consumeDraftAttachments: consumeAttachments,
     markDispatch: () => {},
-    beginLocalSubmission: () => {},
+    prepareSubmissionFeedback: () => {},
     settleLocalSubmission: () => {},
     settleSubmitAck: () => {},
     notify: (message) => { notices.push(message) },
@@ -265,8 +265,6 @@ function startHarness(options: { readonly sessionId?: string } = {}): Harness {
     },
     submissionRuntime,
     command: command as unknown as SubmissionControllerDeps<AgentLike>['command'],
-    commandPlane: { available: () => true, execute: async () => undefined },
-    backendKind: 'remote',
     backend: {
       hostFile: { canonicalizeMentions: async (_scope: unknown, text: string) => text } as never,
       pendingInputReader: { snapshot: () => ({ running: false, items: [] }) },
@@ -282,10 +280,7 @@ function startHarness(options: { readonly sessionId?: string } = {}): Harness {
     drafts: { images, files },
     status: { sessionCwd: () => '/tmp' },
     surface: { refreshPendingInput: () => {} },
-    history: {
-      persist: () => {},
-      persistAfterSession: async (resolveSession, persist) => { persist?.(await resolveSession()) },
-    },
+    submissionPresentation: { snapshot: () => undefined },
     viewer: { isViewing: () => false },
     extensions: {
       findContribution: () => undefined,

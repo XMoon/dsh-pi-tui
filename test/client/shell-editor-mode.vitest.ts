@@ -17,7 +17,7 @@ import { dirname, join } from 'node:path'
 import { TuiApp, type SubagentViewerTarget } from '../../src/tui-app.ts'
 import { EditorRegistry } from '../../src/extension/internal/editor-registry.ts'
 import { EditorSeatHolder } from '../../src/tui/interaction/editor-seat-holder.ts'
-import { createInputMemoryRecall } from '../../src/client/history/memory-recall.ts'
+import { createInputMemoryRecall, type InputMemoryRecall } from '../../src/client/history/memory-recall.ts'
 import { Text } from '@xmoon76/pi-tui'
 import type { EditorHost, ExtensionEditor } from '../../src/extension/public-types.ts'
 import { runOwned, type OwnedTaskOptions } from '../../src/runtime/process/tasks.ts'
@@ -107,6 +107,16 @@ function fixtureWithFiles(life: TestLifecycle): string {
   return root
 }
 
+function seededRecall(entries: readonly string[]): InputMemoryRecall {
+  const recall = createInputMemoryRecall()
+  recall.bindScope({ carrier: { connection: {}, binding: {} }, sessionId: 'shell-mode-session' })
+  recall.applySeed(
+    entries.map((text, index) => ({ messageId: `seed-${String(index)}`, text })),
+    'shell-mode-session',
+  )
+  return recall
+}
+
 function startApp(
   cwd: string,
   options: {
@@ -119,6 +129,8 @@ function startApp(
      * (fallback mode), the rest keep the unavailable default. */
     fileReferences?: import('../../src/runtime/host-file-port.ts').HostFilePort
     scope?: import('../../src/runtime/host-file-port.ts').HostFileScope
+    /** The Client-root process recall authority for recall-specific cases. */
+    inputRecall?: InputMemoryRecall
   } = {},
 ): { vt: VirtualTerminal; app: TuiApp; submitted: string[]; accelerated: string[]; cancels: number } {
   const vt = new VirtualTerminal(100, 24)
@@ -136,7 +148,7 @@ function startApp(
     onSubagentSubmit: options.onSubagentSubmit,
     onExit: () => {},
     onCancel: () => { cancels += 1 },
-  })
+  }, { inputRecall: options.inputRecall })
   app.setCommandCompletions(
     options.commands ?? [],
     cwd,
@@ -394,10 +406,10 @@ test('a rejected submission restores the serialized text AND the mode', async (t
 
 test('history recall decodes serialized entries into mode + body', async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
-  const { vt, app } = startApp(fixtureWorkspace(life))
+  const recall = seededRecall(['!!pwd', '!pwd', 'hello'])
+  const { vt, app } = startApp(fixtureWorkspace(life), { inputRecall: recall })
   life.defer(() => app.stop())
   await vt.waitForRender()
-  app.seedInputHistory(['!!pwd', '!pwd', 'hello'])
   vt.sendInput('\x1b[A') // ↑: most recent entry
   await vt.waitForRender()
   assert.equal(app.inputModeForTest(), 'shell-local')
@@ -414,10 +426,10 @@ test('history recall decodes serialized entries into mode + body', async (t) => 
 
 test('history draft restore returns the ORIGINAL mode with the draft', async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
-  const { vt, app } = startApp(fixtureWorkspace(life))
+  const recall = seededRecall(['!!pwd', '!pwd'])
+  const { vt, app } = startApp(fixtureWorkspace(life), { inputRecall: recall })
   life.defer(() => app.stop())
   await vt.waitForRender()
-  app.seedInputHistory(['!!pwd', '!pwd'])
   vt.sendInput('hello')
   await vt.waitForRender()
   // The fork's ↑ on a non-empty line first moves the cursor to the line
@@ -435,10 +447,10 @@ test('history draft restore returns the ORIGINAL mode with the draft', async (t)
 
 test('a shell draft restores its shell mode after history browsing', async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
-  const { vt, app } = startApp(fixtureWorkspace(life))
+  const recall = seededRecall(['!!pwd'])
+  const { vt, app } = startApp(fixtureWorkspace(life), { inputRecall: recall })
   life.defer(() => app.stop())
   await vt.waitForRender()
-  app.seedInputHistory(['!!pwd'])
   vt.sendInput('!')
   vt.sendInput('git st')
   await vt.waitForRender()
@@ -2353,10 +2365,10 @@ test('a mid-body ! completion token (echo !ch) keeps its literal !', async (t) =
 
 test('an incomplete CSI tail buffers without loss and stitches a split sequence', async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
-  const { vt, app } = startApp(fixtureWorkspace(life))
+  const recall = seededRecall(['accepted command'])
+  const { vt, app } = startApp(fixtureWorkspace(life), { inputRecall: recall })
   life.defer(() => app.stop())
   await vt.waitForRender()
-  app.seedInputHistory(['accepted command'])
   // A lone incomplete CSI tail: buffered, never rendered, never crashes.
   vt.sendInput('\x1b[')
   await vt.waitForRender()

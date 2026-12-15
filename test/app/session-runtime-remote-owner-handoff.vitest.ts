@@ -1370,15 +1370,14 @@ test('the control interrupt with an aborted runner is cancelled and never reache
   assert.equal(h.bindingOf('session-a')!.cancelCalls(), 0)
 })
 
-// ── the navigation admission: apply the backend's navigation ownership ─────
+// ── the navigation admission: captured-scope currentness before the drain ──
 //
 // A selected-session switch and `/new` are USER NAVIGATIONS: after the barrier
-// freeze and BEFORE the admitted-writer drain, the runtime applies the owning
-// backend's `navigationKind`. A `stop-and-quiesce` backend (Direct) stops the
-// captured OLD generation EXACTLY once and a refused/unproven stop aborts
-// BEFORE any target open/create. A `detach-client` backend (Remote) dispatches
-// NO Host cancel: the old Host Turn keeps running, and the replaced Client
-// reference is released only after the synchronous commit.
+// freeze and BEFORE the admitted-writer drain, the runtime checks the captured
+// scope's currentness and rejects a stale capture before any target open/create.
+// Ordinary navigation dispatches NO Host cancel: the old Host Turn keeps
+// running, and the replaced Client reference is released only after the
+// synchronous commit.
 
 test('a Remote switch detaches the Client view: the busy Host owner is neither cancelled nor waited for', async () => {
   const h = harness()
@@ -1386,8 +1385,8 @@ test('a Remote switch detaches the Client view: the busy Host owner is neither c
   const scopeAuthority = installScope(h)
   const oldScope = scopeAuthority.captureLive()
   assert.ok(oldScope !== undefined)
-  // The Host owner is BUSY for the whole navigation: a stop-and-quiesce
-  // backend would have to stop and idle it before creating the target.
+  // The Host owner is BUSY for the whole navigation: the switch must neither
+  // cancel it nor wait for it to go idle before creating the target.
   const oldBinding = h.bindingOf('session-a')!
   oldBinding.setRunning(true)
 
@@ -1454,15 +1453,12 @@ test('a Remote switch into a RUNNING target commits without waiting for either o
     'the committed target is still running: the switch never waited for its idle')
 })
 
-test('withNavigation on a detach-client backend records "no stop" and never addresses the busy Host owner', async () => {
+test('withNavigation drains an admitted writer before its body and never addresses the busy Host owner', async () => {
   const h = harness()
   h.publishRetained('session-a')
   h.bindingOf('session-a')!.setRunning(true)
   const scopeAuthority = installScope(h)
-  const intent = {
-    scope: scopeAuthority.capture(),
-    admission: { oldStopAccepted: false },
-  }
+  const scope = scopeAuthority.capture()
   // A held writer keeps the drain open: the body must not run until it settles,
   // and no Host cancel may be dispatched while it waits.
   let releaseWriter!: () => void
@@ -1470,14 +1466,12 @@ test('withNavigation on a detach-client backend records "no stop" and never addr
   const oldScope = scopeAuthority.captureLive()
   assert.ok(oldScope !== undefined)
   const writer = h.runtime.withWriter(oldScope, async () => { await writerGate })
-  const task = h.runtime.withNavigation(intent, async () => {
-    assert.equal(intent.admission.oldStopAccepted, false,
-      'a detach-client navigation dispatches no stop, so it may report none')
+  const task = h.runtime.withNavigation(scope, async () => {
     h.events.push('navigation-body')
     return 'created'
   })
   await vi.waitFor(() => assert.equal(h.core.barrier.inTransition, true))
-  assert.equal(h.bindingOf('session-a')!.cancelCalls(), 0, 'a detach-client navigation never cancels the Host owner')
+  assert.equal(h.bindingOf('session-a')!.cancelCalls(), 0, 'a navigation never cancels the Host owner')
   assert.equal(h.events.includes('navigation-body'), false, 'the body still waits for the writer drain')
   releaseWriter()
   await writer
@@ -1492,9 +1486,9 @@ test('a recall deferred at a boundary is settled by the QUEUED stale navigation,
   const scopeA = scopeAuthority.captureLive()
   assert.ok(scopeA !== undefined)
   const binding = h.bindingOf('session-a')!
-  // The first navigation commits B (with one keepInbox stop); the second scoped
-  // intent was captured while A was current and is STALE by the time its gate
-  // turn comes, so it returns silently without a body.
+  // The first navigation commits B; the second scoped intent was captured
+  // while A was current and is STALE by the time its gate turn comes, so it
+  // returns silently without a body.
   const first = h.runtime.switchSession('session-b', scopeA)
   const second = h.runtime.switchSession('session-c', scopeA)
   assert.equal(h.core.gate.pending, true, 'the second intent is queued behind the first')
@@ -1539,7 +1533,7 @@ test('a stale captured switch scope never opens the target or stops the new owne
   assert.equal(h.core.currentSessionId(), 'session-c', 'the new owner stays current')
 })
 
-test('a switch to an archived target is refused before the navigation stops the old owner', async () => {
+test('a switch to an archived target is refused before the navigation admission', async () => {
   const h = harness({ archive: id => (id === 'session-b' ? 'archived' : 'current') })
   h.publishRetained('session-a')
   const opensBefore = h.calls.opens.length
@@ -2360,7 +2354,7 @@ test('a typed preflight rejection leaves the owner and retained references intac
   const old = h.publishRetained('session-a').owner
   const scope = installScope(h).capture()
   const refusal = new LifecycleError('unavailable', 'current', 'the requested target is unavailable')
-  const outcome = await h.runtime.withNavigation({ scope, admission: { oldStopAccepted: false } }, () =>
+  const outcome = await h.runtime.withNavigation(scope, () =>
     h.runtime.transitionTo({
       target: { id: 'session-b' },
       prepare: () => { throw refusal },

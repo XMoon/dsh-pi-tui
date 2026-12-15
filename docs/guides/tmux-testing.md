@@ -188,14 +188,17 @@ private `/tmp/tui-demo.XXXXXX/` (`.txt` plain + `.html` colored).
    when the draft is EXACTLY `exit`: a non-empty draft (e.g. a recalled
    entry still in the editor) makes it a normal message — clear the editor
    first. Any other wording (`exit!`, `Exit`) still submits to the model.
-2. **Fresh-window ↑ recall**: submit a message, quit, relaunch in the same
-   directory, press ↑ once — the editor must recall the MOST RECENT
-   submission (newest first). The first cut of this feature recalled the
-   OLDEST entry because the JSONL file is oldest-first while TuiApp's
-   recall API takes newest-first — the runner must reverse before seeding
-   (see `docs/architecture/input-history.md`). Verify the file exists:
-   `ls $DSH_HOME/user-history/` (md5(cwd) filenames).
-3. **Legacy migration**: use an isolated pre-upgrade history fixture; never seed or inspect a live profile. Verify the migrated JSONL output through the regression test.
+2. **Fresh-window ↑ recall**: submit a message, quit the Client (the Daemon
+   Host keeps the Session and accepted history), relaunch in the same
+   directory, and press ↑ once after the Host recall seed settles for the active
+   Session (or its proven blank-directory borrow) — the editor must recall the
+   MOST RECENT submission (newest first). Daemon recall comes from Host
+   accepted history, never from a Client JSONL file; see
+   `docs/architecture/input-history.md`.
+3. **Legacy JSONL is not imported**: old `$DSH_HOME/user-history/` JSONL files
+   are retained untouched and never seed ↑/↓ or Ctrl+R; do not create or inspect
+   them for current recall verification. Use an isolated profile if checking
+   legacy-data non-import/retention.
 
 Note: whether the model registers a subagent in the jobs registry depends on
 it passing `run_in_background: true` (both local runs took the continuable

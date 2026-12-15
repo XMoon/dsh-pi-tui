@@ -53,10 +53,8 @@ function composeSurface(session: { readonly validateAutoWorkspace?: () => Promis
     },
     ownership: { generation: () => 0, currentSessionId: () => undefined },
     transition: { pending: () => false, run: async (task: () => Promise<unknown>) => task() },
-    commandsRegistry: () => undefined,
     clientCommands: createClientCommandRegistry(parseCommand),
     direct: {
-      listScopedCommands: () => [],
       sessionStats: async () => undefined,
       lastAssistantText: async () => undefined,
       promptAdmission: async (_agent: never, _hasImages: boolean, task: () => Promise<unknown>) => task(),

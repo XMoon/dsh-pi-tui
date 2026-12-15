@@ -26,6 +26,7 @@ import assert from 'node:assert/strict'
 import { test, type TestContext } from 'vitest'
 import { connect } from '@stencil-hq/tern'
 import { mountTspRenderer, type TspRenderer } from '../../src/tui/tsp/session.ts'
+import { createInputMemoryRecall } from '../../src/client/history/memory-recall.ts'
 import { emptyStatusSnapshot, type StatusSnapshot, type StatusSnapshotReader } from '../../src/domain/status/types.ts'
 import { installTspPane, type TspPane } from '../support/tsp-terminal-fixture.ts'
 import { waitFixedSlice, waitUntil } from '../support/tsp-runner-harness.ts'
@@ -101,8 +102,9 @@ function snapshotFor(options: {
 interface Mounted {
   readonly pane: TspPane
   readonly renderer: TspRenderer
+  readonly recall: ReturnType<typeof createInputMemoryRecall>
   readonly calls: {
-    readonly submits: Array<{ readonly text: string; readonly gesture: string; readonly scopeToken: number | undefined; readonly draftAtDispatch: string }>
+    readonly submits: Array<{ readonly text: string; readonly gesture: string; readonly draftAtDispatch: string }>
     /** TSP I-A: every reach of the History-eligibility policy. */
     readonly eligibilityReads: string[]
     readonly cancels: number
@@ -146,12 +148,14 @@ async function mountComposerActions(t: TestContext, options: {
   t.onTestFinished(dispose)
   session = await connect({ timeout: 500, exitHooks: false })
   assert.ok(session)
+  const recall = createInputMemoryRecall()
   const renderer = acquired = mountTspRenderer(session, { copyVisual: async () => false,
     requestExit() {},
     onFatal: (e) => assert.fail(String(e)),
+    inputRecall: recall,
   })
   const calls = {
-    submits: [] as Array<{ text: string; gesture: string; scopeToken: number | undefined; draftAtDispatch: string }>,
+    submits: [] as Array<{ text: string; gesture: string; draftAtDispatch: string }>,
     eligibilityReads: [] as string[],
     cancels: 0,
     modelEntries: [] as Array<'models' | 'effort'>,
@@ -160,7 +164,7 @@ async function mountComposerActions(t: TestContext, options: {
   renderer.bindInput({
     exit() {},
     cancel: () => { calls.cancels += 1 },
-    submit: (text, request, scopeToken) => { calls.submits.push({ text, gesture: String(request), scopeToken, draftAtDispatch: renderer.composer.getDraft() }) },
+    submit: (text, request) => { calls.submits.push({ text, gesture: String(request), draftAtDispatch: renderer.composer.getDraft() }) },
     steer() {},
     pasteMedia: () => {},
     pastedPath: () => {},
@@ -188,6 +192,7 @@ async function mountComposerActions(t: TestContext, options: {
   const mounted: Mounted = {
     pane,
     renderer,
+    recall,
     calls,
     async commitStatus(snapshot) {
       const before = pane.frameCount()
@@ -295,13 +300,14 @@ test('Send refuses an empty draft and shares the actual clear-first Enter and bu
   assert.equal(calls.submits[0]?.text, 'hello composer')
   assert.equal(calls.submits[0]?.draftAtDispatch, '')
   assert.equal(calls.submits[0]?.gesture, 'enter')
-  assert.equal(typeof calls.submits[0]?.scopeToken, 'number')
+  assert.deepEqual([...m.recall.snapshot()], ['hello composer'], 'the click submit entered process recall')
   pane.key('second')
   pane.key('\r')
   await waitUntil('keyboard submit', () => calls.submits.length === 2)
   assert.equal(calls.submits[1]?.text, 'second')
   assert.equal(calls.submits[1]?.draftAtDispatch, '')
-  assert.notEqual(calls.submits[1]?.scopeToken, calls.submits[0]?.scopeToken)
+  assert.deepEqual([...m.recall.snapshot()], ['second', 'hello composer'],
+    'the keyboard submit entered process recall newest first')
   await m.commitStatus(snapshotFor({ busy: true, model: { displayName: 'luna-fast', id: 'luna-fast' } }))
   assert.ok(composerButtons(pane).has('composer-stop'))
   pane.key('queued message')
@@ -311,7 +317,8 @@ test('Send refuses an empty draft and shares the actual clear-first Enter and bu
   assert.deepEqual(calls.submits.map(entry => [entry.text, entry.gesture, entry.draftAtDispatch]), [
     ['hello composer', 'enter', ''], ['second', 'enter', ''], ['queued message', 'enter', ''],
   ])
-  assert.equal(new Set(calls.submits.map(entry => entry.scopeToken)).size, 3)
+  assert.deepEqual([...m.recall.snapshot()], ['queued message', 'second', 'hello composer'],
+    'every submitted input entered process recall in admission order')
   assert.deepEqual(calls.eligibilityReads, ['hello composer', 'second', 'queued message'])
 })
 

@@ -45,10 +45,6 @@ import { SessionArchivedAdmissionError, sessionArchivedAdmissionNotice } from '.
 import type { SessionOwnerRef } from './subject.ts'
 import {
   runTransitionTo,
-  SessionNavigationStopError,
-  type NavigationAdmission,
-  type NavigationIntent,
-  type NavigationStopFailure,
   type TransitionOutcome,
   type TransitionSteps,
 } from './transition.ts'
@@ -426,17 +422,13 @@ export interface SessionRuntime {
   transitionTo<T>(steps: TransitionSteps<T>): Promise<TransitionOutcome<T>>
   /**
    * Run ONE user-navigation transaction through the same transition gate and
-   * barrier. The transition admission applies the backend's navigation
-   * ownership BEFORE the admitted-writer drain: a `stop-and-quiesce` backend
-   * stops the intent's captured generation exactly once (a stale capture or a
-   * refused/unproven stop aborts before the body with
-   * {@link SessionNavigationStopError}, and `admission.oldStopAccepted` records
-   * the accepted stop so a later failure in `task` can state that the old Turn
-   * is already stopped), while a `detach-client` backend dispatches no Host
-   * stop, so `admission.oldStopAccepted` stays false and only the captured
-   * scope's currentness is checked.
+   * barrier. The caller captures `scope` synchronously before its first await.
+   * The barrier admission checks that captured scope's currentness after the
+   * freeze and BEFORE the admitted-writer drain, rejecting a stale capture with
+   * {@link SessionScopeSupersededError}; ordinary navigation never addresses
+   * the Host Turn.
    */
-  withNavigation<T>(intent: NavigationIntent, task: () => Promise<T> | T): Promise<T>
+  withNavigation<T>(scope: SessionScope, task: () => Promise<T> | T): Promise<T>
   /** Hand the TUI over to another persisted session (never throws). A scoped
    *  UI intent can supply its captured scope so a queued stale request is
    *  refused inside the transition gate before navigation side effects. */
@@ -599,71 +591,29 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
   }
 
   /**
-   * The user-navigation admission. A `stop-and-quiesce` backend sends ONE
-   * exact-owner stop here; a `detach-client` backend returns `nothing` after
-   * the capture check and dispatches no Host call. It runs INSIDE the frozen
-   * barrier: the scope check and the owner capture happen in the SAME
-   * synchronous stack as the backend call (exactly like the control
-   * admission), so a replacement published elsewhere can never receive this
-   * navigation's stop. A still-current capture is the ONLY prerequisite:
-   *
-   * - `stopped` (backend `committed`) — the backend accepted the STOP REQUEST;
-   *   only the transition's OLD-owner quiesce can prove the Turn stopped, and
-   *   the failure wording distinguishes "requested, not yet confirmed" from
-   *   "quiesced, cannot be resumed";
-   * - `nothing` — the surface is sessionless (there is no old owner to stop),
-   *   the runner is exiting (the transition is moot), or the backend's
-   *   `navigationKind` is `detach-client` (leaving a Session only releases
-   *   THIS Client's reference; the Host Turn keeps running and is never
-   *   addressed by a navigation cancel);
-   * - `failed` — ONLY a `committed` cancellation is permission to enter the
-   *   next phase. A proven refusal (`rejected`), a confirmed pre-dispatch
-   *   refusal (`cancelled`) and a dispatched-unproven stop (`indeterminate`)
-   *   all abort navigation. A `cancelled` result means the exact generation
-   *   could not be addressed, NOT that the Host has no running work; a Remote
-   *   `whenIdleOrAbort` returning `'unobservable'` for a rolled/released
-   *   binding is likewise not proof of idle, and is never reached on this
-   *   path. An
-   *   indeterminate stop is never retried.
-   * A stale capture aborts FIRST: another navigation owns the surface, and
-   * this intent must not stop the replacement's work.
-   */
-  const navigationStop = async (scope: SessionScope): Promise<
-    | { readonly kind: 'nothing' }
-    | { readonly kind: 'failed'; readonly failure: NavigationStopFailure }
-  > => {
-    if (deps.lifecycleSignal.aborted) return { kind: 'nothing' }
-    if (!deps.isScopeCurrent(scope)) {
-      return { kind: 'failed', failure: { settlement: 'stale', detail: '' } }
-    }
-    // Ordinary Client navigation detaches the Client view without stopping the
-    // Host Turn.
-    return { kind: 'nothing' }
-  }
-
-  /**
    * The barrier half of a navigation admission (the caller holds the gate):
-   * freeze → scope currentness check → admitted writer drain → transition body.
+   * freeze → captured-scope currentness check → admitted writer drain →
+   * transition body. Ordinary Client navigation detaches the Client view
+   * without stopping or waiting for the Host Turn.
    */
-  const runNavigationTransition = <T>(intent: NavigationIntent, task: () => Promise<T> | T): Promise<T> =>
+  const runNavigationTransition = <T>(scope: SessionScope, task: () => Promise<T> | T): Promise<T> =>
     core.barrier.runTransition(
       async () => task(),
-      async () => {
-        const stop = await navigationStop(intent.scope)
-        if (stop.kind === 'failed') throw new SessionNavigationStopError(stop.failure)
-        intent.admission.oldStopAccepted = false
+      () => {
+        if (deps.lifecycleSignal.aborted) return
+        if (!deps.isScopeCurrent(scope)) throw new SessionScopeSupersededError()
       },
     )
 
   /**
    * Run one navigation task through the gate and ALWAYS close the
    * deferred-queue-recall window at its end. A queue pull-back admitted before
-   * the freeze can finish during the stop, remove its occurrences and DEFER its
-   * local restore to the pending transition — whose production predicate is
-   * `gate.pending || barrier.inTransition`, so a QUEUED later task also keeps it
-   * pending. The body's own settle restores it only when the body runs; a
-   * refused admission, a stale scoped recheck and a stop failure never reach
-   * that body.
+   * the freeze can finish during the transition, remove its occurrences and
+   * DEFER its local restore to the pending transition — whose production
+   * predicate is `gate.pending || barrier.inTransition`, so a QUEUED later task
+   * also keeps it pending. The body's own settle restores it only when the body
+   * runs; a refused admission, a stale scoped recheck and a stale admission
+   * never reach that body.
    *
    * The settle is registered DIRECTLY on the gate task promise. The gate's own
    * `active=false` reaction was registered first, and the next queued task is
@@ -678,12 +628,12 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
     core.gate.run(task).finally(() => deps.surface.settlePendingQueueRecalls(false))
 
   /**
-   * Run ONE user-navigation transaction through the gate + barrier. The stop
-   * and drain run BEFORE the body; the body then creates and commits exactly
-   * like {@link transitionTo}.
+   * Run ONE user-navigation transaction through the gate + barrier. The
+   * currentness check and admitted-writer drain run BEFORE the body; the body
+   * then creates and commits exactly like {@link transitionTo}.
    */
-  const withNavigation = <T>(intent: NavigationIntent, task: () => Promise<T> | T): Promise<T> =>
-    runNavigationGate(() => runNavigationTransition(intent, task))
+  const withNavigation = <T>(scope: SessionScope, task: () => Promise<T> | T): Promise<T> =>
+    runNavigationGate(() => runNavigationTransition(scope, task))
 
   /** The ONE first-owner publication body shared by ordinary first-session
    *  creation and actual-id explicit New. The caller owns the later C-shape
@@ -698,15 +648,14 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
   }
 
   /**
-   * Run one ordinary session transition/switch: quiesce (only when the backend
-   * owns the replaced owner's Host lifecycle) the old owner, run the caller's
+   * Run one ordinary session transition/switch: run the caller's
    * preflight/create, commit the visible handle through the fixed order
    * (`runOrdinaryCommit`, plan §4A) and retire the old owner. The committed
    * child always stands: a post-commit failure is contained and reported as a
-   * failed step. ONE deliberate exception: when the lifecycle aborts during the
-   * post-commit child quiesce, the transition returns early — the surface init
-   * and the switch report are skipped (the exiting runner's retirement takes
-   * over) and the outcome stays successful.
+   * failed step. ONE deliberate exception: when the lifecycle aborts after the
+   * commit, the transition returns early — the surface init and the switch
+   * report are skipped (the exiting runner's retirement takes over) and the
+   * outcome stays successful.
    */
   const transitionTo = async <T>(steps: TransitionSteps<T>): Promise<TransitionOutcome<T>> => {
     core.bumpNavigationEpoch()
@@ -753,11 +702,6 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
     }
     try {
       const outcome = await runTransitionTo<T>({
-        quiesceOld: async () => {
-          // Client navigation detaches the Client view without stopping or
-          // waiting on the Host Turn; admitted Client writers already drained
-          // in the barrier and the old Client reference is released after commit.
-        },
         commit: (next) => {
           const nextHandle = next as SessionHandle
           const commitCurrent = (): boolean => !deps.lifecycleSignal.aborted
@@ -904,7 +848,7 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
                 deps.surface.retireStaleModelPicker()
                 // External review P2-B: the new owner IS published here, so the
                 // replaced subject's modal must already be out of the seat before
-                // the post-commit awaits below (retirement, quiesce, hydration).
+                // the post-commit awaits below (retirement, hydration).
                 if (oldOwner !== undefined && oldOwner !== nextOwner) {
                   deps.surface.withdrawReplacedPresentation()
                 }
@@ -1075,23 +1019,20 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
    * (open → commit) runs inside the session-transition gate, so it can never
    * interleave with another ordinary transition.
    *
-   * A switch is a USER NAVIGATION: the barrier admission applies the backend's
-   * navigation ownership before the admitted writers drain (a
-   * `stop-and-quiesce` backend stops the captured OLD generation once, a
-   * `detach-client` backend sends no Host stop and waits for no idle). A
-   * SCOPED intent (the Session Browser's captured row) is fenced by that
-   * capture: a stale one is a superseded navigation and settles silently. An
-   * UNSCOPED intent (a picker selection made against the live surface)
-   * captures its scope INSIDE the gate right before the freeze, so a queued
-   * later selection still follows the FIFO and never inherits an older
-   * generation. A refused or unproven stop keeps the CURRENT session live and
-   * says why.
+   * A switch is a USER NAVIGATION: the barrier admission checks the captured
+   * scope's currentness after the freeze and before the admitted writers drain;
+   * ordinary navigation never stops or waits for the Host Turn. A SCOPED intent
+   * (the Session Browser's captured row) is fenced by that capture: a stale one
+   * is a superseded navigation. An UNSCOPED intent (a picker selection made
+   * against the live surface) captures its scope INSIDE the gate right before
+   * the freeze, so a queued later selection still follows the FIFO and never
+   * inherits an older generation. A refused admission keeps the CURRENT session
+   * live and says why.
    */
   /** SB-3: the archive admission of ONE navigation target. It runs BEFORE the
-   *  barrier's navigation stop, so a target the Client already proves
-   *  archived/unknown never stops the current owner. A `detach-client` backend
-   *  sends no Host stop and delegates an unknown view to the ONE lifecycle
-   *  open's bounded authoritative proof. */
+   *  barrier admission, so a target the Client already proves archived/unknown
+   *  never enters the transition admission; an unknown view delegates to the
+   *  ONE lifecycle open's bounded authoritative proof. */
   const archiveNavigationRefusal = (targetSessionId: string): SessionSwitchOutcome | undefined => {
     const state = deps.archiveEligibility(targetSessionId)
     if (state !== 'archived') return undefined
@@ -1106,10 +1047,9 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
     const runLocked = (scope: SessionScope): Promise<SessionSwitchOutcome> => {
       const refused = archiveNavigationRefusal(sessionId)
       if (refused !== undefined) return Promise.resolve(refused)
-      const intent: NavigationIntent = { scope, admission: { oldStopAccepted: false } }
-      return runNavigationTransition(intent, async () => {
+      return runNavigationTransition(scope, async () => {
         try {
-          return await switchSessionLockedOutcome(sessionId, intent.admission)
+          return await switchSessionLockedOutcome(sessionId)
         } finally {
           // Preflight can fail before `transitionTo` is reached; settle any
           // recall that was waiting on this transition in that case.
@@ -1117,20 +1057,17 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
         }
       })
     }
-    const mapStopFailure = (error: unknown): SessionSwitchOutcome => {
-      if (!(error instanceof SessionNavigationStopError)) throw error
+    const mapSupersededFailure = (error: unknown): SessionSwitchOutcome => {
+      if (!(error instanceof SessionScopeSupersededError)) throw error
       // A stale capture is a locally superseded navigation: the surface
       // already moved, so the intent is definitely not applied here.
-      if (error.settlement === 'stale') {
-        return { kind: 'superseded', message: 'the session changed before this switch could start' }
-      }
-      return { kind: 'failed', message: `${error.message}; the session was not switched` }
+      return { kind: 'superseded', message: 'the session changed before this switch could start' }
     }
     /**
      * A switch INTO the session already current is a NO-OP: it replaces nothing,
-     * so it must NOT stop the current owner's turn. Evaluated INSIDE the gate,
-     * so a queued intent whose target became current in the meantime skips the
-     * stop too — on BOTH the scoped and the unscoped admission.
+     * so it has no navigation effect. Evaluated INSIDE the gate, so a queued
+     * intent whose target became current in the meantime skips the admission
+     * too — on BOTH the scoped and the unscoped admission.
      */
     const noOpSwitch = (): SessionSwitchOutcome | undefined => {
       if (core.currentSessionId() !== sessionId) return undefined
@@ -1146,7 +1083,7 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
         // TURN COMES: every earlier transition already settled, and the capture
         // and the barrier freeze still happen in the SAME synchronous stack.
         return runLocked(deps.captureScope())
-      }).catch(mapStopFailure)
+      }).catch(mapSupersededFailure)
     }
     if (!deps.isScopeCurrent(expectedScope)) {
       return Promise.resolve<SessionSwitchOutcome>({ kind: 'superseded', message: 'the session changed before this switch could start' })
@@ -1161,7 +1098,7 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
       if (noOp !== undefined) return noOp
       core.bumpNavigationEpoch()
       return runLocked(expectedScope)
-    }).catch(mapStopFailure)
+    }).catch(mapSupersededFailure)
   }
 
   /** Compatibility projection for callers that only need the old error string
@@ -1183,39 +1120,20 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
 
   const switchSessionLockedOutcome = async (
     sessionId: string,
-    admission: NavigationAdmission,
   ): Promise<SessionSwitchOutcome> => {
-    // Every failure AFTER an ACCEPTED stop distinguishes the two proven
-    // states: the old Turn is stopped and can never be resumed only once the
-    // pre-commit quiesce completed; before that, the stop is merely requested.
-    const stopNote = (quiesced: boolean): string => {
-      if (!admission.oldStopAccepted) return ''
-      return quiesced
-        ? '; old turn stopped (cannot resume)'
-        : '; turn stop requested (not yet confirmed)'
-    }
     // Draft cleanup happens ONLY after the switch committed (the transaction
     // returned ok): a refused/failed switch keeps the CURRENT session and its
     // staged drafts intact — clearing up front would orphan the editor's
     // placeholders on every failed switch.
-    let oldOwnerQuiesced = false
     try {
       if (deps.lifecycleSignal.aborted) return { kind: 'cancelled' }
       // The SAME admission applies again at this later synchronous cut: a
-      // target archived between the pre-stop check and the body never reaches
-      // an open. A stop that was already legally accepted keeps its truthful
-      // phase note — the refusal never hides it.
+      // target archived between the pre-admission check and the body never
+      // reaches an open.
       const refusedNow = archiveNavigationRefusal(sessionId)
-      if (refusedNow !== undefined) {
-        return refusedNow.kind === 'failed'
-          ? { kind: 'failed', message: `${refusedNow.message}${stopNote(oldOwnerQuiesced)}` }
-          : refusedNow
-      }
+      if (refusedNow !== undefined) return refusedNow
       const result = await transitionTo({
         target: { id: sessionId },
-        // The quiesce callback is the ONLY proof that the old Turn reached
-        // idle; the failure note below distinguishes it from a stop request.
-        onOldOwnerQuiesced: () => { oldOwnerQuiesced = true },
         // A rejected open leaves the target untouched: no pin, no retry — the
         // CURRENT session stays live and the user can retry the switch.
         create: async () => requireOpened(await deps.lifecycle.open({
@@ -1238,22 +1156,22 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
             return result.error.publishedSessionId !== undefined
               ? {
                   kind: 'indeterminate',
-                  message: `${result.message}${stopNote(oldOwnerQuiesced)} — do not retry automatically`,
+                  message: `${result.message} — do not retry automatically`,
                 }
               : { kind: 'superseded', message: 'the session changed before this switch completed' }
           }
           if (result.error.settlement === 'indeterminate') {
-            return { kind: 'indeterminate', message: `${result.message}${stopNote(oldOwnerQuiesced)} — do not retry automatically` }
+            return { kind: 'indeterminate', message: `${result.message} — do not retry automatically` }
           }
         }
         // The resume failed: the CURRENT session is still live. The full
         // official message (including its raw-log path) stays in the
         // diagnostic log; the NOTICE drops the path so the actionable refusal
-        // plus the old-turn note fit a 44x20 viewport without scrolling the
-        // current Session card away.
+        // fits a 44x20 viewport without scrolling the current Session card
+        // away.
         deps.diag.warn('session switch refused', { sessionId, message: result.message })
         const displayMessage = result.message.replace(/\s+\(raw log: .*\)$/u, '')
-        return { kind: 'failed', message: `${displayMessage}${stopNote(oldOwnerQuiesced)}` }
+        return { kind: 'failed', message: displayMessage }
       }
       // The switch COMMITTED: staged drafts are per-session UI state — drop the
       // unpinned ones now (never durable attachments). In-flight submissions
@@ -1265,7 +1183,7 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
       const message = safeErrorMessage(error)
       deps.surface.reportSwitchFailure(sessionId, message)
       // The CURRENT session is still live.
-      return { kind: 'failed', message: `switch failed: ${message}${stopNote(oldOwnerQuiesced)}` }
+      return { kind: 'failed', message: `switch failed: ${message}` }
     }
   }
 

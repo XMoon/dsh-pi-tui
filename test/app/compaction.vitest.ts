@@ -321,8 +321,6 @@ function routingProbe(options: { readonly working?: boolean } = {}) {
     extendLoadedHistory: () => false,
     settleLocalSubmitAck: () => {},
     markSubmitLatency: () => {},
-    observeDurableSubmission: () => {},
-    observeDirectPendingSubmissionEvent: () => false,
     markContextDirty: () => { dirty += 1 },
     refreshContextMeasurement: reason => { measures.push(reason) },
     currentWorkingFromLog: () => workingNow,

@@ -88,13 +88,6 @@ test('a session generation bump through SurfaceRuntime retires View strong cells
       summaryKeys: toolSummaryKeys,
       isCleanedUp: () => false,
       refreshStatusCheap: () => {},
-      folds: { title: () => undefined },
-      direct: {
-        installModelSelection: () => {},
-        assistantStreamBaselineFor: () => [],
-        planActive: () => false,
-        effectiveCwd: () => '/workspace',
-      },
       status: {
         setGoalText: () => {},
         refresh: () => {},
@@ -105,17 +98,10 @@ test('a session generation bump through SurfaceRuntime retires View strong cells
         markContextDirty: () => {},
         refreshContextMeasurement: () => {},
       },
-      history: {
-        rememberCwd: () => {},
-        currentCwd: () => '/workspace',
-        records: () => [],
-        setLastContent: () => {},
-        readSessionRecall: async () => ({ entries: [], writeIds: [] }),
-      },
-      currentness: { captureGeneration: () => 0, isStillCurrent: () => true },
       commands: { register: () => {} },
       submission: { clearPending: () => {} },
       viewer: { resetAutoPop: () => {}, teardownForSessionSwap: () => {} },
+      remote: { read: async () => undefined, running: () => undefined, facts: () => ({}) },
     })
     const ownership = createSessionOwnershipCore({
       isSurfaceDisposed: () => surface.app.isDisposed(),

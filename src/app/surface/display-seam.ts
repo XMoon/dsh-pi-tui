@@ -34,7 +34,6 @@ import type { StreamingToolPreview } from './streaming-tool-preparing.ts'
 import type { StatusPatch } from '../../domain/status/types.ts'
 import type { TranscriptMessage, TurnActivity } from '../../domain/transcript/types.ts'
 import type { TranscriptWindowState } from '../../domain/transcript/window.ts'
-import type { HistoryScopeSettlement } from '../../client/history/recall-scope.ts'
 import type { StatusData, DisplaySubjectPresentation } from '../../tui-app.ts'
 
 /**
@@ -220,26 +219,9 @@ export interface SurfaceDisplaySeam {
    * sites consult this before merging.
    */
   retainsStaleDraftRestore(): boolean
-  /** Replace the recall projection with the CURRENT workspace's rows. On the
-   * Direct backend each renderer owns ONE Client-local recall kernel
-   * (`src/client/history/recall-scope.ts`) and commits the reset into it; the
-   * PiTui adapter additionally mirrors the kernel's snapshot into its editor's
-   * ↑/↓ stack. The Daemon/Split Client's recall is its process memory and is
-   * not an external import target, so there the call is inert. Neither backend
-   * renders, clears a draft or opens a second persistence owner.
-   * @param entries - the current Session's rows, most recent first.
-   * @param owner - the owner whose hydration committed this reseed. Omitted
-   *   for the sessionless boot seed, which only seeds the recall pool.
-   * @param writeIds - optional provenance of a cold cross-cwd seed, positionally
-   *   aligned with `entries`; the kernel uses it to rebuild the open scope's
-   *   true append prefix. Omitted by every other caller. */
-  resetInputHistory(entries: readonly string[], owner?: string, writeIds?: readonly (string | undefined)[]): void
-  /** Open the editor-recall scope of the owner a Session commit section is
-   * publishing (or creating): the following {@link resetInputHistory} for that
-   * owner must reconcile the inputs accepted since the publication
-   * (scope-bound temporary submissions) instead of dropping them. Every
-   * Direct-mounted renderer records it in its own kernel; the Daemon/Split
-   * Client only retires the outgoing browse/caret (its process list stays). */
+  /** A Session publication opens a new editor-recall scope: retire the
+   * outgoing browse bookmark and rebuild the renderer's disposable projection
+   * from the already-bound Client-root recall memory. */
   beginInputHistoryScope(owner: string | undefined): void
   /**
    * Re-project the CURRENT recall authority after an ASYNCHRONOUS same-scope
@@ -257,13 +239,6 @@ export interface SurfaceDisplaySeam {
    * reattach/HMR must not call this.
    */
   resetInputRecallScope(): void
-  /** Record ONE settlement of the open editor-recall scope, IN APPEND ORDER:
-   * called from the SAME synchronous stack as the append (or from the policy
-   * skip that settled without a row). The occurrence token attributes the
-   * settlement to exactly one accepted submission; the order is the file's row
-   * order, which is what the following {@link resetInputHistory} maps.
-   * @param settlement - the settled occurrence's facts. */
-  settleScopeInput(settlement: HistoryScopeSettlement): void
   /** Clear the search result readout (chrome-only; harmless on TSP). */
   setSearchResult(index: number, count: number): void
 

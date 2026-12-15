@@ -34,6 +34,7 @@ import { createAppLifecycleGuard } from '../support/app-lifecycle-guard.ts'
 import { afterEach, test } from 'vitest'
 import { visibleWidth } from '@xmoon76/pi-tui'
 import { TuiApp, type TuiAppOptions } from '../../src/tui-app.ts'
+import { createInputMemoryRecall } from '../../src/client/history/memory-recall.ts'
 import { EditorRegistry } from '../../src/extension/internal/editor-registry.ts'
 import { HistoryPanel } from '../../src/tui/panels/history-panel.ts'
 import { planTaskQuickLayout } from '../../src/tui/panels/task-quick-accessory.ts'
@@ -1885,7 +1886,10 @@ test('a compose before the Editor republishes its layout heals through the exist
  * verdict is the FINAL painted Footer plus the REAL Down route.
  */
 test('returning from history browse repaints the ↓ hint the real Down route admits', async () => {
-  const h = await startQuick({ cols: 40, rows: 24, roster: [job('j1', 'build', 'running')] })
+  const h = await startQuick({
+    cols: 40, rows: 24, roster: [job('j1', 'build', 'running')],
+    appOptions: { inputRecall: createInputMemoryRecall() },
+  })
   await h.vt.waitForRender()
 
   // Seed ONE history entry through the REAL submit path.

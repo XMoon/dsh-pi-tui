@@ -54,7 +54,6 @@ type ModelCommandRunner = Pick<
   | 'isFirstActivationPending'
   | 'isSessionScopeCurrent'
   | 'applyPermissionPreset'
-  | 'backendKind'
   | 'modelDefaultWritePending'
   | 'pendingPreset'
   | 'requireLiveSessionScope'
@@ -232,7 +231,7 @@ export function createModelCommands(deps: ModelCommandDeps): ModelCommandRegistr
               closeOwnedPicker()
               return 'cancelled'
             }
-            if (runner.backendKind === 'remote' && runner.modelDefaultWritePending?.() === true) {
+            if (runner.modelDefaultWritePending?.() === true) {
               presentation.notify('A model default save is still pending — wait for the Host to confirm it', 'info')
               closeOwnedPicker()
               return 'cancelled'

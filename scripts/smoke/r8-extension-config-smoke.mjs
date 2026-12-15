@@ -26,8 +26,6 @@
  *  - P1-08 the PACKED `./extension-config` export, declaration file and static
  *    dependency graph;
  *  - P1-09 the plain DSH Host plugin (no `dshPiTui`) staying fully native.
- *  - P3-03/P3-04 the real Direct TUI painting the packed A/B Footer
- *    contributions and executing a real `/r8-a` slash command (tmux PTY).
  *
  * Output: a machine-readable evidence JSON and a short log under the gitignored
  * `temp/r8/pr1/<stamp>/`. Exit code is non-zero when any judged gate FAILs.
@@ -47,7 +45,6 @@ import {
   cpSync,
   existsSync,
   mkdirSync,
-  mkdtempSync,
   readFileSync,
   readdirSync,
   rmSync,
@@ -57,8 +54,7 @@ import {
 } from 'node:fs'
 import { createRequire } from 'node:module'
 import { dirname, join, resolve } from 'node:path'
-import { fileURLToPath, pathToFileURL } from 'node:url'
-import { parse as parseYaml } from 'yaml'
+import { fileURLToPath } from 'node:url'
 
 import {
   discoverClientExtension,
@@ -225,7 +221,7 @@ async function hostChild() {
   writeFileSync(process.env.R8_PR1_OVERLAY, HOST_ONLY_PATCH)
   // The production launcher runs local-host.mjs as the main module and lets the
   // entry declare that same path; reproduce that contract so `tui-startup`
-  // takes the Host-only branch instead of the Direct TUI-surface verdict.
+  // recognizes the actual Host-only entry.
   process.argv[1] = hostEntry
   process.env.DSH_PI_TUI_ROLE = 'host'
   process.env.DSH_PI_TUI_HOST_ENTRY = hostEntry
@@ -323,62 +319,6 @@ async function hostChild() {
         await attempt(step, () => ctx.get('settings').replace(step.ns, { data: new Date() }))
         snapshot(step.name)
       }
-      if (step.kind === 'extension-port') {
-        // PR-2: exercise the new semantic port on THIS real official Host
-        // Settings authority (both the rc.5 and the rc.3 qualification boots).
-        try {
-          const { DirectExtensionConfigsConfig } = await import(
-            pathToFileURL(join(process.env.R8_PR1_WORKTREE, 'src/runtime/direct/config-direct.ts')).href
-          )
-          const config = new DirectExtensionConfigsConfig(ctx)
-          const factsOf = read => read.kind === 'ready'
-            ? {
-                kind: read.kind,
-                revision: read.revision,
-                effective: read.effective,
-                inherited: read.inherited,
-                user: read.user,
-                userDataPresent: read.userDataPresent,
-              }
-            : { kind: read.kind, reason: read.reason }
-          const a0 = config.read('@r8-pr1-fixture/a')
-          const b0 = config.read('@r8-pr1-fixture/b')
-          if (a0.kind !== 'ready' || b0.kind !== 'ready') {
-            throw new Error(`extension port rows must be readable (${a0.kind}/${b0.kind})`)
-          }
-          const writeA = await config.mutate('@r8-pr1-fixture/a', [
-            { op: 'set', path: ['label'], value: 'alpha-port' },
-          ], a0.revision, a0.generation)
-          const a1 = config.read('@r8-pr1-fixture/a')
-          const b1 = config.read('@r8-pr1-fixture/b')
-          const stale = a1.kind === 'ready'
-            ? await config.mutate('@r8-pr1-fixture/a', [
-                { op: 'set', path: ['label'], value: 'alpha-port-stale' },
-              ], a0.revision, a1.generation)
-            : { kind: 'not-run' }
-          const a2 = config.read('@r8-pr1-fixture/a')
-          report.snapshots.push({
-            name: step.name,
-            outcome: 'ok',
-            port: {
-              a0: factsOf(a0),
-              b0: factsOf(b0),
-              writeA: writeA.kind,
-              a1: factsOf(a1),
-              b1: factsOf(b1),
-              stale: stale.kind,
-              a2: factsOf(a2),
-            },
-          })
-        } catch (error) {
-          report.snapshots.push({
-            name: step.name,
-            outcome: 'error',
-            errorName: error.name,
-            errorMessage: error.message,
-          })
-        }
-      }
       if (step.kind === 'pm-bundle') {
         await attempt(step, () => ctx.get('pluginManager').setBundleEnabled(step.bundle, step.enabled))
         snapshot(step.name)
@@ -419,12 +359,6 @@ async function hostChild() {
 function readSentinel() {
   const path = process.env.R8_EXTENSION_CONFIG_SENTINEL
   if (path === undefined || !existsSync(path)) return []
-  return readFileSync(path, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line))
-}
-
-/** Read one explicit sentinel path (the Direct-TUI phase owns its own file). */
-function readSentinelFrom(path) {
-  if (!existsSync(path)) return []
   return readFileSync(path, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line))
 }
 
@@ -469,282 +403,6 @@ function runHost({ env, runRoot, stampDir, sentinel, label, steps = [], extraPat
 }
 
 const bootAudit = { sentinelEvents: [], fixtureTuiRows: [] }
-
-/** Quote one shell word for the real Direct TUI command line. */
-function shellQuote(value) {
-  return `'${String(value).replaceAll("'", "'\\''")}'`
-}
-
-/**
- * Real Direct-TUI product proof for the Client-local `./tui` loader.
- *
- * The SAME isolated profile (candidate + packed fixtures installed by the
- * official `dsh plugin` command) is booted by the real `dsh --profile pi-tui`
- * binary inside a real tmux PTY; the assertion reads the painted Footer and a
- * real `/r8-a` slash-command execution recorded by the fixture itself.
- */
-async function runDirectTuiQualification({ env, runRoot, stampDir, sentinel }) {
-  if (process.platform === 'win32') {
-    notVerified('P3-03', 'real Direct TUI paints fixture A + B Footer contributions', 'the Direct TUI PTY lane is not supported on win32')
-    notVerified('P3-04', 'real Direct TUI slash input executes the external package command', 'the Direct TUI PTY lane is not supported on win32')
-    return
-  }
-  const tmuxVersion = spawnSync('tmux', ['-V'], { encoding: 'utf8' })
-  if (tmuxVersion.status !== 0) {
-    notVerified('P3-03', 'real Direct TUI paints fixture A + B Footer contributions', 'tmux is not installed in this environment')
-    notVerified('P3-04', 'real Direct TUI slash input executes the external package command', 'tmux is not installed in this environment')
-    return
-  }
-  const session = `r8-pr3-direct-${String(process.pid)}-${String(Date.now())}`
-  const workDir = join(stampDir, 'direct-work')
-  mkdirSync(workDir, { recursive: true })
-  writeFileSync(sentinel, '')
-  const command = `env -u NO_COLOR DSH_HOME=${shellQuote(env.DSH_HOME)} DSH_PI_TUI_BACKEND=direct TERM=xterm-256color R8_EXTENSION_CONFIG_SENTINEL=${shellQuote(sentinel)} ${shellQuote(realBinOf('dsh'))} --profile ${PROFILE}`
-  const tmux = args => spawnSync('tmux', args, { encoding: 'utf8' })
-  try {
-    const started = tmux(['new-session', '-d', '-s', session, '-x', '140', '-y', '42', '-c', workDir])
-    if (started.status !== 0) throw new Error(`tmux new-session failed: ${started.stderr ?? ''}`)
-    tmux(['send-keys', '-t', session, '-l', command])
-    tmux(['send-keys', '-t', session, 'Enter'])
-    const deadline = Date.now() + 180_000
-    let frame = ''
-    const seen = new Set()
-    while (Date.now() < deadline) {
-      const captured = tmux(['capture-pane', '-t', session, '-p'])
-      frame = captured.stdout ?? ''
-      for (const needle of ['R8-A-LIVE', 'R8-B-LIVE']) {
-        if (frame.includes(needle)) seen.add(needle)
-      }
-      if (seen.size === 2) break
-      if (spawnSync('tmux', ['has-session', '-t', session]).status !== 0) break
-      await new Promise(resolve => setTimeout(resolve, 200))
-    }
-    check('P3-03', seen.has('R8-A-LIVE') && seen.has('R8-B-LIVE'),
-      'the real Direct TUI paints both external Footer contributions',
-      seen.size === 2 ? 'R8-A-LIVE + R8-B-LIVE painted' : `painted=${[...seen].join(',')} lastFrame=${JSON.stringify(frame.slice(-400))}`)
-    // P3-04: the slash input path runs BEFORE the Settings journey so the PR-4
-    // probe cannot perturb the already-proven composer phase.
-    tmux(['send-keys', '-t', session, '-l', '/r8-a'])
-    // Wait for the REAL painted composer to hold the text before Enter: an
-    // input sent before the surface accepts it would be lost, not delayed.
-    const composerDeadline = Date.now() + 30_000
-    let composerHeld = false
-    while (Date.now() < composerDeadline) {
-      const captured = tmux(['capture-pane', '-t', session, '-p']).stdout ?? ''
-      if (captured.includes('/r8-a')) {
-        composerHeld = true
-        break
-      }
-      if (spawnSync('tmux', ['has-session', '-t', session]).status !== 0) break
-      await new Promise(resolve => setTimeout(resolve, 100))
-    }
-    if (!composerHeld) throw new Error('the real Direct TUI composer never painted /r8-a')
-    tmux(['send-keys', '-t', session, 'Enter'])
-    const commandDeadline = Date.now() + 30_000
-    let commandRecord
-    while (Date.now() < commandDeadline && commandRecord === undefined) {
-      commandRecord = readSentinelFrom(sentinel).find(line => line.event === 'command-call' && line.package === '@r8-pr1-fixture/a')
-      if (commandRecord === undefined) await new Promise(resolve => setTimeout(resolve, 100))
-    }
-    check('P3-04', commandRecord !== undefined,
-      'the real Direct TUI slash input executes the external package handler',
-      commandRecord === undefined ? 'no fixture command-call record' : JSON.stringify({ event: commandRecord.event, package: commandRecord.package }))
-
-    // ── R8-E PR-4: real Settings → Extensions persisted-setting journey ─────
-    if (process.env.R8_PR4_DIRECT_PROBE !== '1') {
-      notVerified('P4-10', 'real Direct TUI edits A and B persisted settings through Settings → Extensions and survives a restart',
-        'the explicit R8_PR4_DIRECT_PROBE=1 qualification input was not supplied')
-    } else {
-      try {
-        const send = (...keys) => tmux(['send-keys', '-t', session, ...keys])
-        const waitForText = async (needles, timeout = 30_000) => {
-          const until = Date.now() + timeout
-          let last = ''
-          while (Date.now() < until) {
-            last = tmux(['capture-pane', '-t', session, '-p']).stdout ?? ''
-            if (needles.every(needle => last.includes(needle))) return last
-            await new Promise(resolve => setTimeout(resolve, 100))
-          }
-          throw new Error(`the real TUI never painted ${needles.join(' + ')}; last frame=${JSON.stringify(last.slice(-800))}`)
-        }
-        const profileDir = join(env.DSH_HOME, 'profiles', PROFILE)
-        const readUserPatch = () => {
-          const patch = parseYaml(readFileSync(join(profileDir, 'cordis.patch.yml'), 'utf8'))
-          const rows = Array.isArray(patch) ? patch : []
-          return {
-            a: rows.find(row => row?.id === extensionConfigRowId('@r8-pr1-fixture/a'))?.config?.data,
-            b: rows.find(row => row?.id === extensionConfigRowId('@r8-pr1-fixture/b'))?.config?.data,
-          }
-        }
-        const waitForPatch = async (predicate, label) => {
-          const until = Date.now() + 30_000
-          let last
-          while (Date.now() < until) {
-            last = readUserPatch()
-            if (predicate(last)) return last
-            await new Promise(resolve => setTimeout(resolve, 100))
-          }
-          throw new Error(`${label}: the official USER patch never reached the target value; last=${JSON.stringify(last)}`)
-        }
-        // P4-08: the SAME real PTY gets an SGR pointer-only journey, not just
-        // keyboard navigation. tmux writes the exact SGR press/release bytes
-        // into the production AltScreen; geometry comes from the painted frame.
-        try {
-          const captureLines = () => (tmux(['capture-pane', '-t', session, '-p']).stdout ?? '').split('\n')
-          const clickText = async (text, label, pick = line => line.includes(text)) => {
-            const lines = captureLines()
-            const row = lines.findIndex(pick)
-            if (row < 0) throw new Error(`${label}: no painted row for ${JSON.stringify(text)}; frame=${JSON.stringify(lines.map((line, index) => `${index}:${line}`))}`)
-            const col = Math.max(0, lines[row].indexOf(text))
-            tmux(['send-keys', '-t', session, '-l', `\x1b[<0;${col + 1};${row + 1}M`])
-            await new Promise(resolve => setTimeout(resolve, 80))
-            tmux(['send-keys', '-t', session, '-l', `\x1b[<0;${col + 1};${row + 1}m`])
-            await new Promise(resolve => setTimeout(resolve, 200))
-          }
-          const waitForSettled = async label => {
-            const deadline = Date.now() + 30_000
-            let last = ''
-            while (Date.now() < deadline) {
-              last = (tmux(['capture-pane', '-t', session, '-p']).stdout ?? '')
-              if (last.includes('Change…') && !last.includes('Saving…') && !last.includes('Choose value')) return
-              await new Promise(resolve => setTimeout(resolve, 100))
-            }
-            throw new Error(`${label}: the pointer settlement never returned to browse; last=${JSON.stringify(last.slice(-800))}`)
-          }
-          // Enter Settings from the composer, then use ONLY real SGR pointer
-          // events inside the production AltScreen for category/group/row/action.
-          send('-l', '/settings')
-          await waitForText(['/settings'], 20_000)
-          send('Enter')
-          await waitForText(['Settings · Categories'], 30_000)
-          await clickText('Extensions', 'P4-08 Extensions category', line => line.includes('Extensions') && !line.includes('Settings ·'))
-          await waitForText(['R8 A label'])
-          await clickText('R8 A label', 'P4-08 A row')
-          await clickText('Change…', 'P4-08 Change')
-          await waitForText(['Choose value', 'R8 A label'])
-          // Pointer Reset -> inherited effective value.
-          await clickText('inherit', 'P4-08 inherit', line => line.includes('inherit (Use inherited)'))
-          await clickText('Confirm', 'P4-08 reset Confirm')
-          await waitForPatch(patch => patch.a === undefined || patch.a.label === 'alpha', 'P4-08 reset inherited value')
-          await waitForSettled('P4-08 reset settle')
-          // Pointer set -> omega.
-          await clickText('Change…', 'P4-08 Change again')
-          await waitForText(['Choose value', 'R8 A label'])
-          await clickText('omega', 'P4-08 omega', line => line.includes('omega (Omega)'))
-          await clickText('Confirm', 'P4-08 set Confirm')
-          await waitForPatch(patch => patch.a?.label === 'omega', 'P4-08 set value')
-          await waitForSettled('P4-08 set settle')
-          // Negative: press Confirm for a Reset, resize the real terminal before
-          // release; the stale hit map must not dispatch or change the patch.
-          await clickText('Change…', 'P4-08 Change before stale')
-          await waitForText(['Choose value', 'R8 A label'])
-          await clickText('inherit', 'P4-08 stale inherit', line => line.includes('inherit (Use inherited)'))
-          const staleLines = captureLines()
-          const confirmRow = staleLines.findIndex(line => line.includes('Confirm'))
-          if (confirmRow < 0) throw new Error('P4-08 stale: no painted Confirm')
-          const confirmCol = staleLines[confirmRow].indexOf('Confirm')
-          tmux(['send-keys', '-t', session, '-l', `\x1b[<0;${confirmCol + 1};${confirmRow + 1}M`])
-          await new Promise(resolve => setTimeout(resolve, 100))
-          tmux(['resize-window', '-t', session, '-x', '100', '-y', '30'])
-          await new Promise(resolve => setTimeout(resolve, 100))
-          tmux(['send-keys', '-t', session, '-l', `\x1b[<0;${confirmCol + 1};${confirmRow + 1}m`])
-          await new Promise(resolve => setTimeout(resolve, 500))
-          const afterStale = readUserPatch()
-          if (afterStale.a?.label !== 'omega') throw new Error(`P4-08 stale resize dispatched a write: ${JSON.stringify(afterStale)}`)
-          tmux(['resize-window', '-t', session, '-x', '140', '-y', '42'])
-          await new Promise(resolve => setTimeout(resolve, 300))
-          const staleFrame = captureLines().join('\n')
-          if (staleFrame.includes('Cancel')) await clickText('Cancel', 'P4-08 stale Cancel')
-          else if (staleFrame.includes('Back [Esc]')) await clickText('Back [Esc]', 'P4-08 stale Back')
-          else throw new Error(`P4-08 stale: no painted Cancel/Back; frame=${JSON.stringify(staleFrame.slice(-800))}`)
-          await waitForSettled('P4-08 stale cancel settle')
-          // Finish with a successful pointer Reset so the keyboard P4-10 path
-          // starts from alpha again.
-          await clickText('Change…', 'P4-08 final Change')
-          await waitForText(['Choose value', 'R8 A label'])
-          await clickText('inherit', 'P4-08 final inherit', line => line.includes('inherit (Use inherited)'))
-          await clickText('Confirm', 'P4-08 final Confirm')
-          await waitForPatch(patch => patch.a === undefined || patch.a.label === 'alpha', 'P4-08 final reset')
-          await waitForSettled('P4-08 final settle')
-          // Pointer-only exit: walk the painted Back/Close bar-escape target on
-          // every Settings level until the real composer/footer is showing.
-          let pointerExited = false
-          for (let attempt = 0; attempt < 10; attempt += 1) {
-            const lines = captureLines()
-            const frame = lines.join('\n')
-            if (!frame.includes('Settings ·')) {
-              pointerExited = true
-              break
-            }
-            const back = frame.includes('Close [Esc]') ? 'Close [Esc]' : 'Back [Esc]'
-            if (!lines.some(line => line.includes(back))) {
-              throw new Error(`P4-08 exit: no painted ${back}; frame=${JSON.stringify(frame.slice(-800))}`)
-            }
-            await clickText(back, `P4-08 pointer ${back} ${String(attempt)}`)
-            await new Promise(resolve => setTimeout(resolve, 250))
-          }
-          if (!pointerExited) throw new Error('P4-08 exit: Settings never closed through painted targets')
-          await waitForText(['R8-A-LIVE'])
-          check('P4-08', true, 'real PTY SGR pointer journey enters Settings, selects A, confirms Reset/set, cancels/backs/exits by pointer and refuses a stale resize gesture',
-            JSON.stringify({ reset: 'alpha', set: 'omega', finalReset: 'alpha', stalePatch: afterStale.a, cancel: 'pointer', exit: 'pointer' }))
-        } catch (error) {
-          gate('P4-08', 'FAIL', 'real PTY SGR pointer journey enters Settings, selects A, confirms Reset/set and refuses a stale resize gesture',
-            error instanceof Error ? error.message : String(error))
-        }
-        // P4-10 keyboard journey on the same real PTY, in its own try/scope.
-        send('-l', '/settings')
-        await waitForText(['/settings'], 20_000)
-        send('Enter')
-        await waitForText(['Settings · Categories'], 30_000)
-        send('End')
-        await waitForText(['> Extensions'])
-        send('Enter')
-        await waitForText(['R8 A label'])
-        send('Enter') // Detail + native Choice
-        await waitForText(['Choose value', 'R8 A label'])
-        // The pointer journey may have left A reset to the inherited candidate;
-        // navigate from whichever candidate the real frame paints.
-        const choiceFrame = tmux(['capture-pane', '-t', session, '-p']).stdout ?? ''
-        if (choiceFrame.includes('> alpha')) send('Down') // alpha -> omega
-        else if (choiceFrame.includes('> inherit')) send('Up') // inherit -> omega
-        await waitForText(['> omega']) // the candidate repaint is a real frame
-        send('Enter')
-        await waitForPatch(patch => patch.a?.label === 'omega', 'A persisted label')
-        send('Escape') // back to the A Rows level
-        await waitForText(['Settings · Extensions [1/2]'])
-        send('Tab') // A group -> B group
-        await waitForText(['Settings · Extensions [2/2]', 'R8 B limit'])
-        send('Enter')
-        await waitForText(['Choose value', 'R8 B limit'])
-        send('Down') // seven -> eleven
-        await waitForText(['> eleven'])
-        send('Enter')
-        await waitForPatch(patch => patch.b?.limit === 11, 'B persisted limit')
-        const userPatch = readUserPatch()
-        const userPatchOk = userPatch.a?.label === 'omega' && userPatch.b?.limit === 11
-        const restart = runHost({ env, runRoot, stampDir, sentinel, label: 'pr4-restart' })
-        const boot = snapshotOf(restart, 'boot')
-        const aRead = boot === undefined ? undefined : describeRow(boot, extensionConfigRowId('@r8-pr1-fixture/a'))
-        const bRead = boot === undefined ? undefined : describeRow(boot, extensionConfigRowId('@r8-pr1-fixture/b'))
-        check('P4-10', userPatchOk
-          && aRead?.user?.data?.label === 'omega' && aRead?.value?.data?.label === 'omega'
-          && bRead?.user?.data?.limit === 11 && bRead?.value?.data?.limit === 11,
-        'real Direct TUI edits A and B persisted settings through Settings → Extensions and survives a restart',
-        JSON.stringify({ userPatchOk, aUser: aRead?.user, aValue: aRead?.value, bUser: bRead?.user, bValue: bRead?.value }))
-
-      } catch (error) {
-        gate('P4-10', 'FAIL', 'real Direct TUI edits A and B persisted settings through Settings → Extensions and survives a restart',
-          error instanceof Error ? error.message : String(error))
-      }
-    }
-  } catch (error) {
-    gate('P3-03', 'FAIL', 'the real Direct TUI paints both external Footer contributions', error instanceof Error ? error.message : String(error))
-    notVerified('P3-04', 'the real Direct TUI slash input executes the external package handler', 'the Direct TUI did not reach the command phase')
-  } finally {
-    tmux(['kill-session', '-t', session])
-  }
-}
-
 
 const snapshotOf = (report, name) => report.snapshots.find(entry => entry.name === name && entry.settings !== undefined)
 
@@ -811,8 +469,6 @@ function rc3Qualification({ stampDir, candidate, tarballs, evidence }) {
     evidence.rc3 = { phase: 'provision', status: 'NOT_VERIFIED', error: error instanceof Error ? error.message : String(error) }
     notVerified('P1-10', 'official DSH rc.3 installs and boots the two Config rows',
       `rc.3 installation could not be provisioned: ${error instanceof Error ? error.message : String(error)}`)
-    notVerified('P2-14-rc3', 'the real rc.3 Host Settings authority serves the per-package Port read/write/CAS',
-      `rc.3 installation could not be provisioned: ${error instanceof Error ? error.message : String(error)}`)
     return
   }
   evidence.rc3 = { version, phase: 'install', status: 'RUNNING' }
@@ -828,8 +484,6 @@ function rc3Qualification({ stampDir, candidate, tarballs, evidence }) {
   } catch (error) {
     evidence.rc3 = { version, phase: 'install', status: 'FAIL', error: error instanceof Error ? error.message : String(error) }
     gate('P1-10', 'FAIL', 'official DSH rc.3 installs and boots the two Config rows',
-      `rc.3 official plugin install failed: ${error instanceof Error ? error.message : String(error)}`)
-    gate('P2-14-rc3', 'FAIL', 'the real rc.3 Host Settings authority serves the per-package Port read/write/CAS',
       `rc.3 official plugin install failed: ${error instanceof Error ? error.message : String(error)}`)
     return
   }
@@ -866,33 +520,9 @@ function rc3Qualification({ stampDir, candidate, tarballs, evidence }) {
     'official DSH rc.3 profile mounts two Config rows and Settings reads/writes them independently',
     JSON.stringify({ version, a: aEntry, b: bEntry, afterSave: describeRow(afterSave, aRow)?.value, stale: stale?.errorName }))
 
-    // P2-14 (rc.3): the new semantic port on the SAME real rc.3 Host.
-    const portReport = runHost({
-      env: rc3Env,
-      runRoot: harnessDir,
-      stampDir,
-      sentinel: join(stampDir, 'rc3-sentinel.jsonl'),
-      label: 'rc3-port',
-      host: { anchor, version },
-      steps: [{ kind: 'extension-port', name: 'rc3-port' }],
-    })
-    const port = portReport.snapshots.find(entry => entry.name === 'rc3-port')
-    const facts = port?.port
-    evidence.rc3Port = { status: port?.outcome === 'ok' ? 'PASS' : 'FAIL', port }
-    check('P2-14-rc3', port?.outcome === 'ok'
-      && facts?.writeA === 'accepted'
-      && facts?.stale === 'conflict'
-      && facts?.a1?.kind === 'ready' && facts.a1.effective?.label === 'alpha-port'
-      && facts?.a2?.kind === 'ready' && facts.a2.effective?.label === 'alpha-port'
-      && facts?.a0?.kind === 'ready' && facts?.b0?.kind === 'ready'
-      && sameJson(facts.b0.effective, facts.b1?.effective),
-    'the real rc.3 Host Settings authority serves the per-package Port read/write/CAS',
-    JSON.stringify({ version, outcome: port?.outcome, error: port?.errorMessage, writeA: facts?.writeA, stale: facts?.stale }))
   } catch (error) {
     evidence.rc3 = { version, phase: 'boot', status: 'FAIL', error: error instanceof Error ? error.message : String(error) }
     gate('P1-10', 'FAIL', 'official DSH rc.3 profile mounts two Config rows and Settings reads/writes them independently',
-      `rc.3 Host boot failed: ${error instanceof Error ? error.message : String(error)}`)
-    gate('P2-14-rc3', 'FAIL', 'the real rc.3 Host Settings authority serves the per-package Port read/write/CAS',
       `rc.3 Host boot failed: ${error instanceof Error ? error.message : String(error)}`)
   }
 }
@@ -1255,32 +885,6 @@ async function main() {
       configRows: removedSnapshot.rows.filter(row => row.id === aRow || row.id === bRow),
     }))
 
-    // PR-2 P2-14 (rc.5): the SAME real official Host Settings authority is
-    // read/written through the new semantic port, with a stale CAS negative.
-    const pr2PortBoot = runHost({
-      env, runRoot, stampDir, sentinel, label: 'pr2-port',
-      steps: [{ kind: 'extension-port', name: 'pr2-port' }],
-    })
-    const pr2Port = pr2PortBoot.snapshots.find(entry => entry.name === 'pr2-port')
-    const pr2PortFacts = pr2Port?.port
-    check('P2-14-rc5', pr2Port?.outcome === 'ok'
-      && pr2PortFacts?.writeA === 'accepted'
-      && pr2PortFacts?.stale === 'conflict'
-      && pr2PortFacts?.a1?.kind === 'ready' && pr2PortFacts.a1.effective?.label === 'alpha-port'
-      && pr2PortFacts?.a2?.kind === 'ready' && pr2PortFacts.a2.effective?.label === 'alpha-port'
-      && pr2PortFacts?.a0?.kind === 'ready' && pr2PortFacts?.b0?.kind === 'ready'
-      && sameJson(pr2PortFacts.b0.effective, pr2PortFacts.b1?.effective),
-    'the real rc.5 Host Settings authority serves the per-package Port read/write/CAS',
-    JSON.stringify({
-      outcome: pr2Port?.outcome,
-      error: pr2Port?.errorMessage,
-      writeA: pr2PortFacts?.writeA,
-      stale: pr2PortFacts?.stale,
-      a1: pr2PortFacts?.a1?.effective,
-      b0: pr2PortFacts?.b0?.effective,
-      b1: pr2PortFacts?.b1?.effective,
-    }))
-
     // P1-08: the PACKED public export.
     const packedDir = join(candidate.extractDir, 'package')
     const packedManifest = readJson(join(packedDir, 'package.json'))
@@ -1340,8 +944,6 @@ async function main() {
       gate('P1-10', 'FAIL', 'a skipped rc.3 environment can never produce a successful qualification verdict',
         'internal guard: the refusal gate was not recorded')
     }
-    // Direct backend is retired in M8; Host/rc.3 config qualification above
-    // remains the surviving coverage for extension config persistence.
   } catch (error) {
     gate('INFRA', 'FAIL', 'the runner completes', error instanceof Error ? `${error.name}: ${error.message}` : String(error))
   } finally {

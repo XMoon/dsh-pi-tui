@@ -24,7 +24,6 @@ import { createDiag } from '../../src/runtime/process/diagnostics.ts'
 import type { PresetCatalog } from '../../src/runtime/catalog-port.ts'
 import type { PresetPresentation } from '../../src/app/command/preset-presentation.ts'
 import type { CatalogRefreshOutcome, CatalogRefreshRequest } from '../../src/app/command/catalog-refresh.ts'
-import type { SurfaceCommandSummary } from '../../src/domain/catalog/surface.ts'
 import { SettingsRegistry } from '../../src/extension/internal/settings-registry.ts'
 import { ThemeRegistry } from '../../src/extension/internal/theme-registry.ts'
 import { DraftImageStore } from '../../src/client/media/image/draft-store.ts'
@@ -33,7 +32,6 @@ import { createAppLifecycleGuard } from './app-lifecycle-guard.ts'
 import { classifyRemotePresetFailure } from '../../src/runtime/remote/preset-remote.ts'
 import { settingsDirectPageConfig } from './settings-direct-page-stubs.ts'
 import { fakeAgentModel } from './agent-model-double.ts'
-import { registerTuiCommandsWithDirectSeams } from './register-tui-commands.ts'
 import { sessionScopeFacts } from './session-scope-facts.ts'
 import { unconfiguredPolicyObservation, unconfiguredSessionPolicyPort } from './session-policy-fake.ts'
 import { unavailableAcpAccess, unavailableMcpServers, unavailableWebAccess } from './web-access-fake.ts'
@@ -143,44 +141,6 @@ function presetService(
   }
 }
 
-/** A fake commands service recording the registered definitions. With
- * `registered` the effective list returns the recorded definitions too — the
- * real official service lists what the TUI registered (`/preset` included),
- * which the candidate-visibility tests must observe. `presetOverride` models a
- * scoped preset/plugin command that SHADOWS the TUI's `/preset` with its own
- * descriptor (same name, its OWN definitionId). */
-function fakeCommands(
-  registered = false,
-  presetOverride?: { name: string; definitionId?: string; description?: string },
-) {
-  const defs: { name: string; definitionId?: string; description?: string; input?: { hint: string }; handler?: unknown }[] = []
-  return {
-    defs,
-    service: {
-      register: (def: { name: string; definitionId?: string; description?: string; input?: { hint: string }; handler?: unknown }): (() => void) => {
-        defs.push(def)
-        return () => {}
-      },
-      list: () => {
-        const entries = registered
-          ? defs.map(def => ({
-              name: def.name,
-              ...def.definitionId === undefined ? {} : { definitionId: def.definitionId },
-              description: def.description ?? '',
-              ...def.input === undefined ? {} : { input: def.input },
-            }))
-          : []
-        const shadowed = presetOverride === undefined
-          ? entries
-          : entries.map(entry => entry.name === 'preset' ? { ...presetOverride } : entry)
-        return [...shadowed, { name: 'builtin', description: 'a builtin', input: { hint: '' } }]
-      },
-      find: () => undefined,
-      execute: async () => undefined,
-    },
-  }
-}
-
 /** A stub runner with a MUTABLE pending preset and a scripted Host blank read.
  * `refreshCatalog` records every request and resolves a scripted outcome
  * (a failed outcome by default, so a test that does not care about the
@@ -284,9 +244,6 @@ function stubRunner(options: {
     sessionPolicy: unconfiguredSessionPolicyPort(),
     sessionMarkdown: { read: async () => ({ kind: 'unavailable' }) },
     policy: unconfiguredPolicyObservation(),
-    // The collision baseline reads the FAKE registry through the scoped-command
-    // facade, exactly like the production provider.
-    listScopedCommands: () => (options.ctx.get('commands') as unknown as { list(): readonly SurfaceCommandSummary[] }).list(),
     get currentSessionId() { return (options.state !== undefined ? options.state.agent : options.agent)?.session.id },
     ensureSession: async () => { options.ensureCalls?.push('ensureSession') },
     get selected() { return { current: undefined, assembled: undefined, saveSelection: async () => {} } },
@@ -345,19 +302,7 @@ function stubRunner(options: {
         },
       },
     }) as never,
-    commandRegistry: undefined,
-    clientCommands: (() => {
-      const base = createClientCommandRegistry(parseCommand)
-      const cmdSvc = options.ctx.get('commands') as { register?: (d: unknown) => () => void } | undefined
-      return {
-        ...base,
-        register: (def: Parameters<typeof base.register>[0]) => {
-          const d1 = base.register(def)
-          const d2 = cmdSvc?.register?.(def)
-          return () => { d2?.(); d1() }
-        },
-      }
-    })(),
+    clientCommands: createClientCommandRegistry(parseCommand),
     hostFile: {
       listReferences: async () => ({ kind: 'unavailable' as const, reason: 'no workspace' }),
       resolveReference: async () => ({ kind: 'unavailable' as const, reason: 'no workspace' }),
@@ -491,12 +436,6 @@ export function setup(options: {
   recordExtensionError?: (ref: { slot: string; id: string; owner: string }, error: unknown) => void
   clearExtensionError?: (ref: { slot: string; id: string; owner: string }) => void
   captureExtensionHealthRef?: (slot: string, id: string) => { slot: string; id: string; owner: string } | undefined
-  /** Make the fake commands service list what was registered (the real
-   * service's behavior; required to observe `/preset` in the candidates). */
-  commandsListRegistered?: boolean
-  /** A scoped same-name `/preset` descriptor that shadows the TUI's own
-   * (its OWN definitionId — never the TUI identity). */
-  commandsPresetOverride?: { name: string; definitionId?: string; description?: string }
   /** Omit the `agentPresets` service (a rosterless deployment). */
   noPresets?: boolean
   /** Replace the preset catalog sub-domain with a scripted port. */
@@ -518,8 +457,6 @@ export function setup(options: {
   const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} })
   app.start()
   startedApps.add(app)
-  const commands = fakeCommands(options.commandsListRegistered === true, options.commandsPresetOverride)
-  ctx.provide('commands', commands.service as never)
   const presets = presetService(options.rows ?? SHIPPED_ROWS, options.defaultPresetId, options.selectFailure, options.selectLocked, options.roster, options.resolve, options.selectHook)
   if (options.noPresets !== true) ctx.provide('agentPresets', presets.service as never)
   const settingsService = options.settings === undefined
@@ -575,20 +512,20 @@ export function setup(options: {
     workspaceArchive: options.workspaceArchive,
     transitionGate: options.transitionGate,
   })
-  const surface = registerTuiCommandsWithDirectSeams(runner, undefined, options.presetPresentation)
-  const def = commands.defs.find(entry => entry.name === 'preset')
+  const surface = registerTuiCommands(runner, undefined, undefined, options.presetPresentation)
+  const def = runner.clientCommands.get('preset')
   assert.ok(def?.handler !== undefined, 'preset handler missing')
   const run = async (rawInput: string): Promise<unknown> =>
     (def!.handler as (inv: CommandInvocation) => unknown)(invoke(rawInput))
   const runCommand = async (name: string, rawInput = ''): Promise<unknown> => {
-    const found = commands.defs.find(entry => entry.name === name)
+    const found = runner.clientCommands.get(name)
     assert.ok(found?.handler !== undefined, `${name} handler missing`)
     return (found!.handler as (inv: CommandInvocation) => unknown)(invoke(rawInput))
   }
   /** Invoke one registered handler as the outer command plane would: the
    *  execution's command id is the disposition correlation key. */
   const invokeCommand = async (name: string, commandId: string, rawInput: string): Promise<unknown> => {
-    const found = commands.defs.find(entry => entry.name === name)
+    const found = runner.clientCommands.get(name)
     assert.ok(found?.handler !== undefined, `${name} handler missing`)
     return (found!.handler as (inv: CommandInvocation) => unknown)({ ...invoke(rawInput), commandId: CommandId(commandId) })
   }

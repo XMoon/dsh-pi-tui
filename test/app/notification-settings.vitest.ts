@@ -28,7 +28,6 @@ import { parseNotificationMethod, parseNotificationMode } from '../../src/domain
 import { parseProgressUpdates, parseResponseStyle, type ProgressUpdatesState, type ResponseStyleState } from '../../src/domain/communication/policy.ts'
 import { installFocusSection, installProgressUpdatesSection, installResponseStyleSection, type SystemPromptLike } from '../../src/app/agent/prompt-sections.ts'
 import type { DisplayState } from '../../src/domain/display/preset.ts'
-import { registerTuiCommandsWithDirectSeams } from '../support/register-tui-commands.ts'
 import { confirmSettingsChoice, openSettingsRows, paintedSelectedRowCell, selectSettingsRow } from '../support/settings-workspace-navigation.ts'
 import { SettingsRegistry } from '../../src/extension/internal/settings-registry.ts'
 import { ThemeRegistry } from '../../src/extension/internal/theme-registry.ts'
@@ -80,16 +79,6 @@ function setupSettings(options: { notificationMode?: string; notificationMethod?
   })
   app.start()
   startedApps.add(app)
-  const defs: { name: string; handler?: unknown }[] = []
-  ctx.provide('commands', {
-    register: (def: { name: string; handler?: unknown }): (() => void) => {
-      defs.push(def)
-      return () => {}
-    },
-    list: () => [],
-    find: () => undefined,
-    execute: async () => undefined,
-  } as never)
   ctx.provide('settings', { describe: () => [{ ns: 'pi-tui-preferences', user: {} }] } as never)
   const settings = fakeSettings({
     theme: 'auto',
@@ -177,7 +166,6 @@ function setupSettings(options: { notificationMode?: string; notificationMethod?
       web: { available: () => false },
       credentials: { available: () => false },
     }) as unknown as ConfigPort,
-    commandRegistry: undefined,
     clientCommands: createClientCommandRegistry(parseCommand),
     hostFile: {
       discover: async () => ({ kind: 'unavailable', reason: 'test' }),
@@ -246,7 +234,7 @@ function setupSettings(options: { notificationMode?: string; notificationMethod?
     extensions: { themes: new ThemeRegistry(), settings: new SettingsRegistry() } as never,
     exit: () => {},
   }
-  registerTuiCommandsWithDirectSeams(runner)
+  registerTuiCommands(runner)
   const def = runner.clientCommands?.get('settings')
   assert.ok(def?.handler !== undefined, 'settings handler missing')
   const invoke = (): unknown => def!.handler({

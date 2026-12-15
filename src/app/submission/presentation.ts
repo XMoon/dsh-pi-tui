@@ -1,13 +1,11 @@
 /**
  * The application submission-presentation contract (D2.2 / TS8-E): one
- * read-only source of optimistic prompt echoes for the TUI presentation layer,
- * plus the Direct application-ledger source.
+ * read-only source of optimistic prompt echoes for the TUI presentation layer.
  *
- * The Direct source reads the existing `PendingSubmissions` ledger (rpcId
- * correlation). The Remote source is owned separately by
- * `app/remote/submission-presentation.ts` (official
- * `SessionSnapshot.pendingSubmissions`), so the two optimistic identities
- * never merge their ownership.
+ * The production source is the official Remote `SessionSnapshot.pendingSubmissions`
+ * (`app/remote/submission-presentation.ts`). This module owns the shared
+ * presentation item shape, placement vocabulary and the identity-only join
+ * helper used by `app/surface/pending-presentation.ts`.
  *
  * This is presentation state, never Host queue state. The renderer joins these
  * items with the authoritative pending-input rows by request/rpc identity only;
@@ -16,10 +14,14 @@
  * @module @xmoon76/dsh-pi-tui/app/submission/presentation
  */
 
-import type {
-  PendingSubmissionEcho,
-  PendingSubmissionPlacement,
-} from './pending-submission.ts'
+/** Where a local submission is presented while pending. */
+export type PendingSubmissionPlacement =
+  /** Idle prompt: the conversation tail until the durable user message lands. */
+  | 'transcript'
+  /** Running + queue delivery: the queue pane. */
+  | 'queued'
+  /** Running + steer delivery: the ephemeral conversation-tail steering lane. */
+  | 'steering'
 
 /** One display attachment retained by a client-local echo. */
 export interface PresentationAttachment {
@@ -48,33 +50,15 @@ export interface SubmissionPresentationSource {
   snapshot(sessionId: string | undefined): readonly SubmissionPresentationItem[] | undefined
 }
 
-/** The Direct ledger read face (the production source). */
-export interface DirectSubmissionLedger {
-  snapshot(): readonly PendingSubmissionEcho[]
-}
-
 /**
- * Direct source: the existing insertion-ordered ledger. Attachment text is
- * already serialized into `text` by the Direct submit path, so the structured
- * attachment list is empty here — the presentation stays byte-faithful.
+ * The echoes whose authoritative replacement is NOT visible in the current
+ * projection. Identity only — an echo is never suppressed by another echo's
+ * text, and it re-appears the moment its counterpart leaves the inbox before
+ * the durable message lands.
  */
-export class DirectSubmissionPresentation implements SubmissionPresentationSource {
-  private readonly ledger: DirectSubmissionLedger
-
-  constructor(ledger: DirectSubmissionLedger) {
-    this.ledger = ledger
-  }
-
-  snapshot(sessionId: string | undefined): readonly SubmissionPresentationItem[] {
-    return this.ledger.snapshot()
-      .filter(echo => echo.sessionId === sessionId)
-      .map(echo => ({
-        requestId: echo.requestId,
-        placement: echo.placement,
-        text: echo.text,
-        createdAt: echo.createdAt,
-        attachments: [],
-        ...(echo.foldableText === undefined ? {} : { foldableText: echo.foldableText }),
-      }))
-  }
+export function pendingSubmissionsNotReplaced<T extends { readonly requestId: string }>(
+  echoes: readonly T[],
+  authoritativeRpcIds: ReadonlySet<string>,
+): readonly T[] {
+  return echoes.filter(echo => !authoritativeRpcIds.has(echo.requestId))
 }

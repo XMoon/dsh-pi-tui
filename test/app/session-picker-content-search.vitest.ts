@@ -27,7 +27,6 @@ import type { Catalog } from '../../src/runtime/catalog-port.ts'
 import type { ConfigPort } from '../../src/runtime/config-port.ts'
 import type { HostFilePort } from '../../src/runtime/host-file-port.ts'
 import type { SessionContentSearchPage, SessionReader } from '../../src/runtime/session-reader-port.ts'
-import { registerTuiCommandsWithDirectSeams } from '../support/register-tui-commands.ts'
 import { unconfiguredPolicyObservation, unconfiguredSessionPolicyPort } from '../support/session-policy-fake.ts'
 
 /** Poll `predicate` until true or the timeout elapses. */
@@ -100,17 +99,6 @@ function harness(t: TestContext, options: {
     notices.push({ text, kind })
     originalNotify(text, kind)
   }
-  const defs: { name: string; handler?: unknown }[] = []
-  const commands = {
-    register: (def: { name: string; handler?: unknown }): (() => void) => {
-      defs.push(def)
-      return () => {}
-    },
-    list: () => [],
-    find: () => undefined,
-    execute: async () => undefined,
-  }
-  ctx.provide('commands', commands as never)
   const state: { agent: Agent | undefined } = { agent: undefined }
   const switched: string[] = []
   const searchCalls: SearchCall[] = []
@@ -181,7 +169,6 @@ function harness(t: TestContext, options: {
       skills: { standing: async () => ({ catalog: { skills: [], complete: true } }), session: async () => ({ catalog: { skills: [], complete: true } }) },
     } as unknown as Catalog,
     config: { configReadiness: () => 'ready' } as unknown as ConfigPort,
-    commandRegistry: undefined,
     clientCommands: createClientCommandRegistry(parseCommand),
     hostFile: { discover: async () => ({ kind: 'unavailable', reason: 'test' }), canonicalizeMentions: async (_scope: unknown, text: string) => text } as unknown as HostFilePort,
     hostShellCompletion: { pathAuthority: 'client', pathLiteralDialect: 'bash', complete: async () => ({ kind: 'ok', candidates: [] }) },
@@ -224,7 +211,7 @@ function harness(t: TestContext, options: {
     extensions: undefined,
     exit: () => {},
   }
-  registerTuiCommandsWithDirectSeams(runner)
+  registerTuiCommands(runner)
   const def = runner.clientCommands?.get('sessions')
   assert.ok(def?.handler !== undefined, 'sessions handler missing')
   const resumeDef = runner.clientCommands?.get('resume')
@@ -732,12 +719,11 @@ test('the fullscreen search frame keeps the action bar on the last physical row'
 
 test('opening /sessions, filtering, closing and /search never switch the Session (read-only browsing)', async (t) => {
   const h = harness(t, { rows: rows() })
-  // Opening the browser is a READ: it must not call switchSession at all, which
-  // is the only navigation path that can stop the old owner (the runtime does the
-  // exact-owner stop inside switchSession's admission).
+  // Opening the browser is a READ: it must not call switchSession at all (the
+  // navigation path that leaves the current owner and opens a target).
   await h.runSessions('')
   await waitUntil(() => h.view().includes('alpha'))
-  assert.deepEqual(h.switched, [], 'opening /sessions must not switch or stop the current owner')
+  assert.deepEqual(h.switched, [], 'opening /sessions must not switch the current owner')
   // Typing a live filter is still browsing.
   h.vt.sendInput('/')
   await h.vt.waitForRender()

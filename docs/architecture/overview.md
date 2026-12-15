@@ -125,8 +125,7 @@ connect owners, and wire lifecycle, Host services and the mounted surface.
 The facade keeps `applyRunner` / `applyRunnerWithRuntime`, the Cordis/process
 prerequisites, Host service resolution, owner construction and connection, mount
 and start ordering, and the top-level lifecycle (including the terminal-total
-fatal catch). Helpers may select adapters (including Direct ones — the whole zone
-is inside the Direct composition allowance) but never read Host services of their
+fatal catch). Helpers may select adapters but never read Host services of their
 own.
 
 It must not become a business reducer or durable domain-state owner: business
@@ -152,9 +151,8 @@ its own Context, `appExit`, transport and mounted Client domains. The
 architecture gate asserts the owner identity, the facade-only target, the
 single-expression budget and the `PluginPackages`-first ordering. That Client
 root never shares a Context, plugin service object or Host service instance
-with the Direct `src/index.ts` root; its `applyRunnerWithRuntime` startup
-settlement (`surfaceReady` / `surfaceFailed`) is the only mount-readiness seam
-the Direct entry does not pass.
+with the Host process; its `applyRunnerWithRuntime` startup settlement
+(`surfaceReady` / `surfaceFailed`) is the mount-readiness seam.
 
 ## Mounted surface ownership
 
@@ -200,24 +198,19 @@ PiTui transcript mechanics (tui/components/transcript/**)
 A TSP renderer consumes the SAME `tui/transcript/**` core; it never replaces or
 duplicates it (see [`../tsp/overview.md`](../tsp/overview.md)).
 
-## Direct and Remote
+## Daemon Host and Client
 
-Direct is the in-process provider. Remote is the internal
-split-process backend on Linux, macOS and Windows native x64, selected by the
-public `daemon` backend (the default on those platforms): a real Host process
-plus zero or more
-real Client processes, each composing its own Context (the Host lifetime is
-independent of Client attachment). Both implement the same
-transport-neutral semantic contracts defined by `src/runtime/**`; the contract
-is never derived from the Direct implementation shape. Each Remote Client
-composes through ONE sanctioned lazy edge
+Remote is the internal split-process backend on Linux, macOS and Windows native
+x64: a real Host process plus zero or more real Client processes, each composing
+its own Context (the Host lifetime is independent of Client attachment). The
+Remote adapters implement the transport-neutral semantic contracts defined by
+`src/runtime/**`. Daemon is the sole public backend; there is no runtime backend
+loader. Each Remote Client composes through ONE sanctioned lazy edge
 (`app/remote-process/local-client-entry.ts -> app/bootstrap.ts`) over the shared
-`src/app/remote/application-stage.ts`; there is no runtime backend loader, and
-the former in-process composition exists only as a test-only carrier under
-`test/support/m3-inprocess/**`.
+`src/app/remote/application-stage.ts`.
 
 Locality, semantic-port ownership, currentness/generation fences and the
-Direct/Remote test contract are owned by [host-client.md](./host-client.md).
+Host/Client contract are owned by [host-client.md](./host-client.md).
 
 ## Extension locality
 

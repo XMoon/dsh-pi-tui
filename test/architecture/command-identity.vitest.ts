@@ -87,12 +87,10 @@ test('loadSkill uses the captured scope for every session-scoped operation', () 
   // Every catalog interaction goes through a SCOPE-BOUND facade: the captured
   // scope is never downgraded to a bare sessionId handed to a current-owner
   // resolver.
-  assert.ok(body.includes('runner.resolveScopedSkill(scope, name)'),
-    'the skill definition read is scope-bound')
-  assert.ok(body.includes('runner.hostLoadsSkillBody(scope)'),
-    'the Host skill-pre-step probe is scope-bound')
   assert.equal(body.includes('catalog.skills.'), false,
     'loadSkill must not reach into the raw catalog port with a bare session id')
+  assert.ok(body.includes('runner.isSessionScopeCurrent(scope)'),
+    'the skill path must re-validate the captured scope after every await')
   assert.ok(body.includes('withWriter(scope,'), 'the writer section uses the captured scope')
   assert.ok(body.includes('sessionWriter.prompt(scope.sessionId,'), 'the prompt writes use the scope id')
   // The prompt admission rides the SAME captured scope; its provider reads the

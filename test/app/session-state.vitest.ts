@@ -33,7 +33,6 @@ import { DraftImageStore } from '../../src/client/media/image/draft-store.ts'
 import { VirtualTerminal } from '../support/virtual-terminal.ts'
 import { sessionScopeFacts } from '../support/session-scope-facts.ts'
 import { DefaultIntentTracker } from '../../src/app/command/model-default-intent.ts'
-import { registerTuiCommandsWithDirectSeams } from '../support/register-tui-commands.ts'
 import { settingsDirectPageConfig } from '../support/settings-direct-page-stubs.ts'
 import {
   confirmSettingsChoice,
@@ -280,21 +279,7 @@ function stubRunner(
       web: { available: () => false },
       credentials: { available: () => false },
     }) as unknown as ConfigPort,
-    commandRegistry: undefined,
-    clientCommands: (() => {
-      const registry = createClientCommandRegistry(parseCommand)
-      const observer = ctx.get('commands') as { register?: (def: unknown) => () => void } | undefined
-      if (observer?.register === undefined) return registry
-      const register = registry.register.bind(registry)
-      return {
-        ...registry,
-        register: (def) => {
-          const disposeReg = register(def)
-          const disposeObs = observer.register!(def)
-          return () => { disposeObs(); disposeReg() }
-        },
-      }
-    })(),
+    clientCommands: createClientCommandRegistry(parseCommand),
     hostFile: { discover: async () => ({ kind: 'unavailable', reason: 'test' }), canonicalizeMentions: async (_scope: unknown, text: string) => text } as unknown as HostFilePort,
     hostShellCompletion: { pathAuthority: 'client', pathLiteralDialect: 'bash', complete: async () => ({ kind: 'ok', candidates: [] }) },
     interaction: {
@@ -395,30 +380,11 @@ function stubRunner(
   }
 }
 
-/** A fake commands service recording registrations, and a fake skills
- * service whose catalog is controllable per agent. Catalog entries carry
+/** A fake skills service whose catalog is controllable per agent. Catalog entries carry
  * the official invocation policy so the user-invocation filter can run. */
 type FakeSkillEntry = { name: string; description: string; invocation: { modelInvocable: boolean; userInvocable: boolean } }
 function fakeServices() {
-  const registered: string[] = []
-  const defs: { name: string; handler?: unknown }[] = []
-  const disposers = new Map<string, () => void>()
   const catalogs = new Map<object, { promise: Promise<readonly FakeSkillEntry[]>; resolve: (v: readonly FakeSkillEntry[]) => void }>()
-  const commands = {
-    register: (def: { name: string; handler?: unknown }): (() => void) => {
-      registered.push(def.name)
-      defs.push(def)
-      const disposer = (): void => {
-        const index = registered.indexOf(def.name)
-        if (index !== -1) registered.splice(index, 1)
-      }
-      disposers.set(def.name, disposer)
-      return disposer
-    },
-    list: () => [{ name: 'builtin', description: 'a builtin', input: { hint: '' } }],
-    find: () => undefined,
-    execute: async () => undefined,
-  }
   const skills = {
     list: (options: { scope?: object }): Promise<readonly FakeSkillEntry[]> => {
       const scope = options.scope ?? {}
@@ -430,13 +396,7 @@ function fakeServices() {
     },
     get: async () => undefined,
   }
-  return {
-    registered,
-    defs,
-    catalogs,
-    commands: { ...commands, dispose: (name: string) => disposers.get(name)?.() },
-    skills,
-  }
+  return { catalogs, skills }
 }
 
 test('the live session cwd the retired Working-directory row showed still follows the session owner', async () => {
@@ -448,7 +408,6 @@ test('the live session cwd the retired Working-directory row showed still follow
   const vt = new VirtualTerminal(80, 24)
   const app = newSettingsApp(vt)
   const services = fakeServices()
-  ctx.provide('commands', services.commands as never)
   const alpha = fakeAgent('session-a')
   ;(alpha.session as unknown as { header: { cwd: string } }).header.cwd = '/ws/alpha'
   const state: { agent: Agent | undefined; generation: number } = { agent: alpha, generation: 1 }
@@ -463,7 +422,7 @@ test('the live session cwd the retired Working-directory row showed still follow
       return Reflect.get(target, prop, receiver)
     },
   })
-  registerTuiCommandsWithDirectSeams(proxy as unknown as typeof runner)
+  registerTuiCommands(proxy as unknown as typeof runner)
   assert.equal(proxy.sessionCwd(), '/ws/alpha', 'the live session owner decides the surface cwd')
   // A session switch to another workspace must move the fact on the next read.
   const beta = fakeAgent('session-b')
@@ -480,7 +439,6 @@ test('the Appearance Theme row reaches Rows → Detail → Choice with REAL mous
   const app = newSettingsApp(vt)
   try {
     const services = fakeServices()
-    ctx.provide('commands', services.commands as never)
     const userFooterCustomItems = [{ schemaVersion: 1, id: 'user:prod', kind: 'text', text: 'PROD' }]
     ctx.provide('settings', {
       describe: () => [{ ns: 'pi-tui-preferences', value: {}, user: { footerCustomItems: userFooterCustomItems } }],
@@ -501,8 +459,8 @@ test('the Appearance Theme row reaches Rows → Detail → Choice with REAL mous
         },
       },
     })
-    registerTuiCommandsWithDirectSeams(runner)
-    const settingsDef = services.defs.find(def => def.name === 'settings')
+    registerTuiCommands(runner)
+    const settingsDef = runner.clientCommands.get('settings')
     assert.ok(settingsDef?.handler !== undefined)
     const invoke = (): unknown => (settingsDef!.handler as () => unknown)()
     await openSettingsRows(vt, invoke, 'Appearance')
@@ -538,7 +496,6 @@ test('the Appearance Theme write refuses an unreadable USER custom-item layer wi
   const app = newSettingsApp(vt)
   try {
     const services = fakeServices()
-    ctx.provide('commands', services.commands as never)
     // No `settings` service: the Direct adapter cannot read the USER layer, so
     // a whole-document write must abort instead of promoting the project value.
     const projectFooterCustomItems = [{ schemaVersion: 1, id: 'user:project', kind: 'text', text: 'PROJECT' }]
@@ -559,8 +516,8 @@ test('the Appearance Theme write refuses an unreadable USER custom-item layer wi
         },
       },
     })
-    registerTuiCommandsWithDirectSeams(runner)
-    const settingsDef = services.defs.find(def => def.name === 'settings')
+    registerTuiCommands(runner)
+    const settingsDef = runner.clientCommands.get('settings')
     assert.ok(settingsDef?.handler !== undefined)
     await openSettingsRows(vt, () => (settingsDef!.handler as () => unknown)(), 'Appearance')
     await selectSettingsRow(vt, 'Configured theme')
@@ -583,7 +540,6 @@ test('a Theme candidate whose source unloaded before the Confirm is refused with
   const app = newSettingsApp(vt)
   try {
     const services = fakeServices()
-    ctx.provide('commands', services.commands as never)
     ctx.provide('settings', {
       describe: () => [{ ns: 'pi-tui-preferences', value: {}, user: { footerCustomItems: [] } }],
     } as never)
@@ -610,8 +566,8 @@ test('a Theme candidate whose source unloaded before the Confirm is refused with
       },
       extensions: { themes: registry, settings: new SettingsRegistry() } as never,
     })
-    registerTuiCommandsWithDirectSeams(runner)
-    const settingsDef = services.defs.find(def => def.name === 'settings')
+    registerTuiCommands(runner)
+    const settingsDef = runner.clientCommands.get('settings')
     assert.ok(settingsDef?.handler !== undefined)
     await openSettingsRows(vt, () => (settingsDef!.handler as () => unknown)(), 'Appearance')
     await selectSettingsRow(vt, 'Configured theme')
@@ -646,7 +602,6 @@ test('/tasks Enter opens the job detail through the shared openJobView', async (
   app.start()
   startedApps.add(app)
   const services = fakeServices()
-  ctx.provide('commands', services.commands as never)
   ctx.provide('jobs', {
     list: () => [{ id: 'bash-1', kind: 'bash', label: 'pnpm build', status: 'completed', startedAt: Date.now(), detail: 'exit code: 0' }],
   } as never)
@@ -659,8 +614,8 @@ test('/tasks Enter opens the job detail through the shared openJobView', async (
       return Reflect.get(target, prop, receiver)
     },
   })
-  registerTuiCommandsWithDirectSeams(proxy as unknown as typeof runner)
-  const tasksDef = services.defs.find(def => def.name === 'tasks')
+  registerTuiCommands(proxy as unknown as typeof runner)
+  const tasksDef = runner.clientCommands.get('tasks')
   assert.ok(tasksDef?.handler !== undefined, 'tasks handler missing')
   ;(tasksDef!.handler as () => unknown)()
   await vt.waitForRender()
@@ -681,14 +636,14 @@ test('a stale catalog refresh cannot install commands into a newer session', asy
   app.start()
   startedApps.add(app)
   const services = fakeServices()
-  ctx.provide('commands', services.commands as never)
   ctx.provide('skills', services.skills as never)
   const state = { agent: fakeAgent('session-a'), generation: 1 }
-  const installed = registerTuiCommandsWithDirectSeams(stubRunner(ctx, app, state))
+  const runner = stubRunner(ctx, app, state)
+  const installed = registerTuiCommands(runner)
   // A coordinator over the real surface hooks: the post-mount refresh owner.
   const coordinator = new CatalogRefreshCoordinator({
     readAgent: async (_agent, signal) => {
-      const cmds = (ctx.get('commands') as { list?(): Array<{ name: string; description?: string }> } | undefined)?.list?.() ?? []
+      const cmds: Array<{ name: string; description?: string }> = []
       const skillsSvc = ctx.get('skills') as { list?(options: { scope?: unknown }): Promise<Array<{ name: string; description?: string; invocation?: { userInvocable?: boolean } }>> } | undefined
       const issues: SurfaceCatalogSnapshot['issues'][number][] = []
       let skills: SurfaceCatalogSnapshot['skills'][number][] = []
@@ -723,15 +678,15 @@ test('a stale catalog refresh cannot install commands into a newer session', asy
   services.catalogs.get(state.agent)?.resolve([{ name: 'skill-b', description: 'b', invocation: { modelInvocable: true, userInvocable: true } }])
   const outcomeB = await refreshB
   assert.equal(outcomeB.kind, 'applied')
-  assert.ok(services.registered.includes('skill-b'), 'the current session\'s commands must register')
+  assert.ok(runner.clientCommands.get('skill-b') !== undefined, 'the current session\'s commands must register')
   // A's catalog lands LATE: the coordinator's epoch must drop it entirely.
   for (const [scope, gate] of services.catalogs) {
     if (scope !== state.agent) gate.resolve([{ name: 'skill-a', description: 'a', invocation: { modelInvocable: true, userInvocable: true } }])
   }
   const outcomeA = await refreshA
   assert.equal(outcomeA.kind, 'superseded', 'the stale refresh must report superseded')
-  assert.ok(!services.registered.includes('skill-a'), 'a stale refresh must not register old-session commands')
-  assert.ok(services.registered.includes('skill-b'), 'the new session\'s commands survive the stale refresh')
+  assert.equal(runner.clientCommands.get('skill-a'), undefined, 'a stale refresh must not register old-session commands')
+  assert.ok(runner.clientCommands.get('skill-b') !== undefined, 'the new session\'s commands survive the stale refresh')
   app.stop()
 })
 
@@ -742,10 +697,10 @@ test('/queue is the Client-local manager entry, never a Host/model line', async 
   app.start()
   startedApps.add(app)
   const services = fakeServices()
-  ctx.provide('commands', services.commands as never)
   const state = { agent: fakeAgent('session-a'), generation: 1 }
-  registerTuiCommandsWithDirectSeams(stubRunner(ctx, app, state))
-  const queueDef = services.defs.find(def => def.name === 'queue')
+  const runner = stubRunner(ctx, app, state)
+  registerTuiCommands(runner)
+  const queueDef = runner.clientCommands.get('queue')
   assert.ok(queueDef !== undefined, '/queue registers the Client-local queue manager')
   assert.equal(typeof queueDef!.handler, 'function', 'the /queue handler is registered')
   assert.ok(LOCAL_COMMANDS.has('queue'), '/queue is a reserved local name')
@@ -760,7 +715,6 @@ test('/exit and /quit route through the runner requestExit, never their own tear
   app.start()
   startedApps.add(app)
   const services = fakeServices()
-  ctx.provide('commands', services.commands as never)
   const state = { agent: undefined, generation: 1 }
   // The handler must call the ONE exit orchestration — a handler that
   // stops the app, flushes or exits itself would diverge from Ctrl+C/Ctrl+D
@@ -773,9 +727,9 @@ test('/exit and /quit route through the runner requestExit, never their own tear
       return Reflect.get(target, prop, receiver)
     },
   })
-  registerTuiCommandsWithDirectSeams(proxy as unknown as typeof runner)
+  registerTuiCommands(proxy as unknown as typeof runner)
   for (const name of ['exit', 'quit']) {
-    const def = services.defs.find(entry => entry.name === name)
+    const def = runner.clientCommands.get(name)
     assert.ok(def?.handler !== undefined, `${name} handler missing`)
     ;(def!.handler as () => unknown)()
   }
@@ -790,7 +744,6 @@ test('a failed global-default save keeps the durable Session choice (a live writ
   app.start()
   startedApps.add(app)
   const services = fakeServices()
-  ctx.provide('commands', services.commands as never)
   // The runner's selection facade: the /model apply NEVER writes it directly
   // (the catalog port commits the Session selection after the durable
   // append), so a failed save leaves it at the previous value.
@@ -822,8 +775,8 @@ test('a failed global-default save keeps the durable Session choice (a live writ
   const onUnhandled = (reason: unknown): void => { unhandled.push(reason) }
   process.on('unhandledRejection', onUnhandled)
   try {
-    registerTuiCommandsWithDirectSeams(proxy as unknown as typeof runner)
-    const modelDef = services.defs.find(entry => entry.name === 'model')
+    registerTuiCommands(proxy as unknown as typeof runner)
+    const modelDef = runner.clientCommands.get('model')
     assert.ok(modelDef?.handler !== undefined, '/model handler missing')
     await (modelDef!.handler as () => Promise<unknown>)()
     await vt.waitForRender()
@@ -855,7 +808,6 @@ test('a FAILED global-default save still commits the live Session choice (no ses
   app.start()
   startedApps.add(app)
   const services = fakeServices()
-  ctx.provide('commands', services.commands as never)
   const selection = {
     current: { provider: 'p', model: 'old-model' },
     assembled: undefined,
@@ -889,9 +841,9 @@ test('a FAILED global-default save still commits the live Session choice (no ses
       return Reflect.get(target, prop, receiver)
     },
   })
-  registerTuiCommandsWithDirectSeams(proxy as unknown as typeof runner)
+  registerTuiCommands(proxy as unknown as typeof runner)
   try {
-    const modelDef = services.defs.find(entry => entry.name === 'model')
+    const modelDef = runner.clientCommands.get('model')
     assert.ok(modelDef?.handler !== undefined, '/model handler missing')
     await (modelDef!.handler as () => Promise<unknown>)()
     await vt.waitForRender()
@@ -936,7 +888,6 @@ test('a failed live default save after a session switch never mutates any Sessio
   app.start()
   startedApps.add(app)
   const services = fakeServices()
-  ctx.provide('commands', services.commands as never)
   const selection = {
     current: { provider: 'p', model: 'old-model' },
     assembled: undefined,
@@ -967,9 +918,9 @@ test('a failed live default save after a session switch never mutates any Sessio
       return Reflect.get(target, prop, receiver)
     },
   })
-  registerTuiCommandsWithDirectSeams(proxy as unknown as typeof runner)
+  registerTuiCommands(proxy as unknown as typeof runner)
   try {
-    const modelDef = services.defs.find(entry => entry.name === 'model')
+    const modelDef = runner.clientCommands.get('model')
     assert.ok(modelDef?.handler !== undefined, '/model handler missing')
     await (modelDef!.handler as () => Promise<unknown>)()
     await vt.waitForRender()
@@ -1008,7 +959,6 @@ test('a stale live /model settle never repaints the new Session (no sessionless-
   app.start()
   startedApps.add(app)
   const services = fakeServices()
-  ctx.provide('commands', services.commands as never)
   const selection = {
     current: { provider: 'p', model: 'old-model' },
     assembled: undefined,
@@ -1039,9 +989,9 @@ test('a stale live /model settle never repaints the new Session (no sessionless-
       return Reflect.get(target, prop, receiver)
     },
   })
-  registerTuiCommandsWithDirectSeams(proxy as unknown as typeof runner)
+  registerTuiCommands(proxy as unknown as typeof runner)
   try {
-    const modelDef = services.defs.find(entry => entry.name === 'model')
+    const modelDef = runner.clientCommands.get('model')
     assert.ok(modelDef?.handler !== undefined, '/model handler missing')
     await (modelDef!.handler as () => Promise<unknown>)()
     await vt.waitForRender()
@@ -1073,7 +1023,6 @@ test('a sessionless /model pick awaits its default save and reports the committe
   app.start()
   startedApps.add(app)
   const services = fakeServices()
-  ctx.provide('commands', services.commands as never)
   const selection = {
     current: { provider: 'p', model: 'old-model' },
     assembled: undefined,
@@ -1100,9 +1049,9 @@ test('a sessionless /model pick awaits its default save and reports the committe
       return Reflect.get(target, prop, receiver)
     },
   })
-  registerTuiCommandsWithDirectSeams(proxy as unknown as typeof runner)
+  registerTuiCommands(proxy as unknown as typeof runner)
   try {
-    const modelDef = services.defs.find(entry => entry.name === 'model')
+    const modelDef = runner.clientCommands.get('model')
     assert.ok(modelDef?.handler !== undefined, '/model handler missing')
     await (modelDef!.handler as () => Promise<unknown>)()
     await vt.waitForRender()
@@ -1130,7 +1079,6 @@ test('an AMBIGUOUS sessionless default save is NOT failed by an older-default re
   app.start()
   startedApps.add(app)
   const services = fakeServices()
-  ctx.provide('commands', services.commands as never)
   const selection = {
     current: { provider: 'p', model: 'old-model' },
     assembled: undefined,
@@ -1155,9 +1103,9 @@ test('an AMBIGUOUS sessionless default save is NOT failed by an older-default re
       return Reflect.get(target, prop, receiver)
     },
   })
-  registerTuiCommandsWithDirectSeams(proxy as unknown as typeof runner)
+  registerTuiCommands(proxy as unknown as typeof runner)
   try {
-    const modelDef = services.defs.find(entry => entry.name === 'model')
+    const modelDef = runner.clientCommands.get('model')
     assert.ok(modelDef?.handler !== undefined, '/model handler missing')
     await (modelDef!.handler as () => Promise<unknown>)()
     await vt.waitForRender()
@@ -1191,7 +1139,6 @@ test('a failing skill catalog refresh degrades to a detached issue, never an unh
   app.start()
   startedApps.add(app)
   const services = fakeServices()
-  ctx.provide('commands', services.commands as never)
   ctx.provide('skills', services.skills as never)
   services.skills.list = async () => { throw new Error('catalog down') }
   const unhandled: unknown[] = []
@@ -1201,10 +1148,10 @@ test('a failing skill catalog refresh degrades to a detached issue, never an unh
   const diag = createDiag({ filePath: undefined, stderrLevel: 'off', sinks: [{ write: (line: string) => { lines.push(line) } }] })
   try {
     const state = { agent: fakeAgent('session-a'), generation: 1 }
-    const installed = registerTuiCommandsWithDirectSeams(stubRunner(ctx, app, state, diag))
+    const installed = registerTuiCommands(stubRunner(ctx, app, state, diag))
     const coordinator = new CatalogRefreshCoordinator({
       readAgent: async (_agent, signal) => {
-      const cmds = (ctx.get('commands') as { list?(): Array<{ name: string; description?: string }> } | undefined)?.list?.() ?? []
+      const cmds: Array<{ name: string; description?: string }> = []
       const skillsSvc = ctx.get('skills') as { list?(options: { scope?: unknown }): Promise<Array<{ name: string; description?: string; invocation?: { userInvocable?: boolean } }>> } | undefined
       const issues: SurfaceCatalogSnapshot['issues'][number][] = []
       let skills: SurfaceCatalogSnapshot['skills'][number][] = []
@@ -1295,17 +1242,17 @@ test('/title without an argument regenerates and overwrites the current title', 
   app.start()
   startedApps.add(app)
   const services = fakeServices()
-  ctx.provide('commands', services.commands as never)
   const { titles, calls } = fakeTitles({
     refresh: async () => ({ title: 'fresh ai title', eventSeq: 3, messageSeqs: [], source: { kind: 'auto' } }),
   })
   ctx.provide('sessionTitle', titles as never)
   const state = { agent: fakeAgent('session-a'), generation: 1 }
   const signal = new AbortController().signal
-  registerTuiCommandsWithDirectSeams(stubRunner(ctx, app, state))
-  const titleDef = services.defs.find(def => def.name === 'title')
+  const runner = stubRunner(ctx, app, state)
+  registerTuiCommands(runner)
+  const titleDef = runner.clientCommands.get('title')
   assert.ok(titleDef?.handler !== undefined, '/title handler missing')
-  const result = await (titleDef!.handler as (inv: ReturnType<typeof titleInvocation>) => Promise<{ kind: string; text?: string }>)(titleInvocation('', signal))
+  const result = await (titleDef!.handler as unknown as (inv: ReturnType<typeof titleInvocation>) => Promise<{ kind: string; text?: string }>)(titleInvocation('', signal))
   assert.equal(result.kind, 'success')
   assert.deepEqual(calls.rename, [], 'a no-argument call must never pin a title')
   assert.equal(calls.refresh.length, 1, 'a no-argument call must refresh once')
@@ -1324,13 +1271,13 @@ test('/title without an argument on a blank session leaves the title as-is', asy
   app.start()
   startedApps.add(app)
   const services = fakeServices()
-  ctx.provide('commands', services.commands as never)
   const { titles, calls } = fakeTitles({ refresh: async () => undefined })
   ctx.provide('sessionTitle', titles as never)
-  registerTuiCommandsWithDirectSeams(stubRunner(ctx, app, { agent: fakeAgent('session-a'), generation: 1 }))
-  const titleDef = services.defs.find(def => def.name === 'title')
+  const runner = stubRunner(ctx, app, { agent: fakeAgent('session-a'), generation: 1 })
+  registerTuiCommands(runner)
+  const titleDef = runner.clientCommands.get('title')
   assert.ok(titleDef?.handler !== undefined, '/title handler missing')
-  const result = await (titleDef!.handler as (inv: ReturnType<typeof titleInvocation>) => Promise<{ kind: string; text?: string }>)(titleInvocation(''))
+  const result = await (titleDef!.handler as unknown as (inv: ReturnType<typeof titleInvocation>) => Promise<{ kind: string; text?: string }>)(titleInvocation(''))
   assert.equal(result.kind, 'success', 'a blank session must degrade to a success notice, not an error')
   assert.equal(calls.refresh.length, 1)
   await vt.waitForRender()
@@ -1346,7 +1293,6 @@ test('/title with an argument pins the title; an invalid title surfaces as an er
   app.start()
   startedApps.add(app)
   const services = fakeServices()
-  ctx.provide('commands', services.commands as never)
   const { titles, calls } = fakeTitles({
     // The service rejects only hostile input; a plain title pins cleanly.
     rename: (_session, name: string) => {
@@ -1355,20 +1301,21 @@ test('/title with an argument pins the title; an invalid title surfaces as an er
   })
   ctx.provide('sessionTitle', titles as never)
   const state = { agent: fakeAgent('session-a'), generation: 1 }
-  registerTuiCommandsWithDirectSeams(stubRunner(ctx, app, state))
-  const titleDef = services.defs.find(def => def.name === 'title')
+  const runner = stubRunner(ctx, app, state)
+  registerTuiCommands(runner)
+  const titleDef = runner.clientCommands.get('title')
   assert.ok(titleDef?.handler !== undefined, '/title handler missing')
-  const ok = await (titleDef!.handler as (inv: ReturnType<typeof titleInvocation>) => Promise<{ kind: string; text?: string }>)(titleInvocation('fix footer'))
+  const ok = await (titleDef!.handler as unknown as (inv: ReturnType<typeof titleInvocation>) => Promise<{ kind: string; text?: string }>)(titleInvocation('fix footer'))
   assert.equal(ok.kind, 'success')
   assert.deepEqual(calls.rename, [{ sessionId: state.agent.session.id, name: 'fix footer' }],
     'an argument must pin exactly the trimmed name')
   assert.deepEqual(calls.refresh, [], 'an argument must never trigger regeneration')
   // Whitespace-only input counts as NO argument: it regenerates, never pins.
-  const whitespace = await (titleDef!.handler as (inv: ReturnType<typeof titleInvocation>) => Promise<{ kind: string; text?: string }>)(titleInvocation('   '))
+  const whitespace = await (titleDef!.handler as unknown as (inv: ReturnType<typeof titleInvocation>) => Promise<{ kind: string; text?: string }>)(titleInvocation('   '))
   assert.equal(whitespace.kind, 'success')
   assert.equal(calls.refresh.length, 1, 'whitespace-only input must take the regeneration path')
   // Hostile input the service rejects must surface as an error result.
-  const bad = await (titleDef!.handler as (inv: ReturnType<typeof titleInvocation>) => Promise<{ kind: string; text?: string }>)(titleInvocation('\u0000bad'))
+  const bad = await (titleDef!.handler as unknown as (inv: ReturnType<typeof titleInvocation>) => Promise<{ kind: string; text?: string }>)(titleInvocation('\u0000bad'))
   assert.equal(bad.kind, 'error')
   assert.ok((bad.text ?? '').includes('must contain visible characters'),
     `the invalid-title failure must surface as an error result, got: ${bad.text}`)
@@ -1382,7 +1329,6 @@ test('/title foo reports a frozen transition as the transition notice, never the
   app.start()
   startedApps.add(app)
   const services = fakeServices()
-  ctx.provide('commands', services.commands as never)
   ctx.provide('sessionTitle', fakeTitles().titles as never)
   const runner = stubRunner(ctx, app, { agent: fakeAgent('session-a'), generation: 1 })
   // Drive the REAL /title writer entry with a writer section that throws the
@@ -1390,10 +1336,10 @@ test('/title foo reports a frozen transition as the transition notice, never the
   // NOT stale.
   let writerEntered = false
   Object.assign(runner, { withWriter: async () => { writerEntered = true; throw new TransitionInProgressError() } })
-  registerTuiCommandsWithDirectSeams(runner)
-  const titleDef = services.defs.find(def => def.name === 'title')
+  registerTuiCommands(runner)
+  const titleDef = runner.clientCommands.get('title')
   assert.ok(titleDef?.handler !== undefined, '/title handler missing')
-  const result = await (titleDef!.handler as (inv: ReturnType<typeof titleInvocation>) => Promise<{ kind: string; text?: string }>)(titleInvocation('foo'))
+  const result = await (titleDef!.handler as unknown as (inv: ReturnType<typeof titleInvocation>) => Promise<{ kind: string; text?: string }>)(titleInvocation('foo'))
   assert.equal(writerEntered, true, 'the /title writer entry must be the refusing stub')
   assert.equal(result.kind, 'error')
   assert.notEqual(result.text, 'the session changed while updating the title — try again',
@@ -1409,15 +1355,14 @@ test('/title foo reports a superseded capture as the stale notice', async () => 
   app.start()
   startedApps.add(app)
   const services = fakeServices()
-  ctx.provide('commands', services.commands as never)
   ctx.provide('sessionTitle', fakeTitles().titles as never)
   const runner = stubRunner(ctx, app, { agent: fakeAgent('session-a'), generation: 1 })
   let writerEntered = false
   Object.assign(runner, { withWriter: async () => { writerEntered = true; throw new SessionScopeSupersededError() } })
-  registerTuiCommandsWithDirectSeams(runner)
-  const titleDef = services.defs.find(def => def.name === 'title')
+  registerTuiCommands(runner)
+  const titleDef = runner.clientCommands.get('title')
   assert.ok(titleDef?.handler !== undefined, '/title handler missing')
-  const result = await (titleDef!.handler as (inv: ReturnType<typeof titleInvocation>) => Promise<{ kind: string; text?: string }>)(titleInvocation('foo'))
+  const result = await (titleDef!.handler as unknown as (inv: ReturnType<typeof titleInvocation>) => Promise<{ kind: string; text?: string }>)(titleInvocation('foo'))
   assert.equal(writerEntered, true, 'the /title writer entry must be the refusing stub')
   assert.equal(result.kind, 'error')
   assert.equal(result.text, 'the session changed while updating the title — try again')
@@ -1435,7 +1380,6 @@ test('/title foo renders an indeterminate write as a no-retry notice, never a si
   app.start()
   startedApps.add(app)
   const services = fakeServices()
-  ctx.provide('commands', services.commands as never)
   ctx.provide('sessionTitle', fakeTitles().titles as never)
   const runner = stubRunner(ctx, app, { agent: fakeAgent('session-a'), generation: 1 })
   const writer = (runner as unknown as { sessionWriter: Record<string, unknown> }).sessionWriter
@@ -1452,10 +1396,10 @@ test('/title foo renders an indeterminate write as a no-retry notice, never a si
       },
     },
   })
-  registerTuiCommandsWithDirectSeams(runner)
-  const titleDef = services.defs.find(def => def.name === 'title')
+  registerTuiCommands(runner)
+  const titleDef = runner.clientCommands.get('title')
   assert.ok(titleDef?.handler !== undefined, '/title handler missing')
-  const result = await (titleDef!.handler as (inv: ReturnType<typeof titleInvocation>) => Promise<{ kind: string; text?: string }>)(titleInvocation('foo'))
+  const result = await (titleDef!.handler as unknown as (inv: ReturnType<typeof titleInvocation>) => Promise<{ kind: string; text?: string }>)(titleInvocation('foo'))
   assert.equal(result.kind, 'error')
   assert.match(result.text ?? '', /do not retry/, 'the no-retry error result is preserved')
   assert.equal(renames, 1, 'an indeterminate title write is never retried')
@@ -1472,15 +1416,14 @@ test('/title (regenerate) reports a frozen transition as the transition notice, 
   app.start()
   startedApps.add(app)
   const services = fakeServices()
-  ctx.provide('commands', services.commands as never)
   ctx.provide('sessionTitle', fakeTitles().titles as never)
   const runner = stubRunner(ctx, app, { agent: fakeAgent('session-a'), generation: 1 })
   let writerEntered = false
   Object.assign(runner, { withWriter: async () => { writerEntered = true; throw new TransitionInProgressError() } })
-  registerTuiCommandsWithDirectSeams(runner)
-  const titleDef = services.defs.find(def => def.name === 'title')
+  registerTuiCommands(runner)
+  const titleDef = runner.clientCommands.get('title')
   assert.ok(titleDef?.handler !== undefined, '/title handler missing')
-  const result = await (titleDef!.handler as (inv: ReturnType<typeof titleInvocation>) => Promise<{ kind: string; text?: string }>)(titleInvocation(''))
+  const result = await (titleDef!.handler as unknown as (inv: ReturnType<typeof titleInvocation>) => Promise<{ kind: string; text?: string }>)(titleInvocation(''))
   assert.equal(writerEntered, true, 'the /title regenerate writer entry must be the refusing stub')
   assert.equal(result.kind, 'error')
   assert.notEqual(result.text, 'the session changed while updating the title — try again',
@@ -1496,15 +1439,14 @@ test('/title (regenerate) reports a superseded capture as the stale notice', asy
   app.start()
   startedApps.add(app)
   const services = fakeServices()
-  ctx.provide('commands', services.commands as never)
   ctx.provide('sessionTitle', fakeTitles().titles as never)
   const runner = stubRunner(ctx, app, { agent: fakeAgent('session-a'), generation: 1 })
   let writerEntered = false
   Object.assign(runner, { withWriter: async () => { writerEntered = true; throw new SessionScopeSupersededError() } })
-  registerTuiCommandsWithDirectSeams(runner)
-  const titleDef = services.defs.find(def => def.name === 'title')
+  registerTuiCommands(runner)
+  const titleDef = runner.clientCommands.get('title')
   assert.ok(titleDef?.handler !== undefined, '/title handler missing')
-  const result = await (titleDef!.handler as (inv: ReturnType<typeof titleInvocation>) => Promise<{ kind: string; text?: string }>)(titleInvocation(''))
+  const result = await (titleDef!.handler as unknown as (inv: ReturnType<typeof titleInvocation>) => Promise<{ kind: string; text?: string }>)(titleInvocation(''))
   assert.equal(writerEntered, true, 'the /title regenerate writer entry must be the refusing stub')
   assert.equal(result.kind, 'error')
   assert.equal(result.text, 'the session changed while updating the title — try again')
@@ -1518,17 +1460,17 @@ test('/title without an argument surfaces a failing refresh as an error result',
   app.start()
   startedApps.add(app)
   const services = fakeServices()
-  ctx.provide('commands', services.commands as never)
   const { titles } = fakeTitles({ refresh: async () => { throw new Error('provider quota exceeded') } })
   ctx.provide('sessionTitle', titles as never)
   const unhandled: unknown[] = []
   const onUnhandled = (reason: unknown): void => { unhandled.push(reason) }
   process.on('unhandledRejection', onUnhandled)
   try {
-    registerTuiCommandsWithDirectSeams(stubRunner(ctx, app, { agent: fakeAgent('session-a'), generation: 1 }))
-    const titleDef = services.defs.find(def => def.name === 'title')
+    const runner = stubRunner(ctx, app, { agent: fakeAgent('session-a'), generation: 1 })
+    registerTuiCommands(runner)
+    const titleDef = runner.clientCommands.get('title')
     assert.ok(titleDef?.handler !== undefined, '/title handler missing')
-    const result = await (titleDef!.handler as (inv: ReturnType<typeof titleInvocation>) => Promise<{ kind: string; text?: string }>)(titleInvocation(''))
+    const result = await (titleDef!.handler as unknown as (inv: ReturnType<typeof titleInvocation>) => Promise<{ kind: string; text?: string }>)(titleInvocation(''))
     assert.equal(result.kind, 'error')
     assert.ok((result.text ?? '').includes('provider quota exceeded'),
       `the refresh failure must surface as an error result, got: ${result.text}`)
@@ -1546,13 +1488,13 @@ test('/title and /rename degrade when the sessionTitle service is absent', async
   app.start()
   startedApps.add(app)
   const services = fakeServices()
-  ctx.provide('commands', services.commands as never)
-  registerTuiCommandsWithDirectSeams(stubRunner(ctx, app, { agent: fakeAgent('session-a'), generation: 1 }))
-  const titleDef = services.defs.find(def => def.name === 'title')
-  const renameDef = services.defs.find(def => def.name === 'rename')
+  const runner = stubRunner(ctx, app, { agent: fakeAgent('session-a'), generation: 1 })
+  registerTuiCommands(runner)
+  const titleDef = runner.clientCommands.get('title')
+  const renameDef = runner.clientCommands.get('rename')
   assert.ok(titleDef?.handler !== undefined && renameDef?.handler !== undefined)
   for (const def of [titleDef!, renameDef!]) {
-    const result = await (def.handler as (inv: ReturnType<typeof titleInvocation>) => Promise<{ kind: string; text?: string }>)(titleInvocation(''))
+    const result = await (def.handler as unknown as (inv: ReturnType<typeof titleInvocation>) => Promise<{ kind: string; text?: string }>)(titleInvocation(''))
     assert.equal(result.kind, 'error')
     assert.equal(result.text, 'session title service unavailable')
   }
@@ -1609,7 +1551,6 @@ test('a REJECTED model selection keeps the prior authoritative selection and sho
   app.start()
   startedApps.add(app)
   const services = fakeServices()
-  ctx.provide('commands', services.commands as never)
   const state = { agent: fakeAgent('session-a'), generation: 1 }
   const runner = stubRunner(ctx, app, state)
   const catalog = scriptedModelCatalog(async () => ({
@@ -1622,8 +1563,8 @@ test('a REJECTED model selection keeps the prior authoritative selection and sho
       return Reflect.get(target, prop, receiver)
     },
   })
-  registerTuiCommandsWithDirectSeams(proxy as unknown as typeof runner)
-  const modelDef = services.defs.find(entry => entry.name === 'model')
+  registerTuiCommands(proxy as unknown as typeof runner)
+  const modelDef = runner.clientCommands.get('model')
   assert.ok(modelDef?.handler !== undefined, '/model handler missing')
   await pickFirstModel(vt, modelDef!.handler as () => Promise<unknown>)
   const view = vt.getViewport().join('\n')
@@ -1638,7 +1579,6 @@ test('an INDETERMINATE model selection never claims the requested model as commi
   app.start()
   startedApps.add(app)
   const services = fakeServices()
-  ctx.provide('commands', services.commands as never)
   const state = { agent: fakeAgent('session-a'), generation: 1 }
   const runner = stubRunner(ctx, app, state)
   const catalog = scriptedModelCatalog(async () => ({
@@ -1651,8 +1591,8 @@ test('an INDETERMINATE model selection never claims the requested model as commi
       return Reflect.get(target, prop, receiver)
     },
   })
-  registerTuiCommandsWithDirectSeams(proxy as unknown as typeof runner)
-  const modelDef = services.defs.find(entry => entry.name === 'model')
+  registerTuiCommands(proxy as unknown as typeof runner)
+  const modelDef = runner.clientCommands.get('model')
   assert.ok(modelDef?.handler !== undefined, '/model handler missing')
   await pickFirstModel(vt, modelDef!.handler as () => Promise<unknown>)
   const view = vt.getViewport().join('\n')
@@ -1668,7 +1608,6 @@ test('a late model selection settle from a replaced Session cannot repaint the n
   app.start()
   startedApps.add(app)
   const services = fakeServices()
-  ctx.provide('commands', services.commands as never)
   const state = { agent: fakeAgent('session-a'), generation: 1 }
   const runner = stubRunner(ctx, app, state)
   const gate = deferred<{ kind: 'rejected'; error: { code: string; message: string } }>()
@@ -1679,8 +1618,8 @@ test('a late model selection settle from a replaced Session cannot repaint the n
       return Reflect.get(target, prop, receiver)
     },
   })
-  registerTuiCommandsWithDirectSeams(proxy as unknown as typeof runner)
-  const modelDef = services.defs.find(entry => entry.name === 'model')
+  registerTuiCommands(proxy as unknown as typeof runner)
+  const modelDef = runner.clientCommands.get('model')
   assert.ok(modelDef?.handler !== undefined, '/model handler missing')
   await pickFirstModel(vt, modelDef!.handler as () => Promise<unknown>)
   // The surface switches to Session B before A's selection settles.
@@ -1701,7 +1640,6 @@ test('/model dismisses the whole overlay after a committed no-effort selection',
   app.start()
   startedApps.add(app)
   const services = fakeServices()
-  ctx.provide('commands', services.commands as never)
   const state = { agent: fakeAgent('session-a'), generation: 1 }
   const runner = stubRunner(ctx, app, state)
   const catalog = scriptedModelCatalog(async () => ({ kind: 'committed', value: { provider: 'p', model: 'm1' } }))
@@ -1711,8 +1649,8 @@ test('/model dismisses the whole overlay after a committed no-effort selection',
       return Reflect.get(target, prop, receiver)
     },
   })
-  registerTuiCommandsWithDirectSeams(proxy as unknown as typeof runner)
-  const modelDef = services.defs.find(entry => entry.name === 'model')
+  registerTuiCommands(proxy as unknown as typeof runner)
+  const modelDef = runner.clientCommands.get('model')
   assert.ok(modelDef?.handler !== undefined, '/model handler missing')
   await pickFirstModel(vt, modelDef!.handler as () => Promise<unknown>)
   const view = vt.getViewport().join('\n')
@@ -1728,7 +1666,6 @@ test('a SUPERSEDED /model result emits no notice and never claims the requested 
   app.start()
   startedApps.add(app)
   const services = fakeServices()
-  ctx.provide('commands', services.commands as never)
   const state = { agent: fakeAgent('session-a'), generation: 1 }
   const runner = stubRunner(ctx, app, state)
   // The Host committed, but this result no longer owns the local surface.
@@ -1743,8 +1680,8 @@ test('a SUPERSEDED /model result emits no notice and never claims the requested 
       return Reflect.get(target, prop, receiver)
     },
   })
-  registerTuiCommandsWithDirectSeams(proxy as unknown as typeof runner)
-  const modelDef = services.defs.find(entry => entry.name === 'model')
+  registerTuiCommands(proxy as unknown as typeof runner)
+  const modelDef = runner.clientCommands.get('model')
   assert.ok(modelDef?.handler !== undefined, '/model handler missing')
   await pickFirstModel(vt, modelDef!.handler as () => Promise<unknown>)
   const view = vt.getViewport().join('\n')
@@ -1760,7 +1697,6 @@ test('a /model result whose Session generation was swapped mid-write retires its
   app.start()
   startedApps.add(app)
   const services = fakeServices()
-  ctx.provide('commands', services.commands as never)
   const state = { agent: fakeAgent('session-a'), generation: 1 }
   const runner = stubRunner(ctx, app, state)
   // The port reports `current`, but a transition commits while the write is in
@@ -1775,8 +1711,8 @@ test('a /model result whose Session generation was swapped mid-write retires its
       return Reflect.get(target, prop, receiver)
     },
   })
-  registerTuiCommandsWithDirectSeams(proxy as unknown as typeof runner)
-  const modelDef = services.defs.find(entry => entry.name === 'model')
+  registerTuiCommands(proxy as unknown as typeof runner)
+  const modelDef = runner.clientCommands.get('model')
   assert.ok(modelDef?.handler !== undefined, '/model handler missing')
   await pickFirstModel(vt, modelDef!.handler as () => Promise<unknown>)
   const view = vt.getViewport().join('\n')
@@ -1796,7 +1732,6 @@ test('a same-generation port-superseded /model result retires its stale panel wi
   app.start()
   startedApps.add(app)
   const services = fakeServices()
-  ctx.provide('commands', services.commands as never)
   const state = { agent: fakeAgent('session-a'), generation: 1 }
   const runner = stubRunner(ctx, app, state)
   // The port itself reports superseded WITHOUT a generation swap (e.g. a newer
@@ -1813,8 +1748,8 @@ test('a same-generation port-superseded /model result retires its stale panel wi
       return Reflect.get(target, prop, receiver)
     },
   })
-  registerTuiCommandsWithDirectSeams(proxy as unknown as typeof runner)
-  const modelDef = services.defs.find(entry => entry.name === 'model')
+  registerTuiCommands(proxy as unknown as typeof runner)
+  const modelDef = runner.clientCommands.get('model')
   assert.ok(modelDef?.handler !== undefined, '/model handler missing')
   await pickFirstModel(vt, modelDef!.handler as () => Promise<unknown>)
   const view = vt.getViewport().join('\n')
@@ -1832,7 +1767,6 @@ test('a superseded model-catalog read keeps the /model surface silent (no stale 
   app.start()
   startedApps.add(app)
   const services = fakeServices()
-  ctx.provide('commands', services.commands as never)
   const state = { agent: fakeAgent('session-a'), generation: 1 }
   const runner = stubRunner(ctx, app, state)
   const catalog = scriptedModelCatalog(async () => ({ kind: 'committed' }), undefined, 'current', new SupersededReadError('connection changed'))
@@ -1842,8 +1776,8 @@ test('a superseded model-catalog read keeps the /model surface silent (no stale 
       return Reflect.get(target, prop, receiver)
     },
   })
-  registerTuiCommandsWithDirectSeams(proxy as unknown as typeof runner)
-  const modelDef = services.defs.find(entry => entry.name === 'model')
+  registerTuiCommands(proxy as unknown as typeof runner)
+  const modelDef = runner.clientCommands.get('model')
   assert.ok(modelDef?.handler !== undefined, '/model handler missing')
   const result = await (modelDef!.handler as () => Promise<{ kind: string; text?: string }>)()
   assert.equal(result.text, undefined, 'a superseded read must not surface a catalog error')
@@ -1952,7 +1886,6 @@ function sessionlessHarness(stub: ReturnType<typeof sessionlessSaveCatalog>): {
   app.start()
   startedApps.add(app)
   const services = fakeServices()
-  ctx.provide('commands', services.commands as never)
   const runner = stubRunner(ctx, app, { agent: undefined, generation: 1 })
   let refreshCalls = 0
   const proxy = new Proxy(runner, {
@@ -1964,8 +1897,8 @@ function sessionlessHarness(stub: ReturnType<typeof sessionlessSaveCatalog>): {
       return Reflect.get(target, prop, receiver)
     },
   })
-  registerTuiCommandsWithDirectSeams(proxy as unknown as typeof runner)
-  const modelDef = services.defs.find(entry => entry.name === 'model')
+  registerTuiCommands(proxy as unknown as typeof runner)
+  const modelDef = runner.clientCommands.get('model')
   assert.ok(modelDef?.handler !== undefined, '/model handler missing')
   const handler = modelDef!.handler as () => Promise<unknown>
   return { proxy: proxy as unknown as TuiCommandRunner, modelDef: { handler }, vt, refreshStatusCalls: () => refreshCalls }
@@ -2169,7 +2102,6 @@ test('a /model picker opened on S1 cannot apply to S2 after a session switch (su
   app.start()
   startedApps.add(app)
   const services = fakeServices()
-  ctx.provide('commands', services.commands as never)
   const selection = {
     current: { provider: 'p', model: 'old-model' },
     assembled: undefined,
@@ -2193,8 +2125,8 @@ test('a /model picker opened on S1 cannot apply to S2 after a session switch (su
       return Reflect.get(target, prop, receiver)
     },
   })
-  registerTuiCommandsWithDirectSeams(proxy as unknown as typeof runner)
-  const modelDef = services.defs.find(entry => entry.name === 'model')
+  registerTuiCommands(proxy as unknown as typeof runner)
+  const modelDef = runner.clientCommands.get('model')
   assert.ok(modelDef?.handler !== undefined, '/model handler missing')
   await (modelDef!.handler as () => Promise<unknown>)()
   await vt.waitForRender()
@@ -2222,7 +2154,6 @@ test('a sessionless /model picker cannot write a Session that appeared in the sa
   app.start()
   startedApps.add(app)
   const services = fakeServices()
-  ctx.provide('commands', services.commands as never)
   const selection = {
     current: { provider: 'p', model: 'old-model' },
     assembled: undefined,
@@ -2246,8 +2177,8 @@ test('a sessionless /model picker cannot write a Session that appeared in the sa
       return Reflect.get(target, prop, receiver)
     },
   })
-  registerTuiCommandsWithDirectSeams(proxy as unknown as typeof runner)
-  const modelDef = services.defs.find(entry => entry.name === 'model')
+  registerTuiCommands(proxy as unknown as typeof runner)
+  const modelDef = runner.clientCommands.get('model')
   assert.ok(modelDef?.handler !== undefined, '/model handler missing')
   await (modelDef!.handler as () => Promise<unknown>)()
   await vt.waitForRender()
@@ -2273,7 +2204,6 @@ test('a sessionless /model whose subject drifts to a same-generation live Sessio
   app.start()
   startedApps.add(app)
   const services = fakeServices()
-  ctx.provide('commands', services.commands as never)
   const selection = {
     current: { provider: 'p', model: 'old-model' },
     assembled: undefined,
@@ -2299,8 +2229,8 @@ test('a sessionless /model whose subject drifts to a same-generation live Sessio
       return Reflect.get(target, prop, receiver)
     },
   })
-  registerTuiCommandsWithDirectSeams(proxy as unknown as typeof runner)
-  const modelDef = services.defs.find(entry => entry.name === 'model')
+  registerTuiCommands(proxy as unknown as typeof runner)
+  const modelDef = runner.clientCommands.get('model')
   assert.ok(modelDef?.handler !== undefined, '/model handler missing')
   await (modelDef!.handler as () => Promise<unknown>)()
   await vt.waitForRender()
@@ -2375,7 +2305,6 @@ function modelRunner(state: { agent: ReturnType<typeof fakeAgent> | undefined; g
   app.start()
   startedApps.add(app)
   const services = fakeServices()
-  ctx.provide('commands', services.commands as never)
   const runner = stubRunner(ctx, app, state)
   const proxy = new Proxy(runner, {
     get(target, prop, receiver) {
@@ -2383,8 +2312,8 @@ function modelRunner(state: { agent: ReturnType<typeof fakeAgent> | undefined; g
       return Reflect.get(target, prop, receiver)
     },
   })
-  registerTuiCommandsWithDirectSeams(proxy as unknown as typeof runner)
-  const modelDef = services.defs.find(entry => entry.name === 'model')
+  registerTuiCommands(proxy as unknown as typeof runner)
+  const modelDef = runner.clientCommands.get('model')
   assert.ok(modelDef?.handler !== undefined, '/model handler missing')
   return { app, handler: modelDef!.handler as () => Promise<unknown> }
 }
@@ -2477,7 +2406,6 @@ test('a lifecycle-aborted /model directory read is a cancellation diagnostic, no
   app.start()
   startedApps.add(app)
   const services = fakeServices()
-  ctx.provide('commands', services.commands as never)
   const state = { agent: fakeAgent('session-a'), generation: 1 }
   // A read that rejects with a NON-abort-shaped error while the lifecycle
   // signal is aborted: only the task-local predicate can recognize it as a
@@ -2494,8 +2422,8 @@ test('a lifecycle-aborted /model directory read is a cancellation diagnostic, no
       return Reflect.get(target, prop, receiver)
     },
   })
-  registerTuiCommandsWithDirectSeams(proxy as unknown as typeof runner)
-  const modelDef = services.defs.find(entry => entry.name === 'model')
+  registerTuiCommands(proxy as unknown as typeof runner)
+  const modelDef = runner.clientCommands.get('model')
   assert.ok(modelDef?.handler !== undefined, '/model handler missing')
   controller.abort()
   await (modelDef!.handler as () => Promise<unknown>)()

@@ -59,14 +59,13 @@ Attachment completion and intake are Client-local:
   swallow every real success) and never after a refused commit (a rolled-back
   item announces nothing).
 - `/attach <path>` is the canonical Client intake. Images go through the image
-  pipeline; other regular files stage as metadata-only drafts. On the Direct
-  backend a submission streams the draft through the in-process
-  `ctx.attachments.saveFileStream()`; on the Remote backend the same Client-local
-  stream is uploaded through the official authenticated raw file route, whose
-  Host `FileUploads` authority stores the bytes and returns a Session-scoped
-  receipt. The Remote prompt carries that receipt, and the pending-submission
-  echo uses the Host-issued file metadata — never a local name/size guess. The
-  Client-local path never becomes a Host file reference in either backend.
+  pipeline; other regular files stage as metadata-only drafts. A submission
+  streams the Client-local draft through the official authenticated raw file
+  route, whose Host `FileUploads` authority stores the bytes and returns a
+  Session-scoped receipt. The prompt carries that receipt, and the
+  pending-submission echo uses the Host-issued file metadata — never a local
+  name/size guess. The
+  Client-local path never becomes a Host file reference.
   `/image` stays image-only compatibility. Neither reads the file eagerly or
   routes through the Host filesystem.
 - A generic-file submission is bound to the attach-time local source identity:
@@ -107,7 +106,7 @@ Attachment completion and intake are Client-local:
   submits; an empty or unsupported clipboard is not an error, and an
   unreferenced-draft prune runs against the live draft before a new image is
   staged. The platform probe, deployment image policy, Host attachment
-  admission and Direct/Remote submission paths stay their own authorities.
+  admission and submission path stay their own authorities.
 - A REAL terminal bracketed paste whose complete body is one absolute image file
   path plus the terminal's single trailing ASCII space is a THIRD intake source,
   distinct from `/attach`/`/image` and from the Ctrl+V OS-clipboard probe: the
@@ -357,7 +356,7 @@ Implementation entry point: the [shared installed autocomplete provider](../../s
 
 ## Session `@` completion routing
 
-The Session `@` scope has ONE frozen Host-side router, used by BOTH backends:
+The Session `@` scope has ONE frozen Host-side router, used by the Client:
 
 ```text
 bare workspace fuzzy search   -> official ctx.fileReferences
@@ -399,19 +398,18 @@ large tree is made when the work does not finish in time.
   `<anchor>/<path>` concatenation, so an intermediate symlink is resolved by
   the kernel before the parent step) and resolves other paths lexically. The
   scoped search tests the whole anchored spelling and keeps the raw
-  concatenation when required; the Direct discovery driver joins its base
+  concatenation when required; the Host discovery driver joins its base
   without re-normalizing, so completion and the model's read cannot land in two
   different physical directories. A home shorthand emits an absolute normalized
   value; the bare `~`/`~/` root form uses the raw `homedir()` spelling.
-- Direct and Remote share this authority: the Direct adapter reaches it
-  in-process; the Remote Client reaches the SAME router through the private
-  `piTuiFileReferences` endpoint (the official `fileReferences` namespace stays
-  mounted and authoritative for bare queries). The custom endpoint AUGMENTS the
-  official provider; it does not replace it. Bare-query ranking, result bound,
+- The Host router is the sole authority: the Remote Client reaches it through
+  the private `piTuiFileReferences` endpoint (the official `fileReferences`
+  namespace stays mounted and authoritative for bare queries). The custom
+  endpoint AUGMENTS the official provider; it does not replace it. Bare-query ranking, result bound,
   exclusion policy, implicit hidden matching and cache/invalidation remain
   official behavior.
 
-Authority: `src/runtime/direct/file-completion/host-discovery.ts`,
+Authority: `src/runtime/remote/file-completion/host-discovery.ts`,
 `src/app/host/features/file-reference.ts` and the private
 `piTuiFileReferences` contract. Proof: `test/client/host-file-port.vitest.ts`,
 `test/runtime/remote/remote-host-file-port.vitest.ts`.
@@ -437,17 +435,17 @@ Authority: `src/runtime/direct/file-completion/host-discovery.ts`,
   model. Both execute in the Host environment; the execution adapter itself
   never writes Session state.
 - `bypass`/`sandbox` are Host execution policies, not machine locality.
-  `localShellSandbox` defaults to `bypass`. Direct and the split-process Host
-  read and write the canonical profile-owned `pi-tui-preferences` row, which is
+  `localShellSandbox` defaults to `bypass`. The Host
+  reads and writes the canonical profile-owned `pi-tui-preferences` row, which is
   the sole Config/settings authority for this preference; the retired `tui-app`
   document is not a runtime owner. The Host validates the Client's requested
   policy against its live setting before preparation and again before spawn; a
   stale or mismatched request fails closed. Sandbox mode never falls back to
   bypass; the accepted enforcement of each Host dialect is owned by the ONE-SHOT
   execution bullet below.
-- One run is a Host-owned ONE-SHOT execution on Direct and Remote alike: a
+- One run is a Host-owned ONE-SHOT execution: a
   POSIX Host spawns the raw `['bash', '-c', command]` through the official
-  `ctx.subprocess.spawn` seam; a Windows Direct Host spawns the exact live
+  `ctx.subprocess.spawn` seam; a Windows Host spawns the exact live
   official `ctx.shell.pwshPath` with the official composed argv
   (`-NoLogo -NoProfile -NonInteractive -Command <ENCODING_PREAMBLE><command>`,
   the command as ONE argv element) and the official public `ENV_OVERRIDES` as
@@ -465,11 +463,11 @@ Authority: `src/runtime/direct/file-completion/host-discovery.ts`,
   bypass. The Client never spawns the command or supplies Host environment
   facts; on the Remote path, the Owner-only Host admission requires the exact
   live Session named by the request, and an unknown or mismatched Session fails
-  closed before execution. Direct serves this
-  contract in-process; Remote is the split-process transport of the same
-  contract, including the Windows Split Host on the supported native-x64 daemon
-  domain. The Windows Remote layer executes the command in the Host environment
-  with the Host's official PowerShell capability; the Client never spawns it.
+  closed before execution. The Host serves this
+  contract through the split-process transport, including the Windows Split Host
+  on the supported native-x64 daemon domain. The Windows layer executes the
+  command in the Host environment with the Host's official PowerShell capability;
+  the Client never spawns it.
 - Output is collected through the subprocess provider's per-stream collect/spill
   dispositions: each stream keeps a bounded in-memory tail and reports its own
   truncation instead of claiming lossless bytes, and the Host-local spill file —
@@ -498,10 +496,10 @@ Authority: `src/runtime/direct/file-completion/host-discovery.ts`,
   outcome, distinct from the sandbox reason-unknown above: the card states that
   the command may have executed, the run is never replayed, and an unknown
   result is never written to the Session.
-- Completion uses one shell grammar over the selected semantic port. POSIX
-  Direct keeps its existing `bash -lc` compgen and fork path provider. A Windows
-  Direct Host exposes ONLY literal-path completion through the SAME Host path
-  bridge the split Host uses: relative `.\\`/`..\\`, separator-relative,
+- Completion uses one shell grammar over the selected semantic port. The POSIX
+  Host keeps its existing `bash -lc` compgen and fork path provider. The Windows
+  Host exposes ONLY literal-path completion through the SAME Host path bridge:
+  relative `.\\`/`..\\`, separator-relative,
   drive-absolute, plain/quoted path arguments and unquoted `~\\`/`~/` are
   completed from a simple single-line argument position; leading whitespace
   never changes the command role, only an explicit initial `&` call operator

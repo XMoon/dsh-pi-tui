@@ -16,13 +16,13 @@
  */
 
 import assert from 'node:assert/strict'
-import { mkdirSync, symlinkSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { test } from 'vitest'
 import ConfigEditor from '@deepseek-ai/dsh-config-editor'
 import SettingsForms from '@deepseek-ai/dsh-settings'
-import { loadProfileDirectory, mountRootInclude } from '@deepseek-ai/dsh-app-boot'
+import { mountRootInclude, readProfilePatches } from '@deepseek-ai/dsh-app-boot'
 import {
   LlmAdapter,
   createUserMessage,
@@ -30,8 +30,8 @@ import {
   type StreamChunk,
 } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
-import { createRemoteHostRuntime } from '../support/m3-inprocess/host-runtime.ts'
-import { createRemoteClientRuntime } from '../support/m3-inprocess/client-runtime.ts'
+import SubagentRuntime from '@deepseek-ai/dsh-subagent'
+import { mountRemoteRunner, mountedEditor } from '../support/runner-remote-presentation-fixture.ts'
 import { createRemoteApplicationHostFixture, waitFor } from '../support/remote-application-fixture.ts'
 import { testLifecycle } from '../support/temp-lifecycle.ts'
 import * as piTuiHostRuntimeOwner from '../../src/app/host/pi-tui-host-runtime-owner.ts'
@@ -66,7 +66,7 @@ class CapturingAdapter extends LlmAdapter {
   }
 }
 
-test('Remote tuiSettings writes for progressUpdates/responseStyle/gitAttribution reach real Split Host LLM turns', async (t) => {
+test('Settings confirmations persist each canonical prompt preference and reach the next eligible Host model request', { timeout: 90_000 }, async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
   const adapter = new CapturingAdapter()
   const host = await createRemoteApplicationHostFixture(life, 'remote-prefs-prompt', {
@@ -102,35 +102,42 @@ test('Remote tuiSettings writes for progressUpdates/responseStyle/gitAttribution
     '- insert:',
     '    - id: pi-tui-preferences',
     `      name: ${JSON.stringify(preferencesModulePath)}`,
-    '      config:',
-    "        progressUpdates: 'off'",
-    "        responseStyle: 'default'",
-    "        gitAttribution: 'off'",
     '',
   ].join('\n'))
   const linkedScope = join(profileDir, 'node_modules')
   mkdirSync(linkedScope, { recursive: true })
   symlinkSync(bundleDir, join(linkedScope, 'remote-prefs-bundle'), 'dir')
-  writeFileSync(profilePatchPath, '[]\n')
+  const rawFooter = [{ schemaVersion: 1, id: 'user:clock', kind: 'text', text: 'keep this footer item' }]
+  writeFileSync(profilePatchPath, JSON.stringify([{
+    id: 'pi-tui-preferences',
+    config: {
+      footerCustomItems: rawFooter,
+      busyEnter: 'steer',
+      progressUpdates: 'off',
+      responseStyle: 'default',
+      gitAttribution: 'off',
+      fullscreen: 'off',
+      displayPreset: 'full',
+    },
+  }]))
 
-  host.ctx.provide('profileContext', {
+  const homeDir = join(workRoot, 'home')
+  mkdirSync(homeDir)
+  const profileContext = {
     name: 'remote-prefs-profile',
     dir: profileDir,
     patchPath: profilePatchPath,
     installAnchor: process.cwd(),
     cwd: workRoot,
-    home: workRoot,
+    home: homeDir,
     startedBundles: [],
     overlays: [],
     telemetryDisabledEnv: undefined,
-  } as never)
+  }
+  host.ctx.provide('profileContext', profileContext as never)
   await host.ctx.plugin(ConfigEditor)
   await host.ctx.plugin(SettingsForms)
-  const loadedProfile = loadProfileDirectory('dsh', profileDir, process.cwd(), { userLayer: false })
-  const profilePatches = [
-    ...loadedProfile.layers.flatMap(layer => layer.patches),
-    ...loadedProfile.patches,
-  ]
+  const profilePatches = readProfilePatches('dsh', profileContext)
   await mountRootInclude(
     host.ctx,
     profilePatchPath,
@@ -140,22 +147,35 @@ test('Remote tuiSettings writes for progressUpdates/responseStyle/gitAttribution
   )
   await (host.ctx.get('loader' as never) as unknown as { await: () => Promise<void> }).await()
   await host.ctx.plugin(piTuiHostRuntimeOwner)
-
-  const hostRuntime = await createRemoteHostRuntime(host.ctx)
-  const clientRuntime = await createRemoteClientRuntime(hostRuntime)
-  const peer = host.ctx.connection.createPeer({ principal: { kind: 'owner' } })
-  const configPort = new RemoteConfigPort({
-    remote: clientRuntime.remote,
-    connection: clientRuntime.connection,
-  } as never)
-  try {
-    await waitFor('remote client connection generation', () => clientRuntime.connection.generation.getSnapshot() !== undefined)
-    await configPort.describe()
+  await host.ctx.plugin(SubagentRuntime)
+  {
     const agent = await host.harness.create(
       SessionId('remote-prefs-session'),
       { provider: PROVIDER, model: MODEL } as never,
       { cwd: host.anchorDir },
     )
+    const fixture = await mountRemoteRunner(life, {
+      presetId: 'remote-prefs-prompt',
+      resumeSessionId: 'remote-prefs-session',
+      host,
+      productionSerializer: true,
+    })
+    fixture.vt.resize(140, 40)
+    const config = fixture.aggregate.selected.backend.config
+    const frame = () => fixture.vt.getViewport().join('\n')
+    const key = async (value: string) => { fixture.vt.sendInput(value); await fixture.vt.waitForRender() }
+    const descriptor = () => {
+      const row = host.ctx.get('settings')!.describe().find(row => row.ns === 'pi-tui-preferences')
+      assert.ok(row)
+      return { effective: row.value as Record<string, unknown>, user: row.user as Record<string, unknown> }
+    }
+    await waitFor('mounted composer and ready canonical preferences', () =>
+      frame().includes('❯') && config.configReadiness() === 'ready' && config.tuiSettings?.get().progressUpdates === 'off')
+      .catch(error => { throw new Error(`${error}: readiness=${config.configReadiness()}, document=${JSON.stringify(config.tuiSettings?.get())}, frame=\n${frame()}`) })
+    // The Settings journey tests prompt preferences, not the separate Client
+    // presence owner. Establish eligibility through the real Host ACK.
+    const peer = host.ctx.connection.createPeer({ principal: { kind: 'owner' } })
+    life.defer(() => peer.dispose())
     const ack = parsePresenceSyncResult(await host.ctx.typertGateway.invoke({
       namespace: PI_TUI_PROMPT_PRESENCE_NAMESPACE,
       method: 'syncView',
@@ -164,9 +184,34 @@ test('Remote tuiSettings writes for progressUpdates/responseStyle/gitAttribution
       signal: new AbortController().signal,
     }))
     assert.deepEqual(ack, { kind: 'applied', revision: 1 })
-
-    const tuiSettings = configPort.tuiSettings
-    assert.ok(tuiSettings !== undefined, 'RemoteConfigPort must expose tuiSettings')
+    const select = async (pattern: RegExp) => {
+      for (let i = 0; i < 12; i++) {
+        if (fixture.vt.getViewport().some(line => pattern.test(line))) return
+        await key('\x1b[B')
+      }
+      assert.fail(`selection missing: ${pattern}\n${frame()}`)
+    }
+    const save = async (label: string, field: string, value: string) => {
+      const before = structuredClone(descriptor())
+      mountedEditor(fixture).setDraft('/settings')
+      await key('\r')
+      await waitFor('Settings categories', () => frame().includes('Settings ·'))
+      await select(/^\s*>\s*Conversation\b/u)
+      await key('\r')
+      await select(new RegExp('>\\s*' + label + '\\b', 'u'))
+      await key('\r')
+      await select(new RegExp('>\\s*' + value + '\\b', 'u'))
+      await key('\r')
+      await waitFor(`verified ${field}`, () => descriptor().effective[field] === value
+        && /Status\s+Verified/u.test(frame()))
+      const after = descriptor()
+      assert.deepEqual(after.effective, { ...before.effective, [field]: value })
+      assert.deepEqual(after.user, { ...before.user, [field]: value })
+      assert.deepEqual(after.user.footerCustomItems, rawFooter)
+      assert.ok(readFileSync(profilePatchPath, 'utf8').includes('keep this footer item'))
+      for (let i = 0; i < 4 && frame().includes('Settings ·'); i++) await key('\x1b')
+      await waitFor('composer restored', () => !frame().includes('Settings ·') && frame().includes('❯'))
+    }
 
     // Turn 1: initial off/default/off emits Progress updates: Off and omits Response style & Git attribution.
     agent.followup(createUserMessage({ content: [{ type: 'text', text: 'turn 1' }], source: { kind: 'user' } }))
@@ -175,13 +220,9 @@ test('Remote tuiSettings writes for progressUpdates/responseStyle/gitAttribution
     assert.match(adapter.systemTexts[0]!, /# Progress updates: Off/u)
     assert.doesNotMatch(adapter.systemTexts[0]!, /# Response style:|# Git attribution/u)
 
-    // Write all three prompt preferences through the canonical Remote settings path.
-    await tuiSettings.replace({
-      ...tuiSettings.get(),
-      progressUpdates: 'frequent',
-      responseStyle: 'concise',
-      gitAttribution: 'product-model',
-    })
+    await save('Progress updates', 'progressUpdates', 'frequent')
+    await save('Response style', 'responseStyle', 'concise')
+    await save('Git attribution', 'gitAttribution', 'product-model')
 
     // Turn 2: real LLM turn observes all three updated sections with model interpolation.
     agent.followup(createUserMessage({ content: [{ type: 'text', text: 'turn 2' }], source: { kind: 'user' } }))
@@ -189,28 +230,11 @@ test('Remote tuiSettings writes for progressUpdates/responseStyle/gitAttribution
     assert.equal(adapter.systemTexts.length, 2)
     const turn2 = adapter.systemTexts[1]!
     assert.match(turn2, /# Progress updates: Frequent/u)
-    assert.match(turn2, /# Response style:/u)
+    assert.match(turn2, /# Response style: Concise/u)
+    assert.match(turn2, /Keep user-visible responses compact and result-first/u)
     assert.match(turn2, /# Git attribution/u)
     assert.ok(turn2.includes('Assisted-By: smoke/smoke-model'))
 
-    // Write them back to off/default/off and verify the next turn reverts them.
-    await tuiSettings.replace({
-      ...tuiSettings.get(),
-      progressUpdates: 'off',
-      responseStyle: 'default',
-      gitAttribution: 'off',
-    })
-    agent.followup(createUserMessage({ content: [{ type: 'text', text: 'turn 3' }], source: { kind: 'user' } }))
-    await agent.whenIdle()
-    assert.equal(adapter.systemTexts.length, 3)
-    assert.match(adapter.systemTexts[2]!, /# Progress updates: Off/u)
-    assert.doesNotMatch(adapter.systemTexts[2]!, /# Response style:|# Git attribution/u)
-  } finally {
-    configPort.dispose()
-    await peer.dispose()
-    await clientRuntime.dispose()
-    await hostRuntime.dispose()
-    await host.dispose()
   }
 })
 

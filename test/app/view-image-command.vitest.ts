@@ -30,7 +30,6 @@ import { sessionScopeFacts } from '../support/session-scope-facts.ts'
 import type { Catalog } from '../../src/runtime/catalog-port.ts'
 import type { ConfigPort } from '../../src/runtime/config-port.ts'
 import type { HostFilePort } from '../../src/runtime/host-file-port.ts'
-import { registerTuiCommandsWithDirectSeams } from '../support/register-tui-commands.ts'
 import { createSubmissionController, type SubmissionControllerDeps } from '../../src/app/submission/controller.ts'
 import { bindSubmissionRuntime } from '../../src/app/submission/runtime.ts'
 import { mergeDraft } from '../../src/app/submission/steer.ts'
@@ -122,7 +121,6 @@ function setup(options: {
       skills: { standing: async () => ({ catalog: { skills: [], complete: true } }), session: async () => ({ catalog: { skills: [], complete: true } }) },
     } as unknown as Catalog,
     config: { configReadiness: () => 'ready' } as unknown as ConfigPort,
-    commandRegistry: undefined,
     clientCommands: createClientCommandRegistry(parseCommand),
     hostFile: { discover: async () => ({ kind: 'unavailable', reason: 'test' }), canonicalizeMentions: async (_scope: unknown, text: string) => text } as unknown as HostFilePort,
     hostShellCompletion: { pathAuthority: 'client', pathLiteralDialect: 'bash', complete: async () => ({ kind: 'ok', candidates: [] }) },
@@ -183,7 +181,7 @@ function setup(options: {
     extensions: undefined,
     exit: () => {},
   }
-  registerTuiCommandsWithDirectSeams(runner)
+  registerTuiCommands(runner)
   return { vt, app, runner, ensureSessionCalls: () => ensureSessionCalls }
 }
 
@@ -219,7 +217,7 @@ async function viewport(vt: VirtualTerminal): Promise<string> {
 test('/view-image is registered into the real Client registry only where a PiTui app is mounted', () => {
   const loader = new ImageLoader(async () => ({ ref: {}, data: pngBytes() }))
   const mounted = setup({ loader })
-  registerTuiCommandsWithDirectSeams(mounted.runner)
+  registerTuiCommands(mounted.runner)
   const def = mounted.runner.clientCommands.get('view-image')
   assert.ok(def !== undefined, 'the mounted PiTui surface owns /view-image')
   assert.equal(def.description, 'View images in the current transcript window')
@@ -246,7 +244,7 @@ test('/view-image is registered into the real Client registry only where a PiTui
 test('the TSP-shaped runner (no PiTui app) never registers /view-image', () => {
   const loader = new ImageLoader(async () => ({ ref: {}, data: pngBytes() }))
   const unmounted = setup({ loader, mounted: false })
-  registerTuiCommandsWithDirectSeams(unmounted.runner)
+  registerTuiCommands(unmounted.runner)
   assert.equal(unmounted.runner.clientCommands.get('view-image'), undefined, 'the TSP mount exposes no /view-image')
   // The other PiTui-local command registrations still run (this is the
   // registration gate for ONE command, not a broken coordinator).
@@ -309,7 +307,7 @@ ${view}`)
 test('/view-image opens its leased list from a fullscreen transcript and Esc restores that exact surface', async () => {
   const loader = new ImageLoader(async () => ({ ref: {}, data: pngBytes() }))
   const { vt, app, runner } = setup({ loader })
-  registerTuiCommandsWithDirectSeams(runner)
+  registerTuiCommands(runner)
   app.setFullscreen(true)
   mountImages(app)
   const fullscreenBefore = await viewport(vt)
@@ -454,7 +452,7 @@ test('a user Enter on /view-image routes through the REAL controller into the pi
     restoreStaleDraftIntoEditor: () => 'merged-verbatim' as const,
     consumeDraftAttachments: () => {},
     markDispatch: () => {},
-    beginLocalSubmission: () => {},
+    prepareSubmissionFeedback: () => {},
     settleLocalSubmission: () => {},
     settleSubmitAck: () => {},
     notify: (message: string) => { notices.push(message) },
@@ -498,8 +496,6 @@ test('a user Enter on /view-image routes through the REAL controller into the pi
     },
     submissionRuntime,
     command: command as unknown as SubmissionControllerDeps<AgentLike>['command'],
-    commandPlane: { available: () => false, execute: async () => undefined },
-    backendKind: 'remote',
     backend: {
       hostFile: { canonicalizeMentions: async (_scope: unknown, text: string) => text } as never,
       pendingInputReader: { snapshot: () => undefined },
@@ -509,10 +505,7 @@ test('a user Enter on /view-image routes through the REAL controller into the pi
     drafts: { images: draftImages, files: draftFiles },
     status: { sessionCwd: () => '/ws' },
     surface: { refreshPendingInput: () => {} },
-    history: {
-      persist: () => {},
-      persistAfterSession: async (resolveSession, persist) => { persist?.(await resolveSession()) },
-    },
+    submissionPresentation: { snapshot: () => undefined },
     viewer: { isViewing: () => false },
     extensions: {
       findContribution: () => undefined,
@@ -547,7 +540,7 @@ test('a user Enter on /view-image routes through the REAL controller into the pi
   const controller = createSubmissionController<AgentLike>(deps)
 
   app = new TuiApp(vt, {
-    onSubmit: (text, request, scopeToken) => { controller.submit(text, request, scopeToken) },
+    onSubmit: (text, request) => { controller.submit(text, request) },
     onExit: () => {},
   }, {
     imageLoader: loader,
@@ -588,7 +581,6 @@ test('a user Enter on /view-image routes through the REAL controller into the pi
       skills: { standing: async () => ({ catalog: { skills: [], complete: true } }), session: async () => ({ catalog: { skills: [], complete: true } }) },
     } as unknown as Catalog,
     config: { configReadiness: () => 'ready' } as unknown as ConfigPort,
-    commandRegistry: undefined,
     clientCommands,
     hostFile: { discover: async () => ({ kind: 'unavailable', reason: 'test' }), canonicalizeMentions: async (_scope: unknown, text: string) => text } as unknown as HostFilePort,
     hostShellCompletion: { pathAuthority: 'client', pathLiteralDialect: 'bash', complete: async () => ({ kind: 'ok', candidates: [] }) },
@@ -643,7 +635,7 @@ test('a user Enter on /view-image routes through the REAL controller into the pi
     extensions: undefined,
     exit: () => {},
   }
-  registerTuiCommandsWithDirectSeams(runner as never)
+  registerTuiCommands(runner as never)
   assert.ok(clientCommands.get('view-image') !== undefined, 'the production coordinator registered /view-image')
 
   mountImages(app)

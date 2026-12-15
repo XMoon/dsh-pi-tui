@@ -681,9 +681,13 @@ test('TuiApp: declined Enter preserves host autocomplete confirmation semantics'
 test('TuiApp: repeated declined Up events continue host history navigation', async () => {
   const { VirtualTerminal } = await import('../support/virtual-terminal.ts')
   const { TuiApp } = await import('../../src/tui-app.ts')
+  const { createInputMemoryRecall } = await import('../../src/client/history/memory-recall.ts')
   const registry = new EditorRegistry()
   const vt = new VirtualTerminal(80, 24)
-  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, { editorRegistry: registry })
+  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, {
+    editorRegistry: registry,
+    inputRecall: createInputMemoryRecall(),
+  })
   app.start()
   startedApps.add(app)
   await vt.waitForRender()

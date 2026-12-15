@@ -336,14 +336,11 @@ function fakeRunnerDeps(options: {
       skills: {
         standing: async () => ({ catalog: { skills: [], issues: [] } }),
         listHumanSkills: async () => undefined,
-        resolveSkill: async () => ({ kind: 'unavailable' as const }),
-        hostLoadsSkillBody: () => false,
         onSkillsChange: () => () => {},
       },
     } as never,
     config,
     // The Remote branch shape: no Host registry mirror (Client-only view).
-    commandRegistry: undefined,
     clientCommands: createClientCommandRegistry(parseCommand),
     hostFile: { listReferences: async () => ({ kind: 'unavailable' as const, reason: 'no workspace' }), resolveReference: async () => ({ kind: 'unavailable' as const, reason: 'no workspace' }), canonicalizeMentions: async (_scope: unknown, text: string) => text },
     hostShellCompletion: { pathAuthority: 'host' as const, pathLiteralDialect: 'bash', complete: async () => ({ kind: 'unavailable' as const, reason: 'test Host unavailable' }) },
@@ -423,7 +420,6 @@ function fakeRunnerDeps(options: {
       currentSessionId: () => options.currentSessionId(),
     },
     transition: { pending: () => false, run: async (task) => task() },
-    commandsRegistry: () => undefined,
     clientCommands: runner.clientCommands,
     ...(options.remoteSource === undefined ? {} : {
       remoteCommandSource: options.remoteSource,
@@ -532,7 +528,6 @@ function fakeRunnerDeps(options: {
       copyEnv: undefined as never,
     },
     direct: {
-      listScopedCommands: () => [],
       sessionStats: async () => undefined,
       lastAssistantText: async () => undefined,
       promptAdmission: async (_agent, _hasImages, task) => task(),

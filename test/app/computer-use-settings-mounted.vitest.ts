@@ -24,10 +24,9 @@ import { Context } from '@deepseek-ai/cordis'
 import { parseCommand } from '@deepseek-ai/dsh-commands'
 import { stripTerminalSequences } from '@xmoon76/pi-tui'
 import { createClientCommandRegistry } from '../../src/app/command/client-command-registry.ts'
-import type { TuiCommandRunner } from '../../src/commands.ts'
+import { registerTuiCommands, type TuiCommandRunner } from '../../src/commands.ts'
 import { createDiag } from '../../src/runtime/process/diagnostics.ts'
 import { TuiApp } from '../../src/tui-app.ts'
-import { registerTuiCommandsWithDirectSeams } from '../support/register-tui-commands.ts'
 import { sessionScopeFacts } from '../support/session-scope-facts.ts'
 import { settingsDirectPageConfig } from '../support/settings-direct-page-stubs.ts'
 import { selectSettingsCategory } from '../support/settings-rail.ts'
@@ -170,13 +169,6 @@ function setup(options: {
   })
   app.start()
   startedApps.add(app)
-  const defs: Array<{ readonly name: string; readonly handler?: (invocation: { rawInput: string }) => unknown }> = []
-  ctx.provide('commands', {
-    register: (definition: { readonly name: string }) => { defs.push(definition as never); return () => {} },
-    list: () => [],
-    find: () => undefined,
-    execute: async () => undefined,
-  } as never)
 
   let settingsDoc: TuiSettingsDoc = { footer: 'default' } as TuiSettingsDoc
   const settings: TuiSettingsLike = {
@@ -239,7 +231,6 @@ function setup(options: {
     }) as never,
     cuaAccess: port,
     pluginManager,
-    commandRegistry: ctx.get('commands') as never,
     clientCommands: createClientCommandRegistry(parseCommand),
     cwd: '/ws', sessionCwd: () => '/ws', imageStore: {} as never,
     copyToClipboard: async () => true, imageLimits: () => undefined, insertIntoEditor: () => {},
@@ -279,13 +270,12 @@ function setup(options: {
     hostShellCompletion: { pathAuthority: 'client', pathLiteralDialect: 'bash', complete: async () => ({ kind: 'ok', candidates: [] }) },
     forceContextMeasurementResult: () => ({ value: undefined, observation: 'unavailable' as const }),
     subscribeSessionScopeInvalidation: () => () => {},
-    listScopedCommands: () => [],
     recordExtensionError: () => {}, clearExtensionError: () => {},
   }
   const runner = new Proxy(base, {
     get: (target, property) => property in target ? target[property as string] : () => undefined,
   }) as unknown as TuiCommandRunner
-  registerTuiCommandsWithDirectSeams(runner)
+  registerTuiCommands(runner)
   return {
     vt,
     app,
@@ -312,7 +302,7 @@ function setup(options: {
       return panel as { onCellPress(x: number, y: number): void; onCellClick(x: number, y: number): void }
     },
     invoke: async (name, rawInput = '') => {
-      const definition = defs.find(candidate => candidate.name === name)
+      const definition = runner.clientCommands.get(name)
       assert.ok(definition?.handler !== undefined, `${name} must be registered`)
       return (definition.handler as (invocation: { rawInput: string }) => unknown)({ rawInput })
     },

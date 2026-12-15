@@ -6,6 +6,7 @@ import assert from 'node:assert/strict'
 import { test, type TestContext } from 'vitest'
 import { connect } from '@stencil-hq/tern'
 import { mountTspRenderer, type TspRenderer } from '../../src/tui/tsp/session.ts'
+import { createInputMemoryRecall } from '../../src/client/history/memory-recall.ts'
 import { installTspPane, type TspPane } from '../support/tsp-terminal-fixture.ts'
 import { testLifecycle } from '../support/temp-lifecycle.ts'
 import { wireNodes } from '../support/tsp-picker-wire.ts'
@@ -15,6 +16,7 @@ interface Harness {
   renderer: TspRenderer
   pane: TspPane
   input: TspPane['input']
+  recall: ReturnType<typeof createInputMemoryRecall>
 }
 function nodes(harness: Harness) { return wireNodes(harness.pane) }
 function composerProps(harness: Harness) {
@@ -27,7 +29,7 @@ async function awaitTyped(harness: Harness, text: string): Promise<void> {
 }
 async function mountPane(
   t: TestContext,
-  onSubmit: (text: string, request: string, scopeToken?: number) => void,
+  onSubmit: (text: string, request: string) => void,
   options: {
     bind?: boolean
     onCancel?: () => void
@@ -45,7 +47,8 @@ async function mountPane(
   life.defer(() => pane.restore())
   const session = await connect({ timeout: 500, exitHooks: false })
   assert.ok(session, 'scripted pane connects through the shipped SDK')
-  const renderer = mountTspRenderer(session, { copyVisual: async () => false, requestExit: () => {} })
+  const recall = createInputMemoryRecall()
+  const renderer = mountTspRenderer(session, { copyVisual: async () => false, requestExit: () => {}, inputRecall: recall })
   life.defer(() => renderer.dispose())
   if (options.bind !== false) renderer.bindInput({
     exit: () => { options.onExit?.() },
@@ -59,7 +62,7 @@ async function mountPane(
     openTasksBrowserUi() {}, tasksBrowserUiAvailable: () => true,
     ...(options.beginComposerSubmission === undefined ? {} : { beginComposerSubmission: options.beginComposerSubmission }),
   })
-  const harness = { renderer, pane, input: pane.input }
+  const harness = { renderer, pane, input: pane.input, recall }
   await awaitTyped(harness, '')
   return harness
 }
@@ -274,35 +277,25 @@ test('clearActiveDraft is PURE STATE — no render IO, no throw surface', async 
   assert.equal(harness.renderer.composer.getDraft(), '', 'the editor stays empty through B\'s first frame')
 })
 
-// ── TSP I-A: the recall OCCURRENCE token on the real submit path ────────────
+// ── The TSP composer recall projection on the real submit path ──────────────
 /*
- * These cases run the REAL `mountTspRenderer` over the scripted pane, so what
- * they prove is the renderer half of the I-A contract: the Enter/Send path
- * allocates ONE occurrence token from the mount's own recall kernel, forwards
- * it as the EXISTING submission entry's third argument, and the three history
- * display seams are real kernel commits instead of the old no-ops.
+ * These cases run the REAL `mountTspRenderer` over the scripted pane and a
+ * real injected `InputMemoryRecall`. What they prove is the renderer half:
+ * the Enter/Send path runs the application's ONE eligibility policy, records an
+ * eligible draft into the process recall, and still hands the draft to the
+ * existing submit entry without minting occurrence tokens.
  *
- * Evidence level (deliberate, not a gap to paper over):
+ * Evidence level:
  *  - PRODUCTION: the real renderer, its real composer, its real dispatchKey
  *    route and the real `SurfaceDisplaySeam` object.
  *  - TEST STAND-IN: the scripted pane is not a physical Tern client, and the
  *    bound `submit` handler here stands in for `ApplicationEvents.onSubmit`.
- *    These cases therefore prove the RENDERER half only. Everything past that
- *    handler is pinned elsewhere, and no case here may be read as covering it:
- *    the real application binding + the production `InputHistory` writer + the
- *    real JSONL row + the same-mount settlement are one run in
- *    `test/app/tern-tsp-history-recall-composition.vitest.ts`, and the refused `!` line's
- *    business facts (no row, draft restored) are on the real Direct
- *    composition in `test/integration/tern-tsp-direct-admission.vitest.ts`.
- *  - NOT COVERED: the token's effect on the recall SNAPSHOT ORDER is a kernel
- *    fact proven in `test/client/history-recall-scope.vitest.ts`; the controlled editor's actual recall is observed below, not physical-GUI qualification.
  */
 
-/** One recorded submission with the occurrence token it carried. */
+/** One recorded submission. */
 interface Sent {
   readonly text: string
   readonly gesture: string
-  readonly scopeToken: number | undefined
 }
 
 async function recordEnter(harness: Harness, text: string): Promise<void> {
@@ -311,98 +304,46 @@ async function recordEnter(harness: Harness, text: string): Promise<void> {
   harness.input.type('\r')
 }
 
-test('a real TSP Enter allocates one occurrence token and forwards it as the submit third arg', async (t) => {
+test('a real TSP Enter submits once and records the text in the injected recall memory', async (t) => {
   const sent: Sent[] = []
-  const harness = await mountPane(t, (text, request, scopeToken) => {
-    sent.push({ text, gesture: String(request), scopeToken })
+  const harness = await mountPane(t, (text, request) => {
+    sent.push({ text, gesture: String(request) })
   })
   await recordEnter(harness, 'first prompt')
   await awaitFact(() => sent.length === 1, 'the Enter to reach the bound submit')
   assert.equal(sent[0]!.text, 'first prompt')
-  assert.equal(typeof sent[0]!.scopeToken, 'number',
-    'the sessionless boot pool is an OPEN scope, so an accepted Enter is an occurrence')
+  assert.equal(sent[0]!.gesture, 'enter', 'the gesture rides along unchanged')
+  assert.deepEqual([...harness.recall.snapshot()], ['first prompt'], 'the accepted input entered process recall')
 
   await recordEnter(harness, 'second prompt')
   await awaitFact(() => sent.length === 2, "the second Enter")
-  assert.equal(typeof sent[1]!.scopeToken, 'number')
-  assert.notEqual(sent[1]!.scopeToken, sent[0]!.scopeToken,
-    'two Enters are two distinct occurrences — never attributed by matching the text')
-  assert.equal(sent[1]!.gesture, 'enter', 'the gesture rides along unchanged')
+  assert.equal(sent[1]!.text, 'second prompt')
+  assert.deepEqual([...harness.recall.snapshot()], ['second prompt', 'first prompt'],
+    'process recall keeps the newest accepted input first')
 })
 
-test('the TSP history display seams are real commits: a reseed closes the scope, a publication reopens it', async (t) => {
-  const sent: Sent[] = []
-  const harness = await mountPane(t, (text, _request, scopeToken) => {
-    sent.push({ text, gesture: String(_request), scopeToken })
-  })
-  // The owner's hydration reseed COMMITS through the seam and closes its
-  // scope: the submission path itself is untouched, so Enter still submits —
-  // it just records no new occurrence. This is the witness that
-  // `resetInputHistory` is no longer a renderer no-op.
-  harness.renderer.display.resetInputHistory(['reseeded row'], 'session-a')
-  await recordEnter(harness, 'after the reseed')
-  await awaitFact(() => sent.length === 1, 'the post-reseed Enter')
-  assert.equal(sent[0]!.text, 'after the reseed',
-    'a CLOSED recall scope still takes its ORIGINAL submission path')
-  assert.equal(sent[0]!.scopeToken, undefined,
-    'a closed scope allocates no occurrence')
-
-  // A formal publication re-opens the scope for the next owner (the SAME two
-  // existing application call sites the PiTui adapter uses).
-  harness.renderer.display.beginInputHistoryScope('session-b')
-  await recordEnter(harness, 'for the new owner')
-  await awaitFact(() => sent.length === 2, 'the post-publish Enter')
-  assert.equal(typeof sent[1]!.scopeToken, 'number',
-    'the published owner has an OPEN scope again')
-
-  // A settlement of the live occurrence is routed into the kernel and leaves
-  // the draft, the composer state and the token allocation untouched.
-  const before = harness.renderer.composer.getDraft()
-  harness.renderer.display.settleScopeInput({
-    token: sent[1]!.scopeToken,
-    owner: 'session-b',
-    outcome: 'written',
-    text: 'for the new owner',
-  })
-  assert.equal(harness.renderer.composer.getDraft(), before,
-    'a settlement never writes the draft')
-  await recordEnter(harness, 'still open')
-  await awaitFact(() => sent.length === 3, 'the Enter after the settlement')
-  assert.equal(typeof sent[2]!.scopeToken, 'number',
-    'a settlement is not a scope close')
-})
-
-test('a TSP input the History policy refuses still submits and records no occurrence', async (t) => {
-  // Renderer-local half of N01: whatever the application's ONE
-  // `shouldRememberInput` policy answers, the mount records no occurrence and
-  // STILL hands the draft to the existing submit entry. The policy's real
-  // attachment/paste content is the application owner's (the binding only
-  // projects it — see the `SurfaceRuntime` case in
-  // `test/app/tern-tsp-history-recall-composition.vitest.ts`); the business admission stays with
-  // the submission controller.
+test('a TSP input the History policy refuses still submits and enters no recall', async (t) => {
   const sent: Sent[] = []
   let reads = 0
-  const harness = await mountPane(t, (text, request, scopeToken) => {
-    sent.push({ text, gesture: String(request), scopeToken })
+  const harness = await mountPane(t, (text, request) => {
+    sent.push({ text, gesture: String(request) })
   }, {
     shouldRememberInput: () => { reads += 1; return false },
   })
   await recordEnter(harness, '<img staged-1>')
   await awaitFact(() => sent.length === 1, 'the refused-input submission')
   assert.equal(sent[0]!.text, '<img staged-1>', 'the submission still reaches the application')
-  assert.equal(sent[0]!.scopeToken, undefined, 'a refused input records NO occurrence')
+  assert.deepEqual([...harness.recall.snapshot()], [], 'the refused input never enters process recall')
   assert.equal(reads, 1, 'the eligibility policy is consulted EXACTLY ONCE per gesture')
 })
 
-test('a refused TSP paste leaves no occurrence, and a blank handover allocates nothing', async (t) => {
-  // N01 (the paste half) + the blank rule: the refusal happens BEFORE the
-  // clear, so the draft/caret survive and the recall never saw the input.
+test('a refused TSP paste enters no recall, while an accepted retry does and a blank handover does not', async (t) => {
   let admit = false
   let admissionReads = 0
   let remembered = 0
   const sent: Sent[] = []
-  const harness = await mountPane(t, (text, _request, scopeToken) => {
-    sent.push({ text, gesture: String(_request), scopeToken })
+  const harness = await mountPane(t, (text, _request) => {
+    sent.push({ text, gesture: String(_request) })
   }, { admitPastedPathDelivery: () => { admissionReads += 1; return admit }, shouldRememberInput: () => { remembered += 1; return true } })
   await recordEnter(harness, '/tmp/shot.png')
   await awaitFact(() => admissionReads === 1, 'the first Enter reached paste admission and was refused')
@@ -411,6 +352,7 @@ test('a refused TSP paste leaves no occurrence, and a blank handover allocates n
   assert.equal(composerProps(harness).text, '/tmp/shot.png')
   assert.equal(harness.renderer.composer.getDraft(), '/tmp/shot.png',
     'the refusal keeps the live draft')
+  assert.deepEqual([...harness.recall.snapshot()], [], 'the refusal enters no recall row')
 
   admit = true
   harness.input.type('\r')
@@ -418,43 +360,35 @@ test('a refused TSP paste leaves no occurrence, and a blank handover allocates n
   assert.equal(sent[0]!.text, '/tmp/shot.png')
   assert.equal(admissionReads, 2)
   assert.equal(remembered, 1)
-  assert.equal(typeof sent[0]!.scopeToken, 'number',
-    'the retry is a REAL accepted occurrence (the refusal left no trace)')
+  assert.deepEqual([...harness.recall.snapshot()], ['/tmp/shot.png'],
+    'the retry is accepted into process recall after the refusal left no trace')
 
-  // An Enter on the now-empty composer hands over a blank draft: the kernel
-  // rejects it, so no occurrence is allocated for a non-submission.
+  // An Enter on the now-empty composer hands over a blank draft: no recall row
+  // is added for a non-submission.
   harness.input.type('\r')
   await awaitFact(() => sent.length === 2, 'the blank handover')
   assert.equal(sent[1]!.text, '')
-  assert.equal(sent[1]!.scopeToken, undefined, 'a blank handover allocates no occurrence')
+  assert.deepEqual([...harness.recall.snapshot()], ['/tmp/shot.png'],
+    'a blank handover enters no recall row')
 })
 
-test('a TSP `!` line reaches the application submit path but records no occurrence', async (t) => {
-  // The recall-local half of N02 ONLY: a `!` line allocates no occurrence and
-  // still reaches the existing submit entry. The refused shell's BUSINESS facts
-  // (no JSONL row, draft restored, no Session) are qualified on the real Direct
-  // composition by `test/integration/tern-tsp-direct-admission.vitest.ts`, not
-  // here — this handler is a recorder, not the submission controller.
+test('a TSP `!` line reaches the application submit path but enters no recall', async (t) => {
   const sent: Sent[] = []
-  const harness = await mountPane(t, (text, _request, scopeToken) => {
-    sent.push({ text, gesture: String(_request), scopeToken })
+  const harness = await mountPane(t, (text, _request) => {
+    sent.push({ text, gesture: String(_request) })
   })
   await recordEnter(harness, '!echo hi')
   await awaitFact(() => sent.length === 1, 'the shell line to reach the application')
   assert.deepEqual(sent[0]!.text, '!echo hi',
     'the shell line still takes the ORIGINAL submit path (the controller owns the refusal)')
-  assert.equal(sent[0]!.scopeToken, undefined,
-    'a line this renderer cannot run is not an accepted recall occurrence')
+  assert.deepEqual([...harness.recall.snapshot()], [],
+    'a line this renderer cannot run is not an accepted recall input')
 })
 
-test('a Welcome or hydration display commit never closes the open TSP recall scope', async (t) => {
-  // N04: the recall scope may ONLY be opened by the publication seam and
-  // closed by that owner's reseed seam. Every OTHER display commit the
-  // lifecycle makes must leave the open scope open, so a later Enter still
-  // allocates its occurrence.
+test('Welcome, hydration and draft display commits do not disturb TSP process recall', async (t) => {
   const sent: Sent[] = []
-  const harness = await mountPane(t, (text, _request, scopeToken) => {
-    sent.push({ text, gesture: String(_request), scopeToken })
+  const harness = await mountPane(t, (text, _request) => {
+    sent.push({ text, gesture: String(_request) })
   })
   harness.renderer.display.beginInputHistoryScope('session-a')
   harness.renderer.display.setWelcomeIdle(true)
@@ -465,8 +399,8 @@ test('a Welcome or hydration display commit never closes the open TSP recall sco
   await awaitTyped(harness, 'after the lifecycle commits')
   harness.input.type('\r')
   await awaitFact(() => sent.length === 1, 'the Enter after the lifecycle commits')
-  assert.equal(typeof sent[0]!.scopeToken, 'number',
-    'no lifecycle commit other than the owner\'s reseed closed the scope')
+  assert.deepEqual([...harness.recall.snapshot()], ['after the lifecycle commits'],
+    'the accepted input still enters process recall after unrelated display commits')
 })
 
 // ── PR2: the held submission (composer-freezing admission) ──────────────────

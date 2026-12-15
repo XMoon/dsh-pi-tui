@@ -181,7 +181,7 @@ export interface TspComposerSinks {
 
 /**
  * The mount's history recall, as the composer is allowed to see it (TSP I-B):
- * a read of the ONE `HistoryRecallScope` snapshot plus the application's
+ * a read of the ONE injected `InputMemoryRecall` snapshot plus the application's
  * EXISTING draft admission. The composer owns no history store, no filter and
  * no second Session identity.
  */
@@ -829,7 +829,7 @@ export interface TspComposer {
    * TSP I-B: retire the ↑/↓ browse state (the browse index, its draft
    * bookmark and the kept column) WITHOUT touching the text, the caret or the
    * render. The application's formal history-scope owners (`beginInputHistoryScope`
-   * / `resetInputHistory`) call it at their synchronous commit, so a recalled
+   * / `beginInputHistoryScope` / `resetInputRecallScope`) call it at their synchronous commit, so a recalled
    * row of a Session that is no longer current can never be walked back into a
    * newer Session's composer. The frame those commits trigger anyway carries
    * the correct content.
