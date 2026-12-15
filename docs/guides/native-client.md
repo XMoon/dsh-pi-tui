@@ -28,6 +28,20 @@ const client = await attachNativeClient({
 ```
 
 `NATIVE_CLIENT_API_VERSION` is `1`; it is independent of the Host wire version.
+
+Beginning with the stable 0.6.0 Native Client baseline, releases retaining
+Native API version 1 preserve the public methods, option semantics, DTO/result
+meanings and ownership/currentness guarantees available at that baseline and
+in subsequent compatible API-1 additions. Additive methods or options may be
+unavailable in older API-1 releases; consumers must use the actual public API
+and its documented capability or unsupported results, not infer a new option's
+semantics from a method name alone. An incompatible change to an established
+public contract requires a new Native API version and explicit consumer
+adaptation. The installed SDK owns its supported DSH runtime and Host wire
+compatibility; those may evolve without a Native API version change when the
+public contract remains compatible. A callable method or successful attach
+does not guarantee that a particular Host, target or operation is available.
+
 The DSH anchor must be the real installed `@deepseek-ai/dsh/package.json` for
 the qualified runtime. The package root is derived from the installed Native
 entry, not accepted from the caller. A missing Host, wrong scope/instance,
