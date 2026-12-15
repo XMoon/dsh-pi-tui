@@ -174,9 +174,11 @@ A new ordinary test must be found by the owning native Vitest project in
 `vitest.config.ts`. A project that matches nothing FAILS CLOSED — it can never report green while discovering
 nothing.
 
-Before adding an expensive test, check:
+Before adding or running an expensive test, check:
 
-- the setup cost and whether it runs repeatedly;
+- the setup cost, existing qualified inputs and whether setup runs repeatedly;
+- the [development resource-reuse procedure](./development.md#worktrees-and-isolation)
+  and any valid evidence from unchanged inputs;
 - whether a lower-level test could cover most of the edge cases;
 - whether the test is isolated (its own temp root, its own ports, no
   shared state).
@@ -521,7 +523,26 @@ the default business project.
 scene. It uses the same private candidate and run-root inputs, requires the
 externally provisioned Playwright/Chromium installation selected by
 `SPLIT_PROCESS_PLAYWRIGHT_ROOT` and `SPLIT_PROCESS_PLAYWRIGHT_BROWSERS`, and
-fails rather than skipping or downloading when that tool is absent. The
+fails rather than skipping or downloading when that tool is absent. For local
+runs, first locate an existing Playwright installation and its matching
+Chromium cache. The CI installation step prepares an ephemeral runner; it is
+not a requirement to reinstall either input locally. Point the two variables
+at the existing absolute paths. For example, use the existing macOS default
+cache at `$HOME/Library/Caches/ms-playwright` or Linux default cache at
+`$HOME/.cache/ms-playwright` (or the configured `PLAYWRIGHT_BROWSERS_PATH`).
+The root must resolve the Playwright package; the browser directory must
+contain its matching Chromium revision. Validate those exact inputs without
+launching a browser or contacting the network:
+
+```sh
+export SPLIT_PROCESS_PLAYWRIGHT_ROOT=/absolute/existing/playwright-install
+export SPLIT_PROCESS_PLAYWRIGHT_BROWSERS=/absolute/existing/browser-cache
+mise exec -- node --input-type=module -e 'import { assertBrowserInput } from "./test/support/split-process-browser.mjs"; assertBrowserInput()'
+```
+
+Only provision an actually missing or incompatible tool after this check.
+Keep the browser cache outside disposable Scene roots; the Supervisor still
+owns the isolated browser process, Context and cleanup. The
 `process-worker-kill` probe windows `account-browser-launch-pending` and
 `account-browser-request-active` exercise the Supervisor-owned browser through
 the same external probe entry point; ordinary business scenes do not require a
@@ -639,7 +660,8 @@ npm distribution branch; its source-pack branch and every smoke not listed here
 keep their original environment and install path. The Upgrade projects use the
 same root for the initial old Profile, both side-by-side builds, later
 reload/rollback Profile installs and the explicit profile removal. The Fresh
-profile lane, Source Mode and the other smokes do not enable this cache.
+profile lane, Source Mode and the other smokes do not enable this dedicated
+cache; retain their normal package-manager caches.
 
 The official preset and published pi2dsh smokes launch the unseeded Daemon
 default on Linux and explicitly stop and observe the isolated Host after Client
@@ -690,7 +712,8 @@ env -u DSH_TEST_INSTALL_CACHE_ROOT \
 ```
 
 A routine Split Process run likewise uses the account-level cache, with
-only its run root and candidate supplied separately:
+only its run root and immutable candidate supplied separately. Reuse the same
+candidate bytes across lanes:
 
 ```sh
 env -u SPLIT_VITEST_PNPM_CACHE_ROOT \
