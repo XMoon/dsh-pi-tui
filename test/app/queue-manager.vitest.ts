@@ -526,6 +526,7 @@ test('a second queue mutation while steer is pending is refused and only one wri
   h.controller.startDelete()
   assert.equal(h.controller.view().pending, true)
   assert.equal(h.controller.view().mode, 'browse')
+  assert.equal(h.controller.view().notice?.text, 'A queue write is in progress')
   write.release()
   await h.drain()
   assert.deepEqual(h.writes, [{ sessionId: 'session-a', id: 'occ-b', kind: 'steer' }])

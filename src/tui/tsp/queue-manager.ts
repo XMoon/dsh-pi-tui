@@ -45,6 +45,10 @@ export class TspQueueManager {
   private editId: string | undefined
   private editorId: string | undefined
   private lastOpen = false
+  /** The semantic Browse target/admission key of the painted frame. */
+  private paintedTargetKey: string | undefined
+  /** The exact occurrence id painted by the current frame (Browse actions). */
+  private paintedSelectedId: string | undefined
 
   readonly presentation: QueueManagerPresentation = {
     present: () => this.present(),
@@ -72,6 +76,8 @@ export class TspQueueManager {
     if (open && !this.lastOpen) this.serial += 1
     this.lastOpen = open
     this.revision += 1
+    this.paintedTargetKey = open ? paintedTarget(view) : undefined
+    this.paintedSelectedId = open ? view.selectedId : undefined
     if (view.mode === 'edit') this.syncEditor(view)
     else this.dismissEditor()
     this.deps.render()
@@ -82,6 +88,8 @@ export class TspQueueManager {
     this.dismissEditor()
     this.targets.clear()
     this.editorId = undefined
+    this.paintedTargetKey = undefined
+    this.paintedSelectedId = undefined
   }
 
   /** A display-subject commit: retire the sheet when its captured Session
@@ -173,15 +181,15 @@ export class TspQueueManager {
       return true
     }
     if (key.name === 'enter' && !key.ctrl && !key.alt && !key.meta && !key.shift) {
-      if (view.selectedId !== undefined) this.deps.controller.startEdit(view.selectedId)
+      if (this.paintedSelectedId !== undefined) this.deps.controller.startEdit(this.paintedSelectedId)
       return true
     }
     if (key.name === 'd' && !key.ctrl && !key.alt && !key.meta && !key.shift) {
-      this.deps.controller.startDelete()
+      this.deps.controller.startDelete(this.paintedSelectedId)
       return true
     }
     if (key.name === 's' && !key.ctrl && !key.alt && !key.meta && !key.shift) {
-      this.deps.controller.steer()
+      this.deps.controller.steer(this.paintedSelectedId)
       return true
     }
     // Every other key is consumed: the sheet owns the seat, and a stray
@@ -239,7 +247,17 @@ export class TspQueueManager {
     this.targets.clear()
     this.editorId = undefined
     const view = this.deps.controller.view()
-    if (view.mode === 'closed') return undefined
+    if (view.mode === 'closed') {
+      this.paintedTargetKey = undefined
+      this.paintedSelectedId = undefined
+      return undefined
+    }
+    const targetKey = paintedTarget(view)
+    if (this.paintedTargetKey !== undefined && targetKey !== this.paintedTargetKey) {
+      this.revision += 1
+    }
+    this.paintedTargetKey = targetKey
+    this.paintedSelectedId = view.selectedId
     const revision = this.revision
     const editorState = this.editComposer?.state()
     const safeEditorText = editorState === undefined ? undefined : sanitizeDisplayText(editorState.text)
@@ -277,8 +295,9 @@ export class TspQueueManager {
     if (id === undefined) return false
     const revision = this.targets.get(id)
     if (revision === undefined || revision !== this.revision) return false
-    const view = this.deps.controller.view()
-    if (view.mode === 'closed' || !this.deps.canInteract()) return true
+    this.deps.controller.retireIfStale()
+    if (!this.deps.controller.isOpen() || !this.deps.canInteract()) return true
+    if (revision !== this.revision) return false
     if (event.ev === 'action') {
       const base = actionBase(event.act, this.revision)
       if (base === undefined) return false
@@ -305,13 +324,13 @@ export class TspQueueManager {
         controller.startEdit(intent.id)
         return
       case 'edit':
-        if (controller.view().selectedId !== undefined) controller.startEdit()
+        if (this.paintedSelectedId !== undefined) controller.startEdit(this.paintedSelectedId)
         return
       case 'steer':
-        controller.steer()
+        controller.steer(this.paintedSelectedId)
         return
       case 'delete':
-        controller.startDelete()
+        controller.startDelete(this.paintedSelectedId)
         return
       case 'save':
         controller.save()
@@ -320,8 +339,7 @@ export class TspQueueManager {
         controller.confirmDelete()
         return
       case 'cancel':
-        if (controller.view().mode === 'browse') controller.close()
-        else controller.cancelBack()
+        controller.cancelBack()
         return
       case 'close':
         controller.close()
@@ -365,6 +383,22 @@ export class TspQueueManager {
     this.editId = undefined
     this.editorId = undefined
   }
+}
+
+/** The semantic target/admission surface of a painted frame. */
+function paintedTarget(view: QueueManagerView): string {
+  if (view.mode === 'closed') return ''
+  const selected = view.selected
+  const kind = selected === undefined ? 'none' : selected.textOnly ? 'text' : 'attachment'
+  const running = view.running === undefined ? 'unknown' : view.running ? 'running' : 'idle'
+  return [
+    view.mode,
+    view.selectedId ?? '',
+    kind,
+    view.list,
+    running,
+    view.pending ? 'pending' : 'ready',
+  ].join('\u0000')
 }
 
 /** The base of a revision-bound action id, or undefined for a stale token. */

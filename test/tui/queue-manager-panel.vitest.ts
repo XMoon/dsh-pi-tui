@@ -31,6 +31,7 @@ interface Harness {
   readonly panel: QueuePanel
   readonly writes: Array<{ readonly id: string; readonly kind: 'edit' | 'remove' | 'steer'; readonly content?: readonly unknown[] }>
   readonly drain: () => Promise<void>
+  readonly holdNextWrite: () => { readonly started: Promise<void>; readonly release: () => void }
 }
 
 function item(id: string, content: readonly unknown[]): PendingInputItem {
@@ -45,6 +46,12 @@ function harness(
 ): Harness {
   const writes: Array<{ readonly id: string; readonly kind: 'edit' | 'remove' | 'steer'; readonly content?: readonly unknown[] }> = []
   const tasks: Promise<void>[] = []
+  let writeGate: {
+    readonly promise: Promise<void>
+    readonly started: Promise<void>
+    readonly markStarted: () => void
+    readonly release: () => void
+  } | undefined
   const reader: PendingInputReader = { snapshot: () => ({ running, items }) }
   const writer: SessionWriter = {
     prompt: async () => ({ kind: 'committed', value: undefined }),
@@ -52,6 +59,11 @@ function harness(
       writes.push(action.kind === 'edit'
         ? { id, kind: 'edit', content: action.content }
         : { id, kind: action.kind })
+      if (writeGate !== undefined) {
+        const gate = writeGate
+        gate.markStarted()
+        await gate.promise
+      }
       return outcome
     },
     cancel: async () => ({ kind: 'committed', value: undefined }),
@@ -88,6 +100,20 @@ function harness(
     panel,
     writes,
     drain: async () => { while (tasks.length > 0) await tasks.shift() },
+    holdNextWrite: () => {
+      let release!: () => void
+      let markStarted!: () => void
+      const promise = new Promise<void>(resolve => { release = resolve })
+      const started = new Promise<void>(resolve => { markStarted = resolve })
+      writeGate = { promise, started, markStarted, release }
+      return {
+        started,
+        release: () => {
+          writeGate = undefined
+          release()
+        },
+      }
+    },
   }
 }
 
@@ -608,6 +634,24 @@ test('pending, a stale grant and Cancel retire the editor click', async () => {
   assert.equal(h.controller.view().draft, draftBefore)
   await h.drain()
   assert.equal(h.controller.view().mode, 'browse')
+
+  // Browse pending Steer: another real S key refusal shows the pending reason
+  // and never starts a second writer.
+  const browseWrite = h.holdNextWrite()
+  const writesBeforeSteer = h.writes.length
+  h.panel.handleInput('s')
+  await browseWrite.started
+  assert.equal(h.controller.view().pending, true)
+  h.panel.handleInput('s')
+  const pendingLines = h.panel.render(width)
+  assert.ok(plain(pendingLines.join('\n')).includes('A queue write is in progress'),
+    `a pending Browse refusal is visible:\n${pendingLines.join('\n')}`)
+  assert.equal(h.controller.view().mode, 'browse')
+  assert.equal(h.writes.length, writesBeforeSteer + 1, 'only one steer write was dispatched')
+  assert.equal(h.writes.at(-1)?.kind, 'steer')
+  browseWrite.release()
+  await h.drain()
+  assert.equal(h.controller.view().pending, false)
 
   // A width change before the click invalidates the captured visual row.
   const reopened = openEdit(h, width)

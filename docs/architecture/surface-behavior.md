@@ -201,13 +201,14 @@ detach block.
   occurrence (attachments included) without changing its payload; it writes
   nothing and reports a clear refusal when idle, unavailable, unselected,
   non-queued or pending. Every write captures the exact Session owner and
-  occurrence id synchronously, re-reads the same subject/scope/occurrence/running
-  immediately after `withWriter` admission, and settles with the existing
-  `WriteOutcome` vocabulary; `indeterminate` never retries automatically. A
-  committed write refreshes the authoritative projection and uses the ordinary
-  Browse selection fallback if the occurrence leaves the queue. The Dock itself
-  never edits, steers or deletes: it only opens the manager (`Manage` and one
-  clickable row per message).
+  occurrence id synchronously and re-reads the same subject/scope/occurrence
+  immediately after `withWriter` admission before settling with the existing
+  `WriteOutcome` vocabulary; Steer additionally re-reads the authoritative
+  running state there because it requires a running Session. `indeterminate`
+  never retries automatically. A committed write refreshes the authoritative
+  projection and uses the ordinary Browse selection fallback if the occurrence
+  leaves the queue. The Dock itself never edits, steers or deletes: it only
+  opens the manager (`Manage` and one clickable row per message).
 - Mouse: PiTui enables application mouse reporting on the fullscreen alt screen
   alone, so the Dock pointer entry is fullscreen-only; the regular main screen
   keeps `/queue` and the effective `app.queue.open` key. TSP admits pointer

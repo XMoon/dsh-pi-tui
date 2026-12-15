@@ -145,6 +145,9 @@ const CLOSED_VIEW: QueueManagerView = {
 /** The clear refusal used whenever the Host activity is not proven running. */
 const STEER_NOT_RUNNING_NOTICE = 'Steering requires a running session'
 
+/** The single pending-write refusal shown by every surface while a mutation is in flight. */
+export const QUEUE_PENDING_NOTICE = 'A queue write is in progress'
+
 /** One pre-dispatch refusal inside the shared occurrence write lifecycle. */
 interface OccurrenceRefusal {
   readonly notice: string
@@ -159,7 +162,6 @@ interface OccurrenceMutation {
   readonly id: string
   readonly capturedSession: string
   readonly capturedSubject: unknown
-  readonly capturedIndex: number
   readonly scope: LiveSessionScope
   readonly admit: (current: PendingInputSnapshot | undefined) => QueueAction | OccurrenceRefusal
   readonly onCommitted: () => void
@@ -392,7 +394,8 @@ export class QueueManagerController {
    * why it cannot be edited.
    */
   startEdit(id?: string): void {
-    if (this.mode !== 'browse' || this.pending) return
+    if (this.mode !== 'browse') return
+    if (this.refusePending()) return
     const targetId = id ?? this.selectedId
     if (targetId === undefined) {
       this.notice = { text: 'Select a queued message', kind: 'info' }
@@ -432,7 +435,8 @@ export class QueueManagerController {
   /** Save the local draft as the occurrence's new text through the official
    * `edit` mutation. */
   save(): void {
-    if (this.mode !== 'edit' || this.pending) return
+    if (this.mode !== 'edit') return
+    if (this.refusePending()) return
     if (this.deps.isViewing()) {
       this.reset()
       this.changed()
@@ -554,7 +558,8 @@ export class QueueManagerController {
 
   /** Enter the delete-confirmation page for one occurrence. */
   startDelete(id?: string): void {
-    if (this.mode !== 'browse' || this.pending) return
+    if (this.mode !== 'browse') return
+    if (this.refusePending()) return
     const targetId = id ?? this.selectedId
     if (targetId === undefined) {
       this.notice = { text: 'Select a queued message', kind: 'info' }
@@ -583,7 +588,8 @@ export class QueueManagerController {
    * occurrence, attachments included, without rewriting its payload.
    */
   steer(id?: string): void {
-    if (this.mode !== 'browse' || this.pending) return
+    if (this.mode !== 'browse') return
+    if (this.refusePending()) return
     if (this.deps.isViewing()) {
       this.reset()
       this.changed()
@@ -640,7 +646,6 @@ export class QueueManagerController {
       id: row.id,
       capturedSession,
       capturedSubject,
-      capturedIndex,
       scope,
       admit: (current) => {
         if (current === undefined) {
@@ -664,7 +669,8 @@ export class QueueManagerController {
 
   /** Confirm the delete: ONE official `remove` mutation for the exact id. */
   confirmDelete(): void {
-    if (this.mode !== 'confirm-delete' || this.pending) return
+    if (this.mode !== 'confirm-delete') return
+    if (this.refusePending()) return
     if (this.deps.isViewing()) {
       this.reset()
       this.changed()
@@ -697,7 +703,6 @@ export class QueueManagerController {
       id,
       capturedSession,
       capturedSubject,
-      capturedIndex,
       scope,
       admit: (current) => {
         const item = current?.items.find(candidate => candidate.id === id && candidate.placement === 'queued')
@@ -823,6 +828,14 @@ export class QueueManagerController {
 
   private changed(): void {
     this.presentation?.present()
+  }
+
+  /** Refuse a mutation intent while the panel-wide write gate is held. */
+  private refusePending(): boolean {
+    if (!this.pending) return false
+    this.notice = { text: QUEUE_PENDING_NOTICE, kind: 'info' }
+    this.changed()
+    return true
   }
 
   private reset(): void {

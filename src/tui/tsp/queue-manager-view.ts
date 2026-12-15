@@ -14,7 +14,12 @@
 import { ui, type Node, type PickerAction, type PickerItem } from '@stencil-hq/tern'
 import { QUEUE_CHORDS } from '../keybindings/hints.ts'
 import { sanitizeDisplayText } from '../presentation/terminal-text.ts'
-import { attachmentCountLabel, type QueueManagerRow, type QueueManagerView } from '../../app/queue/manager.ts'
+import {
+  attachmentCountLabel,
+  QUEUE_PENDING_NOTICE,
+  type QueueManagerRow,
+  type QueueManagerView,
+} from '../../app/queue/manager.ts'
 
 /** One intent the sheet's nodes can raise. */
 export type QueueManagerIntent =
@@ -61,23 +66,26 @@ function browseLayer(view: QueueManagerView, deps: QueueLayerDeps): Node {
   const selected = view.selected
   const canEdit = selected !== undefined && selected.textOnly
   const noSelection = selected === undefined
-  const steerDisabled = view.list === 'no-session'
-    ? 'No active session'
-    : view.list === 'unavailable'
-      ? 'Queue unavailable'
-      : noSelection
-        ? 'Select a queued message'
-        : view.running !== true
-          ? 'Steering requires a running session'
-          : undefined
+  const pendingReason = view.pending ? QUEUE_PENDING_NOTICE : undefined
+  const editDisabled = pendingReason
+    ?? (canEdit ? undefined : noSelection ? 'Select a queued message' : 'Contains attachments · Editing unavailable')
+  const steerDisabled = pendingReason
+    ?? (view.list === 'no-session'
+      ? 'No active session'
+      : view.list === 'unavailable'
+        ? 'Queue unavailable'
+        : noSelection
+          ? 'Select a queued message'
+          : view.running !== true
+            ? 'Steering requires a running session'
+            : undefined)
+  const deleteDisabled = pendingReason ?? (noSelection ? 'Select a queued message' : undefined)
   const actions: PickerAction[] = [
     {
       id: deps.actionId('edit'),
       label: 'Edit',
       keys: [QUEUE_CHORDS.edit.label],
-      ...(canEdit
-        ? {}
-        : { disabled: noSelection ? 'Select a queued message' : 'Contains attachments · Editing unavailable' }),
+      ...(editDisabled === undefined ? {} : { disabled: editDisabled }),
     },
     {
       id: deps.actionId('steer'),
@@ -90,7 +98,7 @@ function browseLayer(view: QueueManagerView, deps: QueueLayerDeps): Node {
       label: 'Delete',
       keys: [QUEUE_CHORDS.remove.label],
       danger: true,
-      ...(noSelection ? { disabled: 'Select a queued message' } : {}),
+      ...(deleteDisabled === undefined ? {} : { disabled: deleteDisabled }),
     },
     { id: deps.actionId('close'), label: 'Close', keys: [QUEUE_CHORDS.cancel.label], end: true },
   ]

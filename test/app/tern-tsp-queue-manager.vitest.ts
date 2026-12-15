@@ -627,15 +627,161 @@ test('native Queue: a pending Steer action holds the serial gate and writes once
   const pendingAction = sheetAction(m.pane, 'steer')
   assert.match(String(pendingAction?.id), /^steer#\d+$/)
   assert.notEqual(pendingAction?.id, initial.id, 'entering the pending state repaints and re-tokenizes the action')
-  m.controller.steer()
-  m.controller.startDelete()
-  assert.equal(m.tasks(), 1, 'further mutation intents while pending create no second writer task')
+  assert.equal(pendingAction?.disabled, 'A queue write is in progress')
+  assert.equal(sheetAction(m.pane, 'edit')?.disabled, 'A queue write is in progress')
+  assert.equal(sheetAction(m.pane, 'delete')?.disabled, 'A queue write is in progress')
+  assert.equal(sheetAction(m.pane, 'close')?.disabled, undefined, 'Close stays available while pending')
   assert.equal(m.controller.view().mode, 'browse')
+
+  const framesBeforeAction = m.pane.frames().length
+  sendAction(m.pane, String(pendingAction!.id), undefined, pickerId)
+  await waitUntil('pending native action refusal is painted', () => m.pane.frames().length > framesBeforeAction)
+  assert.equal(sheetProps(m.pane).message, 'A queue write is in progress')
+  assert.equal(m.tasks(), 1, 'a native action while pending creates no second writer task')
+  assert.equal(m.writes.length, 1)
+
+  const framesBeforeKey = m.pane.frames().length
+  m.pane.key('s')
+  await waitUntil('pending raw S refusal is painted', () => m.pane.frames().length > framesBeforeKey)
+  assert.equal(sheetProps(m.pane).message, 'A queue write is in progress')
+  assert.equal(m.tasks(), 1, 'a raw S key while pending creates no second writer task')
+  assert.equal(m.writes.length, 1)
+
+  m.pane.key('\x1b')
+  await waitUntil('Esc closes the sheet while pending', () => !m.controller.isOpen() && sheetPicker(m.pane) === undefined)
   const running = m.drain()
   write.release()
   await running
-  await waitUntil('pending cleared', () => !m.controller.view().pending)
+  assert.equal(m.controller.isOpen(), false, 'the settled write does not reopen the Esc-closed sheet')
+  assert.equal(sheetPicker(m.pane), undefined)
   assert.deepEqual(m.writes, [{ sessionId: 'session-a', id: 'occ-2', kind: 'steer' }])
+})
+
+test('native Queue: a vanished painted occurrence rejects delayed edit, steer and delete actions before and after background repaint', async (t) => {
+  const items: PendingInputItem[] = [TEXT_ONE, TEXT_TWO]
+  const m = await mounted(t, items)
+  const picker = (): WireNode => {
+    const node = sheetPicker(m.pane)
+    assert.ok(node !== undefined, 'the Browse picker is mounted')
+    return node
+  }
+  const commitProjection = (): void => {
+    m.renderer.display.setPendingInputPresentation({
+      queued: items.map(row => ({
+        id: row.id,
+        text: queueTextOf(row.content as readonly ContentBlock[]),
+        mode: 'followup' as const,
+      })),
+      tail: [],
+      running: true,
+    })
+  }
+  const selectA = async (): Promise<void> => {
+    if (!items.some(row => row.id === 'occ-1')) items.unshift(TEXT_ONE)
+    sendSelect(m.pane, 'occ-1', picker().id)
+    await waitUntil('occ-1 selected', () => sheetProps(m.pane).selected === 'occ-1'
+      && m.controller.view().selectedId === 'occ-1')
+  }
+  const assertStaleNoTarget = async (
+    base: 'edit' | 'steer' | 'delete',
+    actionId: string,
+    pickerId: string,
+  ): Promise<void> => {
+    const writesBefore = m.writes.length
+    const tasksBefore = m.tasks()
+    const framesBefore = m.pane.frames().length
+    sendAction(m.pane, actionId, undefined, pickerId)
+    sendSelect(m.pane, 'occ-2', sheetPicker(m.pane)?.id ?? pickerId)
+    await waitUntil('ordered stale action and select processed', () =>
+      m.pane.frames().length > framesBefore && sheetProps(m.pane).selected === 'occ-2')
+    assert.equal(sheetNode(m.pane, 'overlay'), undefined, `${base}: stale action opened no confirmation/edit page`)
+    assert.equal(sheetNode(m.pane, 'editor'), undefined, `${base}: stale action opened no editor`)
+    assert.equal(m.controller.view().mode, 'browse', `${base}: stale action kept Browse`)
+    assert.equal(m.controller.view().selectedId, 'occ-2', `${base}: the fallback selection is B`)
+    assert.equal(m.writes.length, writesBefore, `${base}: stale action wrote nothing`)
+    assert.equal(m.tasks(), tasksBefore, `${base}: stale action created no writer task`)
+  }
+  const freshPositive = async (base: 'edit' | 'steer' | 'delete'): Promise<void> => {
+    const action = sheetAction(m.pane, base)
+    assert.ok(action !== undefined, `fresh ${base} action is painted`)
+    const writesBefore = m.writes.length
+    sendAction(m.pane, String(action.id), undefined, picker().id)
+    if (base === 'steer') {
+      await waitUntil('fresh B steer admitted', () => m.tasks() === 1)
+      await m.drain()
+      await waitUntil('fresh B steer settles', () => !m.controller.view().pending && m.controller.view().mode === 'browse')
+      assert.deepEqual(m.writes.slice(writesBefore), [{ sessionId: 'session-a', id: 'occ-2', kind: 'steer' }])
+      return
+    }
+    if (base === 'edit') {
+      await waitUntil('fresh B edit page', () => sheetNode(m.pane, 'editor') !== undefined)
+      assert.equal(m.controller.view().selectedId, 'occ-2')
+      assert.equal(sheetNode(m.pane, 'overlay')?.p.head, 'Edit queued message')
+      m.pane.key('\x1b')
+      await waitUntil('back to Browse after edit cancel', () => sheetPicker(m.pane) !== undefined
+        && sheetNode(m.pane, 'overlay') === undefined)
+      assert.equal(m.writes.length, writesBefore)
+      return
+    }
+    await waitUntil('fresh B delete confirmation', () => sheetNode(m.pane, 'overlay') !== undefined)
+    assert.equal(m.controller.view().selectedId, 'occ-2')
+    assert.equal(sheetNode(m.pane, 'overlay')?.p.head, 'Delete queued message')
+    m.pane.key('\x1b')
+    await waitUntil('back to Browse after delete cancel', () => sheetPicker(m.pane) !== undefined
+      && sheetNode(m.pane, 'overlay') === undefined)
+    assert.equal(m.writes.length, writesBefore)
+  }
+
+  m.controller.open()
+  await waitUntil('the Browse sheet', () => sheetPicker(m.pane) !== undefined)
+  await waitUntil('occ-1 selected initially', () => sheetProps(m.pane).selected === 'occ-1')
+
+  // Pre-repaint: A vanishes from the authoritative reader; no render or user
+  // selection has occurred, so the old A action token is still current.
+  for (const base of ['edit', 'delete', 'steer'] as const) {
+    await selectA()
+    const stale = sheetAction(m.pane, base)
+    assert.ok(stale !== undefined)
+    const pickerId = picker().id
+    items.splice(0, 1)
+    await assertStaleNoTarget(base, String(stale.id), pickerId)
+    await freshPositive(base)
+  }
+
+  // A passive projection repaint with the SAME semantic target keeps the token.
+  await selectA()
+  const tokenBeforePassive = sheetAction(m.pane, 'steer')?.id
+  const framesBeforePassive = m.pane.frames().length
+  m.renderer.display.setPendingInputPresentation({
+    queued: [
+      { id: 'occ-1', text: 'first queued', mode: 'followup' },
+      { id: 'occ-2', text: 'second queued (dock text changed)', mode: 'followup' },
+    ],
+    tail: [],
+    running: true,
+  })
+  await waitUntil('passive projection repaint changes the Dock row', () =>
+    m.pane.frames().length > framesBeforePassive
+    && wireNodes(m.pane).some(node => String(node.p['text'] ?? '').includes('dock text changed')))
+  assert.equal(sheetAction(m.pane, 'steer')?.id, tokenBeforePassive)
+
+  // After-background-repaint: A vanishes and the external projection commit
+  // paints B under a fresh token before the old A action arrives.
+  for (const base of ['edit', 'delete', 'steer'] as const) {
+    await selectA()
+    const stale = sheetAction(m.pane, base)
+    assert.ok(stale !== undefined)
+    const pickerId = picker().id
+    items.splice(0, 1)
+    const framesBefore = m.pane.frames().length
+    commitProjection()
+    await waitUntil('background repaint paints B with a fresh token', () =>
+      m.pane.frames().length > framesBefore
+      && sheetProps(m.pane).selected === 'occ-2'
+      && sheetAction(m.pane, base)?.id !== stale.id)
+    await assertStaleNoTarget(base, String(stale.id), pickerId)
+    await freshPositive(base)
+  }
 })
 
 test('native Queue: raw S types into the Edit draft instead of steering and Ctrl+S still saves', async (t) => {
