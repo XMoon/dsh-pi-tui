@@ -104,7 +104,7 @@ test('a remounted latch never reconstructs a Turn that started before it existed
   }
 })
 
-test('the Host prompt owner releases every observer and section at dispose, and remounts cleanly (RFL-004 lifecycle)', () => {
+test('the Host prompt owner releases every observer and section at dispose, and remounts cleanly', () => {
   // ONE roster-observer pair per owner lifetime: dispose() releases the
   // agent/created + agent/disposed listeners and unregisters every installed
   // section; a late roster event installs nothing; a remount is a fresh owner.

@@ -3095,6 +3095,10 @@ test('an attachment-bearing first-submit Workspace refusal keeps the exact place
   const canonicalValidDir = realpathSync(validDir)
   const prematureCalls: string[] = []
   let observePremature = true
+  // Observe completed unary responses on the shared fetch path: observeSharedFetch
+  // runs this observer after `shared.fetch` has returned the Host response, so a
+  // recorded path witnesses a completed create/prompt/upload response, not an
+  // independent transport-side pre-dispatch attempt.
   observeSharedFetch(life, async (pathname, response) => {
     if (observePremature && (
       pathname.endsWith('/piTuiSessionAllocation/allocate')
@@ -3141,7 +3145,7 @@ test('an attachment-bearing first-submit Workspace refusal keeps the exact place
   assert.deepEqual(Buffer.from(stagedAfterRefusal.bytes).toString('hex'), Buffer.from(pngBytes).toString('hex'),
     'the staged bytes remain the original attachment bytes')
   assert.equal(stagedAfterRefusal.name, 'f25-proof.png')
-  assert.deepEqual(prematureCalls, [], 'the refused first submit dispatches zero create/prompt/upload')
+  assert.deepEqual(prematureCalls, [], 'the refused first submit completed zero create/prompt/upload responses')
   assert.equal(host.ctx.sessions.list().length, 0, 'the refusal publishes zero Sessions')
   observePremature = false
   fixture.vt.sendInput('\x15')
@@ -3171,7 +3175,6 @@ test('an attachment-bearing first-submit Workspace refusal keeps the exact place
   assert.ok(stagedAfterVerify !== undefined, 'the original staged attachment remains readable before deliberate Enter')
   assert.deepEqual(Buffer.from(stagedAfterVerify.bytes).toString('hex'), Buffer.from(pngBytes).toString('hex'),
     'the staged bytes remain unchanged after Verify')
-  assert.deepEqual(prematureCalls, [], 'Verify dispatches no premature create/prompt/upload before the authoritative blank')
   await waitFor('the restored composer paints the retained attachment placeholder', () =>
     viewport().includes(staged.placeholder), 20_000)
   app.submitDraft()

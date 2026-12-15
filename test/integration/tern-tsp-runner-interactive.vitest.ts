@@ -128,8 +128,9 @@ test('an unregistered slash line reaches the ordinary committed application subm
   const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('pr3b-tsp-interactive-')
   const logFile = join(home, 'diag.log')
-  // Let the Direct writer COMMIT the prompt (the harness default degrades it
-  // to `session/agent-busy`, which is the mode the shell-card suites need).
+  // Let the Remote writer COMMIT the prompt (the harness default supplies a
+  // serializer that degrades it to `session/agent-busy`, which is the mode the
+  // shell-card suites need).
   const owned = await ownTspBoot({ life, home, logFile, acceptPrompts: true })
   try {
     await waitUntil('the initial composer', () => latestComposerText(owned.pane) === '')
@@ -151,11 +152,11 @@ test('an unregistered slash line reaches the ordinary committed application subm
       () => owned.harness.createdSessions.length >= 1, 15_000)
     assert.ok(owned.harness.createdSessions.length >= 1,
       'the Enter gesture drove the existing submission path (ensureSession ran)')
-    // The COMMITTED write: the Direct SessionWriter delivered the prompt to the
-    // live Agent, which appended the official `user/message` occurrence to the
-    // session — exactly one, carrying the typed text. (The writer would degrade
-    // every prompt to `session/agent-busy` if the agent could not accept it, so
-    // this is the positive proof that the TSP Enter reaches the backend writer.)
+    // The COMMITTED write: the Remote SessionWriter delivered the prompt to the
+    // live Host Agent, which appended the official `user/message` occurrence to
+    // the session — exactly one, carrying the typed text. (The default harness
+    // serializer would degrade every prompt to `session/agent-busy`, so this is
+    // the positive proof that the TSP Enter reaches the Remote Host writer.)
     await waitUntil('the committed prompt occurrence', () => {
       const session = owned.harness.createdSessions[0]
       if (session === undefined) return false

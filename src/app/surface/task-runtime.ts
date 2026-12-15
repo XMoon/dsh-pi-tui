@@ -1200,10 +1200,10 @@ export function createTaskRuntime(options: TaskRuntimeOptions): TaskRuntime {
         // The interrupt authority names the child's DURABLE DIRECT parent;
         // deep descendants must not be addressed through the main root.
         const interruptParent = subagentInterruptParent(row, browserSessionId)
-        // The scope-bound writer admission (A3-4): the Task-Center subagent
-        // interrupt is NOT a submission write, so its business ownership
-        // stays in the runner — only the admission moves through
-        // SessionRuntime.withWriter. The surface calls the injected op.
+        // The scope-bound control admission (A3-4): the Task-Center subagent
+        // interrupt is a control operation, not a submission write, so its
+        // business ownership stays in the runner — the injected op enters
+        // SessionRuntime.withControl there. The surface only calls the op.
         runOwned('subagent interrupt', function () {
           return source.interruptSubagent(interruptParent, row.childId)
         }, {

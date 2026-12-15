@@ -2689,7 +2689,7 @@ test('a durable image read under the STILL-OWNED presentation survives a same-bi
 })
 
 // ─────────────────────────────────────────────────────────────────────────────
-// F14 evidence: the mounted child-viewer prompt settlement and the mounted
+// Composed evidence: the mounted child-viewer prompt settlement and the mounted
 // Task-Center selected-child Stop under an admitted ordinary writer plus the
 // real navigation barrier freeze. These are composed proof, not a second
 // harness or a replacement for the existing accepted-positive and stale
@@ -2784,7 +2784,7 @@ function assertChildPromptRequest(call: GeneratedChildPromptRequest, text: strin
     'the generated child prompt request names the child, not a fabricated parent route')
 }
 
-test('F14 mounted child-viewer settlement: a current rejected prompt merges beneath the newer draft through the real generated settlement boundary', { timeout: 120_000 }, async (t) => {
+test('mounted child-viewer settlement: a current rejected prompt merges beneath the newer draft through the real generated settlement boundary', { timeout: 120_000 }, async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
   const { host, fixture, app, viewport } = await mountTaskCenterFixture(life)
   const parentSession = host.ctx.sessions.get(SessionId(PARENT_ID)) as unknown as HostSessionFace
@@ -2830,7 +2830,7 @@ test('F14 mounted child-viewer settlement: a current rejected prompt merges bene
     'the child viewer remains the current surface')
 })
 
-test('F14 mounted child-viewer settlement: a stale delayed rejection after closing restores ONLY the old child draft slot', { timeout: 120_000 }, async (t) => {
+test('mounted child-viewer settlement: a stale delayed rejection after closing restores ONLY the old child draft slot', { timeout: 120_000 }, async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
   const { host, fixture, app, viewport } = await mountTaskCenterFixture(life)
   const parentSession = host.ctx.sessions.get(SessionId(PARENT_ID)) as unknown as HostSessionFace
@@ -2899,7 +2899,7 @@ test('F14 mounted child-viewer settlement: a stale delayed rejection after closi
     'reopening and rendering the restored draft never changes the parent log')
 })
 
-test('F14 mounted child-viewer settlement: an unknown child prompt outcome neither restores the old text nor replays the request', { timeout: 120_000 }, async (t) => {
+test('mounted child-viewer settlement: an unknown child prompt outcome neither restores the old text nor replays the request', { timeout: 120_000 }, async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
   const { host, fixture, app, viewport } = await mountTaskCenterFixture(life)
   const parentSession = host.ctx.sessions.get(SessionId(PARENT_ID)) as unknown as HostSessionFace
@@ -2954,7 +2954,7 @@ test('F14 mounted child-viewer settlement: an unknown child prompt outcome neith
     'the unknown settlement and reopen never change the parent Session log')
 })
 
-test('F14 selected child Stop: an admitted ordinary writer is held while the real navigation barrier freezes; mounted Task Center confirms exactly one child interrupt before release', { timeout: 120_000 }, async (t) => {
+test('selected child Stop: an admitted ordinary writer is held while the real navigation barrier freezes; mounted Task Center confirms exactly one child interrupt before release', { timeout: 120_000 }, async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
   const adapter = new HoldingAdapter()
   const { host, fixture, app, sessions, viewport } = await mountTaskCenterFixture(life, { adapter })
@@ -2969,14 +2969,14 @@ test('F14 selected child Stop: an admitted ordinary writer is held while the rea
   }
   assert.ok(parentAgent !== undefined, 'the live parent Agent exists')
   parentAgent.inbox.append('next-turn', {
-    id: 'f14-parent-queued-occurrence',
+    id: 'parent-queued-occurrence',
     role: 'user',
     content: [{ type: 'text', text: 'queued parent writer input for recall' }],
-    source: { kind: 'user', rpcId: 'f14-parent-queued-rpc' },
+    source: { kind: 'user', rpcId: 'parent-queued-rpc' },
   })
   await waitFor('the parent Host inbox occurrence projects into the queued pending input', () =>
     fixture.aggregate.selected.backend.pendingInputReader.snapshot(PARENT_ID)?.items.some(item =>
-      item.placement === 'queued' && item.rpcId === 'f14-parent-queued-rpc') === true, 15_000)
+      item.placement === 'queued' && item.rpcId === 'parent-queued-rpc') === true, 15_000)
 
   const childAgent = host.ctx.agents.get(SessionId(CHILD_A_ID)) as unknown as {
     followup(message: unknown): void
@@ -2985,7 +2985,7 @@ test('F14 selected child Stop: an admitted ordinary writer is held while the rea
   assert.equal(sessions.list.getSnapshot().byId[CHILD_A_ID]?.running, false,
     'the child is idle before the held turn starts')
   childAgent.followup({
-    id: MessageId('f14-child-running-turn'),
+    id: MessageId('child-running-turn'),
     role: 'user',
     content: [{ type: 'text', text: 'hold the child turn open for the Stop proof' }],
     source: { kind: 'user' },
