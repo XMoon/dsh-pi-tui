@@ -882,7 +882,7 @@ test('Root pointer Save and Confirm persist through official SettingsForms and r
   await host.plugin(Loader)
   host.provide('profileContext', {
     name: 'mcp-mouse-profile', dir: profileDir, patchPath, installAnchor: anchor,
-    cwd: root, home: root, startedBundles: [], overlays: [], telemetryDisabledEnv: undefined,
+    cwd: root, home: root, startedBundles: [], overlayPaths: [], telemetryDisabledEnv: undefined,
   } as never)
   await host.plugin(ConfigEditor)
   await host.plugin(SettingsForms)

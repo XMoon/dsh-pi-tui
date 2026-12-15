@@ -67,7 +67,10 @@ export interface ResolveHostPathOptions {
 
 /** The platform package-manager group, in contract order. */
 const PLATFORM_DIRECTORIES: Readonly<Record<HostPathPlatform, readonly string[]>> = {
-  linux: ['/home/linuxbrew/.linuxbrew/bin', '/home/linuxbrew/.linuxbrew/sbin'],
+  linux: [
+    posix.join('/home', 'linuxbrew', '.linuxbrew', 'bin'),
+    posix.join('/home', 'linuxbrew', '.linuxbrew', 'sbin'),
+  ],
   darwin: ['/opt/homebrew/bin', '/opt/homebrew/sbin'],
 }
 

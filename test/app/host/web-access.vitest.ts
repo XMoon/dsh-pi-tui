@@ -161,6 +161,8 @@ interface FixtureOptions {
   readonly skipRows?: readonly string[]
   /** Shared Host row ids the composition deliberately does NOT declare. */
   readonly skipSharedRows?: readonly string[]
+  /** Omit the official authenticated entry URL provider. */
+  readonly skipAuthenticatedEntry?: boolean
 }
 
 /**
@@ -238,12 +240,17 @@ async function createFixture(options: FixtureOptions = {}): Promise<WebAccessFix
   }
 
   ctx.provide('webServer', webServer.service)
-  // The official Connection owner's ONE public URL builder: the ONLY source of a
-  // Web launch URL. The fixture appends its own launch token so a test can prove
-  // the getter reaches THIS authority (and never invents a URL).
-  ctx.provide('connection', {
-    authenticatedUrl: (baseUrl: string) => `${baseUrl}?token=${FIXTURE_TOKEN}`,
-  })
+  if (options.skipAuthenticatedEntry !== true) {
+    ;(ctx.on as (
+      event: 'webserver/entry-url',
+      listener: (baseUrl: string, entries: Array<{ label: string; url: string; open: boolean }>) => void,
+    ) => unknown)(
+      'webserver/entry-url',
+      (baseUrl, entries) => {
+        entries.push({ label: 'dsh web', url: `${baseUrl}?token=${FIXTURE_TOKEN}`, open: true })
+      },
+    )
+  }
   // The structural shape of the official Typert registry. The service only
   // needs it to exist (the Host Runtime owns the descriptors); the REAL Gateway
   // dispatch is proven by the split-process lane.
@@ -810,7 +817,7 @@ test('a partial teardown is never reported as disabled', async t => {
   // owns. The status may not claim `disabled` on the requested boolean.
   const fixture = await createFixture({
     overrides: new Map<string, RowOverride>([['modules', {
-      apply: pluginCtx => { pluginCtx.root.provide('clientModules', { fixture: 'root-owned' }) },
+      apply: pluginCtx => { pluginCtx[Context.root].provide('clientModules', { fixture: 'root-owned' }) },
     }]]),
   })
   t.onTestFinished(() => fixture.dispose())
@@ -985,7 +992,7 @@ test('getAuthenticatedUrl answers only while the frontend is enabled, from the o
   assert.deepEqual(await fixture.service.setEnabled(true), { state: 'enabled' })
   const { url } = await fixture.service.getAuthenticatedUrl()
   assert.equal(url, `${FIXTURE_ORIGIN}/?token=${FIXTURE_TOKEN}`,
-    'the URL is connection.authenticatedUrl(webServer.getOrigin() + "/") — the official path only')
+    'the URL comes from the official webserver/entry-url provider for webServer.getOrigin() + "/"')
 
   // The getter never stores or mirrors the value: the status stays the small
   // availability vocabulary, and a second call reads the authority again.
@@ -997,6 +1004,16 @@ test('getAuthenticatedUrl answers only while the frontend is enabled, from the o
   // Disabled again: the same getter refuses instead of serving a stale link.
   assert.deepEqual(await fixture.service.setEnabled(false), { state: 'disabled' })
   await assert.rejects(fixture.service.getAuthenticatedUrl(), /not enabled/u)
+})
+
+test('getAuthenticatedUrl refuses when no official entry URL provider is mounted', async t => {
+  const fixture = await createFixture({ skipAuthenticatedEntry: true })
+  t.onTestFinished(() => fixture.dispose())
+  assert.deepEqual(await fixture.service.setEnabled(true), { state: 'enabled' })
+  await assert.rejects(
+    fixture.service.getAuthenticatedUrl(),
+    /no official authenticated entry URL provider/u,
+  )
 })
 
 test('getAuthenticatedUrl refuses during a mutation and on an unavailable roster', async t => {

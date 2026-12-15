@@ -412,7 +412,7 @@ const _sessionInfoShape: AssertAssignable<NativeSessionInfo, {
   readonly cwd?: string
   readonly parentSessionId?: string
   readonly isSeeded: boolean
-  readonly origin?: 'subagent'
+  readonly origin?: 'subagent' | 'side' | 'rewind'
   readonly delegationDepth?: number
   readonly agentPreset?: string
 }> = true

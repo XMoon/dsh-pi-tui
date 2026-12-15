@@ -170,9 +170,9 @@ test('replacing the canonical preferences provider keeps the root owner and priv
   })
   await firstPrefsFiber
 
-  const ownerFiber = await ctx.root.plugin(piTuiHostRuntimeOwner)
+  const ownerFiber = await ctx[Context.root].plugin(piTuiHostRuntimeOwner)
   const initialUid = ownerFiber.uid
-  const initialRuntime = ctx.root.registry.get(piTuiHostRuntimeOwner)
+  const initialRuntime = ctx[Context.root].registry.get(piTuiHostRuntimeOwner)
   assert.ok(initialRuntime !== undefined)
   const initialFibers = [...initialRuntime.fibers]
   assert.equal(initialFibers.length, 1)
@@ -206,7 +206,7 @@ test('replacing the canonical preferences provider keeps the root owner and priv
   assert.equal(statusTransitions, 0)
   assert.equal(unwrap(ctx.reflect.get('piTuiHostUserShell')) === initialShellService, true)
   assert.equal(unwrap(ctx.reflect.get('piTuiTerminalProgress')) === initialProgressService, true)
-  const runtimeAfter = ctx.root.registry.get(piTuiHostRuntimeOwner)
+  const runtimeAfter = ctx[Context.root].registry.get(piTuiHostRuntimeOwner)
   assert.ok(runtimeAfter !== undefined)
   const fibersAfter = [...runtimeAfter.fibers]
   assert.equal(fibersAfter.length, 1)

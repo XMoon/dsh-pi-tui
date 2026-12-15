@@ -17,6 +17,7 @@
  */
 
 import assert from 'node:assert/strict'
+import { createLiveSession } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
@@ -605,11 +606,11 @@ test('a fork child inherits the parent prefix but only its own new prompt counts
     await prompt(wire, 'history-fork-parent', 'req-fork-parent', 'hsp-fork-parent')
     await waitForSettled(wire, { scope: 'session', sessionId: 'history-fork-parent', query: 'hsp-fork-parent', limit: 25 }, 'parent occurrence')
     const seed = parent.session.snapshotEvents()
-    const child = wire.host.ctx.sessions.create(SessionId('history-fork-child'), {
+    const child = await createLiveSession(wire.host.ctx, { id: SessionId('history-fork-child'), ...({
       seed,
       meta: { cwd: wire.host.anchorDir, isSeeded: true, parentSession: parent.session.id },
       inheritedEventCount: SessionLogOffset(seed.length),
-    })
+    }) })
     const childMessage = createUserMessage({
       content: [{ type: 'text', text: 'hsp-fork-child' }],
       source: { kind: 'user', rpcId: 'req-fork-child' as never },
@@ -783,13 +784,13 @@ test('a REAL child Session created with origin=subagent contributes zero rows th
     // A REAL Host Session with the official child metadata (the same immutable
     // shape the production subagent spawn writes; the real spawn seam proved
     // that write in the entry gate).
-    const child = wire.host.ctx.sessions.create(SessionId(childId), {
+    const child = await createLiveSession(wire.host.ctx, { id: SessionId(childId), ...({
       meta: {
         cwd: wire.host.anchorDir,
         parentSession: SessionId(parentId),
         origin: 'subagent',
       },
-    } as never)
+    }) })
     const delegated = createUserMessage({
       content: [{ type: 'text', text: 'hsp-real-child-delegated task' }],
       source: { kind: 'user' },
@@ -6486,7 +6487,7 @@ test('a materialized empty cold Session and a real empty live Session settle a c
 
     // 2. A REAL registered zero-event live Session (official SessionStore, no
     //    Agent seed and therefore no persistence writer).
-    const liveSession = host.ctx.sessions.create(SessionId(liveId), { meta: { cwd: host.anchorDir } })
+    const liveSession = await createLiveSession(host.ctx, { id: SessionId(liveId), ...({ meta: { cwd: host.anchorDir } }) })
     assert.equal(host.ctx.sessions.get(SessionId(liveId)), liveSession, 'the live registry must hold this exact object')
     const liveObservation = await host.ctx.sessionQuery.observeSession(SessionId(liveId), { projectionMode: 'none' })
     let liveHeader: unknown
@@ -8214,10 +8215,8 @@ test('a real restored cold Session opened during a proven periodic round cannot 
     await drainSignal
     // B is registered while the round is blocked before its final audit; the
     // audit therefore sees a real cold→live mismatch and schedules B's repair.
-    const restoredB = wire.host.ctx.sessions.prepare(SessionId(B), {
-      seed: [coldEvent(B, 0, 'r3 beta')] as never,
-      meta: { cwd },
-    })
+    const dataB = await wire.host.ctx.sessionData.open(SessionId(B), { mode: 'write' })
+    const restoredB = wire.host.ctx.sessions.prepare(dataB, { mode: 'restore' })
     wire.host.ctx.sessions.enter(restoredB)
     wire.host.ctx.sessions.announce(restoredB)
     releaseHold()
@@ -8229,10 +8228,9 @@ test('a real restored cold Session opened during a proven periodic round cannot 
     // open. The proven round's identity evidence must revoke A and schedule its
     // ONE current repair instead of becoming ready when B settles.
     aArmed = true
-    const restoredA = wire.host.ctx.sessions.prepare(SessionId(A), {
-      seed: [coldEvent(A, 0, 'r3 alpha'), coldEvent(A, 1, 'r3 restored row')] as never,
-      meta: { cwd },
-    })
+    const dataA = await wire.host.ctx.sessionData.open(SessionId(A), { mode: 'write' })
+    await dataA.append([coldEvent(A, 1, 'r3 restored row')] as never)
+    const restoredA = wire.host.ctx.sessions.prepare(dataA, { mode: 'restore' })
     wire.host.ctx.sessions.enter(restoredA)
     wire.host.ctx.sessions.announce(restoredA)
     const aRepairObserved = await Promise.race([
@@ -8533,7 +8531,7 @@ test('a real cold legacy Session is excluded without per-ID IO and re-enters aft
     disposeListener = wire.host.ctx.on('session/created', (session) => {
       if (String((session as { id?: unknown }).id) === REAL_LEGACY_ID) created += 1
     }, { global: true })
-    handle = await wire.host.ctx.agentLoop.resume(wire.host.ctx, {
+    handle = await wire.host.ctx.agents.resume({
       resumeSessionId: SessionId(REAL_LEGACY_ID),
       agentOptions: { provider: 'smoke', model: 'smoke' },
     })
@@ -8634,7 +8632,7 @@ test('resuming an excluded Session during an open round schedules only one autho
     assert.ok(legacySettled !== undefined, 'the legacy omission must settle before the held current candidate')
     assert.equal(legacySettled.liveObject, undefined)
     assert.equal(legacySettled.readable, false)
-    handle = await wire.host.ctx.agentLoop.resume(wire.host.ctx, {
+    handle = await wire.host.ctx.agents.resume({
       resumeSessionId: SessionId(REAL_LEGACY_ID),
       agentOptions: { provider: 'smoke', model: 'smoke' },
     })
@@ -8712,7 +8710,7 @@ test('a legacy roster record superseded by resume and disposal preserves the cur
         currentStarted.finally(() => clearTimeout(timer))
       }),
     ])
-    handle = await wire.host.ctx.agentLoop.resume(wire.host.ctx, {
+    handle = await wire.host.ctx.agents.resume({
       resumeSessionId: SessionId(REAL_LEGACY_ID),
       agentOptions: { provider: 'smoke', model: 'smoke' },
     })

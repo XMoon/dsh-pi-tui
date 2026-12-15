@@ -51,7 +51,9 @@ import type {
 
 /** The official generated `session` Remote read/write face the catalog needs. */
 export interface RemoteModelRemotes {
-  modelCatalog(): Promise<RemoteResultLike<ModelDirectoryDto>>
+  /** Legacy DSH <=0.2.2 Session-controller catalog read (0.3.0 moved it to the
+   *  `models` namespace, supplied separately via {@link RemoteModelsRemotes}). */
+  modelCatalog?(): Promise<RemoteResultLike<ModelDirectoryDto>>
   selectModel(request: {
     readonly sessionId: string
     readonly provider: string
@@ -66,6 +68,11 @@ export interface RemoteModelRemotes {
   ): Promise<RemoteResultLike<{
     readonly items: readonly { readonly sessionId: string; readonly cwd?: string }[]
   }>>
+}
+
+/** The official generated `models` Remote namespace (DSH 0.3.0+) the catalog reads. */
+export interface RemoteModelsRemotes {
+  catalog(): Promise<RemoteResultLike<ModelDirectoryDto>>
 }
 
 /** The five global Host events that can change the effective model directory
@@ -295,6 +302,7 @@ const MODEL_DIRECTORY_EVENTS: readonly RemoteModelDirectoryEvent[] = [
 /** The experimental Remote model catalog. */
 export class RemoteModelCatalog implements ModelCatalog {
   private readonly session: RemoteModelRemotes
+  private readonly models: RemoteModelsRemotes | undefined
   private readonly llm: RemoteLlmRemotes | undefined
   private readonly piTuiDefaultModel: PiTuiDefaultModelNamespace | undefined
   private readonly sessions: RemoteModelSessionsSource
@@ -343,6 +351,7 @@ export class RemoteModelCatalog implements ModelCatalog {
     llm?: RemoteLlmRemotes,
     piTuiDefaultModel?: PiTuiDefaultModelNamespace,
     events?: RemoteModelDirectoryEvents,
+    models?: RemoteModelsRemotes,
   ) {
     this.session = session
     this.sessions = sessions
@@ -350,6 +359,7 @@ export class RemoteModelCatalog implements ModelCatalog {
     this.llm = llm
     this.piTuiDefaultModel = piTuiDefaultModel
     this.events = events
+    this.models = models
     this.projectionGeneration = generation.getSnapshot()
     // The official Session domain is composed before this adapter, so its
     // generation listener clears the projection store before this callback.
@@ -396,7 +406,9 @@ export class RemoteModelCatalog implements ModelCatalog {
     let flight!: { readonly generation: unknown; readonly epoch: number; readonly promise: Promise<ModelDirectoryDto> }
     const promise = (async (): Promise<ModelDirectoryDto> => {
       try {
-        const result = await this.session.modelCatalog()
+        const readCatalog = this.models?.catalog ?? this.session.modelCatalog
+        if (readCatalog === undefined) throw new Error('the model catalog source is unavailable')
+        const result = await readCatalog()
         if (generationChanged(this.generation, captured) || this.disposed) {
           throw new SupersededReadError('remote connection changed while loading the model catalog')
         }
@@ -412,7 +424,7 @@ export class RemoteModelCatalog implements ModelCatalog {
         }
         if (!result.ok) {
           this.directoryCurrent = false
-          throw new Error(`session.modelCatalog failed: ${remoteFailureMessage(result.error)}`)
+          throw new Error(`models.catalog failed: ${remoteFailureMessage(result.error)}`)
         }
         if (!this.directoryCache.publish(cacheEpoch, captured, result.value)) {
           const newer = this.directoryFlights.get(captured)

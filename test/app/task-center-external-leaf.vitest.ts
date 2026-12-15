@@ -101,9 +101,7 @@ for (const [columns, rows] of SIZES) test(`the REAL Task Center external leaf fr
   life.defer(() => disposeContext(context))
   await mountAgentLoopTestDependencies(context, { workingDirectory: true })
   await context.plugin(JsonlSessionPersistence, { root })
-  await context.inject(SqliteSessionQueryEngine.inject, queryCtx => {
-    new SqliteSessionQueryEngine(queryCtx, { path: ':memory:', openAt: 'first-search' })
-  })
+  await context.plugin(SqliteSessionQueryEngine, { path: ':memory:', openAt: 'first-search' })
   // The official producer under test: it registers the `subagentCatalog`
   // projection and owns the activation/monitor path the TUI consumes.
   await context.plugin(SubagentRuntime)

@@ -47,6 +47,7 @@ export interface PreferencesPlaneOptions {
   /** A command-line/home overlay applied ABOVE the profile (official
    * ConfigEditor override refusal). */
   readonly overlay?: readonly Record<string, unknown>[]
+  readonly homePatch?: readonly Record<string, unknown>[]
   /** Test-only barrier: install a ConfigEditor interceptor before the official
    * Settings service starts its one-shot legacy import. */
   readonly beforeSettingsStart?: (ctx: Context) => void
@@ -148,6 +149,21 @@ export async function mountPreferencesSettingsPlane(
   // like an installed `dsh plugin add` profile does.
   const anchor = join(plane.profileDir, 'package.json')
   const overlay = options.overlay ?? []
+  const homePatch = options.homePatch ?? []
+  if (homePatch.length > 0) {
+    writeFileSync(join(root, 'cordis.patch.yml'), `[${homePatch.map(row => JSON.stringify(row)).join(',')}]\n`)
+  }
+  // DSH 0.3.0's official ConfigEditor reads command-line overlays as FILES
+  // (`profileContext.overlayPaths`) when it decides whether a field is
+  // overridden. Write the same rows the include composes and publish that
+  // path, so the refusal proof and the mounted composition describe ONE
+  // command-line overlay; the home patch is read from profileContext.home.
+  const overlayPaths: string[] = []
+  if (overlay.length > 0) {
+    const overlayPath = join(root, 'overlay.patch.yml')
+    writeFileSync(overlayPath, `[${overlay.map(row => JSON.stringify(row)).join(',')}]\n`)
+    overlayPaths.push(overlayPath)
+  }
   ctx.provide('profileContext', {
     name: 'preferences-profile',
     dir: plane.profileDir,
@@ -156,7 +172,7 @@ export async function mountPreferencesSettingsPlane(
     cwd: root,
     home: root,
     startedBundles: [],
-    overlays: overlay,
+    overlayPaths,
     telemetryDisabledEnv: undefined,
   } as never)
   await ctx.plugin(ConfigEditor)
@@ -164,7 +180,7 @@ export async function mountPreferencesSettingsPlane(
   await mountRootInclude(
     ctx,
     plane.patchPath,
-    [...profile.layers.flatMap(layer => layer.patches), ...profile.patches, ...overlay],
+    [...profile.layers.flatMap(layer => layer.patches), ...profile.patches, ...homePatch, ...overlay],
     pathToFileURL(anchor).href,
     'dsh',
   )

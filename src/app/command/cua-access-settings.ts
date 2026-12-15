@@ -4,7 +4,7 @@
  * It owns ONLY transient state of one open `Settings · Tools · Computer Use`
  * page: the current observation identity, the latest independent observations,
  * the one serialized action, the action receipt and the transient notice. The
- * official Host/provider remains the only authority for the bundle selection,
+ * official Host/provider remains the only authority for provider availability,
  * the two macOS privileges, the helper identity, PTC execution, the persisted
  * application decisions and the saved preset default.
  *
@@ -14,7 +14,8 @@
  *   one, and the PUBLISHED observation identity (`epoch`) moves with it so a
  *   capture taken from an older frame can never be re-authorized by a newer
  *   read that happens to expose the same application id.
- * - A disabled bundle is NOT queried: its rows are `disabled`, not `denied`.
+ * - An unavailable provider is NOT a permission denial: its rows are
+ *   `unavailable`, not `denied`.
  * - Each read settles independently; a failed system read never blocks the
  *   application/PTC facts, and a failed read is never coerced into an empty list.
  * - `requested`/`opened` are ACTION receipts, never permission states; only a
@@ -46,16 +47,12 @@ import {
   type CuaSystemStatus,
 } from '../../runtime/cua-access-port.ts'
 import type { PresetDefaultConfig, PresetDefaultDecision } from '../../runtime/config-port.ts'
-import type { PluginAvailability, PluginManagerPort } from '../../runtime/plugin-manager-port.ts'
 import { runDetached } from '../../runtime/process/tasks.ts'
 import type { Diag } from '../../runtime/process/diagnostics.ts'
 import { SupersededReadError } from '../../runtime/read-error.ts'
 
-/** The official bundle this page manages. */
-export const CUA_BUNDLE_NAME = '@deepseek-ai/dsh-cua-bundle'
-
 /** One independently settled read. */
-export type CuaReadPhase = 'idle' | 'loading' | 'ready' | 'unavailable' | 'failed' | 'disabled' | 'unknown'
+export type CuaReadPhase = 'idle' | 'loading' | 'ready' | 'unavailable' | 'failed' | 'unknown'
 
 /** The page-facing read state. `value` is absent unless `phase === 'ready'`. */
 export interface CuaReadState<T> {
@@ -64,16 +61,10 @@ export interface CuaReadState<T> {
   readonly reason?: string
 }
 
-/** The official bundle's selection/availability facts (never a provider Ready). */
-export interface CuaBundleState {
-  readonly phase: 'idle' | 'loading' | 'ready' | 'disabled' | 'unknown'
-  readonly enabled: boolean
-  /** True only when the official provider is selected AND no Host preparation
-   *  error is reported; CUA permission reads are queried only then. */
-  readonly providerReady: boolean
-  readonly availability?: PluginAvailability
-  readonly version?: string
-  readonly error?: string
+/** The official CUA provider's observed availability, derived from the three
+ *  independent CUA reads; never a permission or selection fact. */
+export interface CuaProviderState {
+  readonly phase: 'idle' | 'loading' | 'ready' | 'unavailable' | 'unknown'
   readonly reason?: string
 }
 
@@ -137,7 +128,7 @@ export interface CuaAccessSettingsSnapshot {
   readonly busy: boolean
   /** A read-only observation is in flight (safe to leave; never Waiting). */
   readonly reading: boolean
-  readonly bundle: CuaBundleState
+  readonly provider: CuaProviderState
   readonly preset: CuaPresetState
   readonly system: CuaReadState<CuaSystemStatus>
   readonly applications: CuaReadState<CuaApplicationState>
@@ -148,7 +139,6 @@ export interface CuaAccessSettingsSnapshot {
 /** The per-open controller's dependencies (all Host authority remains outside). */
 export interface CuaAccessSettingsDeps {
   readonly cuaAccess: CuaAccessPort
-  readonly pluginManager: PluginManagerPort
   readonly presetDefault: PresetDefaultConfig
   /** The runner's diagnostics channel: it owns every read this controller STARTS. */
   readonly diag: Diag
@@ -190,9 +180,9 @@ export function cuaActionAdmitted(
   if (capture.epoch !== snapshot.epoch) {
     return { ok: false, reason: 'The Host observation changed; the action was discarded. Review the current state and act again.' }
   }
-  const bundle = snapshot.bundle
-  if (bundle.phase !== 'ready' || !bundle.enabled || !bundle.providerReady) {
-    return { ok: false, reason: bundle.error ?? bundle.reason ?? 'The official Computer Use provider is not ready.' }
+  const provider = snapshot.provider
+  if (provider.phase !== 'ready') {
+    return { ok: false, reason: provider.reason ?? 'The official Computer Use provider is not ready.' }
   }
   // An EXPLICIT known unsupported Host denies every CUA write (preset, PTC,
   // revoke/retry included). A system read that merely FAILED is different: the
@@ -275,7 +265,6 @@ export class CuaAccessSettingsController {
   private actionInFlight = false
   private observedBasis: unknown
   private unsubscribeObservation: () => void = () => {}
-  private unsubscribePlugins: () => void = () => {}
   private tail: Promise<void> = Promise.resolve()
   private disposed: Promise<void> | undefined
 
@@ -287,24 +276,18 @@ export class CuaAccessSettingsController {
       epoch: this.epoch,
       busy: false,
       reading: false,
-      bundle: { phase: 'idle', enabled: false, providerReady: false },
+      provider: { phase: 'idle' },
       preset: this.readPreset(),
       system: IDLE(),
       applications: IDLE(),
       ptc: IDLE(),
     }
-    // The Split connection generation (or a Direct bundle-service change) is a
+    // The Split connection generation (or a Direct provider replacement) is a
     // real observation boundary: an older Allowed/application list must not
     // remain actionable or paintable after it. The callback invalidates the
     // current read epoch and immediately performs ONE fresh read.
     this.observedBasis = deps.cuaAccess.observation.readSnapshot()
     this.unsubscribeObservation = deps.cuaAccess.observation.subscribe(() => { this.startInvalidate() })
-    // The official Plugin Manager is the Direct bundle-change authority (and
-    // also observes same-connection Remote changes). A bundle enable/disable is
-    // an observation boundary even when the CUA service object is unchanged.
-    this.unsubscribePlugins = typeof deps.pluginManager.subscribeInvalidation === 'function'
-      ? deps.pluginManager.subscribeInvalidation(() => { this.startInvalidate() })
-      : () => {}
   }
 
   getSnapshot(): CuaAccessSettingsSnapshot {
@@ -323,10 +306,9 @@ export class CuaAccessSettingsController {
   }
 
   /**
-   * Re-read the bundle, the preset and (only while the bundle is enabled) the
-   * three CUA groups. The latest refresh wins; older results are discarded, and
-   * the published observation identity moves so older painted captures are
-   * retired.
+   * Re-read the preset and the three CUA groups. The latest refresh wins; older
+   * results are discarded, and the published observation identity moves so
+   * older painted captures are retired.
    */
   async refresh(explicit = false): Promise<void> {
     if (this.closed) return
@@ -335,10 +317,10 @@ export class CuaAccessSettingsController {
     this.patch({
       epoch,
       reading: true,
-      bundle: { ...this.state.bundle, phase: 'loading' },
-      system: this.state.bundle.phase === 'disabled' ? this.state.system : { phase: 'loading' },
-      applications: this.state.bundle.phase === 'disabled' ? this.state.applications : { phase: 'loading' },
-      ptc: this.state.bundle.phase === 'disabled' ? this.state.ptc : { phase: 'loading' },
+      provider: { phase: 'loading' },
+      system: { phase: 'loading' },
+      applications: { phase: 'loading' },
+      ptc: { phase: 'loading' },
       preset: this.readPreset(),
     })
     // The basis this ENTIRE read belongs to. A provider replacement during the
@@ -346,36 +328,6 @@ export class CuaAccessSettingsController {
     // never be adopted as the new page snapshot.
     const basisAtStart = this.deps.cuaAccess.observation.readSnapshot()
     const run = (async () => {
-      const bundle = await this.readBundle(epoch, sequence)
-      if (!this.current(epoch, sequence)) return
-      if (!Object.is(this.deps.cuaAccess.observation.readSnapshot(), basisAtStart)) {
-        // The roster itself was awaited across a provider replacement: it must
-        // not authorize the three downstream reads of the old generation.
-        this.publishCrossedRead()
-        return
-      }
-      this.patch({ bundle })
-      if (bundle.phase !== 'ready' || !bundle.enabled || !bundle.providerReady) {
-        const disabledPhase = bundle.phase === 'disabled'
-          ? 'disabled'
-          : bundle.phase === 'ready'
-            ? 'unavailable'
-            : 'unknown'
-        const reason = bundle.error ?? bundle.reason ?? (bundle.phase === 'disabled' ? 'the official Computer Use bundle is disabled' : 'the official CUA provider is not ready')
-        this.patch({
-          system: { phase: disabledPhase, reason },
-          applications: { phase: disabledPhase, reason },
-          ptc: { phase: disabledPhase, reason },
-          busy: this.actionInFlight,
-          reading: false,
-        })
-        return
-      }
-      this.patch({
-        system: { phase: 'loading' },
-        applications: { phase: 'loading' },
-        ptc: { phase: 'loading' },
-      })
       await Promise.all([
         this.readGroup(epoch, sequence, 'system', basisAtStart, () => this.deps.cuaAccess.readSystemStatus()),
         this.readGroup(epoch, sequence, 'applications', basisAtStart, () => this.deps.cuaAccess.readApplications()),
@@ -389,7 +341,19 @@ export class CuaAccessSettingsController {
       }
       // The settled read is the page's NEW basis.
       this.observedBasis = basisAtEnd
-      this.patch({ busy: this.actionInFlight, reading: false })
+      const groups = [this.state.system, this.state.applications, this.state.ptc]
+      const anyReady = groups.some(group => group.phase === 'ready')
+      const allUnavailable = groups.every(group => group.phase === 'unavailable')
+      const reason = groups.find(group => group.reason !== undefined)?.reason
+      this.patch({
+        provider: anyReady
+          ? { phase: 'ready' }
+          : allUnavailable
+            ? { phase: 'unavailable', ...(reason === undefined ? {} : { reason }) }
+            : { phase: 'unknown', ...(reason === undefined ? {} : { reason }) },
+        busy: this.actionInFlight,
+        reading: false,
+      })
       // A background/post-effect readback updates current facts but can never
       // silently clear an explicit recovery admission. Only a USER Refresh that
       // settled an authority adequate for the SAME next decision clears it.
@@ -517,7 +481,6 @@ export class CuaAccessSettingsController {
     this.closed = true
     this.epoch++
     this.unsubscribeObservation()
-    this.unsubscribePlugins()
     this.listeners.clear()
   }
 
@@ -548,6 +511,7 @@ export class CuaAccessSettingsController {
     this.observedBasis = this.deps.cuaAccess.observation.readSnapshot()
     this.patch({
       epoch: this.epoch,
+      provider: { phase: 'unknown', reason: 'The Host observation basis changed; refresh to read the new generation.' },
       system: { phase: 'unknown', reason: 'The Host observation basis changed; refresh to read the new generation.' },
       applications: { phase: 'unknown', reason: 'The Host observation basis changed; refresh to read the new generation.' },
       ptc: { phase: 'unknown', reason: 'The Host observation basis changed; refresh to read the new generation.' },
@@ -557,46 +521,6 @@ export class CuaAccessSettingsController {
       busy: this.actionInFlight,
     })
     await this.refresh()
-  }
-
-  private async readBundle(epoch: number, sequence: number): Promise<CuaBundleState> {
-    try {
-      const snapshot = await this.deps.pluginManager.snapshot()
-      if (!this.current(epoch, sequence)) return this.state.bundle
-      const bundle = snapshot.bundles.find(candidate => candidate.name === CUA_BUNDLE_NAME)
-      if (bundle === undefined) {
-        return { phase: 'unknown', enabled: false, providerReady: false, reason: `the Host roster does not contain ${CUA_BUNDLE_NAME}` }
-      }
-      const error = bundle.error === undefined
-        ? undefined
-        : [bundle.error.code, bundle.error.diagnostic].filter(part => part !== undefined && part !== '').join(' — ')
-      const providerReady = bundle.enabled && bundle.availability !== 'missing' && error === undefined
-      if (!bundle.enabled) {
-        return {
-          phase: 'disabled', enabled: false, providerReady: false,
-          availability: bundle.availability,
-          ...(bundle.version === undefined ? {} : { version: bundle.version }),
-          ...(error === undefined ? {} : { error }),
-          reason: error ?? 'The Computer Use bundle is disabled in this profile.',
-        }
-      }
-      if (!providerReady) {
-        return {
-          phase: 'ready', enabled: true, providerReady: false,
-          availability: bundle.availability,
-          ...(bundle.version === undefined ? {} : { version: bundle.version }),
-          ...(error === undefined ? {} : { error }),
-          reason: error ?? 'The official CUA provider is not installed for this profile.',
-        }
-      }
-      return {
-        phase: 'ready', enabled: true, providerReady: true,
-        availability: bundle.availability,
-        ...(bundle.version === undefined ? {} : { version: bundle.version }),
-      }
-    } catch (error) {
-      return { phase: 'unknown', enabled: false, providerReady: false, reason: reasonOf(error) }
-    }
   }
 
   /**
@@ -650,6 +574,7 @@ export class CuaAccessSettingsController {
     this.readSequence += 1
     this.patch({
       epoch: this.epoch,
+      provider: { phase: 'unknown', reason: 'The Host CUA provider changed during the read; refresh again to read the new generation.' },
       system: { phase: 'unknown', reason: 'The Host CUA provider changed during the read; refresh again to read the new generation.' },
       applications: { phase: 'unknown', reason: 'The Host CUA provider changed during the read; refresh again to read the new generation.' },
       ptc: { phase: 'unknown', reason: 'The Host CUA provider changed during the read; refresh again to read the new generation.' },
@@ -810,8 +735,7 @@ export class CuaAccessSettingsController {
    *  unconfirmed action was about. One relevant authority is enough; a failed
    *  read never authorizes it. */
   private recoveryAuthorityReady(kind: CuaActionKind): boolean {
-    const bundle = this.state.bundle
-    if (bundle.phase !== 'ready' || !bundle.enabled || !bundle.providerReady) return false
+    if (this.state.provider.phase !== 'ready') return false
     switch (kind) {
       case 'request':
       case 'open': {

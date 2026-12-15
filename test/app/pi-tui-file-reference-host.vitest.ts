@@ -30,6 +30,7 @@ import {
 } from '../../src/app/host/features/file-reference.ts'
 import { DirectHostDiscoveryDriver } from '../../src/runtime/direct/file-completion/host-discovery.ts'
 import { testLifecycle, type TestLifecycle } from '../support/temp-lifecycle.ts'
+import { workspaceFilesStub } from '../support/workspace-files-stub.ts'
 
 const abort = new AbortController().signal
 
@@ -96,6 +97,7 @@ function hostDeps(
     official: () => options.officialAbsent === true ? undefined : official,
     fdPath: null,
     workspaces: () => registry,
+    workspaceFiles: () => workspaceFilesStub,
   }
 }
 
@@ -109,6 +111,10 @@ async function mountService(deps: PiTuiFileReferenceHostDeps, remoteInvocation?:
   onTestFinished(() => ctx.fiber.dispose())
   await ctx.plugin(TypertRegistry)
   if (remoteInvocation !== undefined) Object.defineProperty(ctx, 'invocation', { configurable: true, value: remoteInvocation })
+  // The Host service resolves the official `workspaceFiles` service from the
+  // Context (the production composition), not from the fixture deps directly.
+  const workspaceFilesBackend = deps.workspaceFiles?.()
+  if (workspaceFilesBackend !== undefined) ctx.provide('workspaceFiles', workspaceFilesBackend as never)
   const service = new PiTuiFileReferenceHostService(ctx, deps)
   return { service, ctx }
 }

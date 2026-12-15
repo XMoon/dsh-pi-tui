@@ -10,15 +10,15 @@
  * copy of either:
  *
  * 1. live session  → already-materialized values come from
- *    `sessionProjections.cachedSnapshot()` (in-memory, zero I/O); the preset prefers the agent's CURRENT composed
+ *    `sessionProjections.getProjections()` (in-memory, zero I/O); the preset prefers the agent's CURRENT composed
  *    roster entry (`agentPresets.composedPreset()`) — a deliberate
  *    live-only exception: the running Agent's actual composition is the
  *    authoritative effective preset even while it trails or leads the
  *    durable projection mid-switch — with the projection value as the
  *    fallback;
- * 2. cold + cache  → `sessionProjectionCache.cachedSnapshot(header, keys)`
- *    (a durable checkpoint read keyed by the `list()` header identity — no
- *    full-log fold);
+ * 2. cold + cache  → `sessionProjections.getProjectionsFromCache(header, keys,
+ *    { acceptLowerFormatVersion: true })` (a zero-I/O durable-state read keyed
+ *    by the `list()` header identity — no full-log fold);
  * 3. cold + miss   → leave the optional fields unknown. The picker must not
  *    activate a historical Session or synthesize a cold observation merely to
  *    fill a label.
@@ -47,8 +47,8 @@ export interface SessionListMetadataLike {
 /** The official live projection read surface (structural subset of
  * `sessionProjections` — the value table carries both keys). */
 export interface SessionProjectionReaderLike {
-  /** Read only already-materialized cells; never fold the live Session. */
-  cachedSnapshot(
+  /** Read only already-materialized cells for a live Session; never fold it. */
+  getProjections(
     session: Session,
     keys?: readonly ProjectionKey[],
   ): { readonly values?: {
@@ -56,25 +56,16 @@ export interface SessionProjectionReaderLike {
     readonly agentPreset?: string | null
     readonly sessionListMetadata?: SessionListMetadataLike
   } } | undefined
-}
-
-/** The zero-I/O projection-cache hint (structural subset of
- * `sessionProjectionCache`). The SessionHeader is the listing-side lifecycle
- * identity witness: the cache itself matches lifecycle identity (seeded and
- * unseeded alike), a row is possibly stale but never from an unrelated
- * lifecycle, and no log read or inherited cut is involved. */
-export interface SessionProjectionCacheLike {
-  cachedSnapshot(
-    meta: SessionHeader,
+  /** The zero-I/O cold read keyed by the listing-side header identity witness. */
+  getProjectionsFromCache(
+    header: SessionHeader,
     keys?: readonly ProjectionKey[],
+    options?: { readonly acceptLowerFormatVersion?: boolean },
   ): { readonly values?: {
     readonly title?: string | null
     readonly agentPreset?: string | null
     readonly sessionListMetadata?: SessionListMetadataLike
   } } | undefined
-  cachedPredecessorTitle?(
-    meta: SessionHeader,
-  ): { readonly values?: { readonly title?: string | null } } | undefined
 }
 
 /** The minimal Host context surface (structural — the services resolve from
@@ -103,14 +94,13 @@ export interface ProjectionBatchDeps {
  * inherited cut nor rejects seeded headers; a current-lifecycle block wins and
  * only its absence may consult the predecessor-title hint.
  */
-function safeCachedSnapshot(
-  cache: SessionProjectionCacheLike | undefined,
+function safeCachedProjection(
+  projections: SessionProjectionReaderLike | undefined,
   header: SessionHeader,
 ): { readonly values?: { readonly title?: string | null; readonly agentPreset?: string | null } } | undefined {
-  if (cache === undefined) return undefined
+  if (projections === undefined) return undefined
   try {
-    return cache.cachedSnapshot(header, ['title', 'agentPreset'])
-      ?? cache.cachedPredecessorTitle?.(header)
+    return projections.getProjectionsFromCache(header, ['title', 'agentPreset'], { acceptLowerFormatVersion: true })
   } catch {
     return undefined
   }
@@ -140,7 +130,7 @@ function liveProjection(
   let title: string | undefined
   if (projections !== undefined) {
     try {
-      const values = projections.cachedSnapshot(liveSession, ['title', 'agentPreset'])?.values
+      const values = projections.getProjections(liveSession, ['title', 'agentPreset'])?.values
       if (typeof values?.title === 'string') title = values.title
       if (preset === undefined && typeof values?.agentPreset === 'string') preset = values.agentPreset
     } catch {
@@ -170,7 +160,6 @@ export async function projectionBatch(
   signal?.throwIfAborted()
 
   const projections = deps.ctx.get('sessionProjections') as SessionProjectionReaderLike | undefined
-  const cache = deps.ctx.get('sessionProjectionCache') as SessionProjectionCacheLike | undefined
   // (1) Live rows: only the live branch may read live composed/cached values.
   // A live row with no cached title must never fall through to a cold cache
   // hint, which could expose stale persisted metadata.
@@ -196,7 +185,7 @@ export async function projectionBatch(
   // a cold cache miss does not trigger a historical observation or raw-log read.
   for (const row of coldRows) {
     const header = deps.headerOf(row.id)
-    const cached = header === undefined ? undefined : safeCachedSnapshot(cache, header)
+    const cached = header === undefined ? undefined : safeCachedProjection(projections, header)
     if (cached === undefined) continue
     const values = cached.values ?? {}
     if (typeof values.title === 'string') {

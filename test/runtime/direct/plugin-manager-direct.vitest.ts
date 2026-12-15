@@ -241,10 +241,10 @@ test('the rc.1 default-listing, update capability and platform refusal survive t
   const port = new DirectPluginManagerPort(host(fakeService({
     listBundles: async () => [
       {
-        name: '@deepseek-ai/dsh-cua-bundle',
+        name: '@fixture/platform-limited-bundle',
         official: true,
         availability: 'missing',
-        installTarget: { spec: '@deepseek-ai/dsh-cua-bundle@0.2.2-rc.1', version: '0.2.2-rc.1' },
+        installTarget: { spec: '@fixture/platform-limited-bundle@0.2.2-rc.1', version: '0.2.2-rc.1' },
         listedByDefault: false,
         enabled: false,
         installed: false,
@@ -291,7 +291,7 @@ test('the rc.1 default-listing, update capability and platform refusal survive t
     code: 'unsupported-platform',
     diagnostic: 'This package supports darwin only.',
   })
-  assert.equal(platformRefused.installTarget?.spec, '@deepseek-ai/dsh-cua-bundle@0.2.2-rc.1')
+  assert.equal(platformRefused.installTarget?.spec, '@fixture/platform-limited-bundle@0.2.2-rc.1')
   // An ABSENT Host decision is never masked with a fabricated default.
   assert.equal('listedByDefault' in snapshot.bundles[1]!, false)
   assert.equal('update' in snapshot.bundles[1]!, false, 'a shipped bundle declares no update source unless the Host says so')

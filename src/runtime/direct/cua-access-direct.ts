@@ -2,7 +2,7 @@
  * The Direct CUA access adapter (PR-5 / MAC-09 v2).
  *
  * It resolves the official `cuaAccess` Host service from the running Host
- * Context on EVERY call: the Computer Use bundle can be enabled or disabled
+ * Context on EVERY call: the Computer Use provider can be enabled or disabled
  * after the TUI started, so capturing the service once would pin a stale
  * generation (or a false unavailable). An absent service is a definite
  * {@link CuaAccessUnavailableError}, never a fake macOS denial.
@@ -44,7 +44,7 @@ interface CuaAccessServiceLike {
 }
 
 /** The one statement of the Direct unavailability (presentation reads it). */
-export const DIRECT_CUA_ACCESS_REASON = 'The official Computer Use bundle is not loaded on this Host.'
+export const DIRECT_CUA_ACCESS_REASON = 'The official Computer Use provider is not loaded on this Host.'
 
 /** Forward the official Host service; resolve it lazily per call. */
 export class DirectCuaAccessPort implements CuaAccessPort {

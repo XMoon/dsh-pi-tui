@@ -15,7 +15,7 @@ import { readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { test } from 'vitest'
 import { parse as parseYaml } from 'yaml'
-import type { Context } from '@deepseek-ai/cordis'
+import { symbols, type Context } from '@deepseek-ai/cordis'
 import { HOST_ONLY_PATCH } from '../../src/app/remote-process/local-host-entry.ts'
 import {
   assertHostOnlyComposition,
@@ -201,10 +201,10 @@ function assertDirectoryBrowseComposition(
   }
 }
 
-/** The thirteen Host execution rows whose lifetime must not depend on the
+/** The twelve Host execution rows whose lifetime must not depend on the
  *  mutable `tuiStartup` provider: `webserver` / `workspace-files` /
  *  `workspace-controller` / `directory-picker` / `split-host-session-stats` are
- *  the five existing bundle rows overridden in place, the other eight are the
+ *  the five existing bundle rows overridden in place, the other seven are the
  *  Host-only inserted rows. The rc.2 official `deepseek-account` owner is a
  *  BASE row (not an overlay row): the overlay must not mount a second account
  *  controller. */
@@ -221,7 +221,6 @@ const HOST_EXECUTION_INJECT: ReadonlyArray<{ id: string; inject: readonly string
   },
   { id: 'split-host-settings-controller', inject: ['typert'] },
   { id: 'split-host-session-log-download', inject: ['commands', 'connection'] },
-  { id: 'split-host-cordis-inspect-providers', inject: ['cordisInspect', 'tools'] },
 ]
 
 /**
@@ -269,7 +268,7 @@ const FOUNDATION_ROWS: ReadonlyArray<{ owner: string; id: string; name: string }
   { owner: 'sessionController', id: 'split-host-session-controller', name: '@deepseek-ai/dsh-api-session-controller' },
   { owner: 'settingsController', id: 'split-host-settings-controller', name: '@deepseek-ai/dsh-api-settings-controller' },
   { owner: 'sessionLogExport', id: 'split-host-session-log-download', name: '@deepseek-ai/dsh-session-log-export' },
-  { owner: 'cordisInspectProviders', id: 'split-host-cordis-inspect-providers', name: '@deepseek-ai/dsh-tool-cordis/host' },
+  { owner: 'cordisHostRunner', id: 'cordis-host-runner', name: '@deepseek-ai/dsh-cordis-host-runner' },
   { owner: 'piTuiHostRuntimeConfig', id: 'split-host-pi-tui-runtime', name: '@xmoon76/dsh-pi-tui/host-runtime' },
 ]
 
@@ -316,13 +315,21 @@ test('the Host-only overlay declares the official Host service rows and only ENA
   for (const id of ['tui-app', 'pi-tui-extension-host', 'pi-tui-builtins']) {
     assert.equal(row(id).disabled, true, `${id} must stay disabled`)
   }
-  // The two B1 rows, seven official service rows and the enable-only runtime row.
-  assert.equal(OVERLAY_ROWS.filter(candidate => candidate.id.startsWith('split-host-')).length, 10,
-    'the overlay must own the two B1 rows, seven official Host service rows and the enable-only runtime row')
+  // The two B1 rows, six official service rows and the enable-only runtime row.
+  assert.equal(OVERLAY_ROWS.filter(candidate => candidate.id.startsWith('split-host-')).length, 9,
+    'the overlay must own the two B1 rows, six official Host service rows and the enable-only runtime row')
   for (const { id, name } of FOUNDATION_ROWS) {
-    if (id === 'split-host-pi-tui-runtime' || id === 'split-host-session-stats') continue
+    if (id === 'split-host-pi-tui-runtime' || id === 'split-host-session-stats' || id === 'cordis-host-runner') continue
     assert.equal(row(id).name, name)
   }
+  const runnerBundle = BUNDLE_ROWS.filter(candidate => candidate.id === 'cordis-host-runner')
+  assert.equal(runnerBundle.length, 1, 'the bundle must own the official Cordis Host runner row')
+  assert.equal(runnerBundle[0].name, '@deepseek-ai/dsh-cordis-host-runner')
+  const authBundle = BUNDLE_ROWS.filter(candidate => candidate.id === 'authentication-token')
+  assert.equal(authBundle.length, 1, 'the bundle must own the official token authentication row')
+  assert.equal(authBundle[0].name, '@deepseek-ai/dsh-host-authentication-token')
+  assert.deepEqual(authBundle[0].inject, ['tuiStartup'])
+  assert.deepEqual(row('authentication-token'), { id: 'authentication-token', inject: [] })
   // PR2: the official whole-log stats row is now the BUNDLE's single
   // declaration; the Host-only overlay only retunes its inject and must not
   // re-declare (or duplicate) the package.
@@ -352,7 +359,12 @@ test('the Host-only overlay declares the official Host service rows and only ENA
     'the command-line overlay must never declare the Host Runtime row')
   assert.equal(OVERLAY_ROWS.some(candidate => /file-reference-host|terminal-progress-host/u.test(candidate.name ?? '')),
     false, 'the private features must not be independent Loader rows')
-  assert.deepEqual(row('split-host-session-controller').config, { nativeOpen: false })
+  assert.equal(row('split-host-session-controller').config, undefined,
+    'DSH 0.3.0 moved nativeOpen out of the Session Controller config')
+  const workspaceFiles = BUNDLE_ROWS.filter(candidate => candidate.id === 'workspace-files')
+  assert.equal(workspaceFiles.length, 1, 'the bundle must own exactly one workspace-files row')
+  assert.deepEqual(workspaceFiles[0].config, { nativeOpen: false },
+    'the workspace-files row keeps the Host from opening a native surface for a Remote client')
   // The exact thirteen-row dependency contract, including the four in-place overrides.
   assertHostExecutionInject(OVERLAY_ENTRIES)
 })
@@ -1059,7 +1071,7 @@ function hostContext(rows: FixtureRow[], overrides: Record<string, unknown> = {}
   // The official process-global inspect registry: the readiness audit reads its
   // live provider directory, not the row name alone.
   services.set('cordisInspect', {
-    list: () => ['Service', 'Event', 'Config', 'Tool'].map(id => ({ platform: 'host', id })),
+    list: () => ['Service', 'Event', 'Config', 'Runtime', 'Tool'].map(id => ({ platform: 'host', id })),
   })
   services.set('webServer', {
     host: '127.0.0.1',
@@ -1102,7 +1114,7 @@ function hostContext(rows: FixtureRow[], overrides: Record<string, unknown> = {}
     reflect: { get: (name: string) => services.get(name) },
     loader: { entries: () => rows, await: async () => undefined },
     fiber: rootFiber,
-    root: { fiber: rootFiber, registry },
+    [symbols.root]: { fiber: rootFiber, registry },
     __defaultRootOwner: { fiber: ownerFiber, plugin: ownerPlugin } as RootRuntimeOwnerFacts,
   }
   return ctx as unknown as Context
@@ -1120,17 +1132,17 @@ function collectStatus(
   return collectHostEntryStatus(ctx, identity, rootOwner)
 }
 
-test('the Host Cordis inspect registry must expose the four Host providers exactly once', () => {
-  const providerRow = FOUNDATION_ROWS.find(row => row.owner === 'cordisInspectProviders')
+test('the Host Cordis inspect registry must expose the five Host providers exactly once', () => {
+  const providerRow = FOUNDATION_ROWS.find(row => row.owner === 'cordisHostRunner')
   assert.ok(providerRow !== undefined, 'the inspect provider owner row must be part of the foundation rows')
   // Positive control: the row is ACTIVE and the live registry publishes all
-  // four first-party Host providers exactly once.
+  // five first-party Host providers exactly once.
   const status = collectStatus(hostContext(baselineRows()), { profile: 'pi-tui' })
-  assert.deepEqual(status.ownerEntries.cordisInspectProviders, ['split-host-cordis-inspect-providers'])
+  assert.deepEqual(status.ownerEntries.cordisHostRunner, ['cordis-host-runner'])
   // A missing provider is not a degraded Ready.
   assert.throws(
     () => collectStatus(hostContext(baselineRows(), {
-      cordisInspect: { list: () => ['Service', 'Event', 'Config'].map(id => ({ platform: 'host', id })) },
+      cordisInspect: { list: () => ['Service', 'Event', 'Config', 'Runtime'].map(id => ({ platform: 'host', id })) },
     }), { profile: 'pi-tui' }),
     /expected exactly one "Tool" Host Cordis inspect provider, found 0/u,
   )
@@ -1141,8 +1153,8 @@ test('the Host Cordis inspect registry must expose the four Host providers exact
       cordisInspect: {
         list: () => [
           { platform: 'host', id: 'Service' }, { platform: 'host', id: 'Event' },
-          { platform: 'host', id: 'Config' }, { platform: 'host', id: 'Tool' },
-          { platform: 'host', id: 'Tool' },
+          { platform: 'host', id: 'Config' }, { platform: 'host', id: 'Runtime' },
+          { platform: 'host', id: 'Tool' }, { platform: 'host', id: 'Tool' },
         ],
       },
     }), { profile: 'pi-tui' }),
@@ -1156,7 +1168,9 @@ test('the Host Cordis inspect registry must expose the four Host providers exact
   // Client-plane providers do not satisfy the Host requirement.
   assert.throws(
     () => collectStatus(hostContext(baselineRows(), {
-      cordisInspect: { list: () => ['Service', 'Event', 'Config', 'Tool'].map(id => ({ platform: 'client', id })) },
+      cordisInspect: {
+        list: () => ['Service', 'Event', 'Config', 'Runtime', 'Tool'].map(id => ({ platform: 'client', id })),
+      },
     }), { profile: 'pi-tui' }),
     /expected exactly one "Service" Host Cordis inspect provider, found 0/u,
   )
@@ -1475,7 +1489,7 @@ test('root runtime owner verification rejects missing, inactive, wrong-parent, u
     () => verifyRootRuntimeOwner(ctx, { ...validOwner, fiber: { ...validOwner.fiber, state: 1 } }),
     /not active/u,
   )
-  const rootFiber = (ctx as unknown as { readonly root: { readonly fiber: RootRuntimeOwnerFacts['fiber'] } }).root.fiber
+  const rootFiber = (ctx as unknown as { readonly [symbols.root]: { readonly fiber: RootRuntimeOwnerFacts['fiber'] } })[symbols.root].fiber
   assert.throws(
     () => verifyRootRuntimeOwner(ctx, { ...validOwner, fiber: { ...rootFiber, state: 2 } as unknown as RootRuntimeOwnerFacts['fiber'] }),
     /direct child|root fiber itself/u,
@@ -1492,8 +1506,8 @@ test('root runtime owner verification rejects missing, inactive, wrong-parent, u
   const dupCtx = hostContext(baselineRows())
   const dupOwner = defaultRootOwnerOf(dupCtx)
   const dupRegistry = (dupCtx as unknown as {
-    readonly root: { readonly registry: Map<unknown, { callback: unknown; fibers: unknown[] }> }
-  }).root.registry
+    readonly [symbols.root]: { readonly registry: Map<unknown, { callback: unknown; fibers: unknown[] }> }
+  })[symbols.root].registry
   dupRegistry.set(dupOwner.plugin, {
     callback: (dupOwner.plugin as { apply: unknown }).apply,
     fibers: [dupOwner.fiber, { state: 2, uid: 100, parent: dupOwner.fiber.parent }],

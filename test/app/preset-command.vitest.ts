@@ -13,8 +13,9 @@ import { type TuiCommandRunner, type TuiSettingsLike } from '../../src/commands.
 import type { PresetCatalog } from '../../src/runtime/catalog-port.ts'
 import { afterEach, test } from 'vitest'
 import { randomUUID } from 'node:crypto'
-import { mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { testLifecycle } from '../support/temp-lifecycle.ts'
 import {
   executeHostCommandSubmission,
   type HostCommandSubmissionDeps,
@@ -114,14 +115,15 @@ test('/preset with no session opens the Catalog and creates nothing', async () =
   // The OWNER-frozen Catalog: identity, Built-in -> Custom groups, complete
   // `name (id)` labels, the selected row's short detail and the ONE action bar.
   assert.ok(view.includes('Agent presets'), `Catalog identity missing:\n${view}`)
-  assert.ok(view.includes('Built-in · 4'), `Built-in group missing:\n${view}`)
+  assert.ok(view.includes('Built-in · 5'), `Built-in group missing:\n${view}`)
   assert.ok(view.includes('Custom · 1'), `Custom group missing:\n${view}`)
   assert.ok(view.includes('Standard mode (standard)'), `roster row missing:\n${view}`)
-  assert.ok(view.includes('PTC mode (ptc)') && view.includes('Minimal mode (minimal)')
-    && view.includes('Creator mode (cordis)'), `roster rows missing:\n${view}`)
+  assert.ok(view.includes('Chat mode (chat)') && view.includes('PTC mode (ptc)')
+    && view.includes('Minimal mode (minimal)') && view.includes('Creator mode (cordis)'),
+  `roster rows missing:\n${view}`)
   assert.ok(view.includes('My reviewer (reviewer)'), `custom roster row missing:\n${view}`)
   assert.ok(!view.includes('标准模式') && !view.includes('PTC 模式'), `Chinese preset name leaked:\n${view}`)
-  assert.ok(view.includes('Full coding agent with file editing'), `selected row detail missing:\n${view}`)
+  assert.ok(view.includes('Work with code, files, and information'), `selected row detail missing:\n${view}`)
   assert.ok(view.includes('[default]'), `the committed default chip missing:\n${view}`)
   assert.ok(view.includes('Use next') && view.includes('Set default') && view.includes('Close [Esc]'),
     `the ONE action bar missing:\n${view}`)
@@ -666,8 +668,11 @@ test('/reload restores Auto from a live manual override and an old sample cannot
   t.app.stop()
 })
 
-test('/reload custom file theme applies without touching plugin health', async () => {
+test('/reload custom file theme applies without touching plugin health', async (t) => {
   const name = `reload-custom-${randomUUID()}`
+  const previousHome = process.env.HOME
+  const home = testLifecycle({ after: t.onTestFinished }).tempDir('dsh-pi-tui-preset-theme-')
+  process.env.HOME = home
   const file = join(customThemesDir(), `${name}.json`)
   mkdirSync(customThemesDir(), { recursive: true })
   writeFileSync(file, JSON.stringify({ name, colors: { primary: '#123456' } }))
@@ -686,12 +691,16 @@ test('/reload custom file theme applies without touching plugin health', async (
     assert.deepEqual(recorded, [], 'custom-file success must not record plugin health')
     t.app.stop()
   } finally {
-    rmSync(file, { force: true })
+    if (previousHome === undefined) delete process.env.HOME
+    else process.env.HOME = previousHome
   }
 })
 
-test('/reload custom file theme failure does not record plugin health', async () => {
+test('/reload custom file theme failure does not record plugin health', async (t) => {
   const name = `reload-custom-failing-${randomUUID()}`
+  const previousHome = process.env.HOME
+  const home = testLifecycle({ after: t.onTestFinished }).tempDir('dsh-pi-tui-preset-theme-fail-')
+  process.env.HOME = home
   const file = join(customThemesDir(), `${name}.json`)
   mkdirSync(customThemesDir(), { recursive: true })
   writeFileSync(file, JSON.stringify({ name, colors: { primary: '#123456' } }))
@@ -708,7 +717,8 @@ test('/reload custom file theme failure does not record plugin health', async ()
     assert.deepEqual(recorded, [], 'custom-file failure must not create plugin health')
     t.app.stop()
   } finally {
-    rmSync(file, { force: true })
+    if (previousHome === undefined) delete process.env.HOME
+    else process.env.HOME = previousHome
   }
 })
 

@@ -128,9 +128,7 @@ test('the REAL Direct child follow-up persists the Client-sampled zone on the ch
   // The runtime's cold-child read (the continuation path) requires the official
   // Session query engine, exactly as the shipped Host composition mounts it.
   const { SqliteSessionQueryEngine } = await import('@deepseek-ai/dsh-session-query-sqlite')
-  await ctx.inject(SqliteSessionQueryEngine.inject, queryCtx => {
-    new SqliteSessionQueryEngine(queryCtx, { path: ':memory:', openAt: 'first-search' } as never)
-  })
+  await ctx.plugin(SqliteSessionQueryEngine, { path: ':memory:', openAt: 'first-search' })
   await ctx.plugin(SubagentRuntime)
   await ctx.plugin(SubagentSpawn, { providerName: 'spawn' })
   ctx.llm.registerAdapter(['zone'], new FinishAdapter())
@@ -205,9 +203,10 @@ test('the REAL Direct child follow-up persists the Client-sampled zone on the ch
     rpcId: 'string',
     clientTimeZone: 'Asia/Shanghai',
   }, 'the child source must carry the official human provenance plus the Client-sampled request zone')
-  // The official rc.2 runtime appends its delegation guidance to the INITIAL
-  // child prompt; the TUI-originated text itself stays byte-identical.
-  const initial = userMessages(events).find(message => textOf(message).startsWith('child initial prompt'))
+  // The official 0.3.0 runtime wraps the INITIAL child prompt in an
+  // agent-message relay with its delegation guidance; the TUI-originated text
+  // itself stays verbatim inside the envelope.
+  const initial = userMessages(events).find(message => textOf(message).includes('child initial prompt'))
   assert.ok(initial !== undefined, 'the child log must carry the initial delegated prompt')
   assert.equal(userMessages(events).filter(message => textOf(message) === 'child follow up').length, 1,
     'the follow-up lands on the child exactly once (no double delivery)')

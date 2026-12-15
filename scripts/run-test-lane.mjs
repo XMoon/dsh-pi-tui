@@ -21,23 +21,42 @@ const AMBIENT_TERMINAL_ENV = Object.freeze([
   'KITTY_WINDOW_ID', 'KITTY_PID',
   'ZELLIJ', 'ZELLIJ_PANE_ID', 'ZELLIJ_SESSION_NAME', '_ZL_MATCH_MODE',
   'TMUX', 'TMUX_PANE', 'STY',
+  // iTerm2 is an image-capable terminal to the vendored capability detector;
+  // its session shell variables must not turn a SIXEL fixture's static
+  // admission into iTerm2 inline images.
+  'ITERM_SESSION_ID', 'ITERM_PROFILE', 'LC_TERMINAL', 'LC_TERMINAL_VERSION',
+  'TERM_SESSION_ID', 'TERM_FEATURES',
   'TERN_ACP', 'TERN_BLOB_DIR', 'TERN_COMPLETE', 'TERN_IDENTITY', 'TERN_LENSES',
   'TERN_PANE', 'TERN_PANE_SOCKET', 'TERN_WINDOW_SOCKET',
+  'GHOSTTY_RESOURCES_DIR', 'WT_SESSION', 'WEZTERM_PANE', 'WARP_SESSION_ID',
+  'WARP_TERMINAL_SESSION_UUID', 'ORCA_IMAGE_PROTOCOL', 'TERMINAL_EMULATOR',
   'PI_IMAGE_PROTOCOL', 'PI_TUI_TMUX_KITTY_IMAGES', 'PI_TUI_TMUX_KITTY_PLACEHOLDERS',
+  // An enclosing terminal's reported background colour must not decide the
+  // dark/light default a test observes.
+  'COLORFGBG',
 ])
 
 /**
- * An ambient global module path (for example a mise-managed DSH rc.5 store)
- * must not make fixture `createRequire`/`require.resolve` calls select a
- * different DSH family than this checkout's locked rc.4 graph. Tests that need
+ * An ambient global module path (for example a mise-managed DSH store) must
+ * not make fixture `createRequire`/`require.resolve` calls select a different
+ * DSH family than this checkout's locked 0.3.0 graph. Tests that need
  * a module set it explicitly; the lane child never inherits a global path.
  */
 const AMBIENT_MODULE_ENV = Object.freeze(['NODE_PATH'])
 
+/**
+ * Ambient Split-process surface mode describes the developer's enclosing DSH
+ * Client, not the test fixture. `dshVersion()` treats `surface` mode as the
+ * Split Client branch and ignores the launcher argv the Direct-path tests
+ * fabricate. Tests that exercise the Split surface set this explicitly. The
+ * DSH anchor stays: native-process identity resolves Koffi from it on macOS.
+ */
+const AMBIENT_DSH_SESSION_ENV = Object.freeze(['SPLIT_PROCESS_CLIENT_MODE'])
+
 /** The lane child environment without the developer's terminal identity or global module paths. */
 export function sanitizeTestEnvironment(env = process.env) {
   const sanitized = { ...env }
-  for (const name of [...AMBIENT_TERMINAL_ENV, ...AMBIENT_MODULE_ENV]) delete sanitized[name]
+  for (const name of [...AMBIENT_TERMINAL_ENV, ...AMBIENT_MODULE_ENV, ...AMBIENT_DSH_SESSION_ENV]) delete sanitized[name]
   return sanitized
 }
 

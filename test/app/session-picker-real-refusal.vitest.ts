@@ -32,6 +32,7 @@ import { join } from 'node:path'
 import { zstdCompressSync } from 'node:zlib'
 import { Context } from '@deepseek-ai/cordis'
 import { SessionId, SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
+import { MessageId } from '@deepseek-ai/dsh-llm'
 import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
 import * as JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
 import { SqliteSessionQueryEngine } from '@deepseek-ai/dsh-session-query-sqlite'
@@ -155,7 +156,7 @@ for (const { columns, rows, cardVisible } of SIZES) test(`the REAL Session Works
       readonly cwd: string
       readonly isSeeded: boolean
       readonly delegationDepth: number
-    }): Promise<{ flush(): Promise<void>; close(): Promise<void> }>
+    }): Promise<{ append(events: readonly unknown[]): Promise<void>; flush(): Promise<void>; close(): Promise<void> }>
   }
   for (const [index, id] of [READABLE, REFUSED, NEWER].entries()) {
     const handle = await persistence.create({
@@ -166,6 +167,25 @@ for (const { columns, rows, cardVisible } of SIZES) test(`the REAL Session Works
       isSeeded: false,
       delegationDepth: 0,
     })
+    // DSH 0.3.0 hides blank Sessions from the ordinary Browse roster; a durable
+    // user message makes the readable artifact non-blank so it lists.
+    if (id === READABLE) {
+      await handle.append([
+        { type: 'turn/start', seq: 0, time: 1_700_000_000_000, data: { turn: 1 } },
+        {
+          type: 'user/message',
+          seq: 1,
+          time: 1_700_000_000_000,
+          surfaceOp: 'append',
+          data: {
+            id: MessageId('readable-user-message'),
+            role: 'user',
+            content: [{ type: 'text', text: 'readable session prompt' }],
+            source: { kind: 'user' },
+          },
+        },
+      ])
+    }
     await handle.flush()
     await handle.close()
   }
@@ -197,9 +217,7 @@ for (const { columns, rows, cardVisible } of SIZES) test(`the REAL Session Works
   life.defer(() => disposeContext(context))
   await mountAgentLoopTestDependencies(context, { workingDirectory: true })
   await context.plugin(JsonlSessionPersistence, { root })
-  await context.inject(SqliteSessionQueryEngine.inject, queryCtx => {
-    new SqliteSessionQueryEngine(queryCtx, { path: ':memory:', openAt: 'first-search' })
-  })
+  await context.plugin(SqliteSessionQueryEngine, { path: ':memory:', openAt: 'first-search' })
   context.provide('appExit', () => {})
   context.provide(TUI_STARTUP_SERVICE, { sessionId: String(READABLE), shippedPresetRoot: home } as never)
   // The PERIPHERAL registries (command registry + default model) are stand-ins:

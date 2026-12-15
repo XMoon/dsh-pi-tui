@@ -251,7 +251,7 @@ test('the REAL PTC executor emits an image-bearing same-turn Context that the pr
   const ptcMessages = events.filter((event): event is Extract<SessionEvent, { type: 'user/message' }> =>
     event.type === 'user/message'
     && (event.data.source as { kind?: string }).kind === 'ptc-mode')
-  assert.equal(ptcMessages.length, 1, 'the real PTC executor deferred one image Context')
+  assert.equal(ptcMessages.length, 1, 'the real PTC executor deferred one image Context: ' + JSON.stringify(events.filter(e => e.type === 'tool/call' || e.type === 'tool/result').map(e => e.data)))
   const message = ptcMessages[0]!.data
   const blocks = message.content as readonly { type: string }[]
   assert.equal(blocks.some(block => block.type === 'image'), true, 'the deferred Context carries the real image block')

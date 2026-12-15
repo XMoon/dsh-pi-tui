@@ -24,7 +24,8 @@ import { MentionProvider } from '../../src/tui/interaction/autocomplete/provider
 import type { HostFileScope } from '../../src/runtime/host-file-port.ts'
 
 /** The official workspace-scope fixture: a registry that resolves the id to
- *  the fixture root (the Direct adapter's ONLY root authority). */
+ *  the fixture root (the Direct adapter's ONLY root authority) plus the
+ *  official workspace search backend the sessionless `@` surface consumes. */
 function workspacePort(root: string): DirectHostFilePort {
   return new DirectHostFilePort(() => undefined, null, {
     get: (name: string) => name === 'workspaceRegistry'
@@ -33,7 +34,7 @@ function workspacePort(root: string): DirectHostFilePort {
           list: () => [],
           get: (id: string) => id === root ? { path: root } : undefined,
         }
-      : undefined,
+      : name === 'workspaceFiles' ? workspaceFilesStub : undefined,
   })
 }
 
@@ -50,7 +51,7 @@ function workspacePortFor(roots: readonly string[]): DirectHostFilePort {
           list: () => [],
           get: (id: string) => roots.includes(id) ? { path: id } : undefined,
         }
-      : undefined,
+      : name === 'workspaceFiles' ? workspaceFilesStub : undefined,
   })
 }
 
@@ -65,6 +66,7 @@ const SESSION_SCOPE: HostFileScope = { kind: 'session', sessionId: 'session-live
 import { DirectHostFilePort, resolveFdPath } from '../../src/runtime/direct/host-file-direct.ts'
 import { DirectHostDiscoveryDriver } from '../../src/runtime/direct/file-completion/host-discovery.ts'
 import { testLifecycle, type TestLifecycle } from '../support/temp-lifecycle.ts'
+import { workspaceFilesStub } from '../support/workspace-files-stub.ts'
 
 /** Re-vendor lifecycle follow-up P3: every TuiApp started in this file is
  * disposed after each test — the process slot (the vendored fork
@@ -397,8 +399,10 @@ test('matrix: the OFFICIAL workspace listing never offers a symlinked directory'
   symlinkSync('real', link)
   const provider = new MentionProvider([], root, workspacePort(root), undefined, workspaceScope(root))
   const result = await provider.getSuggestions(['@lin'], 0, '@lin'.length, { signal: abort })
-  assert.ok(result !== null)
-  assert.ok(!result.items.some(item => item.value.startsWith('@linkdir')),
+  // The official workspace search lists neither a symlinked directory nor a
+  // symlink-only match, so this query has no candidate at all — never a
+  // fallback row inventing the link.
+  assert.equal(result, null,
     'the official discovery classifies the symlink as neither a file nor a directory candidate')
   // The Session explicit scope still follows the link the user names.
   const sessionProvider = new MentionProvider([], root, sessionPort(root), undefined, SESSION_SCOPE)

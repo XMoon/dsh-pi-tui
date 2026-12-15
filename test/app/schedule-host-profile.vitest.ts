@@ -20,6 +20,7 @@
  */
 
 import assert from 'node:assert/strict'
+import { createLiveSession } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { existsSync, mkdirSync, readdirSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -156,7 +157,7 @@ async function bootHost(root: string, mode: 'headless' | 'direct' | 'split' = 'h
         cwd: workRoot,
         home,
         startedBundles: profile.layers.map(layer => layer.packageName),
-        overlays: [],
+        overlayPaths: [],
         telemetryDisabledEnv: undefined,
       })
       hostCtx.provide('cmdlineArgs', { get: () => [] })
@@ -343,7 +344,7 @@ for (const mode of ['direct', 'split'] as const) {
     assert.equal([...loader.entries()].filter(entry => entry.options?.id === 'split-host-session-stats').length, 1,
       `the ${mode} composition must activate exactly ONE official stats unit`)
 
-    const session = host.ctx.sessions.create(SessionId('direct-stats-proof'), { meta: { cwd: host.workRoot } })
+    const session = await createLiveSession(host.ctx, { id: SessionId('direct-stats-proof'), ...({ meta: { cwd: host.workRoot } }) })
     session.append('turn/start', { turn: 1 })
     session.append('step/start', { turn: 1, step: 1 })
     session.append('assistant/message', {

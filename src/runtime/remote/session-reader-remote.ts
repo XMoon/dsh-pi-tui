@@ -68,7 +68,7 @@ export interface RemoteSessionListRow {
   readonly displayTitle?: string
   readonly cwd?: string
   readonly parentId?: string
-  readonly origin?: 'subagent'
+  readonly origin?: 'subagent' | 'side' | 'rewind'
   readonly running: boolean
   readonly updatedAt: number
   readonly projectionValues?: RemoteProjectionValues

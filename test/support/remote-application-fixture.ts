@@ -219,7 +219,7 @@ function mountPluginManagerProfile(
       cwd: workRoot,
       home: workRoot,
       startedBundles: [],
-      overlays: [],
+      overlayPaths: [],
       telemetryDisabledEnv: undefined,
     },
     fixture: {
@@ -490,9 +490,7 @@ export async function createRemoteApplicationHostFixture(
       await ctx.plugin(AgentPresetRegistry, { default: presetId })
       await ctx.get('agentPresets')!.register({ id: presetId, name: `preset ${presetId}`, plugins: options.presetPlugins ?? [] })
     }
-    await ctx.inject(SqliteSessionQueryEngine.inject, queryCtx => {
-      new SqliteSessionQueryEngine(queryCtx, { path: ':memory:', openAt: 'first-search' })
-    })
+    await ctx.plugin(SqliteSessionQueryEngine, { path: ':memory:', openAt: 'first-search' })
     await ctx.plugin(LocalFileSystem)
     // The OFFICIAL Host file service (the bundle's `workspace-files` row) — a
     // Remote-composition prerequisite, mounted exactly once. The F8 H07

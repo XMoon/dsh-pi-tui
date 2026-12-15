@@ -86,18 +86,20 @@ export async function mountHostSectionsPlane(
   symlinkSync(bundleDir, join(profileDir, 'node_modules', BUNDLE), 'dir')
   const userRows = Object.entries(initial.user ?? {}).map(([id, config]) => ({ id, config }))
   writeFileSync(patchPath, `${JSON.stringify(userRows)}\n`)
+  const rootConfigPath = join(profileDir, 'cordis.yml')
+  writeFileSync(rootConfigPath, '[]\n')
   const homeDir = join(workRoot, 'home')
   mkdirSync(homeDir)
   const profileContext = {
     name: PROFILE_NAME, dir: profileDir, patchPath, installAnchor: anchor,
-    cwd: workRoot, home: homeDir, startedBundles: [], overlays: [],
+    cwd: workRoot, home: homeDir, startedBundles: [], overlayPaths: [],
     telemetryDisabledEnv: undefined,
   }
   ctx.provide('profileContext', profileContext as never)
   await ctx.plugin(ConfigEditor)
   await ctx.plugin(SettingsForms)
   const composed = readProfilePatches('dsh', profileContext)
-  await mountRootInclude(ctx, patchPath, composed, pathToFileURL(anchor).href, 'dsh')
+  await mountRootInclude(ctx, rootConfigPath, composed, pathToFileURL(anchor).href, 'dsh')
   await ctx.loader.await()
   return {
     patchPath, profileDir,

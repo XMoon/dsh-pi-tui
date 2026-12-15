@@ -32,7 +32,7 @@ export interface SubagentSectionInitial extends Selection {
   readonly limits?: Limits
   readonly userSelection?: Partial<Selection>
   readonly userLimits?: Partial<Limits>
-  readonly homeLimits?: Partial<Limits>
+  readonly overlayLimits?: Partial<Limits>
 }
 
 export interface SubagentSectionPlane {
@@ -84,19 +84,24 @@ export async function mountSubagentSectionPlane(
   writeFileSync(patchPath, `${JSON.stringify(user)}\n`)
   const homeDir = join(workRoot, 'home')
   mkdirSync(homeDir)
-  if (initial.homeLimits !== undefined) {
-    writeFileSync(join(homeDir, 'cordis.patch.yml'), `${JSON.stringify([{ id: 'subagent', config: initial.homeLimits }])}\n`)
+  const overlayPaths: string[] = []
+  if (initial.overlayLimits !== undefined) {
+    const overlayPath = join(workRoot, 'overlay.patch.yml')
+    writeFileSync(overlayPath, `${JSON.stringify([{ id: 'subagent', config: initial.overlayLimits }])}\n`)
+    overlayPaths.push(overlayPath)
   }
   const profileContext = {
     name: PROFILE_NAME, dir: profileDir, patchPath, installAnchor: anchor,
-    cwd: workRoot, home: homeDir, startedBundles: [], overlays: [],
+    cwd: workRoot, home: homeDir, startedBundles: [], overlayPaths,
     telemetryDisabledEnv: undefined,
   }
   ctx.provide('profileContext', profileContext as never)
   await ctx.plugin(ConfigEditor)
   await ctx.plugin(SettingsForms)
+  const rootConfigPath = join(profileDir, 'cordis.yml')
+  writeFileSync(rootConfigPath, '[]\n')
   const composed = readProfilePatches('dsh', profileContext)
-  await mountRootInclude(ctx, patchPath, composed, pathToFileURL(anchor).href, 'dsh')
+  await mountRootInclude(ctx, rootConfigPath, composed, pathToFileURL(anchor).href, 'dsh')
   await ctx.loader.await()
   return {
     patchPath, profileDir,

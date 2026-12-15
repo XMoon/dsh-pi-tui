@@ -116,7 +116,6 @@
   "runtime/direct/session-direct.ts": [
     "agentPresets",
     "import:dsh-session",
-    "sessionProjectionCache",
     "sessionProjections",
     "sessionQuery"
   ],
@@ -145,7 +144,6 @@
   ],
   "runtime/direct/session-projection-direct.ts": [
     "import:dsh-session",
-    "sessionProjectionCache",
     "sessionProjections"
   ],
   "runtime/direct/session-writer-direct.ts": [

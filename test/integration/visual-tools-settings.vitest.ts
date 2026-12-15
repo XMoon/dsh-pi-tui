@@ -25,11 +25,11 @@
 
 import assert from 'node:assert/strict'
 import { test } from 'vitest'
-import { NativeToolExecutor } from '@deepseek-ai/dsh-tool-executor-native'
+import { NativeToolRegistry } from '@deepseek-ai/dsh-tool-registry-native'
 import { Context } from '@deepseek-ai/cordis'
 import Loader from '@deepseek-ai/cordis-plugin-loader'
 import ToolRuntime, { defineTool } from '@deepseek-ai/dsh-tools'
-import { renderToolsSdk } from '@deepseek-ai/dsh-tool-executor-ptc'
+import { renderToolsSdk } from '@deepseek-ai/dsh-tool-registry-ptc'
 import { DirectConfigPort } from '../../src/runtime/direct/config-direct.ts'
 import {
   CHART_TOOL_NAME,
@@ -46,7 +46,7 @@ import { testLifecycle, type TestLifecycle } from '../support/temp-lifecycle.ts'
 /** The PTC SDK rendering of the CURRENT Host registry: the same definitions a
  *  PTC-mode request presents to the model. */
 function ptcSdkOf(ctx: Context): string {
-  const schemas = ctx.tools.schemas().flatMap((schema) => {
+  const schemas = ctx.tools.getAll().flatMap((schema) => {
     const definition = ctx.tools.get(schema.name)
     return definition === undefined
       ? []
@@ -94,7 +94,7 @@ async function bootPlane(life: TestLifecycle, root: string, resetUserDocument = 
   } as never)
   provideVisualRowDependencies(ctx)
   new ToolRuntime(ctx)
-  ctx.tools.setExecutor(new NativeToolExecutor(ctx))
+  ctx.tools.setRoot(new NativeToolRegistry())
   await ctx.plugin(Loader)
   const { profileDir } = await mountVisualToolsSettingsPlane(ctx, root, { resetUserDocument })
   let disposed = false
@@ -171,7 +171,7 @@ test('a default profile exposes all three visual tools and a live Off write unre
   assert.match(sdkWhileOn, /dsh_pi_tui_svg/u, 'the PTC SDK lists the SVG tool')
   assert.match(sdkWhileOn, /present_visual/u, 'the PTC SDK lists the publication tool')
   assert.match(sdkWhileOn, /probe_unrelated_tool/u, 'the PTC SDK lists unrelated resident tools too')
-  const schemasWhileOn = ctx.tools.schemas().filter(schema => schema.name !== 'probe_unrelated_tool')
+  const schemasWhileOn = ctx.tools.getAll().filter(schema => schema.name !== 'probe_unrelated_tool')
 
   // Off: the official revision-checked write, the Loader volatile commit and
   // the row's disposers must all land on the same Host.
@@ -182,7 +182,7 @@ test('a default profile exposes all three visual tools and a live Off write unre
   assert.equal(ctx.tools.get(SVG_TOOL_NAME), undefined)
   assert.equal(ctx.tools.get(PRESENT_VISUAL_TOOL_NAME), undefined)
   assert.deepEqual(
-    ctx.tools.schemas().map(schema => schema.name),
+    ctx.tools.getAll().map(schema => schema.name),
     ['probe_unrelated_tool'],
     'the next request catalog loses all three visual schemas and keeps the unrelated tool',
   )
@@ -197,8 +197,11 @@ test('a default profile exposes all three visual tools and a live Off write unre
   // once, with their original schema text.
   await submitVisualTools(port, true)
   expectVisualState(port, { enabled: true, userOverridden: true, applied: true })
-  const visualSchemasBack = ctx.tools.schemas().filter(schema => schema.name !== 'probe_unrelated_tool')
-  assert.deepEqual(visualSchemasBack, schemasWhileOn, 'the re-registered definitions are byte-identical')
+  const visualSchemasBack = ctx.tools.getAll().filter(schema => schema.name !== 'probe_unrelated_tool')
+  // DSH 0.3.0 returns full ToolDefinition objects (including fresh callback
+  // closures on re-registration); model-visible schema bytes are the contract.
+  const modelVisible = (schemas: readonly unknown[]): readonly unknown[] => JSON.parse(JSON.stringify(schemas))
+  assert.deepEqual(modelVisible(visualSchemasBack), modelVisible(schemasWhileOn), 'the re-registered definitions are byte-identical')
   assert.equal(visualSchemasBack.filter(schema => schema.name === CHART_TOOL_NAME).length, 1)
   assert.equal(visualSchemasBack.filter(schema => schema.name === SVG_TOOL_NAME).length, 1)
   assert.equal(visualSchemasBack.filter(schema => schema.name === PRESENT_VISUAL_TOOL_NAME).length, 1)
@@ -221,7 +224,7 @@ test('a persisted Off survives a Host restart with no tools registered and no ot
   assert.equal(second.ctx.tools.get(CHART_TOOL_NAME), undefined)
   assert.equal(second.ctx.tools.get(SVG_TOOL_NAME), undefined)
   assert.equal(second.ctx.tools.get(PRESENT_VISUAL_TOOL_NAME), undefined)
-  assert.deepEqual(second.ctx.tools.schemas(), [])
+  assert.deepEqual(second.ctx.tools.getAll(), [])
   assert.equal((second.ctx.get(VISUAL_TOOLS_STATUS_SERVICE) as { applied(): boolean }).applied(), false,
     'the restarted row reports the truth: it owns no registration')
 
@@ -262,7 +265,7 @@ test('a re-enable blocked by a foreign same-name definition stays atomic and rep
   await submitVisualTools(port, true)
   expectVisualState(port, { enabled: true, userOverridden: true, applied: true })
   assert.deepEqual(
-    ctx.tools.schemas().map(schema => schema.name).sort(),
+    ctx.tools.getAll().map(schema => schema.name).sort(),
     [CHART_TOOL_NAME, PRESENT_VISUAL_TOOL_NAME, SVG_TOOL_NAME].sort(),
   )
 })

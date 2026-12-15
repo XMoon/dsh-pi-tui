@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'vitest'
-import { SessionSeq } from '@deepseek-ai/dsh-session'
-import { buildForkSeed } from '@deepseek-ai/dsh-session/fork'
+import { SessionSeq, buildForkSeed } from '@deepseek-ai/dsh-session'
 import { DirectSessionLifecycle, increasedForkTitle, type DirectSelectedForkDeps } from '../../../src/runtime/direct/session-lifecycle-direct.ts'
 
 /** The selected-only wiring is part of the real Direct composition. Ordinary

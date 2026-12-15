@@ -14,8 +14,10 @@ import { composeAgent, recordedPreset } from '../../src/index.ts'
 import { recordedSessionPreset, selectBlankSessionPreset, sessionPresetOf, turnBoundaryBlank, type SessionObservationLike } from '../../src/runtime/direct/session-preset-direct.ts'
 import { agentPresetProjectionDefinition } from '@deepseek-ai/dsh-agent-preset-registry'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { Session, SessionId, SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
+import { Session } from '@deepseek-ai/dsh-session-store'
+import { SessionId, SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
 import type { SessionHeader } from '@deepseek-ai/dsh-session'
+import { bareSession } from '../support/bare-session.ts'
 
 /** Minimal roster double recording every mount. */
 function roster(overrides: {
@@ -234,7 +236,7 @@ test('recordedPreset returns undefined for a pre-roster session log', async () =
 })
 
 test('sessionPresetOf reads a header-only session through the projection seam', () => {
-  const session = Session.create(SessionId('s1'), [], sessionHeader('s1', 'standard'))
+  const session = bareSession(SessionId('s1'), sessionHeader('s1', 'standard'))
   assert.equal(sessionPresetOf(projectedCtx(), session), 'standard')
 })
 

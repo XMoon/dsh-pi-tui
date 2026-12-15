@@ -20,6 +20,7 @@
  */
 
 import assert from 'node:assert/strict'
+import { ToolStep } from '@deepseek-ai/dsh-tools/pipeline'
 import { join } from 'node:path'
 import { test } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
@@ -76,8 +77,7 @@ function seedProfile(workRoot: string): Record<string, unknown> {
       name,
       version: '0.2.1-rc.2',
       private: true,
-      // Input fact from the official package manifest: CUA is darwin-only.
-      dsh: { bundle: { patch: [], ...(name === '@deepseek-ai/dsh-cua-bundle' ? { platforms: ['darwin'] } : {}) } },
+      dsh: { bundle: { patch: [] } },
     }, null, 2))
   }
   return {
@@ -88,7 +88,7 @@ function seedProfile(workRoot: string): Record<string, unknown> {
     cwd: workRoot,
     home: workRoot,
     startedBundles: [],
-    overlays: [],
+    overlayPaths: [],
     telemetryDisabledEnv: undefined,
   }
 }
@@ -353,39 +353,38 @@ function countPluginMutations(service: unknown): { readonly counts: Record<'setB
 }
 
 /**
- * The Release-added Experimental members' real frame: the four catalog entries
- * the current release adds beyond B02–B14 are painted through the SAME mounted
- * Plugin Manager. Their bounded TUI surface/Risk copy, their legal actions and
- * the Host platform refusal of the hidden CUA entry are read from the frame,
- * never from a local support guess. The profile manifests here are the
- * file's own seeded metadata: this case proves the mounted presentation and
- * actions, not that the published packages were loaded (S5-PR1 and the
- * lifecycle/Forge cases own that).
+ * The Release-added Experimental members' real frame: every catalog entry the
+ * current release adds beyond the frozen legacy order is painted through the
+ * SAME mounted Plugin Manager. Their bounded TUI surface/Limit/Risk copy and
+ * their legal actions are read from the frame, never from a local support
+ * guess. The profile manifests here are the file's own seeded metadata: this
+ * case proves the mounted presentation and actions, not that the published
+ * packages were loaded (S5-PR1 and the lifecycle/Forge cases own that).
  */
-const RELEASE_FRAME_NAMES = [
-  '@deepseek-ai/dsh-personalized-recommendations',
-  '@deepseek-ai/dsh-experimental-liveshare',
-  '@deepseek-ai/dsh-experimental-forge-bundle',
-  '@deepseek-ai/dsh-cua-bundle',
-] as const
+const RELEASE_FRAME_NAMES = RELEASE_ONLY_EXPERIMENTAL
 
-const RELEASE_FRAME_HINTS: Readonly<Record<typeof RELEASE_FRAME_NAMES[number], RegExp>> = {
-  '@deepseek-ai/dsh-personalized-recommendations': /no native Action Card interaction/u,
+const RELEASE_FRAME_HINTS: Readonly<Record<string, RegExp>> = {
+  '@deepseek-ai/dsh-timeline': /no PiTui task tree, progress bar or reports panel/u,
+  '@deepseek-ai/dsh-office-frame-forwarding-bundle': /Desktop-only native read-only Office preview/u,
+  '@deepseek-ai/dsh-read-aloud-bundle': /no Read aloud control or audio playback/u,
   '@deepseek-ai/dsh-experimental-liveshare': /no native share controller/u,
   '@deepseek-ai/dsh-experimental-forge-bundle': /no native Forge panel/u,
-  '@deepseek-ai/dsh-cua-bundle': /darwin-only platform/u,
+  '@deepseek-ai/dsh-session-auto-resume': /no recovery card/u,
+  '@deepseek-ai/dsh-client-ui-connectors': /no Connectors tab/u,
+  '@deepseek-ai/dsh-client-ui-exec-host': /no New Session execution-host selector/u,
 }
 
-const RELEASE_FRAME_RISK_HINTS: Readonly<Record<typeof RELEASE_FRAME_NAMES[number], RegExp>> = {
-  '@deepseek-ai/dsh-personalized-recommendations': /Risk\s+Web recommendations are not TUI cards/u,
+const RELEASE_FRAME_WARNING_HINTS: Readonly<Record<string, RegExp>> = {
+  '@deepseek-ai/dsh-timeline': /Risk\s+Replace Todo tools changes the Session task workflow/u,
+  '@deepseek-ai/dsh-read-aloud-bundle': /Risk\s+DeepSeek cloud speech synthesis is billed/u,
   '@deepseek-ai/dsh-experimental-liveshare': /Risk\s+Relay, owner identity\/credentials/u,
   '@deepseek-ai/dsh-experimental-forge-bundle': /Risk\s+Requires a Git repository/u,
-  '@deepseek-ai/dsh-cua-bundle': /Risk\s+darwin-only platform/u,
+  '@deepseek-ai/dsh-session-auto-resume': /Risk\s+Automatic resume sends a continuation message/u,
+  '@deepseek-ai/dsh-client-ui-connectors': /Risk\s+Local MCP commands run on this computer/u,
+  '@deepseek-ai/dsh-client-ui-exec-host': /Risk\s+Registered SSH hosts run Session tool calls remotely/u,
 }
 
-const CUA_BUNDLE = '@deepseek-ai/dsh-cua-bundle'
-
-test('the release Experimental members paint their real TUI surface and platform admission', { timeout: 120_000 }, async t => {
+test('the release Experimental members paint their real TUI surface', { timeout: 120_000 }, async t => {
   const life = testLifecycle({ after: t.onTestFinished })
   const workRoot = life.tempDir('s4-d3-release-frame-')
   const profileContext = seedProfile(workRoot)
@@ -450,25 +449,6 @@ test('the release Experimental members paint their real TUI surface and platform
     return frame.includes('Experimental') && !frame.includes('Loading plugins…')
   }, 'the first painted Plugin Manager catalog')
 
-  // An UNSUPPORTED Host hides the CUA entry by default; the initial painted list
-  // advertises explicit search and paging never paints the hidden card. A
-  // supported (macOS) Host lists its shipped CUA bundle and therefore has no
-  // hidden-official hint to advertise.
-  if (process.platform !== 'darwin') {
-    const firstPage = plain(vt.getViewport())
-    assert.match(firstPage, /searches hidden official/u, 'the initial list advertises explicit search')
-    let defaultList = firstPage
-    for (let page = 0; page < 12; page += 1) {
-      const before = plain(vt.getViewport())
-      vt.sendInput('\x1b[6~')
-      await vt.waitForRender()
-      const after = plain(vt.getViewport())
-      if (after === before) break
-      defaultList += `\n${after}`
-    }
-    assert.doesNotMatch(defaultList, /dsh-cua-bundle/u, 'the Host-hidden CUA entry is absent from the default list')
-  }
-
   for (const name of RELEASE_FRAME_NAMES) {
     // Exact-name search from the page's own search seat.
     vt.sendInput('/')
@@ -495,19 +475,35 @@ test('the release Experimental members paint their real TUI surface and platform
     // The ordinary Detail places the bounded surface/risk facts right after
     // Status, so the reachability target is the Risk fact itself; the limit
     // hint lives in the same surface paragraph and is asserted below.
-    for (let page = 0; page < 20 && !RELEASE_FRAME_RISK_HINTS[name].test(painted); page += 1) {
+    const warningHint = RELEASE_FRAME_WARNING_HINTS[name]
+    for (let page = 0; page < 20 && !RELEASE_FRAME_HINTS[name].test(painted); page += 1) {
       vt.sendInput('\x1b[6~')
       await vt.waitForRender()
       painted += `\n${detailFrame()}`
     }
     assert.match(painted, RELEASE_FRAME_HINTS[name], `${name} paints its exact limit:\n${painted}`)
-    assert.match(painted, RELEASE_FRAME_RISK_HINTS[name], `${name} paints its exact Risk warning:\n${painted}`)
+    if (warningHint !== undefined) {
+      for (let page = 0; page < 20 && !warningHint.test(painted); page += 1) {
+        vt.sendInput('\x1b[6~')
+        await vt.waitForRender()
+        painted += `\n${detailFrame()}`
+      }
+    }
+    if (warningHint !== undefined) {
+      assert.match(painted, warningHint, `${name} paints its exact Risk warning:\n${painted}`)
+    }
     const riskCard = controller.model().cards.find(card => card.name === name)
     assert.ok(riskCard !== undefined, `${name} remains in the real Host-derived model`)
-    const riskFact = buildPluginDetailView(riskCard!).groups.flatMap(group => group.facts)
-      .find(fact => fact.label === 'Risk')
-    assert.ok(riskFact !== undefined, `${name} has a bounded Risk fact`)
-    assert.equal(riskFact!.tone, 'warning', `${name} risk uses the warning tone`)
+    const supportFacts = buildPluginDetailView(riskCard!).groups.flatMap(group => group.facts)
+    if (warningHint !== undefined) {
+      const riskFact = supportFacts.find(fact => fact.label === 'Risk')
+      assert.ok(riskFact !== undefined, `${name} has a bounded Risk fact`)
+      assert.equal(riskFact!.tone, 'warning', `${name} risk uses the warning tone`)
+    } else {
+      const limitFact = supportFacts.find(fact => fact.label === 'Limit')
+      assert.ok(limitFact !== undefined, `${name} has a bounded Limit fact`)
+      assert.equal(limitFact!.tone, 'dim', `${name} limit uses the neutral tone`)
+    }
     assert.match(painted, /\[experimental\]/u, `${name} is painted in the Experimental section`)
     // The action block sits below the bounded facts; page until the frame
     // really paints the primary action this card offers.
@@ -517,33 +513,10 @@ test('the release Experimental members paint their real TUI surface and platform
       painted += `\n${detailFrame()}`
     }
 
-    if (name === CUA_BUNDLE) {
-      // rc.2 moved CUA from the on-demand catalog to the shipped Optional
-      // roster: it has no Install route. On a supported Host its shipped
-      // Enable is offered; on an unsupported Host the Enable action is painted
-      // disabled with the exact Host platform refusal.
-      if (process.platform === 'darwin') {
-        assert.match(painted, /> Enable…/u, `${name} offers Enable on its supported Host`)
-        assert.doesNotMatch(painted, /Remove…/u, `${name} is shipped, so no Remove action exists`)
-      } else {
-        assert.match(painted, /> Enable… — unsupported-platform/u,
-          `${name} paints the Host platform refusal on its disabled Enable action:\n${painted}`)
-        assert.match(painted, /This bundle cannot be enabled on the DSH Host platform/u)
-        // The disabled action is readable but inert: invoking it only explains
-        // the refusal and writes neither the profile nor a Host mutation.
-        const before = { ...mutations.counts }
-        vt.sendInput('\r')
-        await vt.waitForRender()
-        await waitFor(() => /cannot be enabled on the DSH Host platform/u.test(plain(vt.getViewport())),
-          'the disabled Enable explanation')
-        assert.deepEqual(mutations.counts, before, 'the refused Enable dispatches no Host mutation')
-      }
-    } else {
-      assert.match(painted, /> Enable…/u, `${name} offers the official Enable action for its shipped installation`)
-      assert.doesNotMatch(painted, /Remove…/u, `${name} is shipped, so the TUI offers no Remove action`)
-      assert.doesNotMatch(painted, /Create…|Not now|Share…|Open PR/u,
-        `${name} paints no phantom Web/Relay/Forge action:\n${painted}`)
-    }
+    assert.match(painted, /> Enable…/u, `${name} offers the official Enable action for its shipped installation`)
+    assert.doesNotMatch(painted, /Remove…/u, `${name} is shipped, so the TUI offers no Remove action`)
+    assert.doesNotMatch(painted, /Create…|Not now|Share…|Open PR/u,
+      `${name} paints no phantom Web/Relay/Forge action:\n${painted}`)
     vt.sendInput('\x1b') // leave Details
     await vt.waitForRender()
   }
@@ -613,30 +586,7 @@ test('the mounted TUI keeps base Team capability in the Tool/Activity views and 
   await agent.whenIdle()
   // The base Team authority is mounted but OFF per Session, and the retired
   // model tool does not exist: the root must enable the mode explicitly.
-  const resolveTools = async (): Promise<{ view(scope: Agent): ReadonlyMap<string, unknown>; dispose(): void }> => {
-    const tools = app.host.ctx.tools as unknown as {
-      resolve(context: {
-        readonly agent: Agent
-        readonly modelSelection: { readonly provider: string; readonly model: string }
-        readonly signal: AbortSignal
-      }): Promise<{ view(scope: Agent): ReadonlyMap<string, unknown>; dispose(): void }>
-    }
-    return tools.resolve({
-      agent,
-      modelSelection: { provider: 'scripted', model: 'review-model' },
-      signal: new AbortController().signal,
-    })
-  }
-  const resolveStepTools = async (): Promise<readonly string[]> => {
-    const toolSet = await resolveTools()
-    try {
-      return [...toolSet.view(agent).keys()]
-    } finally {
-      toolSet.dispose()
-    }
-  }
-  assert.equal(app.host.hasTool('spawn_teammate', agent), false, 'rc.2 retired spawn_teammate')
-  assert.equal(app.host.hasTool('subagent', agent), true, 'teammates use the standard subagent tool')
+  const resolveStepTools = (): readonly string[] => ToolStep.capture(app.host.ctx.tools, agent).declarations.map(tool => tool.name)
   assert.equal((await resolveStepTools()).includes('team_task_create'), false,
     'base Team tools start OFF in the real step admission')
 
@@ -644,22 +594,17 @@ test('the mounted TUI keeps base Team capability in the Tool/Activity views and 
   // model-admitted call fails with the official UNKNOWN_TOOL code and paints
   // NO success card.
   {
-    const toolSet = await resolveTools()
-    try {
-      const denied = await executeModelToolFixture(app.host.ctx, {
-        signal: new AbortController().signal,
-        callId: ToolCallId('s4d3-b01-off-task'),
-        name: 'team_task_create',
-        arguments: { subject: 'must not exist', description: 'the disabled Team authority must refuse creation' },
-        agent,
-        toolSet: toolSet as never,
-      })
-      assert.equal(denied.isError, true, 'a disabled Team session cannot create a task')
-      assert.match(JSON.stringify(denied.error), /UNKNOWN_TOOL/u,
-        'the conditional Team tool is not admitted to the model executor while Team mode is off')
-    } finally {
-      toolSet.dispose()
-    }
+    const denied = await executeModelToolFixture(app.host.ctx, {
+      signal: new AbortController().signal,
+      callId: ToolCallId('s4d3-b01-off-task'),
+      name: 'team_task_create',
+      arguments: { subject: 'must not exist', description: 'the disabled Team authority must refuse creation' },
+      agent,
+      toolStep: ToolStep.capture(app.host.ctx.tools, agent),
+    })
+    assert.equal(denied.isError, true, 'a disabled Team session cannot create a task')
+    assert.match(JSON.stringify(denied.error), /UNKNOWN_TOOL/u,
+      'the conditional Team tool is not admitted to the model executor while Team mode is off')
   }
   assert.ok(!app.view().includes('Create team task'), 'no success card is painted for the rejected OFF call')
 

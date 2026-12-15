@@ -80,6 +80,11 @@ async function mountRegistry(): Promise<{
   dispose(): Promise<void>
 }> {
   const ctx = new Context()
+  // DSH 0.3.0's SystemPrompt injects `sessionProjections` (its section
+  // admissions unit); this registry-only fixture supplies the minimal face.
+  ctx.provide('sessionProjections', {
+    register: async () => ({ key: 'systemSections', stateOf: () => undefined }),
+  } as never)
   await ctx.plugin(SystemPrompt, { personaPrefix: 'BASE PERSONA', personaSuffix: '' })
   const scope = {}
   const registry = ctx.systemPrompt as unknown as SystemPromptLike
@@ -323,7 +328,12 @@ test('the latch freezes the snapshot a real Session boundary publishes, and the 
       return Promise.resolve([{ provider: 'smoke', id: 'smoke-model', name: 'smoke-model' }])
     }
     override async *stream(options: GenerateOptions): AsyncIterable<never> {
-      const system = options.messages.find(message => message.role === 'system')
+      // DSH 0.3.0 delivers later system-prompt changes as UPDATE messages
+      // appended to the conversation; the FIRST system message stays the
+      // original baseline. Capture the LATEST system message, which is the
+      // effective instruction set for this call.
+      const systems = options.messages.filter(message => message.role === 'system')
+      const system = systems.at(-1)
       const blocks = (system?.content ?? []) as readonly { readonly type: string; readonly text?: string }[]
       systemTexts.push(blocks.filter(block => block.type === 'text').map(block => block.text ?? '').join(''))
       yield { type: 'finish', reason: { kind: 'stop' } } as never

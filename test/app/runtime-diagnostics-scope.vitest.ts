@@ -388,9 +388,16 @@ offDiag.dispose()
 const EDITOR_SCRIPT = `#!/bin/sh
 touch "$PROBE_EDITOR_STARTED"
 while [ ! -f "$PROBE_EDITOR_CONTROL" ]; do sleep 0.01; done
-if [ "\${PROBE_EDITOR_REPLACE:-0}" = "1" ]; then rm -f "$1"; mkdir "$1"; fi
-echo EDITOR_EXITING
-exit 0
+exec "$PROBE_EDITOR_NODE" "$PROBE_EDITOR_SCRIPT" "$1"
+`
+
+const EDITOR_NODE_SCRIPT = `
+import { mkdirSync, unlinkSync } from 'node:fs'
+if (process.env.PROBE_EDITOR_REPLACE === '1') {
+  unlinkSync(process.argv[2])
+  mkdirSync(process.argv[2])
+}
+console.log('EDITOR_EXITING')
 `
 
 const EDITOR_PROBE = `
@@ -423,16 +430,21 @@ process.stdout.write('EDITOR_SETTLED\\n')
 function runEditorCase(t: TestContext, replaceDraft: boolean): { readonly result: ProbeResult, readonly transcript: string, readonly file: string } {
   const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir(`runtime-diagnostics-editor-${replaceDraft ? 'failure' : 'normal'}-home-`)
-  const editor = join(life.tempDir('runtime-diagnostics-editor-bin-'), 'editor.sh')
+  const bin = life.tempDir('runtime-diagnostics-editor-bin-')
+  const editor = join(bin, 'editor.sh')
+  const editorScript = join(bin, 'editor.mjs')
   const started = join(home, 'editor-started')
   const control = join(home, 'editor-control')
   writeFileSync(editor, EDITOR_SCRIPT)
+  writeFileSync(editorScript, EDITOR_NODE_SCRIPT)
   chmodSync(editor, 0o755)
   const result = runPtyProbe(t, EDITOR_PROBE, {
     DSH_HOME: home,
     VISUAL: editor,
     PROBE_EDITOR_STARTED: started,
     PROBE_EDITOR_CONTROL: control,
+    PROBE_EDITOR_NODE: process.execPath,
+    PROBE_EDITOR_SCRIPT: editorScript,
     ...(replaceDraft ? { PROBE_EDITOR_REPLACE: '1' } : {}),
   })
   return {

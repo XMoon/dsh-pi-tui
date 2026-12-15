@@ -519,14 +519,14 @@ export interface DirectTspFixtureOptions {
   readonly persistedBlankSession?: {
     readonly id: string
     readonly parentSession?: string
-    readonly origin?: 'subagent'
+    readonly origin?: 'subagent' | 'side' | 'rewind'
     readonly delegationDepth?: number
   }
   /** Materialize additional blank Sessions, including child metadata, in the same official pre-boot list. */
   readonly persistedBlankSessions?: ReadonlyArray<{
     readonly id: string
     readonly parentSession?: string
-    readonly origin?: 'subagent'
+    readonly origin?: 'subagent' | 'side' | 'rewind'
     readonly delegationDepth?: number
   }>
   /** Mount the official preset-declaring profile plane: the listed presets are
@@ -804,9 +804,7 @@ export async function createDirectTspFixture(
       })
     }
   }
-  await ctx.inject(SqliteSessionQueryEngine.inject, queryCtx => {
-    new SqliteSessionQueryEngine(queryCtx, { path: ':memory:', openAt: 'first-search' })
-  })
+  await ctx.plugin(SqliteSessionQueryEngine, { path: ':memory:', openAt: 'first-search' })
   // The testkit's workingDirectory switch mounts FsLocal itself (when the
   // composition has no filesystem yet): never mount a second `fs` service.
   if (ctx.get('fs') === undefined) await ctx.plugin(LocalFileSystem)

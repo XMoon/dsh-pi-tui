@@ -49,6 +49,7 @@ import {
 } from '../../../runtime/remote/pi-tui-file-reference-host-bridge.ts'
 import { PI_TUI_FILE_REFERENCES_NAMESPACE } from '../../../runtime/remote/pi-tui-file-reference-contract.ts'
 import type { HostFileListResult } from '../../../runtime/host-file-port.ts'
+import type { OfficialWorkspaceSearchBackend } from '../../../runtime/remote/pi-tui-file-reference-host-bridge.ts'
 
 export type {
   FileReferencesServiceLike,
@@ -86,6 +87,7 @@ export class PiTuiFileReferenceHostService extends TypertRemoteService {
     this.runtime = createPiTuiHostFileReferenceRuntime({
       ...deps,
       workingDirectory: () => ctx.get('workingDirectory') as WorkingDirectoryServiceLike | undefined,
+      workspaceFiles: () => ctx.get('workspaceFiles') as OfficialWorkspaceSearchBackend | undefined,
     })
     // The official bare-index freshness hook: a Host tool result may have
     // changed the tree, so the resident workspace indexes are marked stale.

@@ -26,7 +26,6 @@ const BASE_OWNED_SEAMS = [
   ['authorization', '@deepseek-ai/dsh-authorization'],
   ['remote-access', '@deepseek-ai/dsh-api-remote-access'],
   ['working-directory', '@deepseek-ai/dsh-working-directory'],
-  ['tool-working-directory', '@deepseek-ai/dsh-tool-working-directory'],
   ['web-deepseek-api', '@deepseek-ai/dsh-web-deepseek-api'],
 ]
 

@@ -34,7 +34,7 @@ import {
   DirectHostDiscoveryDriver,
   hostPathQueryEnvironment,
 } from '../direct/file-completion/host-discovery.ts'
-import { OfficialWorkspaceSearchPool } from '../direct/file-completion/official-workspace-search.ts'
+import { OfficialWorkspaceSearchPool, type OfficialWorkspaceSearchBackend } from '../direct/file-completion/official-workspace-search.ts'
 import {
   isExplicitHostFileQuery,
   listPiTuiExplicitHostFileReferences,
@@ -46,6 +46,7 @@ import {
 import type { HostFileListResult } from '../host-file-port.ts'
 
 export type { FileReferencesServiceLike, LiveAgentLike, WorkingDirectoryServiceLike } from '../direct/host-file-augmentation-direct.ts'
+export type { OfficialWorkspaceSearchBackend } from '../direct/file-completion/official-workspace-search.ts'
 
 /** The official Host `workspaceRegistry` subset this bridge consults: the ONLY
  *  Workspace identity/path authority (no local shadow registry). */
@@ -71,6 +72,9 @@ export interface PiTuiHostFileReferenceBridgeDeps {
   /** The official Host Workspace registry: the sessionless discovery's ONLY
    *  identity/path authority (resolved PER REQUEST). */
   readonly workspaces: () => WorkspaceRegistryPort | undefined
+  /** The official Host `workspaceFiles` search service backing a bare
+   *  sessionless Workspace query (DSH 0.3.0+). Absent = unavailable. */
+  readonly workspaceFiles?: () => OfficialWorkspaceSearchBackend | undefined
 }
 
 /** The private Remote methods' Host-side implementation. */
@@ -93,7 +97,8 @@ export function createPiTuiHostFileReferenceRuntime(
 ): PiTuiHostFileReferenceRuntime {
   const driver = new DirectHostDiscoveryDriver(deps.fdPath)
   const environment = hostPathQueryEnvironment()
-  const workspaceSearch = new OfficialWorkspaceSearchPool()
+  const workspaceSearchBackend = deps.workspaceFiles?.()
+  const workspaceSearch = new OfficialWorkspaceSearchPool(workspaceSearchBackend)
   return {
     async list(sessionId, query, signal) {
       signal.throwIfAborted()
@@ -134,10 +139,12 @@ export function createPiTuiHostFileReferenceRuntime(
       // root. The root, the driver and the OS environment are the HOST's only.
       const answer: HostFileListResult = isExplicitHostFileQuery(query, environment)
         ? await listPiTuiExplicitHostFileReferences(workspace.path, query, signal, { driver, environment })
-        : {
-            kind: 'ok',
-            items: [...await workspaceSearch.list({ workspaceId, path: workspace.path }, query, signal)],
-          }
+        : workspaceSearchBackend === undefined
+          ? { kind: 'unavailable', reason: 'the Host workspace search service is unavailable' }
+          : {
+              kind: 'ok',
+              items: [...await workspaceSearch.list({ workspaceId, path: workspace.path }, query, signal)],
+            }
       signal.throwIfAborted()
       // A registry replacement/removal during the scan retires the old answer:
       // the candidate list must belong to the CURRENT id AND the same path.

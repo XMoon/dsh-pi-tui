@@ -27,9 +27,8 @@ import type { WebProviderSettings } from '../../src/runtime/config-port.ts'
 import { createObservableGenerationHarness } from '../support/remote-generation.ts'
 import { RemoteConfigWriteLifetime } from '../../src/runtime/remote/config-write-lifetime.ts'
 import { CredentialWorkflow, resolveLoginDestination, resolveLogoutDestination } from '../../src/app/command/credential-workflow.ts'
-import { CuaAccessSettingsController, CUA_BUNDLE_NAME } from '../../src/app/command/cua-access-settings.ts'
+import { CuaAccessSettingsController } from '../../src/app/command/cua-access-settings.ts'
 import type { CuaAccessPort, CuaSystemStatus } from '../../src/runtime/cua-access-port.ts'
-import type { PluginManagerPort } from '../../src/runtime/plugin-manager-port.ts'
 
 /* ------------------------------------------------------------------------- *
  * Fake structural wire backend.
@@ -942,29 +941,8 @@ test('the controller preset predicate reaches the REAL mirror queue head with an
     revoke: async () => {},
     retryApproval: async () => {},
   }
-  const pluginManager = {
-    snapshot: async () => ({
-      bundles: [{
-        name: CUA_BUNDLE_NAME,
-        official: true,
-        availability: 'installation',
-        enabled: true,
-        installed: false,
-        optional: true,
-        removable: false,
-        rows: [],
-        overrides: [],
-        version: '0.2.2-rc.5',
-      }],
-      plugins: [],
-      registries: {},
-      exemptions: [],
-      exemptionWarnings: [],
-    }),
-  } as unknown as PluginManagerPort
   const controller = new CuaAccessSettingsController({
     cuaAccess,
-    pluginManager,
     presetDefault: port.presetDefault,
     locale: () => 'en-US',
     diag: { debug: () => {}, info: () => {}, warn: () => {}, error: () => {}, dispose: () => {} },

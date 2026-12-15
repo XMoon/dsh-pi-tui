@@ -66,7 +66,6 @@ type ApplicationGroup = 'allowed' | 'refused'
 type PageActionKind =
   | 'refresh'
   | 'help'
-  | 'plugins'
   | 'request'
   | 'open'
   | 'preset'
@@ -153,7 +152,7 @@ const HELP_LINES = [
   'I opened the TUI on another computer. The permission prompts belong to the Host Mac. The Client machine cannot grant them.',
   'Is the macOS automation list relevant? No. Automation/Apple Events permission is a different control path; it is not the official Computer Use helper permission.',
   'Request did not make it Allowed. Request only asks the Host provider to open its guidance. Complete the macOS prompt on the Host Mac, then Refresh and read the fresh observation.',
-  'What is the difference between revoking an application and disabling the bundle? Revoke removes that persisted application decision; disabling the bundle removes the Computer Use provider from this profile and stops new CUA calls. Neither clears macOS TCC permissions.',
+  'What is the difference between revoking an application and turning Computer Use off? Revoke removes that persisted application decision; turning off the built-in Computer Use setting (ui-cua.enabled) unloads the provider from this profile and stops new CUA calls. Neither clears macOS TCC permissions.',
 ]
 
 const PERMISSION_LABEL: Readonly<Record<CuaPermission, string>> = {
@@ -212,7 +211,6 @@ function readPhaseText<T>(read: CuaReadState<T>, fallback = 'Unknown'): string {
   switch (read.phase) {
     case 'idle': return 'Not read'
     case 'loading': return 'Reading…'
-    case 'disabled': return 'Not queried (bundle disabled)'
     case 'unavailable': return 'Unavailable'
     case 'failed': return 'Read failed'
     case 'unknown': return 'Unknown'
@@ -263,7 +261,6 @@ export class ComputerUseSettingsPage implements EmbeddedSpecialistPage {
   private readonly controller: CuaAccessSettingsController
   private readonly requestRender: () => void
   private readonly done: () => void
-  private readonly openPlugins: (() => void) | undefined
   private readonly diag: Diag
   private readonly unsubscribe: () => void
 
@@ -319,13 +316,11 @@ export class ComputerUseSettingsPage implements EmbeddedSpecialistPage {
     readonly controller: CuaAccessSettingsController
     readonly requestRender: () => void
     readonly done: () => void
-    readonly openPlugins?: () => void
     readonly diag: Diag
   }) {
     this.controller = intents.controller
     this.requestRender = intents.requestRender
     this.done = intents.done
-    this.openPlugins = intents.openPlugins
     this.diag = intents.diag
     this.unsubscribe = this.controller.subscribe(() => {
       // Retire an invalidated full-width risk BEFORE the next Root compose, so
@@ -677,33 +672,33 @@ export class ComputerUseSettingsPage implements EmbeddedSpecialistPage {
       ({ epoch: snapshot.epoch, kind, ...extra })
     const admitted = (candidate: CuaActionCapture): boolean => cuaActionAdmitted(snapshot, candidate).ok
     const busy = snapshot.busy
-    const bundle = snapshot.bundle
-    const providerReady = bundle.phase === 'ready' && bundle.enabled && bundle.providerReady
+    const providerState = snapshot.provider
+    const providerReady = providerState.phase === 'ready'
 
     // 1. Availability
     pushHeading('Availability')
-    switch (bundle.phase) {
+    switch (providerState.phase) {
       case 'idle':
-        pushFact('Bundle', 'Not read', 'dim')
+        pushFact('Provider', 'Not read', 'dim')
         break
       case 'loading':
-        pushFact('Bundle', 'Reading…', 'dim')
+        pushFact('Provider', 'Reading…', 'dim')
         break
-      case 'disabled':
-        pushFact('Bundle', 'Disabled', 'warning')
+      case 'unavailable':
+        pushFact('Provider', 'Unavailable', 'warning')
         break
       case 'unknown':
-        pushFact('Bundle', 'Unknown', 'warning')
+        pushFact('Provider', 'Unknown', 'warning')
         break
       case 'ready':
-        pushFact('Bundle', bundle.providerReady ? 'Enabled · provider ready' : 'Enabled · provider unavailable', bundle.providerReady ? 'fact' : 'warning')
+        pushFact('Provider', 'Ready')
         break
     }
-    if (bundle.error !== undefined && bundle.error !== '') pushWrapped(bundle.error, { detail: true })
-    if (bundle.phase === 'disabled' || bundle.phase === 'unknown' || (bundle.phase === 'ready' && !bundle.providerReady)) {
-      if (bundle.reason !== undefined && bundle.reason !== bundle.error) pushWrapped(bundle.reason, { detail: true })
-      pushWrapped('Enable the official bundle in Settings → Plugins; this page starts no CUA query while it is disabled or the provider is unavailable.', { detail: true })
-      if (!busy) pushAction('Open Settings → Plugins', { id: 'plugins', kind: 'plugins' })
+    if (providerState.reason !== undefined && providerState.reason !== '') {
+      pushWrapped(providerState.reason, { detail: true })
+    }
+    if (providerState.phase === 'unavailable' || providerState.phase === 'unknown') {
+      pushWrapped('Enable Computer Use in the profile\'s built-in plugin setting (ui-cua.enabled) on a supported Host; this page reads permissions only while the official provider is available.', { detail: true })
     }
     const system = systemOf(snapshot)
     pushFact('Host', platformName(system), system === undefined ? 'dim' : 'fact')
@@ -723,12 +718,10 @@ export class ComputerUseSettingsPage implements EmbeddedSpecialistPage {
     }
     if (system?.platform === 'win32') {
       pushWrapped('This page manages the official macOS Computer Use provider only; this Host cannot grant Accessibility or Screen Recording.', { detail: true })
-      if (!busy) pushAction('Open Settings → Plugins', { id: 'plugins', kind: 'plugins' })
     }
     if (system === undefined && ['unavailable', 'failed', 'unknown'].includes(snapshot.system.phase)) {
-      pushFact('Provider', snapshot.system.reason ?? readPhaseText(snapshot.system), 'warning')
+      pushFact('Permission read', snapshot.system.reason ?? readPhaseText(snapshot.system), 'warning')
       pushWrapped('The official permission facts are unavailable; no permission can be granted or revoked from this frame.', { detail: true })
-      if (!busy) pushAction('Open Settings → Plugins', { id: 'plugins', kind: 'plugins' })
     }
 
     // 2. Permissions. The heading belongs to the group only when the real
@@ -839,9 +832,6 @@ export class ComputerUseSettingsPage implements EmbeddedSpecialistPage {
     if (this.help) {
       push('Help and recovery', { tone: 'strong' })
       for (const item of HELP_LINES) pushWrapped(`  ${item}`, { detail: true })
-      if (!busy && this.openPlugins !== undefined) {
-        pushAction('Open Settings → Plugins', { id: 'plugins', kind: 'plugins' })
-      }
     }
     if (snapshot.action !== undefined) {
       const prefix = snapshot.action.state === 'ok'
@@ -1530,14 +1520,6 @@ export class ComputerUseSettingsPage implements EmbeddedSpecialistPage {
       case 'help':
         this.help = !this.help
         this.bump()
-        return
-      case 'plugins':
-        if (this.openPlugins === undefined) {
-          this.notice = { kind: 'info', text: 'The Plugin Manager is not available in this composition.' }
-          this.bump()
-          return
-        }
-        this.openPlugins()
         return
       case 'manage':
         if (snapshot.applications.phase !== 'ready' || snapshot.applications.value === undefined) return

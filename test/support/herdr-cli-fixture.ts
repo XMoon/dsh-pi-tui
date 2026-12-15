@@ -2,7 +2,7 @@
  * A REAL executable fake Herdr CLI for the H1 reporter tests.
  *
  * The fixture only owns the external-process contract of the test: it writes
- * one executable Node script into a test-owned temporary root, exposes the
+ * one executable shell script into a test-owned temporary root, exposes the
  * Herdr environment that qualifies it, and parses the invocation log the script
  * appends. It deliberately knows nothing about `ProgramStatus`, the TuiApp or
  * any Agent semantic — the production reporter must do all of that work.
@@ -16,9 +16,9 @@
  * @module @xmoon76/dsh-pi-tui/test/support/herdr-cli-fixture
  */
 
-import { chmodSync, existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { testLifecycle } from './temp-lifecycle.ts'
+import { createTestTempDir, testLifecycle } from './temp-lifecycle.ts'
 
 /** One log line a fake invocation wrote. */
 export interface HerdrCliEntry {
@@ -74,32 +74,61 @@ export interface HerdrCliFixture {
   waitFor(predicate: (entries: readonly HerdrCliEntry[]) => boolean, label: string, deadlineMs?: number): Promise<void>
 }
 
-/** The fake CLI source: append the full argv, wait, then exit with the code. */
-const FAKE_CLI_SOURCE = `#!/usr/bin/env node
-import { appendFileSync, readFileSync } from 'node:fs'
-
-const log = process.env.HERDR_FAKE_LOG
-const argv = process.argv.slice(2)
-let prior = 0
-try {
-  prior = readFileSync(log, 'utf8').split('\\n').filter(line => line !== '').length
-} catch {
-  prior = 0
-}
-const first = Number(process.env.HERDR_FAKE_FIRST_DELAY_MS ?? '0')
-const delay = Number(process.env.HERDR_FAKE_DELAY_MS ?? '0')
-const sessionDelay = Number(process.env.HERDR_FAKE_SESSION_DELAY_MS ?? '0')
-const sessionCode = process.env.HERDR_FAKE_SESSION_EXIT_CODE ?? ''
-const code = argv[1] === 'report-agent-session' && sessionCode !== ''
-  ? Number(sessionCode)
-  : Number(process.env.HERDR_FAKE_EXIT_CODE ?? '0')
-const wait = argv[1] === 'report-agent-session' ? sessionDelay : (prior === 0 ? first : delay)
-appendFileSync(log, JSON.stringify({ phase: 'start', pid: process.pid, argv }) + '\\n')
-setTimeout(() => {
-  appendFileSync(log, JSON.stringify({ phase: 'end', pid: process.pid, code }) + '\\n')
-  process.exit(code)
-}, wait)
+/** The fake CLI source: append the full argv, wait, then exit with the code.
+ *
+ * A POSIX shell script, not a Node script: the production reporter bounds one
+ * invocation to 500 ms, and a cold `node` interpreter start under parallel
+ * test load can exceed that before the fixture even writes its first line.
+ * The observable contract (argv log, first/later/session delay, exit code) is
+ * identical, with a ~5 ms interpreter start. The log is one tab-separated
+ * record per line (`start\t<pid>\t<argv...>` / `end\t<pid>\t<code>`), so the
+ * shell never has to quote JSON for arbitrary argv text.
+ */
+const FAKE_CLI_SOURCE = `#!/bin/sh
+log="$HERDR_FAKE_LOG"
+first="\${HERDR_FAKE_FIRST_DELAY_MS:-0}"
+delay="\${HERDR_FAKE_DELAY_MS:-0}"
+session_delay="\${HERDR_FAKE_SESSION_DELAY_MS:-0}"
+session_code="\${HERDR_FAKE_SESSION_EXIT_CODE:-}"
+if [ "$2" = "report-agent-session" ] && [ -n "$session_code" ]; then code="$session_code"; else code="\${HERDR_FAKE_EXIT_CODE:-0}"; fi
+if [ "$2" = "report-agent-session" ]; then
+  wait_ms="$session_delay"
+else
+  prior=$(wc -l < "$log" 2>/dev/null || echo 0)
+  if [ "$prior" -eq 0 ]; then wait_ms="$first"; else wait_ms="$delay"; fi
+fi
+{
+  printf 'start\t%s' "$$"
+  for arg in "$@"; do printf '\t%s' "$arg"; done
+  printf '\n'
+} >> "$log"
+if [ "$wait_ms" -gt 0 ]; then
+  seconds=$(awk -v ms="$wait_ms" 'BEGIN{printf "%.3f", ms/1000}')
+  sleep "$seconds"
+fi
+printf 'end\t%s\t%s\n' "$$" "$code" >> "$log"
+exit "$code"
 `
+
+let sharedExecutablePath: string | undefined
+
+/** One warmed executable per test process: the script is immutable and reads
+ *  all behavior from the environment. A fresh script file pays cold validation
+ *  on macOS and can exceed the reporter's 500 ms child bound before its first
+ *  line runs. */
+function sharedHerdrExecutable(): string {
+  if (sharedExecutablePath === undefined) {
+    const directory = createTestTempDir('dsh-pi-tui-fake-herdr-bin-')
+    const executable = join(directory, 'fake-herdr')
+    writeFileSync(executable, FAKE_CLI_SOURCE, { mode: 0o755 })
+    chmodSync(executable, 0o755)
+    process.once('exit', () => {
+      try { rmSync(directory, { recursive: true, force: true }) } catch {}
+    })
+    sharedExecutablePath = executable
+  }
+  return sharedExecutablePath
+}
 
 /**
  * Create the fake CLI in the test's own temp root. The caller uses
@@ -111,9 +140,7 @@ export function createHerdrCliFixture(t: Parameters<typeof testLifecycle>[0], op
   const root = life.tempDir('herdr-cli-')
   const logPath = join(root, 'invocations.jsonl')
   writeFileSync(logPath, '', { mode: 0o600 })
-  const scriptPath = join(root, 'fake-herdr.mjs')
-  writeFileSync(scriptPath, FAKE_CLI_SOURCE, { mode: 0o755 })
-  chmodSync(scriptPath, 0o755)
+  const scriptPath = sharedHerdrExecutable()
   const paneId = options.paneId ?? `pane-${String(process.pid)}-${Date.now().toString(36)}`
   const env: NodeJS.ProcessEnv = {
     ...process.env,
@@ -131,13 +158,17 @@ export function createHerdrCliFixture(t: Parameters<typeof testLifecycle>[0], op
   const entries = (): HerdrCliEntry[] => {
     if (!existsSync(logPath)) return []
     const lines = readFileSync(logPath, 'utf8').split('\n')
+    lines.pop()
     const parsed: HerdrCliEntry[] = []
     for (const line of lines) {
       if (line === '') continue
-      try {
-        parsed.push(JSON.parse(line) as HerdrCliEntry)
-      } catch {
-        // The last line can be mid-append; it is not observable evidence yet.
+      const fields = line.split('\t')
+      const pid = Number(fields[1])
+      if (!Number.isSafeInteger(pid)) continue
+      if (fields[0] === 'start') parsed.push({ phase: 'start', pid, argv: fields.slice(2) })
+      else if (fields[0] === 'end') {
+        const code = Number(fields[2])
+        if (Number.isSafeInteger(code)) parsed.push({ phase: 'end', pid, code })
       }
     }
     return parsed
@@ -148,13 +179,27 @@ export function createHerdrCliFixture(t: Parameters<typeof testLifecycle>[0], op
   // keeps the two from racing (bounded: a child killed by the reporter's timeout
   // never writes its end line).
   life.defer(async () => {
-    const deadline = Date.now() + 1_000
-    const allSettled = (): boolean => {
-      const started = new Set(entries().filter(entry => entry.phase === 'start').map(entry => entry.pid))
-      const ended = new Set(entries().filter(entry => entry.phase === 'end').map(entry => entry.pid))
-      return [...started].every(pid => ended.has(pid))
-    }
-    while (!allSettled() && Date.now() < deadline) {
+    const deadline = Date.now() + 3_000
+    let quietSince = Date.now()
+    let lastLength = -1
+    while (Date.now() < deadline) {
+      const list = entries()
+      if (list.length !== lastLength) {
+        lastLength = list.length
+        quietSince = Date.now()
+      }
+      const started = list.filter(entry => entry.phase === 'start')
+      const ended = new Set(list.filter(entry => entry.phase === 'end').map(entry => entry.pid))
+      const alive = started.some((entry) => {
+        if (ended.has(entry.pid)) return false
+        try {
+          process.kill(entry.pid, 0)
+          return true
+        } catch {
+          return false
+        }
+      })
+      if (!alive && Date.now() - quietSince >= 50) return
       await new Promise<void>(resolve => setTimeout(resolve, 5))
     }
   })

@@ -34,7 +34,6 @@ import { settingsDirectPageConfig } from '../support/settings-direct-page-stubs.
 import { selectSettingsCategory } from '../support/settings-rail.ts'
 import { VirtualTerminal } from '../support/virtual-terminal.ts'
 import type { CuaAccessPort, CuaApplicationState, CuaApplicationFact, CuaPtcConfiguration, CuaSystemStatus } from '../../src/runtime/cua-access-port.ts'
-import type { PluginManagerPort } from '../../src/runtime/plugin-manager-port.ts'
 import type { PresetDefaultConfig } from '../../src/runtime/config-port.ts'
 import type { EmbeddedSpecialistPage } from '../../src/tui/panels/settings-workspace-panel.ts'
 
@@ -124,27 +123,6 @@ function setup(options: {
       applications = { ...applications, blockedApps: applications.blockedApps.filter(app => app.id !== id) }
     },
   }
-  const pluginManager = {
-    snapshot: async () => ({
-      bundles: [{
-        name: '@deepseek-ai/dsh-cua-bundle',
-        official: true,
-        availability: 'installation',
-        enabled: true,
-        installed: false,
-        optional: true,
-        removable: false,
-        rows: [],
-        overrides: [],
-        version: '0.2.2-rc.5',
-      }],
-      plugins: [],
-      registries: {},
-      exemptions: [],
-      exemptionWarnings: [],
-    }),
-    subscribeInvalidation: () => () => {},
-  } as unknown as PluginManagerPort
   let presetValue = 'default'
   const presetDefault: PresetDefaultConfig = {
     available: () => true,
@@ -236,7 +214,6 @@ function setup(options: {
       credentials: { available: () => false },
     }) as never,
     cuaAccess: port,
-    pluginManager,
     commandRegistry: ctx.get('commands') as never,
     clientCommands: createClientCommandRegistry(parseCommand),
     cwd: '/ws', sessionCwd: () => '/ws', imageStore: {} as never,
@@ -381,7 +358,7 @@ test('the Tools row selection performs no CUA IO; the explicit Open mounts ONE O
   await press(h.vt, '\r')
   await h.vt.waitForRender()
   assert.notEqual(h.page(), undefined, 'the explicit Open mounts the real page')
-  await waitForText(h, 'Bundle: Enabled')
+  await waitForText(h, 'Provider: Ready')
   const text = h.view()
   assert.match(text, /Accessibility: Allowed/u)
   assert.match(text, /Screen Recording: Not allowed/u)
@@ -397,7 +374,7 @@ test('the Tools row selection performs no CUA IO; the explicit Open mounts ONE O
 test('the real 44x8 frame keeps the first missing permission and its exact Request sink', async () => {
   const h = setup({ columns: 44, rows: 8 })
   await openComputerUse(h)
-  await waitForText(h, 'Bundle: Enabled')
+  await waitForText(h, 'Provider: Ready')
   const text = h.view()
   assert.match(text, /Host: macOS/u)
   assert.match(text, /Screen Recording: Not allowed/u)
@@ -547,7 +524,7 @@ test('the Applications workbench completes a real pointer select → open → co
   assert.match(h.view(), /Always allowed/u, 'the receipt page returns to the List')
   await press(h.vt, '\x1b')
   await h.vt.waitForRender()
-  assert.match(h.view(), /Bundle: Enabled/u, 'the local rail Back returns to the Overview')
+  assert.match(h.view(), /Provider: Ready/u, 'the local rail Back returns to the Overview')
   // The real page Back then retires THIS instance and returns to the Rows.
   await press(h.vt, '\x1b')
   await h.vt.waitForRender()
@@ -699,7 +676,7 @@ test('an invalidated Overview risk retires before the next paint and the stale d
   // The page retires the invalidated confirmation in its observation
   // subscription; the next NATURALLY scheduled frame is a coherent Overview.
   await h.vt.waitForRender()
-  assert.match(h.view(), /Bundle: Enabled/u, 'the next frame is the Overview tenant')
+  assert.match(h.view(), /Provider: Ready/u, 'the next frame is the Overview tenant')
   assert.doesNotMatch(h.view(), /Confirm \[Enter\]/u)
   await press(h.vt, 'y')
   await h.vt.waitForRender()
@@ -760,7 +737,7 @@ test('the Applications rail Back returns to the SAME mounted Overview without a 
   await press(h.vt, '\x1b')
   await h.vt.waitForRender()
   assert.equal(h.page(), page, 'the SAME page instance kept the seat')
-  assert.match(h.view(), /Bundle: Enabled/u, 'the Overview is painted again in this lease')
+  assert.match(h.view(), /Provider: Ready/u, 'the Overview is painted again in this lease')
   assert.equal(h.calls.filter(call => call.startsWith('read:')).length, readsAfterOpen,
     'the local return performs no extra Host read')
 })

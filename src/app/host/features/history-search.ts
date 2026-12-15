@@ -121,7 +121,7 @@ export interface HistorySearchSessionHeaderLike {
    * Session-origin admission authority: such a Session admits zero occurrences
    * (its delegated initial task is still `source.kind === 'user'`).
    */
-  readonly origin?: 'subagent'
+  readonly origin?: 'subagent' | 'side' | 'rewind'
 }
 
 /**

@@ -149,7 +149,7 @@ export interface RemoteSessionAddedSummary {
   readonly sessionId: string
   readonly running?: boolean
   readonly agentAvailable?: boolean
-  readonly origin?: 'subagent'
+  readonly origin?: 'subagent' | 'side' | 'rewind'
   readonly parentSessionId?: string
 }
 

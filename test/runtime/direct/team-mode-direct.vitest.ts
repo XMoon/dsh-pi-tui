@@ -12,6 +12,7 @@
  */
 
 import assert from 'node:assert/strict'
+import { ToolStep } from '@deepseek-ai/dsh-tools/pipeline'
 import { join } from 'node:path'
 import { test } from 'vitest'
 import type { Agent } from '@deepseek-ai/dsh-agent'
@@ -50,31 +51,16 @@ class ScriptedAdapter extends LlmAdapter {
 }
 
 async function spawnChild(ctx: Context, lead: Agent): Promise<Agent> {
-  const tools = ctx.tools as unknown as {
-    resolve(context: {
-      readonly agent: Agent
-      readonly modelSelection: { readonly provider: string; readonly model: string }
-      readonly signal: AbortSignal
-    }): Promise<{ dispose(): void }>
-  }
-  const toolSet = await tools.resolve({
-    agent: lead,
-    modelSelection: { provider: 'scripted', model: 'review-model' },
+  const toolStep = ToolStep.capture(ctx.tools, lead)
+  const result = await executeModelToolFixture(ctx, {
     signal,
-  })
-  try {
-    const result = await executeModelToolFixture(ctx, {
-      signal,
-      callId: ToolCallId(`team-mode-direct-${++callCounter}`),
-      name: 'subagent',
-      arguments: { name: 'direct-scout', description: 'Direct Team child', prompt: 'Reply TEAM_READY.' },
-      agent: lead,
-      toolSet: toolSet as never,
-    }) as { isError?: boolean }
-    assert.notEqual(result.isError, true)
-  } finally {
-    toolSet.dispose()
-  }
+    callId: ToolCallId(`team-mode-direct-${++callCounter}`),
+    name: 'subagent',
+    arguments: { name: 'direct-scout', description: 'Direct Team child', prompt: 'Reply TEAM_READY.' },
+    agent: lead,
+    toolStep,
+  }) as { isError?: boolean }
+  assert.notEqual(result.isError, true)
   const subagents = ctx.get('subagents') as {
     resolveName(caller: Agent, name: string, signal: AbortSignal): Promise<SessionId>
   }

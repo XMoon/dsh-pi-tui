@@ -44,7 +44,7 @@ import {
   hostPathQueryEnvironment,
   resolveFdPath,
 } from './file-completion/host-discovery.ts'
-import { OfficialWorkspaceSearchPool } from './file-completion/official-workspace-search.ts'
+import { OfficialWorkspaceSearchPool, type OfficialWorkspaceSearchBackend } from './file-completion/official-workspace-search.ts'
 import {
   isExplicitHostFileQuery,
   listPiTuiExplicitHostFileReferences,
@@ -75,9 +75,9 @@ export class DirectHostFilePort implements HostFilePort {
   private readonly ctx: HostContextLike | undefined
   private readonly fdPath: string | null
   private readonly agentFor: (sessionId: string) => unknown | undefined
-  /** The ONE official workspace-index cache this adapter owns (bounded; see
+  /** The official workspace-search wrapper this adapter owns (see
    *  `official-workspace-search.ts`). */
-  private readonly workspaceSearch = new OfficialWorkspaceSearchPool()
+  private readonly workspaceSearch: OfficialWorkspaceSearchPool
 
   /** @param ctx - the Host context carrying the official
    *   `ctx.fileReferences` service (the bare-query authority). A
@@ -100,6 +100,7 @@ export class DirectHostFilePort implements HostFilePort {
       this.fdPath = resolveFdPath()
     }
     this.agentFor = agentFor
+    this.workspaceSearch = new OfficialWorkspaceSearchPool(workspaceSearchBackendOf(this.ctx))
   }
 
   /** The official `ctx.fileReferences` service, when the composition
@@ -302,3 +303,16 @@ function isReadableDirectory(path: string): boolean {
 /** Re-exported for the WORKSPACE compatibility scan's finder seam (the tests
  * and the port's own constructor pin the Direct Host's fd/fdfind probe). */
 export { resolveFdPath }
+
+/** The official Host `workspaceFiles.search` backend, when mounted. */
+function workspaceSearchBackendOf(ctx: HostContextLike | undefined): OfficialWorkspaceSearchBackend | undefined {
+  const service = ctx?.get('workspaceFiles') as {
+    search?: OfficialWorkspaceSearchBackend['search']
+    list?: OfficialWorkspaceSearchBackend['list']
+  } | undefined
+  if (service?.search === undefined) return undefined
+  return {
+    search: (scope, request, signal) => service.search!(scope, request, signal),
+    ...service.list === undefined ? {} : { list: (scope, path, signal) => service.list!(scope, path, signal) },
+  }
+}

@@ -116,9 +116,10 @@ test('list carries the live turn-boundary blank bit and keeps cold rows unknown'
       { header: header('cold-session', 100), live: false },
     ]),
     sessionProjections: {
-      cachedSnapshot: (session: { id: string }) => ({
+      getProjections: (session: { id: string }) => ({
         values: { sessionListMetadata: { blank: session.id === 'live-blank', lastPromptAt: 300 } },
       }),
+      getProjectionsFromCache: () => undefined,
     },
   }), {
     sessionOf: (id) => String(id) === 'live-blank' ? blankSession : String(id) === 'live-started' ? startedSession : undefined,
@@ -162,9 +163,9 @@ test('list matches master visibility: cold cwd-less rows are omitted but live ro
       { header: liveHeader, live: false },
       { header: header('cold-visible', 200, { cwd: '/workspace' }), live: false },
     ]),
-    sessionProjectionCache: {
-      cachedSnapshot: (meta: { id: string }) => {
-        cacheReads.push(meta.id)
+    sessionProjections: {
+      getProjectionsFromCache: (meta: { id: string }) => {
+        cacheReads.push(String(meta.id))
         return undefined
       },
     },
@@ -185,15 +186,15 @@ test('list matches master visibility: cold cwd-less rows are omitted but live ro
 test('list uses sessionListMetadata activity through the header-only cache face', async () => {
   const old = header('session-old', 100)
   const newer = header('session-new', 300)
-  const calls: Array<{ meta: unknown; keys: unknown; arity: number }> = []
+  const calls: Array<{ meta: unknown; keys: unknown; arity: number; options?: { readonly acceptLowerFormatVersion?: boolean } }> = []
   const reader = new DirectSessionReader(host({
     sessionQuery: query([
       { header: old, live: false },
       { header: newer, live: false },
     ]),
-    sessionProjectionCache: {
-      cachedSnapshot: function (meta: unknown, keys?: readonly string[]) {
-        calls.push({ meta, keys, arity: arguments.length })
+    sessionProjections: {
+      getProjectionsFromCache: function (meta: unknown, keys?: readonly string[], options?: { readonly acceptLowerFormatVersion?: boolean }) {
+        calls.push({ meta, keys, arity: arguments.length, options })
         return meta === old
           ? { values: { sessionListMetadata: { blank: false, lastPromptAt: 900 } } }
           : undefined
@@ -206,7 +207,8 @@ test('list uses sessionListMetadata activity through the header-only cache face'
   assert.deepEqual(rows.map(r => r.updatedAt), [900, 300])
   assert.deepEqual(rows.map(r => r.createdAt), [100, 300])
   assert.deepEqual(calls.map(call => call.keys), [['sessionListMetadata'], ['sessionListMetadata']])
-  assert.ok(calls.every(call => call.arity === 2), 'the cold activity read passes no inherited-cut argument')
+  assert.ok(calls.every(call => call.arity === 3 && call.options?.acceptLowerFormatVersion === true),
+    'the cold activity read asks the cache to accept a lower stored format version')
   assert.ok(calls.every(call => call.meta === old || call.meta === newer), 'each read uses the exact listed header')
 })
 
@@ -227,8 +229,8 @@ test('list uses a lifecycle-matched seeded cold cache row for activity', async (
   let cacheReads = 0
   const reader = new DirectSessionReader(host({
     sessionQuery: query([{ header: seeded, live: false }]),
-    sessionProjectionCache: {
-      cachedSnapshot: (meta: { id: string }) => {
+    sessionProjections: {
+      getProjectionsFromCache: (meta: { id: string }) => {
         cacheReads += 1
         assert.equal(meta.id, 'session-seeded')
         return { values: { sessionListMetadata: { blank: false, lastPromptAt: 900 } } }
@@ -253,11 +255,12 @@ test('projectionBatch uses live projection and composed preset without cold read
   const reader = new DirectSessionReader(host({
     sessionQuery: query([{ header: liveHeader, live: true }]),
     sessionProjections: {
-      cachedSnapshot: (target: unknown) => target === session
+      getProjections: (target: unknown) => target === session
         // The materialized preset cell deliberately CONFLICTS with the
         // composition: composedPreset() must win for a live row (T9 order).
         ? { values: { title: 'live title', agentPreset: 'cordis' } }
         : undefined,
+      getProjectionsFromCache: () => undefined,
     },
     agentPresets: {
       composedPreset: () => 'minimal',
@@ -280,9 +283,10 @@ test('live preset falls back to the materialized agentPreset cell only when comp
   const reader = new DirectSessionReader(host({
     sessionQuery: query([{ header: liveHeader, live: true }]),
     sessionProjections: {
-      cachedSnapshot: (target: unknown) => target === session
+      getProjections: (target: unknown) => target === session
         ? { values: { title: 'live title', agentPreset: 'cordis' } }
         : undefined,
+      getProjectionsFromCache: () => undefined,
     },
     agentPresets: { composedPreset: () => undefined },
   }), {
@@ -311,10 +315,8 @@ test('live projection uses cached cells and never falls back to cold metadata', 
         materializingStateReads += 1
         throw new Error('live listing must not fold projection state')
       },
-      cachedSnapshot: () => undefined,
-    },
-    sessionProjectionCache: {
-      cachedSnapshot: () => {
+      getProjections: () => undefined,
+      getProjectionsFromCache: () => {
         coldCacheReads += 1
         throw new Error('live rows must not read cold cache')
       },
@@ -342,8 +344,8 @@ test('a live row stays cache-free when its Agent mapping races teardown', async 
   let rosterReads = 0
   const reader = new DirectSessionReader(host({
     sessionQuery: query([{ header: liveHeader, live: true }]),
-    sessionProjectionCache: {
-      cachedSnapshot: () => {
+    sessionProjections: {
+      getProjectionsFromCache: () => {
         coldCacheReads += 1
         throw new Error('live row must not use the cold cache')
       },
@@ -372,11 +374,12 @@ test('list captures the attached Session header and live activity after query li
   const reader = new DirectSessionReader(host({
     sessionQuery: query([{ header: queryHeader, live: false }]),
     sessionProjections: {
-      cachedSnapshot: (target: unknown, keys?: readonly string[]) => {
+      getProjections: (target: unknown, keys?: readonly string[]) => {
         assert.equal(target, liveSession)
         assert.deepEqual(keys, ['sessionListMetadata'])
         return { values: { sessionListMetadata: { blank: false, lastPromptAt: 1_200 } } }
       },
+      getProjectionsFromCache: () => undefined,
     },
   }), {
     sessionOf: id => String(id) === 'session-live-header' ? liveSession : undefined,
@@ -395,10 +398,8 @@ test('projectionBatch classifies live rows from the attached Session without col
   const reader = new DirectSessionReader(host({
     sessionQuery: query([{ header: liveHeader, live: false }]),
     sessionProjections: {
-      cachedSnapshot: (target: unknown) => target === session ? { values: { title: 'attached title' } } : undefined,
-    },
-    sessionProjectionCache: {
-      cachedSnapshot: () => {
+      getProjections: (target: unknown) => target === session ? { values: { title: 'attached title' } } : undefined,
+      getProjectionsFromCache: () => {
         coldReads += 1
         throw new Error('a previously live row must not fall through to cold cache')
       },
@@ -418,12 +419,12 @@ test('projectionBatch classifies live rows from the attached Session without col
 
 test('projectionBatch reads a fully cached row through the header-only face', async () => {
   const persisted = header('session-cached', 100)
-  const calls: Array<{ meta: unknown; keys: unknown; arity: number }> = []
+  const calls: Array<{ meta: unknown; keys: unknown; arity: number; options?: { readonly acceptLowerFormatVersion?: boolean } }> = []
   const reader = new DirectSessionReader(host({
     sessionQuery: query([{ header: persisted, live: false }]),
-    sessionProjectionCache: {
-      cachedSnapshot: function (meta: unknown, keys?: readonly string[]) {
-        calls.push({ meta, keys, arity: arguments.length })
+    sessionProjections: {
+      getProjectionsFromCache: function (meta: unknown, keys?: readonly string[], options?: { readonly acceptLowerFormatVersion?: boolean }) {
+        calls.push({ meta, keys, arity: arguments.length, options })
         return keys?.includes('title')
           ? { values: { title: 'cached title', agentPreset: 'ptc' } }
           : undefined
@@ -437,12 +438,13 @@ test('projectionBatch reads a fully cached row through the header-only face', as
   const rows = await reader.list(undefined)
   const projections = await reader.projectionBatch(rows!)
   assert.deepEqual(calls.map(call => call.keys), [['sessionListMetadata'], ['title', 'agentPreset']])
-  assert.ok(calls.every(call => call.arity === 2), 'no listing read may carry an inherited-cut argument')
+  assert.ok(calls.every(call => call.arity === 3 && call.options?.acceptLowerFormatVersion === true),
+    'every cold read asks the cache to accept a lower stored format version')
   assert.ok(calls.every(call => call.meta === persisted), 'every cache read uses the exact listed header')
   assert.deepEqual(projections.get('session-cached'), { title: 'cached title', preset: 'ptc' })
 })
 
-test('projectionBatch uses the predecessor title hint without a cold observation', async () => {
+test('projectionBatch reads a cold cache hint without observing the Session', async () => {
   const persisted = header('session-predecessor', 100)
   let observed = 0
   const hintCalls: Array<{ meta: unknown; arity: number }> = []
@@ -454,9 +456,8 @@ test('projectionBatch uses the predecessor title hint without a cold observation
         throw new Error('picker projection must not observe')
       },
     },
-    sessionProjectionCache: {
-      cachedSnapshot: () => undefined,
-      cachedPredecessorTitle: function (meta: unknown) {
+    sessionProjections: {
+      getProjectionsFromCache: function (meta: unknown, _keys?: readonly string[], _options?: unknown) {
         hintCalls.push({ meta, arity: arguments.length })
         return { values: { title: 'predecessor title' } }
       },
@@ -466,7 +467,8 @@ test('projectionBatch uses the predecessor title hint without a cold observation
   const projections = await reader.projectionBatch(rows!)
   assert.equal(projections.get('session-predecessor')?.title, 'predecessor title')
   assert.equal(observed, 0)
-  assert.deepEqual(hintCalls, [{ meta: persisted, arity: 1 }], 'the hint is a header-only read: the exact header, no cut')
+  assert.deepEqual(hintCalls.map(call => call.arity), [3, 3],
+    'each hint is a header-only read: the exact header, no cut argument')
 })
 
 test('projectionBatch keeps partial cache values and leaves misses unknown', async () => {
@@ -482,13 +484,12 @@ test('projectionBatch keeps partial cache values and leaves misses unknown', asy
         throw new Error('cache miss must not activate a Session')
       },
     },
-    sessionProjectionCache: {
-      cachedSnapshot: (meta: { id: string }) => meta.id === 'session-partial'
-        ? { values: { title: 'partial title', agentPreset: null } }
-        : undefined,
-      cachedPredecessorTitle: (meta: { id: string }) => {
+    sessionProjections: {
+      getProjectionsFromCache: (meta: { id: string }) => {
         hintReads.push(meta.id)
-        return undefined
+        return meta.id === 'session-partial'
+          ? { values: { title: 'partial title', agentPreset: null } }
+          : undefined
       },
     },
   }), undefined, NO_DURABLE_MODEL_SELECTION)
@@ -497,9 +498,9 @@ test('projectionBatch keeps partial cache values and leaves misses unknown', asy
   assert.deepEqual(projections.get('session-partial'), { title: 'partial title' })
   assert.equal(projections.has('session-miss'), false)
   assert.equal(observed, 0)
-  // A partial current block must not consult the predecessor hint to fill
-  // missing current keys; only a total miss falls back to it.
-  assert.deepEqual(hintReads, ['session-miss'])
+  // Both the activity pass and the batch pass read the same header-only cache;
+  // a total miss stays unknown instead of activating the Session.
+  assert.deepEqual(hintReads, ['session-partial', 'session-miss', 'session-partial', 'session-miss'])
 })
 
 test('projectionBatch surfaces a lifecycle-matched seeded cache row', async () => {
@@ -514,8 +515,8 @@ test('projectionBatch surfaces a lifecycle-matched seeded cache row', async () =
         throw new Error('a seeded cache hit must not activate the Session')
       },
     },
-    sessionProjectionCache: {
-      cachedSnapshot: (meta: { id: string }) => {
+    sessionProjections: {
+      getProjectionsFromCache: (meta: { id: string }) => {
         cacheReads += 1
         assert.equal(meta.id, 'session-seeded')
         return { values: { title: 'seeded title', agentPreset: 'ptc' } }
@@ -533,8 +534,8 @@ test('projectionBatch preserves a native cached code projection', async () => {
   const persisted = header('session-code', 100)
   const reader = new DirectSessionReader(host({
     sessionQuery: query([{ header: persisted, live: false }]),
-    sessionProjectionCache: {
-      cachedSnapshot: () => ({ values: { title: 'kept title', agentPreset: 'code' } }),
+    sessionProjections: {
+      getProjectionsFromCache: () => ({ values: { title: 'kept title', agentPreset: 'code' } }),
     },
     agentPresets: {
       list: async () => [{ id: 'ptc' }],
@@ -550,8 +551,8 @@ test('projectionBatch keeps cached preset values without a roster resolver', asy
   const nativeCode = header('session-native-code', 100)
   const reader = new DirectSessionReader(host({
     sessionQuery: query([{ header: healthy, live: false }, { header: nativeCode, live: false }]),
-    sessionProjectionCache: {
-      cachedSnapshot: (meta: { id: string }) => meta.id === 'session-healthy'
+    sessionProjections: {
+      getProjectionsFromCache: (meta: { id: string }) => meta.id === 'session-healthy'
         ? { values: { title: 'healthy title', agentPreset: 'ptc' } }
         : { values: { title: 'kept title', agentPreset: 'code' } },
     },
@@ -567,7 +568,7 @@ test('projectionBatch rejects an already-aborted signal before reading', async (
   controller.abort()
   const reader = new DirectSessionReader(host({
     sessionQuery: query([{ header: header('session-a', 100), live: false }]),
-    sessionProjectionCache: { cachedSnapshot: () => { throw new Error('must not read') } },
+    sessionProjections: { getProjectionsFromCache: () => { throw new Error('must not read') } },
   }), undefined, NO_DURABLE_MODEL_SELECTION)
   await assert.rejects(reader.projectionBatch([row('session-a', 100)], controller.signal), /abort/i)
 })
@@ -980,23 +981,18 @@ test('selected fork taken titles share the live/cold summary ladder without acti
     },
     sessionProjections: {
       summaryKeys: () => ['title'],
-      snapshot: (session: { readonly id: string }) => session.id === 'live-a'
+      getProjections: (session: { readonly id: string }) => session.id === 'live-a'
         ? { values: { title: 'Live A' } }
         : { values: {} },
-    },
-    sessionProjectionCache: {
-      cachedSnapshot: (meta: { readonly id: unknown }, _keys?: readonly string[]) => {
+      getProjectionsFromCache: (meta: { readonly id: unknown }, _keys?: readonly string[]) => {
         const id = String(meta.id)
         cacheReads.push(id)
-        if (id === 'live-no-title') return { values: { title: 'Stale Live Hint' } }
         if (id === 'cold-b') return { values: { title: 'Cold B' } }
         if (id === 'cold-other-key') return { values: { agentPreset: 'preset-a' } }
+        if (id === 'cold-predecessor') return { values: { title: 'Old Predecessor Title' } }
         if (id === 'cold-null') return { values: { title: null } }
         return undefined
       },
-      cachedPredecessorTitle: (meta: { readonly id: unknown }) => String(meta.id) === 'cold-predecessor'
-        ? { values: { title: 'Old Predecessor Title' } }
-        : undefined,
     },
   }), {
     sessionOf: id => String(id) === 'live-a'

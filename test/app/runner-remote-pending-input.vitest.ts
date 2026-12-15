@@ -101,8 +101,19 @@ test('accepted-only: a registered submission is invisible until Host acceptance,
   assert.equal(identified[0]!.content.filter(part => part.type === 'text').map(part => part.text).join(''), text,
     'the durable message content is the submitted text')
   await waitFor('the durable row is painted', () => fixture.vt.getViewport().join('\n').includes(text), 20_000)
-  assert.equal(fixture.vt.getViewport().join('\n').split('\n').filter(line => line.includes(text)).length, 1,
-    'the user text appears exactly once (never a pending echo plus its durable replacement)')
+  // DSH 0.3.0 retires an observed pending echo on the next animation frame
+  // (a macrotask outside a browser), so the durable row may paint while the
+  // echo is still in the snapshot. Wait for the retirement instead of
+  // treating that one-frame overlap as a duplicate render.
+  // DSH 0.3.0 may paint the header's session title with the same text; count
+  // only the rendered user-message rows (the pending echo and the durable row
+  // both render as a `❯` row).
+  const userRows = (): string[] => fixture.vt.getViewport().join('\n').split('\n')
+    .filter(line => line.trimStart().startsWith('❯') && line.includes(text))
+  await waitFor('the observed pending echo retires', () => userRows().length === 1, 20_000)
+  const matchingLines = userRows()
+  assert.equal(matchingLines.length, 1,
+    'the user text appears exactly once (never a pending echo plus its durable replacement):\n' + JSON.stringify(matchingLines))
 
   // 4. A TRULY failed identified prompt manufactures no committed/durable
   //    display: the Host refuses empty content, the official Client retires the

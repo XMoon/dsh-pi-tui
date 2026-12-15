@@ -18,7 +18,7 @@
 
 import { chmodSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { testLifecycle } from './temp-lifecycle.ts'
+import { createTestTempDir, testLifecycle } from './temp-lifecycle.ts'
 
 export type FakeTmuxCommand = 'show-options' | 'display-message' | 'list-clients' | 'show-messages'
 
@@ -74,17 +74,33 @@ if [ -f "$out" ]; then
 fi
 `
 
+let sharedExecutableDirectory: string | undefined
+
+/** One warmed executable per test process: the script content is immutable,
+ *  while every fake server keeps its own root/log/argv state in the env. A
+ *  fresh script file would make each first exec pay cold file validation on
+ *  macOS, pushing real probes past their production 500 ms bound. */
+function sharedTmuxExecutableDirectory(): string {
+  if (sharedExecutableDirectory === undefined) {
+    const directory = createTestTempDir('dsh-pi-tui-fake-tmux-bin-')
+    const executable = join(directory, 'tmux')
+    writeFileSync(executable, SCRIPT)
+    chmodSync(executable, 0o755)
+    process.once('exit', () => {
+      try { rmSync(directory, { recursive: true, force: true }) } catch {}
+    })
+    sharedExecutableDirectory = directory
+  }
+  return sharedExecutableDirectory
+}
+
 /**
  * Create an isolated fake tmux server environment whose default reply is a
  * Kitty-only topology. Native-SIXEL tests opt in through `setArgvReply`.
  */
 export function createFakeTmuxCli(t: Parameters<typeof testLifecycle>[0]): FakeTmuxCli {
   const root = testLifecycle(t).tempDir('image-7ba-tmux-')
-  const binDir = join(root, 'bin')
-  mkdirSync(binDir)
-  const executable = join(binDir, 'tmux')
-  writeFileSync(executable, SCRIPT)
-  chmodSync(executable, 0o755)
+  const binDir = sharedTmuxExecutableDirectory()
   const logPath = join(root, 'calls.log')
   writeFileSync(logPath, '')
   const argvDir = join(root, 'argv')

@@ -112,7 +112,7 @@ async function mountExtensionConfigPlane(ctx: Context, root: string): Promise<Ex
     cwd: root,
     home: root,
     startedBundles: [],
-    overlays: [],
+    overlayPaths: [],
     telemetryDisabledEnv: undefined,
   }
   ctx.provide('profileContext', profileContext as never)

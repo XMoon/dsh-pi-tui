@@ -27,12 +27,12 @@
     "not by itself qualify every such prerelease."
   ],
   "current": {
-    "since": "0.6.0",
-    "dshBefore": "0.2.3-0",
-    "requires": "DeepSeek Harness >=0.2.2-rc.3 <0.2.3-0",
-    "upgradeDsh": "0.2.2-rc.5",
-    "upgradeCommand": "npm install -g --allow-scripts=@deepseek-ai/dsh-subprocess-local,koffi,node-pty @deepseek-ai/dsh@0.2.2-rc.5",
-    "guidance": "The 0.6.0 release requires DeepSeek Harness >=0.2.2-rc.3 <0.2.3-0; this checkout validates that runtime floor and targets 0.2.2-rc.5 (validated pairing; on Hosts older than rc.5 the automatic web-search routing decision may differ). The previous 0.2.2-rc.2 and 0.2.2-rc.1 pairings are no longer claimed by this release, so finish in-flight turns and background jobs before upgrading. See README.en.md for the DSH/TUI pairing table, and docs/guides/dsh-compatibility.md for compatibility/recovery rules."
+    "since": "0.7.0",
+    "dshBefore": "0.4.0-0",
+    "requires": "DeepSeek Harness >=0.3.0-rc.1 <0.4.0-0",
+    "upgradeDsh": "0.3.0-rc.2",
+    "upgradeCommand": "npm install -g --allow-scripts=@deepseek-ai/dsh-subprocess-local,koffi,node-pty @deepseek-ai/dsh@0.3.0-rc.2",
+    "guidance": "The 0.7.0 release requires DeepSeek Harness >=0.3.0-rc.1 <0.4.0-0; this checkout validates that runtime floor and targets 0.3.0-rc.2 (validated pairing). The 0.6.0 release was the last to support the 0.2.2 line, which this release no longer claims, so finish in-flight turns and background jobs before upgrading. See README.en.md for the DSH/TUI pairing table, and docs/guides/dsh-compatibility.md for compatibility/recovery rules."
   },
   "floor": {
     "below": "0.1.0-rc.8",
@@ -185,6 +185,14 @@
         "0.2.2-rc.3",
         "0.2.2-rc.4",
         "0.2.2-rc.5"
+      ]
+    },
+    {
+      "dshFrom": "0.3.0-rc.1",
+      "tui": "0.7.0",
+      "versions": [
+        "0.3.0-rc.1",
+        "0.3.0-rc.2"
       ]
     }
   ]

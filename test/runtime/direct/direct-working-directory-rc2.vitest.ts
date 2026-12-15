@@ -31,7 +31,6 @@ import { SessionId, SessionLogOffset, SessionSeq, buildForkSeed, type Session, t
 import { ToolCallId } from '@deepseek-ai/dsh-llm'
 import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness, type AgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
 import * as JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
-import * as toolWorkingDirectory from '@deepseek-ai/dsh-tool-working-directory'
 import SkillRegistry from '@deepseek-ai/dsh-skill'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { DirectSessionReader } from '../../../src/runtime/direct/session-direct.ts'
@@ -59,7 +58,6 @@ async function boot(life: TestLifecycle): Promise<Fixture> {
   await mountAgentLoopTestDependencies(ctx, { workingDirectory: true })
   await ctx.plugin(JsonlSessionPersistence, { root: join(workRoot, 'persistence') })
   const harness = await mountAgentLoopTestHarness(ctx)
-  await ctx.plugin(toolWorkingDirectory)
   await ctx.plugin(SkillRegistry, {})
   const skillScopes: Array<{ readonly cwd?: string }> = []
   const registry = ctx.get('skills') as unknown as { registerProvider(provider: unknown): unknown }
@@ -102,6 +100,11 @@ function callTool(ctx: Context, name: string, args: unknown, agent: Agent) {
   })
 }
 
+async function setDirectory(ctx: Context, agent: Agent, path: string): Promise<string> {
+  const workingDirectory = ctx.get('workingDirectory') as { set(agent: unknown, path: string): Promise<string> }
+  return await workingDirectory.set(agent, path)
+}
+
 /** The tool result's text content. */
 function text(result: { content?: readonly { type?: string; text?: string }[] }): string {
   return (result.content ?? []).map(block => block.text ?? '').join('')
@@ -132,16 +135,15 @@ test('the official tool commits the change; status/header/scope follow the effec
   const agent = await fixture.harness.create(SessionId(SESSION), {}, { cwd: originalProject })
   assert.equal(agent.session.header.cwd, originalProject, 'the header starts at the original project')
 
-  const result = await callTool(ctx, 'working_directory', { cd: 'moved' }, agent)
-  const committed = join(originalProject, 'moved')
-  assert.equal(text(result), committed, 'the tool reports the canonical committed directory')
+  const committed = await setDirectory(ctx, agent, 'moved')
+  assert.equal(committed, join(originalProject, 'moved'), 'the Host operation commits the canonical directory')
 
   // DURABLE EVENT: the change is a Session event, not a TUI-side value.
   const changes = (agent.session.snapshotEvents() as unknown as readonly {
     readonly type: string
     readonly data?: { readonly cwd?: unknown }
   }[])
-    .filter(event => event.type === 'working-directory/change')
+    .filter(event => event.type === 'workspace-root/change')
     .map(event => event.data?.cwd)
   assert.deepEqual(changes, [committed], 'exactly one durable working-directory/change was committed')
   assert.equal(agent.session.header.cwd, originalProject, 'the header keeps the ORIGINAL project')
@@ -194,7 +196,7 @@ test('a vanished effective directory recovers through the official ensure() and 
   mkdirSync(temporary, { recursive: true })
   const agent = await fixture.harness.create(SessionId(`${SESSION}-recover`), {}, { cwd: originalProject })
 
-  await callTool(ctx, 'working_directory', { cd: temporary }, agent)
+  await setDirectory(ctx, agent, temporary)
   assert.equal(readerOf(fixture, agent).sessionStatus(`${SESSION}-recover`)?.cwd, temporary)
 
   // The directory disappears: the official Host owner restores the original
@@ -217,7 +219,7 @@ test('a REAL fork child keeps the original project in its header and the cut dir
   mkdirSync(join(originalProject, 'moved'), { recursive: true })
   const agent = await fixture.harness.create(SessionId(`${SESSION}-fork-source`), {}, { cwd: originalProject })
   const committed = join(originalProject, 'moved')
-  await callTool(ctx, 'working_directory', { cd: 'moved' }, agent)
+  await setDirectory(ctx, agent, 'moved')
 
   // The OFFICIAL fork helper over the REAL log, exactly like the Direct
   // lifecycle: the cut is the newest event, and the ordinary rc1 child meta
@@ -266,7 +268,7 @@ test('two Sessions never exchange their effective directories', async t => {
   const agentA = await fixture.harness.create(SessionId(`${SESSION}-a`), {}, { cwd: projectA })
   const agentB = await fixture.harness.create(SessionId(`${SESSION}-b`), {}, { cwd: projectB })
 
-  await callTool(ctx, 'working_directory', { cd: 'moved' }, agentA)
+  await setDirectory(ctx, agentA, 'moved')
   const statuses = new Map<string, ReturnType<DirectSessionReader['sessionStatus']>>()
   for (const agent of [agentA, agentB]) {
     const id = String(agent.session.id)

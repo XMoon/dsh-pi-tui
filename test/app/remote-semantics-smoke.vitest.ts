@@ -378,10 +378,10 @@ async function createHostFixture(
           `      name: ${JSON.stringify(require.resolve('@deepseek-ai/dsh-web-search-deepseek'))}`,
           '      config:',
           '        apiKeyEnv: DEEPSEEK_API_KEY',
+          '    - id: deepseek-auth',
+          `      name: ${JSON.stringify(require.resolve('@deepseek-ai/dsh-deepseek-auth'))}`,
           '    - id: web-deepseek-api',
           `      name: ${JSON.stringify(require.resolve('@deepseek-ai/dsh-web-deepseek-api'))}`,
-          '      config:',
-          '        apiKeyEnv: DEEPSEEK_API_KEY',
           '    - id: web-fetch-http',
           `      name: ${JSON.stringify(require.resolve('@deepseek-ai/dsh-web-fetch-http'))}`,
           '    - id: tool-web',
@@ -394,10 +394,10 @@ async function createHostFixture(
           // settings namespace is genuinely absent.
           '    - id: f3-test-web-runtime',
           `      name: ${JSON.stringify(require.resolve('@deepseek-ai/dsh-web'))}`,
+          '    - id: deepseek-auth',
+          `      name: ${JSON.stringify(require.resolve('@deepseek-ai/dsh-deepseek-auth'))}`,
           '    - id: web-deepseek-api',
           `      name: ${JSON.stringify(require.resolve('@deepseek-ai/dsh-web-deepseek-api'))}`,
-          '      config:',
-          '        apiKeyEnv: DEEPSEEK_API_KEY',
         ] : options.webProviderPlane === 'missing-api' ? [
           '    - id: web',
           `      name: ${JSON.stringify(require.resolve('@deepseek-ai/dsh-web'))}`,
@@ -437,7 +437,7 @@ async function createHostFixture(
         cwd: workRoot,
         home: workRoot,
         startedBundles: [],
-        overlays: [],
+        overlayPaths: [],
         telemetryDisabledEnv: undefined,
       } as never)
       await ctx.plugin(ConfigEditor)
@@ -473,9 +473,7 @@ async function createHostFixture(
     }
     await ctx.plugin(AgentPresetRegistry, { default: PRESET })
     await ctx.get('agentPresets')!.register({ id: PRESET, name: 'M3-3A smoke preset', plugins: [] })
-    await ctx.inject(SqliteSessionQueryEngine.inject, queryCtx => {
-      new SqliteSessionQueryEngine(queryCtx, { path: ':memory:', openAt: 'first-search' })
-    })
+    await ctx.plugin(SqliteSessionQueryEngine, { path: ':memory:', openAt: 'first-search' })
     await ctx.plugin(LocalFileSystem)
     // The official Host workspace-file service the Remote composition requires
     // (the production bundle patch always mounts this row).
@@ -1423,12 +1421,28 @@ test('the assembled M3-3B Remote backend serves config + archive over the real H
     // independent of the Client's visible window — the Client is never bound
     // to the fork; the Host corpus supplies the whole logical log.
     const FORK = 'm3a-fork'
-    const fork = (host.ctx.sessions as unknown as {
-      fork(source: unknown, boundary?: unknown, childSessionId?: unknown): {
-        readonly header: { readonly isSeeded: boolean }
-        append(type: string, data: unknown, options?: { surfaceOp?: 'append' }): void
-      }
-    }).fork(SessionId(MAIN), undefined, SessionId(FORK))
+    const forkBoundary = (markdownSession.snapshotEvents() as readonly { type: string; seq?: number }[])
+      .filter(event => event.type === 'turn/end').at(-1)?.seq
+    assert.ok(forkBoundary !== undefined, 'the parent has a completed turn to fork')
+    const observation = await (host.ctx.get('sessionQuery') as unknown as {
+      observeSession(id: unknown): Promise<{
+        readonly data: { fork(id: unknown, options: { at: number; meta: Record<string, unknown> }): Promise<unknown> }
+        [Symbol.dispose](): void
+      }>
+    }).observeSession(SessionId(MAIN))
+    let fork: {
+      readonly header: { readonly isSeeded: boolean }
+      append(type: string, data: unknown, options?: { surfaceOp?: 'append' }): void
+    }
+    try {
+      const childData = await observation.data.fork(SessionId(FORK), { at: forkBoundary, meta: {} })
+      const prepared = host.ctx.sessions.prepare(childData as never, { mode: 'create' })
+      host.ctx.sessions.enter(prepared)
+      host.ctx.sessions.announce(prepared)
+      fork = prepared as unknown as typeof fork
+    } finally {
+      observation[Symbol.dispose]()
+    }
     assert.equal(fork.header.isSeeded, true, 'the fork carries a fork-inherited prefix')
     fork.append('turn/start', { turn: 2 })
     fork.append('step/start', { turn: 2, step: 1 })
@@ -2602,21 +2616,25 @@ function provideBrowserCredentialsFixture(ctx: Context): void {
   } as never)
 }
 
-/** Exchange the Host process token for its browser cookie header. */
-function browserCookieOf(ctx: Context): string {
-  const origin = `http://127.0.0.1:${String(ctx.webServer.port)}`
-  const target = new URL(ctx.connection.authenticatedUrl(origin))
-  let setCookie: string | undefined
-  ctx.connection.authorizeIndex({
-    method: 'GET',
-    url: `${target.pathname}${target.search}`,
-    headers: { host: target.host },
-  }, {
-    writeHead(_status: number, headers?: Record<string, string>) { setCookie = headers?.['set-cookie'] },
-    end() {},
+/** The fixed test-only browser cookie this carrier fixture admits. The
+ *  production BrowserAuth exchange is covered by its own Host contract; this
+ *  case measures the stream carrier, so a registered verifier standing in for
+ *  the cookie exchange never changes what the transport proves. */
+const S3_TEST_COOKIE = 'dsh-s3-transport-test'
+
+/** Admit exactly the fixture cookie as the Host Connection's own owner Peer. */
+function provideS3BrowserAuthentication(ctx: Context): void {
+  const connection = ctx.get('connection') as unknown as {
+    readonly browserPeer: unknown
+    readonly authentication: {
+      register(provider: { authenticate(request: { readonly headers?: Record<string, unknown> }): unknown }): unknown
+    }
+  }
+  connection.authentication.register({
+    authenticate(request) {
+      return request.headers?.cookie === S3_TEST_COOKIE ? connection.browserPeer : undefined
+    },
   })
-  if (setCookie === undefined) throw new Error('the S3 gateway fixture received no browser cookie')
-  return setCookie.split(';', 1)[0]!
 }
 
 function rawSocketText(data: RawData): string {
@@ -2642,6 +2660,7 @@ async function mountS3WebSocketGateway(
     websocketCompression: compression,
   })
   await ctx.plugin({ inject: [...connectionInject], apply: applyConnection })
+  provideS3BrowserAuthentication(ctx)
   await ctx.plugin(S3WireService)
   ;(ctx.get('typert') as { register(definition: unknown): void }).register({
     package: '@xmoon76/dsh-pi-tui/test-s3-wire',
@@ -2667,7 +2686,7 @@ test('the production Gateway negotiates permessage-deflate and delivers a 1KiB+ 
   const life = testLifecycle({ after: t.onTestFinished })
   const deflate = await mountS3WebSocketGateway(life, 'deflate')
   const socket = new WebSocket(`ws://127.0.0.1:${String(deflate.ctx.webServer.port)}/api/remote.mux`, {
-    headers: { cookie: browserCookieOf(deflate.ctx) },
+    headers: { cookie: S3_TEST_COOKIE },
   })
   await once(socket, 'open')
   assert.match(String(socket.extensions), /permessage-deflate/u,
@@ -2691,7 +2710,7 @@ test('the production Gateway negotiates permessage-deflate and delivers a 1KiB+ 
   // `none` mode negotiates no extension, so the setting owns the behavior.
   const plain = await mountS3WebSocketGateway(life, 'none')
   const plainSocket = new WebSocket(`ws://127.0.0.1:${String(plain.ctx.webServer.port)}/api/remote.mux`, {
-    headers: { cookie: browserCookieOf(plain.ctx) },
+    headers: { cookie: S3_TEST_COOKIE },
   })
   await once(plainSocket, 'open')
   assert.equal(String(plainSocket.extensions), '',

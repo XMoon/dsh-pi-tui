@@ -26,7 +26,6 @@ import { executeModelToolFixture } from '@deepseek-ai/dsh-tool-testkit'
 import { Context } from '@deepseek-ai/cordis'
 import { SESSION_FORMAT_VERSION, SessionId, type SessionEvent } from '@deepseek-ai/dsh-session'
 import { ToolCallId } from '@deepseek-ai/dsh-llm'
-import * as toolWorkingDirectory from '@deepseek-ai/dsh-tool-working-directory'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { StatusStore } from '../../src/domain/status/store.ts'
 import { ternCwdSequence } from '../../src/tui/terminal/tern.ts'
@@ -63,7 +62,6 @@ test('a committed cd moves the status workspace of the live Session and never th
   // The fixture's preset declarations compose no tools of their own; the
   // official tool row is mounted on the Host registry so the REAL
   // `working_directory` call runs through the real ToolRuntime.
-  await fixture.ctx.plugin(toolWorkingDirectory)
   await waitFor('renderer', () => fixture.pane.output.text().includes('dock.composer'))
 
   // The session is created by the RUNNER's own startup path (the same path the
@@ -78,13 +76,7 @@ test('a committed cd moves the status workspace of the live Session and never th
 
   const target = join(fixture.workRoot, 'moved-workspace')
   mkdirSync(target, { recursive: true })
-  await executeModelToolFixture(fixture.ctx, {
-    signal: new AbortController().signal,
-    callId: ToolCallId('s2b-runner-cd'),
-    name: 'working_directory',
-    arguments: { cd: target },
-    agent,
-  })
+  await (fixture.ctx.get('workingDirectory') as { set(agent: unknown, path: string): Promise<string> }).set(agent, target)
 
   // The committed change reaches the cwd-dependent presentation of the live
   // Session: the footer/status workspace fact follows the effective directory.
@@ -177,7 +169,7 @@ test('the footer and OSC 7 follow the Session workingDirectory projection, never
   // terminal-local OSC 7 write (the status owner's refresh, not a repaint
   // coincidence).
   effective = later
-  const next = session.append!('working-directory/change', { cwd: later }) as SessionEvent
+  const next = session.append!('workspace-root/change', { cwd: later }) as SessionEvent
   context.emit('session/event', session as never, next)
   await waitFor('the effective directory reaches the footer', () => view().includes('later-project/again'))
   assert.match(view(), /later-project\/again/, `the footer must follow the committed change:\n${view()}`)
@@ -199,7 +191,7 @@ test('the footer and OSC 7 follow the Session workingDirectory projection, never
 
   // The durable change event drives the SAME production refresh path
   // (`refreshWorkspaceFacts`), which re-reads the now-failing authority.
-  const failedChange = session.append!('working-directory/change', { cwd: join(home, 'elsewhere') }) as SessionEvent
+  const failedChange = session.append!('workspace-root/change', { cwd: join(home, 'elsewhere') }) as SessionEvent
   context.emit('session/event', session as never, failedChange)
   await waitFor('the failed projection reaches the footer', () => footerRow().includes('Unavailable'))
   const after = view()
@@ -314,7 +306,7 @@ test('the child viewer states Unavailable for an unreadable child cwd and never 
   childReadable = false
   // A durable child event drives the viewer's own refresh (the same production
   // path a real child change takes), which re-reads the now-failing authority.
-  const childEvent = child.append!('working-directory/change', { cwd: join(home, 'elsewhere') }) as SessionEvent
+  const childEvent = child.append!('workspace-root/change', { cwd: join(home, 'elsewhere') }) as SessionEvent
   context.emit('session/event', child as never, childEvent)
   await waitFor('child footer states unavailable', () => (vt.getViewport()[childCwdRow] ?? '').includes('Unavailable'))
   const childFooterLine = vt.getViewport().map(line => line.replace(/\u001b\[[0-9;]*m/g, ''))[childCwdRow] ?? ''

@@ -69,13 +69,14 @@ export function fakeAgent(sessionId: string, events: readonly { type: string }[]
   } as unknown as Agent
 }
 
-/** The four shipped rows WITH Chinese metadata, exactly as the dsh install's
+/** The five shipped rows WITH Chinese metadata, exactly as the dsh install's
  * agent-presets package ships them in its official shipped root. */
 /** The 0.1.7 shipped declarations publish no name/description of their
  * own (the official built-in classification); the TUI's fixed English copy
  * supplies the picker text. */
 export const SHIPPED_ROWS = [
   { id: 'standard' },
+  { id: 'chat' },
   { id: 'ptc' },
   { id: 'minimal' },
   { id: 'cordis' },

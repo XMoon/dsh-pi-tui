@@ -63,7 +63,7 @@ interface Row {
   id: string
   updatedAt: number
   cwd?: string
-  origin?: 'subagent'
+  origin?: 'subagent' | 'side' | 'rewind'
   blank?: boolean
   live?: boolean
 }

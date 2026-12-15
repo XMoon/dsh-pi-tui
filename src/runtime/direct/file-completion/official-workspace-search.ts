@@ -1,49 +1,50 @@
 /**
  * The OFFICIAL Host Workspace file search the sessionless `@file` surface uses
- * (M6-1/F5-B): a thin wrapper around the published
- * `@deepseek-ai/dsh-file-reference-local/search` primitive. It performs no
- * matching, ranking, traversal, path normalization or exclusion policy of its
- * own — the official `WorkspaceFileSearch` owns all of that, with the SAME
- * published defaults the official Host provider runs with:
+ * (M6-1/F5-B).
  *
- * ```text
- * maxResults            DEFAULT_FILE_SEARCH_MAX_RESULTS (20)
- * maxEntries            DEFAULT_FILE_SEARCH_MAX_ENTRIES (50_000)
- * excludedDirectories   DEFAULT_FILE_SEARCH_EXCLUDED_DIRECTORIES
- * ```
+ * DSH 0.3.0 no longer exports the `@deepseek-ai/dsh-file-reference-local/search`
+ * `WorkspaceFileSearch` primitive. The supported replacement is the official
+ * Host `workspaceFiles` Remote service's packaged-ripgrep `search`, which this
+ * module wraps: the official service owns traversal, matching, ranking,
+ * ignore/exclusion policy and the result cap. This module performs no matching
+ * or ranking of its own beyond the fixed result cap (`20`) the surface shows.
  *
  * The Direct in-process adapter and the Remote Host bridge both use this ONE
- * helper, so the two backends share the same discovery semantics. It is NOT
- * the retired Direct `fd`/`fdfind` scanner: no finder process, no custom
- * ranking, no broadened path syntax.
- *
- * CACHE BUDGET (plan §4.4): at most FOUR resident official indexes, evicted
- * least-recently-read while idle. When all four are in use, the fifth query
- * runs one temporary official search and disposes it in its own `finally` —
- * a live index is never interrupted and the map never grows past the budget.
- * Every entry is released on {@link OfficialWorkspaceSearchPool.dispose}.
+ * helper, so the two backends share the same discovery semantics. It is NOT the
+ * retired Direct `fd`/`fdfind` scanner: no finder process, no custom ranking,
+ * no broadened path syntax.
  *
  * @module @xmoon76/dsh-pi-tui/runtime/direct/file-completion/official-workspace-search
  */
 
-import {
-  DEFAULT_FILE_SEARCH_EXCLUDED_DIRECTORIES,
-  DEFAULT_FILE_SEARCH_MAX_ENTRIES,
-  DEFAULT_FILE_SEARCH_MAX_RESULTS,
-  WorkspaceFileSearch,
-  type FileSearchConfig,
-} from '@deepseek-ai/dsh-file-reference-local/search'
 import type { HostFileCandidate } from '../../host-file-port.ts'
 
-/** The fixed search configuration (the published official defaults). */
-const OFFICIAL_FILE_SEARCH_CONFIG: FileSearchConfig = {
-  maxResults: DEFAULT_FILE_SEARCH_MAX_RESULTS,
-  maxEntries: DEFAULT_FILE_SEARCH_MAX_ENTRIES,
-  excludedDirectories: DEFAULT_FILE_SEARCH_EXCLUDED_DIRECTORIES,
-}
+/** The fixed result cap the sessionless surface shows (preserves the prior default). */
+const OFFICIAL_FILE_SEARCH_MAX_RESULTS = 20
 
-/** The resident-index budget the plan fixes. */
-const MAX_RESIDENT_INDEXES = 4
+/** The official Host `workspaceFiles` faces this helper consumes: `search`
+ *  for a typed query and `list` for the bare continuation of the scope root. */
+export interface OfficialWorkspaceSearchBackend {
+  /** Read one Workspace directory's direct entries (the empty-query face). */
+  list?(
+    scope: { readonly workspaceRoot: string },
+    path: string,
+    signal: AbortSignal,
+  ): Promise<{
+    readonly path: string
+    readonly entries: readonly { readonly name: string; readonly type: string }[]
+  }>
+  search(
+    scope: { readonly workspaceRoot: string },
+    request: {
+      readonly query: string
+      readonly excludedPaths: readonly string[]
+      readonly includeHidden: boolean
+      readonly respectGitignore: boolean
+    },
+    signal: AbortSignal,
+  ): Promise<{ readonly matches: readonly { readonly path: string; readonly type: string }[] }>
+}
 
 /** One Workspace identity plus the canonical root the registry resolved. */
 export interface OfficialWorkspaceSearchRoot {
@@ -51,115 +52,71 @@ export interface OfficialWorkspaceSearchRoot {
   readonly path: string
 }
 
-interface ResidentIndex {
-  readonly canonicalPath: string
-  readonly search: WorkspaceFileSearch
-  active: number
-}
-
-function mapCandidates(candidates: readonly { readonly path: string; readonly kind: 'file' | 'directory' }[]): HostFileCandidate[] {
-  return candidates.map(candidate => ({ path: candidate.path, kind: candidate.kind }))
+function candidateKind(type: string): HostFileCandidate['kind'] | undefined {
+  return type === 'file' ? 'file' : type === 'directory' ? 'directory' : undefined
 }
 
 /**
- * The bounded official-search cache shared by the Direct adapter and the
- * Remote Host bridge. One instance per owning Host row (or Direct runner);
- * {@link dispose} releases every resident official index.
+ * The official-search wrapper shared by the Direct adapter and the Remote Host
+ * bridge. One instance per owning Host row (or Direct runner); it holds no
+ * resident index of its own — the official service owns the search.
  */
 export class OfficialWorkspaceSearchPool {
-  private readonly entries = new Map<string, ResidentIndex>()
-  private disposed = false
+  constructor(private readonly backend: OfficialWorkspaceSearchBackend | undefined) {}
 
   /**
    * Run ONE official workspace query against the registry-resolved root.
-   * `signal` cancels only this caller's wait, exactly like the official
-   * primitive. A disposed pool fails fast: no search is started for a row that
-   * is already gone.
+   * `signal` cancels only this caller's wait. A missing backend is an explicit
+   * unavailable capability, never a silent empty result.
    */
   async list(
     root: OfficialWorkspaceSearchRoot,
     query: string,
     signal: AbortSignal,
   ): Promise<readonly HostFileCandidate[]> {
-    if (this.disposed) throw new Error('the official workspace search pool is disposed')
+    if (this.backend === undefined) throw new Error('the official workspace search backend is unavailable')
     signal.throwIfAborted()
-    const key = root.workspaceId
-    let resident = this.entries.get(key)
-    if (resident !== undefined && resident.canonicalPath !== root.path) {
-      // The registry resolved a different canonical root for the same id: the
-      // old index belongs to another tree.
-      resident.search.dispose()
-      this.entries.delete(key)
-      resident = undefined
-    }
-    if (resident === undefined) {
-      if (!this.hasIdleSlot()) {
-        const temporary = new WorkspaceFileSearch(root.path, OFFICIAL_FILE_SEARCH_CONFIG)
-        try {
-          const candidates = await temporary.list(query, signal)
-          signal.throwIfAborted()
-          return mapCandidates(candidates)
-        } finally {
-          temporary.dispose()
-        }
-      }
-      resident = { canonicalPath: root.path, search: new WorkspaceFileSearch(root.path, OFFICIAL_FILE_SEARCH_CONFIG), active: 0 }
-      this.entries.set(key, resident)
-      this.evictBeyondBudget()
-    } else {
-      // Refresh recency: Map insertion order is the LRU order.
-      this.entries.delete(key)
-      this.entries.set(key, resident)
-    }
-    resident.active += 1
-    try {
-      const candidates = await resident.search.list(query, signal)
+    if (query.trim() === '') {
+      // The official search refuses a blank query: the bare `@` continuation
+      // is the official scope-root LISTING, never a fabricated empty search.
+      if (this.backend.list === undefined) throw new Error('the official workspace listing backend is unavailable')
+      const listing = await this.backend.list({ workspaceRoot: root.path }, '', signal)
       signal.throwIfAborted()
-      return mapCandidates(candidates)
-    } finally {
-      resident.active -= 1
+      const entries: HostFileCandidate[] = []
+      for (const entry of listing.entries) {
+        // The bare continuation keeps the search surface's default visibility:
+        // hidden entries (VCS metadata included) are not offered.
+        if (entry.name.startsWith('.')) continue
+        const kind = candidateKind(entry.type)
+        if (kind === undefined) continue
+        entries.push({ path: entry.name, kind })
+        if (entries.length >= OFFICIAL_FILE_SEARCH_MAX_RESULTS) break
+      }
+      return entries
     }
+    const result = await this.backend.search(
+      { workspaceRoot: root.path },
+      { query, excludedPaths: [], includeHidden: false, respectGitignore: true },
+      signal,
+    )
+    signal.throwIfAborted()
+    const candidates: HostFileCandidate[] = []
+    for (const match of result.matches) {
+      const kind = candidateKind(match.type)
+      if (kind === undefined) continue
+      candidates.push({ path: match.path, kind })
+      if (candidates.length >= OFFICIAL_FILE_SEARCH_MAX_RESULTS) break
+    }
+    return candidates
   }
 
   /**
-   * Mark every resident official index stale (the Host `tool/result`
-   * invalidation hook). The official primitive keeps answering from its stale
-   * entries while the rebuild happens behind the caret — that advisory
-   * freshness policy stays with the primitive.
+   * The official service performs a fresh search per call and keeps no resident
+   * index, so there is nothing to mark stale. Retained for the Host
+   * `tool/result` invalidation hook's unchanged call shape.
    */
-  invalidateAll(): void {
-    for (const resident of this.entries.values()) resident.search.invalidate()
-  }
+  invalidateAll(): void {}
 
-  /** Abort traversal, release every resident index (service/Host disposal). */
-  dispose(): void {
-    if (this.disposed) return
-    this.disposed = true
-    for (const resident of this.entries.values()) resident.search.dispose()
-    this.entries.clear()
-  }
-
-  private hasIdleSlot(): boolean {
-    if (this.entries.size < MAX_RESIDENT_INDEXES) return true
-    for (const resident of this.entries.values()) {
-      if (resident.active === 0) return true
-    }
-    return false
-  }
-
-  private evictBeyondBudget(): void {
-    while (this.entries.size > MAX_RESIDENT_INDEXES) {
-      let victimKey: string | undefined
-      for (const [key, resident] of this.entries) {
-        if (resident.active === 0) {
-          victimKey = key
-          break
-        }
-      }
-      if (victimKey === undefined) return
-      const victim = this.entries.get(victimKey)
-      this.entries.delete(victimKey)
-      victim?.search.dispose()
-    }
-  }
+  /** Release wrapper state (service/Host disposal). */
+  dispose(): void {}
 }

@@ -147,9 +147,7 @@ test('a REAL Direct resume of an interrupted-turn session mounts without waiting
   life.defer(() => disposeContext(context))
   await mountAgentLoopTestDependencies(context, { workingDirectory: true })
   await context.plugin(JsonlSessionPersistence, { root })
-  await context.inject(SqliteSessionQueryEngine.inject, queryCtx => {
-    new SqliteSessionQueryEngine(queryCtx, { path: ':memory:', openAt: 'first-search' })
-  })
+  await context.plugin(SqliteSessionQueryEngine, { path: ':memory:', openAt: 'first-search' })
   context.provide('appExit', () => {})
   context.provide(TUI_STARTUP_SERVICE, { sessionId: String(sessionId), shippedPresetRoot: home })
   await context.plugin(CommandRuntime)

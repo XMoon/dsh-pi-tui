@@ -135,7 +135,7 @@ test('the Host audit fails closed when the Connection owner row is not active', 
   ]
   context.provide('loader', { entries: () => entries, await: async () => {} } as never)
   const ownerPlugin = { name: 'pi-tui-host-runtime-owner', apply() {} }
-  const ownerFiber = await context.root.plugin(ownerPlugin)
+  const ownerFiber = await context[Context.root].plugin(ownerPlugin)
   try {
     assert.throws(
       () => collectHostEntryStatus(context, { profile: 'pi-tui' }, { fiber: ownerFiber, plugin: ownerPlugin }),

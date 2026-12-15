@@ -10,6 +10,7 @@ import { VirtualTerminal } from './virtual-terminal.ts'
 import { DirectHostFilePort } from '../../src/runtime/direct/host-file-direct.ts'
 import { suggestPathArgument } from '../../src/tui/file-completion/path-argument.ts'
 import type { HostFileScope } from '../../src/runtime/host-file-port.ts'
+import { workspaceFilesStub } from './workspace-files-stub.ts'
 
 /** The fixture's ONE confirmed Host Workspace identity (the scope a
  *  sessionless surface uses after the Host signed the Workspace). */
@@ -25,7 +26,7 @@ function hostPort(cwd: string): DirectHostFilePort {
           list: () => [],
           get: (id: string) => id === HARNESS_WORKSPACE_ID ? { path: cwd } : undefined,
         }
-      : undefined,
+      : name === 'workspaceFiles' ? workspaceFilesStub : undefined,
   })
 }
 

@@ -85,6 +85,7 @@ const ROWS = [
 const ROSTER_DTO = {
   presets: [
     { id: 'standard', isDefault: true },
+    { id: 'chat' },
     { id: 'ptc' },
     { id: 'minimal' },
     { id: 'cordis' },
@@ -131,7 +132,7 @@ test('real /preset: immediate Loading → Ready Catalog → pointer browse/Detai
   gate.resolve(ROSTER_DTO)
   await waitForText(t, 'Standard mode (standard)')
   assert.equal(rosterCalls, 1, 'one command-owned roster read')
-  assert.ok(viewOf(t.vt).includes('Built-in · 4') && viewOf(t.vt).includes('Custom · 1'),
+  assert.ok(viewOf(t.vt).includes('Built-in · 5') && viewOf(t.vt).includes('Custom · 1'),
     `the ready Catalog groups the roster:\n${viewOf(t.vt)}`)
 
   // FIRST pointer click on a not-selected row: browse only.
@@ -248,7 +249,8 @@ test('the explicit Set default action runs the ONE Config writer and refreshes o
   await t.run('')
   await waitForText(t, 'Agent presets')
   await waitForText(t, 'Standard mode (standard)')
-  t.vt.sendInput(DOWN) // standard -> ptc
+  t.vt.sendInput(DOWN) // standard -> chat
+  t.vt.sendInput(DOWN) // chat -> ptc
   await t.vt.waitForRender()
   t.vt.sendInput(TAB)
   await t.vt.waitForRender()
@@ -544,7 +546,8 @@ test('real /preset: Details Tab→Tab→Enter saves the default and syncs the bl
   })
   await t.run('')
   await waitForText(t, 'Standard mode (standard)')
-  t.vt.sendInput('\x1b[B') // standard -> ptc
+  t.vt.sendInput('\x1b[B') // standard -> chat
+  t.vt.sendInput('\x1b[B') // chat -> ptc
   await t.vt.waitForRender()
   t.vt.sendInput('\r')
   await waitForText(t, 'Preset details · PTC mode')

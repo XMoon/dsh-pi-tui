@@ -12,6 +12,7 @@
  */
 
 import assert from 'node:assert/strict'
+import { ToolStep } from '@deepseek-ai/dsh-tools/pipeline'
 import { join } from 'node:path'
 import { test } from 'vitest'
 import type { Agent } from '@deepseek-ai/dsh-agent'
@@ -66,30 +67,15 @@ async function toolCall(ctx: Context, name: string, agent: Agent, args: unknown)
   content?: readonly { type?: string; text?: string }[]
   error?: { info?: { code?: string } }
 }> {
-  const tools = ctx.tools as unknown as {
-    resolve(context: {
-      readonly agent: Agent
-      readonly modelSelection: { readonly provider: string; readonly model: string }
-      readonly signal: AbortSignal
-    }): Promise<{ dispose(): void }>
-  }
-  const toolSet = await tools.resolve({
-    agent,
-    modelSelection: { provider: 'scripted', model: 'review-model' },
+  const toolStep = ToolStep.capture(ctx.tools, agent)
+  return await executeModelToolFixture(ctx, {
     signal,
+    callId: ToolCallId(`rc2-base-team-${++callCounter}`),
+    name,
+    arguments: args,
+    agent,
+    toolStep,
   })
-  try {
-    return await executeModelToolFixture(ctx, {
-      signal,
-      callId: ToolCallId(`rc2-base-team-${++callCounter}`),
-      name,
-      arguments: args,
-      agent,
-      toolSet: toolSet as never,
-    })
-  } finally {
-    toolSet.dispose()
-  }
 }
 
 function resultText(result: { content?: readonly { type?: string; text?: string }[] }): string {

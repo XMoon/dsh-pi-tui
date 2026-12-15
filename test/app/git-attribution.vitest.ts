@@ -74,6 +74,10 @@ test('one real SystemPrompt registration follows mode and model-route changes', 
   const { default: SystemPrompt, renderPrompt } = await import('@deepseek-ai/dsh-system-prompt')
   const ctx = new RealContext()
   t.onTestFinished(async () => { await ctx.fiber.dispose() })
+  // DSH 0.3.0's SystemPrompt injects `sessionProjections` (section admissions).
+  ctx.provide('sessionProjections', {
+    register: async () => ({ key: 'systemSections', stateOf: () => undefined }),
+  } as never)
   await ctx.plugin(SystemPrompt, { personaPrefix: '', personaSuffix: '' })
   const systemPrompt = ctx.get('systemPrompt') as unknown as {
     section(section: Parameters<SystemPromptLike['section']>[0]): () => void
@@ -132,6 +136,9 @@ test('the `minimal` preset contract: a COMPLETE persona suppresses every TUI pro
   const renderWithPersona = async (persona: { prefix: string, complete: boolean }, displayPreset: DisplayState['preset']): Promise<string> => {
     const ctx = new RealContext()
     t.onTestFinished(async () => { await ctx.fiber.dispose() })
+    ctx.provide('sessionProjections', {
+      register: async () => ({ key: 'systemSections', stateOf: () => undefined }),
+    } as never)
     await ctx.plugin(SystemPrompt, { personaPrefix: '', personaSuffix: '' })
     const systemPrompt = ctx.get('systemPrompt') as unknown as {
       assemble(options?: unknown): Promise<Parameters<typeof renderPrompt>[0]>

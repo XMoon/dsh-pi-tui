@@ -2051,7 +2051,6 @@ export interface SettingsWorkspaceOpenOptions {
    */
   readonly onOpenPlugins?: (
     onYieldNavigation: () => void,
-    onManageComputerUse: () => string | undefined,
   ) => import('./tui/plugin-manager/workspace.ts').EmbeddedPluginPage | undefined
   /** Fired once when the workspace is torn down by ANY path, with the reason
    *  the lease really closed. `user-exit` is the panel's own L0 Esc/Close
@@ -2131,7 +2130,6 @@ export interface SettingsWorkspaceOpenOptions {
   /** PR-5/MAC-09 v2: the ONE same-lease Computer Use page factory. */
   readonly createComputerUsePage?: (
     done: () => void,
-    openPlugins: () => void,
   ) => import('./tui/panels/settings-workspace-panel.ts').EmbeddedSpecialistPage | undefined
   /**
    * PR-A: the ONE same-lease `Host · Web UI` page factory. The page paints the

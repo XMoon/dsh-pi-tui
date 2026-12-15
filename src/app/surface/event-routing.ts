@@ -515,7 +515,7 @@ export function createEventRouting<Event extends RoutedSessionEvent>(
     // identity fallback and the terminal-local OSC 7 through THIS refresh —
     // the header keeps the original project and is never rendered as the
     // live workspace.
-    if (event.type === 'working-directory/change') source.refreshWorkspaceFacts()
+    if (event.type === 'working-directory/change' || event.type === 'workspace-root/change') source.refreshWorkspaceFacts()
     // A permission switch (command, Shift+Tab, settings panel) lands as
     // knob events between turns: refresh the footer mode badge right away
     // instead of waiting for the next step/turn boundary.

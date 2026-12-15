@@ -476,7 +476,6 @@ function fakeRunnerDeps(options: {
       acpAccess: runner.acpAccess,
       mcpServers: runner.mcpServers,
       cuaAccess: runner.cuaAccess,
-      pluginManager: runner.pluginManager,
       hostShellCompletion: { pathAuthority: 'host' as const, pathLiteralDialect: 'bash', complete: async () => ({ kind: 'unavailable' as const, reason: 'test Host unavailable' }) },
     },
     session: {

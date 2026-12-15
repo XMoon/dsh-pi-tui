@@ -18,10 +18,12 @@
  * @module @xmoon76/dsh-pi-tui/test/integration/host-sections-fr5b
  */
 import assert from 'node:assert/strict'
+import { createLiveSession } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { test, type TestContext } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import Loader from '@deepseek-ai/cordis-plugin-loader'
-import SessionStore, { SessionId } from '@deepseek-ai/dsh-session'
+import SessionStore from '@deepseek-ai/dsh-session-store'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import DeepSeekLlmApiExtensions from '@deepseek-ai/dsh-deepseek-llm-api-extensions'
 import SubprocessLocal from '@deepseek-ai/dsh-subprocess-local'
 import SandboxLocal from '@deepseek-ai/dsh-sandbox-local'
@@ -309,12 +311,12 @@ test('the saved Session-log switch changes the real plugin contribution for the 
   if (opened.kind !== 'ready') return
   assert.equal(opened.effective.enabled, true)
 
-  const session = ctx.sessions.create(SessionId('fr5b-session-log') as never)
+  const session = await createLiveSession(ctx, { id: SessionId('fr5b-session-log') as never })
   session.append('user/message',
     createUserMessage({ content: [{ type: 'text', text: 'hello session log' }], source: { kind: 'user' } }),
     { surfaceOp: 'append' })
   const prepare = async () => ctx.deepseekLlmApiExtensions.prepare({
-    body: { messages: [] }, signal: new AbortController().signal, sessionId: String(session.id),
+    hostname: 'api.deepseek.com', body: { messages: [] }, signal: new AbortController().signal, sessionId: String(session.id),
   })
   const logField = (fields: Readonly<Partial<Record<string, unknown>>>): DeepSeekSessionLogExtension | undefined =>
     fields.dsh_session_log as DeepSeekSessionLogExtension | undefined

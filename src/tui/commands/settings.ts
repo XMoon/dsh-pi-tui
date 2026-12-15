@@ -120,7 +120,6 @@ type SettingsCommandRunner = Pick<
   | 'config'
   | 'createPluginManagerPage'
   | 'cuaAccess'
-  | 'pluginManager'
   | 'policy'
   | 'sessionPolicyGeneration'
   | 'currentNotificationMethod'
@@ -1206,7 +1205,7 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
         },
       },
       {
-        onOpenPlugins: (onYieldNavigation, onManageComputerUse) => runner.createPluginManagerPage(onYieldNavigation, onManageComputerUse),
+        onOpenPlugins: (onYieldNavigation) => runner.createPluginManagerPage(onYieldNavigation),
         onCommit: async (request) => {
           const result = await commitSettingsWorkspaceField(request, pinnedApprovalScope())
           // Only a session that still belongs to THIS open may update the
@@ -1486,16 +1485,14 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
           return page
         },
         // PR-5/MAC-09 v2: the ONE per-open Computer Use page. The controller
-        // reads the official CUA access port and reuses the existing Plugin
-        // Manager roster + preset-default writer; the page is disposed by the
-        // Settings lease and owns no second permission store.
-        createComputerUsePage: (done, openPlugins) => {
+        // reads the official CUA access port and reuses the existing
+        // preset-default writer; the page is disposed by the Settings lease and
+        // owns no second permission store.
+        createComputerUsePage: (done) => {
           const cuaAccess = runner.cuaAccess
-          const pluginManager = runner.pluginManager
-          if (cuaAccess === undefined || pluginManager === undefined) return undefined
+          if (cuaAccess === undefined) return undefined
           const controller = new CuaAccessSettingsController({
             cuaAccess,
-            pluginManager,
             presetDefault: runner.config.presetDefault,
             diag: runner.diag,
             locale: () => {
@@ -1507,7 +1504,6 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
             controller,
             requestRender: () => { if (!app.isDisposed()) app.requestRender() },
             done,
-            openPlugins,
             diag: runner.diag,
           })
         },
@@ -4085,7 +4081,7 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
     // specialist. It carries NO `edit`: the page writes only through the
     // official CUA access port, and the row is omitted when that port is not
     // part of this composition (never painted as an inert control).
-    const computerUseRow: SettingsWorkspaceRow | undefined = runner.cuaAccess === undefined || runner.pluginManager === undefined
+    const computerUseRow: SettingsWorkspaceRow | undefined = runner.cuaAccess === undefined
       ? undefined
       : {
         id: 'computer-use',
@@ -4094,8 +4090,8 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
         summary: COMPUTER_USE_ROW_SUMMARY,
         scope: 'DSH Host · official Computer Use provider',
         freshness: 'runtime',
-        description: 'Manage the official Computer Use provider: the bundle selection, the two independent macOS privileges (Accessibility and Screen Recording), the official helper identity, the PTC default/execution facts and the persisted application decisions. '
-          + 'Request/Open only ask the Host provider to show its guidance; only a fresh Host observation paints Allowed. Revoke removes one persisted application decision; disabling the bundle is managed in Plugins.',
+        description: 'Manage the official Computer Use provider: the two independent macOS privileges (Accessibility and Screen Recording), the official helper identity, the PTC default/execution facts and the persisted application decisions. '
+          + 'Enablement is the profile\'s built-in plugin setting (ui-cua.enabled). Request/Open only ask the Host provider to show its guidance; only a fresh Host observation paints Allowed. Revoke removes one persisted application decision.',
         specialist: 'computer-use',
       }
     const mcpServersRow: SettingsWorkspaceRow | undefined = runner.mcpServers === undefined ? undefined : {

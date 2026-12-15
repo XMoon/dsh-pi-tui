@@ -2,9 +2,10 @@
  *
  * The copy is a verbatim transcription of the official Web surface's curated
  * help, pinned to
- * `deepseek-ai/deepseek-harness@d743267388641bc76f17c45ce8b4c231aed1d32c`
- * `packages/client/ui-agent-preset/src/client/guide-locales.ts` (the `guideEn`
- * seat): the intro, the mode explanation and the usage examples, unchanged.
+ * `deepseek-ai/deepseek-harness@3c8592f5417a5cb74e52832ac656260f3a3b58ee` (tag
+ * `dsh-v0.3.0-rc.2`) `packages/client/ui-agent-preset/src/client/guide-locales.ts`
+ * (the `guideEn` seat): the intro, the mode explanation and the usage examples,
+ * unchanged.
  * Refreshing the official wording means refreshing that pin — this module never
  * translates, rewrites or generates guide text of its own.
  *
@@ -33,13 +34,14 @@ interface BuiltInGuideCopy {
   readonly usage: string
 }
 
-/** The four shipped presets' pinned official copy, keyed by shipped id. */
+/** The five shipped presets' pinned official copy, keyed by shipped id. */
 const BUILT_IN_GUIDES: Readonly<Record<string, BuiltInGuideCopy>> = {
   standard: {
     intro: 'Choose Standard mode when starting a new task. Describe what you want to accomplish, point to the relevant files, and explain how to check the result.',
     explanation: [
       '### How it works',
-      'The agent calls tools directly to read and edit files, search, and run terminal commands. It includes Skills, planning, goals, subagents, workflows, and context compaction.',
+      'The agent calls tools directly to read and edit files, search, and run terminal commands. It includes Skills, planning, goals, subagents, workflows, plugin management, read-only runtime inspection, and context compaction.',
+      'For questions about DSH and plugin or preset work you request, the dsh-doc skill guides the agent to the installed documentation and source. Its instructions load only when requested or relevant; loading it does not change files, tools, or the profile.',
       '### When to choose it',
       'Start here for everyday coding, file work, and research. Standard mode can also write scripts and process files in batches. PTC changes how tool calls are organized; it is not required for batch tasks.',
     ].join('\n\n'),
@@ -50,6 +52,23 @@ const BUILT_IN_GUIDES: Readonly<Record<string, BuiltInGuideCopy>> = {
       '### Organize project notes',
       '> Read the Markdown notes in this project. Summarize the agreed decisions and open questions, with links to the source files.',
       'Expected output: a summary with references that you can check against the original notes.',
+    ].join('\n\n'),
+  },
+  chat: {
+    intro: 'Choose Chat mode when starting a new task that is a conversation: ask a question, talk through an idea, or have it look something up on the web.',
+    explanation: [
+      '### What is included',
+      'A one-sentence system prompt, web search, and link reading. With each message the model is told the date, weekday, and language. Older history is compacted automatically under context pressure; use /compact while the agent is idle to compact it manually. The built-in preset does not load Skills, planning, file tools, or a terminal.',
+      '### When to choose it',
+      'Use it for conversation and for answers that need current information from the web. It cannot read or change files in the workspace or run commands; choose Standard mode for that work.',
+    ].join('\n\n'),
+    usage: [
+      '### Ask about something current',
+      '> What changed in the latest stable Node.js release? List the main changes and link to the sources.',
+      'Expected output: a short answer with links to the pages it used.',
+      '### Talk through an idea',
+      '> I am preparing a ten-minute talk on prompt caching for an engineering team. Suggest an outline and one example worth showing.',
+      'Expected output: an outline in the conversation. No files are created.',
     ].join('\n\n'),
   },
   ptc: {
@@ -75,7 +94,7 @@ const BUILT_IN_GUIDES: Readonly<Record<string, BuiltInGuideCopy>> = {
     intro: 'Choose Minimal mode for a new task. For a comparison, hold the model, permissions, input, and starting workspace state constant across runs.',
     explanation: [
       '### What is included',
-      'One persistent shell tool and a fixed system prompt. The built-in preset does not load Skills, planning, context compaction, or the standard runtime context.',
+      'One persistent shell tool, read_image, and a fixed system prompt. Image reading requires an image-capable model. Older history is compacted automatically under context pressure; use /compact while the agent is idle to compact it manually. The built-in preset does not load Skills, planning, or the standard runtime context.',
       '### When to choose it',
       'Use it as a baseline for experiments and comparisons. It can still read files and execute scripts through shell commands, but offers fewer built-in ways to manage a long task. Fewer tools does not necessarily make it easier for a beginner.',
     ].join('\n\n'),
@@ -89,7 +108,7 @@ const BUILT_IN_GUIDES: Readonly<Record<string, BuiltInGuideCopy>> = {
     intro: 'Choose Creator mode for a new task. Describe the capability you want, where it should appear, and how you will verify it.',
     explanation: [
       '### What you can create',
-      'Creator mode includes the standard task tools plus runtime inspection, persistent plugin management, and guidance for authoring Cordis plugins and agent presets. It can create a plugin that adds a capability or UI, or a preset that combines tools and prompts for a particular job.',
+      'Creator mode focuses on customizing DSH. It shares read-only runtime inspection and dsh-doc guidance with Standard mode. The agent can create a plugin that adds a capability or UI, or a preset that combines tools and prompts for a particular job.',
       '### Plugins and modes',
       'A plugin adds capabilities to DSH, such as a tool, a service connection, or a UI entry. A mode is an agent preset that selects tools and defines how the agent works in a task. A plugin can be included in a custom preset.',
       '### How the result takes effect',
@@ -132,7 +151,7 @@ function copyMarkdown(copy: BuiltInGuideCopy): string {
  * `isBuiltInPresetRow` produced from the raw roster DTO. It is checked FIRST and
  * on its own: the shipped-id table is consulted only for a row the official
  * classification really calls shipped, so a user declaration that happens to
- * reuse `standard`/`ptc`/`minimal`/`cordis` (and therefore publishes its own
+ * reuse `standard`/`chat`/`ptc`/`minimal`/`cordis` (and therefore publishes its own
  * `name`) keeps its own copy and never inherits an official Guide.
  */
 export function builtInGuide(row: { readonly id: string; readonly builtIn: boolean }): string | undefined {

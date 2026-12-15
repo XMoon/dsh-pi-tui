@@ -78,9 +78,9 @@ function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void } {
 
 /* --------------------------------------------------------------- fixtures */
 
-/** The four shipped declarations publish no name/description; the TUI's own
+/** The five shipped declarations publish no name/description; the TUI's own
  *  English copy supplies them (the official built-in classification). */
-const SHIPPED_ROWS = [{ id: 'standard' }, { id: 'ptc' }, { id: 'minimal' }, { id: 'cordis' }]
+const SHIPPED_ROWS = [{ id: 'standard' }, { id: 'chat' }, { id: 'ptc' }, { id: 'minimal' }, { id: 'cordis' }]
 
 const REVIEWER = {
   id: 'reviewer',
@@ -277,7 +277,7 @@ test('a zero-match search is distinct text and disables both writes', async () =
 test('the Catalog groups Built-in first then Custom, with the group counts', async () => {
   const h = await openPanel({ hydrate: roster({ defaultId: 'standard' }) })
   const rows = contentLines(h.vt)
-  const builtIn = rows.findIndex(line => line.includes('Built-in · 4'))
+  const builtIn = rows.findIndex(line => line.includes('Built-in · 5'))
   const custom = rows.findIndex(line => line.includes('Custom · 1'))
   assert.ok(builtIn >= 0, `the Built-in group must paint with its count:\n${viewOf(h.vt)}`)
   assert.ok(custom > builtIn, `Custom must follow Built-in:\n${viewOf(h.vt)}`)
@@ -334,6 +334,7 @@ test('the browse target carries Draft only when it is not a committed relationsh
   const h = await openPanel({ hydrate: roster({ defaultId: 'standard' }), sessionless: false })
   h.vt.sendInput(DOWN)
   h.vt.sendInput(DOWN)
+  h.vt.sendInput(DOWN)
   await h.vt.waitForRender()
   const draftRow = rowOf(h.vt, '[draft]')
   assert.ok((linesOf(h.vt)[draftRow] ?? '').includes('Minimal mode'), `the moved target is the Draft:\n${viewOf(h.vt)}`)
@@ -378,7 +379,7 @@ test('Details is ONE scrolled reader: the complete description and shipped guide
   assert.ok(first.includes('Use: next session only'), `the sessionless scope fact must paint:\n${first}`)
   assert.ok(first.includes('Scope'), first)
   assert.ok(first.includes('Description'), first)
-  assert.ok(first.includes('Full coding agent'), `the description must lead the reader:\n${first}`)
+  assert.ok(first.includes('Work with code, files, and information'), `the description must lead the reader:\n${first}`)
   assert.ok(first.includes('Mode details') && first.includes('How it works'), first)
   assert.ok(!first.includes('###'), 'Markdown heading syntax must not leak')
   // The official guide is INLINE in the SAME body, not a second page.
@@ -821,7 +822,7 @@ test('a wheel anywhere on the Catalog revokes an outstanding footer press', asyn
   const useCol = cellIndexOf(h.vt, useRow, 'Use next') + 2
   sgrPress(h.vt, useCol, useRow)
   // The wheel lands on the group header row (neither an item nor the footer).
-  const headerRow = rowOf(h.vt, 'Built-in · 4')
+  const headerRow = rowOf(h.vt, 'Built-in · 5')
   h.vt.sendInput(`\x1b[<65;${Math.max(1, cellIndexOf(h.vt, headerRow, 'Built-in') + 2)};${headerRow + 1}M`)
   await h.vt.waitForRender()
   sgrRelease(h.vt, useCol, useRow)
@@ -1058,6 +1059,7 @@ test('a panel mounted by the previous close callback wins the new open request',
 test('Details Tab/Shift+Tab walks reader → Use → Set default and keeps the reader scroll', async () => {
   const h = await openPanel({ hydrate: roster({ defaultId: 'standard' }) })
   h.vt.sendInput(DOWN)
+  h.vt.sendInput(DOWN)
   h.vt.sendInput(DOWN) // minimal is not the default
   await h.vt.waitForRender()
   h.vt.sendInput(ENTER)
@@ -1109,6 +1111,7 @@ test('Details pointer Use/Default use the ONE painted span and reject a crossed 
   const h = await openPanel({ fullscreen: true, hydrate: roster({ defaultId: 'standard' }) })
   h.vt.sendInput(DOWN)
   h.vt.sendInput(DOWN)
+  h.vt.sendInput(DOWN)
   await h.vt.waitForRender()
   h.vt.sendInput(ENTER)
   await h.vt.waitForRender()
@@ -1129,6 +1132,7 @@ test('Details pointer Use/Default use the ONE painted span and reject a crossed 
 
   // Positive pointer Default on a fresh Details page.
   const d = await openPanel({ fullscreen: true, hydrate: roster({ defaultId: 'standard' }) })
+  d.vt.sendInput(DOWN)
   d.vt.sendInput(DOWN)
   d.vt.sendInput(DOWN)
   await d.vt.waitForRender()
@@ -1292,6 +1296,7 @@ test('Details reader wheel/Tab keep their own contexts and Back preserves the Ca
   const h = await openPanel({ fullscreen: true, hydrate: roster({ defaultId: 'standard' }) })
   h.vt.sendInput(DOWN)
   h.vt.sendInput(DOWN)
+  h.vt.sendInput(DOWN)
   await h.vt.waitForRender()
   h.vt.sendInput(ENTER)
   await h.vt.waitForRender()
@@ -1310,6 +1315,7 @@ test('Details reader wheel/Tab keep their own contexts and Back preserves the Ca
   h.app.dispose()
 
   const b = await openPanel({ fullscreen: true, hydrate: roster({ defaultId: 'standard' }) })
+  b.vt.sendInput(DOWN)
   b.vt.sendInput(DOWN)
   await b.vt.waitForRender()
   b.vt.sendInput(ENTER)

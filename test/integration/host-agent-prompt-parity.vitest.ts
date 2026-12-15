@@ -195,7 +195,7 @@ async function directAgentOn(
   },
   view: { readonly focus: boolean },
   sessionId: string,
-  options: { readonly origin?: 'subagent' } = {},
+  options: { readonly origin?: 'subagent' | 'side' | 'rewind' } = {},
 ): Promise<{ agent: { followup(message: unknown): unknown; whenIdle(): Promise<unknown>; ctx: Context; session: { id: string } }; dispose(): Promise<void> }> {
   const composition = await composeDirectAgent(
     ctx,

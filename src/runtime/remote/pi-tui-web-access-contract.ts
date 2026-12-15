@@ -77,10 +77,56 @@ export type PiTuiWebAccessCallResult = RemoteResult<PiTuiWebAccessStatus>
  * explicit user action (`Open Browser` / `Copy Link`), it is never stored in a
  * status object and it must never reach a log, a diagnostic, a trace or the
  * transcript. There is exactly one field: the Host builds it from the official
- * `connection.authenticatedUrl(webServer.getOrigin() + '/')`.
+ * `webserver/entry-url` provider for `webServer.getOrigin() + '/'`.
  */
 export interface PiTuiWebAccessAuthenticatedUrl {
   readonly url: string
+}
+
+/** One entry contributed to the official `webserver/entry-url` collection. */
+export interface PiTuiEntryUrlLike {
+  readonly label?: string
+  readonly url?: unknown
+  readonly open?: boolean
+}
+
+/** The structural Cordis emitter used to collect official entry URLs. */
+export interface PiTuiEntryUrlEmitter {
+  emit(
+    subject: unknown,
+    event: 'webserver/entry-url',
+    baseUrl: string,
+    entries: PiTuiEntryUrlLike[],
+  ): void
+}
+
+/**
+ * Resolve one official authenticated entry URL for `baseUrl` through the
+ * `webserver/entry-url` collection. The selected URL must preserve the base
+ * origin and path and carry exactly one non-empty `token` query parameter.
+ */
+export function resolveOfficialAuthenticatedUrl(
+  emitter: PiTuiEntryUrlEmitter,
+  webServer: unknown,
+  baseUrl: string,
+): string | undefined {
+  const target = new URL(baseUrl)
+  const entries: PiTuiEntryUrlLike[] = []
+  emitter.emit(webServer, 'webserver/entry-url', baseUrl, entries)
+  for (const entry of entries) {
+    if (typeof entry.url !== 'string' || entry.url === '') continue
+    let candidate: URL
+    try {
+      candidate = new URL(entry.url)
+    } catch {
+      continue
+    }
+    if (candidate.origin !== target.origin || candidate.pathname !== target.pathname) continue
+    const tokens = candidate.searchParams.getAll('token')
+    if (tokens.length !== 1 || tokens[0] === '') continue
+    return entry.url
+  }
+  return undefined
 }
 
 /** One strict JSON codec that validates a wire boolean. */

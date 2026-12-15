@@ -96,7 +96,7 @@ export async function mountVisualToolsSettingsPlane(
     cwd: root,
     home: root,
     startedBundles: [],
-    overlays: [],
+    overlayPaths: [],
     telemetryDisabledEnv: undefined,
   } as never)
   await ctx.plugin(ConfigEditor)

@@ -54,6 +54,8 @@ import type { Context } from '@deepseek-ai/cordis'
 import { TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
 import {
   PI_TUI_WEB_ACCESS_NAMESPACE,
+  resolveOfficialAuthenticatedUrl,
+  type PiTuiEntryUrlEmitter,
   type PiTuiWebAccessAuthenticatedUrl,
   type PiTuiWebAccessStatus,
 } from '../../../runtime/remote/pi-tui-web-access-contract.ts'
@@ -225,8 +227,8 @@ export class PiTuiWebAccessHostService extends TypertRemoteService {
 
   /**
    * The private authenticated-URL method (`piTuiWebAccess/getAuthenticatedUrl`):
-   * the official launch URL of THIS Host's Web frontend, built by the official
-   * `connection.authenticatedUrl(webServer.getOrigin() + '/')`.
+   * the official launch URL of THIS Host's Web frontend, contributed through the
+   * official `webserver/entry-url` collection for `webServer.getOrigin() + '/'`.
    *
    * It answers ONLY while the live roster/status is `enabled`. The value carries
    * the official launch token, so this method never stores it, never adds it to
@@ -242,15 +244,19 @@ export class PiTuiWebAccessHostService extends TypertRemoteService {
         ? `web access: the official Web frontend is unavailable (${status.reason})`
         : 'web access: the official Web frontend is not enabled')
     }
-    const connection = this.ctx.get('connection') as { authenticatedUrl?(baseUrl: string): string } | undefined
-    if (connection === undefined || typeof connection.authenticatedUrl !== 'function') {
-      throw new Error('web access: the Host has no official Connection service')
-    }
     const webServer = this.ctx.get('webServer') as { getOrigin?(): string } | undefined
     if (webServer === undefined || typeof webServer.getOrigin !== 'function') {
       throw new Error('web access: the Host has no official WebServer service')
     }
-    return { url: connection.authenticatedUrl(`${webServer.getOrigin()}/`) }
+    const url = resolveOfficialAuthenticatedUrl(
+      this.ctx as unknown as PiTuiEntryUrlEmitter,
+      webServer,
+      `${webServer.getOrigin()}/`,
+    )
+    if (url === undefined) {
+      throw new Error('web access: the Host has no official authenticated entry URL provider')
+    }
+    return { url }
   }
 
   /**

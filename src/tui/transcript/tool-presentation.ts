@@ -655,6 +655,10 @@ function summarizeAgentEntries(entries: readonly unknown[]): AgentListSummary {
 export function summarizeAgentListResult(text: string): AgentListSummary | undefined {
   const parsed = parseJsonValue(text)
   if (Array.isArray(parsed)) return summarizeAgentEntries(parsed)
+  if (typeof parsed === 'object' && parsed !== null) {
+    const members = (parsed as { readonly agents?: unknown }).agents
+    if (Array.isArray(members)) return summarizeAgentEntries(members)
+  }
 
   const trimmed = text.trim()
   if (trimmed === '(no subagents)') return { total: 0, running: 0, idle: 0, ready: 0 }

@@ -2,8 +2,9 @@
  * The per-open Computer Use settings controller (PR-5 / MAC-09 v2, SUX-08).
  *
  * The Host/provider stays the only authority; these tests prove the Client
- * controller's own contract: a disabled bundle is never queried, reads settle
- * independently, a published observation identity retires older captures, an
+ * controller's own contract: an unavailable provider is never a permission
+ * denial, reads settle independently, a published observation identity retires
+ * older captures, an
  * action is re-proved against the exact painted capture, writes are serialized
  * with exact ids, the Computer Use preset default is a GUARDED decision, and a
  * closed page discards late/superseded results.
@@ -14,13 +15,17 @@ import assert from 'node:assert/strict'
 import { test } from 'vitest'
 import {
   CuaAccessSettingsController,
-  CUA_BUNDLE_NAME,
   cuaActionAdmitted,
   type CuaAccessSettingsSnapshot,
   type CuaActionCapture,
 } from '../../src/app/command/cua-access-settings.ts'
-import type { CuaAccessPort, CuaApplicationState, CuaPtcConfiguration, CuaSystemStatus } from '../../src/runtime/cua-access-port.ts'
-import type { PluginManagerPort } from '../../src/runtime/plugin-manager-port.ts'
+import {
+  CuaAccessUnavailableError,
+  type CuaAccessPort,
+  type CuaApplicationState,
+  type CuaPtcConfiguration,
+  type CuaSystemStatus,
+} from '../../src/runtime/cua-access-port.ts'
 import type { PresetDefaultConfig } from '../../src/runtime/config-port.ts'
 import { SupersededReadError } from '../../src/runtime/read-error.ts'
 
@@ -68,32 +73,6 @@ function cuaPort(overrides: Partial<CuaAccessPort> = {}): { port: CuaAccessPort;
   return { port, calls }
 }
 
-function pluginManager(bundle?: { enabled: boolean; availability?: 'installation' | 'profile' | 'missing'; version?: string; error?: { code: string } }): PluginManagerPort {
-  return {
-    snapshot: async () => ({
-      bundles: bundle === undefined
-        ? []
-        : [{
-          name: CUA_BUNDLE_NAME,
-          official: true,
-          availability: bundle.availability ?? 'installation',
-          enabled: bundle.enabled,
-          installed: false,
-          optional: true,
-          removable: false,
-          rows: [],
-          overrides: [],
-          ...(bundle.version === undefined ? {} : { version: bundle.version }),
-          ...(bundle.error === undefined ? {} : { error: bundle.error }),
-        }],
-      plugins: [],
-      registries: {} as never,
-      exemptions: [],
-      exemptionWarnings: [],
-    }),
-  } as unknown as PluginManagerPort
-}
-
 function presetDefault(initial = 'default'): {
   config: PresetDefaultConfig
   calls: string[]
@@ -130,7 +109,6 @@ function presetDefault(initial = 'default'): {
 }
 
 function controller(options: {
-  bundle?: Parameters<typeof pluginManager>[0]
   port?: CuaAccessPort
   preset?: PresetDefaultConfig
 } = {}): { controller: CuaAccessSettingsController; portCalls: string[] } {
@@ -138,7 +116,6 @@ function controller(options: {
   const port = options.port ?? fake.port
   const controller = new CuaAccessSettingsController({
     cuaAccess: port,
-    pluginManager: pluginManager(options.bundle ?? { enabled: true, version: '0.2.2-rc.5' }),
     presetDefault: options.preset ?? presetDefault().config,
     locale: () => 'zh',
     diag: quietDiag,
@@ -146,14 +123,65 @@ function controller(options: {
   return { controller, portCalls: fake.calls }
 }
 
-test('a disabled bundle is never queried and reads as disabled, not denied', async () => {
-  const { controller: page, portCalls } = controller({ bundle: { enabled: false } })
+test('an unavailable provider is never a permission denial and offers no action', async () => {
+  const unavailable = new CuaAccessUnavailableError('the official Computer Use provider is not loaded')
+  const fake = cuaPort({
+    readSystemStatus: async () => { throw unavailable },
+    readApplications: async () => { throw unavailable },
+    readPtcConfiguration: async () => { throw unavailable },
+  })
+  const page = new CuaAccessSettingsController({
+    cuaAccess: fake.port,
+    presetDefault: presetDefault().config,
+    locale: () => 'zh',
+    diag: quietDiag,
+  })
   await page.refresh()
-  assert.equal(page.getSnapshot().bundle.phase, 'disabled')
-  assert.equal(page.getSnapshot().system.phase, 'disabled')
-  assert.equal(page.getSnapshot().applications.phase, 'disabled')
-  assert.deepEqual(portCalls, [], 'no cuaAccess read may run while the bundle is disabled')
+  const snapshot = page.getSnapshot()
+  assert.equal(snapshot.provider.phase, 'unavailable')
+  assert.equal(snapshot.provider.reason, 'the official Computer Use provider is not loaded')
+  assert.equal(snapshot.system.phase, 'unavailable')
+  assert.equal(snapshot.applications.phase, 'unavailable')
+  assert.equal(snapshot.ptc.phase, 'unavailable')
+  assert.equal(cuaActionAdmitted(snapshot, capture(snapshot, 'request', { permission: 'accessibility' })).ok, false)
+  assert.equal(cuaActionAdmitted(snapshot, capture(snapshot, 'preset')).ok, false)
   await page.dispose()
+})
+
+test('all-failed or mixed provider reads without a successful read stay Unknown and admit no action', async () => {
+  const allFailed = new CuaAccessSettingsController({
+    cuaAccess: cuaPort({
+      readSystemStatus: async () => { throw new Error('system read failed') },
+      readApplications: async () => { throw new Error('applications read failed') },
+      readPtcConfiguration: async () => { throw new Error('ptc read failed') },
+    }).port,
+    presetDefault: presetDefault().config,
+    locale: () => 'zh',
+    diag: quietDiag,
+  })
+  await allFailed.refresh()
+  const failedSnapshot = allFailed.getSnapshot()
+  assert.equal(failedSnapshot.provider.phase, 'unknown')
+  assert.match(failedSnapshot.provider.reason ?? '', /system read failed/u)
+  assert.equal(cuaActionAdmitted(failedSnapshot, capture(failedSnapshot, 'preset')).ok, false)
+  await allFailed.dispose()
+
+  const unavailable = new CuaAccessUnavailableError('the official Computer Use provider is not loaded')
+  const mixed = new CuaAccessSettingsController({
+    cuaAccess: cuaPort({
+      readSystemStatus: async () => { throw unavailable },
+      readApplications: async () => { throw new Error('applications read failed') },
+      readPtcConfiguration: async () => { throw new Error('ptc read failed') },
+    }).port,
+    presetDefault: presetDefault().config,
+    locale: () => 'zh',
+    diag: quietDiag,
+  })
+  await mixed.refresh()
+  const mixedSnapshot = mixed.getSnapshot()
+  assert.equal(mixedSnapshot.provider.phase, 'unknown')
+  assert.equal(cuaActionAdmitted(mixedSnapshot, capture(mixedSnapshot, 'preset')).ok, false)
+  await mixed.dispose()
 })
 
 test('a failed system read never blocks the application/PTC facts, and no icon read runs', async () => {
@@ -162,14 +190,13 @@ test('a failed system read never blocks the application/PTC facts, and no icon r
   })
   const page = new CuaAccessSettingsController({
     cuaAccess: fake.port,
-    pluginManager: pluginManager({ enabled: true, version: '0.2.2-rc.5' }),
     presetDefault: presetDefault().config,
     locale: () => 'zh',
     diag: quietDiag,
   })
   await page.refresh()
   const snapshot = page.getSnapshot()
-  assert.equal(snapshot.bundle.phase, 'ready')
+  assert.equal(snapshot.provider.phase, 'ready')
   assert.equal(snapshot.system.phase, 'failed')
   assert.match(snapshot.system.reason ?? '', /native status failed/u)
   assert.equal(snapshot.applications.phase, 'ready')
@@ -182,7 +209,7 @@ test('a failed system read never blocks the application/PTC facts, and no icon r
 })
 
 test('Request is an action receipt followed by a fresh read, never an optimistic Allowed', async () => {
-  const { controller: page, portCalls } = controller({ bundle: { enabled: true } })
+  const { controller: page, portCalls } = controller()
   await page.refresh()
   const readsBefore = portCalls.filter(call => call === 'system').length
   const snapshot = page.getSnapshot()
@@ -206,7 +233,6 @@ test('a superseded connection read becomes Unknown and never keeps a stale Allow
       ...cuaPort().port,
       readSystemStatus: async () => { throw new SupersededReadError('connection changed') },
     },
-    pluginManager: pluginManager({ enabled: true }),
     presetDefault: presetDefault().config,
     locale: () => 'zh',
     diag: quietDiag,
@@ -218,7 +244,7 @@ test('a superseded connection read becomes Unknown and never keeps a stale Allow
 })
 
 test('a published observation identity moves on every refresh and retires old captures (same id included)', async () => {
-  const { controller: page, portCalls } = controller({ bundle: { enabled: true } })
+  const { controller: page, portCalls } = controller()
   await page.refresh()
   const first = page.getSnapshot()
   const stale = capture(first, 'revoke', { applicationId: 'app-1', applicationGroup: 'allowed' })
@@ -242,7 +268,7 @@ test('a published observation identity moves on every refresh and retires old ca
 })
 
 test('a capture whose exact application group/id no longer matches is refused with zero writes', async () => {
-  const { controller: page, portCalls } = controller({ bundle: { enabled: true } })
+  const { controller: page, portCalls } = controller()
   await page.refresh()
   const snapshot = page.getSnapshot()
   await page.revoke(capture(snapshot, 'revoke', { applicationId: 'app-2', applicationGroup: 'allowed' }))
@@ -264,7 +290,6 @@ test('revoke and retry keep the exact painted id and admit ONE write at a time',
   })
   const page = new CuaAccessSettingsController({
     cuaAccess: fake.port,
-    pluginManager: pluginManager({ enabled: true }),
     presetDefault: presetDefault().config,
     locale: () => 'zh',
     diag: quietDiag,
@@ -300,7 +325,6 @@ test('a generation rollover during an in-flight write keeps admission and publis
   })
   const page = new CuaAccessSettingsController({
     cuaAccess: fake.port,
-    pluginManager: pluginManager({ enabled: true }),
     presetDefault: presetDefault().config,
     locale: () => 'zh',
     diag: quietDiag,
@@ -345,7 +369,7 @@ test('an unproven effective default paints unknown and refuses the guarded write
 
 test('the guarded preset action writes ONCE with the painted decision and confirms from a same-authority readback', async () => {
   const preset = presetDefault('default')
-  const { controller: page } = controller({ bundle: { enabled: true }, preset: preset.config })
+  const { controller: page } = controller({ preset: preset.config })
   await page.refresh()
   const shot = page.getSnapshot()
   assert.equal(shot.preset.value, 'default')
@@ -362,7 +386,7 @@ test('the guarded preset action writes ONCE with the painted decision and confir
 test('a pre-dispatch refusal is Could not save with zero mutation; an unconfirmed one is unknown', async () => {
   const rejected = presetDefault('default')
   rejected.setOutcome('rejected')
-  const first = controller({ bundle: { enabled: true }, preset: rejected.config }).controller
+  const first = controller({ preset: rejected.config }).controller
   await first.refresh()
   await first.setPtcDefault(capture(first.getSnapshot(), 'preset'))
   assert.equal(first.getSnapshot().action?.state, 'failed')
@@ -372,7 +396,7 @@ test('a pre-dispatch refusal is Could not save with zero mutation; an unconfirme
 
   const unconfirmed = presetDefault('default')
   unconfirmed.setOutcome('outcome-unconfirmed')
-  const second = controller({ bundle: { enabled: true }, preset: unconfirmed.config }).controller
+  const second = controller({ preset: unconfirmed.config }).controller
   await second.refresh()
   await second.setPtcDefault(capture(second.getSnapshot(), 'preset'))
   assert.equal(second.getSnapshot().action?.state, 'unknown')
@@ -390,7 +414,7 @@ test('a pre-dispatch refusal is Could not save with zero mutation; an unconfirme
 
 test('an accepted preset write read back from a REPLACED authority is unknown, never ok', async () => {
   const preset = presetDefault('default')
-  const { controller: page } = controller({ bundle: { enabled: true }, preset: preset.config })
+  const { controller: page } = controller({ preset: preset.config })
   await page.refresh()
   const shot = page.getSnapshot()
   // The write is accepted and the value reads back ptc, but the settings
@@ -410,7 +434,7 @@ test('a preset authority without the guarded seam refuses instead of falling bac
     get: () => value,
     set: async (id) => { calls.push(`set:${id}`); value = id },
   }
-  const { controller: page } = controller({ bundle: { enabled: true }, preset: unguarded })
+  const { controller: page } = controller({ preset: unguarded })
   await page.refresh()
   await page.setPtcDefault(capture(page.getSnapshot(), 'preset'))
   assert.deepEqual(calls, [], 'the one-argument unguarded write may never stand in for the guarded decision')
@@ -425,7 +449,6 @@ function manualController(options: {
 }): CuaAccessSettingsController {
   return new CuaAccessSettingsController({
     cuaAccess: options.port,
-    pluginManager: pluginManager({ enabled: true }),
     presetDefault: options.preset ?? presetDefault().config,
     locale: () => 'zh',
     diag: quietDiag,
@@ -640,49 +663,6 @@ test('a basis change during the synchronous acceptance notification sends nothin
   await page.dispose()
 })
 
-test('a roster read that crosses a silent replacement starts no downstream old-generation IO', async () => {
-  let basis = 1
-  let releaseRoster!: () => void
-  const heldRoster = new Promise<void>((resolve) => { releaseRoster = resolve })
-  const entered = Promise.withResolvers<void>()
-  let rosterCalls = 0
-  const reads: string[] = []
-  const port = cuaPort({
-    observation: { readSnapshot: () => basis, subscribe: () => () => {} },
-    readSystemStatus: async () => { reads.push('system'); return STATUS },
-    readApplications: async () => { reads.push('applications'); return APPLICATIONS },
-    readPtcConfiguration: async () => { reads.push('ptc'); return PTC },
-  })
-  const page = new CuaAccessSettingsController({
-    cuaAccess: port.port,
-    pluginManager: {
-      snapshot: async () => {
-        rosterCalls += 1
-        if (rosterCalls === 1) { entered.resolve(); await heldRoster }
-        return (pluginManager({ enabled: true }).snapshot as () => Promise<unknown>)()
-      },
-    } as unknown as PluginManagerPort,
-    presetDefault: presetDefault().config,
-    locale: () => 'zh',
-    diag: quietDiag,
-  })
-  const refresh = page.refresh()
-  await entered.promise
-  const settled = Promise.withResolvers<void>()
-  const unsubscribe = page.subscribe(() => {
-    if (rosterCalls === 2 && !page.getSnapshot().reading) settled.resolve()
-  })
-  basis = 2
-  releaseRoster()
-  await refresh
-  await settled.promise
-  unsubscribe()
-  assert.deepEqual(reads, ['system', 'applications', 'ptc'],
-    'the old-generation roster authorizes no downstream read; only the settled re-read runs once')
-  assert.equal(page.getSnapshot().system.phase, 'ready')
-  await page.dispose()
-})
-
 test('a silent Direct provider replacement during a read is never adopted as the new basis', async () => {
   let basis = 1
   let releaseRead!: () => void
@@ -702,7 +682,6 @@ test('a silent Direct provider replacement during a read is never adopted as the
   })
   const page = new CuaAccessSettingsController({
     cuaAccess: fake.port,
-    pluginManager: pluginManager({ enabled: true }),
     presetDefault: presetDefault().config,
     locale: () => 'zh',
     diag: quietDiag,
@@ -743,7 +722,6 @@ test('a silent Direct replacement before an action dispatches nothing and states
   })
   const page = new CuaAccessSettingsController({
     cuaAccess: port,
-    pluginManager: pluginManager({ enabled: true }),
     presetDefault: presetDefault().config,
     locale: () => 'zh',
     diag: quietDiag,
@@ -771,7 +749,6 @@ test('a write rejection from a silently replaced Direct provider is unknown, not
   })
   const page = new CuaAccessSettingsController({
     cuaAccess: port,
-    pluginManager: pluginManager({ enabled: true }),
     presetDefault: presetDefault().config,
     locale: () => 'zh',
     diag: quietDiag,
@@ -797,7 +774,6 @@ test('a refresh publishes a read-only `reading` state without claiming an accept
   const pending = new Promise<CuaSystemStatus>((resolve) => { release = resolve })
   const page = new CuaAccessSettingsController({
     cuaAccess: { ...cuaPort().port, readSystemStatus: async () => await pending },
-    pluginManager: pluginManager({ enabled: true }),
     presetDefault: presetDefault().config,
     locale: () => 'zh',
     diag: quietDiag,
@@ -818,7 +794,6 @@ test('dispose discards a late read and drops every listener', async () => {
   const pending = new Promise<CuaSystemStatus>((resolve) => { release = resolve })
   const page = new CuaAccessSettingsController({
     cuaAccess: { ...cuaPort().port, readSystemStatus: async () => { entered.resolve(); return await pending } },
-    pluginManager: pluginManager({ enabled: true }),
     presetDefault: presetDefault().config,
     locale: () => 'zh',
     diag: quietDiag,

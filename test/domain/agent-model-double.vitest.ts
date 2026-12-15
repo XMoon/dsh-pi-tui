@@ -13,9 +13,11 @@ import assert from 'node:assert/strict'
 import { test } from 'vitest'
 import { AgentModel, modelSelectionProjectionDefinition } from '@deepseek-ai/dsh-agent'
 import type { ModelSelection } from '@deepseek-ai/dsh-agent/types'
-import { ReasoningEffortId } from '@deepseek-ai/dsh-llm/brand'
-import { Session, SessionId, SessionLogOffset, type SessionEvent } from '@deepseek-ai/dsh-session'
+import { ReasoningEffortId } from '@deepseek-ai/dsh-llm'
+import { Session } from '@deepseek-ai/dsh-session-store'
+import { SessionId, SessionLogOffset, type SessionEvent } from '@deepseek-ai/dsh-session'
 import { fakeAgentModel, type FakeAgentModelSelection } from '../support/agent-model-double.ts'
+import { bareSession } from '../support/bare-session.ts'
 
 interface ModelSurface {
   current(): FakeAgentModelSelection | undefined
@@ -38,7 +40,7 @@ function officialModel(session: Session, options: { provider: string; model: str
 }
 
 function newSession(id: string): Session {
-  return Session.create(SessionId(id))
+  return bareSession(SessionId(id))
 }
 
 function appendHeader(

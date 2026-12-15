@@ -6,7 +6,7 @@
  *
  * ```text
  * Direct  the official Host `cuaAccess` service in the running dsh Context
- *         (absent until the official Computer Use bundle is actually loaded)
+ *         (absent until the official Computer Use provider is loaded)
  * Remote  the official generated `@deepseek-ai/dsh-cua/remote` namespace over
  *         the ONE mounted Client contribution and the authenticated connection
  * ```
@@ -91,10 +91,10 @@ export interface CuaPtcConfiguration {
 }
 
 /**
- * The Host/provider cannot serve the CUA access surface at all: the official
- * bundle is not loaded, the provider is unavailable, the generated Remote
- * namespace is not mounted, or the Client has no Host connection. This is a
- * definite unavailable, never a denied permission or a fabricated Ready.
+ * The Host/provider cannot serve the CUA access surface at all: the provider is
+ * not loaded, the provider is unavailable, the generated Remote namespace is
+ * not mounted, or the Client has no Host connection. This is a definite
+ * unavailable, never a denied permission or a fabricated Ready.
  */
 export class CuaAccessUnavailableError extends Error {
   constructor(message = 'the official Computer Use access service is not available on this Host') {

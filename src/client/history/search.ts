@@ -611,6 +611,7 @@ export class FileHistorySearchSource implements HistorySearchSource, SessionReca
       if (signal?.aborted) throw abortError()
       try {
         const info = await stat(path)
+        if (!info.isFile()) throw new Error('history entry is not a regular file')
         return { path, mtimeMs: info.mtimeMs, size: info.size }
       } catch (error) {
         this.diagnose({ kind: 'session-recall-partial-file', file: path, error: describeError(error) })
@@ -635,6 +636,7 @@ export class FileHistorySearchSource implements HistorySearchSource, SessionReca
       const stats = await mapBounded(candidates, this.concurrency, async (path) => {
         try {
           const info = await stat(path)
+          if (!info.isFile()) return null
           return { path, mtimeMs: info.mtimeMs, size: info.size }
         } catch {
           return null

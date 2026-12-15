@@ -1148,9 +1148,11 @@ console.log('installed Darwin native helper exposes the pinned five-function API
         ], { cwd: probeDir })
         check('all exports entries import', importRun.status === 0 && importRun.stdout.includes('imports-ok'),
           importRun.status === 0 ? '' : importRun.stderr.slice(0, 200))
+        const installedEntry = join(installed, 'dist', 'index.mjs')
+        const sixelRequireEntry = existsSync(installedEntry) ? realpathSync(installedEntry) : installedEntry
         const sixelLoad = run(process.execPath, ['--input-type=module', '-e', [
           "import { createRequire } from 'node:module'",
-          `const require = createRequire(${JSON.stringify(join(installed, 'dist', 'index.mjs'))})`,
+          `const require = createRequire(${JSON.stringify(sixelRequireEntry)})`,
           "const codec = require(require.resolve('sixel'))",
           "if (typeof codec.sixelEncode !== 'function' || typeof codec.introducer !== 'function') throw new Error('missing SIXEL codec functions')",
         ].join('\n')], { cwd: probeDir })

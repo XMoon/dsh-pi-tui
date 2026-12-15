@@ -58,6 +58,8 @@ import type { SettingsFormsLike } from '../../runtime/config-port.ts'
 import type { RootRuntimeOwnerFacts } from './host-bootstrap.ts'
 import {
   PI_TUI_WEB_ACCESS_NAMESPACE,
+  resolveOfficialAuthenticatedUrl,
+  type PiTuiEntryUrlEmitter,
   type PiTuiWebAccessStatus,
 } from '../../runtime/remote/pi-tui-web-access-contract.ts'
 import {
@@ -204,6 +206,8 @@ export const HOST_ONLY_PATCH = `# M4-B1 Host-only profile overlay: production Ho
 # canonical 'pi-tui-preferences' row.
 - id: split-host-pi-tui-runtime
   disabled: false
+- id: authentication-token
+  inject: []
 
 # Infrastructure lifetime is independent of the mutable tuiStartup provider.
 - id: webserver
@@ -280,8 +284,6 @@ export const HOST_ONLY_PATCH = `# M4-B1 Host-only profile overlay: production Ho
     - id: split-host-session-controller
       name: '@deepseek-ai/dsh-api-session-controller'
       inject: [agentDefaultModel, agents, attachments, fileUploads, fs, llm, remoteAccess, sessions, sessionProjections, sessionQuery, typert, workspaceRegistry]
-      config:
-        nativeOpen: false
 
     - id: split-host-settings-controller
       name: '@deepseek-ai/dsh-api-settings-controller'
@@ -290,13 +292,6 @@ export const HOST_ONLY_PATCH = `# M4-B1 Host-only profile overlay: production Ho
     - id: split-host-session-log-download
       name: '@deepseek-ai/dsh-session-log-export'
       inject: [commands, connection]
-
-    # One process-global provider registration for the existing Cordis inspect
-    # registry. Never put this row in the Web toggle roster or mount a second
-    # runner: the registry rejects a duplicate provider id.
-    - id: split-host-cordis-inspect-providers
-      name: '@deepseek-ai/dsh-tool-cordis/host'
-      inject: [cordisInspect, tools]
 
     # Legacy Split Host config compatibility carrier: DECLARED by the bundle
     # patch (disabled by default) so existing user profile config remains
@@ -668,7 +663,7 @@ interface SessionControllerLike {
       readonly sessionId: string
       readonly updatedAt: number
       readonly cwd?: string
-      readonly origin?: 'subagent'
+      readonly origin?: 'subagent' | 'side' | 'rewind'
     }[]
   }>
   resolveAgent(sessionId: string): Promise<
@@ -691,7 +686,7 @@ interface SessionRegistryLike {
   get(id: string): object | undefined
 }
 interface ToolsServiceLike {
-  definitions(scope?: object): readonly { readonly name: string }[]
+  getAll(scope?: object): readonly { readonly name: string }[]
 }
 
 /** The official one-item answer shape (`AskUserQuestionAnswerItem`). */
@@ -746,7 +741,7 @@ export interface SessionHeaderFactsLike {
   readonly id: string
   readonly cwd?: string
   readonly parentSession?: string
-  readonly origin?: 'subagent'
+  readonly origin?: 'subagent' | 'side' | 'rewind'
 }
 
 /**
@@ -869,7 +864,7 @@ const FEEDBACK_DEFINITION_ID = '@deepseek-ai/dsh-command-feedback'
 const COMPACT_DEFINITION_ID = '@deepseek-ai/dsh-command-compact'
 
 /** Official generated preset identities whose compaction composition is audited. */
-const AUDITED_COMPACTION_PRESETS: ReadonlySet<string> = new Set(['standard', 'ptc', 'minimal', 'cordis'])
+const AUDITED_COMPACTION_PRESETS: ReadonlySet<string> = new Set(['standard', 'chat', 'ptc', 'minimal', 'cordis'])
 
 /** The audited official compaction modules of one isolated preset group. */
 const AUDITED_COMPACTION_MODULES: ReadonlySet<string> = new Set([
@@ -1027,6 +1022,9 @@ export function createHostAcpSessionAccess(
   const llm = context.reflect.get('llm') as LlmServiceLike | undefined
   const agentDefaultModel = context.reflect.get('agentDefaultModel') as DefaultModelServiceLike | undefined
   const tools = context.reflect.get('tools') as ToolsServiceLike | undefined
+  // The model catalog moved from the Session controller to the settings
+  // controller's `models` namespace (`modelController`) in DSH 0.3.0.
+  const modelController = context.reflect.get('modelController') as { catalog(): Promise<AcpModelCatalog> } | undefined
   // Question capability is OPTIONAL: an environment without the official
   // `userQuestions`/`sessionProjections` services never pretends to answer an
   // ACP-owned question (the View fails it closed instead).
@@ -1054,12 +1052,8 @@ export function createHostAcpSessionAccess(
       'local host entry: the Host ACP Session View requires the live workspaceController, sessionController, agents, sessions, llm and tools services',
     )
   }
-  const modelCatalog = (sessionController as { readonly modelCatalog?: unknown }).modelCatalog
-  if (typeof modelCatalog !== 'function') {
-    throw new Error('local host entry: the Host ACP Session View requires the official sessionController.modelCatalog service')
-  }
   const scopedTools: AcpScopedMcpToolAuthority = {
-    definitions: (scope?: object) => scope === undefined ? tools.definitions() : tools.definitions(scope),
+    getAll: (scope?: object) => scope === undefined ? tools.getAll() : tools.getAll(scope),
   }
   // One owner per access binding: the Host entry passes its root-owned shared
   // instance; a Headless caller that binds the access directly gets the SAME
@@ -1081,7 +1075,10 @@ export function createHostAcpSessionAccess(
     return boundScoped
   }
   const modelService = new AcpSessionModelService({
-    modelCatalog: async () => await sessionController.modelCatalog(),
+    modelCatalog: async () => {
+      if (modelController === undefined) throw new Error('local host entry: the Host ACP Session View requires the modelController service')
+      return await modelController.catalog()
+    },
     listProviders: () => llm.listProviders(),
     listModels: async providerId => await llm.listModels(providerId),
     resolveCallConfig: async (selection, signal) => {
@@ -2062,7 +2059,6 @@ interface HostConnectionService {
       readonly fetch: (request: Request) => Promise<Response>
     }): () => Promise<void>
   }
-  authenticatedUrl(baseUrl: string): string
 }
 
 interface HostWebServerService {
@@ -2102,7 +2098,7 @@ async function publishLocalHost(
   publicationGuard?: () => void,
 ): Promise<PublishedLocalHost> {
   const connection = context.get('connection') as unknown as HostConnectionService | undefined
-  if (connection === undefined || typeof connection.authenticatedUrl !== 'function' || typeof connection.fetch?.register !== 'function') {
+  if (connection === undefined || typeof connection.fetch?.register !== 'function') {
     throw new Error('local host entry: the official Connection service is not live')
   }
   const webServer = context.get('webServer') as unknown as HostWebServerService | undefined
@@ -2139,7 +2135,14 @@ async function publishLocalHost(
   // The authenticated echo and the registry share ONE canonical builder so
   // Linux schema 1 keeps its frozen key order.
   const identity: LocalInstanceRecord = buildHostInstanceRecord(shared, hostIdentity)
-  const connectUrl = connection.authenticatedUrl(`${origin}/connect`)
+  const connectUrl = resolveOfficialAuthenticatedUrl(
+    context as unknown as PiTuiEntryUrlEmitter,
+    webServer,
+    `${origin}/connect`,
+  )
+  if (connectUrl === undefined) {
+    throw new Error('local host entry: the official authenticated entry URL provider is unavailable')
+  }
   const connectProbe = new URL(connectUrl)
   if (
     connectProbe.origin !== origin
@@ -2147,7 +2150,7 @@ async function publishLocalHost(
     || connectProbe.searchParams.getAll('token').length !== 1
     || [...connectProbe.searchParams.keys()].length !== 1
   ) {
-    throw new Error('local host entry: the Connection owner returned an unexpected launch URL')
+    throw new Error('local host entry: the official authentication provider returned an unexpected launch URL')
   }
 
   const { writeLaunchMaterial, writeLocalRecord } = await import('./local-discovery.ts')
@@ -2479,9 +2482,9 @@ async function runLocalHostEntryOwned(options: LocalHostEntryOptions, scratchOwn
             && agent.session === session
         },
         tools: () => ({
-          definitions: (scope?: object) => scope === undefined
-            ? contributionsTools.definitions()
-            : contributionsTools.definitions(scope),
+          getAll: (scope?: object) => scope === undefined
+            ? contributionsTools.getAll()
+            : contributionsTools.getAll(scope),
         }),
         subscribeAgentDisposed: listener => handle!.ctx.on('agent/disposed', payload => {
           listener(payload.agent as object)
@@ -2512,11 +2515,13 @@ async function runLocalHostEntryOwned(options: LocalHostEntryOptions, scratchOwn
       ) {
         throw new Error('local host entry: invalid root-owned pi-tui-host-runtime-owner plugin module')
       }
-      const ownerFiber = await (handle.ctx as unknown as {
-        readonly root: {
+      const { symbols } = await import('@deepseek-ai/cordis')
+      const ownerRoot = (handle.ctx as unknown as {
+        readonly [symbols.root]: {
           plugin(plugin: unknown): PromiseLike<RootRuntimeOwnerFacts['fiber']> & RootRuntimeOwnerFacts['fiber']
         }
-      }).root.plugin(ownerPlugin)
+      })[symbols.root]
+      const ownerFiber = await ownerRoot.plugin(ownerPlugin)
       const rootRuntimeOwner: RootRuntimeOwnerFacts = { fiber: ownerFiber, plugin: ownerPlugin }
       verifyRootRuntimeOwner(handle.ctx, rootRuntimeOwner)
       // M5-W PR-C: the profile-owned Web startup preference is consumed HERE —

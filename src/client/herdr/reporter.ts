@@ -298,8 +298,9 @@ export function createHerdrReporter(
    */
   const consumeRegistrationRetry = (): void => {
     if (!registrationRetryOwed) return
-    if (active !== undefined || pendingRelease) return
+    if (pendingRelease) return
     registrationRetryOwed = false
+    if (active !== undefined) return
     if (!paneAcknowledged || cleanupRequired) reattemptRegistration()
     else advanceQueue()
   }
@@ -586,6 +587,7 @@ export function createHerdrReporter(
       // attempt may be retried from this event. An attempt this event dispatches
       // itself is detected by the change below and must never count as a retry.
       const attemptInFlight = activeSession
+      const pendingBefore = pendingSession
       latestSession = session
       if (!qualified) {
         // The last Host generation's Session intent never survives a
@@ -602,9 +604,11 @@ export function createHerdrReporter(
         reattemptRegistration()
         return
       }
-      // A Session this very event dispatched is not a retry of itself; only one
-      // that was ALREADY in flight (and still is) may be reconciled from here.
+      // A Session this very event dispatched or queued is not a retry of itself;
+      // only one that was ALREADY in flight (and still is) may be reconciled
+      // from here.
       if (activeSession !== attemptInFlight) return
+      if (pendingSession !== undefined && !sameSession(pendingBefore, pendingSession)) return
       if (attemptInFlight !== undefined) reconcileDesiredSession()
     },
     setQualified(next) {

@@ -189,6 +189,27 @@ test('a command-line overlay override is refused by the official ConfigEditor an
   assert.ok(readFileSync(plane.patchPath).equals(bytes), 'the refused write leaves the profile unchanged')
 })
 
+test('a home patch override is writable through the official ConfigEditor while the profile USER patch stays unchanged', async t => {
+  const life = testLifecycle({ after: t.onTestFinished })
+  const root = life.tempDir('prefs-home-patch-')
+  const homePath = join(root, 'cordis.patch.yml')
+  const plane = await bootPlane(life, root, {
+    resetUserDocument: true,
+    homePatch: [{ id: ROW_ID, config: { theme: 'light' } }],
+  })
+  const before = descriptorOf(plane.ctx)
+  assert.ok(before !== undefined)
+  assert.equal((before.value as { theme?: string }).theme, 'light')
+  assert.deepEqual(before.user, { theme: 'light' })
+  const profileBytes = readFileSync(plane.patchPath)
+  await settingsOf(plane.ctx).mutate(ROW_ID, [{ op: 'set', path: ['theme'], value: 'dark' }], before.revision)
+  const after = descriptorOf(plane.ctx)
+  assert.equal((after?.value as { theme?: string } | undefined)?.theme, 'dark', 'the home patch write takes effect')
+  assert.ok(readFileSync(plane.patchPath).equals(profileBytes), 'the profile USER patch stays byte-identical')
+  const home = parseYaml(readFileSync(homePath, 'utf8')) as Array<{ id?: string; config?: { theme?: string } }>
+  assert.equal(home.find(row => row.id === ROW_ID)?.config?.theme, 'dark', 'the official edit lands in the home patch')
+})
+
 test('the Host migration writes the canonical USER row under the real profile lock and leaves legacy rows untouched', async t => {
   const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('prefs-migration-')

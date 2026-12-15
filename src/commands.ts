@@ -74,7 +74,6 @@ import type { SessionWorkspaceFactsPort } from './runtime/session-workspace-fact
 import type { HostDirectoryBrowsePort } from './runtime/host-directory-browse-port.ts'
 import type { McpServerPort } from './runtime/mcp-server-port.ts'
 import type { CuaAccessPort } from './runtime/cua-access-port.ts'
-import type { PluginManagerPort } from './runtime/plugin-manager-port.ts'
 import type { InteractionPort } from './runtime/interaction-port.ts'
 import type {
   CreateSessionRequest,
@@ -571,10 +570,6 @@ export interface TuiCommandRunner {  ctx: Context
    *  decisions through this ONE semantic surface. No TCC access and no second
    *  permission store. */
   readonly cuaAccess?: CuaAccessPort
-  /** The official Plugin Manager roster (PR-5 bundle selection/availability);
-   *  the Computer Use page reuses it and never infers provider readiness from
-   *  the card's presence. */
-  readonly pluginManager?: PluginManagerPort
   /** Host-owned/direct/remote shell completion capability, never a Client PATH guess. */
   readonly hostShellCompletion: HostShellCompletionPort
   /** The minimal commands registry for the TUI's OWN registrations
@@ -945,7 +940,6 @@ export interface TuiCommandRunner {  ctx: Context
    */
   createPluginManagerPage(
     onYieldNavigation: () => void,
-    onManageComputerUse?: () => string | undefined,
   ): EmbeddedPluginPage | undefined
   /**
    * Open the conversation rewind picker (plan: the ONE entry shared by the

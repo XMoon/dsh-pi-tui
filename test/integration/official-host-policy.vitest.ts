@@ -6,7 +6,7 @@
  * AgentLoop/ToolRuntime, and a scripted model transport.
  *
  * FIXTURE (real): `startOptionalBundleHost` with `presets: true` composes the
- * official `dsh-base`, the TUI overlay's agent-plane rows and the four shipped
+ * official `dsh-base`, the TUI overlay's agent-plane rows and the five shipped
  * preset declarations; the tests add only the official `schedule` service row
  * the web bundle owns (the TUI overlay does not insert it). STAND-INS: the
  * scripted LLM transport and a test-owned loopback HTTP server. ABSENT: the

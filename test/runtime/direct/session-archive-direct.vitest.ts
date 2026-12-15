@@ -28,6 +28,7 @@ interface StoredLog {
     isSeeded: boolean
     cwd: string
     parentSession?: ReturnType<typeof SessionId>
+    origin?: 'subagent'
     delegationDepth: number
   }
   readonly events: readonly unknown[]
@@ -40,7 +41,7 @@ function header(id: string, parentSession?: string): StoredLog['header'] {
     createdAt: 1000,
     isSeeded: false,
     cwd: '/proj',
-    ...(parentSession === undefined ? {} : { parentSession: SessionId(parentSession) }),
+    ...(parentSession === undefined ? {} : { parentSession: SessionId(parentSession), origin: 'subagent' as const }),
     delegationDepth: parentSession === undefined ? 0 : 1,
   }
 }

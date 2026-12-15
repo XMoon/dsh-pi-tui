@@ -52,7 +52,7 @@ export interface RemoteTeamBoardSessionsSource {
    *  when a binding face cannot expose its lifecycle snapshot. */
   readonly list: {
     getSnapshot(): {
-      readonly byId: Readonly<Record<string, { readonly origin?: 'subagent' } | undefined>>
+      readonly byId: Readonly<Record<string, { readonly origin?: 'subagent' | 'side' | 'rewind' } | undefined>>
     }
     /** Optional invalidation feed: lets an initially absent binding recover. */
     subscribe?(listener: () => void): () => void

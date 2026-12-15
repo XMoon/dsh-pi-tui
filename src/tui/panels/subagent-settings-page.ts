@@ -88,7 +88,7 @@ const SECTION_OF: Record<SubagentSettingsField, 'Limits' | 'Model selection'> = 
   allowedModels: 'Model selection',
 }
 const LIMITS_EFFECT = 'Limits apply to new delegations; already running activations and child processes are unchanged.'
-const SELECTION_EFFECT = 'Model selection is sampled by new top-level Sessions; the current Agent tool schema is unchanged.'
+const SELECTION_EFFECT = 'Model selection applies live to new delegations; the current Agent tool schema is unchanged.'
 const SAVE_NOTE = 'Edit values, then Save to apply.'
 const SCOPE = 'DSH Host profile · official settings'
 // These local, deliberately non-rebindable keys supply both handlers and badges.

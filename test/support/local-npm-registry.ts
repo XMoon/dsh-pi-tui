@@ -68,7 +68,7 @@ export function packFixturePackage(
   const output = execFileSync(
     process.env.DSH_TEST_NPM_COMMAND ?? 'npm',
     ['pack', '--silent', '--pack-destination', outDir],
-    { cwd: packageDir, encoding: 'utf8' },
+    { cwd: packageDir, encoding: 'utf8', env: { ...process.env, npm_config_cache: join(root, '.npm-cache') } },
   ).trim().split('\n').at(-1)?.trim()
   if (output === undefined || output === '') throw new Error('npm pack produced no tarball name')
   const tarballPath = join(outDir, output)

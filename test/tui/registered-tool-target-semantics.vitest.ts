@@ -20,14 +20,14 @@
 import assert from 'node:assert/strict'
 import { afterAll, test } from 'vitest'
 import { fakeAgentModel } from '../support/agent-model-double.ts'
-import { NativeToolExecutor } from '@deepseek-ai/dsh-tool-executor-native'
+import { NativeToolRegistry } from '@deepseek-ai/dsh-tool-registry-native'
 import { executeModelToolFixture } from '@deepseek-ai/dsh-tool-testkit'
 import { Context } from '@deepseek-ai/cordis'
 import AgentRegistry, { type Agent } from '@deepseek-ai/dsh-agent'
-import { unsupportedInbox } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { MemorySessionDataService, unsupportedInbox } from '@deepseek-ai/dsh-agent-loop-testkit'
 import LocalFileSystem from '@deepseek-ai/dsh-fs-local'
 import { MessageId, ToolCallId } from '@deepseek-ai/dsh-llm'
-import { Session, SessionId } from '@deepseek-ai/dsh-session'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import SkillRegistry from '@deepseek-ai/dsh-skill'
 import { ShellExecutor } from '@deepseek-ai/dsh-shell'
@@ -54,6 +54,7 @@ import { createClientToolPresenter } from '../../src/tui/transcript/client-tool-
 import { toolCardHeader, toolPresenterFrom, type ToolDefinitionLike, type ToolPresenter } from '../../src/tui/transcript/tool-presentation.ts'
 import { toolTargetFactsOf, toolTargetKind } from '../../src/tui/transcript/tool-target-semantics.ts'
 import { TranscriptNodeKeys, transcriptView } from '../../src/tui/tsp/transcript-view.ts'
+import { bareSession } from '../support/bare-session.ts'
 
 const T0 = 1_700_000_000_000
 
@@ -122,10 +123,11 @@ class ProbeShellExecutor extends ShellExecutor {
 const registryLife = testLifecycle({ after: afterAll })
 const ctx = new Context()
 registryLife.defer(() => ctx.fiber.dispose())
-await ctx.plugin(SystemPrompt)
+await ctx.plugin(MemorySessionDataService)
 await ctx.plugin(SessionProjectionRegistry)
+await ctx.plugin(SystemPrompt)
 await ctx.plugin(ToolRuntime)
-ctx.tools.setExecutor(new NativeToolExecutor(ctx))
+ctx.tools.setRoot(new NativeToolRegistry())
 await ctx.plugin(AgentRegistry)
 await ctx.plugin(LocalFileSystem)
 await ctx.plugin(WorkingDirectory)
@@ -147,7 +149,7 @@ const scopeFiber = ctx.plugin(() => {})
 const owner: Agent = {
   id: ownerId,
   options: {},
-  session: Session.create(ownerId),
+  session: bareSession(ownerId),
   // DSH 0.2.2: the Agent owns its model selection (`AgentModel`); these
   // options name no route, so the read answers undefined exactly like the
   // production AgentModel would.

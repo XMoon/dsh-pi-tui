@@ -8,15 +8,15 @@
 
 import assert from 'node:assert/strict'
 import { test } from 'vitest'
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { MentionProvider } from '../../src/tui/interaction/autocomplete/provider.ts'
 import { suggestPathArgument } from '../../src/tui/file-completion/path-argument.ts'
 import { extractAtPrefix } from '../../src/tui/file-completion/context.ts'
 import { MAX_LOCAL_COMPLETION_SUGGESTIONS } from '../../src/domain/file-completion/ranking.ts'
 import { DirectHostFilePort } from '../../src/runtime/direct/host-file-direct.ts'
+import { workspaceFilesStub } from '../support/workspace-files-stub.ts'
 import { EMPTY_DIRECT_SHELL_COMPLETION } from '../support/host-shell-completion.ts'
-import { WorkspaceFileSearch, DEFAULT_FILE_SEARCH_EXCLUDED_DIRECTORIES } from '@deepseek-ai/dsh-file-reference-local/search'
 import { testLifecycle, type TestLifecycle } from '../support/temp-lifecycle.ts'
 
 /** A throwaway workspace with known files. */
@@ -34,22 +34,30 @@ function fixtureWorkspace(life: TestLifecycle): string {
 
 const abort = new AbortController().signal
 
-/** A Direct adapter whose SESSION scope runs the OFFICIAL search over the
- * fixture tree (`WorkspaceFileSearch`: path text after `@`, deterministic
- * ranked path-only candidates — the Host authority's own order). `queries`
- * records the official-form query each service call received. */
+/** A Direct adapter whose SESSION scope answers the fixture tree in the
+ * official candidate shape (`{ path, kind }`): the recorded queries prove the
+ * grammar-stripped official form. */
 function officialSeam(root: string, queries?: string[]): DirectHostFilePort {
-  const search = new WorkspaceFileSearch(root, {
-    maxResults: 20,
-    maxEntries: 50_000,
-    excludedDirectories: [...DEFAULT_FILE_SEARCH_EXCLUDED_DIRECTORIES],
-  })
+  const candidateList = (query: string): { path: string; kind: 'file' | 'directory' }[] => {
+    const needle = query.toLowerCase()
+    const out: { path: string; kind: 'file' | 'directory' }[] = []
+    const walk = (dir: string, prefix: string): void => {
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        if (entry.name === '.git') continue
+        const path = prefix === '' ? entry.name : `${prefix}/${entry.name}`
+        if (path.toLowerCase().includes(needle)) out.push({ path, kind: entry.isDirectory() ? 'directory' : 'file' })
+        if (entry.isDirectory()) walk(join(dir, entry.name), path)
+      }
+    }
+    walk(root, '')
+    return out
+  }
   return new DirectHostFilePort(() => ({ session: { header: { cwd: root } } }), null, {
     get: (name: string) => name === 'fileReferences'
       ? {
-          list: (agent: unknown, query: string, signal: AbortSignal) => {
+          list: (_agent: unknown, query: string, _signal: AbortSignal) => {
             queries?.push(query)
-            return search.list(query, signal)
+            return Promise.resolve(candidateList(query))
           },
         }
       : undefined,
@@ -69,7 +77,7 @@ function fallbackSeam(root: string): { readonly port: DirectHostFilePort; readon
             list: () => [],
             get: (id: string) => id === FALLBACK_WORKSPACE_ID ? { path: root } : undefined,
           }
-        : undefined,
+        : name === 'workspaceFiles' ? workspaceFilesStub : undefined,
     }),
     scope: { kind: 'workspace', workspaceId: FALLBACK_WORKSPACE_ID, selectionRevision: 1 },
   }

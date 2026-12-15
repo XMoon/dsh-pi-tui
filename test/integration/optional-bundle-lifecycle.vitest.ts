@@ -62,44 +62,6 @@ function isolateLiveshareEnvironment(t: Parameters<typeof startS4D3Application>[
   })
 }
 
-const CUA_BUNDLE = '@deepseek-ai/dsh-cua-bundle'
-
-test('the darwin-only CUA shipped Optional bundle is a REAL Host catalog platform negative', async t => {
-  const reason = skippedInstallationReason([])
-  if (reason) t.skip(reason)
-  const host = await startOptionalBundleHost({ after: t.onTestFinished }, { bundles: [] })
-  const bundles = await host.pluginManager.listBundles() as readonly {
-    readonly name: string
-    readonly official: boolean
-    readonly availability: string
-    readonly enabled: boolean
-    readonly installed: boolean
-    readonly listedByDefault?: boolean
-    readonly installTarget?: { readonly spec: string; readonly version: string }
-    readonly error?: { readonly code: string; readonly diagnostic?: string }
-  }[]
-  const cua = bundles.find(candidate => candidate.name === CUA_BUNDLE)
-  assert.ok(cua !== undefined, 'the real Host catalog carries the CUA shipped Optional bundle')
-  assert.equal(cua.official, true)
-  // rc.2 moved CUA from the on-demand catalog to the shipped Optional roster:
-  // it is installation-owned and has no install target.
-  assert.equal(cua.availability, 'installation')
-  assert.equal(cua.enabled, false)
-  assert.equal(cua.installTarget, undefined)
-  if (process.platform === 'darwin') {
-    // On its supported Host the platform refusal is absent; the native
-    // Accessibility/Consent/desktop operations remain EXTERNAL_NOT_QUALIFIED.
-    assert.equal(cua.error, undefined)
-    assert.equal(cua.listedByDefault, undefined)
-  } else {
-    assert.equal(cua.error?.code, 'unsupported-platform')
-    assert.equal(cua.listedByDefault, false, 'the Host hides a platform-refused entry from the default listing')
-  }
-  // This Host never selects the bundle: the case is a catalog/platform negative,
-  // not a native CUA qualification.
-  assert.equal(host.activeBundles.includes(CUA_BUNDLE), false)
-})
-
 /** The declared package rows must actually compose in the restarted Loader.
  * Resolve the installed patch through the official reader, not a test roster. */
 function assertInstalledComposition(host: OptionalBundleHost, name: S5OptionalBundleId): void {
@@ -151,13 +113,11 @@ function assertLiveshareOwnerStateEmpty(path: string): void {
 /** The ONE official Loader row that identifies each bundle's purpose after the
  *  restart. A release that renames it must fail this case loudly. */
 const CORE_ROW: Readonly<Record<S5OptionalBundleId, string>> = {
-  '@deepseek-ai/dsh-personalized-recommendations': 'action-cards',
   '@deepseek-ai/dsh-experimental-liveshare': 'liveshare-share-host',
   '@deepseek-ai/dsh-experimental-forge-bundle': 'forge',
 }
 
 const CASE_TITLE: Readonly<Record<S5OptionalBundleId, string>> = {
-  '@deepseek-ai/dsh-personalized-recommendations': 'the personalized recommendations bundle round-trips through the mounted TUI and the official Host profile',
   '@deepseek-ai/dsh-experimental-liveshare': 'the experimental LiveShare bundle round-trips through the mounted TUI without a Relay',
   '@deepseek-ai/dsh-experimental-forge-bundle': 'the experimental Forge bundle round-trips through the mounted TUI without a GitHub login',
 }

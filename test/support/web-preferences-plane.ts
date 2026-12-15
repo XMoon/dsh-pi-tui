@@ -108,7 +108,7 @@ export async function mountWebPreferencesSettingsPlane(
     cwd: root,
     home: root,
     startedBundles: [],
-    overlays: [],
+    overlayPaths: [],
     telemetryDisabledEnv: undefined,
   } as never)
   await ctx.plugin(ConfigEditor)

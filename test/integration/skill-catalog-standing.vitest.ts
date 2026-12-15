@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'vitest'
 import { pathToFileURL } from 'node:url'
-import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import { Context } from '@deepseek-ai/cordis'
 import Loader from '@deepseek-ai/cordis-plugin-loader'
 import AgentRegistry, { installModelSelection } from '@deepseek-ai/dsh-agent'
@@ -9,9 +9,11 @@ import AgentLoop from '@deepseek-ai/dsh-agent-loop'
 import AgentPresetRegistry from '@deepseek-ai/dsh-agent-preset-registry'
 import CommandRuntime from '@deepseek-ai/dsh-commands'
 import LlmRuntime from '@deepseek-ai/dsh-llm'
-import SessionStore, { SessionId } from '@deepseek-ai/dsh-session'
+import SessionStore from '@deepseek-ai/dsh-session-store'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import SkillRegistry, { type SkillProvider } from '@deepseek-ai/dsh-skill'
+import { MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
 import { DirectSkillCatalog } from '../../src/runtime/direct/catalog-direct.ts'
@@ -45,14 +47,13 @@ async function mountRuntime(): Promise<Context> {
   ctx.baseUrl = pathToFileURL(`${process.cwd()}/`).href
   await ctx.plugin(LlmRuntime)
   await ctx.plugin(SessionStore)
+  await ctx.plugin(MemorySessionDataService)
+  await ctx.plugin(SessionProjectionRegistry)
   await ctx.plugin(SystemPrompt, {})
   await ctx.plugin(ToolRuntime, {})
   // The official executor owns batch settlement (DSH 0.2.2 Base installs it;
   // this standalone fixture must do the same).
-  await ctx.plugin(NativeToolExecutor)
-  // DSH 0.2.2: AgentRegistry injects `sessionProjections`; mount it first so
-  // the `agents` service actually activates.
-  await ctx.plugin(SessionProjectionRegistry)
+  await ctx.plugin(NativeToolRegistry)
   await ctx.plugin(AgentRegistry)
   await ctx.plugin(AgentLoop)
   await ctx.plugin(CommandRuntime)

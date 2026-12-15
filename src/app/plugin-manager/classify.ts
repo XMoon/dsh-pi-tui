@@ -66,10 +66,9 @@ export type PluginOrigin = 'official' | 'third-party' | 'unknown'
  * order (§4.4). This is the historical presentation order carried over from the
  * 0.2.2-rc.2 line. It is the LEGACY PRESENTATION ORDER only: official
  * Experimental identity now comes from the installed release's
- * `EXPERIMENTAL_BUNDLES` (a new release member such as the rc.3
- * `@deepseek-ai/dsh-deepseek-chat-import` is Experimental by that set, not by
- * this list), and it is never catalog authority — a missing Host item is a
- * catalog discrepancy, not a generated card.
+ * `EXPERIMENTAL_BUNDLES` (a new release member is Experimental by that set,
+ * not by this list), and it is never catalog authority — a missing Host item is
+ * a catalog discrepancy, not a generated card.
  */
 export const EXPERIMENTAL_BUNDLE_IDS: readonly string[] = Object.freeze([
   '@deepseek-ai/dsh-experimental-voice-input-bundle',
@@ -105,21 +104,13 @@ export const OFFICIAL_BASE_BUNDLE_IDS: readonly string[] = Object.freeze([
 const OFFICIAL_BASE = new Set(OFFICIAL_BASE_BUNDLE_IDS)
 
 /**
- * The three legacy Bxx identities the release's `EXPERIMENTAL_BUNDLES` does not
- * list but the TUI has always presented in Experimental.
- *
- * Official `@deepseek-ai/dsh-official-bundles@0.2.2-rc.1` omits B07
- * (`@deepseek-ai/dsh-experimental-terminal-bundle`) from `EXPERIMENTAL_BUNDLES`
- * and lists it in the Web-only `HIDDEN_BUNDLES` (no Web Plugin Manager page).
- * The TUI does not copy that Web hidden policy: B07 has always been presented
- * in the frozen B01–B14 Experimental catalog with TUI-specific support copy, so
- * it is a compatibility exception alongside the two external on-demand
+ * The two legacy Bxx identities the release's `EXPERIMENTAL_BUNDLES` does not
+ * list but the TUI has always presented in Experimental: the external on-demand
  * subagents. All other Experimental identity comes from upstream
  * `EXPERIMENTAL_BUNDLES`. Historical exceptions only; no other name may be
  * added here.
  */
 export const LEGACY_EXPERIMENTAL_BUNDLE_IDS: readonly string[] = Object.freeze([
-  '@deepseek-ai/dsh-experimental-terminal-bundle',
   '@deepseek-ai/dsh-subagent-codex',
   '@deepseek-ai/dsh-subagent-claude-code',
 ])

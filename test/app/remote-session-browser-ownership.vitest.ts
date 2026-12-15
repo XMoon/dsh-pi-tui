@@ -10,6 +10,7 @@
  * Workspace follow invalidates and re-proves a fresh baseline.
  */
 import assert from 'node:assert/strict'
+import { createLiveSession } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { test } from 'vitest'
 import { SessionId } from '@deepseek-ai/dsh-session/types'
 import { MessageId } from '@deepseek-ai/dsh-llm'
@@ -66,7 +67,7 @@ class ProbePresentation implements SessionBrowserPresentation {
 test('the real Client store drives the Browser owner roster and its Workspace recovery', async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
   const host = await createRemoteApplicationHostFixture(life, 'l5-browser-owner')
-  const currentSession = host.ctx.sessions.create(SessionId(CURRENT), { meta: { cwd: host.anchorDir } })
+  const currentSession = await createLiveSession(host.ctx, { id: SessionId(CURRENT), ...({ meta: { cwd: host.anchorDir } }) })
   const hostRuntime = await createRemoteHostRuntime(host.ctx)
   life.defer(() => hostRuntime.dispose())
   const client = await createRemoteClientRuntime({ carrier: hostRuntime.carrier })
@@ -140,7 +141,7 @@ test('the real Client store drives the Browser owner roster and its Workspace re
     presentation.latest()?.rows.find(entry => entry.id === CURRENT)?.blank === false)
 
   // A real Host Session create reaches the SAME owner through the official push.
-  host.ctx.sessions.create(SessionId(LATE), { meta: { cwd: host.anchorDir } })
+  await createLiveSession(host.ctx, { id: SessionId(LATE), ...({ meta: { cwd: host.anchorDir } }) })
   await waitFor('the late real Session reaches the owner roster', () =>
     presentation.latest()?.rows.some(entry => entry.id === LATE) === true)
 
@@ -176,8 +177,8 @@ test('the real Client store drives the Browser owner roster and its Workspace re
 test('borrowed binding release and same-id rebind drive exact Activity reads through the installed Client', async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
   const host = await createRemoteApplicationHostFixture(life, 'l5-browser-binding')
-  host.ctx.sessions.create(SessionId(CURRENT), { meta: { cwd: host.anchorDir } })
-  host.ctx.sessions.create(SessionId(LATE), { meta: { cwd: host.anchorDir } })
+  await createLiveSession(host.ctx, { id: SessionId(CURRENT), ...({ meta: { cwd: host.anchorDir } }) })
+  await createLiveSession(host.ctx, { id: SessionId(LATE), ...({ meta: { cwd: host.anchorDir } }) })
   const hostRuntime = await createRemoteHostRuntime(host.ctx)
   life.defer(() => hostRuntime.dispose())
   const client = await createRemoteClientRuntime({ carrier: hostRuntime.carrier })

@@ -89,7 +89,7 @@ function makeAgent(id: string, cwd: string): AgentLike {
 
 /** One test-only lease handle; the View never inspects its Fiber internals. */
 function makeScopedLease(agent: LiveAgentViewIdentity, session: object, serverName = 's1'): AcpScopedMcpLease {
-  return { agent: agent as never, session, serverNames: [serverName], fibers: [] }
+  return { agent: agent as never, session, serverNames: [serverName], servers: [] }
 }
 
 /** The shared-owner reservation seam a fake Host access exposes to the View. */
@@ -1842,6 +1842,10 @@ test('the production Host command access binds only the audited identities and t
   assert.equal(compacted.length, 1)
   assert.equal(compacted[0]?.sourceCommandId, undefined, 'ACP never fabricates the command identity')
   // A custom composition with a second compaction engine is not audited.
+  presetId = 'chat'
+  assert.equal(access.readCommandCatalog(agent, session).compact, 'available',
+    'the official chat preset compaction composition is audited')
+  presetId = 'standard'
   modules = ['@deepseek-ai/dsh-compaction-basic', '@deepseek-ai/dsh-command-compact', 'custom-compaction-engine']
   assert.equal(access.readCommandCatalog(agent, session).compact, 'unavailable')
   assert.throws(() => access.executeManualCompact(agent, session, new AbortController().signal), (error: unknown) =>

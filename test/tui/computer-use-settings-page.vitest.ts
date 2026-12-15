@@ -16,8 +16,13 @@ import { stripTerminalSequences, type TuiMouseEvent } from '@xmoon76/pi-tui'
 import {
   CuaAccessSettingsController,
 } from '../../src/app/command/cua-access-settings.ts'
-import type { CuaAccessPort, CuaApplicationState, CuaPtcConfiguration, CuaSystemStatus } from '../../src/runtime/cua-access-port.ts'
-import type { PluginManagerPort } from '../../src/runtime/plugin-manager-port.ts'
+import {
+  CuaAccessUnavailableError,
+  type CuaAccessPort,
+  type CuaApplicationState,
+  type CuaPtcConfiguration,
+  type CuaSystemStatus,
+} from '../../src/runtime/cua-access-port.ts'
 import type { PresetDefaultConfig } from '../../src/runtime/config-port.ts'
 import { COMPUTER_USE_PAGE_TITLE, ComputerUseSettingsPage } from '../../src/tui/panels/computer-use-settings-page.ts'
 
@@ -60,29 +65,6 @@ function fakeCua(overrides: Partial<CuaAccessPort> = {}): { port: CuaAccessPort;
   }
 }
 
-function fakePluginManager(enabled: boolean): PluginManagerPort {
-  return {
-    snapshot: async () => ({
-      bundles: [{
-        name: '@deepseek-ai/dsh-cua-bundle',
-        official: true,
-        availability: 'installation',
-        enabled,
-        installed: false,
-        optional: true,
-        removable: false,
-        rows: [],
-        overrides: [],
-        version: '0.2.2-rc.5',
-      }],
-      plugins: [],
-      registries: {} as never,
-      exemptions: [],
-      exemptionWarnings: [],
-    }),
-  } as unknown as PluginManagerPort
-}
-
 function fakePreset(value = 'default'): {
   config: PresetDefaultConfig
   guarded: string[]
@@ -117,7 +99,6 @@ interface Mounted {
 }
 
 function mount(options: {
-  bundleEnabled?: boolean
   preset?: string
   cua?: Partial<CuaAccessPort>
 } = {}): Mounted {
@@ -125,7 +106,6 @@ function mount(options: {
   const preset = fakePreset(options.preset ?? 'default')
   const controller = new CuaAccessSettingsController({
     cuaAccess: fake.port,
-    pluginManager: fakePluginManager(options.bundleEnabled ?? true),
     presetDefault: preset.config,
     locale: () => 'zh',
     diag: quietDiag,
@@ -198,25 +178,34 @@ function grantWorkbench(mounted: Mounted, options: {
   })
 }
 
-test('a disabled bundle paints the truthful Disabled state and no permission query', async () => {
-  const mounted = mount({ bundleEnabled: false })
-  const frame = await settle(mounted, 'Bundle: Disabled')
+test('an unavailable provider paints the truthful Unavailable state without stale permission actions', async () => {
+  const attempts: string[] = []
+  const unavailable = new CuaAccessUnavailableError('the official Computer Use provider is not loaded')
+  const mounted = mount({
+    cua: {
+      readSystemStatus: async () => { attempts.push('system'); throw unavailable },
+      readApplications: async () => { attempts.push('applications'); throw unavailable },
+      readPtcConfiguration: async () => { attempts.push('ptc'); throw unavailable },
+    },
+  })
+  const frame = await settle(mounted, 'Provider: Unavailable')
   const text = frame.join('\n')
-  assert.match(text, /Disabled/u)
-  assert.match(text, /Open Settings → Plugins/u, 'the Plugin recovery is the first explicit action')
+  assert.match(text, /Unavailable/u)
+  assert.match(text, /ui-cua\.enabled/u)
+  assert.doesNotMatch(text, /Open Settings → Plugins/u)
   assert.doesNotMatch(text, /Accessibility: Not allowed/u)
   assert.doesNotMatch(text, /^(?:Permissions|Authorization)$/mu,
     'a non-ready Host paints no empty Permissions/Authorization heading')
-  assert.deepEqual(mounted.calls, [], 'no cuaAccess read may run while the bundle is disabled')
+  assert.deepEqual(attempts, ['system', 'applications', 'ptc'], 'the provider itself decides availability')
   assert.equal(mounted.page.title, COMPUTER_USE_PAGE_TITLE)
   mounted.page.dispose()
 })
 
 test('the Overview paints Availability, both permissions and their exact actions in one model', async () => {
   const mounted = mount()
-  await settle(mounted, 'Bundle: Enabled')
+  await settle(mounted, 'Provider: Ready')
   const text = mounted.view(52)
-  assert.match(text, /Bundle: Enabled · provider ready/u)
+  assert.match(text, /Provider: Ready/u)
   assert.match(text, /Host: macOS/u)
   assert.match(text, /Responsible app: DSH Computer Use\.app/u)
   assert.match(text, /Accessibility: Not allowed/u)
@@ -236,7 +225,7 @@ test('the Overview paints Availability, both permissions and their exact actions
 
 test('group headings stay attached and permission prose follows its actions', async () => {
   const mounted = mount()
-  await settle(mounted, 'Bundle: Enabled')
+  await settle(mounted, 'Provider: Ready')
   const lines = mounted.render(120)
   const text = lines.join('\n')
   const row = (needle: string, from = 0): number => lines.findIndex((line, index) => index >= from && line.includes(needle))
@@ -246,7 +235,7 @@ test('group headings stay attached and permission prose follows its actions', as
   const authorization = row('Authorization')
   const applications = row('Application access')
   assert.ok(availability >= 0 && permissions > availability && authorization > permissions && applications > authorization)
-  assert.match(lines[availability + 1]!, /Bundle: Enabled/u, 'Availability stays attached to its bundle fact')
+  assert.match(lines[availability + 1]!, /Provider: Ready/u, 'Availability stays attached to its provider fact')
   assert.match(lines[permissions + 1]!, /Accessibility: Not allowed/u, 'Permissions stays attached to its first fact')
   assert.match(lines[authorization + 1]!, /New Sessions:/u, 'Authorization stays attached to its fact')
   assert.match(lines[applications + 1]!, /Applications:/u, 'Application access stays attached to its fact')
@@ -261,16 +250,16 @@ test('group headings stay attached and permission prose follows its actions', as
   mounted.page.dispose()
 })
 
-test('the 44x8 real grant keeps bundle/Host/first-missing/Request on the first screen', async () => {
+test('the 44x8 real grant keeps provider/Host/first-missing/Request on the first screen', async () => {
   const mounted = mount({
     cua: { readSystemStatus: async () => ({ ...STATUS, accessibility: true, screenRecording: false }) },
   })
-  await settle(mounted, 'Bundle: Enabled')
+  await settle(mounted, 'Provider: Ready')
   mounted.page.setMaxRows(5)
   const frame = mounted.render(44)
   const text = frame.join('\n')
   assert.equal(frame.length, 5, '4 body rows + 1 physical bar')
-  assert.match(text, /Bundle: Enabled · provider ready/u)
+  assert.match(text, /Provider: Ready/u)
   assert.match(text, /Host: macOS/u)
   assert.match(text, /Screen Recording: Not allowed/u)
   assert.match(text, /Request permission/u)
@@ -293,7 +282,7 @@ test('the 44x8 scrollport keeps the real responsible application reachable in fu
   const mounted = mount({
     cua: { readSystemStatus: async () => ({ ...STATUS, accessibility: true, screenRecording: false }) },
   })
-  await settle(mounted, 'Bundle: Enabled')
+  await settle(mounted, 'Provider: Ready')
   mounted.page.setMaxRows(5)
   const scrollport: string[][] = [mounted.render(44)]
   for (let step = 0; step < 20; step += 1) {
@@ -321,7 +310,7 @@ test('the 44x8 scrollport keeps the real responsible application reachable in fu
 
 test('a 44x8 frame with BOTH permissions missing still reaches both permission actions', async () => {
   const mounted = mount()
-  await settle(mounted, 'Bundle: Enabled')
+  await settle(mounted, 'Provider: Ready')
   mounted.page.setMaxRows(5)
   const first = mounted.render(44)
   assert.match(first.join('\n'), /Accessibility: Not allowed/u, 'the first missing permission owns the first screen')
@@ -345,7 +334,7 @@ test('the reverse missing permission sinks to Accessibility with the same first-
   const mounted = mount({
     cua: { readSystemStatus: async () => ({ ...STATUS, accessibility: false, screenRecording: true }) },
   })
-  await settle(mounted, 'Bundle: Enabled')
+  await settle(mounted, 'Provider: Ready')
   mounted.page.setMaxRows(5)
   const frame = mounted.render(44)
   assert.match(frame.join('\n'), /Accessibility: Not allowed/u)
@@ -363,7 +352,7 @@ test('the reverse missing permission sinks to Accessibility with the same first-
 
 test('keyboard activation dispatches the exact capture and never paints Allowed from the receipt', async () => {
   const mounted = mount()
-  await settle(mounted, 'Bundle: Enabled')
+  await settle(mounted, 'Provider: Ready')
   selectOverviewAction(mounted, 'Request permission')
   const before = mounted.controller.getSnapshot().epoch
   mounted.page.handleInput('\r')
@@ -380,7 +369,7 @@ test('keyboard activation dispatches the exact capture and never paints Allowed 
 
 test('a short grant withholds the confirmation verb and cannot dispatch until resized', async () => {
   const mounted = mount()
-  await settle(mounted, 'Bundle: Enabled')
+  await settle(mounted, 'Provider: Ready')
   selectOverviewAction(mounted, 'Manage applications')
   mounted.page.handleInput('\r')
   grantWorkbench(mounted)
@@ -419,7 +408,7 @@ test('an accepted action owns the page: Waiting bar, no Esc target, no second ac
       revoke: async (id) => { mounted.calls.push(`revoke:${id}`); await gate },
     },
   })
-  await settle(mounted, 'Bundle: Enabled')
+  await settle(mounted, 'Provider: Ready')
   selectOverviewAction(mounted, 'Manage applications')
   mounted.page.handleInput('\r')
   grantWorkbench(mounted)
@@ -453,7 +442,7 @@ test('both allowed permissions keep both groups and their explicit actions in on
   const mounted = mount({
     cua: { readSystemStatus: async () => ({ ...STATUS, accessibility: true, screenRecording: true }) },
   })
-  await settle(mounted, 'Bundle: Enabled')
+  await settle(mounted, 'Provider: Ready')
   const text = mounted.view(52).replace(/\n/gu, ' ')
   assert.match(text, /Accessibility: Allowed/u)
   assert.match(text, /Screen Recording: Allowed/u)
@@ -466,7 +455,7 @@ test('both allowed permissions keep both groups and their explicit actions in on
 
 test('a workbench notice row never keeps the hidden action it overwrote', async () => {
   const mounted = mount()
-  await settle(mounted, 'Bundle: Enabled')
+  await settle(mounted, 'Provider: Ready')
   selectOverviewAction(mounted, 'Manage applications')
   mounted.page.handleInput('\r')
   // Find the Detail action's line at a generous grant, then shrink the grant so
@@ -519,7 +508,7 @@ test('a Host without durable application storage states it and still paints the 
   const mounted = mount({
     cua: { readApplications: async () => ({ ...APPLICATIONS, persistentAvailable: false }) },
   })
-  await settle(mounted, 'Bundle: Enabled')
+  await settle(mounted, 'Provider: Ready')
   const text = mounted.view(52).replace(/\s+/gu, '')
   assert.match(text, /Applications:1alwaysallowed·1refused/u, 'the counts stay the real observation')
   assert.match(text, /durableapplicationstorageisunavailable/u)
@@ -528,7 +517,7 @@ test('a Host without durable application storage states it and still paints the 
 
 test('a zero-body grant keeps only the page real safe bar in both projections', async () => {
   const mounted = mount()
-  await settle(mounted, 'Bundle: Enabled')
+  await settle(mounted, 'Provider: Ready')
   // Overview H0: the grant is the ONE physical safe bar; no body row exists.
   mounted.page.setMaxRows(1)
   const overview = mounted.render(44)
@@ -618,7 +607,7 @@ async function enterApplications(
   mounted: Mounted,
   options: { width?: number, rows?: number, allowDual?: boolean } = {},
 ): Promise<string[]> {
-  await settle(mounted, 'Bundle: Enabled')
+  await settle(mounted, 'Provider: Ready')
   selectOverviewAction(mounted, 'Manage applications')
   mounted.page.handleInput('\r')
   grantWorkbench(mounted, {
@@ -708,7 +697,7 @@ test('a removed target keeps its own attribution visible at a short grant', asyn
       },
     },
   })
-  await settle(mounted, 'Bundle: Enabled')
+  await settle(mounted, 'Provider: Ready')
   selectOverviewAction(mounted, 'Manage applications')
   mounted.page.handleInput('\r')
   grantWorkbench(mounted, { width: 96, rows: 20, barWidth: 120, allowDual: false })
@@ -743,7 +732,7 @@ test('an unconfirmed revoke keeps its receipt visible at a short grant and only 
       revoke: async () => { throw new Error('lost receipt after dispatch') },
     },
   })
-  await settle(mounted, 'Bundle: Enabled')
+  await settle(mounted, 'Provider: Ready')
   selectOverviewAction(mounted, 'Manage applications')
   mounted.page.handleInput('\r')
   grantWorkbench(mounted, { width: 96, rows: 20, barWidth: 120, allowDual: false })
@@ -791,7 +780,7 @@ test('a Waiting Overview refuses the page own Back until the action settles', as
   let release!: () => void
   const held = new Promise<void>((resolve) => { release = resolve })
   const mounted = mount({ cua: { requestPermission: async () => { await held; return STATUS } } })
-  await settle(mounted, 'Bundle: Enabled')
+  await settle(mounted, 'Provider: Ready')
   selectOverviewAction(mounted, 'Request permission')
   mounted.page.handleInput('\r')
   assert.equal(mounted.controller.getSnapshot().busy, true)
@@ -823,7 +812,7 @@ test('after a settled receipt, moving the List selection keeps it painted and Op
       },
     },
   })
-  await settle(mounted, 'Bundle: Enabled')
+  await settle(mounted, 'Provider: Ready')
   selectOverviewAction(mounted, 'Manage applications')
   mounted.page.handleInput('\r')
   grantWorkbench(mounted, { width: 96, rows: 20, barWidth: 96, allowDual: false })
@@ -859,7 +848,7 @@ test('a clean parent leave is a query: the page never calls the Root continuatio
   mounted.page.dispose()
 })
 
-test('a non-Darwin Host paints Unsupported and the Plugins recovery route', async () => {
+test('a non-Darwin Host paints Unsupported without a retired Plugins route', async () => {
   const mounted = mount({
     cua: {
       readSystemStatus: async () => ({
@@ -874,14 +863,14 @@ test('a non-Darwin Host paints Unsupported and the Plugins recovery route', asyn
   const frame = await settle(mounted, 'Unsupported platform')
   const text = frame.join('\n')
   assert.match(text, /Unsupported platform \(win32\)/u)
-  assert.match(text, /Open Settings → Plugins/u)
+  assert.doesNotMatch(text, /Open Settings → Plugins/u)
   assert.doesNotMatch(text, /Accessibility: /u, 'no macOS permission row is fabricated for Windows')
   mounted.page.dispose()
 })
 
 test('the preset action is admitted only with the guarded decision and dispatches the guarded writer', async () => {
   const mounted = mount()
-  await settle(mounted, 'Bundle: Enabled')
+  await settle(mounted, 'Provider: Ready')
   selectOverviewAction(mounted, 'Set PTC default')
   mounted.page.handleInput('\r')
   await settle(mounted, 'confirmed by the current Host')
@@ -902,7 +891,7 @@ test('two decisions with the same public identity offer no dangerous confirmatio
     persistentAvailable: true,
   }
   const mounted = mount({ cua: { readApplications: async () => duplicated } })
-  await settle(mounted, 'Bundle: Enabled')
+  await settle(mounted, 'Provider: Ready')
   selectOverviewAction(mounted, 'Manage applications')
   mounted.page.handleInput('\r')
   grantWorkbench(mounted)
@@ -916,7 +905,7 @@ test('two decisions with the same public identity offer no dangerous confirmatio
 
 test('help scrolls inside the same Overview and Esc closes help before the page', async () => {
   const mounted = mount()
-  await settle(mounted, 'Bundle: Enabled')
+  await settle(mounted, 'Provider: Ready')
   mounted.page.setMaxRows(6)
   mounted.page.handleInput('?')
   let frame = mounted.render(44)
@@ -935,7 +924,7 @@ test('help scrolls inside the same Overview and Esc closes help before the page'
 
 test('a stale painted frame admits no keyboard or pointer action until it repaints', async () => {
   const mounted = mount()
-  await settle(mounted, 'Bundle: Enabled')
+  await settle(mounted, 'Provider: Ready')
   const frame = mounted.render(52)
   const row = frame.findIndex(line => line.includes('Request permission'))
   assert.ok(row >= 0)

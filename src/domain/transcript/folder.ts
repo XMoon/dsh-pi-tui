@@ -29,7 +29,7 @@ import type { ToolWorkflowAgentStartData, ToolWorkflowRunStartData } from '@deep
 // `tool/ptc-dispatch`) are declared by the official PTC executor package's
 // `SessionEventMap` augmentation; the type-only import keeps them in the
 // program so the transcript folds stay exhaustive.
-import type {} from '@deepseek-ai/dsh-tool-executor-ptc'
+import type {} from '@deepseek-ai/dsh-tool-registry-ptc'
 import {
   textWithAttachmentMarkers,
   userBlocksVisibleNow,

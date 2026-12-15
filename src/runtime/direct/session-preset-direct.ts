@@ -18,8 +18,8 @@
  * @module @xmoon76/dsh-pi-tui/runtime/direct/session-preset-direct
  */
 
-import { Session, SessionId } from '@deepseek-ai/dsh-session'
-import type { SessionHeader } from '@deepseek-ai/dsh-session'
+import { SessionId } from '@deepseek-ai/dsh-session'
+import type { Session, SessionHeader } from '@deepseek-ai/dsh-session'
 import type { agentPresetProjectionDefinition } from '@deepseek-ai/dsh-agent-preset-registry'
 
 type AgentPresetProjectionKey = typeof agentPresetProjectionDefinition.key

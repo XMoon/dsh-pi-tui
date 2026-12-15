@@ -21,8 +21,9 @@ import Loader from '@deepseek-ai/cordis-plugin-loader'
 import AgentPresetRegistry from '@deepseek-ai/dsh-agent-preset-registry'
 import AgentPreset from '@deepseek-ai/dsh-agent-preset'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
+import { MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
 
-const OFFICIAL_IDS = ['standard', 'ptc', 'minimal', 'cordis'] as const
+const OFFICIAL_IDS = ['standard', 'chat', 'ptc', 'minimal', 'cordis'] as const
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..')
 const PATCH_DIR = join(REPO_ROOT, 'generated', 'dsh-presets')
 
@@ -85,17 +86,18 @@ test('dsh.bundle.patch is the ordered composition (main, Web roster, four preset
     './cordis.patch.yml',
     './generated/web-access/cordis.patch.yml',
     './generated/dsh-presets/standard.patch.yml',
+    './generated/dsh-presets/chat.patch.yml',
     './generated/dsh-presets/ptc.patch.yml',
     './generated/dsh-presets/minimal.patch.yml',
     './generated/dsh-presets/cordis.patch.yml',
-  ], 'the registry patch composes first, then the generated Web roster, then the four declarations in order')
+  ], 'the registry patch composes first, then the generated Web roster, then the five declarations in order')
   for (const file of manifest.dsh.bundle.patch as readonly string[]) {
     assert.equal(existsSync(join(REPO_ROOT, file)), true, `${file} must exist`)
   }
   assert.ok(manifest.files.includes('generated'), 'the generated preset mirror ships in the published files')
 })
 
-test('the four shipped declarative presets declare the official ids and order', () => {
+test('the five shipped declarative presets declare the official ids and order', () => {
   for (const [index, id] of OFFICIAL_IDS.entries()) {
     const row = parsePatch(id)
     assert.equal(row.id, `preset-${id}`)
@@ -176,15 +178,18 @@ test('the local declarative patches compose the official roster through the real
   const loader = ctx.plugin(Loader)
   await loader
   ctx.baseUrl = pathToFileURL(`${process.cwd()}/`).href
-  // The registry injects `loader`, `sessionProjections` AND `agents` (DSH
-  // 0.2.2), so the registry service activates only after all three exist.
+  // The registry injects `loader`, `sessionProjections` AND `agents`, so the
+  // registry service activates only after all three exist; the projection
+  // registry itself injects `sessionData` (DSH 0.3.0).
+  const sessionDataFiber = ctx.plugin(MemorySessionDataService)
+  await sessionDataFiber
   const projectionsFiber = ctx.plugin(SessionProjectionRegistry)
   await projectionsFiber
   const agentsFiber = ctx.plugin(AgentRegistry)
   await agentsFiber
   const registryFiber = ctx.plugin(AgentPresetRegistry, { default: 'standard' })
   await registryFiber
-  const declarationFibers: Array<{ dispose(): unknown }> = [registryFiber, agentsFiber, projectionsFiber, loader]
+  const declarationFibers: Array<{ dispose(): unknown }> = [registryFiber, agentsFiber, projectionsFiber, sessionDataFiber, loader]
   try {
     for (const id of OFFICIAL_IDS) {
       const row = parsePatch(id)
@@ -198,7 +203,7 @@ test('the local declarative patches compose the official roster through the real
     // Rows may carry `broken` diagnostics (this package-only test does not
     // install every Host plugin the official rows name; full mount health
     // belongs to the real-profile smoke). The roster itself must be exactly
-    // the four shipped declarations, in the official order.
+    // the five shipped declarations, in the official order.
     assert.deepEqual(rows.map(row => row.id), [...OFFICIAL_IDS])
     for (const id of OFFICIAL_IDS) {
       const resolved = await presets.resolve(id)

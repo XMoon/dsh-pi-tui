@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-14
+
+### Compatibility and upgrade
+
+0.7.0 requires Node.js ≥24.22.3 and DSH `>=0.3.0-rc.1 <0.4.0-0`. The recommended exact pairing is DSH **0.3.0-rc.2**.
+
+**Important: this release is incompatible with DSH 0.4.0 and newer versions, including prereleases, and no longer supports DSH 0.2.2 and older versions.**
+
+Finish in-flight Turns and Jobs and back up the Profile and needed data before upgrading; changing DSH runtime is not a hot upgrade.
+
+- Adapted to DeepSeek Harness 0.3.0: Session data and projections, the tool registry, the model catalog and system-prompt integration follow the official 0.3.0 contracts; Computer Use is a built-in plugin setting (`ui-cua.enabled`) instead of an optional bundle.
+- Session-scoped `@file` completion now uses the official Host workspace search.
+
 ## [0.6.0] - 2026-12-13
 
 ### Compatibility and upgrade

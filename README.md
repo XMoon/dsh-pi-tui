@@ -19,7 +19,7 @@ Agent Loop、模型、工具、持久化、权限和并发写入权威都属于 
 
 ## 安装与升级
 
-**注意：0.6.0 不兼容 DSH 0.2.3 及更新版本（包括预发行版本），也不支持 DSH 0.2.2-rc.2 及更早版本。请勿单独将 DSH 升级到最新版。**
+**注意：0.7.0 不兼容 DSH 0.4.0 及更新版本（包括预发行版本），也不支持 DSH 0.3.0-rc.1 之前的版本。请勿单独将 DSH 升级到最新版。**
 
 **从旧 Host 升级**：本版本协议由 `local/2` 升级至 `local/3`。升级前完成在途 Turn/Job，备份 Profile、Session 与所需数据，使用匹配旧 Host 的 CLI 停止旧 Host，再安装新版本：
 
@@ -29,25 +29,26 @@ dsh --profile pi-tui daemon stop
 
 新 Client 不会自动停止或替换不兼容 Host。如已先更新，请按 [Daemon 指南](docs/guides/daemon.md) 执行受控停止/重启。跨 DSH Runtime 不是热升级，不保证跨 DSH 数据版本原地回退。
 
-### 精确版本配对（0.6.0）
+### 精确版本配对（0.7.0）
 
-**0.6.0 要求 Node.js ≥24.9.0、DSH `>=0.2.2-rc.3 <0.2.3-0`，推荐使用 DSH 0.2.2-rc.5**（本版本的精确验证目标）。需要可复现安装时，固定两个包的版本：
+**0.7.0 要求 Node.js ≥24.22.3、DSH `>=0.3.0-rc.1 <0.4.0-0`，推荐使用 DSH 0.3.0-rc.2**（本版本的精确验证目标）。需要可复现安装时，固定两个包的版本：
 
 ~~~sh
-npm install -g --allow-scripts=@deepseek-ai/dsh-subprocess-local,koffi,node-pty @deepseek-ai/dsh@0.2.2-rc.5
-dsh plugin --profile pi-tui -- add @xmoon76/dsh-pi-tui@0.6.0
+npm install -g --allow-scripts=@deepseek-ai/dsh-subprocess-local,koffi,node-pty @deepseek-ai/dsh@0.3.0-rc.2
+dsh plugin --profile pi-tui -- add @xmoon76/dsh-pi-tui@0.7.0
 dsh --profile pi-tui
 ~~~
 
 | TUI | DSH | 状态 |
 |---|---|---|
-| `0.6.0` | `>=0.2.2-rc.3 <0.2.3-0`；推荐 `0.2.2-rc.5` | **本发布版本** |
+| `0.7.0` | `>=0.3.0-rc.1 <0.4.0-0`；推荐 `0.3.0-rc.2` | **本发布版本** |
+| `0.6.0` | `>=0.2.2-rc.3 <0.2.3-0`；推荐 `0.2.2-rc.5` | 历史兼容版本 |
 | `0.5.6` | `0.2.2-rc.1` | 历史兼容版本 |
 | `0.5.5` | `0.2.1-rc.5` | 历史兼容版本 |
 
 **干净安装**：只需执行上面的 DSH 插件安装命令，不需要手动安装 `@deepseek-ai/dsh-client-store`、`zustand` 或 `immer`。Daemon Client 自身启动失败时会提供 `$DSH_HOME/logs/pi-tui-client/startup-*.log` 诊断文件位置；`daemon logs` 仅查看 Host 日志。
 
-npm `@latest` 跟随已发布的稳定线；需要精确复现 0.6.0 时请使用上述固定版本。历史配对见[兼容性指南](docs/guides/dsh-compatibility.md)。
+npm `@latest` 跟随已发布的稳定线；需要精确复现 0.7.0 时请使用上述固定版本。历史配对见[兼容性指南](docs/guides/dsh-compatibility.md)。
 
 ### 使用 dsh-pi-ctl 安装与升级
 
@@ -68,7 +69,7 @@ dsh-pi-ctl --profile pi-tui upgrade --check
 dsh-pi-ctl --profile pi-tui upgrade
 ~~~
 
-需要固定安装或升级至 0.6.0 时，可使用 `dsh-pi-ctl --profile pi-tui install 0.6.0` 或 `dsh-pi-ctl --profile pi-tui upgrade 0.6.0`。CTL 不会自动升级 DSH，也不会在安装或升级时自动启动、停止或重启 Host。
+需要固定安装或升级至 0.7.0 时，可使用 `dsh-pi-ctl --profile pi-tui install 0.7.0` 或 `dsh-pi-ctl --profile pi-tui upgrade 0.7.0`。CTL 不会自动升级 DSH，也不会在安装或升级时自动启动、停止或重启 Host。
 
 ### Next / npm 线（验证）
 
@@ -86,7 +87,7 @@ dsh --profile pi-tui
 支持 PiTUI 启动、安装升级、Daemon 管理、Session 查询与消息投递、实时观察及显式实时 Question / Approval 交互。
 Native 业务命令接入同一用户已运行的本地 Daemon Host，与 TUI 共享 Session，不安装第二套 Agent Runtime。
 
-支持 Linux、macOS 和 Windows x64；CTL 0.1.0 的推荐配对为 PiTUI 0.6.0 + DSH `0.2.2-rc.5`，详细兼容性和使用方式见配套项目。
+支持 Linux、macOS 和 Windows x64；CTL 0.1.0 的推荐配对为 PiTUI 0.7.0 + DSH `0.3.0-rc.2`，详细兼容性和使用方式见配套项目。
 
 安装与升级方式见上文；执行 `dsh-pi-ctl --help` 查看命令。
 
@@ -181,7 +182,7 @@ Web 与 ACP 管理命令不会自动启动 Host。TUI 的 `/web` 和 `/acp` 设�
 
 ### Native Client
 
-`@xmoon76/dsh-pi-tui/native-client` 是面向第三方应用及自动化程序的类型化、无界面 ESM API。支持 Linux、macOS 和 Windows x64，要求 Node.js 24.x（≥24.9.0）及精确的 DSH 0.2.2-rc.5。
+`@xmoon76/dsh-pi-tui/native-client` 是面向第三方应用及自动化程序的类型化、无界面 ESM API。支持 Linux、macOS 和 Windows x64，要求 Node.js 24.x（≥24.22.3）及精确的 DSH 0.3.0-rc.2。
 
 通过 `attachNativeClient` 连接已运行的同用户本地 Host，调用官方 Session、Workspace、Prompt、Command、Job、文件和附件能力，订阅会话状态，并按需提供审批、问题及会话级 MCP / System Prompt。不会自动启动 Host、TUI、Web 或 ACP；关闭 Client 不会停止 Host。
 

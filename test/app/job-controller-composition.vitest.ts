@@ -6,16 +6,17 @@ import { fakeAgentModel } from '../support/agent-model-double.ts'
 import { Context } from '@deepseek-ai/cordis'
 import AgentRegistry, { type Agent } from '@deepseek-ai/dsh-agent'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
-import { unsupportedInbox } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { MemorySessionDataService, unsupportedInbox } from '@deepseek-ai/dsh-agent-loop-testkit'
 import LocalJobRegistry from '@deepseek-ai/dsh-jobs-local'
 import JobController from '@deepseek-ai/dsh-api-job-controller'
 import TypertRegistry from '@deepseek-ai/dsh-typert-registry'
-import { Session, SessionId } from '@deepseek-ai/dsh-session'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import type { JobHandle, JobOutcome } from '@deepseek-ai/dsh-jobs'
 import { DirectJobObservationPort } from '../../src/runtime/direct/job-observation-direct.ts'
 import type { JobObservedSnapshot } from '../../src/runtime/job-observation-port.ts'
 import { createDiag } from '../../src/runtime/process/diagnostics.ts'
 import { testLifecycle } from '../support/temp-lifecycle.ts'
+import { bareSession } from '../support/bare-session.ts'
 
 const diag = createDiag({ filePath: undefined, stderrLevel: 'off' })
 
@@ -26,6 +27,7 @@ test('independent Direct observers leave the model cursor intact and converge on
   // DSH 0.2.2: AgentRegistry injects `sessionProjections` (it registers the
   // turn-boundary projection in its own init), so the registry must be mounted
   // for the `agents` service to activate.
+  await ctx.plugin(MemorySessionDataService)
   await ctx.plugin(SessionProjectionRegistry)
   await ctx.plugin(AgentRegistry)
   await ctx.plugin(LocalJobRegistry)
@@ -41,7 +43,7 @@ test('independent Direct observers leave the model cursor intact and converge on
   const agent: Agent = {
     id,
     options: {},
-    session: Session.create(id),
+    session: bareSession(id),
     // DSH 0.2.2: the Agent owns its model selection (`AgentModel`); these
     // options name no route, so the read answers undefined exactly like the
     // production AgentModel would.

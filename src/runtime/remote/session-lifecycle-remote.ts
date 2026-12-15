@@ -164,7 +164,7 @@ export interface RemoteSessionListRowLike {
   readonly sessionId: string
   readonly cwd?: string
   readonly blank?: boolean
-  readonly origin?: 'subagent'
+  readonly origin?: 'subagent' | 'side' | 'rewind'
   readonly projections?: {
     readonly values?: { readonly agentPreset?: unknown }
   }

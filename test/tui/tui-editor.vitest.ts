@@ -15,6 +15,7 @@ import { TuiApp } from '../../src/tui-app.ts'
 import { suggestPathArgument } from '../../src/tui/file-completion/path-argument.ts'
 import { VirtualTerminal } from '../support/virtual-terminal.ts'
 import { DirectHostFilePort } from '../../src/runtime/direct/host-file-direct.ts'
+import { workspaceFilesStub } from '../support/workspace-files-stub.ts'
 import type { HostFileScope } from '../../src/runtime/host-file-port.ts'
 
 /** The fixture's confirmed Workspace scope + registry over its root. */
@@ -28,7 +29,7 @@ function workspacePort(cwd: string): DirectHostFilePort {
           list: () => [],
           get: (id: string) => id === EDITOR_WORKSPACE_ID ? { path: cwd } : undefined,
         }
-      : undefined,
+      : name === 'workspaceFiles' ? workspaceFilesStub : undefined,
   })
 }
 
@@ -171,14 +172,16 @@ test('non-whitespace mention boundaries trigger natural completion', async (t) =
   const { vt, app } = startApp(root)
   await vt.waitForRender()
   sendKeyByKey(vt, '看看@src')
-  await waitForDropdownRow(vt, 'deep-nested.ts', 'CJK-glued mention completion')
+  // The official workspace search matches candidate NAMES, so the 'src' query
+  // offers the directory row; its child completes after the trailing slash.
+  await waitForDropdownRow(vt, 'src/', 'CJK-glued mention completion')
   app.dispose()
 
   const second = startApp(root)
   life.defer(() => second.app.stop())
   await second.vt.waitForRender()
   sendKeyByKey(second.vt, 'key=@src')
-  await waitForDropdownRow(second.vt, 'deep-nested.ts', 'equals-delimited mention completion')
+  await waitForDropdownRow(second.vt, 'src/', 'equals-delimited mention completion')
 })
 
 test('ordinary prose and path Tab leave the draft unchanged and no file dropdown', async (t) => {

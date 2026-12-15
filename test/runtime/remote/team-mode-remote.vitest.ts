@@ -103,7 +103,7 @@ function makeSessions(binding: BindingFixture['binding'] | undefined): {
   readonly sessions: {
     binding(sessionId: string): BindingFixture['binding'] | undefined
     readonly list: {
-      getSnapshot(): { byId: Record<string, { origin?: 'subagent' } | undefined> }
+      getSnapshot(): { byId: Record<string, { origin?: 'subagent' | 'side' | 'rewind' } | undefined> }
       subscribe?(listener: () => void): () => void
     }
   }
@@ -111,7 +111,7 @@ function makeSessions(binding: BindingFixture['binding'] | undefined): {
   setOrigin(origin: 'subagent' | undefined): void
 } {
   let current = binding
-  let row: { origin?: 'subagent' } | undefined = { origin: undefined }
+  let row: { origin?: 'subagent' | 'side' | 'rewind' } | undefined = { origin: undefined }
   const listListeners = new Set<() => void>()
   const notify = (): void => { for (const listener of [...listListeners]) listener() }
   return {

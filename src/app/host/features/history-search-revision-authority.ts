@@ -44,33 +44,44 @@ const SESSION_PACKAGE = '@deepseek-ai/dsh-session'
 const SESSION_FORMAT_PACKAGE = '@deepseek-ai/dsh-session-format'
 
 /** The only official app versions whose published JSONL package bytes are pinned. */
-const SUPPORTED_DSH_VERSIONS = ['0.2.2-rc.3', '0.2.2-rc.4', '0.2.2-rc.5'] as const
+const SUPPORTED_DSH_VERSIONS = ['0.2.2-rc.3', '0.2.2-rc.4', '0.2.2-rc.5', '0.3.0-rc.2'] as const
 
 /**
  * Published package discriminator of the official provider and seam entry
- * files. The entry bytes are identical across the supported pins; the manifest
- * bytes differ per pin and live in the table below. These are bounded
- * identity checks of four installed files, not a cryptographic attestation of
- * a transitive dependency graph.
+ * files. The manifests differ per pin; the entry bytes were identical across
+ * 0.2.2-rc.3..rc.5 and change with 0.3.0, so every pin carries all four
+ * digests. These are bounded identity checks of four installed files, not a
+ * cryptographic attestation of a transitive dependency graph.
  */
-const PROVIDER_ENTRY_DIGEST = '69efef5f84dddf947032bc1425067878fa610416c8885acde2ded9b01230c9b7'
-const SEAM_ENTRY_DIGEST = 'cc0b6d3a224133af611b428d5a49020e300f86c3b4ba28037aeb219029bde3eb'
-
 const PUBLISHED_PACKAGE_DIGESTS: Readonly<Record<string, {
   readonly providerManifest: string
   readonly seamManifest: string
+  readonly providerEntry: string
+  readonly seamEntry: string
 }>> = {
   '0.2.2-rc.3': {
     providerManifest: '8eaaba7f1f96781d15aca7ea16396a25af0a0ce4c5e4729c51ff28eceebcdbd2',
     seamManifest: '45895439453064c271a816265dc5d81e182a7e0ac5f791b6dc5a4da15acc01a6',
+    providerEntry: '69efef5f84dddf947032bc1425067878fa610416c8885acde2ded9b01230c9b7',
+    seamEntry: 'cc0b6d3a224133af611b428d5a49020e300f86c3b4ba28037aeb219029bde3eb',
   },
   '0.2.2-rc.4': {
     providerManifest: '86ee0d0a0addc86ae8f0fb56e3adfa2e133b95695381d3f4a9c7272c8f20adad',
     seamManifest: 'd93972a28f148e4fae4916f5830065687df85b05bb3986c3f29148e0a00cca29',
+    providerEntry: '69efef5f84dddf947032bc1425067878fa610416c8885acde2ded9b01230c9b7',
+    seamEntry: 'cc0b6d3a224133af611b428d5a49020e300f86c3b4ba28037aeb219029bde3eb',
   },
   '0.2.2-rc.5': {
     providerManifest: 'ce8d2e8c745437a06e33ce6b4693013fcf6d05f474c0176c3fff26c8f2ea6c92',
     seamManifest: 'fc71193421409031ff138183a46b8b8bb19ddc82faeb3e4266b3a13aeb0523f4',
+    providerEntry: '69efef5f84dddf947032bc1425067878fa610416c8885acde2ded9b01230c9b7',
+    seamEntry: 'cc0b6d3a224133af611b428d5a49020e300f86c3b4ba28037aeb219029bde3eb',
+  },
+  '0.3.0-rc.2': {
+    providerManifest: '643656ff164c23463c5472160084e15e5298862f21800cfbf841a91084ee8d61',
+    seamManifest: '6b805528e57a47bba7a9a57d6fa888cab9ce12bd46df505a04d4f0c65acced05',
+    providerEntry: '062bedf05da1c2963f1549e2dcdff875cee774e92aeef1493078df1309a3ff05',
+    seamEntry: 'cc0b6d3a224133af611b428d5a49020e300f86c3b4ba28037aeb219029bde3eb',
   },
 }
 
@@ -388,7 +399,7 @@ async function capture(
   signal.throwIfAborted()
   const providerManifestDigest = sha256(providerManifestBytes)
   if (providerManifestDigest !== digests.providerManifest) return undefined
-  if (providerEntryDigest !== PROVIDER_ENTRY_DIGEST) return undefined
+  if (providerEntryDigest !== digests.providerEntry) return undefined
 
   // 6. The persistence seam must resolve from BOTH the provider and the app
   // anchor at the same official release, and its four bounded published bytes
@@ -414,7 +425,7 @@ async function capture(
   const canonicalSeamEntry = await canonicalFile(providerRequire.resolve(SEAM_PACKAGE))
   signal.throwIfAborted()
   if (!isInside(canonicalSeamDir, canonicalSeamEntry)) return undefined
-  if (sha256(await readFile(canonicalSeamEntry)) !== SEAM_ENTRY_DIGEST) return undefined
+  if (sha256(await readFile(canonicalSeamEntry)) !== digests.seamEntry) return undefined
   signal.throwIfAborted()
 
   // 7. The projection's actual dependency boundary: the provider resolves the
@@ -455,7 +466,7 @@ async function capture(
     providerSeamManifestPath,
     anchorSeamManifestPath,
     seamManifestDigest,
-    SEAM_ENTRY_DIGEST,
+    digests.seamEntry,
     sessionManifestPath,
     sessionFormatManifestPath,
     process.platform,

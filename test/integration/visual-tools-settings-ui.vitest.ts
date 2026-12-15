@@ -8,7 +8,7 @@
  *   -> SubagentSettingsPage → SubagentSettingsController staged Save
  *   -> DirectConfigPort.subagentLimits / subagentModelSelection
  *   -> official SettingsForms.mutate → real ConfigEditor USER profile write
- *   -> real Loader volatile commit → the NEXT fresh Session's durable policy
+ *   -> real Loader volatile commit → the live Host setting read by the next delegation
  * ```
  *
  * Visual tools keeps its own regression chain:
@@ -24,8 +24,8 @@
  *
  * EVIDENCE: the Subagent cases drive the production page through real terminal
  * input into the real official Loader/ConfigEditor/SettingsForms and the real
- * profile document; a fresh Session's durable `subagent/model-selection-policy`
- * event is the model-facing sink. The only substituted boundary is the model
+ * profile document; the live `subagentModelSelection` Host setting is the
+ * model-facing sink. The only substituted boundary is the model
  * endpoint in the visual-tools case.
  *
  * FIXTURE MANIFEST
@@ -59,7 +59,7 @@ import {
 import Loader from '@deepseek-ai/cordis-plugin-loader'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
-import { renderToolsSdk } from '@deepseek-ai/dsh-tool-executor-ptc'
+import { renderToolsSdk } from '@deepseek-ai/dsh-tool-registry-ptc'
 import { createClientCommandRegistry } from '../../src/app/command/client-command-registry.ts'
 import { registerTuiCommandsWithDirectSeams } from '../support/register-tui-commands.ts'
 import { createDiag } from '../../src/runtime/process/diagnostics.ts'
@@ -92,7 +92,7 @@ import { testLifecycle } from '../support/temp-lifecycle.ts'
 /** The PTC SDK rendering of the current Host registry (the same definitions a
  *  PTC-mode request presents). */
 function ptcSdkOf(ctx: Context): string {
-  const schemas = ctx.tools.schemas().flatMap((schema) => {
+  const schemas = ctx.tools.getAll().flatMap((schema) => {
     const definition = ctx.tools.get(schema.name)
     return definition === undefined
       ? []
@@ -714,7 +714,7 @@ function recordOfficialSubagentMutations(ctx: Context, t: TestContext) {
   return { official, calls }
 }
 
-test('Subagent settings Save persists both namespaces and only new top-level Sessions sample selection changes', async t => {
+test('Subagent settings Save persists both namespaces and the live selection setting governs next delegations', async t => {
   const life = testLifecycle({ after: t.onTestFinished })
   const ctx = new Context()
   life.defer(() => ctx.fiber.dispose())
@@ -735,18 +735,26 @@ test('Subagent settings Save persists both namespaces and only new top-level Ses
     sessionId: SessionId(id) as never,
     setup: agentCtx => { bindScopeParent(scopeOf(agentCtx)!, scopeOf(preset.ctx)!) },
   })
-  const sampledPolicy = (agent: unknown): readonly { provider: string; model: string }[] => {
-    const session = (agent as { session: { snapshotEvents(): readonly { type: string; data?: { allowedModels?: readonly { provider: string; model: string }[] } }[] } }).session
-    return session.snapshotEvents().find(event => event.type === 'subagent/model-selection-policy')?.data?.allowedModels ?? []
+  const liveRoutes = (): readonly { provider: string; model: string }[] | undefined => {
+    const selection = ctx.get('subagentModelSelection') as unknown as {
+      allowedRoutes(): readonly { provider: string; model: string }[] | undefined
+    }
+    return selection.allowedRoutes()
+  }
+  const durablePolicies = (agent: unknown): readonly unknown[] => {
+    const session = (agent as { session: { snapshotEvents(): readonly { type: string }[] } }).session
+    return session.snapshotEvents().filter(event => event.type === 'subagent/model-selection-policy')
   }
   const declaresRoutes = (agent: unknown): boolean => {
-    const schema = ctx.tools.schemas(agent as never).find(candidate => candidate.name === 'subagent')
+    const schema = ctx.tools.getAll(agent as never).find(candidate => candidate.name === 'subagent')
     const properties = (schema?.parameters as { properties?: Record<string, unknown> } | undefined)?.properties
     return properties?.provider !== undefined && properties?.model !== undefined
   }
   const before = await createSession('subagent-settings-before')
-  assert.deepEqual(sampledPolicy(before.agent), route)
+  assert.deepEqual(liveRoutes(), route)
   assert.equal(declaresRoutes(before.agent), true)
+  assert.deepEqual(durablePolicies(before.agent), [],
+    'DSH 0.3.0 reads the live setting at each delegation; no durable policy event is sampled')
 
   const ui = mountSettingsUi(port)
   life.defer(() => ui.dispose())
@@ -778,9 +786,9 @@ test('Subagent settings Save persists both namespaces and only new top-level Ses
   assert.deepEqual(afterDisable.effective, { enabled: false, allowedModels: route })
   assert.deepEqual(plane.userConfig('subagent-model-selection-settings'), afterDisable.effective,
     'the real profile document preserves the untouched routes')
+  assert.equal(liveRoutes(), undefined, 'the disabled live setting authorizes no route')
   const after = await createSession('subagent-settings-disabled')
-  assert.deepEqual(sampledPolicy(after.agent), [])
-  assert.deepEqual(sampledPolicy(before.agent), route, 'the existing Session retains its durable policy')
+  assert.deepEqual(durablePolicies(after.agent), [], 'no durable policy event is written for a new Session')
   assert.equal(declaresRoutes(after.agent), true, 'the tool schema stays static in the current official preset')
 
   await toggleSubagentEnabled(ui)
@@ -793,9 +801,10 @@ test('Subagent settings Save persists both namespaces and only new top-level Ses
   })
   assert.deepEqual(readySection(port.subagentModelSelection.read()).effective, { enabled: true, allowedModels: route })
   const reEnabled = await createSession('subagent-settings-reenabled')
-  assert.deepEqual(sampledPolicy(reEnabled.agent), route)
-  assert.deepEqual(sampledPolicy(before.agent), route)
-  assert.deepEqual(sampledPolicy(after.agent), [], 'a previously created disabled Session is never hot-rewritten')
+  assert.deepEqual(liveRoutes(), route, 're-enabling restores the live authorized routes')
+  assert.deepEqual(durablePolicies(reEnabled.agent), [], 'no durable policy event is written on re-enable')
+  assert.deepEqual(durablePolicies(before.agent), [])
+  assert.deepEqual(durablePolicies(after.agent), [])
   assert.deepEqual(readySection(port.subagentLimits.read()).effective, { maxDepth: 0, maxActiveSubagents: 2 },
     'a selection-only Save preserves both limits')
 })
@@ -892,7 +901,7 @@ test('a Root pointer Save keeps an official partial result visible and lets the 
   const plane = await mountSubagentSectionPlane(ctx, life.tempDir('subagent-pointer-partial-plane-'), {
     enabled: false, allowedModels: route,
     limits: { maxDepth: 1, maxActiveSubagents: 8 },
-    homeLimits: { maxDepth: 4, maxActiveSubagents: 8 },
+    overlayLimits: { maxDepth: 4, maxActiveSubagents: 8 },
   })
   const port = new DirectConfigPort(ctx, undefined, () => undefined)
   const { calls } = recordOfficialSubagentMutations(ctx, t)
@@ -912,7 +921,7 @@ test('a Root pointer Save keeps an official partial result visible and lets the 
     { ns: 'subagent', ops: [{ op: 'set', path: ['maxDepth'], value: 0 }], revision: openedLimits.revision },
     { ns: 'subagent-model-selection-settings', ops: [{ op: 'set', path: ['enabled'], value: true }], revision: openedSelection.revision },
   ])
-  assert.equal(plane.userConfig('subagent'), undefined, 'the home overlay leaves Limits unpersisted')
+  assert.equal(plane.userConfig('subagent'), undefined, 'the command-line overlay leaves Limits unpersisted')
   assert.deepEqual(plane.userConfig('subagent-model-selection-settings'), { enabled: true, allowedModels: route },
     'the independent Selection write reaches the real profile despite the Limits refusal')
   assert.deepEqual(readySection(port.subagentLimits.read()).effective, { maxDepth: 4, maxActiveSubagents: 8 })
@@ -1109,7 +1118,7 @@ test('a stale Limits namespace does not hide the current Selection Save from the
   assert.deepEqual(plane.userConfig('subagent-model-selection-settings'), { enabled: true, allowedModels: route })
 })
 
-test('a Subagent profile write blocked by a temporary home overlay stays unverified and preserves the document', async t => {
+test('a Subagent profile write blocked by a command-line overlay stays unverified and preserves the document', async t => {
   const life = testLifecycle({ after: t.onTestFinished })
   const ctx = new Context()
   life.defer(() => ctx.fiber.dispose())
@@ -1117,7 +1126,7 @@ test('a Subagent profile write blocked by a temporary home overlay stays unverif
   await ctx.plugin(AgentLoop, { agents: [] })
   await ctx.plugin(Loader)
   const plane = await mountSubagentSectionPlane(ctx, life.tempDir('subagent-overlay-plane-'), {
-    enabled: false, allowedModels: [], homeLimits: { maxDepth: 4, maxActiveSubagents: 8 },
+    enabled: false, allowedModels: [], overlayLimits: { maxDepth: 4, maxActiveSubagents: 8 },
   })
   const port = new DirectConfigPort(ctx, undefined, () => undefined)
   const { calls } = recordOfficialSubagentMutations(ctx, t)

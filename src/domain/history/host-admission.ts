@@ -275,7 +275,7 @@ export class HostAdmissionFold {
       }
       if (event.seq <= this.lastAppliedSeq) continue
       this.lastAppliedSeq = event.seq
-      if (event.type === 'working-directory/change') {
+      if (event.type === 'working-directory/change' || event.type === 'workspace-root/change') {
         this.currentCwdValue = appliedCwdOf(event.data)
         continue
       }

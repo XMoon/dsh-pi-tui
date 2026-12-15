@@ -71,6 +71,8 @@
       name: '@deepseek-ai/dsh-api-workspace-files'
       inject: [tuiStartup]
       disabled: !!js "ctx.get('tuiDaemonStartup') !== undefined"
+      config:
+        nativeOpen: false
 
     # Visual tools: three Host tool definitions — the two generators
     # (`dsh_pi_tui_chart`, `dsh_pi_tui_svg`) and the publication tool
@@ -296,14 +298,20 @@
     # three Direct rows so one Host PID never holds two Connections, two
     # FileUploads or two Session controllers. `trustedHosts: []` keeps the
     # loopback listener and the listener's own bind IP as the only accepted
-    # authorities, and `nativeOpen: false` keeps the controller from opening a
-    # host-side native surface for a Remote client.
+    # authorities; DSH 0.3.0 moved `nativeOpen` into the workspace-files row
+    # config, where `false` still keeps a Remote client from opening a
+    # host-side native surface.
     - id: pi-tui-direct-connection
       name: '@deepseek-ai/dsh-client-connection'
       inject: [tuiStartup, credentials, webServer]
       disabled: !!js "ctx.get('tuiDaemonStartup') !== undefined"
       config:
         trustedHosts: []
+
+    - id: authentication-token
+      name: '@deepseek-ai/dsh-host-authentication-token'
+      inject: [tuiStartup]
+      disabled: !!js "ctx.get('tuiDaemonStartup') !== undefined"
 
     - id: pi-tui-direct-file-upload
       name: '@deepseek-ai/dsh-client-file-upload'
@@ -314,8 +322,6 @@
       name: '@deepseek-ai/dsh-api-session-controller'
       inject: [tuiStartup, agentDefaultModel, agents, attachments, fileUploads, fs, llm, remoteAccess, sessions, sessionProjections, sessionQuery, typert, typertGateway, workspaceRegistry]
       disabled: !!js "ctx.get('tuiDaemonStartup') !== undefined"
-      config:
-        nativeOpen: false
 
     # The OFFICIAL Host `@`-file reference authority (M3-3A): this row is
     # the same one the official web bundle mounts. It provides

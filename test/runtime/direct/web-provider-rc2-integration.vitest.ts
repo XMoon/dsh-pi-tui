@@ -27,6 +27,7 @@ import { executeModelToolFixture } from '@deepseek-ai/dsh-tool-testkit'
 import { Context } from '@deepseek-ai/cordis'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { ToolCallId } from '@deepseek-ai/dsh-llm'
+import { ToolStep } from '@deepseek-ai/dsh-tools/pipeline'
 import Loader from '@deepseek-ai/cordis-plugin-loader'
 import { credentialRef } from '@deepseek-ai/dsh-credentials'
 import LocalCredentials from '@deepseek-ai/dsh-credentials-local'
@@ -316,18 +317,14 @@ test('the real web_search tool delivers the selected provider result to the mode
   // direct execution needs the SAME admission the agent loop resolves at step
   // start — never a bypass of the condition.
   const signal = new AbortController().signal
-  const toolSet = await booted.ctx.tools.resolve({
-    agent: booted.agent,
-    modelSelection: { provider: 'mock', model: 'model' },
-    signal,
-  })
+  const toolStep = ToolStep.capture(booted.ctx.tools, booted.agent)
   const result = await executeModelToolFixture(booted.ctx, {
     signal,
     callId: ToolCallId('web-l5-tool-call'),
     name: 'web_search',
     arguments: { queries: ['harness release'] },
     agent: booted.agent,
-    toolSet,
+    toolStep,
   })
   const text = ((result.content ?? []) as readonly { readonly text?: string }[]).map(block => block.text ?? '').join('\n')
   assert.match(text, /https:\/\/example\.test\/api/u, `the tool result carries the selected provider's source:\n${text}`)
@@ -348,11 +345,7 @@ test('AUTOMATIC routing reads the REAL Session request context: a DeepSeek model
   })
 
   const signal = new AbortController().signal
-  const toolSet = await booted.ctx.tools.resolve({
-    agent: booted.agent,
-    modelSelection: { provider: 'deepseek-official', model: 'deepseek-chat' },
-    signal,
-  })
+  const toolStep = ToolStep.capture(booted.ctx.tools, booted.agent)
   const agents = booted.ctx.get('agents') as { withInitiator<T>(agent: Agent, operation: () => T): T }
   const result = await agents.withInitiator(booted.agent, () =>
     executeModelToolFixture(booted.ctx, {
@@ -361,7 +354,7 @@ test('AUTOMATIC routing reads the REAL Session request context: a DeepSeek model
       name: 'web_search',
       arguments: { queries: ['harness release'] },
       agent: booted.agent,
-      toolSet,
+      toolStep,
     }))
   const text = ((result.content ?? []) as readonly { readonly text?: string }[]).map(block => block.text ?? '').join('\n')
   assert.match(text, /https:\/\/example\.test\/messages/u, `the DeepSeek route reached the server-side search:\n${text}`)
@@ -380,11 +373,7 @@ test('AUTOMATIC routing sends a non-DeepSeek model to the Search API with no ser
   })
 
   const signal = new AbortController().signal
-  const toolSet = await booted.ctx.tools.resolve({
-    agent: booted.agent,
-    modelSelection: { provider: 'mock', model: 'model' },
-    signal,
-  })
+  const toolStep = ToolStep.capture(booted.ctx.tools, booted.agent)
   const agents = booted.ctx.get('agents') as { withInitiator<T>(agent: Agent, operation: () => T): T }
   const result = await agents.withInitiator(booted.agent, () =>
     executeModelToolFixture(booted.ctx, {
@@ -393,7 +382,7 @@ test('AUTOMATIC routing sends a non-DeepSeek model to the Search API with no ser
       name: 'web_search',
       arguments: { queries: ['harness release'] },
       agent: booted.agent,
-      toolSet,
+      toolStep,
     }))
   const text = ((result.content ?? []) as readonly { readonly text?: string }[]).map(block => block.text ?? '').join('\n')
   assert.match(text, /https:\/\/example\.test\/api/u, `the non-DeepSeek route reached the Search API:\n${text}`)
@@ -1149,11 +1138,7 @@ test('after the official Search reset the NEXT DeepSeek-model search takes the s
   assert.equal((await booted.config.read())?.searchProvider, 'deepseek-search-api')
   // While the USER pin exists the explicit API route owns the call.
   const signal = new AbortController().signal
-  const toolSet = await booted.ctx.tools.resolve({
-    agent: booted.agent,
-    modelSelection: { provider: 'deepseek-official', model: 'deepseek-chat' },
-    signal,
-  })
+  const toolStep = ToolStep.capture(booted.ctx.tools, booted.agent)
   const agents = booted.ctx.get('agents') as { withInitiator<T>(agent: Agent, operation: () => T): T }
   const pinned = await agents.withInitiator(booted.agent, () =>
     executeModelToolFixture(booted.ctx, {
@@ -1162,7 +1147,7 @@ test('after the official Search reset the NEXT DeepSeek-model search takes the s
       name: 'web_search',
       arguments: { queries: ['harness release'] },
       agent: booted.agent,
-      toolSet,
+      toolStep,
     }))
   const pinnedText = ((pinned.content ?? []) as readonly { readonly text?: string }[]).map(block => block.text ?? '').join('\n')
   assert.match(pinnedText, /https:\/\/example\.test\/api/u, 'the explicit pin still owns the call')
@@ -1181,7 +1166,7 @@ test('after the official Search reset the NEXT DeepSeek-model search takes the s
       name: 'web_search',
       arguments: { queries: ['harness release'] },
       agent: booted.agent,
-      toolSet,
+      toolStep,
     }))
   const routeText = ((serverSide.content ?? []) as readonly { readonly text?: string }[]).map(block => block.text ?? '').join('\n')
   assert.match(routeText, /https:\/\/example\.test\/messages/u, 'the DeepSeek model route takes server-side search again')
@@ -1199,11 +1184,7 @@ test('after the official Search reset a non-DeepSeek model still prefers the Sea
   await booted.config.restoreSearchProvider(await captureOf(booted.config))
   assert.equal((await booted.config.read())?.searchProvider, undefined)
   const signal = new AbortController().signal
-  const toolSet = await booted.ctx.tools.resolve({
-    agent: booted.agent,
-    modelSelection: { provider: 'mock', model: 'model' },
-    signal,
-  })
+  const toolStep = ToolStep.capture(booted.ctx.tools, booted.agent)
   const agents = booted.ctx.get('agents') as { withInitiator<T>(agent: Agent, operation: () => T): T }
   const result = await agents.withInitiator(booted.agent, () =>
     executeModelToolFixture(booted.ctx, {
@@ -1212,7 +1193,7 @@ test('after the official Search reset a non-DeepSeek model still prefers the Sea
       name: 'web_search',
       arguments: { queries: ['harness release'] },
       agent: booted.agent,
-      toolSet,
+      toolStep,
     }))
   const text = ((result.content ?? []) as readonly { readonly text?: string }[]).map(block => block.text ?? '').join('\n')
   assert.match(text, /https:\/\/example\.test\/api/u, 'the non-DeepSeek route uses the Search API')

@@ -560,8 +560,7 @@ specialist-page contract below).
   `pi-tui-visual-tools.enabled` volatile Config, schema default On), the
   `Shell execution` specialist entry, the `Web Search / Fetch` page entry, when
   the official manager is mounted `MCP servers`, and when the official
-  Computer Use provider and Plugin Manager roster are mounted `Computer Use`,
-  in that frozen order. Neither the ACP listener nor its next-Split-Host
+  Computer Use access port is mounted `Computer Use`, in that frozen order. Neither the ACP listener nor its next-Split-Host
   startup preference is in `Tools` any more: both live inside the ONE
   `Host → ACP access` page (see below), with no second row. The Web preference
   has no standalone row at all — it is edited inside the `Web UI` page (see
@@ -1968,14 +1967,12 @@ from a replaced Host generation reach the page.
 
 `/settings → Tools → Computer Use` is ONE embedded specialist page inside the
 same Settings lease (no second alt-screen, modal or Settings workspace). The
-official Experimental `Computer use` Plugin Manager card's bounded
-`Manage Computer Use…` action switches to the SAME page in the SAME lease: the
-root retires the Plugin child and releases its claim on the next frame before
-mounting the page. The page is omitted when the composition has no official CUA
-access port and no Plugin Manager roster; it must not be painted as an inert
-control. A row click only selects: Enter/Right, the painted Rows forward hint,
-the Detail's `Manage Computer Use…`, the Plugin card and the `/settings` entry
-are the explicit mount gestures.
+page is omitted when the composition has no official CUA access port; it must
+not be painted as an inert control. A row click only selects: Enter/Right, the
+painted Rows forward hint, the Detail's `Manage Computer Use…` and the
+`/settings` entry are the explicit mount gestures. Enablement belongs to the
+profile's official built-in plugin setting (`ui-cua.enabled`), not a TUI
+bundle selection.
 
 The mounted instance has exactly TWO projections:
 
@@ -1990,7 +1987,7 @@ The mounted instance has exactly TWO projections:
   is attached to a populated group (no empty Permissions/Authorization heading),
   and a normal permission fact is followed by its Request/Open actions before
   its optional explanation. At the real `44×8` grant (4 body rows + the bar) the
-  bundle truth, the Host truth, the first missing permission and its request
+  provider truth, the Host truth, the first missing permission and its request
   action are all visible. Both permission groups are ordered missing-first
   (Accessibility before Screen Recording when both are missing); an already
   allowed group still keeps its explicit request-again/open actions.
@@ -2024,8 +2021,10 @@ The mounted instance has exactly TWO projections:
   subscription BEFORE the Root composes the next frame; render never changes the
   projection.
 
-Authority is never the page: the bundle selection/availability comes from the
-existing Plugin Manager roster, the saved default preset from the existing
+Authority is never the page: provider availability is derived from the three
+official CUA reads (Ready requires at least one successful read; all three
+reporting unavailability paints Unavailable, and any other failure without a
+successful read paints Unknown), the saved default preset comes from the existing
 `ConfigPort.presetDefault`, and system permissions, the official helper /
 launch-application identity, PTC execution and persisted application decisions
 come from the official provider through the ONE semantic `cuaAccess` port
@@ -2048,8 +2047,9 @@ ordinary one-argument preset write and its `/preset default` caller are
 unchanged, and this page never starts or switches a Session. Persistent PTC is
 a separate explicit confirmed write with a possible runtime reload.
 
-A disabled or missing bundle paints `Disabled`/`Unavailable` and performs no
-CUA query; it is never a fabricated denial or `Ready`. A supported Host paints
+An unavailable provider paints `Unavailable` and admits no action; the
+provider's own read failure is never a fabricated permission denial or `Ready`.
+A supported Host paints
 Accessibility and Screen Recording as two independent observations
 (`Allowed`/`Not allowed`/`Unknown`), the Host platform and the official
 helper/responsible-application identity actually reported by the provider (the
@@ -2099,16 +2099,15 @@ grant with no body row paints only its truthful safe bar (`Back`, or
 `Waiting…`/`Cancel` when an action/risk owns the page) and runs no read or
 hidden action.
 
-The page's `Open Settings → Plugins` action retires the specialist and switches
-the SAME lease to the Plugin Manager. After the first explicit bundle enable the
-Plugin Manager shows a one-shot recoverable next-step notice that points at this
-page; the Tools row and the card's `Manage Computer Use…` remain available
-later. The official application-consent Question keeps the existing Question
-seat and answer writer, and paints the official `Risks` card for the
-`cua-app-access` approval (no second Question owner or answer queue).
+The Tools row's `Manage Computer Use…` remains the explicit entry. The retired
+optional Computer Use bundle is not a Plugin Manager management target; the
+profile's built-in `ui-cua.enabled` setting owns enablement. The official
+application-consent Question keeps the existing Question seat and answer writer,
+and paints the official `Risks` card for the `cua-app-access` approval (no second
+Question owner or answer queue).
 
 Must-not: read or write the macOS TCC database, call `osascript`/`tccutil`, run
 `open` on the Client to fake the Host's System Settings, infer the responsible
 app from the terminal, keep a second permission/application store, poll in the
-background, auto-enable the bundle or persistent PTC, or paint a Client-local
+background, auto-enable Computer Use or persistent PTC, or paint a Client-local
 platform verdict for a Split Host.

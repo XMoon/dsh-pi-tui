@@ -13,19 +13,23 @@
 const BUILT_IN_PRESET_COPY: Readonly<Record<string, { name: string; description: string }>> = {
   standard: {
     name: 'Standard mode',
-    description: 'Full coding agent with file editing, shell, file and web search, skills, planning, goals, subagents, and workflows.',
+    description: 'Work with code, files, and information. Suitable for most tasks, with search, editing, terminal commands, and other tools available as needed.',
+  },
+  chat: {
+    name: 'Chat mode',
+    description: 'A conversation close to DeepSeek Chat on the web. It searches the web and reads links as needed, and does not read or change files or run commands.',
   },
   ptc: {
     name: 'PTC mode',
-    description: 'All Standard mode capabilities, with tools exposed through the PTC mode SDK so the model can combine multi-step operations in one TypeScript program.',
+    description: 'Includes all Standard mode capabilities. Better suited to tasks that call tools in batches and then filter, organize, deduplicate, count, or summarize the results.',
   },
   minimal: {
     name: 'Minimal mode',
-    description: 'Minimal coding agent with a persistent shell.',
+    description: 'The agent uses a terminal and image reading, with context compaction. Useful for testing and comparing its basic performance.',
   },
   cordis: {
     name: 'Creator mode',
-    description: 'Built for creating custom agent presets, with all Standard mode capabilities plus runtime inspection, plugin experiments, and preset-authoring guidance.',
+    description: 'Customize DSH through conversation. Let the agent write plugins that add features or UI, or combine tools and prompts to create your own mode.',
   },
 }
 

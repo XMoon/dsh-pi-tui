@@ -19,7 +19,6 @@ import { turnBoundaryBlank } from './session-preset-direct.ts'
 import type { Session, SessionEvent, SessionHeader } from '@deepseek-ai/dsh-session'
 import {
   projectionBatch,
-  type SessionProjectionCacheLike,
   type SessionProjectionReaderLike,
 } from './session-projection-direct.ts'
 import {
@@ -114,15 +113,14 @@ function listRowMetadata(
   liveRow: boolean,
   live: Session | undefined,
   projections: SessionProjectionReaderLike | undefined,
-  cache: SessionProjectionCacheLike | undefined,
 ): { readonly updatedAt: number; readonly blank?: boolean } {
   let lastPromptAt: number | undefined
   let blank: boolean | undefined
   try {
     const metadata = liveRow && live !== undefined && projections !== undefined
-      ? projections.cachedSnapshot(live, ['sessionListMetadata'])?.values?.sessionListMetadata
-      : !liveRow && live === undefined && cache !== undefined
-        ? cache.cachedSnapshot(header, ['sessionListMetadata'])?.values?.sessionListMetadata
+      ? projections.getProjections(live, ['sessionListMetadata'])?.values?.sessionListMetadata
+      : !liveRow && live === undefined && projections !== undefined
+        ? projections.getProjectionsFromCache(header, ['sessionListMetadata'], { acceptLowerFormatVersion: true })?.values?.sessionListMetadata
         : undefined
     if (typeof metadata?.lastPromptAt === 'number') lastPromptAt = metadata.lastPromptAt
     if (typeof metadata?.blank === 'boolean') blank = metadata.blank
@@ -141,20 +139,14 @@ function listRowMetadata(
  *  reads: a whole block exists for a row only when the source served one. */
 interface ForkTitleProjectionLike {
   summaryKeys(): readonly string[]
-  snapshot(
+  getProjections(
     session: unknown,
     keys?: readonly string[],
   ): { readonly values?: { readonly title?: string | null } } | undefined
-}
-
-/** The zero-I/O projection-cache checkpoint for a cold row's summary block. */
-interface ForkTitleCacheLike {
-  cachedSnapshot(
-    meta: SessionHeader,
+  getProjectionsFromCache(
+    header: SessionHeader,
     keys?: readonly string[],
-  ): { readonly values?: { readonly title?: string | null } } | undefined
-  cachedPredecessorTitle?(
-    meta: SessionHeader,
+    options?: { readonly acceptLowerFormatVersion?: boolean },
   ): { readonly values?: { readonly title?: string | null } } | undefined
 }
 
@@ -292,9 +284,8 @@ export class DirectSessionReader implements SessionReader {
     // cannot resurrect them later.
     this.headerSnapshot = new Map(visibleRecords.map(record => [String(record.header.id), record.header]))
     const projections = this.ctx.get('sessionProjections') as SessionProjectionReaderLike | undefined
-    const cache = this.ctx.get('sessionProjectionCache') as SessionProjectionCacheLike | undefined
     const rows = visibleRecords.map(record => {
-      const metadata = listRowMetadata(record.header, record.live, record.session, projections, cache)
+      const metadata = listRowMetadata(record.header, record.live, record.session, projections)
       const updatedAt = metadata.updatedAt
       return {
         row: {
@@ -332,15 +323,14 @@ export class DirectSessionReader implements SessionReader {
     const projections = this.ctx.get('sessionProjections') as ForkTitleProjectionLike | undefined
     if (projections === undefined) return undefined
     const keys = projections.summaryKeys()
-    const cache = this.ctx.get('sessionProjectionCache') as ForkTitleCacheLike | undefined
     const taken = new Set<string>()
     for (const record of records) {
       try {
         const block = record.live && record.session !== undefined
-          ? projections.snapshot(record.session, keys)
+          ? projections.getProjections(record.session, keys)
           : record.live
             ? undefined
-            : cache?.cachedSnapshot(record.header, keys) ?? cache?.cachedPredecessorTitle?.(record.header)
+            : projections.getProjectionsFromCache(record.header, keys, { acceptLowerFormatVersion: true })
         const title = block?.values?.title
         if (title !== undefined && title !== null) taken.add(title)
       } catch (error) {
@@ -359,8 +349,8 @@ export class DirectSessionReader implements SessionReader {
    * Enrich already-listed rows with the combined DSH projections (`title` +
    * `agentPreset`) through the official ladder in
    * `session-projection-direct.ts`: live cached projection → zero-I/O
-   * projection-cache checkpoint (`sessionProjectionCache.cachedSnapshot`,
-   * keyed by the header identity captured by the preceding `list()` — no
+   * stored-state read (`sessionProjections.getProjectionsFromCache`, keyed by
+   * the header identity captured by the preceding `list()` — no
    * second corpus listing). Cold cache misses remain unknown; the picker
    * never activates a historical Session for labels.
    */

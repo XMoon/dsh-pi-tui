@@ -2,7 +2,7 @@
  * Direct/Remote CUA access adapter contracts (PR-5 / MAC-09 v2).
  *
  * These prove the transport-neutral semantics: the Direct adapter resolves
- * the official Host service lazily and fails closed when the bundle is not
+ * the official Host service lazily and fails closed when the provider is not
  * loaded, the Remote adapter unwraps the official generated RemoteResult and
  * fences a superseded Connection generation, and neither adapter fabricates a
  * permission state.
@@ -104,7 +104,7 @@ test('Direct CUA access resolves the official service per call and fails closed 
     'retryApproval:app-2',
   ])
 
-  // The bundle can unload after the first use: the NEXT call re-resolves and
+  // The provider can unload after the first use: the NEXT call re-resolves and
   // fails closed instead of pinning the stale service.
   service = undefined
   await assert.rejects(port.readApplications(), CuaAccessUnavailableError)

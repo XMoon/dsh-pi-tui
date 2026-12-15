@@ -1964,7 +1964,7 @@ export class DirectSubagentLimitsConfig implements SubagentLimitsConfig {
   }
 }
 
-/** The official model-selection section is sampled by new top-level Sessions. */
+/** The official model-selection section applies live to new delegations. */
 export class DirectSubagentModelSelectionConfig implements SubagentModelSelectionConfig {
   private readonly ctx: HostContextLike
 

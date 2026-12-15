@@ -70,6 +70,10 @@ export async function mountWebProviderPlane(
     ...(options.providers === 'base-defaults'
       ? ['        fetchProvider: http']
       : ['        searchProvider: deepseek-official', '        fetchProvider: http']),
+    // Both the Messages search row and the DeepSeek Search/Fetch API row
+    // inject `deepseekAuth`; the official Host mounts it before them.
+    '    - id: deepseek-auth',
+    `      name: ${JSON.stringify(require.resolve('@deepseek-ai/dsh-deepseek-auth'))}`,
     `    - id: ${WEB_SEARCH_MESSAGES_ROW}`,
     `      name: ${JSON.stringify(require.resolve('@deepseek-ai/dsh-web-search-deepseek'))}`,
     '      config:',
@@ -94,7 +98,7 @@ export async function mountWebProviderPlane(
   writeFileSync(patchPath, '[]\n')
   ctx.provide('profileContext', {
     name: 's2b-web-profile', dir: profileDir, patchPath, installAnchor: anchor,
-    cwd: workRoot, home: workRoot, startedBundles: [], overlays: [], telemetryDisabledEnv: undefined,
+    cwd: workRoot, home: workRoot, startedBundles: [], overlayPaths: [], telemetryDisabledEnv: undefined,
   } as never)
   await ctx.plugin(ConfigEditor)
   await ctx.plugin(SettingsForms)

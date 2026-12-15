@@ -30,6 +30,7 @@ import type { PathCandidate } from '../../src/domain/file-completion/types.ts'
 import { MentionProvider } from '../../src/tui/interaction/autocomplete/provider.ts'
 import type { HostFileScope } from '../../src/runtime/host-file-port.ts'
 import { testLifecycle, type TestLifecycle } from '../support/temp-lifecycle.ts'
+import { workspaceFilesStub } from '../support/workspace-files-stub.ts'
 
 /** A throwaway workspace with known files. */
 function fixtureWorkspace(life: TestLifecycle): string {
@@ -94,6 +95,7 @@ function workspaceContext(root: string, extra: {
     get(name: string) {
       if (name === 'workspaceRegistry') return registry
       if (name === 'fileReferences') return extra.official
+      if (name === 'workspaceFiles') return workspaceFilesStub
       return undefined
     },
   }
@@ -715,6 +717,9 @@ test('Direct and Remote resolve the SAME workspace query through the ONE shared 
     // shared policy, never a machine-specific fd availability.
     fdPath: null,
     workspaces: () => ({ get: id => id === WORKSPACE_ID ? { path: root } : undefined }),
+    // The same official workspace-search stand-in the Direct ctx serves, so the
+    // two backends differ only in carrier.
+    workspaceFiles: () => workspaceFilesStub,
   })
   const generation = createObservableGenerationHarness()
   const remote = new RemoteHostFilePort({

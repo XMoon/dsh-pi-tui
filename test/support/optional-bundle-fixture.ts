@@ -10,14 +10,14 @@
  *          its REAL cordis.patch.yml files from the installation
  *           └─ official boot(): Loader + dsh-base + the profile's agent plane
  *              (the TUI overlay's preset registry / disabled base agent rows,
- *              the four generated preset mirrors) + the target bundle patch
+ *              the five generated preset mirrors) + the target bundle patch
  *               └─ real Host services / Agent / Session / ToolRuntime
  * ```
  *
  * `PRODUCTION PREREQUISITES REPRODUCED`: the published `dsh-base` family at the
  * checkout's exact target and the published Optional bundle packages (same
  * exact version), the official
- * profile manifest/patch reader, the official boot Loader, the four shipped
+ * profile manifest/patch reader, the official boot Loader, the five shipped
  * preset declarations, real Agent/Session/ToolRuntime/permission services.
  * `TEST STAND-INS`: a temporary profile/installation root whose `node_modules`
  * is one provisioned installation tree (a linked layout, not a copied
@@ -74,7 +74,6 @@ export const OPTIONAL_BUNDLE_IDS = [
  *  second catalog authority: the real roster stays `OPTIONAL_BUNDLES`, and
  *  every name here must still appear in it. */
 export const S5_OPTIONAL_BUNDLE_IDS = [
-  '@deepseek-ai/dsh-personalized-recommendations',
   '@deepseek-ai/dsh-experimental-liveshare',
   '@deepseek-ai/dsh-experimental-forge-bundle',
 ] as const
@@ -119,7 +118,7 @@ const AGENT_PLANE_INSERT_IDS = new Set([
   'cordis-host-runner',
 ])
 
-const GENERATED_PRESETS = ['standard', 'ptc', 'minimal', 'cordis'] as const
+const GENERATED_PRESETS = ['standard', 'chat', 'ptc', 'minimal', 'cordis'] as const
 
 type BootPatches = NonNullable<Parameters<typeof boot>[2]>
 
@@ -209,7 +208,7 @@ export interface OptionalBundleHostOptions {
    * bundles need no entry here.
    */
   readonly profileDependencies?: Readonly<Record<string, string>>
-  /** Mount the four generated official preset declarations (agent plane). */
+  /** Mount the five generated official preset declarations (agent plane). */
   readonly presets?: boolean
   /** Extra official patch layers applied after the bundle layers. */
   readonly patches?: BootPatches
@@ -435,7 +434,7 @@ async function bootAt(options: HostOptions): Promise<OptionalBundleHost> {
     cwd: options.settings.sessionCwd ?? join(options.root, 'work'),
     home: join(options.root, 'home'),
     startedBundles: profile.layers.map(layer => layer.packageName),
-    overlays: [],
+    overlayPaths: [],
     telemetryDisabledEnv: undefined,
   }
   // The Loader can write the composed tree back into its root config when a
@@ -471,7 +470,7 @@ async function bootAt(options: HostOptions): Promise<OptionalBundleHost> {
       return handle.agent
     },
     toolNames(agent) {
-      return ctx.tools.schemas(agent).map(schema => schema.name)
+      return ctx.tools.getAll(agent).map(schema => schema.name)
     },
     hasTool(name, agent) {
       return ctx.tools.get(name, agent) !== undefined

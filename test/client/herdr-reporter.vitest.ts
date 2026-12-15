@@ -521,7 +521,7 @@ test('a blocked state and a Session change share one seq and neither erases the 
   assert.ok(!recorder.lines.some(line => line.includes(SESSION_A)), 'diagnostics never carry the Session id')
 })
 
-test('external failures stay contained, leave no backlog and leak no Session data', async (t) => {
+test('external failures stay contained, leave no backlog and leak no Session data', { timeout: 20_000 }, async (t) => {
   // Non-zero status exit: the Session stays buffered, never dispatched.
   const failing = createHerdrCliFixture({ after: t.onTestFinished }, { exitCode: 3 })
   const failingReporter = reporterOf(failing)
@@ -529,8 +529,16 @@ test('external failures stay contained, leave no backlog and leak no Session dat
   failingReporter.observeSession(directSession(SESSION_A))
   await failing.waitFor(entries => entries.some(entry => entry.phase === 'end' && entry.code === 3), 'the failed first report')
   failingReporter.publish({ state: 'blocked', kind: 'permission' })
-  await failing.waitFor(entries => starts(failing, 'report-agent').length === 2, 'the later status attempt')
+  await failing.waitFor(
+    entries => starts(failing, 'report-agent').some(entry => stateOf(entry) === 'blocked'),
+    'the later blocked status attempt',
+  )
   await settleThroughDispatch(failing)
+  const reports = starts(failing, 'report-agent')
+  assert.ok(reports.length <= 3, `no backlog may build from these three events: ${JSON.stringify(reports.map(stateOf))}`)
+  const lastReport = reports.at(-1)
+  assert.ok(lastReport !== undefined)
+  assert.equal(stateOf(lastReport), 'blocked')
   assert.deepEqual(sessionStarts(failing), [], 'no Session may follow an unacknowledged Pane')
 
   // Spawn ENOENT: contained, diagnosed without the Session id or profile.

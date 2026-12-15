@@ -61,7 +61,7 @@ function makeSessions(initial: { session: unknown } | undefined) {
   // A STABLE binding wrapper per value (the adapter's same-id-rebind fence
   // compares binding identity, exactly like the real ClientSessions).
   let wrapper: { session: unknown } | undefined = initial
-  let row: { origin?: 'subagent' } | undefined = { origin: undefined }
+  let row: { origin?: 'subagent' | 'side' | 'rewind' } | undefined = { origin: undefined }
   const listeners = new Set<() => void>()
   const sessions = {
     binding: () => wrapper,

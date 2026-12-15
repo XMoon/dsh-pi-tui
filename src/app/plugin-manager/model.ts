@@ -79,7 +79,7 @@ interface ExperimentalBundleSupport {
 
 /**
  * The FROZEN official product-support copy (§3) — the historical rc.2 Bxx set
- * plus the rc.3 `@deepseek-ai/dsh-deepseek-chat-import` Web-only member. This is
+ * plus the 0.3.0 release Experimental members. This is
  * bounded presentation evidence for the exact package identities, NOT Host
  * capability state: it never reads enablement/fiber/availability and never
  * claims a live Host PASS. It is deliberately module-private — no runtime
@@ -144,11 +144,6 @@ const EXPERIMENTAL_BUNDLE_SUPPORT: Readonly<Record<string, ExperimentalBundleSup
     limit: 'One-shot only; no Continue/Resume in PiTui. Qualified with a DeepSeek Anthropic-compatible endpoint; native Anthropic accounts and other platforms remain unverified. A system CLI is not a substitute.',
     risk: true,
   },
-  '@deepseek-ai/dsh-personalized-recommendations': {
-    surface: 'Upstream Action Cards and creation/plugin recommendations are an opt-in Host/Web consumption surface; this TUI has no native Action Card interaction.',
-    limit: 'Web recommendations are not TUI cards. No plugin is installed and no recommendation action runs from here; a model or plugin suggestion is not a completed action.',
-    risk: true,
-  },
   '@deepseek-ai/dsh-experimental-liveshare': {
     surface: 'A separate Host Session share/Relay/Web consumption surface; this TUI has no native share controller.',
     limit: 'Relay, owner identity/credentials, view vs bounded write, attachments and fork permissions apply. Sharing is never started by default, no public URL is copied and credentials are never painted.',
@@ -159,14 +154,34 @@ const EXPERIMENTAL_BUNDLE_SUPPORT: Readonly<Record<string, ExperimentalBundleSup
     limit: 'Requires a Git repository; GitHub authorization/writes and worktree/Session ownership are external. Only provable state is shown; no TUI approval flow is promised.',
     risk: true,
   },
-  '@deepseek-ai/dsh-deepseek-chat-import': {
-    surface: 'Official optional Host bundle; DeepSeek chat export import is available through the Web UI, not as a PiTui import action.',
-    limit: 'Owner-only Web upload of a DeepSeek export ZIP can create persistent Sessions in a selected Workspace. The Host buffers up to 512 MiB per upload by default; importing again creates duplicates. PiTui cannot upload, inspect or cancel that import. Imported Sessions remain after the bundle is disabled.',
+  '@deepseek-ai/dsh-timeline': {
+    surface: 'Host task trees and timed reports have no PiTui task tree, progress bar or reports panel; task tools appear as ordinary Tool output.',
+    limit: 'Replace Todo tools changes the Session task workflow; timed reports run model work in the background and may incur cost. No /timeline panel or report browsing in PiTui.',
     risk: true,
   },
-  '@deepseek-ai/dsh-cua-bundle': {
-    surface: 'Opt-in CUA/PTC/native control on a supported macOS Host with system consent; the TUI only offers bundle management state and errors.',
-    limit: 'darwin-only platform, a native helper, Accessibility and Screen Recording permissions, Consent, and relative coordinates 0..999 apply. Never presented as usable on an unsupported Host.',
+  '@deepseek-ai/dsh-office-frame-forwarding-bundle': {
+    surface: 'Desktop-only native read-only Office preview; PiTui has no native Office frame or preview surface.',
+    limit: 'Renders only when the Host runs inside Desktop; other clients keep the existing PDF and spreadsheet preview. Adds no model context or Session events.',
+    risk: false,
+  },
+  '@deepseek-ai/dsh-read-aloud-bundle': {
+    surface: 'Host read-aloud synthesis Remote; PiTui paints no Read aloud control or audio playback.',
+    limit: 'DeepSeek cloud speech synthesis is billed per submitted character to the account or API key. No PiTui playback control or voice selection.',
+    risk: true,
+  },
+  '@deepseek-ai/dsh-session-auto-resume': {
+    surface: 'Host restart continuation markers and messages; PiTui has no recovery card, so undecided Sessions wait without a PiTui prompt.',
+    limit: 'Automatic resume sends a continuation message and may start model turns after a Host restart; crash-loop Sessions stay undecided without the Web recovery card.',
+    risk: true,
+  },
+  '@deepseek-ai/dsh-client-ui-connectors': {
+    surface: 'Web/Desktop Plugins Connectors tab for official connectors and custom MCP server rows; PiTui has its own MCP settings and no Connectors tab.',
+    limit: 'Local MCP commands run on this computer with the user permissions outside the sandbox; custom servers keep running while the bundle is off. No Codex/Claude Code server import UI in PiTui.',
+    risk: true,
+  },
+  '@deepseek-ai/dsh-client-ui-exec-host': {
+    surface: 'Host execution-host registry and Session tool routing; PiTui has no New Session execution-host selector or Host panel row.',
+    limit: 'Registered SSH hosts run Session tool calls remotely with the configured login and credentials; the Session header selection still governs routing.',
     risk: true,
   },
 })
@@ -293,9 +308,6 @@ export function entryValue(entryId: string): string {
   return `entry:${entryId}`
 }
 
-/** The one official Computer Use bundle whose card owns the Settings deep link. */
-const CUA_BUNDLE_NAME = '@deepseek-ai/dsh-cua-bundle'
-
 /** The action values the workspace maps to controller operations. */
 export const PLUGIN_ACTION = {
   install: 'action:install',
@@ -311,7 +323,6 @@ export const PLUGIN_ACTION = {
   approveBuilds: 'action:approve-builds',
   reconcileInstall: 'action:reconcile-install',
   hideInstall: 'action:hide-install',
-  manageComputerUse: 'action:manage-computer-use',
 } as const
 
 /** The row-level toggle value for one addressable plugin entry id. */
@@ -802,26 +813,6 @@ function cardActions(card: PluginCardView): PluginDetailAction[] {
         reason: card.removeBlockedReason ?? 'This bundle is not removable',
         tone: 'warning',
       })
-  }
-  // PR-5/MAC-09 v2: the official Experimental Computer Use card's ONE bounded
-  // navigation into the same Settings→Tools page. It is a pure navigation
-  // intent: no permission read, no second store, and no action on any other
-  // card. A disabled action carries the Host's exact reason.
-  if (card.target === 'bundle' && card.name === CUA_BUNDLE_NAME) {
-    const reason = card.error !== undefined
-      ? errorText(card.error)
-      : card.availability === 'missing'
-        ? 'The Computer use bundle files are not installed.'
-        : card.enabled
-          ? undefined
-          : 'The Computer use bundle is not enabled in this profile.'
-    actions.push({
-      value: PLUGIN_ACTION.manageComputerUse,
-      label: 'Manage Computer Use…',
-      enabled: reason === undefined,
-      ...(reason === undefined ? {} : { reason }),
-      tone: reason === undefined ? 'normal' : 'warning',
-    })
   }
   for (const row of card.rows) {
     if (!row.canToggle) continue

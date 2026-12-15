@@ -19,7 +19,7 @@ English | [简体中文](README.md)
 
 ## Installation and upgrade
 
-**Important: 0.6.0 is incompatible with DSH 0.2.3 and newer versions (including prereleases), and with DSH 0.2.2-rc.2 and older. Do not independently upgrade DSH to the latest version.**
+**Important: 0.7.0 is incompatible with DSH 0.4.0 and newer versions (including prereleases), and with versions before DSH 0.3.0-rc.1. Do not independently upgrade DSH to the latest version.**
 
 **Upgrading from an old Host:** the protocol changes from `local/2` to `local/3`. Finish in-flight Turns/Jobs, back up the Profile, Sessions and required data, and stop the old Host using its matching CLI before installing the new version:
 
@@ -29,25 +29,26 @@ dsh --profile pi-tui daemon stop
 
 A newer Client does not automatically stop or replace an incompatible Host. If already upgraded, follow the controlled stop/restart procedure in the [Daemon guide](docs/guides/daemon.md). Changing DSH runtime is not a hot upgrade; in-place rollback across DSH data versions is not guaranteed.
 
-### Exact version pairing (0.6.0)
+### Exact version pairing (0.7.0)
 
-**0.6.0 requires Node.js ≥24.9.0 and DSH `>=0.2.2-rc.3 <0.2.3-0`. DSH 0.2.2-rc.5 is recommended** (the exact qualification target for this release). For a reproducible installation, pin both package versions:
+**0.7.0 requires Node.js ≥24.22.3 and DSH `>=0.3.0-rc.1 <0.4.0-0`. DSH 0.3.0-rc.2 is recommended** (the exact qualification target for this release). For a reproducible installation, pin both package versions:
 
 ~~~sh
-npm install -g --allow-scripts=@deepseek-ai/dsh-subprocess-local,koffi,node-pty @deepseek-ai/dsh@0.2.2-rc.5
-dsh plugin --profile pi-tui -- add @xmoon76/dsh-pi-tui@0.6.0
+npm install -g --allow-scripts=@deepseek-ai/dsh-subprocess-local,koffi,node-pty @deepseek-ai/dsh@0.3.0-rc.2
+dsh plugin --profile pi-tui -- add @xmoon76/dsh-pi-tui@0.7.0
 dsh --profile pi-tui
 ~~~
 
 | TUI | DSH | Status |
 |---|---|---|
-| `0.6.0` | `>=0.2.2-rc.3 <0.2.3-0`; recommended `0.2.2-rc.5` | **This release** |
+| `0.7.0` | `>=0.3.0-rc.1 <0.4.0-0`; recommended `0.3.0-rc.2` | **This release** |
+| `0.6.0` | `>=0.2.2-rc.3 <0.2.3-0`; recommended `0.2.2-rc.5` | Historical compatible release |
 | `0.5.6` | `0.2.2-rc.1` | Historical compatible release |
 | `0.5.5` | `0.2.1-rc.5` | Historical compatible release |
 
 **Fresh install:** The DSH plugin command above installs the TUI without manually adding `@deepseek-ai/dsh-client-store`, `zustand` or `immer`. A failed Daemon Client startup reports its own `$DSH_HOME/logs/pi-tui-client/startup-*.log` file; `daemon logs` covers Host logs only.
 
-The npm `@latest` tag follows the published stable line; use the exact pairing above for reproducible 0.6.0 installations. See the [compatibility guide](docs/guides/dsh-compatibility.md) for historical pairings.
+The npm `@latest` tag follows the published stable line; use the exact pairing above for reproducible 0.7.0 installations. See the [compatibility guide](docs/guides/dsh-compatibility.md) for historical pairings.
 
 ### Install and upgrade with dsh-pi-ctl
 
@@ -68,7 +69,7 @@ dsh-pi-ctl --profile pi-tui upgrade --check
 dsh-pi-ctl --profile pi-tui upgrade
 ~~~
 
-To pin installation or upgrade to 0.6.0, use `dsh-pi-ctl --profile pi-tui install 0.6.0` or `dsh-pi-ctl --profile pi-tui upgrade 0.6.0`. CTL does not automatically upgrade DSH or start, stop or restart the Host during installation or upgrade.
+To pin installation or upgrade to 0.7.0, use `dsh-pi-ctl --profile pi-tui install 0.7.0` or `dsh-pi-ctl --profile pi-tui upgrade 0.7.0`. CTL does not automatically upgrade DSH or start, stop or restart the Host during installation or upgrade.
 
 ### Next / npm line (validation)
 
@@ -86,7 +87,7 @@ dsh --profile pi-tui
 It supports launching, installing and upgrading PiTUI, Daemon management, Session queries and prompt submission, live observation and explicit live Question / Approval interaction.
 Native commands attach to an existing same-user local Daemon Host and share Sessions with the TUI without installing another Agent Runtime.
 
-Supports Linux, macOS and Windows x64. The recommended pairing for CTL 0.1.0 is PiTUI 0.6.0 + DSH `0.2.2-rc.5`; see the companion project for compatibility details and usage.
+Supports Linux, macOS and Windows x64. The recommended pairing for CTL 0.1.0 is PiTUI 0.7.0 + DSH `0.3.0-rc.2`; see the companion project for compatibility details and usage.
 
 See the installation and upgrade instructions above; run `dsh-pi-ctl --help` for available commands.
 
@@ -181,7 +182,7 @@ Web and ACP management commands do not start a Host. The TUI's `/web` and `/acp`
 
 ### Native Client
 
-`@xmoon76/dsh-pi-tui/native-client` is a typed, headless ESM API for third-party applications and automation. Supports Linux, macOS and Windows x64, with Node.js 24.x (≥24.9.0) and exactly DSH 0.2.2-rc.5.
+`@xmoon76/dsh-pi-tui/native-client` is a typed, headless ESM API for third-party applications and automation. Supports Linux, macOS and Windows x64, with Node.js 24.x (≥24.22.3) and exactly DSH 0.3.0-rc.2.
 
 Use `attachNativeClient` to connect to an already running same-user local Host, access official Session, Workspace, Prompt, Command, Job, file and attachment capabilities, subscribe to Session state, and optionally provide approval/question handling, Session-scoped MCP and System Prompt. It does not start the Host, TUI, Web or ACP; closing the Client does not stop the Host.
 

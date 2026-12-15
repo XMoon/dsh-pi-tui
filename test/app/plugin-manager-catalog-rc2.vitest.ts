@@ -79,7 +79,11 @@ function renderAt(
   return page.render(width)
 }
 
-function seedProfile(workRoot: string, selectedBundles: readonly string[] = []): {
+function seedProfile(
+  workRoot: string,
+  selectedBundles: readonly string[] = [],
+  options: { readonly platformRefusal?: boolean } = {},
+): {
   profileContext: Record<string, unknown>
   installationAnchor: string
 } {
@@ -110,10 +114,9 @@ function seedProfile(workRoot: string, selectedBundles: readonly string[] = []):
       name,
       version: RUNTIME_VERSION,
       private: true,
-      // Input fact copied from the official package manifest: the CUA bundle is
-      // darwin-only (rc.2 moved it from the on-demand catalog to the shipped
-      // Optional roster, so the Host reads THIS installed manifest).
-      dsh: { bundle: { patch: [], ...(name === CUA_BUNDLE ? { platforms: ['darwin'] } : {}) } },
+      // Deterministic platform-refusal input: this fixture manifest declares an
+      // unsupported platform so the Host refusal path runs on every test host.
+      dsh: { bundle: { patch: [], ...(options.platformRefusal === true && name === PLATFORM_REFUSED_BUNDLE ? { platforms: ['aix'] } : {}) } },
     }, null, 2))
   }
   return {
@@ -126,7 +129,7 @@ function seedProfile(workRoot: string, selectedBundles: readonly string[] = []):
       cwd: workRoot,
       home: workRoot,
       startedBundles: [],
-      overlays: [],
+      overlayPaths: [],
       telemetryDisabledEnv: undefined,
     },
   }
@@ -175,13 +178,13 @@ function seedInstallProfile(workRoot: string): {
       cwd: workRoot,
       home: workRoot,
       startedBundles: [],
-      overlays: [],
+      overlayPaths: [],
       telemetryDisabledEnv: undefined,
     },
   }
 }
 
-const CUA_BUNDLE = '@deepseek-ai/dsh-cua-bundle'
+const PLATFORM_REFUSED_BUNDLE = '@deepseek-ai/dsh-timeline'
 
 interface RealHostPage {
   readonly harness: WorkspaceHarness
@@ -328,9 +331,9 @@ test('the REAL Host listBundles discovers the complete official optional/on-dema
       assert.equal(facts.find(fact => fact.label === 'Current version')?.value, 'unavailable')
       const installAction = detail.actions.find(action => action.value === 'action:official-install')!
       if (card.error?.code === 'unsupported-platform') {
-        // The Host's OWN platform refusal (for example the darwin-only CUA
-        // bundle on this Host) is not an install route: the official catalog
-        // Install stays disabled with the Host reason and the guidance says so.
+        // The Host's OWN platform refusal is not an install route: the
+        // official catalog Install stays disabled with the Host reason and the
+        // guidance says so.
         assert.equal(card.canInstall, false)
         assert.match(card.installBlockedReason ?? '', /unsupported-platform/u)
         assert.equal(installAction.enabled, false)
@@ -347,8 +350,8 @@ test('the REAL Host listBundles discovers the complete official optional/on-dema
       assert.equal(card.availability, 'installation')
       assert.equal(card.canInstall, false)
       if (card.error?.code === 'unsupported-platform') {
-        // rc.2 ships CUA as an Optional bundle; on this Host the platform
-        // refusal blocks enabling it while the card stays manageable.
+        // On this Host the platform refusal blocks enabling the bundle while
+        // the card stays manageable.
         assert.equal(card.canToggle, false, `${card.name} cannot be enabled on this Host platform`)
       } else {
         assert.equal(
@@ -370,68 +373,6 @@ test('the REAL Host listBundles discovers the complete official optional/on-dema
     assert.match(risk?.value ?? '', /no Continue\/Resume/u)
     assert.doesNotMatch(risk?.value ?? '', /EXTERNAL_UNVERIFIED/u)
   }
-  // The rc.3 release-only Web-only catalog member reaches the SAME real page
-  // with its Owner-only / Web-only limitation copy and NO TUI import action.
-  const importCard = experimental.find(card => card.name === '@deepseek-ai/dsh-deepseek-chat-import')
-  assert.ok(importCard !== undefined, 'the rc.3 DeepSeek chat import member is a real Host catalog card')
-  assert.equal(importCard!.availability, 'installation')
-  assert.equal(importCard!.official, true)
-  const importFacts = buildPluginDetailView(importCard!).groups.flatMap(group => group.facts)
-  assert.match(importFacts.find(fact => fact.label === 'TUI surface')?.value ?? '',
-    /available through the Web UI, not as a PiTui import action/u)
-  const importRisk = importFacts.find(fact => fact.label === 'Risk')
-  assert.ok(importRisk !== undefined && importRisk.tone === 'warning',
-    'the real page paints the Owner-only upload risk with warning tone')
-  assert.match(importRisk!.value, /Owner-only Web upload/u)
-  assert.ok(!buildPluginDetailView(importCard!).actions.some(action => /import/i.test(action.value)),
-    'the real page exposes no TUI import action for the Web-only member')
-})
-
-test('the mounted Plugin Manager page paints the rc.3 chat-import Web-only disclosure on a real search', { timeout: 180_000 }, async (t) => {
-  // The plan's L2/L6 reachability proof for the rc.3 member: the card the user
-  // reaches through the REAL page (search -> Details -> painted frame), not
-  // only the detached Detail projection asserted above.
-  const IMPORT_BUNDLE = '@deepseek-ai/dsh-deepseek-chat-import'
-  const life = testLifecycle({ after: t.onTestFinished })
-  const workRoot = life.tempDir('chat-import-page-')
-  const seeded = seedProfile(workRoot)
-  const page = await mountRealHostPage(t, seeded.profileContext)
-  const cardOf = (): ReturnType<WorkspaceHarness['controller']['model']>['cards'][number] | undefined =>
-    page.controller.model().cards.find(candidate => candidate.name === IMPORT_BUNDLE)
-
-  // The REAL Host facts the page consumes before anything is painted.
-  const card = cardOf()!
-  assert.equal(card.official, true)
-  assert.equal(card.availability, 'installation')
-  assert.equal(card.section, 'experimental')
-  assert.equal(card.canInstall, false, 'a shipped Web-only bundle has no catalog Install route')
-
-  // The REAL user path: explicit search -> Details -> the painted frame.
-  searchFor(page.harness, IMPORT_BUNDLE)
-  await page.harness.waitForFrame()
-  const painted = card.title ?? IMPORT_BUNDLE
-  await page.waitFor(() => page.frame().includes(painted), 'the explicit search finds the Web-only bundle')
-  page.harness.vt.sendInput('\r') // Details
-  await page.waitFor(() => page.frame().includes('[Details]'), 'the Details focus frame')
-  // Scroll the Detail to its Actions block (real focus navigation in the SAME
-  // seat; no second page). The bottom view then paints the whole Compatibility
-  // copy AND the executable Host action in one frame.
-  page.harness.vt.sendInput('\x1b[B')
-  await page.harness.waitForFrame()
-  page.harness.vt.sendInput('\x1b[B')
-  await page.harness.waitForFrame()
-  page.harness.vt.sendInput('\x1b[A')
-  await page.harness.waitForFrame()
-  await page.waitFor(() => /Owner-only Web upload/u.test(page.frame()), 'the Owner-only upload risk is painted')
-  const detail = page.frame()
-  // The terminal wraps the sentence across lines, so match with whitespace.
-  assert.match(detail, /available through\s+the Web UI, not as a PiTui import\s+action/u,
-    'the Web-only TUI surface copy is painted on the mounted page')
-  assert.match(detail, /Owner-only Web upload of a DeepSeek/u)
-  assert.match(detail, /512 MiB per upload\s+by default/u)
-  assert.match(detail, /> Enable…/u, 'the shipped bundle keeps its executable Host Enable action')
-  assert.match(detail, /\bBack\b/u, 'the real Actions block is painted')
-  assert.ok(!/Install…/u.test(detail), 'no phantom Import/Install action is painted for the Web-only member')
 })
 
 test('the TUI self package is the only Current-TUI card when the real Host lists it', { timeout: 180_000 }, async (t) => {
@@ -736,24 +677,21 @@ test('an APPLIED real-Host version exemption reaches the card Detail without an 
   'the applied real-Host exemption is visible on the card')
 })
 
-test('a real Host platform refusal stays out of the default list and never installs', { timeout: 180_000, skip: process.platform === 'darwin' }, async (t) => {
+test('a real Host platform refusal stays out of the default list and never installs', { timeout: 180_000 }, async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
-  const workRoot = life.tempDir('cua-default-')
-  const seeded = seedProfile(workRoot)
+  const workRoot = life.tempDir('platform-refusal-default-')
+  const seeded = seedProfile(workRoot, [], { platformRefusal: true })
   const page = await mountRealHostPage(t, seeded.profileContext)
   const profileDir = seeded.profileContext.dir as string
-  const refused = process.platform !== 'darwin'
-  const card = page.controller.model().cards.find(candidate => candidate.name === CUA_BUNDLE)!
+  const card = page.controller.model().cards.find(candidate => candidate.name === PLATFORM_REFUSED_BUNDLE)!
   const painted = card.title ?? card.name
 
   // The REAL Host facts the page consumes.
   assert.equal(card.enabled, false)
   assert.equal(card.installed, false)
   assert.equal(card.listedByDefault, false, 'the Host default-listing decision survives Host -> port -> model')
-  if (refused) {
-    assert.equal(card.error?.code, 'unsupported-platform')
-    assert.equal(card.canInstall, false, 'the Host platform refusal blocks the official catalog Install')
-  }
+  assert.equal(card.error?.code, 'unsupported-platform')
+  assert.equal(card.canInstall, false, 'the Host platform refusal blocks the official catalog Install')
 
   // A: the untouched list is the Host default listing, and ONE existing hint
   // line names the explicit search route without adding a second catalog page.
@@ -761,10 +699,10 @@ test('a real Host platform refusal stays out of the default list and never insta
   assert.match(page.frame(), /\/ searches hidden official bundles/u)
 
   // The explicit search reads the SAME model card.
-  searchFor(page.harness, CUA_BUNDLE)
+  searchFor(page.harness, PLATFORM_REFUSED_BUNDLE)
   await page.harness.waitForFrame()
   await page.waitFor(() => page.frame().includes(painted), 'the explicit search finds the hidden bundle')
-  if (refused) assert.match(page.frame(), /\[error\]/)
+  assert.match(page.frame(), /\[error\]/)
 
   page.harness.vt.sendInput('\r') // Details
   await page.waitFor(() => page.frame().includes('[Details]'), 'the Details focus frame')
@@ -784,16 +722,12 @@ test('a real Host platform refusal stays out of the default list and never insta
   page.harness.vt.sendInput('\x1b[B')
   page.harness.vt.sendInput('\x1b[A')
   await page.harness.waitForFrame()
-  if (refused) {
-    await page.waitFor(() => /unsupported-platform/u.test(page.frame()), 'the Host error is painted in Detail')
-    // Enter on the disabled Install action explains the Host refusal and
-    // creates NOTHING: no request id, no install dispatch, no profile write.
-    page.harness.vt.sendInput('\r')
-    await page.waitFor(() => /unsupported-platform/u.test(page.frame()), 'the refusal is explained')
-    assert.equal(page.controller.installView(), undefined, 'no official install request was created')
-  } else {
-    assert.match(page.frame(), /> Install…/u, 'a supported platform keeps the real Install route')
-  }
+  await page.waitFor(() => /unsupported-platform/u.test(page.frame()), 'the Host error is painted in Detail')
+  // Enter on the disabled Install action explains the Host refusal and
+  // creates NOTHING: no request id, no install dispatch, no profile write.
+  page.harness.vt.sendInput('\r')
+  await page.waitFor(() => /unsupported-platform/u.test(page.frame()), 'the refusal is explained')
+  assert.equal(page.controller.installView(), undefined, 'no official install request was created')
   const profile = JSON.parse(readFileSync(join(profileDir, 'package.json'), 'utf8'))
   assert.deepEqual(profile.dependencies, {}, 'the refused platform caused no package write')
   assert.deepEqual(profile.dsh.profile.bundles, [], 'the refused platform caused no selection')
@@ -807,36 +741,35 @@ test('a real Host platform refusal stays out of the default list and never insta
 
 test('a selected bundle is disabled through the Host and its default-listing state follows Host support', { timeout: 180_000 }, async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
-  const workRoot = life.tempDir('cua-selected-')
-  const seeded = seedProfile(workRoot, [CUA_BUNDLE])
+  const workRoot = life.tempDir('platform-refusal-selected-')
+  const seeded = seedProfile(workRoot, [PLATFORM_REFUSED_BUNDLE], { platformRefusal: true })
   const page = await mountRealHostPage(t, seeded.profileContext)
   const profileDir = seeded.profileContext.dir as string
-  const refused = process.platform !== 'darwin'
   const cardOf = (): ReturnType<WorkspaceHarness['controller']['model']>['cards'][number] | undefined =>
-    page.controller.model().cards.find(candidate => candidate.name === CUA_BUNDLE)
-  const painted = cardOf()!.title ?? CUA_BUNDLE
+    page.controller.model().cards.find(candidate => candidate.name === PLATFORM_REFUSED_BUNDLE)
+  const painted = cardOf()!.title ?? PLATFORM_REFUSED_BUNDLE
 
   // B: a SELECTED bundle stays listed (and manageable) whatever its default
   // listing says.
   assert.equal(cardOf()!.enabled, true)
   await page.waitFor(() => page.frame().includes(painted), 'the selected bundle is painted')
-  if (refused) assert.match(page.frame(), /\[error\]/)
+  assert.match(page.frame(), /\[error\]/)
 
-  searchFor(page.harness, CUA_BUNDLE)
+  searchFor(page.harness, PLATFORM_REFUSED_BUNDLE)
   await page.harness.waitForFrame()
   page.harness.vt.sendInput('\r') // Details
   await page.waitFor(() => page.frame().includes('[Details]'), 'the Details focus frame')
   assert.match(page.frame(), /Selected in profile/u)
-  // rc.2 ships CUA as an Optional installation bundle: its only recovery
-  // action is the executable Disable (there is no Install action for a
-  // shipped package). The card's Detail is longer than the pane, so one
-  // down+up reveals the Actions block while keeping Disable selected.
+  // The bundle ships as an Optional installation bundle: its only recovery
+  // action is the executable Disable (there is no Install action for a shipped
+  // package). The card's Detail is longer than the pane, so one down+up reveals
+  // the Actions block while keeping Disable selected.
   page.harness.vt.sendInput('\x1b[B')
   page.harness.vt.sendInput('\x1b[A')
   await page.harness.waitForFrame()
   const detail = page.frame()
   assert.match(detail, /> Disable…/u, 'a selected refused bundle keeps an executable Disable')
-  if (refused) assert.match(detail, /unsupported-platform/u)
+  assert.match(detail, /unsupported-platform/u)
 
   page.harness.vt.sendInput('\r') // Disable…
   await page.waitFor(() => cardOf()?.enabled === false, 'the real Host disable + authoritative reread')
@@ -849,35 +782,23 @@ test('a selected bundle is disabled through the Host and its default-listing sta
   await page.harness.waitForFrame()
   page.harness.vt.sendInput('\x1b')
   await page.harness.waitForFrame()
-  if (refused) {
-    await page.waitFor(() => !page.frame().includes(painted), 'the default list hides the unselected bundle')
-  } else {
-    // A supported CUA bundle is a shipped Optional member, so unselecting it
-    // returns it to the Host default listing instead of hiding it. The list row
-    // paints the package name while the Detail paints the title, so the model's
-    // Host default-listing fact is the stable assertion here.
-    await page.waitFor(() => {
-      const card = cardOf()
-      return card !== undefined && card.listedByDefault !== false
-    }, 'the supported unselected bundle stays in the default listing')
-    assert.equal(cardOf()!.enabled, false, 'the supported bundle stays disabled after the Host disable')
-  }
+  await page.waitFor(() => !page.frame().includes(painted), 'the default list hides the unselected bundle')
 
   // The card is NOT deleted from the Host catalog / model: an explicit search
   // reads it again with its Host facts intact, and no hidden card becomes the
   // selected target of the list frame behind it.
-  searchFor(page.harness, CUA_BUNDLE)
+  searchFor(page.harness, PLATFORM_REFUSED_BUNDLE)
   await page.harness.waitForFrame()
   await page.waitFor(() => page.frame().includes(painted), 'the explicit search still reaches it')
   assert.equal(cardOf()!.enabled, false)
-  assert.equal(cardOf()!.error?.code, refused ? 'unsupported-platform' : undefined)
+  assert.equal(cardOf()!.error?.code, 'unsupported-platform')
 })
 
 test('a profile-owned bundle the Host refuses keeps Disable and the Host-permitted Remove separately executable', { timeout: 180_000 }, async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
-  const workRoot = life.tempDir('cua-profile-owned-')
-  // CUA is a SHIPPED Optional bundle in rc.2, so a profile-owned platform
-  // refusal is proven with an independent profile package instead.
+  const workRoot = life.tempDir('platform-profile-owned-')
+  // A profile-owned platform refusal is proven with an independent profile
+  // package declaring an unsupported platform.
   const PROFILE_REFUSED_BUNDLE = '@fixture/aix-only-profile-bundle'
   const seeded = seedProfile(workRoot, [PROFILE_REFUSED_BUNDLE])
   const profileDir = seeded.profileContext.dir as string
