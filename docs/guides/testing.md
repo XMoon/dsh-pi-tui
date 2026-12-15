@@ -620,7 +620,11 @@ It requires two private inputs:
 The Process business project, the default/native Upgrade projects and the
 ordinary npm-mode `smoke:official-presets` reuse the same account-level pnpm content store
 and metadata cache. The default root is
-`<account home>/.cache/dsh-pi-tui-test/{pnpm-store,pnpm-cache}`. Set
+`<account home>/.cache/dsh-pi-tui-test/{pnpm-store,pnpm-cache}`. Leave both
+cache-root overrides unset for routine development and review runs so that
+downloads are reused across tasks and worktrees. Do not allocate a new cache
+per task, PR, worktree or Scene. For an intentionally separate cache, such as
+a cold-cache experiment, set
 `SPLIT_VITEST_PNPM_CACHE_ROOT` for the Process/Upgrade projects, or
 `DSH_TEST_INSTALL_CACHE_ROOT` for the standalone smokes, to an existing absolute
 canonical directory that the current user owns with mode 0700, outside this
@@ -678,19 +682,20 @@ smokes never enable the cache. Do not prune or delete the cache while a run is
 active, and an outer runner that deletes its private tree must keep the shared
 cache outside it.
 
-An independent npm-mode smoke uses:
+For a routine independent npm-mode smoke, leave the cache-root override unset:
 
 ```sh
-DSH_TEST_INSTALL_CACHE_ROOT=/absolute/private/cache \
+env -u DSH_TEST_INSTALL_CACHE_ROOT \
   mise exec -- pnpm smoke:official-presets -- /absolute/immutable/candidate.tgz
 ```
 
-A Split Process run still uses:
+A routine Split Process run likewise uses the account-level cache, with
+only its run root and candidate supplied separately:
 
 ```sh
-SPLIT_VITEST_TMP_BASE=/absolute/private/run-root \
-SPLIT_VITEST_CANDIDATE_TGZ=/absolute/immutable/candidate.tgz \
-SPLIT_VITEST_PNPM_CACHE_ROOT=/absolute/private/pnpm-cache \
+env -u SPLIT_VITEST_PNPM_CACHE_ROOT \
+  SPLIT_VITEST_TMP_BASE=/absolute/private/run-root \
+  SPLIT_VITEST_CANDIDATE_TGZ=/absolute/immutable/candidate.tgz \
   mise exec -- pnpm test:split:process
 ```
 
