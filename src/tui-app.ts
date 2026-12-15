@@ -25595,6 +25595,9 @@ export class TuiApp {
    * exact transient blank/duplicate frame this handoff exists to remove.
    */
   setPendingInputPresentation(presentation: PendingInputPresentation): void {
+    const tailChanged = this.pendingTailRows.length !== presentation.tail.length
+      || this.pendingTailRows.some((row, index) => !samePendingTailRow(row, presentation.tail[index]!))
+      || (presentation.tail.length > 0 && this.queueRunning !== presentation.running)
     this.queueItems = presentation.queued
     this.pendingTailRows = presentation.tail
     this.queueRunning = presentation.running
@@ -25617,9 +25620,9 @@ export class TuiApp {
     // The activity notify re-renders the footer.
     this.projectActivity()
     this.renderQueuePane()
-    // The lane lives in the transcript tail: rebuild it in the SAME call so
-    // the queue and the lane never diverge across frames.
-    this.rebuildMessages()
+    // Commit a changed tail with the queue in the same frame. Unrelated
+    // pending refreshes must not bypass the coalesced transcript publication.
+    if (tailChanged) this.rebuildMessages()
     this.syncExtensionState()
   }
 
