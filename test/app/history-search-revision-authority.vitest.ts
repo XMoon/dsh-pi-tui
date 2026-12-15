@@ -9,7 +9,7 @@
  * pin, a relative root and a same-name package with altered bytes.
  *
  * PRODUCTION PREREQUISITES REPRODUCED
- * - the official installed rc.5 JSONL persistence package and its official
+ * - the official installed rc.2 JSONL persistence package and its official
  *   persistence/session/format seam packages (real published bytes)
  * - a real Cordis Loader entry, activation fiber and service registration
  * - the official `PluginPackages` lookup over the real Loader base URL
@@ -281,12 +281,12 @@ test('a same-name provider whose published bytes differ is not qualified', async
 })
 
 
-test('a qualified official source is replayed again after a real Loader provider restart', async (t) => {
+test('a fresh search service reuses the official durable proof, but a live provider restart requires replay', async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
   const persistenceRoot = life.tempDir('dsh-history-q-h-root-')
   const fixture = await mountAuthorityFixture(life, { root: persistenceRoot, provider: 'real' })
   try {
-    const captured = await capture(fixture)
+    let captured = await capture(fixture)
     assert.ok(captured, 'the installed official provider qualifies')
     assert.equal(captured.root, persistenceRoot)
     assert.equal(captured.codec, 'zstd')
@@ -341,13 +341,22 @@ test('a qualified official source is replayed again after a real Loader provider
         signal: controller.signal,
       } as never,
     })
-    const service = new PiTuiHistorySearchHostService(invocationCtx, {
-      profileContext: () => ({ dir: profile.dir }) as never,
-      sessionPersistence: () => fixture.ctx.reflect.get('sessionPersistence') as HistorySearchPersistenceLike | undefined,
-      sessions: () => sessions,
-      sessionQuery: () => query,
-      revisionAuthority: (current, signal) => captureHistoryRevisionAuthority(fixture.ctx, current, signal),
-    })
+    const mountService = async () => {
+      let service!: PiTuiHistorySearchHostService
+      const fiber = invocationCtx.plugin(pluginCtx => {
+        service = new PiTuiHistorySearchHostService(pluginCtx, {
+          profileContext: () => ({ dir: profile.dir }) as never,
+          sessionPersistence: () => fixture.ctx.reflect.get('sessionPersistence') as HistorySearchPersistenceLike | undefined,
+          sessions: () => sessions,
+          sessionQuery: () => query,
+          revisionAuthority: (current, signal) => captureHistoryRevisionAuthority(fixture.ctx, current, signal),
+        })
+      })
+      await fiber
+      return { service, dispose: () => fiber.dispose() }
+    }
+    let owner = await mountService()
+    let service = owner.service
     try {
       const waitReady = async (label: string): Promise<void> => {
         await vi.waitFor(async () => {
@@ -367,10 +376,33 @@ test('a qualified official source is replayed again after a real Loader provider
       assert.ok(proof, 'the first real cold replay committed a durable proof')
       assert.equal(proof.scopeKey, captured.scopeKey)
 
-      // The REAL official provider activation restarts in place. The derived
-      // epoch must not answer from the old raw service/Symbol, and the next
-      // owned full pass must replay the actual new handle.
+      // Close the search owner and its index, then replace the actual Loader
+      // provider. A fresh search owner can reuse the durable proof from the
+      // unchanged official source, without opening its event log.
       const activation = Object.getPrototypeOf(fixture.entry.fiber) as { restart(): Promise<void> }
+      await owner.dispose()
+      await activation.restart()
+      assert.equal(captured.isCurrent(), false)
+      const restartedPersistence = fixture.ctx.reflect.get('sessionPersistence') as HistorySearchPersistenceLike
+      const restarted = await captureHistoryRevisionAuthority(fixture.ctx, restartedPersistence, controller.signal)
+      assert.ok(restarted)
+      assert.equal(restarted.scopeKey, captured.scopeKey)
+      assert.notEqual(restarted.identity, captured.identity)
+      const restartedRaw = (restartedPersistence as unknown as { [symbols.original]?: HistorySearchPersistenceLike })[symbols.original] ?? restartedPersistence
+      const restartedOpen = vi.spyOn(restartedRaw, 'open')
+      owner = await mountService()
+      service = owner.service
+      await waitReady('fresh search owner with the persisted official proof')
+      const hit = await service.search({ scope: 'all', query: 'real provider restart', limit: 10 }, controller.signal)
+      assert.equal(hit.kind, 'ready')
+      assert.deepEqual(hit.items, first.items)
+      assert.notEqual(hit.generation, first.generation, 'a new owner has a new cursor generation')
+      assert.equal(restartedOpen.mock.calls.length, 0, 'unchanged real persisted source must not be replayed on cold startup')
+      restartedOpen.mockRestore()
+      captured = restarted
+
+      // A provider replacement WHILE the search owner is live is different:
+      // the old epoch must fail closed and its replacement must replay.
       await activation.restart()
       assert.equal(captured.isCurrent(), false)
       const currentPersistence = fixture.ctx.reflect.get('sessionPersistence') as HistorySearchPersistenceLike
@@ -396,7 +428,7 @@ test('a qualified official source is replayed again after a real Loader provider
       open.mockRestore()
     } finally {
       vi.restoreAllMocks()
-      await service.dispose()
+      await owner.dispose()
     }
   } finally {
     await fixture.dispose()

@@ -76,7 +76,6 @@ import {
   WEB_WELCOME_NOTICE_VERSION,
   readDeclaredWebRows,
   readHostWebIndex,
-  sseProbe,
 } from './split-process-web-observation.mjs'
 import { fetchStatus } from '../../scripts/lib/split-smoke-processes.mjs'
 import { withInvalidSignature } from '../../scripts/lib/split-smoke-cookie.mjs'
@@ -7297,7 +7296,7 @@ async function handleWebDeclaredRows() {
 }
 
 /**
- * The authenticated index / graph / SSE facts of the CURRENT Host. The raw
+ * The authenticated index / graph facts of the CURRENT Host. The raw
  * token and cookie stay inside this function; only statuses and public graph
  * facts cross the Worker boundary.
  */
@@ -7316,21 +7315,6 @@ async function handleWebServingFacts(message) {
     }
   }
   const unknownPlugin = await fetchStatus(`${access.origin}/plugins/@deepseek-ai/dsh-client-does-not-exist/client.js`)
-  const sse = await sseProbe(access.origin, '/plugins/events')
-  let sseFirst
-  if (sse.chunk !== '') {
-    const data = sse.chunk.split('\n')
-      .filter(line => line.startsWith('data: '))
-      .map(line => line.slice(6))[0]
-    if (data !== undefined) {
-      try {
-        const parsed = JSON.parse(data)
-        sseFirst = { type: parsed.type ?? null, rev: parsed.graph?.rev ?? parsed.rev ?? null }
-      } catch {
-        sseFirst = { type: 'unparsed', rev: null }
-      }
-    }
-  }
   return {
     tokenPresent: typeof facts.token === 'string' && facts.token !== '',
     exchangeStatus: facts.exchange.status,
@@ -7346,9 +7330,6 @@ async function handleWebServingFacts(message) {
       : [],
     graphBatches,
     unknownPluginStatus: unknownPlugin.status,
-    sseStatus: sse.status,
-    sseContentType: sse.contentType,
-    sseFirst: sseFirst ?? null,
   }
 }
 

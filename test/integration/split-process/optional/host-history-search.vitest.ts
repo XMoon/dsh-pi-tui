@@ -689,8 +689,8 @@ test('keeps accepted input identities through peer search, recall, queue changes
     await scene.waitForSessionEvent(
       sessionA,
       0,
-      event => event.type === 'working-directory/change',
-      'durable working-directory/change event',
+      event => event.type === 'workspace-root/change',
+      'durable workspace-root/change event',
     )
 
     const occAfterSwitch = await submitPromptAndWait(scene, clientA, sessionA, 'hsp-cwd-two', 'post-cwd-switch prompt')
