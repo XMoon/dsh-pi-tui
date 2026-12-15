@@ -14,6 +14,7 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
 import type { OpaqueHostHandle, UpgradeClientHandle, UpgradeScene } from '../../support/split-upgrade-fixture.ts'
+import { readOfficialClientRecords } from '../../support/split-process-client.ts'
 
 const OBSERVATION_DIR = fileURLToPath(new URL('.', import.meta.url))
 const REPO_ROOT = realpathSync(join(OBSERVATION_DIR, '..', '..', '..'))
@@ -195,7 +196,7 @@ export async function waitForReloadNotice(
     if (unexpected !== undefined) {
       throw new Error(`${label}: painted reload notice ${unexpected}, expected ${expected}; frame=${JSON.stringify(lastFrame.slice(-2000))}`)
     }
-    for (const record of client.readRecords().slice(fromRecordIndex)) {
+    for (const record of readOfficialClientRecords(client.recordFile, client.label, { allowIncompleteTail: true }).slice(fromRecordIndex)) {
       if (record?.m4r !== 'handoff-request-rejected') continue
       const observed = diagnostics.classifyHandoffRejection(record.error)
       if (rejectionMatchesNotice(expected, observed)) continue
@@ -224,7 +225,8 @@ export async function waitForAcceptedHandoff(
 ): Promise<Record<string, any>> {
   const started = Date.now()
   for (;;) {
-    const records = client.readRecords().slice(fromRecordIndex)
+    const expired = Date.now() - started >= timeoutMs
+    const records = (expired ? client.readRecords() : readOfficialClientRecords(client.recordFile, client.label, { allowIncompleteTail: true })).slice(fromRecordIndex)
     const accepted = records.find(record => record?.m4r === 'handoff-requested' && record.pid === pid)
     if (accepted !== undefined) return accepted
     for (const record of records) {
@@ -235,7 +237,7 @@ export async function waitForAcceptedHandoff(
         throw new Error(`${label}: process ignored the reload: ${String(record.reason)}`)
       }
     }
-    if (Date.now() - started >= timeoutMs) {
+    if (expired) {
       throw new Error(`${label}: no accepted handoff-requested event within ${String(timeoutMs)}ms`)
     }
     await sleep(50)

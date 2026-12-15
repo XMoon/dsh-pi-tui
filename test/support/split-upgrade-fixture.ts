@@ -400,10 +400,12 @@ class UpgradeClient implements UpgradeClientHandle {
   ): Promise<Record<string, any>> {
     const started = Date.now()
     while (Date.now() - started < timeoutMs) {
-      const record = this.readRecords().find(predicate)
+      const record = readOfficialClientRecords(this.recordFile, this.label, { allowIncompleteTail: true }).find(predicate)
       if (record !== undefined) return record
       await sleep(25)
     }
+    const late = this.readRecords().find(predicate)
+    if (late !== undefined) return late
     throw new Error(`${label}: no matching official client record within ${String(timeoutMs)}ms`)
   }
 
