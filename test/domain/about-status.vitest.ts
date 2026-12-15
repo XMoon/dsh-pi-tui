@@ -18,7 +18,7 @@ import {
 type ReadySession = Extract<AboutStatusView['session'], { readonly kind: 'ready' | 'unavailable' }>
 function readyView(overrides: Partial<ReadySession> = {}): AboutStatusView {
   return {
-    runtime: { tui: '0.5.3', dsh: '0.2.1-rc.2', backend: 'direct' },
+    runtime: { tui: '0.5.3', dsh: '0.2.1-rc.2', backend: 'remote' },
     session: {
       kind: 'ready',
       sessionId: 'sess-main-0001',
@@ -219,7 +219,7 @@ test('Copy All is the deterministic LF serialization: every defined id, sessionl
   const report = serializeAboutStatus(readyView())
   const lines = report.split('\n')
   assert.equal(lines[0], 'dsh-pi-tui Status')
-  assert.deepEqual(lines.slice(1, 5), ['TUI: 0.5.3', 'DSH: 0.2.1-rc.2', 'Backend: Direct', ''])
+  assert.deepEqual(lines.slice(1, 5), ['TUI: 0.5.3', 'DSH: 0.2.1-rc.2', 'Backend: Remote', ''])
   assert.ok(report.includes('\r') === false, 'no CR bytes')
   for (const key of [
     'Session ID: sess-main-0001', 'Title: fix the flux', 'Provider: deepseek', 'Model: deepseek-chat',
@@ -235,7 +235,7 @@ test('Copy All is the deterministic LF serialization: every defined id, sessionl
   assert.ok(!report.includes('🐋') && !report.includes('o\n'), 'the whale artwork is never serialized')
 
   const sessionless: AboutStatusView = {
-    runtime: { tui: '0.5.3', dsh: '0.2.1-rc.2', backend: 'direct' },
+    runtime: { tui: '0.5.3', dsh: '0.2.1-rc.2', backend: 'remote' },
     session: { kind: 'none' },
     epoch: 9,
   }
@@ -249,7 +249,7 @@ test('Copy All is the deterministic LF serialization: every defined id, sessionl
 
 test('a LOADING live view Copy All serializes the FULL fixed report with pending wording', () => {
   const view: AboutStatusView = {
-    runtime: { tui: '0.5.3', dsh: '0.2.1-rc.2', backend: 'direct' },
+    runtime: { tui: '0.5.3', dsh: '0.2.1-rc.2', backend: 'remote' },
     session: { kind: 'loading', sessionId: 'sess-loading-9' },
     epoch: 2,
   }
@@ -273,7 +273,7 @@ test('a LOADING live view Copy All serializes the FULL fixed report with pending
 
 test('a hostile Session ID or version never emits terminal controls into Copy All', () => {
   const view: AboutStatusView = {
-    runtime: { tui: '1.0.0\u001b]52;c;pw\u0007', dsh: '2.0\u001b[31mred', backend: 'direct' },
+    runtime: { tui: '1.0.0\u001b]52;c;pw\u0007', dsh: '2.0\u001b[31mred', backend: 'remote' },
     session: {
       kind: 'ready',
       sessionId: 'sess\u001b]0;evil\u0007-id',
@@ -296,14 +296,14 @@ test('a hostile Session ID or version never emits terminal controls into Copy Al
 
 test('the copy control guard applies to the sessionless and loading branches too', () => {
   const loading: AboutStatusView = {
-    runtime: { tui: '0.5.3', dsh: 'test', backend: 'direct' },
+    runtime: { tui: '0.5.3', dsh: 'test', backend: 'remote' },
     session: { kind: 'loading', sessionId: 'sess\u001b]52;c;pw\u0007-id' },
     epoch: 1,
   }
   const loadingId = aboutFactRows(loading).find(row => row.id === 'session.id')!
   assert.equal(loadingId.copyValue, 'sess-id', 'the loading Session ID copy is control-safe')
   const sessionless: AboutStatusView = {
-    runtime: { tui: '1.0.0\u001b[31mred', dsh: '2.0\u001b]0;evil\u0007', backend: 'direct' },
+    runtime: { tui: '1.0.0\u001b[31mred', dsh: '2.0\u001b]0;evil\u0007', backend: 'remote' },
     session: { kind: 'none' },
     epoch: 1,
   }

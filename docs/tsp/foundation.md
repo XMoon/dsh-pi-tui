@@ -700,7 +700,7 @@ the current switch value.
   placement/filtering.
 - All three tool definitions are Host-plane registrations (explicit `inject` +
   `ctx.reflect.get`) independent of the renderer, Tern hello, client capability,
-  session or resize. Direct and Remote consume the same durable facts; a
+  session or resize. The same durable facts feed every renderer; a
   missing `chart`/`image`/`blobs` capability changes only the presentation, not
   the tool catalogue or the result.
 
@@ -773,11 +773,9 @@ a new page or a Viewer owned by this renderer.
 screen-reader bridge. Claim the OS input path or an OS accessibility bridge only
 from a separate operator-driven run.
 
-`L1-L6` is a separate composition-depth axis (semantic port → Direct adapter →
-Remote adapter → parity → official wire → application composition); it does not
-map onto the observation tiers. A claim needs a baseline, source path/lines,
-consumer path, positive and negative evidence, remaining unknowns and a precise
-tier. Tests are evidence of a tested proposition; do not infer they ran because
+A claim needs a baseline, source path/lines, consumer path, positive and
+negative evidence, remaining unknowns and a precise observation tier. Tests are
+evidence of a tested proposition; do not infer they ran because
 they exist. A measured statement needs its run path/manifest and client build; a
 probe without an assertions ledger says so instead of inventing counts. `check`
 must be able to fail; `measure` cannot replace acceptance. A node's rect alone
@@ -851,8 +849,9 @@ universal/version-independent claim; a tier qualifies a claim, not a repository.
   same-name command keeps its route; a refused TSP builtin restores the draft
   and creates no Session/process/history row; an argued line on an execute-kind
   Host descriptor is ordinary submission. Notification has one owner: the
-  Direct command-result card carries the text, the card-less Client-registry
-  branch publishes an error exactly once, and the owner is frozen at dispatch.
+  card-less Client-registry branch publishes a returned error exactly once, a
+  result with an existing presenter is not notified again, and the owner is
+  frozen at dispatch.
 - **Upstream defects ≠ universal facts.** An upstream defect observed on one
   build is not a fact about the current pin's universal behavior. Do not patch the
   SDK boundary in the renderer, add a local focus queue/frame reconciler/ACK

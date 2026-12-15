@@ -14,7 +14,7 @@
  */
 
 import type { Diag } from '../../runtime/process/diagnostics.ts'
-import { observeSettled, runOwned } from '../../runtime/process/tasks.ts'
+import { observeSettled } from '../../runtime/process/tasks.ts'
 import { safeErrorMessage } from '../../runtime/process/errors.ts'
 import type { WriteOutcome } from '../../runtime/session-writer-port.ts'
 import type { OperationOwnership, WriteError } from '../../runtime/write-outcome.ts'
@@ -34,22 +34,17 @@ import { createWorkspaceNextIntentOwner, type WorkspaceNextIntentCapture, type W
 import { isRewindIdentityCurrent, type RewindNavigationIdentity } from './navigation-identity.ts'
 import { publishFirstSessionOwner, runFirstSessionCommit, runForkCommit, runOrdinaryCommit, runResumeCommit } from './commit-order.ts'
 import type {
-  NavigationStopReceipt,
   SessionOwnerAccess,
   SessionOwnerRetirement,
   SessionRetirementFailure,
   SessionRetirementReport,
 } from './owner-access.ts'
-import type { ForkSourcePin, SessionOwnershipCore } from './ownership-core.ts'
+import type { SessionOwnershipCore } from './ownership-core.ts'
 import { SessionScopeSupersededError, type LiveSessionScope, type SessionScope } from './scope.ts'
 import { SessionArchivedAdmissionError, sessionArchivedAdmissionNotice } from './archive-admission.ts'
 import type { SessionOwnerRef } from './subject.ts'
 import {
   runTransitionTo,
-  SessionNavigationStopError,
-  type NavigationAdmission,
-  type NavigationIntent,
-  type NavigationStopFailure,
   type TransitionOutcome,
   type TransitionSteps,
 } from './transition.ts'
@@ -318,18 +313,6 @@ export type SessionForkOutcome =
  * rewind's OWN adoption is not external supersession, but a LATER external
  * navigation (A→B→A included) must suppress the stale toast. */
 
-/**
- * The fork-adoption ownership ledger (plan §8.5): tracks what adoption
- * acquired, released or committed, so the fork error path can distinguish an
- * owner that still awaits parking from one the adoption cleanup already
- * released exactly once (re-parking the latter would resurrect a disposed
- * Direct handle or double-retire on the exit drain).
- */
-interface ForkAdoptionLedger {
-  /** The adoption cleanup already released the acquired child owner. */
-  released: boolean
-}
-
 /** The narrow entries the runner consumes. */
 /**
  * SB-4C: the UI-safe settlement of one publication-only SELECTED fork. The
@@ -439,17 +422,13 @@ export interface SessionRuntime {
   transitionTo<T>(steps: TransitionSteps<T>): Promise<TransitionOutcome<T>>
   /**
    * Run ONE user-navigation transaction through the same transition gate and
-   * barrier. The transition admission applies the backend's navigation
-   * ownership BEFORE the admitted-writer drain: a `stop-and-quiesce` backend
-   * stops the intent's captured generation exactly once (a stale capture or a
-   * refused/unproven stop aborts before the body with
-   * {@link SessionNavigationStopError}, and `admission.oldStopAccepted` records
-   * the accepted stop so a later failure in `task` can state that the old Turn
-   * is already stopped), while a `detach-client` backend dispatches no Host
-   * stop, so `admission.oldStopAccepted` stays false and only the captured
-   * scope's currentness is checked.
+   * barrier. The caller captures `scope` synchronously before its first await.
+   * The barrier admission checks that captured scope's currentness after the
+   * freeze and BEFORE the admitted-writer drain, rejecting a stale capture with
+   * {@link SessionScopeSupersededError}; ordinary navigation never addresses
+   * the Host Turn.
    */
-  withNavigation<T>(intent: NavigationIntent, task: () => Promise<T> | T): Promise<T>
+  withNavigation<T>(scope: SessionScope, task: () => Promise<T> | T): Promise<T>
   /** Hand the TUI over to another persisted session (never throws). A scoped
    *  UI intent can supply its captured scope so a queued stale request is
    *  refused inside the transition gate before navigation side effects. */
@@ -464,7 +443,6 @@ export interface SessionRuntime {
     handle: SessionHandle,
     expected: RewindNavigationIdentity,
     onAdopted?: () => void,
-    pin?: ForkSourcePin,
   ): Promise<RewindNavigationIdentity | undefined>
   /** Fork one source Session (capture → pin → Host fork → supersession fence →
    *  adopt/park). Never throws. */
@@ -487,8 +465,6 @@ export interface SessionRuntime {
     sourceSessionId: string,
     canDispatch: () => boolean,
   ): Promise<SelectedForkResult>
-  /** Park one refused fork's owner for a later claim. */
-  parkForkOwner(handle: SessionHandle | undefined): void
   /** Whether a captured fork/rewind identity still owns the visible surface. */
   isNavigationCurrent(expected: RewindNavigationIdentity): boolean
   /** Track one in-flight fork (the exit retirement drains them first). */
@@ -496,10 +472,6 @@ export interface SessionRuntime {
   hasPendingForks(): boolean
   /** Track one in-flight command settlement / nested submission. */
   trackSettlementWork(promise: Promise<unknown>): void
-  // command settlement (§3.5)
-  beginCommandSettlement(): void
-  abortCommandSettlement(): void
-  settleCommandSettlement(): Promise<void>
   /** Run the first-session commit (plan §4C). Returns whether the child
    *  committed (`false` = the lifecycle aborted during its quiesce). */
   commitFirstSession(handle: SessionHandle): Promise<boolean>
@@ -557,7 +529,6 @@ export interface SessionRuntime {
   releaseUnpublishedOwner(handle: SessionHandle): Promise<void>
   // retirement coordination (§4.1)
   retireOwnedSession(): Promise<SessionRetirementReport>
-  preCancelOwnedSession(): void
 }
 
 export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRuntimeDeps): SessionRuntime {
@@ -620,113 +591,29 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
   }
 
   /**
-   * The user-navigation admission. A `stop-and-quiesce` backend sends ONE
-   * exact-owner stop here; a `detach-client` backend returns `nothing` after
-   * the capture check and dispatches no Host call. It runs INSIDE the frozen
-   * barrier: the scope check and the owner capture happen in the SAME
-   * synchronous stack as the backend call (exactly like the control
-   * admission), so a replacement published elsewhere can never receive this
-   * navigation's stop. A still-current capture is the ONLY prerequisite:
-   *
-   * - `stopped` (backend `committed`) — the backend accepted the STOP REQUEST;
-   *   only the transition's OLD-owner quiesce can prove the Turn stopped, and
-   *   the failure wording distinguishes "requested, not yet confirmed" from
-   *   "quiesced, cannot be resumed";
-   * - `nothing` — the surface is sessionless (there is no old owner to stop),
-   *   the runner is exiting (the transition is moot), or the backend's
-   *   `navigationKind` is `detach-client` (leaving a Session only releases
-   *   THIS Client's reference; the Host Turn keeps running and is never
-   *   addressed by a navigation cancel);
-   * - `failed` — ONLY a `committed` cancellation is permission to enter the
-   *   next phase. A proven refusal (`rejected`), a confirmed pre-dispatch
-   *   refusal (`cancelled`) and a dispatched-unproven stop (`indeterminate`)
-   *   all abort navigation. A `cancelled` result means the exact generation
-   *   could not be addressed, NOT that the Host has no running work; a Remote
-   *   `whenIdleOrAbort` returning `'unobservable'` for a rolled/released
-   *   binding is likewise not proof of idle, and is never reached on this
-   *   path. An
-   *   indeterminate stop is never retried.
-   * A stale capture aborts FIRST: another navigation owns the surface, and
-   * this intent must not stop the replacement's work.
-   */
-  /** The receipt of the LAST `stop-and-quiesce` navigation stop in this gate
-   *  task; read by `transitionTo` so the OLD-owner quiesce validates the SAME
-   *  generation the accepted cancel was addressed to (never a later
-   *  reconnect). Always undefined for a `detach-client` navigation. */
-  let navigationReceipt: NavigationStopReceipt | undefined
-
-  const navigationStop = async (scope: SessionScope): Promise<
-    | { readonly kind: 'stopped'; readonly receipt?: NavigationStopReceipt }
-    | { readonly kind: 'nothing' }
-    | { readonly kind: 'failed'; readonly failure: NavigationStopFailure }
-  > => {
-    if (deps.lifecycleSignal.aborted) return { kind: 'nothing' }
-    if (!deps.isScopeCurrent(scope)) {
-      return { kind: 'failed', failure: { settlement: 'stale', detail: '' } }
-    }
-    // A detach-client backend keeps the Host Turn alive across the navigation:
-    // leaving the Session releases THIS Client's reference and never stops the
-    // Host Agent, so there is no stop to address and no stop fact to admit.
-    if (deps.retirement.navigationKind === 'detach-client') return { kind: 'nothing' }
-    const owner = core.owner()
-    if (owner === undefined) return { kind: 'nothing' }
-    // The PHASE-RESOLVED navigation settlement: a pre-dispatch refusal is
-    // `cancelled`; a dispatched reply whose effect is unproven (including a
-    // caller/carrier cancellation) is `indeterminate`. Only `committed` may
-    // proceed.
-    const settlement = await deps.retirement.cancelForNavigation(owner)
-    if (settlement.kind === 'committed') {
-      return settlement.receipt === undefined
-        ? { kind: 'stopped' }
-        : { kind: 'stopped', receipt: settlement.receipt }
-    }
-    if (settlement.kind === 'cancelled') {
-      return { kind: 'failed', failure: { settlement: 'cancelled', detail: '' } }
-    }
-    return { kind: 'failed', failure: { settlement: settlement.kind, detail: settlement.detail } }
-  }
-
-  /**
    * The barrier half of a navigation admission (the caller holds the gate):
-   * freeze → the backend's navigation ownership (`stop-and-quiesce`: ONE
-   * exact-owner stop of the intent's captured generation; `detach-client`: no
-   * Host stop, scope currentness only) → admitted writer drain → the
-   * transition body. The intent's `admission` fact is written from that
-   * admission callback, before the body runs; a stop failure aborts with ZERO
-   * body side effects.
+   * freeze → captured-scope currentness check → admitted writer drain →
+   * transition body. Ordinary Client navigation detaches the Client view
+   * without stopping or waiting for the Host Turn.
    */
-  const runNavigationTransition = <T>(intent: NavigationIntent, task: () => Promise<T> | T): Promise<T> => {
-    let stopReceipt: NavigationStopReceipt | undefined
-    return core.barrier.runTransition(
-      async () => {
-        // Publish the accepted stop's exact generation for the transition body
-        // (and only for it): the quiesce must not re-capture a later
-        // generation after a writer-drain reconnect.
-        navigationReceipt = stopReceipt
-        try {
-          return await task()
-        } finally {
-          navigationReceipt = undefined
-        }
-      },
-      async () => {
-        const stop = await navigationStop(intent.scope)
-        if (stop.kind === 'failed') throw new SessionNavigationStopError(stop.failure)
-        intent.admission.oldStopAccepted = stop.kind === 'stopped'
-        stopReceipt = stop.kind === 'stopped' ? stop.receipt : undefined
+  const runNavigationTransition = <T>(scope: SessionScope, task: () => Promise<T> | T): Promise<T> =>
+    core.barrier.runTransition(
+      async () => task(),
+      () => {
+        if (deps.lifecycleSignal.aborted) return
+        if (!deps.isScopeCurrent(scope)) throw new SessionScopeSupersededError()
       },
     )
-  }
 
   /**
    * Run one navigation task through the gate and ALWAYS close the
    * deferred-queue-recall window at its end. A queue pull-back admitted before
-   * the freeze can finish during the stop, remove its occurrences and DEFER its
-   * local restore to the pending transition — whose production predicate is
-   * `gate.pending || barrier.inTransition`, so a QUEUED later task also keeps it
-   * pending. The body's own settle restores it only when the body runs; a
-   * refused admission, a stale scoped recheck and a stop failure never reach
-   * that body.
+   * the freeze can finish during the transition, remove its occurrences and
+   * DEFER its local restore to the pending transition — whose production
+   * predicate is `gate.pending || barrier.inTransition`, so a QUEUED later task
+   * also keeps it pending. The body's own settle restores it only when the body
+   * runs; a refused admission, a stale scoped recheck and a stale admission
+   * never reach that body.
    *
    * The settle is registered DIRECTLY on the gate task promise. The gate's own
    * `active=false` reaction was registered first, and the next queued task is
@@ -741,12 +628,12 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
     core.gate.run(task).finally(() => deps.surface.settlePendingQueueRecalls(false))
 
   /**
-   * Run ONE user-navigation transaction through the gate + barrier. The stop
-   * and drain run BEFORE the body; the body then creates and commits exactly
-   * like {@link transitionTo}.
+   * Run ONE user-navigation transaction through the gate + barrier. The
+   * currentness check and admitted-writer drain run BEFORE the body; the body
+   * then creates and commits exactly like {@link transitionTo}.
    */
-  const withNavigation = <T>(intent: NavigationIntent, task: () => Promise<T> | T): Promise<T> =>
-    runNavigationGate(() => runNavigationTransition(intent, task))
+  const withNavigation = <T>(scope: SessionScope, task: () => Promise<T> | T): Promise<T> =>
+    runNavigationGate(() => runNavigationTransition(scope, task))
 
   /** The ONE first-owner publication body shared by ordinary first-session
    *  creation and actual-id explicit New. The caller owns the later C-shape
@@ -761,21 +648,16 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
   }
 
   /**
-   * Run one ordinary session transition/switch: quiesce (only when the backend
-   * owns the replaced owner's Host lifecycle) the old owner, run the caller's
+   * Run one ordinary session transition/switch: run the caller's
    * preflight/create, commit the visible handle through the fixed order
    * (`runOrdinaryCommit`, plan §4A) and retire the old owner. The committed
    * child always stands: a post-commit failure is contained and reported as a
-   * failed step. ONE deliberate exception: when the lifecycle aborts during the
-   * post-commit child quiesce, the transition returns early — the surface init
-   * and the switch report are skipped (the exiting runner's retirement takes
-   * over) and the outcome stays successful.
+   * failed step. ONE deliberate exception: when the lifecycle aborts after the
+   * commit, the transition returns early — the surface init and the switch
+   * report are skipped (the exiting runner's retirement takes over) and the
+   * outcome stays successful.
    */
   const transitionTo = async <T>(steps: TransitionSteps<T>): Promise<TransitionOutcome<T>> => {
-    // The accepted navigation stop's generation receipt, if this transition is
-    // the body of a `stop-and-quiesce` user navigation. A plain transition and
-    // a `detach-client` navigation have none.
-    const stopReceipt = navigationReceipt
     core.bumpNavigationEpoch()
     const from = core.currentSessionId()
     const actualId = steps.target.id === undefined
@@ -820,53 +702,6 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
     }
     try {
       const outcome = await runTransitionTo<T>({
-        quiesceOld: async () => {
-          // A detach-client backend keeps the replaced Host Turn alive: the
-          // admitted Client writers already drained in the barrier, the replaced
-          // Client reference is released only AFTER the synchronous commit, and
-          // `flush` is a Client no-op that proves no durability. Waiting for the
-          // old Host owner's idle here would reintroduce exactly the implicit
-          // wait this navigation contract removes, and an `'unobservable'`
-          // quiesce would abort a navigation the Host never blocked.
-          if (deps.retirement.navigationKind === 'detach-client') return
-          const owner = core.owner()
-          if (owner === undefined) return
-          // QUIESCE first: after whenIdle the old owner can no longer produce turn
-          // events, so the final flush below is truly final. The wait is
-          // abort-aware: an exit during the quiesce cancels the CURRENT owner
-          // (which may be a NEW owner committed by an earlier queued transition),
-          // so the transition settles instead of hanging past the appExit
-          // watchdog.
-          const idle = await deps.retirement.whenIdleOrAbort(owner, deps.lifecycleSignal, stopReceipt)
-          if (idle === true) return
-          if (idle === 'unobservable') {
-            // The exact OLD generation can no longer be observed: we cannot
-            // prove its Turn stopped. A user navigation must NOT create/open a
-            // replacement behind an unknown old Turn (that would be a silent
-            // detach); abort before the create with the phase fact preserved.
-            throw new Error('the old session owner is no longer observable — refusing to switch without a confirmed stop')
-          }
-          // Final flush before the switch. The owner is re-read AFTER the quiesce
-          // (the abort path may have swapped it), matching the pre-cutover read.
-          const flushOwner = core.owner()
-          if (flushOwner === undefined) return
-          if (deps.lifecycleSignal.aborted) {
-            // The exit already began: issuing an explicit flush now would race
-            // the close that owns durability. The flush is therefore NOT
-            // ATTEMPTED — which is different from swallowing its failure: once
-            // issued, any rejection is a real, reported failure (the shutdown
-            // close settlement is the only authority that can own durability).
-            deps.diag.info('old-owner flush skipped: the lifecycle already aborted')
-            return
-          }
-          // A rejection here is NEVER reclassified by the lifecycle flag: the
-          // flush may have failed on its own (a persistence listener's real
-          // I/O error), and an aborted lifecycle does not prove otherwise.
-          await deps.retirement.flush(flushOwner)
-          // ONLY an OBSERVED settle proves the old Turn idle; 'unobservable'
-          // (a rolled Remote binding / missing attachment) is not idle.
-          if (idle === false) steps.onOldOwnerQuiesced?.()
-        },
         commit: (next) => {
           const nextHandle = next as SessionHandle
           const commitCurrent = (): boolean => !deps.lifecycleSignal.aborted
@@ -1013,7 +848,7 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
                 deps.surface.retireStaleModelPicker()
                 // External review P2-B: the new owner IS published here, so the
                 // replaced subject's modal must already be out of the seat before
-                // the post-commit awaits below (retirement, quiesce, hydration).
+                // the post-commit awaits below (retirement, hydration).
                 if (oldOwner !== undefined && oldOwner !== nextOwner) {
                   deps.surface.withdrawReplacedPresentation()
                 }
@@ -1096,140 +931,23 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
           return
         }
         const firstActualOwner = actualId && oldOwner === undefined
-        // D2 durability checkpoint — the FIRST post-commit step, before the OLD
-        // owner's retirement and before the abort-aware child quiesce. The
-        // order is load-bearing: DSH's close drains what was appended but does
-        // not materialize an empty, never-appended session (asserted against
-        // the installed backend in test/runtime/direct/session-flush-close-race),
-        // and a shutdown closes the handle concurrently with this transaction.
-        // Both of the steps below are unbounded awaits (the OLD owner's
-        // descendant drain and the child quiesce), so a checkpoint behind
-        // either of them can be overtaken by an exit that closes the handle
-        // first. Only the COMMIT-time `nextOwner` is flushed — never a re-read
-        // of the current owner (a newer transition may already have replaced
-        // it). A failure does NOT roll the child back or fail the transition:
-        // it is recorded here, and the surface warns when it is still reachable.
-        let committedDurabilityFailure: string | undefined
-        if (!firstActualOwner) {
-          try {
-            await deps.retirement.flush(nextOwner)
-          } catch (error) {
-            // The failure is fixed HERE, before the next await: the OLD owner's
-            // retirement and the child quiesce are unbounded, and the exit
-            // watchdog may end the process before a later summary line. The
-            // diagnostic sink writes synchronously (`writeSync`), so the exact
-            // session id and the original error are captured in this same stack.
-            committedDurabilityFailure = safeErrorMessage(error)
-            deps.diag.error('committed session durability checkpoint failed', {
-              session: committedSessionId,
-              error: committedDurabilityFailure,
-            })
-            retired.push(`committed child flush: ${committedDurabilityFailure}`)
-            // Single user notice, also at the failure itself. A synchronous
-            // notify may re-enter the application (and even begin an exit), so
-            // nothing below may assume the surface stayed live.
-            if (!deps.surface.isSurfaceDisposed() && committedSessionId !== undefined) {
-              deps.surface.warnCommittedDurability(committedSessionId, committedDurabilityFailure)
-            }
-          }
-        }
-        // Retire the OLD owner through the retirement port (which owns the
-        // official close order): the pre-commit quiesce already idled + flushed,
-        // so this covers the window where the old owner was re-woken by a
-        // Host-side continuation and releases its handle.
+        // Release the OLD Client reference after the synchronous commit.
         if (oldOwner !== undefined) {
-          if (deps.retirement.navigationKind === 'stop-and-quiesce' && commandExecutionDepth > 0) {
-            // A DSH command executor still owns an append on the OLD Session:
-            // its `command/done` lands only AFTER this handler returns, so
-            // detaching the old owner here makes that append throw "cannot
-            // append outside a SessionStore". Defer ONLY the physical
-            // retirement to the existing command-settlement ledger (the same
-            // queue a committed `/fork` uses) and keep the exact-source release
-            // pin registered, so an immediate reopen of the old id waits for
-            // its real release. The committed child's checkpoint above and its
-            // surface/catalog work below stay at their original positions.
-            //
-            // The enqueue below is SYNCHRONOUS, and `commandExecutionDepth > 0`
-            // was proven in this same stack, so it always returns `undefined`
-            // (queued, not started). Awaiting the settlement HERE would be the
-            // circular wait this branch exists to remove: the settlement only
-            // runs after this handler returns.
-            const sourceSessionId = from
-            if (sourceSessionId === undefined) {
-              throw new Error('ordinary transition replaced an owner without a session id')
-            }
-            const pin = core.beginForkSourcePin(sourceSessionId)
-            try {
-              retireSourceOwnerAfterSettlement(sourceSessionId, async () => {
-                const report = await deps.retirement.retire(oldOwner, 'transition')
-                for (const failure of report.failures) {
-                  // The summary of this transaction already reported (the child
-                  // is committed and visible), so the deferred retirement's
-                  // failure goes straight to the diagnostics with its own
-                  // attribution. Never rewritten as a success.
-                  deps.diag.error('old-owner retirement failed (child committed)', {
-                    from: sourceSessionId,
-                    to: committedSessionId,
-                    phase: failure.phase,
-                    error: failure.error,
-                  })
-                }
-              }, pin.release)
-            } catch (error) {
-              // The synchronous enqueue never rejects in production; if it
-              // ever did, the pin must not outlive this transaction (an
-              // un-released ledger entry would block every later reopen of the
-              // old id). `pin.release` is idempotent.
-              pin.release()
-              throw error
-            }
-          } else {
-            const report = await deps.retirement.retire(oldOwner, 'transition')
-            for (const failure of report.failures) {
-              // A failed dispose means the old session may still have writers; the
-              // child stays current and the failure is recorded (the DSH
-              // SessionWriteLease still guards the session cross-process).
-              retired.push(`old ${failure.phase}: ${failure.error}`)
-            }
+          const report = await deps.retirement.retire(oldOwner, 'transition')
+          for (const failure of report.failures) {
+            retired.push(`old ${failure.phase}: ${failure.error}`)
           }
         }
-        try {
-          // The child quiesce is abort-aware too: an exit during this
-          // post-commit phase must cancel the NEW owner instead of hanging past
-          // the watchdog. When the lifecycle aborted, the surface is already
-          // disposed and the retirement takes over: skip the surface
-          // initialization below (it would repaint into the disposed app) and
-          // let the committed child stand.
-          //
-          // A detach-client backend keeps the committed child's Host Turn
-          // running — the target may legitimately be busy when the Client
-          // arrives — so it must not wait for that child's idle. The lifecycle
-          // check still runs: an exit during this phase owns the same
-          // skip-the-surface-init behavior on BOTH backends.
-          const aborted = firstActualOwner || deps.retirement.navigationKind === 'detach-client'
-            ? deps.lifecycleSignal.aborted
-            : (await deps.retirement.whenIdleOrAbort(nextOwner, deps.lifecycleSignal)) === true
-          if (aborted) {
-            // The lifecycle is exiting: the committed child stands and the
-            // retirement takes over. Skip the surface init AND the switch
-            // report (the `finally` still clears the opening journal).
-            retired.push('child quiesce aborted by lifecycle')
-            // The surface warning below is unreachable on this path (the
-            // surface is disposed), so EVERY recorded post-commit failure —
-            // the committed child's checkpoint and the OLD owner's retirement —
-            // must still reach the diagnostics instead of dying with the early
-            // return. An aborted lifecycle never proves a failure benign.
-            if (retired.length > 0) {
-              postCommitFailed = true
-              deps.diag.error('transition retire failed (child committed)', {
-                to: committedSessionId,
-                failures: retired,
-              })
-            }
-            return
+        if (deps.lifecycleSignal.aborted) {
+          retired.push('child quiesce aborted by lifecycle')
+          if (retired.length > 0) {
+            postCommitFailed = true
+            deps.diag.error('transition retire failed (child committed)', {
+              to: committedSessionId,
+              failures: retired,
+            })
           }
-        } catch (error) {
-          retired.push(`child whenIdle: ${safeErrorMessage(error)}`)
+          return
         }
         try {
           await deps.surface.initLiveSession(nextOwner, hydrateReadinessSink)
@@ -1301,33 +1019,27 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
    * (open → commit) runs inside the session-transition gate, so it can never
    * interleave with another ordinary transition.
    *
-   * A switch is a USER NAVIGATION: the barrier admission applies the backend's
-   * navigation ownership before the admitted writers drain (a
-   * `stop-and-quiesce` backend stops the captured OLD generation once, a
-   * `detach-client` backend sends no Host stop and waits for no idle). A
-   * SCOPED intent (the Session Browser's captured row) is fenced by that
-   * capture: a stale one is a superseded navigation and settles silently. An
-   * UNSCOPED intent (a picker selection made against the live surface)
-   * captures its scope INSIDE the gate right before the freeze, so a queued
-   * later selection still follows the FIFO and never inherits an older
-   * generation. A refused or unproven stop keeps the CURRENT session live and
-   * says why.
+   * A switch is a USER NAVIGATION: the barrier admission checks the captured
+   * scope's currentness after the freeze and before the admitted writers drain;
+   * ordinary navigation never stops or waits for the Host Turn. A SCOPED intent
+   * (the Session Browser's captured row) is fenced by that capture: a stale one
+   * is a superseded navigation. An UNSCOPED intent (a picker selection made
+   * against the live surface) captures its scope INSIDE the gate right before
+   * the freeze, so a queued later selection still follows the FIFO and never
+   * inherits an older generation. A refused admission keeps the CURRENT session
+   * live and says why.
    */
   /** SB-3: the archive admission of ONE navigation target. It runs BEFORE the
-   *  barrier's navigation stop, so a target the Client already proves
-   *  archived/unknown never stops the current owner. A `detach-client` backend
-   *  sends no Host stop and delegates an unknown view to the ONE lifecycle
-   *  open's bounded authoritative proof. */
+   *  barrier admission, so a target the Client already proves archived/unknown
+   *  never enters the transition admission; an unknown view delegates to the
+   *  ONE lifecycle open's bounded authoritative proof. */
   const archiveNavigationRefusal = (targetSessionId: string): SessionSwitchOutcome | undefined => {
     const state = deps.archiveEligibility(targetSessionId)
-    const refusesUnknown = deps.retirement.navigationKind !== 'detach-client'
-    if (state !== 'archived' && !(state === 'unknown' && refusesUnknown)) return undefined
+    if (state !== 'archived') return undefined
     deps.surface.settlePendingQueueRecalls(false)
     return {
       kind: 'failed',
-      message: state === 'archived'
-        ? `session "${targetSessionId}" is archived; unarchive it before opening`
-        : `session "${targetSessionId}" cannot be opened: the archive state is unknown`,
+      message: `session "${targetSessionId}" is archived; unarchive it before opening`,
     }
   }
   const switchSessionOutcome = (sessionId: string, expectedScope?: SessionScope): Promise<SessionSwitchOutcome> => {
@@ -1335,10 +1047,9 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
     const runLocked = (scope: SessionScope): Promise<SessionSwitchOutcome> => {
       const refused = archiveNavigationRefusal(sessionId)
       if (refused !== undefined) return Promise.resolve(refused)
-      const intent: NavigationIntent = { scope, admission: { oldStopAccepted: false } }
-      return runNavigationTransition(intent, async () => {
+      return runNavigationTransition(scope, async () => {
         try {
-          return await switchSessionLockedOutcome(sessionId, intent.admission)
+          return await switchSessionLockedOutcome(sessionId)
         } finally {
           // Preflight can fail before `transitionTo` is reached; settle any
           // recall that was waiting on this transition in that case.
@@ -1346,20 +1057,17 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
         }
       })
     }
-    const mapStopFailure = (error: unknown): SessionSwitchOutcome => {
-      if (!(error instanceof SessionNavigationStopError)) throw error
+    const mapSupersededFailure = (error: unknown): SessionSwitchOutcome => {
+      if (!(error instanceof SessionScopeSupersededError)) throw error
       // A stale capture is a locally superseded navigation: the surface
       // already moved, so the intent is definitely not applied here.
-      if (error.settlement === 'stale') {
-        return { kind: 'superseded', message: 'the session changed before this switch could start' }
-      }
-      return { kind: 'failed', message: `${error.message}; the session was not switched` }
+      return { kind: 'superseded', message: 'the session changed before this switch could start' }
     }
     /**
      * A switch INTO the session already current is a NO-OP: it replaces nothing,
-     * so it must NOT stop the current owner's turn. Evaluated INSIDE the gate,
-     * so a queued intent whose target became current in the meantime skips the
-     * stop too — on BOTH the scoped and the unscoped admission.
+     * so it has no navigation effect. Evaluated INSIDE the gate, so a queued
+     * intent whose target became current in the meantime skips the admission
+     * too — on BOTH the scoped and the unscoped admission.
      */
     const noOpSwitch = (): SessionSwitchOutcome | undefined => {
       if (core.currentSessionId() !== sessionId) return undefined
@@ -1375,7 +1083,7 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
         // TURN COMES: every earlier transition already settled, and the capture
         // and the barrier freeze still happen in the SAME synchronous stack.
         return runLocked(deps.captureScope())
-      }).catch(mapStopFailure)
+      }).catch(mapSupersededFailure)
     }
     if (!deps.isScopeCurrent(expectedScope)) {
       return Promise.resolve<SessionSwitchOutcome>({ kind: 'superseded', message: 'the session changed before this switch could start' })
@@ -1390,7 +1098,7 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
       if (noOp !== undefined) return noOp
       core.bumpNavigationEpoch()
       return runLocked(expectedScope)
-    }).catch(mapStopFailure)
+    }).catch(mapSupersededFailure)
   }
 
   /** Compatibility projection for callers that only need the old error string
@@ -1412,39 +1120,20 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
 
   const switchSessionLockedOutcome = async (
     sessionId: string,
-    admission: NavigationAdmission,
   ): Promise<SessionSwitchOutcome> => {
-    // Every failure AFTER an ACCEPTED stop distinguishes the two proven
-    // states: the old Turn is stopped and can never be resumed only once the
-    // pre-commit quiesce completed; before that, the stop is merely requested.
-    const stopNote = (quiesced: boolean): string => {
-      if (!admission.oldStopAccepted) return ''
-      return quiesced
-        ? '; old turn stopped (cannot resume)'
-        : '; turn stop requested (not yet confirmed)'
-    }
     // Draft cleanup happens ONLY after the switch committed (the transaction
     // returned ok): a refused/failed switch keeps the CURRENT session and its
     // staged drafts intact — clearing up front would orphan the editor's
     // placeholders on every failed switch.
-    let oldOwnerQuiesced = false
     try {
       if (deps.lifecycleSignal.aborted) return { kind: 'cancelled' }
       // The SAME admission applies again at this later synchronous cut: a
-      // target archived between the pre-stop check and the body never reaches
-      // an open. A stop that was already legally accepted keeps its truthful
-      // phase note — the refusal never hides it.
+      // target archived between the pre-admission check and the body never
+      // reaches an open.
       const refusedNow = archiveNavigationRefusal(sessionId)
-      if (refusedNow !== undefined) {
-        return refusedNow.kind === 'failed'
-          ? { kind: 'failed', message: `${refusedNow.message}${stopNote(oldOwnerQuiesced)}` }
-          : refusedNow
-      }
+      if (refusedNow !== undefined) return refusedNow
       const result = await transitionTo({
         target: { id: sessionId },
-        // The quiesce callback is the ONLY proof that the old Turn reached
-        // idle; the failure note below distinguishes it from a stop request.
-        onOldOwnerQuiesced: () => { oldOwnerQuiesced = true },
         // A rejected open leaves the target untouched: no pin, no retry — the
         // CURRENT session stays live and the user can retry the switch.
         create: async () => requireOpened(await deps.lifecycle.open({
@@ -1467,22 +1156,22 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
             return result.error.publishedSessionId !== undefined
               ? {
                   kind: 'indeterminate',
-                  message: `${result.message}${stopNote(oldOwnerQuiesced)} — do not retry automatically`,
+                  message: `${result.message} — do not retry automatically`,
                 }
               : { kind: 'superseded', message: 'the session changed before this switch completed' }
           }
           if (result.error.settlement === 'indeterminate') {
-            return { kind: 'indeterminate', message: `${result.message}${stopNote(oldOwnerQuiesced)} — do not retry automatically` }
+            return { kind: 'indeterminate', message: `${result.message} — do not retry automatically` }
           }
         }
         // The resume failed: the CURRENT session is still live. The full
         // official message (including its raw-log path) stays in the
         // diagnostic log; the NOTICE drops the path so the actionable refusal
-        // plus the old-turn note fit a 44x20 viewport without scrolling the
-        // current Session card away.
+        // fits a 44x20 viewport without scrolling the current Session card
+        // away.
         deps.diag.warn('session switch refused', { sessionId, message: result.message })
         const displayMessage = result.message.replace(/\s+\(raw log: .*\)$/u, '')
-        return { kind: 'failed', message: `${displayMessage}${stopNote(oldOwnerQuiesced)}` }
+        return { kind: 'failed', message: displayMessage }
       }
       // The switch COMMITTED: staged drafts are per-session UI state — drop the
       // unpinned ones now (never durable attachments). In-flight submissions
@@ -1494,23 +1183,14 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
       const message = safeErrorMessage(error)
       deps.surface.reportSwitchFailure(sessionId, message)
       // The CURRENT session is still live.
-      return { kind: 'failed', message: `switch failed: ${message}${stopNote(oldOwnerQuiesced)}` }
+      return { kind: 'failed', message: `switch failed: ${message}` }
     }
   }
 
-  // The fork + source-retirement ledgers (A2-3b-3): they moved out of the
-  // runner together with the flows that fill them. The command-settlement
-  // window state lives here too, because a SOURCE transition (a committed
-  // `/fork`, or an ordinary Direct transition performed inside a command
-  // handler) QUEUES its source retirement while an executor is still appending
-  // `command/done` to the Session it is leaving.
   const pendingForks = new Set<Promise<unknown>>()
-  const pendingSourceRetirements = new Set<Promise<void>>()
   // In-flight command settlements / nested submissions (reachable only from a
   // later callback, so the exit retirement waits for them explicitly).
   const pendingSettlementWork = new Set<Promise<unknown>>()
-  let commandExecutionDepth = 0
-  const deferredSourceRetirements: Array<{ sessionId: string; retire: () => Promise<void> }> = []
 
   /** Track one in-flight fork (the exit retirement drains them first). */
   const trackFork = (promise: Promise<unknown>): void => {
@@ -1534,123 +1214,15 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
   const isNavigationCurrent = (expected: RewindNavigationIdentity): boolean =>
     isRewindIdentityCurrent(core.captureNavigationIdentity(), expected)
 
-  /** Park one refused fork's owner for a later claim (an ownerless
-   *  publication-only child parks nothing). */
-  const parkForkOwner = (handle: SessionHandle | undefined): void => {
-    const owner = handle === undefined ? undefined : deps.owners.fromHandle(handle)
-    if (owner !== undefined) deps.retirement.park(owner)
-  }
-
   /**
-   * Start one source retirement through the owned-task model AND register its
-   * promise, so teardown can wait for it before the Host teardown. The task
-   * promise is returned so a non-command caller can preserve the awaited
-   * ordering.
-   */
-  const startSourceRetirement = (sessionId: string, retire: () => Promise<void>): Promise<void> | undefined => {
-    let pending: Promise<void> | undefined
-    runOwned('source retirement', () => {
-      const task = retire()
-      pending = task
-      return task
-    }, { diag: deps.diag, sessionId: () => undefined })
-    if (pending !== undefined) {
-      const tracked = pending
-      pendingSourceRetirements.add(tracked)
-      observeSettled(tracked, () => { pendingSourceRetirements.delete(tracked) })
-    }
-    return pending
-  }
-
-  /**
-   * Retire a replaced SOURCE owner. A DSH command defers it to its own
-   * settlement (the executor's `command/done` append must land first) and
-   * returns `undefined`; outside a command the retirement promise is returned so
-   * the caller keeps the baseline ordering.
-   *
-   * `finishRelease` settles the source-owner release pin when the retirement has
-   * FINISHED — success or a CONTAINED failure: a failed phase is recorded in the
-   * retirement report (never a rejection), and holding the pin on a failed
-   * dispose would leave `open`/`resume` pending forever.
-   */
-  const retireSourceOwnerAfterSettlement = (
-    sessionId: string,
-    retire: () => Promise<void>,
-    finishRelease: () => void,
-  ): Promise<void> | undefined => {
-    const run = async (): Promise<void> => {
-      try {
-        await retire()
-      } finally {
-        finishRelease()
-      }
-    }
-    if (commandExecutionDepth === 0) return startSourceRetirement(sessionId, run)
-    deferredSourceRetirements.push({ sessionId, retire: run })
-    return undefined
-  }
-
-  /** Start every retirement queued by the settled command(s) and return the
-   *  started promises so the settlement can WAIT for them. */
-  const flushSourceRetirementsAfterSettlement = (): Promise<void>[] => {
-    const started: Promise<void>[] = []
-    while (deferredSourceRetirements.length > 0) {
-      const entry = deferredSourceRetirements.shift()
-      if (entry === undefined) continue
-      const pending = startSourceRetirement(entry.sessionId, entry.retire)
-      if (pending !== undefined) started.push(pending)
-    }
-    return started
-  }
-
-  /** Open one command-settlement window: while any is open a committed source
-   *  transition QUEUES its source retirement instead of detaching the Session
-   *  whose executor is still appending `command/done`. */
-  const beginCommandSettlement = (): void => { commandExecutionDepth += 1 }
-  /** Close a window whose handler never ran: nothing was queued. */
-  const abortCommandSettlement = (): void => { commandExecutionDepth -= 1 }
-  /** Close one window EXACTLY once and WAIT for the retirements it queued: the
-   *  command workflow must not report completion (nor release the submit FIFO)
-   *  while the old owner still holds its write lease. */
-  const settleCommandSettlement = async (): Promise<void> => {
-    commandExecutionDepth -= 1
-    if (commandExecutionDepth === 0) await Promise.allSettled(flushSourceRetirementsAfterSettlement())
-  }
-
-  /**
-   * Adopt one forked child inside the gate: re-check the navigation fence, park
-   * a refused child, commit through the fixed §4B order, retire the source owner
-   * (deferred to its command settlement when one is open) and rebuild the
-   * child's surface. Returns whether the child was adopted.
-   *
-   * A publication-only fork child (the Remote shape) carries no owner: adoption
-   * happens through an explicit `lifecycle.open(childId)` retain of the
-   * published identity — one Host fork dispatch plus at most one adoption
-   * open, and the newly retained owner is released exactly once when a
-   * re-checked fence refuses the commit. `ledger` (plan §8.5) tells the fork
-   * error path when that exactly-once release already happened, so it never
-   * parks an owner the adoption cleanup already released.
-   *
-   * The transaction-finally mirrors `transitionTo`: the fork holds the
-   * transition gate from `gate.run`, so a writer finishing in that window may
-   * DEFER a queue recall against it. EVERY pre-publication exit (refused
-   * navigation, adoption-open failure, stale-after-retain, an invariant
-   * failure, a pre-publication commit seam) therefore restores the deferred
-   * recalls through ONE settle authority — the `finally` below — instead of
-   * per-branch restores; the child publication is the commit point that turns
-   * the settlement into `committed`.
+   * Adopt one forked child inside the gate: re-check the navigation fence,
+   * open/retain the publication-only child, commit through the fixed §4B order,
+   * release the old Client reference and rebuild the child's surface.
    */
   const adoptFork = async (
     handle: SessionHandle,
     expected: RewindNavigationIdentity,
     onAdopted?: () => void,
-    pin?: ForkSourcePin,
-    ledger: ForkAdoptionLedger = { released: false },
-    /** The navigation epoch THIS fork claimed at admission (PR5 v2 §3C,
-     *  review R6-5): the publication identity is minted from THIS value,
-     *  never re-read from the shared counter — a concurrent external
-     *  bump (before the gate queues it) must not get absorbed into the
-     *  operation's own identity. */
     claimedEpoch?: number,
   ): Promise<RewindNavigationIdentity | undefined> => {
     let adopted = false
@@ -1661,7 +1233,6 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
     try {
       await core.gate.run(() => core.barrier.runTransition(async () => {
         if (deps.surface.isSurfaceDisposed() || !isNavigationCurrent(expected)) {
-          parkForkOwner(handle)
           return
         }
         const oldOwner = core.owner()
@@ -1775,13 +1346,9 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
           }, commitHandle)
         } catch (error) {
           if (core.owner() !== nextOwner) {
-            // PRE-publication failure: the child owner was retained (possibly
-            // through the adoption open) but never committed: release it
-            // exactly once and keep OLD current; the child stays a published
-            // catalog identity. Mark the ledger so the fork error path never
-            // parks this released owner. The deferred recalls are restored by
-            // the transaction-finally when this throw unwinds.
-            ledger.released = true
+            // PRE-publication failure: the child owner was retained through
+            // adoption open but never committed: release it exactly once and
+            // keep OLD current; the child stays a published catalog identity.
             const report = await deps.retirement.retire(nextOwner, 'transition')
             for (const failure of report.failures) {
               deps.diag.error('fork pre-commit owner release failed', { session: handle.session.id, phase: failure.phase, error: failure.error })
@@ -1806,41 +1373,12 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
           deps.diag.error('fork adoption callback failed after child commit', { error: safeErrorMessage(error), session: nextSessionId })
         }
         if (oldOwner !== undefined && oldSessionId !== undefined) {
-          // The retirement now owns the fork's admission pin: it is released
-          // only when the source owner has actually been disposed.
-          if (pin !== undefined) pin.state.retirementOwnsRelease = true
-          const retirement = retireSourceOwnerAfterSettlement(oldSessionId, async () => {
-            const report = await deps.retirement.retire(oldOwner, 'transition')
-            if (report.failures.length > 0) {
-              deps.diag.error('fork old-owner retirement failed (child committed)', { from: oldSessionId, failures: report.failures })
-            }
-          }, pin?.release ?? ((): void => {}))
-          // A DSH command defers (`undefined`): the source owner must stay
-          // attached through its own `command/done` append. Every OTHER path
-          // (the rewind picker) awaits it here, so the handoff cannot report
-          // success until the source is disposed — an immediate open/resume after
-          // that success would otherwise race its own retirement.
-          if (retirement !== undefined) await retirement
-        }
-        // A detach-client backend keeps the committed child's Host Turn alive:
-        // the forked child is a Host-owned Session that may legitimately be
-        // RUNNING when this Client adopts it (the Host fork business interface
-        // decides the cut and the child's activity, never the Client), so the
-        // adoption must not wait for its idle — the same rule the ordinary
-        // transition's committed-child phase follows. The lifecycle-abort skip
-        // still runs on BOTH backends: an exit during this phase owns the same
-        // skip-the-surface-init behavior.
-        let aborted: boolean | 'unobservable' = false
-        if (deps.retirement.navigationKind === 'detach-client') {
-          aborted = deps.lifecycleSignal.aborted
-        } else {
-          try {
-            aborted = await deps.retirement.whenIdleOrAbort(nextOwner, deps.lifecycleSignal)
-          } catch (error) {
-            deps.diag.error('fork child quiescence failed after commit', { error: safeErrorMessage(error), session: nextSessionId })
+          const report = await deps.retirement.retire(oldOwner, 'transition')
+          if (report.failures.length > 0) {
+            deps.diag.error('fork old-owner retirement failed (child committed)', { from: oldSessionId, failures: report.failures })
           }
         }
-        if (aborted !== true) {
+        if (!deps.lifecycleSignal.aborted) {
           try {
             await deps.surface.initLiveSession(nextOwner)
           } catch (error) {
@@ -1918,16 +1456,8 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
       sessionId: expectedSessionId,
       navigationEpoch: claimedEpoch,
     }
-    // Pin the source for the WHOLE fork (from admission, before the child is
-    // created): an open/resume of it must wait until the fork settles and, if it
-    // committed, until the source owner has been retired.
-    const pin = core.beginForkSourcePin(sourceSessionId)
     let settleFork!: () => void
     let forkedHandle: SessionHandle | undefined
-    // The adoption ownership ledger (plan §8.5): only the owner it names may
-    // be parked by the error path — an owner the adoption cleanup already
-    // released exactly once must never re-enter the parked pool.
-    const adoption: ForkAdoptionLedger = { released: false }
     const pending = new Promise<void>(resolve => { settleFork = resolve })
     trackFork(pending)
     try {
@@ -1937,68 +1467,38 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
       })
       const outcome = result.outcome
       if (outcome.kind === 'unavailable') {
-        // Client-local pre-dispatch refusal: nothing reached the Host, so there
-        // is no child to park and no Host settlement to report.
         if (result.ownership === 'superseded' || !isNavigationCurrent(expected)) return { kind: 'success' as const }
         return { kind: 'error' as const, text: outcome.message, reason: 'host-refused' as const, notificationNavigation: expected }
       }
       if (outcome.kind === 'rejected' || outcome.kind === 'indeterminate' || outcome.kind === 'published-with-error') {
-        if (outcome.kind === 'published-with-error') parkForkOwner(outcome.handle)
-        // A Direct failure is still returned as `current` because Direct has no
-        // transport generation to supersede it. Navigation owns whether that
-        // failure may be shown, so apply the same fence as success.
         if (result.ownership === 'superseded' || !isNavigationCurrent(expected)) {
           return { kind: 'success' as const }
         }
-        // The refusal happened INSIDE this fork's claim: its notification
-        // fence is the ADMISSION identity (the claimed epoch), not the
-        // picker-open identity the admission bump already invalidated.
         return { kind: 'error' as const, text: `${outcome.error.message} (${outcome.error.code})`, reason: 'host-refused' as const, notificationNavigation: expected }
       }
       if (result.ownership === 'superseded' || !isNavigationCurrent(expected)) {
-        parkForkOwner(outcome.handle)
         return { kind: 'success' as const, text: `forked as ${outcome.handle.session.id}; navigation stayed on the newer session` }
       }
       forkedHandle = outcome.handle
-      // §3C (review R6-5): adoptFork returns the identity captured INSIDE
-      // the publication commit — the caller consumes exactly that SAVED
-      // value, never a re-capture after the post-commit awaits (source
-      // retirement, child quiescence, catalog refresh) during which an
-      // external navigation may have bumped the epoch.
-      const adoptedNavigation = await adoptFork(outcome.handle, expected, onAdopted, pin, adoption, claimedEpoch)
+      const adoptedNavigation = await adoptFork(outcome.handle, expected, onAdopted, claimedEpoch)
       if (adoptedNavigation === undefined) {
         return { kind: 'success' as const, text: `forked as ${outcome.handle.session.id}` }
       }
       deps.surface.clearUnpinnedDrafts()
-      // (PR3-B §7.3: the ACTIVE-draft drop moved onto the adoption's
-      // synchronous publication commit — see the publishOwner seam above.)
       return { kind: 'success' as const, text: `forked as ${outcome.handle.session.id}`, adoptedNavigation }
     } catch (error) {
-      // An owner the adoption cleanup already released exactly once must not
-      // be parked again (a disposed Direct handle in the pool would be
-      // claimed as a live owner later, and the exit drain would double-retire).
-      if (forkedHandle !== undefined && !adoption.released) parkForkOwner(forkedHandle)
       if (!isNavigationCurrent(expected)) return { kind: 'success' as const }
       if (forkedHandle !== undefined) {
-        // The Host fork already published the child; the failure happened
-        // while ADOPTING it (the open, or a commit seam). Report the truthful
-        // outcome — the child exists, must not be redispatched and is not
-        // adopted now — instead of disguising it as "the fork did not happen".
         return {
           kind: 'error' as const,
           text: `forked as ${forkedHandle.session.id}, but adopting the child session failed: ${safeErrorMessage(error)}`,
           reason: 'adoption-failed' as const,
-          // Post-adoption failure: THIS claim's currency is the fence.
           notificationNavigation: expected,
         }
       }
       return { kind: 'error' as const, text: `fork failed: ${safeErrorMessage(error)}`, reason: 'fork-failed' as const, notificationNavigation: expected }
     } finally {
       settleFork()
-      // If the fork committed, its source retirement owns the pin (released when
-      // that retirement finishes); otherwise the source was never detached and
-      // is immediately reopenable.
-      if (!pin.state.retirementOwnsRelease) pin.release()
     }
   }
 
@@ -2036,13 +1536,6 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
         selected: { canDispatch: admitted },
       })
       const outcome = result.outcome
-      // A published child is a real business fact regardless of the caller's
-      // currentness, disposal or refusal. Park its Direct owner exactly once
-      // BEFORE returning; a Remote handle has no Direct Agent and parks
-      // nothing. A real owner-pool invariant failure is not caught here.
-      if (outcome.kind === 'forked' || outcome.kind === 'published-with-error') {
-        parkForkOwner(outcome.handle)
-      }
       return { ownership: result.ownership, outcome: projectSelectedForkOutcome(outcome) }
     } finally {
       settleFork()
@@ -2094,10 +1587,6 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
    * owner), Remote runs its registry retirement (clear + release exactly once).
    */
   const releaseUnpublishedResolvedOwner = async (owner: SessionOwnerRef): Promise<void> => {
-    if (deps.retirement.navigationKind !== 'detach-client') {
-      deps.retirement.park(owner)
-      return
-    }
     const report = await deps.retirement.retire(owner, 'transition')
     for (const failure of report.failures) {
       deps.diag.error('unpublished owner registry retirement failed', {
@@ -2139,22 +1628,6 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
         return owner === undefined ? undefined : preMountQuiesce(owner)
       },
     }, handle)
-  /**
-   * The synchronous shutdown preparation: ask the retirement port to cancel the
-   * CURRENT owner's work BEFORE the Host tree is torn down (the port keeps that
-   * exactly-once with its lifecycle-abort cancel).
-   */
-  const preCancelOwnedSession = (): void => {
-    const owner = core.owner()
-    if (owner !== undefined) deps.retirement.preCancel(owner)
-  }
-
-  /**
-   * Report the MERGED retirement (the current owner PLUS every parked owner), so
-   * a parked owner's failure — a durability failure above all — reaches the user
-   * even when the current owner retired cleanly. The per-owner failure
-   * diagnostics were already logged by the owner that produced them.
-   */
   const reportRetirement = (report: SessionRetirementReport): void => {
     if (report.failures.length > 0) deps.surface.warnRetirement(report)
     deps.diag.info('retire complete', { failures: report.failures.length })
@@ -2162,20 +1635,14 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
 
   const retireOwnedSession = (): Promise<SessionRetirementReport> => {
     if (retirementPromise !== undefined) return retirementPromise
-    // Every entry (interactive exit, HMR unload, fatal teardown) shares the ONE
-    // synchronous pre-cancel before the memoized retirement is created.
-    preCancelOwnedSession()
     retirementPromise = (async (): Promise<SessionRetirementReport> => {
       const retire = async (): Promise<SessionRetirementReport> => {
         // Re-read the CURRENT owner INSIDE the gate (plan §4.1): a transition
-        // committed while the shutdown waited must be the one retired, never a
-        // pre-cancelled capture.
+        // committed while the shutdown waited must be the one retired.
         const owner = core.owner()
         if (owner === undefined) return { failures: [], durabilityFailure: undefined }
         const ownerSessionId = deps.owners.sessionId(owner)
         const report = await deps.retirement.retire(owner, 'shutdown')
-        // Attribute each failure to the owner it came from (the parked owners
-        // log their own, with their own ids).
         for (const failure of report.failures) {
           deps.diag.error('retire phase failed', {
             session: ownerSessionId,
@@ -2188,35 +1655,19 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
       try {
         // Serialize against an in-flight session transition: the gate queue is
         // FIFO, so this no-op task waits for a running transition to settle. The
-        // barrier freezes TUI writers for the retirement's write boundary. Each
-        // ledger is re-snapshotted until it is empty (a drain can be extended
-        // while it runs).
+        // barrier freezes TUI writers for the retirement's write boundary.
         let forks = [...pendingForks]
         while (forks.length > 0) {
           await Promise.allSettled(forks)
           forks = [...pendingForks]
         }
-        // A `/fork` command's SOURCE Session is retired by ITS OWN command
-        // settlement, never by navigation: wait for every in-flight command
-        // first (that `command/done` append included), then for every source
-        // retirement it queued.
         let settlement = [...pendingSettlementWork]
         while (settlement.length > 0) {
           await Promise.allSettled(settlement)
           settlement = [...pendingSettlementWork]
         }
-        let sourceRetirements = [...pendingSourceRetirements]
-        while (sourceRetirements.length > 0) {
-          await Promise.allSettled(sourceRetirements)
-          sourceRetirements = [...pendingSourceRetirements]
-        }
         return await core.gate.run(() => core.barrier.runTransition(async () => {
-          const current = await retire()
-          const parked = await deps.retirement.retireParked()
-          const report: SessionRetirementReport = {
-            failures: [...current.failures, ...parked.failures],
-            durabilityFailure: current.durabilityFailure ?? parked.durabilityFailure,
-          }
+          const report = await retire()
           reportRetirement(report)
           return report
         }))
@@ -2273,8 +1724,7 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
   } | undefined
 
   const supportsRemoteActivation = (): boolean =>
-    deps.retirement.navigationKind === 'detach-client'
-    && deps.lifecycle.captureWorkspaceNewConversation !== undefined
+    deps.lifecycle.captureWorkspaceNewConversation !== undefined
 
   const connectionGenerationCurrent = (connectionGeneration: unknown): boolean =>
     connectionGeneration !== undefined
@@ -2999,236 +2449,37 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
   }
 
   const ensureSession = async (): Promise<void> => {
-    if (supportsRemoteActivation()) {
-      const attempt = activateFirstSession('input')
-      const settled = await attempt.promise
-      if (settled.kind === 'ready') return
-      if (settled.kind === 'superseded') {
-        if (settled.reason === 'lifecycle-aborted') return
-        throw new WorkspaceSelectionError('superseded', 'workspace selection changed before first session creation')
-      }
-      if (settled.kind === 'committed-not-ready') {
-        throw new Error(settled.message)
-      }
-      if (settled.kind === 'refused') {
-        if (settled.recoverableWorkspace && settled.error instanceof WorkspaceSelectionError && settled.error.code === 'workspace/not-selected') {
-          deps.surface.promptWorkspaceSelection?.()
-        }
-        throw settled.error
+    const attempt = activateFirstSession('input')
+    const settled = await attempt.promise
+    if (settled.kind === 'ready') return
+    if (settled.kind === 'superseded') {
+      if (settled.reason === 'lifecycle-aborted') return
+      throw new WorkspaceSelectionError('superseded', 'workspace selection changed before first session creation')
+    }
+    if (settled.kind === 'committed-not-ready') {
+      throw new Error(settled.message)
+    }
+    if (settled.kind === 'refused') {
+      if (settled.recoverableWorkspace && settled.error instanceof WorkspaceSelectionError && settled.error.code === 'workspace/not-selected') {
+        deps.surface.promptWorkspaceSelection?.()
       }
       throw settled.error
     }
-    if (core.owner() !== undefined) return
-    if (creating !== undefined) return creating.promise
-    const self: InFlightFirstSession = {
-      promise: undefined as unknown as Promise<void>,
-    }
-    const promise = core.gate.run(() => core.barrier.runTransition(async () => {
-      // A NEW create attempt replaces the previous attempt's pending notice: a
-      // refusal the user then fixed must never be replayed as a false error
-      // after this attempt's successful commit.
-      deps.surface.clearResumeFailure()
-      // The Host Workspace pre-selection precedes every Session side-effect: a
-      // refused/unavailable workspace leaves the surface sessionless without a
-      // Session create, an opening journal entry or a consumed draft.
-      if (workspacePreflight !== undefined) await workspacePreflight.promise
-      const workspaceIntent = intentOwner().capture()
-      if (workspaceIntent === undefined) {
-        // UNSELECTED: no legal Host target exists, so NOTHING is dispatched
-        // (no workspace.create, no Session.create, no opening journal entry).
-        // The existing Workspace Browser is opened (once per surface) and the
-        // draft stays with the submission owner.
-        const message = 'Choose a Host workspace before starting a session'
-        deps.surface.promptWorkspaceSelection?.()
-        deps.surface.reportFirstSessionCreateFailure(message)
-        throw new WorkspaceSelectionError('refused', message, 'workspace/not-selected')
-      }
-      // The AUTO candidate's local evidence is re-proved at the CONSUMPTION
-      // boundary too (review P2): a preflight may have confirmed the id long
-      // before the first message, and a mount-view change in that window
-      // revokes the proof. The Host-side registration stays with the official
-      // registry; the surface returns to unselected.
-      if (workspaceIntent.provenance === 'auto' && !(await autoWorkspaceEvidenceCurrent())) {
-        // The proof is async. A newer manual/launch intent or a Session owner
-        // that appeared during the await owns the CURRENT state; a late false
-        // result must neither clear it nor turn the Client launch path into a
-        // 'launch' proposal (resetToLaunchCwd uses the CURRENT provenance).
-        assertAutoIntentStillCurrent(workspaceIntent)
-        intentOwner().resetToLaunchCwd()
-        const message = 'The verified local workspace changed before the first session — choose a Host workspace'
-        deps.surface.promptWorkspaceSelection?.()
-        deps.surface.reportFirstSessionCreateFailure(message)
-        throw new WorkspaceSelectionError('refused', message, 'workspace/not-selected')
-      }
-      assertAutoIntentStillCurrent(workspaceIntent)
-      let workspace: ResolvedWorkspaceSelection
-      try {
-        workspace = await deps.lifecycle.resolveWorkspace(workspaceIntent.intent, deps.lifecycleSignal)
-      } catch (error) {
-        if (deps.lifecycleSignal.aborted) {
-          // Shutdown owns this cancellation; no submission can safely continue.
-          deps.diag.warn('first session workspace selection superseded', {
-            settlement: 'aborted',
-          })
-          return
-        }
-        // A selection that settles after its OWN captured token expired or
-        // after another Session appeared belongs to nobody: classify it as
-        // superseded and never rewrite the newer target, report it as the
-        // current failure or open the recovery chooser. A late Host refusal
-        // must not overwrite a newer user choice.
-        if (!workspaceIntent.isCurrent() || core.owner() !== undefined) {
-          deps.diag.warn('first session workspace selection superseded', {
-            settlement: 'superseded',
-          })
-          throw new WorkspaceSelectionError('superseded', 'workspace selection changed before first session creation')
-        }
-        if (error instanceof WorkspaceSelectionError && error.kind === 'superseded') {
-          deps.diag.warn('first session workspace selection superseded', {
-            settlement: error.kind,
-            code: error.code,
-          })
-          throw error
-        }
-        // A refused/unavailable workspace is a real first-session failure under
-        // the existing sessionless contract (notice + retry on the next input);
-        // NO Session was dispatched and nothing is retried automatically.
-        const message = safeErrorMessage(error)
-        intentOwner().rejectCreateResolution(workspaceIntent, message)
-        deps.surface.reportFirstSessionCreateFailure(message)
-        throw error
-      }
-      // The pre-selection awaited Host IO: re-check the intent and the two
-      // existing authorities before creating anything. A newer directory
-      // selection or a Session that appeared while it ran makes this attempt
-      // fail back to the submission owner, which restores its draft.
-      deps.lifecycleSignal.throwIfAborted()
-      if (!workspaceIntent.isCurrent() || core.owner() !== undefined) {
-        throw new WorkspaceSelectionError('superseded', 'workspace selection changed before first session creation')
-      }
-      const launched = await deps.surface.launchComposition()
-      deps.lifecycleSignal.throwIfAborted()
-      if (!workspaceIntent.isCurrent() || core.owner() !== undefined) {
-        throw new WorkspaceSelectionError('superseded', 'workspace selection changed before first session creation')
-      }
-      if (launched.failure !== undefined) deps.surface.setResumeFailure(launched.failure)
-      // The first-session creation follows the same transaction shape as every
-      // other transition: the id is pre-generated and the DSH create publishes
-      // the session; a create failure leaves the surface sessionless — the next
-      // user input starts a NEW attempt (no pin, no second fresh fallback).
-      let created: SessionHandle
-      try {
-        const sessionId = deps.surface.newSessionId()
-        deps.surface.beginOpening(sessionId)
-        // Quiesce EVERY sessionless `/model` default write (and its fenced
-        // correction) BEFORE the create: the Direct adapter captures the settled
-        // persisted Host default for Agent activation. A failed latest intent is
-        // NOT seeded — the fresh Session uses the actual Host default, not a
-        // fabricated choice.
-        await deps.surface.awaitPendingDefaultWrite(deps.lifecycleSignal)
-        deps.lifecycleSignal.throwIfAborted()
-        if (!workspaceIntent.isCurrent() || core.owner() !== undefined) {
-          throw new WorkspaceSelectionError('superseded', 'workspace selection changed before first session creation')
-        }
-        // The LAST gate before the real Host dispatch (external review EXT-P2):
-        // every await that could straddle a mount-view change has settled, so the
-        // automatic candidate's local proof is re-observed one final time. A
-        // revoked candidate releases the target and creates NOTHING.
-        if (workspaceIntent.provenance === 'auto' && !(await autoWorkspaceEvidenceCurrent())) {
-          // Same ownership rule as the consumption gate: this late result may
-          // only reset the intent it actually captured.
-          assertAutoIntentStillCurrent(workspaceIntent)
-          intentOwner().resetToLaunchCwd()
-          throw new WorkspaceSelectionError(
-            'refused',
-            'The verified local workspace changed before the first session — choose a Host workspace',
-            'workspace/not-selected',
-          )
-        }
-        assertAutoIntentStillCurrent(workspaceIntent)
-        created = requireCreated(await deps.lifecycle.create({
-          sessionId,
-          // The semantic `agentPreset` is the sole preset authority; the Direct
-          // adapter writes the actually composed preset into the durable header
-          // (never a duplicated meta field). The Host Workspace id is the ONE
-          // directory authority: no cwd crosses this request.
-          workspaceId: workspace.workspaceId,
-          agentPreset: launched.composition.agentPreset,
-          signal: deps.lifecycleSignal,
-        }))
-      } catch (error) {
-        if (error instanceof WorkspaceSelectionError && error.kind === 'superseded') {
-          deps.diag.warn('first session creation superseded', { settlement: error.kind })
-          throw error
-        }
-        if (error instanceof LifecycleError && error.ownership === 'superseded') {
-          // A superseded first-session create is UI-silent — no degradation
-          // notice; the surface simply stays sessionless.
-          deps.diag.warn('first session creation superseded', {
-            settlement: error.settlement,
-            publishedSessionId: error.publishedSessionId,
-            requestedSessionId: error.requestedSessionId,
-          })
-          return
-        }
-        // A failed create leaves the surface sessionless — the next user input
-        // starts a NEW attempt (no pin, no second fresh fallback). Preset mount
-        // failures are no longer auto-replaced; the resolve-level fallback
-        // (requested → default) already happened inside `launchComposition`,
-        // BEFORE any DSH call.
-        const message = safeErrorMessage(error)
-        deps.surface.reportFirstSessionCreateFailure(message)
-        throw error
-      }
-      const opening = deps.surface.currentOpening()
-      const committed = await commitFirstSession(created)
-      if (!committed) {
-        // The lifecycle aborted during the first-session quiesce: the surface is
-        // disposed and the retirement takes over — skip the surface
-        // initialization below.
-        return
-      }
-      intentOwner().consumeAfterCommittedCreate(workspaceIntent)
-      if (opening !== undefined) deps.surface.clearOpening(opening)
-      const owner = core.owner()
-      if (owner === undefined) throw new Error('first-session commit published no owner')
-      // The first real session's catalog comes from the REAL owner: await the
-      // coordinator refresh so the first submission rides the live scope (the
-      // probe snapshot is never execution authorization). Provider issues degrade
-      // fields inside the snapshot; a failed attempt is warned, never fatal.
-      try {
-        await deps.surface.refreshLiveCatalog(owner)
-      } catch (error) {
-        deps.diag.warn('first session catalog refresh failed', { error: safeErrorMessage(error) })
-      }
-      deps.surface.notifyResumeFailure()
-    })).finally(() => {
-      if (creating === self) {
-        creating = undefined
-        deps.surface.resetOpening()
-      }
-    })
-    ;(self as { promise: Promise<void> }).promise = promise
-    creating = self
-    return promise
+    throw settled.error
   }
   /**
-   * SB-3 live→none publication for an archived current owner (Remote only).
+   * SB-3 live→none publication for an archived current owner.
    *
    * The gate/barrier admission freezes a concurrent transition and drains the
    * admitted writers. Every proof (exact owner, exact scope, archive fact and
    * the caller's unresolved-content read) happens synchronously immediately
    * before `runOrdinaryCommit`; there is no await between the last proof and
    * the publication. The retirement release runs AFTER the commit and never
-   * waits for Host idle: `detach-client` releases this Client's exact
-   * reference only.
+   * waits for Host idle: it releases this Client's exact reference only.
    */
   const detachArchivedCurrent = async (
     targetSessionId: string,
   ): Promise<ArchiveDetachOutcome> => {
-    if (deps.retirement.navigationKind !== 'detach-client') {
-      return { kind: 'skipped', reason: 'unsupported' }
-    }
     if (deps.lifecycleSignal.aborted) return { kind: 'skipped', reason: 'superseded' }
     // Capture the EXACT owner/scope/generation at enqueue time. The archive
     // task for A must never re-target a later B that happens to be current
@@ -3420,14 +2671,10 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
     adoptFork,
     forkSession,
     forkSelectedSession,
-    parkForkOwner,
     isNavigationCurrent,
     trackFork,
     hasPendingForks,
     trackSettlementWork,
-    beginCommandSettlement,
-    abortCommandSettlement,
-    settleCommandSettlement,
     commitFirstSession,
     ensureSession,
     activateFirstSession,
@@ -3443,6 +2690,5 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
     publishResumedOwner,
     releaseUnpublishedOwner,
     retireOwnedSession,
-    preCancelOwnedSession,
   }
 }

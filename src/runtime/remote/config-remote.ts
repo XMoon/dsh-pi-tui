@@ -118,10 +118,6 @@ import type {
   VisualToolsState,
   WebStartupPreferenceConfig,
   WebStartupPreferenceState,
-  BackendStartupPreferenceConfig,
-  BackendStartupPreferenceState,
-  OnboardingIntent,
-  PublicBackendValue,
   AcpStartupPreferenceConfig,
   AcpStartupPreferenceState,
   McpServerSources,
@@ -170,7 +166,7 @@ import type { RemoteResultLike } from './session-writer-remote.ts'
 import { classifyRemoteWriteFailure, remoteFailureCode, remoteFailureMessage } from './write-failure.ts'
 import { GATEWAY_PRE_INVOCATION_CODES, isRemoteBusinessRefusalCode } from '../write-outcome.ts'
 import type { PermissionPresetApplyOutcome } from '../config-port.ts'
-import { onboardingProgressForIntent } from '../config-port.ts'
+import { SETTINGS_WRITE_NOT_DISPATCHED_CODE } from '../config-port.ts'
 
 /* ------------------------------------------------------------------------- *
  * Structural official rc.2 wire faces (never a Host package import).
@@ -1103,7 +1099,10 @@ class RemoteTuiSettingsConfig implements TuiSettingsConfig {
   async replace(doc: TuiSettingsDoc): Promise<void> {
     const namespace = this.settingsNamespace()
     if (namespace === undefined) {
-      throw new Error('the Host has no TUI settings namespace on this connection')
+      throw Object.assign(
+        new Error('the Host has no TUI settings namespace on this connection'),
+        { code: SETTINGS_WRITE_NOT_DISPATCHED_CODE },
+      )
     }
     const descriptor = this.mirror.namespace(namespace)!
     if (descriptor.value === undefined) {
@@ -1111,7 +1110,10 @@ class RemoteTuiSettingsConfig implements TuiSettingsConfig {
       // absent projection is unrepresentable — fail loud rather than diffing
       // every defaulted field against undefined and pinning the whole
       // document into the USER layer.
-      throw new Error(`settings entry "${namespace}" exposes no form projection`)
+      throw Object.assign(
+        new Error(`settings entry "${namespace}" exposes no form projection`),
+        { code: SETTINGS_WRITE_NOT_DISPATCHED_CODE },
+      )
     }
     // The ops are reconciled against THIS descriptor, so ITS revision is the
     // fence the official mutate must check: the queued write may refresh the
@@ -1120,8 +1122,20 @@ class RemoteTuiSettingsConfig implements TuiSettingsConfig {
     const ops = diffTuiSettings(descriptor.value, descriptor.user, doc)
     // `record`: this port's consumer re-reads the authority itself and classifies a
     // commit it cannot confirm as unverified, so a failed post-settlement refresh
-    // must not be reported as a refusal.
-    await this.mirror.mutate(namespace, ops, descriptor.revision, 'record')
+    // must not be reported as a refusal. Track whether the actual Host RPC was
+    // dispatched so pre-dispatch local rejections remain distinguishable from
+    // post-dispatch unknown outcomes without relying on readback==base.
+    let dispatched = false
+    try {
+      await this.mirror.mutate(namespace, ops, descriptor.revision, 'record', () => {
+        dispatched = true
+      })
+    } catch (error) {
+      if (!dispatched && error instanceof Error) {
+        throw Object.assign(error, { code: SETTINGS_WRITE_NOT_DISPATCHED_CODE })
+      }
+      throw error
+    }
   }
 }
 
@@ -2246,84 +2260,6 @@ class RemoteWebStartupPreferenceConfig implements WebStartupPreferenceConfig {
   }
 }
 
-/** The official profile entry id of the Host row that owns the startup backend
- *  selection (its Loader row id is also its Settings namespace). */
-const TUI_STARTUP_NS = 'tui-startup'
-
-/** The typed guard for the closed public backend vocabulary. A value outside
- *  `direct|daemon` is never coerced into a default (fail-closed). */
-function isPublicBackendValue(value: unknown): value is PublicBackendValue {
-  return value === 'direct' || value === 'daemon'
-}
-
-/**
- * The Remote startup backend preference: the mirrored `tui-startup` form
- * section over the official generated settings remote. The write is a
- * revision-checked path mutation and the mirror's post-settlement refresh is
- * the only new authority — the mutate reply is never trusted as the new value.
- *
- * FAIL-CLOSED: an effective `backend` value outside `direct|daemon` is NOT a
- * read — `read()` returns `undefined` rather than mapping it to `direct`.
- */
-class RemoteBackendStartupPreferenceConfig implements BackendStartupPreferenceConfig {
-  private readonly mirror: RemoteConfigMirror
-
-  constructor(mirror: RemoteConfigMirror) {
-    this.mirror = mirror
-  }
-
-  read(): BackendStartupPreferenceState | undefined {
-    const view = this.mirror.namespace(TUI_STARTUP_NS)
-    if (view === undefined) return undefined
-    const value = plainRecord(view.value)
-    const backend = value?.backend
-    if (!isPublicBackendValue(backend)) return undefined
-    const revision = view.revision
-    if (!validRemoteSettingsRevision(revision)) return undefined
-    const user = plainRecord(view.user)
-    // The value/revision may be the last-known projection of a stale mirror;
-    // only a CURRENT committed read owns a writable Host authority identity.
-    const generation = this.mirror.readyGeneration()
-    const onboarding = value?.onboarding
-    return {
-      backend, revision, generation, userOverridden: user?.backend !== undefined,
-      ...(user?.backend === 'daemon' ? { userDaemon: true } : {}),
-      ...(onboarding === 'pending' || onboarding === 'backend-confirmed' || onboarding === 'complete' ? { onboarding } : {}),
-    }
-  }
-
-  async setBackend(value: PublicBackendValue, expectedRevision: number, generation: object): Promise<SectionMutationOutcome> {
-    if (this.mirror.namespace(TUI_STARTUP_NS) === undefined) {
-      return { kind: 'rejected', reason: `settings namespace "${TUI_STARTUP_NS}" is not available in this deployment` }
-    }
-    if (this.mirror.namespace(TUI_STARTUP_NS)?.value === undefined) {
-      return { kind: 'rejected', reason: `settings namespace "${TUI_STARTUP_NS}" exposes no form projection` }
-    }
-    return mutateRemoteSection(
-      this.mirror,
-      TUI_STARTUP_NS,
-      [{ op: 'set', path: ['backend'], value }],
-      expectedRevision,
-      generation,
-    )
-  }
-
-  async readFresh(): Promise<BackendStartupPreferenceState | undefined> {
-    // Force a NEW official settings read (not merely the last mirror snapshot,
-    // and not a previously-started in-flight refresh), so a concurrent write by
-    // another Client is observed even before its invalidation event arrives.
-    await this.mirror.describeFresh()
-    return this.read()
-  }
-
-  async confirmOnboarding(intent: OnboardingIntent, expectedRevision: number, generation: object): Promise<SectionMutationOutcome> {
-    const ops: RemoteSettingsPathOp[] = []
-    if (intent.kind === 'backend') ops.push({ op: 'set', path: ['backend'], value: intent.backend })
-    ops.push({ op: 'set', path: ['onboarding'], value: onboardingProgressForIntent(intent) })
-    return mutateRemoteSection(this.mirror, TUI_STARTUP_NS, ops, expectedRevision, generation)
-  }
-}
-
 /** The official profile entry id of the Host row that owns the ACP startup
  *  preference (its Loader row id is also its Settings namespace). */
 const ACP_STARTUP_PREFERENCE_NS = 'pi-tui-acp-preferences'
@@ -2421,7 +2357,6 @@ export class RemoteConfigPort implements ConfigPort {
   readonly web: WebProviderConfig
   readonly visualTools: VisualToolsConfig
   readonly webStartupPreference: WebStartupPreferenceConfig
-  readonly backendStartupPreference: BackendStartupPreferenceConfig
   readonly acpStartupPreference: AcpStartupPreferenceConfig
   readonly extensionConfigs: ExtensionConfigsConfig
   readonly mcpServerSources: McpServerSourcesConfig
@@ -2481,7 +2416,6 @@ export class RemoteConfigPort implements ConfigPort {
     this.sessionLogUpload = new RemoteSessionLogUploadConfig(this.mirror, () => this.describe())
     this.visualTools = new RemoteVisualToolsConfig(this.mirror)
     this.webStartupPreference = new RemoteWebStartupPreferenceConfig(this.mirror)
-    this.backendStartupPreference = new RemoteBackendStartupPreferenceConfig(this.mirror)
     this.acpStartupPreference = new RemoteAcpStartupPreferenceConfig(this.mirror)
     this.extensionConfigs = new RemoteExtensionConfigsConfig(this.mirror, () => this.describe())
     // The MCP configuration-source read reuses the SAME settings mirror (no

@@ -37,11 +37,10 @@ test('official base owns each shared seam exactly once; overlay adds no owner', 
   }
 })
 
-test('the overlay keeps its explicit authorization dependency on the surface row', () => {
-  const app = overlay.find(row => row.id === 'tui-app')
-  assert.ok(app, 'the overlay must insert the tui-app row')
-  assert.ok(Array.isArray(app.inject) && app.inject.includes('authorization'),
-    'tui-app must keep injecting `authorization`: the row is inherited, the lifecycle ordering is this bundle\'s')
+test('the overlay does not insert retired Direct UI rows', () => {
+  for (const id of ['tui-app', 'pi-tui-extension-host', 'pi-tui-builtins', 'pi-tui-direct-connection', 'pi-tui-direct-file-upload', 'pi-tui-direct-session-controller']) {
+    assert.equal(overlay.some(row => row.id === id), false, `cordis.patch.yml must not insert retired row ${id}`)
+  }
 })
 
 test('the base keeps the shipped web defaults and the overlay adds no web provider row', () => {

@@ -130,7 +130,7 @@ export interface ClientUiStartupFacts {
  */
 export interface RemoteCommandSourceFace {
   /** The commands-only, generation-fenced metadata read (PR4 §2.2). */
-  readCommands(sessionId: string, signal?: AbortSignal): Promise<import('../runtime/surface-authority-port.ts').SurfaceAuthoritySnapshot['commands'] | undefined>
+  readCommands(sessionId: string, signal?: AbortSignal): Promise<readonly import('../domain/catalog/surface.ts').SurfaceCommandSummary[] | undefined>
   /** The §2.2/§16 admission transport identity (generation + exact
    *  binding), captured ONCE before the provider reads. */
   captureTransportToken(sessionId: string): unknown
@@ -559,7 +559,6 @@ export interface RunnerStartupSettlement {
    * reexecs and same-process surface replacements.
    */
   readonly normalPublicLaunch?: boolean
-  readonly backendSource?: 'env' | 'profile'
 }
 
 /** The neutral Session-scoped facts face. */
@@ -592,26 +591,4 @@ export interface RemoteSessionFactsSource {
   subscribeWorkingDirectory(sessionId: string, listener: () => void): (() => void) | undefined
   /** The exact retained binding's current `workingDirectory` face value. */
   workingDirectory(sessionId: string): string | undefined
-}
-
-/** The internal application runtime-selection seam input: which core to adopt
- *  and how to construct the Direct one. There is deliberately NO Remote
- *  construction input: the retired in-process Remote aggregate is test-only, so
- *  a production Remote core can only arrive FULLY ASSEMBLED as `preselected`
- *  from the internal split Client composition root. */
-export interface ApplicationRuntimeSelection {
-  readonly kind: BackendKind
-  /** Construct the Direct application runtime (the Direct branch's source). */
-  readonly createDirect: () => {
-    readonly backend: Backend
-    readonly owners: SessionOwnerAccess
-    readonly retirement: SessionOwnerRetirement
-  }
-  /**
-   * A pre-built selected core the seam adopts VERBATIM: the caller already
-   * constructed the ONE application core (the internal split Client's
-   * `createRemoteApplicationRuntimeFromClient`), so the seam constructs nothing
-   * and returns it by identity. The Direct root never supplies it.
-   */
-  readonly preselected?: SelectedApplicationRuntime
 }

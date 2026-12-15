@@ -20,7 +20,6 @@
  */
 
 import type { Backend } from '../backend.ts'
-import { REMOTE_IMPLEMENTED_CAPABILITIES } from '../capability.ts'
 import type { SubagentPort } from '../subagent-port.ts'
 import type { SessionReader } from '../session-reader-port.ts'
 import type { PendingInputReader } from '../pending-input-reader-port.ts'
@@ -115,7 +114,6 @@ export interface RemoteBackendParts {
 export function createRemoteBackend(parts: RemoteBackendParts): Backend {
   return {
     kind: 'remote',
-    capabilities: new Set(REMOTE_IMPLEMENTED_CAPABILITIES),
     ...parts,
   }
 }

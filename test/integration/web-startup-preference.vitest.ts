@@ -27,7 +27,7 @@ import { test } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import Loader from '@deepseek-ai/cordis-plugin-loader'
 import { parse as parseYaml } from 'yaml'
-import { DirectConfigPort } from '../../src/runtime/direct/config-direct.ts'
+import { RemoteConfigPort } from '../../src/runtime/remote/config-remote.ts'
 import {
   mountWebPreferencesSettingsPlane,
   WEB_PREFERENCES_ROW_ID as ROW_ID,
@@ -36,10 +36,38 @@ import { testLifecycle, type TestLifecycle } from '../support/temp-lifecycle.ts'
 
 interface Plane {
   readonly ctx: Context
-  readonly port: DirectConfigPort
+  readonly port: RemoteConfigPort
   readonly profileDir: string
   readonly patchPath: string
   dispose(): Promise<void>
+}
+
+async function remoteConfigPortFor(ctx: Context): Promise<RemoteConfigPort> {
+  const settings = (ctx as unknown as {
+    settings: {
+      describe(): readonly unknown[]
+      mutate(ns: string, ops: readonly unknown[], revision?: number): Promise<unknown>
+    }
+  }).settings
+  const generation = { id: 1 }
+  const port = new RemoteConfigPort({
+    connection: { generation: { getSnapshot: () => generation, subscribe: () => () => {} } },
+    remote: {
+      $on: () => () => {},
+      settings: {
+        describe: async () => ({ ok: true, value: { writable: true, hasDocument: true, namespaces: settings.describe() } }),
+        mutate: async (ns: string, ops: readonly unknown[], revision?: number) => {
+          try { return { ok: true, value: await settings.mutate(ns, ops, revision) } }
+          catch (error) { return { ok: false, error } }
+        },
+      },
+      llm: { listConfigurableProviders: async () => ({ ok: true, value: [] }) },
+      permissionPresets: { catalog: async () => ({ ok: true, value: { options: [] } }) },
+      agentPresets: { list: async () => ({ ok: true, value: { presets: [] } }) },
+    },
+  } as never)
+  await port.describe()
+  return port
 }
 
 async function bootPlane(
@@ -59,7 +87,7 @@ async function bootPlane(
   life.defer(dispose)
   return {
     ctx,
-    port: new DirectConfigPort(ctx, undefined, () => undefined),
+    port: await remoteConfigPortFor(ctx),
     profileDir: plane.profileDir,
     patchPath: plane.patchPath,
     dispose,
@@ -134,6 +162,6 @@ test('a DISABLED preference row contributes no writable section', async t => {
   const outcome = await plane.port.webStartupPreference.setAutoStart(true, 1, {})
   assert.deepEqual(outcome, {
     kind: 'rejected',
-    reason: 'the "pi-tui-web-preferences" Host settings section is not mounted',
+    reason: 'settings namespace "pi-tui-web-preferences" is not available in this deployment',
   })
 })

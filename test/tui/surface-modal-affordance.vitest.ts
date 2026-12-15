@@ -58,10 +58,6 @@ function startApp(options: { width?: number; rows?: number } = {}): {
         result => options.onResult?.(result), error => options.onError?.(error),
       )
     },
-  }, {
-    historySearchSource: { search: async () => ({ results: [], exhausted: true }) },
-    historySearchCwd: () => '/work',
-    captureHistoryScope: () => ({ sessionId: undefined, isCurrent: () => true }),
   })
   const realEntry = app.enterTaskQuick.bind(app)
   app.enterTaskQuick = () => {
@@ -478,5 +474,6 @@ test('a ↓ taken by another action drops the hint even while app.tasks.open kee
   vt.sendInput('\x1b[B')
   await vt.waitForRender()
   assert.equal(opened(), 1, 'the stolen ↓ must not reach the task browser')
-  assert.equal(app.focusSeatForTest(), 'editor-panel', 'the alternate History action actually owns the seat')
+  assert.equal(app.focusSeatForTest(), 'editor',
+    'without a Remote History capability the alternate action still owns ↓ as a no-op refusal')
 })

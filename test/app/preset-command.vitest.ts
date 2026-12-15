@@ -325,7 +325,7 @@ test('/new honors the launch-time effective preset', async () => {
     },
   })
   const result = await t.runCommand('new') as { kind: string; text?: string }
-  assert.deepEqual(result, { kind: 'success', text: 'started a fresh session' })
+  assert.deepEqual(result, { kind: 'success', text: 'Session ready' })
   assert.deepEqual(t.presets.resolved, ['minimal'])
   assert.deepEqual(created, [{ agentPreset: 'minimal' }])
   t.app.stop()
@@ -1208,8 +1208,7 @@ async function settlePresetThroughOuterOwner(
     scope: { sessionId: 's1' } as never,
     submitRequestId: 'req-preset',
     submitAckToken: 3,
-    generation: 0,
-    localEchoInstalled: true,
+    feedbackPrepared: true,
     wasAdvertisedAtSubmit: false,
     parsedName: 'preset',
     submitTurn: { wait: Promise.resolve(), release: () => {} },
@@ -1570,7 +1569,7 @@ const EMPTY_SURFACE_SNAPSHOT = Object.freeze({
 }) as never
 
 test('/preset stays advertised when the command catalog is healthy (no chooser policy)', async () => {
-  const t = setup({ commandsListRegistered: true, height: 80 })
+  const t = setup({ height: 80 })
   t.surface.installSnapshot(EMPTY_SURFACE_SNAPSHOT)
   // The completion projection is installed asynchronously after the snapshot
   // commits: wait for the CANDIDATE itself (the fact the assertion is about),
@@ -1582,7 +1581,7 @@ test('/preset stays advertised when the command catalog is healthy (no chooser p
 })
 
 test('a rosterless deployment keeps /preset visible and refuses at execution', async () => {
-  const t = setup({ commandsListRegistered: true, noPresets: true })
+  const t = setup({ noPresets: true })
   t.surface.installSnapshot(EMPTY_SURFACE_SNAPSHOT)
   await waitForCompletion(t.app, 'preset')
   assert.ok(t.app.commandCompletionsForTest().some(command => command.name === 'preset'),
@@ -1670,8 +1669,7 @@ test('the navigation intent starts only for the final TUI-owned route and never 
       scope: { sessionId: 's1' } as never,
       submitRequestId: 'req-navigation-intent',
       submitAckToken: 1,
-      generation: 0,
-      localEchoInstalled: false,
+      feedbackPrepared: false,
       wasAdvertisedAtSubmit: false,
       parsedName: 'new',
       submitTurn: { wait: Promise.resolve(), release: () => {} },

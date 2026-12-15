@@ -31,12 +31,11 @@ import { EventEmitter } from 'node:events'
 import { Context } from '@deepseek-ai/cordis'
 import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { LlmAdapter, ToolCallId, createUserMessage, type GenerateOptions, type StreamChunk } from '@deepseek-ai/dsh-llm'
-import { SessionId, type SessionEvent } from '@deepseek-ai/dsh-session'
+import { SessionId, SessionLogOffset, SessionSeq, buildForkSeed, type SessionEvent } from '@deepseek-ai/dsh-session'
 import SessionQuerySqlite from '@deepseek-ai/dsh-session-query-sqlite'
 import { connect as sdkConnect } from '@stencil-hq/tern'
 import type { Op, TermInput, TermOutput } from '@stencil-hq/tern'
 import { apply as applyVisualTools } from '../../src/app/host/visual-tools.ts'
-import { DirectSessionLifecycle } from '../../src/runtime/direct/session-lifecycle-direct.ts'
 import {
   createSurfaceRuntime,
   type SurfaceEventRoutingSource,
@@ -322,28 +321,32 @@ interface RealSession {
   run(steps: readonly StepPlan[]): Promise<void>
 }
 
-/** Create one REAL production Direct fork child of a Session in the SAME Host context. */
+/** Create one REAL fork child of a Session in the SAME Host context. */
 async function forkTspSession(source: RealSession): Promise<RealSession> {
-  const lifecycle = new DirectSessionLifecycle(source.ctx as never, async () => ({ setup: () => {} }), undefined, undefined, {
-        liveSessionOf: () => undefined,
-        formatStat: async () => ({ kind: 'absent' }),
-        forkTakenTitles: async () => undefined,
-        titleService: {
-          rename: (_session, title) => ({ title, eventSeq: 0 }),
-          refresh: async () => undefined,
-        },
-      })
-  const result = await lifecycle.fork({ sourceSessionId: source.sessionId })
-  assert.equal(result.outcome.kind, 'forked', 'the production Direct fork must settle forked')
-  if (result.outcome.kind !== 'forked') throw new Error('unreachable')
-  const handle = result.outcome.handle
-  const agent = handle.direct?.agent as unknown as {
-    followup(message: unknown): void
-    whenIdle(): Promise<void>
-    session: RealSession['session']
+  const events = source.session.snapshotEvents()
+  const boundary = SessionSeq(events.length - 1)
+  const seed = buildForkSeed(events as never, boundary)
+  const childId = SessionId(`tsp-fork-child-${Math.random().toString(36).slice(2, 10)}`)
+  const agents = source.ctx.get('agents') as unknown as {
+    create(options: Record<string, unknown>): Promise<{
+      agent: {
+        followup(message: unknown): void
+        whenIdle(): Promise<void>
+        session: RealSession['session']
+      }
+    }>
   }
+  const handle = await agents.create({
+    sessionId: childId,
+    agentOptions: { provider: source.provider, model: 'm' },
+    seed,
+    inheritedEventCount: SessionLogOffset(events.length),
+    meta: { isSeeded: true },
+    setup: () => {},
+  })
+  const agent = handle.agent
   return {
-    sessionId: handle.session.id,
+    sessionId: String(childId),
     adapter: source.adapter,
     provider: source.provider,
     ctx: source.ctx,
@@ -486,8 +489,6 @@ async function mountTspSurface(
     extendLoadedHistory: () => false,
     settleLocalSubmitAck: () => {},
     markSubmitLatency: () => {},
-    observeDurableSubmission: () => {},
-    observeDirectPendingSubmissionEvent: () => false,
     markContextDirty: () => {},
     refreshContextMeasurement: () => {},
     currentWorkingFromLog: () => false,
@@ -529,11 +530,9 @@ async function mountTspSurface(
     workspaceRoot: '/tmp',
     iconStyle: 'emoji',
     displayState: { preset: 'full' },
-    historySearchSource: { search: () => Promise.reject(new Error('not exercised')) },
     readImage: () => Promise.reject(new Error('not exercised')),
     imageScope: () => undefined,
     present: { call: () => undefined, result: () => undefined },
-    sessionCwd: () => '/tmp',
     captureHistoryScope: () => ({ sessionId: session.sessionId, isCurrent: () => true }),
     onTerminalResize: () => {},
     copySelection: async () => false,

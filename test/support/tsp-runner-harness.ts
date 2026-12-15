@@ -1,20 +1,24 @@
 /**
- * The shared "real runner + TSP pane" boot harness (PR3-B B2).
+ * The shared "real Remote runner + TSP pane" boot harness.
  *
- * Everything the suites built on this helper do runs the REAL composition root
- * (`mountRunner` → `applyRunner` → `startRunner`) with the TSP opt-in over the
- * scripted pane installed as the process tty: the shipped SDK connect,
- * `productionTspConnector`, `selectRendererMount`, `SurfaceRuntime`, the real
- * `SubmissionController` and the Direct Host services all execute for real.
- * Only the tty boundary and the Host stand-in services are simulated.
+ * Runs the REAL composition root (`applyRunnerWithRuntime`) with the TSP opt-in
+ * over the scripted pane installed as the process tty, backed by a REAL
+ * in-process Remote Host/Client runtime (`createRemoteApplicationHostFixture` +
+ * `createRemoteApplicationRuntime`).
  *
- * The pane, the Cordis context and the mounted fiber are owned BEFORE the boot,
- * and the real cleanup is registered on the caller's TestLifecycle, so ANY
- * failure path releases a held handshake and only then restores the process
- * streams — never leaving an SDK or a held reply running after the harness.
  * @module @xmoon76/dsh-pi-tui/test/support/tsp-runner-harness
  */
 
+import { symbols } from '@deepseek-ai/cordis'
+import { LlmAdapter, type GenerateOptions, type StreamChunk } from '@deepseek-ai/dsh-llm'
+import { Config as TuiConfigSchema } from '../../src/index.ts'
+import { applyRunnerWithRuntime } from '../../src/app/bootstrap.ts'
+import { createInputMemoryRecall } from '../../src/client/history/memory-recall.ts'
+import type { RemoteApplicationOverride } from '../../src/app/application-runtime.ts'
+import { TUI_STARTUP_SERVICE } from '../../src/startup.ts'
+import { createRemoteApplicationRuntime } from './m3-inprocess/application-runtime.ts'
+import { createRemoteApplicationHostFixture, testPromptSerializer } from './remote-application-fixture.ts'
+import { launchProof } from './runner-remote-presentation-fixture.ts'
 import { installTspPane, type TspPane } from './tsp-terminal-fixture.ts'
 
 export async function waitUntil(label: string, predicate: () => boolean, timeoutMs = 10_000): Promise<void> {
@@ -31,148 +35,167 @@ export async function waitFixedSlice(millis = 600): Promise<void> {
   await new Promise(resolve => setTimeout(resolve, millis))
 }
 
-/** The booted runner's observable surface (the pane + the Direct harness). */
+/** The booted runner's observable surface (the pane + the Host session observer). */
 export interface OwnedTspRunner {
   readonly pane: TspPane
-  /** The live Direct harness the runner booted with (fixture assertions). */
   readonly harness: {
     readonly createdSessions: ReadonlyArray<{ snapshotEvents(): readonly unknown[] }>
-    readonly retirementEvents: readonly string[]
-    readonly promptAcceptance: { value: boolean }
   }
-  /**
-   * The delivered Direct-writer prompts (queue/steer), via the harness
-   * stand-in agent — the SAME authority the PiTui parity suites read
-   * (`submit-hot-path`'s `host.followedUp`/`host.steered`): flipping
-   * `promptAcceptance` on makes `followup`/`steer` record here.
-   */
-  readonly delivered: ReadonlyArray<{ readonly mode: 'queue' | 'steer'; readonly message: unknown; readonly sessionId: string }>
-  /** Force the fake live Agent's status (the busy window). */
-  setAgentStatus(status: 'idle' | 'running'): void
   readonly settle: () => Promise<void>
 }
 
-/** Mount the REAL runner with the TSP opt-in over the scripted pane. */
+class TspHarnessLlmAdapter extends LlmAdapter {
+  override resolveModel(provider: string, model: string): Promise<{ provider: string; id: string; name: string }> {
+    return Promise.resolve({ provider, id: model, name: model })
+  }
+
+  override listModels(provider: string): Promise<Array<{ provider: string; id: string; name: string }>> {
+    if (provider === 'p') {
+      return Promise.resolve([
+        { provider: 'p', id: 'm1', name: 'Model 1' },
+        { provider: 'p', id: 'm2', name: 'Model 2' },
+      ])
+    }
+    return Promise.resolve([{ provider, id: 'smoke', name: 'Smoke' }])
+  }
+
+  override async *stream(_options: GenerateOptions): AsyncIterable<StreamChunk> {
+    yield { type: 'block-start', index: 0, blockType: 'text' }
+    yield { type: 'text-delta', index: 0, text: 'ok' }
+    yield { type: 'block-end', index: 0, block: { type: 'text', text: 'ok' } }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  }
+}
+
+/** Mount the REAL Remote runner with the TSP opt-in over the scripted pane. */
 export async function ownTspBoot(options: {
   readonly life: import('./temp-lifecycle.ts').TestLifecycle
   readonly home: string
   readonly logFile: string
-  /** The standing session(s) the Direct harness owns (resumable/persisted). */
-  readonly session?: { readonly id: string } | readonly { readonly id: string }[]
-  /** The session the runner RESUMES at startup; defaults to `session.id`. */
   readonly resumeId?: string
-  readonly provide?: (ctx: { provide(name: string, value: unknown): void }) => unknown
-  readonly shell?: unknown
   readonly appExit?: () => void
-  /** Let the Direct writer COMMIT prompts (the harness default is the
-   *  historical `session/agent-busy` degradation). */
   readonly acceptPrompts?: boolean
-  /** Extra runner config (e.g. `{ busyEnter: 'steer' }`) — the SAME volatile
-   *  authority `applyRunner` reads, so the preference under test is the real
-   *  configured one. */
   readonly config?: Record<string, unknown>
-  /**
-   * The Direct Agent's idle gate, per session (`makeHarness`'s own
-   * `whenIdleGate`): a suite that needs the real quiesce/retirement ordering to
-   * observe a BUSY Agent (e.g. a Host tool call still waiting for an answer)
-   * returns the Host-owned promise that ends when that call ends.
-   */
-  readonly whenIdleGate?: (sessionId: string) => Promise<void>
-  /**
-   * The Host session-CREATE gate (`makeHarness`'s own `createGate`): awaited
-   * inside the simulated `agents.create`, so a suite can hold a real transition
-   * inside its OPENING window and then let the create FAIL (the rollback path).
-   */
-  readonly createGate?: () => Promise<unknown>
-  /** Runs with the owned pane BEFORE the connector can probe it. */
   readonly beforeMount?: (pane: TspPane) => void
   readonly modelPicker?: boolean
   readonly presetPicker?: boolean
-  /** PO-5E: advertise the native `/acp` (and `/web`) picker kinds/scroll the
-   *  two sessionless Split-Client quick controls render (their pane capability
-   *  gate is the real handshake). */
   readonly webPicker?: boolean
-  /** TSP-7 PR-G: advertise the native `input` kind the composer quick menu
-   *  searches through (its pane capability gate is the real handshake). */
   readonly modelQuick?: boolean
-  /** TSP-7 PR-G: advertise the `el` kind so the Quiet Composer chrome mounts
-   *  (the composer controls are what the quick menu anchors to). */
   readonly composerActions?: boolean
-  /** The existing Direct fixture's persistence boundary, never a second catalog. */
   readonly saveDefault?: (next: { provider: string; model: string; reasoningEffort?: string }) => Promise<unknown>
 }): Promise<OwnedTspRunner> {
-  const { makeHarness, mountRunner, disposeContext } = await import('./runner-harness.ts')
-  const pane = installTspPane({
-    modelPicker: options.modelPicker,
-    presetPicker: options.presetPicker,
-    webPicker: options.webPicker,
-    composerActions: options.composerActions,
-    modelQuick: options.modelQuick,
+  const { life } = options
+  const prevHome = process.env.DSH_HOME
+  const prevLog = process.env.DSH_PI_TUI_LOG_FILE
+  process.env.DSH_HOME = options.home
+  process.env.DSH_PI_TUI_LOG_FILE = options.logFile
+  life.defer(() => {
+    if (prevHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = prevHome
+    if (prevLog === undefined) delete process.env.DSH_PI_TUI_LOG_FILE
+    else process.env.DSH_PI_TUI_LOG_FILE = prevLog
   })
-  options.beforeMount?.(pane)
-  // The resume target: an explicit id wins; a STANDING SET has no single id, so
-  // a suite that boots several sessions must name the one to resume.
-  const standing = options.session as
-    | { readonly id?: unknown }
-    | readonly { readonly id?: unknown }[]
-    | undefined
-  const resumeId = options.resumeId
-    ?? (standing !== undefined && 'id' in standing && typeof standing.id === 'string' ? standing.id : undefined)
-  const { Context } = await import('@deepseek-ai/cordis')
-  const ctx = new Context()
-  options.provide?.(ctx)
+
+  const pane = installTspPane({
+    ...(options.modelPicker === true ? { modelPicker: true } : {}),
+    ...(options.presetPicker === true ? { presetPicker: true } : {}),
+    ...(options.webPicker === true ? { webPicker: true } : {}),
+    ...(options.modelQuick === true ? { modelQuick: true } : {}),
+    ...(options.composerActions === true ? { composerActions: true } : {}),
+  })
+  life.defer(() => pane.restore())
+  // Set AFTER installTspPane (which clears DSH_PI_TUI_RENDERER on entry).
   process.env.DSH_PI_TUI_RENDERER = 'tsp'
-  process.env.DSH_PI_TUI_LOG = options.logFile
-  const harness = makeHarness(
-    options.home,
-    options.session as never,
-    undefined,
-    options.saveDefault,
-    options.createGate,
-    undefined,
-    options.whenIdleGate,
-  )
-  if (options.shell !== undefined) (harness as { shell?: unknown }).shell = options.shell
-  let fiber: { dispose(): Promise<void> } | undefined
-  let settlement: Promise<void> | undefined
-  const settleAll = (): Promise<void> => {
-    settlement ??= (async () => {
-      pane.releaseHandshake()
-      try {
-        await disposeContext(ctx)
-        await fiber?.dispose()
-      } finally {
-        // Restore the process streams/env after the cleanup ATTEMPT, and never
-        // swallow a cleanup failure: the caller (and the temp lifecycle) see it.
-        pane.restore()
+  options.beforeMount?.(pane)
+
+  let currentDefault: { provider: string; model: string; reasoningEffort?: string } = { provider: 'p', model: 'm1' }
+  const defaultModelService = {
+    currentSelection: () => currentDefault,
+    saveSelection: async (next: { provider: string; model: string; reasoningEffort?: string }) => {
+      if (options.saveDefault !== undefined) {
+        await options.saveDefault(next)
       }
-    })()
-    return settlement
-  }
-  // Registered BEFORE the boot and RETURNING the real cleanup promise, so the
-  // temp lifecycle AWAITS it.
-  options.life.defer(() => settleAll())
-  fiber = await mountRunner(
-    ctx, options.home, harness,
-    resumeId === undefined ? {} : { sessionId: resumeId },
-    options.config ?? {},
-    options.appExit ?? (() => {}),
-  )
-  const delivered = (harness as unknown as { delivered: Array<{ mode: 'queue' | 'steer'; message: unknown; sessionId: string }> }).delivered ?? []
-  const owned: OwnedTspRunner = {
-    pane,
-    harness: harness as unknown as OwnedTspRunner['harness'],
-    delivered,
-    setAgentStatus: (status) => {
-      const registry = (harness as unknown as {
-        liveAgents?: () => ReadonlyArray<{ status: string }>
-      }).liveAgents
-      for (const agent of registry?.() ?? []) agent.status = status
+      currentDefault = next
     },
-    settle: settleAll,
   }
+  const adapter = new TspHarnessLlmAdapter()
+  const host = await createRemoteApplicationHostFixture(life, 'tsp-boot-', {
+    llmAdapter: adapter,
+    beforeHostRuntime: async (ctx) => {
+      const raw = ctx.get('agentDefaultModel') as Record<PropertyKey, unknown>
+      const dm = (raw[symbols.original] ?? raw) as { currentSelection: unknown; saveSelection: unknown }
+      dm.currentSelection = defaultModelService.currentSelection
+      dm.saveSelection = defaultModelService.saveSelection
+      ctx.llm.registerAdapter(['p'], adapter)
+      if (options.saveDefault !== undefined) {
+        ctx.provide('configEditor', {} as never)
+        const rawLoader = ctx.get('loader' as never) as unknown as Record<PropertyKey, unknown>
+        const loader = (rawLoader[symbols.original] ?? rawLoader) as { entries?: () => Iterable<unknown> }
+        const origEntries = loader.entries?.bind(loader)
+        loader.entries = () => [
+          ...(origEntries === undefined ? [] : [...origEntries()]),
+          { options: { id: 'agent-default-model', name: '@deepseek-ai/dsh-agent-default-model' }, fiber: { state: 2 } },
+        ]
+      }
+    },
+  })
+
+  const listCreatedSessions = (): ReadonlyArray<{ snapshotEvents(): readonly unknown[] }> =>
+    [...host.ctx.sessions.list()] as unknown as ReadonlyArray<{ snapshotEvents(): readonly unknown[] }>
+
+  const aggregate = await createRemoteApplicationRuntime({
+    hostContext: host.ctx,
+    waitForHostPrerequisites: async () => {},
+    ...(options.acceptPrompts === true ? {} : { promptSerializer: testPromptSerializer }),
+    clientUiStartup: {
+      ...(options.resumeId === undefined ? {} : { sessionId: options.resumeId }),
+    },
+  })
+  life.defer(() => aggregate.selected.disposeTransport())
+  await waitUntil('remote client connected', () => aggregate.wire.client.connection.generation.getSnapshot() !== undefined)
   if (options.acceptPrompts === true) {
-    (harness as unknown as { promptAcceptance: { value: boolean } }).promptAcceptance.value = true
+    await aggregate.wire.client.remote.workspace.create({ path: process.cwd() })
   }
-  return owned
+
+  const runnerCtx = host.ctx
+  const exitFn = (): void => { options.appExit?.() }
+  if (runnerCtx.get('appExit') === undefined) runnerCtx.provide('appExit', exitFn)
+  else runnerCtx.set('appExit', exitFn)
+  const startupValue = {
+    sessionId: options.resumeId,
+    shippedPresetRoot: host.workRoot,
+  }
+  if (runnerCtx.get(TUI_STARTUP_SERVICE) === undefined) runnerCtx.provide(TUI_STARTUP_SERVICE, startupValue)
+  else runnerCtx.set(TUI_STARTUP_SERVICE, startupValue)
+
+  const override: RemoteApplicationOverride = {
+    selected: aggregate.selected,
+    presentation: aggregate.presentation,
+    extensionService: aggregate.clientUi.extensionService,
+    inputRecall: createInputMemoryRecall(),
+  }
+
+  const runnerFiber = runnerCtx.plugin(pluginCtx => {
+    applyRunnerWithRuntime(
+      pluginCtx,
+      TuiConfigSchema({ fullscreen: 'off', sessionId: options.resumeId, ...(options.config ?? {}) } as never),
+      override,
+      undefined,
+      launchProof(process.cwd()),
+    )
+  })
+  // Register before the first await. Explicit settlement and the test
+  // lifecycle observe the same disposal, including its failure.
+  let settlement: Promise<void> | undefined
+  const settle = (): Promise<void> => settlement ??= runnerFiber.dispose()
+  life.defer(settle)
+  if (options.beforeMount === undefined) await runnerFiber
+
+  return {
+    pane,
+    harness: {
+      get createdSessions() { return listCreatedSessions() },
+    },
+    settle,
+  }
 }

@@ -15,8 +15,7 @@ import { afterEach, test, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { parseCommand } from '@deepseek-ai/dsh-commands'
 import { createClientCommandRegistry } from '../../src/app/command/client-command-registry.ts'
-import { type TuiCommandRunner } from "../../src/commands.ts"
-import { registerTuiCommandsWithDirectSeams } from "../support/register-tui-commands.ts"
+import { registerTuiCommands, type TuiCommandRunner } from "../../src/commands.ts"
 import { createDiag } from '../../src/runtime/process/diagnostics.ts'
 import { ContextMeasurementCoordinator } from '../../src/domain/status/context-measurement.ts'
 import { sessionStatsFactsOf } from '../../src/domain/status/stats.ts'
@@ -105,15 +104,7 @@ function setupProof(options: ProofOptions): SinkHarness {
   const app = new TuiApp(vt, events, { copySelection: async (text: string) => { copied.push(text); return true } })
   app.start()
   startedApps.add(app)
-  const defs: { name: string; handler?: unknown }[] = []
-  const commands = {
-    register: (definition: { name: string; handler?: unknown }) => { defs.push(definition); return () => {} },
-    list: () => [],
-    find: () => undefined,
-    execute: async () => undefined,
-  }
-  const ctx = new Context()
-  ctx.provide('commands', commands as never)
+    const ctx = new Context()
   ctx.provide('skills', { list: async () => [], get: async () => undefined, find: () => undefined, execute: async () => undefined } as never)
 
   // ── THE OFFICIAL DIRECT AUTHORITY ──────────────────────────────────────
@@ -230,7 +221,6 @@ function setupProof(options: ProofOptions): SinkHarness {
     currentNotificationMode: () => 'unfocused' as const,
     currentNotificationMethod: () => 'auto' as const,
     signal: new AbortController().signal,
-    commandRegistry: commands,
     clientCommands: createClientCommandRegistry(parseCommand),
     recordExtensionError: () => {},
     clearExtensionError: () => {},
@@ -248,12 +238,11 @@ function setupProof(options: ProofOptions): SinkHarness {
     isSessionScopeCurrent: (scope: never) => ownershipCore.isSessionScopeCurrent(scope),
     sessionReader,
     forceContextMeasurementResult: forceResult,
-    backendKind: 'direct' as const,
+    backendKind: 'remote' as const,
     subscribeSessionScopeInvalidation: (listener: () => void) => {
       fireInvalidation = listener
       return () => {}
     },
-    listScopedCommands: () => [],
     displayPreset: () => app.displayPreset(),
     setDisplayPreset: (preset: string) => ({ kind: 'unchanged', preset }),
     refreshStatus: () => {},
@@ -275,11 +264,6 @@ function setupProof(options: ProofOptions): SinkHarness {
       webStartupPreference: {
         read: () => ({ autoStart: false, revision: 1, userOverridden: false }),
         setAutoStart: async (_value: boolean, _revision: number, _generation: object) => ({ kind: 'accepted' as const }),
-      },
-      backendStartupPreference: {
-        read: () => ({ backend: 'direct' as const, revision: 1, userOverridden: false }),
-        readFresh: async () => undefined,
-        setBackend: async (_value: 'direct' | 'daemon', _revision: number, _generation: object) => ({ kind: 'accepted' as const }),
       },
       acpStartupPreference: {
         read: () => ({ autoStart: false, revision: 1, userOverridden: false, generation: ACP_STARTUP_PREFERENCE_GENERATION }),
@@ -323,9 +307,9 @@ function setupProof(options: ProofOptions): SinkHarness {
   const runner = new Proxy(base, {
     get: (target, property) => property in target ? target[property as string] : () => undefined,
   }) as unknown as TuiCommandRunner
-  registerTuiCommandsWithDirectSeams(runner)
+  registerTuiCommands(runner)
   const invoke = (name = 'settings'): unknown => {
-    const definition = defs.find(candidate => candidate.name === name)
+    const definition = runner.clientCommands.get(name)
     assert.ok(definition?.handler !== undefined, `/${name} must be registered`)
     return (definition.handler as (invocation: { rawInput: string }) => unknown)({ rawInput: '' })
   }
@@ -385,7 +369,7 @@ function setupProof(options: ProofOptions): SinkHarness {
   }
 }
 
-test('Direct About copies the captured whole-session statistics and context report', async () => {
+test('About copies the captured whole-session statistics and context report', async () => {
   const h = setupProof({
     session: 'proof-sess-1',
     stats: { turns: 7, llmMs: 91_500, tokens: { input: 1000, output: 200, cacheRead: 300, cacheWrite: 0, cacheHitPct: 23.1 } },

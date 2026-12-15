@@ -109,21 +109,6 @@ test('a non-surface mode ignores the envelope entirely', () => {
   assert.deepEqual(facts, {})
 })
 
-// ── backend source fact (CR-03) ──────────────────────────────────────────
-
-test('decodes a read-only backendSource fact', () => {
-  const envelope = decodeClientLaunchEnvelope(JSON.stringify({
-    version: 1,
-    backendSource: { value: 'daemon', source: 'env' },
-  }))
-  assert.deepEqual(envelope.backendSource, { value: 'daemon', source: 'env' })
-})
-
-test('rejects an illegal backendSource value or source', () => {
-  assert.throws(() => decodeClientLaunchEnvelope(JSON.stringify({ version: 1, backendSource: { value: 'wire-local', source: 'env' } })), /backendSource/u)
-  assert.throws(() => decodeClientLaunchEnvelope(JSON.stringify({ version: 1, backendSource: { value: 'daemon', source: 'bogus' } })), /backendSource/u)
-})
-
 // ── surface failure sanitization (R2-02) ─────────────────────────────────
 
 import {
@@ -162,8 +147,8 @@ test('Host typed recovery commands still use the actual profile and shell-safe q
   assert.ok(quoted.includes(`--profile ${arg} daemon restart`), quoted)
   for (const code of ['B1_PLATFORM_UNSUPPORTED', 'SCOPE_DIRECTORY_UNSAFE'] as const) {
     const line = surfaceStartupFailureLine(new LocalScopeError(code, 'private /home/user/profile'), "team's profile")
-    const selector = process.platform === 'win32' ? "$env:DSH_PI_TUI_BACKEND='direct'; " : 'DSH_PI_TUI_BACKEND=direct '
-    assert.ok(line.includes(code) && line.includes(`To start Direct explicitly: ${selector}dsh --profile ${arg}`), line)
+    assert.ok(line.includes(code) && line.includes(`dsh --profile ${arg} daemon status`), line)
+    assert.ok(!line.includes('DSH_PI_TUI_BACKEND=direct'), line)
     assert.ok(!line.includes('/home/user'), line)
   }
 })

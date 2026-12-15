@@ -14,19 +14,17 @@ import { join } from 'node:path'
 import { testLifecycle } from '../support/temp-lifecycle.ts'
 import { Context } from '@deepseek-ai/cordis'
 import { TuiApp } from '../../src/tui-app.ts'
-import { type TuiCommandRunner, type TuiSettingsLike } from '../../src/commands.ts'
+import { registerTuiCommands, type TuiCommandRunner, type TuiSettingsLike } from '../../src/commands.ts'
 import { COMPACT_FOOTER_LAYOUT } from '../../src/domain/footer/presets.ts'
 import type { FooterLayoutV1 } from '../../src/tui/footer/presentation-types.ts'
 import { FooterCommandRunner } from '../../src/tui/footer/command-runner.ts'
 import { createSettingsRuntime } from '../../src/app/surface/settings-runtime.ts'
 import { serializeTuiSettingsMutation } from '../../src/runtime/config-port.ts'
-import { DirectConfigPort } from '../../src/runtime/direct/config-direct.ts'
-import { DirectCatalogPort } from '../../src/runtime/direct/catalog-direct.ts'
-import { DirectHostFilePort } from '../../src/runtime/direct/host-file-direct.ts'
+import { parseFooterCustomItems } from '../../src/domain/footer/custom-items.ts'
+import { settingsDirectPageConfig } from '../support/settings-direct-page-stubs.ts'
 import { emptyStatusSnapshot } from '../../src/domain/status/types.ts'
 import { VirtualTerminal } from '../support/virtual-terminal.ts'
 import { sessionScopeFacts } from '../support/session-scope-facts.ts'
-import { registerTuiCommandsWithDirectSeams } from '../support/register-tui-commands.ts'
 import { selectSettingsCategory } from '../support/settings-rail.ts'
 import { waitForFrame } from '../support/frame-wait.ts'
 import { unconfiguredPolicyObservation, unconfiguredSessionPolicyPort } from '../support/session-policy-fake.ts'
@@ -91,23 +89,6 @@ function readyConfig(port: TuiCommandRunner['config']): TuiCommandRunner['config
   })
 }
 
-/** A fake commands service capturing registrations. */
-function fakeCommands(): { defs: Array<{ name: string; handler?: unknown }>; service: unknown } {
-  const defs: Array<{ name: string; handler?: unknown }> = []
-  return {
-    defs,
-    service: {
-      register: (def: { name: string; handler?: unknown }): (() => void) => {
-        defs.push(def)
-        return () => {}
-      },
-      list: () => [],
-      find: () => undefined,
-      execute: async () => undefined,
-    },
-  }
-}
-
 type Doc = ReturnType<TuiSettingsLike['get']>
 type PendingWrite = { next: Doc; resolve: () => void; reject: (error: Error) => void }
 
@@ -125,8 +106,6 @@ function mount(initial: Partial<Doc> = {}) {
   })
   app.start()
   startedApps.add(app)
-  const commands = fakeCommands()
-  ctx.provide('commands', commands.service as never)
   let doc: Doc = {
     theme: 'auto', iconStyle: 'emoji', footer: 'default', fullscreen: 'on',
     busyEnter: 'queue', localShellSandbox: 'bypass', homeEndKeys: 'viewport', wheelScrollLines: '1',
@@ -149,7 +128,27 @@ function mount(initial: Partial<Doc> = {}) {
     },
   }
   ctx.provide('settings', { describe: () => [{ ns: 'pi-tui-preferences', value: doc, user: { ...doc, footerCustomItems: userRaw } }] } as never)
-  const config = readyConfig(new DirectConfigPort(ctx as never, undefined, () => undefined))
+  const config = readyConfig(settingsDirectPageConfig({
+    configReadiness: () => 'ready' as const,
+    permissions: { presetNames: () => [], defaultPreset: () => undefined, approvalOverrideOf: () => undefined },
+    footerCustomItems: {
+      get: () => ({
+        ...parseFooterCustomItems(userRaw),
+        userCommandItemActivationIds: new Set<string>(),
+        userCommandItemFallbackActivationIds: new Set<string>(),
+      }),
+      rawForPersistence: () => ({ kind: 'available' as const, value: structuredClone(userRaw) }),
+    },
+    footerCommandTrust: {
+      command: undefined,
+      userFooterMode: doc.footer,
+      userCommandItemActivationIds: new Set<string>(),
+      userCommandItemFallbackActivationIds: new Set<string>(),
+    },
+    web: { available: () => false, read: async () => undefined },
+    subagentLimits: { read: () => ({ kind: 'unavailable' as const, reason: 'unavailable' }) },
+    subagentModelSelection: { read: () => ({ kind: 'unavailable' as const, reason: 'unavailable' }) },
+  }) as never)
   const controller = new AbortController()
   const noop = () => {}
   const runtime = createSettingsRuntime({
@@ -172,10 +171,11 @@ function mount(initial: Partial<Doc> = {}) {
     diag: { warn: () => {}, error: () => {}, info: () => {} } as never,
     get defaultIntentOutcome() { return undefined },
     ...sessionScopeFacts(() => undefined, () => 0),
+    backendKind: 'remote',
     sessionPolicy: unconfiguredSessionPolicyPort(),
     sessionMarkdown: { read: async () => ({ kind: 'unavailable' }) },
     policy: unconfiguredPolicyObservation(),
-    hostShellCompletion: { pathAuthority: 'client', pathLiteralDialect: 'bash', complete: async () => ({ kind: 'ok', candidates: [] }) },
+    hostShellCompletion: { pathLiteralDialect: 'bash', complete: async () => ({ kind: 'ok', candidates: [] }) },
     currentSessionId: undefined,
     ensureSession: async () => {},
     get selected() { return { current: undefined, assembled: undefined, saveSelection: async () => {} } },
@@ -192,10 +192,9 @@ function mount(initial: Partial<Doc> = {}) {
     sessionWriter: { prompt: async () => ({ kind: 'committed' as const, value: undefined }), updateQueue: async () => ({ kind: 'committed' as const, value: undefined }), cancel: async () => ({ kind: 'committed' as const, value: undefined }), rename: async (_sessionId: string, title: string) => ({ kind: 'committed' as const, value: { title } }), refreshTitle: async () => ({ kind: 'ok' as const, title: undefined }) },
 
     interaction: { questions: { subscribe: () => undefined,  onRequest: () => true, snapshot: () => undefined, claimTimedWait: async () => undefined, answerContinued: async () => 'not-continued' as const }, onApprovalRequest: () => {} },
-    catalog: new DirectCatalogPort(ctx as never, () => undefined),
+    catalog: { models: { available: () => false }, presets: { available: () => false }, skills: { list: async () => ({ skills: [], complete: true }) } } as never,
     config,
-    hostFile: new DirectHostFilePort(() => undefined),
-    commandRegistry: ctx.get('commands') as never,
+    hostFile: { listReferences: async () => ({ kind: 'unavailable' as const, reason: 'no workspace' }), resolveReference: async () => ({ kind: 'unavailable' as const, reason: 'no workspace' }), canonicalizeMentions: async (_scope: unknown, text: string) => text },
     clientCommands: createClientCommandRegistry(parseCommand),
     cwd: '/ws',
     sessionCwd: () => '/ws',
@@ -203,7 +202,7 @@ function mount(initial: Partial<Doc> = {}) {
     copyToClipboard: async () => true,
     imageLimits: () => undefined,
     insertIntoEditor: () => {},
-    prepareDraftMessage: async (text) => ({ role: 'user', id: `u:${text}`, content: [{ type: 'text', text }], source: { kind: 'user' } }) as never,
+    prepareTransportMessage: async (text: string) => ({ role: 'user', id: `u:${text}`, content: [{ type: 'text', text }], source: { kind: 'user' } }),
     signal: controller.signal,
     switchSession: async () => undefined,
     transitionTo: async <T>(steps: { prepare?: () => Promise<void> | void; create: () => Promise<T> }) => {
@@ -220,7 +219,7 @@ function mount(initial: Partial<Doc> = {}) {
     reconcileDefaultIntent: () => {},
     sessionBlank: () => undefined,
     refreshStatus: () => {},
-    progressUpdatesState: { mode: 'milestones' }, responseStyleState: { style: 'default' }, gitAttributionState: { mode: 'off' }, displayPreset: () => 'full' as const, setDisplayPreset: () => ({ kind: 'unchanged' as const, preset: 'full' as const }),
+    displayPreset: () => 'full' as const, setDisplayPreset: () => ({ kind: 'unchanged' as const, preset: 'full' as const }),
     setNotificationMode: () => {}, currentNotificationMode: () => 'unfocused', currentNotificationMethod: () => 'auto',
     setTerminalProgressMode: () => {}, setNotificationMethod: () => {},
     updateWelcomeCard: () => {},
@@ -237,9 +236,9 @@ function mount(initial: Partial<Doc> = {}) {
     exit: () => {},
     applyFooterSettings: runtime.applyFooterSettings,
   }
-  registerTuiCommandsWithDirectSeams(runner)
+  registerTuiCommands(runner)
   const invoke = async (name: string) => {
-    const handler = commands.defs.find(entry => entry.name === name)?.handler
+    const handler = runner.clientCommands.get(name)?.handler
     assert.ok(handler !== undefined, `missing command ${name}`)
     const result = await (handler as (invocation: { rawInput: string }) => Promise<unknown>)({ rawInput: '' })
     assert.deepEqual(result, { kind: 'success' })
@@ -456,7 +455,7 @@ test('overlapping footer saves and a mode change serialize at the live USER read
 
 test('the Footer mode row reports a rejected write without applying, and retry persists its restart fallback', async () => {
   const h = mount()
-  h.failWrites(new Error('write failed'))
+  h.failWrites(Object.assign(new Error('write failed'), { code: 'settings/conflict' }))
   await h.invoke('settings')
   await h.vt.waitForRender()
   await selectSettingsCategory(h.vt, 'Appearance')
@@ -535,7 +534,7 @@ test('command draft preview, discard and failed save never admit execution; only
   assert.equal(existsSync(marker), false)
   await h.leaveWorkspace()
   await createDraft()
-  h.failWrites(new Error('write failed'))
+  h.failWrites(Object.assign(new Error('write failed'), { code: 'settings/conflict' }))
   await h.input('\x1b')
   await h.input('s')
   await vi.waitFor(() => assert.ok(h.notify.mock.calls.some(([message]) => message.includes('footer layout save failed'))))

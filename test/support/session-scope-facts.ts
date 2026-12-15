@@ -34,12 +34,10 @@ import {
   type SessionOwnerRef,
 } from '../../src/app/session/subject.ts'
 import { SupersededReadError } from '../../src/runtime/read-error.ts'
-import type { SkillDefinitionResult } from '../../src/runtime/catalog-port.ts'
 import type { PermissionPresetOutcome, PermissionPresetResult } from '../../src/commands.ts'
 import type { HumanSkillCatalog } from '../../src/domain/catalog/skill.ts'
 import type { CatalogRefreshOutcome, CatalogRefreshSource } from '../../src/app/command/catalog-refresh.ts'
 import { computeStats, type SessionStats } from '../../src/domain/status/stats.ts'
-import type { SurfaceCommandSummary } from '../../src/domain/catalog/surface.ts'
 import type { SessionWorkspaceFactsPort } from '../../src/runtime/session-workspace-facts-port.ts'
 import type { HostDirectoryBrowsePort } from '../../src/runtime/host-directory-browse-port.ts'
 import type { SessionPolicySetOutcome } from '../../src/runtime/session-policy-port.ts'
@@ -57,9 +55,6 @@ export interface SessionScopeFacts {
   captureLiveSessionScope(): LiveSessionScope | undefined
   isSessionScopeCurrent(scope: SessionScope): boolean
   requireLiveSessionScope(): Promise<LiveSessionScope>
-  listScopedCommands(): readonly SurfaceCommandSummary[]
-  resolveScopedSkill(scope: LiveSessionScope, name: string): Promise<SkillDefinitionResult>
-  hostLoadsSkillBody(scope: LiveSessionScope): boolean
   listScopedSkills(scope: LiveSessionScope, signal?: AbortSignal): Promise<HumanSkillCatalog | undefined>
   currentSessionActivity(scope: LiveSessionScope): { readonly running: boolean }
   currentSessionRouting(scope: LiveSessionScope): {
@@ -99,10 +94,8 @@ export interface ScopedPermissionSource {
   applyPermissionPreset(scope: LiveSessionScope): Promise<PermissionPresetOutcome>
 }
 
-/** The skill catalog capability the scope-bound skill facades read through. */
+/** The skill catalog capability the scope-bound skill catalog facade reads through. */
 export interface ScopedSkillSource {
-  resolveSkill(sessionId: string, name: string): Promise<SkillDefinitionResult>
-  hostLoadsSkillBody(sessionId: string): boolean
   listHumanSkills(sessionId: string, signal?: AbortSignal): Promise<HumanSkillCatalog | undefined>
 }
 
@@ -166,24 +159,9 @@ export function sessionScopeFacts(
       if (scope === undefined) throw new Error('session could not be created')
       return scope
     },
-    // The generic scoped view is empty; a suite that asserts scoped-command
-    // collisions overrides this from its own commands registry.
-    listScopedCommands: () => [],
-    // The skill catalog reads mirror the production validate-before-dispatch /
-    // re-validate-after-await shape; they delegate to the stub's real catalog
-    // port when one is wired, and fail closed otherwise.
-    resolveScopedSkill: async (scope, name) => {
-      agentForLiveScope(scope)
-      const resolved = skills === undefined ? { kind: 'unknown' as const } : await skills.resolveSkill(scope.sessionId, name)
-      if (!scopeAuthority.isCurrent(scope)) {
-        throw new SupersededReadError('the session changed while loading the skill')
-      }
-      return resolved
-    },
-    hostLoadsSkillBody: (scope) => {
-      agentForLiveScope(scope)
-      return skills === undefined ? false : skills.hostLoadsSkillBody(scope.sessionId)
-    },
+    // The skill catalog read mirrors the production validate-before-dispatch /
+    // re-validate-after-await shape; it delegates to the stub's real catalog
+    // port when one is wired, and fails closed otherwise.
     listScopedSkills: async (scope, signal) => {
       agentForLiveScope(scope)
       const catalog = skills === undefined ? undefined : await skills.listHumanSkills(scope.sessionId, signal)

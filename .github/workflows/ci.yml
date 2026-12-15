@@ -292,7 +292,7 @@ jobs:
   #   - typecheck:bundle
   #   - test:product (sharded)
   #   - the lifecycle-free candidate pack
-  #   - the eight packed-artifact smokes
+  #   - the packed-artifact smokes
   #
   # So this job only checks the remaining source contracts, plus the
   # development-tooling suite (dev-environment, DSH distribution gates) that
@@ -383,31 +383,6 @@ jobs:
       - name: Remote Session read fixture smoke
         if: env.DSH_MODE == 'source'
         run: pnpm smoke:remote-session-read
-
-      - name: Remote Session read parity smoke
-        if: env.DSH_MODE == 'source'
-        timeout-minutes: 2
-        run: pnpm smoke:remote-session-read-parity
-
-      - name: Remote surface authority parity smoke
-        if: env.DSH_MODE == 'source'
-        timeout-minutes: 2
-        run: pnpm smoke:remote-surface-authority-parity
-
-      - name: Remote task read parity smoke
-        if: env.DSH_MODE == 'source'
-        timeout-minutes: 2
-        run: pnpm smoke:remote-task-read-parity
-
-      - name: Remote presentation parity smoke
-        if: env.DSH_MODE == 'source'
-        timeout-minutes: 2
-        run: pnpm smoke:remote-presentation-parity
-
-      - name: Fork/rewind parity smoke
-        if: env.DSH_MODE == 'source'
-        timeout-minutes: 2
-        run: pnpm smoke:remote-fork-rewind-parity
 
       # The tmux terminal-tooling suite. The lane was historically named
       # `test:docs`, but it never tested `docs/**`: it proves the tmux
@@ -987,10 +962,10 @@ jobs:
           echo "CANDIDATE=${TARBALLS[0]}" >> "$GITHUB_ENV"
           echo "the candidate is the produced tarball ($ACTUAL)"
 
-      # The eight packed-artifact smokes, in their fixed order, through the one
+      # The packed-artifact smokes, in their fixed order, through the one
       # runner. It receives the explicit path of the one candidate; a failing
       # smoke stops the run and therefore the job.
-      - name: Run the eight packed-artifact smokes
+      - name: Run the packed-artifact smokes
         run: pnpm smoke:release -- "$CANDIDATE"
 
       - name: Source leak gate
@@ -1008,16 +983,12 @@ jobs:
             node scripts/dsh-source-leak-gate.mjs "$CANDIDATE"
           fi
 
-      - name: TUI startup strictness handshake
-        if: env.DSH_MODE == 'npm'
-        run: pnpm smoke:startup-strictness -- "$CANDIDATE"
-
       # A step that does not apply must SAY so. A silent skip in a
       # qualification is indistinguishable from a gate that ran and passed.
-      - name: Record the npm-only smoke on a source run
+      - name: Record npm-only Split qualification on a source run
         if: env.DSH_MODE == 'source'
         run: |
-          echo 'NOT_APPLICABLE: the startup strictness smoke is npm-only; the Host/Client split-process job is also npm-only and is skipped in this mode; Source Mode is qualified by its own lanes'
+          echo 'NOT_APPLICABLE: the Host/Client split-process job is npm-only and is skipped in this mode; Source Mode is qualified by its own lanes'
 
       # The digest is checked AGAIN, after the smokes, against the value the
       # pack job recorded: a candidate replaced between the smokes and the

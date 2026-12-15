@@ -11,7 +11,6 @@ import type { RemoteConnectionGenerationSource } from './session-reader-remote.t
 
 /** One read-only completion call through the same authenticated Host namespace as Shell execution. */
 export class RemoteHostShellCompletionPort implements HostShellCompletionPort {
-  readonly pathAuthority = 'host' as const
   /** The literal-path grammar of the AUTHENTICATED Host shell, projected from
    *  the Host identity by the split-Client composition. No default is derived
    *  from the Client OS; an in-process POSIX qualification caller that omits

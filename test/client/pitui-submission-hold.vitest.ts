@@ -641,9 +641,11 @@ test('PR2/RFL008: a replacement editor cannot mutate the held document', async (
   }
 })
 
-test('Direct stopped acceptance and refusal settle the document and recall once on restart', async () => {
+test('stopped acceptance and refusal settle the document and process recall once on restart', async () => {
   const vt = new VirtualTerminal(100, 24)
-  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} })
+  const recall = createInputMemoryRecall()
+  recall.bindScope({ carrier: { connection: {}, binding: {} }, sessionId: 'stopped-settlement' })
+  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, { inputRecall: recall })
   app.start()
   startedApps.add(app)
   try {

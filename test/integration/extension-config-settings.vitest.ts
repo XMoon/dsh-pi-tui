@@ -23,7 +23,6 @@ import { createRemoteClientRuntime } from '../support/m3-inprocess/client-runtim
 import { createRemoteHostRuntime } from '../support/m3-inprocess/host-runtime.ts'
 import { createRemoteBackendRuntime } from '../../src/app/remote/runtime.ts'
 import { RemoteConfigPort } from '../../src/runtime/remote/config-remote.ts'
-import { DirectConfigPort } from '../../src/runtime/direct/config-direct.ts'
 import {
   createRemoteApplicationHostFixture,
   testPromptSerializer,
@@ -321,41 +320,6 @@ test('Direct and Remote persisted choices use official SettingsForms and preserv
   assert.equal(afterReset.user, 'alpha', 'the USER label is literally the materialized inherited value')
   assert.equal(afterReset.overriddenDisplay, 'No')
   assert.equal(afterReset.candidateId, 'inherit', 'the authoritative effective fact selects the Reset candidate')
-
-  const direct = new DirectConfigPort(host.ctx, undefined, () => undefined).extensionConfigs
-  const directOpened = readPersistedSetting(record, PACKAGE_A, direct)
-  assert.equal(directOpened.mode, 'ready')
-  assert.equal(directOpened.effective, 'alpha')
-  assert.deepEqual(await commitPersistedSetting(record, owner, 'omega', direct,
-    directOpened.revision, directOpened.generation), { outcome: 'verified' })
-  assert.deepEqual(plane.userConfig(NS_A), { data: { label: 'omega', limit: 4 } })
-  const directSaved = readPersistedSetting(record, PACKAGE_A, direct)
-  assert.equal(directSaved.mode, 'ready')
-  assert.equal(directSaved.effective, 'omega')
-  assert.equal(directSaved.userFieldPresent, true)
-  const b = direct.read(PACKAGE_B)
-  assert.equal(b.kind, 'ready')
-  assert.deepEqual(b.effective, { label: 'bravo', limit: 7 })
-  assert.equal(b.userDataPresent, false)
-  assert.equal(plane.userConfig(NS_B), undefined)
-  assert.deepEqual(await direct.mutate(PACKAGE_B, [{ op: 'set', path: ['limit'], value: 11 }], b.revision, b.generation), { kind: 'accepted' })
-  assert.deepEqual(plane.userConfig(NS_B), { data: { label: 'bravo', limit: 11 } })
-  assert.equal(readPersistedSetting(record, PACKAGE_A, direct).mode, 'ready')
-  const stale = await commitPersistedSetting(record, owner, 'inherit', direct,
-    directOpened.revision, directOpened.generation)
-  assert.equal(stale.outcome, 'not-saved')
-  assert.match(stale.reason ?? '', /Host Config changed/u)
-  assert.deepEqual(await commitPersistedSetting(record, owner, 'inherit', direct,
-    directSaved.revision, directSaved.generation), { outcome: 'verified' })
-  await config.extensionConfigs.refresh()
-  const verified = readPersistedSetting(record, PACKAGE_A, config.extensionConfigs)
-  assert.equal(verified.mode, 'ready')
-  assert.equal(verified.effective, 'alpha')
-  assert.equal(verified.user, 'alpha')
-  assert.equal(verified.candidateId, 'inherit')
-  assert.deepEqual(plane.userConfig(NS_A), { data: { label: 'alpha', limit: 4 } })
-  assert.deepEqual(plane.userConfig(NS_B), { data: { label: 'bravo', limit: 11 } })
-
 })
 
 test('a signed-zero choice survives the real generated Remote JSON path and reads as current/verified', async t => {

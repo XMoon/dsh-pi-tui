@@ -87,12 +87,10 @@ test('loadSkill uses the captured scope for every session-scoped operation', () 
   // Every catalog interaction goes through a SCOPE-BOUND facade: the captured
   // scope is never downgraded to a bare sessionId handed to a current-owner
   // resolver.
-  assert.ok(body.includes('runner.resolveScopedSkill(scope, name)'),
-    'the skill definition read is scope-bound')
-  assert.ok(body.includes('runner.hostLoadsSkillBody(scope)'),
-    'the Host skill-pre-step probe is scope-bound')
   assert.equal(body.includes('catalog.skills.'), false,
     'loadSkill must not reach into the raw catalog port with a bare session id')
+  assert.ok(body.includes('runner.isSessionScopeCurrent(scope)'),
+    'the skill path must re-validate the captured scope after every await')
   assert.ok(body.includes('withWriter(scope,'), 'the writer section uses the captured scope')
   assert.ok(body.includes('sessionWriter.prompt(scope.sessionId,'), 'the prompt writes use the scope id')
   // The prompt admission rides the SAME captured scope; its provider reads the
@@ -105,51 +103,14 @@ test('loadSkill uses the captured scope for every session-scoped operation', () 
 })
 
 
-test('scope-bound Direct reads resolve the exact attachment at the composition boundary', () => {
-  // Across the boundary, the runner's Direct-fact surface hooks resolve the
-  // EXACT attachment (`attachmentForSession`) in the same synchronous step the
-  // fence proved current — only the display scoped-command read may consult the
-  // raw current attachment.
-  // A5b-3: the binding itself is command-owned, so this span reads the owner;
-  // only the Host-session seams it needs stayed in the composition root.
+test('command runtime binding never resolves a raw Direct current attachment', () => {
   const surfaceAt = commandSurfaceSource.indexOf('const attachRuntime = (): void => {')
   assert.ok(surfaceAt > 0, 'the command-owned runtime binding was not found')
   const surfaceEnd = commandSurfaceSource.indexOf('buildRunner(runtime)', surfaceAt)
   assert.ok(surfaceEnd > surfaceAt, 'the command runtime surface span was not found')
   const surfaceBody = commandSurfaceSource.slice(surfaceAt, surfaceEnd)
-  assert.equal(count(surfaceBody, 'attachmentForSession('), 4,
-    'every Direct-fact surface hook must resolve the exact fenced attachment')
   assert.equal(count(surfaceBody, 'deps.liveAgent()'), 0,
-    'the binding must never resolve the raw current attachment (it goes through the fenced helper)')
-  // The ONE raw current-attachment read stays the display scoped-command list,
-  // now among the injected composition-root seams.
-  const seamsAt = indexSource.indexOf('      // A5b-3: the narrow Direct seams')
-  assert.ok(seamsAt > 0, 'the injected Direct seams were not found')
-  const seamsEnd = indexSource.indexOf('\n      surfaceCatalogContext:', seamsAt)
-  const seamsBody = indexSource.slice(seamsAt, seamsEnd)
-  // PR4 §3.3/§12.4 relocated the Direct stats / last-assistant reads into the
-  // branch-shared helpers; TS2 §8 then moved those helpers (and their two
-  // session-log reads) into `src/app/bootstrap/presentation-bridge.ts`. The
-  // invariant is "every Direct session-log read resolves the EXACT fenced
-  // attachment": the composition zone provides the fenced session accessor
-  // exactly ONCE, and the helper performs both reads through that injected
-  // accessor and nothing else.
-  const bridgeSource = readFileSync(new URL('../../src/app/bootstrap/presentation-bridge.ts', import.meta.url), 'utf8')
-  assert.equal(
-    count(indexSource, 'directSessionFor: (sessionId) => command.attachmentForSession(sessionId).session,'),
-    1,
-    'the composition zone must provide the exact fenced attachment exactly once',
-  )
-  assert.equal(count(indexSource, 'command.attachmentForSession('), 1,
-    'the Direct session-log reads must resolve the exact fenced attachment')
-  assert.equal(count(bridgeSource, 'directSessionFor('), 2,
-    'both Direct session-log reads (the stats fold and the last-assistant read) go through the injected fenced accessor')
-  assert.equal(count(bridgeSource, 'deps.'), 0,
-    'the bridge reads only its injected dependencies, never a raw current attachment')
-  assert.equal(count(seamsBody, 'deps.liveAgent()'), 0,
-    'the seams never resolve the raw current attachment')
-  assert.equal(count(seamsBody, 'commands.list(agentNow())'), 1,
-    'only listScopedCommands may read the raw current attachment (a display read)')
+    'the binding must never resolve a raw current attachment')
 })
 
 test('scope-bound WRITES refuse a stale scope BEFORE dispatching its sessionId', () => {

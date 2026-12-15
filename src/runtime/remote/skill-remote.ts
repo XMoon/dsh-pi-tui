@@ -22,7 +22,7 @@ import { remoteFailureMessage } from './write-failure.ts'
 import { SupersededReadError } from '../read-error.ts'
 import type { RemoteStreamHandle } from '@deepseek-ai/dsh-typert-protocol'
 import type { HumanSkillCatalog, HumanSkillSummary } from '../../domain/catalog/skill.ts'
-import type { SkillCatalogCapability, SkillDefinitionResult, StandingSkillLocation, StandingSkillRead } from '../catalog-port.ts'
+import type { SkillCatalogCapability, StandingSkillLocation, StandingSkillRead } from '../catalog-port.ts'
 import {
   parsePiTuiSkillsInvalidationFrame,
   type PiTuiSkillsInvalidationFrame,
@@ -186,20 +186,6 @@ export class RemoteSkillCatalog implements SkillCatalogCapability {
       if (summary !== undefined) skills.push(summary)
     }
     return { skills, complete: true }
-  }
-
-  async resolveSkill(_sessionId: string, _name: string): Promise<SkillDefinitionResult> {
-    // No Client skill-body read exists on the wire (no `skills/read`):
-    // unavailable, never a local SKILL.md load.
-    return { kind: 'unavailable' }
-  }
-
-  hostLoadsSkillBody(_sessionId: string): boolean {
-    // A composition-owned invariant, not a wire probe: the supported M3
-    // Host compositions mount the Host pre-step skill loader, so human skill
-    // gestures stay literal and the HOST performs body injection. M5
-    // external attach must re-evaluate this assumption, not inherit it.
-    return true
   }
 
   onSkillsChange(listener: () => void, onError: (error: unknown) => void): () => void {

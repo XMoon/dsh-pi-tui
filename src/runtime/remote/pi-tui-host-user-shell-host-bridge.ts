@@ -1,8 +1,7 @@
 /**
  * The ONE Host path completion bridge: it resolves the user's literal path
  * token through the neutral domain algebra and enumerates the HOST filesystem.
- * It is shared by the split Host and the Direct Windows Host adapter; despite
- * living beside the Remote Host feature modules it imports no Remote
+ * Despite living beside the Remote Host feature modules it imports no Remote
  * composition, transport or Client capability.
  * @module @xmoon76/dsh-pi-tui/runtime/remote/pi-tui-host-user-shell-host-bridge
  */
@@ -15,8 +14,8 @@ import {
 } from '../../domain/file-completion/discovery-policy.ts'
 import {
   hostPathQueryEnvironment,
-  DirectHostDiscoveryDriver,
-} from '../direct/file-completion/host-discovery.ts'
+  HostDiscoveryDriver,
+} from './file-completion/host-discovery.ts'
 import {
   reattachDisplayBase,
   resolvePathQuery,
@@ -51,7 +50,7 @@ export function createHostShellPathCompletionBridge(options: {
   readonly driver?: LocalDiscoveryDriver
   readonly environment?: PathQueryEnvironment
 } = {}): HostShellPathCompletionBridge {
-  const driver = options.driver ?? new DirectHostDiscoveryDriver()
+  const driver = options.driver ?? new HostDiscoveryDriver()
   const environment = options.environment ?? hostPathQueryEnvironment()
   return {
     async complete(cwd, prefix, signal) {

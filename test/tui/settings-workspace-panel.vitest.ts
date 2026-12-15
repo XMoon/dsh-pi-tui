@@ -65,8 +65,8 @@ const SNAPSHOT: SettingsWorkspaceSnapshot = {
       label: 'Icon style',
       summary: 'symbols',
       value: 'symbols',
-      scope: 'Client runtime · optional TUI preference persistence',
-      freshness: 'runtime',
+      scope: 'Host profile preference · read on eligible prompt assembly',
+      freshness: 'ready',
       description: 'glyph vocabulary',
       edit: {
         field: 'icon-style',
@@ -177,14 +177,15 @@ const SNAPSHOT: SettingsWorkspaceSnapshot = {
       label: 'Progress updates',
       summary: 'milestones',
       value: 'milestones',
-      scope: 'Client runtime · optional TUI preference persistence',
-      freshness: 'runtime',
+      scope: 'Host profile preference · read on eligible prompt assembly',
+      freshness: 'ready',
       description: 'mid-turn update cadence',
       edit: {
         field: 'progress-updates',
-        primary: 'runtime',
-        runtime: 'milestones',
-        persisted: 'not set',
+        primary: 'persisted',
+        runtime: 'Host reads this preference on eligible prompt assembly',
+        persisted: 'milestones',
+        retryable: false,
         options: [
           { value: 'off', label: 'off', available: true, current: false },
           { value: 'milestones', label: 'milestones', available: true, current: true },
@@ -198,14 +199,15 @@ const SNAPSHOT: SettingsWorkspaceSnapshot = {
       label: 'Response style',
       summary: 'default',
       value: 'default',
-      scope: 'Client runtime · optional TUI preference persistence',
-      freshness: 'runtime',
+      scope: 'Host profile preference · read on eligible prompt assembly',
+      freshness: 'ready',
       description: 'visible-answer density',
       edit: {
         field: 'response-style',
-        primary: 'runtime',
-        runtime: 'default',
+        primary: 'persisted',
+        runtime: 'Host reads this preference on eligible prompt assembly',
         persisted: 'default',
+        retryable: false,
         options: [
           { value: 'default', label: 'default', available: true, current: true },
           { value: 'concise', label: 'concise', available: true, current: false },
@@ -244,9 +246,10 @@ const SNAPSHOT: SettingsWorkspaceSnapshot = {
       description: 'Git trailer prompt guidance',
       edit: {
         field: 'git-attribution',
-        primary: 'runtime',
-        runtime: 'off',
+        primary: 'persisted',
+        runtime: 'Host reads this preference on eligible prompt assembly',
         persisted: 'off',
+        retryable: false,
         options: [
           { value: 'off', label: 'off', available: true, current: true },
           { value: 'product', label: 'product', available: true, current: false },
@@ -1336,12 +1339,12 @@ test('a pending legacy write never advertises the direct rail Tab until it settl
 test('a same-epoch publication is not copyable until the frame paints it', () => {
   const copied: string[] = []
   const loading: AboutStatusView = {
-    runtime: { tui: '0.5.3', dsh: 'test', backend: 'direct' },
+    runtime: { tui: '0.5.3', dsh: 'test', backend: 'remote' },
     session: { kind: 'loading', sessionId: 'sess-repaint' },
     epoch: 7,
   }
   const ready: AboutStatusView = {
-    runtime: { tui: '0.5.3', dsh: 'test', backend: 'direct' },
+    runtime: { tui: '0.5.3', dsh: 'test', backend: 'remote' },
     session: {
       kind: 'ready',
       sessionId: 'sess-repaint',
@@ -1485,7 +1488,7 @@ test('Legacy rows never copy: no badge, no hint, no c/C clipboard at any level o
 // ── PR3: About keeps keyboard c / C with the ONE body Copy All badge ──────
 test('About: a visible selected fact copies with c, never from a per-fact badge; rail focus keeps only Shift+C', () => {
   const view: AboutStatusView = {
-    runtime: { tui: '0.5.3', dsh: 'test', backend: 'direct' },
+    runtime: { tui: '0.5.3', dsh: 'test', backend: 'remote' },
     session: { kind: 'ready', sessionId: 'sess-pr3', title: 'pr3 proof', cwd: '/ws', context: 'fresh' },
     epoch: 5,
   }
@@ -1531,7 +1534,7 @@ test('About: a visible selected fact copies with c, never from a per-fact badge;
 
 test('About: a fact scrolled out of the viewport is not copyable until it is painted again', () => {
   const view: AboutStatusView = {
-    runtime: { tui: '0.5.3', dsh: 'test', backend: 'direct' },
+    runtime: { tui: '0.5.3', dsh: 'test', backend: 'remote' },
     session: {
       kind: 'ready',
       sessionId: 'sess-scroll',
@@ -1591,7 +1594,7 @@ test('About: a fact scrolled out of the viewport is not copyable until it is pai
 test('Enter refreshes only the selected Refresh action, never an ordinary fact', () => {
   let refreshes = 0
   const view: AboutStatusView = {
-    runtime: { tui: '0.5.3', dsh: 'test', backend: 'direct' },
+    runtime: { tui: '0.5.3', dsh: 'test', backend: 'remote' },
     session: { kind: 'ready', sessionId: 'sess-action', title: 'action proof', cwd: '/ws', context: 'fresh' },
     epoch: 3,
   }
@@ -1624,7 +1627,7 @@ test('every fact paints without a Copy badge and has no hit target; keyboard c c
   for (const title of ['x'.repeat(31), '路径'.repeat(16)]) {
     const copied: string[] = []
     const view: AboutStatusView = {
-      runtime: { tui: '0.5.3', dsh: 'test', backend: 'direct' },
+      runtime: { tui: '0.5.3', dsh: 'test', backend: 'remote' },
       session: { kind: 'ready', sessionId: 'sess-long', title, cwd: '/ws', context: 'fresh' },
       epoch: 2,
     }
@@ -1663,7 +1666,7 @@ test('every fact paints without a Copy badge and has no hit target; keyboard c c
 test('End copies the final Status row of a degraded view, not the Projection row', () => {
   const copied: string[] = []
   const view: AboutStatusView = {
-    runtime: { tui: '0.5.3', dsh: 'test', backend: 'direct' },
+    runtime: { tui: '0.5.3', dsh: 'test', backend: 'remote' },
     session: {
       kind: 'unavailable',
       sessionId: 'sess-degraded',
@@ -1690,7 +1693,7 @@ test('End copies the final Status row of a degraded view, not the Projection row
 test('a loading hostile Session ID copies through the same control guard', () => {
   const copied: string[] = []
   const view: AboutStatusView = {
-    runtime: { tui: '0.5.3', dsh: 'test', backend: 'direct' },
+    runtime: { tui: '0.5.3', dsh: 'test', backend: 'remote' },
     session: { kind: 'loading', sessionId: 'sess\u001b]52;c;pw\u0007-id' },
     epoch: 1,
   }
@@ -1711,7 +1714,7 @@ test('a loading hostile Session ID copies through the same control guard', () =>
 test('controls in a title never reach either About copy path', () => {
   const copied: string[] = []
   const view: AboutStatusView = {
-    runtime: { tui: '0.5.3', dsh: 'test', backend: 'direct' },
+    runtime: { tui: '0.5.3', dsh: 'test', backend: 'remote' },
     session: {
       kind: 'ready',
       sessionId: 'sess-c1',
@@ -1742,7 +1745,7 @@ test('controls in a title never reach either About copy path', () => {
 test('a newline/tab title cannot forge a Copy All report line', () => {
   const copied: string[] = []
   const view: AboutStatusView = {
-    runtime: { tui: '0.5.3', dsh: 'test', backend: 'direct' },
+    runtime: { tui: '0.5.3', dsh: 'test', backend: 'remote' },
     session: {
       kind: 'ready',
       sessionId: 'sess-lines',
@@ -1779,7 +1782,7 @@ test('a newline/tab title cannot forge a Copy All report line', () => {
 test('a generic ESC intermediate/final sequence is dropped whole in both copy paths', () => {
   const copied: string[] = []
   const view: AboutStatusView = {
-    runtime: { tui: '0.5.3', dsh: 'test', backend: 'direct' },
+    runtime: { tui: '0.5.3', dsh: 'test', backend: 'remote' },
     session: {
       kind: 'ready',
       sessionId: 'sess-esc',
@@ -1812,7 +1815,7 @@ test('invalid ESC/C1 CSI bytes keep the ordinary character in paint and copy', (
   for (const title of ['pre\u001b[鲸-post', 'pre\u009b鲸-post']) {
     const copied: string[] = []
     const view: AboutStatusView = {
-      runtime: { tui: '0.5.3', dsh: 'test', backend: 'direct' },
+      runtime: { tui: '0.5.3', dsh: 'test', backend: 'remote' },
       session: { kind: 'ready', sessionId: 'sess-csi', title, cwd: '/ws', context: 'fresh' },
       epoch: 1,
     }
@@ -1838,7 +1841,7 @@ test('invalid ESC/C1 CSI bytes keep the ordinary character in paint and copy', (
 
 test('the region hints never crowd the About copy/refresh verbs out of a tight bar', () => {
   const view: AboutStatusView = {
-    runtime: { tui: '0.5.3', dsh: 'test', backend: 'direct' },
+    runtime: { tui: '0.5.3', dsh: 'test', backend: 'remote' },
     session: { kind: 'ready', sessionId: 'sess-bar', title: 'bar proof', cwd: '/ws', context: 'fresh' },
     epoch: 9,
   }
@@ -2092,7 +2095,7 @@ test('below the body floor the content focus forwards only Esc, never a hidden p
   // never reaches its owner below the body floor.
   let refreshes = 0
   const view: AboutStatusView = {
-    runtime: { tui: '0.5.3', dsh: 'test', backend: 'direct' },
+    runtime: { tui: '0.5.3', dsh: 'test', backend: 'remote' },
     session: { kind: 'ready', sessionId: 'sess-floor', title: 'floor proof', cwd: '/ws', context: 'fresh' },
     epoch: 4,
   }
@@ -2783,12 +2786,12 @@ test('the confirm request carries the chosen candidate identity', () => {
   assert.equal(h.commits(), 1)
   assert.deepEqual(h.committed, [{ field: 'progress-updates', value: 'frequent' }],
     'the exact raw candidate identity is sent, with no revision fence on a document-shaped row')
-  // A refusal is reported, and the row keeps the explicit retry affordance.
+  // A refusal is reported without offering to replay the previous intent.
   h.settlements[0]!({ outcome: 'not-saved', reason: 'the document write was refused' })
   const refused = plain(h)
   assert.match(refused, /Not saved · the document write was/u, 'the real refusal reason is painted')
   assert.match(refused, /refused/u)
-  assert.match(refused, /Retry save/u, 'the refused row offers the explicit retry')
+  assert.doesNotMatch(refused, /Retry save/u, 'a fresh confirmation is required')
   assert.equal(h.commits(), 1, 'painting the settlement dispatches nothing')
 })
 
@@ -2803,9 +2806,8 @@ test('the runtime-only rows state that no document holds them', () => {
   const persisted = setup({ columns: 120, rows: 40 })
   plain(persisted)
   walkToConversationRow(persisted, 'Progress updates')
-  assert.match(plain(persisted), /Persisted\s+not set/u, 'a persisted document row names its stored fact')
-  // The primary fact of a document-shaped row IS its live runtime value.
-  assert.match(plain(persisted), /Value\s+milestones/u, 'the row value stays the live runtime fact')
+  assert.match(plain(persisted), /Value\s+milestones/u, 'the primary value is the stored preference')
+  assert.match(plain(persisted), /Host reads this preference/u, 'the runtime note names the Host consumer')
 })
 
 test('an app-driven fact reread that discovers an empty directory recovers before it paints', () => {
@@ -4350,6 +4352,8 @@ test('any non-zero wheel on the bar revokes a painted open press (positive and c
 // the REAL last-painted bar target through `onCellPress`/`onCellClick` and prove
 // the painted word, the keyboard sink and the row-click boundary agree.
 
+const FORWARD_ACTION_GENERATION: object = {}
+
 /** The Host rows the forward-action cases need: writable Backend, then the two
  *  specialist navigation rows the composition really paints. */
 function forwardActionSnapshot(options: { readonly webUiAvailable?: boolean } = {}): SettingsWorkspaceSnapshot {
@@ -4358,23 +4362,24 @@ function forwardActionSnapshot(options: { readonly webUiAvailable?: boolean } = 
     rows: [
       ...SNAPSHOT.rows,
       {
-        id: 'startup-backend',
+        id: 'session-log-upload',
         category: 'general',
-        label: 'Backend',
-        summary: 'Direct (default)',
-        value: 'Direct (default)',
-        scope: 'DSH Host profile · next cold launch',
+        label: 'Web autostart',
+        summary: 'Off (default)',
+        value: 'Off (default)',
+        scope: 'DSH Host profile · next Host start',
         freshness: 'ready',
-        description: 'Which backend a new launch runs.',
+        description: 'Whether the Host starts Web UI automatically.',
         edit: {
-          field: 'startup-backend',
+          field: 'session-log-upload',
           primary: 'persisted',
-          runtime: 'Applies on next launch; current TUI/Host remains unchanged',
-          persisted: 'Direct (default)',
+          runtime: 'Applies on next Host start',
+          persisted: 'Off (default)',
           revision: 1,
+          generation: FORWARD_ACTION_GENERATION,
           options: [
-            { value: 'Direct', label: 'Direct', available: true, current: true },
-            { value: 'Daemon', label: 'Daemon', available: true, current: false },
+            { value: 'off', label: 'Off', available: true, current: true },
+            { value: 'on', label: 'On', available: true, current: false },
           ],
         },
       },
@@ -4426,14 +4431,14 @@ const clickBarHint = (h: Harness, hint: string): void => {
 test('the Rows bar routes the real forward action: writable chooses, specialist opens', () => {
   const h = setup({ columns: 44, rows: 20, webUiPage: true, snapshot: () => forwardActionSnapshot() })
   openForwardRows(h, 'general')
-  assert.match(paintedBar(h), /Right choose · Setup \[S\] · Back \[Esc\]/u,
-    'the Backend row retains both independent actions and Back at 44 columns')
+  assert.match(paintedBar(h), /Left back · Right choose · Back \[Esc\]/u,
+    'the writable row retains Left back, Right choose and Back at 44 columns')
   assert.doesNotMatch(paintedBar(h), /Enter choose/u,
     'the dropped Enter half is absent; the painted Right half is the ONE target')
 
   // The painted Choose is the pointer analogue of the keyboard Enter.
   clickBarHint(h, 'Right choose')
-  assert.match(header(h), /Settings · Host · Backend/u)
+  assert.match(header(h), /Settings · Host · Web autostart/u)
   assert.match(plain(h, 44), /Choose value/u, 'the painted hint starts the same L2 choice')
   assert.equal(h.commits(), 0, 'opening the choice writes nothing')
   h.panel.handleInput('\u001b') // choice -> Rows
@@ -4468,7 +4473,7 @@ test('the wide Rows bar publishes both forward hints and the same one-step Enter
   assert.match(paintedBar(h), /Right choose · Enter choose/u,
     'the wide bar paints both complete forward hints')
   clickBarHint(h, 'Enter choose')
-  assert.match(header(h), /Settings · Host · Backend/u)
+  assert.match(header(h), /Settings · Host · Web autostart/u)
   assert.match(plain(h), /Choose value/u, 'the wide pointer hint enters the same one-step choice')
   assert.equal(h.commits(), 0, 'the wide pointer route writes nothing before Confirm')
 })
@@ -4514,7 +4519,7 @@ test('a pending Rows commit advertises Details, never a second Choose or write',
   assert.match(bar, /Right details/u, 'pending cannot start a second choice')
   assert.doesNotMatch(bar, /choose/u)
   clickBarHint(h, 'Right details')
-  assert.match(header(h), /Settings · Host · Backend/u, 'the pending hint enters the Detail')
+  assert.match(header(h), /Settings · Host · Web autostart/u, 'the pending hint enters the Detail')
   assert.equal(h.commits(), 1, 'the pending hint never dispatches a second write')
   assert.doesNotMatch(plain(h), /Choose value/u)
   h.settlements[0]!({ outcome: 'verified' })

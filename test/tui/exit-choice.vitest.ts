@@ -15,7 +15,6 @@ import type { TuiMouseEvent } from '@xmoon76/pi-tui'
 import { ExitChoicePanel } from '../../src/tui/interaction/exit-choice.ts'
 import {
   exitChoiceAsking,
-  exitChoiceHostStop,
   exitChoiceStopping,
   exitChoiceUnconfirmed,
   type ExitChoiceModel,
@@ -193,19 +192,4 @@ test('a phase update drops a focus the new options no longer offer', () => {
   const lines = seat.component.render(60).map(stripAnsi)
   const focused = lines.find(line => line.startsWith('> '))
   assert.ok(focused?.includes('Disconnect without stopping'), 'the new phase owns its safe default')
-})
-
-test('a short whole-Host stop seat keeps only the safe actions, never a hidden destructive Stop', () => {
-  // The full risk body cannot fit; the short body does not carry the whole
-  // blast radius, so the destructive Stop must not remain actable (G5).
-  const h = mountRecorder(select => exitChoiceHostStop(select, () => {}))
-  h.component.setMaxRows(4)
-  const lines = h.component.render(60).map(stripAnsi)
-  const actable = lines.join('\n')
-  assert.doesNotMatch(actable, /Stop daemon Host and exit/u, 'no destructive Stop is actable without the full risk copy')
-  assert.match(actable, /Leave daemon Host running and exit|Stay in the TUI/u, 'the safe path remains')
-  h.component.handleInput('\x1b[B')
-  h.component.handleInput('\r')
-  assert.equal(h.selections.length, 1)
-  assert.notEqual(h.selections[0], 'stop-host-and-exit')
 })

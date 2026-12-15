@@ -47,7 +47,6 @@ function harness(options: HarnessOptions = {}) {
   const writes: WriteRecord[] = []
   const notices: string[] = []
   let refreshes = 0
-  const dismissed: string[] = []
   const presents: number[] = []
   const tasks: Promise<void>[] = []
   let outcome: WriteOutcome = { kind: 'committed', value: undefined }
@@ -101,7 +100,6 @@ function harness(options: HarnessOptions = {}) {
     runOwned: (_label, task) => { tasks.push(task()) },
     refreshPendingInput: () => { refreshes += 1 },
     notify: (message) => { notices.push(message) },
-    dismissLocalSubmission: (rpcId) => { dismissed.push(rpcId) },
     textOf: content => queueTextOf(content as readonly ContentBlock[]),
   })
   const presentation: QueueManagerPresentation = {
@@ -125,7 +123,6 @@ function harness(options: HarnessOptions = {}) {
     setViewing(next: boolean) { viewing = next },
     diag: DIAG,
     refreshes: () => refreshes,
-    dismissed: () => dismissed,
     holdWriterAdmission(): { readonly entered: Promise<void>; readonly release: () => void } {
       let release!: () => void
       let markEntered!: () => void
@@ -184,7 +181,7 @@ test('a text-only occurrence opens Edit with the official textOf projection and 
   assert.equal(h.controller.view().selectedId, 'occ-1')
 })
 
-test('an attachment-bearing occurrence refuses edit but supports exact remove and echo dismissal', async () => {
+test('an attachment-bearing occurrence refuses edit but supports exact remove', async () => {
   const h = harness({
     items: [{ ...item('occ-file', [
       { type: 'text', text: '📄 not a real file block' },
@@ -202,7 +199,6 @@ test('an attachment-bearing occurrence refuses edit but supports exact remove an
   h.controller.confirmDelete()
   await h.drain()
   assert.deepEqual(h.writes, [{ sessionId: 'session-a', id: 'occ-file', kind: 'remove' }])
-  assert.deepEqual(h.dismissed(), ['req-file'])
   assert.equal(h.controller.view().mode, 'browse')
 })
 

@@ -7,7 +7,6 @@ import { test } from 'vitest'
 import { promisify } from 'node:util'
 import { testLifecycle } from '../support/temp-lifecycle.ts'
 import { DraftFileStore } from '../../src/client/media/attachment/file-draft.ts'
-import { admitDraftFiles } from '../../src/app/submission/direct-file-admission.ts'
 import { FILE_STREAM_CHUNK_BYTES } from '../../src/client/media/attachment/file-stream.ts'
 import { FileInputError } from '../../src/domain/media/errors.ts'
 import { probeAttachment } from '../../src/client/media/attachment/intake.ts'
@@ -145,10 +144,9 @@ test('file mutation before or during streaming rejects and never completes admis
   })
   await writeFile(path, Buffer.alloc(3, 2))
   await assert.rejects(
-    admitDraftFiles([draft], { saveFileStream: async ({ data }) => {
-      for await (const _chunk of data) { /* consume */ }
-      return { attachmentId: 'sha256:changed', name: draft.name, bytes: 3 }
-    } }),
+    (async () => {
+      for await (const _chunk of streamDraftFile(draft)) { /* consume */ }
+    })(),
     (error: unknown) => error instanceof FileInputError && error.message.includes('changed since it was attached'),
   )
 
@@ -162,16 +160,15 @@ test('file mutation before or during streaming rejects and never completes admis
     source: { type: 'path', path: secondProbe.path, fingerprint: secondProbe.fingerprint },
   })
   await assert.rejects(
-    admitDraftFiles([second], { saveFileStream: async ({ data }) => {
+    (async () => {
       let first = true
-      for await (const _chunk of data) {
+      for await (const _chunk of streamDraftFile(second)) {
         if (first) {
           first = false
           await truncate(path, 1)
         }
       }
-      return { attachmentId: 'sha256:changed', name: second.name, bytes: 1 }
-    } }),
+    })(),
     (error: unknown) => error instanceof FileInputError && error.message.includes('changed since it was attached'),
   )
 })
@@ -193,12 +190,9 @@ test.skipIf(process.platform === 'win32')('stream admission rejects a path repla
   await rm(path)
   await execFileAsync('mkfifo', [path])
   await assert.rejects(
-    admitDraftFiles([draft], {
-      saveFileStream: async ({ data }) => {
-        for await (const _chunk of data) { /* consume */ }
-        return { attachmentId: 'sha256:unexpected', name: draft.name, bytes: draft.byteLength }
-      },
-    }),
+    (async () => {
+      for await (const _chunk of streamDraftFile(draft)) { /* consume */ }
+    })(),
     (error: unknown) => error instanceof FileInputError && error.message.includes('changed since it was attached'),
   )
 })

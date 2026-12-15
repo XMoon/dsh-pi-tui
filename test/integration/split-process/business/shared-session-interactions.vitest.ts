@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
@@ -5,7 +6,6 @@ import { pathToFileURL } from 'node:url'
 
 import { expect, test } from 'vitest'
 
-import { historyFilePath, parseHistoryRecordLine } from '../../../../src/client/history/store.ts'
 import { readOfficialClientRecords } from '../../../support/split-process-client.ts'
 import {
   createSplitProcessScene,
@@ -495,7 +495,10 @@ test('recalls accepted Session input without importing legacy history or modifyi
     const historyDirectory = join(scene.installation.dshHome, 'user-history')
     mkdirSync(historyDirectory, { recursive: true, mode: 0o700 })
     const sentinel = 'history-file-only-sentinel-never-host-accepted'
-    const sentinelPath = historyFilePath(scene.installation.dshHome, bDirs.cwd)
+    const sentinelPath = join(
+      historyDirectory,
+      `${createHash('md5').update(bDirs.cwd, 'utf-8').digest('hex')}.jsonl`,
+    )
     const sentinelLine = JSON.stringify({
       v: 2,
       content: sentinel,
@@ -504,13 +507,6 @@ test('recalls accepted Session input without importing legacy history or modifyi
       sessionId: sessionX,
     })
     writeFileSync(sentinelPath, `${sentinelLine}\n`, { mode: 0o600, flag: 'wx' })
-    const parsed = parseHistoryRecordLine(sentinelLine)
-    expect(parsed, 'the real history parser did not accept the positive control').toMatchObject({
-      version: 2,
-      content: sentinel,
-      cwd: bDirs.cwd,
-      sessionId: sessionX,
-    })
     const historyBefore = snapshotHistory(historyDirectory)
 
     const clientB = await scene.startClient({ label: 'history-b', ...bDirs })

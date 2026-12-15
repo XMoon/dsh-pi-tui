@@ -39,16 +39,6 @@ function ownerRows(ready: Record<string, any>, key: string): string[] {
   return rows as string[]
 }
 
-/** Assert the three Direct-only activation prerequisite rows stay disabled. */
-function assertDirectOnlyRowsDisabled(ready: Record<string, any>): void {
-  const states = new Map((ready.entries as Array<{ id: string; state: string }>)
-    .map(entry => [entry.id, entry.state]))
-  for (const row of ['pi-tui-direct-connection', 'pi-tui-direct-file-upload', 'pi-tui-direct-session-controller']) {
-    expect(states.get(row), `the Direct-only prerequisite ${row} is not declared`).toBeDefined()
-    expect(states.get(row), `the Direct-only prerequisite ${row} is active on the Host`).toBe('absent')
-  }
-}
-
 /** The one authenticated identity chain of the current published Host. */
 async function assertAuthenticatedCurrentHost(scene: SplitProcessScene, host: SplitProcessHostHandle): Promise<void> {
   const files = readScopeFiles(scene.installation.dshHome, scene.scope.scopeId)
@@ -132,8 +122,7 @@ test('admits the installed Host composition and refuses missing required owners'
     assertPublishedHostMatchesKernel(ready.localHost as never, 'the Host ready identity')
 
     // 3. The real owner graph: one active owner per required row, the official
-    // Workspace registry/controller pair, live private services and the three
-    // Direct-only activation prerequisites disabled.
+    // Workspace registry/controller pair and live private services.
     expect(ownerRows(ready, 'connection')).toEqual(['split-host-connection'])
     expect(ownerRows(ready, 'apiRemotes')).toEqual(['split-host-api-remotes'])
     expect(ownerRows(ready, 'typertGateway')).toEqual(['typert-gateway'])
@@ -163,7 +152,6 @@ test('admits the installed Host composition and refuses missing required owners'
       expect(ready.services[service], `the private Host service ${service} is not live`).toBe(true)
     }
     expect(ready.forbiddenActive).toEqual([])
-    assertDirectOnlyRowsDisabled(ready)
 
     // 4. The installed Host proves a real authenticated identity and
     // stops cleanly before the declared startup refusals.
@@ -174,7 +162,7 @@ test('admits the installed Host composition and refuses missing required owners'
     // 5. Three distinct startup refusal paths on the SAME pristine install.
     for (const mode of [
       'host-runtime-disabled',
-      'tui-row-enabled',
+      'forbidden-ui-row-inserted',
       'connection-disabled',
     ] as const) {
       const [attempt] = await scene.startHostAttempts({ mode })
@@ -226,12 +214,12 @@ test('does not admit a regular CLI as a Host solely from an inherited role', asy
     const roleOnly = await scene.runBootstrapCli('inherited-host-role')
     expect(roleOnly.exit.code).not.toBe(0)
     expect(roleOnly.exit.code).not.toBe(null)
-    expect(roleOnly.markers.requiredTuiSurfaceMissing).toBe(true)
+    expect(roleOnly.markers.interactiveTtyRequired).toBe(true)
     expect(roleOnly.profilePatchRestored).toBe(true)
     expect(existsSync(join(scene.scopeDir, 'instance.json'))).toBe(false)
     expect(await scene.sessionIds()).toEqual([...before])
 
-    const help = await scene.runBootstrapCli('direct-help')
+    const help = await scene.runBootstrapCli('public-help')
     expect(help.exit).toEqual({ code: 0, signal: null })
     expect(help.profilePatchRestored).toBe(true)
     expect(existsSync(join(scene.scopeDir, 'instance.json'))).toBe(false)

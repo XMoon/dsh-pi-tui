@@ -229,8 +229,6 @@ export function mountHarness(options: {
     extendLoadedHistory: () => false,
     settleLocalSubmitAck: () => {},
     markSubmitLatency: () => {},
-    observeDurableSubmission: () => {},
-    observeDirectPendingSubmissionEvent: () => false,
     markContextDirty: () => {},
     refreshContextMeasurement: () => {},
     currentWorkingFromLog: () => false,
@@ -260,11 +258,9 @@ export function mountHarness(options: {
     workspaceRoot: '/tmp',
     iconStyle: 'emoji',
     displayState: { preset: 'compact' },
-    historySearchSource: { search: () => Promise.reject(new Error('not exercised by this test')) },
     readImage: () => Promise.reject(new Error('not exercised by this test')),
     imageScope: () => undefined,
     present: { call: () => undefined, result: () => undefined },
-    sessionCwd: () => '/tmp',
     captureHistoryScope: () => ({ sessionId: SESSION_ID, isCurrent: () => true }),
     onTerminalResize: () => {},
     copySelection: async () => false,
@@ -468,8 +464,6 @@ interface PresentationHarness {
   setCurrent(value: boolean): void
   /** Run `fn` while the NEXT Remote read is pending (fence captured, commit not run). */
   onMidRead(fn: (() => void) | undefined): void
-  /** The production Direct cold hydration (`initLiveSession`). */
-  initDirect(events: readonly SessionEvent[]): Promise<void>
   /** The production Remote cold hydration (`initLiveRemoteSession`). */
   initRemote(): Promise<void>
   /** The production Remote rehydrate after an older-history page (`rehydrateFromWindow`). */
@@ -530,13 +524,6 @@ export function mountPresentationHarness(options: {
     summaryKeys: toolSummaryKeys,
     isCleanedUp: () => false,
     refreshStatusCheap: noop,
-    folds: { title: () => undefined },
-    direct: {
-      installModelSelection: noop,
-      assistantStreamBaselineFor: () => [],
-      planActive: () => false,
-      effectiveCwd: (agent) => agent.session.header.cwd,
-    },
     status: {
       setGoalText: noop,
       refresh: noop,
@@ -545,11 +532,6 @@ export function mountPresentationHarness(options: {
       updateWelcomeCard: noop,
       scheduleInitialMeasurement: noop, markContextDirty: noop, refreshContextMeasurement: noop,
     },
-    history: {
-      rememberCwd: noop, currentCwd: () => '/tmp', records: () => [], setLastContent: noop,
-      readSessionRecall: async () => ({ entries: [], writeIds: [] }),
-    },
-    currentness: { captureGeneration: () => 0, isStillCurrent: () => true },
     commands: { register: noop },
     submission: { clearPending: noop },
     viewer: { resetAutoPop: noop, teardownForSessionSwap: noop },
@@ -608,8 +590,6 @@ export function mountPresentationHarness(options: {
     extendLoadedHistory: () => false,
     settleLocalSubmitAck: noop,
     markSubmitLatency: noop,
-    observeDurableSubmission: noop,
-    observeDirectPendingSubmissionEvent: () => false,
     markContextDirty: noop,
     refreshContextMeasurement: noop,
     currentWorkingFromLog: () => false,
@@ -629,11 +609,9 @@ export function mountPresentationHarness(options: {
     workspaceRoot: '/tmp',
     iconStyle: 'emoji',
     displayState: { preset: 'compact' },
-    historySearchSource: { search: () => Promise.reject(new Error('not exercised by this test')) },
     readImage: () => Promise.reject(new Error('not exercised by this test')),
     imageScope: () => undefined,
     present: { call: () => undefined, result: () => undefined },
-    sessionCwd: () => '/tmp',
     captureHistoryScope: () => ({ sessionId: options.sessionId, isCurrent: () => true }),
     onTerminalResize: () => {},
     copySelection: async () => false,
@@ -681,11 +659,6 @@ export function mountPresentationHarness(options: {
     },
     setCurrent(value) { current = value },
     onMidRead(fn) { midRead = fn },
-    async initDirect(events) {
-      await presentation.initLiveSession({
-        session: { id: options.sessionId, header: { cwd: '/tmp' }, snapshotEvents: () => events },
-      })
-    },
     async initRemote() { await presentation.initLiveRemoteSession(options.sessionId) },
     async rehydrate() { await presentation.rehydrateFromWindow(options.sessionId) },
     mainFolder: () => presentation.mainFolder(),
@@ -827,8 +800,6 @@ export async function mountPreparingHarness(welcome: {
     extendLoadedHistory: () => false,
     settleLocalSubmitAck: () => {},
     markSubmitLatency: () => {},
-    observeDurableSubmission: () => {},
-    observeDirectPendingSubmissionEvent: () => false,
     markContextDirty: () => {},
     refreshContextMeasurement: () => {},
     currentWorkingFromLog: () => false,
@@ -883,11 +854,9 @@ export async function mountPreparingHarness(welcome: {
     workspaceRoot: '/tmp',
     iconStyle: 'emoji',
     displayState: { preset: 'compact' },
-    historySearchSource: { search: () => Promise.reject(new Error('not exercised by this test')) },
     readImage: () => Promise.reject(new Error('not exercised by this test')),
     imageScope: () => undefined,
     present: { call: () => undefined, result: () => undefined },
-    sessionCwd: () => '/tmp',
     captureHistoryScope: () => ({ sessionId: SESSION_ID, isCurrent: () => true }),
     onTerminalResize: () => {},
     copySelection: async () => false,

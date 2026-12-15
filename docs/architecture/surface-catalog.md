@@ -9,7 +9,7 @@ agent, and definitions registered through an agent-scoped context are visible
 only to that agent (they can shadow same-name globals). The skill catalog is
 agent-scoped too (`agentPresets.serviceFor(agent, 'skills')`), and only
 human-invocable skills may reach a human entry. When a surface has no live
-Session (Direct cold start, unselected Workspace, explicit CLI browse/lookup/continue,
+Session (cold start, unselected Workspace, explicit CLI browse/lookup/continue,
 sessionless reexec, or refused activation), global commands and the effective
 preset's human skills must remain discoverable without creating an Agent, a
 Session or a Turn.
@@ -24,19 +24,16 @@ leaves a durable artifact. The cold surface is read through the preset's standin
 Agent: `agentPresets.acquireScope(id)` returns the preset's retained revision
 lease (`{key}`) and the caller releases it after the scoped read completes, so
 the composition being read cannot drift mid-read. The location whose skills are
-read is explicit: Direct reads its own co-located Host directory
-(`co-located-directory`), while the Remote Client sends the confirmed
-Host-issued WorkspaceId (`host-workspace`) to the private Host-standing endpoint
-and never its own process cwd. A Remote Client without a confirmed Workspace
+read is explicit: the Remote Client sends the confirmed Host-issued WorkspaceId
+(`host-workspace`) to the private Host-standing endpoint and never its own
+process cwd. A Remote Client without a confirmed Workspace
 performs no Host RPC: the read is a local unavailable/incomplete projection
 with one explicit selection notice, never a fabricated complete empty catalog.
 If an upstream capability disappears, the affected commands are merely absent;
 the TUI never fails to start.
 
-Direct prefetches the resumed Agent's effective catalog, or the sessionless
-standing human-skill catalog, before mounting; successful snapshots install
-synchronously before the first input. The resumed catalog path is read-only.
-Remote reads the resumed Session's live catalog during surface initialization;
+The resumed catalog path is read-only. Remote reads the resumed Session's live
+catalog during surface initialization;
 for a normal public daemon launch with a confirmed Host Workspace (and no
 explicit CLI resume/browse/continue intent), Remote runs one first-owner
 actual-id activation and installs that owner's live catalog without a redundant
@@ -60,9 +57,8 @@ After mount, one `CatalogRefreshCoordinator` owns every refresh:
   `/preset default <id>`, sessionless `/reload`, the Host Skills invalidation
   notification and the Host Workspace selection/add gestures read the STANDING
   skill catalog of the effective preset. The target identity is
-  `(presetId, workspaceId)`: a Remote Client supplies the confirmed
-  Host-issued WorkspaceId captured at refresh admission, a Direct Client omits
-  it (the backend adapter uses its co-located directory). Changing only the
+  `(presetId, workspaceId)`: the Client supplies the confirmed Host-issued
+  WorkspaceId captured at refresh admission. Changing only the
   Workspace is therefore a TARGET CHANGE: the old wrappers and inline lexicon
   enter the revalidating transition before the new Workspace is read, so a
   same-preset switch never serves the previous Workspace's skills.
@@ -112,7 +108,7 @@ filesystem for it.
   timestamp, diff or replay is promised. Abort, Client disposal and Host plugin
   disposal end the stream and release the Host listener.
 - The Client maps every frame into the SAME `CoalescingRefreshGate` +
-  `CatalogRefreshCoordinator` path as Direct's `skills/change` event. A stream
+  `CatalogRefreshCoordinator` path as the Host `skills/change` event. A stream
   failure is reported through the owner's error sink (never silently lost): the
   current catalog stays last-good, the failed stream is never retried on its
   own, and only an explicit owner refresh (`/reload`, a live owner switch or a
@@ -141,11 +137,7 @@ The human skill catalog feeds two independent consumers:
    each human-invocable skill is a leading slash command with its own
    completion rows, claims and transition behavior. A wrapper never registers
    over a name a genuine Host command owns. The authority is the effective
-   winner per name with this surface's own Direct compatibility mirrors
-   subtracted by exact `definitionId` provenance (`hostOriginDescriptors`) —
-   never the raw Host catalog, which on Direct also carries the mirror this
-   surface just registered. A mirror is execution compatibility, never Host
-   origin.
+   winner per name between the Host catalog and live Client contributions.
 2. **Inline skill-reference lexicon** (`currentSkillReferences` in
    `src/commands.ts`, fed into `MentionProvider`): Client-local
    completion/presentation for plain-text `/name` tokens at whitespace
@@ -173,9 +165,9 @@ same-target refresh:
 ```
 
 Explicit `/skill <name>` and per-skill wrappers are agent-facing prompts: they
-share `loadSkill`, follow the resolved `queue|steer` mode, build the normalized
-`/<name> <args>` line, and inject the body only when the Host loader does not
-(without a loader, keep the order-preserving steer even under queue mode). Mode
+follow the resolved `queue|steer` mode and build the normalized
+`/<name> <args>` line; human skill gestures stay literal and the Host
+`agent/pre-step` loader performs body injection. Mode
 is resolved once at the submitting gesture boundary; a TUI-owned skill command
 with no submission delivers queued. The bare `/skill` form is a usage-only local
 command and never reads the catalog or starts a Skill write. Inline `/name`
@@ -241,8 +233,8 @@ handler, and both names are in `LOCAL_COMMANDS` and `SESSIONLESS_COMMANDS`;
 alias with its `(alias of /settings)` description, while the Host-origin claim
 and line-level `classifyCommandLine` precedence still decide argued/Host lines
 before the Client route — ownership is never inferred from a name-only union.
-The alias registers through the shared `registerTuiCommand` seam, so its Host
-compatibility mirror, busy gate and disposal ride the primary's lifecycle.
+The alias registers through the shared `registerTuiCommand` seam, so its busy
+gate and disposal ride the primary's lifecycle.
 
 Authority: `src/tui/commands/settings.ts` (`registerSettings`),
 `src/commands.ts` (`registerTuiCommand`), `src/domain/command/policy.ts`
@@ -311,8 +303,8 @@ or offer the Account flow as a generic provider credential.
 2. **Detached data only** — a snapshot carries command display fields and skill
    name/description, frozen. Never handlers, definitions, skill bodies,
    services, agents, providers, scope keys or locators. Execution always re-binds
-   to the live agent (`commands.execute(realAgent, ...)`; `loadSkill` re-`get`s
-   and re-checks `isUserInvocable`).
+   to the live captured Session scope and the owning command authority (Client
+   registry or official Host claim); client skill delivery never loads a body.
 3. **Claims** — the completion list IS the advertised set. The dispatch
    captures `wasAdvertised` BEFORE any session creation; an advertised command
    missing from the real session is consumed with an explicit error and never
@@ -334,8 +326,6 @@ or offer the Account flow as a generic provider credential.
   Agent-scoped commands (including `/plan` and `/compact`). A custom preset
   replacing the Host `skills` service with a realm-private registry is not
   addressable cold; the authoritative view arrives with the first real Session.
-- `commands.list(undefined)` (the global layer) is an in-process behavior
-  isolated in `listGlobalCommands()`; never forward that cast to a remote RPC.
 
 ## Diagnostics
 

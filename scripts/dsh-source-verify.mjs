@@ -348,7 +348,7 @@ async function main() {
       distributionPaths: [distributionDir],
       scanArchive: false,
     })
-    // smoke:release keeps the eight packed-artifact smokes offline in Source
+    // smoke:release keeps the packed-artifact smokes offline in Source
     // Mode, but the compatibility driver must also prove the packed candidate
     // can be installed in a clean project with the local DSH tarball closure.
     const sourceFreshSmokeEnv = { ...sourcePnpmEnv, TARBALL_SMOKE_SKIP_INSTALL: '0' }

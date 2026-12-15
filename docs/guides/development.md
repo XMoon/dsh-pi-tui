@@ -282,8 +282,8 @@ Allowed scope on the promotion branch:
 
 - reserve the release identity;
 - qualify the target published DSH baseline first (existing TUI behavior,
-  upstream contract changes, installation, Source Mode, Direct/Remote seams,
-  persistence/native primitives, the old peer floor);
+  upstream contract changes, installation, Source Mode, persistence/native
+  primitives, the old peer floor);
 - perform the compatibility migration/cleanup the baseline requires;
 - implement release-scoped capabilities with their feature tests;
 - fix regressions/blockers discovered during release development;

@@ -40,7 +40,10 @@ import {
 } from '../../src/app/plugin-manager/classify.ts'
 import { buildPluginDetailView, buildPluginManagerModel, bundleValue } from '../../src/app/plugin-manager/model.ts'
 import { detachPluginManagerSnapshot } from '../../src/runtime/plugin-manager-mapping.ts'
-import { DirectPluginManagerPort, type PluginManagerServiceLike } from '../../src/runtime/direct/plugin-manager-direct.ts'
+import { RemotePluginManagerPort, type RemotePluginManagerSource } from '../../src/runtime/remote/plugin-manager-remote.ts'
+import { createObservableGenerationHarness } from '../support/remote-generation.ts'
+import { createRemoteHostRuntime } from '../support/m3-inprocess/host-runtime.ts'
+import { createRemoteClientRuntime } from '../support/m3-inprocess/client-runtime.ts'
 import { testLifecycle } from '../support/temp-lifecycle.ts'
 import { createRemoteApplicationHostFixture } from '../support/remote-application-fixture.ts'
 import { packFixturePackage, startLocalNpmRegistry, type AdditionalRegistryVersion, type LocalNpmRegistryControl } from '../support/local-npm-registry.ts'
@@ -193,6 +196,35 @@ interface RealHostPage {
 /** The REAL Host service + Direct port + the production Settings→Plugins page
  *  over ONE fixture profile. The test owns teardown; `ready` means the first
  *  authoritative inventory read already happened. */
+function wrapPluginManagerAsRemote(service: PluginManager): RemotePluginManagerPort {
+  const ok = async <T>(call: () => Promise<T> | T) => {
+    try {
+      return { ok: true as const, value: await call() }
+    } catch (error) {
+      return { ok: false as const, error }
+    }
+  }
+  const source: RemotePluginManagerSource = {
+    pluginManager: {
+      listBundles: () => ok(() => service.listBundles()),
+      listPlugins: () => ok(() => service.listPlugins()),
+      registries: () => ok(() => service.registries()),
+      listVersionExemptions: () => ok(() => service.listVersionExemptions()),
+      inspect: (spec, options, signal) => ok(() => service.inspect(spec, options as never, signal)),
+      setBundleEnabled: (name, enabled) => ok(() => service.setBundleEnabled(name, enabled)),
+      setPluginEnabled: (id, enabled) => ok(() => service.setPluginEnabled(id as never, enabled)),
+      removeBundle: (name) => ok(() => service.removeBundle(name)),
+      installBundle: (spec, options) => ok(() => service.installBundle(spec, options)),
+      waitForInstall: (requestId) => ok(() => service.waitForInstall(requestId)),
+      cancelInstall: (requestId) => ok(() => service.cancelInstall(requestId)),
+      listVersions: (name, options, signal) => ok(() => service.listVersions(name, options, signal)),
+      updateBundle: (name, version, options) => ok(() => service.updateBundle(name, version, options)),
+    },
+    $on: () => () => {},
+  }
+  return new RemotePluginManagerPort(source, createObservableGenerationHarness().source)
+}
+
 async function mountRealHostPage(t: TestContext, profileContext: Record<string, unknown>): Promise<RealHostPage> {
   const life = testLifecycle({ after: t.onTestFinished })
   const ctx = new Context()
@@ -200,8 +232,8 @@ async function mountRealHostPage(t: TestContext, profileContext: Record<string, 
   ctx.provide('profileContext', profileContext as never)
   await ctx.plugin(Loader)
   await ctx.plugin(PluginManager, {})
-  const service = ctx.get('pluginManager') as unknown as PluginManagerServiceLike
-  const port = new DirectPluginManagerPort({ get: name => name === 'pluginManager' ? service : undefined, on: () => () => false })
+  const service = ctx.get('pluginManager') as PluginManager
+  const port = wrapPluginManagerAsRemote(service)
   const harness = await openWorkspace({ port })
   life.defer(() => {
     try { harness.close() } catch {}
@@ -501,8 +533,8 @@ test('the REAL Host install/toggle/remove lifecycle flows through the ONE Direct
   ctx.provide('profileContext', seeded.profileContext as never)
   await ctx.plugin(Loader)
   await ctx.plugin(PluginManager, {})
-  const service = ctx.get('pluginManager') as unknown as PluginManagerServiceLike
-  const port = new DirectPluginManagerPort({ get: name => name === 'pluginManager' ? service : undefined, on: () => () => false })
+  const service = ctx.get('pluginManager') as PluginManager
+  const port = wrapPluginManagerAsRemote(service)
 
   const inspection = await port.inspect(seeded.bundleDir)
   assert.equal(inspection.status, 'accepted')
@@ -562,8 +594,8 @@ test('the REAL Host -> Direct port -> controller -> workspace page install chain
   ctx.provide('profileContext', seeded.profileContext as never)
   await ctx.plugin(Loader)
   await ctx.plugin(PluginManager, {})
-  const service = ctx.get('pluginManager') as unknown as PluginManagerServiceLike
-  const port = new DirectPluginManagerPort({ get: name => name === 'pluginManager' ? service : undefined, on: () => () => false })
+  const service = ctx.get('pluginManager') as PluginManager
+  const port = wrapPluginManagerAsRemote(service)
 
   // The ONE real Settings lease hosts the embedded page through the REAL
   // `Settings → Plugins` factory; it owns the controller's claim and grants the
@@ -701,8 +733,8 @@ test('an APPLIED real-Host version exemption reaches the card Detail without an 
   ctx.provide('profileContext', seeded.profileContext as never)
   await ctx.plugin(Loader)
   await ctx.plugin(PluginManager, {})
-  const service = ctx.get('pluginManager') as unknown as PluginManagerServiceLike
-  const port = new DirectPluginManagerPort({ get: name => name === 'pluginManager' ? service : undefined, on: () => () => false })
+  const service = ctx.get('pluginManager') as PluginManager
+  const port = wrapPluginManagerAsRemote(service)
 
   const installed = await port.startInstall({
     requestId: 'exempt-install',
@@ -959,7 +991,7 @@ const UPDATE_FIXTURE_TO = '1.1.0'
 interface UpdateFixture {
   readonly host: Awaited<ReturnType<typeof createRemoteApplicationHostFixture>>
   readonly registry: LocalNpmRegistryControl
-  readonly port: DirectPluginManagerPort
+  readonly port: RemotePluginManagerPort
   readonly profileDir: string
 }
 
@@ -1047,7 +1079,11 @@ async function startUpdateFixture(
     additionalVersions: additional,
   })
   life.defer(() => registry.close())
-  const port = new DirectPluginManagerPort(host.ctx)
+  const hostRuntime = await createRemoteHostRuntime(host.ctx)
+  life.defer(() => hostRuntime.dispose())
+  const client = await createRemoteClientRuntime({ carrier: hostRuntime.carrier })
+  life.defer(() => client.dispose())
+  const port = new RemotePluginManagerPort(client.remote, client.connection.generation)
   const seeded = await port.startInstall({
     requestId: 'seed-1.0.0',
     spec: `${UPDATE_FIXTURE_BUNDLE}@${UPDATE_FIXTURE_FROM}`,

@@ -36,7 +36,7 @@ import type { SkillCatalogCapability, StandingSkillLocation, StandingSkillRead }
 import type { SessionScopeAuthority } from '../session/scope.ts'
 import type { SessionRuntime as ApplicationSessionRuntime } from '../session/runtime.ts'
 import { CatalogRefreshCoordinator, CoalescingRefreshGate, type CatalogRefreshOutcome, type CatalogRefreshRequest, type CatalogRefreshSource } from './catalog-refresh.ts'
-import { registerTuiCommands, type ClientReloadCommandResult, type CommandRegistryLike, type HostCommandClaim, type InitialCommandCatalog, type SubmitDelivery, type TuiCommandRunner } from '../../commands.ts'
+import { registerTuiCommands, type ClientReloadCommandResult, type HostCommandClaim, type InitialCommandCatalog, type SubmitDelivery, type TuiCommandRunner } from '../../commands.ts'
 import type { ClientCommandRegistry } from './client-command-registry.ts'
 import type { SubmissionComposerPort } from '../submission/composer-port.ts'
 import type { RemoteCommandSourceFace } from '../application-runtime.ts'
@@ -47,11 +47,8 @@ import type { TspCommandCompletionInstallation, TspInlineAttachmentStager } from
 import type { DeliveredFilesSnapshot } from '../../domain/deliverables/catalog.ts'
 import { copyToClipboard } from '../../client/clipboard/copy.ts'
 import type { DisplayState } from '../../domain/display/preset.ts'
-import { draftHasImages } from '../../client/media/draft-attachments.ts'
-import { prepareUserMessage } from '../submission/direct-message-preparation.ts'
 import type { ModelSelectionValue } from '../../domain/session/model-selection.ts'
 import type { SessionScope } from '../session/scope.ts'
-import type { NavigationIntent } from '../session/transition.ts'
 import type { TuiApp } from '../../tui-app.ts'
 import type { CommandRuntime } from './runtime.ts'
 import type { ModelSelectionOwner, SelectionRef } from './model-selection.ts'
@@ -177,25 +174,19 @@ export interface CommandSurfaceDeps<Selection extends ModelSelectionValue, Exact
   readonly transition: {
     pending(): boolean
     /**
-     * Run one gated session transition. `navigation` marks a USER NAVIGATION
-     * (`/new`, a selected-session switch): the runtime captures that scope
-     * before its first await, and its transition admission applies the
-     * backend's navigation ownership BEFORE the admitted writers drain — a
-     * `stop-and-quiesce` backend sends ONE exact-owner stop of the captured old
-     * generation, a `detach-client` backend sends no Host stop at all.
-     * `undefined` (e.g. the `/preset` swap) keeps the plain transition
-     * admission and never cancels. The intent's `admission.oldStopAccepted`
-     * records whether the one-shot stop was accepted (always false without a
-     * navigation, and false for a `detach-client` navigation).
+     * Run one gated session transition. `navigationScope` marks a USER
+     * NAVIGATION (`/new`, a selected-session switch): the runtime checks that
+     * caller-captured scope's currentness BEFORE the admitted writers drain and
+     * rejects a stale capture with `SessionScopeSupersededError`, using the
+     * ordinary navigation admission; ordinary navigation never stops or waits
+     * for the Host Turn. `undefined` (e.g. the `/preset` swap) keeps the plain
+     * transition admission.
      */
-    run<T>(task: () => Promise<T> | T, navigation?: NavigationIntent): Promise<T>
+    run<T>(task: () => Promise<T> | T, navigationScope?: SessionScope): Promise<T>
   }
-  /** The command registry lookup (the Host commands service), or undefined. */
-  readonly commandsRegistry: () => CommandRegistryLike | undefined
   /** The Client-owned command registry (M3-4 PR4 §D2): the TUI's OWN
-   *  definitions register here on BOTH branches; on Remote this is their
-   *  ONLY registration surface (the Host commands service never receives a
-   *  TUI callback). */
+   *  definitions register here — the sole registration and execution surface
+   *  (the Host commands service never receives a TUI callback). */
   readonly clientCommands: ClientCommandRegistry
   /** The Remote branch's command authority read (PR4 §2.1/§2.2): Host
    *  command + human-skill metadata behind one generation-fenced snapshot.
@@ -208,33 +199,15 @@ export interface CommandSurfaceDeps<Selection extends ModelSelectionValue, Exact
     running(sessionId: string): boolean | undefined
     sessionStatus(sessionId: string): import('../../runtime/session-reader-port.ts').SessionStatusProjection | undefined
   }
-  /** The narrow Direct seams the command runtime binding needs. These stay in
-   *  the composition root: they read the in-process Host session log and the
-   *  Host command registry. */
+  /** The narrow Host session facts the command runtime binding needs; they
+   *  stay in the composition root. */
   readonly direct: {
-    listScopedCommands: CommandRuntimeSurface['listScopedCommands']
     sessionStats: CommandRuntimeSurface['sessionStats']
     lastAssistantText: CommandRuntimeSurface['lastAssistantText']
     promptAdmission<T>(agent: ExactAgent, hasImages: boolean, task: () => Promise<T> | T): Promise<T>
   }
-  /**
-   * The narrow Direct CATALOG capability (TS8-E): the composition root captures
-   * the Direct catalog context and the in-process `commands.list(undefined)`
-   * convention and injects both as neutral-DTO operations, so this application
-   * owner never imports a `runtime/direct/**` path. Absent on the Remote branch
-   * (the Remote read goes through the generation-fenced command source).
-   */
-  readonly directCatalog?: {
-    /** The Direct effective catalog read for one exact Agent. */
-    readSurfaceCatalog(agent: ExactAgent, signal: AbortSignal): Promise<SurfaceCatalogSnapshot>
-    /** The Direct Host global-layer command summaries (already detached). */
-    listGlobalCommands(): readonly SurfaceCommandSummary[]
-  }
-  /** The TRANSPORT-AWARE prepared-prompt builder (PR4 review round): on Remote
-   *  the session writer's serializer requires the PreparedPrompt the ordinary
-   *  submission path builds — a raw UserMessage fails its preflight. Wired to
-   *  the SAME builder; absent on Direct (the UserMessage stays authoritative). */
-  readonly prepareTransportMessage?: (text: string, requestId: string) => Promise<unknown>
+  /** The TRANSPORT-AWARE prepared-prompt builder. */
+  readonly prepareTransportMessage: (text: string, requestId: string) => Promise<unknown>
   /** The semantic catalog capability (skills/change + standing read). */
   readonly catalog: CommandCatalogCapability
   /** Map one exact Agent onto the semantic catalog port's agent field. The
@@ -357,9 +330,6 @@ export interface CommandSurfaceDeps<Selection extends ModelSelectionValue, Exact
     /** M6 UX PR2: the process-local daemon administration capability, when
      *  provable; forwarded unchanged to the Settings follow-up. */
     readonly profileDaemonAdmin?: TuiCommandRunner['profileDaemonAdmin']
-    readonly backendLaunchSource?: 'env' | 'profile'
-    /** M6 UX PR2: the transient daemon→direct user-conversion intent. */
-    readonly recordBackendExitTransition?: TuiCommandRunner['recordBackendExitTransition']
   }
   /** The bound session runtime entries the runner drives. */
   readonly session: {
@@ -459,19 +429,12 @@ export interface CommandSurfaceDeps<Selection extends ModelSelectionValue, Exact
   /** The late-bound submission seams (A5b-4 owns the controller): both are read
    *  at call time, so neither can go stale. */
   readonly submission: {
-    prepareDeps: () => Parameters<typeof prepareUserMessage>[2]
     settleQueueRecalls(committed: boolean): void
     /** M4 PR4: the controller-owned accepted-write lifetime (the SAME
      *  `beginUnsettledClientWrite`, never a second counter). */
     beginClientWrite(): () => void
   }
-  /** The shared prompt-assembly state objects. */
-  readonly promptState: {
-    readonly progressUpdates: TuiCommandRunner['progressUpdatesState']
-    readonly responseStyle: TuiCommandRunner['responseStyleState']
-    readonly gitAttribution: TuiCommandRunner['gitAttributionState']
-  }
-  /** The Direct TUI-settings facade (a Host value forwarded opaquely). */
+  /** The TUI-settings facade. */
   readonly tuiSettings: TuiCommandRunner['tuiSettings']
   /** The shared display state (read live by /display and the focus facade). */
   readonly displayState: DisplayState
@@ -482,7 +445,7 @@ export interface CommandSurfaceDeps<Selection extends ModelSelectionValue, Exact
   /** The rewind-picker entry (the runner's /rewind + double-Esc seam). */
   readonly openRewindPicker: () => void
   /** The ONE exit orchestration. */
-  readonly requestExit: (entry?: 'backend-migration') => void
+  readonly requestExit: () => void
   /**
    * M4 PR4: the split Client's ONE manual reload entry. Supplied by the
    * composition root only where a real Client process capability is mounted;
@@ -509,9 +472,8 @@ export interface CommandSurface<Selection extends ModelSelectionValue, ExactAgen
   /** Does the CURRENT effective host catalog claim this line? (The
    *  advertised union view — completion/advertised-miss semantics.) */
   hostClaimOf(parsed: { name: string; rawInput?: string }): HostCommandClaim | undefined
-  /** PR5 v2 §1C-4: the GENUINE Host-origin line authority (this TUI's own
-   *  Direct compatibility mirrors excluded; Client synthesis can never
-   *  overwrite it) — the ROUTING primitive. */
+  /** PR5 v2 §1C-4: the GENUINE Host-origin line authority (Client synthesis
+   *  can never overwrite it) — the ROUTING primitive. */
   hostOriginClaimOf(parsed: { name: string; rawInput?: string }): HostCommandClaim | undefined
   /** §D3 precedence: does a GENUINE HOST-ORIGIN command resolve the name?
    *  (The claim-set union cannot answer this — it also carries this
@@ -573,7 +535,6 @@ export interface CommandSurface<Selection extends ModelSelectionValue, ExactAgen
    * content, which settles inside the read owner. Only the composition root
    * calls it; a refusal states itself through the returned result.
    */
-  openBackendOnboarding(): void
   openStartupSessionBrowser(request: {
     readonly scope?: 'current' | 'all'
     readonly initialQuery: string
@@ -746,7 +707,6 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
    * public entry refuses through the existing notice path instead of opening a
    * Browser of its own.
    */
-  let backendOnboardingOpener: (() => void) | undefined
   let sessionBrowserOpener:
     ((scope?: 'current' | 'all' | {
       readonly scope?: 'current' | 'all'
@@ -789,24 +749,13 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
 
   const skillsChangeGate = new CoalescingRefreshGate(() => {
     runOwned('skills/change refresh', async () => {
-      const remote = deps.backend.kind !== 'direct'
-      // The Host invalidation stream emits its subscribe→reread startup frame
-      // as soon as it is attached, which can precede the launch Workspace
-      // preflight. Wait for that EXISTING single-flight barrier and re-read
-      // every owner fact below — never a target captured before the wait.
-      if (remote && deps.ownership.currentSessionId() === undefined) {
+      if (deps.ownership.currentSessionId() === undefined) {
         if (catalogRefreshRequest === undefined) return undefined
         await deps.session.awaitWorkspacePreflight?.()
       }
-      // Re-read the refresh slot AFTER the wait. `disposeCatalog()` retires the
-      // coordinator and this slot while a continuation is still pending; a
-      // retired surface owns nothing to refresh, so the continuation is a
-      // no-op (never a call through the disposed coordinator, never a false
-      // `catalog refresh failed` notice on exit).
       const refresh = catalogRefreshRequest
       if (refresh === undefined) return undefined
-      const sessionId = remote ? deps.ownership.currentSessionId() : undefined
-      const liveAgent = remote ? undefined : deps.liveAgent()
+      const sessionId = deps.ownership.currentSessionId()
       if (sessionId !== undefined) {
         return refresh({
           source: 'invalidation',
@@ -814,18 +763,7 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
           agent: remoteCatalogTargetOf(sessionId),
         })
       }
-      if (liveAgent !== undefined) {
-        return refresh({
-          source: 'invalidation',
-          target: { kind: 'agent', key: deps.ownership.generation() },
-          agent: deps.toCatalogAgent(liveAgent),
-        })
-      }
-      // An automatic sessionless invalidation is admitted only for a CONFIRMED
-      // Host workspace. Without one there is no legal Host read, so publish
-      // nothing: the Welcome/Workspace UX owns the prompt and an explicit
-      // `/reload` still reports its selection notice.
-      if (remote && confirmedHostWorkspaceId() === undefined) return undefined
+      if (confirmedHostWorkspaceId() === undefined) return undefined
       return refresh({
         source: 'invalidation',
         target: standingTargetOf(deps.presets.pending() ?? deps.presets.launch),
@@ -886,7 +824,6 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
    * not fabricate a Workspace from the Client cwd or a display label.
    */
   const confirmedHostWorkspaceId = (): string | undefined => {
-    if (deps.backend.kind === 'direct') return undefined
     const intent = deps.session.workspaceNextIntent?.snapshot().intent
     // The create intent is the owner: `intent` is the IDENTITY authority, so
     // the still-confirmed target stays usable while a DIFFERENT Add verifies
@@ -923,26 +860,6 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
       signal,
     })
   }
-  /**
-   * The Remote scoped-commands view (the command runtime's display/collision
-   * baseline): the Client registry's OWN descriptors are the only
-   * synchronously-readable authority (the Host catalog arrives through
-   * async snapshots; its claim precedence is enforced separately by
-   * hostClaimOf against the installed claims). Name-only summaries keep the
-   * collision baseline honest without inventing Host metadata.
-   */
-  const remoteListScopedCommands = (): readonly import('../../domain/catalog/surface.ts').SurfaceCommandSummary[] =>
-    deps.clientCommands.list().map(definition => ({
-      name: definition.name,
-      description: definition.description,
-      ...definition.input === undefined ? {} : {
-        input: {
-          hint: definition.input.hint,
-          ...definition.input.attachments === true ? { attachments: true } : {},
-        },
-      },
-    }))
-
   /**
    * The exact Direct attachment of a scope, validated in ONE synchronous
    * admission step: a stale scope throws `SupersededReadError` (never
@@ -1230,7 +1147,6 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
     try {
       const installed = registerTuiCommands(
         runner(), initial,
-        { ...(deps.directCatalog === undefined ? {} : { listGlobalCommands: deps.directCatalog.listGlobalCommands }) },
         deps.modelPresentation?.(),
         deps.presetPresentation?.(),
         // PR4-B2-A: the internal presentation seams the B2-A registrars consume.
@@ -1276,16 +1192,6 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
         // PO-5E: the same live read for the native `/acp` presenter.
         deps.acpPresentation?.(),
       )
-      // Per-name degradation notice (M3-4 PR2): a Host-claimed name (the
-      // Remote Host composition mounts `/export` itself) fails only ITS own
-      // registration — later commands still installed. The user sees the
-      // exact names, never a generic whole-pass failure.
-      if (installed.registrationFailures.length > 0) {
-        const names = installed.registrationFailures.join('; ')
-        deps.logError(`tui-runner: commands not registered (claimed by the Host composition): ${names}`)
-        deps.diag.warn('command name collisions', { failures: [...installed.registrationFailures] })
-        deps.notify(`not registered (claimed elsewhere): ${names}`, 'error')
-      }
       wasAdvertisedClaim = installed.wasAdvertised
       hostClaimOf = installed.hostClaimOf
       hostOriginClaimOf = installed.hostOriginClaimOf
@@ -1306,7 +1212,6 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
       // fact — `registerTuiCommands` supplies it only when the `/sessions`
       // registration really installed one.
       sessionBrowserOpener = installed.openSessionBrowser
-      backendOnboardingOpener = installed.openBackendOnboarding
       // Mouse PR4: the `/tasks` UI entry rides its own registration fact. An
       // absent member means THAT registration degraded (a genuine Host-owned
       // `/tasks`/`/subagents`), so the status segment's action is refused.
@@ -1323,27 +1228,12 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
         // Client-side fold).
         readAgent: (agent, readSignal) => {
           const remoteSessionId = remoteSessionIdOfCatalogTarget(agent)
-          if (remoteSessionId !== undefined) {
-            return readRemoteSurfaceCatalog(remoteSessionId, readSignal)
+          if (remoteSessionId === undefined) {
+            throw new Error('BUG: expected a Remote catalog target')
           }
-          const directCatalog = deps.directCatalog
-          if (directCatalog === undefined) {
-            throw new Error('BUG: the Direct catalog read capability is unavailable')
-          }
-          return directCatalog.readSurfaceCatalog(agent as unknown as ExactAgent, readSignal)
+          return readRemoteSurfaceCatalog(remoteSessionId, readSignal)
         },
-        // The sessionless (preset) target reads the STANDING skill catalog
-        // through the catalog capability (migration M1.8). The location
-        // identity is decided by the backend: Remote requires the confirmed
-        // Host WorkspaceId captured at refresh admission; Direct is co-located
-        // with the Host and reads its own client cwd. A Remote target without
-        // a confirmed Workspace is a LOCAL unavailable/incomplete projection
-        // (never an RPC with the Client cwd, never a fabricated complete []).
         readStanding: (presetId, workspaceId, readSignal): Promise<StandingSkillRead> => {
-          if (deps.backend.kind === 'direct') {
-            const location: StandingSkillLocation = { kind: 'co-located-directory', cwd: deps.clientCwd }
-            return deps.catalog.skills.standing(presetId, location, readSignal)
-          }
           if (workspaceId === undefined) {
             return Promise.resolve({
               catalog: { skills: [], complete: false },
@@ -1509,66 +1399,24 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
       skills: deps.catalog.skills,
       policy: deps.policy,
       surface: {
-        // PR4 §2.2: the Direct seams above (scoped commands, running, routing,
-        // stats, last assistant text) are Direct-only; the Remote branch
-        // supplies its own projection-backed equivalents below through the
-        // injected remote facts. The DISCRIMINATOR is the backend kind.
-        listScopedCommands: () => deps.backend.kind === 'direct'
-          ? deps.direct.listScopedCommands()
-          : remoteListScopedCommands(),
-        sessionRunning: (sessionId) => deps.backend.kind === 'direct'
-          ? attachmentForSession(sessionId).status === 'running'
-          : (deps.remoteFacts?.running(sessionId) ?? false),
+        sessionRunning: (sessionId) => deps.remoteFacts?.running(sessionId) ?? false,
         sessionRouting: (sessionId) => {
-          if (deps.backend.kind !== 'direct') {
-            // Provider/model use the SAME effective-selection port as the
-            // picker/status: a legal empty Session follows the current Host
-            // default, while an absent/malformed/pre-hydration projection stays
-            // unknown. Cwd remains the exact Session's own status fact.
-            const selection = deps.backend.catalog.models.sessionSelection(sessionId)
-            const facts = deps.remoteFacts?.sessionStatus(sessionId)
-            return {
-              provider: selection?.provider,
-              model: selection?.model,
-              cwd: facts?.cwd ?? '',
-            }
-          }
-          const agent = attachmentForSession(sessionId)
-          // `provider`/`model` are OPTIONAL in the DSH AgentOptions contract and
-          // the Direct composition may leave them unset: their absence is real
-          // semantic optionality, never an invariant break.
-          // `cwd` is the Session's EFFECTIVE directory (the same-session status
-          // projection), NOT the immutable header project: a committed
-          // `working-directory/change` moves every following command's directory,
-          // and an UNAVAILABLE read falls back to the documented Direct
-          // Client-local execution cwd — never to the old header project.
+          const selection = deps.backend.catalog.models.sessionSelection(sessionId)
+          const facts = deps.remoteFacts?.sessionStatus(sessionId)
           return {
-            provider: agent.options.provider,
-            model: agent.options.model,
-            cwd: deps.backend.sessionReader.sessionStatus(sessionId)?.cwd ?? deps.clientCwd,
+            provider: selection?.provider,
+            model: selection?.model,
+            cwd: facts?.cwd ?? '',
           }
         },
         sessionStats: (sessionId) => deps.direct.sessionStats(sessionId),
         lastAssistantText: (sessionId) => deps.direct.lastAssistantText(sessionId),
         refreshLiveCatalog: async (sessionId, source) => {
           if (!catalogRefreshAvailable()) return { kind: 'failed', error: 'catalog refresh unavailable' }
-          // PR4 §2.2: the Remote live refresh reads the command source
-          // (generation-fenced metadata) with the session id as the target —
-          // never a Direct Agent resolution.
-          if (deps.backend.kind !== 'direct') {
-            return requestCatalogRefresh({
-              source,
-              target: { kind: 'agent', key: deps.ownership.generation() },
-              agent: remoteCatalogTargetOf(sessionId),
-            })
-          }
-          // SYNC admission: the exact Direct owner is captured HERE, before the
-          // read awaits (§10.2).
-          const agent = attachmentForSession(sessionId)
           return requestCatalogRefresh({
             source,
             target: { kind: 'agent', key: deps.ownership.generation() },
-            agent: deps.toCatalogAgent(agent),
+            agent: remoteCatalogTargetOf(sessionId),
           })
         },
         refreshStandingCatalog: (presetId, source) => {
@@ -1577,17 +1425,7 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
           }
           return requestCatalogRefresh({ source, target: standingTargetOf(presetId) })
         },
-        promptAdmission: (sessionId, line, task) =>
-          // M3-4 PR3 (§10.2): the Remote branch RETIRES the Direct-Agent
-          // admission hook — the exact-owner resolution must not even run
-          // (argument evaluation would throw); Host business admission lives
-          // in the official Session write path. The DISCRIMINATOR is the
-          // explicit backend kind, never a capability flag (a future Remote
-          // shell-completion carrier must not silently re-open Direct
-          // attachment admission).
-          deps.backend.kind === 'direct'
-            ? deps.direct.promptAdmission(attachmentForSession(sessionId), draftHasImages(line, deps.drafts.images), async () => task())
-            : Promise.resolve(task()) as never,
+        promptAdmission: (_sessionId, _line, task) => Promise.resolve(task()) as never,
       },
     })
     buildRunner(runtime)
@@ -1685,17 +1523,11 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
       // semantic reader through the coordinator, repaint cheaply, no duplicated force).
       forceContextMeasurementResult: () => deps.status.forceContextMeasurementResult(),
       backendKind: deps.backend.kind,
-      ...(deps.backend.backendLaunchSource === undefined ? {} : { backendLaunchSource: deps.backend.backendLaunchSource }),
       // M6 UX PR2: the process-local daemon administration capability, when
       // this composition can prove the official local Profile identity.
       ...(deps.backend.profileDaemonAdmin === undefined
         ? {}
         : { profileDaemonAdmin: deps.backend.profileDaemonAdmin }),
-      // M6 UX PR2: the transient daemon→direct user-conversion intent,
-      // forwarded unchanged to the Settings command layer.
-      ...(deps.backend.recordBackendExitTransition === undefined
-        ? {}
-        : { recordBackendExitTransition: deps.backend.recordBackendExitTransition }),
       subscribeSessionScopeInvalidation: (listener) => deps.status.subscribeSessionScopeInvalidation(listener),
       // The session WRITE port (D2.1): ordinary prompts, Ctrl+S batch
       // delivery, exact queue removal, cancel and title ops go through the port.
@@ -1728,13 +1560,7 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
       // the official Session Markdown port at save time (`none`/`unavailable`
       // are reported then). The Client-local save dialog is the mounted-app
       // capability the handler checks.
-      // The minimal commands registry for the TUI's OWN registrations
-      // (migration M1.11) — the runner assembly dependency, never a Host
-      // capability exposed to command handlers. Direct-only on PR4: the
-      // Remote branch registers nothing into the Host service.
-      commandRegistry: deps.commandsRegistry(),
-      // The Client-owned registry (PR4 §D2): the TUI's OWN execution surface
-      // on Remote; the shared definition owner on both branches.
+      // The Client-owned registry (PR4 §D2): the TUI's OWN execution surface.
       clientCommands: deps.clientCommands,
       cwd: deps.clientCwd,
       imageStore: deps.drafts.images,
@@ -1750,7 +1576,7 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
       insertIntoEditor: (text) => deps.app()?.insertIntoEditor(text),
       // The shared prepared-input pipeline (skills build their message
       // through this — review finding 4).
-      prepareDraftMessage: (text) => prepareUserMessage(text, deps.drafts.images, deps.submission.prepareDeps()),
+      prepareTransportMessage: deps.prepareTransportMessage,
       // PR4 review round: the Remote branch's skill-gesture delivery must use
       // the transport-aware preparation (PreparedPrompt), exactly like an
       // ordinary prompt; absent on Direct.
@@ -1770,9 +1596,6 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
        * whole surface. */
       sessionCwd: () => deps.status.sessionCwd(),
       signal: deps.signal,
-      progressUpdatesState: deps.promptState.progressUpdates,
-      responseStyleState: deps.promptState.responseStyle,
-      gitAttributionState: deps.promptState.gitAttribution,
       /** Canonical display surface: /display and /focus both
        * read and mutate the shared DisplayState through one setter. */
       displayPreset: () => deps.displayState.preset,
@@ -1896,7 +1719,7 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
       createPluginManagerPage: (onYieldNavigation, onManageComputerUse) => deps.pluginManager.page(onYieldNavigation, onManageComputerUse),
       // The attachment-intake UX fence: the ONE production reader of the
       // transition gate. Staging an attachment while a transition is in flight
-      // (quiesce → commit) would inject a draft into a session about to be
+      // (freeze → commit) would inject a draft into a session about to be
       // retired. Semantic session writes never read this flag — they admit
       // through the operation barrier (SessionRuntime.withWriter).
       sessionTransitionPending: () => deps.transition.pending(),
@@ -1904,12 +1727,11 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
       // command-side switches run create AND commit inside one exclusive
       // section via this seam. Host fork dispatch is outside this FIFO;
       // forked-child adoption and rewind navigation use their own gated
-      // adoption path. `navigation` opts a USER NAVIGATION into the runtime's
-      // backend-owned admission: a `stop-and-quiesce` backend stops the
-      // captured owner before the admitted-writer drain, a `detach-client`
-      // backend only re-checks the captured scope; `/preset` and every other
+      // adoption path. `navigationScope` opts a USER NAVIGATION into the
+      // runtime's navigation admission: the captured scope's currentness is
+      // checked before the admitted-writer drain; `/preset` and every other
       // transition keep the plain admission.
-      withSessionTransition: <T>(task: () => Promise<T> | T, navigation?: NavigationIntent) =>
+      withSessionTransition: <T>(task: () => Promise<T> | T, navigationScope?: SessionScope) =>
         deps.transition.run(async () => {
           try {
             return await task()
@@ -1918,7 +1740,7 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
             // transitionTo; do not leave a deferred recall unresolved.
             deps.submission.settleQueueRecalls(false)
           }
-        }, navigation),
+        }, navigationScope),
       enterView: (childId: Id, label: string | undefined, mode: 'one-shot' | 'continuable', parentSessionId: Id, activity: 'running' | 'inactive') =>
         deps.viewer.enterView(childId, label, mode, parentSessionId, activity),
       requestExit: deps.requestExit,
@@ -2004,7 +1826,6 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
     // TSP-7 Welcome D: the `/sessions` UI entry and its real availability.
     openSessionBrowser,
     openStartupSessionBrowser,
-    openBackendOnboarding: () => backendOnboardingOpener?.(),
     sessionBrowserAvailable,
     // Mouse PR4: the `/tasks` UI entry and its real availability (the
     // registration fact AND the live mounted Task Center capability).

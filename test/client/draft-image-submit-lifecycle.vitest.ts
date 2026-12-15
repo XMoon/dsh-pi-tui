@@ -134,7 +134,7 @@ function startHarness(options: { failSessionCreate?: boolean } = {}): Harness {
     },
     consumeDraftAttachments: (text) => { consumeDraftAttachments(text, store, files) },
     markDispatch: () => {},
-    beginLocalSubmission: () => {},
+    prepareSubmissionFeedback: () => {},
     settleLocalSubmission: () => {},
     settleSubmitAck: () => {},
     notify: (message) => { notices.push(message) },
@@ -192,15 +192,10 @@ function startHarness(options: { failSessionCreate?: boolean } = {}): Harness {
       ensureSession: async () => {
         if (options.failSessionCreate === true) throw new Error('deferred session creation failed')
       },
-      beginCommandSettlement: () => {},
-      abortCommandSettlement: () => {},
-      settleCommandSettlement: () => {},
       trackSettlementWork: () => {},
     },
     submissionRuntime,
     command: command as unknown as SubmissionControllerDeps<AgentLike>['command'],
-    commandPlane: { available: () => false, execute: async () => undefined, findHandler: () => undefined },
-    backendKind: 'direct',
     backend: {
       hostFile: { canonicalizeMentions: async (_scope: unknown, text: string) => text } as never,
       pendingInputReader: { snapshot: () => undefined },
@@ -210,13 +205,7 @@ function startHarness(options: { failSessionCreate?: boolean } = {}): Harness {
     drafts: { images: store, files },
     status: { sessionCwd: () => '/tmp' },
     surface: { refreshPendingInput: () => {} },
-    history: {
-      persist: () => {},
-      persistAfterSession: async (resolveSession, persist) => {
-        const sessionId = await resolveSession()
-        persist?.(sessionId)
-      },
-    },
+    submissionPresentation: { snapshot: () => undefined },
     viewer: { isViewing: () => false },
     extensions: {
       findContribution: () => undefined,
@@ -244,7 +233,7 @@ function startHarness(options: { failSessionCreate?: boolean } = {}): Harness {
   const controller = createSubmissionController<AgentLike>(deps)
 
   app = new TuiApp(vt, {
-    onSubmit: (text, request, scopeToken) => { controller.submit(text, request, scopeToken) },
+    onSubmit: (text, request) => { controller.submit(text, request) },
     onExit: () => {},
   }, {
     draftImagePreviewSource: { values: () => store.values() },

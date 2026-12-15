@@ -458,7 +458,7 @@ test('the footer stats line and the About rows are SEPARATE contracts', async ()
   assert.equal(footerLine.split(' | ')[0], '↑2.6k ↓5.5k R20k CH91.9%', `shared pi vocabulary:\n${footerLine}`)
 
   const view = {
-    runtime: { tui: 'test', dsh: undefined, backend: 'direct' },
+    runtime: { tui: 'test', dsh: undefined, backend: 'remote' },
     session: {
       kind: 'ready',
       sessionId: 'sess-footer-about',

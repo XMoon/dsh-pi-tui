@@ -357,11 +357,10 @@ test('production admission: a pane with the native presenter reaches the REAL /a
     await waitUntil('renderer ready', () => boot.pane.output.text().includes('dock.composer'))
     boot.pane.key('/acp\r')
     // The post-classification TSP gate admitted `/acp` because the native
-    // presenter is available, and the REAL registered handler ran. On this
-    // Direct-backed boot the handler emits its OWN explicit Split-Client
-    // refusal — never the generic "UI is not available in TSP" refusal.
-    await waitUntil('the registered /acp handler was reached', () =>
-      boot.pane.output.text().includes('ACP server controls are available only in a Split Client.'))
+    // presenter is available, and the REAL registered handler opened the native
+    // `/acp` picker — never the generic "UI is not available in TSP" refusal.
+    await waitUntil('the registered /acp handler opened the native picker', () =>
+      picker(boot.pane) !== undefined)
     assert.equal(
       boot.pane.output.text().includes("This command's UI is not available in TSP yet"), false,
       'the capability gate must not refuse a mounted native /acp presenter',

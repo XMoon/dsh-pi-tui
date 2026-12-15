@@ -69,7 +69,6 @@ function mountBoundaryHarness(turns: number, options: {
   const extension = { calls: 0, answer: options.extensionAnswer }
   const routingSource = {
     viewedChildId: () => undefined,
-    observeDirectPendingSubmissionEvent: () => false,
     main: () => ({ folder, window: controller, previews: [] }),
     mainFolder: () => folder,
     extendLoadedHistory: () => {
@@ -94,11 +93,9 @@ function mountBoundaryHarness(turns: number, options: {
     workspaceRoot: '/tmp',
     iconStyle: 'emoji',
     displayState: { preset: 'compact' },
-    historySearchSource: { search: () => Promise.reject(new Error('not exercised by this test')) },
     readImage: () => Promise.reject(new Error('not exercised by this test')),
     imageScope: () => undefined,
     present: { call: () => undefined, result: () => undefined },
-    sessionCwd: () => '/tmp',
     captureHistoryScope: () => ({ sessionId: 'session-boundary-test', isCurrent: () => true }),
     onTerminalResize: () => {},
     copySelection: async () => false,

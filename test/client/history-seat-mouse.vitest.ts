@@ -21,8 +21,7 @@ import { createAppLifecycleGuard } from '../support/app-lifecycle-guard.ts'
 import { afterEach, test } from 'vitest'
 import { stripTerminalSequences, visibleWidth } from '@xmoon76/pi-tui'
 import { TuiApp } from '../../src/tui-app.ts'
-import type { HistorySearchResult, HistorySearchSource } from '../../src/client/history/search.ts'
-import type { RemoteHistoryOpenScope } from '../../src/client/history/remote-scope.ts'
+import type { RemoteHistoryDirectoryState, RemoteHistoryOpenScope } from '../../src/client/history/remote-scope.ts'
 import {
   createRemoteHistorySeat,
   type RemoteHistorySeatOptions,
@@ -79,8 +78,16 @@ const wheelDown = (vt: VirtualTerminal, row: number, col: number): void => {
   vt.sendInput(`\x1b[<65;${col + 1};${row + 1}M`)
 }
 
-function row(content: string, ts: number, cwd = '/work/a', id = content): HistorySearchResult {
-  return { id, content, cwd, ts, sourceFile: '/a/h.jsonl', sourceByteOffset: 0 }
+interface MouseRow {
+  readonly id: string
+  readonly content: string
+  readonly cwd: string
+  readonly ts: number
+  readonly sessionId?: string
+}
+
+function row(content: string, ts: number, cwd = '/work/a', id = content): MouseRow {
+  return { id, content, cwd, ts }
 }
 
 interface Harness {
@@ -88,23 +95,118 @@ interface Harness {
   readonly app: TuiApp
   readonly copied: string[]
   readonly notices: string[]
-  /** The MUTABLE live result page the injected source returns. */
-  readonly rows: HistorySearchResult[]
+  /** The MUTABLE live result page the Remote read port serves. */
+  readonly rows: MouseRow[]
   /** EVERY terminal write chunk, in order (the mode-sequence witness). */
   readonly writes: string[]
   /** Every editor submit (an accept must NEVER submit). */
   readonly submitted: string[]
-  /** How many searches the injected source has been asked to run. */
+  /** How many searches the Remote read port has been asked to run. */
   readonly searches: () => number
+  readonly port: RemoteMouseReadPort
 }
 
 type MountedMouseApp = Pick<Harness, 'vt' | 'app'>
 
+function remoteScope(options: {
+  readonly initialScope: 'session' | 'all'
+  readonly directory: RemoteHistoryDirectoryState
+  readonly isCurrent?: () => boolean
+}): RemoteHistoryOpenScope {
+  const listeners = new Set<() => void>()
+  return {
+    initialScope: options.initialScope,
+    directory: () => options.directory,
+    isCurrent: options.isCurrent ?? (() => true),
+    subscribe: (listener) => {
+      listeners.add(listener)
+      return () => { listeners.delete(listener) }
+    },
+    dispose: () => {},
+  }
+}
+
+/** Structural Host read over a mutable mounted page: every search returns the
+ *  current page as real HistorySearchItems, exact body reads serve the same
+ *  row content, and scripted partial responses drive real seat refreshes. */
+class RemoteMouseReadPort implements HistorySearchReadPort {
+  readonly searchCalls: HistorySearchRequest[] = []
+  readonly responses: HistorySearchResponse[] = []
+  readonly rows: MouseRow[]
+  readonly sessionId: string
+
+  constructor(rows: MouseRow[], sessionId: string) {
+    this.rows = rows
+    this.sessionId = sessionId
+  }
+
+  itemOf(entry: MouseRow): HistorySearchItem {
+    const sessionId = entry.sessionId ?? this.sessionId
+    return {
+      sessionId,
+      messageId: entry.id,
+      firstEventSeq: 1,
+      acceptedAt: entry.ts,
+      effectiveCwd: entry.cwd,
+      preview: entry.content.split('\n')[0] ?? entry.content,
+      contentLength: entry.content.length,
+      contentSha256: remoteSha256(entry.content),
+      hasNonText: false,
+    }
+  }
+
+  async search(request: HistorySearchRequest, signal: AbortSignal): Promise<HistorySearchResponse> {
+    this.searchCalls.push(request)
+    if (signal.aborted) throw new DOMException('aborted', 'AbortError')
+    const scripted = this.responses.shift()
+    if (scripted !== undefined) return scripted
+    return {
+      kind: 'ready',
+      generation: REMOTE_MOUSE_GENERATION,
+      items: this.rows.map(entry => this.itemOf(entry)),
+      nextCursor: null,
+    }
+  }
+
+  async readText(request: HistoryReadTextRequest, signal: AbortSignal): Promise<HistoryReadTextResponse> {
+    if (signal.aborted) throw new DOMException('aborted', 'AbortError')
+    const entry = this.rows.find((candidate) => {
+      const item = this.itemOf(candidate)
+      return item.sessionId === request.sessionId && item.messageId === request.messageId
+    })
+    if (entry === undefined) return { kind: 'unavailable', reason: 'not-found' }
+    const text = entry.content
+    const chunk = text.slice(request.offset, request.offset + request.limit)
+    const nextOffset = request.offset + chunk.length < text.length ? request.offset + chunk.length : null
+    return { kind: 'ready', chunk, nextOffset, contentLength: text.length }
+  }
+
+  async readSessionRecall(
+    request: HistorySessionRecallRequest,
+    signal: AbortSignal,
+  ): Promise<HistorySessionRecallResponse> {
+    if (signal.aborted) throw new DOMException('aborted', 'AbortError')
+    return { kind: 'ready', sessionId: request.sessionId, items: [] }
+  }
+}
+
+interface StartAppOptions {
+  readonly directory?: RemoteHistoryDirectoryState
+  readonly onExit?: () => void
+  readonly refreshMs?: number
+}
+
 /** The REAL app with a recording clipboard capability and an owned runner that
- *  really executes (so the payload chain stays real). The search source reads a
- *  mutable page, so a test can commit a DIFFERENT result set under the same
- *  painted cells. */
-function startApp(rows: HistorySearchResult[], columns = 100, terminalRows = 30, sessionId?: string): Harness {
+ *  really executes (so the payload chain stays real). The official Remote seat
+ *  reads a mutable page through a structural HistorySearchReadPort, so a test
+ *  can commit a DIFFERENT result set under the same painted cells. */
+function startApp(
+  rows: MouseRow[],
+  columns = 100,
+  terminalRows = 30,
+  sessionId?: string,
+  options: StartAppOptions = {},
+): Harness {
   const vt = new VirtualTerminal(columns, terminalRows)
   // Record the PHYSICAL byte stream the surface writes: the regular-root
   // negative must prove that no mouse mode was ever enabled, and the viewport
@@ -114,24 +216,36 @@ function startApp(rows: HistorySearchResult[], columns = 100, terminalRows = 30,
   const notices: string[] = []
   const submitted: string[] = []
   const page = [...rows]
-  let searchCount = 0
+  const port = new RemoteMouseReadPort(page, sessionId ?? REMOTE_MOUSE_SESSION)
+  const directory = options.directory ?? { available: true, cwd: '/work/a' }
   const app = new TuiApp(vt, {
     onSubmit: (text: string) => { submitted.push(text) },
-    onExit: () => {},
-    runOwned: (_label, task, options) => {
+    onExit: options.onExit ?? (() => {}),
+    runOwned: (_label, task, runOptions) => {
       void Promise.resolve()
         .then(() => task())
-        .then(result => options.onResult?.(result), error => options.onError?.(error))
+        .then(result => runOptions.onResult?.(result), error => runOptions.onError?.(error))
     },
   }, {
-    historySearchSource: {
-      search: async () => {
-        searchCount += 1
-        return { results: [...page], exhausted: true }
-      },
-    } satisfies HistorySearchSource,
-    historySearchCwd: () => '/work/a',
-    captureHistoryScope: () => ({ sessionId, isCurrent: () => true }),
+    captureHistoryScope: () => {
+      const isCurrent = () => true
+      return {
+        sessionId,
+        isCurrent,
+        remote: remoteScope({
+          initialScope: sessionId === undefined ? 'all' : 'session',
+          directory,
+          isCurrent,
+        }),
+      }
+    },
+    historySearchRead: port,
+    historySearchDiag: QUIET_DIAG,
+    historySeatFactory: (seatOptions: RemoteHistorySeatOptions) => createRemoteHistorySeat({
+      ...seatOptions,
+      debounceMs: 1,
+      refreshMs: options.refreshMs ?? 50,
+    }),
     copySelection: async (text: string) => {
       copied.push(text)
       return true
@@ -144,7 +258,7 @@ function startApp(rows: HistorySearchResult[], columns = 100, terminalRows = 30,
     notices.push(text)
     originalNotify(text, kind)
   }
-  return { vt, app, copied, notices, rows: page, writes, submitted, searches: () => searchCount }
+  return { vt, app, copied, notices, rows: page, writes, submitted, searches: () => port.searchCalls.length, port }
 }
 
 const REMOTE_MOUSE_SESSION = 'ses_mouse'
@@ -245,12 +359,9 @@ const remoteTailText = [
   ...Array.from({ length: 40 }, (_, index) => `tail detail line ${String(index).padStart(2, '0')}`),
 ].join('\n')
 
-const freshRemoteScope = (): RemoteHistoryOpenScope => ({
+const freshRemoteScope = (): RemoteHistoryOpenScope => remoteScope({
   initialScope: 'session',
-  directory: () => ({ available: false, reason: 'directory-unavailable' }),
-  isCurrent: () => true,
-  subscribe: () => () => {},
-  dispose: () => {},
+  directory: { available: false, reason: 'directory-unavailable' },
 })
 
 type RemoteTailHarness = MountedMouseApp & {
@@ -311,9 +422,24 @@ async function openFullscreenHistory(h: MountedMouseApp): Promise<void> {
   await h.vt.waitForRender()
 }
 
+/** Wait until the selected Remote row's exact body is verified and painted with
+ *  its operable actions (exact-body reads settle asynchronously after the page). */
+async function waitForExactBody(h: MountedMouseApp, label?: string): Promise<void> {
+  await waitFor(() => {
+    const lines = rawView(h.vt)
+    const selected = lines.find(line => line.startsWith('> ')) ?? ''
+    const actions = lines.some(line =>
+      line.includes('Copy All [Alt+C]') || line.includes('Alt+C copy'))
+    return actions && (label === undefined || selected.includes(label))
+  }, `the exact Remote body${label === undefined ? '' : ` for ${label}`}`)
+  await h.vt.waitForRender()
+}
+
 test('fullscreen seat: padded and empty reserve rows are inert, and a stale press cannot act after replacement', async () => {
   const h = startApp([row('alpha prompt', 3, '/work/a', 'id-a')])
   await openFullscreenHistory(h)
+  await waitFor(() => rowOf(h.vt, 'alpha prompt') >= 0, 'the initial alpha result')
+  await waitForExactBody(h, 'alpha prompt')
   const frame = (): string[] => rawView(h.vt)
   const alphaRow = rowOf(h.vt, 'alpha prompt')
   const col = frame()[alphaRow]?.indexOf('alpha') ?? 0
@@ -342,6 +468,7 @@ test('fullscreen seat: padded and empty reserve rows are inert, and a stale pres
   press(h.vt, alphaRow, col)
   h.rows.length = 0
   await research(h)
+  await waitFor(() => rowOf(h.vt, 'No matches') >= 0, 'the empty Remote page')
   release(h.vt, alphaRow, col)
   await h.vt.waitForRender()
   assert.equal(h.app.getDraft(), '', 'a stale press cannot accept a replacement/blank target')
@@ -351,7 +478,7 @@ test('fullscreen seat: padded and empty reserve rows are inert, and a stale pres
   // The empty page paints the SAME physical boundaries, and its status row /
   // padded reserve are both inert.
   assert.deepEqual(boundary(), readyBoundary, 'empty and ready pages keep identical seat boundaries')
-  const statusRow = rowOf(h.vt, 'No matching history')
+  const statusRow = rowOf(h.vt, 'No matches')
   assert.ok(statusRow >= 0, `the empty status must paint:\n${view(h.vt)}`)
   press(h.vt, statusRow, 4)
   release(h.vt, statusRow, 4)
@@ -374,6 +501,12 @@ test('fullscreen seat: wheel scrolls the region under the pointer only', async (
   const longRow = rowOf(h.vt, 'entry 0')
   assert.ok(longRow >= 0, `the list must paint:\n${view(h.vt)}`)
   h.vt.sendInput('\x1b[A') // up wraps to the LAST result (the long prompt)
+  await waitFor(() => {
+    const lines = rawView(h.vt)
+    return (lines.find(line => line.startsWith('> ')) ?? '').includes('source line 0')
+      && lines.some(line => line.includes('Preview ') && line.includes('/200'))
+      && lines.some(line => line.includes('Use Selected [Enter]'))
+  }, 'the long exact body Preview')
   await h.vt.waitForRender()
   const headingBefore = rawView(h.vt).find(line => line.includes('Preview ') && line.includes('/')) ?? ''
   assert.ok(headingBefore.includes('1-'), `the Preview starts at its first row: ${headingBefore}`)
@@ -394,7 +527,7 @@ test('fullscreen seat: wheel scrolls the region under the pointer only', async (
     'the Preview wheel must not move the results selection')
   // …and the wheel over the LIST moves only the selection.
   const previewAfterListWheel = rawView(h.vt).find(line => line.includes('Preview ') && line.includes('/')) ?? ''
-  wheelDown(h.vt, listRow, 4)
+  wheelUp(h.vt, listRow, 4)
   await h.vt.waitForRender()
   assert.notEqual(rawView(h.vt).find(line => line.startsWith('> ')) ?? '', listSelectionBefore,
     'the list wheel must move the results selection')
@@ -406,6 +539,7 @@ test('fullscreen seat: the Preview drag copies the exact original substring', as
   const prompt = 'first line\nsecond line with trailing  \nthird'
   const h = startApp([row(prompt, 1, '/work/a', 'p1')])
   await openFullscreenHistory(h)
+  await waitForExactBody(h, 'first line')
   // The row directly under the painted Preview heading.
   const first = rowOf(h.vt, 'Preview ') + 1
   assert.ok(rowOf(h.vt, 'first line') >= 0, `the Preview must paint the source:\n${view(h.vt)}`)
@@ -426,21 +560,40 @@ test('fullscreen seat: the Preview drag copies the exact original substring', as
 })
 
 test('fullscreen seat: a result press resolves by ID, and a page that moved under it never transfers the selection', async () => {
-  // press A → an async search replaces the page so the PRESSED CELL now holds B
-  // (A moved to another row and stays selected by its stable id) → release+click
-  // must not move the selection to B, and must not accept anything.
-  const h = startApp([row('alpha prompt', 1, '/work/a', 'id-a'), row('extra prompt', 2, '/work/a', 'id-x')])
+  // press A → an automatic Remote refresh replaces the page so the PRESSED CELL
+  // now holds B (A moved to another row and stays selected by its stable id) →
+  // release+click must not move the selection to B, and must not accept anything.
+  const alpha = row('alpha prompt', 1, '/work/a', 'id-a')
+  const extra = row('extra prompt', 2, '/work/a', 'id-x')
+  const beta = row('BETA prompt', 9, '/work/a', 'id-b')
+  const h = startApp([alpha, extra], 100, 30, undefined, { refreshMs: 500 })
+  const port = h.port
+  // The refresh page owns both rows' exact body texts.
+  h.rows.length = 0
+  h.rows.push(beta, alpha)
+  port.responses.push(
+    {
+      kind: 'partial',
+      items: [alpha, extra].map(entry => port.itemOf(entry)),
+      progress: { settled: 1, total: 2 },
+    },
+    {
+      kind: 'partial',
+      items: [beta, alpha].map(entry => port.itemOf(entry)),
+      progress: { settled: 2, total: 2 },
+    },
+  )
   await openFullscreenHistory(h)
+  await waitFor(() => rowOf(h.vt, 'alpha prompt') >= 0, 'the initial partial result')
+  await waitForExactBody(h, 'alpha prompt')
   const pressedRow = rowOf(h.vt, 'alpha prompt')
   assert.ok(pressedRow >= 0, `alpha must paint:\n${view(h.vt)}`)
   press(h.vt, pressedRow, 4)
   await h.vt.waitForRender()
   assert.ok(rawView(h.vt).some(line => line.startsWith('> ') && line.includes('alpha prompt')),
     'the press selects the pressed result')
-  // The page is REPLACED: BETA takes the pressed cells, alpha moves below it.
-  h.rows.length = 0
-  h.rows.push(row('BETA prompt', 9, '/work/a', 'id-b'), row('alpha prompt', 1, '/work/a', 'id-a'))
-  await research(h)
+  // The page is REFRESHED: BETA takes the pressed cells, alpha moves below it.
+  await waitFor(() => rowOf(h.vt, 'BETA prompt') >= 0, 'the refreshed page')
   const betaRow = rowOf(h.vt, 'BETA prompt')
   const alphaRow = rowOf(h.vt, 'alpha prompt')
   assert.ok(betaRow >= 0 && alphaRow >= 0 && alphaRow > betaRow,
@@ -465,6 +618,8 @@ test('negative: the regular main screen writes no mouse mode and honors no point
   await h.vt.waitForRender()
   h.writes.length = 0 // only the regular-root History section is asserted
   h.vt.sendInput('\x12')
+  await waitFor(() => rowOf(h.vt, 'alpha prompt') >= 0 && rowOf(h.vt, 'beta prompt') >= 0,
+    'the regular-root results')
   await h.vt.waitForRender()
   const alphaRow = rowOf(h.vt, 'alpha prompt')
   const betaRow = rowOf(h.vt, 'beta prompt')
@@ -505,6 +660,7 @@ test('fullscreen actions: Copy All [Alt+C] copies the EXACT entry bytes (newline
   const prompt = '  leading\n中文行 with trailing  \nlast'
   const h = startApp([row(prompt, 1, '/work/a', 'p1')])
   await openFullscreenHistory(h)
+  await waitForExactBody(h, 'leading')
   const headingRow = rowOf(h.vt, 'Copy All [Alt+C]')
   assert.ok(headingRow >= 0, `the action heading must paint:\n${view(h.vt)}`)
   const col = colOf(h.vt, headingRow, 'Copy All [Alt+C]')
@@ -520,6 +676,7 @@ test('fullscreen actions: Copy All [Alt+C] copies the EXACT entry bytes (newline
 test('fullscreen actions: Use Selected [Enter] accepts the pressed entry; a page that moved under it refuses', async () => {
   const h = startApp([row('result A', 1, '/work/a', 'id-a')])
   await openFullscreenHistory(h)
+  await waitForExactBody(h, 'result A')
   const headingRow = rowOf(h.vt, 'Use Selected [Enter]')
   const col = colOf(h.vt, headingRow, 'Use Selected [Enter]')
   assert.ok(headingRow >= 0 && col >= 0, `the Use action must paint:\n${view(h.vt)}`)
@@ -529,12 +686,13 @@ test('fullscreen actions: Use Selected [Enter] accepts the pressed entry; a page
   h.rows.length = 0
   h.rows.push(row('result B', 2, '/work/a', 'id-b'))
   await research(h)
-  assert.ok(rowOf(h.vt, 'result B') >= 0, `the replacement page must paint:\n${view(h.vt)}`)
+  await waitForExactBody(h, 'result B')
   release(h.vt, headingRow, col + 1)
   await h.vt.waitForRender()
   assert.equal(h.app.getDraft(), '', 'a button pressed for A must never accept B')
 
   // Positive control on the SAME panel: the freshly painted button accepts.
+  await waitForExactBody(h, 'result B')
   const freshRow = rowOf(h.vt, 'Use Selected [Enter]')
   const freshCol = colOf(h.vt, freshRow, 'Use Selected [Enter]')
   press(h.vt, freshRow, freshCol + 'Use Selected [Enter]'.length - 1)
@@ -546,33 +704,27 @@ test('fullscreen actions: Use Selected [Enter] accepts the pressed entry; a page
 
 test('fullscreen cancellation: Esc closes the seat without exiting or interrupting', async () => {
   let exits = 0
-  const vt = new VirtualTerminal(100, 30)
-  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => { exits += 1 } }, {
-    historySearchSource: { search: async () => ({ results: [row('alpha prompt', 1)], exhausted: true }) },
-    captureHistoryScope: () => ({ sessionId: undefined, isCurrent: () => true }),
-  })
-  app.start()
-  startedApps.add(app)
-  app.setDraft('my draft')
-  await vt.waitForRender()
-  app.setFullscreen(true)
-  await vt.waitForRender()
-  vt.sendInput('\x12')
-  await vt.waitForRender()
-  assert.ok(rawView(vt).some(line => line.includes('alpha prompt')), `History must open:\n${view(vt)}`)
-  vt.sendInput('\x1b')
-  await vt.waitForRender()
-  assert.ok(!rawView(vt).some(line => line.includes('Input History')),
-    `Esc must close the History seat:\n${view(vt)}`)
+  const h = startApp([row('alpha prompt', 1)], 100, 30, undefined, { onExit: () => { exits += 1 } })
+  h.app.setDraft('my draft')
+  await h.vt.waitForRender()
+  h.app.setFullscreen(true)
+  await h.vt.waitForRender()
+  h.vt.sendInput('\x12')
+  await waitFor(() => view(h.vt).includes('alpha prompt'), 'History must open')
+  h.vt.sendInput('\x1b')
+  await h.vt.waitForRender()
+  assert.ok(!view(h.vt).includes('Input History'),
+    `Esc must close the History seat:\n${view(h.vt)}`)
   assert.equal(exits, 0, 'Esc while History owns the seat must never reach the exit/quit admission')
-  assert.equal(app.getDraft(), 'my draft', 'Esc must leave the draft untouched')
+  assert.equal(h.app.getDraft(), 'my draft', 'Esc must leave the draft untouched')
 })
 
 test('fullscreen cancellation: a fullscreen swap keeps the SAME panel and drops the stale gesture', async () => {
   const h = startApp([row('alpha prompt', 1, '/work/a', 'id-a'), row('beta prompt', 2, '/work/a', 'id-b')])
   await openFullscreenHistory(h)
+  await waitForExactBody(h, 'alpha prompt')
   h.vt.sendInput('\x1b[B') // select beta
-  await h.vt.waitForRender()
+  await waitForExactBody(h, 'beta prompt')
   const actionRow = rowOf(h.vt, 'Use Selected [Enter]')
   assert.ok(actionRow >= 0)
   press(h.vt, actionRow, colOf(h.vt, actionRow, 'Use Selected [Enter]'))
@@ -597,6 +749,7 @@ test('fullscreen cancellation: a fullscreen swap keeps the SAME panel and drops 
 test('fullscreen actions: an action pressed before a resize never fires at the stale geometry', async () => {
   const h = startApp([row('alpha prompt', 1, '/work/a', 'id-a')], 120, 40)
   await openFullscreenHistory(h)
+  await waitForExactBody(h, 'alpha prompt')
   const headingRow = rowOf(h.vt, 'Use Selected [Enter]')
   const col = colOf(h.vt, headingRow, 'Use Selected [Enter]')
   assert.ok(headingRow >= 0 && col >= 0, `the Use action must paint:\n${view(h.vt)}`)
@@ -616,7 +769,7 @@ test('cancellation: a pointer press does not survive a Question park/restore rou
   await openFullscreenHistory(h)
   h.vt.sendInput('alp')
   await waitFor(() => h.searches() === 2, 'the query before park')
-  await h.vt.waitForRender()
+  await waitForExactBody(h, 'alpha prompt')
   const headingRow = rowOf(h.vt, 'Use Selected [Enter]')
   const col = colOf(h.vt, headingRow, 'Use Selected [Enter]')
   assert.ok(headingRow >= 0 && col >= 0, `the Use action must paint:\n${view(h.vt)}`)
@@ -645,6 +798,7 @@ test('fullscreen mouse: a right or middle SGR button can never select, drag or a
     row('beta prompt', 2, '/work/a', 'id-b'),
   ])
   await openFullscreenHistory(h)
+  await waitForExactBody(h, 'alpha prompt')
   const alphaRow = rowOf(h.vt, 'alpha prompt')
   const betaRow = rowOf(h.vt, 'beta prompt')
   const actionRow = rowOf(h.vt, 'Use Selected [Enter]')
@@ -669,6 +823,7 @@ test('fullscreen mouse: a right or middle SGR button can never select, drag or a
   const betaCol = colOf(h.vt, betaRow, 'beta')
   press(h.vt, betaRow, betaCol + 1)
   release(h.vt, betaRow, betaCol + 1)
+  await waitFor(() => marker().includes('beta prompt'), 'the left button selection')
   await h.vt.waitForRender()
   assert.ok(marker().includes('beta prompt'), 'the left button still selects')
 })
@@ -698,18 +853,20 @@ test('a pure-mouse Scope → result → Use journey replaces the draft and never
   h.app.setDraft('keep this draft')
   await h.vt.waitForRender()
   await openFullscreenHistory(h)
+  await waitForExactBody(h, 'alpha prompt')
   // Scope: the Fullscreen footer's complete span toggles the search scope.
   await clickPainted(h, 'Scope [Tab]')
   await waitFor(() => h.searches() >= 2, 'the scope-triggered search')
   await h.vt.waitForRender()
   assert.ok(h.app.getDraft() === 'keep this draft', 'Scope must never touch the draft')
+  await waitForExactBody(h, 'alpha prompt')
   // A result row click only selects.
   const betaRow = rowOf(h.vt, 'beta prompt')
   assert.ok(betaRow >= 0, `the results must paint after the scope change:\n${view(h.vt)}`)
   const betaCol = rawView(h.vt)[betaRow]!.indexOf('beta prompt')
   press(h.vt, betaRow, betaCol)
   release(h.vt, betaRow, betaCol)
-  await h.vt.waitForRender()
+  await waitForExactBody(h, 'beta prompt')
   assert.ok(rawView(h.vt).some(line => line.startsWith('> ') && line.includes('beta prompt')))
   assert.equal(h.app.getDraft(), 'keep this draft', 'a result click never accepts')
   // The heading's Use action accepts into the EDITOR without submitting.
@@ -865,30 +1022,25 @@ test('Remote fullscreen mouse: tail wheel and tail click request one page each, 
 
 test('the Footer Cancel closes the empty page and keeps the draft and the app alive', async () => {
   let exits = 0
-  const vt = new VirtualTerminal(80, 24)
-  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => { exits += 1 } }, {
-    historySearchSource: { search: async () => ({ results: [], exhausted: true }) },
-    captureHistoryScope: () => ({ sessionId: undefined, isCurrent: () => true }),
-  })
-  app.start()
-  startedApps.add(app)
-  app.setDraft('my draft')
-  await vt.waitForRender()
-  app.setFullscreen(true)
-  await vt.waitForRender()
-  vt.sendInput('\x12')
-  await vt.waitForRender()
-  const h: Harness = { vt, app, copied: [], notices: [], rows: [], writes: vt.writes, submitted: [], searches: () => 0 }
-  assert.ok(view(vt).includes('Input History'), `the empty History seat must paint:\n${view(vt)}`)
+  const h = startApp([], 80, 24, undefined, { onExit: () => { exits += 1 } })
+  h.app.setDraft('my draft')
+  await h.vt.waitForRender()
+  h.app.setFullscreen(true)
+  await h.vt.waitForRender()
+  h.vt.sendInput('\x12')
+  await waitFor(() => view(h.vt).includes('Input History') && rawView(h.vt).some(line => line.includes('No matches')),
+    'the empty History seat')
+  await h.vt.waitForRender()
   await clickPainted(h, 'Cancel [Esc]')
-  assert.ok(!view(vt).includes('Input History'), `the Footer Cancel closes the seat:\n${view(vt)}`)
-  assert.equal(app.getDraft(), 'my draft', 'closing must leave the draft untouched')
+  assert.ok(!view(h.vt).includes('Input History'), `the Footer Cancel closes the seat:\n${view(h.vt)}`)
+  assert.equal(h.app.getDraft(), 'my draft', 'closing must leave the draft untouched')
   assert.equal(exits, 0, 'closing History must never exit the TUI')
 })
 
 test('the narrow Footer Use fallback accepts when the heading dropped its button', async () => {
   const h = startApp([row('narrow prompt', 1, '/work/a', 'id-n')], 44, 20)
   await openFullscreenHistory(h)
+  await waitForExactBody(h, 'narrow prompt')
   const heading = rawView(h.vt).find(line => line.includes('Preview')) ?? ''
   assert.ok(!heading.includes('Use Selected [Enter]'), `the 44-column heading drops Use:\n${heading}`)
   const footer = rawView(h.vt).find(line => line.includes('Cancel [Esc]')) ?? ''
@@ -901,6 +1053,7 @@ test('the narrow Footer Use fallback accepts when the heading dropped its button
 test('Expand [F2] changes only the seat presentation and the Footer verb follows', async () => {
   const h = startApp([row('alpha prompt', 1, '/work/a', 'id-a')])
   await openFullscreenHistory(h)
+  await waitForExactBody(h, 'alpha prompt')
   const before = rowOf(h.vt, 'Input History')
   assert.ok(before >= 0)
   const expand = rawView(h.vt).find(line => line.includes('Expand [F2]'))
@@ -917,6 +1070,7 @@ test('Expand [F2] changes only the seat presentation and the Footer verb follows
 test('a Footer Cancel pressed before a Question park never acts after the restore', async () => {
   const h = startApp([row('alpha prompt', 1, '/work/a', 'id-a')])
   await openFullscreenHistory(h)
+  await waitForExactBody(h, 'alpha prompt')
   const footerRow = rowOf(h.vt, 'Cancel [Esc]')
   const footerCol = rawView(h.vt)[footerRow]!.indexOf('Cancel [Esc]')
   assert.ok(footerRow >= 0 && footerCol >= 0)
@@ -944,6 +1098,7 @@ test('a pure-mouse Header scope → result → Use journey writes the editor dra
   h.app.setDraft('keep this draft')
   await h.vt.waitForRender()
   await openFullscreenHistory(h)
+  await waitForExactBody(h, 'alpha prompt')
   const header = rawView(h.vt).find(line => line.includes('Input History')) ?? ''
   assert.ok(header.includes('[Current Session]')
     && header.includes('Current Directory')
@@ -951,7 +1106,7 @@ test('a pure-mouse Header scope → result → Use journey writes the editor dra
   const before = h.searches()
   await clickPainted(h, 'All Directories')
   await waitFor(() => h.searches() > before, 'the direct scope search')
-  await h.vt.waitForRender()
+  await waitForExactBody(h, 'alpha prompt')
   assert.ok(rawView(h.vt).some(line => line.includes('[All Directories]')),
     `the Header click selects All directly:\n${view(h.vt)}`)
   assert.equal(h.app.getDraft(), 'keep this draft', 'a scope click never touches the draft')
@@ -960,7 +1115,7 @@ test('a pure-mouse Header scope → result → Use journey writes the editor dra
   assert.ok(betaRow >= 0, `the All page paints beta:\n${view(h.vt)}`)
   press(h.vt, betaRow, colOf(h.vt, betaRow, 'beta prompt'))
   release(h.vt, betaRow, colOf(h.vt, betaRow, 'beta prompt'))
-  await h.vt.waitForRender()
+  await waitForExactBody(h, 'beta prompt')
   await clickPainted(h, 'Use Selected [Enter]')
   assert.equal(h.app.getDraft(), 'beta prompt', 'Use writes the pressed result into the draft')
   assert.deepEqual(h.submitted, [], 'the pointer journey never submits')
@@ -969,22 +1124,26 @@ test('a pure-mouse Header scope → result → Use journey writes the editor dra
 test('a Header scope press never survives resize or a Question park, while Footer Scope still cycles', async () => {
   const h = startApp([row('alpha prompt', 1, '/work/a', 'id-a')])
   await openFullscreenHistory(h)
-  const allRow = rowOf(h.vt, 'All Directories')
-  const allCol = colOf(h.vt, allRow, 'All Directories')
-  assert.ok(allRow >= 0 && allCol >= 0, `the All label must paint:\n${view(h.vt)}`)
-  assert.equal(h.searches(), 1, 'the initial Directory search is the only request')
-  press(h.vt, allRow, allCol)
+  await waitForExactBody(h, 'alpha prompt')
+  const header = rawView(h.vt).find(line => line.includes('Input History')) ?? ''
+  assert.ok(header.includes('[All Directories]'), `a sessionless Remote open starts on All:\n${header}`)
+  assert.ok(header.includes('Current Directory'), `the proven Directory stays available:\n${header}`)
+  const dirRow = rowOf(h.vt, 'Current Directory')
+  const dirCol = colOf(h.vt, dirRow, 'Current Directory')
+  assert.ok(dirRow >= 0 && dirCol >= 0, `the Directory label must paint:\n${view(h.vt)}`)
+  assert.equal(h.searches(), 1, 'the initial All search is the only request')
+  press(h.vt, dirRow, dirCol)
   await h.vt.waitForRender()
   h.vt.resize(90, 30)
   await h.vt.waitForRender()
-  release(h.vt, allRow, allCol)
+  release(h.vt, dirRow, dirCol)
   await h.vt.waitForRender()
-  assert.ok(rawView(h.vt).some(line => line.includes('[Current Directory]')),
+  assert.ok(rawView(h.vt).some(line => line.includes('[All Directories]')),
     `a resize must retire the Header press:\n${view(h.vt)}`)
   assert.equal(h.searches(), 1, 'the resize-stale Header release starts no search')
   // A Question parks the seat; the restored frame must not consume the old press.
-  const restoredRow = rowOf(h.vt, 'All Directories')
-  const restoredCol = colOf(h.vt, restoredRow, 'All Directories')
+  const restoredRow = rowOf(h.vt, 'Current Directory')
+  const restoredCol = colOf(h.vt, restoredRow, 'Current Directory')
   press(h.vt, restoredRow, restoredCol)
   await h.vt.waitForRender()
   const question = h.app.askQuestions([{ id: 'q1', question: 'park the header press?', options: [{ label: 'Yes' }] }])
@@ -996,14 +1155,15 @@ test('a Header scope press never survives resize or a Question park, while Foote
   await h.vt.waitForRender()
   release(h.vt, restoredRow, restoredCol)
   await h.vt.waitForRender()
-  assert.ok(rawView(h.vt).some(line => line.includes('[Current Directory]')),
-    `the restored Header stays on Directory:\n${view(h.vt)}`)
-  // Footer Scope [Tab] keeps the original cycle semantics.
+  assert.ok(rawView(h.vt).some(line => line.includes('[All Directories]')),
+    `the restored Header stays on All:\n${view(h.vt)}`)
+  assert.equal(h.searches(), 1, 'the park-stale Header release starts no search')
+  // Footer Scope [Tab] keeps the original cycle semantics All -> Directory.
   const searches = h.searches()
   await clickPainted(h, 'Scope [Tab]')
   await waitFor(() => h.searches() > searches, 'the Footer Scope search')
-  await h.vt.waitForRender()
-  assert.ok(rawView(h.vt).some(line => line.includes('[All Directories]')),
+  await waitForExactBody(h, 'alpha prompt')
+  assert.ok(rawView(h.vt).some(line => line.includes('[Current Directory]')),
     `Footer Scope still cycles:\n${view(h.vt)}`)
 })
 
@@ -1013,6 +1173,7 @@ test('a real wheel between a Footer Cancel/Scope press and release is inert', as
     row('beta prompt', 2, '/work/a', 'id-b'),
   ])
   await openFullscreenHistory(h)
+  await waitForExactBody(h, 'alpha prompt')
   const frame = rawView(h.vt)
   const footerRow = rowOfText(h.vt, 'Cancel [Esc]')
   const footerLine = frame[footerRow]!
@@ -1035,6 +1196,7 @@ test('a real wheel between a Footer Cancel/Scope press and release is inert', as
     `a wheel between the Footer Cancel press and release must not close the seat:\n${view(h.vt)}`)
 
   // Press Scope, wheel, then release: the old scope action must not replay.
+  await waitForExactBody(h, 'beta prompt')
   const scopeFrame = rawView(h.vt)
   const scopeFooter = rowOf(h.vt, 'Cancel [Esc]')
   const scopeText = scopeFrame[scopeFooter]!
@@ -1076,9 +1238,12 @@ test('History keeps the flush editor seat, query and selected result across resi
 
   h.vt.sendInput('entry')
   await waitFor(() => h.searches() === 2, 'the edited query')
+  await waitFor(() => rowOf(h.vt, 'entry alpha') >= 0, 'the edited query result')
   await h.vt.waitForRender()
   h.vt.sendInput('\x1b[B')
-  await h.vt.waitForRender()
+  await waitForExactBody(h, 'entry beta')
+  assert.ok(rawView(h.vt).some(line => line.startsWith('> ') && line.includes('entry beta')),
+    `the Down selects entry beta:\n${view(h.vt)}`)
   const assertSelection = (): void => {
     const frame = rawView(h.vt)
     assert.ok(view(h.vt).includes('Search: > entry'), view(h.vt))
@@ -1102,6 +1267,7 @@ test('History keeps the flush editor seat, query and selected result across resi
   await h.vt.waitForRender()
   assertSelection()
 
+  await waitForExactBody(h, 'entry beta')
   h.vt.sendInput('\r')
   await h.vt.waitForRender()
   assert.equal(h.app.getDraft(), 'entry beta')

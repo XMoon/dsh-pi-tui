@@ -9,12 +9,12 @@
  */
 
 import { createHash } from 'node:crypto'
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 
 import { expect, test } from 'vitest'
-import { parse as parseYaml } from 'yaml'
+import { parse as parseYaml, stringify as stringifyYaml } from 'yaml'
 
 import {
   createSplitProcessScene,
@@ -149,10 +149,9 @@ test('starts one real public daemon Client and Host from the installed CLI', asy
     for (const id of [
       'session', 'session-persistence-jsonl', 'storage-json', 'jobs', 'typert-gateway',
       'remote-access', 'deepseek-account', 'authorization', 'credentials', 'workspace',
-      'job-controller', 'webserver', 'pi-tui-extension-host', 'pi-tui-builtins',
-      'pi-tui-performance-host', 'workspace-files', 'tui-app', 'workspace-controller',
-      'directory-picker', 'pi-tui-schedule', 'pi-tui-direct-connection',
-      'pi-tui-direct-file-upload', 'pi-tui-direct-session-controller',
+      'job-controller', 'webserver',
+      'pi-tui-performance-host', 'workspace-files', 'workspace-controller',
+      'directory-picker', 'pi-tui-schedule',
     ]) {
       const row = rowOf(id)
       expect(row, `the real parent Loader row ${id} (actual ids: ${[...byId.keys()].join(',')})`).toBeDefined()
@@ -724,131 +723,13 @@ test.skipIf(process.env.SPLIT_VITEST_PUBLIC_AUTHORITY_CONTROL !== '1')(
 
 const ownershipRefusalProbe = process.env.SPLIT_VITEST_PROCESS_PROBE_POINT === 'public-daemon-ownership-refused'
 
-test('keeps an explicit Direct launch independent of the split backend', async () => {
-  const scene = await createSplitProcessScene()
-  const launches: PublicDaemonLaunch[] = []
-  let testError: unknown
-  try {
-    // Cold explicit Direct must be proven with no existing split Host/Client.
-    const sessionsAtStart = [...await scene.sessionIds()].sort()
-    const coldScopeBefore = await scene.publicScopeState()
-    expect(coldScopeBefore.registry).toBe('absent')
-    expect(coldScopeBefore.launch).toBe('absent')
-    expect(coldScopeBefore.hosts).toEqual([])
-    const cold = await scene.startPublicDaemon({ label: 'direct-cold-explicit', backend: 'direct', cols: 120, rows: 36 })
-    launches.push(cold)
-    expect(cold.ready, 'the cold default Direct launch reached a usable surface').toBe(true)
-    expect(cold.backend, 'the cold launch used the explicit Direct recovery selector').toBe('direct')
-    expect(cold.host, 'a cold Direct launch owns no split Host').toBeNull()
-    expect(cold.client, 'a cold Direct launch owns no split Client').toBeNull()
-    expect(cold.hostAttempt, 'a cold Direct launch captured no Host attempt').toBeNull()
-    const coldScopeDuring = await scene.publicScopeState()
-    expect(coldScopeDuring.registry, 'a cold Direct launch published no split registry').toBe('absent')
-    expect(coldScopeDuring.launch, 'a cold Direct launch published no split launch material').toBe('absent')
-    expect(coldScopeDuring.hosts, 'a cold Direct launch owns no split Host').toEqual([])
-    await waitForFrame(cold, '❯', 'the cold Direct composer')
-    await cold.type('cold direct')
-    await waitForFrame(cold, 'cold direct', 'the cold Direct composer accepts input')
-    await cold.press('Ctrl+U')
-    await cold.submit('/exit')
-    const coldExit = await cold.waitForExit(60_000)
-    expect(coldExit.code, 'the cold Direct CLI exit code').toBe(0)
-    expect(coldExit.signal).toBe(null)
-    await cold.close()
-    const coldScopeAfter = await scene.publicScopeState()
-    expect(coldScopeAfter.registry, 'the cold Direct exit left no split registry').toBe('absent')
-    expect(coldScopeAfter.launch, 'the cold Direct exit left no split launch material').toBe('absent')
-    expect(coldScopeAfter.hosts, 'the cold Direct exit left no split Host').toEqual([])
-    expect([...(await scene.sessionIds())].sort(), 'the cold Direct launch created no Session').toEqual(sessionsAtStart)
-
-    const peer = await scene.startPublicDaemon({ label: 'direct-warm-host', backend: 'daemon' })
-    launches.push(peer)
-    await waitForFrame(peer, '❯', 'the warm peer composer')
-    const warmSession = await scene.waitForNewSessionId(new Set(sessionsAtStart), 'the warm peer Session')
-    await scene.waitForHostSessionHeader(warmSession, 'the warm peer Session header')
-    expect(peer.host, 'the warm peer owns a real Host').not.toBeNull()
-    expect(peer.client, 'the warm peer owns a real Client').not.toBeNull()
-    const peerBefore = await peer.kernelState()
-    expect(peerBefore.hostBirth).toMatch(/^(?:linux|darwin):/u)
-    const instanceBefore = peer.host?.instanceId
-    const registryBefore = fileDigest(join(scene.scopeDir, 'instance.json'))
-    const launchBefore = fileDigest(join(scene.scopeDir, 'launch.json'))
-    const sessionsBeforeWarmDirect = [...await scene.sessionIds()].sort()
-
-    const launch = await scene.startPublicDaemon({ label: 'direct-warm-explicit', backend: 'direct', cols: 120, rows: 36 })
-    launches.push(launch)
-    expect(launch.ready, 'the warm default Direct launch reached a usable surface').toBe(true)
-    expect(launch.backend, 'the warm launch used the explicit Direct recovery selector').toBe('direct')
-    expect(launch.host, 'a Direct launch owns no split Host').toBeNull()
-    expect(launch.client, 'a Direct launch owns no split Client').toBeNull()
-    expect(launch.hostAttempt, 'a Direct launch captured no Host attempt').toBeNull()
-    const peerDuring = await peer.kernelState()
-    expect(peerDuring.hostPid, 'the warm Host was not replaced by the Direct launch').toBe(peerBefore.hostPid)
-    expect(peerDuring.hostBirth, 'the warm Host birth was not replaced by the Direct launch').toBe(peerBefore.hostBirth)
-    expect(peerDuring.hostInstanceId).toBe(instanceBefore)
-    expect(peerDuring.clientState, 'the warm Client stays live during the Direct launch').toBe('alive')
-    await launch.type('direct default')
-    await waitForFrame(launch, 'direct default', 'default Direct composer accepts input')
-    await launch.press('Ctrl+U')
-    await launch.submit('/exit')
-    const exit = await launch.waitForExit(60_000)
-    expect(exit.code, 'the default Direct CLI exit code').toBe(0)
-    expect(exit.signal).toBe(null)
-    await launch.close()
-    const warmDirectScope = await scene.publicScopeState()
-    expect(warmDirectScope.registry, 'the warm Direct launch retained the sole registry').toBe('present')
-    expect(warmDirectScope.launch, 'the warm Direct launch retained the sole launch').toBe('present')
-    expect(warmDirectScope.hosts, 'the warm Direct close left exactly the established peer Host').toEqual([
-      { pid: peerBefore.hostPid, birth: peerBefore.hostBirth },
-    ])
-    const peerAfter = await peer.kernelState()
-    expect(peerAfter.hostPid, 'the Direct exit did not stop the warm Host').toBe(peerBefore.hostPid)
-    expect(peerAfter.hostBirth, 'the Direct exit did not replace the warm Host birth').toBe(peerBefore.hostBirth)
-    expect(peerAfter.hostState).toBe('alive')
-    expect(fileDigest(join(scene.scopeDir, 'instance.json')), 'the Direct launch changed no split registry content').toBe(registryBefore)
-    expect(fileDigest(join(scene.scopeDir, 'launch.json')), 'the Direct launch changed no split launch content').toBe(launchBefore)
-    expect([...(await scene.sessionIds())].sort(), 'the warm Direct launch created no Session').toEqual(sessionsBeforeWarmDirect)
-    expect(peerAfter.clientState, 'the warm peer is still usable after the Direct exit').toBe('alive')
-    await peer.type('warm-peer-after-direct')
-    await waitForFrame(peer, 'warm-peer-after-direct', 'the warm peer accepts input after the Direct exit')
-    await peer.press('Ctrl+U')
-    await exitPublicLaunch(peer, 'warm peer')
-    await peer.stopHost()
-  } catch (error) {
-    testError = error
-    throw error
-  } finally {
-    const teardown: Error[] = []
-    for (const launch of [...launches].reverse()) {
-      if (launch.closed) continue
-      try {
-        await launch.reclaim()
-      } catch (error) {
-        teardown.push(asError(error))
-      }
-    }
-    try {
-      await scene.dispose()
-    } catch (error) {
-      teardown.push(asError(error))
-    }
-    if (teardown.length > 0) {
-      if (testError !== undefined) {
-        throw new AggregateError([testError, ...teardown],
-          'the default Direct test failed and its Scene cleanup also failed')
-      }
-      throw new AggregateError(teardown, 'the default Direct test cleanup failed')
-    }
-  }
-})
-
 test('refuses illegal public backend inputs before creating a split Host', async () => {
   const scene = await createSplitProcessScene()
   const launches: PublicDaemonLaunch[] = []
   let launch: PublicDaemonLaunch | undefined
   let testError: unknown
   try {
-    for (const [label, backend] of [['refuse-wire-local', 'wire-local'], ['refuse-empty-env', '']] as const) {
+    for (const [label, backend] of [['refuse-direct', 'direct'], ['refuse-wire-local', 'wire-local'], ['refuse-empty-env', '']] as const) {
       const before = await scene.sessionIds()
       launch = await scene.startPublicDaemon({ label, backend })
       launches.push(launch)
@@ -859,12 +740,13 @@ test('refuses illegal public backend inputs before creating a split Host', async
       expect(launch.exit?.code, `${label}: the invalid backend exit code`).toBeGreaterThan(0)
       const refusalText = await launch.text({ full: true })
       expect(refusalText, `${label}: the actual backend diagnostic (${refusalText})`).toMatch(
-        label === 'refuse-wire-local' ? /wire-local|invalid.*backend|backend.*invalid/iu : /DSH_PI_TUI_BACKEND|invalid|empty/iu,
+        backend === 'direct' ? /Direct backend has been retired/iu : backend === 'wire-local' ? /wire-local|invalid.*backend|backend.*invalid/iu : /DSH_PI_TUI_BACKEND|invalid|empty/iu,
       )
       expect(launch.host, `${label}: the invalid backend started a Host`).toBeNull()
       expect(launch.client, `${label}: the invalid backend started a Client`).toBeNull()
       expect(existsSync(join(scene.scopeDir, 'instance.json')),
         `${label}: the invalid backend published a Host registry`).toBe(false)
+      expect(await scene.publicScopeState()).toMatchObject({ registry: 'absent', launch: 'absent', hosts: [] })
       expect(await scene.sessionIds(), `${label}: the invalid backend created a Session`).toEqual(before)
       await launch.close()
     }
@@ -920,6 +802,16 @@ test('refuses illegal public backend inputs before creating a split Host', async
     const warmRegistry = fileDigest(join(scene.scopeDir, 'instance.json'))
     const warmLaunch = fileDigest(join(scene.scopeDir, 'launch.json'))
     const warmSessions = [...await scene.sessionIds()].sort()
+    const retired = await scene.startPublicDaemon({ label: 'refuse-direct-warm', backend: 'direct' })
+    launches.push(retired)
+    expect(retired.refused).toBe(true)
+    expect(retired.exit?.signal).toBeNull()
+    expect(retired.exit?.code).toBeGreaterThan(0)
+    expect(await retired.text({ full: true })).toMatch(/Direct backend has been retired/iu)
+    expect(retired.client).toBeNull()
+    expect(retired.host).toBeNull()
+    expect(retired.hostAttempt).toBeNull()
+    await retired.close()
     const warmHeadless = await scene.runPublicDaemonHeadless({ label: 'refuse-headless-warm', backend: 'daemon' })
     expect(warmHeadless.exit.signal, 'the warm non-TTY daemon launch must exit normally').toBeNull()
     expect(warmHeadless.exit.code, 'the warm non-TTY daemon launch exit code').toBeGreaterThan(0)
@@ -1304,7 +1196,7 @@ test('pins the public alias resume command and replays it against the live Host'
     expect(resumeAt).toBeGreaterThan(0)
     const capturedResume = sessionArgs.slice(resumeAt + 1)
     expect(capturedResume).toEqual([
-      'env', 'DSH_PI_TUI_BACKEND=daemon', 'dsh', '--profile', alias, '--session', sessionId,
+      'dsh', '--profile', alias, '--session', sessionId,
     ])
 
     // Replay the captured reporter argv while the ORIGINAL reporting Client is
@@ -1326,7 +1218,7 @@ test('pins the public alias resume command and replays it against the live Host'
     expect(exit.text).toContain('Disconnected from dsh-pi-tui (daemon client).')
     expect(exit.text).toContain('The daemon Host was not stopped by this action.')
     expect(exit.text).toContain(`dsh --profile ${alias} --session ${sessionId}`)
-    expect(exit.text).toContain('DSH_PI_TUI_BACKEND=daemon ')
+    expect(exit.text).not.toContain('DSH_PI_TUI_BACKEND=daemon ')
     expect(exit.text).toContain(`dsh --profile ${alias} daemon status`)
     expect(exit.text).toContain(`dsh --profile ${alias} daemon logs`)
     expect(exit.text).toContain(`dsh --profile ${alias} daemon stop`)
@@ -1359,101 +1251,32 @@ test('pins the public alias resume command and replays it against the live Host'
   }
 })
 
-test('persists the public daemon preference for the next launch without restarting the current Host', async () => {
+test('ignores retired profile selectors without rewriting them or showing onboarding', async () => {
   const scene = await createSplitProcessScene()
   const launches: PublicDaemonLaunch[] = []
   let testError: unknown
   try {
-    const current = await scene.startPublicDaemon({ label: 'settings-current', backend: 'daemon' })
+    const patchPath = join(scene.installation.profileDir, 'cordis.patch.yml')
+    const rows = parseYaml(readFileSync(patchPath, 'utf8')) as Array<{ id: string; config?: Record<string, unknown> }>
+    const legacy = { backend: 'direct', onboarding: 'pending' }
+    const startup = rows.find(row => row.id === 'tui-startup')
+    if (startup === undefined) rows.push({ id: 'tui-startup', config: legacy })
+    else startup.config = { ...startup.config, ...legacy }
+    writeFileSync(patchPath, stringifyYaml(rows))
+    const current = await scene.startPublicDaemon({ label: 'legacy-profile' })
     launches.push(current)
-    await waitForFrame(current, '❯', 'settings current composer')
-    const before = await current.kernelState()
-    const beforeStatus = await current.daemonStatus()
-    expect(beforeStatus.fields.host).toBe('ready')
-
-    await current.submit('/settings')
-    await waitForFrame(current, 'Settings · Categories', 'Settings categories')
-    await current.press('Down')
-    await current.press('Enter')
-    await waitForFrame(current, 'Settings · Host · Rows', 'Settings Host rows')
-    await waitForFrame(current, '> Backend', 'the Backend row is focused')
-    await current.press('Enter')
-    await waitForFrame(current, 'Choose value', 'the Backend value chooser')
-    // The new inherited default is Daemon. Establish a genuinely different
-    // stored value before testing the explicit Daemon write below.
-    await current.press('Up')
-    await waitForFrame(current, '> Direct', 'the Direct candidate focused')
-    await current.press('Enter')
-    await waitForFrameMatch(current, f => /Value\s+Direct\b/u.test(f) && f.includes('Saved'), 'the Direct save')
-    await current.press('Enter')
-    await waitForFrame(current, 'Choose value', 'the Backend value chooser reopened')
-    await current.press('Down')
-    // Wait for the actual focus transition before committing. Under a loaded
-    // concurrent runner the key can otherwise arrive before the chooser has
-    // applied the Down transition, leaving the chooser open.
-    await waitForFrame(current, '> Daemon', 'the Daemon candidate focused')
-    await current.press('Enter')
-    // A verified Direct -> Daemon preference offers setup on this live
-    // Settings lease. Later declines management IO without another save.
-    await waitForFrameMatch(current,
-      frame => frame.includes('Daemon setup') && frame.includes('> Later')
-        && frame.includes('Confirm [Enter]'),
-      'the verified Backend change offers the Later setup action')
-    await current.press('Enter')
-    await waitForFrameMatch(current,
-      frame => !frame.includes('Daemon works without installing')
-        && /Value\s+Daemon(?:\s|$)/u.test(frame) && frame.includes('Saved'),
-      'the verified backend readback after declining setup')
-    await waitForFrame(current, 'Applies on next launch; current TUI/Host remains', 'the next-launch-only statement')
-    await waitForFrame(current, 'Current launch: daemon (environment override)', 'the current launch override fact')
-
-    const after = await current.kernelState()
-    expect(after.hostPid, 'the current Host process was not restarted').toBe(before.hostPid)
-    expect(after.hostBirth, 'the current Host birth was not replaced').toBe(before.hostBirth)
-    expect(after.hostInstanceId, 'the current Host instance was not replaced').toBe(before.hostInstanceId)
-    expect(after.clientPid, 'the current Client process was not restarted').toBe(before.clientPid)
-    expect(after.hostState).toBe('alive')
-    expect(after.clientState).toBe('alive')
+    expect(current.host).not.toBeNull()
+    expect(current.client).not.toBeNull()
+    expect(current.surface?.marker).toBe('composer')
+    expect(current.surface?.typed).toBe(true)
+    expect(current.surface?.cleared).toBe(true)
+    expect(await current.text()).not.toMatch(/Choose your runtime|Daemon setup/u)
     expect((await current.daemonStatus()).fields.host).toBe('ready')
-
-    await current.press('Escape')
-    await waitForFrame(current, 'Settings · Host · Rows', 'Backend detail returned to the Host rows')
-    await current.press('Escape')
-    await waitForFrame(current, 'Settings · Categories', 'Host rows returned to the categories')
-    await current.press('Escape')
-    await waitForFrameMatch(current,
-      frame => !frame.includes('Settings ·') && frame.includes('❯'),
-      'Settings closed back to the chat')
-    await exitPublicLaunch(current, 'settings current launch')
+    expect((await current.daemonStatus()).fields.unit).toBe('none')
+    await exitPublicLaunch(current, 'legacy profile launch')
     await current.stopHost()
-
-    const startup = () => (parseYaml(readFileSync(join(scene.installation.profileDir, 'cordis.patch.yml'), 'utf8')) as Array<{ id: string; config?: Record<string, unknown> }>).find(row => row.id === 'tui-startup')?.config
-    expect(startup()?.backend).toBe('daemon')
-    // The unseeded pending default must not be rewritten just to suppress an
-    // offer for an existing USER Daemon preference.
-    expect(startup()?.onboarding ?? 'pending').toBe('pending')
-    // One env-override launch followed by one unoverridden cold launch proves
-    // both precedence and persistence, without an intermediate Host generation.
-    const directOverride = await scene.startPublicDaemon({ label: 'settings-env-direct', backend: 'direct' })
-    launches.push(directOverride)
-    expect(directOverride.host, 'the Direct env override starts no Host').toBeNull()
-    expect(directOverride.client, 'the Direct env override starts no Client').toBeNull()
-    await waitForFrame(directOverride, '❯', 'the Direct env override composer')
-    await exitPublicLaunch(directOverride, 'Direct env override')
-
-    const persistedAgain = await scene.startPublicDaemon({ label: 'settings-persisted-daemon-again' })
-    launches.push(persistedAgain)
-    expect(persistedAgain.client, 'the Direct env override did not rewrite the saved Daemon preference').not.toBeNull()
-    expect(persistedAgain.host, 'the persisted preference still starts a daemon Host').not.toBeNull()
-    expect(persistedAgain.surface?.marker).toBe('composer')
-    expect(persistedAgain.surface?.typed).toBe(true)
-    expect(persistedAgain.surface?.cleared).toBe(true)
-    expect(await persistedAgain.text()).not.toMatch(/Choose your runtime|Daemon setup/u)
-    expect(startup()?.backend).toBe('daemon')
-    expect(startup()?.onboarding ?? 'pending').toBe('pending')
-    expect((await persistedAgain.daemonStatus()).fields.host).toBe('ready')
-    await exitPublicLaunch(persistedAgain, 'persisted daemon after Direct')
-    await persistedAgain.stopHost()
+    const persisted = (parseYaml(readFileSync(patchPath, 'utf8')) as typeof rows).find(row => row.id === 'tui-startup')
+    expect(persisted?.config).toMatchObject(legacy)
   } catch (error) {
     testError = error
     throw error

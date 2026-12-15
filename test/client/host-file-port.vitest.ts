@@ -17,18 +17,16 @@ import { test } from 'vitest'
 import { chmodSync, existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { isAbsolute, join } from 'node:path'
-import { DirectHostFilePort, resolveFdPath } from '../../src/runtime/direct/host-file-direct.ts'
 import { discoverForQuery } from '../../src/domain/file-completion/discovery-policy.ts'
 import { resolvePathQuery } from '../../src/domain/file-completion/query.ts'
 import { RemoteHostFilePort } from '../../src/runtime/remote/host-file-remote.ts'
-import { createPiTuiHostFileReferenceRuntime } from '../../src/runtime/remote/pi-tui-file-reference-host-bridge.ts'
-import { createObservableGenerationHarness } from '../support/remote-generation.ts'
-import { DirectHostDiscoveryDriver } from '../../src/runtime/direct/file-completion/host-discovery.ts'
+import { createPiTuiHostFileReferenceRuntime, type PiTuiHostFileReferenceBridgeDeps } from '../../src/runtime/remote/pi-tui-file-reference-host-bridge.ts'
+import { HostDiscoveryDriver, resolveFdPath } from '../../src/runtime/remote/file-completion/host-discovery.ts'
 import { ClientLocalDiscoveryDriver } from '../../src/client/file-completion/local-discovery.ts'
 import type { LocalDirectoryEntry } from '../../src/domain/file-completion/discovery-policy.ts'
 import type { PathCandidate } from '../../src/domain/file-completion/types.ts'
 import { MentionProvider } from '../../src/tui/interaction/autocomplete/provider.ts'
-import type { HostFileScope } from '../../src/runtime/host-file-port.ts'
+import type { HostFilePort, HostFileScope } from '../../src/runtime/host-file-port.ts'
 import { testLifecycle, type TestLifecycle } from '../support/temp-lifecycle.ts'
 
 /** A throwaway workspace with known files. */
@@ -103,8 +101,29 @@ function workspaceScope(selectionRevision = 1): HostFileScope {
   return { kind: 'workspace', workspaceId: WORKSPACE_ID, selectionRevision }
 }
 
-function fallbackPort(root: string, extra: Parameters<typeof workspaceContext>[1] = {}): DirectHostFilePort {
-  return new DirectHostFilePort(
+function hostFilePort(
+  agentFor: PiTuiHostFileReferenceBridgeDeps['agentFor'],
+  fdPath: string | null = null,
+  ctx?: { get(name: string): unknown },
+): HostFilePort {
+  const runtime = createPiTuiHostFileReferenceRuntime({
+    agentFor,
+    official: () => ctx?.get('fileReferences') as ReturnType<PiTuiHostFileReferenceBridgeDeps['official']>,
+    fdPath,
+    workspaces: () => ctx?.get('workspaceRegistry') as ReturnType<PiTuiHostFileReferenceBridgeDeps['workspaces']>,
+  })
+  const generation = { id: 1 }
+  return new RemoteHostFilePort(
+    {
+      list: async (sessionId, query, signal) => ({ ok: true, value: await runtime.list(sessionId, query, signal ?? new AbortController().signal) }),
+      listWorkspace: async (workspaceId, query, signal) => ({ ok: true, value: await runtime.listWorkspace(workspaceId, query, signal ?? new AbortController().signal) }),
+    },
+    { getSnapshot: () => generation, subscribe: () => () => {} },
+  )
+}
+
+function fallbackPort(root: string, extra: Parameters<typeof workspaceContext>[1] = {}): HostFilePort {
+  return hostFilePort(
     (sessionId) => sessionId === 'session-live' ? { session: { header: { cwd: root } } } : undefined,
     null,
     workspaceContext(root, extra),
@@ -127,12 +146,12 @@ function officialService(candidates: readonly { path: string; kind: 'file' | 'di
 
 /** A session-scoped adapter over the official service stand-in. */
 function officialPort(candidates?: readonly { path: string; kind: 'file' | 'directory' }[]): {
-  port: DirectHostFilePort
+  port: HostFilePort
   calls: Array<{ agent: unknown; query: string; signal: AbortSignal | undefined }>
 } {
   const official = officialService(candidates)
   const live = { session: { header: { cwd: '/ws' } } }
-  const port = new DirectHostFilePort(
+  const port = hostFilePort(
     (sessionId) => sessionId === 'session-live' ? live : undefined,
     null,
     { get: (name: string) => name === 'fileReferences' ? official.service : undefined },
@@ -192,7 +211,7 @@ test('an UNSELECTED workspace scope answers unavailable without any Host read', 
       return { create: async () => { throw new Error('never') }, list: () => [], get: () => undefined }
     },
   }
-  const port = new DirectHostFilePort(() => undefined, null, ctx)
+  const port = hostFilePort(() => undefined, null, ctx)
   const result = await port.listReferences({ kind: 'workspace', selectionRevision: 1 }, 'file')
   assert.equal(result.kind, 'unavailable')
   assert.match(result.kind === 'unavailable' ? result.reason : '', /Choose a Host workspace first/u)
@@ -301,30 +320,12 @@ test('the session scope fails closed without a live agent, and an explicit scope
   assert.equal(noAgent.kind, 'unavailable', 'no live Agent for the session identity')
   // A ctx-less construction (no official service): the BARE route is
   // unavailable, while the EXPLICIT route answers from the Host scanner.
-  const ctxLess = new DirectHostFilePort(() => ({ session: { header: { cwd: root } } }), null)
+  const ctxLess = hostFilePort(() => ({ session: { header: { cwd: root } } }), null)
   const noService = await ctxLess.listReferences({ kind: 'session', sessionId: 's' }, 'src')
   assert.equal(noService.kind, 'unavailable', 'the official service must be mounted for a bare query')
   assert.deepEqual(await ctxLess.listReferences({ kind: 'session', sessionId: 's' }, 'src/'),
     { kind: 'ok', items: [{ path: 'src/deep-nested.ts', kind: 'file' }] },
     'an explicit scope route works without the official capability')
-  assert.equal((await ctxLess.resolveReference({ kind: 'session', sessionId: 's' }, 'file-one.txt')).kind, 'found',
-    'the Direct-only existence seam still resolves through the agent cwd')
-})
-
-test('resolveReference probes existence with the mention resolution rules', async (t) => {
-  const life = testLifecycle({ after: t.onTestFinished })
-  const root = fixtureWorkspace(life)
-  const port = fallbackPort(root)
-  const scope = workspaceScope()
-  assert.deepEqual(await port.resolveReference(scope, 'file-one.txt'), { kind: 'found', path: join(root, 'file-one.txt') })
-  assert.deepEqual(await port.resolveReference(scope, './file-one.txt'), { kind: 'found', path: join(root, 'file-one.txt') })
-  // Bare `~` resolves to the Host home directory itself, not `<cwd>/~`
-  // (the Direct diagnostic path resolution's home expansion, proven through
-  // the public port behavior).
-  assert.deepEqual(await port.resolveReference(scope, '~'), { kind: 'found', path: homedir() })
-  assert.deepEqual(await port.resolveReference(scope, 'missing.txt'), { kind: 'missing' })
-  // ~ expands through the homedir (a nonexistent home path stays missing).
-  assert.deepEqual(await port.resolveReference(scope, '~/definitely-not-a-dir-xyz'), { kind: 'missing' })
 })
 
 test('canonicalizeMentions returns the text VERBATIM (the official mention semantics)', async (t) => {
@@ -441,13 +442,13 @@ test('a BARE session query routes to the official service ONLY — the Host scan
   const finder = fakeFd(life,
     `printf '%s' ran > ${JSON.stringify(marker)}\nprintf 'file-one.txt\\0'`)
   const calls: string[] = []
-  const restoreDirect = spyDriver(DirectHostDiscoveryDriver.prototype, calls)
+  const restoreDirect = spyDriver(HostDiscoveryDriver.prototype, calls)
   try {
     // The Host authority's own answer — deliberately NOT anything the local
     // workspace scan would return for the same query.
     const official = officialService([{ path: 'host-answer/only.ts', kind: 'file' }])
     const live = { session: { header: { cwd: root } } }
-    const port = new DirectHostFilePort(
+    const port = hostFilePort(
       (sessionId) => sessionId === 'session-live' ? live : undefined,
       finder,
       { get: (name: string) => name === 'fileReferences' ? official.service : undefined },
@@ -460,16 +461,16 @@ test('a BARE session query routes to the official service ONLY — the Host scan
     assert.equal(official.calls[0]!.query, 'file', 'the official query form crossed')
     assert.equal(official.calls[0]!.agent, live)
     // 2. An EMPTY Host answer stays authoritative empty — never a local fallback.
-    const emptyService = new DirectHostFilePort(() => live, finder, { get: () => ({ list: async () => [] }) })
+    const emptyService = hostFilePort(() => live, finder, { get: () => ({ list: async () => [] }) })
     assert.deepEqual(await emptyService.listReferences({ kind: 'session', sessionId: 'session-live' }, 'file'),
       { kind: 'ok', items: [] })
     // 3. An UNMOUNTED official capability stays unavailable for a BARE query —
     // never a local fallback.
-    const unmounted = new DirectHostFilePort(() => live, finder)
+    const unmounted = hostFilePort(() => live, finder)
     assert.equal((await unmounted.listReferences({ kind: 'session', sessionId: 'session-live' }, 'file')).kind,
       'unavailable')
     // 4. A FAILING official carrier rejects — never a local fallback.
-    const failing = new DirectHostFilePort(() => live, finder, {
+    const failing = hostFilePort(() => live, finder, {
       get: () => ({ list: async () => { throw new Error('carrier down') } }),
     })
     await assert.rejects(failing.listReferences({ kind: 'session', sessionId: 'session-live' }, 'file'), /carrier down/)
@@ -496,12 +497,12 @@ test('an EXPLICIT session path scope routes to the Host scanner ONLY — the off
   const life = testLifecycle({ after: t.onTestFinished })
   const { root } = nestedWorkspace(life)
   const calls: string[] = []
-  const restoreDirect = spyDriver(DirectHostDiscoveryDriver.prototype, calls)
+  const restoreDirect = spyDriver(HostDiscoveryDriver.prototype, calls)
   try {
     const official = officialService([{ path: 'host-answer/only.ts', kind: 'file' }])
     const live = { session: { header: { cwd: root } } }
     // `null` pins the bounded Host fallback so the scan is deterministic.
-    const port = new DirectHostFilePort(
+    const port = hostFilePort(
       (sessionId) => sessionId === 'session-live' ? live : undefined,
       null,
       { get: (name: string) => name === 'fileReferences' ? official.service : undefined },
@@ -521,7 +522,7 @@ test('an EXPLICIT session path scope routes to the Host scanner ONLY — the off
     assert.ok(calls.some(entry => entry.startsWith('list:') || entry.startsWith('find:')),
       `the explicit scope enters the Host driver: ${JSON.stringify(calls)}`)
     // An UNMOUNTED official capability is irrelevant on the explicit route.
-    const unmounted = new DirectHostFilePort(() => live, null)
+    const unmounted = hostFilePort(() => live, null)
     const scoped = await unmounted.listReferences({ kind: 'session', sessionId: 'session-live' }, 'src/')
     assert.ok(scoped.kind === 'ok' && scoped.items.length > 0,
       'an explicit scope route works without the official capability')
@@ -541,7 +542,7 @@ test('the explicit session scope reaches excluded, symlinked and absolute Host d
   const outside = life.tempDir('dsh-hostfile-abs-')
   mkdirSync(join(outside, 'logs'))
   writeFileSync(join(outside, 'logs', 'a.log'), 'x')
-  const port = new DirectHostFilePort(() => ({ session: { header: { cwd: root } } }), null)
+  const port = hostFilePort(() => ({ session: { header: { cwd: root } } }), null)
   const scope = { kind: 'session', sessionId: 'session-live' } as const
   // An explicitly named directory the official workspace index excludes.
   assert.deepEqual(okItems(await port.listReferences(scope, 'dist/ch')),
@@ -562,7 +563,7 @@ test('a Host finder record over the IO bound is a finder failure with the bounde
   // the bounded scan answers, like the Client adapter.
   const finder = scriptedFd(life, ['x'.repeat(65_600)])
   const live = { session: { header: { cwd: root } } }
-  const port = new DirectHostFilePort(
+  const port = hostFilePort(
     (sessionId) => sessionId === 'session-live' ? live : undefined,
     finder.path,
   )
@@ -587,7 +588,7 @@ test('a Host finder run over the wall budget is a failure with the bounded fallb
   // routing is covered by the other cases). A short injected budget keeps the
   // case deterministic.
   const finder = fakeFd(life, `printf '%s\\0' 'finder-only-needle.txt'; exec sleep 5`)
-  const driver = new DirectHostDiscoveryDriver(finder, 50)
+  const driver = new HostDiscoveryDriver(finder, 50)
   const candidates = await driver.find(root, 'needle', abort)
   assert.ok(candidates === null, 'an over-budget Host run is a finder FAILURE, never a partial success')
   const fallback = await discoverForQuery(
@@ -620,7 +621,7 @@ test('a Host NUL-free run that crosses the budget inside finish() settles as fai
     calls += 1
     return calls <= 2 ? 100 : 1000
   }
-  const driver = new DirectHostDiscoveryDriver(finder, 500, scriptedNow)
+  const driver = new HostDiscoveryDriver(finder, 500, scriptedNow)
   const result = await driver.find(root, 'needle', abort)
   assert.equal(result, null,
     'a run crossing the budget during finish() is a finder FAILURE, never a partial success')
@@ -639,7 +640,7 @@ test('the provider-level Session @ path never falls back to the Client filesyste
   // scope, and neither witness may be vacuous (positive controls below).
   const directCalls: string[] = []
   const clientCalls: string[] = []
-  const restoreDirect = spyDriver(DirectHostDiscoveryDriver.prototype, directCalls)
+  const restoreDirect = spyDriver(HostDiscoveryDriver.prototype, directCalls)
   const restoreClient = spyDriver(ClientLocalDiscoveryDriver.prototype, clientCalls)
   const restore = () => {
     restoreClient()
@@ -652,11 +653,11 @@ test('the provider-level Session @ path never falls back to the Client filesyste
     // SAME provider instance; `localFdPath = null` pins the Client finder to the
     // bounded fallback so every local row would come from `root` itself.
     const imageCommand = [{ name: 'image', description: 'Attach', getArgumentCompletions: () => null }]
-    const providerOf = (fileReferences: DirectHostFilePort): MentionProvider =>
+    const providerOf = (fileReferences: HostFilePort): MentionProvider =>
       new MentionProvider(imageCommand, root, fileReferences, undefined, sessionScope, null)
     // 1. A non-empty Host answer in an order a local ranking would change.
     const official = officialService([{ path: 'zeta.ts', kind: 'file' }, { path: 'alpha.ts', kind: 'file' }])
-    const port = new DirectHostFilePort(() => live, finder, { get: () => official.service })
+    const port = hostFilePort(() => live, finder, { get: () => official.service })
     const provider = providerOf(port)
     const ordered = await provider.getSuggestions(['@zeta'], 0, 5, { signal: abort })
     assert.ok(ordered !== null, 'the Host answer must complete through the provider')
@@ -664,13 +665,13 @@ test('the provider-level Session @ path never falls back to the Client filesyste
       'the Host order is preserved with no local row and no local ranking')
     // 2.-4. An EMPTY, UNMOUNTED and FAILING Host capability must never fall back
     // to the Client filesystem (nor to the Direct workspace scanner).
-    const emptyService = new DirectHostFilePort(() => live, finder, { get: () => ({ list: async () => [] }) })
+    const emptyService = hostFilePort(() => live, finder, { get: () => ({ list: async () => [] }) })
     assert.equal(await providerOf(emptyService).getSuggestions(['@file'], 0, 5, { signal: abort }), null,
       'an authoritative-empty Host answer stays empty — `@file-one.txt` must not appear')
-    const unmounted = new DirectHostFilePort(() => live, finder)
+    const unmounted = hostFilePort(() => live, finder)
     assert.equal(await providerOf(unmounted).getSuggestions(['@file'], 0, 5, { signal: abort }), null,
       'an unmounted Host capability stays unavailable — never a Client fallback')
-    const failing = new DirectHostFilePort(() => live, finder, {
+    const failing = hostFilePort(() => live, finder, {
       get: () => ({ list: async () => { throw new Error('carrier down') } }),
     })
     assert.equal(await providerOf(failing).getSuggestions(['@file'], 0, 5, { signal: abort }), null,
@@ -692,7 +693,7 @@ test('the provider-level Session @ path never falls back to the Client filesyste
       `the Client witness observes the fallback listing too: ${JSON.stringify(clientCalls)}`)
     // The WORKSPACE scope uses the OFFICIAL search, so it does not touch the
     // Direct scanner at all (the scope no longer has a legacy scan path).
-    const workspacePort = new DirectHostFilePort(() => undefined, finder, workspaceContext(root))
+    const workspacePort = hostFilePort(() => undefined, finder, workspaceContext(root))
     const workspace = await workspacePort.listReferences(workspaceScope(), 'file')
     assert.ok(workspace.kind === 'ok' && workspace.items.length > 0, 'the workspace scope answers from the official search')
     assert.deepEqual(directCalls, [], 'the official workspace scope never enters the Direct scanner')
@@ -701,51 +702,7 @@ test('the provider-level Session @ path never falls back to the Client filesyste
   }
 })
 
-test('Direct and Remote resolve the SAME workspace query through the ONE shared bare + explicit Host semantics', async (t) => {
-  const life = testLifecycle({ after: t.onTestFinished })
-  const { parent, root } = nestedWorkspace(life)
-  writeFileSync(join(root, 'my file.txt'), 'x')
-  mkdirSync(join(root, 'node_modules'))
-  writeFileSync(join(root, 'node_modules', 'dep.ts'), 'x')
-  const direct = fallbackPort(root)
-  const runtime = createPiTuiHostFileReferenceRuntime({
-    agentFor: () => undefined,
-    official: () => undefined,
-    // Deterministic bounded fallback on BOTH sides so the parity compares the
-    // shared policy, never a machine-specific fd availability.
-    fdPath: null,
-    workspaces: () => ({ get: id => id === WORKSPACE_ID ? { path: root } : undefined }),
-  })
-  const generation = createObservableGenerationHarness()
-  const remote = new RemoteHostFilePort({
-    list: async () => { throw new Error('the parity fixture never uses the session verb') },
-    listWorkspace: async (workspaceId, query, signal) => ({
-      ok: true,
-      value: await runtime.listWorkspace(workspaceId, query, signal ?? new AbortController().signal),
-    }),
-  }, generation.source)
-  try {
-    // BARE fuzzy, a bare directory name, and EXPLICIT scopes (relative,
-    // absolute, parent `..`) must all answer identically across the backends.
-    for (const query of ['', 'file', 'my file', 'src', 'src/', 'deep', 'no-such-zzz/', './', 'src/de', '../shared/', `${parent}/shared/`]) {
-      assert.deepEqual(
-        await remote.listReferences(workspaceScope(1), query),
-        await direct.listReferences(workspaceScope(1), query),
-        `the two backends must return the same candidates for ${JSON.stringify(query)}`,
-      )
-    }
-    // The official exclusions hold on both: the ONLY `hidden` match lives in
-    // node_modules, so both backends answer an authoritative empty bare list.
-    assert.deepEqual(await direct.listReferences(workspaceScope(), 'hidden'),
-      { kind: 'ok', items: [] })
-    assert.deepEqual(await remote.listReferences(workspaceScope(), 'hidden'),
-      { kind: 'ok', items: [] })
-  } finally {
-    runtime.dispose()
-  }
-})
-
-test('a Workspace replaced or removed during the Direct official scan retires the stale candidates', async (t) => {
+test('a Workspace replaced or removed during the Host official scan retires the stale candidates', async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
   const root = fixtureWorkspace(life)
   const replacedRoot = life.tempDir('dsh-hostfile-replaced-')

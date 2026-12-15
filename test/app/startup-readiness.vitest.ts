@@ -25,7 +25,7 @@ import { test, type TestContext } from 'vitest'
 import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
-import { apply as applyStartup, TUI_STARTUP_SERVICE } from '../../src/startup.ts'
+import { apply as applyStartup, TUI_STARTUP_SERVICE, TUI_DAEMON_STARTUP_SERVICE } from '../../src/startup.ts'
 import { testLifecycle } from '../support/temp-lifecycle.ts'
 
 /** The launcher's readiness signal, modelled exactly as DSH's
@@ -57,20 +57,32 @@ class LauncherReadiness {
   }
 }
 
-/** Mount the startup row against a launcher that owns readiness and exit.
- * The row is unloaded with its test: a normal invocation installs the
- * process-global model-listing console interception, so the wrapper must not
- * outlive the test. The teardown is registered before the action runs. */
-function mountStartup(t: TestContext, readiness: LauncherReadiness, exitCodes: number[]): Context {
+/** Force stdin/stdout TTY facts for interactive CLI tests. */
+function forceInteractiveTty(t: TestContext): void {
+  const stdinDesc = Object.getOwnPropertyDescriptor(process.stdin, 'isTTY')
+  const stdoutDesc = Object.getOwnPropertyDescriptor(process.stdout, 'isTTY')
+  Object.defineProperty(process.stdin, 'isTTY', { configurable: true, enumerable: true, value: true })
+  Object.defineProperty(process.stdout, 'isTTY', { configurable: true, enumerable: true, value: true })
+  t.onTestFinished(() => {
+    if (stdinDesc === undefined) delete (process.stdin as unknown as Record<string, unknown>).isTTY
+    else Object.defineProperty(process.stdin, 'isTTY', stdinDesc)
+    if (stdoutDesc === undefined) delete (process.stdout as unknown as Record<string, unknown>).isTTY
+    else Object.defineProperty(process.stdout, 'isTTY', stdoutDesc)
+  })
+}
+
+/** Mount the startup row against a launcher that owns readiness and exit. */
+function mountStartup(t: TestContext, readiness: LauncherReadiness, exitCodes: number[], options?: { readonly interactiveTty?: boolean }): Context {
+  if (options?.interactiveTty !== false) forceInteractiveTty(t)
   const ctx = new Context()
   ctx.provide('cmdlineArgs', { get: () => [] })
   ctx.provide('appExit', ((code: number) => { exitCodes.push(code) }) as never)
-  // The official Profile Loader identity; the missing-surface recovery text
+  // The official Profile Loader identity; the missing-coordinator recovery text
   // must name the Profile the user actually launched.
   ctx.provide('profileContext', ({ name: 'tui-custom' }) as never)
   ctx.provide('appReady', readiness.service as never)
   t.onTestFinished(async () => { await ctx.fiber.dispose() })
-  applyStartup(ctx, { backend: { get: () => 'direct' } })
+  applyStartup(ctx)
   return ctx
 }
 
@@ -82,85 +94,73 @@ function captureStderr(): { lines: string[]; restore: () => void } {
   return { lines, restore: () => { process.stderr.write = original } }
 }
 
-/** The runner's mount seam: the runner row calls it once its synchronous
- * initialization succeeded and its async startup root is established. */
-function markMounted(ctx: Context): void | Promise<boolean> {
-  const startup = ctx.get(TUI_STARTUP_SERVICE)
-  return startup?.markSurfaceMounted?.()
+/** The daemon launcher's mount seam: the launcher row calls it once its
+ * synchronous initialization succeeded. */
+function markMounted(ctx: Context): void {
+  const startup = ctx.get(TUI_DAEMON_STARTUP_SERVICE) as { markCoordinatorMounted?: () => void } | undefined
+  startup?.markCoordinatorMounted?.()
 }
 
 // ── the cold start ──────────────────────────────────────────────────────────
 
-test('a cold startup whose TUI surface never mounts exits nonzero', (t) => {
+test('a cold startup whose daemon launcher never mounts exits nonzero', (t) => {
   // The cold-start contract: readiness is committed AFTER the tree mounted, so
-  // the handshake observes the missing surface and the invocation fails loudly.
+  // the handshake observes the missing coordinator and the invocation fails loudly.
   const readiness = new LauncherReadiness()
   const exitCodes: number[] = []
-  const ctx = mountStartup(t, readiness, exitCodes)
+  mountStartup(t, readiness, exitCodes)
   const stderr = captureStderr()
   try {
     readiness.commit()
   } finally {
     stderr.restore()
   }
-  assert.deepEqual(exitCodes, [1], 'a missing required surface must exit nonzero')
-  assert.match(stderr.lines.join(''), /required TUI surface did not mount/u)
+  assert.deepEqual(exitCodes, [1], 'a missing required daemon launcher must exit nonzero')
+  assert.match(stderr.lines.join(''), /daemon launcher row did not mount/u)
   assert.match(stderr.lines.join(''), /--profile tui-custom/u)
   assert.doesNotMatch(stderr.lines.join(''), /--profile pi-tui/u, 'must not name the default Profile')
 })
 
-test('a cold startup whose TUI surface mounted grants onboarding once and does not exit', async (t) => {
+test('a cold startup whose daemon launcher mounted does not exit', (t) => {
   const readiness = new LauncherReadiness()
   const exitCodes: number[] = []
   const ctx = mountStartup(t, readiness, exitCodes)
-  const grant = markMounted(ctx)
-  assert.equal(markMounted(ctx), undefined, 'a second runner receives no cold grant')
+  markMounted(ctx)
   const stderr = captureStderr()
   try {
     readiness.commit()
   } finally {
     stderr.restore()
   }
-  assert.deepEqual(exitCodes, [], 'a mounted surface must not exit')
-  assert.equal(await grant, true)
+  assert.deepEqual(exitCodes, [], 'a mounted daemon launcher must not exit')
   assert.deepEqual(stderr.lines, [])
 })
 
 // ── the runtime replacement ─────────────────────────────────────────────────
 
-test('a re-applied row whose surface is never restored delivers no verdict at all', (t) => {
-  // The BOUNDED consequence of the runtime path, pinned here so it cannot
-  // drift silently: the re-applied row's readiness callback has ALREADY run
-  // by the time the row can act, and nothing re-arms it. A replacement that
-  // never restores the TUI is therefore NOT reported by this handshake — the
-  // launcher owns that outcome (DSH's HMR reports the failed replacement
-  // itself). The row's only verdict is about a startup it witnessed.
+test('a re-applied row whose daemon launcher is never restored delivers no verdict at all', (t) => {
   const readiness = new LauncherReadiness()
   readiness.commit()
   const exitCodes: number[] = []
   const stderr = captureStderr()
   try {
-    // The runner row never marks the surface: the replacement failed.
     mountStartup(t, readiness, exitCodes)
-    // Nothing re-arms the callback, so no later moment can produce a verdict.
     readiness.commit()
   } finally {
     stderr.restore()
   }
-  assert.deepEqual(exitCodes, [], 'the re-applied row must not report the missing surface at runtime')
-  assert.deepEqual(stderr.lines, [], 'the re-applied row must not print the missing-surface notice at runtime')
+  assert.deepEqual(exitCodes, [], 'the re-applied row must not report the missing coordinator at runtime')
+  assert.deepEqual(stderr.lines, [], 'the re-applied row must not print the missing-coordinator notice at runtime')
 })
 
-test('a re-applied row that IS told its surface mounted stays silent without a cold grant', async (t) => {
-  // The positive counterpart of the runtime path: when the replacement's
-  // runner does mark the surface, nothing is reported and nothing exits.
+test('a re-applied row that IS told its daemon launcher mounted stays silent', (t) => {
   const readiness = new LauncherReadiness()
   readiness.commit()
   const exitCodes: number[] = []
   const stderr = captureStderr()
   try {
     const ctx = mountStartup(t, readiness, exitCodes)
-    assert.equal(await markMounted(ctx), false)
+    markMounted(ctx)
   } finally {
     stderr.restore()
   }
@@ -169,11 +169,6 @@ test('a re-applied row that IS told its surface mounted stays silent without a c
 })
 
 test('the readiness listener is cancelled when the row is unloaded BEFORE the commit', async (t) => {
-  // The launcher's `commit()` clears its listener set, so a listener that
-  // already ran cannot outlive the commit. The OTHER path needs the
-  // cancellation: the row is unloaded BEFORE the launcher commits, so its
-  // registration must be cancelled instead of judging a startup the row
-  // never witnessed.
   const readiness = new LauncherReadiness()
   const exitCodes: number[] = []
   const ctx = mountStartup(t, readiness, exitCodes)
@@ -208,7 +203,7 @@ test('a host-only process provides tuiStartup but does not deliver the TUI-surfa
   const exitCodes: number[] = []
   const stderr = captureStderr()
   try {
-    const ctx = mountStartup(t, readiness, exitCodes)
+    const ctx = mountStartup(t, readiness, exitCodes, { interactiveTty: false })
     assert.notEqual(ctx.get(TUI_STARTUP_SERVICE), undefined, 'the Host rows still need the startup facts')
     readiness.commit()
   } finally {

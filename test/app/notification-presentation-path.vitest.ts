@@ -9,12 +9,7 @@
  */
 
 import assert from 'node:assert/strict'
-import { test, vi } from 'vitest'
-import { createUserMessage } from '@deepseek-ai/dsh-llm'
-import { createDirectTspFixture, waitFor } from '../support/direct-tsp-fixture.ts'
-import { installVirtualProcessTerminal } from '../support/runner-harness.ts'
-import { testLifecycle } from '../support/temp-lifecycle.ts'
-import { VirtualTerminal } from '../support/virtual-terminal.ts'
+import { test } from 'vitest'
 import { createNotificationRuntime } from '../../src/app/surface/notification-runtime.ts'
 import { runOrdinaryCommit, runForkCommit, runFirstSessionCommit, runResumeCommit } from '../../src/app/session/commit-order.ts'
 import { createTerminalNotificationPresentation } from '../../src/tui/notification/runtime.ts'
@@ -88,58 +83,6 @@ test('each session commit retires the previous completion identity', async () =>
     runtime.onAgentStatus('next', 'running')
     runtime.onAgentStatus('next', 'idle')
     assert.equal(writes.length, index + 1)
-  }
-})
-
-test('mounted Direct runner uses real agent settlement and terminal focus/input for completion notifications', { timeout: 60_000 }, async t => {
-  const life = testLifecycle({ after: t.onTestFinished })
-  const vt = new VirtualTerminal(100, 30)
-  life.defer(installVirtualProcessTerminal(vt))
-  vi.stubEnv('TERM_PROGRAM', 'ghostty')
-  life.defer(() => vi.unstubAllEnvs())
-  const writes: string[] = []
-  const notification = '\x1b]9;Turn complete\x07'
-  const original = process.stdout.write
-  const spy = vi.spyOn(process.stdout, 'write').mockImplementation((...args: Parameters<typeof original>) => {
-    const chunk = args[0]
-    if (chunk === notification || chunk === ENABLE_FOCUS_REPORTING || chunk === DISABLE_FOCUS_REPORTING) {
-      writes.push(chunk)
-      return true
-    }
-    return Reflect.apply(original, process.stdout, args)
-  })
-  life.defer(() => spy.mockRestore())
-  let release: () => void = () => {}
-  const fixture = await createDirectTspFixture(life, {
-    renderer: 'pi-tui',
-    startup: { sessionId: 'notification-path' },
-    persistedBlankSession: { id: 'notification-path' },
-    streamHold: () => new Promise<void>(resolve => { release = resolve }),
-  })
-  try {
-    await waitFor('mounted focus reporting', () => writes.includes(ENABLE_FOCUS_REPORTING), 20_000)
-    const agents = fixture.ctx.get('agents')
-    assert.ok(agents, 'the Direct fixture mounted its real Agent registry')
-    const agent = [...agents.list()][0]
-    assert.ok(agent)
-    const notifications = () => writes.filter(value => value === notification)
-    assert.equal(notifications().length, 0, 'resumed idle must be silent')
-    for (const [index, regainFocus] of [false, true].entries()) {
-      agent.followup(createUserMessage({ content: [{ type: 'text', text: `notification turn ${index}` }], source: { kind: 'user' } }))
-      await waitFor('live model request', () => fixture.modelCalls() === index + 1, 20_000)
-      vt.sendInput('\x1b[O')
-      if (regainFocus) vt.sendInput('x')
-      assert.equal(notifications().length, index === 0 ? 0 : 1, 'a running request must not notify')
-      release()
-      await agent.whenIdle()
-      await fixture.ctx.sessions.flush(agent.session)
-      assert.equal(notifications().length, 1, 'only the unfocused completion notifies')
-    }
-    // Observation boundary: settle joins the fixture's actual disposal, not a timed wait.
-    await fixture.settle()
-    assert.equal(writes.at(-1), DISABLE_FOCUS_REPORTING, 'runner cleanup retires focus reporting')
-  } finally {
-    release()
   }
 })
 

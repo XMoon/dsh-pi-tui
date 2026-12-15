@@ -13,8 +13,7 @@
 import assert from 'node:assert/strict'
 import { createAppLifecycleGuard } from '../support/app-lifecycle-guard.ts'
 import { afterEach, expect, test } from 'vitest'
-import { Context } from '@deepseek-ai/cordis'
-import { SESSION_FORMAT_VERSION, type SessionEvent } from '@deepseek-ai/dsh-session'
+import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import {
   busyAfterTurnBoundary,
   compactingFromLog,
@@ -27,17 +26,7 @@ import { createEventRouting, type SurfaceEventRoutingSource } from '../../src/ap
 import { createOpeningJournal } from '../../src/app/surface/opening-journal.ts'
 import type { DisplayStatusFacts } from '../../src/app/surface/display-seam.ts'
 import { displaySeamStub } from '../support/display-seam-stub.ts'
-import { TuiApp, type CompactionPhase } from '../../src/tui-app.ts'
-import {
-  disposeContext,
-  fakeSession,
-  installVirtualProcessTerminal,
-  makeHarness,
-  mountRunner,
-  sessionEvents,
-} from '../support/runner-harness.ts'
-import { installProbe } from '../support/runner-session-fixtures.ts'
-import { testLifecycle } from '../support/temp-lifecycle.ts'
+import { TuiApp } from '../../src/tui-app.ts'
 import { VirtualTerminal } from '../support/virtual-terminal.ts'
 
 
@@ -289,90 +278,6 @@ test('the public compaction settlement helper clears the phase and refreshes the
   app.stop()
 })
 
-test('the real session/event routing drives the mounted compaction phases (plan §9.11)', async (t) => {
-  const life = testLifecycle({ after: t.onTestFinished })
-  const home = life.tempDir('dsh-pi-tui-compaction-routing-')
-  const previousHome = process.env.DSH_HOME
-  process.env.DSH_HOME = home
-  life.defer(() => {
-    if (previousHome === undefined) delete process.env.DSH_HOME
-    else process.env.DSH_HOME = previousHome
-  })
-  const vt = new VirtualTerminal(100, 24)
-  life.defer(installVirtualProcessTerminal(vt))
-  const probe = installProbe()
-  life.defer(probe.restore)
-  let context: Context | undefined
-  let fiber: { dispose: () => Promise<unknown> } | undefined
-  life.defer(() => { if (context !== undefined) return disposeContext(context) })
-  life.defer(() => { if (fiber !== undefined) return fiber.dispose() })
-
-  const session = fakeSession({
-    id: 'compaction-routing-session',
-    header: {
-      id: 'compaction-routing-session',
-      cwd: home,
-      createdAt: 1_700_000_000_000,
-      version: SESSION_FORMAT_VERSION,
-    },
-    events: sessionEvents('answer'),
-  })
-  const harness = makeHarness(home, [session], { provider: 'p', model: 'm' })
-  context = new Context()
-  fiber = await mountRunner(context, home, harness, { sessionId: session.id }, { sessionId: session.id })
-  const app = probe.apps.at(-1)
-  assert.ok(app, 'the production runner must create a TuiApp')
-
-  // Instrument the MOUNTED production sink: the routing calls THIS app's
-  // `setCompactionPhase`, so the recorded values are exactly the phase the Tui
-  // received from the application owner — never a test-local re-derivation.
-  // The forwarder is bound to this SAME production instance, and teardown
-  // restores the untouched prototype function.
-  const phases: CompactionPhase[] = []
-  const originalSetCompactionPhase = app.setCompactionPhase
-  const forwardSetCompactionPhase = originalSetCompactionPhase.bind(app)
-  app.setCompactionPhase = (phase: CompactionPhase): void => {
-    phases.push(phase)
-    forwardSetCompactionPhase(phase)
-  }
-  life.defer(() => { app.setCompactionPhase = originalSetCompactionPhase })
-
-  const emitDurable = (type: string, data: unknown): void => {
-    const next = session.append!(type, data) as SessionEvent
-    context!.emit('session/event', session as never, next)
-  }
-  const view = (): string => vt.getViewport().map(line => line.replace(/\u001b\[[0-9;]*m/g, '')).join('\n')
-
-  await vt.waitForRender()
-  assert.ok(!view().includes('Compacting'), `no compaction label before the start:\n${view()}`)
-  // The mount bootstrap may reset the resumed phase; record only the phases the
-  // routed stages below produce.
-  phases.length = 0
-
-  // compaction/start -> summarizing.
-  emitDurable('compaction/start', { compactionId: 'cpt-route', turn: null })
-  await expect.poll(view).toContain('Working... · Compacting context…')
-  assert.match(vt.getViewport().find(line => line.includes('Working...')) ?? '', /\[[█░]+\]/)
-
-  // compaction/summary -> applying.
-  emitDurable('compaction/summary', {
-    compactionId: 'cpt-route',
-    summary: [{ type: 'text', text: 'compacted body' }],
-    shadowedSeqs: [0],
-    shadowedTokenCount: 10,
-  })
-  await expect.poll(view).toContain('Working... · Applying compacted context…')
-  assert.match(vt.getViewport().find(line => line.includes('Working...')) ?? '', /\[[█░]+\]/)
-
-  // compaction/end -> idle (the matched settle clears the row).
-  emitDurable('compaction/end', { compactionId: 'cpt-route' })
-  await expect.poll(view).not.toMatch(/Working\.\.\. · (?:Compacting|Applying)/)
-  assert.ok(!vt.getViewport().some(line => line.includes('Working...')), 'a standalone compaction returns to idle')
-
-  assert.deepEqual(phases, ['summarizing', 'applying', 'idle'],
-    'the Tui must receive exactly one application-owned phase per routed stage')
-})
-
 // ── The routing's atomic activity settlement (C2) ───────────────────────────
 
 /** The REAL application event router over a minimal recording surface/source:
@@ -416,8 +321,6 @@ function routingProbe(options: { readonly working?: boolean } = {}) {
     extendLoadedHistory: () => false,
     settleLocalSubmitAck: () => {},
     markSubmitLatency: () => {},
-    observeDurableSubmission: () => {},
-    observeDirectPendingSubmissionEvent: () => false,
     markContextDirty: () => { dirty += 1 },
     refreshContextMeasurement: reason => { measures.push(reason) },
     currentWorkingFromLog: () => workingNow,

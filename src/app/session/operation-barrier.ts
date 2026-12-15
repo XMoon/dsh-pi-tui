@@ -3,10 +3,9 @@
  *
  * The old `transitionGate.busy` check only refuses writers that START after
  * a transition began. It cannot stop a writer that started BEFORE the
- * transition and is still awaiting a provider/IO when the transition
- * quiesces and switches — that late completion would append to a session
- * the transition is retiring (the old agent is being disposed and the
- * surface has moved).
+ * transition and is still awaiting a provider/IO when the transition switches —
+ * that late completion would append to a session the transition is retiring
+ * (the surface has moved).
  *
  * This barrier gives every TUI-owned session writer a `runWriter` section
  * and every transition a `runTransition` section:
@@ -21,7 +20,7 @@
  * ```
  *
  * A transition therefore waits for in-flight TUI writers to drain BEFORE
- * it quiesces the old agent, and no new writer can enter while it runs.
+ * its body runs, and no new writer can enter while it runs.
  * The old FIFO gate (SessionTransitionGate) remains for the single-writer
  * transition rule; correctness no longer rests on a `busy` flag.
  *
@@ -34,12 +33,12 @@
  * the documented admission, so no ordinary business write can use it as
  * a bypass.
  *
- * A user NAVIGATION (`/new`, a selected-session switch) additionally stops
- * the owner it is about to replace. That stop must land after the freeze but
- * BEFORE the drain, because the drain can be held open by a writer the old
- * owner is still executing; `runTransition`'s optional `stopOldOwner` hook is
- * that one seam. It is not a writer admission either: ordinary writes stay
- * refused while the transition is frozen.
+ * A user NAVIGATION (`/new`, a selected-session switch) additionally checks
+ * the caller-captured scope's currentness. That admission check must land
+ * after the freeze but BEFORE the drain, because the drain can be held open by
+ * a writer the old owner is still executing; `runTransition`'s optional
+ * `admission` hook is that one seam. It is not a writer admission either:
+ * ordinary writes stay refused while the transition is frozen.
  * @module @xmoon76/dsh-pi-tui/app/session/operation-barrier
  */
 
@@ -109,24 +108,24 @@ export class SessionOperationBarrier {
    * waits for in-flight writers to drain, runs the transition, then
    * unfreezes. Reentrant transitions are a bug and are refused loudly.
    *
-   * `stopOldOwner` is the NARROW user-navigation seam (a fresh Session or a
+   * `admission` is the NARROW user-navigation seam (a fresh Session or a
    * selected-session switch), never a general hook: when supplied it runs
    * EXACTLY ONCE, after the freeze and BEFORE the admitted-writer drain, and
    * a throw aborts the transition with ZERO body side effects (the barrier
    * unfreezes and the caller reports the precise failure). The drain must not
    * come first: an admitted writer (e.g. a slow Host command) can keep the
-   * old Turn's owner busy, and a navigation that waited for it before
-   * stopping the old Turn would reintroduce the wait this seam exists to
-   * remove. The callback owns the exact-owner/currentness fence; the barrier
-   * only owns the documented order.
+   * old owner's request pending, and a navigation that waited for it before
+   * checking currentness would reintroduce the wait this seam exists to
+   * remove. The callback owns the captured-scope currentness check; the
+   * barrier only owns the documented order.
    */
-  async runTransition<T>(fn: () => Promise<T>, stopOldOwner?: () => Promise<void>): Promise<T> {
+  async runTransition<T>(fn: () => Promise<T>, admission?: () => Promise<void> | void): Promise<T> {
     if (this.frozen) {
       throw new Error('BUG: reentrant session transition')
     }
     this.frozen = true
     try {
-      if (stopOldOwner !== undefined) await stopOldOwner()
+      if (admission !== undefined) await admission()
       while (this.writers > 0) {
         await new Promise<void>(resolve => this.wait.push(resolve))
       }

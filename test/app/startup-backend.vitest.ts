@@ -21,16 +21,9 @@ import {
   apply as applyStartup,
   TUI_STARTUP_SERVICE,
   TUI_DAEMON_STARTUP_SERVICE,
-  type Config,
 } from '../../src/startup.ts'
 
 const BACKEND_ENV = 'DSH_PI_TUI_BACKEND'
-
-/** A structural Config carrying one backend value (the Loader would supply a
- *  schemastery volatile reference; the row only reads `.get()`). */
-function configOf(backend: string): Config {
-  return { backend: { get: () => backend } }
-}
 
 interface Mounted {
   ctx: Context
@@ -39,7 +32,7 @@ interface Mounted {
   readyListenerCount: () => number
 }
 
-function mount(t: TestContext, args: string[], config?: Config): Mounted {
+function mount(t: TestContext, args: string[], _config?: unknown): Mounted {
   const exitCodes: number[] = []
   const listeners: (() => void)[] = []
   const ctx = new Context()
@@ -51,7 +44,7 @@ function mount(t: TestContext, args: string[], config?: Config): Mounted {
     onReady: (listener: () => void) => { listeners.push(listener); return () => {} },
   }) as never)
   t.onTestFinished(async () => { await ctx.fiber.dispose() })
-  applyStartup(ctx, config)
+  applyStartup(ctx)
   return {
     ctx,
     exitCodes,
@@ -111,52 +104,55 @@ function captureStderr<T>(fn: () => T): { value: T; text: string } {
   }
 }
 
-// ── precedence (plan §5) ───────────────────────────────────────────────────
+// ── daemon-only startup (M8 Direct retirement §5.1) ──────────────────────
 
-for (const platform of ['linux', 'darwin', 'win32', 'freebsd'] as const) {
-  test(`no ENV and no Profile value uses the platform default on ${platform}`, (t) => {
+for (const platform of ['linux', 'darwin', 'win32'] as const) {
+  test(`no ENV resolves to Daemon on supported platform ${platform}`, (t) => {
     withEnv(undefined, () => withDaemonPlatform(platform, true, () => {
-      const { ctx } = mount(t, [])
-      assert.equal(ctx.get(TUI_STARTUP_SERVICE) !== undefined, platform === 'freebsd')
-      assert.equal(ctx.get(TUI_DAEMON_STARTUP_SERVICE) !== undefined, platform !== 'freebsd')
+      const { ctx, exitCodes } = mount(t, [])
+      assert.equal(ctx.get(TUI_STARTUP_SERVICE), undefined)
+      assert.ok(ctx.get(TUI_DAEMON_STARTUP_SERVICE) !== undefined)
+      assert.deepEqual(exitCodes, [])
     }))
   })
 }
 
-test('Profile direct with no ENV resolves to Direct', (t) => {
-  withEnv(undefined, () => {
-    const { ctx } = mount(t, [], configOf('direct'))
-    assert.ok(ctx.get(TUI_STARTUP_SERVICE) !== undefined)
-    assert.equal(ctx.get(TUI_DAEMON_STARTUP_SERVICE), undefined)
-  })
+test('unsupported platform with no ENV fails closed without Direct fallback', (t) => {
+  withEnv(undefined, () => withDaemonPlatform('freebsd', true, () => {
+    const { value: mounted, text } = captureStderr(() => mount(t, []))
+    assert.equal(mounted.ctx.get(TUI_STARTUP_SERVICE), undefined)
+    assert.equal(mounted.ctx.get(TUI_DAEMON_STARTUP_SERVICE), undefined)
+    assert.deepEqual(mounted.exitCodes, [1])
+    assert.doesNotMatch(text, /DSH_PI_TUI_BACKEND=direct/u)
+  }))
 })
 
-test('Profile daemon on Linux with a TTY resolves to Daemon', (t) => {
-  withEnv(undefined, () => {
-    withDaemonPlatform('linux', true, () => {
-      const { ctx } = mount(t, [], configOf('daemon'))
-      assert.equal(ctx.get(TUI_STARTUP_SERVICE), undefined, 'Daemon never provides the Direct service')
-      assert.ok(ctx.get(TUI_DAEMON_STARTUP_SERVICE) !== undefined, 'Daemon provides tuiDaemonStartup')
-    })
-  })
+test('legacy Profile backend: direct is ignored and resolves to Daemon', (t) => {
+  withEnv(undefined, () => withDaemonPlatform('linux', true, () => {
+    const { ctx, exitCodes } = mount(t, [], { backend: { get: () => 'direct' } })
+    assert.equal(ctx.get(TUI_STARTUP_SERVICE), undefined)
+    assert.ok(ctx.get(TUI_DAEMON_STARTUP_SERVICE) !== undefined)
+    assert.deepEqual(exitCodes, [])
+  }))
 })
 
-test('ENV=direct overrides a persisted Profile daemon', (t) => {
-  withEnv('direct', () => {
-    const { ctx } = mount(t, [], configOf('daemon'))
-    assert.ok(ctx.get(TUI_STARTUP_SERVICE) !== undefined)
-    assert.equal(ctx.get(TUI_DAEMON_STARTUP_SERVICE), undefined)
-  })
+test('ENV=direct fails closed with retired-backend', (t) => {
+  withEnv('direct', () => withDaemonPlatform('linux', true, () => {
+    const { value: mounted, text } = captureStderr(() => mount(t, []))
+    assert.equal(mounted.ctx.get(TUI_STARTUP_SERVICE), undefined)
+    assert.equal(mounted.ctx.get(TUI_DAEMON_STARTUP_SERVICE), undefined)
+    assert.deepEqual(mounted.exitCodes, [1])
+    assert.match(text, /retired-backend|removed/u)
+  }))
 })
 
-test('ENV=daemon overrides a persisted Profile direct', (t) => {
-  withEnv('daemon', () => {
-    withDaemonPlatform('linux', true, () => {
-      const { ctx } = mount(t, [], configOf('direct'))
-      assert.equal(ctx.get(TUI_STARTUP_SERVICE), undefined)
-      assert.ok(ctx.get(TUI_DAEMON_STARTUP_SERVICE) !== undefined)
-    })
-  })
+test('ENV=daemon resolves to Daemon', (t) => {
+  withEnv('daemon', () => withDaemonPlatform('linux', true, () => {
+    const { ctx, exitCodes } = mount(t, [])
+    assert.equal(ctx.get(TUI_STARTUP_SERVICE), undefined)
+    assert.ok(ctx.get(TUI_DAEMON_STARTUP_SERVICE) !== undefined)
+    assert.deepEqual(exitCodes, [])
+  }))
 })
 
 // ── illegal input fails closed ────────────────────────────────────────────
@@ -173,59 +169,24 @@ for (const bad of ['', 'wire-local', 'remote', 'DAEMON', ' daemon', 'true']) {
   })
 }
 
-test('an illegal Profile value with no ENV fails closed (never Direct)', (t) => {
-  withEnv(undefined, () => {
-    const { ctx, exitCodes } = mount(t, [], configOf('wire-local'))
-    assert.equal(ctx.get(TUI_STARTUP_SERVICE), undefined)
-    assert.equal(ctx.get(TUI_DAEMON_STARTUP_SERVICE), undefined)
-    assert.deepEqual(exitCodes, [1])
-  })
-})
-
-test('an illegal Profile value is still overridden by a valid ENV', (t) => {
-  withEnv('direct', () => {
-    const { ctx, exitCodes } = mount(t, [], configOf('wire-local'))
-    assert.ok(ctx.get(TUI_STARTUP_SERVICE) !== undefined, 'the explicit ENV launch is honored')
-    assert.deepEqual(exitCodes, [], 'a valid ENV override does not fail')
-  })
-})
-
-test('Profile daemon on macOS with a TTY resolves to Daemon', (t) => {
-  withEnv(undefined, () => {
-    withDaemonPlatform('darwin', true, () => {
-      const { ctx } = mount(t, [], configOf('daemon'))
-      assert.equal(ctx.get(TUI_STARTUP_SERVICE), undefined, 'Daemon never provides the Direct service')
-      assert.ok(ctx.get(TUI_DAEMON_STARTUP_SERVICE) !== undefined, 'macOS daemon provides tuiDaemonStartup')
-    })
-  })
-})
-
-test('Profile daemon on Windows with a TTY resolves to Daemon', (t) => {
-  withEnv(undefined, () => {
-    withDaemonPlatform('win32', true, () => {
-      const { ctx } = mount(t, [], configOf('daemon'))
-      assert.equal(ctx.get(TUI_STARTUP_SERVICE), undefined, 'Daemon never provides the Direct service')
-      assert.ok(ctx.get(TUI_DAEMON_STARTUP_SERVICE) !== undefined, 'Windows daemon provides tuiDaemonStartup')
-    })
-  })
-})
-
-test('daemon on an unsupported platform fails closed with the platform reason', (t) => {
+test('daemon on an unsupported platform fails closed with the platform reason and no Direct hint', (t) => {
   withEnv('daemon', () => {
     withDaemonPlatform('freebsd', true, () => {
-      const { ctx, exitCodes } = mount(t, [])
-      assert.equal(ctx.get(TUI_DAEMON_STARTUP_SERVICE), undefined)
-      assert.deepEqual(exitCodes, [1])
+      const { value: mounted, text } = captureStderr(() => mount(t, []))
+      assert.equal(mounted.ctx.get(TUI_DAEMON_STARTUP_SERVICE), undefined)
+      assert.deepEqual(mounted.exitCodes, [1])
+      assert.doesNotMatch(text, /DSH_PI_TUI_BACKEND=direct/u)
     })
   })
 })
 
-test('daemon without an interactive TTY fails closed', (t) => {
+test('daemon without an interactive TTY fails closed without Direct hint', (t) => {
   withEnv('daemon', () => {
     withDaemonPlatform('linux', false, () => {
-      const { ctx, exitCodes } = mount(t, [])
-      assert.equal(ctx.get(TUI_DAEMON_STARTUP_SERVICE), undefined)
-      assert.deepEqual(exitCodes, [1])
+      const { value: mounted, text } = captureStderr(() => mount(t, []))
+      assert.equal(mounted.ctx.get(TUI_DAEMON_STARTUP_SERVICE), undefined)
+      assert.deepEqual(mounted.exitCodes, [1])
+      assert.doesNotMatch(text, /DSH_PI_TUI_BACKEND=direct/u)
     })
   })
 })
@@ -275,7 +236,7 @@ test('daemon readiness without a mounted Coordinator exits nonzero with an actio
       assert.deepEqual(exitCodes, [1], 'a missing launcher row must exit nonzero')
       assert.match(text, /daemon launcher row did not mount/u)
       assert.match(text, /tuiDaemonStartup/u)
-      assert.match(text, /DSH_PI_TUI_BACKEND=daemon dsh --profile tui-custom/u)
+      assert.match(text, /re-run: dsh --profile tui-custom/u)
       assert.doesNotMatch(text, /--profile pi-tui/u, 'the recovery command must not fall back to the default Profile')
     })
   })
@@ -288,8 +249,8 @@ test('Windows readiness failure prints the PowerShell-equivalent re-run command'
       assert.ok(ctx.get(TUI_DAEMON_STARTUP_SERVICE) !== undefined)
       const { text } = captureStderr(() => { fireReady() })
       assert.deepEqual(exitCodes, [1])
-      assert.match(text, /\$env:DSH_PI_TUI_BACKEND='daemon'; dsh --profile tui-custom/u)
-      assert.doesNotMatch(text, /DSH_PI_TUI_BACKEND=daemon dsh --profile/u, 'Windows must never print the POSIX assignment form')
+      assert.match(text, /re-run: dsh --profile tui-custom/u)
+      assert.doesNotMatch(text, /DSH_PI_TUI_BACKEND=direct/u)
     })
   })
 })
@@ -321,7 +282,7 @@ test('an HMR re-apply after readiness committed delivers no daemon verdict', (t)
         onReady: (listener: () => void) => { listener(); return () => {} },
       }) as never)
       t.onTestFinished(async () => { await ctx.fiber.dispose() })
-      const { text } = captureStderr(() => { applyStartup(ctx, configOf('daemon')) })
+      const { text } = captureStderr(() => { applyStartup(ctx) })
       assert.deepEqual(exitCodes, [], 'a re-applied row that witnessed no startup delivers no verdict')
       assert.equal(text, '')
       void listeners

@@ -27,11 +27,11 @@ import { TuiApp } from '../../src/tui-app.ts'
 import { stripTerminalSequences } from '@xmoon76/pi-tui'
 import { VirtualTerminal } from '../support/virtual-terminal.ts'
 import { sessionScopeFacts } from '../support/session-scope-facts.ts'
-import { DirectCatalogPort } from '../../src/runtime/direct/catalog-direct.ts'
-import { DirectConfigPort } from '../../src/runtime/direct/config-direct.ts'
-import { DirectHostFilePort } from '../../src/runtime/direct/host-file-direct.ts'
+import type { Catalog } from '../../src/runtime/catalog-port.ts'
+import type { ConfigPort } from '../../src/runtime/config-port.ts'
+import type { HostFilePort } from '../../src/runtime/host-file-port.ts'
 import { wheelScrollLinesOf } from '../../src/domain/display/wheel-scroll.ts'
-import { registerTuiCommandsWithDirectSeams } from '../support/register-tui-commands.ts'
+import { settingsDirectPageConfig } from '../support/settings-direct-page-stubs.ts'
 import { confirmSettingsChoice, openSettingsRows, paintedSelectedRowCell, selectSettingsRow } from '../support/settings-workspace-navigation.ts'
 import { SettingsRegistry } from '../../src/extension/internal/settings-registry.ts'
 import { ThemeRegistry } from '../../src/extension/internal/theme-registry.ts'
@@ -104,16 +104,6 @@ function setupSettings(options: { wheelScrollLines?: string } = {}) {
   })
   startedApps.add(app)
   app.start()
-  const defs: { name: string; handler?: unknown }[] = []
-  ctx.provide('commands', {
-    register: (def: { name: string; handler?: unknown }): (() => void) => {
-      defs.push(def)
-      return () => {}
-    },
-    list: () => [],
-    find: () => undefined,
-    execute: async () => undefined,
-  } as never)
   ctx.provide('settings', { describe: () => [{ ns: 'pi-tui-preferences', user: {} }] } as never)
   // The fake document starts from the FULL default shape. When no
   // wheelScrollLines is passed, the field is OMITTED entirely — the exact
@@ -138,6 +128,7 @@ function setupSettings(options: { wheelScrollLines?: string } = {}) {
     app,
     diag: createDiag({ filePath: undefined, stderrLevel: 'off' }),
         ...sessionScopeFacts(() => undefined, () => 0),
+        backendKind: 'remote' as const,
         sessionPolicy: unconfiguredSessionPolicyPort(),
         sessionMarkdown: { read: async () => ({ kind: 'unavailable' }) },
         policy: unconfiguredPolicyObservation(),
@@ -158,12 +149,25 @@ function setupSettings(options: { wheelScrollLines?: string } = {}) {
       turnOutline: () => undefined,
       sessionStatus: () => undefined,
     },
-    catalog: new DirectCatalogPort(ctx as never, () => undefined),
-    config: new DirectConfigPort(ctx as never, undefined, () => undefined),
-    commandRegistry: ctx.get('commands') as import('../../src/commands.ts').CommandRegistryLike | undefined,
+    catalog: {
+      models: { readDirectory: async () => ({ default: undefined, providers: [], groups: [], errors: [] }), setSessionModel: async () => ({ kind: 'unavailable', reason: 'test' }), readSessionDefault: () => undefined, readLastUsed: () => undefined },
+      presets: { list: async () => ({ default: undefined, presets: [] }), selectBlank: async () => ({ kind: 'unavailable', reason: 'test' }) },
+      skills: { standing: async () => ({ catalog: { skills: [], complete: true } }), session: async () => ({ catalog: { skills: [], complete: true } }) },
+    } as unknown as Catalog,
+    config: settingsDirectPageConfig({
+      configReadiness: () => 'ready' as const,
+      footerCustomItems: { rawForPersistence: () => ({ kind: 'detached' as const, value: [] }) },
+      permissions: { presetNames: () => [], defaultPreset: () => undefined, approvalOverrideOf: () => undefined },
+      subagentLimits: { read: () => ({ kind: 'unavailable' as const, reason: 'not mounted' }), refresh: async () => {}, mutate: async () => ({ kind: 'rejected' as const, reason: 'not mounted' }) },
+      subagentModelSelection: { read: () => ({ kind: 'unavailable' as const, reason: 'not mounted' }), refresh: async () => {}, mutate: async () => ({ kind: 'rejected' as const, reason: 'not mounted' }) },
+      mcpServerSources: { read: () => ({ kind: 'unavailable' as const, reason: 'not mounted' }), refresh: async () => {} },
+      mcpServerConfiguration: { read: () => ({ kind: 'unavailable' as const, reason: 'not mounted' }), refresh: async () => {}, mutate: async () => ({ kind: 'failed' as const, failure: { kind: 'rejected' as const, reason: 'not mounted' } }) },
+      web: { available: () => false },
+      credentials: { available: () => false },
+    }) as unknown as ConfigPort,
     clientCommands: createClientCommandRegistry(parseCommand),
-    hostFile: new DirectHostFilePort(() => undefined),
-    hostShellCompletion: { pathAuthority: 'client', pathLiteralDialect: 'bash', complete: async () => ({ kind: 'ok', candidates: [] }) },
+    hostFile: { discover: async () => ({ kind: 'unavailable', reason: 'test' }), canonicalizeMentions: async (_scope: unknown, text: string) => text } as unknown as HostFilePort,
+    hostShellCompletion: { pathLiteralDialect: 'bash', complete: async () => ({ kind: 'ok', candidates: [] }) },
     interaction: {
       questions: {
         onRequest: () => true,
@@ -187,7 +191,7 @@ function setupSettings(options: { wheelScrollLines?: string } = {}) {
     copyToClipboard: async () => true,
     imageLimits: () => undefined,
     insertIntoEditor: () => {},
-    prepareDraftMessage: async (text) => ({ role: 'user', id: `u:${text}`, content: [{ type: 'text', text }], source: { kind: 'user' } }) as never,
+    prepareTransportMessage: async (text: string) => ({ role: 'user', id: `u:${text}`, content: [{ type: 'text', text }], source: { kind: 'user' } }) as never,
     signal: new AbortController().signal,
     switchSession: async () => undefined,
     transitionTo: async <T>(steps: { target?: { id: string; header?: { cwd?: string } }; prepare?: () => Promise<void> | void; create: () => Promise<T> }) => {
@@ -206,7 +210,6 @@ function setupSettings(options: { wheelScrollLines?: string } = {}) {
     sessionBlank: () => undefined,
     refreshStatus: () => {},
     applyFooterSettings: () => {},
-    progressUpdatesState: { mode: 'milestones' }, responseStyleState: { style: 'default' }, gitAttributionState: { mode: 'off' },
     displayPreset: () => 'full' as const, setDisplayPreset: () => ({ kind: 'unchanged' as const, preset: 'full' as const }),
     setNotificationMode: () => {}, currentNotificationMode: () => 'unfocused', currentNotificationMethod: () => 'auto',
     setTerminalProgressMode: () => {}, setNotificationMethod: () => {},
@@ -225,16 +228,17 @@ function setupSettings(options: { wheelScrollLines?: string } = {}) {
     extensions: { themes: new ThemeRegistry(), settings: new SettingsRegistry() } as never,
     exit: () => {},
   }
-  registerTuiCommandsWithDirectSeams(runner)
+  registerTuiCommands(runner)
   // The production surface runtime applies the persisted NEXT-mount step at
   // startup (`settings-runtime.ts`), so the live fact is not a blank default.
   app.setWheelScrollLines(wheelScrollLinesOf(options.wheelScrollLines))
-  const def = defs.find(entry => entry.name === 'settings')
+  const def = runner.clientCommands?.get('settings')
   assert.ok(def?.handler !== undefined, 'settings handler missing')
-  const invoke = (): unknown => (def!.handler as (inv: { commandId: string; agent: never; rawInput: string; signal: AbortSignal }) => unknown)({
+  const invoke = (): unknown => def!.handler({
     commandId: CommandId('cmd-wheel-test'),
     agent: undefined as never,
     rawInput: '',
+    attachments: [],
     signal: new AbortController().signal,
   })
   const view = async (): Promise<string> => {

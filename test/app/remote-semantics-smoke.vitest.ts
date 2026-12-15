@@ -34,10 +34,9 @@ import { loadProfileDirectory, mountRootInclude } from '@deepseek-ai/dsh-app-boo
 import { unzipEntries } from '../support/zip-entries.ts'
 import { parseCommand } from '@deepseek-ai/dsh-commands'
 import { TuiApp, type OwnedRunner } from '../../src/tui-app.ts'
-import type { TuiCommandRunner } from '../../src/commands.ts'
+import { registerTuiCommands, type TuiCommandRunner } from '../../src/commands.ts'
 import { createClientCommandRegistry } from '../../src/app/command/client-command-registry.ts'
 import { createDiag } from '../../src/runtime/process/diagnostics.ts'
-import { registerTuiCommandsWithDirectSeams } from '../support/register-tui-commands.ts'
 import { settingsDirectPageConfig } from '../support/settings-direct-page-stubs.ts'
 import type { WebProviderSettings } from '../../src/runtime/config-port.ts'
 
@@ -115,8 +114,6 @@ import { RemoteConfigPort } from '../../src/runtime/remote/config-remote.ts'
 import { RemoteTeamModePort } from '../../src/runtime/remote/team-mode-remote.ts'
 import { acquireMainSurfaceReference, type MainSurfaceReference } from '../../src/runtime/remote/session-reference.ts'
 import { contextPressureOccupancy } from '../../src/runtime/session-reader-port.ts'
-import { DirectConfigPort, DirectWebProviderConfig } from '../../src/runtime/direct/config-direct.ts'
-import { DirectTuiSettings, type SettingsFormsLike, type TuiConfigRefs } from '../../src/runtime/direct/tui-settings-direct.ts'
 import { testLifecycle, type TestLifecycle } from '../support/temp-lifecycle.ts'
 import { unconfiguredPolicyObservation } from '../support/session-policy-fake.ts'
 
@@ -650,18 +647,7 @@ async function mountSettingsWorkspace(
   }
   const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {}, runOwned: owned }, {})
   app.start()
-  const defs: { name: string; handler?: (invocation: { rawInput: string }) => unknown }[] = []
-  const commands = {
-    register: (definition: { name: string; handler?: (invocation: { rawInput: string }) => unknown }) => {
-      defs.push(definition)
-      return () => {}
-    },
-    list: () => [],
-    find: () => undefined,
-    execute: async () => undefined,
-  }
-  const ctx = new Context()
-  ctx.provide('commands', commands as never)
+    const ctx = new Context()
   ctx.provide('skills', { list: async () => [], get: async () => undefined, find: () => undefined, execute: async () => undefined } as never)
   const base: Record<string, unknown> = {
     ctx,
@@ -677,7 +663,6 @@ async function mountSettingsWorkspace(
     currentNotificationMode: () => 'unfocused' as const,
     currentNotificationMethod: () => 'auto' as const,
     signal: new AbortController().signal,
-    commandRegistry: commands,
     clientCommands: createClientCommandRegistry(parseCommand),
     recordExtensionError: () => {},
     clearExtensionError: () => {},
@@ -697,7 +682,6 @@ async function mountSettingsWorkspace(
     forceContextMeasurementResult: () => ({ value: undefined, observation: 'unavailable' as const }),
     backendKind,
     subscribeSessionScopeInvalidation: () => () => {},
-    listScopedCommands: () => [],
     displayPreset: () => app.displayPreset(),
     setDisplayPreset: () => ({ kind: 'unchanged' as const, preset: 'full' as const }),
     refreshStatus: () => {},
@@ -723,7 +707,7 @@ async function mountSettingsWorkspace(
   const runner = new Proxy(base, {
     get: (target, property) => property in target ? target[property as string] : () => undefined,
   }) as unknown as TuiCommandRunner
-  registerTuiCommandsWithDirectSeams(runner)
+  registerTuiCommands(runner)
   const view = (): string => vt.getViewport().map(line => line.replace(/\x1b\[[0-9;]*m/g, '')).join('\n')
   /**
    * Wait for the workspace's SETTLED status word.
@@ -757,9 +741,9 @@ async function mountSettingsWorkspace(
   }
   return {
     async open(): Promise<void> {
-      const definition = defs.find(candidate => candidate.name === 'settings')
+      const definition = runner.clientCommands.get('settings')
       assert.ok(definition?.handler !== undefined, '/settings must be registered')
-      definition.handler({ rawInput: '' })
+      ;(definition.handler as unknown as (invocation: { rawInput: string }) => unknown)({ rawInput: '' })
       await vt.waitForRender()
     },
     async key(data: string): Promise<void> {
@@ -1639,20 +1623,30 @@ test('the REAL /settings workspace commits through the Remote adapter over the w
     // rejection it cannot prove. The Host service is patched in place (the unbound
     // originals are restored in the finally), so the failure really happens on the
     // production read/write path.
-    const forms = (host.ctx as unknown as {
-      settings: {
-        describe(...args: never[]): unknown
-        mutate(...args: never[]): Promise<unknown>
-      }
-    }).settings
+    const forms = host.ctx.get('settings')!
     const originalDescribe = forms.describe
     const originalMutate = forms.mutate
-    let failMutate = false
+    let loseReplyAfterConcurrentWrite = false
+    let observeAbaDispatches = false
+    let abaDispatches = 0
+    let abaCommits = 0
     let failRefresh = false
-    forms.mutate = function (this: unknown, ...args: never[]): Promise<unknown> {
-      if (failMutate) {
-        failMutate = false
-        throw Object.assign(new Error('settings write refused (injected)'), { code: 'gateway/bad-request' })
+    forms.mutate = async function (this: typeof forms, ...args: Parameters<typeof originalMutate>) {
+      if (observeAbaDispatches) abaDispatches++
+      if (loseReplyAfterConcurrentWrite) {
+        loseReplyAfterConcurrentWrite = false
+        await originalMutate.apply(this, args)
+        abaCommits++
+        const committed = originalDescribe.call(this).find(row => row.ns === 'pi-tui-preferences')!
+        assert.equal((committed.value as Record<string, unknown>).displayPreset, 'focus')
+        await originalMutate.call(this, 'pi-tui-preferences', [
+          { op: 'set', path: ['displayPreset'], value: 'full' },
+        ], committed.revision)
+        abaCommits++
+        const restored = originalDescribe.call(this).find(row => row.ns === 'pi-tui-preferences')!
+        assert.equal((restored.value as Record<string, unknown>).displayPreset, 'full')
+        assert.notEqual(restored.revision, committed.revision)
+        throw new Error('injected post-commit failure after independent writer')
       }
       const accepted = originalMutate.apply(this, args)
       // Arm the authoritative refresh from the moment THIS write is ACCEPTED (the
@@ -1662,7 +1656,7 @@ test('the REAL /settings workspace commits through the Remote adapter over the w
       void Promise.resolve(accepted).then(() => { failRefresh = true })
       return accepted
     }
-    forms.describe = function (this: unknown, ...args: never[]): unknown {
+    forms.describe = function (this: typeof forms, ...args: Parameters<typeof originalDescribe>) {
       if (failRefresh) throw new Error('settings read unavailable (injected)')
       return originalDescribe.apply(this, args)
     }
@@ -1679,21 +1673,19 @@ test('the REAL /settings workspace commits through the Remote adapter over the w
       await fixture.settleUntil(expected, label)
     }
     try {
-      // A refused official mutate is a REFUSAL: the UI says so and the Host is intact.
-      failMutate = true
-      await chooseFocusPreset(/Status\s+Not saved/, 'the refused display-preset write')
-      const refusedFrame = fixture.view().replace(/\s+/gu, ' ')
-      // The details column interleaves its own labels between the sentence
-      // fragments, so assert the three facts independently instead of one
-      // column-layout-dependent sentence.
-      for (const fragment of [
-        'Not saved · the display preset is',
-        'settings.mutate(pi-tui-preferences)',
-        'settings write refused',
-      ]) {
-        assert.ok(refusedFrame.includes(fragment), `a refused write must report "${fragment}":\n${fixture.view()}`)
-      }
-      assert.equal(hostDescriptor()?.value?.displayPreset, 'full', 'the refused write never reached the Host')
+      // The first real Host commit succeeds; an independent CAS restores the
+      // base before the original request returns a failure. Current readback
+      // therefore cannot prove the first request was rejected.
+      loseReplyAfterConcurrentWrite = true
+      observeAbaDispatches = true
+      await chooseFocusPreset(/Status\s+Outcome unknown/, 'the post-commit ABA display-preset write')
+      assert.match(fixture.view(), /Outcome unknown/)
+      assert.doesNotMatch(fixture.view(), /Status\s+Not saved/)
+      assert.equal(abaDispatches, 1, 'the Client dispatched the original write only once')
+      assert.equal(abaCommits, 2, 'both official Host mutations committed')
+      assert.equal(hostDescriptor()?.value?.displayPreset, 'full', 'the independent writer restored the base')
+      assert.equal(tuiSettings.get().displayPreset, 'full', 'the authoritative Client readback also returned to base')
+      observeAbaDispatches = false
 
       // A rejected write whose authoritative readback cannot complete must never be
       // called `Not saved`, and must never be called `Verified`: the official service
@@ -1721,32 +1713,10 @@ test('the REAL /settings workspace commits through the Remote adapter over the w
         `and it is not misreported as a refusal:\n${fixture.view()}`)
     } finally {
       failRefresh = false
-      failMutate = false
+      loseReplyAfterConcurrentWrite = false
       forms.describe = originalDescribe
       forms.mutate = originalMutate
     }
-
-    // L4 parity witness: use the SAME real Host, namespace and field in both
-    // directions. The production Direct adapter observes the Remote UI commit,
-    // writes that field back through SettingsForms, and the production Remote
-    // adapter refreshes the authoritative result over the generated Client.
-    const rowConfig = (globalThis as { __m3aPreferencesConfig?: unknown }).__m3aPreferencesConfig
-    assert.ok(rowConfig !== undefined, 'the mounted canonical preferences row exposed its resolved Config references')
-    const directForms = host.ctx.get('settings') as SettingsFormsLike | undefined
-    assert.ok(directForms !== undefined, 'the official Host settings service is mounted')
-    const directSettings = new DirectTuiSettings(rowConfig as TuiConfigRefs, directForms)
-    assert.ok(config instanceof RemoteConfigPort, 'the assembled Remote backend uses the production config adapter')
-    assert.equal(directSettings.get().displayPreset, 'focus', 'Direct observes the Remote-committed value from the same Host')
-    await directSettings.replace({ ...directSettings.get(), displayPreset: 'full' })
-    const pairedDescriptor = hostDescriptor()
-    assert.equal(pairedDescriptor?.value?.displayPreset, 'full', 'Direct writes the same Host field')
-    const pairedUser = pairedDescriptor?.user as Record<string, unknown> | undefined
-    assert.equal(pairedUser?.displayPreset, 'full', 'the same USER-owned field is updated')
-    assert.equal(pairedUser?.theme, undefined, 'the Direct write does not pin an unrelated field')
-    assert.equal(directSettings.get().displayPreset, 'full', 'the Direct volatile reference follows its commit')
-    await config.describe()
-    assert.equal(tuiSettings.get().displayPreset, 'full', 'Remote refresh reads the Direct-committed value from the same Host')
-    assert.equal(config.configReadiness(), 'ready', 'both adapters remain current after the paired writes')
   } finally {
     // Each cleanup runs even when an earlier one throws: a broken UI teardown
     // must never leave the Client adapters or the Client runtime alive.
@@ -1766,67 +1736,97 @@ test('the REAL /settings workspace commits through the Remote adapter over the w
   }
 })
 
-test('the REAL Host-owned Direct settings authority drives the /settings workspace (Theme → Host commit → authoritative re-read → Verified)', { timeout: 120_000 }, async (t) => {
-  // The Direct counterpart of P16, over the SAME real Host config plane: the settings
-  // port is the production `DirectConfigPort` whose `tuiSettings` is the production
-  // `DirectTuiSettings` — built EXACTLY as `src/app/bootstrap.ts` builds it, from the
-  // mounted `tui-app` plugin's own resolved volatile Config references and the official
-  // Host `SettingsForms` service. The Host commit therefore lands in the real
-  // profile-backed document, and the UI verifies against that authority.
+test('confirmed Host busy-submit preference changes ordinary Enter delivery in both directions', { timeout: 90_000 }, async t => {
+  const { mountRemoteRunner, StubStreamingLlmAdapter, mountedEditor } = await import('../support/runner-remote-presentation-fixture.ts')
   const life = testLifecycle({ after: t.onTestFinished })
-  const host = await createHostFixture(life, { configPlane: true, captureTuiRowConfig: true })
-  const rowConfig = (globalThis as { __m3aPreferencesConfig?: unknown }).__m3aPreferencesConfig
-  assert.ok(rowConfig !== undefined, 'the mounted canonical preferences row exposed its resolved Config references')
-  const forms = host.ctx.get('settings') as SettingsFormsLike | undefined
-  assert.ok(forms !== undefined, 'the official Host settings service is mounted')
-  const settings = new DirectTuiSettings(rowConfig as TuiConfigRefs, forms)
-  const port = new DirectConfigPort(host.ctx as never, settings, () => undefined)
-  const fixture = await mountSettingsWorkspace(host.anchorDir, port, 'direct')
-  const hostDescriptor = (): { readonly ns: string; readonly value?: Record<string, unknown>; readonly user?: unknown } | undefined =>
-    (host.ctx as unknown as {
-      settings: { describe(): readonly { ns: string; value?: Record<string, unknown>; user?: unknown }[] }
-    }).settings.describe().find(entry => entry.ns === 'pi-tui-preferences')
+  class HeldModel extends StubStreamingLlmAdapter {
+    override listModels(provider: string) {
+      return Promise.resolve([{ provider, id: 'smoke-model', name: 'Smoke Model' }])
+    }
+  }
+  const llm = new HeldModel()
+  const release = llm.hold()
+  life.defer(release)
+  const host = await createHostFixture(life, { configPlane: true, llmAdapter: llm })
+  await host.ctx.plugin((await import('@deepseek-ai/dsh-api-workspace-controller')).default)
+  await host.ctx.plugin(SubagentRuntime)
+  const sessionId = SessionId('busy-enter-preference')
+  await host.harness.create(sessionId, { provider: 'smoke', model: 'smoke-model' }, { cwd: host.anchorDir })
+  const fixture = await mountRemoteRunner(life, { presetId: PRESET, resumeSessionId: String(sessionId), host, productionSerializer: true })
+  fixture.vt.resize(120, 40)
+  const editor = mountedEditor(fixture)
+  const frame = () => fixture.vt.getViewport().join('\n')
+  const key = async (value: string) => { fixture.vt.sendInput(value); await fixture.vt.waitForRender() }
+  const descriptor = () => host.ctx.get('settings')!.describe().find(row => row.ns === 'pi-tui-preferences')
+  const config = fixture.aggregate.selected.backend.config
+  const busyEnter = () => (descriptor()?.value as Record<string, unknown>)?.busyEnter
+  const running = () => fixture.aggregate.presentation.sessionFacts.running(String(sessionId))
+  const events = () => host.ctx.sessions.get(sessionId)!.snapshotEvents()
+  const insertions = (marker: string) => events().flatMap(event =>
+    event.type === 'agent/inbox/spliced' ? event.data.inserted
+      .filter(row => row.content.some(part => part.type === 'text' && part.text === marker))
+      .map(row => ({ target: event.data.target, id: row.id, rpcId: row.source && 'rpcId' in row.source ? row.source.rpcId : undefined })) : [])
+  const messages = (marker: string) => events().filter(event => event.type === 'user/message'
+    && event.data.content.some(part => part.type === 'text' && part.text === marker))
+  const send = async (line: string) => {
+    editor.setDraft(line)
+    assert.equal(editor.getDraft(), line)
+    await key('\r')
+  }
+  const rpcIds = new Set<string>()
+  const submitBusy = async (marker: string, target: 'next-turn' | 'next-step') => {
+    assert.equal(running(), true)
+    await send(marker)
+    await waitFor(`durable inbox insertion for ${marker}`, () => insertions(marker).length > 0)
+    const hits = insertions(marker)
+    assert.equal(hits.length, 1)
+    assert.equal(hits[0]!.target, target)
+    assert.ok(hits[0]!.id)
+    const rpcId = hits[0]!.rpcId
+    assert.ok(rpcId && !rpcIds.has(rpcId))
+    rpcIds.add(rpcId)
+    assert.equal(running(), true)
+  }
+  const select = async (pattern: RegExp, direction = '\x1b[B') => {
+    for (let i = 0; i < 12; i++) {
+      if (fixture.vt.getViewport().some(line => pattern.test(line))) return
+      await key(direction)
+    }
+    assert.fail(`selection missing: ${pattern}\n${frame()}`)
+  }
+  const save = async (value: 'queue' | 'steer') => {
+    await send('/settings')
+    await waitFor('Settings categories', () => frame().includes('Settings ·'))
+    await select(/^\s*>\s*Conversation\b/u)
+    await key('\r')
+    await select(/>\s*Submit while busy\b/u)
+    await key('\r')
+    await select(new RegExp('>\\s*' + value + '\\b', 'u'), value === 'queue' ? '\x1b[A' : '\x1b[B')
+    await key('\r')
+    await waitFor(`committed Host and Client busy-submit preference ${value}`, () =>
+      busyEnter() === value && config.configReadiness() === 'ready' && config.tuiSettings?.get().busyEnter === value)
+    assert.equal((descriptor()?.user as Record<string, unknown>).busyEnter, value)
+    await waitFor('Settings verified', () => /Status\s+Verified/u.test(frame()))
+    for (let i = 0; i < 4 && frame().includes('Settings ·'); i++) await key('\x1b')
+    await waitFor('composer restored', () => !frame().includes('Settings ·') && frame().includes('❯'))
+  }
   try {
-    assert.equal(port.configReadiness(), 'ready', 'Direct reads hit the in-process Host authority')
-    assert.equal(settings.get().theme, 'auto', 'the profile schema default is the live reference value')
-
-    await fixture.open()
-    await fixture.selectCategory('Appearance')
-    await fixture.key('\r') // L0 -> L1
-    await fixture.key('\r') // writable L1 -> L2 inline choice
-    assert.match(fixture.view(), /Configured theme/)
-    const choiceFrame = fixture.view().replace(/\s+/gu, ' ')
-    assert.match(choiceFrame, /Choose value/)
-    assert.match(choiceFrame, /> auto/)
-    assert.equal(settings.get().theme, 'auto', 'entering the choice is preview-only')
-    // Pick a value that really CHANGES the runtime: the fresh TuiApp is painted dark,
-    // so `light` proves the apply reached the live surface (and `auto` would leave the
-    // terminal detection to decide).
-    await fixture.key('\x1b[B') // auto -> dark
-    await fixture.key('\x1b[B') // dark -> light
-    assert.match(fixture.view(), /> light/)
-    await fixture.key('\r') // confirm
-    await fixture.settleUntil(/Status\s+Verified/, 'the theme write')
-    assert.match(
-      fixture.view().replace(/\s+/gu, ' '),
-      /Status Verified · the authoritative read agrees/,
-      `the UI verified the commit:\n${fixture.view()}`,
-    )
-    assert.match(fixture.view(), /Runtime\s+light/, 'the Detail names the runtime fact it applied')
-    assert.equal(fixture.app.currentTheme(), 'light', 'and the live surface really changed')
-
-    // The REAL Host authority: the effective value, the USER layer that owns exactly
-    // the written field, the live volatile references and the profile document.
-    const descriptor = hostDescriptor()
-    assert.equal(descriptor?.value?.theme, 'light', 'the Host effective value carries the change')
-    const user = descriptor?.user as Record<string, unknown> | undefined
-    assert.equal(user?.theme, 'light', 'and the USER layer owns exactly that field')
-    assert.equal(user?.displayPreset, undefined, 'no other field was pinned by the write')
-    assert.equal(settings.get().theme, 'light', 'the live Config references followed the Host commit')
-    const patch = readFileSync(join(host.workRoot, 'profile', 'cordis.patch.yml'), 'utf8')
-    assert.match(patch, /theme: light/, `the profile document really carries it:\n${patch}`)
+    await waitFor('ready Remote preferences', () => config.configReadiness() === 'ready' && config.tuiSettings?.get().busyEnter === 'queue')
+    assert.equal(busyEnter(), 'queue')
+    await waitFor('mounted composer', () => frame().includes('❯'))
+    await send('held opener')
+    await waitFor('held model stream', () => llm.heldStreamCount === 1 && running() === true)
+    await submitBusy('queued before change', 'next-turn')
+    await save('steer')
+    await submitBusy('steered after change', 'next-step')
+    await save('queue')
+    await submitBusy('queued after restoration', 'next-turn')
+    release()
+    const markers = ['queued before change', 'steered after change', 'queued after restoration']
+    await waitFor('all accepted messages settle durably', () => markers.every(marker => messages(marker).length === 1) && running() === false, 20_000)
+    for (const marker of markers) assert.equal(messages(marker).length, 1)
   } finally {
-    fixture.dispose()
+    release()
   }
 })
 
@@ -1927,9 +1927,6 @@ test('the official Web settings Remotes and /settings page use the same Host aut
     assert.equal(hostValues.find(entry => entry.ns === 'web-deepseek-api')?.value?.sendOriginalQuestion, false)
     assert.equal(hostValues.find(entry => entry.ns === 'web-deepseek-api')?.value?.searchBilling, 'account')
     assert.equal(hostValues.find(entry => entry.ns === 'web-deepseek-api')?.value?.fetchBilling, 'api-key')
-    const directWeb = new DirectWebProviderConfig(host.ctx as never)
-    assert.deepEqual(withoutWebAuthority(await directWeb.read()), withoutWebAuthority(await config.web.read()),
-      'Direct and Remote project the same Host fields and credential metadata')
 
     // The configured provider is the NEXT operation's actual Host authority.
     // Replace only the outer HTTP transport, then call the real ctx.web
@@ -2004,18 +2001,6 @@ test('the official Web settings Remotes and /settings page use the same Host aut
       }, 'the Remote-written true value sends only the latest triggering human question')
       assert.doesNotMatch(JSON.stringify(requests[1]?.body), /earlier private context/u,
         'the earlier turn history never enters the Web request')
-
-      await directWeb.setSearchApiCount(21, await captureOf(directWeb))
-      assert.equal((await config.web.read())?.api.count, 21,
-        'Remote observes the same Host field written by Direct')
-      const directConsumer = await agents.withInitiator(webAgent, () => web.search({ query: 'direct parity probe' }))
-      assert.deepEqual(directConsumer.sources.map(source => source.url), ['https://result.example.test/f3'])
-      assert.deepEqual(requests[2]?.body, {
-        query: 'direct parity probe',
-        count: 21,
-        need_content: false,
-        ori_question: triggeringQuestion,
-      }, 'the same Host consumer applies the Direct-written value through the unchanged provider')
     } finally {
       globalThis.fetch = originalFetch
     }
@@ -2071,8 +2056,6 @@ test('the official Web settings Remotes and /settings page use the same Host aut
     await remoteConfig.describe()
     assert.equal((await config.web.read())?.searchProvider, 'custom-f3-route',
       'Client A refreshes the same Host winner')
-    assert.deepEqual(withoutWebAuthority(await directWeb.read()), withoutWebAuthority(await config.web.read()),
-      'custom provider ids and credential metadata remain identical in Direct and Remote')
 
     // Prove that the official Host document-updated event makes Client A's
     // previous mirror stale before its authoritative generated describe settles.

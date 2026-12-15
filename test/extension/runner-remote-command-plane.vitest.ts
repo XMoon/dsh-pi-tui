@@ -55,6 +55,7 @@ import type { Fiber } from '@deepseek-ai/cordis'
 import { symbols } from '@deepseek-ai/cordis'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import { SessionId } from '@deepseek-ai/dsh-session'
+import { CommandDefinitionId } from '@deepseek-ai/dsh-commands'
 import { formatSessionMarkdown } from '@deepseek-ai/dsh-session-log-export'
 import { Config as TuiConfigSchema } from '../../src/index.ts'
 import { createInputMemoryRecall } from '../../src/client/history/memory-recall.ts'
@@ -150,7 +151,7 @@ async function mountRunner(
       readonly name: string
       readonly description?: string
       readonly input?: { readonly hint: string; readonly attachments?: boolean }
-      readonly handler: () => { kind: 'success'; text?: string }
+      readonly handler: () => { kind: 'success'; text?: string } | Promise<{ kind: 'success'; text?: string }>
     }>
     readonly seed?: (append: (type: string, data: unknown, options?: { surfaceOp?: 'append' }) => void) => void
     /** A test-provided LLM adapter (e.g. one that can hold a turn RUNNING). */
@@ -844,14 +845,20 @@ test('extension (M3-6 PR1): the CLIENT-CONTEXT callback runs through the selecte
     'an extension callback must never reach the Host command executor')
 })
 
-test('Host command: executes EXACTLY ONCE through HostCommandPort', async (t) => {
+test('Host command executes once and holds the next ordinary prompt until semantic settlement', async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
   const mainId = 'm3-4-pr4-cmd-host'
   let calls = 0
+  const held = Promise.withResolvers<void>()
   const fixture = await mountRunner(life, {
     resumeSessionId: mainId,
-    hostCommands: [{ name: 'pr4host', handler: () => { calls += 1; return { kind: 'success', text: 'host ran' } } }],
+    hostCommands: [{ name: 'pr4host', handler: async () => {
+      calls += 1
+      await held.promise
+      return { kind: 'success', text: 'host ran' }
+    } }],
   })
+  life.defer(held.resolve)
   // Re-read the host catalog for the current session (the runner's refresh
   // installs the claims; the initial install is the startup prefetch).
   await waitForCatalog(fixture, 'pr4host')
@@ -882,6 +889,41 @@ test('Host command: executes EXACTLY ONCE through HostCommandPort', async (t) =>
   app.setDraft('/pr4host')
   app.submitDraft()
   await waitFor('the Host command entered its handler', () => calls === 1, 15_000)
+  const binding = fixture.aggregate.wire.client.sessions.binding(SessionId(mainId))
+  assert.ok(binding !== undefined)
+  const sessionFace = binding.session
+  const prototype = Object.getPrototypeOf(sessionFace) as { prompt: typeof sessionFace.prompt }
+  const originalPrompt = prototype.prompt
+  const promptCalls: Array<{ id: string; accepted?: boolean }> = []
+  prototype.prompt = function (this: typeof sessionFace, ...args: Parameters<typeof originalPrompt>) {
+    const call: { id: string; accepted?: boolean } = { id: this.sessionId }
+    promptCalls.push(call)
+    return originalPrompt.call(this, ...args).then(result => {
+      call.accepted = result.ok
+      return result
+    })
+  }
+  life.defer(() => { prototype.prompt = originalPrompt })
+  // The official Client journal's actual historical page read boundary.
+  // Reading its already-loaded window and normal live ingress remain legal.
+  const journal = (sessionFace as unknown as {
+    events?: { readPage(...args: unknown[]): Promise<unknown> }
+  }).events
+  assert.ok(journal && typeof journal.readPage === 'function', 'the real open Client journal owns history reads')
+  const originalReadPage = journal.readPage
+  let historyReads = 0
+  journal.readPage = function (this: unknown, ...args: unknown[]) {
+    historyReads += 1
+    return originalReadPage.apply(this, args)
+  }
+  life.defer(() => { journal.readPage = originalReadPage })
+  const next = 'ordinary prompt after held Host command'
+  submit(fixture, next)
+  await fixture.vt.waitForRender()
+  assert.equal(app.getDraft(), next, 'the held composer still owns the ordinary draft')
+  assert.equal(promptCalls.length, 0, 'no ordinary prompt dispatch while the command is held')
+  assert.equal(fixture.events(mainId).some(event => event.type === 'command/done'), false)
+  held.resolve()
   await waitFor('the official lifecycle rows landed', () => {
     const kinds = fixture.events(mainId).map(event => event.type)
     return kinds.includes('command/run') && kinds.includes('command/done')
@@ -889,6 +931,73 @@ test('Host command: executes EXACTLY ONCE through HostCommandPort', async (t) =>
   assert.equal(calls, 1, 'exactly one handler entry')
   assert.equal(fixture.hostCommandRuns(mainId), 1,
     'exactly ONE command/run row — the Host command is never auto-retried or double-dispatched')
+  const nextRows = () => fixture.events(mainId).filter(event =>
+    event.type === 'user/message' && JSON.stringify(event.data).includes(next))
+  await waitFor('the next prompt reaches the official Client and durable Host', () =>
+    promptCalls[0]?.accepted === true && nextRows().length === 1, 20_000)
+  assert.deepEqual(promptCalls, [{ id: mainId, accepted: true }])
+  const events = fixture.events(mainId)
+  assert.ok(events.findIndex(event => event.type === 'command/done') < events.findIndex(event =>
+    event.type === 'user/message' && JSON.stringify(event.data).includes(next)))
+  assert.equal(historyReads, 0, 'the settled live gesture requested no historical journal page')
+  assert.equal(nextRows().length, 1)
+})
+
+test('live Remote catalogs expose the scoped command winner and only human-invocable skill metadata', async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
+  const mainId = 'm8-live-scoped-catalog'
+  const fixture = await mountRunner(life, { resumeSessionId: mainId })
+  const host = fixture.host.ctx
+  const agent = host.agents.get(SessionId(mainId))
+  assert.ok(agent)
+  const handler = () => ({ kind: 'success' as const })
+  life.defer(host.commands.register({
+    definitionId: CommandDefinitionId('fixture/shadow-global'),
+    name: 'fixture-shadow',
+    description: 'Global shadow fixture command',
+    input: { hint: '<global>' },
+    handler,
+  }))
+  const scopedCommands = agent.ctx.get('commands')
+  assert.ok(scopedCommands)
+  life.defer(scopedCommands.register({
+    definitionId: CommandDefinitionId('fixture/shadow-scoped'),
+    name: 'fixture-shadow',
+    description: 'Scoped shadow fixture command',
+    input: { hint: '<scoped>', attachments: true },
+    handler,
+  }))
+  for (const [scope, name, modelInvocable, userInvocable] of [
+    [host, 'fixture-human-only', false, true],
+    [agent.ctx, 'fixture-scoped-human-only', false, true],
+    [host, 'fixture-model-only', true, false],
+  ] as const) {
+    const skills = scope.get('skills')
+    assert.ok(skills)
+    life.defer(skills.register({
+      name,
+      description: name,
+      source: 'runtime',
+      path: join(fixture.host.workRoot, name, 'SKILL.md'),
+      content: 'Host-only skill body',
+      invocation: { modelInvocable, userInvocable },
+    }))
+  }
+  const commands = await fixture.aggregate.presentation.commandSource.readCommands(mainId)
+  assert.ok(commands)
+  assert.deepEqual(commands.filter(command => command.name === 'fixture-shadow'), [{
+    definitionId: 'fixture/shadow-scoped',
+    name: 'fixture-shadow',
+    description: 'Scoped shadow fixture command',
+    input: { hint: '<scoped>', attachments: true },
+  }])
+  const catalog = await fixture.aggregate.selected.backend.catalog.skills.listHumanSkills(mainId)
+  assert.ok(catalog?.complete)
+  assert.equal(catalog.skills.find(skill => skill.name === 'fixture-human-only')?.modelInvocable, false)
+  assert.equal(catalog.skills.find(skill => skill.name === 'fixture-scoped-human-only')?.modelInvocable, false)
+  assert.equal(catalog.skills.some(skill => skill.name === 'fixture-model-only'), false)
+  assert.ok(catalog.skills.every(skill => !('path' in skill) && !('content' in skill)))
+  assert.equal(fixture.hostCommandRuns(mainId), 0)
 })
 
 test('a live Remote Host /compact and /plan are visible candidates in the real editor', async (t) => {

@@ -24,7 +24,7 @@ import {
   type ProfilePreferencesMigrationInput,
 } from '../../src/app/config/profile-preferences-migration.ts'
 import type { MigrationDiagLike } from '../../src/app/config/legacy-settings-migration.ts'
-import type { SettingsFormsLike, TuiSettingsDescriptorLike, TuiSettingsPathOp } from '../../src/runtime/direct/tui-settings-direct.ts'
+import type { SettingsFormsLike, TuiSettingsDescriptorLike, TuiSettingsPathOp } from '../../src/runtime/config-port.ts'
 
 import { testLifecycle, type TestLifecycle } from '../support/temp-lifecycle.ts'
 

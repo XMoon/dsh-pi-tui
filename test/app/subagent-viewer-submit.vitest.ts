@@ -19,15 +19,7 @@ import {
   viewerCanonicalizeScope,
   type SubagentSettleViewerState,
 } from '../../src/app/surface/viewer-submission.ts'
-import {
-  submitSubagentPrompt,
-  type SubagentPromptService,
-  type SubagentViewerSubmitDeps,
-} from '../../src/runtime/direct/subagent-direct.ts'
-import type {
-  SubagentPromptContentPart,
-  SubagentViewerSubmitRequest,
-} from '../../src/runtime/subagent-port.ts'
+import type { SubagentViewerSubmitRequest } from '../../src/runtime/subagent-port.ts'
 
 const request: SubagentViewerSubmitRequest = {
   parentSessionId: 'session-parent',
@@ -35,66 +27,6 @@ const request: SubagentViewerSubmitRequest = {
   delivery: 'queue',
   content: [{ type: 'text', text: 'focus on cancellation races' }],
 }
-
-function deps(overrides: Partial<SubagentViewerSubmitDeps> = {}): SubagentViewerSubmitDeps {
-  return {
-    subagents: () => undefined,
-    makeSignal: () => new AbortController().signal,
-    mintRequestId: () => `request-${Math.random()}`,
-    clientTimeZone: () => 'Asia/Shanghai',
-    ...overrides,
-  }
-}
-
-interface RecordedCall {
-  requestId: string
-  childSessionId: string
-  delivery: string
-  content: readonly SubagentPromptContentPart[]
-  clientTimeZone: string | undefined
-  signal: AbortSignal
-}
-
-function service(calls: RecordedCall[]): SubagentPromptService {
-  return {
-    prompt: async (payload, signal) => {
-      calls.push({
-        requestId: payload.requestId,
-        childSessionId: payload.childSessionId,
-        delivery: payload.delivery,
-        content: payload.content,
-        clientTimeZone: payload.clientTimeZone,
-        signal,
-      })
-      return { messageId: `inbox-${payload.childSessionId}-1` }
-    },
-  }
-}
-
-test('delivers through the official prompt call with the official request vocabulary', async () => {
-  const calls: RecordedCall[] = []
-  const signal = new AbortController().signal
-  const outcome = await submitSubagentPrompt(request, deps({
-    subagents: () => service(calls),
-    makeSignal: () => signal,
-    mintRequestId: () => 'minted-request-id',
-  }))
-  assert.equal(outcome.kind, 'ok')
-  if (outcome.kind === 'ok') assert.equal(outcome.messageId, 'inbox-session-child-1')
-  assert.equal(calls.length, 1, 'prompt called exactly once')
-  assert.equal(calls[0]!.requestId, 'minted-request-id', 'the caller-minted id is persisted on the call')
-  assert.equal(calls[0]!.childSessionId, 'session-child')
-  assert.equal('parentSessionId' in calls[0]!, false,
-    'the viewer parent relation never crosses the rc.2 official request boundary')
-  assert.equal('mode' in calls[0]!, false, 'the rc.1 continuable discriminator no longer exists on the wire')
-  assert.equal(calls[0]!.delivery, 'queue', 'viewer prompts are distinct FIFO continuation turns')
-  assert.deepEqual(calls[0]!.content, request.content)
-  assert.equal(calls[0]!.signal, signal, 'the caller-owned signal is forwarded to the official call')
-})
-
-
-
-
 
 test('classifies the official RemoteError vocabulary into the stable reason set', () => {
   const cases: Array<[string, string]> = [
@@ -130,26 +62,6 @@ test('the OLD SubagentError vocabulary is NOT interpreted anymore', () => {
     const reason = classifySubagentPromptError(makeError(code))
     assert.equal(reason.kind, 'error', `legacy code ${code} must not be classified`)
   }
-})
-
-
-test('an unexpected throw after dispatch is indeterminate, never a false "not sent"', async () => {
-  const outcome = await submitSubagentPrompt(request, deps({
-    subagents: () => ({
-      prompt: async () => { throw new Error('boom') },
-    }),
-  }))
-  assert.deepEqual(outcome, { kind: 'indeterminate', message: 'boom' })
-})
-
-test('a gateway/internal carrier failure after dispatch is indeterminate, not rejected', async () => {
-  const outcome = await submitSubagentPrompt(request, deps({
-    subagents: () => ({
-      prompt: async () => { throw makeError('gateway/internal') },
-    }),
-  }))
-  assert.equal(outcome.kind, 'indeterminate')
-  assert.equal(outcome.kind === 'indeterminate' ? outcome.message : undefined, 'remote error: gateway/internal')
 })
 
 test('subagentPromptDisposition never restores an indeterminate delivery', () => {
@@ -192,45 +104,6 @@ test('gateway pre-invocation refusals are rejected, post-invocation stays indete
   assert.equal(classifySubagentPromptSettlement(makeError('gateway/result-invalid')).kind, 'indeterminate')
   assert.equal(classifySubagentPromptSettlement(makeError('gateway/unknown-future-code')).kind, 'indeterminate')
 })
-
-test('a pre-dispatch canonicalization failure is rejected, never indeterminate', async () => {
-  const outcome = await submitSubagentPrompt(request, deps({
-    subagents: () => service([]),
-    canonicalizeText: () => { throw new Error('mention expansion failed') },
-  }))
-  assert.deepEqual(outcome, { kind: 'rejected', reason: { kind: 'error', message: 'mention expansion failed' } })
-})
-
-test('a pre-dispatch request-identity mint failure is rejected, never indeterminate', async () => {
-  const outcome = await submitSubagentPrompt(request, deps({
-    subagents: () => service([]),
-    mintRequestId: () => { throw new Error('mint failed') },
-  }))
-  assert.deepEqual(outcome, { kind: 'rejected', reason: { kind: 'error', message: 'mint failed' } })
-})
-
-
-test('a cancelled follow-up samples no zone', async () => {
-  const calls: RecordedCall[] = []
-  const controller = new AbortController()
-  const entered = Promise.withResolvers<void>()
-  const release = Promise.withResolvers<void>()
-  let samples = 0
-  const pending = submitSubagentPrompt(request, deps({
-    subagents: () => service(calls),
-    makeSignal: () => controller.signal,
-    canonicalizeText: async text => { entered.resolve(); await release.promise; return text },
-    clientTimeZone: () => { samples += 1; return 'Europe/Paris' },
-  }))
-  await entered.promise
-  controller.abort()
-  release.resolve()
-  const outcome = await pending
-  assert.deepEqual(outcome, { kind: 'rejected', reason: { kind: 'cancelled' } })
-  assert.equal(samples, 0, 'a stale send never samples the request zone')
-  assert.equal(calls.length, 0)
-})
-
 
 function makeError(code: string): Error {
   return Object.assign(new Error(`remote error: ${code}`), { code })
@@ -307,31 +180,4 @@ test('review: the canonicalize scope is the VIEWED CHILD Session, never the pare
     { kind: 'session', sessionId: '' },
     'a sessionless fallback stays fail-closed',
   )
-})
-
-test('image parts are forwarded VERBATIM (the Host admits them; the TUI never rewrites them)', async () => {
-  // The DTO mirrors the official PromptContentPart vocabulary: an image
-  // part rides through untouched — no canonicalization, no rewriting —
-  // while a text part in the same prompt still canonicalizes.
-  const calls: RecordedCall[] = []
-  const outcome = await submitSubagentPrompt(
-    {
-      parentSessionId: request.parentSessionId,
-      childSessionId: request.childSessionId,
-      delivery: 'queue',
-      content: [
-        { type: 'text', text: 'review @src/foo.ts' },
-        { type: 'image', mediaType: 'image/png', data: 'aGVsbG8=', name: 'shot.png' },
-      ],
-    },
-    deps({
-      subagents: () => service(calls),
-      canonicalizeText: (text) => text.replace('@src/foo.ts', '@/home/xmoon/project/src/foo.ts'),
-    }),
-  )
-  assert.equal(outcome.kind, 'ok')
-  assert.deepEqual(calls[0]!.content, [
-    { type: 'text', text: 'review @/home/xmoon/project/src/foo.ts' },
-    { type: 'image', mediaType: 'image/png', data: 'aGVsbG8=', name: 'shot.png' },
-  ], 'text canonicalizes, the image part is forwarded verbatim')
 })

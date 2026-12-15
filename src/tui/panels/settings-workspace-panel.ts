@@ -45,7 +45,6 @@ import { paintActionSpan } from '../presentation/action-ink.ts'
 import { sanitizeDisplayText } from '../presentation/terminal-text.ts'
 import { sanitizedPhysicalLine } from '../presentation/lines.ts'
 import { daemonSetupResultLines, type DaemonSetupCapability, type DaemonSetupChoice, type DaemonSetupConfirm, type DaemonSetupStep } from '../presentation/daemon-setup.ts'
-import type { BackendOnboardingStage } from '../interaction/backend-onboarding.ts'
 import { color } from '../theme/runtime.ts'
 import { pickWelcomeWhaleVariant, renderWelcomeWhaleLines, WELCOME_WHALE_WIDTH } from '../components/welcome-whale.ts'
 import { aboutFactRows, serializeAboutStatus as serializeAboutStatusOf, type AboutFact, type AboutStatusView } from '../../domain/status/about.ts'
@@ -138,7 +137,7 @@ export type SettingsWorkspaceFreshness = 'runtime' | 'ready' | 'last-known' | 'u
  * setting stays behind its category's `existing settings editor` launcher.
  */
 export type SettingsWorkspaceWritableField =
-  | 'theme' | 'display-preset' | 'visual-tools' | 'web-autostart' | 'startup-backend'
+  | 'theme' | 'display-preset' | 'visual-tools' | 'web-autostart'
   | 'acp-autostart'
   | 'icon-style' | 'expand' | 'thinking'
   | 'progress-updates' | 'response-style'
@@ -238,7 +237,6 @@ export interface SettingsWorkspaceRow {
   /** Present ONLY on the writable pilot rows (B2-B). A row without it is never
    *  editable. */
   readonly edit?: SettingsWorkspaceEdit
-  readonly onboarding?: BackendOnboardingStage
   /** C2-R3/C2-R4: the ONE row that opens an embedded SPECIALIST page inside
    *  this same workspace body (the existing subagent allowlist picker, the Web
    *  Search / Fetch settings page). It is a presentation seam only — no
@@ -314,7 +312,6 @@ export interface SettingsWorkspaceCommitOutcome {
    *  scalars. A receipt must not bind to a different current value even on
    *  the same authority revision. */
   readonly verifiedValue?: string
-  readonly followUp?: { readonly kind: 'daemon-setup' }
 }
 
 type DaemonSetupPhase =
@@ -534,7 +531,6 @@ export interface SettingsWorkspacePanelIntents {
   ) => void
   readonly daemonSetup?: DaemonSetupCapability
   readonly onDaemonSetupConfirm?: DaemonSetupConfirm
-  readonly onContinueOnboarding?: (stage: BackendOnboardingStage) => boolean
 }
 
 /**
@@ -856,7 +852,7 @@ interface PaneLayout {
 }
 
 interface HitTarget {
-  readonly kind: 'category' | 'row' | 'pane' | 'change' | 'details' | 'retry' | 'manage' | 'option' | 'confirm' | 'cancel' | 'about-action' | 'bar-escape' | 'bar-open' | 'bar-details' | 'bar-span' | 'daemon-setup' | 'onboarding' | 'bar-setup'
+  readonly kind: 'category' | 'row' | 'pane' | 'change' | 'details' | 'retry' | 'manage' | 'option' | 'confirm' | 'cancel' | 'about-action' | 'bar-escape' | 'bar-open' | 'bar-details' | 'bar-span' | 'daemon-setup' | 'bar-setup'
   /** The stable identity: a category id, a row id, the pane name, a candidate
    *  value or the button verb. */
   readonly id: string
@@ -879,7 +875,7 @@ interface PaintedBarLine {
    *  disclosure of the selected single-value row). Only a caller that really
    *  admits that segment gets it. */
   readonly detailsSpan?: { readonly startCol: number; readonly endCol: number }
-  readonly setupSpans?: readonly { readonly id: 'open' | 'onboarding' | 'confirm' | 'done'; readonly startCol: number; readonly endCol: number }[]
+  readonly setupSpans?: readonly { readonly id: 'open' | 'confirm' | 'done'; readonly startCol: number; readonly endCol: number }[]
 }
 
 /** The id every painted Esc affordance carries: it names the ONE semantic this
@@ -912,7 +908,7 @@ const BAR_DETAILS_HINTS: readonly string[] = ['Details [?]']
 /** One painted Detail action. A button publishes a hit target ONLY when the
  *  frame really painted it inside the pane width. */
 interface DetailButton {
-  readonly verb: 'change' | 'details' | 'retry' | 'manage' | 'confirm' | 'cancel' | 'daemon-setup' | 'onboarding'
+  readonly verb: 'change' | 'details' | 'retry' | 'manage' | 'confirm' | 'cancel' | 'daemon-setup'
   readonly text: string
   /** The identity the painted button acts on: the candidate it commits, or the
    *  selected row it belongs to. It is the painted hit target's id. */
@@ -2768,7 +2764,7 @@ export class SettingsWorkspacePanel implements Component {
     width: number,
     openHints: readonly string[] = [],
     detailsHints: readonly string[] = [],
-    setupActions: readonly { readonly index: number; readonly id: 'open' | 'onboarding' | 'confirm' | 'done' }[] = [],
+    setupActions: readonly { readonly index: number; readonly id: 'open' | 'confirm' | 'done' }[] = [],
   ): PaintedBarLine {
     const layout = layoutActionBarRow(segments, width)
     if (layout.truncated || layout.spans.length === 0) return { line: color.textMuted(layout.text) }
@@ -3704,7 +3700,6 @@ export class SettingsWorkspacePanel implements Component {
     }
     if (row.id === 'startup-backend' && this.canOpenDaemonSetup()) {
       buttons.push({ verb: 'daemon-setup', text: 'Daemon setup…', id: row.id })
-      if (row.onboarding !== undefined && this.intents.onContinueOnboarding !== undefined) buttons.push({ verb: 'onboarding', text: 'Continue onboarding… [O]', id: row.id })
     }
     return buttons
   }
@@ -3775,7 +3770,7 @@ export class SettingsWorkspacePanel implements Component {
    *  vocabulary with the hosted pages. Every other row keeps the workspace's
    *  established settlement words. */
   private hostConfigFeedbackField(field: SettingsWorkspaceWritableField): boolean {
-    return field === 'startup-backend' || field === 'visual-tools' || field === 'session-log-upload'
+    return field === 'visual-tools' || field === 'session-log-upload'
   }
 
   /** The commit status of the row's own field, as the last settlement reported
@@ -4003,6 +3998,9 @@ export class SettingsWorkspacePanel implements Component {
    * THIS one answer, so the painted action is the action.
    */
   private rowForwardAction(row: SettingsWorkspaceRow | undefined): 'open' | 'choose' | 'change' | 'details' {
+    if (row?.id === 'startup-backend') {
+      return this.canOpenDaemonSetup() ? 'open' : 'details'
+    }
     if (row?.specialist !== undefined) {
       // SUX-01: the single-value Agent row's forward verb is `change`: only a
       // CURRENT authoritative value advertises a writable entry, while an
@@ -4144,11 +4142,8 @@ export class SettingsWorkspacePanel implements Component {
       : []
     const setupIndex = this.canOpenDaemonSetup() ? segments.length - 1 : -1
     if (setupIndex >= 0) segments.splice(setupIndex, 0, { text: 'Setup [S]', priority: 7.6 })
-    const onboardingIndex = setupIndex >= 0 && row?.onboarding !== undefined && this.intents.onContinueOnboarding !== undefined ? segments.length - 1 : -1
-    if (onboardingIndex >= 0) segments.splice(onboardingIndex, 0, { text: 'Onboarding [O]', priority: 7.7 })
     const rendered = this.paintBar(segments, plan.width, openHints, detailsHints,
-      [...setupIndex < 0 ? [] : [{ index: setupIndex, id: 'open' as const }],
-        ...onboardingIndex < 0 ? [] : [{ index: onboardingIndex, id: 'onboarding' as const }]])
+      setupIndex < 0 ? [] : [{ index: setupIndex, id: 'open' as const }])
     const choosing = this.choiceField() !== undefined
     this.paintedChoiceNavigation = choosing && rendered.line.includes('Up/Down')
     this.paintedChoiceFactScroll = choosing && choiceFactScrollAvailable
@@ -5819,12 +5814,6 @@ export class SettingsWorkspacePanel implements Component {
           || target.kind === 'daemon-setup')) this.openDaemonSetup()
       return
     }
-    if (data.toLowerCase() === 'o') {
-      if (this.canOpenDaemonSetup() && this.setupFrameCurrent()
-        && this.paintedTargets.some(target => target.kind === 'onboarding'
-          || target.kind === 'bar-setup' && target.id === 'onboarding')) this.openOnboarding()
-      return
-    }
     // SUX-01: the selected single-value row's scoped secondary disclosure. It is
     // a page-local key, admitted ONLY from the Rows/Detail browse of the ACTUAL
     // current row with a really painted affordance; it never intercepts another
@@ -6456,6 +6445,10 @@ export class SettingsWorkspacePanel implements Component {
    *  transition; focus is committed before the candidate source is re-read. */
   private enterDetail(entry: 'change' | 'details' = 'change'): void {
     const row = this.selectedRow()
+    if (row?.id === 'startup-backend') {
+      if (this.canOpenDaemonSetup()) this.openDaemonSetup()
+      return
+    }
     // C2-R3: the specialist row has no L2 choice of its own — its ONE action
     // mounts the embedded page in this same lease. The tenant's typed entry
     // intent is captured here and the Root level/revision is committed BEFORE
@@ -6758,19 +6751,12 @@ export class SettingsWorkspacePanel implements Component {
     }
     this.editRequestId += 1
     this.choiceOffset = 0
-    const offerSetup = outcome.outcome === 'verified' && field === 'startup-backend'
-      && outcome.followUp?.kind === 'daemon-setup'
-      && this.focus === 'detail' && this.selectedRow()?.id === 'startup-backend'
     this.refresh()
     const settled = this.editPhase
     if (settled.kind === 'settled' && settled.field === field) {
       const row = this.snapshot.rows.find(candidate => candidate.edit?.field === field)
       const generation = row?.edit?.generation
       const currentValue = row?.edit?.options.find(option => option.current)?.value
-      // Capture the post-write observation ONLY while the authority is still
-      // the one the write was admitted against AND the current value is the
-      // one the readback proved. A replacement or a concurrent value change
-      // that landed before this refresh must not inherit the receipt.
       if (row !== undefined && generation !== undefined
         && authorityGeneration !== undefined && Object.is(generation, authorityGeneration)
         && outcome.verifiedValue !== undefined && currentValue === outcome.verifiedValue) {
@@ -6783,7 +6769,6 @@ export class SettingsWorkspacePanel implements Component {
         }
       }
     }
-    if (offerSetup && this.selectedRow()?.id === 'startup-backend') this.openDaemonSetup()
   }
 
   private canOpenDaemonSetup(): boolean {
@@ -6795,12 +6780,6 @@ export class SettingsWorkspacePanel implements Component {
   private setupChoices(): readonly { readonly id: DaemonSetupChoice; readonly label: string }[] {
     const setup = this.intents.daemonSetup
     return setup !== undefined && 'choices' in setup ? setup.choices : []
-  }
-
-  private openOnboarding(): void {
-    const stage = this.selectedRow()?.onboarding
-    if (stage !== undefined && this.canOpenDaemonSetup() && this.setupFrameCurrent()
-      && this.intents.onContinueOnboarding?.(stage)) this.intents.onClose()
   }
 
   private openDaemonSetup(): void {
@@ -7686,12 +7665,8 @@ export class SettingsWorkspacePanel implements Component {
       case 'daemon-setup':
         this.openDaemonSetup()
         return
-      case 'onboarding':
-        this.openOnboarding()
-        return
       case 'bar-setup':
         if (target.id === 'open') this.openDaemonSetup()
-        else if (target.id === 'onboarding') this.openOnboarding()
         else if (target.id === 'confirm') this.confirmDaemonSetup()
         else if (target.id === 'done') this.dismissDaemonSetup()
         return

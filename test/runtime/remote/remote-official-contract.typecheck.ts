@@ -129,10 +129,9 @@ function officialPresentationReader(
 
 function officialSurfaceAuthorityReader(
   commands: ClientRemote['commands'],
-  skills: ClientRemote['skills'],
   generation: ConnectionGenerationState,
 ): RemoteSurfaceAuthorityReader {
-  return new RemoteSurfaceAuthorityReader({ commands, skills }, generation)
+  return new RemoteSurfaceAuthorityReader({ commands }, generation)
 }
 
 function officialSubmissionPresentation(

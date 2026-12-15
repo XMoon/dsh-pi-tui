@@ -10,7 +10,6 @@
  * @module @xmoon76/dsh-pi-tui/runtime/backend
  */
 
-import { DIRECT_IMPLEMENTED_CAPABILITIES, type CapabilitySet } from './capability.ts'
 import type { SubagentPort } from './subagent-port.ts'
 import type { SessionReader } from './session-reader-port.ts'
 import type { PendingInputReader } from './pending-input-reader-port.ts'
@@ -41,17 +40,12 @@ import type { TeamBoardReadPort } from './team-board-read-port.ts'
 import type { McpServerPort } from './mcp-server-port.ts'
 import type { CuaAccessPort } from './cua-access-port.ts'
 
-/** The transport backends the TUI can run on. `direct` remains the
- * production/default; `remote` is the experimental M3-3B assembly that can be
- * constructed and tested but is NOT selected by normal startup (M3-4 owns the
- * main-application cutover). */
-export type BackendKind = 'direct' | 'remote'
+/** The sole supported production transport backend. */
+export type BackendKind = 'remote'
 
 /** The semantic surface a backend serves: one narrow port per domain. */
 export interface Backend {
   readonly kind: BackendKind
-  /** The capabilities this backend serves (direct = everything). */
-  readonly capabilities: CapabilitySet
   /** The subagent domain port (M1.2; more ports join in later cuts). */
   readonly subagent: SubagentPort
   /** The session READ domain port (M1.3). */
@@ -144,73 +138,4 @@ export interface Backend {
    *  Remote consumes the official generated namespace. Absence is a definite
    *  unavailable, never a fabricated denied or Ready state. */
   readonly cuaAccess: CuaAccessPort
-}
-
-/** Assemble the Direct backend: in-process adapters over `ctx.*` services.
- * The runner depends on the returned `Backend`, never on `ctx.*` directly
- * for the ported domains. */
-export function createDirectBackend(
-  subagent: SubagentPort,
-  sessionReader: SessionReader,
-  pendingInputReader: PendingInputReader,
-  sessionWriter: SessionWriter,
-  sessionLifecycle: SessionLifecycle,
-  interaction: InteractionPort,
-  catalog: Catalog,
-  config: ConfigPort,
-  hostFile: HostFilePort,
-  sessionArchive: SessionArchivePort,
-  sessionMarkdown: SessionMarkdownPort,
-  hostCommand: HostCommandPort,
-  pluginManager: PluginManagerPort,
-  jobObservation: JobObservationPort,
-  hostUserShell: HostUserShellPort,
-  hostShellCompletion: HostShellCompletionPort,
-  deliveredFileRead: DeliveredFileReadPort,
-  webAccess: WebAccessPort,
-  acpAccess: AcpAccessPort,
-  sessionWorkspaceFacts: SessionWorkspaceFactsPort,
-  schedule: SchedulePort,
-  hostDirectoryBrowse: HostDirectoryBrowsePort,
-  sessionPolicy: SessionPolicyPort,
-  teamMode: TeamModePort,
-  teamBoard: TeamBoardReadPort,
-  mcpServers: McpServerPort,
-  cuaAccess: CuaAccessPort,
-  sessionArchiveMutation: SessionArchiveMutationPort,
-  selectedSessionTitle?: SelectedSessionTitlePort,
-): Backend {
-  return {
-    kind: 'direct',
-    capabilities: new Set(DIRECT_IMPLEMENTED_CAPABILITIES),
-    subagent,
-    sessionReader,
-    pendingInputReader,
-    sessionWriter,
-    ...(selectedSessionTitle === undefined ? {} : { selectedSessionTitle }),
-    sessionLifecycle,
-    interaction,
-    catalog,
-    config,
-    hostFile,
-    sessionArchive,
-    sessionMarkdown,
-    hostCommand,
-    pluginManager,
-    jobObservation,
-    hostUserShell,
-    hostShellCompletion,
-    deliveredFileRead,
-    webAccess,
-    acpAccess,
-    sessionWorkspaceFacts,
-    sessionArchiveMutation,
-    schedule,
-    hostDirectoryBrowse,
-    sessionPolicy,
-    teamMode,
-    teamBoard,
-    mcpServers,
-    cuaAccess,
-  }
 }

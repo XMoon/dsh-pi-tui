@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict'
 import { test } from 'vitest'
-import { DirectPendingInputReader } from '../../src/runtime/direct/pending-input-reader-direct.ts'
 import { RemotePendingInputReader, type RemotePendingSessionFace, type RemotePendingSessionsSource } from '../../src/runtime/remote/pending-input-reader-remote.ts'
 import { createObservableGenerationHarness } from '../support/remote-generation.ts'
 
@@ -49,16 +48,11 @@ test('both readers preserve official placement, order and user correlation indep
   ]
   for (const running of [true, false]) {
     const generation = createObservableGenerationHarness()
-    const direct = new DirectPendingInputReader(id => id === 'session-a' ? {
-      session: { id }, status: running ? 'running' : 'idle', inbox: { nextTurn, nextStep },
-    } : undefined)
     const remote = new RemotePendingInputReader(source(face({
       running, inbox: { 'next-turn': nextTurn, 'next-step': nextStep },
     })), generation.source)
-    for (const reader of [direct, remote]) {
-      assert.deepEqual(reader.snapshot('session-a'), { running, items })
-      assert.equal(reader.snapshot('missing'), undefined)
-    }
+    assert.deepEqual(remote.snapshot('session-a'), { running, items })
+    assert.equal(remote.snapshot('missing'), undefined)
   }
 })
 

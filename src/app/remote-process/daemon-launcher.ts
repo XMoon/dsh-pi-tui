@@ -80,7 +80,6 @@ export function encodeLaunchEnvelope(startup: TuiDaemonClientStartup): string {
     version: 1,
     ...(startup.sessionLaunch === undefined ? {} : { sessionLaunch: startup.sessionLaunch }),
     ...(startup.presetId === undefined ? {} : { presetId: startup.presetId }),
-    ...(startup.backendSource === undefined ? {} : { backendSource: startup.backendSource }),
   })
 }
 
@@ -238,19 +237,15 @@ function powershellQuote(value: string): string {
 }
 
 /**
- * The one copy-pasteable re-run command for a Client spawn failure. POSIX keeps
- * its environment-assignment form; Windows gets the PowerShell-equivalent form
- * because `VAR=value cmd` is not a Windows command. The profile is quoted for
- * the target shell: POSIX close-reopen quoting versus PowerShell doubled quotes.
+ * The one copy-pasteable re-run command for a Client spawn failure. The
+ * Profile is quoted for the target shell; the sole Daemon route needs no override.
  */
 function daemonClientRerunCommand(
   profile: string,
   platform: NodeJS.Platform = process.platform,
 ): string {
   const profileArg = platform === 'win32' ? powershellQuote(profile) : shellQuote(profile)
-  return platform === 'win32'
-    ? `$env:DSH_PI_TUI_BACKEND='daemon'; dsh --profile ${profileArg}`
-    : `DSH_PI_TUI_BACKEND=daemon dsh --profile ${profileArg}`
+  return `dsh --profile ${profileArg}`
 }
 
 /** The copy-paste Profile literal for the ACTUAL CLI shell. */

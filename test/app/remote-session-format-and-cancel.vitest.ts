@@ -113,11 +113,14 @@ test('released migration-required history refuses implicit fork and failed expli
   assert.equal(sessions.list.getSnapshot().byId[migrationId]?.formatStatus, 'migration-required',
     'the rejected fork cannot promote the persisted artifact')
 
-  const currentId = 'session-open-failure-current'
-  const created = await lifecycle.create({ sessionId: currentId, workspaceId: (await lifecycle.resolveWorkspace({ kind: 'host-path', path: host.anchorDir })).workspaceId })
+  const capture = lifecycle.captureWorkspaceNewConversation()
+  assert.ok(capture !== undefined)
+  const workspace = await lifecycle.resolveWorkspace({ kind: 'host-path', path: host.anchorDir }, undefined, capture)
+  const created = await lifecycle.create({ workspaceId: workspace.workspaceId, capture })
   assert.equal(created.outcome.kind, 'created', `the current Session must be created: ${created.ownership}/${created.outcome.kind}`)
   if (created.outcome.kind !== 'created') throw new Error('unreachable')
   const handleA: SessionHandle = created.outcome.handle
+  const currentId = handleA.session.id
   await waitFor('the current Session history opens', () =>
     sessions.binding(SessionId(currentId))?.session.getSnapshot().openState === 'open')
 
@@ -311,11 +314,14 @@ test('the Remote owner cancel reaches the real official Host and settles committ
   })
   life.defer(() => allocation.dispose())
   const lifecycle = new RemoteSessionLifecycle(sessions, runtime.client.connection.generation, runtime.client.remote.workspace, runtime.client.remote.session, allocation)
-  const id = 'remote-owner-cancel-wire'
-  const created = await lifecycle.create({ sessionId: id, workspaceId: (await lifecycle.resolveWorkspace({ kind: 'host-path', path: host.anchorDir })).workspaceId })
+  const capture = lifecycle.captureWorkspaceNewConversation()
+  assert.ok(capture !== undefined)
+  const workspace = await lifecycle.resolveWorkspace({ kind: 'host-path', path: host.anchorDir }, undefined, capture)
+  const created = await lifecycle.create({ workspaceId: workspace.workspaceId, capture })
   assert.equal(created.outcome.kind, 'created', `the official create must commit: ${created.ownership}/${created.outcome.kind}`)
   if (created.outcome.kind !== 'created') assert.fail('the cancellation target was not created')
   const handle = created.outcome.handle
+  const id = handle.session.id
   assert.ok(handle.client !== undefined, 'the official create must carry its exact Client owner')
 
   // Start a REAL Host turn through the live Agent, then cancel through the

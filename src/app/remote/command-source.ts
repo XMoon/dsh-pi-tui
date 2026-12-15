@@ -12,10 +12,10 @@
  * The bundle exposes exactly the branch-specific facts the command owner
  * needs that are NOT already available through `Backend.sessionReader` /
  * `PresentationReader` / the presentation sessionFacts / `Backend.config`:
- * here that is the Host command catalog metadata read (commands/list) plus
- * the human skill metadata read (skills/list) behind one generation-fenced
- * snapshot — the shape `CatalogRefreshCoordinator`'s agent-target read
- * consumes on the Remote branch.
+ * here that is the Host command catalog metadata read (commands/list)
+ * behind one generation-fenced read — the shape `CatalogRefreshCoordinator`'s
+ * agent-target read consumes on the Remote branch. Human skills are read
+ * through the independent semantic skill provider.
  *
  * No public package export; reached only inside `app/remote/**` and handed
  * to the bootstrap through the presentation-source bundle.
@@ -52,9 +52,9 @@ export interface RemoteCommandSource {
 }
 
 /** The narrow one-source face this bundle consumes: the SAME shared sessions
- *  service + generated Remote namespaces the M3-3A assembly owns. */
+ *  service + generated Remote commands namespace the M3-3A assembly owns. */
 export interface RemoteCommandSourceInputs {
-  /** The official generated commands + skills namespaces (metadata reads). */
+  /** The official generated commands namespace (metadata read). */
   readonly authority: RemoteSurfaceAuthoritySource
   /** The ONE shared Connection generation source (fence owner). */
   readonly generation: RemoteConnectionGenerationSource

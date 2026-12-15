@@ -1,68 +1,17 @@
-# Input history: storage, recall, and search
+# Input history: recall and search
 
 ## What this records
 
-Where the TUI keeps the per-directory input history that ↑/↓ recall reads,
-why the settings document was the wrong home for it, what the recall-order
-contract is, and how Direct JSONL search and the Host accepted-history search
-find a submitted prompt.
+What the recall-order contract is, how the Client-root Session-scoped recall
+works, and how the Host accepted-history search finds a submitted prompt.
 
-## Decision: a dedicated JSONL file, not the settings document
+## Legacy Direct input-history files (retired)
 
-History used to live inside the `dsh-pi-tui` settings namespace
-(`history: { [cwd]: string[] }` in `~/.dsh/settings.yaml`). That was the
-wrong home:
-
-- **Settings are preferences.** The settings document is user-editable
-  configuration (`theme`, `footer`, `busyEnter`, …); a bulk, high-frequency
-  log of every submitted prompt grows it without bound and buries the
-  preferences in noise.
-- **Whole-file replaces clobber concurrent writers.** The settings write
-  path is read-modify-write of one document; two TUI windows in the same
-  directory (the "new window" case) race each other — last write wins, so
-  one window's submissions can silently erase the other's.
-- **Settings reads are schema-shaped.** History is opaque runtime data; a
-  preferences schema has no business validating it.
-
-The dedicated per-directory JSONL file avoids high-frequency updates in the
-user-editable settings document. Its independent append writer is also what
-prevents a settings whole-file replacement from erasing another window's input.
-
-## The chosen design
-
-- File: `$DSH_HOME/user-history/<md5(cwd)>.jsonl` (`$DSH_HOME` defaults to
-  `~/.dsh`, same root as the existing `$DSH_HOME/logs` diagnostics; the
-  `dshHome` helper in `src/runtime/process/diagnostics.ts` is the single source of the path).
-- Format: one JSON object per line, submission order (oldest first).
-  Multi-line submissions are one JSON line (newlines escaped by
-  `JSON.stringify`), so pastes cannot corrupt the layout.
-  - **v1** (legacy, kimi layout): `{"content": "..."}` — still read forever.
-  - **v2** (canonical since the Ctrl+R milestone): `{"v":2,"content":"...",
-    "cwd":"...","ts":<epoch-ms>,"sessionId":"ses_..."}`. New rows may also
-    carry an optional `writeId` (a per-append identity used ONLY to recognise
-    the open recall scope's own row at a cold reseed; old v2 rows omit it and
-    stay valid). New rows carry the working directory and a submission
-    timestamp so the all-directory history search can merge files and order
-    globally by time. Unknown future fields are tolerated; a v2 row with
-    invalid metadata degrades the field to null (content stays searchable)
-    instead of dropping the row.
-- Writes: append-only (`O_APPEND`), 0600 file, 0700 directory, created on
-  demand. Consecutive repeats and empty lines are skipped (shell-history
-  behavior); non-consecutive repeats are legal history and survive.
-- Recall vs. persistence (decoupled):
-  - **Direct only**: `HISTORY_RECALL_LIMIT` (100) session-scoped entries
-    seed the editor's ↑/↓ history, and the per-cwd JSONL is the Ctrl+R search
-    source and submission write target. The Daemon/Split Client has no file
-    capability at all: its ↑/↓ recall is the Session-scoped Client-root store
-    merged with that Session's trusted Host seed, and its Ctrl+R reads the Host
-    accepted-history index (see the Split Client sections below).
-    The canonical JSONL is NEVER truncated or rewritten on read — a concurrent
-    append from another window must never land in an orphaned inode. No
-    read-side compaction may rewrite the append-only file or replace the inode
-    while concurrent writers can hold it.
-- Corrupt lines are skipped on load, never fatal.
-- `!` shell commands are stored verbatim (with the `!`), so ↑ recall
-  restores them as text and Enter re-runs the shell branch.
+Earlier Direct versions wrote per-directory append-only JSONL files under
+`$DSH_HOME/user-history/<md5(cwd)>.jsonl`. Direct is retired: the Daemon Client
+constructs no file writer, reader or known-cwd set for them. The existing files
+are retained byte-for-byte on disk and are never read, imported, displayed as
+current history or deleted.
 
 ## Ctrl+R history search
 
@@ -76,27 +25,27 @@ pointer and visual rules in the remainder of this section are PiTui-specific
 presentation**; the TSP renderer's native presentation has its own section
 below.
 
-- **Scopes**: `Tab` cycles the scope; the query survives the switch.
-  - `Current session` (the default when a live session exists) — only the
-    CURRENT session's inputs, searched across EVERY history file: v2 rows
-    whose `sessionId` matches the live session id. A Session can outlive the
-    working directory it was submitted from, so its rows may live in several
-    per-cwd files; the scope scans all of them. v1 rows and v2 rows without a
-    sessionId are excluded — never guessed (legacy data has no reliable
-    session proof). A matching row's displayed directory is its own `cwd`
-    when it validates the file hash, else the same file's trusted proof
-    (Rule 1/2), else unknown (`Directory:` omitted) — never the open-time
-    cwd.
-  - `Current directory` — the live cwd's file, every trusted row.
-  - `All directories` — every history file with the cwd-proof rules.
-  - Without a session identity (a deferred start before the first prompt)
-    the panel defaults to `Current directory` and the session tab is
-    hidden — a session tab with no identity would always be empty.
+- **Scopes**: `Tab` cycles the available scopes; the query survives the switch.
+  - `Current session` — only the CURRENT session's accepted Host inputs,
+    filtered by the captured Session identity. A Session can outlive the working
+    directory it was submitted from, so its rows may span multiple event-time
+    directories. A matching row's displayed directory is its own event-time
+    directory, else `Directory: Unknown` — never the open-time cwd.
+  - `Current directory` — accepted Host inputs whose event-time directory is
+    the confirmed effective Host directory. It joins the tabs and cycle only
+    while this open has a confirmed Host directory.
+  - `All directories` — the Host-wide accepted history.
+  - A live Session's initial scope is `Current session`; a matching, confirmed
+    blank-session Directory preference may make the initial or adopted scope
+    `Current directory` once under the [Remote accepted-history authority](#remote-accepted-history-search-daemon-host).
+    Without a session identity the seat starts in `All directories` and offers
+    no Session scope; a first confirmed Workspace Directory may adopt
+    `Current directory` once under that same authority rule.
 - **Filtering**: case-insensitive substring over the content; an empty
   query browses the most recent history.
 - **Layout (one vertical presentation at every width)**: a top boundary `─`
   (Owner decision D15), then the `Input History` header with the scope tabs and
-  the `F2` hint, the query row, a `Results · N matches` counter, a single-line
+  the `F2` hint, the query row, a `Results · N shown` counter, a single-line
   results window (at most eight painted rows, following the selection), the
   Results/Preview divider, then the `Preview`, the action bar and a bottom
   boundary `─` (below the action bar, against the footer). The two boundary
@@ -165,13 +114,9 @@ below.
   keyboard `Tab` keep their original cycle semantics. The regular main
   screen has NO application mouse: it is fully keyboard-driven and the
   terminal's native selection/scrollback is untouched.
-- **Storage**: v2 rows carry `cwd` + `ts` + `sessionId`; v1 rows inherit
-  the cwd from a v2 row that validates the file hash (Rule 1) or a
-  known-cwd identity map (Rule 2). Unresolved legacy files are excluded
-  from `All directories` (Rule 3 — never a guessed directory).
-- **Search source**: `src/client/history/search.ts` (replaceable; a SQLite/FTS
-  backend can swap in without touching the panel) and
-  `src/tui/panels/history-panel.ts` (the editor-seat surface). The exact
+- **Search source**: the Host accepted-history search seat
+  (`src/runtime/history-search-seat.ts`) and `src/tui/panels/history-panel.ts`
+  (the editor-seat surface). The exact
   original-text cell mapping the Preview drag shares with the Job Command page
   lives in `src/tui/components/source-text-layout.ts`.
 
@@ -185,21 +130,25 @@ The Main transcript and the ordinary native footer keep rendering above and
 below it, and the Composer stays visible (its business controls are disabled
 while the card owns the seat).
 
-- **One authority per fact.** The card consumes the SAME
-  `HistorySearchSource`, open-time session cwd and atomic
-  `captureHistoryScope()` pair the PiTui panel consumes; it never scans a file,
-  re-derives a Session identity from a string, caches rows across sessions or
-  owns a clipboard policy. Copy uses the existing Client-local copy callback
-  with the exact stored bytes, and Restore uses the ONE controlled composer's
+- **One authority per fact.** The card consumes the SAME Host
+  accepted-history seat, atomic `captureHistoryScope()` capture and Remote
+  scope face the PiTui panel consumes; it never scans a file, re-derives a
+  Session identity from a string, caches rows across sessions or owns a
+  clipboard policy. Copy uses the existing Client-local copy callback with the
+  exact stored bytes, and Restore uses the ONE controlled composer's
   whole-document write — never a submit, a steer, a History write or an
   attachment intake.
-- **Scopes and currentness.** A live Session opens in `Session`; a sessionless
-  start opens in `Directory` and never offers a Session Scope. The single Scope
-  control cycles `Session → Directory → All → Session` (or the two-scope ring)
-  with the query preserved. `Tab`/`Shift+Tab` and the keyboard/pointer routes
-  converge on the same admission. Every acting entry — a key, a click, a read
-  settlement, a copy settlement — re-checks the captured owner+generation, so a
-  publication, a same-id reopen or a generation bump retires the older card.
+- **Scopes and currentness.** Scope behavior follows the shared Remote contract
+  below: a live Session starts in `Session` (a matching confirmed blank-session
+  Directory preference may open or adopt `Directory` once), while a sessionless
+  start opens in `All` and never offers a Session Scope (a first confirmed
+  Workspace Directory may be adopted once under the same authority rule). The
+  single Scope control cycles the available scopes in `Session → Directory →
+  All` order with the query preserved, including `Directory` only while this
+  open has a confirmed Host directory. `Tab`/`Shift+Tab` and the keyboard/pointer
+  routes converge on the same admission. Every acting entry — a key, a click, a
+  read settlement, a copy settlement — re-checks the captured owner+generation,
+  so a publication, a same-id reopen or a generation bump retires the older card.
 - **Keys.** `Ctrl+R` opens one card or returns the caret to the SAME instance.
   `↑/↓`, `PgUp`/`PgDn` select within the settled first page and reveal the
   selected row; `Alt+↑/↓`, `Alt+PgUp/PgDn`, `Alt+Home/End` scroll the Preview
@@ -229,7 +178,7 @@ while the card owns the seat).
 ### Remote accepted-history search (Daemon Host)
 
 On the split-process Daemon backend, `Ctrl+R` consumes the Host-owned accepted
-history projection instead of the per-cwd file source. The Host contract is
+history projection. The Host contract is
 [host-client.md](./host-client.md#host-accepted-input-history-search-host-owned);
 this section owns the Client-visible behaviour shared by the PiTui panel and the
 TSP native card.
@@ -291,78 +240,22 @@ TSP native card.
   partial data as current; a real fault stops automatic refresh and the
   ordinary Retry/reopen path remains the user's recovery.
 
-### The session-scope persist gate (deferred start)
-
-The `session` scope is only as good as the `sessionId` on each row. The
-runner therefore writes an agent-facing submission's history row AFTER the
-session exists, with the FINAL session id — the first prompt of a deferred
-start (`dsh --profile …` without `--session`) creates the session, and a
-row written before creation would carry no sessionId and vanish from
-`Current session`. Sessionless submissions (such as `/settings`,
-`/sessions` and bare `!`) persist with `sessionId: undefined` and stay
-visible in `Current directory` / `All directories`. Shell commands with
-`!!` ensure a Session before execution and persist under that Session.
-The deferred Session resolution for history persistence is covered by
-`test/app/history-persist.vitest.ts`; submission ownership is covered by
-the actual submission and recall paths.
-
-### Bounded recent-first scanning (the perf contract)
-
-The search never parses a whole history file. Every call reads the JSONL
-store from the tail backwards through `src/client/history/reverse-reader.ts`
-(fixed-size chunks, lines reassembled across chunk boundaries, UTF-8 safe)
-and consumes a GLOBAL scan budget — `HISTORY_SEARCH_SCAN_LIMIT` (5000)
-physical lines across ALL files per call, never per file. The multi-file
-scopes (`Current session` and `All directories`) stat the candidates with
-bounded concurrency and scan them serially in mtime-DESC order (most recently
-active workspace first); mtime only schedules files, the final order is always
-row.ts. `Current directory` keeps its single file.
-
-The result is a `HistorySearchPage`: the matches NEW to the call's window,
-plus a `HistorySearchContinuation` when older history remains. A
-continuation resumes exactly where the call stopped (no re-scan of the
-covered suffix, no duplicate rows across pages) and is bound to the request
-context (a mismatched continuation is a typed error). Reaching the scan
-budget is NOT exhausted. The panel renders only `page.results`; no additional
-page loader is exposed.
-
-The history store is append-only, so a concurrent append between pages does
-not invalidate a continuation: the scan continues by its old snapshot
-boundary and the appended rows belong to the next fresh search. Only a
-file that SHRANK or was rewritten under a continuation cursor invalidates
-it — the source then throws `HistorySearchContinuationStaleError` (a typed
-error) instead of silently skipping the file and reporting exhausted.
-
-Two intentional trade-offs of the bounded window:
-
-- **Coverage**: histories outside the first scan window may not appear
-  initially — the default search is recent-first, not exhaustive.
-- **Legacy cwd coverage**: the file proof comes from `knownCwds` (upfront)
-  or a validating v2 row observed INSIDE the scanned window. Rows whose
-  proof lies outside the window are omitted from `All directories` — v2
-  cwd hash validation itself stays strict and unchanged.
-
 ### Recall-order contract (trap: get this backwards and ↑ shows the OLDEST entry)
 
-The file is oldest-first; the Direct recall API
-(`SurfaceDisplaySeam.resetInputHistory`, implemented by each renderer's adapter
-over the shared kernel) takes **newest-first**. Both editors consume that
-projection: the PiTui adapter mirrors the kernel snapshot into its editor stack
-in reverse (the editor's `addToHistory` unshifts), and the TSP composer reads
-the kernel's newest-first snapshot directly at each arrow. The runner therefore
-reverses the loaded entries before seeding. (The Daemon/Split Client reads its
-Session-scoped recall authority newest-first and never seeds from this file;
-see its section below.) The first `↑` must recall the MOST RECENT submission —
-this is pinned by `test/tui/input-experience.vitest.ts` ("seeded input history
-recalls entries with the up arrow"), `test/client/pitui-composer-recall.vitest.ts` and the TSP
+Both editor adapters consume the **newest-first** projection of the Client-root
+Session-scoped recall authority (`InputMemoryRecall`): the PiTui adapter mirrors
+the snapshot into its editor stack in reverse (the editor's `addToHistory`
+unshifts), and the TSP composer reads the snapshot directly at each arrow. The
+first `↑` must recall the MOST RECENT submission — this is pinned by
+`test/tui/input-experience.vitest.ts` ("seeded input history recalls entries
+with the up arrow"), `test/client/pitui-composer-recall.vitest.ts` and the TSP
 composer tests.
 
 ### The two editors' ↑/↓ presentation
 
-Both editor adapters read the SAME newest-first projection of their selected
-recall authority — the Direct kernel, or the Daemon/Split Client's
-Session-scoped root recall; their vertical-caret model is deliberately different because the layout
-owner is different:
+Both editor adapters read the SAME newest-first projection of the Client-root
+Session-scoped recall authority; their vertical-caret model is deliberately
+different because the layout owner is different:
 
 - PiTui owns its own visual soft-wrap map, so ↑/↓ first move across the lines
   it actually painted, then walk its editor history stack at the first/last
@@ -378,13 +271,11 @@ In both adapters, leaving index 0 downward restores the exact draft and caret
 that browsing replaced; a real text edit ends the browse and makes the recalled
 row ordinary editable content. Browsing never submits, writes a row, switches a
 Session or paints a second input surface. A formal owner publication
-(`beginInputHistoryScope`, before the Direct kernel commit) retires the
-short-lived browse bookmark; on the Daemon/Split Client the publication also
-binds the root recall scope (a different Session/carrier clears the outgoing
-projection, a same-scope remount keeps it). A current-owner asynchronous reseed
-— the Direct cold reseed (`resetInputHistory`) or the Split Client's Host seed
-(`reseedInputRecall`) — restores the exact pre-browse draft/caret, ends that
-browse and replaces the projection, while a settlement, a repaint or a
+(`beginInputHistoryScope`) retires the short-lived browse bookmark and binds the
+root recall scope (a different Session/carrier clears the outgoing projection,
+a same-scope remount keeps it). A current-owner asynchronous reseed — the Host
+seed commit (`reseedInputRecall`) — restores the exact pre-browse draft/caret,
+ends that browse and replaces the projection, while a settlement, a repaint or a
 pre-publication hydration window leaves the current browse alone. A Host seed
 released for a no-longer-current scope never mutates the visible list. Entering the
 first recalled row consults the application's existing pasted-path delivery and
@@ -397,13 +288,9 @@ rewrite bytes inside a history row.
 
 ### Seeding at boot (trap: deferred start has no session)
 
-With a deferred Direct start no session exists at boot, so the per-session
-seed in `initLiveSession` has not run. The runner seeds the Direct recall
-history from the LAUNCH cwd at boot too, so ↑ works immediately in a new
-window; `initLiveSession` replaces it when the first session is born (and on
-every session switch). The Daemon/Split Client does NOT do this: it never reads
-the Client file; its boot recall is empty until the current Session's Host seed
-commits (see the next section).
+A deferred start has no Session at boot, so there is no Host Session seed yet.
+The Client never seeds from a Client history file; its boot recall is empty
+until the current Session's Host seed commits (see the next section).
 
 ### Daemon/Split Client: Session-scoped and blank-directory Host recall (↑/↓)
 
@@ -482,19 +369,17 @@ authority (`src/client/history/memory-recall.ts`) created by
   its composer's `entries` getter and reseats its browse position after a
   Host-seed replacement. A reseed while the user is browsing restores the exact
   pre-browse draft/caret; it never restores a draft across a scope publication.
-- **No Client history file at all.** The Split Client constructs no
-  `FileHistorySearchSource`, `InputHistory` writer/anchor or known-cwd set; it
-  does not call the Direct `readSessionRecall`, schedule the cross-cwd hydration
-  scan or apply a current-cwd fallback. The Client cwd is never a history key
-  and a Client-local file row never seeds ↑/↓ or Ctrl+R. The existing
-  user-history files are left byte-for-byte untouched.
+- **No Client history file at all.** The Client constructs no
+  `FileHistorySearchSource`, `InputHistory` writer/anchor or known-cwd set. The
+  Client cwd is never a history key and a Client-local file row never seeds ↑/↓
+  or Ctrl+R. The existing user-history files are left byte-for-byte untouched.
 
 ### Daemon/Split Client: Host accepted-history Ctrl+R
 
 Ctrl+R on the Split Client searches the Host's accepted main-Composer
 submissions through the private Owner-only `piTuiHistorySearch/search` and
-`readText` Remotes. The Host's durable Session log is the authority; the
-Client's JSONL files are neither read nor written.
+`readText` Remotes. The Host's durable Session log is the authority; the Client
+reads no history file.
 
 - **Open capture.** ONE atomic `SessionScopeAuthority` capture fixes the
   Session identity for the open. When a Session is live, the capture subscribes
@@ -540,8 +425,7 @@ Client's JSONL files are neither read nor written.
   available before the tail. Initial selection, partial/ready refresh, append,
   repaint, resize and park/resume never start `More` by themselves, and one
   user intent never queues a second request. The TSP renderer keeps its
-  existing explicit `More`/`↓`-at-tail behavior; the Direct panel keeps its
-  first-window-only behavior. A query/scope replacement and a non-ready append
+  existing explicit `More`/`↓`-at-tail behavior. A query/scope replacement and a non-ready append
   clear the prior rows, selection, body and cursor; a stale continuation
   discards the chain and may perform at most ONE automatic fresh first-page
   search under a NEW query revision; a second non-ready answer surfaces
@@ -572,184 +456,10 @@ Client's JSONL files are neither read nor written.
   Client history file is opened, read, appended, truncated or re-inode'd, and
   the old JSONL rows are never imported into ↑/↓ or the Host search.
 
-### Editor recall scope: session-first (↑/↓), cwd-first (Ctrl+R)
-
-This section documents the DIRECT backend. The Daemon/Split Client's ↑/↓ owner
-is its Session-scoped root recall and its Ctrl+R is the Host accepted-history
-read; neither consumes a Client history file.
-
-The EDITOR's ↑/↓ recall is session-scoped once a live session exists: the
-hydration reseed reads the SAME Client-local history source's
-`readSessionRecall(sessionId)` — every client history file, only valid v2
-rows whose `sessionId` matches, no content dedupe, the globally newest
-`HISTORY_RECALL_LIMIT` (100) rows by stored `ts` (then file path and byte
-offset). A resumed Session therefore recalls its inputs across every working
-directory it submitted from. v1/sessionless/other-session rows never
-participate and are never guessed. The read is asynchronous: the ownership
-generation is captured before the read and re-checked in the same synchronous
-stack as the recall commit; a Session replacement or teardown aborts the
-in-flight scan, and a superseded read is discarded without touching the recall
-kernel. A failed individual file read is diagnosed without discarding rows
-from other files. A global history-read failure is diagnosed and falls back to
-the same Session's CURRENT cwd file (with the same optional `writeId`
-provenance), never to an empty or unfiltered pool.
-With no live session (fresh/deferred start) the recall pool is the whole cwd
-file, v1 legacy rows included. Explicitly **no automatic fallback**: when
-the session's rows run out, ↑ stops (it never silently switches to cwd
-history — the scope would become invisible to the user).
-
-Two invariants that must never be conflated:
-
-- The **recall projection** is the session filter — the EDITOR's ↑/↓ pool.
-- The **persistence dedupe anchor** (`lastHistoryContent`) stays the cwd
-  file's ACTUAL last row. Resuming session A after session B wrote `bar`
-  keeps the dedupe anchor at `bar` even though ↑ only shows session A's
-  rows — dedupe stays per-file, never per-session.
-
-v1 legacy rows (no `sessionId`) never participate in a live session's
-recall — they are not guessed into any session. Ctrl+R remains the
-broader search (its `Current directory` / `All directories` scopes cover
-legacy rows; `Current session` filters to the live session exactly like
-the editor recall).
-
-### Publication→hydration window (Direct; trap: the reseed races the submission's OWN write)
-
-On Direct, a Session publication (ordinary `/new` / switch, `/fork` adoption,
-the first-session creation) makes the new owner current BEFORE its hydration
-reseeds ↑/↓ from the session-scoped JSONL rows. On the Daemon/Split Client the
-publication binds the exact carrier+Session root and the renderer drops the
-outgoing browse bookmark; its post-hydration Host seed fills the root, so this
-Direct file-write race does not exist there. A submission accepted inside
-that window is already owned by the NEW Session, but its own persistence is
-ordered behind the transition — the submit FIFO turn and `ensureSession()`
-(`persistAfterSession`) — so the write can run AFTER the snapshot read: the row
-lands on disk under the new `sessionId` (and Ctrl+R `Current session` /
-`Current directory` find it) while the reseed does not see it and would
-otherwise drop it from ↑. The append itself is synchronous inside the detached
-task (`runDetached` invokes its factory synchronously and `appendFileSync` runs
-there); the ORDERING between the submission body and the reseed is what races,
-never the append.
-
-The open scope's SCOPE-BOUND TEMPORARY SUBMISSIONS are kept as the scope's TRUE
-submission sequence (newest first) in ONE Client-local pure kernel,
-`src/client/history/recall-scope.ts` (`createHistoryRecallScope()`): no IO, no
-renderer, no SDK, no Session reader. Every Direct-mounted renderer owns exactly
-ONE instance and commits the same three signals into it through the existing
-`SurfaceDisplaySeam` (`beginInputHistoryScope` / `resetInputHistory` /
-`settleScopeInput`); the PiTui adapter mirrors the kernel's snapshot into its
-editor stack, and the TSP adapter keeps the ONE composer's browse state while
-reading that same snapshot on demand. A renderer that presents no recall UI
-keeps the same projection without painting it. The hydration reseed reconciles
-them:
-
-- the scope is OPEN FROM CONSTRUCTION: the SESSIONLESS POOL is a real scope
-  for a deferred start. The first published owner ADOPTS the pool's entries
-  whose submission belongs to that Session. A startup Resume publishes before
-  mount, so the application binds the mounted Direct recall scope to that
-  Session before the asynchronous cold read. Its accepted inputs are never
-  sessionless pool entries;
-- `beginInputHistoryScope(owner)` runs at the synchronous publication seam of the
-  ordinary transition, the fork adoption and the first-session creation. A
-  REPLACED owner's entries are dropped with the scope, so Session A's input can
-  never cross into Session B's recall;
-- `rememberInput()` → `HistoryRecallScope.rememberAccepted()` records every
-  accepted input in the scope while it is open —
-  it never compresses a repeat away, because only the FINAL seed can see where
-  another writer's row lands between two identical submissions. The scope's own
-  cap counts RUNS of consecutive identical text, exactly like the editor/mirror
-  recall it feeds, and keeps a run's oldest occurrence plus its newest (which
-  carries the run's rank), so a long run of pending duplicates costs constant state
-  and can never evict an older, distinct occurrence. (A steer, a shell line or any
-  other writer's row can land between two identical submissions and move the
-  CWD-level consecutive dedupe anchor, so a later run member can legitimately
-  append: its row is simply re-emitted from the snapshot.) The mirror keeps its unchanged duplicate rule, so an input identical
-  to the outgoing Session's last row is still recalled after the reseed;
-- EVERY Enter the mounted renderer ACCEPTS into its recall — each editor seat,
-  a sessionless or local command — becomes an occurrence with its own internal
-  OCCURRENCE TOKEN that rides its submission into the persistence record.
-  Acceptance is the renderer's, on top of the shared History policy
-  (`shouldRememberInput`: staged attachments, an in-flight pasted path): PiTui
-  accepts a `!`/`!!` shell line like any other input (its shell really runs and
-  its row is stored verbatim so ↑ re-runs the branch), while the TSP renderer
-  declines `!` lines because its user-shell is refused outright by the
-  submission controller — a line that can never run must not sit in the recall.
-  Declining the occurrence never declines the BUSINESS submission: the input
-  still takes the original submit path and the controller still owns it. The
-  token — never the text — is what attributes a settlement to exactly one
-  occurrence, so repeated identical submissions stay distinguishable (`a → b → a` keeps both
-  `a`s), and no occurrence is discarded before the final seed compresses
-  adjacent duplicates;
-- the write owner reports EVERY settled submission, in APPEND ORDER, through
-  `settleScopeInput({ token?, owner, outcome, text })` — a successful append and a
-  policy SKIP alike, from the SAME synchronous stack that performed it. The
-  append order is the file's row order, and a skipped submission still occupies
-  its position there. The only session-history writers that report NO token are
-  the steers that never pass `rememberInput` (a raw Ctrl+S steer, the editor steer
-  action, an application extension steer): their row is kept where the disk put
-  it and is never claimed by a scope occurrence;
-- the settled FACT of an occurrence is kept per token, independently of the
-  session id its row carries and of the capped settlement queue. It exists only
-  for occurrences the scope still holds — a fact is dropped together with the
-  occurrence the cap removed, and a late settlement of a dropped occurrence adds
-  nothing — so the metadata stays bounded by the scope, never by how many
-  submissions the window saw. The number of appends each row owner produced is
-  kept separately and is NEVER evicted, which is what tells the reseed how many of
-  the snapshot's newest rows the window owns: the appends whose settlements the cap
-  evicted are still emitted, in disk order. A pool occurrence written sessionless is
-  settled but is not part of the new Session's projection (it adds nothing). A
-  skipped occurrence whose settlement the cap evicted keeps its rank as well: the
-  owner's append count at settlement time is durable, so the skip still lands at the
-  append boundary it recorded — after the rows that preceded it and before those
-  that followed, whether or not their own settlements survived the cap (only a skip
-  whose whole boundary lies outside the covered window falls at its end);
-- `HistoryRecallScope.reset(entries, owner)` commits that owner's reseed from
-  that evidence alone, in ONE linear pass (the frozen plan bounds it at O(100)):
-  occurrence token → rank is built once, the snapshot's newest written-count rows
-  ARE the owner's appends in reverse (a count watermark, never text matching), and
-  a single ordered cursor interleaves the occurrences the window does not carry —
-  a never-settled one is NEWER than every settled submission of the writers that
-  share the submit turn, so it stays in front of their rows. An occurrence written under another identity (a
-  sessionless pool row) is not part of this Session's projection and adds
-  nothing, and a written row older than the recall window (the 100-row cap) is not
-  in the projection at all. The seed then performs the adjacent-duplicate
-  compression and the 100-entry truncation LAST, exactly as the baseline did.
-- The cold CROSS-CWD seed may also supply a `writeIds` array aligned with
-  `entries` (the optional v2 `writeId`, undefined for old rows). When present
-  for the reseed owner, `reset` rebuilds the deterministic prefix instead of
-  trusting the disk `ts` order: the open scope's successful WRITTEN
-  settlements of that owner — the true synchronous append order, including
-  tokenless steer/extension appends, never a `ts` guess — are the newest rows
-  (bounded to the last 100); their exact `(writeId, text)` pairs are removed
-  from the disk baseline (a reused id with different text is a different row
-  and stays), and the reversed append order prepends the remaining baseline.
-  A written settlement without a `writeId` fails loudly: a production writer
-  that omits it broke the provenance contract, and silently falling back to
-  `ts` would be wrong. `writeId` is only this row identity — not a Session
-  id, a cross-client order or a lock. The reset is a PROJECTION replace, not
-  an owner publication: the renderer's open search/completion seats for the
-  CURRENT owner survive it (only `beginInputHistoryScope` retires them on an
-  owner change), so an asynchronous hydration commit can never close a card
-  the user opened in the new Session. A reseed that lands while the user is
-browsing provisional recall with a non-empty draft restores that exact draft
-and caret from each renderer's own browse bookmark (and a reseed with no open
-browse leaves the document/edit revision untouched), so asynchronous
-hydration can never lose a draft or falsely refuse a live attachment intake.
-
-While a reseed is still pending, the outgoing Session's rows remain recallable
-(`resetForGeneration` is an invalidation signal, not a confirmed switch); they
-are replaced by the new owner's projection at the commit above.
-
-No second history authority is created: the per-cwd JSONL stays the snapshot
-authority, and the write policy (trim, empty / consecutive-repeat / attachment
-skips, cwd `lastHistoryContent`, the `sessionId` field) is unchanged. The kernel
-is a short-lived projection of the reports those owners already make — it reads
-no file, opens no subscription, decides no persistence, and is not a Session or
-cwd authority; a new mount starts from its own boot seed.
-
 ## Where the code lives
 
-For implementation entry points, use the existing Client
-[history source](../../src/client/history/), the shared
+For implementation entry points, use the Client recall memory
+(`src/client/history/memory-recall.ts`), the shared
 [Remote search seat](../../src/runtime/history-search-seat.ts), and the
 [Host accepted-history contract](./host-client.md#host-accepted-input-history-search-host-owned).
 The repository source and tests own the evolving module and regression inventory.

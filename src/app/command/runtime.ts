@@ -27,11 +27,10 @@
  */
 
 import { SupersededReadError } from '../../runtime/read-error.ts'
-import type { SkillCatalogCapability, SkillDefinitionResult } from '../../runtime/catalog-port.ts'
+import type { SkillCatalogCapability } from '../../runtime/catalog-port.ts'
 import type { CatalogRefreshOutcome, CatalogRefreshSource } from './catalog-refresh.ts'
 import type { HumanSkillCatalog } from '../../domain/catalog/skill.ts'
 import type { SessionStats, SessionStatsFacts } from '../../domain/status/stats.ts'
-import type { SurfaceCommandSummary } from '../../domain/catalog/surface.ts'
 import type { LiveSessionScope, SessionScope, SessionScopeAuthority } from '../session/scope.ts'
 import type { SessionPolicyObservation } from './session-policy-observation.ts'
 
@@ -51,8 +50,6 @@ export interface CommandSessionRuntime {
  * proven and the attachment cannot be retargeted.
  */
 export interface CommandRuntimeSurface {
-  /** The scoped command view of the CURRENT surface (a display read). */
-  listScopedCommands(): readonly SurfaceCommandSummary[]
   /** Whether the live owner is running. */
   sessionRunning(sessionId: string): boolean
   /** The live owner's routing facts (`provider`/`model` are optional). */
@@ -104,14 +101,6 @@ export interface CommandRuntime {
   /** Ensure the lazy first session, then capture ONE atomic live scope. Throws
    *  'session could not be created' when still sessionless. */
   requireLiveSessionScope(): Promise<LiveSessionScope>
-  /** The scoped command view of the CURRENT surface. */
-  listScopedCommands(): readonly SurfaceCommandSummary[]
-  /** Resolve ONE skill definition of the exact owner the scope pins: validated
-   *  BEFORE the dispatch and again after the read settles. */
-  resolveScopedSkill(scope: LiveSessionScope, name: string): Promise<SkillDefinitionResult>
-  /** Whether the Host's skill pre-step loads the body for the exact owner the
-   *  scope pins: validated BEFORE the synchronous read. */
-  hostLoadsSkillBody(scope: LiveSessionScope): boolean
   /** Read the human skill catalog of the exact owner the scope pins: validated
    *  BEFORE the dispatch and again after the read settles. */
   listScopedSkills(scope: LiveSessionScope, signal?: AbortSignal): Promise<HumanSkillCatalog | undefined>
@@ -167,24 +156,9 @@ export function bindCommandRuntime(deps: CommandRuntimeDeps): CommandRuntime {
       if (scope === undefined) throw new Error('session could not be created')
       return scope
     },
-    // The synchronous current read (display/collision baseline), never a fence.
-    listScopedCommands: () => deps.surface.listScopedCommands(),
-    // The skill catalog reads of the owner the scope pins: validate BEFORE
-    // dispatching (never downgraded to a bare session id handed to a
-    // current-owner resolver) and re-validate the ORIGINAL scope after the
-    // await, so a superseded read is never presented.
-    resolveScopedSkill: async (scope, name) => {
-      const sessionId = liveSessionId(scope)
-      const resolved = await deps.skills.resolveSkill(sessionId, name)
-      if (!deps.scope.isCurrent(scope)) {
-        throw new SupersededReadError('the session changed while loading the skill')
-      }
-      return resolved
-    },
-    hostLoadsSkillBody: (scope) => {
-      const sessionId = liveSessionId(scope)
-      return deps.skills.hostLoadsSkillBody(sessionId)
-    },
+    // The human-skill catalog read of the owner the scope pins: validate
+    // BEFORE dispatching and re-validate the ORIGINAL scope after the await,
+    // so a superseded read is never presented.
     listScopedSkills: async (scope, signal) => {
       const sessionId = liveSessionId(scope)
       const catalog = await deps.skills.listHumanSkills(sessionId, signal)

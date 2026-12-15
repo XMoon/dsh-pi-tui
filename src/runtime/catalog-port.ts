@@ -218,31 +218,6 @@ export interface PresetCatalog {
   selectSessionPreset(sessionId: string, presetId: string, signal?: AbortSignal): Promise<OperationResult<{ readonly preset: string }>>
 }
 
-/** The loaded definition of one skill, detached to the fields the
- *  invocation path reads (display, the injected body, the invocation
- *  policy). `resourceBase` is opaque (validated by the consumer); the
- *  `invocation` policy rides along so the consumer can RE-check the
- *  user-invocation rule at execution time. */
-export interface SkillDefinitionDto {
-  readonly name: string
-  readonly description: string
-  readonly content?: string
-  readonly provider?: string
-  readonly resourceBase?: unknown
-  readonly invocation?: { readonly modelInvocable?: unknown; readonly userInvocable?: unknown }
-}
-
-/** The outcome of loading ONE skill for execution (each kind maps to the
- *  user-facing text of the current /skill path). */
-export type SkillDefinitionResult =
-  | { readonly kind: 'found'; readonly skill: SkillDefinitionDto }
-  /** No skill registry is reachable for the session. */
-  | { readonly kind: 'unavailable' }
-  /** The registry is reachable but knows no such skill. */
-  | { readonly kind: 'unknown' }
-  /** The loaded definition is malformed (hostile/adapter data refused). */
-  | { readonly kind: 'malformed' }
-
 /** One standing (sessionless) skill read result: the detached catalog plus the
  * one-shot degradation notice (absent when nothing degraded). This is the
  * port's own result type — the coordinator consumes it without owning it. */
@@ -271,13 +246,6 @@ export interface SkillCatalogCapability {
   /** The live agent's human-invocable skill catalog (the `/skill` picker).
    *  `undefined` = no skill registry reachable for the session. */
   listHumanSkills(sessionId: string, signal?: AbortSignal): Promise<HumanSkillCatalog | undefined>
-  /** Load ONE skill definition for the live session (the execution path;
-   *  the caller RE-checks the invocation policy on the returned DTO). */
-  resolveSkill(sessionId: string, name: string): Promise<SkillDefinitionResult>
-  /** Whether the HOST's pre-step skill loader is visible to the session's
-   *  agent (the double-injection guard: when true, the TUI leaves the
-   *  body injection to the host; when false, the TUI falls back). */
-  hostLoadsSkillBody(sessionId: string): boolean
   /** Subscribe to the Host Skills invalidation notification. The callback
    *  carries no scope or catalog; callers refresh their captured current owner.
    *  The returned disposer ends the subscription before its coordinator is

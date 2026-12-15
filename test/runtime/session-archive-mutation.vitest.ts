@@ -11,11 +11,6 @@
 
 import assert from 'node:assert/strict'
 import { test } from 'vitest'
-import {
-  DirectSessionArchiveMutation,
-  type DirectWorkspaceArchiveRegistryLike,
-  type DirectWorkspaceControllerLike,
-} from '../../src/runtime/direct/session-archive-mutation-direct.ts'
 import { detachArchiveActivity } from '../../src/runtime/session-archive-mutation-port.ts'
 import {
   RemoteSessionArchiveMutation,
@@ -28,84 +23,6 @@ import type {
 } from '../../src/runtime/remote/session-reader-remote.ts'
 
 const sessionId = 'session-archive-target'
-
-function directContext(registry: DirectWorkspaceArchiveRegistryLike | undefined): { get(name: string): unknown } {
-  return { get: name => (name === 'workspaceRegistry' ? registry : undefined) }
-}
-
-function registryOf(overrides: Partial<DirectWorkspaceArchiveRegistryLike> = {}): {
-  readonly registry: DirectWorkspaceArchiveRegistryLike
-  readonly calls: string[]
-} {
-  const calls: string[] = []
-  const registry: DirectWorkspaceArchiveRegistryLike = {
-    archiveSession: async (id, options) => { calls.push(`archive:${id}:${options?.stopActivity === true ? 'stop' : 'plain'}`) },
-    unarchiveSession: async (id) => { calls.push(`unarchive:${id}`) },
-    pinSession: async (id) => { calls.push(`pin:${id}`) },
-    unpinSession: async (id) => { calls.push(`unpin:${id}`) },
-    ...overrides,
-  }
-  return { registry, calls }
-}
-
-test('Direct: one archive dispatches ONE registry write and never claims a stop it did not request', async () => {
-  const { registry, calls } = registryOf()
-  const port = new DirectSessionArchiveMutation(directContext(registry))
-  assert.deepEqual(await port.archive(sessionId), { kind: 'archived', stopRequested: false })
-  assert.deepEqual(calls, [`archive:${sessionId}:plain`])
-  assert.deepEqual(await port.archive(sessionId, { stopActivity: true }), { kind: 'archived', stopRequested: true })
-  assert.deepEqual(calls, [`archive:${sessionId}:plain`, `archive:${sessionId}:stop`], 'one exact write per gesture')
-})
-
-test('Direct: the active refusal keeps the official activity verbatim and writes nothing', async () => {
-  const activity = [
-    { kind: 'turn' },
-    { kind: 'job', items: [{ id: 'job-1', label: 'Build' }] },
-  ]
-  const { registry } = registryOf({
-    archiveSession: async () => {
-      const error = new Error('session has running work')
-      error.name = 'WorkspaceActiveSessionError'
-      Object.assign(error, { activity })
-      throw error
-    },
-  })
-  const port = new DirectSessionArchiveMutation(directContext(registry))
-  assert.deepEqual(await port.archive(sessionId), {
-    kind: 'active-refusal',
-    activity: [
-      { kind: 'turn' },
-      { kind: 'job', items: [{ id: 'job-1', label: 'Build' }] },
-    ],
-  })
-})
-
-test('Direct: a typed unknown Session is a proven refusal, any other failure is indeterminate', async () => {
-  const notFound = new Error('unknown session')
-  notFound.name = 'WorkspaceUnknownSessionError'
-  const { registry } = registryOf({
-    archiveSession: async () => { throw notFound },
-    unarchiveSession: async () => { throw new Error('storage write failed') },
-  })
-  const port = new DirectSessionArchiveMutation(directContext(registry))
-  assert.deepEqual(await port.archive(sessionId), {
-    kind: 'refused',
-    code: 'session/not-found',
-    message: 'unknown session',
-  })
-  assert.equal((await port.unarchive(sessionId)).kind, 'indeterminate',
-    'a fault after the registry enqueued the write is not a refusal')
-})
-
-test('Direct: an unavailable registry and a successful unarchive stay truthful', async () => {
-  const unavailable = new DirectSessionArchiveMutation(directContext(undefined))
-  assert.equal((await unavailable.archive(sessionId)).kind, 'refused')
-  assert.equal((await unavailable.unarchive(sessionId)).kind, 'refused')
-  const { registry, calls } = registryOf()
-  const port = new DirectSessionArchiveMutation(directContext(registry))
-  assert.deepEqual(await port.unarchive(sessionId), { kind: 'unarchived' })
-  assert.deepEqual(calls, [`unarchive:${sessionId}`])
-})
 
 test('activity detachment keeps known families with items and drops malformed ones', () => {
   assert.deepEqual(detachArchiveActivity(undefined), [])
@@ -227,39 +144,6 @@ test('Remote: a dispatched transport failure, a gateway fault and a missing conn
   assert.deepEqual(missing.calls, [], 'no call is dispatched without a current generation')
 })
 
-test('Direct: pin and unpin dispatch ONE registry write and classify the official typed failures', async () => {
-  const { registry, calls } = registryOf()
-  const port = new DirectSessionArchiveMutation(directContext(registry))
-  assert.deepEqual(await port.pin(sessionId), { kind: 'pinned' })
-  assert.deepEqual(await port.unpin(sessionId), { kind: 'unpinned' })
-  assert.deepEqual(calls, [`pin:${sessionId}`, `unpin:${sessionId}`], 'one caller gesture is one registry write')
-
-  const unknown = new Error('unknown session')
-  unknown.name = 'WorkspaceUnknownSessionError'
-  const archived = new Error('session is archived')
-  archived.name = 'WorkspaceArchivedSessionPinError'
-  const failed = registryOf({ pinSession: async () => { throw unknown } })
-  assert.deepEqual(await new DirectSessionArchiveMutation(directContext(failed.registry)).pin(sessionId), {
-    kind: 'refused',
-    code: 'session/not-found',
-    message: 'unknown session',
-  })
-  const archivedPort = new DirectSessionArchiveMutation(directContext(registryOf({
-    pinSession: async () => { throw archived },
-  }).registry))
-  assert.deepEqual(await archivedPort.pin(sessionId), {
-    kind: 'refused',
-    code: 'gateway/bad-request',
-    message: 'session is archived',
-  }, 'the official archived-pin refusal is a proved request rejection, not a new error taxonomy')
-  const faulted = registryOf({ unpinSession: async () => { throw new Error('storage write failed') } })
-  assert.equal((await new DirectSessionArchiveMutation(directContext(faulted.registry)).unpin(sessionId)).kind,
-    'indeterminate', 'a fault after the registry enqueued the write is not a refusal')
-  const unavailable = new DirectSessionArchiveMutation(directContext(undefined))
-  assert.equal((await unavailable.pin(sessionId)).kind, 'refused')
-  assert.equal((await unavailable.unpin(sessionId)).kind, 'refused')
-})
-
 test('Remote: a same-generation pin ACK, an archived rejection and an old-generation reply stay distinct', async () => {
   const generation = remoteGeneration()
   const pinnedSet = Object.freeze(['session-pinned-first', sessionId])
@@ -311,76 +195,6 @@ test('Remote: a same-generation pin ACK, an archived rejection and an old-genera
 // ── SB-5: registered-Workspace rename / remove / move ─────────────────────
 
 const workspaceId = 'workspace-sb-5'
-
-/** The official Controller subset, scripted for the three Folder verbs. */
-function directController(overrides: Partial<DirectWorkspaceControllerLike> = {}): {
-  readonly controller: DirectWorkspaceControllerLike
-  readonly calls: string[]
-} {
-  const calls: string[] = []
-  const controller: DirectWorkspaceControllerLike = {
-    rename: async (request) => {
-      calls.push(`rename:${request.workspaceId}:${request.title}`)
-      return { workspace: { workspaceId: request.workspaceId, title: request.title.trim() } }
-    },
-    delete: async (request) => {
-      calls.push(`delete:${request.workspaceId}`)
-      return { deleted: true }
-    },
-    insertBefore: async (request) => {
-      calls.push(`move:${request.workspaceId}:${request.beforeWorkspaceId ?? 'append'}`)
-      return { workspaceIds: ['ws-b', request.workspaceId] }
-    },
-    ...overrides,
-  }
-  return { controller, calls }
-}
-
-function directWorkspaceContext(controller: DirectWorkspaceControllerLike | undefined): { get(name: string): unknown } {
-  return { get: name => (name === 'workspaceController' ? controller : undefined) }
-}
-
-/** The official `RemoteError` marker the Controller throws across realms. */
-function remoteError(code: string, message: string): Error {
-  return Object.assign(new Error(message), { isDSHRemoteError: true as const, code, details: {} })
-}
-
-test('Direct: rename, remove and move call the ONE official Controller with the exact request shape', async () => {
-  const { controller, calls } = directController()
-  const port = new DirectSessionArchiveMutation(directWorkspaceContext(controller))
-  assert.deepEqual(await port.renameWorkspace(workspaceId, '  Renamed  '), {
-    kind: 'renamed', workspaceId, title: 'Renamed',
-  }, 'the official projection is detached; the Host trim is the returned title')
-  assert.deepEqual(await port.removeWorkspace(workspaceId), { kind: 'removed', workspaceId })
-  assert.deepEqual(await port.moveWorkspace(workspaceId), { kind: 'moved', workspaceIds: ['ws-b', workspaceId] })
-  assert.deepEqual(await port.moveWorkspace(workspaceId, 'ws-anchor'), { kind: 'moved', workspaceIds: ['ws-b', workspaceId] })
-  assert.deepEqual(calls, [
-    `rename:${workspaceId}:  Renamed  `,
-    `delete:${workspaceId}`,
-    `move:${workspaceId}:append`,
-    `move:${workspaceId}:ws-anchor`,
-  ], 'one caller gesture is one Controller call; the adapter never retries')
-})
-
-test('Direct: the Controller typed request refusals are proved; any other failure is indeterminate', async () => {
-  const conflict = directController({ rename: async () => { throw remoteError('workspace/name-conflict', 'name in use') } })
-  assert.deepEqual(await new DirectSessionArchiveMutation(directWorkspaceContext(conflict.controller)).renameWorkspace(workspaceId, 'dup'), {
-    kind: 'refused', code: 'workspace/name-conflict', message: 'name in use',
-  })
-  const blank = directController({ rename: async () => { throw remoteError('gateway/bad-request', 'non-blank title') } })
-  assert.equal((await new DirectSessionArchiveMutation(directWorkspaceContext(blank.controller)).renameWorkspace(workspaceId, ' ')).kind, 'refused')
-  const gone = directController({ delete: async () => { throw remoteError('workspace/not-found', 'gone') } })
-  assert.deepEqual(await new DirectSessionArchiveMutation(directWorkspaceContext(gone.controller)).removeWorkspace(workspaceId), {
-    kind: 'refused', code: 'workspace/not-found', message: 'gone',
-  })
-  // A storage fault after the Controller enqueued the write is not a refusal.
-  const faulted = directController({ delete: async () => { throw new Error('disk write failed') } })
-  assert.equal((await new DirectSessionArchiveMutation(directWorkspaceContext(faulted.controller)).removeWorkspace(workspaceId)).kind, 'indeterminate')
-  const missing = new DirectSessionArchiveMutation(directWorkspaceContext(undefined))
-  assert.equal((await missing.renameWorkspace(workspaceId, 'x')).kind, 'refused', 'no mounted Controller means no write')
-  assert.equal((await missing.removeWorkspace(workspaceId)).kind, 'refused')
-  assert.equal((await missing.moveWorkspace(workspaceId)).kind, 'refused')
-})
 
 function remoteWorkspaceNamespace(
   reply: {

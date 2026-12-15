@@ -7,6 +7,10 @@ import { test, type TestContext } from 'vitest'
 import { connect } from '@stencil-hq/tern'
 import { mountTspRenderer, type TspRenderer } from '../../src/tui/tsp/session.ts'
 import { emptyStatusSnapshot, type StatusSnapshot, type StatusSnapshotReader } from '../../src/domain/status/types.ts'
+import { createRemoteHistorySeat } from '../../src/runtime/history-search-seat.ts'
+import type { HistorySearchReadPort } from '../../src/runtime/history-search-read-port.ts'
+import type { RemoteHistoryOpenScope } from '../../src/client/history/remote-scope.ts'
+import type { Diag } from '../../src/runtime/process/diagnostics.ts'
 import { installTspPane, type TspPane } from '../support/tsp-terminal-fixture.ts'
 import { waitFixedSlice, waitUntil } from '../support/tsp-runner-harness.ts'
 import { wireNodes, type WireNode } from '../support/tsp-picker-wire.ts'
@@ -92,18 +96,26 @@ async function mountPermissionComposer(t: TestContext, options: {
   const reader: StatusSnapshotReader = { snapshot: () => current }
   renderer.bindStatusReader(reader)
   if (options.historySearch === true) {
+    const scope: RemoteHistoryOpenScope = {
+      initialScope: 'session',
+      directory: () => ({ available: false, reason: 'directory-unavailable' }),
+      isCurrent: () => true,
+      subscribe: () => () => {},
+      dispose: () => {},
+    }
+    const read: HistorySearchReadPort = {
+      search: async () => ({ kind: 'ready', generation: 'permission-composer', items: [], nextCursor: null }),
+      readText: async () => ({ kind: 'unavailable', reason: 'not-found' }),
+      readSessionRecall: async (request) => ({ kind: 'ready', sessionId: request.sessionId, items: [] }),
+    }
+    const diag: Diag = {
+      debug: () => {}, info: () => {}, warn: () => {}, error: () => {}, dispose: () => {},
+    }
     renderer.bindHistorySearch({
-      source: {
-        search: () => Promise.resolve({
-          results: [{ id: 'h:0', content: 'alpha one', cwd: '/work/alpha', ts: 1_700_000_000_000,
-            sessionId: 'ses_a', sourceFile: 'h', sourceByteOffset: 0 },
-            { id: 'h:1', content: 'beta two', cwd: '/work/alpha', ts: 1_700_000_060_000,
-              sessionId: 'ses_a', sourceFile: 'h', sourceByteOffset: 1 }],
-          exhausted: true,
-        }),
-      },
-      cwd: () => '/work/alpha',
-      captureScope: () => ({ sessionId: 'ses_a', isCurrent: () => true }),
+      captureScope: () => ({ sessionId: 'ses_a', isCurrent: () => true, remote: scope }),
+      read,
+      diag,
+      createRemoteSeat: createRemoteHistorySeat,
     })
   }
   const mounted: Mounted = {

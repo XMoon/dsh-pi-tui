@@ -65,8 +65,9 @@ import { test } from 'vitest'
 import { mkdirSync, readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { dirname, join } from 'node:path'
-import type { Context } from '@deepseek-ai/cordis'
+import { symbols, type Context } from '@deepseek-ai/cordis'
 import { MessageId, ToolCallId, LlmAdapter, type GenerateOptions, type StreamChunk } from '@deepseek-ai/dsh-llm'
+import { stripTerminalSequences } from '@xmoon76/pi-tui'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import type { RemoteTransportLifetime } from '../../src/app/application-runtime.ts'
 import type { ImageAttachmentRefLike } from '../../src/domain/media/types.ts'
@@ -75,6 +76,7 @@ import { waitFor } from '../support/remote-application-fixture.ts'
 import { testLifecycle, type TestLifecycle } from '../support/temp-lifecycle.ts'
 import { findFocusHeaderRow, findLastFocusHeaderRow } from '../support/focus-header.ts'
 import { TranscriptFolder } from '../../src/domain/transcript/folder.ts'
+import { SessionOperationBarrier } from '../../src/app/session/operation-barrier.ts'
 
 process.env.NO_COLOR = ''
 process.env.FORCE_COLOR = ''
@@ -85,6 +87,7 @@ const PARENT_ID = 'm3-5-pr2-parent'
 const CHILD_A_ID = 'm3-5-pr2-child-a'
 const CHILD_B_ID = 'm3-5-pr2-child-b'
 const CHILD_C_ID = 'm3-5-pr2-child-c'
+const GHOST_CHILD_ID = 'm3-5-pr2-ghost-child'
 /** Distinct workspace directories, so a rendered cwd discriminates subjects. */
 const CHILD_A_DIR = 'a-ws'
 const CHILD_B_DIR = 'b-ws'
@@ -236,6 +239,8 @@ interface MountedApp {
   getDraft(): string
   submitDraft(): void
   getViewerGeneration(): number
+  notifyTextForTest(): string
+  footerRenderRowsForTest(): readonly string[]
   pendingInputForTest(): { queued: ReadonlyArray<{ text?: string }>; tail: ReadonlyArray<{ row?: { text?: string } }> }
   setFullscreen(on: boolean): void
   setDisplayPreset(preset: 'full' | 'compact' | 'focus'): unknown
@@ -612,6 +617,47 @@ test('`/tasks` renders the REAL Remote descendant tree and the child row opens t
     pendingTexts(app.pendingInputForTest()).includes('parent pending echo'), 15_000)
   assert.equal(pendingTexts(app.pendingInputForTest()).includes('child A pending echo'), false,
     'the child pending echo must not leak onto the restored main surface')
+
+  // A real parent catalog entry whose child Session does not exist: the
+  // official Client projection settles `ready` with no child catalog, and
+  // RemoteTaskReader must keep the healthy siblings while reporting the exact
+  // branch-local unavailable diagnostic (never a fabricated projection/error).
+  appenderOf(host.ctx, PARENT_ID)('subagent/catalog', {
+    version: 1,
+    childId: GHOST_CHILD_ID,
+    childCreatedAt: 4_004,
+    mode: 'continuable',
+    label: 'ghost child',
+  })
+  const rawClientSessions = fixture.aggregate.wire.client.sessions as unknown as {
+    list: {
+      getSnapshot(): {
+        projectionsBySession: Readonly<Record<string, {
+          values: { subagentCatalog?: readonly { id: string }[] }
+        } | undefined>>
+      }
+    }
+  }
+  await waitFor('the official Client parent catalog contains the missing child Session', () => {
+    const entries = rawClientSessions.list.getSnapshot().projectionsBySession[PARENT_ID]?.values.subagentCatalog
+    return entries?.some(entry => entry.id === GHOST_CHILD_ID) === true
+  }, 15_000)
+  const ghostRead = await fixture.aggregate.presentation.task.readDescendants(PARENT_ID)
+  assert.ok(ghostRead !== undefined, 'the Remote Task read remains available')
+  assert.deepEqual(ghostRead.descendants.at(-1), {
+    kind: 'diagnostic',
+    id: GHOST_CHILD_ID,
+    reason: 'unavailable',
+    parentId: PARENT_ID,
+    depth: 1,
+  }, 'the missing child Session becomes the exact unavailable branch diagnostic')
+  assert.deepEqual(ghostRead.descendants.slice(0, 3).map(entry => entry.kind === 'child'
+    ? { kind: entry.kind, id: entry.id, mode: entry.mode, parentId: entry.parentId, depth: entry.depth }
+    : entry), [
+    { kind: 'child', id: CHILD_A_ID, mode: 'continuable', parentId: PARENT_ID, depth: 1 },
+    { kind: 'child', id: CHILD_C_ID, mode: 'continuable', parentId: CHILD_A_ID, depth: 2 },
+    { kind: 'child', id: CHILD_B_ID, mode: 'one-shot', parentId: PARENT_ID, depth: 1 },
+  ], 'both healthy direct siblings and the nested child survive the missing branch')
 })
 
 const boundaryCases = [
@@ -2640,4 +2686,495 @@ test('a durable image read under the STILL-OWNED presentation survives a same-bi
     'a different binding fails closed')
   assert.match(String(staleCall.error), /retired/u,
     'the refusal is the retired-binding fence (a same-id rollover is NOT adoption)')
+})
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Composed evidence: the mounted child-viewer prompt settlement and the mounted
+// Task-Center selected-child Stop under an admitted ordinary writer plus the
+// real navigation barrier freeze. These are composed proof, not a second
+// harness or a replacement for the existing accepted-positive and stale
+// confirmation suites.
+// ─────────────────────────────────────────────────────────────────────────────
+
+interface GeneratedChildPromptRequest {
+  readonly requestId: string
+  readonly childSessionId: string
+  readonly delivery: 'queue' | 'steer'
+  readonly content: readonly { readonly type?: string; readonly text?: string }[]
+  readonly clientTimeZone?: string
+}
+
+type GeneratedChildPromptResult =
+  | { readonly ok: true; readonly value: { readonly messageId: unknown } }
+  | { readonly ok: false; readonly error: unknown }
+
+interface GeneratedSubagentRemote {
+  prompt(request: GeneratedChildPromptRequest, signal?: AbortSignal): Promise<GeneratedChildPromptResult>
+  interruptByUser(childSessionId: string): Promise<
+    | { readonly ok: true; readonly value: { readonly accepted: true } }
+    | { readonly ok: false; readonly error: unknown }
+  >
+}
+
+/** Replace one method on a live object and restore the exact original
+ *  property (identity included) when the test ends. */
+function replaceLiveMethod(target: object, key: string, replacement: unknown): () => void {
+  const descriptor = Object.getOwnPropertyDescriptor(target, key)
+  Object.defineProperty(target, key, {
+    configurable: true,
+    enumerable: descriptor?.enumerable ?? true,
+    writable: true,
+    value: replacement,
+  })
+  return () => {
+    if (descriptor !== undefined) Object.defineProperty(target, key, descriptor)
+    else Reflect.deleteProperty(target, key)
+  }
+}
+
+/** The unwrapped generated Client namespace the production adapter holds. */
+function generatedSubagentsOf(runnerFixture: TaskCenterFixture['fixture']): GeneratedSubagentRemote {
+  const proxy = (runnerFixture.aggregate.wire.client.remote as unknown as { subagents: unknown }).subagents
+  return ((proxy as Record<symbol, unknown>)[symbols.original] ?? proxy) as GeneratedSubagentRemote
+}
+
+/** Control only the generated child-prompt boundary: the real production
+ *  event, port, official request object and exact target all remain live. */
+function controlGeneratedChildPrompt(
+  life: TestLifecycle,
+  runnerFixture: TaskCenterFixture['fixture'],
+  behavior: (
+    request: GeneratedChildPromptRequest,
+    callOriginal: () => Promise<GeneratedChildPromptResult>,
+  ) => Promise<GeneratedChildPromptResult>,
+): GeneratedChildPromptRequest[] {
+  const subagents = generatedSubagentsOf(runnerFixture)
+  const originalPrompt = subagents.prompt
+  const calls: GeneratedChildPromptRequest[] = []
+  life.defer(replaceLiveMethod(subagents, 'prompt', async function (request: GeneratedChildPromptRequest, signal?: AbortSignal) {
+    calls.push(request)
+    return await behavior(request, () => originalPrompt.call(subagents, request, signal))
+  }))
+  return calls
+}
+
+async function openContinuableChildViewer(
+  fixture: TaskCenterFixture['fixture'],
+  app: MountedApp,
+  viewport: () => string,
+): Promise<void> {
+  const generationBefore = app.getViewerGeneration()
+  await openTaskRow(fixture, app, viewport, LABEL_A)
+  await waitFor('the child A viewer mounted through the real Task Center row', () =>
+    app.getViewerGeneration() > generationBefore, 20_000)
+  await waitFor('the interactive child A viewer hydrated', () =>
+    viewport().includes('childa answer 30')
+    && (viewport().includes('Message ') || app.getDraft() !== ''), 20_000)
+}
+
+function assertChildPromptRequest(call: GeneratedChildPromptRequest, text: string): void {
+  assert.equal(call.childSessionId, CHILD_A_ID, 'the generated prompt targets the exact viewed child')
+  assert.equal(call.delivery, 'queue', 'an idle child follow-up is queued')
+  assert.deepEqual(call.content, [{ type: 'text', text }], 'the canonical child prompt content is exact')
+  assert.equal(typeof call.requestId, 'string')
+  assert.ok(call.requestId.length > 0, 'the generated request carries a minted request id')
+  assert.equal(typeof call.clientTimeZone, 'string')
+  assert.ok((call.clientTimeZone ?? '').length > 0, 'the Client-sampled request zone crosses the request')
+  assert.equal('parentSessionId' in call, false,
+    'the generated child prompt request names the child, not a fabricated parent route')
+}
+
+test('mounted child-viewer settlement: a current rejected prompt merges beneath the newer draft through the real generated settlement boundary', { timeout: 120_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
+  const { host, fixture, app, viewport } = await mountTaskCenterFixture(life)
+  const parentSession = host.ctx.sessions.get(SessionId(PARENT_ID)) as unknown as HostSessionFace
+  const parentBefore = logSignature(parentSession.snapshotEvents())
+  await openContinuableChildViewer(fixture, app, viewport)
+  assert.equal(app.getDraft(), '', 'the viewer starts with an empty child draft')
+
+  const rejectedText = 'current rejected child text'
+  const newerDraft = 'newer child draft typed while pending'
+  let requestReached = false
+  let releaseSettlement!: () => void
+  const settlementGate = new Promise<void>(resolve => { releaseSettlement = resolve })
+  life.defer(() => releaseSettlement())
+  let originalResult: GeneratedChildPromptResult | undefined
+  const calls = controlGeneratedChildPrompt(life, fixture, async (_request, callOriginal) => {
+    originalResult = await callOriginal()
+    requestReached = true
+    await settlementGate
+    return originalResult
+  })
+  submit(app, rejectedText)
+  await waitFor('the real generated child prompt settlement boundary was reached', () => requestReached, 20_000)
+  assert.ok(originalResult !== undefined)
+  assert.equal(originalResult.ok, false,
+    'the fabricated fixture child is refused by the real continuation route, not accepted')
+  assert.equal((originalResult.error as { readonly code?: unknown }).code, 'subagent/not-resumable',
+    'the official child prompt refusal is the proven not-resumable code')
+  assert.equal(calls.length, 1, 'exactly one generated child prompt request was issued')
+  assertChildPromptRequest(calls[0]!, rejectedText)
+  assert.equal(app.getDraft(), '', 'the sent child draft is cleared while the settlement is pending')
+
+  app.setDraft(newerDraft)
+  assert.equal(app.getDraft(), newerDraft, 'the newer viewer draft is visible while the request is pending')
+  releaseSettlement()
+  await waitFor('the rejected text merges beneath the newer child draft', () =>
+    app.getDraft() === `${newerDraft}\n\n${rejectedText}`, 15_000)
+  await waitFor('the current rejection notice is shown', () =>
+    app.notifyTextForTest().includes('Cannot continue this subagent'), 15_000)
+  assert.equal(calls.length, 1, 'the rejection settlement does not replay the generated prompt')
+  assert.deepEqual(logSignature(parentSession.snapshotEvents()), parentBefore,
+    'the child settlement never changes the parent Session log')
+  assert.equal(viewport().includes('parent answer 2'), false,
+    'the child viewer remains the current surface')
+})
+
+test('mounted child-viewer settlement: a stale delayed rejection after closing restores ONLY the old child draft slot', { timeout: 120_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
+  const { host, fixture, app, viewport } = await mountTaskCenterFixture(life)
+  const parentSession = host.ctx.sessions.get(SessionId(PARENT_ID)) as unknown as HostSessionFace
+  const parentBefore = logSignature(parentSession.snapshotEvents())
+  await openContinuableChildViewer(fixture, app, viewport)
+
+  const staleText = 'stale rejected child text'
+  let requestReached = false
+  let releaseSettlement!: () => void
+  const settlementGate = new Promise<void>(resolve => { releaseSettlement = resolve })
+  life.defer(() => releaseSettlement())
+  let originalResult: GeneratedChildPromptResult | undefined
+  const calls = controlGeneratedChildPrompt(life, fixture, async (_request, callOriginal) => {
+    originalResult = await callOriginal()
+    requestReached = true
+    await settlementGate
+    return originalResult
+  })
+
+  const restoreCalls: Array<{ readonly childSessionId: string; readonly text: string }> = []
+  const restoreHost = app as unknown as {
+    restoreSubagentDraft(childSessionId: string, text: string): void
+  }
+  const originalRestore = restoreHost.restoreSubagentDraft
+  life.defer(replaceLiveMethod(app, 'restoreSubagentDraft', function (
+    this: unknown,
+    childSessionId: string,
+    text: string,
+  ) {
+    restoreCalls.push({ childSessionId, text })
+    return originalRestore.call(this, childSessionId, text)
+  }))
+
+  submit(app, staleText)
+  await waitFor('the stale request reached the real generated settlement boundary', () => requestReached, 20_000)
+  assert.ok(originalResult !== undefined)
+  assert.equal(originalResult.ok, false)
+  assert.equal((originalResult.error as { readonly code?: unknown }).code, 'subagent/not-resumable')
+  assert.equal(calls.length, 1)
+  assertChildPromptRequest(calls[0]!, staleText)
+
+  fixture.vt.sendInput('\x1b')
+  await waitFor('Esc restored the parent surface while the child request stayed pending', () =>
+    viewport().includes('parent answer 2') && !viewport().includes('childa answer 30'), 20_000)
+  const parentDraft = 'parent draft after closing the viewer'
+  app.setDraft(parentDraft)
+  assert.equal(app.getDraft(), parentDraft, 'the parent composer holds the current surface draft')
+  assert.equal(restoreCalls.length, 0, 'no restore occurred before the delayed rejection settled')
+
+  releaseSettlement()
+  await waitFor('the delayed rejection restored the old child slot via the stale path', () =>
+    restoreCalls.length === 1, 15_000)
+  assert.deepEqual(restoreCalls, [{ childSessionId: CHILD_A_ID, text: staleText }],
+    'the stale settlement names the old child and the exact rejected text')
+  assert.equal(app.getDraft(), parentDraft,
+    'the current parent composer is NOT touched by the stale child restore')
+  assert.equal(calls.length, 1, 'the stale rejection does not replay the generated prompt')
+  assert.deepEqual(logSignature(parentSession.snapshotEvents()), parentBefore,
+    'the delayed child rejection never changes the parent Session log')
+
+  await openContinuableChildViewer(fixture, app, viewport)
+  assert.equal(app.getDraft(), staleText,
+    'reopening the old child surfaces the restored old child slot text only')
+  assert.equal(calls.length, 1, 'reopening the child does not replay the settled prompt')
+  assert.deepEqual(logSignature(parentSession.snapshotEvents()), parentBefore,
+    'reopening and rendering the restored draft never changes the parent log')
+})
+
+test('mounted child-viewer settlement: an unknown child prompt outcome neither restores the old text nor replays the request', { timeout: 120_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
+  const { host, fixture, app, viewport } = await mountTaskCenterFixture(life)
+  const parentSession = host.ctx.sessions.get(SessionId(PARENT_ID)) as unknown as HostSessionFace
+  const parentBefore = logSignature(parentSession.snapshotEvents())
+  await openContinuableChildViewer(fixture, app, viewport)
+
+  const unknownText = 'unknown settlement child text'
+  const newerDraft = 'newer draft kept across unknown settlement'
+  let requestReached = false
+  let releaseSettlement!: () => void
+  const settlementGate = new Promise<void>(resolve => { releaseSettlement = resolve })
+  life.defer(() => releaseSettlement())
+  let originalResult: GeneratedChildPromptResult | undefined
+  const calls = controlGeneratedChildPrompt(life, fixture, async (_request, callOriginal) => {
+    originalResult = await callOriginal()
+    requestReached = true
+    await settlementGate
+    return {
+      ok: false,
+      error: { code: 'gateway/internal', message: 'controlled post-dispatch carrier failure' },
+    }
+  })
+
+  submit(app, unknownText)
+  await waitFor('the unknown-outcome request reached the real generated settlement boundary', () =>
+    requestReached, 20_000)
+  assert.ok(originalResult !== undefined)
+  assert.equal(originalResult.ok, false,
+    'the real Host request was dispatched and settled before the controlled indeterminate boundary')
+  assert.equal(calls.length, 1)
+  assertChildPromptRequest(calls[0]!, unknownText)
+  app.setDraft(newerDraft)
+  assert.equal(app.getDraft(), newerDraft)
+
+  releaseSettlement()
+  await waitFor('the indeterminate settlement notice warns without retrying', () =>
+    app.notifyTextForTest().includes('is unconfirmed — do not retry automatically'), 15_000)
+  assert.equal(app.getDraft(), newerDraft,
+    'an indeterminate outcome never restores the old submitted text or appends it')
+  assert.equal(calls.length, 1, 'an indeterminate outcome never replays the generated request')
+  assert.deepEqual(logSignature(parentSession.snapshotEvents()), parentBefore,
+    'the indeterminate child settlement never changes the parent Session log')
+
+  fixture.vt.sendInput('\x1b')
+  await waitFor('the parent surface restored after the indeterminate settlement', () =>
+    viewport().includes('parent answer 2') && !viewport().includes('childa answer 30'), 20_000)
+  await openContinuableChildViewer(fixture, app, viewport)
+  assert.equal(app.getDraft(), newerDraft,
+    'the reopened child keeps the newer draft and never resurrects the unknown text')
+  assert.equal(calls.length, 1, 'closing and reopening after an unknown outcome does not replay it')
+  assert.deepEqual(logSignature(parentSession.snapshotEvents()), parentBefore,
+    'the unknown settlement and reopen never change the parent Session log')
+})
+
+test('selected child Stop: an admitted ordinary writer is held while the real navigation barrier freezes; mounted Task Center confirms exactly one child interrupt before release', { timeout: 120_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
+  const adapter = new HoldingAdapter()
+  const { host, fixture, app, sessions, viewport } = await mountTaskCenterFixture(life, { adapter })
+  const releaseChildTurn = adapter.hold()
+  life.defer(() => releaseChildTurn())
+
+  const parentAgent = host.ctx.agents.get(SessionId(PARENT_ID)) as unknown as {
+    inbox: {
+      append(target: 'next-turn', message: unknown): void
+      readonly nextTurn: readonly { readonly source?: { readonly rpcId?: unknown } }[]
+    }
+  }
+  assert.ok(parentAgent !== undefined, 'the live parent Agent exists')
+  parentAgent.inbox.append('next-turn', {
+    id: 'parent-queued-occurrence',
+    role: 'user',
+    content: [{ type: 'text', text: 'queued parent writer input for recall' }],
+    source: { kind: 'user', rpcId: 'parent-queued-rpc' },
+  })
+  await waitFor('the parent Host inbox occurrence projects into the queued pending input', () =>
+    fixture.aggregate.selected.backend.pendingInputReader.snapshot(PARENT_ID)?.items.some(item =>
+      item.placement === 'queued' && item.rpcId === 'parent-queued-rpc') === true, 15_000)
+
+  const childAgent = host.ctx.agents.get(SessionId(CHILD_A_ID)) as unknown as {
+    followup(message: unknown): void
+  }
+  assert.ok(childAgent !== undefined, 'the live child A Agent exists')
+  assert.equal(sessions.list.getSnapshot().byId[CHILD_A_ID]?.running, false,
+    'the child is idle before the held turn starts')
+  childAgent.followup({
+    id: MessageId('child-running-turn'),
+    role: 'user',
+    content: [{ type: 'text', text: 'hold the child turn open for the Stop proof' }],
+    source: { kind: 'user' },
+  })
+  await waitFor('the official Client Session list reports child A running', () =>
+    sessions.list.getSnapshot().byId[CHILD_A_ID]?.running === true, 15_000)
+
+  app.setFullscreen(true)
+  await fixture.vt.waitForRender()
+  await waitFor('the fullscreen footer paints the Tasks badge for the running child', () =>
+    app.footerRenderRowsForTest().join('\n').includes('agents'), 15_000)
+  await fixture.vt.waitForRender()
+
+  const sessionIdsBefore = new Set(host.ctx.sessions.list().map(session => String(session.id)))
+
+  // Hold a REAL admitted ordinary writer on the parent Session: Alt+Up's
+  // queue pull-back enters SessionRuntime.withWriter and reaches the official
+  // Client SessionFace updateQueue boundary inside that writer section.
+  const parentBinding = sessions.binding(SessionId(PARENT_ID)) as unknown as {
+    session: {
+      updateQueue(itemId: string, action: unknown): Promise<unknown>
+    }
+  }
+  assert.ok(parentBinding !== undefined, 'the parent Client binding exists')
+  const originalUpdateQueue = parentBinding.session.updateQueue
+  const updateQueueCalls: Array<{ readonly itemId: string; readonly action: unknown }> = []
+  let writerEntered = false
+  let releaseWriterGate!: () => void
+  const writerGate = new Promise<void>(resolve => { releaseWriterGate = resolve })
+  life.defer(() => releaseWriterGate())
+  life.defer(replaceLiveMethod(parentBinding.session, 'updateQueue', async function (
+    this: unknown,
+    itemId: string,
+    action: unknown,
+  ) {
+    updateQueueCalls.push({ itemId, action })
+    writerEntered = true
+    await writerGate
+    return originalUpdateQueue.call(this, itemId, action)
+  }))
+
+  fixture.vt.sendInput('\x1b[1;3A') // the real Alt+Up recall-all gesture
+  await waitFor('the admitted ordinary writer reached the official queue mutation boundary', () =>
+    writerEntered, 20_000)
+  assert.equal(updateQueueCalls.length, 1, 'exactly one queued occurrence removal is held')
+  assert.deepEqual(updateQueueCalls[0]!.action, { kind: 'remove' })
+
+  // Observe the REAL SessionOperationBarrier transition freeze. The wrapper is
+  // read-only: it reports the live instance's own inTransition/activeWriters
+  // and wraps the real transition body only to mark its start.
+  const barrierProto = SessionOperationBarrier.prototype as unknown as {
+    runTransition: (
+      this: SessionOperationBarrier,
+      fn: () => Promise<unknown>,
+      admission?: () => Promise<void> | void,
+    ) => Promise<unknown>
+  }
+  const originalRunTransition = barrierProto.runTransition
+  let observedBarrier: SessionOperationBarrier | undefined
+  let barrierFrozen = false
+  let transitionBodyStarts = 0
+  life.defer(() => { barrierProto.runTransition = originalRunTransition })
+  barrierProto.runTransition = async function (
+    this: SessionOperationBarrier,
+    fn: () => Promise<unknown>,
+    admission?: () => Promise<void> | void,
+  ): Promise<unknown> {
+    const wrapped = async (): Promise<unknown> => {
+      transitionBodyStarts += 1
+      return await fn()
+    }
+    const result = originalRunTransition.call(this, wrapped, admission)
+    if (observedBarrier === undefined && this.inTransition && this.activeWriters > 0) {
+      observedBarrier = this
+      barrierFrozen = true
+    }
+    return result
+  }
+
+  submit(app, '/new')
+  await waitFor('the real /new navigation froze the operation barrier on the held writer', () =>
+    barrierFrozen, 20_000)
+  assert.ok(observedBarrier !== undefined, 'the live barrier instance was observed')
+  const observed = observedBarrier
+  assert.equal(observed.inTransition, true, 'the real barrier is frozen')
+  assert.equal(observed.activeWriters, 1, 'the admitted ordinary writer is still active')
+  assert.equal(transitionBodyStarts, 0, 'the transition body has NOT run while the writer is held')
+  assert.equal(host.ctx.sessions.list().every(session => sessionIdsBefore.has(String(session.id))), true,
+    'no early successor Session was created before the held writer released')
+
+  // Open the REAL mounted Task Center through the painted fullscreen Footer
+  // Tasks hit (not a submission, so it is not queued behind the frozen /new).
+  const strippedRows = (): string[] => fixture.vt.getViewport().map(stripTerminalSequences)
+  const footerCell = (): { readonly row: number; readonly x: number; readonly text: string } | undefined => {
+    const lines = strippedRows()
+    for (let row = lines.length - 1; row >= 0; row -= 1) {
+      const line = lines[row]!
+      const index = line.includes('agents') ? line.indexOf('agents') : line.indexOf('↓ view')
+      if (index >= 0) return { row, x: index + 1, text: line }
+    }
+    return undefined
+  }
+  await waitFor('the footer Tasks badge is painted for the real click', () => footerCell() !== undefined, 15_000)
+  const cell = footerCell()!
+  fixture.vt.sendInput(`\x1b[<0;${cell.x + 1};${cell.row + 1}M`)
+  fixture.vt.sendInput(`\x1b[<0;${cell.x + 1};${cell.row + 1}m`)
+  await waitFor('the mounted Task Center opened from the footer during the frozen transition', () =>
+    viewport().includes(LABEL_A) && viewport().includes('↑↓ select · ←→ tree'), 20_000)
+
+  const selectedChildA = (): boolean =>
+    viewport().split('\n').some(line => line.includes('→') && line.includes(LABEL_A))
+  for (let step = 0; step < 12 && !selectedChildA(); step += 1) {
+    const lines = viewport().split('\n')
+    const target = lines.findIndex(line => line.includes(LABEL_A))
+    const pointer = lines.findIndex(line => line.includes('→'))
+    fixture.vt.sendInput(target >= 0 && pointer > target ? '\x1b[A' : '\x1b[B')
+    await fixture.vt.waitForRender()
+  }
+  assert.ok(selectedChildA(), `the running child A row is selected in the Task Center:\n${viewport()}`)
+  assert.equal(observed.inTransition, true, 'the barrier is still frozen while Task Center is open')
+  assert.equal(transitionBodyStarts, 0, 'opening the Task Center did not run the transition body')
+
+  // Observe the REAL generated subagent interrupt authority. The wrapper calls
+  // the untouched original (real Host authorization stays intact), records the
+  // exact child target and lets the original return settle.
+  const subagents = generatedSubagentsOf(fixture)
+  const originalInterrupt = subagents.interruptByUser
+  const interruptCalls: string[] = []
+  const interruptResults: unknown[] = []
+  const interruptErrors: unknown[] = []
+  life.defer(replaceLiveMethod(subagents, 'interruptByUser', function (
+    this: unknown,
+    childSessionId: string,
+  ) {
+    interruptCalls.push(childSessionId)
+    const result = originalInterrupt.call(this, childSessionId)
+    void result.then(
+      value => { interruptResults.push(value) },
+      error => { interruptErrors.push(error) },
+    )
+    return result
+  }))
+
+  fixture.vt.sendInput('s')
+  await waitFor('the Task Center painted the child Stop confirmation', () =>
+    /Confirm stop|Y confirm stop/u.test(viewport()), 15_000)
+  fixture.vt.sendInput('y')
+  await waitFor('exactly one child interrupt was dispatched before the writer release', () =>
+    interruptCalls.length === 1, 20_000)
+  assert.deepEqual(interruptCalls, [CHILD_A_ID],
+    'the Stop addresses the exact selected child and neither parent nor successor')
+  await fixture.vt.waitForRender()
+  assert.equal(interruptCalls.length, 1, 'no duplicate interrupt was dispatched')
+  assert.equal(observed.inTransition, true, 'the barrier remains frozen after the control Stop')
+  assert.equal(observed.activeWriters, 1, 'the held ordinary writer is still active after Stop')
+  assert.equal(transitionBodyStarts, 0, 'Stop did not release the writer or start the transition body')
+  assert.equal(host.ctx.sessions.list().every(session => sessionIdsBefore.has(String(session.id))), true,
+    'the control Stop caused no early successor creation or adoption')
+  assert.ok(sessions.binding(SessionId(PARENT_ID)) !== undefined,
+    'the parent owner remains current while the transition is frozen')
+  assert.equal(app.statusStore.snapshot().view?.subject?.kind, 'main')
+
+  releaseWriterGate()
+  await waitFor('the held writer drained and the real transition body started', () =>
+    transitionBodyStarts === 1, 20_000)
+  await waitFor('the /new transition completed and unfroze the real barrier', () =>
+    observed.inTransition === false, 20_000)
+  const successor = await (async () => {
+    await waitFor('the /new transition created a new Host successor Session', () =>
+      host.ctx.sessions.list().some(session => !sessionIdsBefore.has(String(session.id))), 20_000)
+    const found = host.ctx.sessions.list().find(session => !sessionIdsBefore.has(String(session.id)))
+    assert.ok(found !== undefined)
+    return found
+  })()
+  const successorId = String(successor.id)
+  await waitFor('the Client adopted the new successor Session', () =>
+    sessions.binding(SessionId(successorId)) !== undefined, 20_000)
+  assert.deepEqual(interruptCalls, [CHILD_A_ID],
+    'the completed transition never interrupts the parent or the successor')
+  assert.equal(updateQueueCalls.length, 1, 'the held ordinary writer settled exactly once')
+
+  releaseChildTurn()
+  await waitFor('the interrupted child turn settled to idle after the held adapter released', () =>
+    sessions.list.getSnapshot().byId[CHILD_A_ID]?.running === false, 20_000)
+  await waitFor('the real generated child interrupt settled through Host authorization', () =>
+    interruptResults.length + interruptErrors.length === 1, 20_000)
+  assert.deepEqual(interruptErrors, [], 'the real Host-authorized child interrupt did not fail')
+  assert.equal((interruptResults[0] as { readonly ok?: unknown }).ok, true,
+    'the real Host authorized and accepted the child interrupt')
+  assert.deepEqual(interruptCalls, [CHILD_A_ID],
+    'the interrupted child settled with still exactly one child interrupt')
 })

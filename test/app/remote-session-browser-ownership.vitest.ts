@@ -17,7 +17,7 @@ import { SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
 import { createSessionBrowserReadOwner } from '../../src/app/command/session-browser-read.ts'
 import { SessionArchiveActionOwner, type SessionRenameActionOutcome } from '../../src/app/command/session-archive-action.ts'
 import { RemoteSelectedSessionTitle } from '../../src/runtime/remote/selected-session-title-remote.ts'
-import SessionTitleService from '@deepseek-ai/dsh-session-title'
+import SessionTitleService, { titleProjectionDefinition } from '@deepseek-ai/dsh-session-title'
 import type {
   SessionBrowserPanelRequest,
   SessionBrowserPresentation,
@@ -35,6 +35,12 @@ import { createRemoteClientRuntime } from '../support/m3-inprocess/client-runtim
 
 const CURRENT = 'browser-current'
 const LATE = 'browser-late'
+const INITIAL_PRESET = 'l5-browser-initial-preset'
+const UPDATED_PRESET = 'l5-browser-updated-preset'
+const INITIAL_TITLE = 'Browser initial title'
+const UPDATED_TITLE = 'Browser updated title'
+const INITIAL_NEEDLE = 'browser initial reader needle'
+const UPDATED_NEEDLE = 'browser updated reader needle'
 
 async function waitFor(label: string, predicate: () => boolean, timeoutMs = 20_000): Promise<void> {
   const started = Date.now()
@@ -66,6 +72,10 @@ class ProbePresentation implements SessionBrowserPresentation {
 test('the real Client store drives the Browser owner roster and its Workspace recovery', async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
   const host = await createRemoteApplicationHostFixture(life, 'l5-browser-owner')
+  const sessionProjections = host.ctx.get('sessionProjections') as {
+    register(definition: unknown): Promise<unknown>
+  }
+  await sessionProjections.register(titleProjectionDefinition)
   const currentSession = host.ctx.sessions.create(SessionId(CURRENT), { meta: { cwd: host.anchorDir } })
   const hostRuntime = await createRemoteHostRuntime(host.ctx)
   life.defer(() => hostRuntime.dispose())
@@ -127,17 +137,67 @@ test('the real Client store drives the Browser owner roster and its Workspace re
 
   // The first accepted turn clears the official summary bit. The Client store
   // pushes that same row through RemoteSessionReader.rowsOf; no renderer-side
-  // blank lookup or optimistic false is involved.
+  // blank lookup or optimistic false is involved. The same first real turn
+  // carries the initial title/preset/content facts read below.
+  currentSession.append('agent-preset/selected', { agentPreset: INITIAL_PRESET })
+  currentSession.append('session/title', {
+    title: INITIAL_TITLE,
+    messageSeqs: [],
+    source: { kind: 'user' },
+  })
   currentSession.append('turn/start', { turn: 1 })
   currentSession.append('user/message', {
     id: MessageId('l5-rename-current-user'),
     role: 'user',
-    content: [{ type: 'text', text: 'current seed turn' }],
+    content: [{ type: 'text', text: INITIAL_NEEDLE }],
     source: { kind: 'user' },
   }, { surfaceOp: 'append' })
   currentSession.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
   await waitFor('the official nonblank push reaches the owner', () =>
     presentation.latest()?.rows.find(entry => entry.id === CURRENT)?.blank === false)
+
+  const initialRows = await reader.list(CURRENT)
+  assert.ok(initialRows !== undefined, 'the real RemoteSessionReader list is available')
+  const initialRow = initialRows.find(row => row.id === CURRENT)
+  assert.ok(initialRow !== undefined, 'the reader list contains the seeded Session')
+  assert.equal(initialRow.title, INITIAL_TITLE, 'the reader list exposes the seeded title')
+  assert.equal(initialRow.preset, INITIAL_PRESET, 'the reader list exposes the seeded preset')
+  const initialProjection = (await reader.projectionBatch(initialRows)).get(CURRENT)
+  assert.deepEqual(initialProjection, { title: INITIAL_TITLE, preset: INITIAL_PRESET },
+    'the reader projectionBatch returns the exact initial title and preset')
+  const initialSearch = await reader.search(INITIAL_NEEDLE)
+  assert.ok(initialSearch !== undefined, 'the official session search is available')
+  assert.ok(initialSearch.items.some(item =>
+    item.sessionId === CURRENT && item.snippet.includes(INITIAL_NEEDLE)),
+  'the reader search finds the seeded content needle')
+
+  currentSession.append('agent-preset/selected', { agentPreset: UPDATED_PRESET })
+  currentSession.append('user/message', {
+    id: MessageId('l5-rename-current-user-updated'),
+    role: 'user',
+    content: [{ type: 'text', text: UPDATED_NEEDLE }],
+    source: { kind: 'user' },
+  }, { surfaceOp: 'append' })
+  currentSession.append('session/title', {
+    title: UPDATED_TITLE,
+    messageSeqs: [],
+    source: { kind: 'user' },
+  })
+  await client.sessions.refresh()
+  const updatedRows = await reader.list(CURRENT)
+  assert.ok(updatedRows !== undefined, 'the reader list remains available after the Host update')
+  const updatedRow = updatedRows.find(row => row.id === CURRENT)
+  assert.ok(updatedRow !== undefined, 'the reader list still contains the Session')
+  assert.equal(updatedRow.title, UPDATED_TITLE, 'the reader list exposes the updated title')
+  assert.equal(updatedRow.preset, UPDATED_PRESET, 'the reader list exposes the updated preset')
+  const updatedProjection = (await reader.projectionBatch(updatedRows)).get(CURRENT)
+  assert.deepEqual(updatedProjection, { title: UPDATED_TITLE, preset: UPDATED_PRESET },
+    'the reader projectionBatch returns the exact updated title and preset')
+  const updatedSearch = await reader.search(UPDATED_NEEDLE)
+  assert.ok(updatedSearch !== undefined, 'the official session search remains available')
+  assert.ok(updatedSearch.items.some(item =>
+    item.sessionId === CURRENT && item.snippet.includes(UPDATED_NEEDLE)),
+  'the reader search finds the updated content needle')
 
   // A real Host Session create reaches the SAME owner through the official push.
   host.ctx.sessions.create(SessionId(LATE), { meta: { cwd: host.anchorDir } })
@@ -253,7 +313,6 @@ test('borrowed binding release and same-id rebind drive exact Activity reads thr
 test('selected Rename commits exact bound and cold targets, fences retired intents and preserves lost-response truth', async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
   const host = await createRemoteApplicationHostFixture(life, 'l5-selected-rename')
-  const currentSessionId = SessionId('l5-rename-current')
   const persistence = host.ctx.get('sessionPersistence') as unknown as {
     create(header: unknown, options?: unknown): Promise<{
       append(events: readonly unknown[]): Promise<void>
@@ -382,9 +441,13 @@ test('selected Rename commits exact bound and cold targets, fences retired inten
   } as never)
   const { RemoteSessionLifecycle } = await import('../../src/runtime/remote/session-lifecycle-remote.ts')
   const lifecycle = new RemoteSessionLifecycle(client.sessions, client.connection.generation, client.remote.workspace, client.remote.session, allocation)
-  const workspace = await lifecycle.resolveWorkspace({ kind: 'host-path', path: host.anchorDir })
-  const created = await lifecycle.create({ sessionId: String(currentSessionId), workspaceId: workspace.workspaceId })
+  const capture = lifecycle.captureWorkspaceNewConversation()
+  assert.ok(capture !== undefined)
+  const workspace = await lifecycle.resolveWorkspace({ kind: 'host-path', path: host.anchorDir }, undefined, capture)
+  const created = await lifecycle.create({ workspaceId: workspace.workspaceId, capture })
   assert.equal(created.outcome.kind, 'created')
+  if (created.outcome.kind !== 'created') throw new Error('unreachable')
+  const currentSessionId = SessionId(created.outcome.handle.session.id)
   await client.sessions.refresh()
   const currentSession = host.ctx.sessions.get(currentSessionId)
   assert.ok(currentSession, 'the current Session is created through the official post-controller lifecycle')
@@ -815,7 +878,6 @@ test('a selected Rename of cold B leaves the running A turn, its queued input an
   const release = llm.hold()
   const host = await createRemoteApplicationHostFixture(life, 'l5-held-current-rename', { llmAdapter: llm })
   life.defer(release)
-  const currentSessionId = SessionId('l5-held-current')
   const coldId = SessionId('l5-held-cold')
   const persistence = host.ctx.get('sessionPersistence') as unknown as {
     create(header: unknown, options?: unknown): Promise<{
@@ -852,9 +914,13 @@ test('a selected Rename of cold B leaves the running A turn, its queued input an
   } as never)
   const { RemoteSessionLifecycle } = await import('../../src/runtime/remote/session-lifecycle-remote.ts')
   const lifecycle = new RemoteSessionLifecycle(client.sessions, client.connection.generation, client.remote.workspace, client.remote.session, allocation)
-  const workspace = await lifecycle.resolveWorkspace({ kind: 'host-path', path: host.anchorDir })
-  const created = await lifecycle.create({ sessionId: String(currentSessionId), workspaceId: workspace.workspaceId })
+  const capture = lifecycle.captureWorkspaceNewConversation()
+  assert.ok(capture !== undefined)
+  const workspace = await lifecycle.resolveWorkspace({ kind: 'host-path', path: host.anchorDir }, undefined, capture)
+  const created = await lifecycle.create({ workspaceId: workspace.workspaceId, capture })
   assert.equal(created.outcome.kind, 'created')
+  if (created.outcome.kind !== 'created') throw new Error('unreachable')
+  const currentSessionId = SessionId(created.outcome.handle.session.id)
   await client.sessions.refresh()
   await waitFor('the official list is ready', () => client.sessions.list.getSnapshot().phase === 'ready')
   await waitFor('the cold row is listed', () => client.sessions.list.getSnapshot().ids.includes(coldId))
@@ -1009,4 +1075,187 @@ test('a selected Rename of cold B leaves the running A turn, its queued input an
     sessionEvents().some(event => event.type === 'user/message'
       && JSON.stringify(event.data).includes('queued input behind the held turn')), 20_000)
   assert.equal(llm.calls, 2, 'exactly the opener and the queued Turn ran; nothing extra')
+})
+
+test('selected Remote Fork at the real Workspace attach failure boundary reports the actual partial child and leaves the current owner unchanged', async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
+  const host = await createRemoteApplicationHostFixture(life, 'l5-selected-fork-attach-partial')
+  const hostRuntime = await createRemoteHostRuntime(host.ctx)
+  life.defer(() => hostRuntime.dispose())
+  const controller = host.ctx.get('sessionController') as unknown as {
+    fork(request: unknown): Promise<unknown>
+  }
+  const originalFork = controller.fork
+  let forkCalls = 0
+  controller.fork = async function patchedFork(this: unknown, request: unknown) {
+    forkCalls += 1
+    return await originalFork.call(this, request)
+  }
+  life.defer(() => { controller.fork = originalFork })
+  const client = await createRemoteClientRuntime({ carrier: hostRuntime.carrier })
+  life.defer(() => client.dispose())
+  const allocation = createSessionAllocationClient({
+    remote: client.remote.piTuiSessionAllocation,
+    generation: client.connection.generation,
+  })
+  life.defer(() => allocation.dispose())
+  const { RemoteSessionLifecycle } = await import('../../src/runtime/remote/session-lifecycle-remote.ts')
+  const lifecycle = new RemoteSessionLifecycle(
+    client.sessions,
+    client.connection.generation,
+    client.remote.workspace,
+    client.remote.session,
+    allocation,
+  )
+  const capture = lifecycle.captureWorkspaceNewConversation()
+  assert.ok(capture !== undefined)
+  const workspaceSelection = await lifecycle.resolveWorkspace({ kind: 'host-path', path: host.anchorDir }, undefined, capture)
+  const created = await lifecycle.create({ workspaceId: workspaceSelection.workspaceId, capture })
+  assert.equal(created.outcome.kind, 'created')
+  if (created.outcome.kind !== 'created') throw new Error('unreachable')
+  const currentSessionId = SessionId(created.outcome.handle.session.id)
+  const appendCompletedTurn = (session: unknown, label: string): void => {
+    const target = session as {
+      append(type: string, data: unknown, options?: { surfaceOp?: 'append' }): void
+    }
+    target.append('turn/start', { turn: 1 })
+    target.append('user/message', {
+      id: MessageId(`l5-fork-partial-${label}-user`),
+      role: 'user',
+      content: [{ type: 'text', text: `${label} completed turn` }],
+      source: { kind: 'user' },
+    }, { surfaceOp: 'append' })
+    target.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
+  }
+  const currentSession = host.ctx.sessions.get(currentSessionId)
+  assert.ok(currentSession, 'the current Session exists on the Host')
+  appendCompletedTurn(currentSession, 'current')
+  const sourceId = 'l5-selected-fork-attach-source'
+  const sourceSession = host.ctx.sessions.create(SessionId(sourceId), { meta: { cwd: host.anchorDir } })
+  appendCompletedTurn(sourceSession, 'source')
+  const workspaceEntity = host.ctx.workspaceRegistry.list().find(
+    workspace => String(workspace.id) === workspaceSelection.workspaceId,
+  )
+  assert.ok(workspaceEntity !== undefined, 'the selected fork source Workspace exists on the Host')
+  await workspaceEntity.attachSession(SessionId(sourceId))
+  let armAttachFailure = false
+  const attemptedAttachIds: string[] = []
+  const originalAttach = workspaceEntity.attachSession
+  workspaceEntity.attachSession = async function patchedAttach(sessionId: unknown) {
+    if (armAttachFailure) {
+      armAttachFailure = false
+      attemptedAttachIds.push(String(sessionId))
+      throw new Error('controlled Workspace attach refusal')
+    }
+    return await originalAttach.call(this, sessionId as never)
+  }
+  life.defer(() => { workspaceEntity.attachSession = originalAttach })
+  await client.sessions.refresh()
+  await waitFor('the official list is ready', () => client.sessions.list.getSnapshot().phase === 'ready')
+  await waitFor('both real rows are listed', () =>
+    client.sessions.list.getSnapshot().ids.includes(currentSessionId)
+    && client.sessions.list.getSnapshot().ids.includes(SessionId(sourceId)))
+  const generation = client.connection.generation
+  const forwarded = client.remote.$on.bind(client.remote)
+  const reader = new RemoteSessionReader(client.sessions, generation)
+  const facts = new RemoteSessionWorkspaceFacts({
+    sessions: client.sessions,
+    remote: { session: client.remote.session, workspace: client.remote.workspace },
+    connection: { generation },
+    events: { onSessionStatus: listener => forwarded('api-session/status', listener) },
+    workspaceStream: client.workspaceStream,
+    initialGeneration: client.initialGeneration,
+  })
+  const archiveController = new AbortController()
+  const diag = createDiag({ stderrLevel: 'off' })
+  life.defer(() => diag.dispose())
+  const workspaceArchive = new WorkspaceArchiveObservation({ facts, signal: archiveController.signal, diag })
+  workspaceArchive.start()
+  life.defer(() => {
+    archiveController.abort()
+    workspaceArchive.dispose()
+  })
+  let rawForkResult: Awaited<ReturnType<typeof lifecycle.fork>> | undefined
+  const action = new SessionArchiveActionOwner({
+    mutation: undefined,
+    observation: workspaceArchive,
+    hasUnresolvedContent: () => false,
+    currentSessionId: () => String(currentSessionId),
+    onForkSession: async (target, canDispatch) => {
+      const result = await lifecycle.fork({
+        sourceSessionId: target.sessionId,
+        selected: { canDispatch: () => canDispatch?.() === true },
+      })
+      rawForkResult = result
+      if (result.outcome.kind === 'forked') {
+        return {
+          ownership: result.ownership,
+          outcome: { kind: 'forked', sessionId: String(result.outcome.handle.session.id) },
+        }
+      }
+      return { ownership: result.ownership, outcome: result.outcome }
+    },
+    diag,
+  })
+  const currentRef = client.sessions.retain(currentSessionId, { source: 'tuiMainView' })
+  life.defer(() => currentRef.release())
+  await currentRef.ready
+  const currentBinding = client.sessions.binding(currentSessionId)
+  assert.ok(currentBinding !== undefined, 'the current owner binding exists')
+  const currentReferencesBefore = client.sessions.retainInfo(currentSessionId).getSnapshot().referenceCount
+  const presentation = new ProbePresentation()
+  const owner = createSessionBrowserReadOwner({
+    reader,
+    presentation,
+    captureSubject: () => ({
+      subject: { currentSessionId: String(currentSessionId), currentCwd: host.anchorDir, isCurrent: () => true },
+      scope: { sessionId: String(currentSessionId) } as unknown as SessionScope,
+    }),
+    diag,
+    sessionId: () => String(currentSessionId),
+    sessionWorkspaceFacts: facts,
+    workspaceArchive,
+    onForkSession: (target, liveAdmission) => action.fork(target, liveAdmission),
+  })
+  life.defer(() => owner.dispose())
+  owner.open()
+  await waitFor('the real Browser roster lists the source and current rows', () =>
+    presentation.latest()?.rows.some(row => row.id === sourceId) === true
+    && presentation.latest()?.rows.some(row => row.id === String(currentSessionId)) === true)
+  assert.equal(action.forkAvailable, true, 'the selected Fork entry is installed')
+  armAttachFailure = true
+  const target = {
+    sessionId: sourceId,
+    viewRevision: workspaceArchive.revision(),
+    formatStatus: 'current' as const,
+    origin: 'list' as const,
+  }
+  const outcome = await presentation.requests.at(-1)!.onForkSession!(target, () => true)
+  assert.ok(rawForkResult !== undefined, 'the selected Fork crosses the real Remote lifecycle')
+  assert.equal(rawForkResult.outcome.kind, 'published-with-error')
+  if (rawForkResult.outcome.kind === 'published-with-error') {
+    assert.equal(rawForkResult.outcome.error.code, 'session/workspace-attach-failed')
+  }
+  assert.equal(rawForkResult.ownership, 'current')
+  assert.equal(outcome.kind, 'published-with-error')
+  if (outcome.kind !== 'published-with-error') throw new Error('expected typed selected Fork partial')
+  const childId = outcome.sessionId
+  assert.equal(attemptedAttachIds.length, 1, 'the real Workspace attach operation is invoked once and never retried')
+  assert.equal(attemptedAttachIds[0], childId, 'the failed attach names the actual published child id')
+  assert.equal(outcome.notice, `Forked · ${childId} — workspace attach failed`)
+  assert.equal(forkCalls, 1, 'exactly one official Host fork is dispatched')
+  const childSession = host.ctx.sessions.get(SessionId(childId))
+  assert.ok(childSession !== undefined, 'the published child exists on the Host')
+  assert.equal(childSession.header.cwd, workspaceEntity.path, 'the published child carries the source Workspace directory')
+  const hostSessions = host.ctx.sessions.list().map(session => String(session.id)).sort()
+  assert.deepEqual(hostSessions, [String(currentSessionId), sourceId, childId].sort(),
+    'the partial fork creates exactly one new Session')
+  assert.equal(client.sessions.binding(currentSessionId), currentBinding,
+    'the selected Fork leaves the current owner binding unchanged')
+  assert.equal(client.sessions.retainInfo(currentSessionId).getSnapshot().referenceCount, currentReferencesBefore,
+    'the selected Fork leaves the current owner reference count unchanged')
+  assert.equal(client.sessions.binding(SessionId(childId)), undefined,
+    'the partial child is never adopted as the current owner')
+  assert.equal(client.sessions.retainInfo(SessionId(childId)).getSnapshot().referenceCount, 0,
+    'the partial child is published without a retained main-view reference')
 })

@@ -11,7 +11,6 @@ const SINGLE_OWNER_SITES: ReadonlyArray<readonly [string, number, string]> = [
   // plan A5b §7.6.4 lists these as legitimate bootstrap composition).
   ['createSessionOwnershipCore({', 1, 'src/app/bootstrap.ts'],
   ['createSessionScopeAuthority({', 1, 'src/app/bootstrap.ts'],
-  ['createDirectApplicationRuntime({', 1, 'src/app/bootstrap.ts'],
   ['bindSessionRuntime(', 1, 'src/app/bootstrap.ts'],
   ['bindSubmissionRuntime({', 1, 'src/app/bootstrap.ts'],
   ['createSurfaceRuntime<SessionEvent>({', 1, 'src/app/bootstrap.ts'],
@@ -52,34 +51,9 @@ test('the mounted TuiApp has exactly one lifetime owner', () => {
   assert.doesNotMatch(indexSource, /app\.dispose\(\)/u, 'the runner must not dispose the mounted app')
 })
 
-test('the turn flush is initialized before the routing source is attached', () => {
+test('runtime event wiring is installed in the Remote composition root', () => {
   const source = compositionSource()
-  const declaration = source.indexOf('const flushTurn = (): void => {')
-  const attach = source.indexOf('surface.attachEventRouting({')
-  const binding = source.indexOf('flushTurn: () => flushTurn(),')
-  assert.ok(declaration >= 0, 'the composition must declare the turn flush')
-  assert.ok(attach >= 0, 'the composition must attach the routing source')
-  assert.ok(binding >= 0, 'the routing source must bind the turn flush')
-  assert.ok(declaration < attach,
-    'the turn flush must be initialized before the routing source is attached')
-  assert.ok(attach < binding,
-    'the routing attach must be the place that binds the turn flush')
-})
-
-test('durable event wiring precedes Direct stream acquisition and release registration', () => {
-  const source = compositionSource()
-  const steps = [
-    'installSessionEventWiring({ ctx, direct: remoteSources === undefined, surface })',
-    'const assistantStreamHandle = directAssistantRuntime.installAssistantStream({',
-    "lifecycleController.signal.addEventListener('abort', assistantStreamHandle, { once: true })",
-    'installRuntimeEventWiring({ ctx, direct: remoteSources === undefined, surface })',
-  ]
-  let previous = -1
-  for (const step of steps) {
-    const at = source.indexOf(step)
-    assert.ok(at > previous, step)
-    previous = at
-  }
+  assert.ok(source.includes('installRuntimeEventWiring({ ctx, direct: false, surface })'))
 })
 
 test('a .tsx production duplicate cannot escape the single-owner scans', (t) => {

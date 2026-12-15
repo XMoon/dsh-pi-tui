@@ -214,7 +214,10 @@ let sameKernelProcess
 let listKernelGroupMembers
 let resolveDshKoffi
 let createPublicObservation
-let publicNamedEntryCandidate
+let evaluatePublicGlobalCandidate
+let processStartFacts
+let startedBeforeBaseline
+let formatUnknownProcessDiagnostic
 let isPublicObservationPlatformSupported
 /** The ONE test-only public observation seam, initialized from this Scene. */
 let publicObservation
@@ -294,11 +297,11 @@ const PROCESS_HOST_CRASH_SIGNALS = new Set(['SIGHUP', 'SIGKILL'])
 const PROCESS_CLIENT_HMR_MODES = new Set(['replace', 'mount-failure', 'hold'])
 const PROCESS_CLIENT_TERMINAL_MODES = new Set([
   'normal', 'sigint', 'hmr-failure', 'terminal-owner-loss', 'business-kill',
-  'business-hangup', 'host-replacement-refusal', 'host-stop-disconnect',
+  'business-hangup', 'host-replacement-refusal',
 ])
 const PROCESS_CLIENT_SIGNALS = new Set(['SIGUSR1', 'SIGUSR2', 'SIGINT', 'SIGTERM', 'SIGKILL', 'SIGHUP'])
 const PROCESS_STARTUP_STOP_STAGES = new Set(['domain', 'surface', 'loader-gate', 'before-start'])
-const PROCESS_CLIENT_SETTINGS_FAULTS = new Set(['model-default-ack-loss', 'backend-stale-event'])
+const PROCESS_CLIENT_SETTINGS_FAULTS = new Set(['model-default-ack-loss'])
 const PROCESS_PEER_MODES = new Set(['peer-stale-question', 'peer-stale-approval', 'peer-preferences', 'peer-acp'])
 let EXPECTED_PACKAGE_NAME
 let hostStatusSequence = 0
@@ -455,7 +458,10 @@ const modulesReady = Promise.all([
   listKernelGroupMembers = nativeIdentity.listKernelGroupMembers
   resolveDshKoffi = nativeDarwin.resolveDshKoffi
   createPublicObservation = publicObservation.createPublicObservation
-  publicNamedEntryCandidate = publicObservation.publicNamedEntryCandidate
+  evaluatePublicGlobalCandidate = publicObservation.evaluatePublicGlobalCandidate
+  processStartFacts = publicObservation.processStartFacts
+  startedBeforeBaseline = publicObservation.startedBeforeBaseline
+  formatUnknownProcessDiagnostic = publicObservation.formatUnknownProcessDiagnostic
   isPublicObservationPlatformSupported = publicObservation.isPublicObservationPlatformSupported
   inspectInstalledProfileScope = localScope.inspectInstalledProfileScope
   materializeBuild = localScope.materializeBuild
@@ -1480,25 +1486,9 @@ function validateCrossHomeConflict(reservation, records, reason) {
   return { pid: conflict.pid, scopeId: conflict.scopeId, error: conflict.error }
 }
 
-/** The comparable kernel start instant of one live process. */
-function processStartFacts(identity) {
-  if (identity?.platform === 'linux') return { platform: 'linux', ticks: String(identity.startTicks) }
-  if (identity?.platform === 'darwin') {
-    return { platform: 'darwin', sec: String(identity.startSec), usec: String(identity.startUsec) }
-  }
-  return undefined
-}
-
 /** Positive proof that `identity` started strictly before the producer. */
 function startedBeforeReservation(identity, reservation) {
-  const baseline = reservation.producerStart
-  if (baseline === undefined) return false
-  const current = processStartFacts(identity)
-  if (current === undefined || current.platform !== baseline.platform) return false
-  if (current.platform === 'linux') return BigInt(current.ticks) < BigInt(baseline.ticks)
-  const currentMicros = BigInt(current.sec) * 1_000_000n + BigInt(current.usec)
-  const baselineMicros = BigInt(baseline.sec) * 1_000_000n + BigInt(baseline.usec)
-  return currentMicros < baselineMicros
+  return startedBeforeBaseline(identity, reservation.producerStart)
 }
 
 /** Read the live start instant of one PID; gone/unknown is never absence. */
@@ -1559,6 +1549,7 @@ function scanCrossHomeCandidates(reservation, reason) {
     throw new Error(`${reason}: the alias scan cannot enumerate processes (${String(all.code ?? 'unknown')})`)
   }
   const uid = typeof process.getuid === 'function' ? process.getuid() : undefined
+  const expectedExe = observation.canonicalEntry(scene.installation.dshInvocation[0])
   const found = []
   const unknown = []
   const recordUnknown = (pid, code) => {
@@ -1578,19 +1569,24 @@ function scanCrossHomeCandidates(reservation, reason) {
     const basic = observation.basic(pid)
     if (basic.kind === 'gone') continue
     if (basic.kind !== 'ok') {
-      recordUnknown(pid, basic.code ?? 'BASIC_UNKNOWN')
+      recordUnknown(pid, formatUnknownProcessDiagnostic(basic.code ?? 'BASIC_UNKNOWN', basic))
       continue
     }
     if (uid !== undefined && basic.uid !== uid) continue
     if (basic.pgid !== pid) continue
-    const argv = observation.argvEntry(pid)
-    if (argv.kind === 'gone') continue
-    const candidate = publicNamedEntryCandidate(argv, reservation.entry, 'local-host.mjs')
-    if (candidate === undefined) {
-      recordUnknown(pid, argv.code ?? 'ARGV_UNKNOWN')
+    if (startedBeforeReservation(basic, reservation)) continue
+    const decision = evaluatePublicGlobalCandidate({
+      executable: observation.executable(pid),
+      expectedExecutable: expectedExe,
+      readArgv: () => observation.argvEntry(pid),
+      entry: reservation.entry,
+      role: 'local-host.mjs',
+    })
+    if (decision.kind === 'gone' || decision.kind === 'not-target') continue
+    if (decision.kind === 'unknown') {
+      recordUnknown(pid, formatUnknownProcessDiagnostic(decision.argv?.code ?? 'ARGV_UNKNOWN', { ...basic, ...decision.argv }))
       continue
     }
-    if (!candidate) continue
     const captured = observation.capture(pid, {
       entry: reservation.entry,
       home: reservation.home,
@@ -1610,7 +1606,7 @@ function scanCrossHomeCandidates(reservation, reason) {
     }
     if (captured.kind === 'gone') continue
     if (captured.kind === 'unknown') {
-      recordUnknown(pid, captured.code ?? 'CAPTURE_UNKNOWN')
+      recordUnknown(pid, formatUnknownProcessDiagnostic(captured.code ?? 'CAPTURE_UNKNOWN', { ...basic, ...captured }))
       continue
     }
     const foreign = captured.reason === 'dsh-home-mismatch'
@@ -5993,23 +5989,6 @@ async function handleStartHost(message) {
   if (scene.kind !== 'process' && message.herdr !== undefined) {
     throw new Error('START_HOST: only a process Scene accepts the Herdr fixture')
   }
-  if (message.daemonUiControl !== undefined) {
-    if (message.daemonUiControl !== true) {
-      throw new Error('INPUT_UNQUALIFIED: START_HOST daemonUiControl may only be true when set')
-    }
-    if (scene.kind !== 'process') {
-      throw new Error('START_HOST: only a process Scene accepts daemonUiControl')
-    }
-    const conflicting = [
-      'scenario', 'browser', 'crashSignal', 'shellCompletionLocality', 'holdTool', 'holdChild',
-      'questionEligibility', 'timedQuestion', 'cancelAgent', 'imageProbe', 'imageSha256',
-      'commandCancel', 'reasoningEffort', 'webUi', 'webFault', 'enableSessionSearch',
-      'extensionFixtures', 'herdr', 'acpMutationBarrier', 'extraEnv',
-    ].filter(name => message[name] !== undefined)
-    if (conflicting.length > 0) {
-      throw new Error(`INPUT_UNQUALIFIED: START_HOST daemonUiControl excludes other startup options (${conflicting.join(', ')})`)
-    }
-  }
 
   let source = 'profile'
   let entry
@@ -6039,7 +6018,6 @@ async function handleStartHost(message) {
   let webChangesNonce
   let herdr
   let acpMutationBarrierPath
-  let daemonUiControl = false
   const webFault = message.webFault
   if (scene.kind === 'process') {
     scenario = message.scenario
@@ -6226,13 +6204,6 @@ async function handleStartHost(message) {
     buildId = facts.buildId
     expectedVersion = facts.version
     expectedScopeId = processScope.scopeId
-    daemonUiControl = message.daemonUiControl === true
-    if (daemonUiControl) {
-      const service = inspectPublicProfileService('pi-tui', expectedScopeId)
-      if (service.kind !== 'absent') {
-        throw new Error(`START_HOST: daemonUiControl requires an absent Profile service definition (${String(service.filePath)})`)
-      }
-    }
     const generationLabel = String(hosts.length + 1)
     workRoot = join(scene.workDir, `host-${generationLabel}`)
     mkdirSync(workRoot, { recursive: true, mode: 0o700 })
@@ -6843,7 +6814,6 @@ async function handleStartHost(message) {
     webUi: webUiMode ?? null,
     webFault: webFault ?? null,
     webChangesNonce,
-    daemonUiControl,
     herdr,
     child,
     records,
@@ -6870,7 +6840,6 @@ async function handleStartHost(message) {
     exitResult: undefined,
     spawnError: undefined,
     pgid: child.pid ?? null,
-    uiStoppedFacts: undefined,
   }
   activeHost = handle
   hosts.push(handle)
@@ -6999,7 +6968,6 @@ async function handleStartHost(message) {
     webUi: handle.webUi ?? null,
     webFault: handle.webFault ?? null,
     webChangesNonce: handle.webChangesNonce ?? null,
-    daemonUiControl: handle.daemonUiControl === true,
     hostBirth: handle.birth ?? null,
     hostStarttime: handle.starttime ?? null,
     promptEvidencePath: typeof env?.SPLIT_PROCESS_PROMPT_EVIDENCE === 'string'
@@ -7042,17 +7010,6 @@ async function handleHostStatus(message) {
   const handle = activeHost
   if (handle === undefined || handle.hostId !== message.hostId) throw new Error('HOST_STATUS: unknown hostId')
   const status = await queryHostStatus(handle)
-  if (handle.daemonUiControl === true) {
-    // The real stop admission writes `stop-requested` synchronously, before the
-    // asynchronous stop; the live status observation must still see NONE for
-    // this exact registered Host. This is the accepted no-stop negative, not a
-    // separate E2E count of the in-process admin call.
-    const stopAdmissions = handle.records.filter(record => record?.m4a0 === 'stop-requested'
-      && record.processRole === 'host' && record.pid === handle.child.pid)
-    if (stopAdmissions.length > 0) {
-      throw new Error('HOST_STATUS: the live daemonUiControl Host already admitted a stop request')
-    }
-  }
   return status
 }
 
@@ -9835,61 +9792,6 @@ function assertHostReplacementRefusal(handle, reason) {
   }
 }
 
-/**
- * The unsolicited-disconnect terminal of one sibling Client after the real UI
- * stopped its Host: the product's own local-discovery refusal, one clean
- * shutdown inventory and no successor Host adoption. The Host is already
- * terminal; this Client never sent a stop.
- */
-function assertHostStopDisconnectTerminal(handle, reason) {
-  if (hosts.find(candidate => candidate.hostId === handle.hostId)?.uiStoppedFacts === undefined) {
-    throw new Error(`${reason}: ${handle.label} closed before the old Host terminal was observed`)
-  }
-  const records = readOfficialClientRecords(handle.recordFile, handle.label)
-  const failures = records.filter(record => record?.m4a0 === 'failure' && record.code === 'LOCAL_FILE_UNSAFE')
-  if (failures.length !== 1) {
-    throw new Error(`${reason}: ${handle.label} has no unique LOCAL_FILE_UNSAFE failure`)
-  }
-  if (records.some(record => record?.m4a0 === 'cleanup-failure')) {
-    throw new Error(`${reason}: ${handle.label} recorded a cleanup failure`)
-  }
-  const cleanups = records.filter(record => record?.m4a0 === 'shutdown-stage' && record.phase === 'cleanup-complete')
-  if (cleanups.length !== 1 || cleanups[0].failure !== true || cleanups[0].errors !== 0) {
-    throw new Error(`${reason}: ${handle.label} has no unique clean shutdown cleanup-complete record after the disconnect`)
-  }
-  const closedRecords = records.filter(record => record?.m4b2s === 'client-closed')
-  if (closedRecords.length !== 1) throw new Error(`${reason}: ${handle.label} has no unique final owner inventory`)
-  const closed = closedRecords[0]
-  if (closed.sessionOpen !== false || closed.surfaceMounted !== false || closed.openSessionId !== undefined) {
-    throw new Error(`${reason}: ${handle.label} final inventory still owns a Session or surface`)
-  }
-  for (const owner of ['typert', 'connection', 'remote', 'fileUpload', 'sessions', 'jobs']) {
-    if (closed.owners?.[owner] !== 0) {
-      throw new Error(`${reason}: ${handle.label} left ${owner} owner alive after the disconnect`)
-    }
-  }
-  const failureIndex = records.indexOf(failures[0])
-  if (records.slice(failureIndex + 1).some(record => record?.m4b2s === 'surface-status'
-    && (record.sessionOpen === true || record.surfaceMounted === true))) {
-    throw new Error(`${reason}: ${handle.label} kept a Session or surface mounted after the disconnect`)
-  }
-  const hostInstanceId = handle.readyHost?.instanceId
-  if (typeof hostInstanceId !== 'string' || hostInstanceId === '') {
-    throw new Error(`${reason}: ${handle.label} has no authenticated original Host identity`)
-  }
-  if (records.some(record => record?.m4b2s === 'surface-status' && record.transport === 'connected'
-    && record.host?.instanceId !== undefined && record.host.instanceId !== hostInstanceId)) {
-    throw new Error(`${reason}: ${handle.label} adopted a connected generation of another Host`)
-  }
-  const businessPid = handle.businessPids[0]
-  if (!Number.isInteger(businessPid)
-    || records.filter(record => record?.m4a0 === 'client-started' && record.pid === businessPid).length !== 1) {
-    throw new Error(`${reason}: ${handle.label} does not carry exactly one client-started record for its business PID`)
-  }
-  if (failures[0].pid !== businessPid) {
-    throw new Error(`${reason}: ${handle.label} failure belongs to another business PID`)
-  }
-}
 
 /**
  * The common terminal-resource proof of one process Client: its exact native
@@ -9941,13 +9843,6 @@ function assertProcessClientTerminalContract(handle, reason, terminal = handle.v
       throw new Error(`${reason}: ${handle.label} refusal terminal ${JSON.stringify(terminal)} is not code 1 with no signal`)
     }
     assertHostReplacementRefusal(handle, reason)
-    return
-  }
-  if (handle.terminalMode === 'host-stop-disconnect') {
-    if (terminal.code !== 1 || terminal.signal !== null) {
-      throw new Error(`${reason}: ${handle.label} unsolicited-disconnect terminal ${JSON.stringify(terminal)} is not code 1 with no signal`)
-    }
-    assertHostStopDisconnectTerminal(handle, reason)
     return
   }
   const expected = handle.terminalMode === 'sigint'
@@ -10607,8 +10502,7 @@ async function handleStartProcessClient(message) {
       || privateRpcProof || readAuthorityProof || holdSerialize || invalidWorkspacePath)) {
     throw new Error('INPUT_UNQUALIFIED: START_PROCESS_CLIENT business-kill excludes every other fault/probe mode')
   }
-  if ((terminalMode === 'business-hangup' || terminalMode === 'host-replacement-refusal'
-    || terminalMode === 'host-stop-disconnect')
+  if ((terminalMode === 'business-hangup' || terminalMode === 'host-replacement-refusal')
     && (hmr !== undefined || dropPromptAck || startupStop !== undefined || expectedFailure !== undefined
       || privateRpcProof || readAuthorityProof || holdSerialize || invalidWorkspacePath)) {
     throw new Error(`INPUT_UNQUALIFIED: START_PROCESS_CLIENT ${terminalMode} excludes every other fault/probe mode`)
@@ -10715,14 +10609,6 @@ async function handleStartProcessClient(message) {
     }
     if (settingsFault === 'model-default-ack-loss' && (host.scenario !== 'model-defaults' || message.sessionId !== undefined)) {
       throw new Error('INPUT_UNQUALIFIED: START_PROCESS_CLIENT model-default-ack-loss requires a sessionless Client on the model-defaults Host')
-    }
-    if (settingsFault === 'backend-stale-event'
-      && (host.daemonUiControl !== true || host.scenario !== undefined || message.sessionId !== undefined)) {
-      throw new Error('INPUT_UNQUALIFIED: START_PROCESS_CLIENT backend-stale-event requires a sessionless Client on the daemonUiControl ordinary Host')
-    }
-    if (terminalMode === 'host-stop-disconnect'
-      && (host.daemonUiControl !== true || host.scenario !== undefined || message.sessionId !== undefined)) {
-      throw new Error('INPUT_UNQUALIFIED: START_PROCESS_CLIENT host-stop-disconnect requires a sessionless Client on the daemonUiControl ordinary Host')
     }
   }
   if (settingsFault !== undefined && (fallbackProbe || recovery || attach)) {
@@ -10854,7 +10740,6 @@ async function handleStartProcessClient(message) {
     businessKillSent: false,
     businessHangupSent: false,
     replacementRefusalFacts: undefined,
-    exitHint: undefined,
     holdBarrier,
     herdr,
     catalogLogPath,
@@ -10964,7 +10849,6 @@ async function handleStartProcessClient(message) {
     ...(hmr === 'hold' ? { SPLIT_PROCESS_CLIENT_HMR_HOLD: `surface@${String(holdBarrier)}` } : {}),
     ...(dropPromptAck ? { SPLIT_PROCESS_CLIENT_DROP_PROMPT_ACK: '1' } : {}),
     ...(settingsFault === 'model-default-ack-loss' ? { SPLIT_PROCESS_CLIENT_DROP_MODEL_ACK: '1' } : {}),
-    ...(settingsFault === 'backend-stale-event' ? { SPLIT_PROCESS_CLIENT_SUPPRESS_SETTINGS_EVENT: '1' } : {}),
     ...(startupStop === 'domain' || startupStop === 'surface'
       ? { SPLIT_PROCESS_CLIENT_HOLD_ASSEMBLY: `${startupStop}@${String(startupBarrier)}` }
       : {}),
@@ -11002,7 +10886,6 @@ async function handleStartProcessClient(message) {
   }
   if (clientCompletionBin !== undefined) delete env.WORKSPACE_COMPLETION_HOST
   if (settingsFault !== 'model-default-ack-loss') delete env.SPLIT_PROCESS_CLIENT_DROP_MODEL_ACK
-  if (settingsFault !== 'backend-stale-event') delete env.SPLIT_PROCESS_CLIENT_SUPPRESS_SETTINGS_EVENT
   let opened
   try {
     if (handle.owner !== undefined) {
@@ -11935,43 +11818,12 @@ async function handleProcessClientTerminalLoss(message) {
   }
 }
 
-const POST_EXIT_LEFT_RUNNING = 'The daemon Host was not stopped by this action.'
-const POST_EXIT_STOPPED = 'Daemon Host stopped for this Profile.'
-
-/**
- * Classify the ONE real post-exit production hint from the full final output.
- * Exactly one of the two fixed complete lines must be present; an unconfirmed
- * stop is never an ordinary detach, and an ambiguous/absent hint fails.
- */
-function classifyPostExitHint(text, label) {
-  const lines = text.split(/\r?\n/u).map(line => line.trimEnd())
-  const left = lines.filter(line => line === POST_EXIT_LEFT_RUNNING).length
-  const stopped = lines.filter(line => line === POST_EXIT_STOPPED).length
-  if (lines.some(line => line.startsWith('Daemon Host stop was not confirmed'))) {
-    throw new Error(`${label}: the post-exit output carries an unconfirmed Host stop`)
-  }
-  if ((left > 0) === (stopped > 0)) {
-    throw new Error(`${label}: the post-exit output carries no unique production Host-stop hint`)
-  }
-  return stopped > 0 ? 'stopped' : 'left-running'
-}
-
 async function handleCloseProcessClient(message) {
   requireProcessScene('CLOSE_PROCESS_CLIENT')
   assertLifecycleOpen('CLOSE_PROCESS_CLIENT')
   const handle = processClientById(message.clientId, 'CLOSE_PROCESS_CLIENT')
-  const observeExitHint = message.observeExitHint === true
-  if (message.observeExitHint !== undefined && message.observeExitHint !== true) {
-    throw new Error('INPUT_UNQUALIFIED: CLOSE_PROCESS_CLIENT observeExitHint may only be true when set')
-  }
-  if (observeExitHint && handle.terminalMode !== 'normal') {
-    throw new Error(`INPUT_UNQUALIFIED: CLOSE_PROCESS_CLIENT observeExitHint requires the ordinary exit terminal (${handle.terminalMode})`)
-  }
   if (handle.closeFailure !== undefined) throw handle.closeFailure
   if (handle.closed) {
-    if (observeExitHint && handle.exitHint === undefined) {
-      throw new Error(`CLOSE_PROCESS_CLIENT: ${handle.label} can no longer observe its post-exit hint`)
-    }
     return {
       clientId: handle.clientId,
       kind: handle.verifiedTerminal?.kind ?? 'native',
@@ -11980,20 +11832,11 @@ async function handleCloseProcessClient(message) {
       ownerPid: handle.owner?.pid ?? null,
       ownerExit: handle.owner?.exit ?? null,
       terminal: handle.verifiedTerminal ?? null,
-      ...(handle.exitHint === undefined ? {} : { exitHint: handle.exitHint }),
       closedAt: handle.closedAt,
     }
   }
   handle.closeSettlement = Promise.withResolvers()
   try {
-    if (handle.terminalMode === 'host-stop-disconnect'
-      && hosts.find(candidate => candidate.hostId === handle.hostId)?.uiStoppedFacts === undefined) {
-      const failure = new Error(`CLOSE_PROCESS_CLIENT: ${handle.label} cannot close before the old Host terminal was observed`)
-      handle.closeFailure = failure
-      syncProcessClientsReceipt()
-      writeReceipt({ phase: 'NOT_QUIESCED', errorName: boundedError(failure) })
-      throw failure
-    }
     if (handle.terminalMode === 'terminal-owner-loss') {
       if (handle.ownerLossTerminal === undefined || handle.ownerLossAttempted !== true) {
         const failure = new Error(`CLOSE_PROCESS_CLIENT: ${handle.label} has no verified terminal-owner-loss fact`)
@@ -12042,21 +11885,6 @@ async function handleCloseProcessClient(message) {
     } catch (error) {
       failure = error
     }
-    if (observeExitHint && failure === undefined) {
-      try {
-        if (exit === undefined || exit.code !== 0 || exit.signal !== null) {
-          throw new Error(`CLOSE_PROCESS_CLIENT: ${handle.label} cannot read a post-exit hint from ${JSON.stringify(exit ?? null)}`)
-        }
-        // The real final output is read BEFORE the native handle is closed, on
-        // the same ONE close transaction. The raw text is never retained in the
-        // receipt; only the classified enum is cached.
-        const text = await withProcessNativeOperation('client-close-text', handle.clientId,
-          () => handle.terminal.text({ full: true }))
-        handle.exitHint = classifyPostExitHint(text, `CLOSE_PROCESS_CLIENT: ${handle.label}`)
-      } catch (error) {
-        failure = error
-      }
-    }
     try {
       await withProcessNativeOperation('client-close-native', handle.clientId, () => handle.terminal.closeQuiet())
     } catch (error) {
@@ -12089,7 +11917,6 @@ async function handleCloseProcessClient(message) {
       exitCode: handle.exitResult?.code ?? null,
       exitSignal: handle.exitResult?.signal ?? null,
       terminal: handle.verifiedTerminal ?? null,
-      ...(handle.exitHint === undefined ? {} : { exitHint: handle.exitHint }),
       closedAt: handle.closedAt,
     }
   } finally {
@@ -12097,106 +11924,6 @@ async function handleCloseProcessClient(message) {
   }
 }
 
-/**
- * Observe (never perform) the exact terminal of one ordinary Host stopped by
- * the REAL exit UI. Only the registered actor Client that requested the stop
- * and whose post-exit hint proved it may address this Host; the Host must be an
- * ordinary `daemonUiControl` generation that did not crash and is not a public,
- * independent or native owner. One read-only observation after the real close:
- * exact SIGTERM admission, kernel identity terminal, group terminal, scope
- * material/seat free, admin seat free, no service definition.
- */
-async function handleObserveUiStoppedHost(message) {
-  requireProcessScene('OBSERVE_UI_STOPPED_HOST')
-  assertLifecycleOpen('OBSERVE_UI_STOPPED_HOST')
-  assertNoIndependentDaemonMode('OBSERVE_UI_STOPPED_HOST')
-  assertNoBootstrapCliPatch('OBSERVE_UI_STOPPED_HOST')
-  if (nativeRuntime !== undefined) {
-    throw new Error('OBSERVE_UI_STOPPED_HOST: a native managed owner owns this Scene')
-  }
-  const host = hosts.find(value => value.hostId === message.hostId)
-  if (host === undefined) throw new Error('OBSERVE_UI_STOPPED_HOST: unknown hostId')
-  if (host.daemonUiControl !== true || host.scenario !== undefined || host.crashSignal !== undefined
-    || host.mode !== undefined || host.acceptedHost === true) {
-    throw new Error('OBSERVE_UI_STOPPED_HOST: the Host is not the ordinary daemonUiControl generation')
-  }
-  if (!Number.isInteger(host.child.pid) || host.ready?.localHost === undefined) {
-    throw new Error('OBSERVE_UI_STOPPED_HOST: the Host carries no authenticated identity')
-  }
-  if (publicHosts.some(candidate => candidate.pid === host.child.pid)) {
-    throw new Error('OBSERVE_UI_STOPPED_HOST: the Host is a public-ledger owner')
-  }
-  const actor = processClientById(message.clientId, 'OBSERVE_UI_STOPPED_HOST')
-  if (actor.hostId !== host.hostId) {
-    throw new Error('OBSERVE_UI_STOPPED_HOST: the actor Client is not attached to this Host')
-  }
-  if (actor.readyHost === undefined
-    || actor.readyHost.hostPid !== host.ready.localHost.hostPid
-    || actor.readyHost.instanceId !== host.ready.localHost.instanceId) {
-    throw new Error('OBSERVE_UI_STOPPED_HOST: the actor Client is not authenticated to this exact Host')
-  }
-  if (actor.terminalMode !== 'normal' || actor.closed !== true
-    || actor.verifiedTerminal?.kind !== 'native'
-    || actor.verifiedTerminal.code !== 0 || actor.verifiedTerminal.signal !== null) {
-    throw new Error('OBSERVE_UI_STOPPED_HOST: the actor Client did not close normally')
-  }
-  if (actor.exitHint !== 'stopped') {
-    throw new Error('OBSERVE_UI_STOPPED_HOST: the actor Client did not prove the confirmed Host stop')
-  }
-  if (host.uiStoppedFacts !== undefined) {
-    if (host.uiStoppedFacts.actorClientId !== actor.clientId) {
-      throw new Error('OBSERVE_UI_STOPPED_HOST: another actor already proved this Host terminal')
-    }
-    return host.uiStoppedFacts
-  }
-  const reason = `OBSERVE_UI_STOPPED_HOST ${host.hostId}`
-  const exit = await waitForHostClose(host, `${reason} Host close`, 60_000)
-  if (exit.code !== 0 || exit.signal !== null) {
-    throw new Error(`${reason}: the Host close was not code 0 with no signal (${JSON.stringify(exit)})`)
-  }
-  host.exited = true
-  host.exitResult = exit
-  if (activeHost === host) activeHost = undefined
-  await assertHostGroupGone(host, `${reason} group`)
-  const groupMembers = kernelGroupLiveMemberPids(processKernelReaders(), hostPgid(host), `${reason} group`)
-  if (groupMembers.length > 0) {
-    throw new Error(`${reason}: the Host group still has live members: ${JSON.stringify(groupMembers)}`)
-  }
-  const identity = publishedKernelIdentity(host.ready.localHost)
-  const identityState = await waitForProcessIdentityTerminal(identity, `${reason} identity`, 60_000)
-  const stopRequests = host.records.filter(record => record?.m4a0 === 'stop-requested'
-    && record.processRole === 'host' && record.pid === host.child.pid && record.signal === 'SIGTERM')
-  if (stopRequests.length !== 1) {
-    throw new Error(`${reason}: the Host carries no unique official SIGTERM stop-requested record (${String(stopRequests.length)})`)
-  }
-  await assertStoppedScopeMaterialAndSeats(reason)
-  const scopeId = host.ready.localHost.scopeId
-  const adminSeatHeld = await hostSeatHeld(adminSeatDescriptor(scopeId), `${reason} admin seat`)
-  if (adminSeatHeld) throw new Error(`${reason}: the admin seat is still held`)
-  const service = inspectPublicProfileService('pi-tui', scopeId)
-  if (service.kind !== 'absent') {
-    throw new Error(`${reason}: the Profile service definition is present (${String(service.filePath)})`)
-  }
-  const facts = {
-    hostId: host.hostId,
-    actorClientId: actor.clientId,
-    exit: { code: exit.code, signal: exit.signal },
-    stopRequested: { signal: 'SIGTERM', records: stopRequests.length },
-    identityState,
-    groupMembers: groupMembers.length,
-    registry: 'absent',
-    launch: 'absent',
-    hostSeatHeld: false,
-    adminSeatHeld: false,
-    service: 'absent',
-  }
-  // ONE per-Host proof, committed only after every read-only exit/signal/
-  // identity/group/material/seat/service check passed. A Client resolves this
-  // fact through its own registered hostId; no per-Client copy exists.
-  host.uiStoppedFacts = facts
-  syncHostReceipt({ phase: 'UI_STOPPED_HOST_OBSERVED' })
-  return facts
-}
 
 /**
  * Wait for one START_PROCESS_CLIENT handler to reach its own settlement.
@@ -12612,69 +12339,6 @@ async function waitForPublicProcess(rootPid, marker, label, timeoutMs, options =
  * provably still-live existing Host; a new Host child wins if the product
  * actually started one.
  */
-/**
- * A launch with NO backend environment fact follows the persisted Profile. The
- * CLI supervisor paints nothing, so a painted composer with no local-client.mjs
- * child is Direct; an actual Client child is Daemon. Both are observed real
- * facts, never inferred from the absence of an env value.
- */
-async function waitForPublicProfileBackendKind(handle, label, timeoutMs = 120_000) {
-  const started = Date.now()
-  let lastUnknown = []
-  for (;;) {
-    assertPublicAdmissionOpen(label)
-    const scan = scanPublicProcessTree(handle.cli.pid, 'local-client.mjs', `${label} profile Client`, {
-      expectedEntry: publicInstalledEntry('local-client.mjs'),
-      receiptEntry: 'local-client.mjs',
-      expectedProfile: undefined,
-      profile: handle.profile,
-      parentPid: handle.cli.pid,
-      parentBirth: handle.cli.birth,
-      tty: { kind: 'foreground', shell: handle.shellTty },
-    })
-    if (scan.kind === 'found') return { kind: 'daemon', client: scan.process }
-    if (scan.kind === 'none') lastUnknown = scan.unknown
-    const state = await withProcessNativeOperation('public-daemon-profile-state', handle.launchId,
-      () => handle.terminal.state()).catch(() => undefined)
-    if (state !== undefined && state.exited !== null) {
-      return {
-        kind: 'exit',
-        exit: { code: state.exited, signal: state.exit_signal ?? null },
-        text: await withProcessNativeOperation('public-daemon-profile-text', handle.launchId,
-          () => handle.terminal.text({ full: true })).catch(() => ''),
-      }
-    }
-    const frame = await withProcessNativeOperation('public-daemon-profile-frame', handle.launchId,
-      () => handle.terminal.text({ full: false })).catch(() => '')
-    if (publicComposerVisible(frame) || publicOnboardingVisible(handle, frame)) {
-      // The CLI itself paints nothing in daemon mode; the Client child must be
-      // observed before a composer can exist there. One settling read avoids
-      // classifying a just-spawned Client as Direct.
-      await sleep(50)
-      const late = scanPublicProcessTree(handle.cli.pid, 'local-client.mjs', `${label} profile Client`, {
-        expectedEntry: publicInstalledEntry('local-client.mjs'),
-        receiptEntry: 'local-client.mjs',
-        profile: handle.profile,
-        parentPid: handle.cli.pid,
-        parentBirth: handle.cli.birth,
-        tty: { kind: 'foreground', shell: handle.shellTty },
-      })
-      if (late.kind === 'found') return { kind: 'daemon', client: late.process }
-      if (late.kind === 'none' && late.unknown.length === 0) return { kind: 'direct' }
-      lastUnknown = late.kind === 'none' ? late.unknown : [{ code: late.code ?? 'unknown' }]
-      if (Date.now() - started >= timeoutMs) {
-        throw new Error(`${label}: a painted composer has unresolved client-read unknowns within ${String(timeoutMs)}ms: ${JSON.stringify(lastUnknown)}`)
-      }
-      await sleep(25)
-      continue
-    }
-    if (Date.now() - started >= timeoutMs) {
-      throw new Error(`${label}: neither a real Client nor a painted Direct composer appeared within ${String(timeoutMs)}ms${lastUnknown.length === 0 ? '' : `; unresolved unknown reads: ${JSON.stringify(lastUnknown)}`}`)
-    }
-    await sleep(25)
-  }
-}
-
 async function waitForPublicHostChildOrUsableSurface(handle, existing, label, surface) {
   const started = Date.now()
   let lastUnknown = []
@@ -12716,7 +12380,7 @@ async function waitForPublicHostChildOrUsableSurface(handle, existing, label, su
           surface: { marker: 'workspace', typed: false, cleared: true, frame },
         }
       }
-    } else if (publicComposerVisible(frame) || publicOnboardingVisible(handle, frame)) {
+    } else if (publicComposerVisible(frame)) {
       return {
         kind: 'reuse',
         surface: await waitForPublicUsableSurface(handle, `${label} reused daemon surface`),
@@ -12761,12 +12425,6 @@ function publicComposerVisible(frame) {
   return PUBLIC_DAEMON_COMPOSER.test(publicFrameOf(frame))
 }
 
-function publicOnboardingVisible(handle, frame) {
-  return handle.initialSurface === 'onboarding'
-    && /Choose your runtime|Switch to Daemon|Daemon setup/u.test(frame)
-    && />\s+Later/u.test(frame) && frame.includes('Confirm [Enter]')
-}
-
 async function waitForPublicFrame(handle, predicate, label, timeoutMs) {
   const started = Date.now()
   for (;;) {
@@ -12799,10 +12457,7 @@ async function waitForPublicUsableSurface(handle, label, timeoutMs = PUBLIC_DAEM
     }
     const frame = await withProcessNativeOperation('public-daemon-surface-frame', handle.launchId,
       () => handle.terminal.text({ full: false })).catch(() => '')
-    if (publicOnboardingVisible(handle, frame)) {
-      return { marker: 'onboarding', typed: false, cleared: true, frame }
-    }
-    if (handle.initialSurface !== 'onboarding' && publicComposerVisible(frame)) {
+    if (publicComposerVisible(frame)) {
       await withProcessNativeOperation('public-daemon-probe-type', handle.launchId,
         () => handle.terminal.type('x'))
       const accepted = await waitForPublicFrame(handle, text => /❯\s*x/u.test(text), `${label} composer probe`, 30_000)
@@ -13148,8 +12803,8 @@ function assertPublicLaunchInputs(message) {
   if (!Number.isInteger(cols) || cols < 20 || cols > 400) throw new Error('INPUT_UNQUALIFIED: START_PUBLIC_DAEMON cols must be an integer in 20..400')
   if (!Number.isInteger(rows) || rows < 10 || rows > 200) throw new Error('INPUT_UNQUALIFIED: START_PUBLIC_DAEMON rows must be an integer in 10..200')
   const surface = message.surface ?? 'chat'
-  if (surface !== 'chat' && surface !== 'workspace' && surface !== 'onboarding') {
-    throw new Error('INPUT_UNQUALIFIED: START_PUBLIC_DAEMON surface must be chat, workspace or onboarding')
+  if (surface !== 'chat' && surface !== 'workspace') {
+    throw new Error('INPUT_UNQUALIFIED: START_PUBLIC_DAEMON surface must be chat or workspace')
   }
   const ownWorkspace = message.ownWorkspace === true
   if (message.ownWorkspace !== undefined && message.ownWorkspace !== true) {
@@ -13163,100 +12818,75 @@ function assertPublicLaunchInputs(message) {
 }
 
 /**
- * No foreign/live public Host may own the fresh process scope before a cold
- * start. The global scan is a witness only: an unreadable same-user Node
- * process is `OBSERVATION_UNQUALIFIED`, never silently skipped.
+ * Shared bounded global scan for live public Host or surface-Client processes
+ * belonging to this Scene's private home.
+ *
+ * Unrelated OS processes are excluded before `argv` parsing using two
+ * kernel-authoritative facts:
+ *   1. Processes started strictly before this Supervisor cannot own this
+ *      Scene's fresh private `dshHome`.
+ *   2. Processes whose kernel executable path is positively not the Scene's
+ *      Node binary cannot be a public Host or Client.
+ *
+ * Any remaining same-user Node candidate with unreadable identity/argv/capture
+ * still fails closed with redacted kernel metadata.
  */
-function livePublicHostPids() {
-  const obs = requirePublicObservation('public global Host scan')
+function scanLivePublicRolePids({ role, label, errorCode, groupLeader }) {
+  const obs = requirePublicObservation(label)
   const listing = obs.allPids()
   if (listing.kind !== 'ok') {
-    throw new Error(`PUBLIC_COLD_SCAN_UNKNOWN: the global pid enumeration is ${listing.kind}/${String(listing.code)}`)
+    throw new Error(`${errorCode}: the global pid enumeration is ${listing.kind}/${String(listing.code)}`)
   }
-  const entry = publicInstalledEntry('local-host.mjs')
+  const entry = publicInstalledEntry(role)
+  const expectedExe = obs.canonicalEntry(scene.installation.dshInvocation[0])
+  const baseline = readProcessStartFacts(process.pid).start
   const home = scene.installation.dshHome
   const uid = typeof process.getuid === 'function' ? process.getuid() : undefined
-  const nodeName = scene.installation.dshInvocation[0].split('/').at(-1)
-  const knownHostPids = new Set(publicHosts.map(host => host.pid))
   const pids = []
   for (const pid of listing.pids) {
     if (pid === process.pid) continue
     const light = obs.basic(pid)
     if (light.kind === 'gone') continue
     if (light.kind !== 'ok') {
-      throw new Error(`PUBLIC_COLD_SCAN_UNKNOWN: PID ${String(pid)} is unreadable (${light.code})`)
+      const start = readProcessStartFacts(pid)
+      if (start.kind === 'gone') continue
+      if (start.kind === 'alive' && startedBeforeBaseline(start.identity, baseline)) continue
+      throw new Error(`${errorCode}: PID ${String(pid)} is unreadable (${formatUnknownProcessDiagnostic(light.code, light)})`)
     }
     if (uid !== undefined && light.uid !== uid) continue
-    // Linux comm is mutable and cannot prove a non-target executable. The
-    // qualified Darwin path keeps its existing advisory prefilter; Linux is
-    // classified by the actual detached leader + argv entry + capture below.
-    if (process.platform === 'darwin'
-      && !knownHostPids.has(pid)
-      && light.name !== nodeName
-      && light.name !== 'node') continue
-    // A non-group-leader cannot be the detached Host. The full group/session
-    // identity is needed only when the installed entry makes it a candidate.
-    if (light.pgid !== pid) continue
-    const argv = obs.argvEntry(pid)
-    if (argv.kind === 'gone') continue
-    const candidate = publicNamedEntryCandidate(argv, entry, 'local-host.mjs')
-    if (candidate === undefined) {
-      throw new Error(`PUBLIC_COLD_SCAN_UNKNOWN: PID ${String(pid)} argv is unreadable (${argv.code})`)
+    if (groupLeader && light.pgid !== pid) continue
+    if (startedBeforeBaseline(light, baseline)) continue
+    const decision = evaluatePublicGlobalCandidate({
+      executable: obs.executable(pid),
+      expectedExecutable: expectedExe,
+      readArgv: () => obs.argvEntry(pid),
+      entry,
+      role,
+    })
+    if (decision.kind === 'gone' || decision.kind === 'not-target') continue
+    if (decision.kind === 'unknown') {
+      throw new Error(`${errorCode}: PID ${String(pid)} argv is unreadable (${formatUnknownProcessDiagnostic(decision.argv?.code, { ...light, ...decision.argv })})`)
     }
-    if (!candidate) continue
-    const captured = obs.capture(pid, { entry, home, uid, requireEnv: true, groupLeader: true })
+    const captured = obs.capture(pid, { entry, home, uid, requireEnv: true, ...(groupLeader ? { groupLeader: true } : {}) })
     if (captured.kind === 'captured') {
-      pids.push({ pid, birth: captured.process.birth })
+      pids.push(role === 'local-client.mjs'
+        ? { pid, birth: captured.process.birth, entry: role }
+        : { pid, birth: captured.process.birth })
       continue
     }
     if (captured.kind === 'unknown') {
-      throw new Error(`PUBLIC_COLD_SCAN_UNKNOWN: PID ${String(pid)} did not admit (${captured.code})`)
+      throw new Error(`${errorCode}: PID ${String(pid)} did not admit (${formatUnknownProcessDiagnostic(captured.code, { ...light, ...captured })})`)
     }
   }
   return pids
 }
 
-/**
- * The current scope's real surface-Client observation. A surface Client holds
- * no qualification seat and is not a detached group leader, so it needs its
- * own exact installed-entry/private-home identity filter over the SAME public
- * process observer. An unreadable same-user candidate is unknown, never absent.
- */
+function livePublicHostPids() {
+  return scanLivePublicRolePids({ role: 'local-host.mjs', label: 'public global Host scan', errorCode: 'PUBLIC_COLD_SCAN_UNKNOWN', groupLeader: true })
+}
+
 function livePublicClientPids() {
-  const obs = requirePublicObservation('public global Client scan')
-  const listing = obs.allPids()
-  if (listing.kind !== 'ok') {
-    throw new Error(`PUBLIC_CLIENT_SCAN_UNKNOWN: the global pid enumeration is ${listing.kind}/${String(listing.code)}`)
-  }
-  const entry = publicInstalledEntry('local-client.mjs')
-  const home = scene.installation.dshHome
-  const uid = typeof process.getuid === 'function' ? process.getuid() : undefined
-  const pids = []
-  for (const pid of listing.pids) {
-    if (pid === process.pid) continue
-    const light = obs.basic(pid)
-    if (light.kind === 'gone') continue
-    if (light.kind !== 'ok') {
-      throw new Error(`PUBLIC_CLIENT_SCAN_UNKNOWN: PID ${String(pid)} is unreadable (${String(light.code)})`)
-    }
-    if (uid !== undefined && light.uid !== uid) continue
-    const argv = obs.argvEntry(pid)
-    if (argv.kind === 'gone') continue
-    const candidate = publicNamedEntryCandidate(argv, entry, 'local-client.mjs')
-    if (candidate === undefined) {
-      throw new Error(`PUBLIC_CLIENT_SCAN_UNKNOWN: PID ${String(pid)} argv is unreadable (${String(argv.code)})`)
-    }
-    if (!candidate) continue
-    const captured = obs.capture(pid, { entry, home, uid, requireEnv: true })
-    if (captured.kind === 'captured') {
-      pids.push({ pid, birth: captured.process.birth, entry: 'local-client.mjs' })
-      continue
-    }
-    if (captured.kind === 'unknown') {
-      throw new Error(`PUBLIC_CLIENT_SCAN_UNKNOWN: PID ${String(pid)} did not admit (${captured.code})`)
-    }
-  }
-  return pids
+  return scanLivePublicRolePids({ role: 'local-client.mjs', label: 'public global Client scan', errorCode: 'PUBLIC_CLIENT_SCAN_UNKNOWN', groupLeader: false })
 }
 
 /** The real profile-scoped admin seat descriptor (same primitives as the product). */
@@ -13882,7 +13512,7 @@ async function waitForNativeReuseSurfaceOrExit(handle, label, surface, timeoutMs
       if (frame.includes('Choose workspace') || frame.includes('Sessions')) {
         return { kind: 'surface', surface: { marker: 'workspace', typed: false, cleared: true, frame } }
       }
-    } else if (publicComposerVisible(frame) || publicOnboardingVisible(handle, frame)) {
+    } else if (publicComposerVisible(frame)) {
       return { kind: 'surface', surface: await waitForPublicUsableSurface(handle, `${label} reused native surface`) }
     }
     if (Date.now() - started >= timeoutMs) {
@@ -13942,7 +13572,6 @@ async function startPublicLaunch(message, pair) {
     profile: alias ?? profile,
     alias: alias ?? null,
     aliasPath: undefined,
-    initialSurface: surface,
     backend: backend ?? null,
     sequence,
     launchedDir: launchDir,
@@ -14020,9 +13649,9 @@ async function startPublicLaunch(message, pair) {
       throw new Error('INPUT_UNQUALIFIED: START_PUBLIC_DAEMON replayCommand must be a string array')
     }
     const captured = message.replayCommand
-    const expected = ['env', 'DSH_PI_TUI_BACKEND=daemon', 'dsh', '--profile', profileName, '--session']
-    if (captured.length !== 7 || expected.some((value, index) => captured[index] !== value)
-      || typeof captured[6] !== 'string' || captured[6] === '') {
+    const expected = ['dsh', '--profile', profileName, '--session']
+    if (captured.length !== 5 || expected.some((value, index) => captured[index] !== value)
+      || typeof captured[4] !== 'string' || captured[4] === '') {
       throw new Error(`INPUT_UNQUALIFIED: the captured Herdr resume argv is not the declared public shape: ${JSON.stringify(captured)}`)
     }
     const binDir = join(launchDir, 'bin')
@@ -14030,8 +13659,8 @@ async function startPublicLaunch(message, pair) {
     writeFileSync(join(binDir, 'dsh'), `#!/bin/sh
 exec ${JSON.stringify(scene.installation.dshInvocation[0])} ${JSON.stringify(scene.installation.dshInvocation[1])} "$@"
 `, { mode: 0o700 })
-    program = 'env'
-    argv = captured
+    program = join(binDir, 'dsh')
+    argv = captured.slice(1)
     aliasPath = aliasPath ?? join(scene.installation.dshHome, 'profiles', profileName)
   } else {
     const built = publicCliArgs(message, profileName)
@@ -14039,7 +13668,7 @@ exec ${JSON.stringify(scene.installation.dshInvocation[0])} ${JSON.stringify(sce
     argv = [...scene.installation.dshInvocation.slice(1), ...built.argv]
   }
   const pathEnv = pathEnvironment === 'host'
-    ? (backend === 'direct' ? nativeProcessWorkload.directEnvironment : nativeProcessWorkload.detachedEnvironment)
+    ? nativeProcessWorkload.detachedEnvironment
     : pathEnvironment === 'peer'
       ? nativeProcessWorkload.peerClientEnvironment
       : {}
@@ -14129,7 +13758,7 @@ exec ${JSON.stringify(scene.installation.dshInvocation[0])} ${JSON.stringify(sce
     handle.shellIdentity = captureShellIdentity(handle.shellPid, `${label} public shell`)
     handle.shellTty = capturePublicShellTty(handle.shellPid, `${label} public shell`)
     syncPublicLaunchReceipt({ phase: 'PUBLIC_DAEMON_OPENED' })
-    if (handle.backend === 'wire-local' || handle.backend === '') {
+    if (handle.backend === 'direct' || handle.backend === 'wire-local' || handle.backend === '') {
       const exit = await waitForTerminalExit(handle.terminal, `${label} illegal backend`, 60_000)
       return finishPublicRefusal(handle, {
         exit,
@@ -14189,38 +13818,15 @@ exec ${JSON.stringify(scene.installation.dshInvocation[0])} ${JSON.stringify(sce
       cliBirth: handle.cli.birth,
     })
     writeReceipt({})
-    if (handle.backend === 'direct') {
-      handle.surfaceProbe = surface === 'workspace'
-        ? await waitForPublicWorkspaceSurface(handle, `${label} direct workspace surface`)
-        : await waitForPublicUsableSurface(handle, `${label} direct surface`)
-      handle.readyAt = now()
-      syncPublicLaunchReceipt({ phase: 'PUBLIC_DAEMON_READY' })
-      return publicLaunchReturnFacts(handle)
-    }
-    let clientOutcome
-    if (handle.backend === null) {
-      const kind = await waitForPublicProfileBackendKind(handle, label)
-      if (kind.kind === 'exit') return finishPublicRefusal(handle, kind)
-      if (kind.kind === 'direct') {
-        handle.surfaceProbe = surface === 'workspace'
-          ? await waitForPublicWorkspaceSurface(handle, `${label} persisted-direct workspace surface`)
-          : await waitForPublicUsableSurface(handle, `${label} persisted-direct surface`)
-        handle.readyAt = now()
-        syncPublicLaunchReceipt({ phase: 'PUBLIC_DAEMON_READY' })
-        return publicLaunchReturnFacts(handle)
-      }
-      clientOutcome = { kind: 'process', process: kind.client }
-    } else {
-      clientOutcome = await waitForPublicProcessOrExit(handle, handle.cli.pid,
-        'local-client.mjs', `${label} public Client`, 120_000, {
-          expectedEntry: publicInstalledEntry('local-client.mjs'),
-          receiptEntry: 'local-client.mjs',
-          profile: handle.profile,
-          parentPid: handle.cli.pid,
-          parentBirth: handle.cli.birth,
-          tty: { kind: 'foreground', shell: handle.shellTty },
-        })
-    }
+    const clientOutcome = await waitForPublicProcessOrExit(handle, handle.cli.pid,
+      'local-client.mjs', `${label} public Client`, 120_000, {
+        expectedEntry: publicInstalledEntry('local-client.mjs'),
+        receiptEntry: 'local-client.mjs',
+        profile: handle.profile,
+        parentPid: handle.cli.pid,
+        parentBirth: handle.cli.birth,
+        tty: { kind: 'foreground', shell: handle.shellTty },
+      })
     if (clientOutcome.kind === 'exit') return finishPublicRefusal(handle, clientOutcome)
     handle.client = clientOutcome.process
     if (handle.client.ppid !== handle.cli.pid || handle.client.parentBirth !== handle.cli.birth) {
@@ -14967,8 +14573,7 @@ function prepareHostDefaultEnvironmentWorkload(root, installation) {
   const hostHome = join(root, 'pr1-host-home')
   const clientHomeB = join(root, 'pr1-client-home-b')
   const hostWorkRoot = join(root, 'pr1-host-work')
-  const directWorkRoot = join(root, 'pr1-direct-work')
-  for (const dir of [hostHome, clientHomeB, hostWorkRoot, directWorkRoot]) {
+  for (const dir of [hostHome, clientHomeB, hostWorkRoot]) {
     mkdirSync(dir, { recursive: true, mode: 0o700 })
     chmodSync(dir, 0o700)
   }
@@ -14982,7 +14587,6 @@ function prepareHostDefaultEnvironmentWorkload(root, installation) {
     C1_WORK_ROOT: hostWorkRoot,
     PR1_API_KEY: sentinel,
   }
-  const directEnvironment = { ...detachedEnvironment, C1_WORK_ROOT: directWorkRoot }
   const peerClientEnvironment = { HOME: clientHomeB, PATH: `${probes.clientOnlyBin}:/usr/bin:/bin` }
   // Every tool override is pinned at the run-owned service boundary, so a
   // manager environment cannot change which candidate this Scene exercises.
@@ -15000,12 +14604,10 @@ function prepareHostDefaultEnvironmentWorkload(root, installation) {
     hostHome,
     clientHomeB,
     hostWorkRoot,
-    directWorkRoot,
     explicitBin: probes.explicitBin,
     clientOnlyBin: probes.clientOnlyBin,
     rawEnvironment,
     detachedEnvironment,
-    directEnvironment,
     peerClientEnvironment,
     managedEnvironment,
     markers: {
@@ -17454,7 +17056,7 @@ const HOST_ATTEMPT_MODES = new Set([
   'seat-race',
   'seat-conflict',
   'host-runtime-disabled',
-  'tui-row-enabled',
+  'forbidden-ui-row-inserted',
   'connection-disabled',
   'host-runtime-absent',
   'host-bootstrap-absent',
@@ -17507,7 +17109,7 @@ const ENTRY_SIGNALS = new Set(['SIGTERM', 'SIGINT', 'SIGKILL'])
 
 const HOST_ATTEMPT_PATCHES = new Map([
   ['host-runtime-disabled', '- id: split-host-pi-tui-runtime\n  disabled: true\n'],
-  ['tui-row-enabled', '- id: tui-app\n  disabled: false\n'],
+  ['forbidden-ui-row-inserted', "- insert:\n    - id: pi-tui-extension-host\n      name: '@xmoon76/dsh-pi-tui/extensions'\n"],
   ['connection-disabled', '- id: split-host-connection\n  disabled: true\n'],
 ])
 
@@ -17684,8 +17286,8 @@ function entryStderrMarkers(handle) {
   return {
     loaderImportFailed: /split-host-pi-tui-runtime \(@xmoon76\/dsh-pi-tui\/host-runtime\): failed to import/u.test(text),
     moduleNotFound: /ERR_MODULE_NOT_FOUND/u.test(text),
-    requiredTuiSurfaceMissing: /required TUI surface did not mount/u.test(text)
-      || /required TUI surface did not mount/u.test(handle.outputText ?? ''),
+    interactiveTtyRequired: /requires an interactive terminal/u.test(text)
+      || /requires an interactive terminal/u.test(handle.outputText ?? ''),
   }
 }
 
@@ -18882,8 +18484,8 @@ async function validateHostAttemptTerminal(handle, exit) {
   const errorText = String(failure.error ?? '')
   if (mode === 'host-runtime-disabled') {
     expect(/expected exactly one active piTuiHostRuntimeConfig owner row, found 0/u.test(errorText), 'the real product failure did not match its declared startup class')
-  } else if (mode === 'tui-row-enabled') {
-    expect(/forbidden TUI\/Client-UI rows are (?:active|not disabled): tui-app/u.test(errorText), 'the real product failure did not match its declared startup class')
+  } else if (mode === 'forbidden-ui-row-inserted') {
+    expect(/forbidden TUI\/Client-UI rows are (?:active|not disabled): pi-tui-extension-host/u.test(errorText), 'the real product failure did not match its declared startup class')
   } else if (mode === 'connection-disabled') {
     expect(/connection owner row, found 0/u.test(errorText), 'the real product failure did not match its declared startup class')
   } else if (mode === 'host-runtime-absent') {
@@ -19259,7 +18861,7 @@ async function handleWaitEntryRecord(message) {
   return record
 }
 
-const BOOTSTRAP_CLI_MODES = new Set(['inherited-host-role', 'direct-help', 'daemon-launcher-missing'])
+const BOOTSTRAP_CLI_MODES = new Set(['inherited-host-role', 'public-help', 'daemon-launcher-missing'])
 const IDENTITY_WITNESS_KINDS = new Set(['live-non-host', 'linux-zombie'])
 
 /** Mutation admission: no live Client/helper/fallback may consume the target. */
@@ -19523,21 +19125,16 @@ async function handleRunBootstrapCli(message) {
       throw codedInputError('INPUT_BOOTSTRAP_CLI_MODE', 'RUN_BOOTSTRAP_CLI inherited-host-role is not available in an independent daemon Scene')
     }
     await assertNoLiveMutationConsumers({ allowStableHost: false, label: 'RUN_BOOTSTRAP_CLI inherited-host-role' })
-    response = await withBootstrapCliPatch(Buffer.from('- id: tui-app\n  disabled: true\n'), 'bootstrap CLI patch write', async () => {
-      // The missing tui-app surface is a Direct-specific admission negative control.
-      const env = { ...installation.env, DSH_PI_TUI_ROLE: 'host', DSH_PI_TUI_BACKEND: 'direct' }
-      delete env.DSH_PI_TUI_HOST_ENTRY
-      const handle = await runTrackedOnce(installation.dshInvocation, ['--profile', 'pi-tui'],
-        installation.profileDir, env, 'installed regular CLI with an inherited Host role', 180_000)
-      const markers = entryStderrMarkers(handle)
-      if (handle.terminal.exit.code === 0) {
-        throw new Error('RUN_BOOTSTRAP_CLI: an inherited DSH_PI_TUI_ROLE=host must not turn a missing TUI into success')
-      }
-      if (!markers.requiredTuiSurfaceMissing) {
-        throw new Error('RUN_BOOTSTRAP_CLI: the real CLI never reported the missing required TUI surface')
-      }
-      return { mode, entryId: handle.entryId, exit: handle.terminal.exit, markers }
-    })
+    const env = { ...installation.env, DSH_PI_TUI_ROLE: 'host' }
+    delete env.DSH_PI_TUI_HOST_ENTRY
+    delete env.DSH_PI_TUI_BACKEND
+    const handle = await runTrackedOnce(installation.dshInvocation, ['--profile', 'pi-tui'],
+      installation.profileDir, env, 'installed regular CLI with an inherited Host role', 180_000)
+    const markers = entryStderrMarkers(handle)
+    if (handle.terminal.exit.code === 0 || handle.terminal.exit.signal !== null || !markers.interactiveTtyRequired) {
+      throw new Error('RUN_BOOTSTRAP_CLI: inherited Host role did not preserve the regular CLI TTY refusal')
+    }
+    response = { mode, entryId: handle.entryId, exit: handle.terminal.exit, markers }
   } else if (mode === 'daemon-launcher-missing') {
     if (independentDaemonSceneMode === undefined) {
       throw codedInputError('INPUT_BOOTSTRAP_CLI_MODE', 'RUN_BOOTSTRAP_CLI daemon-launcher-missing requires an independentDaemon Scene')
@@ -19576,9 +19173,9 @@ async function handleRunBootstrapCli(message) {
       throw codedInputError('INPUT_BOOTSTRAP_CLI_MODE', `RUN_BOOTSTRAP_CLI ${mode} is not available in an independent daemon Scene`)
     }
     const handle = await runTrackedOnce(installation.dshInvocation, ['--profile', 'pi-tui', '--help'],
-      installation.profileDir, installation.env, 'installed Direct help', 180_000)
+      installation.profileDir, installation.env, 'installed public help', 180_000)
     if (handle.terminal.exit.code !== 0 || handle.terminal.exit.signal !== null) {
-      throw new Error(`RUN_BOOTSTRAP_CLI: the Direct --help positive exited ${JSON.stringify(handle.terminal.exit)}`)
+      throw new Error(`RUN_BOOTSTRAP_CLI: the public --help positive exited ${JSON.stringify(handle.terminal.exit)}`)
     }
     response = { mode, entryId: handle.entryId, exit: handle.terminal.exit, markers: handle.terminal.markers }
   }
@@ -20503,11 +20100,6 @@ async function dispatch(message) {
       }
       case 'CLOSE_PROCESS_CLIENT': {
         const payload = await handleCloseProcessClient(message)
-        if (requestId !== undefined) reply(requestId, payload)
-        break
-      }
-      case 'OBSERVE_UI_STOPPED_HOST': {
-        const payload = await handleObserveUiStoppedHost(message)
         if (requestId !== undefined) reply(requestId, payload)
         break
       }

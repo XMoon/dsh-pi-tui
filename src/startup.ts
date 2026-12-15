@@ -7,12 +7,10 @@
  */
 
 import { Command } from 'commander'
-import { closeSync, mkdirSync, openSync, readFileSync, realpathSync, writeSync } from 'node:fs'
-import { homedir } from 'node:os'
+import { readFileSync, realpathSync } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import { parseCmdline } from '@deepseek-ai/dsh-cmdline'
-import z from '@deepseek-ai/schemastery'
 import compatMatrix from './dsh-compat-matrix.json' with { type: 'json' }
 
 // ── Inline version helpers (startup must stay a ZERO-DEPENDENCY island) ────
@@ -269,17 +267,6 @@ function shellQuoteProfileFor(profile: string, platform: NodeJS.Platform): strin
   return `'${profile.replace(/['\u2018\u2019\u201a\u201b]/gu, character => character + character)}'`
 }
 
-/** The one re-run hint for a failed daemon launch: Windows gets the
- *  PowerShell-equivalent environment form; POSIX keeps the assignment form.
- *  `startup.ts` stays dependency-free, so this tiny hint is local rather than
- *  imported from the launcher module. */
-function backendRerunHint(profile: string, backend: PublicBackend): string {
-  const profileArg = shellQuoteProfileFor(profile, process.platform)
-  return process.platform === 'win32'
-    ? `$env:DSH_PI_TUI_BACKEND='${backend}'; dsh --profile ${profileArg}`
-    : `DSH_PI_TUI_BACKEND=${backend} dsh --profile ${profileArg}`
-}
-
 /** The actionable compatibility notice printed when the installed harness
  * falls in an incompatible range. `entry` MUST be the entry
  * {@link harnessCompatEntryFor} matched for `installed`. The notice is
@@ -331,7 +318,6 @@ export type CliSessionLaunchIntent =
 
 /** What the runner row reads from {@link TUI_STARTUP_SERVICE}. */
 export interface TuiStartupValues {
-  backendSource?: 'env' | 'profile'
   /** The EXACT Session identity of the internal split-Client channel. The
    *  public `--session` grammar never fills this field: production CLI
    *  launches carry {@link sessionLaunch} instead. */
@@ -344,35 +330,18 @@ export interface TuiStartupValues {
   /** True ONLY for a real Client reexec child restoring the confirmed exact
    *  Session through the private handoff transfer. */
   handoffRestore?: true
-  /**
-   * Mark the TUI required surface as mounted. `src/index.ts` calls this once
-   * its synchronous initialization succeeded and its async startup root is
-   * established. The readiness handshake registered by this row exits nonzero
-   * when the launcher commits readiness without it: 0.1.6 app-boot treats a
-   * failed `tui-app` row as an OPTIONAL plugin failure, so without this the
-   * explicitly requested TUI could report a successful startup that never
-   * mounted. Optional so structural test providers can omit it.
-   */
-  markSurfaceMounted?(): void | Promise<boolean>
 }
 
 /**
- * Service provided when the invocation selects the local daemon backend
- * (M6-2A). The daemon-launcher row injects it, launches exactly one foreground
- * Client OS process, and waits for its real exit.
+ * Service provided for the local daemon interactive TUI and management CLI.
+ * The daemon-launcher row injects it, spawns the foreground Client OS process
+ * (or runs the requested headless management verb), and waits for its exit.
  */
 export const TUI_DAEMON_STARTUP_SERVICE = 'tuiDaemonStartup'
 
-/**
- * The ONE public backend selector (M6-2A). `direct` keeps the in-process TUI
- * of earlier releases; `daemon` launches one foreground Client against a local
- * Host. The value is chosen per cold launch from the environment override or
- * the persisted Profile Config — never a CLI flag and never a hot switch.
- */
-export type PublicBackend = 'direct' | 'daemon'
-
-/** The environment variable that overrides the persisted Profile backend for
- *  one cold launch. It is never written back to the Profile. */
+/** Legacy backend selector environment variable: only `"daemon"` is still
+ *  accepted for legacy resume-command compatibility; `"direct"` and any other
+ *  value fail closed before starting a Host or Client. */
 const BACKEND_ENV = 'DSH_PI_TUI_BACKEND'
 
 /** The public daemon management verbs (M6-2C). */
@@ -401,13 +370,6 @@ export interface TuiDaemonClientStartup {
   readonly sessionLaunch?: CliSessionLaunchIntent
   /** `--preset`, the agent preset a fresh session starts on. */
   readonly presetId?: string
-  /**
-   * The read-only public-backend choice for THIS launch: its value and whether
-   * the environment overrode the Profile. Carried to the Client so its Settings
-   * row can show the real "environment override" source WITHOUT depending on the
-   * deliberately-cleared `DSH_PI_TUI_BACKEND` (and never persisted).
-   */
-  readonly backendSource?: { readonly value: PublicBackend; readonly source: 'env' | 'profile' }
   /**
    * Mark the daemon Coordinator (the launcher row) as mounted. The readiness
    * handshake the daemon branch registers exits nonzero when readiness commits
@@ -472,30 +434,9 @@ export type TuiDaemonStartupValues =
   | TuiAcpControlStartup
   | TuiAcpStdioStartup
 
-/**
- * The row's Profile Config: the persisted backend selector. `.volatile()`
- * projects the field into the official Settings form and keeps it live-editable
- * (M6-2A writes it through the official revision-checked settings mutation); the
- * selector reads it back via `config.backend.get()` at cold launch. The value is
- * a plain string on purpose: an out-of-band illegal value then fails closed in
- * THIS row with an explicit reason, instead of a Loader schema rejection that
- * would also block an explicit environment override.
- */
-export interface Config {
-  readonly backend: { readonly get: () => string }
-}
-function defaultBackend(): PublicBackend {
-  return process.platform === 'linux' || process.platform === 'darwin' || process.platform === 'win32'
-    ? 'daemon' : 'direct'
-}
-export const Config: z<Config> = z.object({
-  backend: z.string().default(defaultBackend()).volatile(),
-  onboarding: z.string().default('pending').volatile(),
-}) as unknown as z<Config>
-
-/** A fail-closed backend-decision error: a stable code plus an actionable line.
+/** A fail-closed startup decision error: a stable code plus an actionable line.
  *  It is delivered on stderr and exits nonzero before any startup side effect. */
-interface BackendDecisionError {
+interface StartupDecisionError {
   readonly kind: 'error'
   readonly code: string
   readonly message: string
@@ -506,71 +447,53 @@ interface BackendDecisionError {
  *  interactive TTY; any other OS or a non-interactive launch must fail closed
  *  with a reason. The Host process itself is not launched here; the supported
  *  Windows filesystem/account domain is enforced by the existing scope. */
-function daemonPrerequisiteError(): BackendDecisionError | undefined {
+function daemonPrerequisiteError(): StartupDecisionError | undefined {
   if (process.platform !== 'linux' && process.platform !== 'darwin' && process.platform !== 'win32') {
     return {
       kind: 'error',
       code: 'unsupported-platform',
-      message: `the daemon backend is only supported on Linux, macOS and Windows (this is ${process.platform})`,
+      message: `dsh-pi-tui is only supported on Linux, macOS and Windows (this is ${process.platform})`,
     }
   }
   if (process.stdin.isTTY !== true || process.stdout.isTTY !== true) {
     return {
       kind: 'error',
       code: 'no-interactive-tty',
-      message: 'the daemon backend requires an interactive terminal: both stdin and stdout must be a TTY (input and output terminal capabilities are checked separately)',
+      message: 'dsh-pi-tui requires an interactive terminal: both stdin and stdout must be a TTY (input and output terminal capabilities are checked separately)',
     }
   }
   return undefined
 }
 
-/** Read the persisted Profile backend. An absent config (a structural test
- *  provider mounting the row without the Loader schema) resolves to the schema
- *  platform default. */
-function profileBackendOf(config: Config | undefined): string {
-  const ref = config?.backend
-  if (ref === undefined || typeof ref.get !== 'function') return defaultBackend()
-  return ref.get()
-}
-
 /**
- * The ONE frozen public-backend decision for a cold launch.
+ * Validate the interactive launch prerequisites and the retired
+ * `DSH_PI_TUI_BACKEND` environment variable.
  *
- * Precedence is fixed (plan §5): `DSH_PI_TUI_BACKEND` > Profile backend >
- * platform default. An empty or unknown environment value is an illegal input, never
- * "unset" and never a Direct fallback. An illegal Profile value fails closed
- * unless an explicit valid environment value overrides it for this launch.
+ * - unset or `"daemon"`: proceed on the sole Daemon path (after platform/TTY checks).
+ * - `"direct"`: fail closed — Direct has been retired.
+ * - empty or any other value: fail closed — remove the obsolete env var.
  */
-function resolveBackendDecision(config: Config | undefined): { kind: 'ok'; backend: PublicBackend; source: 'env' | 'profile' } | BackendDecisionError {
+function resolveDaemonStartupDecision(): { kind: 'ok' } | StartupDecisionError {
   const envRaw = process.env[BACKEND_ENV]
   if (envRaw !== undefined) {
-    if (envRaw === 'direct' || envRaw === 'daemon') {
-      if (envRaw === 'daemon') {
-        const error = daemonPrerequisiteError()
-        if (error !== undefined) return error
+    if (envRaw === 'direct') {
+      return {
+        kind: 'error',
+        code: 'retired-backend',
+        message: `${BACKEND_ENV}=direct is no longer supported because the Direct backend has been retired; unset ${BACKEND_ENV} to run dsh-pi-tui`,
       }
-      return { kind: 'ok', backend: envRaw, source: 'env' }
     }
-    // Empty string or any other value is an illegal input, not "unset".
-    return {
-      kind: 'error',
-      code: 'invalid-backend',
-      message: `${BACKEND_ENV} must be "direct" or "daemon" (got ${JSON.stringify(envRaw)})`,
+    if (envRaw !== 'daemon') {
+      return {
+        kind: 'error',
+        code: 'invalid-backend',
+        message: `${BACKEND_ENV} is deprecated and only accepts "daemon" for legacy compatibility (got ${JSON.stringify(envRaw)}); unset ${BACKEND_ENV}`,
+      }
     }
   }
-  const profileRaw = profileBackendOf(config)
-  if (profileRaw === 'direct' || profileRaw === 'daemon') {
-    if (profileRaw === 'daemon') {
-      const error = daemonPrerequisiteError()
-      if (error !== undefined) return error
-    }
-    return { kind: 'ok', backend: profileRaw, source: 'profile' }
-  }
-  return {
-    kind: 'error',
-    code: 'invalid-backend',
-    message: `the tui-startup Profile backend must be "direct" or "daemon" (got ${JSON.stringify(profileRaw)})`,
-  }
+  const error = daemonPrerequisiteError()
+  if (error !== undefined) return error
+  return { kind: 'ok' }
 }
 
 /** The actionable error for a committed daemon startup whose Coordinator never
@@ -579,23 +502,9 @@ function resolveBackendDecision(config: Config | undefined): { kind: 'ok'; backe
  *  explicitly requested launch owns the verdict. */
 function coordinatorNotMountedMessage(profile: string): string {
   return [
-    `dsh-pi-tui ${bundleVersionLabel(CURRENT_DSH_REQUIREMENT.since)} was invoked for the daemon backend, but the daemon launcher row did not mount.`,
+    `dsh-pi-tui ${bundleVersionLabel(CURRENT_DSH_REQUIREMENT.since)} could not start because the daemon launcher row did not mount.`,
     'The pi-tui-daemon-launcher row failed to import/apply or stayed pending on tuiDaemonStartup (see the loader warnings above); DSH app-boot treats that as an optional plugin failure.',
-    `This installation cannot start the daemon TUI; reinstall the profile or fix its composition, then re-run: ${backendRerunHint(profile, 'daemon')}`,
-  ].join('\n')
-}
-
-/**
- * The actionable error for a committed startup whose TUI surface never
- * mounted. The launcher proved the tree booted, but this Profile asked for
- * this surface, so the outcome is an error rather than an optional plugin
- * warning.
- */
-function surfaceNotMountedMessage(profile: string): string {
-  return [
-    `dsh-pi-tui ${bundleVersionLabel(CURRENT_DSH_REQUIREMENT.since)} was invoked with --profile ${shellQuoteProfile(profile)}, but the required TUI surface did not mount.`,
-    'The tui-app row failed to import/apply or stayed pending on a dependency (see the loader warnings above); DSH app-boot treats that as an optional plugin failure.',
-    `This installation cannot run the terminal UI; reinstall the profile or fix its composition, then re-run: dsh --profile ${shellQuoteProfile(profile)}`,
+    `This installation cannot start the terminal UI; reinstall the profile or fix its composition, then re-run: dsh --profile ${shellQuoteProfileFor(profile, process.platform)}`,
   ].join('\n')
 }
 
@@ -779,187 +688,29 @@ Examples:
   return program
 }
 
-// ── TEMPORARY: official DSH model-listing console output ────────────────
-//
-// TEMPORARY DSH UPSTREAM WORKAROUND (dsh-v0.2.2-rc.1).
-// The official llm-deepseek-account and llm-deepseek-api-key model-listing
-// providers send routine catalog diagnostics through console.error/console.warn,
-// which corrupts the interactive TUI. The INTERACTIVE Direct runner no longer
-// installs this hook: its runtime diagnostic scope captures every
-// console.warn/error into the direct role log. This exact two-argument tag
-// special case therefore survives ONLY for a non-TTY fd 2 (a legitimate
-// redirect), where no interactive scope protects the terminal. Route only these
-// tagged messages to a file.
-// REMOVE this interception after the upstream DSH release routes model-listing
-// diagnostics through a non-terminal log sink; verify both providers first.
-// Source: packages/llm/llm-deepseek/src/host.ts:createModelListingCache.
-
-/** The two official provider tags whose model-listing diagnostics leave the
- * terminal. The tag is the provider plugin name in brackets, exactly as
- * `createModelListingCache` builds it from its `owner` argument. */
-const MODEL_LISTING_TAGS: readonly string[] = [
-  '[llm-deepseek-account]',
-  '[llm-deepseek-api-key]',
-]
-
-/** One live model-listing log sink. `active` turns false when its last owner
- * unloads, so a wrapper still held by another owner's later wrapper passes
- * through instead of reopening a log this workaround no longer owns. */
-interface ModelListingLog {
-  /** Resolved once, when the first owner installs the interception. */
-  logPath: string
-  fileHandle?: number
-  fileDisabled: boolean
-  active: boolean
-}
-
-/**
- * The process-wide interception. The workaround is a process-global resource:
- * a row can be RE-APPLIED before its previous fiber unloads (HMR), so
- * overlapping installs share ONE console chain and ONE log file instead of
- * nesting wrappers. The log path is resolved once because it is process-scoped
- * (`<pid>` plus `$DSH_HOME`).
- */
-let modelListingLog: ModelListingLog | undefined
-let modelListingLogOwners = 0
-let restoreModelListingConsole: (() => void) | undefined
-
-/** Append one diagnostic line to the workaround's log, reporting whether the
- * write succeeded. A failure disables the file sink for the rest of the
- * process and lets the caller fall back to the original console. */
-function appendModelListingLine(log: ModelListingLog, tag: string, message: string): boolean {
-  if (log.fileDisabled) return false
-  if (log.fileHandle === undefined) {
-    try {
-      mkdirSync(dirname(log.logPath), { recursive: true })
-      log.fileHandle = openSync(log.logPath, 'a', 0o600)
-    } catch {
-      log.fileDisabled = true
-      return false
-    }
-  }
-  try {
-    writeSync(log.fileHandle, `${new Date().toISOString()} ${tag} ${message}\n`)
-    return true
-  } catch {
-    log.fileDisabled = true
-    return false
-  }
-}
-
-/** Replace `console.error`/`console.warn` with the diverting wrappers for one
- * log sink and return the disposer that restores them. Only the verified
- * `(tag, message)` shape of the two official provider tags is diverted; every
- * other call is handed back to the method captured here. */
-function interceptModelListingConsole(log: ModelListingLog): () => void {
-  const intercept = (original: (...args: unknown[]) => void): (...args: unknown[]) => void => {
-    return (...args: unknown[]): void => {
-      const [tag, message] = args
-      if (log.active && args.length === 2 && typeof tag === 'string' && MODEL_LISTING_TAGS.includes(tag) && typeof message === 'string') {
-        if (appendModelListingLine(log, tag, message)) return
-      }
-      original.apply(console, args)
-    }
-  }
-
-  const originalError = console.error as (...args: unknown[]) => void
-  const originalWarn = console.warn as (...args: unknown[]) => void
-  const errorWrapper = intercept(originalError)
-  const warnWrapper = intercept(originalWarn)
-  console.error = errorWrapper
-  console.warn = warnWrapper
-
-  return () => {
-    // Restore only the methods this handler still owns: a later wrapper
-    // installed by another owner must survive this row's unload.
-    if (console.error === errorWrapper) console.error = originalError
-    if (console.warn === warnWrapper) console.warn = originalWarn
-    if (log.fileHandle !== undefined) {
-      try {
-        closeSync(log.fileHandle)
-      } catch {
-        // A closed descriptor is not a failure.
-      }
-      log.fileHandle = undefined
-    }
-  }
-}
-
-/**
- * Route the two official providers' model-listing diagnostics to a file
- * instead of the interactive terminal.
- *
- * The interception is deliberately narrow: only a `console.error`/`console.warn`
- * call with exactly two arguments — one of the two provider tags and a string
- * message — is diverted. Every other call is handed back to the original
- * method untouched.
- *
- * The log file is opened lazily (only when the first matching line arrives),
- * so a plain `--help` run or a session that never lists models leaves no
- * empty file behind. A write failure falls back to the original console
- * output: a broken diagnostics directory must never keep the TUI from
- * starting, and the diagnostic must never disappear silently.
- *
- * @returns the disposer that releases this owner; the console methods are
- * restored when the LAST owner unloads.
- */
-function installModelListingLogInterceptor(): () => void {
-  if (modelListingLogOwners === 0) {
-    const log: ModelListingLog = {
-      logPath: join(
-        process.env.DSH_HOME !== undefined && process.env.DSH_HOME !== ''
-          ? process.env.DSH_HOME
-          : join(homedir(), '.dsh'),
-        'logs',
-        'pi-tui-runtime',
-        'direct',
-        `dsh-model-listing-${process.pid}.log`,
-      ),
-      fileDisabled: false,
-      active: true,
-    }
-    modelListingLog = log
-    restoreModelListingConsole = interceptModelListingConsole(log)
-  }
-  modelListingLogOwners += 1
-  let released = false
-  return () => {
-    if (released) return
-    released = true
-    modelListingLogOwners -= 1
-    if (modelListingLogOwners > 0) return
-    const log = modelListingLog
-    modelListingLog = undefined
-    if (log !== undefined) log.active = false
-    const restore = restoreModelListingConsole
-    restoreModelListingConsole = undefined
-    restore?.()
-  }
-}
-
 /**
  * Parse and provide the TUI invocation as an ordinary Cordis service. The
  * command's action publishes the flags this invocation named; on `--help`
  * nothing is provided, so no TUI row mounts.
  * @param ctx - plugin context carrying the command line.
  */
-export function apply(ctx: Context, config?: Config): void {
+export function apply(ctx: Context): void {
   // OSC 7577 capability: the inherited/`.env` value has already been captured
   // by the official launch snapshot. Remove BOTH the protocol token and the
   // private supervisor handoff from the ambient environment as the FIRST
   // synchronous step, before any parse, publish or PiTUI child spawn. This is
   // the one early withdrawal that keeps Helpers (`$EDITOR`, footer, clipboard,
   // compgen, Herdr, URL opener, ...) from inheriting the capability. The
-  // snapshot is immutable and remains the Direct/daemon launcher's trusted
+  // snapshot is immutable and remains the daemon launcher's trusted
   // provenance source.
   delete process.env.OSC7577_TOKEN
   delete process.env.SPLIT_PROCESS_OSC7577_V1
   const program = tuiCommand(ctx)
   program.action(() => {
     // The CLI grammar is read and validated FIRST: a conflicting Session
-    // launch must fail before the model-listing interception, the
-    // compatibility notice, the readiness handshake, the startup service
-    // publication or any Host Session/Workspace side effect.
+    // launch must fail before the compatibility notice, the readiness
+    // handshake, the startup service publication or any Host Session/Workspace
+    // side effect.
     const options = program.opts<{ session?: string | boolean; continue?: boolean; preset?: string }>()
     if (options.continue === true && options.session !== undefined) {
       program.error('error: --session and --continue are mutually exclusive')
@@ -976,52 +727,18 @@ export function apply(ctx: Context, config?: Config): void {
         : typeof options.session === 'string' && options.session.trim() !== ''
           ? { kind: 'lookup', query: options.session.trim() }
           : { kind: 'browse', query: '' }
-    // The real M4-A0 Host-only process keeps the historical `tuiStartup` Host
-    // overlay path unchanged: it never consumes the public backend selector.
-    let backendSource: TuiStartupValues['backendSource']
+    // The real Host-only process keeps its `tuiStartup` Host overlay admission
+    // path unchanged: it never spawns a Client or enforces interactive TTY.
     if (!isHostOnlyRole()) {
-      // Resolve the ONE frozen public-backend decision BEFORE any side effect
-      // (no model-listing interception, no readiness handshake, no service
-      // publication, no Host Session/Workspace action). A fail-closed decision
-      // writes only a stable code plus an actionable line and exits nonzero.
-      const decision = resolveBackendDecision(config)
+      const decision = resolveDaemonStartupDecision()
       if (decision.kind === 'error') {
         process.stderr.write(`\ndsh-pi-tui: cannot start (${decision.code}): ${decision.message}\n\n`)
-        if (decision.code === 'unsupported-platform' || decision.code === 'no-interactive-tty') {
-          process.stderr.write(`To start Direct explicitly: ${backendRerunHint(runningProfileName(ctx), 'direct')}\n`)
-        }
         ctx.get('appExit')?.(1)
         return
       }
-      backendSource = decision.source
-      if (decision.backend === 'daemon') {
-        publishDaemonStartup(ctx, sessionLaunch, options.preset, { value: decision.backend, source: decision.source })
-        return
-      }
+      publishDaemonStartup(ctx, sessionLaunch, options.preset)
+      return
     }
-    // The model-listing interception is installed as early as the action
-    // allows: the provider's listing diagnostics arrive while the session
-    // connects, so the interception must be in place before this row
-    // publishes the startup service. `--help` never reaches the action, so
-    // the help path installs nothing. A Host-only process keeps its own
-    // standalone log behavior — the TUI must not change it.
-    //
-    // An INTERACTIVE Direct run (fd 2 is a real TTY) deliberately installs no
-    // hook: the real runner's diagnostic scope captures both providers and
-    // every other console.warn/error into the direct role log from the moment
-    // the runner starts. The narrow tag special case remains for a legitimate
-    // non-TTY redirect, where the runtime scope cannot protect a terminal.
-    if (!isHostOnlyRole() && process.stderr.isTTY !== true) {
-      ctx.effect(() => installModelListingLogInterceptor(), 'tui-startup model-listing log interception')
-    }
-    // Startup compatibility notice: an incompatible harness (see
-    // HARNESS_COMPAT) is outside this bundle's peer window, but this row must
-    // not make the loader's concurrent mount ordering part of the contract.
-    // Print the actionable upgrade/rollback guidance when we can prove the
-    // installed version, then let the normal incompatible import boundary (or
-    // the package peer contract) determine the actual nonzero outcome.
-    // `--help` never reaches the action; an unresolvable launcher version is
-    // let through because the notice cannot prove incompatibility.
     const installed = installedDshVersion()
     if (installed !== undefined) {
       const entry = harnessCompatEntryFor(installed)
@@ -1030,74 +747,9 @@ export function apply(ctx: Context, config?: Config): void {
         process.stderr.write(`\n${message}\n\n`)
       }
     }
-    // TUI-owned startup strictness. 0.1.6 app-boot fails fast only for the
-    // launcher's OWN required entry ids; every other inactive or failed entry
-    // is an OPTIONAL warning and healthy siblings continue. The user
-    // explicitly invoked `--profile pi-tui`, so the TUI owns the strictness
-    // for its OWN required surface: when readiness commits without the runner
-    // having mounted, print the actionable error and exit nonzero. `--help`
-    // never reaches this action, and a fatal launcher boot never calls
-    // `onReady`, so this cannot mask a real boot failure.
-    //
-    // The handshake judges ONE startup — the one this row registered it for.
-    // The launcher's readiness contract runs a listener registered AFTER
-    // readiness was committed SYNCHRONOUSLY, inside `onReady` itself, and a
-    // listener registered BEFORE the commit runs later, at commit time. That
-    // difference is the only signal this row has about whether it witnessed a
-    // startup at all.
-    //
-    // It matters at runtime: HMR's recomposition replaces this row when the
-    // linked bundle's files changed, and the replacement is applied long after
-    // the launcher committed readiness. The re-applied row therefore observed
-    // NO startup — it cannot judge the one that already happened — but the
-    // synchronous callback used to look exactly like a committed startup
-    // without a TUI, so it exited the running application. The re-applied row
-    // therefore delivers NO verdict: its readiness callback has already run
-    // by the time the row can act, and nothing re-arms it.
-    //
-    // The consequence is deliberate and bounded: a runtime replacement that
-    // never restores the TUI is NOT reported by this handshake. The launcher
-    // owns that outcome (DSH's HMR reports the failed replacement itself and
-    // the profile's own diagnostics carry it); this row only owns the verdict
-    // for a startup it witnessed, which is the cold start.
-    let surfaceMounted = false
-    const coldReady = Promise.withResolvers<boolean>()
-    const ready = ctx.get('appReady')
-    if (!isHostOnlyRole() && ready !== undefined) {
-      // The launcher's readiness contract, observed from inside this row:
-      // a listener registered BEFORE the commit runs LATER, so `onReady`
-      // returns before the callback fires; a listener registered AFTER the
-      // commit runs INSIDE `onReady`, so the callback has already fired by
-      // the time it returns. `registrationReturned` is therefore true exactly
-      // when the callback was DEFERRED — the only case in which this row
-      // witnessed a startup and may deliver a verdict about it.
-      let registrationReturned = false
-      const cancel = ready.onReady(() => {
-        // A callback that ran INSIDE `onReady` means the launcher committed
-        // readiness before this row existed. This row witnessed no startup
-        // and owns no startup verdict: the running application keeps running.
-        coldReady.resolve(registrationReturned && surfaceMounted)
-        if (!registrationReturned || surfaceMounted) return
-        process.stderr.write(`\n${surfaceNotMountedMessage(runningProfileName(ctx))}\n\n`)
-        ctx.get('appExit')?.(1)
-      })
-      registrationReturned = true
-      // The listener is owned by this row. The launcher clears its listener
-      // set when it commits readiness, so a listener that already ran cannot
-      // outlive the commit; this binding therefore covers the OTHER path —
-      // the row is unloaded BEFORE the commit, so the registration must be
-      // cancelled instead of judging a startup the row never witnessed.
-      ctx.effect(() => () => { cancel(); coldReady.resolve(false) }, 'tui-startup readiness handshake')
-    } else coldReady.resolve(false)
     ctx.provide(TUI_STARTUP_SERVICE, {
       ...(sessionLaunch !== undefined ? { sessionLaunch } : {}),
       ...(options.preset !== undefined ? { presetId: options.preset } : {}),
-      ...(backendSource !== undefined ? { backendSource } : {}),
-      markSurfaceMounted: () => {
-        if (surfaceMounted) return
-        surfaceMounted = true
-        return coldReady.promise
-      },
     } satisfies TuiStartupValues)
   })
   parseCmdline(ctx, program)
@@ -1193,13 +845,11 @@ function publishDaemonStartup(
   ctx: Context,
   sessionLaunch: CliSessionLaunchIntent | undefined,
   presetId: string | undefined,
-  backendSource: { value: PublicBackend; source: 'env' | 'profile' } | undefined,
 ): void {
   publishDaemonService(ctx, {
     kind: 'client',
     ...(sessionLaunch !== undefined ? { sessionLaunch } : {}),
     ...(presetId !== undefined ? { presetId } : {}),
-    ...(backendSource !== undefined ? { backendSource } : {}),
   })
 }
 

@@ -30,8 +30,10 @@
  * @module @xmoon76/dsh-pi-tui/client/history/memory-recall
  */
 
-import { INPUT_RECALL_LIMIT } from './recall-scope.ts'
 import type { HistoryBlankDirectoryRecallItem } from '../../runtime/history-search-dto.ts'
+
+/** Shared cap of the bounded input-recall candidate window. */
+export const INPUT_RECALL_LIMIT = 100
 
 /**
  * The exact recall scope of this Client root: the authenticated carrier

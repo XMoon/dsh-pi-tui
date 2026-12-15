@@ -18,15 +18,13 @@
  * always precede client-local echoes.
  *
  * The runner supplies the content text formatter, so this module stays
- * Host-free and transport-free while the single join rule remains shared by the
- * Direct production path and the experimental Remote path.
+ * Host-free and transport-free.
  * @module @xmoon76/dsh-pi-tui/app/surface/pending-presentation
  */
 
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
-import { pendingSubmissionsNotReplaced } from '../submission/pending-submission.ts'
+import { pendingSubmissionsNotReplaced, type SubmissionPresentationItem } from '../submission/presentation.ts'
 import type { QueueInboxMessage } from '../submission/pending-input.ts'
-import type { SubmissionPresentationItem } from '../submission/presentation.ts'
 import type { PendingInputItem, PendingInputSnapshot } from '../../runtime/pending-input-reader-port.ts'
 import { fileAttachmentSummary } from '../../domain/media/file-summary.ts'
 
@@ -224,10 +222,9 @@ function isTextOnlyContent(content: readonly unknown[]): boolean {
 }
 
 /**
- * Render one local echo's display text. The Direct ledger carries attachment
- * markers inside `text`; the official Remote pending submission does not, so
- * its structured attachments are appended here — an image-only echo must never
- * render as an empty row.
+ * Render one local echo's display text. The official Remote pending submission
+ * carries structured attachments, so they are appended here — an image-only
+ * echo must never render as an empty row.
  */
 function echoText(echo: SubmissionPresentationItem): string {
   if (echo.attachments.length === 0) return echo.text

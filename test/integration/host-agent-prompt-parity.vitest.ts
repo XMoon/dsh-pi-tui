@@ -24,25 +24,18 @@
 
 import assert from 'node:assert/strict'
 import { test } from 'vitest'
-import { Context } from '@deepseek-ai/cordis'
-import { installModelSelection } from '@deepseek-ai/dsh-agent'
+import type { Context } from '@deepseek-ai/cordis'
 import {
   LlmAdapter,
   createUserMessage,
   type GenerateOptions,
   type StreamChunk,
 } from '@deepseek-ai/dsh-llm'
-import {
-  mountAgentLoopTestDependencies,
-  mountAgentLoopTestHarness,
-} from '@deepseek-ai/dsh-agent-loop-testkit'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import type { PeerScope } from '@deepseek-ai/dsh-typert-protocol'
 import { createRemoteHostRuntime } from '../support/m3-inprocess/host-runtime.ts'
 import { createRemoteApplicationHostFixture } from '../support/remote-application-fixture.ts'
 import { testLifecycle, type TestLifecycle } from '../support/temp-lifecycle.ts'
-import { composeDirectAgent } from '../../src/app/direct/composition.ts'
-import { installTuiPromptTurnLatch } from '../../src/app/agent/turn-policy.ts'
 import {
   turnFocusText,
   turnGitAttributionText,
@@ -185,58 +178,8 @@ async function ackView(host: Context, peer: PeerScope, viewedSessionId: string, 
   assert.deepEqual(result, { kind: 'applied', revision: 1 }, 'the viewer presence must be Host-ACKed before the Turn')
 }
 
-/** The production Direct composition: the frozen latch + the shared sections. */
-async function directAgentOn(
-  ctx: Context,
-  states: {
-    progressUpdates: ProgressUpdatesState
-    responseStyle: ResponseStyleState
-    gitAttribution: GitAttributionState
-  },
-  view: { readonly focus: boolean },
-  sessionId: string,
-  options: { readonly origin?: 'subagent' } = {},
-): Promise<{ agent: { followup(message: unknown): unknown; whenIdle(): Promise<unknown>; ctx: Context; session: { id: string } }; dispose(): Promise<void> }> {
-  const composition = await composeDirectAgent(
-    ctx,
-    (agentCtx) => { installModelSelection(agentCtx) },
-    undefined,
-    { preset: view.focus ? 'focus' : 'full' },
-    undefined,
-    states.progressUpdates,
-    states.responseStyle,
-    states.gitAttribution,
-    {
-      // The runner's production shape: the local surface is the ONLY viewer;
-      // eligible = the committed main view is this Agent's Session, Focus =
-      // the current local display preset.
-      installTurnPolicy: (agentCtx, agent) => {
-        const latch = installTuiPromptTurnLatch(
-          { on: (event, listener, listenerOptions) => ctx.on(event, listener, listenerOptions) },
-          agent.session,
-          () => ({ eligible: true, focus: view.focus }),
-        )
-        agentCtx.effect(() => () => latch.dispose(), 'parity-direct-turn-latch')
-        return latch
-      },
-    },
-  )
-  const handle = await ctx.agents.create({
-    sessionId: SessionId(sessionId),
-    meta: { cwd: process.cwd(), ...(options.origin === undefined ? {} : { origin: options.origin }) },
-    setup: composition.setup,
-    agentOptions: { provider: PROVIDER, model: MODEL },
-  })
-  return {
-    agent: handle.agent as unknown as { followup(message: unknown): unknown; whenIdle(): Promise<unknown>; ctx: Context; session: { id: string } },
-    dispose: () => handle.dispose(),
-  }
-}
-
-test('Direct and Split Host carry the same four TUI sections in the model-facing prompt (Focus Turn)', async (t) => {
+test('Split Host carries the four TUI sections in the model-facing prompt (Focus Turn)', async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
-  // The SAME canonical preference values on both sides: Split reads the refs
-  // live per assembly, Direct receives their exact parsed states.
   const preferences = { progressUpdates: 'frequent', responseStyle: 'concise', gitAttribution: 'product-model' }
   const states = {
     progressUpdates: { mode: parseProgressUpdates(preferences.progressUpdates) },
@@ -247,32 +190,14 @@ test('Direct and Split Host carry the same four TUI sections in the model-facing
   const texts = expectedTexts(turn, states)
   assert.equal(texts.progress, '', 'Focus suppresses the progress text for exactly this Turn')
 
-  // Split side: a real Host row, a wire-ACKed Focus viewer, a real Turn.
   const split = await splitSide(life, 'parity-focus', preferences)
-  const splitSystemText = await (async () => {
+  try {
     const agent = await split.host.harness.create(SessionId('parity-focus-split'), { provider: PROVIDER, model: MODEL } as never, { cwd: split.host.anchorDir })
     await ackView(split.host.ctx, split.peer, 'parity-focus-split', 'focus')
-    return runTurn(agent as never, split.adapter)
-  })()
-
-  // Direct side: the production composition over its own Host-less context.
-  const directCtx = new Context()
-  let direct: Awaited<ReturnType<typeof directAgentOn>> | undefined
-  try {
-    await mountAgentLoopTestDependencies(directCtx)
-    await mountAgentLoopTestHarness(directCtx)
-    directCtx.llm.registerAdapter([PROVIDER], split.adapter)
-    direct = await directAgentOn(directCtx, states, { focus: true }, 'parity-focus-direct')
-    const directSystemText = await runTurn(direct.agent, split.adapter)
-
-    // The parity contract: BOTH model-facing texts carry the SAME four texts.
+    const splitSystemText = await runTurn(agent as never, split.adapter)
     assertFourSections(splitSystemText, texts)
-    assertFourSections(directSystemText, texts)
     assert.ok(splitSystemText.includes('Assisted-By: smoke/smoke-model'), 'the model variables interpolate in Split')
-    assert.ok(directSystemText.includes('Assisted-By: smoke/smoke-model'), 'the model variables interpolate in Direct')
   } finally {
-    await direct?.dispose()
-    await directCtx.fiber.dispose()
     await split.dispose()
   }
 })
@@ -293,25 +218,12 @@ test('user-default preferences without Focus put only the progress policy in the
   assert.equal(texts.focus, '')
 
   const split = await splitSide(life, 'parity-defaults', preferences)
-  const splitSystemText = await (async () => {
+  try {
     const agent = await split.host.harness.create(SessionId('parity-defaults-split'), { provider: PROVIDER, model: MODEL } as never, { cwd: split.host.anchorDir })
     await ackView(split.host.ctx, split.peer, 'parity-defaults-split', 'full')
-    return runTurn(agent as never, split.adapter)
-  })()
-
-  const directCtx = new Context()
-  let direct: Awaited<ReturnType<typeof directAgentOn>> | undefined
-  try {
-    await mountAgentLoopTestDependencies(directCtx)
-    await mountAgentLoopTestHarness(directCtx)
-    directCtx.llm.registerAdapter([PROVIDER], split.adapter)
-    direct = await directAgentOn(directCtx, states, { focus: false }, 'parity-defaults-direct')
-    const directSystemText = await runTurn(direct.agent, split.adapter)
+    const splitSystemText = await runTurn(agent as never, split.adapter)
     assertFourSections(splitSystemText, texts)
-    assertFourSections(directSystemText, texts)
   } finally {
-    await direct?.dispose()
-    await directCtx.fiber.dispose()
     await split.dispose()
   }
 })

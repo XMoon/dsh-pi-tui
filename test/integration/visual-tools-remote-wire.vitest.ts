@@ -32,7 +32,6 @@ import { join } from 'node:path'
 import { createRemoteClientRuntime } from '../support/m3-inprocess/client-runtime.ts'
 import { createRemoteHostRuntime } from '../support/m3-inprocess/host-runtime.ts'
 import { createRemoteBackendRuntime } from '../../src/app/remote/runtime.ts'
-import { DirectConfigPort } from '../../src/runtime/direct/config-direct.ts'
 import { RemoteConfigPort } from '../../src/runtime/remote/config-remote.ts'
 import {
   CHART_TOOL_NAME,
@@ -66,7 +65,6 @@ test('a Remote Confirm toggles the real Host tool registry through the generated
   // before any Client exists.
   assert.notEqual(host.ctx.tools.get(CHART_TOOL_NAME), undefined)
   assert.notEqual(host.ctx.tools.get(SVG_TOOL_NAME), undefined)
-  const direct = new DirectConfigPort(host.ctx, undefined, () => undefined)
   const hostSettings = (host.ctx as unknown as { settings: HostSettings }).settings
   assert.equal(
     (hostSettings.describe().find(entry => entry.ns === VISUAL_TOOLS_ROW_ID) as { value?: { enabled?: boolean } } | undefined)?.value?.enabled,
@@ -110,7 +108,6 @@ test('a Remote Confirm toggles the real Host tool registry through the generated
   assert.equal(host.ctx.tools.get(CHART_TOOL_NAME), undefined, 'the Host registry followed the Remote write')
   assert.equal(host.ctx.tools.get(SVG_TOOL_NAME), undefined)
   assert.equal(host.ctx.tools.get(PRESENT_VISUAL_TOOL_NAME), undefined)
-  assert.equal(direct.visualTools.read()?.applied, false)
 
   // On over the same wire: both definitions return.
   assert.ok(off !== undefined && off.generation !== undefined)
@@ -118,7 +115,6 @@ test('a Remote Confirm toggles the real Host tool registry through the generated
   assert.notEqual(host.ctx.tools.get(CHART_TOOL_NAME), undefined)
   assert.notEqual(host.ctx.tools.get(SVG_TOOL_NAME), undefined)
   assert.notEqual(host.ctx.tools.get(PRESENT_VISUAL_TOOL_NAME), undefined)
-  assert.equal(direct.visualTools.read()?.applied, true)
 
   // Stale-before-confirm: an external Host writer lands between the Remote
   // decision read and the Confirm, so the decision revision must be refused

@@ -844,7 +844,7 @@ function matchesFor(
   }
 }
 
-/** Query only the selected Host/Direct adapter; Remote never uses local path fallback here. */
+/** Query only the Host completion port; completion never uses a local path fallback here. */
 export async function suggestShellCompletion(
   context: ShellCompletionContext,
   port: HostShellCompletionPort,
@@ -873,7 +873,7 @@ export async function suggestShellCompletion(
     return candidates.length === 0 ? null : {
       items: candidates.map(candidate => {
         const directory = candidate.endsWith('/') || candidate.endsWith('\\')
-        const value = port.pathAuthority === 'host' && context.word !== undefined
+        const value = context.word !== undefined
           ? port.pathLiteralDialect === 'powershell'
             ? powershellPathLiteral(candidate)
             : hostPathLiteral(candidate, context.word, directory)

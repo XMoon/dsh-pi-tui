@@ -7,7 +7,7 @@ English | [简体中文](README.md)
 
 **A terminal frontend for DeepSeek Harness with independent background execution, shared Sessions and programmatic access.**
 
-**Daemon** is the default on Linux, macOS and Windows when no backend is explicitly selected: an independent local Host owns Sessions, Agents and background work while terminal Clients detach and reconnect. Multiple TUIs, the official Web frontend, local ACP and Native Client can access the same Host.
+`dsh-pi-tui` runs in **Daemon** mode on Linux, macOS and Windows: an independent local Host owns Sessions, Agents and background work while terminal Clients detach and reconnect. Multiple TUIs, the official Web frontend, local ACP and Native Client can access the same Host. The Direct runtime mode has been removed.
 
 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) remains the authority for the Agent Loop, models, tools, persistence, permissions and concurrent writes. `dsh-pi-tui` is a third-party frontend, not a second Agent Runtime.
 
@@ -98,7 +98,7 @@ See the installation and upgrade instructions above; run `dsh-pi-ctl --help` for
 - **Session Browser and workspaces:** `/sessions` offers Workspace/Tree/Flat views, Activity/Updated sorting, archive filters, pin/unpin, rename and fork. `F2` opens Details; `Space` reads the committed Transcript without switching Sessions. Select a registered Workspace and press `F3` to rename, reorder or remove its registration without deleting files or Sessions. Supports `/new`, `/resume`, `/fork`, `/rewind`, `--session` and `--continue`. Automatic new Sessions may reuse eligible unclaimed blanks, while explicit resume permits intentional sharing.
 - **Team / Subagent / Job:** toggle Root Agent Team in `/model`; `/tasks` displays Work/Team, nested Subagents and Jobs. Subagents are expanded by default; retained Job history is optionally disclosed.
 - **Presets:** bare `/preset` opens a two-page Catalog + Details surface — search, Built-in/Custom groups and state chips; browsing and reading Details never write. Only the explicit bottom actions `Use next` / `Use session` and `Set default` apply a preset or save the new-session default. `/preset status`, `/preset default [<id>]` and `/preset <id>` remain available.
-- **Input and shell:** `@file` completion, image and file attachments, `Ctrl+V` image paste, `!` / `!!` Host Shell, external editor, customizable Footer. On Windows Direct and Daemon, `!` / `!!` run on the Host with the official PowerShell shell; the sandbox uses DSH's ACL backend with partial enforcement, and native command/variable/git completion is unavailable (ordinary path completion remains).
+- **Input and shell:** `@file` completion, image and file attachments, `Ctrl+V` image paste, `!` / `!!` Host Shell, external editor, customizable Footer. On Windows, `!` / `!!` run on the Host with the official PowerShell shell; the sandbox uses DSH's ACL backend with partial enforcement, and native command/variable/git completion is unavailable (ordinary path completion remains).
 - **Reading and search:** `/display` switches Full / Focus / Compact (Compact by default when unset; explicit preferences are preserved), with Transcript View / Full search, folding and `Ctrl+R` prompt history search. Daemon uses Host history with cross-Client search, progressive results and automatic paging; Up/Down recalls the current Session, and an unused blank Session can temporarily borrow same-directory history.
 - **Settings and plugins:** unified adaptive Settings layouts, grouped configuration editing, Web Search / Fetch and MCP workbenches, Computer Use application management, provider authorization and credentials, approvals, Plugin Manager, dynamic Extension Settings and Client-local `./tui` plugin loading.
 - **Images and delivery:** terminal-gated image/static SVG/charts, `/view-image`, `/deliverables`, `/export`; Kitty, SIXEL and supported iTerm2 paths.
@@ -124,7 +124,7 @@ These are default mappings and common entries; `/keybindings` shows the **effect
 
 ## Daemon management
 
-With the default Daemon mode, run `dsh --profile pi-tui` to start or attach to the Host. No system service is required. Eligible cold launches offer backend selection and optional service setup; Later saves nothing. Existing explicit Direct users receive a migration recommendation. Manage these choices under `/settings → Host → Backend`.
+With Daemon mode, run `dsh --profile pi-tui` to start or attach to the Host; no system service is required. `DSH_PI_TUI_BACKEND=direct` fails closed before startup, and legacy Profile `tui-startup.backend: direct` entries are ignored. Optional OS service setup lives under `/settings → Host → Daemon setup`.
 
 The usual Daemon TUI `/exit` / `/quit` **detaches the Client, not the Host**. When the current Session is working, the TUI offers explicit exit choices. Management commands operate only on the selected Profile:
 
@@ -191,25 +191,11 @@ See the [Native Client guide](docs/guides/native-client.md) for the API, install
 
 When launched inside [Herdr](https://github.com/herdrdev/herdr), the TUI can report Agent status and provide Profile-pinned recovery commands for durable Sessions where the Herdr Client supports them.
 
-Terminals supporting the [OSC 7577 Program Resume Protocol v0.5](https://www.superlogical.com/rex/docs/build/program-resume), such as Rex, receive an exact resume command for the committed main Session when they inject `OSC7577_TOKEN`. Direct and Daemon support it; compatible Client reload retains the record and normal manual exit clears it. Signals, terminal loss, crashes and HMR do not clear the record. Record acceptance and manual Direct command replay were verified with Rex 0.1.0-preview.25; automatic restart recovery, persistence across Server restart and automatic trust-rule execution remain unverified.
+Terminals supporting the [OSC 7577 Program Resume Protocol v0.5](https://www.superlogical.com/rex/docs/build/program-resume), such as Rex, receive an exact resume command for the committed main Session when they inject `OSC7577_TOKEN`. Compatible Client reload retains the record and normal manual exit clears it. Signals, terminal loss, crashes and HMR do not clear the record. Record acceptance was verified with Rex 0.1.0-preview.25; manual command replay on the retired Direct mode is historical verification. Automatic restart recovery, persistence across Server restart and automatic trust-rule execution remain unverified.
 
-## Direct compatibility mode and platform notes
+## Platform notes
 
-Direct remains explicitly selectable through `/settings → Host → Backend` or an environment override, and is still the default on other platforms. Direct is planned for retirement and may be removed in the next release; this is not a promise of removal.
-
-~~~sh
-DSH_PI_TUI_BACKEND=direct dsh --profile pi-tui
-~~~
-
-PowerShell:
-
-~~~powershell
-$env:DSH_PI_TUI_BACKEND='direct'; dsh --profile pi-tui
-~~~
-
-The environment override takes precedence over the Profile without saving it. The POSIX prefix applies only to that invocation; the PowerShell assignment persists in the current shell. Run `Remove-Item Env:DSH_PI_TUI_BACKEND` or close the shell to return to the Profile setting or default. Switching backends applies only at the next cold launch and never automatically migrates or stops a Host. If a Host still owns the Session, follow existing Writer and Host management rules for safe release rather than forcing ownership.
-
-Windows Daemon supports ordinary users with a local fixed-NTFS Profile; interactive TUI requires a real terminal. See the [Daemon guide](docs/guides/daemon.md) for detailed platform requirements.
+Daemon is the sole runtime mode on Linux, macOS and Windows; unsupported platforms or a non-interactive TTY fail closed and never fall back to Direct. `DSH_PI_TUI_BACKEND=direct` is retired and fails closed before startup. Windows Daemon supports ordinary users with a local fixed-NTFS Profile; interactive TUI requires a real terminal. See the [Daemon guide](docs/guides/daemon.md) for detailed platform requirements.
 
 ## Settings, extensions and development
 

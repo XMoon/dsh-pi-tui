@@ -11,7 +11,7 @@
 
 import assert from 'node:assert/strict'
 import { test } from 'vitest'
-import { createExitController, daemonResumeBackendOverride, formatDaemonDetachHint, formatBackendMigrationRelaunch } from '../../src/app/bootstrap/exit.ts'
+import { createExitController, formatDaemonDetachHint } from '../../src/app/bootstrap/exit.ts'
 import { createExitIntentCoordinator, type ExitIntentCoordinator, type StopCurrentWorkOutcome } from '../../src/app/bootstrap/exit-intent.ts'
 import { createFatalLifecycle, createSurfaceLifecycle } from '../../src/app/bootstrap/lifecycle.ts'
 import { createExitIntentFacts } from '../../src/app/bootstrap/exit-facts.ts'
@@ -771,23 +771,11 @@ test('isCancellation recognizes AbortError name and ABORT_ERR code', () => {
  * covered too. */
 function exitHarness(options: {
   resumeHint?: () => string | undefined
-  prepareRetirement?: () => void
-  releaseTransport?: () => Promise<void>
-  /** The ONE admin stop result, or a thrown error. */
-  adminStop?: () => Promise<{ code: number; stdout: string; stderr: string }>
-  /** N1: the teardown's TTY-release verdict the exit root observes. */
-  rendererReleased?: 'released' | 'failed' | undefined
-  /** RFL-017: the ONE authoritative outcome the hint consumes. */
-  hostStopOutcome?: (outcome: { confirmed: boolean; detail?: string }) => void
-  /** Whether the surface teardown itself rejects (the renderer release failed). */
   cleanupRejects?: boolean
 } = {}) {
   const { diag, lines } = captureDiag()
   const calls = {
     cleanup: 0,
-    prepare: 0,
-    release: 0,
-    adminStop: 0,
     hints: [] as string[],
     exits: [] as number[],
     order: [] as string[],
@@ -801,100 +789,24 @@ function exitHarness(options: {
       calls.order.push('cleanup')
       if (options.cleanupRejects === true) throw new Error('the renderer still owns the tty')
     },
-    ...(options.rendererReleased === undefined && !('rendererReleased' in options)
-      ? {}
-      : { rendererReleased: () => options.rendererReleased }),
-    ...options.prepareRetirement === undefined ? {} : {
-      prepareRetirement: () => { calls.prepare += 1; calls.order.push('prepare'); options.prepareRetirement?.() },
-    },
     hint: (message) => { calls.hints.push(message); calls.order.push('hint') },
     resumeHint: options.resumeHint ?? (() => 'dsh --profile pi-tui --session session-exit'),
     exit: (code) => { calls.exits.push(code); calls.order.push('exit'); resolveExit(code) },
-    ...(options.releaseTransport === undefined ? {} : {
-      releaseTransport: async () => {
-        calls.release += 1
-        calls.order.push('release')
-        return await options.releaseTransport!()
-      },
-    }),
-    ...(options.adminStop === undefined ? {} : {
-      adminStop: async () => {
-        calls.adminStop += 1
-        calls.order.push('adminStop')
-        return await options.adminStop!()
-      },
-    }),
-    ...(options.hostStopOutcome === undefined ? {} : { hostStopOutcome: options.hostStopOutcome }),
   })
   return { requestExit, calls, exitDone, lines }
 }
 
-test('exit cleans up, prepares retirement, hints, and exits once — in that order', async () => {
-  const { requestExit, calls, exitDone, lines } = exitHarness({ prepareRetirement: () => {} })
+test('exit cleans up, hints, and exits once — in that order', async () => {
+  const { requestExit, calls, exitDone, lines } = exitHarness()
   requestExit()
   requestExit() // in flight
   assert.equal(await exitDone, 0)
   requestExit() // after completion
   assert.equal(calls.cleanup, 1)
-  assert.equal(calls.prepare, 1)
   assert.deepEqual(calls.exits, [0])
   assert.deepEqual(calls.hints, ['dsh --profile pi-tui --session session-exit'])
-  assert.deepEqual(calls.order, ['cleanup', 'prepare', 'hint', 'exit'],
-    'the synchronous retirement preparation must sit between the surface cleanup and the resume hint')
-  assert.match(lines.join('\n'), /exit/)
-})
-
-test('exit: the explicit Host stop releases the selected transport BEFORE the admin stop', async () => {
-  const { requestExit, calls, exitDone } = exitHarness({
-    prepareRetirement: () => {},
-    releaseTransport: async () => {},
-    adminStop: async () => ({ code: 0, stdout: 'stopped', stderr: '' }),
-  })
-  requestExit({ hostStopRequested: true })
-  assert.equal(await exitDone, 0)
-  assert.deepEqual(calls.order, ['cleanup', 'prepare', 'release', 'adminStop', 'hint', 'exit'],
-    'the Remote transport must be released after the TTY restore and before the control plane')
-  assert.deepEqual(calls.exits, [0])
-})
-
-test('exit: Leave / Stay / ordinary exits never release the Remote transport', async () => {
-  const { requestExit, calls, exitDone } = exitHarness({
-    prepareRetirement: () => {},
-    releaseTransport: async () => {},
-    adminStop: async () => ({ code: 0, stdout: 'stopped', stderr: '' }),
-  })
-  requestExit()
-  assert.equal(await exitDone, 0)
-  assert.equal(calls.release, 0, 'a plain detach keeps its transport until appExit')
-  assert.equal(calls.adminStop, 0)
-  assert.deepEqual(calls.order, ['cleanup', 'prepare', 'hint', 'exit'])
-})
-
-test('exit: a failed transport release is recorded, never assumed gone, and the stop still runs truthfully', async () => {
-  const { requestExit, calls, exitDone, lines } = exitHarness({
-    prepareRetirement: () => {},
-    releaseTransport: async () => { throw new Error('transport release exploded') },
-    adminStop: async () => ({
-      code: 5,
-      stdout: '',
-      stderr: 'dsh-pi-tui daemon: TRANSITION_UNCERTAIN: Host stop may already be committed; final verification failed.\n',
-    }),
-  })
-  requestExit({ hostStopRequested: true })
-  assert.equal(await exitDone, 5, 'the control plane refusal is the exit code; never a hardcoded success')
-  assert.deepEqual(calls.order, ['cleanup', 'prepare', 'release', 'adminStop', 'hint', 'exit'])
-  assert.match(lines.join('\n'), /remote transport release failed before the daemon host stop/,
-    'the release failure must be recorded')
-  assert.deepEqual(calls.hints, [
-    'dsh --profile pi-tui --session session-exit',
-  ])
-})
-
-test('exit without a preparation hook still cleans up, hints, and exits', async () => {
-  const { requestExit, calls, exitDone } = exitHarness()
-  requestExit()
-  assert.equal(await exitDone, 0)
   assert.deepEqual(calls.order, ['cleanup', 'hint', 'exit'])
+  assert.match(lines.join('\n'), /exit/)
 })
 
 test('exit without a resume hint prints none', async () => {
@@ -912,77 +824,19 @@ test('exit: throwing cleanup/hint cannot skip the exit, zero unhandled', async (
   process.on('unhandledRejection', listener)
   try {
     const { diag } = captureDiag()
-    const calls = { cleanup: 0, prepare: 0, exits: [] as number[] }
+    const calls = { cleanup: 0, exits: [] as number[] }
     let resolveExit!: (code: number) => void
     const exitDone = new Promise<number>(resolve => { resolveExit = resolve })
     createExitController({
       diag,
       cleanup: () => { calls.cleanup += 1; throw new Error('cleanup exploded') },
-      prepareRetirement: () => { calls.prepare += 1 },
       hint: () => { throw new Error('hint exploded') },
       resumeHint: () => 'resume',
       exit: (code) => { calls.exits.push(code); resolveExit(code) },
     }).requestExit()
     assert.equal(await exitDone, 0, 'a throwing cleanup is not an orchestration failure: exit 0')
     assert.equal(calls.cleanup, 1, 'cleanup still runs (and its throw is consumed)')
-    assert.equal(calls.prepare, 1, 'a throwing cleanup must not skip the retirement preparation')
     assert.deepEqual(calls.exits, [0], 'a throwing hint/cleanup must never skip the exit')
-    assert.deepEqual(unhandled, [], 'no step may leak a rejection')
-  } finally {
-    process.off('unhandledRejection', listener)
-  }
-})
-
-test('exit: a throwing retirement preparation is recorded and never blocks appExit', async () => {
-  const unhandled: unknown[] = []
-  const listener = (reason: unknown): void => { unhandled.push(reason) }
-  process.on('unhandledRejection', listener)
-  try {
-    const { diag, lines } = captureDiag()
-    const calls = { prepare: 0, hints: [] as string[], exits: [] as number[] }
-    let resolveExit!: (code: number) => void
-    const exitDone = new Promise<number>(resolve => { resolveExit = resolve })
-    createExitController({
-      diag,
-      cleanup: () => {},
-      prepareRetirement: () => { calls.prepare += 1; throw new Error('cancel exploded') },
-      hint: (message) => { calls.hints.push(message) },
-      resumeHint: () => 'resume',
-      exit: (code) => { calls.exits.push(code); resolveExit(code) },
-    }).requestExit()
-    assert.equal(await exitDone, 0, 'a failed preparation still exits 0')
-    assert.equal(calls.prepare, 1)
-    assert.deepEqual(calls.hints, ['resume'], 'the hint must still run')
-    assert.deepEqual(calls.exits, [0], 'exit must run exactly once')
-    assert.match(lines.join('\n'), /retirement preparation failed/,
-      'the failed preparation must be recorded for diagnostics')
-    assert.deepEqual(unhandled, [], 'no step may leak a rejection')
-  } finally {
-    process.off('unhandledRejection', listener)
-  }
-})
-
-test('exit: cleanup AND preparation throwing still exits exactly once', async () => {
-  const unhandled: unknown[] = []
-  const listener = (reason: unknown): void => { unhandled.push(reason) }
-  process.on('unhandledRejection', listener)
-  try {
-    const { diag, lines } = captureDiag()
-    const exits: number[] = []
-    let resolveExit!: (code: number) => void
-    const exitDone = new Promise<number>(resolve => { resolveExit = resolve })
-    createExitController({
-      diag,
-      cleanup: () => { throw new Error('cleanup exploded') },
-      prepareRetirement: () => { throw new Error('prepare exploded') },
-      hint: () => {},
-      resumeHint: () => undefined,
-      exit: (code) => { exits.push(code); resolveExit(code) },
-    }).requestExit()
-    assert.equal(await exitDone, 0)
-    assert.deepEqual(exits, [0], 'exit runs exactly once')
-    assert.match(lines.join('\n'), /cleanup failed/)
-    assert.match(lines.join('\n'), /retirement preparation failed/)
     assert.deepEqual(unhandled, [], 'no step may leak a rejection')
   } finally {
     process.off('unhandledRejection', listener)
@@ -1104,14 +958,6 @@ function exitIntentHarness(options: {
         shellRunning: state.shell,
       }),
       isScopeCurrent: () => state.scopeCurrent,
-      hostStopIntentCurrent: () => state.hostStopEligible === true,
-      hostStopReadinessCurrent: () => state.hostStopEligible === true,
-      hostStopEligible: async () => {
-        // Optional pending gate so a test can hold the fresh read open while a
-        // newer operation starts (RFL-011 ownership).
-        if (state.hostStopGate !== undefined) await state.hostStopGate
-        return state.hostStopEligible === true
-      },
     },
     commit: (options) => { commits.push(options) },
     presenter: () => state.mounted ? seam : undefined,
@@ -1147,28 +993,19 @@ test('exit intent: a proven idle daemon Client detaches immediately with no choi
   assert.equal(h.stopCalls.length, 0, 'an idle detach sends no Host cancel')
 })
 
-test('exit intent: a proven idle Direct session exits immediately with no choice', () => {
-  const h = exitIntentHarness({ backend: 'direct', activity: 'idle' })
-  h.coordinator.request('plain')
-  assert.deepEqual(h.commits, [{ workStopped: false }])
+test('exit intent: a sessionless surface detaches immediately', async () => {
+  const h = exitIntentHarness({ backend: 'daemon', activity: 'idle', sessionless: true })
+  h.coordinator.request('keyboard')
+  assert.deepEqual(h.commits, [{ workStopped: false }], 'daemon: sessionless exit is immediate')
   assert.equal(h.opens.length, 0)
 })
 
-test('exit intent: a sessionless surface exits/detaches immediately', async () => {
-  for (const backend of ['direct', 'daemon'] as const) {
-    const h = exitIntentHarness({ backend, activity: 'idle', sessionless: true })
-    h.coordinator.request('keyboard')
-    assert.deepEqual(h.commits, [{ workStopped: false }], `${backend}: sessionless exit is immediate`)
-    assert.equal(h.opens.length, 0)
-  }
-})
-
 test('exit intent: a sessionless surface with an open admission is unknown, not idle', async () => {
-  const h = exitIntentHarness({ backend: 'direct', activity: 'working', sessionless: true })
+  const h = exitIntentHarness({ backend: 'daemon', activity: 'working', sessionless: true })
   h.coordinator.request('slash')
   assert.equal(h.opens.length, 1, 'a pending admission without a Session fails safe')
   assert.equal(h.commits.length, 0)
-  assert.equal(h.current()?.kind, 'direct-unknown')
+  assert.equal(h.current()?.kind, 'daemon-unknown')
 })
 
 test('daemon busy: the default Keep detaches with zero Host writes; Stay commits nothing', async () => {
@@ -1264,29 +1101,6 @@ test('daemon unknown: only the truthful disconnect/stay options exist (no Stop)'
   assert.equal(model.focus, 'disconnect-without-stop')
 })
 
-test('direct busy: Stay is the default; Stop+Exit is one explicit choice', async () => {
-  const h = exitIntentHarness({ backend: 'direct', activity: 'working' })
-  h.coordinator.request('slash')
-  const model = h.opens[0]!
-  assert.equal(model.kind, 'direct-busy')
-  assert.deepEqual(model.options.map(option => option.id), ['stop-and-exit', 'stay'])
-  assert.equal(model.focus, 'stay', 'the destructive Direct action is never the default')
-  h.current()!.select('stop-and-exit')
-  assert.deepEqual(h.commits, [{ workStopped: false }], 'the existing Direct controller owns the retirement')
-  assert.equal(h.stopCalls.length, 0, 'the Direct path never uses the daemon cancel operation')
-})
-
-test('direct unknown: two options, Stay default, no idle or stopped claim', async () => {
-  const h = exitIntentHarness({ backend: 'direct', activity: 'unknown' })
-  h.coordinator.request('keyboard')
-  const model = h.opens[0]!
-  assert.equal(model.kind, 'direct-unknown')
-  assert.deepEqual(model.options.map(option => option.id), ['exit-local', 'stay'])
-  assert.equal(model.focus, 'stay')
-  h.current()!.select('exit-local')
-  assert.deepEqual(h.commits, [{ workStopped: false }], 'never claims the work stopped')
-})
-
 test('exit intent: repeated requests never stack a second choice', async () => {
   const h = exitIntentHarness({ backend: 'daemon', activity: 'working' })
   h.coordinator.request('slash')
@@ -1330,16 +1144,6 @@ test('exit intent: a host modal withdrawal (dismiss) performs zero business acti
 
 // --- M6 UX PR1: the fixed daemon detach hint ---
 
-test('saved-backend relaunch quotes the actual Profile for the platform shell without pinning the old backend or Session', () => {
-  const prefix = 'Relaunch using the saved backend: dsh --profile '
-  for (const platform of ['linux', 'win32'] as const) {
-    assert.equal(formatBackendMigrationRelaunch('pi-tui-dev', platform), prefix + 'pi-tui-dev')
-  }
-  assert.equal(formatBackendMigrationRelaunch("team's profile", 'linux'), prefix + "'team'\\''s profile'")
-  assert.equal(formatBackendMigrationRelaunch("team's profile", 'win32'), prefix + "'team''s profile'")
-  assert.equal(formatBackendMigrationRelaunch('team’s profile', 'win32'), prefix + "'team’’s profile'")
-})
-
 test('daemon detach hint: fixed block, real profile/session, no unobservable Host claim', () => {
   const hint = formatDaemonDetachHint({ profile: 'pi-tui-dev', sessionId: 'session-42', workStopped: false })
   assert.equal(hint, [
@@ -1367,28 +1171,12 @@ test('daemon detach hint: sessionless omits Resume; a verified stop adds the one
   assert.equal(stopped.split('Current work: stopped.').length - 1, 1, 'printed at most once')
 })
 
-test('daemon detach hint: the pin answers how to get back to the Host this Client left', () => {
-  const override = formatDaemonDetachHint({ profile: 'pi-tui-dev', sessionId: 'session-42', workStopped: false, backendOverride: true })
-  assert.match(override, /DSH_PI_TUI_BACKEND=daemon dsh --profile pi-tui-dev --session session-42/u)
-  const persisted = formatDaemonDetachHint({ profile: 'pi-tui-dev', sessionId: 'session-42', workStopped: false, backendOverride: false })
-  assert.ok(!persisted.includes('DSH_PI_TUI_BACKEND'), 'a confirmed stop follows the persisted Profile')
-  const quoted = formatDaemonDetachHint({ profile: "team's profile", sessionId: 'session 42', workStopped: false, backendOverride: true })
-  assert.match(quoted, /--profile 'team'\\''s profile' --session 'session 42'/u)
-  // RFL-016C: Leave / ordinary detach always pin (the old Host is what this
-  // Client left); a confirmed stop never pins; an unconfirmed stop is UNKNOWN
-  // and must not be presented as a resumable Host.
-  assert.equal(daemonResumeBackendOverride(undefined), true, 'an ordinary daemon detach pins')
-  assert.equal(daemonResumeBackendOverride({ confirmed: true }), false, 'a proven stop follows the Profile')
-  assert.equal(daemonResumeBackendOverride({ confirmed: false }), false, 'an unknown Host state never pins')
-})
-
 test('daemon detach hint: a compatible different-build Host adds one past-tense note before Resume/Manage', () => {
   const hint = formatDaemonDetachHint({
     profile: "team's profile",
     sessionId: 'session-42',
     workStopped: true,
     compatibleOtherBuild: true,
-    backendOverride: true,
   })
   const lines = hint.split('\n')
   const note = lines.filter(line => line.startsWith('Note: This Client used a compatible Host with a different PiTui build.'))
@@ -1402,7 +1190,7 @@ test('daemon detach hint: a compatible different-build Host adds one past-tense 
   assert.ok(noteIndex > lines.indexOf('The daemon Host was not stopped by this action.'), 'after the detach summary')
   assert.ok(noteIndex > lines.indexOf('Current work: stopped.'), 'after the proven work-stopped line')
   assert.ok(noteIndex < lines.indexOf('Resume this session:'), 'before the resume block')
-  assert.match(hint, /DSH_PI_TUI_BACKEND=daemon dsh --profile 'team'\\''s profile' --session session-42/u,
+  assert.match(hint, /dsh --profile 'team'\\''s profile' --session session-42/u,
     'the existing resume command is unchanged')
 })
 
@@ -1425,43 +1213,16 @@ test('daemon detach hint: a sessionless compatible build keeps the note without 
   assert.ok(hint.includes('Manage the daemon:'), 'the existing management block is unchanged')
 })
 
-test('daemon detach hint: a whole-Host Stop (confirmed or unconfirmed) never adds the adoption note', () => {
-  for (const hostStop of [
-    { confirmed: true },
-    { confirmed: false, detail: 'the terminal was not restored, so this Client did not run the Host stop' },
-  ] as const) {
-    const withFact = formatDaemonDetachHint({
-      profile: 'pi-tui-dev',
-      sessionId: 'session-42',
-      workStopped: false,
-      compatibleOtherBuild: true,
-      hostStop,
-    })
-    const withoutFact = formatDaemonDetachHint({
-      profile: 'pi-tui-dev',
-      sessionId: 'session-42',
-      workStopped: false,
-      hostStop,
-    })
-    assert.equal(withFact, withoutFact, `a Host Stop (${String(hostStop.confirmed)}) keeps the existing output`)
-    assert.doesNotMatch(withFact, /Note: This Client used a compatible Host/u)
-  }
-})
-
 test('classifyExitIntent: the frozen decision matrix, unknown never idle', () => {
   const decide = classifyExitIntent
   const base = {} as const
-  assert.equal(decide({ ...base, currentBackend: 'direct', sessionPresence: 'live', activity: 'idle', entry: 'slash' }), 'direct-exit')
   assert.equal(decide({ ...base, currentBackend: 'daemon', sessionPresence: 'live', activity: 'idle', entry: 'slash' }), 'client-detach')
-  assert.equal(decide({ ...base, currentBackend: 'direct', sessionPresence: 'none', activity: 'idle', entry: 'plain' }), 'direct-exit')
   assert.equal(decide({ ...base, currentBackend: 'daemon', sessionPresence: 'none', activity: 'idle', entry: 'plain' }), 'client-detach')
-  assert.equal(decide({ ...base, currentBackend: 'direct', sessionPresence: 'live', activity: 'working', entry: 'keyboard' }), 'show-direct-choice')
   assert.equal(decide({ ...base, currentBackend: 'daemon', sessionPresence: 'live', activity: 'working', entry: 'keyboard' }), 'show-daemon-choice')
-  assert.equal(decide({ ...base, currentBackend: 'direct', sessionPresence: 'live', activity: 'unknown', entry: 'slash' }), 'show-unknown-choice')
   assert.equal(decide({ ...base, currentBackend: 'daemon', sessionPresence: 'live', activity: 'unknown', entry: 'slash' }), 'show-unknown-choice')
   // A sessionless surface that claims activity is internally inconsistent: fail safe.
   assert.equal(decide({ ...base, currentBackend: 'daemon', sessionPresence: 'none', activity: 'unknown', entry: 'keyboard' }), 'show-unknown-choice')
-  assert.equal(decide({ ...base, currentBackend: 'direct', sessionPresence: 'none', activity: 'working', entry: 'keyboard' }), 'show-unknown-choice')
+  assert.equal(decide({ ...base, currentBackend: 'daemon', sessionPresence: 'none', activity: 'working', entry: 'keyboard' }), 'show-unknown-choice')
   // The entry is provenance, never a safety relaxation: every entry classifies alike.
   for (const entry of ['slash', 'plain', 'keyboard'] as const) {
     assert.equal(decide({ ...base, currentBackend: 'daemon', sessionPresence: 'live', activity: 'unknown', entry }), 'show-unknown-choice')
@@ -1657,7 +1418,6 @@ function exitFactsHarness(): ExitFactsHarness {
       },
       isTransportTokenCurrent: () => state.tokenCurrent,
     },
-    directAgentRunning: () => state.agentRunning,
   })
   return { facts, state }
 }
@@ -1715,25 +1475,13 @@ test('exit facts: a sessionless capture is a real generation and its first Sessi
   assert.equal(h.facts.capture().activity, 'idle')
 })
 
-test('exit facts: Direct uses the attached Agent status, never a cached busy row', () => {
-  const h = exitFactsHarness()
-  h.state.backend = 'direct'
-  h.state.agentRunning = true
-  assert.equal(h.facts.capture().activity, 'working')
-  h.state.agentRunning = false
-  assert.equal(h.facts.capture().activity, 'idle')
-  h.state.agentRunning = undefined
-  assert.equal(h.facts.capture().activity, 'unknown', 'a live scope without an observable Agent is unknown')
-  assert.equal(h.facts.isScopeCurrent(exitScope(), undefined), true, 'Direct currentness is the ownership scope')
-})
-
 test('exit intent: a stale sessionless choice never exits the newly published Session', async () => {
   // RFL-003 end to end through the coordinator: the choice captured the
   // sessionless generation; the first Session lands; the old Exit must be a
   // no-op (zero commit, zero cancel).
-  const h = exitIntentHarness({ backend: 'direct', activity: 'working', sessionless: true })
+  const h = exitIntentHarness({ backend: 'daemon', activity: 'working', sessionless: true })
   h.coordinator.request('slash')
-  assert.equal(h.current()?.kind, 'direct-unknown')
+  assert.equal(h.current()?.kind, 'daemon-unknown')
   h.state.scopeCurrent = false
   h.coordinator.retireIfStale()
   assert.equal(h.commits.length, 0)
@@ -1871,282 +1619,6 @@ test('exit intent: a cancellation-shaped Stop failure still settles the seat', a
   await new Promise<void>(resolve => setImmediate(resolve))
   assert.equal(h.current()?.phase, 'unconfirmed', 'the seat leaves the Stopping state')
   assert.deepEqual(h.commits, [])
-})
-
-// ── the whole-Host stop confirm ─────────────────────────────────────────
-
-// Let the non-repeatable async Backend verification settle before asserting.
-const tick = (): Promise<void> => new Promise(resolve => setImmediate(resolve))
-
-test('an ordinary daemon exit with no conversion intent never asks about the Host', async () => {
-  const h = exitIntentHarness({ backend: 'daemon', activity: 'idle', hostStopEligible: false })
-  h.coordinator.request('slash')
-  assert.deepEqual(h.commits, [{ workStopped: false }], 'the plain detach commits directly')
-  assert.equal(h.opens.length, 0, 'no Host confirm is offered without the intent')
-})
-
-test('an idle daemon exit WITH the intent opens the host-stop confirm, default Leave', async () => {
-  const h = exitIntentHarness({ backend: 'daemon', activity: 'idle', hostStopEligible: true })
-  h.coordinator.request('slash')
-  await tick()
-  const model = h.opens.find(m => m.phase === 'choose')!
-  assert.equal(model.kind, 'daemon-host-stop')
-  assert.deepEqual(model.options.map(option => option.id),
-    ['leave-host-and-exit', 'stop-host-and-exit', 'stay'])
-  assert.equal(model.focus, 'leave-host-and-exit', 'the safe Leave is the default, never the Stop')
-  assert.match(model.body.join('\n'), /ALL connected Clients, Sessions, Jobs and pending interactions/u)
-  assert.deepEqual(h.commits, [], 'opening the confirm commits nothing')
-})
-
-test('`Leave daemon Host running and exit` detaches with zero Host management', async () => {
-  const h = exitIntentHarness({ backend: 'daemon', activity: 'idle', hostStopEligible: true })
-  h.coordinator.request('slash')
-  await tick()
-  h.current()!.select('leave-host-and-exit')
-  assert.deepEqual(h.commits, [{ workStopped: false }])
-  assert.equal(h.stopCalls.length, 0, 'Leave never touches the Host')
-})
-
-test('`Stop daemon Host and exit` hands the ONE authorization to the final exit root', async () => {
-  const h = exitIntentHarness({ backend: 'daemon', activity: 'idle', hostStopEligible: true })
-  h.coordinator.request('slash')
-  await tick()
-  h.current()!.select('stop-host-and-exit')
-  await tick()
-  assert.deepEqual(h.commits, [{ workStopped: false, hostStopRequested: true }],
-    'the confirm commits the verdict; the admin stop runs only in the final exit root')
-  assert.equal(h.stopCalls.length, 0, 'the PR1 session cancel is NOT the Host stop')
-})
-
-test('`Stay` withdraws the whole exit and keeps the intent for the next exit', async () => {
-  const h = exitIntentHarness({ backend: 'daemon', activity: 'idle', hostStopEligible: true })
-  h.coordinator.request('slash')
-  await tick()
-  h.current()!.select('stay')
-  assert.deepEqual(h.commits, [], 'Stay commits nothing')
-  assert.equal(h.closed(), 1)
-  // The next exit asks again: the intent is a process-lifetime fact.
-  h.coordinator.request('slash')
-  await tick()
-  assert.equal(h.opens.filter(m => m.phase === 'choose').length, 2, 'the confirm is offered again on the next exit')
-  assert.equal(h.current()?.kind, 'daemon-host-stop')
-})
-
-test('PR1 Keep on a busy Daemon reaches the Host confirm when the intent holds', async () => {
-  const h = exitIntentHarness({ backend: 'daemon', activity: 'working', hostStopEligible: true })
-  h.coordinator.request('slash')
-  await tick()
-  h.current()!.select('keep-and-disconnect')
-  await tick()
-  assert.equal(h.current()?.kind, 'daemon-host-stop', 'Keep detaches, then asks about the old Host')
-  assert.equal(h.commits.length, 0, 'nothing is committed yet')
-  h.current()!.select('stop-host-and-exit')
-  await tick()
-  assert.deepEqual(h.commits, [{ workStopped: false, hostStopRequested: true }])
-})
-
-test('a confirmed Session Stop reaches the Host confirm with its own truthful proof', async () => {
-  const idle = deferred<StopCurrentWorkOutcome>()
-  const h = exitIntentHarness({
-    backend: 'daemon',
-    activity: 'working',
-    hostStopEligible: true,
-    stop: () => idle.promise,
-  })
-  h.coordinator.request('slash')
-  h.current()!.select('stop-and-disconnect')
-  idle.resolve({ kind: 'stopped' })
-  await new Promise<void>(resolve => setImmediate(resolve))
-  assert.equal(h.current()?.kind, 'daemon-host-stop', 'the turn stop is proven first, then the Host ask')
-  h.current()!.select('leave-host-and-exit')
-  assert.deepEqual(h.commits, [{ workStopped: true }], 'the PR1 turn proof is carried into the detach')
-})
-
-test('an intent that is no longer eligible never opens the Host confirm', async () => {
-  const h = exitIntentHarness({ backend: 'daemon', activity: 'idle', hostStopEligible: true })
-  h.coordinator.request('slash')
-  await tick()
-  assert.equal(h.current()?.kind, 'daemon-host-stop')
-  h.current()!.select('stay')
-  // The live facts changed (another Client reverted the Profile): no more ask.
-  h.state.hostStopEligible = false
-  h.coordinator.request('slash')
-  await tick()
-  assert.equal(h.opens.filter(m => m.phase === 'choose').length, 1, 'no NEW host-stop confirm is opened')
-  assert.deepEqual(h.commits, [{ workStopped: false }], 'the ordinary detach still commits')
-})
-
-test('a Host modal preemption dismisses the confirm with zero Host writes', async () => {
-  const h = exitIntentHarness({ backend: 'daemon', activity: 'idle', hostStopEligible: true })
-  h.coordinator.request('slash')
-  const model = h.current()!
-  // A higher-priority Host Question/Approval withdraws the seat exactly like
-  // the PR1 choice: zero business action, the Client stays online.
-  model.dismiss()
-  assert.deepEqual(h.commits, [])
-  assert.equal(h.stopCalls.length, 0)
-  assert.equal(h.closed(), 1)
-})
-
-test('two simultaneous confirmations dispatch exactly ONE authorization', async () => {
-  const h = exitIntentHarness({ backend: 'daemon', activity: 'idle', hostStopEligible: true })
-  h.coordinator.request('slash')
-  await tick()
-  // A double key press and a pointer release can land in the same frame; the
-  // epoch/commit latch must keep the authorization single.
-  const model = h.current()!
-  model.select('stop-host-and-exit')
-  await tick()
-  model.select('stop-host-and-exit')
-  await tick()
-  assert.equal(h.commits.length, 1, 'exactly one Host-stop verdict is committed')
-})
-
-test('a reentrant close callback that opens a newer intent wins over the old confirm', async () => {
-  const h = exitIntentHarness({ backend: 'daemon', activity: 'idle', hostStopEligible: true })
-  h.coordinator.request('slash')
-  const first = h.current()!
-  h.state.onClose = () => {
-    // A close-time focus callback starts (and keeps) a NEWER exit operation.
-    h.coordinator.request('slash')
-  }
-  first.select('stop-host-and-exit')
-  assert.equal(h.commits.length, 0, 'the old confirmation cannot commit behind the newer operation')
-})
-
-test('a Direct-process exit never asks about the daemon Host', async () => {
-  const h = exitIntentHarness({ backend: 'direct', activity: 'idle', hostStopEligible: true })
-  h.coordinator.request('slash')
-  assert.deepEqual(h.commits, [{ workStopped: false }], 'Direct exits directly')
-  assert.equal(h.opens.length, 0)
-})
-
-// ── the post-TTY whole-Host stop ──────────────────────────────────────────
-
-test('a confirmed Host stop runs AFTER the terminal restore and before the hint/exit', async () => {
-  const { requestExit, calls, exitDone } = exitHarness({
-    prepareRetirement: () => {},
-    adminStop: async () => ({ code: 0, stdout: 'host=stopped', stderr: '' }),
-  })
-  requestExit({ hostStopRequested: true })
-  assert.equal(await exitDone, 0)
-  assert.equal(calls.adminStop, 1, 'the admin stop runs exactly once')
-  assert.deepEqual(calls.order, ['cleanup', 'prepare', 'adminStop', 'hint', 'exit'],
-    'the admin stop sits between the terminal restore and the truthful hint')
-  assert.deepEqual(calls.exits, [0], 'a proven stop exits 0')
-})
-
-test('an ordinary exit never runs the admin stop', async () => {
-  const { requestExit, calls, exitDone } = exitHarness({
-    adminStop: async () => ({ code: 0, stdout: '', stderr: '' }),
-  })
-  requestExit()
-  assert.equal(await exitDone, 0)
-  assert.equal(calls.adminStop, 0, 'no verdict means zero Host management')
-  assert.deepEqual(calls.order, ['cleanup', 'hint', 'exit'])
-})
-
-test('a refused stop exits with the control plane code and claims no success', async () => {
-  for (const code of [3, 4, 5]) {
-    const { requestExit, calls, exitDone } = exitHarness({
-      adminStop: async () => ({ code, stdout: '', stderr: 'IDENTITY_OR_OWNERSHIP_REFUSED: the unit is foreign' }),
-    })
-    requestExit({ hostStopRequested: true })
-    assert.equal(await exitDone, code, `the stable refusal class ${code} is the exit code`)
-    assert.deepEqual(calls.exits, [code])
-  }
-})
-
-test('an unexpected admin throw falls back to the manager/OS failure class (4)', async () => {
-  const { requestExit, calls, exitDone } = exitHarness({
-    adminStop: async () => { throw new Error('management call exploded') },
-  })
-  requestExit({ hostStopRequested: true })
-  assert.equal(await exitDone, 4)
-  assert.equal(calls.adminStop, 1, 'the failed call is still exactly one attempt (no retry)')
-})
-
-test('the detach hint replaces the not-stopped line only for a verified stop', () => {
-  const confirmed = formatDaemonDetachHint({
-    profile: 'pi-tui',
-    sessionId: 'session-a',
-    workStopped: false,
-    hostStop: { confirmed: true },
-  })
-  assert.match(confirmed, /Daemon Host stopped for this Profile\./u)
-  assert.doesNotMatch(confirmed, /The daemon Host was not stopped by this action\./u,
-    'the two texts never coexist')
-
-  const refused = formatDaemonDetachHint({
-    profile: 'pi-tui',
-    sessionId: 'session-a',
-    workStopped: false,
-    hostStop: { confirmed: false, detail: 'IDENTITY_OR_OWNERSHIP_REFUSED: the unit is foreign' },
-  })
-  assert.match(refused, /Daemon Host stop was not confirmed: IDENTITY_OR_OWNERSHIP_REFUSED/u)
-  assert.doesNotMatch(refused, /The daemon Host was not stopped by this action\./u,
-    'an unconfirmed stop is NOT proven "not stopped": only the truthful wording')
-
-  const ordinary = formatDaemonDetachHint({ profile: 'pi-tui', sessionId: 'session-a', workStopped: false })
-  assert.match(ordinary, /The daemon Host was not stopped by this action\./u)
-  assert.doesNotMatch(ordinary, /Daemon Host stop was not confirmed/u)
-})
-
-test('a close-time callback that invalidates the intent never executes the Host stop', async () => {
-  const h = exitIntentHarness({ backend: 'daemon', activity: 'idle', hostStopEligible: true })
-  h.coordinator.request('slash')
-  await tick()
-  assert.equal(h.current()?.kind, 'daemon-host-stop')
-  // The close synchronously restores another owner's focus and that callback
-  // changes the LIVE Profile facts (another Client reverted the save).
-  h.state.onClose = () => { h.state.hostStopEligible = false }
-  h.current()!.select('stop-host-and-exit')
-  await tick()
-  assert.deepEqual(h.commits, [{ workStopped: false }],
-    'the verdict degrades to the ordinary detach; the Host stop is NOT executed')
-})
-
-test('a stale identity during the verification wait retires the seat instead of locking exits', async () => {
-  const h = exitIntentHarness({ backend: 'daemon', activity: 'idle', hostStopEligible: true })
-  h.coordinator.request('slash')
-  // The identity goes stale while the fresh authoritative read is pending.
-  h.state.scopeCurrent = false
-  h.coordinator.retireIfStale()
-  await tick()
-  // The abandoned wait is closed, never left as an inoperable locked seat.
-  assert.equal(h.current(), undefined, 'the stale verification seat is closed')
-  assert.deepEqual(h.commits, [], 'a stale identity never commits an exit')
-  // A later exit is not blocked by the abandoned wait.
-  h.state.scopeCurrent = true
-  h.coordinator.request('slash')
-  await tick()
-  assert.equal(h.current()?.kind, 'daemon-host-stop', 'a fresh exit still reaches the confirm')
-})
-
-test('a late verification read never closes a newer exit seat', async () => {
-  const gate = deferred<unknown>()
-  const h = exitIntentHarness({ backend: 'daemon', activity: 'idle', hostStopEligible: true })
-  h.state.hostStopGate = gate.promise
-  h.coordinator.request('slash')      // verify1 opens; its read is pending
-  h.current()!.dismiss()              // the user withdraws verify1
-  h.coordinator.request('slash')      // verify2 opens a NEW seat
-  gate.resolve(undefined)             // verify1's read settles LATE
-  await tick()
-  await tick()
-  // The late old settlement must never close the newer seat (RFL-011).
-  assert.equal(h.current()?.kind, 'daemon-host-stop', 'the newer seat survives the late old read')
-})
-
-// ── N1: a destructive Host stop requires a PROVEN terminal restore ──────────
-
-test('an unobserved terminal release is not a permission to stop the Host either', async () => {
-  const { requestExit, calls, exitDone } = exitHarness({
-    rendererReleased: undefined,
-    adminStop: async () => ({ code: 0, stdout: '', stderr: '' }),
-  })
-  requestExit({ hostStopRequested: true })
-  assert.equal(await exitDone, 4)
-  assert.equal(calls.adminStop, 0)
 })
 
 // ── N1: the teardown publishes its TTY-release half ─────────────────────────
@@ -2290,89 +1762,4 @@ test('pre-surface startup failure retires focus reporting before exit, even if t
     await lifecycle.handleStartupFailure(new Error('startup failure'))
     assert.deepEqual(order, ['disable focus', 'abort', 'exit'])
   }
-})
-
-test('a refused Host stop publishes the SAME unconfirmed outcome the hint prints (RFL-017)', async () => {
-  const outcomes: Array<{ confirmed: boolean; detail?: string }> = []
-  const { requestExit, calls, exitDone, lines } = exitHarness({
-    rendererReleased: 'failed',
-    cleanupRejects: true,
-    adminStop: async () => ({ code: 0, stdout: '', stderr: '' }),
-    hostStopOutcome: outcome => { outcomes.push(outcome) },
-  })
-  requestExit({ hostStopRequested: true })
-  assert.equal(await exitDone, 4)
-  assert.equal(calls.adminStop, 0)
-  assert.match(lines.join('\n'), /daemon host stop refused: the terminal restore was not proven/u)
-  assert.equal(outcomes.length, 1, 'exactly ONE authoritative outcome reaches the hint fact')
-  assert.equal(outcomes[0]!.confirmed, false)
-  assert.match(outcomes[0]!.detail ?? '', /terminal was not restored, so this Client did not run the Host stop/u)
-  const hint = formatDaemonDetachHint({ profile: 'p', sessionId: 's', workStopped: false, hostStop: outcomes[0] })
-  assert.match(hint, /Daemon Host stop was not confirmed: the terminal was not restored, so this Client did not run the Host stop/u,
-    'the user-visible hint says the stop was NOT confirmed and why')
-  assert.match(hint, /daemon status/u, 'and points at the real Host-state check')
-})
-
-test('a confirmed Host stop publishes the confirmed outcome the hint prints (RFL-017)', async () => {
-  const outcomes: Array<{ confirmed: boolean; detail?: string }> = []
-  const { requestExit, calls, exitDone } = exitHarness({
-    rendererReleased: 'released',
-    adminStop: async () => ({ code: 0, stdout: '', stderr: '' }),
-    hostStopOutcome: outcome => { outcomes.push(outcome) },
-  })
-  requestExit({ hostStopRequested: true })
-  requestExit({ hostStopRequested: true })
-  assert.equal(await exitDone, 0)
-  requestExit({ hostStopRequested: true })
-  assert.equal(calls.adminStop, 1)
-  assert.deepEqual(calls.exits, [0])
-  assert.deepEqual(outcomes, [{ confirmed: true }])
-  const hint = formatDaemonDetachHint({ profile: 'p', sessionId: 's', workStopped: false, hostStop: outcomes[0] })
-  assert.match(hint, /Daemon Host stopped for this Profile\./u)
-})
-
-test('a daemon Leave pins the daemon backend in the resume command (RFL-016C)', () => {
-  const leave = formatDaemonDetachHint({
-    profile: 'pi-tui-dev',
-    sessionId: 'session-42',
-    workStopped: false,
-    backendOverride: daemonResumeBackendOverride(undefined),
-  })
-  assert.match(leave, /DSH_PI_TUI_BACKEND=daemon dsh --profile pi-tui-dev --session session-42/u)
-  assert.match(leave, /The daemon Host was not stopped by this action\./u)
-  // An UNCONFIRMED stop leaves the Host state unknown: no pin and a real check.
-  const unconfirmed = formatDaemonDetachHint({
-    profile: 'pi-tui-dev',
-    sessionId: 'session-42',
-    workStopped: false,
-    backendOverride: daemonResumeBackendOverride({ confirmed: false }),
-    hostStop: { confirmed: false, detail: 'the terminal was not restored, so this Client did not run the Host stop' },
-  })
-  assert.ok(!unconfirmed.includes('DSH_PI_TUI_BACKEND'), 'an unknown Host state must not force a backend')
-  assert.match(unconfirmed, /daemon status/u)
-})
-
-test('a confirmed Stop never forces the next launch back to daemon (RFL-019)', () => {
-  const stoppedDirect = formatDaemonDetachHint({
-    profile: 'pi-tui-dev',
-    sessionId: 'session-42',
-    workStopped: false,
-    backendOverride: daemonResumeBackendOverride({ confirmed: true }),
-    hostStop: { confirmed: true },
-  })
-  assert.ok(!stoppedDirect.includes('DSH_PI_TUI_BACKEND'),
-    'the Host is gone; the next launch follows the persisted Direct backend')
-  assert.match(stoppedDirect, /Daemon Host stopped for this Profile\./u)
-  // An UNCONFIRMED stop leaves the Host state unknown: never pin a backend,
-  // and point at the real state check instead.
-  const refused = formatDaemonDetachHint({
-    profile: 'pi-tui-dev',
-    sessionId: 'session-42',
-    workStopped: false,
-    backendOverride: daemonResumeBackendOverride({ confirmed: false }),
-    hostStop: { confirmed: false, detail: 'the terminal was not restored' },
-  })
-  assert.ok(!refused.includes('DSH_PI_TUI_BACKEND'), 'an unknown Host state must not force a backend')
-  assert.match(refused, /Daemon Host stop was not confirmed/u)
-  assert.match(refused, /daemon status/u)
 })

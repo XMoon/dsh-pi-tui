@@ -30,7 +30,11 @@ import { test } from 'vitest'
 import { connect as sdkConnect, concatBytes } from '@stencil-hq/tern'
 import type { Op, Session, TermInput, TermOutput } from '@stencil-hq/tern'
 import { EventEmitter, getEventListeners } from 'node:events'
-import { DirectInteractionPort, type HostContextLike } from '../../src/runtime/direct/interaction-direct.ts'
+import type { InteractionPort, QuestionSurfaceSnapshot, QuestionWaitClaim } from '../../src/runtime/interaction-port.ts'
+interface HostContextLike {
+  get(name: string): unknown
+  on(event: string, listener: (request: unknown, next: unknown) => unknown): () => boolean
+}
 import { createSurfaceRuntime, type SurfaceRuntime, type SurfaceRendererMount } from '../../src/app/surface/runtime.ts'
 import type { SurfaceEventRoutingSource } from '../../src/app/surface/event-routing.ts'
 import { TranscriptFolder } from '../../src/domain/transcript/folder.ts'
@@ -267,7 +271,7 @@ interface RunnerHarness {
   readonly tern: ScriptedTern
   readonly surface: SurfaceRuntime<never>
   readonly plane: HostPlane
-  readonly port: DirectInteractionPort
+  readonly port: InteractionPort
   /** Deliver one official approval request through the Host event plane. */
   readonly approvalRequest: (request: Record<string, unknown>) => Promise<unknown>
   /** Deliver one official question request through the Host event plane. */
@@ -319,7 +323,87 @@ async function mountRunnerHarness(options: {
     sessionState().questions.active = [...options.projection.active]
     sessionState().questions.settled = [...options.projection.settled]
   }
-  const port = new DirectInteractionPort(plane.ctx, sessionId => ({ session: { id: sessionId } }))
+  const port: InteractionPort = {
+    questions: {
+      onRequest: (provider) => {
+        plane.ctx.on('user-questions/request', (rawReq: unknown, next: unknown) => {
+          const req = rawReq as {
+            readonly sessionId?: string
+            readonly agent?: { readonly session?: { readonly id?: string } }
+            readonly callId?: string
+            readonly wait?: { readonly callId?: string; readonly timed?: boolean }
+            readonly questions?: readonly unknown[]
+            readonly signal?: AbortSignal
+          }
+          const sessionId = req.sessionId ?? req.agent?.session?.id ?? currentSessionId
+          return provider({
+            sessionId,
+            callId: req.callId ?? req.wait?.callId,
+            timed: req.wait?.timed === true,
+            questions: (req.questions ?? []) as never,
+            signal: req.signal,
+          }, next as () => Promise<never>)
+        })
+        return true
+      },
+      snapshot: (sessionId): QuestionSurfaceSnapshot | undefined => {
+        const proj = plane.ctx.get('sessionProjections') as { stateOf?(session: unknown, key: string): { questions?: { active?: unknown[]; settled?: unknown[] } } | undefined } | undefined
+        const state = proj?.stateOf?.({ id: sessionId }, 'userQuestions')
+        if (state?.questions === undefined) return undefined
+        const active = (state.questions.active ?? []).map(entry => ({
+          ...(entry as Record<string, unknown>),
+          sessionId,
+        }))
+        const settled = (state.questions.settled ?? []).map(entry => ({
+          ...(entry as Record<string, unknown>),
+          sessionId,
+        }))
+        return {
+          sessionId,
+          active: active as never,
+          settled: settled as never,
+          queuedReplyCallIds: new Set(),
+        }
+      },
+      subscribe: (sessionId, listener) => {
+        const proj = plane.ctx.get('sessionProjections') as { onChanged?(l: (session?: { id?: string }, key?: string) => void): () => void } | undefined
+        return proj?.onChanged?.((session, key) => {
+          if (key !== 'userQuestions' && key !== 'inbox') return
+          if (session?.id !== sessionId) return
+          listener()
+        })
+      },
+      claimTimedWait: async (_sessionId, callId, signal): Promise<QuestionWaitClaim | undefined> => {
+        if (signal?.aborted) return undefined
+        const controller = new AbortController()
+        const onAbort = (): void => { controller.abort() }
+        signal?.addEventListener('abort', onAbort, { once: true })
+        const uq = plane.ctx.get('userQuestions') as { attachWait(agent: unknown, id: string, sig: AbortSignal): AsyncIterable<{ remainingMs: number }> }
+        const iter = uq.attachWait(undefined, callId, controller.signal)[Symbol.asyncIterator]()
+        const first = await iter.next()
+        if (first.done) { signal?.removeEventListener('abort', onAbort); return undefined }
+        const ended = (async () => {
+          try { while (!(await iter.next()).done) {} } catch {} finally { signal?.removeEventListener('abort', onAbort) }
+        })()
+        return {
+          remainingMs: first.value.remainingMs,
+          ended,
+          release: () => { controller.abort() },
+        }
+      },
+      answerContinued: async (_sessionId, callId, answer) => {
+        const uq = plane.ctx.get('userQuestions') as { answer(agent: unknown, id: string, ans: AskUserQuestionAnswer): boolean }
+        return uq.answer(undefined, callId, answer) ? 'queued' : 'not-continued'
+      },
+    },
+    onApprovalRequest: (listener) => {
+      plane.ctx.on('approval/request', (rawReq: unknown, next: unknown) => {
+        const req = rawReq as Record<string, unknown> & { readonly agent?: { readonly session?: { readonly id?: string } } }
+        const sessionId = typeof req.sessionId === 'string' ? req.sessionId : req.agent?.session?.id
+        return listener({ ...req, ...(sessionId === undefined ? {} : { sessionId }) } as never, next as never)
+      })
+    },
+  }
 
   let folder = new TranscriptFolder()
   let mountedRenderer: TspRenderer | undefined
@@ -359,8 +443,6 @@ async function mountRunnerHarness(options: {
     extendLoadedHistory: () => false,
     settleLocalSubmitAck: () => {},
     markSubmitLatency: () => {},
-    observeDurableSubmission: () => {},
-    observeDirectPendingSubmissionEvent: () => false,
     markContextDirty: () => {},
     refreshContextMeasurement: () => {},
     currentWorkingFromLog: () => false,
@@ -431,11 +513,9 @@ async function mountRunnerHarness(options: {
     workspaceRoot: '/tmp',
     iconStyle: 'emoji',
     displayState: { preset: 'compact' },
-    historySearchSource: { search: () => Promise.reject(new Error('not exercised')) },
     readImage: () => Promise.reject(new Error('not exercised')),
     imageScope: () => undefined,
     present: { call: () => undefined, result: () => undefined },
-    sessionCwd: () => '/tmp',
     captureHistoryScope: () => ({ sessionId: currentSessionId, isCurrent: () => true }),
     onTerminalResize: () => {},
     copySelection: async () => false,

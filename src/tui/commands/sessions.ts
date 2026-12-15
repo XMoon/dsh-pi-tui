@@ -24,7 +24,7 @@ import type {
 import { TransitionInProgressError } from '../../app/session/operation-barrier.ts'
 import { SessionScopeSupersededError, type SessionScope } from '../../app/session/scope.ts'
 import { SessionArchivedAdmissionError, sessionArchivedAdmissionNotice } from '../../app/session/archive-admission.ts'
-import { SessionNavigationStopError, type NavigationIntent, type TransitionOutcome } from '../../app/session/transition.ts'
+import type { TransitionOutcome } from '../../app/session/transition.ts'
 import type { SessionSwitchOutcome } from '../../app/session/runtime.ts'
 import { cancellationError, isCancellation, runOwned } from '../../runtime/process/tasks.ts'
 import { safeErrorMessage } from '../../runtime/process/errors.ts'
@@ -1169,30 +1169,12 @@ export function createSessionCommands(deps: SessionCommandDeps): SessionCommandR
         // navigation scope or awaiting preflight.
         runner.supersedeFirstActivation?.('navigation')
         // The ORIGINAL session generation/navigation identity, captured
-        // SYNCHRONOUSLY: a Direct (`stop-and-quiesce`) navigation stop must
-        // address exactly the owner the user chose to leave, never a
-        // replacement published while this intent waited behind another
-        // transition; a Remote (`detach-client`) navigation uses the same
-        // capture only for its stale/superseded fence. The runtime fills in
-        // `admission.oldStopAccepted` before the transaction body runs (false
-        // when no Host stop is dispatched).
-        const navigation: NavigationIntent = {
-          scope: runner.captureSessionScope(),
-          admission: { oldStopAccepted: false },
-        }
-        // Remote explicit New pins the official Connection generation at the
-        // gesture. Direct keeps the ordinary pre-generated fresh-id path.
+        // SYNCHRONOUSLY: the transition admission must fence exactly the scope
+        // the user chose to leave, never a replacement published while this
+        // intent waited behind another transition.
+        const navigationScope = runner.captureSessionScope()
         const workspaceNewCapture: WorkspaceNewConversationCapture | undefined =
-          runner.backendKind === 'remote' ? runner.agents.captureWorkspaceNewConversation?.() : undefined
-        // The quiesce callback is the ONLY proof that the old Turn reached
-        // idle. An accepted stop is just a REQUEST until then.
-        let oldOwnerQuiesced = false
-        const stopNote = (): string => {
-          if (!navigation.admission.oldStopAccepted) return ''
-          return oldOwnerQuiesced
-            ? '; old turn stopped (cannot resume)'
-            : '; turn stop requested (not yet confirmed)'
-        }
+          runner.agents.captureWorkspaceNewConversation?.()
         // Returned AND thrown typed settlements share ONE command translation.
         // A locally superseded create owns nothing: no error card, no success
         // text, no commit callback and no attachment consumption. The machine
@@ -1207,12 +1189,12 @@ export function createSessionCommands(deps: SessionCommandDeps): SessionCommandR
           return error.ownership === 'superseded' ? { kind: 'success' } : undefined
         }
         try {
-          if (runner.backendKind === 'remote' && workspaceNewCapture === undefined) {
+          if (workspaceNewCapture === undefined) {
             return done({ kind: 'error', text: 'fresh session creation failed: the remote connection is not connected' })
           }
           // WS-2 Workspace pre-selection BEFORE the navigation transition: a
           // refused directory, an unknown Workspace or an offline Host must not
-          // stop the old owner, flush/consume drafts or dispatch a Session.
+          // disturb the old owner, consume drafts or dispatch a Session.
           // `source-session` asks for the captured Session's official Host
           // membership (never the Client launch/effective cwd); a sessionless
           // `/new` offers the Client launch directory as a Host path proposal.
@@ -1226,22 +1208,23 @@ export function createSessionCommands(deps: SessionCommandDeps): SessionCommandR
           // The sessionless mount may still be verifying the launch directory:
           // wait for that ONE request before capturing, so its committed
           // revision is the one this create revalidates (never a stale token).
-          if (navigation.scope.sessionId === undefined) {
+          if (navigationScope.sessionId === undefined) {
             // EVERY sessionless start (including an explicit Folder
             // workspace-id) consumes the next-intent capture, so all of them
             // must wait for the mount preflight's committed revision.
             await runner.awaitWorkspacePreflight?.()
           }
           if (options.workspaceIntent !== undefined) {
-            if (navigation.scope.sessionId === undefined) nextIntentCapture = workspaceNextIntent.capture()
+            if (navigationScope.sessionId === undefined) nextIntentCapture = workspaceNextIntent.capture()
             intent = options.workspaceIntent
-          } else if (navigation.scope.sessionId === undefined) {
+          } else if (navigationScope.sessionId === undefined) {
             nextIntentCapture = workspaceNextIntent.capture()
             if (nextIntentCapture === undefined) {
               // UNSELECTED: there is no Host Workspace to create in. Refuse
-              // BEFORE any transition/stop/flush; the Welcome's existing
-              // Browser entry is the one place to choose one (ensureSession
-              // opens it through promptWorkspaceSelection on its own refusal).
+              // BEFORE any transition or draft consumption; the Welcome's
+              // existing Browser entry is the one place to choose one
+              // (ensureSession opens it through promptWorkspaceSelection on
+              // its own refusal).
               return done({ kind: 'error', text: 'Choose a Host workspace before starting a session' })
             }
             // The AUTO candidate's local evidence is re-proved at THIS create
@@ -1263,7 +1246,7 @@ export function createSessionCommands(deps: SessionCommandDeps): SessionCommandR
             }
             intent = nextIntentCapture.intent
           } else {
-            intent = { kind: 'source-session', sessionId: navigation.scope.sessionId }
+            intent = { kind: 'source-session', sessionId: navigationScope.sessionId }
           }
           let workspace: ResolvedWorkspaceSelection
           try {
@@ -1275,11 +1258,11 @@ export function createSessionCommands(deps: SessionCommandDeps): SessionCommandR
             // pre-commit selection to WorkspaceSelectionError('superseded'),
             // which stays the documented silent/no-ownership path below.
             if (isCancellation(error)) throw error
-            if (!runner.isSessionScopeCurrent(navigation.scope)
+            if (!runner.isSessionScopeCurrent(navigationScope)
               || (nextIntentCapture !== undefined && !nextIntentCapture.isCurrent())
               || (error instanceof WorkspaceSelectionError && error.kind === 'superseded')) {
               // A stale/superseded selection owns nothing: silent, exactly like
-              // a superseded create. Nothing was stopped, flushed or created.
+              // a superseded create. Nothing was dispatched or created.
               return done({ kind: 'success' })
             }
             if (error instanceof WorkspaceSelectionError
@@ -1290,7 +1273,7 @@ export function createSessionCommands(deps: SessionCommandDeps): SessionCommandR
                 kind: 'workspace-refused',
                 result: { kind: 'error', text: `fresh session creation failed: ${safeErrorMessage(error)}` },
                 failure: error,
-                subject: navigation.scope,
+                subject: navigationScope,
               }
             }
             return done({ kind: 'error', text: `fresh session creation failed: ${safeErrorMessage(error)}` })
@@ -1298,18 +1281,13 @@ export function createSessionCommands(deps: SessionCommandDeps): SessionCommandR
           if (nextIntentCapture !== undefined && !nextIntentCapture.isCurrent()) {
             return done({ kind: 'error', text: 'workspace selection changed before fresh session creation' })
           }
-          if (!runner.isSessionScopeCurrent(navigation.scope)) return done({ kind: 'success' })
+          if (!runner.isSessionScopeCurrent(navigationScope)) return done({ kind: 'success' })
           return done(await runner.withSessionTransition(async () => {
-            // The unified transaction: the old session is flushed BEFORE the
-            // fresh session is created, the commit is synchronous, and a failure
+            // The unified transaction: the commit is synchronous, and a failure
             // anywhere before the create leaves the current session untouched
             // (no published child to roll back).
             // The concrete preset id is resolved ONCE and rides the create (a
             // rejected create is NEVER retried — the old session stays current).
-            // The preset COMPOSITION (setup callback) is resolved inside the
-            // Direct session lifecycle from this id — the command surface only
-            // ever sees the identity (migration M1.11).
-            const freshSessionId = workspaceNewCapture === undefined ? newSessionId() : undefined
             let resolved
             try {
               resolved = await runner.catalog.presets.resolve(runner.effectivePresetId, runner.signal)
@@ -1319,7 +1297,7 @@ export function createSessionCommands(deps: SessionCommandDeps): SessionCommandR
               // cancellation. Any OTHER failure keeps its real diagnostic — never
               // mislabeled as a cancellation.
               if (isCancellation(error) || runner.signal.aborted) throw error
-              return { kind: 'error', text: `fresh session creation failed: ${safeErrorMessage(error)}${stopNote()}` }
+              return { kind: 'error', text: `fresh session creation failed: ${safeErrorMessage(error)}` }
             }
             // Coordinate with the newest sessionless `/model` global-default write
             // BEFORE dispatching the create (v2 §0.8.3/§0.8.4): quiesce EVERY
@@ -1338,20 +1316,13 @@ export function createSessionCommands(deps: SessionCommandDeps): SessionCommandR
               // no create is dispatched (the old session stays current) and the
               // owned task settles the abort as a cancellation.
               if (isCancellation(error) || runner.signal.aborted) throw error
-              return { kind: 'error', text: `fresh session creation failed: ${safeErrorMessage(error)}${stopNote()}` }
+              return { kind: 'error', text: `fresh session creation failed: ${safeErrorMessage(error)}` }
             }
             const steps = {
-              // Remote explicit New has no candidate-owned identity: the Host's
-              // returned id is the only committed target. Direct keeps its
-              // pre-generated fresh id and existing opening journal.
-              target: freshSessionId === undefined
-                ? { header: { cwd: workspace.path } }
-                : { id: String(freshSessionId), header: { cwd: workspace.path } },
-              onOldOwnerQuiesced: () => { oldOwnerQuiesced = true },
+              target: { header: { cwd: workspace.path } },
               create: async () => {
                 // Re-wait immediately before dispatch: a newer sessionless /model may
-                // have started between the first wait and here, and the Direct
-                // adapter activates the Agent from the persisted Host default.
+                // have started between the first wait and here.
                 await runner.awaitPendingDefaultWrite(signal)
                 if (nextIntentCapture !== undefined && !nextIntentCapture.isCurrent()) {
                   throw new WorkspaceSelectionError('superseded', 'workspace selection changed before fresh session creation')
@@ -1376,50 +1347,31 @@ export function createSessionCommands(deps: SessionCommandDeps): SessionCommandR
                 if (nextIntentCapture !== undefined && !nextIntentCapture.isCurrent()) {
                   throw new WorkspaceSelectionError('superseded', 'workspace selection changed before fresh session creation')
                 }
-                if (workspaceNewCapture !== undefined) {
-                  return runner.agents.create({
-                    workspaceId: workspace.workspaceId,
-                    agentPreset: resolved.id,
-                    capture: workspaceNewCapture,
-                    signal,
-                  })
-                }
-                if (freshSessionId === undefined) throw new Error('fresh Session id was not generated')
                 return runner.agents.create({
-                  sessionId: String(freshSessionId),
-                  // The official Host Workspace identity is the ONE directory
-                  // authority; no cwd crosses this request. The Host resolves
-                  // the durable directory from its own registry.
                   workspaceId: workspace.workspaceId,
-                  // The semantic `agentPreset` is the SINGLE preset authority; the
-                  // Direct adapter persists the actually composed preset into the
-                  // durable header. Never duplicate it into generic meta.
                   agentPreset: resolved.id,
+                  capture: workspaceNewCapture,
+                  signal,
                 })
               },
             }
-            let result: TransitionOutcome<unknown>
-            if (freshSessionId === undefined) {
-              const transition = runner.transitionToActualId
-              if (transition === undefined) throw new Error('actual-id session transition is unavailable')
-              result = await transition({
-                ...steps,
-                target: { header: { cwd: workspace.path } },
-                isCommitCurrent: () => !signal.aborted
-                  && !runner.signal.aborted
-                  && runner.isSessionScopeCurrent(navigation.scope)
-                  && (nextIntentCapture?.isCurrent() ?? true)
-                  && (workspaceNewCapture?.isCurrent?.() ?? true),
-              })
-            } else {
-              result = await runner.transitionTo({ ...steps, target: { id: String(freshSessionId), header: { cwd: workspace.path } } })
-            }
+            const transition = runner.transitionToActualId
+            if (transition === undefined) throw new Error('actual-id session transition is unavailable')
+            const result: TransitionOutcome<unknown> = await transition({
+              ...steps,
+              target: { header: { cwd: workspace.path } },
+              isCommitCurrent: () => !signal.aborted
+                && !runner.signal.aborted
+                && runner.isSessionScopeCurrent(navigationScope)
+                && (nextIntentCapture?.isCurrent() ?? true)
+                && (workspaceNewCapture.isCurrent?.() ?? true),
+            })
             if (!result.ok) {
               if (result.error instanceof LifecycleError) {
                 const settled = typedCreateSettlement(result.error)
                 if (settled !== undefined) return settled
               }
-              return { kind: 'error', text: `${result.message}${stopNote()}` }
+              return { kind: 'error', text: result.message }
             }
             // The ONE genuine commit checkpoint: the transition really
             // published the fresh Session. A later local cleanup failure must
@@ -1433,36 +1385,30 @@ export function createSessionCommands(deps: SessionCommandDeps): SessionCommandR
             // Exact-binding reuse and the sessionless first-owner path keep the
             // active draft and staged attachments. Direct fresh New keeps its
             // pre-PR successful-cleanup condition; `ownerReplaced` is Remote-only.
-            if (freshSessionId !== undefined || result.ownerReplaced === true) {
+            if (result.ownerReplaced === true) {
               runner.imageStore.clearUnpinned()
               runner.fileStore?.clearUnpinned()
             }
             return {
               kind: 'success',
-              text: freshSessionId === undefined
-                ? result.degraded === true ? 'Session committed' : 'Session ready'
-                : 'started a fresh session',
+              text: result.degraded === true ? 'Session committed' : 'Session ready',
             }
-          }, navigation))
+          }, navigationScope))
         } catch (error) {
-          if (error instanceof SessionNavigationStopError) {
+          if (error instanceof SessionScopeSupersededError) {
             // A stale capture is a locally SUPERSEDED navigation (another
             // navigation already published): the surface moved, so this result
             // owns nothing — silent, exactly like the superseded create path.
-            // A refused/unproven stop aborts BEFORE any child work; the message
-            // already states whether the old Turn may have been stopped.
-            if (error.settlement === 'stale') return done({ kind: 'success' })
-            return done({ kind: 'error', text: `fresh session creation failed: ${error.message}` })
+            return done({ kind: 'success' })
           }
           if (isCancellation(error) || runner.signal.aborted) throw error
           if (error instanceof LifecycleError) {
             const settled = typedCreateSettlement(error)
             if (settled !== undefined) return done(settled)
           }
-          // The transition can THROW after the quiesce (a synchronous commit
-          // seam): keep the phase fact in the user-visible failure instead of
-          // letting the generic command path drop it.
-          return done({ kind: 'error', text: `${safeErrorMessage(error)}${stopNote()}` })
+          // The transition can THROW (a synchronous commit seam): return the
+          // real failure instead of letting the generic command path drop it.
+          return done({ kind: 'error', text: safeErrorMessage(error) })
         } finally {
           freshSessionInFlight = false
         }

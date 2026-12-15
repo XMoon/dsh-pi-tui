@@ -35,12 +35,9 @@ test('the Remote Task source keys reads by live owner generation and session', a
     remoteSources: {
       task: { readDescendants: async (sessionId: string) => { reads.push(sessionId); return undefined } },
     } as never,
-    subagents: undefined, jobs: undefined,
-    agents: { get: () => undefined },
     currentSessionId: () => id,
     generation: () => generation,
     isCleanedUp: () => cleaned,
-    currentDirectSessionId: () => undefined,
   })
   assert.ok(taskRead)
   const first = taskRead.currentKey()
@@ -445,12 +442,6 @@ const indexSource = compositionSource()
 // A4-6: the Task Browser / Job viewer / Workflow-action wiring moved into the
 // surface owner, so these locks are re-anchored to the new owner (the runner
 // keeps only the narrow injected capability + the runner-side event routing).
-// A5b-1: the synchronous session-generation bump moved into the
-// session-presentation owner, so the bump lock follows the authority there.
-const presentationSource = readFileSync(
-  join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'src', 'app', 'surface', 'session-presentation.ts'),
-  'utf8',
-)
 const surfaceSource = readFileSync(
   join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'src', 'app', 'surface', 'runtime.ts'),
   'utf8',
@@ -498,29 +489,6 @@ test('the runner wires agent/status to the membership-gated RUNTIME-only refresh
     'the surface runtime-only refresh must re-project the cached catalog')
   assert.ok(!runtimeOnly.includes('refreshCatalog'),
     'the surface runtime-only refresh must never re-list descendants')
-})
-
-test('a session switch closes the open task browser, CLEARS the badge synchronously and resets the runtime coordinator', () => {
-  // The session bump delegates its synchronous Task Center reset to the surface
-  // owner (`surface.resetTasks`, A4-6); the invariant spans the runner seam and
-  // the surface implementation.
-  const bumpStart = presentationSource.indexOf('const resetForGeneration')
-  const bumpEnd = presentationSource.indexOf('const initLiveSession')
-  assert.ok(bumpStart >= 0, 'the session-generation bump must exist in the session-presentation owner')
-  assert.ok(bumpEnd > bumpStart, 'the bump slice must end at the next owner declaration')
-  const bump = presentationSource.slice(bumpStart, bumpEnd)
-  assert.ok(bump.includes('surface.resetTasks()'), 'the session bump must reset the surface-owned Task Center')
-  const reset = taskSource.slice(taskSource.indexOf('resetTasks() {'))
-  assert.ok(reset.includes('const browserHandle = activeTaskBrowser'), 'the session bump must capture the open browser')
-  assert.ok(reset.includes('browserHandle?.close()'), 'the session bump must close the open browser')
-  assert.ok(reset.includes('taskRuntime?.reset()'), 'the session bump must drop the cached catalog')
-  // PR review P2: the OLD session's running badge must not hang on the
-  // footer until the new session's async listing lands (a failed listing
-  // must never leave a stale badge either) — the bump clears it
-  // SYNCHRONOUSLY.
-  assert.ok(reset.includes('setAgents([])'), 'the session bump must clear the badge synchronously')
-  assert.ok(reset.includes('taskBrowserRows = []'), 'the session bump must clear the row identity source')
-  assert.ok(reset.includes('activeTaskBrowserToken = undefined'), 'the session bump must invalidate delayed browser actions')
 })
 
 test('openTasksBrowser seeds the FIRST FRAME from the cached runtime and gates interrupt execution with the SAME predicate (PR review P3)', () => {

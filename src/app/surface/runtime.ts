@@ -363,14 +363,8 @@ export interface SurfaceInputBinding {
    * (`ApplicationEvents.events.onSubmit`), so a TSP Enter rides the ONE
    * `SubmissionController` — never a renderer-owned writer. The renderer
    * clears the composer BEFORE this call (§3.4 ordering).
-   *
-   * TSP I-A: `scopeToken` is the accepted submission's OCCURRENCE token from
-   * the renderer's recall kernel, forwarded verbatim into the existing
-   * submission entry so the write owner can settle exactly that occurrence;
-   * `undefined` whenever the recall did not accept the input (refused by the
-   * History policy, blank, or a shell line TSP does not present).
    */
-  submit(text: string, request: ComposerSubmitRequest, scopeToken?: number): void
+  submit(text: string, request: ComposerSubmitRequest): void
   /** PR2: the synchronous submit admission (see `TuiAppEventsBase`). */
   beginComposerSubmission?(text: string, request: ComposerSubmitRequest | 'steer'): 'held' | 'legacy' | 'refused'
   /** The draft-steer entry (B2): `ApplicationEvents.events.onSteer`. */
@@ -639,12 +633,11 @@ export function createSurfaceDraftImageProjection(
 
 /**
  * TSP I-E: the ONE read-only History-search capability bundle a mounted renderer
- * receives at the mount. It is a forwarding projection of the SAME three inputs
- * the PiTui branch already gets through {@link buildOptions} — the single
- * `HistorySearchSource`, the live session cwd and the one atomic
- * `captureHistoryScope()` bridge — so a TSP mount never constructs a second
- * source, never re-derives a Session identity and never reads the history file
- * or the `InputHistory` owner itself.
+ * receives at the mount. It forwards the SAME official Remote accepted-history
+ * inputs the PiTui branch gets through {@link buildOptions}: the atomic
+ * `captureHistoryScope()` bridge, the private Host read, the composition-owned
+ * seat factory and its diagnostics channel. No renderer constructs a second
+ * history authority or re-derives Session identity/currentness.
  *
  * Like {@link TspInlineAttachmentStake}, this mirror is declared by its OWNING
  * layer and consumed structurally, because the application layer never imports
@@ -652,13 +645,9 @@ export function createSurfaceDraftImageProjection(
  * `app-imports-tui`).
  */
 export interface TspHistorySearchBinding {
-  /** The runner-owned search source: the ONLY history read authority. */
-  readonly source: TuiAppOptions['historySearchSource']
-  /** The live session cwd, read once per Ctrl+R open by the seat. */
-  readonly cwd: () => string
-  /** The ONE atomic History currentness capture (exact owner + generation). */
+  /** The ONE atomic History currentness capture (exact owner + generation + Remote scope face). */
   readonly captureScope: () => HistoryOpenScope
-  /** The Remote-only private Host read; absent on Direct. */
+  /** The private Host accepted-history read port. */
   readonly read?: unknown
   /** The composition-owned concrete Remote seat factory; opaque here. */
   readonly createRemoteSeat?: unknown
@@ -831,9 +820,8 @@ export interface SurfaceMountDeps {
   readonly iconStyle: OptionCapability<'iconStyle'>
   /** The shared canonical display authority. */
   readonly displayState: OptionCapability<'displayState'>
-  /** Ctrl+R input-history source (the runner owns its filesystem IO). */
-  readonly historySearchSource: TuiAppOptions['historySearchSource']
-  /** The Remote-only private Host accepted-history read; absent on Direct. */
+  /** The private Host accepted-history read; absent means no Remote seat
+   *  capability, so Ctrl+R is refused as an optional-seat no-op. */
   readonly historySearchRead?: unknown
   /** The composition diagnostics channel for the Remote seat's detached reads. */
   readonly historySearchDiag?: Diag
@@ -863,8 +851,6 @@ export interface SurfaceMountDeps {
   readonly imageScope: () => unknown
   /** Tool-card presentation bridge (the runner resolves the live tool registry). */
   readonly present: OptionCapability<'present'>
-  /** The live session cwd the history search's `current` scope resolves against. */
-  readonly sessionCwd: () => string
   /** The ONE atomic History currentness capture (Phase 3B / B3-B): the
    *  application composition reads the runtime's single `SessionScopeAuthority`
    *  ONCE per Ctrl+R open and hands the TUI a `{ sessionId, isCurrent }` pair.
@@ -2657,10 +2643,9 @@ export function createSurfaceRuntime<Event extends RoutedSessionEvent>(options: 
     const pending = sessionId === undefined
       ? undefined
       : source.pendingSnapshot(sessionId)
-    // The client-local echoes are read from the submission-presentation seam
-    // (Direct ledger today; the official pendingSubmissions source on the
-    // experimental Remote path) so the two optimistic identities never run
-    // together. The join below is the single authoritative rule.
+    // The optimistic echoes are read from the injected submission-presentation
+    // source (the official `pendingSubmissions` projection). The join below is
+    // the single authoritative rule.
     const subjectEchoes = source.submissionEchoes(sessionId) ?? []
     const { queued, tail, running } = buildPendingPresentation({
       pending,
@@ -2671,7 +2656,7 @@ export function createSurfaceRuntime<Event extends RoutedSessionEvent>(options: 
     // (steering/transcript) is own input that may take the viewport. A local
     // QUEUED echo lives in the queue pane (chrome), and an authoritative
     // `context` occurrence is background/injected input — neither may move
-    // the viewport. The key set is derived from the LEDGER (not the visible
+    // the viewport. The key set is derived from the echo set (not the visible
     // rows), so an authoritative rpc-correlated replacement — or the Host
     // claim that re-presents the echo before the durable message — never
     // counts as a second new own input.
@@ -3372,16 +3357,13 @@ export function createSurfaceRuntime<Event extends RoutedSessionEvent>(options: 
 
   const buildOptions = (deps: SurfaceMountDeps, imageLoader: ImageLoader, svgRasterLoader: SvgRasterLoader | undefined): TuiAppOptions => ({
     ...(deps.onTerminalOwnership === undefined ? {} : { onTerminalOwnership: deps.onTerminalOwnership }),
-    // Ctrl+R input-history search: the runner owns the IO (the file-backed
-    // source + the known-cwd identity map), the surface owns the panel
-    // lifecycle (plan §27 — TuiApp never touches the filesystem).
-    historySearchSource: deps.historySearchSource,
-    historySearchCwd: () => deps.sessionCwd(),
+    // Ctrl+R input-history search: the runner owns the Host/search authority,
+    // the surface owns the panel lifecycle.
     ...(deps.historySearchRead === undefined ? {} : { historySearchRead: deps.historySearchRead }),
     ...(deps.historySearchDiag === undefined ? {} : { historySearchDiag: deps.historySearchDiag }),
     ...(deps.historySeatFactory === undefined ? {} : { historySeatFactory: deps.historySeatFactory }),
     // Feature History PR2-A: the process recall memory forwarded to the PiTui
-    // mount (absent on Direct, where the renderer owns the scoped kernel).
+    // mount.
     ...(deps.inputRecall === undefined ? {} : { inputRecall: deps.inputRecall }),
     // The Session currentness bridge (Phase 3B / B3-B): the application
     // composition captured ONE scope authority pair for this open; the TUI
@@ -3776,17 +3758,15 @@ export function createSurfaceRuntime<Event extends RoutedSessionEvent>(options: 
         // TSP-7 PR-A: the mount receives the READ-ONLY projection of the ONE
         // store (`status`), never the store itself — the surface stays the sole
         // writer and the renderer can only sample an already-committed snapshot.
-        // TSP I-E: the History-search binding is the SAME three read-only
-        // inputs the PiTui branch already receives — the one search source, the
-        // live session cwd and the one atomic currentness bridge. Nothing here
-        // constructs a second source, reads a history file or re-derives a
-        // Session identity; the renderer's seat consumes exactly this bundle.
+        // TSP I-E: the History-search binding is the SAME official Remote
+        // inputs the PiTui branch receives — the atomic currentness bridge, the
+        // Host read, the seat factory and diagnostics. Nothing here constructs
+        // a second source, reads a history file or re-derives a Session
+        // identity; the renderer's seat consumes exactly this bundle.
         const mounted = deps.renderer.mount(
           { imageLoader, imageScope: deps.imageScope, draftImages },
           { snapshot: () => status.snapshot() },
           {
-            source: deps.historySearchSource,
-            cwd: () => deps.sessionCwd(),
             captureScope: deps.captureHistoryScope,
             ...(deps.historySearchRead === undefined ? {} : { read: deps.historySearchRead }),
             ...(deps.historySearchDiag === undefined ? {} : { diag: deps.historySearchDiag }),
@@ -3837,7 +3817,7 @@ export function createSurfaceRuntime<Event extends RoutedSessionEvent>(options: 
           ...(deps.events.sessionActivity === undefined
             ? {}
             : { sessionActivity: () => deps.events.sessionActivity!() }),
-          submit: (text, request, scopeToken) => deps.events.onSubmit(text, request, scopeToken),
+          submit: (text, request) => deps.events.onSubmit(text, request),
           // PR2: the ONE synchronous admission shared with the application.
           // Absent wiring keeps the pre-PR2 (clear-first) TSP sequence.
           beginComposerSubmission: (text, request) =>

@@ -14,8 +14,8 @@ Session writer ownership has exactly two layers on the master baseline:
 The [session ownership core](../../src/app/session/ownership-core.ts) owns the
 current owner, generation, navigation epoch, transition gate, operation barrier
 and owner-release ledger. The bound session runtime coordinates commit and
-retirement through consumer-owned ports. The runner retains surface providers
-and Direct composition; backend adapters own their own retirement semantics.
+retirement through consumer-owned ports. The runner retains surface providers;
+the Remote adapter owns Client reference retirement.
 
 ## Host writer ownership: DSH SessionHandle + SessionWriteLease
 
@@ -48,13 +48,6 @@ while keeping its two Session v2 event planes distinct:
   durable settlement, and is not used as a second persistence format. Its
   `block-end` control carries the completed content block; the TUI replaces
   that block index in the live projection rather than appending a duplicate.
-  The Direct adapter also retains the active prefix per exact live Agent for a
-  late subagent-viewer attach, clears it at end/restart/disposal, and never
-  writes that transient baseline to the durable Session. A continuable child
-  viewer follows the current registered Agent lifecycle, so a same-session
-  cold-resume after disposal rebinds to the new Agent at `turn/start` (before
-  the first assistant frame) while delayed frames from the retired Agent remain
-  fenced.
 
 The session picker consumes the semantic list and zero-I/O projection-cache
 seams only. It never observes a cold Session merely to fill a label and never
@@ -91,9 +84,8 @@ and the first-session creation. Before the gate, two such workflows could
 overlap across their awaits:
 
 - a fork child can be published while the visible surface moves; publication
-  is not rolled back because the persisted child is authoritative. The stale
-  child owner is parked in a Direct-only pool and a later `/sessions` open
-  claims it instead of starting a second writer;
+  is not rolled back because the persisted child is authoritative. A stale
+  adoption releases its Client reference; a later selection can open the child;
 - a rewind adoption's identity check could pass, then yield across the
   old-owner retirement await, letting a concurrent switch land and later be
   overwritten by the first continuation. The adoption critical section now
@@ -103,7 +95,7 @@ overlap across their awaits:
 
 `src/app/session/transition-gate.ts` is a **process-local single-writer queue**: ordinary
 session transitions run inside `SessionTransitionGate.run`, held from BEFORE
-the child create or Direct `resume` until the transaction settles. Host fork
+the child create or open until the transaction settles. Host fork
 dispatch is intentionally outside this destructive transition queue; only a
 known-current fork adoption enters the gate for the visible handoff and
 old-owner retirement. Tasks are strictly FIFO; a rejected task fails its own
@@ -117,45 +109,18 @@ On top of the gate, ordinary session transitions share ONE transaction shape
 (`runner.transitionTo`), whose phase order — fixed in `src/app/session/transition.ts`
 (`runTransitionTo`, exercised through the Session runtime) — is the whole point:
 
-1. QUIESCE OLD — a `stop-and-quiesce` backend runs `old.whenIdle()` then the
-   FINAL flush; a `detach-client` backend runs neither (the Host Turn it is
-   leaving keeps running, its `flush` is a Client no-op, and the admitted
-   writers already drained in the barrier). May fail → abort, ZERO child side
-   effects. For a USER NAVIGATION (`/new`, a selected-session switch) the
-   session runtime has ALREADY applied the backend's navigation ownership at
-   the transition admission, BEFORE the admitted writers drained (see
-   "Navigation ownership"): a `stop-and-quiesce` backend sent ONE exact-owner
-   stop and this quiesce waits for that stopped Turn to actually end, a
-   `detach-client` backend sent no stop and has nothing to wait for. `/preset`
-   and the other ordinary transitions never stop the owner they are replacing.
-2. ALL TUI-owned preflight (preset/composition/stale checks — BEFORE the
-   DSH boundary, so failures abort with ZERO side effects).
-3. create/open the CHILD — may fail → abort; once it SUCCEEDS the child
-   is published (`session/created` → persistence may already write its
-   seed) and there is NO failure path after this point that may be
-   interpreted as "the child never happened": `dispose()` stops an agent
-   but never deletes a persisted session, and dsh has no durable rollback
-   API. A rejection is NEVER retried (no same-ID recovery): the old
-   session stays current and the user may retry.
+1. ADMISSION — capture the navigation scope, freeze new writers and drain
+   admitted Client writers. Navigation does not stop or wait for a Host Turn.
+2. ALL TUI-owned preflight (preset/composition/stale checks) precedes dispatch.
+3. CREATE/OPEN the target once. A pre-publication rejection leaves the old
+   Session current; known Host publication is never rolled back, and an
+   indeterminate outcome is not replayed.
 4. COMMIT — a synchronous critical section: the generation reset runs BEFORE
-   the new owner is published into the ownership core
-   (`runOrdinaryCommit`, `src/app/session/commit-order.ts`), with no awaits
-   between its steps.
-5. RETIRE — retire the OLD owner through the retirement port: a
-   `stop-and-quiesce` backend runs its official session-close order (see the
-   session-owner retirement section) and waits for the committed child's
-   abort-aware idle; a `detach-client` backend only releases the replaced
-   Client reference, and its committed child is NOT waited to idle before the
-   surface init/catalog (the target may legitimately be running). Child
-   surface/catalog work is best-effort and the committed child always stands.
-   When the transition runs INSIDE a DSH command execution (the official
-   command executor dispatches `/new`), the `stop-and-quiesce` retirement is
-   ARRANGED here but the captured OLD owner's physical retirement is deferred
-   to that command's settlement: the executor appends `command/done` to the
-   OLD Session only after the handler returns, so detaching it in the handler
-   would lose the append. The committed child's checkpoint, quiesce and
-   surface/catalog work keep their positions (see "Command-backed transition
-   settlement").
+   the new owner is published (`runOrdinaryCommit`, `src/app/session/commit-order.ts`),
+   with no awaits between its steps.
+5. RETIRE — release the replaced Client reference, then initialize the committed
+   target's live surface and catalog without waiting for Host idle. A failure
+   after publication does not roll back the committed child.
 
 ### Actual-id create adoption and exact-binding reuse
 
@@ -187,55 +152,34 @@ degraded until a current live refresh (`/reload` or live invalidation) or a
 new explicit Session switch confirms a ready owner, without replaying rejected
 input or issuing a second create. Known-published or indeterminate create
 failures block implicit retries until an explicit Use or committed navigation.
-Direct keeps its deferred `commitFirstSession` path unchanged.
 
 ### Fork dispatch and adoption
 
-`/fork` and `/rewind` are deliberately not ordinary transition transactions.
-They capture the source identity and navigation epoch, dispatch the semantic
-Host fork immediately without `whenIdle()` or the destructive transition gate,
-and keep the operation in the session runtime's pending-fork ledger through
-adoption or parking. The Host boundary fixes the completed-turn cut at
-admission, so a busy source is not waited to a later boundary.
+`/fork` and `/rewind` capture the source identity and navigation epoch and
+dispatch the semantic Host fork without waiting for idle or entering the
+transition gate. The pending-fork ledger covers dispatch and adoption. The
+Host boundary fixes the completed-turn cut at admission.
 
-When a known child settles, the runner rechecks the captured identity. A newer
-navigation leaves the visible surface unchanged and parks the successful Direct
-owner; it does not roll back the published child. If the identity is current,
-a short gated handoff swaps the visible handle, bumps the generation, restores
-rewind draft state, and retires the old owner. The adoption's post-commit child
-phase follows the SAME `navigationKind` the ordinary transition consumes: a
-`stop-and-quiesce` backend keeps the abort-aware child idle wait (it owns the
-in-process Agent), while a `detach-client` backend initializes the committed
-child's live surface and catalog immediately and never waits for the child's
-Host idle — the Host fork business interface owns the cut and the child's
-activity, and the adopted child may legitimately be running when this Client
-arrives. Cleanup waits for pending forks
-before retiring current and parked Direct owners, including late published-
-with-error settlements.
+The runner rechecks the captured identity when the child settles. A newer
+navigation leaves the visible surface unchanged and releases any unadopted
+Client reference, without rolling back Host publication. A current adoption
+enters the gate, publishes the new owner, restores rewind draft state and
+releases the replaced reference before initializing the live surface/catalog.
+Cleanup waits for pending forks before retiring the current Client owner.
 
 A rejected `create`/`open` is handled WITHOUT any publication-phase
 inference: the old session simply stays current and the user may retry.
 
-`whenIdle()` is an INSTANT check, not a freeze: the old agent can be
-woken again by a prompt in `queue` or `steer` mode while the transition still
-awaits (flush, prepare, create). A write in that window would target a session
-the transition is about to retire. Two mechanisms cover it, on DIFFERENT sides
-of admission:
+The barrier protects Client writes while a Session transition is in progress:
 
-- A writer that starts BEFORE the transition has `whenIdle()` observe the
-  active turn, but the transition cannot wait for it via `whenIdle()`. The
-  `SessionOperationBarrier` is what makes the transition WAIT: every TUI-owned
-  session write runs inside `runWriter` and every transition inside
-  `runTransition`, so once a writer is ADMITTED the transition drains it before
-  quiescing the old agent. An admitted writer therefore never re-reads the
-  transition gate — doing so would truncate it mid-sweep (the writer-first
-  contract).
+- An admitted writer drains before the transition body runs; it never re-reads
+  the transition gate mid-sweep (the writer-first contract).
 - A writer that STARTS while a transition already holds the barrier is refused
   by the barrier itself (`TransitionInProgressError`), restores/keeps the
   draft, the invocation line or the shell card, and notifies "a session
   transition is in progress". This is the only gate-based refusal for a
   semantic write; there is no automatic retry.
-- The submission re-validation (agent object + session generation) covers the
+- Submission re-validation (owner reference + session generation) covers the
   window AFTER the transition commits.
 
 The legacy `SessionTransitionGate.busy` pre-read survives ONLY as the
@@ -252,110 +196,34 @@ so the captured Session can never be quiesced mid-swap.
 
 ### SessionOperationBarrier — writers vs. transitions
 
-The `busy` flag alone cannot stop a writer that started BEFORE the
-transition and is still awaiting a provider/IO — the
-`SessionOperationBarrier` therefore runs every TUI-owned session write
-inside `runWriter` and every transition inside `runTransition`: a
-transition waits for in-flight writers to drain before it quiesces the old
-agent, and writers that start while a transition holds the barrier are
-refused (`TransitionInProgressError`).
-
-`runTransition` also owns the ONE user-navigation admission seam
-(`stopOldOwner`, see below). It runs after the freeze and before the drain,
-exactly once; it is not a writer admission and ordinary writers stay refused
-while it runs. The seam always performs the intent's scope/currentness check;
-the Host stop itself belongs to a `stop-and-quiesce` backend (see "Navigation
-ownership"), so a `detach-client` navigation still freezes and drains but
-addresses no Host owner.
+`SessionOperationBarrier` freezes new writers for transitions and waits for
+admitted writers to drain. A writer that starts while frozen is refused with
+`TransitionInProgressError`. The optional navigation admission callback runs
+once after the freeze and before the drain, checking currentness without
+addressing a Host owner.
 
 ### Navigation ownership — leaving a Session
 
-A user who leaves the current Session (`/new`, a Session-Browser selection,
-`/resume <id>`) must not be blocked by the Turn they are leaving, and the two
-backends own that Turn differently. The runtime consumes ONE capability,
-`SessionOwnerRetirement.navigationKind`, assigned once by each adapter; the
-commands, the picker and the renderer never branch on the backend:
-
-- `stop-and-quiesce` (Direct) — the TUI and the Host share one process and the
-  adapter owns the Agent, so a navigation sends ONE exact-owner stop of the
-  captured old generation (`cancelForNavigation`: the same interrupt semantic
-  as the control Stop, `keepInbox` included), then waits for that exact owner
-  to settle and runs the final flush before the child is created.
-- `detach-client` (Remote) — the Host owns the Agent and a retained Client
-  reference's release never stops it, so a navigation only detaches the Client
-  view: no Host cancel is dispatched and no idle is awaited, the exact Client
-  reference is released after the synchronous commit, and the Host Turn keeps
-  running (and keeps persisting) while the user reads another Session.
-
-The canonical order is:
+A user leaving a Session (`/new`, a Session-Browser selection, `/resume <id>`)
+only detaches the Client view: no Host cancel, idle wait or flush. The exact
+Client reference is released after synchronous publication of its replacement.
+The old Host Turn continues running and persisting.
 
 ```text
-UI intent captures the OLD generation (scope)
-→ freeze new ordinary writers (barrier)
-→ backend navigation ownership
-    stop-and-quiesce: ONE exact-owner stop of the CAPTURED owner
-    detach-client:    no Host stop (nothing is addressed)
-→ admitted ordinary writers drain
-→ stop-and-quiesce only: whenIdleOrAbort of the captured owner + final flush
-→ create/open the target ONCE
-→ synchronous owner publication
-→ retire the replaced owner
-    stop-and-quiesce: its own close-order cancel → idle → drain → flush → dispose
-    detach-client:    release the replaced Client reference
-→ committed child's post-commit phase
-    stop-and-quiesce: abort-aware child idle wait, then surface init/catalog
-    detach-client:    surface init/catalog immediately (the target may be running)
+UI intent captures scope → freeze writers → check currentness → drain writers
+→ create/open once → synchronous publication → release replaced Client reference
+→ initialize committed target surface/catalog
 ```
 
-- The old owner is the semantic USER-NAVIGATION stop for a `stop-and-quiesce`
-  backend only. It is NOT the shutdown `preCancel`, NOT the retirement
-  close-order cancel (which still runs after the commit) and NOT a writer
-  bypass.
-- The identity is captured SYNCHRONOUSLY by the command owner before its first
-  await (`/new`) or by the scoped browser intent. A stale capture — another
-  navigation published first — aborts silently without touching the
-  replacement generation, on BOTH backends. An UNSCOPED picker selection
-  captures the owner it is actually leaving inside the gate, right before the
-  freeze, so a queued later selection keeps its own FIFO intent instead of
-  inheriting an older generation.
-- The stop settlement taxonomy belongs to the `stop-and-quiesce` backend.
-  ONLY a `committed` cancellation is permission to enter the next phase.
-  `rejected` (a proven refusal), `cancelled` (confirmed pre-dispatch: the exact
-  generation could not be addressed, or the runner is exiting) and
-  `indeterminate` (the call WAS dispatched but its effect is unproven) all abort
-  BEFORE the drain and before any child work: the current Session stays live,
-  nothing is created/opened and nothing is retried. `cancelled` means "the
-  cancel was NOT ADDRESSED", never "there is no work to stop": a disconnected
-  Connection generation, a replaced binding or a released owner reference
-  leaves the old Host Turn unproven, and `whenIdleOrAbort` returning
-  `'unobservable'` for a rolled/released binding or a changed Connection
-  generation is not proof of idle — the accepted stop carries its EXACT
-  generation receipt into the quiesce, so a reconnect during the writer drain
-  can never make the quiesce observe a later generation — navigation never
-  reaches that quiesce without a `committed` stop. Only `indeterminate` states
-  that the old Turn may already have stopped. The phase distinction comes from
-  `SessionOwnerRetirement.cancelForNavigation`, which leaves the control
-  `cancel` taxonomy untouched: the control Stop still reports a dispatched
-  caller/carrier cancellation as `cancelled`, while navigation resolves that
-  same reply as dispatched-unproven.
-- A `detach-client` navigation never claims a Host Turn stopped: the intent's
-  `admission.oldStopAccepted` stays false, so no "old turn stopped" wording is
-  produced. Its failures state whether the target create/open was dispatched,
-  published and committed — never a fabricated stop result and never a
-  rollback of a published Host Session.
-- Cancellation is never rolled back. On a `stop-and-quiesce` backend an
-  ACCEPTED stop has two distinct proven facts: until the pre-commit
-  OLD-owner quiesce completes, a failure says the stop was REQUESTED but its
-  completion is not confirmed; only after an OBSERVED settle
-  (`whenIdleOrAbort === false`) followed by the final flush does a failure say
-  the old Turn is stopped and cannot be resumed. An `'unobservable'` quiesce
-  (a rolled/released exact binding) is NOT a completed quiesce, and the Remote
-  no-op flush adds no proof. A failure before any accepted stop owns no
-  message.
+- The command captures identity synchronously before its first await or through
+  a scoped browser intent. A stale capture aborts without touching a replacement.
+  An unscoped picker selection captures the owner inside the gate before freeze,
+  preserving FIFO selection intent.
+- Failure reports the target's dispatch/publication/commit state, not a fabricated
+  Host stop or rollback.
 - Browsing is read-only: opening `/sessions`, bare `/resume` or `/search` never
   stops the current owner. Only an explicit target selection enters this
-  admission, and a selection that resolves to the CURRENT Session is a no-op
-  that stops nothing on either backend.
+  admission, and a selection that resolves to the CURRENT Session is a no-op.
 - Duplicate `/new`: the command registration holds a local in-flight marker,
   set in the handler's FIRST synchronous step (before its first await and
   before the transition gate) and released at the true terminal settlement.
@@ -407,7 +275,7 @@ a generic command failure.
   stale owner as a frozen transition.
 - The [submission runtime](../../src/app/submission/runtime.ts) owns write
   outcome classification and draft/queue/card settlement. The caller workflow
-  owns ordering, acknowledgements, local echo, dispatch and shell card lifetime.
+  owns ordering, acknowledgements, dispatch and shell card lifetime.
   All semantic writes enter through `SessionRuntime.withWriter`; writer-held
   handling belongs to the submission owner, not individual write sites.
 
@@ -431,12 +299,10 @@ A user Stop gesture is not a session write. Busy Esc / extension
   aborted runner to `cancelled` (a confirmed pre-dispatch outcome, never a
   generic `agent interrupt` ERROR). A same-id owner rollover can never address
   the newer generation;
-- the backend cancel is the ONE-SHOT user interrupt of that exact owner
-  (`SessionOwnerRetirement.cancel`), never the shutdown `preCancel`: Direct
-  calls the captured `Agent.cancel(..., { keepInbox: true })`, Remote calls the
-  exact borrowed `SessionFace.cancel()`; both return the shared `WriteOutcome`
-  (`committed` / `rejected` / `indeterminate` / `cancelled`) and never retry an
-  indeterminate result. Remote captures the official Connection generation
+- The explicit one-shot `SessionOwnerRetirement.cancel` addresses the exact
+  borrowed `SessionFace`. It returns the shared `WriteOutcome` (`committed` /
+  `rejected` / `indeterminate` / `cancelled`) without retrying an indeterminate
+  result. The adapter captures the official Connection generation
   before dispatch and re-checks it together with the exact binding after the
   reply; a reply from a superseded owner or connection generation is
   `indeterminate` (the call did dispatch, so it is never a definite
@@ -446,8 +312,7 @@ A user Stop gesture is not a session write. Busy Esc / extension
   child may be stopped. A legitimate Stop is therefore not refused merely
   because a navigation transition froze the ordinary writers.
 
-The transition's commit ordering is unchanged: an admitted ordinary writer
-still drains before the transition quiesces, flushes and commits, and the
+An admitted ordinary writer still drains before transition publication; a
 control cancel cannot turn a pre-publication failure into a commit.
 
 ### Known-rejection settlement inside the held writer
@@ -493,13 +358,8 @@ Consequences that are part of the contract:
 
 ### Write settlement
 
-The current Direct writes are asynchronous at the semantic boundary without
-changing the ownership or ordering rules:
-
 - Ordinary input uses `SessionWriter.prompt(sessionId, message, mode)`;
-  `queue` and `steer` are explicit. Direct Agent admission exceptions settle as
-  the official `session/agent-busy` rejection (`prompt rejected` plus the
-  exception reason); only a successful Direct call settles as `committed`.
+  `queue` and `steer` are explicit. The official Host result settles the write.
 - Ctrl+S remains one operation-barrier turn. A payload-bearing draft takes
   priority and is sent alone through `prompt(..., 'steer')`; it never sweeps
   the queue. With an empty draft, it reads the `PendingInputReader` snapshot,
@@ -509,10 +369,7 @@ changing the ownership or ordering rules:
   an idle subject is left untouched. Queue races settle per occurrence rather
   than aborting the whole sweep; missing/unavailable occurrences stop it quietly
   without replay, and a genuine or indeterminate failure never claims
-  atomicity or retries. Direct validates edit content before Agent lookup;
-  successful removals retire user `rpcId` upload bindings. A failure after
-  removal, including retirement failure, is `indeterminate`; cancellation
-  before confirmed removal remains `cancelled`.
+  atomicity or retries.
 - Alt+Up is a TUI-only recall-all extension: it calls
   `updateQueue({ kind: 'remove' })` one occurrence at a time in FIFO order,
   then stages the removed content in the editor. It is not the official in-place
@@ -536,7 +393,7 @@ changing the ownership or ordering rules:
   plus the viewer's local parent-relation currentness. The rc.2 Host request
   carries only the child address; the Host authorizes that exact target, and no
   parent-authority parameter is fabricated by the TUI. The semantic writer
-  hides Direct cancellation knobs such as the user reason and
+  hides Host cancellation knobs such as the user reason and
   inbox-preservation option.
 - Continuable viewer prompts carry the runner-resolved `queue` or `steer`
   delivery from the child running state and `busyEnter` policy. The prompt
@@ -556,58 +413,27 @@ changing the ownership or ordering rules:
 Known-unwritten outcomes are never reported as committed. An indeterminate
 future wire result is not retried automatically or restored as if the queued
 occurrence were known-unwritten. A no-payload whitespace draft may still be
-restored as editor input; that does not restore or replay the occurrence. Direct
-normally returns confirmed `committed` or explicit
-refusal outcomes; its exceptional non-occurrence failures continue through the
-owned rejection path, while occurrence-level exceptions remain indeterminate
-because removal may already have happened.
+restored without replaying the occurrence.
 
 A single process-local submit FIFO covers ordinary prompts, explicit queue
 prompts, Ctrl+S per-occurrence steer sweeps, and command execution including its
-fallback prompt. Each gesture takes its turn before async preparation and, for
-almost every gesture, releases ordering and its business lifetime together only
-after the semantic command/write path settles, so delayed mention or attachment
-preparation cannot let a later gesture overtake an earlier one.
+fallback prompt. Each gesture takes its turn before async preparation and
+releases ordering and its business lifetime together after the semantic
+command/write path settles.
 
-The ONE exception separates those two releases. When a Direct Host `/compact`
-resolves — against the official command service — to the official
-argument-free manual-compaction definition, and that invocation's synchronously
-appended `compaction/start` cites its own `command/run`, the turn releases its
-ORDERING slot as the maintenance transaction begins. It keeps its complete
-business lifetime: the command Promise, the command-settlement window, the Host
-writer section, draft consumption and Session retirement still settle exactly
-as before. Only an ordinary queued prompt — no slash line at all, therefore no
-Host/TUI/skill command and no navigation — may use the open window: it reaches
-the Host Inbox and is accepted there during the maintenance, and its model turn
-starts only after the maintenance ends. The first later gesture that does not
-qualify waits for the official command to settle while holding its own FIFO
-position, so a queued prompt behind it cannot overtake. A same-named plugin or
-Session-scoped override, an argued `/compact ...` line, every other Host command
-and the Remote backend never open the window; Remote keeps the fully serial
-ordering. The ordering window is a transient same-process fact owned by the
-proving turn — never a cached "Host is compacting" state, and never a release of
-the writer barrier, the accepted-write lifetime or a command outcome.
-
-The exception decides only which NEW submissions may reach the Host during a
-maintenance. Occurrence-level management of a message the Host has already
-accepted — recall-all (Alt+↑), edit and delete through the Queue Manager — stays
-a direct Host Inbox mutation under the ordinary writer admission: it is never
-re-ordered by the submit FIFO, never blocked by the exception's window, and it
-keeps the existing occurrence identity and settlement classification. An
-occurrence the Agent has already consumed is no longer pending and cannot be
-managed as if it were.
+Occurrence-level management of already accepted messages (recall-all, edit
+and delete) remains a Host Inbox mutation under ordinary writer admission,
+independent of the submit FIFO. Consumed occurrences are no longer pending.
 
 A TUI-owned SESSIONLESS command (`/preset`, `/model`, `/settings`, ...) is
-routed by `liveAgent()`: with a live Agent it executes through the Session's
-command service, without one it executes locally and creates no Session. While
-an accepted navigation is unsettled, `liveAgent() === undefined` is a
-TRANSIENT fact, so the route is deferred until `SessionTransitionGate.whenSettled()`
-resolves and then decided against the settled surface. Running the line locally
-in that window would execute it against a surface the navigation is replacing,
-and a pure read such as `/preset status` has no command card to render its
-text — the user's command would silently disappear. A failed create still
-settles to a genuinely sessionless surface, so the local route remains the
-fallback.
+executed by the Client command registry and never creates a Session. While
+an accepted navigation is unsettled, the sessionless route is deferred until
+`SessionTransitionGate.whenSettled()` resolves and then decided against the
+settled surface. Running the line in that window would execute it against a
+surface the navigation is replacing, and a pure read such as `/preset status`
+has no command card to render its text — the user's command would silently
+disappear. A failed create still settles to a genuinely sessionless surface,
+so the sessionless route remains available.
 
 The observation window starts at the navigation's FIRST synchronous step, not
 at the gate: `/new` awaits its Workspace pre-selection before it may enter the
@@ -618,7 +444,7 @@ and releases it at that command's terminal settlement. An intent is not a FIFO
 slot and never touches the barrier: queued transitions still run, the old owner
 stays untouched until the gate's own admission, and only `pending`/
 `whenSettled` widen to cover the pre-gate phase. The post-create publication
-gap (the Host Session exists before the Direct owner is published) is covered
+gap (the Host Session exists before the Client owner is published) is covered
 by the transition task's own gate occupancy.
 
 A queue pull-back that settles while the intent is pending defers its local
@@ -680,7 +506,7 @@ second Session after the first settled.
   write did not land); a reconciliation that restores an older still-pending intent
   shows `(selecting…)` again. EVERY in-flight
   write (and its fenced correction) is tracked and a fresh create AWAITS their
-  settle before dispatching, so the Direct adapter's Host-default activation
+  settle before dispatching, so Host-default activation
   cannot race an older value; the wait is abort-aware, so a hung Host save can
   never block first creation past shutdown. The fresh create consumes the
   SETTLED persisted Host default and
@@ -698,8 +524,8 @@ second Session after the first settled.
   no Session is created, no workspace chooser opens, no sticky unknown is
   recorded, and the raw write, barrier entry and default intent all stay owned
   for their own settlement. The lifetime/navigation abort keeps its own
-  cancellation semantics and wins over a simultaneous expiry. Direct keeps its
-  existing abort-aware, unbounded wait-all. The barrier's `pending` fact is the
+  cancellation semantics and wins over a simultaneous expiry. The barrier's
+  `pending` fact is the
   narrow read the sessionless apply admission uses; that admission itself is
   owned by [surface-behavior.md](./surface-behavior.md#model-picker-model).
 - Fresh create has NO blind retry: one Host dispatch, and a post-publication
@@ -719,10 +545,7 @@ second Session after the first settled.
   old session captures the generation it started under and refuses to commit
   state once a newer generation owns the surface. Session IDENTITY is the opaque
   `SessionOwnerRef` + generation (`SessionSubject`), never a session id alone;
-  the Direct Agent object is reachable only through the Direct owner registry,
-  and the transitional `currentDirectAttachment()` projection serves Direct
-  DATA/OPERATION reads only — identity and currentness always come from the
-  core.
+  identity and currentness come from the ownership core, not an Agent object.
 - The submission re-validation checks the live owner SUBJECT (owner ref +
   generation) before mutating visible state.
 - Rewind captures the source identity, generation and navigation epoch when the
@@ -732,255 +555,22 @@ second Session after the first settled.
 
 ## Session-owner retirement
 
-The session layer drives retirement through the consumer-owned
-`SessionOwnerRetirement` port (`src/app/session/owner-access.ts`): quiesce or
-pre-cancel one owner, retire it in the official session-close order, park a
-refused fork's owner for a later claim, and report the retirement outcome: when
-a `durabilityFailure` exists the surface shows the SEMANTIC "the latest events
-may not be persisted" warning; otherwise, if any failures remain, it summarizes
-them for the user with the BACKEND-defined phase labels (diagnostic labels only
-— never a cross-backend contract). The bound runtime owns WHEN to retire and
-the control flow after an abort.
+The session layer drives retirement through `SessionOwnerRetirement`
+(`src/app/session/owner-access.ts`). The Remote implementation in
+`src/app/remote/session-owners.ts` releases the exact retained Client reference;
+it does not retire the Host Agent, cancel the Turn, flush persistence or park
+an in-process owner. Explicit Stop is a separate `cancel` operation, with
+`whenIdleOrAbort` observing the captured owner; an unobservable generation is
+not proof of idle. The bound runtime owns the timing and retirement report.
+Shutdown waits for pending forks, then memoizes current-reference retirement
+through the transition gate and writer barrier.
 
-The backend adapter that implements the port on the in-process path is
-`src/app/direct/owner-retirement.ts`; it owns the exactly-once shutdown cancel,
-the abort listener and the fixed-phase execution
-(`src/runtime/direct/owned-session-retirement.ts`). On the Direct backend the
-TUI and the Host share one process and the TUI created the top-level Agent, so
-the adapter's cancel/dispose really does release Agent-scoped work. That is
-NOT a future Remote `session.close` RPC — a Remote client closes its client-side
-observation/connection state through official DSH client contracts and never
-destroys the Host Agent, which is exactly why the port fixes only the
-observable contract (await quiescence and report which condition ended the
-wait) and leaves HOW an abort is reflected onto the owner to the backend.
-
-That ownership difference is declared explicitly, not inferred from a missing
-cancel receipt: `navigationKind` is `'stop-and-quiesce'` on the Direct adapter
-(it owns the Agent lifecycle in-process) and `'detach-client'` on the Remote
-adapter (`src/app/remote/session-owners.ts`, where `retire` releases the exact
-retained Client reference and `flush`/`preCancel` are deliberate no-ops). The
-runtime consumes that ONE field for user navigation, so no command, picker or
-renderer decides the policy itself (see "Navigation ownership"). A Remote
-`whenIdleOrAbort` still observes the official `SessionSnapshot.running` under
-its exact binding/Connection-generation fence; it is simply not part of the
-ordinary navigation path, because the Host Turn is allowed to keep running.
-
-The retirement order is mode-dependent, because the two modes have different
-durability owners:
-
-```text
-transition (the Host stays live):  cancel → idle → descendants → sessions.flush → dispose
-shutdown / HMR / parked exit:       cancel → idle → descendants → AgentHandle.dispose
-```
-
-- `cancel` — `agent.cancel({ kind: 'user' })` stops new main-Agent work.
-- `idle` — `agent.whenIdle()` awaits the main Agent's quiescence.
-- `descendants` — `subagents.drainContinuableDescendants([agent])` closes
-  continuable admission below the exact parent, stops visible descendant
-  Activations, and releases their `AgentHandle`s child-first. This is the
-  piece that previously let a continuable subagent keep the process alive
-  for minutes after the TUI exited.
-- `flush` (transition only) — the FINAL `sessions.flush` runs AFTER the
-  descendant drain, so the durability boundary includes every descendant
-  settlement. It is ISSUED while the live-Host regime holds, which is what
-  makes it the transition's own durability barrier; it is not immune to a
-  concurrent close that STARTS during the flush (see the overtake rule
-  below), and a failure it records is never reclassified.
-- `dispose` — `AgentHandle.dispose()` releases the persistence writer and
-  stops Agent-scoped background jobs (the TUI never enumerates/kills jobs
-  itself — DSH jobs lifecycle is bound to the Agent scope). In shutdown
-  mode this disposal IS the durability settlement (no flush phase runs to
-  compete with it): it joins DSH's own durable handle close/drain.
-
-The shutdown mode deliberately runs NO explicit `sessions.flush`: during
-root unload the DSH agent loop and the JSONL backend may already be closing
-the same write handle (the backend's `session/disposed` listener and its
-open-handle close sweep), and a flush issued after `closing` started is
-rejected with `flush on a closed handle`. Re-issuing that flush would race
-DSH's close authority instead of adding durability; a shutdown dispose
-failure is therefore reported as durability UNCONFIRMED (never as a flush
-failure, and never as proof that data was lost).
-
-The transition mode is not a synonym for "the lifecycle is live"; it is a
-claim that must still hold when the flush phase RUNS. A transition (or fork
-adoption) retirement can enter while the lifecycle is live and then span its
-own `idle`/`descendants` awaits across an exit — the shutdown does not wait
-for an in-flight transition retirement, so the root teardown can start
-closing that write handle mid-retirement. The retirement therefore re-reads
-the authoritative lifecycle fact at flush time: once the lifecycle aborted,
-the retirement does not START an explicit flush (the same fact the cancel
-phase reads to choose the shutdown cancel). That decision is only about
-starting the phase; it never decides how a failure of an
-already-started flush is classified (the rule below fixes durability to
-that flush).
-
-A successful ordinary transition also checkpoints the COMMITTED child:
-IMMEDIATELY after the synchronous commit, BEFORE the OLD owner's retirement
-(whose descendant drain is unbounded), before the abort-aware child quiesce
-(which only a `stop-and-quiesce` backend has — a `detach-client` backend goes
-straight to the surface work) and before any surface work, ONE
-`retirement.flush(nextOwner)` materializes the new session's durable boundary
-(an empty `/new` session has no events, so only an explicit flush makes it
-resumable; on a `detach-client` backend that flush is the port's Client no-op
-and makes no durable claim). That position is part of the
-contract, not an implementation detail: a shutdown closes the handle
-concurrently with the transaction, and DSH's close drains what was appended
-but does NOT materialize a never-appended session — a checkpoint parked
-behind the quiesce await can therefore be stranded by the very exit it must
-survive. The checkpoint uses the commit-time owner only — never a re-read —
-and a failure never rolls the child back or misreports the switch: the
-surface warns "session committed, durability checkpoint failed" with the
-original error. Both the diagnostic and that single notice are emitted AT
-the failure itself, before the next unbounded await, because the OLD owner's
-retirement and the child quiesce can outlive the process's shutdown budget; a
-later summary re-logs the failure as part of the transaction but never
-re-reports it as a second durability failure.
-
-### Command-backed transition settlement
-
-A user navigation can be dispatched by the official DSH command executor
-(`/new` is registered with the Host command service). The executor appends
-`command/run` to the Session of the Agent it was invoked with BEFORE the
-handler runs, and appends `command/done` to that SAME Session after the
-handler settles. The handler's transition replaces that Session, so a
-`stop-and-quiesce` retirement performed inside the handler would detach the
-Session before the executor's own `command/done` append, and that append
-would fail with "cannot append outside a SessionStore" — a real durability
-loss of the command lifecycle, not a cosmetic error.
-
-The runtime therefore splits ONLY the physical retirement of a captured OLD
-owner when ALL of the following hold: the backend's navigation kind is
-`stop-and-quiesce` (Direct) and a command-settlement window is open (the
-submission opened it before dispatching the command plane). The deferred
-retirement joins the SAME process-local queue the `/fork` source retirement
-uses, and the command's settlement drains it after the executor appended
-`command/done`. Ordering:
-
-```text
-DSH command/run on A
-→ transition(A → B): capture A, quiesce/freeze, create B, COMMIT B
-   → B's durability checkpoint (first post-commit step, position unchanged)
-   → register A's source-owner release pin, DEFER ONLY retire(A)
-   → init B / catalog / report switch
-→ handler returns
-→ DSH command/done on A (accepted: A is still attached)
-→ command settlement: retire(A) → B's FIFO/submit release follows
-```
-
-- The deferral covers the OLD owner only. The committed child's checkpoint
-  stays the first post-commit step, and the child quiesce/surface/catalog
-  work is not delayed.
-- The source-owner release pin is the ONE owner-release ledger
-  (`SessionOwnershipCore`): a reopen/resume of the replaced id waits for the
-  EXACT release (the old write lease is not handed to a second owner). The
-  pin is released when the deferred retirement finishes, success or contained
-  failure — never left pending by a failed phase.
-- The deferred retirement's own failures are diagnosed by the deferred
-  callback with the OLD and NEW Session identities (the transaction summary
-  already reported the committed child; a failed old-owner phase is never
-  rewritten as success).
-- An EXIT during this window waits for the pending command settlement and the
-  queued retirement before it retires the current owner: the DSH handle is
-  never closed before `command/done`.
-- A NON-command transition (a Session Browser switch, the rewind picker's
-  awaited source retirement, a first-session create) and every
-  `detach-client` (Remote) navigation keep their baseline ordering: the
-  replaced owner/reference is settled INSIDE the transaction, with no
-  deferral and no pin.
-
-A flush can also be OVERTAKEN while it is in flight: DSH re-checks the
-handle's closing state inside the flush's own turn, so a `close()` that
-starts after the flush was issued refuses it. Two rules bound what pi-tui
-may conclude from that:
-
-- An explicit flush is not ISSUED once the lifecycle has aborted (the exit
-  owns durability then). This is a decision before the call, never a
-  re-reading of its failure: refusing to START a shutdown flush and hiding a
-  failure of one already started are different rules and never merge.
-- Once a flush HAS been issued, a rejection is always recorded and
-  reported. The lifecycle flag is not evidence about the cause:
-  `sessions.flush` awaits every `session/flush` listener, so the failure can
-  be a real persistence I/O error rather than a close takeover, and an
-  aborted lifecycle does not distinguish them. A recorded flush failure
-  therefore always owns durability for the report — a later successful
-  close proves only the close's own drain, never that every listener
-  succeeded. Only when no flush failure happened does the shutdown dispose
-  decide (durability unconfirmed). The failing phase stays in the report and
-  reaches the user (or the diagnostics when the surface is gone), including
-  on the aborted post-commit early return. No error is reclassified by error
-  text or by the lifecycle flag.
-
-A never-materialized session is the exception the checkpoint placement above
-exists for: the close cannot be its durability owner, which is why the
-checkpoint is never suppressed. DSH `AgentHandle.dispose` remains the sole
-final close/drain authority; the pi-tui flush only establishes the
-recoverable boundary while the Host is live. Root shutdown never waits for
-a full retirement before `appExit`.
-
-Every phase is individually contained: a failure is recorded and the next
-phase still runs, so one failure can never re-create a handle leak (a
-skipped dispose would pin the old session lease).
-
-Where it runs:
-
-- **Interactive exit** (`/exit`, Ctrl+C/D, plain `exit`): the exit
-  controller latches, disposes the Client surface, then runs ONE synchronous
-  Direct-retirement preparation hook, then prints the resume hint and
-  requests `appExit`:
-
-  ```text
-  latch
-  → dispose/restore the Client surface
-  → synchronously cancel the exact CURRENT Direct owner
-  → resume hint
-  → appExit
-  → application-tree disposer joins the SAME memoized retirement:
-       idle → descendants → dispose (shutdown mode: DSH close owns durability)
-  ```
-
-  Only the FIRST cancel comes forward. It is needed because the ordinary
-  exit reaches the appExit disposal through `transitionGate.run(...)`, whose
-  task is scheduled on a promise continuation: the root teardown could
-  unregister the inbox projection before the retirement's async `cancel`
-  phase ran (`phase=cancel ... its projection registration is not active`).
-  The TUI still never awaits `whenIdle` / drain / flush / dispose in front of
-  `appExit` — that full retirement stays inside the application-tree disposal
-  under the DSH process-shutdown watchdog.
-
-  The pre-cancel is deduplicated by **exact Agent object identity**, not by a
-  boolean or a session id: a session transition that commits during the exit
-  replaces the current owner, and the NEW owner must still be cancelled by the
-  retirement's cancel phase. A pre-cancel that THROWS is not recorded as done,
-  so the retirement retries it. This is Direct-only shutdown preparation; it
-  is not the Remote `session.close`, and parked owners are retired by the
-  disposal's own loop rather than by the interactive call stack.
-
-  Every shutdown-aware cancel shares that one identity set, because more than
-  one owner can be cancelled in a single exit: the current owner is
-  pre-cancelled before `appExit`, and a session transition or fork that commits
-  AFTERWARDS still retires the owner it replaced. Those transition/fork cancel
-  phases join the same set while the lifecycle signal is aborted (outside
-  shutdown they keep the ordinary cancel semantics), which is what keeps a late
-  non-cooperative child create from producing a second cancel after the root
-  teardown unregistered the inbox projection. The `whenIdleOrAbort`
-  lifecycle-abort listener contains a throwing cancel and rejects its quiesce
-  instead: an `AbortSignal` is a Node EventTarget, so a listener exception
-  would otherwise become an `uncaughtException` that the caller's `try`/`catch`
-  cannot observe, and the memoized retirement would never get to retry. The
-  listener rejects the RAW thrown value — any formatting step (`String(value)`,
-  an unprotected `instanceof`, a `.message` read) can itself throw for a
-  hostile value, which would escape the listener the same way; observation
-  downstream goes through the repo's total error formatters.
-- **HMR / runner fiber unload**: the fiber disposer is async (Cordis
-  unloads await it) and runs the SAME memoized retirement — one teardown
-  promise shared by every teardown path, never four copies. That entry has no
-  exit-controller hook, so `retireOwnedSession` performs the same synchronous
-  pre-cancel itself before creating the memoized promise.
+Interactive exit disposes the Client surface, reports the resume hint and
+requests `appExit`; the Client root then retires its references and transport.
+Same-process revision and HMR use the same Client-local ownership rules.
 - **What a Client detach releases — navigation, surface revision, process
-  exit and connection loss are DIFFERENT scopes**: none of them invokes the
-  Direct/runtime Session retirement cancel; that cancel remains the explicit
-  Stop authority (the Direct in-process navigation stop is the separate
-  `stop-and-quiesce` ownership described above, never a Client detach).
+  exit and connection loss are DIFFERENT scopes**: none of them cancels a Host
+  Turn. Explicit Stop remains separate.
   - Leaving the Session through `/new`, a selected `/sessions` switch or
     `/resume <id>` releases ONLY the replaced Session view: the Client releases
     the exact retained `tuiMainView` `SessionReference` of the Session it
@@ -994,8 +584,7 @@ Where it runs:
   - A CLIENT PROCESS EXIT is the only Client-side operation that enters the
     Client root/transport close: the exit controller disposes the Client
     surface and requests `appExit`, and the Client root's own disposal then
-    retires its Session references and transport wrappers (see "Interactive
-    exit" above).
+    retires its Session references and transport wrappers.
   - CONNECTION LOSS is a transport fact, not a Session operation: the
     Connection generation invalidates, observations bound to the old generation
     become unobservable (never proof of Host idle), and recovery follows the
@@ -1022,25 +611,6 @@ Where it runs:
   for that slot before releasing the Client root; a failed revision disposes
   its partial graph and exits the Client. The Host identity and Host business
   objects never change.
-- **Successful ordinary session transition** (`/new`, `/sessions` switch,
-  or open): a USER NAVIGATION applies the backend's navigation ownership at the
-  transition admission (before the drain). A `stop-and-quiesce` backend (Direct)
-  first sends its one exact-owner stop, then the pre-commit quiesce
-  (whenIdle + flush) waits for that Turn to end, and AFTER the commit the old
-  owner is retired with the same fixed order, so the old Agent's continuable
-  descendants are drained and its final flush lands after the drain. A
-  `detach-client` backend (Remote) sends no Host cancel and runs no old-owner
-  quiesce: the admitted Client writers drain, the commit is synchronous, the
-  replaced Client reference is released, and the Host Turn keeps running. A
-  failed child create never drains or disposes the old owner — the old session
-  stays current; on a `stop-and-quiesce` backend, when the navigation stop was
-  accepted, the failure says the old Turn is already stopped (the transaction
-  semantics are unchanged), while a `detach-client` failure never claims a Turn
-  stop at all.
-- **Fork/rewind adoption:** Host publication is not rolled back on navigation
-  supersession. Current Direct adoption retires the old owner after the gated
-  visible handoff; a successful unselected child remains parked for a later
-  owner claim, and runner teardown retires all remaining parked owners.
 
 The process-local transition gate / operation barrier coordinate only the
 TUI's Client writers; they do not take over Host ownership. The retirement
@@ -1093,11 +663,11 @@ send. It was removed: its cost grew with the session history
 (`readFrom(id, 0)` parses the whole artifact), long submissions sat for
 seconds on a silent no-feedback UI, and its one-time force-through token
 invited exactly the double-write it existed to prevent. With the old guard
-gone, the single-writer boundary is the DSH `SessionWriteLease`, and the
-submit hot path performs ZERO persistence work (a runner-level test pins
-this: `test/app/submit-hot-path.vitest.ts`). The web surface and other
-pre-baseline TUIs are out of scope by design — they are not part of this
-project's ownership model.
+gone, the single-writer boundary is the DSH `SessionWriteLease`, and prompt
+admission performs no whole-history reread or consistency scan. Host
+acceptance/persistence and the normal currentness reads are not this guard.
+The web surface and other pre-baseline TUIs are out of scope by design — they
+are not part of this project's ownership model.
 
 ## Counting events in a session file (trap)
 

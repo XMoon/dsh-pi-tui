@@ -23,16 +23,12 @@ import { TuiApp } from '../../src/tui-app.ts'
 import { stripTerminalSequences } from '@xmoon76/pi-tui'
 import { VirtualTerminal } from '../support/virtual-terminal.ts'
 import { sessionScopeFacts } from '../support/session-scope-facts.ts'
-import { DirectCatalogPort } from '../../src/runtime/direct/catalog-direct.ts'
-import { DirectConfigPort } from '../../src/runtime/direct/config-direct.ts'
-import { DirectHostFilePort } from '../../src/runtime/direct/host-file-direct.ts'
+import { settingsDirectPageConfig } from '../support/settings-direct-page-stubs.ts'
 import {
   GIT_ATTRIBUTION_SECTION_NAME,
   parseGitAttributionMode,
-  type GitAttributionState,
 } from '../../src/domain/communication/git-attribution.ts'
-import { installGitAttributionPrompt, type SystemPromptLike } from '../../src/app/direct/system-prompt.ts'
-import { registerTuiCommandsWithDirectSeams } from '../support/register-tui-commands.ts'
+import { installGitAttributionSection, liveDisplayTurnPolicy, type SystemPromptLike } from '../../src/app/agent/prompt-sections.ts'
 import { confirmSettingsChoice, openSettingsRows, paintedSelectedRowCell, selectSettingsRow } from '../support/settings-workspace-navigation.ts'
 import { SettingsRegistry } from '../../src/extension/internal/settings-registry.ts'
 import { ThemeRegistry } from '../../src/extension/internal/theme-registry.ts'
@@ -80,16 +76,6 @@ function setupSettings(options: { gitAttribution?: string; failWrite?: boolean }
   })
   app.start()
   startedApps.add(app)
-  const defs: { name: string; handler?: unknown }[] = []
-  ctx.provide('commands', {
-    register: (def: { name: string; handler?: unknown }): (() => void) => {
-      defs.push(def)
-      return () => {}
-    },
-    list: () => [],
-    find: () => undefined,
-    execute: async () => undefined,
-  } as never)
   ctx.provide('settings', { describe: () => [{ ns: 'pi-tui-preferences', user: {} }] } as never)
   const settings = fakeSettings({
     theme: 'auto',
@@ -106,12 +92,13 @@ function setupSettings(options: { gitAttribution?: string; failWrite?: boolean }
     ...(options.gitAttribution === undefined ? {} : { gitAttribution: options.gitAttribution }),
   })
   if (options.failWrite) settings.value.replace = () => { throw new Error('settings unavailable') }
-  const gitAttributionState: GitAttributionState = { mode: parseGitAttributionMode(settings.value.get().gitAttribution) }
   const sections = new Map<string, Parameters<SystemPromptLike['section']>[0]>()
   const systemPrompt: SystemPromptLike = {
     section: section => { sections.set(section.name, section); return () => { sections.delete(section.name) } },
   }
-  installGitAttributionPrompt(systemPrompt, gitAttributionState)
+  installGitAttributionSection(systemPrompt, liveDisplayTurnPolicy({ preset: 'full' }), () => ({
+    mode: parseGitAttributionMode(settings.value.get().gitAttribution),
+  }))
   const attributionPrompt = (): string => {
     const text = sections.get(GIT_ATTRIBUTION_SECTION_NAME)!.text
     return typeof text === 'function' ? text({}) : text
@@ -127,6 +114,7 @@ function setupSettings(options: { gitAttribution?: string; failWrite?: boolean }
     diag: createDiag({ filePath: undefined, stderrLevel: 'off' }),
     get defaultIntentOutcome() { return undefined },
     ...sessionScopeFacts(() => undefined, () => 0),
+    backendKind: 'remote',
     sessionPolicy: unconfiguredSessionPolicyPort(),
     sessionMarkdown: { read: async () => ({ kind: 'unavailable' }) },
     policy: unconfiguredPolicyObservation(),
@@ -146,12 +134,11 @@ function setupSettings(options: { gitAttribution?: string; failWrite?: boolean }
       projectionBatch: async () => new Map(), blank: () => undefined, measureContext: () => undefined,
       turnOutline: () => undefined, sessionStatus: () => undefined,
     },
-    catalog: new DirectCatalogPort(ctx as never, () => undefined),
-    config: new DirectConfigPort(ctx as never, undefined, () => undefined),
-    commandRegistry: ctx.get('commands') as import('../../src/commands.ts').CommandRegistryLike | undefined,
+    catalog: { models: { available: () => false }, presets: { available: () => false }, skills: { list: async () => ({ skills: [], complete: true }) } } as never,
+    config: settingsDirectPageConfig({ configReadiness: () => 'ready' as const, permissions: { presetNames: () => [], defaultPreset: () => undefined, approvalOverrideOf: () => undefined }, footerCustomItems: { get: () => ({ items: [], invalidCount: 0, userCommandItemActivationIds: new Set(), userCommandItemFallbackActivationIds: new Set() }), rawForPersistence: () => ({ kind: 'available' as const, value: undefined }) }, web: { available: () => false, read: async () => undefined }, subagentLimits: { read: () => ({ kind: 'unavailable' as const, reason: 'unavailable' }) }, subagentModelSelection: { read: () => ({ kind: 'unavailable' as const, reason: 'unavailable' }) } }) as never,
     clientCommands: createClientCommandRegistry(parseCommand),
-    hostFile: new DirectHostFilePort(() => undefined),
-    hostShellCompletion: { pathAuthority: 'client', pathLiteralDialect: 'bash', complete: async () => ({ kind: 'ok', candidates: [] }) },
+    hostFile: { listReferences: async () => ({ kind: 'unavailable' as const, reason: 'no workspace' }), resolveReference: async () => ({ kind: 'unavailable' as const, reason: 'no workspace' }), canonicalizeMentions: async (_scope: unknown, text: string) => text },
+    hostShellCompletion: { pathLiteralDialect: 'bash', complete: async () => ({ kind: 'ok', candidates: [] }) },
     interaction: {
       questions: {
         onRequest: () => true,
@@ -175,7 +162,7 @@ function setupSettings(options: { gitAttribution?: string; failWrite?: boolean }
     copyToClipboard: async () => true,
     imageLimits: () => undefined,
     insertIntoEditor: () => {},
-    prepareDraftMessage: async (text) => ({ role: 'user', id: `u:${text}`, content: [{ type: 'text', text }], source: { kind: 'user' } }) as never,
+    prepareTransportMessage: async (text: string) => ({ role: 'user', id: `u:${text}`, content: [{ type: 'text', text }], source: { kind: 'user' } }),
     signal: new AbortController().signal,
     switchSession: async () => undefined,
     transitionTo: async <T>(steps: { target?: { id: string; header?: { cwd?: string } }; prepare?: () => Promise<void> | void; create: () => Promise<T> }) => {
@@ -193,9 +180,6 @@ function setupSettings(options: { gitAttribution?: string; failWrite?: boolean }
     sessionBlank: () => undefined,
     refreshStatus: () => {},
     applyFooterSettings: () => {},
-    progressUpdatesState: { mode: 'milestones' },
-    responseStyleState: { style: 'default' },
-    gitAttributionState,
     displayPreset: () => 'full',
     setDisplayPreset: () => ({ kind: 'applied' as const, preset: 'full' }),
     setNotificationMode: () => {}, currentNotificationMode: () => 'unfocused', currentNotificationMethod: () => 'auto',
@@ -215,35 +199,35 @@ function setupSettings(options: { gitAttribution?: string; failWrite?: boolean }
     extensions: { themes: new ThemeRegistry(), settings: new SettingsRegistry() } as never,
     exit: () => {},
   }
-  registerTuiCommandsWithDirectSeams(runner)
-  const def = defs.find(entry => entry.name === 'settings')
+  registerTuiCommands(runner)
+  const def = runner.clientCommands.get('settings')
   assert.ok(def?.handler !== undefined, 'settings handler missing')
-  const invoke = (): unknown => (def!.handler as (inv: { commandId: string; agent: never; rawInput: string; signal: AbortSignal }) => unknown)({
+  const invoke = (): unknown => def!.handler({
     commandId: 'x' as never,
     agent: undefined as never,
     rawInput: '',
+    attachments: [],
     signal: new AbortController().signal,
   })
   const view = async (): Promise<string> => {
     await vt.waitForRender()
     return stripTerminalSequences(vt.getViewport().join('\n'))
   }
-  return { app, vt, settings, invoke, view, gitAttributionState, attributionPrompt }
+  return { app, vt, settings, invoke, view, attributionPrompt }
 }
 
-test('the Conversation Git attribution row separates the live mode from an invalid persisted value', async () => {
+test('the Conversation Git attribution row reports an invalid persisted value honestly', async () => {
   const t = setupSettings({ gitAttribution: 'garbage' })
   try {
     await openSettingsRows(t.vt, () => t.invoke(), 'Conversation')
     await selectSettingsRow(t.vt, 'Git attribution')
     const rows = await t.view()
     const row = paintedSelectedRowCell(t.vt) ?? ''
-    assert.ok(row.includes('off'), `an invalid persisted value normalizes the live mode to off:\n${rows}`)
-    assert.ok(!row.includes('garbage'), `the row never paints the invalid raw value:\n${rows}`)
+    assert.ok(row.includes('invalid stored value'), `an invalid persisted value is reported honestly:\n${rows}`)
     t.vt.sendInput('\t') // the ROOT Tab enters the Detail (no choice)
     const detail = await t.view()
-    assert.match(detail, /Value\s+off/u, `the primary fact is the live mode:\n${detail}`)
-    assert.match(detail, /Persisted\s+garbage/u, `the persisted raw value is its own fact:\n${detail}`)
+    assert.match(detail, /Value\s+invalid stored value: garbage/u, `the primary fact is the persisted value:\n${detail}`)
+    assert.match(detail, /Source\s+garbage/u, `the persisted raw value is its own fact:\n${detail}`)
   } finally {
     if (!t.app.isDisposed()) t.app.dispose()
   }
@@ -256,9 +240,8 @@ test('explicit Confirms walk every Git attribution candidate through state, prom
     await selectSettingsRow(t.vt, 'Git attribution')
     for (const candidate of ['product', 'product-model'] as const) {
       await confirmSettingsChoice(t.vt, candidate, () => t.settings.writes.some(write => write.gitAttribution === candidate))
-      assert.equal(t.gitAttributionState.mode, candidate, `the LIVE prompt state moved to ${candidate}`)
       assert.match(t.attributionPrompt(), /Co-Authored-By: @xmoon76\/dsh-pi-tui/u,
-        `the registered prompt section reads the same state (${candidate})`)
+        `the registered prompt section reads the persisted state (${candidate})`)
       assert.equal(t.settings.writes.at(-1)?.gitAttribution, candidate, 'the document stores the raw candidate')
       if (candidate === 'product-model') {
         assert.match(t.attributionPrompt(), /Assisted-By: \{\{provider\}\}\/\{\{model\}\}/u)
@@ -274,17 +257,15 @@ test('explicit Confirms walk every Git attribution candidate through state, prom
   }
 })
 
-test('a failed persistence write keeps the live Git attribution change and never claims Verified', async () => {
+test('a failed persistence write never claims Verified', async () => {
   const t = setupSettings({ gitAttribution: 'off', failWrite: true })
   try {
     await openSettingsRows(t.vt, () => t.invoke(), 'Conversation')
     await selectSettingsRow(t.vt, 'Git attribution')
-    await confirmSettingsChoice(t.vt, 'product', async () => (await t.view()).includes('Not saved'))
-    assert.equal(t.gitAttributionState.mode, 'product', 'the runtime change survives the refused write')
-    assert.match(t.attributionPrompt(), /Co-Authored-By: @xmoon76\/dsh-pi-tui/u,
-      'the registered prompt section keeps the applied mode')
+    await confirmSettingsChoice(t.vt, 'product', async () => /Not saved|Outcome unknown/u.test(await t.view()))
+    assert.equal(t.settings.writes.length, 0, 'the refused write recorded no persisted commit')
     const detail = await t.view()
-    assert.match(detail, /Not saved/u, `the refusal is reported:\n${detail}`)
+    assert.match(detail, /Not saved|Outcome unknown/u, `the refusal is reported:\n${detail}`)
     assert.doesNotMatch(detail, /Status\s+Verified/u, 'a refused write is never Verified')
   } finally {
     if (!t.app.isDisposed()) t.app.dispose()

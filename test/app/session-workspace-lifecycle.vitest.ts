@@ -20,14 +20,17 @@ import { stripTerminalSequences } from '@xmoon76/pi-tui'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { registerTuiCommands, type TuiCommandRunner } from '../../src/commands.ts'
 import { createSessionCommands } from '../../src/tui/commands/sessions.ts'
-import { createDiag } from '../../src/runtime/process/diagnostics.ts'
+import { createDiag, type Diag } from '../../src/runtime/process/diagnostics.ts'
+import { createRemoteHistorySeat } from '../../src/runtime/history-search-seat.ts'
+import type { HistorySearchReadPort } from '../../src/runtime/history-search-read-port.ts'
+import type { RemoteHistoryOpenScope } from '../../src/client/history/remote-scope.ts'
 import { WorkspaceArchiveObservation } from '../../src/app/session/workspace-archive-observation.ts'
 import { SupersededReadError } from '../../src/runtime/read-error.ts'
 import { TuiApp, type EditorWorkspaceEntryControl, type SubagentViewerTarget } from '../../src/tui-app.ts'
 import { DraftImageStore } from '../../src/client/media/image/draft-store.ts'
-import { DirectCatalogPort } from '../../src/runtime/direct/catalog-direct.ts'
-import { DirectConfigPort } from '../../src/runtime/direct/config-direct.ts'
-import { DirectHostFilePort } from '../../src/runtime/direct/host-file-direct.ts'
+import type { Catalog } from '../../src/runtime/catalog-port.ts'
+import type { ConfigPort } from '../../src/runtime/config-port.ts'
+import type { HostFilePort } from '../../src/runtime/host-file-port.ts'
 import { createClientCommandRegistry } from '../../src/app/command/client-command-registry.ts'
 import type { SessionContentSearchPage, SessionReader, SessionSummary } from '../../src/runtime/session-reader-port.ts'
 import type { SessionMarkdownReadResult } from '../../src/runtime/session-markdown-port.ts'
@@ -52,14 +55,12 @@ import { EditorRegistry } from '../../src/extension/internal/editor-registry.ts'
 import { AdvancedInputRegistry } from '../../src/extension/internal/advanced-input.ts'
 import { normalizeInputEvent } from '../../src/extension/internal/input-events.ts'
 import type { HistoryOpenScope } from '../../src/tui-app.ts'
-import type { HistorySearchSource } from '../../src/client/history/search.ts'
 import type { SettingsWorkspaceSource } from '../../src/tui/panels/settings-workspace-panel.ts'
 import { sessionScopeFacts } from '../support/session-scope-facts.ts'
 import { createWorkspaceNextIntentOwner } from '../../src/app/session/workspace-next-intent.ts'
 import { LifecycleError, WorkspaceSelectionError } from '../../src/runtime/session-lifecycle-port.ts'
 import type { HostDirectoryBrowseOutcome } from '../../src/runtime/host-directory-browse-port.ts'
 import type { DirectoryListing } from '@deepseek-ai/dsh-host-directory-picker/types'
-import { registerTuiCommandsWithDirectSeams } from '../support/register-tui-commands.ts'
 import { unavailableAcpAccess, unavailableWebAccess, unavailableMcpServers } from '../support/web-access-fake.ts'
 import { VirtualTerminal } from '../support/virtual-terminal.ts'
 import { unconfiguredPolicyObservation, unconfiguredSessionPolicyPort } from '../support/session-policy-fake.ts'
@@ -434,9 +435,10 @@ function harness(options: {
   /** A real extension editor registry, installed BEFORE the surface starts
    *  (the replacement-editor seat, E-L6). */
   readonly editorRegistry?: EditorRegistry
-  /** The real History-seat search source and scope capture (E-L6). */
-  readonly historySearchSource?: HistorySearchSource
-  readonly historySearchCwd?: () => string
+  /** The real History-seat Remote inputs and scope capture (E-L6). */
+  readonly historySearchRead?: HistorySearchReadPort
+  readonly historySearchDiag?: Diag
+  readonly historySeatFactory?: unknown
   readonly captureHistoryScope?: () => HistoryOpenScope
   /** A staged image-only draft fact (the runner's `events.isImageDraft`). */
   readonly isImageDraft?: () => boolean
@@ -489,8 +491,9 @@ function harness(options: {
       }),
       ...(options.advancedInputRoute === undefined ? {} : { advancedInputRoute: options.advancedInputRoute }),
       ...(options.editorRegistry === undefined ? {} : { editorRegistry: options.editorRegistry }),
-      ...(options.historySearchSource === undefined ? {} : { historySearchSource: options.historySearchSource }),
-      ...(options.historySearchCwd === undefined ? {} : { historySearchCwd: options.historySearchCwd }),
+      ...(options.historySearchRead === undefined ? {} : { historySearchRead: options.historySearchRead }),
+      ...(options.historySearchDiag === undefined ? {} : { historySearchDiag: options.historySearchDiag }),
+      ...(options.historySeatFactory === undefined ? {} : { historySeatFactory: options.historySeatFactory }),
       ...(options.captureHistoryScope === undefined ? {} : { captureHistoryScope: options.captureHistoryScope }),
     },
   )
@@ -528,18 +531,7 @@ function harness(options: {
     return (originalOpenPicker as (...inner: never[]) => unknown)(...args)
   }) as typeof app.openPicker
 
-  const defs: { name: string; handler?: unknown }[] = []
-  const commands = {
-    register: (def: { name: string; handler?: unknown }): (() => void) => {
-      defs.push(def)
-      return () => {}
-    },
-    list: () => [],
-    find: () => undefined,
-    execute: async () => undefined,
-  }
-  const ctx = new Context()
-  ctx.provide('commands', commands as never)
+    const ctx = new Context()
   const state: { agent: Agent | undefined } = {
     agent: options.currentSessionId === undefined
       ? undefined
@@ -600,7 +592,7 @@ function harness(options: {
     get defaultIntentOutcome() { return undefined },
     openScheduleWorkspace: () => ({ kind: 'success' } as const),
     ...sessionScopeFacts(() => state.agent, () => 1),
-    backendKind: options.backendKind ?? 'direct',
+    backendKind: 'remote' as const,
     sessionPolicy: unconfiguredSessionPolicyPort(),
     sessionMarkdown: {
       read: (sessionId, signal) => {
@@ -632,7 +624,10 @@ function harness(options: {
     defaultIntentRecord: undefined,
     settleIntent: () => {},
     tuiSettings: undefined,
-    agents: { ...(options.agents ?? {}) } as never,
+    agents: {
+      captureWorkspaceNewConversation: () => ({ generation: { id: 1 } }),
+      ...(options.agents ?? {}),
+    } as never,
     sessionReader,
     sessionWriter: {
       prompt: async () => ({ kind: 'committed' as const, value: undefined }),
@@ -651,12 +646,15 @@ function harness(options: {
       },
       onApprovalRequest: () => {},
       },
-    catalog: new DirectCatalogPort(ctx as never, () => undefined),
-    config: new DirectConfigPort(ctx as never, undefined, () => undefined),
-    commandRegistry: ctx.get('commands') as never,
+    catalog: {
+      models: { readDirectory: async () => ({ default: undefined, providers: [], groups: [], errors: [] }), setSessionModel: async () => ({ kind: 'unavailable', reason: 'test' }), readSessionDefault: () => undefined, readLastUsed: () => undefined },
+      presets: { list: async () => ({ default: undefined, presets: [] }), resolve: async () => ({}), selectBlank: async () => ({ kind: 'unavailable', reason: 'test' }) },
+      skills: { standing: async () => ({ catalog: { skills: [], complete: true } }), session: async () => ({ catalog: { skills: [], complete: true } }) },
+    } as unknown as Catalog,
+    config: { configReadiness: () => 'ready' } as unknown as ConfigPort,
     clientCommands: createClientCommandRegistry(parseCommand),
-    hostFile: options.hostFile ?? new DirectHostFilePort(() => undefined),
-    hostShellCompletion: { pathAuthority: 'client', pathLiteralDialect: 'bash', complete: async () => ({ kind: 'ok', candidates: [] }) },
+    hostFile: options.hostFile ?? ({ discover: async () => ({ kind: 'unavailable', reason: 'test' }), canonicalizeMentions: async (_scope: unknown, text: string) => text } as unknown as HostFilePort),
+    hostShellCompletion: { pathLiteralDialect: 'bash', complete: async () => ({ kind: 'ok', candidates: [] }) },
     requestExit: () => {},
     cwd: '/ws',
     sessionCwd: () => '/ws',
@@ -664,7 +662,7 @@ function harness(options: {
     copyToClipboard: async () => true,
     imageLimits: () => undefined,
     insertIntoEditor: () => {},
-    prepareDraftMessage: async (text) => ({ role: 'user', id: `u:${text}`, content: [{ type: 'text', text }], source: { kind: 'user' } }) as never,
+    prepareTransportMessage: async (text: string) => ({ role: 'user', id: `u:${text}`, content: [{ type: 'text', text }], source: { kind: 'user' } }) as never,
     signal: options.signal ?? new AbortController().signal,
     switchSession: async () => undefined,
     switchSessionOutcome: async (id: string, scope?: SessionScope): Promise<SessionSwitchOutcome> => {
@@ -672,7 +670,7 @@ function harness(options: {
       return new Promise<SessionSwitchOutcome>((resolve) => { pendingSwitch = resolve })
     },
     transitionTo: options.transitionTo ?? (async <T>(steps: { create: () => Promise<T> }) => ({ ok: true, next: await steps.create() })),
-    ...(options.transitionToActualId === undefined ? {} : { transitionToActualId: options.transitionToActualId }),
+    transitionToActualId: (options.transitionToActualId ?? options.transitionTo ?? (async <T>(steps: { create: () => Promise<T> }) => ({ ok: true, next: await steps.create() }))) as TuiCommandRunner['transitionToActualId'],
     ...(options.activateFirstSession === undefined ? {} : { activateFirstSession: options.activateFirstSession }),
     ...(options.supersedeFirstActivation === undefined ? {} : { supersedeFirstActivation: options.supersedeFirstActivation }),
     currentPreset: () => undefined,
@@ -685,9 +683,6 @@ function harness(options: {
     sessionBlank: () => undefined,
     refreshStatus: () => {},
     applyFooterSettings: () => {},
-    progressUpdatesState: { mode: 'milestones' },
-    responseStyleState: { style: 'default' },
-    gitAttributionState: { mode: 'off' },
     displayPreset: () => 'full' as const, setDisplayPreset: () => ({ kind: 'unchanged' as const, preset: 'full' as const }),
     setNotificationMode: () => {},
     currentNotificationMode: () => 'unfocused',
@@ -707,8 +702,8 @@ function harness(options: {
     extensions: undefined,
     exit: () => {},
   }
-  const installed = registerTuiCommandsWithDirectSeams(runner)
-  const def = defs.find(entry => entry.name === 'sessions')
+  const installed = registerTuiCommands(runner)
+  const def = runner.clientCommands?.get('sessions')
   assert.ok(def?.handler !== undefined, 'the sessions command must register')
   type CommandOutcome = { kind: 'success' } | { kind: 'error'; text: string }
   const invokeDefinition = (target: { handler?: unknown }, rawInput: string): Promise<CommandOutcome> =>
@@ -764,7 +759,7 @@ function harness(options: {
     settleSwitch: (outcome) => { assert.ok(pendingSwitch !== undefined, 'no accepted resume is pending'); pendingSwitch(outcome) },
     runSessions: invoke,
     runCommand: (name, rawInput = '') => {
-      const command = defs.find(entry => entry.name === name)
+      const command = runner.clientCommands?.get(name)
       assert.ok(command?.handler !== undefined, `the ${name} command must register`)
       return invokeDefinition(command!, rawInput)
     },
@@ -1183,26 +1178,6 @@ test('a thrown superseded actual commit is UI-silent and consumes no staged refs
     const result = await h.runCommand('new')
     assert.deepEqual(result, { kind: 'success' })
     assert.equal(cleared, 0)
-  } finally {
-    h.close()
-  }
-})
-
-test('successful Direct sessionless New keeps the original unpinned cleanup', async () => {
-  let cleared = 0
-  const h = harness({
-    backendKind: 'direct',
-    currentSessionId: undefined,
-    agents: {
-      resolveWorkspace: (async () => ({ workspaceId: 'ws-a', path: '/ws' })) as never,
-      create: (async (options: { sessionId?: string }) => ({ session: { id: String(options.sessionId) } })) as never,
-    },
-  })
-  h.runner.imageStore.clearUnpinned = () => { cleared += 1 }
-  try {
-    const result = await h.runCommand('new')
-    assert.equal(result.kind, 'success', JSON.stringify(result))
-    assert.equal(cleared, 1)
   } finally {
     h.close()
   }
@@ -2177,11 +2152,27 @@ test('every higher seat keeps its own input; two Lefts never open the workspace'
   hset.close()
 
   // History optional seat (the Ctrl+R tenant replaces the editor seat).
+  const historyRead: HistorySearchReadPort = {
+    search: async () => ({ kind: 'ready', generation: 'gen-1', items: [], nextCursor: null }),
+    readText: async () => ({ kind: 'unavailable', reason: 'not-found' }),
+    readSessionRecall: async (request) => ({ kind: 'ready', sessionId: request.sessionId, items: [] }),
+  }
   const hhist = harness({
     currentSessionId: CURRENT,
-    historySearchSource: { search: async () => ({ results: [], exhausted: true }) },
-    historySearchCwd: () => '/ws',
-    captureHistoryScope: () => ({ sessionId: CURRENT, isCurrent: () => true }),
+    historySearchRead: historyRead,
+    historySearchDiag: createDiag({ filePath: undefined, stderrLevel: 'off' }),
+    historySeatFactory: createRemoteHistorySeat,
+    captureHistoryScope: () => {
+      const isCurrent = (): boolean => true
+      const remote: RemoteHistoryOpenScope = {
+        initialScope: 'session',
+        directory: () => ({ available: false, reason: 'directory-unavailable' }),
+        isCurrent,
+        subscribe: () => () => {},
+        dispose: () => {},
+      }
+      return { sessionId: CURRENT, isCurrent, remote }
+    },
   })
   hhist.app.openHistorySearch()
   await hhist.vt.waitForRender()

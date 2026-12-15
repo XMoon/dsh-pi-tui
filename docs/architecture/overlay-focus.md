@@ -154,8 +154,8 @@ Keyboard routing follows this priority:
    presentation-only hold, withdraws the local modal seat, and opens the ONE
    existing Session Workspace; no cancel, deny, answer or second listing is
    sent. It is the only modal key that suspends the answer seat for navigation;
-   the advertised verb paints only where the control is installed (Direct and
-   the TSP native seat never show it);
+   the advertised verb paints only where the control is installed (the TSP
+   native seat never shows it);
 3. a direct trigger of the explicit inspection-safe semantic allowlist;
 4. a leader prefix or completion, when the completed semantic action is in the
    same inspection-safe allowlist;
@@ -434,7 +434,7 @@ Three layers stay separate:
 The Host wait is claimed BEFORE the local clock starts. The countdown is
 presentation only and never cancels the turn or the Question; the first real
 mutation freezes the clock. Reachability is projection-driven and reactive
-(Direct change feed; Remote `userQuestions` + `inbox` + Connection generation).
+(`userQuestions` + `inbox` + Connection generation).
 A queued late reply removes the interaction (`REPLY_QUEUED`, read-only). Final
 answers come from `userQuestions.settled`.
 
@@ -490,8 +490,7 @@ The hold is released by the physical Session Workspace close (user Esc, a
 committed Session switch, or blocking-owner pre-emption). If the entry cannot
 lease/present, the hold is released at once so the original dialog is
 re-offered instead of leaving the editor under a hold with no future close.
-Direct keeps its original unconditional presentation delegation; the TSP
-native modal seat keeps its own admission.
+The TSP native modal seat keeps its own admission.
 
 Authority: `src/app/remote-process/client-interaction-delivery.ts`,
 `src/app/surface/interaction-runtime.ts`, `src/app/surface/runtime.ts`,
@@ -1275,23 +1274,6 @@ rules; a blocking Question/Approval/Save owner refuses the lease outright.
   drops every subscription; a Host write that was already dispatched simply
   becomes unknown until the next authoritative read. Focus and the paused
   return surface behave exactly like the other three workspaces.
-
-### Profile onboarding Overlay
-
-The one Client-local onboarding choice is a non-remountable capturing
-`ResponsiveOverlayFrame` mounted through the ordinary OverlayBroker, never
-a leased screen. The eligible cold-start offer does not replace Main.
-An explicit Backend Continue action must retire Settings through user-exit
-before acquiring this seat. Blocking Question, Approval or Save Location,
-session/screen replacement and lost ownership retire the offer, not park it
-for later replay. Resize preserves the live phase while revoking old painted
-actions. Only an actual visible, complete confirmation with the required
-risk displayed dispatches the typed choice; selection and cancellation
-alone do nothing. Fullscreen uses the existing pointer route; Regular/Main
-retains its keyboard contract. Already admitted Config/native work may
-settle independently, but a retired seat cannot present a result, advance
-onboarding or request exit. A verified migration closes its own seat
-before requesting the existing exit coordinator on the restored surface.
 
 ## 11. Optional seat tenant: PARK / REFUSE
 A private Client-local caller may project ONE optional tenant into the editor

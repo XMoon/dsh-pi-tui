@@ -5,7 +5,7 @@
  * The delivered `host-default-environment` C1 workload provides the fixed
  * harmless probes. This file proves the LAST independent boundary that no
  * resolver Unit or ordinary Host smoke can: the real environment of the
- * installed Process (detached, Direct and systemd-managed), the official
+ * installed Process (detached and systemd-managed), the official
  * foreground bash tool result, one real background job settlement, one real
  * official `ctx.subprocess` spawn and the actual Host-only `inherit` opt-out.
  *
@@ -88,17 +88,6 @@ test(TEST_TITLE, async () => {
     const p1 = await runForegroundProbe(scene, cold, facts!, 'path-detached')
     assertProbeOutput(p1.text, facts!, { augmented: true, label: 'the detached Host' })
     expect(JSON.stringify(p1.events), 'the synthetic sensitive value leaked into the Session').not.toContain(facts!.sentinel!)
-
-    // ── P2a: the Direct process never receives the Host augmentation ────────
-    const direct = await scene.startPublicDaemon({ label: 'path-direct', backend: 'direct', pathEnvironment: 'host' })
-    launches.push(direct)
-    expect(direct.ready, 'the Direct Client never reached a usable surface').toBe(true)
-    expect(direct.host, 'the Direct backend started a Host').toBeNull()
-    const p2 = await runForegroundProbe(scene, direct, facts!, 'path-direct')
-    assertProbeOutput(p2.text, facts!, { augmented: false, label: 'the Direct backend' })
-    await direct.submit('/exit')
-    expect((await direct.waitForExit(120_000)).code, 'the Direct Client did not exit 0').toBe(0)
-    await direct.close()
 
     // ── P2b: a different Client env shares the SAME Host ────────────────────
     await cold.submit('/exit')

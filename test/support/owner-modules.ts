@@ -135,7 +135,6 @@ export const OWNER_MODULES: readonly OwnerModule[] = [
   { rel: 'src/app/surface/viewer-runtime.ts', role: 'owner' },
   // A5b-2: status/settings/history/client state.
   { rel: 'src/app/surface/status-runtime.ts', role: 'owner' },
-  { rel: 'src/app/surface/input-history.ts', role: 'owner' },
   { rel: 'src/app/surface/settings-runtime.ts', role: 'owner' },
   // A5b-3: command/model-selection/artifacts.
   { rel: 'src/app/command/model-selection.ts', role: 'owner' },

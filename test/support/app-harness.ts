@@ -7,26 +7,40 @@
 
 import { TuiApp } from '../../src/tui-app.ts'
 import { VirtualTerminal } from './virtual-terminal.ts'
-import { DirectHostFilePort } from '../../src/runtime/direct/host-file-direct.ts'
+import { createPiTuiHostFileReferenceRuntime } from '../../src/runtime/remote/pi-tui-file-reference-host-bridge.ts'
 import { suggestPathArgument } from '../../src/tui/file-completion/path-argument.ts'
-import type { HostFileScope } from '../../src/runtime/host-file-port.ts'
+import type { HostFilePort, HostFileScope } from '../../src/runtime/host-file-port.ts'
 
 /** The fixture's ONE confirmed Host Workspace identity (the scope a
  *  sessionless surface uses after the Host signed the Workspace). */
 const HARNESS_WORKSPACE_ID = 'workspace-harness'
 
-/** The Direct Host-file port over the official Workspace registry: the
- *  workspace scope resolves through the registry to the fixture root. */
-function hostPort(cwd: string): DirectHostFilePort {
-  return new DirectHostFilePort(() => undefined, null, {
-    get: (name: string) => name === 'workspaceRegistry'
-      ? {
-          create: async () => { throw new Error('the fixture never creates a workspace') },
-          list: () => [],
-          get: (id: string) => id === HARNESS_WORKSPACE_ID ? { path: cwd } : undefined,
-        }
-      : undefined,
+/** A Host-file port over the shared Host file-reference runtime (fd forced
+ *  absent so the bounded scan is what explicit-path completion exercises). */
+function hostPort(cwd: string): HostFilePort {
+  const runtime = createPiTuiHostFileReferenceRuntime({
+    agentFor: () => undefined,
+    official: () => undefined,
+    fdPath: null,
+    workspaces: () => ({
+      get: (id: string) => id === HARNESS_WORKSPACE_ID ? { path: cwd } : undefined,
+    }),
   })
+  return {
+    listReferences(scope, query, options) {
+      const signal = options?.signal ?? new AbortController().signal
+      signal.throwIfAborted()
+      if (scope.kind === 'workspace' && scope.workspaceId !== undefined) {
+        return runtime.listWorkspace(scope.workspaceId, query, signal)
+      }
+      return Promise.resolve({ kind: 'unavailable', reason: 'no workspace' })
+    },
+    resolveReference: async (_scope, _path, options) => {
+      options?.signal?.throwIfAborted()
+      return { kind: 'unavailable', reason: 'not supported' }
+    },
+    canonicalizeMentions: async (_scope, text) => text,
+  }
 }
 
 function hostScope(): HostFileScope {

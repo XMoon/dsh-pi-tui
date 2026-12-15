@@ -25,7 +25,7 @@ import { ClipboardImageError } from '../../src/domain/media/errors.ts'
 import { DraftImageStore } from '../../src/client/media/image/draft-store.ts'
 import { DraftFileStore } from '../../src/client/media/attachment/file-draft.ts'
 import { checkImageLimits } from '../../src/client/media/image/intake.ts'
-import { prepareUserMessage } from '../../src/app/submission/direct-message-preparation.ts'
+import { expandAttachmentPlaceholders } from '../../src/client/media/attachment/placeholder.ts'
 import { createDiag } from '../../src/runtime/process/diagnostics.ts'
 import { runOwned as runOwnedReal, type OwnedTaskOptions } from '../../src/runtime/process/tasks.ts'
 
@@ -452,32 +452,10 @@ test('a committed clipboard image token is consumed by ordinary message preparat
   const draft = h.store.values()[0]!
   assert.equal(h.seat.current.getDraft(), `look${draft.placeholder}  at this`,
     'the canonical token (with its trailing separator) landed at the caret the user left')
-  const message = await prepareUserMessage(h.seat.current.getDraft(), h.store, {
-    attachments: {
-      imageLimits: {
-        maxImageBytes: 20 * 1024 * 1024,
-        maxImagesPerMessage: 4,
-        maxMessageImageBytes: 200 * 1024 * 1024,
-        maxImagePixels: 64_000_000,
-        maxImageDimension: 8192,
-        mediaTypes: ['image/png'],
-      },
-      saveImages: async inputs => inputs.map((input, index) => ({
-        attachmentId: `att-${index + 1}`,
-        mediaType: input.mediaType,
-        bytes: input.data.byteLength,
-        width: 1,
-        height: 1,
-        name: input.name,
-      })),
-    },
-    llm: { resolveModelInfo: async () => ({ inputModalities: ['text', 'image'] }) } as never,
-    currentModel: () => ({ provider: 'provider', model: 'model' }),
-    canonicalizeMentions: async text => text,
-  })
-  assert.equal(message.content.filter(block => block.type === 'image').length, 1,
-    'the submission preparation consumes the clipboard image the handler staged')
-  assert.deepEqual(message.content.filter(block => block.type === 'text').map(block => (block as { text: string }).text),
+  const segments = expandAttachmentPlaceholders(h.seat.current.getDraft(), h.store)
+  assert.equal(segments.filter(segment => segment.type === 'image').length, 1,
+    'placeholder expansion consumes the clipboard image the handler staged')
+  assert.deepEqual(segments.filter(segment => segment.type === 'text').map(segment => segment.text),
     ['look', '  at this'], 'the surrounding text keeps its order around the resolved image')
 })
 

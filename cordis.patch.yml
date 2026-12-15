@@ -18,21 +18,6 @@
       name: '@xmoon76/dsh-pi-tui/daemon-launcher'
       inject: [tuiDaemonStartup]
 
-    # The extension platform (M3/E): the host provides the piTuiExtensions
-    # service (third-party plugins inject it), the builtins row registers
-    # the first-party chrome contributions through the SAME public API, and
-    # the runner row attaches the surface host over the service's ledger.
-    # All three gate on tuiStartup, so `--help` mounts none of them.
-    - id: pi-tui-extension-host
-      name: '@xmoon76/dsh-pi-tui/extensions'
-      inject: [tuiStartup]
-      disabled: !!js "ctx.get('tuiDaemonStartup') !== undefined"
-
-    - id: pi-tui-builtins
-      name: '@xmoon76/dsh-pi-tui/builtins'
-      inject: [tuiStartup, piTuiExtensions]
-      disabled: !!js "ctx.get('tuiDaemonStartup') !== undefined"
-
     # The bundle's OWN Host performance projection (plan PR-1): the single
     # authority for the R5 / All model-request output rate and the recent TTFB.
     # It registers the `piTuiPerformance` unit on the official
@@ -171,38 +156,13 @@
       name: '@xmoon76/dsh-pi-tui/preferences'
       disabled: !!js "ctx.get('tuiDaemonStartup') !== undefined"
 
-    - id: tui-app
-      name: '@xmoon76/dsh-pi-tui'
-      # `workspaceRegistry` is injected, not merely looked up: D2.4 Direct fork
-      # must observe the official workspace membership, and Cordis must have
-      # finished the registry's one-time history bootstrap before the surface
-      # can fork. The row below is this bundle's own, so the dependency is
-      # self-contained and a profile that disables it fails loud instead of
-      # silently forking without workspace inheritance.
-      # `pluginManager` is injected for the P1-A Plugin Manager surface: the
-      # dsh-base layer already mounts it (disabled only without a profile),
-      # so this is an explicit lifecycle ordering dependency, never a second
-      # package-manager row.
-      # `piTuiPerformanceReady` is the bundle's own Host projection gate: the
-      # surface must not mount without its performance authority, so a profile
-      # that disables the `pi-tui-performance-host` row fails loudly here
-      # instead of silently falling back to a Client-side estimate.
-      # `deepseekAccount` and `webServer` are the DeepSeek Account authority and
-      # its browser callback listener: the surface must not mount before both
-      # are published, otherwise the Account page could start a sign-in the
-      # Host cannot complete.
-      inject: [tuiStartup, piTuiExtensions, authorization, workspaceRegistry, pluginManager, jobController, piTuiPerformanceReady, deepseekAccount, webServer]
-      disabled: !!js "ctx.get('tuiDaemonStartup') !== undefined"
-      config:
-        sessionId: ''
-
     # Legacy Split Host TUI config compatibility carrier. It is DECLARED here,
     # disabled by default, so existing user profile config remains readable as a
     # migration source and the Host-only overlay flips `disabled: false` for
     # cold-start admission. Canonical `pi-tui-preferences` is the sole live TUI
     # settings authority, and the actual private Host Runtime is mounted on the
     # official Host root Context rather than owned by this Loader row.
-    # Direct keeps the `tui-app` row and the daemon supervisor mounts neither.
+    # The daemon supervisor mounts no Host runtime row.
     - id: split-host-pi-tui-runtime
       name: '@xmoon76/dsh-pi-tui/host-runtime'
       disabled: true
@@ -287,35 +247,6 @@
       name: '@deepseek-ai/dsh-schedule'
       inject: [tuiStartup, sessionController]
       disabled: !!js "ctx.get('tuiDaemonStartup') !== undefined"
-
-    # The three OFFICIAL Direct activation prerequisites of a Schedule target
-    # that creates Sessions, declared exactly once for the Direct graph:
-    # `SessionController` injects `fileUploads`, and `FileUploads` injects the
-    # Host `connection`. They are the same packages the web bundle and the
-    # Split Host-only overlay mount; the Split overlay disables exactly these
-    # three Direct rows so one Host PID never holds two Connections, two
-    # FileUploads or two Session controllers. `trustedHosts: []` keeps the
-    # loopback listener and the listener's own bind IP as the only accepted
-    # authorities, and `nativeOpen: false` keeps the controller from opening a
-    # host-side native surface for a Remote client.
-    - id: pi-tui-direct-connection
-      name: '@deepseek-ai/dsh-client-connection'
-      inject: [tuiStartup, credentials, webServer]
-      disabled: !!js "ctx.get('tuiDaemonStartup') !== undefined"
-      config:
-        trustedHosts: []
-
-    - id: pi-tui-direct-file-upload
-      name: '@deepseek-ai/dsh-client-file-upload'
-      inject: [tuiStartup, agents, attachments, commands, connection]
-      disabled: !!js "ctx.get('tuiDaemonStartup') !== undefined"
-
-    - id: pi-tui-direct-session-controller
-      name: '@deepseek-ai/dsh-api-session-controller'
-      inject: [tuiStartup, agentDefaultModel, agents, attachments, fileUploads, fs, llm, remoteAccess, sessions, sessionProjections, sessionQuery, typert, typertGateway, workspaceRegistry]
-      disabled: !!js "ctx.get('tuiDaemonStartup') !== undefined"
-      config:
-        nativeOpen: false
 
     # The OFFICIAL Host `@`-file reference authority (M3-3A): this row is
     # the same one the official web bundle mounts. It provides

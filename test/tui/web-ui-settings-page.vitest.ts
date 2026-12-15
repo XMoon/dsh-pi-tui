@@ -27,7 +27,6 @@ type WebStartupPreferenceInput = Omit<WebStartupPreferenceState, 'generation'>
 
 interface PageHarnessOptions {  readonly columns?: number
   readonly rows?: number
-  readonly backendKind?: 'direct' | 'remote'
   readonly status?: WebAccessStatus
   readonly readFailure?: string
   readonly toggleFailure?: string
@@ -129,7 +128,7 @@ async function mount(options: PageHarnessOptions = {}): Promise<PageHarness> {
   const heldReads: Array<(result: WebAccessStatus | Error) => void> = []
   const tasks: Promise<void>[] = []
   const intents: WebUiSettingsPageIntents = {
-    backendKind: options.backendKind ?? 'remote',
+    backendKind: 'remote',
     readStatus: async () => {
       reads += 1
       // The real Remote adapter's single-call fence rejects a read while no
@@ -293,12 +292,11 @@ test('the enabled first focus is Open in browser; the disabled one is Enable Web
 })
 
 test('with no Host action the editable preference is the first focus, else Refresh', async () => {
-  const direct = await mount({ backendKind: 'direct' })
-  assert.match(direct.frame(), /Serving\s+Unavailable · Split Host only/u)
-  assert.match(direct.frame(), /^> Start automatically/mu, 'the editable preference owns the focus')
-  assert.equal(direct.reads(), 0, 'Direct performs no Host read')
-  direct.close()
-  const noPreference = await mount({ backendKind: 'direct', preference: undefined, readiness: 'unavailable' })
+  const unavailable = await mount({ status: { state: 'unavailable', reason: 'not available' } })
+  assert.match(unavailable.frame(), /Serving\s+Unavailable/u)
+  assert.match(unavailable.frame(), /^> Start automatically/mu, 'the editable preference owns the focus')
+  unavailable.close()
+  const noPreference = await mount({ status: { state: 'unavailable', reason: 'not available' }, preference: undefined, readiness: 'unavailable' })
   assert.match(noPreference.frame(), /^> Refresh/mu, 'with no editable preference, Refresh owns the focus')
   assert.match(noPreference.frame(), /Start automatically\s+Unavailable/u, 'the value is never defaulted')
   noPreference.close()

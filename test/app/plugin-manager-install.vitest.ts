@@ -13,7 +13,9 @@ import { test, onTestFinished } from 'vitest'
 import { symbols } from '@deepseek-ai/cordis'
 import { PluginManagerController } from '../../src/app/plugin-manager/controller.ts'
 import { PluginManagerWorkspacePanel } from '../../src/tui/plugin-manager/workspace.ts'
-import { DirectPluginManagerPort } from '../../src/runtime/direct/plugin-manager-direct.ts'
+import { RemotePluginManagerPort } from '../../src/runtime/remote/plugin-manager-remote.ts'
+import { createRemoteHostRuntime } from '../support/m3-inprocess/host-runtime.ts'
+import { createRemoteClientRuntime } from '../support/m3-inprocess/client-runtime.ts'
 import { createDiag } from '../../src/runtime/process/diagnostics.ts'
 import type {
   PluginChangeFact,
@@ -706,9 +708,9 @@ async function startRealInstallFixture(
   life: TestLifecycle,
   presetId: string,
   options: {
-    /** Optional test seam over the REAL Direct adapter (e.g. to delay one
+    /** Optional test seam over the REAL Remote adapter (e.g. to delay one
      *  presentation event while the Host already advanced). */
-    readonly portFactory?: (host: Awaited<ReturnType<typeof createRemoteApplicationHostFixture>>) => PluginManagerPort
+    readonly portFactory?: (remotePort: RemotePluginManagerPort) => PluginManagerPort
   } = {},
 ): Promise<RealHostInstallFixture> {
   const host = await createRemoteApplicationHostFixture(life, presetId, {
@@ -716,7 +718,12 @@ async function startRealInstallFixture(
     isolateHome: true,
   })
   assert.ok(host.pluginManager !== undefined)
-  const port = options.portFactory?.(host) ?? new DirectPluginManagerPort(host.ctx)
+  const hostRuntime = await createRemoteHostRuntime(host.ctx)
+  life.defer(() => hostRuntime.dispose())
+  const client = await createRemoteClientRuntime({ carrier: hostRuntime.carrier })
+  life.defer(() => client.dispose())
+  const remotePort = new RemotePluginManagerPort(client.remote, client.connection.generation)
+  const port = options.portFactory?.(remotePort) ?? remotePort
   const controller = new PluginManagerController(port, {
     requestRender: () => {},
     notify: () => {},
@@ -753,7 +760,7 @@ test('the controller renders the real Host too-late response and the one install
   // presentation event until the user's Stop has already been dispatched. The
   // wrapper delegates every operation to the real Direct adapter/Host; it is
   // not a fake Host and it fabricates no result.
-  let inner: DirectPluginManagerPort | undefined
+  let inner: RemotePluginManagerPort | undefined
   let releaseApplying!: () => void
   const applyingGate = new Promise<void>(resolve => { releaseApplying = resolve })
   let markApplyingSeen!: () => void
@@ -762,19 +769,18 @@ test('the controller renders the real Host too-late response and the one install
   // disposal even when an assertion fails before the normal release.
   // The applying gate is created BEFORE the fixture boot.
   const fixture = await startRealInstallFixture(testLifecycle({ after: t.onTestFinished }), 's5-pr-e-a09-too-late', {
-    portFactory: (host) => {
-      const direct = new DirectPluginManagerPort(host.ctx)
-      inner = direct
+    portFactory: (remotePort) => {
+      inner = remotePort
       const wrapper: PluginManagerPort = {
-        snapshot: () => direct.snapshot(),
-        inspect: (spec, registry, signal) => direct.inspect(spec, registry, signal),
-        setBundleEnabled: (name, enabled) => direct.setBundleEnabled(name, enabled),
-        setPluginEnabled: (id, enabled) => direct.setPluginEnabled(id, enabled),
-        removeBundle: (name) => direct.removeBundle(name),
-        startInstall: (request) => direct.startInstall(request),
-        waitForInstall: (requestId) => direct.waitForInstall(requestId),
-        cancelInstall: (requestId) => direct.cancelInstall(requestId),
-        subscribeInstall: (listener) => direct.subscribeInstall(event => {
+        snapshot: () => remotePort.snapshot(),
+        inspect: (spec, registry, signal) => remotePort.inspect(spec, registry, signal),
+        setBundleEnabled: (name, enabled) => remotePort.setBundleEnabled(name, enabled),
+        setPluginEnabled: (id, enabled) => remotePort.setPluginEnabled(id, enabled),
+        removeBundle: (name) => remotePort.removeBundle(name),
+        startInstall: (request) => remotePort.startInstall(request),
+        waitForInstall: (requestId) => remotePort.waitForInstall(requestId),
+        cancelInstall: (requestId) => remotePort.cancelInstall(requestId),
+        subscribeInstall: (listener) => remotePort.subscribeInstall(event => {
           if (event.kind === 'phase' && event.phase.phase === 'applying') {
             markApplyingSeen()
             void applyingGate.then(() => listener(event))
@@ -782,10 +788,10 @@ test('the controller renders the real Host too-late response and the one install
           }
           listener(event)
         }),
-        listVersions: (name, signal) => direct.listVersions(name, signal),
-        updateBundle: (name, version, registry, requestId) => direct.updateBundle(name, version, registry, requestId),
-        subscribeUpdate: (listener) => direct.subscribeUpdate(listener),
-        subscribeInvalidation: (listener) => direct.subscribeInvalidation(listener),
+        listVersions: (name, signal) => remotePort.listVersions(name, signal),
+        updateBundle: (name, version, registry, requestId) => remotePort.updateBundle(name, version, registry, requestId),
+        subscribeUpdate: (listener) => remotePort.subscribeUpdate(listener),
+        subscribeInvalidation: (listener) => remotePort.subscribeInvalidation(listener),
       }
       return wrapper
     },

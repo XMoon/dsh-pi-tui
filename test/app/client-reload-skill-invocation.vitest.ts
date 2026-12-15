@@ -32,18 +32,15 @@ import { VirtualTerminal } from '../support/virtual-terminal.ts'
 import { TuiApp } from '../../src/tui-app.ts'
 import { createClientCommandRegistry } from '../../src/app/command/client-command-registry.ts'
 import { createClientReloadCommandRequest } from '../../src/app/command/client-reload.ts'
-import { registerTuiCommandsWithDirectSeams } from '../support/register-tui-commands.ts'
 import { sessionScopeFacts } from '../support/session-scope-facts.ts'
 import { createClientReloadLifetimeOwner } from '../support/client-reload-lifetime-owner.ts'
 import { CLIENT_RELOAD_REFUSAL_NOTICES } from '../../src/tui/commands/utility.ts'
 import { createDiag } from '../../src/runtime/process/diagnostics.ts'
-import { DirectCatalogPort } from '../../src/runtime/direct/catalog-direct.ts'
-import { DirectConfigPort } from '../../src/runtime/direct/config-direct.ts'
-import { DirectHostFilePort } from '../../src/runtime/direct/host-file-direct.ts'
+import { settingsDirectPageConfig } from '../support/settings-direct-page-stubs.ts'
 import { DraftImageStore } from '../../src/client/media/image/draft-store.ts'
 import { DraftFileStore } from '../../src/client/media/attachment/file-draft.ts'
 import { SessionScopeSupersededError } from '../../src/app/session/scope.ts'
-import type { TuiCommandRunner } from '../../src/commands.ts'
+import { registerTuiCommands, type TuiCommandRunner } from '../../src/commands.ts'
 import { unconfiguredPolicyObservation, unconfiguredSessionPolicyPort } from '../support/session-policy-fake.ts'
 
 const { started: startedApps, disposeAll: disposeStartedApps } = createAppLifecycleGuard<TuiApp>()
@@ -91,11 +88,6 @@ function setup(mode: Mode): Harness {
     session: { id: 'session-a', header: { cwd: '/ws' }, seq: 0, eventAt: () => undefined, snapshotEvents: () => [] },
     options: {},
   } as never
-  const skillSource = {
-    resolveSkill: async () => ({ kind: 'found' as const, skill: { name: 'demo', description: 'Demo', content: 'body' } }),
-    hostLoadsSkillBody: () => true,
-  }
-
   const runner: TuiCommandRunner = {
 
     webAccess: unavailableWebAccess(),
@@ -107,7 +99,7 @@ function setup(mode: Mode): Harness {
     ctx,
     app,
     diag: createDiag({ filePath: undefined, stderrLevel: 'off' }),
-    ...sessionScopeFacts(() => agent, () => 1, skillSource as never),
+    ...sessionScopeFacts(() => agent, () => 1),
     sessionPolicy: unconfiguredSessionPolicyPort(),
     sessionMarkdown: { read: async () => ({ kind: 'unavailable' }) },
     policy: unconfiguredPolicyObservation(),
@@ -130,12 +122,11 @@ function setup(mode: Mode): Harness {
       turnOutline: () => undefined,
       sessionStatus: () => undefined,
     } as never,
-    catalog: new DirectCatalogPort(ctx as never, () => undefined),
-    config: new DirectConfigPort(ctx as never, undefined, () => undefined),
-    commandRegistry: undefined,
+    catalog: { models: { available: () => false }, presets: { available: () => false }, skills: { list: async () => ({ skills: [], complete: true }) } } as never,
+    config: settingsDirectPageConfig({ configReadiness: () => 'ready' as const, permissions: { presetNames: () => [], defaultPreset: () => undefined, approvalOverrideOf: () => undefined } }) as never,
     clientCommands: createClientCommandRegistry(parseCommand),
-    hostFile: new DirectHostFilePort(() => undefined),
-    hostShellCompletion: { pathAuthority: 'client', pathLiteralDialect: 'bash', complete: async () => ({ kind: 'ok', candidates: [] }) },
+    hostFile: { listReferences: async () => ({ kind: 'unavailable' as const, reason: 'no workspace' }), resolveReference: async () => ({ kind: 'unavailable' as const, reason: 'no workspace' }), canonicalizeMentions: async (_scope: unknown, text: string) => text },
+    hostShellCompletion: { pathLiteralDialect: 'bash', complete: async () => ({ kind: 'ok', candidates: [] }) },
     interaction: {
       questions: {
         onRequest: () => true,
@@ -166,7 +157,6 @@ function setup(mode: Mode): Harness {
     copyToClipboard: async () => true,
     imageLimits: () => undefined,
     insertIntoEditor: (text: string) => app.insertIntoEditor(text),
-    prepareDraftMessage: async (text: string) => ({ role: 'user', id: `u:${text}`, content: [{ type: 'text', text }], source: { kind: 'user' } }) as never,
     prepareTransportMessage: async (line: string) => {
       await prepareGate
       if (mode === 'prepare-error') throw new Error('prepare failed')
@@ -188,7 +178,6 @@ function setup(mode: Mode): Harness {
     reconcileDefaultIntent: () => {},
     sessionBlank: () => undefined,
     refreshStatus: () => {},
-    progressUpdatesState: { mode: 'milestones' }, responseStyleState: { style: 'default' }, gitAttributionState: { mode: 'off' },
     displayPreset: () => 'full' as const, setDisplayPreset: () => ({ kind: 'unchanged' as const, preset: 'full' as const }),
     setNotificationMode: () => {}, currentNotificationMode: () => 'unfocused', currentNotificationMethod: () => 'auto',
     setTerminalProgressMode: () => {}, setNotificationMethod: () => {},
@@ -229,7 +218,7 @@ function setup(mode: Mode): Harness {
       },
     }),
   }
-  registerTuiCommandsWithDirectSeams(runner)
+  registerTuiCommands(runner)
   const skill = runner.clientCommands.get('skill')
   const reloadCommand = runner.clientCommands.get('reload-client')
   assert.ok(skill !== undefined, '/skill registered')

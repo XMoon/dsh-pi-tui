@@ -24,17 +24,14 @@ import { createDiag } from '../../src/runtime/process/diagnostics.ts'
 import type { PresetCatalog } from '../../src/runtime/catalog-port.ts'
 import type { PresetPresentation } from '../../src/app/command/preset-presentation.ts'
 import type { CatalogRefreshOutcome, CatalogRefreshRequest } from '../../src/app/command/catalog-refresh.ts'
-import type { SurfaceCommandSummary } from '../../src/domain/catalog/surface.ts'
 import { SettingsRegistry } from '../../src/extension/internal/settings-registry.ts'
 import { ThemeRegistry } from '../../src/extension/internal/theme-registry.ts'
 import { DraftImageStore } from '../../src/client/media/image/draft-store.ts'
 import { TuiApp } from '../../src/tui-app.ts'
 import { createAppLifecycleGuard } from './app-lifecycle-guard.ts'
-import { DirectCatalogPort } from '../../src/runtime/direct/catalog-direct.ts'
-import { DirectConfigPort } from '../../src/runtime/direct/config-direct.ts'
-import { DirectHostFilePort } from '../../src/runtime/direct/host-file-direct.ts'
+import { classifyRemotePresetFailure } from '../../src/runtime/remote/preset-remote.ts'
+import { settingsDirectPageConfig } from './settings-direct-page-stubs.ts'
 import { fakeAgentModel } from './agent-model-double.ts'
-import { registerTuiCommandsWithDirectSeams } from './register-tui-commands.ts'
 import { sessionScopeFacts } from './session-scope-facts.ts'
 import { unconfiguredPolicyObservation, unconfiguredSessionPolicyPort } from './session-policy-fake.ts'
 import { unavailableAcpAccess, unavailableMcpServers, unavailableWebAccess } from './web-access-fake.ts'
@@ -144,44 +141,6 @@ function presetService(
   }
 }
 
-/** A fake commands service recording the registered definitions. With
- * `registered` the effective list returns the recorded definitions too — the
- * real official service lists what the TUI registered (`/preset` included),
- * which the candidate-visibility tests must observe. `presetOverride` models a
- * scoped preset/plugin command that SHADOWS the TUI's `/preset` with its own
- * descriptor (same name, its OWN definitionId). */
-function fakeCommands(
-  registered = false,
-  presetOverride?: { name: string; definitionId?: string; description?: string },
-) {
-  const defs: { name: string; definitionId?: string; description?: string; input?: { hint: string }; handler?: unknown }[] = []
-  return {
-    defs,
-    service: {
-      register: (def: { name: string; definitionId?: string; description?: string; input?: { hint: string }; handler?: unknown }): (() => void) => {
-        defs.push(def)
-        return () => {}
-      },
-      list: () => {
-        const entries = registered
-          ? defs.map(def => ({
-              name: def.name,
-              ...def.definitionId === undefined ? {} : { definitionId: def.definitionId },
-              description: def.description ?? '',
-              ...def.input === undefined ? {} : { input: def.input },
-            }))
-          : []
-        const shadowed = presetOverride === undefined
-          ? entries
-          : entries.map(entry => entry.name === 'preset' ? { ...presetOverride } : entry)
-        return [...shadowed, { name: 'builtin', description: 'a builtin', input: { hint: '' } }]
-      },
-      find: () => undefined,
-      execute: async () => undefined,
-    },
-  }
-}
-
 /** A stub runner with a MUTABLE pending preset and a scripted Host blank read.
  * `refreshCatalog` records every request and resolves a scripted outcome
  * (a failed outcome by default, so a test that does not care about the
@@ -220,11 +179,54 @@ function stubRunner(options: {
 }): { runner: TuiCommandRunner; pending: { value: string | undefined }; refreshes: CatalogRefreshRequest[] } {
   const pending = { value: undefined as string | undefined }
   const refreshes: CatalogRefreshRequest[] = []
-  const catalog = new DirectCatalogPort(options.ctx as never, (sessionId) => {
-    const live = options.state !== undefined ? options.state.agent : options.agent
-    return live?.session.id === sessionId ? live : undefined
-  })
-  if (options.presetsPort !== undefined) Object.assign(catalog, { presets: options.presetsPort })
+  const presetServiceRef = () => options.ctx.get('agentPresets') as {
+    readonly defaultId?: string
+    remoteExportList?: () => Promise<{ readonly presets?: readonly { readonly id: string; readonly isDefault?: boolean; readonly name?: string; readonly description?: string; readonly broken?: string }[] }>
+    resolve?: (id?: string) => Promise<{ readonly id?: string }>
+    select?: (agent: unknown, id: string) => Promise<string>
+  } | undefined
+  const defaultPresets: PresetCatalog = {
+    available: () => presetServiceRef() !== undefined,
+    roster: async () => {
+      const svc = presetServiceRef()
+      if (svc?.remoteExportList === undefined) return { presets: [], ...(svc?.defaultId === undefined ? {} : { defaultId: svc.defaultId }) }
+      const raw = await svc.remoteExportList()
+      const rows = (raw?.presets ?? []).map(row => ({
+        id: row.id,
+        ...(row.name === undefined ? {} : { name: row.name }),
+        ...(row.description === undefined ? {} : { description: row.description }),
+        ...(row.broken === undefined ? {} : { broken: row.broken }),
+      }))
+      const defaultId = raw?.presets?.find(row => row.isDefault)?.id ?? svc.defaultId
+      return { presets: rows, ...(defaultId === undefined ? {} : { defaultId }) }
+    },
+    resolve: async (id?: string) => {
+      const svc = presetServiceRef()
+      if (svc?.resolve === undefined) return { id: undefined }
+      const resolved = await svc.resolve(id) as { readonly id?: string; readonly broken?: string }
+      if (typeof resolved?.broken === 'string' && resolved.broken !== '') throw new Error(resolved.broken)
+      return { id: resolved?.id }
+    },
+    defaultId: () => presetServiceRef()?.defaultId,
+    selectSessionPreset: async (sessionId, presetId, signal) => {
+      if (signal?.aborted) return { ownership: 'current', outcome: { kind: 'cancelled' } }
+      const svc = presetServiceRef()
+      if (svc?.select === undefined) return { ownership: 'current', outcome: { kind: 'rejected', error: { code: 'agent-preset/unavailable', message: 'presets unavailable' } } }
+      const live = options.state !== undefined ? options.state.agent : options.agent
+      if (live?.session.id !== sessionId) return { ownership: 'current', outcome: { kind: 'rejected', error: { code: 'session/not-found', message: 'session not found' } } }
+      try {
+        const preset = await svc.select(live, presetId)
+        return { ownership: 'current', outcome: { kind: 'committed', value: { preset } } }
+      } catch (error) {
+        return { ownership: 'current', outcome: classifyRemotePresetFailure(error) }
+      }
+    },
+  }
+  const catalog = {
+    models: { available: () => false },
+    presets: options.presetsPort ?? defaultPresets,
+    skills: { list: async () => ({ skills: [], complete: true }) },
+  } as unknown as TuiCommandRunner['catalog']
   const runner: TuiCommandRunner = {
     webAccess: unavailableWebAccess(),
     acpAccess: unavailableAcpAccess(),
@@ -238,12 +240,10 @@ function stubRunner(options: {
       () => options.state !== undefined ? options.state.agent : options.agent,
       () => options.state?.generation ?? 0,
     ),
+    backendKind: 'remote',
     sessionPolicy: unconfiguredSessionPolicyPort(),
     sessionMarkdown: { read: async () => ({ kind: 'unavailable' }) },
     policy: unconfiguredPolicyObservation(),
-    // The collision baseline reads the FAKE registry through the scoped-command
-    // facade, exactly like the production provider.
-    listScopedCommands: () => (options.ctx.get('commands') as unknown as { list(): readonly SurfaceCommandSummary[] }).list(),
     get currentSessionId() { return (options.state !== undefined ? options.state.agent : options.agent)?.session.id },
     ensureSession: async () => { options.ensureCalls?.push('ensureSession') },
     get selected() { return { current: undefined, assembled: undefined, saveSelection: async () => {} } },
@@ -260,10 +260,12 @@ function stubRunner(options: {
     sessionBlank: () => options.sessionBlank,
     tuiSettings: options.tuiSettings,
     applyFooterSettings: () => {},
-    agents: options.agents ?? {
+    agents: {
+      captureWorkspaceNewConversation: () => ({ connectionGeneration: {} } as never),
       resolveWorkspace: async () => ({ workspaceId: 'ws-a', path: '/ws' }),
       create: async () => ({}) as never,
       open: async () => ({}) as never,
+      ...options.agents,
     },
     sessionReader: {
       list: async () => [],
@@ -274,11 +276,39 @@ function stubRunner(options: {
        ...options.sessionReader,
     },
     catalog,
-    config: new DirectConfigPort(options.ctx as never, undefined, () => undefined),
-    commandRegistry: options.ctx.get('commands') as import('../../src/commands.ts').CommandRegistryLike | undefined,
+    config: settingsDirectPageConfig({
+      configReadiness: () => 'ready' as const,
+      permissions: { presetNames: () => [], defaultPreset: () => undefined, approvalOverrideOf: () => undefined },
+      footerCustomItems: { get: () => ({ items: [], invalidCount: 0, userCommandItemActivationIds: new Set(), userCommandItemFallbackActivationIds: new Set() }), rawForPersistence: () => ({ kind: 'available' as const, value: undefined }) },
+      web: { available: () => false, read: async () => undefined },
+      subagentLimits: { read: () => ({ kind: 'unavailable' as const, reason: 'unavailable' }) },
+      subagentModelSelection: { read: () => ({ kind: 'unavailable' as const, reason: 'unavailable' }) },
+      presetDefault: {
+        available: () => {
+          const svc = options.ctx.get('settings') as { mutate?: unknown } | undefined
+          return typeof svc?.mutate === 'function'
+        },
+        get: () => {
+          const svc = options.ctx.get('settings') as { get?: (ns: string) => unknown } | undefined
+          const raw = svc?.get?.('agent-preset-registry') as { selectedDefault?: unknown } | undefined
+          return typeof raw?.selectedDefault === 'string' && raw.selectedDefault !== ''
+            ? raw.selectedDefault
+            : presetServiceRef()?.defaultId
+        },
+        set: async (id: string) => {
+          const svc = options.ctx.get('settings') as { mutate?: (ns: string, patch: unknown[]) => Promise<unknown> } | undefined
+          if (typeof svc?.mutate !== 'function') throw new Error('settings service unavailable')
+          await svc.mutate('agent-preset-registry', [{ op: 'set', path: ['selectedDefault'], value: id }])
+        },
+      },
+    }) as never,
     clientCommands: createClientCommandRegistry(parseCommand),
-    hostFile: new DirectHostFilePort(() => undefined),
-    hostShellCompletion: { pathAuthority: 'client', pathLiteralDialect: 'bash', complete: async () => ({ kind: 'ok', candidates: [] }) },
+    hostFile: {
+      listReferences: async () => ({ kind: 'unavailable' as const, reason: 'no workspace' }),
+      resolveReference: async () => ({ kind: 'unavailable' as const, reason: 'no workspace' }),
+      canonicalizeMentions: async (_scope: unknown, text: string) => text,
+    },
+    hostShellCompletion: { pathLiteralDialect: 'bash', complete: async () => ({ kind: 'ok', candidates: [] }) },
     interaction: {
       questions: {
         onRequest: () => true,
@@ -302,10 +332,14 @@ function stubRunner(options: {
     copyToClipboard: async () => true,
     imageLimits: () => undefined,
     insertIntoEditor: () => {},
-    prepareDraftMessage: async (text) => ({ role: 'user', id: `u:${text}`, content: [{ type: 'text', text }], source: { kind: 'user' } }) as never,
+    prepareTransportMessage: async (text) => ({ role: 'user', id: `u:${text}`, content: [{ type: 'text', text }], source: { kind: 'user' } }) as never,
     signal: new AbortController().signal,
     switchSession: async () => undefined,
     transitionTo: async <T>(steps: { target?: { id: string; header?: { cwd?: string } }; prepare?: () => Promise<void> | void; create: () => Promise<T> }) => {
+      await steps.prepare?.()
+      return { ok: true, next: await steps.create() }
+    },
+    transitionToActualId: async <T>(steps: { prepare?: () => Promise<void> | void; create: () => Promise<T> }) => {
       await steps.prepare?.()
       return { ok: true, next: await steps.create() }
     },
@@ -332,7 +366,6 @@ function stubRunner(options: {
       return options.refreshCatalog?.(request) ?? { kind: 'failed', error: 'not wired in tests' }
     },
     refreshStatus: () => {},
-    progressUpdatesState: { mode: 'milestones' }, responseStyleState: { style: 'default' }, gitAttributionState: { mode: 'off' },
     displayPreset: () => 'full' as const, setDisplayPreset: () => ({ kind: 'unchanged' as const, preset: 'full' as const }),
     setNotificationMode: () => {}, currentNotificationMode: () => 'unfocused', currentNotificationMethod: () => 'auto',
     setTerminalProgressMode: () => {}, setNotificationMethod: () => {},
@@ -403,12 +436,6 @@ export function setup(options: {
   recordExtensionError?: (ref: { slot: string; id: string; owner: string }, error: unknown) => void
   clearExtensionError?: (ref: { slot: string; id: string; owner: string }) => void
   captureExtensionHealthRef?: (slot: string, id: string) => { slot: string; id: string; owner: string } | undefined
-  /** Make the fake commands service list what was registered (the real
-   * service's behavior; required to observe `/preset` in the candidates). */
-  commandsListRegistered?: boolean
-  /** A scoped same-name `/preset` descriptor that shadows the TUI's own
-   * (its OWN definitionId — never the TUI identity). */
-  commandsPresetOverride?: { name: string; definitionId?: string; description?: string }
   /** Omit the `agentPresets` service (a rosterless deployment). */
   noPresets?: boolean
   /** Replace the preset catalog sub-domain with a scripted port. */
@@ -430,8 +457,6 @@ export function setup(options: {
   const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} })
   app.start()
   startedApps.add(app)
-  const commands = fakeCommands(options.commandsListRegistered === true, options.commandsPresetOverride)
-  ctx.provide('commands', commands.service as never)
   const presets = presetService(options.rows ?? SHIPPED_ROWS, options.defaultPresetId, options.selectFailure, options.selectLocked, options.roster, options.resolve, options.selectHook)
   if (options.noPresets !== true) ctx.provide('agentPresets', presets.service as never)
   const settingsService = options.settings === undefined
@@ -487,20 +512,20 @@ export function setup(options: {
     workspaceArchive: options.workspaceArchive,
     transitionGate: options.transitionGate,
   })
-  const surface = registerTuiCommandsWithDirectSeams(runner, undefined, options.presetPresentation)
-  const def = commands.defs.find(entry => entry.name === 'preset')
+  const surface = registerTuiCommands(runner, undefined, undefined, options.presetPresentation)
+  const def = runner.clientCommands.get('preset')
   assert.ok(def?.handler !== undefined, 'preset handler missing')
   const run = async (rawInput: string): Promise<unknown> =>
     (def!.handler as (inv: CommandInvocation) => unknown)(invoke(rawInput))
   const runCommand = async (name: string, rawInput = ''): Promise<unknown> => {
-    const found = commands.defs.find(entry => entry.name === name)
+    const found = runner.clientCommands.get(name)
     assert.ok(found?.handler !== undefined, `${name} handler missing`)
     return (found!.handler as (inv: CommandInvocation) => unknown)(invoke(rawInput))
   }
   /** Invoke one registered handler as the outer command plane would: the
    *  execution's command id is the disposition correlation key. */
   const invokeCommand = async (name: string, commandId: string, rawInput: string): Promise<unknown> => {
-    const found = commands.defs.find(entry => entry.name === name)
+    const found = runner.clientCommands.get(name)
     assert.ok(found?.handler !== undefined, `${name} handler missing`)
     return (found!.handler as (inv: CommandInvocation) => unknown)({ ...invoke(rawInput), commandId: CommandId(commandId) })
   }

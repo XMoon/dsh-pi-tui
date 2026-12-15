@@ -148,8 +148,8 @@ interface HostEvent {
   }
 }
 
-function hostEvents(host: Awaited<ReturnType<typeof createRemoteApplicationHostFixture>>): HostEvent[] {
-  const session = host.ctx.sessions.get(SessionId(SESSION)) as unknown as {
+function hostEvents(host: Awaited<ReturnType<typeof createRemoteApplicationHostFixture>>, sessionId: string): HostEvent[] {
+  const session = host.ctx.sessions.get(SessionId(sessionId)) as unknown as {
     snapshotEvents(): HostEvent[]
   }
   return session.snapshotEvents()
@@ -179,17 +179,18 @@ function timeContextMessages(messages: readonly RequestShape[]): RequestShape[] 
 
 async function promptViaClient(
   sessions: { binding(id: SessionId): { session: { prompt(content: { type: 'text'; text: string }[], mode: 'queue' | 'steer'): Promise<{ ok: boolean; error?: unknown }> } } | undefined },
+  sessionId: string,
   text: string,
 ): Promise<void> {
-  const binding = sessions.binding(SessionId(SESSION))
+  const binding = sessions.binding(SessionId(sessionId))
   assert.ok(binding !== undefined, 'the created Session must be retained before a prompt')
   const result = await binding.session.prompt([{ type: 'text', text }], 'queue')
   assert.equal(result.ok, true, `the official prompt must be accepted: ${JSON.stringify(result.error)}`)
 }
 
-async function waitForTurnEnd(host: Awaited<ReturnType<typeof createRemoteApplicationHostFixture>>, turn: number): Promise<void> {
+async function waitForTurnEnd(host: Awaited<ReturnType<typeof createRemoteApplicationHostFixture>>, sessionId: string, turn: number): Promise<void> {
   await waitForContext(`turn ${turn} to end`, () =>
-    hostEvents(host).some(event => event.type === 'turn/end' && event.data.turn === turn), 20_000)
+    hostEvents(host, sessionId).some(event => event.type === 'turn/end' && event.data.turn === turn), 20_000)
 }
 
 /** The real Host + official Client fixture this suite runs on. `plugin:false`
@@ -221,21 +222,24 @@ async function prepareTimeContextHost(
   })
   life.defer(() => allocation.dispose())
   const lifecycle = new RemoteSessionLifecycle(sessions, runtime.client.connection.generation, runtime.client.remote.workspace, runtime.client.remote.session, allocation)
-  const workspaceId = (await lifecycle.resolveWorkspace({ kind: 'host-path', path: host.anchorDir })).workspaceId
-  const created = await lifecycle.create({ sessionId: SESSION, workspaceId })
+  const capture = lifecycle.captureWorkspaceNewConversation()
+  assert.ok(capture !== undefined, 'connected lifecycle must capture workspace-new')
+  const workspaceId = (await lifecycle.resolveWorkspace({ kind: 'host-path', path: host.anchorDir }, undefined, capture)).workspaceId
+  const created = await lifecycle.create({ workspaceId, capture })
   assert.equal(created.outcome.kind, 'created',
     `the real create must publish the Session: ${created.ownership}/${created.outcome.kind}`)
-  return { host, sessions, clock, llm }
+  if (created.outcome.kind !== 'created') throw new Error('unreachable')
+  return { host, sessions, sessionId: created.outcome.handle.session.id, clock, llm }
 }
 
 test('the official time-context plugin injects one durable snapshot per eligible step over the real Host/Client wire', async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
-  const { host, sessions, clock, llm } = await prepareTimeContextHost(life, { plugin: true })
+  const { host, sessions, sessionId, clock, llm } = await prepareTimeContextHost(life, { plugin: true })
 
   // ── Turn 1: the eligible first step carries ONE time-context reading ──────
-  await promptViaClient(sessions, 'first question alpha')
+  await promptViaClient(sessions, sessionId, 'first question alpha')
   await waitForContext('the first model request', () => llm.requests.length >= 1, 20_000)
-  await waitForTurnEnd(host, 1)
+  await waitForTurnEnd(host, sessionId, 1)
 
   const first = llm.requests[0]!
   const injected = timeContextMessages(first)
@@ -258,7 +262,7 @@ test('the official time-context plugin injects one durable snapshot per eligible
 
   // Host-side durable facts: the user-rpc entry carries the official Client's
   // resolved browser zone, and the reading is a durable time-context event.
-  const events = hostEvents(host)
+  const events = hostEvents(host, sessionId)
   const userEvent = events.find(event => event.type === 'user/message' && event.data.source?.kind === 'user')
   assert.ok(userEvent !== undefined, 'the Host must persist the ordinary user message')
   assert.equal(userEvent?.data.source?.clientTimeZone, 'UTC',
@@ -276,9 +280,9 @@ test('the official time-context plugin injects one durable snapshot per eligible
 
   // ── Turn 2: ONE millisecond below the default window → NO new reading ─────
   clock.advanceTo(REFRESH_MS - 1)
-  await promptViaClient(sessions, 'second question beta')
+  await promptViaClient(sessions, sessionId, 'second question beta')
   await waitForContext('the second model request', () => llm.requests.length >= 2, 20_000)
-  await waitForTurnEnd(host, 2)
+  await waitForTurnEnd(host, sessionId, 2)
   const second = readingsOf(llm.requests[1]!)
   assert.equal(second.length, 1, `turn 2 carries only the earlier durable reading: ${JSON.stringify(second)}`)
   assert.equal(second.some(reading => reading.includes('preparing turn 2')), false,
@@ -286,9 +290,9 @@ test('the official time-context plugin injects one durable snapshot per eligible
 
   // ── Turn 3: exactly AT the window → a NEW reading with the elapsed gap ────
   clock.advanceTo(REFRESH_MS)
-  await promptViaClient(sessions, 'third question gamma')
+  await promptViaClient(sessions, sessionId, 'third question gamma')
   await waitForContext('the third model request', () => llm.requests.length >= 3, 20_000)
-  await waitForTurnEnd(host, 3)
+  await waitForTurnEnd(host, sessionId, 3)
   const third = readingsOf(llm.requests[2]!)
   const turn3 = third.filter(reading => reading.includes('preparing turn 3'))
   assert.equal(turn3.length, 1,
@@ -299,7 +303,7 @@ test('the official time-context plugin injects one durable snapshot per eligible
   // gap is 1 ms here — the exact value is not the point; the interval bracket is.
   assert.ok(/Elapsed since the preceding model-visible message: (?:\d+d )?(?:\d+h )?(?:\d+m )?\d+s\./u.test(turn3[0]!), turn3[0])
 
-  assert.equal(hostEvents(host).filter(event => event.type === 'user/message' && event.data.source?.kind === 'time-context').length, 2,
+  assert.equal(hostEvents(host, sessionId).filter(event => event.type === 'user/message' && event.data.source?.kind === 'time-context').length, 2,
     'the durable log holds exactly the two injected readings')
 })
 
@@ -308,13 +312,13 @@ test('negative: with NO time-context plugin mounted, no reading is ever injected
   // composition produces, evidenced separately by the generated-preset
   // composition assertion below) — NOT a run of the official minimal preset.
   const life = testLifecycle({ after: t.onTestFinished })
-  const { host, sessions, llm } = await prepareTimeContextHost(life, { plugin: false })
+  const { host, sessions, sessionId, llm } = await prepareTimeContextHost(life, { plugin: false })
 
-  await promptViaClient(sessions, 'no plugin question')
+  await promptViaClient(sessions, sessionId, 'no plugin question')
   await waitForContext('the model request', () => llm.requests.length >= 1, 20_000)
-  await waitForTurnEnd(host, 1)
+  await waitForTurnEnd(host, sessionId, 1)
   assert.equal(timeContextMessages(llm.requests[0]!).length, 0)
-  assert.equal(hostEvents(host).some(event => event.type === 'user/message' && event.data.source?.kind === 'time-context'), false,
+  assert.equal(hostEvents(host, sessionId).some(event => event.type === 'user/message' && event.data.source?.kind === 'time-context'), false,
     'a composition without the plugin never produces a time-context reading')
 })
 
@@ -346,13 +350,13 @@ test('negative: a message with no Client zone reports the browser zone unavailab
 
 test('the real durable reading folds into ONE legal Context row and survives every display preset', async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
-  const { host, sessions } = await prepareTimeContextHost(life, { plugin: true })
-  await promptViaClient(sessions, 'presentation question delta')
-  await waitForTurnEnd(host, 1)
+  const { host, sessions, sessionId } = await prepareTimeContextHost(life, { plugin: true })
+  await promptViaClient(sessions, sessionId, 'presentation question delta')
+  await waitForTurnEnd(host, sessionId, 1)
 
   // The REAL official durable events, folded by the PRODUCTION folder.
   const folder = new TranscriptFolder()
-  folder.apply(hostEvents(host) as unknown as SessionEvent[])
+  folder.apply(hostEvents(host, sessionId) as unknown as SessionEvent[])
   const messages = folder.messages()
   const contextRows = messages.filter(message => message.kind === 'system'
     && message.contextPresentation?.sourceKind === 'time-context')

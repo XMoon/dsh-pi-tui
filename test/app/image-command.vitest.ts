@@ -24,10 +24,7 @@ import { TuiApp } from '../../src/tui-app.ts'
 import { testLifecycle } from '../support/temp-lifecycle.ts'
 import { VirtualTerminal } from '../support/virtual-terminal.ts'
 import { sessionScopeFacts } from '../support/session-scope-facts.ts'
-import { DirectCatalogPort } from '../../src/runtime/direct/catalog-direct.ts'
-import { DirectConfigPort } from '../../src/runtime/direct/config-direct.ts'
-import { DirectHostFilePort } from '../../src/runtime/direct/host-file-direct.ts'
-import { registerTuiCommandsWithDirectSeams } from '../support/register-tui-commands.ts'
+import { settingsDirectPageConfig } from '../support/settings-direct-page-stubs.ts'
 import { createSubmissionController, type SubmissionControllerDeps } from '../../src/app/submission/controller.ts'
 import { bindSubmissionRuntime } from '../../src/app/submission/runtime.ts'
 import { createSessionOwnershipCore } from '../../src/app/session/ownership-core.ts'
@@ -36,7 +33,7 @@ import { mergeDraft } from '../../src/app/submission/steer.ts'
 import type { SubmissionComposerPort } from '../../src/app/submission/composer-port.ts'
 import type { ClientCommandExecution } from '../../src/app/command/client-command-registry.ts'
 import { checkImageLimits } from '../../src/client/media/image/intake.ts'
-import { prepareUserMessage } from '../../src/app/submission/direct-message-preparation.ts'
+import { expandAttachmentPlaceholders } from '../../src/client/media/attachment/placeholder.ts'
 import { unconfiguredPolicyObservation, unconfiguredSessionPolicyPort } from '../support/session-policy-fake.ts'
 import { HostKeybindingManager } from '../../src/tui/keybindings/manager.ts'
 import { parseUserKeybindings } from '../../src/tui/keybindings/config.ts'
@@ -61,19 +58,6 @@ function pngBytes(): Buffer {
   return bytes
 }
 
-/** A fake commands service capturing the registered /image handler. */
-function fakeCommands(): { commands: { register: (def: { name: string; handler?: unknown }) => () => void; list: () => { name: string }[] }; defs: { name: string; handler?: unknown }[] } {
-  const defs: { name: string; handler?: unknown }[] = []
-  const commands = {
-    register: (def: { name: string; handler?: unknown }): (() => void) => {
-      defs.push(def)
-      return () => {}
-    },
-    list: () => [],
-  }
-  return { commands, defs }
-}
-
 function setup(options: { cwd?: string; sessionCwd?: string; signal?: AbortSignal; transitionPending?: () => boolean; tuiSettings?: unknown } = {}): {
   app: TuiApp
   runner: TuiCommandRunner
@@ -87,8 +71,6 @@ function setup(options: { cwd?: string; sessionCwd?: string; signal?: AbortSigna
   app.start()
   startedApps.add(app)
   const ctx = new Context()
-  const services = fakeCommands()
-  ctx.provide('commands', services.commands as never)
   const store = new DraftImageStore()
   const fileStore = new DraftFileStore()
   const clientCwd = options.cwd ?? '/ws'
@@ -103,6 +85,7 @@ function setup(options: { cwd?: string; sessionCwd?: string; signal?: AbortSigna
     app,
     diag: createDiag({ filePath: undefined, stderrLevel: 'off' }),
     ...sessionScopeFacts(() => undefined, () => 0),
+    backendKind: 'remote',
     sessionPolicy: unconfiguredSessionPolicyPort(),
     sessionMarkdown: { read: async () => ({ kind: 'unavailable' }) },
     policy: unconfiguredPolicyObservation(),
@@ -124,12 +107,11 @@ function setup(options: { cwd?: string; sessionCwd?: string; signal?: AbortSigna
       turnOutline: () => undefined,
       sessionStatus: () => undefined,
     },
-    catalog: new DirectCatalogPort(ctx as never, () => undefined),
-    config: new DirectConfigPort(ctx as never, undefined, () => undefined),
-    commandRegistry: ctx.get('commands') as import('../../src/commands.ts').CommandRegistryLike | undefined,
+    catalog: { models: { available: () => false }, presets: { available: () => false }, skills: { list: async () => ({ skills: [], complete: true }) } } as never,
+    config: settingsDirectPageConfig({ configReadiness: () => 'ready' as const, permissions: { presetNames: () => [], defaultPreset: () => undefined, approvalOverrideOf: () => undefined } }) as never,
     clientCommands: createClientCommandRegistry(parseCommand),
-    hostFile: new DirectHostFilePort(() => undefined),
-    hostShellCompletion: { pathAuthority: 'client' as const, pathLiteralDialect: 'bash', complete: async () => ({ kind: 'ok' as const, candidates: [] }) },
+    hostFile: { listReferences: async () => ({ kind: 'unavailable' as const, reason: 'no workspace' }), resolveReference: async () => ({ kind: 'unavailable' as const, reason: 'no workspace' }), canonicalizeMentions: async (_scope: unknown, text: string) => text },
+    hostShellCompletion: { pathLiteralDialect: 'bash', complete: async () => ({ kind: 'ok' as const, candidates: [] }) },
     interaction: {
       questions: {
         onRequest: () => true,
@@ -154,7 +136,7 @@ function setup(options: { cwd?: string; sessionCwd?: string; signal?: AbortSigna
     copyToClipboard: async () => true,
     imageLimits: () => undefined,
     insertIntoEditor: (text) => app.insertIntoEditor(text),
-    prepareDraftMessage: async (text) => ({ role: 'user', id: `u:${text}`, content: [{ type: 'text', text }], source: { kind: 'user' } }) as never,
+    prepareTransportMessage: async (text: string) => ({ role: 'user', id: `u:${text}`, content: [{ type: 'text', text }], source: { kind: 'user' } }),
     signal: options.signal ?? new AbortController().signal,
     switchSession: async () => undefined,
     transitionTo: async <T>(steps: { target?: { id: string; header?: { cwd?: string } }; prepare?: () => Promise<void> | void; create: () => Promise<T> }) => {
@@ -171,7 +153,6 @@ function setup(options: { cwd?: string; sessionCwd?: string; signal?: AbortSigna
     reconcileDefaultIntent: () => {},
     sessionBlank: () => undefined,
     refreshStatus: () => {},
-    progressUpdatesState: { mode: 'milestones' }, responseStyleState: { style: 'default' }, gitAttributionState: { mode: 'off' },
     displayPreset: () => 'full' as const, setDisplayPreset: () => ({ kind: 'unchanged' as const, preset: 'full' as const }),
     setNotificationMode: () => {}, currentNotificationMode: () => 'unfocused', currentNotificationMethod: () => 'auto',
     setTerminalProgressMode: () => {}, setNotificationMethod: () => {},
@@ -188,9 +169,9 @@ function setup(options: { cwd?: string; sessionCwd?: string; signal?: AbortSigna
     extensions: undefined,
     exit: () => {},
   }
-  registerTuiCommandsWithDirectSeams(runner)
-  const image = services.defs.find(def => def.name === 'image')
-  const attach = services.defs.find(def => def.name === 'attach')
+  registerTuiCommands(runner)
+  const image = runner.clientCommands.get('image')
+  const attach = runner.clientCommands.get('attach')
   assert.ok(image !== undefined, '/image registered')
   assert.ok(attach !== undefined, '/attach registered')
   return {
@@ -490,8 +471,6 @@ function mountedHarness(options: {
   supportsTuiBuiltinUi?: boolean
 }): MountedHarness {
   const ctx = new Context()
-  const services = fakeCommands()
-  ctx.provide('commands', services.commands as never)
   const imageStore = new DraftImageStore()
   const fileStore = new DraftFileStore()
   const notices: { text: string; kind: 'info' | 'error' | undefined }[] = []
@@ -514,6 +493,7 @@ function mountedHarness(options: {
     app: options.app as TuiApp | undefined,
     diag: createDiag({ filePath: undefined, stderrLevel: 'off' }),
     ...scopeFacts,
+    backendKind: 'remote',
     sessionPolicy: unconfiguredSessionPolicyPort(),
     sessionMarkdown: { read: async () => ({ kind: 'unavailable' }) },
     policy: unconfiguredPolicyObservation(),
@@ -542,12 +522,11 @@ function mountedHarness(options: {
       turnOutline: () => undefined,
       sessionStatus: () => undefined,
     },
-    catalog: new DirectCatalogPort(ctx as never, () => undefined),
-    config: new DirectConfigPort(ctx as never, undefined, () => undefined),
-    commandRegistry: ctx.get('commands') as import('../../src/commands.ts').CommandRegistryLike | undefined,
+    catalog: { models: { available: () => false }, presets: { available: () => false }, skills: { list: async () => ({ skills: [], complete: true }) } } as never,
+    config: settingsDirectPageConfig({ configReadiness: () => 'ready' as const, permissions: { presetNames: () => [], defaultPreset: () => undefined, approvalOverrideOf: () => undefined } }) as never,
     clientCommands: createClientCommandRegistry(parseCommand),
-    hostFile: new DirectHostFilePort(() => undefined),
-    hostShellCompletion: { pathAuthority: 'host' as const, pathLiteralDialect: 'bash', complete: async () => ({ kind: 'unavailable' as const, reason: 'test Host unavailable' }) },
+    hostFile: { listReferences: async () => ({ kind: 'unavailable' as const, reason: 'no workspace' }), resolveReference: async () => ({ kind: 'unavailable' as const, reason: 'no workspace' }), canonicalizeMentions: async (_scope: unknown, text: string) => text },
+    hostShellCompletion: { pathLiteralDialect: 'bash', complete: async () => ({ kind: 'unavailable' as const, reason: 'test Host unavailable' }) },
     interaction: {
       questions: {
         onRequest: () => true,
@@ -576,7 +555,7 @@ function mountedHarness(options: {
     // The PiTui-only legacy insertion seam: it must stay UNREACHED on this
     // renderer (its no-op is exactly the bug the composer seam replaces).
     insertIntoEditor: (text) => { reads.push(`legacy-insert:${text}`) },
-    prepareDraftMessage: async (text) => ({ role: 'user', id: `u:${text}`, content: [{ type: 'text', text }], source: { kind: 'user' } }) as never,
+    prepareTransportMessage: async (text: string) => ({ role: 'user', id: `u:${text}`, content: [{ type: 'text', text }], source: { kind: 'user' } }),
     signal: new AbortController().signal,
     switchSession: async () => undefined,
     transitionTo: async <T>(steps: { target?: { id: string; header?: { cwd?: string } }; prepare?: () => Promise<void> | void; create: () => Promise<T> }) => {
@@ -593,7 +572,6 @@ function mountedHarness(options: {
     reconcileDefaultIntent: () => {},
     sessionBlank: () => undefined,
     refreshStatus: () => {},
-    progressUpdatesState: { mode: 'milestones' }, responseStyleState: { style: 'default' }, gitAttributionState: { mode: 'off' },
     displayPreset: () => 'full' as const, setDisplayPreset: () => ({ kind: 'unchanged' as const, preset: 'full' as const }),
     setNotificationMode: () => {}, currentNotificationMode: () => 'unfocused', currentNotificationMethod: () => 'auto',
     setTerminalProgressMode: () => {}, setNotificationMethod: () => {},
@@ -611,9 +589,8 @@ function mountedHarness(options: {
     exit: () => {},
   }
   // The REAL registration pass with the internal presentation seams the
-  // production `createCommandSurface` supplies. The fake Host service holds no
-  // global-layer commands, so the Direct catalog seam is empty.
-  registerTuiCommands(runner, undefined, { listGlobalCommands: () => [] }, undefined, undefined, {
+  // production `createCommandSurface` supplies.
+  registerTuiCommands(runner, undefined, undefined, undefined, {
     notify: (text, kind) => { notices.push({ text, kind }) },
     titleRefusalNoticeOwner: 'result-card',
     titleSuccessNoticeVisible: false,
@@ -857,7 +834,7 @@ function cardlessController(options: {
       restoreStaleDraftIntoEditor: () => 'merged-verbatim' as const,
       consumeDraftAttachments: () => {},
       markDispatch: () => {},
-      beginLocalSubmission: () => {},
+    prepareSubmissionFeedback: () => {},
       settleLocalSubmission: () => {},
       settleSubmitAck: () => {},
       notify: (message: string, kind?: 'info' | 'error') => { notices.push({ text: message, kind }) },
@@ -907,16 +884,10 @@ function cardlessController(options: {
     },
     session: {
       ensureSession: async () => {},
-      beginCommandSettlement: () => {},
-      abortCommandSettlement: () => {},
-      settleCommandSettlement: () => {},
       trackSettlementWork: work => { settlementWork.push(work) },
     },
     submissionRuntime,
     command: command as unknown as SubmissionControllerDeps<AgentLike>['command'],
-    commandPlane: { available: () => false, execute: async () => undefined, findHandler: () => undefined },
-    // REMOTE: the TUI-owned route executes through the Client registry.
-    backendKind: 'remote',
     backend: {
       hostFile: { canonicalizeMentions: async (_scope: unknown, text: string) => text } as never,
       pendingInputReader: { snapshot: () => undefined },
@@ -926,10 +897,7 @@ function cardlessController(options: {
     drafts: { images: options.images, files: options.files },
     status: { sessionCwd: () => '/ws' },
     surface: { refreshPendingInput: () => {} },
-    history: {
-      persist: () => {},
-      persistAfterSession: async (resolveSession, persist) => { persist?.(await resolveSession()) },
-    },
+    submissionPresentation: { snapshot: () => undefined },
     viewer: { isViewing: () => false },
     extensions: {
       findContribution: () => undefined,
@@ -1234,35 +1202,13 @@ test('a card-less Remote /image with a real path reaches the mounted composer th
   // The SAME chain's sink: the draft and store THIS controller just produced
   // are consumed by the existing submission-preparation pipeline. (The plan's
   // C1 requires one continuous positive chain — this is not a separate case.)
-  const message = await prepareUserMessage(composerDraft, h.imageStore, {
-    attachments: {
-      imageLimits: {
-        maxImageBytes: 20 * 1024 * 1024,
-        maxImagesPerMessage: 4,
-        maxMessageImageBytes: 200 * 1024 * 1024,
-        maxImagePixels: 64_000_000,
-        maxImageDimension: 8192,
-        mediaTypes: ['image/png'],
-      },
-      saveImages: async inputs => inputs.map((input, index) => ({
-        attachmentId: `att-${index + 1}`,
-        mediaType: input.mediaType,
-        bytes: input.data.byteLength,
-        width: 1,
-        height: 1,
-        name: input.name,
-      })),
-    },
-    llm: { resolveModelInfo: async () => ({ inputModalities: ['text', 'image'] }) } as never,
-    currentModel: () => ({ provider: 'provider', model: 'model' }),
-    canonicalizeMentions: async text => text,
-  })
-  const imageBlocks = message.content.filter(block => block.type === 'image')
-  assert.equal(imageBlocks.length, 1, 'the existing preparation consumes exactly the token the controller produced')
-  assert.equal((imageBlocks[0] as { attachment: { bytes: number } }).attachment.bytes, 33,
-    'the admitted block carries the SAME bytes the intake staged')
-  assert.ok(!message.content.some(block => block.type === 'text' && block.text.includes(draft.placeholder)),
-    'the canonical token is resolved into the image block, never sent as literal text')
+  const segments = expandAttachmentPlaceholders(composerDraft, h.imageStore)
+  const imageSegments = segments.filter(segment => segment.type === 'image')
+  assert.equal(imageSegments.length, 1, 'placeholder expansion consumes exactly the token the controller produced')
+  assert.equal(imageSegments[0]!.image.bytes.byteLength, 33,
+    'the expanded segment carries the SAME bytes the intake staged')
+  assert.ok(!segments.some(segment => segment.type === 'text' && segment.text.includes(draft.placeholder)),
+    'the canonical token is resolved into the image segment, never sent as literal text')
 })
 
 test('a transition already pending REFUSES before any file read (entry fence)', async (t) => {

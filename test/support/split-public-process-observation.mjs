@@ -46,6 +46,7 @@ const SHORTBSDINFO_BYTES = 64
 const PROC_PIDT_SHORTBSDINFO = 13
 const CTL_KERN = 1
 const KERN_PROCARGS2 = 49
+const PROC_PIDPATHINFO_MAXSIZE = 4096
 const KERN_ARGMAX = 8
 const ESRCH = 3
 const EPERM = 1
@@ -87,6 +88,86 @@ export function publicNamedEntryCandidate(observed, entry, role) {
     return observed.argv[1] === entry || observed.argv[1].endsWith(`/dist/${role}`)
   }
   return undefined
+}
+
+/** The comparable kernel start instant of one live process or `basic()` snapshot. */
+export function processStartFacts(identity) {
+  if (identity?.platform === 'linux') {
+    const ticks = identity.startTicks ?? identity.starttime
+    if (typeof ticks === 'string' && /^\d+$/u.test(ticks)) {
+      return { platform: 'linux', ticks }
+    }
+    return undefined
+  }
+  if (identity?.platform === 'darwin') {
+    if (typeof identity.startSec === 'string' && /^\d+$/u.test(identity.startSec)
+      && typeof identity.startUsec === 'string' && /^\d+$/u.test(identity.startUsec)) {
+      return { platform: 'darwin', sec: identity.startSec, usec: identity.startUsec }
+    }
+    return undefined
+  }
+  return undefined
+}
+
+/** Positive proof that `identity` started strictly before `baseline`. */
+export function startedBeforeBaseline(identity, baseline) {
+  if (baseline === undefined) return false
+  const current = processStartFacts(identity)
+  if (current === undefined || current.platform !== baseline.platform) return false
+  if (current.platform === 'linux') return BigInt(current.ticks) < BigInt(baseline.ticks)
+  const currentMicros = BigInt(current.sec) * 1_000_000n + BigInt(current.usec)
+  const baselineMicros = BigInt(baseline.sec) * 1_000_000n + BigInt(baseline.usec)
+  return currentMicros < baselineMicros
+}
+
+/**
+ * Compare a kernel-observed executable path against the canonical Node binary
+ * used by the Scene. Returns `true` on exact match, `false` on a positively
+ * different executable, or `undefined` when either path is unavailable.
+ */
+export function publicExecutableMatches(observedExe, expectedExe) {
+  if (typeof observedExe !== 'string' || observedExe === '') return undefined
+  if (typeof expectedExe !== 'string' || expectedExe === '') return undefined
+  return observedExe === expectedExe
+}
+
+/**
+ * Classify a same-user process in a global scan as `gone`, `not-target`,
+ * `candidate` (must proceed to full capture), or `unknown`.
+ *
+ * `executable` is a positive-exclusion prefilter only: an unreadable exe
+ * (for example Linux `PR_SET_DUMPABLE=0` returning EACCES) never fails the
+ * scan on its own and falls through to `readArgv()` + `publicNamedEntryCandidate`.
+ */
+export function evaluatePublicGlobalCandidate({ executable, expectedExecutable, readArgv, entry, role }) {
+  if (executable?.kind === 'gone') return { kind: 'gone' }
+  if (executable?.kind === 'ok' && publicExecutableMatches(executable.executable, expectedExecutable) === false) {
+    return { kind: 'not-target' }
+  }
+  const argv = readArgv()
+  if (argv?.kind === 'gone') return { kind: 'gone' }
+  const candidate = publicNamedEntryCandidate(argv, entry, role)
+  if (candidate === undefined) return { kind: 'unknown', argv }
+  if (!candidate) return { kind: 'not-target', argv }
+  return { kind: 'candidate', argv }
+}
+
+/** Format non-sensitive kernel metadata for an unverifiable process error. */
+export function formatUnknownProcessDiagnostic(code, detail = {}) {
+  const parts = [String(code ?? 'UNKNOWN')]
+  for (const [key, value] of [
+    ['state', detail.state],
+    ['ppid', detail.ppid],
+    ['pgid', detail.pgid],
+    ['comm', detail.comm],
+    ['cmdlineBytes', detail.cmdlineBytes],
+    ['trailingByte', detail.trailingByte],
+    ['stage', detail.stage],
+    ['errno', detail.errno],
+  ]) {
+    if (value !== undefined && value !== '') parts.push(`${key}=${String(value)}`)
+  }
+  return parts.join('; ')
 }
 
 export function isPublicObservationPlatformSupported(platform = process.platform) {
@@ -156,8 +237,12 @@ export function publicPathPresence(path) {
  * invalid UTF-8 is `unknown`.
  */
 export function parseLinuxCommandLine(buffer) {
-  if (!Buffer.isBuffer(buffer) || buffer.length === 0 || buffer[buffer.length - 1] !== 0) {
-    return unknown('ARGV_FRAMING')
+  if (!Buffer.isBuffer(buffer)) {
+    return unknown('ARGV_FRAMING', { cmdlineBytes: null, trailingByte: null })
+  }
+  if (buffer.length === 0 || buffer[buffer.length - 1] !== 0) {
+    const trailingByte = buffer.length > 0 ? buffer[buffer.length - 1] : null
+    return unknown('ARGV_FRAMING', { cmdlineBytes: buffer.length, trailingByte })
   }
   const argv = []
   let start = 0
@@ -171,7 +256,7 @@ export function parseLinuxCommandLine(buffer) {
     start = index + 1
   }
   // The loop above dropped the final empty segment after the trailing NUL.
-  if (argv.length === 0) return unknown('ARGV_FRAMING')
+  if (argv.length === 0) return unknown('ARGV_FRAMING', { cmdlineBytes: buffer.length, trailingByte: 0 })
   return { kind: 'ok', argv }
 }
 
@@ -760,12 +845,16 @@ export function createPublicObservation({ anchor, koffiEntry, kernel, platform =
       if (bsd.kind === 'ok') {
         return {
           kind: 'ok',
+          platform: 'darwin',
           pid,
           uid: bsd.value.uid,
           name: bsd.value.name,
           comm: bsd.value.comm,
           ppid: bsd.value.ppid,
           pgid: bsd.value.pgid,
+          state: bsd.value.status,
+          startSec: bsd.value.startSec,
+          startUsec: bsd.value.startUsec,
         }
       }
       if (bsd.kind === 'unknown') {
@@ -776,12 +865,14 @@ export function createPublicObservation({ anchor, koffiEntry, kernel, platform =
         if (short.kind === 'ok') {
           return {
             kind: 'ok',
+            platform: 'darwin',
             pid,
             uid: short.value.uid,
             name: short.value.comm,
             comm: short.value.comm,
             ppid: short.value.ppid,
             pgid: short.value.pgid,
+            state: short.value.status,
             foreign: short.value.uid !== process.getuid?.(),
           }
         }
@@ -791,6 +882,11 @@ export function createPublicObservation({ anchor, koffiEntry, kernel, platform =
     }
     const stat = readLinuxTty(pid)
     if (stat.kind !== 'ok') return stat
+    // A Linux zombie/dead task cannot run or hold a live Host/Client; treat it
+    // consistently with `classifyKernelLiveness` as gone.
+    if (stat.stat.state === 'Z' || stat.stat.state === 'X' || stat.stat.state === 'x') {
+      return gone()
+    }
     let uid = readLinuxUid(pid)
     if (uid === undefined) {
       // A hidepid-style `/proc` can deny another user's status. The `/proc`
@@ -799,14 +895,19 @@ export function createPublicObservation({ anchor, koffiEntry, kernel, platform =
       uid = readProcDirUid(pid)
     }
     if (!Number.isInteger(uid) || uid < 0) return unknown('ACCESS_DENIED')
+    const comm = readLinuxComm(pid) ?? ''
     return {
       kind: 'ok',
+      platform: 'linux',
       pid,
       uid,
-      name: readLinuxComm(pid) ?? '',
-      comm: readLinuxComm(pid) ?? '',
+      name: comm,
+      comm,
       ppid: stat.stat.ppid,
       pgid: stat.stat.pgid,
+      sid: stat.stat.sid,
+      state: stat.stat.state,
+      startTicks: stat.stat.starttime,
     }
   }
 
@@ -1131,6 +1232,33 @@ export function createPublicObservation({ anchor, koffiEntry, kernel, platform =
     return { kind: 'ok', entry, argv: parsed.argv }
   }
 
+  /**
+   * Kernel-authoritative executable path for one PID (Linux `/proc/<pid>/exe`,
+   * Darwin `proc_pidpath`). Used as a global-scan prefilter to exclude
+   * non-Node processes before reading or strictly parsing their `argv`.
+   */
+  function executable(pid) {
+    if (!Number.isInteger(pid) || pid <= 0) return unknown('INPUT_UNQUALIFIED')
+    if (platform === 'darwin') {
+      const resolved = darwin.readExecutablePath(pid)
+      if (resolved.kind !== 'ok') return resolved
+      return { kind: 'ok', executable: canonicalEntry(resolved.path) ?? resolved.path }
+    }
+    let target
+    try {
+      target = readlinkSync(`/proc/${String(pid)}/exe`)
+    } catch (error) {
+      if (error?.code === 'ENOENT' || error?.code === 'ESRCH') {
+        const state = kernelState(pid)
+        if (state.state === 'gone') return gone()
+        return unknown('EXE_UNREADABLE', { errno: error.code })
+      }
+      if (error?.code === 'EACCES' || error?.code === 'EPERM') return unknown('ACCESS_DENIED', { errno: error.code })
+      return unknown('EXE_UNREADABLE', { errno: error?.code })
+    }
+    return { kind: 'ok', executable: canonicalEntry(target) ?? target }
+  }
+
   function capture(pid, expected = {}) {
     const light = observe(pid)
     if (light.kind === 'gone') return { kind: 'gone' }
@@ -1308,6 +1436,7 @@ export function createPublicObservation({ anchor, koffiEntry, kernel, platform =
     },
     capture,
     argvEntry,
+    executable,
     scan,
     children,
     descendants,
@@ -1380,6 +1509,7 @@ function createDarwinBridge(koffiEntry) {
   const procPidinfoShort = libproc.func('proc_pidinfo', 'int', ['int', 'int', 'uint64', koffi.out(koffi.pointer(shortStruct)), 'int'])
   const procListChildPids = libproc.func('proc_listchildpids', 'int', ['int', 'void *', 'int'])
   const procListAllPids = libproc.func('proc_listallpids', 'int', ['void *', 'int'])
+  const procPidpath = libproc.func('proc_pidpath', 'int', ['int', 'void *', 'uint32'])
   const sysctl = libsystem.func('sysctl', 'int', ['int *', 'uint', 'void *', koffi.inout(koffi.pointer(koffi.types.size_t)), 'void *', 'size_t'])
   const sysctlByName = libsystem.func('sysctlbyname', 'int', ['const char *', 'void *', koffi.inout(koffi.pointer(koffi.types.size_t)), 'void *', 'size_t'])
 
@@ -1540,6 +1670,28 @@ function createDarwinBridge(koffiEntry) {
     return { ...parsed, used, argmax: max.value }
   }
 
+  function readExecutablePath(pid) {
+    const bytes = Buffer.alloc(PROC_PIDPATHINFO_MAXSIZE)
+    let length
+    koffi.errno(0)
+    try {
+      length = procPidpath(pid, bytes, bytes.length)
+    } catch {
+      return unknown('READ_FAILED')
+    }
+    if (length <= 0) {
+      const errno = koffi.errno()
+      if (errno === ESRCH) return gone()
+      if (errno === EPERM || errno === EACCES) return unknown('ACCESS_DENIED', { errno })
+      return unknown('READ_FAILED', { errno })
+    }
+    try {
+      return { kind: 'ok', path: decodeUtf8(bytes.subarray(0, Math.min(length, bytes.length))) }
+    } catch {
+      return unknown('INVALID_UTF8')
+    }
+  }
+
   function listPids(kind, arg, startCapacity) {
     let capacity = startCapacity
     for (;;) {
@@ -1582,6 +1734,7 @@ function createDarwinBridge(koffiEntry) {
     procargsSize,
     classifyProcargsErrno,
     readProcargs,
+    readExecutablePath,
     argmax,
     listPids,
   }

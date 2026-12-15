@@ -3,6 +3,7 @@ import { test, vi } from 'vitest'
 import { type GenerateOptions, type StreamChunk, ToolCallId, createToolResultMessage } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { TuiApp } from '../../src/tui-app.ts'
+import { TranscriptFolder } from '../../src/transcript.ts'
 import * as presentationOwner from '../../src/app/surface/session-presentation.ts'
 import { waitFor } from '../support/remote-application-fixture.ts'
 import { testLifecycle } from '../support/temp-lifecycle.ts'
@@ -115,6 +116,11 @@ test('paging reveals older official history and updates Full Find coverage witho
     session.append('user/message', {
       id: `u-g${turn}`, role: 'user', content: [{ type: 'text', text: `gesture prompt ${turn}` }], source: { kind: 'user' },
     }, { surfaceOp: 'append' })
+    session.append('deliverables/presented', {
+      turn,
+      callId: `delivery-call-${turn}`,
+      files: [{ path: `delivery-${turn}.txt`, description: `delivered file for turn ${turn}` }],
+    })
     session.append('assistant/message', {
       turn, step: 1,
       message: { id: `a-g${turn}`, role: 'assistant', content: [{ type: 'text', text: `gesture answer ${turn} — history line for turn ${turn}` }], source: { kind: 'model', provider: 'smoke', model: 'smoke' } },
@@ -133,6 +139,45 @@ test('paging reveals older official history and updates Full Find coverage witho
   assert.equal(before.hasMore, true,
     'the 30-turn history must truncate the official opening window (a non-truncating window means the fixture stopped proving the paging chain)')
   assert.equal(before.coverage, 'bounded')
+  const leadingStart = before.durableEvents[0]
+  assert.ok(leadingStart !== undefined, 'the initial reader window has a source event')
+  assert.equal(leadingStart.type, 'turn/start',
+    'the initial reader window starts at the leading turn source event')
+  const leadingTurn = (leadingStart.data as { readonly turn?: unknown }).turn
+  assert.equal(typeof leadingTurn, 'number',
+    'the leading turn source event carries the real turn number')
+  const leadingPath = `delivery-${leadingTurn}.txt`
+  const leadingDescription = `delivered file for turn ${leadingTurn}`
+  const leadingDeclaration = before.durableEvents.find(event =>
+    event.type === 'deliverables/presented'
+    && (event.data as { readonly turn?: unknown }).turn === leadingTurn)
+  const leadingAssistant = before.durableEvents.find(event =>
+    event.type === 'assistant/message'
+    && (event.data as { readonly turn?: unknown }).turn === leadingTurn)
+  const leadingTurnEnd = before.durableEvents.find(event =>
+    event.type === 'turn/end'
+    && (event.data as { readonly turn?: unknown }).turn === leadingTurn)
+  assert.ok(leadingDeclaration !== undefined,
+    'the leading turn deliverable declaration is complete inside the initial window')
+  assert.ok(leadingAssistant !== undefined,
+    'the leading turn closing assistant is inside the initial window')
+  assert.ok(leadingTurnEnd !== undefined,
+    'the leading turn closing boundary is inside the initial window')
+  assert.deepEqual(leadingDeclaration.data, {
+    turn: leadingTurn,
+    callId: `delivery-call-${leadingTurn}`,
+    files: [{ path: leadingPath, description: leadingDescription }],
+  }, 'the leading declaration keeps its exact payload')
+  assert.deepEqual((leadingAssistant.data as { readonly message?: unknown }).message, {
+    id: `a-g${leadingTurn}`,
+    role: 'assistant',
+    content: [{ type: 'text', text: `gesture answer ${leadingTurn} — history line for turn ${leadingTurn}` }],
+    source: { kind: 'model', provider: 'smoke', model: 'smoke' },
+  }, 'the closing assistant keeps its exact message payload')
+  assert.equal(leadingStart.seq < leadingDeclaration.seq
+    && leadingDeclaration.seq < leadingAssistant.seq
+    && leadingAssistant.seq < leadingTurnEnd.seq, true,
+  'the source order is leading turn start < declaration < closing assistant < turn end')
   // Baseline: the OLDEST turn is not yet paintable (its rows are not in the
   // loaded window), so the post-extension observation below proves the
   // extension actually changed what the surface can render.
@@ -176,6 +221,31 @@ test('paging reveals older official history and updates Full Find coverage witho
   assert.equal(after.hasMore, false, 'this short truncated history becomes fully loaded after one prepend')
   assert.equal(after.durableEvents[0]!.seq < before.durableEvents[0]!.seq, true,
     'the loaded window front extended toward older official history')
+  assert.deepEqual(after.durableEvents.slice(-before.durableEvents.length), before.durableEvents,
+    'the fully prepended window preserves the exact overlapping event payloads, not only their seqs')
+  const sourceSession = seedHost.ctx.sessions.get(SessionId(mainId)) as unknown as {
+    snapshotEvents(): readonly unknown[]
+  }
+  assert.deepEqual(after.durableEvents, sourceSession.snapshotEvents(),
+    'the fully loaded Remote window equals the complete source Session log exactly')
+  const deliverableFolder = new TranscriptFolder()
+  deliverableFolder.hydrate(after.durableEvents as unknown as Parameters<TranscriptFolder['hydrate']>[0])
+  const deliveredMessages = deliverableFolder.messages()
+  const leadingDeliverableOwners = deliveredMessages.filter(message =>
+    message.kind === 'assistant'
+    && message.deliverables?.some(file => file.path === leadingPath) === true)
+  assert.equal(leadingDeliverableOwners.length, 1,
+    'the leading delivery attaches exactly once to its closing assistant')
+  const deliverableOwner = leadingDeliverableOwners[0]
+  if (deliverableOwner?.kind !== 'assistant') {
+    assert.fail('the leading delivery owner must be an assistant message')
+  }
+  assert.equal(deliverableOwner.turn, leadingTurn,
+    'the delivery owner is the leading turn closing assistant')
+  assert.equal(deliverableOwner.text, `gesture answer ${leadingTurn} — history line for turn ${leadingTurn}`,
+    'the delivery owner is the same closing assistant payload')
+  assert.deepEqual(deliverableOwner.deliverables, [{ path: leadingPath, description: leadingDescription }],
+    'the leading assistant carries the exact single declaration')
   // The USER-VISIBLE outcome: a newly loaded OLDER row is actually paintable
   // through the re-hydrated presentation (the viewport is at the history
   // floor; scroll within the loaded transcript until an oldest row shows).

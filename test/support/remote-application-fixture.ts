@@ -405,6 +405,8 @@ export async function createRemoteApplicationHostFixture(
      * assembly.
      */
     readonly preferences?: Record<string, unknown>
+    /** Skip directly providing `piTuiPreferences` when the caller mounts the real `pi-tui-preferences` Loader row. */
+    readonly withoutPreferences?: boolean
     /**
      * Optional child plugin entries for the fixture's default preset. The
      * production host reads these entries through the same AgentPresetRegistry
@@ -521,7 +523,9 @@ export async function createRemoteApplicationHostFixture(
     // The canonical preference authority the Host Runtime injects. These
     // historical in-process fixtures mount the row directly, so they publish
     // the same canonical references a real Host profile would.
-    ctx.provide('piTuiPreferences', CanonicalPreferencesConfig({ ...(options.preferences ?? {}) } as never))
+    if (options.withoutPreferences !== true) {
+      ctx.provide('piTuiPreferences', CanonicalPreferencesConfig({ ...(options.preferences ?? {}) } as never))
+    }
     if (options.beforeHostRuntime !== undefined) await options.beforeHostRuntime(ctx)
     if (options.withoutHostRuntime !== true) await ctx.plugin(piTuiHostRuntimeOwner)
     // The in-process Host shares this test process: keep its allocation kernel

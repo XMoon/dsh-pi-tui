@@ -48,7 +48,6 @@ import {
 } from '../../src/tui/panels/job-command-document.ts'
 import { createTaskRuntime, type JobInspectorState, type TaskRuntime, type TaskSurfaceSource } from '../../src/app/surface/task-runtime.ts'
 import { pituiTaskCenterPresentation } from '../../src/app/surface/task-presentation-pitui.ts'
-import { DirectJobObservationPort } from '../../src/runtime/direct/job-observation-direct.ts'
 import type { TaskBrowserJobInput } from '../../src/domain/task/browser.ts'
 import type { SessionSubject } from '../../src/app/session/subject.ts'
 import type { JobObservedSnapshot, JobObservationPort, JobStopOutcome } from '../../src/runtime/job-observation-port.ts'
@@ -945,11 +944,14 @@ for (const producer of [
         arguments: { command, description: 'Gate3B synthetic producer witness', run_in_background: true },
         agent: owner,
       })
-      const job = ctx.jobs.list(owner.id).find(row => row.kind === producer.kind)
+      const jobsRegistry = ctx.jobs as unknown as {
+        list(ownerId: unknown): readonly { id: unknown; kind: string; label: string; status: string; startedAt: number }[]
+      }
+      const job = jobsRegistry.list(owner.id).find(row => row.kind === producer.kind)
       assert.ok(job, 'the official producer registered its Job through the real LocalJobRegistry')
       assert.equal(job.label, command, 'args.command becomes the exact Registry label')
       const jobId = String(job.id)
-      const liveJobRows = (): TaskBrowserJobInput[] => ctx.jobs.list(owner.id).map(row => ({
+      const liveJobRows = (): TaskBrowserJobInput[] => jobsRegistry.list(owner.id).map(row => ({
         id: String(row.id),
         kind: row.kind,
         label: row.label,
@@ -958,7 +960,24 @@ for (const producer of [
       }))
       assert.equal(liveJobRows()[0]?.label, command, 'the task roster reads the official Registry row')
 
-      const port = new DirectJobObservationPort(ctx as never, createDiag({ filePath: undefined, stderrLevel: 'off' }))
+      const port: JobObservationPort = {
+        open: (_sessionId, requestedJobId, onSnapshot) => {
+          const row = jobsRegistry.list(owner.id).find(entry => String(entry.id) === requestedJobId)
+          if (row !== undefined) {
+            onSnapshot({
+              jobId: requestedJobId,
+              kind: row.kind,
+              label: row.label,
+              status: row.status,
+              text: '',
+              gapBefore: false,
+              settled: false,
+            })
+          }
+          return () => {}
+        },
+        stop: async () => ({ kind: 'requested' }),
+      }
       harness = startApp(120, 40, [jobId], port, undefined, liveJobRows)
       await openFirstJob(harness)
       await paintedWhen(harness.vt, frame => frame.includes('Expand [Tab]'))

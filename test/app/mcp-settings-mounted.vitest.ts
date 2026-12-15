@@ -33,20 +33,48 @@ import { testLifecycle } from '../support/temp-lifecycle.ts'
 import { parseCommand } from '@deepseek-ai/dsh-commands'
 import { stripTerminalSequences, visibleWidth } from '@xmoon76/pi-tui'
 import { createClientCommandRegistry } from '../../src/app/command/client-command-registry.ts'
-import type { TuiCommandRunner } from '../../src/commands.ts'
+import { registerTuiCommands, type TuiCommandRunner } from '../../src/commands.ts'
 import { createDiag } from '../../src/runtime/process/diagnostics.ts'
 import { TuiApp } from '../../src/tui-app.ts'
-import { createDirectSettingsFixture } from '../support/direct-settings-fixture.ts'
-import { registerTuiCommandsWithDirectSeams } from '../support/register-tui-commands.ts'
 import { sessionScopeFacts } from '../support/session-scope-facts.ts'
 import { settingsDirectPageConfig } from '../support/settings-direct-page-stubs.ts'
 import { selectSettingsCategory } from '../support/settings-rail.ts'
 import { VirtualTerminal } from '../support/virtual-terminal.ts'
-import { DirectMcpServerPort, type DirectMcpHostContextLike } from '../../src/runtime/direct/mcp-server-direct.ts'
 import type { McpServersController } from '../../src/app/command/mcp-servers.ts'
 import type { EmbeddedSpecialistPage } from '../../src/tui/panels/settings-workspace-panel.ts'
-import { DirectMcpServerConfigurationConfig, DirectMcpServerSourcesConfig, type SettingsServiceLike, type SettingsMutationOp } from '../../src/runtime/direct/config-direct.ts'
-import type { McpServerWatchEvent } from '../../src/runtime/mcp-server-port.ts'
+import type {
+  McpServerConfigurationConfig,
+  McpServerSourcesConfig,
+  TuiSettingsDoc,
+  TuiSettingsLike,
+} from '../../src/runtime/config-port.ts'
+import {
+  baseDictKeysOf,
+  classifyMcpServerProvenance,
+  projectMcpServerEntry,
+  type McpClassifiedServerEntry,
+} from '../../src/domain/mcp/server-config.ts'
+import {
+  detachMcpProbeResult,
+  detachMcpServerRoster,
+  type McpServerPort,
+  type McpServerWatchEvent,
+} from '../../src/runtime/mcp-server-port.ts'
+
+type SettingsMutationOp = { readonly op: 'set' | 'unset'; readonly path: readonly string[]; readonly value?: unknown }
+
+interface SettingsDescriptorLike {
+  readonly ns: string
+  readonly value?: unknown
+  readonly base?: unknown
+  readonly user?: unknown
+  readonly revision?: number
+}
+
+interface SettingsServiceLike {
+  describe(): readonly SettingsDescriptorLike[] | undefined
+  mutate(ns: string, ops: readonly SettingsMutationOp[], expectedRevision?: number): Promise<unknown>
+}
 
 const startedApps = new Set<TuiApp>()
 /** The controlled Host MCP manager: a real watch stream, probe and restart. */
@@ -165,13 +193,6 @@ function setup(options: {
   app.start()
   startedApps.add(app)
   onTestFinished(() => { startedApps.delete(app); if (!app.isDisposed()) app.dispose() })
-  const defs: Array<{ readonly name: string; readonly handler?: (invocation: { rawInput: string }) => unknown }> = []
-  ctx.provide('commands', {
-    register: (definition: { readonly name: string }) => { defs.push(definition as never); return () => {} },
-    list: () => [],
-    find: () => undefined,
-    execute: async () => undefined,
-  } as never)
 
   const manager = new FixtureManager(managedList())
   let currentManager = manager
@@ -213,23 +234,144 @@ function setup(options: {
         }
       : undefined,
   }
-  // The REAL Direct adapters over the controlled Host services.
-  const hostCtx: DirectMcpHostContextLike = {
-    get: (name: string): unknown => (name === 'mcpManager' && managerMounted ? currentManager : undefined),
-    on: ((event: string, listener: (name: string) => void) => {
-      if (event !== 'internal/service') return () => {}
-      serviceListeners.add(listener)
-      return () => { serviceListeners.delete(listener) }
-    }) as unknown as DirectMcpHostContextLike['on'],
+  // Structural semantic-port doubles over the controlled Host services.
+  let generation: object = {}
+  const generationListeners = new Set<() => void>()
+  serviceListeners.add((name) => {
+    if (name !== 'mcpManager') return
+    generation = {}
+    for (const listener of [...generationListeners]) listener()
+  })
+  const mcpServers: McpServerPort = {
+    async *watch(signal: AbortSignal): AsyncIterable<McpServerWatchEvent> {
+      const watchGeneration = generation
+      if (!managerMounted) {
+        yield { kind: 'invalidated', reason: 'unavailable' }
+        return
+      }
+      const watchAbort = new AbortController()
+      const onOuterAbort = (): void => { watchAbort.abort() }
+      const onGenChange = (): void => { watchAbort.abort() }
+      signal.addEventListener('abort', onOuterAbort, { once: true })
+      generationListeners.add(onGenChange)
+      try {
+        for await (const raw of currentManager.watch(watchAbort.signal)) {
+          if (signal.aborted || generation !== watchGeneration) break
+          const servers = detachMcpServerRoster(raw)
+          if (servers === undefined) {
+            yield { kind: 'invalidated', reason: 'watch-failed' }
+            return
+          }
+          yield { kind: 'current', roster: { generation: watchGeneration, servers } }
+        }
+        if (!signal.aborted && generation !== watchGeneration) {
+          yield { kind: 'invalidated', reason: 'service-changed' }
+        } else if (!signal.aborted) {
+          yield { kind: 'invalidated', reason: 'watch-ended' }
+        }
+      } catch {
+        if (!signal.aborted) {
+          yield { kind: 'invalidated', reason: 'watch-failed' }
+        }
+      } finally {
+        signal.removeEventListener('abort', onOuterAbort)
+        generationListeners.delete(onGenChange)
+      }
+    },
+    async probe(name: string, signal: AbortSignal) {
+      const probeGeneration = generation
+      if (!managerMounted) return { kind: 'failed', generation: probeGeneration, failure: { kind: 'unavailable', reason: 'MCP manager service is not mounted' } }
+      try {
+        const result = detachMcpProbeResult(await currentManager.probe(name, { signal }))
+        if (result === undefined) return { kind: 'failed', generation: probeGeneration, failure: { kind: 'unavailable', reason: 'invalid probe result' } }
+        return { kind: 'settled', generation: probeGeneration, value: result }
+      } catch (error) {
+        if (signal.aborted) return { kind: 'failed', generation: probeGeneration, failure: { kind: 'superseded', reason: 'probe cancelled' } }
+        return { kind: 'failed', generation: probeGeneration, failure: { kind: 'unavailable', reason: error instanceof Error ? error.message : String(error) } }
+      }
+    },
+    async restart(name: string, signal: AbortSignal) {
+      const restartGeneration = generation
+      if (!managerMounted) return { kind: 'failed', generation: restartGeneration, failure: { kind: 'unavailable', reason: 'MCP manager service is not mounted' } }
+      try {
+        await currentManager.restart(name)
+        if (signal.aborted) return { kind: 'failed', generation: restartGeneration, failure: { kind: 'outcome-unconfirmed', reason: 'restart was cancelled after dispatch' } }
+        return { kind: 'settled', generation: restartGeneration, value: undefined }
+      } catch (error) {
+        if (signal.aborted) return { kind: 'failed', generation: restartGeneration, failure: { kind: 'outcome-unconfirmed', reason: 'restart was cancelled after dispatch' } }
+        return { kind: 'failed', generation: restartGeneration, failure: { kind: 'unavailable', reason: error instanceof Error ? error.message : String(error) } }
+      }
+    },
   }
-  const mcpServers = new DirectMcpServerPort(hostCtx)
-  // The source read shares the manager's OWN generation, so the page can prove
-  // the key set and the roster belong to the same Host authority.
-  const mcpServerSources = new DirectMcpServerSourcesConfig(settingsCtx, () => mcpServers.currentGeneration())
-  const mcpServerConfiguration = new DirectMcpServerConfigurationConfig(settingsCtx, () => mcpServers.currentGeneration())
+  const readMcpDescriptor = (): SettingsDescriptorLike | undefined => {
+    const svc = settingsCtx.get('settings') as SettingsServiceLike | undefined
+    return svc?.describe()?.find(row => row.ns === 'mcp-manager')
+  }
+  const mcpServerSources: McpServerSourcesConfig = {
+    read() {
+      const descriptor = readMcpDescriptor()
+      if (descriptor === undefined) return { kind: 'unavailable', reason: 'the "mcp-manager" Host settings section is not mounted' }
+      const value = descriptor.value as { servers?: Record<string, unknown> } | undefined
+      if (value?.servers === undefined || typeof value.servers !== 'object') {
+        return { kind: 'unavailable', reason: 'the "mcp-manager.servers" configuration is not readable' }
+      }
+      return {
+        kind: 'ready',
+        configuredNames: Object.freeze(Object.keys(value.servers)),
+        generation,
+        ...(descriptor.revision === undefined ? {} : { revision: descriptor.revision }),
+      }
+    },
+    async refresh() {},
+  }
+  const mcpServerConfiguration: McpServerConfigurationConfig = {
+    read() {
+      const descriptor = readMcpDescriptor()
+      if (descriptor === undefined) return { kind: 'unavailable', reason: 'the "mcp-manager" Host settings section is not mounted' }
+      const value = descriptor.value as { servers?: Record<string, unknown> } | undefined
+      const servers = value?.servers
+      if (servers === undefined || typeof servers !== 'object') {
+        return { kind: 'unavailable', reason: 'the "mcp-manager.servers" configuration is not readable' }
+      }
+      if (typeof descriptor.revision !== 'number') {
+        return { kind: 'unavailable', reason: 'the "mcp-manager" settings revision is not readable' }
+      }
+      const baseServers = (descriptor.base as { servers?: Record<string, unknown> } | undefined)?.servers
+      const entries: McpClassifiedServerEntry[] = []
+      for (const name of Object.keys(servers)) {
+        const provenance = classifyMcpServerProvenance(descriptor.base, { servers }, name)
+        if (provenance === undefined) continue
+        const effective = projectMcpServerEntry(servers[name])
+        if (effective === undefined) continue
+        const baseKeys = baseDictKeysOf(baseServers?.[name])
+        entries.push({ name, provenance, effective, ...(baseKeys === undefined ? {} : { baseKeys }) })
+      }
+      return { kind: 'ready', generation, revision: descriptor.revision, entries: Object.freeze(entries) }
+    },
+    async refresh() {},
+    async mutate(ops, expectedRevision, expectedGeneration) {
+      if (expectedGeneration !== generation) {
+        return { kind: 'failed', failure: { kind: 'rejected', reason: 'Host authority changed' } }
+      }
+      const svc = settingsCtx.get('settings') as SettingsServiceLike | undefined
+      if (svc === undefined) return { kind: 'failed', failure: { kind: 'rejected', reason: 'settings unavailable' } }
+      try {
+        await svc.mutate('mcp-manager', ops, expectedRevision)
+        const after = readMcpDescriptor()
+        return { kind: 'saved', revision: after?.revision ?? expectedRevision + 1 }
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        if (/conflict|revision/iu.test(message)) return { kind: 'failed', failure: { kind: 'conflict', reason: message } }
+        return { kind: 'failed', failure: { kind: 'rejected', reason: message } }
+      }
+    },
+  }
 
-  const fixture = createDirectSettingsFixture({ footer: 'default' })
-  const settings = fixture.settings
+  let settingsDoc: TuiSettingsDoc = { footer: 'default' } as TuiSettingsDoc
+  const settings: TuiSettingsLike = {
+    get: () => settingsDoc,
+    replace: (next) => { settingsDoc = next },
+  }
   const base: Record<string, unknown> = {
     ctx,
     app,
@@ -286,7 +428,6 @@ function setup(options: {
       credentials: { available: () => false },
     }) as never,
     mcpServers,
-    commandRegistry: ctx.get('commands') as never,
     clientCommands: createClientCommandRegistry(parseCommand),
     cwd: '/ws', sessionCwd: () => '/ws', imageStore: {} as never,
     copyToClipboard: async () => true, imageLimits: () => undefined, insertIntoEditor: () => {},
@@ -322,17 +463,16 @@ function setup(options: {
     withPromptAdmission: async <T>(_agent: unknown, _line: string, task: () => T | Promise<T>) => task(),
     enterView: async () => {}, requestExit: () => {}, extensions: undefined, exit: () => {},
     applyFooterSettings: () => {},
-    backendKind: 'direct' as const,
-    hostShellCompletion: { pathAuthority: 'client', pathLiteralDialect: 'bash', complete: async () => ({ kind: 'ok', candidates: [] }) },
+    backendKind: 'remote' as const,
+    hostShellCompletion: { pathLiteralDialect: 'bash', complete: async () => ({ kind: 'ok', candidates: [] }) },
     forceContextMeasurementResult: () => ({ value: undefined, observation: 'unavailable' as const }),
     subscribeSessionScopeInvalidation: () => () => {},
-    listScopedCommands: () => [],
     recordExtensionError: () => {}, clearExtensionError: () => {},
   }
   const runner = new Proxy(base, {
     get: (target, property) => property in target ? target[property as string] : () => undefined,
   }) as unknown as TuiCommandRunner
-  registerTuiCommandsWithDirectSeams(runner)
+  registerTuiCommands(runner)
   return {
     vt,
     app,
@@ -363,7 +503,7 @@ function setup(options: {
       return () => { settingsHold = undefined; release() }
     },
     invoke: async (name, rawInput = '') => {
-      const definition = defs.find(candidate => candidate.name === name)
+      const definition = runner.clientCommands?.get(name)
       assert.ok(definition?.handler !== undefined, `${name} must be registered`)
       return (definition.handler as (invocation: { rawInput: string }) => unknown)({ rawInput })
     },
@@ -1004,38 +1144,6 @@ test('Root pointer Save and Confirm persist through official SettingsForms and r
   const saved = config.entries.find(entry => entry.name === 'mouse-save')?.effective
   assert.equal(saved?.command, '/bin/sleep')
   assert.deepEqual(saved?.args, ['--keepme'], 'the readback matches the persisted draft')
-
-  const generation = {}
-  const direct = new DirectMcpServerConfigurationConfig(host, () => generation)
-  const sources = new DirectMcpServerSourcesConfig(host, () => generation)
-  const initial = direct.read()
-  assert.equal(initial.kind, 'ready')
-  assert.equal(initial.entries.find(entry => entry.name === 'inherited')?.provenance, 'inherited')
-  const source = sources.read()
-  assert.equal(source.kind, 'ready')
-  assert.deepEqual([...source.configuredNames].sort(), ['inherited', 'mouse-save'])
-  assert.equal(source.revision, initial.revision)
-  assert.equal(source.generation, initial.generation)
-  const override = await direct.mutate([{ op: 'set', path: ['servers', 'inherited', 'command'], value: '/bin/true' }], initial.revision, generation)
-  assert.equal(override.kind, 'saved')
-  const overridden = direct.read()
-  assert.equal(overridden.kind, 'ready')
-  assert.equal(overridden.entries.find(entry => entry.name === 'inherited')?.provenance, 'overridden')
-  const stale = await direct.mutate([{ op: 'unset', path: ['servers', 'mouse-save'] }], initial.revision, generation)
-  assert.equal(stale.kind, 'failed')
-  assert.equal(stale.failure.kind, 'conflict')
-  assert.equal((await direct.mutate([{ op: 'unset', path: ['servers', 'inherited'] }], overridden.revision, generation)).kind, 'saved')
-  const reset = direct.read()
-  assert.equal(reset.kind, 'ready')
-  assert.equal(reset.entries.find(entry => entry.name === 'inherited')?.effective.command, '/bin/echo')
-  assert.equal(reset.entries.find(entry => entry.name === 'inherited')?.provenance, 'inherited')
-  assert.equal(reset.entries.find(entry => entry.name === 'mouse-save')?.provenance, 'user-added')
-  assert.equal((await direct.mutate([{ op: 'unset', path: ['servers', 'mouse-save'] }], reset.revision, generation)).kind, 'saved')
-  const final = direct.read()
-  assert.equal(final.kind, 'ready')
-  assert.deepEqual(final.entries.map(entry => entry.name), ['inherited'])
-  assert.doesNotMatch(readFileSync(patchPath, 'utf8'), /mouse-save/u)
-
 })
 
 test('a replacement manager cannot reuse the painted admission of an identical toggle question', async t => {

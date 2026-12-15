@@ -4,7 +4,6 @@ import { test } from 'vitest'
 import { compositionSource } from '../support/composition-surface.ts'
 
 const indexSource = compositionSource()
-const retirementSource = readFileSync(new URL('../../src/app/direct/owner-retirement.ts', import.meta.url), 'utf8')
 const sessionRuntimeSource = readFileSync(new URL('../../src/app/session/runtime.ts', import.meta.url), 'utf8')
 
 function spanOf(source: string, from: string, to: string): string {
@@ -80,12 +79,6 @@ test('retirement failures are attributed to the owner that produced them', () =>
   assert.ok(retireBlock.includes('const ownerSessionId = deps.owners.sessionId(owner)'),
     'the current owner failure log must use the OWNER-derived session id')
   assert.ok(retireBlock.includes("deps.diag.error('retire phase failed'"), 'the current owner failures are logged here')
-  const parkedBlock = retirementSource.slice(
-    retirementSource.indexOf('const retireParked = async'),
-    retirementSource.indexOf('const park = ('),
-  )
-  assert.ok(parkedBlock.includes('session: agent.session.id'),
-    "each parked owner's failures must carry ITS OWN session id")
   const mergedBlock = spanOf(sessionRuntimeSource, 'const reportRetirement', 'const retireOwnedSession')
   assert.ok(!mergedBlock.includes("diag.error('retire phase failed'"),
     'the merged summary must not re-label failures with the current session')

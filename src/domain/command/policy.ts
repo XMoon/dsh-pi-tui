@@ -421,32 +421,28 @@ export function isPlainExitPrompt(text: string): boolean {
 }
 
 /** The backend whose live authority classifies one exit intent. */
-export type ExitBackendKind = 'direct' | 'daemon'
+export type ExitBackendKind = 'daemon'
 
 /**
  * The exact current Session's authoritative activity for the exit decision:
  * `working` is proven work, `idle` a proven no-work state, and `unknown` any
- * state the live authority cannot prove (a missing Remote `running` bit, a
- * rolled Connection/binding, a live owner without an observable agent).
- * Unknown never degrades to idle.
+ * state the live authority cannot prove (a missing Remote `running` bit or a
+ * rolled Connection/binding). Unknown never degrades to idle.
  */
 export type ExitSessionActivity = 'working' | 'idle' | 'unknown'
 
 /** The user entry that raised one exit intent (provenance only — never a
  *  relaxation of the safety classification). */
-export type ExitIntentEntry = 'slash' | 'plain' | 'keyboard' | 'backend-migration'
+export type ExitIntentEntry = 'slash' | 'plain' | 'keyboard'
 
 /**
- * The one classified outcome of an exit intent. `direct-exit` leaves the
- * Direct process through the existing exit controller; `client-detach` leaves
- * the daemon Client while the Host keeps running; the `show-*-choice` outcomes
+ * The one classified outcome of an exit intent. `client-detach` leaves the
+ * daemon Client while the Host keeps running; the `show-*-choice` outcomes
  * need one Client-local choice before anything is committed.
  */
 export type ExitIntentDecision =
-  | 'direct-exit'
   | 'client-detach'
   | 'show-daemon-choice'
-  | 'show-direct-choice'
   | 'show-unknown-choice'
 
 /** The frozen classifier input (no host/renderer object ever enters here). */
@@ -459,11 +455,9 @@ export interface ExitIntentInput {
 }
 
 /**
- * Classify one exit intent against the live authority facts. This is the ONE
- * exit classifier: Direct and daemon branches differ only in the final
- * destination, and an unknown activity is NEVER treated as idle (a daemon
- * Client must not detach as if nothing were running, and a Direct process
- * must not claim the in-process Host has nothing to retire).
+ * Classify one exit intent against the live authority facts. An unknown
+ * activity is NEVER treated as idle (a daemon Client must not detach as if
+ * nothing were running).
  * @param input - the captured backend/presence/activity/entry facts.
  * @returns the single decision the exit-intent coordinator executes.
  */
@@ -472,13 +466,11 @@ export function classifyExitIntent(input: ExitIntentInput): ExitIntentDecision {
   // activity with no live Session is internally inconsistent: fail safe.
   if (input.sessionPresence === 'none') {
     if (input.activity !== 'idle') return 'show-unknown-choice'
-    return input.currentBackend === 'direct' ? 'direct-exit' : 'client-detach'
+    return 'client-detach'
   }
   if (input.activity === 'unknown') return 'show-unknown-choice'
-  if (input.activity === 'working') {
-    return input.currentBackend === 'direct' ? 'show-direct-choice' : 'show-daemon-choice'
-  }
-  return input.currentBackend === 'direct' ? 'direct-exit' : 'client-detach'
+  if (input.activity === 'working') return 'show-daemon-choice'
+  return 'client-detach'
 }
 
 /**

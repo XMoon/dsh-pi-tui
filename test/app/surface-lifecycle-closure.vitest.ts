@@ -21,9 +21,14 @@
 
 import assert from 'node:assert/strict'
 import { createAppLifecycleGuard } from '../support/app-lifecycle-guard.ts'
+import { createHash } from 'node:crypto'
 import { afterEach, test, vi } from 'vitest'
 import { stripTerminalSequences, TuiAltScreen } from '@xmoon76/pi-tui'
 import { TuiApp, type TaskBrowserHandle, type TuiAppOptions } from '../../src/tui-app.ts'
+import { createRemoteHistorySeat } from '../../src/runtime/history-search-seat.ts'
+import type { HistorySearchReadPort } from '../../src/runtime/history-search-read-port.ts'
+import type { HistorySearchItem } from '../../src/runtime/history-search-dto.ts'
+import type { RemoteHistoryOpenScope } from '../../src/client/history/remote-scope.ts'
 import { OutputViewerPanel } from '../../src/tui/panels/output-viewer-panel.ts'
 import { JobInspectorPanel } from '../../src/tui/panels/job-inspector-panel.ts'
 import { SettingsWorkspacePanel, type SettingsWorkspaceSource } from '../../src/tui/panels/settings-workspace-panel.ts'
@@ -338,17 +343,52 @@ test('a fullscreen swap finalizes a non-remountable viewer once and never a remo
   // Phase 3B / B3-A: the Ctrl+R History surface is an EDITOR-SEAT tenant, not an
   // overlay node, so the managed graph holds only the real overlays — and the
   // tenant still survives the swap on the shared seat mount.
-  const { vt, app } = startApp({
-    historySearchSource: {
-      search: async () => ({
-        results: [{ id: 'h1', content: 'history entry', cwd: '/work/a', ts: 1, sourceFile: '/h.jsonl', sourceByteOffset: 1 }],
-        exhausted: true,
-      }),
+  const content = 'history entry'
+  const item: HistorySearchItem = {
+    sessionId: 'session-history',
+    messageId: 'history-1',
+    firstEventSeq: 1,
+    acceptedAt: 1,
+    effectiveCwd: '/work/a',
+    preview: content,
+    contentLength: content.length,
+    contentSha256: createHash('sha256').update(content, 'utf8').digest('hex'),
+    hasNonText: false,
+  }
+  const read: HistorySearchReadPort = {
+    search: async () => ({ kind: 'ready', generation: 'gen-1', items: [item], nextCursor: null }),
+    async readText(request, signal) {
+      if (signal.aborted) throw new DOMException('aborted', 'AbortError')
+      if (request.sessionId !== item.sessionId || request.messageId !== item.messageId) {
+        return { kind: 'unavailable', reason: 'not-found' }
+      }
+      const chunk = content.slice(request.offset, request.offset + request.limit)
+      const nextOffset = request.offset + chunk.length < content.length ? request.offset + chunk.length : null
+      return { kind: 'ready', chunk, nextOffset, contentLength: content.length }
     },
-    captureHistoryScope: () => ({ sessionId: undefined, isCurrent: () => true }),
+    async readSessionRecall(request) {
+      return { kind: 'ready', sessionId: request.sessionId, items: [] }
+    },
+  }
+  const isCurrent = (): boolean => true
+  const { vt, app } = startApp({
+    historySearchRead: read,
+    historySearchDiag: createDiag({ filePath: undefined, stderrLevel: 'off' }),
+    historySeatFactory: createRemoteHistorySeat,
+    captureHistoryScope: () => {
+      const remote: RemoteHistoryOpenScope = {
+        initialScope: 'all',
+        directory: () => ({ available: false, reason: 'directory-unavailable' }),
+        isCurrent,
+        subscribe: () => () => {},
+        dispose: () => {},
+      }
+      return { sessionId: undefined, isCurrent, remote }
+    },
   })
   app.openHistorySearch()
   await vt.waitForRender()
+  await vi.waitFor(() => assert.ok(view(vt).includes('Results · 1 shown'), `the Remote History results must paint:\n${view(vt)}`))
   assert.ok(view(vt).includes('Input History'), `the History tenant must be painted:\n${view(vt)}`)
   const lease = app.showExtensionOverlay({ kind: 'text', spans: [{ text: 'lease overlay' }] })
   await vt.waitForRender()
@@ -371,18 +411,18 @@ test('a fullscreen swap finalizes a non-remountable viewer once and never a remo
   assert.ok(afterSwap.includes('lease overlay'), `the remountable lease must survive the swap:\n${afterSwap}`)
   // The capturing lease overlay covers the seat HEADER row, so the tenant is
   // identified by its own query/results rows.
-  assert.ok(afterSwap.includes('Results · 1 match'), `the SAME History seat tenant must survive the swap:\n${afterSwap}`)
+  assert.ok(afterSwap.includes('Results · 1 shown'), `the SAME History seat tenant must survive the swap:\n${afterSwap}`)
   assert.equal(app.overlayGraphState().handles, 1, 'only the remountable lease survives; neither overlay is finalized')
 
   app.setFullscreen(false)
   await vt.waitForRender()
   assert.equal(app.overlayGraphState().handles, 1, 'the remountable lease survives the trip back')
-  assert.ok(view(vt).includes('Results · 1 match'), 'the History seat tenant survives the trip back too')
+  assert.ok(view(vt).includes('Results · 1 shown'), 'the History seat tenant survives the trip back too')
   lease.close()
   await vt.waitForRender()
   assert.equal(app.overlayGraphState().handles, 0,
     'the History tenant is still not an overlay node after the lease closes')
-  assert.ok(view(vt).includes('Results · 1 match'), 'closing an overlay never closes the History seat tenant')
+  assert.ok(view(vt).includes('Results · 1 shown'), 'closing an overlay never closes the History seat tenant')
   app.stop()
 })
 
@@ -1796,11 +1836,9 @@ function minimalSurfaceDeps(renderer?: SurfaceRendererMount): SurfaceMountDeps {
     workspaceRoot: '/tmp',
     iconStyle: 'emoji',
     displayState: { preset: 'compact' },
-    historySearchSource: { search: () => Promise.reject(new Error('not exercised by this test')) },
     readImage: () => Promise.reject(new Error('not exercised by this test')),
     imageScope: () => undefined,
     present: { call: () => undefined, result: () => undefined },
-    sessionCwd: () => '/tmp',
     captureHistoryScope: () => ({ sessionId: 'image-6a-lifecycle', isCurrent: () => true }),
     onTerminalResize: () => {},
     copySelection: async () => false,

@@ -32,8 +32,7 @@ import { SessionId } from '@deepseek-ai/dsh-session'
 import { createRemoteClientRuntime, type RemoteClientRuntime } from '../support/m3-inprocess/client-runtime.ts'
 import { createRemoteHostRuntime, type RemoteHostRuntime } from '../support/m3-inprocess/host-runtime.ts'
 import { RemoteHostFilePort } from '../../src/runtime/remote/host-file-remote.ts'
-import { DirectHostFilePort } from '../../src/runtime/direct/host-file-direct.ts'
-import { DirectHostDiscoveryDriver } from '../../src/runtime/direct/file-completion/host-discovery.ts'
+import { HostDiscoveryDriver } from '../../src/runtime/remote/file-completion/host-discovery.ts'
 import { ClientLocalDiscoveryDriver } from '../../src/client/file-completion/local-discovery.ts'
 import type { LocalDirectoryEntry } from '../../src/domain/file-completion/discovery-policy.ts'
 import type { PathCandidate } from '../../src/domain/file-completion/types.ts'
@@ -79,7 +78,7 @@ test('the private wire routes bare, scoped and home Session @ queries without Cl
   let client: RemoteClientRuntime | undefined
   const hostCalls: string[] = []
   const clientCalls: string[] = []
-  const restoreHost = spyDriver(DirectHostDiscoveryDriver.prototype, hostCalls)
+  const restoreHost = spyDriver(HostDiscoveryDriver.prototype, hostCalls)
   const restoreClient = spyDriver(ClientLocalDiscoveryDriver.prototype, clientCalls)
   try {
     const workspace = life.tempDir('dsh-hf1-ws-')
@@ -147,25 +146,6 @@ test('the private wire routes bare, scoped and home Session @ queries without Cl
     await clientDriver.listDirectory(workspace, '', abort)
     assert.ok(clientCalls.some(entry => entry.startsWith('list:')),
       `the Client witness fires on its own chain: ${JSON.stringify(clientCalls)}`)
-
-    // 6. DIRECT <-> REMOTE PARITY (L4): the SAME Host context, the SAME inputs,
-    //    the SAME router — only the transport differs. Bare, scoped, explicitly
-    //    excluded and home queries must return identical detached candidates in
-    //    the identical Host order through both ports.
-    const directPort = new DirectHostFilePort(
-      id => (host.ctx.reflect.get('agents') as { get(session: string): unknown } | undefined)?.get(id),
-      null,
-      { get: (name: string) => name === 'fileReferences' ? host.ctx.reflect.get('fileReferences') : undefined },
-    )
-    const scope = { kind: 'session', sessionId } as const
-    // Positive control: the parity set is not a union of empty answers.
-    const directBare = await directPort.listReferences(scope, 'notes')
-    assert.ok(directBare.kind === 'ok' && directBare.items.some(item => item.path === 'notes.md'),
-      `the Direct port answers the bare query too: ${JSON.stringify(directBare)}`)
-    for (const query of ['notes', 'src/uti', 'dist/zzz', '~/']) {
-      assert.deepEqual(await port.listReferences(scope, query), await directPort.listReferences(scope, query),
-        `Direct/Remote parity for query ${JSON.stringify(query)}`)
-    }
   } finally {
     restoreClient()
     restoreHost()

@@ -4,7 +4,7 @@
  *
  * The editor/Composer pre-clear admissions are the normal refusal; this is the
  * LAST defence for a caller that bypassed them. The gate must refuse BEFORE
- * any history row, session creation, queue/inbox write or Host prompt, restore
+ * any session creation, queue/inbox write or Host prompt, restore
  * the user's draft and post the ONE retry notice — while any prompt that does
  * not carry the pending path keeps flowing (the positive control at the end).
  * @module @xmoon76/dsh-pi-tui/submission-controller-pasted-gate.test
@@ -37,7 +37,6 @@ class Composer implements SubmissionComposerPort {
 }
 
 interface Counters {
-  history: number
   ensureSession: number
   submitPrompt: number
   writer: number
@@ -46,7 +45,7 @@ interface Counters {
 
 function mount(): { controller: ReturnType<typeof createSubmissionController>; composer: Composer; counters: Counters; pending: { path: string | undefined } } {
   const composer = new Composer()
-  const counters: Counters = { history: 0, ensureSession: 0, submitPrompt: 0, writer: 0, ack: 0 }
+  const counters: Counters = { ensureSession: 0, submitPrompt: 0, writer: 0, ack: 0 }
   const pending: { path: string | undefined } = { path: PENDING_PATH }
   const lifetime = new AbortController()
   // A callable deep-inert stub for the deps a refused gesture must never
@@ -90,8 +89,6 @@ function mount(): { controller: ReturnType<typeof createSubmissionController>; c
       hasUnsettledClientWrite: () => false,
     },
     command: deepInert,
-    commandPlane: { available: () => false, execute: async () => undefined },
-    backendKind: 'direct',
     backend: {
       hostFile: deepInert,
       pendingInputReader: { snapshot: () => undefined },
@@ -99,16 +96,6 @@ function mount(): { controller: ReturnType<typeof createSubmissionController>; c
         prompt: async () => { counters.writer += 1; return { kind: 'committed', value: undefined } },
       },
       hostCommand: deepInert,
-    },
-    history: {
-      persist: () => { counters.history += 1 },
-      persistAfterSession: async (
-        resolveSession: () => Promise<string | undefined>,
-        persist: (sessionId: string | undefined) => void,
-      ) => {
-        const sessionId = await resolveSession()
-        if (sessionId !== undefined) persist(sessionId)
-      },
     },
     drafts: { images: new DraftImageStore(), files: new DraftFileStore() },
     direct: { withPromptAdmission: async (_agent: unknown, _hasImages: boolean, task: () => Promise<unknown>) => task() },
@@ -118,6 +105,7 @@ function mount(): { controller: ReturnType<typeof createSubmissionController>; c
     extensions: { findContribution: () => undefined, clearError: () => {}, recordError: () => {} },
     status: { sessionCwd: () => '/tmp' },
     surface: { refreshPendingInput: () => {} },
+    submissionPresentation: { snapshot: () => undefined },
     supportsLocalShellCards: true,
     supportsTuiBuiltinUi: true,
     retainsStaleDraftRestore: true,
@@ -139,8 +127,8 @@ test('a submit carrying a still-attaching pasted image path writes nothing and r
   const { controller, composer, counters } = mount()
   controller.submit(`${PENDING_PATH} `, 'enter')
   await attemptTick()
-  assert.deepEqual(counters, { history: 0, ensureSession: 0, submitPrompt: 0, writer: 0, ack: 0 },
-    'zero Host writer/queue/history/ack work before the refusal')
+  assert.deepEqual(counters, { ensureSession: 0, submitPrompt: 0, writer: 0, ack: 0 },
+    'zero Host writer/queue/ack work before the refusal')
   assert.deepEqual(composer.notices, [{ message: PASTE_PENDING_NOTICE, kind: 'info' }],
     'the ONE actionable retry notice is shown')
   assert.ok(composer.getDraft().includes(PENDING_PATH), 'the user draft is handed back for a retry')
@@ -151,7 +139,7 @@ test('a steer carrying the still-attaching path is refused before any consume/pe
   composer.text = 'resting draft'
   controller.steer(`${PENDING_PATH} `)
   await attemptTick()
-  assert.deepEqual(counters, { history: 0, ensureSession: 0, submitPrompt: 0, writer: 0, ack: 0 })
+  assert.deepEqual(counters, { ensureSession: 0, submitPrompt: 0, writer: 0, ack: 0 })
   assert.equal(composer.notices.length, 1)
   assert.ok(composer.getDraft().includes(PENDING_PATH), 'the steered text is merged back, never dropped')
   assert.ok(composer.getDraft().includes('resting draft'), 'the live draft before the steer survives')
@@ -220,7 +208,6 @@ interface AttemptMount {
   readonly controller: ReturnType<typeof createSubmissionController>
   readonly composer: AttemptComposer
   readonly writerCalls: AttemptWriterCall[]
-  readonly historyRows: { text: string; sessionId: string | undefined }[]
   readonly consumes: string[]
   readonly images: DraftImageStore
   /** Configures the next writer outcome; `onAccepted` fires first when asked. */
@@ -257,7 +244,6 @@ function mountAttempt(options: { readonly port?: SubmissionComposerPort; readonl
   const port = options.port ?? composer
   let controllerRef: ReturnType<typeof createSubmissionController> | undefined
   const writerCalls: AttemptWriterCall[] = []
-  const historyRows: { text: string; sessionId: string | undefined }[] = []
   const files = new DraftFileStore()
   const consumes: string[] = []
   const images = new DraftImageStore()
@@ -296,7 +282,7 @@ function mountAttempt(options: { readonly port?: SubmissionComposerPort; readonl
       consumeDraftAttachments(text, images, files)
     },
     markDispatch: () => {},
-    beginLocalSubmission: () => {},
+    prepareSubmissionFeedback: () => {},
     settleLocalSubmission: () => {},
     settleSubmitAck: () => {},
     notify: (message, kind) => port.notify(message, kind),
@@ -391,8 +377,6 @@ function mountAttempt(options: { readonly port?: SubmissionComposerPort; readonl
         commandBehavior === 'executed-error-restored' ? 'restored' : undefined,
       clientCommands: { get: () => undefined, execute: async () => undefined },
     },
-    commandPlane: { available: () => false, execute: async () => undefined },
-    backendKind: 'direct',
     backend: {
       hostFile: inert,
       pendingInputReader: { snapshot: () => ({ running: false, items: [] }) },
@@ -425,17 +409,6 @@ function mountAttempt(options: { readonly port?: SubmissionComposerPort; readonl
         },
       },
     },
-    history: {
-      persist: (record: { text: string; sessionId: string | undefined }) => {
-        historyRows.push({ text: record.text, sessionId: record.sessionId })
-      },
-      persistAfterSession: async (
-        resolveSession: () => Promise<string | undefined>,
-        persist: (sessionId: string | undefined) => void,
-      ) => {
-        persist(await resolveSession())
-      },
-    },
     drafts: { images, files },
     direct: { withPromptAdmission: async (_agent: unknown, _hasImages: boolean, task: () => Promise<unknown>) => task() },
     requestExit: () => {},
@@ -451,6 +424,7 @@ function mountAttempt(options: { readonly port?: SubmissionComposerPort; readonl
     },
     status: { sessionCwd: () => '/tmp' },
     surface: { refreshPendingInput: () => {} },
+    submissionPresentation: { snapshot: () => undefined },
     supportsLocalShellCards: true,
     supportsTuiBuiltinUi: true,
     get retainsStaleDraftRestore() { return retainsStaleDraftRestore },
@@ -477,7 +451,6 @@ function mountAttempt(options: { readonly port?: SubmissionComposerPort; readonl
     controller,
     composer,
     writerCalls,
-    historyRows,
     consumes,
     images,
     respond: (outcome, acceptedFirst) => { next = { outcome, acceptedFirst } },
@@ -516,8 +489,6 @@ test('PR2: an ordinary prompt is HELD and the Host acceptance clears it exactly 
   assert.equal(h.composer.calls.filter(call => call.kind === 'settle').length, 1)
   assert.equal(h.composer.calls.find(call => call.kind === 'settle')?.result, 'accepted')
   assert.equal(h.composer.text, '', 'only the acceptance clears the committed draft')
-  assert.equal(h.historyRows.length, 1, 'the history row completes at the acceptance boundary')
-  assert.equal(h.historyRows[0]?.sessionId, 's1', 'the row carries the final session id')
   assert.deepEqual(h.consumes, ['hello world'], 'the accepted attachments are consumed once')
 })
 
@@ -546,7 +517,6 @@ test('PR2: a proven pre-acceptance rejection keeps the draft and consumes nothin
   assert.equal(settle?.result, 'not-accepted', 'the refusal unlocks the composer with the draft intact')
   assert.equal(h.composer.text, 'keep me', 'the refused draft is never cleared or duplicated')
   assert.deepEqual(h.consumes, [], 'a refused prompt consumes no attachment')
-  assert.deepEqual(h.historyRows, [], 'a proven-unreceived prompt leaves no "sent" history row')
   assert.equal(h.controller.composerHoldActive(), false, 'the refusal releases the input lock')
 })
 
@@ -572,7 +542,6 @@ test('PR2: an accepted prompt whose write later fails stays accepted and consume
   const settles = h.composer.calls.filter(call => call.kind === 'settle')
   assert.deepEqual(settles.map(call => call.result), ['accepted'], 'the acceptance latch wins over the late error')
   assert.equal(h.composer.text, '', 'the accepted draft is not restored')
-  assert.equal(h.historyRows.length, 1, 'the accepted row is persisted')
   assert.deepEqual(h.consumes, ['accepted then failed'],
     'an early acceptance still transfers the delivered attachments exactly once')
 })
@@ -585,7 +554,6 @@ test('PR2: an early acceptance followed by an indeterminate result still consume
   await attemptTick()
   assert.equal(h.composer.calls.find(call => call.kind === 'settle')?.result, 'accepted')
   assert.deepEqual(h.consumes, ['accepted then unknown'], 'the acceptance is the ownership handoff')
-  assert.deepEqual(h.historyRows.length, 1)
 })
 
 test('PR2: a committed write WITHOUT an acceptance callback is not an acceptance', async () => {
@@ -598,7 +566,6 @@ test('PR2: a committed write WITHOUT an acceptance callback is not an acceptance
     'the write result alone never clears the draft')
   assert.equal(h.composer.text, 'no proof', 'the draft stays editable')
   assert.deepEqual(h.consumes, [], 'no attachment transfer without Host acceptance')
-  assert.deepEqual(h.historyRows, [], 'no "sent" history row without Host acceptance')
   assert.ok(h.composer.notices.some(notice => notice.message.includes('acceptance proof')))
 })
 
@@ -659,7 +626,6 @@ test('PR2: a busy steer gesture keeps its draft until the Host accepts it', asyn
   await attemptTick()
   assert.equal(typeof h.writerCalls[0]?.onAccepted, 'function')
   assert.equal(h.composer.text, '', 'the acceptance cleared the held steer draft')
-  assert.equal(h.historyRows.length, 1, 'the steered history row completes at acceptance')
 })
 
 test('PR2: a held image draft keeps its lease on refusal and transfers it on acceptance', async () => {
@@ -704,7 +670,6 @@ test('PR2: a throwing renderer settlement never turns an accepted write into a r
   assert.equal(h.composer.calls.find(call => call.kind === 'settle')?.result, 'accepted',
     'the acceptance latched before the failing UI work')
   assert.equal(h.composer.text, '', 'the committed draft was cleared before the throw')
-  assert.equal(h.historyRows.length, 1, 'the accepted history row still completed')
   assert.deepEqual(h.consumes, ['accepted despite ui throw'], 'the attachment transfer still ran')
 })
 
@@ -752,7 +717,6 @@ test('PR2: an unknown slash line keeps its hold; no fabricate acceptance without
   assert.equal(h.composer.calls.find(call => call.kind === 'settle')?.result, 'unknown',
     'no command executed, so only the acceptance callback could accept it')
   assert.equal(h.composer.text, '/unknown explain this', 'the draft is kept')
-  assert.deepEqual(h.historyRows, [], 'no history row without acceptance')
 })
 
 test('PR2: a held line the final catalog runs as a command keeps the command-restored draft', async () => {
@@ -764,13 +728,11 @@ test('PR2: a held line the final catalog runs as a command keeps the command-res
   assert.equal(h.composer.text, 'corrected retry',
     'the command handler’s authoritative restored draft is preserved (never cleared by the handover)')
   // The handover clears the composer through the port's accepted-clear BEFORE
-  // the handler runs; that is NOT a prompt acceptance: no prompt history row
-  // and no prompt attachment transfer may exist for a command-consumed line.
+  // the handler runs; that is NOT a prompt acceptance: no prompt attachment
+  // transfer may exist for a command-consumed line.
   assert.equal(h.composer.calls.find(call => call.kind === 'settle') !== undefined, true)
-  // The LEGACY command contract still writes the line's history row at dispatch
-  // (exactly one, the submitted line); the acceptance bookkeeping (ledger
-  // publication, attachment transfer) is what a command-consumed line never gets.
-  assert.deepEqual(h.historyRows.map(row => row.text), ['/late-command original'])
+  // The acceptance bookkeeping (attachment transfer) is what a command-consumed
+  // line never gets.
   assert.deepEqual(h.consumes, [], 'the command owns its attachment disposition')
   assert.equal(h.controller.composerHoldActive(), false)
   // The editor is editable again for the retry.
@@ -840,8 +802,6 @@ test('PR2: a command-restored retry draft reaches the REAL PiTui composer (hold 
       'the handler’s authoritative retry draft lands in the REAL composer (no hold fence)')
     // The general programmatic fence still applies to a held attempt elsewhere:
     // this assertion is covered by the pitui-composer-hold suite.
-    assert.deepEqual(h.historyRows.map(row => row.text), ['/late-command original'],
-      'the legacy command history row is written once')
   } finally {
     guard.disposeAll()
   }
@@ -894,8 +854,6 @@ test('PR2/F3: a legacy command failure while another attempt holds restores only
   await attemptTick()
   assert.equal(h.composer.text, '/deploy now',
     'the legacy command line is restored exactly once after the live hold settles')
-  assert.deepEqual(h.historyRows.map(row => row.text), ['/deploy now', 'B held behind FIFO'],
-    'the legacy command kept its dispatch-time row and the accepted B wrote its own')
 })
 
 test('PR2/F4: the public steer-draft action shares the composer admission', async () => {

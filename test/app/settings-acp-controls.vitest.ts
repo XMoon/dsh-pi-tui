@@ -36,7 +36,7 @@ import { Context } from '@deepseek-ai/cordis'
 import { parseCommand } from '@deepseek-ai/dsh-commands'
 import type { ProfileDaemonAdminPort, ProfileDaemonAdminIntent } from '../../src/app/application-runtime.ts'
 import type { DaemonControlResult } from '../../src/app/remote-process/local-daemon-control.ts'
-import type { TuiCommandRunner } from '../../src/commands.ts'
+import { registerTuiCommands, type TuiCommandRunner } from '../../src/commands.ts'
 import { TuiApp, type OwnedRunner, type TuiAppEvents } from '../../src/tui-app.ts'
 import { createClientCommandRegistry } from '../../src/app/command/client-command-registry.ts'
 import { createDiag } from '../../src/runtime/process/diagnostics.ts'
@@ -44,14 +44,12 @@ import type { AcpAccessPort, AcpAccessStatus } from '../../src/runtime/acp-acces
 import type { WebAccessStatus } from '../../src/runtime/web-access-port.ts'
 import type {
   AcpStartupPreferenceState,
-  BackendStartupPreferenceConfig,
   SectionMutationOutcome,
   TuiSettingsDoc,
   VisualToolsConfig,
   WebStartupPreferenceConfig,
 } from '../../src/runtime/config-port.ts'
 import { RemoteConfigPort, type RemoteConfigRuntimeSource, type RemoteSettingsPathOp } from '../../src/runtime/remote/config-remote.ts'
-import { registerTuiCommandsWithDirectSeams } from '../support/register-tui-commands.ts'
 import { waitForFrame } from '../support/frame-wait.ts'
 import { VirtualTerminal } from '../support/virtual-terminal.ts'
 import { settingsDirectPageConfig } from '../support/settings-direct-page-stubs.ts'
@@ -85,7 +83,6 @@ interface Harness {
   readonly app: TuiApp
   readonly view: () => string
   readonly invoke: (name: string) => unknown
-  readonly openBackendOnboarding: () => void
   readonly acp: {
     status: AcpAccessStatus
     reads: number
@@ -129,7 +126,6 @@ interface RemoteConfigFixture {
   /** The three scalar Config sub-domains over the SAME real mirror/queue: the
    *  Remote adapters' own typed setters, never a second writer. */
   readonly configWeb: WebStartupPreferenceConfig
-  readonly configBackend: BackendStartupPreferenceConfig
   readonly configVisual: VisualToolsConfig
   readonly forwarded: () => readonly { value: boolean; revision: number; generation: object }[]
   readonly scalarForwarded: () => readonly { ns: string; value: unknown; revision: number; generation: object }[]
@@ -272,7 +268,6 @@ function makeRemoteConfig(
     },
   }
   const realWeb = port.webStartupPreference
-  const realBackend = port.backendStartupPreference
   const realVisual = port.visualTools
   const configWeb: WebStartupPreferenceConfig = {
     read: () => realWeb.read(),
@@ -280,22 +275,6 @@ function makeRemoteConfig(
       scalarForwarded.push({ ns: WEB, value, revision, generation })
       notifyForwarded?.(); notifyForwarded = undefined
       const write = realWeb.setAutoStart(value, revision, generation)
-      lastWrite = write
-      return write
-    },
-  }
-  const configBackend: BackendStartupPreferenceConfig = {
-    read: () => realBackend.read(),
-    readFresh: () => realBackend.readFresh(),
-    confirmOnboarding: (intent, revision, generation) => {
-      const write = realBackend.confirmOnboarding(intent, revision, generation)
-      lastWrite = write
-      return write
-    },
-    setBackend: (value, revision, generation) => {
-      scalarForwarded.push({ ns: STARTUP, value, revision, generation })
-      notifyForwarded?.(); notifyForwarded = undefined
-      const write = realBackend.setBackend(value, revision, generation)
       lastWrite = write
       return write
     },
@@ -314,7 +293,6 @@ function makeRemoteConfig(
     ready: port.describe(),
     configAcp,
     configWeb,
-    configBackend,
     configVisual,
     forwarded: () => forwarded,
     scalarForwarded: () => scalarForwarded,
@@ -417,14 +395,7 @@ function setup(options: {
   app.start()
   if (options.fullscreen === true) app.setFullscreen(true)
   startedApps.add(app)
-  const defs: { name: string; handler?: unknown }[] = []
-  const commands = {
-    register: (definition: { name: string; handler?: unknown }) => { defs.push(definition); return () => {} },
-    list: () => [],
-    find: () => undefined,
-    execute: async () => undefined,
-  }
-  let readiness: 'ready' | 'stale' | 'unavailable' = options.readiness ?? 'ready'
+    let readiness: 'ready' | 'stale' | 'unavailable' = options.readiness ?? 'ready'
   const acp = {
     status: options.status ?? { state: 'disabled' as const },
     setEnabledCalls: [] as boolean[],
@@ -500,7 +471,6 @@ function setup(options: {
     },
   }
   const ctx = new Context()
-  ctx.provide('commands', commands as never)
   const base: Record<string, unknown> = {
     ctx,
     app,
@@ -508,7 +478,6 @@ function setup(options: {
     cwd: '/ws',
     sessionCwd: () => '/ws',
     signal: options.signal ?? new AbortController().signal,
-    commandRegistry: commands,
     clientCommands: createClientCommandRegistry(parseCommand),
     recordExtensionError: () => {},
     clearExtensionError: () => {},
@@ -525,7 +494,6 @@ function setup(options: {
     captureSessionScope: () => generation,
     requestExit: (entry: string) => migrationExits.push(entry),
     subscribeSessionScopeInvalidation: () => () => {},
-    listScopedCommands: () => [],
     displayPreset: () => app.displayPreset(),
     setDisplayPreset: () => ({ kind: 'unchanged' }),
     refreshStatus: () => {},
@@ -572,7 +540,6 @@ function setup(options: {
       configReadiness: () => remote?.readiness() ?? readiness,
       ...(remote === undefined ? {} : {
         webStartupPreference: remote.configWeb,
-        backendStartupPreference: remote.configBackend,
         visualTools: remote.configVisual,
       }),
       footerCustomItems: { rawForPersistence: () => ({ kind: 'available', value: undefined }) },
@@ -645,9 +612,9 @@ function setup(options: {
   const runner = new Proxy(base, {
     get: (target, property) => property in target ? target[property as string] : () => undefined,
   }) as unknown as TuiCommandRunner
-  const registered = registerTuiCommandsWithDirectSeams(runner)
+  const registered = registerTuiCommands(runner)
   const invoke = (name: string): unknown => {
-    const definition = defs.find(candidate => candidate.name === name)
+    const definition = runner.clientCommands.get(name)
     assert.ok(definition?.handler !== undefined, `/${name} must be registered`)
     return (definition.handler as (invocation: { rawInput: string }) => unknown)({ rawInput: '' })
   }
@@ -657,7 +624,6 @@ function setup(options: {
     app,
     view,
     invoke,
-    openBackendOnboarding: () => registered.openBackendOnboarding?.(),
     acp,
     pref,
     copied,
@@ -706,7 +672,7 @@ async function openHostRows(h: Harness): Promise<void> {
   await settle(h, 'the Settings rail', frame => frame.includes('Settings ·'))
   await selectSettingsCategory(h.vt, 'Host')
   await key(h, ENTER)
-  await settle(h, 'the Host rows', frame => frame.includes('Backend'))
+  await settle(h, 'the Host rows', frame => frame.includes('Daemon setup'))
 }
 
 /** Open the ONE `Host → ACP access` page from the Host Rows level. */
@@ -778,229 +744,6 @@ test('a queued ACP preference request is fenced at the real Remote queue head', 
   assert.equal(h.remote!.forwarded()[1]!.generation, h.remote!.currentGeneration(),
     'the fresh request carried the CURRENT B authority identity')
   await h.remote!.lastWrite()
-  h.dispose()
-})
-
-test('the registered automatic opener leaves a real draft alone, then offers the pending choice on an eligible empty surface', async () => {
-  const h = setup({ remoteConfig: true, remoteInitialBackend: 'daemon', onboarding: 'pending', inheritedBackend: true })
-  await h.remote!.ready
-  await key(h, 'draft')
-  await settle(h, 'composer draft', f => f.includes('draft'))
-  h.openBackendOnboarding()
-  assert.doesNotMatch(h.view(), /Choose your runtime/u)
-  assert.match(h.view(), /draft/u)
-  await key(h, '\x15')
-  h.openBackendOnboarding()
-  await settle(h, 'registered automatic offer', f => f.includes('Choose your runtime'))
-  await key(h, ENTER)
-  await settle(h, 'Later returns to Main', f => !f.includes('Choose your runtime'))
-  assert.equal(h.remote!.calls().length, 0)
-  await key(h, 'after-later')
-  await settle(h, 'real composer accepts input', f => f.includes('after-later'))
-  h.dispose()
-})
-
-test.each([
-  { name: 'existing USER Daemon', onboarding: 'pending' as const, inheritedBackend: false },
-  { name: 'completed choice', onboarding: 'complete' as const, inheritedBackend: true },
-  { name: 'old Host without progress', inheritedBackend: true },
-  { name: 'environment override', onboarding: 'pending' as const, inheritedBackend: true, backendLaunchSource: 'env' as const },
-])('$name leaves the real composer available and never writes progress', async options => {
-  const calls: ProfileDaemonAdminIntent[] = []
-  const h = setup({ ...options, remoteConfig: true, remoteInitialBackend: 'daemon',
-    daemonAdmin: { profile: 'profile-a', platform: 'linux', run: async intent => {
-      calls.push(intent); return { code: 0, stdout: '', stderr: '' }
-    } },
-  })
-  await h.remote!.ready
-  h.openBackendOnboarding()
-  await key(h, 'silent-composer')
-  await settle(h, 'real composer accepts input', f => f.includes('silent-composer'))
-  assert.doesNotMatch(h.view(), /Choose your runtime|Switch to Daemon|Daemon setup/u)
-  await key(h, '\x15')
-  await openHostRows(h)
-  assert.doesNotMatch(h.view(), /Onboarding \[O\]|Continue onboarding/u)
-  await key(h, 's')
-  await settle(h, 'ordinary management is independent', f => f.includes('Keep current setup'))
-  assert.equal(h.remote!.calls().length, 0)
-  assert.deepEqual(calls, [])
-  h.dispose()
-})
-
-test('short onboarding requires risk visibility, and resize retires the painted pointer grant', async () => {
-  const calls: ProfileDaemonAdminIntent[] = []
-  const h = setup({ fullscreen: true, columns: 80, rows: 8, remoteConfig: true,
-    remoteInitialBackend: 'daemon', onboarding: 'backend-confirmed', daemonAdmin: {
-      profile: 'profile-a', platform: 'linux',
-      run: async intent => { calls.push(intent); return { code: 0, stdout: 'native-result', stderr: '' } },
-    },
-  })
-  await h.remote!.ready
-  h.openBackendOnboarding()
-  await settle(h, 'short service Overlay', f => f.includes('Daemon setup'))
-  await key(h, '\x1b[F')
-  await key(h, UP)
-  await key(h, UP)
-  assert.match(h.view(), /Install user service only/u)
-  await key(h, ENTER)
-  assert.equal(calls.length, 0, 'visible candidate alone does not grant the unread risk')
-  await key(h, '\x1b[H')
-  for (let i = 0; i < 12 && !h.view().includes('Confirm [Enter]'); i++) await key(h, '\x1b[6~')
-  assert.match(h.view(), /Confirm \[Enter\]/u)
-  const lines = h.view().split('\n')
-  const y = lines.findIndex(l => l.includes('Confirm [Enter]'))
-  const x = lines[y]!.indexOf('Confirm [Enter]') + 1
-  await key(h, `\x1b[<0;${x};${y+1}M`)
-  h.vt.resize(120, 40)
-  await h.vt.waitForRender()
-  await key(h, `\x1b[<0;${x};${y+1}m`)
-  assert.equal(calls.length, 0, 'old painted confirmation is retired by resize')
-  await settle(h, 'expanded choice', f => f.includes('Install user service only') && f.includes('Confirm [Enter]'))
-  await clickOnboarding(h, 'Confirm [Enter]')
-  await settle(h, 'actual result', f => f.includes('native-result') && f.includes('Done [Enter]'))
-  assert.deepEqual(calls, [{ verb: 'install' }])
-  assert.equal(h.remote!.calls().length, 0)
-  await clickOnboarding(h, 'Done [Enter]')
-  await settle(h, 'complete after Done', f => !f.includes('Daemon setup'))
-  assert.equal(h.remote!.configBackend.read()?.onboarding, 'complete')
-  h.dispose()
-})
-
-test('a real Question retires pending onboarding; accepted late save cannot request exit', async () => {
-  const h = setup({ fullscreen: true, columns: 120, rows: 40, remoteConfig: true, remoteInitialBackend: 'daemon', onboarding: 'pending', inheritedBackend: true })
-  await h.remote!.ready
-  h.openBackendOnboarding()
-  await settle(h, 'runtime choice', f => f.includes('Choose your runtime'))
-  await key(h, UP)
-  const receipt = h.remote!.holdReceipt()
-  await key(h, ENTER)
-  await receipt
-  const question = h.app.askQuestions([{ id: 'onboarding-question', question: 'Real competing Question?', options: [{ label: 'yes' }] }])
-  const cancelled = question.catch(() => undefined)
-  await settle(h, 'Question owns the seat', f => f.includes('Real competing Question?'))
-  h.remote!.releaseReceipt()
-  await h.settleOwned()
-  assert.deepEqual(h.migrationExits(), [])
-  await key(h, '\x1b')
-  await settle(h, 'retired Overlay does not return', f => !f.includes('Real competing Question?') && !f.includes('Choose your runtime'))
-  assert.equal(h.remote!.configBackend.read()?.onboarding, 'complete', 'an already admitted write may settle')
-  h.dispose()
-  await cancelled
-})
-
-test.each(['verified', 'unapplied', 'retired'] as const)('onboarding migration %s only exits after its verified current Overlay closes', async scenario => {
-  const h = setup({ remoteConfig: true, remoteInitialBackend: 'daemon', onboarding: 'pending', inheritedBackend: true })
-  await h.remote!.ready
-  await openHostRows(h)
-  await key(h, 'o')
-  await settle(h, 'runtime choice', f => f.includes('Choose your runtime'))
-  await key(h, UP)
-  assert.match(h.view(), /Save and exit \[Enter\]/u)
-  if (scenario === 'unapplied') h.remote!.acceptWithoutApply()
-  if (scenario === 'retired') {
-    const receipt = h.remote!.holdReceipt()
-    await key(h, ENTER)
-    await receipt
-    await key(h, '\x1b')
-    h.remote!.releaseReceipt()
-    await h.settleOwned()
-  } else {
-    await key(h, ENTER)
-    await settle(h, 'migration outcome', f => scenario === 'verified' ? !f.includes('Choose your runtime') : f.includes('Could not confirm save'))
-  }
-  assert.deepEqual(h.remote!.calls().map(call => call.ops), [[
-    { op: 'set', path: ['backend'], value: 'direct' },
-    { op: 'set', path: ['onboarding'], value: 'complete' },
-  ]])
-  assert.deepEqual(h.migrationExits(), scenario === 'verified' ? ['backend-migration'] : [])
-  if (scenario === 'verified') {
-    assert.deepEqual(h.backendTransitions(), ['daemon-to-direct'])
-    assert.equal(h.remote!.configBackend.read()?.onboarding, 'complete')
-  }
-  h.dispose()
-})
-
-test.each(['done', 'back', 'superseded'] as const)('confirmed Daemon onboarding preserves native refusal and %s controls completion', async scenario => {
-  const calls: ProfileDaemonAdminIntent[] = []
-  const h = setup({ remoteConfig: true, remoteInitialBackend: 'daemon', onboarding: 'backend-confirmed',
-    daemonAdmin: { profile: 'profile-a', platform: 'linux', run: async intent => {
-      calls.push(intent)
-      return { code: 3, stdout: '', stderr: 'IDENTITY_OR_OWNERSHIP_REFUSED' }
-    } },
-  })
-  await h.remote!.ready
-  h.openBackendOnboarding()
-  await settle(h, 'direct service stage', f => f.includes('Keep current setup') && !f.includes('Choose your runtime'))
-  await key(h, UP)
-  await key(h, UP)
-  await key(h, ENTER)
-  await settle(h, 'real refusal result', f => f.includes('IDENTITY_OR_OWNERSHIP_REFUSED'))
-  assert.equal(scalarCalls(h, 'tui-startup'), 0, 'a native result alone never completes onboarding')
-  if (scenario === 'superseded') h.bumpGeneration(false)
-  await key(h, scenario === 'back' ? '\x1b' : ENTER)
-  if (scenario === 'done') {
-    await settle(h, 'acknowledged refusal', f => !f.includes('IDENTITY_OR_OWNERSHIP_REFUSED'))
-    assert.deepEqual(h.remote!.calls().map(call => call.ops), [[{ op: 'set', path: ['onboarding'], value: 'complete' }]])
-  } else if (scenario === 'superseded') {
-    await settle(h, 'completion refused', f => f.includes('Could not save'))
-    assert.match(h.view(), /IDENTITY_OR_OWNERSHIP_REFUSED/u)
-    assert.equal(scalarCalls(h, 'tui-startup'), 0)
-  } else assert.equal(scalarCalls(h, 'tui-startup'), 0)
-  assert.deepEqual(calls, [{ verb: 'install' }])
-  h.dispose()
-})
-
-test('same-value Daemon onboarding verifies both fields before service choice and Keep saves only progress', async () => {
-  const calls: ProfileDaemonAdminIntent[] = []
-  const h = setup({ fullscreen: true, columns: 120, rows: 40, remoteConfig: true, remoteInitialBackend: 'daemon', onboarding: 'pending', inheritedBackend: true,
-    daemonAdmin: { profile: 'profile-a', platform: 'linux', run: async intent => {
-      calls.push(intent)
-      return { code: 0, stdout: '', stderr: '' }
-    } },
-  })
-  await h.remote!.ready
-  await openHostRows(h)
-  await key(h, 'o')
-  await settle(h, 'runtime choice', frame => frame.includes('Choose your runtime') && frame.includes('Daemon (Recommended)'))
-  assert.doesNotMatch(h.view(), /Settings ·/u)
-  await key(h, ENTER) // Later
-  await settle(h, 'Later closed Overlay', f => !f.includes('Choose your runtime'))
-  assert.equal(h.remote!.calls().length, 0)
-  await openHostRows(h)
-  await clickOnboarding(h, 'Onboarding [O]')
-  await settle(h, 'pointer handoff', f => f.includes('Choose your runtime') && !f.includes('Settings ·'))
-  await clickOnboarding(h, 'Daemon (Recommended)')
-  assert.equal(h.remote!.calls().length, 0, 'selection alone never writes')
-  await clickOnboarding(h, 'Confirm [Enter]')
-  await settle(h, 'service choice', frame => frame.includes('Keep current setup'))
-  assert.deepEqual(h.remote!.calls().map(call => call.ops), [[
-    { op: 'set', path: ['backend'], value: 'daemon' },
-    { op: 'set', path: ['onboarding'], value: 'backend-confirmed' },
-  ]])
-  assert.equal(h.remote!.configBackend.read()?.onboarding, 'backend-confirmed')
-  await clickOnboarding(h, 'Keep current setup')
-  await clickOnboarding(h, '[Enter]')
-  await settle(h, 'completed', frame => !frame.includes('Keep current setup'))
-  assert.deepEqual(h.remote!.calls().map(call => call.ops).slice(1), [[{ op: 'set', path: ['onboarding'], value: 'complete' }]])
-  assert.equal(h.remote!.configBackend.read()?.onboarding, 'complete')
-  assert.deepEqual(calls, [])
-  assert.doesNotMatch(h.view(), /Onboarding \[O\]/u)
-  h.dispose()
-})
-
-test('explicit Direct onboarding Keep confirms progress without changing the backend or managing a service', async () => {
-  const h = setup({ backendKind: 'direct', remoteConfig: true, remoteInitialBackend: 'direct', onboarding: 'pending' })
-  await h.remote!.ready
-  await openHostRows(h)
-  await key(h, 'o')
-  await settle(h, 'Direct choice', frame => frame.includes('Keep Direct for now'))
-  await key(h, UP)
-  await key(h, ENTER)
-  await settle(h, 'confirmed', frame => !frame.includes('Keep Direct for now'))
-  assert.deepEqual(h.remote!.calls().map(call => call.ops), [[{ op: 'set', path: ['onboarding'], value: 'complete' }]])
-  assert.equal(h.remote!.configBackend.read()?.backend, 'direct')
-  assert.equal(h.remote!.configBackend.read()?.onboarding, 'complete')
-  assert.deepEqual(h.backendTransitions(), [])
   h.dispose()
 })
 
@@ -1292,11 +1035,11 @@ test('a pending ACP Config write Back does not revive or replay after its late c
   h.dispose()
 })
 
-test('Host owns Backend, Web UI, ACP access and Session log in order; Tools has no ACP row left', async () => {
+test('Host owns Daemon setup, Web UI, ACP access and Session log in order; Tools has no ACP row left', async () => {
   const h = setup({ columns: 200, rows: 50 })
   await openHostRows(h)
   const rows = h.view()
-  const hostOrder = ['Backend', 'Web UI', 'ACP access', 'Session log upload']
+  const hostOrder = ['Daemon setup', 'Web UI', 'ACP access', 'Session log upload']
     .map(label => rows.split('\n').findIndex(line => line.includes(label)))
   for (const [index, position] of hostOrder.entries()) {
     assert.ok(position >= 0, `Host paints ${JSON.stringify(hostOrder[index])}:\n${rows}`)
@@ -1332,16 +1075,6 @@ test('the /acp deep link mounts the ONE ACP access page in the SAME lease and wr
   assert.equal(h.acp.setEnabledCalls.length, 0, 'opening the page dispatches no Host write')
   assert.deepEqual(h.pref.writes, [], 'opening the page writes no preference')
   assert.deepEqual(h.copied, [], 'opening the page copies nothing')
-  h.dispose()
-})
-
-test('the typed /acp deep link reaches Direct and states Split Host only', async () => {
-  const h = setup({ backendKind: 'direct' })
-  const resultPromise = h.invoke('acp') as Promise<{ kind: string }>
-  await settle(h, 'the Direct /acp page', frame => frame.includes('Settings · Host · ACP access'))
-  assert.deepEqual(await resultPromise, { kind: 'success' })
-  assert.match(h.view(), /Listener\s+Unavailable · Split Host only/u)
-  assert.doesNotMatch(h.view(), /> (?:Enable ACP|Disable ACP…)/u)
   h.dispose()
 })
 
@@ -1561,13 +1294,6 @@ async function stageWebPreferenceConfirm(h: Harness): Promise<void> {
   assert.match(h.view(), /Save the next Host start preference as On\?/u)
 }
 
-/** Open the Host Rows level and the Backend inline choice. */
-async function openBackendChoice(h: Harness): Promise<void> {
-  await openHostRows(h)
-  await key(h, ENTER) // writable row -> L2 inline choice
-  await settle(h, 'the Backend choice', frame => /Choose value/u.test(frame))
-}
-
 /** Open the Tools Rows level and the Visual tools inline choice. */
 async function openVisualChoice(h: Harness): Promise<void> {
   h.invoke('settings')
@@ -1617,84 +1343,6 @@ test('a queued Web next-start decision is fenced at the REAL Remote queue head',
   assert.equal(call.destination, 'B')
   assert.equal(h.remote!.scalarForwarded().at(-1)!.generation, h.remote!.currentGeneration(),
     'the fresh request carried the CURRENT B authority identity')
-  h.dispose()
-})
-
-test('a queued Backend decision is fenced at the REAL Remote queue head and records no follow-up', async () => {
-  const adminCalls: ProfileDaemonAdminIntent[] = []
-  const h = setup({ columns: 200, rows: 44, remoteConfig: true, daemonAdmin: {
-    profile: 'profile-a', platform: 'darwin',
-    run: async intent => {
-      adminCalls.push(intent)
-      return { code: 0, stdout: 'profile=profile-a', stderr: 'existing definition preserved' }
-    },
-  } })
-  await h.remote!.ready
-  await openBackendChoice(h)
-  await key(h, DOWN) // Direct -> Daemon
-  const entered = h.remote!.holdPredecessor()
-  const predecessor = h.remote!.submitSibling()
-  await entered
-  const forwarded = h.remote!.nextForwarded()
-  await key(h, ENTER) // Confirm: A is admitted and queued
-  await forwarded
-  assert.equal(scalarCalls(h, 'tui-startup'), 0, 'A is queued; no startup RPC yet')
-
-  h.remote!.advanceB(false, 7, { backend: { backend: 'direct', revision: 6 } })
-  h.remote!.releasePredecessor()
-  await predecessor
-  assert.equal(h.remote!.siblingValue('A'), 9, 'the predecessor stayed on Host A')
-  assert.equal(h.remote!.siblingValue('B'), 8, 'Host B received no queued A work')
-  await settle(h, 'the Backend queue-head refusal', frame => /Could not save/u.test(frame))
-  assert.equal(scalarCalls(h, 'tui-startup'), 0, 'the old A intent dispatched ZERO startup mutations against B')
-  assert.deepEqual(h.backendTransitions(), [], 'a refused A decision records no exit transition')
-  assert.doesNotMatch(h.view(), /Daemon setup ·|Daemon works without installing/u, 'B matching A never earns the install follow-up')
-
-  await key(h, ENTER) // fresh explicit Change against the current B row
-  await key(h, DOWN)
-  await key(h, ENTER)
-  await settle(h, 'the verified Backend setup suggestion', frame => /Daemon works without installing/u.test(frame))
-  assert.equal(scalarCalls(h, 'tui-startup'), 1, 'exactly ONE startup mutation, by the fresh B intent')
-  const call = h.remote!.calls().find(entry => entry.ns === 'tui-startup')!
-  assert.equal(call.revision, 6)
-  assert.equal(call.destination, 'B')
-  assert.deepEqual(h.backendTransitions(), [undefined], 'the fresh verified direct→daemon clears the exit intent')
-
-  // Only an explicit setup confirmation reaches the local admin port; the
-  // verified save itself cannot install anything or dispatch a second write.
-  assert.equal(adminCalls.length, 0)
-  assert.match(h.view(), /> Later/u)
-  for (let i = 0; i < 3; i++) await key(h, UP)
-  assert.equal(adminCalls.length, 0)
-  await key(h, ENTER)
-  await settle(h, 'the setup result', frame => frame.includes('existing definition preserved'))
-  assert.deepEqual(adminCalls, [{ verb: 'install', autostart: true }])
-  assert.equal(scalarCalls(h, 'tui-startup'), 1)
-  await key(h, ENTER)
-  await settle(h, 'the follow-up retirement', frame => !/Daemon works without installing/u.test(frame) && /\bSaved\b/u.test(frame))
-
-  // Confirming the CURRENT Daemon again is a verified no-op: no NEW follow-up
-  // and no new transition intent.
-  await key(h, ENTER)
-  await key(h, ENTER)
-  await settle(h, 'the same-value Backend verification', frame => /\bSaved\b/u.test(frame))
-  assert.doesNotMatch(h.view(), /Daemon setup ·|Daemon works without installing/u,
-    'a same-value save never repaints the follow-up')
-  assert.deepEqual(h.backendTransitions(), [undefined], 'a same-value save records no new intent')
-
-  // A fresh verified Daemon -> Direct records exactly ONE exit intent and
-  // performs no Host stop.
-  await key(h, ENTER)
-  await key(h, '\x1b[A')
-  await key(h, ENTER)
-  await settle(h, 'the reverse Backend verification', frame => /\bSaved\b/u.test(frame))
-  assert.deepEqual(h.backendTransitions(), [undefined, 'daemon-to-direct'],
-    'the fresh verified Daemon -> Direct records ONE exit intent')
-  const mutations = h.remote!.calls().filter(entry => entry.ns === 'tui-startup')
-  assert.equal(mutations.length, 3, 'three real B mutations: Daemon, same-value Daemon, Direct')
-  assert.deepEqual(mutations.map(entry => entry.destination), ['B', 'B', 'B'])
-  assert.deepEqual(mutations.at(-1)!.ops, [{ op: 'set', path: ['backend'], value: 'direct' }])
-  assert.equal(adminCalls.length, 1, 'same-value and reverse saves never manage the daemon')
   h.dispose()
 })
 
@@ -1752,30 +1400,6 @@ test('an accepted Web write whose readback belongs to B is Could not confirm sav
   h.dispose()
 })
 
-test('an accepted Backend write whose readback belongs to B is Could not confirm save and emits no transition', async () => {
-  const h = setup({ columns: 200, rows: 44, remoteConfig: true })
-  await h.remote!.ready
-  await openBackendChoice(h)
-  await key(h, DOWN)
-
-  const received = h.remote!.holdReceipt()
-  const forwarded = h.remote!.nextForwarded()
-  await key(h, ENTER)
-  await forwarded
-  await received
-  h.remote!.advanceB(false, 7, { backend: { backend: 'daemon', revision: 6 } })
-  h.remote!.releaseReceipt()
-  await settle(h, 'the cross-generation Backend settlement', frame => /Could not confirm save/u.test(frame))
-  assert.deepEqual(h.backendTransitions(), [], 'B matching the request never records a transition intent')
-  assert.equal((await h.remote!.lastWrite())?.kind, 'accepted', 'the adapter really accepted the A write')
-  assert.match(h.diagnostics.join('\n'),
-    /settings write.*field=startup-backend value=Daemon outcome=unverified/u,
-    'the command owner keeps the accepted Backend write as unverified')
-  assert.doesNotMatch(h.view(), /Daemon setup ·|Daemon works without installing/u, 'B matching the request never earns the follow-up')
-  assert.equal(scalarCalls(h, 'tui-startup'), 1, 'A is never replayed')
-  h.dispose()
-})
-
 test('an accepted Visual tools write whose readback belongs to B is Could not confirm save', async () => {
   const h = setup({ columns: 200, rows: 44, remoteConfig: true })
   await h.remote!.ready
@@ -1828,37 +1452,6 @@ test('an unknown Web receipt keeps B\'s own Off value and stays Could not confir
   h.dispose()
 })
 
-test('an unknown Backend receipt keeps B\'s own Direct value and stays Could not confirm save', async () => {
-  const h = setup({ columns: 200, rows: 44, remoteConfig: true })
-  await h.remote!.ready
-  await openBackendChoice(h)
-  await key(h, DOWN)
-  const received = h.remote!.holdReceipt(true)
-  const forwarded = h.remote!.nextForwarded()
-  await key(h, ENTER)
-  await forwarded
-  await received
-  h.remote!.advanceB(false, 7, { backend: { backend: 'direct', revision: 6 } })
-  h.remote!.releaseReceipt()
-  await settle(h, 'the unknown Backend receipt', frame => /Could not confirm save/u.test(frame))
-  assert.doesNotMatch(h.view(), /Could not save/u)
-  assert.equal((await h.remote!.lastWrite())?.kind, 'outcome-unconfirmed', 'the adapter really lost the A receipt')
-  assert.match(h.diagnostics.join('\n'),
-    /settings write.*field=startup-backend value=Daemon outcome=indeterminate/u,
-    'the command owner keeps the unknown Backend outcome')
-  assert.doesNotMatch(h.view(), /\bSaved\b/u)
-  assert.match(h.view(), /The change may have been saved\. Refresh and check\./u)
-  assert.equal((h.view().match(/The change may have been saved\. Refresh and check\./gu) ?? []).length, 1)
-  assert.doesNotMatch(h.view(), /Status\s+Could not confirm save/u, 'the Root scalar has no Status label')
-  assert.deepEqual(h.backendTransitions(), [], 'an unknown outcome records no exit intent')
-  const calls = h.remote!.calls().filter(call => call.ns === 'tui-startup')
-  assert.equal(calls.length, 1, 'exactly the A request, never replayed')
-  assert.equal(calls[0]!.destination, 'A')
-  assert.equal(calls[0]!.revision, 6)
-  assert.deepEqual(calls[0]!.ops, [{ op: 'set', path: ['backend'], value: 'daemon' }])
-  h.dispose()
-})
-
 test('an unknown Visual tools receipt keeps B\'s own On value and stays Could not confirm save', async () => {
   const h = setup({ columns: 200, rows: 44, remoteConfig: true })
   await h.remote!.ready
@@ -1889,40 +1482,12 @@ test('an unknown Visual tools receipt keeps B\'s own On value and stays Could no
   h.dispose()
 })
 
-test('a matching Host B never grants daemon→direct exit intent from an accepted A receipt', async () => {
-  const h = setup({ columns: 200, rows: 44, remoteConfig: true, remoteInitialBackend: 'daemon' })
-  await h.remote!.ready
-  await openBackendChoice(h)
-  await key(h, UP) // Daemon -> Direct
-  const received = h.remote!.holdReceipt()
-  const forwarded = h.remote!.nextForwarded()
-  await key(h, ENTER)
-  await forwarded
-  await received
-  h.remote!.advanceB(false, 7, { backend: { backend: 'direct', revision: 6 } })
-  h.remote!.releaseReceipt()
-  await settle(h, 'the cross-generation daemon→direct settlement', frame => /Could not confirm save/u.test(frame))
-  assert.deepEqual(h.backendTransitions(), [],
-    'the matching B direct value never records a daemon-to-direct intent for the A request')
-  assert.equal((await h.remote!.lastWrite())?.kind, 'accepted', 'the adapter really accepted the A write')
-  assert.match(h.diagnostics.join('\n'),
-    /settings write.*field=startup-backend value=Direct outcome=unverified/u,
-    'the command owner keeps the accepted daemon-to-direct write as unverified')
-  assert.equal(scalarCalls(h, 'tui-startup'), 1, 'A is never replayed')
-  h.dispose()
-})
-
-test('an accepted but unapplied write is Could not confirm save on all three real scalar branches', async () => {
+test('an accepted but unapplied write is Could not confirm save on both remaining real scalar branches', async () => {
   const cases = [
     {
       ns: 'pi-tui-web-preferences',
       prepare: async (h: Harness) => { await stageWebPreferenceConfirm(h) },
       expected: /Status\s+Could not confirm save/u,
-    },
-    {
-      ns: 'tui-startup',
-      prepare: async (h: Harness) => { await openBackendChoice(h); await key(h, DOWN) },
-      expected: /Could not confirm save/u,
     },
     {
       ns: 'pi-tui-visual-tools',
@@ -1943,9 +1508,7 @@ test('an accepted but unapplied write is Could not confirm save on all three rea
     assert.equal((await h.remote!.lastWrite())?.kind, 'accepted', 'the adapter really accepted the write')
     const ownerPattern = item.ns === 'pi-tui-web-preferences'
       ? /settings write.*field=web-autostart value=On outcome=unverified/u
-      : item.ns === 'tui-startup'
-        ? /settings write.*field=startup-backend value=Daemon outcome=unverified/u
-        : /settings write.*field=visual-tools value=Off outcome=unverified/u
+      : /settings write.*field=visual-tools value=Off outcome=unverified/u
     assert.match(h.diagnostics.join('\n'), ownerPattern,
       'the command owner keeps the accepted-but-unapplied outcome')
     assert.doesNotMatch(h.view(), /Status\s+Saved/u)
@@ -1958,9 +1521,6 @@ test('an accepted but unapplied write is Could not confirm save on all three rea
     }
     assert.equal(calls.length, 1, 'one invocation on the same authority')
     assert.equal(calls[0]!.destination, 'A')
-    if (item.ns === 'tui-startup') {
-      assert.deepEqual(h.backendTransitions(), [], 'an unverified Backend save records no side effect')
-    }
     h.dispose()
   }
 })
@@ -2118,7 +1678,7 @@ test.each([
     await settle(h, 'returned to Backend', frame => !frame.includes('existing definition preserved') && frame.includes('Setup [S]'))
   }
   if (savedDaemon) {
-    assert.match(h.view(), /Backend\s+Daemon\b/u)
+    assert.match(h.view(), /Daemon setup/u)
     assert.match(h.view(), /Config Ready/u)
   }
   await confirmManualSetup(0)

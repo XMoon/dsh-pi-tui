@@ -23,11 +23,10 @@ import { TuiApp } from '../../src/tui-app.ts'
 import { DraftImageStore } from '../../src/client/media/image/draft-store.ts'
 import { VirtualTerminal } from '../support/virtual-terminal.ts'
 import { sessionScopeFacts } from '../support/session-scope-facts.ts'
-import { DirectCatalogPort } from '../../src/runtime/direct/catalog-direct.ts'
-import { DirectConfigPort } from '../../src/runtime/direct/config-direct.ts'
-import { DirectHostFilePort } from '../../src/runtime/direct/host-file-direct.ts'
+import type { Catalog } from '../../src/runtime/catalog-port.ts'
+import type { ConfigPort } from '../../src/runtime/config-port.ts'
+import type { HostFilePort } from '../../src/runtime/host-file-port.ts'
 import type { SessionContentSearchPage, SessionReader } from '../../src/runtime/session-reader-port.ts'
-import { registerTuiCommandsWithDirectSeams } from '../support/register-tui-commands.ts'
 import { unconfiguredPolicyObservation, unconfiguredSessionPolicyPort } from '../support/session-policy-fake.ts'
 
 /** Poll `predicate` until true or the timeout elapses. */
@@ -100,17 +99,6 @@ function harness(t: TestContext, options: {
     notices.push({ text, kind })
     originalNotify(text, kind)
   }
-  const defs: { name: string; handler?: unknown }[] = []
-  const commands = {
-    register: (def: { name: string; handler?: unknown }): (() => void) => {
-      defs.push(def)
-      return () => {}
-    },
-    list: () => [],
-    find: () => undefined,
-    execute: async () => undefined,
-  }
-  ctx.provide('commands', commands as never)
   const state: { agent: Agent | undefined } = { agent: undefined }
   const switched: string[] = []
   const searchCalls: SearchCall[] = []
@@ -143,6 +131,7 @@ function harness(t: TestContext, options: {
     diag,
     get defaultIntentOutcome() { return undefined },
     ...sessionScopeFacts(() => state.agent, () => 1),
+    backendKind: 'remote' as const,
     sessionPolicy: unconfiguredSessionPolicyPort(),
     sessionMarkdown: { read: async () => ({ kind: 'unavailable' }) },
     policy: unconfiguredPolicyObservation(),
@@ -174,12 +163,15 @@ function harness(t: TestContext, options: {
       },
       onApprovalRequest: () => {},
       },
-    catalog: new DirectCatalogPort(ctx as never, () => undefined),
-    config: new DirectConfigPort(ctx as never, undefined, () => undefined),
-    commandRegistry: ctx.get('commands') as never,
+    catalog: {
+      models: { readDirectory: async () => ({ default: undefined, providers: [], groups: [], errors: [] }), setSessionModel: async () => ({ kind: 'unavailable', reason: 'test' }), readSessionDefault: () => undefined, readLastUsed: () => undefined },
+      presets: { list: async () => ({ default: undefined, presets: [] }), selectBlank: async () => ({ kind: 'unavailable', reason: 'test' }) },
+      skills: { standing: async () => ({ catalog: { skills: [], complete: true } }), session: async () => ({ catalog: { skills: [], complete: true } }) },
+    } as unknown as Catalog,
+    config: { configReadiness: () => 'ready' } as unknown as ConfigPort,
     clientCommands: createClientCommandRegistry(parseCommand),
-    hostFile: new DirectHostFilePort(() => undefined),
-    hostShellCompletion: { pathAuthority: 'client', pathLiteralDialect: 'bash', complete: async () => ({ kind: 'ok', candidates: [] }) },
+    hostFile: { discover: async () => ({ kind: 'unavailable', reason: 'test' }), canonicalizeMentions: async (_scope: unknown, text: string) => text } as unknown as HostFilePort,
+    hostShellCompletion: { pathLiteralDialect: 'bash', complete: async () => ({ kind: 'ok', candidates: [] }) },
     requestExit: () => {},
     cwd: '/ws',
     sessionCwd: () => '/ws',
@@ -187,7 +179,7 @@ function harness(t: TestContext, options: {
     copyToClipboard: async () => true,
     imageLimits: () => undefined,
     insertIntoEditor: () => {},
-    prepareDraftMessage: async (text) => ({ role: 'user', id: `u:${text}`, content: [{ type: 'text', text }], source: { kind: 'user' } }) as never,
+    prepareTransportMessage: async (text: string) => ({ role: 'user', id: `u:${text}`, content: [{ type: 'text', text }], source: { kind: 'user' } }) as never,
     signal: new AbortController().signal,
     switchSession: async (id: string): Promise<string | undefined> => {
       switched.push(id)
@@ -204,7 +196,6 @@ function harness(t: TestContext, options: {
     sessionBlank: () => undefined,
     refreshStatus: () => {},
     applyFooterSettings: () => {},
-    progressUpdatesState: { mode: 'milestones' }, responseStyleState: { style: 'default' }, gitAttributionState: { mode: 'off' },
     displayPreset: () => 'full' as const, setDisplayPreset: () => ({ kind: 'unchanged' as const, preset: 'full' as const }),
     setNotificationMode: () => {}, currentNotificationMode: () => 'unfocused', currentNotificationMethod: () => 'auto',
     setTerminalProgressMode: () => {}, setNotificationMethod: () => {},
@@ -220,12 +211,12 @@ function harness(t: TestContext, options: {
     extensions: undefined,
     exit: () => {},
   }
-  registerTuiCommandsWithDirectSeams(runner)
-  const def = defs.find(entry => entry.name === 'sessions')
+  registerTuiCommands(runner)
+  const def = runner.clientCommands?.get('sessions')
   assert.ok(def?.handler !== undefined, 'sessions handler missing')
-  const resumeDef = defs.find(entry => entry.name === 'resume')
+  const resumeDef = runner.clientCommands?.get('resume')
   assert.ok(resumeDef?.handler !== undefined, 'resume alias handler missing')
-  const searchDef = defs.find(entry => entry.name === 'search')
+  const searchDef = runner.clientCommands?.get('search')
   assert.ok(searchDef?.handler !== undefined, 'search handler missing')
   const invoke = (handler: unknown, rawInput: string) =>
     (handler as (inv: { commandId: string; agent: never; rawInput: string; signal: AbortSignal }) => Promise<unknown>)({
@@ -728,12 +719,11 @@ test('the fullscreen search frame keeps the action bar on the last physical row'
 
 test('opening /sessions, filtering, closing and /search never switch the Session (read-only browsing)', async (t) => {
   const h = harness(t, { rows: rows() })
-  // Opening the browser is a READ: it must not call switchSession at all, which
-  // is the only navigation path that can stop the old owner (the runtime does the
-  // exact-owner stop inside switchSession's admission).
+  // Opening the browser is a READ: it must not call switchSession at all (the
+  // navigation path that leaves the current owner and opens a target).
   await h.runSessions('')
   await waitUntil(() => h.view().includes('alpha'))
-  assert.deepEqual(h.switched, [], 'opening /sessions must not switch or stop the current owner')
+  assert.deepEqual(h.switched, [], 'opening /sessions must not switch the current owner')
   // Typing a live filter is still browsing.
   h.vt.sendInput('/')
   await h.vt.waitForRender()

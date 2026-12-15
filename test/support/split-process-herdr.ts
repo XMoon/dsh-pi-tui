@@ -210,7 +210,7 @@ export function herdrSessionReportsAfter(
 
 /** The exact daemon resume argv Herdr may persist for one canonical Session. */
 export function herdrDaemonResumeArgv(profile: string, sessionId: string): readonly string[] {
-  return ['env', 'DSH_PI_TUI_BACKEND=daemon', 'dsh', '--profile', profile, '--session', sessionId]
+  return ['dsh', '--profile', profile, '--session', sessionId]
 }
 
 /**

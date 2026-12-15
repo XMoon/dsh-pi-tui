@@ -18,7 +18,7 @@ import type { SessionStatsFacts } from './stats.ts'
 import { copySafe } from '../terminal/copy-safe.ts'
 
 /** The explicit backend selection (mirrors `runtime/backend.ts`'s kind). */
-export type AboutBackendKind = 'direct' | 'remote'
+export type AboutBackendKind = 'remote'
 
 /** The Context measurement observation vocabulary (C3): the coordinator's
  * own classification of the last attempt — never inferred from a value. */
@@ -189,8 +189,8 @@ function runtimeFacts(view: AboutStatusView): AboutFact[] {
       id: 'runtime.backend',
       section: 'runtime',
       label: 'Backend',
-      displayValue: view.runtime.backend === 'direct' ? 'Direct' : 'Remote',
-      copyValue: view.runtime.backend === 'direct' ? 'Direct' : 'Remote',
+      displayValue: 'Remote',
+      copyValue: 'Remote',
       available: true,
     },
   ]
@@ -430,7 +430,7 @@ export function serializeAboutStatus(view: AboutStatusView): string {
     'dsh-pi-tui Status',
     `TUI: ${safe(view.runtime.tui)}`,
     `DSH: ${safe(view.runtime.dsh ?? 'Unknown')}`,
-    `Backend: ${view.runtime.backend === 'direct' ? 'Direct' : 'Remote'}`,
+    `Backend: Remote`,
   ]
   const session = view.session
   if (session.kind === 'none') {

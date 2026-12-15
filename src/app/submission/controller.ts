@@ -1,7 +1,7 @@
 /**
  * SubmissionController (A5b-4, plan §A5b-4): the ONE owner of the user-input
  * workflow — the submit FIFO turn, the local submit acknowledgement + latency
- * timeline, the client-local submission echoes, the submission draft restore,
+ * timeline, the pending presentation feedback, the submission draft restore,
  * the session/command dispatch and the Alt+Up queue pull-back.
  *
  * Writer authority is UNCHANGED: the semantic write still enters through
@@ -18,9 +18,7 @@
 
 import { randomUUID } from 'node:crypto'
 import { parseCommand } from '@deepseek-ai/dsh-commands'
-import { expandAttachmentPlaceholders } from '../../client/media/attachment/placeholder.ts'
 import type { DraftFileStore } from '../../client/media/attachment/file-draft.ts'
-import { formatBytes } from '../../domain/media/format.ts'
 import type { Diag } from '../../runtime/process/diagnostics.ts'
 import { runOwned } from '../../runtime/process/tasks.ts'
 import { safeErrorMessage } from '../../runtime/process/errors.ts'
@@ -37,7 +35,6 @@ import { runReservedSubmit } from './submit-flow.ts'
 
 import type { DraftImageStore } from '../../client/media/image/draft-store.ts'
 import { consumeDraftAttachments, draftHasAttachments, draftHasImages, pinDraftAttachments } from '../../client/media/draft-attachments.ts'
-import { prepareUserMessage, type DirectPrepareInputDeps } from './direct-message-preparation.ts'
 import {
   serializeCommandAttachments,
   snapshotCommandAttachments,
@@ -51,8 +48,7 @@ import { TUI_PRESET_COMMAND_DEFINITION_ID } from '../command/preset-presentation
 import type { ClientCommandRegistry } from '../command/client-command-registry.ts'
 import { TRANSCRIPT_SAVE_UNAVAILABLE_TEXT, TSP_B2A_RESULT_NOTICE_COMMANDS, tspBuiltinAvailability } from '../command/tsp-capability.ts'
 import type { TuiLocalCommandHandler } from '../../extension/public-types.ts'
-import { PendingSubmissions, type DirectPendingSubmissionEvent, type PendingSubmissionPlacement } from './pending-submission.ts'
-import type { HostCommandExecution, HostCommandOutcome, HostCommandPort } from '../../runtime/host-command-port.ts'
+import type { HostCommandOutcome, HostCommandPort } from '../../runtime/host-command-port.ts'
 import type { HostFilePort } from '../../runtime/host-file-port.ts'
 import type { PendingInputReader } from '../../runtime/pending-input-reader-port.ts'
 import type { SessionWriter } from '../../runtime/session-writer-port.ts'
@@ -61,7 +57,7 @@ import type { UserShellPresentationPlacement } from './user-shell.ts'
 import type { TuiSettingsDoc } from '../../runtime/config-port.ts'
 import { freshSubmitAckState, acceptSubmitAck, settleSubmitAck, type SubmitAckState, type SubmitPendingDetail } from './ack.ts'
 import { SubmitLatencyTracker, type SubmitLatencyPhase } from './latency.ts'
-import { DirectSubmissionPresentation, type SubmissionPresentationSource } from './presentation.ts'
+import type { SubmissionPresentationSource } from './presentation.ts'
 import { mergeDraft, refuseByTransitionFence } from './steer.ts'
 import type { ComposerSubmitRequest } from '../../tui-app.ts'
 import type { SubmissionComposerPort } from './composer-port.ts'
@@ -81,21 +77,6 @@ export interface SubmissionAgentLike {
 export type LocalCommandInvocation = Parameters<TuiLocalCommandHandler>[0]
 /** One normalized local command handler (bridge or command-service). */
 export type LocalCommandHandler = (invocation: LocalCommandInvocation) => ReturnType<TuiLocalCommandHandler>
-
-/** The raw Host command-registry plane (the composition root maps the
- *  official service; this owner never imports it). Direct-only after PR4
- *  §1.3: a TUI-owned command line NEVER routes through the Host executor on
- *  the Remote branch — the Client registry owns that execution — so the
- *  plane is supplied ONLY where a real Direct Agent exists. */
-export interface SubmissionCommandPlane<ExactAgent> {
-  /** Whether the composition provides a command service at all. */
-  available(): boolean
-  /** Execute one TUI-owned command line in-process (Direct compatibility:
-   *  the exact Direct Agent the line was captured against). */
-  execute(agent: ExactAgent, line: string, attachments: readonly unknown[], signal: AbortSignal): Promise<HostCommandExecution | undefined>
-  /** The command-service fallback handler for one local command name. */
-  findHandler(name: string): LocalCommandHandler | undefined
-}
 
 /** The A5b-3 command authority seams the submission path consumes. */
 export interface SubmissionCommandAuthority {
@@ -185,9 +166,6 @@ export interface SubmissionControllerDeps<ExactAgent extends SubmissionAgentLike
     capturePendingFirstActivation?(options?: { readonly joinedByInput?: boolean }): FirstSessionActivationAttempt | undefined
     isFirstActivationPending?(): boolean
     isFirstOwnerDegraded?(): boolean
-    beginCommandSettlement(): void
-    abortCommandSettlement(): void
-    settleCommandSettlement(): void
     trackSettlementWork(work: Promise<unknown>): void
   }
   /** The bound submission runtime (the SOLE writer/admission owner). */
@@ -207,12 +185,6 @@ export interface SubmissionControllerDeps<ExactAgent extends SubmissionAgentLike
   }
   /** The A5b-3 command authority owner. */
   readonly command: SubmissionCommandAuthority
-  /** The raw command-registry plane. */
-  readonly commandPlane: SubmissionCommandPlane<ExactAgent>
-  /** The selected backend kind (PR4 §1.3): 'direct' keeps the in-process
-   *  command-service dispatch surface for TUI-owned lines; any other value
-   *  routes them through the Client registry. */
-  readonly backendKind: 'direct' | 'remote'
   /** The semantic backend port slices the submission path reads. */
   readonly backend: {
     readonly hostFile: HostFilePort
@@ -221,12 +193,12 @@ export interface SubmissionControllerDeps<ExactAgent extends SubmissionAgentLike
     readonly hostCommand: HostCommandPort
   }
   /**
-   * The INJECTED submission-presentation source (M3-4 PR2): the official
-   * `SessionSnapshot.pendingSubmissions` read on the Remote branch. Absent
-   * on Direct — the controller then wires its own ledger (the unchanged
-   * Direct optimistic identity).
+   * The injected submission-presentation source (M3-4 PR2): the official
+   * `SessionSnapshot.pendingSubmissions` read. Always supplied by the
+   * composition; narrow tests without a pending UI contract pass an explicit
+   * `{ snapshot: () => undefined }`.
    */
-  readonly submissionPresentation?: SubmissionPresentationSource
+  readonly submissionPresentation: SubmissionPresentationSource
   /** The per-TUI draft stores. */
   readonly drafts: {
     readonly images: DraftImageStore
@@ -237,10 +209,10 @@ export interface SubmissionControllerDeps<ExactAgent extends SubmissionAgentLike
    * still carries a terminal pasted image path whose attachment read is in
    * flight. The editor-side pre-clear gates refuse the normal gestures; this
    * is the final fail-closed check for a caller that bypassed them, BEFORE
-   * any history/session/queue/writer work. Absent = no such entry.
+   * any session/queue/writer work. Absent = no such entry.
    */
   readonly pendingPastedPath?: (text: string) => boolean
-  /** The status owner seam (the history cwd read). */
+  /** The status owner seam. */
   readonly status: { sessionCwd(): string }
   /** The mounted-surface pending-input refresh. */
   readonly surface: {
@@ -249,12 +221,6 @@ export interface SubmissionControllerDeps<ExactAgent extends SubmissionAgentLike
     openWorkspaceChooserAfterRestore?(): void
     /** Open the Choose workspace Browser once after a `workspace/not-selected` draft restore. */
     promptWorkspaceSelection?(): void
-  }
-  /** The Direct-only file writer; absent on the Split Client (Feature History
-   *  PR2-B), whose history lives in the Host accepted-history index. */
-  readonly history?: {
-    persist(record: { readonly text: string; readonly sessionId: string | undefined; readonly hasAttachments: boolean; readonly timestamp: number }): void
-    persistAfterSession?(resolveSession: () => Promise<string | undefined>, persist?: (sessionId: string | undefined) => void): Promise<void>
   }
   /** The subagent viewer guard. */
   readonly viewer: { isViewing(): boolean }
@@ -276,10 +242,9 @@ export interface SubmissionControllerDeps<ExactAgent extends SubmissionAgentLike
    * PR3-B B2 (§4 B2-5): whether this renderer presents the PiTui local-shell
    * progress CARDS. PiTui = true; the TSP renderer = false, which refuses
    * `!`/`!!` at the ORIGINAL shell-branch admission — BEFORE any
-   * persistHistory / ensureSession / acceptLocalSubmitAck / shell.run, so a
-   * refused shell line creates no Host process, no history row and no
-   * Session. The refusal keeps the draft, exactly like the attachment
-   * refusal beside it.
+   * ensureSession / acceptLocalSubmitAck / shell.run, so a refused shell line
+   * creates no Host process and no Session. The refusal keeps the draft,
+   * exactly like the attachment refusal beside it.
    */
   readonly supportsLocalShellCards: boolean
   /**
@@ -318,10 +283,9 @@ export interface SubmissionControllerDeps<ExactAgent extends SubmissionAgentLike
   readonly model: {
     readonly selected: { readonly current: { readonly provider: string; readonly model: string } | undefined }
   }
-  /** The Direct submission services (read at construction, like the old site). */
   readonly image: {
-    attachments(): DirectPrepareInputDeps['attachments']
-    llm(): DirectPrepareInputDeps['llm']
+    attachments(): unknown
+    llm(): unknown
   }
   /** The Direct TUI-settings facade (read live). */
   readonly tuiSettings: { get(): TuiSettingsDoc } | undefined
@@ -359,7 +323,7 @@ export interface SubmissionControllerDeps<ExactAgent extends SubmissionAgentLike
 /** The submission controller as the rest of the application consumes it. */
 export interface SubmissionController {
   /** Submit one user input end to end. */
-  submit(text: string, request?: ComposerSubmitRequest, scopeToken?: number): void
+  submit(text: string, request?: ComposerSubmitRequest): void
   /**
    * PR2: the renderers' synchronous submit admission (see the implementation
    * doc). `'held'` has ALREADY started the dispatch — the caller must not
@@ -369,7 +333,6 @@ export interface SubmissionController {
   beginComposerSubmission(
     text: string,
     request?: ComposerSubmitRequest | 'steer',
-    scopeToken?: number,
   ): 'held' | 'legacy' | 'refused'
   /** PR2: whether the live composer is held by a sending attempt (the
    *  renderers' input-lock read). */
@@ -418,40 +381,19 @@ export interface SubmissionController {
   settleLocalSubmitAck(reason: string, options?: { token?: number; terminal?: boolean }): void
   /** Reset the submission latency timeline (a dead submission's baseline). */
   resetSubmitLatency(): void
-  /** Drop every client-local submission echo (a session swap). */
+  /** Retire the live composer hold on a session swap (the pending presentation is cleared by the surface). */
   clearPending(): void
   /** Record one latency phase for the diagnostic channel. */
   markLatency(sessionId: string | undefined, phase: SubmitLatencyPhase): void
-  /** Correlate one authoritative durable occurrence by request id. */
-  observeDurable(rpcId: string): void
-  /** The client-local presentation echoes for one session. */
+  /** The submitted presentation echoes for one session (the injected source). */
   snapshotEchoes(sessionId: string | undefined): readonly import('./presentation.ts').SubmissionPresentationItem[] | undefined
-  /** The image submission deps the command runner consumes. */
-  prepareDeps(): DirectPrepareInputDeps
-  /** Publish one local submission echo. The composition root resolves the
-   *  exact Agent and reports the facts; the OWNER derives the placement. */
-  beginLocalSubmission(input: {
-    readonly requestId: string
-    readonly text: string
-    readonly mode: 'queue' | 'steer'
+  /** Refresh the pending-input presentation and settle a running gesture's submit ack. */
+  prepareSubmissionFeedback(input: {
     readonly running: boolean
-    readonly sessionId: string | undefined
-    readonly generation: number
     readonly ackToken: number
   }): void
-  /** Remove one local submission echo on a known terminal exit. */
-  settleLocalSubmission(requestId: string | undefined): void
-  /**
-   * Fold ONE Direct Host event into the client-local pending-echo lifecycle
-   * (PR1): the official Client receipt/index/seq terminal reconciliation,
-   * mapped onto this ledger. Only the CURRENT live owner session/generation is
-   * observed, and the method never touches the Remote submission source (the
-   * official Client snapshot stays its single echo owner). Returns whether the
-   * visible echo set changed, so the ONE surface router can refresh the shared
-   * pending presentation. This is an internal seam between the composition
-   * root and the submission owner — never a public port.
-   */
-  observeDirectHostEvent(event: DirectPendingSubmissionEvent, sessionId: string): boolean
+  /** Refresh the pending-input presentation after a terminal submission exit. */
+  settleLocalSubmission(): void
   /** Start the latency dispatch mark for one session. */
   markDispatch(sessionId: string | undefined): void
   /** Prepare the outgoing message (image/file admission + canonicalization). */
@@ -496,28 +438,6 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
     const scope = deps.scope.captureLive()
     if (scope === undefined) return Promise.reject(new SessionScopeSupersededError())
     return deps.submissionRuntime.withWriter(scope, task)
-  }
-
-  /** The display text of one client-local submission echo: the draft text
-   * with its attachment placeholders expanded to compact markers, so an
-   * attachment-only submission is never an empty pending row. The SAME
-   * expansion decides the foldability fact: a submission carrying any
-   * attachment marker is not text-only and must render in full. */
-  
-  const localEcho = (text: string): { text: string; foldableText: boolean } => {
-    const parts: string[] = []
-    let foldableText = true
-    for (const segment of expandAttachmentPlaceholders(text, deps.drafts.images, deps.drafts.files)) {
-      if (segment.type === 'text') parts.push(segment.text)
-      else if (segment.type === 'image') {
-        foldableText = false
-        parts.push(`🖼️ ${segment.image.name ?? 'image'}`)
-      } else {
-        foldableText = false
-        parts.push(`📄 ${segment.file.name} · ${formatBytes(segment.file.byteLength)}`)
-      }
-    }
-    return { text: parts.join(' '), foldableText }
   }
 
   /**
@@ -571,10 +491,6 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
     }
     return undefined
   }
-
-  /** The official `beginSubmission` placement for one local echo. */
-  const submissionPlacement = (mode: 'queue' | 'steer', running: boolean): PendingSubmissionPlacement =>
-    running ? (mode === 'steer' ? 'steering' : 'queued') : 'transcript'
 
   /** Error sink for a failed session creation: restore the draft and
    * surface the reason instead of silently dropping the submission. The
@@ -697,24 +613,10 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
   const submitLatencyTracker = new SubmitLatencyTracker({ sink: deps.diag })
 
   /**
-   * Client-local submission echoes (D2.1 follow-up): the presentation-only
-   * bridge between the submit gesture and the authoritative inbox/durable
-   * occurrence. Keyed by the request id minted before the first async
-   * preparation await and persisted on the Direct user-message source as
-   * `rpcId`, so the handoff correlates by identity — never by text.
-   */
-  
-  const pendingSubmissions = new PendingSubmissions()
-
-  /**
-   * The client-local presentation source the queue/transcript handoff reads
-   * (D2.2 → M3-4 PR2): Direct wires the ledger above; a Remote selection
-   * injects the official `SessionSnapshot.pendingSubmissions` source
-   * (`RemoteSubmissionPresentation`) so the two optimistic identities never
-   * run together. The pending-presentation join stays the ONE UI join.
+   * The injected submission-presentation source the queue/transcript handoff
+   * reads: the official `SessionSnapshot.pendingSubmissions` projection.
    */
   const submissionPresentation: SubmissionPresentationSource = deps.submissionPresentation
-    ?? new DirectSubmissionPresentation(pendingSubmissions)
 
   /**
    * Accept one submission: show the pending row NOW (Submit/Queued by
@@ -767,70 +669,20 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
   }
 
   /**
-   * Register one local submission echo and publish it immediately, so an
-   * accepted submission is never visually silent between the submit gesture
-   * and its authoritative occurrence.
-   *
-   * A RUNNING placement (queued/steering) settles this gesture's generic
-   * working-row label: the echo now carries the accepted content, and the
-   * generic `Queued…` label would both duplicate the pending row and
-   * mislabel a running steer. An IDLE (transcript) placement keeps the
-   * generic `Submitting…` bridge — it is the pre-session/first-event
-   * feedback and the durable row replaces it.
+   * Prepare submission feedback at the gesture's original FIFO timing: refresh
+   * the official pending presentation immediately, and settle a RUNNING
+   * gesture's generic working-row label (`Queued…` / steering) because the
+   * authoritative pending row now owns the feedback. An IDLE gesture keeps the
+   * generic `Submitting…` bridge until the first authoritative event.
    */
-  
-  const installLocalEcho = (
-    requestId: string,
-    text: string,
-    placement: PendingSubmissionPlacement,
-    sessionId: string | undefined,
-    generation: number,
-    ackToken: number,
-  ): void => {
-    const echo = localEcho(text)
-    // PR2: a held attempt's draft is still the live document — its echo stays
-    // hidden until the Host acceptance publishes it (no second "sent" object
-    // pre-acceptance).
-    const hidden = composerHold !== undefined && composerHold.phase === 'sending'
-      && composerHold.submissionRequestId === requestId
-    pendingSubmissions.begin({
-      requestId,
-      placement,
-      text: echo.text,
-      foldableText: echo.foldableText,
-      createdAt: Date.now(),
-      ...(sessionId === undefined ? {} : { sessionId }),
-      generation,
-      ...(hidden ? { hidden: true } : {}),
-    })
+  const prepareSubmissionFeedback = (running: boolean, ackToken: number): void => {
     deps.surface.refreshPendingInput()
-    if (placement !== 'transcript') settleLocalSubmitAck('local pending echo', { token: ackToken })
+    if (running) settleLocalSubmitAck('local pending feedback', { token: ackToken })
   }
 
-  /** Remove one local submission echo on a known terminal exit. */
-  
-  const settleLocalSubmission = (requestId: string | undefined): void => {
-    if (requestId === undefined) return
-    pendingSubmissions.settle(requestId)
+  /** Refresh the pending-input presentation after a terminal submission exit. */
+  const settleLocalSubmission = (): void => {
     deps.surface.refreshPendingInput()
-  }
-
-  /**
-   * Fold one Direct Host event into the client-local pending-echo lifecycle.
-   * The ownership generation is read from the ownership core AT OBSERVATION
-   * TIME (never captured at submit): the ledger record already pins its own
-   * submit-time generation, so a late event of an old subject can only match
-   * records of that same generation and can never touch the current one. The
-   * live-agent session check is the Direct currentness fence — a Remote
-   * composition never installs this callback at all.
-   */
-  const observeDirectHostEvent = (event: DirectPendingSubmissionEvent, sessionId: string): boolean => {
-    if (deps.liveAgent()?.session.id !== sessionId) return false
-    return pendingSubmissions.observeDirectHostEvent({
-      sessionId,
-      generation: deps.ownership.generation(),
-      event,
-    })
   }
 
   /**
@@ -864,61 +716,9 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
     deps.app().notify(`${prefix}: ${message}`, 'error')
   }
 
-  /** The Direct submission surface (plan §13): the live attachment/llm
-   * services + the CURRENT provider/model, re-read at submit time (the
-   * TUI supports runtime model switching — never a startup snapshot). */
-  
-  const submitDeps: DirectPrepareInputDeps = {
-    attachments: deps.image.attachments(),
-    get fileStore() { return deps.drafts.files },
-    signal: deps.signal,
-    llm: deps.image.llm(),
-    // The `@`-mention send seam (M1.10 → M3-3A official semantics): the
-    // submitted text stays LITERAL — the Host's FILE_REFERENCE_PROMPT owns
-    // relative-path resolution — and the seam routes through the port so a
-    // future official carrier (if one ever exists) lands in one place.
-    canonicalizeMentions: (text) => deps.backend.hostFile.canonicalizeMentions({ kind: 'session', sessionId: deps.liveAgent()?.session.id ?? '' }, text),
-    currentModel: () => {
-      // The AUTHORITATIVE model for the next step is the mutable
-      // selection's `current` (/model writes it; prompt assembly reads
-      // it) — never `agentNow().options`, which holds the agent's launch
-      // configuration and does not move on /model (review finding 1).
-      const current = deps.model.selected.current
-      if (current !== undefined) return { provider: current.provider, model: current.model }
-      // No selection assembled yet (pre-/model or a sessionless start):
-      // fall back to the agent's launch options as the best known pair.
-      const agent = deps.liveAgent()
-      if (agent === undefined) return undefined
-      // (Renamed local: `model` is the model-selection owner in this scope.)
-      const { provider, model: launchModel } = agent.options
-      return provider === undefined || launchModel === undefined ? undefined : { provider, model: launchModel }
-    },
-  }
-
-  // Every accepted user submission takes one FIFO turn before async
-  // preparation. A turn owns TWO releases that normally coincide: its ORDERING
-  // slot (a later gesture may start) and its BUSINESS lifetime (the semantic
-  // command/write path, the Host writer section and every settlement
-  // obligation). Both are held until that path settles, so a later gesture
-  // cannot overtake an earlier canonicalization.
+  // Every accepted user submission reserves one FIFO turn before async
+  // preparation and releases it at semantic settlement.
   let submitSerialTail: Promise<void> = Promise.resolve()
-
-  /**
-   * The ONE transient ORDERING obligation of a still-unsettled official manual
-   * `/compact`. It is NOT a "Host is compacting" cache: the real outcome stays
-   * owned by the original Host command Promise, and the entry is created only
-   * after the Direct adapter has proved — against the official command
-   * service — that THIS invocation synchronously entered its compaction
-   * transaction. The entry says only that the turn which proved entry still
-   * owns an ordering slot the official command will close at its real terminal.
-   */
-  let officialCompactSettlement: {
-    /** The FIFO turn whose ordering slot the official command still owns. */
-    readonly owner: Promise<void>
-    /** Resolves when that turn reaches its real terminal settlement. */
-    readonly done: Promise<void>
-    readonly finish: () => void
-  } | undefined
 
   /**
    * M4 PR4: the accepted business-write lifetime counter of this controller.
@@ -945,74 +745,23 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
    * Take the ONE submit FIFO turn. `countsClientWrite` (default true) makes
    * this turn the accepted-write lifetime of the gesture: a local UI/control
    * command passes false, every user/Host mutation keeps it.
-   *
-   * `allowQueueDuringOfficialCompact` (default false) marks the ONE gesture
-   * class allowed to use an already-open official-`/compact` ordering window:
-   * an ordinary queued prompt. It still waits for its FIFO predecessor, so the
-   * single queue order is unchanged; it merely does not wait for the official
-   * command's BUSINESS settlement. Every other gesture keeps the default and
-   * waits for that settlement after its predecessor opens, holding its own
-   * FIFO position so nothing behind it can overtake.
    */
   const takeSubmitTurn = (
     countsClientWrite = true,
-    allowQueueDuringOfficialCompact = false,
   ): {
     wait: Promise<void>
     release: () => void
-    /** Direct-only: this turn's official `/compact` really entered maintenance. */
-    openAfterOfficialCompactEntered: () => void
   } => {
     const previous = submitSerialTail
     let releaseTail!: () => void
     const turn = new Promise<void>(resolve => { releaseTail = resolve })
     submitSerialTail = turn
-    if (countsClientWrite) unsettledClientWrites += 1
-    let orderReleased = false
-    let businessReleased = false
-    const releaseOrdering = (): void => {
-      if (orderReleased) return
-      orderReleased = true
-      releaseTail()
-    }
-    // An eligible ordinary queue only needs its predecessor's ordering release:
-    // it IS the one gesture class allowed through an open maintenance window. A
-    // non-qualifying turn must additionally wait for the official command that
-    // owns the window — read when the PREDECESSOR opens ordering, never at
-    // creation, because the compact may have entered after this turn was taken.
-    // The direct `then` (not an async wrapper) adds the minimum one microtask.
-    const wait = allowQueueDuringOfficialCompact
-      ? previous
-      : previous.then(() => officialCompactSettlement?.done)
+    const releaseWrite = countsClientWrite ? beginUnsettledClientWrite() : undefined
     return {
-      wait,
-      openAfterOfficialCompactEntered: () => {
-        // A closed window or an already-released ordering slot has nothing to
-        // open; a second live window would silently drop the earlier owner's
-        // obligation, so it fails loudly.
-        if (businessReleased || orderReleased) return
-        if (officialCompactSettlement !== undefined) {
-          throw new Error('BUG: overlapping official compact FIFO windows')
-        }
-        const { promise: done, resolve: finish } = Promise.withResolvers<void>()
-        // Commit the obligation BEFORE opening ordering: a reentrant observer of
-        // the release must already see the gate.
-        officialCompactSettlement = { owner: turn, done, finish }
-        releaseOrdering()
-      },
+      wait: previous,
       release: () => {
-        if (businessReleased) return
-        businessReleased = true
-        if (countsClientWrite) {
-          unsettledClientWrites -= 1
-            }
-        // Only the original owner may close the window it opened.
-        if (officialCompactSettlement?.owner === turn) {
-          const settled = officialCompactSettlement
-          officialCompactSettlement = undefined
-          settled.finish()
-        }
-        releaseOrdering()
+        releaseWrite?.()
+        releaseTail()
       },
     }
   }
@@ -1142,7 +891,6 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
 
   const dispatchViaSession = (
     text: string,
-    persistHistory: (sessionId: string | undefined) => void,
     delivery: SubmitDelivery,
     // PR2: the live composer submission attempt this dispatch was opened for.
     // Present ONLY when beginComposerSubmission admitted the line as an
@@ -1153,7 +901,6 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
       readonly accept: () => void
       readonly reject: () => void
       readonly markUnknown: () => void
-      deferAccepted: (effect: () => void) => void
       handToLegacyCommand: () => void
     },
   ): void => {
@@ -1165,7 +912,6 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
     // join THAT exact attempt synchronously and never take the live fast path.
     let capturedActivation = deps.session.capturePendingFirstActivation?.({ joinedByInput: true })
     const submittedAgent = capturedActivation !== undefined ? undefined : deps.liveAgent()
-    const submittedGeneration = deps.ownership.generation()
     const submittedSubject = deps.ownership.captureSubject()
     let activatedScope: LiveSessionScope | undefined
     let activationSuperseded = false
@@ -1176,14 +922,12 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
     // authoritative event lands. The TOKEN arms every terminal exit of
     // THIS workflow: a newer gesture supersedes them.
     const submitAckToken = acceptLocalSubmitAck()
-    // The local submission echo's correlation identity, minted BEFORE the
-    // first asynchronous preparation/admission await. It is only persisted
-    // (as the Direct user-message `source.rpcId`) when this line becomes an
-    // ordinary human prompt — never for a Host command that consumes it.
+    // The local submission request identity, minted BEFORE the first
+    // asynchronous preparation/admission await. It correlates a held attempt
+    // with its dispatch and the renderer draft settlement.
     const submitRequestId = randomUUID()
-    // PR2: bind the gesture's echo identity to its attempt. The acceptance
-    // publishes THIS ledger record and runs the deferred history/consumption
-    // effects; nothing before the Host acceptance touches them.
+    // PR2: bind the gesture's request identity to its attempt so the
+    // acceptance settles THIS hold.
     if (activeHold !== undefined) {
       const hold = composerHold
       if (hold !== undefined && hold.phase === 'sending' && hold.text === text) {
@@ -1207,19 +951,14 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
     const submitOriginClaim = parsedAtSubmit === undefined ? undefined : deps.command.hostOriginClaimOf(parsedAtSubmit)
     // Whether this line is an ordinary agent-facing prompt (never a Host
     // command, a TUI-local control, or a skill invocation) at submit time.
-    // Such a line installs its local echo SYNCHRONOUSLY, before the FIFO
-    // turn and any admission await: a second queued submission must not be
-    // textually invisible merely because an earlier one is still blocked in
-    // canonicalization. A line the FINAL catalog only later claims as a
-    // command is consumed through the command paths below, which settle the
-    // echo.
+    // Such a line prepares pending feedback SYNCHRONOUSLY, before the FIFO
+    // turn and any admission await. A line the FINAL catalog only later claims
+    // as a command is consumed through the command paths below.
     //
     // Skill invocations (`/skill <name> ...` and per-skill wrappers) are
-    // EXCLUDED: their delivery is owned by the TUI skill handler, which
-    // prepares and writes the message WITHOUT the submit request identity
-    // (the correlation contract cannot be completed here), so a local echo
-    // would neither dedupe against nor retire on their authoritative
-    // occurrence. They keep their existing command feedback.
+    // EXCLUDED from the immediate feedback path: their delivery is owned by
+    // the TUI skill handler, which prepares and writes the message through
+    // its own command feedback contract.
     const ordinaryPromptAtSubmit = parsedAtSubmit === undefined
       || (submitOriginClaim?.claimed !== true
         // §D3 line authority (round 4) + §1C-4 (review R7-1): the submit-time
@@ -1229,9 +968,9 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
         // origin map's NAME ownership): a genuine Host name is never a
         // TUI-local line, while a TUI built-in's own Client registration is
         // never Host territory.
-        // `/export foo` is an ordinary submission and gets its immediate
-        // echo like every prompt, instead of silently vanishing behind a
-        // blocked FIFO turn. Skill invocations keep their own exclusion.
+        // `/export foo` is an ordinary submission and prepares its feedback
+        // like every prompt, instead of silently vanishing behind a blocked
+        // FIFO turn. Skill invocations keep their own exclusion.
         // §1C-6 (whole-PR F4): the TUI term is the LIVE Client registry's
         // exact-line claim — the static name list never answers ownership.
         // §1C-4 keeps a genuine Host NAME out of the TUI family.
@@ -1240,23 +979,16 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
         // §1C-5 (whole-PR F2): the skill exclusion applies only where the line
         // is NOT a genuine Host-origin name. A Host name that does not claim
         // this argued line is an ORDINARY submission, so a live wrapper
-        // sharing its name must not deny it the immediate echo.
+        // sharing its name must not deny it the immediate feedback.
         && !(deps.command.isSkillInvocation(parsedAtSubmit, text)
           && deps.command.hostCatalogResolves(parsedAtSubmit.name) === false))
-    // Install the echo NOW for a known ordinary prompt on an existing
+    // Prepare pending feedback NOW for a known ordinary prompt on an existing
     // session — before the FIFO turn and the asynchronous admission. A
-    // deferred start installs after the session materializes, below.
-    let localEchoInstalled = false
+    // deferred start prepares it after the session materializes, below.
+    let feedbackPrepared = false
     if (ordinaryPromptAtSubmit && submittedAgent !== undefined && !deps.isCleanedUp()) {
-      installLocalEcho(
-        submitRequestId,
-        text,
-        submissionPlacement('queue', submittedAgent.status === 'running'),
-        submittedAgent.session.id,
-        submittedGeneration,
-        submitAckToken,
-      )
-      localEchoInstalled = true
+      prepareSubmissionFeedback(submittedAgent.status === 'running', submitAckToken)
+      feedbackPrepared = true
     }
     // The CLIENT-LOCAL eligibility of the submitted line, captured with the
     // routing decision (before any session creation): only a line whose
@@ -1367,15 +1099,7 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
           && deps.command.isSkillWrapperName(parsedAtSubmit.name) !== true
           && deps.extensions.findContribution(parsedAtSubmit.name) !== undefined))
     const tag = `${text.slice(0, 14)}:${submitRequestId.slice(0, 8)}`
-    // The ONE gesture class allowed to reach the Host while an official manual
-    // `/compact` maintenance is still running: an ordinary queued prompt with
-    // no slash line at all (and therefore no Host/TUI/skill command, no
-    // sessionless control and no navigation). Any `/<name>` — including
-    // `/compact extra` and deferred-catalog command names — and every steer
-    // stay on the conservative default.
-    const allowQueueDuringOfficialCompact =
-      parsedAtSubmit === undefined && delivery === 'queue' && !localControlAtSubmit
-    const submitTurn = takeSubmitTurn(!localControlAtSubmit, allowQueueDuringOfficialCompact)
+    const submitTurn = takeSubmitTurn(!localControlAtSubmit)
     // The ONE operation-local outcome of this gesture's failure restore. It is
     // an admission fact for the recovery navigation below — never a second
     // draft, a saved copy or a replay queue.
@@ -1417,34 +1141,28 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
       run: async () => {
         await submitTurn.wait
         if (deps.isCleanedUp()) return
-        // The deferred-start gate (history-persist.ts): the history row
-        // is written AFTER the session exists, with the FINAL session
-        // id — the first prompt of a deferred start creates the session
-        // inside resolveSession, and a row written before creation would
-        // carry no sessionId and vanish from the Ctrl+R `Current
-        // session` scope. A resolution that REJECTS (session creation
-        // failed) persists nothing — the submission never reached a
-        // session; a resolution that resolves undefined (sessionless)
-        // persists a row without a sessionId.
-        const resolveSession = async (): Promise<string | undefined> => {
+        // Resolve/create the Session through the deferred-start gate before
+        // any write or command dispatch. The resolver still runs its exact
+        // activation/ensureSession ordering; it carries no history identity.
+        const resolveSession = async (): Promise<void> => {
           if (submittedAgent !== undefined && !deps.captureMatches(submittedSubject)) {
             // The submitted Session A was replaced/cleared before this run
             // reached ensureSession: use the ORIGINAL stale restore/ack path,
             // never continue as a sessionless write under a successor.
             activationSuperseded = true
-            return undefined
+            return
           }
           if (capturedActivation !== undefined) {
             const settled: FirstSessionActivationSettlement = await capturedActivation.promise
-            if (deps.isCleanedUp()) return undefined
+            if (deps.isCleanedUp()) return
             if (settled.kind === 'ready') {
               activatedScope = settled.scope
-              return settled.scope.sessionId
+              return
             }
             if (settled.kind === 'superseded') {
-              if (settled.reason === 'lifecycle-aborted') return undefined
+              if (settled.reason === 'lifecycle-aborted') return
               activationSuperseded = true
-              return undefined
+              return
             }
             if (settled.kind === 'committed-not-ready') {
               throw new Error(settled.message)
@@ -1462,19 +1180,21 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
             && parsedAtSubmit.name !== 'model'
             && parsedAtSubmit.name !== 'preset'
             && parsedAtSubmit.name !== 'queue') {
-            return submittedAgent.session.id
+            return
           }
           await deps.session.ensureSession()
-          if (deps.isCleanedUp()) return undefined
-          return deps.liveAgent()?.session.id
+          if (deps.isCleanedUp()) return
+          // Resolve the live Agent identity (the outer cut re-proves it).
+          deps.liveAgent()
+          return
         }
-        const sessionId = await resolveSession()
+        await resolveSession()
         if (deps.isCleanedUp()) return
         // The FINAL outer cut: the exact subject and an accepted activation
         // scope are re-proved after the LAST await of resolveSession, before
-        // history persistence or the no-agent early exit. A Session cleared in
-        // the resolve-return -> continuation gap still takes the original
-        // stale restore/ack/hold settlement instead of losing the text.
+        // the no-agent early exit. A Session cleared in the resolve-return ->
+        // continuation gap still takes the original stale restore/ack/hold
+        // settlement instead of losing the text.
         if (submittedAgent !== undefined && !deps.captureMatches(submittedSubject)) {
           activationSuperseded = true
         }
@@ -1484,7 +1204,7 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
         if (activationSuperseded) {
           if (!lifetimeOwnsSurface()) return
           const restored = restoreStaleDraft(text, submittedSubject, submitRequestId)
-          settleLocalSubmission(submitRequestId)
+          settleLocalSubmission()
           settleLocalSubmitAck('submit stale', { token: submitAckToken, terminal: true })
           activeHold?.reject()
           deps.app().notify(restored === 'merged-verbatim'
@@ -1494,42 +1214,19 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
               : 'the session changed while waiting for submission — the draft was cleared by the switch', 'error')
           return
         }
-        if (deps.history !== undefined) {
-          // PR2: the history row's completion boundary is the Host acceptance,
-          // never the submission attempt: a proven-unreceived prompt leaves no
-          // "sent" row. The row keeps the original submit timestamp and the
-          // FINAL session id. The Split Client has no file writer, so the
-          // resolver above still ran but this block is skipped.
-          const persist = (): void => {
-            if (deps.isCleanedUp()) return
-            if (submittedAgent !== undefined && !deps.captureMatches(submittedSubject)) return
-            if (activeHold !== undefined) activeHold.deferAccepted(() => persistHistory(sessionId))
-            else persistHistory(sessionId)
-          }
-          persist()
-        }
         if (deps.isCleanedUp()) return
         const agent = deps.liveAgent()
         if (agent === undefined) {
           // Nothing can be written (degraded resolve after a successful
           // creation): the wait ends here with NO write — the pending
           // row must not outlive the submission.
-          settleLocalSubmission(submitRequestId)
+          settleLocalSubmission()
           settleLocalSubmitAck('submit resolved without an agent', { token: submitAckToken, terminal: true })
           // RFL013: the attempt must reach a terminal state (the composer would
           // otherwise stay frozen with no write ever coming).
           activeHold?.reject()
           return
         }
-        // PR4 §1.3: the REAL-Direct-Agent discriminator for the TUI_BUILTIN
-        // route. On Remote `liveAgent()` is the transport-neutral structural
-        // projection `{status, session:{id}}`; on Direct it is the in-process
-        // Agent. A cheap structural marker separates them: the Direct Agent
-        // always carries its mutable `status` string AND an `inbox`-bearing
-        // object graph — the projection never does. The Client registry
-        // executes the Remote branch (never `ctx.commands.execute` on the
-        // projection).
-        const directAgent = 'inbox' in (agent as object) ? (agent as ExactAgent) : undefined
         if (submittedAgent !== undefined && !deps.captureMatches(submittedSubject)) {
           // PR3-B §7.3 (round 10 F1): the controller's own async stale exit
           // takes the SAME two-fact policy as the submission runtime — the
@@ -1539,7 +1236,7 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
           // nothing at all.
           if (!lifetimeOwnsSurface()) return
           const restored = restoreStaleDraft(text, submittedSubject, submitRequestId)
-          settleLocalSubmission(submitRequestId)
+          settleLocalSubmission()
           settleLocalSubmitAck('submit stale', { token: submitAckToken, terminal: true })
           // RFL013: settle THIS attempt (its exact hold only).
           activeHold?.reject()
@@ -1554,7 +1251,6 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
       // never target a session a switch already left behind (the async
       // admission below yields). ONE atomic scope capture: the same record
       // fences the write and admits it through `SessionRuntime.withWriter`.
-      const generation = deps.ownership.generation()
       const scope = activatedScope ?? deps.scope.captureLive()
       if (scope === undefined) throw new Error('a resolved live submission must carry a live session scope')
       // TOCTOU re-validation: the session must still be the exact one the
@@ -1568,7 +1264,7 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
         // first (round 11).
         if (!lifetimeOwnsSurface()) return
         const restored = restoreStaleDraft(text, submittedSubject, submitRequestId)
-        settleLocalSubmission(submitRequestId)
+        settleLocalSubmission()
         settleLocalSubmitAck('submit stale', { token: submitAckToken, terminal: true })
         // RFL013: settle THIS attempt (its exact hold only).
         activeHold?.reject()
@@ -1583,11 +1279,8 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
       // agentNow(): writing through a re-read closure variable could
       // target a session the identity check did not see (a switch
       // between the check and the write).
-      // PR4 §1.3: the command-dispatch window exists on BOTH branches —
-      // Direct through the in-process service, Remote through the Client
-      // registry + HostCommandPort. `commandPlane.available()` therefore no
-      // longer gates the window: the Remote branch supplies its own
-      // always-available execution owners.
+      // The command-dispatch window: the Client registry owns TUI-owned lines
+      // and HostCommandPort owns genuine Host command lines.
       {
         // Bare `/plan` toggles: when plan mode is already active it exits
         // instead of re-entering (the official command needs `/plan off`).
@@ -1638,7 +1331,7 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
             restoreSubmissionDraft(value, owner, subject as SessionSubject | undefined),
           consumeDraftAttachments: (value) => consumeDraftAttachments(value, deps.drafts.images, deps.drafts.files),
           pinDraftAttachments: (value) => pinDraftAttachments(value, deps.drafts.images, deps.drafts.files),
-          settleLocalSubmission: (requestId) => settleLocalSubmission(requestId),
+          settleLocalSubmission: () => settleLocalSubmission(),
           settleSubmitAck: (reason, options) => settleLocalSubmitAck(reason, options),
           notifySubmissionFailure: (error) => notifySubmissionFailure(error),
           isScopeCurrent: (value) => deps.scope.isCurrent(value),
@@ -1711,21 +1404,6 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
                 return Promise.resolve({ kind: 'committed', matched: false } as HostCommandOutcome)
               }
               if (tuiOwnedCommand) {
-                // PR4 §1.3 — the explicit TUI_BUILTIN/SKILL_WRAPPER route.
-                // A REAL Direct Agent (the branch where the in-process
-                // command service owns the dispatch surface) keeps the
-                // existing executor path unchanged; the Remote structural
-                // projection executes through the CLIENT registry — the
-                // projected agent must never reach `ctx.commands.execute`.
-                if (directAgent !== undefined) {
-                  // A TUI-owned/client line refuses staged attachments in the
-                  // composer policy; its command plane never receives a wire.
-                  return deps.commandPlane.execute(directAgent, commandLine, [], commandSignal).then((execution: HostCommandExecution | undefined) => {
-                    return execution === undefined
-                      ? { kind: 'committed', matched: false } as const
-                      : { kind: 'committed', matched: true, execution } as const
-                  })
-                }
                 // F1/F4: THIS branch is the card-less route. The Client command
                 // registry appends no `command/run` row, so nothing renders the
                 // handler's `CommandResult.text` — publish a returned error once,
@@ -1785,18 +1463,9 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
                   line: commandLine,
                   attachments,
                   signal: commandSignal,
-                  // Local, same-process ordering hint ONLY: the Direct adapter
-                  // calls it after proving this exact invocation synchronously
-                  // entered the official `/compact` transaction. It opens
-                  // ordering for ordinary queued prompts and never releases this
-                  // gesture's command/writer/settlement lifetime.
-                  onOfficialCompactEntered: () => submitTurn.openAfterOfficialCompactEntered(),
                 })
               })
             }),
-          beginCommandSettlement: () => deps.session.beginCommandSettlement(),
-          abortCommandSettlement: () => deps.session.abortCommandSettlement(),
-          settleCommandSettlement: () => deps.session.settleCommandSettlement(),
           trackSettlementWork: (work) => deps.session.trackSettlementWork(work),
           captureCommandHealthRef: () => {
             // RE-CAPTURE at invocation time: the runOwned factory runs
@@ -1852,8 +1521,7 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
           scope,
           submitRequestId,
           submitAckToken,
-          generation,
-          localEchoInstalled,
+          feedbackPrepared,
           wasAdvertisedAtSubmit,
           parsedName: parsedAtSubmit?.name,
           submitTurn,
@@ -1879,7 +1547,7 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
       // The flow restored the editor; this sink settles the gesture's
       // ack (token-scoped) and only notifies.
       onError: (error) => {
-        settleLocalSubmission(submitRequestId)
+        settleLocalSubmission()
         settleLocalSubmitAck('failure', { token: submitAckToken, terminal: true })
         notifySubmissionFailure(error)
         // PR2: the gesture failed before any acceptance — unlock the editor
@@ -1914,7 +1582,7 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
       // terminated HERE (the flow already restored the draft — plan D
       // exit enumeration).
       onCancel: () => {
-        settleLocalSubmission(submitRequestId)
+        settleLocalSubmission()
         settleLocalSubmitAck('submit cancelled', { token: submitAckToken, terminal: true })
         // PR2: the gesture died before any acceptance — unlock the editor
         // with the draft intact (the hold's no-merge rule already applied
@@ -1926,28 +1594,18 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
 
   /**
    * Run a LOCAL slash command in-process, with or without a live session.
-   * The route is chosen by the caller: a sessionless command (no session
-   * is created, its history row stays sessionless — Current directory /
-   * All directories, never Current session) or a plugin-declared local
-   * command whose contribution owns a bridge handler (it runs locally even
-   * inside a live session, and its row follows the command's OWN
-   * sessionless classification via `historyKind`). The handler comes from
-   * the bridge FIRST (rawInput verbatim), then from the commands service's
-   * global layer (in-process lookup with no agent is safe: it reads the
-   * global layer only). A command with neither falls back to the session
+   * The route is chosen by the caller: a sessionless command creates no
+   * session; a plugin-declared local command whose contribution owns a
+   * bridge handler runs locally even inside a live session. The handler
+   * comes from the bridge FIRST (rawInput verbatim), then from the Client
+   * command registry; a command with neither falls back to the session
    * dispatch, which reports unknown commands as messages.
    */
   
   const runLocalCommand = (
     parsed: { name: string; rawInput: string },
     text: string,
-    persistHistory: (sessionId: string | undefined) => void,
     delivery: SubmitDelivery,
-    // The history identity of THIS call site: a sessionless command writes
-    // an unscoped row (`undefined`; Current directory / All directories),
-    // while a local command submitted inside a live session scopes its row
-    // to that session like every other local command (/status).
-    sessionId: string | undefined,
   ): void => {
     // M5: a plugin-declared local command with a bridge handler routes
     // to the bridge FIRST (its rawInput is passed verbatim — never
@@ -1970,15 +1628,10 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
     const clientHandler = deps.command.clientClaimsLine(parsed)
       ? deps.command.clientCommands.get(parsed.name)
       : undefined
-    const planeHandler = clientHandler === undefined && deps.backendKind === 'direct'
-      ? deps.commandPlane.findHandler(parsed.name)
-      : undefined
-    if (bridgeHandler === undefined && clientHandler === undefined && planeHandler === undefined) {
+    if (bridgeHandler === undefined && clientHandler === undefined) {
       // The "sessionless" command is actually unknown: it falls back to
-      // a session dispatch — the history row goes through the
-      // deferred-start gate (persist AFTER the session exists, with the
-      // final session id), never a sessionless write here.
-      dispatchViaSession(text, persistHistory, delivery)
+      // a session dispatch.
+      dispatchViaSession(text, delivery)
       return
     }
     const invocation = {
@@ -1987,20 +1640,14 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
       rawInput: parsed.rawInput,
       signal: deps.signal,
     } as LocalCommandInvocation
-    const handler = (bridgeHandler ?? (clientHandler !== undefined
-      ? (invocation: LocalCommandInvocation) => clientHandler.handler(invocation as never)
-      : planeHandler!)) as LocalCommandHandler
+    const handler = (bridgeHandler ?? ((invocation: LocalCommandInvocation) =>
+      clientHandler!.handler(invocation as never))) as LocalCommandHandler
     if (handler === undefined) {
-      dispatchViaSession(text, persistHistory, delivery)
+      dispatchViaSession(text, delivery)
       return
     }
     const presetOwnsResultNotice = bridgeHandler === undefined
       && clientHandler?.definitionId === TUI_PRESET_COMMAND_DEFINITION_ID
-    // A truly local command: the handler runs in-process, so no session is
-    // needed for the EXECUTION. The row follows the call site's identity
-    // (sessionless commands write an unscoped row; a local command inside
-    // a live session carries that session id).
-    persistHistory(sessionId)
     // An owned workflow: the result decides the notify, the failure lands
     // in diagnostics — runOwned (AGENTS.md), never a bare void. The
     // handler may be a SYNC implementation, so the factory must run inside
@@ -2067,12 +1714,6 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
    * already-steered input cannot be pulled back.
    * @param text - the submitted draft ('' allowed for Ctrl+S).
    * @param onlyDraft - busy-Enter mode: never read or remove the queue.
-   * @param persistHistory - the call site's persist closure (with its
-   * submission-time snapshot). Invoked AFTER the session exists with the
-   * FINAL session id — the deferred-start gate: Ctrl+S on a deferred
-   * start creates the session inside this flow, and a row written
-   * before creation would carry no sessionId and vanish from the Ctrl+R
-   * `Current session` scope. Absent, the steer persists nothing.
    */
   // Preparation is asynchronous (mention canonicalization can await), so
   // admission must take the shared FIFO turn rather than letting a later
@@ -2081,7 +1722,6 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
   const steerNow = (
     text: string,
     onlyDraft = false,
-    persistHistory?: (sessionId: string | undefined) => void,
     // PR2: the composer hold an admitted busy-steer gesture opened. The
     // acceptance hooks ride into the draft's own prompt write; the queue
     // sweep occurrences (updateQueue) never fire them.
@@ -2089,13 +1729,12 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
       readonly accept: () => void
       readonly reject: () => void
       readonly markUnknown: () => void
-      deferAccepted: (effect: () => void) => void
       bindRequestId: (requestId: string) => void
       handToLegacyCommand: () => void
     },
   ): void => {
     // The submission runtime owns the gesture's pre-flight gate, FIFO turn,
-    // deferred-start persist, admission window and terminal ack/echo/consume
+    // deferred-start resolution, admission window and terminal ack/consume
     // settlement; the runner supplies the narrow TUI hooks.
     const steerDeps: SteerSubmissionDeps = {
       isDisposed: () => deps.isCleanedUp(),
@@ -2125,21 +1764,11 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
         deps.app().notify(message, kind)
       },
       acceptSubmitAck: () => acceptLocalSubmitAck(),
-      settleLocalSubmission: (requestId) => settleLocalSubmission(requestId),
+      settleLocalSubmission: () => settleLocalSubmission(),
       settleSubmitAck: (reason, options) => settleLocalSubmitAck(reason, options),
-      beginLocalSteerEcho: ({ requestId, text: echoText, running, sessionId, generation, ackToken }) => {
-        installLocalEcho(
-          requestId,
-          echoText,
-          submissionPlacement(running ? 'steer' : 'queue', running),
-          sessionId,
-          generation,
-          ackToken,
-        )
-      },
+      prepareSubmissionFeedback: ({ running, ackToken }) => prepareSubmissionFeedback(running, ackToken),
       takeSubmitTurn,
       pinDraftAttachments: (value) => pinDraftAttachments(value, deps.drafts.images, deps.drafts.files),
-      persistAfterSession: deps.history?.persistAfterSession,
       ensureSession: () => deps.session.ensureSession(),
       ...(deps.session.activateFirstSession === undefined ? {} : { activateFirstSession: deps.session.activateFirstSession }),
       ...(deps.session.capturePendingFirstActivation === undefined ? {} : { capturePendingFirstActivation: deps.session.capturePendingFirstActivation }),
@@ -2167,33 +1796,10 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
       ? {}
       : {
         attempt,
-        deferAccepted: (effect: () => void) => activeHold!.deferAccepted(effect),
         onRequestIdentity: (requestId: string) => activeHold!.bindRequestId(requestId),
       }
-    if (onlyDraft) deliverBusy(steerDeps, { text, persistHistory, ...deferred })
-    else steer(steerDeps, { text, persistHistory, ...deferred })
-  }
-
-  /**
-   * Build the steer-persist closure for a draft (Ctrl+S, the
-   * steer-draft extension action, busy-Enter steer): the submission-time
-   * facts — the ts (the row must record the USER's steer time, not the
-   * post-creation write time) and the image check (the editor is
-   * cleared right after and the steer flow consumes the staged images
-   * on success, so a late check would wrongly persist the placeholder
-   * text) — are snapshotted NOW. The returned closure writes the row
-   * under the session id the steer gate resolved (the FINAL id after
-   * session creation on a deferred start). An empty draft (Ctrl+S with
-   * only a queue) persists nothing — the queued messages were already
-   * persisted when originally submitted.
-   */
-  
-  const makeSteerPersist = (text: string): ((sessionId: string | undefined) => void) => {
-    const historyTs = Date.now()
-    const historyHasAttachments = draftHasAttachments(text, deps.drafts.images, deps.drafts.files)
-    return (sessionId: string | undefined): void => {
-      deps.history?.persist({ text, sessionId, hasAttachments: historyHasAttachments, timestamp: historyTs })
-    }
+    if (onlyDraft) deliverBusy(steerDeps, { text, ...deferred })
+    else steer(steerDeps, { text, ...deferred })
   }
 
   // ── PR2: the Client-local composer submission attempt ─────────────────────
@@ -2221,14 +1827,10 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
     readonly text: string
     readonly subject: SessionSubject | undefined
     phase: 'sending' | 'settled'
-    /** The gesture's local-submission identity (the Direct `rpcId`), bound by
-     *  the dispatch the moment it is minted: the acceptance publishes THAT
-     *  ledger record and settles THIS renderer hold. */
+    /** The gesture's submission request identity, bound by the dispatch the
+     *  moment it is minted: the acceptance settles THIS renderer hold and
+     *  the attempt's ownership proof compares it. */
     submissionRequestId: string | undefined
-    /** Effects that belong to the ACCEPTANCE boundary (the history row write
-     *  and the attachment consumption): registered by the gesture's dispatch
-     *  before the write and run exactly once when the Host accepted it. */
-    readonly acceptedEffects: (() => void)[]
   }
 
   let composerHold: ComposerHold | undefined
@@ -2240,7 +1842,6 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
     const hold = composerHold
     if (hold === undefined) return
     hold.phase = 'settled'
-    hold.acceptedEffects.length = 0
     composerHold = undefined
     // The renderer must be unlocked: a surface cleared under a live attempt
     // would otherwise keep its composer frozen forever. No clear happens —
@@ -2267,7 +1868,6 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
       subject: deps.ownership.captureSubject(),
       phase: 'sending',
       submissionRequestId: undefined,
-      acceptedEffects: [],
     }
     composerHold = hold
     return hold
@@ -2289,16 +1889,13 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
     // prompt) belongs to the Session that same gesture created, so it is not
     // fenced by the adoption.
     if (hold.subject === undefined || deps.captureMatches(hold.subject)) {
-      if (hold.submissionRequestId !== undefined) {
-        pendingSubmissions.accept(hold.submissionRequestId)
-        deps.surface.refreshPendingInput()
-      }
-      // The attempt state above is the authority; the composer handoff and the
-      // accepted-side effects are UI/history work whose failure must be
-      // REPORTED, never reclassified into the Host write's own outcome (the
-      // writer already committed; a throwing renderer here must not turn it
-      // into a refusal). Each step is isolated: a broken renderer clear must
-      // not skip the accepted history row or the attachment transfer.
+      // Refresh the pending-input presentation from the acceptance authority
+      // (the official snapshot / pending projection owns the optimistic echo).
+      deps.surface.refreshPendingInput()
+      // The attempt state above is the authority; the composer handoff is UI
+      // work whose failure must be REPORTED, never reclassified into the Host
+      // write's own outcome (the writer already committed; a throwing renderer
+      // here must not turn it into a refusal).
       const reportAcceptanceFailure = (stage: string, error: unknown): void => {
         try {
           deps.logError(`tui-runner: composer acceptance ${stage} failed: ${safeErrorMessage(error)}`)
@@ -2310,13 +1907,6 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
         deps.app().settleSubmission?.(hold.id, 'accepted', officialRequestId)
       } catch (error) {
         reportAcceptanceFailure('settlement', error)
-      }
-      for (const effect of hold.acceptedEffects.splice(0)) {
-        try {
-          effect()
-        } catch (error) {
-          reportAcceptanceFailure('effect', error)
-        }
       }
     } else {
       // The old owner is gone: settle only the attempt's own bookkeeping. The
@@ -2334,7 +1924,6 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
   const rejectComposerHold = (hold: ComposerHold): void => {
     if (composerHold !== hold || hold.phase !== 'sending') return
     hold.phase = 'settled'
-    hold.acceptedEffects.length = 0
     deps.app().settleSubmission?.(hold.id, 'not-accepted')
     if (composerHold === hold) composerHold = undefined
     flushDeferredDraftRestores()
@@ -2346,7 +1935,6 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
   const unknownComposerHold = (hold: ComposerHold): void => {
     if (composerHold !== hold || hold.phase !== 'sending') return
     hold.phase = 'settled'
-    hold.acceptedEffects.length = 0
     deps.app().settleSubmission?.(hold.id, 'unknown')
     if (composerHold === hold) composerHold = undefined
     flushDeferredDraftRestores()
@@ -2355,27 +1943,11 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
   /** Hand a held line to the LEGACY command contract: the composer clears
    *  exactly like the pre-PR2 submit (the command path's restore-on-failure
    *  then merges into an emptied editor), but nothing here is a prompt
-   *  acceptance — the ledger echo is not published, no prompt history row is
-   *  written and the attachments stay the command disposition's business. */
+   *  acceptance — the attachments stay the command disposition's business. */
   const handComposerHoldToLegacy = (hold: ComposerHold): void => {
     if (composerHold !== hold || hold.phase !== 'sending') return
     hold.phase = 'settled'
     hold.submissionRequestId = undefined
-    // The legacy contract wrote the line's history row at dispatch time; the
-    // deferred prompt effects carry exactly that row (never the accepted-only
-    // attachment/recall handoff), so run them here and drop the rest.
-    const effects = hold.acceptedEffects.splice(0)
-    for (const effect of effects) {
-      try {
-        effect()
-      } catch (error) {
-        try {
-          deps.logError(`tui-runner: command handover history failed: ${safeErrorMessage(error)}`)
-        } catch {
-          // The logger must not block the handover.
-        }
-      }
-    }
     deps.app().settleSubmission?.(hold.id, 'accepted', undefined, false)
     if (composerHold === hold) composerHold = undefined
     flushDeferredDraftRestores()
@@ -2395,7 +1967,6 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
     readonly accept: (officialRequestId?: string) => void
     readonly reject: () => void
     readonly markUnknown: () => void
-    deferAccepted: (effect: () => void) => void
     bindRequestId: (requestId: string) => void
     handToLegacyCommand: () => void
   } | undefined => hold === undefined ? undefined : {
@@ -2406,20 +1977,12 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
     accept: (officialRequestId?: string) => { acceptComposerHold(hold, officialRequestId) },
     reject: () => { rejectComposerHold(hold) },
     markUnknown: () => { unknownComposerHold(hold) },
-    deferAccepted: (effect: () => void) => {
-      if (hold.phase !== 'sending') {
-        // The attempt already settled (rejected/unknown): an acceptance-side
-        // effect must NOT run later.
-        return
-      }
-      hold.acceptedEffects.push(effect)
-    },
   }
 
   /**
-   * Dispatch one user submission end to end: the viewer guard, the input-
-   * history persistence, `!` local shells, sessionless commands, the
-   * busy-Enter policy, and the session dispatch. The delivery mode is
+   * Dispatch one user submission end to end: the viewer guard, `!` local
+   * shells, sessionless commands, the busy-Enter policy, and the session
+   * dispatch. The delivery mode is
    * resolved ONCE below (web ComposerSubmissionPolicy parity — the
    * accelerated chord is the OPPOSITE of the preference, and the explicit
    * queue action is a fixed queue).
@@ -2430,7 +1993,6 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
   const dispatchUserInput = (
     text: string,
     request: ComposerSubmitRequest = 'enter',
-    scopeToken?: number,
     // PR2: the composer hold `beginComposerSubmission` opened for this
     // gesture. Present only when the admission predicted an ordinary prompt;
     // every command/shell/local route below that takes the draft AWAY from
@@ -2457,7 +2019,7 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
     }
     // Fail-closed pasted-image gate: a caller that bypassed the editor's
     // pre-clear admission must still not deliver a path whose image is being
-    // attached. Refuse BEFORE any history/session/command/shell/writer work
+    // attached. Refuse BEFORE any session/command/shell/writer work
     // and hand the user's draft back for a retry.
     if (deps.pendingPastedPath?.(text) === true) {
       // The draft is kept: settle the hold so the editor unlocks for the
@@ -2472,7 +2034,7 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
       return
     }
     // P0 (empty-submission semantics): an EMPTY serialized wire form is
-    // a silent no-op — no history write, no session creation, no
+    // a silent no-op — no session creation, no
     // followup/steer, no attachment admission, no queue mutation. Judged on
     // the wire form ONCE here: the editor onSubmit path already
     // swallowed `''`, but plugin-extension submissions (submitDraft via
@@ -2509,52 +2071,13 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
     // A fresh submission does NOT dismiss settled shell cards: a `!!` card is
     // the Session-excluded record and stays in its transcript position. Only a
     // real Session switch/hydrate or Alt+K retires it.
-    // Persist the submitted line to the LIVE session's cwd input-history
-    // file (kimi-style JSONL under $DSH_HOME/user-history — never the
-    // settings document). Consecutive repeats are skipped like shell
-    // history; a failed write is user-recoverable: notify instead of
-    // dropping it. `!` shell lines persist verbatim so ↑ recall re-runs
-    // the shell branch.
-    // Submission-time facts snapshotted BEFORE any async work: the
-    // timestamp (the row must record the USER's submission time, not the
-    // disk-write time — an agent-facing write lands after session
-    // creation) and the attachment check (an attachment-bearing submission is NOT
-    // persisted to the plain-text history: the placeholder dies with its
-    // draft on consumeDraftAttachments, so an ↑ recall would re-send the
-    // placeholder as ORDINARY TEXT — the attachment would silently vanish
-    // from the model input (review finding 3). A late check would miss
-    // the already-consumed attachment. Structured attachment history (text +
-    // refs, recalled on recall) is a post-v1 extension.)
-    const historyTs = Date.now()
-    const historyHasAttachments = draftHasAttachments(text, deps.drafts.images, deps.drafts.files)
-    /**
-     * Persist the submitted line under the given session identity. The
-     * sessionId is a PARAMETER, resolved at the CALL SITE — the
-     * deferred-start gate (history-persist.ts): an agent-facing
-     * submission passes the FINAL session id AFTER the session exists
-     * (the first prompt of a deferred start creates the session; a row
-     * written before creation would carry no sessionId and vanish from
-     * the Ctrl+R `Current session` scope). Sessionless submissions pass
-     * undefined and stay visible in `Current directory` / `All
-     * directories`. The trim/dedupe and the cwd/file resolution are the
-     * input-history owner's write policy.
-     */
-    const persistHistory = (sessionId: string | undefined): void => {
-      deps.history?.persist({
-        text,
-        sessionId,
-        hasAttachments: historyHasAttachments,
-        timestamp: historyTs,
-        ...(scopeToken === undefined ? {} : { scopeToken }),
-      })
-    }
     // `!` runs the command on the Host and submits the completed
     // command+output to the session (kimi parity); `!!` runs on the Host
     // with the SAME execution locality but zero Session/model write (pi's
     // excluded-from-context escape hatch). `!!` is Session-EXCLUDED, never
     // sessionless (shell amendment M3-4 PR3): with no current Session the
     // gesture ensures one first and executes in that Session's Host
-    // workspace, persisting the history row under that Session identity.
+    // workspace.
     if (text.startsWith('!')) {
       // The shell family owns its own draft lifecycle (cards / restore /
       // legacy clear): a hold opened for this gesture settles here. The
@@ -2563,8 +2086,8 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
       settleHoldForLegacyRoute()
       // PR3-B B2 (§4 B2-5): the TSP renderer presents no shell cards, so a
       // `!`/`!!` line is refused HERE — the ORIGINAL shell-branch admission,
-      // before any persistHistory / ensureSession / acceptLocalSubmitAck /
-      // shell.run. No Host process, no history row, no Session is created;
+      // before any ensureSession / acceptLocalSubmitAck / shell.run. No Host
+      // process, no Session is created;
       // the submitted text is merged back into the live composer so the user
       // can edit it. PiTui (supportsLocalShellCards = true) is unchanged.
       if (!deps.supportsLocalShellCards) {
@@ -2584,7 +2107,6 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
       }
       if (shellCommandOf(text) === '') {
         // A bare `!`/`!!` (no command) is a no-op — sessionless.
-        persistHistory(undefined)
         return
       }
       // A composition without a supported Host shell (for example Windows
@@ -2637,10 +2159,7 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
         deps.app().notify('the session changed before running the shell command — try again', 'error')
       }
       // An owned workflow: the session creation failure restores the draft
-      // (failSubmission) — runOwned (AGENTS.md), never a bare void. The
-      // history row is written AFTER the session exists (the
-      // deferred-start gate), so a `!`/`!!` line that creates the session
-      // carries its id.
+      // (failSubmission) — runOwned (AGENTS.md), never a bare void.
       runOwned('user shell', async () => {
         if (shellActivation !== undefined) {
           const settled = await shellActivation.promise
@@ -2671,7 +2190,6 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
             }
             return
           }
-          persistHistory(settled.scope.sessionId)
           deps.shell.run(text, shellAckToken, endShellWrite, shellPlacement)
           return
         }
@@ -2689,7 +2207,6 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
           settleStaleShell()
           return
         }
-        persistHistory(submittedShellAgent?.session.id ?? deps.liveAgent()?.session.id)
         deps.shell.run(text, shellAckToken, endShellWrite, shellPlacement)
       }, {
         diag: deps.diag,
@@ -2899,7 +2416,7 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
       // disposition (restored/suppressed/consumed) is the command outcome's
       // own contract — the hold never applies.
       settleHoldForLegacyRoute()
-      dispatchViaSession(text, persistHistory, delivery)
+      dispatchViaSession(text, delivery)
       return
     }
     // 2. CLIENT-OWNED command contribution: its behavior lives entirely on
@@ -2934,13 +2451,13 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
       // the hold cannot survive there, so it settles as a command here.)
       settleHoldForLegacyRoute()
       if (contribution.sessionless) {
-        runLocalCommand(parsed, text, persistHistory, delivery, undefined)
+        runLocalCommand(parsed, text, delivery)
         return
       }
       if (deps.liveAgent() !== undefined
         && deps.session.isFirstActivationPending?.() !== true
         && deps.session.isFirstOwnerDegraded?.() !== true) {
-        runLocalCommand(parsed, text, persistHistory, delivery, deps.liveAgent()?.session.id)
+        runLocalCommand(parsed, text, delivery)
         return
       }
       // The captured contribution is a PROVISIONAL authority: it is bound
@@ -2968,7 +2485,6 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
           return releasePin
         },
         run: async () => {
-          let resolvedSessionId: string | undefined
           if (contributionActivation !== undefined) {
             const settled = await contributionActivation.promise
             if (deps.isCleanedUp()) return
@@ -2991,11 +2507,9 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
               }
               return
             }
-            resolvedSessionId = settled.scope.sessionId
           } else {
             await deps.session.ensureSession()
             if (deps.isCleanedUp() || deps.liveAgent() === undefined) return
-            resolvedSessionId = deps.liveAgent()?.session.id
           }
           // AUTHORITY RE-CHECK after the session exists (§1C-8): the
           // deferred start commits a session whose scoped catalog the
@@ -3007,7 +2521,7 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
           // existed, so it is a queue-mode submission: `dispatchViaSession`
           // delivers the line itself.
           if (deps.command.hostCatalogResolves(parsed.name) || deps.command.isSkillWrapperName(parsed.name) === true) {
-            dispatchViaSession(text, persistHistory, delivery)
+            dispatchViaSession(text, delivery)
             return
           }
           // IDENTITY + GENERATION FENCE: the client handler runs only while
@@ -3028,7 +2542,7 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
               : `/${parsed.name} is no longer available — the draft was restored, submit it again`, 'error')
             return
           }
-          runLocalCommand(parsed, text, persistHistory, delivery, resolvedSessionId)
+          runLocalCommand(parsed, text, delivery)
         },
         // PR3-B §7.3 (round 10 F1): same async-restore class as the Host
         // command flow above; the lifetime fence precedes it (round 11).
@@ -3047,11 +2561,9 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
       })
       return
     }
-    // 3. A recognized TUI-owned sessionless command: its history row is
-    // sessionless — it must NEVER appear in Current session, whether or not
-    // a session exists. Without a live agent it runs locally (and creates
-    // none); with a live agent it dispatches through the session's command
-    // service, but the persist closure still supplies undefined.
+    // 3. A recognized TUI-owned sessionless command. Without a live agent it
+    // runs locally (and creates none); with a live agent it dispatches
+    // through the session path.
     // §1C-7: the sessionless LOCAL route (see `isSessionless`: the TUI
     // client-command family, LIVE-registry-derived, intersected with the
     // sessionless name set). Its delivery stays `queue`, so falling through can
@@ -3070,7 +2582,7 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
         && parsed.name !== 'rewind'
       if (firstActivationPending
         && (IMMEDIATE_SESSIONLESS_COMMANDS.has(parsed.name) || bypassNavOnActivation)) {
-        runLocalCommand(parsed, text, persistHistory, delivery, undefined)
+        runLocalCommand(parsed, text, delivery)
         return
       }
       // Global / Client-local sessionless commands (e.g. /keybindings,
@@ -3084,7 +2596,7 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
         || parsed.name === 'fork'
         || parsed.name === 'rewind'
       if (firstActivationPending && !sessionDependentOnActivation) {
-        runLocalCommand(parsed, text, persistHistory, delivery, undefined)
+        runLocalCommand(parsed, text, delivery)
         return
       }
       if (firstActivationPending && sessionDependentOnActivation) {
@@ -3098,7 +2610,7 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
                 deps.app().notify(`/${parsed.name} was cancelled because the session changed — try again`, 'error')
                 return
               }
-              dispatchViaSession(text, () => persistHistory(undefined), delivery)
+              dispatchViaSession(text, delivery)
               return
             }
             if (settled.kind === 'superseded') {
@@ -3122,7 +2634,7 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
             const modelSessionlessFallback = settled.kind === 'refused' && parsed.name === 'model'
             const presetSessionlessFallback = parsed.name === 'preset'
             if (deps.liveAgent() === undefined && (modelSessionlessFallback || presetSessionlessFallback)) {
-              runLocalCommand(parsed, text, persistHistory, delivery, undefined)
+              runLocalCommand(parsed, text, delivery)
               return
             }
             deps.app().notify(settled.message, 'error')
@@ -3135,9 +2647,9 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
       }
       const routeSessionless = (): void => {
         if (deps.liveAgent() === undefined) {
-          runLocalCommand(parsed, text, persistHistory, delivery, undefined)
+          runLocalCommand(parsed, text, delivery)
         } else {
-          dispatchViaSession(text, () => persistHistory(undefined), delivery)
+          dispatchViaSession(text, delivery)
         }
       }
       if (deps.liveAgent() === undefined
@@ -3172,9 +2684,7 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
       // the skill's own slash name — the raw `/skill <name>` form would
       // never match, review finding 2), steers it with this delivery, and
       // injects the body when the host's pre-step listener does not.
-      // Image placeholders ride the line untouched; the history row is
-      // written by the dispatch AFTER the session exists (the
-      // deferred-start gate), with the FINAL session id.
+      // Image placeholders ride the line untouched.
       // §1C-5 (whole-PR F2): the skill-delivery route consumes the semantic
       // family, never the raw predicate alone. A genuine Host name that does
       // NOT claim this argued line is an ORDINARY submission, so it takes the
@@ -3182,13 +2692,13 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
       const skillLine = deps.command.isSkillInvocation(parsed, text)
         && (parsed === undefined || deps.command.hostCatalogResolves(parsed.name) === false)
       if (skillLine) {
-        dispatchViaSession(text, persistHistory, delivery, holdOf(openedHold))
+        dispatchViaSession(text, delivery, holdOf(openedHold))
         return
       }
-      steerNow(text, true, persistHistory, holdOf(openedHold))
+      steerNow(text, true, holdOf(openedHold))
       return
     }
-    dispatchViaSession(text, persistHistory, delivery, holdOf(openedHold))
+    dispatchViaSession(text, delivery, holdOf(openedHold))
   }
 
   const dequeue = (): void => {
@@ -3213,7 +2723,6 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
             .map(item => ({
               id: item.id,
               content: item.content,
-              ...(item.rpcId === undefined ? {} : { rpcId: item.rpcId }),
             }))
         },
         isTransitionPending: () => deps.ownership.transitionPending(),
@@ -3238,7 +2747,6 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
           else deps.drafts.files.remove(id)
         },
         pinRecalledDrafts: (text) => pinDraftAttachments(text, deps.drafts.images, deps.drafts.files),
-        dismissLocalSubmission: (rpcId) => settleLocalSubmission(rpcId),
         readDraft: () => deps.app().getDraft(),
         writeDraft: (text) => deps.app().setDraft(text),
         notify: (message, kind) => deps.app().notify(message, kind),
@@ -3249,8 +2757,8 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
     }
 
 
-  const submit = (text: string, request: ComposerSubmitRequest = 'enter', scopeToken?: number): void =>
-    dispatchUserInput(text, request, scopeToken)
+  const submit = (text: string, request: ComposerSubmitRequest = 'enter'): void =>
+    dispatchUserInput(text, request)
 
   /**
    * PR2: the renderers' SYNCHRONOUS submit admission. The caller (PiTui's
@@ -3278,10 +2786,9 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
   const beginComposerSubmission = (
     text: string,
     request: ComposerSubmitRequest | 'steer' = 'enter',
-    scopeToken?: number,
   ): 'held' | 'legacy' | 'refused' => {
     // A live attempt owns the composer: a second submit gesture is refused
-    // (no re-dispatch, no history, no echo). This is the single-flight gate
+    // (no re-dispatch, no second request). This is the single-flight gate
     // of the live editor — the queue itself is untouched.
     if (deps.isCleanedUp()) return 'refused'
     if (composerHoldActive()) return 'refused'
@@ -3346,10 +2853,10 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
       // through the draft-steer path (the queue sweep occurrences never
       // settle the composer). The draft stays; the renderer already
       // consumed nothing.
-      steerNow(text, false, makeSteerPersist(text), holdOf(hold))
+      steerNow(text, false, holdOf(hold))
       return 'held'
     }
-    dispatchUserInput(text, request, scopeToken, hold)
+    dispatchUserInput(text, request, hold)
     // A route inside the dispatch may have consumed the line through its own
     // contract and settled the hold already (command fallbacks, refusals);
     // a still-sending hold is the expected ordinary-prompt outcome.
@@ -3368,14 +2875,12 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
       deps.app().notify(PASTE_PENDING_NOTICE, 'info')
       return
     }
-    const persist = makeSteerPersist(text)
     // The editor is cleared ONLY when the caller asks this owner to consume the
-    // draft — and only AFTER the persist facts are snapshotted (timestamp +
-    // attachment state), which is the order the steered-history row relies on.
-    // TuiApp's own Ctrl+S path already cleared and notified before `onSteer`, so
-    // clearing again there would only add a second editor revision/render.
+    // draft. TuiApp's own Ctrl+S path already cleared and notified before
+    // `onSteer`, so clearing again there would only add a second editor
+    // revision/render.
     if (options?.consumeDraft === true) deps.app().setDraft('')
-    steerNow(text, false, persist)
+    steerNow(text, false)
   }
   /** Abort the local shell + interrupt the live Agent (Esc / cancel-activity). */
   const abortLocalShell = (): void => deps.shell.interrupt()
@@ -3389,10 +2894,12 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
    *  `SessionFace.prompt()` owns that request field. `async` keeps the declared
    *  Promise contract for the sampling throw (a refusal is a rejection, never a
    *  synchronous throw from a Promise-returning entry). */
-  const prepareMessage = async (text: string, requestId: string): Promise<unknown> =>
-    deps.prepareTransport !== undefined
-      ? deps.prepareTransport(text, requestId)
-      : prepareUserMessage(text, deps.drafts.images, submitDeps, { requestId, clientTimeZone: clientTimeZone() })
+  const prepareMessage = async (text: string, requestId: string): Promise<unknown> => {
+    if (deps.prepareTransport === undefined) {
+      throw new Error('submission controller requires prepareTransport')
+    }
+    return deps.prepareTransport(text, requestId)
+  }
 
   return {
     submit,
@@ -3414,7 +2921,6 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
     settleLocalSubmitAck: (reason, options) => settleLocalSubmitAck(reason, options),
     resetSubmitLatency: () => submitLatencyTracker.reset(),
     clearPending: () => {
-      pendingSubmissions.clear()
       // A session SWITCH retires a live hold whose pinned owner was genuinely
       // replaced (its attempt can only settle its own resources from here on).
       // The FIRST prompt's deferred-start publication ADOPTS the hold instead:
@@ -3426,13 +2932,9 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
       }
     },
     markLatency: (sessionId, phase) => { submitLatencyTracker.mark(sessionId, phase) },
-    observeDurable: (rpcId) => pendingSubmissions.observeDurable(rpcId),
     snapshotEchoes: (sessionId) => submissionPresentation.snapshot(sessionId),
-    prepareDeps: () => submitDeps,
-    beginLocalSubmission: ({ requestId, text, mode, running, sessionId, generation, ackToken }) =>
-      installLocalEcho(requestId, text, submissionPlacement(mode, running), sessionId, generation, ackToken),
-    settleLocalSubmission: (requestId) => settleLocalSubmission(requestId),
-    observeDirectHostEvent: (event, sessionId) => observeDirectHostEvent(event, sessionId),
+    prepareSubmissionFeedback: ({ running, ackToken }) => prepareSubmissionFeedback(running, ackToken),
+    settleLocalSubmission: () => settleLocalSubmission(),
     markDispatch: (sessionId) => { submitLatencyTracker.mark(sessionId, 'dispatch') },
     prepareMessage,
     hasUnsettledClientWrite: () => unsettledClientWrites > 0 || deps.submissionRuntime.hasUnsettledClientWrite(),

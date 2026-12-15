@@ -270,7 +270,7 @@ interactive TTY, and operates on the official `profileContext` Profile alone: th
 and the current terminal state never select, block or redirect a management
 command. A management command publishes one typed intent to the same
 `tuiDaemonStartup` service and the same launcher row; it resolves no Client
-artifact, opens no Direct/Remote TUI, creates no Session/Agent/Writer and starts
+artifact, opens no TUI, creates no Session/Agent/Writer and starts
 no Host unless `start`/`restart` asks for one. `status`, `start`, `stop`,
 `restart` and `logs` are supported on Linux, macOS and Windows. Linux attributes
 OS supervision through the verified systemd user unit; macOS attributes it
@@ -651,7 +651,7 @@ inputs, and the native adapter verifies its own registration result.
 `dsh --profile pi-tui web status|enable|disable|url|open` is the ONE headless
 Web control grammar. It is nested under the same command, needs no interactive
 TTY, publishes one typed `web-control` intent to the same launcher row, and
-never resolves a Client artifact, opens a Direct/Remote TUI, creates a
+never resolves a Client artifact, opens a TUI, creates a
 Session/Agent/Writer, replaces a Host or starts a Host. `web` and `web --help`
 are pure help and publish no service. The verbs are supported on Linux, macOS
 and Windows; `--session`, `--continue` and `--preset` are refused before any
@@ -680,7 +680,7 @@ state authority and the only mutation writer.
 `dsh --profile pi-tui acp status|enable|disable` is the ONE headless ACP
 management grammar. The three verbs are nested under the existing `acp`
 command, need no interactive TTY, publish one typed `acp-control` intent to the
-same launcher row, and never resolve a Client artifact, open a Direct/Remote
+same launcher row, and never resolve a Client artifact, open a
 TUI, create a Session/Agent/Writer, spawn the ACP stdio adapter, install or
 start/stop a Host, or enable a Profile `autoStart`. `acp stdio` remains the
 machine protocol bridge and the management verbs never write human text into

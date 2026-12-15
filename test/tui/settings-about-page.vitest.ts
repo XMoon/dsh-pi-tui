@@ -44,7 +44,7 @@ function openPanel(
   const columns = options.columns ?? 120
   const rows = options.rows ?? 40
   const controller = new AboutStatusController({
-    backendKind: 'direct',
+    backendKind: 'remote',
     captureLiveSessionScope: () => undefined,
     isSessionScopeCurrent: () => false,
     currentSessionStats: async () => { throw new Error('sessionless About must not read stats') },

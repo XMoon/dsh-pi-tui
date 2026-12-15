@@ -31,10 +31,10 @@
 
 import { accessSync, constants, statSync } from 'node:fs'
 import {
-  DirectHostDiscoveryDriver,
+  HostDiscoveryDriver,
   hostPathQueryEnvironment,
-} from '../direct/file-completion/host-discovery.ts'
-import { OfficialWorkspaceSearchPool } from '../direct/file-completion/official-workspace-search.ts'
+} from './file-completion/host-discovery.ts'
+import { OfficialWorkspaceSearchPool } from './file-completion/official-workspace-search.ts'
 import {
   isExplicitHostFileQuery,
   listPiTuiExplicitHostFileReferences,
@@ -42,10 +42,10 @@ import {
   type FileReferencesServiceLike,
   type LiveAgentLike,
   type WorkingDirectoryServiceLike,
-} from '../direct/host-file-augmentation-direct.ts'
+} from './host-file-augmentation.ts'
 import type { HostFileListResult } from '../host-file-port.ts'
 
-export type { FileReferencesServiceLike, LiveAgentLike, WorkingDirectoryServiceLike } from '../direct/host-file-augmentation-direct.ts'
+export type { FileReferencesServiceLike, LiveAgentLike, WorkingDirectoryServiceLike } from './host-file-augmentation.ts'
 
 /** The official Host `workspaceRegistry` subset this bridge consults: the ONLY
  *  Workspace identity/path authority (no local shadow registry). */
@@ -91,7 +91,7 @@ export interface PiTuiHostFileReferenceRuntime {
 export function createPiTuiHostFileReferenceRuntime(
   deps: PiTuiHostFileReferenceBridgeDeps,
 ): PiTuiHostFileReferenceRuntime {
-  const driver = new DirectHostDiscoveryDriver(deps.fdPath)
+  const driver = new HostDiscoveryDriver(deps.fdPath)
   const environment = hostPathQueryEnvironment()
   const workspaceSearch = new OfficialWorkspaceSearchPool()
   return {

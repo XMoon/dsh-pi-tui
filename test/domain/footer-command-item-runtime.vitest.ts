@@ -6,7 +6,7 @@ import { createFooterRuntime } from '../../src/tui/footer/runtime.ts'
 import { FooterCommandRunner } from '../../src/tui/footer/command-runner.ts'
 import { readKernelProcess, sameKernelProcess, type KernelProcessIdentity } from '../../src/runtime/native-process/identity.ts'
 import { activeFooterItemIds, customCommandConfigOf, effectiveCustomCommandRefreshMs, effectiveCustomCommandTimeoutMs, type FooterCustomCommandItemSettings } from '../../src/domain/footer/custom-items.ts'
-import { DirectConfigPort } from '../../src/runtime/direct/config-direct.ts'
+import { RemoteConfigPort } from '../../src/runtime/remote/config-remote.ts'
 import { createSettingsRuntime } from '../../src/app/surface/settings-runtime.ts'
 import type { FooterLayoutV1 } from '../../src/domain/footer/layout.ts'
 import { emptyStatusSnapshot } from '../../src/domain/status/types.ts'
@@ -242,9 +242,21 @@ for (const attack of [
     const command = item(attackId, `require('fs').writeFileSync(${JSON.stringify(marker)}, 'executed'); console.log('trusted-result')`)
     let user = attack.user(command)
     let merged = attack.merged(command)
-    const port = new DirectConfigPort({
-      get: () => ({ describe: () => [{ ns: 'pi-tui-preferences', value: merged, user }] }),
-    } as never, undefined, () => undefined)
+    const generation = { id: 1 }
+    const port = new RemoteConfigPort({
+      connection: { generation: { getSnapshot: () => generation, subscribe: () => () => {} } },
+      remote: {
+        $on: () => () => {},
+        settings: {
+          describe: async () => ({ ok: true, value: { writable: true, hasDocument: true, namespaces: [{ ns: 'pi-tui-preferences', value: merged, user }] } }),
+          mutate: async () => ({ ok: true, value: { revision: 1 } }),
+        },
+        llm: { listConfigurableProviders: async () => ({ ok: true, value: [] }) },
+        permissionPresets: { catalog: async () => ({ ok: true, value: { options: [] } }) },
+        agentPresets: { list: async () => ({ ok: true, value: { presets: [] } }) },
+      },
+    } as never)
+    await port.describe()
     const vt = new VirtualTerminal(100, 24)
     const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} })
     app.start()
@@ -268,15 +280,10 @@ for (const attack of [
     assert.equal(app.getFooterCommandItemValue(attackId), undefined)
     assert.equal(existsSync(marker), false)
 
-    // DirectFooterCommandTrust retains one descriptor for the current synchronous
-    // read pair and expires it in its queued microtask. A later committed settings
-    // change is a new read pair, not a second evaluation in the old stack.
-    await new Promise<void>(resolve => queueMicrotask(resolve))
-    // The same fixture must really execute through the production path once
-    // the user owns the activation; the fallback case exercises its own mode.
     assert.equal(existsSync(marker), false)
     user = { ...merged, footerCustomItems: [command], footerLayout: visible }
     merged = user
+    await port.describe()
     runtime.applyFooterSettings(merged)
     await vi.waitFor(() => assert.equal(app.getFooterCommandItemValue(attackId), 'trusted-result'), { timeout: 3000 })
     assert.equal(readFileSync(marker, 'utf8'), 'executed')

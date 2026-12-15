@@ -93,15 +93,15 @@ function resolveLauncher(home: string, env: NodeJS.ProcessEnv): Launcher {
   return launcher
 }
 
-/** The test-only overlay row: observe the REAL published startup values once. */
+/** The test-only overlay row: observe the REAL published daemon startup values once. */
 function probeModuleSource(): string {
   return [
     'export const name = "cli-launch-probe"',
-    'export const inject = ["tuiStartup", "appExit"]',
+    'export const inject = ["tuiDaemonStartup", "appExit"]',
     'export function apply(ctx) {',
-    '  const startup = ctx.get("tuiStartup")',
+    '  const startup = ctx.get("tuiDaemonStartup")',
+    '  startup.markCoordinatorMounted?.()',
     '  const values = {',
-    '    ...(startup.sessionId === undefined ? {} : { sessionId: startup.sessionId }),',
     '    ...(startup.sessionLaunch === undefined ? {} : { sessionLaunch: startup.sessionLaunch }),',
     '    ...(startup.presetId === undefined ? {} : { presetId: startup.presetId }),',
     '  }',
@@ -138,20 +138,29 @@ function probeRecord(output: string): unknown {
   return found
 }
 
-test('the real pinned dsh launcher forwards the Session grammar to tuiStartup', { timeout: 1_800_000 }, async (t) => {
+test('the real pinned dsh launcher forwards the Session grammar to tuiDaemonStartup', { timeout: 1_800_000 }, async (t) => {
   assert.ok(existsSync(join(ROOT, 'dist', 'index.mjs')),
     'the product lane must run after `pnpm build`: dist/index.mjs is the bundle the isolated profile loads')
 
   const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('dsh-cli-launcher-home-')
+  // The daemon interactive startup checks stdin/stdout TTY facts while this
+  // harness pipes stdout to capture the probe line. Preload TTY flags on the
+  // spawned child only.
+  const ttyPreloadPath = join(home, 'tty-preload.mjs')
+  writeFileSync(ttyPreloadPath, [
+    'Object.defineProperty(process.stdin, "isTTY", { value: true, configurable: true, enumerable: true })',
+    'Object.defineProperty(process.stdout, "isTTY", { value: true, configurable: true, enumerable: true })',
+    '',
+  ].join('\n'))
   const env: NodeJS.ProcessEnv = {
     ...process.env,
     DSH_HOME: home,
-    DSH_PI_TUI_BACKEND: 'direct',
     NO_COLOR: '1',
     FORCE_COLOR: '0',
     CI: '1',
   }
+  delete env.DSH_PI_TUI_BACKEND
   delete env.DSH_MODE
   delete env.DSH_PI_TUI_ROLE
   delete env.DSH_PI_TUI_HOST_ENTRY
@@ -179,15 +188,18 @@ test('the real pinned dsh launcher forwards the Session grammar to tuiStartup', 
     return { home: caseHome, env: caseEnv }
   }
 
-  // The probe overlay: an EXTRA patch row after the profile layer.
+  // The probe overlay: disable the real daemon launcher row so it never spawns
+  // a Host/Client, and insert the probe row that observes `tuiDaemonStartup`.
   const probePath = join(home, 'cli-launch-probe.mjs')
   writeFileSync(probePath, probeModuleSource())
   const patchPath = join(home, 'cli-launch-probe.yml')
   writeFileSync(patchPath, [
+    '- id: pi-tui-daemon-launcher',
+    '  disabled: true',
     '- insert:',
     '    - id: cli-launch-probe',
     `      name: ${JSON.stringify(pathToFileURL(probePath).href)}`,
-    '      inject: [tuiStartup, appExit]',
+    '      inject: [tuiDaemonStartup, appExit]',
     '',
   ].join('\n'))
 
@@ -195,9 +207,15 @@ test('the real pinned dsh launcher forwards the Session grammar to tuiStartup', 
     args: readonly string[],
     caseEnv: NodeJS.ProcessEnv,
   ): Promise<{ readonly status: number | null; readonly output: string }> => {
+    const existingNodeOptions = caseEnv.NODE_OPTIONS?.trim()
+    const importFlag = `--import=${pathToFileURL(ttyPreloadPath).href}`
+    const childEnv: NodeJS.ProcessEnv = {
+      ...caseEnv,
+      NODE_OPTIONS: existingNodeOptions ? `${existingNodeOptions} ${importFlag}` : importFlag,
+    }
     const child = spawn(launcher.command, [...launcher.prefix, '--profile', PROFILE, '--patch', patchPath, ...args], {
       cwd: ROOT,
-      env: caseEnv,
+      env: childEnv,
       stdio: ['ignore', 'pipe', 'pipe'],
     })
     let stdout = ''

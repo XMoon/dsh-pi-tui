@@ -145,12 +145,12 @@ export function historySearchView(input: TspHistorySearchViewInput): Node {
   }
 
   const pageButtons: Node[] = []
-  if (state.remote && (state.moreEnabled || state.moreLoading)) {
+  if (state.moreEnabled || state.moreLoading) {
     pageButtons.push(chromeButton(state.moreKey, HISTORY_SEARCH_ROLES.more, state.moreLabel,
       state.moreEnabled ? 'Load the next page of history' : 'Loading the next page of history',
       state.moreEnabled, () => onIntent({ kind: 'more', page: state.page, serial, revision, pageRevision })))
   }
-  if (state.remote && state.retryEnabled) {
+  if (state.retryEnabled) {
     pageButtons.push(chromeButton(state.retryKey, HISTORY_SEARCH_ROLES.retry, state.retryLabel,
       'Search this scope and query again',
       true, () => onIntent({ kind: 'retry', serial, revision, pageRevision })))

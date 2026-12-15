@@ -58,8 +58,8 @@ function recordingSurface(overrides: Partial<SubmissionRuntimeSurface>): {
     restoreStaleDraftIntoEditor: () => { calls.push("restoreStale"); return "merged-verbatim" },
     consumeDraftAttachments: () => { calls.push('consume') },
     markDispatch: () => { calls.push('dispatch') },
-    beginLocalSubmission: () => { calls.push('echo') },
-    settleLocalSubmission: () => { calls.push('settleLocal') },
+    prepareSubmissionFeedback: () => {},
+    settleLocalSubmission: () => { calls.push('refreshPending') },
     settleSubmitAck: (reason) => { calls.push(`ack:${reason}`) },
     notify: (message, kind) => { calls.push(`notify:${kind}:${message}`) },
     refuseByTransitionFence: () => { calls.push('fence') },
@@ -75,8 +75,7 @@ const SUBMISSION: PromptSubmission = {
   scope: SCOPE,
   requestId: 'request-1',
   ackToken: 7,
-  generation: 3,
-  echoInstalled: true,
+  feedbackPrepared: true,
 }
 
 test('a frozen transition refuses the prompt write, restores the draft and settles its ack', async () => {
@@ -91,7 +90,7 @@ test('a frozen transition refuses the prompt write, restores the draft and settl
   try {
     await runtime.submitPrompt({ ...SUBMISSION, scope })
     assert.deepEqual(calls, [
-      'settleLocal',
+      'refreshPending',
       'ack:submit refused by transition fence',
       'fence',
     ])
@@ -117,7 +116,7 @@ test('a stale scope refused at admission takes the distinct stale path and runs 
   // fake keeps the PiTui contract (merged-verbatim ⇒ the retry notice).
   assert.deepEqual(calls, [
     'restoreStale',
-    'settleLocal',
+    'refreshPending',
     'ack:submit stale',
     `notify:error:the session changed while sending — try again`,
   ], 'a stale capture takes the stale path — never the transition refusal')
@@ -146,7 +145,7 @@ test('the admitted prompt writer owns the settlement interval — a transition w
     prepareMessage: async () => undefined,
     prompt: () => { entered.resolve(); return promptGate },
     mergeDraftIntoEditor: () => { settlementFacts.push(fact('merge')); calls.push('merge'); return true },
-    settleLocalSubmission: () => { settlementFacts.push(fact('settleLocal')); calls.push('settleLocal') },
+    settleLocalSubmission: () => { settlementFacts.push(fact('refreshPending')); calls.push('refreshPending') },
     settleSubmitAck: (reason) => { settlementFacts.push(fact('ack')); calls.push(`ack:${reason}`) },
     notify: (message, kind) => { settlementFacts.push(fact('notify')); calls.push(`notify:${kind}:${message}`) },
   })
@@ -165,13 +164,13 @@ test('the admitted prompt writer owns the settlement interval — a transition w
   assert.deepEqual(calls, [
     'dispatch',
     'merge',
-    'settleLocal',
+    'refreshPending',
     'ack:session write rejected: session/writer-held',
     `notify:error:${SESSION_WRITER_HELD_GUIDANCE}`,
   ], 'the caller-side settlement completed before the writer released')
   assert.deepEqual(settlementFacts, [
     'merge|writers=1|transitionDone=false',
-    'settleLocal|writers=1|transitionDone=false',
+    'refreshPending|writers=1|transitionDone=false',
     'ack|writers=1|transitionDone=false',
     'notify|writers=1|transitionDone=false',
   ], 'every settlement step ran inside the held writer, before the waiting transition could run')
@@ -252,7 +251,7 @@ for (const outcome of ['indeterminate', 'rejected', 'throw', 'cancelled', 'commi
     assert.deepEqual(settled, ['accepted'])
     assert.equal(releases, 1)
     assert.deepEqual(calls, outcome === 'cancelled'
-      ? ['dispatch', 'consume', 'settleLocal']
+      ? ['dispatch', 'consume', 'refreshPending']
       : ['dispatch', 'consume'])
     if (outcome === 'committed') {
       // Durable event bridge owns successful completion, not the writer receipt.
@@ -316,7 +315,7 @@ test('unaccepted + indeterminate keeps the draft, notifies and settles with the 
   assert.deepEqual(settled, ['unknown'], 'no acceptance proof means the attempt settles unknown')
   assert.deepEqual(calls, [
     'dispatch',
-    'settleLocal',
+    'refreshPending',
     'notify:error:session write result is indeterminate — do not retry automatically',
   ], 'the unaccepted result keeps the draft/echo path and its explicit uncertainty notice')
   assert.deepEqual(ackSettles, [{
@@ -355,7 +354,7 @@ for (const scenario of ['frozen', 'replaced', 'current'] as const) {
       consumeDraftAttachments: () => { calls.push('consume') },
       draftHasAttachments: () => false,
       pinDraftAttachments: () => () => { calls.push('pinRelease') },
-      settleLocalSubmission: () => { calls.push('settleLocal') },
+      settleLocalSubmission: () => { calls.push('refreshPending') },
       settleSubmitAck: (reason: string) => { calls.push(`ack:${reason}`) },
       notifySubmissionFailure: () => { calls.push('notifyFailure') },
       isScopeCurrent: authority.isCurrent,
@@ -392,18 +391,18 @@ for (const scenario of ['frozen', 'replaced', 'current'] as const) {
     try {
       executeHostCommandSubmission(deps as unknown as HostCommandSubmissionDeps, {
         text: '/export', toggled: '/export', scope,
-        submitRequestId: 'request-command', submitAckToken: 9, generation: 1,
-        localEchoInstalled: false, wasAdvertisedAtSubmit: true, parsedName: 'export',
+        submitRequestId: 'request-command', submitAckToken: 9,
+        feedbackPrepared: false, wasAdvertisedAtSubmit: true, parsedName: 'export',
         submitTurn: { wait: Promise.resolve(), release: () => { calls.push('turnRelease'); completed.resolve() } },
         preparedCommandAttachments: { segments: [] },
       })
       await completed.promise
       if (scenario === 'frozen') {
-        assert.deepEqual(calls, ['pinRelease', 'turnRelease', 'fence', 'settleLocal', 'ack:submit refused by transition fence'])
+        assert.deepEqual(calls, ['pinRelease', 'turnRelease', 'fence', 'refreshPending', 'ack:submit refused by transition fence'])
       } else if (scenario === 'replaced') {
         assert.deepEqual(calls, ['dispatch', 'pinRelease', 'turnRelease'])
       } else {
-        assert.deepEqual(calls, ['dispatch', 'health-clear', 'settleLocal', 'ack:submit consumed by a command', 'pinRelease', 'turnRelease', 'consume', 'artifactSave'])
+        assert.deepEqual(calls, ['dispatch', 'health-clear', 'refreshPending', 'ack:submit consumed by a command', 'pinRelease', 'turnRelease', 'consume', 'artifactSave'])
       }
     } finally {
       held.resolve()
@@ -420,7 +419,6 @@ for (const scenario of ['rejected', 'replaced-dropped', 'same-owner-merged', 're
     const agent = { session: { id: 's1' }, status: 'running' }
     const captured = subject.capture()!
     const completed = Promise.withResolvers<void>()
-    let request: string | undefined
     const deps = {
       isDisposed: () => false,
       isViewing: () => false,
@@ -435,7 +433,7 @@ for (const scenario of ['rejected', 'replaced-dropped', 'same-owner-merged', 're
       mergeDraftIntoEditor: (text: string) => { calls.push(`merge:${text}`); return true },
       restoreStaleDraftIntoEditor: (text: string, origin: unknown, owner: string) => {
         assert.equal(origin, captured)
-        assert.equal(owner, request)
+        assert.ok(typeof owner === 'string' && owner.length > 0, 'the stale restore carries the originating request identity')
         assert.equal(subject.ownerReplaced(captured), scenario.startsWith('replaced'))
         calls.push(`stale:${text}`)
         // The real controller independently owns renderer retention policy.
@@ -443,12 +441,12 @@ for (const scenario of ['rejected', 'replaced-dropped', 'same-owner-merged', 're
       },
       notify: (message: string, kind: string) => { calls.push(`notify:${kind}:${message}`) },
       acceptSubmitAck: () => 7,
-      settleLocalSubmission: (id: string) => { assert.equal(id, request); calls.push('settleLocal') },
+      settleLocalSubmission: () => { calls.push('refreshPending') },
       settleSubmitAck: (reason: string, options: { token: number; terminal: boolean }) => {
         assert.deepEqual(options, { token: 7, terminal: true })
         calls.push(`ack:${reason}`)
       },
-      beginLocalSteerEcho: (echo: { requestId: string }) => { request = echo.requestId },
+      prepareSubmissionFeedback: () => {},
       takeSubmitTurn: () => ({ wait: Promise.resolve(), release: () => { completed.resolve() } }),
       pinDraftAttachments: () => () => {},
       ensureSession: async () => {},
@@ -483,7 +481,7 @@ for (const scenario of ['rejected', 'replaced-dropped', 'same-owner-merged', 're
       assert.ok(!calls.some(call => call.startsWith('merge:') || call.includes('try again') || call === 'queue' || call === 'consume'))
     } else {
       assert.deepEqual(calls, [
-        'stale:held draft', 'settleLocal', 'ack:steer stale',
+        'stale:held draft', 'refreshPending', 'ack:steer stale',
         scenario === 'replaced-dropped'
           ? 'notify:error:the session changed while sending — the draft was cleared by the switch'
           : 'notify:error:the session changed while sending — try again',

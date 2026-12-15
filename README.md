@@ -7,7 +7,7 @@
 
 **面向 DeepSeek Harness 的终端交互界面，支持独立后台运行、多客户端共享会话及程序化接入。**
 
-Linux、macOS 和 Windows 在未显式选择后端时默认使用 **Daemon**：独立的本地 Host 管理 Session、Agent 和后台工作，终端 Client 可以随时断开并重新连接。多个 TUI、官方 Web、本地 ACP 及 Native Client 可接入同一 Host。
+`dsh-pi-tui` 在 Linux、macOS 和 Windows 上运行于 **Daemon** 模式：独立的本地 Host 管理 Session、Agent 和后台工作，终端 Client 可以随时断开并重新连接。多个 TUI、官方 Web、本地 ACP 及 Native Client 可接入同一 Host。Direct 运行模式已移除。
 
 Agent Loop、模型、工具、持久化、权限和并发写入权威都属于 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)；`dsh-pi-tui` 是第三方前端，而不是另一套 Agent Runtime。
 
@@ -98,7 +98,7 @@ Native 业务命令接入同一用户已运行的本地 Daemon Host，与 TUI �
 - **Session Browser 与 Workspace**：`/sessions` 支持 Workspace / Tree / Flat 视图、Activity / Updated 排序、归档筛选、Pin/Unpin、重命名和 Fork。按 `F2` 查看详情，`Space` 阅读已提交 Transcript，无需切换会话；选中已注册 Workspace 后按 `F3` 重命名、调整顺序或移除注册（不删除目录、文件或 Session）。支持 `/new`、`/resume`、`/fork`、`/rewind`、`--session` 和 `--continue`。Daemon 自动新建可复用符合条件且未被其他 TUI 占用的空白会话；显式恢复仍可有意共享。
 - **Team / Subagent / Job**：`/model` 可控制 Root Agent Team；`/tasks` 显示 Work/Team、嵌套 Subagent 和 Job。Subagent 默认展开，已完成的 Job 历史可以按需展开。
 - **Preset**：裸 `/preset` 打开两页 Catalog + Details——搜索、Built-in/Custom 分组与状态标记，阅读与打开详情不会写入；只有底部的 `Use next` / `Use session` 和 `Set default` 显式动作才会应用预设或保存新会话默认值。`/preset status`、`/preset default [<id>]` 与 `/preset <id>` 保留。
-- **输入与终端操作**：`@file` 补全、图片/普通文件附件、`Ctrl+V` 图片粘贴、`!` 和 `!!` Shell、外部编辑器和可编辑的 Footer。Windows Direct 与 Daemon 下 `!`/`!!` 均在 Host 使用官方 PowerShell；sandbox 使用 DSH ACL 后端（partial enforcement），Windows 没有原生命令/变量/git 补全（普通路径补全保留）。
+- **输入与终端操作**：`@file` 补全、图片/普通文件附件、`Ctrl+V` 图片粘贴、`!` 和 `!!` Shell、外部编辑器和可编辑的 Footer。Windows 下 `!`/`!!` 在 Host 使用官方 PowerShell；sandbox 使用 DSH ACL 后端（partial enforcement），Windows 没有原生命令/变量/git 补全（普通路径补全保留）。
 - **阅读与搜索**：`/display` 切换 Full / Focus / Compact（未配置时默认 Compact，已有显式偏好不变）；Transcript View / Full 搜索、卡片折叠、`Ctrl+R` 历史输入搜索。Daemon 使用 Host 历史，支持跨 Client 搜索、增量结果及自动分页；上下方向键召回当前 Session 的输入，未使用的空白 Session 可临时借用同目录历史。
 - **Settings / 插件**：统一自适应 Settings 布局、分组配置编辑、Web Search / Fetch 与 MCP 工作台、Computer Use 应用管理、Provider 登录和凭据、审批、Plugin Manager、动态 Extension Settings 及 Client-local `./tui` 扩展加载。
 - **图像与交付**：受终端能力约束的图片、静态 SVG、图表、`/view-image`、`/deliverables`、`/export`；支持 Kitty、SIXEL 和受支持的 iTerm2 图像路径。
@@ -124,7 +124,7 @@ Native 业务命令接入同一用户已运行的本地 Daemon Host，与 TUI �
 
 ## Daemon 管理
 
-使用默认 Daemon 模式时，执行 `dsh --profile pi-tui` 即可启动或接入 Host，不需要安装系统服务。符合条件的冷启动提供运行模式选择及可选服务设置，Later 不保存决定；已有显式 Direct 配置的用户会获得迁移提醒。相关选择可在 `/settings → Host → Backend` 管理。
+使用 Daemon 模式时，执行 `dsh --profile pi-tui` 即可启动或接入 Host，不需要安装系统服务；`DSH_PI_TUI_BACKEND=direct` 会在启动前明确报错，已有 Profile 中的 `tui-startup.backend: direct` 会被忽略。可选 OS 服务设置入口位于 `/settings → Host → Daemon setup`。
 
 离开 Daemon TUI 的普通 `/exit`（或 `/quit`）只断开 Client，**不等于停止 Host**。当前 Session 正在工作时会出现明确的退出选择；如果你选择继续运行并断开，Host 工作仍由 Host 管理。管理命令只影响指定 Profile：
 
@@ -191,25 +191,11 @@ Web 与 ACP 管理命令不会自动启动 Host。TUI 的 `/web` 和 `/acp` 设�
 
 在 [Herdr](https://github.com/herdrdev/herdr) Pane 中运行时，TUI 可以上报 Agent 工作状态；对有持久 Session ID 的场景可提供经 Profile 约束的恢复命令，实际能力取决于 Herdr 客户端。
 
-支持 [OSC 7577 Program Resume Protocol v0.5](https://www.superlogical.com/rex/docs/build/program-resume) 的终端（如 Rex）会在注入 `OSC7577_TOKEN` 时收到已提交主 Session 的精确恢复命令。Direct 与 Daemon 均支持；兼容的 Client 重载保留记录，正常人工退出时撤销。信号、终端丢失、崩溃与 HMR 不撤销记录。Rex 0.1.0-preview.25 已验证记录接收及 Direct 命令手动重放；自动重启恢复、跨 Server 重启持久化及信任规则自动执行尚未验证。
+支持 [OSC 7577 Program Resume Protocol v0.5](https://www.superlogical.com/rex/docs/build/program-resume) 的终端（如 Rex）会在注入 `OSC7577_TOKEN` 时收到已提交主 Session 的精确恢复命令。兼容的 Client 重载保留记录，正常人工退出时撤销。信号、终端丢失、崩溃与 HMR 不撤销记录。Rex 0.1.0-preview.25 已验证记录接收；Direct 模式下的命令手动重放是退役前的历史验证。自动重启恢复、跨 Server 重启持久化及信任规则自动执行尚未验证。
 
-## Direct 兼容模式与平台说明
+## 平台说明
 
-Direct 仍可通过 `/settings → Host → Backend` 或环境变量显式选择，其他平台仍默认 Direct。Direct 计划退休，可能在下一版本移除，但不是移除承诺。
-
-~~~sh
-DSH_PI_TUI_BACKEND=direct dsh --profile pi-tui
-~~~
-
-PowerShell：
-
-~~~powershell
-$env:DSH_PI_TUI_BACKEND='direct'; dsh --profile pi-tui
-~~~
-
-环境变量优先于 Profile 设置、不写回设置。POSIX 命令前缀仅作用于该次调用；PowerShell 赋值在当前 shell 中持续有效，执行 `Remove-Item Env:DSH_PI_TUI_BACKEND` 或关闭 shell 可恢复 Profile 设置或默认选择。切换后端仅在下次冷启动生效，不会自动迁移或停止 Host。如果 Session 仍由 Host 持有，按现有 Writer 与 Host 管理规则安全释放，不强制抢占。
-
-Windows Daemon 适用于普通用户及本地固定 NTFS Profile；交互式 TUI 需要真实终端。详细平台范围见 [Daemon 指南](docs/guides/daemon.md)。
+Daemon 是 Linux、macOS 和 Windows 上的唯一运行模式；不支持的平台或无交互 TTY 启动会明确失败，不会回退到 Direct。`DSH_PI_TUI_BACKEND=direct` 已退休并在启动前报错。Windows Daemon 适用于普通用户及本地固定 NTFS Profile；交互式 TUI 需要真实终端。详细平台范围见 [Daemon 指南](docs/guides/daemon.md)。
 
 ## 设置、扩展与开发
 

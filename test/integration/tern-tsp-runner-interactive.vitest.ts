@@ -5,8 +5,8 @@
  * → `startRunner`) with the TSP opt-in over the scripted pane (see
  * `test/support/tsp-runner-harness.ts`): the shipped SDK connect,
  * `productionTspConnector`, `selectRendererMount`, `SurfaceRuntime`, the real
- * `SubmissionController` and the Direct Host stand-in services all execute for
- * real. Only the tty boundary and the Host stand-in services are simulated —
+ * `SubmissionController` and the Remote application runtime execute for
+ * real. Only the tty boundary and fixture dependencies are simulated —
  * no hand-built business state, and no assertion is allowed to be satisfied by
  * a frame that predates the business action it claims to prove (the B2 review's
  * F5).
@@ -80,6 +80,7 @@ test('`/quit` exits through the registered alias (the true catalog claim)', asyn
   let exited = false
   const owned = await ownTspBoot({ life, home, logFile, appExit: () => { exited = true } })
   try {
+    await waitUntil('the initial composer', () => latestComposerText(owned.pane) === '')
     // /quit is /exit's canonical registered alias: the gate must let it through
     // and the REAL registry must resolve it to the exit orchestration.
     owned.pane.input.type('/quit')
@@ -93,23 +94,15 @@ test('`/quit` exits through the registered alias (the true catalog claim)', asyn
   }
 })
 
-// ── The local user-shell refusal (no Host process, no session, no history) ──
+// ── The user-shell refusal before Session creation ──
 
 for (const line of ['!echo hi', '!!echo hi']) {
-  test(`\`${line}\` is refused before any Host shell run or Session`, async (t) => {
+  test(`\`${line}\` is refused with draft restored and no Session`, async (t) => {
     const { testLifecycle } = await import('../support/temp-lifecycle.ts')
     const life = testLifecycle({ after: t.onTestFinished })
     const home = life.tempDir('pr3b-tsp-interactive-')
     const logFile = join(home, 'diag.log')
-    // A recorder shell executor: the refusal must reach it ZERO times.
-    const shellRuns: string[] = []
-    const shell = {
-      execute: async (request: { command: string }) => {
-        shellRuns.push(request.command)
-        return { kind: 'unavailable', reason: new Error('the recorder shell never executes') }
-      },
-    }
-    const owned = await ownTspBoot({ life, home, logFile, shell })
+    const owned = await ownTspBoot({ life, home, logFile })
     try {
       await waitUntil('the initial composer', () => latestComposerText(owned.pane) === '')
       owned.pane.input.type(line)
@@ -117,7 +110,6 @@ for (const line of ['!echo hi', '!!echo hi']) {
       owned.pane.input.type('\r')
       await waitUntil('the shell refusal', () =>
         owned.pane.output.text().includes('User-shell UI is not available in TSP'))
-      assert.deepEqual(shellRuns, [], 'the Host shell executor was never reached')
       assert.equal(owned.harness.createdSessions.length, 0,
         'the refusal created no Session (it sits before ensureSession)')
       assert.equal(latestComposerText(owned.pane), line,
@@ -136,8 +128,9 @@ test('an unregistered slash line reaches the ordinary committed application subm
   const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('pr3b-tsp-interactive-')
   const logFile = join(home, 'diag.log')
-  // Let the Direct writer COMMIT the prompt (the harness default degrades it
-  // to `session/agent-busy`, which is the mode the shell-card suites need).
+  // Let the Remote writer COMMIT the prompt (the harness default supplies a
+  // serializer that degrades it to `session/agent-busy`, which is the mode the
+  // shell-card suites need).
   const owned = await ownTspBoot({ life, home, logFile, acceptPrompts: true })
   try {
     await waitUntil('the initial composer', () => latestComposerText(owned.pane) === '')
@@ -159,11 +152,11 @@ test('an unregistered slash line reaches the ordinary committed application subm
       () => owned.harness.createdSessions.length >= 1, 15_000)
     assert.ok(owned.harness.createdSessions.length >= 1,
       'the Enter gesture drove the existing submission path (ensureSession ran)')
-    // The COMMITTED write: the Direct SessionWriter delivered the prompt to the
-    // live Agent, which appended the official `user/message` occurrence to the
-    // session — exactly one, carrying the typed text. (The writer would degrade
-    // every prompt to `session/agent-busy` if the agent could not accept it, so
-    // this is the positive proof that the TSP Enter reaches the backend writer.)
+    // The COMMITTED write: the Remote SessionWriter delivered the prompt to the
+    // live Host Agent, which appended the official `user/message` occurrence to
+    // the session — exactly one, carrying the typed text. (The default harness
+    // serializer would degrade every prompt to `session/agent-busy`, so this is
+    // the positive proof that the TSP Enter reaches the Remote Host writer.)
     await waitUntil('the committed prompt occurrence', () => {
       const session = owned.harness.createdSessions[0]
       if (session === undefined) return false
@@ -171,7 +164,10 @@ test('an unregistered slash line reaches the ordinary committed application subm
         (event as { type?: string }).type === 'user/message')
     }, 15_000)
     const delivered = owned.harness.createdSessions[0]!.snapshotEvents()
-      .filter(event => (event as { type?: string }).type === 'user/message')
+      .filter(event => {
+        const record = event as { type?: string; data?: { source?: { kind?: string } } }
+        return record.type === 'user/message' && record.data?.source?.kind === 'user'
+      })
     assert.equal(owned.harness.createdSessions.length, 1)
     assert.ok(!owned.pane.output.text().includes('not available in TSP'))
     assert.equal(delivered.length, 1, 'exactly ONE prompt occurrence was committed (no double-send)')
@@ -185,29 +181,21 @@ test('an unregistered slash line reaches the ordinary committed application subm
 
 // ── The startup window: a held Enter must NOT bypass the refusals ───────────
 
-test('a `!` HELD with the SDK handshake is refused too — no shell/session side effects at the bind', async (t) => {
+test('a `!` held with the SDK handshake is refused without creating a Session', async (t) => {
   const { testLifecycle } = await import('../support/temp-lifecycle.ts')
   const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('pr3b-tsp-interactive-')
   const logFile = join(home, 'diag.log')
-  const shellRuns: string[] = []
-  const shell = {
-    execute: async (request: { command: string }) => {
-      shellRuns.push(request.command)
-      return { kind: 'unavailable', reason: new Error('the recorder shell never executes') }
-    },
-  }
   // The keys arrive in the SAME chunk as the hello reply: the renderer holds
   // them until the application binding, and the binding must already know this
   // is the TSP renderer (the B2 review's F2 ordering defect).
   const owned = await ownTspBoot({
-    life, home, logFile, shell,
+    life, home, logFile,
     beforeMount: pane => { pane.queueWithHandshake('!echo held\r') },
   })
   try {
     await waitUntil('the held shell refusal', () =>
       owned.pane.output.text().includes('User-shell UI is not available in TSP'), 15_000)
-    assert.deepEqual(shellRuns, [], 'the held `!` never reached the Host shell executor')
     assert.equal(owned.harness.createdSessions.length, 0,
       'the held `!` created no Session at the bind replay')
   } finally {

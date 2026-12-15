@@ -299,8 +299,8 @@ wall time is still accumulated and remains visible on the Settings/About
 statistics rows, but it is not part of the default Footer.
 
 The Performance item owns five styles, all fed by the Host's own
-`piTuiPerformance` projection (so they are identical on the Direct and Remote
-branches and do not depend on how much history the terminal has paged):
+`piTuiPerformance` projection (independent of how much history the terminal
+has paged):
 
 ```text
 full        TTFB 7.7s · R5 116 tok/s      average time-to-first-token + recent rate

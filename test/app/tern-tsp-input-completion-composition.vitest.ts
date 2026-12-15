@@ -34,7 +34,7 @@
  * command catalog and its provenance screen, the surface runtime, the TSP
  * renderer and its completion seat, the autocomplete composition, the extension
  * command bridge, the attachment intake and its draft stores, the submission
- * controller, the input-history owner and the display seam. DECLARED
+ * controller and the display seam. DECLARED
  * STAND-INS: the scripted pane tty (no physical Tern client), a scripted Host
  * commands service, a scripted HostFilePort and scripted plugin faces (no real
  * plugin host), a scripted Client-local read TIMING (the read itself is the
@@ -54,9 +54,8 @@ import { Context } from '@deepseek-ai/cordis'
 import { parseCommand } from '@deepseek-ai/dsh-commands'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import { registerTuiCommands, type TuiCommandRunner } from '../../src/commands.ts'
-import { commandSummaryOf, type SurfaceCommandSummary } from '../../src/domain/catalog/surface.ts'
+import { type SurfaceCommandSummary } from '../../src/domain/catalog/surface.ts'
 import type { HumanSkillSummary } from '../../src/domain/catalog/skill.ts'
-import { listGlobalCommands } from '../../src/runtime/direct/surface-catalog.ts'
 import { createClientCommandRegistry } from '../../src/app/command/client-command-registry.ts'
 import { CommandBridge } from '../../src/extension/internal/command-bridge.ts'
 import type { TuiAutocompleteQuery, TuiAutocompleteSuggestions } from '../../src/extension/public-types.ts'
@@ -71,10 +70,12 @@ import {
 } from '../../src/app/surface/runtime.ts'
 import { createSubmissionController, type SubmissionControllerDeps } from '../../src/app/submission/controller.ts'
 import { bindSubmissionRuntime, type SubmissionRuntimeSurface } from '../../src/app/submission/runtime.ts'
+import { createRemoteHistorySeat } from '../../src/runtime/history-search-seat.ts'
+import type { HistorySearchReadPort } from '../../src/runtime/history-search-read-port.ts'
+import type { RemoteHistoryOpenScope } from '../../src/client/history/remote-scope.ts'
 import { preparePrompt } from '../../src/app/submission/prepared-prompt.ts'
 import { mergeDraft } from '../../src/app/submission/steer.ts'
 import { createSessionOwnershipCore } from '../../src/app/session/ownership-core.ts'
-import { createInputHistory } from '../../src/app/surface/input-history.ts'
 import { TranscriptFolder } from '../../src/domain/transcript/folder.ts'
 import { TranscriptWindowController } from '../../src/domain/transcript/window.ts'
 import { createPluginManagerWorkspacePanel } from '../../src/tui/plugin-manager/workspace.ts'
@@ -259,41 +260,6 @@ function popupPaintedSince(pane: TspPane, fromFrame: number): boolean {
   return false
 }
 
-
-/**
- * The scripted Host commands service: the global-layer rows the Direct catalog
- * seam reads, plus the TUI's OWN compatibility mirrors. A name a scripted Host
- * row already owns refuses the mirror exactly like the official service, so the
- * surviving winner keeps its genuine `definitionId` provenance.
- */
-function scriptedCommands(rows: readonly HostRow[]) {
-  const mirrored: SurfaceCommandSummary[] = []
-  const taken = new Set(rows.map(row => row.name))
-  return {
-    /** The effective global-layer view the completion merge reads. */
-    list(): readonly SurfaceCommandSummary[] {
-      return [
-        ...rows.map(row => commandSummaryOf(row)),
-        ...mirrored,
-      ]
-    },
-    register(definition: SurfaceCommandSummary & { handler?: unknown }): () => void {
-      if (taken.has(definition.name)) {
-        throw new Error(`command "${definition.name}" is already registered`)
-      }
-      taken.add(definition.name)
-      mirrored.push(commandSummaryOf(definition))
-      let released = false
-      return (): void => {
-        if (released) return
-        released = true
-        taken.delete(definition.name)
-        const index = mirrored.indexOf(definition)
-        if (index >= 0) mirrored.splice(index, 1)
-      }
-    },
-  }
-}
 
 /**
  * The plugin command contributions, registered through the PRODUCTION
@@ -512,7 +478,6 @@ interface MountOptions {
   /** Keep every plugin answer held until the case releases it. */
   readonly holdPluginAnswers?: boolean
   readonly contributions?: readonly string[]
-  readonly hostRows?: readonly HostRow[]
   /** Script the Host-file discovery answers (the default port answers
    *  `unavailable`: the fail-closed witness). */
   readonly hostFiles?: HostFileScript
@@ -526,10 +491,6 @@ interface MountOptions {
    *  models an assembly with no TSP attachment plane (the command layer then
    *  installs nothing, exactly like an absent optional port). */
   readonly stagerSeam?: boolean
-  /** Remote-shaped catalog: the Client owns the TUI registrations and the Host
-   *  catalog arrives only through the coordinator's installSnapshot. This is a
-   *  fixture configuration, never a second production authority. */
-  readonly remoteCommandCatalog?: boolean
 }
 
 /** Every install the CURRENT mount's own ports received, in order. The
@@ -571,7 +532,7 @@ interface ChainHarness {
    *  catalog). `undefined` returns the sessionless cold surface. */
   readonly openSession: (sessionId: string | undefined) => void
   /** The ONE application submit entry the real binding forwards to. */
-  readonly submits: Array<{ text: string; request: string; token: number | undefined }>
+  readonly submits: Array<{ text: string; request: string }>
   /** The real submission controller's writer sink. */
   readonly writes: unknown[]
   readonly selects: string[]
@@ -637,10 +598,7 @@ async function mountChain(
   if (options.holdPluginAnswers === true) plugin.hold()
   const contributions = scriptedContributions()
   for (const name of options.contributions ?? [CONTRIBUTION_NAME]) contributions.add(name)
-  const hostRows = options.hostRows ?? HOST_ROWS
-  const registry = scriptedCommands(hostRows)
   const ctx = new Context()
-  ctx.provide('commands', registry as never)
   ctx.provide('skills', { list: async () => [], get: async () => undefined } as never)
 
   let folder = new TranscriptFolder()
@@ -678,8 +636,6 @@ async function mountChain(
     extendLoadedHistory: () => false,
     settleLocalSubmitAck: () => {},
     markSubmitLatency: () => {},
-    observeDurableSubmission: () => {},
-    observeDirectPendingSubmissionEvent: () => false,
     markContextDirty: () => {},
     refreshContextMeasurement: () => {},
     currentWorkingFromLog: () => false,
@@ -730,7 +686,7 @@ async function mountChain(
   })
   surface.attachEventRouting(source)
 
-  const submits: Array<{ text: string; request: string; token: number | undefined }> = []
+  const submits: Array<{ text: string; request: string }> = []
   const writes: unknown[] = []
   let cancels = 0
   let controller!: ReturnType<typeof createSubmissionController<AgentLike>>
@@ -780,11 +736,17 @@ async function mountChain(
     },
     releaseUnmounted: async () => { await mountedRenderer?.dispose() },
   }
+  const historyRead: HistorySearchReadPort = {
+    search: async () => ({ kind: 'ready', generation: 'gen-1', items: [], nextCursor: null }),
+    readText: async () => ({ kind: 'unavailable', reason: 'not-found' }),
+    readSessionRecall: async request => ({ kind: 'ready', sessionId: request.sessionId, items: [] }),
+  }
+  const historyDiag = createDiag({ filePath: undefined, stderrLevel: 'off' })
   surface.start({
     events: {
-      onSubmit: (text: string, request: ComposerSubmitRequest, scopeToken?: number) => {
-        submits.push({ text, request: String(request), token: scopeToken })
-        controller.submit(text, request, scopeToken)
+      onSubmit: (text: string, request: ComposerSubmitRequest) => {
+        submits.push({ text, request: String(request) })
+        controller.submit(text, request)
       },
       onExit: () => {},
       onCancel: () => { cancels += 1 },
@@ -794,12 +756,22 @@ async function mountChain(
     workspaceRoot: home,
     iconStyle: 'emoji',
     displayState: { preset: 'compact' },
-    historySearchSource: { search: () => Promise.reject(new Error('not exercised')) },
+    historySearchRead: historyRead,
+    historySearchDiag: historyDiag,
+    historySeatFactory: createRemoteHistorySeat,
     readImage: () => Promise.reject(new Error('not exercised')),
     imageScope: () => undefined,
     present: { call: () => undefined, result: () => undefined },
-    sessionCwd: () => home,
-    captureHistoryScope: () => ({ sessionId: SESSION_ID, isCurrent: () => true }),
+    captureHistoryScope: () => {
+      const remote: RemoteHistoryOpenScope = {
+        initialScope: 'session',
+        directory: () => ({ available: false, reason: 'directory-unavailable' }),
+        isCurrent: () => true,
+        subscribe: () => () => {},
+        dispose: () => {},
+      }
+      return { sessionId: SESSION_ID, isCurrent: () => true, remote }
+    },
     onTerminalResize: () => {},
     copySelection: async () => false,
     deliveredFiles: { snapshot: () => undefined, isCurrent: () => false },
@@ -809,19 +781,11 @@ async function mountChain(
   })
   surface.bindRendererInput()
 
-  // The REAL submission controller, composed exactly as the I-A composition
-  // test does: the application's onSubmit calls its PUBLIC entry with the live
-  // third argument (the mount's occurrence token), and its writer sink is the
-  // only counted business-prompt witness.
+  // The REAL submission controller composed through the application's
+  // onSubmit public entry; its writer sink is the only counted business-prompt
+  // witness.
   const images = new DraftImageStore()
   const files = new DraftFileStore()
-  const historyOwner = createInputHistory({
-    surface: { get display() { return surface.display } },
-    clientCwd: home,
-    sessionCwd: () => home,
-    diag: createDiag({ stderrLevel: 'off' }),
-    isCleanedUp: () => false,
-  })
   // The live Agent SLOT: the scope authority re-reads its owner on every
   // capture/check, so `replaceSessionOwner` below publishes a NEW owner under the
   // SAME session id (the A -> B -> A resume shape) and invalidates an older
@@ -845,7 +809,7 @@ async function mountChain(
     },
     consumeDraftAttachments: () => {},
     markDispatch: () => {},
-    beginLocalSubmission: () => {},
+    prepareSubmissionFeedback: () => {},
     settleLocalSubmission: () => {},
     settleSubmitAck: () => {},
     notify: () => {},
@@ -902,19 +866,11 @@ async function mountChain(
       takeCommandDraftDisposition: () => undefined,
       clientCommands: { get: () => undefined, execute: async () => undefined },
     },
-    commandPlane: { available: () => false, execute: async () => undefined, findHandler: () => undefined },
-    backendKind: 'remote',
     backend: inert,
     drafts: { images, files },
     status: { sessionCwd: () => home },
     surface: { refreshPendingInput: () => {} },
-    history: {
-      persist: (record: Parameters<typeof historyOwner.persist>[0]) => historyOwner.persist(record),
-      persistAfterSession: async (
-        resolveSession: () => Promise<string | undefined>,
-        persist: (sessionId: string | undefined) => void,
-      ) => { persist(await resolveSession()) },
-    },
+    submissionPresentation: { snapshot: () => undefined },
     viewer: { isViewing: () => false },
     extensions: {
       findContribution: () => undefined,
@@ -968,9 +924,6 @@ async function mountChain(
     cwd: home,
     sessionCwd: () => home,
     signal: new AbortController().signal,
-    // Remote-shaped: the Host commands service is metadata-only there and the
-    // TUI never registers into it (the Client registry is the only owner).
-    commandRegistry: options.remoteCommandCatalog === true ? undefined : registry as never,
     clientCommands: createClientCommandRegistry(parseCommand),
     hostShellCompletion: undefined,
     imageStore: images,
@@ -988,10 +941,6 @@ async function mountChain(
     deliveredFilesSnapshot: () => undefined,
     exit: () => {},
     ensureSession: async () => {},
-    // The Direct-shaped scoped Host view: while no Session is live the runner is
-    // the sessionless surface (an empty scoped view, the global layer owns the
-    // catalog); once one is published the same Host rows are its scoped view.
-    listScopedCommands: () => (runnerSessionId === undefined ? [] : registry.list()),
     hostFile: hostFile.port,
     extensions: {
       commands: contributions.bridge,
@@ -1012,9 +961,6 @@ async function mountChain(
   const commands = registerTuiCommands(
     runner,
     { skills: { skills: [...SKILL_ROWS], complete: true } },
-    options.remoteCommandCatalog === true
-      ? {}
-      : { listGlobalCommands: () => listGlobalCommands(registry as never).map(commandSummaryOf) },
     undefined,
     undefined,
     {
@@ -1037,6 +983,12 @@ async function mountChain(
       tspCommandPickerCapabilities: capabilities,
     },
   )
+  commands.installSnapshot(Object.freeze({
+    commands: Object.freeze(HOST_ROWS.map(row => Object.freeze({ ...row }))),
+    scopedCommands: Object.freeze([]),
+    skills: Object.freeze(SKILL_ROWS.map(row => Object.freeze({ ...row }))),
+    issues: Object.freeze([]),
+  }))
 
   // The formal status fact that admits the Quiet Composer's Permission menu, and
   // the late-bound Model quick entry the real composition installs after the
@@ -1199,7 +1151,7 @@ test('a provenance-screened catalog keeps Host, skill and extension rows, drops 
 test('a Remote-shaped Host catalog installs official Host rows in the TSP popup, keeps Host settings over the Client twin, and a stale A row cannot write into B', async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('pi-tui-tsp-ic-remote-catalog-')
-  const h = await mountChain(life, home, { remoteCommandCatalog: true })
+  const h = await mountChain(life, home)
   h.openSession(SESSION_ID)
   const hostRowsA: readonly HostRow[] = [
     { name: 'compact', description: 'Compact the conversation', input: { hint: '[instructions]' } },
@@ -1303,13 +1255,11 @@ test('Tab then Enter accepts /new into the composer -> the wire shows /new␠ wi
   assert.equal(h.writes.length, 0, 'the real controller wrote ZERO business prompts')
 
   // The LATER plain Enter is the only gesture that reaches the existing
-  // submission path (the same live third argument / scopeToken chain I-A uses).
+  // submission path.
   await h.press(ENTER)
   await waitUntil('the application submit entry recorded the submission', () => h.submits.length === 1)
   assert.deepEqual(h.submits.map(entry => entry.text), ['/new '],
     'exactly ONE submission of the resulting composer line')
-  assert.equal(typeof h.submits[0]!.token, 'number',
-    'the application submit entry carried the mount\'s live scope token into the real controller')
   assert.equal(h.submits[0]!.request, 'enter', 'the gesture stayed the plain Enter the composer reports')
   assert.deepEqual(h.editor(), { text: '/new ', cursor: 5 },
     'the second Enter submitted the resulting line without a second draft edit')
@@ -1975,19 +1925,19 @@ test('a Host @ answer that settles after the seat moved is dropped by every form
     await h.setDraft('')
     await waitUntil('the seat is clear for the next invalidation', () => h.editor().text === '')
   }
-  // A hydration recall RESET is a projection replace, not a seat commit: the
-  // same-owner completion query in flight must survive and paint its answer.
+  // An asynchronous same-owner recall reseed is a projection replace, not a
+  // seat commit: the completion query in flight must survive and paint.
   await h.setDraft('请看 @src/')
   h.host.holdNext()
   h.pane.input.type(TAB)
-  await waitUntil('the reset case: the Host request is in flight', () => h.host.heldCount() === 1)
-  h.surface.display.resetInputHistory(['a row'], 'B')
-  assert.equal(h.host.lastAborted(), false, 'an input-history reset never aborts the same-owner query')
+  await waitUntil('the reseed case: the Host request is in flight', () => h.host.heldCount() === 1)
+  h.surface.display.reseedInputRecall()
+  assert.equal(h.host.lastAborted(), false, 'a recall reseed never aborts the same-owner query')
   h.host.releaseHeld()
   await waitUntil('the surviving query paints its answer', () => h.rows().length > 0)
   assert.deepEqual(h.rows().map(row => row.text), ['@src/deep.ts'])
   await h.setDraft('')
-  await waitUntil('the reset case seat clears', () => h.editor().text === '')
+  await waitUntil('the reseed case seat clears', () => h.editor().text === '')
   // Returning to A resurrects nothing: the retired scope's rows are gone for good.
   h.surface.display.beginInputHistoryScope('A')
   assert.deepEqual(h.values(), [], 'no candidate list survives a scope publication')

@@ -422,23 +422,6 @@ test('a same-id new binding generation cannot accept the old settle', async () =
   assert.equal(await pending, undefined)
 })
 
-test('the Direct mapping is a cancellation check plus the FULL snapshot', async () => {
-  const { DirectPresentationReader } = await import('../../../src/runtime/direct/presentation-read-direct.ts')
-  let agents = 0
-  const reader = new DirectPresentationReader({
-    agentFor: () => { agents += 1; return { session: { snapshotEvents: () => [] } } },
-    assistantStreamBaselineFor: () => [],
-  })
-  const snapshot = await reader.loadThrough('session', 99, undefined)
-  assert.equal(snapshot?.coverage, 'full', 'Direct already covers the whole log')
-  assert.equal(snapshot?.hasMore, false)
-  assert.equal(agents, 1)
-  const controller = new AbortController()
-  controller.abort()
-  await assert.rejects(reader.loadThrough('session', 99, controller.signal), /aborted/,
-    'a cancelled jump rejects before any agent access')
-})
-
 test('a loadThrough on an unretained session never cold-opens one', async () => {
   const { source } = harness()
   const referencesEmpty: RemotePresentationSessionsSource = {

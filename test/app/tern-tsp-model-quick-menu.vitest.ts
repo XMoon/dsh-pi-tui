@@ -16,9 +16,8 @@
  *    `ModelPickerRequest` is the command's BOUNDARY STUB: it records the payload
  *    `apply` received and settles with an outcome the test chooses. Nothing here
  *    pre-computes a decision the presenter is supposed to make.
- * 2. the official Direct composition (`createDirectTspFixture`) with the REAL
- *    registered `/model` command, the real `DirectModelCatalog` and the real
- *    durable Session writer, recorded at that port.
+ * 2. the mounted Remote runner with the REAL registered `/model` command,
+ *    official Client and durable Host Session selection.
  * 3. the command owner itself (`createModelCommands`) to prove the quick and full
  *    presentations share one read, one writer and one request.
  *
@@ -46,13 +45,7 @@ import { installTspPane, type TspPane } from '../support/tsp-terminal-fixture.ts
 import { waitUntil } from '../support/tsp-runner-harness.ts'
 import { wireNodes, type WireNode } from '../support/tsp-picker-wire.ts'
 import { testLifecycle } from '../support/temp-lifecycle.ts'
-import {
-  DIRECT_TSP_MODEL_TWO,
-  DIRECT_TSP_PROVIDER,
-  createDirectTspFixture,
-  waitFor,
-} from '../support/direct-tsp-fixture.ts'
-import { DirectModelCatalog } from '../../src/runtime/direct/catalog-direct.ts'
+import { waitFor } from '../support/remote-application-fixture.ts'
 import { launchProof, mountRemotePresentationHost, mountRemoteRunner } from '../support/runner-remote-presentation-fixture.ts'
 
 const STACK_ID = 'dock.quiet-composer.composer-controls.composer-right.composer-model-stack'
@@ -1062,136 +1055,6 @@ test('hostile model facts are sanitized on the wire and untouched in the write',
     'the write keeps the DTO identity; only the DISPLAY was sanitized')
 })
 
-/* ========================== The registered command owner over the real Direct */
-
-const triggerKey = /^composer-model-quick-s/
-
-test('the real registered command drives one read, one writer and the authoritative relabel', async (t) => {
-  const life = testLifecycle({ after: t.onTestFinished })
-  const fixture = await createDirectTspFixture(life, {
-    modelPicker: true,
-    composerActions: true,
-    modelQuick: true,
-    deltas: ['model-live-ok'],
-  })
-  const reads: number[] = []
-  const writes: Array<{ sessionId: string; selection: unknown; outcome: string }> = []
-  const originalLoad = DirectModelCatalog.prototype.loadDirectory
-  const originalSelect = DirectModelCatalog.prototype.selectSessionModel
-  DirectModelCatalog.prototype.loadDirectory = async function (...args) {
-    reads.push(reads.length)
-    return originalLoad.apply(this, args)
-  }
-  DirectModelCatalog.prototype.selectSessionModel = async function (...args) {
-    const result = await originalSelect.apply(this, args)
-    writes.push({ sessionId: args[0], selection: args[1], outcome: result.outcome.kind })
-    return result
-  }
-  t.onTestFinished(() => {
-    DirectModelCatalog.prototype.loadDirectory = originalLoad
-    DirectModelCatalog.prototype.selectSessionModel = originalSelect
-  })
-  const clickTriggerReal = async (): Promise<void> => {
-    const trigger = wireNodes(fixture.pane).find(node => triggerKey.test(nodeKey(node)))
-    assert.ok(trigger, 'the combined trigger is on the wire')
-    fixture.pane.event({ ev: 'action', sf: fixture.pane.frames().at(-1)!.sf, id: trigger!.id, act: 'click' })
-  }
-  await waitFor('booted', () => wireNodes(fixture.pane).some(node => triggerKey.test(nodeKey(node))
-    && attrOf(node, 'aria-disabled') !== 'true'))
-  const sessionlessTrigger = wireNodes(fixture.pane).find(node => triggerKey.test(nodeKey(node)))!.id
-  fixture.pane.key('create live session\r')
-  await waitFor('real Agent turn', () => fixture.pane.output.text().includes('model-live-ok'))
-  const live = [...fixture.ctx.agents.list()][0]
-  assert.ok(live)
-  await live.whenIdle()
-  await waitFor('the live subject and completed turn own the model control', () => {
-    const nodes = wireNodes(fixture.pane)
-    const trigger = nodes.find(node => triggerKey.test(nodeKey(node)))
-    return trigger !== undefined && trigger.id !== sessionlessTrigger
-      && attrOf(trigger, 'aria-disabled') !== 'true'
-      && !nodes.some(node => nodeKey(node).startsWith('composer-stop-'))
-  })
-  // ── One click → the registered command → ONE real directory read → the
-  //    anchored quick menu, with no full panel anywhere.
-  await clickTriggerReal()
-  await waitFor('the real directory hydrated the quick menu', () => menuMounted(fixture.pane)
-    && text(fixture.pane, menuNode(fixture.pane, 'notice')) !== 'Loading models…'
-    && menuBodyRows(fixture.pane).length >= 1)
-  assert.equal(reads.length, 1, 'exactly one directory read for one open')
-  assert.equal(wireNodes(fixture.pane).filter(node => node.k === 'picker').length, 0,
-    'the quick presentation never opened the full catalogue')
-  const rootLabels = bodyLabels(fixture.pane)
-  assert.equal(rootLabels[0]?.startsWith('Model'), true, `root leads with Model: ${rootLabels.join(' | ')}`)
-  assert.equal(labelOf(fixture.pane, 'full'), 'All models & details…', 'the Full entry is the fixed footer')
-  // ── The Model page, then the model the Session does NOT use.
-  click(fixture.pane, menuAction(fixture.pane, 'o0'))
-  await waitFor('the model page mounted', () => menuNode(fixture.pane, 'search') !== undefined)
-  const rows = menuBodyRows(fixture.pane)
-  const labels = rows.map(node => text(fixture.pane, node))
-  assert.equal(rows.length, 2, `both real advertised models are listed: ${labels.join(' | ')}`)
-  assert.equal(labels.some(label => /✓/.test(label)), true,
-    'the committed model carries the ✓ marker the write must not repeat')
-  // The un-marked row is the model the Session does not use; the payload
-  // assertion below is what proves its REAL identity, never the label.
-  const target = rows.find(node => !/✓/.test(text(fixture.pane, node)))
-  assert.ok(target, `the other advertised row is selectable: ${labels.join(' | ')}`)
-  const targetLabel = text(fixture.pane, target!)
-  click(fixture.pane, target!)
-  await waitFor('the ONE durable selection write', () => writes.length === 1)
-  assert.equal(reads.length, 1, 'the quick write never re-reads the directory')
-  assert.deepEqual(writes[0]!.selection, { provider: DIRECT_TSP_PROVIDER, model: DIRECT_TSP_MODEL_TWO })
-  assert.equal(writes[0]!.outcome, 'committed')
-  await waitFor('committed dismisses the menu', () => !menuMounted(fixture.pane))
-  const agent = fixture.ctx.agents.get(writes[0]!.sessionId as never)
-  assert.ok(agent, 'the write targeted the REAL live session')
-  const events = agent!.session.snapshotEvents().filter(e => e.type === 'model/selection')
-  assert.equal(events.length, 1, 'exactly ONE durable selection append in the Session log')
-  assert.deepEqual(events[0]!.data, { provider: DIRECT_TSP_PROVIDER, model: DIRECT_TSP_MODEL_TWO })
-  assert.equal(fixture.modelCalls(), 1, 'the whole chain dispatched no extra prompt')
-  // ── The authoritative projection: a reopen marks the NEW current, read from
-  //    the Session — not from what the UI last clicked.
-  await clickTriggerReal()
-  await waitFor('the reopened quick menu hydrated', () => menuMounted(fixture.pane)
-    && text(fixture.pane, menuNode(fixture.pane, 'notice')) !== 'Loading models…'
-    && menuBodyRows(fixture.pane).length >= 1)
-  assert.equal(reads.length, 2, 'the reopen is one more read by the SAME owner')
-  click(fixture.pane, menuAction(fixture.pane, 'o0'))
-  await waitFor('the reopened model page mounted', () => bodyLabels(fixture.pane).length === 2)
-  const marked = menuBodyRows(fixture.pane).filter(node => attrOf(node, 'data-selected') === 'true')
-  assert.equal(marked.length, 1, 'exactly one row carries the committed ✓')
-  assert.equal(text(fixture.pane, marked[0]!), `${targetLabel} ✓`,
-    'the reopened panel marks the model the Session now uses')
-  assert.equal(writes.length, 1, 'and the reopen wrote nothing')
-})
-
-test('sessionless: the trigger routes to the full panel with its explicit Save default', async (t) => {
-  const life = testLifecycle({ after: t.onTestFinished })
-  const fixture = await createDirectTspFixture(life, {
-    modelPicker: true,
-    composerActions: true,
-    modelQuick: true,
-  })
-  const reads: number[] = []
-  const originalLoad = DirectModelCatalog.prototype.loadDirectory
-  DirectModelCatalog.prototype.loadDirectory = async function (...args) {
-    reads.push(reads.length)
-    return originalLoad.apply(this, args)
-  }
-  t.onTestFinished(() => { DirectModelCatalog.prototype.loadDirectory = originalLoad })
-  await waitFor('booted', () => fixture.pane.output.text().includes('dock.quiet-composer.composer'))
-  const trigger = wireNodes(fixture.pane).find(node => triggerKey.test(nodeKey(node)))
-  assert.ok(trigger, 'the combined trigger paints with no Session')
-  fixture.pane.event({ ev: 'action', sf: fixture.pane.frames().at(-1)!.sf, id: trigger!.id, act: 'click' })
-  await waitFor('the FULL panel opened for the sessionless subject', () => {
-    const picker = wireNodes(fixture.pane).find(node => node.k === 'picker')
-    return picker !== undefined && String(picker.p['title']) === 'Choose default model' && picker.p.state === 'ready'
-  })
-  assert.equal(menuMounted(fixture.pane), false,
-    'no quick selector offers an immediate global-default write before a Session exists')
-  assert.equal(reads.length, 1, 'the SAME registered command read the directory once')
-  assert.equal(fixture.modelCalls(), 0, 'opening the picker dispatches no prompt and creates no Session')
-})
-
 /* ============================== One command owner, two presentation variants */
 
 interface OwnerProbe {
@@ -1224,8 +1087,6 @@ function commandOwner(options: {
   readonly activationPending?: () => boolean
   /** The session transition pending fact (the sessionless opener refusal). */
   readonly transitionPending?: () => boolean
-  /** The selected backend kind (Direct overlapping default writes). */
-  readonly backendKind?: 'direct' | 'remote'
   /** The model default-write barrier's narrow pending fact. */
   readonly defaultWritePending?: () => boolean
 }): OwnerProbe {
@@ -1286,7 +1147,6 @@ function commandOwner(options: {
     settleIntent() {},
     ...(options.activationPending === undefined ? {} : { isFirstActivationPending: options.activationPending }),
     sessionNavigationPending: () => options.transitionPending?.() === true,
-    backendKind: options.backendKind ?? 'direct',
     modelDefaultWritePending: () => options.defaultWritePending?.() === true,
   }
   const presentation: ModelPresentation = {
@@ -1571,48 +1431,6 @@ test('a sessionless apply is refused before dispatch when a transition starts af
   assert.ok(probe.calls.notices[0]!.includes('Preparing session'), probe.calls.notices.join('\n'))
 })
 
-test('the Direct backend keeps its overlapping sessionless default writes', async () => {
-  let saves = 0
-  let release!: () => void
-  const held = new Promise<void>((resolve) => { release = resolve })
-  const port: QuickPort = {
-    available: () => true,
-    loadDirectory: async () => ({
-      default: { provider: 'p', model: 'one' },
-      routableProviders: ['p'],
-      groups: [],
-      failures: [],
-    }),
-    sessionSelection: () => undefined,
-    selectSessionModel: async () => { throw new Error('a sessionless apply must not select a Session model') },
-    saveDefaultSelection: async () => {
-      saves += 1
-      if (saves === 1) await held
-      return { kind: 'committed', value: undefined }
-    },
-  }
-  const recorder = recordingPresenter()
-  const probe = commandOwner({
-    sessionless: true,
-    presentation: recorder.presentation,
-    port,
-    backendKind: 'direct',
-    defaultWritePending: () => true,
-  })
-  await probe.commands.openModel('models')
-  const request = recorder.lastRequest()
-  assert.ok(request)
-  // Direct intentionally allows overlapping writes (the fenced correction owns
-  // their ordering); the Remote duplicate refusal must not leak here.
-  const first = request!.apply({ provider: 'p', model: 'one' })
-  assert.equal(await request!.apply({ provider: 'p', model: 'two' }), 'committed')
-  assert.equal(saves, 2)
-  release()
-  // The newer operation owns the display token, so the older settlement reports
-  // `superseded` presentation ownership — while both raw writes really settled.
-  assert.equal(await first, 'superseded')
-})
-
 /* ================= native capable entry → shared activation admission */
 
 test('the capable native TSP model control refuses the held pre-C activation, then opens the live quick menu', async (t) => {
@@ -1717,6 +1535,34 @@ test('the capable native TSP model control refuses the held pre-C activation, th
     assert.equal(wireNodes(pane!).filter(node => node.k === 'picker').length, 0,
       'a live Session uses the quick menu, never the full pane')
     assert.equal(creates, 1, 'exactly one create across the held activation')
+    const created = host.ctx.sessions.list().find(session => !before.has(String(session.id)))
+    assert.ok(created)
+    const events = () => created.snapshotEvents()
+    const selectionsBefore = events().filter(event => event.type === 'model/selection').length
+    const promptsBefore = events().filter(event => event.type === 'user/message').length
+    click(pane!, menuAction(pane!, 'o0'))
+    await waitUntil('the real directory model page paints', () =>
+      bodyLabels(pane!).some(label => label === 'Alt Model'), 20_000)
+    const alternate = menuBodyRows(pane!).find(node => text(pane!, node) === 'Alt Model')
+    assert.ok(alternate)
+    click(pane!, alternate)
+    await waitFor('native selection reaches the official Session projection', () =>
+      fixture.aggregate.presentation.sessionFacts.sessionStatus(String(created.id))?.model?.model === 'smoke-alt', 20_000)
+    await waitUntil('the native model trigger reflects the selected model', () =>
+      /smoke-alt|Alt Model/u.test(text(pane!, trigger())), 20_000)
+    assert.equal(events().filter(event => event.type === 'model/selection').length, selectionsBefore + 1)
+    assert.equal(events().filter(event => event.type === 'user/message').length, promptsBefore)
+    assert.equal(defaultSaves, 0, 'live model selection never writes the Host default')
+    assert.equal(creates, 1)
+    await waitUntil('the successful selection closes the quick menu', () => !menuMounted(pane!), 20_000)
+    clickTrigger(pane!)
+    await waitUntil('the reopened quick root reflects the committed selection', () =>
+      bodyLabels(pane!).some(label => label.startsWith('Model Alt Model')), 20_000)
+    click(pane!, menuAction(pane!, 'o0'))
+    await waitUntil('the reopened model page marks the new selection', () =>
+      bodyLabels(pane!).includes('Alt Model ✓'), 20_000)
+    assert.equal(attrOf(menuBodyRows(pane!).find(node => text(pane!, node) === 'Alt Model ✓'), 'data-selected'), 'true')
+    assert.equal(events().filter(event => event.type === 'model/selection').length, selectionsBefore + 1)
   } finally {
     releaseWorkspace()
   }

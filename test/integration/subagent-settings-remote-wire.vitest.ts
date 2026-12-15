@@ -8,7 +8,6 @@
  */
 import assert from 'node:assert/strict'
 import { test } from 'vitest'
-import { DirectConfigPort } from '../../src/runtime/direct/config-direct.ts'
 import { join } from 'node:path'
 import { createRemoteClientRuntime } from '../support/m3-inprocess/client-runtime.ts'
 import { createRemoteHostRuntime } from '../support/m3-inprocess/host-runtime.ts'
@@ -48,7 +47,6 @@ test('the Remote wire reads both sections, writes each exact CAS batch and reset
     allowedModels: [{ provider: 'alpha', model: 'fast' }],
     limits: { maxDepth: 2, maxActiveSubagents: 4 },
   })
-  const direct = new DirectConfigPort(host.ctx, undefined, () => undefined)
   const hostSettings = (host.ctx as unknown as { settings: HostSettings }).settings
 
   const hostRuntime = await createRemoteHostRuntime(host.ctx)
@@ -73,8 +71,6 @@ test('the Remote wire reads both sections, writes each exact CAS batch and reset
   // settings read.
   const limits = ready(config.subagentLimits.read())
   const selection = ready(config.subagentModelSelection.read())
-  assert.deepEqual(ready(direct.subagentLimits.read()).effective, limits.effective)
-  assert.deepEqual(ready(direct.subagentModelSelection.read()).effective, selection.effective)
   assert.deepEqual(limits.effective, { maxDepth: 2, maxActiveSubagents: 4 })
   assert.deepEqual(limits.inherited, { maxDepth: 2, maxActiveSubagents: 4 })
   assert.deepEqual(selection.effective, { enabled: false, allowedModels: [{ provider: 'alpha', model: 'fast' }] })
@@ -88,15 +84,12 @@ test('the Remote wire reads both sections, writes each exact CAS batch and reset
   assert.deepEqual(limitsWrite, { kind: 'accepted' })
   assert.deepEqual(ready(config.subagentLimits.read()).effective, { maxDepth: 0, maxActiveSubagents: 3 })
   assert.deepEqual(plane.userConfig(LIMITS_NS), { maxDepth: 0, maxActiveSubagents: 3 })
-  assert.deepEqual(ready(direct.subagentLimits.read()).effective, { maxDepth: 0, maxActiveSubagents: 3 })
 
   // A sibling USER override makes Reset's official unset materialize the
   // inherited list in the USER patch. Effective inheritance is the contract.
-  const firstEnabled = ready(direct.subagentModelSelection.read())
-  assert.deepEqual(await direct.subagentModelSelection.mutate({
+  assert.deepEqual(await config.subagentModelSelection.mutate({
     enabled: { kind: 'set', value: true },
-  }, firstEnabled.revision, firstEnabled.generation), { kind: 'accepted' })
-  await config.subagentModelSelection.refresh()
+  }, selection.revision, selection.generation), { kind: 'accepted' })
   assert.equal(ready(config.subagentModelSelection.read()).effective.enabled, true)
   const firstRoutes = ready(config.subagentModelSelection.read())
   assert.deepEqual(await config.subagentModelSelection.mutate({
@@ -110,7 +103,6 @@ test('the Remote wire reads both sections, writes each exact CAS batch and reset
   }, beforeReset.revision, beforeReset.generation), { kind: 'accepted' })
   const afterReset = ready(config.subagentModelSelection.read())
   assert.deepEqual(afterReset.effective, { enabled: true, allowedModels: [{ provider: 'alpha', model: 'fast' }] })
-  assert.deepEqual(ready(direct.subagentModelSelection.read()).effective, afterReset.effective)
   const materialized = plane.userConfig(SELECTION_NS) as {
     enabled?: boolean
     allowedModels?: readonly { provider: string; model: string }[]

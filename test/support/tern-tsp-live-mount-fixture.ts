@@ -29,10 +29,7 @@ import { readTspBlobMessages, type ObservedTspBlob } from './tsp-blob-wire.ts'
 import type { ImageAttachmentRefLike } from '../../src/domain/media/types.ts'
 import { svgContentBlocks, svgFactFromArgs } from '../../src/domain/visual/svg.ts'
 import { testLifecycle } from './temp-lifecycle.ts'
-import { createInputHistory } from '../../src/app/surface/input-history.ts'
-import type { SurfaceDisplaySeam } from '../../src/app/surface/display-seam.ts'
-import type { HistoryScopeSettlement } from '../../src/client/history/recall-scope.ts'
-import { historyFilePath, loadHistoryRecords } from '../../src/client/history/store.ts'
+import { createInputMemoryRecall } from '../../src/client/history/memory-recall.ts'
 import { createDiag } from '../../src/runtime/process/diagnostics.ts'
 import { waitUntil } from './tsp-runner-harness.ts'
 
@@ -323,8 +320,6 @@ export async function mountTspHarness(options: {
     extendLoadedHistory: () => false,
     settleLocalSubmitAck: () => {},
     markSubmitLatency: () => {},
-    observeDurableSubmission: () => {},
-    observeDirectPendingSubmissionEvent: () => false,
     markContextDirty: () => {},
     refreshContextMeasurement: () => {},
     currentWorkingFromLog: () => false,
@@ -365,9 +360,10 @@ export async function mountTspHarness(options: {
   // drive the renderer's own input contract (the button click path's handler).
   let boundHandlers: Parameters<TspRenderer['bindInput']>[0] | undefined
   const copyVisual = options.copyVisual ?? (async () => false)
+  const inputRecall = createInputMemoryRecall()
   const renderer: SurfaceRendererMount = {
     mount: (binding, statusReader) => {
-      mountedRenderer = mountTspRenderer(session, { copyVisual,
+      mountedRenderer = mountTspRenderer(session, { copyVisual, inputRecall,
         ...(options.legacyCwd === undefined ? {} : { cwd: options.legacyCwd }),
         requestExit: () => {
           exitCount += 1
@@ -417,7 +413,7 @@ export async function mountTspHarness(options: {
     workspaceRoot: '/tmp',
     iconStyle: 'emoji',
     displayState: options.displayState ?? { preset: 'compact' },
-    historySearchSource: { search: () => Promise.reject(new Error('not exercised')) },
+    inputRecall,
     readImage: async (ref, scope) => {
       imageReads.push({ attachmentId: ref.attachmentId, scope })
       if (options.readImage === undefined) throw new Error('image read was not configured for this harness')
@@ -425,7 +421,6 @@ export async function mountTspHarness(options: {
     },
     imageScope: () => activeImageScope,
     present: { call: () => undefined, result: () => undefined },
-    sessionCwd: () => '/tmp',
     captureHistoryScope: () => ({ sessionId: SESSION_ID, isCurrent: () => true }),
     onTerminalResize: () => {},
     copySelection: copyVisual,

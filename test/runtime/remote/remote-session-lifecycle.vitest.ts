@@ -22,7 +22,7 @@ import type {
   SessionAllocationGrant,
   SessionAllocationIntent,
 } from '../../../src/runtime/remote/session-allocation-port.ts'
-import { clientOwnerOf, directAgentOf, ownerHandleOf, WorkspaceSelectionError } from '../../../src/runtime/session-lifecycle-port.ts'
+import { clientOwnerOf, WorkspaceSelectionError } from '../../../src/runtime/session-lifecycle-port.ts'
 
 interface RetainCall {
   readonly target: string
@@ -387,6 +387,11 @@ function harness() {
       else catalogued.delete(id)
     },
     setWorkspaceRows: (rows: RemoteWorkspaceViewLike[]) => { workspaceRows = rows },
+    ensureWorkspaceRow: (workspaceId: string) => {
+      if (!workspaceRows.some(row => row.workspaceId === workspaceId)) {
+        workspaceRows = [...workspaceRows, { workspaceId, path: `/path/${workspaceId}`, title: workspaceId, sessionIds: [] }]
+      }
+    },
     setWorkspaceCreateReply: (reply: typeof workspaceCreateReply) => { workspaceCreateReply = reply },
     setWorkspaceCreateFailure: (error: unknown) => { workspaceCreateFailure = error },
     setWorkspaceCreateHook: (hook: () => void) => { workspaceCreateHook = hook },
@@ -406,22 +411,30 @@ function harness() {
   }
 }
 
+async function captureWorkspace(h: ReturnType<typeof harness>, workspaceId = 'ws-a') {
+  h.ensureWorkspaceRow(workspaceId)
+  const capture = h.lifecycle.captureWorkspaceNewConversation()
+  assert.ok(capture !== undefined, 'connected lifecycle must capture workspace-new')
+  await h.lifecycle.resolveWorkspace({ kind: 'workspace-id', workspaceId }, undefined, capture)
+  return capture
+}
+
 test('fresh create dispatches the Workspace identity once and owns the published binding without waiting for history', async () => {
   const h = harness()
+  h.setCreateResult('session-a')
   h.setReadyHold()
-  const result = await h.lifecycle.create({ workspaceId: 'ws-a', sessionId: 'session-a' })
+  const capture = await captureWorkspace(h, 'ws-a')
+  const result = await h.lifecycle.create({ workspaceId: 'ws-a', capture })
   assert.equal(result.ownership, 'current')
   assert.equal(result.outcome.kind, 'created')
   if (result.outcome.kind !== 'created') throw new Error('expected creation')
-  assert.deepEqual(h.calls.allocations, [{ kind: 'fresh', workspaceId: 'ws-a', sessionId: 'session-a' }])
-  assert.deepEqual(h.calls.creates, [{ workspaceId: 'ws-a', sessionId: 'session-a' }])
+  assert.deepEqual(h.calls.allocations, [{ kind: 'workspace-new', workspaceId: 'ws-a', candidateIds: [] }])
+  assert.deepEqual(h.calls.creates, [{ workspaceId: 'ws-a' }])
   assert.equal(h.calls.refreshes, 0)
   assert.deepEqual(h.calls.retains, [{ target: 'session-a', source: 'tuiMainView' }])
   const owner = clientOwnerOf(result.outcome.handle)
   assert.ok(owner !== undefined)
   assert.equal(owner.bindingIdentity, h.bindingOf('session-a'))
-  assert.equal(directAgentOf(result.outcome.handle), undefined)
-  assert.equal(ownerHandleOf(result.outcome.handle), undefined)
   h.resolveReady()
   owner.release()
   assert.deepEqual(h.calls.releases, ['session-a'])
@@ -534,18 +547,18 @@ test('ordinary workspace resolve keeps the minimal baseline requirement without 
 
 test('workspace New dispatches one Host create for an exact current binding', async () => {
   const h = harness()
-  const first = await h.lifecycle.create({ workspaceId: 'ws-a', sessionId: 'session-b' })
+  h.setCreateResult('session-b')
+  const firstCapture = await captureWorkspace(h, 'ws-a')
+  const first = await h.lifecycle.create({ workspaceId: 'ws-a', capture: firstCapture })
   if (first.outcome.kind !== 'created') throw new Error('unreachable')
   h.setWorkspaceRows([{ workspaceId: 'ws-a', path: '/ws/a', title: 'A', sessionIds: ['session-b'] }])
   h.setSessionListRows([{ sessionId: 'session-b', cwd: '/ws/a', blank: true }])
-  const capture = h.lifecycle.captureWorkspaceNewConversation()
-  assert.ok(capture !== undefined)
-  await h.lifecycle.resolveWorkspace({ kind: 'workspace-id', workspaceId: 'ws-a' }, undefined, capture)
+  const capture = await captureWorkspace(h, 'ws-a')
   const result = await h.lifecycle.create({ workspaceId: 'ws-a', capture })
   assert.equal(result.outcome.kind, 'created')
   if (result.outcome.kind !== 'created') throw new Error('unreachable')
   assert.deepEqual(h.calls.creates, [
-    { workspaceId: 'ws-a', sessionId: 'session-b' },
+    { workspaceId: 'ws-a' },
     { workspaceId: 'ws-a', sessionId: 'session-b' },
   ])
   assert.deepEqual(h.calls.retains, [
@@ -559,18 +572,18 @@ test('workspace New dispatches one Host create for an exact current binding', as
 
 test('workspace New always lets the Host decide for a retained blank binding', async () => {
   const h = harness()
-  const first = await h.lifecycle.create({ workspaceId: 'ws-a', sessionId: 'session-b' })
+  h.setCreateResult('session-b')
+  const firstCapture = await captureWorkspace(h, 'ws-a')
+  const first = await h.lifecycle.create({ workspaceId: 'ws-a', capture: firstCapture })
   if (first.outcome.kind !== 'created') throw new Error('unreachable')
   h.setWorkspaceRows([{ workspaceId: 'ws-a', path: '/ws/a', title: 'A', sessionIds: ['session-b'] }])
   h.setSessionListRows([{ sessionId: 'session-b', cwd: '/ws/a', blank: true }])
-  const capture = h.lifecycle.captureWorkspaceNewConversation()
-  assert.ok(capture !== undefined)
-  await h.lifecycle.resolveWorkspace({ kind: 'workspace-id', workspaceId: 'ws-a' }, undefined, capture)
+  const capture = await captureWorkspace(h, 'ws-a')
   h.setCreateResult('session-host-chosen')
   const result = await h.lifecycle.create({ workspaceId: 'ws-a', capture })
   assert.equal(result.outcome.kind, 'created')
   assert.deepEqual(h.calls.creates, [
-    { workspaceId: 'ws-a', sessionId: 'session-b' },
+    { workspaceId: 'ws-a' },
     { workspaceId: 'ws-a', sessionId: 'session-b' },
   ])
   assert.deepEqual(h.calls.retains, [
@@ -583,14 +596,14 @@ test('workspace New always lets the Host decide for a retained blank binding', a
 
 test('workspace New does not reuse a same-id replacement binding', async () => {
   const h = harness()
-  const first = await h.lifecycle.create({ workspaceId: 'ws-a', sessionId: 'session-b' })
+  h.setCreateResult('session-b')
+  const firstCapture = await captureWorkspace(h, 'ws-a')
+  const first = await h.lifecycle.create({ workspaceId: 'ws-a', capture: firstCapture })
   if (first.outcome.kind !== 'created') throw new Error('unreachable')
   first.outcome.handle.client?.release()
   h.setWorkspaceRows([{ workspaceId: 'ws-a', path: '/ws/a', title: 'A', sessionIds: ['session-b'] }])
   h.setSessionListRows([{ sessionId: 'session-b', cwd: '/ws/a', blank: true }])
-  const capture = h.lifecycle.captureWorkspaceNewConversation()
-  assert.ok(capture !== undefined)
-  await h.lifecycle.resolveWorkspace({ kind: 'workspace-id', workspaceId: 'ws-a' }, undefined, capture)
+  const capture = await captureWorkspace(h, 'ws-a')
   const result = await h.lifecycle.create({ workspaceId: 'ws-a', capture })
   assert.equal(result.outcome.kind, 'created')
   assert.equal(h.calls.creates.length, 2, 'the replacement binding must go through the official create')
@@ -679,10 +692,11 @@ test('workspace New raw read failure cannot fall back to the ready Client snapsh
 test('an explicit preset rides the SAME single official ClientSessions.create call', async () => {
   const h = harness()
   h.setCreateResult('session-remote')
-  const result = await h.lifecycle.create({ workspaceId: 'ws-a', sessionId: 'session-a', agentPreset: 'minimal' })
+  const capture = await captureWorkspace(h, 'ws-a')
+  const result = await h.lifecycle.create({ workspaceId: 'ws-a', capture, agentPreset: 'minimal' })
   assert.equal(result.outcome.kind, 'created')
   assert.deepEqual(h.calls.creates,
-    [{ workspaceId: 'ws-a', sessionId: 'session-a', agentPreset: 'minimal' }],
+    [{ workspaceId: 'ws-a', agentPreset: 'minimal' }],
     'rc.2 ClientSessions.create accepts agentPreset atomically; there is no raw session.create path')
   assert.equal(result.outcome.kind === 'created' ? result.outcome.handle.session.id : undefined, 'session-remote')
   assert.equal(h.bindingOf('session-a'), undefined)
@@ -693,8 +707,10 @@ test('an explicit preset rides the SAME single official ClientSessions.create ca
 
 test('create admits an actual id through ONE bounded refresh when the added event is still absent', async () => {
   const h = harness()
+  h.setCreateResult('session-a')
   h.setCatalogueMode('on-refresh')
-  const result = await h.lifecycle.create({ workspaceId: 'ws-a', sessionId: 'session-a' })
+  const capture = await captureWorkspace(h, 'ws-a')
+  const result = await h.lifecycle.create({ workspaceId: 'ws-a', capture })
   assert.equal(result.outcome.kind, 'created')
   assert.equal(h.calls.refreshes, 1, 'a real old in-flight pull is joined once')
   assert.deepEqual(h.calls.retains, [{ target: 'session-a', source: 'tuiMainView' }])
@@ -702,9 +718,11 @@ test('create admits an actual id through ONE bounded refresh when the added even
 
 test('create keeps a bounded two-refresh admission and reports published-with-error when the id never appears', async () => {
   const h = harness()
+  h.setCreateResult('session-a')
   h.setCatalogueMode('on-refresh')
   h.setRefreshesBeforeReveal(Number.MAX_SAFE_INTEGER)
-  const result = await h.lifecycle.create({ workspaceId: 'ws-a', sessionId: 'session-a' })
+  const capture = await captureWorkspace(h, 'ws-a')
+  const result = await h.lifecycle.create({ workspaceId: 'ws-a', capture })
   assert.equal(result.outcome.kind, 'published-with-error')
   assert.equal(result.outcome.kind === 'published-with-error' ? result.outcome.sessionId : undefined, 'session-a')
   assert.equal(result.outcome.kind === 'published-with-error' ? result.outcome.error.code : undefined,
@@ -716,9 +734,11 @@ test('create keeps a bounded two-refresh admission and reports published-with-er
 
 test('create success superseded by a reconnect is a real child without Client ownership', async () => {
   const h = harness()
+  h.setCreateResult('session-a')
   h.setGeneration(1)
+  const capture = await captureWorkspace(h, 'ws-a')
   h.setAllocationHook(() => h.setGeneration(2))
-  const result = await h.lifecycle.create({ workspaceId: 'ws-a', sessionId: 'session-a' })
+  const result = await h.lifecycle.create({ workspaceId: 'ws-a', capture })
   assert.equal(result.ownership, 'superseded')
   assert.equal(result.outcome.kind, 'created')
   assert.equal(h.calls.retains.length, 0, 'a superseded create must not retain the child')
@@ -726,8 +746,10 @@ test('create success superseded by a reconnect is a real child without Client ow
 
 test('create retain failure is published-with-error and never retries creation', async () => {
   const h = harness()
+  h.setCreateResult('session-a')
   h.setRetainError(new Error('controller disposed'))
-  const result = await h.lifecycle.create({ workspaceId: 'ws-a', sessionId: 'session-a' })
+  const capture = await captureWorkspace(h, 'ws-a')
+  const result = await h.lifecycle.create({ workspaceId: 'ws-a', capture })
   assert.equal(result.outcome.kind, 'published-with-error')
   if (result.outcome.kind === 'published-with-error') {
     assert.equal(result.outcome.sessionId, 'session-a')
@@ -739,7 +761,8 @@ test('create retain failure is published-with-error and never retries creation',
 test('a preset create failure is classified by the SAME proven-code policy', async () => {
   const h = harness()
   h.setCreateError({ rpcError: { code: 'agent-preset/not-found', message: 'unknown preset' } })
-  const result = await h.lifecycle.create({ workspaceId: 'ws-a', sessionId: 'session-a', agentPreset: 'missing' })
+  const capture = await captureWorkspace(h, 'ws-a')
+  const result = await h.lifecycle.create({ workspaceId: 'ws-a', capture, agentPreset: 'missing' })
   assert.equal(result.outcome.kind, 'rejected')
   if (result.outcome.kind === 'rejected') assert.equal(result.outcome.error.code, 'agent-preset/not-found')
   assert.equal(h.calls.creates.length, 1, 'a proven refusal must never be resent')
@@ -754,23 +777,26 @@ test('a create failure with a proven published identity is published-with-error'
       details: { sessionId: 'session-published' },
     },
   })
-  const result = await h.lifecycle.create({ workspaceId: 'ws-a', sessionId: 'session-a' })
+  const capture = await captureWorkspace(h, 'ws-a')
+  const result = await h.lifecycle.create({ workspaceId: 'ws-a', capture })
   assert.equal(result.outcome.kind, 'published-with-error')
   if (result.outcome.kind === 'published-with-error') assert.equal(result.outcome.sessionId, 'session-published')
 })
 
-test('an unproven create failure stays indeterminate with the requested id as correlation', async () => {
+test('an unproven create failure stays indeterminate with no retry', async () => {
   const h = harness()
   h.setCreateError(new Error('socket closed'))
-  const result = await h.lifecycle.create({ workspaceId: 'ws-a', sessionId: 'session-a' })
+  const capture = await captureWorkspace(h, 'ws-a')
+  const result = await h.lifecycle.create({ workspaceId: 'ws-a', capture })
   assert.equal(result.outcome.kind, 'indeterminate')
-  if (result.outcome.kind === 'indeterminate') assert.equal(result.outcome.requestedSessionId, 'session-a')
   assert.equal(h.calls.creates.length, 1, 'an indeterminate create must never be retried')
 })
 
 test('same-id release and re-retain yields a different binding generation', async () => {
   const h = harness()
-  const first = await h.lifecycle.create({ workspaceId: 'ws-a', sessionId: 'session-a' })
+  h.setCreateResult('session-a')
+  const capture = await captureWorkspace(h, 'ws-a')
+  const first = await h.lifecycle.create({ workspaceId: 'ws-a', capture })
   if (first.outcome.kind !== 'created') throw new Error('unreachable')
   const firstOwner = first.outcome.handle.client
   assert.ok(firstOwner !== undefined)
@@ -788,7 +814,7 @@ test('same-id release and re-retain yields a different binding generation', asyn
 test('create is a pre-dispatch cancellation on a disconnected client', async () => {
   const h = harness()
   h.setGeneration(undefined)
-  const result = await h.lifecycle.create({ workspaceId: 'ws-a', sessionId: 'session-a' })
+  const result = await h.lifecycle.create({ workspaceId: 'ws-a', capture: { generation: undefined } })
   assert.deepEqual(result, { ownership: 'current', outcome: { kind: 'cancelled' } })
   assert.deepEqual(h.calls.creates, [])
 })
@@ -1037,9 +1063,11 @@ test('open keeps the provisional claim when the retained reference release throw
 
 test('a superseded create keeps the provisional claim when the retained reference release throws', async () => {
   const h = harness()
+  h.setCreateResult('session-a')
   h.setReferenceReleaseError(new Error('official release failed'))
+  const capture = await captureWorkspace(h, 'ws-a')
   h.setRetainHook(() => h.setGeneration(2))
-  const result = await h.lifecycle.create({ workspaceId: 'ws-a', sessionId: 'session-a' })
+  const result = await h.lifecycle.create({ workspaceId: 'ws-a', capture })
   assert.equal(result.ownership, 'superseded')
   assert.equal(result.outcome.kind, 'created')
   assert.equal(h.calls.allocationAborts, 0,
@@ -1152,9 +1180,11 @@ test('adopting a fork child whose retain fails does not duplicate the fork', asy
 
 test('a create superseded by a synchronous retain subscriber releases the new owner', async () => {
   const h = harness()
+  h.setCreateResult('session-a')
+  const capture = await captureWorkspace(h, 'ws-a')
   // `retain` can synchronously notify a subscriber that supersedes navigation.
   h.setRetainHook(() => h.setGeneration(2))
-  const result = await h.lifecycle.create({ workspaceId: 'ws-a', sessionId: 'session-a' })
+  const result = await h.lifecycle.create({ workspaceId: 'ws-a', capture })
   assert.equal(result.ownership, 'superseded')
   assert.equal(result.outcome.kind, 'created')
   if (result.outcome.kind !== 'created') throw new Error('unreachable')
@@ -1166,8 +1196,9 @@ test('a create superseded by a synchronous retain subscriber releases the new ow
 test('a preset create superseded by a synchronous retain subscriber releases the new owner', async () => {
   const h = harness()
   h.setCreateResult('session-remote')
+  const capture = await captureWorkspace(h, 'ws-a')
   h.setRetainHook(() => h.setGeneration(2))
-  const result = await h.lifecycle.create({ workspaceId: 'ws-a', sessionId: 'session-a', agentPreset: 'minimal' })
+  const result = await h.lifecycle.create({ workspaceId: 'ws-a', capture, agentPreset: 'minimal' })
   assert.equal(result.ownership, 'superseded')
   assert.equal(result.outcome.kind, 'created')
   if (result.outcome.kind !== 'created') throw new Error('unreachable')
@@ -1177,9 +1208,11 @@ test('a preset create superseded by a synchronous retain subscriber releases the
 
 test('a retain refused after a supersession reports published-with-error + superseded', async () => {
   const h = harness()
+  h.setCreateResult('session-a')
+  const capture = await captureWorkspace(h, 'ws-a')
   h.setRetainHook(() => h.setGeneration(2))
   h.setRetainError(new Error('controller disposed'))
-  const result = await h.lifecycle.create({ workspaceId: 'ws-a', sessionId: 'session-a' })
+  const result = await h.lifecycle.create({ workspaceId: 'ws-a', capture })
   assert.equal(result.ownership, 'superseded', 'a post-publication failure is never labelled current once superseded')
   assert.equal(result.outcome.kind, 'published-with-error')
   if (result.outcome.kind === 'published-with-error') assert.equal(result.outcome.sessionId, 'session-a')
@@ -1188,9 +1221,11 @@ test('a retain refused after a supersession reports published-with-error + super
 
 test('a retain refused by a synchronous abort is superseded, never current', async () => {
   const h = harness()
+  h.setCreateResult('session-a')
   const controller = new AbortController()
+  const capture = await captureWorkspace(h, 'ws-a')
   h.setRetainHook(() => controller.abort())
-  const result = await h.lifecycle.create({ workspaceId: 'ws-a', sessionId: 'session-a', signal: controller.signal })
+  const result = await h.lifecycle.create({ workspaceId: 'ws-a', capture, signal: controller.signal })
   assert.equal(result.ownership, 'superseded')
   assert.equal(result.outcome.kind, 'published-with-error')
   if (result.outcome.kind === 'published-with-error') assert.equal(result.outcome.sessionId, 'session-a')
@@ -1506,7 +1541,6 @@ test('selected fork reports a post-publication title failure with the exact chil
   if (result.outcome.kind === 'published-with-error') {
     assert.equal(result.outcome.sessionId, 'session-title-partial')
     assert.equal(result.outcome.error.code, 'session/fork-child-title-failed')
-    assert.equal(result.outcome.handle, undefined)
   }
   assert.equal(result.ownership, 'current')
   assert.equal(h.calls.forks.length, 1, 'the published child is never forked twice')

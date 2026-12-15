@@ -18,20 +18,6 @@ const CI_WORKFLOW = new URL('../../.github/workflows/ci.yml', import.meta.url)
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..')
 const PACKAGE_JSON = join(REPO_ROOT, 'package.json')
 
-test('Source Mode runs each read parity proof once with a bounded blocking step', () => {
-  const { jobs } = parseYaml(readFileSync(CI_WORKFLOW, 'utf8'))
-  const { scripts } = JSON.parse(readFileSync(PACKAGE_JSON, 'utf8'))
-  for (const capability of ['session-read', 'surface-authority', 'task-read', 'presentation']) {
-    const command = `smoke:remote-${capability}-parity`
-    const steps = jobs['source-checks'].steps.filter(step => step.run === `pnpm ${command}`)
-    assert.equal(steps.length, 1, command)
-    assert.equal(steps[0].if, "env.DSH_MODE == 'source'", command)
-    assert.equal(steps[0]['timeout-minutes'], 2, command)
-    assert.ok(!steps[0]['continue-on-error'], command)
-    assert.equal(scripts[command], `node --import tsx/esm scripts/dsh-remote-${capability}-parity-smoke.mjs`)
-  }
-})
-
 test('Source Mode runs the Remote fixture after the vendored build, without duplicating npm compatibility', () => {
   const { jobs } = parseYaml(readFileSync(CI_WORKFLOW, 'utf8'))
   const steps = jobs['source-checks'].steps
@@ -40,15 +26,6 @@ test('Source Mode runs the Remote fixture after the vendored build, without dupl
   assert.ok(build >= 0 && fixture > build)
   assert.equal(steps[fixture].if, "env.DSH_MODE == 'source'")
   assert.ok(jobs['client-family-compat'].steps.some(step => step.run === 'pnpm compat:dsh:client-family'))
-})
-
-test('Source Mode independently runs bounded fork/rewind parity', () => {
-  const { jobs } = parseYaml(readFileSync(CI_WORKFLOW, 'utf8'))
-  const steps = jobs['source-checks'].steps.filter(step =>
-    step.run === 'pnpm smoke:remote-fork-rewind-parity')
-  assert.equal(steps.length, 1)
-  assert.equal(steps[0].if, "env.DSH_MODE == 'source'")
-  assert.equal(steps[0]['timeout-minutes'], 2)
 })
 
 // ── deprecated synchronous Session history reader freeze (WP2) ─────────────
@@ -115,8 +92,8 @@ test('an allowlisted call cannot be swapped for a different call site in the sam
   const life = testLifecycle({ after: t.onTestFinished })
   // Same file as an allowance, DIFFERENT expression: a per-file count would
   // excuse it; the file + normalized call-site key must not.
-  const allowance = DEPRECATED_READER_ALLOWLIST.find(entry => entry.file === 'src/app/direct/child-view.ts')
-  assert.ok(allowance !== undefined, 'the child-view reader debt entry exists')
+  const allowance = DEPRECATED_READER_ALLOWLIST.find(entry => entry.file === 'src/app/bootstrap/visual-snapshot.ts')
+  assert.ok(allowance !== undefined, 'the visual-snapshot reader debt entry exists')
   const { root, path } = syntheticSource(life, 'gate-swap-', allowance.file, 'export const events = session.snapshotEvents()\n')
   const offenders = scanDeprecatedReaders([path], { root })
   const { unallowed, stale } = classifyDeprecatedReaders(offenders)
@@ -126,7 +103,7 @@ test('an allowlisted call cannot be swapped for a different call site in the sam
 
 test('the exact allowlisted call site is accepted and leaves no stale allowance', (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
-  const allowance = DEPRECATED_READER_ALLOWLIST.find(entry => entry.file === 'src/app/direct/child-view.ts')
+  const allowance = DEPRECATED_READER_ALLOWLIST.find(entry => entry.file === 'src/app/bootstrap/visual-snapshot.ts')
   assert.ok(allowance !== undefined)
   const { root, path } = syntheticSource(life, 'gate-allow-', allowance.file, `${allowance.site}\n`)
   const offenders = scanDeprecatedReaders([path], { root })

@@ -188,13 +188,6 @@ const WEB_FIXED_OVERRIDES_YAML = WEB_FIXED_OVERRIDE_IDS.map(id => {
  * never mounted twice.
  */
 export const HOST_ONLY_PATCH = `# M4-B1 Host-only profile overlay: production Host rows only.
-- id: tui-app
-  disabled: true
-- id: pi-tui-extension-host
-  disabled: true
-- id: pi-tui-builtins
-  disabled: true
-
 # The Split Host's ONE Host Runtime row. The bundle DECLARES it (disabled by
 # default); this overlay only ENABLES it. Keeping the declaration — and its
 # config — out of this command-line overlay is required: the official
@@ -239,16 +232,6 @@ export const HOST_ONLY_PATCH = `# M4-B1 Host-only profile overlay: production Ho
 # Schedule row here.
 - id: pi-tui-schedule
   inject: [sessionController]
-# The three Direct-only activation prerequisites are DISABLED here: the
-# overlay already mounts the split-host-connection / split-host-file-upload /
-# split-host-session-controller rows exactly once, and a second Connection,
-# FileUploads or Session controller would give one Host PID two owners.
-- id: pi-tui-direct-connection
-  disabled: true
-- id: pi-tui-direct-file-upload
-  disabled: true
-- id: pi-tui-direct-session-controller
-  disabled: true
 
 - insert:
     # One official Connection owner (loopback /connect + /api) behind the

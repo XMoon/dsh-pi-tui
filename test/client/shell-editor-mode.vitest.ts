@@ -17,31 +17,35 @@ import { dirname, join } from 'node:path'
 import { TuiApp, type SubagentViewerTarget } from '../../src/tui-app.ts'
 import { EditorRegistry } from '../../src/extension/internal/editor-registry.ts'
 import { EditorSeatHolder } from '../../src/tui/interaction/editor-seat-holder.ts'
-import { createInputMemoryRecall } from '../../src/client/history/memory-recall.ts'
+import { createInputMemoryRecall, type InputMemoryRecall } from '../../src/client/history/memory-recall.ts'
 import { Text } from '@xmoon76/pi-tui'
 import type { EditorHost, ExtensionEditor } from '../../src/extension/public-types.ts'
 import { runOwned, type OwnedTaskOptions } from '../../src/runtime/process/tasks.ts'
 import { createDiag } from '../../src/runtime/process/diagnostics.ts'
-import { resetCommandCacheForTest, requestShellCandidates, setCompgenRunnerForTest } from '../../src/client/shell/compgen.ts'
 import { parseShellWords } from '../../src/client/shell/words.ts'
-import type { HostShellCompletionPort, HostShellCompletionRequest } from '../../src/runtime/host-shell-completion-port.ts'
-import { DirectHostShellCompletionPort } from '../../src/runtime/direct/host-shell-completion-direct.ts'
-import { DirectHostFilePort } from '../../src/runtime/direct/host-file-direct.ts'
-import type { HostFileScope } from '../../src/runtime/host-file-port.ts'
+import type { HostShellCompletionOutcome, HostShellCompletionPort, HostShellCompletionRequest } from '../../src/runtime/host-shell-completion-port.ts'
+import { RemoteHostFilePort } from '../../src/runtime/remote/host-file-remote.ts'
+import { createPiTuiHostFileReferenceRuntime } from '../../src/runtime/remote/pi-tui-file-reference-host-bridge.ts'
+import type { HostFilePort, HostFileScope } from '../../src/runtime/host-file-port.ts'
 
 /** The fixture's confirmed Workspace scope + registry over its root. */
 const SHELL_WORKSPACE_ID = 'workspace-shell'
 
-function workspacePort(cwd: string): DirectHostFilePort {
-  return new DirectHostFilePort(() => undefined, null, {
-    get: (name: string) => name === 'workspaceRegistry'
-      ? {
-          create: async () => { throw new Error('the fixture never creates a workspace') },
-          list: () => [],
-          get: (id: string) => id === SHELL_WORKSPACE_ID ? { path: cwd } : undefined,
-        }
-      : undefined,
+function workspacePort(cwd: string): HostFilePort {
+  const runtime = createPiTuiHostFileReferenceRuntime({
+    agentFor: () => undefined,
+    official: () => undefined,
+    fdPath: null,
+    workspaces: () => ({ get: (id: string) => id === SHELL_WORKSPACE_ID ? { path: cwd } : undefined }),
   })
+  const generation = { id: 1 }
+  return new RemoteHostFilePort(
+    {
+      list: async (sessionId, query, signal) => ({ ok: true, value: await runtime.list(sessionId, query, signal ?? new AbortController().signal) }),
+      listWorkspace: async (workspaceId, query, signal) => ({ ok: true, value: await runtime.listWorkspace(workspaceId, query, signal ?? new AbortController().signal) }),
+    },
+    { getSnapshot: () => generation, subscribe: () => () => {} },
+  )
 }
 
 function workspaceScope(): HostFileScope {
@@ -50,6 +54,7 @@ function workspaceScope(): HostFileScope {
 import { createHostShellPathCompletionBridge } from '../../src/runtime/remote/pi-tui-host-user-shell-host-bridge.ts'
 import { VirtualTerminal } from '../support/virtual-terminal.ts'
 import { testLifecycle, type TestLifecycle } from '../support/temp-lifecycle.ts'
+import { EMPTY_HOST_SHELL_COMPLETION } from '../support/host-shell-completion.ts'
 
 
 /** Re-vendor lifecycle follow-up P3: every TuiApp constructed in this file
@@ -58,8 +63,6 @@ import { testLifecycle, type TestLifecycle } from '../support/temp-lifecycle.ts'
  * never by stop() (see src/tui/process-slot.ts). */
 const { started: startedApps, disposeAll: disposeStartedApps } = createAppLifecycleGuard<TuiApp>()
 afterEach(() => {
-  setCompgenRunnerForTest(undefined)
-  resetCommandCacheForTest()
   disposeStartedApps()
 })
 
@@ -70,12 +73,36 @@ const owned = <T>(label: string, task: () => T | Promise<T>, options: Omit<Owned
   runOwned(label, task, { ...options, diag })
 }
 
-const directShellCompletion = new DirectHostShellCompletionPort(
-  () => process.cwd(),
-  id => ({ session: { id } }),
-  requestShellCandidates,
-  { complete: async () => { throw new Error('POSIX Direct must use its own path provider') } },
-)
+/** A semantic Host completion port with fixed non-path candidates and an
+ * optional real Host path bridge over one fixture root. */
+function fixedHostShellCompletion(
+  candidates: {
+    readonly commands?: readonly string[]
+    readonly variables?: readonly string[]
+    readonly subcommands?: readonly string[]
+    readonly paths?: readonly string[]
+  } = {},
+  options: { readonly pathRoot?: string } = {},
+): HostShellCompletionPort {
+  const bridge = options.pathRoot === undefined ? undefined : createHostShellPathCompletionBridge()
+  return {
+    pathLiteralDialect: 'bash',
+    async complete({ request, signal }) {
+      if (request.kind === 'commands') return { kind: 'ok', candidates: candidates.commands ?? [] }
+      if (request.kind === 'variables') return { kind: 'ok', candidates: candidates.variables ?? [] }
+      if (request.kind === 'subcommands') return { kind: 'ok', candidates: candidates.subcommands ?? [] }
+      if (request.kind === 'paths') {
+        if (bridge !== undefined && options.pathRoot !== undefined) {
+          return bridge.complete(options.pathRoot, request.prefix, signal)
+        }
+        return { kind: 'ok', candidates: candidates.paths ?? [] }
+      }
+      return { kind: 'ok', candidates: [] }
+    },
+  }
+}
+
+const defaultShellCompletion = fixedHostShellCompletion({ commands: ['git', 'gist', 'grep'] })
 
 
 /** A throwaway workspace (completion fixtures live under the cwd). */
@@ -92,6 +119,16 @@ function fixtureWithFiles(life: TestLifecycle): string {
   return root
 }
 
+function seededRecall(entries: readonly string[]): InputMemoryRecall {
+  const recall = createInputMemoryRecall()
+  recall.bindScope({ carrier: { connection: {}, binding: {} }, sessionId: 'shell-mode-session' })
+  recall.applySeed(
+    entries.map((text, index) => ({ messageId: `seed-${String(index)}`, text })),
+    'shell-mode-session',
+  )
+  return recall
+}
+
 function startApp(
   cwd: string,
   options: {
@@ -104,6 +141,10 @@ function startApp(
      * (fallback mode), the rest keep the unavailable default. */
     fileReferences?: import('../../src/runtime/host-file-port.ts').HostFilePort
     scope?: import('../../src/runtime/host-file-port.ts').HostFileScope
+    /** The Client-root process recall authority for recall-specific cases. */
+    inputRecall?: InputMemoryRecall
+    /** Semantic Host shell completion port for completion journeys. */
+    shellCompletion?: HostShellCompletionPort
   } = {},
 ): { vt: VirtualTerminal; app: TuiApp; submitted: string[]; accelerated: string[]; cancels: number } {
   const vt = new VirtualTerminal(100, 24)
@@ -121,7 +162,7 @@ function startApp(
     onSubagentSubmit: options.onSubagentSubmit,
     onExit: () => {},
     onCancel: () => { cancels += 1 },
-  })
+  }, { inputRecall: options.inputRecall })
   app.setCommandCompletions(
     options.commands ?? [],
     cwd,
@@ -130,7 +171,7 @@ function startApp(
     options.scope ?? workspaceScope(),
     undefined,
     [],
-    directShellCompletion,
+    options.shellCompletion ?? defaultShellCompletion,
   )
   app.start()
   startedApps.add(app)
@@ -379,10 +420,10 @@ test('a rejected submission restores the serialized text AND the mode', async (t
 
 test('history recall decodes serialized entries into mode + body', async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
-  const { vt, app } = startApp(fixtureWorkspace(life))
+  const recall = seededRecall(['!!pwd', '!pwd', 'hello'])
+  const { vt, app } = startApp(fixtureWorkspace(life), { inputRecall: recall })
   life.defer(() => app.stop())
   await vt.waitForRender()
-  app.seedInputHistory(['!!pwd', '!pwd', 'hello'])
   vt.sendInput('\x1b[A') // ↑: most recent entry
   await vt.waitForRender()
   assert.equal(app.inputModeForTest(), 'shell-local')
@@ -399,10 +440,10 @@ test('history recall decodes serialized entries into mode + body', async (t) => 
 
 test('history draft restore returns the ORIGINAL mode with the draft', async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
-  const { vt, app } = startApp(fixtureWorkspace(life))
+  const recall = seededRecall(['!!pwd', '!pwd'])
+  const { vt, app } = startApp(fixtureWorkspace(life), { inputRecall: recall })
   life.defer(() => app.stop())
   await vt.waitForRender()
-  app.seedInputHistory(['!!pwd', '!pwd'])
   vt.sendInput('hello')
   await vt.waitForRender()
   // The fork's ↑ on a non-empty line first moves the cursor to the line
@@ -420,10 +461,10 @@ test('history draft restore returns the ORIGINAL mode with the draft', async (t)
 
 test('a shell draft restores its shell mode after history browsing', async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
-  const { vt, app } = startApp(fixtureWorkspace(life))
+  const recall = seededRecall(['!!pwd'])
+  const { vt, app } = startApp(fixtureWorkspace(life), { inputRecall: recall })
   life.defer(() => app.stop())
   await vt.waitForRender()
-  app.seedInputHistory(['!!pwd'])
   vt.sendInput('!')
   vt.sendInput('git st')
   await vt.waitForRender()
@@ -445,13 +486,11 @@ test('shell command completion works in both shell modes and never writes the pr
   const { vt, app } = startApp(fixtureWorkspace(life))
   life.defer(() => app.stop())
   await vt.waitForRender()
-  // The completion source is the machine's REAL `compgen -A command`, whose
-  // candidate order is NOT sorted and is environment-dependent: the prefix
-  // `gi` also matches e.g. `ginstall-info` (Debian/Ubuntu) and `git-*` helpers,
-  // any of which may be offered first. Assert what the contract owns — the
-  // `git` candidate IS offered, accepting applies SOME completion of the typed
-  // prefix, and the synthetic `!` never enters the buffer — and never which
-  // candidate happens to come first.
+  // The completion source is the semantic Host port fixture, whose fixed
+  // candidate order makes the dropdown content deterministic. Assert what the
+  // contract owns — the `git` candidate IS offered, accepting applies SOME
+  // completion of the typed prefix, and the synthetic `!` never enters the
+  // buffer.
   const assertAppliedCompletion = (mode: string): void => {
     const text = app.seatTextForTest()
     // Shell completion may append a trailing separator after the candidate.
@@ -465,7 +504,7 @@ test('shell command completion works in both shell modes and never writes the pr
   vt.sendInput('gi')
   vt.sendInput('\t')
   await waitForDropdownRow(vt, 'git', 'command candidates in shell-context')
-  vt.sendInput('\t') // accept the first offered item (whose identity is the environment's)
+  vt.sendInput('\t')
   await vt.waitForRender()
   assertAppliedCompletion('shell-context')
   // shell-local: same completion path.
@@ -661,7 +700,7 @@ test('a shell-mode draft round-trips through a plugin editor handoff with its mo
   const vt = new VirtualTerminal(100, 24)
   const submitted: string[] = []
   const app = new TuiApp(vt, { onSubmit: (text) => submitted.push(text), onExit: () => {} }, { editorRegistry: registry })
-  app.setCommandCompletions([], fixtureWorkspace(life), null, undefined, undefined, undefined, [], directShellCompletion)
+  app.setCommandCompletions([], fixtureWorkspace(life), null, undefined, undefined, undefined, [], EMPTY_HOST_SHELL_COMPLETION)
   app.start()
   startedApps.add(app)
   life.defer(() => app.stop())
@@ -701,7 +740,7 @@ test('a plugin draft without a shell prefix restores in PROMPT mode (no stale !)
   const vt = new VirtualTerminal(100, 24)
   const submitted: string[] = []
   const app = new TuiApp(vt, { onSubmit: (text) => submitted.push(text), onExit: () => {} }, { editorRegistry: registry })
-  app.setCommandCompletions([], fixtureWorkspace(life), null, undefined, undefined, undefined, [], directShellCompletion)
+  app.setCommandCompletions([], fixtureWorkspace(life), null, undefined, undefined, undefined, [], EMPTY_HOST_SHELL_COMPLETION)
   app.start()
   startedApps.add(app)
   life.defer(() => app.stop())
@@ -750,7 +789,7 @@ test('task-browser routing and the footer hint follow the VISIBLE seat editor, n
     if (entered) opened += 1
     return entered
   }
-  app.setCommandCompletions([], fixtureWorkspace(life), null, undefined, undefined, undefined, [], directShellCompletion)
+  app.setCommandCompletions([], fixtureWorkspace(life), null, undefined, undefined, undefined, [], EMPTY_HOST_SHELL_COMPLETION)
   app.start()
   startedApps.add(app)
   life.defer(() => app.stop())
@@ -819,7 +858,7 @@ test('the ↓ hint is gated on the ROUTING gate, not host-editor emptiness (the 
     if (entered) opened += 1
     return entered
   }
-  app.setCommandCompletions([], fixtureWorkspace(life), null, undefined, undefined, undefined, [], directShellCompletion)
+  app.setCommandCompletions([], fixtureWorkspace(life), null, undefined, undefined, undefined, [], EMPTY_HOST_SHELL_COMPLETION)
   app.start()
   startedApps.add(app)
   life.defer(() => app.stop())
@@ -885,7 +924,7 @@ test('the plugin action sink steers the wire form and clears the editor', async 
     onExit: () => {},
     onSteer: (text) => steered.push(text),
   }, { editorRegistry: registry })
-  app.setCommandCompletions([], fixtureWorkspace(life), null, undefined, undefined, undefined, [], directShellCompletion)
+  app.setCommandCompletions([], fixtureWorkspace(life), null, undefined, undefined, undefined, [], EMPTY_HOST_SHELL_COMPLETION)
   app.start()
   startedApps.add(app)
   life.defer(() => app.stop())
@@ -925,7 +964,7 @@ test('a child viewer steer never enters the main process recall', async (t) => {
     onExit: () => {},
     onSteer: (text) => { steered.push(text) },
   }, { editorRegistry: registry, inputRecall: createInputMemoryRecall() })
-  app.setCommandCompletions([], fixtureWorkspace(life), null, undefined, undefined, undefined, [], directShellCompletion)
+  app.setCommandCompletions([], fixtureWorkspace(life), null, undefined, undefined, undefined, [], EMPTY_HOST_SHELL_COMPLETION)
   app.start()
   startedApps.add(app)
   life.defer(() => app.stop())
@@ -1024,7 +1063,7 @@ test('a busy Esc cancels BEFORE a consuming plugin editor sees it', async (t) =>
     onExit: () => {},
     onCancel: () => { cancels += 1 },
   }, { editorRegistry: registry })
-  app.setCommandCompletions([], fixtureWorkspace(life), null, undefined, undefined, undefined, [], directShellCompletion)
+  app.setCommandCompletions([], fixtureWorkspace(life), null, undefined, undefined, undefined, [], EMPTY_HOST_SHELL_COMPLETION)
   app.start()
   startedApps.add(app)
   life.defer(() => app.stop())
@@ -1188,7 +1227,7 @@ test('a plugin editor that DECLINES Esc still arms the host double-Esc cancel', 
     onExit: () => {},
     onCancel: () => { cancels += 1 },
   }, { editorRegistry: registry })
-  app.setCommandCompletions([], fixtureWorkspace(life), null, undefined, undefined, undefined, [], directShellCompletion)
+  app.setCommandCompletions([], fixtureWorkspace(life), null, undefined, undefined, undefined, [], EMPTY_HOST_SHELL_COMPLETION)
   app.start()
   startedApps.add(app)
   life.defer(() => app.stop())
@@ -1236,7 +1275,7 @@ test('a consumed plugin Esc disarms a window armed by a prior declined Esc', asy
     onExit: () => {},
     onCancel: () => { cancels += 1 },
   }, { editorRegistry: registry })
-  app.setCommandCompletions([], fixtureWorkspace(life), null, undefined, undefined, undefined, [], directShellCompletion)
+  app.setCommandCompletions([], fixtureWorkspace(life), null, undefined, undefined, undefined, [], EMPTY_HOST_SHELL_COMPLETION)
   app.start()
   startedApps.add(app)
   life.defer(() => app.stop())
@@ -1288,7 +1327,7 @@ test('a consumed onSingleEscape disarms the pending double-Esc window', async (t
     // that opened between the presses).
     onSingleEscape: () => { escCount += 1; return escCount === 2 },
   })
-  app.setCommandCompletions([], fixtureWorkspace(life), null, undefined, undefined, undefined, [], directShellCompletion)
+  app.setCommandCompletions([], fixtureWorkspace(life), null, undefined, undefined, undefined, [], EMPTY_HOST_SHELL_COMPLETION)
   app.start()
   startedApps.add(app)
   life.defer(() => app.stop())
@@ -1317,7 +1356,7 @@ test('the external editor round-trips the WIRE form (shell modes switchable in $
     openExternalEditor: async (draft) => { seenDraft = draft; return '!!pwd' },
     runOwned: owned,
   })
-  app.setCommandCompletions([], fixtureWorkspace(life), null, undefined, undefined, undefined, [], directShellCompletion)
+  app.setCommandCompletions([], fixtureWorkspace(life), null, undefined, undefined, undefined, [], EMPTY_HOST_SHELL_COMPLETION)
   app.start()
   startedApps.add(app)
   life.defer(() => app.stop())
@@ -1345,7 +1384,7 @@ test('a prompt-mode draft edited into a shell line in $EDITOR comes back as shel
     openExternalEditor: async () => '!pwd',
     runOwned: owned,
   })
-  app.setCommandCompletions([], fixtureWorkspace(life), null, undefined, undefined, undefined, [], directShellCompletion)
+  app.setCommandCompletions([], fixtureWorkspace(life), null, undefined, undefined, undefined, [], EMPTY_HOST_SHELL_COMPLETION)
   app.start()
   startedApps.add(app)
   life.defer(() => app.stop())
@@ -1405,26 +1444,14 @@ test('a shell-mode dropdown closes when Backspace returns to the prompt', async 
   const { vt, app } = startApp(fixtureWorkspace(life))
   life.defer(() => app.stop())
   await vt.waitForRender()
-  // Deterministic command list (the empty-prefix list is capped at 50 and
-  // locale-sorted — a fixed fake keeps the dropdown content stable).
-  setCompgenRunnerForTest((_cwd, expression) => Promise.resolve({
-    ok: true,
-    lines: expression.includes('compgen -A command') ? ['git', 'gist', 'grep'] : [],
-  }))
-  resetCommandCacheForTest()
-  try {
-    vt.sendInput('!')
-    await vt.waitForRender()
-    vt.sendInput('\t') // shell Tab with an empty prefix: the command list
-    await waitForDropdownRow(vt, 'git', 'shell command dropdown')
-    vt.sendInput('\x7f') // backspace on the empty shell body
-    await vt.waitForRender()
-    await waitForNoDropdownRow(vt, 'git', 'dropdown after the mode step-back')
-    assert.equal(app.inputModeForTest(), 'prompt', 'the mode steps back to the prompt')
-  } finally {
-    setCompgenRunnerForTest(undefined)
-    resetCommandCacheForTest()
-  }
+  vt.sendInput('!')
+  await vt.waitForRender()
+  vt.sendInput('\t') // shell Tab with an empty prefix: the Host command list
+  await waitForDropdownRow(vt, 'git', 'shell command dropdown')
+  vt.sendInput('\x7f') // backspace on the empty shell body
+  await vt.waitForRender()
+  await waitForNoDropdownRow(vt, 'git', 'dropdown after the mode step-back')
+  assert.equal(app.inputModeForTest(), 'prompt', 'the mode steps back to the prompt')
 })
 
 // ── PR review round: one-shot viewer mode ─────────────────────────────────
@@ -1458,44 +1485,37 @@ test('the Stable autocomplete extension query keeps the WIRE document in shell m
   app.setCommandCompletions([], fixtureWorkspace(life), null, async (query) => {
     queries.push({ lines: [...query.lines], cursorCol: query.cursorCol })
     return null
-  }, undefined, undefined, [], directShellCompletion)
+  }, undefined, undefined, [], EMPTY_HOST_SHELL_COMPLETION)
   app.start()
   startedApps.add(app)
   life.defer(() => app.stop())
   await vt.waitForRender()
-  // Force the host provider to return null (a failed compgen run), so the
-  // plugin chain is consulted.
-  setCompgenRunnerForTest(() => Promise.resolve({ ok: false, lines: [] }))
-  try {
-    // shell-context: the plugin must see the WIRE line `!gi`, never `gi`.
-    vt.sendInput('!')
-    vt.sendInput('gi')
-    vt.sendInput('\t')
-    await pollUntil(() => queries.length === 1, 'extension query in shell-context')
-    assert.deepEqual([...queries[0]!.lines], ['!gi'], 'a shell-context body reaches the plugin as the wire line')
-    assert.equal(queries[0]!.cursorCol, 3, 'the cursor shifts by the synthetic prefix')
-    // shell-local: `!!gi`.
-    app.setEditorText('')
-    await vt.waitForRender()
-    vt.sendInput('!')
-    vt.sendInput('!')
-    vt.sendInput('gi')
-    vt.sendInput('\t')
-    await pollUntil(() => queries.length === 2, 'shell query in shell-local')
-    assert.deepEqual([...queries[1]!.lines], ['!!gi'])
-    assert.equal(queries[1]!.cursorCol, 4)
-    // prompt mode: the body is the wire document as-is.
-    app.setEditorText('')
-    await vt.waitForRender()
-    vt.sendInput('gi')
-    vt.sendInput('\t')
-    await pollUntil(() => queries.length === 3, 'prompt-mode query')
-    assert.deepEqual([...queries[2]!.lines], ['gi'])
-    assert.equal(queries[2]!.cursorCol, 2)
-  } finally {
-    setCompgenRunnerForTest(undefined)
-    resetCommandCacheForTest()
-  }
+  // The empty Host completion answer makes the plugin chain the fallback.
+  // shell-context: the plugin must see the WIRE line `!gi`, never `gi`.
+  vt.sendInput('!')
+  vt.sendInput('gi')
+  vt.sendInput('\t')
+  await pollUntil(() => queries.length === 1, 'extension query in shell-context')
+  assert.deepEqual([...queries[0]!.lines], ['!gi'], 'a shell-context body reaches the plugin as the wire line')
+  assert.equal(queries[0]!.cursorCol, 3, 'the cursor shifts by the synthetic prefix')
+  // shell-local: `!!gi`.
+  app.setEditorText('')
+  await vt.waitForRender()
+  vt.sendInput('!')
+  vt.sendInput('!')
+  vt.sendInput('gi')
+  vt.sendInput('\t')
+  await pollUntil(() => queries.length === 2, 'shell query in shell-local')
+  assert.deepEqual([...queries[1]!.lines], ['!!gi'])
+  assert.equal(queries[1]!.cursorCol, 4)
+  // prompt mode: the body is the wire document as-is.
+  app.setEditorText('')
+  await vt.waitForRender()
+  vt.sendInput('gi')
+  vt.sendInput('\t')
+  await pollUntil(() => queries.length === 3, 'prompt-mode query')
+  assert.deepEqual([...queries[2]!.lines], ['gi'])
+  assert.equal(queries[2]!.cursorCol, 2)
 })
 
 // ── review round: paste chunk boundaries + autocomplete reopen ────────────
@@ -1613,30 +1633,24 @@ test('the Stable autocomplete extension query keeps the wire document on MULTILI
   app.setCommandCompletions([], fixtureWorkspace(life), null, async (query) => {
     queries.push({ lines: [...query.lines], cursorLine: query.cursorLine, cursorCol: query.cursorCol })
     return null
-  }, undefined, undefined, [], directShellCompletion)
+  }, undefined, undefined, [], EMPTY_HOST_SHELL_COMPLETION)
   app.start()
   startedApps.add(app)
   life.defer(() => app.stop())
   await vt.waitForRender()
-  setCompgenRunnerForTest(() => Promise.resolve({ ok: false, lines: [] }))
-  try {
-    // A multiline shell draft: wire line 0 carries the prefix, later
-    // lines are ordinary text.
-    vt.sendInput('!')
-    vt.sendInput('git status')
-    vt.sendInput('\n')
-    vt.sendInput('more')
-    await vt.waitForRender()
-    vt.sendInput('\t')
-    await pollUntil(() => queries.length === 1, 'multiline shell query on line 1')
-    assert.deepEqual([...queries[0]!.lines], ['!git status', 'more'],
-      'line 0 carries the wire prefix, later lines stay plain')
-    assert.equal(queries[0]!.cursorLine, 1)
-    assert.equal(queries[0]!.cursorCol, 4, 'a non-first-line cursor never shifts by the prefix')
-  } finally {
-    setCompgenRunnerForTest(undefined)
-    resetCommandCacheForTest()
-  }
+  // A multiline shell draft: wire line 0 carries the prefix, later
+  // lines are ordinary text.
+  vt.sendInput('!')
+  vt.sendInput('git status')
+  vt.sendInput('\n')
+  vt.sendInput('more')
+  await vt.waitForRender()
+  vt.sendInput('\t')
+  await pollUntil(() => queries.length === 1, 'multiline shell query on line 1')
+  assert.deepEqual([...queries[0]!.lines], ['!git status', 'more'],
+    'line 0 carries the wire prefix, later lines stay plain')
+  assert.equal(queries[0]!.cursorLine, 1)
+  assert.equal(queries[0]!.cursorCol, 4, 'a non-first-line cursor never shifts by the prefix')
 })
 
 
@@ -1666,7 +1680,7 @@ test('Ctrl+C on a BARE ! (empty body, shell mode) clears the mode and arms the e
     onSubmit: () => {},
     onExit: () => { exits += 1 },
   })
-  app.setCommandCompletions([], fixtureWorkspace(life), null, undefined, undefined, undefined, [], directShellCompletion)
+  app.setCommandCompletions([], fixtureWorkspace(life), null, undefined, undefined, undefined, [], EMPTY_HOST_SHELL_COMPLETION)
   app.start()
   startedApps.add(app)
   life.defer(() => app.stop())
@@ -1690,7 +1704,7 @@ test('a plugin DECLINED ! round-trips through the host shell mode into the wire 
   const registry = new EditorRegistry()
   const vt = new VirtualTerminal(100, 24)
   const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, { editorRegistry: registry })
-  app.setCommandCompletions([], fixtureWorkspace(life), null, undefined, undefined, undefined, [], directShellCompletion)
+  app.setCommandCompletions([], fixtureWorkspace(life), null, undefined, undefined, undefined, [], EMPTY_HOST_SHELL_COMPLETION)
   app.start()
   startedApps.add(app)
   life.defer(() => app.stop())
@@ -1737,22 +1751,26 @@ test('a plugin DECLINED ! round-trips through the host shell mode into the wire 
 test('absolute paths on either line in either shell mode apply without a duplicated slash', async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
   const root = fixtureWithFiles(life)
-  const { vt, app } = startApp(root, { commands: [{ name: 'image', description: 'Attach an image file' }] })
+  const { vt, app } = startApp(root, {
+    commands: [{ name: 'image', description: 'Attach an image file' }],
+    shellCompletion: fixedHostShellCompletion({}, { pathRoot: root }),
+  })
   life.defer(() => app.stop())
   const partial = join(root, 'sr')
   const completed = join(root, 'src') + '/'
+  const accepted = `'${completed}'`
   for (const prefix of ['!', '!!']) {
     for (const head of ['', 'git status\n']) {
+      const expected = head + accepted
       app.setDraft(prefix + head)
       await vt.waitForRender()
       vt.sendInput(partial)
       await vt.waitForRender()
-      assert.equal(app.isShowingAutocompleteForTest(), false)
-      vt.sendInput('\t')
-      await pollUntil(() => app.isShowingAutocompleteForTest() || app.seatTextForTest() === head + completed, 'absolute path completion ready')
+      if (!app.isShowingAutocompleteForTest() && app.seatTextForTest() !== expected) vt.sendInput('\t')
+      await pollUntil(() => app.isShowingAutocompleteForTest() || app.seatTextForTest() === expected, 'absolute path completion ready')
       if (app.isShowingAutocompleteForTest()) vt.sendInput('\t')
-      await pollUntil(() => app.seatTextForTest() === head + completed, 'absolute path applied')
-      assert.equal(app.getDraft(), prefix + head + completed)
+      await pollUntil(() => app.seatTextForTest() === expected, 'absolute path applied')
+      assert.equal(app.getDraft(), prefix + expected)
     }
   }
 })
@@ -1806,7 +1824,6 @@ test('Host path completion inserts literal Shell words before real command execu
   ]
   const bridge = createHostShellPathCompletionBridge()
   const hostShell: HostShellCompletionPort = {
-    pathAuthority: 'host',
     pathLiteralDialect: 'bash',
     async complete({ request, signal }) {
       if (request.kind !== 'paths') return { kind: 'ok', candidates: [] }
@@ -1887,7 +1904,6 @@ test('Host path completion inserts literal Shell words at a cursor mid-token', a
   writeFileSync(join(root, name), marker)
   const bridge = createHostShellPathCompletionBridge()
   const hostShell: HostShellCompletionPort = {
-    pathAuthority: 'host',
     pathLiteralDialect: 'bash',
     async complete({ request, signal }) {
       if (request.kind !== 'paths') return { kind: 'ok', candidates: [] }
@@ -1942,7 +1958,6 @@ test('Host mid-token path completion preserves the following separate words', as
   writeFileSync(join(root, name), marker)
   const bridge = createHostShellPathCompletionBridge()
   const hostShell: HostShellCompletionPort = {
-    pathAuthority: 'host',
     pathLiteralDialect: 'bash',
     async complete({ request, signal }) {
       if (request.kind !== 'paths') return { kind: 'ok', candidates: [] }
@@ -1989,30 +2004,24 @@ test('Host mid-token path completion preserves the following separate words', as
 test('a quoted $VAR completion keeps its quote and never appends a quoted space', async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
   const root = fixtureWorkspace(life)
-  setCompgenRunnerForTest(() => Promise.resolve({ ok: true, lines: ['HOME'] }))
-  try {
-    const vt = new VirtualTerminal(120, 32)
-    const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} })
-    app.setCommandCompletions([], root, null, undefined, undefined, undefined, [], directShellCompletion)
-    app.start()
-    startedApps.add(app)
-    life.defer(() => app.stop())
-    await vt.waitForRender()
-    vt.sendInput('!')
-    vt.sendInput('echo "$HO')
-    await vt.waitForRender()
+  const vt = new VirtualTerminal(120, 32)
+  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} })
+  app.setCommandCompletions([], root, null, undefined, undefined, undefined, [], fixedHostShellCompletion({ variables: ['HOME'] }))
+  app.start()
+  startedApps.add(app)
+  life.defer(() => app.stop())
+  await vt.waitForRender()
+  vt.sendInput('!')
+  vt.sendInput('echo "$HO')
+  await vt.waitForRender()
+  vt.sendInput('\t')
+  await vt.waitForRender()
+  if (app.isShowingAutocompleteForTest()) {
     vt.sendInput('\t')
     await vt.waitForRender()
-    if (app.isShowingAutocompleteForTest()) {
-      vt.sendInput('\t')
-      await vt.waitForRender()
-    }
-    assert.equal(app.seatTextForTest(), 'echo "$HOME',
-      'the quoted variable keeps its opening quote and adds no space inside it')
-  } finally {
-    setCompgenRunnerForTest(undefined)
-    resetCommandCacheForTest()
   }
+  assert.equal(app.seatTextForTest(), 'echo "$HOME',
+    'the quoted variable keeps its opening quote and adds no space inside it')
 })
 
 test('Host path completion starts a new word after an unquoted control operator', async (t) => {
@@ -2023,7 +2032,6 @@ test('Host path completion starts a new word after an unquoted control operator'
   chmodSync(join(root, name), 0o755)
   const bridge = createHostShellPathCompletionBridge()
   const hostShell: HostShellCompletionPort = {
-    pathAuthority: 'host',
     pathLiteralDialect: 'bash',
     async complete({ request, signal }) {
       if (request.kind !== 'paths') return { kind: 'ok', candidates: [] }
@@ -2069,7 +2077,6 @@ test('Host command completion starts a new word after an unquoted control operat
   const root = fixtureWorkspace(life)
   const requests: HostShellCompletionRequest[] = []
   const hostShell: HostShellCompletionPort = {
-    pathAuthority: 'host',
     pathLiteralDialect: 'bash',
     async complete({ request }) {
       requests.push(request)
@@ -2119,7 +2126,6 @@ test('Host path completion at a cursor before an opening quote replaces the quot
   writeFileSync(join(root, name), marker)
   const bridge = createHostShellPathCompletionBridge()
   const hostShell: HostShellCompletionPort = {
-    pathAuthority: 'host',
     pathLiteralDialect: 'bash',
     async complete({ request, signal }) {
       if (request.kind !== 'paths') return { kind: 'ok', candidates: [] }
@@ -2162,7 +2168,7 @@ test('Host path completion at a cursor before an opening quote replaces the quot
   assert.equal(executed.stdout, marker)
 })
 
-test('a Stable extension suggestion applies through the wire adapter symmetrically', async (t) => {
+test('a Strict extension suggestion cannot rewrite a shell path without a current Host result', async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
   const vt = new VirtualTerminal(100, 24)
   let queries = 0
@@ -2178,7 +2184,7 @@ test('a Stable extension suggestion applies through the wire adapter symmetrical
       ],
       prefix: '/zzz-no-such',
     }
-  }, undefined, undefined, [], directShellCompletion)
+  }, undefined, undefined, [], EMPTY_HOST_SHELL_COMPLETION)
   app.start()
   startedApps.add(app)
   life.defer(() => app.stop())
@@ -2191,13 +2197,14 @@ test('a Stable extension suggestion applies through the wire adapter symmetrical
   await vt.waitForRender()
   await waitForNoDropdownRow(vt, 'zzz-no-such-dir', 'no extension dropdown during natural typing')
   assert.equal(queries, 0, 'a natural trigger on a shell-mode path never consults the plugin chain')
-  // Tab (force) consults the plugin chain with the WIRE document, and
-  // the accepted suggestion applies symmetrically into the bare body.
+  // Tab (force) consults the plugin chain with the WIRE document. The
+  // extension row is not a current Host Shell result, so accepting it must
+  // not rewrite the draft through a Client path fallback.
   vt.sendInput('\t')
   await waitForDropdownRow(vt, 'zzz-no-such-dir', 'extension suggestion in shell mode')
   vt.sendInput('\t') // accept
   await vt.waitForRender()
-  assert.equal(app.seatTextForTest(), '/zzz-no-such-dir/', 'the extension apply lands in the bare body without a doubled slash')
+  assert.equal(app.seatTextForTest(), '/zzz-no-such', 'a Strict extension path row leaves the shell path unchanged')
 })
 
 // ── review round: capability-gated mode setter in the fallback ────────────
@@ -2282,66 +2289,53 @@ test('a Stable extension prefix computed on the WIRE line applies without corrup
     // legitimately includes the synthetic `!`.
     items: [{ value: 'checkout', label: 'checkout' }],
     prefix: '!ch',
-  }), undefined, undefined, [], directShellCompletion)
+  }), undefined, undefined, [], EMPTY_HOST_SHELL_COMPLETION)
   app.start()
   startedApps.add(app)
   life.defer(() => app.stop())
   await vt.waitForRender()
-  // Force the host provider to return null (a failed compgen run) so the
-  // plugin chain is consulted. ONE item is auto-applied by the fork on
-  // the first forced Tab — the exact path that must not corrupt.
-  setCompgenRunnerForTest(() => Promise.resolve({ ok: false, lines: [] }))
-  resetCommandCacheForTest()
-  try {
-    vt.sendInput('!')
-    vt.sendInput('ch')
-    vt.sendInput('\t')
-    await vt.waitForRender()
-    assert.equal(app.seatTextForTest(), 'checkout ', 'a wire-prefixed extension prefix must apply cleanly')
-    assert.ok(!app.seatTextForTest().startsWith('heckout'), 'the prefix must never be doubled or stripped twice')
-  } finally {
-    setCompgenRunnerForTest(undefined)
-    resetCommandCacheForTest()
-  }
+  // The empty Host completion answer makes the plugin chain the fallback. ONE
+  // item is auto-applied by the fork on the first forced Tab — the exact path
+  // that must not corrupt.
+  vt.sendInput('!')
+  vt.sendInput('ch')
+  vt.sendInput('\t')
+  await vt.waitForRender()
+  assert.equal(app.seatTextForTest(), 'checkout ', 'a wire-prefixed extension prefix must apply cleanly')
+  assert.ok(!app.seatTextForTest().startsWith('heckout'), 'the prefix must never be doubled or stripped twice')
 })
 
 // ── review round: prefix normalization never strips a mid-body ! ──────────
 
-test('a mid-body ! completion token (echo !ch) keeps its literal !', async (t) => {
+test('a mid-body ! completion token (echo hi; !ch) keeps its literal !', async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
   const vt = new VirtualTerminal(100, 24)
   const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} })
   app.setCommandCompletions([], fixtureWorkspace(life), null, async () => ({
-    // The word being completed is `!ch` — the `!` is a LITERAL body
-    // character (the synthetic prefix sits at the wire line start), so
-    // the extension prefix includes it and it must survive the apply.
+    // The command word being completed is `!ch` — the `!` is a LITERAL body
+    // character (the synthetic prefix sits at the wire line start), so the
+    // extension prefix includes it and it must survive the apply.
     items: [{ value: '!checkout', label: '!checkout' }],
     prefix: '!ch',
-  }), undefined, undefined, [], directShellCompletion)
+  }), undefined, undefined, [], EMPTY_HOST_SHELL_COMPLETION)
   app.start()
   startedApps.add(app)
   life.defer(() => app.stop())
   await vt.waitForRender()
-  setCompgenRunnerForTest(() => Promise.resolve({ ok: false, lines: [] }))
-  try {
-    vt.sendInput('!')
-    vt.sendInput('echo !ch')
-    vt.sendInput('\t')
-    await vt.waitForRender()
-    assert.equal(app.seatTextForTest(), 'echo !checkout',
-      'a mid-body literal ! must never be stripped by the prefix normalization')
-  } finally {
-    setCompgenRunnerForTest(undefined)
-    resetCommandCacheForTest()
-  }
+  vt.sendInput('!')
+  vt.sendInput('echo hi; !ch')
+  vt.sendInput('\t')
+  await vt.waitForRender()
+  assert.equal(app.seatTextForTest(), 'echo hi; !checkout ',
+    'a mid-body literal ! must never be stripped by the prefix normalization')
 })
 
 test('an incomplete CSI tail buffers without loss and stitches a split sequence', async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
-  const { vt, app } = startApp(fixtureWorkspace(life))
+  const recall = seededRecall(['accepted command'])
+  const { vt, app } = startApp(fixtureWorkspace(life), { inputRecall: recall })
   life.defer(() => app.stop())
   await vt.waitForRender()
-  app.seedInputHistory(['accepted command'])
   // A lone incomplete CSI tail: buffered, never rendered, never crashes.
   vt.sendInput('\x1b[')
   await vt.waitForRender()
@@ -2377,30 +2371,24 @@ test('the extension chain is NOT consulted on a continuation-line natural / trig
       ],
       prefix: '/zzz-no-such',
     }
-  }, undefined, undefined, [], directShellCompletion)
+  }, undefined, undefined, [], EMPTY_HOST_SHELL_COMPLETION)
   app.start()
   startedApps.add(app)
   life.defer(() => app.stop())
   await vt.waitForRender()
-  setCompgenRunnerForTest(() => Promise.resolve({ ok: false, lines: [] }))
-  try {
-    // A multiline shell draft: natural typing of a path on the
-    // CONTINUATION line must not consult the plugin chain.
-    vt.sendInput('!')
-    vt.sendInput('git status')
-    vt.sendInput('\n')
-    vt.sendInput('/zzz-no-such')
-    await vt.waitForRender()
-    await waitForNoDropdownRow(vt, 'zzz-no-such-dir', 'no extension dropdown during continuation-line typing')
-    assert.equal(queries, 0, 'a continuation-line natural / trigger never consults the plugin chain')
-    // Tab (force) still consults it with the wire document.
-    vt.sendInput('\t')
-    await waitForDropdownRow(vt, 'zzz-no-such-dir', 'extension suggestion on the continuation line via Tab')
-    assert.equal(queries, 1, 'Tab consults the plugin chain exactly once')
-  } finally {
-    setCompgenRunnerForTest(undefined)
-    resetCommandCacheForTest()
-  }
+  // A multiline shell draft: natural typing of a path on the
+  // CONTINUATION line must not consult the plugin chain.
+  vt.sendInput('!')
+  vt.sendInput('git status')
+  vt.sendInput('\n')
+  vt.sendInput('/zzz-no-such')
+  await vt.waitForRender()
+  await waitForNoDropdownRow(vt, 'zzz-no-such-dir', 'no extension dropdown during continuation-line typing')
+  assert.equal(queries, 0, 'a continuation-line natural / trigger never consults the plugin chain')
+  // Tab (force) still consults it with the wire document.
+  vt.sendInput('\t')
+  await waitForDropdownRow(vt, 'zzz-no-such-dir', 'extension suggestion on the continuation line via Tab')
+  assert.equal(queries, 1, 'Tab consults the plugin chain exactly once')
 })
 
 // ── review round: plugin-consumed input notifies seat subscribers ─────────
@@ -2461,41 +2449,35 @@ test('completion uses the VISIBLE seat mode — a hidden host shell mode never l
   app.setCommandCompletions([], fixtureWorkspace(life), null, async (query) => {
     queries.push({ lines: [...query.lines] })
     return null
-  }, undefined, undefined, [], directShellCompletion)
+  }, undefined, undefined, [], EMPTY_HOST_SHELL_COMPLETION)
   app.start()
   startedApps.add(app)
   life.defer(() => app.stop())
   await vt.waitForRender()
-  setCompgenRunnerForTest(() => Promise.resolve({ ok: false, lines: [] }))
   let handle: { dispose(): void } | undefined
-  try {
-    // The HOST enters shell mode, then a plugin editor takes the seat —
-    // the hidden host keeps its shell mode, but the VISIBLE editor is a
-    // prompt-semantics plugin.
-    vt.sendInput('!')
-    await vt.waitForRender()
-    const created: ReturnType<typeof pluginEditor>[] = []
-    handle = registry.register({
-      id: 'completion-plugin',
-      priority: 0,
-      create: () => {
-        const editor = pluginEditor()
-        editor.handleInput = () => false // decline: host fallback owns editing
-        created.push(editor)
-        return editor
-      },
-    }, 'plugin')
-    app.reconcileEditorNow()
-    await vt.waitForRender()
-    created[0]!.setText('ch')
-    vt.sendInput('\t')
-    await pollUntil(() => queries.length === 1, 'extension query through the plugin seat')
-    assert.deepEqual([...queries[0]!.lines], ['ch'],
-      'a prompt-semantics plugin seat must never get the hidden host\'s synthetic ! prefix')
-  } finally {
-    setCompgenRunnerForTest(undefined)
-    resetCommandCacheForTest()
-  }
+  // The HOST enters shell mode, then a plugin editor takes the seat —
+  // the hidden host keeps its shell mode, but the VISIBLE editor is a
+  // prompt-semantics plugin.
+  vt.sendInput('!')
+  await vt.waitForRender()
+  const created: ReturnType<typeof pluginEditor>[] = []
+  handle = registry.register({
+    id: 'completion-plugin',
+    priority: 0,
+    create: () => {
+      const editor = pluginEditor()
+      editor.handleInput = () => false // decline: host fallback owns editing
+      created.push(editor)
+      return editor
+    },
+  }, 'plugin')
+  app.reconcileEditorNow()
+  await vt.waitForRender()
+  created[0]!.setText('ch')
+  vt.sendInput('\t')
+  await pollUntil(() => queries.length === 1, 'extension query through the plugin seat')
+  assert.deepEqual([...queries[0]!.lines], ['ch'],
+    'a prompt-semantics plugin seat must never get the hidden host\'s synthetic ! prefix')
   handle?.dispose()
   app.reconcileEditorNow()
 })
@@ -2543,7 +2525,7 @@ test('a replacement editor submit keeps the shell wire form through the host fal
   const vt = new VirtualTerminal(100, 24)
   const submitted: string[] = []
   const app = new TuiApp(vt, { onSubmit: (text) => submitted.push(text), onExit: () => {} }, { editorRegistry: registry })
-  app.setCommandCompletions([], fixtureWorkspace(life), null, undefined, undefined, undefined, [], directShellCompletion)
+  app.setCommandCompletions([], fixtureWorkspace(life), null, undefined, undefined, undefined, [], EMPTY_HOST_SHELL_COMPLETION)
   app.start()
   startedApps.add(app)
   life.defer(() => app.stop())
@@ -2596,10 +2578,22 @@ test('a replacement plugin Tab runs the shell completion grammar of the wire doc
   const vt = new VirtualTerminal(100, 24)
   const queries: { lines: readonly string[]; cursorCol: number }[] = []
   const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, { editorRegistry: registry })
+  let commandCompletionAvailable = true
+  let completionCalls = 0
+  const shellCompletion: HostShellCompletionPort = {
+    pathLiteralDialect: 'bash',
+    async complete({ request }) {
+      completionCalls += 1
+      if (!commandCompletionAvailable) return { kind: 'unavailable', reason: 'Host completion unavailable' }
+      return request.kind === 'commands'
+        ? { kind: 'ok', candidates: ['git', 'gist'] }
+        : { kind: 'ok', candidates: [] }
+    },
+  }
   app.setCommandCompletions([], fixtureWorkspace(life), null, async (query) => {
     queries.push({ lines: [...query.lines], cursorCol: query.cursorCol })
     return null
-  }, undefined, undefined, [], directShellCompletion)
+  }, undefined, undefined, [], shellCompletion)
   app.start()
   startedApps.add(app)
   life.defer(() => app.stop())
@@ -2619,49 +2613,35 @@ test('a replacement plugin Tab runs the shell completion grammar of the wire doc
   app.reconcileEditorNow()
   await vt.waitForRender()
   const plugin = created[0]!
-  let compgenCalls = 0
-  try {
-    // The plugin document is the WIRE form: `!gi` is a shell-context
-    // document, so a declined Tab must run the SHELL command grammar
-    // (compgen) — the prompt-mode grammar would never invoke compgen.
-    setCompgenRunnerForTest((_cwd, expression) => {
-      compgenCalls += 1
-      return Promise.resolve({
-        ok: true,
-        lines: expression.includes('compgen -A command') ? ['git', 'gist'] : [],
-      })
-    })
-    plugin.setText('!gi')
-    plugin.setCursor(plugin.getText().length)
-    vt.sendInput('\t')
-    await pollUntil(() => compgenCalls === 1, 'the shell compgen ran through the plugin seat')
-    // The dropdown opens asynchronously inside the hidden host editor;
-    // waitForRender (the repository's settle helper: nextTick + 20ms
-    // flush) drains the completion microtask chain AND the render
-    // pipeline, so the second Tab deterministically hits an OPEN
-    // dropdown — no fixed-delay race. It then applies its selection
-    // synchronously and the fallback syncs the completed command back
-    // into the plugin wire document.
-    await vt.waitForRender()
-    vt.sendInput('\t')
-    await pollUntil(() => plugin.getText() === '!git ',
-      'the shell completion applies into the plugin wire document')
-    // The extension chain (host provider returns null) sees the WIRE line
-    // with the synthetic prefix and the shifted cursor — the shell
-    // semantics must survive the plugin seat. (The compgen result cache
-    // must drop Phase A's command list, or the host provider still wins.)
-    resetCommandCacheForTest()
-    setCompgenRunnerForTest(() => Promise.resolve({ ok: false, lines: [] }))
-    plugin.setText('!gi')
-    plugin.setCursor(3)
-    vt.sendInput('\t')
-    await pollUntil(() => queries.length === 1, 'extension query through the shell wire plugin seat')
-    assert.deepEqual([...queries[0]!.lines], ['!gi'], 'the extension query sees the wire line through the plugin seat')
-    assert.equal(queries[0]!.cursorCol, 3, 'the wire cursor shifts by the synthetic prefix')
-  } finally {
-    setCompgenRunnerForTest(undefined)
-    resetCommandCacheForTest()
-  }
+  // The plugin document is the WIRE form: `!gi` is a shell-context
+  // document, so a declined Tab must run the SHELL command grammar
+  // through the Host completion port — the prompt-mode grammar would never
+  // issue a command completion request.
+  plugin.setText('!gi')
+  plugin.setCursor(plugin.getText().length)
+  vt.sendInput('\t')
+  await pollUntil(() => completionCalls === 1, 'the Host shell completion ran through the plugin seat')
+  // The dropdown opens asynchronously inside the hidden host editor;
+  // waitForRender (the repository's settle helper: nextTick + 20ms
+  // flush) drains the completion microtask chain AND the render
+  // pipeline, so the second Tab deterministically hits an OPEN
+  // dropdown — no fixed-delay race. It then applies its selection
+  // synchronously and the fallback syncs the completed command back
+  // into the plugin wire document.
+  await vt.waitForRender()
+  vt.sendInput('\t')
+  await pollUntil(() => plugin.getText() === '!git ',
+    'the shell completion applies into the plugin wire document')
+  // The extension chain (Host completion unavailable) sees the WIRE line
+  // with the synthetic prefix and the shifted cursor — the shell
+  // semantics must survive the plugin seat.
+  commandCompletionAvailable = false
+  plugin.setText('!gi')
+  plugin.setCursor(3)
+  vt.sendInput('\t')
+  await pollUntil(() => queries.length === 1, 'extension query through the shell wire plugin seat')
+  assert.deepEqual([...queries[0]!.lines], ['!gi'], 'the extension query sees the wire line through the plugin seat')
+  assert.equal(queries[0]!.cursorCol, 3, 'the wire cursor shifts by the synthetic prefix')
   handle.dispose()
   app.reconcileEditorNow()
 })
@@ -2670,8 +2650,23 @@ test('a text change after a declined Tab cancels the stale dropdown (no stale ac
   const life = testLifecycle({ after: t.onTestFinished })
   const registry = new EditorRegistry()
   const vt = new VirtualTerminal(100, 24)
+  let completionCalls = 0
+  let resolveRefresh: ((result: HostShellCompletionOutcome) => void) | undefined
+  const refresh = new Promise<HostShellCompletionOutcome>((resolve) => { resolveRefresh = resolve })
+  const shellCompletion: HostShellCompletionPort = {
+    pathLiteralDialect: 'bash',
+    async complete({ request }) {
+      completionCalls += 1
+      if (completionCalls === 1) {
+        return request.kind === 'variables'
+          ? { kind: 'ok', candidates: ['git', 'gist'] }
+          : { kind: 'ok', candidates: [] }
+      }
+      return refresh
+    },
+  }
   const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, { editorRegistry: registry })
-  app.setCommandCompletions([], fixtureWorkspace(life), null, undefined, undefined, undefined, [], directShellCompletion)
+  app.setCommandCompletions([], fixtureWorkspace(life), null, undefined, undefined, undefined, [], shellCompletion)
   app.start()
   startedApps.add(app)
   life.defer(() => app.stop())
@@ -2690,24 +2685,15 @@ test('a text change after a declined Tab cancels the stale dropdown (no stale ac
   app.reconcileEditorNow()
   await vt.waitForRender()
   const plugin = created[0]!
-  // Variable completion (`$VAR`) is NOT cached (unlike the command list),
-  // so the refresh after the text change really consults the stub: call 1
-  // resolves immediately (the first dropdown), call 2 stays PENDING while
-  // the user edits — the window where a stale accept could land.
-  let compgenCalls = 0
-  let resolveRefresh: ((run: { ok: boolean; lines: string[] }) => void) | undefined
-  const refresh = new Promise<{ ok: boolean; lines: string[] }>((resolve) => { resolveRefresh = resolve })
-  setCompgenRunnerForTest((_cwd, expression) => {
-    compgenCalls += 1
-    if (compgenCalls === 1) return Promise.resolve({ ok: true, lines: ['git', 'gist'] })
-    return refresh
-  })
+  // The Host completion port resolves the first request immediately and
+  // keeps the refresh pending while the user edits — the window where a
+  // stale accept could land.
   try {
     // Tab 1: the shell dropdown opens for `$g` (hidden host editor).
     plugin.setText('!echo $g')
     plugin.setCursor(plugin.getText().length)
     vt.sendInput('\t')
-    await pollUntil(() => compgenCalls === 1 && app.isShowingAutocompleteForTest(), 'the first variable dropdown opened')
+    await pollUntil(() => completionCalls === 1 && app.isShowingAutocompleteForTest(), 'the first variable dropdown opened')
     await vt.waitForRender()
     // The user edits the value: the staged document differs from the
     // dropdown's context, so the fallback must cancel the stale dropdown
@@ -2722,15 +2708,13 @@ test('a text change after a declined Tab cancels the stale dropdown (no stale ac
     assert.equal(plugin.getText(), '!echo $gs', 'a stale dropdown must never accept into the edited document')
     // The pending refresh resolves with the FRESH candidates; the next Tab
     // accepts through the NEW dropdown into the plugin wire document.
-    resolveRefresh!({ ok: true, lines: ['gsomething', 'gsuffix'] })
+    resolveRefresh!({ kind: 'ok', candidates: ['gsomething', 'gsuffix'] })
     await pollUntil(() => app.isShowingAutocompleteForTest(), 'fresh dropdown opened')
     vt.sendInput('\t')
     await pollUntil(() => plugin.getText() === '!echo $gsomething ',
       'the fresh completion applies into the plugin wire document')
   } finally {
-    resolveRefresh?.({ ok: true, lines: [] })
-    setCompgenRunnerForTest(undefined)
-    resetCommandCacheForTest()
+    resolveRefresh?.({ kind: 'ok', candidates: [] })
   }
   handle.dispose()
   app.reconcileEditorNow()
@@ -2740,8 +2724,18 @@ test('a declined pageUp/pageDown keeps the open dropdown alive (fork parity)', a
   const life = testLifecycle({ after: t.onTestFinished })
   const registry = new EditorRegistry()
   const vt = new VirtualTerminal(100, 24)
+  let completionCalls = 0
+  const shellCompletion: HostShellCompletionPort = {
+    pathLiteralDialect: 'bash',
+    async complete({ request }) {
+      completionCalls += 1
+      return request.kind === 'variables'
+        ? { kind: 'ok', candidates: ['git1', 'git2'] }
+        : { kind: 'ok', candidates: [] }
+    },
+  }
   const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, { editorRegistry: registry })
-  app.setCommandCompletions([], fixtureWorkspace(life), null, undefined, undefined, undefined, [], directShellCompletion)
+  app.setCommandCompletions([], fixtureWorkspace(life), null, undefined, undefined, undefined, [], shellCompletion)
   app.start()
   startedApps.add(app)
   life.defer(() => app.stop())
@@ -2760,37 +2754,27 @@ test('a declined pageUp/pageDown keeps the open dropdown alive (fork parity)', a
   app.reconcileEditorNow()
   await vt.waitForRender()
   const plugin = created[0]!
-  // Variable completion (uncached) so every request consults the stub.
-  let compgenCalls = 0
-  setCompgenRunnerForTest(() => {
-    compgenCalls += 1
-    return Promise.resolve({ ok: true, lines: ['git1', 'git2'] })
-  })
-  try {
-    // Tab 1: the shell dropdown opens.
-    plugin.setText('!echo $g')
-    plugin.setCursor(plugin.getText().length)
-    vt.sendInput('\t')
-    await pollUntil(() => compgenCalls === 1 && app.isShowingAutocompleteForTest(), 'variable dropdown opened')
-    await vt.waitForRender()
-    // pageUp is a dropdown interaction (the vendored SelectList navigates
-    // its selection on it): it must NOT force-close the dropdown, so the
-    // next Tab accepts the still-open dropdown's selection SYNCHRONOUSLY
-    // (no fresh completion request — compgenCalls stays put).
-    vt.sendInput('\x1b[5~') // pageUp
-    await vt.waitForRender()
-    vt.sendInput('\x1b[6~') // pageDown
-    assert.equal(app.isShowingAutocompleteForTest(), true)
-    const callsAfterPageUp = compgenCalls
-    vt.sendInput('\t')
-    await pollUntil(() => plugin.getText() !== '!echo $g',
-      'the pageUp-surviving dropdown accepts on the next Tab')
-    assert.equal(compgenCalls, callsAfterPageUp,
-      'the accept after pageUp must reuse the OPEN dropdown, never fire a fresh request')
-  } finally {
-    setCompgenRunnerForTest(undefined)
-    resetCommandCacheForTest()
-  }
+  // Variable completion (uncached) so every request consults the Host port.
+  // Tab 1: the shell dropdown opens.
+  plugin.setText('!echo $g')
+  plugin.setCursor(plugin.getText().length)
+  vt.sendInput('\t')
+  await pollUntil(() => completionCalls === 1 && app.isShowingAutocompleteForTest(), 'variable dropdown opened')
+  await vt.waitForRender()
+  // pageUp is a dropdown interaction (the vendored SelectList navigates
+  // its selection on it): it must NOT force-close the dropdown, so the
+  // next Tab accepts the still-open dropdown's selection SYNCHRONOUSLY
+  // (no fresh completion request — completionCalls stays put).
+  vt.sendInput('\x1b[5~') // pageUp
+  await vt.waitForRender()
+  vt.sendInput('\x1b[6~') // pageDown
+  assert.equal(app.isShowingAutocompleteForTest(), true)
+  const callsAfterPageUp = completionCalls
+  vt.sendInput('\t')
+  await pollUntil(() => plugin.getText() !== '!echo $g',
+    'the pageUp-surviving dropdown accepts on the next Tab')
+  assert.equal(completionCalls, callsAfterPageUp,
+    'the accept after pageUp must reuse the OPEN dropdown, never fire a fresh request')
   handle.dispose()
   app.reconcileEditorNow()
 })
@@ -2820,7 +2804,7 @@ test('a synchronous rejection restore survives the fallback sync-back', async (t
     },
     onExit: () => {},
   }, { editorRegistry: registry })
-  app.setCommandCompletions([], fixtureWorkspace(life), null, undefined, undefined, undefined, [], directShellCompletion)
+  app.setCommandCompletions([], fixtureWorkspace(life), null, undefined, undefined, undefined, [], EMPTY_HOST_SHELL_COMPLETION)
   app.start()
   startedApps.add(app)
   life.defer(() => app.stop())

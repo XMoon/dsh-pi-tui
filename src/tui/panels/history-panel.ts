@@ -24,11 +24,13 @@
  * {@link module:@xmoon76/dsh-pi-tui/tui/components/source-text-layout} (the
  * same mapping the Job Command page uses).
  *
- * State machine: closed → open(current/session, query="") → searching
- * (debounced) → ready → accepted → closed. Esc = cancel (the editor draft is
- * untouched — the panel never previews into it); Enter = accept (the selected
- * `content` goes to the CURRENT editor through the app's `setEditorText`,
- * NEVER a submit); Tab = scope cycle with the query preserved; Ctrl+C = cancel.
+ * State machine: closed → open(session/all, query="") → searching → ready →
+ * accepted → closed; the official Remote seat owns debounce/query/body
+ * settlement and this panel consumes its committed view. Esc = cancel (the
+ * editor draft is untouched — the panel never previews into it); Enter = accept
+ * (the selected `content` goes to the CURRENT editor through the app's
+ * `setEditorText`, NEVER a submit); Tab = scope cycle with the query preserved;
+ * Ctrl+C = cancel.
  *
  * Pointer contract (Transcript Fullscreen ONLY): the alt screen's single
  * native SGR parser dispatches press/drag/release into this component. A result
@@ -49,9 +51,7 @@ import { Input } from '@xmoon76/pi-tui'
 import { dispatchMouseEvent } from '@xmoon76/pi-tui'
 import type { Component, Focusable, TuiMouseEvent, TuiMouseEventResult } from '@xmoon76/pi-tui'
 import { truncateToWidth, visibleWidth } from '@xmoon76/pi-tui'
-import type { HistorySearchResult, HistorySearchSource, HistoryScope } from '../../client/history/search.ts'
-import { HISTORY_SEARCH_RESULT_LIMIT } from '../../client/history/search.ts'
-import { HISTORY_SEARCH_DEBOUNCE_MS } from '../../client/history/search.ts'
+import type { HistoryScope } from '../../client/history/search.ts'
 import type { RemoteHistorySeat, RemoteHistorySeatView } from '../../runtime/history-search-seat-contract.ts'
 import { HISTORY_CHORDS, type HistoryChordId } from '../keybindings/hints.ts'
 import { ACTION_BAR_SEPARATOR, layoutActionBarRow, renderActionBarRow, type ActionBarSegment } from '../presentation/action-bar.ts'
@@ -244,30 +244,21 @@ export interface HistoryAcceptedSelection {
 /** Panel constructor options. */
 export interface HistoryPanelOptions {
   /**
-   * The injected DIRECT search source (the runner wires the file-backed one).
-   * Exactly one of `source` and `remote` must be present: Direct reads the
-   * Client-local history files, Remote consumes the committed Host seat view.
+   * The ONE official Remote accepted-history seat created by the host at open.
+   * The panel never calls a Host read directly: it forwards query/scope/More/
+   * Retry into the seat and maps the committed view into its own presentation
+   * state.
    */
-  source?: HistorySearchSource
+  remote: RemoteHistorySeat
   /**
-   * The ONE Remote accepted-history seat created by the host at open. The panel
-   * never calls a Host read directly: it forwards query/scope/More/Retry into
-   * the seat and maps the committed view into its own presentation state.
-   */
-  remote?: RemoteHistorySeat
-  /**
-   * The Remote-only default scope decided at open (`session` for an active
-   * Session, `all` for a sessionless open). Direct keeps its historical
-   * derivation (`session` with a live identity, `current` otherwise).
+   * The Host-decided default scope for this open (`session` for an active
+   * Session, `all` for a sessionless open).
    */
   defaultScope?: HistoryScope
-  /** The working directory for the Direct `current` scope. */
-  cwd: string
   /**
    * The live session identity, captured ONCE at open time. When defined, the
-   * panel defaults to the `session` scope and the Tab cycle includes it; when
-   * undefined (no session yet on a deferred start) the panel defaults to
-   * `current` and the session tab is hidden.
+   * Tab cycle includes the Session scope; when undefined (no session yet on a
+   * deferred start) the Session tab is hidden.
    */
   sessionId?: string
   /** Accept handler: receives the selected record's identity and content. */
@@ -288,8 +279,6 @@ export interface HistoryPanelOptions {
   onCopy?: (text: string) => void
   /** Live seat geometry (defaults to a 24-row, chrome-free viewport). */
   geometry?: HistorySeatGeometry
-  /** Optional debounce override (defaults to the search default). */
-  debounceMs?: number
   /** Pre-fill the query when the panel opens. */
   initialQuery?: string
   /** Whether the pointer capability is live (Transcript Fullscreen only). */
@@ -309,23 +298,20 @@ export interface HistoryPanelOptions {
   expanded?: boolean
 }
 
-/** How far the exact Remote body for the SELECTED row has progressed. Direct
- *  rows are always `ready` because their file read already returned the exact
- *  source. `none` means the seat has not committed an exact body yet; the
- *  bounded preview stays readable but is never copyable/restorable. */
+/** How far the exact Remote body for the SELECTED row has progressed. `none`
+ *  means the seat has not committed an exact body yet; the bounded preview
+ *  stays readable but is never copyable/restorable. */
 type HistoryRowBody = 'ready' | 'loading' | 'failed' | 'none'
 
 /**
- * ONE display row: the uniform projection of a Direct file result and a Remote
- * committed Host row. Remote rows carry the bounded preview as `summary` and,
- * once verified, the exact body text as `content`; Direct rows use the exact
- * source for both. The panel's list/Preview/metadata/acceptance all read this
- * shape so the two modes share ONE presentation without pretending the Host
- * preview is the body.
+ * ONE display row: the uniform projection of a committed Host accepted-history
+ * row. Rows carry the bounded preview as `summary` and, once verified, the
+ * exact body text as `content`; the panel's list/Preview/metadata/acceptance
+ * all read this shape without pretending the Host preview is the body.
  */
 interface HistoryDisplayRow {
   readonly id: string
-  /** The bounded result-list label (Remote preview; Direct content). */
+  /** The bounded result-list label (Remote preview). */
   readonly summary: string
   /** The Preview source: the exact body when `body === 'ready'`, else the
    *  bounded Remote preview. */
@@ -466,20 +452,6 @@ function resultLabel(content: string): string {
   return sanitizedPhysicalLine(first.trim())
 }
 
-/** Project one Direct file result into the shared display row. Its file read
- *  already returned the EXACT source, so the body is always ready. */
-function directDisplayRow(result: HistorySearchResult): HistoryDisplayRow {
-  return {
-    id: result.id,
-    summary: result.content,
-    content: result.content,
-    cwd: result.cwd,
-    ts: result.ts,
-    ...(result.sessionId === undefined ? {} : { sessionId: result.sessionId }),
-    body: 'ready',
-  }
-}
-
 /** The seat statuses that are a blocking failure for the result surface. */
 function remoteErrorMessage(view: RemoteHistorySeatView): string | undefined {
   switch (view.status) {
@@ -547,15 +519,13 @@ function clampLine(text: string, width: number): string {
 export class HistoryPanel implements Component, Focusable {
   private readonly state: HistoryPanelState
   private readonly input: Input
-  private readonly source: HistorySearchSource | undefined
-  private readonly remote: RemoteHistorySeat | undefined
+  private readonly remote: RemoteHistorySeat
   private readonly defaultScope: HistoryScope
-  /** The LAST committed Remote seat view (undefined on Direct). */
+  /** The LAST committed Remote seat view. */
   private remoteView: RemoteHistorySeatView | undefined
   private unsubscribeRemote: (() => void) | undefined
-  private readonly cwd: string
   /** The live session identity captured at open time (undefined = no session
-   *  yet — the session tab is hidden and the Direct default scope is `current`). */
+   *  yet — the Session tab is hidden). */
   private readonly sessionId: string | undefined
   private readonly onAccept: (selection: HistoryAcceptedSelection) => void
   private readonly onClose: () => void
@@ -564,12 +534,9 @@ export class HistoryPanel implements Component, Focusable {
   private readonly geometry: HistorySeatGeometry
   private readonly pointerEnabled: () => boolean
   private readonly tenantIsCurrent: () => boolean
-  private readonly debounceMs: number
   private expanded: boolean
   private _focused = false
   private disposed = false
-  private timer: ReturnType<typeof setTimeout> | undefined
-  private controller: AbortController | undefined
   /** The last painted frame (pointer hit-testing; `undefined` = nothing painted). */
   private frame: HistoryMouseFrame | undefined
   /** Partial indexing text carried by the query row when the header has no gap. */
@@ -597,20 +564,9 @@ export class HistoryPanel implements Component, Focusable {
   private previewFocus: SourceTextPoint | undefined
 
   constructor(options: HistoryPanelOptions) {
-    const hasSource = options.source !== undefined
-    const hasRemote = options.remote !== undefined
-    if (hasSource === hasRemote) {
-      throw new TypeError('HistoryPanel requires exactly one of source/remote')
-    }
-    this.source = options.source
     this.remote = options.remote
-    // Direct keeps its historical derivation and ignores the Remote-only
-    // `defaultScope`; Remote uses the host-decided scope (session/all).
-    this.defaultScope = options.remote === undefined
-      ? (options.sessionId !== undefined ? 'session' : 'current')
-      : options.defaultScope ?? (options.sessionId !== undefined ? 'session' : 'all')
-    this.remoteView = options.remote?.view()
-    this.cwd = options.cwd
+    this.defaultScope = options.defaultScope ?? (options.sessionId !== undefined ? 'session' : 'all')
+    this.remoteView = this.remote.view()
     this.sessionId = options.sessionId
     this.onAccept = options.onAccept
     this.onClose = options.onClose
@@ -624,12 +580,7 @@ export class HistoryPanel implements Component, Focusable {
     this.pointerEnabled = options.pointerEnabled ?? (() => false)
     this.tenantIsCurrent = options.tenantIsCurrent ?? (() => true)
     this.expanded = options.expanded ?? false
-    this.debounceMs = options.debounceMs ?? HISTORY_SEARCH_DEBOUNCE_MS
     this.input = new Input()
-    // Direct keeps its historical derivation: `session` when a live session
-    // identity exists (the current session's inputs are the most relevant),
-    // `current` otherwise (a deferred start has no session yet; a session tab
-    // would always be empty). Remote uses the host-decided default scope.
     this.state = {
       scope: this.defaultScope,
       query: options.initialQuery ?? '',
@@ -703,14 +654,12 @@ export class HistoryPanel implements Component, Focusable {
     if (!this.plan(this.lastWidth()).acceptEnabled) return false
     const selected = this.selected()
     if (selected === undefined) return false
-    if (this.remote !== undefined) {
-      // The last painted frame must still describe the CURRENT Remote commit:
-      // an automatic refresh may have replaced the page/selection underneath
-      // these cells, and the exact-body check alone cannot prove which row the
-      // user is looking at. Direct keeps its historical paint behavior.
-      if (!this.remoteFrameCurrent()) return false
-      if (!this.remoteExactBodyReady(selected)) return false
-    }
+    // The last painted frame must still describe the CURRENT Remote commit: an
+    // automatic refresh may have replaced the page/selection underneath these
+    // cells, and the exact-body check alone cannot prove which row the user is
+    // looking at.
+    if (!this.remoteFrameCurrent()) return false
+    if (!this.remoteExactBodyReady(selected)) return false
     return this.frame?.paintedResultIds.has(selected.id) === true
   }
 
@@ -763,13 +712,9 @@ export class HistoryPanel implements Component, Focusable {
     if (next !== this.state.query) {
       this.state.query = next
       this.state.selectedIndex = 0
-      if (this.remote !== undefined) {
-        // The seat owns the 75ms debounce and the async fence: the panel must
-        // never run a second search beside it.
-        this.remote.setQuery(next)
-      } else {
-        this.scheduleSearch()
-      }
+      // The seat owns the debounce and the async fence: the panel never runs
+      // a second search beside it.
+      this.remote.setQuery(next)
     }
   }
 
@@ -856,19 +801,12 @@ export class HistoryPanel implements Component, Focusable {
         // (or Enter) accepts. A stale Remote hit id must not select a different
         // row that the new automatic page now owns.
         if (!this.remoteFrameCurrent(frame)) return undefined
-        const index = this.state.results.findIndex(candidate => candidate.id === hit.id)
-        if (index === -1) return undefined
+        if (!this.state.results.some(candidate => candidate.id === hit.id)) return undefined
         this.gesture = { kind: 'result', generation: frame.generation, x: event.x, y: event.y, id: hit.id }
-        if (this.remote !== undefined) {
-          // The shared owner is the selection authority. A real result press may
-          // also repeat an explicitly failed body read, but a ready no-op press
-          // never restarts it; selecting the loaded tail may continue the page.
-          this.selectRemote(hit.id, true)
-        } else if (this.state.selectedIndex !== index) {
-          this.state.selectedIndex = index
-          this.reanchorPreview()
-          this.onResultsChanged?.()
-        }
+        // The shared owner is the selection authority. A real result press may
+        // also repeat an explicitly failed body read, but a ready no-op press
+        // never restarts it; selecting the loaded tail may continue the page.
+        this.selectRemote(hit.id, true)
         return { handled: true }
       }
       if (hit.kind === 'actions') {
@@ -1063,16 +1001,10 @@ export class HistoryPanel implements Component, Focusable {
     this.resetPreviewSelection()
   }
 
-  /** Open-time init: run the initial (empty-query) search immediately. */
+  /** Open-time init: the official Remote seat starts its initial search. */
   start(): void {
     if (this.disposed) return
-    if (this.remote !== undefined) {
-      this.startRemote()
-      return
-    }
-    // `refresh()` never rejects: source failures land in the panel state and a
-    // stale-subject page is dropped without any teardown call.
-    void this.refresh() // allowlist: refresh() never rejects (see above)
+    this.startRemote()
   }
 
   /** Remote open: the seat owns the query/page/body chain; the panel only
@@ -1081,7 +1013,7 @@ export class HistoryPanel implements Component, Focusable {
    *  subscription below exists. */
   private startRemote(): void {
     const seat = this.remote
-    if (seat === undefined || this.unsubscribeRemote !== undefined) return
+    if (this.unsubscribeRemote !== undefined) return
     seat.open(this.defaultScope, this.state.query)
     this.unsubscribeRemote = seat.subscribe(() => { this.onRemoteView() })
     this.onRemoteView()
@@ -1093,9 +1025,8 @@ export class HistoryPanel implements Component, Focusable {
    * the panel only maps the committed facts (never re-derives a Host state).
    */
   private onRemoteView(): void {
-    const seat = this.remote
-    if (seat === undefined || this.disposed) return
-    const view = seat.view()
+    if (this.disposed) return
+    const view = this.remote.view()
     this.remoteView = view
     // One commit = one new painted generation: a pointer gesture armed against
     // the previous frame can never act on this page/body/status.
@@ -1163,14 +1094,9 @@ export class HistoryPanel implements Component, Focusable {
   dispose(): void {
     if (this.disposed) return
     this.disposed = true
-    // Invalidate the generation: a source that ignores the abort and settles
-    // LATE (resolve OR reject) must never commit into the closed panel — the
-    // refresh's generation check is the fence for both paths.
+    // Invalidate the generation: a late Remote body/query commit must never
+    // paint into the closed panel.
     this.state.generation += 1
-    if (this.timer !== undefined) clearTimeout(this.timer)
-    this.timer = undefined
-    this.controller?.abort()
-    this.controller = undefined
     this.unsubscribeRemote?.()
     this.unsubscribeRemote = undefined
     // The host/lease owns the seat's scope lifetime. Disposing this component
@@ -1260,17 +1186,14 @@ export class HistoryPanel implements Component, Focusable {
       const paintedSelection = selectedId !== undefined
         && paintedResultIds.has(selectedId)
         && this.tenantIsCurrent()
-      // Direct keeps its historical eligibility (Copy works while a query
-      // settles). A Remote action is offered ONLY for the verified exact body
-      // and never while the seat is searching/More-loading.
-      const remoteCopyEligible = this.remote === undefined
-        || (!this.state.loading && this.remoteExactBodyReady(this.selected()))
+      // A Remote action is offered ONLY for the verified exact body and never
+      // while the seat is searching/More-loading.
+      const exactBodyEligible = !this.state.loading && this.remoteExactBodyReady(this.selected())
       const footer = this.renderFooter(
         layout.width,
         paintedHeadingActions,
-        paintedSelection && layout.acceptEnabled && !this.state.loading && this.state.error === undefined
-          && remoteCopyEligible,
-        paintedSelection && this.state.error === undefined && remoteCopyEligible,
+        paintedSelection && layout.acceptEnabled && this.state.error === undefined && exactBodyEligible,
+        paintedSelection && this.state.error === undefined && exactBodyEligible,
       )
       push(footer.text, footer.hit)
     }
@@ -1410,9 +1333,8 @@ export class HistoryPanel implements Component, Focusable {
   } {
     const wide = width >= 85
     const sessionLabel = this.sessionId !== undefined ? (wide ? 'Current Session' : 'Session') : null
-    // Remote paints Directory only while THIS open proved a Host path; Direct
-    // keeps its historical single-file scope always present.
-    const directoryAvailable = this.remote === undefined || this.remoteView?.directory.available === true
+    // Directory is selectable only while THIS open proved a Host path.
+    const directoryAvailable = this.remoteView?.directory.available === true
     const currentLabel = directoryAvailable ? (wide ? 'Current Directory' : 'Directory') : null
     const allLabel = wide ? 'All Directories' : 'All'
     const parts: Array<{ plain: string; styled: string; scope: HistoryScope; from: number; to: number }> = []
@@ -1456,30 +1378,20 @@ export class HistoryPanel implements Component, Focusable {
   }
 
   private renderMessage(width: number): string {
-    if (this.remote !== undefined) {
-      // The seat's own safe message is the status authority: searching, Host
-      // loading, incomplete/unavailable/denied/failed/stale/too-long and the
-      // honest `No matches` all arrive from ONE committed view.
-      const failed = this.state.error !== undefined
-      const view = this.remoteView
-      let text = this.state.error ?? (view?.message || 'Loading history…')
-      if (view?.status === 'partial' && view.progress !== undefined && (view.rows.length === 0)) {
-        const { settled, total } = view.progress
-        const withCount = `No matches yet — indexing… (${String(settled)}/${String(total)})`
-        if (visibleWidth(withCount) <= Math.max(1, width - 2)) text = withCount
-      }
-      // Remote status text may carry a stable Host failure code: it is display
-      // material, never a terminal protocol byte. The raw state stays untouched.
-      const plain = clampLine(`  ${sanitizedPhysicalLine(text)}`, width)
-      return failed ? color.error(plain) : color.textDim(plain)
-    }
+    // The seat's own safe message is the status authority: searching, Host
+    // loading, incomplete/unavailable/denied/failed/stale/too-long and the
+    // honest `No matches` all arrive from ONE committed view.
     const failed = this.state.error !== undefined
-    const text = failed
-      ? this.state.error!
-      : this.state.loading ? 'Loading history…' : this.state.query === '' ? 'No history yet' : 'No matching history'
-    // Role 16: the placeholder is `textDim`; a failed placeholder's word is
-    // `error` (a no-match must never read as a failure).
-    const plain = clampLine(`  ${text}`, width)
+    const view = this.remoteView
+    let text = this.state.error ?? (view?.message || 'Loading history…')
+    if (view?.status === 'partial' && view.progress !== undefined && (view.rows.length === 0)) {
+      const { settled, total } = view.progress
+      const withCount = `No matches yet — indexing… (${String(settled)}/${String(total)})`
+      if (visibleWidth(withCount) <= Math.max(1, width - 2)) text = withCount
+    }
+    // Remote status text may carry a stable Host failure code: it is display
+    // material, never a terminal protocol byte. The raw state stays untouched.
+    const plain = clampLine(`  ${sanitizedPhysicalLine(text)}`, width)
     return failed ? color.error(plain) : color.textDim(plain)
   }
 
@@ -1519,12 +1431,10 @@ export class HistoryPanel implements Component, Focusable {
     const counter = layout.resultsRows >= 2
     const visible = Math.max(1, layout.resultsRows - (counter ? 1 : 0))
     if (counter) {
-      // Direct keeps its `Results · N matches` counter. Remote paints the seat's
-      // committed message in the SAME stable row (`Results · N shown`,
-      // `Loading more…`, `Searching…`), so a page/status change is readable.
-      const counterText = this.remote === undefined
-        ? `Results · ${count} match${count === 1 ? '' : 'es'}`
-        : sanitizedPhysicalLine(this.remoteCounterText(count, width))
+      // The seat's committed message paints in the SAME stable row
+      // (`Results · N shown`, `Loading more…`, `Searching…`), so a page/status
+      // change is readable.
+      const counterText = sanitizedPhysicalLine(this.remoteCounterText(count, width))
       const plain = clampLine(counterText, width)
       if (!counterText.startsWith('Results · ')) {
         // A transient Remote status (Searching… / Loading more…) is ONE muted
@@ -1628,8 +1538,8 @@ export class HistoryPanel implements Component, Focusable {
       out.push({
         kind: 'content',
         text: this.stylePreviewRow(visual, painted, row, range),
-        // A Remote preview that is not yet the verified exact body is readable
-        // but never a drag/copy target.
+        // A preview that is not yet the verified exact body is readable but
+        // never a drag/copy target.
         hit: exact ? { kind: 'preview', row } : { kind: 'inert' },
       })
     }
@@ -1736,15 +1646,14 @@ export class HistoryPanel implements Component, Focusable {
   }
 
   /**
-   * The honest Remote exact-body notice for the selected row. Direct rows are
-   * always exact. Until the hash-verified text commits, the Preview heading says
-   * `Loading full text…`; a failed read keeps its safe message and the Footer
-   * offers Retry; a ready empty body says why no action is available.
+   * The honest Remote exact-body notice for the selected row. Until the
+   * hash-verified text commits, the Preview heading says `Loading full text…`;
+   * a failed read keeps its safe message and the Footer offers Retry; a ready
+   * empty body says why no action is available.
    */
   private remotePreviewNotice(
     selected: HistoryDisplayRow | undefined,
   ): { kind: 'none' | 'loading' | 'failed' | 'empty'; text: string } {
-    if (this.remote === undefined) return { kind: 'none', text: '' }
     // A pending query/More frame freezes the whole action surface: the previous
     // exact body stays readable, but no copy/restore is offered against a page
     // that is being replaced.
@@ -1768,11 +1677,11 @@ export class HistoryPanel implements Component, Focusable {
     const scope = this.state.scope === 'session' ? 'session' : this.state.scope === 'current' ? 'directory' : 'all'
     const parts = [`Scope: ${scope}`]
     if (selected?.cwd != null) parts.push(`Directory: ${sanitizedPhysicalLine(shortCwd(selected.cwd))}`)
-    else if (this.remote !== undefined && selected !== undefined) parts.push('Directory: Unknown')
+    else if (selected !== undefined) parts.push('Directory: Unknown')
     if (selected?.ts != null) parts.push(`Time: ${formatHistoryTime(selected.ts)}`)
     else parts.push('Time unknown')
     if (selected?.sessionId !== undefined) parts.push(`Session: ${sanitizedPhysicalLine(selected.sessionId)}`)
-    if (this.remote !== undefined && selected?.body === 'ready' && selected.hasNonText === true
+    if (selected?.body === 'ready' && selected.hasNonText === true
       && selected.content !== '') {
       parts.push('Text only · attachments not restored')
     }
@@ -1796,35 +1705,23 @@ export class HistoryPanel implements Component, Focusable {
     copyEligible: boolean,
   ): { text: string; hit: HistoryMouseHit } {
     if (!this.pointerEnabled()) {
-      if (this.remote !== undefined) {
-        // The Remote action bar advertises ONLY operable verbs: a bounded
-        // preview is never presented as copyable/restorable, More appears only
-        // while older Host history remains and Retry only in a failure state.
-        const segments: ActionBarSegment[] = []
-        if (this.remoteMoreAvailable()) segments.push({ text: 'More · PgDn', priority: 110 })
-        if (this.remoteRetryAvailable()) segments.push({ text: 'Retry · PgDn', priority: 110 })
-        if (useEligible) segments.push({ text: `${HISTORY_CHORDS.accept.label} use`, priority: 100 })
-        segments.push(
-          { text: `${HISTORY_CHORDS.scope.label} scope`, priority: 65 },
-          { text: `${HISTORY_CHORDS.results.label} results`, priority: 50, short: HISTORY_CHORDS.results.label },
-          { text: `${HISTORY_CHORDS.preview.label} preview`, priority: 35, short: HISTORY_CHORDS.preview.label },
-        )
-        if (copyEligible) segments.push({ text: `${HISTORY_CHORDS.copy.label} copy`, priority: 55 })
-        segments.push(
-          { text: `${HISTORY_CHORDS.expand.label} ${this.expanded ? 'collapse' : 'expand'}`, priority: 30 },
-          { text: `${HISTORY_CHORDS.cancel.label} cancel`, priority: 1000 },
-        )
-        return { text: color.textMuted(renderActionBarRow(segments, width)), hit: { kind: 'inert' } }
-      }
-      const segments: ActionBarSegment[] = [
-        { text: `${HISTORY_CHORDS.accept.label} use`, priority: 100 },
+      // The Remote action bar advertises ONLY operable verbs: a bounded
+      // preview is never presented as copyable/restorable, More appears only
+      // while older Host history remains and Retry only in a failure state.
+      const segments: ActionBarSegment[] = []
+      if (this.remoteMoreAvailable()) segments.push({ text: 'More · PgDn', priority: 110 })
+      if (this.remoteRetryAvailable()) segments.push({ text: 'Retry · PgDn', priority: 110 })
+      if (useEligible) segments.push({ text: `${HISTORY_CHORDS.accept.label} use`, priority: 100 })
+      segments.push(
         { text: `${HISTORY_CHORDS.scope.label} scope`, priority: 65 },
         { text: `${HISTORY_CHORDS.results.label} results`, priority: 50, short: HISTORY_CHORDS.results.label },
         { text: `${HISTORY_CHORDS.preview.label} preview`, priority: 35, short: HISTORY_CHORDS.preview.label },
-        { text: `${HISTORY_CHORDS.copy.label} copy`, priority: 55 },
+      )
+      if (copyEligible) segments.push({ text: `${HISTORY_CHORDS.copy.label} copy`, priority: 55 })
+      segments.push(
         { text: `${HISTORY_CHORDS.expand.label} ${this.expanded ? 'collapse' : 'expand'}`, priority: 30 },
         { text: `${HISTORY_CHORDS.cancel.label} cancel`, priority: 1000 },
-      ]
+      )
       return { text: color.textMuted(renderActionBarRow(segments, width)), hit: { kind: 'inert' } }
     }
     // The History-LOCAL Fullscreen Action Bar: the shared layout algorithm
@@ -1837,10 +1734,8 @@ export class HistoryPanel implements Component, Focusable {
       targets.set(segments.length, action)
       segments.push(segment)
     }
-    if (this.remote !== undefined) {
-      if (this.remoteMoreAvailable()) add({ text: 'More · PgDn', priority: 110 }, { kind: 'more', id: null })
-      if (this.remoteRetryAvailable()) add({ text: 'Retry · PgDn', priority: 110 }, { kind: 'retry', id: null })
-    }
+    if (this.remoteMoreAvailable()) add({ text: 'More · PgDn', priority: 110 }, { kind: 'more', id: null })
+    if (this.remoteRetryAvailable()) add({ text: 'Retry · PgDn', priority: 110 }, { kind: 'retry', id: null })
     if (useEligible && !paintedHeadingActions.has('useSelected')) {
       add({ text: `Use [${HISTORY_CHORDS.accept.label}]`, priority: 100 }, {
         kind: 'useSelected', id: selectedId ?? null,
@@ -1908,33 +1803,17 @@ export class HistoryPanel implements Component, Focusable {
   private selectScope(target: HistoryScope): void {
     if (target === this.state.scope) return
     if (target === 'session' && this.sessionId === undefined) return
-    if (this.remote !== undefined) {
-      // A Directory this open never proved is not selectable: the bounded Host
-      // preview of a path is not the Host cwd authority.
-      if (target === 'current' && this.remoteView?.directory.available !== true) return
-      this.state.scope = target
-      this.state.selectedIndex = 0
-      this.gesture = undefined
-      this.remote.setScope(target)
-      return
-    }
+    // A Directory this open never proved is not selectable: the bounded Host
+    // preview of a path is not the Host cwd authority.
+    if (target === 'current' && this.remoteView?.directory.available !== true) return
     this.state.scope = target
     this.state.selectedIndex = 0
     this.gesture = undefined
-    this.scheduleSearch()
+    this.remote.setScope(target)
   }
 
   private toggleScope(): void {
-    if (this.remote !== undefined) {
-      this.cycleRemoteScope()
-      return
-    }
-    const next: HistoryScope = this.sessionId !== undefined
-      ? this.state.scope === 'session' ? 'current'
-        : this.state.scope === 'current' ? 'all'
-          : 'session'
-      : this.state.scope === 'current' ? 'all' : 'current'
-    this.selectScope(next)
+    this.cycleRemoteScope()
   }
 
   /** The Remote scope ring contains ONLY the scopes this open can really search:
@@ -1953,8 +1832,7 @@ export class HistoryPanel implements Component, Focusable {
 
   private moveSelection(data: string): void {
     const count = this.state.results.length
-    const remote = this.remote !== undefined
-    if (remote && matchesKey(data, 'pageDown') && this.remoteRetryAvailable()) {
+    if (matchesKey(data, 'pageDown') && this.remoteRetryAvailable()) {
       // Blocking/body Retry keeps its existing painted-frame admission and
       // priority over ordinary result navigation.
       this.requestRetry()
@@ -1964,9 +1842,8 @@ export class HistoryPanel implements Component, Focusable {
     const index = this.state.selectedIndex
     let next: number
     if (matchesKey(data, 'up')) next = index === 0 ? count - 1 : index - 1
-    else if (matchesKey(data, 'down')) {
-      next = remote ? Math.min(count - 1, index + 1) : index === count - 1 ? 0 : index + 1
-    } else {
+    else if (matchesKey(data, 'down')) next = Math.min(count - 1, index + 1)
+    else {
       // The page step is the ACTUAL painted result-row count (never a hardcoded
       // six).
       const page = Math.max(1, this.plan(this.lastWidth()).listPage)
@@ -1974,14 +1851,9 @@ export class HistoryPanel implements Component, Focusable {
         ? Math.max(0, index - page)
         : Math.min(count - 1, index + page)
     }
-    if (remote) {
-      const target = this.state.results[next]
-      const explicitDown = matchesKey(data, 'down') || matchesKey(data, 'pageDown')
-      if (target !== undefined && (next !== index || explicitDown)) this.selectRemote(target.id)
-      return
-    }
-    this.state.selectedIndex = next
-    this.reanchorPreview()
+    const target = this.state.results[next]
+    const explicitDown = matchesKey(data, 'down') || matchesKey(data, 'pageDown')
+    if (target !== undefined && (next !== index || explicitDown)) this.selectRemote(target.id)
   }
 
   /** Apply one admitted Remote navigation intent. Selection is committed first;
@@ -1990,7 +1862,7 @@ export class HistoryPanel implements Component, Focusable {
    * turn the intent into a stale or duplicate More request. */
   private selectRemote(id: string, reselectFailedBody = false): void {
     const seat = this.remote
-    if (seat === undefined || this.disposed || !this.tenantIsCurrent()) return
+    if (this.disposed || !this.tenantIsCurrent()) return
     const before = seat.view()
     if (before.moreLoading || (before.status !== 'ready' && before.status !== 'partial')) return
     if (before.selectedId !== id || (reselectFailedBody && before.body.kind === 'failed')) {
@@ -2113,16 +1985,9 @@ export class HistoryPanel implements Component, Focusable {
       const index = this.state.selectedIndex
       const next = step < 0
         ? index === 0 ? count - 1 : index - 1
-        : this.remote !== undefined
-          ? Math.min(count - 1, index + 1)
-          : index === count - 1 ? 0 : index + 1
-      if (this.remote !== undefined) {
-        const target = this.state.results[next]
-        if (target !== undefined && (next !== index || step > 0)) this.selectRemote(target.id)
-      } else {
-        this.state.selectedIndex = next
-        this.reanchorPreview()
-      }
+        : Math.min(count - 1, index + 1)
+      const target = this.state.results[next]
+      if (target !== undefined && (next !== index || step > 0)) this.selectRemote(target.id)
       return { handled: true, render: true }
     }
     const inPreview = frame.previewTop !== undefined && frame.previewBottom !== undefined
@@ -2158,19 +2023,16 @@ export class HistoryPanel implements Component, Focusable {
     this.onCopy?.(selected.content)
   }
 
-  /** Copy All may run while a query is still settling (it copies the row the
-   *  user can see), but never for an unpainted or stale selection. A Remote
-   *  row is copyable ONLY after its exact body hash verified; loading and
-   *  failure states keep the bounded preview non-copyable. */
+  /** A row is copyable ONLY after its exact body hash verified and it is still
+   *  the painted, non-stale selection; loading and failure states keep the
+   *  bounded preview non-copyable. */
   private canAcceptCopy(): boolean {
     if (this.disposed || this.state.error !== undefined || !this.tenantIsCurrent()) return false
     const selected = this.selected()
     if (selected === undefined) return false
-    if (this.remote !== undefined) {
-      if (this.state.loading) return false
-      if (!this.remoteFrameCurrent()) return false
-      if (!this.remoteExactBodyReady(selected)) return false
-    }
+    if (this.state.loading) return false
+    if (!this.remoteFrameCurrent()) return false
+    if (!this.remoteExactBodyReady(selected)) return false
     return this.frame?.paintedResultIds.has(selected.id) === true
   }
 
@@ -2178,8 +2040,7 @@ export class HistoryPanel implements Component, Focusable {
    *  consumable from the last PAINTED generation. Chrome/cancel/search input
    *  stays live while an automatic refresh is waiting for its repaint. */
   private remoteFrameCurrent(frame = this.frame): boolean {
-    return this.remote === undefined
-      || (frame !== undefined && frame.generation === this.state.generation)
+    return frame !== undefined && frame.generation === this.state.generation
   }
 
   /** Whether the selected Remote row owns a verified, non-empty exact body. */
@@ -2188,10 +2049,9 @@ export class HistoryPanel implements Component, Focusable {
   }
 
   /** Whether the CURRENT selected row's exact body is ready for a raw Preview
-   *  drag. Direct rows are always exact; a Remote search/More commit and any
-   *  failure state disable every action until its own frame settles. */
+   *  drag. A search/More commit and any failure state disable every action
+   *  until its own frame settles. */
   private remoteExactBodyAvailable(): boolean {
-    if (this.remote === undefined) return true
     if (this.state.loading || this.state.error !== undefined) return false
     return this.remoteExactBodyReady(this.selected())
   }
@@ -2216,7 +2076,7 @@ export class HistoryPanel implements Component, Focusable {
   /** Paint-time availability (no last-frame generation): the Footer advertises
    *  More only when THIS page can still load older Host history. */
   private remoteMoreAvailable(): boolean {
-    if (this.disposed || this.remote === undefined) return false
+    if (this.disposed) return false
     const view = this.remoteView
     return view !== undefined && view.status === 'ready' && view.hasMore && !view.moreLoading
       && view.selectedId !== undefined && this.selected()?.id === view.selectedId
@@ -2235,7 +2095,7 @@ export class HistoryPanel implements Component, Focusable {
 
   /** Paint-time availability (no last-frame generation). */
   private remoteRetryAvailable(): boolean {
-    if (this.disposed || this.remote === undefined) return false
+    if (this.disposed) return false
     const view = this.remoteView
     if (view === undefined || view.moreLoading) return false
     if (this.remoteBlockingFailure()) return true
@@ -2254,102 +2114,12 @@ export class HistoryPanel implements Component, Focusable {
 
   private requestMore(): void {
     if (!this.canRequestMore()) return
-    this.remote?.more()
+    this.remote.more()
   }
 
   private requestRetry(): void {
     if (!this.canRequestRetry()) return
-    this.remote?.retry()
+    this.remote.retry()
   }
 
-  /**
-   * Drop an in-flight page whose captured subject is no longer current: it
-   * belongs to a previous session, so it is neither published nor acted on. The
-   * pending state still ends and the seat repaints through the ORDINARY result
-   * channel — a "Loading history…" row that this drop invalidated must never stay
-   * painted. This does NOT retire the seat: the lifecycle stays CALLER-owned (the
-   * host's next revalidation entry retires a stale tenant through its ONE close
-   * path), and a synchronous teardown call here would be the only way `refresh()`
-   * could reject — the fire-and-forget search contract is that it never does.
-   */
-  private dropStalePage(): void {
-    this.state.loading = false
-    this.onResultsChanged?.()
-  }
-
-  private scheduleSearch(): void {
-    // The query/scope changed NOW: invalidate the in-flight generation and
-    // abort its request IMMEDIATELY — a response that lands during the debounce
-    // window must never commit results for the PREVIOUS query.
-    this.state.generation += 1
-    this.controller?.abort()
-    this.controller = undefined
-    if (this.timer !== undefined) clearTimeout(this.timer)
-    this.timer = setTimeout(() => {
-      this.timer = undefined
-      void this.refresh() // allowlist: refresh() never rejects (errors land in the panel state)
-    }, this.debounceMs)
-    // The first keystroke shows loading immediately (the debounce only delays
-    // the file reads, not the state flip). A visible previous page stays painted
-    // — acceptance is frozen until this new search settles.
-    if (!this.state.loading) {
-      this.state.loading = true
-      this.onResultsChanged?.()
-    }
-  }
-
-  /** Run one search with the CURRENT query/scope; commit only when this
-   *  generation is still live (stale results are dropped). */
-  private async refresh(): Promise<void> {
-    const source = this.source
-    if (source === undefined) return
-    const generation = ++this.state.generation
-    this.controller?.abort()
-    const controller = new AbortController()
-    this.controller = controller
-    this.state.loading = true
-    this.state.error = undefined
-    const request = {
-      scope: this.state.scope,
-      cwd: this.cwd,
-      sessionId: this.sessionId,
-      query: this.state.query,
-      limit: HISTORY_SEARCH_RESULT_LIMIT,
-      signal: controller.signal,
-    }
-    let results: HistorySearchResult[]
-    try {
-      const page = await source.search(request)
-      results = page.results
-    } catch {
-      // Second fence for a late failure: the generation was invalidated by
-      // scheduleSearch/dispose, and the abort was requested — an abort-ignoring
-      // source must not paint "History unavailable" into a panel that no longer
-      // owns this query.
-      if (generation !== this.state.generation || controller.signal.aborted) return
-      // A previous subject's failure is not this session's "History
-      // unavailable": drop it silently (the seat keeps its current rows).
-      if (!this.tenantIsCurrent()) return this.dropStalePage()
-      this.state.loading = false
-      this.state.error = 'History unavailable'
-      this.state.results = []
-      this.state.selectedIndex = 0
-      this.onResultsChanged?.()
-      return
-    }
-    if (generation !== this.state.generation || controller.signal.aborted) return
-    // The result page belongs to the session captured at open: a subject that
-    // moved while this search was in flight must never publish another
-    // session's rows into the visible History.
-    if (!this.tenantIsCurrent()) return this.dropStalePage()
-    // The stable ID survives a recompute when it is still in the new page; the
-    // first valid match is the fallback.
-    const previous = this.selected()?.id
-    this.state.results = results.map(directDisplayRow)
-    this.state.loading = false
-    const restored = previous === undefined ? -1 : this.state.results.findIndex(candidate => candidate.id === previous)
-    this.state.selectedIndex = restored >= 0 ? restored : 0
-    if (restored < 0 || previous === undefined) this.reanchorPreview()
-    this.onResultsChanged?.()
-  }
 }

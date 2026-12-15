@@ -25,11 +25,10 @@ import {
   type GenerateOptions,
   type StreamChunk,
 } from '@deepseek-ai/dsh-llm'
-import { SessionId, type SessionEvent } from '@deepseek-ai/dsh-session'
+import { SessionId, SessionLogOffset, SessionSeq, buildForkSeed, type SessionEvent } from '@deepseek-ai/dsh-session'
 import SessionQuerySqlite from '@deepseek-ai/dsh-session-query-sqlite'
 import * as JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
 import { apply as applyVisualTools } from '../../src/app/host/visual-tools.ts'
-import { DirectSessionLifecycle } from '../../src/runtime/direct/session-lifecycle-direct.ts'
 import { createSurfaceRuntime, type SurfaceEventRoutingSource, type SurfaceViewedChildPresentation } from '../../src/app/surface/runtime.ts'
 import { createVisualEventSnapshotProvider, type VisualEventSnapshotProvider } from '../../src/app/bootstrap/visual-snapshot.ts'
 import { createPresentationBridge } from '../../src/app/bootstrap/presentation-bridge.ts'
@@ -227,26 +226,20 @@ async function bootRealContext(
       return wrap(sessionId, handle)
     },
     async fork(source: RealSession): Promise<RealSession> {
-      // The REAL production Direct fork: the adapter owns the official seed,
-      // the inherited cut, the child metadata and the Host default route. No
-      // hand-built seed/parentSession/isSeeded is injected by this fixture.
-      const lifecycle = new DirectSessionLifecycle(ctx as never, async () => ({ setup: () => {} }), undefined, undefined, {
-        liveSessionOf: () => undefined,
-        formatStat: async () => ({ kind: 'absent' }),
-        forkTakenTitles: async () => undefined,
-        titleService: {
-          rename: (_session, title) => ({ title, eventSeq: 0 }),
-          refresh: async () => undefined,
-        },
-      })
-      const result = await lifecycle.fork({ sourceSessionId: source.sessionId })
-      assert.equal(result.outcome.kind, 'forked', 'the production Direct fork must settle forked')
-      if (result.outcome.kind !== 'forked') throw new Error('unreachable')
-      const handle = result.outcome.handle
-      const owner = handle.direct?.ownerHandle as { dispose(): Promise<void> } | undefined
-      assert.ok(owner !== undefined, 'the production fork handle owns its Agent')
-      handles.set(handle.session.id, owner)
-      return wrap(handle.session.id, { agent: handle.direct?.agent })
+      const events = source.session.snapshotEvents()
+      const boundary = SessionSeq(events.length - 1)
+      const seed = buildForkSeed(events as never, boundary)
+      const sessionId = `fork-${randomSuffix()}`
+      const handle = await ctx.agents.create({
+        sessionId: SessionId(sessionId) as never,
+        agentOptions: { provider, model: 'm' },
+        seed,
+        inheritedEventCount: SessionLogOffset(events.length),
+        meta: { isSeeded: true },
+        setup: () => {},
+      } as never)
+      handles.set(sessionId, handle as unknown as { dispose(): Promise<void> })
+      return wrap(sessionId, handle)
     },
     async retire(session: RealSession): Promise<void> {
       const handle = handles.get(session.sessionId)
@@ -361,8 +354,6 @@ function mountSurface(
     extendLoadedHistory: () => false,
     settleLocalSubmitAck: () => {},
     markSubmitLatency: () => {},
-    observeDurableSubmission: () => {},
-    observeDirectPendingSubmissionEvent: () => false,
     markContextDirty: () => {},
     refreshContextMeasurement: () => {},
     currentWorkingFromLog: () => false,
@@ -411,11 +402,9 @@ function mountSurface(
     workspaceRoot: '/tmp',
     iconStyle: 'emoji',
     displayState: { preset: 'full' },
-    historySearchSource: { search: () => Promise.reject(new Error('not exercised')) },
     readImage: () => Promise.reject(new Error('not exercised')),
     imageScope: () => undefined,
     present: { call: () => undefined, result: () => undefined },
-    sessionCwd: () => '/tmp',
     captureHistoryScope: () => ({ sessionId: mainSessionId, isCurrent: () => true }),
     onTerminalResize: () => {},
     copySelection: async () => false,
@@ -572,33 +561,6 @@ test('the real published turn yields the display /copy payload through the Direc
   assert.equal(publications.length, 1, 'the real publication was accepted')
   const folder = new TranscriptFolder()
   folder.apply(events)
-  // TEST STAND-IN for the official `Session.eventAt`: ONE stable read adapter
-  // slices the SAME committed snapshot; production reads the Session's own
-  // accessor. The bridge's visual-snapshot seam must identify the SAME object
-  // as `directSessionFor`, exactly as the live attachment does.
-  const sessionReads = {
-    seq: session.session.seq,
-    snapshotEvents: () => session.session.snapshotEvents(),
-    eventAt: (seq: number) => session.session.snapshotEvents()[seq],
-  }
-  const bridge = createPresentationBridge({
-    remoteSources: undefined,
-    currentSessionId: () => session.sessionId,
-    currentDirectAgent: () => session.agent as { session: { id: string; snapshotEvents(): readonly unknown[] } },
-    assistantStreamBaselineFor: () => [],
-    directSessionFor: () => sessionReads,
-    mainFolder: () => folder,
-    currentGeneration: () => 1,
-    mainVisualSnapshot: () => ({
-      session: sessionReads,
-      sessionId: session.sessionId,
-      seq: session.session.seq,
-      events: asVisualSessionEvents(events),
-    }),
-  })
-  const copy = bridge.directLastAssistantText(session.sessionId)
-  assert.equal(copy, 'BEFORE-COPY\n\n\n\nAFTER-COPY',
-    'the consumed marker line is gone; the surrounding newlines stay exactly as written')
   const latest = events.filter(event => event.type === 'assistant/message').at(-1)
   assert.ok(latest !== undefined)
   const raw = latest.data.message.content

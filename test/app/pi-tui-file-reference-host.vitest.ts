@@ -28,7 +28,7 @@ import {
   type FileReferencesServiceLike,
   type PiTuiFileReferenceHostDeps,
 } from '../../src/app/host/features/file-reference.ts'
-import { DirectHostDiscoveryDriver } from '../../src/runtime/direct/file-completion/host-discovery.ts'
+import { HostDiscoveryDriver as DirectHostDiscoveryDriver } from '../../src/runtime/remote/file-completion/host-discovery.ts'
 import { testLifecycle, type TestLifecycle } from '../support/temp-lifecycle.ts'
 
 const abort = new AbortController().signal

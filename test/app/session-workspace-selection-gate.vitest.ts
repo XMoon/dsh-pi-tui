@@ -76,6 +76,7 @@ function lifecycle(options: {
   const resolves: Array<{ readonly kind: string; readonly path?: string; readonly workspaceId?: string }> = []
   const creates: unknown[] = []
   const value = {
+    captureWorkspaceNewConversation: () => ({ isCurrent: () => true }),
     resolveWorkspace: async (intent: { readonly kind: string; readonly path?: string; readonly workspaceId?: string }) => {
       resolves.push({ ...intent })
       if (options.resolve !== undefined) return await options.resolve(intent)

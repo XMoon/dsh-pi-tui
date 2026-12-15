@@ -44,7 +44,7 @@ for (const pkg of [rootPkg, forkPkg]) {
 }
 // The startup service keeps its stable id (internal Loader ids, fine as-is).
 const patch = readFileSync(join(ROOT, 'cordis.patch.yml'), 'utf8')
-check('patch rows keep tui-startup/tui-app ids', patch.includes('id: tui-startup') && patch.includes('id: tui-app'))
+check('patch rows keep tui-startup id and retire tui-app', patch.includes('id: tui-startup') && !patch.includes('id: tui-app'))
 check('startup service keeps TUI_STARTUP_SERVICE',
   readFileSync(join(ROOT, 'src', 'startup.ts'), 'utf8').includes("export const TUI_STARTUP_SERVICE = 'tuiStartup'"))
 

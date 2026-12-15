@@ -29,7 +29,6 @@ import { test } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import Loader from '@deepseek-ai/cordis-plugin-loader'
 import { parse as parseYaml } from 'yaml'
-import { DirectTuiSettings, type TuiConfigRefs } from '../../src/runtime/direct/tui-settings-direct.ts'
 import {
   migrateProfileTuiPreferences,
   TuiPreferencesMigrationError,
@@ -123,18 +122,16 @@ test('the canonical row is ACTIVE with a hidden auto page and the complete 21-fi
     'the row publishes the canonical service')
 })
 
-test('the Direct adapter writes the canonical USER row and a cold Host reads the same committed profile', async t => {
+test('mutating the canonical USER row persists across a cold Host boot', async t => {
   const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('prefs-persist-')
   const first = await bootPlane(life, root, { resetUserDocument: true })
-  const adapter = new DirectTuiSettings(
-    (first.ctx as unknown as { piTuiPreferences: TuiConfigRefs }).piTuiPreferences,
-    settingsOf(first.ctx),
-  )
-  assert.equal(adapter.get().displayPreset, 'compact')
-  await adapter.replace({ ...adapter.get(), theme: 'dark', terminalProgress: 'off' })
-  assert.equal(adapter.get().theme, 'dark')
-  assert.equal(adapter.get().terminalProgress, 'off')
+  const initial = descriptorOf(first.ctx)
+  assert.equal((initial?.value as { displayPreset?: unknown } | undefined)?.displayPreset, 'compact')
+  await settingsOf(first.ctx).mutate(ROW_ID, [
+    { op: 'set', path: ['theme'], value: 'dark' },
+    { op: 'set', path: ['terminalProgress'], value: 'off' },
+  ], initial?.revision)
   const after = descriptorOf(first.ctx)
   assert.deepEqual(after?.user, { theme: 'dark', terminalProgress: 'off' },
     'only changed fields are pinned, not inherited/default values')
@@ -145,13 +142,10 @@ test('the Direct adapter writes the canonical USER row and a cold Host reads the
   assert.deepEqual(row.config, { theme: 'dark', terminalProgress: 'off' })
   await first.dispose()
   const second = await bootPlane(life, root)
-  const cold = new DirectTuiSettings(
-    (second.ctx as unknown as { piTuiPreferences: TuiConfigRefs }).piTuiPreferences,
-    settingsOf(second.ctx),
-  )
-  assert.deepEqual(descriptorOf(second.ctx)?.user, { theme: 'dark', terminalProgress: 'off' })
-  assert.equal(cold.get().theme, 'dark')
-  assert.equal(cold.get().terminalProgress, 'off')
+  const cold = descriptorOf(second.ctx)
+  assert.deepEqual(cold?.user, { theme: 'dark', terminalProgress: 'off' })
+  assert.equal((cold?.value as { theme?: unknown } | undefined)?.theme, 'dark')
+  assert.equal((cold?.value as { terminalProgress?: unknown } | undefined)?.terminalProgress, 'off')
 })
 
 test('a row disabled by composition is honestly absent and refuses writes', async t => {

@@ -1,11 +1,10 @@
 /**
  * Tests for the `!`/`!!` shell completion bridge (docs/architecture/surface-input.md):
- * the POSIX Bash cursor-context parser and its compgen-backed suggestion paths
- * (command names, `$VAR` names, git subcommands) against a REAL bash, the
- * degradation when bash is unavailable, the MentionProvider integration, and
- * the bounded Windows PowerShell literal-path context/acceptance adaptation
- * (positive/doubtful token boundaries, single-quoted acceptance, no Bash or
- * Client fallback).
+ * the POSIX Bash cursor-context parser and its semantic Host completion port
+ * (command names, `$VAR` names, git subcommands, Host paths), the
+ * MentionProvider integration, and the bounded Windows PowerShell literal-path
+ * context/acceptance adaptation (positive/doubtful token boundaries,
+ * single-quoted acceptance, no Bash or Client fallback).
  * @module @xmoon76/dsh-pi-tui/shell-completion.test
  */
 
@@ -13,7 +12,6 @@ import assert from 'node:assert/strict'
 import { test } from 'vitest'
 import { spawnSync } from 'node:child_process'
 import { writeFileSync, mkdirSync, chmodSync, existsSync } from 'node:fs'
-import { tmpdir } from 'node:os'
 import { join, delimiter } from 'node:path'
 import { MentionProvider } from '../../src/tui/interaction/autocomplete/provider.ts'
 import {
@@ -24,12 +22,12 @@ import {
   suggestShellCompletion,
 } from '../../src/tui/interaction/autocomplete/shell.ts'
 import type { HostShellCompletionPort, HostShellCompletionRequest, HostShellCompletionTarget } from '../../src/runtime/host-shell-completion-port.ts'
-import type { HostFileScope } from '../../src/runtime/host-file-port.ts'
+import type { HostFilePort, HostFileScope } from '../../src/runtime/host-file-port.ts'
+import { createHostShellPathCompletionBridge } from '../../src/runtime/remote/pi-tui-host-user-shell-host-bridge.ts'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { testLifecycle, type TestLifecycle } from '../support/temp-lifecycle.ts'
 
 const abort = new AbortController().signal
-const cwd = tmpdir()
 const pathContext = (prefix: string, priorWords: readonly string[]) => ({
   kind: 'paths' as const,
   prefix,
@@ -126,7 +124,6 @@ test('a quoted $VAR word is queried and filtered by its semantic name', async ()
   })
   const requests: HostShellCompletionRequest[] = []
   const port: HostShellCompletionPort = {
-    pathAuthority: 'host',
     pathLiteralDialect: 'bash',
     async complete({ request }) {
       requests.push(request)
@@ -179,7 +176,6 @@ test('a control separator starts a new command word; a path there stays a path',
 
   const requests: HostShellCompletionRequest[] = []
   const port: HostShellCompletionPort = {
-    pathAuthority: 'host',
     pathLiteralDialect: 'bash',
     async complete({ request }) {
       requests.push(request)
@@ -217,7 +213,6 @@ test('a cursor before an opening quote completes the empty word and replaces the
 test('Host path candidates are encoded as literal Shell words for each quote mode', async () => {
   const requestPrefixes: string[] = []
   const port: HostShellCompletionPort = {
-    pathAuthority: 'host',
     pathLiteralDialect: 'bash',
     async complete({ request }) {
       if (request.kind !== 'paths') return { kind: 'ok', candidates: [] }
@@ -243,7 +238,6 @@ test('Host path candidates are encoded as literal Shell words for each quote mod
 test('Host path candidates preserve quoted and literal tilde semantics', async () => {
   const requests: string[] = []
   const port: HostShellCompletionPort = {
-    pathAuthority: 'host',
     pathLiteralDialect: 'bash',
     async complete({ request }) {
       if (request.kind !== 'paths') return { kind: 'ok', candidates: [] }
@@ -271,45 +265,55 @@ test('Host path candidates preserve quoted and literal tilde semantics', async (
   assert.deepEqual(requests, cases.map(item => item.request))
 })
 
-// --- suggestShellCompletion: real bash ---
+// --- suggestShellCompletion: semantic Host completion port ---
 
 test('an empty command prefix stays quiet on natural triggers and lists on Tab', async () => {
   const context = { kind: 'command' as const, prefix: '', priorWords: [] as readonly string[] }
-  const natural = await suggestShellCompletion(context, directShellPort(cwd), { kind: 'unselected' }, { signal: abort, force: false })
+  const port = fixedShellPort({ commands: ['git', 'gist'] })
+  const natural = await suggestShellCompletion(context, port, { kind: 'unselected' }, { signal: abort, force: false })
   assert.equal(natural, null, 'a natural trigger with an empty prefix must not flash the list')
-  const forced = await suggestShellCompletion(context, directShellPort(cwd), { kind: 'unselected' }, { signal: abort, force: true })
+  const forced = await suggestShellCompletion(context, port, { kind: 'unselected' }, { signal: abort, force: true })
   assert.ok(forced !== null && forced.items.length > 0, 'explicit Tab with an empty prefix lists commands')
 })
 
 test('variable completion returns $VAR names for the word after the dollar', async () => {
-  const suggestions = await suggestShellCompletion({ kind: 'variable', prefix: '$HO', priorWords: ['echo'] }, directShellPort(cwd), { kind: 'unselected' }, { signal: abort })
+  const suggestions = await suggestShellCompletion(
+    { kind: 'variable', prefix: '$HO', priorWords: ['echo'] },
+    fixedShellPort({ variables: ['HOME', 'HOSTNAME'] }),
+    { kind: 'unselected' },
+    { signal: abort },
+  )
   assert.ok(suggestions !== null, 'HOME must be a variable')
   assert.ok(suggestions.items.some(item => item.value === '$HOME'), `$HOME missing from ${JSON.stringify(suggestions.items.slice(0, 5))}`)
   assert.equal(suggestions.prefix, '$HO')
 })
 
 test('git subcommand completion lists git subcommands', async () => {
-  const suggestions = await suggestShellCompletion({ kind: 'subcommand', prefix: 'che', priorWords: ['git'] }, directShellPort(cwd), { kind: 'unselected' }, { signal: abort })
-  assert.ok(suggestions !== null, 'git --list-cmds must produce subcommands')
+  const suggestions = await suggestShellCompletion(
+    { kind: 'subcommand', prefix: 'che', priorWords: ['git'] },
+    fixedShellPort({ subcommands: ['checkout', 'cherry-pick'] }),
+    { kind: 'unselected' },
+    { signal: abort },
+  )
+  assert.ok(suggestions !== null, 'the Host subcommand answer must produce subcommands')
   assert.ok(suggestions.items.some(item => item.value === 'checkout'), `checkout missing from ${JSON.stringify(suggestions.items.slice(0, 8))}`)
   assert.equal(suggestions.prefix, 'che')
 })
 
 test('no matches yield null, never an error', async () => {
-  const suggestions = await suggestShellCompletion({ kind: 'command', prefix: 'zzz-no-such-command-xyz', priorWords: [] }, directShellPort(cwd), { kind: 'unselected' }, { signal: abort })
+  const suggestions = await suggestShellCompletion({ kind: 'command', prefix: 'zzz-no-such-command-xyz', priorWords: [] }, fixedShellPort(), { kind: 'unselected' }, { signal: abort })
   assert.equal(suggestions, null)
 })
 
-test('a PATH without bash degrades to null (missing shell)', async () => {
-  const saved = process.env.PATH
-  try {
-    process.env.PATH = join(tmpdir(), 'dsh-no-bash')
-    const suggestions = await suggestShellCompletion({ kind: 'command', prefix: 'gi', priorWords: [] }, directShellPort(cwd), { kind: 'unselected' }, { signal: abort })
-    assert.equal(suggestions, null, 'a missing bash must yield no suggestions, never a throw')
-  } finally {
-    if (saved === undefined) delete process.env.PATH
-    else process.env.PATH = saved
+test('an unavailable Host completion yields null, never an error', async () => {
+  const unavailable: HostShellCompletionPort = {
+    pathLiteralDialect: 'bash',
+    async complete() {
+      return { kind: 'unavailable', reason: 'the Host helper executable is unavailable' }
+    },
   }
+  const suggestions = await suggestShellCompletion({ kind: 'command', prefix: 'gi', priorWords: [] }, unavailable, { kind: 'unselected' }, { signal: abort })
+  assert.equal(suggestions, null, 'an unavailable Host shell must yield no suggestions, never a throw')
 })
 
 // --- MentionProvider integration ---
@@ -325,39 +329,55 @@ function fixtureWorkspace(life: TestLifecycle): string {
 test('MentionProvider completes shell command words on ! lines', async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
   const root = fixtureWorkspace(life)
-  const provider = new MentionProvider([], root, new DirectHostFilePort(() => undefined, null), undefined, undefined, undefined, undefined, [], directShellPort(root))
+  const provider = new MentionProvider(
+    [], root, unavailableHostFilePort(), undefined, undefined, undefined, undefined, [],
+    fixedShellPort({ commands: ['git', 'gist'] }),
+  )
   const suggestions = await provider.getSuggestions(['!gi'], 0, 3, { signal: abort })
   assert.ok(suggestions !== null, 'command-name completion must run through the provider')
   assert.ok(suggestions.items.some(item => item.value === 'git'), 'git must be suggested')
 })
 
-test('MentionProvider still completes paths on ! lines (path positions reach the fork)', async (t) => {
+test('MentionProvider completes Host path candidates on ! lines', async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
   const root = fixtureWorkspace(life)
-  const provider = new MentionProvider([], root, new DirectHostFilePort(() => undefined, null), undefined, undefined, undefined, undefined, [], directShellPort(root))
+  const provider = new MentionProvider(
+    [], root, unavailableHostFilePort(), undefined, undefined, undefined, undefined, [],
+    fixedShellPort({}, { pathRoot: root }),
+  )
   const suggestions = await provider.getSuggestions(['!cat src/de'], 0, 11, { signal: abort })
-  assert.ok(suggestions !== null, 'a path position on a ! line must reach the fork provider')
+  assert.ok(suggestions !== null, 'a path position on a ! line must reach the Host completion port')
   assert.ok(suggestions.items.some(item => item.value.includes('deep-nested.ts')), `deep-nested.ts missing from ${JSON.stringify(suggestions.items.slice(0, 5))}`)
 })
 
-test('a backend without Host shell facts (Remote) shows NO shell suggestions at any position — not even the path fallback', async (t) => {
+test('a shell line without Host shell facts shows NO shell suggestions at any position — not even the path fallback', async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
   const root = fixtureWorkspace(life)
-  // hostShellCompletion=false models the Remote backend: no compgen AND no
-  // fd-backed Client-filesystem path completion may answer a shell line.
-  const provider = new MentionProvider([], root, new DirectHostFilePort(() => undefined, null))
+  // Undefined hostShellCompletion has no Host shell facts and no
+  // Client-filesystem path completion may answer a shell line.
+  const provider = new MentionProvider([], root, unavailableHostFilePort())
   const commandSeat = await provider.getSuggestions(['!gi'], 0, 3, { signal: abort, force: true })
   assert.equal(commandSeat, null, 'command-name completion must stay silent without Host shell facts')
   const pathSeat = await provider.getSuggestions(['!cat src/de'], 0, 11, { signal: abort, force: true })
   assert.equal(pathSeat, null, 'path completion must NOT fall through to the Client filesystem provider')
   const trigger = provider.shouldTriggerFileCompletion(['!cat src/de'], 0, 11)
   assert.equal(trigger, false, 'the Tab trigger must not even open a file-completion request on a shell line')
+  const applied = provider.applyCompletion(
+    ['!cat src/de'], 0, 11,
+    { value: "'src/deep-nested.ts'", label: 'src/deep-nested.ts' },
+    'src/de',
+  )
+  assert.deepEqual(applied, { lines: ['!cat src/de'], cursorLine: 0, cursorCol: 11 },
+    'without a Host port a shell path apply never falls back to the Client filesystem')
 })
 
 test('MentionProvider applies a shell item as a plain word replacement', async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
   const root = fixtureWorkspace(life)
-  const provider = new MentionProvider([], root, new DirectHostFilePort(() => undefined, null), undefined, undefined, undefined, undefined, [], directShellPort(root))
+  const provider = new MentionProvider(
+    [], root, unavailableHostFilePort(), undefined, undefined, undefined, undefined, [],
+    fixedShellPort({ commands: ['git', 'gist'], variables: ['HOME', 'HOSTNAME'] }),
+  )
   // A Shell item is accepted only when it came from the CURRENT request: the
   // suggestion set for this exact document/cursor supplies it.
   const commandSuggestions = await provider.getSuggestions(['!gi'], 0, 3, { signal: abort, force: true })
@@ -387,22 +407,30 @@ test('MentionProvider applies a shell item as a plain word replacement', async (
   assert.deepEqual(midVar, { lines: ['!echo $HOME '], cursorLine: 0, cursorCol: 12 })
 })
 
-/** A port whose candidate sets are fixed per request kind (no real shell). */
-function fixedShellPort(candidates: {
-  readonly commands?: readonly string[]
-  readonly subcommands?: readonly string[]
-  readonly variables?: readonly string[]
-  readonly paths?: readonly string[]
-  readonly authority?: 'client' | 'host'
-}): HostShellCompletionPort {
+/** A semantic Host completion port with fixed non-path candidate sets and an
+ * optional real Host path bridge over one fixture root. */
+function fixedShellPort(
+  candidates: {
+    readonly commands?: readonly string[]
+    readonly subcommands?: readonly string[]
+    readonly variables?: readonly string[]
+    readonly paths?: readonly string[]
+  } = {},
+  options: { readonly pathRoot?: string } = {},
+): HostShellCompletionPort {
+  const bridge = options.pathRoot === undefined ? undefined : createHostShellPathCompletionBridge()
   return {
-    pathAuthority: candidates.authority ?? 'client',
     pathLiteralDialect: 'bash',
-    async complete({ request }) {
+    async complete({ request, signal }) {
       if (request.kind === 'commands') return { kind: 'ok', candidates: candidates.commands ?? [] }
       if (request.kind === 'subcommands') return { kind: 'ok', candidates: candidates.subcommands ?? [] }
       if (request.kind === 'variables') return { kind: 'ok', candidates: candidates.variables ?? [] }
-      if (request.kind === 'paths') return { kind: 'ok', candidates: candidates.paths ?? [] }
+      if (request.kind === 'paths') {
+        if (bridge !== undefined && options.pathRoot !== undefined) {
+          return bridge.complete(options.pathRoot, request.prefix, signal)
+        }
+        return { kind: 'ok', candidates: candidates.paths ?? [] }
+      }
       return { kind: 'ok', candidates: [] }
     },
   }
@@ -468,8 +496,9 @@ function modeSource(initial: 'prompt' | 'shell-context' | 'shell-local'): {
 test('MentionProvider completes shell words on the bare body via the virtual prefix', async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
   const root = fixtureWorkspace(life)
+  const port = fixedShellPort({ commands: ['git', 'gist'], subcommands: ['checkout'], paths: ['src/deep-nested.ts'] })
   const { source } = modeSource('shell-context')
-  const provider = new MentionProvider([], root, null, source, undefined, undefined, undefined, [], directShellPort(root))
+  const provider = new MentionProvider([], root, null, source, undefined, undefined, undefined, [], port)
   // The buffer holds `gi` (no `!`); the provider synthesizes `!gi`.
   const suggestions = await provider.getSuggestions(['gi'], 0, 2, { signal: abort })
   assert.ok(suggestions !== null, 'command completion must run through the virtual prefix')
@@ -480,7 +509,7 @@ test('MentionProvider completes shell words on the bare body via the virtual pre
     { lines: ['git '], cursorLine: 0, cursorCol: 4 })
   const path = await provider.getSuggestions(['cat src/de'], 0, 10, { signal: abort, force: true })
   assert.ok(path?.items.some(item => item.value.includes('deep-nested.ts')))
-  const local = new MentionProvider([], root, null, modeSource('shell-local').source, undefined, undefined, undefined, [], directShellPort(root))
+  const local = new MentionProvider([], root, null, modeSource('shell-local').source, undefined, undefined, undefined, [], port)
   const subcommands = await local.getSuggestions(['git che'], 0, 7, { signal: abort, force: true })
   assert.ok(subcommands)
   const checkout = subcommands.items.find(item => item.label === 'checkout')
@@ -489,16 +518,22 @@ test('MentionProvider completes shell words on the bare body via the virtual pre
     { lines: ['git checkout '], cursorLine: 0, cursorCol: 13 })
 })
 
-test('a natural trigger on a leading / in a shell mode stays quiet (never slash commands)', async (t) => {
+test('a natural trigger on a leading / in a shell mode completes through the Host path bridge, never as a slash command', async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
   const root = fixtureWorkspace(life)
   const { source, set } = modeSource('shell-context')
-  const provider = new MentionProvider([{ name: 'image', description: 'Attach an image file' }], root, null, source, undefined, undefined, undefined, [], directShellPort(root))
-  // The fork's slash-command branch would list `image` for a natural
-  // trigger on `/`; the shell-mode routing must suppress it (a path, not
-  // a command). Tab (force) still completes the path.
+  const provider = new MentionProvider(
+    [{ name: 'image', description: 'Attach an image file' }],
+    root, null, source, undefined, undefined, undefined, [],
+    fixedShellPort({}, { pathRoot: root }),
+  )
+  // The fork's slash-command branch would list `image` for `/`; the shell
+  // path seat routes through the Host path bridge on natural triggers as well
+  // as Tab.
   const line = join(root, 'src', 'de')
-  assert.equal(await provider.getSuggestions([line], 0, line.length, { signal: abort, force: false }), null)
+  const natural = await provider.getSuggestions([line], 0, line.length, { signal: abort, force: false })
+  assert.ok(natural?.items.some(item => item.value.includes('deep-nested.ts')), 'the Host path candidate answers naturally')
+  assert.ok(!natural?.items.some(item => item.value === 'image'), 'a shell leading / never opens slash commands')
   assert.equal(provider.shouldTriggerFileCompletion([line], 0, line.length), true)
   const forced = await provider.getSuggestions([line], 0, line.length, { signal: abort, force: true })
   assert.ok(forced?.items.some(item => item.value.includes('deep-nested.ts')))
@@ -507,90 +542,38 @@ test('a natural trigger on a leading / in a shell mode stays quiet (never slash 
   assert.equal(await provider.getSuggestions([line], 0, line.length, { signal: abort, force: true }), null)
 })
 
-// --- injected-runner determinism (review finding 4/5: failed runs must not
-// be cached, and the spawn/cache must be testable without real bash) ---
-
-import { resetCommandCacheForTest, requestShellCandidates, setCompgenRunnerForTest, type CompgenRun } from '../../src/client/shell/compgen.ts'
-import { DirectHostFilePort } from '../../src/runtime/direct/host-file-direct.ts'
-import { DirectHostShellCompletionPort } from '../../src/runtime/direct/host-shell-completion-direct.ts'
-
-function directShellPort(root: string): HostShellCompletionPort {
-  return new DirectHostShellCompletionPort(
-    () => root,
-    id => ({ session: { id } }),
-    requestShellCandidates,
-    { complete: async () => { throw new Error('POSIX Direct must use its own path provider') } },
-  )
+function unavailableHostFilePort(): HostFilePort {
+  return {
+    listReferences: async () => ({ kind: 'unavailable', reason: 'test double' }),
+    resolveReference: async () => ({ kind: 'unavailable', reason: 'test double' }),
+    canonicalizeMentions: async (_scope, text) => text,
+  }
 }
 
-function fakeRunner(script: (expression: string, prefix: string) => CompgenRun): {
-  calls: { expression: string; prefix: string }[]
-} {
-  const calls: { expression: string; prefix: string }[] = []
-  setCompgenRunnerForTest((_cwd, expression, prefix) => {
-    calls.push({ expression, prefix })
-    return Promise.resolve(script(expression, prefix))
-  })
-  return { calls }
-}
-
-test('successful command lists are cached; failed runs are never cached', async () => {
-  resetCommandCacheForTest()
-  try {
-    const runner = fakeRunner(() => ({ ok: true, lines: ['git', 'gist'] }))
-    const first = await suggestShellCompletion({ kind: 'command', prefix: 'gi', priorWords: [] }, directShellPort(cwd), { kind: 'unselected' }, { signal: abort })
-    assert.ok(first !== null && first.items.some(item => item.value === 'git'))
-    assert.equal(runner.calls.length, 1, 'the first request spawns once')
-    // Cache hit: a second request must not spawn again.
-    const second = await suggestShellCompletion({ kind: 'command', prefix: 'gi', priorWords: [] }, directShellPort(cwd), { kind: 'unselected' }, { signal: abort })
-    assert.ok(second !== null)
-    assert.equal(runner.calls.length, 1, 'a cache hit must not re-run compgen')
-    // A FAILED run (timeout/abort/spawn error) must not create a cache
-    // entry: the next request retries the spawn instead of seeing an empty
-    // command set for the whole TTL.
-    resetCommandCacheForTest()
-    let recovery = false
-    const failedRunner = fakeRunner(() => recovery ? { ok: true, lines: ['git'] } : { ok: false, lines: [] })
-    const failed = await suggestShellCompletion({ kind: 'command', prefix: 'gi', priorWords: [] }, directShellPort(cwd), { kind: 'unselected' }, { signal: abort })
-    assert.equal(failed, null)
-    assert.equal(failedRunner.calls.length, 1, 'the failed run happened once')
-    recovery = true
-    const retried = await suggestShellCompletion({ kind: 'command', prefix: 'gi', priorWords: [] }, directShellPort(cwd), { kind: 'unselected' }, { signal: abort })
-    assert.deepEqual(retried?.items.map(item => item.value), ['git'])
-    assert.equal(failedRunner.calls.length, 2, 'a failed run must NOT be cached — the retry must spawn again')
-  } finally {
-    setCompgenRunnerForTest(undefined)
-    resetCommandCacheForTest()
+test('an aborted or empty natural request never dispatches to Host completion', async () => {
+  let calls = 0
+  const port: HostShellCompletionPort = {
+    pathLiteralDialect: 'bash',
+    async complete() {
+      calls += 1
+      return { kind: 'ok', candidates: ['git'] }
+    },
   }
-})
-
-test('an aborted request never spawns and variable/subcommand failures degrade', async () => {
-  resetCommandCacheForTest()
-  try {
-    const controller = new AbortController()
-    const calls: string[] = []
-    setCompgenRunnerForTest((_cwd, expression) => {
-      calls.push(expression)
-      return Promise.resolve({ ok: false, lines: [] })
-    })
-    controller.abort()
-    const aborted = await suggestShellCompletion({ kind: 'command', prefix: 'gi', priorWords: [] }, directShellPort(cwd), { kind: 'unselected' }, { signal: controller.signal })
-    assert.equal(aborted, null)
-    assert.equal(calls.length, 0, 'an already-aborted request must not spawn')
-    assert.equal(await suggestShellCompletion({ kind: 'command', prefix: '', priorWords: [] }, directShellPort(cwd), { kind: 'unselected' }, { signal: abort, force: false }), null)
-    assert.equal(calls.length, 0, 'a natural empty request must not spawn')
-    // Variable failure: null, no cache side effects.
-    const vars = await suggestShellCompletion({ kind: 'variable', prefix: '$HO', priorWords: ['echo'] }, directShellPort(cwd), { kind: 'unselected' }, { signal: abort })
-    assert.equal(vars, null)
-    // Subcommand lister failure: the static fallback wins (never treated as
-    // a valid empty list).
-    const subs = await suggestShellCompletion({ kind: 'subcommand', prefix: 'che', priorWords: ['git'] }, directShellPort(cwd), { kind: 'unselected' }, { signal: abort })
-    assert.ok(subs !== null && subs.items.some(item => item.value === 'checkout'),
-      'a failed lister must fall back to the static subcommand table')
-  } finally {
-    setCompgenRunnerForTest(undefined)
-    resetCommandCacheForTest()
+  const controller = new AbortController()
+  controller.abort()
+  const aborted = await suggestShellCompletion({ kind: 'command', prefix: 'gi', priorWords: [] }, port, { kind: 'unselected' }, { signal: controller.signal })
+  assert.equal(aborted, null)
+  assert.equal(calls, 0, 'an already-aborted request must not dispatch to the Host')
+  assert.equal(await suggestShellCompletion({ kind: 'command', prefix: '', priorWords: [] }, port, { kind: 'unselected' }, { signal: abort, force: false }), null)
+  assert.equal(calls, 0, 'a natural empty command request must not dispatch to the Host')
+  const unavailable: HostShellCompletionPort = {
+    pathLiteralDialect: 'bash',
+    async complete() {
+      return { kind: 'unavailable', reason: 'Host completion failed' }
+    },
   }
+  const vars = await suggestShellCompletion({ kind: 'variable', prefix: '$HO', priorWords: ['echo'] }, unavailable, { kind: 'unselected' }, { signal: abort })
+  assert.equal(vars, null)
 })
 
 test('a shell word that LOOKS like /image <path> is never an attachment seat', async (t) => {
@@ -600,7 +583,7 @@ test('a shell word that LOOKS like /image <path> is never an attachment seat', a
   // ONLY thing that can keep the attachment plane closed is the shell fact.
   const commands = [{ name: 'image', description: 'Attach an image file', getArgumentCompletions: () => [] }]
   const { source } = modeSource('shell-context')
-  const provider = new MentionProvider(commands, root, null, source, undefined, undefined, undefined, [], directShellPort(root))
+  const provider = new MentionProvider(commands, root, null, source, undefined, undefined, undefined, [], fixedShellPort())
 
   // `!echo /image sh` — the `/image` here is a shell WORD. It must not be
   // classified as the attachment path argument, and no Client-local
@@ -637,7 +620,6 @@ test('Remote shell commands and paths use only Host candidates and fail closed o
   const root = fixtureWorkspace(life)
   const requests: HostShellCompletionRequest[] = []
   const hostPort: HostShellCompletionPort = {
-    pathAuthority: 'host',
     pathLiteralDialect: 'bash',
     async complete({ request }) {
       requests.push(request)
@@ -649,7 +631,7 @@ test('Remote shell commands and paths use only Host candidates and fail closed o
     },
   }
   const scope = () => ({ kind: 'session' as const, sessionId: 'session-a' })
-  const provider = new MentionProvider([], root, new DirectHostFilePort(() => undefined, null), undefined, scope, null, root, [], hostPort)
+  const provider = new MentionProvider([], root, unavailableHostFilePort(), undefined, scope, null, root, [], hostPort)
   const commandLine = '!host'
   const commandSuggestions = await provider.getSuggestions([commandLine], 0, commandLine.length, { signal: abort, force: true })
   assert.ok(commandSuggestions?.items.some(item => item.value === 'host-only-command'))
@@ -659,11 +641,10 @@ test('Remote shell commands and paths use only Host candidates and fail closed o
   assert.deepEqual(requests.map(request => request.kind), ['commands', 'paths'])
 
   const unavailableHost: HostShellCompletionPort = {
-    pathAuthority: 'host',
     pathLiteralDialect: 'bash',
     async complete() { return { kind: 'unavailable', reason: 'Host shell unavailable' } },
   }
-  const closed = new MentionProvider([], root, new DirectHostFilePort(() => undefined, null), undefined, scope, null, root, [], unavailableHost)
+  const closed = new MentionProvider([], root, unavailableHostFilePort(), undefined, scope, null, root, [], unavailableHost)
   assert.equal(await closed.getSuggestions([pathLine], 0, pathLine.length, { signal: abort, force: true }), null,
     'Remote must not fall back to the Client filesystem when Host paths are unavailable')
 })
@@ -673,7 +654,6 @@ test('the completion target follows the CAPTURED Host scope: session, workspace 
   const root = fixtureWorkspace(life)
   const targets: HostShellCompletionTarget[] = []
   const port: HostShellCompletionPort = {
-    pathAuthority: 'host',
     pathLiteralDialect: 'bash',
     async complete({ target }) {
       targets.push(target)
@@ -704,7 +684,6 @@ test('a completed answer is fenced by the Workspace selectionRevision, not only 
   let release: () => void = () => {}
   const gate = new Promise<void>(resolve => { release = resolve })
   const port: HostShellCompletionPort = {
-    pathAuthority: 'host',
     pathLiteralDialect: 'bash',
     async complete() {
       await gate
@@ -751,16 +730,13 @@ test('command-name candidates are applied as ONE Bash-safe word, never as shell 
     chmodSync(file, 0o755)
   }
   const savedPath = process.env.PATH
-  const savedBashEnv = process.env.BASH_ENV
   try {
     process.env.PATH = `${bin}${delimiter}${savedPath ?? ''}`
-    // `bash -lc` re-runs the login profile, which may reset PATH; BASH_ENV
-    // re-asserts the fixture directory first for the compgen shell itself.
-    const pathScript = join(root, 'path.sh')
-    writeFileSync(pathScript, `PATH=${JSON.stringify(bin)}:"$PATH"\nexport PATH\n`)
-    process.env.BASH_ENV = pathScript
     const { source } = modeSource('shell-context')
-    const provider = new MentionProvider([], root, null, source, undefined, undefined, undefined, [], directShellPort(root))
+    const provider = new MentionProvider(
+      [], root, null, source, undefined, undefined, undefined, [],
+      fixedShellPort({ commands: cases.map(item => item.raw) }),
+    )
     // The accepted item must be the one the provider offered for this exact
     // document/cursor, so the suggestion set is taken through the provider.
     for (const item of cases) {
@@ -787,9 +763,6 @@ test('command-name candidates are applied as ONE Bash-safe word, never as shell 
   } finally {
     if (savedPath === undefined) delete process.env.PATH
     else process.env.PATH = savedPath
-    if (savedBashEnv === undefined) delete process.env.BASH_ENV
-    else process.env.BASH_ENV = savedBashEnv
-    resetCommandCacheForTest()
   }
 })
 
@@ -836,7 +809,6 @@ test('every command line of a multiline shell draft completes with Host candidat
     subcommands: ['checkout'],
     variables: ['HOST_COMPLETION_VARIABLE'],
     paths: ['src/deep-nested.ts'],
-    authority: 'host',
   })
   const accept = async (mode: 'shell-context' | 'shell-local', lines: string[], cursorLine: number, cursorCol: number, value: string) => {
     const provider = new MentionProvider([], root, null, modeSource(mode).source, undefined, undefined, undefined, [], port)
@@ -891,13 +863,13 @@ test('a stale multiline shell result is never applied after the edit, scope or r
     { lines, cursorLine: 1, cursorCol: 2 }, 'a Session change must refuse the stale candidate')
 })
 
-test('an open shell continuation offers nothing — not even a Client path — and refuses stale applies', async (t) => {
+test('an open shell continuation offers nothing, issues no Host request, and refuses stale applies', async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
   const root = fixtureWorkspace(life)
-  // Direct authority: without the open-continuation gate this branch would
-  // reach the fork path provider and offer CLIENT filesystem candidates.
+  // Host authority: without the open-continuation gate this branch would
+  // dispatch a Host completion request for the continuation line.
   const requests: HostShellCompletionRequest[] = []
-  const base = fixedShellPort({ commands: ['zoom'], paths: ['client-only.txt'], authority: 'client' })
+  const base = fixedShellPort({ commands: ['zoom'] }, { pathRoot: root })
   const port: HostShellCompletionPort = {
     ...base,
     async complete(input) { requests.push(input.request); return base.complete(input) },
@@ -912,7 +884,7 @@ test('an open shell continuation offers nothing — not even a Client path — a
   }
   assert.deepEqual(requests, [])
   const path = await provider.getSuggestions(['echo ok', 'cat src/de'], 1, 10, { signal: abort, force: true })
-  assert.ok(path?.items.some(item => item.value.includes('deep-nested.ts')), 'the same local path is available in a fresh command')
+  assert.ok(path?.items.some(item => item.value.includes('deep-nested.ts')), 'the same Host path is available in a fresh command')
   // A stale command item produced for an earlier, complete line must not
   // rewrite the open continuation.
   const first = await provider.getSuggestions(['zo'], 0, 2, { signal: abort, force: true })
@@ -1003,7 +975,7 @@ test('a here-document body begins only after the logical command line ends', asy
 test('Host path and variable candidates obey the same Session currentness fence', async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
   const root = fixtureWorkspace(life)
-  const port = fixedShellPort({ variables: ['HOME'], paths: ['src/deep-nested.ts'], authority: 'host' })
+  const port = fixedShellPort({ variables: ['HOME'], paths: ['src/deep-nested.ts'] })
   let scope: HostFileScope = { kind: 'workspace', workspaceId: 'workspace-live', selectionRevision: 1 }
   const provider = new MentionProvider([], root, null, modeSource('shell-context').source, () => scope, undefined, undefined, [], port)
   for (const [line, expected] of [
@@ -1023,9 +995,9 @@ test('Host path and variable candidates obey the same Session currentness fence'
   }
 })
 
-// ── Windows PowerShell literal-path adaptation (Direct Windows Host) ───────
+// ── Windows PowerShell literal-path adaptation (Windows Host) ──────────────
 
-/** A PowerShell Direct port: Host path candidates only, never Bash compgen. */
+/** A PowerShell Host port: path candidates only, never Bash compgen. */
 function powershellShellPort(candidates: (prefix: string) => readonly string[]): {
   port: HostShellCompletionPort
   requests: HostShellCompletionRequest[]
@@ -1034,7 +1006,6 @@ function powershellShellPort(candidates: (prefix: string) => readonly string[]):
   return {
     requests,
     port: {
-      pathAuthority: 'host',
       pathLiteralDialect: 'powershell',
       async complete({ request }) {
         requests.push(request)
@@ -1251,7 +1222,6 @@ test('a PowerShell host path candidate is a single-quoted literal with doubled a
   const context = powershellCompletionContext(line, line.length)
   assert.ok(context !== undefined)
   const port: HostShellCompletionPort = {
-    pathAuthority: 'host',
     pathLiteralDialect: 'powershell',
     async complete({ request }) {
       return request.kind === 'paths'
@@ -1269,7 +1239,6 @@ test('a PowerShell candidate containing every typographic single quote is double
   const context = powershellCompletionContext(line, line.length)
   assert.ok(context !== undefined)
   const port: HostShellCompletionPort = {
-    pathAuthority: 'host',
     pathLiteralDialect: 'powershell',
     async complete({ request }) {
       return request.kind === 'paths'

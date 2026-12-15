@@ -126,10 +126,11 @@ issues/PRs, not in repository docs.
   `docs/architecture/host-client.md` only when the durable coupling/authority
   contract actually changes. Stage status and qualification records belong to
   GitHub issues/PRs, not repository docs.
-- The application composition facade has exactly TWO real OS process roots.
-  The Split Client's ONE sanctioned lazy edge follows official `PluginPackages`
-  resolution; never make it static or extend it to another owner. The roots
-  never share a Context, plugin service object or Host service instance. See
+- The application composition facade runs as the Split Client process root
+  (`app/remote-process/local-client-entry.ts -> app/bootstrap.ts`), lazily
+  entered after official `PluginPackages` resolution; never make it static or
+  extend it to another owner. Host and Client OS processes never share a
+  Context, plugin service object or Host service instance. See
   [the composition zone](docs/architecture/overview.md#composition-zone) and
   [Host/Client composition](docs/architecture/host-client.md#semantic-ports-and-composition).
 - Every Host-touching feature declares locality (Client-local, Host-owned, or
@@ -145,13 +146,9 @@ issues/PRs, not in repository docs.
   universal god object; keep ports narrow and domain-owned.
 - Prefer official DSH client/Remote/event contracts over TUI-specific RPCs,
   DTOs, or duplicate transport state.
-- Direct and wire implementations share semantic contracts and contract tests;
-  do not maintain two independent feature semantics. Remote async results must
-  re-check generation/identity before mutating visible state. Every migration PR
-  leaves the Direct path green.
-- Direct session-safety mechanisms remain authoritative until an explicit
-  migration milestone retires them; current stage status is tracked in GitHub
-  issues/PRs, never in repository docs.
+- Remote async results must re-check generation/identity before mutating
+  visible state. Direct backend is retired; do not reintroduce Direct runtime
+  adapters, Direct fallbacks, or Direct-only compatibility layers.
 
 Read `docs/architecture/host-client.md` and `docs/architecture/overview.md`
 before changing Host-owned behavior.
@@ -177,14 +174,12 @@ extension-facing contract.
 
 ## Correctness invariants
 
-- **One Direct surface per session.** DSH `SessionHandle` / `SessionWriteLease`
-  is the sole cross-process Session writer ownership authority on the master
-  baseline; one process-owned surface per session is guaranteed by DSH
-  authority. Do not add a second persistence/artifact-level owner lock in the
-  TUI. The TUI still owns process-local surface correctness:
-  `SessionTransitionGate`, `SessionOperationBarrier`, and stale/generation
-  fences. Keep the submit hot path free of persistence reads. See
-  `docs/architecture/concurrency.md`.
+- **Session writer ownership.** DSH `SessionHandle` / `SessionWriteLease` is
+  the sole cross-process Session writer ownership authority. Do not add a
+  second persistence/artifact-level owner lock in the TUI. The TUI still owns
+  process-local surface correctness: `SessionTransitionGate`,
+  `SessionOperationBarrier`, and stale/generation fences. Keep the submit hot
+  path free of persistence reads. See `docs/architecture/concurrency.md`.
 - **No bare fire-and-forget promises.** Use the repository's `runDetached` /
   `runOwned` ownership model and preserve its failure semantics. See
   `docs/architecture/failure-model.md`.

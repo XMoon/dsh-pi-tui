@@ -1,14 +1,12 @@
 /**
- * Contract tests for the D2.2 submission-presentation seam: the Direct ledger and
- * the official Client `pendingSubmissions` both feed one read-only presentation
- * source, correlated by identity and never by text.
+ * Contract tests for the D2.2 submission-presentation seam: the official Client
+ * `pendingSubmissions` feeds one read-only presentation source, correlated by
+ * identity and never by text.
  * @module @xmoon76/dsh-pi-tui/submission-presentation.test
  */
 
 import assert from 'node:assert/strict'
 import { test } from 'vitest'
-import { PendingSubmissions, pendingSubmissionsNotReplaced } from '../../src/app/submission/pending-submission.ts'
-import { DirectSubmissionPresentation } from '../../src/app/submission/presentation.ts'
 import {
   RemoteSubmissionPresentation,
   type RemoteSubmissionSessionFace,
@@ -23,21 +21,6 @@ function remoteSessions(byId: Readonly<Record<string, RemoteSubmissionSessionFac
 function sessionFace(pendingSubmissions: readonly unknown[]): RemoteSubmissionSessionFace {
   return { getSnapshot: () => ({ pendingSubmissions }) as ReturnType<RemoteSubmissionSessionFace['getSnapshot']> }
 }
-
-test('the Direct source preserves the ledger order, identity, placement, and text', () => {
-  const ledger = new PendingSubmissions()
-  ledger.begin({ requestId: 'req-a', placement: 'transcript', text: 'A', createdAt: 10, sessionId: 'session-a', generation: 1 })
-  ledger.begin({ requestId: 'req-b', placement: 'queued', text: 'A', createdAt: 11, sessionId: 'session-a', generation: 1 })
-  ledger.begin({ requestId: 'req-other', placement: 'queued', text: 'C', createdAt: 12, sessionId: 'session-b', generation: 1 })
-
-  const source = new DirectSubmissionPresentation(ledger)
-  assert.deepEqual(source.snapshot('session-a'), [
-    { requestId: 'req-a', placement: 'transcript', text: 'A', createdAt: 10, attachments: [] },
-    { requestId: 'req-b', placement: 'queued', text: 'A', createdAt: 11, attachments: [] },
-  ])
-  assert.deepEqual(source.snapshot('session-c'), [])
-  assert.deepEqual(pendingSubmissionsNotReplaced(source.snapshot('session-a')!, new Set(['req-a'])).map(item => item.requestId), ['req-b'])
-})
 
 test('the Remote source maps official pending submissions and attachment labels', () => {
   const generation = createObservableGenerationHarness()

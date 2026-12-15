@@ -13,13 +13,12 @@ diagnostics go to a ROLE-SCOPED log file and, while the process has no
 protected interactive terminal scope, to stderr:
 
 ```text
-$DSH_HOME/logs/pi-tui-runtime/direct/runtime-<pid>.log
 $DSH_HOME/logs/pi-tui-runtime/client/runtime-<pid>.log
 $DSH_HOME/logs/pi-tui-runtime/host/runtime-<pid>.log
 ```
 
-Direct and its in-process Host are `direct`; a Split surface Client process is
-`client`; an explicit Host-only debug sink is `host`. `DSH_PI_TUI_LOG` names
+A Split surface Client process is `client`; an explicit Host-only debug sink
+is `host`. `DSH_PI_TUI_LOG` names
 one exact path (no role suffix); `off` or an empty value disables the ordinary
 file; `DSH_PI_TUI_LOG_LEVEL` keeps its debug/info/warn/error parsing and the
 `info` default. The file is LAZY: construction creates nothing, and the first
@@ -30,7 +29,7 @@ leaves one sink-loss record. Keep new lifecycle logging in diag, not just
 ctx.logger — a log line that only goes to ctx.logger is a log line that never
 exists here. Records that are persisted are never replayed.
 
-Every Direct runner and the Split surface Client own ONE process diagnostic
+The Split surface Client owns ONE process diagnostic
 scope (shared across ESM/HMR generations). While the real fd 2 is a TTY,
 `console.warn`/`console.error` — including third-party packages such as the
 official connection notice — are appended to the same role file instead of the
@@ -52,11 +51,9 @@ and fd2 console interception remains conditional on fd2 being a TTY. The
 registered runner disposer is the sole owner of the runner's diagnostic lease;
 a fatal catch that still owns the pre-registration lease settles it, while a
 transferred lease is settled only by that disposer after the complete teardown.
-The Direct fatal line carries one explicit terminal report flag so the real
-failure is still visible after a successful file write. The Split Client entry
-keeps its single controlled human reporter. The narrow non-TTY model-listing
-tag special case in `src/startup.ts` remains only for a legitimate fd-2
-redirect; the interactive Direct path no longer installs it.
+The Split Client entry keeps its single controlled human reporter. The narrow
+non-TTY model-listing tag special case in `src/startup.ts` remains only for a
+legitimate fd-2 redirect.
 
 The Daemon surface Client is a separate process and owns a SEPARATE fatal
 diagnostics contract (`src/app/remote-process/client-fatal-diagnostics.ts`).
@@ -122,21 +119,14 @@ guarantee.
 
 ## Lifecycle roots are equally total
 
-Startup and exit (`src/index.ts` root catch, `src/app/bootstrap/exit.ts`) protect every
+Startup and exit (`src/app/remote-process/local-client-entry.ts`, `src/app/bootstrap/exit.ts`) protect every
 step individually (diag, cleanup, hint, exit), so no throw can skip
 teardown or leak a rejection. The Client entry's three existing fatal owners
 (the outer pre-entry catch, the body catch and the single `stop` coordinator)
 each report through the one Client fatal writer; the body catch does not report
 when the stop coordinator already owns the failure, so one fatal writes one
-file and one terminal line. The Direct owned-session retirement
-(`src/runtime/direct/owned-session-retirement.ts`) is equally total: every
-phase failure is recorded and the remaining phases still run. Which phases
-run depends on the retirement MODE (the mode orders live in
-`docs/architecture/concurrency.md`): a live-Host transition executes the
-explicit durable flush before the dispose, while shutdown/HMR/parked
-retirements rely on DSH's close/drain settlement and run no explicit flush —
-a hostile rejection can never skip the remaining phases of either mode,
-least of all the handle dispose.
+file and one terminal line. Client reference retirement releases the captured
+reference and reports failure without taking ownership of Host persistence.
 
 ## Host fork settlement
 
@@ -149,11 +139,10 @@ least of all the handle dispose.
 - `forked` is a known published child, while `superseded` means a newer local
   navigation owns the visible surface.
 
-Navigation supersession is not Host cancellation. A published Direct child
-that is not selected is parked in the runner-owned owner pool and can later be
-claimed by `/sessions`; teardown retires every still-parked owner exactly once.
-Remote uses one official `ClientSessions.fork()` call and preserves a known
-published identity rather than issuing a second attempt.
+Navigation supersession is not Host cancellation. The Remote path uses one
+official `ClientSessions.fork()` call and preserves a known published identity
+rather than issuing a second attempt. An unadopted Client reference is released;
+the Host publication remains available for later selection.
 
 ## Where the contract is wired in
 

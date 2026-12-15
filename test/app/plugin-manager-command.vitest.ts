@@ -25,7 +25,6 @@ import type { PluginManagerPort } from '../../src/runtime/plugin-manager-port.ts
 import { bundle } from '../support/plugin-workspace-harness.ts'
 import { settingsDirectPageConfig } from '../support/settings-direct-page-stubs.ts'
 import { VirtualTerminal } from '../support/virtual-terminal.ts'
-import { registerTuiCommandsWithDirectSeams } from '../support/register-tui-commands.ts'
 import { unconfiguredPolicyObservation } from '../support/session-policy-fake.ts'
 
 const ACP_STARTUP_PREFERENCE_GENERATION: object = {}
@@ -76,24 +75,9 @@ function embeddedPage(counts: CommandCounts): EmbeddedPluginPage {
   }
 }
 
-function fakeCommands(): { defs: { name: string; handler?: unknown }[]; commands: Record<string, unknown> } {
-  const defs: { name: string; handler?: unknown }[] = []
-  const commands = {
-    register: (definition: { name: string; handler?: unknown }) => {
-      defs.push(definition)
-      return () => {}
-    },
-    list: () => defs.map(definition => ({ name: definition.name, description: '' })),
-    find: () => undefined,
-    execute: async () => undefined,
-  }
-  return { defs, commands }
-}
-
 function proxyRunner(
   ctx: Context,
   app: TuiApp,
-  commands: Record<string, unknown>,
   clientCommands: ClientCommandRegistry,
   counts: CommandCounts,
 ): TuiCommandRunner {
@@ -103,7 +87,6 @@ function proxyRunner(
     diag: createDiag({ filePath: undefined, stderrLevel: 'off' }),
     cwd: '/ws',
     signal: new AbortController().signal,
-    commandRegistry: commands,
     clientCommands,
     recordExtensionError: () => {},
     clearExtensionError: () => {},
@@ -143,7 +126,6 @@ function proxyRunner(
     forceContextMeasurementResult: () => ({ value: undefined, observation: 'unavailable' as const }),
     backendKind: 'direct' as const,
     subscribeSessionScopeInvalidation: () => () => {},
-    listScopedCommands: () => [],
     tuiSettings: undefined,
     extensions: undefined,
     // The Settings root builds the ONE embedded page lazily, only when its
@@ -232,7 +214,6 @@ function expectSettingsLeaseHeld(app: TuiApp): void {
 function setup(): {
   invoke: (name: string) => unknown
   clientCommands: ClientCommandRegistry
-  defs: { name: string; handler?: unknown }[]
   counts: CommandCounts
   app: TuiApp
   vt: VirtualTerminal
@@ -242,18 +223,16 @@ function setup(): {
   const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} })
   startedApps.add(app)
   app.start()
-  const services = fakeCommands()
-  ctx.provide('commands', services.commands as never)
-  ctx.provide('skills', { list: async () => [], get: async () => undefined, find: () => undefined, execute: async () => undefined } as never)
   const counts: CommandCounts = { pages: 0, disposed: 0, sessions: 0, aboutEntries: 0 }
   const clientCommands = createClientCommandRegistry(parseCommand)
-  registerTuiCommandsWithDirectSeams(proxyRunner(ctx, app, services.commands, clientCommands, counts))
+  const runner = proxyRunner(ctx, app, clientCommands, counts)
+  registerTuiCommands(runner)
   const invoke = (name: string): unknown => {
-    const definition = services.defs.find(candidate => candidate.name === name)
+    const definition = runner.clientCommands.get(name)
     assert.ok(definition?.handler !== undefined, `${name} must be registered`)
-    return (definition.handler as (invocation: { rawInput: string }) => unknown)({ rawInput: '' })
+    return (definition.handler as unknown as (invocation: { rawInput: string }) => unknown)({ rawInput: '' })
   }
-  return { invoke, clientCommands, defs: services.defs, counts, app, vt }
+  return { invoke, clientCommands, counts, app, vt }
 }
 
 test('the real /plugins chain mounts the PRODUCTION page and reads the inventory exactly once', async () => {
@@ -266,8 +245,6 @@ test('the real /plugins chain mounts the PRODUCTION page and reads the inventory
   const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} })
   startedApps.add(app)
   app.start()
-  const services = fakeCommands()
-  ctx.provide('commands', services.commands as never)
   ctx.provide('skills', { list: async () => [], get: async () => undefined, find: () => undefined, execute: async () => undefined } as never)
   const clientCommands = createClientCommandRegistry(parseCommand)
 
@@ -314,7 +291,6 @@ test('the real /plugins chain mounts the PRODUCTION page and reads the inventory
     diag: createDiag({ filePath: undefined, stderrLevel: 'off' }),
     cwd: '/ws',
     signal: new AbortController().signal,
-    commandRegistry: services.commands,
     clientCommands,
     recordExtensionError: () => {},
     clearExtensionError: () => {},
@@ -333,7 +309,6 @@ test('the real /plugins chain mounts the PRODUCTION page and reads the inventory
     forceContextMeasurementResult: () => ({ value: undefined, observation: 'unavailable' as const }),
     backendKind: 'direct' as const,
     subscribeSessionScopeInvalidation: () => () => {},
-    listScopedCommands: () => [],
     // C2-R2: the Settings rows read the ONE completion controller's live facts;
     // this fixture composes no controller, so it answers the defaults the same
     // composition would have started with.
@@ -377,10 +352,9 @@ test('the real /plugins chain mounts the PRODUCTION page and reads the inventory
   const runner = new Proxy(base, {
     get: (target, property) => property in target ? target[property as string] : () => undefined,
   }) as unknown as TuiCommandRunner
-  registerTuiCommandsWithDirectSeams(runner)
+  registerTuiCommands(runner)
 
   try {
-  assert.ok(services.defs.some(definition => definition.name === 'plugins'))
   assert.ok(clientCommands.get('plugins'))
   const execution = await clientCommands.execute({ line: '/plugins', signal: new AbortController().signal })
   assert.ok(execution !== undefined, '/plugins must be a registered Client command')

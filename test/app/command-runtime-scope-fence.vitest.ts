@@ -41,13 +41,10 @@ function harness(options: { lazy?: boolean; failEnsure?: boolean } = {}) {
       withWriter: async <T>(_scope: unknown, task: () => T | Promise<T>): Promise<T> => await task(),
     },
     skills: {
-      resolveSkill: (id: string) => read('skill', id, { kind: 'unavailable' }),
       listHumanSkills: (id: string) => read('skills', id, undefined),
-      hostLoadsSkillBody: (id: string) => { record('host', id); return true },
     } as never,
     policy: unconfiguredPolicyObservation(),
     surface: {
-      listScopedCommands: () => [],
       sessionRunning: (id: string) => { record('activity', id); return false },
       sessionRouting: (id: string) => { record('routing', id); return { provider: undefined, model: undefined, cwd: '/ws' } },
       sessionStats: (id: string) => read('stats', id, { turns: 3 }) as never,
@@ -66,7 +63,6 @@ type Scope = NonNullable<ReturnType<Runtime['captureLiveSessionScope']>>
 const reads = [
   ['stats', (r: Runtime, scope: Scope) => r.currentSessionStats(scope), { turns: 3 }],
   ['text', (r: Runtime, scope: Scope) => r.lastAssistantText(scope), 'current text'],
-  ['skill', (r: Runtime, scope: Scope) => r.resolveScopedSkill(scope, 'skill'), { kind: 'unavailable' }],
   ['skills', (r: Runtime, scope: Scope) => r.listScopedSkills(scope), undefined],
   ['refresh', (r: Runtime, scope: Scope) => r.refreshSessionCatalog(scope, 'reload'), { kind: 'failed', error: 'fixture' }],
 ] as const
@@ -100,7 +96,6 @@ test('stale scope refuses every scoped read before any port is reached', async (
   const r = h.runtime
   for (const [, read] of reads) await assert.rejects(() => read(r, scope), SupersededReadError)
   for (const read of [
-    () => r.hostLoadsSkillBody(scope),
     () => r.currentSessionActivity(scope),
     () => r.currentSessionRouting(scope),
   ]) assert.throws(read, SupersededReadError)

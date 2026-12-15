@@ -684,10 +684,10 @@ export class RemoteSessionLifecycle implements SessionLifecycle {
     // A provable PRE-dispatch cancellation is `cancelled` (never a throw).
     if (isAborted(request.signal)) return { ownership: 'current', outcome: { kind: 'cancelled' } }
     const workspaceId = request.workspaceId
-    const captured = request.capture?.generation ?? this.generation.getSnapshot()
+    const captured = request.capture.generation
     // A disconnected client must not dispatch through stale/queued state.
     if (captured === undefined) return { ownership: 'current', outcome: { kind: 'cancelled' } }
-    if (request.capture !== undefined && !Object.is(captured, this.generation.getSnapshot())) {
+    if (!Object.is(captured, this.generation.getSnapshot())) {
       return { ownership: 'superseded', outcome: { kind: 'cancelled' } }
     }
     // Ownership is a SEPARATE axis (v2 §0.2.1): a reconnect or a post-dispatch
@@ -698,34 +698,23 @@ export class RemoteSessionLifecycle implements SessionLifecycle {
         ? 'superseded'
         : 'current'
     // The explicit-New branch sends EVERY originally eligible candidate in the
-    // raw official order; the Host owns the occupancy choice. A fresh create
-    // names its pre-generated identity and keeps the ordinary named semantics.
-    let intent: Parameters<SessionAllocationAcquisition['allocate']>[0]
-    if (request.capture !== undefined) {
-      const proof = this.workspaceNewProofs.get(request.capture)
-      if (proof === undefined || proof.workspace.workspaceId !== workspaceId) {
-        return {
-          ownership: 'current',
-          outcome: {
-            kind: 'rejected',
-            error: { code: 'session/workspace-new-conversation-proof-unavailable', message: 'the explicit New operation has no current Workspace roster proof' },
-          },
-        }
+    // raw official order; the Host owns the occupancy choice.
+    const proof = this.workspaceNewProofs.get(request.capture)
+    if (proof === undefined || proof.workspace.workspaceId !== workspaceId) {
+      return {
+        ownership: 'current',
+        outcome: {
+          kind: 'rejected',
+          error: { code: 'session/workspace-new-conversation-proof-unavailable', message: 'the explicit New operation has no current Workspace roster proof' },
+        },
       }
-      const candidateIds = this.workspaceNewCandidates(proof, request.agentPreset)
-      intent = {
-        kind: 'workspace-new',
-        workspaceId,
-        ...(request.agentPreset === undefined ? {} : { agentPreset: request.agentPreset }),
-        candidateIds,
-      }
-    } else {
-      intent = {
-        kind: 'fresh',
-        workspaceId,
-        ...(request.agentPreset === undefined ? {} : { agentPreset: request.agentPreset }),
-        sessionId: request.sessionId,
-      }
+    }
+    const candidateIds = this.workspaceNewCandidates(proof, request.agentPreset)
+    const intent: Parameters<SessionAllocationAcquisition['allocate']>[0] = {
+      kind: 'workspace-new',
+      workspaceId,
+      ...(request.agentPreset === undefined ? {} : { agentPreset: request.agentPreset }),
+      candidateIds,
     }
     const scope = this.allocation.beginAcquisition(request.signal)
     let grant: SessionAllocationGrant
@@ -741,7 +730,7 @@ export class RemoteSessionLifecycle implements SessionLifecycle {
       // Host allocation refusals are proven pre-create refusals; official
       // create failures keep their own code/details; a dispatched unknown
       // result stays indeterminate and is never retried.
-      return { ownership: ownership(), outcome: classifyCreateFailure(error, request.sessionId) }
+      return { ownership: ownership(), outcome: classifyCreateFailure(error, undefined) }
     }
     try {
       const actualId = grant.sessionId

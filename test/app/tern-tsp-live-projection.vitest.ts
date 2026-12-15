@@ -166,7 +166,7 @@ test('no product source outside the TSP renderer imports the TSP SDK', () => {
   }
 })
 
-test('the production Direct cold hydration commits the first projection', async () => {
+test('the production Remote cold hydration commits the first projection', async () => {
   const harness = mountPresentationHarness({ sessionId: SESSION_ID })
   try {
     const hydrated = [
@@ -174,7 +174,8 @@ test('the production Direct cold hydration commits the first projection', async 
       userMessage(1, 'user-1', 'cold hydrated prompt'),
       assistantMessage(2, 'assistant-1', 'cold hydrated answer'),
     ]
-    await harness.initDirect(hydrated)
+    harness.setWindow(hydrated, false)
+    await harness.initRemote()
 
     assert.equal(harness.committed.length, 1, 'the hydration commit is the ONLY commit')
     assert.equal(harness.commits.length, 1, 'the production display seam received exactly one projection')
@@ -300,6 +301,18 @@ test('a background pending refresh never yanks the reader; a new own echo does',
   })
   try {
     const app = harness.app
+    for (let turn = 1; turn <= harness.window.windowTurns + 1; turn++) {
+      route(harness, ev('turn/start', { turn }, turn * 3))
+      route(harness, userMessage(turn * 3 + 1, `user-${turn}`, `historical prompt ${turn}`))
+      route(harness, ev('turn/end', { turn, reason: { kind: 'completed' } }, turn * 3 + 2))
+    }
+    harness.surface.paintNow()
+    assert.equal(harness.window.moveOlder(), true, 'a real earlier window is available')
+    harness.surface.paintNow()
+    const history = harness.window.snapshot()
+    assert.equal(history.mode, 'history')
+    const lastPrompt = `historical prompt ${harness.window.windowTurns + 1}`
+    assert.equal(hasUserText(harness.commits.at(-1)!.messages, lastPrompt), false)
     const prototype = Object.getPrototypeOf(app) as { scrollToBottom: TuiApp['scrollToBottom'] }
     const original = prototype.scrollToBottom
     let scrolls = 0
@@ -320,11 +333,14 @@ test('a background pending refresh never yanks the reader; a new own echo does',
       harness.surface.refreshPendingInput()
       harness.surface.refreshPendingInput()
       assert.equal(scrolls, 0, 'a background Context occurrence never scrolls (even repeated)')
+      assert.deepEqual(harness.window.snapshot(), history, 'background activity preserves the actual history anchor')
 
       // A NEW client-local own echo takes the viewport exactly once.
       echoes = [ownEcho('local-1', 'my own input')]
       harness.surface.refreshPendingInput()
       assert.equal(scrolls, 1, 'a NEW own echo scrolls exactly once')
+      assert.equal(harness.window.isLatest(), true, 'own input restores the actual latest window')
+      assert.equal(hasUserText(harness.commits.at(-1)!.messages, lastPrompt), true)
       harness.surface.refreshPendingInput()
       assert.equal(scrolls, 1, 'an unchanged own echo does not scroll again')
     } finally {

@@ -286,8 +286,6 @@ const MAX_CLIENT_LAUNCH_ENVELOPE_BYTES = 16 * 1024
 export interface ClientLaunchEnvelope {
   readonly sessionLaunch?: CliSessionLaunchIntent
   readonly presetId?: string
-  /** The read-only launch backend source (value + env/profile provenance). */
-  readonly backendSource?: { readonly value: 'direct' | 'daemon'; readonly source: 'env' | 'profile' }
 }
 
 /** Decode ONE public launch intent, strictly: exactly the known keys, a browse
@@ -329,20 +327,13 @@ export function decodeClientLaunchEnvelope(raw: string): ClientLaunchEnvelope {
   }
   if (!isRecord(parsed)) throw new Error('local client entry: the launch envelope must be a JSON object')
   for (const key of Object.keys(parsed)) {
-    if (key !== 'version' && key !== 'sessionLaunch' && key !== 'presetId' && key !== 'backendSource') {
+    if (key !== 'version' && key !== 'sessionLaunch' && key !== 'presetId') {
       throw new Error(`local client entry: unexpected launch envelope key ${JSON.stringify(key)}`)
     }
   }
   if (parsed.version !== 1) throw new Error('local client entry: the launch envelope version must be 1')
-  const envelope: { sessionLaunch?: CliSessionLaunchIntent; presetId?: string; backendSource?: { value: 'direct' | 'daemon'; source: 'env' | 'profile' } } = {}
+  const envelope: { sessionLaunch?: CliSessionLaunchIntent; presetId?: string } = {}
   if ('sessionLaunch' in parsed) envelope.sessionLaunch = decodeLaunchIntent(parsed.sessionLaunch)
-  if ('backendSource' in parsed) {
-    const bs = parsed.backendSource
-    if (!isRecord(bs) || (bs.value !== 'direct' && bs.value !== 'daemon') || (bs.source !== 'env' && bs.source !== 'profile')) {
-      throw new Error('local client entry: the launch envelope backendSource must be { value: "direct"|"daemon", source: "env"|"profile" }')
-    }
-    envelope.backendSource = { value: bs.value, source: bs.source }
-  }
   if ('presetId' in parsed) {
     if (typeof parsed.presetId !== 'string' || parsed.presetId.trim() === '') {
       throw new Error('local client entry: the launch envelope presetId must be a non-empty string')
@@ -1356,11 +1347,6 @@ async function runLocalClientEntryBody(
   // second fence but this is the zero-side-effect gate.
   if (launchEnvelope !== undefined && process.env.SPLIT_PROCESS_CLIENT_SESSION !== undefined) {
     throw new Error('local client entry: the public launch envelope is mutually exclusive with the internal exact Session channel')
-  }
-  if (launchEnvelope?.backendSource !== undefined) {
-    // A read-only launch fact for the Settings row. It is NOT DSH_PI_TUI_BACKEND
-    // (so it can never recurse into backend selection) and is never persisted.
-    process.env.SPLIT_PROCESS_CLIENT_LAUNCH_BACKEND = JSON.stringify(launchEnvelope.backendSource)
   }
   const hostModules = await loadOfficialClientHost(options.dshAnchor)
   const dshHome = hostModules.resolveDshHome()
@@ -2436,7 +2422,6 @@ async function runLocalClientEntryBody(
             normalPublicLaunch: launchEnvelope !== undefined
               && expectedHostInstanceId === undefined
               && input.mountKind === 'initial',
-            ...(launchEnvelope?.backendSource === undefined ? {} : { backendSource: launchEnvelope.backendSource.source }),
           }, launchWorkspace)
         })
         await runnerFiber
@@ -3009,8 +2994,7 @@ export function surfaceStartupFailureLine(error: unknown, profile: string, phase
   const daemon = (verb: string): string => `dsh --profile ${shellProfileArg(profile)} daemon ${verb}`
   if (isLocalScopeErrorValue(error)) {
     if (error.code === 'B1_PLATFORM_UNSUPPORTED' || error.code === 'SCOPE_DIRECTORY_UNSAFE') {
-      const selector = process.platform === 'win32' ? "$env:DSH_PI_TUI_BACKEND='direct'; " : 'DSH_PI_TUI_BACKEND=direct '
-      return `split client surface: cannot establish the local Host (${error.code}); the Host was not stopped. To start Direct explicitly: ${selector}dsh --profile ${shellProfileArg(profile)}`
+      return `split client surface: cannot establish the local Host (${error.code}); the Host was not stopped. Check the supported platform and profile directory scope, or inspect it with: ${daemon('status')}.`
     }
     if (error.code === 'HOST_PROTOCOL_INCOMPATIBLE') {
       return `HOST_PROTOCOL_INCOMPATIBLE: Another live local Host for this profile uses a different local protocol or DSH runtime. The Host has not been stopped or replaced. Inspect it with: ${daemon('status')}; read its logs with: ${daemon('logs')}. If you decide this Profile service is yours to recover, run: ${daemon('restart')}. Recovery is not guaranteed; Automatic upgrade and migration of in-memory work are not supported.`
