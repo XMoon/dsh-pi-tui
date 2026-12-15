@@ -1127,6 +1127,103 @@ test('PTC event replay folds to the same topology and presentation', () => {
   assert.deepEqual(live.messages(), cold, 'incremental PTC settlement and cold replay must reproduce the same cards')
 })
 
+test('cold resume hydrates PTC sub-calls rooted at the official cua_run_code program tool', () => {
+  const events = [
+    event('tool/call', {
+      turn: 0,
+      step: 0,
+      callId: ToolCallId('cua-1'),
+      name: 'cua_run_code',
+      arguments: '{"code":"await cua.click()","description":"Inspect the window"}',
+    }, 0),
+    event('tool/ptc-dispatch-start', {
+      rootCallId: ToolCallId('cua-1'),
+      parentCallId: ToolCallId('cua-1'),
+      subCallId: ToolCallId('cua-1:cua:1'),
+      name: 'cua',
+      arguments: { method: 'screenshot' },
+    }, 1),
+    event('tool/ptc-dispatch-start', {
+      rootCallId: ToolCallId('cua-1'),
+      parentCallId: ToolCallId('cua-1:cua:1'),
+      subCallId: ToolCallId('cua-1:cua:1:cua:1'),
+      name: 'cua',
+      arguments: { method: 'click' },
+    }, 2),
+    event('tool/ptc-dispatch', {
+      rootCallId: ToolCallId('cua-1'),
+      parentCallId: ToolCallId('cua-1:cua:1'),
+      subCallId: ToolCallId('cua-1:cua:1:cua:1'),
+      name: 'cua',
+      arguments: { method: 'click' },
+      isError: false,
+      content: [{ type: 'text', text: 'clicked' }],
+    }, 3),
+    event('tool/ptc-dispatch', {
+      rootCallId: ToolCallId('cua-1'),
+      parentCallId: ToolCallId('cua-1'),
+      subCallId: ToolCallId('cua-1:cua:1'),
+      name: 'cua',
+      arguments: { method: 'screenshot' },
+      isError: false,
+      content: [{ type: 'text', text: 'captured' }],
+    }, 4),
+    event('tool/result', {
+      turn: 0,
+      step: 0,
+      message: {
+        id: MessageId('cua-result'),
+        role: 'tool',
+        toolCallId: ToolCallId('cua-1'),
+        content: [{ type: 'text', text: 'program output' }],
+        source: { kind: 'tool', callId: ToolCallId('cua-1') },
+      },
+    }, 5),
+    event('session/end-seed', {}, 6),
+  ]
+  const cold = foldTranscript(events)
+  const roots = cold.filter(message => message.kind === 'tool')
+  assert.equal(roots.length, 1)
+  const root = roots[0]!
+  assert.equal(root.name, 'cua_run_code')
+  assert.equal(root.status, 'ok')
+  assert.equal(root.result, 'program output')
+  const child = root.subCalls?.[0]
+  assert.ok(child !== undefined)
+  assert.equal(child.name, 'cua')
+  assert.equal(child.status, 'ok')
+  assert.equal(child.result, 'captured')
+  assert.equal(child.rootCallId, 'cua-1')
+  const grandchild = child.subCalls?.[0]
+  assert.ok(grandchild !== undefined)
+  assert.equal(grandchild.status, 'ok')
+  assert.equal(grandchild.result, 'clicked')
+  assert.equal(grandchild.parentCallId, 'cua-1:cua:1')
+  const live = new TranscriptFolder()
+  for (const item of events) live.apply([item])
+  assert.deepEqual(live.messages(), cold)
+})
+
+test('a PTC sub-call still rejects a top-level parent that is not an official program tool', () => {
+  const folder = new TranscriptFolder()
+  folder.apply([
+    event('tool/call', {
+      turn: 0,
+      step: 0,
+      callId: ToolCallId('read-1'),
+      name: 'read',
+      arguments: '{"file_path":"a.ts"}',
+    }, 0),
+  ])
+  assert.throws(() => folder.apply([event('tool/ptc-dispatch-start', {
+    rootCallId: ToolCallId('read-1'),
+    parentCallId: ToolCallId('read-1'),
+    subCallId: ToolCallId('read-1:read:1'),
+    name: 'bash',
+    arguments: { command: 'ls' },
+  }, 1)]), /top-level parent read-1 is read, expected run_code or cua_run_code/u)
+})
+
 test('PTC dispatch start/settle bump the root subtree revision (render-cache invalidation)', () => {
   // The subCalls array reference never changes on in-place child mutation,
   // so the render cache must key on the root's subtree revision instead.

@@ -14,8 +14,16 @@ import assert from 'node:assert/strict'
 import { test } from 'vitest'
 import { createClientToolPresenter } from '../../src/tui/transcript/client-tool-presenter.ts'
 import { toolTargetKind } from '../../src/tui/transcript/tool-target-semantics.ts'
+import { classifyTool } from '../../src/tui/transcript/tool-presentation.ts'
 
 const presenter = createClientToolPresenter()
+
+test('static tool classification maps both official program tools to the code variant', () => {
+  assert.equal(classifyTool('run_code'), 'code')
+  assert.equal(classifyTool('cua_run_code'), 'code')
+  assert.equal(classifyTool('read'), 'read')
+  assert.equal(classifyTool('cua'), 'others')
+})
 
 /** One read envelope, in the shape the fs read tool writes into its result. */
 const READ_ENVELOPE = '<path>src/a.ts</path>\n<type>file</type>\n<content>\n1: a\n</content>'
