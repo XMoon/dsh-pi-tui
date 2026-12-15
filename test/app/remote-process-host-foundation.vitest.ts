@@ -1076,6 +1076,7 @@ function hostContext(rows: FixtureRow[], overrides: Record<string, unknown> = {}
   services.set('sessionController', typertService('sessionController', 'session'))
   services.set('fileUploads', typertService('fileUploads', 'fileUploads'))
   services.set('settingsController', typertService('settingsController', 'settings'))
+  services.set('modelController', typertService('modelController', 'models'))
   services.set('deepseekAccount', typertService('deepseekAccount', 'account'))
   // The official Workspace Controller's REAL binding shape: the Host publishes
   // `workspaceController` under the `workspace` namespace.

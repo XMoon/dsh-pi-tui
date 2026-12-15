@@ -11,6 +11,7 @@
  * @module @xmoon76/dsh-pi-tui/pi-tui-file-reference-host.test
  */
 
+import { workspaceFileFixture } from '../support/app-harness.ts'
 import assert from 'node:assert/strict'
 import { test, onTestFinished } from 'vitest'
 import { mkdirSync, writeFileSync } from 'node:fs'
@@ -81,6 +82,7 @@ function hostDeps(
     mkdirSync(dirname(path), { recursive: true })
     writeFileSync(path, content)
   }
+  const filesService = workspaceFileFixture()
   const officialCalls: string[] = []
   const official: FileReferencesServiceLike = {
     list: async (_agent, query) => {
@@ -96,6 +98,7 @@ function hostDeps(
     official: () => options.officialAbsent === true ? undefined : official,
     fdPath: null,
     workspaces: () => registry,
+    workspaceFiles: () => filesService,
   }
 }
 

@@ -1635,7 +1635,7 @@ async function sceneDirect({ installation, workRoot, report, operator, helperApp
   const standardRow = presetRows.find(entry => entry?.config?.id === 'standard')
   assert(standardRow !== undefined, 'MAC09-02: the profile declares no standard agent preset')
   const standardPlugins = Array.isArray(standardRow?.config?.plugins) ? standardRow.config.plugins : []
-  assert(standardPlugins.every(plugin => plugin?.name !== '@deepseek-ai/dsh-tool-executor-ptc'),
+  assert(standardPlugins.every(plugin => plugin?.name !== '@deepseek-ai/dsh-tool-registry-ptc'),
     'MAC09-02: the standard preset composed the PTC executor, so a non-PTC Session could reach cua')
 
   // The rest of the lane runs PTC Sessions: restore the shipped default so the

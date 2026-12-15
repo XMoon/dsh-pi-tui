@@ -54,7 +54,7 @@ export interface SessionPickerRow {
    * ordinary-fork metadata from before rc.1's independent-fork semantics. */
   parentSession?: string
   /** Subagent children carry the `sub` marker. */
-  origin?: 'subagent'
+  origin?: 'subagent' | 'side' | 'rewind'
   /** Whether the session is currently loaded in the session store. */
   live: boolean
 }

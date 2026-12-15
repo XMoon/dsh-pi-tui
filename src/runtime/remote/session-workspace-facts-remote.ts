@@ -149,12 +149,12 @@ export interface RemoteSessionAddedSummary {
   readonly sessionId: string
   readonly running?: boolean
   readonly agentAvailable?: boolean
-  readonly origin?: 'subagent'
+  readonly origin?: 'subagent' | 'side' | 'rewind'
   readonly parentSessionId?: string
 }
 
 function addedStatusIdentity(summary: RemoteSessionAddedSummary): SessionBrowserStatusIdentity {
-  return { sessionId: summary.sessionId, main: summary.origin !== 'subagent' }
+  return { sessionId: summary.sessionId, main: (summary.origin !== 'subagent' && summary.origin !== 'side') }
 }
 
 /** The narrow one-source face the root status view consumes. */
@@ -178,7 +178,7 @@ export function createRemoteSessionBrowserStatus(source: RemoteSessionBrowserSta
         return {
           ready: listed.phase === 'ready',
           ids: listed.ids,
-          isMain: id => listed.byId[id]?.origin !== 'subagent',
+          isMain: id => (listed.byId[id]?.origin !== 'subagent' && listed.byId[id]?.origin !== 'side'),
           runningOf: id => listed.byId[id]?.running,
         }
       },
@@ -667,7 +667,7 @@ class RemoteActivityObservation implements ActivityObservation {
   setRoster(rows: readonly SessionSummary[], rosterRevision: number, currentSessionId: string | undefined): void {
     if (this.disposed) return
     this.synchronizeGeneration()
-    const accepted = rows.filter(row => row.origin !== 'subagent')
+    const accepted = rows.filter(row => (row.origin !== 'subagent' && row.origin !== 'side'))
     const ids = new Set(accepted.map(row => row.id))
     for (const [id, row] of [...this.rows]) {
       if (!ids.has(id)) this.retireRow(row)
@@ -838,7 +838,7 @@ class RemoteActivityObservation implements ActivityObservation {
   }
 
   private hasOfficialId(listed: ReturnType<RemoteSessionsReadSource['list']['getSnapshot']>, id: string): boolean {
-    return listed.ids.includes(id) && listed.byId[id]?.origin !== 'subagent'
+    return listed.ids.includes(id) && (listed.byId[id]?.origin !== 'subagent' && listed.byId[id]?.origin !== 'side')
   }
 
   private synchronizeGeneration(): void {
@@ -1728,7 +1728,7 @@ class RemoteInspectorSource implements SessionInspectorSource {
     const listed = this.sessions.list.getSnapshot()
     if (listed.phase !== 'ready' || !listed.ids.includes(this.sessionId)) return this.unavailable()
     const row = listed.byId[this.sessionId]
-    if (row?.origin === 'subagent') return this.unavailable()
+    if ((row?.origin === 'subagent' || row?.origin === 'side')) return this.unavailable()
     // Borrow the current binding identity: a binding-less cold target is legal.
     const binding = this.sessions.binding(this.sessionId)
     let result: Awaited<ReturnType<RemoteSessionFactsRemotes['session']['projections']>>
@@ -1806,7 +1806,7 @@ export class RemoteSessionWorkspaceFacts implements SessionWorkspaceFactsPort {
     // never enter the roster, and no row is added or dropped here.
     const listed = this.sessions.list.getSnapshot()
     const byId = listed.phase === 'ready' ? listed.byId : undefined
-    const authorized = rows.filter(row => row.origin !== 'subagent')
+    const authorized = rows.filter(row => (row.origin !== 'subagent' && row.origin !== 'side'))
 
     const facts = await mapWithConcurrency(
       authorized,

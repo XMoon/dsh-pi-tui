@@ -89,7 +89,7 @@ function makeAgent(id: string, cwd: string): AgentLike {
 
 /** One test-only lease handle; the View never inspects its Fiber internals. */
 function makeScopedLease(agent: LiveAgentViewIdentity, session: object, serverName = 's1'): AcpScopedMcpLease {
-  return { agent: agent as never, session, serverNames: [serverName], fibers: [] }
+  return { agent: agent as never, session, serverNames: [serverName], servers: [] }
 }
 
 /** The shared-owner reservation seam a fake Host access exposes to the View. */
@@ -1518,12 +1518,13 @@ test('the production Host pending lookup reads both official inbox lists and rej
           create: async () => ({ sessionId: 'S' }),
           resolveAgent: async () => ({ agent }),
           prompt: async () => ({ accepted: true }),
-          modelCatalog: async () => ({ groups: [] }),
+
         }
         if (name === 'agents') return agents
         if (name === 'sessions') return sessions
         if (name === 'llm') return { resolveModelInfo: async () => ({}) }
-        if (name === 'tools') return { definitions: () => [] }
+        if (name === 'modelController') return { catalog: async () => ({ groups: [] }) }
+        if (name === 'tools') return { getAll: () => [] }
         return undefined
       },
     },
@@ -1570,12 +1571,13 @@ test('the production Host system-prompt seam registers in the exact Agent scope 
           create: async () => ({ sessionId: 'S' }),
           resolveAgent: async () => ({ agent }),
           prompt: async () => ({ accepted: true }),
-          modelCatalog: async () => ({ groups: [] }),
+
         }
         if (name === 'agents') return agents
         if (name === 'sessions') return sessions
         if (name === 'llm') return { resolveModelInfo: async () => ({}) }
-        if (name === 'tools') return { definitions: () => [] }
+        if (name === 'modelController') return { catalog: async () => ({ groups: [] }) }
+        if (name === 'tools') return { getAll: () => [] }
         if (name === 'systemPrompt' && withRootSeam) return rootPrompt
         return undefined
       },
@@ -1641,12 +1643,13 @@ test('the Host file facade stages on the exact identity and performs cleanup-onl
   const context = {
     reflect: { get(name: string) {
       if (name === 'workspaceController') return {}
-      if (name === 'sessionController') return { create: async () => ({ sessionId: session.id }), modelCatalog: async () => ({ groups: [] }) }
+      if (name === 'sessionController') return { create: async () => ({ sessionId: session.id }) }
       if (name === 'agents') return { get: () => liveAgent }
       if (name === 'sessions') return { get: () => session }
       if (name === 'attachments') return { imageLimits: { maxImageBytes: 1, maxImagesPerMessage: 1, maxMessageImageBytes: 1, mediaTypes: [] } }
       if (name === 'llm') return { resolveModelInfo: async () => ({}) }
-      if (name === 'tools') return { definitions: () => [] }
+      if (name === 'modelController') return { catalog: async () => ({ groups: [] }) }
+      if (name === 'tools') return { getAll: () => [] }
       if (name === 'fileUploads') return fileUploads
       return undefined
     } },
@@ -1693,14 +1696,15 @@ test('the Host image facade reads the default and exact live model routes and re
       if (name === 'workspaceController') return {}
       if (name === 'sessionController') return {
         prompt: async (request: AcpSessionPromptRequest) => { dispatched.push(request); return { accepted: true } },
-        modelCatalog: async () => ({ groups: [] }),
+
       }
       if (name === 'agents') return { get: () => liveAgent }
       if (name === 'sessions') return { get: () => liveSession }
       if (name === 'attachments') return store
       if (name === 'agentDefaultModel') return defaultModel
       if (name === 'llm') return llm
-      if (name === 'tools') return { definitions: () => [] }
+      if (name === 'modelController') return { catalog: async () => ({ groups: [] }) }
+      if (name === 'tools') return { getAll: () => [] }
       return undefined
     } },
   } as unknown as Parameters<typeof createHostAcpSessionAccess>[0]
@@ -1795,12 +1799,13 @@ test('the production Host command access binds only the audited identities and t
       if (name === 'sessionController') return {
         create: async () => ({ sessionId: session.id }),
         resolveAgent: async () => ({ agent }),
-        modelCatalog: async () => ({ groups: [] }),
+
       }
       if (name === 'agents') return { get: () => agent }
       if (name === 'sessions') return { get: () => session }
       if (name === 'llm') return { resolveModelInfo: async () => ({}) }
-      if (name === 'tools') return { definitions: () => [] }
+      if (name === 'modelController') return { catalog: async () => ({ groups: [] }) }
+      if (name === 'tools') return { getAll: () => [] }
       if (name === 'commands') return {
         list: () => [feedback, compact],
         find: (_agent: object, command: string) => command === 'feedback' ? feedback : command === 'compact' ? compact : undefined,
@@ -1925,13 +1930,14 @@ test('the production Host access classifier maps official errors to the right cr
           return {
             create: async () => await sessionImpl(),
             resolveAgent: async () => ({ error: { code: 'session/not-found', message: 'x' } }),
-            modelCatalog: async () => ({ groups: [] }),
+
           }
         }
         if (name === 'agents') return { get: () => undefined }
         if (name === 'sessions') return { get: () => undefined }
         if (name === 'llm') return { resolveModelInfo: async () => ({}) }
-        if (name === 'tools') return { definitions: () => [] }
+        if (name === 'modelController') return { catalog: async () => ({ groups: [] }) }
+        if (name === 'tools') return { getAll: () => [] }
         return undefined
       },
     },
@@ -3089,13 +3095,14 @@ test('the production Host access subscribes the prompt fact sink and disposes ex
             create: async () => ({ sessionId: 'S' }),
             resolveAgent: async () => ({ error: { code: 'session/not-found', message: 'x' } }),
             prompt: async () => ({ accepted: true }),
-            modelCatalog: async () => ({ groups: [] }),
+
           }
         }
         if (name === 'agents') return { get: () => undefined }
         if (name === 'sessions') return { get: () => undefined }
         if (name === 'llm') return { resolveModelInfo: async () => ({}) }
-        if (name === 'tools') return { definitions: () => [] }
+        if (name === 'modelController') return { catalog: async () => ({ groups: [] }) }
+        if (name === 'tools') return { getAll: () => [] }
         return undefined
       },
     },

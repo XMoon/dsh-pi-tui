@@ -138,7 +138,7 @@ async function mountAuthorityFixture(
   mkdirSync(anchorDir, { recursive: true, mode: 0o700 })
   writeFileSync(join(anchorDir, 'package.json'), JSON.stringify({
     name: '@deepseek-ai/dsh',
-    version: options.anchorVersion ?? '0.2.2-rc.5',
+    version: options.anchorVersion ?? '0.3.0-rc.2',
   }), { mode: 0o600 })
   // Resolve the official seam packages exactly like the real installed app
   // anchor does, without installing a second copy.
@@ -172,7 +172,7 @@ async function mountAuthorityFixture(
     )
     writeFileSync(join(packageDir, 'package.json'), JSON.stringify({
       name: PROVIDER_PACKAGE,
-      version: '0.2.2-rc.5',
+      version: '0.3.0-rc.2',
       type: 'module',
       exports: { '.': './index.mjs' },
     }), { mode: 0o600 })
@@ -202,7 +202,7 @@ async function mountAuthorityFixture(
     cwd: workRoot,
     home: workRoot,
     startedBundles: [],
-    overlays: [],
+    overlayPaths: [],
     telemetryDisabledEnv: undefined,
   } as never)
   const entryId = await ctx.loader.create({

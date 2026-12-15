@@ -76,8 +76,7 @@ function seedProfile(workRoot: string): Record<string, unknown> {
       name,
       version: '0.2.1-rc.2',
       private: true,
-      // Input fact from the official package manifest: CUA is darwin-only.
-      dsh: { bundle: { patch: [], ...(name === '@deepseek-ai/dsh-cua-bundle' ? { platforms: ['darwin'] } : {}) } },
+      dsh: { bundle: { patch: [] } },
     }, null, 2))
   }
   return {
@@ -88,7 +87,7 @@ function seedProfile(workRoot: string): Record<string, unknown> {
     cwd: workRoot,
     home: workRoot,
     startedBundles: [],
-    overlays: [],
+    overlayPaths: [],
     telemetryDisabledEnv: undefined,
   }
 }
@@ -325,37 +324,28 @@ function countPluginMutations(service: unknown): { readonly counts: Record<'setB
 }
 
 /**
- * The Release-added Experimental members' real frame: the four catalog entries
+ * The Release-added Experimental members' real frame: the two catalog entries
  * the current release adds beyond B02–B14 are painted through the SAME mounted
- * Plugin Manager. Their bounded TUI surface/Risk copy, their legal actions and
- * the Host platform refusal of the hidden CUA entry are read from the frame,
+ * Plugin Manager. Their bounded TUI surface/Risk copy, their legal actions are read from the frame,
  * never from a local support guess. The profile manifests here are the
  * file's own seeded metadata: this case proves the mounted presentation and
  * actions, not that the published packages were loaded (S5-PR1 and the
  * lifecycle/Forge cases own that).
  */
 const RELEASE_FRAME_NAMES = [
-  '@deepseek-ai/dsh-personalized-recommendations',
   '@deepseek-ai/dsh-experimental-liveshare',
   '@deepseek-ai/dsh-experimental-forge-bundle',
-  '@deepseek-ai/dsh-cua-bundle',
 ] as const
 
 const RELEASE_FRAME_HINTS: Readonly<Record<typeof RELEASE_FRAME_NAMES[number], RegExp>> = {
-  '@deepseek-ai/dsh-personalized-recommendations': /no native Action Card interaction/u,
   '@deepseek-ai/dsh-experimental-liveshare': /no native share controller/u,
   '@deepseek-ai/dsh-experimental-forge-bundle': /no native Forge panel/u,
-  '@deepseek-ai/dsh-cua-bundle': /darwin-only platform/u,
 }
 
 const RELEASE_FRAME_RISK_HINTS: Readonly<Record<typeof RELEASE_FRAME_NAMES[number], RegExp>> = {
-  '@deepseek-ai/dsh-personalized-recommendations': /Risk\s+Web recommendations are not TUI cards/u,
   '@deepseek-ai/dsh-experimental-liveshare': /Risk\s+Relay, owner identity\/credentials/u,
   '@deepseek-ai/dsh-experimental-forge-bundle': /Risk\s+Requires a Git repository/u,
-  '@deepseek-ai/dsh-cua-bundle': /Risk\s+darwin-only platform/u,
 }
-
-const CUA_BUNDLE = '@deepseek-ai/dsh-cua-bundle'
 
 test('the release Experimental members paint their real TUI surface and platform admission', { timeout: 120_000 }, async t => {
   const life = testLifecycle({ after: t.onTestFinished })
@@ -455,25 +445,6 @@ test('the release Experimental members paint their real TUI surface and platform
     return frame.includes('Experimental') && !frame.includes('Loading plugins…')
   }, 'the first painted Plugin Manager catalog')
 
-  // An UNSUPPORTED Host hides the CUA entry by default; the initial painted list
-  // advertises explicit search and paging never paints the hidden card. A
-  // supported (macOS) Host lists its shipped CUA bundle and therefore has no
-  // hidden-official hint to advertise.
-  if (process.platform !== 'darwin') {
-    const firstPage = plain(vt.getViewport())
-    assert.match(firstPage, /searches hidden official/u, 'the initial list advertises explicit search')
-    let defaultList = firstPage
-    for (let page = 0; page < 12; page += 1) {
-      const before = plain(vt.getViewport())
-      vt.sendInput('\x1b[6~')
-      await vt.waitForRender()
-      const after = plain(vt.getViewport())
-      if (after === before) break
-      defaultList += `\n${after}`
-    }
-    assert.doesNotMatch(defaultList, /dsh-cua-bundle/u, 'the Host-hidden CUA entry is absent from the default list')
-  }
-
   for (const name of RELEASE_FRAME_NAMES) {
     // Exact-name search from the page's own search seat.
     vt.sendInput('/')
@@ -522,33 +493,10 @@ test('the release Experimental members paint their real TUI surface and platform
       painted += `\n${detailFrame()}`
     }
 
-    if (name === CUA_BUNDLE) {
-      // rc.2 moved CUA from the on-demand catalog to the shipped Optional
-      // roster: it has no Install route. On a supported Host its shipped
-      // Enable is offered; on an unsupported Host the Enable action is painted
-      // disabled with the exact Host platform refusal.
-      if (process.platform === 'darwin') {
-        assert.match(painted, /> Enable…/u, `${name} offers Enable on its supported Host`)
-        assert.doesNotMatch(painted, /Remove…/u, `${name} is shipped, so no Remove action exists`)
-      } else {
-        assert.match(painted, /> Enable… — unsupported-platform/u,
-          `${name} paints the Host platform refusal on its disabled Enable action:\n${painted}`)
-        assert.match(painted, /This bundle cannot be enabled on the DSH Host platform/u)
-        // The disabled action is readable but inert: invoking it only explains
-        // the refusal and writes neither the profile nor a Host mutation.
-        const before = { ...mutations.counts }
-        vt.sendInput('\r')
-        await vt.waitForRender()
-        await waitFor(() => /cannot be enabled on the DSH Host platform/u.test(plain(vt.getViewport())),
-          'the disabled Enable explanation')
-        assert.deepEqual(mutations.counts, before, 'the refused Enable dispatches no Host mutation')
-      }
-    } else {
       assert.match(painted, /> Enable…/u, `${name} offers the official Enable action for its shipped installation`)
       assert.doesNotMatch(painted, /Remove…/u, `${name} is shipped, so the TUI offers no Remove action`)
       assert.doesNotMatch(painted, /Create…|Not now|Share…|Open PR/u,
         `${name} paints no phantom Web/Relay/Forge action:\n${painted}`)
-    }
     vt.sendInput('\x1b') // leave Details
     await vt.waitForRender()
   }

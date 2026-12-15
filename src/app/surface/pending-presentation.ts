@@ -118,6 +118,8 @@ export interface PendingPresentationInput {
   readonly pending: PendingInputSnapshot | undefined
   /** The client-local optimistic echoes for the subject, insertion-ordered. */
   readonly submissions: readonly SubmissionPresentationItem[]
+  /** Already admitted visible user rows in the same subject fold. */
+  hasDurableUserRpcId(rpcId: string): boolean
   /** Render one occurrence's detached content as the pane's single-line text. */
   textOf(content: readonly unknown[]): string
 }
@@ -137,10 +139,17 @@ export function buildPendingPresentation(input: PendingPresentationInput): Pendi
   // The rpc identities of authoritative USER occurrences (queued + steering).
   // A `context` occurrence contributes none: it never correlates with a
   // local echo.
-  const userRpcIds = new Set<string>()
+  // rc.2 retains admitted local echoes until the official Inbox watermark
+  // and animation-frame retirement. Exclude both that echo and its stale
+  // Inbox occurrence only after the durable row exists in the same fold.
+  const userRpcIds = new Set(input.submissions
+    .filter(echo => input.hasDurableUserRpcId(echo.requestId))
+    .map(echo => echo.requestId))
+  const admittedRpcIds = new Set(userRpcIds)
   const running = input.pending?.running ?? false
   if (input.pending !== undefined) {
     for (const item of input.pending.items) {
+      if (item.placement !== 'context' && item.rpcId !== undefined && admittedRpcIds.has(item.rpcId)) continue
       switch (item.placement) {
         case 'queued':
           queued.push({

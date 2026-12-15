@@ -49,7 +49,7 @@ function makeAgent(id: string, section?: (input: {
 }
 
 function makeLease(agent: FakeAgent, serverName = 's1'): AcpScopedMcpLease {
-  return { agent: agent as never, session: agent.session, serverNames: [serverName], fibers: [] }
+  return { agent: agent as never, session: agent.session, serverNames: [serverName], servers: [] }
 }
 
 interface OwnerHarness {
@@ -72,7 +72,7 @@ function harness(live: Map<string, FakeAgent>, options: {
       const current = live.get(agent.id)
       return current === agent && agent.session === session
     },
-    tools: () => ({ definitions: () => [] }),
+    tools: () => ({ getAll: () => [] }),
     subscribeAgentDisposed: listener => {
       disposed.push(listener)
       return () => {}

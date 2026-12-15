@@ -4396,6 +4396,13 @@ export class TranscriptFolder {
     }
   }
 
+  /** Read admission from the existing visible durable rows, not a second
+   * submission ledger. Called only for identities still retained by the
+   * official Client's pendingSubmissions during presentation handoff. */
+  hasDurableUserRpcId(rpcId: string): boolean {
+    return this.items.some(row => row.kind === 'user' && row.rpcId === rpcId)
+  }
+
   /** Build the grouped output list (the full projection or a bounded window). */
   messages(options?: FoldOptions): TranscriptMessage[] {
     const maxTurns = options?.maxTurns
@@ -5264,6 +5271,8 @@ export class TranscriptFolder {
             turn: this.currentTurn,
             text,
             content: blocks,
+            ...(event.data.source?.kind === 'user' && 'rpcId' in event.data.source && typeof event.data.source.rpcId === 'string'
+              ? { rpcId: event.data.source.rpcId } : {}),
             ...(isMidTurnSteer ? { steer: true as const } : {}),
           }
           this.appendItem(userRow)

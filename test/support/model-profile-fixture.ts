@@ -52,7 +52,7 @@ export async function mountModelProfile(
   }
   ctx.provide('profileContext', {
     name: 'tsp-model-profile', dir: profileDir, patchPath, installAnchor: anchor,
-    cwd: workRoot, home: workRoot, startedBundles: [], overlays: [],
+    cwd: workRoot, home: workRoot, startedBundles: [], overlayPaths: [],
     telemetryDisabledEnv: undefined,
   } as never)
   await ctx.plugin(ConfigEditor)

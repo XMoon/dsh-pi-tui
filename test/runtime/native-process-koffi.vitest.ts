@@ -229,6 +229,9 @@ test('explicit Darwin installation anchors reject unavailable Koffi and recover 
     import assert from 'node:assert/strict'
     import { existsSync } from 'node:fs'
     import { readKernelProcess } from ${JSON.stringify(identity)}
+    delete process.env.SPLIT_PROCESS_DSH_ANCHOR
+    assert.deepEqual(readKernelProcess(process.pid), { kind: 'unknown', code: 'NATIVE_UNAVAILABLE' })
+    process.env.SPLIT_PROCESS_DSH_ANCHOR = ${JSON.stringify(available.anchor)}
     const ambient = readKernelProcess(process.pid)
     assert.equal(ambient.kind, 'alive', 'the ambient installation must read the live process')
     assert.ok(existsSync(${JSON.stringify(available.marker)}), 'the ambient installation must load its own Koffi')
@@ -236,6 +239,9 @@ test('explicit Darwin installation anchors reject unavailable Koffi and recover 
       { kind: 'unknown', code: 'NATIVE_UNAVAILABLE' }, 'the explicit installation cannot borrow the ambient Koffi')
     assert.equal(readKernelProcess(process.pid, ${JSON.stringify(available.anchor)}).kind,
       'alive', 'the available explicit installation must not inherit the previous failure')
+    process.env.SPLIT_PROCESS_DSH_ANCHOR = ${JSON.stringify(unavailable.anchor)}
+    assert.deepEqual(readKernelProcess(process.pid), { kind: 'unknown', code: 'NATIVE_UNAVAILABLE' },
+      'an ambient installation change must not reuse the previous bridge')
   `
   const result = spawnSync(process.execPath, ['--input-type=module', '--eval', script], {
     cwd: ROOT,

@@ -45,10 +45,11 @@ test('one real SystemPrompt registration follows mode and model-route changes', 
   // (plan §9/§17: no unresolved variable may survive in the final
   // model-facing text).
   const { Context: RealContext } = await import('@deepseek-ai/cordis')
-  const { default: SystemPrompt, renderPrompt } = await import('@deepseek-ai/dsh-system-prompt')
+  const { renderPrompt } = await import('@deepseek-ai/dsh-system-prompt')
   const ctx = new RealContext()
   t.onTestFinished(async () => { await ctx.fiber.dispose() })
-  await ctx.plugin(SystemPrompt, { personaPrefix: '', personaSuffix: '' })
+  const { mountAgentLoopTestDependencies } = await import('@deepseek-ai/dsh-agent-loop-testkit')
+  await mountAgentLoopTestDependencies(ctx)
   const systemPrompt = ctx.get('systemPrompt') as unknown as {
     section(section: Parameters<SystemPromptLike['section']>[0]): () => void
     variable(name: string, provider: () => string | undefined): () => void
@@ -89,30 +90,31 @@ test('one real SystemPrompt registration follows mode and model-route changes', 
   assert.ok(!(await render()).includes(OFFICIAL_TRAILER))
 })
 
-test('the `minimal` preset contract: a COMPLETE persona suppresses every TUI prompt policy, attribution included', async t => {
-  // The shipped `minimal` preset declares its persona with `complete: true`
+test('the `chat` preset contract: a COMPLETE persona suppresses every TUI prompt policy, attribution included', async t => {
+  // The shipped `chat` preset declares its persona with `complete: true`
   // (a parity-gated mirror of the official DSH preset asset, so the semantics
   // are upstream-owned): the system-prompt service restores that section as
   // the SOLE prompt after the waterfall. Every TUI prompt policy — the
   // pre-existing progress / response-style / Focus sections AND the
-  // attribution section — is therefore absent under `minimal`. This test
+  // attribution section — is therefore absent under `chat`. This test
   // pins that contract with the REAL SystemPrompt + REAL dsh-persona, and
   // includes a positive control per section so it cannot pass vacuously.
   const { Context: RealContext } = await import('@deepseek-ai/cordis')
-  const { default: SystemPrompt, renderPrompt } = await import('@deepseek-ai/dsh-system-prompt')
+  const { renderPrompt } = await import('@deepseek-ai/dsh-system-prompt')
   const { createScope } = await import('@deepseek-ai/dsh-scope')
   const { apply: applyPersona } = await import('@deepseek-ai/dsh-persona')
 
   const renderWithPersona = async (persona: { prefix: string, complete: boolean }, displayPreset: DisplayState['preset']): Promise<string> => {
     const ctx = new RealContext()
     t.onTestFinished(async () => { await ctx.fiber.dispose() })
-    await ctx.plugin(SystemPrompt, { personaPrefix: '', personaSuffix: '' })
+    const { mountAgentLoopTestDependencies } = await import('@deepseek-ai/dsh-agent-loop-testkit')
+  await mountAgentLoopTestDependencies(ctx)
     const systemPrompt = ctx.get('systemPrompt') as unknown as {
       assemble(options?: unknown): Promise<Parameters<typeof renderPrompt>[0]>
     }
     const scopeKey = {}
     const scoped = createScope(ctx, scopeKey)
-    // The minimal preset's persona row, mounted in an agent scope exactly as
+    // The chat preset's persona row, mounted in an agent scope exactly as
     // the preset composition does.
     await scoped.ctx.plugin({
       name: 'persona',
@@ -129,19 +131,19 @@ test('the `minimal` preset contract: a COMPLETE persona suppresses every TUI pro
     installFocusSection(scopedPrompt, turn)
     return renderPrompt(await systemPrompt.assemble({ scope: scopeKey }))
   }
-  const MINIMAL_PERSONA = { prefix: 'You are a helpful software engineer assistant.', complete: true }
+  const CHAT_PERSONA = { prefix: 'You are a helpful software engineer assistant.', complete: true }
   const OPEN_PERSONA = { prefix: 'You are a helpful software engineer assistant.', complete: false }
 
-  // minimal (complete persona): the persona IS the whole prompt — attribution
+  // chat (complete persona): the persona IS the whole prompt — attribution
   // plus BOTH pre-existing policies are gone.
-  const minimal = await renderWithPersona(MINIMAL_PERSONA, 'full')
+  const minimal = await renderWithPersona(CHAT_PERSONA, 'full')
   assert.ok(minimal.includes('You are a helpful software engineer assistant.'), `the persona is the prompt:\n${minimal}`)
   assert.ok(!minimal.includes(OFFICIAL_TRAILER), 'no attribution guidance reaches a complete-persona preset')
   assert.ok(!minimal.includes('# Progress updates'), 'the pre-existing progress policy is suppressed identically')
   assert.ok(!minimal.includes('# Response style'), 'the pre-existing response-style policy is suppressed identically')
   // Focus needs its own render: its text is non-empty only while the display
   // preset IS focus (and the progress policy is empty then by its own rule).
-  const minimalFocus = await renderWithPersona(MINIMAL_PERSONA, 'focus')
+  const minimalFocus = await renderWithPersona(CHAT_PERSONA, 'focus')
   assert.ok(!minimalFocus.includes('# Focus mode'), 'the pre-existing Focus policy is suppressed identically')
 
   // Positive controls: every one of those sections DOES render under a

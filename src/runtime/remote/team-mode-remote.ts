@@ -89,7 +89,7 @@ export interface RemoteTeamModeSessionsSource {
    *  when a binding face cannot expose its lifecycle snapshot. */
   readonly list: {
     getSnapshot(): {
-      readonly byId: Readonly<Record<string, { readonly origin?: 'subagent' } | undefined>>
+      readonly byId: Readonly<Record<string, { readonly origin?: 'subagent' | 'side' | 'rewind' } | undefined>>
     }
     /** Optional invalidation feed: lets an initially absent binding recover. */
     subscribe?(listener: () => void): () => void
@@ -270,7 +270,7 @@ export class RemoteTeamModePort implements TeamModePort {
     if (row === undefined) {
       return { kind: 'unavailable', reason: 'the root Session identity is not readable' }
     }
-    if (row.origin === 'subagent') {
+    if ((row.origin === 'subagent' || row.origin === 'side')) {
       return { kind: 'unavailable', reason: 'Agent Team mode is available only for the root Session' }
     }
     return undefined

@@ -90,7 +90,7 @@ function presentOnce(
 ): void {
   const reader = new RemotePendingInputReader(sessions, generation)
   const echoes = new RemoteSubmissionPresentation(sessions, generation)
-  const rows = buildPendingPresentation({
+  const rows = buildPendingPresentation({ hasDurableUserRpcId: () => false,
     pending: reader.snapshot(sessionId),
     submissions: echoes.snapshot(sessionId) ?? [],
     textOf,

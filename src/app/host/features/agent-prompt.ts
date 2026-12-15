@@ -109,7 +109,7 @@ export function installHostAgentPrompt(
   agent: HostAgentLike,
   options: HostAgentPromptInstallOptions,
 ): readonly (() => void)[] {
-  if (agent.session.header.origin === 'subagent') return []
+  if ((agent.session.header.origin === 'subagent' || agent.session.header.origin === 'side')) return []
   const systemPrompt = agent.ctx.get('systemPrompt') as SystemPromptLike | undefined
   if (systemPrompt === undefined) {
     options.diag?.warn('host agent prompt unavailable', {

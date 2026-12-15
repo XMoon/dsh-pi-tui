@@ -29,7 +29,7 @@ import type { TypertGateway } from '@deepseek-ai/dsh-api-gateway'
 import SessionController from '@deepseek-ai/dsh-api-session-controller'
 import { apply as applyApiRemotes, inject as apiRemotesInject } from '@deepseek-ai/dsh-api-remotes'
 import SettingsController from '@deepseek-ai/dsh-api-settings-controller'
-import { HostConnectionService } from '@deepseek-ai/dsh-client-connection'
+import { ConnectionAuthentication, HostConnectionService } from '@deepseek-ai/dsh-client-connection'
 import FileUploads from '@deepseek-ai/dsh-client-file-upload'
 import * as sessionLogExport from '@deepseek-ai/dsh-session-log-export'
 import * as sessionStats from '@deepseek-ai/dsh-session-stats'
@@ -162,7 +162,8 @@ export async function createRemoteHostRuntime(hostContext: Context): Promise<Rem
     //    side is deliberately absent (the proven in-process fixture form);
     //    the M3-4 product bootstrap owns the server-backed composition.
     const connFiber = hostContext.plugin(connectionContext => {
-      new HostConnectionService(connectionContext, [], {} as never)
+      new ConnectionAuthentication(connectionContext)
+      new HostConnectionService(connectionContext, [])
     })
     fibers.push(connFiber)
     await connFiber
@@ -182,7 +183,7 @@ export async function createRemoteHostRuntime(hostContext: Context): Promise<Rem
     // async `[Service.init]`; the PLUGIN form awaits that init (the inject
     // callback form did not), so the wire `control` stream is complete before
     // the Client connects.
-    const sessionCtrlFiber = hostContext.plugin(SessionController, { nativeOpen: false })
+    const sessionCtrlFiber = hostContext.plugin(SessionController)
     fibers.push(sessionCtrlFiber)
     await sessionCtrlFiber
     // 6. Settings + credentials Remote owner.

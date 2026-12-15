@@ -44,7 +44,7 @@ const SESSION_PACKAGE = '@deepseek-ai/dsh-session'
 const SESSION_FORMAT_PACKAGE = '@deepseek-ai/dsh-session-format'
 
 /** The only official app versions whose published JSONL package bytes are pinned. */
-const SUPPORTED_DSH_VERSIONS = ['0.2.2-rc.3', '0.2.2-rc.4', '0.2.2-rc.5'] as const
+const SUPPORTED_DSH_VERSIONS = ['0.3.0-rc.2'] as const
 
 /**
  * Published package discriminator of the official provider and seam entry
@@ -53,24 +53,16 @@ const SUPPORTED_DSH_VERSIONS = ['0.2.2-rc.3', '0.2.2-rc.4', '0.2.2-rc.5'] as con
  * identity checks of four installed files, not a cryptographic attestation of
  * a transitive dependency graph.
  */
-const PROVIDER_ENTRY_DIGEST = '69efef5f84dddf947032bc1425067878fa610416c8885acde2ded9b01230c9b7'
+const PROVIDER_ENTRY_DIGEST = '062bedf05da1c2963f1549e2dcdff875cee774e92aeef1493078df1309a3ff05'
 const SEAM_ENTRY_DIGEST = 'cc0b6d3a224133af611b428d5a49020e300f86c3b4ba28037aeb219029bde3eb'
 
 const PUBLISHED_PACKAGE_DIGESTS: Readonly<Record<string, {
   readonly providerManifest: string
   readonly seamManifest: string
 }>> = {
-  '0.2.2-rc.3': {
-    providerManifest: '8eaaba7f1f96781d15aca7ea16396a25af0a0ce4c5e4729c51ff28eceebcdbd2',
-    seamManifest: '45895439453064c271a816265dc5d81e182a7e0ac5f791b6dc5a4da15acc01a6',
-  },
-  '0.2.2-rc.4': {
-    providerManifest: '86ee0d0a0addc86ae8f0fb56e3adfa2e133b95695381d3f4a9c7272c8f20adad',
-    seamManifest: 'd93972a28f148e4fae4916f5830065687df85b05bb3986c3f29148e0a00cca29',
-  },
-  '0.2.2-rc.5': {
-    providerManifest: 'ce8d2e8c745437a06e33ce6b4693013fcf6d05f474c0176c3fff26c8f2ea6c92',
-    seamManifest: 'fc71193421409031ff138183a46b8b8bb19ddc82faeb3e4266b3a13aeb0523f4',
+  '0.3.0-rc.2': {
+    providerManifest: '643656ff164c23463c5472160084e15e5298862f21800cfbf841a91084ee8d61',
+    seamManifest: '6b805528e57a47bba7a9a57d6fa888cab9ce12bd46df505a04d4f0c65acced05',
   },
 }
 

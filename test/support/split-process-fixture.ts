@@ -2245,6 +2245,7 @@ class ProcessScene implements SplitProcessScene {
   readonly scopeDir: string
   readonly independentDaemon: IndependentDaemonSceneFacts | undefined
   readonly nativeWorkload: ProcessNativeWorkloadFacts | undefined
+  readonly #previousNativeAnchor: string | undefined
   readonly #supervisor: SupervisorClient
   readonly #tmpBase: string
   readonly #clients: ProcessClient[] = []
@@ -2269,6 +2270,8 @@ class ProcessScene implements SplitProcessScene {
     this.nativeWorkload = facts.nativeWorkload as ProcessNativeWorkloadFacts | undefined
     this.#supervisor = supervisor
     this.#tmpBase = tmpBase
+    this.#previousNativeAnchor = process.env.SPLIT_PROCESS_DSH_ANCHOR
+    if (process.platform === 'darwin') process.env.SPLIT_PROCESS_DSH_ANCHOR = this.installation.anchor
   }
 
   get supervisorPids(): { worker: number; supervisor: number | undefined } {
@@ -3169,6 +3172,10 @@ class ProcessScene implements SplitProcessScene {
       }
     } catch (error) {
       errors.push(asError(error))
+    }
+    if (process.platform === 'darwin' && process.env.SPLIT_PROCESS_DSH_ANCHOR === this.installation.anchor) {
+      if (this.#previousNativeAnchor === undefined) delete process.env.SPLIT_PROCESS_DSH_ANCHOR
+      else process.env.SPLIT_PROCESS_DSH_ANCHOR = this.#previousNativeAnchor
     }
     if (errors.length > 0) {
       throw new AggregateError(errors,

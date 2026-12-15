@@ -20,20 +20,20 @@
 import assert from 'node:assert/strict'
 import { afterAll, test } from 'vitest'
 import { fakeAgentModel } from '../support/agent-model-double.ts'
-import { NativeToolExecutor } from '@deepseek-ai/dsh-tool-executor-native'
+import { NativeToolRegistry } from '@deepseek-ai/dsh-tool-registry-native'
 import { executeModelToolFixture } from '@deepseek-ai/dsh-tool-testkit'
 import { Context } from '@deepseek-ai/cordis'
 import AgentRegistry, { type Agent } from '@deepseek-ai/dsh-agent'
-import { unsupportedInbox } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { unsupportedInbox, MemorySessionDataService, createUnpublishedSession } from '@deepseek-ai/dsh-agent-loop-testkit'
 import LocalFileSystem from '@deepseek-ai/dsh-fs-local'
 import { MessageId, ToolCallId } from '@deepseek-ai/dsh-llm'
-import { Session, SessionId } from '@deepseek-ai/dsh-session'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import SkillRegistry from '@deepseek-ai/dsh-skill'
 import { ShellExecutor } from '@deepseek-ai/dsh-shell'
 import type { ShellExecRequest, ShellExecSpec, ShellExecution } from '@deepseek-ai/dsh-shell'
 import * as ShellEnvPlugin from '@deepseek-ai/dsh-shell-env'
-import { mkdir, writeFile } from 'node:fs/promises'
+import { mkdir, realpath, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { testLifecycle } from '../support/temp-lifecycle.ts'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
@@ -122,10 +122,11 @@ class ProbeShellExecutor extends ShellExecutor {
 const registryLife = testLifecycle({ after: afterAll })
 const ctx = new Context()
 registryLife.defer(() => ctx.fiber.dispose())
-await ctx.plugin(SystemPrompt)
+await ctx.plugin(MemorySessionDataService)
 await ctx.plugin(SessionProjectionRegistry)
+await ctx.plugin(SystemPrompt)
 await ctx.plugin(ToolRuntime)
-ctx.tools.setExecutor(new NativeToolExecutor(ctx))
+ctx.tools.setRoot(new NativeToolRegistry())
 await ctx.plugin(AgentRegistry)
 await ctx.plugin(LocalFileSystem)
 await ctx.plugin(WorkingDirectory)
@@ -147,7 +148,7 @@ const scopeFiber = ctx.plugin(() => {})
 const owner: Agent = {
   id: ownerId,
   options: {},
-  session: Session.create(ownerId),
+  session: await createUnpublishedSession(ctx, { id: ownerId }),
   // DSH 0.2.2: the Agent owns its model selection (`AgentModel`); these
   // options name no route, so the read answers undefined exactly like the
   // production AgentModel would.
@@ -434,7 +435,7 @@ test('a REAL read execution yields the SAME view on both branches', async (t) =>
   // envelope shape or the path ever diverge, this case fails instead of the
   // feature silently degrading to `text` forever.
   const life = testLifecycle({ after: t.onTestFinished })
-  const dir = life.tempDir('pr-b1-real-read-')
+  const dir = await realpath(life.tempDir('pr-b1-real-read-'))
   await mkdir(join(dir, 'src'), { recursive: true })
   const filePath = join(dir, 'src', 'real.ts')
   await writeFile(filePath, 'const answer = 42\n')
@@ -554,7 +555,7 @@ test('a REAL overwrite that changes nothing still yields a diff on BOTH branches
   // cases. Treating the empty list as "create only" left this legitimate write
   // with no view on the Client branch, which also cost it a provable path.
   const life = testLifecycle({ after: t.onTestFinished })
-  const dir = life.tempDir('pr-b1-unchanged-')
+  const dir = await realpath(life.tempDir('pr-b1-unchanged-'))
   const filePath = join(dir, 'same.txt')
   await writeFile(filePath, 'hello\n')
   const args = { file_path: filePath, content: 'hello\n' }

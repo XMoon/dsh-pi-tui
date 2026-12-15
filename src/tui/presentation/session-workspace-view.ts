@@ -543,7 +543,7 @@ export function buildSessionWorkspaceView(input: SessionWorkspaceViewInput): Ses
   // classified (and never becomes a main-Session row).
   const groupMode: SessionBrowserGroupMode = input.groupMode ?? 'workspace'
   const sortMode: SessionBrowserSortMode = input.sortMode ?? 'activity'
-  const roster = input.rows.filter(row => row.origin !== 'subagent')
+  const roster = input.rows.filter(row => (row.origin !== 'subagent' && row.origin !== 'side'))
   const activityById = new Map<string, SessionActivityFact>()
   for (const activity of input.activity ?? []) activityById.set(activity.sessionId, activity)
   const statusById = input.status

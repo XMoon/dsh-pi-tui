@@ -69,7 +69,7 @@ export async function mountPermissionDefaultPlane(
   writeFileSync(patchPath, '[]\n')
   ctx.provide('profileContext', {
     name: PROFILE_NAME, dir: profileDir, patchPath, installAnchor: anchor,
-    cwd: workRoot, home: workRoot, startedBundles: [], overlays: [],
+    cwd: workRoot, home: workRoot, startedBundles: [], overlayPaths: [],
     telemetryDisabledEnv: undefined,
   } as never)
   await ctx.plugin(ConfigEditor)

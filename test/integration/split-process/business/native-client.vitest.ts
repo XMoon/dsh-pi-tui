@@ -767,7 +767,7 @@ test('qualifies the installed Native Client attachment and realm lifecycle', { t
         expect(identity.instanceId).toBe(host.ready.localHost.instanceId)
         expect(identity.hostPid).toBe(host.ready.localHost.hostPid)
         expect(identity.buildId).toBe(host.ready.localHost.buildId)
-        expect(identity.dshVersion).toBe('0.2.2-rc.5')
+        expect(identity.dshVersion).toBe('0.3.0-rc.2')
         expect(identity.protocol).toBe('dsh-pi-tui/local/3')
         if (process.platform === 'darwin') {
           expect(identity.kernel).toEqual({ ...host.ready.localHost.hostKernelIdentity, platform: 'darwin' })
@@ -1487,7 +1487,7 @@ test('qualifies the installed Native Client business and interaction paths', { t
           const calls = { modelCatalog: 0, presetRoster: 0, permissionCatalog: 0 }
           globalThis.fetch = async (input, init) => {
             const method = methodOf(init)
-            if (method === 'session/modelCatalog') calls.modelCatalog += 1
+            if (method === 'models/catalog') calls.modelCatalog += 1
             else if (method === 'agentPresets/list') calls.presetRoster += 1
             else if (method === 'permissionPresets/catalog') calls.permissionCatalog += 1
             return await originalFetch(input, init)
@@ -3370,7 +3370,7 @@ test('qualifies the installed Native Client business and interaction paths', { t
         expect(permissionReadback).toMatchObject({ kind: 'unknown', code: 'NATIVE_CONFIG_READBACK_STALE' })
         expect(planReadback).toMatchObject({ kind: 'unknown', code: 'NATIVE_CONFIG_READBACK_STALE' })
 
-        const catalogHold = holdMethods(['session/modelCatalog'], 1)
+        const catalogHold = holdMethods(['models/catalog'], 1)
         const heldCatalog = client.modelCatalog()
         await settleWithin(catalogHold.seen, 'catalog response hold before generation replacement')
         await replaceGeneration('catalog currentness')
@@ -3438,7 +3438,7 @@ test('qualifies the installed Native Client business and interaction paths', { t
         releases.push(rootCatalogGate.resolve)
         let rootCatalogDispatches = 0
         globalThis.fetch = async (input, init) => {
-          if (methodOf(init) !== 'session/modelCatalog') return await originalFetch(input, init)
+          if (methodOf(init) !== 'models/catalog') return await originalFetch(input, init)
           rootCatalogDispatches += 1
           const response = await originalFetch(input, init)
           rootCatalogSeen.resolve()

@@ -4464,6 +4464,9 @@ async function handleBootstrapProcess(message) {
     processScope = scope
     initializeAcpScopeReservation(scope)
     scene = { kind: 'process', workDir: root, installation, installFacts, scope, native: nativeIntent }
+    // All native observations in this Supervisor (including before the
+    // first public daemon observation) use THIS Scene's installed Harness.
+    if (process.platform === 'darwin') process.env.SPLIT_PROCESS_DSH_ANCHOR = installation.anchor
     if (nativeIntent) {
       // One single-candidate Scene: the reservation's build fact is the real
       // installed build, never a fabricated old/new pair.
@@ -4646,6 +4649,9 @@ async function handleBootstrapUpgrade(message) {
     currentProfile = { role: 'old', installGeneration: 1, ...oldProfile }
     if (nativeRuntime !== undefined) nativeRuntime.currentProfile = currentProfile
     scene = { kind: 'upgrade', workDir: root, pair, installation, installCacheRoot, c1Work, sideOld: undefined, sideNew: undefined, profileInstall: oldProfile }
+    // All native observations in this Supervisor (including before the
+    // first public daemon observation) use THIS Scene's installed Harness.
+    if (process.platform === 'darwin') process.env.SPLIT_PROCESS_DSH_ANCHOR = installation.anchor
   } catch (error) {
     installInProgress = false
     let cleanupError

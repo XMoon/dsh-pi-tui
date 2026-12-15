@@ -1461,6 +1461,7 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
           const controller = new CuaAccessSettingsController({
             cuaAccess,
             pluginManager,
+            computerUse: runner.config.computerUse,
             presetDefault: runner.config.presetDefault,
             diag: runner.diag,
             locale: () => {
@@ -3697,7 +3698,7 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
       scope: 'Host profile · official settings',
       freshness: configReadiness === 'ready' ? 'ready' : configReadiness === 'stale' ? 'last-known' : 'unavailable',
       description: 'Edit subagent limits and model selection in this Detail pane, then Save. '
-        + 'Limits apply to later delegations; model selection is sampled only by new top-level Sessions. '
+        + 'Limits and model selection apply to later delegations in all Sessions. '
         + 'The two official sections save independently.',
       specialist: 'subagent-settings',
     }]

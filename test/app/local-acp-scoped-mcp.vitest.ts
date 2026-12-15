@@ -23,7 +23,7 @@ import { test } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { createScope } from '@deepseek-ai/dsh-scope'
 import ToolRuntime, { defineTool } from '@deepseek-ai/dsh-tools'
-import * as McpClient from '@deepseek-ai/dsh-mcp-client'
+import { NativeToolRegistry } from '@deepseek-ai/dsh-tool-registry-native'
 import {
   AcpScopedMcpError,
   MAX_ACP_MCP_SERVERS,
@@ -72,6 +72,7 @@ function createToolHost(): Context {
     section: () => () => {},
   })
   new ToolRuntime(ctx)
+  ctx.tools.setRoot(new NativeToolRegistry())
   return ctx
 }
 
@@ -110,7 +111,7 @@ class TestAgent implements AcpScopedMcpAgent {
     try {
       return await task(controller.signal)
     } finally {
-      this.onMaintenanceExit?.(this.ctx.tools.definitions(this).map(definition => definition.name))
+      this.onMaintenanceExit?.(this.ctx.tools.getAll(this).map(definition => definition.name))
       this.maintenanceActive = false
       this.flushIdle()
     }
@@ -170,7 +171,7 @@ function readProof(path: string): Array<Record<string, unknown>> {
 }
 
 function toolsOf(agent: TestAgent): string[] {
-  return agent.ctx.tools.definitions(agent).map(definition => definition.name)
+  return agent.ctx.tools.getAll(agent).map(definition => definition.name)
 }
 
 async function waitForProofLine(
@@ -231,7 +232,7 @@ async function waitForConnectionState(
 ): Promise<string> {
   const deadline = Date.now() + timeoutMs
   for (;;) {
-    const state = McpClient.connectionStatusOf(lease.fibers[0]!)?.current()?.state
+    const state = lease.servers[0]?.handle?.current()?.state
     if (typeof state === 'string' && predicate(state)) return state
     if (Date.now() >= deadline) {
       throw new Error(`timed out waiting for the official MCP connection state; last=${JSON.stringify(state)}`)
@@ -410,7 +411,7 @@ test('an HTTP-only scoped MCP server mounts without a filesystem Session cwd and
     'mcp__httpscope__fail',
     'mcp__httpscope__hold',
   ])
-  const status = McpClient.connectionStatusOf(lease.fibers[0])?.current()
+  const status = lease.servers[0]?.handle?.current()
   assert.equal(status?.state, 'connected')
   assert.equal(status?.toolCount, 3)
   const request = await server.waitForEvent(event => event.kind === 'request' && event.rpcMethod === 'tools/list', 'HTTP tools/list')
@@ -418,7 +419,7 @@ test('an HTTP-only scoped MCP server mounts without a filesystem Session cwd and
   await server.waitForEvent(event => event.kind === 'sse-open', 'HTTP GET stream open')
   await retireAcpScopedMcp(lease)
   assert.equal(toolsOf(agent).some(name => name.startsWith('mcp__httpscope__')), false)
-  const closure = McpClient.connectionStatusOf(lease.fibers[0])?.closure()
+  const closure = lease.servers[0]?.handle?.closure()
   assert.equal(closure?.closeConfirmed, true)
   assert.equal(closure?.cleanupError, undefined)
   await server.waitForEvent(event => event.kind === 'sse-close', 'HTTP GET stream close')
@@ -500,8 +501,8 @@ test('a real stdio MCP server mounts on the exact Agent and retires only after q
   await Promise.all([retiring, joining])
   assert.equal(toolsOf(agent).some(name => name.startsWith('mcp__b0scope__')), false)
   assert.equal(await waitForGone(child), true)
-  for (const fiber of lease.fibers) {
-    const closure = McpClient.connectionStatusOf(fiber)?.closure()
+  for (const server of lease.servers) {
+    const closure = server.handle?.closure()
     assert.equal(closure?.closeConfirmed, true)
     assert.equal(closure?.cleanupError, undefined)
   }
@@ -634,7 +635,7 @@ test('a connected scoped stdio child failure is observable and its lease retires
     stillCurrent: () => 'current',
   })
   temp.defer(() => retireAcpScopedMcp(lease))
-  assert.equal(McpClient.connectionStatusOf(lease.fibers[0]!)?.current()?.state, 'connected')
+  assert.equal(lease.servers[0]?.handle?.current()?.state, 'connected')
   assert.deepEqual(toolsOf(agent).filter(name => name.startsWith('mcp__b0scope__')).sort(), [
     'mcp__b0scope__echo',
     'mcp__b0scope__fail',
@@ -656,8 +657,8 @@ test('a connected scoped stdio child failure is observable and its lease retires
     'the exact killed child must leave the kernel')
 
   await retireAcpScopedMcp(lease)
-  for (const fiber of lease.fibers) {
-    const closure = McpClient.connectionStatusOf(fiber)?.closure()
+  for (const server of lease.servers) {
+    const closure = server.handle?.closure()
     assert.equal(closure?.closeConfirmed, true)
     assert.equal(closure?.cleanupError, undefined)
   }
@@ -688,8 +689,8 @@ test('a connected scoped stdio child failure is observable and its lease retires
   await retireAcpScopedMcp(fresh)
   assert.equal(await waitForKernelTerminal(freshIdentity, 20_000), true)
   assert.equal(toolsOf(agent).some(name => name.startsWith('mcp__b0scope__')), false)
-  for (const fiber of fresh.fibers) {
-    const closure = McpClient.connectionStatusOf(fiber)?.closure()
+  for (const server of fresh.servers) {
+    const closure = server.handle?.closure()
     assert.equal(closure?.closeConfirmed, true)
     assert.equal(closure?.cleanupError, undefined)
   }

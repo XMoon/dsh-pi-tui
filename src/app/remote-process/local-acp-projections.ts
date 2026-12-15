@@ -46,7 +46,7 @@ export interface AcpSessionReadRow {
   /** The official durable title fold, when the Host could prove one. */
   readonly title?: string
   /** The official subagent classification; such a Session is never a root row. */
-  readonly origin?: 'subagent'
+  readonly origin?: 'subagent' | 'side' | 'rewind'
 }
 
 /** One detached durable Session event read from the official canonical log. */
@@ -62,7 +62,7 @@ export interface AcpHistoryEvent {
 export interface AcpHistoryHeader {
   readonly sessionId: string
   readonly cwd?: string
-  readonly origin?: 'subagent'
+  readonly origin?: 'subagent' | 'side' | 'rewind'
   readonly parentSessionId?: string
 }
 
@@ -733,7 +733,7 @@ export function selectSessionPage(
     ? undefined
     : decodeSessionCursor(request.cursor, filterCwd)
   const visible = rows
-    .filter(row => row.origin !== 'subagent')
+    .filter(row => (row.origin !== 'subagent' && row.origin !== 'side'))
     .filter(row => isAbsolutePath(row.cwd))
     .filter(row => filterCwd === '' || row.cwd === filterCwd)
     .sort(compareSessionRows)

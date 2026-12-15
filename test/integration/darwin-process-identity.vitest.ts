@@ -127,7 +127,7 @@ test('a live child identity is bracketed, stable and distinct; a reaped child re
   if (reason) t.skip(reason)
   const life = testLifecycle({ after: t.onTestFinished })
   life.tempDir('darwin-identity-live-')
-  const child = startDetached('/bin/sh', ['-c', 'sleep 60'])
+  const child = startDetached('/bin/sleep', ['60'])
   const pid = pidOf(child)
   try {
     await waitUntil(() => (readKernelProcess(pid).kind === 'alive' ? true : undefined), 5_000, `live pid ${pid}`)

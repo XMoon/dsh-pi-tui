@@ -711,7 +711,6 @@ export const ARCHITECTURE_RULES = [
  */
 export const REMOTE_TO_DIRECT_APPROVED_EDGES = new Set([
   'runtime/remote/pi-tui-file-reference-host-bridge.ts -> runtime/direct/file-completion/host-discovery.ts',
-  'runtime/remote/pi-tui-file-reference-host-bridge.ts -> runtime/direct/file-completion/official-workspace-search.ts',
   'runtime/remote/pi-tui-file-reference-host-bridge.ts -> runtime/direct/host-file-augmentation-direct.ts',
   'runtime/remote/pi-tui-host-user-shell-host-bridge.ts -> runtime/direct/file-completion/host-discovery.ts',
 ])

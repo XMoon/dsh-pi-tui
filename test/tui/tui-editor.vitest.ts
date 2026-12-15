@@ -6,6 +6,7 @@
  * @module @xmoon76/dsh-pi-tui/tui-editor.test
  */
 
+import { workspaceFileFixture } from '../support/app-harness.ts'
 import assert from 'node:assert/strict'
 import { createAppLifecycleGuard } from '../support/app-lifecycle-guard.ts'
 import { afterEach, test, vi } from 'vitest'
@@ -22,7 +23,9 @@ import type { HostFilePort, HostFileScope } from '../../src/runtime/host-file-po
 const EDITOR_WORKSPACE_ID = 'workspace-editor'
 
 function workspacePort(cwd: string): HostFilePort {
+  const files = workspaceFileFixture()
   const runtime = createPiTuiHostFileReferenceRuntime({
+    workspaceFiles: () => files,
     agentFor: () => undefined,
     official: () => undefined,
     fdPath: null,
@@ -177,14 +180,14 @@ test('non-whitespace mention boundaries trigger natural completion', async (t) =
   const { vt, app } = startApp(root)
   await vt.waitForRender()
   sendKeyByKey(vt, '看看@src')
-  await waitForDropdownRow(vt, 'deep-nested.ts', 'CJK-glued mention completion')
+  await waitForDropdownRow(vt, 'src/', 'CJK-glued mention completion')
   app.dispose()
 
   const second = startApp(root)
   life.defer(() => second.app.stop())
   await second.vt.waitForRender()
   sendKeyByKey(second.vt, 'key=@src')
-  await waitForDropdownRow(second.vt, 'deep-nested.ts', 'equals-delimited mention completion')
+  await waitForDropdownRow(second.vt, 'src/', 'equals-delimited mention completion')
 })
 
 test('ordinary prose and path Tab leave the draft unchanged and no file dropdown', async (t) => {

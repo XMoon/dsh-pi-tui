@@ -1857,7 +1857,7 @@ function makeFakeAccess(options: {
       reserveScopedMcp(agent: LiveAgentViewIdentity, session: object, servers: readonly unknown[], stillCurrent: () => AcpScopedMcpCurrentness, signal?: AbortSignal): ScopedMcpReservation {
         return options.reserveScopedMcp !== undefined
           ? options.reserveScopedMcp(agent, session, servers, stillCurrent, signal)
-          : readyScopedReservation({ agent: agent as never, session, serverNames: [], fibers: [] })
+          : readyScopedReservation({ agent: agent as never, session, serverNames: [], servers: [] })
       },
       async requestRetireScopedMcp(reservation: ScopedMcpReservation) {
         reservation.retire()
@@ -2892,7 +2892,7 @@ test('a claim still detached-with-fence answers the retryable busy class instead
   const { scope } = newScope(t)
   const retireGate = Promise.withResolvers<void>()
   const fake = makeFakeAccess({
-    reserveScopedMcp: (agent, session) => readyScopedReservation({ agent: agent as never, session, serverNames: ['s1'], fibers: [] }),
+    reserveScopedMcp: (agent, session) => readyScopedReservation({ agent: agent as never, session, serverNames: ['s1'], servers: [] }),
     requestRetireScopedMcp: async () => { await retireGate.promise },
   })
   fake.seed('session-fenced', '/host/fenced')
@@ -3228,7 +3228,7 @@ test('session/new carries the authoritative created session id in JSON-RPC error
       return undefined
     },
     reserveScopedMcp(agent: LiveAgentViewIdentity, session: object) {
-      return readyScopedReservation({ agent: agent as never, session, serverNames: ['s1'], fibers: [] })
+      return readyScopedReservation({ agent: agent as never, session, serverNames: ['s1'], servers: [] })
     },
     async requestRetireScopedMcp() {},
     imageLimits() {
@@ -3315,7 +3315,7 @@ test('session/new advertises HTTP MCP only with a View and forwards stdio+HTTP d
   const { access } = makeFakeAccess({
     reserveScopedMcp(agent, session, servers) {
       mounted.push({ servers })
-      return readyScopedReservation({ agent: agent as never, session, serverNames: ['mcp-one'], fibers: [] })
+      return readyScopedReservation({ agent: agent as never, session, serverNames: ['mcp-one'], servers: [] })
     },
   })
   const listener = await startLocalAcpListener({ scope, maxConnections: 4, diag: QUIET_DIAG, sessionAccess: access })

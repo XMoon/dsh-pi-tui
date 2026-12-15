@@ -70,6 +70,8 @@ type PageActionKind =
   | 'request'
   | 'open'
   | 'preset'
+  | 'enable'
+  | 'disable'
   | 'persistent-ptc'
   | 'manage'
   | 'open-application'
@@ -153,7 +155,7 @@ const HELP_LINES = [
   'I opened the TUI on another computer. The permission prompts belong to the Host Mac. The Client machine cannot grant them.',
   'Is the macOS automation list relevant? No. Automation/Apple Events permission is a different control path; it is not the official Computer Use helper permission.',
   'Request did not make it Allowed. Request only asks the Host provider to open its guidance. Complete the macOS prompt on the Host Mac, then Refresh and read the fresh observation.',
-  'What is the difference between revoking an application and disabling the bundle? Revoke removes that persisted application decision; disabling the bundle removes the Computer Use provider from this profile and stops new CUA calls. Neither clears macOS TCC permissions.',
+  'What is the difference between revoking an application and disabling Computer Use? Revoke removes that persisted application decision; disabling Computer Use unloads the provider from this profile and stops new CUA calls. Neither clears macOS TCC permissions.',
 ]
 
 const PERMISSION_LABEL: Readonly<Record<CuaPermission, string>> = {
@@ -230,7 +232,7 @@ function systemOf(snapshot: CuaAccessSettingsSnapshot): CuaSystemStatus | undefi
 
 function platformName(status: CuaSystemStatus | undefined): string {
   if (status === undefined) return 'Unknown'
-  return status.platform === 'darwin' ? 'macOS' : 'Unsupported platform (win32)'
+  return status.platform === 'darwin' ? 'macOS' : 'Windows'
 }
 
 function responsibleApplication(status: CuaSystemStatus | undefined): string {
@@ -242,8 +244,8 @@ function responsibleApplication(status: CuaSystemStatus | undefined): string {
 
 function helperIdentity(status: CuaSystemStatus | undefined): string {
   if (status === undefined) return 'Unknown'
-  return status.platform === 'win32'
-    ? `${sanitizedPhysicalLine(status.helper.name ?? 'helper')} · pid ${String(status.helper.pid)}`
+  return status.platform === 'windows'
+    ? `${sanitizedPhysicalLine(status.helper.name ?? status.helper.path ?? 'helper')}`
     : `${sanitizedPhysicalLine(status.helper.name ?? 'DSH Computer Use')} · pid ${String(status.helper.pid)}`
 }
 
@@ -684,26 +686,30 @@ export class ComputerUseSettingsPage implements EmbeddedSpecialistPage {
     pushHeading('Availability')
     switch (bundle.phase) {
       case 'idle':
-        pushFact('Bundle', 'Not read', 'dim')
+        pushFact('Computer Use', 'Not read', 'dim')
         break
       case 'loading':
-        pushFact('Bundle', 'Reading…', 'dim')
+        pushFact('Computer Use', 'Reading…', 'dim')
         break
       case 'disabled':
-        pushFact('Bundle', 'Disabled', 'warning')
+        pushFact('Computer Use', 'Disabled', 'warning')
         break
       case 'unknown':
-        pushFact('Bundle', 'Unknown', 'warning')
+        pushFact('Computer Use', 'Unknown', 'warning')
         break
       case 'ready':
-        pushFact('Bundle', bundle.providerReady ? 'Enabled · provider ready' : 'Enabled · provider unavailable', bundle.providerReady ? 'fact' : 'warning')
+        pushFact('Computer Use', bundle.providerReady ? 'Enabled · provider ready' : 'Enabled · provider unavailable', bundle.providerReady ? 'fact' : 'warning')
         break
     }
     if (bundle.error !== undefined && bundle.error !== '') pushWrapped(bundle.error, { detail: true })
     if (bundle.phase === 'disabled' || bundle.phase === 'unknown' || (bundle.phase === 'ready' && !bundle.providerReady)) {
       if (bundle.reason !== undefined && bundle.reason !== bundle.error) pushWrapped(bundle.reason, { detail: true })
-      pushWrapped('Enable the official bundle in Settings → Plugins; this page starts no CUA query while it is disabled or the provider is unavailable.', { detail: true })
-      if (!busy) pushAction('Open Settings → Plugins', { id: 'plugins', kind: 'plugins' })
+      pushWrapped('Provider permissions are read only while the official provider is active.', { detail: true })
+    }
+    if (!busy) {
+      const toggle = capture(bundle.enabled ? 'disable' : 'enable')
+      if (!bundle.enabled && admitted(toggle)) pushAction('Enable Computer Use…',
+        { id: toggle.kind, kind: toggle.kind, capture: toggle })
     }
     const system = systemOf(snapshot)
     pushFact('Host', platformName(system), system === undefined ? 'dim' : 'fact')
@@ -721,9 +727,10 @@ export class ComputerUseSettingsPage implements EmbeddedSpecialistPage {
         push(part, { tone: 'dim', label: 'Helper parent: ', detail: true })
       }
     }
-    if (system?.platform === 'win32') {
-      pushWrapped('This page manages the official macOS Computer Use provider only; this Host cannot grant Accessibility or Screen Recording.', { detail: true })
-      if (!busy) pushAction('Open Settings → Plugins', { id: 'plugins', kind: 'plugins' })
+    if (system?.platform === 'windows') {
+      pushFact('Session', system.sessionLocked === null ? 'Unknown' : system.sessionLocked ? 'Locked' : 'Unlocked')
+      pushFact('Capture', system.captureAvailable ? 'Available' : 'Unavailable')
+      pushFact('Elevated', system.elevated ? 'Yes' : 'No')
     }
     if (system === undefined && ['unavailable', 'failed', 'unknown'].includes(snapshot.system.phase)) {
       pushFact('Provider', snapshot.system.reason ?? readPhaseText(snapshot.system), 'warning')
@@ -776,7 +783,7 @@ export class ComputerUseSettingsPage implements EmbeddedSpecialistPage {
     // exposes the preset/PTC facts; a short grant omits the optional heading
     // instead of deferring it to the prose tail.
     const authorizationStart = lines.length
-    if (providerReady && system?.platform !== 'win32') {
+    if (providerReady) {
       if (snapshot.preset.phase === 'ready') {
         const value = snapshot.preset.value ?? 'unknown'
         pushFact('New Sessions', value === 'ptc' ? 'ptc (PTC is the saved default)' : value)
@@ -827,11 +834,16 @@ export class ComputerUseSettingsPage implements EmbeddedSpecialistPage {
       if (value?.persistentAvailable === false) {
         pushWrapped('The Host reports durable application storage is unavailable; persisted decisions may not survive.', { detail: true })
       }
-      if (!busy && value !== undefined && system?.platform !== 'win32') {
+      if (!busy && value !== undefined) {
         pushAction('Manage applications', { id: 'manage', kind: 'manage' })
       }
     } else {
       pushFact('Applications', snapshot.applications.reason ?? readPhaseText(applications), 'warning')
+    }
+
+    if (!busy && bundle.enabled) {
+      const toggle = capture('disable')
+      if (admitted(toggle)) pushAction('Disable Computer Use…', { id: toggle.kind, kind: toggle.kind, capture: toggle })
     }
 
     // 5. Help / recovery
@@ -1560,6 +1572,10 @@ export class ComputerUseSettingsPage implements EmbeddedSpecialistPage {
       case 'preset':
         this.start('computer use PTC default', () => this.controller.setPtcDefault(action.capture!))
         return
+      case 'enable':
+      case 'disable':
+        this.openConfirmation(action, action.kind, snapshot)
+        return
       case 'persistent-ptc':
         this.openConfirmation(action, 'persistent-ptc', snapshot)
         return
@@ -1574,7 +1590,7 @@ export class ComputerUseSettingsPage implements EmbeddedSpecialistPage {
 
   private openConfirmation(
     action: PageAction,
-    kind: 'persistent-ptc' | 'revoke' | 'retry',
+    kind: 'enable' | 'disable' | 'persistent-ptc' | 'revoke' | 'retry',
     snapshot: CuaAccessSettingsSnapshot,
   ): void {
     const returnMode = this.mode
@@ -1583,7 +1599,12 @@ export class ComputerUseSettingsPage implements EmbeddedSpecialistPage {
     let risk: string
     let confirm: string
     const target: string[] = []
-    if (kind === 'persistent-ptc') {
+    if (kind === 'enable' || kind === 'disable') {
+      title = kind === 'enable' ? 'Enable Computer Use?' : 'Disable Computer Use?'
+      risk = kind === 'enable' ? 'Load the official native provider. System input stays governed by the Host configuration and application consent.' : 'Unload the native provider. Active Computer Use operations may stop.'
+      confirm = kind === 'enable' ? 'Enable Computer Use' : 'Disable Computer Use'
+      target.push('Change: Computer Use profile setting')
+    } else if (kind === 'persistent-ptc') {
       title = 'Enable persistent PTC mode?'
       risk = 'The official runtime may reload and interrupt in-flight Computer Use calls. The Host setting is re-read after the action; it is not assumed saved.'
       confirm = 'Use persistent mode'
@@ -1675,7 +1696,8 @@ export class ComputerUseSettingsPage implements EmbeddedSpecialistPage {
     this.confirmation = undefined
     this.confirmationVisible = false
     this.bump()
-    if (action.kind === 'persistent-ptc') this.start('computer use persistent PTC', () => this.controller.enablePersistentPtc(action.capture!))
+    if (action.kind === 'enable' || action.kind === 'disable') this.start('computer use setting', () => this.controller.setComputerUseEnabled(action.capture!))
+    else if (action.kind === 'persistent-ptc') this.start('computer use persistent PTC', () => this.controller.enablePersistentPtc(action.capture!))
     else if (action.kind === 'revoke') this.start('computer use revoke', () => this.controller.revoke(action.capture!))
     else if (action.kind === 'retry') this.start('computer use retry approval', () => this.controller.retryApproval(action.capture!))
   }

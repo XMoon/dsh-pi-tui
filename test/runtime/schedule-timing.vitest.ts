@@ -18,7 +18,9 @@ import assert from 'node:assert/strict'
 import { join } from 'node:path'
 import { test, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
-import SessionStore, { SessionId } from '@deepseek-ai/dsh-session'
+import { SessionId } from '@deepseek-ai/dsh-session'
+import SessionStore from '@deepseek-ai/dsh-session-store'
+import { MemorySessionDataService, createLiveSession } from '@deepseek-ai/dsh-agent-loop-testkit'
 import Storage from '@deepseek-ai/dsh-storage'
 import * as StorageJson from '@deepseek-ai/dsh-storage-json'
 import * as StorageDomain from '@deepseek-ai/dsh-storage-domain'
@@ -39,12 +41,13 @@ interface TimingHarness {
 async function mountTimingHarness(root: string, storageName: string): Promise<TimingHarness> {
   const ctx = new Context()
   try {
+    await ctx.plugin(MemorySessionDataService)
     await ctx.plugin(SessionStore)
     await ctx.plugin(Storage)
     await ctx.plugin(StorageJson, { root: join(root, storageName) })
     await ctx.plugin(StorageDomain, { backend: 'json' })
 
-    ctx.sessions.create(SESSION)
+    await createLiveSession(ctx, { id: SESSION })
     const followups: Array<{ readonly source?: { readonly kind?: string } }> = []
     const agent = {
       id: SESSION,

@@ -121,7 +121,7 @@ export interface HistorySearchSessionHeaderLike {
    * Session-origin admission authority: such a Session admits zero occurrences
    * (its delegated initial task is still `source.kind === 'user'`).
    */
-  readonly origin?: 'subagent'
+  readonly origin?: 'subagent' | 'side' | 'rewind'
 }
 
 /**
@@ -953,7 +953,7 @@ export class PiTuiHistorySearchHostService extends TypertRemoteService {
     if (liveSession === undefined) return { kind: 'unavailable', reason: 'service-missing' }
     const boundary = readBoundary(liveSession)
     if (boundary === undefined) return { kind: 'unavailable', reason: 'service-missing' }
-    if (liveSession.header.origin === 'subagent') return { kind: 'not-eligible' }
+    if ((liveSession.header.origin === 'subagent' || liveSession.header.origin === 'side')) return { kind: 'not-eligible' }
     if (
       typeof liveSession.inheritedEventCount !== 'number'
       || !Number.isSafeInteger(liveSession.inheritedEventCount)

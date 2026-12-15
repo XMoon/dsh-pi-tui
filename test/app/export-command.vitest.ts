@@ -225,6 +225,7 @@ function stubRunner(ctx: Context, app: TuiApp): TuiCommandRunner {
         setSearchBilling: async () => ({ kind: 'rejected' as const, reason: 'the Web settings are unavailable in this fixture' }),
         setFetchBilling: async () => ({ kind: 'rejected' as const, reason: 'the Web settings are unavailable in this fixture' }),
       },
+      computerUse: { readFresh: async () => undefined, setEnabled: async () => ({ kind: 'rejected', reason: 'not mounted' }) },
       visualTools: {
         read: () => undefined,
         setEnabled: async (_enabled: boolean, _revision: number, _generation: object) => ({ kind: 'accepted' as const }),

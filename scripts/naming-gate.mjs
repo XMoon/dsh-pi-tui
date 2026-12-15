@@ -108,7 +108,9 @@ for (const workflow of ['ci.yml', 'release.yml']) {
 // 8. The bundle's dsh dependency contract is declared in ONE place and the
 //    gate enforces it against the actual source (AGENTS.md rule 7): every
 //    `@deepseek-ai/*` package imported by `src/` (value OR type) must be a
-//    peerDependency, and every peerDependency must be imported by `src/`.
+//    peerDependency, and every peerDependency must have a runtime consumer.
+//    Loader declarations in cordis.patch.yml are runtime consumers too;
+//    a provider need not also be imported by TypeScript.
 //    A peer that only appears in a comment or a test is not a runtime
 //    contract; an import with no peer breaks the in-box resolution rule and
 //    can duplicate `@deepseek-ai` copies in the profile (first tool call
@@ -138,6 +140,9 @@ for (const file of srcFiles) {
   // package that is ONLY read this way (never imported) has no place in
   // the peer list — same rule as dsh-session-query.
 }
+const patchImports = new Set(
+  [...patch.matchAll(/^\s+name:\s*['"](@deepseek-ai\/[^'"\/]+)(?:\/[^'"]+)?['"]\s*$/gmu)].map(match => match[1]),
+)
 const peers = new Set(Object.keys(rootPkg.peerDependencies ?? {}))
 for (const imported of [...srcImports].sort()) {
   if (imported === '@deepseek-ai/dsh-client-store') {
@@ -156,7 +161,8 @@ for (const imported of [...srcImports].sort()) {
 }
 for (const peer of [...peers].sort()) {
   if (!peer.startsWith('@deepseek-ai/')) continue // chalk etc. are regular deps
-  check(`peer ${peer} is imported by src/`, srcImports.has(peer), srcImports.has(peer) ? '' : 'no import in src/ (dead peer)')
+  const used = srcImports.has(peer) || patchImports.has(peer)
+  check(`peer ${peer} has a runtime consumer`, used, used ? '' : 'no source import or Loader declaration (dead peer)')
 }
 // The bundled Store must never leak back into the runtime dependency graph.
 check('bundled Client Store is not a runtime dependency', rootPkg.dependencies?.['@deepseek-ai/dsh-client-store'] === undefined,

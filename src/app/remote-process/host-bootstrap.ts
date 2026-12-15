@@ -226,6 +226,7 @@ const OFFICIAL_TYPERT_BINDINGS = [
   { serviceKey: 'sessionController', namespace: 'session' },
   { serviceKey: 'fileUploads', namespace: 'fileUploads' },
   { serviceKey: 'settingsController', namespace: 'settings' },
+  { serviceKey: 'modelController', namespace: 'models' },
   { serviceKey: 'deepseekAccount', namespace: 'account' },
   // The Host Workspace Remote owner the bundle mounts: `workspace/create` and
   // `follow` reach the registry only through this binding, so a readable

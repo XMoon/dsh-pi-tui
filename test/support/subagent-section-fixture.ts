@@ -89,7 +89,7 @@ export async function mountSubagentSectionPlane(
   }
   const profileContext = {
     name: PROFILE_NAME, dir: profileDir, patchPath, installAnchor: anchor,
-    cwd: workRoot, home: homeDir, startedBundles: [], overlays: [],
+    cwd: workRoot, home: homeDir, startedBundles: [], overlayPaths: [],
     telemetryDisabledEnv: undefined,
   }
   ctx.provide('profileContext', profileContext as never)

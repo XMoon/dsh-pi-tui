@@ -26,7 +26,7 @@ import type {
   SkillEntry,
 } from '@deepseek-ai/dsh-api-session-controller/types'
 import type { CommandDescriptor, CommandExecution, CommandSubmitAttachment } from '@deepseek-ai/dsh-commands/types'
-import type { MessageId, ToolCallId } from '@deepseek-ai/dsh-llm/brand'
+import type { MessageId, ToolCallId } from '@deepseek-ai/dsh-llm'
 import type { ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
 import type { FileUploadReceiptId } from '@deepseek-ai/dsh-client-file-upload/types'
 import type { AskUserQuestionItem } from '@deepseek-ai/dsh-user-questions/types'
@@ -123,7 +123,7 @@ type WorkspaceId = NonNullable<NonNullable<Parameters<ISessions['create']>[0]>['
 
 export const NATIVE_CLIENT_API_VERSION = 1 as const
 
-const NATIVE_DSH_VERSION = '0.2.2-rc.5'
+const NATIVE_DSH_VERSION = '0.3.0-rc.2'
 const NATIVE_PACKAGE_NAME = '@xmoon76/dsh-pi-tui'
 
 export type NativeJsonValue =
@@ -395,7 +395,7 @@ export interface NativeSessionSummary {
   readonly blank: boolean
   readonly updatedAt: number
   readonly parentSessionId?: string
-  readonly origin?: 'subagent'
+  readonly origin?: 'subagent' | 'side' | 'rewind'
   readonly formatStatus?: 'current' | 'migration-required'
 }
 
@@ -471,7 +471,7 @@ export interface NativeSessionInfo {
   readonly cwd?: string
   readonly parentSessionId?: string
   readonly isSeeded: boolean
-  readonly origin?: 'subagent'
+  readonly origin?: 'subagent' | 'side' | 'rewind'
   readonly delegationDepth?: number
   readonly agentPreset?: string
 }
@@ -5462,7 +5462,7 @@ export async function attachNativeClient(options: NativeAttachOptions): Promise<
         const captured = currentGeneration(activeState)
         if (captured === undefined) return unavailableResult('NATIVE_DISCONNECTED', 'No authenticated Host generation is current.')
         const result = await settleRead(
-          () => abortable(activeState.remote.session.modelCatalog(), activeState.lifetime.signal),
+          () => abortable(activeState.remote.models.catalog(), activeState.lifetime.signal),
           captured,
           activeState.generation,
           modelCatalogOf,

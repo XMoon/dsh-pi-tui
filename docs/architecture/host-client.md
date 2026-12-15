@@ -698,16 +698,16 @@ Client filesystem read:
   `workspaceRegistry` is the target; the registry is re-read per request and
   resolves the canonical root. Once that readable root is proven, the SAME
   Host-dialect classifier the Session router uses decides the route from the
-  raw token: a BARE query (`@foo`, `@.env`) is answered by the published
-  `@deepseek-ai/dsh-file-reference-local/search` `WorkspaceFileSearch` over the
-  root, with the official published defaults (`maxResults` 20, `maxEntries`
-  50 000 and the exported excluded directory basenames); an EXPLICIT path scope
+  raw token: a BARE query (`@foo`, `@.env`) is answered by the official Host
+  `workspaceFiles.search` over the registry root (blank query:
+  `workspaceFiles.list` of `.`), using the existing hidden/excluded-directory
+  policy and a 20-result bound; incomplete discovery is unavailable.
+  An EXPLICIT path scope
   (`@src/`, `@../shared/`, `@/abs`, `@~/Down`, a Windows drive/UNC form)
   enumerates exactly the scope the user typed through the shared scoped Host
   scanner anchored at the registry root — a parent `..` or an absolute Host
   path may therefore name a directory outside the registered root, because the
-  user, not the workspace index, selected it. Ranking, ordering and the result
-  bound for the bare route stay with the official engine, and explicit
+  user, not the workspace index, selected it. Ranking and ordering for the bare route stay with the official service, and explicit
   spellings/ranking are the shared TS8-A policy, so the Host answers the same
   query with the same semantics. The Client sends the exact `workspaceId`,
   the official query form and its cancellation through the single private

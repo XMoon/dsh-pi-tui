@@ -144,11 +144,6 @@ const EXPERIMENTAL_BUNDLE_SUPPORT: Readonly<Record<string, ExperimentalBundleSup
     limit: 'One-shot only; no Continue/Resume in PiTui. Qualified with a DeepSeek Anthropic-compatible endpoint; native Anthropic accounts and other platforms remain unverified. A system CLI is not a substitute.',
     risk: true,
   },
-  '@deepseek-ai/dsh-personalized-recommendations': {
-    surface: 'Upstream Action Cards and creation/plugin recommendations are an opt-in Host/Web consumption surface; this TUI has no native Action Card interaction.',
-    limit: 'Web recommendations are not TUI cards. No plugin is installed and no recommendation action runs from here; a model or plugin suggestion is not a completed action.',
-    risk: true,
-  },
   '@deepseek-ai/dsh-experimental-liveshare': {
     surface: 'A separate Host Session share/Relay/Web consumption surface; this TUI has no native share controller.',
     limit: 'Relay, owner identity/credentials, view vs bounded write, attachments and fork permissions apply. Sharing is never started by default, no public URL is copied and credentials are never painted.',
@@ -159,16 +154,34 @@ const EXPERIMENTAL_BUNDLE_SUPPORT: Readonly<Record<string, ExperimentalBundleSup
     limit: 'Requires a Git repository; GitHub authorization/writes and worktree/Session ownership are external. Only provable state is shown; no TUI approval flow is promised.',
     risk: true,
   },
-  '@deepseek-ai/dsh-deepseek-chat-import': {
-    surface: 'Official optional Host bundle; DeepSeek chat export import is available through the Web UI, not as a PiTui import action.',
-    limit: 'Owner-only Web upload of a DeepSeek export ZIP can create persistent Sessions in a selected Workspace. The Host buffers up to 512 MiB per upload by default; importing again creates duplicates. PiTui cannot upload, inspect or cancel that import. Imported Sessions remain after the bundle is disabled.',
+  '@deepseek-ai/dsh-timeline': {
+    surface: 'Official task tree and progress reports; PiTui has no native Timeline panel.',
+    limit: 'The Web task tracking interface is not reproduced by enabling this bundle.',
+  },
+  '@deepseek-ai/dsh-read-aloud-bundle': {
+    surface: 'Official speech synthesis with a Web read-aloud control; PiTui has no native playback control.',
+    limit: 'DeepSeek cloud speech synthesis submits reply text and is billed per character.',
     risk: true,
   },
-  '@deepseek-ai/dsh-cua-bundle': {
-    surface: 'Opt-in CUA/PTC/native control on a supported macOS Host with system consent; the TUI only offers bundle management state and errors.',
-    limit: 'darwin-only platform, a native helper, Accessibility and Screen Recording permissions, Consent, and relative coordinates 0..999 apply. Never presented as usable on an unsupported Host.',
+  '@deepseek-ai/dsh-office-frame-forwarding-bundle': {
+    surface: 'Native read-only Office preview in Desktop; PiTui has no native Office frame renderer.',
+    limit: 'Desktop owns the native frame transport and workspace authorization still applies.',
+  },
+  '@deepseek-ai/dsh-session-auto-resume': {
+    surface: 'Host continuation of interrupted ordinary Sessions; the recovery decision card is Web-only.',
+    limit: 'Can resume interrupted work after restart and incur model cost. PiTui has no dedicated crash-loop recovery card.',
     risk: true,
   },
+  '@deepseek-ai/dsh-client-ui-connectors': {
+    surface: 'Official Web/Desktop Connectors tab; PiTui has no equivalent connector account page.',
+    limit: 'Custom MCP servers remain profile-owned and keep running when the bundle is off.',
+  },
+  '@deepseek-ai/dsh-client-ui-exec-host': {
+    surface: 'Official execution-host option for new Sessions in Web; PiTui has no native execution-host picker.',
+    limit: 'SSH-backed tool execution can use a different directory and machine from the local file tree and terminal.',
+    risk: true,
+  },
+
 })
 
 /** One package card: a bundle, or a standalone managed plugin entry. */
@@ -293,8 +306,10 @@ export function entryValue(entryId: string): string {
   return `entry:${entryId}`
 }
 
-/** The one official Computer Use bundle whose card owns the Settings deep link. */
-const CUA_BUNDLE_NAME = '@deepseek-ai/dsh-cua-bundle'
+/** Exact official built-in Computer Use settings row. */
+function isComputerUseRow(row: { readonly patchId?: string; readonly moduleName: string }): boolean {
+  return row.patchId === 'ui-cua' && row.moduleName === '@deepseek-ai/dsh-cua'
+}
 
 /** The action values the workspace maps to controller operations. */
 export const PLUGIN_ACTION = {
@@ -736,7 +751,9 @@ function cardActions(card: PluginCardView): PluginDetailAction[] {
     actions.push({ value: PLUGIN_ACTION.back, label: 'Back', enabled: true, tone: 'normal' })
     return actions
   }
-  if (card.availability === 'missing') {
+  if (card.target === 'entry' && card.rows.some(isComputerUseRow)) {
+    // The effective Loader row is not the Computer Use enabled setting.
+  } else if (card.availability === 'missing') {
     actions.push(card.canInstall
       ? {
         value: PLUGIN_ACTION.officialInstall,
@@ -803,25 +820,8 @@ function cardActions(card: PluginCardView): PluginDetailAction[] {
         tone: 'warning',
       })
   }
-  // PR-5/MAC-09 v2: the official Experimental Computer Use card's ONE bounded
-  // navigation into the same Settings→Tools page. It is a pure navigation
-  // intent: no permission read, no second store, and no action on any other
-  // card. A disabled action carries the Host's exact reason.
-  if (card.target === 'bundle' && card.name === CUA_BUNDLE_NAME) {
-    const reason = card.error !== undefined
-      ? errorText(card.error)
-      : card.availability === 'missing'
-        ? 'The Computer use bundle files are not installed.'
-        : card.enabled
-          ? undefined
-          : 'The Computer use bundle is not enabled in this profile.'
-    actions.push({
-      value: PLUGIN_ACTION.manageComputerUse,
-      label: 'Manage Computer Use…',
-      enabled: reason === undefined,
-      ...(reason === undefined ? {} : { reason }),
-      tone: reason === undefined ? 'normal' : 'warning',
-    })
+  if (card.rows.some(row => isComputerUseRow(row) && row.fiberPhase === 'active')) {
+    actions.push({ value: PLUGIN_ACTION.manageComputerUse, label: 'Manage Computer Use…', enabled: true, tone: 'normal' })
   }
   for (const row of card.rows) {
     if (!row.canToggle) continue
@@ -895,7 +895,7 @@ function rowView(
     ...(live?.patchId === undefined ? {} : { patchId: live.patchId }),
     ...(live?.readOnlyReason === undefined ? {} : { readOnlyReason: live.readOnlyReason }),
     selfProtected: selfOwned,
-    canToggle: addressable && !selfOwned,
+    canToggle: addressable && !selfOwned && (live === undefined || !isComputerUseRow(live)),
   })
 }
 
@@ -912,7 +912,7 @@ function entryRowView(entry: PluginRowFact, selfOwned: boolean): PluginRowView {
     ...(entry.patchId === undefined ? {} : { patchId: entry.patchId }),
     ...(entry.readOnlyReason === undefined ? {} : { readOnlyReason: entry.readOnlyReason }),
     selfProtected: selfOwned,
-    canToggle: addressable && !selfOwned,
+    canToggle: addressable && !selfOwned && !isComputerUseRow(entry),
   })
 }
 
@@ -1054,11 +1054,14 @@ export function buildPluginManagerModel(
     // A standalone entry is NEVER guessed into Current TUI: that role is the
     // self BUNDLE card alone.
     const role: PluginPresentationRole = claim?.role ?? 'dsh-plugin'
-    const section = claim?.section ?? 'third-party'
+    const computerUse = isComputerUseRow(entry)
+    const section = computerUse ? 'official' : claim?.section ?? 'third-party'
     const origin = claim?.origin ?? 'unknown'
     const selfProtected = entry.patchId !== undefined && selfProtectionIds.has(entry.patchId)
     const row = entryRowView(entry, selfProtected)
-    const toggleBlocked = selfProtected
+    const toggleBlocked = computerUse
+      ? 'Managed through Computer Use settings.'
+      : selfProtected
       ? 'Controlled by the Current TUI composition; it cannot be changed here.'
       : entry.readOnlyReason === 'management-required'
         ? 'Required by DSH management; it cannot be changed here.'
@@ -1076,8 +1079,8 @@ export function buildPluginManagerModel(
       name: entry.moduleName,
       ...(entry.title === undefined ? {} : { title: entry.title }),
       ...(entry.description === undefined ? {} : { description: entry.description }),
-      official: false,
-      availability: 'profile' as const,
+      official: computerUse,
+      availability: computerUse ? 'installation' as const : 'profile' as const,
       updatable: false,
       enabled: entry.enabled,
       installed: true,

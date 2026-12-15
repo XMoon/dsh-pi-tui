@@ -26,7 +26,7 @@ import type { WebProviderSettings } from '../../src/runtime/config-port.ts'
 import { createObservableGenerationHarness } from '../support/remote-generation.ts'
 import { RemoteConfigWriteLifetime } from '../../src/runtime/remote/config-write-lifetime.ts'
 import { CredentialWorkflow, resolveLoginDestination, resolveLogoutDestination } from '../../src/app/command/credential-workflow.ts'
-import { CuaAccessSettingsController, CUA_BUNDLE_NAME } from '../../src/app/command/cua-access-settings.ts'
+import { CuaAccessSettingsController } from '../../src/app/command/cua-access-settings.ts'
 import type { CuaAccessPort, CuaSystemStatus } from '../../src/runtime/cua-access-port.ts'
 import type { PluginManagerPort } from '../../src/runtime/plugin-manager-port.ts'
 
@@ -918,6 +918,7 @@ test('the controller preset predicate reaches the REAL mirror queue head with an
       value: { selectedDefault: 'beta' },
       revision: 1,
     })
+    current.namespaces.set('ui-cua', { ns: 'ui-cua', value: { enabled: true }, revision: 1 })
     current.namespaces.set(TUI_NS, { ns: TUI_NS, value: { ...TUI_DEFAULTS, theme: 'dark' }, revision: 1 })
   })
   await port.describe()
@@ -943,19 +944,11 @@ test('the controller preset predicate reaches the REAL mirror queue head with an
   }
   const pluginManager = {
     snapshot: async () => ({
-      bundles: [{
-        name: CUA_BUNDLE_NAME,
-        official: true,
-        availability: 'installation',
-        enabled: true,
-        installed: false,
-        optional: true,
-        removable: false,
-        rows: [],
-        overrides: [],
-        version: '0.2.2-rc.5',
-      }],
-      plugins: [],
+      bundles: [],
+      plugins: [
+        { entryId: 'ui-cua', patchId: 'ui-cua', moduleName: '@deepseek-ai/dsh-cua', enabled: true, fiberPhase: 'active' },
+        { entryId: 'cua-macos', patchId: 'cua-macos', moduleName: '@deepseek-ai/dsh-cua-macos', enabled: true, fiberPhase: 'active' },
+      ],
       registries: {},
       exemptions: [],
       exemptionWarnings: [],
@@ -964,6 +957,7 @@ test('the controller preset predicate reaches the REAL mirror queue head with an
   const controller = new CuaAccessSettingsController({
     cuaAccess,
     pluginManager,
+    computerUse: port.computerUse,
     presetDefault: port.presetDefault,
     locale: () => 'en-US',
     diag: { debug: () => {}, info: () => {}, warn: () => {}, error: () => {}, dispose: () => {} },

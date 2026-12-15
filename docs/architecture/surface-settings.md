@@ -495,9 +495,9 @@ specialist-page contract below).
     the necessary copy publishes only the safe Back/Keep/Wait. The current
     field's visible block, the real dirty count, the section settlement and any
     refusal reason are the priority facts on a short grant.
-  - Limits affect later subagent delegations. Model-selection policy is sampled
-    when a new top-level Session is composed; an existing Session keeps its
-    recorded policy after settings change.
+  - Limits affect later subagent delegations. Model selection consults the
+    current Host setting on each call, including in existing Sessions; the
+    standing tool declaration is unchanged.
   - `Subagent settings` labels each unavailable or last-known section
     independently; an unreadable or stale section is read-only and its facts
     never become a fabricated current value. A User-patch materialization on

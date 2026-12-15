@@ -1,6 +1,6 @@
 /**
  * Contract tests for the D2.3 Remote model catalog: the official
- * `session.modelCatalog` directory read, the official `session.selectModel`
+ * `models.catalog` directory read, the official `session.selectModel`
  * write with operation-specific settlement, and the Connection generation
  * fence. No Direct model owner and no second global-default write.
  * @module @xmoon76/dsh-pi-tui/remote-model-port.test
@@ -17,6 +17,7 @@ import {
   type RemoteModelDirectoryEvents,
   type RemoteModelDirectoryEvent,
   type RemoteModelRemotes,
+  type RemoteModelsRemotes,
   type RemoteModelSessionsSource,
 } from '../../../src/runtime/remote/model-remote.ts'
 import type {
@@ -51,6 +52,7 @@ interface ModelHarness {
   /** The raw official faces the adapter was constructed with. */
   readonly sources: {
     readonly session: RemoteModelRemotes
+    readonly models: RemoteModelsRemotes
     readonly sessions: RemoteModelSessionsSource
     readonly generation: GenerationHarness['source']
   }
@@ -115,20 +117,22 @@ function modelHarness(): ModelHarness {
     // The Session namespace carries the official Host Session list (WS-2's
     // fail-closed historical-header read); the model port never calls it.
     list: async () => ({ ok: true, value: { items: [] } }),
-    modelCatalog: async () => {
-      calls.catalog += 1
-      // Bind the per-call result BEFORE the gate so out-of-order resolutions
-      // still carry their own result.
-      const result = catalogQueue.length > 0 ? catalogQueue.shift()! : catalogResult
-      if (catalogHook !== undefined) await catalogHook()
-      return result
-    },
     selectModel: async (request) => {
       calls.selections.push(request)
       const result = selectionQueue.length > 0 ? selectionQueue.shift()! : selectionResult
       selectionHook?.()
       if (selectionGate !== undefined) await selectionGate()
       if (selectionThrow !== undefined) throw selectionThrow
+      return result
+    },
+  }
+  const models: RemoteModelsRemotes = {
+    catalog: async () => {
+      calls.catalog += 1
+      // Bind the per-call result BEFORE the gate so out-of-order resolutions
+      // still carry their own result.
+      const result = catalogQueue.length > 0 ? catalogQueue.shift()! : catalogResult
+      if (catalogHook !== undefined) await catalogHook()
       return result
     },
   }
@@ -195,6 +199,7 @@ function modelHarness(): ModelHarness {
   }
   const catalog = new RemoteModelCatalog(
     session,
+    models,
     sessions,
     generation.source,
     undefined,
@@ -204,7 +209,7 @@ function modelHarness(): ModelHarness {
   return {
     catalog,
     generation,
-    sources: { session, sessions, generation: generation.source },
+    sources: { session, models, sessions, generation: generation.source },
     calls,
     directoryEvents,
     setCatalogResult: (result) => { catalogResult = result },
@@ -225,7 +230,7 @@ function modelHarness(): ModelHarness {
   }
 }
 
-test('loadDirectory maps the official session.modelCatalog value', async () => {
+test('loadDirectory maps the official models.catalog value', async () => {
   const harness = modelHarness()
   const directory = await harness.catalog.loadDirectory()
   assert.deepEqual(directory, DIRECTORY)
@@ -684,7 +689,7 @@ test('discoverModels maps the official llm/discoverModels call and detaches the 
     },
   }
   const harness = modelHarness()
-  const catalog = new RemoteModelCatalog(harness.sources.session, harness.sources.sessions, harness.sources.generation, llm)
+  const catalog = new RemoteModelCatalog(harness.sources.session, harness.sources.models, harness.sources.sessions, harness.sources.generation, llm)
   const models = await catalog.discoverModels({ provider: 'p', baseURL: 'https://example.test' })
   assert.deepEqual(models, [{ id: 'discovered-a', name: 'Discovered A' }, { id: 'discovered-b' }])
   assert.equal(calls.length, 1)
@@ -697,7 +702,7 @@ test('discoverModels surfaces a Host refusal — never an empty fallback list', 
     discoverModels: async () => ({ ok: false as const, error: failure('llm/model-discovery-rejected', 'endpoint refused') }),
   }
   const harness = modelHarness()
-  const catalog = new RemoteModelCatalog(harness.sources.session, harness.sources.sessions, harness.sources.generation, llm)
+  const catalog = new RemoteModelCatalog(harness.sources.session, harness.sources.models, harness.sources.sessions, harness.sources.generation, llm)
   await assert.rejects(catalog.discoverModels({ baseURL: 'https://example.test' }), /endpoint refused/)
 })
 
@@ -709,7 +714,7 @@ test('discoverModels without an llm namespace or connection fails fast', async (
   )
   const disconnected = createObservableGenerationHarness()
   disconnected.set(undefined)
-  const catalog = new RemoteModelCatalog(harness.sources.session, harness.sources.sessions, disconnected.source, {
+  const catalog = new RemoteModelCatalog(harness.sources.session, harness.sources.models, harness.sources.sessions, disconnected.source, {
     discoverModels: async () => { throw new Error('must not be called') },
   })
   await assert.rejects(catalog.discoverModels({}), /remote connection is not connected/)
@@ -725,7 +730,7 @@ test('discoverModels drops the result when the generation is replaced mid-flight
     },
   }
   const harness = modelHarness()
-  const catalog = new RemoteModelCatalog(harness.sources.session, harness.sources.sessions, harness.sources.generation, llm)
+  const catalog = new RemoteModelCatalog(harness.sources.session, harness.sources.models, harness.sources.sessions, harness.sources.generation, llm)
   const pending = catalog.discoverModels({})
   harness.generation.set({ id: 2 })
   release!()

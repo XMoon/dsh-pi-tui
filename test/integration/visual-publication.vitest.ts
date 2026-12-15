@@ -456,7 +456,7 @@ test('turning Visual Tools Off keeps an already-recorded publication readable an
   const recorded = await harness.observe()
   assert.equal(collectPublishedVisuals(recorded).length, 1, 'the publication really happened')
   const settledGroup = [CHART_TOOL_NAME, PRESENT_VISUAL_TOOL_NAME, SVG_TOOL_NAME].sort()
-  assert.deepEqual(harness.ctx.tools.schemas().map(schema => schema.name).sort(), settledGroup)
+  assert.deepEqual(harness.ctx.tools.getAll().map(schema => schema.name).sort(), settledGroup)
 
   // Turn the ONE profile-wide switch Off on the SAME Host: the production row
   // releases the whole group through its real disposers.
@@ -464,7 +464,7 @@ test('turning Visual Tools Off keeps an already-recorded publication readable an
   assert.equal(harness.ctx.tools.get(CHART_TOOL_NAME), undefined)
   assert.equal(harness.ctx.tools.get(SVG_TOOL_NAME), undefined)
   assert.equal(harness.ctx.tools.get(PRESENT_VISUAL_TOOL_NAME), undefined)
-  assert.deepEqual(harness.ctx.tools.schemas(), [], 'the next model request carries no visual schema')
+  assert.deepEqual(harness.ctx.tools.getAll(), [], 'the next model request carries no visual schema')
 
   // The durable facts are INDEPENDENT of the live registry: replay still reads
   // them while the tools are gone from the catalog.
@@ -481,5 +481,5 @@ test('turning Visual Tools Off keeps an already-recorded publication readable an
 
   // Turning it back On restores the exact group on the same Host.
   harness.setEnabled(true)
-  assert.deepEqual(harness.ctx.tools.schemas().map(schema => schema.name).sort(), settledGroup)
+  assert.deepEqual(harness.ctx.tools.getAll().map(schema => schema.name).sort(), settledGroup)
 })

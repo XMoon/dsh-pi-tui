@@ -6,6 +6,7 @@ import { SessionId } from '@deepseek-ai/dsh-session'
 import { TuiApp } from '../../src/tui-app.ts'
 import { bundleVersion } from '../../src/client/launcher/version.ts'
 import { testLifecycle } from '../support/temp-lifecycle.ts'
+import { copyKoffiPackage } from '../support/darwin-koffi-fixture.ts'
 import { mountRemotePresentationHost, mountRemoteRunner, seedTurns } from '../support/runner-remote-presentation-fixture.ts'
 import { waitFor } from '../support/remote-application-fixture.ts'
 
@@ -146,8 +147,20 @@ test('mounted /status (the /settings alias): lifetime totals and the RECENT figu
 test('Remote runner: the injected DSH install anchor is the version for Welcome/header/footer/About and stays stable after a Session opens', { timeout: 120_000 }, async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('remote-runner-dsh-anchor-')
-  const anchor = join(root, 'package.json')
-  writeFileSync(anchor, JSON.stringify({ name: '@deepseek-ai/dsh', version: '0.2.2-anchor-b' }))
+  const modules = join(root, 'node_modules')
+  const dshDir = join(modules, '@deepseek-ai', 'dsh')
+  mkdirSync(dshDir, { recursive: true })
+  const anchor = join(dshDir, 'package.json')
+  writeFileSync(anchor, JSON.stringify({ name: '@deepseek-ai/dsh', version: '0.3.0-anchor-b' }))
+  if (process.platform === 'darwin' || process.platform === 'win32') {
+    const subprocessDir = join(modules, '@deepseek-ai', 'dsh-subprocess-local')
+    mkdirSync(subprocessDir, { recursive: true })
+    const koffi = copyKoffiPackage(modules)
+    writeFileSync(join(subprocessDir, 'package.json'), JSON.stringify({
+      name: '@deepseek-ai/dsh-subprocess-local', version: '0.3.0-rc.2',
+      dependencies: { koffi },
+    }))
+  }
   const previousMode = process.env.SPLIT_PROCESS_CLIENT_MODE
   const previousAnchor = process.env.SPLIT_PROCESS_DSH_ANCHOR
   life.defer(() => {
@@ -160,7 +173,7 @@ test('Remote runner: the injected DSH install anchor is the version for Welcome/
   process.env.SPLIT_PROCESS_DSH_ANCHOR = anchor
 
   const fixture = await mountRemoteRunner(life, { presetId: 'm3-4-pr2-preset' })
-  const expectedDsh = '0.2.2-anchor-b'
+  const expectedDsh = '0.3.0-anchor-b'
   const expectedTui = bundleVersion()
   assert.notEqual(expectedDsh, expectedTui, 'the test pins deliberately different DSH and TUI versions')
   const viewport = (): string => fixture.vt.getViewport().join('\n')
@@ -209,7 +222,7 @@ test('Remote runner: the injected DSH install anchor is the version for Welcome/
     const rows = (await fixture.aggregate.selected.backend.sessionReader.list(undefined)) ?? []
     if (rows.some(row => !beforeIds.has(String(row.id))
       && fixture.override.presentation.sessionFacts.mainViewRetained(String(row.id)))) break
-    if (Date.now() > deadline) throw new Error('timed out waiting for /new to bind the created Host Session')
+    if (Date.now() > deadline) throw new Error('timed out waiting for /new to bind the created Host Session: '+viewport())
     await new Promise<void>(resolve => setTimeout(resolve, 20))
   }
   await waitFor('the header still reports the same DSH identity after a Session opens', () =>

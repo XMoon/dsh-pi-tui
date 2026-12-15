@@ -7,7 +7,7 @@
  * the Host service key + wire namespace (piTuiFileReferences)
  * the `list` implementation behind the private Session endpoint
  * the `listWorkspace` implementation behind the private Workspace endpoint
- * the row's lifetime (resident official workspace indexes included)
+ * the row's lifetime
  * ```
  *
  * The Typert CONTRIBUTION (the descriptors the Gateway dispatches on) is owned
@@ -87,13 +87,7 @@ export class PiTuiFileReferenceHostService extends TypertRemoteService {
       ...deps,
       workingDirectory: () => ctx.get('workingDirectory') as WorkingDirectoryServiceLike | undefined,
     })
-    // The official bare-index freshness hook: a Host tool result may have
-    // changed the tree, so the resident workspace indexes are marked stale.
-    // This is the existing `session/event` plane, not a second file watcher.
-    ctx.on('session/event', (_session, event) => {
-      if (event.type === 'tool/result') this.runtime.invalidateWorkspaceSearches()
-    }, { global: true })
-    ctx.effect(() => () => this.dispose(), 'pi-tui-file-reference-workspace-indexes')
+    ctx.effect(() => () => this.dispose(), 'pi-tui-file-reference-lifetime')
   }
 
   /**
@@ -138,7 +132,6 @@ export class PiTuiFileReferenceHostService extends TypertRemoteService {
     if (this.disposal !== undefined) return this.disposal
     this.disposed = true
     this.lifecycle.abort()
-    this.runtime.dispose()
     this.disposal = Promise.resolve()
     return this.disposal
   }

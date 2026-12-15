@@ -69,12 +69,11 @@ export const OPTIONAL_BUNDLE_IDS = [
   '@deepseek-ai/dsh-subagent-claude-code',
 ] as const
 
-/** The three Optional bundles the current release adds beyond the legacy
+/** The two Optional bundles the current release adds beyond the legacy
  *  B01–B14 verified subset. They are a TEST-LOCAL qualification set, never a
  *  second catalog authority: the real roster stays `OPTIONAL_BUNDLES`, and
  *  every name here must still appear in it. */
 export const S5_OPTIONAL_BUNDLE_IDS = [
-  '@deepseek-ai/dsh-personalized-recommendations',
   '@deepseek-ai/dsh-experimental-liveshare',
   '@deepseek-ai/dsh-experimental-forge-bundle',
 ] as const
@@ -435,7 +434,7 @@ async function bootAt(options: HostOptions): Promise<OptionalBundleHost> {
     cwd: options.settings.sessionCwd ?? join(options.root, 'work'),
     home: join(options.root, 'home'),
     startedBundles: profile.layers.map(layer => layer.packageName),
-    overlays: [],
+    overlayPaths: [],
     telemetryDisabledEnv: undefined,
   }
   // The Loader can write the composed tree back into its root config when a
@@ -471,7 +470,7 @@ async function bootAt(options: HostOptions): Promise<OptionalBundleHost> {
       return handle.agent
     },
     toolNames(agent) {
-      return ctx.tools.schemas(agent).map(schema => schema.name)
+      return ctx.tools.getAll(agent).map(schema => schema.name)
     },
     hasTool(name, agent) {
       return ctx.tools.get(name, agent) !== undefined

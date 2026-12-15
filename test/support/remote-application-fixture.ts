@@ -219,7 +219,7 @@ function mountPluginManagerProfile(
       cwd: workRoot,
       home: workRoot,
       startedBundles: [],
-      overlays: [],
+      overlayPaths: [],
       telemetryDisabledEnv: undefined,
     },
     fixture: {
@@ -336,7 +336,7 @@ export async function mountWorkspaceFileService(ctx: Context): Promise<void> {
   const SandboxPolicyService = (await import('@deepseek-ai/dsh-sandbox-policy')).default
   await ctx.plugin(SandboxPolicyService)
   const WorkspaceFiles = (await import('@deepseek-ai/dsh-api-workspace-files')).default
-  await ctx.plugin(WorkspaceFiles)
+  await ctx.plugin(WorkspaceFiles, { nativeOpen: false } as Parameters<typeof WorkspaceFiles.Config>[0])
 }
 
 export async function createRemoteApplicationHostFixture(
@@ -492,9 +492,7 @@ export async function createRemoteApplicationHostFixture(
       await ctx.plugin(AgentPresetRegistry, { default: presetId })
       await ctx.get('agentPresets')!.register({ id: presetId, name: `preset ${presetId}`, plugins: options.presetPlugins ?? [] })
     }
-    await ctx.inject(SqliteSessionQueryEngine.inject, queryCtx => {
-      new SqliteSessionQueryEngine(queryCtx, { path: ':memory:', openAt: 'first-search' })
-    })
+    await ctx.plugin(SqliteSessionQueryEngine, { path: ':memory:', openAt: 'first-search' })
     await ctx.plugin(LocalFileSystem)
     // The OFFICIAL Host file service (the bundle's `workspace-files` row) — a
     // Remote-composition prerequisite, mounted exactly once. The F8 H07

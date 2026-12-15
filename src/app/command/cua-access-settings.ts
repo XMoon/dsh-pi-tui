@@ -45,14 +45,14 @@ import {
   type CuaPtcConfiguration,
   type CuaSystemStatus,
 } from '../../runtime/cua-access-port.ts'
-import type { PresetDefaultConfig, PresetDefaultDecision } from '../../runtime/config-port.ts'
-import type { PluginAvailability, PluginManagerPort } from '../../runtime/plugin-manager-port.ts'
+import type { ComputerUseConfig, PresetDefaultConfig, PresetDefaultDecision } from '../../runtime/config-port.ts'
+import type { PluginManagerPort } from '../../runtime/plugin-manager-port.ts'
 import { runDetached } from '../../runtime/process/tasks.ts'
 import type { Diag } from '../../runtime/process/diagnostics.ts'
 import { SupersededReadError } from '../../runtime/read-error.ts'
 
-/** The official bundle this page manages. */
-export const CUA_BUNDLE_NAME = '@deepseek-ai/dsh-cua-bundle'
+/** The official settings row this page manages. */
+export const CUA_SETTINGS_ROW = 'ui-cua'
 
 /** One independently settled read. */
 export type CuaReadPhase = 'idle' | 'loading' | 'ready' | 'unavailable' | 'failed' | 'disabled' | 'unknown'
@@ -64,15 +64,14 @@ export interface CuaReadState<T> {
   readonly reason?: string
 }
 
-/** The official bundle's selection/availability facts (never a provider Ready). */
-export interface CuaBundleState {
+/** The official configuration and independently observed provider availability. */
+export interface CuaSettingsState {
   readonly phase: 'idle' | 'loading' | 'ready' | 'disabled' | 'unknown'
   readonly enabled: boolean
   /** True only when the official provider is selected AND no Host preparation
    *  error is reported; CUA permission reads are queried only then. */
   readonly providerReady: boolean
-  readonly availability?: PluginAvailability
-  readonly version?: string
+  readonly decision?: NonNullable<Awaited<ReturnType<ComputerUseConfig['readFresh']>>>
   readonly error?: string
   readonly reason?: string
 }
@@ -90,7 +89,7 @@ export interface CuaPresetState {
 }
 
 /** The one transient action receipt of this open. */
-export type CuaActionKind = 'request' | 'open' | 'persistent-ptc' | 'preset' | 'revoke' | 'retry'
+export type CuaActionKind = 'enable' | 'disable' | 'request' | 'open' | 'persistent-ptc' | 'preset' | 'revoke' | 'retry'
 
 export interface CuaActionReceipt {
   readonly kind: CuaActionKind
@@ -137,7 +136,7 @@ export interface CuaAccessSettingsSnapshot {
   readonly busy: boolean
   /** A read-only observation is in flight (safe to leave; never Waiting). */
   readonly reading: boolean
-  readonly bundle: CuaBundleState
+  readonly bundle: CuaSettingsState
   readonly preset: CuaPresetState
   readonly system: CuaReadState<CuaSystemStatus>
   readonly applications: CuaReadState<CuaApplicationState>
@@ -149,6 +148,7 @@ export interface CuaAccessSettingsSnapshot {
 export interface CuaAccessSettingsDeps {
   readonly cuaAccess: CuaAccessPort
   readonly pluginManager: PluginManagerPort
+  readonly computerUse: ComputerUseConfig
   readonly presetDefault: PresetDefaultConfig
   /** The runner's diagnostics channel: it owns every read this controller STARTS. */
   readonly diag: Diag
@@ -191,20 +191,18 @@ export function cuaActionAdmitted(
     return { ok: false, reason: 'The Host observation changed; the action was discarded. Review the current state and act again.' }
   }
   const bundle = snapshot.bundle
-  if (bundle.phase !== 'ready' || !bundle.enabled || !bundle.providerReady) {
-    return { ok: false, reason: bundle.error ?? bundle.reason ?? 'The official Computer Use provider is not ready.' }
-  }
-  // An EXPLICIT known unsupported Host denies every CUA write (preset, PTC,
-  // revoke/retry included). A system read that merely FAILED is different: the
-  // independently current application decisions stay usable.
-  const knownSystem = snapshot.system.phase === 'ready' ? snapshot.system.value : undefined
-  if (knownSystem !== undefined && knownSystem.platform !== 'darwin') {
-    return { ok: false, reason: 'The official Computer Use provider supports macOS only; no action can run on this Host.' }
-  }
-  // An unconfirmed DISPATCHED effect retires actionability itself: a fresh
-  // explicit observation (not another gesture on the old facts) must come first.
   if (snapshot.action?.requiresRecovery === true) {
     return { ok: false, reason: 'The previous action outcome is unconfirmed; Refresh before acting again.' }
+  }
+  if (capture.kind === 'enable' || capture.kind === 'disable') {
+    if (bundle.decision === undefined || (bundle.phase !== 'ready' && bundle.phase !== 'disabled')
+      || bundle.enabled === (capture.kind === 'enable')) {
+      return { ok: false, reason: 'The current Computer Use setting does not authorize this change.' }
+    }
+    return { ok: true }
+  }
+  if (bundle.phase !== 'ready' || !bundle.enabled || !bundle.providerReady) {
+    return { ok: false, reason: bundle.error ?? bundle.reason ?? 'The official Computer Use provider is not ready.' }
   }
   switch (capture.kind) {
     case 'request':
@@ -346,7 +344,7 @@ export class CuaAccessSettingsController {
     // never be adopted as the new page snapshot.
     const basisAtStart = this.deps.cuaAccess.observation.readSnapshot()
     const run = (async () => {
-      const bundle = await this.readBundle(epoch, sequence)
+      const bundle = await this.readSettings(epoch, sequence)
       if (!this.current(epoch, sequence)) return
       if (!Object.is(this.deps.cuaAccess.observation.readSnapshot(), basisAtStart)) {
         // The roster itself was awaited across a provider replacement: it must
@@ -361,7 +359,7 @@ export class CuaAccessSettingsController {
           : bundle.phase === 'ready'
             ? 'unavailable'
             : 'unknown'
-        const reason = bundle.error ?? bundle.reason ?? (bundle.phase === 'disabled' ? 'the official Computer Use bundle is disabled' : 'the official CUA provider is not ready')
+        const reason = bundle.error ?? bundle.reason ?? (bundle.phase === 'disabled' ? 'Computer Use is disabled' : 'the official CUA provider is not ready')
         this.patch({
           system: { phase: disabledPhase, reason },
           applications: { phase: disabledPhase, reason },
@@ -369,6 +367,10 @@ export class CuaAccessSettingsController {
           busy: this.actionInFlight,
           reading: false,
         })
+        const action = this.state.action
+        if (explicit && action?.requiresRecovery === true && this.recoveryAuthorityReady(action.kind)) {
+          this.patch({ action: { ...action, requiresRecovery: false } })
+        }
         return
       }
       this.patch({
@@ -417,6 +419,29 @@ export class CuaAccessSettingsController {
   }
 
   /** Persist PTC execution; the official runtime may reload. */
+  async setComputerUseEnabled(capture: CuaActionCapture): Promise<void> {
+    const decision = this.state.bundle.decision
+    const enabled = capture.kind === 'enable'
+    await this.runAction(capture, {
+      kind: enabled ? 'enable' : 'disable',
+      target: 'Computer Use',
+      text: 'Computer Use setting updated.',
+    }, async stillCurrent => {
+      if (decision === undefined) return { state: 'failed', text: 'The Computer Use setting is unavailable.' }
+      const outcome = await this.deps.computerUse.setEnabled(enabled, decision,
+        () => stillCurrent() && cuaActionAdmitted(this.state, capture).ok)
+      if (outcome.kind === 'rejected' || outcome.kind === 'conflict') return { state: 'failed', text: outcome.reason }
+      if (outcome.kind === 'outcome-unconfirmed') return { state: 'unknown', text: outcome.reason }
+      const fresh = await this.deps.computerUse.readFresh()
+      if (fresh === undefined || !Object.is(fresh.generation, decision.generation) || fresh.enabled !== enabled) {
+        return { state: 'unknown', text: 'Could not confirm the saved Computer Use setting.' }
+      }
+      return { state: 'ok', text: enabled
+        ? 'Computer Use enabled in the profile. Check the provider and permissions below.'
+        : 'Computer Use disabled in the profile.' }
+    })
+  }
+
   async enablePersistentPtc(capture: CuaActionCapture): Promise<void> {
     await this.runAction(capture,
       { kind: 'persistent-ptc', target: 'PTC execution (persistent)', text: 'Persistent PTC requested. The official runtime may reload; refresh to observe the new state.' },
@@ -559,40 +584,30 @@ export class CuaAccessSettingsController {
     await this.refresh()
   }
 
-  private async readBundle(epoch: number, sequence: number): Promise<CuaBundleState> {
+  private async readSettings(epoch: number, sequence: number): Promise<CuaSettingsState> {
     try {
+      const decision = await this.deps.computerUse.readFresh()
+      if (!this.current(epoch, sequence)) return this.state.bundle
+      if (decision === undefined) {
+        return { phase: 'unknown', enabled: false, providerReady: false, reason: 'The Host does not expose the built-in Computer Use settings.' }
+      }
       const snapshot = await this.deps.pluginManager.snapshot()
       if (!this.current(epoch, sequence)) return this.state.bundle
-      const bundle = snapshot.bundles.find(candidate => candidate.name === CUA_BUNDLE_NAME)
-      if (bundle === undefined) {
-        return { phase: 'unknown', enabled: false, providerReady: false, reason: `the Host roster does not contain ${CUA_BUNDLE_NAME}` }
+      const settings = snapshot.plugins.find(row => row.patchId === CUA_SETTINGS_ROW && row.moduleName === '@deepseek-ai/dsh-cua')
+      if (settings?.fiberPhase !== 'active') {
+        return { phase: 'unknown', enabled: false, providerReady: false, reason: 'The Host Computer Use settings row is not active.' }
       }
-      const error = bundle.error === undefined
-        ? undefined
-        : [bundle.error.code, bundle.error.diagnostic].filter(part => part !== undefined && part !== '').join(' — ')
-      const providerReady = bundle.enabled && bundle.availability !== 'missing' && error === undefined
-      if (!bundle.enabled) {
-        return {
-          phase: 'disabled', enabled: false, providerReady: false,
-          availability: bundle.availability,
-          ...(bundle.version === undefined ? {} : { version: bundle.version }),
-          ...(error === undefined ? {} : { error }),
-          reason: error ?? 'The Computer Use bundle is disabled in this profile.',
-        }
-      }
-      if (!providerReady) {
-        return {
-          phase: 'ready', enabled: true, providerReady: false,
-          availability: bundle.availability,
-          ...(bundle.version === undefined ? {} : { version: bundle.version }),
-          ...(error === undefined ? {} : { error }),
-          reason: error ?? 'The official CUA provider is not installed for this profile.',
-        }
-      }
+      const providerReady = decision.enabled && snapshot.plugins.some(row =>
+        ((row.patchId === 'cua-macos' && row.moduleName === '@deepseek-ai/dsh-cua-macos')
+          || (row.patchId === 'cua-windows' && row.moduleName === '@deepseek-ai/dsh-cua-windows'))
+        && row.enabled && row.fiberPhase === 'active')
       return {
-        phase: 'ready', enabled: true, providerReady: true,
-        availability: bundle.availability,
-        ...(bundle.version === undefined ? {} : { version: bundle.version }),
+        phase: decision.enabled ? 'ready' : 'disabled',
+        enabled: decision.enabled,
+        providerReady,
+        decision,
+        ...(!decision.enabled ? { reason: 'Computer Use is disabled in this profile.' }
+          : !providerReady ? { reason: 'The configured Computer Use provider is not active.' } : {}),
       }
     } catch (error) {
       return { phase: 'unknown', enabled: false, providerReady: false, reason: reasonOf(error) }
@@ -775,7 +790,7 @@ export class CuaAccessSettingsController {
             await this.refresh()
             return
           }
-          if (capture.kind !== 'preset' && !stillCurrent()) {
+          if (capture.kind !== 'preset' && capture.kind !== 'enable' && capture.kind !== 'disable' && !stillCurrent()) {
             this.publishUnknown(receipt, capture.kind)
             return
           }
@@ -811,6 +826,7 @@ export class CuaAccessSettingsController {
    *  read never authorizes it. */
   private recoveryAuthorityReady(kind: CuaActionKind): boolean {
     const bundle = this.state.bundle
+    if (kind === 'enable' || kind === 'disable') return bundle.decision !== undefined
     if (bundle.phase !== 'ready' || !bundle.enabled || !bundle.providerReady) return false
     switch (kind) {
       case 'request':

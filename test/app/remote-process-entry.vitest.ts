@@ -18,7 +18,7 @@ import { randomUUID } from 'node:crypto'
 import { dirname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { createRequire } from 'node:module'
-import { Context } from '@deepseek-ai/cordis'
+import { Context, symbols } from '@deepseek-ai/cordis'
 import { PI_TUI_EXTENSIONS_SERVICE } from '../../src/extensions.ts'
 import { hostShellPathLiteralDialectOf, startLocalClient, type LocalClientStatus } from '../../src/app/remote-process/client-bootstrap.ts'
 import { attachEntryControl, createControlDispatcher } from '../../src/app/remote-process/entry-control.ts'
@@ -46,7 +46,7 @@ import {
 import { LOCAL_PROTOCOL, LocalScopeError } from '../../src/app/remote-process/local-scope.ts'
 import { clientFatalErrorDetails } from '../../src/app/remote-process/client-fatal-diagnostics.ts'
 import { collectHostEntryStatus } from '../../src/app/remote-process/host-bootstrap.ts'
-import { drainHmrTransactions, finishHostFailureCleanup, HOST_ONLY_PATCH, routeNativeStopWaiter } from '../../src/app/remote-process/local-host-entry.ts'
+import { drainHmrTransactions, finishHostFailureCleanup, HOST_ONLY_PATCH, provisionComputerUseProfile, routeNativeStopWaiter } from '../../src/app/remote-process/local-host-entry.ts'
 import {
   assertRemoteHostPrerequisites,
   REMOTE_HOST_PREREQUISITE_SERVICES,
@@ -126,7 +126,7 @@ test('the Host audit fails closed when the Connection owner row is not active', 
   ]
   context.provide('loader', { entries: () => entries, await: async () => {} } as never)
   const ownerPlugin = { name: 'pi-tui-host-runtime-owner', apply() {} }
-  const ownerFiber = await context.root.plugin(ownerPlugin)
+  const ownerFiber = await context[symbols.root].plugin(ownerPlugin)
   try {
     assert.throws(
       () => collectHostEntryStatus(context, { profile: 'pi-tui' }, { fiber: ownerFiber, plugin: ownerPlugin }),
@@ -1570,4 +1570,30 @@ test('the authenticated Host publication decides the Client shell literal dialec
   assert.equal(hostShellPathLiteralDialectOf({ schema: 3 }), 'powershell', 'the Windows schema-3 Host owns the PowerShell literal grammar')
   assert.equal(hostShellPathLiteralDialectOf({ schema: 2 }), 'bash', 'the macOS schema-2 Host keeps Bash')
   assert.equal(hostShellPathLiteralDialectOf({ schema: 1 }), 'bash', 'the Linux schema-1 Host keeps Bash')
+})
+
+
+test('official Computer Use provisioning preserves a symlinked USER patch and is idempotent', async t => {
+  const anchor = process.env.SPLIT_PROCESS_DSH_ANCHOR
+  if (!anchor) { t.skip('requires the actual installed DSH anchor'); return }
+  const root = testLifecycle({ after: t.onTestFinished }).tempDir('dsh-cua-provision-')
+  const profile = join(root, 'profile')
+  mkdirSync(profile)
+  writeFileSync(join(profile, 'package.json'), JSON.stringify({ name: 'fixture-profile', private: true, dsh: { profile: { bundles: ['@deepseek-ai/dsh-base'] } }, dependencies: {} }))
+  const target = join(root, 'user.patch.yml')
+  const initial = '# retain USER comment\n- id: ui-cua\n  config:\n    enabled: false\n'
+  writeFileSync(target, initial)
+  symlinkSync(target, join(profile, 'cordis.patch.yml'))
+  await provisionComputerUseProfile(anchor, profile)
+  const first = readFileSync(target, 'utf8')
+  assert.equal(realpathSync(join(profile, 'cordis.patch.yml')), realpathSync(target))
+  if (process.platform === 'darwin' || process.platform === 'win32') {
+    assert.match(first, /retain USER comment/u)
+    assert.match(first, /id: cua-runtime/u)
+    assert.match(first, /enabled: false/u)
+  } else {
+    assert.equal(first, initial)
+  }
+  await provisionComputerUseProfile(anchor, profile)
+  assert.equal(readFileSync(target, 'utf8'), first)
 })

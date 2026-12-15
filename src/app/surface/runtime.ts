@@ -2650,6 +2650,7 @@ export function createSurfaceRuntime<Event extends RoutedSessionEvent>(options: 
     const { queued, tail, running } = buildPendingPresentation({
       pending,
       submissions: subjectEchoes,
+      hasDurableUserRpcId: rpcId => activeFolder().hasDurableUserRpcId(rpcId),
       textOf: source.queueTextOf,
     })
     // Ownership: only a local echo bound for the TRANSCRIPT lane

@@ -1,3 +1,4 @@
+import type {} from '@deepseek-ai/dsh-api-workspace-files'
 /**
  * The root-owned PiTui Host Runtime:
  * `src/app/host/pi-tui-host-runtime-owner.ts` (`dist/host-runtime-owner.mjs`).
@@ -211,6 +212,7 @@ export async function apply(ctx: Context): Promise<void> {
         agentFor: sessionId => agentFor(ctx, sessionId) as LiveAgentLike | undefined,
         official: () => ctx.reflect.get('fileReferences') as FileReferencesServiceLike | undefined,
         workspaces: () => ctx.reflect.get('workspaceRegistry') as WorkspaceRegistryPort | undefined,
+        workspaceFiles: () => ctx.get('workspaceFiles'),
       })
     })
     fibers.push(fileReferenceFiber)

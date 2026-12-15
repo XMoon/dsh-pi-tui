@@ -14,7 +14,7 @@
  * sub-interface they need, never a god object.
  *
  * D2.3 model convergence: the directory read matches the official
- * `session.modelCatalog()` generation snapshot (`default`, routable providers,
+ * `models.catalog()` generation snapshot (`default`, routable providers,
  * grouped models, isolated provider failures) instead of N in-process
  * registry calls, and the Session model write settles through the shared
  * `WriteOutcome` vocabulary.
@@ -58,7 +58,7 @@ export interface ModelDirectoryFailureDto {
 }
 
 /** The Host-generation model directory — the semantic equivalent of the
- * official `session.modelCatalog()` value. */
+ * official `models.catalog()` value. */
 export interface ModelDirectoryDto {
   /** The selection an unconfigured Session observes. */
   readonly default: ModelSelectionDto
@@ -112,7 +112,7 @@ export interface ModelCatalog {
    *  unavailability gate: both the llm and the default-model service). */
   available(): boolean
   /** Load the Host-generation model directory (one semantic read matching
-   *  the official `session.modelCatalog()`), including the deployment default
+   *  the official `models.catalog()`), including the deployment default
    *  used by a Session with no local selection. This is the ONLY selectable
    *  provider/model directory: the subagent allowlist picker and every other
    *  grouped-model consumer reads it, never a per-provider enumeration (the

@@ -187,6 +187,8 @@ export type TranscriptMessage =
     turn: number
     text: string
     content?: readonly ContentBlock[]
+    /** Official submission identity, retained only for presentation handoff. */
+    rpcId?: string
     /** Presentation-only marker for a next-step input inserted during this turn. */
     steer?: true
   }
