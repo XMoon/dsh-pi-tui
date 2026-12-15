@@ -17,17 +17,18 @@ import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
+import { MemorySessionDataService, createLiveSession } from '@deepseek-ai/dsh-agent-loop-testkit'
 import AgentRegistry from '@deepseek-ai/dsh-agent'
 import CommandRuntime, { CommandDefinitionId } from '@deepseek-ai/dsh-commands'
 import commandsRemote from '@deepseek-ai/dsh-commands/remote'
 import { createScope } from '@deepseek-ai/dsh-scope'
 import SkillRegistry from '@deepseek-ai/dsh-skill'
-import { HostConnectionService } from '@deepseek-ai/dsh-client-connection'
 import TypertGatewayService from '@deepseek-ai/dsh-api-gateway'
 import { apply as applyApiRemotes, inject as apiRemotesInject } from '@deepseek-ai/dsh-api-remotes'
 import SessionController from '@deepseek-ai/dsh-api-session-controller'
 import sessionRemote from '@deepseek-ai/dsh-api-session-controller/remote'
-import SessionStore, { SessionId } from '@deepseek-ai/dsh-session'
+import { SessionId } from '@deepseek-ai/dsh-session'
+import SessionStore from '@deepseek-ai/dsh-session-store'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import LocalFileSystem from '@deepseek-ai/dsh-fs-local'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
@@ -39,6 +40,7 @@ import { SqliteSessionQueryEngine } from '@deepseek-ai/dsh-session-query-sqlite'
 import TypertRegistry from '@deepseek-ai/dsh-typert-registry'
 import { DirectSurfaceAuthorityReader } from '../src/runtime/direct/surface-authority-direct.ts'
 import { RemoteSurfaceAuthorityReader } from '../src/runtime/remote/surface-authority-remote.ts'
+import { mountConnectionClient, mountHostConnection } from './lib/dsh-client-connection-smoke.mjs'
 
 function installModuleLoader() {
   const nodeRequire = createRequire(import.meta.url)
@@ -121,6 +123,7 @@ function provideHostPeripheralServices(ctx) {
   ctx.provide('workspaceRegistry', {})
   ctx.provide('webServer', {
     registerUpgrade: () => () => {},
+    register: () => () => {},
   })
 }
 
@@ -131,38 +134,34 @@ async function createHost() {
   // access decider, so the Host mounts it before either is injected.
   await ctx.plugin(RemoteAccessService)
   await ctx.plugin(SessionStore)
+  await ctx.plugin(MemorySessionDataService)
   await ctx.plugin(AgentRegistry)
   await ctx.plugin(CommandRuntime)
   await ctx.plugin(SkillRegistry)
   await ctx.plugin(SessionProjectionRegistry)
   provideHostPeripheralServices(ctx)
-  ctx.get('sessionProjections').register(titleProjectionDefinition)
-  ctx.get('sessionProjections').register(agentPresetProjectionDefinition)
-  await ctx.inject(SqliteSessionQueryEngine.inject, queryCtx => {
-    new SqliteSessionQueryEngine(queryCtx, { path: ':memory:', openAt: 'first-search' })
-  })
+  await ctx.get('sessionProjections').register(titleProjectionDefinition)
+  await ctx.get('sessionProjections').register(agentPresetProjectionDefinition)
+  await ctx.plugin(SqliteSessionQueryEngine, { path: ':memory:', openAt: 'first-search' })
 
   await ctx.plugin(SystemPrompt)
 
   await ctx.plugin(LocalFileSystem)
 
   await ctx.plugin(WorkingDirectory)
+  await mountHostConnection(ctx)
+  await ctx.plugin(TypertGatewayService, { websocketHeartbeatIntervalMs: 50 })
   // DSH 0.2.2 builds the controller's control/history/state sub-owners in the
   // async `[Service.init]`, so mount the plugin form (which awaits init)
   // instead of constructing the service inside an inject callback.
-  await ctx.plugin(SessionController, { nativeOpen: false })
-  await ctx.plugin(hostCtx => {
-    new HostConnectionService(hostCtx, [], {})
-  })
-  await ctx.inject(TypertGatewayService.inject, gatewayCtx => {
-    new TypertGatewayService(gatewayCtx, { websocketHeartbeatIntervalMs: 50 })
-  })
+  await ctx.plugin(SessionController)
   await ctx.plugin({ inject: apiRemotesInject, apply: applyApiRemotes })
 
   // rc.2's working-directory owner validates a Session's recorded directory, so
   // the fixture must use a real one instead of a literal path that may not exist.
   authorityCwd = mkdtempSync(join(tmpdir(), 'dsh-d1-2-authority-'))
-  const session = ctx.get('sessions').create(SessionId('authority-session'), {
+  const session = await createLiveSession(ctx, {
+    id: SessionId('authority-session'),
     meta: {
       cwd: authorityCwd,
       createdAt: 2_000,
@@ -281,7 +280,7 @@ async function main() {
 
     client = new Context()
     await client.plugin(TypertRegistry)
-    await client.plugin(connectionClient)
+    await mountConnectionClient(client, connectionClient)
     await client.plugin(gatewayClient)
     for (const contribution of [commandsRemote, sessionRemote]) {
       await client.remote.$mount(contribution)

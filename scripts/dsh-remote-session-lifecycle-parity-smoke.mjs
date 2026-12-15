@@ -62,16 +62,17 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { Context } from '@deepseek-ai/cordis'
 import Loader from '@deepseek-ai/cordis-plugin-loader'
-import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { createLiveSession, mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { LlmAdapter, createUserMessage } from '@deepseek-ai/dsh-llm'
 import CommandRuntime from '@deepseek-ai/dsh-commands'
 import AgentPresetRegistry from '@deepseek-ai/dsh-agent-preset-registry'
-import { HostConnectionService } from '@deepseek-ai/dsh-client-connection'
 import TypertGatewayService from '@deepseek-ai/dsh-api-gateway'
 import { apply as applyApiRemotes, inject as apiRemotesInject } from '@deepseek-ai/dsh-api-remotes'
 import SessionController from '@deepseek-ai/dsh-api-session-controller'
+import SettingsController from '@deepseek-ai/dsh-api-settings-controller'
 import WorkspaceController from '@deepseek-ai/dsh-api-workspace-controller'
 import sessionRemote from '@deepseek-ai/dsh-api-session-controller/remote'
+import settingsRemote from '@deepseek-ai/dsh-api-settings-controller/remote'
 import workspaceRemote from '@deepseek-ai/dsh-api-workspace-controller/remote'
 import commandsRemote from '@deepseek-ai/dsh-commands/remote'
 import presetsRemote from '@deepseek-ai/dsh-agent-preset-registry/remote'
@@ -94,6 +95,7 @@ import { RemotePresetCatalog } from '../src/runtime/remote/preset-remote.ts'
 import { RemoteSessionWriter } from '../src/runtime/remote/session-writer-remote.ts'
 import { RemotePromptSerializerProduction } from '../src/runtime/remote/prompt-serializer-remote.ts'
 import { SESSION_WRITER_HELD_GUIDANCE } from '../src/runtime/remote/write-failure.ts'
+import { mountConnectionClient, mountHostConnection } from './lib/dsh-client-connection-smoke.mjs'
 
 const PROVIDER = 'smoke'
 const MODEL = 'smoke'
@@ -214,6 +216,7 @@ function provideHostPeripheralServices(ctx) {
   })
   ctx.provide('webServer', {
     registerUpgrade: () => () => {},
+    register: () => () => {},
   })
 }
 
@@ -243,9 +246,7 @@ async function createHost(workRoot) {
     const presets = ctx.get('agentPresets')
     await presets.register({ id: PRESET, name: 'Lifecycle preset', plugins: [] })
     await presets.register({ id: ALT_PRESET, name: 'Lifecycle preset 2', plugins: [] })
-    await ctx.inject(SqliteSessionQueryEngine.inject, queryCtx => {
-      new SqliteSessionQueryEngine(queryCtx, { path: ':memory:', openAt: 'first-search' })
-    })
+    await ctx.plugin(SqliteSessionQueryEngine, { path: ':memory:', openAt: 'first-search' })
     await ctx.plugin(LocalFileSystem)
     await ctx.plugin(WorkingDirectory)
     await ctx.plugin(Storage)
@@ -256,17 +257,14 @@ async function createHost(workRoot) {
     // only Workspace authority, and it serves the generated `workspace` Remote
     // namespace this lane's ordinary create pre-selects through.
     await ctx.plugin(WorkspaceController)
-    await ctx.plugin(hostCtx => {
-      new HostConnectionService(hostCtx, [], {})
-    })
-    await ctx.inject(TypertGatewayService.inject, gatewayCtx => {
-      new TypertGatewayService(gatewayCtx, { websocketHeartbeatIntervalMs: 50 })
-    })
+    await mountHostConnection(ctx)
+    await ctx.plugin(TypertGatewayService, { websocketHeartbeatIntervalMs: 50 })
     // DSH 0.2.2 builds the controller's control/history/state sub-owners in the
     // async `[Service.init]` and the controller also injects `typertGateway`, so
     // mount the plugin form AFTER the gateway and read the instance back from the
     // service registry (a pre-gateway mount stays pending and yields no service).
-    await ctx.plugin(SessionController, { nativeOpen: false })
+    await ctx.plugin(SessionController)
+    await ctx.plugin(SettingsController)
     const sessionController = ctx.get('sessionController')
     // Count every Host-side create dispatch: the pinned controller create is
     // "create or idempotently adopt", so mere Session presence cannot prove the
@@ -354,9 +352,9 @@ async function main() {
 
     client = new Context()
     await client.plugin(TypertRegistry)
-    await client.plugin(connectionClient)
+    await mountConnectionClient(client, connectionClient)
     await client.plugin(gatewayClient)
-    for (const contribution of [commandsRemote, presetsRemote, sessionRemote, subagentsRemote, workspaceRemote]) {
+    for (const contribution of [commandsRemote, presetsRemote, sessionRemote, settingsRemote, subagentsRemote, workspaceRemote]) {
       await client.remote.$mount(contribution)
     }
     client.provide('fileUpload', { available: false })
@@ -419,7 +417,15 @@ async function main() {
     const anchorWorkspace = await lifecycle.resolveWorkspace({ kind: 'host-path', path: anchorDir })
     assert.equal(anchorWorkspace.path, canonicalAnchor,
       'the Host canonical Workspace path is the pre-selection result')
-    const models = new RemoteModelCatalog(sessionRemoteFace, sessions, generation)
+    const models = new RemoteModelCatalog(
+      sessionRemoteFace,
+      sessions,
+      generation,
+      client.remote.llm,
+      client.remote.piTuiDefaultModel,
+      undefined,
+      client.remote.models,
+    )
     const presets = new RemotePresetCatalog(presetRemoteFace, generation)
     const hostSession = id => host.ctx.sessions.get(SessionId(id))
     const catalogIds = () => sessions.list.getSnapshot().ids.map(String)
@@ -531,7 +537,7 @@ async function main() {
       const historicalId = 'lifecycle-historical'
       // The RAW Host Session store (not the lifecycle create): a durable header
       // cwd with NO Workspace membership.
-      host.ctx.get('sessions').create(SessionId(historicalId), { meta: { cwd: historicalDir } })
+      await createLiveSession(host.ctx, { id: SessionId(historicalId), meta: { cwd: historicalDir } })
       const registry = host.ctx.workspaceRegistry
       assert.equal(registry.list().some(workspace => workspace.sessionIds.map(String).includes(historicalId)), false,
         'Flow H the historical Session must start without Workspace membership')

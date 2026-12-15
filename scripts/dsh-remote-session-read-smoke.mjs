@@ -26,6 +26,7 @@ import sessionRemote from '@deepseek-ai/dsh-api-session-controller/remote'
 import subagentsRemote from '@deepseek-ai/dsh-subagent/remote'
 import { RemoteMock, ok, openStream } from '@deepseek-ai/dsh-remote-mock'
 import { RemoteSessionReader } from '../src/runtime/remote/session-reader-remote.ts'
+import { mountConnectionClient } from './lib/dsh-client-connection-smoke.mjs'
 
 const WRITE_ENDPOINTS = new Set([
   'session/create',
@@ -315,7 +316,7 @@ async function main() {
 
     context = new Context()
     await context.plugin(TypertRegistry)
-    await context.plugin(connectionClient)
+    await mountConnectionClient(context, connectionClient)
     await context.plugin(gatewayClient)
     for (const contribution of [commandsRemote, subagentsRemote, sessionRemote]) {
       await context.remote.$mount(contribution)

@@ -10,14 +10,15 @@
 import assert from 'node:assert/strict'
 import { createRequire } from 'node:module'
 import { Context } from '@deepseek-ai/cordis'
+import { MemorySessionDataService, createLiveSession } from '@deepseek-ai/dsh-agent-loop-testkit'
 import AgentRegistry from '@deepseek-ai/dsh-agent'
-import { HostConnectionService } from '@deepseek-ai/dsh-client-connection'
 import TypertGatewayService from '@deepseek-ai/dsh-api-gateway'
 import commandsRemote from '@deepseek-ai/dsh-commands/remote'
 import { apply as applyApiRemotes, inject as apiRemotesInject } from '@deepseek-ai/dsh-api-remotes'
 import SessionController from '@deepseek-ai/dsh-api-session-controller'
 import sessionRemote from '@deepseek-ai/dsh-api-session-controller/remote'
-import SessionStore, { SessionId } from '@deepseek-ai/dsh-session'
+import { SessionId } from '@deepseek-ai/dsh-session'
+import SessionStore from '@deepseek-ai/dsh-session-store'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import { SqliteSessionQueryEngine } from '@deepseek-ai/dsh-session-query-sqlite'
 import SubagentRuntime, { snapshotSubagentDescriptor } from '@deepseek-ai/dsh-subagent'
@@ -33,6 +34,7 @@ import TypertRegistry from '@deepseek-ai/dsh-typert-registry'
 import { DirectTaskReader } from '../src/runtime/direct/task-read-direct.ts'
 import { RemoteTaskReader } from '../src/runtime/remote/task-read-remote.ts'
 import { RemoteTaskReadShadow } from '../src/runtime/remote/task-read-shadow.ts'
+import { mountConnectionClient, mountHostConnection } from './lib/dsh-client-connection-smoke.mjs'
 
 function installModuleLoader() {
   const nodeRequire = createRequire(import.meta.url)
@@ -111,7 +113,7 @@ function provideHostPeripheralServices(ctx) {
     retirePrompt: () => {},
   })
   ctx.provide('workspaceRegistry', {})
-  ctx.provide('webServer', { registerUpgrade: () => () => {} })
+  ctx.provide('webServer', { registerUpgrade: () => () => {}, register: () => () => {} })
 }
 
 async function createHost() {
@@ -121,6 +123,7 @@ async function createHost() {
   // access decider, so the Host mounts it before either is injected.
   await ctx.plugin(RemoteAccessService)
   await ctx.plugin(SessionStore)
+  await ctx.plugin(MemorySessionDataService)
   await ctx.plugin(AgentRegistry)
   await ctx.plugin(LocalJobRegistry)
   await ctx.plugin(SessionProjectionRegistry)
@@ -133,29 +136,26 @@ async function createHost() {
   // rc.2: the subagent runtime injects the working-directory owner, so it
   // mounts after the filesystem/directory rows it depends on.
   await ctx.plugin(SubagentRuntime)
-  await ctx.inject(SqliteSessionQueryEngine.inject, queryCtx => {
-    new SqliteSessionQueryEngine(queryCtx, { path: ':memory:', openAt: 'first-search' })
-  })
+  await ctx.plugin(SqliteSessionQueryEngine, { path: ':memory:', openAt: 'first-search' })
+  await mountHostConnection(ctx)
+  await ctx.plugin(TypertGatewayService, { websocketHeartbeatIntervalMs: 50 })
   // DSH 0.2.2 builds the controller's control/history/state sub-owners in the
   // async `[Service.init]`, so mount the plugin form (which awaits init)
   // instead of constructing the service inside an inject callback.
-  await ctx.plugin(SessionController, { nativeOpen: false })
+  await ctx.plugin(SessionController)
   // rc.1 ClientJobs authority: the Host must serve the `job.list` roster
   // stream the official client watch consumes.
   await ctx.inject(JobController.inject, controllerCtx => {
     new JobController(controllerCtx, {})
   })
-  await ctx.plugin(hostCtx => { new HostConnectionService(hostCtx, [], {}) })
-  await ctx.inject(TypertGatewayService.inject, gatewayCtx => {
-    new TypertGatewayService(gatewayCtx, { websocketHeartbeatIntervalMs: 50 })
-  })
   await ctx.plugin({ inject: apiRemotesInject, apply: applyApiRemotes })
 
-  const sessions = ctx.get('sessions')
-  const parent = sessions.create(SessionId('task-parent'), {
+  const parent = await createLiveSession(ctx, {
+    id: SessionId('task-parent'),
     meta: { cwd: '/tmp/dsh-d1-3-task', createdAt: 3_000 },
   })
-  const childContinuable = sessions.create(SessionId('task-child-continuable'), {
+  const childContinuable = await createLiveSession(ctx, {
+    id: SessionId('task-child-continuable'),
     meta: {
       cwd: '/tmp/dsh-d1-3-task',
       parentSession: parent.id,
@@ -168,7 +168,8 @@ async function createHost() {
     provider: 'fixture',
     label: 'task continuable child',
   }))
-  const childOneShot = sessions.create(SessionId('task-child-one-shot'), {
+  const childOneShot = await createLiveSession(ctx, {
+    id: SessionId('task-child-one-shot'),
     meta: {
       cwd: '/tmp/dsh-d1-3-task',
       parentSession: parent.id,
@@ -301,7 +302,7 @@ async function main() {
 
     client = new Context()
     await client.plugin(TypertRegistry)
-    await client.plugin(connectionClient)
+    await mountConnectionClient(client, connectionClient)
     await client.plugin(gatewayClient)
     for (const contribution of [commandsRemote, subagentsRemote, sessionRemote, jobRemote]) {
       await client.remote.$mount(contribution)

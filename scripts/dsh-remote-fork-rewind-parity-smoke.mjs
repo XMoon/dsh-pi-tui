@@ -46,11 +46,10 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import Loader from '@deepseek-ai/cordis-plugin-loader'
-import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { createLiveSession, mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { LlmAdapter, createMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
 import CommandRuntime from '@deepseek-ai/dsh-commands'
 import AgentPresetRegistry from '@deepseek-ai/dsh-agent-preset-registry'
-import { HostConnectionService } from '@deepseek-ai/dsh-client-connection'
 import TypertGatewayService from '@deepseek-ai/dsh-api-gateway'
 import { apply as applyApiRemotes, inject as apiRemotesInject } from '@deepseek-ai/dsh-api-remotes'
 import SessionController from '@deepseek-ai/dsh-api-session-controller'
@@ -68,6 +67,7 @@ import subagentsRemote from '@deepseek-ai/dsh-subagent/remote'
 import TypertRegistry from '@deepseek-ai/dsh-typert-registry'
 import WorkspaceRegistry from '@deepseek-ai/dsh-workspace'
 import { DirectSessionLifecycle } from '../src/runtime/direct/session-lifecycle-direct.ts'
+import { mountConnectionClient, mountHostConnection } from './lib/dsh-client-connection-smoke.mjs'
 
 const PROVIDER = 'smoke'
 const MODEL = 'smoke'
@@ -192,6 +192,7 @@ function provideHostPeripheralServices(ctx) {
   })
   ctx.provide('webServer', {
     registerUpgrade: () => () => {},
+    register: () => () => {},
   })
 }
 
@@ -214,9 +215,7 @@ async function createHost(workRoot) {
     await ctx.plugin(Loader)
     await ctx.plugin(AgentPresetRegistry, { default: PRESET })
     await ctx.get('agentPresets').register({ id: PRESET, name: 'fork parity preset', plugins: [] })
-    await ctx.inject(SqliteSessionQueryEngine.inject, queryCtx => {
-      new SqliteSessionQueryEngine(queryCtx, { path: ':memory:', openAt: 'first-search' })
-    })
+    await ctx.plugin(SqliteSessionQueryEngine, { path: ':memory:', openAt: 'first-search' })
     // The fs service the alpha.2 Session Controller injects.
     await ctx.plugin(LocalFileSystem)
     // The REAL official workspace stack: both fork paths must observe one
@@ -225,16 +224,12 @@ async function createHost(workRoot) {
     await ctx.plugin(StorageJson, { root: join(workRoot, 'storages') })
     await ctx.plugin(StorageDomain, { backend: 'json' })
     await ctx.plugin(WorkspaceRegistry)
+    await mountHostConnection(ctx)
+    await ctx.plugin(TypertGatewayService, { websocketHeartbeatIntervalMs: 50 })
     // DSH 0.2.2 builds the controller's control/history/state sub-owners in the
     // async `[Service.init]`, so mount the plugin form (which awaits init)
     // instead of constructing the service inside an inject callback.
-    await ctx.plugin(SessionController, { nativeOpen: false })
-    await ctx.plugin(hostCtx => {
-      new HostConnectionService(hostCtx, [], {})
-    })
-    await ctx.inject(TypertGatewayService.inject, gatewayCtx => {
-      new TypertGatewayService(gatewayCtx, { websocketHeartbeatIntervalMs: 50 })
-    })
+    await ctx.plugin(SessionController)
     await ctx.plugin({ inject: apiRemotesInject, apply: applyApiRemotes })
 
     ctx.llm.registerAdapter([PROVIDER], new SmokeAdapter())
@@ -285,8 +280,9 @@ async function waitFor(description, predicate, timeoutMs = 10_000) {
 /** ---- source fixture builders (event shapes follow the official upstream
  * session-controller fork spec) ------------------------------------------- */
 
-function createSource(host, sessionId, meta = {}) {
-  return host.ctx.get('sessions').create(SessionId(sessionId), {
+async function createSource(host, sessionId, meta = {}) {
+  return await createLiveSession(host.ctx, {
+    id: SessionId(sessionId),
     meta: { cwd: meta.cwd, agentPreset: PRESET, ...meta },
   })
 }
@@ -445,8 +441,8 @@ async function main() {
     const boundarySeq = {}
     for (const [name, [hostId, directId]] of Object.entries(sourceIds)) {
       boundarySeq[name] = {
-        host: fixture[name](createSource(host, hostId, { cwd: anchorDir })),
-        direct: fixture[name](createSource(host, directId, { cwd: anchorDir })),
+        host: fixture[name](await createSource(host, hostId, { cwd: anchorDir })),
+        direct: fixture[name](await createSource(host, directId, { cwd: anchorDir })),
       }
       await workspace.attachSession(SessionId(hostId))
       await workspace.attachSession(SessionId(directId))
@@ -458,14 +454,14 @@ async function main() {
     const subagentMembership = () => host.ctx.get('workspaceRegistry').list()
       .find(candidate => candidate.id === subagentWorkspace.id)?.sessionIds ?? []
     for (const parentId of [SOURCES.p7HostParent, SOURCES.p7DirectParent]) {
-      createSource(host, parentId, { cwd: subagentDir })
+      await createSource(host, parentId, { cwd: subagentDir })
       await subagentWorkspace.attachSession(SessionId(parentId))
     }
     for (const [sourceId, parentId] of [
       [SOURCES.p7Host, SOURCES.p7HostParent],
       [SOURCES.p7Direct, SOURCES.p7DirectParent],
     ]) {
-      const source = createSource(host, sourceId, {
+      const source = await createSource(host, sourceId, {
         cwd: subagentDir,
         parentSession: SessionId(parentId),
         origin: 'subagent',
@@ -479,7 +475,7 @@ async function main() {
 
     client = new Context()
     await client.plugin(TypertRegistry)
-    await client.plugin(connectionClient)
+    await mountConnectionClient(client, connectionClient)
     await client.plugin(gatewayClient)
     for (const contribution of [commandsRemote, subagentsRemote, sessionRemote]) {
       await client.remote.$mount(contribution)
