@@ -132,7 +132,7 @@ test('browse paints the header, the queued count, one cursor and a whole action 
     item('occ-1', [{ type: 'text', text: 'check the API compatibility' }]),
     item('occ-2', [{ type: 'text', text: 'run the whole test suite' }]),
   ])
-  for (const width of [84, 68, 60, 46]) {
+  for (const width of [84, 68, 60, 46, 44, 43]) {
     const lines = h.panel.render(width)
     assert.ok(lines.every(line => visibleWidth(line) <= width), `every row fits ${width} cells:\n${lines.join('\n')}`)
     assert.ok(lines[0]!.includes('Queue'), `the header is the first row at ${width}:\n${lines.join('\n')}`)
@@ -182,6 +182,11 @@ test('a selected attachment item shows its summary and the editing-unavailable r
   assert.ok(!bar.includes('Edit [Enter]'), `a file item advertises no Edit action:\n${text}`)
   assert.ok(bar.includes('Steer [S]'), `a file item stays steerable:\n${text}`)
   assert.ok(bar.includes('Delete [D]'), `a file item stays deletable:\n${text}`)
+  const narrowBar = h.panel.render(40).at(-1)!
+  assert.ok(!narrowBar.includes('Edit'), 'a narrow file row still advertises no Edit action')
+  assert.ok(narrowBar.includes('Steer [S]'), 'a narrow file row keeps Steer whole with its key hint')
+  assert.ok(narrowBar.includes('Delete [D]'), 'a narrow file row keeps the full Delete label')
+  assert.ok(narrowBar.includes('Esc'), 'a narrow file row keeps Esc')
 })
 
 test('Enter opens Edit, typing updates the controller draft, Enter inserts a newline and Ctrl+S saves', async () => {
@@ -622,28 +627,57 @@ test('pending, a stale grant and Cancel retire the editor click', async () => {
 })
 
 
-test('at 44 columns Edit, Steer, Delete and Esc stay whole and Steer remains clickable', async () => {
+test('the 44-column terminal grant (40 content cells) keeps all four actions complete and clickable', async () => {
+  // The Wide Overlay Frame strips four cells for its border and padding, so a
+  // real terminal at 44 columns grants QueuePanel.render(40).
   const h = harness([item('occ-1', [{ type: 'text', text: 'hello' }])])
-  const width = 44
+  const width = 40
   const lines = h.panel.render(width)
   assert.ok(lines.every(line => visibleWidth(line) <= width))
   const bar = plain(lines[lines.length - 1]!)
-  for (const label of ['Edit [Enter]', 'Steer [S]', 'Delete [D]', 'Esc']) {
-    assert.ok(bar.includes(label), `the 44-column bar keeps ${label}:\n${lines.join('\n')}`)
+  for (const label of ['Edit [Enter]', 'Steer [S]', 'Delete', 'Esc']) {
+    assert.ok(bar.includes(label), `the 40-content-cell bar keeps ${label}:\n${lines.join('\n')}`)
   }
-  assert.ok(!bar.includes('navigate'), 'the browsing hint yields before the action verbs')
-  const { barIndex, x } = barCells(h.panel, width, 'Steer [S]')
-  h.panel.handleMouse(mouse(barIndex, x, width, 'press'))
-  h.panel.handleMouse(mouse(barIndex, x, width, 'release'))
-  h.panel.handleMouse(mouse(barIndex, x, width, 'click'))
+  assert.equal(bar.includes('Delete [D]'), false, 'the Delete key badge is the budgeted short form')
+  assert.equal(bar.includes('navigate'), false, 'the browsing hint yields before the action verbs')
+  assert.equal(bar.includes('…'), false, 'the bar is composed from whole labels, never truncated text')
+
+  const edit = barCells(h.panel, width, 'Edit [Enter]')
+  h.panel.handleMouse(mouse(edit.barIndex, edit.x, width, 'press'))
+  h.panel.handleMouse(mouse(edit.barIndex, edit.x, width, 'release'))
+  h.panel.handleMouse(mouse(edit.barIndex, edit.x, width, 'click'))
+  assert.equal(h.controller.view().mode, 'edit')
+  h.panel.handleInput('\x1b')
+  assert.equal(h.controller.view().mode, 'browse')
+
+  const del = barCells(h.panel, width, 'Delete')
+  h.panel.handleMouse(mouse(del.barIndex, del.x, width, 'press'))
+  h.panel.handleMouse(mouse(del.barIndex, del.x, width, 'release'))
+  h.panel.handleMouse(mouse(del.barIndex, del.x, width, 'click'))
+  assert.equal(h.controller.view().mode, 'confirm-delete')
+  h.panel.handleInput('\x1b')
+  assert.equal(h.controller.view().mode, 'browse')
+
+  const steer = barCells(h.panel, width, 'Steer [S]')
+  h.panel.handleMouse(mouse(steer.barIndex, steer.x, width, 'press'))
+  h.panel.handleMouse(mouse(steer.barIndex, steer.x, width, 'release'))
+  h.panel.handleMouse(mouse(steer.barIndex, steer.x, width, 'click'))
   await h.drain()
   assert.deepEqual(h.writes, [{ id: 'occ-1', kind: 'steer' }])
   assert.equal(h.controller.view().mode, 'browse')
 
-  const narrower = plain(h.panel.render(40).at(-1)!)
-  assert.ok(narrower.includes('Edit [Enter]'), 'below the floor the earlier Edit action is not displaced')
-  assert.ok(narrower.includes('Delete [D]'), 'below the floor the earlier Delete action is not displaced')
-  assert.ok(narrower.includes('Esc'), 'below the floor Esc still survives')
+  const narrower = plain(h.panel.render(38).at(-1)!)
+  assert.ok(narrower.includes('Edit [Enter]'), 'a smaller grant keeps whole Edit')
+  assert.ok(narrower.includes('Delete'), 'a smaller grant keeps whole Delete')
+  assert.ok(!narrower.includes('Steer'), 'a smaller grant drops the whole low-priority Steer segment')
+  assert.ok(narrower.includes('Esc'), 'the safe exit survives every narrower grant')
+
+  h.panel.render(width)
+  const esc = barCells(h.panel, width, 'Esc')
+  h.panel.handleMouse(mouse(esc.barIndex, esc.x, width, 'press'))
+  h.panel.handleMouse(mouse(esc.barIndex, esc.x, width, 'release'))
+  h.panel.handleMouse(mouse(esc.barIndex, esc.x, width, 'click'))
+  assert.equal(h.controller.view().mode, 'closed')
 })
 
 test('a complete Steer bar click steers the selected occurrence and a wheel-changed selection retires the old click', async () => {

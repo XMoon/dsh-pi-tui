@@ -20,7 +20,7 @@
 
 import assert from 'node:assert/strict'
 import { afterEach, test } from 'vitest'
-import { stripTerminalSequences } from '@xmoon76/pi-tui'
+import { stripTerminalSequences, visibleWidth } from '@xmoon76/pi-tui'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import { TuiApp } from '../../src/tui-app.ts'
 import { QueueManagerController } from '../../src/app/queue/manager.ts'
@@ -461,6 +461,69 @@ test('a real SGR Steer click and raw S key steer the selected occurrence without
   await h.vt.waitForRender()
   assert.deepEqual(h.writes, [{ kind: 'steer', id: 'occ-b' }, { kind: 'steer', id: 'occ-a' }])
   assert.equal(h.submissions(), 0, 'queue Steer never submits or clears the hidden Composer')
+})
+
+test('at a real 44x20 terminal the complete Edit, Steer, Delete and Esc spans route to their original actions', async () => {
+  const h = await startQueueHarness({
+    columns: 44,
+    rows: 20,
+    items: [
+      item('occ-a', 'first queued message'),
+      item('occ-b', 'second queued message'),
+    ],
+  })
+  await h.open()
+  assert.equal(h.controller.view().selectedId, 'occ-a')
+  const barRow = h.rows().find(line => line.includes('Edit [Enter]'))
+  assert.ok(barRow !== undefined, `the complete Edit span must be painted:\n${h.rows().join('\n')}`)
+  assert.ok(visibleWidth(barRow) <= 44, `the frame fits 44 terminal columns:\n${barRow}`)
+  assert.ok(barRow.includes('Steer [S]'), 'Steer keeps its whole verb and key badge')
+  assert.ok(barRow.includes('Delete'), 'Delete keeps its whole verb')
+  assert.equal(barRow.includes('Delete [D]'), false, 'the Delete key badge is the budgeted short form')
+  assert.ok(barRow.includes('Esc'), 'Esc is painted')
+  assert.equal(barRow.includes('navigate'), false, 'navigation yields on the narrow grant')
+  assert.equal(barRow.includes('…'), false, 'no label is truncated')
+
+  const atEnd = (cell: { readonly row: number; readonly x: number }, label: string) =>
+    ({ row: cell.row, x: cell.x + label.length - 1 })
+  const click = async (target: { readonly row: number; readonly x: number }) => {
+    press(h.vt, target)
+    release(h.vt, target)
+    await h.vt.waitForRender()
+  }
+
+  await click(atEnd(h.cell('Edit [Enter]'), 'Edit [Enter]'))
+  assert.equal(h.controller.view().mode, 'edit')
+  assert.equal(h.controller.view().selectedId, 'occ-a')
+  h.vt.sendInput('\x1b')
+  await h.vt.waitForRender()
+  assert.equal(h.controller.view().mode, 'browse')
+
+  await click(atEnd(h.cell('Delete'), 'Delete'))
+  assert.equal(h.controller.view().mode, 'confirm-delete')
+  assert.equal(h.controller.view().selectedId, 'occ-a')
+  h.vt.sendInput('\x1b')
+  await h.vt.waitForRender()
+  assert.equal(h.controller.view().mode, 'browse')
+
+  await click(atEnd(h.cell('Steer [S]'), 'Steer [S]'))
+  await h.drain()
+  await h.vt.waitForRender()
+  assert.deepEqual(h.writes, [{ kind: 'steer', id: 'occ-a' }])
+  assert.equal(h.controller.view().mode, 'browse')
+
+  h.vt.sendInput('\x1b[B')
+  await h.vt.waitForRender()
+  assert.equal(h.controller.view().selectedId, 'occ-b')
+  h.vt.sendInput('s')
+  await h.drain()
+  await h.vt.waitForRender()
+  assert.deepEqual(h.writes, [{ kind: 'steer', id: 'occ-a' }, { kind: 'steer', id: 'occ-b' }],
+    'raw S steers only the currently selected occurrence')
+  assert.equal(h.submissions(), 0)
+
+  await click(atEnd(h.cell('Esc'), 'Esc'))
+  assert.equal(h.controller.view().mode, 'closed')
 })
 
 test('an idle Session refuses a real S key without writing and paints the reason', async () => {

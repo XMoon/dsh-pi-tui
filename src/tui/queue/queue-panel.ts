@@ -515,7 +515,7 @@ export class QueuePanel implements Component, Focusable {
     if (view.notice !== undefined) {
       record(noticeLine(view.notice, width), { kind: 'inert' })
     }
-    this.pushBar(width, this.browseActions(view), record)
+    this.pushBar(width, this.browseActions(view, width), record)
   }
 
   private renderEdit(width: number, view: QueueManagerView, record: (line: string, hit: PanelHit) => void): void {
@@ -612,13 +612,33 @@ export class QueuePanel implements Component, Focusable {
     return headerRow('Queue', width, `${view.count} queued`)
   }
 
-  private browseActions(view: QueueManagerView): BarSegment[] {
+  private browseActions(view: QueueManagerView, width: number): BarSegment[] {
     const actions: BarSegment[] = []
-    if (view.selected !== undefined && view.selected.textOnly) {
-      actions.push({ id: 'edit', text: `Edit [${QUEUE_CHORDS.edit.label}]`, priority: 20 })
+    const editText = view.selected !== undefined && view.selected.textOnly
+      ? `Edit [${QUEUE_CHORDS.edit.label}]`
+      : undefined
+    const steerText = `Steer [${QUEUE_CHORDS.steer.label}]`
+    const deleteText = `Delete [${QUEUE_CHORDS.remove.label}]`
+    if (editText !== undefined) {
+      actions.push({ id: 'edit', text: editText, priority: 20 })
     }
-    actions.push({ id: 'steer', text: `Steer [${QUEUE_CHORDS.steer.label}]`, priority: 15 })
-    actions.push({ id: 'delete', text: `Delete [${QUEUE_CHORDS.remove.label}]`, priority: 30 })
+    actions.push({ id: 'steer', text: steerText, priority: 15 })
+    // The actual 44-column terminal floor leaves 40 content cells after the
+    // Frame border/padding. The four clickable actions plus the Esc floor
+    // exceed that by three cells; only then compact Delete to its whole verb
+    // (keeping Edit [Enter] and Steer [S] key hints and every span clickable).
+    // Wider grants keep the full labels; narrower grants continue through
+    // layoutBar's existing whole-segment degradation.
+    const fullActionWidth = visibleWidth(
+      [editText, steerText, deleteText, QUEUE_CHORDS.cancel.label].filter((text): text is string => text !== undefined)
+        .join(BAR_SEPARATOR),
+    )
+    actions.push({
+      id: 'delete',
+      text: deleteText,
+      ...(width < fullActionWidth ? { short: 'Delete' } : {}),
+      priority: 30,
+    })
     // Navigation is a painted FACT, not an action: it carries its own inert
     // identity so a click can never close the panel through the Esc segment.
     actions.push({ id: 'navigate', text: '↑↓ navigate', priority: 10 })
