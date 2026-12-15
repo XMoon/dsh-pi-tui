@@ -13,6 +13,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Public package-root exports narrowed:** `@xmoon76/dsh-pi-tui` removes Direct in-process runner exports (`apply`, `name`, `inject`, `composeAgent`, `recordedPreset`, `resolveInitialCatalog`, and their Direct-only types). All other non-Direct root exports, `@xmoon76/dsh-pi-tui/extensions`, and `@xmoon76/dsh-pi-tui/native-client` remain available.
 - **Legacy Direct local input history is no longer imported or displayed:** Daemon uses only Host-accepted history; existing legacy Direct input-history JSONL files are retained on disk and are not imported, displayed or deleted.
 
+### Added
+
+- **Per-occurrence Queue steering:** the Queue manager's Browse action bar now offers `Steer [S]` on PiTui and the equivalent native Steer action on TSP. It steers only the selected authoritative queued occurrence while the Session is running, moving the whole occurrence (including attachments) without changing its payload; idle, unavailable, unselected, non-queued or pending requests are refused with a clear notice or disabled reason.
+
 ## [0.6.0] - 2026-12-13
 
 ### Compatibility and upgrade

@@ -13,6 +13,10 @@
 - **公开根出口收敛**：包根 `@xmoon76/dsh-pi-tui` 移除了 Direct 进程内运行器专用出口（`apply`、`name`、`inject`、`composeAgent`、`recordedPreset`、`resolveInitialCatalog` 及相关类型），其余非 Direct 公开出口与 `@xmoon76/dsh-pi-tui/extensions`、`@xmoon76/dsh-pi-tui/native-client` 保持兼容。
 - **旧 Direct 本地输入历史不再导入或展示**：Daemon 只使用 Host 已接受的输入历史；旧 Direct 本地输入历史 JSONL 原文件保留在磁盘上，不导入、不显示，也不删除。
 
+### 新增
+
+- **逐条队列 Steer**：队列管理器的 Browse 操作栏在 PiTUI 提供 `Steer [S]`，TSP 提供等价的原生 Steer 动作。仅在会话运行中且选中权威 queued occurrence 时生效，移动整条消息（包含附件）的放置位置且不改变载荷；空闲、不可用、未选中、非 queued 或写入进行中时会明确提示或显示禁用原因，不会写入。
+
 ## [0.6.0] - 2026-12-13
 
 ### 兼容性与升级

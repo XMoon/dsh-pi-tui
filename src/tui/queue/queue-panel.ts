@@ -82,7 +82,7 @@ interface BarSegment {
   readonly short?: string
 }
 
-type ActionId = 'edit' | 'delete' | 'save' | 'confirm' | 'cancel' | 'navigate'
+type ActionId = 'edit' | 'steer' | 'delete' | 'save' | 'confirm' | 'cancel' | 'navigate'
 
 /** One action-bar layout result: the painted row plus whole-segment ranges. */
 interface BarLayout {
@@ -131,7 +131,7 @@ function layoutBar(input: readonly BarSegment[], width: number): BarLayout {
 function actionAvailable(view: QueueManagerView, id: ActionId): boolean {
   switch (view.mode) {
     case 'browse':
-      return id === 'edit' || id === 'delete' || id === 'cancel'
+      return id === 'edit' || id === 'steer' || id === 'delete' || id === 'cancel'
     case 'edit':
       return id === 'save' || id === 'cancel'
     case 'confirm-delete':
@@ -266,7 +266,7 @@ export class QueuePanel implements Component, Focusable {
     // (or is consumed without a repaint).
     this.pressed = undefined
     this.picker.clearMousePress()
-    const view = this.controller.view()
+    const view = this.controller.view({ reconcileSelection: false })
     switch (view.mode) {
       case 'closed':
         return
@@ -280,6 +280,10 @@ export class QueuePanel implements Component, Focusable {
         }
         if (this.chords.matches('remove', data)) {
           this.controller.startDelete()
+          return
+        }
+        if (this.chords.matches('steer', data)) {
+          this.controller.steer()
           return
         }
         if (this.chords.matches('cancel', data)) {
@@ -511,7 +515,7 @@ export class QueuePanel implements Component, Focusable {
     if (view.notice !== undefined) {
       record(noticeLine(view.notice, width), { kind: 'inert' })
     }
-    this.pushBar(width, this.browseActions(view), record)
+    this.pushBar(width, this.browseActions(view, width), record)
   }
 
   private renderEdit(width: number, view: QueueManagerView, record: (line: string, hit: PanelHit) => void): void {
@@ -608,12 +612,33 @@ export class QueuePanel implements Component, Focusable {
     return headerRow('Queue', width, `${view.count} queued`)
   }
 
-  private browseActions(view: QueueManagerView): BarSegment[] {
+  private browseActions(view: QueueManagerView, width: number): BarSegment[] {
     const actions: BarSegment[] = []
-    if (view.selected !== undefined && view.selected.textOnly) {
-      actions.push({ id: 'edit', text: `Edit [${QUEUE_CHORDS.edit.label}]`, priority: 20 })
+    const editText = view.selected !== undefined && view.selected.textOnly
+      ? `Edit [${QUEUE_CHORDS.edit.label}]`
+      : undefined
+    const steerText = `Steer [${QUEUE_CHORDS.steer.label}]`
+    const deleteText = `Delete [${QUEUE_CHORDS.remove.label}]`
+    if (editText !== undefined) {
+      actions.push({ id: 'edit', text: editText, priority: 20 })
     }
-    actions.push({ id: 'delete', text: `Delete [${QUEUE_CHORDS.remove.label}]`, priority: 30 })
+    actions.push({ id: 'steer', text: steerText, priority: 15 })
+    // The actual 44-column terminal floor leaves 40 content cells after the
+    // Frame border/padding. The four clickable actions plus the Esc floor
+    // exceed that by three cells; only then compact Delete to its whole verb
+    // (keeping Edit [Enter] and Steer [S] key hints and every span clickable).
+    // Wider grants keep the full labels; narrower grants continue through
+    // layoutBar's existing whole-segment degradation.
+    const fullActionWidth = visibleWidth(
+      [editText, steerText, deleteText, QUEUE_CHORDS.cancel.label].filter((text): text is string => text !== undefined)
+        .join(BAR_SEPARATOR),
+    )
+    actions.push({
+      id: 'delete',
+      text: deleteText,
+      ...(width < fullActionWidth ? { short: 'Delete' } : {}),
+      priority: 30,
+    })
     // Navigation is a painted FACT, not an action: it carries its own inert
     // identity so a click can never close the panel through the Esc segment.
     actions.push({ id: 'navigate', text: '↑↓ navigate', priority: 10 })
@@ -637,6 +662,9 @@ export class QueuePanel implements Component, Focusable {
     switch (id) {
       case 'edit':
         this.controller.startEdit()
+        return
+      case 'steer':
+        this.controller.steer()
         return
       case 'delete':
         this.controller.startDelete()

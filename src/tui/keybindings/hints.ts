@@ -86,13 +86,15 @@ export const DELIVERED_FILES_CHORDS = {
  * The PiTui Queue manager overlay's FIXED local chords (PR-Q).
  *
  * The panel is a per-surface COMPONENT contract, not a Host command: inside it
- * `Enter` is edit/confirm, `d` opens the delete confirmation, `Ctrl+S` saves the
- * local edit draft (it must never reach the global steer action) and `Esc` backs
- * out one level. The table is the ONE machine definition both the panel's
- * handler and its painted action bar consume.
+ * `Enter` is edit/confirm, `s` steers the selected queued occurrence, `d` opens
+ * the delete confirmation, `Ctrl+S` saves the local edit draft (it must never
+ * reach the global steer action) and `Esc` backs out one level. The table is
+ * the ONE machine definition both the panel's handler and its painted action
+ * bar consume.
  */
 export const QUEUE_CHORDS = {
   edit: { keys: ['enter'], label: 'Enter' },
+  steer: { keys: ['s'], label: 'S' },
   remove: { keys: ['d'], label: 'D' },
   save: { keys: ['ctrl+s'], label: 'Ctrl+S' },
   cancel: { keys: ['escape'], label: 'Esc' },

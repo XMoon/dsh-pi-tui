@@ -14,13 +14,19 @@
 import { ui, type Node, type PickerAction, type PickerItem } from '@stencil-hq/tern'
 import { QUEUE_CHORDS } from '../keybindings/hints.ts'
 import { sanitizeDisplayText } from '../presentation/terminal-text.ts'
-import { attachmentCountLabel, type QueueManagerRow, type QueueManagerView } from '../../app/queue/manager.ts'
+import {
+  attachmentCountLabel,
+  QUEUE_PENDING_NOTICE,
+  type QueueManagerRow,
+  type QueueManagerView,
+} from '../../app/queue/manager.ts'
 
 /** One intent the sheet's nodes can raise. */
 export type QueueManagerIntent =
   | { readonly kind: 'select'; readonly id: string }
   | { readonly kind: 'activate'; readonly id: string }
   | { readonly kind: 'edit' }
+  | { readonly kind: 'steer' }
   | { readonly kind: 'delete' }
   | { readonly kind: 'save' }
   | { readonly kind: 'confirm' }
@@ -36,7 +42,7 @@ export interface QueueLayerDeps {
   /** Bind one direct intent to THIS frame. */
   readonly bind: (intent: QueueManagerIntent) => () => void
   /** Build one revision-bound picker action id. */
-  readonly actionId: (base: 'edit' | 'delete' | 'close') => string
+  readonly actionId: (base: 'edit' | 'steer' | 'delete' | 'close') => string
   /** The controlled editor state for the Edit page (absent outside it). */
   readonly editor: { readonly text: string; readonly cursor: number } | undefined
 }
@@ -60,21 +66,39 @@ function browseLayer(view: QueueManagerView, deps: QueueLayerDeps): Node {
   const selected = view.selected
   const canEdit = selected !== undefined && selected.textOnly
   const noSelection = selected === undefined
+  const pendingReason = view.pending ? QUEUE_PENDING_NOTICE : undefined
+  const editDisabled = pendingReason
+    ?? (canEdit ? undefined : noSelection ? 'Select a queued message' : 'Contains attachments · Editing unavailable')
+  const steerDisabled = pendingReason
+    ?? (view.list === 'no-session'
+      ? 'No active session'
+      : view.list === 'unavailable'
+        ? 'Queue unavailable'
+        : noSelection
+          ? 'Select a queued message'
+          : view.running !== true
+            ? 'Steering requires a running session'
+            : undefined)
+  const deleteDisabled = pendingReason ?? (noSelection ? 'Select a queued message' : undefined)
   const actions: PickerAction[] = [
     {
       id: deps.actionId('edit'),
       label: 'Edit',
       keys: [QUEUE_CHORDS.edit.label],
-      ...(canEdit
-        ? {}
-        : { disabled: noSelection ? 'Select a queued message' : 'Contains attachments · Editing unavailable' }),
+      ...(editDisabled === undefined ? {} : { disabled: editDisabled }),
+    },
+    {
+      id: deps.actionId('steer'),
+      label: 'Steer',
+      keys: [QUEUE_CHORDS.steer.label],
+      ...(steerDisabled === undefined ? {} : { disabled: steerDisabled }),
     },
     {
       id: deps.actionId('delete'),
       label: 'Delete',
       keys: [QUEUE_CHORDS.remove.label],
       danger: true,
-      ...(noSelection ? { disabled: 'Select a queued message' } : {}),
+      ...(deleteDisabled === undefined ? {} : { disabled: deleteDisabled }),
     },
     { id: deps.actionId('close'), label: 'Close', keys: [QUEUE_CHORDS.cancel.label], end: true },
   ]

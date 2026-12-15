@@ -26,12 +26,13 @@ interface HarnessOptions {
   readonly unavailable?: boolean
   readonly sessionId?: string | undefined
   readonly viewing?: boolean
+  readonly running?: boolean
 }
 
 interface WriteRecord {
   readonly sessionId: string
   readonly id: string
-  readonly kind: 'edit' | 'remove'
+  readonly kind: 'edit' | 'remove' | 'steer'
   readonly content?: readonly unknown[]
 }
 
@@ -44,13 +45,19 @@ function harness(options: HarnessOptions = {}) {
   let sessionId: string | undefined = 'sessionId' in options ? options.sessionId : 'session-a'
   let unavailable = options.unavailable === true
   let viewing = options.viewing === true
+  let running = options.running ?? true
   const writes: WriteRecord[] = []
   const notices: string[] = []
   let refreshes = 0
   const presents: number[] = []
   const tasks: Promise<void>[] = []
   let outcome: WriteOutcome = { kind: 'committed', value: undefined }
-  let writeGate: { readonly promise: Promise<void>; readonly release: () => void } | undefined
+  let writeGate: {
+    readonly promise: Promise<void>
+    readonly started: Promise<void>
+    readonly markStarted: () => void
+    readonly release: () => void
+  } | undefined
   let writerAdmissionGate: {
     readonly promise: Promise<void>
     readonly entered: Promise<void>
@@ -61,7 +68,7 @@ function harness(options: HarnessOptions = {}) {
     snapshot(id: string): PendingInputSnapshot | undefined {
       if (unavailable) return undefined
       assert.equal(id, sessionId)
-      return { running: true, items }
+      return { running, items }
     },
   }
   const writer: SessionWriter = {
@@ -69,8 +76,12 @@ function harness(options: HarnessOptions = {}) {
     updateQueue: async (id, itemId, action) => {
       writes.push(action.kind === 'edit'
         ? { sessionId: id, id: itemId, kind: 'edit', content: action.content }
-        : { sessionId: id, id: itemId, kind: 'remove' })
-      if (writeGate !== undefined) await writeGate.promise
+        : { sessionId: id, id: itemId, kind: action.kind })
+      if (writeGate !== undefined) {
+        const gate = writeGate
+        gate.markStarted()
+        await gate.promise
+      }
       return outcome
     },
     cancel: async () => ({ kind: 'committed', value: undefined }),
@@ -118,6 +129,7 @@ function harness(options: HarnessOptions = {}) {
     drain,
     setItems(next: readonly PendingInputItem[]) { items = next },
     setUnavailable(next: boolean) { unavailable = next },
+    setRunning(next: boolean) { running = next },
     switchSession(next: string | undefined) { sessionId = next },
     setOutcome(next: WriteOutcome) { outcome = next },
     setViewing(next: boolean) { viewing = next },
@@ -137,13 +149,18 @@ function harness(options: HarnessOptions = {}) {
         },
       }
     },
-    holdWrites(): () => void {
+    holdWrites(): { readonly started: Promise<void>; readonly release: () => void } {
       let release!: () => void
+      let markStarted!: () => void
       const promise = new Promise<void>(resolve => { release = resolve })
-      writeGate = { promise, release }
-      return () => {
-        writeGate = undefined
-        release()
+      const started = new Promise<void>(resolve => { markStarted = resolve })
+      writeGate = { promise, started, markStarted, release }
+      return {
+        started,
+        release: () => {
+          writeGate = undefined
+          release()
+        },
       }
     },
   }
@@ -285,10 +302,10 @@ test('a second intent while a write is in flight is refused (one writer call)', 
   h.controller.open()
   h.controller.startEdit()
   h.controller.setDraft('one')
-  const release = h.holdWrites()
+  const write = h.holdWrites()
   h.controller.save()
   h.controller.save()
-  release()
+  write.release()
   await h.drain()
   assert.equal(h.writes.length, 1)
 })
@@ -386,7 +403,7 @@ test('the Dock preselection uses the exact Host id and a vanished id opens Brows
 
 test('a write settling after the panel was closed never repaints or reopens it', async () => {
   const h = harness({ items: [item('occ-1', [{ type: 'text', text: 'hello' }])] })
-  const release = h.holdWrites()
+  const write = h.holdWrites()
   h.controller.open()
   h.controller.startEdit()
   h.controller.setDraft('edited')
@@ -394,7 +411,7 @@ test('a write settling after the panel was closed never repaints or reopens it',
   h.controller.close()
   const presentsAfterClose = [...h.presents]
   assert.equal(h.controller.view().mode, 'closed')
-  release()
+  write.release()
   await h.drain()
   assert.equal(h.controller.view().mode, 'closed', 'the closed panel stays closed after the Host write settles')
   assert.deepEqual(h.presents, presentsAfterClose, 'no presentation is re-emitted for the retired panel')
@@ -438,4 +455,247 @@ test('a viewer refuses to open the manager and notifies instead', () => {
   assert.match(result.message ?? '', /subagent viewer/u)
   assert.equal(h.controller.view().mode, 'closed')
   assert.deepEqual(h.notices, ['Queue management is unavailable in a subagent viewer'])
+})
+
+test('steers the selected second occurrence once without touching the first or replacing its payload', async () => {
+  const h = harness({
+    items: [
+      item('occ-a', [{ type: 'text', text: 'first queued' }]),
+      item('occ-b', [
+        { type: 'text', text: 'second queued' },
+        { type: 'file', attachment: { attachmentId: 'host-file-b', name: 'report.pdf', bytes: 128 } },
+      ]),
+    ],
+  })
+  assert.deepEqual(h.controller.open(), { opened: true })
+  h.controller.select('occ-b')
+  assert.equal(h.controller.view().running, true)
+  assert.equal(h.controller.view().selected?.textOnly, false, 'an attachment occurrence is steerable even though Edit is not')
+  h.controller.steer()
+  assert.equal(h.controller.view().pending, true)
+  assert.equal(h.controller.view().mode, 'browse', 'Steer has no extra confirmation page')
+  await h.drain()
+  assert.deepEqual(h.writes, [{ sessionId: 'session-a', id: 'occ-b', kind: 'steer' }])
+  assert.equal(Object.hasOwn(h.writes[0]!, 'content'), false, 'Steer moves the occurrence without rewriting its payload')
+  assert.equal(h.controller.view().mode, 'browse')
+  assert.equal(h.controller.view().pending, false)
+  assert.equal(h.controller.view().selectedId, 'occ-b')
+  assert.deepEqual(h.controller.view().rows.map(row => row.id), ['occ-a', 'occ-b'])
+  assert.equal(h.refreshes(), 1)
+})
+
+test('a committed steer refreshes and moves selection to the next row when the steered occurrence leaves the queue', async () => {
+  const h = harness({
+    items: [
+      item('occ-a', [{ type: 'text', text: 'first' }]),
+      item('occ-b', [{ type: 'text', text: 'second' }]),
+      item('occ-c', [{ type: 'text', text: 'third' }]),
+    ],
+  })
+  h.controller.open()
+  h.controller.select('occ-b')
+  const write = h.holdWrites()
+  h.controller.steer()
+  const running = h.drain()
+  await write.started
+  h.setItems([
+    item('occ-a', [{ type: 'text', text: 'first' }]),
+    item('occ-c', [{ type: 'text', text: 'third' }]),
+  ])
+  write.release()
+  await running
+  assert.deepEqual(h.writes, [{ sessionId: 'session-a', id: 'occ-b', kind: 'steer' }])
+  assert.equal(h.controller.view().mode, 'browse')
+  assert.equal(h.controller.view().selectedId, 'occ-c', 'the ordinary Browse policy selects the row now at the same position')
+  assert.equal(h.controller.view().notice, undefined)
+  assert.equal(h.refreshes(), 1)
+})
+
+test('a second queue mutation while steer is pending is refused and only one write is sent', async () => {
+  const h = harness({
+    items: [
+      item('occ-a', [{ type: 'text', text: 'first' }]),
+      item('occ-b', [{ type: 'text', text: 'second' }]),
+    ],
+  })
+  h.controller.open()
+  h.controller.select('occ-b')
+  const write = h.holdWrites()
+  h.controller.steer()
+  h.controller.steer()
+  h.controller.startDelete()
+  assert.equal(h.controller.view().pending, true)
+  assert.equal(h.controller.view().mode, 'browse')
+  assert.equal(h.controller.view().notice?.text, 'A queue write is in progress')
+  write.release()
+  await h.drain()
+  assert.deepEqual(h.writes, [{ sessionId: 'session-a', id: 'occ-b', kind: 'steer' }])
+  assert.equal(h.controller.view().pending, false)
+})
+
+test('idle and unavailable projections refuse steer without a writer call and state why', async () => {
+  const idle = harness({ items: [item('occ-a', [{ type: 'text', text: 'hello' }])], running: false })
+  idle.controller.open()
+  assert.equal(idle.controller.view().running, false)
+  idle.controller.steer()
+  await idle.drain()
+  assert.deepEqual(idle.writes, [])
+  assert.equal(idle.controller.view().mode, 'browse')
+  assert.equal(idle.controller.view().pending, false)
+  assert.equal(idle.controller.view().notice?.text, 'Steering requires a running session')
+
+  const unavailable = harness({ items: [item('occ-a', [{ type: 'text', text: 'hello' }])] })
+  unavailable.controller.open()
+  unavailable.setUnavailable(true)
+  unavailable.controller.steer()
+  await unavailable.drain()
+  assert.deepEqual(unavailable.writes, [])
+  assert.equal(unavailable.controller.view().notice?.text, 'Queue unavailable')
+})
+
+test('unselected, sessionless and vanished targets refuse steer without a writer call', async () => {
+  const unselected = harness({ items: [item('occ-a', [{ type: 'text', text: 'hello' }])] })
+  unselected.controller.open({ initialItemId: 'gone' })
+  unselected.controller.steer()
+  await unselected.drain()
+  assert.deepEqual(unselected.writes, [])
+  assert.equal(unselected.controller.view().notice?.text, 'Select a queued message')
+
+  const sessionless = harness({ sessionId: undefined, items: [item('occ-a', [{ type: 'text', text: 'hello' }])] })
+  sessionless.controller.open()
+  sessionless.controller.steer()
+  await sessionless.drain()
+  assert.deepEqual(sessionless.writes, [])
+  assert.equal(sessionless.controller.view().notice?.text, 'No active session')
+
+  const vanished = harness({ items: [item('occ-a', [{ type: 'text', text: 'hello' }])] })
+  vanished.controller.open()
+  vanished.setItems([])
+  vanished.controller.steer()
+  await vanished.drain()
+  assert.deepEqual(vanished.writes, [])
+  assert.equal(vanished.controller.view().notice?.text, 'This message is no longer queued')
+})
+
+test('a running change, missing occurrence or non-queued placement after writer admission refuses before updateQueue', async () => {
+  for (const change of ['idle', 'missing', 'steering'] as const) {
+    const h = harness({ items: [item('occ-a', [{ type: 'text', text: 'hello' }])] })
+    h.controller.open()
+    const gate = h.holdWriterAdmission()
+    h.controller.steer()
+    const running = h.drain()
+    await gate.entered
+    if (change === 'idle') h.setRunning(false)
+    if (change === 'missing') h.setItems([])
+    if (change === 'steering') h.setItems([item('occ-a', [{ type: 'text', text: 'hello' }], 'steering')])
+    gate.release()
+    await running
+    assert.deepEqual(h.writes, [], `${change}: the post-barrier re-read refuses before updateQueue`)
+    assert.equal(h.controller.view().pending, false)
+    if (change === 'idle') {
+      assert.equal(h.controller.view().notice?.text, 'Steering requires a running session')
+    } else {
+      assert.equal(h.controller.view().notice?.text, 'This message is no longer queued')
+    }
+  }
+})
+
+test('a viewer or session replacement after writer admission fences a steer before any write', async () => {
+  const viewing = harness({ items: [item('occ-a', [{ type: 'text', text: 'hello' }])] })
+  viewing.controller.open()
+  const viewGate = viewing.holdWriterAdmission()
+  viewing.controller.steer()
+  const viewingRun = viewing.drain()
+  await viewGate.entered
+  viewing.setViewing(true)
+  viewGate.release()
+  await viewingRun
+  assert.deepEqual(viewing.writes, [])
+  assert.equal(viewing.controller.view().mode, 'closed')
+
+  const switched = harness({ items: [item('occ-a', [{ type: 'text', text: 'hello' }])] })
+  switched.controller.open()
+  const switchGate = switched.holdWriterAdmission()
+  switched.controller.steer()
+  const switchedRun = switched.drain()
+  await switchGate.entered
+  switched.switchSession('session-b')
+  switchGate.release()
+  await switchedRun
+  assert.deepEqual(switched.writes, [])
+  assert.equal(switched.controller.view().mode, 'closed')
+})
+
+test('a later state change never rewrites a dispatched committed or unknown steer settlement', async () => {
+  const committed = harness({
+    items: [
+      item('occ-a', [{ type: 'text', text: 'first' }]),
+      item('occ-b', [{ type: 'text', text: 'second' }]),
+    ],
+  })
+  committed.setOutcome({ kind: 'committed', value: undefined })
+  committed.controller.open()
+  committed.controller.select('occ-b')
+  const committedWrite = committed.holdWrites()
+  committed.controller.steer()
+  const committedRun = committed.drain()
+  await committedWrite.started
+  committed.setRunning(false)
+  committed.setItems([item('occ-a', [{ type: 'text', text: 'first' }])])
+  committedWrite.release()
+  await committedRun
+  assert.deepEqual(committed.writes, [{ sessionId: 'session-a', id: 'occ-b', kind: 'steer' }])
+  assert.equal(committed.controller.view().notice, undefined, 'the committed write is not reinterpreted from later state')
+  assert.equal(committed.controller.view().selectedId, 'occ-a')
+  assert.equal(committed.refreshes(), 1)
+
+  const unknown = harness({ items: [item('occ-a', [{ type: 'text', text: 'hello' }])] })
+  unknown.setOutcome({ kind: 'indeterminate', error: { code: 'gateway/unknown', message: 'unknown' } })
+  unknown.controller.open()
+  const unknownWrite = unknown.holdWrites()
+  unknown.controller.steer()
+  const unknownRun = unknown.drain()
+  await unknownWrite.started
+  unknown.setRunning(false)
+  unknownWrite.release()
+  await unknownRun
+  assert.deepEqual(unknown.writes, [{ sessionId: 'session-a', id: 'occ-a', kind: 'steer' }])
+  assert.match(unknown.controller.view().notice?.text ?? '', /unknown/u)
+  assert.equal(unknown.refreshes(), 0, 'an unknown steer does not pretend a refresh proves an outcome')
+  assert.equal(unknown.controller.view().pending, false)
+})
+
+test('a non-committed steer settlement preserves the queue and never retries', async () => {
+  const cases = [
+    [{ kind: 'rejected', error: { code: 'session/steer-unavailable', message: 'not running' } }, /Could not steer.*not running/u],
+    [{ kind: 'indeterminate', error: { code: 'gateway/unknown', message: 'unknown' } }, /unknown/u],
+    [{ kind: 'cancelled' }, /cancelled/u],
+  ] as const
+  for (const [outcome, notice] of cases) {
+    const h = harness({ items: [item('occ-a', [{ type: 'text', text: 'hello' }])] })
+    h.setOutcome(outcome)
+    h.controller.open()
+    h.controller.steer()
+    await h.drain()
+    assert.deepEqual(h.writes, [{ sessionId: 'session-a', id: 'occ-a', kind: 'steer' }])
+    assert.equal(h.controller.view().mode, 'browse')
+    assert.equal(h.controller.view().selectedId, 'occ-a')
+    assert.match(h.controller.view().notice?.text ?? '', notice)
+    assert.equal(h.controller.view().pending, false)
+  }
+})
+
+test('an edit target that disappears keeps the local draft and refuses save without writing', async () => {
+  const h = harness({ items: [item('occ-a', [{ type: 'text', text: 'original' }])] })
+  h.controller.open()
+  h.controller.startEdit()
+  h.controller.setDraft('my unsaved edit')
+  h.setItems([item('occ-b', [{ type: 'text', text: 'replacement' }])])
+  h.controller.save()
+  await h.drain()
+  assert.deepEqual(h.writes, [])
+  assert.equal(h.controller.view().mode, 'edit')
+  assert.equal(h.controller.view().draft, 'my unsaved edit')
+  assert.match(h.controller.view().notice?.text ?? '', /no longer queued/u)
+  assert.equal(h.controller.view().selectedId, 'occ-a')
 })

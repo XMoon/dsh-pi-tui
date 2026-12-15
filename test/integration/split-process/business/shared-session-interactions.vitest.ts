@@ -791,7 +791,7 @@ test('settles shared Approval once in both directions and withdraws the losing C
   }
 })
 
-test('edits and removes exact queued occurrences without claiming the cancelled draft or removed message', async () => {
+test('edits, steers and removes exact queued occurrences without claiming the cancelled draft or removed message', async () => {
   const scene = await createSplitProcessScene()
   let primary: unknown
   try {
@@ -801,17 +801,21 @@ test('edits and removes exact queued occurrences without claiming the cancelled 
     const clientB = await scene.startClient({ label: 'mutate-b', ...clientDirectories(scene, 'mutate-b'), sessionId })
     const editOriginal = 'queue-edit-original'
     const removeOriginal = 'queue-remove-original'
+    const steerOriginal = 'queue-steer-original'
     const editReplacement = 'queue-edit-replacement-accepted'
     const cancelledDraft = 'queue-edit-cancelled-draft'
     const queuedEdit = await queueMessage(scene, sessionId, clientB, editOriginal, 'queue edit target')
     const queuedRemove = await queueMessage(scene, sessionId, clientB, removeOriginal, 'queue remove target')
+    const queuedSteer = await queueMessage(scene, sessionId, clientB, steerOriginal, 'queue steer target')
     await waitFrame(clientA, editOriginal, 'A queue edit target')
     await waitFrame(clientA, removeOriginal, 'A queue remove target')
+    await waitFrame(clientA, steerOriginal, 'A queue steer target')
 
     const browseBoundary = scene.sessionEvents(sessionId)?.length ?? 0
     await clientA.submit('/queue')
     await waitFrame(clientA, 'Delete [D]', 'A queue manager')
-    await selectQueueRow(clientA, editOriginal, [editOriginal, removeOriginal], 'select edit target')
+    await waitFrame(clientA, 'Steer [S]', 'A queue manager Steer action')
+    await selectQueueRow(clientA, editOriginal, [editOriginal, removeOriginal, steerOriginal], 'select edit target')
     await clientA.press('Enter')
     await waitFrame(clientA, 'Edit queued message', 'A edit page')
     await replaceEditDraft(clientA, cancelledDraft, 'cancelled edit')
@@ -823,7 +827,7 @@ test('edits and removes exact queued occurrences without claiming the cancelled 
       event.type === 'agent/inbox/spliced' || event.type === 'user/message'),
     'cancelled edit changed the Host queue or claimed a message').toBe(false)
 
-    await selectQueueRow(clientA, editOriginal, [editOriginal, removeOriginal], 'reselect edit target')
+    await selectQueueRow(clientA, editOriginal, [editOriginal, removeOriginal, steerOriginal], 'reselect edit target')
     await clientA.press('Enter')
     await waitFrame(clientA, 'Edit queued message', 'A reopened edit page')
     await replaceEditDraft(clientA, editReplacement, 'saved edit')
@@ -843,9 +847,9 @@ test('edits and removes exact queued occurrences without claiming the cancelled 
       event.type === 'agent/inbox/spliced' && event.data?.target === 'next-step'),
     'queue-page Ctrl+S reached the global steer path').toBe(false)
     await waitFrame(clientA, 'Delete [D]', 'saved edit returned to browse')
-    await expectQueuedProjection(clientB, [editReplacement], [editOriginal], 'B edited queue projection')
+    await expectQueuedProjection(clientB, [editReplacement, removeOriginal, steerOriginal], [editOriginal], 'B edited queue projection')
 
-    await selectQueueRow(clientA, removeOriginal, [editReplacement, removeOriginal], 'select remove target')
+    await selectQueueRow(clientA, removeOriginal, [editReplacement, removeOriginal, steerOriginal], 'select remove target')
     await clientA.press('d')
     await waitFrame(clientA, 'Delete queued message', 'A delete confirmation')
     const removeBoundary = scene.sessionEvents(sessionId)?.length ?? 0
@@ -856,28 +860,64 @@ test('edits and removes exact queued occurrences without claiming the cancelled 
         && (event.data.inserted ?? []).length === 0,
       'official remove splice canceled the exact queued position')
     expect(removed.data?.start, 'remove deleted a different queue position').toBe(queuedRemove.event.data?.start)
-    await expectQueuedProjection(clientB, [editReplacement], [removeOriginal], 'B removed queue projection')
+    await expectQueuedProjection(clientB, [editReplacement, steerOriginal], [removeOriginal, editOriginal], 'B removed queue projection')
+
+    await selectQueueRow(clientA, steerOriginal, [editReplacement, steerOriginal], 'select steer target')
+    await waitFrame(clientA, 'Steer [S]', 'A queue manager Steer action before steering')
+    const steerBoundary = scene.sessionEvents(sessionId)?.length ?? 0
+    await clientA.press('s')
+    const steeredRemoval = await scene.waitForSessionEvent(sessionId, steerBoundary,
+      event => event.type === 'agent/inbox/spliced' && event.data?.target === 'next-turn'
+        && event.data?.removedCount === 1 && (event.data.inserted ?? []).length === 0,
+      'Steer removed the exact occurrence from next-turn')
+    const steeredInsert = await scene.waitForSessionEvent(sessionId, steerBoundary,
+      event => event.type === 'agent/inbox/spliced' && event.data?.target === 'next-step'
+        && (event.data.inserted ?? []).filter((message: Record<string, any>) => message?.id === queuedSteer.item.id).length === 1,
+      'Steer inserted the exact occurrence into next-step')
+    expect(steeredRemoval.data?.removedCount, 'Steer removed more than one queued occurrence').toBe(1)
+    expect(steeredInsert.data?.inserted, 'Steer duplicated the occurrence').toHaveLength(1)
+    const steeredItem = steeredInsert.data?.inserted?.[0] as Record<string, any>
+    expect(steeredItem.id, 'Steer changed the occurrence identity').toBe(queuedSteer.item.id)
+    expect(messageText(steeredItem), 'Steer changed the occurrence payload').toBe(steerOriginal)
+    expect(steeredItem.source, 'Steer changed the occurrence provenance').toEqual(queuedSteer.item.source)
+    await expectQueuedProjection(clientB, [editReplacement], [steerOriginal, removeOriginal, editOriginal], 'B steered queue projection')
+    await waitFrame(clientA, 'Delete [D]', 'A queue manager remains Browse after Steer')
+    expect((await clientA.text()).includes('Delete queued message'), 'Steer opened a delete confirmation page').toBe(false)
     await clientA.press('Esc')
     await waitFrameGone(clientA, 'Delete [D]', 'A queue manager closed')
-    await waitForComposerDraft(clientA, '', 'removed occurrence did not restore a draft')
+    await waitForComposerDraft(clientA, '', 'steered or removed occurrence did not restore a draft')
 
     const beforeRelease = scene.sessionEvents(sessionId) ?? []
     const startsBeforeRelease = beforeRelease.filter(event => event.type === 'turn/start').length
     expect(beforeRelease.some(event => event.type === 'user/message'
-      && (event.data?.id === queuedEdit.item.id || event.data?.id === queuedRemove.item.id)),
+      && (event.data?.id === queuedEdit.item.id || event.data?.id === queuedRemove.item.id
+        || event.data?.id === queuedSteer.item.id)),
     'a queued mutation target was claimed before release').toBe(false)
     const releaseBoundary = beforeRelease.length
     releaseHold(host)
+    const claimedSteer = await waitForUserMessage(scene, sessionId, releaseBoundary,
+      event => event.data?.id === queuedSteer.item.id && userText(event) === steerOriginal,
+      'steered occurrence claimed once in the running Turn')
     const claimedEdit = await waitForUserMessage(scene, sessionId, releaseBoundary,
       event => event.data?.id === queuedEdit.item.id && userText(event) === editReplacement,
       'edited occurrence claimed once with its replacement text')
-    await waitForTurnEnd(scene, sessionId, releaseBoundary,
-      claimedTurn(scene.sessionEvents(sessionId) ?? [], claimedEdit, 'edited occurrence claim').turn,
-      'edited occurrence Turn end')
-    await waitForAnswer(scene, sessionId, releaseBoundary, 'long-turn answer 2', 'edited occurrence answer')
-    await waitFrame(clientA, 'long-turn answer 2', 'A painted edited settlement')
-    await waitFrame(clientB, 'long-turn answer 2', 'B painted edited settlement')
+    const claimEvents = scene.sessionEvents(sessionId) ?? []
+    const steerClaim = claimedTurn(claimEvents, claimedSteer, 'steered occurrence claim')
+    const editClaim = claimedTurn(claimEvents, claimedEdit, 'edited occurrence claim')
+    expect(editClaim.turn, 'the next-turn edited occurrence did not start a later Turn').toBe(steerClaim.turn + 1)
+    const steerClaimIndex = durableEventIndex(claimEvents, claimedSteer, 'steered occurrence claim')
+    const editClaimIndex = durableEventIndex(claimEvents, claimedEdit, 'edited occurrence claim')
+    expect(steerClaimIndex, 'the steered occurrence was not claimed before the next-turn occurrence').toBeLessThan(editClaimIndex)
+    await waitForTurnEnd(scene, sessionId, releaseBoundary, steerClaim.turn, 'steered occurrence Turn end')
+    await waitForTurnEnd(scene, sessionId, releaseBoundary, editClaim.turn, 'edited occurrence Turn end')
+    const steeredAnswer = await waitForAnswer(scene, sessionId, steerClaimIndex, 'long-turn answer 2', 'steered occurrence answer')
+    const editedAnswer = await waitForAnswer(scene, sessionId, editClaimIndex, 'long-turn answer 3', 'edited occurrence answer')
     const finalEvents = scene.sessionEvents(sessionId) ?? []
+    expect(durableEventIndex(finalEvents, steeredAnswer, 'steered answer'), 'steered answer was not in its Turn')
+      .toBeLessThan(editClaimIndex)
+    await waitFrame(clientA, assistantText(editedAnswer), 'A painted edited settlement')
+    await waitFrame(clientB, assistantText(editedAnswer), 'B painted edited settlement')
+    expectOneUser(finalEvents, queuedSteer.item.id, steerOriginal, queuedSteer.item.source, 'steered occurrence')
     expectOneUser(finalEvents, queuedEdit.item.id, editReplacement, queuedEdit.item.source, 'edited occurrence')
     expect(finalEvents.some(event => event.type === 'user/message' && event.data?.id === queuedRemove.item.id),
       'removed occurrence was claimed').toBe(false)
@@ -899,6 +939,6 @@ test('edits and removes exact queued occurrences without claiming the cancelled 
     primary = error
     throw error
   } finally {
-    await disposeScene(scene, primary, 'queue edit/remove/cancel')
+    await disposeScene(scene, primary, 'queue edit/remove/steer/cancel')
   }
 })

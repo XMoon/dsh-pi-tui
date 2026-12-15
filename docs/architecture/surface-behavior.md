@@ -177,15 +177,18 @@ detach block.
   source and no automatic wake — the park ends when the user sends a real
   prompt.
 - `Alt+Up` is recall-all and `Ctrl+S` is a FIFO steer-all. They remain bulk
-  affordances; per-occurrence STEER is still not offered. Per-occurrence
-  **edit/remove** is owned by the ONE Queue manager controller
-  (`src/app/queue/manager.ts`), reached from three equivalent entries:
-  `/queue`, the `app.queue.open` action (default `Alt+I`) and the Dock Queue
-  header/row pointer entry. The PiTui entry is the 88-column Wide Overlay
-  (`browse → edit | confirm-delete`, ONE component); TSP renders the SAME
-  controller as native `picker`/`overlay`/`editor`/`button` sheets. A client-local
-  `sending…` echo, a `steering` occurrence and a `context` occurrence are never
-  addressable; only an authoritative `placement: 'queued'` occurrence is.
+  affordances; the Queue manager additionally offers per-occurrence **Steer**
+  (`Steer [S]` in PiTui Browse and the equivalent native TSP action) on the
+  selected authoritative `queued` occurrence while the Host snapshot proves the
+  Session is `running`. Per-occurrence **edit/remove/steer** is owned by the ONE
+  Queue manager controller (`src/app/queue/manager.ts`), reached from three
+  equivalent entries: `/queue`, the `app.queue.open` action (default `Alt+I`)
+  and the Dock Queue header/row pointer entry. The PiTui entry is the 88-column
+  Wide Overlay (`browse → edit | confirm-delete`, ONE component); TSP renders the
+  SAME controller as native `picker`/`overlay`/`editor`/`button` sheets. A
+  client-local `sending…` echo, a `steering` occurrence and a `context`
+  occurrence are never addressable; only an authoritative
+  `placement: 'queued'` occurrence is.
 - Editing is admitted by the occurrence's RAW content: every block must be text
   (the display summary is never the classifier). The editor holds the official
   `textOf()` projection (text blocks joined with `''`) and writes one
@@ -193,10 +196,18 @@ detach block.
   non-whitespace result is required and a cross-client change detected before
   the write is refused rather than overwritten. Removing any queued occurrence
   is one `updateQueue(id, {kind: 'remove'})` after explicit confirmation and is
-  never restored to the composer. Every write captures the exact Session owner
-  and occurrence id synchronously, enters the existing `withWriter` admission,
-  and settles with the existing `WriteOutcome` vocabulary; `indeterminate`
-  never retries automatically. The Dock itself never edits or deletes: it only
+  never restored to the composer. Steering the selected queued occurrence is one
+  `updateQueue(id, {kind: 'steer'})` with no extra confirmation, moving the whole
+  occurrence (attachments included) without changing its payload; it writes
+  nothing and reports a clear refusal when idle, unavailable, unselected,
+  non-queued or pending. Every write captures the exact Session owner and
+  occurrence id synchronously and re-reads the same subject/scope/occurrence
+  immediately after `withWriter` admission before settling with the existing
+  `WriteOutcome` vocabulary; Steer additionally re-reads the authoritative
+  running state there because it requires a running Session. `indeterminate`
+  never retries automatically. A committed write refreshes the authoritative
+  projection and uses the ordinary Browse selection fallback if the occurrence
+  leaves the queue. The Dock itself never edits, steers or deletes: it only
   opens the manager (`Manage` and one clickable row per message).
 - Mouse: PiTui enables application mouse reporting on the fullscreen alt screen
   alone, so the Dock pointer entry is fullscreen-only; the regular main screen
