@@ -24,7 +24,6 @@ import {
   Box,
   Container,
   Markdown,
-  ProcessTerminal,
   ScrollView,
   SettingsList,
   Text,
@@ -32038,6 +32037,7 @@ export class TuiApp {
 
 // Style helpers from the terminal theme runtime's token functions.
 import { imageIdentityText, toolRowImageBlocks, toolRowProjectsImages } from './tui/tsp/transcript-view.ts'
+import { HostProcessTerminal } from './tui/terminal/process-terminal.ts'
 import { color } from './tui/theme/runtime.ts'
 
 /**
@@ -32052,7 +32052,7 @@ import { color } from './tui/theme/runtime.ts'
  * (a direct `new TuiApp(...)` keeps them off for deterministic headless tests).
  */
 export function createProcessTui(events: TuiAppEvents, options: TuiAppOptions = {}): TuiApp {
-  return new TuiApp(new ProcessTerminal(), events, {
+  return new TuiApp(new HostProcessTerminal(), events, {
     ...options,
     ternTerminal: options.ternTerminal ?? isTernTerminal(),
   })
