@@ -4,11 +4,12 @@
  * `RemoteHistoryOpenScope`, and the real `HistoryPanel` maps its committed
  * views into the editor-seat presentation. These cases pin the Remote page/body
  * chain (first page plus More append, exact-body readiness, action admission,
- * Retry, Directory availability and async repaint); the PiTui-only pointer
- * contract is the same one the Direct panel suite pins.
+ * Retry, Directory availability and async repaint); mounted pointer behavior is
+ * owned by the History seat mouse suite.
  *
- * Evidence level: L3 Remote panel composition over the real seat owner, not a
- * real Host/Gateway wire (that stays with the Host and packed lanes).
+ * Evidence boundary: headless Remote panel composition over the real seat
+ * owner, not a real Host/Gateway wire (that stays with the Host and packed
+ * lanes).
  * @module @xmoon76/dsh-pi-tui/history-panel-remote.vitest
  */
 
@@ -284,7 +285,6 @@ function makeHarness(options: HarnessOptions): Harness {
   harness.panel = new HistoryPanel({
     remote: seat,
     defaultScope: options.defaultScope,
-    cwd: '/client/cwd',
     ...(options.sessionId === undefined ? {} : { sessionId: options.sessionId }),
     geometry: geometry(options.columns ?? 120, options.rows ?? 40),
     pointerEnabled: options.pointerEnabled ?? (() => false),
@@ -999,25 +999,6 @@ test('a failed exact-text read keeps the bounded preview and offers Retry', asyn
   panel.handleInput('\x1bc')
   assert.deepEqual(harness.copied, [exactText])
 })
-
-// ── construction invariant ──────────────────────────────────────────────────
-
-test('the panel requires exactly one of a Direct source and a Remote seat', () => {
-  assert.throws(() => new HistoryPanel({
-    cwd: '/work/a',
-    onAccept: () => {},
-    onClose: () => {},
-  }), /exactly one of source\/remote/u)
-  const harness = makeHarness({ items: [], defaultScope: 'all' })
-  assert.throws(() => new HistoryPanel({
-    remote: harness.seat,
-    source: { search: async () => ({ results: [], exhausted: true }) },
-    cwd: '/work/a',
-    onAccept: () => {},
-    onClose: () => {},
-  }), /exactly one of source\/remote/u)
-})
-
 
 test('a first cold partial paints progress, keeps the selected body and clears on ready', async () => {
   const harness = makeHarness({

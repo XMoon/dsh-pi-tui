@@ -34,6 +34,9 @@ import { createAppLifecycleGuard } from '../support/app-lifecycle-guard.ts'
 import { afterEach, test } from 'vitest'
 import { visibleWidth } from '@xmoon76/pi-tui'
 import { TuiApp, type TuiAppOptions } from '../../src/tui-app.ts'
+import type { RemoteHistoryOpenScope } from '../../src/client/history/remote-scope.ts'
+import { createRemoteHistorySeat } from '../../src/runtime/history-search-seat.ts'
+import type { HistorySearchReadPort } from '../../src/runtime/history-search-read-port.ts'
 import { createInputMemoryRecall } from '../../src/client/history/memory-recall.ts'
 import { EditorRegistry } from '../../src/extension/internal/editor-registry.ts'
 import { HistoryPanel } from '../../src/tui/panels/history-panel.ts'
@@ -950,13 +953,29 @@ test('shell mode and a non-last visual line fail the admission closed', async ()
 
 test('owner displacement retires Quick before History, Settings, managed overlays and plugin editors', async () => {
   const editorRegistry = new EditorRegistry()
+  const historyRead: HistorySearchReadPort = {
+    search: async () => ({ kind: 'ready', generation: 'gen-1', items: [], nextCursor: null }),
+    readText: async () => ({ kind: 'unavailable', reason: 'not-found' }),
+    readSessionRecall: async (request) => ({ kind: 'ready', sessionId: request.sessionId, items: [] }),
+  }
+  const isCurrent = (): boolean => true
   const h = await startQuick({
     roster: [job('j1', 'build', 'running')],
     appOptions: {
       editorRegistry,
-      historySearchSource: { search: async () => ({ results: [], exhausted: true }) },
-      historySearchCwd: () => '/workspace',
-      captureHistoryScope: () => ({ sessionId: 'sess-main', isCurrent: () => true }),
+      historySearchRead: historyRead,
+      historySearchDiag: createDiag({ filePath: undefined, stderrLevel: 'off' }),
+      historySeatFactory: createRemoteHistorySeat,
+      captureHistoryScope: () => {
+        const remote: RemoteHistoryOpenScope = {
+          initialScope: 'session',
+          directory: () => ({ available: false, reason: 'directory-unavailable' }),
+          isCurrent,
+          subscribe: () => () => {},
+          dispose: () => {},
+        }
+        return { sessionId: 'sess-main', isCurrent, remote }
+      },
     },
   })
   await h.vt.waitForRender()

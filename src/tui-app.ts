@@ -303,7 +303,6 @@ import { authorizeSvg, svgDetailRows } from './domain/visual/svg.ts'
 import type { SvgRasterLoader } from './client/media/svg/raster-loader.ts'
 import { longMessageDisclosureWindow } from './tui/transcript/long-message-disclosure.ts'
 import { HistoryPanel } from './tui/panels/history-panel.ts'
-import type { HistorySearchSource } from './client/history/search.ts'
 import type { Diag } from './runtime/process/diagnostics.ts'
 import type { InputMemoryRecall } from './client/history/memory-recall.ts'
 import { QuestionFlow, QuestionFrame, type QuestionFlowDraft } from './tui/interaction/question.ts'
@@ -2460,7 +2459,7 @@ function pendingTailRowKey(item: PendingTailRow): string {
 export interface HistoryOpenScope {
   readonly sessionId: string | undefined
   readonly isCurrent: () => boolean
-  /** The Remote-only capture (absent on Direct, which keeps its file cwd). */
+  /** The official Host scope face captured for the Remote History seat. */
   readonly remote?: import('./client/history/remote-scope.ts').RemoteHistoryOpenScope
 }
 
@@ -2767,16 +2766,10 @@ export interface TuiAppOptions {
    * cannot be rewritten or consumed by a capture. Optional.
    */
   unstableFailSafeRelease?: () => void
-  /**
-   * Ctrl+R input-history search: the optional narrow local search source seam
-   * consumed by isolated surface tests. Production supplies the Host
-   * accepted-history read (`historySearchRead`) instead; the host owns the
-   * open/close/refresh/scope/accept lifecycle.
-   */
-  historySearchSource?: import('./client/history/search.ts').HistorySearchSource
   /** The private Host accepted-history read.
    *  Kept opaque in the public options surface: the concrete port and its
-   *  private wire contract must not enter the published declaration graph. */
+   *  private wire contract must not enter the published declaration graph.
+   *  Absent (no official Remote seat capability), Ctrl+R is a refused no-op. */
   historySearchRead?: unknown
   /** The composition diagnostics channel for the Remote seat's detached reads. */
   historySearchDiag?: Diag
@@ -2791,19 +2784,13 @@ export interface TuiAppOptions {
    */
   inputRecall?: InputMemoryRecall
   /**
-   * The live working directory the `current` scope resolves against (the
-   * runner forwards the session cwd). Fallback: `workspaceRoot`; absent
-   * cwd keeps the search scoped to the session root.
-   */
-  historySearchCwd?: () => string
-  /**
    * Phase 3B / B3-B: the ONE History currentness bridge. Called exactly once per
-   * Ctrl+R open; the returned pair pins the Session owner + generation captured
-   * at that instant. The panel's search filters by `sessionId` and every acting
-   * entry (accept, copy, async commit, seat revalidation) re-reads `isCurrent`,
-   * so a same-id reopen, an A→B→A switch or a same-owner generation bump all
-   * refuse stale History work. Absent, Ctrl+R never opens the seat (no string-
-   * identity fallback exists).
+   * Ctrl+R open; the returned pair pins the Session owner + generation and the
+   * official Remote scope face captured at that instant. Every acting entry
+   * re-reads `isCurrent`, so a same-id reopen, an A→B→A switch, a same-owner
+   * generation bump or a dead Remote scope all refuse stale History work.
+   * Absent (or without its Remote capture), Ctrl+R never opens the seat (no
+   * string-identity fallback and no second local search source exist).
    */
   captureHistoryScope?: () => HistoryOpenScope
 }
@@ -4487,17 +4474,9 @@ export class TuiApp {
     preempted: boolean
     close(): void
   } | undefined
-  /** The optional narrow local Ctrl+R search source (isolated surface tests);
-   *  production uses the Host accepted-history read instead. */
-  private readonly historySearchSource: HistorySearchSource | undefined
   private readonly historySearchRead: unknown
   private readonly historySearchDiag: Diag | undefined
   private readonly historySeatFactory: unknown
-  /** The live working directory for the panel's `current` scope — a GETTER
-   * (the runner's `sessionCwd()`), never a snapshot: a session switch moves
-   * the whole surface's cwd with the new session header, so the panel must
-   * resolve the cwd at OPEN time, not at construction time. */
-  private readonly historySearchCwd: (() => string) | undefined
   /** Phase 3B / B3-B: the ONE History currentness bridge — the same closure the
    *  runner injected, invoked once per Ctrl+R open (never a stored scope). */
   private readonly captureHistoryScope: (() => HistoryOpenScope) | undefined
@@ -5865,7 +5844,6 @@ export class TuiApp {
     }
     this.imageTheme = options.imageTheme
     this.svgRasterLoader = options.svgRasterLoader
-    this.historySearchSource = options.historySearchSource
     // The injected process memory is the ONE recall authority: this renderer
     // owns only the disposable editor mirror, so a same-PID HMR replacement
     // re-projects the SAME store through the new editor stack.
@@ -5874,11 +5852,8 @@ export class TuiApp {
       // First projection happens before any deliverable input can arrive.
       this.restoreEditorRecall(false)
     }
-    // Keep the GETTER: the cwd must be resolved at panel-open time (a
-    // session switch changes `sessionCwd()` — see the field doc).
-    this.historySearchCwd = options.historySearchCwd
-    // Same for the session identity: a session switch must make the next
-    // history search the NEW session (see the field doc).
+    // The currentness capture is resolved at panel-open time: a session switch
+    // must make the next history search the NEW session/Remote scope.
     this.captureHistoryScope = options.captureHistoryScope
     this.historySearchRead = options.historySearchRead
     this.historySearchDiag = options.historySearchDiag
@@ -8588,8 +8563,7 @@ export class TuiApp {
         // remainder; a guard no-op stays host-owned). The continuable
         // subagent viewer keeps its OWN live editor — the chord is a
         // no-op there (never the child draft, never the parent draft).
-        if ((this.historySearchSource === undefined && this.historySearchRead === undefined)
-          || this.viewerMode !== undefined) return true
+        if (this.historySearchRead === undefined || this.viewerMode !== undefined) return true
         this.openHistorySearch()
         return true
       },
@@ -10012,8 +9986,8 @@ export class TuiApp {
    * Ctrl+R input-history search: replace the EDITOR SEAT with the History
    * tenant. The Transcript keeps rendering above it, the ordinary footer keeps
    * rendering below it and no overlay/screen is created. The host owns only
-   * the tenant lease; the panel owns the query/scope/results/Preview state and
-   * the injected Host or local search source owns the reads.
+   * the tenant lease; the panel consumes the ONE official Remote accepted-
+   * history seat created from the Host read and the captured scope face.
    *
    * A second Ctrl+R while the panel is up is a no-op, and a live blocking owner
    * (Question / Approval / Save Location) makes the request a SILENT REFUSE —
@@ -10022,15 +9996,20 @@ export class TuiApp {
    */
   openHistorySearch(): void {
     if (this.historyPanel !== undefined) return
-    if (this.historySearchSource === undefined && this.historySearchRead === undefined) return
-    if (this.historySearchRead !== undefined && this.historySearchDiag === undefined) return
+    if (this.historySearchRead === undefined) return
+    if (this.historySearchDiag === undefined) return
     if (this.disposed) return
     const captureHistoryScope = this.captureHistoryScope
     if (captureHistoryScope === undefined) return
-    const source = this.historySearchSource
     const read = this.historySearchRead
     const diag = this.historySearchDiag
-    const cwd = this.historySearchCwd?.() ?? this.status.cwd
+    const factory = this.historySeatFactory as ((options: {
+      read: unknown
+      diag: unknown
+      sessionId: string | undefined
+      scope: NonNullable<HistoryOpenScope['remote']>
+      onRetire: () => void
+    }) => { close(options?: { readonly preserveScope?: boolean }): void }) | undefined
     let captured: ReturnType<typeof captureHistoryScope> | undefined
     let panel: HistoryPanel | undefined
     let lease: { close(): void } | undefined
@@ -10044,41 +10023,31 @@ export class TuiApp {
       && !this.disposed
       && captured !== undefined
       && captured.isCurrent()
-      && (captured.remote?.isCurrent() ?? true)
+      && captured.remote !== undefined
+      && captured.remote.isCurrent()
     lease = this.tryOpenOptionalSeatTenant(() => {
       captured = captureHistoryScope()
       const remote = captured.remote
       const sessionId = captured.sessionId
-      if (remote !== undefined) {
-        const factory = this.historySeatFactory as ((options: {
-          read: unknown
-          diag: unknown
-          sessionId: string | undefined
-          scope: NonNullable<HistoryOpenScope['remote']>
-          onRetire: () => void
-        }) => { close(options?: { readonly preserveScope?: boolean }): void }) | undefined
-        if (read === undefined || diag === undefined || factory === undefined || source !== undefined) {
-          // A Remote capture with an incomplete Remote capability is a
-          // composition bug: refuse the tenant instead of fabricating an
-          // undefined optional-seat factory success.
-          remote.dispose()
-          throw new Error('Remote History composition is incomplete')
-        }
-        seat = factory({
-          read,
-          diag,
-          sessionId,
-          scope: remote,
-          onRetire: () => {
-            if (createdPanel !== undefined && this.historyPanel === createdPanel) lease?.close()
-          },
-        })
+      if (remote === undefined || factory === undefined) {
+        // A Remote History capability without its captured Host scope or
+        // seat factory is a composition bug: refuse the tenant instead of
+        // fabricating an undefined optional-seat factory success.
+        remote?.dispose()
+        throw new Error('Remote History composition is incomplete')
       }
+      seat = factory({
+        read,
+        diag,
+        sessionId,
+        scope: remote,
+        onRetire: () => {
+          if (createdPanel !== undefined && this.historyPanel === createdPanel) lease?.close()
+        },
+      })
       const created = new HistoryPanel({
-        ...(source === undefined ? {} : { source }),
-        ...(seat === undefined ? {} : { remote: seat as never }),
-        ...(remote === undefined ? {} : { defaultScope: remote.initialScope }),
-        cwd,
+        remote: seat as never,
+        defaultScope: remote.initialScope,
         sessionId,
         geometry: {
           columns: () => this.terminal.columns,
@@ -10094,16 +10063,16 @@ export class TuiApp {
         onCopy: (text) => this.copyHistorySelection(created, text),
         onAccept: (selection) => {
           const scope = captured
-          if (scope === undefined) return
+          const remote = scope?.remote
+          const activeSeat = seat
+          if (scope === undefined || remote === undefined || activeSeat === undefined) return
           const historyLease = lease
           try {
-            if (scope.remote !== undefined) {
-              // Close the seat but KEEP the exact Host scope through the close;
-              // the lease close below only clears the optional-seat record.
-              seat?.close({ preserveScope: true })
-            }
+            // Close the seat but KEEP the exact Host scope through the close;
+            // the lease close below only clears the optional-seat record.
+            activeSeat.close({ preserveScope: true })
             historyLease?.close()
-            if (scope.remote !== undefined && !scope.remote.isCurrent()) return
+            if (!remote.isCurrent()) return
             if (!scope.isCurrent()) return
             // A new optional tenant, a Question/Approval/Save blocker or a
             // focused capturing overlay that took the seat during the close is
@@ -10115,7 +10084,7 @@ export class TuiApp {
             // focuses the CURRENT winner.
             this.setEditorText(selection.content)
           } finally {
-            scope.remote?.dispose()
+            remote.dispose()
           }
         },
         onClose: () => lease?.close(),

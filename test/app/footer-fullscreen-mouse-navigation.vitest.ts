@@ -264,7 +264,6 @@ async function startHarness(options: {
     workspaceRoot: '/tmp',
     iconStyle: 'emoji',
     displayState: { preset: 'full' },
-    historySearchSource: { search: () => Promise.reject(new Error('not exercised')) },
     readImage: () => Promise.reject(new Error('not exercised')),
     imageScope: () => undefined,
     present: { call: () => undefined, result: () => undefined },

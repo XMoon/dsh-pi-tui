@@ -11,6 +11,10 @@ import { createAppLifecycleGuard } from '../support/app-lifecycle-guard.ts'
 import { afterEach, test } from 'vitest'
 import { EditorRegistry } from '../../src/extension/internal/editor-registry.ts'
 import { TuiApp } from '../../src/tui-app.ts'
+import type { RemoteHistoryOpenScope } from '../../src/client/history/remote-scope.ts'
+import { createRemoteHistorySeat } from '../../src/runtime/history-search-seat.ts'
+import type { HistorySearchReadPort } from '../../src/runtime/history-search-read-port.ts'
+import type { Diag } from '../../src/runtime/process/diagnostics.ts'
 import type { SaveLocationDeps } from '../../src/tui/interaction/save-location.ts'
 import { parseUserKeybindings } from '../../src/tui/keybindings/config.ts'
 import { HostKeybindingManager } from '../../src/tui/keybindings/manager.ts'
@@ -653,15 +657,27 @@ test('app.input.submit remap does NOT leak into question free-text Inputs (X037)
 
 test('app.input.submit remap does NOT leak into the history search Input (X037)', async () => {
   const vt = new VirtualTerminal(80, 24)
+  const read: HistorySearchReadPort = {
+    search: async () => ({ kind: 'ready', generation: 'gen-1', items: [], nextCursor: null }),
+    readText: async () => ({ kind: 'unavailable', reason: 'not-found' }),
+    readSessionRecall: async (request) => ({ kind: 'ready', sessionId: request.sessionId, items: [] }),
+  }
+  const diag: Diag = { debug: () => {}, info: () => {}, warn: () => {}, error: () => {}, dispose: () => {} }
+  const isCurrent = (): boolean => true
   const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, {
-    // Ctrl+R opens the seat; a source must be wired for it to open at all.
-    historySearchSource: {
-      search: async () => ({
-        results: [{ id: 'a', content: 'alpha', cwd: '/work/a', ts: 1, sourceFile: '/h.jsonl', sourceByteOffset: 1 }],
-        exhausted: true,
-      }),
+    historySearchRead: read,
+    historySearchDiag: diag,
+    historySeatFactory: createRemoteHistorySeat,
+    captureHistoryScope: () => {
+      const remote: RemoteHistoryOpenScope = {
+        initialScope: 'all',
+        directory: () => ({ available: false, reason: 'directory-unavailable' }),
+        isCurrent,
+        subscribe: () => () => {},
+        dispose: () => {},
+      }
+      return { sessionId: undefined, isCurrent, remote }
     },
-    captureHistoryScope: () => ({ sessionId: undefined, isCurrent: () => true }),
   })
   app.start()
   startedApps.add(app)

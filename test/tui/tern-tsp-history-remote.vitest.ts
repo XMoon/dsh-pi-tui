@@ -210,7 +210,6 @@ interface SeatHarness {
   readonly reveals: string[]
   readonly scrolls: Array<{ readonly id: string; readonly to: string }>
   renders(): number
-  sourceCalls(): number
 }
 
 function makeSeat(t: TestContext, options: SeatOptions = {}): SeatHarness {
@@ -222,8 +221,6 @@ function makeSeat(t: TestContext, options: SeatOptions = {}): SeatHarness {
   const reveals: string[] = []
   const scrolls: Array<{ readonly id: string; readonly to: string }> = []
   let renders = 0
-  let sourceCalls = 0
-  const cwd = '/client/cwd'
   const diag = {
     debug(): void {},
     info(): void {},
@@ -243,15 +240,6 @@ function makeSeat(t: TestContext, options: SeatOptions = {}): SeatHarness {
     reportFatal: (error) => { throw error },
     reportSecondaryFailure: () => {},
   }, {
-    // The Remote path must never read the Direct file source; a call here is a
-    // routing regression, not an empty-history fallback.
-    source: {
-      search: () => {
-        sourceCalls += 1
-        return Promise.reject(new Error('the Direct file source must not be read on a Remote open'))
-      },
-    },
-    cwd: () => cwd,
     captureScope: () => {
       const scope = createScope(sessionId, options.directory)
       scopes.push(scope)
@@ -276,7 +264,6 @@ function makeSeat(t: TestContext, options: SeatOptions = {}): SeatHarness {
     reveals,
     scrolls,
     renders: () => renders,
-    sourceCalls: () => sourceCalls,
   }
 }
 
@@ -418,11 +405,10 @@ test('a Remote open creates ONE shared owner, reads the Session default and comm
   )
   assert.equal(h.scopes.length, 1, 'exactly one per-open Host capture')
   assert.equal(h.scope().subscribeCount(), 1, 'the shared owner subscribes to that capture once')
-  assert.equal(h.sourceCalls(), 0, 'the Direct file source is never read on Remote')
 
   const opening = h.seat.renderState()
-  assert.equal(opening?.remote, true)
-  assert.equal(opening?.status, 'searching')
+  assert.ok(opening, 'the card is painted while the first round is in flight')
+  assert.equal(opening.status, 'searching')
   assert.equal(roleNode(h.seat, HISTORY_SEARCH_ROLES.more), undefined, 'a searching page paints no More')
   assert.equal(roleNode(h.seat, HISTORY_SEARCH_ROLES.retry), undefined, 'a searching page paints no Retry')
 
@@ -437,7 +423,6 @@ test('a Remote open creates ONE shared owner, reads the Session default and comm
   assert.equal(ready?.retryEnabled, false)
   await waitUntil('the first selected body read', () => h.port.pendingReads() === 1)
   assert.equal(h.port.lastReadRequest().messageId, 'm0', 'the selected row body loads lazily')
-  assert.equal(h.sourceCalls(), 0)
 })
 
 
@@ -828,7 +813,6 @@ test('closing or losing the captured Host scope disposes the shared owner and co
   assert.equal(h.seat.renderState(), undefined)
   assert.deepEqual(h.copies, [])
   assert.deepEqual(h.restored, [])
-  assert.equal(h.sourceCalls(), 0)
 })
 
 

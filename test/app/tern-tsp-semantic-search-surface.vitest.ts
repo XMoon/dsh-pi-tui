@@ -299,7 +299,6 @@ async function mountSurface(t: TestContext, options: {
     workspaceRoot: '/tmp',
     iconStyle: 'emoji',
     displayState: { preset: options.preset ?? 'full' },
-    historySearchSource: { search: () => Promise.reject(new Error('not exercised')) },
     readImage: () => Promise.reject(new Error('not exercised')),
     imageScope: () => undefined,
     present: { call: () => undefined, result: () => undefined },

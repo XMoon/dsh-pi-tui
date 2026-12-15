@@ -16,8 +16,9 @@
  *
  * Substitutes (deliberately minimal, bottom-of-stack IO only): the opaque
  * `owners` mapping, the `retirement` port and the `lifecycle` open/fork, plus
- * the static in-memory `HistorySearchSource` rows. There is deliberately NO DSH
- * Host/wire here — History writes nothing Host-side.
+ * a structural scripted `HistorySearchReadPort` feeding the official
+ * `createRemoteHistorySeat`. There is deliberately NO DSH Host/wire here —
+ * History writes nothing Host-side.
  *
  * Owner publication itself is NEVER faked: `core.setCurrentOwner` runs inside
  * the real `runOrdinaryCommit` / `runForkCommit` / `runFirstSessionCommit` via
@@ -27,6 +28,7 @@
 
 import assert from 'node:assert/strict'
 import { createAppLifecycleGuard } from '../support/app-lifecycle-guard.ts'
+import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { afterEach, test, vi } from 'vitest'
 import { EditorRegistry } from '../../src/extension/internal/editor-registry.ts'
@@ -48,7 +50,14 @@ import type { SessionOwnerRef } from '../../src/app/session/subject.ts'
 import type { SessionOwnerRetirement } from '../../src/app/session/owner-access.ts'
 import type { Diag } from '../../src/runtime/process/diagnostics.ts'
 import type { OwnedTaskOptions } from '../../src/runtime/process/tasks.ts'
-import { HISTORY_SEARCH_DEBOUNCE_MS, type HistorySearchPage, type HistorySearchRequest, type HistorySearchSource } from '../../src/client/history/search.ts'
+import type { RemoteHistoryOpenScope } from '../../src/client/history/remote-scope.ts'
+import { createRemoteHistorySeat, type RemoteHistorySeatOptions } from '../../src/runtime/history-search-seat.ts'
+import type { HistorySearchReadPort } from '../../src/runtime/history-search-read-port.ts'
+import type {
+  HistorySearchItem,
+  HistorySearchRequest,
+  HistorySearchResponse,
+} from '../../src/runtime/history-search-dto.ts'
 import { HistoryPanel } from '../../src/tui/panels/history-panel.ts'
 import type { SaveLocationDeps, SaveLocationResult } from '../../src/tui/interaction/save-location.ts'
 import { TuiApp, type HistoryOpenScope, type OwnedRunner } from '../../src/tui-app.ts'
@@ -74,6 +83,17 @@ const panelVisible = (vt: VirtualTerminal): boolean =>
 
 async function waitFor(probe: () => boolean, maxMs = 2000): Promise<void> {
   await vi.waitFor(() => assert.ok(probe(), 'expected History state'), { timeout: maxMs })
+}
+
+/** The selected row is painted AND its exact Remote body is verified (the
+ *  Preview notice is gone and the exact-body actions are offered). */
+async function waitForHistory(vt: VirtualTerminal, content: string): Promise<void> {
+  await waitFor(() => {
+    const viewport = strip(vt.getViewport())
+    return viewport.includes(content)
+      && viewport.includes('Enter use')
+      && !viewport.includes('Loading full text…')
+  })
 }
 
 // ---------------------------------------------------------------------------
@@ -115,59 +135,132 @@ function probeHistoryPanelDispose(life: TestLifecycle): HistoryDisposeProbe {
 }
 
 // ---------------------------------------------------------------------------
-// History search sources (the bottom-of-stack IO substitute only).
+// Remote History IO substitutes (the official seat over scripted reads only).
 // ---------------------------------------------------------------------------
 
 interface StaticRow { readonly content: string; readonly ts: number }
 
-/** A deterministic in-memory source that filters like the real one (substring). */
-function filterSource(rows: readonly StaticRow[]): HistorySearchSource {
+const REMOTE_HISTORY_DEBOUNCE_MS = 5
+
+function contentSha256(text: string): string {
+  return createHash('sha256').update(text, 'utf8').digest('hex')
+}
+
+function historySearchItem(row: StaticRow, index: number): HistorySearchItem {
   return {
-    search: async (request: HistorySearchRequest): Promise<HistorySearchPage> => ({
-      results: rows
-        .map((row, index) => ({ row, index }))
-        .filter(({ row }) => request.query === '' || row.content.includes(request.query))
-        .map(({ row, index }) => ({
-          id: `row-${index}`,
-          content: row.content,
-          cwd: '/work/a',
-          ts: row.ts,
-          sourceFile: '/h.jsonl',
-          sourceByteOffset: index + 1,
-        })),
-      exhausted: true,
-    }),
+    sessionId: 'session-history',
+    messageId: `message-${String(index)}`,
+    firstEventSeq: index + 1,
+    acceptedAt: row.ts,
+    effectiveCwd: '/work/a',
+    preview: row.content,
+    contentLength: row.content.length,
+    contentSha256: contentSha256(row.content),
+    hasNonText: false,
   }
 }
 
-interface DeferredSearchSource {
-  readonly source: HistorySearchSource
+/** The real seat factory with a deterministic short debounce for these cases. */
+function createHistorySeat(options: RemoteHistorySeatOptions): ReturnType<typeof createRemoteHistorySeat> {
+  return createRemoteHistorySeat({ ...options, debounceMs: REMOTE_HISTORY_DEBOUNCE_MS })
+}
+
+/** A structural Remote scope derived from a real captured authority predicate. */
+function createHistoryScope(
+  sessionId: string | undefined,
+  isCurrent: () => boolean,
+): RemoteHistoryOpenScope {
+  let disposed = false
+  const listeners = new Set<() => void>()
+  return {
+    initialScope: sessionId === undefined ? 'all' : 'session',
+    directory: () => ({ available: false, reason: 'directory-unavailable' }),
+    isCurrent: () => !disposed && isCurrent(),
+    subscribe: (listener) => {
+      listeners.add(listener)
+      return () => { listeners.delete(listener) }
+    },
+    dispose: () => {
+      disposed = true
+      listeners.clear()
+    },
+  }
+}
+
+interface ScriptedReadPort extends HistorySearchReadPort {
+  readonly requests: HistorySearchRequest[]
+  readonly signals: AbortSignal[]
+}
+
+/** A deterministic in-memory read port that filters like the real seat. */
+function filterReadPort(rows: readonly StaticRow[]): ScriptedReadPort {
+  const indexed = rows.map((row, index) => ({ row, item: historySearchItem(row, index) }))
+  const texts = new Map(indexed.map(({ row, item }) => [`${item.sessionId}\u0000${item.messageId}`, row.content]))
+  const requests: HistorySearchRequest[] = []
+  const signals: AbortSignal[] = []
+  return {
+    requests,
+    signals,
+    async search(request, signal) {
+      requests.push(request)
+      signals.push(signal)
+      if (signal.aborted) throw new DOMException('aborted', 'AbortError')
+      const items = indexed
+        .filter(({ row }) => request.query === '' || row.content.includes(request.query))
+        .map(({ item }) => item)
+      return { kind: 'ready', generation: 'gen-1', items, nextCursor: null }
+    },
+    async readText(request, signal) {
+      if (signal.aborted) throw new DOMException('aborted', 'AbortError')
+      const text = texts.get(`${request.sessionId}\u0000${request.messageId}`)
+      if (text === undefined) return { kind: 'unavailable', reason: 'not-found' }
+      const chunk = text.slice(request.offset, request.offset + request.limit)
+      const nextOffset = request.offset + chunk.length < text.length ? request.offset + chunk.length : null
+      return { kind: 'ready', chunk, nextOffset, contentLength: text.length }
+    },
+    async readSessionRecall(request) {
+      return { kind: 'ready', sessionId: request.sessionId, items: [] }
+    },
+  }
+}
+
+interface DeferredReadPort {
+  readonly port: HistorySearchReadPort
   requests(): readonly HistorySearchRequest[]
-  settle(page: HistorySearchPage): void
+  signals(): readonly AbortSignal[]
+  settle(response: HistorySearchResponse): void
   fail(error: unknown): void
 }
 
-/** A controllable source: each call pends until the test settles it. */
-function deferredSearchSource(): DeferredSearchSource {
+/** A controllable read port: each search pends until the test settles it. */
+function deferredReadPort(): DeferredReadPort {
   const requests: HistorySearchRequest[] = []
-  const pending: Array<{ resolve: (page: HistorySearchPage) => void; reject: (error: unknown) => void }> = []
-  const source: HistorySearchSource = {
-    search: (request) => {
+  const signals: AbortSignal[] = []
+  const pending: Array<{ resolve: (response: HistorySearchResponse) => void; reject: (error: unknown) => void }> = []
+  const port: HistorySearchReadPort = {
+    search: (request, signal) => {
       requests.push(request)
-      return new Promise<HistorySearchPage>((resolve, reject) => { pending.push({ resolve, reject }) })
+      signals.push(signal)
+      return new Promise<HistorySearchResponse>((resolve, reject) => { pending.push({ resolve, reject }) })
+    },
+    async readText() {
+      return { kind: 'unavailable', reason: 'not-found' }
+    },
+    async readSessionRecall(request) {
+      return { kind: 'ready', sessionId: request.sessionId, items: [] }
     },
   }
-  const settle = (page: HistorySearchPage): void => {
+  const settle = (response: HistorySearchResponse): void => {
     const next = pending.shift()
-    assert.ok(next !== undefined, 'resolving the source requires one pending search')
-    next.resolve(page)
+    assert.ok(next !== undefined, 'settling the read port requires one pending search')
+    next.resolve(response)
   }
   const fail = (error: unknown): void => {
     const next = pending.shift()
     assert.ok(next !== undefined, 'fail() requires one pending search')
     next.reject(error)
   }
-  return { source, requests: () => requests, settle, fail }
+  return { port, requests: () => requests, signals: () => signals, settle, fail }
 }
 
 // ---------------------------------------------------------------------------
@@ -179,7 +272,7 @@ interface SessionFixture {
   readonly app: TuiApp
   readonly core: SessionOwnershipCore
   readonly runtime: SessionRuntime
-  /** Every `HistoryOpenScope` the app captured, in open order (the REAL pair). */
+  /** Every `HistoryOpenScope` the app captured, in open order (the REAL capture + Remote scope). */
   readonly captures: HistoryOpenScope[]
   /** The generation-reset retirement observations (owner not yet published). */
   readonly resetRetires: Array<{ generation: number; ownerId: string | undefined; focusSeat: string }>
@@ -196,7 +289,7 @@ interface SessionFixture {
 }
 
 function buildSessionFixture(life: TestLifecycle, options: {
-  source: HistorySearchSource
+  read: HistorySearchReadPort
   copySelection?: (text: string) => Promise<boolean>
   runOwned?: OwnedRunner
 }): SessionFixture {
@@ -339,14 +432,17 @@ function buildSessionFixture(life: TestLifecycle, options: {
     onExit: () => {},
     ...(options.runOwned === undefined ? {} : { runOwned: options.runOwned }),
   }, {
-    historySearchSource: options.source,
-    historySearchCwd: () => '/work/a',
+    historySearchRead: options.read,
+    historySearchDiag: fakeDiag,
+    historySeatFactory: createHistorySeat,
     ...(options.copySelection === undefined ? {} : { copySelection: options.copySelection }),
     captureHistoryScope: () => {
       const scope = sessionScope.capture()
+      const isCurrent = (): boolean => sessionScope.isCurrent(scope)
       const pair: HistoryOpenScope = {
         sessionId: scope.sessionId,
-        isCurrent: () => sessionScope.isCurrent(scope),
+        isCurrent,
+        remote: createHistoryScope(scope.sessionId, isCurrent),
       }
       captures.push(pair)
       return pair
@@ -401,6 +497,7 @@ interface ModalFixture {
   readonly app: TuiApp
   readonly copied: string[]
   readonly notices: string[]
+  readonly captures: HistoryOpenScope[]
   /** Flip the captured scope's currentness (the Session-fence stand-in). */
   setTenantCurrent(value: boolean): void
   /** The History panel that currently owns the seat, or undefined. */
@@ -408,7 +505,7 @@ interface ModalFixture {
 }
 
 function buildModalFixture(life: TestLifecycle, options: {
-  source: HistorySearchSource
+  read: HistorySearchReadPort
   registry?: EditorRegistry
   copySelection?: (text: string) => Promise<boolean>
   runOwned?: OwnedRunner
@@ -417,6 +514,7 @@ function buildModalFixture(life: TestLifecycle, options: {
   const vt = new VirtualTerminal(80, 24)
   const copied: string[] = []
   const notices: string[] = []
+  const captures: HistoryOpenScope[] = []
   let tenantCurrent = true
   const app = new TuiApp(vt, {
     onSubmit: () => {},
@@ -424,10 +522,20 @@ function buildModalFixture(life: TestLifecycle, options: {
     ...(options.runOwned === undefined ? {} : { runOwned: options.runOwned }),
   }, {
     ...(options.registry === undefined ? {} : { editorRegistry: options.registry }),
-    historySearchSource: options.source,
-    historySearchCwd: () => '/work/a',
+    historySearchRead: options.read,
+    historySearchDiag: fakeDiag,
+    historySeatFactory: createHistorySeat,
     ...(options.copySelection === undefined ? {} : { copySelection: options.copySelection }),
-    captureHistoryScope: () => ({ sessionId: undefined, isCurrent: () => tenantCurrent }),
+    captureHistoryScope: () => {
+      const isCurrent = (): boolean => tenantCurrent
+      const pair: HistoryOpenScope = {
+        sessionId: undefined,
+        isCurrent,
+        remote: createHistoryScope(undefined, isCurrent),
+      }
+      captures.push(pair)
+      return pair
+    },
     onProgramStatus: options.onProgramStatus,
   })
   const originalNotify = app.notify.bind(app)
@@ -443,6 +551,7 @@ function buildModalFixture(life: TestLifecycle, options: {
     app,
     copied,
     notices,
+    captures,
     setTenantCurrent: (value) => { tenantCurrent = value },
     livePanel: () => {
       const focused = app.focusedComponentForTest()
@@ -516,20 +625,28 @@ function recordingPluginEditor(state: { text: string; received: string[] }): Ext
 test('a Question FIFO parks History across Q1→Q2 and restores the same filtered query and selected entry', async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
   const dispose = probeHistoryPanelDispose(life)
-  const h = buildModalFixture(life, {
-    source: filterSource([
-      { content: 'fix nginx reload', ts: 3 },
-      { content: 'old nginx prompt', ts: 1 },
-      { content: 'unrelated row', ts: 0 },
-    ]),
-  })
+  const read = filterReadPort([
+    { content: 'fix nginx reload', ts: 3 },
+    { content: 'old nginx prompt', ts: 1 },
+    { content: 'unrelated row', ts: 0 },
+  ])
+  const h = buildModalFixture(life, { read })
   await h.vt.waitForRender()
   const panel = await openHistory(h.vt, h.app)
-  await waitFor(() => strip(h.vt.getViewport()).includes('fix nginx reload'))
+  await waitForHistory(h.vt, 'fix nginx reload')
+  assert.equal(h.captures[0]!.remote?.initialScope, 'all', 'a sessionless open defaults to All')
+  assert.equal(h.captures[0]!.remote?.directory().available, false, 'Directory stays unavailable without proof')
+  assert.deepEqual(read.requests[0], { scope: 'all', query: '', limit: 25 })
   h.vt.sendInput('nginx')
-  await waitFor(() => strip(h.vt.getViewport()).includes('old nginx prompt') && !strip(h.vt.getViewport()).includes('unrelated row'))
+  await waitFor(() => {
+    const viewport = strip(h.vt.getViewport())
+    return viewport.includes('old nginx prompt')
+      && !viewport.includes('unrelated row')
+      && viewport.includes('Results · 2 shown')
+  })
+  assert.deepEqual(read.requests.at(-1), { scope: 'all', query: 'nginx', limit: 25 })
   h.vt.sendInput('\x1b[B') // select the second (older) row
-  await h.vt.waitForRender()
+  await waitForHistory(h.vt, 'old nginx prompt')
   assert.equal(h.app.focusSeatForTest(), 'editor-panel', 'the History tenant owns the derived seat')
 
   const first = h.app.askQuestions([{ id: 'q1', question: 'first flow?', options: [{ label: 'Yes' }] }])
@@ -578,14 +695,14 @@ test('an Approval A→B FIFO keeps History parked across the hasPending() handov
   const gaps: Array<{ seat: string; panelFocused: boolean }> = []
   let armed = false
   const h = buildModalFixture(life, {
-    source: filterSource([{ content: 'approval park row', ts: 3 }]),
+    read: filterReadPort([{ content: 'approval park row', ts: 3 }]),
     onProgramStatus: () => {
       if (armed) gaps.push({ seat: h.app.focusSeatForTest(), panelFocused: panel.focused })
     },
   })
   await h.vt.waitForRender()
   const panel = await openHistory(h.vt, h.app)
-  await waitFor(() => strip(h.vt.getViewport()).includes('approval park row'))
+  await waitForHistory(h.vt, 'approval park row')
 
   const first = h.app.showApprovalPrompt({ toolName: 'bash', reason: 'approval first' })
   const second = h.app.showApprovalPrompt({ toolName: 'fs', reason: 'approval second' })
@@ -618,7 +735,7 @@ test('an Approval A→B FIFO keeps History parked across the hasPending() handov
 test('a Save Location prompt parks History; cancel and confirm both restore it with draft/cursor/paste registry intact', async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
   const dispose = probeHistoryPanelDispose(life)
-  const h = buildModalFixture(life, { source: filterSource([{ content: 'save prompt row', ts: 3 }]) })
+  const h = buildModalFixture(life, { read: filterReadPort([{ content: 'save prompt row', ts: 3 }]) })
   await h.vt.waitForRender()
   // A REAL large paste through the fork editor's bracketed-paste path: the raw
   // document carries the registry marker, the wire form expands it.
@@ -631,7 +748,7 @@ test('a Save Location prompt parks History; cancel and confirm both restore it w
   assert.match(document, /\[paste #1 \+40 lines\]/, 'the editor created a REAL registry marker')
 
   const panel = await openHistory(h.vt, h.app)
-  await waitFor(() => strip(h.vt.getViewport()).includes('save prompt row'))
+  await waitForHistory(h.vt, 'save prompt row')
 
   // Cancel.
   const cancelled = askSave(h.app)
@@ -668,12 +785,14 @@ test('a Save Location prompt parks History; cancel and confirm both restore it w
 test('a stale History whose cleanup throws while a Question preempts the seat surfaces the error identity and rolls the owner back once', async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
   const dispose = probeHistoryPanelDispose(life)
-  const h = buildModalFixture(life, { source: filterSource([{ content: 'reentrant row', ts: 3 }]) })
+  const h = buildModalFixture(life, { read: filterReadPort([{ content: 'reentrant row', ts: 3 }]) })
   await h.vt.waitForRender()
   await openHistory(h.vt, h.app)
+  await waitForHistory(h.vt, 'reentrant row')
   // The captured subject expires (a replaced owner / switched Session): the next
   // re-projection must retire the tenant through its ONE caller cleanup.
   h.setTenantCurrent(false)
+  assert.equal(h.captures[0]!.remote?.isCurrent(), false, 'the Remote scope follows the captured tenant currentness')
   const boom = new Error('history seat cleanup boom')
   dispose.armThrow(boom)
 
@@ -707,17 +826,21 @@ test('a stale History whose cleanup throws while a Question preempts the seat su
 test('a real A→B publication retires the open History seat exactly once before the first new-session frame', async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
   const dispose = probeHistoryPanelDispose(life)
-  const h = buildSessionFixture(life, { source: filterSource([{ content: 'session a row', ts: 3 }]) })
+  const h = buildSessionFixture(life, { read: filterReadPort([{ content: 'session a row', ts: 3 }]) })
   h.publish('session-a')
   h.app.start()
   await h.vt.waitForRender()
   assert.equal(h.captures.length, 0, 'the resume publication opens no History scope')
 
   const panel = await openHistory(h.vt, h.app)
-  await waitFor(() => strip(h.vt.getViewport()).includes('session a row'))
+  await waitForHistory(h.vt, 'session a row')
   assert.equal(h.app.focusSeatForTest(), 'editor-panel')
+  const captured = h.captures[0]!
+  assert.equal(captured.remote?.initialScope, 'session')
+  assert.equal(captured.remote?.isCurrent(), true)
 
   assert.equal(await h.runtime.switchSession('session-b'), undefined, 'the switch committed')
+  assert.equal(captured.remote?.isCurrent(), false, 'the retired Remote scope is no longer current')
   // The generation-reset hook already retired the seat while the OLD owner was
   // still current (the bump runs BEFORE publishOwner in `runOrdinaryCommit`).
   assert.equal(h.resetRetires.length, 1, 'exactly one generation reset ran')
@@ -745,6 +868,8 @@ test('a real A→B publication retires the open History seat exactly once before
   // Positive control: a fresh open captures the NEW session.
   const reopened = await openHistory(h.vt, h.app)
   assert.equal(h.captures.at(-1)!.sessionId, 'session-b', 'the new open binds the published Session')
+  assert.equal(h.captures.at(-1)!.remote?.initialScope, 'session')
+  assert.equal(h.captures.at(-1)!.remote?.isCurrent(), true)
   assert.equal(reopened, h.app.focusedComponentForTest())
 })
 
@@ -756,22 +881,25 @@ test('an A→B→A switch with the SAME id string leaves the old capture retired
   const life = testLifecycle({ after: t.onTestFinished })
   const dispose = probeHistoryPanelDispose(life)
   const h = buildSessionFixture(life, {
-    source: filterSource([{ content: 'stale session-a row', ts: 3 }]),
+    read: filterReadPort([{ content: 'stale session-a row', ts: 3 }]),
   })
   h.publish('session-a')
   h.app.start()
   await h.vt.waitForRender()
   await openHistory(h.vt, h.app)
-  await waitFor(() => strip(h.vt.getViewport()).includes('stale session-a row'))
+  await waitForHistory(h.vt, 'stale session-a row')
   const oldCapture = h.captures[0]!
   assert.equal(oldCapture.sessionId, 'session-a')
   assert.equal(oldCapture.isCurrent(), true, 'the captured scope starts current')
+  assert.equal(oldCapture.remote?.initialScope, 'session')
+  assert.equal(oldCapture.remote?.isCurrent(), true)
   const oldPanel = h.app.focusedComponentForTest()
   assert.ok(oldPanel instanceof HistoryPanel)
 
   assert.equal(await h.runtime.switchSession('session-b'), undefined)
   await h.vt.waitForRender()
   assert.equal(oldCapture.isCurrent(), false, 'B replaced the captured owner')
+  assert.equal(oldCapture.remote?.isCurrent(), false, 'the Remote scope follows the same exact-owner fence')
 
   // Back to the SAME id string — but a NEW owner generation (a fresh binding).
   assert.equal(await h.runtime.switchSession('session-a'), undefined)
@@ -792,10 +920,13 @@ test('an A→B→A switch with the SAME id string leaves the old capture retired
   const fresh = h.captures[1]!
   assert.equal(fresh.sessionId, 'session-a', 'the fresh seat binds the same id string')
   assert.equal(fresh.isCurrent(), true, 'the NEW capture is current')
+  assert.equal(fresh.remote?.initialScope, 'session')
+  assert.equal(fresh.remote?.isCurrent(), true)
   assert.notEqual(fresh, oldCapture)
   assert.equal(oldCapture.isCurrent(), false, 'the old capture stays refused')
+  assert.equal(oldCapture.remote?.isCurrent(), false, 'the old Remote scope stays refused')
   assert.notEqual(freshPanel, oldPanel)
-  await waitFor(() => strip(h.vt.getViewport()).includes('stale session-a row'))
+  await waitForHistory(h.vt, 'stale session-a row')
   h.vt.sendInput('\r')
   await h.vt.waitForRender()
   assert.equal(h.app.getDraft(), 'stale session-a row', 'the current capture really accepts')
@@ -809,19 +940,22 @@ test('an A→B→A switch with the SAME id string leaves the old capture retired
 test('a same-owner generation bump expires the captured scope and retires the seat even though the id did not move', async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
   const dispose = probeHistoryPanelDispose(life)
-  const h = buildSessionFixture(life, { source: filterSource([{ content: 'bump row', ts: 3 }]) })
+  const h = buildSessionFixture(life, { read: filterReadPort([{ content: 'bump row', ts: 3 }]) })
   h.publish('session-a')
   h.app.start()
   await h.vt.waitForRender()
   await openHistory(h.vt, h.app)
-  await waitFor(() => strip(h.vt.getViewport()).includes('bump row'))
+  await waitForHistory(h.vt, 'bump row')
   const captured = h.captures[0]!
   assert.equal(captured.isCurrent(), true)
+  assert.equal(captured.remote?.initialScope, 'session')
+  assert.equal(captured.remote?.isCurrent(), true)
 
   h.core.bumpGeneration()
   assert.equal(h.core.currentSessionId(), 'session-a', 'the OWNER is unchanged by a generation bump')
   assert.equal(h.core.generation(), 1)
   assert.equal(captured.isCurrent(), false, 'the same-id capture is refused: the generation moved')
+  assert.equal(captured.remote?.isCurrent(), false, 'the Remote scope expires with the same generation fence')
   assert.equal(h.resetRetires.length, 1, 'the ONE generation-reset hook ran')
   assert.notEqual(h.resetRetires[0]!.focusSeat, 'editor-panel', 'the seat was closed at the bump, before any keypress')
   assert.equal(dispose.count(), 1, 'the stale seat was disposed exactly once')
@@ -833,20 +967,26 @@ test('a same-owner generation bump expires the captured scope and retires the se
   await openHistory(h.vt, h.app)
   assert.equal(h.captures[1]!.isCurrent(), true)
   assert.equal(h.captures[1]!.sessionId, 'session-a')
+  assert.equal(h.captures[1]!.remote?.initialScope, 'session')
+  assert.equal(h.captures[1]!.remote?.isCurrent(), true)
 })
 
 test('the first published Session kills a sessionless History seat at the publication seam', async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
   const dispose = probeHistoryPanelDispose(life)
-  const h = buildSessionFixture(life, { source: filterSource([{ content: 'sessionless row', ts: 3 }]) })
+  const read = filterReadPort([{ content: 'sessionless row', ts: 3 }])
+  const h = buildSessionFixture(life, { read })
   h.app.start()
   await h.vt.waitForRender()
   assert.equal(h.core.owner(), undefined, 'the fixture really starts sessionless')
   await openHistory(h.vt, h.app)
-  await waitFor(() => strip(h.vt.getViewport()).includes('sessionless row'))
+  await waitForHistory(h.vt, 'sessionless row')
   const captured = h.captures[0]!
   assert.equal(captured.sessionId, undefined, 'the sessionless capture carries no id')
   assert.equal(captured.isCurrent(), true)
+  assert.equal(captured.remote?.initialScope, 'all', 'a sessionless capture defaults to All')
+  assert.equal(captured.remote?.isCurrent(), true)
+  assert.deepEqual(read.requests[0], { scope: 'all', query: '', limit: 25 })
   assert.equal(h.resetRetires.length, 0)
 
   assert.equal(await h.runtime.commitFirstSession({ session: { id: 'session-first' } }), true)
@@ -857,12 +997,15 @@ test('the first published Session kills a sessionless History seat at the public
   assert.equal(h.publicationRetires[0]!.sessionId, 'session-first')
   assert.notEqual(h.publicationRetires[0]!.focusSeat, 'editor-panel')
   assert.equal(captured.isCurrent(), false, 'the sessionless capture is refused once an owner exists')
+  assert.equal(captured.remote?.isCurrent(), false, 'the sessionless Remote scope follows the publication fence')
   assert.equal(dispose.count(), 1, 'the sessionless seat was disposed exactly once')
   await h.vt.waitForRender()
   assert.ok(!panelVisible(h.vt), 'the first published frame must not paint the sessionless History')
 
   const reopened = await openHistory(h.vt, h.app)
   assert.equal(h.captures.at(-1)!.sessionId, 'session-first')
+  assert.equal(h.captures.at(-1)!.remote?.initialScope, 'session')
+  assert.equal(h.captures.at(-1)!.remote?.isCurrent(), true)
   assert.equal(reopened, h.app.focusedComponentForTest())
 })
 
@@ -873,13 +1016,14 @@ test('the first published Session kills a sessionless History seat at the public
 test('a pre-publication switch failure never retires a still-current History seat nor rewrites the owner', async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
   const dispose = probeHistoryPanelDispose(life)
-  const h = buildSessionFixture(life, { source: filterSource([{ content: 'survivor row', ts: 3 }]) })
+  const h = buildSessionFixture(life, { read: filterReadPort([{ content: 'survivor row', ts: 3 }]) })
   h.publish('session-a')
   h.app.start()
   await h.vt.waitForRender()
   const panel = await openHistory(h.vt, h.app)
-  await waitFor(() => strip(h.vt.getViewport()).includes('survivor row'))
+  await waitForHistory(h.vt, 'survivor row')
   const captured = h.captures[0]!
+  assert.equal(captured.remote?.initialScope, 'session')
   const draftBefore = h.app.getDraft()
 
   // The commit section throws BEFORE the generation bump: the owner was never
@@ -890,6 +1034,7 @@ test('a pre-publication switch failure never retires a still-current History sea
   assert.equal(h.core.currentSessionId(), 'session-a', 'no new owner was published')
   assert.equal(h.resetRetires.length, 0, 'no generation reset ran')
   assert.equal(captured.isCurrent(), true, 'the captured scope is STILL current')
+  assert.equal(captured.remote?.isCurrent(), true, 'the Remote scope is STILL current')
   assert.equal(dispose.count(), 0, 'a failed switch must never retire a current History seat')
   await h.vt.waitForRender()
   assert.equal(h.app.focusedComponentForTest(), panel, 'the SAME seat is still open')
@@ -906,12 +1051,12 @@ test('a pre-publication switch failure never retires a still-current History sea
 test('a post-bump pre-publication failure keeps the owner and still retires through the generation contract', async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
   const dispose = probeHistoryPanelDispose(life)
-  const h = buildSessionFixture(life, { source: filterSource([{ content: 'post bump row', ts: 3 }]) })
+  const h = buildSessionFixture(life, { read: filterReadPort([{ content: 'post bump row', ts: 3 }]) })
   h.publish('session-a')
   h.app.start()
   await h.vt.waitForRender()
   await openHistory(h.vt, h.app)
-  await waitFor(() => strip(h.vt.getViewport()).includes('post bump row'))
+  await waitForHistory(h.vt, 'post bump row')
   const captured = h.captures[0]!
   const draftBefore = h.app.getDraft()
 
@@ -924,6 +1069,7 @@ test('a post-bump pre-publication failure keeps the owner and still retires thro
   assert.equal(h.core.currentSessionId(), 'session-a', 'the OLD owner stands (no publication)')
   assert.equal(h.core.generation(), 1, 'the bump is not rolled back')
   assert.equal(captured.isCurrent(), false, 'the generation-contract expiry is authoritative')
+  assert.equal(captured.remote?.isCurrent(), false, 'the Remote scope expires through the same generation fence')
   assert.equal(h.resetRetires.length, 1, 'the ONE reset hook retired the seat at the bump')
   assert.notEqual(h.resetRetires[0]!.ownerId, 'session-b', 'the new owner was NEVER published when History closed')
   assert.equal(dispose.count(), 1, 'retired exactly once, by the generation contract')
@@ -935,6 +1081,8 @@ test('a post-bump pre-publication failure keeps the owner and still retires thro
   await openHistory(h.vt, h.app)
   assert.equal(h.captures.at(-1)!.sessionId, 'session-a')
   assert.equal(h.captures.at(-1)!.isCurrent(), true)
+  assert.equal(h.captures.at(-1)!.remote?.initialScope, 'session')
+  assert.equal(h.captures.at(-1)!.remote?.isCurrent(), true)
 })
 
 // ---------------------------------------------------------------------------
@@ -944,28 +1092,30 @@ test('a post-bump pre-publication failure keeps the owner and still retires thro
 test('a deferred History search resolving/rejecting after a switch paints nothing, writes nothing and cleans up once', async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
   const dispose = probeHistoryPanelDispose(life)
-  const deferred = deferredSearchSource()
-  const h = buildSessionFixture(life, { source: deferred.source })
+  const deferred = deferredReadPort()
+  const h = buildSessionFixture(life, { read: deferred.port })
   h.publish('session-a')
   h.app.start()
   await h.vt.waitForRender()
   await openHistory(h.vt, h.app)
   assert.equal(deferred.requests().length, 1, 'the open runs exactly ONE immediate search')
-  const firstSignal = deferred.requests()[0]!.signal
-  assert.equal(firstSignal?.aborted, false, 'the search is in flight')
+  assert.deepEqual(deferred.requests()[0], {
+    scope: 'session', sessionId: 'session-a', query: '', limit: 25,
+  })
+  const firstSignal = deferred.signals()[0]!
+  assert.equal(firstSignal.aborted, false, 'the search is in flight')
 
   assert.equal(await h.runtime.switchSession('session-b'), undefined)
-  assert.equal(firstSignal?.aborted, true, 'the committed switch aborted the in-flight search exactly once')
+  assert.equal(firstSignal.aborted, true, 'the committed switch aborted the in-flight search exactly once')
   assert.equal(dispose.count(), 1, 'the seat was retired exactly once')
 
   // The stale page resolves AFTER the switch: it must not paint and must not
   // write into the new session.
   deferred.settle({
-    results: [{
-      id: 'stale', content: 'previous session row', cwd: '/work/a', ts: 1,
-      sourceFile: '/h.jsonl', sourceByteOffset: 1,
-    }],
-    exhausted: true,
+    kind: 'ready',
+    generation: 'gen-1',
+    items: [historySearchItem({ content: 'previous session row', ts: 1 }, 0)],
+    nextCursor: null,
   })
   await h.vt.waitForRender()
   await new Promise(resolve => setImmediate(resolve))
@@ -979,16 +1129,19 @@ test('a deferred History search resolving/rejecting after a switch paints nothin
   // switch, and its debounce timer is cleared exactly once.
   await openHistory(h.vt, h.app)
   assert.equal(deferred.requests().length, 2, 'the second open runs its own immediate search')
-  const secondSignal = deferred.requests()[1]!.signal
+  assert.deepEqual(deferred.requests()[1], {
+    scope: 'session', sessionId: 'session-b', query: '', limit: 25,
+  })
+  const secondSignal = deferred.signals()[1]!
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
   try {
   h.vt.sendInput('q') // schedules the debounce and aborts the in-flight request
-  assert.equal(secondSignal?.aborted, true, 'the debounce invalidated the previous generation')
+  assert.equal(secondSignal.aborted, true, 'the debounce invalidated the previous generation')
   assert.equal(await h.runtime.switchSession('session-c'), undefined)
   assert.equal(dispose.count(), 2, 'the second seat was retired exactly once')
   deferred.fail(new Error('late search failure'))
   await new Promise(resolve => setImmediate(resolve))
-  await vi.advanceTimersByTimeAsync(HISTORY_SEARCH_DEBOUNCE_MS + 1)
+  await vi.advanceTimersByTimeAsync(REMOTE_HISTORY_DEBOUNCE_MS + 1)
   assert.equal(deferred.requests().length, 2, 'the disposed panel cleared the debounce')
   } finally { vi.useRealTimers() }
   await h.vt.waitForRender()
@@ -1019,7 +1172,7 @@ test('a Copy All payload is captured synchronously and a late settlement neither
     completed.push(Promise.resolve(result).then(value => options.onResult?.(value), error => options.onError?.(error)))
   }
   const h = buildSessionFixture(life, {
-    source: filterSource([{ content: 'copy payload exact', ts: 3 }]),
+    read: filterReadPort([{ content: 'copy payload exact', ts: 3 }]),
     copySelection: (text) => {
       copied.push(text)
       return new Promise<boolean>((resolve) => { settlements.push(resolve) })
@@ -1030,7 +1183,7 @@ test('a Copy All payload is captured synchronously and a late settlement neither
   h.app.start()
   await h.vt.waitForRender()
   await openHistory(h.vt, h.app)
-  await waitFor(() => strip(h.vt.getViewport()).includes('copy payload exact'))
+  await waitForHistory(h.vt, 'copy payload exact')
 
   h.vt.sendInput('\x1bc') // Alt+C
   assert.deepEqual(copied, ['copy payload exact'],
@@ -1056,7 +1209,7 @@ test('a Copy All payload is captured synchronously and a late settlement neither
   // POSITIVE control: a copy on the NEW session's live seat DOES notify, so the
   // negative above really tests the session fence (not a dead notification path).
   await openHistory(h.vt, h.app)
-  await waitFor(() => strip(h.vt.getViewport()).includes('copy payload exact'))
+  await waitForHistory(h.vt, 'copy payload exact')
   h.vt.sendInput('\x1bc')
   assert.equal(settlements.length, 2, 'the live-seat copy really started')
   settlements[1]!(true)
@@ -1071,12 +1224,12 @@ test('a Copy All payload is captured synchronously and a late settlement neither
 test('a synchronous reentry inside onAccept\'s lease.close() never overwrites the newer tenant, and the old lease retires only itself', async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
   const dispose = probeHistoryPanelDispose(life)
-  const h = buildModalFixture(life, { source: filterSource([{ content: 'accepted prompt', ts: 3 }]) })
+  const h = buildModalFixture(life, { read: filterReadPort([{ content: 'accepted prompt', ts: 3 }]) })
   await h.vt.waitForRender()
   h.app.setDraft('original draft')
   await h.vt.waitForRender()
   const panel = await openHistory(h.vt, h.app)
-  await waitFor(() => strip(h.vt.getViewport()).includes('accepted prompt'))
+  await waitForHistory(h.vt, 'accepted prompt')
 
   // The reentry hook: `retireOptionalSeat` re-projects the seat after the old
   // lease's close; a synchronous callback there opens a NEWER History tenant.
@@ -1123,7 +1276,7 @@ test('a plugin editor winner change during a PARK never ejects the blocker and H
   const dispose = probeHistoryPanelDispose(life)
   const registry = new EditorRegistry()
   const h = buildModalFixture(life, {
-    source: filterSource([{ content: 'park winner row', ts: 3 }]),
+    read: filterReadPort([{ content: 'park winner row', ts: 3 }]),
     registry,
   })
   await h.vt.waitForRender()
@@ -1141,7 +1294,7 @@ test('a plugin editor winner change during a PARK never ejects the blocker and H
   assert.equal(h.app.seatTextForTest(), 'first plugin', 'the first plugin owns the seat')
 
   const panel = await openHistory(h.vt, h.app)
-  await waitFor(() => strip(h.vt.getViewport()).includes('park winner row'))
+  await waitForHistory(h.vt, 'park winner row')
 
   const question = h.app.askQuestions([{ id: 'q1', question: 'holds the seat?', options: [{ label: 'Yes' }] }])
   await h.vt.waitForRender()
@@ -1207,6 +1360,10 @@ test('composition: bootstrap retires History in the ONE resetForGeneration callb
   assert.ok(bridge !== undefined, 'the composition root must inject the ONE History scope bridge')
   assert.ok(bridge.includes('sessionScope.capture()'), 'the bridge must capture ONE atomic authority scope')
   assert.ok(bridge.includes('sessionScope.isCurrent(scope)'), 'the bridge must re-read the SAME captured scope')
+  assert.ok(bridge.includes('createRemoteHistoryOpenScope('),
+    'the bridge must build the ONE Remote scope from the captured authority')
+  assert.match(bridge, /return\s*\{[^}]*\bremote\b/,
+    'the capture must expose its Remote scope face to the seat')
 })
 
 
@@ -1236,14 +1393,14 @@ test('a throwing History cleanup at publication keeps the published owner, surfa
     )
   }
   const h = buildSessionFixture(life, {
-    source: filterSource([{ content: 'publication cleanup row', ts: 3 }]),
+    read: filterReadPort([{ content: 'publication cleanup row', ts: 3 }]),
     runOwned: capturingRunner,
   })
   h.publish('session-a')
   h.app.start()
   await h.vt.waitForRender()
   await openHistory(h.vt, h.app)
-  await waitFor(() => strip(h.vt.getViewport()).includes('publication cleanup row'))
+  await waitForHistory(h.vt, 'publication cleanup row')
 
   const boom = new Error('history cleanup at publication boom')
   dispose.armThrow(boom)
@@ -1264,4 +1421,6 @@ test('a throwing History cleanup at publication keeps the published owner, surfa
   await openHistory(h.vt, h.app)
   assert.equal(h.captures.at(-1)!.sessionId, 'session-b')
   assert.equal(h.captures.at(-1)!.isCurrent(), true)
+  assert.equal(h.captures.at(-1)!.remote?.initialScope, 'session')
+  assert.equal(h.captures.at(-1)!.remote?.isCurrent(), true)
 })

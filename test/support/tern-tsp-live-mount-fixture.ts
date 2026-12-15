@@ -413,7 +413,6 @@ export async function mountTspHarness(options: {
     workspaceRoot: '/tmp',
     iconStyle: 'emoji',
     displayState: options.displayState ?? { preset: 'compact' },
-    historySearchSource: { search: () => Promise.reject(new Error('not exercised')) },
     inputRecall,
     readImage: async (ref, scope) => {
       imageReads.push({ attachmentId: ref.attachmentId, scope })
@@ -422,7 +421,6 @@ export async function mountTspHarness(options: {
     },
     imageScope: () => activeImageScope,
     present: { call: () => undefined, result: () => undefined },
-    sessionCwd: () => '/tmp',
     captureHistoryScope: () => ({ sessionId: SESSION_ID, isCurrent: () => true }),
     onTerminalResize: () => {},
     copySelection: copyVisual,

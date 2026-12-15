@@ -218,7 +218,6 @@ test('a sessionless committed surface admits no forwarded request and reads no s
       workspaceRoot: '/tmp',
       iconStyle: 'emoji',
       displayState: { preset: 'compact' },
-      historySearchSource: { search: () => Promise.reject(new Error('not exercised')) },
       readImage: () => Promise.reject(new Error('not exercised')),
       imageScope: () => undefined,
       present: { call: () => undefined, result: () => undefined },

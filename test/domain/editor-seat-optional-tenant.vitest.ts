@@ -27,6 +27,7 @@
 
 import assert from 'node:assert/strict'
 import { createAppLifecycleGuard } from '../support/app-lifecycle-guard.ts'
+import { createHash } from 'node:crypto'
 import { getEventListeners } from 'node:events'
 import { afterEach, test, vi } from 'vitest'
 import { initialStatusSnapshot } from '../../src/domain/status/snapshot.ts'
@@ -36,7 +37,12 @@ import type { AdvancedInteractiveComponent } from '../../src/extension/advanced-
 import type { EditorHost, ExtensionEditor, ExtensionView } from '../../src/extension/public-types.ts'
 import type { SaveLocationDeps, SaveLocationResult } from '../../src/tui/interaction/save-location.ts'
 import { HistoryPanel } from '../../src/tui/panels/history-panel.ts'
-import { TuiApp, type ApprovalOutcome } from '../../src/tui-app.ts'
+import { TuiApp, type ApprovalOutcome, type HistoryOpenScope } from '../../src/tui-app.ts'
+import type { RemoteHistoryOpenScope } from '../../src/client/history/remote-scope.ts'
+import { createRemoteHistorySeat } from '../../src/runtime/history-search-seat.ts'
+import type { HistorySearchReadPort } from '../../src/runtime/history-search-read-port.ts'
+import type { HistorySearchItem } from '../../src/runtime/history-search-dto.ts'
+import type { Diag } from '../../src/runtime/process/diagnostics.ts'
 import { releaseProcessTuiSlot } from '../../src/tui/process-slot.ts'
 import type { Component, Focusable } from '@xmoon76/pi-tui'
 import { VirtualTerminal } from '../support/virtual-terminal.ts'
@@ -147,7 +153,94 @@ interface AppHarness {
   openTasks(): number
 }
 
-function startApp(registry?: EditorRegistry, history?: import('../../src/client/history/search.ts').HistorySearchSource): AppHarness {
+interface HistoryRow {
+  readonly content: string
+  readonly ts: number
+}
+
+const QUIET_DIAG: Diag = {
+  debug: () => {}, info: () => {}, warn: () => {}, error: () => {}, dispose: () => {},
+}
+
+function sha256(text: string): string {
+  return createHash('sha256').update(text, 'utf8').digest('hex')
+}
+
+function historyOpenScope(isCurrent: () => boolean): RemoteHistoryOpenScope {
+  let disposed = false
+  const listeners = new Set<() => void>()
+  return {
+    initialScope: 'all',
+    directory: () => ({ available: false, reason: 'directory-unavailable' }),
+    isCurrent: () => !disposed && isCurrent(),
+    subscribe: (listener) => {
+      listeners.add(listener)
+      return () => { listeners.delete(listener) }
+    },
+    dispose: () => {
+      disposed = true
+      listeners.clear()
+    },
+  }
+}
+
+/** The minimal official Remote History fixture: real seat + scripted read port
+ *  + a structural scope whose currentness follows the caller's fence. */
+function remoteHistory(rows: readonly HistoryRow[], isCurrent: () => boolean = () => true) {
+  const items = rows.map((row, index): HistorySearchItem => ({
+    sessionId: 'session-history',
+    messageId: `message-${String(index)}`,
+    firstEventSeq: index + 1,
+    acceptedAt: row.ts,
+    effectiveCwd: '/work/a',
+    preview: row.content,
+    contentLength: row.content.length,
+    contentSha256: sha256(row.content),
+    hasNonText: false,
+  }))
+  const texts = new Map(items.map((item, index) => [`${item.sessionId}\u0000${item.messageId}`, rows[index]!.content]))
+  const read: HistorySearchReadPort = {
+    async search(request, signal) {
+      if (signal.aborted) throw new DOMException('aborted', 'AbortError')
+      return {
+        kind: 'ready',
+        generation: 'gen-1',
+        items: items.filter((item, index) => request.query === '' || rows[index]!.content.includes(request.query)),
+        nextCursor: null,
+      }
+    },
+    async readText(request, signal) {
+      if (signal.aborted) throw new DOMException('aborted', 'AbortError')
+      const text = texts.get(`${request.sessionId}\u0000${request.messageId}`)
+      if (text === undefined) return { kind: 'unavailable', reason: 'not-found' }
+      const chunk = text.slice(request.offset, request.offset + request.limit)
+      const nextOffset = request.offset + chunk.length < text.length ? request.offset + chunk.length : null
+      return { kind: 'ready', chunk, nextOffset, contentLength: text.length }
+    },
+    async readSessionRecall(request) {
+      return { kind: 'ready', sessionId: request.sessionId, items: [] }
+    },
+  }
+  return {
+    historySearchRead: read,
+    historySearchDiag: QUIET_DIAG,
+    historySeatFactory: createRemoteHistorySeat,
+    captureHistoryScope: (): HistoryOpenScope => {
+      const current = (): boolean => isCurrent()
+      return { sessionId: undefined, isCurrent: current, remote: historyOpenScope(current) }
+    },
+  }
+}
+
+async function waitForHistory(vt: VirtualTerminal, content: string): Promise<void> {
+  await vi.waitFor(() => {
+    const screen = viewport(vt)
+    assert.ok(screen.includes(content) && !screen.includes('Loading full text…'),
+      `expected History row ${content} with its exact Remote body ready:\n${screen}`)
+  })
+}
+
+function startApp(registry?: EditorRegistry, history?: ReturnType<typeof remoteHistory>): AppHarness {
   const vt = new VirtualTerminal(100, 30)
   const submissions: string[] = []
   const steers: string[] = []
@@ -166,8 +259,7 @@ function startApp(registry?: EditorRegistry, history?: import('../../src/client/
     onTerminalFocus: (focused) => { focusReports.push(focused) },
   }, {
     ...(registry === undefined ? {} : { editorRegistry: registry }),
-    ...(history === undefined ? {} : { historySearchSource: history }),
-    captureHistoryScope: () => ({ sessionId: undefined, isCurrent: () => true }),
+    ...(history ?? {}),
   })
   // B4-B: the retired onOpenTasks sink becomes a spy on the production entry.
   const realEntry = app.enterTaskQuick.bind(app)
@@ -956,13 +1048,7 @@ test('a capturing overlay keeps the keyboard; the tenant regains it only when th
 test('History is the first REAL optional-seat tenant; a Question parks and restores the SAME seat', async () => {
   const vt = new VirtualTerminal(100, 30)
   const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, {
-    historySearchSource: {
-      search: async () => ({
-        results: [{ id: 'h1', content: 'history entry', cwd: '/work/a', ts: 1, sourceFile: '/h.jsonl', sourceByteOffset: 1 }],
-        exhausted: true,
-      }),
-    },
-    captureHistoryScope: () => ({ sessionId: undefined, isCurrent: () => true }),
+    ...remoteHistory([{ content: 'history entry', ts: 1 }]),
   })
   app.start()
   startedApps.add(app)
@@ -971,6 +1057,7 @@ test('History is the first REAL optional-seat tenant; a Question parks and resto
   await vt.waitForRender()
   await vt.waitForRender()
   assert.ok(viewport(vt).includes('Input History'), `the History tenant owns the editor seat:\n${viewport(vt)}`)
+  await waitForHistory(vt, 'history entry')
   // Phase 3B / B3-A retired the old managed History overlay: no overlay node is
   // created and no responsive frame survives.
   assert.equal(app.overlayGraphState().handles, 0, 'History is a SEAT tenant, never an overlay node')
@@ -3239,12 +3326,7 @@ test('a NEWER owner that leaves inside the swap window still hands the keyboard 
 
 test('History as the seat tenant restores the plugin editor WINNER without writing the hidden host editor', async () => {
   const registry = new EditorRegistry()
-  const history: import('../../src/client/history/search.ts').HistorySearchSource = {
-    search: async () => ({
-      results: [{ id: 'h1', content: 'restored prompt', cwd: '/work/a', ts: 1, sourceFile: '/h.jsonl', sourceByteOffset: 1 }],
-      exhausted: true,
-    }),
-  }
+  const history = remoteHistory([{ content: 'restored prompt', ts: 1 }])
   const { vt, app } = startApp(registry, history)
   await vt.waitForRender()
   app.setDraft('host draft')
@@ -3271,7 +3353,7 @@ test('History as the seat tenant restores the plugin editor WINNER without writi
   // Enter: the CURRENT winner receives the accepted content.
   app.openHistorySearch()
   await vt.waitForRender()
-  await vt.waitForRender()
+  await waitForHistory(vt, 'restored prompt')
   vt.sendInput('\r')
   await vt.waitForRender()
   await vt.waitForRender()
@@ -3292,12 +3374,7 @@ test('History as the seat tenant restores the plugin editor WINNER without writi
 
 test('the REAL History tenant: a plugin editor winner change + recompile while PARKED never ejects the blocker and Esc keeps the CURRENT winner', async () => {
   const registry = new EditorRegistry()
-  const history: import('../../src/client/history/search.ts').HistorySearchSource = {
-    search: async () => ({
-      results: [{ id: 'h1', content: 'parked prompt', cwd: '/work/a', ts: 1, sourceFile: '/h.jsonl', sourceByteOffset: 1 }],
-      exhausted: true,
-    }),
-  }
+  const history = remoteHistory([{ content: 'parked prompt', ts: 1 }])
   const { vt, app } = startApp(registry, history)
   await vt.waitForRender()
   app.setDraft('host draft')
@@ -3390,12 +3467,7 @@ test('a plugin editor winner change/recompile while Approval owns the seat survi
 })
 
 test('the REAL History tenant survives a Question↔Save Location handoff and is restored exactly once at the END', async () => {
-  const history: import('../../src/client/history/search.ts').HistorySearchSource = {
-    search: async () => ({
-      results: [{ id: 'h1', content: 'handoff prompt', cwd: '/work/a', ts: 1, sourceFile: '/h.jsonl', sourceByteOffset: 1 }],
-      exhausted: true,
-    }),
-  }
+  const history = remoteHistory([{ content: 'handoff prompt', ts: 1 }])
   const { vt, app } = startApp(undefined, history)
   await vt.waitForRender()
   app.setDraft('handoff draft')
@@ -3427,12 +3499,6 @@ test('the REAL History tenant survives a Question↔Save Location handoff and is
 })
 
 test('the REAL History tenant: a throwing stale cleanup while parking an Approval surfaces the error identity and rolls the owner back once', async (t) => {
-  const history: import('../../src/client/history/search.ts').HistorySearchSource = {
-    search: async () => ({
-      results: [{ id: 'h1', content: 'stale cleanup prompt', cwd: '/work/a', ts: 1, sourceFile: '/h.jsonl', sourceByteOffset: 1 }],
-      exhausted: true,
-    }),
-  }
   const vt = new VirtualTerminal(100, 30)
   let tenantCurrent = true
   const app = new TuiApp(vt, {
@@ -3440,8 +3506,7 @@ test('the REAL History tenant: a throwing stale cleanup while parking an Approva
     onExit: () => {},
     onSteer: () => {},
   }, {
-    historySearchSource: history,
-    captureHistoryScope: () => ({ sessionId: undefined, isCurrent: () => tenantCurrent }),
+    ...remoteHistory([{ content: 'stale cleanup prompt', ts: 1 }], () => tenantCurrent),
   })
   app.start()
   startedApps.add(app)
@@ -3450,6 +3515,7 @@ test('the REAL History tenant: a throwing stale cleanup while parking an Approva
   await vt.waitForRender()
   await vt.waitForRender()
   assert.ok(viewport(vt).includes('Input History'))
+  await waitForHistory(vt, 'stale cleanup prompt')
 
   // The ONE caller cleanup path of the REAL History panel: count its entries and
   // inject the shape of a throwing caller cleanup (the park's stale-tenant

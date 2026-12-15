@@ -26,13 +26,18 @@
  */
 
 import assert from 'node:assert/strict'
-import { afterEach, test } from 'vitest'
+import { createHash } from 'node:crypto'
+import { afterEach, test, vi } from 'vitest'
 import { stripTerminalSequences } from '@xmoon76/pi-tui'
 import type { Component, Focusable, TuiMouseEvent } from '@xmoon76/pi-tui'
 import { KeybindingRegistry } from '../../src/extension/internal/keybinding-registry.ts'
 import { EditorRegistry } from '../../src/extension/internal/editor-registry.ts'
 import type { EditorInputEvent, ExtensionEditor, ExtensionView } from '../../src/extension/public-types.ts'
-import type { HistorySearchResult, HistorySearchSource } from '../../src/client/history/search.ts'
+import type { RemoteHistoryOpenScope } from '../../src/client/history/remote-scope.ts'
+import { createRemoteHistorySeat } from '../../src/runtime/history-search-seat.ts'
+import type { HistorySearchReadPort } from '../../src/runtime/history-search-read-port.ts'
+import type { HistorySearchItem } from '../../src/runtime/history-search-dto.ts'
+import type { Diag } from '../../src/runtime/process/diagnostics.ts'
 import { TuiApp } from '../../src/tui-app.ts'
 import { VirtualTerminal } from '../support/virtual-terminal.ts'
 
@@ -336,19 +341,57 @@ test('fullscreen pointer focus preserves editor navigation and a legal plugin ch
 // FOCUS-04: the REAL History tenant path is a GUARD, not a defect witness.
 // ---------------------------------------------------------------------------
 
-/** One History search result row (the production `HistorySearchResult` shape). */
-function historyRow(content: string, ts: number): HistorySearchResult {
-  return { id: content, content, cwd: '/work/a', ts, sourceFile: '/work/a/history.jsonl', sourceByteOffset: 0 }
+/** One committed Remote History row for the real panel. */
+function historyItem(content: string, ts: number): HistorySearchItem {
+  return {
+    sessionId: 'session-history',
+    messageId: content,
+    firstEventSeq: 1,
+    acceptedAt: ts,
+    effectiveCwd: '/work/a',
+    preview: content,
+    contentLength: content.length,
+    contentSha256: createHash('sha256').update(content, 'utf8').digest('hex'),
+    hasNonText: false,
+  }
 }
 
 test('a fullscreen click inside the REAL History tenant leaves the PANEL as the input owner', async () => {
   const vt = new VirtualTerminal(100, 30)
+  const rows = [historyItem('alpha prompt', 3), historyItem('beta prompt', 2)]
+  const texts = new Map(rows.map(row => [`${row.sessionId}\u0000${row.messageId}`, row.preview]))
+  const read: HistorySearchReadPort = {
+    async search() {
+      return { kind: 'ready', generation: 'gen-1', items: rows, nextCursor: null }
+    },
+    async readText(request, signal) {
+      if (signal.aborted) throw new DOMException('aborted', 'AbortError')
+      const text = texts.get(`${request.sessionId}\u0000${request.messageId}`)
+      if (text === undefined) return { kind: 'unavailable', reason: 'not-found' }
+      const chunk = text.slice(request.offset, request.offset + request.limit)
+      const nextOffset = request.offset + chunk.length < text.length ? request.offset + chunk.length : null
+      return { kind: 'ready', chunk, nextOffset, contentLength: text.length }
+    },
+    async readSessionRecall(request) {
+      return { kind: 'ready', sessionId: request.sessionId, items: [] }
+    },
+  }
+  const diag: Diag = { debug: () => {}, info: () => {}, warn: () => {}, error: () => {}, dispose: () => {} }
+  const isCurrent = (): boolean => true
   const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, {
-    historySearchSource: {
-      search: async () => ({ results: [historyRow('alpha prompt', 3), historyRow('beta prompt', 2)], exhausted: true }),
-    } satisfies HistorySearchSource,
-    historySearchCwd: () => '/work/a',
-    captureHistoryScope: () => ({ sessionId: undefined, isCurrent: () => true }),
+    historySearchRead: read,
+    historySearchDiag: diag,
+    historySeatFactory: createRemoteHistorySeat,
+    captureHistoryScope: () => {
+      const remote: RemoteHistoryOpenScope = {
+        initialScope: 'all',
+        directory: () => ({ available: false, reason: 'directory-unavailable' }),
+        isCurrent,
+        subscribe: () => () => {},
+        dispose: () => {},
+      }
+      return { sessionId: undefined, isCurrent, remote }
+    },
   })
   app.start()
   startedApps.add(app)
@@ -359,6 +402,7 @@ test('a fullscreen click inside the REAL History tenant leaves the PANEL as the 
   // Mount the REAL optional seat tenant through the production entry.
   vt.sendInput('\x12') // Ctrl+R
   await vt.waitForRender()
+  await vi.waitFor(() => assert.ok(rowOf(vt, 'beta prompt') >= 0, `the result rows must paint:\n${view(vt)}`))
 
   const panel = (app as unknown as { historyPanel?: Component }).historyPanel
   assert.ok(panel !== undefined, `the real History tenant must be mounted:\n${view(vt)}`)

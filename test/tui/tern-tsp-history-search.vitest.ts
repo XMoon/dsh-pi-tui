@@ -9,48 +9,72 @@
  * as raw terminal bytes and decoded by the SDK's own keyboard; a click is a
  * pane event addressed at the node id the SDK assigned in the committed frame.
  *
- * Every PRESENCE claim waits an authoritative predicate (a settled read, a
- * painted row, an op on the wire); every ABSENCE claim waits one named bounded
- * window. The seat debounces every non-initial query round by the source's own
- * `HISTORY_SEARCH_DEBOUNCE_MS`, so a query-round claim waits the REQUEST, never
- * a frame count.
+ * The History authority is the official Remote accepted-history seat
+ * (`createRemoteHistorySeat`) over a structural `HistorySearchReadPort` returning
+ * official `HistorySearchResponse`/`HistoryReadTextResponse` DTOs and a
+ * structural `RemoteHistoryOpenScope`. The retired local history source has no
+ * production path here.
+ *
+ * Every PRESENCE claim waits an authoritative predicate (a settled Remote
+ * request, a painted row, the verified exact body readiness, an op on the
+ * wire); every ABSENCE claim waits one named bounded window tied to the Remote
+ * seat's default 75 ms debounce. A query-round claim waits the REQUEST, never a
+ * frame count.
  *
  * EVIDENCE LEVEL: SDK mount + wire. STANDS-IN: the scripted pane is not a
- * physical Tern client, the search source is a scripted `HistorySearchSource`
- * (the real JSONL store, its scope rules and the production persistence owner
- * are `test/integration/tern-tsp-history-search-direct.vitest.ts`), and the
- * application above the mount is the renderer's own bound handlers (the real
- * `SurfaceRuntime` → mount → seat binding and the Session currentness authority
- * are `test/app/tern-tsp-history-search-composition.vitest.ts`). Historical
- * real-client qualification is recorded in PR #566; new client claims require
- * an actual client run.
+ * physical Tern client, the Host read port is scripted (the real Host store,
+ * Remote wire and admission have their own runtime/integration/qualification
+ * suites), and the application above the mount is the renderer's own bound
+ * handlers (the real `SurfaceRuntime` -> mount -> seat binding and the Session
+ * currentness authority are `test/app/tern-tsp-history-search-composition.vitest.ts`).
  *
  * What THIS file owns and no other lane proves: the frozen seat priority and
- * key table (a consumed key never reaches the Composer reducer, `Enter` never
- * submits, `Esc`/`Ctrl+C` never cancel the Agent), the Select-vs-Restore
- * pointer split, the retired-frame and retired-round refusals, the Modal park
- * and resume of the SAME instance, and the capability-negative statement.
+ * key table over the REAL SDK input route (a consumed key never reaches the
+ * Composer reducer, `Enter` never submits, `Esc`/`Ctrl+C` never cancel the
+ * Agent), the Select-vs-Restore/Copy pointer split, the retired-frame and
+ * stale-selection refusals, the Modal park and resume of the SAME instance, the
+ * Remote body-readiness gating of exact Copy/Restore on the wire, the
+ * capability-negative statement and the held-submission restore refusal.
  * @module @xmoon76/dsh-pi-tui/tern-tsp-history-search.vitest
  */
 
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import { test, type TestContext } from 'vitest'
+import { connect, type Session } from '@stencil-hq/tern'
 import { testLifecycle } from '../support/temp-lifecycle.ts'
-import { connect } from '@stencil-hq/tern'
-import type { HistorySearchPage, HistorySearchRequest, HistorySearchResult } from '../../src/client/history/search.ts'
-import { HISTORY_SEARCH_DEBOUNCE_MS, HISTORY_SEARCH_RESULT_LIMIT } from '../../src/client/history/search.ts'
+import type {
+  HistoryReadTextRequest,
+  HistoryReadTextResponse,
+  HistorySearchItem,
+  HistorySearchRequest,
+  HistorySearchResponse,
+  HistorySessionRecallRequest,
+  HistorySessionRecallResponse,
+} from '../../src/runtime/history-search-dto.ts'
+import type { HistorySearchReadPort } from '../../src/runtime/history-search-read-port.ts'
+import type {
+  RemoteHistoryDirectoryState,
+  RemoteHistoryOpenScope,
+} from '../../src/client/history/remote-scope.ts'
+import { createRemoteHistorySeat } from '../../src/runtime/history-search-seat.ts'
+import type { Diag } from '../../src/runtime/process/diagnostics.ts'
 import type { TspHistorySearchBinding } from '../../src/app/surface/runtime.ts'
 import { emptyStatusSnapshot } from '../../src/domain/status/types.ts'
 import { mountTspRenderer, type TspRenderer } from '../../src/tui/tsp/session.ts'
-import { createTspHistorySearch } from '../../src/tui/tsp/history-search.ts'
+import {
+  createTspHistorySearch,
+  type TspHistorySearchPorts,
+  type TspHistorySearchSeat,
+} from '../../src/tui/tsp/history-search.ts'
 import { installTspPane, type TspPane } from '../support/tsp-terminal-fixture.ts'
 import { waitFixedSlice, waitUntil } from '../support/tsp-runner-harness.ts'
 import { clickNodeById, surfaceTexts, wireNodes } from '../support/tsp-picker-wire.ts'
 
-/** The bounded observation window for this file's ABSENCE claims: one debounced
- *  query round plus the SDK's own input dispatch. Every absence claim below
- *  waits exactly this window and then reads the wire. */
-const ABSENCE_WINDOW_MS = HISTORY_SEARCH_DEBOUNCE_MS * 3
+/** The Remote seat's default debounce is 75 ms. The bounded absence window
+ *  covers three debounce intervals plus the SDK's own input dispatch. */
+const REMOTE_DEBOUNCE_MS = 75
+const ABSENCE_WINDOW_MS = REMOTE_DEBOUNCE_MS * 3
 
 const CTRL_R = '\u0012'
 const ENTER = '\r'
@@ -65,29 +89,248 @@ const DOWN = '\u001b[B'
 const PAGE_DOWN = '\u001b[6~'
 const F2 = '\u001bOQ'
 const ALT_UP = '\u001b[1;3A'
+const ALT_DOWN = '\u001b[1;3B'
 const ALT_C = '\u001bc'
 const BACKSPACE = '\u007f'
 
-/** One seeded row. `ts` is absolute so a painted age never rides the clock. */
+const QUIET_DIAG: Diag = {
+  debug: () => {},
+  info: () => {},
+  warn: () => {},
+  error: () => {},
+  dispose: () => {},
+}
+
+function sha256(text: string): string {
+  return createHash('sha256').update(text, 'utf8').digest('hex')
+}
+
+/** One seeded Host row. `ts` is absolute so a painted age never rides the clock. */
 interface SeedRow {
   readonly content: string
   readonly cwd?: string | null
-  readonly ts?: number | null
+  readonly ts?: number
   readonly sessionId?: string
+}
+
+interface RowEntry {
+  readonly content: string
+  readonly item: HistorySearchItem
+}
+
+interface HeldSearch {
+  readonly request: HistorySearchRequest
+  readonly signal: AbortSignal
+}
+
+/** The narrow structural Host read: literal substring filter, real DTO pages,
+ *  exact chunked body reads, and explicit hold/failure controls for the cases
+ *  that need an observable in-flight Remote round. */
+class ScriptedHistoryReadPort implements HistorySearchReadPort {
+  readonly searchRequests: HistorySearchRequest[] = []
+  readonly readRequests: HistoryReadTextRequest[] = []
+  readonly searchSignals: AbortSignal[] = []
+  private readonly initialEntries: RowEntry[] = []
+  private readonly texts = new Map<string, string>()
+  private nextMessageIndex = 0
+  private armedHold = false
+  private failures = 0
+  private pendingHeld: {
+    readonly request: HistorySearchRequest
+    readonly signal: AbortSignal
+    readonly resolve: (response: HistorySearchResponse) => void
+  } | undefined
+
+  constructor(rows: readonly SeedRow[]) {
+    for (const row of rows) this.initialEntries.push(this.addEntry(row))
+  }
+
+  private addEntry(row: SeedRow): RowEntry {
+    const index = this.nextMessageIndex
+    this.nextMessageIndex += 1
+    const sessionId = row.sessionId ?? 'ses_a'
+    const messageId = `m${String(index)}`
+    const content = row.content
+    const contentSha256 = sha256(content)
+    this.texts.set(`${sessionId}\u0000${messageId}`, content)
+    return {
+      content,
+      item: {
+        sessionId,
+        messageId,
+        firstEventSeq: index + 1,
+        acceptedAt: row.ts ?? 1_700_000_000_000 + index * 60_000,
+        effectiveCwd: row.cwd === undefined ? '/work/alpha' : row.cwd,
+        preview: content.split('\n')[0] ?? '',
+        contentLength: content.length,
+        contentSha256,
+        hasNonText: false,
+      },
+    }
+  }
+
+  private matches(request: HistorySearchRequest, entry: RowEntry): boolean {
+    if (request.scope === 'session' && entry.item.sessionId !== request.sessionId) return false
+    if (request.scope === 'directory' && entry.item.effectiveCwd !== request.cwd) return false
+    return request.query === ''
+      || entry.content.toLowerCase().includes(request.query.toLowerCase())
+  }
+
+  private pageFor(request: HistorySearchRequest): HistorySearchResponse {
+    const matched = this.initialEntries.filter(entry => this.matches(request, entry))
+    let start = 0
+    if (request.cursor !== undefined) {
+      const parsed = /^cursor-(\d+)$/u.exec(request.cursor)
+      assert.ok(parsed, `unexpected scripted cursor ${JSON.stringify(request.cursor)}`)
+      start = Number(parsed[1])
+    }
+    const end = Math.min(matched.length, start + request.limit)
+    return {
+      kind: 'ready',
+      generation: 'gen-1',
+      items: matched.slice(start, end).map(entry => entry.item),
+      nextCursor: end < matched.length ? `cursor-${String(end)}` : null,
+    }
+  }
+
+  holdNext(): void {
+    this.armedHold = true
+  }
+
+  failNext(): void {
+    this.failures += 1
+  }
+
+  held(): HeldSearch {
+    const pending = this.pendingHeld
+    assert.ok(pending, 'the seat issued the expected held Remote read')
+    return { request: pending.request, signal: pending.signal }
+  }
+
+  resolveHeld(rows: readonly SeedRow[] = []): void {
+    const pending = this.pendingHeld
+    assert.ok(pending, 'a held Remote search exists')
+    this.pendingHeld = undefined
+    const entries = rows.map(row => this.addEntry(row))
+    pending.resolve({
+      kind: 'ready',
+      generation: 'gen-1',
+      items: entries.map(entry => entry.item),
+      nextCursor: null,
+    })
+  }
+
+  async search(request: HistorySearchRequest, signal: AbortSignal): Promise<HistorySearchResponse> {
+    this.searchRequests.push(request)
+    this.searchSignals.push(signal)
+    if (signal.aborted) throw new DOMException('aborted', 'AbortError')
+    if (this.failures > 0) {
+      this.failures -= 1
+      throw new Error('simulated read failure')
+    }
+    if (this.armedHold || request.query === 'hold') {
+      this.armedHold = false
+      assert.equal(this.pendingHeld, undefined, 'only one scripted search is held at a time')
+      let resolve!: (response: HistorySearchResponse) => void
+      const promise = new Promise<HistorySearchResponse>((accept) => { resolve = accept })
+      this.pendingHeld = { request, signal, resolve }
+      return promise
+    }
+    return this.pageFor(request)
+  }
+
+  async readText(request: HistoryReadTextRequest, signal: AbortSignal): Promise<HistoryReadTextResponse> {
+    this.readRequests.push(request)
+    if (signal.aborted) throw new DOMException('aborted', 'AbortError')
+    const text = this.texts.get(`${request.sessionId}\u0000${request.messageId}`)
+    if (text === undefined) return { kind: 'unavailable', reason: 'not-found' }
+    const chunk = text.slice(request.offset, request.offset + request.limit)
+    const nextOffset = request.offset + chunk.length < text.length ? request.offset + chunk.length : null
+    return { kind: 'ready', chunk, nextOffset, contentLength: text.length }
+  }
+
+  async readSessionRecall(
+    request: HistorySessionRecallRequest,
+    signal: AbortSignal,
+  ): Promise<HistorySessionRecallResponse> {
+    if (signal.aborted) throw new DOMException('aborted', 'AbortError')
+    return { kind: 'ready', sessionId: request.sessionId, items: [] }
+  }
+}
+
+const DEFAULT_ROWS: readonly SeedRow[] = [
+  { content: 'alpha one' },
+  { content: 'beta two about tern' },
+  { content: 'gamma three\nwith a second line' },
+]
+
+interface TestScope {
+  readonly face: RemoteHistoryOpenScope
+  readonly sessionId: string | undefined
+  disposeCount(): number
+  subscribeCount(): number
+  invalidate(): void
+  setDirectory(next: RemoteHistoryDirectoryState): void
+}
+
+function createScope(
+  sessionId: string | undefined,
+  options: {
+    readonly isCurrent?: () => boolean
+    readonly directory?: RemoteHistoryDirectoryState
+  } = {},
+): TestScope {
+  let disposed = 0
+  let subscriptions = 0
+  let invalidated = false
+  let directory: RemoteHistoryDirectoryState = options.directory ?? {
+    available: true,
+    cwd: '/work/alpha',
+  }
+  const listeners = new Set<() => void>()
+  const face: RemoteHistoryOpenScope = {
+    initialScope: sessionId === undefined ? 'all' : 'session',
+    directory: () => directory,
+    isCurrent: () => !invalidated && disposed === 0 && (options.isCurrent?.() ?? true),
+    subscribe(listener) {
+      subscriptions += 1
+      listeners.add(listener)
+      return () => { listeners.delete(listener) }
+    },
+    dispose() {
+      disposed += 1
+      listeners.clear()
+    },
+  }
+  return {
+    face,
+    sessionId,
+    disposeCount: () => disposed,
+    subscribeCount: () => subscriptions,
+    invalidate() {
+      invalidated = true
+      for (const listener of [...listeners]) listener()
+    },
+    setDirectory(next) {
+      directory = next
+      for (const listener of [...listeners]) listener()
+    },
+  }
 }
 
 interface HistoryPane {
   readonly pane: TspPane
   readonly renderer: TspRenderer
+  readonly session: Session
+  readonly port: ScriptedHistoryReadPort
+  readonly scopes: TestScope[]
   readonly calls: Record<'submits' | 'cancels' | 'exits' | 'steers' | 'pastes' | 'notes' | 'receipts', number>
-  readonly permissions: string[]
   readonly copies: string[]
   readonly requests: HistorySearchRequest[]
-  /** Releases the read the scripted source parked on the query `hold`. */
-  resolveHeld: (page: HistorySearchPage) => void
-  /** Park the NEXT read the seat issues until {@link resolveHeld} runs. */
-  holdNext: () => void
+  holdNext(): void
+  resolveHeld(rows?: readonly SeedRow[]): void
   composer(): { text: string; cursor: number }
+  actionsEnabled(): boolean
   cardPainted(): boolean
   cardSerials(): string[]
   texts(): string[]
@@ -95,10 +338,9 @@ interface HistoryPane {
   queryField(): { text: string; cursor: number } | undefined
   ops(kind: 'focus' | 'reveal' | 'scroll'): string[][]
   ids(match: RegExp): string[]
+  roleIds(role: string): string[]
   key(bytes: string): void
   click(id: string): void
-  /** A gesture expected to be REFUSED: it owes no frame, so waiting for one
-   *  would turn a correct refusal into a timeout. */
   clickRefused(id: string): void
   painted(predicate: () => boolean, label: string): Promise<void>
   observeAbsence(): Promise<void>
@@ -113,62 +355,11 @@ interface MountOptions {
   /** `null` = a sessionless start (no live Session identity at open). */
   readonly sessionId?: string | null
   readonly isCurrent?: () => boolean
-  readonly cwd?: string
-  readonly copyOk?: boolean
+  readonly directory?: RemoteHistoryDirectoryState
+  readonly copyResult?: (text: string) => Promise<boolean>
   readonly nativeInteraction?: boolean
   readonly modelPicker?: boolean
-}
-
-const DEFAULT_ROWS: readonly SeedRow[] = [
-  { content: 'alpha one' },
-  { content: 'beta two about tern' },
-  { content: 'gamma three\nwith a second line' },
-]
-
-/** The scripted source: a literal substring filter, plus a read that PARKS when
- *  the query is exactly `hold` — the stale-round witness. */
-function scriptSource(rows: readonly SeedRow[]): {
-  readonly source: TspHistorySearchBinding['source']
-  readonly armNext: () => void
-  readonly requests: HistorySearchRequest[]
-  resolveHeld: (page: HistorySearchPage) => void
-} {
-  const requests: HistorySearchRequest[] = []
-  const toResult = (row: SeedRow, index: number): HistorySearchResult => ({
-    id: `seed.jsonl:${index}`,
-    content: row.content,
-    cwd: row.cwd === undefined ? '/work/alpha' : row.cwd,
-    ts: row.ts === undefined ? 1_700_000_000_000 + index * 60_000 : row.ts,
-    ...(row.sessionId === undefined ? {} : { sessionId: row.sessionId }),
-    sourceFile: 'seed.jsonl',
-    sourceByteOffset: index,
-  })
-  let release: ((page: HistorySearchPage) => void) | undefined
-  let armed = false
-  return {
-    requests,
-    armNext(): void { armed = true },
-    source: {
-      search(request: HistorySearchRequest): Promise<HistorySearchPage> {
-        requests.push(request)
-        if (request.signal?.aborted) return Promise.resolve({ results: [], exhausted: false })
-        // `hold` (the stale-round witness) and an armed next read (the park
-        // window) both park the answer until the case releases it.
-        if (armed || request.query === 'hold') {
-          armed = false
-          return new Promise(resolve => { release = resolve })
-        }
-        const all = rows.map(toResult)
-        return Promise.resolve({
-          results: request.query === ''
-            ? all
-            : all.filter(row => row.content.toLowerCase().includes(request.query.toLowerCase())),
-          exhausted: true,
-        })
-      },
-    },
-    resolveHeld: (page: HistorySearchPage) => { release?.(page) },
-  }
+  readonly onFatal?: (error: unknown) => void
 }
 
 async function mountHistoryPane(
@@ -186,27 +377,35 @@ async function mountHistoryPane(
   const session = await connect({ timeout: 500, exitHooks: false })
   assert.ok(session, 'the scripted pane connects through the shipped SDK')
 
-  const scripted = scriptSource(options.rows ?? DEFAULT_ROWS)
+  const port = new ScriptedHistoryReadPort(options.rows ?? DEFAULT_ROWS)
+  const sessionId = options.sessionId === undefined
+    ? 'ses_a'
+    : options.sessionId === null ? undefined : options.sessionId
+  const scopes: TestScope[] = []
   const calls = { submits: 0, cancels: 0, exits: 0, steers: 0, pastes: 0, notes: 0, receipts: 0 }
-  /** The Permission write is a SEPARATE witness: it records the id the app was
-   *  asked to select, so a refusal is provable rather than assumed. */
-  const permissions: string[] = []
   const copies: string[] = []
   const renderer = mountTspRenderer(session, {
-    copyVisual: async (text) => { copies.push(text); return options.copyOk !== false },
+    copyVisual: async (text) => {
+      copies.push(text)
+      return options.copyResult === undefined ? true : options.copyResult(text)
+    },
     requestExit: () => { calls.exits += 1 },
-    onFatal: (error) => { throw error },
+    onFatal: options.onFatal ?? ((error) => { throw error }),
   })
   life.defer(() => renderer.dispose())
   if (options.binding !== 'none') {
-    const sessionId = options.sessionId === undefined ? 'ses_a' : options.sessionId
     renderer.bindHistorySearch(options.binding ?? {
-      source: scripted.source,
-      cwd: () => options.cwd ?? '/work/alpha',
-      captureScope: () => ({
-        sessionId: sessionId === null ? undefined : sessionId,
-        isCurrent: options.isCurrent ?? (() => true),
-      }),
+      captureScope: () => {
+        const scope = createScope(sessionId, {
+          ...(options.isCurrent === undefined ? {} : { isCurrent: options.isCurrent }),
+          ...(options.directory === undefined ? {} : { directory: options.directory }),
+        })
+        scopes.push(scope)
+        return { sessionId, isCurrent: () => scope.face.isCurrent(), remote: scope.face }
+      },
+      read: port,
+      diag: QUIET_DIAG,
+      createRemoteSeat: createRemoteHistorySeat,
     })
   }
   renderer.bindInput({
@@ -216,8 +415,7 @@ async function mountHistoryPane(
     steer: () => { calls.steers += 1 },
     pasteMedia: () => { calls.pastes += 1 },
     pastedPath: () => { calls.receipts += 1 },
-    // The Permission business write the review named: counted, never faked.
-    selectPermission: (id: string) => { permissions.push(id) },
+    selectPermission: () => {},
     admitPastedPathDelivery: () => true,
     shouldRememberInput: () => true,
     noteUserInput: () => { calls.notes += 1 },
@@ -238,15 +436,23 @@ async function mountHistoryPane(
   return {
     pane,
     renderer,
+    session,
+    port,
+    scopes,
     calls,
-    permissions,
     copies,
-    requests: scripted.requests,
-    resolveHeld: scripted.resolveHeld,
-    holdNext: () => scripted.armNext(),
+    requests: port.searchRequests,
+    holdNext: () => port.holdNext(),
+    resolveHeld: (rows = []) => port.resolveHeld(rows),
     composer: () => {
       const node = wireNodes(pane).find(candidate => candidate.id === 'dock.quiet-composer.composer')
       return { text: String(node?.p.text ?? ''), cursor: Number(node?.p.cursor ?? 0) }
+    },
+    actionsEnabled: () => {
+      const copy = wireNodes(pane).find(node => /-copy$/u.test(node.id))
+      if (copy === undefined) return false
+      const attrs = copy.p['attrs'] as Record<string, unknown> | undefined
+      return attrs?.['aria-disabled'] !== 'true'
     },
     cardPainted: () => wireNodes(pane).some(node => node.id.includes('history-card')),
     cardSerials: () => [...new Set(wireNodes(pane)
@@ -263,40 +469,103 @@ async function mountHistoryPane(
       .flatMap(frame => frame.ops.filter(op => op[0] === kind))
       .map(op => op.map(entry => typeof entry === 'string' ? entry : JSON.stringify(entry ?? null))),
     ids: (match) => wireNodes(pane).map(node => node.id).filter(id => match.test(id)),
+    roleIds: (role) => wireNodes(pane)
+      .filter(node => node.p['role'] === role)
+      .map(node => node.id),
     key(bytes: string) { pane.key(bytes) },
     click(id: string) { clickNodeById(pane, id) },
-    /** A gesture that is expected to be REFUSED: it owes no frame, so waiting
-     *  for one would turn a correct refusal into a timeout. */
     clickRefused(id: string) { clickNodeById(pane, id) },
     async painted(predicate, label) { await waitUntil(label, predicate) },
     async observeAbsence() {
-      // reason: the absence contract is "no later round and no repaint", which
-      // is only observable as a bounded window over the debounced round length.
+      // reason: the absence contract is "no later debounced round and no
+      // repaint", which is observable only as a bounded window over the Remote
+      // seat's default debounce interval plus SDK input dispatch.
       await waitFixedSlice(ABSENCE_WINDOW_MS)
+    },
+  }
+}
+
+interface SeatFixtureOptions {
+  readonly rows?: readonly SeedRow[]
+  readonly sessionId?: string | null
+  readonly isCurrent?: () => boolean
+  readonly directory?: RemoteHistoryDirectoryState
+  readonly ports?: Partial<TspHistorySearchPorts>
+}
+
+interface SeatFixture {
+  readonly seat: TspHistorySearchSeat
+  readonly port: ScriptedHistoryReadPort
+  readonly scopes: TestScope[]
+  readonly fatal: unknown[]
+  readonly secondary: Array<[unknown, unknown]>
+  scope(): TestScope
+}
+
+function makeHistorySeat(t: TestContext, options: SeatFixtureOptions = {}): SeatFixture {
+  const sessionId = options.sessionId === undefined
+    ? 'ses_a'
+    : options.sessionId === null ? undefined : options.sessionId
+  const port = new ScriptedHistoryReadPort(options.rows ?? DEFAULT_ROWS)
+  const scopes: TestScope[] = []
+  const fatal: unknown[] = []
+  const secondary: Array<[unknown, unknown]> = []
+  const seat = createTspHistorySearch({
+    admitted: () => true,
+    requestRender: () => {},
+    setFocus: () => {},
+    restoreToComposer: () => {},
+    composerWritable: () => true,
+    copyRaw: () => {},
+    reveal: () => {},
+    scroll: () => {},
+    reportFatal: (error) => { fatal.push(error) },
+    reportSecondaryFailure: (error, second) => { secondary.push([error, second]) },
+    ...options.ports,
+  }, {
+    captureScope: () => {
+      const scope = createScope(sessionId, {
+        ...(options.isCurrent === undefined ? {} : { isCurrent: options.isCurrent }),
+        ...(options.directory === undefined ? {} : { directory: options.directory }),
+      })
+      scopes.push(scope)
+      return { sessionId, isCurrent: () => scope.face.isCurrent(), remote: scope.face }
+    },
+    read: port,
+    diag: QUIET_DIAG,
+    createRemoteSeat: createRemoteHistorySeat,
+  }, () => true)
+  t.onTestFinished(() => { seat.retire() })
+  return {
+    seat,
+    port,
+    scopes,
+    fatal,
+    secondary,
+    scope: () => {
+      const scope = scopes.at(-1)
+      assert.ok(scope, 'the seat captured one Host scope')
+      return scope
     },
   }
 }
 
 // ── A. Opening the seat ──────────────────────────────────────────────────────
 
-test('Ctrl+R opens ONE card above the ONE composer and reads the recent page at once with an empty query', async (t) => {
+test('Ctrl+R opens ONE card above the ONE composer and reads the Session page at once with an empty query', async (t) => {
   const h = await mountHistoryPane(t)
   assert.equal(h.cardPainted(), false, 'no card before the chord')
   h.key(CTRL_R)
   await h.painted(() => h.cardPainted(), 'the card painted')
+  await h.painted(() => h.requests.length === 1, 'the initial Remote search dispatched')
   assert.equal(h.cardSerials().length, 1, 'exactly one card frame')
-  assert.equal(h.requests.length, 1, 'the empty query reads NOW, not after the debounce')
-  assert.deepEqual(
-    {
-      scope: h.requests[0]?.scope,
-      cwd: h.requests[0]?.cwd,
-      sessionId: h.requests[0]?.sessionId,
-      query: h.requests[0]?.query,
-      limit: h.requests[0]?.limit,
-    },
-    { scope: 'session', cwd: '/work/alpha', sessionId: 'ses_a', query: '', limit: 200 },
-    'the request carries the open-time scope, cwd, Session identity and the source row cap',
-  )
+  const request = h.requests[0]!
+  assert.equal(request.scope, 'session', 'the open uses the Session default scope')
+  assert.equal('sessionId' in request ? request.sessionId : undefined, 'ses_a')
+  assert.equal(request.query, '', 'the initial query is empty')
+  assert.equal(request.limit, 25, 'the Remote Host page limit is requested')
+  assert.equal('cwd' in request, false, 'a Session request carries no cwd')
+  assert.equal('cursor' in request, false, 'the first page carries no cursor')
   await h.painted(() => h.texts().some(text => text === 'Results · 3 shown'), 'the settled counter')
   assert.ok(h.texts().includes('Input History'), 'the card names itself')
   assert.equal(h.composer().text, '', 'opening never touches the draft')
@@ -305,18 +574,28 @@ test('Ctrl+R opens ONE card above the ONE composer and reads the recent page at 
   assert.ok(h.ops('focus').at(-1)?.[1]?.endsWith('-query'), 'the query field owns the hardware caret')
 })
 
-test('a sessionless start defaults to Directory and its Scope ring never offers Session', async (t) => {
+test('a sessionless start defaults to All and its Scope ring never offers Session', async (t) => {
   const h = await mountHistoryPane(t, { sessionId: null })
   h.key(CTRL_R)
   await h.painted(() => h.requests.length === 1, 'the sessionless first round')
-  assert.equal(h.requests[0]?.scope, 'current', 'no Session scope without a live identity')
-  assert.equal(h.requests[0]?.sessionId, undefined, 'and no session identity is sent either')
-  await h.painted(() => h.texts().includes('Scope: Directory ⌄'), 'the Scope control states the current scope')
+  const first = h.requests[0]!
+  assert.equal(first.scope, 'all', 'no Session identity means the All default')
+  assert.equal('sessionId' in first, false, 'and no session identity is sent either')
+  assert.equal('cwd' in first, false, 'an All request carries no cwd')
+  await h.painted(() => h.texts().includes('Scope: All ⌄'), 'the Scope control states All')
   h.key(TAB)
-  await h.painted(() => h.requests.at(-1)?.scope === 'all', 'Tab walked Directory → All')
+  await h.painted(() => h.requests.length === 2 && h.requests.at(-1)?.scope === 'directory',
+    'Tab walked All → Directory')
+  const directory = h.requests.at(-1)!
+  assert.equal('cwd' in directory ? directory.cwd : undefined, '/work/alpha',
+    'Directory carries the opened Host directory')
+  assert.equal('sessionId' in directory, false)
+  await h.painted(() => h.texts().includes('Scope: Directory ⌄'), 'the control reads Directory')
   h.key(TAB)
-  await h.painted(() => h.requests.length === 3, 'the third round started')
-  assert.equal(h.requests.at(-1)?.scope, 'current', 'and the ring never includes Session')
+  await h.painted(() => h.requests.length === 3 && h.requests.at(-1)?.scope === 'all',
+    'Tab walked Directory → All')
+  assert.equal(h.requests.some(request => request.scope === 'session'), false,
+    'a sessionless card never sends a Session request')
 })
 
 test('a mounted renderer with no History plane states the refusal and keeps its draft and keys', async (t) => {
@@ -337,7 +616,7 @@ test('a pane that never negotiated the card kinds and scroll feature gets no hal
   await h.painted(() => h.texts().some(text => text === 'Input history search is unavailable in this Tern pane.'),
     'the same explicit refusal')
   assert.equal(h.cardPainted(), false, 'no card without the negotiated kinds and the scroll feature')
-  assert.deepEqual(h.requests, [], 'the source was never queried')
+  assert.deepEqual(h.requests, [], 'the Remote port was never queried')
 })
 
 // ── B. Restore is a draft write, never a submission ──────────────────────────
@@ -345,14 +624,14 @@ test('a pane that never negotiated the card kinds and scroll feature gets no hal
 test('Enter restores the selected entry as the exact stored text and the NEXT Enter is the only submit', async (t) => {
   const h = await mountHistoryPane(t)
   h.key(CTRL_R)
-  await h.painted(() => h.texts().some(text => text === 'Results · 3 shown'), 'the settled page')
+  await h.painted(() => h.actionsEnabled(), 'the Remote exact body loaded and enabled Restore')
   h.key(ENTER)
   await h.painted(() => h.composer().text !== '', 'the restore committed')
   assert.deepEqual(h.composer(), { text: 'alpha one', cursor: 9 },
     'the exact content replaced the draft with the caret at its end')
   assert.equal(h.calls.submits, 0, 'restore is never a submission')
   assert.equal(h.calls.notes, 0, 'and it is not user-input activity either')
-  assert.equal(h.cardPainted(), false, 'the card closed with the restore')
+  await h.painted(() => !h.cardPainted(), 'the card closed with the restore')
   assert.equal(h.ops('focus').at(-1)?.[1], 'dock.quiet-composer.composer', 'the caret returned to the ONE composer')
   h.key(ENTER)
   await h.painted(() => h.calls.submits === 1, 'the later Enter submitted once')
@@ -366,6 +645,8 @@ test('a multi-line entry restores whole with its newline and a later arrow is or
   h.key(DOWN)
   h.key(DOWN)
   await h.painted(() => h.selected()[0]?.includes('gamma three') === true, 'the third row is selected')
+  await h.painted(() => h.actionsEnabled() && h.texts().some(text => text.includes('second line')),
+    'the third row exact Remote body is ready')
   h.key(ENTER)
   await h.painted(() => h.composer().text.includes('second line'), 'the multi-line restore landed')
   assert.equal(h.composer().text, 'gamma three\nwith a second line', 'the FULL original text, newline included')
@@ -400,7 +681,7 @@ for (const [name, chord] of [['Esc', ESCAPE], ['Ctrl+C', CTRL_C]] as const) {
 
 // ── C. The frozen key table ──────────────────────────────────────────────────
 
-test('typing edits only the card query and refilters through the source; the draft never moves', async (t) => {
+test('typing edits only the card query and refilters through the Remote read; the draft never moves', async (t) => {
   const h = await mountHistoryPane(t)
   h.key('mine')
   await h.painted(() => h.composer().text === 'mine', 'the draft reached the editor')
@@ -410,10 +691,11 @@ test('typing edits only the card query and refilters through the source; the dra
   h.key('e')
   h.key('r')
   h.key('n')
-  await h.painted(() => h.requests.at(-1)?.query === 'tern', 'the debounced round carried the current query')
+  await h.painted(() => h.requests.at(-1)?.query === 'tern', 'the debounced Remote round carried the current query')
   assert.deepEqual(h.queryField(), { text: 'tern', cursor: 4 }, 'the card field holds the query with its caret')
   assert.equal(h.composer().text, 'mine', 'the composer draft is untouched')
   await h.painted(() => h.texts().some(text => text === 'Results · 1 shown'), 'only the matching row is shown')
+  await h.painted(() => h.actionsEnabled(), 'the filtered exact Remote body is ready')
   h.key(ENTER)
   await h.painted(() => h.composer().text !== 'mine', 'the filtered row restored')
   assert.equal(h.composer().text, 'beta two about tern', 'the filtered row is what restored')
@@ -456,12 +738,15 @@ test('Tab and Shift+Tab cycle the scope with the query preserved in the frozen o
   h.key('e')
   await h.painted(() => h.requests.at(-1)?.scope === 'session' && h.requests.at(-1)?.query === 'one', 'the typed round')
   h.key(TAB)
-  await h.painted(() => h.requests.at(-1)?.scope === 'current', 'Tab → Directory')
+  await h.painted(() => h.requests.at(-1)?.scope === 'directory' && h.requests.at(-1)?.query === 'one',
+    'Tab → Directory')
   h.key(TAB)
-  await h.painted(() => h.requests.at(-1)?.scope === 'all', 'Tab → All')
+  await h.painted(() => h.requests.at(-1)?.scope === 'all' && h.requests.at(-1)?.query === 'one',
+    'Tab → All')
   assert.equal(h.requests.at(-1)?.query, 'one', 'the query string survived both switches')
   h.key(SHIFT_TAB)
-  await h.painted(() => h.requests.at(-1)?.scope === 'current', 'Shift+Tab walks back')
+  await h.painted(() => h.requests.at(-1)?.scope === 'directory' && h.requests.at(-1)?.query === 'one',
+    'Shift+Tab walks back')
   await h.painted(() => h.texts().includes('Scope: Directory ⌄'), 'and the control reads it')
 })
 
@@ -477,9 +762,11 @@ test('Up/Down walk the selection with one reveal and clamp at both ends instead 
   assert.deepEqual(h.selected(), ['›beta two about tern'], 'and the highlight moved down')
   h.key(UP)
   await h.painted(() => h.selected()[0]?.includes('alpha one') === true, 'back up')
+  const revealsAfterUp = h.ops('reveal').length
   h.key(UP)
   await h.observeAbsence()
   assert.deepEqual(h.selected(), ['›alpha one'], 'the first row clamps — it never wraps to the last')
+  assert.equal(h.ops('reveal').length, revealsAfterUp, 'a clamped move issues no reveal')
 })
 
 test('PageDown steps the selection by the page budget and clamps at the last row', async (t) => {
@@ -496,6 +783,33 @@ test('PageDown steps the selection by the page budget and clamps at the last row
   assert.equal(h.composer().text, '', 'and paging never wrote the draft')
 })
 
+test('Down at the tail requests the Remote cursor once and the appended page is navigable and restorable', async (t) => {
+  const rows = Array.from({ length: 26 }, (_unused, index) => ({ content: `row ${index}` }))
+  const h = await mountHistoryPane(t, { rows })
+  h.key(CTRL_R)
+  await h.painted(() => h.texts().some(text => text === 'Results · 25 shown'), 'the first Host page painted')
+  assert.equal(h.requests.length, 1)
+  assert.equal(h.requests[0]?.limit, 25)
+  assert.equal(h.ids(/-o\d+$/).length, 25, 'every row of the Host page is a real painted cell')
+  for (let step = 0; step < 4; step += 1) h.key(PAGE_DOWN)
+  await h.painted(() => h.selected()[0]?.includes('row 24') === true, 'the walk reached the tail of page one')
+  h.holdNext()
+  h.key(DOWN)
+  await h.painted(() => h.requests.length === 2 && h.requests.at(-1)?.cursor === 'cursor-25',
+    'Down at the tail requested the Host cursor page')
+  assert.equal(h.requests.at(-1)?.scope, 'session')
+  await h.painted(() => h.texts().some(text => text.startsWith('Results · 25 shown · Loading more')),
+    'the in-flight More state is painted')
+  h.resolveHeld([{ content: 'second page row' }])
+  await h.painted(() => h.texts().some(text => text === 'Results · 26 shown'), 'the appended page counted')
+  await h.painted(() => h.texts().some(text => text.includes('second page row')), 'the appended row painted')
+  h.key(DOWN)
+  await h.painted(() => h.selected()[0]?.includes('second page row') === true, 'the appended row is selectable')
+  await h.painted(() => h.actionsEnabled(), 'the appended row exact Remote body is ready')
+  h.key(ENTER)
+  await h.painted(() => h.composer().text === 'second page row', 'the appended row restored')
+})
+
 test('Alt arrows scroll the Preview container only and never move the selection', async (t) => {
   const h = await mountHistoryPane(t)
   h.key(CTRL_R)
@@ -503,12 +817,13 @@ test('Alt arrows scroll the Preview container only and never move the selection'
   const selectedBefore = h.selected()
   const before = h.ops('scroll').length
   h.key(ALT_UP)
-  await h.painted(() => h.ops('scroll').length > before, 'the mount issued a native scroll op')
+  await h.painted(() => h.ops('scroll').length === before + 1
+    && String(h.ops('scroll').at(-1)?.[2]) === 'line-up', 'the mount issued a native scroll op')
   assert.ok(String(h.ops('scroll').at(-1)?.[1]).endsWith('-preview-scroll'),
     'addressed at the Preview container of this frame')
-  assert.equal(String(h.ops('scroll').at(-1)?.[2]), 'line-up', 'one line up')
-  h.key(ALT_UP)
-  await h.painted(() => h.ops('scroll').length > before + 1, 'a second scroll op')
+  h.key(ALT_DOWN)
+  await h.painted(() => h.ops('scroll').length === before + 2
+    && String(h.ops('scroll').at(-1)?.[2]) === 'line-down', 'a second scroll op')
   assert.deepEqual(h.selected(), selectedBefore, 'the result highlight never moved')
   assert.equal(h.calls.submits, 0, 'and no scroll gesture leaked into a submission')
 })
@@ -521,7 +836,8 @@ test('F2 toggles the SAME card with its query and selection, never a second surf
   h.key('n')
   h.key('e')
   await h.painted(() => h.requests.at(-1)?.query === 'one', 'the typed round')
-  await h.painted(() => h.selected().length === 1, 'the filtered row committed')
+  await h.painted(() => h.selected().length === 1 && h.selected()[0]?.includes('alpha one') === true,
+    'the filtered row committed')
   const queryBefore = h.queryField()?.text
   const selectedBefore = h.selected()
   const cardBefore = h.cardSerials()[0]
@@ -553,8 +869,9 @@ test('a second Ctrl+R keeps ONE live card instance and starts no new read', asyn
   const serialBefore = h.cardSerials()[0]
   const focusBefore = h.ops('focus').length
   h.key(CTRL_R)
-  await h.painted(() => h.ops('focus').length > focusBefore && h.ops('focus').at(-1)?.[1]?.endsWith('-query') === true, 'the caret went back to the query')
-  assert.equal(h.requests.length, requestsBefore, 'no second open re-queried the source')
+  await h.painted(() => h.ops('focus').length > focusBefore && h.ops('focus').at(-1)?.[1]?.endsWith('-query') === true,
+    'the caret went back to the query')
+  assert.equal(h.requests.length, requestsBefore, 'no second open re-queried the Remote port')
   assert.equal(h.cardSerials().length, 1, 'still exactly one card')
   assert.equal(h.cardSerials()[0], serialBefore, 'the SAME instance, not a replacement')
   assert.equal(h.queryField()?.text, 'tern', 'its query and selection stayed put')
@@ -572,12 +889,13 @@ test('a result row click selects only; the explicit Restore button is the one co
   await h.painted(() => h.selected()[0]?.includes('beta two') === true, 'the row click moved the selection')
   assert.equal(h.composer().text, '', 'a row click never writes the composer')
   assert.equal(h.calls.submits, 0, 'and never submits')
+  await h.painted(() => h.actionsEnabled(), 'the clicked row exact Remote body is ready')
   const restore = h.ids(/-restore$/)[0]
   assert.ok(restore !== undefined, 'the card carries one real Restore button')
   h.click(restore!)
   await h.painted(() => h.composer().text !== '', 'the restore committed')
   assert.equal(h.composer().text, 'beta two about tern', 'the row the pointer selected, byte for byte')
-  assert.equal(h.cardPainted(), false, 'and the card closed')
+  await h.painted(() => !h.cardPainted(), 'and the card closed')
   assert.equal(h.calls.submits, 0, 'still zero submissions from the whole pointer walk')
 })
 
@@ -585,13 +903,14 @@ test('a click addressed at a retired frame acts on nothing — not the row, not 
   const h = await mountHistoryPane(t)
   h.key(CTRL_R)
   await h.painted(() => h.ids(/-o\d$/).length === 3, 'the first page')
+  await h.painted(() => h.actionsEnabled(), 'the first exact Remote body is ready')
   const staleRow = h.ids(/-o\d$/)[2]!
   const staleRestore = h.ids(/-restore$/)[0]!
   h.key('t')
   h.key('e')
   h.key('r')
   h.key('n')
-  await h.painted(() => h.requests.at(-1)?.query === 'tern', 'the newer round reached the source')
+  await h.painted(() => h.requests.at(-1)?.query === 'tern', 'the newer Remote round reached the port')
   await h.painted(() => h.selected()[0]?.includes('beta two') === true, 'the newer round repainted its own ids')
   assert.notEqual(h.ids(/-o\d$/)[0], staleRow, 'the live row id belongs to a NEWER frame')
   h.click(staleRow)
@@ -608,10 +927,14 @@ test('Scope, Expand, Close and Copy are el buttons whose click runs exactly one 
   const h = await mountHistoryPane(t)
   h.key(CTRL_R)
   await h.painted(() => h.ids(/-scope$/).length === 1, 'the Scope control is one el button, not blue text')
+  await h.painted(() => h.actionsEnabled(), 'the initial exact Remote body is ready')
   h.click(h.ids(/-scope$/)[0]!)
-  await h.painted(() => h.requests.at(-1)?.scope === 'current', 'the Scope click re-queried through the same intent')
+  await h.painted(() => h.requests.at(-1)?.scope === 'directory', 'the Scope click re-queried through the same intent')
+  await h.painted(() => h.texts().includes('Scope: Directory ⌄')
+    && h.texts().some(text => text === 'Results · 3 shown'), 'the Directory page painted')
   h.click(h.ids(/-expand$/)[0]!)
   await h.painted(() => h.texts().includes('Collapse'), 'the Expand click toggled the same card')
+  await h.painted(() => h.actionsEnabled(), 'the Directory exact Remote body is ready')
   h.click(h.ids(/-copy$/)[0]!)
   await h.painted(() => h.copies.length === 1, 'the Copy click reached the copy policy')
   assert.deepEqual(h.copies, ['alpha one'], 'the raw stored content, not a rendered row')
@@ -627,7 +950,8 @@ test('a stale Scope-frame click cannot re-scope the live card or start an older 
   await h.painted(() => h.ids(/-scope$/).length === 1, 'the first frame')
   const staleScope = h.ids(/-scope$/)[0]!
   h.key(TAB)
-  await h.painted(() => h.requests.at(-1)?.scope === 'current', 'the keyboard switch worked')
+  await h.painted(() => h.requests.at(-1)?.scope === 'directory', 'the keyboard switch worked')
+  await h.painted(() => h.texts().includes('Scope: Directory ⌄'), 'the live scope painted')
   const roundsBefore = h.requests.length
   h.click(staleScope)
   await h.observeAbsence()
@@ -643,6 +967,7 @@ test('Alt+C copies the exact stored text, keeps the card open and states the out
   await h.painted(() => h.selected().length === 1, 'the page settled')
   h.key(DOWN)
   await h.painted(() => h.selected()[0]?.includes('beta two') === true, 'the selection moved')
+  await h.painted(() => h.actionsEnabled(), 'the moved row exact Remote body is ready')
   h.key(ALT_C)
   await h.painted(() => h.copies.length === 1, 'the copy settled')
   assert.deepEqual(h.copies, ['beta two about tern'], 'the raw content of the selected row')
@@ -653,13 +978,14 @@ test('Alt+C copies the exact stored text, keeps the card open and states the out
 })
 
 test('a failed copy is stated as a failure, not as a success', async (t) => {
-  const h = await mountHistoryPane(t, { copyOk: false })
+  const h = await mountHistoryPane(t, { copyResult: async () => false })
   h.key(CTRL_R)
   await h.painted(() => h.selected().length === 1, 'the page settled')
+  await h.painted(() => h.actionsEnabled(), 'the exact Remote body is ready')
   const copy = h.ids(/-copy$/)[0]
   assert.ok(copy !== undefined, 'Copy all is one el button')
   assert.equal((wireNodes(h.pane).find(node => node.id === copy)?.p['attrs'] as Record<string, unknown> | undefined)?.['aria-disabled'],
-    undefined, 'Copy is enabled while a settled row is selected')
+    undefined, 'Copy is enabled while a settled exact row is selected')
   h.key(ALT_C)
   await h.painted(() => h.texts().some(text => text.includes('Failed to copy the history entry')), 'the failure stated')
   assert.equal(h.copies.length, 1, 'one write attempt')
@@ -669,43 +995,20 @@ test('a failed copy is stated as a failure, not as a success', async (t) => {
 test('a Copy outcome whose captured scope went stale never announces itself onto the newer owner', async (t) => {
   let current = true
   let resolveCopy: ((copied: boolean) => void) | undefined
-  const pane = installTspPane({ composerActions: true, historySearch: true })
-  const life = testLifecycle({ after: t.onTestFinished })
-  life.defer(() => pane.restore())
-  const session = await connect({ timeout: 500, exitHooks: false })
-  assert.ok(session, 'the scripted pane connects')
-  const renderer = mountTspRenderer(session, {
-    copyVisual: () => new Promise<boolean>(resolve => { resolveCopy = resolve }),
-    requestExit: () => {},
-    onFatal: (error) => { throw error },
+  const h = await mountHistoryPane(t, {
+    isCurrent: () => current,
+    copyResult: () => new Promise<boolean>((resolve) => { resolveCopy = resolve }),
   })
-  life.defer(() => renderer.dispose())
-  const scripted = scriptSource(DEFAULT_ROWS)
-  renderer.bindHistorySearch({
-    source: scripted.source,
-    cwd: () => '/work/alpha',
-    captureScope: () => ({ sessionId: 'ses_a', isCurrent: () => current }),
-  })
-  renderer.bindInput({
-    exit: () => {}, cancel: () => {}, submit: () => {}, steer: () => {}, pasteMedia: () => {}, pastedPath: () => {},
-    admitPastedPathDelivery: () => true, shouldRememberInput: () => true, noteUserInput: () => {},
-    listContinuedQuestions: () => [], reopenContinuedQuestion: () => false, openModelPicker: () => {},
-    openModelQuick: () => {}, openSessionBrowser: () => {}, sessionBrowserAvailable: () => false, openTasksBrowserUi() {}, tasksBrowserUiAvailable: () => false,
-  })
-  renderer.bindStatusReader({ snapshot: () => emptyStatusSnapshot() })
-  renderer.display.commitDisplaySubject({}, {}, undefined)
-  await waitUntil('the composer frame', () => wireNodes(pane).some(node => node.id === 'dock.quiet-composer.composer'))
-  const copyNotices = () => surfaceTexts(pane, 's1').filter(text => /Copied|Failed to copy the history/.test(text))
-  pane.key(CTRL_R)
-  await waitUntil('the card opened', () => surfaceTexts(pane, 's1').some(text => text === 'Results · 3 shown'))
-  pane.key(ALT_C)
-  await waitUntil('the copy started', () => resolveCopy !== undefined)
+  h.key(CTRL_R)
+  await h.painted(() => h.texts().some(text => text === 'Results · 3 shown'), 'the page settled')
+  await h.painted(() => h.actionsEnabled(), 'the exact Remote body is ready')
+  const copyNotices = (): string[] => h.texts().filter(text => /Copied|Failed to copy the history/.test(text))
+  h.key(ALT_C)
+  await h.painted(() => resolveCopy !== undefined && h.copies.length === 1, 'the copy started')
   assert.equal(copyNotices().length, 0, 'nothing announced before the settlement')
   current = false
   resolveCopy!(true)
-  // reason: a refused settlement writes no frame, so the only observation is a
-  // bounded window over the copy callback plus a later committed repaint.
-  await waitFixedSlice(ABSENCE_WINDOW_MS)
+  await h.observeAbsence()
   assert.equal(copyNotices().length, 0, 'the stale settlement stated nothing on the dock')
 })
 
@@ -741,8 +1044,9 @@ test('a Modal parks the SAME card with its query and selection and it returns wh
   h.key('n')
   h.key('e')
   await h.painted(() => h.requests.at(-1)?.query === 'one', 'the typed round settled')
+  await h.painted(() => h.selected().length === 1 && h.selected()[0]?.includes('alpha one') === true,
+    'the filtered page has one selected row')
   const selectedBefore = h.selected()
-  assert.equal(selectedBefore.length, 1, 'the filtered page has one selected row')
 
   let settled = false
   const outcome = h.renderer.interaction.showApprovalPrompt(
@@ -773,10 +1077,10 @@ test('a card whose captured Session scope stopped being current restores nothing
   let current = true
   const h = await mountHistoryPane(t, { isCurrent: () => current })
   h.key(CTRL_R)
-  await h.painted(() => h.selected().length === 1, 'the card is up while the captured scope is current')
+  await h.painted(() => h.actionsEnabled(), 'the card is up while the captured scope is current')
   current = false
   h.renderer.display.beginSessionHydration()
-  await h.painted(() => !h.cardPainted(), 'the publication commit withdrew the card')
+  await h.painted(() => !h.cardPainted(), 'the hydration commit withdrew the card')
   assert.equal(h.cardPainted(), false, 'the stale card left the frame')
   h.key(ENTER)
   await h.observeAbsence()
@@ -784,7 +1088,28 @@ test('a card whose captured Session scope stopped being current restores nothing
   assert.equal(h.calls.submits, 0, 'and Enter did not degrade into a submission of an empty draft either')
 })
 
-test('a late answer for a retired round commits nothing even when the source ignored its abort', async (t) => {
+test('a stale row click and arrow are refused while a newer Remote round is in flight', async (t) => {
+  const h = await mountHistoryPane(t)
+  h.key(CTRL_R)
+  await h.painted(() => h.selected().length === 1, 'the settled page painted with a selection')
+  const staleRow = h.ids(/-o\d+$/)[1] ?? h.ids(/-o\d+$/)[0]
+  assert.ok(staleRow !== undefined, 'the settled page painted a row')
+  h.holdNext()
+  h.key('n')
+  await h.painted(() => h.requests.at(-1)?.query === 'n', 'the newer Remote round started')
+  await h.painted(() => h.texts().some(text => text === 'Searching…'), 'the header says Searching')
+  assert.deepEqual(h.selected(), [], 'the in-flight round keeps no selectable rows')
+  const requestsBefore = h.requests.length
+  h.clickRefused(staleRow)
+  h.key(DOWN)
+  await h.observeAbsence()
+  assert.deepEqual(h.selected(), [], 'neither the stale click nor the arrow selected a row')
+  assert.equal(h.requests.length, requestsBefore, 'and neither started another read')
+  h.resolveHeld([{ content: 'newer page row' }])
+  await h.painted(() => h.selected()[0]?.includes('newer page row') === true, 'the newer page arrived with its own selection')
+})
+
+test('a late answer for a retired round commits nothing even when the read ignores its abort', async (t) => {
   const h = await mountHistoryPane(t)
   h.key(CTRL_R)
   await h.painted(() => h.requests.length === 1, 'the first round')
@@ -795,13 +1120,8 @@ test('a late answer for a retired round commits nothing even when the source ign
   await h.painted(() => h.requests.at(-1)?.query === 'hold', 'the held round started')
   h.key(ESCAPE)
   await h.painted(() => !h.cardPainted(), 'the card closed')
-  h.resolveHeld({
-    results: [{
-      id: 'ghost:0', content: 'ghost row from a retired round', cwd: '/work/alpha',
-      ts: 1_800_000_000_000, sourceFile: 'ghost', sourceByteOffset: 0,
-    }],
-    exhausted: true,
-  })
+  await h.painted(() => h.port.searchSignals.at(-1)?.aborted === true, 'closing aborted the held Remote read')
+  h.resolveHeld([{ content: 'ghost row from a retired round' }])
   await h.observeAbsence()
   assert.equal(h.cardPainted(), false, 'the retired card did not come back')
   assert.equal(h.texts().some(text => text.includes('ghost row')), false, 'and its rows were never painted')
@@ -810,124 +1130,46 @@ test('a late answer for a retired round commits nothing even when the source ign
 
 // ── G. States that must not lie ──────────────────────────────────────────────
 
-test('a failed read states the failure with one Retry and is never dressed up as empty history', async (t) => {
-  let fail = true
-  const seen: string[] = []
-  const pane = installTspPane({ composerActions: true, historySearch: true })
-  const life = testLifecycle({ after: t.onTestFinished })
-  life.defer(() => pane.restore())
-  const session = await connect({ timeout: 500, exitHooks: false })
-  assert.ok(session, 'the scripted pane connects')
-  const renderer = mountTspRenderer(session, { copyVisual: async () => true, requestExit: () => {}, onFatal: e => { throw e } })
-  life.defer(() => renderer.dispose())
-  renderer.bindHistorySearch({
-    source: {
-      search(request: HistorySearchRequest): Promise<HistorySearchPage> {
-        seen.push(request.query)
-        if (fail) return Promise.reject(new Error('simulated read failure'))
-        return Promise.resolve({
-          results: [{ id: 'r:0', content: `recovered ${request.query}`, cwd: '/work/alpha', ts: 1, sourceFile: 'r', sourceByteOffset: 0 }],
-          exhausted: true,
-        })
-      },
-    },
-    cwd: () => '/work/alpha',
-    captureScope: () => ({ sessionId: 'ses_a', isCurrent: () => true }),
-  })
-  renderer.bindInput({
-    exit: () => {}, cancel: () => {}, submit: () => {}, steer: () => {}, pasteMedia: () => {}, pastedPath: () => {},
-    admitPastedPathDelivery: () => true, shouldRememberInput: () => true, noteUserInput: () => {},
-    listContinuedQuestions: () => [], reopenContinuedQuestion: () => false, openModelPicker: () => {},
-    openModelQuick: () => {}, openSessionBrowser: () => {}, sessionBrowserAvailable: () => false, openTasksBrowserUi() {}, tasksBrowserUiAvailable: () => false,
-  })
-  renderer.bindStatusReader({ snapshot: () => emptyStatusSnapshot() })
-  renderer.display.commitDisplaySubject({}, {}, undefined)
-  await waitUntil('the composer frame', () => wireNodes(pane).some(node => node.id === 'dock.quiet-composer.composer'))
-  const texts = () => surfaceTexts(pane, 's1')
-  const ids = (match: RegExp) => wireNodes(pane).map(node => node.id).filter(id => match.test(id))
-
-  pane.key(CTRL_R)
-  await waitUntil('the failure painted', () => texts().includes('Could not search input history.'))
-  assert.equal(texts().includes('No input history in this scope.'), false,
-    'a failed read is never reported as an empty history')
-  assert.equal(texts().some(text => text.startsWith('Results ·')), false, 'no match counter is claimed either')
-  assert.equal(texts().filter(text => text === 'Could not search input history.').length, 1,
-    'the failure is stated exactly once on the frame')
-  assert.equal(ids(/-retry$/).length, 1, 'the failed state offers exactly one Retry')
-  fail = false
-  clickNodeById(pane, ids(/-retry$/)[0]!)
-  await waitUntil('the retry re-read the current query', () => texts().some(text => text.includes('recovered')))
-  assert.equal(texts().includes('Could not search input history.'), false, 'the failure row went away')
-  assert.deepEqual(seen, ['', ''], 'Retry re-sent the CURRENT scope and query and nothing else')
-})
-
-test('an empty history and a query with no matches each state their own truth', async (t) => {
-  const empty = await mountHistoryPane(t, { rows: [] })
-  empty.key(CTRL_R)
-  await empty.painted(() => empty.texts().includes('No input history in this scope.'),
-    'an exhausted empty page says so')
-  empty.key('z')
-  empty.key('z')
-  empty.key('z')
-  await empty.painted(() => empty.requests.at(-1)?.query === 'zzz', 'the filter round')
-  await empty.painted(() => empty.texts().includes('No matching history.'), 'a query that exhausted the scan')
-})
-
-test('a non-exhaustive first page counts the SHOWN rows and names the remaining budget, never a total', async (t) => {
-  // The scripted pane decodes ONE un-chunked APC frame (its hello `apc` is
-  // 65536), so this page is bounded to what that pane can carry; the row CAP
-  // the seat asks the source for is asserted separately below.
-  const reads: HistorySearchRequest[] = []
-  // The obligation is the source's OWN row cap (200): the seat must neither
-  // auto-chase the continuation nor describe the shown page as a global total.
-  const shown = HISTORY_SEARCH_RESULT_LIMIT
-  const h = await mountHistoryPane(t, {
-    binding: {
-      source: {
-        search: (request: HistorySearchRequest) => {
-          reads.push(request)
-          return Promise.resolve({
-            results: Array.from({ length: shown }, (_unused, index) => ({
-              id: `big.jsonl:${index}`,
-              content: `scanned row ${index}`,
-              cwd: '/work/alpha',
-              ts: 1_700_000_000_000 + index,
-              sourceFile: 'big.jsonl',
-              sourceByteOffset: index,
-            })),
-            // `exhausted: false` with NO continuation is the honest double:
-            // older history remains, and the seat must not auto-chase it.
-            exhausted: false,
-          })
-        },
-      },
-      cwd: () => '/work/alpha',
-      captureScope: () => ({ sessionId: 'ses_a', isCurrent: () => true }),
-    },
-  })
+test('a failed Remote read states the failure with one Retry and is never dressed up as empty history', async (t) => {
+  const h = await mountHistoryPane(t, { rows: [{ content: 'recovered prompt' }] })
+  h.port.failNext()
   h.key(CTRL_R)
-  await h.painted(() => h.texts().some(text => text === `Results · ${shown} shown · older history may remain`),
-    'the counter names the SHOWN page and the remaining budget')
-  assert.equal(reads.at(-1)?.limit, HISTORY_SEARCH_RESULT_LIMIT,
-    'the source row cap was requested, never a scan count')
-  assert.equal(reads.at(-1)?.query, '', 'for the current query')
-  assert.equal(reads.length, 1, 'the first page is ONE read: the continuation is never auto-chased')
-  assert.equal(h.ids(/-o\d+$/).length, shown, 'every row of the full page is a real painted cell')
-  // A full page then walks: the deep row is reachable by paging, and each real
-  // move revealed the row node of the CURRENT frame.
-  const revealsBefore = h.ops('reveal').length
-  for (let step = 0; step < 40; step += 1) h.key(DOWN)
-  await h.painted(() => h.ops('reveal').length > revealsBefore + 30, 'the walk revealed each moved row')
-  await h.painted(() => h.selected()[0]?.includes('scanned row 40') === true, 'the walk arrived')
-  h.key(ENTER)
-  await h.painted(() => h.composer().text.includes('scanned row 40'), 'and the deep row restored')
+  await h.painted(() => h.texts().includes('History request failed'), 'the failure painted')
+  assert.equal(h.texts().includes('No matches'), false,
+    'a failed read is never reported as an empty history')
+  assert.equal(h.texts().some(text => text.startsWith('Results ·')), false, 'no match counter is claimed either')
+  assert.equal(h.texts().filter(text => text === 'History request failed').length, 1,
+    'the failure is stated exactly once on the frame')
+  const retry = h.roleIds('dsh.history.retry')
+  assert.equal(retry.length, 1, 'the failed state offers exactly one Retry')
+  h.click(retry[0]!)
+  await h.painted(() => h.texts().some(text => text.includes('recovered prompt')),
+    'the Retry re-read the current scope and query')
+  assert.equal(h.texts().includes('History request failed'), false, 'the failure row went away')
+  assert.deepEqual(h.requests.map(request => request.query), ['', ''],
+    'Retry re-sent the CURRENT scope and query and nothing else')
+  assert.deepEqual(h.requests.map(request => request.scope), ['session', 'session'])
+})
+
+test('empty Remote pages state No matches without failure or Retry and a query still dispatches', async (t) => {
+  const h = await mountHistoryPane(t, { rows: [] })
+  h.key(CTRL_R)
+  await h.painted(() => h.texts().includes('No matches'), 'an empty Remote page states its truth')
+  assert.equal(h.roleIds('dsh.history.retry').length, 0, 'an empty page offers no Retry')
+  assert.equal(h.roleIds('dsh.history.more').length, 0, 'an empty page offers no More')
+  h.key('z')
+  h.key('z')
+  h.key('z')
+  await h.painted(() => h.requests.length === 2 && h.requests.at(-1)?.query === 'zzz'
+    && h.texts().includes('No matches'), 'a query round still dispatches and stays truthfully empty')
 })
 
 test('a long entry stays fully readable in the Preview and is restored whole, never truncated', async (t) => {
   const long = `line one\n${'x'.repeat(4000)}\nline three`
   const h = await mountHistoryPane(t, { rows: [{ content: long }] })
   h.key(CTRL_R)
-  await h.painted(() => h.texts().some(text => text.includes('line three')), 'the last source line is painted')
+  await h.painted(() => h.actionsEnabled(), 'the long exact Remote body loaded')
+  assert.ok(h.texts().some(text => text.includes('line three')), 'the last source line is painted')
   assert.equal(h.texts().some(text => text.includes('… more')), false, 'nothing advertises a truncated preview')
   h.key(ENTER)
   await h.painted(() => h.composer().text !== '', 'the restore landed')
@@ -937,17 +1179,17 @@ test('a long entry stays fully readable in the Preview and is restored whole, ne
 // ── H. Untrusted source text can never reach a painted cell ────────────────
 
 test('untrusted history content and metadata are safe on the wire while Copy preserves the raw body', async (t) => {
-  // A legacy or hand-edited JSONL row is UNTRUSTED text: the PiTui panel folds
-  // its cwd and session id before painting them, and the TSP card must not be
-  // the weaker of the two renderers.
+  // A legacy or hand-edited row is UNTRUSTED text: the TSP card must sanitize
+  // every painted value and title/aria while Copy still carries the exact body.
   const hostile = 'a\u001b]52;cOSC52PROBE\u0007b\u001b[31mc\r\u0000d'
   const hostileCwd = '/we/ird\u001b]52;c;QUVDNTJfRlJPTV9DV0Q\u0007path\u0008tail'
   const hostileSession = 'ses\u001b[31m_injected'
   const h = await mountHistoryPane(t, {
     rows: [{ content: hostile, cwd: hostileCwd, sessionId: hostileSession }],
+    sessionId: hostileSession,
   })
   h.key(CTRL_R)
-  await h.painted(() => h.selected().length === 1, 'the hostile row painted')
+  await h.painted(() => h.actionsEnabled(), 'the hostile exact Remote body is ready and selected')
   // The RAW painted values are what the client receives: JSON.stringify would
   // escape a control byte into a literal \u001b sequence and hide the very
   // defect this case exists to catch. Each value is scanned ON ITS OWN — joining
@@ -962,7 +1204,7 @@ test('untrusted history content and metadata are safe on the wire while Copy pre
   assert.equal(attrs.includes('QUVDNTJfRlJPTV9DV0Q'), false, 'the hostile cwd never becomes an OSC 52 payload in a title/aria')
   assert.equal(/\u001b\]52;/.test(attrs), false, `no raw OSC sequence reached an attribute: ${JSON.stringify(attrs).slice(0, 240)}`)
   assert.equal(/\u001b\[31m/.test(attrs), false, 'the hostile session id never carries an SGR sequence into an attribute')
-  await h.key(ALT_C)
+  h.key(ALT_C)
   await h.painted(() => h.copies.length === 1, 'the copy settled')
   assert.equal(h.pane.output.text().includes('OSC52PROBE'), false, 'no hostile OSC payload reached the wire')
   assert.deepEqual(h.copies, [hostile], 'Copy preserves the exact raw body')
@@ -973,403 +1215,16 @@ test('bracketed paste input collapses line breaks and stays control-free in the 
   h.key(CTRL_R)
   await h.painted(() => h.requests.length === 1, 'the first round')
   // A plain typed prefix plus bracketed paste reaches the query; the paste must
-  // collapse to one line before the field and source query consume it.
+  // collapse to one line before the field and the Remote query consume it.
   h.pane.key('a\u001b[200~line-one\nline-two\u001b[201~')
   await h.painted(() => (h.queryField()?.text ?? '').includes('line-one'), 'the pasted text reached the query field')
   const field = h.queryField()
   assert.equal(/[\u0000-\u0008\u000a-\u001f\u007f-\u009f]/.test(field?.text ?? ''), false,
     `the query field carries no control byte: ${JSON.stringify(field)}`)
   assert.equal(field?.text.includes('\n'), false, 'a pasted line break never becomes a second query line')
-  await h.painted(() => h.requests.length >= 2, 'the debounced round started')
-  assert.equal(h.requests.at(-1)?.query.includes('\n'), false, 'and the source query stays one line')
-})
-
-test('holdsSeat covers a Modal park but releases on retire and on a dead captured scope', async (t) => {
-  // The two facts the external review separated: `isOpen` is the KEYBOARD
-  // owner, `holdsSeat` is the SAME card instance's seat LIFECYCLE (open OR
-  // parked). An attachment read that settles under a park must still see the
-  // seat withheld, while a retired or stale card must release it.
-  let current = true
-  const seat = createTspHistorySearch({
-    admitted: () => true,
-    requestRender: () => {},
-    setFocus: () => {},
-    restoreToComposer: () => {},
-    composerWritable: () => true,
-    copyRaw: () => {},
-    reveal: () => {},
-    scroll: () => {},
-    reportFatal: () => {},
-    reportSecondaryFailure: () => {},
-  }, {
-    source: { search: () => Promise.resolve({ results: [], exhausted: true }) },
-    cwd: () => '/work/alpha',
-    captureScope: () => ({ sessionId: 'ses_a', isCurrent: () => current }),
-  }, () => true)
-  t.onTestFinished(() => seat.retire())
-  assert.equal(seat.holdsSeat(), false, 'no card holds the seat before the chord')
-  seat.open()
-  assert.equal(seat.isOpen(), true, 'the open card owns the keys')
-  assert.equal(seat.holdsSeat(), true, 'and holds the Composer seat')
-  seat.syncBlocker(true)
-  assert.equal(seat.isOpen(), false, 'a Modal park takes the keyboard away')
-  assert.equal(seat.holdsSeat(), true, 'but the SAME card still withholds the Composer seat')
-  current = false
-  assert.equal(seat.holdsSeat(), false, 'a dead captured scope releases it even while parked')
-  current = true
-  seat.syncBlocker(false)
-  seat.open()
-  assert.equal(seat.holdsSeat(), true, 'a fresh open holds it again')
-  seat.retire()
-  assert.equal(seat.holdsSeat(), false, 'and retirement releases it for good')
-})
-
-test('a read that settles while a Modal parks the card keeps the SAME instance and its page', async (t) => {
-  // The park window is exactly where the old code destroyed the card: the
-  // mount's seat admission is false under a Modal, and the settlement read it.
-  const h = await mountHistoryPane(t, { nativeInteraction: true })
-  h.key(CTRL_R)
-  await h.painted(() => h.requests.length === 1, 'the first round started')
-  h.holdNext()
-  h.key('t')
-  h.key('e')
-  h.key('r')
-  h.key('n')
-  await h.painted(() => h.requests.at(-1)?.query === 'tern', 'the held round started')
-  let settled = false
-  const outcome = h.renderer.interaction.showApprovalPrompt(
-    { toolName: 'tool-a', reason: 'park window', arguments: '{}' }, true)
-  void outcome.then(() => { settled = true })
-  await h.painted(() => !h.cardPainted(), 'the modal parked the card')
-  // The read answers UNDER the modal.
-  h.resolveHeld({
-    results: [{ id: 'held:0', content: 'tern row answered under the modal', cwd: '/work/alpha',
-      ts: 1_800_000_000_000, sessionId: 'ses_a', sourceFile: 'held', sourceByteOffset: 0 }],
-    exhausted: true,
-  })
-  await h.observeAbsence()
-  assert.equal(h.cardPainted(), false, 'a parked card still paints no operable rows')
-  h.key('y')
-  await h.painted(() => settled, 'the approval settled')
-  await h.painted(() => h.cardPainted(), 'the SAME card came back')
-  assert.deepEqual(h.queryField(), { text: 'tern', cursor: 4 }, 'with its query and caret intact')
-  assert.ok(h.texts().some(text => text.includes('tern row answered under the modal')),
-    'and the page that settled under the Modal is the page it shows')
-  assert.equal(h.composer().text, '', 'the parked window wrote no draft')
-})
-
-test('a copy that settles while a Modal parks the card still states its outcome', async (t) => {
-  // The window is a copy that STARTS while the card is open and ANSWERS under a
-  // park: the clipboard write already happened, so dropping the notice is not
-  // conservative — the user pressed Alt+C and got silence. A park changes none
-  // of the four facts the outcome depends on (same card, same round, same row,
-  // still-current scope), so it must still announce.
-  let resolveCopy: ((copied: boolean) => void) | undefined
-  const pane = installTspPane({ composerActions: true, historySearch: true, nativeInteraction: true })
-  const life = testLifecycle({ after: t.onTestFinished })
-  life.defer(() => pane.restore())
-  const session = await connect({ timeout: 500, exitHooks: false })
-  assert.ok(session, 'the scripted pane connects')
-  const copied: string[] = []
-  const renderer = mountTspRenderer(session, {
-    copyVisual: (text) => { copied.push(text); return new Promise<boolean>(resolve => { resolveCopy = resolve }) },
-    requestExit: () => {},
-    onFatal: (error) => { throw error },
-  })
-  life.defer(() => renderer.dispose())
-  const scripted = scriptSource(DEFAULT_ROWS)
-  renderer.bindHistorySearch({
-    source: scripted.source,
-    cwd: () => '/work/alpha',
-    captureScope: () => ({ sessionId: 'ses_a', isCurrent: () => true }),
-  })
-  renderer.bindInput({
-    exit: () => {}, cancel: () => {}, submit: () => {}, steer: () => {}, pasteMedia: () => {}, pastedPath: () => {},
-    admitPastedPathDelivery: () => true, shouldRememberInput: () => true, noteUserInput: () => {},
-    listContinuedQuestions: () => [], reopenContinuedQuestion: () => false, openModelPicker: () => {},
-    openModelQuick: () => {}, openSessionBrowser: () => {}, sessionBrowserAvailable: () => false, openTasksBrowserUi() {}, tasksBrowserUiAvailable: () => false,
-  })
-  renderer.bindStatusReader({ snapshot: () => emptyStatusSnapshot() })
-  renderer.display.commitDisplaySubject({}, {}, undefined)
-  await waitUntil('the composer frame', () => wireNodes(pane).some(node => node.id === 'dock.quiet-composer.composer'))
-  const notices = () => surfaceTexts(pane, 's1').filter(text => /Copied|Failed to copy the history/.test(text))
-  pane.key(CTRL_R)
-  await waitUntil('the page settled', () => surfaceTexts(pane, 's1').some(text => text === 'Results · 3 shown'))
-  pane.key(ALT_C)
-  await waitUntil('the copy call is in flight', () => copied.length === 1)
-  // A tool approval arrives while the copy promise is still open.
-  let settled = false
-  const outcome = renderer.interaction.showApprovalPrompt(
-    { toolName: 'tool-a', reason: 'copy settles under a park', arguments: '{}' }, true)
-  void outcome.then(() => { settled = true })
-  await waitUntil('the modal parked the card', () => !surfaceTexts(pane, 's1').includes('Input History'))
-  resolveCopy?.(true)
-  await waitUntil('the outcome is announced under the park', () => notices().includes('Copied the history entry'))
-  assert.equal(surfaceTexts(pane, 's1').includes('Input History'), false,
-    'and announcing it did not bring the parked card back')
-  // The notice is a base-surface fact while the Modal layer is above it, so the
-  // user-visible claim is made where the user can see it: after the form closes.
-  pane.key('y')
-  await waitUntil('the approval settled', () => settled)
-  await waitUntil('the same card returned', () => surfaceTexts(pane, 's1').includes('Input History'))
-  assert.ok(notices().includes('Copied the history entry'),
-    'the outcome is still stated once the blocker is gone')
-  assert.equal(wireNodes(pane).some(node => node.id === 'dock.quiet-composer.composer'
-    && String((node.p as { text?: string }).text ?? '') !== ''), false, 'a copy never writes the draft')
-})
-
-test('a fatal owner that itself throws is stated, never left as an unhandled rejection', async (t) => {
-  // The terminal path of the terminal path: the settlement's frame failed, the
-  // seat routed it, and the fatal owner threw while handling it. The renderer's
-  // own precedent (the visible-Reader close) states the pair through
-  // `logError`; this seat must not be the one that orphans the chain instead.
-  const routed: unknown[] = []
-  const secondary: Array<[unknown, unknown]> = []
-  let frames = 0
-  let release: ((page: HistorySearchPage) => void) | undefined
-  const seat = createTspHistorySearch({
-    admitted: () => true,
-    requestRender: () => {
-      // Only the frame the SETTLEMENT owes fails; the open frame is allowed,
-      // so this case is about the fatal owner, not about a broken mount.
-      frames += 1
-      if (frames > 1) throw new Error('simulated ViewError on the settled frame')
-    },
-    setFocus: () => {},
-    restoreToComposer: () => {},
-    composerWritable: () => true,
-    copyRaw: () => {},
-    reveal: () => {},
-    scroll: () => {},
-    reportFatal: (error) => { routed.push(error); throw new Error('the fatal owner itself threw') },
-    reportSecondaryFailure: (error, second) => { secondary.push([error, second]) },
-  }, {
-    source: { search: () => new Promise<HistorySearchPage>(resolve => { release = resolve }) },
-    cwd: () => '/work/alpha',
-    captureScope: () => ({ sessionId: 'ses_a', isCurrent: () => true }),
-  }, () => true)
-  t.onTestFinished(() => seat.retire())
-  seat.open()
-  release?.({ results: [], exhausted: true })
-  await waitUntil('fatal owner settlement', () => secondary.length === 1)
-  assert.equal(routed.length, 1, 'the PRIMARY error was routed first')
-  assert.equal(secondary.length, 1, 'and the fatal owner\u2019s own throw was stated, not swallowed')
-  assert.match(String((secondary[0]?.[0] as Error)?.message ?? ''), /simulated ViewError/)
-  assert.match(String((secondary[0]?.[1] as Error)?.message ?? ''), /fatal owner itself threw/)
-})
-
-test('a retirement the settlement performs owns the frame it asks for too', async (t) => {
-  // The fence and the commit share one failure owner: `retireDiscovered()` asks
-  // the mount for the frame that removes the card, so if THAT frame throws the
-  // error still reaches the fatal owner instead of escaping the chain the seat
-  // started. This is the case that fails when the fence sits outside the `try`.
-  const fatal: unknown[] = []
-  let current = true
-  let release: ((page: HistorySearchPage) => void) | undefined
-  let frames = 0
-  const seat = createTspHistorySearch({
-    admitted: () => true,
-    requestRender: () => {
-      frames += 1
-      // The open frame is allowed; the retirement frame the dead-scope fence
-      // owes is the one that throws, exactly like a broken tty owner.
-      if (frames > 1) throw new Error('simulated ViewError on the retirement frame')
-    },
-    setFocus: () => {},
-    restoreToComposer: () => {},
-    composerWritable: () => true,
-    copyRaw: () => {},
-    reveal: () => {},
-    scroll: () => {},
-    reportFatal: (error) => { fatal.push(error) },
-    reportSecondaryFailure: (error, secondary) => { fatal.push(['secondary', error, secondary]) },
-  }, {
-    source: {
-      search: () => new Promise<HistorySearchPage>(resolve => { release = resolve }),
-    },
-    cwd: () => '/work/alpha',
-    captureScope: () => ({ sessionId: 'ses_a', isCurrent: () => current }),
-  }, () => true)
-  t.onTestFinished(() => seat.retire())
-  seat.open()
-  current = false
-  release?.({ results: [], exhausted: true })
-  await waitUntil('fatal owner settlement', () => fatal.length > 0)
-  assert.equal(fatal.length, 1, 'the retirement frame\u2019s failure reached the fatal owner')
-  assert.match(String((fatal[0] as Error)?.message ?? ''), /simulated ViewError on the retirement frame/)
-  assert.equal(seat.renderState(), undefined, 'the card is gone regardless')
-  assert.equal(seat.holdsSeat(), false, 'and a retired card releases the Composer seat')
-})
-
-test('the seat routes a frame commit that throws in its OWN settlement to the fatal owner', async (t) => {
-  // Isolated at the seat boundary: the mount's input loop would ALSO surface a
-  // ViewError, so an end-to-end run cannot tell the two owners apart. Here the
-  // only possible witness is the seat's own `reportFatal` port.
-  const fatal: unknown[] = []
-  let renders = 0
-  const seat = createTspHistorySearch({
-    admitted: () => true,
-    requestRender: () => { renders += 1; if (renders > 1) throw new Error('simulated ViewError on the settled frame') },
-    setFocus: () => {},
-    restoreToComposer: () => {},
-    composerWritable: () => true,
-    copyRaw: () => {},
-    reveal: () => {},
-    scroll: () => {},
-    reportFatal: (error) => { fatal.push(error) },
-    reportSecondaryFailure: (error, secondary) => { fatal.push(['secondary', error, secondary]) },
-  }, {
-    source: {
-      search: () => Promise.resolve({
-        results: [{ id: 'x:0', content: 'one settled row', cwd: '/work/alpha', ts: 1_700_000_000_000,
-          sessionId: 'ses_a', sourceFile: 'x', sourceByteOffset: 0 }],
-        exhausted: true,
-      }),
-    },
-    cwd: () => '/work/alpha',
-    captureScope: () => ({ sessionId: 'ses_a', isCurrent: () => true }),
-  }, () => true)
-  t.onTestFinished(() => seat.retire())
-  seat.open()
-  await waitUntil('fatal owner settlement', () => fatal.length > 0)
-  assert.equal(fatal.length, 1, 'the frame the settlement owed failed exactly once, and the seat reported it')
-  assert.match(String((fatal[0] as Error)?.message ?? fatal[0] ?? ''), /simulated ViewError/,
-    'the PRIMARY error reached the fatal owner')
-  assert.equal(seat.renderState()?.rows.length, 1, 'the page the source answered is still the seat state')
-})
-
-test('a read that answers after its captured scope died is refused by the settlement, which retires the round and aborts its controller', async (t) => {
-  // Isolated at the seat boundary: no mount, no presentation guard, no outer
-  // retirement. The scope authority goes stale while the read is in flight and
-  // NOTHING else tells the seat about it, so the settlement's own captured-scope
-  // re-check is the only thing that can refuse the page and retire the round.
-  const fatal: unknown[] = []
-  let current = true
-  let release: ((page: HistorySearchPage) => void) | undefined
-  const signals: Array<AbortSignal | undefined> = []
-  const seat = createTspHistorySearch({
-    admitted: () => true,
-    requestRender: () => {},
-    setFocus: () => {},
-    restoreToComposer: () => {},
-    composerWritable: () => true,
-    copyRaw: () => {},
-    reveal: () => {},
-    scroll: () => {},
-    reportFatal: (error) => { fatal.push(error) },
-    reportSecondaryFailure: (error, secondary) => { fatal.push(['secondary', error, secondary]) },
-  }, {
-    source: {
-      search: (request: HistorySearchRequest) => {
-        signals.push(request.signal)
-        return new Promise<HistorySearchPage>(resolve => { release = resolve })
-      },
-    },
-    cwd: () => '/work/alpha',
-    captureScope: () => ({ sessionId: 'ses_a', isCurrent: () => current }),
-  }, () => true)
-  t.onTestFinished(() => seat.retire())
-  seat.open()
-  assert.equal(signals.length, 1, 'the open read started')
-  // The scope dies with nobody telling the seat, then the page answers.
-  current = false
-  release?.({ results: [{ id: 'late:0', content: 'a page from the dead scope', cwd: '/work/alpha',
-    ts: 1_700_000_000_000, sessionId: 'ses_a', sourceFile: 'late', sourceByteOffset: 0 }], exhausted: true })
-  await waitUntil('stale settlement retires its request', () => signals[0]?.aborted === true)
-  assert.equal(signals[0]?.aborted, true,
-    'the settlement retired the round, and retirement aborts this read\u2019s controller')
-  assert.deepEqual(fatal, [], 'refusing a dead scope is not a failure')
-  assert.equal(seat.renderState(), undefined, 'the card is gone')
-  assert.equal(seat.isOpen(), false, 'it owns no keys, no caret and no Composer seat')
-  // The refused page must also not be carried into the next card.
-  current = true
-  seat.open()
-  assert.equal(signals.length, 2, 'a reopened card starts its own read')
-  assert.equal(seat.renderState()?.rows.length, 0, 'and nothing from the dead scope is in it')
-})
-
-test('the mount wires the seat\u2019s fatal port to its own fatal owner (end-to-end)', async (t) => {
-  // This case proves the WIRING on the real SDK mount: an error the seat reports
-  // reaches `onFatal`. It deliberately does NOT prove the seat owns the failure
-  // (the SDK's own loop routes the same ViewError here too), which is the
-  // seat-isolated case above's job.
-  // What THIS case proves is the WIRING: a `ViewError` raised by the frame the
-  // settlement owes reaches the runner's fatal lifecycle end to end on the real
-  // mount (the seat's own ownership of that failure is the isolated case
-  // above's job, because the SDK loop routes the same error here too). The
-  // settlement owns both of its branches, so the only failure left is the frame
-  // it owes — and it must never end up as an unhandled rejection or a silent
-  // "failed read" story.
-  const pane = installTspPane({ composerActions: true, historySearch: true })
-  const life = testLifecycle({ after: t.onTestFinished })
-  life.defer(() => pane.restore())
-  const session = await connect({ timeout: 500, exitHooks: false })
-  assert.ok(session, 'the scripted pane connects')
-  let fatal: unknown
-  const renderer = mountTspRenderer(session, {
-    copyVisual: async () => true,
-    requestExit: () => {},
-    onFatal: (error) => { fatal = error },
-  })
-  life.defer(() => renderer.dispose())
-  const scripted = scriptSource(DEFAULT_ROWS)
-  renderer.bindHistorySearch({
-    source: scripted.source,
-    cwd: () => '/work/alpha',
-    captureScope: () => ({ sessionId: 'ses_a', isCurrent: () => true }),
-  })
-  renderer.bindInput({
-    exit: () => {}, cancel: () => {}, submit: () => {}, steer: () => {}, pasteMedia: () => {}, pastedPath: () => {},
-    admitPastedPathDelivery: () => true, shouldRememberInput: () => true, noteUserInput: () => {},
-    listContinuedQuestions: () => [], reopenContinuedQuestion: () => false, openModelPicker: () => {},
-    openModelQuick: () => {}, openSessionBrowser: () => {}, sessionBrowserAvailable: () => false, openTasksBrowserUi() {}, tasksBrowserUiAvailable: () => false,
-  })
-  renderer.bindStatusReader({ snapshot: () => emptyStatusSnapshot() })
-  renderer.display.commitDisplaySubject({}, {}, undefined)
-  await waitUntil('the composer frame', () => wireNodes(pane).some(node => node.id === 'dock.quiet-composer.composer'))
-  const surface = session.surfaces[0]
-  assert.ok(surface !== undefined, 'the mount opened its surface')
-  const originalRender = surface.render.bind(surface)
-  let trips = 0
-  surface.render = (view: Parameters<typeof originalRender>[0]) => {
-    // Fail ONLY the frame a settled read owes, so the case is about the
-    // settlement's failure ownership, not about a broken mount.
-    if (trips === 0) { trips += 1; throw new Error('simulated ViewError on the settled frame') }
-    return originalRender(view)
-  }
-  const previousRejections: unknown[] = []
-  const onRejection = (reason: unknown): void => { previousRejections.push(reason) }
-  process.once('unhandledRejection', onRejection)
-  pane.key(CTRL_R)
-  await waitUntil('the fatal owner saw the settlement failure', () => fatal !== undefined, 10_000)
-  await waitFixedSlice(ABSENCE_WINDOW_MS)
-  process.off('unhandledRejection', onRejection)
-  assert.match(String((fatal as Error)?.message ?? fatal ?? ''), /simulated ViewError/,
-    'the PRIMARY error reached the fatal lifecycle')
-  assert.deepEqual(previousRejections, [], 'and no unhandled rejection escaped the seat-owned chain')
-  surface.render = originalRender
-})
-
-test('a row click and the arrow walk are refused while a newer round is in flight', async (t) => {
-  // The page on screen belongs to the PREVIOUS query. Plan §5.2.2: a new round
-  // clears the OLD page's operable identity, so a lagging pointer or an early
-  // arrow can never select a row the user has already typed past.
-  const h = await mountHistoryPane(t)
-  h.key(CTRL_R)
-  await h.painted(() => h.selected().length === 1, 'the settled page painted with a selection')
-  const before = h.selected()[0] ?? ''
-  h.holdNext()
-  h.key('n')
-  await h.painted(() => h.requests.at(-1)?.query === 'n', 'the newer round started')
-  await h.painted(() => h.texts().some(text => text === 'Searching…'), 'and the header says Searching')
-  const rowIds = h.ids(/-o\d+$/)
-  assert.ok(rowIds.length > 0, 'the previous page is still PAINTED (visual continuity, not a blank shell)')
-  h.click(rowIds[1] ?? rowIds[0])
-  h.key(DOWN)
-  await h.observeAbsence()
-  assert.equal(h.selected()[0] ?? '', before, 'neither the click nor the arrow moved the selection')
-  h.resolveHeld({ results: [], exhausted: true })
-  await h.painted(() => h.texts().some(text => text === 'No matching history.'), 'the new page arrived')
+  await h.painted(() => h.requests.length >= 2 && (h.requests.at(-1)?.query ?? '').includes('line-one'),
+    'the debounced Remote round started')
+  assert.equal(h.requests.at(-1)?.query.includes('\n'), false, 'and the Remote query stays one line')
 })
 
 test('a bracketed paste at a mid-query caret keeps the caret after the pasted run', async (t) => {
@@ -1407,12 +1262,13 @@ test('a Composer focus event while the card owns the seat re-asserts the query c
 })
 
 test('a lagging Copy or Restore click cannot act on a selection the user already moved', async (t) => {
-  // The review's P2: serial + query revision do NOT change when the highlight
-  // moves, so the action cells kept one identity across a selection change. A
-  // click painted against row A must not perform row B's business action.
+  // serial + query revision do NOT change when the highlight moves, so the
+  // acting cells bind the painted row position too: a click painted against row
+  // A must not perform row B's business action.
   const h = await mountHistoryPane(t)
   h.key(CTRL_R)
   await h.painted(() => h.selected().length === 1, 'the page settled with a selection')
+  await h.painted(() => h.actionsEnabled(), 'the first exact Remote body is ready')
   const restore = h.ids(/-restore$/)[0]!
   const copy = h.ids(/-copy$/)[0]!
   assert.ok(/-s\d+-restore$/.test(restore) && /-s\d+-copy$/.test(copy),
@@ -1423,6 +1279,7 @@ test('a lagging Copy or Restore click cannot act on a selection the user already
   // Move the highlight to B, then let a click that was painted against A land.
   h.key(DOWN)
   await h.painted(() => (h.selected()[0] ?? '') !== first, 'the selection moved to another row')
+  await h.painted(() => h.actionsEnabled(), 'the moved exact Remote body is ready')
   const moved = h.selected()[0] ?? ''
   h.clickRefused(restore)
   h.clickRefused(copy)
@@ -1431,8 +1288,7 @@ test('a lagging Copy or Restore click cannot act on a selection the user already
   assert.deepEqual(h.copies, [], 'and the stale Copy emitted nothing')
 
   // The control that proves the fence is not just a broken button: the cell the
-  // CURRENT frame paints acts normally, against the NEW selection. Its id moved
-  // with the highlight, which is exactly what retired the stale gesture above.
+  // CURRENT frame paints acts normally, against the NEW selection.
   const currentRestore = h.ids(/-restore$/)[0]!
   assert.notEqual(currentRestore, restore, 'the acting cell identity moved with the selection')
   assert.ok(/-s\d+-restore$/.test(currentRestore), `the cell names its painted row position: ${currentRestore}`)
@@ -1442,7 +1298,7 @@ test('a lagging Copy or Restore click cannot act on a selection the user already
     `the current button wrote the row the user actually selected: ${JSON.stringify({ moved, draft: h.composer().text })}`)
 })
 
-// ── H. The composer chrome stays honest while the card owns the seat ─────────
+// ── I. The composer chrome stays honest while the card owns the seat ─────────
 
 test('while the card owns the seat the composer Send is painted disabled and its click writes nothing', async (t) => {
   const h = await mountHistoryPane(t)
@@ -1476,14 +1332,15 @@ test('the formal History-scope commits retire an open card and leave the compose
   assert.equal(h.composer().text, '', 'and the retired card restored nothing')
 })
 
-// ── PR2/F1: the History Restore is a composer WRITE ─────────────────────────
+// ── J. Hydration, held submission and fatal ownership ────────────────────────
 
 test('an asynchronous hydration recall reseed keeps the SAME owner History card, query and selection', async (t) => {
   const h = await mountHistoryPane(t)
   h.key(CTRL_R)
   await h.painted(() => h.cardPainted(), 'the card opened')
   h.key('tern')
-  await h.painted(() => h.queryField()?.text === 'tern' && h.selected()[0]?.includes('beta two') === true, 'the query and its result committed')
+  await h.painted(() => h.queryField()?.text === 'tern' && h.selected()[0]?.includes('beta two') === true,
+    'the query and its result committed')
   const beforeSelection = h.selected()
   const beforeSerial = h.cardSerials()
   // An asynchronous same-owner recall reseed lands after hydration: it
@@ -1503,19 +1360,20 @@ test('an asynchronous hydration recall reseed keeps the SAME owner History card,
   await h.painted(() => !h.cardPainted(), 'Esc still closes the live card')
 })
 
-test('PR2/F1: a held submission refuses the History Restore but keeps the card browsable', async (t) => {
+test('a held submission refuses the History Restore but keeps the card browsable', async (t) => {
   const h = await mountHistoryPane(t)
   // A live composer hold (the exact submission attempt) owns the draft.
   h.renderer.composer.holdSubmission?.('attempt-history')
   h.pane.key(CTRL_R)
   await h.painted(() => h.cardPainted(), 'the card still opens for read-only browsing')
+  await h.painted(() => h.actionsEnabled(), 'the selected exact Remote body is ready')
   const before = h.composer()
   h.key(ENTER) // the explicit Restore
   await h.observeAbsence()
   assert.deepEqual(h.composer(), before, 'a held composer never takes the History Restore write')
   assert.equal(h.cardPainted(), true, 'the card stays painted')
-  // R5-2: the card must stay LIVE, not just painted — the seat still owns the
-  // keys, so a navigation key moves the selection and Esc closes the card.
+  // The card must stay LIVE, not just painted — the seat still owns the keys,
+  // so a navigation key moves the selection and Esc closes the card.
   await h.painted(() => h.selected()[0]?.includes('alpha one') === true, 'the first selection is ready')
   h.key(DOWN)
   await h.painted(() => h.selected()[0]?.includes('beta two') === true, 'the held card still navigates')
@@ -1524,6 +1382,188 @@ test('PR2/F1: a held submission refuses the History Restore but keeps the card b
   h.renderer.composer.settleSubmission?.('attempt-history', 'not-accepted')
   h.pane.key(CTRL_R)
   await h.painted(() => h.cardPainted(), 'the card reopens after the release')
+  await h.painted(() => h.actionsEnabled(), 'the reopened exact Remote body is ready')
   h.key(ENTER)
   await h.painted(() => h.composer().text === 'alpha one', 'the released composer accepts the Restore again')
+})
+
+test('holdsSeat covers a Modal park but releases on retire and on a dead captured scope', async (t) => {
+  // `isOpen` is the KEYBOARD owner, `holdsSeat` is the SAME card instance's
+  // seat LIFECYCLE (open OR parked). An attachment read that settles under a
+  // park must still see the seat withheld, while a retired or stale card must
+  // release it.
+  let current = true
+  const fixture = makeHistorySeat(t, { isCurrent: () => current })
+  const { seat } = fixture
+  assert.equal(seat.holdsSeat(), false, 'no card holds the seat before the chord')
+  seat.open()
+  assert.equal(seat.isOpen(), true, 'the open card owns the keys')
+  assert.equal(seat.holdsSeat(), true, 'and holds the Composer seat')
+  seat.syncBlocker(true)
+  assert.equal(seat.isOpen(), false, 'a Modal park takes the keyboard away')
+  assert.equal(seat.holdsSeat(), true, 'but the SAME card still withholds the Composer seat')
+  current = false
+  assert.equal(seat.holdsSeat(), false, 'a dead captured scope releases it even while parked')
+  current = true
+  seat.syncBlocker(false)
+  seat.open()
+  assert.equal(seat.holdsSeat(), true, 'a fresh open holds it again')
+  seat.retire()
+  assert.equal(seat.holdsSeat(), false, 'and retirement releases it for good')
+})
+
+test('a read that settles while a Modal parks the card keeps the SAME instance and its page', async (t) => {
+  // The park window is exactly where the card must survive: the mount's seat
+  // admission is false under a Modal, and the Remote settlement still records
+  // the page for the SAME instance to repaint on resume.
+  const h = await mountHistoryPane(t, { nativeInteraction: true })
+  h.key(CTRL_R)
+  await h.painted(() => h.requests.length === 1, 'the first round started')
+  h.holdNext()
+  h.key('t')
+  h.key('e')
+  h.key('r')
+  h.key('n')
+  await h.painted(() => h.requests.at(-1)?.query === 'tern', 'the held round started')
+  let settled = false
+  const outcome = h.renderer.interaction.showApprovalPrompt(
+    { toolName: 'tool-a', reason: 'park window', arguments: '{}' }, true)
+  void outcome.then(() => { settled = true })
+  await h.painted(() => !h.cardPainted(), 'the modal parked the card')
+  // The Remote page answers UNDER the modal.
+  h.resolveHeld([{ content: 'tern row answered under the modal' }])
+  await h.observeAbsence()
+  assert.equal(h.cardPainted(), false, 'a parked card still paints no operable rows')
+  h.key('y')
+  await h.painted(() => settled, 'the approval settled')
+  await h.painted(() => h.cardPainted(), 'the SAME card came back')
+  assert.deepEqual(h.queryField(), { text: 'tern', cursor: 4 }, 'with its query and caret intact')
+  assert.ok(h.texts().some(text => text.includes('tern row answered under the modal')),
+    'and the page that settled under the Modal is the page it shows')
+  assert.equal(h.composer().text, '', 'the parked window wrote no draft')
+})
+
+test('a copy that settles while a Modal parks the card still states its outcome', async (t) => {
+  // A copy that STARTS while the card is open and ANSWERS under a park changes
+  // none of the four facts the outcome depends on (same card, same round, same
+  // row, still-current scope), so it must still announce.
+  let resolveCopy: ((copied: boolean) => void) | undefined
+  const h = await mountHistoryPane(t, {
+    nativeInteraction: true,
+    copyResult: () => new Promise<boolean>((resolve) => { resolveCopy = resolve }),
+  })
+  h.key(CTRL_R)
+  await h.painted(() => h.texts().some(text => text === 'Results · 3 shown'), 'the page settled')
+  await h.painted(() => h.actionsEnabled(), 'the exact Remote body is ready')
+  const notices = (): string[] => h.texts().filter(text => /Copied|Failed to copy the history/.test(text))
+  h.key(ALT_C)
+  await h.painted(() => h.copies.length === 1 && resolveCopy !== undefined, 'the copy call is in flight')
+  // A tool approval arrives while the copy promise is still open.
+  let settled = false
+  const outcome = h.renderer.interaction.showApprovalPrompt(
+    { toolName: 'tool-a', reason: 'copy settles under a park', arguments: '{}' }, true)
+  void outcome.then(() => { settled = true })
+  await h.painted(() => !h.cardPainted(), 'the modal parked the card')
+  resolveCopy!(true)
+  await h.painted(() => notices().includes('Copied the history entry'), 'the outcome is announced under the park')
+  assert.equal(h.cardPainted(), false, 'and announcing it did not bring the parked card back')
+  h.key('y')
+  await h.painted(() => settled, 'the approval settled')
+  await h.painted(() => h.cardPainted(), 'the same card returned')
+  assert.ok(notices().includes('Copied the history entry'), 'the outcome is still stated once the blocker is gone')
+  assert.equal(h.composer().text, '', 'a copy never writes the draft')
+})
+
+test('a scope retirement whose frame commit throws routes the primary and the fatal owner failure', async (t) => {
+  // The surviving Remote-owned fatal path: a dead captured Host scope retires
+  // the card through the seat's `onRetire`, and the frame that removal owes is
+  // the seat's own requestRender. A fatal owner that itself throws is stated
+  // through reportSecondaryFailure instead of becoming an unhandled rejection.
+  const routed: unknown[] = []
+  const secondary: Array<[unknown, unknown]> = []
+  let failFrame = false
+  const fixture = makeHistorySeat(t, {
+    rows: [],
+    ports: {
+      requestRender: () => {
+        if (failFrame) throw new Error('simulated ViewError on the retirement frame')
+      },
+      reportFatal: (error) => {
+        routed.push(error)
+        throw new Error('the fatal owner itself threw')
+      },
+      reportSecondaryFailure: (error, second) => { secondary.push([error, second]) },
+    },
+  })
+  fixture.seat.open()
+  await waitUntil('the initial empty page settled', () => fixture.seat.renderState()?.status === 'ready')
+  failFrame = true
+  fixture.scope().invalidate()
+  assert.equal(routed.length, 1, 'the PRIMARY error reached the fatal owner first')
+  assert.equal(secondary.length, 1, 'and the fatal owner\u2019s own throw was stated, not swallowed')
+  assert.match(String((routed[0] as Error)?.message ?? ''), /simulated ViewError on the retirement frame/)
+  assert.match(String((secondary[0]?.[1] as Error)?.message ?? ''), /fatal owner itself threw/)
+  assert.equal(fixture.seat.renderState(), undefined, 'the card is gone regardless')
+  assert.equal(fixture.seat.holdsSeat(), false, 'and a retired card releases the Composer seat')
+})
+
+test('the mount wires the seat\u2019s fatal port to its own fatal owner', async (t) => {
+  let fatal: unknown
+  const h = await mountHistoryPane(t, {
+    rows: [],
+    onFatal: (error) => { fatal = error },
+  })
+  h.key(CTRL_R)
+  await h.painted(() => h.cardPainted(), 'the card opened')
+  const surface = h.session.surfaces[0]
+  assert.ok(surface !== undefined, 'the mount opened its surface')
+  const originalRender = surface.render.bind(surface)
+  let trips = 0
+  surface.render = (view: Parameters<typeof originalRender>[0]) => {
+    if (trips === 0) {
+      trips += 1
+      throw new Error('simulated ViewError on the retirement frame')
+    }
+    return originalRender(view)
+  }
+  const previousRejections: unknown[] = []
+  const onRejection = (reason: unknown): void => { previousRejections.push(reason) }
+  process.once('unhandledRejection', onRejection)
+  h.scopes.at(-1)!.invalidate()
+  await waitUntil('the fatal owner saw the retirement failure', () => fatal !== undefined, 10_000)
+  await h.observeAbsence()
+  process.off('unhandledRejection', onRejection)
+  surface.render = originalRender
+  assert.match(String((fatal as Error)?.message ?? fatal ?? ''), /simulated ViewError/,
+    'the PRIMARY error reached the fatal lifecycle')
+  assert.deepEqual(previousRejections, [], 'and no unhandled rejection escaped the seat-owned chain')
+})
+
+test('a read that answers after its captured scope died is refused by the settlement and aborts its controller', async (t) => {
+  // Isolated at the seat boundary: no mount, no presentation guard, no outer
+  // retirement. The scope authority goes stale while the Remote read is in
+  // flight and nothing else tells the seat; the Remote settlement's own
+  // captured-scope re-check refuses the page, retires and aborts its controller.
+  let current = true
+  const fixture = makeHistorySeat(t, { isCurrent: () => current })
+  fixture.port.holdNext()
+  fixture.seat.open()
+  const firstSignal = fixture.port.held().signal
+  assert.equal(firstSignal.aborted, false, 'the open read started')
+  // The scope dies with nobody telling the seat, then the page answers.
+  current = false
+  fixture.port.resolveHeld([{ content: 'a page from the dead scope' }])
+  await waitUntil('stale settlement retires its request', () => firstSignal.aborted)
+  assert.equal(firstSignal.aborted, true,
+    'the settlement retired the round, and retirement aborts this read\u2019s controller')
+  assert.deepEqual(fixture.fatal, [], 'refusing a dead scope is not a failure')
+  assert.equal(fixture.seat.renderState(), undefined, 'the card is gone')
+  assert.equal(fixture.seat.isOpen(), false, 'it owns no keys, no caret and no Composer seat')
+  // The refused page must also not be carried into the next card.
+  current = true
+  fixture.port.holdNext()
+  fixture.seat.open()
+  assert.equal(fixture.port.searchSignals.length, 2, 'a reopened card starts its own read')
+  assert.notEqual(fixture.port.held().signal, firstSignal, 'with a fresh controller')
+  assert.equal(fixture.seat.renderState()?.rows.length, 0, 'and nothing from the dead scope is in it')
 })

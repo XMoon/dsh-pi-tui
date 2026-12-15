@@ -20,7 +20,10 @@ import { stripTerminalSequences } from '@xmoon76/pi-tui'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { registerTuiCommands, type TuiCommandRunner } from '../../src/commands.ts'
 import { createSessionCommands } from '../../src/tui/commands/sessions.ts'
-import { createDiag } from '../../src/runtime/process/diagnostics.ts'
+import { createDiag, type Diag } from '../../src/runtime/process/diagnostics.ts'
+import { createRemoteHistorySeat } from '../../src/runtime/history-search-seat.ts'
+import type { HistorySearchReadPort } from '../../src/runtime/history-search-read-port.ts'
+import type { RemoteHistoryOpenScope } from '../../src/client/history/remote-scope.ts'
 import { WorkspaceArchiveObservation } from '../../src/app/session/workspace-archive-observation.ts'
 import { SupersededReadError } from '../../src/runtime/read-error.ts'
 import { TuiApp, type EditorWorkspaceEntryControl, type SubagentViewerTarget } from '../../src/tui-app.ts'
@@ -52,7 +55,6 @@ import { EditorRegistry } from '../../src/extension/internal/editor-registry.ts'
 import { AdvancedInputRegistry } from '../../src/extension/internal/advanced-input.ts'
 import { normalizeInputEvent } from '../../src/extension/internal/input-events.ts'
 import type { HistoryOpenScope } from '../../src/tui-app.ts'
-import type { HistorySearchSource } from '../../src/client/history/search.ts'
 import type { SettingsWorkspaceSource } from '../../src/tui/panels/settings-workspace-panel.ts'
 import { sessionScopeFacts } from '../support/session-scope-facts.ts'
 import { createWorkspaceNextIntentOwner } from '../../src/app/session/workspace-next-intent.ts'
@@ -433,9 +435,10 @@ function harness(options: {
   /** A real extension editor registry, installed BEFORE the surface starts
    *  (the replacement-editor seat, E-L6). */
   readonly editorRegistry?: EditorRegistry
-  /** The real History-seat search source and scope capture (E-L6). */
-  readonly historySearchSource?: HistorySearchSource
-  readonly historySearchCwd?: () => string
+  /** The real History-seat Remote inputs and scope capture (E-L6). */
+  readonly historySearchRead?: HistorySearchReadPort
+  readonly historySearchDiag?: Diag
+  readonly historySeatFactory?: unknown
   readonly captureHistoryScope?: () => HistoryOpenScope
   /** A staged image-only draft fact (the runner's `events.isImageDraft`). */
   readonly isImageDraft?: () => boolean
@@ -488,8 +491,9 @@ function harness(options: {
       }),
       ...(options.advancedInputRoute === undefined ? {} : { advancedInputRoute: options.advancedInputRoute }),
       ...(options.editorRegistry === undefined ? {} : { editorRegistry: options.editorRegistry }),
-      ...(options.historySearchSource === undefined ? {} : { historySearchSource: options.historySearchSource }),
-      ...(options.historySearchCwd === undefined ? {} : { historySearchCwd: options.historySearchCwd }),
+      ...(options.historySearchRead === undefined ? {} : { historySearchRead: options.historySearchRead }),
+      ...(options.historySearchDiag === undefined ? {} : { historySearchDiag: options.historySearchDiag }),
+      ...(options.historySeatFactory === undefined ? {} : { historySeatFactory: options.historySeatFactory }),
       ...(options.captureHistoryScope === undefined ? {} : { captureHistoryScope: options.captureHistoryScope }),
     },
   )
@@ -2148,11 +2152,27 @@ test('every higher seat keeps its own input; two Lefts never open the workspace'
   hset.close()
 
   // History optional seat (the Ctrl+R tenant replaces the editor seat).
+  const historyRead: HistorySearchReadPort = {
+    search: async () => ({ kind: 'ready', generation: 'gen-1', items: [], nextCursor: null }),
+    readText: async () => ({ kind: 'unavailable', reason: 'not-found' }),
+    readSessionRecall: async (request) => ({ kind: 'ready', sessionId: request.sessionId, items: [] }),
+  }
   const hhist = harness({
     currentSessionId: CURRENT,
-    historySearchSource: { search: async () => ({ results: [], exhausted: true }) },
-    historySearchCwd: () => '/ws',
-    captureHistoryScope: () => ({ sessionId: CURRENT, isCurrent: () => true }),
+    historySearchRead: historyRead,
+    historySearchDiag: createDiag({ filePath: undefined, stderrLevel: 'off' }),
+    historySeatFactory: createRemoteHistorySeat,
+    captureHistoryScope: () => {
+      const isCurrent = (): boolean => true
+      const remote: RemoteHistoryOpenScope = {
+        initialScope: 'session',
+        directory: () => ({ available: false, reason: 'directory-unavailable' }),
+        isCurrent,
+        subscribe: () => () => {},
+        dispose: () => {},
+      }
+      return { sessionId: CURRENT, isCurrent, remote }
+    },
   })
   hhist.app.openHistorySearch()
   await hhist.vt.waitForRender()

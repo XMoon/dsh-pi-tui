@@ -3736,7 +3736,6 @@ export function applyRunnerWithRuntime(
       workspaceRoot: cwd,
       iconStyle: iconStyleOf(tuiSettings?.get().iconStyle),
       displayState,
-      historySearchSource: undefined,
       historySearchRead: remoteSources.historySearch,
       historySeatFactory,
       historySearchDiag: diag,
@@ -3819,7 +3818,6 @@ export function applyRunnerWithRuntime(
         )
       },
       present,
-      sessionCwd: () => status.sessionCwd(),
       captureHistoryScope: () => {
         const scope = sessionScope.capture()
         const remote = createRemoteHistoryOpenScope({

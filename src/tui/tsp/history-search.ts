@@ -2,16 +2,16 @@
  * TSP I-E: the ONE short-lived `Ctrl+R` input-history search seat.
  *
  * It owns only the interaction state of the currently painted History card —
- * the query text/caret, the Scope, the settled first page, the selected result
- * identity, the Preview reading reset and the expanded presentation — and turns
- * a key or a click into ONE admitted intent. It owns NO history authority (the
- * single `HistorySearchSource` the composition root already built answers every
- * query), NO Session currentness (the one `captureHistoryScope()` pair taken
- * ONCE at open is the only currentness fact this seat ever reads), NO draft (the
- * ONE `TspComposer` writes text and caret, and only a verified restore ever
- * reaches it), NO clipboard policy (the existing Client-local copy callback owns
- * it) and NO SDK session: `surface.render`/`focus`/`scroll`/`reveal` stay with
- * the mount, which indexes the real wire ids out of its own committed frame.
+ * the query text/caret, the Scope, the selected result identity, the Preview
+ * reading reset and the expanded presentation — and turns a key or a click
+ * into ONE admitted intent. It owns NO history authority (the official Remote
+ * accepted-history seat answers every query/body/page request), NO Session
+ * currentness (the one `captureHistoryScope()` pair taken ONCE at open is the
+ * only currentness fact this seat ever reads), NO draft (the ONE `TspComposer`
+ * writes text and caret, and only a verified restore ever reaches it), NO
+ * clipboard policy (the existing Client-local copy callback owns it) and NO SDK
+ * session: `surface.render`/`focus`/`scroll`/`reveal` stay with the mount,
+ * which indexes the real wire ids out of its own committed frame.
  *
  * Every asynchronous settlement, every key and every click re-checks the whole
  * currentness set — the open serial, the query revision, the captured Session
@@ -27,8 +27,7 @@
 
 import { View } from '@stencil-hq/tern'
 import type { Key, Node, ScrollTo } from '@stencil-hq/tern'
-import type { HistoryScope, HistorySearchResult } from '../../client/history/search.ts'
-import { HISTORY_SEARCH_DEBOUNCE_MS, HISTORY_SEARCH_RESULT_LIMIT } from '../../client/history/search.ts'
+import type { HistoryScope } from '../../client/history/search.ts'
 import type {
   RemoteHistoryBodyView,
   RemoteHistoryRow,
@@ -45,7 +44,7 @@ import { HISTORY_CHORDS } from '../keybindings/hints.ts'
 export type TspHistorySearchPhase = 'closed' | 'open' | 'parked'
 
 /** What the painted frame states about the in-flight search. The Remote owner's
- *  typed states are projected verbatim; Direct keeps its three local states. */
+ *  typed states are projected verbatim. */
 export type TspHistorySearchStatus =
   | 'searching'
   | 'loading-host'
@@ -58,7 +57,7 @@ export type TspHistorySearchStatus =
   | 'too-long'
   | 'ready'
 
-/** The Scope labels the card shows (`Directory` is the `current` scope file). */
+/** The Scope labels the card shows (`Directory` is the `current` scope). */
 export type TspHistoryScopeLabel = 'Session' | 'Directory' | 'All'
 
 /** One results-list move: one row or one page, clamped at both ends. */
@@ -111,8 +110,7 @@ export interface TspHistorySearchPreview {
   readonly time: string
   readonly session: string
   /** One honest body-read line: `Loading full text…`, a body failure reason or
-   *  the text-only attachment notice. Absent for a Direct row, whose preview IS
-   *  the exact stored text. */
+   *  the text-only attachment notice. */
   readonly notice?: string
 }
 
@@ -144,8 +142,7 @@ export interface TspHistorySearchRenderState {
   readonly empty: string | undefined
   readonly failure: string | undefined
   readonly preview: TspHistorySearchPreview | undefined
-  /** The Preview heading. Remote states its body-loading/readiness here; Direct
-   *  keeps the plain heading. */
+  /** The Preview heading states the Remote body-loading/readiness fact. */
   readonly previewHeading: string
   readonly hint: string
   readonly copyLabel: string
@@ -156,9 +153,6 @@ export interface TspHistorySearchRenderState {
   readonly retryKey: string
   readonly retryEnabled: boolean
   readonly actionsEnabled: boolean
-  /** Whether this card is the Remote accepted-history seat. Direct keeps its
-   *  original action row and never paints the Remote More control. */
-  readonly remote: boolean
   readonly moreLabel: string
   readonly moreKey: string
   readonly moreEnabled: boolean
@@ -230,7 +224,7 @@ export interface TspHistorySearchSeat {
    *  start the first empty-query search immediately. Only ever called after
    *  {@link supported} answered true. */
   open(): void
-  /** `false` when this pane cannot present the card at all (no bound source or
+  /** `false` when this pane cannot present the card at all (no bound Remote bundle or
    *  a pane that never negotiated the kinds/features the card really paints). */
   supported(): boolean
   /** Mirror the mount's current blocker into this seat: park while a Modal owns
@@ -254,10 +248,6 @@ export interface TspHistorySearchSeat {
  *  mount consumes `Ctrl+R` and states this instead of painting a reduced
  *  second-tier UI or letting the key fall through as a literal `r`. */
 export const TSP_HISTORY_SEARCH_UNAVAILABLE = 'Input history search is unavailable in this Tern pane.'
-
-/** The ONE user-visible statement of a failed read, and of a pane that cannot
- *  present the card. Both are stated instead of painting a misleading page. */
-export const HISTORY_SEARCH_FAILURE = 'Could not search input history.'
 
 /** The page step of the results navigation (the `↑↓` / `PgUp`/`PgDn` pair). The
  *  native scroll container grants the real height, so this is a paging step and
@@ -392,7 +382,8 @@ function editQuery(
 }
 
 /** The bounded state of ONE card. Nothing here survives a retire, and none of
- *  it is a durable fact: the history file and the Session stay their owners. */
+ *  it is a durable fact: the official Remote seat and the Session stay their
+ *  owners. */
 interface HistorySeatState {
   phase: TspHistorySearchPhase
   /** Strictly increasing per OPEN, so a frame or a request of an older open is
@@ -400,8 +391,6 @@ interface HistorySeatState {
   readonly openSerial: number
   /** The ONE atomic capture taken at open: identity AND currentness pair. */
   readonly scopeCapture: HistoryOpenScope
-  /** The cwd this card searches against — captured ONCE at open. */
-  readonly openCwd: string
   /** Whether a live Session identity existed at open. */
   readonly scopeAvailable: boolean
   scope: HistoryScope
@@ -411,31 +400,19 @@ interface HistorySeatState {
   /** Bumped by every query/scope/Retry round; the async fence's half. */
   queryRevision: number
   status: TspHistorySearchStatus
-  rows: readonly HistorySearchResult[]
   selectedId: string | undefined
-  exhausted: boolean
   expanded: boolean
-  timer: ReturnType<typeof setTimeout> | undefined
   /** Set when the selection MOVED: only a real move may re-scroll the list. */
   revealPending: boolean
   /** Set when a DIFFERENT row became selected: its Preview starts at the top. */
   previewResetPending: boolean
-  /** The ONE shared Remote owner for this open, or `undefined` on Direct. Its
-   *  committed view owns query/page/body/currentness there; this seat keeps only
-   *  the presentation/selection/caret identity around it. */
-  remote: RemoteHistorySeat | undefined
+  /** The ONE shared Remote owner for this open; its committed view owns
+   *  query/page/body/currentness, while this seat keeps only the
+   *  presentation/selection/caret identity around it. */
+  remote: RemoteHistorySeat
   remoteView: RemoteHistorySeatView | undefined
   remoteUnsubscribe: (() => void) | undefined
   retired: boolean
-}
-
-/** One in-flight read, with the identity its answer must match. */
-interface PendingSearch {
-  readonly serial: number
-  readonly revision: number
-  readonly scope: HistoryScope
-  readonly query: string
-  readonly controller: AbortController
 }
 
 export function createTspHistorySearch(
@@ -451,8 +428,6 @@ export function createTspHistorySearch(
    *  assignment. A key the frame did not paint stays absent, so focus, reveal
    *  and scroll can only ever name a node that is really on the wire. */
   let frameIds = new Map<string, string>()
-  /** The read currently owned by this card, if any. */
-  let pending: PendingSearch | undefined
 
   const queryKeyOf = (serial: number): string => `h${serial}-query`
   /** A non-interactive container key: serial plus a role token only. A key that
@@ -472,7 +447,7 @@ export function createTspHistorySearch(
    *  press cannot resolve to the current handler after a refresh replaced the
    *  row at the same index (even when the query revision did not move). */
   const selectionActionKeyOf = (owner: HistorySeatState, token: string): string => {
-    const rows = owner.remoteView?.rows ?? owner.rows
+    const rows = owner.remoteView?.rows ?? []
     const index = rows.findIndex((row) => row.id === owner.selectedId)
     return `h${owner.openSerial}-r${owner.queryRevision}-p${owner.remoteView?.pageRevision ?? 0}-s${index}-${token}`
   }
@@ -481,26 +456,13 @@ export function createTspHistorySearch(
    *  the mount, and still on the Session scope captured at open. A parked card
    *  answers `false`, so a Modal always owns the keys meanwhile. */
   const remoteScopeCurrent = (owner: HistorySeatState): boolean =>
-    owner.remote === undefined || owner.scopeCapture.remote?.isCurrent() !== false
+    owner.scopeCapture.remote !== undefined && owner.scopeCapture.remote.isCurrent()
 
   const operable = (owner: HistorySeatState): boolean => {
     if (state !== owner || owner.retired) return false
     if (owner.phase !== 'open') return false
     if (!ports.admitted()) return false
     return owner.scopeCapture.isCurrent() && remoteScopeCurrent(owner)
-  }
-
-  const clearTimer = (owner: HistorySeatState): void => {
-    if (owner.timer !== undefined) clearTimeout(owner.timer)
-    owner.timer = undefined
-  }
-
-  /** Abandon the in-flight read. Its answer stays fenced by its identity even
-   *  when the source ignores the abort. */
-  const abandonPending = (): void => {
-    const inFlight = pending
-    pending = undefined
-    inFlight?.controller.abort()
   }
 
   /** Commit local state FIRST, then ask the mount for ONE frame, so a
@@ -515,15 +477,12 @@ export function createTspHistorySearch(
     if (owner === undefined) return
     state = undefined
     owner.retired = true
-    clearTimer(owner)
-    abandonPending()
     // The shared Remote owner and its ONE subscription are released exactly
     // once. `close()` is idempotent and does NOT call `onRetire`, so retiring
     // this seat can never re-enter the callback that retired it.
     owner.remoteUnsubscribe?.()
     owner.remoteUnsubscribe = undefined
-    owner.remote?.close(options)
-    owner.remote = undefined
+    owner.remote.close(options)
     owner.remoteView = undefined
     frameIds = new Map()
   }
@@ -575,9 +534,8 @@ export function createTspHistorySearch(
    * decided, the selected row and the row/body/status the view already carries.
    */
   const syncRemoteView = (owner: HistorySeatState): void => {
-    const remote = owner.remote
-    if (state !== owner || owner.retired || remote === undefined) return
-    const view = remote.view()
+    if (state !== owner || owner.retired) return
+    const view = owner.remote.view()
     const previous = owner.remoteView
     owner.remoteView = view
     owner.scope = view.scope
@@ -627,13 +585,13 @@ export function createTspHistorySearch(
   const remoteMore = (owner: HistorySeatState): void => {
     const view = owner.remoteView
     if (view === undefined || !remoteMoreEnabled(view)) return
-    owner.remote?.more()
+    owner.remote.more()
   }
 
   const remoteRetry = (owner: HistorySeatState): void => {
     const view = owner.remoteView
     if (view === undefined || !remoteRetryEnabled(view)) return
-    owner.remote?.retry()
+    owner.remote.retry()
   }
 
   /** The Remote browse route: an ordinary selection move, the frozen
@@ -642,7 +600,7 @@ export function createTspHistorySearch(
   const remoteBrowse = (owner: HistorySeatState, step: TspHistoryBrowseStep): void => {
     const remote = owner.remote
     const view = owner.remoteView
-    if (remote === undefined || view === undefined) return
+    if (view === undefined) return
     if (step === 'down' && (REMOTE_RETRY_STATUSES.has(view.status) || view.body.kind === 'failed')) {
       remoteRetry(owner)
       return
@@ -662,160 +620,13 @@ export function createTspHistorySearch(
     remote.select(target.id)
   }
 
-  const runSearch = (owner: HistorySeatState, request: PendingSearch): void => {
-    const source = binding?.source
-    if (source === undefined) return
-    pending = request
-    const cwd = owner.openCwd
-    const sessionId = owner.scopeCapture.sessionId
-    // The seat is the ONE owner of this read's settlement: BOTH branches are
-    // handled here (a fulfilment commits or refuses, a rejection states the
-    // failure), so nothing travels unhandled and no second owner exists — the
-    // same shape as the mounted renderer's own input loop.
-    void source.search({ // allowlist: the seat's own two-branch settlement
-      scope: request.scope,
-      cwd,
-      sessionId,
-      query: request.query,
-      limit: HISTORY_SEARCH_RESULT_LIMIT,
-      signal: request.controller.signal,
-    }).then((page) => {
-      // The full currentness set — not the signal: an answer that lands after a
-      // newer round, another open, a Session change or a higher seat is dropped.
-      if (state !== owner || owner.retired || pending !== request) return
-      if (request.serial !== owner.openSerial || request.revision !== owner.queryRevision) return
-      // Identity + the captured Session scope. The mount's seat admission is
-      // deliberately NOT read here: a Modal PARKS this card and makes admission
-      // false, and a parked card must keep its committed rows so `resume()`
-      // shows the SAME query, selection and page (the plan's TRANSIENT state) —
-      // reading admission here was the bug that destroyed the card.
-      // The captured scope IS re-checked here, INSIDE the frame-owning `try`:
-      // retirement itself asks the mount for the frame that removes the card,
-      // so a fence placed before the `try` would let that frame's failure
-      // escape as an unhandled rejection instead of reaching the fatal owner.
-      try {
-        if (owner.scopeCapture.isCurrent() === false || !remoteScopeCurrent(owner)) {
-          // The page is refused and the round is retired, which aborts this
-          // read's controller: a source that still holds the signal stops
-          // scanning. (The abort is a no-op for a source that already settled,
-          // so the refusal is the claim, not the stopping.)
-          retireDiscovered()
-          return
-        }
-        pending = undefined
-        const previous = owner.selectedId
-        owner.rows = page.results
-        owner.exhausted = page.exhausted
-        owner.status = 'ready'
-        // The same query keeps its selection while the row still exists; a
-        // replaced page falls back to the first settled row, never an invented one.
-        const survives = previous !== undefined && page.results.some((row) => row.id === previous)
-        owner.selectedId = survives ? previous : page.results[0]?.id
-        if (!survives && previous !== undefined) {
-          owner.previewResetPending = true
-          owner.revealPending = true
-        }
-        // A parked card records its settled rows but owes no interactive frame;
-        // `resume()` paints them in the next one.
-        if (owner.phase === 'open') change(owner)
-      } catch (error) {
-        // The page WAS consumed; only the frame it owed failed. The error is the
-        // renderer's fatal path, never a second "failed read" story. A fatal
-        // owner that itself throws is handled exactly the way the renderer's
-        // other settlement owners handle it (the visible-Reader close): the
-        // PRIMARY error stays routed, the secondary is stated, and nothing is
-        // left to become an unhandled rejection on this chain.
-        try {
-          ports.reportFatal(error)
-        } catch (secondary) {
-          ports.reportSecondaryFailure(error, secondary)
-        }
-      }
-    }, () => {
-      if (state !== owner || owner.retired || pending !== request) return
-      if (request.serial !== owner.openSerial || request.revision !== owner.queryRevision) return
-      // The same fence, in the same frame-owning `try`, as the fulfilment
-      // branch: a parked card records its failure and states it on resume, and
-      // a dead scope retires the round without letting the retirement frame's
-      // own failure escape.
-      try {
-        if (owner.scopeCapture.isCurrent() === false || !remoteScopeCurrent(owner)) {
-          retireDiscovered()
-          return
-        }
-        pending = undefined
-        // A failed read is a FAILED read: never an empty page dressed up as "no
-        // matches", and the user's own draft was never touched by it.
-        owner.status = 'failed'
-        owner.rows = []
-        owner.selectedId = undefined
-        owner.exhausted = false
-        if (owner.phase === 'open') change(owner)
-      } catch (error) {
-        try {
-          ports.reportFatal(error)
-        } catch (secondary) {
-          ports.reportSecondaryFailure(error, secondary)
-        }
-      }
-    })
-  }
-
-  /** Start one search round. `immediate` is the empty-query first read at open
-   *  and the explicit Retry (neither waits behind the debounce); every later
-   *  text or Scope change debounces. */
-  const schedule = (owner: HistorySeatState, immediate: boolean): void => {
-    if (binding === undefined) return
-    owner.queryRevision += 1
-    abandonPending()
-    clearTimer(owner)
-    // The previous page stops being operable the instant this round starts.
-    owner.status = 'searching'
-    const start = (): void => {
-      clearTimer(owner)
-      if (state !== owner || owner.retired) return
-      runSearch(owner, {
-        serial: owner.openSerial,
-        revision: owner.queryRevision,
-        scope: owner.scope,
-        query: owner.query,
-        controller: new AbortController(),
-      })
-    }
-    if (immediate) start()
-    else owner.timer = setTimeout(start, HISTORY_SEARCH_DEBOUNCE_MS)
-    change(owner)
-  }
-
   /** The Scope ring THIS card offers. */
   const scopeRing = (owner: HistorySeatState): HistoryScope[] => {
-    const directoryAvailable = owner.remote === undefined
-      ? true
-      : owner.remoteView?.directory.available === true
+    const directoryAvailable = owner.remoteView?.directory.available === true
     return SCOPE_RING.filter((entry) =>
       (entry.scope !== 'session' || owner.scopeAvailable)
       && (entry.scope !== 'current' || directoryAvailable),
     ).map((entry) => entry.scope)
-  }
-
-  const browse = (owner: HistorySeatState, step: TspHistoryBrowseStep): void => {
-    // The same operable-identity rule as a row click: while a newer round is in
-    // flight the painted page belongs to the PREVIOUS query, so the keyboard
-    // must not walk rows that are about to be replaced.
-    if (owner.status !== 'ready') return
-    const rows = owner.rows
-    if (rows.length === 0) return
-    const at = Math.max(0, rows.findIndex((row) => row.id === owner.selectedId))
-    const size = step === 'page-up' || step === 'page-down' ? HISTORY_SEARCH_PAGE_ROWS : 1
-    const delta = step === 'up' || step === 'page-up' ? -size : size
-    // Clamped at both ends (never a wrap), so the reader stops where the page does.
-    const target = Math.min(rows.length - 1, Math.max(0, at + delta))
-    const moved = rows[target]!
-    if (moved.id === owner.selectedId) return
-    owner.selectedId = moved.id
-    owner.previewResetPending = true
-    owner.revealPending = true
-    change(owner)
   }
 
   /** The pointer's own selection fence. A Copy/Restore cell was painted against
@@ -829,15 +640,6 @@ export function createTspHistorySearch(
     owner: HistorySeatState,
     intent: Extract<TspHistorySearchIntent, { readonly kind: 'copy' } | { readonly kind: 'restore' }>,
   ): boolean => intent.selectedId !== undefined && intent.selectedId === owner.selectedId
-
-  /** The row a Restore or Copy may act on: settled, current, and one of THIS
-   *  frame's real rows — never a row a newer query already replaced. */
-  const settledSelected = (owner: HistorySeatState): HistorySearchResult | undefined => {
-    if (owner.status !== 'ready') return undefined
-    const id = owner.selectedId
-    if (id === undefined) return undefined
-    return owner.rows.find((row) => row.id === id)
-  }
 
   /** The ONE admission point for every intent, keyboard or pointer. It runs
    *  BEFORE any mutation: a stale frame, another card, a higher seat or a moved
@@ -861,11 +663,7 @@ export function createTspHistorySearch(
         owner.queryCursor = intent.cursor
         // The shared Remote owner debounces, aborts the old read and cancels its
         // body; the local caret/query text stays this seat's.
-        if (owner.remote !== undefined) {
-          owner.remote.setQuery(intent.query)
-          return
-        }
-        schedule(owner, false)
+        owner.remote.setQuery(intent.query)
         return
       }
       case 'scope': {
@@ -874,11 +672,7 @@ export function createTspHistorySearch(
         owner.scope = ring[(at + intent.delta + ring.length) % ring.length]!
         // The query string survives the switch; the rows belong to the Scope, so
         // the settled page is re-queried rather than re-labelled.
-        if (owner.remote !== undefined) {
-          owner.remote.setScope(owner.scope)
-          return
-        }
-        schedule(owner, false)
+        owner.remote.setScope(owner.scope)
         return
       }
       case 'select': {
@@ -886,33 +680,19 @@ export function createTspHistorySearch(
         // PREVIOUS query, so they are visible but no longer operable. Accepting
         // a click here would let a lagging pointer select a row the user has
         // already typed past.
-        if (owner.remote !== undefined) {
-          const view = owner.remoteView
-          if (view === undefined || (view.status !== 'ready' && view.status !== 'partial')) return
-          if (!view.rows.some((row) => row.id === intent.rowId)) return
-          // The shared seat decides whether the same row is a body retry; a
-          // select of the same still-ready row is its own no-op.
-          owner.remote.select(intent.rowId)
-          return
-        }
-        if (owner.status !== 'ready') return
-        const row = owner.rows.find((candidate) => candidate.id === intent.rowId)
-        if (row === undefined || row.id === owner.selectedId) return
-        owner.selectedId = row.id
-        owner.previewResetPending = true
-        change(owner)
+        const view = owner.remoteView
+        if (view === undefined || (view.status !== 'ready' && view.status !== 'partial')) return
+        if (!view.rows.some((row) => row.id === intent.rowId)) return
+        // The shared seat decides whether the same row is a body retry; a
+        // select of the same still-ready row is its own no-op.
+        owner.remote.select(intent.rowId)
         return
       }
       case 'browse': {
-        if (owner.remote !== undefined) {
-          remoteBrowse(owner, intent.step)
-          return
-        }
-        browse(owner, intent.step)
+        remoteBrowse(owner, intent.step)
         return
       }
       case 'more': {
-        if (owner.remote === undefined) return
         const view = owner.remoteView
         if (view === undefined || intent.page !== view.rows.length) return
         remoteMore(owner)
@@ -931,102 +711,50 @@ export function createTspHistorySearch(
         return
       }
       case 'retry': {
-        if (owner.remote !== undefined) {
-          remoteRetry(owner)
-          return
-        }
-        if (owner.status !== 'failed') return
-        schedule(owner, true)
+        remoteRetry(owner)
         return
       }
       case 'copy': {
         if (!selectionStillPainted(owner, intent)) return
-        if (owner.remote !== undefined) {
-          const body = remoteBodyReady(owner)
-          if (body === undefined || body.row.id !== intent.selectedId || body.text === '') return
-          const raw = body.text
-          const rowId = body.row.id
-          const serial = owner.openSerial
-          const revision = owner.queryRevision
-          ports.copyRaw(raw, () => {
-            const live = state
-            if (live === undefined || live.retired || live.remote === undefined) return false
-            if ((live.phase !== 'open' && live.phase !== 'parked')
-              || live.openSerial !== serial || live.queryRevision !== revision
-              || live.selectedId !== rowId || !live.scopeCapture.isCurrent()
-              || !remoteScopeCurrent(live)) return false
-            const current = remoteBodyReady(live)
-            return current !== undefined && current.row.id === rowId && current.text === raw
-          })
-          return
-        }
-        const row = settledSelected(owner)
-        if (row === undefined) return
-        // The RAW stored content is captured at admission and never re-read from
-        // a painted cell. The fence is this card's own identity, so a late
-        // success never announces itself onto a newer Session or a replaced card.
-        const raw = row.content
-        const rowId = row.id
+        const body = remoteBodyReady(owner)
+        if (body === undefined || body.row.id !== intent.selectedId || body.text === '') return
+        const raw = body.text
+        const rowId = body.row.id
         const serial = owner.openSerial
         const revision = owner.queryRevision
         ports.copyRaw(raw, () => {
           const live = state
-          // Plan §5.2.7: the copy's outcome is announced while the SAME card,
-          // the SAME round and the SAME row are still the seat's, and the
-          // captured scope is still current. A Modal PARK is not a loss of any
-          // of those four facts, so the notice survives the park instead of
-          // silently dropping a copy the clipboard already performed. Every
-          // real loss of the card — a Presenter, hydration, a publication, a
-          // disposal — retires it, and `retired`/`state` catch all of them;
-          // reading the mount's admission here would re-create the park bug.
-          return live !== undefined
-            && !live.retired
-            && (live.phase === 'open' || live.phase === 'parked')
-            && live.openSerial === serial
-            && live.queryRevision === revision
-            && live.selectedId === rowId
-            && live.scopeCapture.isCurrent()
+          if (live === undefined || live.retired) return false
+          if ((live.phase !== 'open' && live.phase !== 'parked')
+            || live.openSerial !== serial || live.queryRevision !== revision
+            || live.selectedId !== rowId || !live.scopeCapture.isCurrent()
+            || !remoteScopeCurrent(live)) return false
+          const current = remoteBodyReady(live)
+          return current !== undefined && current.row.id === rowId && current.text === raw
         })
         return
       }
       case 'restore': {
         if (!selectionStillPainted(owner, intent)) return
-        if (owner.remote !== undefined) {
-          const body = remoteBodyReady(owner)
-          if (body === undefined || body.row.id !== intent.selectedId || body.text === '') return
-          const raw = body.text
-          if (!ports.composerWritable()) return
-          // Re-prove the captured Host scope at the restore admission; a
-          // same-id transport/binding replacement must not receive the draft.
-          if (!owner.scopeCapture.isCurrent()) return
-          const remoteScope = owner.scopeCapture.remote
-          // Keep the scope observation through the close; the post-close proof
-          // is the only currentness fact that governs the draft write. The
-          // release is in the finally so a close-callback failure cannot leak
-          // the preserved observation.
-          try {
-            retire({ preserveScope: true })
-            if (remoteScope?.isCurrent() !== true) return
-            ports.restoreToComposer(raw)
-          } finally {
-            remoteScope?.dispose()
-          }
-          return
-        }
-        const row = settledSelected(owner)
-        if (row === undefined) return
-        const raw = row.content
-        // PR2/R5-2: the write admission is decided BEFORE the seat retires. A
-        // refused write (a held Composer owns the document) keeps the card
-        // LIVE and browsable — retiring first would leave its stale frame on
-        // screen with no owner behind it.
+        const body = remoteBodyReady(owner)
+        if (body === undefined || body.row.id !== intent.selectedId || body.text === '') return
+        const raw = body.text
         if (!ports.composerWritable()) return
-        // CLOSE FIRST: the card, its timer and its click identity are gone
-        // BEFORE the Composer mutation and the single frame it commits, so a
-        // re-entrant render can never paint the buttons of a card that already
-        // accepted, and one gesture can never restore twice.
-        retire()
-        ports.restoreToComposer(raw)
+        // Re-prove the captured Host scope at the restore admission; a
+        // same-id transport/binding replacement must not receive the draft.
+        if (!owner.scopeCapture.isCurrent()) return
+        const remoteScope = owner.scopeCapture.remote
+        // Keep the scope observation through the close; the post-close proof
+        // is the only currentness fact that governs the draft write. The
+        // release is in the finally so a close-callback failure cannot leak
+        // the preserved observation.
+        try {
+          retire({ preserveScope: true })
+          if (remoteScope?.isCurrent() !== true) return
+          ports.restoreToComposer(raw)
+        } finally {
+          remoteScope?.dispose()
+        }
         return
       }
       case 'close': {
@@ -1202,7 +930,6 @@ export function createTspHistorySearch(
       retryKey: actionKeyOf(owner, `retry-${view.status}-${view.body.kind}`),
       retryEnabled: remoteRetryEnabled(view),
       actionsEnabled: exact !== undefined && exact.text !== '',
-      remote: true,
       moreLabel: 'More · ↓',
       // More is keyed by the page it appends to and its in-flight flag; an
       // append does not bump the query revision, so the page identity is the
@@ -1224,90 +951,7 @@ export function createTspHistorySearch(
       || !remoteScopeCurrent(owner)) return undefined
     // The shared Remote owner already decided query/page/body/status; this seat
     // projects that one committed view into its existing native card.
-    if (owner.remote !== undefined) return remoteRenderState(owner)
-    const rows = owner.rows
-    const now = Date.now()
-    const painted: TspHistorySearchRow[] = rows.map((row, index) => ({
-      id: row.id,
-      key: actionKeyOf(owner, `o${index}`),
-      summary: rowSummary(row.content),
-      time: shortTime(row.ts, now),
-      directory: row.cwd === null ? '' : shortCwd(row.cwd),
-      selected: row.id === owner.selectedId,
-    }))
-    const selected = settledSelected(owner)
-    // The header states ONE thing per state: a round in flight says so, a
-    // FAILED read says FAILED (never a zero match count that would dress a
-    // broken read up as an empty history), and a settled page counts the rows
-    // this frame actually shows.
-    const header = owner.status === 'searching'
-      ? 'Searching…'
-      : owner.status === 'failed'
-        ? HISTORY_SEARCH_FAILURE
-        : `Results · ${painted.length} shown${owner.exhausted ? '' : ' · older history may remain'}`
-    const empty = owner.status === 'ready' && painted.length === 0
-      ? owner.query === ''
-        ? 'No input history in this scope.'
-        : owner.exhausted
-          ? 'No matching history.'
-          : 'No matches in the scanned history.'
-      : undefined
-    const preview = selected === undefined ? undefined : {
-      text: sanitizeDisplayText(selected.content),
-      directory: `Directory: ${selected.cwd === null ? 'unknown' : sanitizedPhysicalLine(selected.cwd)}`,
-      time: `Time: ${previewTime(selected.ts)}`,
-      session: `Session: ${selected.sessionId === undefined ? 'unknown' : sanitizedPhysicalLine(selected.sessionId)}`,
-    }
-    return {
-      serial: owner.openSerial,
-      revision: owner.queryRevision,
-      pageRevision: 0,
-      scope: SCOPE_LABELS[owner.scope],
-      scopeKey: actionKeyOf(owner, 'scope'),
-      expandKey: actionKeyOf(owner, 'expand'),
-      closeKey: actionKeyOf(owner, 'close'),
-      queryKey: queryKeyOf(owner.openSerial),
-      query: owner.query,
-      queryCursor: owner.queryCursor,
-      status: owner.status,
-      expanded: owner.expanded,
-      selectedId: owner.selectedId,
-      resultsKey: containerKeyOf(owner.openSerial, 'results-scroll'),
-      previewKey: containerKeyOf(owner.openSerial, 'preview-scroll'),
-      header,
-      headerCompact: header,
-      rows: painted,
-      empty,
-      failure: owner.status === 'failed' ? HISTORY_SEARCH_FAILURE : undefined,
-      preview,
-      previewHeading: 'Preview',
-      hint: `${HISTORY_CHORDS.scope.label} scope · ${HISTORY_CHORDS.results.label} select`
-        + ` · ${HISTORY_CHORDS.preview.label} preview · ${HISTORY_CHORDS.copy.label} copy`
-        + ` · ${HISTORY_CHORDS.expand.label} ${owner.expanded ? 'collapse' : 'expand'}`
-        + ` · ${HISTORY_CHORDS.accept.label} restore · ${HISTORY_CHORDS.cancel.label} cancel`,
-      copyLabel: `Copy all · ${HISTORY_CHORDS.copy.label}`,
-      // The two ACTING verbs are keyed by the selection they were painted for.
-      // Moving the highlight changes neither the card serial nor the query
-      // revision, so without this the Restore/Copy node id would survive the
-      // move and a lagging click would be dispatched to the CURRENT selection
-      // — the closure can refuse nothing, because by then the intent is minted
-      // from the newer state. A changed id is what the SDK's own stale-frame
-      // refusal acts on. The token is the row's POSITION, never its raw source
-      // identity, so no file path or result id reaches an HTML key.
-      copyKey: selectionActionKeyOf(owner, 'copy'),
-      restoreLabel: `Restore to draft · ${HISTORY_CHORDS.accept.label}`,
-      restoreKey: selectionActionKeyOf(owner, 'restore'),
-      retryLabel: 'Retry',
-      retryKey: actionKeyOf(owner, 'retry'),
-      retryEnabled: owner.status === 'failed',
-      actionsEnabled: selected !== undefined,
-      remote: false,
-      moreLabel: '',
-      moreKey: '',
-      moreEnabled: false,
-      moreLoading: false,
-      page: 0,
-    }
+    return remoteRenderState(owner)
   }
 
   const indexFrame = (dockRoot: Node): void => {
@@ -1321,7 +965,7 @@ export function createTspHistorySearch(
       containerKeyOf(owner.openSerial, 'results-scroll'),
       containerKeyOf(owner.openSerial, 'preview-scroll'),
     ])
-    const rowCount = owner.remoteView?.rows.length ?? owner.rows.length
+    const rowCount = owner.remoteView?.rows.length ?? 0
     for (let index = 0; index < rowCount; index += 1) wanted.add(actionKeyOf(owner, `o${index}`))
     const visit = (tree: NonNullable<typeof root>): void => {
       const key = tree.props['key']
@@ -1333,7 +977,7 @@ export function createTspHistorySearch(
     // committed, so the selection is never left outside the visible list.
     if (owner.revealPending) {
       owner.revealPending = false
-      const rows = owner.remoteView?.rows ?? owner.rows
+      const rows = owner.remoteView?.rows ?? []
       const at = rows.findIndex((row) => row.id === owner.selectedId)
       const id = at < 0 ? undefined : frameIds.get(actionKeyOf(owner, `o${at}`))
       if (id !== undefined) ports.reveal(id)
@@ -1368,12 +1012,15 @@ export function createTspHistorySearch(
         && owner.scopeCapture.isCurrent()
         && remoteScopeCurrent(owner)
     },
-    // Supported = this mount received the ONE History bundle and the pane
-    // negotiated what the card actually paints. `binding === undefined` IS the
-    // "no bound source" case: the bundle's `source` member is typed
-    // `OptionCapability<'historySearchSource'>` = `NonNullable<…>`, so a bound
-    // bundle always carries a real source and no second guard is needed.
-    supported: () => binding !== undefined && nativeSupported(),
+    // Supported = this mount received the complete official Remote History
+    // bundle and the pane negotiated what the card actually paints. A binding
+    // without the Host read, diagnostics or seat factory has no Remote search
+    // authority and is refused exactly like an unbound History plane.
+    supported: () => binding !== undefined
+      && binding.read !== undefined
+      && binding.diag !== undefined
+      && binding.createRemoteSeat !== undefined
+      && nativeSupported(),
     handleKey,
     handleIntent: (intent) => { act(intent) },
     open: () => {
@@ -1386,64 +1033,46 @@ export function createTspHistorySearch(
       const remoteScope = scopeCapture.remote
       const read = bundle.read
       const diag = bundle.diag
-      // Remote opens on the shared owner's default Scope: Session when a live
-      // identity exists, otherwise All (the Host's sessionless start). Direct
-      // keeps its own file-search default (Directory), exactly as before.
-      const scope: HistoryScope = remoteScope === undefined
-        ? scopeCapture.sessionId === undefined ? 'current' : 'session'
-        : scopeCapture.sessionId === undefined ? 'all' : 'session'
+      const createRemoteSeat = bundle.createRemoteSeat as
+        | ((options: unknown) => RemoteHistorySeat)
+        | undefined
+      if (remoteScope === undefined || read === undefined || diag === undefined || createRemoteSeat === undefined) {
+        throw new Error('Remote History composition is incomplete')
+      }
+      const scope: HistoryScope = remoteScope.initialScope
+      let remote!: RemoteHistorySeat
+      remote = createRemoteSeat({
+        read,
+        diag,
+        sessionId: scopeCapture.sessionId,
+        scope: remoteScope,
+        onRetire: () => {
+          if (state !== undefined && state.remote === remote) retireFromRemote(state)
+        },
+      })
       const owner: HistorySeatState = {
         phase: 'open',
         openSerial: ++openSerial,
         scopeCapture,
-        openCwd: bundle.cwd(),
         scopeAvailable: scopeCapture.sessionId !== undefined,
         scope,
         query: '',
         queryCursor: 0,
         queryRevision: 0,
         status: 'searching',
-        rows: [],
         selectedId: undefined,
-        exhausted: false,
         expanded: false,
-        timer: undefined,
         revealPending: false,
         previewResetPending: false,
-        remote: undefined,
-        remoteView: undefined,
+        remote,
+        remoteView: remote.view(),
         remoteUnsubscribe: undefined,
         retired: false,
       }
       state = owner
-      if (remoteScope !== undefined) {
-        if (read !== undefined && diag !== undefined) {
-          // ONE shared Remote owner per open. It owns query/page/body/More/
-          // Retry and currentness; this seat only follows its committed view.
-          const createRemoteSeat = binding?.createRemoteSeat as
-            | ((options: unknown) => RemoteHistorySeat)
-            | undefined
-          if (createRemoteSeat === undefined) throw new Error('the Remote History seat factory is unavailable')
-          const remote = createRemoteSeat({
-            read,
-            diag,
-            sessionId: scopeCapture.sessionId,
-            scope: remoteScope,
-            onRetire: () => { retireFromRemote(owner) },
-          })
-          owner.remote = remote
-          owner.remoteView = remote.view()
-          owner.remoteUnsubscribe = remote.subscribe(() => { syncRemoteView(owner) })
-          remote.open(scope, owner.query)
-          syncRemoteView(owner)
-        }
-        // A Remote capture without its private read port has no truthful source
-        // to read: never fall back to the Direct file source.
-      } else {
-        // The empty query browses recent history and reads NOW — the debounce
-        // only delays later file reads, never the first frame's search.
-        schedule(owner, true)
-      }
+      owner.remoteUnsubscribe = remote.subscribe(() => { syncRemoteView(owner) })
+      remote.open(scope, owner.query)
+      syncRemoteView(owner)
       ports.setFocus()
     },
     syncBlocker: (blocked: boolean) => {

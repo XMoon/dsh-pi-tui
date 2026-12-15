@@ -70,6 +70,9 @@ import {
 } from '../../src/app/surface/runtime.ts'
 import { createSubmissionController, type SubmissionControllerDeps } from '../../src/app/submission/controller.ts'
 import { bindSubmissionRuntime, type SubmissionRuntimeSurface } from '../../src/app/submission/runtime.ts'
+import { createRemoteHistorySeat } from '../../src/runtime/history-search-seat.ts'
+import type { HistorySearchReadPort } from '../../src/runtime/history-search-read-port.ts'
+import type { RemoteHistoryOpenScope } from '../../src/client/history/remote-scope.ts'
 import { preparePrompt } from '../../src/app/submission/prepared-prompt.ts'
 import { mergeDraft } from '../../src/app/submission/steer.ts'
 import { createSessionOwnershipCore } from '../../src/app/session/ownership-core.ts'
@@ -733,6 +736,12 @@ async function mountChain(
     },
     releaseUnmounted: async () => { await mountedRenderer?.dispose() },
   }
+  const historyRead: HistorySearchReadPort = {
+    search: async () => ({ kind: 'ready', generation: 'gen-1', items: [], nextCursor: null }),
+    readText: async () => ({ kind: 'unavailable', reason: 'not-found' }),
+    readSessionRecall: async request => ({ kind: 'ready', sessionId: request.sessionId, items: [] }),
+  }
+  const historyDiag = createDiag({ filePath: undefined, stderrLevel: 'off' })
   surface.start({
     events: {
       onSubmit: (text: string, request: ComposerSubmitRequest) => {
@@ -747,12 +756,22 @@ async function mountChain(
     workspaceRoot: home,
     iconStyle: 'emoji',
     displayState: { preset: 'compact' },
-    historySearchSource: { search: () => Promise.reject(new Error('not exercised')) },
+    historySearchRead: historyRead,
+    historySearchDiag: historyDiag,
+    historySeatFactory: createRemoteHistorySeat,
     readImage: () => Promise.reject(new Error('not exercised')),
     imageScope: () => undefined,
     present: { call: () => undefined, result: () => undefined },
-    sessionCwd: () => home,
-    captureHistoryScope: () => ({ sessionId: SESSION_ID, isCurrent: () => true }),
+    captureHistoryScope: () => {
+      const remote: RemoteHistoryOpenScope = {
+        initialScope: 'session',
+        directory: () => ({ available: false, reason: 'directory-unavailable' }),
+        isCurrent: () => true,
+        subscribe: () => () => {},
+        dispose: () => {},
+      }
+      return { sessionId: SESSION_ID, isCurrent: () => true, remote }
+    },
     onTerminalResize: () => {},
     copySelection: async () => false,
     deliveredFiles: { snapshot: () => undefined, isCurrent: () => false },

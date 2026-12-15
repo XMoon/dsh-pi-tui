@@ -683,7 +683,6 @@ test('Remote A: Ctrl+R reads the Host accepted history, leaves the legacy JSONL 
   const edited = fixture.runnerApp() as unknown as {
     getDraft(): string
     getInputHistory(): readonly string[]
-    historySearchSource?: unknown
     historySearchRead?: unknown
     captureHistoryScope?: () => unknown
   }
@@ -726,7 +725,7 @@ test('Remote A: Ctrl+R reads the Host accepted history, leaves the legacy JSONL 
       'the Remote Client created or removed a user-history file')
   }
   try {
-    assert.equal((edited as unknown as { historySearchSource?: unknown }).historySearchSource, undefined,
+    assert.equal('historySearchSource' in (edited as object), false,
       'the Remote Client constructs no Client-local file source')
     assert.deepEqual([...edited.getInputHistory()], [],
       'the resumed Split Client starts with an empty process recall')
