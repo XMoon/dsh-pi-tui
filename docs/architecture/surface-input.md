@@ -496,8 +496,10 @@ Authority: `src/runtime/remote/file-completion/host-discovery.ts`,
   outcome, distinct from the sandbox reason-unknown above: the card states that
   the command may have executed, the run is never replayed, and an unknown
   result is never written to the Session.
-- Completion uses one shell grammar over the selected semantic port. The POSIX
-  Host keeps its existing `bash -lc` compgen and fork path provider. The Windows
+- Completion uses one shell grammar over the semantic Host completion port.
+  The POSIX Host answers command, variable and Git-subcommand candidates
+  through its read-only Host completion helpers on the official subprocess
+  provider and answers literal paths through the Host path bridge. The Windows
   Host exposes ONLY literal-path completion through the SAME Host path bridge:
   relative `.\\`/`..\\`, separator-relative,
   drive-absolute, plain/quoted path arguments and unquoted `~\\`/`~/` are
@@ -585,7 +587,7 @@ once, spawn an argv other than the one it returned, skip the official
 `ctx.subprocess.spawn` seam, replace the one-shot bounded collect with an
 arbitrary-length byte-perfect stream or a custom ACK/backpressure/mux/relay, add
 a second file channel, a second process owner, polling/jobs or a public API for
-this path, cache a failed compgen run, let a mode-less plugin seat inject
-`prompt` into a Host `!` submit, fall back from a missing Windows official shell
+this path, cache a Host completion answer or helper run, let a mode-less plugin
+seat inject `prompt` into a Host `!` submit, fall back from a missing Windows official shell
 capability or its real `partial` enforcement to a bare `pwsh`, Bash, `cmd` or
 Client filesystem path, or claim full Windows enforcement.

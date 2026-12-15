@@ -136,7 +136,7 @@ export class MentionProvider implements AutocompleteProvider {
    * a command advertisement (the per-skill command wrappers keep their own
    * completion/claim path). */
   private readonly skillReferences: readonly HumanSkillSummary[]
-  /** The selected backend's Host/Direct shell completion authority. */
+  /** The selected backend's Host shell completion authority. */
   private readonly hostShellCompletion: HostShellCompletionPort | undefined
   /** The REQUEST SNAPSHOT (plan §9.2): the exact document lines + cursor
    * + mode + SCOPE of the most recent getSuggestions call that produced a
@@ -319,9 +319,8 @@ export class MentionProvider implements AutocompleteProvider {
         return null
       }
     }
-    // 1. The shell grammar runs before file/attachment completion. Direct keeps
-    // the existing fork path provider; Remote routes every shell word/path only
-    // through the authenticated Host port.
+    // 1. The shell grammar runs before file/attachment completion and routes
+    // every shell word/path only through the authenticated Host port.
     const wire = this.virtualWireShellContext(lines, cursorLine, cursorCol)
     const shellLine = wire ?? { line: currentLine, cursorCol, prefixLength: 0 }
     const shellContext = this.hostShellCompletion === undefined
@@ -337,26 +336,23 @@ export class MentionProvider implements AutocompleteProvider {
       && options.force !== true
     if (shellContext !== undefined && !quietPowerShellArgument) {
       const port = this.hostShellCompletion!
-      const directPath = shellContext.kind === 'paths' && port.pathAuthority === 'client'
-      if (!directPath) {
-        const suggestions = await suggestShellCompletion(shellContext, port, shellCompletionTargetOf(requestScope), options)
-        if (suggestions !== null) {
-          if (generation === this.requestGeneration) {
-            this.shellResultIdentity = {
-              items: suggestions.items,
-              lines: [...lines],
-              cursorLine,
-              cursorCol,
-              mode: requestMode,
-              scope: requestScope,
-            }
+      const suggestions = await suggestShellCompletion(shellContext, port, shellCompletionTargetOf(requestScope), options)
+      if (suggestions !== null) {
+        if (generation === this.requestGeneration) {
+          this.shellResultIdentity = {
+            items: suggestions.items,
+            lines: [...lines],
+            cursorLine,
+            cursorCol,
+            mode: requestMode,
+            scope: requestScope,
           }
-          return this.withRequestSnapshot(generation, requestScope, requestMode, requestLocalCwd, lines, cursorLine, cursorCol, suggestions, false)
         }
-        if (generation === this.requestGeneration) this.requestSnapshot = null
-        if (shellContext.kind === 'paths' && port.pathAuthority === 'host') {
-          return this.withRequestSnapshot(generation, requestScope, requestMode, requestLocalCwd, lines, cursorLine, cursorCol, null, false)
-        }
+        return this.withRequestSnapshot(generation, requestScope, requestMode, requestLocalCwd, lines, cursorLine, cursorCol, suggestions, false)
+      }
+      if (generation === this.requestGeneration) this.requestSnapshot = null
+      if (shellContext.kind === 'paths') {
+        return this.withRequestSnapshot(generation, requestScope, requestMode, requestLocalCwd, lines, cursorLine, cursorCol, null, false)
       }
     }
 
@@ -369,7 +365,7 @@ export class MentionProvider implements AutocompleteProvider {
     // `none`, and step 4 keeps the shell completion non-goal alive).
     const semantic = this.virtualShellSemanticContext(currentLine, cursorCol)
     // A shell document's arguments are SHELL words: the attachment seat never
-    // claims them (the shell bridge/fork path provider own that plane).
+    // claims them (Host shell completion owns that plane).
     const shellDocument = semantic !== null || textBeforeCursor.trimStart().startsWith('!')
     const context = semantic !== null
       ? classifyFileCompletionContext(semantic.line, this.pathArgumentCommands, { line: cursorLine, shell: true })
@@ -437,30 +433,12 @@ export class MentionProvider implements AutocompleteProvider {
     }
 
     // 4. SHELL documents (a shell MODE, or a prompt-mode buffer holding the
-    // literal `!` / `!!` wire form — the non-goal shell command
-    // completion): the fork's own completion stays authoritative — command
-    // names AND path positions. This is NOT the plan's ordinary-position
-    // domain.
-    //
-    // SHELL AMENDMENT (M3-4 PR3): the WHOLE shell completion decision is
-    // Host-facts-gated, not just the compgen bridge. `inner` is the fork's
-    // fd-backed path provider over the CLIENT filesystem, so a shell line on
-    // a backend without Host shell facts (Remote) must show NO suggestions
-    // at any position — command OR path. Letting the path branch fall
-    // through would leak Client filesystem state as if it were the Host
-    // workspace.
+    // literal `!` / `!!` wire form): Host completion owns every shell position
+    // through the semantic port above. A shell line never falls back to the
+    // fork's Client-filesystem path provider.
     const literalShellLine = textBeforeCursor.trimStart().startsWith('!')
     if (semantic !== null || literalShellLine) {
-      const port = this.hostShellCompletion
-      if (port === undefined || port.pathAuthority === 'host' || port.pathLiteralDialect === 'powershell') {
-        return this.withRequestSnapshot(generation, requestScope, requestMode, requestLocalCwd, lines, cursorLine, cursorCol, null, false)
-      }
-      try {
-        const result = await this.inner.getSuggestions(lines, cursorLine, cursorCol, options)
-        return this.withRequestSnapshot(generation, requestScope, requestMode, requestLocalCwd, lines, cursorLine, cursorCol, result, false)
-      } catch {
-        return null
-      }
+      return this.withRequestSnapshot(generation, requestScope, requestMode, requestLocalCwd, lines, cursorLine, cursorCol, null, false)
     }
 
     // 5. PROMPT MODE, ordinary position (plan §2.1): file completion is
@@ -919,10 +897,12 @@ export class MentionProvider implements AutocompleteProvider {
         cursorCol: rawStart + item.value.length + 1,
       }
     }
-    if (shellContext?.kind === 'paths' && this.hostShellCompletion?.pathAuthority === 'host') {
-      // Host-derived path candidates are Session facts too: a result produced
-      // for another document/cursor/mode/Session must never be written here.
-      if (!this.shellResultIsCurrent(item, lines, cursorLine, cursorCol)) {
+    if (shellContext?.kind === 'paths') {
+      // Shell path candidates are Host-derived facts: an absent Host port or
+      // any result not produced by the CURRENT Shell request is refused. The
+      // fallback never writes through the Client filesystem path provider.
+      if (this.hostShellCompletion === undefined
+        || !this.shellResultIsCurrent(item, lines, cursorLine, cursorCol)) {
         return { lines, cursorLine, cursorCol }
       }
       if (shellDialect === 'powershell') {
@@ -959,27 +939,6 @@ export class MentionProvider implements AutocompleteProvider {
         lines: newLines,
         cursorLine,
         cursorCol: start + item.value.length,
-      }
-    }
-    if (shellContext?.kind === 'paths') {
-      // The synthetic wire prefix belongs to the CURSOR'S command line, which
-      // may be any physical line of a multi-line shell document.
-      const wireLines = wire === null
-        ? lines
-        : lines.map((line, index) => index === cursorLine ? wire.line : line)
-      const applied = this.inner.applyCompletion(
-        wireLines,
-        cursorLine,
-        wire?.cursorCol ?? cursorCol,
-        item,
-        bodyPrefix,
-      )
-      const resultLines = [...applied.lines]
-      if (wire !== null) resultLines[cursorLine] = resultLines[cursorLine]!.slice(wire.prefixLength)
-      return {
-        lines: resultLines,
-        cursorLine: applied.cursorLine,
-        cursorCol: Math.max(0, applied.cursorCol - (wire?.prefixLength ?? 0)),
       }
     }
     if (shellContext?.kind === 'variable') {
@@ -1133,20 +1092,11 @@ export class MentionProvider implements AutocompleteProvider {
       : classifyFileCompletionContext(textBeforeCursor, this.pathArgumentCommands, {
           shell: textBeforeCursor.trimStart().startsWith('!'),
         })
-    // SHELL documents (a shell MODE, or a literal `!` shell line): keep the
-    // fork's own gate — BUT on the VIRTUAL serialized line (the synthetic
-    // `!` prefix makes the fork's line-start judgment see a shell line, so
-    // `/usr/lo` reads as a PATH, never a bare slash command — the
-    // pre-plan shell-mode parity the plan keeps as a non-goal).
+    // SHELL documents (a shell MODE, or a literal `!` shell line): Host shell
+    // completion owns the Tab admission; without the Host port a shell line
+    // never opens a file-completion request.
     if (semantic !== null || textBeforeCursor.trimStart().startsWith('!')) {
-      const port = this.hostShellCompletion
-      if (port === undefined) return false
-      if (port.pathAuthority === 'host') return true
-      if (semantic !== null) {
-        const virtualLines = lines.map((line, index) => index === cursorLine ? semantic.line : line)
-        return this.inner.shouldTriggerFileCompletion?.(virtualLines, cursorLine, semantic.cursorCol) ?? true
-      }
-      return this.inner.shouldTriggerFileCompletion?.(lines, cursorLine, cursorCol) ?? true
+      return this.hostShellCompletion !== undefined
     }
     // PROMPT-MODE ordinary positions (plan §2.1/§10): the HOST's built-in
     // file completion is CLOSED — the request must still RUN so the

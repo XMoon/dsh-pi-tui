@@ -343,7 +343,7 @@ function fakeRunnerDeps(options: {
     // The Remote branch shape: no Host registry mirror (Client-only view).
     clientCommands: createClientCommandRegistry(parseCommand),
     hostFile: { listReferences: async () => ({ kind: 'unavailable' as const, reason: 'no workspace' }), resolveReference: async () => ({ kind: 'unavailable' as const, reason: 'no workspace' }), canonicalizeMentions: async (_scope: unknown, text: string) => text },
-    hostShellCompletion: { pathAuthority: 'host' as const, pathLiteralDialect: 'bash', complete: async () => ({ kind: 'unavailable' as const, reason: 'test Host unavailable' }) },
+    hostShellCompletion: { pathLiteralDialect: 'bash', complete: async () => ({ kind: 'unavailable' as const, reason: 'test Host unavailable' }) },
     interaction: {
       questions: {
         onRequest: () => true, subscribe: () => undefined, snapshot: () => undefined,
@@ -474,7 +474,7 @@ function fakeRunnerDeps(options: {
       mcpServers: runner.mcpServers,
       cuaAccess: runner.cuaAccess,
       pluginManager: runner.pluginManager,
-      hostShellCompletion: { pathAuthority: 'host' as const, pathLiteralDialect: 'bash', complete: async () => ({ kind: 'unavailable' as const, reason: 'test Host unavailable' }) },
+      hostShellCompletion: { pathLiteralDialect: 'bash', complete: async () => ({ kind: 'unavailable' as const, reason: 'test Host unavailable' }) },
     },
     session: {
       ensureSession: () => runner.ensureSession(),

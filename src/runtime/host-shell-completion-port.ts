@@ -28,9 +28,6 @@ export type HostShellCompletionOutcome =
 export type HostShellPathLiteralDialect = 'bash' | 'powershell'
 
 export interface HostShellCompletionPort {
-  /** Direct POSIX preserves its existing fork path provider; Remote and a
-   * Windows Direct Host own paths on the Host. */
-  readonly pathAuthority: 'client' | 'host'
   /** The literal-path grammar of the Host shell behind this port. */
   readonly pathLiteralDialect: HostShellPathLiteralDialect
   complete(input: {

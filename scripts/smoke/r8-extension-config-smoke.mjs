@@ -20,8 +20,8 @@
  *    the covered write while the sibling and the TUI preferences stay writable;
  *  - P1-06 the Host Runtime service INSTANCE and the official
  *    `loader/partial-dispose` stream proving a volatile save does not touch the
- *    Host rows, plus a negative control that changes a NON-volatile Host Runtime
- *    option and must be detected as a remount;
+ *    Host rows, plus a negative control that actually disposes and remounts
+ *    the root-owned Host Runtime and must be detected as a replacement;
  *  - P1-07 the Dual fixture's own `./host` row executed by the native Loader;
  *  - P1-08 the PACKED `./extension-config` export, declaration file and static
  *    dependency graph;
@@ -31,7 +31,7 @@
  * `temp/r8/pr1/<stamp>/`. Exit code is non-zero when any judged gate FAILs.
  *
  * Usage: node scripts/smoke/r8-extension-config-smoke.mjs [candidate.tgz]
- *        pnpm smoke:r8-extension-config -- [candidate.tgz]
+ *        pnpm smoke:r8-extension-config [candidate.tgz]
  *
  * The runner never touches `~/.dsh`, a user profile or the shared system temp
  * root. P1-10 (DSH rc.3) and the in-flight Turn half of P1-06 are reported as
@@ -54,7 +54,7 @@ import {
 } from 'node:fs'
 import { createRequire } from 'node:module'
 import { dirname, join, resolve } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 
 import {
   discoverClientExtension,
@@ -216,7 +216,7 @@ async function hostChild() {
   const { symbols } = await import(resolveAnchor('@deepseek-ai/cordis'))
   const profileBoot = await import(resolveAnchor('@deepseek-ai/dsh/profile-boot'))
   const appBoot = await import(resolveAnchor('@deepseek-ai/dsh-app-boot'))
-  const hostEntry = join(process.env.R8_PR1_WORKTREE, 'dist', 'local-host.mjs')
+  const hostEntry = process.env.R8_PR1_HOST_ENTRY
   const { HOST_ONLY_PATCH } = await import(hostEntry)
   writeFileSync(process.env.R8_PR1_OVERLAY, HOST_ONLY_PATCH)
   // The production launcher runs local-host.mjs as the main module and lets the
@@ -240,6 +240,23 @@ async function hostChild() {
     })
     shutdown = handle.shutdown
     const ctx = handle.ctx
+    // Only P1-06 observes the private business owner. The legacy Loader row
+    // is a config carrier, not that owner. Mount the actual installed plugin
+    // on the settled official root, as the public Host entry does.
+    const steps = JSON.parse(process.env.R8_PR1_STEPS)
+    let rootRuntimePlugin
+    let rootRuntimeFiber
+    if (steps.some(step => step.kind === 'remount-oracle')) {
+      await ctx.loader.await()
+      const installed = ctx.get('pluginPackages').packageOf('@xmoon76/dsh-pi-tui', ctx.baseUrl)
+      if (installed?.dir === undefined) throw new Error('P1-06: installed PiTui package unavailable')
+      const ownerUrl = pathToFileURL(join(installed.dir, 'dist', 'host-runtime-owner.mjs')).href
+      rootRuntimePlugin = ctx.loader.unwrapExports(await ctx.loader.import(ownerUrl))
+      rootRuntimeFiber = await ctx.root.plugin(rootRuntimePlugin)
+      if (rootRuntimeFiber.state !== 2 || ctx.reflect.get('piTuiHostReady') === undefined) {
+        throw new Error('P1-06: root Host Runtime did not publish readiness')
+      }
+    }
     const disposeEvents = []
     ctx.on('loader/partial-dispose', entry => { disposeEvents.push(entry.options.id) })
     let nextIdentity = 1
@@ -265,7 +282,8 @@ async function hostChild() {
         name,
         pid: process.pid,
         hostRuntimeUid: [...ctx.loader.entries()].find(entry => entry.options.id === 'split-host-pi-tui-runtime')?.fiber?.uid,
-        hostRuntimeServiceIdentity: identityOf(ctx.get('piTuiHostReady')),
+        rootRuntimeUid: rootRuntimeFiber?.uid,
+        hostRuntimeServiceIdentity: identityOf(ctx.reflect.get('piTuiHostReady')),
         preferencesServiceIdentity: identityOf(ctx.get('piTuiPreferences')),
         disposeEvents: [...disposeEvents],
         fixtureTuiRows: [...ctx.loader.entries()]
@@ -309,7 +327,7 @@ async function hostChild() {
       }
     }
     snapshot('boot')
-    for (const step of JSON.parse(process.env.R8_PR1_STEPS)) {
+    for (const step of steps) {
       if (step.kind === 'snapshot') snapshot(step.name)
       if (step.kind === 'mutate') {
         await attempt(step, () => ctx.get('settings').mutate(step.ns, step.ops, step.revision))
@@ -329,16 +347,21 @@ async function hostChild() {
           name: step.name,
           oracle: 'before',
           fiberUid: entry.fiber?.uid,
-          serviceIdentity: identityOf(ctx.get('piTuiHostReady')),
+          rootRuntimeUid: rootRuntimeFiber.uid,
+          serviceIdentity: identityOf(ctx.reflect.get('piTuiHostReady')),
           disposeEvents: [...disposeEvents],
         })
-        await entry.update({ config: { ...entry.options.config, sessionId: step.sessionId } })
-        await new Promise(done => setTimeout(done, 250))
+        await rootRuntimeFiber.dispose()
+        const readinessWithdrawn = ctx.reflect.get('piTuiHostReady') === undefined
+        rootRuntimeFiber = await ctx.root.plugin(rootRuntimePlugin)
         report.snapshots.push({
           name: step.name,
           oracle: 'after',
           fiberUid: entry.fiber?.uid,
-          serviceIdentity: identityOf(ctx.get('piTuiHostReady')),
+          rootRuntimeUid: rootRuntimeFiber.uid,
+          serviceIdentity: identityOf(ctx.reflect.get('piTuiHostReady')),
+          readinessWithdrawn,
+          rootRuntimeActive: rootRuntimeFiber.state === 2,
           disposeEvents: [...disposeEvents],
         })
       }
@@ -366,6 +389,7 @@ function readSentinel() {
 function runHost({ env, runRoot, stampDir, sentinel, label, steps = [], extraPatch, host }) {
   const reportPath = join(stampDir, `host-${label}.json`)
   const overlayPath = join(stampDir, `host-only-${label}.patch.yml`)
+  const hostEntry = join(stampDir, 'candidate', 'package', 'dist', 'local-host.mjs')
   rmSync(reportPath, { force: true })
   writeFileSync(sentinel, '')
   const childEnv = {
@@ -376,12 +400,12 @@ function runHost({ env, runRoot, stampDir, sentinel, label, steps = [], extraPat
     R8_PR1_PROFILE: PROFILE,
     R8_PR1_MODE: label,
     R8_PR1_STEPS: JSON.stringify(steps),
-    R8_PR1_WORKTREE: PACKAGE_ROOT,
+    R8_PR1_HOST_ENTRY: hostEntry,
     R8_PR1_ANCHOR: host?.anchor ?? dshAnchor(),
     R8_PR1_DSH_VERSION: host?.version ?? dshVersion(),
     R8_EXTENSION_CONFIG_SENTINEL: sentinel,
     DSH_PI_TUI_ROLE: 'host',
-    DSH_PI_TUI_HOST_ENTRY: join(PACKAGE_ROOT, 'dist', 'local-host.mjs'),
+    DSH_PI_TUI_HOST_ENTRY: hostEntry,
   }
   if (extraPatch !== undefined) childEnv.R8_PR1_EXTRA_PATCH = extraPatch
   const result = spawnSync(process.execPath, [fileURLToPath(import.meta.url), '--host'], {
@@ -757,15 +781,15 @@ async function main() {
       && /overridden by a home patch or command-line overlay/u.test(cliWrite.errorMessage ?? ''),
     'CLI-overlaid A refuses the write', JSON.stringify(cliWrite))
 
-    // P1-06: a volatile save keeps the Host Runtime instance; the oracle detects
-    // a real non-volatile remount.
+    // P1-06: a volatile save keeps the root Host Runtime instance; the oracle
+    // detects an actual disposal and replacement of that owner.
     const p16 = runHost({
       env, runRoot, stampDir, sentinel, label: 'p1-06',
       steps: [
         // Probe only: a refused save must make P1-06a fail rather than pass on
         // unchanged Host identity.
         { kind: 'mutate', name: 'save-a-live', ns: aRow, ops: [{ op: 'set', path: ['data', 'label'], value: 'alpha-live' }], revision: PROBE === 'stale-save' ? 99 : 0 },
-        { kind: 'remount-oracle', name: 'host-remount', sessionId: 'oracle-remount' },
+        { kind: 'remount-oracle', name: 'host-remount' },
       ],
     })
     const live = p16.snapshots[0]
@@ -775,6 +799,7 @@ async function main() {
     const liveFacts = snapshot => snapshot === undefined ? undefined : {
       pid: snapshot.pid,
       hostRuntimeUid: snapshot.hostRuntimeUid,
+      rootRuntimeUid: snapshot.rootRuntimeUid,
       hostRuntimeServiceIdentity: snapshot.hostRuntimeServiceIdentity,
       preferencesServiceIdentity: snapshot.preferencesServiceIdentity,
       rowFibers: [...snapshot.rows].sort((left, right) => left.id < right.id ? -1 : 1)
@@ -786,6 +811,7 @@ async function main() {
     const liveA0 = describeRow(live, aRow)
     const liveB0 = describeRow(live, bRow)
     check('P1-06a', liveSaveOutcome?.outcome === 'ok'
+      && live.rootRuntimeUid !== undefined && live.hostRuntimeServiceIdentity !== undefined
       && liveA !== undefined && liveA.value.data.label === 'alpha-live' && liveA.user.data.label === 'alpha-live'
       && liveA0 !== undefined && liveA.revision === liveA0.revision + 1
       && liveB !== undefined && liveB0 !== undefined && sameJson(settingsShape(liveB), settingsShape(liveB0))
@@ -808,9 +834,12 @@ async function main() {
     }
     const oracle = p16.snapshots.filter(entry => entry.name === 'host-remount')
     check('P1-06c', oracle.length === 2
+      && oracle[0].serviceIdentity !== undefined && oracle[1].serviceIdentity !== undefined
       && oracle[1].serviceIdentity !== oracle[0].serviceIdentity
+      && oracle[1].rootRuntimeUid !== oracle[0].rootRuntimeUid
+      && oracle[1].readinessWithdrawn === true && oracle[1].rootRuntimeActive === true
       && oracle[1].fiberUid === oracle[0].fiberUid,
-    'the negative control really remounts the Host runtime (service instance changes although its fiber uid does not)',
+    'the negative control withdraws readiness and replaces the root runtime and its service, not the legacy carrier',
     JSON.stringify(oracle))
     notVerified('P1-06d', 'in-flight Turn keeps its frozen Focus across the save',
       'the isolated profile has no model credentials; the runner must not fabricate a Turn')

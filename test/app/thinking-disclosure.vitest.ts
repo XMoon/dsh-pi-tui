@@ -601,7 +601,7 @@ function setupSettings() {
       credentials: { available: () => false },
     }) as unknown as ConfigPort,
     hostFile: { discover: async () => ({ kind: 'unavailable', reason: 'test' }), canonicalizeMentions: async (_scope: unknown, text: string) => text } as unknown as HostFilePort,
-    hostShellCompletion: { pathAuthority: 'client', pathLiteralDialect: 'bash', complete: async () => ({ kind: 'ok', candidates: [] }) },
+    hostShellCompletion: { pathLiteralDialect: 'bash', complete: async () => ({ kind: 'ok', candidates: [] }) },
     clientCommands: createClientCommandRegistry(parseCommand),
     interaction: {
       questions: {

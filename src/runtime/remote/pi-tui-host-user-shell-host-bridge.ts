@@ -1,8 +1,7 @@
 /**
  * The ONE Host path completion bridge: it resolves the user's literal path
  * token through the neutral domain algebra and enumerates the HOST filesystem.
- * It is shared by the split Host and the Direct Windows Host adapter; despite
- * living beside the Remote Host feature modules it imports no Remote
+ * Despite living beside the Remote Host feature modules it imports no Remote
  * composition, transport or Client capability.
  * @module @xmoon76/dsh-pi-tui/runtime/remote/pi-tui-host-user-shell-host-bridge
  */
