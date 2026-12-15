@@ -266,7 +266,7 @@ export class QueuePanel implements Component, Focusable {
     // (or is consumed without a repaint).
     this.pressed = undefined
     this.picker.clearMousePress()
-    const view = this.controller.view()
+    const view = this.controller.view({ reconcileSelection: false })
     switch (view.mode) {
       case 'closed':
         return

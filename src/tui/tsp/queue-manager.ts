@@ -149,7 +149,7 @@ export class TspQueueManager {
 
   /** TRUE when this presenter consumed the key (the composer must not see it). */
   handleKey(key: Key): boolean {
-    const view = this.deps.controller.view()
+    const view = this.deps.controller.view({ reconcileSelection: false })
     if (view.mode === 'closed') return false
     // Ctrl+C always belongs to the application cancel owner.
     if (key.ctrl === true && key.name === 'c') return false
@@ -185,11 +185,11 @@ export class TspQueueManager {
       return true
     }
     if (key.name === 'd' && !key.ctrl && !key.alt && !key.meta && !key.shift) {
-      this.deps.controller.startDelete(this.paintedSelectedId)
+      this.deps.controller.startDelete(this.paintedSelectedId ?? null)
       return true
     }
     if (key.name === 's' && !key.ctrl && !key.alt && !key.meta && !key.shift) {
-      this.deps.controller.steer(this.paintedSelectedId)
+      this.deps.controller.steer(this.paintedSelectedId ?? null)
       return true
     }
     // Every other key is consumed: the sheet owns the seat, and a stray
@@ -327,10 +327,10 @@ export class TspQueueManager {
         if (this.paintedSelectedId !== undefined) controller.startEdit(this.paintedSelectedId)
         return
       case 'steer':
-        controller.steer(this.paintedSelectedId)
+        controller.steer(this.paintedSelectedId ?? null)
         return
       case 'delete':
-        controller.startDelete(this.paintedSelectedId)
+        controller.startDelete(this.paintedSelectedId ?? null)
         return
       case 'save':
         controller.save()

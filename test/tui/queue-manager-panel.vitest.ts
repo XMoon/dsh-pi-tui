@@ -671,6 +671,51 @@ test('pending, a stale grant and Cancel retire the editor click', async () => {
 })
 
 
+test('raw key routing does not select an unseen arrival or vanished occurrence before render', async () => {
+  const unseenItems: PendingInputItem[] = []
+  const unseen = harness(unseenItems)
+  unseen.panel.render(84)
+  assert.equal(unseen.controller.view().selectedId, undefined)
+  unseenItems.push(item('unseen-B', [{ type: 'text', text: 'new' }]))
+  unseen.panel.handleInput('s')
+  assert.deepEqual(unseen.writes, [])
+  assert.equal(unseen.controller.view().notice?.text, 'Select a queued message')
+  // Normal render fallback publishes B selected; fresh raw S steers B.
+  unseen.panel.render(84)
+  assert.equal(unseen.controller.view().selectedId, 'unseen-B')
+  unseen.panel.handleInput('s')
+  await unseen.drain()
+  assert.deepEqual(unseen.writes, [{ id: 'unseen-B', kind: 'steer' }])
+
+  const vanishedItems: PendingInputItem[] = [
+    item('occ-a', [{ type: 'text', text: 'A' }]),
+    item('occ-b', [{ type: 'text', text: 'B' }]),
+  ]
+  const vanished = harness(vanishedItems)
+  vanished.panel.render(84)
+  assert.equal(vanished.controller.view().selectedId, 'occ-a')
+  vanishedItems.splice(0, 1)
+  vanished.panel.handleInput('s')
+  assert.deepEqual(vanished.writes, [], 'vanished A raw S did not steer B')
+  assert.equal(vanished.controller.view().notice?.text, 'This message is no longer queued')
+  vanished.panel.render(84)
+  assert.equal(vanished.controller.view().selectedId, 'occ-b')
+  vanished.panel.handleInput('s')
+  await vanished.drain()
+  assert.deepEqual(vanished.writes, [{ id: 'occ-b', kind: 'steer' }])
+
+  // Rapid explicit Down→S before repaint follows the intentionally selected row.
+  const rapid = harness([
+    item('occ-a', [{ type: 'text', text: 'A' }]),
+    item('occ-b', [{ type: 'text', text: 'B' }]),
+  ])
+  rapid.panel.render(84)
+  rapid.panel.handleInput('\x1b[B')
+  rapid.panel.handleInput('s')
+  await rapid.drain()
+  assert.deepEqual(rapid.writes, [{ id: 'occ-b', kind: 'steer' }])
+})
+
 test('the 44-column terminal grant (40 content cells) keeps all four actions complete and clickable', async () => {
   // The Wide Overlay Frame strips four cells for its border and padding, so a
   // real terminal at 44 columns grants QueuePanel.render(40).

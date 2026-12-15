@@ -320,9 +320,11 @@ export class QueueManagerController {
    * draft while still re-validating the session owner. A selection whose id
    * disappeared moves to the row that now occupies the same position (then
    * the previous row) — a stale id is never re-pointed at a live occurrence
-   * for an already-started operation.
+   * for an already-started operation. `reconcileSelection: false` is the
+   * input-routing read: it never auto-selects a replacement occurrence; only
+   * rendering and explicit navigation reconcile the selection.
    */
-  view(): QueueManagerView {
+  view(options: { readonly reconcileSelection?: boolean } = {}): QueueManagerView {
     if (this.mode === 'closed') return CLOSED_VIEW
     if (this.deps.isViewing()) {
       this.reset()
@@ -335,7 +337,7 @@ export class QueueManagerController {
       return CLOSED_VIEW
     }
     const rows = this.readRows()
-    if (this.mode === 'browse') {
+    if (this.mode === 'browse' && options.reconcileSelection !== false) {
       if (this.selectionSuppressed) {
         // A lost preselection stays unselected until the user picks a live row
         // or one of the other browse fallbacks below applies to a REAL
@@ -393,10 +395,10 @@ export class QueueManagerController {
    * attachment-bearing occurrence stays selectable and deletable and states
    * why it cannot be edited.
    */
-  startEdit(id?: string): void {
+  startEdit(id?: string | null): void {
     if (this.mode !== 'browse') return
     if (this.refusePending()) return
-    const targetId = id ?? this.selectedId
+    const targetId = id === null ? undefined : id ?? this.selectedId
     if (targetId === undefined) {
       this.notice = { text: 'Select a queued message', kind: 'info' }
       this.changed()
@@ -557,10 +559,10 @@ export class QueueManagerController {
   }
 
   /** Enter the delete-confirmation page for one occurrence. */
-  startDelete(id?: string): void {
+  startDelete(id?: string | null): void {
     if (this.mode !== 'browse') return
     if (this.refusePending()) return
-    const targetId = id ?? this.selectedId
+    const targetId = id === null ? undefined : id ?? this.selectedId
     if (targetId === undefined) {
       this.notice = { text: 'Select a queued message', kind: 'info' }
       this.changed()
@@ -587,7 +589,7 @@ export class QueueManagerController {
    * uses the ordinary Browse page (no extra confirmation) and moves the whole
    * occurrence, attachments included, without rewriting its payload.
    */
-  steer(id?: string): void {
+  steer(id?: string | null): void {
     if (this.mode !== 'browse') return
     if (this.refusePending()) return
     if (this.deps.isViewing()) {
@@ -606,7 +608,7 @@ export class QueueManagerController {
       this.changed()
       return
     }
-    const targetId = id ?? this.selectedId
+    const targetId = id === null ? undefined : id ?? this.selectedId
     if (targetId === undefined) {
       this.notice = { text: 'Select a queued message', kind: 'info' }
       this.changed()
