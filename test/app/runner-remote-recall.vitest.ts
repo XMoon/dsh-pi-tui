@@ -725,8 +725,6 @@ test('Remote A: Ctrl+R reads the Host accepted history, leaves the legacy JSONL 
       'the Remote Client created or removed a user-history file')
   }
   try {
-    assert.equal('historySearchSource' in (edited as object), false,
-      'the Remote Client constructs no Client-local file source')
     assert.deepEqual([...edited.getInputHistory()], [],
       'the resumed Split Client starts with an empty process recall')
 

@@ -25,24 +25,27 @@ pointer and visual rules in the remainder of this section are PiTui-specific
 presentation**; the TSP renderer's native presentation has its own section
 below.
 
-- **Scopes**: `Tab` cycles the scope; the query survives the switch.
-  - `Current session` (the default when a live session exists) — only the
-    CURRENT session's accepted Host inputs, filtered by the captured Session
-    identity. A Session can outlive the working directory it was submitted
-    from, so its rows may span multiple event-time directories. A matching
-    row's displayed directory is its own event-time directory, else unknown
-    (`Directory:` omitted) — never the open-time cwd.
+- **Scopes**: `Tab` cycles the available scopes; the query survives the switch.
+  - `Current session` — only the CURRENT session's accepted Host inputs,
+    filtered by the captured Session identity. A Session can outlive the working
+    directory it was submitted from, so its rows may span multiple event-time
+    directories. A matching row's displayed directory is its own event-time
+    directory, else `Directory: Unknown` — never the open-time cwd.
   - `Current directory` — accepted Host inputs whose event-time directory is
-    the confirmed effective Host directory.
+    the confirmed effective Host directory. It joins the tabs and cycle only
+    while this open has a confirmed Host directory.
   - `All directories` — the Host-wide accepted history.
-  - Without a session identity (a deferred start before the first prompt)
-    the panel defaults to `Current directory` and the session tab is
-    hidden — a session tab with no identity would always be empty.
+  - A live Session's initial scope is `Current session`; a matching, confirmed
+    blank-session Directory preference may make the initial or adopted scope
+    `Current directory` once under the [Remote accepted-history authority](#remote-accepted-history-search-daemon-host).
+    Without a session identity the seat starts in `All directories` and offers
+    no Session scope; a first confirmed Workspace Directory may adopt
+    `Current directory` once under that same authority rule.
 - **Filtering**: case-insensitive substring over the content; an empty
   query browses the most recent history.
 - **Layout (one vertical presentation at every width)**: a top boundary `─`
   (Owner decision D15), then the `Input History` header with the scope tabs and
-  the `F2` hint, the query row, a `Results · N matches` counter, a single-line
+  the `F2` hint, the query row, a `Results · N shown` counter, a single-line
   results window (at most eight painted rows, following the selection), the
   Results/Preview divider, then the `Preview`, the action bar and a bottom
   boundary `─` (below the action bar, against the footer). The two boundary
@@ -128,20 +131,24 @@ below it, and the Composer stays visible (its business controls are disabled
 while the card owns the seat).
 
 - **One authority per fact.** The card consumes the SAME Host
-  accepted-history seat, open-time session cwd and atomic
-  `captureHistoryScope()` pair the PiTui panel consumes; it never scans a file,
-  re-derives a Session identity from a string, caches rows across sessions or
-  owns a clipboard policy. Copy uses the existing Client-local copy callback
-  with the exact stored bytes, and Restore uses the ONE controlled composer's
+  accepted-history seat, atomic `captureHistoryScope()` capture and Remote
+  scope face the PiTui panel consumes; it never scans a file, re-derives a
+  Session identity from a string, caches rows across sessions or owns a
+  clipboard policy. Copy uses the existing Client-local copy callback with the
+  exact stored bytes, and Restore uses the ONE controlled composer's
   whole-document write — never a submit, a steer, a History write or an
   attachment intake.
-- **Scopes and currentness.** A live Session opens in `Session`; a sessionless
-  start opens in `Directory` and never offers a Session Scope. The single Scope
-  control cycles `Session → Directory → All → Session` (or the two-scope ring)
-  with the query preserved. `Tab`/`Shift+Tab` and the keyboard/pointer routes
-  converge on the same admission. Every acting entry — a key, a click, a read
-  settlement, a copy settlement — re-checks the captured owner+generation, so a
-  publication, a same-id reopen or a generation bump retires the older card.
+- **Scopes and currentness.** Scope behavior follows the shared Remote contract
+  below: a live Session starts in `Session` (a matching confirmed blank-session
+  Directory preference may open or adopt `Directory` once), while a sessionless
+  start opens in `All` and never offers a Session Scope (a first confirmed
+  Workspace Directory may be adopted once under the same authority rule). The
+  single Scope control cycles the available scopes in `Session → Directory →
+  All` order with the query preserved, including `Directory` only while this
+  open has a confirmed Host directory. `Tab`/`Shift+Tab` and the keyboard/pointer
+  routes converge on the same admission. Every acting entry — a key, a click, a
+  read settlement, a copy settlement — re-checks the captured owner+generation,
+  so a publication, a same-id reopen or a generation bump retires the older card.
 - **Keys.** `Ctrl+R` opens one card or returns the caret to the SAME instance.
   `↑/↓`, `PgUp`/`PgDn` select within the settled first page and reveal the
   selected row; `Alt+↑/↓`, `Alt+PgUp/PgDn`, `Alt+Home/End` scroll the Preview
