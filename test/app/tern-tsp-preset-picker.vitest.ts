@@ -359,7 +359,7 @@ test('native Preset: the catalogue is ONE native cards picker grouped Built-in t
     'preset:legacy',
   ])
   assert.equal(item(pane, 'standard')?.label, 'Standard mode')
-  assert.match(String(item(pane, 'standard')?.detail), /^Built-in · Full coding agent/)
+  assert.match(String(item(pane, 'standard')?.detail), /^Built-in · Work with code, files, and information/)
   assert.equal(item(pane, 'standard')?.title, 'standard')
   assert.equal(item(pane, 'reviewer')?.label, 'My reviewer')
   assert.equal(item(pane, 'reviewer')?.detail, 'Custom · Reviews diffs before merge.')
@@ -575,7 +575,7 @@ test('native Preset Details: the complete identity, the scope facts and the inli
   for (const node of [grid, layer(pane).find(n => n.id.endsWith('.details-description')), layer(pane).find(n => n.k === 'md')]) {
     assert.ok(node?.id.startsWith(`${body.id}.`), 'identity, description and guide share the reading body')
   }
-  assert.equal(textOf(pane, 'details-description')?.startsWith('Full coding agent'), true)
+  assert.equal(textOf(pane, 'details-description')?.startsWith('Work with code, files, and information'), true)
   // A row that is none of the committed facts states NO relationship.
   assert.equal(layer(pane).some((node) => node.id.includes('.relation-')), false)
   // The pinned official guide is INLINE — one page, one scroll, no third layer.

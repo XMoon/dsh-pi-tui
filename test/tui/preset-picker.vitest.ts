@@ -378,7 +378,7 @@ test('Details is ONE scrolled reader: the complete description and shipped guide
   assert.ok(first.includes('Use: next session only'), `the sessionless scope fact must paint:\n${first}`)
   assert.ok(first.includes('Scope'), first)
   assert.ok(first.includes('Description'), first)
-  assert.ok(first.includes('Full coding agent'), `the description must lead the reader:\n${first}`)
+  assert.ok(first.includes('Work with code, files, and information'), `the description must lead the reader:\n${first}`)
   assert.ok(first.includes('Mode details') && first.includes('How it works'), first)
   assert.ok(!first.includes('###'), 'Markdown heading syntax must not leak')
   // The official guide is INLINE in the SAME body, not a second page.
