@@ -426,8 +426,8 @@ export function validateSourceDistribution(input, options = {}) {
     // gate opts into archive-byte scanning for the final TUI artifact.
     scanArchive: options.scanArchive ?? false,
   })
-  const listedPaths = new Set([...packages.values()].map(entry => resolve(entry.path)))
-  const unlistedTarballs = tgzFiles(directory).filter(path => !listedPaths.has(resolve(path)))
+  const listedPaths = new Set([...packages.values()].map(entry => entry.path))
+  const unlistedTarballs = tgzFiles(directory).filter(path => !listedPaths.has(realpathSync(path)))
   if (unlistedTarballs.length > 0) fail(`DSH distribution contains unlisted tarball(s): ${unlistedTarballs.join(', ')}`)
   const packageJson = tuiPackageManifest(options.packageJson)
   const required = options.requiredPackages ?? requiredDshPackages(packageJson)

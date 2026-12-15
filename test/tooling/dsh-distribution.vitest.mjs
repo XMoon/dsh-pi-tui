@@ -10,7 +10,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from 'node:fs'
-import { join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import { gzipSync } from 'node:zlib'
 import { test } from 'vitest'
 
@@ -159,6 +159,14 @@ test('source distribution validates embedded package identity, not filenames', (
   assert.equal(distribution.kind, 'source-pack')
   assert.deepEqual([...distribution.packages.keys()], [DSH_CLI_PACKAGE, '@deepseek-ai/dsh-agent'])
   assert.equal(distribution.packages.get(DSH_CLI_PACKAGE).fileName, 'not-the-cli-name.tgz')
+  // The distribution directory itself is real, but an ancestor can be a
+  // filesystem alias (e.g. macOS /var -> /private/var).
+  const aliasRoot = life.tempDir('dsh-distribution-alias-')
+  const alias = join(aliasRoot, 'parent')
+  symlinkSync(dirname(fixture.directory), alias, 'dir')
+  const aliased = loadDshDistributionManifest(join(alias, basename(fixture.directory)), { packageJson: fixture.packageJson })
+  assert.deepEqual([...aliased.packages], [...distribution.packages])
+
 })
 
 test('source distribution rejects hardlinked tarballs', (t) => {
