@@ -180,6 +180,10 @@ export class TspQueueManager {
       this.deps.controller.startDelete()
       return true
     }
+    if (key.name === 's' && !key.ctrl && !key.alt && !key.meta && !key.shift) {
+      this.deps.controller.steer()
+      return true
+    }
     // Every other key is consumed: the sheet owns the seat, and a stray
     // letter must never edit the background composer.
     return true
@@ -278,7 +282,9 @@ export class TspQueueManager {
     if (event.ev === 'action') {
       const base = actionBase(event.act, this.revision)
       if (base === undefined) return false
-      this.act({ kind: base === 'edit' ? 'edit' : base === 'delete' ? 'delete' : 'close' }, revision)
+      this.act({
+        kind: base === 'edit' ? 'edit' : base === 'steer' ? 'steer' : base === 'delete' ? 'delete' : 'close',
+      }, revision)
       return true
     }
     const item = event.item
@@ -300,6 +306,9 @@ export class TspQueueManager {
         return
       case 'edit':
         if (controller.view().selectedId !== undefined) controller.startEdit()
+        return
+      case 'steer':
+        controller.steer()
         return
       case 'delete':
         controller.startDelete()
@@ -359,12 +368,12 @@ export class TspQueueManager {
 }
 
 /** The base of a revision-bound action id, or undefined for a stale token. */
-function actionBase(act: string, revision: number): 'edit' | 'delete' | 'close' | undefined {
+function actionBase(act: string, revision: number): 'edit' | 'steer' | 'delete' | 'close' | undefined {
   const at = act.lastIndexOf(ACTION_TOKEN)
   if (at === -1) return undefined
   if (act.slice(at + 1) !== String(revision)) return undefined
   const base = act.slice(0, at)
-  return base === 'edit' || base === 'delete' || base === 'close' ? base : undefined
+  return base === 'edit' || base === 'steer' || base === 'delete' || base === 'close' ? base : undefined
 }
 
 /** The renderer's raw-key chord comparison (the model/visual precedent). */

@@ -39,6 +39,7 @@ afterEach(() => {
 type ObservedWrite =
   | { readonly kind: 'edit'; readonly id: string; readonly content: readonly unknown[] }
   | { readonly kind: 'remove'; readonly id: string }
+  | { readonly kind: 'steer'; readonly id: string }
 
 interface QueueHarness {
   readonly vt: VirtualTerminal
@@ -47,11 +48,15 @@ interface QueueHarness {
   readonly writes: ObservedWrite[]
   /** The Host pending projection the reader answers (mutable between events). */
   readonly items: PendingInputItem[]
+  /** The Host pending snapshot's running fact (mutable between events). */
+  readonly running: { value: boolean }
   /** The live Session owner id the controller captured at open. */
   readonly session: { id: string | undefined }
   /** The real owner-token currency (`isSubjectCurrent`). */
   readonly subjectCurrent: { value: boolean }
-  /** Await the controller's owned async tasks (save/delete settlement). */
+  /** Number of Composer submit callbacks (must stay zero for queue actions). */
+  readonly submissions: () => number
+  /** Await the controller's owned async tasks (save/delete/steer settlement). */
   readonly drain: () => Promise<void>
   readonly open: () => Promise<void>
   readonly rows: () => string[]
@@ -73,11 +78,13 @@ async function startQueueHarness(options: {
   const tasks: Promise<void>[] = []
   const session: { id: string | undefined } = { id: 'session-a' }
   const subjectCurrent = { value: true }
+  const running = { value: true }
   const subject = {}
+  let submissions = 0
   let controller: QueueManagerController | undefined
 
   const app = new TuiApp(vt, {
-    onSubmit: () => {},
+    onSubmit: () => { submissions += 1 },
     onExit: () => {},
     // The production `app.queue.open` entry: bootstrap.ts routes this exact
     // callback into `QueueManagerController.open`, and the Dock entry shares
@@ -87,13 +94,13 @@ async function startQueueHarness(options: {
     },
   })
   const reader: PendingInputReader = {
-    snapshot: () => ({ running: true, items }),
+    snapshot: () => ({ running: running.value, items }),
   }
   const writer: SessionWriter = {
     prompt: async () => ({ kind: 'committed', value: undefined }),
     updateQueue: async (_sessionId, id, action) => {
       if (action.kind === 'edit') writes.push({ kind: 'edit', id, content: action.content })
-      else writes.push({ kind: 'remove', id })
+      else writes.push({ kind: action.kind, id })
       return { kind: 'committed', value: undefined }
     },
     cancel: async () => ({ kind: 'committed', value: undefined }),
@@ -139,8 +146,10 @@ async function startQueueHarness(options: {
     controller,
     writes,
     items,
+    running,
     session,
     subjectCurrent,
+    submissions: () => submissions,
     drain: async () => { while (tasks.length > 0) await tasks.shift() },
     open: async () => {
       // Alt+I is the effective `app.queue.open` default: the real action
@@ -419,6 +428,59 @@ test('a vanished occurrence and a retired Session owner refuse the old click', a
   await h.vt.waitForRender()
   assert.equal(h.controller.view().mode, 'closed', 'the controller retired with its captured owner')
   assert.deepEqual(h.writes, [])
+})
+
+test('a real SGR Steer click and raw S key steer the selected occurrence without a confirmation page', async () => {
+  const h = await startQueueHarness({
+    items: [
+      item('occ-a', 'first queued message'),
+      item('occ-b', 'second queued message'),
+    ],
+  })
+  await h.open()
+  h.vt.sendInput('\x1b[B')
+  await h.vt.waitForRender()
+  assert.equal(h.controller.view().selectedId, 'occ-b')
+
+  // Real SGR press/release/click on the completely painted Steer segment.
+  press(h.vt, h.cell('Steer [S]'))
+  release(h.vt, h.cell('Steer [S]'))
+  await h.drain()
+  await h.vt.waitForRender()
+  assert.deepEqual(h.writes, [{ kind: 'steer', id: 'occ-b' }])
+  assert.equal(h.controller.view().mode, 'browse', 'Steer returns/stays in Browse without an extra page')
+  assert.equal(h.rows().join('\n').includes('Edit queued message'), false)
+  assert.equal(h.rows().join('\n').includes('Delete queued message'), false)
+
+  // The explicit raw S key is the same Browse intent for the selected first row.
+  h.vt.sendInput('\x1b[A')
+  await h.vt.waitForRender()
+  assert.equal(h.controller.view().selectedId, 'occ-a')
+  h.vt.sendInput('s')
+  await h.drain()
+  await h.vt.waitForRender()
+  assert.deepEqual(h.writes, [{ kind: 'steer', id: 'occ-b' }, { kind: 'steer', id: 'occ-a' }])
+  assert.equal(h.submissions(), 0, 'queue Steer never submits or clears the hidden Composer')
+})
+
+test('an idle Session refuses a real S key without writing and paints the reason', async () => {
+  const h = await startQueueHarness({
+    items: [
+      item('occ-a', 'first queued message'),
+      item('occ-b', 'second queued message'),
+    ],
+  })
+  await h.open()
+  h.vt.sendInput('\x1b[B')
+  await h.vt.waitForRender()
+  h.running.value = false
+  h.vt.sendInput('s')
+  await h.drain()
+  await h.vt.waitForRender()
+  assert.deepEqual(h.writes, [])
+  assert.equal(h.controller.view().selectedId, 'occ-b')
+  assert.ok(h.rows().join('\n').includes('Steering requires a running session'))
+  assert.equal(h.submissions(), 0)
 })
 
 test('the painted fullscreen Dock row opens the manager at its exact occurrence', async () => {

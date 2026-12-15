@@ -21,6 +21,7 @@ export type QueueManagerIntent =
   | { readonly kind: 'select'; readonly id: string }
   | { readonly kind: 'activate'; readonly id: string }
   | { readonly kind: 'edit' }
+  | { readonly kind: 'steer' }
   | { readonly kind: 'delete' }
   | { readonly kind: 'save' }
   | { readonly kind: 'confirm' }
@@ -36,7 +37,7 @@ export interface QueueLayerDeps {
   /** Bind one direct intent to THIS frame. */
   readonly bind: (intent: QueueManagerIntent) => () => void
   /** Build one revision-bound picker action id. */
-  readonly actionId: (base: 'edit' | 'delete' | 'close') => string
+  readonly actionId: (base: 'edit' | 'steer' | 'delete' | 'close') => string
   /** The controlled editor state for the Edit page (absent outside it). */
   readonly editor: { readonly text: string; readonly cursor: number } | undefined
 }
@@ -60,6 +61,15 @@ function browseLayer(view: QueueManagerView, deps: QueueLayerDeps): Node {
   const selected = view.selected
   const canEdit = selected !== undefined && selected.textOnly
   const noSelection = selected === undefined
+  const steerDisabled = view.list === 'no-session'
+    ? 'No active session'
+    : view.list === 'unavailable'
+      ? 'Queue unavailable'
+      : noSelection
+        ? 'Select a queued message'
+        : view.running !== true
+          ? 'Steering requires a running session'
+          : undefined
   const actions: PickerAction[] = [
     {
       id: deps.actionId('edit'),
@@ -68,6 +78,12 @@ function browseLayer(view: QueueManagerView, deps: QueueLayerDeps): Node {
       ...(canEdit
         ? {}
         : { disabled: noSelection ? 'Select a queued message' : 'Contains attachments · Editing unavailable' }),
+    },
+    {
+      id: deps.actionId('steer'),
+      label: 'Steer',
+      keys: [QUEUE_CHORDS.steer.label],
+      ...(steerDisabled === undefined ? {} : { disabled: steerDisabled }),
     },
     {
       id: deps.actionId('delete'),

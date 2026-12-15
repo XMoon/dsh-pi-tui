@@ -29,7 +29,7 @@ const SCREEN = {
 interface Harness {
   readonly controller: QueueManagerController
   readonly panel: QueuePanel
-  readonly writes: Array<{ readonly id: string; readonly kind: 'edit' | 'remove'; readonly content?: readonly unknown[] }>
+  readonly writes: Array<{ readonly id: string; readonly kind: 'edit' | 'remove' | 'steer'; readonly content?: readonly unknown[] }>
   readonly drain: () => Promise<void>
 }
 
@@ -41,16 +41,17 @@ function harness(
   items: readonly PendingInputItem[],
   outcome: WriteOutcome = { kind: 'committed', value: undefined },
   openInitial?: string,
+  running = true,
 ): Harness {
-  const writes: Array<{ readonly id: string; readonly kind: 'edit' | 'remove'; readonly content?: readonly unknown[] }> = []
+  const writes: Array<{ readonly id: string; readonly kind: 'edit' | 'remove' | 'steer'; readonly content?: readonly unknown[] }> = []
   const tasks: Promise<void>[] = []
-  const reader: PendingInputReader = { snapshot: () => ({ running: true, items }) }
+  const reader: PendingInputReader = { snapshot: () => ({ running, items }) }
   const writer: SessionWriter = {
     prompt: async () => ({ kind: 'committed', value: undefined }),
     updateQueue: async (_sessionId, id, action) => {
       writes.push(action.kind === 'edit'
         ? { id, kind: 'edit', content: action.content }
-        : { id, kind: 'remove' })
+        : { id, kind: action.kind })
       return outcome
     },
     cancel: async () => ({ kind: 'committed', value: undefined }),
@@ -140,7 +141,12 @@ test('browse paints the header, the queued count, one cursor and a whole action 
     // `Esc close` shortens to the whole `Esc` floor when the full bar cannot
     // fit (46 columns); the token itself is never dropped or partially painted.
     assert.ok(bar.includes('Esc'), `Esc is never dropped at ${width}:\n${lines.join('\n')}`)
+    assert.ok(bar.includes('Steer [S]'), `Steer is a real action at ${width}:\n${lines.join('\n')}`)
     assert.ok(bar.includes('Delete [D]'), `Delete is a real action at ${width}:\n${lines.join('\n')}`)
+    const plainBar = plain(bar)
+    assert.ok(plainBar.indexOf('Edit [Enter]') < plainBar.indexOf('Steer [S]'), `Edit precedes Steer:\n${lines.join('\n')}`)
+    assert.ok(plainBar.indexOf('Steer [S]') < plainBar.indexOf('Delete [D]'), `Steer precedes Delete:\n${lines.join('\n')}`)
+    assert.ok(plainBar.indexOf('Delete [D]') < plainBar.indexOf('Esc'), `Esc stays last:\n${lines.join('\n')}`)
     const cursors = lines.filter(line => line.startsWith('> ') || line.startsWith('❯') || line.trimStart().startsWith('> '))
     assert.equal(cursors.length <= 1, true, `at most one active cursor at ${width}:\n${lines.join('\n')}`)
   }
@@ -174,6 +180,7 @@ test('a selected attachment item shows its summary and the editing-unavailable r
   assert.ok(text.includes('Contains attachments · Editing unavailable'), `the reason is visible:\n${text}`)
   const bar = lines[lines.length - 1]!
   assert.ok(!bar.includes('Edit [Enter]'), `a file item advertises no Edit action:\n${text}`)
+  assert.ok(bar.includes('Steer [S]'), `a file item stays steerable:\n${text}`)
   assert.ok(bar.includes('Delete [D]'), `a file item stays deletable:\n${text}`)
 })
 
@@ -614,6 +621,96 @@ test('pending, a stale grant and Cancel retire the editor click', async () => {
   assert.equal(h.panel.handleMouse(mouse(editRow, 1, width, 'click')), undefined, 'a cancelled Edit page has no cursor target')
 })
 
+
+test('at 44 columns Edit, Steer, Delete and Esc stay whole and Steer remains clickable', async () => {
+  const h = harness([item('occ-1', [{ type: 'text', text: 'hello' }])])
+  const width = 44
+  const lines = h.panel.render(width)
+  assert.ok(lines.every(line => visibleWidth(line) <= width))
+  const bar = plain(lines[lines.length - 1]!)
+  for (const label of ['Edit [Enter]', 'Steer [S]', 'Delete [D]', 'Esc']) {
+    assert.ok(bar.includes(label), `the 44-column bar keeps ${label}:\n${lines.join('\n')}`)
+  }
+  assert.ok(!bar.includes('navigate'), 'the browsing hint yields before the action verbs')
+  const { barIndex, x } = barCells(h.panel, width, 'Steer [S]')
+  h.panel.handleMouse(mouse(barIndex, x, width, 'press'))
+  h.panel.handleMouse(mouse(barIndex, x, width, 'release'))
+  h.panel.handleMouse(mouse(barIndex, x, width, 'click'))
+  await h.drain()
+  assert.deepEqual(h.writes, [{ id: 'occ-1', kind: 'steer' }])
+  assert.equal(h.controller.view().mode, 'browse')
+
+  const narrower = plain(h.panel.render(40).at(-1)!)
+  assert.ok(narrower.includes('Edit [Enter]'), 'below the floor the earlier Edit action is not displaced')
+  assert.ok(narrower.includes('Delete [D]'), 'below the floor the earlier Delete action is not displaced')
+  assert.ok(narrower.includes('Esc'), 'below the floor Esc still survives')
+})
+
+test('a complete Steer bar click steers the selected occurrence and a wheel-changed selection retires the old click', async () => {
+  const h = harness([
+    item('occ-a', [{ type: 'text', text: 'queued alpha' }]),
+    item('occ-b', [{ type: 'text', text: 'queued bravo' }]),
+  ])
+  const width = 84
+  const first = barCells(h.panel, width, 'Steer [S]')
+  const pickerRow = first.lines.findIndex(line => plain(line).includes('queued alpha'))
+  h.panel.handleMouse(mouse(first.barIndex, first.x, width, 'press'))
+  h.panel.handleMouse(mouse(pickerRow, 5, width, 'wheel', -1))
+  assert.equal(h.controller.view().selectedId, 'occ-b')
+  h.panel.handleMouse(mouse(first.barIndex, first.x, width, 'release'))
+  h.panel.handleMouse(mouse(first.barIndex, first.x, width, 'click'))
+  await h.drain()
+  assert.deepEqual(h.writes, [], 'the old Steer press cannot act on the wheel-selected occurrence')
+
+  h.panel.render(width)
+  const fresh = barCells(h.panel, width, 'Steer [S]')
+  h.panel.handleMouse(mouse(fresh.barIndex, fresh.x, width, 'press'))
+  h.panel.handleMouse(mouse(fresh.barIndex, fresh.x, width, 'release'))
+  h.panel.handleMouse(mouse(fresh.barIndex, fresh.x, width, 'click'))
+  await h.drain()
+  assert.deepEqual(h.writes, [{ id: 'occ-b', kind: 'steer' }])
+  assert.equal(h.controller.view().mode, 'browse')
+})
+
+test('S steers only in Browse while Edit and delete confirmation keep their own keys', async () => {
+  const browse = harness([
+    item('occ-a', [{ type: 'text', text: 'alpha' }]),
+    item('occ-b', [{ type: 'text', text: 'bravo' }]),
+  ])
+  browse.panel.render(84)
+  browse.panel.handleInput('\x1b[B')
+  browse.panel.handleInput('\x13')
+  assert.deepEqual(browse.writes, [], 'Ctrl+S in Browse is not a Steer shortcut')
+  browse.panel.handleInput('s')
+  await browse.drain()
+  assert.deepEqual(browse.writes, [{ id: 'occ-b', kind: 'steer' }])
+  assert.equal(browse.controller.view().mode, 'browse')
+
+  const edit = harness([item('occ-1', [{ type: 'text', text: 'hello' }])])
+  edit.panel.handleInput('\r')
+  edit.panel.handleInput('s')
+  assert.equal(edit.controller.view().draft, 'hellos')
+  await edit.drain()
+  assert.deepEqual(edit.writes, [])
+
+  const confirm = harness([item('occ-1', [{ type: 'text', text: 'hello' }])])
+  confirm.panel.handleInput('d')
+  assert.equal(confirm.controller.view().mode, 'confirm-delete')
+  confirm.panel.handleInput('s')
+  await confirm.drain()
+  assert.equal(confirm.controller.view().mode, 'confirm-delete')
+  assert.deepEqual(confirm.writes, [])
+})
+
+test('an idle session refuses the S shortcut and paints the running reason without writing', async () => {
+  const h = harness([item('occ-1', [{ type: 'text', text: 'hello' }])], undefined, undefined, false)
+  h.panel.render(84)
+  h.panel.handleInput('s')
+  await h.drain()
+  assert.deepEqual(h.writes, [])
+  assert.equal(h.controller.view().notice?.text, 'Steering requires a running session')
+  assert.ok(h.panel.render(84).join('\n').includes('Steering requires a running session'))
+})
 
 test('attachment counts name images, files and mixed attachments truthfully', () => {
   const image = harness([item('img', [{ type: 'image', attachment: { attachmentId: 'i1', mediaType: 'image/png', name: 'shot.png' } }])])

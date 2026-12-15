@@ -110,7 +110,7 @@ function carriesText(pane: TspPane, text: string): boolean {
 interface WriteRecord {
   readonly sessionId: string
   readonly id: string
-  readonly kind: 'edit' | 'remove'
+  readonly kind: 'edit' | 'remove' | 'steer'
   readonly content?: readonly unknown[]
 }
 
@@ -122,6 +122,8 @@ interface Mounted {
   /** Admit the next queued `runOwned` task (the owner's write). */
   readonly tasks: () => number
   readonly drain: () => Promise<void>
+  /** Hold the next writer call until its gate is released. */
+  readonly holdNextWrite: () => { readonly started: Promise<void>; readonly release: () => void }
 }
 
 /** One queued Host occurrence. */
@@ -146,6 +148,7 @@ async function mounted(
   t: { onTestFinished(fn: () => unknown): void },
   items: readonly PendingInputItem[],
   queueOpenKeys: readonly string[] = ['alt+i'],
+  running: () => boolean = () => true,
 ): Promise<Mounted> {
   const pane = installTspPane({ queueManager: true })
   t.onTestFinished(() => pane.restore())
@@ -178,13 +181,24 @@ async function mounted(
 
   const writes: WriteRecord[] = []
   const tasks: Promise<void>[] = []
-  const reader: PendingInputReader = { snapshot: () => ({ running: true, items }) }
+  let writeGate: {
+    readonly promise: Promise<void>
+    readonly started: Promise<void>
+    readonly markStarted: () => void
+    readonly release: () => void
+  } | undefined
+  const reader: PendingInputReader = { snapshot: () => ({ running: running(), items }) }
   const writer: SessionWriter = {
     prompt: async () => ({ kind: 'committed', value: undefined }),
     updateQueue: async (sessionId, itemId, action) => {
       writes.push(action.kind === 'edit'
         ? { sessionId, id: itemId, kind: 'edit', content: action.content }
-        : { sessionId, id: itemId, kind: 'remove' })
+        : { sessionId, id: itemId, kind: action.kind })
+      if (writeGate !== undefined) {
+        const gate = writeGate
+        gate.markStarted()
+        await gate.promise
+      }
       return { kind: 'committed', value: undefined }
     },
     cancel: async () => ({ kind: 'committed', value: undefined }),
@@ -232,6 +246,20 @@ async function mounted(
     drain: async () => {
       for (let task = tasks.shift(); task !== undefined; task = tasks.shift()) await task
     },
+    holdNextWrite: () => {
+      let release!: () => void
+      let markStarted!: () => void
+      const promise = new Promise<void>(resolve => { release = resolve })
+      const started = new Promise<void>(resolve => { markStarted = resolve })
+      writeGate = { promise, started, markStarted, release }
+      return {
+        started,
+        release: () => {
+          writeGate = undefined
+          release()
+        },
+      }
+    },
   }
 }
 
@@ -258,9 +286,12 @@ test('native Queue: the Dock queue lane and Manage open the Browse sheet', async
   assert.equal(sheetProps(m.pane).title, 'Queue')
   assert.equal(sheetProps(m.pane).subtitle, '2 queued')
   assert.deepEqual(itemIds(m.pane), ['occ-1', 'occ-2'], 'the picker rows are the Host occurrences')
-  assert.deepEqual(actionBases(m.pane), ['edit', 'delete', 'close'])
+  assert.deepEqual(actionBases(m.pane), ['edit', 'steer', 'delete', 'close'])
   assert.match(String(sheetAction(m.pane, 'edit')?.id), /^edit#\d+$/, 'the bar carries the frame revision')
   assert.equal(sheetAction(m.pane, 'edit')?.disabled, undefined, 'a text-only row is editable')
+  assert.equal(sheetAction(m.pane, 'steer')?.label, 'Steer')
+  assert.deepEqual(sheetAction(m.pane, 'steer')?.keys, ['S'])
+  assert.match(String(sheetAction(m.pane, 'steer')?.id), /^steer#\d+$/)
   assert.equal(sheetAction(m.pane, 'delete')?.label, 'Delete')
   assert.equal(m.controller.isOpen(), true)
 
@@ -373,6 +404,7 @@ test('native Queue: a file-bearing occurrence refuses Edit and still deletes', a
   assert.equal(sheetProps(m.pane).selected, 'occ-file')
   assert.equal(sheetAction(m.pane, 'edit')?.disabled, 'Contains attachments · Editing unavailable',
     'the Edit entry states why it is inert')
+  assert.equal(sheetAction(m.pane, 'steer')?.disabled, undefined, 'attachments stay part of a whole-occurrence Steer')
   assert.equal(sheetAction(m.pane, 'delete')?.disabled, undefined, 'Delete stays available')
 
   // Both activation shapes hit the SAME raw-content admission: no Edit page.
@@ -504,14 +536,126 @@ test('native Queue: a lost Dock preselection paints no cursor and no actionable 
     && sheetProps(m.pane).selected === '')
   assert.equal(sheetProps(m.pane).selected, '', 'the picker paints no selected occurrence')
   assert.equal(sheetAction(m.pane, 'edit')?.disabled, 'Select a queued message')
+  assert.equal(sheetAction(m.pane, 'steer')?.disabled, 'Select a queued message')
   assert.equal(sheetAction(m.pane, 'delete')?.disabled, 'Select a queued message')
 
   m.pane.key('\r')
   m.pane.key('d')
+  m.pane.key('s')
+  await waitUntil('no-selection Steer refusal is visible', () => sheetProps(m.pane).message === 'Select a queued message')
   sendSelect(m.pane, 'occ-2', sheetPicker(m.pane)!.id)
   await waitUntil('selection after disabled keys', () => sheetProps(m.pane).selected === 'occ-2')
   assert.equal(sheetNode(m.pane, 'overlay'), undefined, 'neither key opens a page without a selection')
   assert.deepEqual(m.writes, [])
+})
+
+test('native Queue: the Steer action and raw S steer the selected occurrence once without a confirmation page', async (t) => {
+  const m = await mounted(t, [TEXT_ONE, TEXT_TWO])
+  m.controller.open()
+  await waitUntil('the Browse sheet', () => sheetPicker(m.pane) !== undefined)
+  const pickerId = sheetPicker(m.pane)!.id
+  sendSelect(m.pane, 'occ-2', pickerId)
+  await waitUntil('the second occurrence selected', () => sheetProps(m.pane).selected === 'occ-2')
+  const steer = sheetAction(m.pane, 'steer')
+  assert.match(String(steer?.id), /^steer#\d+$/, 'the Steer action carries the current frame revision')
+  assert.equal(steer?.label, 'Steer')
+  assert.deepEqual(steer?.keys, ['S'])
+  assert.equal(steer?.disabled, undefined)
+  sendAction(m.pane, String(steer!.id), undefined, pickerId)
+  await waitUntil('the Steer write admitted', () => m.tasks() === 1)
+  await m.drain()
+  await waitUntil('Browse after Steer', () => sheetPicker(m.pane) !== undefined && m.controller.view().mode === 'browse')
+  assert.deepEqual(m.writes, [{ sessionId: 'session-a', id: 'occ-2', kind: 'steer' }])
+  assert.equal(sheetNode(m.pane, 'overlay'), undefined, 'Steer opens no confirmation overlay')
+  assert.equal(sheetProps(m.pane).selected, 'occ-2')
+
+  sendSelect(m.pane, 'occ-1', sheetPicker(m.pane)!.id)
+  await waitUntil('the first occurrence selected', () => sheetProps(m.pane).selected === 'occ-1')
+  m.pane.key('s')
+  await waitUntil('the raw S Steer admitted', () => m.tasks() === 1)
+  await m.drain()
+  await waitUntil('Browse after raw S', () => sheetPicker(m.pane) !== undefined && m.controller.view().mode === 'browse')
+  assert.deepEqual(m.writes, [
+    { sessionId: 'session-a', id: 'occ-2', kind: 'steer' },
+    { sessionId: 'session-a', id: 'occ-1', kind: 'steer' },
+  ])
+  assert.equal(sheetNode(m.pane, 'overlay'), undefined)
+})
+
+test('native Queue: a stale Steer frame token and an idle session refuse without writing', async (t) => {
+  const running = { value: true }
+  const m = await mounted(t, [TEXT_ONE, TEXT_TWO], ['alt+i'], () => running.value)
+  m.controller.open()
+  await waitUntil('the Browse sheet', () => sheetPicker(m.pane) !== undefined)
+  const pickerId = sheetPicker(m.pane)!.id
+  sendSelect(m.pane, 'occ-2', pickerId)
+  await waitUntil('the second occurrence selected', () => sheetProps(m.pane).selected === 'occ-2')
+  const stale = sheetAction(m.pane, 'steer')!
+  sendSelect(m.pane, 'occ-1', pickerId)
+  await waitUntil('the first occurrence selected', () => sheetProps(m.pane).selected === 'occ-1')
+  assert.notEqual(sheetAction(m.pane, 'steer')?.id, stale.id, 'selection re-tokenizes the Steer action')
+  sendAction(m.pane, String(stale.id), undefined, pickerId)
+  sendSelect(m.pane, 'occ-2', pickerId)
+  await waitUntil('selection after the stale Steer action', () => sheetProps(m.pane).selected === 'occ-2')
+  assert.equal(sheetNode(m.pane, 'overlay'), undefined, 'a stale Steer token opens no page')
+  assert.deepEqual(m.writes, [], 'a stale Steer token never writes')
+
+  running.value = false
+  sendSelect(m.pane, 'occ-1', pickerId)
+  await waitUntil('the first occurrence selected after going idle', () => sheetProps(m.pane).selected === 'occ-1')
+  assert.equal(sheetAction(m.pane, 'steer')?.disabled, 'Steering requires a running session')
+  sendAction(m.pane, String(sheetAction(m.pane, 'steer')!.id), undefined, pickerId)
+  await waitUntil('the idle Steer refusal is visible', () => sheetProps(m.pane).message === 'Steering requires a running session')
+  m.pane.key('s')
+  await waitUntil('raw S stays refused while idle', () => sheetProps(m.pane).message === 'Steering requires a running session')
+  assert.deepEqual(m.writes, [])
+  assert.equal(m.tasks(), 0)
+})
+
+test('native Queue: a pending Steer action holds the serial gate and writes once', async (t) => {
+  const m = await mounted(t, [TEXT_ONE, TEXT_TWO])
+  m.controller.open()
+  await waitUntil('the Browse sheet', () => sheetPicker(m.pane) !== undefined)
+  const pickerId = sheetPicker(m.pane)!.id
+  sendSelect(m.pane, 'occ-2', pickerId)
+  await waitUntil('the second occurrence selected', () => sheetProps(m.pane).selected === 'occ-2')
+  const initial = sheetAction(m.pane, 'steer')!
+  const write = m.holdNextWrite()
+  sendAction(m.pane, String(initial.id), undefined, pickerId)
+  await write.started
+  await waitUntil('pending Steer frame', () => m.controller.view().pending && m.tasks() === 1)
+  const pendingAction = sheetAction(m.pane, 'steer')
+  assert.match(String(pendingAction?.id), /^steer#\d+$/)
+  assert.notEqual(pendingAction?.id, initial.id, 'entering the pending state repaints and re-tokenizes the action')
+  m.controller.steer()
+  m.controller.startDelete()
+  assert.equal(m.tasks(), 1, 'further mutation intents while pending create no second writer task')
+  assert.equal(m.controller.view().mode, 'browse')
+  const running = m.drain()
+  write.release()
+  await running
+  await waitUntil('pending cleared', () => !m.controller.view().pending)
+  assert.deepEqual(m.writes, [{ sessionId: 'session-a', id: 'occ-2', kind: 'steer' }])
+})
+
+test('native Queue: raw S types into the Edit draft instead of steering and Ctrl+S still saves', async (t) => {
+  const m = await mounted(t, [TEXT_ONE])
+  m.controller.open()
+  await waitUntil('the Browse sheet', () => sheetPicker(m.pane) !== undefined)
+  clickAction(m.pane, 'edit')
+  await waitUntil('the Edit page', () => sheetNode(m.pane, 'editor') !== undefined)
+  m.pane.key('s')
+  await waitUntil('S typed into the draft', () => m.controller.view().draft === 'first queueds')
+  assert.deepEqual(m.writes, [], 'typing S in Edit never steers')
+  m.pane.key('\u0013')
+  await waitUntil('the edit write admitted', () => m.tasks() === 1)
+  await m.drain()
+  assert.deepEqual(m.writes, [{
+    sessionId: 'session-a',
+    id: 'occ-1',
+    kind: 'edit',
+    content: [{ type: 'text', text: 'first queueds' }],
+  }])
 })
 
 test('native Queue: attachment badges name images, files and mixed attachments', async (t) => {

@@ -10,7 +10,7 @@
  *   be text-only — never the display summary, never a `📄` marker in a text
  *   block);
  * - the ONE write shape: `SessionWriter.updateQueue(exactSessionId,
- *   exactOccurrenceId, {kind:'edit'|'remove'})` inside the existing
+ *   exactOccurrenceId, {kind:'edit'|'remove'|'steer'})` inside the existing
  *   `withWriter` admission, guarded by the captured owner token + live scope
  *   and settled with the existing {@link WriteOutcome} vocabulary.
  *
@@ -25,8 +25,8 @@
  * @module @xmoon76/dsh-pi-tui/app/queue/manager
  */
 
-import type { PendingInputItem, PendingInputReader } from '../../runtime/pending-input-reader-port.ts'
-import type { SessionWriter, WriteOutcome } from '../../runtime/session-writer-port.ts'
+import type { PendingInputItem, PendingInputReader, PendingInputSnapshot } from '../../runtime/pending-input-reader-port.ts'
+import type { QueueAction, SessionWriter, WriteOutcome } from '../../runtime/session-writer-port.ts'
 import { SessionScopeSupersededError, type LiveSessionScope } from '../session/scope.ts'
 import { SessionArchivedAdmissionError, sessionArchivedAdmissionNotice } from '../session/archive-admission.ts'
 import { TransitionInProgressError } from '../session/operation-barrier.ts'
@@ -72,6 +72,9 @@ export interface QueueManagerView {
   readonly selected: QueueManagerRow | undefined
   /** The local edit draft (edit mode only). */
   readonly draft: string | undefined
+  /** The Host pending snapshot's activity for the current Session, or
+   *  undefined while there is no session or the projection is unavailable. */
+  readonly running: boolean | undefined
   /** A write is in flight; every mutation intent is refused while true. */
   readonly pending: boolean
   readonly notice: QueueManagerNotice | undefined
@@ -134,8 +137,36 @@ const CLOSED_VIEW: QueueManagerView = {
   selectedId: undefined,
   selected: undefined,
   draft: undefined,
+  running: undefined,
   pending: false,
   notice: undefined,
+}
+
+/** The clear refusal used whenever the Host activity is not proven running. */
+const STEER_NOT_RUNNING_NOTICE = 'Steering requires a running session'
+
+/** One pre-dispatch refusal inside the shared occurrence write lifecycle. */
+interface OccurrenceRefusal {
+  readonly notice: string
+  readonly kind: 'info' | 'error'
+  readonly refresh: boolean
+  readonly clearSelection: boolean
+}
+
+/** One shared delete/steer occurrence mutation. */
+interface OccurrenceMutation {
+  readonly verb: 'delete' | 'steer'
+  readonly id: string
+  readonly capturedSession: string
+  readonly capturedSubject: unknown
+  readonly capturedIndex: number
+  readonly scope: LiveSessionScope
+  readonly admit: (current: PendingInputSnapshot | undefined) => QueueAction | OccurrenceRefusal
+  readonly onCommitted: () => void
+}
+
+function isOccurrenceRefusal(value: QueueAction | OccurrenceRefusal): value is OccurrenceRefusal {
+  return 'notice' in value
 }
 
 /**
@@ -154,6 +185,8 @@ export class QueueManagerController {
   private originalText = ''
   private notice: QueueManagerNotice | undefined
   private pending = false
+  /** The last read's authoritative Host running fact (undefined when unreadable). */
+  private running: boolean | undefined
   /** The last read failure (distinguishes "unavailable" from an empty queue). */
   private listState: QueueManagerListState = 'no-session'
   /** Monotonic write token: a superseded settle never overwrites a newer panel. */
@@ -329,6 +362,7 @@ export class QueueManagerController {
       selectedId: this.selectedId,
       selected,
       draft: this.mode === 'edit' ? this.draft : undefined,
+      running: this.running,
       pending: this.pending,
       notice: this.notice,
     }
@@ -542,6 +576,92 @@ export class QueueManagerController {
     this.changed()
   }
 
+  /**
+   * Steer one queued occurrence: ONE official `steer` mutation for the exact
+   * selected occurrence while the Host proves the subject is running. This
+   * uses the ordinary Browse page (no extra confirmation) and moves the whole
+   * occurrence, attachments included, without rewriting its payload.
+   */
+  steer(id?: string): void {
+    if (this.mode !== 'browse' || this.pending) return
+    if (this.deps.isViewing()) {
+      this.reset()
+      this.changed()
+      return
+    }
+    const rows = this.readRows()
+    if (this.listState === 'no-session') {
+      this.notice = { text: 'No active session', kind: 'info' }
+      this.changed()
+      return
+    }
+    if (this.listState === 'unavailable') {
+      this.notice = { text: 'Queue unavailable', kind: 'error' }
+      this.changed()
+      return
+    }
+    const targetId = id ?? this.selectedId
+    if (targetId === undefined) {
+      this.notice = { text: 'Select a queued message', kind: 'info' }
+      this.changed()
+      return
+    }
+    const row = rows.find(candidate => candidate.id === targetId)
+    if (row === undefined) {
+      this.notice = { text: 'This message is no longer queued', kind: 'info' }
+      this.changed()
+      return
+    }
+    const scope = this.deps.captureScope()
+    if (scope === undefined) {
+      this.notice = { text: 'Queue management requires a live session', kind: 'error' }
+      this.changed()
+      return
+    }
+    const capturedSession = this.sessionId
+    if (capturedSession === undefined) {
+      this.notice = { text: 'This message is no longer queued', kind: 'info' }
+      this.changed()
+      return
+    }
+    if (this.running !== true) {
+      this.notice = { text: STEER_NOT_RUNNING_NOTICE, kind: 'info' }
+      this.changed()
+      return
+    }
+    this.selectedId = row.id
+    this.lastIndex = rows.indexOf(row)
+    this.selectionSuppressed = false
+    this.notice = undefined
+    const capturedIndex = this.lastIndex
+    const capturedSubject = this.subject
+    this.runOccurrenceMutation({
+      verb: 'steer',
+      id: row.id,
+      capturedSession,
+      capturedSubject,
+      capturedIndex,
+      scope,
+      admit: (current) => {
+        if (current === undefined) {
+          return { notice: 'Queue unavailable', kind: 'error', refresh: false, clearSelection: false }
+        }
+        const item = current.items.find(candidate => candidate.id === row.id && candidate.placement === 'queued')
+        if (item === undefined) {
+          return { notice: 'This message is no longer queued', kind: 'info', refresh: true, clearSelection: true }
+        }
+        if (current.running !== true) {
+          return { notice: STEER_NOT_RUNNING_NOTICE, kind: 'info', refresh: false, clearSelection: false }
+        }
+        return { kind: 'steer' }
+      },
+      onCommitted: () => {
+        this.lastIndex = capturedIndex
+        this.deps.refreshPendingInput()
+      },
+    })
+  }
+
   /** Confirm the delete: ONE official `remove` mutation for the exact id. */
   confirmDelete(): void {
     if (this.mode !== 'confirm-delete' || this.pending) return
@@ -572,28 +692,52 @@ export class QueueManagerController {
     }
     const capturedSubject = this.subject
     const capturedIndex = this.lastIndex
+    this.runOccurrenceMutation({
+      verb: 'delete',
+      id,
+      capturedSession,
+      capturedSubject,
+      capturedIndex,
+      scope,
+      admit: (current) => {
+        const item = current?.items.find(candidate => candidate.id === id && candidate.placement === 'queued')
+        if (item === undefined) {
+          return { notice: 'This message is no longer queued', kind: 'info', refresh: true, clearSelection: true }
+        }
+        return { kind: 'remove' }
+      },
+      onCommitted: () => {
+        this.selectedId = undefined
+        this.lastIndex = capturedIndex
+        this.deps.refreshPendingInput()
+      },
+    })
+  }
+
+  /** The shared capture/admit/re-read/settle lifecycle for delete and steer.
+   *  Edit remains separate because it validates the local draft and raw text. */
+  private runOccurrenceMutation(mutation: OccurrenceMutation): void {
     const token = ++this.writeToken
     this.pending = true
     this.notice = undefined
     this.changed()
     const endWrite = this.deps.beginClientWrite()
-    this.deps.runOwned('queue remove', async () => {
+    this.deps.runOwned(`queue ${mutation.verb}`, async () => {
       let outcome: WriteOutcome | undefined
-      let disappeared = false
+      let refusal: OccurrenceRefusal | undefined
       try {
-        outcome = await this.deps.withWriter(scope, async () => {
+        outcome = await this.deps.withWriter(mutation.scope, async () => {
           if (this.deps.isViewing()
-            || !this.deps.isSubjectCurrent(capturedSubject)
-            || !this.deps.isScopeCurrent(scope)) {
+            || !this.deps.isSubjectCurrent(mutation.capturedSubject)
+            || !this.deps.isScopeCurrent(mutation.scope)) {
             throw new SessionScopeSupersededError()
           }
-          const current = this.deps.reader.snapshot(capturedSession)
-          const item = current?.items.find(candidate => candidate.id === id && candidate.placement === 'queued')
-          if (item === undefined) {
-            disappeared = true
-            return { kind: 'rejected', error: { code: 'session/queue-item-not-found', message: 'this message is no longer queued' } }
+          const decision = mutation.admit(this.deps.reader.snapshot(mutation.capturedSession))
+          if (isOccurrenceRefusal(decision)) {
+            refusal = decision
+            return { kind: 'rejected', error: { code: 'session/queue-item-not-found', message: decision.notice } }
           }
-          return this.deps.writer.updateQueue(capturedSession, id, { kind: 'remove' })
+          return this.deps.writer.updateQueue(mutation.capturedSession, mutation.id, decision)
         })
       } catch (error) {
         if (this.writeToken !== token) return
@@ -613,42 +757,45 @@ export class QueueManagerController {
           this.changed()
           return
         }
-        this.notice = { text: `Could not delete the queued message: ${errorMessage(error)}`, kind: 'error' }
+        this.notice = { text: `Could not ${mutation.verb} the queued message: ${errorMessage(error)}`, kind: 'error' }
         this.changed()
         return
       } finally {
         endWrite()
       }
       if (this.writeToken !== token) {
-        if (outcome?.kind === 'committed') {
-          this.deps.refreshPendingInput()
-        }
+        if (outcome?.kind === 'committed') this.deps.refreshPendingInput()
         return
       }
       this.pending = false
-      if (outcome === undefined) return
-      if (outcome.kind === 'committed') {
-        if (this.deps.captureSessionId() === capturedSession && this.deps.isSubjectCurrent(capturedSubject)) {
+      if (refusal !== undefined) {
+        if (refusal.clearSelection) {
           this.mode = 'browse'
           this.selectedId = undefined
-          this.lastIndex = capturedIndex
+          this.draft = ''
+          this.originalText = ''
+        }
+        this.notice = { text: refusal.notice, kind: refusal.kind }
+        if (refusal.refresh) this.deps.refreshPendingInput()
+        this.changed()
+        return
+      }
+      if (outcome === undefined) return
+      if (outcome.kind === 'committed') {
+        if (this.deps.captureSessionId() === mutation.capturedSession
+          && this.deps.isSubjectCurrent(mutation.capturedSubject)) {
+          this.mode = 'browse'
+          this.originalText = ''
+          this.draft = ''
           this.notice = undefined
-          this.deps.refreshPendingInput()
+          mutation.onCommitted()
         } else {
           this.reset()
         }
         this.changed()
         return
       }
-      if (disappeared) {
-        this.mode = 'browse'
-        this.selectedId = undefined
-        this.notice = { text: 'This message is no longer queued', kind: 'info' }
-        this.deps.refreshPendingInput()
-        this.changed()
-        return
-      }
-      this.notice = { text: settlementNotice('delete', outcome), kind: 'error' }
+      this.notice = { text: settlementNotice(mutation.verb, outcome), kind: 'error' }
       this.changed()
     })
   }
@@ -693,6 +840,7 @@ export class QueueManagerController {
     this.originalText = ''
     this.notice = undefined
     this.pending = false
+    this.running = undefined
     this.listState = 'no-session'
   }
 
@@ -701,14 +849,17 @@ export class QueueManagerController {
   private readRows(): readonly QueueManagerRow[] {
     if (this.sessionId === undefined) {
       this.listState = 'no-session'
+      this.running = undefined
       return []
     }
     const snapshot = this.deps.reader.snapshot(this.sessionId)
     if (snapshot === undefined) {
       this.listState = 'unavailable'
+      this.running = undefined
       return []
     }
     this.listState = 'ready'
+    this.running = snapshot.running
     const rows: QueueManagerRow[] = []
     for (const item of snapshot.items) {
       if (item.placement !== 'queued') continue
@@ -774,7 +925,7 @@ function rowOf(item: PendingInputItem, textOf: (content: readonly unknown[]) => 
 }
 
 /** One human notice for a non-committed settlement (never a false success). */
-function settlementNotice(verb: 'update' | 'delete', outcome: WriteOutcome): string {
+function settlementNotice(verb: 'update' | 'delete' | 'steer', outcome: WriteOutcome): string {
   switch (outcome.kind) {
     case 'rejected':
       return `Could not ${verb} the queued message: ${outcome.error.message}`

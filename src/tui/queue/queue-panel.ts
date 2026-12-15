@@ -82,7 +82,7 @@ interface BarSegment {
   readonly short?: string
 }
 
-type ActionId = 'edit' | 'delete' | 'save' | 'confirm' | 'cancel' | 'navigate'
+type ActionId = 'edit' | 'steer' | 'delete' | 'save' | 'confirm' | 'cancel' | 'navigate'
 
 /** One action-bar layout result: the painted row plus whole-segment ranges. */
 interface BarLayout {
@@ -131,7 +131,7 @@ function layoutBar(input: readonly BarSegment[], width: number): BarLayout {
 function actionAvailable(view: QueueManagerView, id: ActionId): boolean {
   switch (view.mode) {
     case 'browse':
-      return id === 'edit' || id === 'delete' || id === 'cancel'
+      return id === 'edit' || id === 'steer' || id === 'delete' || id === 'cancel'
     case 'edit':
       return id === 'save' || id === 'cancel'
     case 'confirm-delete':
@@ -280,6 +280,10 @@ export class QueuePanel implements Component, Focusable {
         }
         if (this.chords.matches('remove', data)) {
           this.controller.startDelete()
+          return
+        }
+        if (this.chords.matches('steer', data)) {
+          this.controller.steer()
           return
         }
         if (this.chords.matches('cancel', data)) {
@@ -613,6 +617,7 @@ export class QueuePanel implements Component, Focusable {
     if (view.selected !== undefined && view.selected.textOnly) {
       actions.push({ id: 'edit', text: `Edit [${QUEUE_CHORDS.edit.label}]`, priority: 20 })
     }
+    actions.push({ id: 'steer', text: `Steer [${QUEUE_CHORDS.steer.label}]`, priority: 15 })
     actions.push({ id: 'delete', text: `Delete [${QUEUE_CHORDS.remove.label}]`, priority: 30 })
     // Navigation is a painted FACT, not an action: it carries its own inert
     // identity so a click can never close the panel through the Esc segment.
@@ -637,6 +642,9 @@ export class QueuePanel implements Component, Focusable {
     switch (id) {
       case 'edit':
         this.controller.startEdit()
+        return
+      case 'steer':
+        this.controller.steer()
         return
       case 'delete':
         this.controller.startDelete()
