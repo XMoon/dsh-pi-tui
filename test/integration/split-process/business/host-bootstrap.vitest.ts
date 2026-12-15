@@ -147,7 +147,7 @@ test('admits the installed Host composition and refuses missing required owners'
     expect(ownerRows(ready, 'performance')).toEqual(['pi-tui-performance-host'])
     expect(ownerRows(ready, 'visualTools')).toEqual(['pi-tui-visual-tools'])
     expect(ownerRows(ready, 'directoryPicker')).toHaveLength(1)
-    expect(ownerRows(ready, 'cordisInspectProviders')).toHaveLength(1)
+    expect(ownerRows(ready, 'cordisHostRunner')).toHaveLength(1)
     for (const service of ['piTuiHostReady', 'piTuiFileReferences', 'piTuiTerminalProgress']) {
       expect(ready.services[service], `the private Host service ${service} is not live`).toBe(true)
     }

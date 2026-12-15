@@ -62,7 +62,7 @@ interface ProfileContextLike {
   readonly home: string
   readonly installAnchor: string
   readonly cwd: string
-  readonly overlays?: readonly unknown[]
+  readonly overlayPaths: readonly string[]
   readonly telemetryDisabledEnv?: string | undefined
 }
 
@@ -796,7 +796,7 @@ export function apply(ctx: Context): void {
           home: profileContext.home,
           cwd: profileContext.cwd,
           installAnchor: profileContext.installAnchor,
-          overlays: profileContext.overlays ?? [],
+          overlayPaths: profileContext.overlayPaths,
           telemetryDisabledEnv: profileContext.telemetryDisabledEnv,
         },
         launch: launchEnvironment,

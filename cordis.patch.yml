@@ -56,6 +56,13 @@
       name: '@deepseek-ai/dsh-api-workspace-files'
       inject: [tuiStartup]
       disabled: !!js "ctx.get('tuiDaemonStartup') !== undefined"
+      config:
+        nativeOpen: false
+
+    - id: authentication-token
+      name: '@deepseek-ai/dsh-host-authentication-token'
+      inject: [tuiStartup]
+      disabled: !!js "ctx.get('tuiDaemonStartup') !== undefined"
 
     # Visual tools: three Host tool definitions — the two generators
     # (`dsh_pi_tui_chart`, `dsh_pi_tui_svg`) and the publication tool

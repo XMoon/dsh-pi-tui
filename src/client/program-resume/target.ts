@@ -28,7 +28,7 @@ export interface ProgramResumeProfileContext {
   readonly home: string
   readonly cwd: string
   readonly installAnchor: string
-  readonly overlays: readonly unknown[]
+  readonly overlayPaths: readonly string[]
   readonly telemetryDisabledEnv: string | undefined
 }
 
@@ -173,7 +173,7 @@ function profileAdmitted(input: {
   if (input.platform !== 'linux' && input.platform !== 'darwin') return false
   if (!input.stdinIsTTY || !input.stdoutIsTTY) return false
   if (!presetAdmitted(input.presetId, input.env)) return false
-  if (input.profileContext.overlays.length !== 0) return false
+  if (input.profileContext.overlayPaths.length !== 0) return false
   if ((input.profileContext.telemetryDisabledEnv ?? '') !== '') return false
   if (input.execArgv.length !== 0) return false
   if (processLayer(input.launch, 'NODE_OPTIONS') !== undefined) return false

@@ -347,7 +347,8 @@ the kernel seat where one is required. The ACP ingress contract is owned by
   `NATIVE_UNAVAILABLE`/`ABI_UNSUPPORTED` and must never weaken process-identity
   checks.
 - **Official carrier only.** The Host reuses the base `typert-gateway` row and
-  mounts exactly one `dsh-client-connection` owner and one `dsh-api-remotes`
+  mounts exactly one `dsh-client-connection` owner, the bundle's official
+  `dsh-host-authentication-token` provider and one `dsh-api-remotes`
   forwarded-event source on the Host-only overlay. The Client installs the
   official Node `typert-registry`, `client-connection` and `api-gateway` halves
   on the single A0 Client Context with a Cookie-bearing
@@ -804,7 +805,7 @@ Workspace write authority. The Host-only overlay removes the base row's
 `directoryPickerController`/`directoryPicker` binding are each live exactly once.
 
 The Host execution graph does not depend on the mutable `tui-startup` provider.
-The Host-only overlay overrides the existing `webserver`, `workspace-files`,
+The Host-only overlay overrides the existing `authentication-token`, `webserver`, `workspace-files`,
 `workspace-controller` and `directory-picker` rows with `inject: []` and
 removes `tuiStartup` from the Host-only execution rows, which keep only their real service dependencies
 (`split-host-connection`, `split-host-file-upload`,
@@ -847,8 +848,10 @@ is no persisted `enabled` flag, no settings file, no profile patch write of the
 toggle and no second listener, Host process or Web bundle.
 
 The third method of the same namespace, `getAuthenticatedUrl()`, returns the
-official launch URL of THIS serving Host — `connection.authenticatedUrl(
-webServer.getOrigin() + '/')` — and answers only while the live status is
+official launch URL of THIS serving Host through the synchronous
+`webserver/entry-url` collection for `webServer.getOrigin() + '/'`. It selects
+one same-origin, same-path URL with a single nonempty token and answers only
+while the live status is
 `enabled`. The value carries the Host's official launch token, so it is produced
 only for an explicit user action (Open Browser / Copy Link), never stored in a
 status object, never logged and never attached to a diagnostic or a trace. There

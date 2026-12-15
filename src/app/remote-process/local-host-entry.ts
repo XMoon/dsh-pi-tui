@@ -58,6 +58,8 @@ import type { SettingsFormsLike } from '../../runtime/config-port.ts'
 import type { RootRuntimeOwnerFacts } from './host-bootstrap.ts'
 import {
   PI_TUI_WEB_ACCESS_NAMESPACE,
+  resolveOfficialAuthenticatedUrl,
+  type PiTuiEntryUrlEmitter,
   type PiTuiWebAccessStatus,
 } from '../../runtime/remote/pi-tui-web-access-contract.ts'
 import {
@@ -199,6 +201,8 @@ export const HOST_ONLY_PATCH = `# M4-B1 Host-only profile overlay: production Ho
   disabled: false
 
 # Infrastructure lifetime is independent of the mutable tuiStartup provider.
+- id: authentication-token
+  inject: []
 - id: webserver
   inject: []
 - id: workspace-files
@@ -263,8 +267,6 @@ export const HOST_ONLY_PATCH = `# M4-B1 Host-only profile overlay: production Ho
     - id: split-host-session-controller
       name: '@deepseek-ai/dsh-api-session-controller'
       inject: [agentDefaultModel, agents, attachments, fileUploads, fs, llm, remoteAccess, sessions, sessionProjections, sessionQuery, typert, workspaceRegistry]
-      config:
-        nativeOpen: false
 
     - id: split-host-settings-controller
       name: '@deepseek-ai/dsh-api-settings-controller'
@@ -273,13 +275,6 @@ export const HOST_ONLY_PATCH = `# M4-B1 Host-only profile overlay: production Ho
     - id: split-host-session-log-download
       name: '@deepseek-ai/dsh-session-log-export'
       inject: [commands, connection]
-
-    # One process-global provider registration for the existing Cordis inspect
-    # registry. Never put this row in the Web toggle roster or mount a second
-    # runner: the registry rejects a duplicate provider id.
-    - id: split-host-cordis-inspect-providers
-      name: '@deepseek-ai/dsh-tool-cordis/host'
-      inject: [cordisInspect, tools]
 
     # Legacy Split Host config compatibility carrier: DECLARED by the bundle
     # patch (disabled by default) so existing user profile config remains
@@ -852,7 +847,7 @@ const FEEDBACK_DEFINITION_ID = '@deepseek-ai/dsh-command-feedback'
 const COMPACT_DEFINITION_ID = '@deepseek-ai/dsh-command-compact'
 
 /** Official generated preset identities whose compaction composition is audited. */
-const AUDITED_COMPACTION_PRESETS: ReadonlySet<string> = new Set(['standard', 'ptc', 'minimal', 'cordis'])
+const AUDITED_COMPACTION_PRESETS: ReadonlySet<string> = new Set(['standard', 'chat', 'ptc', 'minimal', 'cordis'])
 
 /** The audited official compaction modules of one isolated preset group. */
 const AUDITED_COMPACTION_MODULES: ReadonlySet<string> = new Set([
@@ -2045,7 +2040,6 @@ interface HostConnectionService {
       readonly fetch: (request: Request) => Promise<Response>
     }): () => Promise<void>
   }
-  authenticatedUrl(baseUrl: string): string
 }
 
 interface HostWebServerService {
@@ -2085,7 +2079,7 @@ async function publishLocalHost(
   publicationGuard?: () => void,
 ): Promise<PublishedLocalHost> {
   const connection = context.get('connection') as unknown as HostConnectionService | undefined
-  if (connection === undefined || typeof connection.authenticatedUrl !== 'function' || typeof connection.fetch?.register !== 'function') {
+  if (connection === undefined || typeof connection.fetch?.register !== 'function') {
     throw new Error('local host entry: the official Connection service is not live')
   }
   const webServer = context.get('webServer') as unknown as HostWebServerService | undefined
@@ -2122,17 +2116,12 @@ async function publishLocalHost(
   // The authenticated echo and the registry share ONE canonical builder so
   // Linux schema 1 keeps its frozen key order.
   const identity: LocalInstanceRecord = buildHostInstanceRecord(shared, hostIdentity)
-  const connectUrl = connection.authenticatedUrl(`${origin}/connect`)
-  const connectProbe = new URL(connectUrl)
-  if (
-    connectProbe.origin !== origin
-    || connectProbe.pathname !== '/connect'
-    || connectProbe.searchParams.getAll('token').length !== 1
-    || [...connectProbe.searchParams.keys()].length !== 1
-  ) {
-    throw new Error('local host entry: the Connection owner returned an unexpected launch URL')
+  const connectUrl = resolveOfficialAuthenticatedUrl(
+    context as unknown as PiTuiEntryUrlEmitter, webServer, `${origin}/connect`,
+  )
+  if (connectUrl === undefined) {
+    throw new Error('local host entry: the official authenticated entry URL provider is unavailable')
   }
-
   const { writeLaunchMaterial, writeLocalRecord } = await import('./local-discovery.ts')
   writeLaunchMaterial(scope, identity, { schema: 1, instanceId, connectUrl })
   let unregisterIdentity: (() => Promise<void>) | undefined
@@ -2495,11 +2484,12 @@ async function runLocalHostEntryOwned(options: LocalHostEntryOptions, scratchOwn
       ) {
         throw new Error('local host entry: invalid root-owned pi-tui-host-runtime-owner plugin module')
       }
+      const { symbols } = await import('@deepseek-ai/cordis')
       const ownerFiber = await (handle.ctx as unknown as {
-        readonly root: {
+        readonly [symbols.root]: {
           plugin(plugin: unknown): PromiseLike<RootRuntimeOwnerFacts['fiber']> & RootRuntimeOwnerFacts['fiber']
         }
-      }).root.plugin(ownerPlugin)
+      })[symbols.root].plugin(ownerPlugin)
       const rootRuntimeOwner: RootRuntimeOwnerFacts = { fiber: ownerFiber, plugin: ownerPlugin }
       verifyRootRuntimeOwner(handle.ctx, rootRuntimeOwner)
       // M5-W PR-C: the profile-owned Web startup preference is consumed HERE —
