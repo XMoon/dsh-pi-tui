@@ -34,7 +34,7 @@ const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url))
 const PACKAGE_ROOT = join(SCRIPT_DIR, '..')
 const MIRROR_DIR = join(PACKAGE_ROOT, 'generated', 'dsh-presets')
 const OFFICIAL_PACKAGE = '@deepseek-ai/dsh-web-app'
-const PRESETS = ['standard', 'ptc', 'minimal', 'cordis']
+const PRESETS = ['standard', 'chat', 'ptc', 'minimal', 'cordis']
 
 const README = `# Generated DSH preset mirror
 

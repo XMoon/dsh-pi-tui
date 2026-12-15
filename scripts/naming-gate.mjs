@@ -146,7 +146,7 @@ for (const imported of [...srcImports].sort()) {
     // runtime dependency, peer or user-install prerequisite. Every other
     // @deepseek-ai import must still have a Harness peer.
     const bundled = rootPkg.dependencies?.[imported] === undefined
-      && rootPkg.devDependencies?.[imported] === '0.2.2-rc.5'
+      && rootPkg.devDependencies?.[imported] === '0.3.0-rc.2'
       && tsdown.includes("'@deepseek-ai/dsh-client-store'")
     check('Client platform Store is an exact bundled build input, not a peer', bundled,
       `dependencies=${String(rootPkg.dependencies?.[imported])} dev=${String(rootPkg.devDependencies?.[imported])} peer=${String(peers.has(imported))}`)

@@ -912,7 +912,7 @@ jobs:
       - name: Setup pnpm and Node.js
         uses: pnpm/setup@v2
         with:
-          runtime: ${{ needs.dsh-context.outputs.mode == 'npm' && 'node@24.9.0' || 'node@24' }}
+          runtime: ${{ needs.dsh-context.outputs.mode == 'npm' && 'node@24.22.3' || 'node@24' }}
           cache: true
           install: false
 
@@ -1512,9 +1512,9 @@ jobs:
   # Test the EXACT packed artifact against the supported Node.js boundaries.
   #
   # Important:
-  #   24.9.0 = minimum Node declared by package.json `engines.node` (and by the
+  #   24.22.3 = minimum Node declared by package.json `engines.node` (and by the
   #            DSH CLI's own `engines.node` floor)
-  #   26     = current/newer supported major
+  #   26.13.1 = minimum supported Node 26 version
   #
   # npm qualification already performs the full fresh install on the Node floor.
   # Only the newer major needs another install. Source qualification is offline,
@@ -1536,7 +1536,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        node: ${{ fromJSON(needs.dsh-context.outputs.mode == 'npm' && '["26"]' || '["24.9.0","26"]') }}
+        node: ${{ fromJSON(needs.dsh-context.outputs.mode == 'npm' && '["26.13.1"]' || '["24.22.3","26.13.1"]') }}
 
     steps:
       - name: Checkout
