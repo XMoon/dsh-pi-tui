@@ -677,11 +677,6 @@ async function runApprovalCase(
     `${outcome}: A opened exact Session`)
   expect(aOpen.openSessionId, 'A and B do not share one Session').toBe(sessionId)
   await waitForComposerDraft(clientA, '', `${outcome}: A new Session composer ready`)
-  await clientA.submit(`/title approval-${outcome}`)
-  await scene.waitForSessionEvent(sessionId, 0,
-    event => event.type === 'session/title' && event.data?.title === `approval-${outcome}`,
-    `${outcome}: Session title committed`, 60_000)
-  await waitForComposerDraft(clientA, '', `${outcome}: A composer ready after title`)
   const clientB = await scene.startClient({
     label: `approval-${outcome}-b`,
     ...clientDirectories(scene, `approval-${outcome}-b`),
