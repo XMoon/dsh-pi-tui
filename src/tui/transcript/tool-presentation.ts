@@ -995,9 +995,19 @@ export function parseApplyPatchInput(input: string): ParsedApplyPatch | undefine
   const UPDATE = '*** Update File: '
   const MOVE = '*** Move to: '
   const EOF = '*** End of File'
-  const trimWhiteSpace = (value: string): string =>
-    value.replace(/^\p{White_Space}+/u, '').replace(/\p{White_Space}+$/u, '')
-  const trimEndWhiteSpace = (value: string): string => value.replace(/\p{White_Space}+$/u, '')
+  const WHITE_SPACE = /\p{White_Space}/u
+  const trimEndWhiteSpace = (value: string): string => {
+    let end = value.length
+    while (end > 0 && WHITE_SPACE.test(value.charAt(end - 1))) end -= 1
+    return value.slice(0, end)
+  }
+  const trimWhiteSpace = (value: string): string => {
+    let start = 0
+    while (start < value.length && WHITE_SPACE.test(value.charAt(start))) start += 1
+    let end = value.length
+    while (end > start && WHITE_SPACE.test(value.charAt(end - 1))) end -= 1
+    return value.slice(start, end)
+  }
   interface ParsedHunk {
     oldLines: string[]
     newLines: string[]

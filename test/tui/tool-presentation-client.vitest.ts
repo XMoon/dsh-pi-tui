@@ -167,6 +167,28 @@ test('apply_patch result: meta diffs render and stopped is titled only for the r
   assert.equal(result('apply_patch', { diffs, stopped: true }, true), undefined)
 })
 
+test('apply_patch: long whitespace runs stay linear and faithful', () => {
+  const content = `${' '.repeat(32_000)}x\t `
+  const input = [
+    '*** Begin Patch',
+    '*** Add File: a',
+    `+${content}`,
+    '*** Update File: b',
+    `-${content}`,
+    `+${content}y`,
+    '*** End Patch',
+  ].join('\n')
+  const started = performance.now()
+  const view = presenter.call('apply_patch', JSON.stringify({ input }))
+  assert.ok(performance.now() - started < 500, 'long whitespace runs must not trigger quadratic trimming')
+  assert.ok(view !== undefined && view.card === 'diff')
+  assert.equal(view.title, 'Apply patch (2 files)')
+  assert.deepEqual(view.diffs, [
+    { path: 'a', oldText: null, newText: `${content}\n` },
+    { path: 'b', oldText: content, newText: `${content}y` },
+  ])
+})
+
 test('web_search and web_fetch project structured meta cards and refuse malformed meta', () => {
   const args = JSON.stringify({ queries: ['dsh'], url: 'https://e.com' })
   const searchMeta = {
