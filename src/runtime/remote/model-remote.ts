@@ -25,10 +25,12 @@
 
 import type {
   ModelCatalog,
+  ModelDirectoryBadgeDto,
   ModelDirectoryDto,
   ModelDirectoryTaskScheduler,
   ModelDirectoryFailureDto,
   ModelDirectoryGroupDto,
+  ModelDirectoryModelDto,
   ModelDiscoveryRequest,
   ModelInfoSummary,
   ModelSelectionDto,
@@ -67,9 +69,17 @@ export interface RemoteModelRemotes {
   }>>
 }
 
+/** The wire catalog before badge normalization: the official badge text is a
+ *  LocalizedText (a literal or a locale map), normalized to a string DTO here. */
+export type RemoteModelDirectoryValue = Omit<ModelDirectoryDto, 'groups'> & {
+  readonly groups: readonly (Omit<ModelDirectoryGroupDto, 'models'> & {
+    readonly models: readonly (Omit<ModelDirectoryModelDto, 'badge'> & { readonly badge?: unknown })[]
+  })[]
+}
+
 /** The generated global model directory namespace. */
 export interface RemoteModelsRemotes {
-  catalog(): Promise<RemoteResultLike<ModelDirectoryDto>>
+  catalog(): Promise<RemoteResultLike<RemoteModelDirectoryValue>>
 }
 
 /** The five global Host events that can change the effective model directory
@@ -145,29 +155,59 @@ function copySelection(value: unknown): ModelSelectionDto | undefined {
   }
 }
 
+/** Normalize one official LlmModelBadge into the detached string-text DTO. */
+function copyBadge(value: unknown): ModelDirectoryBadgeDto | undefined {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined
+  const { tone, text } = value as { readonly tone?: unknown; readonly text?: unknown }
+  if (tone !== 'neutral' && tone !== 'info' && tone !== 'success' && tone !== 'warning') return undefined
+  const trim = (candidate: unknown): string | undefined => {
+    if (typeof candidate !== 'string') return undefined
+    const trimmed = candidate.trim()
+    return trimmed === '' ? undefined : trimmed
+  }
+  if (typeof text === 'string') {
+    const resolved = trim(text)
+    return resolved === undefined ? undefined : { text: resolved, tone }
+  }
+  if (typeof text !== 'object' || text === null || Array.isArray(text)) return undefined
+  const localized = text as Record<string, unknown>
+  let resolved = trim(localized.en)
+  if (resolved === undefined) {
+    for (const candidate of Object.values(localized)) {
+      resolved = trim(candidate)
+      if (resolved !== undefined) break
+    }
+  }
+  return resolved === undefined ? undefined : { text: resolved, tone }
+}
+
 /** Detach an official catalog value into the semantic directory DTO. */
-function copyDirectory(value: ModelDirectoryDto): ModelDirectoryDto {
+function copyDirectory(value: RemoteModelDirectoryValue): ModelDirectoryDto {
   return {
     default: copySelection(value.default) ?? { provider: '', model: '' },
     routableProviders: [...value.routableProviders],
     groups: value.groups.map((group): ModelDirectoryGroupDto => ({
       id: group.id,
       name: group.name,
-      models: group.models.map(model => ({
-        id: model.id,
-        name: model.name,
-        ...model.description === undefined ? {} : { description: model.description },
-        ...model.reasoning === undefined ? {} : {
-          reasoning: {
-            efforts: model.reasoning.efforts.map(effort => ({
-              id: effort.id,
-              name: effort.name,
-              ...effort.description === undefined ? {} : { description: effort.description },
-            })),
-            ...model.reasoning.defaultEffort === undefined ? {} : { defaultEffort: model.reasoning.defaultEffort },
+      models: group.models.map(model => {
+        const badge = copyBadge(model.badge)
+        return {
+          id: model.id,
+          name: model.name,
+          ...model.description === undefined ? {} : { description: model.description },
+          ...badge === undefined ? {} : { badge },
+          ...model.reasoning === undefined ? {} : {
+            reasoning: {
+              efforts: model.reasoning.efforts.map(effort => ({
+                id: effort.id,
+                name: effort.name,
+                ...effort.description === undefined ? {} : { description: effort.description },
+              })),
+              ...model.reasoning.defaultEffort === undefined ? {} : { defaultEffort: model.reasoning.defaultEffort },
+            },
           },
-        },
-      })),
+        }
+      }),
     })),
     failures: value.failures.map((failure): ModelDirectoryFailureDto => ({
       id: failure.id,
@@ -421,7 +461,8 @@ export class RemoteModelCatalog implements ModelCatalog {
           this.directoryCurrent = false
           throw new Error(`models.catalog failed: ${remoteFailureMessage(result.error)}`)
         }
-        if (!this.directoryCache.publish(cacheEpoch, captured, result.value)) {
+        // copyDirectory normalizes the wire LocalizedText badge before caching.
+        if (!this.directoryCache.publish(cacheEpoch, captured, result.value as unknown as ModelDirectoryDto)) {
           const newer = this.directoryFlights.get(captured)
           if (newer !== undefined && newer !== flight) return newer.promise
           const settled = this.directoryCache.snapshot(this.generation.getSnapshot())

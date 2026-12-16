@@ -3281,6 +3281,23 @@ test('tool headers use real titles, subagent identity, and relative document pat
   app.stop()
 })
 
+test('first-party job, subagent-model and Cordis inspection tools keep explicit card titles', () => {
+  assert.deepEqual(toolCardHeader('job_output', JSON.stringify({ job_id: 'j1' })), {
+    title: 'Job output', summary: 'j1',
+  })
+  assert.equal(toolCardHeader('job_list', '').title, 'List jobs')
+  assert.deepEqual(toolCardHeader('job_kill', JSON.stringify({ job_id: 'j1' })), {
+    title: 'Stop job', summary: 'j1',
+  })
+  assert.equal(toolCardHeader('list_subagent_models', '').title, 'List subagent models')
+  assert.equal(toolCardHeader('cordis_inspect', '').title, 'Inspect')
+  assert.equal(toolIconSemantic('job_output'), 'tool-read')
+  assert.equal(toolIconSemantic('job_list'), 'tool-read')
+  assert.equal(toolIconSemantic('job_kill'), 'tool-generic')
+  assert.equal(toolIconSemantic('list_subagent_models'), 'tool-read')
+  assert.equal(toolIconSemantic('cordis_inspect'), 'tool-read')
+})
+
 test('subagentModelDisplay extracts model/provider from subagent-family calls only', () => {
   // subagent_route top-level shape: both parts present.
   assert.equal(

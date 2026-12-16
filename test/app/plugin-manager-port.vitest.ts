@@ -12,7 +12,16 @@ import { onTestFinished, test } from 'vitest'
 import { SELF_BUNDLE } from '../../src/app/plugin-manager/classify.ts'
 import { PluginManagerController } from '../../src/app/plugin-manager/controller.ts'
 import { createDiag } from '../../src/runtime/process/diagnostics.ts'
-import { AUTO_REVIEW_BUNDLE, PLUGIN_ACTION, bundleValue, buildPluginDetailView, entryValue } from '../../src/app/plugin-manager/model.ts'
+import {
+  AUTO_REVIEW_BUNDLE,
+  PLUGIN_ACTION,
+  bundleValue,
+  buildPluginDetailView,
+  changeSummary,
+  entryValue,
+  restartReasonText,
+} from '../../src/app/plugin-manager/model.ts'
+import { detachChange } from '../../src/runtime/plugin-manager-mapping.ts'
 import { PluginManagerStaleResultError } from '../../src/runtime/plugin-manager-port.ts'
 import type {
   PluginBundleFact,
@@ -68,6 +77,83 @@ function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void; reje
 async function flushControllerEvents(): Promise<void> {
   await new Promise<void>(resolve => setImmediate(resolve))
 }
+
+test('detachChange keeps package log path and unmet requirement facts', () => {
+  const detached = detachChange({
+    changed: true,
+    application: 'failed',
+    stage: 'install',
+    target: 'pkg',
+    packageResult: {
+      exitCode: 1,
+      output: 'pnpm output',
+      truncated: true,
+      logPath: '/tmp/dsh-profile/logs/pnpm-install.log',
+      kind: 'network',
+      timedOut: true,
+      unmet: 'not-bundle',
+      incompatible: [{
+        name: 'dep',
+        version: '1.0.0',
+        runtimeVersion: '0.3.0-rc.3',
+        requirements: { 'engines.dsh': '>=9' },
+      }],
+    },
+  })
+  assert.deepEqual(detached.packageResult, {
+    exitCode: 1,
+    output: 'pnpm output',
+    truncated: true,
+    logPath: '/tmp/dsh-profile/logs/pnpm-install.log',
+    kind: 'network',
+    timedOut: true,
+    incompatible: [{
+      name: 'dep',
+      version: '1.0.0',
+      runtimeVersion: '0.3.0-rc.3',
+      requirements: { 'engines.dsh': '>=9' },
+    }],
+    unmet: 'not-bundle',
+  })
+  const withoutLog = detachChange({
+    changed: true,
+    application: 'applied',
+    stage: 'install',
+    target: 'pkg',
+    packageResult: { exitCode: 0, output: '', truncated: false, logPath: '' },
+  })
+  assert.equal(withoutLog.packageResult?.logPath, undefined, 'an empty log path is not a fact')
+})
+
+test('change summaries spell out restart reasons and unmet package requirements', () => {
+  const reasons = [
+    ['no-hmr', 'Profile applies plugin changes only on startup'],
+    ['package-moved', 'Package path or installation override changed'],
+    ['host-module', 'Changed a module already loaded by the Host'],
+    ['unmanaged-plugin', 'Plugin runs outside Loader management'],
+    ['module-comparison', 'Loaded modules could not be verified against disk'],
+  ] as const
+  for (const [reason, text] of reasons) assert.equal(restartReasonText(reason), text)
+  assert.equal(restartReasonText('future-reason'), 'future-reason')
+
+  const summary = changeSummary(change({
+    stage: 'install',
+    application: 'restart-required',
+    restartReason: 'host-module',
+    packageResult: {
+      exitCode: 1,
+      output: '',
+      truncated: false,
+      logPath: '/tmp/log',
+      kind: 'network',
+      timedOut: true,
+      unmet: 'unexpected-package',
+    },
+  }))
+  assert.match(summary, /restart required \(Changed a module already loaded by the Host\) — restart DSH to apply/u)
+  assert.match(summary, /unmet requirement: unexpected-package/u)
+  assert.match(changeSummary(change({ application: 'restart-required' })), /restart required — restart DSH to apply/u)
+})
 
 interface FakeState {
   snapshotCalls: number

@@ -30,12 +30,22 @@
 import type { HumanSkillCatalog } from '../domain/catalog/skill.ts'
 import type { OperationResult, WriteOutcome } from './write-outcome.ts'
 
+/** Semantic emphasis of one provider-authored model badge. */
+export type ModelBadgeTone = 'neutral' | 'info' | 'success' | 'warning'
+
+/** One detached model badge: provider-authored display text plus its tone. */
+export interface ModelDirectoryBadgeDto {
+  readonly text: string
+  readonly tone: ModelBadgeTone
+}
+
 /** One model row of the Host-generation model directory (mirrors the official
  * `ModelCatalogModel`). */
 export interface ModelDirectoryModelDto {
   readonly id: string
   readonly name: string
   readonly description?: string
+  readonly badge?: ModelDirectoryBadgeDto
   readonly reasoning?: {
     readonly efforts: readonly { readonly id: string; readonly name: string; readonly description?: string }[]
     readonly defaultEffort?: string

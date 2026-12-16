@@ -19,6 +19,7 @@ import {
   mcpServerStatusText,
 } from '../../src/tui/panels/mcp-servers-page.ts'
 import type { McpServersController, McpServersSnapshot } from '../../src/app/command/mcp-servers.ts'
+import type { McpServerAuthorizationView } from '../../src/runtime/mcp-server-port.ts'
 
 /** A presentation-only controller stub: it records the intents the page emits. */
 class StubController {
@@ -117,6 +118,14 @@ class StubController {
 
 function connected(name: string, toolCount = 2): McpServersSnapshot['rows'][number] {
   return { name, configured: true, status: { state: 'connected', toolCount, connectedAt: 1 }, source: 'Configured' }
+}
+
+function oauthAttempt(overrides: Partial<McpServerAuthorizationView> = {}): McpServerAuthorizationView {
+  return {
+    id: 'attempt-1' as McpServerAuthorizationView['id'],
+    phase: 'waiting-browser',
+    ...overrides,
+  }
 }
 
 function snapshot(overrides: Partial<McpServersSnapshot> = {}): McpServersSnapshot {
@@ -242,6 +251,105 @@ test('the wide frame paints the list and the selected detail, one marker and no 
   assert.equal(lines.filter(line => line.startsWith('> ')).length, 1, 'ONE selected-row marker')
   for (const line of lines) assert.ok(visibleWidth(line) <= 120)
   assert.equal(lines.length, 20, 'the page fills its exact grant')
+})
+
+test('the Detail explains a waiting authorization grant and its browser attempt', () => {
+  const reasons = [
+    ['missing', 'No saved OAuth grant'],
+    ['expired', 'OAuth grant expired'],
+    ['binding', 'Server or OAuth client changed'],
+    ['rejected', 'OAuth token rejected'],
+    ['scope', 'Additional OAuth scope required'],
+  ] as const
+  for (const [reason, text] of reasons) {
+    const { page } = makePage(snapshot({
+      rows: [{
+        name: 'oauth',
+        configured: true,
+        status: { state: 'waiting-authorization', reason, lastError: 'OAuth grant missing' },
+        source: 'Configured',
+      }],
+      selectedName: 'oauth',
+    }))
+    const frame = render(page, 120, 20).join('\n')
+    assert.match(frame, /State: Waiting authorization/u)
+    assert.match(frame, new RegExp(`Authorization: ${text}`, 'u'))
+    assert.match(frame, /Last error: OAuth grant missing/u)
+  }
+
+  const { page } = makePage(snapshot({
+    rows: [{
+      name: 'oauth',
+      configured: true,
+      status: { state: 'waiting-authorization', reason: 'missing', lastError: 'OAuth grant missing' },
+      authorization: oauthAttempt({ authorizationUrl: 'https://auth.example.com/authorize?client_id=abc' }),
+      source: 'Configured',
+    }],
+    selectedName: 'oauth',
+  }))
+  const lines = render(page, 120, 20)
+  const frame = lines.join('\n')
+  assert.match(frame, /OAuth: Waiting for browser authorization/u)
+  assert.match(frame, /Auth URL: https:\/\/auth\.example\.com\/authorize\?client_id=abc/u)
+  for (const line of lines) assert.ok(visibleWidth(line) <= 120)
+
+  for (const [columns, rows] of [[200, 50], [120, 40], [80, 24], [44, 20]] as const) {
+    const { page } = makePage(snapshot({
+      rows: [{
+        name: 'oauth',
+        configured: true,
+        status: { state: 'waiting-authorization', reason: 'missing', lastError: 'OAuth grant missing' },
+        authorization: oauthAttempt({ authorizationUrl: 'https://auth.example.com/authorize?client_id=abc' }),
+        source: 'Configured',
+      }],
+      selectedName: 'oauth',
+    }))
+    render(page, columns, rows)
+    if (columns < 108) page.handleInput('\r')
+    const sized = render(page, columns, rows)
+    const sizedFrame = sized.join('\n')
+    assert.match(sizedFrame, /OAuth: Waiting for browser authorization/u, `${columns}x${rows} shows the attempt phase`)
+    assert.match(sizedFrame, /Auth URL:/u, `${columns}x${rows} keeps the authorization URL row`)
+    assert.match(sizedFrame, /Last error: OAuth grant missing/u, `${columns}x${rows} keeps the status error`)
+    for (const line of sized) assert.ok(visibleWidth(line) <= columns, `${columns}x${rows} exceeds the frame: ${line}`)
+  }
+})
+
+test('the Detail names a failed authorization and title-cases the remaining OAuth phases', () => {
+  const status = { state: 'waiting-authorization' as const, reason: 'rejected' as const, lastError: 'grant rejected' }
+  const { page: failedPage } = makePage(snapshot({
+    rows: [{
+      name: 'oauth',
+      configured: true,
+      status,
+      authorization: oauthAttempt({ phase: 'failed', lastError: 'token exchange failed' }),
+      source: 'Configured',
+    }],
+    selectedName: 'oauth',
+  }))
+  const failedFrame = render(failedPage, 120, 20).join('\n')
+  assert.match(failedFrame, /OAuth: Authorization failed/u)
+  assert.match(failedFrame, /Error: token exchange failed/u)
+
+  for (const [phase, label] of [
+    ['starting', 'Starting'],
+    ['exchanging', 'Exchanging'],
+    ['committing', 'Committing'],
+    ['authorized', 'Authorized'],
+    ['cancelled', 'Cancelled'],
+  ] as const) {
+    const { page } = makePage(snapshot({
+      rows: [{
+        name: 'oauth',
+        configured: true,
+        status,
+        authorization: oauthAttempt({ phase }),
+        source: 'Configured',
+      }],
+      selectedName: 'oauth',
+    }))
+    assert.match(render(page, 120, 20).join('\n'), new RegExp(`OAuth: ${label}`, 'u'))
+  }
 })
 
 test('the 44-wide frame keeps the selected row, its status and a complete Esc at 8 and at the real 5-line child grant', () => {

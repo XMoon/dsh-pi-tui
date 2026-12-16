@@ -19,6 +19,7 @@ import {
   type McpServersSnapshot,
 } from '../../src/app/command/mcp-servers.ts'
 import type {
+  McpServerAuthorizationView,
   McpServerPort,
   McpServerProbeOutcome,
   McpServerRestartOutcome,
@@ -190,6 +191,26 @@ function probeOutcome(generation: object): McpServerProbeOutcome {
 function snapshot(h: Harness): McpServersSnapshot {
   return h.controller.snapshot()
 }
+
+test('the snapshot forwards a waiting-authorization status and its OAuth attempt', async () => {
+  const h = harness()
+  h.sources.value = { kind: 'ready', configuredNames: ['oauth'], generation: GENERATION_1 }
+  const authorization: McpServerAuthorizationView = {
+    id: 'attempt-1' as McpServerAuthorizationView['id'],
+    phase: 'waiting-browser',
+    authorizationUrl: 'https://auth.example.com/authorize?client_id=abc',
+  }
+  h.port.roster([{
+    name: 'oauth',
+    configured: true,
+    status: { state: 'waiting-authorization', reason: 'missing', lastError: 'OAuth grant missing' },
+    authorization,
+  }], GENERATION_1)
+  await h.flush()
+  const row = snapshot(h).rows[0]
+  assert.deepEqual(row?.status, { state: 'waiting-authorization', reason: 'missing', lastError: 'OAuth grant missing' })
+  assert.deepEqual(row?.authorization, authorization)
+})
 
 test('a probe that settles after a generation change is discarded AND ends its operation', async () => {
   const h = harness()

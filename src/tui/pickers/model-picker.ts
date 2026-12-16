@@ -44,7 +44,7 @@ import {
   type TuiMouseEventResult,
 } from '@xmoon76/pi-tui'
 import type { OwnedTaskOptions } from '../../runtime/process/tasks.ts'
-import type { ModelSelectionDto } from '../../runtime/catalog-port.ts'
+import type { ModelDirectoryBadgeDto, ModelSelectionDto } from '../../runtime/catalog-port.ts'
 import type { TeamModeSnapshot } from '../../runtime/team-mode-port.ts'
 import { SearchablePicker, joinBadgeParts, type SearchablePickerBadgePart, type SearchablePickerItem } from './searchable-picker.ts'
 import type { TeamDisableConfirmationRequest } from './team-disable-confirmation.ts'
@@ -83,6 +83,17 @@ export type {
   ModelPickerTeamAttempt,
   ModelPickerTeamControl,
 } from '../../app/command/model-presentation.ts'
+
+/** Paint one provider-authored model badge without brackets, in its semantic tone. */
+function paintModelBadge(badge: ModelDirectoryBadgeDto): string {
+  const text = sanitizedPhysicalLine(badge.text)
+  switch (badge.tone) {
+    case 'neutral': return color.textDim(text)
+    case 'info': return color.primary(text)
+    case 'success': return color.success(text)
+    case 'warning': return color.warning(text)
+  }
+}
 
 /** The picker's dependencies: the command layer's write/lifecycle seams. The
  *  directory arrives later through {@link ModelPicker.setDirectory}. */
@@ -445,12 +456,13 @@ export class ModelPicker implements Component, RowBudgetAware, Focusable {
     return items
   }
 
-  /** The factual state chips (`current`/`default`) only: effort lives in the
-   *  strip below the list, never on the model row. */
+  /** The factual state chips (`current`/`default`) and the provider badge only:
+   *  effort lives in the strip below the list, never on the model row. */
   private modelBadgePartsOf(row: ModelPickerModelRow): SearchablePickerBadgePart[] | undefined {
     const parts: SearchablePickerBadgePart[] = []
     if (row.isCurrent) parts.push({ kind: 'chip', text: color.textMuted('[current]') })
     if (row.isDefault) parts.push({ kind: 'chip', text: color.textMuted('[default]') })
+    if (row.badge !== undefined) parts.push({ kind: 'text', text: paintModelBadge(row.badge) })
     return parts.length === 0 ? undefined : parts
   }
 

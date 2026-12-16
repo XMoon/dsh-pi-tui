@@ -1139,13 +1139,25 @@ export function buildPluginManagerModel(
   })
 }
 
+/** Human text for one official change restart reason. */
+export function restartReasonText(reason: string): string {
+  switch (reason) {
+    case 'no-hmr': return 'Profile applies plugin changes only on startup'
+    case 'package-moved': return 'Package path or installation override changed'
+    case 'host-module': return 'Changed a module already loaded by the Host'
+    case 'unmanaged-plugin': return 'Plugin runs outside Loader management'
+    case 'module-comparison': return 'Loaded modules could not be verified against disk'
+    default: return reason
+  }
+}
+
 /** Human text for one completed mutation, including restart/override facts. */
 export function changeSummary(change: PluginChangeFact): string {
   const parts: string[] = [`${change.stage} ${change.application}`]
   if (change.bundle !== undefined) parts.push(`bundle ${change.bundle}`)
   if (change.version !== undefined) parts.push(`version ${change.version}`)
   if (change.application === 'restart-required') {
-    parts.push(`restart required${change.restartReason === undefined ? '' : ` (${change.restartReason})`}`)
+    parts.push(`restart required${change.restartReason === undefined ? '' : ` (${restartReasonText(change.restartReason)})`} — restart DSH to apply`)
   }
   if (change.application === 'overridden') parts.push('a higher-priority override still wins')
   if (change.pendingBuilds !== undefined && change.pendingBuilds.length > 0) {
@@ -1153,6 +1165,7 @@ export function changeSummary(change: PluginChangeFact): string {
   }
   if (change.packageResult?.kind !== undefined) parts.push(`package failure: ${change.packageResult.kind}`)
   if (change.packageResult?.timedOut === true) parts.push('package run timed out')
+  if (change.packageResult?.unmet !== undefined) parts.push(`unmet requirement: ${change.packageResult.unmet}`)
   for (const entry of change.packageResult?.incompatible ?? []) parts.push(incompatibleText(entry))
   if (change.failedAt !== undefined) parts.push(`failed at ${change.failedAt}`)
   if (change.error !== undefined) parts.push(errorText(change.error))

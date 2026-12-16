@@ -36,7 +36,7 @@
  * @module @xmoon76/dsh-pi-tui/runtime/mcp-server-port
  */
 
-import type { McpManagedServerStatus } from '@deepseek-ai/dsh-mcp-manager/types'
+import type { McpManagedServerStatus, McpManagedServerView } from '@deepseek-ai/dsh-mcp-manager/types'
 
 /**
  * Opaque, process-local identity of one Host MCP-manager generation. Direct
@@ -46,6 +46,9 @@ import type { McpManagedServerStatus } from '@deepseek-ai/dsh-mcp-manager/types'
  */
 export type McpServerGeneration = object
 
+/** The official OAuth attempt progress attached to an OAuth MCP server view. */
+export type McpServerAuthorizationView = NonNullable<McpManagedServerView['authorization']>
+
 /** One managed server project as a management surface lists it. */
 export interface McpServerView {
   /** The configured `servers` key or plugin-registered name. */
@@ -54,6 +57,8 @@ export interface McpServerView {
   readonly configured: boolean
   /** The official runtime status, detached from the Host value. */
   readonly status: McpManagedServerStatus
+  /** The latest explicit authorization attempt for an OAuth entry, when present. */
+  readonly authorization?: McpServerAuthorizationView
 }
 
 /** One authoritative roster read, bound to the generation that produced it. */
@@ -206,6 +211,16 @@ export function detachMcpServerStatus(value: unknown): McpManagedServerStatus | 
       return typeof value.lastError === 'string'
         ? Object.freeze({ state: 'waiting-credentials' as const, lastError: value.lastError })
         : undefined
+    case 'waiting-authorization': {
+      const reason = value.reason
+      if (
+        (reason === 'missing' || reason === 'expired' || reason === 'binding' || reason === 'rejected' || reason === 'scope')
+        && typeof value.lastError === 'string'
+      ) {
+        return Object.freeze({ state: 'waiting-authorization' as const, reason, lastError: value.lastError })
+      }
+      return undefined
+    }
     case 'connecting':
       return isFiniteNumber(value.attempt) && value.attempt >= 0
         ? Object.freeze({ state: 'connecting' as const, attempt: value.attempt })
@@ -253,6 +268,31 @@ export function detachMcpServerStatus(value: unknown): McpManagedServerStatus | 
   }
 }
 
+/** Detach one official OAuth attempt view; `undefined` = invalid wire value. */
+function detachOAuthAttempt(value: unknown): McpServerAuthorizationView | undefined {
+  if (!isRecord(value) || typeof value.id !== 'string') return undefined
+  const { phase } = value
+  if (
+    phase !== 'starting'
+    && phase !== 'waiting-browser'
+    && phase !== 'exchanging'
+    && phase !== 'committing'
+    && phase !== 'authorized'
+    && phase !== 'cancelled'
+    && phase !== 'failed'
+  ) {
+    return undefined
+  }
+  if (value.authorizationUrl !== undefined && typeof value.authorizationUrl !== 'string') return undefined
+  if (value.lastError !== undefined && typeof value.lastError !== 'string') return undefined
+  return Object.freeze({
+    id: value.id as McpServerAuthorizationView['id'],
+    phase,
+    ...value.authorizationUrl === undefined ? {} : { authorizationUrl: value.authorizationUrl },
+    ...value.lastError === undefined ? {} : { lastError: value.lastError },
+  })
+}
+
 /** Detach one official `McpManagedServerView`; `undefined` = invalid wire value. */
 export function detachMcpServerView(value: unknown): McpServerView | undefined {
   if (!isRecord(value)) return undefined
@@ -260,7 +300,14 @@ export function detachMcpServerView(value: unknown): McpServerView | undefined {
   if (typeof name !== 'string' || typeof configured !== 'boolean') return undefined
   const status = detachMcpServerStatus(value.status)
   if (status === undefined) return undefined
-  return Object.freeze({ name, configured, status })
+  const authorization = value.authorization === undefined ? undefined : detachOAuthAttempt(value.authorization)
+  if (value.authorization !== undefined && authorization === undefined) return undefined
+  return Object.freeze({
+    name,
+    configured,
+    status,
+    ...authorization === undefined ? {} : { authorization },
+  })
 }
 
 /**

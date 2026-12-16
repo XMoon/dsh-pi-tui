@@ -491,6 +491,77 @@ test('a failed install reopens with the same request id and New install is expli
   page.dispose()
 })
 
+test('an install result explains the restart reason and keeps the fallback when none is reported', async () => {
+  const cases = [
+    [
+      change({ application: 'restart-required', restartReason: 'host-module' }),
+      /Restart required — Changed a module already loaded by the Host\. Restart DSH to apply\./u,
+    ],
+    [
+      change({ application: 'restart-required' }),
+      /Restart required — the change is not active until DSH restarts\./u,
+    ],
+  ] as const
+  for (const [outcome, expected] of cases) {
+    const { controller, gate } = harness()
+    controller.beginManualInstall()
+    controller.inspect('pkg', null)
+    await flushInstallEvents()
+    controller.confirmInstall()
+    await flushInstallEvents()
+    gate.resolve(outcome)
+    await flushInstallEvents()
+    const page = installPage(controller)
+    page.handleInput('i')
+    const frame = renderAt(page, 120, 40).join('\n')
+    assert.match(frame, expected)
+    page.dispose()
+  }
+})
+
+test('install results reveal the full log path only when output was truncated or the install failed', async () => {
+  const logPath = '/tmp/dsh-profile/logs/pnpm-install-123.log'
+  const cases = [
+    {
+      outcome: change({
+        application: 'restart-required',
+        packageResult: { exitCode: 1, output: 'line\ntail', truncated: true, logPath },
+      }),
+      shown: true,
+    },
+    {
+      outcome: change({
+        application: 'failed',
+        packageResult: { exitCode: 1, output: '', truncated: false, logPath, kind: 'network' },
+      }),
+      shown: true,
+    },
+    {
+      outcome: change({
+        application: 'applied',
+        packageResult: { exitCode: 0, output: 'ok', truncated: false, logPath },
+      }),
+      shown: false,
+    },
+  ]
+  for (const { outcome, shown } of cases) {
+    const { controller, gate } = harness()
+    controller.beginManualInstall()
+    controller.inspect('pkg', null)
+    await flushInstallEvents()
+    controller.confirmInstall()
+    await flushInstallEvents()
+    gate.resolve(outcome)
+    await flushInstallEvents()
+    const page = installPage(controller)
+    page.handleInput('i')
+    const frame = renderAt(page, 120, 40).join('\n')
+    if (shown) assert.ok(frame.includes(`Full log: ${logPath}`), `the complete log path must be shown:\n${frame}`)
+    else assert.doesNotMatch(frame, /Full log:/u)
+    page.dispose()
+  }
+})
+
 test('a recently completed install also reopens without a new request', async () => {
   const { controller, installCalls, gate } = harness()
   controller.beginManualInstall()

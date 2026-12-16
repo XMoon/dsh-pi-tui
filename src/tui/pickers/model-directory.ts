@@ -1,5 +1,5 @@
 /** Pure directory/effort presentation shared by the PiTui and TSP model pickers. */
-import type { ModelDirectoryDto } from '../../runtime/catalog-port.ts'
+import type { ModelDirectoryBadgeDto, ModelDirectoryDto } from '../../runtime/catalog-port.ts'
 
 /** The loaded/effective selection the picker highlights and badges. */
 export interface ModelPickerCurrent {
@@ -17,6 +17,7 @@ export interface ModelPickerModelRow {
   readonly providerName: string
   readonly modelId: string
   readonly modelName: string
+  readonly badge?: ModelDirectoryBadgeDto
   readonly efforts: readonly { readonly id: string; readonly name: string }[]
   readonly defaultEffort?: string
   readonly isCurrent: boolean
@@ -77,6 +78,7 @@ export function projectModelDirectory(
         providerName: group.name,
         modelId: model.id,
         modelName: model.name,
+        ...(model.badge === undefined ? {} : { badge: model.badge }),
         efforts: model.reasoning?.efforts ?? [],
         ...(model.reasoning?.defaultEffort === undefined
           ? {}

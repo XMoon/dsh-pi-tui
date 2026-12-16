@@ -78,6 +78,11 @@ const TOOL_VARIANTS: Record<string, ToolVariant> = {
   cordis_run: 'others',
   cordis_stop: 'others',
   cordis_undefine: 'others',
+  job_output: 'read',
+  job_list: 'read',
+  job_kill: 'others',
+  list_subagent_models: 'read',
+  cordis_inspect: 'read',
 }
 
 /** Tool-owned titles that refine a generic row variant without replacing it. */
@@ -153,6 +158,11 @@ const TUI_TOOL_TITLES: Record<string, string> = {
   document_convert: 'Convert document',
   document_recalculate: 'Recalculate document',
   session_send_message: 'Send session message',
+  job_output: 'Job output',
+  job_list: 'List jobs',
+  job_kill: 'Stop job',
+  list_subagent_models: 'List subagent models',
+  cordis_inspect: 'Inspect',
 }
 
 /** The goal tool family (all three share the `{"goal":…}` result shape). */
