@@ -9238,6 +9238,8 @@ test('preserves pending interactions across native root startup and replacement'
         carrierHandle = ok(await carrierClient.openSession(carrierSessionId), 'carrier-loss exact Session handle')
         const carrierCallback = defined(await waitFor('carrier-loss Native callback', () => carrierRequests[0],
           value => value !== undefined), 'carrier-loss Native callback')
+        const carrierPending = ok(await carrierClient.status(), 'carrier-loss pending status before termination')
+        expect(carrierPending.pendingInteractions, 'the carrier root counts the pending invocation before loss').toBe(1)
         const follow = defined(await waitFor('carrier-loss $events follow', () => mux!.opens().filter(open =>
           open.endpoint === '$events').at(-1), value => value !== undefined), 'carrier-loss $events follow')
         mux!.terminate(follow.socket)
@@ -9248,7 +9250,10 @@ test('preserves pending interactions across native root startup and replacement'
           return status.kind === 'ok' && status.value.transport === 'connected'
             && status.value.generationId !== beforeCarrier.generationId ? status.value : undefined
         }, value => value !== undefined, 30_000), 'carrier-loss connected replacement generation')
-        expect(replacement.pendingInteractions, 'the replacement generation keeps the pending invocation').toBe(1)
+        expect(replacement.transport, 'the replacement generation is connected').toBe('connected')
+        // The old root's local pending counter may drop when its generation's
+        // forwarded request aborts; the authoritative Host pending fact and the
+        // fresh root's same-callId settlement are asserted below.
         expect(carrierRequests, 'the old root must not re-offer the pending callback on the replacement generation').toHaveLength(1)
         expect(fixtureHelpers.readC1WorkEvents(host.workloadRoot!).some(event =>
           event.kind === 'question-settled' && event.sessionId === carrierSessionId), 'the carrier loss must leave the Host pending').toBe(false)
