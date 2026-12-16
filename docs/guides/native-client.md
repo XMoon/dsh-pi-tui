@@ -572,7 +572,7 @@ answers still require their official keyed continued state.
   installation-owned profile normalization. Native attach does not initialize
   a profile, install dependencies, edit user configuration, credentials, plugin
   selection or Sessions, and does not alter the TUI's profile-loading path.
-- `selectModel` uses official rc.5 Session selection. Its best-effort default
+- `selectModel` uses official Session selection. Its best-effort default
   model save is an accepted intrinsic side effect; API success means the Session
   selection was accepted, not that the global default save succeeded. PiTUI does
   not add a no-save option, restore the old default or perform unrelated global
