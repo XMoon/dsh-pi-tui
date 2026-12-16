@@ -65,6 +65,7 @@ export function mcpServerStatusText(status: McpManagedServerStatus): string {
     case 'disabled': return 'Disabled'
     case 'closed': return 'Closed'
     case 'waiting-credentials': return 'Waiting credentials'
+    case 'waiting-authorization': return 'Waiting authorization'
     case 'connecting': return 'Connecting'
     case 'connected': return 'Connected'
     case 'reconnecting': return 'Reconnecting'
@@ -85,7 +86,8 @@ function statusInk(status: McpManagedServerStatus, text: string): string {
     case 'connected': return color.text(text)
     case 'connecting':
     case 'reconnecting':
-    case 'waiting-credentials': return color.warning(text)
+    case 'waiting-credentials':
+    case 'waiting-authorization': return color.warning(text)
     case 'disabled':
     case 'closed': return color.textDim(text)
     case 'failed':

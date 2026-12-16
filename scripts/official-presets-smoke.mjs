@@ -4,7 +4,7 @@
  * consumer bridge. Source Mode installs the supplied pinned source pack; npm
  * Mode installs the exact DSH version declared by this checkout's package.json.
  * The gate then installs the candidate dsh-pi-tui package and durable-header
- * probe, and exercises standard/ptc/minimal/cordis through real Agent/Session
+ * probe, and exercises standard/chat/ptc/minimal/cordis through real Agent/Session
  * creation in tmux.
  *
  * This entry also owns every official-preset assertion: the preset catalog and
@@ -68,8 +68,9 @@ import {
   validateDshSourceConfig,
 } from './lib/dsh-distribution.mjs'
 import { installCacheEnvironment, prepareInstallCache } from './lib/test-install-cache.mjs'
+import { currentPtyScriptArgv } from './lib/pty-script.mjs'
 
-const OFFICIAL_PRESET_IDS = ['standard', 'ptc', 'minimal', 'cordis']
+const OFFICIAL_PRESET_IDS = ['standard', 'chat', 'ptc', 'minimal', 'cordis']
 const STANDARD_PROMPT = 'official standard prompt'
 
 function commandOutput(result) {
@@ -572,9 +573,10 @@ export async function smokeOfficialPresetMounts(
     }
     try {
       rmSync(env.DSH_SMOKE_HEADER_EVIDENCE, { force: true })
+      const plan = currentPtyScriptArgv(shellQuote(launcher), { output: tuiLog })
       const started = tmux.tmux([
         'new-session', '-d', '-s', session, '-x', '80', '-y', '24',
-        `script -qefc ${shellQuote(launcher)} ${shellQuote(tuiLog)}`,
+        [plan.program, ...plan.args].map(shellQuote).join(' '),
       ])
       if (started.status !== 0) {
         fail('COMPAT_BOOT_FAILURE', `official preset ${presetId} could not start:\n${resultText(started)}`)
@@ -701,12 +703,12 @@ export async function smokeOfficialPresetMounts(
       }
       await clearComposerDraft('completion-positive-control')
 
-      // Minimal's zero-match result is an async popup close, not a distinct
+      // Minimal and Chat's zero-match result is an async popup close, not a distinct
       // paint receipt. Prove absence from the settled full catalog in this
       // SAME composer, then type /goal without executing it. The empty
       // prefix returns every command; exact goal, if registered, must occur
       // in that catalog and match its own name. No empty-frame timing guess.
-      const shouldHaveGoal = presetId !== 'minimal'
+      const shouldHaveGoal = presetId !== 'minimal' && presetId !== 'chat'
       let settledCatalog
       if (!shouldHaveGoal) {
         await typeComposerDraft('/', 'catalog-negative-control')

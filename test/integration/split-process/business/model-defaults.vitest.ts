@@ -4,7 +4,7 @@
  * reconciliation, and cold-Host first-request fallback.
  *
  * Evidence is the real packed `/model` surface, official Host Config save and
- * `session.modelCatalog()` readback, the qualified post-dispatch ACK-loss
+ * `models.catalog()` readback, the qualified post-dispatch ACK-loss
  * transport hook, and the first actual durable `request/header` on a cold Host
  * over the SAME isolated Profile.
  */

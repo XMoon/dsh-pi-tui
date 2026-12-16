@@ -56,7 +56,7 @@ function fixture(t: TestContext): Fixture {
       home,
       cwd,
       installAnchor,
-      overlays: [],
+      overlayPaths: [],
       telemetryDisabledEnv: undefined,
     },
   }
@@ -173,8 +173,8 @@ test('launch forms the command cannot express fail closed', t => {
   const f = fixture(t)
   const inherited = launchFrom({ OSC7577_TOKEN: { value: TOKEN, source: 'process' } })
   assert.equal(directProgramResumeCapability(directInput(f, inherited, { presetId: 'standard' })), undefined)
-  assert.equal(directProgramResumeCapability(directInput(f, inherited, {
-    profileContext: { ...f.profileContext, overlays: [{}] },
+  assert.equal(daemonProgramResumeCapability(directInput(f, inherited, {
+    profileContext: { ...f.profileContext, overlayPaths: [join(f.root, 'user.patch.yml')] },
   })), undefined)
   assert.equal(directProgramResumeCapability(directInput(f, inherited, {
     profileContext: { ...f.profileContext, telemetryDisabledEnv: '1' },

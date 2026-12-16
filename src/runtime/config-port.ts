@@ -654,8 +654,7 @@ export interface SubagentModelSelection {
   readonly allowedModels: readonly SubagentAllowedModelRoute[]
 }
 
-/** Official next-top-level-Session model-selection preference. Existing
- * Sessions keep their sampled policy. */
+/** Official live Host model-selection preference, consulted on each delegation. */
 export interface SubagentModelSelectionConfig {
   read(): SectionRead<SubagentModelSelection>
   /** Direct already reads the Host; Remote refreshes the existing shared mirror. */
@@ -1000,6 +999,12 @@ export interface VisualToolsConfig {
    *  decision is a refusal, never a silent write to the new authority. A stale
    *  revision is the official conflict. */
   setEnabled(enabled: boolean, expectedRevision: number, generation: object): Promise<SectionMutationOutcome>
+}
+
+/** The official built-in Computer Use enabled field, not provider readiness. */
+export interface ComputerUseConfig {
+  readFresh(): Promise<{ readonly enabled: boolean; readonly revision: number; readonly generation: object } | undefined>
+  setEnabled(enabled: boolean, decision: { readonly revision: number; readonly generation: object }, stillCurrent: () => boolean): Promise<SectionMutationOutcome>
 }
 
 /**
@@ -1431,6 +1436,7 @@ export interface ConfigPort {
   readonly web: WebProviderConfig
   /** The profile-wide built-in visual tools (Chart + SVG) availability switch. */
   readonly visualTools: VisualToolsConfig
+  readonly computerUse: ComputerUseConfig
   /** The profile-owned Web startup preference for the NEXT Split Host launch. */
   readonly webStartupPreference: WebStartupPreferenceConfig
   /** The profile-owned ACP startup preference for the NEXT Split Host launch. */

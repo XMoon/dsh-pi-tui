@@ -119,7 +119,6 @@ const OFFICIAL_BASE = new Set(OFFICIAL_BASE_BUNDLE_IDS)
  * added here.
  */
 export const LEGACY_EXPERIMENTAL_BUNDLE_IDS: readonly string[] = Object.freeze([
-  '@deepseek-ai/dsh-experimental-terminal-bundle',
   '@deepseek-ai/dsh-subagent-codex',
   '@deepseek-ai/dsh-subagent-claude-code',
 ])

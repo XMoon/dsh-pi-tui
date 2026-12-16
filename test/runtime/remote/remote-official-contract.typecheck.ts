@@ -79,10 +79,11 @@ function officialWorkspaceNamespace(remote: ClientRemote): RemoteWorkspaceNamesp
 
 function officialModelCatalog(
   session: ClientRemote['session'],
+  models: ClientRemote['models'],
   sessions: ISessions,
   generation: ConnectionGenerationState,
 ): RemoteModelCatalog {
-  return new RemoteModelCatalog(session, sessions, generation)
+  return new RemoteModelCatalog(session, models, sessions, generation)
 }
 
 function officialPresetCatalog(

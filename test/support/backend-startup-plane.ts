@@ -34,7 +34,7 @@ export async function mountBackendStartupPlane(ctx: Context, root: string, backe
   writeFileSync(patchPath, '[]\n')
   ctx.provide('profileContext', {
     name: 'backend-startup-profile', dir: profileDir, patchPath, installAnchor: anchor,
-    cwd: root, home: root, startedBundles: [], overlays: [], telemetryDisabledEnv: undefined,
+    cwd: root, home: root, startedBundles: [], overlayPaths: [], telemetryDisabledEnv: undefined,
   } as never)
   // Headless Host fixture: parse a control command, not a public TTY launch.
   // The actual cold-launch provenance is provided by the runner fixture.

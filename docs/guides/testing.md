@@ -174,9 +174,11 @@ A new ordinary test must be found by the owning native Vitest project in
 `vitest.config.ts`. A project that matches nothing FAILS CLOSED — it can never report green while discovering
 nothing.
 
-Before adding an expensive test, check:
+Before adding or running an expensive test, check:
 
-- the setup cost and whether it runs repeatedly;
+- the setup cost, existing qualified inputs and whether setup runs repeatedly;
+- the [development resource-reuse procedure](./development.md#worktrees-and-isolation)
+  and any valid evidence from unchanged inputs;
 - whether a lower-level test could cover most of the edge cases;
 - whether the test is isolated (its own temp root, its own ports, no
   shared state).
@@ -434,29 +436,30 @@ SHA256, the exact DSH pin, the command, and the PASS/FAIL with the case a
 failure reached. Synthetic manifest-only tarballs are input-preflight
 fixtures; they never qualify a pairing.
 
-`mise exec -- pnpm smoke:macos-cua -- <candidate.tgz>` is an explicitly selected,
-operator-assisted macOS native qualification for the official Computer use
-bundle. It installs the candidate into ONE isolated `pi-tui` profile, starts
-the real TUI in a private tmux server, and drives the MAC-09 matrix: the real
-Plugin Manager selection, the PTC `cua` tool, macOS Accessibility and Screen
-Recording on the official `DSH Computer Use.app`, the application-consent
-Question, the official Host Attachment Store screenshot and Client image row,
-one bounded TextEdit input, per-Session consent, the Split Client
-disconnect/reconnect path and bundle withdrawal. The operator supplies an
-image-capable model route patch and matching credentials through
-`MACOS_CUA_PROFILE_PATCH` and `MACOS_CUA_CREDENTIALS`; the lane copies both
-into the disposable DSH home with `0600`, never prints them and never grants a
-macOS permission itself. The operator grants the TCC permissions to the exact
-helper path the lane prints and answers each consent Question in the real
-TUI. A missing native prerequisite reports `MACOS_CUA: NOT_VERIFIED` and exits
-non-zero; unrun cases stay `NOT_VERIFIED`. The private JSON report (candidate
-and runtime identities, anonymized Session/tool/Question/attachment digests,
-image dimensions and cleanup facts, never screenshot bytes or credentials) is
-written `0600` under `MACOS_CUA_EVIDENCE_DIR` or a fresh private directory.
-The lane is never part of `mise run test`, `pack:release`, the packed Split
-qualification or a
-Linux CI lane. Its L0 input/opt-in guard is
-`test/tooling/macos-cua-parity.vitest.mjs`.
+`mise exec -- pnpm test:split:process:cua` selects only the macOS-only, opt-in
+`split-process-cua` Vitest project (`test/integration/split-process/cua/**/*.vitest.ts`).
+It uses the same Process Supervisor, private candidate install, shared pnpm
+cache and real Host/Client PTY fixture as the Process projects, and drives the
+MAC-09 matrix against the official Computer Use provider: the real built-in
+Computer Use settings, the PTC `cua` tool and standalone `cua_run_code`, macOS
+Accessibility and Screen Recording on the official `DSH Computer Use.app`, the
+application-consent Question, the official Host Attachment Store screenshot
+and Client image row, one bounded TextEdit input, per-Session consent, the
+Client disconnect/resume path and provider withdrawal. The operator supplies
+an image-capable model route patch and matching credentials through
+`MACOS_CUA_PROFILE_PATCH` and `MACOS_CUA_CREDENTIALS`; the Supervisor validates
+both files and writes them `0600` into the disposable profile/DSH home without
+printing them. The operator must grant both TCC permissions to the official
+helper application before running; the project verifies the signed helper and
+the live official capability result, and fails closed without granting
+permissions itself. A missing TCC grant is recorded as `NOT_VERIFIED` and
+fails the test; a missing or invalid operator input is refused before any
+Scene starts. The private JSON report (candidate and runtime identities,
+anonymized Session/tool/Question/attachment digests, image dimensions and
+cleanup facts, never screenshot bytes or credentials) is written `0600` under
+`MACOS_CUA_EVIDENCE_DIR` when set. The project is never part of `mise run test`,
+`pack:release`, the packed Split qualification or a Linux CI lane. Its L0
+opt-in guard is `test/tooling/macos-cua-parity.vitest.mjs`.
 
 ### Split-process Vitest E2E
 
@@ -521,7 +524,26 @@ the default business project.
 scene. It uses the same private candidate and run-root inputs, requires the
 externally provisioned Playwright/Chromium installation selected by
 `SPLIT_PROCESS_PLAYWRIGHT_ROOT` and `SPLIT_PROCESS_PLAYWRIGHT_BROWSERS`, and
-fails rather than skipping or downloading when that tool is absent. The
+fails rather than skipping or downloading when that tool is absent. For local
+runs, first locate an existing Playwright installation and its matching
+Chromium cache. The CI installation step prepares an ephemeral runner; it is
+not a requirement to reinstall either input locally. Point the two variables
+at the existing absolute paths. For example, use the existing macOS default
+cache at `$HOME/Library/Caches/ms-playwright` or Linux default cache at
+`$HOME/.cache/ms-playwright` (or the configured `PLAYWRIGHT_BROWSERS_PATH`).
+The root must resolve the Playwright package; the browser directory must
+contain its matching Chromium revision. Validate those exact inputs without
+launching a browser or contacting the network:
+
+```sh
+export SPLIT_PROCESS_PLAYWRIGHT_ROOT=/absolute/existing/playwright-install
+export SPLIT_PROCESS_PLAYWRIGHT_BROWSERS=/absolute/existing/browser-cache
+mise exec -- node --input-type=module -e 'import { assertBrowserInput } from "./test/support/split-process-browser.mjs"; assertBrowserInput()'
+```
+
+Only provision an actually missing or incompatible tool after this check.
+Keep the browser cache outside disposable Scene roots; the Supervisor still
+owns the isolated browser process, Context and cleanup. The
 `process-worker-kill` probe windows `account-browser-launch-pending` and
 `account-browser-request-active` exercise the Supervisor-owned browser through
 the same external probe entry point; ordinary business scenes do not require a
@@ -617,9 +639,9 @@ It requires two private inputs:
   real bytes and SHA256 before a Scene root, install or Host exists; a changed
   or replaced input is `INPUT_CANDIDATE_CHANGED`.
 
-The Process business project, the default/native Upgrade projects and the
-ordinary npm-mode `smoke:official-presets` reuse the same account-level pnpm content store
-and metadata cache. The default root is
+The Process projects (business and macOS CUA), the default/native Upgrade
+projects and the ordinary npm-mode `smoke:official-presets` reuse the same
+account-level pnpm content store and metadata cache. The default root is
 `<account home>/.cache/dsh-pi-tui-test/{pnpm-store,pnpm-cache}`. Leave both
 cache-root overrides unset for routine development and review runs so that
 downloads are reused across tasks and worktrees. Do not allocate a new cache
@@ -639,7 +661,8 @@ npm distribution branch; its source-pack branch and every smoke not listed here
 keep their original environment and install path. The Upgrade projects use the
 same root for the initial old Profile, both side-by-side builds, later
 reload/rollback Profile installs and the explicit profile removal. The Fresh
-profile lane, Source Mode and the other smokes do not enable this cache.
+profile lane, Source Mode and the other smokes do not enable this dedicated
+cache; retain their normal package-manager caches.
 
 The official preset and published pi2dsh smokes launch the unseeded Daemon
 default on Linux and explicitly stop and observe the isolated Host after Client
@@ -690,7 +713,8 @@ env -u DSH_TEST_INSTALL_CACHE_ROOT \
 ```
 
 A routine Split Process run likewise uses the account-level cache, with
-only its run root and candidate supplied separately:
+only its run root and immutable candidate supplied separately. Reuse the same
+candidate bytes across lanes:
 
 ```sh
 env -u SPLIT_VITEST_PNPM_CACHE_ROOT \

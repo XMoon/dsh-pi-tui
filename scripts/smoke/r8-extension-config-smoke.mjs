@@ -252,7 +252,7 @@ async function hostChild() {
       if (installed?.dir === undefined) throw new Error('P1-06: installed PiTui package unavailable')
       const ownerUrl = pathToFileURL(join(installed.dir, 'dist', 'host-runtime-owner.mjs')).href
       rootRuntimePlugin = ctx.loader.unwrapExports(await ctx.loader.import(ownerUrl))
-      rootRuntimeFiber = await ctx.root.plugin(rootRuntimePlugin)
+      rootRuntimeFiber = await ctx[symbols.root].plugin(rootRuntimePlugin)
       if (rootRuntimeFiber.state !== 2 || ctx.reflect.get('piTuiHostReady') === undefined) {
         throw new Error('P1-06: root Host Runtime did not publish readiness')
       }
@@ -353,7 +353,7 @@ async function hostChild() {
         })
         await rootRuntimeFiber.dispose()
         const readinessWithdrawn = ctx.reflect.get('piTuiHostReady') === undefined
-        rootRuntimeFiber = await ctx.root.plugin(rootRuntimePlugin)
+        rootRuntimeFiber = await ctx[symbols.root].plugin(rootRuntimePlugin)
         report.snapshots.push({
           name: step.name,
           oracle: 'after',

@@ -1,3 +1,4 @@
+import { createLiveSession } from '@deepseek-ai/dsh-agent-loop-testkit'
 /**
  * The installed Client store drives the Browser read owner.
  *
@@ -76,7 +77,7 @@ test('the real Client store drives the Browser owner roster and its Workspace re
     register(definition: unknown): Promise<unknown>
   }
   await sessionProjections.register(titleProjectionDefinition)
-  const currentSession = host.ctx.sessions.create(SessionId(CURRENT), { meta: { cwd: host.anchorDir } })
+  const currentSession = await createLiveSession(host.ctx, { id: SessionId(CURRENT), meta: { cwd: host.anchorDir } })
   const hostRuntime = await createRemoteHostRuntime(host.ctx)
   life.defer(() => hostRuntime.dispose())
   const client = await createRemoteClientRuntime({ carrier: hostRuntime.carrier })
@@ -200,7 +201,7 @@ test('the real Client store drives the Browser owner roster and its Workspace re
   'the reader search finds the updated content needle')
 
   // A real Host Session create reaches the SAME owner through the official push.
-  host.ctx.sessions.create(SessionId(LATE), { meta: { cwd: host.anchorDir } })
+  await createLiveSession(host.ctx, { id: SessionId(LATE), meta: { cwd: host.anchorDir } })
   await waitFor('the late real Session reaches the owner roster', () =>
     presentation.latest()?.rows.some(entry => entry.id === LATE) === true)
 
@@ -236,8 +237,8 @@ test('the real Client store drives the Browser owner roster and its Workspace re
 test('borrowed binding release and same-id rebind drive exact Activity reads through the installed Client', async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
   const host = await createRemoteApplicationHostFixture(life, 'l5-browser-binding')
-  host.ctx.sessions.create(SessionId(CURRENT), { meta: { cwd: host.anchorDir } })
-  host.ctx.sessions.create(SessionId(LATE), { meta: { cwd: host.anchorDir } })
+  await createLiveSession(host.ctx, { id: SessionId(CURRENT), meta: { cwd: host.anchorDir } })
+  await createLiveSession(host.ctx, { id: SessionId(LATE), meta: { cwd: host.anchorDir } })
   const hostRuntime = await createRemoteHostRuntime(host.ctx)
   life.defer(() => hostRuntime.dispose())
   const client = await createRemoteClientRuntime({ carrier: hostRuntime.carrier })
@@ -1131,7 +1132,7 @@ test('selected Remote Fork at the real Workspace attach failure boundary reports
   assert.ok(currentSession, 'the current Session exists on the Host')
   appendCompletedTurn(currentSession, 'current')
   const sourceId = 'l5-selected-fork-attach-source'
-  const sourceSession = host.ctx.sessions.create(SessionId(sourceId), { meta: { cwd: host.anchorDir } })
+  const sourceSession = await createLiveSession(host.ctx, { id: SessionId(sourceId), meta: { cwd: host.anchorDir } })
   appendCompletedTurn(sourceSession, 'source')
   const workspaceEntity = host.ctx.workspaceRegistry.list().find(
     workspace => String(workspace.id) === workspaceSelection.workspaceId,

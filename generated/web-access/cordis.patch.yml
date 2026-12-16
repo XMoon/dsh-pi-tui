@@ -66,11 +66,29 @@
     - id: ui-layout
       name: '@deepseek-ai/dsh-client-ui-layout'
       disabled: true
+    - id: ui-react
+      name: '@deepseek-ai/dsh-client-ui-react'
+      disabled: true
+    - id: ui-slots
+      name: '@deepseek-ai/dsh-client-ui-slots'
+      disabled: true
+    - id: ui-primitives
+      name: '@deepseek-ai/dsh-client-ui-primitives'
+      disabled: true
+    - id: ui-dockkit
+      name: '@deepseek-ai/dsh-client-ui-dockkit'
+      disabled: true
+    - id: ui-responsive
+      name: '@deepseek-ai/dsh-client-ui-responsive'
+      disabled: true
     - id: ui-renderer
       name: '@deepseek-ai/dsh-client-ui-renderer'
       disabled: true
     - id: ui-session
       name: '@deepseek-ai/dsh-client-ui-session'
+      disabled: true
+    - id: ui-session-status
+      name: '@deepseek-ai/dsh-client-ui-session-status'
       disabled: true
     - id: resources
       name: '@deepseek-ai/dsh-client-resources'
@@ -114,9 +132,6 @@
       disabled: true
     - id: ui-plugin-manager
       name: '@deepseek-ai/dsh-client-ui-plugin-manager'
-      disabled: true
-    - id: ui-settings-plugin-inventory
-      name: '@deepseek-ai/dsh-client-ui-settings-plugin-inventory'
       disabled: true
     - id: ui-conversation
       name: '@deepseek-ai/dsh-client-ui-conversation'
@@ -166,6 +181,9 @@
     - id: ui-skill
       name: '@deepseek-ai/dsh-client-ui-skill'
       disabled: true
+    - id: ui-session-panel
+      name: '@deepseek-ai/dsh-client-ui-session-panel'
+      disabled: true
     - id: ui-agent-team
       name: '@deepseek-ai/dsh-client-ui-agent-team'
       disabled: true
@@ -209,9 +227,6 @@
       disabled: true
     - id: ui-settings-session-log
       name: '@deepseek-ai/dsh-client-ui-settings-session-log'
-      disabled: true
-    - id: ui-settings-plugins
-      name: '@deepseek-ai/dsh-client-ui-settings-plugins'
       disabled: true
     - id: ui-settings-shell
       name: '@deepseek-ai/dsh-client-ui-settings-shell'

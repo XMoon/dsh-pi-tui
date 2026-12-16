@@ -1,16 +1,6 @@
 /**
- * The official subagent model-selection CLOSED LOOP (the review's P2 gate) on
- * the DSH 0.2.2 contract: the shipped preset declaration is STATIC
- * (`modelSelection: true` + `modelDiscovery: true` expose
- * provider/model/reasoning_effort and register `list_subagent_models`), while
- * the `subagent-model-selection-settings` service samples a per-Session
- * durable POLICY (`subagent/model-selection-policy`) when the Agent is
- * created. Without a recorded policy, explicit selection (including a bare
- * effort) is limited to the parent route.
- *
- * Sampling is per Agent publication (upstream contract): a settings change
- * never rewrites an already-composed Session, and a composed Session keeps
- * its durable sampled policy across later setting flips.
+ * The official rc.2 closed loop: static preset tool declarations consult the
+ * live Host model-selection setting on each call, including existing Agents.
  * @module @xmoon76/dsh-pi-tui/subagent-model-selection-composition.test
  */
 
@@ -30,43 +20,21 @@ import * as SubagentSpawn from '@deepseek-ai/dsh-subagent-spawn-in-process'
 import * as tool from '@deepseek-ai/dsh-tool-subagent'
 import SubagentModelSelectionConfig from '@deepseek-ai/dsh-tool-subagent/model-selection-settings'
 
-const ALLOWED_MODELS = [{ provider: 'alpha', model: 'fast' }]
+const ALLOWED_MODELS = [{ provider: 'alpha', model: 'plain' }]
 
 /** Whether one Agent's delegation definition carries the route fields. */
 function selectable(ctx: Context, agent: Agent): boolean {
-  const schema = ctx.tools.schemas(agent).find(candidate => candidate.name === 'subagent')
+  const schema = ctx.tools.getAll(agent).find(candidate => candidate.name === 'subagent')
   const properties = (schema?.parameters as { properties?: Record<string, unknown> } | undefined)?.properties
   return properties?.['provider'] !== undefined
     && properties['model'] !== undefined
     && properties['reasoning_effort'] !== undefined
-    && ctx.tools.schemas(agent).some(candidate => candidate.name === 'list_subagent_models')
-}
-
-/** The durable model-selection policy this Session sampled at creation, or an
- *  empty list when the setting recorded none. */
-function policyOf(agent: Agent): readonly { provider: string; model: string }[] {
-  const events = agent.session.snapshotEvents() as readonly {
-    type?: string
-    data?: { allowedModels?: readonly { provider: string; model: string }[] }
-  }[]
-  const policy = events.filter(event => event.type === 'subagent/model-selection-policy').at(-1)
-  return [...(policy?.data?.allowedModels ?? [])]
+    && ctx.tools.getAll(agent).some(candidate => candidate.name === 'list_subagent_models')
 }
 
 type SubagentModelSelectionFiber = Awaited<ReturnType<Context['plugin']>>
 type PresetScope = ReturnType<typeof createScope>
 
-/** Mount the real Agent, provider, and tool services with the official
- * model-selection service composed at one preference value. The preference
- * lives on the service's own plugin Config: `remount` swaps the service
- * instance AND the standing preset composition the NEXT session samples,
- * exactly like a settings edit followed by the next composition.
- *
- * 0.2.1-rc.2 shape: `modelSelectionSettings` samples a STANDING, preset-scoped
- * composition. The tool row is therefore mounted once into a scope every Agent
- * binds to (`bindScopeParent`), never per Agent — the official shipped preset
- * declarations compose it that way, and a per-Agent mount registered after the
- * Agent's own `agent/created` can never sample. */
 type ModelRoute = { provider: string; model: string }
 
 let presetCounter = 0
@@ -107,21 +75,16 @@ async function boot(enabled = false, allowedModels: readonly ModelRoute[] = []):
   await ctx.plugin(AgentLoop, { agents: [] })
   await ctx.plugin(SubagentRuntime)
   await ctx.plugin(SubagentSpawn, { providerName: 'spawn' })
-  let preset = await mountPreset(ctx)
+  const preset = await mountPreset(ctx)
   return {
     ctx,
     create: (id) => createAgent(ctx, preset, id),
     remount: async (next) => {
-      // A live settings edit reaches the standing tool through a NEW service
-      // instance, so the standing composition is re-mounted from it. Agents
-      // already composed keep the tool their own scope installed.
-      await preset.dispose()
       await selectionFiber?.dispose()
       selectionFiber = await ctx.plugin(SubagentModelSelectionConfig, {
         enabled: next.enabled,
         allowedModels: [...(next.allowedModels ?? [])],
       })
-      preset = await mountPreset(ctx)
     },
   }
 }
@@ -171,7 +134,7 @@ function text(result: { content?: readonly { type?: string; text?: string }[] })
   return (result.content ?? []).map(block => block.text ?? '').join('')
 }
 
-test('the official subagent model-selection closed loop: the setting samples a per-Session policy over a static declaration', async () => {
+test('the official subagent model-selection closed loop: the live setting governs existing and new Agents', async () => {
   const host = await boot()
   const { ctx, remount } = host
   try {
@@ -184,7 +147,6 @@ test('the official subagent model-selection closed loop: the setting samples a p
     const disabled = await host.create('disabled')
     assert.equal(selectable(ctx, disabled), true,
       'the official preset declaration exposes the route fields and list_subagent_models statically')
-    assert.deepEqual(policyOf(disabled), [], 'default-off records no model-selection policy')
     const parentOnly = await callTool(ctx, 'list_subagent_models', { provider: 'alpha' }, disabled)
     assert.equal(parentOnly.isError, false, 'without a policy the parent route stays discoverable')
     assert.match(text(parentOnly), /alpha\/fast/u)
@@ -192,30 +154,33 @@ test('the official subagent model-selection closed loop: the setting samples a p
       'without a policy the parent route is the ONLY route')
     const outsideParent = await callTool(ctx, 'list_subagent_models', { provider: 'alpha', model: 'plain' }, disabled)
     assert.equal(outsideParent.isError, true, 'an explicit out-of-parent route is refused without a policy')
-    assert.match(text(outsideParent), /is not allowed for this Session/u)
+    assert.match(text(outsideParent), /is not allowed by the current subagent model selection setting/u)
 
-    // 2. Enable + allowlist: a NEW Session samples the allowlist durably and its
-    //    tool admits exactly those routes.
+    // An enabled allowlist different from the parent route must take effect
+    // on the very same Agent, without recreating the standing preset.
     await remount({ enabled: true, allowedModels: ALLOWED_MODELS })
     const enabled = await host.create('enabled')
-    assert.deepEqual(policyOf(enabled), [{ provider: 'alpha', model: 'fast' }],
-      'a fresh Session samples the durable allowlist')
-    const served = await callTool(ctx, 'list_subagent_models', { provider: 'alpha', model: 'fast' }, enabled)
-    assert.equal(served.isError, false, 'an allowlisted model is served')
-    assert.match(text(served), /alpha\/fast/u)
-    const denied = await callTool(ctx, 'list_subagent_models', { provider: 'alpha', model: 'plain' }, enabled)
-    assert.equal(denied.isError, true, 'an out-of-allowlist model is refused')
-    assert.match(text(denied), /is not allowed for this Session/u)
-    // The already-composed Session is NOT rewritten by the settings change.
-    assert.deepEqual(policyOf(disabled), [], 'an already-composed Session never gains the new policy')
+    for (const agent of [disabled, enabled]) {
+      assert.equal(selectable(ctx, agent), true)
+      const served = await callTool(ctx, 'list_subagent_models', { provider: 'alpha' }, agent)
+      assert.equal(served.isError, false)
+      assert.match(text(served), /alpha\/plain/u)
+      assert.doesNotMatch(text(served), /alpha\/fast/u)
+      const denied = await callTool(ctx, 'list_subagent_models', { provider: 'alpha', model: 'fast' }, agent)
+      assert.equal(denied.isError, true)
+      assert.match(text(denied), /is not allowed by the current subagent model selection setting/u)
+    }
 
-    // 3. Disable again: a NEW Session records no policy, while the
-    //    previously-enabled Session KEEPS its durable sampled allowlist.
     await remount({ enabled: false })
-    const disabledAgain = await host.create('disabled-again')
-    assert.deepEqual(policyOf(disabledAgain), [], 'a fresh Session after disabling records no policy')
-    assert.deepEqual(policyOf(enabled), [{ provider: 'alpha', model: 'fast' }],
-      'a Session that sampled the policy keeps it (durable per-Session policy)')
+    for (const agent of [disabled, enabled]) {
+      const parent = await callTool(ctx, 'list_subagent_models', { provider: 'alpha' }, agent)
+      assert.equal(parent.isError, false)
+      assert.match(text(parent), /alpha\/fast/u)
+      assert.doesNotMatch(text(parent), /alpha\/plain/u)
+      const denied = await callTool(ctx, 'list_subagent_models', { provider: 'alpha', model: 'plain' }, agent)
+      assert.equal(denied.isError, true)
+      assert.match(text(denied), /is not allowed by the current subagent model selection setting/u)
+    }
   } finally {
     await ctx.fiber.dispose()
   }

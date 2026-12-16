@@ -72,7 +72,7 @@ import { remoteFailureMessage } from './write-failure.ts'
  * types the Direct Host service exposes.
  */
 export interface RemotePluginManagerNamespace {
-  listBundles(): Promise<RemoteResultLike<BundleInfo[]>>
+  listBundles(options: { readonly names?: readonly string[] }): Promise<RemoteResultLike<BundleInfo[]>>
   listPlugins(): Promise<RemoteResultLike<PluginInfo[]>>
   registries(): Promise<RemoteResultLike<PluginRegistries>>
   listVersionExemptions(): Promise<RemoteResultLike<PluginExemptionsValue>>
@@ -135,7 +135,7 @@ export class RemotePluginManagerPort implements PluginManagerPort {
     let results: [RemoteResultLike<BundleInfo[]>, RemoteResultLike<PluginInfo[]>, RemoteResultLike<PluginRegistries>, RemoteResultLike<PluginExemptionsValue>]
     try {
       results = await Promise.all([
-        this.remote.pluginManager.listBundles(),
+        this.remote.pluginManager.listBundles({}),
         this.remote.pluginManager.listPlugins(),
         this.remote.pluginManager.registries(),
         this.remote.pluginManager.listVersionExemptions(),

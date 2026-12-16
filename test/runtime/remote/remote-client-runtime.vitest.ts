@@ -1,3 +1,4 @@
+import { createLiveSession } from '@deepseek-ai/dsh-agent-loop-testkit'
 /**
  * Official Client/Gateway wire contracts over the retained in-process carrier.
  * The carrier is test-only; actual installed Host/Client lifetimes remain in
@@ -194,9 +195,7 @@ async function createHostFixture(
     await ctx.plugin(Loader)
     await ctx.plugin(AgentPresetRegistry, { default: PRESET })
     await ctx.get('agentPresets')!.register({ id: PRESET, name: 'M3 L5 preset', plugins: [] })
-    await ctx.inject(SqliteSessionQueryEngine.inject, queryCtx => {
-      new SqliteSessionQueryEngine(queryCtx, { path: ':memory:', openAt: 'first-search' })
-    })
+    await ctx.plugin(SqliteSessionQueryEngine, { path: ':memory:', openAt: 'first-search' })
     await ctx.plugin(LocalFileSystem)
     // The official Host workspace-file service the Remote composition requires
     // (the production bundle patch always mounts this row).
@@ -305,8 +304,8 @@ async function createHostFixture(
 }
 
 /** Seed one real Host Session through the Host Session store, before composition. */
-function seedHostSession(host: HostFixture): void {
-  host.ctx.sessions.create(SessionId(SEED_SESSION_ID), { meta: { cwd: host.anchorDir } })
+async function seedHostSession(host: HostFixture): Promise<void> {
+  await createLiveSession(host.ctx, { id: SessionId(SEED_SESSION_ID), meta: { cwd: host.anchorDir } })
 }
 
 test('B. the scoped loader capture is exact, single-flight, and restores the process globals', async () => {
@@ -471,7 +470,7 @@ test('B2. every official Client factory sees the SAME bundled Store namespace', 
 test('official Session binding, projections, jobs, generation recovery and archive share one Client lifetime', async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
   const host = await createHostFixture(life)
-  seedHostSession(host)
+  await seedHostSession(host)
   const composed = await createExperimentalRemoteRuntime({
     hostContext: host.ctx,
     waitForHostPrerequisites: async () => {},
@@ -681,7 +680,7 @@ test('official Session binding, projections, jobs, generation recovery and archi
 test('a Host-side composition failure unwinds the mounted M3 fibers and leaves the ordinary Host intact', async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
   const host = await createHostFixture(life)
-  seedHostSession(host)
+  await seedHostSession(host)
   try {
     // A foreign fileUploads double must make the real row fail loudly.
     host.ctx.provide('fileUploads', { fake: true })
@@ -1256,7 +1255,7 @@ test('the official workspace namespace creates, authorizes, follows and attaches
     mkdirSync(historicalDir)
     const canonicalHistorical = realpathSync(historicalDir)
     const historicalId = 'm5-ws1-historical-nonmember'
-    host.ctx.sessions.create(SessionId(historicalId), { meta: { cwd: historicalDir } })
+    await createLiveSession(host.ctx, { id: SessionId(historicalId), meta: { cwd: historicalDir } })
     assert.equal(
       registry.list().some(workspace => workspace.sessionIds.map(String).includes(historicalId)),
       false,
@@ -1324,7 +1323,7 @@ test('the official workspace namespace creates, authorizes, follows and attaches
 test('the carrier speaks for the Host Connection owner Peer on Fetch and Stream, with guest and disposed controls', async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
   const host = await createHostFixture(life)
-  seedHostSession(host)
+  await seedHostSession(host)
   const gateway = host.ctx.typertGateway
 
   // Observation happens INSIDE the real official carriers: the shared Fetch

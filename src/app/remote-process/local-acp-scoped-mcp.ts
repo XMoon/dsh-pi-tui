@@ -4,8 +4,8 @@
  * One ACP `session/new|resume` MCP declaration list becomes ONE lease owned by
  * the exact View claim that admitted it. The lease mounts the official
  * `@deepseek-ai/dsh-mcp-client` plugin on the exact live Agent context during
- * its true idle maintenance phase, records only the official Fiber handles, and
- * retires those same Fiber handles through one singleflight async terminal.
+ * its true idle maintenance phase, records only the official server instances, and
+ * retires those same instances through one singleflight async terminal.
  *
  * This module owns no registry, no Session store and no second Agent lifecycle:
  * the ACP View claim remains the sole reservation/retention authority. It never
@@ -20,8 +20,9 @@ import { createHash } from 'node:crypto'
 import { realpathSync } from 'node:fs'
 import { validateHeaderName, validateHeaderValue } from 'node:http'
 import { isAbsolute } from 'node:path'
-import type { Context, Fiber } from '@deepseek-ai/cordis'
+import type { Context } from '@deepseek-ai/cordis'
 import type * as McpClientModule from '@deepseek-ai/dsh-mcp-client'
+import type { McpClientHost, McpConnectionStatusHandle, McpServerInstance, McpCloseResult } from '@deepseek-ai/dsh-mcp-client'
 
 /** The stable internal failure codes of the Host-only scoped MCP kernel. */
 export type AcpScopedMcpErrorCode =
@@ -35,7 +36,7 @@ export type AcpScopedMcpErrorCode =
 /**
  * One classified scoped-MCP rejection. Messages are fixed and never contain a
  * command, argument, environment value, header, private path or spawn error.
- * `lease` is present only when at least one created Fiber's cleanup could not
+ * `lease` is present only when at least one created instance's cleanup could not
  * be confirmed; the caller must keep that lease fenced until it is retired.
  */
 export class AcpScopedMcpError extends Error {
@@ -97,14 +98,13 @@ export interface AcpScopedMcpToolDefinition {
 }
 
 /**
- * The official ToolService readback boundary. `definitions(agent)` is the
- * exact Agent view (global + Agent-local shadowing); the argument-less call is
- * the global view, so a restricted-away global name still counts as a
- * conflict.
+ * The official ToolService readback boundary. `getAll(agent)` is the exact
+ * Agent view; reading `scopeParentOf(agent)` covers inherited names restricted
+ * away from this Agent so they still count as conflicts.
  */
 export interface AcpScopedMcpToolAuthority {
-  definitions(scope: object): readonly AcpScopedMcpToolDefinition[]
-  definitions(): readonly AcpScopedMcpToolDefinition[]
+  getAll(scope: object): readonly AcpScopedMcpToolDefinition[]
+  getAll(): readonly AcpScopedMcpToolDefinition[]
 }
 
 /** Whether the owning View still owns this exact admission. */
@@ -112,7 +112,7 @@ export type AcpScopedMcpCurrentness = 'current' | 'stale'
 
 /**
  * ONE Agent-scoped MCP lease. It records only the exact live objects it was
- * admitted against and the official Fiber handles it created; every
+ * admitted against and the official server instances it created; every
  * observable outcome is read back from the official McpClient status/closure
  * and ToolService. `retirePromise` is the singleflight terminal.
  */
@@ -120,8 +120,32 @@ export interface AcpScopedMcpLease {
   readonly agent: AcpScopedMcpAgent
   readonly session: object
   readonly serverNames: readonly string[]
-  readonly fibers: readonly Fiber[]
+  readonly servers: readonly AcpScopedMcpServer[]
   retirePromise?: Promise<void>
+}
+
+/** The exact official mount, including a mount whose activation has not succeeded. */
+export interface AcpScopedMcpServer {
+  readonly instance: McpServerInstance
+  handle?: McpConnectionStatusHandle
+  /** Only needed when ready rejected before it could return the status handle. */
+  disposal?: { readonly closure: McpCloseResult | undefined }
+}
+
+// McpClientHost provides its service for the Agent context lifetime. Repeated
+// leases on that same context must reuse its host, not provide it twice.
+const mcpHosts = new WeakMap<Context, McpClientHost>()
+
+function mcpHostFor(ctx: Context, mcp: typeof McpClientModule): McpClientHost {
+  let host = mcpHosts.get(ctx)
+  if (host === undefined) {
+    // The Host already provides `mcpClientHost` through the official
+    // McpServerManager; isolate this Agent-scoped host so its servers mount
+    // below the exact Agent scope without colliding with that root service.
+    host = new mcp.McpClientHost(ctx.isolate('mcpClientHost'))
+    mcpHosts.set(ctx, host)
+  }
+  return host
 }
 
 /** The names this lease caused to become visible; used only for retirement readback. */
@@ -319,7 +343,7 @@ export function parseAcpMcpServers(servers: readonly unknown[]): readonly AcpSco
 
 /** One definition map snapshot of the official Agent view. */
 function definitionsOf(tools: AcpScopedMcpToolAuthority, scope?: object): Map<string, AcpScopedMcpToolDefinition> {
-  const definitions = scope === undefined ? tools.definitions() : tools.definitions(scope)
+  const definitions = scope === undefined ? tools.getAll() : tools.getAll(scope)
   const snapshot = new Map<string, AcpScopedMcpToolDefinition>()
   for (const definition of definitions) {
     if (typeof definition?.name !== 'string') continue
@@ -328,35 +352,38 @@ function definitionsOf(tools: AcpScopedMcpToolAuthority, scope?: object): Map<st
   return snapshot
 }
 
-/** Read the official names of one lease's exact Fiber set. */
+/** Read the official names of one lease's exact instance set. */
 function toolNamesOf(lease: AcpScopedMcpLease): ReadonlySet<string> {
   return leaseToolNames.get(lease) ?? new Set<string>()
 }
 
-/** Check every exact Fiber's official cleanup result. */
-function unconfirmedFibers(mcp: typeof McpClientModule, lease: AcpScopedMcpLease): Fiber[] {
-  const unconfirmed: Fiber[] = []
-  for (const fiber of lease.fibers) {
-    const closure = mcp.connectionStatusOf(fiber)?.closure()
-    if (closure === undefined || !closure.closeConfirmed || closure.cleanupError !== undefined) {
-      unconfirmed.push(fiber)
+/** Read official closure; a completed dispose without a status cell proves
+ * activation never registered a connection generation (McpServerInstance). */
+function hasUnconfirmedServers(lease: AcpScopedMcpLease): boolean {
+  return lease.servers.some(server => {
+    if (server.handle !== undefined) {
+      const closure = server.handle.closure()
+      return !closure.closeConfirmed || closure.cleanupError !== undefined
     }
-  }
-  return unconfirmed
+    if (server.disposal === undefined) return true
+    const closure = server.disposal.closure
+    return closure !== undefined && (!closure.closeConfirmed || closure.cleanupError !== undefined)
+  })
 }
 
-/** Dispose one created Fiber set in reverse mount order and classify the result. */
-async function rollbackFibers(
-  mcp: typeof McpClientModule,
+async function disposeServer(server: AcpScopedMcpServer): Promise<void> {
+  const closure = await server.instance.dispose()
+  if (server.handle === undefined) server.disposal = { closure }
+}
+
+/** Dispose every created instance, even if ready rejected. */
+async function rollbackServers(
   lease: AcpScopedMcpLease,
   original: unknown,
 ): Promise<never> {
-  const disposals: Promise<void>[] = []
-  for (const fiber of [...lease.fibers].reverse()) {
-    disposals.push(Promise.resolve().then(async () => { await fiber.dispose() }).catch(() => {}))
-  }
-  await Promise.all(disposals)
-  if (unconfirmedFibers(mcp, lease).length > 0) throw cleanupUnconfirmed(lease)
+  const disposals = [...lease.servers].reverse().map(server => disposeServer(server))
+  await Promise.allSettled(disposals)
+  if (hasUnconfirmedServers(lease)) throw cleanupUnconfirmed(lease)
   if (original instanceof AcpScopedMcpError) throw original
   throw startFailed()
 }
@@ -366,11 +393,11 @@ function createLease(
   agent: AcpScopedMcpAgent,
   session: object,
   serverNames: readonly string[],
-  fibers: readonly Fiber[],
+  servers: readonly AcpScopedMcpServer[],
   toolNames: readonly string[],
   tools: AcpScopedMcpToolAuthority,
 ): AcpScopedMcpLease {
-  const lease: AcpScopedMcpLease = { agent, session, serverNames, fibers }
+  const lease: AcpScopedMcpLease = { agent, session, serverNames, servers }
   leaseToolNames.set(lease, new Set(toolNames))
   leaseToolAuthority.set(lease, tools)
   return lease
@@ -385,7 +412,7 @@ function createLease(
  * advertised count. Any pre-existing global/Agent name (including a
  * restricted-away global), any name from an earlier server in this request, or
  * any unprovable concurrent change fails the whole admission and rolls every
- * created Fiber back in reverse order.
+ * created instance back in reverse order.
  *
  * @param input - exact Agent/Session, raw declarations, tool readback and
  *   still-current fence.
@@ -420,9 +447,15 @@ export async function mountAcpScopedMcp(input: {
   }
   if (agent.status !== 'idle') throw new AcpScopedMcpError('AGENT_BUSY', 'the session agent is busy')
 
+  // The Host bundle loads before the official profile boot installs its
+  // module-resolution interception, so official peers used only after boot
+  // stay dynamic and resolve through that interception exactly like the MCP
+  // client host. A static import would break a real installed profile whose
+  // node_modules carries only this package.
   const mcp = await import('@deepseek-ai/dsh-mcp-client')
+  const { scopeParentOf } = await import('@deepseek-ai/dsh-scope')
   const serverNames = declarations.map(declaration => declaration.serverName)
-  const mounted: Fiber[] = []
+  const mounted: AcpScopedMcpServer[] = []
   const observedToolNames: string[] = []
   const requestAborted = (): boolean => input.signal?.aborted === true
   let jobEntered = false
@@ -433,13 +466,17 @@ export async function mountAcpScopedMcp(input: {
         if (signal.aborted) throw staleLease()
         if (requestAborted()) throw staleLease()
         if (stillCurrent() !== 'current') throw staleLease()
+        const host = mcpHostFor(agent.ctx, mcp)
         const beforeAgent = definitionsOf(tools, agent)
-        const beforeGlobalNames = new Set(definitionsOf(tools).keys())
+        // rc.2 selects native tool roots in the preset's standing scope,
+        // not on the Host root. Read the enclosing scope to include names
+        // restricted away from this Agent without selecting another root.
+        const beforeInheritedNames = new Set(definitionsOf(tools, scopeParentOf(agent)).keys())
         const previousNames = new Set(beforeAgent.keys())
         for (const declaration of declarations) {
           if (signal.aborted || requestAborted()) throw staleLease()
           if (stillCurrent() !== 'current') throw staleLease()
-          let fiber: Fiber
+          let instance: McpServerInstance
           try {
             const common = {
               serverName: declaration.serverName,
@@ -472,21 +509,22 @@ export async function mountAcpScopedMcp(input: {
               // data keys and literal values survive unchanged.
               config = { ...validated, headers: declaration.headers as Record<string, string> } as McpClientModule.Config
             }
-            fiber = agent.ctx.plugin(mcp, config)
+            instance = host.mount(config)
           } catch {
             throw startFailed()
           }
-          mounted.push(fiber)
+          const server: AcpScopedMcpServer = { instance }
+          mounted.push(server)
           try {
-            await awaitFiberActivation(fiber, input.signal)
+            server.handle = await awaitInstanceReady(server, input.signal)
           } catch (error) {
             if (error instanceof AcpScopedMcpError) throw error
             if (requestAborted()) throw staleLease()
             throw startFailed()
           }
-          const status = mcp.connectionStatusOf(fiber)?.current()
-          if (status?.state !== 'connected') throw startFailed()
           if (signal.aborted || requestAborted() || stillCurrent() !== 'current') throw staleLease()
+          const status = server.handle.current()
+          if (status.state !== 'connected') throw startFailed()
           const after = definitionsOf(tools, agent)
           const changed: string[] = []
           for (const [name, definition] of after) {
@@ -504,7 +542,7 @@ export async function mountAcpScopedMcp(input: {
             throw startFailed()
           }
           for (const name of changed) {
-            if (beforeGlobalNames.has(name) || beforeAgent.has(name) || observedToolNames.includes(name)) {
+            if (beforeInheritedNames.has(name) || beforeAgent.has(name) || observedToolNames.includes(name)) {
               throw new AcpScopedMcpError('NAME_CONFLICT', 'an MCP tool name collides with an existing visible tool')
             }
           }
@@ -517,14 +555,14 @@ export async function mountAcpScopedMcp(input: {
       } catch (error) {
         // Roll back INSIDE the same true idle-maintenance window: the
         // ReactLoopAgent releases maintenance (and may wake queued TUI work)
-        // before its caller sees the rejection, so any Fiber disposal outside
+        // before its caller sees the rejection, so any instance disposal outside
         // this callback would expose a rejected server's tools to a live turn.
         if (mounted.length === 0) {
           if (error instanceof AcpScopedMcpError) throw error
           throw startFailed()
         }
         const failedLease = createLease(agent, session, serverNames, [...mounted], [...observedToolNames], tools)
-        return await rollbackFibers(mcp, failedLease, error)
+        return await rollbackServers(failedLease, error)
       }
     })
   } catch (error) {
@@ -532,7 +570,7 @@ export async function mountAcpScopedMcp(input: {
       if (error instanceof AcpScopedMcpError) throw error
       throw new AcpScopedMcpError('AGENT_BUSY', 'the session agent is busy')
     }
-    // Every failure that owns a Fiber is already classified and rolled back
+    // Every failure that owns an instance is already classified and rolled back
     // inside the maintenance window. The remaining errors are the classified
     // admission/cleanup result itself.
     if (error instanceof AcpScopedMcpError) throw error
@@ -540,37 +578,37 @@ export async function mountAcpScopedMcp(input: {
   }
 }
 
-/** Await one Fiber activation, interrupting the pending startup on request abort. */
-async function awaitFiberActivation(fiber: Fiber, signal: AbortSignal | undefined): Promise<void> {
-  if (signal === undefined) {
-    await fiber.await()
-    return
-  }
-  if (signal.aborted) {
-    await fiber.dispose().catch(() => {})
-    throw staleLease()
-  }
-  let aborted = false
+/** Await official readiness; an aborted request closes the pending instance
+ * through the same disposal owner before the maintenance window can end. */
+async function awaitInstanceReady(
+  server: AcpScopedMcpServer,
+  signal: AbortSignal | undefined,
+): Promise<McpConnectionStatusHandle> {
+  const ready = server.instance.ready
+  if (signal === undefined) return await ready
+  let abortDisposal: Promise<void> | undefined
   let removeAbort = (): void => {}
   const abort = new Promise<never>((_resolve, reject) => {
     const onAbort = (): void => {
-      aborted = true
-      fiber.dispose().then(
+      abortDisposal = disposeServer(server).then(
         () => { reject(staleLease()) },
         () => { reject(staleLease()) },
       )
     }
-    signal.addEventListener('abort', onAbort, { once: true })
-    removeAbort = () => signal.removeEventListener('abort', onAbort)
+    if (signal.aborted) onAbort()
+    else {
+      signal.addEventListener('abort', onAbort, { once: true })
+      removeAbort = () => signal.removeEventListener('abort', onAbort)
+    }
   })
   try {
-    await Promise.race([fiber.await(), abort])
+    return await Promise.race([ready, abort])
   } catch (error) {
-    if (aborted || signal.aborted) throw staleLease()
+    if (signal.aborted) throw staleLease()
     throw error
   } finally {
     removeAbort()
-    if (aborted) await fiber.dispose().catch(() => {})
+    await abortDisposal
   }
 }
 
@@ -578,7 +616,7 @@ async function awaitFiberActivation(fiber: Fiber, signal: AbortSignal | undefine
  * Retire one lease exactly once.
  *
  * The singleflight waits for whole-Agent quiescence, regains the true idle
- * maintenance phase exactly once per attempt, disposes every exact Fiber in
+ * maintenance phase exactly once per attempt, disposes every exact instance in
  * reverse order and reads the official closure for each. A busy Agent is not a
  * terminal fact: the task waits on `whenIdle()` and retries. A real cleanup
  * failure keeps the lease and its fence instead of pretending retirement.
@@ -587,14 +625,13 @@ async function awaitFiberActivation(fiber: Fiber, signal: AbortSignal | undefine
  */
 export async function retireAcpScopedMcp(lease: AcpScopedMcpLease): Promise<void> {
   const active = lease.retirePromise ??= (async () => {
-    const mcp = await import('@deepseek-ai/dsh-mcp-client')
     const tools = leaseToolAuthority.get(lease)
     const expectedNames = toolNamesOf(lease)
-    // A disposed Agent cannot run maintenance again; its scoped Fibers were
+    // A disposed Agent cannot run maintenance again; its scoped instances were
     // released by the Agent context itself, so only the official closure and
     // tool absence remain to be checked.
     if (lease.agent.ctx.fiber.uid === null) {
-      if (unconfirmedFibers(mcp, lease).length > 0) throw cleanupUnconfirmed(lease)
+      if (hasUnconfirmedServers(lease)) throw cleanupUnconfirmed(lease)
       verifyToolAbsence(lease, tools, expectedNames)
       return
     }
@@ -604,7 +641,7 @@ export async function retireAcpScopedMcp(lease: AcpScopedMcpLease): Promise<void
         await lease.agent.runMaintenance(async signal => {
           entered = true
           if (signal.aborted) throw staleLease()
-          for (const fiber of [...lease.fibers].reverse()) await fiber.dispose()
+          for (const server of [...lease.servers].reverse()) await disposeServer(server)
         })
       } catch (error) {
         if (!entered) {
@@ -612,14 +649,14 @@ export async function retireAcpScopedMcp(lease: AcpScopedMcpLease): Promise<void
           await lease.agent.whenIdle()
           continue
         }
-        if (unconfirmedFibers(mcp, lease).length > 0) throw cleanupUnconfirmed(lease)
+        if (hasUnconfirmedServers(lease)) throw cleanupUnconfirmed(lease)
         if (error instanceof AcpScopedMcpError) throw error
       }
-      if (unconfirmedFibers(mcp, lease).length > 0) throw cleanupUnconfirmed(lease)
+      if (hasUnconfirmedServers(lease)) throw cleanupUnconfirmed(lease)
       verifyToolAbsence(lease, tools, expectedNames)
       return
     }
-    if (unconfirmedFibers(mcp, lease).length > 0) throw cleanupUnconfirmed(lease)
+    if (hasUnconfirmedServers(lease)) throw cleanupUnconfirmed(lease)
     verifyToolAbsence(lease, tools, expectedNames)
   })()
   try {
@@ -635,19 +672,18 @@ export async function retireAcpScopedMcp(lease: AcpScopedMcpLease): Promise<void
 
 /**
  * Verify one lease's real terminal facts WITHOUT entering maintenance: every
- * exact Fiber reports the official confirmed closure and every tool name the
+ * exact instance reports the official confirmed closure and every tool name the
  * lease published is absent from the exact Agent view.
  *
  * This is the narrow verifier shared by normal retirement (inside the
  * maintenance window) and the later-terminal rechecks owned by the shared
  * Host-entry reservation owner (`agent/disposed`, post-driver shutdown). It
- * never disposes a Fiber and never retries an unsafe cleanup attempt.
+ * never disposes an instance and never retries an unsafe cleanup attempt.
  *
  * @param lease - the exact lease whose end is being re-checked.
  */
 export async function verifyAcpScopedMcpTerminal(lease: AcpScopedMcpLease): Promise<void> {
-  const mcp = await import('@deepseek-ai/dsh-mcp-client')
-  if (unconfirmedFibers(mcp, lease).length > 0) throw cleanupUnconfirmed(lease)
+  if (hasUnconfirmedServers(lease)) throw cleanupUnconfirmed(lease)
   verifyToolAbsence(lease, leaseToolAuthority.get(lease), toolNamesOf(lease))
 }
 
@@ -658,7 +694,17 @@ function verifyToolAbsence(
   expectedNames: ReadonlySet<string>,
 ): void {
   if (tools === undefined || expectedNames.size === 0) return
-  const visible = definitionsOf(tools, lease.agent)
+  let visible: Map<string, AcpScopedMcpToolDefinition>
+  try {
+    visible = definitionsOf(tools, lease.agent)
+  } catch (error) {
+    // rc.2 keeps an unloaded root selection as `TOOL_REGISTRY_UNAVAILABLE`
+    // rather than falling back to another root. After Host shutdown the root
+    // is unloaded; with every server closure already confirmed, no tool can be
+    // selected for this Agent and absence is proven by that official state.
+    if ((error as { readonly code?: unknown } | null)?.code === 'TOOL_REGISTRY_UNAVAILABLE') return
+    throw error
+  }
   for (const name of expectedNames) {
     if (visible.has(name)) throw cleanupUnconfirmed(lease)
   }

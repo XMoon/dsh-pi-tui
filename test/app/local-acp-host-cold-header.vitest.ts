@@ -41,14 +41,14 @@ function baseServices(overrides: FakeServices): FakeServices {
     workspaceController: { create: async () => ({ workspace: { workspaceId: 'ws', path: '/w' } }) },
     sessionController: {
       list: async () => ({ items: [] }),
-      modelCatalog: async () => [],
       create: async () => ({ sessionId: 'S' }),
     },
+    modelController: { catalog: async () => ({ groups: [] }) },
     agents: { get: () => undefined },
     sessions: { get: () => undefined },
     attachments: { readImage: async () => ({ data: Uint8Array.of(1), mediaType: 'image/png' }) },
     llm: { listProviders: () => [], listModels: async () => [], resolveCallConfig: async () => ({ provider: 'p', model: 'm' }) },
-    tools: {},
+    tools: { getAll: () => [] },
     ...overrides,
   }
 }

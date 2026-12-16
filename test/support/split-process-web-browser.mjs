@@ -19,6 +19,7 @@ import { chmodSync, mkdirSync, writeFileSync } from 'node:fs'
 import { request as httpRequest } from 'node:http'
 import { basename, join, relative, sep } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
+import { parseRemoteStreamClientMessage, parseRemoteStreamServerMessage } from '@deepseek-ai/dsh-api-gateway/stream-protocol'
 
 function assert(condition, message) {
   if (!condition) throw new Error(message)
@@ -441,8 +442,28 @@ function networkFailureCategory(text) {
   return 'other'
 }
 
-/** Install the network/console recorders on one page (classified counters only). */
+/** Observe the real browser HMR stream and classified network/console failures. */
 function observePage(page, facts) {
+  page.on('websocket', socket => {
+    if (new URL(socket.url()).pathname !== '/api/remote.mux') return
+    let followId
+    socket.on('framesent', ({ payload }) => {
+      try {
+        const frame = parseRemoteStreamClientMessage(String(payload))
+        if (frame.type === 'open' && frame.endpoint === 'pluginEvents/follow') followId = frame.streamId
+      } catch { /* Other protocol frames are not graph evidence. */ }
+    })
+    socket.on('framereceived', ({ payload }) => {
+      try {
+        const frame = parseRemoteStreamServerMessage(String(payload))
+        if (followId === undefined || frame.streamId !== followId || frame.type !== 'item') return
+        const value = frame.value
+        if (value?.type === 'baseline' && typeof value.graph?.rev === 'string') {
+          facts.pluginEventsBaseline = { type: value.type, rev: value.graph.rev }
+        }
+      } catch { /* Never retain raw transport payloads. */ }
+    })
+  })
   page.on('console', message => {
     if (message.type() !== 'error' || facts.consoleErrors.length >= 30) return
     facts.consoleErrors.push(networkFailureCategory(message.text()))
@@ -478,11 +499,35 @@ function httpStatus(url, headers, method = 'GET', body) {
   })
 }
 
+/** Read the actual official Connection RPC on the authenticated Browser page. */
+async function readAuthenticatedPluginInventory(page) {
+  const inventory = await page.evaluate(async () => {
+    const rpcId = globalThis.crypto.randomUUID()
+    const method = 'pluginInventory/list'
+    const response = await fetch('/api/pluginInventory/list', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ type: 'client-request', rpcId, method, payload: { args: {} } }),
+    })
+    if (!response.ok) return { status: response.status }
+    const payload = await response.json()
+    if (payload?.type !== 'server-response' || payload.rpcId !== rpcId || payload.result?.ok !== true) {
+      return { status: response.status, ok: false }
+    }
+    return { status: response.status, ok: true, entries: payload.result.value.entries.map(entry => ({
+      moduleName: entry.moduleName, enabled: entry.enabled, fiberPhase: entry.fiberPhase,
+    })) }
+  })
+  assert(inventory.ok === true && Array.isArray(inventory.entries),
+    `the authenticated Browser inventory RPC failed (HTTP ${inventory.status})`)
+  return inventory
+}
+
 export function createWebBrowser({ browser, hostAccess, runRoot, onCheckpoint } = {}) {
   assert(browser !== undefined, 'the Web Browser facade requires the shared Browser resource')
   assert(typeof hostAccess === 'function', 'the Web Browser facade requires the Supervisor Host access source')
   const facts = {
     pageOpened: false,
+    pluginEventsBaseline: null,
     contextCount: 0,
     indexStatus: null,
     shellReady: false,
@@ -513,6 +558,7 @@ export function createWebBrowser({ browser, hostAccess, runRoot, onCheckpoint } 
     context = await browser.newContext({ viewport: { width: 1400, height: 900 } })
     facts.contextCount += 1
     page = await browser.newPage(context)
+    facts.pluginEventsBaseline = null
     observePage(page, facts)
     facts.pageOpened = true
     return page
@@ -586,6 +632,7 @@ export function createWebBrowser({ browser, hostAccess, runRoot, onCheckpoint } 
     facts.indexStatus = response?.status() ?? null
     assert(facts.indexStatus === 200, 'the authenticated Web index did not load')
     await waitShell(page)
+    await waitForCondition(() => facts.pluginEventsBaseline, 'official pluginEvents/follow baseline', 30_000)
     facts.shellReady = true
     publish('web-browser-login')
     return loginFacts(access)
@@ -597,6 +644,7 @@ export function createWebBrowser({ browser, hostAccess, runRoot, onCheckpoint } 
       indexStatus: facts.indexStatus,
       shellReady: facts.shellReady,
       pageOpened: facts.pageOpened,
+      pluginEventsBaseline: facts.pluginEventsBaseline,
     }
   }
 
@@ -713,27 +761,11 @@ export function createWebBrowser({ browser, hostAccess, runRoot, onCheckpoint } 
     },
     async 'plugin-inventory'() {
       const current = currentPage()
-      const inventoryResponse = current.waitForResponse(response =>
-        new URL(response.url()).pathname === '/api/pluginInventory/list'
-        && response.request().method() === 'POST'
-        && response.status() === 200, { timeout: 60_000 }).catch(() => undefined)
-      const accountMenu = current.getByRole('button', { name: 'Account menu', exact: true, includeHidden: true })
-      await accountMenu.waitFor({ state: 'attached', timeout: 30_000 })
-      if (!(await accountMenu.isVisible())) {
-        const openSidebar = current.getByRole('button', { name: 'Open sidebar', exact: true })
-        if (await openSidebar.count() > 0) await openSidebar.click()
-      }
-      await accountMenu.click()
-      await current.getByRole('menuitem', { name: 'Settings', exact: true }).click()
-      await current.getByText('Settings', { exact: true }).last().waitFor({ state: 'visible', timeout: 30_000 })
-      const pluginsNav = await findControlMatching(current, /Built-in plugins/iu, 10_000)
-      if (pluginsNav === null) throw new Error('the official Settings exposes no Built-in plugins section')
-      await clickCentre(current, pluginsNav)
-      const response = await inventoryResponse
-      if (response === undefined) throw new Error('the Browser never issued the pluginInventory/list request')
-      const payload = await response.json().catch(() => undefined)
-      const value = payload?.result?.value ?? payload?.result ?? payload?.value
-      const entries = Array.isArray(value?.entries) ? value.entries : []
+      await current.getByRole('button', { name: 'Plugins', exact: true }).click({ timeout: 10_000 })
+      await current.locator('[data-plugin-panel][aria-busy="false"] [data-plugin-group]').first()
+        .waitFor({ state: 'visible', timeout: 30_000 })
+      const inventory = await readAuthenticatedPluginInventory(current)
+      const entries = inventory.entries
       const connection = entries.find(entry =>
         entry?.moduleName === '@deepseek-ai/dsh-client-connection' && entry.enabled === true)
       return {
@@ -1021,11 +1053,9 @@ export function createWebBrowser({ browser, hostAccess, runRoot, onCheckpoint } 
     async 'authenticated-api'() {
       const access = hostBinding()
       const cookies = await context.cookies(access.origin)
-      const cookie = cookies.map(item => `${item.name}=${item.value}`).join('; ')
-      assert(cookie !== '', 'the authenticated Browser has no cookie for the official API probe')
-      const status = await httpStatus(`${access.origin}/api/pluginInventory/list`,
-        { cookie, 'content-type': 'application/json' }, 'POST', '{}')
-      return { status, cookiePresent: true }
+      assert(cookies.length > 0, 'the authenticated Browser has no cookie for the official API probe')
+      const inventory = await readAuthenticatedPluginInventory(currentPage())
+      return { status: inventory.status, cookiePresent: true }
     },
     async 'authenticated-local-host'() {
       const current = currentPage()

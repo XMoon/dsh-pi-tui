@@ -115,6 +115,7 @@ import type {
   TuiSettingsDoc,
   ConfigReadiness,
   VisualToolsConfig,
+  ComputerUseConfig,
   VisualToolsState,
   WebStartupPreferenceConfig,
   WebStartupPreferenceState,
@@ -2197,6 +2198,32 @@ class RemoteVisualToolsConfig implements VisualToolsConfig {
   }
 }
 
+/** The official ui-cua configuration shares the existing settings mirror and writer. */
+class RemoteComputerUseConfig implements ComputerUseConfig {
+  constructor(private readonly mirror: RemoteConfigMirror) {}
+
+  async readFresh() {
+    await this.mirror.describeFresh()
+    const view = this.mirror.namespace('ui-cua')
+    const enabled = plainRecord(view?.value)?.enabled
+    const generation = this.mirror.readyGeneration()
+    if (view === undefined || typeof enabled !== 'boolean'
+      || !validRemoteSettingsRevision(view.revision) || generation === undefined) return undefined
+    return { enabled, revision: view.revision, generation }
+  }
+
+  async setEnabled(enabled: boolean, decision: { readonly revision: number; readonly generation: object }, stillCurrent: () => boolean): Promise<SectionMutationOutcome> {
+    return mutateRemoteSection(this.mirror, 'ui-cua', [{ op: 'set', path: ['enabled'], value: enabled }],
+      decision.revision, decision.generation, {
+        beforeDispatch: () => {
+          if (!stillCurrent()) {
+            throw Object.assign(new Error('the Computer Use observation changed before dispatch'), { code: 'settings/writer-superseded' })
+          }
+        },
+      })
+  }
+}
+
 /** The official profile entry id of the Host row that owns the Web startup
  *  preference (its Loader row id is also its Settings namespace). */
 const WEB_STARTUP_PREFERENCE_NS = 'pi-tui-web-preferences'
@@ -2356,6 +2383,7 @@ export class RemoteConfigPort implements ConfigPort {
   readonly sessionLogUpload: SessionLogUploadConfig
   readonly web: WebProviderConfig
   readonly visualTools: VisualToolsConfig
+  readonly computerUse: ComputerUseConfig
   readonly webStartupPreference: WebStartupPreferenceConfig
   readonly acpStartupPreference: AcpStartupPreferenceConfig
   readonly extensionConfigs: ExtensionConfigsConfig
@@ -2415,6 +2443,7 @@ export class RemoteConfigPort implements ConfigPort {
     this.shellExecutionSettings = new RemoteShellExecutionSettingsConfig(this.mirror, () => this.describe())
     this.sessionLogUpload = new RemoteSessionLogUploadConfig(this.mirror, () => this.describe())
     this.visualTools = new RemoteVisualToolsConfig(this.mirror)
+    this.computerUse = new RemoteComputerUseConfig(this.mirror)
     this.webStartupPreference = new RemoteWebStartupPreferenceConfig(this.mirror)
     this.acpStartupPreference = new RemoteAcpStartupPreferenceConfig(this.mirror)
     this.extensionConfigs = new RemoteExtensionConfigsConfig(this.mirror, () => this.describe())

@@ -7,7 +7,7 @@
 #   the package.json @deepseek-ai/dsh-agent devDependency. The CLI is not part
 #   of the workspace pnpm dependency graph and does not share its node_modules.
 [tools]
-node = "24"
+node = "24.22.3"
 pnpm = "{{ read_json(path='package.json')['packageManager'] | split(pat='@') | last }}"
 "npm:@deepseek-ai/dsh" = { version = "{{ read_json(path='package.json')['devDependencies']['@deepseek-ai/dsh-agent'] }}", allow_builds = ["@deepseek-ai/dsh-subprocess-local", "koffi", "node-pty"] }
 

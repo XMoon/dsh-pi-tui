@@ -13,7 +13,7 @@
  */
 
 import { randomUUID } from 'node:crypto'
-import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, rmdirSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, readdirSync, renameSync, rmSync, rmdirSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -309,7 +309,7 @@ async function main() {
       fail('packed DSH distribution does not match the effective source pin')
     }
 
-    root = mkdtempSync(join(tmpdir(), 'dsh-pi-tui-source-'))
+    root = mkdtempSync(join(realpathSync(tmpdir()), 'dsh-pi-tui-source-'))
     rootOwner = temporaryWorkspaceOwner(root)
     const workspace = join(root, 'workspace')
     copyRepository(workspace)
@@ -322,6 +322,7 @@ async function main() {
       '--ref', effective.ref,
       '--expected-version', effective.expectedVersion,
     ], PACKAGE_ROOT, 'source dependency preparation', sourcePnpmEnv, VERIFY_TIMEOUTS.preparation)
+    sourcePnpmEnv.SPLIT_PROCESS_DSH_ANCHOR = realpathSync(join(workspace, 'node_modules', '@deepseek-ai', 'dsh', 'package.json'))
     for (const [label, args] of [
       ['vendored pi-tui typecheck', ['typecheck:fork']],
       ['vendored pi-tui tests', ['test:fork']],

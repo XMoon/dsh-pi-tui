@@ -51,7 +51,7 @@ const PROVIDER = 'smoke'
 const MODEL = 'smoke-model'
 
 class CapturingAdapter extends LlmAdapter {
-  readonly systemTexts: string[] = []
+  readonly systemTexts: string[][] = []
   override resolveModel(provider: string, model: string): Promise<{ provider: string; id: string; name: string }> {
     return Promise.resolve({ provider, id: model, name: model })
   }
@@ -59,9 +59,8 @@ class CapturingAdapter extends LlmAdapter {
     return Promise.resolve([{ provider: PROVIDER, id: MODEL, name: MODEL }])
   }
   override async *stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
-    const system = options.messages.find(message => message.role === 'system')
-    const blocks = (system?.content ?? []) as readonly { readonly type: string; readonly text?: string }[]
-    this.systemTexts.push(blocks.filter(block => block.type === 'text').map(block => block.text ?? '').join(''))
+    this.systemTexts.push(options.messages.filter(message => message.role === 'system').map(message =>
+      message.content.filter(block => block.type === 'text').map(block => block.text).join('')))
     yield { type: 'finish', reason: { kind: 'stop' } } as never
   }
 }
@@ -131,16 +130,18 @@ test('Settings confirmations persist each canonical prompt preference and reach 
     cwd: workRoot,
     home: homeDir,
     startedBundles: [],
-    overlays: [],
+    overlayPaths: [],
     telemetryDisabledEnv: undefined,
   }
   host.ctx.provide('profileContext', profileContext as never)
   await host.ctx.plugin(ConfigEditor)
   await host.ctx.plugin(SettingsForms)
   const profilePatches = readProfilePatches('dsh', profileContext)
+  const basePath = join(profileDir, 'cordis.yml')
+  writeFileSync(basePath, '[]\n')
   await mountRootInclude(
     host.ctx,
-    profilePatchPath,
+    basePath,
     profilePatches,
     pathToFileURL(join(process.cwd(), 'package.json')).href,
     'dsh',
@@ -217,8 +218,8 @@ test('Settings confirmations persist each canonical prompt preference and reach 
     agent.followup(createUserMessage({ content: [{ type: 'text', text: 'turn 1' }], source: { kind: 'user' } }))
     await agent.whenIdle()
     assert.equal(adapter.systemTexts.length, 1)
-    assert.match(adapter.systemTexts[0]!, /# Progress updates: Off/u)
-    assert.doesNotMatch(adapter.systemTexts[0]!, /# Response style:|# Git attribution/u)
+    assert.match(adapter.systemTexts[0]!.join('\n'), /# Progress updates: Off/u)
+    assert.doesNotMatch(adapter.systemTexts[0]!.join('\n'), /# Response style:|# Git attribution/u)
 
     await save('Progress updates', 'progressUpdates', 'frequent')
     await save('Response style', 'responseStyle', 'concise')
@@ -228,7 +229,13 @@ test('Settings confirmations persist each canonical prompt preference and reach 
     agent.followup(createUserMessage({ content: [{ type: 'text', text: 'turn 2' }], source: { kind: 'user' } }))
     await agent.whenIdle()
     assert.equal(adapter.systemTexts.length, 2)
-    const turn2 = adapter.systemTexts[1]!
+    // rc.2 admits prospective system updates rather than rewriting earlier
+    // model history. Prove the old bytes survive and the new request contains
+    // the actual later replacement, not merely text anywhere in its history.
+    const prior = adapter.systemTexts[0]!
+    assert.deepEqual(adapter.systemTexts[1]!.slice(0, prior.length), prior)
+    const turn2 = adapter.systemTexts[1]!.slice(prior.length).join('\n')
+    assert.match(turn2, /replaces the earlier instructions/u)
     assert.match(turn2, /# Progress updates: Frequent/u)
     assert.match(turn2, /# Response style: Concise/u)
     assert.match(turn2, /Keep user-visible responses compact and result-first/u)

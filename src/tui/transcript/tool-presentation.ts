@@ -21,6 +21,7 @@ import { finalizedBlockFallbackText } from '../../domain/transcript/content-bloc
 import { fileAttachmentSummary } from '../../domain/media/file-summary.ts'
 import { type IconSemantic } from '../../domain/display/icons.ts'
 import { CHART_TOOL_NAME, PRESENT_VISUAL_TOOL_NAME, SVG_TOOL_NAME } from '../../domain/visual/tools.ts'
+import { PTC_PROGRAM_TOOL_NAMES } from '../../domain/transcript/types.ts'
 
 import type { JsonValue } from '../../domain/transcript/types.ts'
 
@@ -62,7 +63,7 @@ const TOOL_VARIANTS: Record<string, ToolVariant> = {
   glob: 'search',
   write: 'write',
   edit: 'edit',
-  run_code: 'code',
+  ...Object.fromEntries(PTC_PROGRAM_TOOL_NAMES.map(name => [name, 'code' as const])),
   // The model-facing skill loader is a read-class tool (its presentCall
   // reports kind: 'read'); the static fallback must agree so a replay
   // without the live registry renders the same row family (plan §7.3).

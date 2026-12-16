@@ -392,6 +392,7 @@ test('the destructive target-invalid refusal keeps the live old Host, Session an
       'the target-invalid Turn completed')
     await waitForHostSessionEventAfter(scene, sessionId, releaseBoundary,
       event => event.type === 'turn/end', 'the target-invalid Host settled the Turn')
+    await waitForPaintedText(client, 'long-turn answer 1', 'the target-invalid Client read the Turn settlement')
     await client.close()
     await waitForPidGone(clientPid, 'the target-invalid Client closed')
     await scene.refreshClientBusinessPids(client)

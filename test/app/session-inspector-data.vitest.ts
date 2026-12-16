@@ -1,3 +1,4 @@
+import { createLiveSession } from '@deepseek-ai/dsh-agent-loop-testkit'
 /**
  * The real Session Inspector exact read over the OFFICIAL Host/Client
  * wire.
@@ -290,7 +291,7 @@ test('the exact Inspector read is cold, non-activating, retained-safe and reconn
 
   // An UNRELATED roster change (a new Session Z) never re-reads the selection.
   const readsBeforeUnrelated = inspectorRpc.length
-  host.ctx.sessions.create(SessionId(Z), { meta: { cwd: host.anchorDir } })
+  await createLiveSession(host.ctx, { id: SessionId(Z), meta: { cwd: host.anchorDir } })
   await waitFor('the unrelated real Session reaches the owner roster', () =>
     presentation.latest()?.rows.some(entry => entry.id === Z) === true)
   // The contract is "no periodic/extra read follows an unrelated roster change":

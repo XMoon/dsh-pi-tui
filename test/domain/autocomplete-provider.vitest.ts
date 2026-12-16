@@ -6,6 +6,7 @@
  * @module @xmoon76/dsh-pi-tui/autocomplete-provider.vitest
  */
 
+import { workspaceFileFixture } from '../support/app-harness.ts'
 import assert from 'node:assert/strict'
 import { test } from 'vitest'
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
@@ -18,7 +19,9 @@ import { RemoteHostFilePort } from '../../src/runtime/remote/host-file-remote.ts
 import { createPiTuiHostFileReferenceRuntime, type PiTuiHostFileReferenceBridgeDeps } from '../../src/runtime/remote/pi-tui-file-reference-host-bridge.ts'
 import type { HostFilePort } from '../../src/runtime/host-file-port.ts'
 import { EMPTY_HOST_SHELL_COMPLETION } from '../support/host-shell-completion.ts'
-import { WorkspaceFileSearch, DEFAULT_FILE_SEARCH_EXCLUDED_DIRECTORIES } from '@deepseek-ai/dsh-file-reference-local/search'
+import LocalFileReferenceService from '@deepseek-ai/dsh-file-reference-local'
+import { Context } from '@deepseek-ai/cordis'
+import { onTestFinished } from 'vitest'
 import { testLifecycle, type TestLifecycle } from '../support/temp-lifecycle.ts'
 
 /** A throwaway workspace with known files. */
@@ -41,7 +44,8 @@ const abort = new AbortController().signal
  * ranked path-only candidates — the Host authority's own order). `queries`
  * records the official-form query each service call received. */
 function hostFilePort(deps: PiTuiHostFileReferenceBridgeDeps): HostFilePort {
-  const runtime = createPiTuiHostFileReferenceRuntime(deps)
+  const files = workspaceFileFixture()
+  const runtime = createPiTuiHostFileReferenceRuntime({ ...deps, workspaceFiles: () => files })
   const generation = { id: 1 }
   return new RemoteHostFilePort(
     {
@@ -53,17 +57,18 @@ function hostFilePort(deps: PiTuiHostFileReferenceBridgeDeps): HostFilePort {
 }
 
 function officialSeam(root: string, queries?: string[]): HostFilePort {
-  const search = new WorkspaceFileSearch(root, {
-    maxResults: 20,
-    maxEntries: 50_000,
-    excludedDirectories: [...DEFAULT_FILE_SEARCH_EXCLUDED_DIRECTORIES],
-  })
+  const ctx = new Context()
+  onTestFinished(() => ctx.fiber.dispose())
+  ctx.provide('agents', { list: () => [], get: () => undefined } as never)
+  ctx.provide('workingDirectory', { ensure: async () => root } as never)
+  const search = new LocalFileReferenceService(ctx)
+  const agent = { session: { header: { cwd: root } } }
   return hostFilePort({
-    agentFor: () => ({ session: { header: { cwd: root } } }),
+    agentFor: () => agent,
     official: () => ({
       list: (_agent: unknown, query: string, signal: AbortSignal) => {
         queries?.push(query)
-        return search.list(query, signal)
+        return search.list(agent as never, query, signal)
       },
     }),
     fdPath: null,

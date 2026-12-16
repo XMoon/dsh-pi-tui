@@ -114,11 +114,12 @@ let loaded: { readonly anchor: string | undefined; readonly result: BridgeLoad }
  * never throws: an unavailable dylib/addon or an unexpected struct size is a
  * classified observation, and the caller fails closed. */
 function loadBridge(dshAnchor?: string): BridgeLoad {
-  if (loaded !== undefined && loaded.anchor === dshAnchor) return loaded.result
+  const anchor = dshAnchor ?? installedDshAnchor()
+  // Cache by the effective installation, never by an omitted argument.
+  if (anchor === undefined) return { ok: false, code: 'NATIVE_UNAVAILABLE' }
+  if (loaded !== undefined && loaded.anchor === anchor) return loaded.result
   let result: BridgeLoad
   try {
-    const anchor = dshAnchor ?? installedDshAnchor()
-    if (anchor === undefined) throw new Error('native process identity: no installed DSH anchor')
     const koffi = createRequire(import.meta.url)(resolveDshKoffi(anchor)) as typeof import('koffi')
     const libproc = koffi.load(LIBPROC)
     const libsystem = koffi.load(LIBSYSTEM)
@@ -170,7 +171,7 @@ function loadBridge(dshAnchor?: string): BridgeLoad {
   } catch {
     result = { ok: false, code: 'NATIVE_UNAVAILABLE' }
   }
-  loaded = { anchor: dshAnchor, result }
+  loaded = { anchor, result }
   return result
 }
 

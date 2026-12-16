@@ -161,7 +161,7 @@ export class PiTuiPromptPresenceHostService extends TypertRemoteService {
         session === undefined
         || agent === undefined
         || agent.session !== session
-        || session.header.origin === 'subagent'
+        || (session.header.origin === 'subagent' || session.header.origin === 'side')
       ) {
         return { kind: 'refused', reason: 'session-not-live' }
       }

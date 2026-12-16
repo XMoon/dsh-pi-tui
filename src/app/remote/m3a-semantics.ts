@@ -30,7 +30,7 @@ import type { SessionWriter } from '../../runtime/session-writer-port.ts'
 import type { SubagentPort } from '../../runtime/subagent-port.ts'
 import type { RemoteConnectionGenerationSource, RemoteSessionsReadSource } from '../../runtime/remote/session-reader-remote.ts'
 import type { PiTuiSkillsRemotes } from '../../runtime/remote/skill-remote.ts'
-import type { RemoteLlmRemotes, RemoteModelDirectoryEvents, RemoteModelRemotes, RemoteModelSessionsSource } from '../../runtime/remote/model-remote.ts'
+import type { RemoteLlmRemotes, RemoteModelDirectoryEvents, RemoteModelRemotes, RemoteModelSessionsSource, RemoteModelsRemotes } from '../../runtime/remote/model-remote.ts'
 import type { RemotePendingSessionsSource } from '../../runtime/remote/pending-input-reader-remote.ts'
 import type { RemoteWriteSessionsSource } from '../../runtime/remote/session-writer-remote.ts'
 import type { RemoteSerializerSessionsSource } from '../../runtime/remote/prompt-serializer-remote.ts'
@@ -211,6 +211,7 @@ export interface RemoteM3ARuntimeSource {
   /** The ONE shared generated Remote namespaces the M3-3A adapters map. */
   readonly remote: {
     readonly session: RemoteModelRemotes & RemoteSessionFactsRemotes['session']
+    readonly models: RemoteModelsRemotes
     /** The official generated `llm` namespaces (discovery + the configurable-provider directory the ConfigPort reads from this SAME service). */
     readonly llm: RemoteLlmRemotes & RemoteConfigRuntimeSource['remote']['llm']
     readonly agentPresets: RemotePresetRemotes
@@ -351,6 +352,7 @@ export function createRemoteM3ASemantics(
     }
   const modelCatalog = new RemoteModelCatalog(
     remote.session,
+    remote.models,
     sessions,
     generation,
     remote.llm,

@@ -100,9 +100,12 @@ test('accepted-only: a registered submission is invisible until Host acceptance,
   assert.equal(identified.length, 1, 'exactly one durable message carries the submission requestId')
   assert.equal(identified[0]!.content.filter(part => part.type === 'text').map(part => part.text).join(''), text,
     'the durable message content is the submitted text')
-  await waitFor('the durable row is painted', () => fixture.vt.getViewport().join('\n').includes(text), 20_000)
-  assert.equal(fixture.vt.getViewport().join('\n').split('\n').filter(line => line.includes(text)).length, 1,
-    'the user text appears exactly once (never a pending echo plus its durable replacement)')
+  await waitFor('the durable row and its real assistant reply are painted', () =>
+    fixture.vt.getViewport().join('\n').includes('remote reply'), 20_000)
+  // The title may legitimately contain the prompt. Count actual user rows,
+  // not the title, and do not wait for the SDK's deferred echo retirement.
+  assert.equal(fixture.vt.getViewport().join('\n').split('\n').filter(line => line.trimStart().startsWith('❯ '+text)).length, 1,
+    'the user text appears exactly once (never a pending echo plus its durable replacement):\n'+fixture.vt.getViewport().join('\n'))
 
   // 4. A TRULY failed identified prompt manufactures no committed/durable
   //    display: the Host refuses empty content, the official Client retires the

@@ -767,7 +767,7 @@ test('qualifies the installed Native Client attachment and realm lifecycle', { t
         expect(identity.instanceId).toBe(host.ready.localHost.instanceId)
         expect(identity.hostPid).toBe(host.ready.localHost.hostPid)
         expect(identity.buildId).toBe(host.ready.localHost.buildId)
-        expect(identity.dshVersion).toBe('0.2.2-rc.5')
+        expect(identity.dshVersion).toBe('0.3.0-rc.2')
         expect(identity.protocol).toBe('dsh-pi-tui/local/3')
         if (process.platform === 'darwin') {
           expect(identity.kernel).toEqual({ ...host.ready.localHost.hostKernelIdentity, platform: 'darwin' })
@@ -1487,7 +1487,7 @@ test('qualifies the installed Native Client business and interaction paths', { t
           const calls = { modelCatalog: 0, presetRoster: 0, permissionCatalog: 0 }
           globalThis.fetch = async (input, init) => {
             const method = methodOf(init)
-            if (method === 'session/modelCatalog') calls.modelCatalog += 1
+            if (method === 'models/catalog') calls.modelCatalog += 1
             else if (method === 'agentPresets/list') calls.presetRoster += 1
             else if (method === 'permissionPresets/catalog') calls.permissionCatalog += 1
             return await originalFetch(input, init)
@@ -3370,7 +3370,7 @@ test('qualifies the installed Native Client business and interaction paths', { t
         expect(permissionReadback).toMatchObject({ kind: 'unknown', code: 'NATIVE_CONFIG_READBACK_STALE' })
         expect(planReadback).toMatchObject({ kind: 'unknown', code: 'NATIVE_CONFIG_READBACK_STALE' })
 
-        const catalogHold = holdMethods(['session/modelCatalog'], 1)
+        const catalogHold = holdMethods(['models/catalog'], 1)
         const heldCatalog = client.modelCatalog()
         await settleWithin(catalogHold.seen, 'catalog response hold before generation replacement')
         await replaceGeneration('catalog currentness')
@@ -3438,7 +3438,7 @@ test('qualifies the installed Native Client business and interaction paths', { t
         releases.push(rootCatalogGate.resolve)
         let rootCatalogDispatches = 0
         globalThis.fetch = async (input, init) => {
-          if (methodOf(init) !== 'session/modelCatalog') return await originalFetch(input, init)
+          if (methodOf(init) !== 'models/catalog') return await originalFetch(input, init)
           rootCatalogDispatches += 1
           const response = await originalFetch(input, init)
           rootCatalogSeen.resolve()
@@ -5605,13 +5605,10 @@ test('qualifies the installed Native Client business and interaction paths', { t
 
         const { sessionId, session, workspacePath } = await createSession(scene, client, 'child')
 
-        // S2: the existing parent was created under enabled A, so its durable
-        // policy is A; the delivery-controlled writes below never rewrite an
-        // existing Agent or Session policy.
-        const parentPolicy = await scene.waitForSessionEvent(sessionId, 0,
-          event => event.type === 'subagent/model-selection-policy',
-          'new parent durable model-selection policy')
-        expect(parentPolicy.data?.allowedModels).toEqual([{ provider: 'c1-qualification', model: 'c1' }])
+        // S2: rc.2 reads the Host model-selection setting at each delegation
+        // and no longer writes per-Session durable policy events.
+        expect(durableEvents(scene, sessionId).filter(event => event.type === 'subagent/model-selection-policy'),
+          'the new parent records no legacy model-selection policy').toHaveLength(0)
         expect(durableEvents(scene, oldParent.sessionId).length,
           'the old parent durable log stays readable').toBeGreaterThan(0)
         expect(durableEvents(scene, oldParent.sessionId).filter(event => event.type === 'subagent/model-selection-policy'),
@@ -5716,22 +5713,15 @@ test('qualifies the installed Native Client business and interaction paths', { t
         assert(child.kind === 'child')
         expect(child.id).not.toBe(sessionId)
         expect(child.parentId).toBe(sessionId)
-        // The discovered child inherits the exact parent policy A before its
-        // first model step; neither existing parent was rewritten by the later
-        // global setting changes.
-        const childPolicy = await scene.waitForSessionEvent(child.id, 0,
-          event => event.type === 'subagent/model-selection-policy',
-          'child inherited model-selection policy')
-        expect(childPolicy.data?.allowedModels).toEqual([{ provider: 'c1-qualification', model: 'c1' }])
-        const childFirstStep = await scene.waitForSessionEvent(child.id, 0,
+        // The discovered child takes its first model step; no durable legacy
+        // policy event is written to the child or retroactively to either parent.
+        await scene.waitForSessionEvent(child.id, 0,
           event => event.type === 'step/start',
           'child first model step')
-        expect(seqOf(childPolicy), 'the inherited policy initializes before the first model step').toBeLessThan(seqOf(childFirstStep))
-        const parentPolicyEvents = durableEvents(scene, sessionId).filter(event => event.type === 'subagent/model-selection-policy')
-        expect(parentPolicyEvents).toHaveLength(1)
-        expect(parentPolicyEvents[0]?.data?.allowedModels).toEqual([{ provider: 'c1-qualification', model: 'c1' }])
-        expect(durableEvents(scene, oldParent.sessionId).filter(event => event.type === 'subagent/model-selection-policy'),
-          'the old parent gained no policy from the later writes').toHaveLength(0)
+        for (const id of [child.id, sessionId, oldParent.sessionId]) {
+          expect(durableEvents(scene, id).filter(event => event.type === 'subagent/model-selection-policy'),
+            `Session ${id} records no legacy model-selection policy`).toHaveLength(0)
+        }
         const call = await scene.waitForSessionEvent(sessionId, 0,
           event => event.type === 'tool/call' && event.data?.name === 'subagent',
           'subagent tool/call')
@@ -9248,6 +9238,8 @@ test('preserves pending interactions across native root startup and replacement'
         carrierHandle = ok(await carrierClient.openSession(carrierSessionId), 'carrier-loss exact Session handle')
         const carrierCallback = defined(await waitFor('carrier-loss Native callback', () => carrierRequests[0],
           value => value !== undefined), 'carrier-loss Native callback')
+        const carrierPending = ok(await carrierClient.status(), 'carrier-loss pending status before termination')
+        expect(carrierPending.pendingInteractions, 'the carrier root counts the pending invocation before loss').toBe(1)
         const follow = defined(await waitFor('carrier-loss $events follow', () => mux!.opens().filter(open =>
           open.endpoint === '$events').at(-1), value => value !== undefined), 'carrier-loss $events follow')
         mux!.terminate(follow.socket)
@@ -9258,7 +9250,10 @@ test('preserves pending interactions across native root startup and replacement'
           return status.kind === 'ok' && status.value.transport === 'connected'
             && status.value.generationId !== beforeCarrier.generationId ? status.value : undefined
         }, value => value !== undefined, 30_000), 'carrier-loss connected replacement generation')
-        expect(replacement.pendingInteractions, 'the replacement generation keeps the pending invocation').toBe(1)
+        expect(replacement.transport, 'the replacement generation is connected').toBe('connected')
+        // The old root's local pending counter may drop when its generation's
+        // forwarded request aborts; the authoritative Host pending fact and the
+        // fresh root's same-callId settlement are asserted below.
         expect(carrierRequests, 'the old root must not re-offer the pending callback on the replacement generation').toHaveLength(1)
         expect(fixtureHelpers.readC1WorkEvents(host.workloadRoot!).some(event =>
           event.kind === 'question-settled' && event.sessionId === carrierSessionId), 'the carrier loss must leave the Host pending').toBe(false)

@@ -98,13 +98,35 @@ function hostStorageMatches(dshHome: string, needle: string | Buffer): string | 
     const stack = [root]
     while (stack.length > 0) {
       const current = stack.pop() as string
-      const stats = statSync(current)
+      let stats
+      try {
+        stats = statSync(current)
+      } catch (error) {
+        // The live Host atomically writes and renames projection-cache temp
+        // entries while this scan runs; a vanished transient is not a match.
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue
+        throw error
+      }
       if (stats.isDirectory()) {
-        for (const name of readdirSync(current)) stack.push(join(current, name))
+        let names: string[]
+        try {
+          names = readdirSync(current)
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue
+          throw error
+        }
+        for (const name of names) stack.push(join(current, name))
         continue
       }
       if (stats.size > 8 * 1024 * 1024) continue
-      if (readFileSync(current).includes(needle)) return current
+      let contents: Buffer
+      try {
+        contents = readFileSync(current)
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue
+        throw error
+      }
+      if (contents.includes(needle)) return current
     }
   }
   return undefined

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { appendFileSync, chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { appendFileSync, chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, readdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { dirname, join, resolve } from 'node:path'
 import { test } from 'vitest'
@@ -188,7 +188,7 @@ test('source pack main validates in same-filesystem staging before atomic publis
     .map(line => JSON.parse(line))
     .find(entry => entry.command === 'release:pack')
   assert.ok(release)
-  assert.equal(dirname(dirname(release.args[release.args.indexOf('--out') + 1])), fixture.outputParent)
+  assert.equal(realpathSync(dirname(dirname(release.args[release.args.indexOf('--out') + 1]))), realpathSync(fixture.outputParent))
   assert.equal(readdirSync(fixture.outputParent).some(name => name.startsWith('.dsh-source-pack-')), false)
 
 })

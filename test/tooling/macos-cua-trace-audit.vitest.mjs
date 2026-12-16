@@ -5,7 +5,7 @@
  * rc.5 every real trace was a SINGLE segment — so the cross-segment, ordering
  * and result-identity rules added for RFL-014 were never exercised by anything
  * that would fail if they were wrong. This test replays the REAL audit function
- * (`auditControlledTrace`, imported from the lane itself, not a copy) against
+ * (`auditControlledTrace`, imported from the shared audit module, not a copy) against
  * synthetic traces: three positive shapes that must be admitted, and four
  * negative shapes that must be refused for the exact reason they are unsafe.
  *
@@ -29,7 +29,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'vitest'
 
-import { auditControlledTrace, classifyDisconnectSettlements } from '../../scripts/smoke/macos-cua-parity.mjs'
+import { auditControlledTrace, classifyDisconnectSettlements } from '../support/macos-cua-parity-audit.mjs'
 
 const PID = 4242
 const RUN_TOKEN = 'cua-blank-abc12345'

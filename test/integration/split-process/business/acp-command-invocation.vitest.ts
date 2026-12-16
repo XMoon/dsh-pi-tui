@@ -619,8 +619,8 @@ test('the live command catalog routes feedback, native Skills and workspace scop
       'the official Session working-directory change', changeActionStart)
     expect(changed.sessionId).toBe(sessionA)
     const changeEvent = await scene.waitForSessionEvent(sessionA, changeMark,
-      event => event.type === 'working-directory/change' && eventData(event).cwd === scopeB,
-      'the durable working-directory/change')
+      event => event.type === 'workspace-root/change' && eventData(event).cwd === scopeB,
+      'the durable workspace-root/change')
     expect(eventData(changeEvent).cwd, 'the change names the canonical B workspace').toBe(scopeB)
     const scopedB = await waitForCatalog(main, sessionA, aCatalogCount,
       names => names.includes(SCOPE_B_SKILL_NAME) && !names.includes(SKILL_NAME)
@@ -629,7 +629,7 @@ test('the live command catalog routes feedback, native Skills and workspace scop
     aCatalogCount = scopedB.count
     expect(scopedB.names).not.toContain(DISABLED_SKILL_NAME)
     expect((scene.sessionEvents(sessionAControl) ?? [])
-      .some(event => event.type === 'working-directory/change'),
+      .some(event => event.type === 'workspace-root/change'),
     'changing A never changes the independent control root').toBe(false)
     expect(catalogNames(raw.updates(sessionAControl)
       .filter(entry => entry.update.sessionUpdate === 'available_commands_update').at(-1)?.update),
@@ -641,8 +641,8 @@ test('the live command catalog routes feedback, native Skills and workspace scop
       { sessionId: sessionA, path: scopeA }, 'lifecycle-working-directory-set',
       'the official restore of the original working directory', restoreActionStart)
     await scene.waitForSessionEvent(sessionA, restoreMark,
-      event => event.type === 'working-directory/change' && eventData(event).cwd === scopeA,
-      'the restored working-directory/change')
+      event => event.type === 'workspace-root/change' && eventData(event).cwd === scopeA,
+      'the restored workspace-root/change')
     const restored = await waitForCatalog(main, sessionA, aCatalogCount,
       names => names.includes(SKILL_NAME) && names.includes(SECOND_SKILL_NAME)
         && !names.includes(SCOPE_B_SKILL_NAME) && names.includes('feedback') && names.includes('compact'),

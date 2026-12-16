@@ -43,14 +43,14 @@ export function prepareDarwinKoffiTestAnchor() {
   mkdirSync(subprocessDir, { recursive: true })
   writeFileSync(join(dshDir, 'package.json'), `${JSON.stringify({
     name: '@deepseek-ai/dsh',
-    version: '0.2.2-rc.5',
+    version: '0.3.0-rc.2',
   }, null, 2)}\n`)
   const requireFromScript = createRequire(import.meta.url)
   const koffiEntry = requireFromScript.resolve('koffi')
   const koffiVersion = JSON.parse(readFileSync(join(dirname(koffiEntry), 'package.json'), 'utf8')).version
   writeFileSync(join(subprocessDir, 'package.json'), `${JSON.stringify({
     name: '@deepseek-ai/dsh-subprocess-local',
-    version: '0.2.2-rc.5',
+    version: '0.3.0-rc.2',
     dependencies: { koffi: koffiVersion },
   }, null, 2)}\n`)
   cpSync(dirname(koffiEntry), join(root, 'node_modules', 'koffi'), { recursive: true, dereference: true })

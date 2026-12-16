@@ -50,7 +50,7 @@ const silentDiag = {
   debug: () => {}, info: () => {}, warn: () => {}, error: () => {}, dispose: () => {},
 } as unknown as Diag
 
-const PROFILE = { name: 'pi-tui', dir: '/home/.dsh/profiles/pi-tui', home: '/home/.dsh', installAnchor: '/x/@deepseek-ai/dsh/package.json', cwd: '/work' }
+const PROFILE = { name: 'pi-tui', dir: '/home/.dsh/profiles/pi-tui', home: '/home/.dsh', installAnchor: '/x/@deepseek-ai/dsh/package.json', cwd: '/work', overlayPaths: [] }
 
 // ── pure helpers ─────────────────────────────────────────────────────────
 
@@ -832,6 +832,7 @@ test('apply resolves packageRoot/dshVersion lazily for control while sibling ent
     dir: profileDir,
     home,
     installAnchor: missingAnchor,
+    overlayPaths: [],
     cwd: root,
   }
   const disposers: Array<() => unknown> = []

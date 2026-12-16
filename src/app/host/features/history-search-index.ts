@@ -42,7 +42,7 @@ export const HISTORY_SEARCH_SQLITE_USER_VERSION = 3
  * Semantic contract of one durable source proof. Bump only when the projection
  * or the proof semantics change: proofs from an older contract are not reused.
  */
-export const HISTORY_SEARCH_SOURCE_PROOF_CONTRACT_VERSION = 3
+export const HISTORY_SEARCH_SOURCE_PROOF_CONTRACT_VERSION = 4
 
 const DATABASE_FILE = 'v3.sqlite'
 const PRIVATE_DIRECTORY = '.dsh-pi-tui'

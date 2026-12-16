@@ -10,9 +10,7 @@
  * path is the OFFICIAL Host authority's (`ctx.fileReferences.list` through the
  * port), whose candidates arrive already filtered, ranked and bounded. The
  * sessionless `HostFileScope { kind: 'workspace', workspaceId }` route is the
- * OFFICIAL `WorkspaceFileSearch`
- * (`runtime/direct/file-completion/official-workspace-search.ts`) — this
- * finder never answers it.
+ * official WorkspaceFiles service — this finder never answers it.
  *
  * It owns the Direct Host process's own PATH/PATHEXT finder detection, its
  * `node:fs` facts and its fd/fdfind process. The small syscall-level

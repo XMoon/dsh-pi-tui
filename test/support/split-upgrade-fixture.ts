@@ -566,6 +566,7 @@ class Scene implements UpgradeScene {
   readonly pair: UpgradePairFacts
   readonly installation: InstallationFacts
   readonly initialOldProfile: InstalledPackageFacts
+  readonly #previousNativeAnchor: string | undefined
   readonly #supervisor: SupervisorClient
   readonly #c1Work: { patchPath: string }
   /** The native manager of this Scene, or undefined for a default Scene. */
@@ -604,6 +605,8 @@ class Scene implements UpgradeScene {
     mkdirSync(join(this.workRoot, 'trace'), { recursive: true, mode: 0o700 })
     mkdirSync(join(this.workRoot, 'artifacts'), { recursive: true, mode: 0o700 })
     mkdirSync(join(this.workRoot, 'clients'), { recursive: true, mode: 0o700 })
+    this.#previousNativeAnchor = process.env.SPLIT_PROCESS_DSH_ANCHOR
+    if (process.platform === 'darwin') process.env.SPLIT_PROCESS_DSH_ANCHOR = this.installation.anchor
   }
 
   get supervisorPids(): { worker: number; supervisor: number | undefined } {
@@ -1152,6 +1155,10 @@ class Scene implements UpgradeScene {
       } catch (error) {
         errors.push(asError(error))
       }
+    }
+    if (process.platform === 'darwin' && process.env.SPLIT_PROCESS_DSH_ANCHOR === this.installation.anchor) {
+      if (this.#previousNativeAnchor === undefined) delete process.env.SPLIT_PROCESS_DSH_ANCHOR
+      else process.env.SPLIT_PROCESS_DSH_ANCHOR = this.#previousNativeAnchor
     }
     if (errors.length > 0) {
       throw new AggregateError(errors, `upgrade Scene cleanup failed with ${String(errors.length)} error(s); evidence root: ${this.workRoot}`)

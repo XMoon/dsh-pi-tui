@@ -890,7 +890,7 @@ export class ScheduleWorkspaceController {
       return undefined
     }
 
-    const candidates = rows.filter(row => row.origin !== 'subagent')
+    const candidates = rows.filter(row => (row.origin !== 'subagent' && row.origin !== 'side'))
     this.availableSessionIds = candidates.map(row => row.id)
     this.sessions = candidates.map(row => ({ id: row.id }))
     this.sessionRosterState = 'ready'

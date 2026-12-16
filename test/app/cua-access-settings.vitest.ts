@@ -14,7 +14,6 @@ import assert from 'node:assert/strict'
 import { test } from 'vitest'
 import {
   CuaAccessSettingsController,
-  CUA_BUNDLE_NAME,
   cuaActionAdmitted,
   type CuaAccessSettingsSnapshot,
   type CuaActionCapture,
@@ -68,25 +67,22 @@ function cuaPort(overrides: Partial<CuaAccessPort> = {}): { port: CuaAccessPort;
   return { port, calls }
 }
 
-function pluginManager(bundle?: { enabled: boolean; availability?: 'installation' | 'profile' | 'missing'; version?: string; error?: { code: string } }): PluginManagerPort {
+function computerUse(enabled = true) {
+  const generation = {}
+  return {
+    readFresh: async () => ({ enabled, revision: 1, generation }),
+    setEnabled: async () => ({ kind: 'rejected' as const, reason: 'not configured for mutation' }),
+  }
+}
+
+function pluginManager(bundle?: { enabled: boolean; version?: string }): PluginManagerPort {
   return {
     snapshot: async () => ({
-      bundles: bundle === undefined
-        ? []
-        : [{
-          name: CUA_BUNDLE_NAME,
-          official: true,
-          availability: bundle.availability ?? 'installation',
-          enabled: bundle.enabled,
-          installed: false,
-          optional: true,
-          removable: false,
-          rows: [],
-          overrides: [],
-          ...(bundle.version === undefined ? {} : { version: bundle.version }),
-          ...(bundle.error === undefined ? {} : { error: bundle.error }),
-        }],
-      plugins: [],
+      bundles: [],
+      plugins: [
+        { entryId: 'ui-cua', patchId: 'ui-cua', moduleName: '@deepseek-ai/dsh-cua', enabled: true, fiberPhase: 'active' },
+        ...(bundle?.enabled ? [{ entryId: 'cua-macos', patchId: 'cua-macos', moduleName: '@deepseek-ai/dsh-cua-macos', enabled: true, fiberPhase: 'active' }] : []),
+      ],
       registries: {} as never,
       exemptions: [],
       exemptionWarnings: [],
@@ -139,6 +135,7 @@ function controller(options: {
   const controller = new CuaAccessSettingsController({
     cuaAccess: port,
     pluginManager: pluginManager(options.bundle ?? { enabled: true, version: '0.2.2-rc.5' }),
+    computerUse: computerUse(options.bundle?.enabled ?? true),
     presetDefault: options.preset ?? presetDefault().config,
     locale: () => 'zh',
     diag: quietDiag,
@@ -163,6 +160,7 @@ test('a failed system read never blocks the application/PTC facts, and no icon r
   const page = new CuaAccessSettingsController({
     cuaAccess: fake.port,
     pluginManager: pluginManager({ enabled: true, version: '0.2.2-rc.5' }),
+    computerUse: computerUse(),
     presetDefault: presetDefault().config,
     locale: () => 'zh',
     diag: quietDiag,
@@ -207,6 +205,7 @@ test('a superseded connection read becomes Unknown and never keeps a stale Allow
       readSystemStatus: async () => { throw new SupersededReadError('connection changed') },
     },
     pluginManager: pluginManager({ enabled: true }),
+    computerUse: computerUse(),
     presetDefault: presetDefault().config,
     locale: () => 'zh',
     diag: quietDiag,
@@ -265,6 +264,7 @@ test('revoke and retry keep the exact painted id and admit ONE write at a time',
   const page = new CuaAccessSettingsController({
     cuaAccess: fake.port,
     pluginManager: pluginManager({ enabled: true }),
+    computerUse: computerUse(),
     presetDefault: presetDefault().config,
     locale: () => 'zh',
     diag: quietDiag,
@@ -301,6 +301,7 @@ test('a generation rollover during an in-flight write keeps admission and publis
   const page = new CuaAccessSettingsController({
     cuaAccess: fake.port,
     pluginManager: pluginManager({ enabled: true }),
+    computerUse: computerUse(),
     presetDefault: presetDefault().config,
     locale: () => 'zh',
     diag: quietDiag,
@@ -426,6 +427,7 @@ function manualController(options: {
   return new CuaAccessSettingsController({
     cuaAccess: options.port,
     pluginManager: pluginManager({ enabled: true }),
+    computerUse: computerUse(),
     presetDefault: options.preset ?? presetDefault().config,
     locale: () => 'zh',
     diag: quietDiag,
@@ -561,16 +563,16 @@ test('a same-basis unobservable failure keeps its receipt and only an adequate e
   await page.dispose()
 })
 
-test('an explicit unsupported Host denies every CUA write kind, while a failed system read stays usable', async () => {
+test('Windows refuses macOS permission operations but retains official application and PTC controls', async () => {
   const actions: string[] = []
   const winPort: CuaAccessPort = {
     ...cuaPort().port,
     readSystemStatus: async () => ({
-      platform: 'win32',
+      platform: 'windows',
       sessionLocked: false,
       captureAvailable: false,
       elevated: false,
-      helper: { pid: 7, name: 'DSH Computer Use' },
+      helper: { name: 'DSH Computer Use' },
     }),
     requestPermission: async () => { actions.push('request'); return STATUS },
     openSettings: async () => { actions.push('open') },
@@ -583,22 +585,18 @@ test('an explicit unsupported Host denies every CUA write kind, while a failed s
   await win.refresh()
   const base = win.getSnapshot()
   assert.equal(base.system.phase, 'ready')
-  assert.equal((base.system.value as { platform: string }).platform, 'win32')
-  const attempts: Array<{ kind: string; run: () => Promise<void> }> = [
-    { kind: 'request', run: async () => { await win.requestPermission(capture(base, 'request', { permission: 'accessibility' })) } },
-    { kind: 'open', run: async () => { await win.openSettings(capture(base, 'open', { permission: 'accessibility' })) } },
-    { kind: 'preset', run: async () => { await win.setPtcDefault(capture(base, 'preset')) } },
-    { kind: 'persistent-ptc', run: async () => { await win.enablePersistentPtc(capture(base, 'persistent-ptc')) } },
-    { kind: 'revoke', run: async () => { await win.revoke(capture(base, 'revoke', { applicationId: 'app-1', applicationGroup: 'allowed' })) } },
-    { kind: 'retry', run: async () => { await win.retryApproval(capture(base, 'retry', { applicationId: 'app-2', applicationGroup: 'refused' })) } },
-  ]
-  for (const attempt of attempts) {
-    await attempt.run()
-    assert.equal(win.getSnapshot().action?.state, 'failed', `${attempt.kind} must be denied`)
-    assert.match(win.getSnapshot().action?.text ?? '', /supports macOS only/u, `${attempt.kind} carries the unsupported reason`)
-  }
-  assert.deepEqual(actions, [], 'no CUA write reaches any kind-specific port method on win32')
-  assert.deepEqual(preset.calls, [], 'no guarded preset write runs on win32')
+  assert.equal((base.system.value as { platform: string }).platform, 'windows')
+  await win.requestPermission(capture(base, 'request', { permission: 'accessibility' }))
+  assert.equal(win.getSnapshot().action?.state, 'failed')
+  await win.openSettings(capture(win.getSnapshot(), 'open', { permission: 'accessibility' }))
+  assert.equal(win.getSnapshot().action?.state, 'failed')
+  await win.enablePersistentPtc(capture(win.getSnapshot(), 'persistent-ptc'))
+  await win.revoke(capture(win.getSnapshot(), 'revoke', { applicationId: 'app-1', applicationGroup: 'allowed' }))
+  await win.retryApproval(capture(win.getSnapshot(), 'retry', { applicationId: 'app-2', applicationGroup: 'refused' }))
+  await win.setPtcDefault(capture(win.getSnapshot(), 'preset'))
+  assert.deepEqual(actions, ['persist', 'revoke:app-1', 'retry:app-2'])
+  assert.deepEqual(preset.calls, ['guarded:ptc:4'])
+  await win.dispose()
   // The independent application policy stays usable when only the system read fails.
   const failedSystem = manualController({
     port: {
@@ -655,6 +653,7 @@ test('a roster read that crosses a silent replacement starts no downstream old-g
   })
   const page = new CuaAccessSettingsController({
     cuaAccess: port.port,
+    computerUse: computerUse(),
     pluginManager: {
       snapshot: async () => {
         rosterCalls += 1
@@ -703,6 +702,7 @@ test('a silent Direct provider replacement during a read is never adopted as the
   const page = new CuaAccessSettingsController({
     cuaAccess: fake.port,
     pluginManager: pluginManager({ enabled: true }),
+    computerUse: computerUse(),
     presetDefault: presetDefault().config,
     locale: () => 'zh',
     diag: quietDiag,
@@ -744,6 +744,7 @@ test('a silent Direct replacement before an action dispatches nothing and states
   const page = new CuaAccessSettingsController({
     cuaAccess: port,
     pluginManager: pluginManager({ enabled: true }),
+    computerUse: computerUse(),
     presetDefault: presetDefault().config,
     locale: () => 'zh',
     diag: quietDiag,
@@ -772,6 +773,7 @@ test('a write rejection from a silently replaced Direct provider is unknown, not
   const page = new CuaAccessSettingsController({
     cuaAccess: port,
     pluginManager: pluginManager({ enabled: true }),
+    computerUse: computerUse(),
     presetDefault: presetDefault().config,
     locale: () => 'zh',
     diag: quietDiag,
@@ -798,6 +800,7 @@ test('a refresh publishes a read-only `reading` state without claiming an accept
   const page = new CuaAccessSettingsController({
     cuaAccess: { ...cuaPort().port, readSystemStatus: async () => await pending },
     pluginManager: pluginManager({ enabled: true }),
+    computerUse: computerUse(),
     presetDefault: presetDefault().config,
     locale: () => 'zh',
     diag: quietDiag,
@@ -819,6 +822,7 @@ test('dispose discards a late read and drops every listener', async () => {
   const page = new CuaAccessSettingsController({
     cuaAccess: { ...cuaPort().port, readSystemStatus: async () => { entered.resolve(); return await pending } },
     pluginManager: pluginManager({ enabled: true }),
+    computerUse: computerUse(),
     presetDefault: presetDefault().config,
     locale: () => 'zh',
     diag: quietDiag,

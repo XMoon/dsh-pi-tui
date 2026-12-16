@@ -10,6 +10,7 @@
  * @module @xmoon76/dsh-pi-tui/file-completion-convergence.test
  */
 
+import { workspaceFileFixture } from '../support/app-harness.ts'
 import assert from 'node:assert/strict'
 import { createAppLifecycleGuard } from '../support/app-lifecycle-guard.ts'
 import { afterEach, test } from 'vitest'
@@ -28,7 +29,8 @@ import { HostDiscoveryDriver, resolveFdPath } from '../../src/runtime/remote/fil
 import { testLifecycle, type TestLifecycle } from '../support/temp-lifecycle.ts'
 
 function hostFilePort(deps: PiTuiHostFileReferenceBridgeDeps): HostFilePort {
-  const runtime = createPiTuiHostFileReferenceRuntime(deps)
+  const files = workspaceFileFixture()
+  const runtime = createPiTuiHostFileReferenceRuntime({ ...deps, workspaceFiles: () => files })
   const generation = { id: 1 }
   return new RemoteHostFilePort(
     {
@@ -417,9 +419,7 @@ test('matrix: the OFFICIAL workspace listing never offers a symlinked directory'
   symlinkSync('real', link)
   const provider = new MentionProvider([], root, workspacePort(root), undefined, workspaceScope(root))
   const result = await provider.getSuggestions(['@lin'], 0, '@lin'.length, { signal: abort })
-  assert.ok(result !== null)
-  assert.ok(!result.items.some(item => item.value.startsWith('@linkdir')),
-    'the official discovery classifies the symlink as neither a file nor a directory candidate')
+  assert.equal(result, null, 'official workspace search excludes symlinks')
   // The Session explicit scope still follows the link the user names.
   const sessionProvider = new MentionProvider([], root, sessionPort(root), undefined, SESSION_SCOPE)
   const listed = await sessionProvider.getSuggestions(['@linkdir/'], 0, '@linkdir/'.length, { signal: abort })

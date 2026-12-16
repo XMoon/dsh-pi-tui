@@ -1122,12 +1122,12 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
   ].join('\u0000')
 
   const rosterMetadataSemanticsOf = (rows: readonly SessionBrowserRow[]): string => rows
-    .filter((row) => row.origin !== 'subagent')
+    .filter((row) => (row.origin !== 'subagent' && row.origin !== 'side'))
     .map(rowMetadataSemanticsOf)
     .join('\u0001')
 
   const rosterSemanticsOf = (rows: readonly SessionBrowserRow[]): string => rows
-    .filter((row) => row.origin !== 'subagent')
+    .filter((row) => (row.origin !== 'subagent' && row.origin !== 'side'))
     .map((row) => `${rowMetadataSemanticsOf(row)}\u0000${row.blank === undefined ? 'unknown' : row.blank ? 'true' : 'false'}`)
     .join('\u0001')
 
@@ -1165,7 +1165,7 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
     const metadataChanged = panel.listRevision === 0
       || rosterMetadataSemanticsOf(listedRows) !== rosterMetadataSemanticsOf(panel.rosterRows)
     panel.rosterSemantics = semantics
-    panel.rosterRows = listedRows.filter((row) => row.origin !== 'subagent')
+    panel.rosterRows = listedRows.filter((row) => (row.origin !== 'subagent' && row.origin !== 'side'))
     panel.rows = rowsWithWorkspaceMetadata(panel, panel.rosterRows)
     panel.listState = panel.rows.length === 0 ? 'empty' : 'ready'
     panel.listError = undefined

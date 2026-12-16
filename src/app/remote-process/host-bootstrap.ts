@@ -196,11 +196,11 @@ interface CordisInspectRegistryLike {
   list(): readonly CordisInspectProviderLike[]
 }
 
-/** The four first-party Host inspect providers the Split Host registers once. */
-const REQUIRED_HOST_INSPECT_PROVIDERS = ['Service', 'Event', 'Config', 'Tool'] as const
+/** The five first-party Host inspect providers the Split Host registers once. */
+const REQUIRED_HOST_INSPECT_PROVIDERS = ['Service', 'Event', 'Config', 'Runtime', 'Tool'] as const
 
 /**
- * Prove the process-global Cordis inspect registry holds the four Host
+ * Prove the process-global Cordis inspect registry holds the five Host
  * providers exactly once. The Loader row being ACTIVE alone is not proof: the
  * official plugin registers inside its Fiber, so an absent or duplicate
  * provider must fail Host Ready before publication.
@@ -226,6 +226,7 @@ const OFFICIAL_TYPERT_BINDINGS = [
   { serviceKey: 'sessionController', namespace: 'session' },
   { serviceKey: 'fileUploads', namespace: 'fileUploads' },
   { serviceKey: 'settingsController', namespace: 'settings' },
+  { serviceKey: 'modelController', namespace: 'models' },
   { serviceKey: 'deepseekAccount', namespace: 'account' },
   // The Host Workspace Remote owner the bundle mounts: `workspace/create` and
   // `follow` reach the registry only through this binding, so a readable
@@ -240,6 +241,7 @@ const OFFICIAL_TYPERT_BINDINGS = [
 
 /** The official Loader owners whose package identity must be unique. */
 const OFFICIAL_LOADER_OWNER_PACKAGES = [
+  { owner: 'authenticationToken', id: 'authentication-token', name: '@deepseek-ai/dsh-host-authentication-token' },
   { owner: 'workspaceRegistry', id: 'workspace', name: '@deepseek-ai/dsh-workspace' },
   { owner: 'workspaceController', id: 'workspace-controller', name: '@deepseek-ai/dsh-api-workspace-controller' },
   // The ONE official Host directory-browse backend the Workspace Controller's
@@ -251,6 +253,7 @@ const OFFICIAL_LOADER_OWNER_PACKAGES = [
   // account Typert owner: the Host-only overlay must not mount a second
   // controller row.
   { owner: 'deepseekAccount', id: 'deepseek-account', name: '@deepseek-ai/dsh-deepseek-account' },
+  { owner: 'cordisHostRunner', id: 'cordis-host-runner', name: '@deepseek-ai/dsh-cordis-host-runner' },
   // The legacy Split Host config compatibility carrier: cold-start admission
   // requires this exact Loader row to be active before the root-owned business
   // runtime mounts.
@@ -343,13 +346,13 @@ export function verifyRootRuntimeOwner(
     throw new Error('local host entry: the root-owned pi-tui-host-runtime-owner fiber is missing')
   }
   const root = (context as unknown as {
-    readonly root?: {
+    readonly [symbols.root]?: {
       readonly fiber?: { readonly uid?: number | null }
       readonly registry?: {
         get(plugin: unknown): { readonly fibers?: Iterable<unknown>; readonly callback?: unknown } | undefined
       }
     }
-  }).root
+  })[symbols.root]
   const rootFiber = root?.fiber
   if (rootFiber === undefined || typeof rootFiber.uid !== 'number') {
     throw new Error('local host entry: the official Host root fiber is unavailable')
@@ -418,6 +421,7 @@ export function collectHostEntryStatus(
     // event source on the Host-only overlay; the base Gateway is reused, not
     // remounted.
     connection: activeIds('split-host-connection'),
+    authenticationToken: activeIds('authentication-token'),
     apiRemotes: activeIds('split-host-api-remotes'),
     typertGateway: activeIds('typert-gateway'),
     // The six official Session-serving rows and the ONE built-in PiTui Host
@@ -430,9 +434,7 @@ export function collectHostEntryStatus(
     deepseekAccount: activeIds('deepseek-account'),
     sessionLogExport: activeIds('split-host-session-log-download'),
     piTuiHostRuntimeConfig: activeIds('split-host-pi-tui-runtime'),
-    // The ONE process-global Cordis inspect provider registration. A missing,
-    // inactive or duplicated row is a Host composition failure.
-    cordisInspectProviders: activeIds('split-host-cordis-inspect-providers'),
+    cordisHostRunner: activeIds('cordis-host-runner'),
     // The pre-existing bundle rows must remain the sole owners: Performance
     // publishes `piTuiPerformanceReady`, Visual Tools stays an independent row.
     performance: activeIds('pi-tui-performance-host'),
@@ -468,7 +470,7 @@ export function collectHostEntryStatus(
     }
   }
   // The node-level Loader row is only a carrier: the real registration lives in
-  // the official registry. Prove the four Host providers exist exactly once.
+  // the official registry. Prove the five Host providers exist exactly once.
   assertHostInspectProviders(context)
   const services: Record<string, boolean> = {}
   for (const service of REMOTE_HOST_PREREQUISITE_SERVICES) {

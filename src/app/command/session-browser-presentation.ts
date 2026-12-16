@@ -224,7 +224,7 @@ export function classifySessionBrowserRow(
   // The accepted Activity sample is the single parent-running authority. The
   // root view only supplies predecessor/unread and child positives.
   const working = exactActivity?.running === true || (childRunning ?? 0) > 0
-  const normal = row.origin !== 'subagent'
+  const normal = (row.origin !== 'subagent' && row.origin !== 'side')
   return {
     priority: answerable ? 'needs' : working ? 'working' : completionUnread ? 'unread' : 'recent',
     pending,

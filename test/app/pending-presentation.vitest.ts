@@ -47,7 +47,7 @@ test('the join splits queued to the pane and preserves the Context/User/Context 
       { id: 'c', placement: 'context', content: text('C') },
     ],
   }
-  const rows = buildPendingPresentation({ pending: snapshot, submissions: [], textOf })
+  const rows = buildPendingPresentation({ hasDurableUserRpcId: () => false, pending: snapshot, submissions: [], textOf })
   assert.deepEqual(rows.queued.map(row => row.id), ['q'], 'only the queued occurrence enters the pane')
   assert.deepEqual(
     rows.tail.map(item => item.kind),
@@ -61,7 +61,7 @@ test('the join splits queued to the pane and preserves the Context/User/Context 
 })
 
 test('an unavailable pending projection yields an empty join (no fabricated rows)', () => {
-  const rows = buildPendingPresentation({ pending: undefined, submissions: [], textOf })
+  const rows = buildPendingPresentation({ hasDurableUserRpcId: () => false, pending: undefined, submissions: [], textOf })
   assert.deepEqual(rows, { queued: [], tail: [], running: false })
 })
 
@@ -72,7 +72,7 @@ test('a context occurrence never correlates with a same-text human local echo', 
     running: true,
     items: [{ id: 'ctx-1', placement: 'context', content: text('same') }],
   }
-  const rows = buildPendingPresentation({
+  const rows = buildPendingPresentation({ hasDurableUserRpcId: () => false,
     pending: snapshot,
     submissions: [echo('req-1', 'steering', 'same')],
     textOf,
@@ -91,7 +91,7 @@ test('only a real user rpcId identity suppresses the matching human local echo',
       { id: 'ctx-1', placement: 'context', content: text('same') },
     ],
   }
-  const rows = buildPendingPresentation({
+  const rows = buildPendingPresentation({ hasDurableUserRpcId: () => false,
     pending: snapshot,
     submissions: [
       echo('req-1', 'steering', 'same'),
@@ -103,6 +103,17 @@ test('only a real user rpcId identity suppresses the matching human local echo',
   const userRows = rows.tail.filter(item => item.kind === 'user').map(item => item.row)
   assert.deepEqual(userRows.map(row => row.rpcId), ['req-1', 'req-2'],
     'the authoritative rpc row replaces req-1; req-2 stays distinct')
+  // rc.2 keeps the accepted echo until the inbox watermark and frame retire.
+  // During that overlap the durable row wins over both stale representations.
+  const admitted = buildPendingPresentation({
+    hasDurableUserRpcId: id => id === 'req-1',
+    pending: snapshot,
+    submissions: [echo('req-1', 'steering', 'same'), echo('req-2', 'steering', 'same')],
+    textOf,
+  })
+  assert.deepEqual(admitted.tail.map(item => item.kind === 'user' ? item.row.rpcId : item.row.id),
+    ['ctx-1', 'req-2'], 'only the exact admitted identity disappears from the tail')
+
 })
 
 // ── 9.3 Real TUI pending Context render ─────────────────────────────────────

@@ -44,7 +44,7 @@ export function chooseContinueSession(
   // SB-3: an archived Session is never the `-c` continue target; an
   // unprovable archive set is impossible here because the caller only passes a
   // validated baseline's complete sets.
-  return rows.find(row => row.origin !== 'subagent' && members.has(row.id) && !archived.has(row.id))?.id
+  return rows.find(row => (row.origin !== 'subagent' && row.origin !== 'side') && members.has(row.id) && !archived.has(row.id))?.id
 }
 
 /** Whether EVERY eligible continue candidate of one Workspace is archived (the
@@ -55,7 +55,7 @@ export function allContinueCandidatesArchived(
   archivedSessionIds: readonly string[],
 ): boolean {
   const members = new Set(workspaceSessionIds)
-  const candidates = rows.filter(row => row.origin !== 'subagent' && members.has(row.id))
+  const candidates = rows.filter(row => (row.origin !== 'subagent' && row.origin !== 'side') && members.has(row.id))
   if (candidates.length === 0) return false
   const archived = new Set(archivedSessionIds)
   return candidates.every(row => archived.has(row.id))

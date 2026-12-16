@@ -58,6 +58,10 @@ export const SETTINGS_DIRECT_PAGE_STUBS = {
   },
   /** The shipped profile-wide visual-tools default: both tools registered and
    *  no USER override. The `/settings` snapshot reads it on every open. */
+  computerUse: {
+    readFresh: async () => undefined,
+    setEnabled: async () => ({ kind: 'rejected' as const, reason: 'not mounted' }),
+  },
   visualTools: {
     read: () => ({ enabled: true, revision: 1, generation: SETTINGS_CONFIG_GENERATION, userOverridden: false, applied: true }),
     setEnabled: async (_enabled: boolean, _revision: number, _generation: object) => ({ kind: 'accepted' as const }),
@@ -115,6 +119,7 @@ export function settingsDirectPageConfig(config: Record<string, unknown>): Recor
     authorization: { ...SETTINGS_DIRECT_PAGE_STUBS.authorization, ...(own.authorization ?? {}) },
     credentials: { ...SETTINGS_DIRECT_PAGE_STUBS.credentials, ...(own.credentials ?? {}) },
     account: { ...SETTINGS_DIRECT_PAGE_STUBS.account, ...(own.account ?? {}) },
+    computerUse: { ...SETTINGS_DIRECT_PAGE_STUBS.computerUse, ...(own.computerUse ?? {}) },
     visualTools: { ...SETTINGS_DIRECT_PAGE_STUBS.visualTools, ...(own.visualTools ?? {}) },
     webStartupPreference: { ...SETTINGS_DIRECT_PAGE_STUBS.webStartupPreference, ...(own.webStartupPreference ?? {}) },
     backendStartupPreference: { ...SETTINGS_DIRECT_PAGE_STUBS.backendStartupPreference, ...(own.backendStartupPreference ?? {}) },

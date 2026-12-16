@@ -124,19 +124,11 @@ function setup(options: {
   }
   const pluginManager = {
     snapshot: async () => ({
-      bundles: [{
-        name: '@deepseek-ai/dsh-cua-bundle',
-        official: true,
-        availability: 'installation',
-        enabled: true,
-        installed: false,
-        optional: true,
-        removable: false,
-        rows: [],
-        overrides: [],
-        version: '0.2.2-rc.5',
-      }],
-      plugins: [],
+      bundles: [],
+      plugins: [
+        { entryId: 'ui-cua', patchId: 'ui-cua', moduleName: '@deepseek-ai/dsh-cua', enabled: true, fiberPhase: 'active' },
+        { entryId: 'cua-macos', patchId: 'cua-macos', moduleName: '@deepseek-ai/dsh-cua-macos', enabled: true, fiberPhase: 'active' },
+      ],
       registries: {},
       exemptions: [],
       exemptionWarnings: [],
@@ -214,6 +206,7 @@ function setup(options: {
     config: settingsDirectPageConfig({
       configReadiness: () => 'ready' as const,
       presetDefault,
+      computerUse: { readFresh: async () => ({ enabled: true, revision: 1, generation: presetGeneration }), setEnabled: async () => ({ kind: 'rejected', reason: 'not configured for mutation' }) },
       footerCustomItems: { rawForPersistence: () => ({ kind: 'detached' as const, value: [] }) },
       permissions: { presetNames: () => [], defaultPreset: () => undefined, approvalOverrideOf: () => undefined },
       subagentLimits: {
@@ -373,7 +366,7 @@ test('the Tools row selection performs no CUA IO; the explicit Open mounts ONE O
   await press(h.vt, '\r')
   await h.vt.waitForRender()
   assert.notEqual(h.page(), undefined, 'the explicit Open mounts the real page')
-  await waitForText(h, 'Bundle: Enabled')
+  await waitForText(h, 'Computer Use: Enabled')
   const text = h.view()
   assert.match(text, /Accessibility: Allowed/u)
   assert.match(text, /Screen Recording: Not allowed/u)
@@ -389,7 +382,7 @@ test('the Tools row selection performs no CUA IO; the explicit Open mounts ONE O
 test('the real 44x8 frame keeps the first missing permission and its exact Request sink', async () => {
   const h = setup({ columns: 44, rows: 8 })
   await openComputerUse(h)
-  await waitForText(h, 'Bundle: Enabled')
+  await waitForText(h, 'Computer Use: Enabled')
   const text = h.view()
   assert.match(text, /Host: macOS/u)
   assert.match(text, /Screen Recording: Not allowed/u)
@@ -539,7 +532,7 @@ test('the Applications workbench completes a real pointer select → open → co
   assert.match(h.view(), /Always allowed/u, 'the receipt page returns to the List')
   await press(h.vt, '\x1b')
   await h.vt.waitForRender()
-  assert.match(h.view(), /Bundle: Enabled/u, 'the local rail Back returns to the Overview')
+  assert.match(h.view(), /Computer Use: Enabled/u, 'the local rail Back returns to the Overview')
   // The real page Back then retires THIS instance and returns to the Rows.
   await press(h.vt, '\x1b')
   await h.vt.waitForRender()
@@ -691,7 +684,7 @@ test('an invalidated Overview risk retires before the next paint and the stale d
   // The page retires the invalidated confirmation in its observation
   // subscription; the next NATURALLY scheduled frame is a coherent Overview.
   await h.vt.waitForRender()
-  assert.match(h.view(), /Bundle: Enabled/u, 'the next frame is the Overview tenant')
+  assert.match(h.view(), /Computer Use: Enabled/u, 'the next frame is the Overview tenant')
   assert.doesNotMatch(h.view(), /Confirm \[Enter\]/u)
   await press(h.vt, 'y')
   await h.vt.waitForRender()
@@ -752,7 +745,7 @@ test('the Applications rail Back returns to the SAME mounted Overview without a 
   await press(h.vt, '\x1b')
   await h.vt.waitForRender()
   assert.equal(h.page(), page, 'the SAME page instance kept the seat')
-  assert.match(h.view(), /Bundle: Enabled/u, 'the Overview is painted again in this lease')
+  assert.match(h.view(), /Computer Use: Enabled/u, 'the Overview is painted again in this lease')
   assert.equal(h.calls.filter(call => call.startsWith('read:')).length, readsAfterOpen,
     'the local return performs no extra Host read')
 })

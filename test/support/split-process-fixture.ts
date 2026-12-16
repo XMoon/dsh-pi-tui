@@ -149,6 +149,7 @@ export type ProcessHostScenario =
   | 'acp-content-input' | 'acp-content-output' | 'acp-stream'
   | 'acp-scoped-mcp-b1'
   | 'acp-projection' | 'acp-command' | 'acp-session-config' | 'acp-system-prompt'
+  | 'macos-cua'
 
 export type ProcessClientSettingsFault = 'model-default-ack-loss'
 
@@ -416,6 +417,8 @@ export interface SplitProcessClient {
   type(text: string): Promise<void>
   paste(text: string): Promise<void>
   press(...keys: string[]): Promise<void>
+  /** Control-injected pointer click at one painted terminal cell. */
+  mouseClick(x: number, y: number): Promise<void>
   submit(text?: string): Promise<void>
   text(): Promise<string>
   state(): Promise<SplitProcessClientState>
@@ -1761,6 +1764,10 @@ class ProcessClient implements SplitProcessClient {
     await this.#scene.clientRequest(this.clientId, 'PROCESS_CLIENT_INPUT', { input: { type: 'press', keys } })
   }
 
+  async mouseClick(x: number, y: number): Promise<void> {
+    await this.#scene.clientRequest(this.clientId, 'PROCESS_CLIENT_INPUT', { input: { type: 'mouseClick', x, y } })
+  }
+
   async submit(text?: string): Promise<void> {
     await this.#scene.clientRequest(this.clientId, 'PROCESS_CLIENT_INPUT', {
       input: text === undefined ? { type: 'submit' } : { type: 'submit', text },
@@ -2245,6 +2252,7 @@ class ProcessScene implements SplitProcessScene {
   readonly scopeDir: string
   readonly independentDaemon: IndependentDaemonSceneFacts | undefined
   readonly nativeWorkload: ProcessNativeWorkloadFacts | undefined
+  readonly #previousNativeAnchor: string | undefined
   readonly #supervisor: SupervisorClient
   readonly #tmpBase: string
   readonly #clients: ProcessClient[] = []
@@ -2269,6 +2277,8 @@ class ProcessScene implements SplitProcessScene {
     this.nativeWorkload = facts.nativeWorkload as ProcessNativeWorkloadFacts | undefined
     this.#supervisor = supervisor
     this.#tmpBase = tmpBase
+    this.#previousNativeAnchor = process.env.SPLIT_PROCESS_DSH_ANCHOR
+    if (process.platform === 'darwin') process.env.SPLIT_PROCESS_DSH_ANCHOR = this.installation.anchor
   }
 
   get supervisorPids(): { worker: number; supervisor: number | undefined } {
@@ -3170,6 +3180,10 @@ class ProcessScene implements SplitProcessScene {
     } catch (error) {
       errors.push(asError(error))
     }
+    if (process.platform === 'darwin' && process.env.SPLIT_PROCESS_DSH_ANCHOR === this.installation.anchor) {
+      if (this.#previousNativeAnchor === undefined) delete process.env.SPLIT_PROCESS_DSH_ANCHOR
+      else process.env.SPLIT_PROCESS_DSH_ANCHOR = this.#previousNativeAnchor
+    }
     if (errors.length > 0) {
       throw new AggregateError(errors,
         `split-process Scene cleanup failed with ${String(errors.length)} error(s): ${errors.map(error => error.message).join(' | ')}; evidence root: ${this.workDir}`)
@@ -3182,11 +3196,23 @@ async function createScene(options: {
   independentDaemon?: 'plain' | 'held-work'
   native?: ProcessNativeManager
   workload?: ProcessNativeWorkloadMode
+  cua?: true
 } = {}): Promise<ProcessScene> {
   const tmpBase = requireAbsoluteDirectory('SPLIT_VITEST_TMP_BASE')
   const tarball = requireCandidateTarball()
   const candidate = profileModule.inspectImmutableSplitCandidate(tarball)
   const parentRunId = process.env.SPLIT_VITEST_RUN_ID
+  if (options.cua !== undefined && options.cua !== true) {
+    throw new Error('createSplitProcessScene: cua intent must be omitted or true')
+  }
+  if (options.cua === true) {
+    if (process.platform !== 'darwin') {
+      throw new Error('INPUT_UNQUALIFIED: the macOS CUA Split project requires macOS')
+    }
+    if (options.browser === true || options.independentDaemon !== undefined || options.native !== undefined || options.workload !== undefined) {
+      throw new Error('createSplitProcessScene: cua and browser/independentDaemon/native/workload intents are mutually exclusive')
+    }
+  }
   if (options.browser === true) accountBrowserModule.assertAccountBrowserInput()
   if (options.browser === true && options.independentDaemon !== undefined) {
     throw new Error('createSplitProcessScene: browser and independentDaemon are mutually exclusive')
@@ -3211,6 +3237,7 @@ async function createScene(options: {
       ...(options.independentDaemon === undefined ? {} : { independentDaemon: options.independentDaemon }),
       ...(options.native === undefined ? {} : { native: options.native }),
       ...(options.workload === undefined ? {} : { workload: options.workload }),
+      ...(options.cua === undefined ? {} : { cua: options.cua }),
       workerPid: process.pid,
       workerPpid: process.ppid,
       sceneId: runId,
@@ -3240,6 +3267,7 @@ export async function createSplitProcessScene(options: {
   independentDaemon?: 'plain' | 'held-work'
   native?: ProcessNativeManager
   workload?: ProcessNativeWorkloadMode
+  cua?: true
 } = {}): Promise<SplitProcessScene> {
   return await createScene(options)
 }
@@ -3298,7 +3326,7 @@ export async function keepAndDisconnect(client: SplitProcessClient, label: strin
 export const PROTECTED_OWNER_KEYS = [
   'connection', 'apiRemotes', 'workspaceRegistry', 'workspaceController',
   'sessionController', 'fileUpload', 'settingsController', 'typertGateway',
-  'jobController', 'cordisInspectProviders',
+  'jobController', 'cordisHostRunner',
 ] as const
 
 export function protectedOwnerFingerprint(status: Record<string, any>): string {

@@ -1,3 +1,4 @@
+import { createLiveSession } from '@deepseek-ai/dsh-agent-loop-testkit'
 /**
  * S5-PR4 L5: the Host Schedule domain through a REAL profile boot.
  *
@@ -114,7 +115,7 @@ async function bootHost(root: string): Promise<BootedHost> {
         cwd: workRoot,
         home,
         startedBundles: profile.layers.map(layer => layer.packageName),
-        overlays: [],
+        overlayPaths: [],
         telemetryDisabledEnv: undefined,
       })
       hostCtx.provide('cmdlineArgs', { get: () => [] })
@@ -299,7 +300,7 @@ test('the split Loader activates one official stats unit with positive data', as
   assert.equal([...loader.entries()].filter(entry => entry.options?.id === 'split-host-session-stats').length, 1,
     'the split composition must activate exactly ONE official stats unit')
 
-  const session = host.ctx.sessions.create(SessionId('split-stats-proof'), { meta: { cwd: host.workRoot } })
+  const session = await createLiveSession(host.ctx, { id: SessionId('split-stats-proof'), meta: { cwd: host.workRoot } })
   session.append('turn/start', { turn: 1 })
   session.append('step/start', { turn: 1, step: 1 })
   session.append('assistant/message', {

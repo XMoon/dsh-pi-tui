@@ -5517,7 +5517,7 @@ export class AcpSessionViewRegistry implements AcpPromptFactListener {
       // read-only projection task is queued, and every later classification
       // must see them even when the projection sink is absent or stalled.
       this.observeCommandSessionEvent(claim, event)
-      if (event.type === 'working-directory/change' || event.type === 'agent-preset/selected') {
+      if ((event.type === 'working-directory/change' || event.type === 'workspace-root/change') || event.type === 'agent-preset/selected') {
         this.invalidateCatalog(claim)
       }
       // Every committed source that can change the session policy/config

@@ -347,7 +347,8 @@ the kernel seat where one is required. The ACP ingress contract is owned by
   `NATIVE_UNAVAILABLE`/`ABI_UNSUPPORTED` and must never weaken process-identity
   checks.
 - **Official carrier only.** The Host reuses the base `typert-gateway` row and
-  mounts exactly one `dsh-client-connection` owner and one `dsh-api-remotes`
+  mounts exactly one `dsh-client-connection` owner, the bundle's official
+  `dsh-host-authentication-token` provider and one `dsh-api-remotes`
   forwarded-event source on the Host-only overlay. The Client installs the
   official Node `typert-registry`, `client-connection` and `api-gateway` halves
   on the single A0 Client Context with a Cookie-bearing
@@ -651,8 +652,11 @@ private `piTuiNativeContributions` facade forward to that ONE instance, so an
 exact Agent's MCP set is exclusive across ACP and Native in pending, active,
 retiring and unconfirmed-cleanup states, while the two ingresses may hold
 different kinds of contribution concurrently. The SystemPrompt append is the ONE
-ordinary official same-name section; the Native entry does not keep a second S
-map. The two Native hold methods are optional private stream invocations in the
+ordinary official same-name section whose shared primitive reserves one append
+per exact Agent across both ingresses; the Native entry keeps no separate S
+owner. The Host Agent prompt owner installs the section's empty baseline on each
+ordinary Agent so a detached append no longer present after a Host restart is
+replaced by the empty value on the next assembly. The two Native hold methods are optional private stream invocations in the
 same ONE Typert contribution. A Native handle's explicit close only guarantees
 its local settlement; the exact Host MCP retirement terminal, its later real
 re-check and Host-stop settlement belong to the entry owner, never to a Client
@@ -697,16 +701,16 @@ Client filesystem read:
   `workspaceRegistry` is the target; the registry is re-read per request and
   resolves the canonical root. Once that readable root is proven, the SAME
   Host-dialect classifier the Session router uses decides the route from the
-  raw token: a BARE query (`@foo`, `@.env`) is answered by the published
-  `@deepseek-ai/dsh-file-reference-local/search` `WorkspaceFileSearch` over the
-  root, with the official published defaults (`maxResults` 20, `maxEntries`
-  50 000 and the exported excluded directory basenames); an EXPLICIT path scope
+  raw token: a BARE query (`@foo`, `@.env`) is answered by the official Host
+  `workspaceFiles.search` over the registry root (blank query:
+  `workspaceFiles.list` of `.`), using the existing hidden/excluded-directory
+  policy and a 20-result bound; incomplete discovery is unavailable.
+  An EXPLICIT path scope
   (`@src/`, `@../shared/`, `@/abs`, `@~/Down`, a Windows drive/UNC form)
   enumerates exactly the scope the user typed through the shared scoped Host
   scanner anchored at the registry root — a parent `..` or an absolute Host
   path may therefore name a directory outside the registered root, because the
-  user, not the workspace index, selected it. Ranking, ordering and the result
-  bound for the bare route stay with the official engine, and explicit
+  user, not the workspace index, selected it. Ranking and ordering for the bare route stay with the official service, and explicit
   spellings/ranking are the shared TS8-A policy, so the Host answers the same
   query with the same semantics. The Client sends the exact `workspaceId`,
   the official query form and its cancellation through the single private
@@ -804,7 +808,7 @@ Workspace write authority. The Host-only overlay removes the base row's
 `directoryPickerController`/`directoryPicker` binding are each live exactly once.
 
 The Host execution graph does not depend on the mutable `tui-startup` provider.
-The Host-only overlay overrides the existing `webserver`, `workspace-files`,
+The Host-only overlay overrides the existing `authentication-token`, `webserver`, `workspace-files`,
 `workspace-controller` and `directory-picker` rows with `inject: []` and
 removes `tuiStartup` from the Host-only execution rows, which keep only their real service dependencies
 (`split-host-connection`, `split-host-file-upload`,
@@ -847,8 +851,10 @@ is no persisted `enabled` flag, no settings file, no profile patch write of the
 toggle and no second listener, Host process or Web bundle.
 
 The third method of the same namespace, `getAuthenticatedUrl()`, returns the
-official launch URL of THIS serving Host — `connection.authenticatedUrl(
-webServer.getOrigin() + '/')` — and answers only while the live status is
+official launch URL of THIS serving Host through the synchronous
+`webserver/entry-url` collection for `webServer.getOrigin() + '/'`. It selects
+one same-origin, same-path URL with a single nonempty token and answers only
+while the live status is
 `enabled`. The value carries the Host's official launch token, so it is produced
 only for an explicit user action (Open Browser / Copy Link), never stored in a
 status object, never logged and never attached to a diagnostic or a trace. There

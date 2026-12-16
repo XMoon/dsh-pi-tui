@@ -25,7 +25,7 @@
 
 import assert from 'node:assert/strict'
 import { test } from 'vitest'
-import { Context, type Fiber } from '@deepseek-ai/cordis'
+import { Context, symbols, type Fiber } from '@deepseek-ai/cordis'
 import Loader from '@deepseek-ai/cordis-plugin-loader'
 import {
   PI_TUI_WEB_ACCESS_DISABLE_ORDER,
@@ -36,6 +36,7 @@ import { PI_TUI_WEB_ACCESS_ROWS } from '../../../src/app/host/features/web-roste
 import {
   PI_TUI_WEB_ACCESS_SET_ENABLED,
   parsePiTuiWebAccessStatus,
+  resolveOfficialAuthenticatedUrl,
   type PiTuiWebAccessStatus,
 } from '../../../src/runtime/remote/pi-tui-web-access-contract.ts'
 
@@ -238,11 +239,9 @@ async function createFixture(options: FixtureOptions = {}): Promise<WebAccessFix
   }
 
   ctx.provide('webServer', webServer.service)
-  // The official Connection owner's ONE public URL builder: the ONLY source of a
-  // Web launch URL. The fixture appends its own launch token so a test can prove
-  // the getter reaches THIS authority (and never invents a URL).
-  ctx.provide('connection', {
-    authenticatedUrl: (baseUrl: string) => `${baseUrl}?token=${FIXTURE_TOKEN}`,
+  // Model the official authentication provider's synchronous event contribution.
+  ctx.on('webserver/entry-url', (baseUrl, entries) => {
+    entries.push({ label: 'fixture', url: `${baseUrl}?token=${FIXTURE_TOKEN}`, open: true })
   })
   // The structural shape of the official Typert registry. The service only
   // needs it to exist (the Host Runtime owns the descriptors); the REAL Gateway
@@ -810,7 +809,7 @@ test('a partial teardown is never reported as disabled', async t => {
   // owns. The status may not claim `disabled` on the requested boolean.
   const fixture = await createFixture({
     overrides: new Map<string, RowOverride>([['modules', {
-      apply: pluginCtx => { pluginCtx.root.provide('clientModules', { fixture: 'root-owned' }) },
+      apply: pluginCtx => { pluginCtx[symbols.root].provide('clientModules', { fixture: 'root-owned' }) },
     }]]),
   })
   t.onTestFinished(() => fixture.dispose())
@@ -985,7 +984,7 @@ test('getAuthenticatedUrl answers only while the frontend is enabled, from the o
   assert.deepEqual(await fixture.service.setEnabled(true), { state: 'enabled' })
   const { url } = await fixture.service.getAuthenticatedUrl()
   assert.equal(url, `${FIXTURE_ORIGIN}/?token=${FIXTURE_TOKEN}`,
-    'the URL is connection.authenticatedUrl(webServer.getOrigin() + "/") — the official path only')
+    'the URL is the official webserver/entry-url contribution — the official path only')
 
   // The getter never stores or mirrors the value: the status stays the small
   // availability vocabulary, and a second call reads the authority again.
@@ -1148,4 +1147,22 @@ test('a failed recomposition repair never claims the restored state', async t =>
   const status = await fixture.service.getStatus()
   assert.equal(status.state, 'disabled', 'the rolled-back live status is the truth')
   assert.equal(fixture.webServer.facts().registered, false, 'the failed repair left no served fallback')
+})
+
+test('authenticated entry selection accepts exactly one matching token URL', () => {
+  const base = FIXTURE_ORIGIN + '/connect'
+  const valid = base + '?token=' + FIXTURE_TOKEN
+  const resolve = (...urls: string[]) => resolveOfficialAuthenticatedUrl({
+    emit: (_subject, event, requested, entries) => {
+      assert.equal(event, 'webserver/entry-url')
+      assert.equal(requested, base)
+      entries.push(...urls.map(url => ({ url })))
+    },
+  }, {}, base)
+  assert.equal(resolve('https://example.com/connect?token=x', valid), valid)
+  for (const invalid of [base, base + '?token=', base + '?token=x&token=y',
+    base + '?token=x&other=y', base + '?token=x#fragment', FIXTURE_ORIGIN + '/?token=x']) {
+    assert.equal(resolve(invalid), undefined)
+  }
+  assert.equal(resolve(valid, valid), undefined)
 })

@@ -5,11 +5,38 @@
  * @module @xmoon76/dsh-pi-tui/test/support/app-harness
  */
 
+import { onTestFinished } from 'vitest'
+import { Context } from '@deepseek-ai/cordis'
+import LocalFileSystem from '@deepseek-ai/dsh-fs-local'
+import LocalSubprocessRuntime from '@deepseek-ai/dsh-subprocess-local'
+import WorkspaceFiles from '@deepseek-ai/dsh-api-workspace-files'
+import TypertRegistry from '@deepseek-ai/dsh-typert-registry'
 import { TuiApp } from '../../src/tui-app.ts'
 import { VirtualTerminal } from './virtual-terminal.ts'
 import { createPiTuiHostFileReferenceRuntime } from '../../src/runtime/remote/pi-tui-file-reference-host-bridge.ts'
 import { suggestPathArgument } from '../../src/tui/file-completion/path-argument.ts'
 import type { HostFilePort, HostFileScope } from '../../src/runtime/host-file-port.ts'
+
+/** Real published workspace file operations over a test-owned Host context.
+ * This fixture never resolves a Session address: only root-scoped list/search
+ * are exercised. The test lifecycle owns all provider resources. */
+export function workspaceFileFixture(): Pick<WorkspaceFiles, 'list' | 'search'> {
+  const ctx = new Context()
+  let files: Promise<WorkspaceFiles> | undefined
+  onTestFinished(async () => {
+    try { await files } finally { await ctx.fiber.dispose() }
+  })
+  const resolve = () => files ??= (async () => {
+    await ctx.plugin(LocalFileSystem)
+    await ctx.plugin(LocalSubprocessRuntime)
+    await ctx.plugin(TypertRegistry)
+    return new WorkspaceFiles(ctx, WorkspaceFiles.Config({ nativeOpen: false } as Parameters<typeof WorkspaceFiles.Config>[0]))
+  })()
+  return {
+    list: async (...args) => (await resolve()).list(...args),
+    search: async (...args) => (await resolve()).search(...args),
+  }
+}
 
 /** The fixture's ONE confirmed Host Workspace identity (the scope a
  *  sessionless surface uses after the Host signed the Workspace). */
@@ -18,7 +45,9 @@ const HARNESS_WORKSPACE_ID = 'workspace-harness'
 /** A Host-file port over the shared Host file-reference runtime (fd forced
  *  absent so the bounded scan is what explicit-path completion exercises). */
 function hostPort(cwd: string): HostFilePort {
+  const workspaceFiles = workspaceFileFixture()
   const runtime = createPiTuiHostFileReferenceRuntime({
+    workspaceFiles: () => workspaceFiles,
     agentFor: () => undefined,
     official: () => undefined,
     fdPath: null,

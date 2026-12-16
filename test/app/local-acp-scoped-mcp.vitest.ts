@@ -23,13 +23,14 @@ import { test } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { createScope } from '@deepseek-ai/dsh-scope'
 import ToolRuntime, { defineTool } from '@deepseek-ai/dsh-tools'
-import * as McpClient from '@deepseek-ai/dsh-mcp-client'
+import { NativeToolRegistry } from '@deepseek-ai/dsh-tool-registry-native'
 import {
   AcpScopedMcpError,
   MAX_ACP_MCP_SERVERS,
   mountAcpScopedMcp,
   parseAcpMcpServers,
   retireAcpScopedMcp,
+  verifyAcpScopedMcpTerminal,
   type AcpScopedMcpAgent,
   type AcpScopedMcpLease,
 } from '../../src/app/remote-process/local-acp-scoped-mcp.ts'
@@ -87,11 +88,11 @@ class TestAgent implements AcpScopedMcpAgent {
   private maintenanceActive = false
   private readonly idleWaiters = new Set<() => void>()
 
-  constructor(root: Context, id: string, cwd: string) {
+  constructor(root: Context, id: string, cwd: string, preset: object) {
     // The official Agent implementation uses the Agent object itself as its
     // registration scope key; the official ToolService reads definitions by
     // that same object.
-    this.scope = createScope(root, this)
+    this.scope = createScope(root, this, { parent: preset })
     this.ctx = this.scope.ctx
     this.id = id
     this.session = { id, header: { cwd } }
@@ -110,7 +111,7 @@ class TestAgent implements AcpScopedMcpAgent {
     try {
       return await task(controller.signal)
     } finally {
-      this.onMaintenanceExit?.(this.ctx.tools.definitions(this).map(definition => definition.name))
+      this.onMaintenanceExit?.(this.ctx.tools.getAll(this).map(definition => definition.name))
       this.maintenanceActive = false
       this.flushIdle()
     }
@@ -170,7 +171,7 @@ function readProof(path: string): Array<Record<string, unknown>> {
 }
 
 function toolsOf(agent: TestAgent): string[] {
-  return agent.ctx.tools.definitions(agent).map(definition => definition.name)
+  return agent.ctx.tools.getAll(agent).map(definition => definition.name)
 }
 
 async function waitForProofLine(
@@ -231,7 +232,7 @@ async function waitForConnectionState(
 ): Promise<string> {
   const deadline = Date.now() + timeoutMs
   for (;;) {
-    const state = McpClient.connectionStatusOf(lease.fibers[0]!)?.current()?.state
+    const state = lease.servers[0]?.handle?.current()?.state
     if (typeof state === 'string' && predicate(state)) return state
     if (Date.now() >= deadline) {
       throw new Error(`timed out waiting for the official MCP connection state; last=${JSON.stringify(state)}`)
@@ -257,15 +258,22 @@ async function waitForKernelTerminal(identity: KernelProcessIdentity, timeoutMs:
 
 function setup(t: Parameters<typeof testLifecycle>[0], options: { readonly cwd?: string } = {}): {
   readonly root: Context
+  readonly presetScope: ReturnType<typeof createScope>
   readonly agent: TestAgent
   readonly temp: ReturnType<typeof testLifecycle>
 } {
   const temp = testLifecycle(t)
   const root = createToolHost()
   const cwd = options.cwd ?? temp.tempDir('local-acp-mcp-cwd-')
-  const agent = new TestAgent(root, 'agent-a', cwd)
+  // The official rc.2 standard preset owns the selected root, not the
+  // deployment-wide ToolService. Match the real packed Host topology.
+  const preset = {}
+  const presetScope = createScope(root, preset)
+  presetScope.ctx.tools.setRoot(new NativeToolRegistry())
+  temp.defer(() => presetScope.dispose())
+  const agent = new TestAgent(root, 'agent-a', cwd, preset)
   temp.defer(() => agent.dispose())
-  return { root, agent, temp }
+  return { root, presetScope, agent, temp }
 }
 
 test('the standard ACP stdio declaration parser normalizes names and keeps environment entries as data', () => {
@@ -410,7 +418,7 @@ test('an HTTP-only scoped MCP server mounts without a filesystem Session cwd and
     'mcp__httpscope__fail',
     'mcp__httpscope__hold',
   ])
-  const status = McpClient.connectionStatusOf(lease.fibers[0])?.current()
+  const status = lease.servers[0]?.handle?.current()
   assert.equal(status?.state, 'connected')
   assert.equal(status?.toolCount, 3)
   const request = await server.waitForEvent(event => event.kind === 'request' && event.rpcMethod === 'tools/list', 'HTTP tools/list')
@@ -418,7 +426,7 @@ test('an HTTP-only scoped MCP server mounts without a filesystem Session cwd and
   await server.waitForEvent(event => event.kind === 'sse-open', 'HTTP GET stream open')
   await retireAcpScopedMcp(lease)
   assert.equal(toolsOf(agent).some(name => name.startsWith('mcp__httpscope__')), false)
-  const closure = McpClient.connectionStatusOf(lease.fibers[0])?.closure()
+  const closure = lease.servers[0]?.handle?.closure()
   assert.equal(closure?.closeConfirmed, true)
   assert.equal(closure?.cleanupError, undefined)
   await server.waitForEvent(event => event.kind === 'sse-close', 'HTTP GET stream close')
@@ -500,8 +508,8 @@ test('a real stdio MCP server mounts on the exact Agent and retires only after q
   await Promise.all([retiring, joining])
   assert.equal(toolsOf(agent).some(name => name.startsWith('mcp__b0scope__')), false)
   assert.equal(await waitForGone(child), true)
-  for (const fiber of lease.fibers) {
-    const closure = McpClient.connectionStatusOf(fiber)?.closure()
+  for (const server of lease.servers) {
+    const closure = server.handle?.closure()
     assert.equal(closure?.closeConfirmed, true)
     assert.equal(closure?.cleanupError, undefined)
   }
@@ -634,7 +642,7 @@ test('a connected scoped stdio child failure is observable and its lease retires
     stillCurrent: () => 'current',
   })
   temp.defer(() => retireAcpScopedMcp(lease))
-  assert.equal(McpClient.connectionStatusOf(lease.fibers[0]!)?.current()?.state, 'connected')
+  assert.equal(lease.servers[0]?.handle?.current()?.state, 'connected')
   assert.deepEqual(toolsOf(agent).filter(name => name.startsWith('mcp__b0scope__')).sort(), [
     'mcp__b0scope__echo',
     'mcp__b0scope__fail',
@@ -656,8 +664,8 @@ test('a connected scoped stdio child failure is observable and its lease retires
     'the exact killed child must leave the kernel')
 
   await retireAcpScopedMcp(lease)
-  for (const fiber of lease.fibers) {
-    const closure = McpClient.connectionStatusOf(fiber)?.closure()
+  for (const server of lease.servers) {
+    const closure = server.handle?.closure()
     assert.equal(closure?.closeConfirmed, true)
     assert.equal(closure?.cleanupError, undefined)
   }
@@ -688,9 +696,29 @@ test('a connected scoped stdio child failure is observable and its lease retires
   await retireAcpScopedMcp(fresh)
   assert.equal(await waitForKernelTerminal(freshIdentity, 20_000), true)
   assert.equal(toolsOf(agent).some(name => name.startsWith('mcp__b0scope__')), false)
-  for (const fiber of fresh.fibers) {
-    const closure = McpClient.connectionStatusOf(fiber)?.closure()
+  for (const server of fresh.servers) {
+    const closure = server.handle?.closure()
     assert.equal(closure?.closeConfirmed, true)
     assert.equal(closure?.cleanupError, undefined)
   }
+})
+
+test('terminal verification accepts an unloaded official root after confirmed fiber closure', { timeout: 60_000 }, async t => {
+  const { agent, presetScope, temp } = setup({ after: t.onTestFinished })
+  const proof = `${temp.tempDir('local-acp-mcp-unloaded-root-')}/proof.jsonl`
+  const lease = await mountAcpScopedMcp({
+    agent,
+    session: agent.session,
+    servers: [serverDeclaration({ proof, tag: 'b0scope' })],
+    tools: agent.ctx.tools,
+    stillCurrent: () => 'current',
+  })
+  await retireAcpScopedMcp(lease)
+  for (const server of lease.servers) {
+    assert.equal(server.handle?.closure()?.closeConfirmed, true)
+  }
+  await presetScope.dispose()
+  assert.throws(() => agent.ctx.tools.getAll(agent), (error: unknown) =>
+    (error as { readonly code?: unknown } | null)?.code === 'TOOL_REGISTRY_UNAVAILABLE')
+  await verifyAcpScopedMcpTerminal(lease)
 })

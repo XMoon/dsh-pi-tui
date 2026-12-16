@@ -8,6 +8,7 @@
  * @module @xmoon76/dsh-pi-tui/shell-editor-mode.test
  */
 
+import { workspaceFileFixture } from '../support/app-harness.ts'
 import { spawnSync } from 'node:child_process'
 import assert from 'node:assert/strict'
 import { createAppLifecycleGuard } from '../support/app-lifecycle-guard.ts'
@@ -32,7 +33,9 @@ import type { HostFilePort, HostFileScope } from '../../src/runtime/host-file-po
 const SHELL_WORKSPACE_ID = 'workspace-shell'
 
 function workspacePort(cwd: string): HostFilePort {
+  const files = workspaceFileFixture()
   const runtime = createPiTuiHostFileReferenceRuntime({
+    workspaceFiles: () => files,
     agentFor: () => undefined,
     official: () => undefined,
     fdPath: null,

@@ -297,16 +297,12 @@ each shard must succeed with the accepted skip policy and verify the shared
 build digest. Qualification checks the actual matrix result and candidate
 identity, and must pass before publication.
 
-For CI-equivalent dependency resolution, especially after dependency changes,
-run the frozen install before the verification gate:
-
-```sh
-mise install --locked
-mise run setup
-```
-
-For an npm-mode worktree, `mise run setup` performs the frozen pnpm install.
-Source Mode requires the separate `source:bootstrap` procedure.
+Before the verification gate, ensure the pinned toolchain and frozen workspace
+resolution are current using the [development preparation procedure](./development.md#daily-entry-point).
+Reuse a prepared worktree; repair only missing or stale inputs. For a retry,
+reuse the same candidate bytes and still-applicable evidence where the gate
+allows it, rather than repacking or repeating successful setup. This does not
+waive the required full release gate or fresh-install proof.
 
 After the gate, verify that the package and lockfile are correct:
 

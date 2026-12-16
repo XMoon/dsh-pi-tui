@@ -164,7 +164,7 @@ export interface RemoteSessionListRowLike {
   readonly sessionId: string
   readonly cwd?: string
   readonly blank?: boolean
-  readonly origin?: 'subagent'
+  readonly origin?: 'subagent' | 'side' | 'rewind'
   readonly projections?: {
     readonly values?: { readonly agentPreset?: unknown }
   }
@@ -622,7 +622,7 @@ export class RemoteSessionLifecycle implements SessionLifecycle {
       if (typeof row !== 'object' || row === null
         || typeof row.sessionId !== 'string' || row.sessionId === ''
         || (row.blank !== undefined && typeof row.blank !== 'boolean')
-        || (row.origin !== undefined && row.origin !== 'subagent')
+        || (row.origin !== undefined && row.origin !== 'subagent' && row.origin !== 'side' && row.origin !== 'rewind')
         || (row.cwd !== undefined && (typeof row.cwd !== 'string' || row.cwd === ''))) return true
       if (row.projections !== undefined) {
         if (typeof row.projections !== 'object' || row.projections === null
@@ -671,7 +671,7 @@ export class RemoteSessionLifecycle implements SessionLifecycle {
     const archived = new Set(proof.archivedSessionIds)
     const candidates: string[] = []
     for (const row of proof.rows) {
-      if (row.blank !== true || row.origin === 'subagent' || archived.has(row.sessionId)) continue
+      if (row.blank !== true || (row.origin === 'subagent' || row.origin === 'side') || archived.has(row.sessionId)) continue
       if (row.cwd !== proof.workspace.path || !members.has(row.sessionId)) continue
       const listedPreset = row.projections?.values?.agentPreset
       if (agentPreset !== undefined && typeof listedPreset === 'string' && listedPreset !== agentPreset) continue

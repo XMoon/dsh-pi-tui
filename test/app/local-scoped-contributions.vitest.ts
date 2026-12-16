@@ -49,7 +49,7 @@ function makeAgent(id: string, section?: (input: {
 }
 
 function makeLease(agent: FakeAgent, serverName = 's1'): AcpScopedMcpLease {
-  return { agent: agent as never, session: agent.session, serverNames: [serverName], fibers: [] }
+  return { agent: agent as never, session: agent.session, serverNames: [serverName], servers: [] }
 }
 
 interface OwnerHarness {
@@ -72,7 +72,7 @@ function harness(live: Map<string, FakeAgent>, options: {
       const current = live.get(agent.id)
       return current === agent && agent.session === session
     },
-    tools: () => ({ definitions: () => [] }),
+    tools: () => ({ getAll: () => [] }),
     subscribeAgentDisposed: listener => {
       disposed.push(listener)
       return () => {}
@@ -276,9 +276,35 @@ test('the shared S primitive registers the ONE ordinary same-name section and fa
   assert.equal(sections[0]?.interpolate, false)
   assert.equal(sections[0]?.text({ scope: agent }), 'literal {{kept}}', 'literal text is preserved byte-for-byte')
   assert.equal(sections[0]?.text({ scope: {} }), '', 'a sibling scope receives nothing')
+  assert.throws(
+    () => owner.registerSystemPromptAppend(agent, agent.session, 'conflict', () => true),
+    (error: unknown) => error instanceof ScopedSystemPromptAppendError && error.kind === 'registration-failed',
+  )
+  assert.equal(sections.length, 1, 'rc.2 permits same-name sections; the shared primitive must refuse the second append')
   current = false
   assert.equal(sections[0]?.text({ scope: agent }), '', 'retired generation cannot contribute')
   handle.dispose()
+  const replacement = owner.registerSystemPromptAppend(agent, agent.session, 'replacement', () => true)
+  assert.equal(sections.length, 2, 'the same live Agent can acquire after disposal')
+  handle.dispose()
+  assert.throws(
+    () => owner.registerSystemPromptAppend(agent, agent.session, 'conflict', () => true),
+    (error: unknown) => error instanceof ScopedSystemPromptAppendError && error.kind === 'registration-failed',
+  )
+  replacement.dispose()
+  // The exact official disposer's change notification can throw AFTER its
+  // scoped undo; the reservation is still released so a successor can attach.
+  let throwNotification = true
+  const throwingAgent = makeAgent('OWN3-NOTIFY', () => () => {
+    if (!throwNotification) return
+    throwNotification = false
+    throw new Error('change notification failed after undo')
+  })
+  live.set(throwingAgent.id, throwingAgent)
+  const throwingHandle = owner.registerSystemPromptAppend(throwingAgent, throwingAgent.session, 'first', () => true)
+  assert.throws(() => { throwingHandle.dispose() }, /change notification failed after undo/u)
+  const afterThrowing = owner.registerSystemPromptAppend(throwingAgent, throwingAgent.session, 'successor', () => true)
+  afterThrowing.dispose()
   live.set(agent.id, makeAgent('OWN3'))
   assert.throws(
     () => owner.registerSystemPromptAppend(agent, agent.session, 'stale', () => true),

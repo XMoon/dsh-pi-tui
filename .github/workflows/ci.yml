@@ -912,7 +912,7 @@ jobs:
       - name: Setup pnpm and Node.js
         uses: pnpm/setup@v2
         with:
-          runtime: ${{ needs.dsh-context.outputs.mode == 'npm' && 'node@24.9.0' || 'node@24' }}
+          runtime: ${{ needs.dsh-context.outputs.mode == 'npm' && 'node@24.22.3' || 'node@24' }}
           cache: true
           install: false
 
@@ -1069,13 +1069,40 @@ jobs:
             (
               cd "$tree"
               node scripts/ci-deps.mjs --mode npm --workspace "$PWD"
-              if [[ "$role" == active ]]; then
-                # Real loaded module changes in a non-publishable build of
-                # the current source, not a product runtime test switch.
-                for file in src/app/host/pi-tui-host-runtime-owner.ts src/app/config/preferences.ts; do
-                  printf '\nexport const qualificationBuildMarker = "b6-g-u-old"\n' >> "$file"
-                done
+              # All three OLD roles are qualification-only builds of the exact
+              # candidate source on the same DSH pin. The 0.6.0/rc.5 released
+              # package is a different-runtime upgrade boundary, not an input
+              # admitted by the same-pin Upgrade Scene.
+              if [[ "$role" != active ]]; then
+                node --input-type=module - "$role" <<'JS'
+          import { readFileSync, writeFileSync } from 'node:fs'
+          const role = process.argv[2]
+          const pkg = JSON.parse(readFileSync('package.json', 'utf8'))
+          const path = 'src/dsh-compat-matrix.json'
+          const matrix = JSON.parse(readFileSync(path, 'utf8'))
+          const version = pkg.version
+          const row = matrix.matrix.find(row => row.tui === version)
+          if (matrix.current.since !== version || row === undefined) throw new Error('INPUT_UNQUALIFIED: version coupling')
+          const oldVersion = `${version.split('-')[0]}-qualification.${role}`
+          pkg.version = oldVersion
+          matrix.current.since = oldVersion
+          matrix.current.guidance = matrix.current.guidance.replace(version, oldVersion)
+          row.tui = oldVersion
+          writeFileSync('package.json', JSON.stringify(pkg, null, 2) + '\n')
+          writeFileSync(path, JSON.stringify(matrix, null, 2) + '\n')
+          if (role === 'mixed') {
+            const scopePath = 'src/app/remote-process/local-scope.ts'
+            const source = readFileSync(scopePath, 'utf8')
+            const protocol = "export const LOCAL_PROTOCOL = 'dsh-pi-tui/local/3'"
+            if (!source.includes(protocol)) throw new Error('INPUT_UNQUALIFIED: mixed wire input')
+            writeFileSync(scopePath, source.replace(protocol, "export const LOCAL_PROTOCOL = 'dsh-pi-tui/local/2'"))
+          }
+          JS
               fi
+              # Real loaded module changes, not a product runtime test switch.
+              for file in src/app/host/pi-tui-host-runtime-owner.ts src/app/config/preferences.ts; do
+                printf '\nexport const qualificationBuildMarker = "b6-g-u-%s"\n' "$role" >> "$file"
+              done
               pnpm build
               pnpm pack:artifact
               tarballs=(xmoon76-dsh-pi-tui-*.tgz)
@@ -1088,12 +1115,10 @@ jobs:
             echo "$role $ref $digest"
             echo "$role=$digest" >> "$GITHUB_OUTPUT"
           }
-          # Real historical local/3 (compatible) and local/2 (mixed) builds
-          # for the 0.6.0 / rc.5 candidate. Only active uses the same SemVer.
-          # Re-evaluate these roles on version/pin/wire changes.
-          build_old compatible 94abd03ef2481513052b901909bea8e379927dd3
-          build_old mixed 03affb36b25f82a9c81f1b2c7ad9a7cb36528373
-          build_old active "$(git rev-parse HEAD)"
+          ref="$(git rev-parse HEAD)"
+          build_old compatible "$ref"
+          build_old mixed "$ref"
+          build_old active "$ref"
           python3 - "$inputs/active.tgz" "$NEW" <<'PY'
           import sys, tarfile
           with tarfile.open(sys.argv[1]) as old, tarfile.open(sys.argv[2]) as new:
@@ -1101,7 +1126,7 @@ jobs:
               for name in ('host-runtime-owner.mjs', 'preferences.mjs'):
                   a = old.extractfile('package/dist/' + name).read()
                   b = new.extractfile('package/dist/' + name).read()
-                  assert a != b and b'b6-g-u-old' in a and b'b6-g-u-old' not in b, 'INPUT_UNQUALIFIED: loaded module ' + name
+                  assert a != b and b'b6-g-u-active' in a and b'b6-g-u-active' not in b, 'INPUT_UNQUALIFIED: loaded module ' + name
           PY
       - name: Upload compatible OLD
         uses: actions/upload-artifact@v7
@@ -1512,9 +1537,9 @@ jobs:
   # Test the EXACT packed artifact against the supported Node.js boundaries.
   #
   # Important:
-  #   24.9.0 = minimum Node declared by package.json `engines.node` (and by the
+  #   24.22.3 = minimum Node declared by package.json `engines.node` (and by the
   #            DSH CLI's own `engines.node` floor)
-  #   26     = current/newer supported major
+  #   26.13.1 = minimum supported Node 26 version
   #
   # npm qualification already performs the full fresh install on the Node floor.
   # Only the newer major needs another install. Source qualification is offline,
@@ -1536,7 +1561,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        node: ${{ fromJSON(needs.dsh-context.outputs.mode == 'npm' && '["26"]' || '["24.9.0","26"]') }}
+        node: ${{ fromJSON(needs.dsh-context.outputs.mode == 'npm' && '["26.13.1"]' || '["24.22.3","26.13.1"]') }}
 
     steps:
       - name: Checkout

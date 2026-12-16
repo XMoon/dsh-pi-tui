@@ -14,7 +14,7 @@ export function shortSessionId(id: string): string {
  * exclude subagent children without re-filtering the Browser's own rows. */
 export interface SessionMatchRow {
   readonly id: string
-  readonly origin?: 'subagent'
+  readonly origin?: 'subagent' | 'side' | 'rewind'
 }
 
 /** A canonical full Session id: the `session-`/`session_` prefix plus 32 hex
@@ -90,7 +90,7 @@ export function chooseListedSession<T extends SessionMatchRow>(rows: readonly T[
   const exact = rows.find(row => row.id === query)
   if (exact !== undefined) return exact
   if (cliAutoPrefix(query) === undefined) return undefined
-  return findSessionMatch(rows.filter(row => row.origin !== 'subagent'), query)
+  return findSessionMatch(rows.filter(row => (row.origin !== 'subagent' && row.origin !== 'side')), query)
 }
 
 /** Canonicalize one user query for both metadata matching and Host search. */

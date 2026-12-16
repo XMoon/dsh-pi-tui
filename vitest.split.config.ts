@@ -48,6 +48,20 @@ export default defineConfig({
       },
       {
         test: {
+          name: 'split-process-cua',
+          include: ['test/integration/split-process/cua/**/*.vitest.ts'],
+          environment: 'node',
+          pool: 'forks',
+          maxWorkers: 1,
+          fileParallelism: false,
+          retry: 0,
+          testTimeout: 1_800_000,
+          hookTimeout: 120_000,
+          teardownTimeout: 120_000,
+        },
+      },
+      {
+        test: {
           name: 'split-process-browser',
           include: ['test/integration/split-process/browser/**/*.vitest.ts'],
           environment: 'node',

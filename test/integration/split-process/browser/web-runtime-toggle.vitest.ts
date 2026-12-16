@@ -179,18 +179,10 @@ test('the live web toggle never cancels a held turn and preserves issued browser
     const serving = await scene.webServingFacts(host)
     expect(serving.indexStatus, 'the re-enabled Host did not serve the SPA').toBe(200)
     expect(serving.graphEntries, 'the re-enabled Host served no graph').toBeGreaterThan(0)
-    // The Browser page either reconnected or is recovered through a real page
-    // reload of the SAME context; both are official client paths.
-    let recovered = false
-    try {
-      const workspaces = await scene.webAction(host, { kind: 'workspaces' })
-      recovered = Array.isArray(workspaces.workspaces)
-    } catch {
-      const reload = await scene.webAction(host, { kind: 'reload' })
-      expect(reload.shellReady, 'the official page reload did not recover the Browser').toBe(true)
-      recovered = true
-    }
-    expect(recovered, 'the Browser surface never recovered after re-enable').toBe(true)
+    // Recover the official page in the SAME authenticated Browser context.
+    // An empty sidebar after Web withdrawal is not evidence of recovery.
+    const reload = await scene.webAction(host, { kind: 'reload' })
+    expect(reload.shellReady, 'the official page reload did not recover the Browser').toBe(true)
     await scene.webAction(host, { kind: 'open-session', sessionId })
     // The durable length immediately before release is the wait boundary; a
     // seq value is an event field, not an array index.

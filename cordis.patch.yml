@@ -56,6 +56,13 @@
       name: '@deepseek-ai/dsh-api-workspace-files'
       inject: [tuiStartup]
       disabled: !!js "ctx.get('tuiDaemonStartup') !== undefined"
+      config:
+        nativeOpen: false
+
+    - id: authentication-token
+      name: '@deepseek-ai/dsh-host-authentication-token'
+      inject: [tuiStartup]
+      disabled: !!js "ctx.get('tuiDaemonStartup') !== undefined"
 
     # Visual tools: three Host tool definitions — the two generators
     # (`dsh_pi_tui_chart`, `dsh_pi_tui_svg`) and the publication tool
@@ -270,27 +277,14 @@
       # M6-2A: not gated on `tuiStartup`; must not mount in the daemon supervisor.
       disabled: !!js "ctx.get('tuiDaemonStartup') !== undefined"
 
-    # The 0.1.7 declarative preset registry: preset identity, revisions and
-    # default/selection policy are registry-owned (deployment `default` here;
-    # the user's `selectedDefault` rides the profile form). The four shipped
-    # preset declarations follow as separate patch files under
-    # generated/dsh-presets/, listed after this file in package.json
-    # `dsh.bundle.patch` — a generated, parity-gated byte-exact mirror of
-    # @deepseek-ai/dsh-web-app's exported preset assets (0.1.7
-    # dsh.bundle.patch cannot reference another package's files).
-    - id: agent-preset-registry
-      name: '@deepseek-ai/dsh-agent-preset-registry'
-      config:
-        default: standard
-
     # The official standard preset composes its `subagent` tool with
     # `modelSelection: true` + `modelDiscovery: true`, which injects this
     # Host-owned setting service — the row is required for the standard
     # composition to mount.
-    # Mounting the service ALONE enables nothing: it only owns the
+    # Mounting the service ALONE enables nothing: it owns the
     # `subagent-model-selection` settings section (default enabled=false,
-    # empty allowlist). Each NEW session samples that section at
-    # composition; the TUI exposes the toggle + allowlist in /settings.
+    # empty allowlist), read at each delegation. The TUI exposes the toggle +
+    # allowlist in /settings.
     - id: subagent-model-selection-settings
       name: '@deepseek-ai/dsh-tool-subagent/model-selection-settings'
 
@@ -306,8 +300,8 @@
 # its tools, its prompt sections, its delegation backends. The base keeps them
 # for single-session surfaces that compose their agent process-wide; the TUI
 # now composes one preset per session, so these rows are disabled here and the
-# official `agent-preset-registry` row above, plus the declarations it resolves,
-# lets each session mount a preset instead.
+# base's official `agent-preset-registry` row (enabled below), plus the
+# declarations it resolves, lets each session mount a preset instead.
 #
 # Disabling rather than deleting is deliberate: the base is shared, and a row
 # absent from a surface overlay would silently reappear the day someone
@@ -324,6 +318,18 @@
 # injects, and this overlay owns no second PTC runtime.
 # `command-goal` is disabled below and reintroduced
 # only by presets that own that command in their scoped composition.
+
+# The declarative preset registry: preset identity, revisions and
+# default/selection policy are registry-owned (deployment `default` here;
+# the user's `selectedDefault` rides the profile form). The shipped preset
+# declarations follow as separate patch files under generated/dsh-presets/,
+# listed after this file in package.json `dsh.bundle.patch` — a generated,
+# parity-gated byte-exact mirror of @deepseek-ai/dsh-web-app's exported preset
+# assets (dsh.bundle.patch cannot reference another package's files).
+- id: agent-preset-registry
+  disabled: false
+  config:
+    default: standard
 
 - id: tool-bash
   disabled: true

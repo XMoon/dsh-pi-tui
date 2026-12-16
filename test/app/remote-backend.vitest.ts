@@ -31,7 +31,8 @@ function fakeRuntime(settingsDescribe: () => Promise<unknown>): {
       fork: async () => ({ ok: true, value: { sessionId: 'f' } }),
     },
     remote: {
-      session: { modelCatalog: async () => ({ ok: true, value: { default: { provider: 'p', model: 'm' }, routableProviders: [], groups: [], failures: [] } }), selectModel: async () => ({ ok: true, value: { selected: { provider: 'p', model: 'm' } } }), create: async () => ({ ok: true, value: { sessionId: 's' } }) },
+      models: { catalog: async () => ({ ok: true, value: { default: { provider: 'p', model: 'm' }, routableProviders: [], groups: [], failures: [] } }) },
+      session: { selectModel: async () => ({ ok: true, value: { selected: { provider: 'p', model: 'm' } } }), create: async () => ({ ok: true, value: { sessionId: 's' } }) },
       llm: { discoverModels: async () => ({ ok: true, value: [] }), listConfigurableProviders: async () => ({ ok: true, value: [] }) },
       agentPresets: { list: async () => ({ ok: true, value: { presets: [] } }), select: async () => ({ ok: true, value: 'preset' }) },
       skills: { list: async () => ({ ok: true, value: { skills: [] } }) },

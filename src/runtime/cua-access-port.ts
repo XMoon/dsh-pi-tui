@@ -57,11 +57,11 @@ export type CuaSystemStatus =
     readonly launchApplication?: CuaLaunchApplication
   }
   | {
-    readonly platform: 'win32'
+    readonly platform: 'windows'
     readonly sessionLocked: boolean | null
     readonly captureAvailable: boolean
     readonly elevated: boolean
-    readonly helper: CuaProcessIdentity
+    readonly helper: Omit<CuaProcessIdentity, 'pid'>
   }
 
 /** One opaque persisted application decision identity. */

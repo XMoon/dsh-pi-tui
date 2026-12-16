@@ -13,7 +13,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'vitest'
 import { executeModelToolFixture } from '@deepseek-ai/dsh-tool-testkit'
-import { NativeToolExecutor } from '@deepseek-ai/dsh-tool-executor-native'
+import { NativeToolRegistry } from '@deepseek-ai/dsh-tool-registry-native'
 import { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/cordis-plugin-loader'
 import ToolRuntime, { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
@@ -62,7 +62,7 @@ function mountRegistry(): Context {
   new ToolRuntime(ctx)
   // Test-owned registry: the official native executor supplies the batch
   // settlement the production Base row would provide.
-  ctx.tools.setExecutor(new NativeToolExecutor(ctx))
+  ctx.tools.setRoot(new NativeToolRegistry())
   return ctx
 }
 
@@ -184,6 +184,12 @@ test('a visible same-name definition is never shadowed at mount', () => {
   )
 })
 
+/** Read the underlying failures without depending on Cordis's nesting of
+ * AggregateError at each synchronous event boundary. */
+function eventFailures(error: unknown): unknown[] {
+  return error instanceof AggregateError ? error.errors.flatMap(eventFailures) : [error]
+}
+
 test('a throwing tools/change listener never strands the other registrations on Off', () => {
   const { ctx, applied, setEnabled } = mountVisualTools()
   // A Host listener that throws on every removal notification: the first
@@ -191,8 +197,9 @@ test('a throwing tools/change listener never strands the other registrations on 
   const off = ctx.on('tools/change', () => { throw new Error('tools/change listener exploded') })
   assert.throws(() => setEnabled(false), (error: unknown) => {
     assert.ok(error instanceof AggregateError, `every release failure is surfaced together: ${String(error)}`)
-    assert.equal(error.errors.length, 3, 'ALL THREE disposers ran despite the first one throwing')
-    assert.match(String(error.errors[0]), /tools\/change listener exploded/u)
+    const failures = eventFailures(error)
+    assert.equal(failures.length, 3, 'ALL THREE disposers ran despite the first one throwing')
+    for (const failure of failures) assert.match(String(failure), /tools\/change listener exploded/u)
     return true
   })
   assert.equal(ctx.tools.get(CHART_TOOL_NAME), undefined)
@@ -204,7 +211,7 @@ test('a throwing tools/change listener never strands the other registrations on 
   setEnabled(true)
   assert.equal(applied(), true)
   assert.deepEqual(
-    ctx.tools.schemas().map(schema => schema.name).sort(),
+    ctx.tools.getAll().map(schema => schema.name).sort(),
     [CHART_TOOL_NAME, PRESENT_VISUAL_TOOL_NAME, SVG_TOOL_NAME].sort(),
   )
 })
@@ -230,7 +237,7 @@ test('a tools/change listener that re-enables mid-release settles on the newest 
   const status = ctx.get(VISUAL_TOOLS_STATUS_SERVICE) as VisualToolsRuntimeStatus
   assert.equal(status.applied(), true, 'the newest target (On) owns a complete group')
   assert.deepEqual(
-    ctx.tools.schemas().map(schema => schema.name).sort(),
+    ctx.tools.getAll().map(schema => schema.name).sort(),
     [CHART_TOOL_NAME, PRESENT_VISUAL_TOOL_NAME, SVG_TOOL_NAME].sort(),
     'the outer release never clobbered or disposed the re-registered group',
   )
@@ -264,13 +271,18 @@ test('a newer target queued during a THROWING release is still applied', () => {
   enabled = false
   // Only the CHART removal finds the chart already gone from the registry, so
   // exactly one release failure is collected and surfaced as itself.
-  assert.throws(() => ctx.emit('loader/volatile-update', [['enabled']]), /tools\/change removal exploded/u)
+  assert.throws(() => ctx.emit('loader/volatile-update', [['enabled']]), (error: unknown) => {
+    const failures = eventFailures(error)
+    assert.equal(failures.length, 1)
+    assert.match(String(failures[0]), /tools\/change removal exploded/u)
+    return true
+  })
   off()
   assert.equal(reentered, true, 'the reentrant listener fired during the failing release')
   const status = ctx.get(VISUAL_TOOLS_STATUS_SERVICE) as VisualToolsRuntimeStatus
   assert.equal(status.applied(), true, 'the newest target survives the throwing transition')
   assert.deepEqual(
-    ctx.tools.schemas().map(schema => schema.name).sort(),
+    ctx.tools.getAll().map(schema => schema.name).sort(),
     [CHART_TOOL_NAME, PRESENT_VISUAL_TOOL_NAME, SVG_TOOL_NAME].sort(),
   )
 })
@@ -305,7 +317,12 @@ test('a foreign present_visual owner blocks the WHOLE enable, leaving no partial
   })
   const releaseForeign = ctx.tools.register(foreign)
 
-  assert.throws(() => setEnabled(true), /name conflict/u)
+  assert.throws(() => setEnabled(true), (error: unknown) => {
+    const failures = eventFailures(error)
+    assert.equal(failures.length, 1)
+    assert.match(String(failures[0]), /name conflict/u)
+    return true
+  })
   assert.equal(applied(), false)
   assert.equal(ctx.tools.get(CHART_TOOL_NAME), undefined, 'the chart registration was rolled back')
   assert.equal(ctx.tools.get(SVG_TOOL_NAME), undefined, 'the SVG registration was rolled back')
@@ -340,7 +357,7 @@ function mountWithBoundary(): { ctx: Context; boundary: { openTurnStartSeq: numb
   new ToolRuntime(ctx)
   // Test-owned registry: the official native executor supplies the batch
   // settlement the production Base row would provide.
-  ctx.tools.setExecutor(new NativeToolExecutor(ctx))
+  ctx.tools.setRoot(new NativeToolRegistry())
   return { ctx, boundary }
 }
 
@@ -494,7 +511,7 @@ function mountWithControlledObservation(boundaryState: {
   new ToolRuntime(ctx)
   // Test-owned registry: the official native executor supplies the batch
   // settlement the production Base row would provide.
-  ctx.tools.setExecutor(new NativeToolExecutor(ctx))
+  ctx.tools.setRoot(new NativeToolRegistry())
   return {
     ctx,
     boundary,
@@ -622,7 +639,7 @@ test('a synchronous tools/change observer sees the running transition, and only 
   // Record EVERY synchronous registry snapshot the official notifications expose.
   const snapshots: string[][] = []
   const record = (): void => {
-    snapshots.push(ctx.tools.schemas().map(schema => schema.name).sort())
+    snapshots.push(ctx.tools.getAll().map(schema => schema.name).sort())
   }
   const off = ctx.on('tools/change', record)
 
@@ -639,7 +656,7 @@ test('a synchronous tools/change observer sees the running transition, and only 
   // Settled state AFTER the drain: the complete group, reported honestly.
   assert.equal(applied(), true)
   assert.deepEqual(
-    ctx.tools.schemas().map(schema => schema.name).sort(),
+    ctx.tools.getAll().map(schema => schema.name).sort(),
     [CHART_TOOL_NAME, PRESENT_VISUAL_TOOL_NAME, SVG_TOOL_NAME].sort(),
   )
 
@@ -653,7 +670,7 @@ test('a synchronous tools/change observer sees the running transition, and only 
     [],
   ], 'release runs in reverse order and the running transition is likewise visible')
   assert.equal(applied(), false)
-  assert.deepEqual(ctx.tools.schemas().map(schema => schema.name), [])
+  assert.deepEqual(ctx.tools.getAll().map(schema => schema.name), [])
   snapshots.length = 0
   setEnabled(false)
   assert.deepEqual(snapshots, [], 're-applying Off never releases again')
@@ -673,15 +690,20 @@ test.each([SVG_TOOL_NAME, PRESENT_VISUAL_TOOL_NAME])('registration failure at %s
     return originalRegister.call(this, definition)
   }
   const snapshots: string[][] = []
-  ctx.on('tools/change', () => { snapshots.push(ctx.tools.schemas().map(schema => schema.name)) })
+  ctx.on('tools/change', () => { snapshots.push(ctx.tools.getAll().map(schema => schema.name)) })
 
   try {
-    assert.throws(() => setEnabled(true), /registry refused the definition/u)
+    assert.throws(() => setEnabled(true), (error: unknown) => {
+    const failures = eventFailures(error)
+    assert.equal(failures.length, 1)
+    assert.match(String(failures[0]), /registry refused the definition/u)
+    return true
+  })
     assert.equal(attempts, 1)
     // The chart WAS visible during the transition (the per-registration
     // notification is real), and the rollback removed it again.
     assert.deepEqual(snapshots[0], [CHART_TOOL_NAME], 'the intermediate addition is observable')
-    assert.deepEqual(ctx.tools.schemas().map(schema => schema.name), [], 'the settled group is all-or-none')
+    assert.deepEqual(ctx.tools.getAll().map(schema => schema.name), [], 'the settled group is all-or-none')
     assert.equal(applied(), false, 'the settled status never claims a registration the registry lost')
   } finally {
     tools.register = originalRegister

@@ -29,7 +29,7 @@ import type { ToolWorkflowAgentStartData, ToolWorkflowRunStartData } from '@deep
 // `tool/ptc-dispatch`) are declared by the official PTC executor package's
 // `SessionEventMap` augmentation; the type-only import keeps them in the
 // program so the transcript folds stay exhaustive.
-import type {} from '@deepseek-ai/dsh-tool-executor-ptc'
+import type {} from '@deepseek-ai/dsh-tool-registry-ptc'
 import {
   textWithAttachmentMarkers,
   userBlocksVisibleNow,
@@ -63,6 +63,7 @@ import {
 } from './search.ts'
 import {
   PTC_MAX_DEPTH,
+  PTC_PROGRAM_TOOL_NAMES,
   THINKING_TAIL_CAP,
   TURN_END_REASON_KINDS,
   type AssistantDisplayBlock,
@@ -95,6 +96,7 @@ import {
 } from './workflow-projection.ts'
 import { windowMessages, type TranscriptWindow } from './window.ts'
 
+const PTC_PROGRAM_TOOLS: ReadonlySet<string> = new Set(PTC_PROGRAM_TOOL_NAMES)
 /** The presentation-only sidecar store: keyed by row object identity, so a
  * merged read group's fresh card object simply gets its own entry. */
 const transcriptTimings = new WeakMap<TranscriptMessage, TranscriptTiming>()
@@ -1130,8 +1132,8 @@ export class TranscriptFolder {
     if (parent.rootCallId === undefined && data.rootCallId !== parentId) {
       throw new Error(`cross-root PTC sub-call ${data.subCallId}: parent ${parentId} is the root call, event claims root ${data.rootCallId}`)
     }
-    if (parent.rootCallId === undefined && parent.name !== 'run_code') {
-      throw new Error(`PTC sub-call ${data.subCallId}: top-level parent ${parentId} is ${parent.name}, expected run_code`)
+    if (parent.rootCallId === undefined && !PTC_PROGRAM_TOOLS.has(parent.name)) {
+      throw new Error(`PTC sub-call ${data.subCallId}: top-level parent ${parentId} is ${parent.name}, expected run_code or cua_run_code`)
     }
     const existing = this.subCallIndex.get(data.subCallId)
     if (existing !== undefined) {
@@ -4394,6 +4396,13 @@ export class TranscriptFolder {
     }
   }
 
+  /** Read admission from the existing visible durable rows, not a second
+   * submission ledger. Called only for identities still retained by the
+   * official Client's pendingSubmissions during presentation handoff. */
+  hasDurableUserRpcId(rpcId: string): boolean {
+    return this.items.some(row => row.kind === 'user' && row.rpcId === rpcId)
+  }
+
   /** Build the grouped output list (the full projection or a bounded window). */
   messages(options?: FoldOptions): TranscriptMessage[] {
     const maxTurns = options?.maxTurns
@@ -5262,6 +5271,8 @@ export class TranscriptFolder {
             turn: this.currentTurn,
             text,
             content: blocks,
+            ...(event.data.source?.kind === 'user' && 'rpcId' in event.data.source && typeof event.data.source.rpcId === 'string'
+              ? { rpcId: event.data.source.rpcId } : {}),
             ...(isMidTurnSteer ? { steer: true as const } : {}),
           }
           this.appendItem(userRow)

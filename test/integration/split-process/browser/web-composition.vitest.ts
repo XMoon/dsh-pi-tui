@@ -104,8 +104,6 @@ test('a disabled web frontend serves no browser application until explicitly ena
       'the default Host mounted a Web row before enablement').toBe(true)
     const off = await scene.webServingFacts(host)
     expect(off.indexStatus, 'the default Host served a Web index').not.toBe(200)
-    expect(off.sseStatus === 200 && off.sseContentType.startsWith('text/event-stream'),
-      'the default Host served a live Web SSE channel').toBe(false)
     expect((off.graphEntries ?? 0), 'the default Host served a browser graph').toBe(0)
     const offNegatives = await scene.webAction(host, { kind: 'http-negatives' })
     expect(offNegatives.index, 'the default Host served the SPA root').toBe(404)
@@ -168,15 +166,14 @@ test('a disabled web frontend serves no browser application until explicitly ena
     expect(serving.graphBatches.every((batch: Record<string, any>) => batch.status === 200),
       'a declared startup bundle did not load').toBe(true)
     expect(serving.unknownPluginStatus, 'an unknown browser plugin was served').toBe(404)
-    expect(serving.sseStatus, 'the Web SSE channel is not live').toBe(200)
-    expect(serving.sseFirst?.type, 'the first SSE frame is not the graph').toBe('graph')
-    expect(serving.sseFirst?.rev, 'the SSE graph generation differs from the index').toBe(serving.graphRev)
 
     // ── The real Browser uses THIS Host's authenticated index ─────────────
     const login = await scene.webAction(host, { kind: 'login' })
     expect(login.hostId, 'the Browser bound another Host').toBe(host.hostId)
     expect(login.indexStatus, 'the Browser did not load the authenticated index').toBe(200)
     expect(login.shellReady, 'the Browser shell never became ready').toBe(true)
+    expect(login.pluginEventsBaseline, 'the real Browser HMR stream must open with the current graph baseline')
+      .toEqual({ type: 'baseline', rev: serving.graphRev })
     const created = await scene.webAction(host, { kind: 'new-session' })
     const sessionId = created.sessionId as string
     expect(typeof sessionId, 'the Browser created no Host Session').toBe('string')

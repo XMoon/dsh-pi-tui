@@ -52,7 +52,7 @@ export interface RemoteTeamBoardSessionsSource {
    *  when a binding face cannot expose its lifecycle snapshot. */
   readonly list: {
     getSnapshot(): {
-      readonly byId: Readonly<Record<string, { readonly origin?: 'subagent' } | undefined>>
+      readonly byId: Readonly<Record<string, { readonly origin?: 'subagent' | 'side' | 'rewind' } | undefined>>
     }
     /** Optional invalidation feed: lets an initially absent binding recover. */
     subscribe?(listener: () => void): () => void
@@ -160,7 +160,7 @@ export class RemoteTeamBoardReadPort implements TeamBoardReadPort {
       // Distinguish a confirmed child (a Session-list subagent origin) from a
       // not-yet-materialized root binding. A child must never show the Root tab.
       const row = this.sessions.list.getSnapshot().byId[sessionId]
-      if (row?.origin === 'subagent') {
+      if ((row?.origin === 'subagent' || row?.origin === 'side')) {
         return {
           kind: 'unavailable',
           cause: 'not-root',
@@ -262,7 +262,7 @@ export class RemoteTeamBoardReadPort implements TeamBoardReadPort {
 
   /** The official Session-list origin proves a child even without a binding. */
   private isListProvenChild(sessionId: string): boolean {
-    return this.sessions.list.getSnapshot().byId[sessionId]?.origin === 'subagent'
+    return ['subagent', 'side'].includes(this.sessions.list.getSnapshot().byId[sessionId]?.origin ?? '')
   }
 
   /**
@@ -296,7 +296,7 @@ export class RemoteTeamBoardReadPort implements TeamBoardReadPort {
     // Session-list origin evidence (a child row proves the refusal; an absent
     // row leaves identity unknown, never silently treated as root).
     const row = this.sessions.list.getSnapshot().byId[sessionId]
-    if (row?.origin === 'subagent') {
+    if ((row?.origin === 'subagent' || row?.origin === 'side')) {
       return {
         kind: 'unavailable',
         cause: 'not-root',

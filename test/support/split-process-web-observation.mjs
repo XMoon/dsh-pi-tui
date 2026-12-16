@@ -1,7 +1,7 @@
 /**
  * The installed candidate's Web observation facts for the split-process
  * Vitest Host/Client scenes: the declared Web Loader rows, the authenticated
- * launch-token -> cookie -> index -> boot-graph chain, one bounded SSE probe
+ * launch-token -> cookie -> index -> boot-graph chain
  * and the first-run notice version the isolated Web fixture acknowledges.
  *
  * The Supervisor is the only consumer. The raw launch token and cookie stay
@@ -81,41 +81,6 @@ export function readDeclaredWebRows(profilePackage) {
       ...(row.config === undefined ? {} : { config: row.config }),
     }
   })
-}
-
-/**
- * One bounded raw Server-Sent-Events probe: the first response facts and the
- * first decoded chunk (or the refusal). A non-stream response is drained and
- * reported by status alone.
- */
-export async function sseProbe(origin, path, timeoutMs = 5_000) {
-  const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(), timeoutMs)
-  try {
-    const response = await fetch(new URL(path, origin), { signal: controller.signal, cache: 'no-store' })
-    const contentType = response.headers.get('content-type') ?? ''
-    let chunk = ''
-    if (contentType.startsWith('text/event-stream') && response.body !== null) {
-      // Read until ONE complete SSE frame is available: the graph frame can be
-      // larger than a single transport chunk.
-      const reader = response.body.getReader()
-      const decoder = new TextDecoder()
-      const deadline = Date.now() + timeoutMs
-      while (Date.now() < deadline) {
-        const { value, done } = await reader.read()
-        if (value !== undefined) chunk += decoder.decode(value, { stream: true })
-        if (done || chunk.includes('\n\n')) break
-      }
-      await reader.cancel()
-    } else {
-      await response.body?.cancel()
-    }
-    return { status: response.status, contentType, chunk }
-  } catch {
-    return { status: 0, contentType: '', chunk: '' }
-  } finally {
-    clearTimeout(timer)
-  }
 }
 
 /**

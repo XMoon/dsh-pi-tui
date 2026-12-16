@@ -187,6 +187,8 @@ export type TranscriptMessage =
     turn: number
     text: string
     content?: readonly ContentBlock[]
+    /** Official submission identity, retained only for presentation handoff. */
+    rpcId?: string
     /** Presentation-only marker for a next-step input inserted during this turn. */
     steer?: true
   }
@@ -543,3 +545,5 @@ export interface FoldOptions {
  * and the recursive consumers keep a defensive guard at the same bound — a
  * corrupted/replayed input can never overflow the stack. */
 export const PTC_MAX_DEPTH = 256
+
+export const PTC_PROGRAM_TOOL_NAMES = ['run_code', 'cua_run_code'] as const

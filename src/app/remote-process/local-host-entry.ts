@@ -29,10 +29,11 @@
  */
 
 import { randomUUID } from 'node:crypto'
-import { existsSync, mkdtempSync, realpathSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
+import { isSeq, parseDocument } from 'yaml'
 import { attachEntryControl, createEntryDiag, writeEntryRecord, type EntryControlChannel } from './entry-control.ts'
 import { isAbsolutePath } from './local-acp-projections.ts'
 import { publishedSessionIdOfCreateError } from './session-create-facts.ts'
@@ -58,6 +59,8 @@ import type { SettingsFormsLike } from '../../runtime/config-port.ts'
 import type { RootRuntimeOwnerFacts } from './host-bootstrap.ts'
 import {
   PI_TUI_WEB_ACCESS_NAMESPACE,
+  resolveOfficialAuthenticatedUrl,
+  type PiTuiEntryUrlEmitter,
   type PiTuiWebAccessStatus,
 } from '../../runtime/remote/pi-tui-web-access-contract.ts'
 import {
@@ -199,6 +202,8 @@ export const HOST_ONLY_PATCH = `# M4-B1 Host-only profile overlay: production Ho
   disabled: false
 
 # Infrastructure lifetime is independent of the mutable tuiStartup provider.
+- id: authentication-token
+  inject: []
 - id: webserver
   inject: []
 - id: workspace-files
@@ -263,8 +268,6 @@ export const HOST_ONLY_PATCH = `# M4-B1 Host-only profile overlay: production Ho
     - id: split-host-session-controller
       name: '@deepseek-ai/dsh-api-session-controller'
       inject: [agentDefaultModel, agents, attachments, fileUploads, fs, llm, remoteAccess, sessions, sessionProjections, sessionQuery, typert, workspaceRegistry]
-      config:
-        nativeOpen: false
 
     - id: split-host-settings-controller
       name: '@deepseek-ai/dsh-api-settings-controller'
@@ -273,13 +276,6 @@ export const HOST_ONLY_PATCH = `# M4-B1 Host-only profile overlay: production Ho
     - id: split-host-session-log-download
       name: '@deepseek-ai/dsh-session-log-export'
       inject: [commands, connection]
-
-    # One process-global provider registration for the existing Cordis inspect
-    # registry. Never put this row in the Web toggle roster or mount a second
-    # runner: the registry rejects a duplicate provider id.
-    - id: split-host-cordis-inspect-providers
-      name: '@deepseek-ai/dsh-tool-cordis/host'
-      inject: [cordisInspect, tools]
 
     # Legacy Split Host config compatibility carrier: DECLARED by the bundle
     # patch (disabled by default) so existing user profile config remains
@@ -376,6 +372,41 @@ async function loadOfficialDsh(anchor: string): Promise<OfficialDshModules> {
     resolveDshHome: homePaths.resolveDshHome as OfficialDshModules['resolveDshHome'],
     resolveProfileDir: appBoot.resolveProfileDir as OfficialDshModules['resolveProfileDir'],
   }
+}
+
+/**
+ * The Host seat owner supplies the official Computer Use declarations only
+ * when the migrated profile has neither declaration. ConfigEditor and this
+ * pre-boot edit serialize on the same profile manifest lock.
+ */
+export async function provisionComputerUseProfile(anchor: string, profileDir: string): Promise<void> {
+  if (process.platform !== 'darwin' && process.platform !== 'win32') return
+  const requireFromDsh = createRequire(realpathSync(anchor))
+  const appBoot = await import(pathToFileURL(requireFromDsh.resolve('@deepseek-ai/dsh-app-boot')).href) as typeof import('@deepseek-ai/dsh-app-boot')
+  const atomic = await import(pathToFileURL(requireFromDsh.resolve('@deepseek-ai/dsh-atomic-write')).href) as typeof import('@deepseek-ai/dsh-atomic-write')
+  await atomic.withFileLock(join(profileDir, 'package.json'), async () => {
+    // Loading the official Profile performs upstream migration first.
+    const profile = appBoot.loadProfileDirectory('dsh', profileDir, anchor)
+    const entries = appBoot.composeEntries([...profile.layers.map(layer => layer.patches), profile.patches])
+    const settings = entries.filter(row => row.id === 'ui-cua')
+    const runtime = entries.filter(row => row.id === 'cua-runtime')
+    if (settings.length === 1 && settings[0]!.name === '@deepseek-ai/dsh-cua'
+      && runtime.length === 1 && runtime[0]!.name === '@deepseek-ai/dsh-cua/runtime-group') return
+    if (settings.length !== 0 || runtime.length !== 0) {
+      throw new Error('Computer Use profile declarations are incomplete or ambiguous')
+    }
+    const yamlOptions = { customTags: [{ tag: 'tag:yaml.org,2002:js', resolve: (value: string) => value }] }
+    const document = parseDocument(existsSync(profile.patchPath) ? readFileSync(profile.patchPath, 'utf8') : '[]', yamlOptions)
+    const source = parseDocument(readFileSync(requireFromDsh.resolve('@deepseek-ai/dsh-web-app/cua.patch.yml'), 'utf8'), yamlOptions)
+    if (document.errors.length !== 0 || source.errors.length !== 0
+      || !isSeq(document.contents) || !isSeq(source.contents)) {
+      throw new Error('Computer Use provisioning requires valid profile and official patch lists')
+    }
+    document.contents.flow = false
+    document.contents.items.unshift(...source.contents.items)
+    const target = existsSync(profile.patchPath) ? realpathSync(profile.patchPath) : profile.patchPath
+    await atomic.writeFileAtomic(target, String(document), { mode: 0o600 })
+  })
 }
 
 /** The launcher-supplied facts one Host-only process needs. */
@@ -651,7 +682,7 @@ interface SessionControllerLike {
       readonly sessionId: string
       readonly updatedAt: number
       readonly cwd?: string
-      readonly origin?: 'subagent'
+      readonly origin?: 'subagent' | 'side' | 'rewind'
     }[]
   }>
   resolveAgent(sessionId: string): Promise<
@@ -659,8 +690,6 @@ interface SessionControllerLike {
   >
   /** The official Remote prompt surface; `signal` gates admission only. */
   prompt(request: AcpSessionPromptRequest, signal: AbortSignal): Promise<{ readonly accepted: true }>
-  /** The official Host provider-grouped model catalog (with reasoning metadata). */
-  modelCatalog(): Promise<AcpModelCatalog>
 }
 interface AgentRegistryLike {
   get(id: string): LiveAgentViewIdentity | undefined
@@ -674,7 +703,7 @@ interface SessionRegistryLike {
   get(id: string): object | undefined
 }
 interface ToolsServiceLike {
-  definitions(scope?: object): readonly { readonly name: string }[]
+  getAll(scope?: object): readonly { readonly name: string }[]
 }
 
 /** The official one-item answer shape (`AskUserQuestionAnswerItem`). */
@@ -708,18 +737,16 @@ interface PendingUserQuestionLike {
 
 /** The official `userQuestions` projection state as this seam reads it. */
 interface UserQuestionProjectionStateLike {
-  readonly questions: {
-    readonly active: readonly PendingUserQuestionLike[]
-    readonly settled: readonly { readonly callId: string }[]
-  }
+  readonly active: readonly PendingUserQuestionLike[]
+  readonly settled: readonly { readonly callId: string }[]
 }
 
 /** The structural seam of the official `sessionProjections` registry. */
 interface SessionProjectionServiceLike {
-  stateOf(session: object, key: string): unknown
-  snapshot(session: object, keys?: readonly string[]): {
+  getProjections(session: object, keys?: readonly string[]): {
     readonly asOfSeq: number
     readonly values: Readonly<Record<string, unknown>>
+    readonly meta: Readonly<Record<string, { readonly error?: boolean }>>
   }
   onChanged(listener: (session: object, key: string) => void): () => void
 }
@@ -729,7 +756,7 @@ export interface SessionHeaderFactsLike {
   readonly id: string
   readonly cwd?: string
   readonly parentSession?: string
-  readonly origin?: 'subagent'
+  readonly origin?: 'subagent' | 'side' | 'rewind'
 }
 
 /**
@@ -852,7 +879,7 @@ const FEEDBACK_DEFINITION_ID = '@deepseek-ai/dsh-command-feedback'
 const COMPACT_DEFINITION_ID = '@deepseek-ai/dsh-command-compact'
 
 /** Official generated preset identities whose compaction composition is audited. */
-const AUDITED_COMPACTION_PRESETS: ReadonlySet<string> = new Set(['standard', 'ptc', 'minimal', 'cordis'])
+const AUDITED_COMPACTION_PRESETS: ReadonlySet<string> = new Set(['standard', 'chat', 'ptc', 'minimal', 'cordis'])
 
 /** The audited official compaction modules of one isolated preset group. */
 const AUDITED_COMPACTION_MODULES: ReadonlySet<string> = new Set([
@@ -1037,12 +1064,12 @@ export function createHostAcpSessionAccess(
       'local host entry: the Host ACP Session View requires the live workspaceController, sessionController, agents, sessions, llm and tools services',
     )
   }
-  const modelCatalog = (sessionController as { readonly modelCatalog?: unknown }).modelCatalog
-  if (typeof modelCatalog !== 'function') {
-    throw new Error('local host entry: the Host ACP Session View requires the official sessionController.modelCatalog service')
+  const modelController = context.reflect.get('modelController') as { catalog(): Promise<AcpModelCatalog> } | undefined
+  if (modelController === undefined) {
+    throw new Error('local host entry: the Host ACP Session View requires the official modelController service')
   }
   const scopedTools: AcpScopedMcpToolAuthority = {
-    definitions: (scope?: object) => scope === undefined ? tools.definitions() : tools.definitions(scope),
+    getAll: (scope?: object) => scope === undefined ? tools.getAll() : tools.getAll(scope),
   }
   // One owner per access binding: the Host entry passes its root-owned shared
   // instance; a Headless caller that binds the access directly gets the SAME
@@ -1064,7 +1091,7 @@ export function createHostAcpSessionAccess(
     return boundScoped
   }
   const modelService = new AcpSessionModelService({
-    modelCatalog: async () => await sessionController.modelCatalog(),
+    modelCatalog: async () => await modelController.catalog(),
     listProviders: () => llm.listProviders(),
     listModels: async providerId => await llm.listModels(providerId),
     resolveCallConfig: async (selection, signal) => {
@@ -1367,8 +1394,8 @@ export function createHostAcpSessionAccess(
     registerSystemPromptAppend: (agent, session, text, stillCurrent) => {
       // The shared primitive re-proves the exact live Agent/Session
       // synchronously and registers the ONE ordinary section through the exact
-      // Agent's own Cordis scope. ACP and Native append requests therefore
-      // collide on the official same-section authority.
+      // Agent's own Cordis scope. ACP and Native append requests share the
+      // same exact-Agent reservation because rc.2 permits same-name overrides.
       return registerScopedSystemPromptAppend({
         agent: agent as unknown as ScopedContributionAgent,
         session,
@@ -1463,16 +1490,16 @@ export function createHostAcpSessionAccess(
       const liveSession = sessions.get(sessionId)
       if (liveAgent !== agent || liveSession !== session || agent.session !== session) return { kind: 'stale' }
       if (sessionProjections === undefined) return { kind: 'unavailable' }
-      const state = sessionProjections.stateOf(session, 'userQuestions') as UserQuestionProjectionStateLike | undefined
+      const state = projectionValueOf(sessionProjections, session, 'userQuestions') as UserQuestionProjectionStateLike | undefined
       // The unit is registered by the official question service; an absent key
       // is capability absence, never an authoritative empty projection.
       if (state === undefined) return { kind: 'unavailable' }
       return {
         kind: 'current',
-        continued: state.questions.active
+        continued: state.active
           .filter(question => question.state === 'continued')
           .map(question => ({ callId: question.callId, questions: question.questions })),
-        settled: new Set(state.questions.settled.map(question => question.callId)),
+        settled: new Set(state.settled.map(question => question.callId)),
       }
     },
     answerContinued: (sessionId, agent, session, callId, answer, stillCurrent): AcpContinuedAnswerOutcome => {
@@ -1806,7 +1833,8 @@ function projectionValueOf(
   key: string,
 ): unknown {
   if (projections === undefined) return undefined
-  return projections.snapshot(session, [key]).values[key]
+  const snapshot = projections.getProjections(session, [key])
+  return snapshot.meta[key]?.error === true ? undefined : snapshot.values[key]
 }
 
 /** Detach one official answer batch into the mutable wire shape consumers expect. */
@@ -2045,7 +2073,6 @@ interface HostConnectionService {
       readonly fetch: (request: Request) => Promise<Response>
     }): () => Promise<void>
   }
-  authenticatedUrl(baseUrl: string): string
 }
 
 interface HostWebServerService {
@@ -2085,7 +2112,7 @@ async function publishLocalHost(
   publicationGuard?: () => void,
 ): Promise<PublishedLocalHost> {
   const connection = context.get('connection') as unknown as HostConnectionService | undefined
-  if (connection === undefined || typeof connection.authenticatedUrl !== 'function' || typeof connection.fetch?.register !== 'function') {
+  if (connection === undefined || typeof connection.fetch?.register !== 'function') {
     throw new Error('local host entry: the official Connection service is not live')
   }
   const webServer = context.get('webServer') as unknown as HostWebServerService | undefined
@@ -2122,17 +2149,12 @@ async function publishLocalHost(
   // The authenticated echo and the registry share ONE canonical builder so
   // Linux schema 1 keeps its frozen key order.
   const identity: LocalInstanceRecord = buildHostInstanceRecord(shared, hostIdentity)
-  const connectUrl = connection.authenticatedUrl(`${origin}/connect`)
-  const connectProbe = new URL(connectUrl)
-  if (
-    connectProbe.origin !== origin
-    || connectProbe.pathname !== '/connect'
-    || connectProbe.searchParams.getAll('token').length !== 1
-    || [...connectProbe.searchParams.keys()].length !== 1
-  ) {
-    throw new Error('local host entry: the Connection owner returned an unexpected launch URL')
+  const connectUrl = resolveOfficialAuthenticatedUrl(
+    context as unknown as PiTuiEntryUrlEmitter, webServer, `${origin}/connect`,
+  )
+  if (connectUrl === undefined) {
+    throw new Error('local host entry: the official authenticated entry URL provider is unavailable')
   }
-
   const { writeLaunchMaterial, writeLocalRecord } = await import('./local-discovery.ts')
   writeLaunchMaterial(scope, identity, { schema: 1, instanceId, connectUrl })
   let unregisterIdentity: (() => Promise<void>) | undefined
@@ -2379,6 +2401,7 @@ async function runLocalHostEntryOwned(options: LocalHostEntryOptions, scratchOwn
     // launcher-installed CLI shortcut after the official handle exists.
     const priorSigterm = process.listeners('SIGTERM')
     const priorSigint = process.listeners('SIGINT')
+    await provisionComputerUseProfile(options.dshAnchor, dsh.resolveProfileDir(options.profile, dshHome))
     handle = await dsh.runProfile({
       environment: dsh.loadLayeredEnv('dsh', process.cwd()),
       profile: options.profile,
@@ -2462,9 +2485,9 @@ async function runLocalHostEntryOwned(options: LocalHostEntryOptions, scratchOwn
             && agent.session === session
         },
         tools: () => ({
-          definitions: (scope?: object) => scope === undefined
-            ? contributionsTools.definitions()
-            : contributionsTools.definitions(scope),
+          getAll: (scope?: object) => scope === undefined
+            ? contributionsTools.getAll()
+            : contributionsTools.getAll(scope),
         }),
         subscribeAgentDisposed: listener => handle!.ctx.on('agent/disposed', payload => {
           listener(payload.agent as object)
@@ -2495,11 +2518,12 @@ async function runLocalHostEntryOwned(options: LocalHostEntryOptions, scratchOwn
       ) {
         throw new Error('local host entry: invalid root-owned pi-tui-host-runtime-owner plugin module')
       }
+      const { symbols } = await import('@deepseek-ai/cordis')
       const ownerFiber = await (handle.ctx as unknown as {
-        readonly root: {
+        readonly [symbols.root]: {
           plugin(plugin: unknown): PromiseLike<RootRuntimeOwnerFacts['fiber']> & RootRuntimeOwnerFacts['fiber']
         }
-      }).root.plugin(ownerPlugin)
+      })[symbols.root].plugin(ownerPlugin)
       const rootRuntimeOwner: RootRuntimeOwnerFacts = { fiber: ownerFiber, plugin: ownerPlugin }
       verifyRootRuntimeOwner(handle.ctx, rootRuntimeOwner)
       // M5-W PR-C: the profile-owned Web startup preference is consumed HERE —

@@ -38,7 +38,7 @@ export interface SessionSummary {
   /** The session this one was forked from, when it has lineage. */
   parentSession?: string
   /** Subagent children carry the `sub` marker. */
-  origin?: 'subagent'
+  origin?: 'subagent' | 'side' | 'rewind'
   /** Official Client summary blank bit. Absent means unknown; false is a
    *  proven non-blank value and is preserved verbatim. */
   blank?: boolean

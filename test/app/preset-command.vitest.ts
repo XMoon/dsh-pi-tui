@@ -106,7 +106,7 @@ test('/keybindings opens sessionless without creating a session', async () => {
 })
 
 test('/preset with no session opens the Catalog and creates nothing', async () => {
-  const t = setup({ rows: [...SHIPPED_ROWS, { id: 'reviewer', name: 'My reviewer', description: 'Reviews diffs before merge.' }] })
+  const t = setup({ rows: [SHIPPED_ROWS[0]!, { id: 'chat' }, ...SHIPPED_ROWS.slice(1), { id: 'reviewer', name: 'My reviewer', description: 'Reviews diffs before merge.' }] })
   const result = await t.run('')
   assert.deepEqual(result, { kind: 'success' })
   assert.deepEqual(t.ensureCalls, [], '/preset must not create a session')
@@ -114,14 +114,14 @@ test('/preset with no session opens the Catalog and creates nothing', async () =
   // The OWNER-frozen Catalog: identity, Built-in -> Custom groups, complete
   // `name (id)` labels, the selected row's short detail and the ONE action bar.
   assert.ok(view.includes('Agent presets'), `Catalog identity missing:\n${view}`)
-  assert.ok(view.includes('Built-in · 4'), `Built-in group missing:\n${view}`)
+  assert.ok(view.includes('Built-in · 5'), `Built-in group missing:\n${view}`)
   assert.ok(view.includes('Custom · 1'), `Custom group missing:\n${view}`)
   assert.ok(view.includes('Standard mode (standard)'), `roster row missing:\n${view}`)
-  assert.ok(view.includes('PTC mode (ptc)') && view.includes('Minimal mode (minimal)')
+  assert.ok(view.includes('Chat mode (chat)') && view.includes('PTC mode (ptc)') && view.includes('Minimal mode (minimal)')
     && view.includes('Creator mode (cordis)'), `roster rows missing:\n${view}`)
   assert.ok(view.includes('My reviewer (reviewer)'), `custom roster row missing:\n${view}`)
   assert.ok(!view.includes('标准模式') && !view.includes('PTC 模式'), `Chinese preset name leaked:\n${view}`)
-  assert.ok(view.includes('Full coding agent with file editing'), `selected row detail missing:\n${view}`)
+  assert.ok(view.includes('Work with code, files, and information'), `selected row detail missing:\n${view}`)
   assert.ok(view.includes('[default]'), `the committed default chip missing:\n${view}`)
   assert.ok(view.includes('Use next') && view.includes('Set default') && view.includes('Close [Esc]'),
     `the ONE action bar missing:\n${view}`)

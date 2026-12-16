@@ -262,7 +262,7 @@ export function createModelCommands(deps: ModelCommandDeps): ModelCommandRegistr
             // after a committed/indeterminate sessionless save the cached Host
             // directory is invalidated, so the sessionless footer would read an
             // empty cache as `no model` right after a CONFIRMED save. The
-            // re-read goes through the official `session.modelCatalog()` port
+            // re-read goes through the official `models.catalog()` port
             // (never the requested value), lets the tracker reconcile an
             // UNRESOLVED indeterminate intent against the Host truth, and
             // repaints only while this operation still owns the surface. A
@@ -342,7 +342,7 @@ export function createModelCommands(deps: ModelCommandDeps): ModelCommandRegistr
             // The committed write invalidated the cached model directory: the
             // sessionless footer would read the EMPTY cache as `no model` even
             // though the Host just confirmed the save. ONE owned authoritative
-            // re-read repopulates it from the official `session.modelCatalog()`
+            // re-read repopulates it from the official `models.catalog()`
             // and repaints; a failed re-read never downgrades the settled save.
             reconcileDefaultDirectory()
             return 'committed'

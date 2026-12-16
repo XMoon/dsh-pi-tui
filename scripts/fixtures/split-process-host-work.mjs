@@ -418,13 +418,50 @@ function textOf(value) {
   return ''
 }
 
+/**
+ * The EFFECTIVE model-facing system-prompt text of one provider request.
+ *
+ * rc.2 admits system sections incrementally in conversation history: each
+ * system message carries the source attribution (`contentIndex` into its text
+ * blocks and section state) that the official session projection folds. A
+ * later admission may retire or replace an earlier section while the older
+ * system message stays in history, so concatenating every historical system
+ * message would keep reporting already-retired instructions. Fold the
+ * attributed sections exactly as the committed projection does and return
+ * the currently effective text only; plain system messages without section
+ * metadata are still included verbatim for compatibility.
+ */
+function effectiveSystemPromptText(options) {
+  const system = typeof options.system === 'string' ? options.system : ''
+  let effective = new Map()
+  const legacy = []
+  for (const message of options.messages ?? []) {
+    if (message?.role !== 'system') continue
+    const source = message.source
+    if (source?.kind === 'system-prompt' && Array.isArray(source.sections)) {
+      if (source.reset === true) effective = new Map()
+      for (const section of source.sections) {
+        if (typeof section?.name !== 'string') continue
+        if (section.state === 'retired') {
+          effective.delete(section.name)
+          continue
+        }
+        const block = Number.isInteger(section.contentIndex) && Array.isArray(message.content)
+          ? message.content[section.contentIndex]
+          : undefined
+        effective.set(section.name, typeof block?.text === 'string' ? block.text : '')
+      }
+      continue
+    }
+    legacy.push(textOf(message.content))
+  }
+  return [system, ...effective.values(), ...legacy].filter(text => text !== '').join('\n')
+}
+
 function recordPromptFacts(options) {
   const evidencePath = process.env.SPLIT_PROCESS_PROMPT_EVIDENCE
   if (typeof evidencePath !== 'string' || evidencePath === '') return
-  const systemText = [options.system, ...(options.messages ?? [])
-    .filter(message => message?.role === 'system')
-    .map(message => message.content)]
-    .map(textOf).join('\\n')
+  const systemText = effectiveSystemPromptText(options)
   const userText = [...(options.messages ?? [])].reverse()
     .find(message => message?.role === 'user')?.content
   const userTexts = (options.messages ?? [])
@@ -498,7 +535,8 @@ function acpSystemPromptRequestFacts(options, sessionId) {
   const reversed = [...(options.messages ?? [])].reverse()
   // Runtime-context injections are also user-role messages; prefer the
   // user-authored source exactly like the durable prompt facts do.
-  const authored = reversed.find(message => message?.role === 'user' && message?.source?.kind === 'user')
+  const authored = reversed.find(message => message?.role === 'user'
+      && (message?.source?.kind === 'user' || message?.source?.kind === 'agent-message'))
     ?? reversed.find(message => message?.role === 'user')
   const userPrompt = authored === undefined ? '' : allUserText([authored])
   // The case owns its prompt tags; the official TUI may append runtime-context
@@ -506,10 +544,8 @@ function acpSystemPromptRequestFacts(options, sessionId) {
   // the stable correlation fact.
   const promptTag = /(asp-[a-z0-9-]+)/u.exec(userPrompt)?.[1]
   const systemChannel = textOf(options.system)
-  const historyChannel = (options.messages ?? [])
-    .filter(message => message?.role === 'system')
-    .map(message => textOf(message.content)).join('\n')
-  const systemText = [systemChannel, historyChannel].join('\n')
+  const historyChannel = effectiveSystemPromptText({ messages: options.messages })
+  const systemText = [systemChannel, historyChannel].filter(text => text !== '').join('\n')
   const perChannel = channel => Object.fromEntries(ACP_SYSTEM_PROMPT_MARKER_IDS
     .map(id => [id, channel.split(acpSystemPromptMarker(id)).length - 1]))
   return {
@@ -536,10 +572,8 @@ const NATIVE_S_LITERAL = 'NATIVE_S_{{literal}}_MARKER'
 /** Sanitized Native-append facts of ONE real B1 model request. */
 function nativeAppendRequestFacts(options) {
   const systemChannel = textOf(options.system)
-  const historyChannel = (options.messages ?? [])
-    .filter(message => message?.role === 'system')
-    .map(message => textOf(message.content)).join('\n')
-  const systemText = [systemChannel, historyChannel].join('\n')
+  const historyChannel = effectiveSystemPromptText({ messages: options.messages })
+  const systemText = [systemChannel, historyChannel].filter(text => text !== '').join('\n')
   const counts = text => ({
     a: text.split(NATIVE_S_A_MARKER).length - 1,
     b: text.split(NATIVE_S_B_MARKER).length - 1,
@@ -650,14 +684,14 @@ function createScopedMcpB1Workload(ctx, { root, record }) {
   }
   const findRootOwnerFiber = async () => {
     const plugin = await resolveRootOwnerPlugin()
-    const runtime = ctx.root.registry.get(plugin)
+    const runtime = ctx[symbols.root].registry.get(plugin)
     if (runtime === undefined || runtime.callback !== plugin.apply) return undefined
     const fibers = [...(runtime.fibers ?? [])]
     return fibers.length === 1 ? fibers[0] : undefined
   }
   const childFibersOf = parentFiber => {
     const children = []
-    for (const runtime of ctx.root.registry.values()) {
+    for (const runtime of ctx[symbols.root].registry.values()) {
       for (const fiber of runtime.fibers ?? []) {
         if (fiber?.parent?.fiber === parentFiber) children.push(fiber)
       }
@@ -668,7 +702,7 @@ function createScopedMcpB1Workload(ctx, { root, record }) {
     if (request.action === 'probe') {
       const counts = sessionCounts()
       const agent = request.sessionId === undefined ? undefined : ctx.agents.get(request.sessionId)
-      const tools = agent === undefined ? [] : ctx.tools.schemas(agent).map(schema => schema.name)
+      const tools = agent === undefined ? [] : ctx.tools.getAll(agent).map(definition => definition.name)
       fact(request.actionId, 'probe', { ok: true, sessionId: request.sessionId, agentId: agent?.id, ...counts, toolNames: tools })
       return
     }
@@ -686,7 +720,7 @@ function createScopedMcpB1Workload(ctx, { root, record }) {
         ok: true,
         sessionId: request.sessionId,
         agentId: agent?.id,
-        toolNames: agent === undefined ? [] : ctx.tools.schemas(agent).map(schema => schema.name),
+        toolNames: agent === undefined ? [] : ctx.tools.getAll(agent).map(definition => definition.name),
         ...sessionCounts(),
       })
       return
@@ -968,8 +1002,10 @@ class C1Model extends LlmAdapter {
     // The pack does not ship this.
     const reversedMessages = [...(options.messages ?? [])].reverse()
     // The request's last user message IS this step's prompt; when the message
-    // shape carries an explicit source, prefer the user-authored one.
-    const authored = reversedMessages.find(message => message?.role === 'user' && message?.source?.kind === 'user')
+    // shape carries an explicit source, prefer a human-authored or delegated-
+    // child relay prompt over rc.2's trailing runtime-context injections.
+    const authored = reversedMessages.find(message => message?.role === 'user'
+        && (message?.source?.kind === 'user' || message?.source?.kind === 'agent-message'))
       ?? reversedMessages.find(message => message?.role === 'user')
     const phaseText = authored === undefined ? '' : allUserText([authored])
     const phaseMatch = /projection-registry-marker:([a-z0-9-]+)/u.exec(phaseText)
@@ -3339,7 +3375,7 @@ export async function apply(ctx) {
         }
     void (async () => {
       try {
-        await new Promise(resolve => ctx.root.loader.await().then(resolve, resolve))
+        await new Promise(resolve => ctx[symbols.root].loader.await().then(resolve, resolve))
         // Both Billing rows need their API provider selected: only the
         // Search/Fetch API consumes a billing mode.
         await ctx.settings.mutate(webNamespace, [
@@ -4571,7 +4607,7 @@ export async function apply(ctx) {
     }
     const findRootOwner = async () => {
       const plugin = await resolveExactOwnerPlugin()
-      const runtime = ctx.root.registry.get(plugin)
+      const runtime = ctx[symbols.root].registry.get(plugin)
       if (runtime === undefined || runtime.callback !== plugin.apply) return undefined
       const fibers = [...(runtime.fibers ?? [])]
       return { callback: runtime.callback, runtime, fiber: fibers[0], fiberCount: fibers.length }
@@ -4579,7 +4615,7 @@ export async function apply(ctx) {
     const childFibersOf = (parentFiber) => {
       if (parentFiber === undefined) return []
       const children = []
-      for (const runtime of ctx.root.registry.values()) {
+      for (const runtime of ctx[symbols.root].registry.values()) {
         for (const fiber of runtime.fibers ?? []) {
           if (fiber?.parent?.fiber === parentFiber) children.push(fiber)
         }

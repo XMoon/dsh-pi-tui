@@ -1,3 +1,4 @@
+import { createLiveSession } from '@deepseek-ai/dsh-agent-loop-testkit'
 /**
  * The production split application stage borrows the caller's official Client
  * Domains and UI. An in-process Host/Gateway carrier supplies the actual
@@ -32,7 +33,7 @@ function unwrapService(value: unknown): unknown {
 async function mountApplication(t: TestContext) {
   const life = testLifecycle({ after: t.onTestFinished })
   const host = await createRemoteApplicationHostFixture(life, 'application-owner-preset')
-  host.ctx.sessions.create(SESSION, { meta: { cwd: host.anchorDir } })
+  await createLiveSession(host.ctx, { id: SESSION, meta: { cwd: host.anchorDir } })
   const wire = await createExperimentalRemoteRuntime({
     hostContext: host.ctx,
     waitForHostPrerequisites: async () => {},
@@ -95,7 +96,7 @@ test('the assembled application retires its exact Session owner and adapters wit
     unwrapService(clientUi.extensionService), 'the application does not own the Client UI subtree')
   // A new authoritative Host observation, not just a cached ready/list bit.
   const after = SessionId('application-root-after-disposal')
-  host.ctx.sessions.create(after, { meta: { cwd: host.anchorDir } })
+  await createLiveSession(host.ctx, { id: after, meta: { cwd: host.anchorDir } })
   await waitFor('the same Client root observes a fresh Host Session after adapter disposal', () =>
     domains.sessions.list.getSnapshot().ids.includes(after))
   assert.equal(domains.connection.generation.getSnapshot(), generation)

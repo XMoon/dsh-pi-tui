@@ -80,8 +80,16 @@ export const PI_TUI_WEB_ACCESS_ROWS: ReadonlyArray<{
   { id: 'shortcuts', name: '@deepseek-ai/dsh-client-shortcuts' },
   { id: 'ui-shortcuts', name: '@deepseek-ai/dsh-client-ui-shortcuts' },
   { id: 'ui-layout', name: '@deepseek-ai/dsh-client-ui-layout' },
+  // rc.2's browser shell no longer bundles React, and the renderer/sidebar
+  // consume the official slots and dockkit modules from the shared module table.
+  { id: 'ui-react', name: '@deepseek-ai/dsh-client-ui-react' },
+  { id: 'ui-slots', name: '@deepseek-ai/dsh-client-ui-slots' },
+  { id: 'ui-primitives', name: '@deepseek-ai/dsh-client-ui-primitives' },
+  { id: 'ui-dockkit', name: '@deepseek-ai/dsh-client-ui-dockkit' },
+  { id: 'ui-responsive', name: '@deepseek-ai/dsh-client-ui-responsive' },
   { id: 'ui-renderer', name: '@deepseek-ai/dsh-client-ui-renderer' },
   { id: 'ui-session', name: '@deepseek-ai/dsh-client-ui-session' },
+  { id: 'ui-session-status', name: '@deepseek-ai/dsh-client-ui-session-status' },
   { id: 'resources', name: '@deepseek-ai/dsh-client-resources' },
   { id: 'ui-sidebar', name: '@deepseek-ai/dsh-client-ui-sidebar' },
   { id: 'ui-sidebar-right', name: '@deepseek-ai/dsh-client-ui-sidebar-right' },
@@ -104,11 +112,9 @@ export const PI_TUI_WEB_ACCESS_ROWS: ReadonlyArray<{
   { id: 'ui-settings', name: '@deepseek-ai/dsh-client-ui-settings' },
   { id: 'ui-settings-general', name: '@deepseek-ai/dsh-client-ui-settings-general' },
   { id: 'ui-settings-models', name: '@deepseek-ai/dsh-client-ui-settings-models' },
-  // Live Loader snapshot Remote consumed by the plugin-manager and
-  // plugin-inventory settings UIs.
+  // Live Loader snapshot Remote for the existing Web plugin-management surface.
   { id: 'plugin-inventory', name: '@deepseek-ai/dsh-host-plugin-inventory' },
   { id: 'ui-plugin-manager', name: '@deepseek-ai/dsh-client-ui-plugin-manager' },
-  { id: 'ui-settings-plugin-inventory', name: '@deepseek-ai/dsh-client-ui-settings-plugin-inventory' },
   { id: 'ui-conversation', name: '@deepseek-ai/dsh-client-ui-conversation' },
   { id: 'ui-approval', name: '@deepseek-ai/dsh-client-ui-approval' },
   // Selection-to-quote over the current Session; writes only the composer draft.
@@ -128,6 +134,7 @@ export const PI_TUI_WEB_ACCESS_ROWS: ReadonlyArray<{
   { id: 'ui-input-trigger', name: '@deepseek-ai/dsh-client-ui-input-trigger' },
   { id: 'ui-commands', name: '@deepseek-ai/dsh-client-ui-commands' },
   { id: 'ui-skill', name: '@deepseek-ai/dsh-client-ui-skill' },
+  { id: 'ui-session-panel', name: '@deepseek-ai/dsh-client-ui-session-panel' },
   // The Team client UI follows the always-active base agent-team providers.
   { id: 'ui-agent-team', name: '@deepseek-ai/dsh-client-ui-agent-team' },
   { id: 'ui-subagent', name: '@deepseek-ai/dsh-client-ui-subagent' },
@@ -145,7 +152,6 @@ export const PI_TUI_WEB_ACCESS_ROWS: ReadonlyArray<{
   { id: 'ui-agent-preset', name: '@deepseek-ai/dsh-client-ui-agent-preset' },
   { id: 'entry-customization', name: '@deepseek-ai/dsh-client-ui-entry-customization' },
   { id: 'ui-settings-session-log', name: '@deepseek-ai/dsh-client-ui-settings-session-log' },
-  { id: 'ui-settings-plugins', name: '@deepseek-ai/dsh-client-ui-settings-plugins' },
   { id: 'ui-settings-shell', name: '@deepseek-ai/dsh-client-ui-settings-shell' },
   { id: 'ui-settings-agent-loop', name: '@deepseek-ai/dsh-client-ui-settings-agent-loop' },
   { id: 'ui-settings-subagent', name: '@deepseek-ai/dsh-client-ui-settings-subagent' },

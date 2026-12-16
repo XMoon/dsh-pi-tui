@@ -22,7 +22,7 @@ import { pathToFileURL } from 'node:url'
 import type { Context } from '@deepseek-ai/cordis'
 import ConfigEditor from '@deepseek-ai/dsh-config-editor'
 import SettingsForms from '@deepseek-ai/dsh-settings'
-import { loadProfileDirectory, mountRootInclude } from '@deepseek-ai/dsh-app-boot'
+import { readProfilePatches, mountRootInclude } from '@deepseek-ai/dsh-app-boot'
 
 /** The fixture bundle name (never a production package). */
 export const PREFERENCES_BUNDLE = 'preferences-fixture-bundle'
@@ -147,8 +147,11 @@ export async function mountPreferencesSettingsPlane(
   // Resolve the fixture package from the PROFILE's own node_modules, exactly
   // like an installed `dsh plugin add` profile does.
   const anchor = join(plane.profileDir, 'package.json')
-  const overlay = options.overlay ?? []
-  ctx.provide('profileContext', {
+  const overlayPaths = options.overlay === undefined ? [] : [join(root, "overlay.yml")]
+  if (options.overlay !== undefined) writeFileSync(overlayPaths[0]!, JSON.stringify(options.overlay))
+  const basePath = join(plane.profileDir, "cordis.yml")
+  writeFileSync(basePath, "[]\n")
+  const profileContext = {
     name: 'preferences-profile',
     dir: plane.profileDir,
     patchPath: plane.patchPath,
@@ -156,15 +159,15 @@ export async function mountPreferencesSettingsPlane(
     cwd: root,
     home: root,
     startedBundles: [],
-    overlays: overlay,
+    overlayPaths,
     telemetryDisabledEnv: undefined,
-  } as never)
+  }
+  ctx.provide("profileContext", profileContext as never)
   await ctx.plugin(ConfigEditor)
-  const profile = loadProfileDirectory('dsh', plane.profileDir, anchor)
   await mountRootInclude(
     ctx,
-    plane.patchPath,
-    [...profile.layers.flatMap(layer => layer.patches), ...profile.patches, ...overlay],
+    basePath,
+    readProfilePatches("dsh", profileContext),
     pathToFileURL(anchor).href,
     'dsh',
   )

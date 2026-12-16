@@ -22,10 +22,13 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { test } from 'vitest'
 import { Context, type Fiber } from '@deepseek-ai/cordis'
-import SessionProjectionRegistry, { type ProjectionCheckpoint } from '@deepseek-ai/dsh-session-projection'
+import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
+import { MemorySessionDataService, restoreCheckpoint, type CheckpointRows } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { MessageId } from '@deepseek-ai/dsh-llm'
 import {
   SessionLogOffset,
+  SessionId,
+  buildSessionHeader,
   SessionSeq,
   type SessionEvent,
   type SessionHeader,
@@ -393,25 +396,36 @@ interface Seam {
 async function mountSeam(t: { onTestFinished(fn: () => Promise<void> | void): void }): Promise<Seam> {
   const ctx = new Context()
   t.onTestFinished(async () => { await ctx.fiber.dispose() })
+  await ctx.plugin(MemorySessionDataService)
   await ctx.plugin(SessionProjectionRegistry)
   const fiber = ctx.plugin(performanceHost)
   await fiber
   return { ctx, registry: ctx.get('sessionProjections') as SessionProjectionRegistry, fiber }
 }
 
+/** A complete decoded log, as required by the rc.2 SessionData replay authority. */
+function decodedLog(events: readonly SessionEvent[]) {
+  return {
+    header: buildSessionHeader(SessionId('performance-projection-replay')),
+    events: structuredClone(events),
+    inheritedEventCount: SessionLogOffset(0),
+    eventState: 'detached' as const,
+  }
+}
+
 test('the unit registers on the real seam and unregisters with its fiber', async (t) => {
   const seam = await mountSeam(t)
   assert.equal(performanceHost.name, 'pi-tui-performance-host')
-  const view = foldView([...completingStep(0, 0, T0, 1000, 100)])
-  const checkpoint = { [PI_TUI_PERFORMANCE_KEY]: { ver: 1, seq: SessionSeq(2), val: foldState([...completingStep(0, 0, T0, 1000, 100)]) } }
-
-  assert.deepEqual(seam.registry.viewCheckpoint(checkpoint, [PI_TUI_PERFORMANCE_KEY]), {
-    [PI_TUI_PERFORMANCE_KEY]: view,
+  const raw = completingStep(0, 0, T0, 1000, 100)
+  const provider = seam.ctx.get('sessionData')
+  assert.ok(provider instanceof MemorySessionDataService)
+  const data = provider.replayDecodedLog(decodedLog(seqEvents(raw)))
+  assert.deepEqual(seam.registry.getProjections(data, [PI_TUI_PERFORMANCE_KEY]).values, {
+    [PI_TUI_PERFORMANCE_KEY]: foldView(raw),
   })
   assert.deepEqual(seam.ctx.get(performanceHost.PI_TUI_PERFORMANCE_READY_SERVICE), {})
-
   await seam.fiber.dispose()
-  assert.deepEqual(seam.registry.viewCheckpoint(checkpoint, [PI_TUI_PERFORMANCE_KEY]), {})
+  assert.deepEqual(seam.registry.getProjections(data, [PI_TUI_PERFORMANCE_KEY]).values, {})
   assert.equal(seam.ctx.get(performanceHost.PI_TUI_PERFORMANCE_READY_SERVICE), undefined)
 })
 
@@ -424,58 +438,39 @@ test('checkpoint plus tail replay equals the full recompute, and a version misma
   ]
   const events = seqEvents(raw)
   const splitIndex = 4
-
-  const full = seam.registry.restore({}, events, SessionLogOffset(0), HEADER, SessionLogOffset(0))
+  const full = restoreCheckpoint(seam.ctx, {}, decodedLog(events))
   assert.deepEqual(full.snapshot.values[PI_TUI_PERFORMANCE_KEY], foldView(raw))
   assert.equal(full.snapshot.asOfSeq, events.length - 1)
+  const prefix = restoreCheckpoint(seam.ctx, {}, decodedLog(events.slice(0, splitIndex)))
+  const cached = JSON.parse(JSON.stringify(prefix.checkpoint)) as CheckpointRows
+  assert.notEqual((cached[PI_TUI_PERFORMANCE_KEY]!.val as { openStep: unknown }).openStep, null)
+  assert.equal((prefix.snapshot.values[PI_TUI_PERFORMANCE_KEY] as PiTuiPerformanceProjection).recent.samples, 1)
 
-  // Cache replay from a real PREFIX cut: `splitIndex` stops inside step 1
-  // (right after its `step/start`), so the persisted state carries an OPEN
-  // step and the tail must still settle it. A checkpoint taken at the log END
-  // would make the official `restore` start its replay at `row.seq + 1`, i.e.
-  // past the supplied events, and the equality below would hold vacuously.
-  const cached = JSON.parse(JSON.stringify(
-    seam.registry.restore({}, events.slice(0, splitIndex), SessionLogOffset(0), HEADER, SessionLogOffset(0)).checkpoint,
-  )) as ProjectionCheckpoint
-  const cachedState = (cached[PI_TUI_PERFORMANCE_KEY] as { val: { openStep: unknown } }).val
-  assert.notEqual(cachedState.openStep, null, 'the cached cut must stop inside an OPEN step')
-  const cachedView = seam.registry.viewCheckpoint(cached, [PI_TUI_PERFORMANCE_KEY])[PI_TUI_PERFORMANCE_KEY] as PiTuiPerformanceProjection
-  assert.equal(cachedView.recent.samples, 1, 'the prefix cut holds only step 0')
-  assert.notEqual(cachedView.recent.samples, foldView(raw).recent.samples,
-    'the tail must add evidence the prefix cut cannot already hold')
-
-  // Decisive replay witness: the registered unit is the SAME definition object,
-  // so a forwarding wrapper observes every `apply` the official `restore`
-  // performs. Equality alone cannot prove a replay happened (a checkpoint taken
-  // at the log end already holds the final state); this count can.
   const originalApply = piTuiPerformanceDefinition.apply
-  let tailApplies = 0
+  const appliedSeqs: number[] = []
   piTuiPerformanceDefinition.apply = (state, event) => {
-    tailApplies += 1
+    appliedSeqs.push(event.seq)
     return originalApply(state, event)
   }
-  const tail = seam.registry.restore(cached, events.slice(splitIndex), SessionLogOffset(splitIndex), HEADER, SessionLogOffset(0))
-  piTuiPerformanceDefinition.apply = originalApply
-  t.onTestFinished(() => { piTuiPerformanceDefinition.apply = originalApply })
-  assert.equal(tailApplies, events.length - splitIndex,
-    'every tail event must be replayed through the unit from the prefix checkpoint')
+  try {
+    const tail = restoreCheckpoint(seam.ctx, cached, decodedLog(events))
+    assert.deepEqual(appliedSeqs, events.slice(splitIndex).map(event => event.seq),
+      'the official State Map must fold exactly the suffix of the complete log')
+    assert.deepEqual(tail.snapshot, full.snapshot)
+    const replayed = tail.snapshot.values[PI_TUI_PERFORMANCE_KEY] as PiTuiPerformanceProjection
+    assert.equal(replayed.recent.samples, 3)
+    assert.equal(replayed.recent.firstTokenSamples, 3)
 
-  assert.deepEqual(tail.snapshot, full.snapshot)
-  const replayed = tail.snapshot.values[PI_TUI_PERFORMANCE_KEY] as PiTuiPerformanceProjection
-  assert.equal(replayed.recent.samples, 3, 'the replay settled the open step and the remaining one')
-  assert.equal(replayed.recent.firstTokenSamples, 3)
-
-  // A row from another fold version is discarded; with baseSeq 0 the unit
-  // refolds the whole log, never forward-applies stale state.
-  const stale = seam.registry.restore({
-    [PI_TUI_PERFORMANCE_KEY]: { ver: 99, seq: SessionSeq(events.length - 1), val: full.checkpoint[PI_TUI_PERFORMANCE_KEY].val },
-  }, events, SessionLogOffset(0), HEADER, SessionLogOffset(0))
-  assert.deepEqual(stale.snapshot, full.snapshot)
-
-  // A version-mismatched row with a non-zero base cannot be soundly restored.
-  assert.throws(() => seam.registry.restore({
-    [PI_TUI_PERFORMANCE_KEY]: { ver: 99, seq: SessionSeq(events.length - 1), val: full.checkpoint[PI_TUI_PERFORMANCE_KEY].val },
-  }, events.slice(splitIndex), SessionLogOffset(splitIndex), HEADER, SessionLogOffset(0)), /cannot restore from seq/)
+    appliedSeqs.length = 0
+    const stale = restoreCheckpoint(seam.ctx, {
+      [PI_TUI_PERFORMANCE_KEY]: { ...full.checkpoint[PI_TUI_PERFORMANCE_KEY]!, ver: 99 },
+    }, decodedLog(events))
+    assert.deepEqual(appliedSeqs, events.map(event => event.seq),
+      'the incompatible stored version must replay the complete log')
+    assert.deepEqual(stale.snapshot, full.snapshot)
+  } finally {
+    piTuiPerformanceDefinition.apply = originalApply
+  }
 })
 
 // ── the shipped composition rows ──────────────────────────────────────────

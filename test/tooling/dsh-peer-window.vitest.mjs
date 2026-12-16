@@ -67,11 +67,11 @@ test('engines.dsh restates the matrix window and the official evaluator enforces
 })
 
 test('engines.node declares the target Node floor, not a floating major', () => {
-  // Node's own engine semantics decide support: the DSH 0.2.2-rc.2 CLI declares
-  // `>=24.9.0`, so the TUI restates that exact floor instead of a floating
+  // Node's own engine semantics decide support: the DSH 0.3.0-rc.2 CLI declares
+  // `^24.22.3 || >=26.13.1`, so the TUI restates that exact floor instead of a floating
   // `24` major that a CI image happens to provide.
   const range = packageJson.engines.node
-  assert.equal(range, '>=24.9.0')
+  assert.equal(range, '^24.22.3 || >=26.13.1')
 })
 
 test('all DSH development packages stay pinned to the exact declared target', () => {
