@@ -87,7 +87,7 @@ export type {
 /** Paint one provider-authored model badge without brackets, in its semantic tone. */
 function paintModelBadge(badge: ModelDirectoryBadgeDto): string {
   const text = sanitizedPhysicalLine(badge.text)
-  if (text === '') return ''
+  if (text.trim() === '') return ''
   switch (badge.tone) {
     case 'neutral': return color.textDim(text)
     case 'info': return color.primary(text)

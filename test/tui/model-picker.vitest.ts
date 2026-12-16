@@ -1556,19 +1556,21 @@ test('provider model badges use the semantic tone ink', async () => {
 })
 
 test('a control-only provider badge is dropped without leaving a dangling separator', async () => {
-  const directory = makeDirectory({
-    groups: [{
-      id: 'p1',
-      name: 'P1',
-      models: [model('sol', { name: 'Sol', badge: { text: '\x1b[31m', tone: 'info' } })],
-    }],
-    default: { provider: 'p1', model: 'sol' },
-  })
-  const h = await openPicker({ directory, current: { provider: 'p1', model: 'sol' } })
-  const row = rowLine(h.vt, 'Sol')
-  assert.ok(row?.includes('[current] [default]'), `the state chips remain:\n${viewOf(h.vt)}`)
-  assert.ok(!row?.includes('·'), `an empty sanitized badge must not leave a separator:\n${viewOf(h.vt)}`)
-  h.app.stop()
+  for (const text of ['\x1b[31m', '\x1b[31m \x1b[0m']) {
+    const directory = makeDirectory({
+      groups: [{
+        id: 'p1',
+        name: 'P1',
+        models: [model('sol', { name: 'Sol', badge: { text, tone: 'info' } })],
+      }],
+      default: { provider: 'p1', model: 'sol' },
+    })
+    const h = await openPicker({ directory, current: { provider: 'p1', model: 'sol' } })
+    const row = rowLine(h.vt, 'Sol')
+    assert.ok(row?.includes('[current] [default]'), `the state chips remain for ${JSON.stringify(text)}:\n${viewOf(h.vt)}`)
+    assert.ok(!row?.includes('·'), `a blank sanitized badge must not leave a separator for ${JSON.stringify(text)}:\n${viewOf(h.vt)}`)
+    h.app.dispose()
+  }
 })
 
 test('a click on a failure diagnostic detail row is inert', async () => {
