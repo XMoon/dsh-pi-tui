@@ -21,7 +21,6 @@ import { realpathSync } from 'node:fs'
 import { validateHeaderName, validateHeaderValue } from 'node:http'
 import { isAbsolute } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
-import { scopeParentOf } from '@deepseek-ai/dsh-scope'
 import type * as McpClientModule from '@deepseek-ai/dsh-mcp-client'
 import type { McpClientHost, McpConnectionStatusHandle, McpServerInstance, McpCloseResult } from '@deepseek-ai/dsh-mcp-client'
 
@@ -448,7 +447,13 @@ export async function mountAcpScopedMcp(input: {
   }
   if (agent.status !== 'idle') throw new AcpScopedMcpError('AGENT_BUSY', 'the session agent is busy')
 
+  // The Host bundle loads before the official profile boot installs its
+  // module-resolution interception, so official peers used only after boot
+  // stay dynamic and resolve through that interception exactly like the MCP
+  // client host. A static import would break a real installed profile whose
+  // node_modules carries only this package.
   const mcp = await import('@deepseek-ai/dsh-mcp-client')
+  const { scopeParentOf } = await import('@deepseek-ai/dsh-scope')
   const serverNames = declarations.map(declaration => declaration.serverName)
   const mounted: AcpScopedMcpServer[] = []
   const observedToolNames: string[] = []

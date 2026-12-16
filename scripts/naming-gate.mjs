@@ -131,10 +131,19 @@ const srcFiles = (() => {
   return out
 })()
 const srcImports = new Set()
+const dynamicImports = new Set()
 for (const file of srcFiles) {
   const text = readFileSync(file, 'utf8')
   for (const match of text.matchAll(/from\s+['"]@deepseek-ai\/([^'"\/]+)/g)) {
     srcImports.add(`@deepseek-ai/${match[1]}`)
+  }
+  // A value dynamic import is a runtime consumer too (but a `typeof import()`
+  // type query is not). The Host bundle loads before the official profile
+  // boot installs its peer-resolution interception, so an official peer used
+  // only after boot stays a dynamic import instead of a static top-level
+  // import in the installed profile.
+  for (const match of text.matchAll(/(?<!typeof\s+)import\s*\(\s*['"]@deepseek-ai\/([^'"\/]+)/g)) {
+    dynamicImports.add(`@deepseek-ai/${match[1]}`)
   }
   // Runtime service access via ctx.get('name') must stay structural: a
   // package that is ONLY read this way (never imported) has no place in
@@ -161,7 +170,7 @@ for (const imported of [...srcImports].sort()) {
 }
 for (const peer of [...peers].sort()) {
   if (!peer.startsWith('@deepseek-ai/')) continue // chalk etc. are regular deps
-  const used = srcImports.has(peer) || patchImports.has(peer)
+  const used = srcImports.has(peer) || dynamicImports.has(peer) || patchImports.has(peer)
   check(`peer ${peer} has a runtime consumer`, used, used ? '' : 'no source import or Loader declaration (dead peer)')
 }
 // The bundled Store must never leak back into the runtime dependency graph.
