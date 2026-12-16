@@ -8,10 +8,10 @@
  * macOS `tmux` server, and drives the official CUA path with a real,
  * image-capable model route:
  *
- *   MAC09-01 the real Plugin Manager hides the official Computer use bundle
- *            from the default list until an explicit search reaches it.
- *   MAC09-02 the official bundle selection + PTC session makes the Host `cua`
- *            tool reachable, and a standard session receives no CUA dispatch.
+ *   MAC09-01 the real Plugin Manager exposes built-in Computer Use, disabled
+ *            by default on a supported macOS Host.
+ *   MAC09-02 the official settings toggle enables raw CUA in PTC and the
+ *            dedicated cua_run_code program in a standard Session.
  *   MAC09-03 macOS Accessibility and Screen Recording belong to the official
  *            `DSH Computer Use.app`; the native result reports them.
  *   MAC09-04 the official application-consent Question reaches the current
@@ -28,7 +28,7 @@
  *   MAC09-10 after the Split Client exits mid-Question, a new Client on the
  *            same Host/Session paints no stale Question and no late answer
  *            settles the old dispatch.
- *   MAC09-11 disabling the bundle withdraws the tool and preserves the OS TCC
+ *   MAC09-11 disabling Computer Use withdraws the tool and preserves the OS TCC
  *            entry and the durable consent storage.
  *   MAC09-12 cleanup reclaims only this run's processes and reaches
  *            QUIESCED.
@@ -41,7 +41,7 @@
  *
  * The lane deliberately does NOT implement a CUA permission page, a client
  * capture path, a second Host authority or a fake native provider. Its only
- * claims come from the official rc.3 packages, the real `DSH Computer Use.app`
+ * claims come from the official pinned packages, the real `DSH Computer Use.app`
  * and durable Session/Attachment facts. Unrun cases are reported
  * `NOT_VERIFIED`; a missing prerequisite stops the lane before it starts a
  * Host.
@@ -102,8 +102,8 @@ const HEADING = 'MACOS_CUA'
 const KEEP = process.env.MACOS_CUA_KEEP === '1'
 const TMUX_SOCKET = `dsh-macos-cua-${randomUUID().slice(0, 8)}`
 const ACCOUNT_RUN_ROOT = join(homedir(), '.dsh-pi-tui', 'run')
-const CUA_BUNDLE = '@deepseek-ai/dsh-cua-bundle'
-const CUA_MACOS_PACKAGE = '@deepseek-ai/dsh-experimental-cua-macos'
+const CUA_SETTINGS_PACKAGE = '@deepseek-ai/dsh-cua'
+const CUA_MACOS_PACKAGE = '@deepseek-ai/dsh-cua-macos'
 const CUA_PRESET = 'ptc'
 const TEXTEDIT_BUNDLE = 'com.apple.TextEdit'
 
@@ -671,9 +671,9 @@ function verifyDistribution(installation, targetDshVersion) {
   assert(dshPackage !== undefined, 'the isolated harness did not install @deepseek-ai/dsh')
   const officialPackage = resolvePackageJson(dshPackage, '@deepseek-ai/dsh-official-bundles')
   assert(officialPackage !== undefined, 'the pinned DSH distribution is missing @deepseek-ai/dsh-official-bundles')
-  const bundlePackage = resolvePackageJson(officialPackage, CUA_BUNDLE)
-  assert(bundlePackage !== undefined, `the pinned DSH distribution is missing ${CUA_BUNDLE}`)
-  const macosPackage = resolvePackageJson(bundlePackage, CUA_MACOS_PACKAGE)
+  const webPackage = resolvePackageJson(officialPackage, '@deepseek-ai/dsh-web-app')
+  assert(webPackage !== undefined, 'the pinned distribution has no official web-app package')
+  const macosPackage = resolvePackageJson(webPackage, CUA_MACOS_PACKAGE)
   assert(macosPackage !== undefined, 'the pinned DSH distribution is missing the macOS CUA provider')
   const helper = helperFromPackage(macosPackage, process.arch)
   // The pinned pairing is enforced on the PACKAGE the distribution resolves, and
@@ -682,19 +682,7 @@ function verifyDistribution(installation, targetDshVersion) {
   assert(providerVersion === targetDshVersion,
     `the CUA provider package ${JSON.stringify(providerVersion)} != the pinned DSH ${targetDshVersion}`)
   const receipt = verifyHelperReceipt(helper, providerVersion)
-  return { dshPackage, bundlePackage, macosPackage, helperAppPath: helper.appPath, receipt, providerVersion }
-}
-
-function profileCuaHelper(profileDir) {
-  const bundlePackage = resolvePackageJson(join(profileDir, 'package.json'), CUA_BUNDLE)
-  if (bundlePackage === undefined) return undefined
-  const macosPackage = resolvePackageJson(bundlePackage, CUA_MACOS_PACKAGE)
-  if (macosPackage === undefined) return undefined
-  try {
-    return helperFromPackage(macosPackage, process.arch)
-  } catch {
-    return undefined
-  }
+  return { dshPackage, macosPackage, helperAppPath: helper.appPath, receipt, providerVersion }
 }
 
 /** The operator user-layer patch is applied to the profile's OWN patch file. */
@@ -753,22 +741,17 @@ function verifyCredentialReference(dshHome, apiKeyEnv) {
     `the operator credentials do not provide the composed route's credential reference ${apiKeyEnv}`)
 }
 
-function verifyBundleSelected(profileDir) {
-  const manifest = JSON.parse(readFileSync(join(profileDir, 'package.json'), 'utf8'))
-  const bundles = manifest?.dsh?.profile?.bundles
-  assert(Array.isArray(bundles), 'the profile package.json has no dsh.profile.bundles selection list')
-  return bundles.includes(CUA_BUNDLE)
-}
-
-function verifyBundleComposition(installation) {
-  const entries = dumpProfile(installation, 'CUA bundle composition')
-  const provider = entries.find(entry => entry?.id === 'cua')
-  assert(provider !== undefined, 'the official Computer use bundle did not select the macOS CUA provider row')
-  assert(provider.name === CUA_MACOS_PACKAGE,
-    `the CUA provider row loads ${JSON.stringify(provider.name)} instead of ${CUA_MACOS_PACKAGE}`)
-  assert(provider.config?.agentPreset === CUA_PRESET,
-    `the CUA provider row is not bounded to the ${CUA_PRESET} preset: ${JSON.stringify(provider.config)}`)
-  return { providerRow: provider.name, agentPreset: provider.config.agentPreset }
+function readCuaComposition(installation) {
+  const entries = dumpProfile(installation, 'Computer Use composition')
+  const settings = entries.find(entry => entry?.id === 'ui-cua')
+  const runtime = entries.find(entry => entry?.id === 'cua-runtime')
+  assert(settings?.name === CUA_SETTINGS_PACKAGE, 'the profile has no official Computer Use settings row')
+  assert(runtime?.name === '@deepseek-ai/dsh-cua/runtime-group' && Array.isArray(runtime.config),
+    'the profile has no official Computer Use runtime group')
+  const provider = runtime.config.find(entry => entry?.id === 'cua-macos')
+  assert(provider?.name === CUA_MACOS_PACKAGE && provider.config?.agentPreset === CUA_PRESET,
+    'the profile has no official macOS CUA provider configured for PTC')
+  return { enabled: settings.config?.enabled === true, providerRow: provider.name, agentPreset: provider.config.agentPreset }
 }
 
 /**
@@ -779,7 +762,7 @@ function verifyBundleComposition(installation) {
  * resumed Split Client can raise a NEW model-initiated ask after the disconnect
  * case, and answering it writes a decision. A "before" snapshot taken during
  * that write would then differ from the post-disable read for a reason that has
- * nothing to do with disabling the bundle. A painted consent Question that no
+ * nothing to do with disabling Computer Use. A painted consent Question that no
  * case owns is denied here (a local refusal, recorded in the report) so the
  * store settles; the snapshot is accepted only when two consecutive reads agree.
  */
@@ -847,7 +830,7 @@ function permissionStoreSnapshot(dshHome) {
 
 // ── scene helpers ─────────────────────────────────────────────────────────
 
-function startTui({ installation, workRoot, backend, sessionName, args = [] }) {
+function startTui({ installation, workRoot, sessionName, args = [] }) {
   const project = join(workRoot, 'project')
   mkdirSync(project, { recursive: true })
   const { dshInvocation, env } = installation
@@ -855,7 +838,6 @@ function startTui({ installation, workRoot, backend, sessionName, args = [] }) {
     'env',
     '-u',
     'NO_COLOR',
-    ...(backend === undefined ? [] : [`DSH_PI_TUI_BACKEND=${backend}`]),
     ...Object.entries(env).filter(([key]) => key !== 'NO_COLOR').map(([key, value]) => `${key}=${String(value)}`),
     dshInvocation[0],
     ...dshInvocation.slice(1),
@@ -1496,76 +1478,34 @@ export function classifyDisconnectSettlements(results) {
   return { aborts, late }
 }
 
-// ── Direct scene ──────────────────────────────────────────────────────────
+// ── Primary Split scene ──────────────────────────────────────────────────────────
 
-async function sceneDirect({ installation, workRoot, report, operator, helperAppPath, textEditPid, runToken }) {
+async function scenePrimary({ installation, workRoot, report, operator, helperAppPath, textEditPid, runToken }) {
   const dshHome = installation.dshHome
-  let tui = startTui({ installation, workRoot, sessionName: `cua-direct-${randomUUID().slice(0, 6)}` })
-  report.directTui = { session: tui }
-  await waitPainted(tui, 'Direct TUI')
-  await waitComposer(tui, 'Direct TUI')
+  let tui = startTui({ installation, workRoot, sessionName: `cua-primary-${randomUUID().slice(0, 6)}` })
+  report.primaryTui = { session: tui }
+  await waitPainted(tui, 'Primary Split Client')
+  await waitComposer(tui, 'Primary Split Client')
 
-  // MAC09-01: the REAL Host roster shows the official Computer use card in the
-  // Experimental section on a supported (darwin) Host, with the Host's own
-  // default-listing fact and no active provider rows. The hidden-by-default
-  // contract belongs to the UNSUPPORTED-platform path (listedByDefault=false),
-  // which the existing Host catalog owner test covers; on darwin the Host
-  // reports `Host default`. Record the observed fact rather than asserting the
-  // outdated plan wording.
+  // MAC09-01: the supported Host declares the built-in settings row, but
+  // the real specialist page must report Disabled before the operator enables it.
   setCase(report, 'MAC09-01')
-  await operatorGate(operator, tui, 'MAC09-01 default plugin list', 'continue mac09-01-list', [
-    'Run /plugins and wait for the Settings → Plugins list. Do NOT search yet.',
-    'Return here when the default list is painted.',
+  await operatorGate(operator, tui, 'MAC09-01 built-in Computer Use', 'continue mac09-01-list', [
+    'Run /plugins, select the built-in Computer Use entry, and choose Manage Computer Use.',
+    'Return here with the Computer Use settings overview painted. Do not enable it yet.',
   ])
-  let frame = tmuxCapture(tui, 'MAC09-01 default plugin list')
-  assert(frame.includes('/ searches hidden official bundles'),
-    'MAC09-01: the Plugin Manager did not paint its explicit hidden-bundle search route')
-  const defaultListDigest = sha16(frame)
-  const defaultCardVisible = frame.includes('Computer use')
-  await operatorGate(operator, tui, 'MAC09-01 explicit CUA search + Details', 'continue mac09-01-search', [
-    'Press "/" (the explicit hidden-bundle search), type the exact name',
-    `${CUA_BUNDLE}, press Enter, select the Computer use card and press Enter`,
-    'to open its Details panel. Return here when the Details facts are painted.',
-  ])
-  frame = await waitFrameMatching(tui, painted => painted.includes('Computer use')
-    && /\[experimental\]/u.test(painted)
-    && /Default listing\s+(Host default|Hidden)/u.test(painted)
-    && /Installed\s+No/u.test(painted)
-    && painted.includes('Selected in profile')
-    && painted.includes('Not live'), 'MAC09-01 CUA Details facts')
-  const listedByDefaultObserved = /Default listing\s+(Host default|Hidden)/u.exec(frame)?.[1]
-  assert(listedByDefaultObserved !== undefined,
-    'MAC09-01: the CUA Details did not paint the Host default-listing fact')
+  const disabledFrame = await waitFrameMatching(tui, frame => /Computer Use\s+Disabled/u.test(frame)
+    && frame.includes('Enable Computer Use'), 'MAC09-01 built-in default Off')
+  assert(!readCuaComposition(installation).enabled, 'MAC09-01: the official setting is already enabled')
   pushRow(report, 'MAC09-01', 'PASS', {
-    defaultListDigest,
-    searchedDigest: sha16(frame),
-    defaultCardVisible,
-    listedByDefaultObserved,
-    planExpectation: 'the untouched list hides the card via listedByDefault=false (unsupported-platform path)',
-    platformSupportedFact: 'the real darwin Host reports Host default; the card is visible in Experimental',
-    official: true,
-    section: 'Experimental',
-    selectedInProfile: false,
-    providerRowsLive: false,
-    crossPlatformNegative: 'covered by the existing Host catalog owner test, not by this macOS Host',
+    frameDigest: sha16(disabledFrame), official: true, enabled: false, providerReady: false,
   })
-  await operatorGate(operator, tui, 'MAC09-01 close Plugins', 'continue mac09-01-close', [
-    'Press Esc to leave the Details panel, then Esc again to leave the Plugins',
-    'page and return to the normal composer. Do not enable the bundle yet.',
+  await operatorGate(operator, tui, 'MAC09-01 close Computer Use', 'continue mac09-01-close', [
+    'Press Esc to return to the composer. Leave Computer Use disabled.',
   ])
   await waitComposer(tui, 'MAC09-01 composer restored')
-
-  // MAC09-02 NEGATIVE: the bundle is still DISABLED, so the Host never mounts
-  // the CUA provider/tool at all. That Host admission fact is read from the
-  // real profile (official Plugin Manager selection + the mounted roster),
-  // not inferred from model compliance; the completed model turn then adds the
-  // bounded "no dispatch" fact on top of the absent tool.
   setCase(report, 'MAC09-02')
-  assert(!verifyBundleSelected(installation.profileDir),
-    'MAC09-02: the profile already selected the CUA bundle before the operator enabled it')
-  const preEnableEntries = dumpProfile(installation, 'MAC09-02 before enable')
-  assert(preEnableEntries.every(entry => entry?.id !== 'cua'),
-    'MAC09-02: a disabled bundle still mounts the CUA provider row before enable')
+  assert(!readCuaComposition(installation).enabled, 'MAC09-02: Computer Use was enabled before its negative')
   const negative = await promptAndRequireNoCua({
     tui,
     dshHome,
@@ -1575,22 +1515,21 @@ async function sceneDirect({ installation, workRoot, report, operator, helperApp
   })
   report.standardSession = { sessionId: sha16(negative.sessionId) }
 
-  // MAC09-02 POSITIVE: the operator enables the official bundle and switches a
-  // new session to the PTC preset through the real UI.
-  await operatorGate(operator, tui, 'MAC09-02 enable Computer use + PTC', 'continue mac09-02-enable', [
-    'In the Plugins page search for the Computer use card again and choose its',
-    'Install/Enable action (use "Set to PTC" if the card offers it).',
-    'Press Esc to leave the Plugins page, then run /preset default ptc (the',
-    'shipped PTC preset), press Enter, and start a NEW session with /new.',
-    'Return here from the composer.',
-    '',
-    'TCC is NOT granted yet. Do not approve any macOS system dialog at this stage.',
+  // Enable through the existing official settings writer. Require live
+  // provider readiness, not a static runtime group or a cuaEnabled service.
+  await operatorGate(operator, tui, 'MAC09-02 enable Computer Use', 'continue mac09-02-enable', [
+    'Open /plugins, select Computer Use, choose Manage Computer Use, and confirm Enable Computer Use.',
+    'Return here when the Computer Use overview reports Enabled · provider ready.',
+    'TCC is NOT granted yet. Do not approve macOS system permission dialogs at this stage.',
   ])
-  assert(verifyBundleSelected(installation.profileDir),
-    'MAC09-02: the official Plugin Manager did not save the CUA bundle selection in the profile')
-  const composition = verifyBundleComposition(installation)
+  const enabledFrame = await waitFrameText(tui, 'Enabled · provider ready', 'MAC09-02 provider activation', TIMEOUTS.mount)
+  const composition = readCuaComposition(installation)
+  assert(composition.enabled, 'MAC09-02: the official enabled setting was not saved')
   report.cuaComposition = composition
-
+  await operatorGate(operator, tui, 'MAC09-02 select PTC', 'continue mac09-02-ptc', [
+    'Return to the composer, run /preset default ptc, and start a NEW Session with /new.',
+    'Return here from the composer.',
+  ])
   const capabilities = await promptAndWaitCua({
     tui,
     dshHome,
@@ -1603,41 +1542,29 @@ async function sceneDirect({ installation, workRoot, report, operator, helperApp
     'MAC09-02 cua capabilities result', TIMEOUTS.consent)
   assert(capabilitiesResult.result.isError !== true,
     `MAC09-02: the official cua tool failed: ${dispatchErrorCode(capabilitiesResult.result) ?? 'unknown error'}`)
-  // MAC09-02 NEGATIVE (bundle ENABLED, non-PTC Session): after the positive PTC
-  // session proved the tool is mounted, a NEW Session on the shipped non-PTC
-  // preset must NOT be granted `cua`. This is the v1 required negative: the
-  // bundle being enabled on the Host says nothing about the standard preset's
-  // tool admission.
+  // rc.2 supplies a separate cua_run_code root for non-PTC Agents.
+  // Require a real nested capability dispatch under that exact root rather
+  // than preserving the retired rule that non-PTC Agents have no CUA tool.
+  await waitTurnEnd(dshHome, capabilities.sessionId, capabilities.message, 'MAC09-02 PTC turn completed')
   await sendKeys(tui, '/preset default standard', 'MAC09-02 standard preset')
   await waitComposer(tui, 'MAC09-02 standard preset settled')
   await newSession(tui, 'MAC09-02 standard Session')
-  // The negative's claim is about THIS Session's admission, so read the
-  // Session's OWN preset back from the live command surface instead of trusting
-  // the switch command or the static preset definition.
-  await sendKeys(tui, '/preset status', 'MAC09-02 negative Session preset readback')
-  const negativePresetFrame = await waitFrameText(tui, 'preset: standard',
-    'MAC09-02 negative Session reports the standard preset', TIMEOUTS.mount)
-  assert(!negativePresetFrame.includes('preset: ptc'),
-    'MAC09-02: the negative Session is still a PTC Session; the negative proves nothing')
-  const enabledNegative = await promptAndRequireNoCua({
-    tui,
-    dshHome,
-    sessionId: undefined,
-    prompt: 'Without using any tools, answer in one short sentence: which tool would you use for macOS computer control?',
-    label: 'MAC09-02 enabled non-PTC negative',
+  await sendKeys(tui, '/preset status', 'MAC09-02 standard Session preset readback')
+  const standardPresetFrame = await waitFrameText(tui, 'preset: standard',
+    'MAC09-02 standard Session preset', TIMEOUTS.mount)
+  const standalone = await promptAndWaitCua({
+    tui, dshHome, sessionId: undefined,
+    prompt: "Run exactly this in cua_run_code and return only the JSON: return await tools.cua({ method: 'getCapabilities', params: {} })",
+    label: 'MAC09-02 standalone CUA program', method: 'getCapabilities',
   })
-  // The profile composes EVERY shipped agent preset, so the PTC row's own
-  // presence proves nothing about the STANDARD preset: read the standard
-  // preset's OWN plugin list and require it to carry no PTC executor (the only
-  // path by which a Session reaches the cua tool).
-  const standardPresetAfter = dumpProfile(installation, 'MAC09-02 after the standard Session')
-  const presetRows = standardPresetAfter.filter(entry => entry?.name === '@deepseek-ai/dsh-agent-preset')
-  const standardRow = presetRows.find(entry => entry?.config?.id === 'standard')
-  assert(standardRow !== undefined, 'MAC09-02: the profile declares no standard agent preset')
-  const standardPlugins = Array.isArray(standardRow?.config?.plugins) ? standardRow.config.plugins : []
-  assert(standardPlugins.every(plugin => plugin?.name !== '@deepseek-ai/dsh-tool-registry-ptc'),
-    'MAC09-02: the standard preset composed the PTC executor, so a non-PTC Session could reach cua')
-
+  const standaloneResult = await waitCuaResult(dshHome, standalone.sessionId, standalone.dispatch.subCallId,
+    'MAC09-02 standalone capability result', TIMEOUTS.consent)
+  assert(standaloneResult.result.isError !== true, 'MAC09-02: standalone CUA capability failed')
+  const standaloneEvents = (await waitTurnEnd(dshHome, standalone.sessionId, standalone.message,
+    'MAC09-02 standalone turn completed')).events
+  assert(standaloneEvents.some(event => event.type === 'tool/call'
+    && event.data?.callId === standalone.dispatch.rootCallId && event.data?.name === 'cua_run_code'),
+    'MAC09-02: the standard Session dispatch did not belong to cua_run_code')
   // The rest of the lane runs PTC Sessions: restore the shipped default so the
   // negative above cannot change later cases' admission.
   await sendKeys(tui, '/preset default ptc', 'MAC09-02 restore PTC default')
@@ -1647,7 +1574,7 @@ async function sceneDirect({ installation, workRoot, report, operator, helperApp
   const restoredPresetFrame = await waitFrameText(tui, 'preset: ptc',
     'MAC09-02 the restored Session is a PTC Session', TIMEOUTS.mount)
   report.macos02Preset = {
-    negative: sha16(negativePresetFrame),
+    standard: sha16(standardPresetFrame),
     restored: sha16(restoredPresetFrame),
     restoredSession: sha16(restored),
   }
@@ -1657,15 +1584,13 @@ async function sceneDirect({ installation, workRoot, report, operator, helperApp
     dispatchMethod: dispatchMethod(capabilities.dispatch),
     nonPtcSession: sha16(negative.sessionId),
     nonPtcCuaDispatches: 0,
-    enabledNonPtcSession: sha16(enabledNegative.sessionId),
-    enabledNonPtcCuaDispatches: 0,
-    standardPresetHasPtcExecutor: false,
-    negativeSessionPreset: 'standard (live /preset status readback)',
+    standardSession: sha16(standalone.sessionId),
+    standardProgram: 'cua_run_code',
+    standaloneSubCallId: sha16(standalone.dispatch.subCallId),
     restoredSessionPreset: 'ptc (live /preset status readback)',
-    bundle: CUA_BUNDLE,
     agentPreset: composition.agentPreset,
-    negativeEvidence: 'Host: profile selection absent + mounted roster has no cua row before enable; bounded zero cua dispatch; model compliance recorded separately',
-    hostAdmission: { selectionBeforeEnable: 'absent', rosterBeforeEnable: 'no cua row', selectionAfterEnable: 'present', ptcPositive: 'getCapabilities ok' },
+    enabledFrameDigest: sha16(enabledFrame),
+    hostAdmission: { enabledBefore: false, enabledAfter: true, providerReady: true, ptcPositive: 'getCapabilities ok', standalonePositive: 'getCapabilities ok' },
   })
 
   // MAC09-03: the REAL helper reports its observed macOS permissions. The
@@ -1675,7 +1600,7 @@ async function sceneDirect({ installation, workRoot, report, operator, helperApp
   setCase(report, 'MAC09-03')
   const capabilityText = dispatchContentText(capabilitiesResult.result)
   report.observedPermissions = { source: 'official cua.getCapabilities result', digest: sha16(capabilityText) }
-  const grantApp = profileCuaHelper(installation.profileDir)?.appPath ?? helperAppPath
+  const grantApp = helperAppPath
   report.helperAppPathUsed = grantApp
   await operatorGate(operator, tui, 'MAC09-03 macOS TCC grants', 'continue mac09-03-tcc', [
     'Grant BOTH permissions to the OFFICIAL helper application:',
@@ -2001,13 +1926,13 @@ async function sceneDirect({ installation, workRoot, report, operator, helperApp
   })
   await waitTurnEnd(dshHome, deniedSession.sessionId, deniedSession.message, 'MAC09-06 deny turn completed')
 
-  report.directSessions = {
+  report.primarySessions = {
     primary: sha16(consent.sessionId),
     denied: sha16(deniedSession.sessionId),
     standard: sha16(negative.sessionId),
   }
   const archive = { sessionId: consent.sessionId, width: dimensions.width, height: dimensions.height }
-  await closeTui(tui, 'Direct TUI')
+  await closeTui(tui, 'Primary Split Client')
   tui = undefined
   return { archive }
 }
@@ -2016,7 +1941,7 @@ async function sceneDirect({ installation, workRoot, report, operator, helperApp
 
 async function sceneSplit({ installation, workRoot, report, textEditPid, runToken }) {
   const dshHome = installation.dshHome
-  const tui = startTui({ installation, workRoot, backend: 'daemon', sessionName: `cua-split-${randomUUID().slice(0, 6)}` })
+  const tui = startTui({ installation, workRoot, sessionName: `cua-split-${randomUUID().slice(0, 6)}` })
   report.splitTui = { session: tui }
   await waitPainted(tui, 'Split Client')
   await waitComposer(tui, 'Split Client')
@@ -2108,7 +2033,7 @@ async function sceneSplit({ installation, workRoot, report, textEditPid, runToke
   assert(splitRefs.length > 0, 'Split screenshot carried no durable attachment reference')
   const splitDimensions = imageDimensions(readFileSync(attachmentObjectPath(dshHome, splitRefs[0])))
   assert(splitDimensions !== undefined, 'Split screenshot attachment is not a supported image')
-  // The direct scene proved the real identity row vocabulary: the expanded
+  // The primary Split scene proved the real identity row vocabulary: the expanded
   // nested cua screenshot card paints the frozen '[IMAGE] name · W×H · bytes'
   // row (imageIdentityText), not the draft-only emoji. The Split Client uses
   // the SAME projection; expand its card and wait for the same row.
@@ -2152,7 +2077,6 @@ async function sceneSplit({ installation, workRoot, report, textEditPid, runToke
   const resumed = startTui({
     installation,
     workRoot,
-    backend: 'daemon',
     sessionName: `cua-split-resume-${randomUUID().slice(0, 6)}`,
     args: ['--session', reconnect.sessionId],
   })
@@ -2397,14 +2321,14 @@ async function main() {
     textEdit = await openBlankTextEdit(workRoot)
     report.textEdit = { pid: textEdit.pid, file: textEdit.file, runToken: textEdit.runToken }
 
-    const directScene = await sceneDirect({ installation, workRoot, report, operator, helperAppPath, textEditPid: textEdit.pid, runToken: textEdit.runToken })
+    const primaryScene = await scenePrimary({ installation, workRoot, report, operator, helperAppPath, textEditPid: textEdit.pid, runToken: textEdit.runToken })
     const splitTui = await sceneSplit({ installation, workRoot, report, textEditPid: textEdit.pid, runToken: textEdit.runToken })
 
-    // MAC09-11: the operator disables the bundle through the real Plugin
+    // MAC09-11: the operator disables Computer Use through the real Plugin
     // Manager; the tool is withdrawn, but the OS TCC entry and the durable
     // consent storage remain untouched.
     setCase(report, 'MAC09-11')
-    // Captured IMMUTABLY before the operator disables the bundle: the provider
+    // Captured IMMUTABLY before the operator disables Computer Use: the provider
     // rewrites its own state file during shutdown, so a late re-read of the same
     // path would silently compare the new file with itself.
     const quiesced = await quiesceConsentDecisions(installation, splitTui, 'MAC09-11')
@@ -2412,17 +2336,16 @@ async function main() {
     report.macos11Quiesce = { deniedAsks: quiesced.deniedAsks }
     assert(storageBefore.some(entry => Object.keys(entry.applications).length > 0),
       'MAC09-11: the durable CUA consent store carries no application decision to protect (positive control)')
-    await operatorGate(operator, splitTui, 'MAC09-11 disable Computer use', 'continue mac09-11-disable', [
-      'Open /plugins, search the Computer use card, open its Details and choose',
-      'Disable. Wait until the card reports disabled. Then start a NEW session',
-      'with /new and return here from the composer.',
-      'Do not touch macOS System Settings and do not revoke any app grant.',
+    await operatorGate(operator, splitTui, 'MAC09-11 disable Computer Use', 'continue mac09-11-disable', [
+      'Open /plugins, select Computer Use, choose Manage Computer Use and confirm Disable Computer Use.',
+      'Return here when the overview reports Disabled. Do not revoke macOS permissions.',
     ])
-    assert(!verifyBundleSelected(installation.profileDir),
-      'MAC09-11: the official Plugin Manager did not remove the CUA bundle selection')
-    const disabledEntries = dumpProfile(installation, 'MAC09-11 disabled profile')
-    assert(disabledEntries.every(entry => entry?.id !== 'cua'),
-      'MAC09-11: the disabled bundle still mounts the CUA provider row')
+    await waitFrameMatching(splitTui, frame => /Computer Use\s+Disabled/u.test(frame)
+      && frame.includes('Enable Computer Use'), 'MAC09-11 provider withdrawal')
+    assert(!readCuaComposition(installation).enabled, 'MAC09-11: the official Off setting was not persisted')
+    await operatorGate(operator, splitTui, 'MAC09-11 return to composer', 'continue mac09-11-composer', [
+      'Return to the composer, start a NEW Session with /new, and return here.',
+    ])
     const noTool = await promptAndRequireNoCua({
       tui: splitTui,
       dshHome: installation.dshHome,
@@ -2431,7 +2354,7 @@ async function main() {
       label: 'MAC09-11 disabled cua negative',
     })
     const storageAfter = permissionStoreSnapshot(installation.dshHome)
-    // The contract is that the durable DECISIONS survive disabling the bundle.
+    // The contract is that the durable DECISIONS survive disabling Computer Use.
     // `storageBefore` is the immutable snapshot taken BEFORE the disable, so
     // this comparison is real; the raw digests stay in the report, and a byte
     // drift (none measured on a quiescent store) is visible rather than hidden.
@@ -2449,27 +2372,25 @@ async function main() {
       === JSON.stringify(report.permissionStorage.decisionsAfter)
     assert(JSON.stringify(storageBefore.map(entry => entry.name))
       === JSON.stringify(storageAfter.map(entry => entry.name)),
-    'MAC09-11: disabling the bundle changed the durable CUA consent storage files')
+    'MAC09-11: disabling Computer Use changed the durable CUA consent storage files')
     assert(report.permissionStorage.decisionsEqual,
-      `MAC09-11: disabling the bundle changed the durable CUA consent decisions: ${
+      `MAC09-11: disabling Computer Use changed the durable CUA consent decisions: ${
         JSON.stringify(report.permissionStorage.decisionsBefore).slice(0, 600)} -> ${
         JSON.stringify(report.permissionStorage.decisionsAfter).slice(0, 600)}`)
-    const profileHelper = profileCuaHelper(installation.profileDir)
-    assert(profileHelper !== undefined && existsSync(profileHelper.appPath),
-      'MAC09-11: disabling the bundle removed the official helper application')
+    assert(existsSync(helperAppPath), 'MAC09-11: disabling Computer Use removed the official helper application')
     const archiveTui = startTui({
       installation,
       workRoot,
       sessionName: `cua-archive-${randomUUID().slice(0, 6)}`,
-      args: ['--session', directScene.archive.sessionId],
+      args: ['--session', primaryScene.archive.sessionId],
     })
     await waitPainted(archiveTui, 'MAC09-11 archived Session')
     await waitComposer(archiveTui, 'MAC09-11 archived Session')
-    // The archived Session is the DIRECT one: its nested `cua · screenshot`
+    // The archived Session is the primary Split Session: its nested `cua · screenshot`
     // card is the SAME TSP projection whose per-card disclosure is the mouse
     // click. Page the transcript until that card is painted, expand it, then
     // require the frozen '[IMAGE] … W×H' row — the attachment and its row must
-    // stay viewable while the bundle itself is disabled.
+    // stay viewable while the Computer Use is disabled.
     let archiveFrame = ''
     let archiveVisible = false
     let archiveExpanded = false
@@ -2481,24 +2402,24 @@ async function main() {
         archiveFrame = tmuxCapture(archiveTui, 'MAC09-11 archived Session frame')
       }
       archiveVisible = archiveFrame.includes('[IMAGE]')
-        && archiveFrame.includes(`${String(directScene.archive.width)}×${String(directScene.archive.height)}`)
+        && archiveFrame.includes(`${String(primaryScene.archive.width)}×${String(primaryScene.archive.height)}`)
       if (!archiveVisible) {
         sendNamedKey(archiveTui, 'PageUp', 'MAC09-11 archive page')
         await sleep(250)
       }
     }
-    assert(archiveVisible, 'MAC09-11: the archived Session image row is not viewable after disabling the bundle')
+    assert(archiveVisible, 'MAC09-11: the archived Session image row is not viewable after disabling Computer Use')
     await closeTui(archiveTui, 'MAC09-11 archived TUI')
     pushRow(report, 'MAC09-11', 'PASS', {
-      bundleSelected: false,
-      providerRowMounted: false,
+      enabled: false,
+      providerReady: false,
       disabledSession: sha16(noTool.sessionId),
       cuaDispatches: 0,
       helperOnDisk: true,
       tccEntriesRemoved: 0,
       permissionStorageUnchanged: true,
       previousSessionVisible: true,
-      archiveSession: sha16(directScene.archive.sessionId),
+      archiveSession: sha16(primaryScene.archive.sessionId),
       archiveFrameDigest: sha16(archiveFrame),
     })
     report.status = 'PASS'

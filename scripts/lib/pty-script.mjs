@@ -30,12 +30,12 @@
  */
 
 /** The spawn plan for one `script(1)` invocation. */
-export function ptyScriptArgv(platform, command, { program = 'script' } = {}) {
+export function ptyScriptArgv(platform, command, { program = 'script', output = '/dev/null' } = {}) {
   if (command === undefined || command === null || command === '') {
     throw new Error('pty-script: a command string is required')
   }
-  if (platform === 'linux') return { program, args: ['-qefc', command, '/dev/null'] }
-  if (platform === 'darwin') return { program, args: ['-qF', '/dev/null', '/bin/sh', '-c', command] }
+  if (platform === 'linux') return { program, args: ['-qefc', command, output] }
+  if (platform === 'darwin') return { program, args: ['-qF', output, '/bin/sh', '-c', command] }
   return { program: undefined, args: [], unsupported: `pty-script: system script(1) is not supported on ${String(platform)}` }
 }
 

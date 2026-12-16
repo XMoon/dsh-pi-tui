@@ -68,6 +68,7 @@ import {
   validateDshSourceConfig,
 } from './lib/dsh-distribution.mjs'
 import { installCacheEnvironment, prepareInstallCache } from './lib/test-install-cache.mjs'
+import { currentPtyScriptArgv } from './lib/pty-script.mjs'
 
 const OFFICIAL_PRESET_IDS = ['standard', 'chat', 'ptc', 'minimal', 'cordis']
 const STANDARD_PROMPT = 'official standard prompt'
@@ -572,9 +573,10 @@ export async function smokeOfficialPresetMounts(
     }
     try {
       rmSync(env.DSH_SMOKE_HEADER_EVIDENCE, { force: true })
+      const plan = currentPtyScriptArgv(shellQuote(launcher), { output: tuiLog })
       const started = tmux.tmux([
         'new-session', '-d', '-s', session, '-x', '80', '-y', '24',
-        `script -qefc ${shellQuote(launcher)} ${shellQuote(tuiLog)}`,
+        [plan.program, ...plan.args].map(shellQuote).join(' '),
       ])
       if (started.status !== 0) {
         fail('COMPAT_BOOT_FAILURE', `official preset ${presetId} could not start:\n${resultText(started)}`)

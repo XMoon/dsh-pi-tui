@@ -12,7 +12,7 @@
 
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
-import { closeSync, openSync, writeFileSync } from 'node:fs'
+import { closeSync, openSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { test } from 'vitest'
 import { testLifecycle } from '../support/temp-lifecycle.ts'
@@ -39,7 +39,8 @@ function spawnPty(t, command, { inputBytes } = {}) {
     stdinPath = join(life.tempDir('pty-input-'), 'keystrokes.bin')
     writeFileSync(stdinPath, inputBytes)
   }
-  const plan = currentPtyScriptArgv(command)
+  const logPath = join(life.tempDir('pty-log-'), 'capture.log')
+  const plan = currentPtyScriptArgv(command, { output: logPath })
   const stdin = openSync(stdinPath, 'r')
   const child = spawn(plan.program, plan.args, { stdio: [stdin, 'pipe', 'pipe'] })
   closeSync(stdin)
@@ -53,7 +54,7 @@ function spawnPty(t, command, { inputBytes } = {}) {
     if (child.exitCode === null && child.signalCode === null) child.kill('SIGTERM')
     await exit
   })
-  return { child, exit, output: () => out }
+  return { child, exit, output: () => out, logPath }
 }
 
 const tricky = `node -e 'process.stdout.write("a b")'`
@@ -81,11 +82,12 @@ test('keyboard bytes reach the child through the real PTY', { timeout: 30_000 },
   // The CHILD's failure deadline (inside its program string, not a test
   // wait): without the bytes the observation must end, bounded at 8s.
   const script = `node -e 'process.stdout.write("TTY:" + String(process.stdin.isTTY) + "/" + String(process.stdout.isTTY) + " "); process.stdin.setRawMode(true); let seen = ""; process.stdin.on("data", c => { seen += c.toString("hex"); if (seen.includes("1b41")) { process.stdout.write("GOT:" + seen); process.exit(0) } }); setTimeout(() => process.exit(9), 8000)'`
-  const { exit, output } = spawnPty(t, script, { inputBytes: Buffer.from([0x1b, 0x41]) })
+  const { exit, output, logPath } = spawnPty(t, script, { inputBytes: Buffer.from([0x1b, 0x41]) })
   const result = await exit
   assert.equal(result.code, 0, `the PTY child must see the keyboard bytes: ${JSON.stringify(output())}`)
   assert.match(output(), /TTY:true\/true/u, `the command's stdin must be the PTY, saw: ${JSON.stringify(output())}`)
   assert.match(output(), /GOT:.*1b41/u, `ESC and A must arrive through the PTY, saw: ${JSON.stringify(output())}`)
+  assert.match(readFileSync(logPath, 'utf8'), /GOT:.*1b41/u, 'the requested log records the real PTY output')
 })
 
 test('a non-zero child exit propagates through script(1)', { timeout: 30_000 }, async (t) => {
