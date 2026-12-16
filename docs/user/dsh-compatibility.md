@@ -58,7 +58,7 @@ DSH/TUI pairing is evaluated with npm/node-semver rules plus the official
 ## Diagnosing a compatibility question
 
 1. Enter the checkout and inspect its installed runtime. If executable
-   verification is needed, use the [development preparation procedure](./development.md#daily-entry-point)
+   verification is needed, use the [development preparation procedure](../guides/development.md#daily-entry-point)
    for npm or Source Mode; a read-only compatibility question does not require
    installing dependencies. The project DSH CLI version is the exact
    `@deepseek-ai/dsh-agent` devDependency selected by `mise`.
@@ -178,14 +178,14 @@ old-DSH boundary, the source distribution checks) own that qualification.
 
 For local Source validation use the isolated driver and existing matching
 distribution when available, following the
-[full Source compatibility procedure](./development.md#full-source-compatibility)
+[full Source compatibility procedure](../guides/development.md#full-source-compatibility)
 rather than workspace symlinks. The npm counterpart is
 `mise exec -- pnpm compat:dsh:npm`.
 
 The interactive Source Mode flow (source doctor/bootstrap, source CLI, isolated
 profile) is a separate reusable procedure; see
-[development.md](./development.md#source-mode) and
-[development.md](./development.md#running-the-source-built-dsh-interactively).
+[development.md](../guides/development.md#source-mode) and
+[development.md](../guides/development.md#running-the-source-built-dsh-interactively).
 
 A dirty local DSH tree is allowed only with a visible reproducibility warning;
 CI requires a clean checkout. Source-only overrides and generated manifests are

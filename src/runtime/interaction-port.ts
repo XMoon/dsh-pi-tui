@@ -33,7 +33,7 @@
  * Plan review rides the same channels; no separate method.
  *
  * Full contract: docs/architecture/host-client.md +
- * docs/architecture/host-client.md (interaction rows) + docs/architecture/surface-behavior.md.
+ * docs/architecture/host-client.md (interaction rows) + docs/architecture/surfaces.md.
  * @module @xmoon76/dsh-pi-tui/runtime/interaction-port
  */
 

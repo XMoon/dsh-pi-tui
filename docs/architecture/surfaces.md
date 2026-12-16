@@ -1,0 +1,57 @@
+# Surface contracts: workspaces, settings, plugins, input & catalog
+
+This document consolidates the non-code-derivable Client surface invariants across workspaces, settings pages, Plugin Manager, input/completion/shell handling, and command/skill catalogs. Host business authority remains in [host-client.md](./host-client.md); focus and workspace screen leases live in [overlay-focus.md](./overlay-focus.md).
+
+## 1. Core Interaction & Submission Surfaces
+
+- **Quit (`exit`)**: Checks the exact current owner's official status (`working` vs idle); never treats an unobservable state as idle or maintains a second Host-running cache.
+- **Pending input & queue plane**: Reconciles queued items strictly by unique operation ID (`rpcId`/`requestId`), never by text equality. A non-user `context` occurrence never enters the durable `TranscriptFolder` or acts as a user prompt.
+- **Composer submission & acceptance handoff**: Explicit submit vs. queue modes are resolved once per attempt. **The ONLY normal authority that clears the committed composer draft is the Host acceptance callback** — a `committed` write outcome without that callback must retain the draft.
+- **Subagent viewer**: Direct children may be interactive; nested grandchildren are read-only and never relabeled. An empty accelerated submit triggers child steer-all rather than an empty prompt.
+- **Task Center / Task Browser & Job Workspace**: Preserves stable DSH pre-order (never re-sorted by runtime activity); filter/search choices are per-open UI state, never persisted settings. Opening Job Workspace pauses and returns to the SAME Task Browser lease, capturing one `JobInspectorState` plus retained tail only.
+- **Pickers (`/model`, `/preset`, `/web`, `/acp`, `/schedule`)**:
+  - Each command owns one single Host read/write authority (e.g. `src/tui/commands/models.ts` for `/model` and `/preset`) shared by PiTUI and TSP renderers without duplicating business logic.
+  - `/web`, `/acp`, and `/schedule` are sessionless local/Host management commands — they **never** create/open a Session, submit a prompt, or call a model (`/schedule <text>` is rejected).
+  - `/model` `Save default` on a Remote first-owner activation must respect published-error settlement (a global-default save cannot mask or bypass session startup failure).
+- **Save Location**: Filesystem UI inside the editor/modal seat — never an agent Question, and truncated/off-frame verbs are never hit targets.
+- **Task Quick**: Lightweight composer accessory band; any blocking owner (modal, lease, session switch) terminates it immediately.
+- **Todo dock**: Fullscreen todo-dock clicks stay within the dock interaction loop without leaking focus to the transcript.
+
+## 2. Session Workspace
+
+- Sole PiTUI session browser over the shared `SessionBrowserReadOwner` (the retired PiTUI Picker is not a fallback; TSP keeps its own native Presenter over the same owner — see [../tsp/surfaces.md](../tsp/surfaces.md)).
+- Browse/search/details strictly reflect Host Workspace baseline and authorized projections; `cwd` string heuristics never prove workspace membership, and unknown projections stay unknown rather than guessed.
+
+## 3. Settings Workspace
+
+- Single workspace lease (`src/tui/panels/settings-workspace-panel.ts`, `src/tui/commands/settings.ts`): the category rail owns category selection; right-hand Detail/specialist pages never spawn a second root lease or paint root chrome.
+- **Host numeric pages & Session log upload**: Opened via explicit action (`Open…`), never accidental row click or `Tab`. Stage never writes; discard and commit keep separate admissions.
+- **Web UI / ACP access / Daemon setup (Host)**: Entered through the Rows level inside the existing Settings lease. Daemon setup never changes runtime mode or starts/stops the active Host silently.
+- **Models page**: Never infers a stored API key from a route/profile; reads directory + settings once per snapshot.
+- **Account page**: Invalidations never imply credential changes; unavailable balance is **never** displayed as `0`.
+- **MCP servers page**: Single Host MCP manager; a user/Host server never becomes `Plugin-owned`. Detail strictly reflects live `Server`, `State`, and tool count/attempt.
+- **Computer Use page**: Binds to its explicit access port (not Plugin Manager roster) and must never render as an inert stub; state transitions repaint before accepting follow-up input.
+
+## 4. Plugin Manager & Plugin Detail
+
+- Runs inside the single Settings workspace lease via one Controller (a refused lease leaves no phantom claim).
+- **Host authority**: Never invents catalog/bundle facts; `@deepseek-ai/` scope or `experimental` tags do not grant special bypass authority.
+- **Default listing vs. explicit search**: `BundleInfo.listedByDefault` is a display filter, never an enablement fact; status filters never resurrect default-hidden cards.
+- **Inventory read epoch**: Exclusive mutation ownership holds through the authoritative reread; pre-dispatch writes are refused and never restore into a destroyed surface.
+- **Install & Update state machines**: One Controller-owned lifecycle. `cancelling` is reachable **only** from `starting`/`installing`; unconfirmed settlements are never claimed as success or auto-retried. `done` update results are historical evidence, not a frozen preview.
+- **Detail & Diagnostics**: Diagnostics opens inside the shared app frame (never a second Settings category or screen owner). Git-source upgrade guidance never dispatches a mutation and never echoes full credentials/tokens.
+
+## 5. Input, Attachments, Completion & `!` / `!!` Shell
+
+- **Attachment path grammar**: One shared token boundary grammar everywhere; a closed quote is a complete token and does not auto-complete.
+- **Input completion seat**: Backed by `createInstalledAutocompleteProvider` (single catalog, never a second completion store); live dynamic Skill wrappers are never screened out by renderer capability.
+- **Session `@` completion routing**: Single frozen Host-side router based on syntactic path form (e.g. relative/absolute/Windows drive/UNC), never resolved workspace containment guesses.
+- **`!` / `!!` shell input**:
+  - `!` executes in the submitting Session via the application's Session-write owner and records into Session context.
+  - `!!` is strictly **session-excluded**: writes zero Session events and is never visible to the model.
+
+## 6. Surface Catalog: Commands, Skills & Standing Scope
+
+- **Cold discovery (standing scope)**: Human skills and commands remain discoverable **without** creating an Agent/Session or writing Session state. Remote sessionless skill metadata is Host-owned (Client never scans its own filesystem as a substitute; unknown/revoked workspace IDs fail closed).
+- **Refresh ownership**: Every catalog refresh (`src/app/command/catalog-refresh.ts`) names its target and epoch; only the latest epoch for the current owner commits (a same-preset switch never leaks the previous workspace's skills).
+- **Command-line precedence**: Genuine Host commands always win over skill wrappers. A failing source group fails loud and removes the whole group (never shadows or leaves stale rows). Line ownership is line-level (`matchEnter`).

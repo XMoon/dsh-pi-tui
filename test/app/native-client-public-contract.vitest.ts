@@ -678,7 +678,7 @@ test('package.json publishes one typed native-client subpath', () => {
 })
 
 test('the Native Client guide Session example typechecks against the public contract', () => {
-  const guide = readFileSync(join(packageRoot, 'docs', 'guides', 'native-client.md'), 'utf8')
+  const guide = readFileSync(join(packageRoot, 'docs', 'user', 'native-client.md'), 'utf8')
   const section = guide.slice(guide.indexOf('## Owned Session handles'))
   const example = /```ts\n([\s\S]*?)\n```/u.exec(section)?.[1]
   assert.ok(example !== undefined, 'the Native Client guide must contain a Session example')

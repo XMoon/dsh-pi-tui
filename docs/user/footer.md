@@ -740,7 +740,7 @@ Rules that follow from the read-only projection:
   that visible segment opens the SAME read-only Work Hub as `/tasks`. Every
   other builtin, Custom and extension segment stays status-only (the native
   Model control belongs to the Composer). See
-  [TSP Work Hub](../tsp/work-hub.md).
+  [TSP Work Hub](../tsp/surfaces.md#work-hub).
 - Very short panes (roughly under six rows) remain a known limitation for the
   whole dock; this is not a footer-config loss.
 

@@ -9,7 +9,7 @@
  * `RemoteResult`: only record shapes and detached facts.
  *
  * Full contract: docs/architecture/host-client.md (Host authority and
- * currentness) and docs/architecture/surface-behavior.md (controller/workspace).
+ * currentness) and docs/architecture/surfaces.md (controller/workspace).
  * @module @xmoon76/dsh-pi-tui/runtime/plugin-manager-mapping
  */
 

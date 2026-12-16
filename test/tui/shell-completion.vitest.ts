@@ -1,5 +1,5 @@
 /**
- * Tests for the `!`/`!!` shell completion bridge (docs/architecture/surface-input.md):
+ * Tests for the `!`/`!!` shell completion bridge (docs/architecture/surfaces.md):
  * the POSIX Bash cursor-context parser and its semantic Host completion port
  * (command names, `$VAR` names, git subcommands, Host paths), the
  * MentionProvider integration, and the bounded Windows PowerShell literal-path

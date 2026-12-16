@@ -84,7 +84,7 @@ Direct remains available explicitly with `DSH_PI_TUI_BACKEND=direct dsh --profil
 - **Files, attachments and Jobs:** read files and image attachments without opening a Session; follow incremental Job output and request a stop.
 - **Workspaces and settings:** create Sessions by Host working directory, archive/unarchive Sessions, and read or change Subagent model-selection settings for future new Sessions.
 - **Session-scoped extensions:** System Prompt append and stdio / Streamable HTTP MCP Servers share Host resource management with ACP without changing global Profile configuration.
-- **Subscription and API changes:** improved live state, history synchronization and connection invalidation. Existing APIs including Session subscriptions, Prompt resolution, Workspace return shapes and command outcomes have changed; see the [Native Client guide](docs/guides/native-client.md).
+- **Subscription and API changes:** improved live state, history synchronization and connection invalidation. Existing APIs including Session subscriptions, Prompt resolution, Workspace return shapes and command outcomes have changed; see the [Native Client guide](docs/user/native-client.md).
 
 Native Client requires Node.js 24.x (≥24.9.0) and exactly DSH 0.2.2-rc.5. It attaches only to an already running same-user local Host and does not start it.
 
@@ -192,7 +192,7 @@ ACP remains a default-off, same-OS-user local Limited ACP v1 interface, not a pu
 
 - Direct remains the default; Daemon requires explicit opt-in.
 - Windows Daemon does not support `/reload-client`; exit and relaunch the Client to adopt an update.
-- Linux, macOS and Windows have different login-start and failure-recovery capabilities; see the [Daemon guide](docs/guides/daemon.md).
+- Linux, macOS and Windows have different login-start and failure-recovery capabilities; see the [Daemon guide](docs/user/daemon.md).
 - Before changing the DSH Runtime, finish running work, stop the old Host and back up Profile and Session data. After updating the TUI, use `daemon restart` to explicitly adopt the new Host build; restarting interrupts work on that Host.
 
 **Installation pairing:** Node.js ≥24.9.0, DSH ≥0.2.2-rc.3; DSH 0.2.2-rc.5 recommended.

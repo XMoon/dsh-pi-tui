@@ -27,7 +27,7 @@ English | [简体中文](README.md)
 dsh --profile pi-tui daemon stop
 ~~~
 
-A newer Client does not automatically stop or replace an incompatible Host. If already upgraded, follow the controlled stop/restart procedure in the [Daemon guide](docs/guides/daemon.md). Changing DSH runtime is not a hot upgrade; in-place rollback across DSH data versions is not guaranteed.
+A newer Client does not automatically stop or replace an incompatible Host. If already upgraded, follow the controlled stop/restart procedure in the [Daemon guide](docs/user/daemon.md). Changing DSH runtime is not a hot upgrade; in-place rollback across DSH data versions is not guaranteed.
 
 ### Exact version pairing (0.6.0)
 
@@ -47,7 +47,7 @@ dsh --profile pi-tui
 
 **Fresh install:** The DSH plugin command above installs the TUI without manually adding `@deepseek-ai/dsh-client-store`, `zustand` or `immer`. A failed Daemon Client startup reports its own `$DSH_HOME/logs/pi-tui-client/startup-*.log` file; `daemon logs` covers Host logs only.
 
-The npm `@latest` tag follows the published stable line; use the exact pairing above for reproducible 0.6.0 installations. See the [compatibility guide](docs/guides/dsh-compatibility.md) for historical pairings.
+The npm `@latest` tag follows the published stable line; use the exact pairing above for reproducible 0.6.0 installations. See the [compatibility guide](docs/user/dsh-compatibility.md) for historical pairings.
 
 ### Install and upgrade with dsh-pi-ctl
 
@@ -143,9 +143,9 @@ dsh --profile pi-tui daemon uninstall # Linux / macOS; Windows login task
 
 Windows supports the independent Host, interactive Daemon Client, management commands, official Web frontend and local ACP (Named Pipe). Plain `daemon install` is unavailable; `daemon install --autostart` registers a login task for the current ordinary user, and `daemon uninstall` removes the task without stopping the independent Host. Windows does not support `/reload-client`; use `/exit` and relaunch to adopt an updated build.
 
-`daemon install` only creates or verifies the optional Profile service definition or login task; it does **not** start, enable or migrate the Host. Linux uses install then explicit enable; macOS supports `--autostart` on a fresh install (login and abnormal-exit recovery); Windows `--autostart` is login-only. Existing service definitions are not automatically rewritten. `daemon stop` and `restart` may interrupt in-flight Turns/Jobs across Clients; a running manager is not Host readiness. See the [Daemon guide](docs/guides/daemon.md#optional-os-supervision).
+`daemon install` only creates or verifies the optional Profile service definition or login task; it does **not** start, enable or migrate the Host. Linux uses install then explicit enable; macOS supports `--autostart` on a fresh install (login and abnormal-exit recovery); Windows `--autostart` is login-only. Existing service definitions are not automatically rewritten. `daemon stop` and `restart` may interrupt in-flight Turns/Jobs across Clients; a running manager is not Host readiness. See the [Daemon guide](docs/user/daemon.md#optional-os-supervision).
 
-Only within the same DSH runtime and compatible wire protocol can an existing Host continue serving work after a package update; explicitly run `daemon restart` to adopt new Host code. Across the 0.6.0 protocol boundary, follow the stop-before-upgrade procedure above. No routine uninstall is needed for compatible existing service definitions. See the [Daemon guide](docs/guides/daemon.md).
+Only within the same DSH runtime and compatible wire protocol can an existing Host continue serving work after a package update; explicitly run `daemon restart` to adopt new Host code. Across the 0.6.0 protocol boundary, follow the stop-before-upgrade procedure above. No routine uninstall is needed for compatible existing service definitions. See the [Daemon guide](docs/user/daemon.md).
 
 ## Multi-client access
 
@@ -175,17 +175,17 @@ dsh --profile pi-tui acp status
 
 Confirm `acp=enabled`, then configure `dsh --profile pi-tui acp stdio` as the external ACP client's stdio command, not as an interactive TUI command.
 
-Supports Session listing, creation, resume, history, Prompt, streaming, approvals, questions, model configuration, Session-scoped System Prompt and MCP. Each connection can hold up to eight Session Views; each Session permits one ACP View at a time, without limiting TUI Views. Third-party plugin startup stdout may contaminate the protocol. See the [Daemon guide](docs/guides/daemon.md#external-acp-client-over-stdio) for setup and limitations.
+Supports Session listing, creation, resume, history, Prompt, streaming, approvals, questions, model configuration, Session-scoped System Prompt and MCP. Each connection can hold up to eight Session Views; each Session permits one ACP View at a time, without limiting TUI Views. Third-party plugin startup stdout may contaminate the protocol. See the [Daemon guide](docs/user/daemon.md#external-acp-client-over-stdio) for setup and limitations.
 
 Web and ACP management commands do not start a Host. The TUI's `/web` and `/acp` settings pages manage the running Host state separately from the next-start `Start automatically` preference; neither changes the other.
 
 ### Native Client
 
-`@xmoon76/dsh-pi-tui/native-client` is a typed, headless ESM API for third-party applications and automation. Supports Linux, macOS and Windows x64, with Node.js 24.x (≥24.9.0) and an installed DSH runtime inside the [DSH compatibility window](docs/guides/dsh-compatibility.md#semver-window-matching).
+`@xmoon76/dsh-pi-tui/native-client` is a typed, headless ESM API for third-party applications and automation. Supports Linux, macOS and Windows x64, with Node.js 24.x (≥24.9.0) and an installed DSH runtime inside the [DSH compatibility window](docs/user/dsh-compatibility.md#semver-window-matching).
 
 Use `attachNativeClient` to connect to an already running same-user local Host, access official Session, Workspace, Prompt, Command, Job, file and attachment capabilities, subscribe to Session state, and optionally provide approval/question handling, Session-scoped MCP and System Prompt. It does not start the Host, TUI, Web or ACP; closing the Client does not stop the Host.
 
-See the [Native Client guide](docs/guides/native-client.md) for the API, installation anchor, identity verification and outcome semantics.
+See the [Native Client guide](docs/user/native-client.md) for the API, installation anchor, identity verification and outcome semantics.
 
 ### Terminal integration
 
@@ -195,7 +195,7 @@ Terminals supporting the [OSC 7577 Program Resume Protocol v0.5](https://www.sup
 
 ## Platform notes
 
-Daemon is the sole runtime mode on Linux, macOS and Windows; unsupported platforms or a non-interactive TTY fail closed and never fall back to Direct. `DSH_PI_TUI_BACKEND=direct` is retired and fails closed before startup. Windows Daemon supports ordinary users with a local fixed-NTFS Profile; interactive TUI requires a real terminal. See the [Daemon guide](docs/guides/daemon.md) for detailed platform requirements.
+Daemon is the sole runtime mode on Linux, macOS and Windows; unsupported platforms or a non-interactive TTY fail closed and never fall back to Direct. `DSH_PI_TUI_BACKEND=direct` is retired and fails closed before startup. Windows Daemon supports ordinary users with a local fixed-NTFS Profile; interactive TUI requires a real terminal. See the [Daemon guide](docs/user/daemon.md) for detailed platform requirements.
 
 ## Settings, extensions and development
 
