@@ -1,6 +1,6 @@
 # Overlay, focus, and workspace lease contract
 
-This document owns the logical vs. physical focus authority split, overlay transaction/reentrancy invariants, modal response ownership, mutually exclusive workspace screen leases, optional seat tenants, and the regression checklist. Implementation lives in `src/tui/overlays/**`, `src/tui/app/**`, and `packages/pi-tui/**`.
+This document owns the logical vs. physical focus authority split, overlay transaction/reentrancy invariants, modal response ownership, mutually exclusive workspace screen leases, optional seat tenants, and the regression checklist. Implementation lives in `src/tui/interaction/**`, `src/tui/panels/**`, `src/app/surface/**`, and `packages/pi-tui/**`.
 
 ## 1. Authority Map
 

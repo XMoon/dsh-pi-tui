@@ -13,7 +13,7 @@ Every production module belongs to one owner layer.
 | `src/app/**` | Application lifecycle, orchestration, currentness/generation fences, owner composition, and Host/Client runtime wiring. |
 | `src/tui/**` | Mounted TUI surface (`TuiApp`), overlays, keybindings, transcript presentation, theme/tokens, and PiTUI components. |
 | `src/client/**` | Client entry, CLI dispatch, daemon launcher/control, and program resume. |
-| `src/tsp/**` | Experimental Tern Surface Protocol (TSP) renderer adapter and native presenters. |
+| `src/tui/tsp/**` | Experimental Tern Surface Protocol (TSP) renderer adapter and native presenters. |
 | `src/extension/**` | Extension host/client boundary adapters and public extension API surface. |
 | `packages/pi-tui/**` | Vendored `pi-tui` terminal UI fork (physical focus, terminal rendering, low-level primitives). |
 
@@ -33,7 +33,7 @@ Load-bearing rules (enforced by `test/architecture/**`):
 
 ## Composition zone
 
-Composition roots (`src/app/host/**`, `src/app/client/**`, `src/client/**`) wire prerequisites, resolve Host services, construct and connect owners, mount the surface, and own top-level fatal handlers. Helpers may select adapters but never read Host services on their own.
+Composition roots (`src/app/host/**`, `src/app/remote-process/**`, `src/app/bootstrap/**`, `src/client/**`) wire prerequisites, resolve Host services, construct and connect owners, mount the surface, and own top-level fatal handlers. Helpers may select adapters but never read Host services on their own.
 
 ## Mounted surface ownership
 
@@ -46,7 +46,7 @@ The surface mount builds the mounted `TuiApp` slot, wires sub-owners together, a
 
 ## Daemon Host and Client
 
-Remote adapters implement the transport-neutral semantic contracts defined in `src/runtime/**`. Locality, semantic-port ownership, currentness/generation fences, and the Split/Direct Host/Client contract are owned by [host-client.md](./host-client.md). OS supervision and daemon CLI are owned by [host-daemon.md](./host-daemon.md); the local ACP v1 front door is owned by [host-acp.md](./host-acp.md).
+Remote adapters implement the transport-neutral semantic contracts defined in `src/runtime/**`. Locality, semantic-port ownership, currentness/generation fences, and the Daemon Host/Client contract are owned by [host-client.md](./host-client.md). OS supervision and daemon CLI are owned by [host-daemon.md](./host-daemon.md); the local ACP v1 front door is owned by [host-acp.md](./host-acp.md).
 
 ## Extension locality
 

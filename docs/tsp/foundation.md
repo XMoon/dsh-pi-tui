@@ -1,6 +1,6 @@
 # TSP foundation: ownership, runtime and interaction contract
 
-This document owns the cross-feature runtime, focus, identity, event-admission, capability, and evidence-tier contracts for the experimental `dsh-pi-tui` TSP renderer (`src/tsp/**`). It is not a normative TSP wire spec and does not claim physical GUI behavior beyond measured evidence.
+This document owns the cross-feature runtime, focus, identity, event-admission, capability, and evidence-tier contracts for the experimental `dsh-pi-tui` TSP renderer (`src/tui/tsp/**`). It is not a normative TSP wire spec and does not claim physical GUI behavior beyond measured evidence.
 
 ## 1. Authority & Precedence
 
@@ -33,7 +33,7 @@ This document owns the cross-feature runtime, focus, identity, event-admission, 
 - **Native image projection**: Shares transcript occurrence identity with [../architecture/transcript.md](../architecture/transcript.md). When native media is disabled, emit a disabled status and send **no** blob (without affecting `ui.chart` or text content).
 - **Visual tool results (chart, SVG, explicit publication)**: Controlled by volatile Config (schema default On), never Session/renderer state. Consistency is a settled-state guarantee after the outermost synchronous turn/update completes.
 
-## 6. Evidence Tiers and Qualification
+## 5. Evidence Tiers and Qualification (§6)
 
 Never promote lower-tier evidence to a higher claim:
 
@@ -44,6 +44,6 @@ Never promote lower-tier evidence to a higher claim:
 | `TERN_PANE_GEOMETRY` | Real measured visibility/geometry on a pinned Tern pane build | Unmeasured component shapes or other Tern builds |
 | `TERN_GUI_LIVE` | End-to-end interactive behavior on a pinned Tern GUI build | Universal guarantee across future builds |
 
-## 7. Proof Obligations & Change Gates
+## 6. Proof Obligations & Change Gates (§7)
 
 - Never generalize a single component probe (e.g. key change → client scroll/view-state reset) across different component shapes or Tern builds; run a targeted probe for the exact shape/build when changing interactive structure.

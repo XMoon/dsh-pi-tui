@@ -1,6 +1,6 @@
 # Local ACP v1 Host front-door contract
 
-This document owns the Host-owned local Agent Client Protocol (ACP) v1 front door and its stdio bridge. It does **not** define a second Host, Agent, Session, or Writer — those authorities remain in [host-client.md](./host-client.md) and [concurrency.md](./concurrency.md). Implementation lives in `src/app/host/acp/**` and `src/client/acp/**`.
+This document owns the Host-owned local Agent Client Protocol (ACP) v1 front door and its stdio bridge. It does **not** define a second Host, Agent, Session, or Writer — those authorities remain in [host-client.md](./host-client.md) and [concurrency.md](./concurrency.md). Implementation lives in `src/app/remote-process/local-acp-*.ts`, `src/app/remote-process/acp-stdio-entry.ts`, and `src/app/host/features/acp-access.ts`.
 
 ## Trusted-profile ACP stdio bridge
 

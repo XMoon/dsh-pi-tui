@@ -1,6 +1,6 @@
 # Tern Surface Protocol (TSP) integration
 
-This is the entry point for the experimental Tern Surface Protocol (TSP) renderer in `dsh-pi-tui`. The runtime/ownership contract lives in [foundation.md](./foundation.md); native surface contracts live in [surfaces.md](./surfaces.md). Source code lives in `src/tsp/**`.
+This is the entry point for the experimental Tern Surface Protocol (TSP) renderer in `dsh-pi-tui`. The runtime/ownership contract lives in [foundation.md](./foundation.md); native surface contracts live in [surfaces.md](./surfaces.md). Source code lives in `src/tui/tsp/**`.
 
 ## Product boundary
 

@@ -1,6 +1,6 @@
 # Terminal output safety & graphics contract
 
-This is the single contract for projecting untrusted text onto a terminal and owning terminal graphics/control sequences in `@xmoon76/dsh-pi-tui`. Sanitizer implementations live in `src/domain/display-safety/**` and graphics owners in `src/tui/graphics/**`.
+This is the single contract for projecting untrusted text onto a terminal and owning terminal graphics/control sequences in `@xmoon76/dsh-pi-tui`. Sanitizer implementations live in `src/domain/display/**` and graphics owners in `src/tui/graphics/**`.
 
 ## Threat model & authority boundary
 

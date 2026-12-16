@@ -17,13 +17,13 @@ Load-bearing rules:
 
 - Each domain defines its own narrow typed semantic port in `src/runtime/**` — **never a `TuiBackend` god object**.
 - **Acceptance authority**: A `committed` write outcome is **never** by itself draft-clear authority unless the explicit acceptance callback fired; an adapter that omits the callback cannot silently clear the user's composer draft.
-- Local Direct mode and Split Remote mode implement the exact same semantic port contracts.
+- The former in-process composition is retired from `src/**` into a test-only carrier (`test/support/m3-inprocess/**`) for L5/L6 Remote tests; production imports and published bundle inclusion are forbidden.
 
 ## Public backend selection
 
-- Backend selection (Direct vs. Split Daemon) is resolved once at launcher composition.
-- In Direct mode, the process owns one Profile Host directly and never invokes `ensureLocalHost` or binds a Daemon socket.
-- Host-business Loader rows that do not gate on `tuiStartup` (visual tools, job/schedule services) introduce no second Host authority and never trip a required-entry startup failure.
+- **Daemon is the sole public interactive backend** (Linux, macOS, and Windows native x64 local fixed-NTFS paths). `DSH_PI_TUI_BACKEND` unset or `daemon` selects it; `direct` is refused as `retired-backend` (fail-closed), and empty or other values fail closed. Never reintroduce a Direct runtime, fallback, compat layer, backend editor, automatic onboarding, `--backend` CLI flag, or `wire-local` alias.
+- The daemon supervisor spawns one foreground Client (`dist/local-client.mjs`) and owns no Host: the Client authenticates/ensures the Profile Host itself, and the launcher never calls `ensureLocalHost`, binds a Host seat, or creates a Session/Agent/Writer.
+- Under the daemon supervisor, Host-business Loader rows that do not gate on `tuiStartup` (visual tools, job/schedule services) and the `webserver` required entry are conditionally disabled so the short-lived supervisor PID introduces no second Host authority and never trips a required-entry startup failure.
 
 ## Split-process local Host transport
 
@@ -59,7 +59,7 @@ Load-bearing rules:
 
 ## Coupling and architecture gates
 
-Architecture tests under `test/architecture/**` enforce port boundaries, zero Host-service leaks into `src/tui/**`, and Split/Direct parity.
+Architecture tests under `test/architecture/**` and `pnpm gate:boundary` / `pnpm gate:architecture` enforce port boundaries, zero Host-service leaks into `src/tui/**`, and no retired in-process/Direct imports in `src/**`.
 
 ## Qualification tiers
 

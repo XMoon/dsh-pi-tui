@@ -1,6 +1,6 @@
 # TSP native surfaces contract
 
-This document consolidates the non-code-derivable interaction and ownership invariants for the four experimental TSP native surfaces. Shared runtime/focus/evidence rules live in [foundation.md](./foundation.md). Implementations live in `src/tsp/**` and share their Host read/write owners in `src/tui/commands/**` and `src/app/**`.
+This document consolidates the non-code-derivable interaction and ownership invariants for the four experimental TSP native surfaces. Shared runtime/focus/evidence rules live in [foundation.md](./foundation.md). Implementations live in `src/tui/tsp/**` and share their Host read/write owners in `src/tui/commands/**` and `src/app/**`.
 
 ## 1. Model Selection
 

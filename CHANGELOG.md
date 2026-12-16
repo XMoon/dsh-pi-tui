@@ -84,7 +84,7 @@ Direct 仍可通过 `DSH_PI_TUI_BACKEND=direct dsh --profile pi-tui`（PowerShel
 - **文件、附件与 Job**：无需打开 Session 即可读取文件及图片附件；支持 Job 增量输出跟随与停止请求。
 - **Workspace 和设置**：支持按 Host 工作目录创建 Session、归档/取消归档，以及读取和修改对未来新 Session 生效的 Subagent 模型选择设置。
 - **会话级扩展**：支持 System Prompt 追加及 stdio / Streamable HTTP MCP Server，和 ACP 共用 Host 侧资源管理，不修改 Profile 全局配置。
-- **订阅与 API 调整**：改进实时状态、历史同步和连接失效处理。会话订阅、Prompt 查询入口、Workspace 返回结构及命令执行结果类型等已有 API 发生变化，使用者应参阅 [Native Client 指南](docs/guides/native-client.md)。
+- **订阅与 API 调整**：改进实时状态、历史同步和连接失效处理。会话订阅、Prompt 查询入口、Workspace 返回结构及命令执行结果类型等已有 API 发生变化，使用者应参阅 [Native Client 指南](docs/user/native-client.md)。
 
 Native Client 需要 Node.js 24.x（≥24.9.0）与精确的 DSH 0.2.2-rc.5，只连接已运行的同用户本地 Host，不自动启动 Host。
 
@@ -192,7 +192,7 @@ ACP 仍为默认关闭、仅同一操作系统用户可访问的本地 Limited A
 
 - Direct 仍为默认运行模式，Daemon 需要显式启用。
 - Windows Daemon 不支持 `/reload-client`，更新后需要退出并重新打开 Client。
-- Linux、macOS 和 Windows 的登录自启及异常恢复能力不同，具体使用方法见 [Daemon 指南](docs/guides/daemon.md)。
+- Linux、macOS 和 Windows 的登录自启及异常恢复能力不同，具体使用方法见 [Daemon 指南](docs/user/daemon.md)。
 - 更新 DSH Runtime 前，请先完成正在运行的任务、停止旧 Host 并备份 Profile 与 Session 数据。更新 TUI 后，可通过 `daemon restart` 显式让后台 Host 使用新版本；重启会中断当前 Host 上的工作。
 
 **安装配对**：Node.js ≥24.9.0，DSH ≥0.2.2-rc.3，推荐 DSH 0.2.2-rc.5。

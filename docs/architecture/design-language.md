@@ -4,56 +4,60 @@ This document owns the non-code-derivable visual invariants, frozen Owner decisi
 
 ## 1. Frozen Owner Decisions (D1–D17)
 
-These product decisions are frozen and must not be silently reversed during refactors:
-- **D1–D2**: Single calm monochrome-first visual hierarchy; color carries semantic state (accent, success, warning, error), never decorative chrome.
-- **D3**: Primary list/menu active selection indicator is `>` (never a heavy full-row inverse block where `>` is specified).
-- **D4**: Inline metadata and footer/action separators use ` · ` (space, middle dot, space).
-- **D5 + D7**: Active/selected sub-marker and focused affordance use `‣` consistently.
-- **D6**: Consistent restrained box/rule framing; avoid double borders or nested heavy boxes.
-- **D8**: In hint/action strips, `Esc` (close/back/cancel) is always placed **last**.
-- **D9–D12**: Compact, scannable density; avoid redundant titles or multi-line chrome headers that steal viewport height from content.
-- **D13**: `Esc` hint label must name its **real verb** (`Esc close`, `Esc back`, `Esc cancel`, `Esc clear`), never a vague generic label when a specific action applies.
-- **D14**: Status badges use restrained glyphs/brackets rather than noisy all-caps banners.
-- **D15 (History 3 rules)**: `Ctrl+R` history search is find-and-edit (never auto-submit), preserves draft recovery on cancel, and keeps inline compact presentation.
-- **D16 (X061/X062)**: Fullscreen transcript viewport and jump/scroll affordances respect owner-frozen scroll/selection invariants without inventing competing chrome.
-- **D17 (X068)**: Opt-in overlay text selection follows the explicit selection contract in [overlay-focus.md](./overlay-focus.md) without breaking modal focus or copy safety.
+These product decisions are frozen and must not be silently reversed without an Owner amendment in the same PR:
+- **D1 (Direction)**: **"One active signal, quiet chrome"** — one active signal per region (`[Label]` in bold `primary` or `>` cursor in `primary`), chrome quieter than content, every role has one ink.
+- **D2 (Wide-screen column boundary)**: **2-cell gutter only** (`COLUMN_GAP = 2`) — no vertical `│` glyph, no header filler rule.
+- **D3 (Navigation cursor)**: `>` (U+003E) in `primary` inside a 2-cell gutter; the selected row's own text is bold `textStrong` (Pi's `→` is EAW-ambiguous and rejected).
+- **D4 (Separator)**: ` · ` (U+00B7) joins breadcrumbs, inline facts, and action-bar hint segments.
+- **D5 + D7 (Status marker)**: Standalone status groups paint a **Title Case word plus ONE shared status marker `‣` (U+2023)** for every status — never specialized per status (`✓`/`✕`/`⊘` rejected; `●` EAW-ambiguous rejected; `∙` reserved for transcript assistant bullet). Inline facts (`Config Ready`, `Loading models…`, `rows 7-40/40`) never carry `‣`.
+- **D6 (Job reading-facts row)**: **Remove the two flanking rules** — a rule marks a chrome/content boundary and a text line is never flanked.
+- **D8 (`Esc` position)**: `Esc` is always the **last** segment everywhere (workspace action bars and overlay hints alike).
+- **D9 (Overlay adoption)**: PiTui overlays adopt the workspace devices (`>` + bold `textStrong` selection, `[Label]` bold `primary` active tab/mode, `[current]` state chip, title as first row inside `Frame`, right-aligned count/status on title row, Role 16 placeholder ink, list layout).
+- **D10 (Overlay sizing ladder)**: Four width steps by content type — narrow `64`, standard `72`, wide `88`, full `100%` (snapping down to largest step `≤ effective`, or exact `columns` when `< 64`; height `min(rows − 2, cap)` with `24` narrow/standard, `28` wide, terminal for full). Documented per-surface exceptions only (PiTui `/model` `88×28`; Delivered files centered percentage window).
+- **D11 (Placeholder / loading / failure ink)**: **Role 16 `placeholder = textDim`**; a *failed* placeholder's word uses `error`; loading is text, never animation; an unselectable/disabled row uses `textDim` plus a reason word (never colour-only).
+- **D12 (Case)**: Labels, verbs, and segments = **Title Case**; explanations and sentences = **sentence case**. ALL-CAPS is reserved strictly for bracketed machine markers (`[GAP]`, `[ERROR]`, `[SETTLED]`) and acronyms/units. Unmodified single-letter action hints stay lowercase (`r refresh`, `c copy fact`), except the scoped Settings About `C copy all` chord.
+- **D13 (`Esc` verb)**: Names the real effect of the key (`Esc back`, `Esc close`, `Esc cancel`, `Esc output`). A state-dependent Esc ladder (e.g. native TSP `/model`: clear query, else close) is an allowed scoped amendment whose displayed cue must never promise the wrong branch.
+- **D14 (Six additive rules)**: (1) Brackets carry **exactly six frozen classes** (§4.5; no 7th class, state chip never joins two states, verb label never wears brackets); (2) **Notice row = Role 17** (`textMuted` info `ℹ`, `error` `✗`); (3) `‣` appears only on standalone status groups; (4) second-level list text uses a right-aligned value column (workspace) or indented description line (overlay); (5) counters are Role 12 with lowercase unit suffix; (6) chrome never animates.
+- **D15 (History editor-seat boundary)**: Nested `Ctrl+R` History editor-seat tenant draws ONE `─` (Role 15) as its first row and ONE as its last row (below the action bar), an Owner-confirmed exception allowing 3 rules in one frame (top boundary, Results/Preview divider, bottom boundary). Rules may compress Results/Preview, never cost Header/Query/Action Bar or ≥1 result row + ≥1 preview content row; when budget is tight, **drop the bottom rule first, then the top rule**.
+- **D16 (`X061`/`X062` — Settings row state fork exception)**: `X061` (`SettingItem.valueParts` + label-column clamp reserving the widest atomic state chip) and `X062` (`SettingItem.searchText` + `searchText ?? label` predicate) are the **only** `packages/pi-tui/**` divergences authorized for the Settings row state.
+- **D17 (`X068` — Delivered files modal fork exception)**: `X068` (`OverlayOptions.textSelectionInsets` + alt-screen region latch) is the **only** `packages/pi-tui/**` divergence authorized for the Delivered files modal, strictly scoped to **that ONE overlay — no other overlay may opt in**.
 
 ## 2. Role → Token Hierarchy (§3.2 Frozen)
 
-Luminance/emphasis order is strictly monotonic: `textStrong > text > textDim > textMuted > border`.
+Luminance/emphasis order is strictly monotonic: `textStrong > text > textDim > textMuted > border`. **Identity is bold `textStrong`, never `primary`**; `primary` encodes **active or actionable** only (never brand).
 
 | Role | Token | Invariant / Usage |
 | --- | --- | --- |
-| Primary emphasis / headings | `textStrong` | Highest contrast; titles, active labels, key counts. |
-| Default body | `text` | Standard readable prose and values. |
-| Secondary metadata | `textDim` | Timestamps, paths, secondary descriptors. |
-| Tertiary / hints / placeholders | `textMuted` | Key hints, empty hints, subdued chrome. |
-| Structural hairline / frame | `border` | Default divider/box border. |
-| Active / primary accent | `accent` | Active selection, focused control, brand highlight. |
+| 1. Surface identity / 8. Selected row text | `textStrong` (bold) | Surface titles (`Settings`, `Job`) and selected row label/value. |
+| 3. Content (primary) | `text` | Derived primary values, unselected list labels, log lines. |
+| 2. Context trail / 4. Secondary fact / 5. Field label | `textDim` | Breadcrumbs, secondary descriptors, column/field labels. |
+| 6. Active cursor / 7. Active label / 14. Affordance | `primary` | `> ` cursor, bold `[Label]` focused pane/tab, keyed verbs (except §7.1 dense bars). |
+| 9. Status word (+ `‣`) | `success` / `warning` / `primary` / `error` / `textDim` / `textMuted` | Calm defaults stay muted/dim (`Ready` `textMuted`, `Completed` `textDim`); active/problem states carry semantic ink. |
+| 10. Machine marker | `warning` / `error` / `textMuted` | `[GAP]`, `[ERROR]`, `[SETTLED]`. |
+| 11. Diagnostic / 12. Count / 13. Action hint | `textMuted` | `Scope: …`, `2 editable rows`, `Esc back`. |
+| 15. Rule / gutter | `border` | `─` boundary rules and 2-cell column gutter. |
+| 16. Placeholder / empty / failed state | `textDim` (`error` on failed word) | Empty states, text-only loading, failed catalog notices. |
+| 17. Notice | `textMuted` (info `ℹ`) / `error` (error `✗`) | Transient info/error notice rows. |
 | Approval-only focus frame | `borderFocus` | **Approval/permission focus only** — never used for ordinary panels. |
-| Success / committed | `success` | Passed checks, healthy/connected status. |
-| Warning / degraded | `warning` | Non-fatal degraded states, caution badges. |
-| Error / failed | `error` | Hard failures, rejected writes, invalid input. |
-| Diff / code additions | `diffAdd` | Added lines in diffs. |
-| Diff / code deletions | `diffRemove` | Removed lines in diffs. |
-| Surface elevation / tint | `surface` / `surfaceAlt` | Subtle panel/card separation where supported. |
-| Selection highlight | `selectionBg` / `selectionFg` | Explicit text selection highlight. |
-| Search match (inactive) | `searchMatchFg` / `searchMatchBg` | Frozen search token (see §7). |
-| Search match (current) | `searchCurrentFg` / `searchCurrentBg` | Frozen search token (see §7). |
-| Search anchor / source-only | `searchAnchorBg` | Frozen search token (see §7). |
+| Search match (inactive) | `searchMatchFg` / `searchMatchBg` | Frozen search token (see §6). |
+| Search match (current) | `searchCurrentFg` / `searchCurrentBg` | Frozen search token (see §6). |
+| Search anchor / source-only | `searchAnchorBg` | Frozen search token (see §6). |
 
 **Record-bytes exception**: Raw terminal log output rendered through `sanitizeDisplayLog` may carry whitelisted SGR colors directly from the source log rather than remapping to theme tokens (see [terminal-output.md](./terminal-output.md)).
 
 ## 3. Glyph Safety & Bracket Classes (§4.3–§4.5)
 
-- **EAW-safe rule (§4.3)**: Every structural UI glyph (markers, dividers, spinners, arrows, indicators) must have unambiguous 1-cell width across East Asian Ambiguous Width (EAW) terminal configurations. Never introduce ambiguous-width Unicode symbols or multi-codepoint emoji into alignment-critical chrome.
-- **Six bracket classes (§4.5)**: Bracketed tags/indicators use six consistent semantic classes:
-  1. Keycaps/shortcuts (inline hint bar)
-  2. Status badges (e.g. running/done/failed/blocked)
-  3. Count/index badges (e.g. `1/5`, match counters)
-  4. Scope/source tags (e.g. Host/Client/Plugin/MCP)
-  5. Attachment/media placeholders (e.g. `[image #1]`, `[file]`)
-  6. Redacted/truncated indicators (`…`, omission counts)
+- **EAW-safe rule (§4.3)**: Every newly introduced chrome glyph (cursor, separator, bracket, marker, rule) must be ASCII or EAW `neutral`/`narrow`/`halfwidth` (1-cell under `visibleWidth()`). Never add a new EAW-ambiguous glyph role or place an ambiguous glyph in a new location.
+- **Six frozen bracket classes (§4.5)**: Distinguished by **case + ink + uniqueness of the bold `primary` bracket**, never by position alone. **A surface must not invent a seventh class**, **a verb label never wears brackets** (`Verb [Key]` / `Verb…`, never `[Change…]` / `[Confirm]`), and a state chip carries **one** boolean state (atomic: painted whole or dropped with its separator, never recoloured by row selection):
+
+| Class | Shape | Case | Ink | Examples |
+| --- | --- | --- | --- | --- |
+| Machine marker | `[WORD]` | ALL-CAPS | `warning` / `error` / `textMuted` | `[GAP]`, `[ERROR]`, `[SETTLED]` |
+| Machine chip | `[WORD]` | ALL-CAPS | carrying line's ink | `[ACTIVE]`, `[TRACKED]` |
+| State chip | `[word]` | lowercase | `textMuted` (neutral) / semantic (problem) | `[current]`, `[default]`, `[unavailable]` |
+| Key badge | `[K]` | key spelling | affordance ink (`primary`) | `Copy All [C]` |
+| Grouped badge | `[a · b · c]` | lowercase / sentence | group's ink | footer/context grouped badges |
+| Active device | `[Label]` | Title Case | **bold `primary`** (unique on frame) | `[Output]`, `[Rows (2)]`, `[Details]` |
 
 ## 4. Active Device & Interaction Chrome (§5, §7.1)
 
@@ -84,11 +88,11 @@ Search highlight tokens are frozen across Transcript Find and Job Output Search:
 ## 7. Component Reuse Map (§10)
 
 Before adding a new widget, reuse the canonical owner:
-- Full-screen leased workspaces: shared workspace frame (`src/tui/workspace/**`)
+- Full-screen leased workspaces: owning workspace panels (`src/tui/panels/**`)
 - Pickers/lists with filter: shared filterable list / menu primitives (`src/tui/components/**`)
-- Key hints & action bars: shared hint/action-bar helper (enforcing D4, D8, D13)
-- Confirmations & modals: `OverlayBroker` modal primitives (`src/tui/overlays/**`)
-- Sanitized single-line / log text: `sanitizeDisplayText` / `sanitizeDisplayLog` / `sanitizedPhysicalLine`
+- Key hints & action bars: shared action-bar layout (`src/tui/presentation/action-bar.ts`, enforcing D4, D8, D13)
+- Confirmations & modals: `Frame` (`src/tui/components/frame.ts`) and `OverlayBroker` (`src/tui/interaction/overlay-broker.ts`)
+- Sanitized single-line / log text: `src/domain/display/**` and `src/tui/presentation/lines.ts` (`sanitizeDisplayText` / `sanitizeDisplayLog` / `sanitizedPhysicalLine`)
 
 ## 8. PR Visual Checklist (§11.2)
 

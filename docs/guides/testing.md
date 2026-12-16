@@ -15,6 +15,7 @@ This guide owns test directory placement, the seven testing rules, runnable test
 | `test/runtime/remote/` | Remote adapter contracts |
 | `test/tooling/` | Development and release tooling |
 | `test/tmux/` | Native Vitest tmux terminal-tooling suite |
+| `test/tui/` | TUI surface, component, keybinding, presentation, and TSP presenter unit tests |
 | `test/support/` | Shared test harness — NOT test files |
 | `test/fixtures/` | Test input and data — NOT test files |
 | `test/compat/` | DSH compatibility configuration — NOT test files |

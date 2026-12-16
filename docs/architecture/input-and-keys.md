@@ -1,6 +1,6 @@
 # Input, keybindings, and input history contract
 
-This document owns the keybinding resolution pipeline, input routing ladder, user override rules, and input-history recall/search invariants. Exact action definitions and validation live in `src/tui/keybindings/**` and `src/tui/history/**`.
+This document owns the keybinding resolution pipeline, input routing ladder, user override rules, and input-history recall/search invariants. Exact action definitions and validation live in `src/tui/keybindings/**`, `src/domain/history/**`, and `src/client/history/**`.
 
 ## 1. Keybinding Pipeline & Precedence (`src/tui/keybindings/`)
 
