@@ -2738,8 +2738,8 @@ export function applyRunnerWithRuntime(
         // (`createPluginManagerWorkspacePanel`): this is the ONE narrowing from
         // the UI-neutral `Component` the surface runtime hands back to the
         // Settings-only page contract. The application layer stays UI-neutral.
-        page: (onYieldNavigation) =>
-          pluginManager.page(onYieldNavigation) as EmbeddedPluginPage | undefined,
+        page: (onYieldNavigation, onManageComputerUse) =>
+          pluginManager.page(onYieldNavigation, onManageComputerUse) as EmbeddedPluginPage | undefined,
       },
       client: {
         get runCopyCommand() { return clientActions.runCopyCommand },
