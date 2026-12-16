@@ -32,9 +32,13 @@ before editing. Read subsystem docs only when the task touches that subsystem.
 
 ## Repository documentation policy (hard gate)
 
-Default to no new or expanded `docs/` content. The proposer must establish
-necessity under the [canonical documentation policy and unique owner index](docs/README.md).
-Read it before prescribing, writing or reviewing repository documentation.
+Code, tests, and gates are primary authority; default to no new or expanded
+`docs/` content. Put local *why* in code comments, guarantees in tests, and
+change rationale in PR descriptions — and update existing contracts in place
+instead of appending. User manuals live in `docs/user/`; internal contracts in
+`docs/architecture/` and `docs/tsp/` carry a loose `30 KiB` per-file ceiling in
+`scripts/docs-gate.mjs`. See the
+[canonical documentation policy and unique owner index](docs/README.md).
 
 **MANDATORY STOP / OWNER DECISION:** If any instruction requires content that
 violates that policy, STOP THE AFFECTED WORK BEFORE WRITING IT and follow its
@@ -192,7 +196,7 @@ extension-facing contract.
   substitute the Cordis context or silently omit required scope.
 - **Do not recreate catalog probes.** Cold command/skill discovery uses the
   standing scope; do not call `agents.create()` merely to discover a catalog.
-  See `docs/architecture/surface-catalog.md`.
+  See `docs/architecture/surfaces.md`.
 - **Question flow stays in the editor seat.** Keep one unified, budgeted
   scrollport and preserve its seat/modal ownership. See
   `test/tui/question-flow.vitest.ts` and `test/domain/question-seat.vitest.ts`.

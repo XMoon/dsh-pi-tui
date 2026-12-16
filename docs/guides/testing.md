@@ -1,915 +1,115 @@
 # Testing guide
 
-This document owns the rules for ADDING, CHANGING, RETAINING and RETIRING
-tests in this repository.
-It is the long-lived contract; the implementation lives in
-`scripts/test-discovery.mjs`, `vitest.config.ts` and the tests
-themselves.
-
-Read it before writing or revising a test. The seven rules below are the
-whole policy —
-they are deliberately few, because a rule that cannot be applied is a rule
-that gets ignored.
+This guide owns test directory placement, the seven testing rules, runnable test lanes, and objective static guards. Product qualification tiers live in [../architecture/host-client.md#qualification-tiers](../architecture/host-client.md#qualification-tiers); worktree isolation lives in [./development.md#worktrees-and-isolation](./development.md#worktrees-and-isolation).
 
 ## 0. Where the tests live
 
-The test tree is organised by PRODUCTION OWNERSHIP, not by feature or by
-when a test was written. A test file lives in the directory of the layer
-that owns the behaviour it proves:
-
 | Directory | Owns |
-|---|---|
-| `test/app/` | application lifecycle, submission, session/currentness, command authority |
+| --- | --- |
+| `test/app/` | Application lifecycle, submission, session/currentness, command authority |
 | `test/architecture/` | AST / static ownership / no-new-debt guards over `src/**` |
 | `test/client/` | Client-local capability (clipboard, media, local files) |
 | `test/domain/` | UI-neutral policy, fold, projection |
-| `test/extension/` | the public extension semantics |
-| `test/integration/` | cross-owner real composition, wire, release-package qualification |
-| `test/runtime/remote/` | the Remote adapter |
-| `test/tooling/` | the development and release tooling itself |
-| `test/support/` | shared test harness — NOT test files |
-| `test/fixtures/` | test input and data — NOT test files |
-| `test/tmux/` | the tmux terminal tooling |
+| `test/extension/` | Public extension semantics |
+| `test/integration/` | Cross-owner real composition, wire, release-package qualification |
+| `test/runtime/remote/` | Remote adapter contracts |
+| `test/tooling/` | Development and release tooling |
+| `test/tmux/` | Native Vitest tmux terminal-tooling suite |
+| `test/support/` | Shared test harness — NOT test files |
+| `test/fixtures/` | Test input and data — NOT test files |
 | `test/compat/` | DSH compatibility configuration — NOT test files |
-
-A test that spans several layers is filed under the layer that owns the
-COMPOSITION it exercises, not under every layer it imports.
-
-`test/support/`, `test/fixtures/` and `test/compat/` are excluded from
-discovery by DIRECTORY, so a file placed there is never run as a test
-even if its name looks like one.
 
 ## 1. The seven rules
 
-### 1. Ownership First
-
-Put a new test in the directory of its production owner. If you cannot name
-that owner, the test does not yet know what it proves — work out what
-behaviour it protects before deciding where it lives.
-
-A test that is genuinely cross-owner belongs in `test/integration/`.
-
-### 2. Contract First
-
-Every new test must have a failure-detection value that no existing test
-already has. Before adding one, answer:
-
-- which observable behaviour does it protect?
-- does an existing test already protect the same FAILURE CLASS (not merely
-  the same code path)?
-- why does this test need the layer it is in?
-
-A new production function does not imply a new test file. Two tests that
-assert the same contract at the same level are a maintenance cost with no
-detection value.
-
-**Test-worthiness gate — before improving assertions.** When adding, materially
-changing, retaining or retiring a test, decide whether it independently detects
-a current observable failure class that existing tests or real qualification do
-not already protect. Consider the maintenance and execution cost; choose
-**ADD, KEEP, REDUCE or RETIRE** as appropriate. In routine changes this is a
-review judgement, not a mandatory per-case matrix or new CI gate. A plan's test
-roster, a previously green test or a review request does not itself establish
-that a test is worth keeping.
-
-Do not create or preserve tests solely to freeze retired names/paths, historical
-migration steps, implementation-private fields, helper calls, source order,
-incidental construction counts, case inventories, titles or candidate versions.
-Tests that only echo a mock's own answer, reimplement the expected result or
-assert a tautology have no independent detection value. Ask whether a supported
-extension or behavior-preserving refactor would fail the test; if so, its exact
-shape must be part of an explicit **current, durable** contract to justify the
-constraint.
-
-Static/AST guards are still appropriate for **unique load-bearing** security,
-trust-boundary, authority, compatibility or architecture invariants, including
-an exact owner count when uniqueness is the contract. Do not replace a retired
-source-text lock with another regex, roster or proxy test by default. Deleting
-a redundant test is a valid outcome without a replacement; first identify any
-specific surviving contract that would otherwise lose its only proof. When a
-test is retired, also inspect test-only production hooks, fixtures and branches
-for actual remaining consumers before keeping or removing them.
-
-### 3. Evidence Integrity
-
-Name the evidence level a test actually reaches, and never claim more:
-
-- a structural fake can prove an ADAPTER's semantics, never a real
-  Client/Host wire;
-- a headless render can prove a PRESENTATION, never a real terminal's
-  behaviour;
-- a source-lock can prove a STATIC contract, never a runtime behaviour.
-
-When a test touches authority, currentness or an async lifecycle, assert
-the necessary intermediate state and the failure path, not only the happy
-end state. A test that observes only the final state cannot distinguish
-"the operation completed" from "the operation completed by accident".
-
-### 4. Minimal Test Infrastructure
-
-Prefer an existing narrow fixture and the lane's native test runner. Avoid:
-
-- a universal fake or a universal fixture builder;
-- re-implementing production logic inside the test;
-- starting the whole application for a case a unit test would cover;
-- a new shared abstraction that exists only to shorten a few lines.
-
-A fake must implement exactly the capability the test exercises. A fake
-with MORE capabilities than the test uses makes the test look like it
-covers more than it does. A shared fixture must have a real consumer.
-
-This rule is a REVIEW judgement, and it stays one: whether a fake exposes
-more capability than its consumer USES depends on what the test is trying
-to prove, which no static check can decide. A text scan of the test tree
-cannot decide it either — a mention in a comment is not a consumer, and an
-indirect consumer through another helper is not a text match — so the
-repository leaves these decisions to the reviewer.
-
-### 5. Deterministic Async Testing
-
-Wait for a real event, state or operation settlement. A fixed sleep is
-acceptable only when the contract itself is about a time window, and the
-reason must be stated next to it.
-
-Prefer, in order: an authoritative completion signal (a published owner, a
-settled writer, a rendered frame), a positive state observation, and — for
-a negative fact — a bounded observation window whose bound is justified by
-a measured fact.
-
-A negative assertion ("this did NOT happen") must not be reduced to "it did
-not happen within the time we happened to wait". If the observation window
-is shortened, the shortening needs a causal reason: an upstream barrier
-that provably covers every producer of the effect.
-
-**A state change is not a painted frame.** A controller that sets its
-phase, model or status and only THEN asks for a repaint lets a test observe
-the new state while the terminal still shows the old frame. When the case
-asserts what is PAINTED — or sends a key the surface only accepts once the
-action is visible — wait for the FRAME, not for the controller state. The
-same applies to a key: an input that a fence drops (not holds) is lost for
-good, so a wait that ends before the surface is ready loses the command
-rather than delaying it.
-
-**A fixed sleep is a guess, and a guess is both slow and flaky.** A sleep
-that stands in for a delivery the test can OBSERVE costs wall clock on every
-run and still races on a loaded machine. Before writing one, look for the
-fact the step actually needs:
-
-| The step waits for | Wait for |
-| --- | --- |
-| a typed line to reach the composer | the composer holding that text |
-| an Enter to take effect | the effect (the submit callback ran, the draft cleared) |
-| the surface to accept a key | the surface's own readiness signal (for a TSP tty: the input becoming deliverable) |
-| a repaint to land | the painted frame |
-| a NOT to happen | a bounded observation window, with the reason next to it |
-
-A sleep that remains is a statement that the fact is NOT observable, and
-its reason must say which one. Note that a shared render wait is usually
-NOT such a sleep: it covers the renderer's own throttled frame, and
-shortening it breaks the cases that depend on the frame having landed.
-
-### 6. Discoverability & Execution Cost
-
-A new ordinary test must be found by the owning native Vitest project in
-`vitest.config.ts`. A project that matches nothing FAILS CLOSED — it can never report green while discovering
-nothing.
-
-Before adding or running an expensive test, check:
-
-- the setup cost, existing qualified inputs and whether setup runs repeatedly;
-- the [development resource-reuse procedure](./development.md#worktrees-and-isolation)
-  and any valid evidence from unchanged inputs;
-- whether a lower-level test could cover most of the edge cases;
-- whether the test is isolated (its own temp root, its own ports, no
-  shared state).
-
-A test must not introduce an unreasoned multi-second fixed wait.
-
-### 7. Case Titles
-
-The unit of readability is the CASE TITLE — the full name a CI reporter
-shows for one `test()` / `it()`, not the file it lives in. A reader who
-sees a failure in a CI log must learn, from the title alone, what condition
-was set up and what result was expected.
-
-Write the title as **condition → observable result**, in English, in the
-business/lifecycle vocabulary of the system:
-
-```ts
-test('a late detach of surface A does not unbind the newer surface B', …)
-```
-
-Put the shared context in the enclosing `describe()` and let the case carry
-only what is specific to it:
-
-```ts
-describe('Session switching during pending reads', () => {
-  test('rejects the older session result', …)
-  test('keeps the current session title visible', …)
-})
-```
-
-Three rules decide whether a title needs work:
-
-1. **No plan, milestone or review codes as the subject.** A code like `A5b`,
-   `B4A-07`, `PR5`, `M3-4` or `RFL-002` is a local label from the effort
-   that wrote the test. A reader of a CI log does not have that effort, so a
-   title led by a code hides the behaviour. When a code has real failure
-   provenance value, keep it as a short `Regression: PR #…` comment next to
-   the case, not as its name.
-2. **The title states the RESULT, not the topic.** "tests the writer
-   admission" names a subject; "a stale scope refused at admission takes
-   the distinct stale path and runs no write" names an outcome. A title
-   that does not say what must be observed cannot fail loudly — the reader
-   cannot tell a missing assertion from an intended one.
-3. **The title does not overclaim the evidence.** A title must not say
-   `real Host`, `end-to-end` or `wire` for a structural fake, and must not
-   say `rejects` for a behaviour that actually ignores the input.
-
-Titles that already satisfy the three rules are left ALONE. Renaming a
-clear title creates churn and loses the history the name carries; the goal
-is readability, not uniformity.
-
-**Removing a code must not remove the MEANING around it.** A qualifier
-between the code and the sentence — the category the case belongs to, the
-scenario it names — is part of what the title says, so it stays:
-
-| before | after |
-|---|---|
-| `B3 F4 control: with no settled entry …` | `control: with no settled entry …` |
-| `A0 fullscreen seat preflight: the alt screen …` | `fullscreen seat preflight: the alt screen …` |
-| `L6 §37 shell (Remote, CARRIER_GAP): the shell routes …` | `shell (Remote, CARRIER_GAP): the shell routes …` |
-
-A BRACKETED qualifier that directly follows the code is part of the code
-label and goes with it — it names the review or the variant, and a reader
-of the log has neither: `PR4 F2b.2 (review round 4): …` becomes
-`…: …`.
-
-The CODE is what goes: `A5b`, `B4A-07`, `PR5`, `§1C-3`, `step 8`, `finding C`,
-`assertion 7`, `A:`. Everything the title says ABOUT the behaviour stays.
-
-**Evidence levels are not title prefixes.** The Host/Client qualification tiers
-defined in [host-client.md](../architecture/host-client.md#qualification-tiers)
-are not title prefixes; most tests in this repository are not Host/Client
-evidence at all, and a `[L1]`-style prefix on an ordinary TUI, tooling or static
-test is a false label. A test that could be mistaken for a higher tier states
-its real evidence once, in the enclosing `describe()` or at the top of the
-file, in one sentence. Do not add a `Contract:` / `Evidence:` template to every
-case, and do not add a comment to a case whose title already says it.
-
-**Files are named by owner, not by the case.** A test file's name states
-the production owner it covers. A file whose name is only a code or a
-milestone (a `m3-4-pr4-guards.test.ts`) hides that owner and should be
-renamed to the contract it actually guards. The file's cases then read as
-ordinary English without any prefix.
-
-A file name that already carries a MEANINGFUL subject keeps it, even when
-its prefix is a milestone: `s4-d2-auto-review.test.ts` names the Auto
-Review capability it covers, so only the milestone goes and the file becomes
-`auto-review.test.ts`. The test is whether the name lets a reader find the
-behaviour, not whether the prefix happened to be a project code.
-
-The full name is `test/<production-owner>/<contract-or-behaviour>.vitest.<ext>`
-in kebab-case. The directory supplies the ownership; the basename names
-the behaviour without requiring any project history.
-
-#### Worked examples
-
-These show the SHAPE of the title to aim for. Removing the code label is
-mechanical; the rest is the author's judgement.
-
-| Instead of | Write |
-|---|---|
-| `PR5 §1C-3 (R6-1): only the winner stamped with THIS surface's mirror id is subtracted` | `subtracts only the winning command belonging to the active surface mirror` |
-| `P1-3: attach A → attach B → late detach A leaves B bound` | `a late detach of surface A does not unbind the newer surface B` |
-| `M5: a STALE command handle never untracks a later registration` | `a stale command handle cannot remove a newer registration` |
-| `A5b: the composition zone is one facade plus its bootstrap helpers, and nothing else` | `the composition zone is one facade plus its bootstrap helpers, and nothing else` |
-
-The last row is the common shape of this cleanup: the CODE is redundant,
-because the enclosing `describe()` or the file's owner already supplies
-the context. Dropping the code is a rename with no loss.
-
-#### Checking the result
-
-The case list is collected from a RUN, not from a text scan: a table-driven
-case builds its title at run time, and a `describe()` chain contributes to
-the title the reader sees, so a regex cannot produce the list.
-
-The judgement "is this title clear" stays with the REVIEWER, exactly like
-rule 4 above. A mechanical pass can tell that a title no longer leads
-with a plan code; it cannot tell that the remaining words still say what
-the case does. So the evidence for a title change is the PAIRING of the
-old title with the new one, and it belongs in the pull request — not in a
-manifest that has to be kept in sync with the tree.
+1. **Ownership First**: Place each test under the layer that owns the behavior. Never test a renamed/missing production file via stale path reads.
+2. **Contract First**: Assert observable contracts and invariants, not private implementation details or brittle internal mocks.
+3. **Evidence Integrity**: Never over-claim what a lane proves (e.g. unit mocks do not prove Split-process transport or physical terminal rendering).
+4. **Minimal Test Infrastructure**: Reuse `test/support/` helpers (`testLifecycle`, fixtures); avoid bespoke temp-dir boilerplate or global side effects.
+5. **Deterministic Async Testing**: Wait for real observable conditions, not arbitrary `sleep` timers:
+   - Waiting for input → wait for composer text.
+   - Waiting for Enter → wait for submit callback / draft clear.
+   - Waiting for surface key readiness → wait for surface readiness signal.
+   - Waiting for repaint → wait for painted frame.
+   - Proving something did NOT happen → bounded observation window with an inline reason comment.
+6. **Discoverability & Execution Cost**: Keep unit/contract tests fast and isolated; reserve heavy cross-process / PTY suites for their dedicated lanes.
+7. **Case Titles**: Write plain behavior-describing titles (`a late detach of surface A does not unbind the newer surface B`), never PR/ticket/round prefixes (`PR5 §1C-3`, `P1-3`, `M5`, `B3 F4`).
 
 ## 2. Running the tests
 
-Use the named `mise run` tasks from `mise.toml` for routine test lanes.
-For specialized scripts without a mise task, use `mise exec -- pnpm ...`
-to keep the repository's pinned Node/pnpm toolchain.
-
-
 | Command | What it runs |
-|---|---|
-| `mise run test:product` | the product behaviour suite (the packaging safety gate) |
-| `mise run test:tooling` | the development and release tooling suite |
-| `mise run test:tmux` | the native Vitest tmux terminal-tooling suite (real PTY cases require tmux and Python on POSIX) |
-| `mise run test:fork` | the vendored `packages/pi-tui` suite |
-| `mise run test` | all of the above |
-| `mise run verify:release` | the full explicit release pipeline |
-
-`mise run test:product` is run explicitly by `pack:release` (and therefore by
-`verify:release`). `mise run test:tooling` is deliberately OUTSIDE the packed
-artifact path: the artifact must never depend on the developer git/CI
-environment.
-
-The packed Split qualification is the CI `split-process` matrix: native
-Vitest projects and platform-specific process, browser, manager and upgrade
-qualifications against the ONE downloaded candidate tarball, required on
-every npm release-tag push. Ordinary PRs, branch pushes and Source Mode skip
-it; a skipped status is never the proof. Upgrade roles use distinct, qualified
-pair inputs and the current candidate, not a replacement release tarball.
-
-To exercise the same gate on an npm-mode branch before tagging, use GitHub
-Actions **Run workflow** on that branch with **Run packed Host/Client Split
-qualification on this npm-mode branch** (`run_split_process=true`). An empty
-**Optional Split Vitest file** runs the full Release qualification; a non-empty
-value runs ONE whole
-`test/integration/split-process/{business,optional,browser}/*.vitest.ts` file
-and proves only that file. On failure the Vitest reporter output is in the
-Actions log and the native JSON results are uploaded as the
-`split-process-failure-<lane>` artifacts.
-
-### Fresh single-package installation smoke
-
-`mise exec -- pnpm smoke:fresh-profile -- <absolute-candidate.tgz> [--dsh <qualified-target>]`
-is a DIFFERENT distribution proof from the packed Split qualification above. The Split
-lane starts with a Profile that already declares the three Client platform
-packages and proves the Host/Client business lifecycle; the Fresh lane creates a
-brand-new isolated Profile that installs the candidate ONCE with
-`clientPlatformProvisioning: 'bundled'`, then proves:
-
-- the profile root dependencies contain only `@xmoon76/dsh-pi-tui` and the
-  profile does not install `@deepseek-ai/dsh-client-store`, `zustand` or
-  `immer` itself;
-- the packed Client chunk carries the Store implementation without a runtime
-  external import of those three packages;
-- unseeded `dsh --profile pi-tui` starts Daemon, reaches the Host-ready,
-  Client-authenticated, official-Domains-ready and painted-surface milestones,
-  and accepts and clears real composer input without backend onboarding,
-  with exactly one Host identity and one Client process while the Host
-  survives the Client exit and is then explicitly stopped;
-- the Client process resolves no Store closure from the Profile or the source
-  checkout, and every official Client factory receives the same platform Store
-  namespace object;
-- the installed `dist/acp-stdio.mjs` entry is a regular file while the manifest
-  carries no package `bin` and no public `./acp-stdio` export;
-  `dsh --profile pi-tui acp --help` succeeds and lists `stdio`; and the PUBLIC
-  `dsh --profile pi-tui acp stdio` command fails closed with the stable
-  missing-Host code (exit 3, empty stdout) before this run owns any Host, fails
-  closed with the stable default-off listener code while a ready Host's TUI is
-  still mounted, and — only after the SAME authenticated Host access that
-  `/acp` uses explicitly enables the listener — drives the official ACP SDK
-  `initialize` over a real OS child of that public command. Every captured
-  stdout byte must be JSON-RPC NDJSON, the child must exit through a natural OS
-  close with code 0, the Host/TUI identities must survive, and the listener
-  returns to disabled afterwards. A child that does not exit naturally within
-  the bounded window FAILS the gate even when the emergency owned-group cleanup
-  succeeds: successful reclamation is resource proof, never transport proof.
-
-The ACP SDK client is a test-only consumer here: this lane does not create a
-Turn and does not prove the Session/Turn/approval business matrix. The
-split-process business ACP files (`acp-content-input.vitest.ts`,
-`acp-content-output.vitest.ts`, `acp-command-invocation.vitest.ts` and their
-siblings) own that matrix against the installed candidate through the real SDK;
-the Fresh lane owns the single-package distribution entry, its
-default-off/missing-Host fail-closed boundaries and its coexistence with the
-running Host.
-
-Passing an earlier published tarball with `--upgrade-old <path>` additionally
-runs the historical upgrade paths against the same candidate; this is
-qualification evidence, not a per-CI network download. The script and CI own
-the accepted `--dsh` target matrix and the platform rows; docs do not duplicate
-that live inventory. F0 is the pristine release gate and does not pre-seed
-`allowBuilds.koffi`; the report says `controlledKoffi: "NO"` and `pristine:
-true`. Historical F1/F2 upgrades may retain an old Profile's existing policy.
-`pack:release` runs this gate against the same single packed tarball after the
-public-package smokes.
-
-The internal Upgrade qualification is the opt-in Vitest suite described under
-[Split-process Vitest E2E](#split-process-vitest-e2e); it has no selector-based
-CLI, no full/selected report shape and no compatibility alias. Both artifacts
-in every upgrade scene are internal qualification
-packages built from this repository or the candidate under test, not a
-supported historical user release; the suite does not promise user upgrade or
-rollback compatibility with early unpublished development snapshots.
-
-The split-process Vitest projects and the opt-in Upgrade scenes install
-packaged payloads and drive real Host/Client processes over a PTY, so they
-share the same exact-runtime input rule. A case runs only the
-resources its own contract needs — a refusal case may start one real Host and
-deliberately no TUI Client. The DSH runtime
-of a run is the exact `@deepseek-ai/dsh-agent` development pin of this
-checkout, and every artifact must declare that SAME pin in its own
-`package/package.json` — not a range, not a floor, and not the version a file
-name suggests. The production Client refuses a replacement target pinned to a
-different runtime, so an artifact built against another DSH version can never
-produce the behaviour these lanes assert. Such a pairing stops before any work
-root, install or process exists and is reported as `INPUT_UNQUALIFIED` with the
-role, the artifact identity, both exact versions and the reason: it is an
-invalid test pairing, not a product regression, and the fix is to rebuild the
-artifact against the current pin. A case installs nothing until that preflight
-has qualified the exact pin. The Upgrade Vitest projects run the same pair
-guard on both artifacts before their Scene root exists.
-
-A failing case is diagnosed by its own output: the native Vitest reporter
-prints the caught assertion, its stack and the Scene's cleanup result, and a
-retained Scene prints its evidence root. Keep that root local — never upload
-the profile, Session logs or private telemetry — and follow
-[retained failure artifact cleanup](#retained-failure-artifacts-investigate-then-clean-up).
-The [shared classification module](../../scripts/lib/split-smoke-diagnostics.mjs)
-owns the exact-pin guard and the closed error/notice vocabularies the waiters
-raise; it collects nothing on its own.
-
-Record a lane result exactly as the lane reports it: the candidate package
-SHA256, the exact DSH pin, the command, and the PASS/FAIL with the case a
-failure reached. Synthetic manifest-only tarballs are input-preflight
-fixtures; they never qualify a pairing.
-
-`mise exec -- pnpm test:split:process:cua` selects only the macOS-only, opt-in
-`split-process-cua` Vitest project (`test/integration/split-process/cua/**/*.vitest.ts`).
-It uses the same Process Supervisor, private candidate install, shared pnpm
-cache and real Host/Client PTY fixture as the Process projects, and drives the
-MAC-09 matrix against the official Computer Use provider: the real built-in
-Computer Use settings, the PTC `cua` tool and standalone `cua_run_code`, macOS
-Accessibility and Screen Recording on the official `DSH Computer Use.app`, the
-application-consent Question, the official Host Attachment Store screenshot
-and Client image row, one bounded TextEdit input, per-Session consent, the
-Client disconnect/resume path and provider withdrawal. The operator supplies
-an image-capable model route patch and matching credentials through
-`MACOS_CUA_PROFILE_PATCH` and `MACOS_CUA_CREDENTIALS`; the Supervisor validates
-both files and writes them `0600` into the disposable profile/DSH home without
-printing them. The operator must grant both TCC permissions to the official
-helper application before running; the project verifies the signed helper and
-the live official capability result, and fails closed without granting
-permissions itself. A missing TCC grant is recorded as `NOT_VERIFIED` and
-fails the test; a missing or invalid operator input is refused before any
-Scene starts. The private JSON report (candidate and runtime identities,
-anonymized Session/tool/Question/attachment digests, image dimensions and
-cleanup facts, never screenshot bytes or credentials) is written `0600` under
-`MACOS_CUA_EVIDENCE_DIR` when set. The project is never part of `mise run test`,
-`pack:release`, the packed Split qualification or a Linux CI lane. Its L0
-opt-in guard is `test/tooling/macos-cua-parity.vitest.mjs`.
+| --- | --- |
+| `mise run test:product` | Product behavior suite (packaging safety gate) |
+| `mise run test:tooling` | Development and release tooling suite |
+| `mise run test:tmux` | Native Vitest tmux terminal-tooling suite (real PTY cases require `tmux` + Python on POSIX) |
+| `mise run test:fork` | Vendored `packages/pi-tui` suite |
+| `mise run test` | All of the above |
+| `mise run verify:release` | Full explicit release pipeline |
 
 ### Split-process Vitest E2E
 
-To run one file, select its real project and let the native CLI discover it:
+Config: [vitest.split.config.ts](../../vitest.split.config.ts). Harness: [split-process-fixture.ts](../../test/support/split-process-fixture.ts), [split-host-supervisor.mjs](../../test/support/split-host-supervisor.mjs).
 
 ```sh
 mise exec -- pnpm exec vitest list --config vitest.split.config.ts --project <project> --filesOnly
 mise exec -- pnpm exec vitest run --config vitest.split.config.ts --project <project> <repo-file> [--testNamePattern '^<title>$']
 ```
 
-A name pattern filters the other cases out; a filtered-out or skipped case is
-not a pass, and an unrun project is `NOT_VERIFIED`. Every project needs the
-private `SPLIT_VITEST_TMP_BASE` base; the Process projects take one immutable
-`SPLIT_VITEST_CANDIDATE_TGZ`, the Upgrade projects take their own two-artifact
-pair described below, and the Browser project also needs the external
-Playwright inputs.
-
-`mise exec -- pnpm test:split:upgrade` selects only the `split-upgrade` project.
-The explicit `split-upgrade-compatibility` project is for same-SemVer pairs,
-kept out of the default different-version admission. It requires
-`SPLIT_VITEST_TMP_BASE` plus two absolute, single-hard-link `.tgz` artifacts
-from genuinely different builds: `SPLIT_VITEST_UPGRADE_OLD_TGZ` and
-`SPLIT_VITEST_UPGRADE_NEW_TGZ`. Both packages must name
-`@xmoon76/dsh-pi-tui`, declare a readable SemVer version and the same exact
-`@deepseek-ai/dsh-agent` development pin as this checkout; the default project
-requires different package versions and different SHA256 digests. The pair is
-qualified before any Scene root, profile install or Host exists; an invalid
-pair is `INPUT_UNQUALIFIED`, not a product regression. A selected scenario's
-input precondition governs qualification: same-wire positive scenarios require
-genuinely compatible installed artifacts, the historical missing-route scenario
-requires the actual appropriate old/new capability topology, and mixed-pair
-refusal is selected through the existing client-reload case. A wrong input
-topology is `INPUT_UNQUALIFIED`, never a PASS or a product regression. The
-default project uses real file parallelism and starts no native manager. The native projects
-(`test:split:upgrade:systemd`, `test:split:upgrade:launchd`) are explicit
-opt-in entries and serialize work in their own manager conflict domains.
-Systemd needs a usable current-user Linux manager; launchd needs a real macOS
-`gui/<uid>` LaunchAgent domain. A missing manager is nonzero `NOT_VERIFIED`, not a
-skipped pass. Empty discovery is nonzero (`NOT_READY`), never an Upgrade PASS.
-[Vitest configuration](../../vitest.split.config.ts) and
-[package scripts](../../package.json) own project discovery, worker defaults
-and scheduling; do not maintain a second inventory here.
-
-### Split-process business Project
-
-`mise exec -- pnpm test:split:process` selects only the `split-process-business`
-Vitest project: the current business anchors of the installed Split Host/Client
-path (one packed candidate, real Hosts, real PTY Clients). It is opt-in and is
-not part of `mise run test`, `mise run check` or `verify:release`. The package
-script always passes `--project`; invoking this config without one runs every
-configured project and is not an entry point.
-
-`mise exec -- pnpm test:split:process:optional` selects only the
-`split-process-optional` Vitest project (`test/integration/split-process/optional/**/*.vitest.ts`)
-with the same private `SPLIT_VITEST_TMP_BASE` and `SPLIT_VITEST_CANDIDATE_TGZ`
-inputs on Linux and macOS. It keeps optional locality checks (such as Client
-Git branch non-attribution in a live Remote Session) explicitly separated from
-the default business project.
-
-`mise exec -- pnpm test:split:process:browser` selects only the
-`split-process-browser` Vitest project for the Account browser composition
-scene. It uses the same private candidate and run-root inputs, requires the
-externally provisioned Playwright/Chromium installation selected by
-`SPLIT_PROCESS_PLAYWRIGHT_ROOT` and `SPLIT_PROCESS_PLAYWRIGHT_BROWSERS`, and
-fails rather than skipping or downloading when that tool is absent. For local
-runs, first locate an existing Playwright installation and its matching
-Chromium cache. The CI installation step prepares an ephemeral runner; it is
-not a requirement to reinstall either input locally. Point the two variables
-at the existing absolute paths. For example, use the existing macOS default
-cache at `$HOME/Library/Caches/ms-playwright` or Linux default cache at
-`$HOME/.cache/ms-playwright` (or the configured `PLAYWRIGHT_BROWSERS_PATH`).
-The root must resolve the Playwright package; the browser directory must
-contain its matching Chromium revision. Validate those exact inputs without
-launching a browser or contacting the network:
-
-```sh
-export SPLIT_PROCESS_PLAYWRIGHT_ROOT=/absolute/existing/playwright-install
-export SPLIT_PROCESS_PLAYWRIGHT_BROWSERS=/absolute/existing/browser-cache
-mise exec -- node --input-type=module -e 'import { assertBrowserInput } from "./test/support/split-process-browser.mjs"; assertBrowserInput()'
-```
-
-Only provision an actually missing or incompatible tool after this check.
-Keep the browser cache outside disposable Scene roots; the Supervisor still
-owns the isolated browser process, Context and cleanup. The
-`process-worker-kill` probe windows `account-browser-launch-pending` and
-`account-browser-request-active` exercise the Supervisor-owned browser through
-the same external probe entry point; ordinary business scenes do not require a
-browser.
-
-`mise exec -- pnpm test:split:process:systemd` selects only the
-`split-process-systemd` Vitest project
-(`test/integration/split-process/systemd/**/*.vitest.ts`). It is the Linux-native
-single-candidate entry and requires a real non-root uid, a usable
-`systemctl --user` channel and the explicit
-`SPLIT_PROCESS_MANAGED_HOST_ISOLATED=1` opt-in. A missing prerequisite is a
-nonzero `NOT_VERIFIED`, never a skipped pass.
-
-`mise exec -- pnpm test:split:process:launchd` selects only the
-`split-process-launchd` Vitest project
-(`test/integration/split-process/launchd/**/*.vitest.ts`). It is the macOS-native
-single-candidate entry and requires the current ordinary user's real
-`gui/<uid>` launchd domain, a non-root uid, the explicit
-`SPLIT_VITEST_LAUNCHD_ISOLATED=1` opt-in and the same private
-`SPLIT_VITEST_TMP_BASE` / `SPLIT_VITEST_CANDIDATE_TGZ` inputs. It is opt-in and
-is not part of `mise run test`, `mise run check` or `verify:release`. A missing
-prerequisite is a nonzero `NOT_VERIFIED`, never a skipped pass.
-
-The bounded `readAuthority` probe includes directory browsing with typed,
-Supervisor-owned Host targets and caller/carrier interruption on the fixture
-target. See the [fixture contract](../../test/support/split-process-fixture.ts)
-for the supported requests. A sampled PTY non-fallback observation is not a
-decisive negative settlement when the surface exposes no query completion
-seam: record that boundary as `NOT_VERIFIED`. Lower-level Host/Remote contract
-tests own the unavailable-vs-empty and zero-dispatch proofs.
-
-The project carries two distinct kinds of evidence. The PTY anchors drive the
-real terminal surface; the non-PTY installed-entry qualification drives the
-product's own packed Host/Client entries as real processes for bootstrap
-admission, kernel seat ownership, authenticated HTTP/WebSocket transport and
-stale-Host recovery. Non-PTY qualification is not a substitute for the surface
-user journey and never claims a real GUI. The same-birth Linux zombie
-classification is a Linux-only case (explicit `N/A` on Darwin); Darwin uses the
-real dead-Host schema-2 recovery path instead of fabricating `/proc` state.
-
-Two further non-PTY contracts apply on Linux and macOS:
-
-- Authentication cancellation must start from an observed pending real
-  `/connect` request, before authentication/Context/Ready, not a spawn time or
-  sleep. The real unauthenticated Client receives SIGTERM and must close within
-  the five-second bounds measured from request arrival and signal dispatch,
-  release the held socket, report one shutdown cleanup, and leave the original
-  Host and mounted peer usable. Monotonic observations are not exact
-  OS exit timestamps.
-- Cross-home discovery uses a distinct `DSH_HOME` resolving the same canonical
-  profile and scope. It must refuse the competing Host with `HOST_ALREADY_OWNED`
-  and no Ready/profile boot. Prove the real conflict PID (same birth if captured)
-  and detached process/group terminality,
-  alias registry/launch absence and qualification seat free while the primary
-  Host seat remains held. An abnormal no-spawn conclusion requires a joined or
-  positively never-dispatched producer, strict absent Host log and no observed
-  candidate; independently exclude a candidate for a joined producer, or any
-  captured alias entry for a never-dispatched reservation. Unknown ownership
-  or terminality is `NOT_QUIESCED`, never a pass.
-
-Use the existing [typed Process fixture](../../test/support/split-process-fixture.ts)
-and [Supervisor](../../test/support/split-host-supervisor.mjs), not a second
-resource owner. Worker paths and inputs remain Scene-validated; Workers never
-supply arbitrary environment, PIDs, RPC names, request files or raw result
-envelopes. Pre-ready failures expose terminal facts, not half-ready handles.
-Stale-peer results must originate from the actual authenticated interaction
-identity and use the official result route once.
-
-Read-authority requests use typed, bounded inputs, one Supervisor-owned nonce
-and one SIGUSR2 to the exact live business PID; require correlated terminal
-settlement before admitting another request. A correlated failure is a
-settled outcome, not a successful read. An observed read does not prove
-retention, writes or answer admission. Continued answers require a
-Session/callId actually observed by that Client; the product may still refuse
-a late answer.
-
-Destructive business probes target the exact owned PID/birth once, never a
-guessed PID, Host or process group. A declared business SIGHUP may end with
-the native signal or wrapper exit 129, not normal exit. Replacement-Host
-refusal requires the official identity mismatch, clean shutdown, native exit
-1 and a live authenticated successor in the same scope, not a forced kill.
-The Supervisor owns close, reclaim and finalization throughout.
-
-It requires two private inputs:
-
-- `SPLIT_VITEST_TMP_BASE`: an existing absolute canonical directory outside this
-  checkout, owned by the current user, mode 0700. Each run uses its own writable
-  root under it, and the Supervisor removes only the root it created;
-- `SPLIT_VITEST_CANDIDATE_TGZ`: one explicit absolute `.tgz` path that is
-  already canonical, a regular single-hard-linked file owned by the current
-  user with no write bits (0444), outside the checkout, and built from this
-  checkout's exact `@deepseek-ai/dsh-agent` pin. The Supervisor re-reads the
-  real bytes and SHA256 before a Scene root, install or Host exists; a changed
-  or replaced input is `INPUT_CANDIDATE_CHANGED`.
-
-The Process projects (business and macOS CUA), the default/native Upgrade
-projects and the ordinary npm-mode `smoke:official-presets` reuse the same
-account-level pnpm content store and metadata cache. The default root is
-`<account home>/.cache/dsh-pi-tui-test/{pnpm-store,pnpm-cache}`. Leave both
-cache-root overrides unset for routine development and review runs so that
-downloads are reused across tasks and worktrees. Do not allocate a new cache
-per task, PR, worktree or Scene. For an intentionally separate cache, such as
-a cold-cache experiment, set
-`SPLIT_VITEST_PNPM_CACHE_ROOT` for the Process/Upgrade projects, or
-`DSH_TEST_INSTALL_CACHE_ROOT` for the standalone smokes, to an existing absolute
-canonical directory that the current user owns with mode 0700, outside this
-checkout, every candidate input directory (the Upgrade projects validate both
-the old and new tarball directories), the Split `SPLIT_VITEST_TMP_BASE` and the
-account home itself. The two overrides are separate test-run inputs with no
-fallback to each other; the standalone smokes use the same default root when
-their override is unset. The override is not a product setting; it is not passed
-to the Host/Client/daemon runtime environment, and Scene cleanup never removes
-the cache. `smoke:official-presets` reads the standalone override only in its
-npm distribution branch; its source-pack branch and every smoke not listed here
-keep their original environment and install path. The Upgrade projects use the
-same root for the initial old Profile, both side-by-side builds, later
-reload/rollback Profile installs and the explicit profile removal. The Fresh
-profile lane, Source Mode and the other smokes do not enable this dedicated
-cache; retain their normal package-manager caches.
-
-The official preset and published pi2dsh smokes launch the unseeded Daemon
-default on Linux and explicitly stop and observe the isolated Host after Client
-exit.
-
-Only pnpm's downloaded content and metadata are shared: every Scene or
-standalone run still creates its own HOME, DSH_HOME, profile, lockfile and
-`node_modules` and runs a real install. pnpm imports installed files with `copy`
-and the side-effects cache is disabled. The Process/Upgrade qualified Profile
-graph has no lifecycle-script or patched dependency, and its installed files do
-not share a writable inode with the shared store; a future dependency of that
-class must re-qualify the pinned pnpm write semantics before the same claim
-applies. The standalone smokes keep their existing `--ignore-scripts` install
-policy; their install-only isolation is the same, and a future executed
-build/patch graph must re-qualify the pinned pnpm write semantics before the
-same claim applies. The standalone smokes pass the derived environment only to
-their real install/add calls: CLI version and plugin-list checks, profile
-assertions, tmux/PTY sessions and the real product runtime keep the caller's
-original environment. An outer runner that deletes a private work tree must keep
-the cache outside that tree. Do not prune or delete the cache while a run is
-active; a damaged cache is an operator cleanup after every user has stopped,
-with diagnostics preserved first.
-
-The packed npm tarball smoke (`mise exec -- pnpm smoke:pack -- <candidate.tgz>`,
-which `smoke:release` runs as its first packed smoke) uses the same
-test-install-cache owner for only its real npm install branch. It keeps the
-original `npm install --omit=dev --no-save`, registry, lifecycle scripts and
-resolution, and changes only the `--cache` location to
-`<qualified root>/npm-cache`. That child is separate from the pnpm
-`pnpm-store`/`pnpm-cache` children; a root may hold both, but their content is
-never mixed. The default root and the same `DSH_TEST_INSTALL_CACHE_ROOT` override
-rules apply (absolute, existing, canonical, current-user-owned 0700, outside this
-checkout, every candidate input directory and the disposable run root), and this
-entry never reads `SPLIT_VITEST_PNPM_CACHE_ROOT`. Only npm's downloaded content
-and metadata are shared: every smoke still creates its own probe package,
-manifest, `node_modules` and real resolution. npm keeps its own lifecycle and
-integrity handling; the pnpm `copy`/side-effects/virtual-store settings are not
-npm guarantees. Source Mode, `TARBALL_SMOKE_SKIP_INSTALL=1` and the other packed
-smokes never enable the cache. Do not prune or delete the cache while a run is
-active, and an outer runner that deletes its private tree must keep the shared
-cache outside it.
-
-For a routine independent npm-mode smoke, leave the cache-root override unset:
+Fresh single-package tarball smoke & split-process candidate run:
 
 ```sh
 env -u DSH_TEST_INSTALL_CACHE_ROOT \
   mise exec -- pnpm smoke:official-presets -- /absolute/immutable/candidate.tgz
-```
 
-A routine Split Process run likewise uses the account-level cache, with
-only its run root and immutable candidate supplied separately. Reuse the same
-candidate bytes across lanes:
-
-```sh
 env -u SPLIT_VITEST_PNPM_CACHE_ROOT \
   SPLIT_VITEST_TMP_BASE=/absolute/private/run-root \
   SPLIT_VITEST_CANDIDATE_TGZ=/absolute/immutable/candidate.tgz \
   mise exec -- pnpm test:split:process
 ```
 
-The project's files use real file parallelism;
-[Vitest configuration](../../vitest.split.config.ts) owns worker defaults and
-scheduling.
-
-The public-entry qualification proves the real installed public CLI and its
-cold convergence on Linux and macOS arm64. Keep the public process-tree
-observation distinct from the internal JSONL entry. The test-only authority
-control (`SPLIT_VITEST_PUBLIC_AUTHORITY_CONTROL=1`) uses fixed owned processes,
-never arbitrary commands, PIDs or environment. The CLI-only TERM ordering must
-be proved from real kernel observations, not timestamp inference; CLI-first or
-indeterminate ordering fails.
-
-The external [Supervisor signal probe](../../test/support/split-supervisor-signal-probe.mjs)
-owns abnormal process qualification. Use the same private inputs as the
-selected project, and leave probe/failure injection settings unset in normal
-runs. The probe source (`PROCESS_ATS`, `PROCESS_AT_TARGETS`,
-`PROCESS_CASE_TARGETS` and argument validation) defines the current windows,
-exact target tests and legal `--mode` / `--at` / `--case` combinations:
+Supervisor signal probe ([split-supervisor-signal-probe.mjs](../../test/support/split-supervisor-signal-probe.mjs)):
 
 ```sh
 mise exec -- node test/support/split-supervisor-signal-probe.mjs --mode process-worker-kill --at <window>
 mise exec -- node test/support/split-supervisor-signal-probe.mjs --mode process-main-signal --signal SIGTERM
 ```
 
-Choose a declared window supported by the actual OS. The public-entry windows
-support Linux and macOS; the same-birth zombie window is Linux-only. A
-case-specific selection must use its declared mode/window pairing; for example:
-
-```sh
-mise exec -- node test/support/split-supervisor-signal-probe.mjs \
-  --mode process-worker-kill --at qualification-client-spawned --case cross-home-seat-refusal
-mise exec -- node test/support/split-supervisor-signal-probe.mjs \
-  --mode process-worker-kill --at managed-host-client-attached --case launchd-managed-client
-```
-
-A Worker-kill proof requires an independently observed real live checkpoint
-with registered identities and the actual external signal. A checkpoint alone
-or an unrun window is not a pass. Positive cleanup requires `ABORTED_CLEAN`,
-exact owned identities gone or provably reused, terminal owned groups and
-applicable native session, free seats, settled producers and removed root. In the sibling
-isolation window, the separate real Scene must remain live through target
-reclaim and then complete its own business and finalization. Terminal-owner
-loss requires the actual Owner/helper/shell/business reclaim; the normal
-terminal-owner loss case separately proves the Host survives and a fresh Client
-can authenticate. A module-absence or stale-peer window must also prove
-the actual module restoration or Peer terminal, respectively. Cross-home
-selection additionally requires the alias settlement/absence/seat facts
-described above.
-
-For public pre-registry qualification, the external observer must recheck
-natural registry absence and the live birth-bound CLI/Client/Host edge at
-the signal; a missed window is `NOT_VERIFIED`/STOP. Do not force publication
-ordering. The pre-ack window requires real authentication and surface
-readiness before the signal. Both require actual startup/close settlement,
-external Worker exit and the full resource terminal proof.
-
-The `finalize-compensation-started` and public ownership-refusal controls
-require truthful `NOT_QUIESCED` with retained diagnostic root and completed compensation,
-not `ABORTED_CLEAN`. The ownership-refusal control must reject mismatched
-birth at the actual destructive admission boundary before any signal,
-and independently observe the original live target before compensation.
-A receipt that claims a signal attempt, loses the live target, or does not
-complete the compensation is not this negative control's pass.
-
-Additional reusable rules shared by the `split-process-business` and
-`split-process-optional` projects:
-
-- **Bounded bracketed paste (`client.paste(text)`):** accepts only non-empty
-  UTF-8 text (<= 64 KiB, no `ESC` or `NUL`). Workers receive no generic
-  raw-write API, and plain `type`/`Enter` is never a substitute for clipboard
-  paste.
-- **Native shell/sandbox prerequisites and Store readback:** Host workloads are
-  fixed allowlisted scenarios with Supervisor-derived directories and no Worker
-  path, env or raw-byte injection. Attachment proofs verify stored bytes via the
-  Host's official Attachment Store (`readFileStream` / `readImage`). Two-OS
-  shell/sandbox qualification requires a non-root user, real full POSIX sandbox
-  enforcement, and a canonical private 0700 run root outside the checkout and
-  outside OS temp (`TMPDIR`/`TMP`/`TEMP`) so the outside-workspace sibling
-  target is genuinely outside both the Session workspace and temp.
-- **History typed reads and `split-process-optional`:** history reads use typed
-  Supervisor-owned directory targets (never raw `cwd` or generic RPC).
-  `split-process-optional` is run separately from `split-process-business`; an
-  unrun optional lane is `NOT_VERIFIED`, and passing it does not retire legacy
-  cold-proof-hit or sentinel qualifications.
-
-The projects also support opt-in development runs. The Release gate above
-executes the applicable full projects and platform-specific selections through
-the native CLI; a focused run proves only its actual selection.
-
 ### Isolated single-file and probe runs
-
-Prefer a repository-owned lane; it already owns and removes its disposable
-temp root:
 
 ```sh
 mise exec -- pnpm test:product -- --maxWorkers=4
 ```
 
-A single file, or a probe outside any lane, runs through the containment
-runner with a private, worktree-owned temporary base:
+Run inside a repo-local temp root when isolating filesystem artifacts:
 
 ```sh
 mkdir -p temp/test-runs
-TMPDIR="$PWD/temp/test-runs" \
-TMP="$PWD/temp/test-runs" \
-TEMP="$PWD/temp/test-runs" \
-node scripts/run-with-temp-root.mjs \
+TMPDIR="$PWD/temp/test-runs" TMP="$PWD/temp/test-runs" TEMP="$PWD/temp/test-runs" \
+  node scripts/run-with-temp-root.mjs \
   node node_modules/vitest/vitest.mjs run --config vitest.config.ts \
     --project tooling test/tooling/static-test-scan.vitest.mjs --passWithNoTests=false
 ```
 
-`run-with-temp-root.mjs` creates one run root
-under that base, points the child's `TMPDIR`/`TMP`/`TEMP` at it, and removes
-the root once the run settles — normal exit, handled interruption or spawn
-failure. A root it cannot prove unused is kept and the run is non-zero;
-`DSH_TEST_KEEP_TMP=1` keeps the root for debugging.
-
-Never run a fixture or a delegated review probe against the shared `/tmp`
-root, and never create a shared `/tmp/node_modules` link or any other
-globally visible artifact to make one resolve. Clean up only resources the
-current run owns, and pass these constraints to every subagent you delegate.
-
-A longer private temporary path can break a UI test that assumes a short
-path: fix the test's path assumption instead of reusing the shared `/tmp`
-root.
-
-### Retained failure artifacts: investigate, then clean up
-
-A failing smoke may intentionally retain a diagnostic report (for example,
-`dsh-pi-tui-smoke-failure-*/failure.json`); documented keep settings can also
-preserve a temporary work root. These artifacts are for investigation, not
-indefinite storage. The executing agent is responsible for its runs, including
-probes it delegates:
-
-1. Record the exact retained paths from the run output and use them to diagnose
-   the failure.
-2. Once the investigation is complete, whether the failure was fixed, confirmed
-   as a baseline issue or left unresolved, remove this agent's artifacts that
-   are no longer needed. Confirm owned processes have stopped before deleting
-   their resources; never delete by a broad `/tmp` prefix or glob.
-3. Preserve artifacts needed for handoff and evidence explicitly requested by
-   the operator (for example, an `--out` path or a documented evidence
-   destination). Do not remove another run's artifacts. For each handoff
-   artifact, identify its exact path, purpose and cleanup owner.
-4. In the final task report, confirm cleanup of the agent's failed-run artifacts
-   and enumerate any intentionally retained paths with their reasons.
+Clean up retained failure artifacts after investigating diagnostics (see [split-smoke-diagnostics.mjs](../../scripts/lib/split-smoke-diagnostics.mjs)).
 
 ## 3. Adding a test — the checklist
 
-1. Name the observable failure class and check existing tests and real
-   qualification for independent coverage; add nothing if no gap remains.
-2. Check that a legitimate extension or refactor does not break the proposed
-   assertions unless their exact shape is itself a durable contract.
-3. Name the production owner; put the file in that owner's directory.
-4. Name the evidence level the test really reaches.
-5. Reuse an existing narrow fixture; do not widen a fake's capabilities.
-6. Wait on an authoritative signal; justify any time window.
-7. Run the lane that owns the file and confirm it is DISCOVERED (a test that
-   does not appear in the lane's file list is not running).
+- [ ] Placed in the owning `test/<layer>/` directory.
+- [ ] Tests the public/semantic contract, not internal helper trivia.
+- [ ] Uses deterministic condition waits (no unreasoned fixed `setTimeout`).
+- [ ] Cleans up temp directories, timers, and child processes via `testLifecycle`.
+- [ ] Plain behavior title without PR/ticket prefixes.
 
 ## 4. The objective guards
 
-The objectively checkable parts of the rules above have automatable guards;
-test worthiness and assertion quality remain review judgements:
-
 | Rule | Guard | Where |
-|---|---|---|
-| 6 — Static scan scope | the ordinary static scan covers native tests at every depth, excluding infrastructure and Split | `test/tooling/static-test-scan.vitest.mjs` |
-| 5 — Deterministic async | a file outside the recorded floor cannot introduce an unreasoned fixed wait, and a floor file's wait count cannot grow | `test/tooling/new-test-policy.vitest.mjs` |
-| 1 — Ownership First (the read side) | every production file a test reads by path EXISTS: a renamed or moved production module can never leave a source lock silently pointing at a different file | `mise exec -- pnpm gate:production-reads` |
+| --- | --- | --- |
+| Static scan scope | Covers native tests at every depth, excluding infrastructure and Split | `test/tooling/static-test-scan.vitest.mjs` |
+| Deterministic async | New unreasoned fixed waits outside the recorded floor fail | `test/tooling/static-test-scan.vitest.mjs` |
+| Ownership First (read side) | Every production path read by a test must exist | `test/tooling/static-test-scan.vitest.mjs` |
+| Runner & architecture rules | Bare-`void` allowlist, layer dependency direction, root ledger | `test/architecture/**` |
 
-The remaining rules (1, 2, 3 and 4) are review judgements, and they
-stay that way on purpose: a mechanical gate for "is this test valuable"
-would either be trivially satisfiable or would force tests to be split
-into shape the gate likes. Rule 4 in particular is NOT checked by a text
-scan of the test tree: a mention in a comment is not a consumer, and an
-indirect consumer through another helper is not a text match — a gate built
-on that would be a false assurance, which is worse than no gate.
+## 5. What this document does NOT own
 
-## 5. The operator tools
-
-`mise exec -- pnpm baseline:fixed-waits` regenerates the fixed-wait floor
-the policy guard compares against.
-
-## 6. What this document does NOT own
-
-- The architecture contracts: `docs/architecture/overview.md`.
-- The release and packaging procedure: `docs/guides/releasing.md`.
-- The tmux and Tern-pane verification procedures:
-  `docs/guides/tmux-testing.md`, `docs/guides/tern-pane-testing.md`.
+- Live tmux interaction recipes → [./tmux-testing.md](./tmux-testing.md)
+- Tern pane / GUI measurement runbooks → [./tern-pane-testing.md](./tern-pane-testing.md), [./tern-gui-testing.md](./tern-gui-testing.md)
+- Release pipeline verdict & packaging gates → [./releasing.md](./releasing.md), [package.json](../../package.json)

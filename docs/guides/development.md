@@ -448,7 +448,7 @@ pack (`--distribution` is refused non-zero). No candidate pack means no
 compatibility claim, and the check is an optional, non-blocking signal — its own
 `ecosystem-compat` job, log and debug artifact are the authority. For local use:
 `mise exec -- pnpm smoke:pi2dsh -- <tgz>`; the selection method is owned by
-[dsh-compatibility.md](./dsh-compatibility.md).
+[dsh-compatibility.md](../user/dsh-compatibility.md).
 
 ## Benchmarks and profilers
 

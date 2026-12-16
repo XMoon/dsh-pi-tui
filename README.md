@@ -27,7 +27,7 @@ Agent Loop、模型、工具、持久化、权限和并发写入权威都属于 
 dsh --profile pi-tui daemon stop
 ~~~
 
-新 Client 不会自动停止或替换不兼容 Host。如已先更新，请按 [Daemon 指南](docs/guides/daemon.md) 执行受控停止/重启。跨 DSH Runtime 不是热升级，不保证跨 DSH 数据版本原地回退。
+新 Client 不会自动停止或替换不兼容 Host。如已先更新，请按 [Daemon 指南](docs/user/daemon.md) 执行受控停止/重启。跨 DSH Runtime 不是热升级，不保证跨 DSH 数据版本原地回退。
 
 ### 精确版本配对（0.6.0）
 
@@ -47,7 +47,7 @@ dsh --profile pi-tui
 
 **干净安装**：只需执行上面的 DSH 插件安装命令，不需要手动安装 `@deepseek-ai/dsh-client-store`、`zustand` 或 `immer`。Daemon Client 自身启动失败时会提供 `$DSH_HOME/logs/pi-tui-client/startup-*.log` 诊断文件位置；`daemon logs` 仅查看 Host 日志。
 
-npm `@latest` 跟随已发布的稳定线；需要精确复现 0.6.0 时请使用上述固定版本。历史配对见[兼容性指南](docs/guides/dsh-compatibility.md)。
+npm `@latest` 跟随已发布的稳定线；需要精确复现 0.6.0 时请使用上述固定版本。历史配对见[兼容性指南](docs/user/dsh-compatibility.md)。
 
 ### 使用 dsh-pi-ctl 安装与升级
 
@@ -143,9 +143,9 @@ dsh --profile pi-tui daemon uninstall # Linux / macOS；Windows 登录任务
 
 Windows 支持独立 Host、交互式 Daemon Client、管理命令、官方 Web 及本地 ACP（Named Pipe）。普通 `daemon install` 不可用；`daemon install --autostart` 注册当前普通用户登录时启动 Host 的任务，`daemon uninstall` 仅移除登录任务，不停止独立 Host。Windows 不支持 `/reload-client`，采用更新构建时请 `/exit` 后重新启动。
 
-`daemon install` 仅创建或验证可选的 Profile 用户服务定义或登录任务，**不会**自动启动、启用或迁移 Host。Linux 先 install 再显式 enable；macOS 新安装可选择 `--autostart`（登录启动及异常退出恢复）；Windows 的 `--autostart` 仅在登录时启动。已有服务定义不会被自动重写。`daemon stop` / `restart` 可能中断所有连接 Client 的进行中 Turn/Job；manager 显示运行中不代表 Host 已 Ready。详见 [Daemon 用户指南](docs/guides/daemon.md#optional-os-supervision)。
+`daemon install` 仅创建或验证可选的 Profile 用户服务定义或登录任务，**不会**自动启动、启用或迁移 Host。Linux 先 install 再显式 enable；macOS 新安装可选择 `--autostart`（登录启动及异常退出恢复）；Windows 的 `--autostart` 仅在登录时启动。已有服务定义不会被自动重写。`daemon stop` / `restart` 可能中断所有连接 Client 的进行中 Turn/Job；manager 显示运行中不代表 Host 已 Ready。详见 [Daemon 用户指南](docs/user/daemon.md#optional-os-supervision)。
 
-仅在相同 DSH Runtime 且 Host/Client 协议兼容时，更新插件后旧 Host 才可继续服务；需要采用新 Host 代码时显式执行 `daemon restart`。跨越 0.6.0 的协议边界须遵循前述先停止再升级流程。兼容的已有服务定义无需例行卸载，详见 [Daemon 指南](docs/guides/daemon.md)。
+仅在相同 DSH Runtime 且 Host/Client 协议兼容时，更新插件后旧 Host 才可继续服务；需要采用新 Host 代码时显式执行 `daemon restart`。跨越 0.6.0 的协议边界须遵循前述先停止再升级流程。兼容的已有服务定义无需例行卸载，详见 [Daemon 指南](docs/user/daemon.md)。
 
 ## 多客户端接入
 
@@ -175,17 +175,17 @@ dsh --profile pi-tui acp status
 
 确认 `acp=enabled`，然后将 `dsh --profile pi-tui acp stdio` 填入外部 ACP 客户端的 stdio command 配置；这不是交互式 TUI 命令。
 
-支持 Session 浏览、创建、恢复、历史读取、Prompt、流式响应、审批、问题、模型配置，以及会话级 System Prompt 和 MCP。每条连接最多 8 个 Session View；同一 Session 同时最多一个 ACP View，不限制 TUI View。第三方插件的启动 stdout 可能污染协议。支持范围及接入方法见 [Daemon 指南](docs/guides/daemon.md#external-acp-client-over-stdio)。
+支持 Session 浏览、创建、恢复、历史读取、Prompt、流式响应、审批、问题、模型配置，以及会话级 System Prompt 和 MCP。每条连接最多 8 个 Session View；同一 Session 同时最多一个 ACP View，不限制 TUI View。第三方插件的启动 stdout 可能污染协议。支持范围及接入方法见 [Daemon 指南](docs/user/daemon.md#external-acp-client-over-stdio)。
 
 Web 与 ACP 管理命令不会自动启动 Host。TUI 的 `/web` 和 `/acp` 设置页分别管理当前运行状态和下一次 Host 启动的 `Start automatically` 偏好；两者互不改变。
 
 ### Native Client
 
-`@xmoon76/dsh-pi-tui/native-client` 是面向第三方应用及自动化程序的类型化、无界面 ESM API。支持 Linux、macOS 和 Windows x64，要求 Node.js 24.x（≥24.9.0）及处于 [DSH 兼容窗口](docs/guides/dsh-compatibility.md#semver-window-matching) 内的已安装 DSH 运行时。
+`@xmoon76/dsh-pi-tui/native-client` 是面向第三方应用及自动化程序的类型化、无界面 ESM API。支持 Linux、macOS 和 Windows x64，要求 Node.js 24.x（≥24.9.0）及处于 [DSH 兼容窗口](docs/user/dsh-compatibility.md#semver-window-matching) 内的已安装 DSH 运行时。
 
 通过 `attachNativeClient` 连接已运行的同用户本地 Host，调用官方 Session、Workspace、Prompt、Command、Job、文件和附件能力，订阅会话状态，并按需提供审批、问题及会话级 MCP / System Prompt。不会自动启动 Host、TUI、Web 或 ACP；关闭 Client 不会停止 Host。
 
-完整 API、安装入口、身份验证与结果语义见 [Native Client 指南](docs/guides/native-client.md)。
+完整 API、安装入口、身份验证与结果语义见 [Native Client 指南](docs/user/native-client.md)。
 
 ### 终端集成
 
@@ -195,7 +195,7 @@ Web 与 ACP 管理命令不会自动启动 Host。TUI 的 `/web` 和 `/acp` 设�
 
 ## 平台说明
 
-Daemon 是 Linux、macOS 和 Windows 上的唯一运行模式；不支持的平台或无交互 TTY 启动会明确失败，不会回退到 Direct。`DSH_PI_TUI_BACKEND=direct` 已退休并在启动前报错。Windows Daemon 适用于普通用户及本地固定 NTFS Profile；交互式 TUI 需要真实终端。详细平台范围见 [Daemon 指南](docs/guides/daemon.md)。
+Daemon 是 Linux、macOS 和 Windows 上的唯一运行模式；不支持的平台或无交互 TTY 启动会明确失败，不会回退到 Direct。`DSH_PI_TUI_BACKEND=direct` 已退休并在启动前报错。Windows Daemon 适用于普通用户及本地固定 NTFS Profile；交互式 TUI 需要真实终端。详细平台范围见 [Daemon 指南](docs/user/daemon.md)。
 
 ## 设置、扩展与开发
 

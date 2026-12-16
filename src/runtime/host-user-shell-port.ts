@@ -19,7 +19,7 @@
  * unavailable/indeterminate admission).
  *
  * Full contract: docs/architecture/host-client.md (user shell section) +
- * docs/architecture/surface-behavior.md (user shell behavior).
+ * docs/architecture/surfaces.md (user shell behavior).
  * @module @xmoon76/dsh-pi-tui/runtime/host-user-shell-port
  */
 

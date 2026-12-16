@@ -1,18 +1,26 @@
 #!/usr/bin/env node
 /**
- * Guard the one owning documentation index and repository-local Markdown paths.
+ * Guard the one owning documentation index, repository-local Markdown paths,
+ * and the single loose size circuit-breaker for internal architecture/TSP docs.
  *
- * This checks discoverability and basic link existence, not product semantics,
- * external URLs, GitHub heading slugs or one-off source-path claims. Those
- * still require an author/reviewer to inspect the actual owning contract.
+ * This checks discoverability, basic link existence, and bloat prevention, not
+ * product semantics, external URLs, GitHub heading slugs or one-off source-path
+ * claims. Those still require an author/reviewer to inspect the actual owning contract.
  * @module docs-gate
  */
 
-import { existsSync, readFileSync, readdirSync } from 'node:fs'
+import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs'
 import { dirname, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
+
+/** Loose circuit-breaker (30 KiB) for internal contract docs under architecture/ and tsp/. */
+export const INTERNAL_DOC_MAX_BYTES = 30 * 1024
+
+function isSizeCappedInternalDoc(relPath) {
+  return relPath.startsWith('architecture/') || relPath.startsWith('tsp/')
+}
 
 function markdownFiles(root) {
   const docs = join(root, 'docs')
@@ -44,7 +52,7 @@ function withoutInlineCode(line) {
   return visible + line.slice(from)
 }
 
-/** Check exactly one index row per document and existing repository-local links. */
+/** Check exactly one index row per document, existing local links, and internal doc size cap. */
 export function checkDocsTree(root = ROOT) {
   const failures = []
   const files = markdownFiles(root)
@@ -65,6 +73,15 @@ export function checkDocsTree(root = ROOT) {
 
   for (const name of files) {
     const source = join(root, 'docs', name)
+    if (isSizeCappedInternalDoc(name)) {
+      const size = statSync(source).size
+      if (size > INTERNAL_DOC_MAX_BYTES) {
+        failures.push(
+          `docs/${name}: exceeds ${INTERNAL_DOC_MAX_BYTES} byte circuit-breaker (${size} bytes); trim implementation-mirror prose or move details to code/tests`,
+        )
+      }
+    }
+
     let fenced = null
     const lines = readFileSync(source, 'utf8').split(/\r?\n/u)
     for (const [index, line] of lines.entries()) {
@@ -100,6 +117,6 @@ if (process.argv[1] !== undefined && resolve(process.argv[1]) === fileURLToPath(
     for (const failure of failures) console.error('docs-gate: ' + failure)
     process.exitCode = 1
   } else {
-    console.log('docs-gate: complete indexed docset; all detected local Markdown targets exist')
+    console.log('docs-gate: complete indexed docset; all detected local Markdown targets exist; internal doc sizes within cap')
   }
 }

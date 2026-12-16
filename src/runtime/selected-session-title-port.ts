@@ -9,7 +9,7 @@
  * parked owner borrowed read-only; Remote: one official `tuiOperation`
  * reference).
  *
- * Full contract: docs/architecture/surface-session.md and host-client.md.
+ * Full contract: docs/architecture/surfaces.md and host-client.md.
  * @module @xmoon76/dsh-pi-tui/runtime/selected-session-title-port
  */
 

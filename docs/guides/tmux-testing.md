@@ -194,7 +194,7 @@ private `/tmp/tui-demo.XXXXXX/` (`.txt` plain + `.html` colored).
    Session (or its proven blank-directory borrow) — the editor must recall the
    MOST RECENT submission (newest first). Daemon recall comes from Host
    accepted history, never from a Client JSONL file; see
-   `docs/architecture/input-history.md`.
+   `docs/architecture/input-and-keys.md`.
 3. **Legacy JSONL is not imported**: old `$DSH_HOME/user-history/` JSONL files
    are retained untouched and never seed ↑/↓ or Ctrl+R; do not create or inspect
    them for current recall verification. Use an isolated profile if checking

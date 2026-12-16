@@ -95,7 +95,7 @@ export const APP_KEYBINDINGS: Record<AppKeybindingId, AppKeybindingDefinition> =
     defaultKeys: ['ctrl+c', 'ctrl+d'],
     // Key-neutral on purpose: the description shows in /keybindings and
     // must not hard-code a physical chord (a remap must not make it a
-    // lie — see the copy-convention in docs/architecture/keybindings.md).
+    // lie — see the copy-convention in docs/architecture/input-and-keys.md).
     description: 'Exit this TUI (a same-key second press confirms; a daemon Host keeps running; the editor keeps its default clear-draft and forward-delete behavior)',
     category: 'Agent',
     scope: 'global',
