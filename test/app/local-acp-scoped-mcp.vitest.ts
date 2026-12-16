@@ -30,6 +30,7 @@ import {
   mountAcpScopedMcp,
   parseAcpMcpServers,
   retireAcpScopedMcp,
+  verifyAcpScopedMcpTerminal,
   type AcpScopedMcpAgent,
   type AcpScopedMcpLease,
 } from '../../src/app/remote-process/local-acp-scoped-mcp.ts'
@@ -72,7 +73,6 @@ function createToolHost(): Context {
     section: () => () => {},
   })
   new ToolRuntime(ctx)
-  ctx.tools.setRoot(new NativeToolRegistry())
   return ctx
 }
 
@@ -88,11 +88,11 @@ class TestAgent implements AcpScopedMcpAgent {
   private maintenanceActive = false
   private readonly idleWaiters = new Set<() => void>()
 
-  constructor(root: Context, id: string, cwd: string) {
+  constructor(root: Context, id: string, cwd: string, preset: object) {
     // The official Agent implementation uses the Agent object itself as its
     // registration scope key; the official ToolService reads definitions by
     // that same object.
-    this.scope = createScope(root, this)
+    this.scope = createScope(root, this, { parent: preset })
     this.ctx = this.scope.ctx
     this.id = id
     this.session = { id, header: { cwd } }
@@ -258,15 +258,22 @@ async function waitForKernelTerminal(identity: KernelProcessIdentity, timeoutMs:
 
 function setup(t: Parameters<typeof testLifecycle>[0], options: { readonly cwd?: string } = {}): {
   readonly root: Context
+  readonly presetScope: ReturnType<typeof createScope>
   readonly agent: TestAgent
   readonly temp: ReturnType<typeof testLifecycle>
 } {
   const temp = testLifecycle(t)
   const root = createToolHost()
   const cwd = options.cwd ?? temp.tempDir('local-acp-mcp-cwd-')
-  const agent = new TestAgent(root, 'agent-a', cwd)
+  // The official rc.2 standard preset owns the selected root, not the
+  // deployment-wide ToolService. Match the real packed Host topology.
+  const preset = {}
+  const presetScope = createScope(root, preset)
+  presetScope.ctx.tools.setRoot(new NativeToolRegistry())
+  temp.defer(() => presetScope.dispose())
+  const agent = new TestAgent(root, 'agent-a', cwd, preset)
   temp.defer(() => agent.dispose())
-  return { root, agent, temp }
+  return { root, presetScope, agent, temp }
 }
 
 test('the standard ACP stdio declaration parser normalizes names and keeps environment entries as data', () => {
@@ -694,4 +701,24 @@ test('a connected scoped stdio child failure is observable and its lease retires
     assert.equal(closure?.closeConfirmed, true)
     assert.equal(closure?.cleanupError, undefined)
   }
+})
+
+test('terminal verification accepts an unloaded official root after confirmed fiber closure', { timeout: 60_000 }, async t => {
+  const { agent, presetScope, temp } = setup({ after: t.onTestFinished })
+  const proof = `${temp.tempDir('local-acp-mcp-unloaded-root-')}/proof.jsonl`
+  const lease = await mountAcpScopedMcp({
+    agent,
+    session: agent.session,
+    servers: [serverDeclaration({ proof, tag: 'b0scope' })],
+    tools: agent.ctx.tools,
+    stillCurrent: () => 'current',
+  })
+  await retireAcpScopedMcp(lease)
+  for (const server of lease.servers) {
+    assert.equal(server.handle?.closure()?.closeConfirmed, true)
+  }
+  await presetScope.dispose()
+  assert.throws(() => agent.ctx.tools.getAll(agent), (error: unknown) =>
+    (error as { readonly code?: unknown } | null)?.code === 'TOOL_REGISTRY_UNAVAILABLE')
+  await verifyAcpScopedMcpTerminal(lease)
 })

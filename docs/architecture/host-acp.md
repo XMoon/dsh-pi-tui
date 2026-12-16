@@ -1280,9 +1280,12 @@ The append is ONE ordinary (never `complete`) official section named
 `pi-tui:acp-system-prompt-append`, placed after the ordinary official sections,
 registered through the EXACT borrowed Agent's own Cordis context with
 `interpolate:false` and the official `section()` effect. The Native scoped
-append uses the SAME shared primitive, section name, order and budget, so the
-official same-name registration is the only exclusivity authority across both
-ingresses; the two entries never maintain a separate S map. Its provider contributes
+append uses the SAME shared primitive, section name, order and budget. Because
+rc.2 permits same-name section overrides, that shared primitive reserves one
+append per exact Agent across both ingresses; the Native entry keeps no separate
+S owner. The Host Agent prompt owner installs the same section's empty baseline
+on each ordinary Agent, so current empty text replaces an abandoned append on
+the next assembly after a Host restart. Its provider contributes
 ONLY while the assembly scope is that exact Agent and the registration's own
 committed View generation is current; a sibling/child scope or a retired
 generation receives nothing. Registration happens after the official

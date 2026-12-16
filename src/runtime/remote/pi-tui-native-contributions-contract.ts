@@ -58,6 +58,12 @@ export const PI_TUI_NATIVE_CONTRIBUTIONS_NAMESPACE = 'piTuiNativeContributions'
  */
 export const MAX_SCOPED_SYSTEM_PROMPT_APPEND_BYTES = 1024 * 1024
 
+/** The stable ordinary SystemPrompt section identity shared by both append ingresses. */
+export const SCOPED_SYSTEM_PROMPT_APPEND_SECTION_NAME = 'pi-tui:acp-system-prompt-append'
+
+/** The fixed ordinary placement after the official instruction sections. */
+export const SCOPED_SYSTEM_PROMPT_APPEND_SECTION_ORDER = 9950
+
 /** The S hold endpoint's stable identity. */
 export const PI_TUI_NATIVE_HOLD_SYSTEM_PROMPT_ENDPOINT =
   '@xmoon76/dsh-pi-tui#piTuiNativeContributions/holdSystemPrompt'

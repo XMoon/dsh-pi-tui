@@ -1394,8 +1394,8 @@ export function createHostAcpSessionAccess(
     registerSystemPromptAppend: (agent, session, text, stillCurrent) => {
       // The shared primitive re-proves the exact live Agent/Session
       // synchronously and registers the ONE ordinary section through the exact
-      // Agent's own Cordis scope. ACP and Native append requests therefore
-      // collide on the official same-section authority.
+      // Agent's own Cordis scope. ACP and Native append requests share the
+      // same exact-Agent reservation because rc.2 permits same-name overrides.
       return registerScopedSystemPromptAppend({
         agent: agent as unknown as ScopedContributionAgent,
         session,

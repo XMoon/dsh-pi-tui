@@ -5605,13 +5605,10 @@ test('qualifies the installed Native Client business and interaction paths', { t
 
         const { sessionId, session, workspacePath } = await createSession(scene, client, 'child')
 
-        // S2: the existing parent was created under enabled A, so its durable
-        // policy is A; the delivery-controlled writes below never rewrite an
-        // existing Agent or Session policy.
-        const parentPolicy = await scene.waitForSessionEvent(sessionId, 0,
-          event => event.type === 'subagent/model-selection-policy',
-          'new parent durable model-selection policy')
-        expect(parentPolicy.data?.allowedModels).toEqual([{ provider: 'c1-qualification', model: 'c1' }])
+        // S2: rc.2 reads the Host model-selection setting at each delegation
+        // and no longer writes per-Session durable policy events.
+        expect(durableEvents(scene, sessionId).filter(event => event.type === 'subagent/model-selection-policy'),
+          'the new parent records no legacy model-selection policy').toHaveLength(0)
         expect(durableEvents(scene, oldParent.sessionId).length,
           'the old parent durable log stays readable').toBeGreaterThan(0)
         expect(durableEvents(scene, oldParent.sessionId).filter(event => event.type === 'subagent/model-selection-policy'),
@@ -5716,22 +5713,15 @@ test('qualifies the installed Native Client business and interaction paths', { t
         assert(child.kind === 'child')
         expect(child.id).not.toBe(sessionId)
         expect(child.parentId).toBe(sessionId)
-        // The discovered child inherits the exact parent policy A before its
-        // first model step; neither existing parent was rewritten by the later
-        // global setting changes.
-        const childPolicy = await scene.waitForSessionEvent(child.id, 0,
-          event => event.type === 'subagent/model-selection-policy',
-          'child inherited model-selection policy')
-        expect(childPolicy.data?.allowedModels).toEqual([{ provider: 'c1-qualification', model: 'c1' }])
-        const childFirstStep = await scene.waitForSessionEvent(child.id, 0,
+        // The discovered child takes its first model step; no durable legacy
+        // policy event is written to the child or retroactively to either parent.
+        await scene.waitForSessionEvent(child.id, 0,
           event => event.type === 'step/start',
           'child first model step')
-        expect(seqOf(childPolicy), 'the inherited policy initializes before the first model step').toBeLessThan(seqOf(childFirstStep))
-        const parentPolicyEvents = durableEvents(scene, sessionId).filter(event => event.type === 'subagent/model-selection-policy')
-        expect(parentPolicyEvents).toHaveLength(1)
-        expect(parentPolicyEvents[0]?.data?.allowedModels).toEqual([{ provider: 'c1-qualification', model: 'c1' }])
-        expect(durableEvents(scene, oldParent.sessionId).filter(event => event.type === 'subagent/model-selection-policy'),
-          'the old parent gained no policy from the later writes').toHaveLength(0)
+        for (const id of [child.id, sessionId, oldParent.sessionId]) {
+          expect(durableEvents(scene, id).filter(event => event.type === 'subagent/model-selection-policy'),
+            `Session ${id} records no legacy model-selection policy`).toHaveLength(0)
+        }
         const call = await scene.waitForSessionEvent(sessionId, 0,
           event => event.type === 'tool/call' && event.data?.name === 'subagent',
           'subagent tool/call')

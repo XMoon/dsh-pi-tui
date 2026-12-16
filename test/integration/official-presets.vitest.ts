@@ -47,7 +47,6 @@ test('the TUI overlay supplies preset-required Host services', () => {
   // `authorization` is NOT here: the 0.2.1-rc.1 base owns that row, and the overlay
   // only keeps its explicit `tui-app` inject (see runtime-hardening-profile.vitest.mjs).
   for (const [id, packageName] of [
-    ['agent-preset-registry', '@deepseek-ai/dsh-agent-preset-registry'],
     ['subagent-model-selection-settings', '@deepseek-ai/dsh-tool-subagent/model-selection-settings'],
     ['cordis-host-runner', '@deepseek-ai/dsh-cordis-host-runner'],
     ['workspace', '@deepseek-ai/dsh-workspace'],
@@ -55,6 +54,13 @@ test('the TUI overlay supplies preset-required Host services', () => {
     assert.match(patch, new RegExp(`^    - id: ${id}\\n      name: '${packageName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}'$`, 'mu'),
       `${id} must be present on the host overlay`)
   }
+  // rc.2's base profile already owns the registry package row (disabled);
+  // inserting another row duplicates its stable id. The host overlay only
+  // enables the base-owned row and sets the deployment default in place.
+  assert.match(patch, /^- id: agent-preset-registry\n  disabled: false\n  config:\n    default: standard$/mu,
+    'agent-preset-registry must be enabled with the deployment default on the host overlay')
+  assert.doesNotMatch(patch, /^    - id: agent-preset-registry$/mu,
+    'agent-preset-registry must not be re-inserted over the rc.2 base row')
 })
 
 test('the retired path-root preset model is gone from the composition and the package manifest', () => {

@@ -652,8 +652,11 @@ private `piTuiNativeContributions` facade forward to that ONE instance, so an
 exact Agent's MCP set is exclusive across ACP and Native in pending, active,
 retiring and unconfirmed-cleanup states, while the two ingresses may hold
 different kinds of contribution concurrently. The SystemPrompt append is the ONE
-ordinary official same-name section; the Native entry does not keep a second S
-map. The two Native hold methods are optional private stream invocations in the
+ordinary official same-name section whose shared primitive reserves one append
+per exact Agent across both ingresses; the Native entry keeps no separate S
+owner. The Host Agent prompt owner installs the section's empty baseline on each
+ordinary Agent so a detached append no longer present after a Host restart is
+replaced by the empty value on the next assembly. The two Native hold methods are optional private stream invocations in the
 same ONE Typert contribution. A Native handle's explicit close only guarantees
 its local settlement; the exact Host MCP retirement terminal, its later real
 re-check and Host-stop settlement belong to the entry owner, never to a Client

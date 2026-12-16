@@ -38,6 +38,10 @@ import {
   type TuiPromptLiveStates,
 } from '../../agent/prompt-sections.ts'
 import { installTuiPromptTurnLatch } from '../../agent/turn-policy.ts'
+import {
+  SCOPED_SYSTEM_PROMPT_APPEND_SECTION_NAME,
+  SCOPED_SYSTEM_PROMPT_APPEND_SECTION_ORDER,
+} from '../../../runtime/remote/pi-tui-native-contributions-contract.ts'
 import type { Diag } from '../../../runtime/process/diagnostics.ts'
 
 /** The structural Agent facts this installer consumes (no Host package import). */
@@ -134,7 +138,18 @@ export function installHostAgentPrompt(
   // The latch disposes BEFORE the sections so a late `turn/end` can never
   // evaluate a section that is already unwinding.
   const sectionDisposers = installTuiPromptSections({ systemPrompt, turn: latch, live })
-  return [() => { latch.dispose() }, ...sectionDisposers]
+  // rc.2 section admissions are process-local, so an append disposed before
+  // the previous Host stopped would otherwise remain in resumed history. The
+  // ordinary Agent carries the empty default value for the shared append
+  // section; any ingress append registers later and wins until it retires,
+  // when this empty registration takes over at the next assembly (including
+  // after a cold resume).
+  const baselineAppendDisposer = systemPrompt.section({
+    name: SCOPED_SYSTEM_PROMPT_APPEND_SECTION_NAME,
+    order: SCOPED_SYSTEM_PROMPT_APPEND_SECTION_ORDER,
+    text: '',
+  })
+  return [() => { latch.dispose() }, ...sectionDisposers, baselineAppendDisposer]
 }
 
 /**

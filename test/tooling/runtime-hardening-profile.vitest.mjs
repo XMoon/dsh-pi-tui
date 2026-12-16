@@ -16,6 +16,7 @@ function insertedRows(pathOrUrl) {
   return inserted.filter(row => typeof row.id === 'string')
 }
 
+const overlayDocument = parse(readFileSync(join(REPO_ROOT, 'cordis.patch.yml'), 'utf8')) ?? []
 const overlay = insertedRows(join(REPO_ROOT, 'cordis.patch.yml'))
 const base = insertedRows(BASE_PATCH_PATH)
 const manifest = JSON.parse(readFileSync(join(REPO_ROOT, 'package.json'), 'utf8'))
@@ -58,11 +59,18 @@ test('the base keeps the shipped web defaults and the overlay adds no web provid
   }
 })
 
-test('the preset registry row stays the deployment default on the host plane', () => {
-  const registry = overlay.find(row => row.id === 'agent-preset-registry')
-  assert.ok(registry, 'the composition must keep the agent-preset-registry row')
-  assert.equal(registry.name, '@deepseek-ai/dsh-agent-preset-registry')
-  assert.equal((registry.config ?? {}).default, 'standard',
+test('the base owns the disabled preset registry row and the overlay enables the deployment default on the host plane', () => {
+  const baseRegistry = base.find(row => row.id === 'agent-preset-registry')
+  assert.ok(baseRegistry, 'the base must declare the agent-preset-registry row')
+  assert.equal(baseRegistry.name, '@deepseek-ai/dsh-agent-preset-registry')
+  assert.equal(baseRegistry.disabled, true, 'the rc.2 base ships the agent-preset-registry row disabled')
+  assert.equal(overlay.some(row => row.id === 'agent-preset-registry'), false,
+    'the overlay must not insert a second registry row over the base-owned row')
+  const overrides = overlayDocument.filter(entry => entry?.insert === undefined && entry?.id === 'agent-preset-registry')
+  assert.equal(overrides.length, 1, 'the overlay must declare exactly one top-level agent-preset-registry override')
+  assert.equal(overrides[0].name, undefined, 'the in-place override must not re-declare the package')
+  assert.equal(overrides[0].disabled, false, 'the overlay enables the base-owned registry row')
+  assert.equal((overrides[0].config ?? {}).default, 'standard',
     'the deployment default must stay standard unless a deliberate change says otherwise')
 })
 

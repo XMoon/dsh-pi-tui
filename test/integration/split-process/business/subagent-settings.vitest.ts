@@ -1,11 +1,12 @@
 /**
- * Split-process business anchor: Subagent settings partial namespace commit,
- * higher-layer home-patch refusal on Selection, stale-revision refusal on a
- * competing Client, and official staged Reset to inherited on Limits.
+ * Split-process business anchor: Subagent settings independent namespace
+ * commits (Limits into the profile USER patch, home-overridden Selection into
+ * the home patch), stale-revision refusal on a competing Client, and official
+ * staged Reset to inherited on Limits.
  *
  * Evidence is the real Settings → Agent → Subagent settings surface over two
  * authenticated PTY Clients, the isolated DSH_HOME overlay, and the profile
- * USER `cordis.patch.yml` sink.
+ * USER/home `cordis.patch.yml` sinks.
  */
 
 import { createHash } from 'node:crypto'
@@ -45,6 +46,13 @@ function clientDirectories(scene: SplitProcessScene, label: string): { cwd: stri
 
 function profileUserConfig(profileDir: string, namespace: string): Record<string, any> | undefined {
   const patchPath = join(profileDir, 'cordis.patch.yml')
+  if (!existsSync(patchPath)) return undefined
+  const rows = parseYaml(readFileSync(patchPath, 'utf8'))
+  if (!Array.isArray(rows)) return undefined
+  return rows.filter(row => row?.id === namespace && row.config !== undefined).at(-1)?.config as Record<string, any> | undefined
+}
+
+function patchFileConfig(patchPath: string, namespace: string): Record<string, any> | undefined {
   if (!existsSync(patchPath)) return undefined
   const rows = parseYaml(readFileSync(patchPath, 'utf8'))
   if (!Array.isArray(rows)) return undefined
@@ -188,7 +196,7 @@ async function assertSameHost(
   }
 }
 
-test('commits writable subagent limits without overriding a higher-layer selection or a stale Client', async () => {
+test('commits writable subagent limits and home-overridden selection while refusing a stale Client', async () => {
   const scene = await createSplitProcessScene()
   let testError: unknown
   const uiClients: SplitProcessClient[] = []
@@ -256,29 +264,23 @@ test('commits writable subagent limits without overriding a higher-layer selecti
     expect(profileUserConfig(scene.installation.profileDir, SELECTION_NS)).toBeUndefined()
     expect(sha256File(homePatch)).toBe(homePatchHashBefore)
 
-    // ── 2. Client B saves once: Limits commits, Selection refused by overlay ─
+    // ── 2. Client B saves once: Limits commits to profile USER, Selection
+    //       rewrites the existing home-patch override (official ConfigEditor
+    //       rc.2 behavior for a home-overridden entry).
     await clientB.type('s')
-    const bAfterSave = await waitForFrame(
+    await waitForFrame(
       clientB,
-      frame => /Limits: Saved[\s\S]*Selection: Could not confirm save/u.test(frame),
-      'subagent B partial namespace settlement',
+      frame => /Limits: Saved[\s\S]*Selection: Saved/u.test(frame),
+      'subagent B independent namespace settlement',
     )
     expect(profileUserConfig(scene.installation.profileDir, LIMITS_NS)).toEqual({ maxDepth: bDepth })
     expect(profileUserConfig(scene.installation.profileDir, SELECTION_NS)).toBeUndefined()
-    expect(sha256File(homePatch)).toBe(homePatchHashBefore)
-
-    // Verify the exact higher-layer refusal inside the Detail region only.
-    const bLines = bAfterSave.split('\n')
-    const statusIndex = bLines.findIndex(line => line.includes('Selection: Could not confirm save'))
-    expect(statusIndex).toBeGreaterThanOrEqual(0)
-    const statusColumn = bLines[statusIndex]!.indexOf('Selection:')
-    expect(statusColumn).toBeGreaterThanOrEqual(0)
-    const refusalRegion = bLines
-      .slice(statusIndex, Math.min(bLines.length, statusIndex + 8))
-      .map(line => line.slice(statusColumn).trimEnd())
-      .join(' ')
-      .replace(/\s+/gu, ' ')
-    expect(refusalRegion).toContain('is overridden by a home patch or command-line overlay')
+    expect(sha256File(homePatch)).not.toBe(homePatchHashBefore)
+    expect(patchFileConfig(homePatch, SELECTION_NS)).toEqual({
+      enabled: true,
+      allowedModels: [SAVED_ROUTE],
+    })
+    const homePatchAfterB = sha256File(homePatch)
 
     // ── 3. Stale Client A cannot overwrite B's committed Limits ─────────────
     const aStagedBefore = await waitForFrame(
@@ -306,24 +308,16 @@ test('commits writable subagent limits without overriding a higher-layer selecti
     expect(aAfterStale).not.toMatch(/Limits:\s+Saved/u)
     expect(profileUserConfig(scene.installation.profileDir, LIMITS_NS)?.maxDepth).toBe(bDepth)
     expect(profileUserConfig(scene.installation.profileDir, SELECTION_NS)).toBeUndefined()
-    expect(sha256File(homePatch)).toBe(homePatchHashBefore)
+    expect(sha256File(homePatch)).toBe(homePatchAfterB)
 
     // ── 4. Fresh re-entry on B: staged Reset to inherited on writable Limits ─
-    // Leave B's unconfirmed Selection draft cleanly back to Agent Rows, then
-    // freshly re-enter Subagent settings to verify Limits=bDepth and reset it.
     await clientB.press('Escape')
-    await waitForFrame(
-      clientB,
-      frame => /Discard(?: and leave)? \[D\]|Leave anyway \[D\]/u.test(frame),
-      'subagent B discard unconfirmed selection draft',
-    )
-    await clientB.type('d')
     await waitForFrame(clientB, frame => frame.includes('Settings · Agent · Rows'), 'subagent B retired to Agent rows')
     await selectDownUntil(clientB, frame => /^.*> Subagent settings\b/mu.test(frame), 'subagent B re-entry row')
     await clientB.press('Enter')
     const freshBFrame = await waitForFrame(
       clientB,
-      frame => new RegExp(`Settings · Agent · Subagent settings[\\s\\S]*> Maximum depth\\s+${String(bDepth)}\\b[\\s\\S]*Enabled\\s+Off\\b`, 'u').test(frame),
+      frame => new RegExp(`Settings · Agent · Subagent settings[\\s\\S]*> Maximum depth\\s+${String(bDepth)}\\b[\\s\\S]*Enabled\\s+On\\b`, 'u').test(frame),
       'subagent B fresh re-entry readback',
     )
     expect(freshBFrame).toContain('Model selection')
@@ -375,7 +369,7 @@ test('commits writable subagent limits without overriding a higher-layer selecti
     )
     expect(siblingUserAfter).toEqual(siblingUserBefore)
     expect(profileUserConfig(scene.installation.profileDir, SELECTION_NS)).toBeUndefined()
-    expect(sha256File(homePatch)).toBe(homePatchHashBefore)
+    expect(sha256File(homePatch)).toBe(homePatchAfterB)
 
     // ── 5. Graceful exit, Host identity intact, zero Sessions created ───────
     await assertSameHost(scene, host, hostFacts, 'after all subagent settings writes')

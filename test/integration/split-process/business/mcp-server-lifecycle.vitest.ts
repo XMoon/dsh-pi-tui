@@ -268,7 +268,7 @@ test('the one host MCP manager governs real stdio and streamable HTTP servers th
     await client.press('p')
     const credentialFrame = await waitForScreenPattern(client,
       /Probe (refused|unavailable|failed)/u, 'the credential probe refusal')
-    expect(credentialFrame, 'the missing credential was not reported as missing').toContain('is not configured')
+    expect(credentialFrame, 'the missing credential was not reported as missing').toMatch(/is\s+not\s+configured/u)
     expect(credentialFrame, 'the credential refusal leaked a resolved secret')
       .not.toMatch(/(?:sk-[A-Za-z0-9]|Bearer\s|authorization:\s)/iu)
     expect(credentialFrame, 'a credential refusal must not be reported as a pass').not.toContain('Probe passed')

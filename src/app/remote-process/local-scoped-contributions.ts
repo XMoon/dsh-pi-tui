@@ -5,9 +5,8 @@
  *
  * - the S primitive: one ordinary scoped SystemPrompt section registered in the
  *   exact Agent's own Cordis scope through the official `systemPrompt.section()`
- *   effect. There is no S map — the official same-name section registration is
- *   the only exclusivity authority, so ACP and Native append requests conflict
- *   exactly as the official renderer does;
+ *   effect. rc.2 permits same-name section overrides, so this shared primitive
+ *   reserves the one append per exact Agent across ACP and Native;
  * - the M owner: at most ONE exact Agent-scoped MCP reservation across every
  *   ingress (ACP View, Native hold). The reservation is synchronous, owns the
  *   mount task, the exact official lease, the retirement intent and the real
@@ -40,21 +39,18 @@ import type { Diag } from '../../runtime/process/diagnostics.ts'
 import { observeSettled } from '../../runtime/process/tasks.ts'
 import {
   MAX_SCOPED_SYSTEM_PROMPT_APPEND_BYTES,
+  SCOPED_SYSTEM_PROMPT_APPEND_SECTION_NAME,
+  SCOPED_SYSTEM_PROMPT_APPEND_SECTION_ORDER,
 } from '../../runtime/remote/pi-tui-native-contributions-contract.ts'
 
-export { MAX_SCOPED_SYSTEM_PROMPT_APPEND_BYTES }
+export {
+  MAX_SCOPED_SYSTEM_PROMPT_APPEND_BYTES,
+  SCOPED_SYSTEM_PROMPT_APPEND_SECTION_NAME,
+  SCOPED_SYSTEM_PROMPT_APPEND_SECTION_ORDER,
+}
 
 /** The root Cordis service key the Host entry provides once. */
 export const PI_TUI_SCOPED_CONTRIBUTIONS_OWNER = 'piTuiScopedContributionsOwner'
-
-/**
- * The stable ordinary SystemPrompt section identity shared by every scoped
- * append ingress. The ACP View keeps its historic public constant names.
- */
-export const SCOPED_SYSTEM_PROMPT_APPEND_SECTION_NAME = 'pi-tui:acp-system-prompt-append'
-
-/** The fixed ordinary placement after the official instruction sections. */
-export const SCOPED_SYSTEM_PROMPT_APPEND_SECTION_ORDER = 9950
 
 /** The exact live Agent facts this owner is allowed to consume. */
 export interface ScopedContributionAgent {
@@ -184,10 +180,14 @@ function mcpFailureCode(error: unknown): string {
   return error instanceof ScopedMcpError ? error.code : 'CLEANUP_UNCONFIRMED'
 }
 
+// The official rc.2 section registry allows same-name overrides. Retain the
+// preexisting cross-ingress exclusivity without keeping disposed Agents alive.
+const activePromptAppends = new WeakSet<object>()
+
 /**
  * Register one ordinary scoped SystemPrompt section in the exact live Agent's
- * own Cordis scope. This is the ONE S primitive both ingresses use; it needs no
- * owner map, no subscription and no MCP record.
+ * own Cordis scope. Both ingresses share this reservation; the official effect
+ * still owns the section lifetime.
  */
 export function registerScopedSystemPromptAppend(input: {
   readonly agent: ScopedContributionAgent
@@ -204,19 +204,34 @@ export function registerScopedSystemPromptAppend(input: {
   if (service === undefined) {
     throw new ScopedSystemPromptAppendError('unavailable', 'the exact Agent cannot resolve the official scoped systemPrompt service')
   }
+  if (activePromptAppends.has(agent)) {
+    throw new ScopedSystemPromptAppendError('registration-failed', 'the exact Agent already owns a scoped systemPrompt append')
+  }
+  activePromptAppends.add(agent)
   try {
-    return {
-      dispose: service.section({
-        name: SCOPED_SYSTEM_PROMPT_APPEND_SECTION_NAME,
-        order: SCOPED_SYSTEM_PROMPT_APPEND_SECTION_ORDER,
-        interpolate: false,
-        // Only the exact Agent's own assembly consumes the append; a
-        // sibling/child scope or a retired generation receives nothing.
-        text: assembly => assembly?.scope === agent && stillCurrent() ? text : '',
-      }),
-    }
+    const dispose = service.section({
+      name: SCOPED_SYSTEM_PROMPT_APPEND_SECTION_NAME,
+      order: SCOPED_SYSTEM_PROMPT_APPEND_SECTION_ORDER,
+      interpolate: false,
+      // Only the exact Agent's own assembly consumes the append; a
+      // sibling/child scope or a retired generation receives nothing.
+      text: assembly => assembly?.scope === agent && stillCurrent() ? text : '',
+    })
+    let disposed = false
+    return { dispose: () => {
+      if (disposed) return
+      disposed = true
+      // The official scoped layer runs its undo BEFORE the change notification,
+      // so a throwing notification still leaves the reservation cleared.
+      try {
+        dispose()
+      } finally {
+        activePromptAppends.delete(agent)
+      }
+    } }
   } catch {
     // The official effect has already rolled back: no live section remains.
+    activePromptAppends.delete(agent)
     throw new ScopedSystemPromptAppendError('registration-failed', 'the official scoped systemPrompt section could not be registered')
   }
 }

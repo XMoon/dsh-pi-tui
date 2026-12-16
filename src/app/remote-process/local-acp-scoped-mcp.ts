@@ -21,6 +21,7 @@ import { realpathSync } from 'node:fs'
 import { validateHeaderName, validateHeaderValue } from 'node:http'
 import { isAbsolute } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
+import { scopeParentOf } from '@deepseek-ai/dsh-scope'
 import type * as McpClientModule from '@deepseek-ai/dsh-mcp-client'
 import type { McpClientHost, McpConnectionStatusHandle, McpServerInstance, McpCloseResult } from '@deepseek-ai/dsh-mcp-client'
 
@@ -98,10 +99,9 @@ export interface AcpScopedMcpToolDefinition {
 }
 
 /**
- * The official ToolService readback boundary. `getAll(agent)` is the
- * exact Agent view (global + Agent-local shadowing); the argument-less call is
- * the global view, so a restricted-away global name still counts as a
- * conflict.
+ * The official ToolService readback boundary. `getAll(agent)` is the exact
+ * Agent view; reading `scopeParentOf(agent)` covers inherited names restricted
+ * away from this Agent so they still count as conflicts.
  */
 export interface AcpScopedMcpToolAuthority {
   getAll(scope: object): readonly AcpScopedMcpToolDefinition[]
@@ -140,7 +140,10 @@ const mcpHosts = new WeakMap<Context, McpClientHost>()
 function mcpHostFor(ctx: Context, mcp: typeof McpClientModule): McpClientHost {
   let host = mcpHosts.get(ctx)
   if (host === undefined) {
-    host = new mcp.McpClientHost(ctx)
+    // The Host already provides `mcpClientHost` through the official
+    // McpServerManager; isolate this Agent-scoped host so its servers mount
+    // below the exact Agent scope without colliding with that root service.
+    host = new mcp.McpClientHost(ctx.isolate('mcpClientHost'))
     mcpHosts.set(ctx, host)
   }
   return host
@@ -460,7 +463,10 @@ export async function mountAcpScopedMcp(input: {
         if (stillCurrent() !== 'current') throw staleLease()
         const host = mcpHostFor(agent.ctx, mcp)
         const beforeAgent = definitionsOf(tools, agent)
-        const beforeGlobalNames = new Set(definitionsOf(tools).keys())
+        // rc.2 selects native tool roots in the preset's standing scope,
+        // not on the Host root. Read the enclosing scope to include names
+        // restricted away from this Agent without selecting another root.
+        const beforeInheritedNames = new Set(definitionsOf(tools, scopeParentOf(agent)).keys())
         const previousNames = new Set(beforeAgent.keys())
         for (const declaration of declarations) {
           if (signal.aborted || requestAborted()) throw staleLease()
@@ -531,7 +537,7 @@ export async function mountAcpScopedMcp(input: {
             throw startFailed()
           }
           for (const name of changed) {
-            if (beforeGlobalNames.has(name) || beforeAgent.has(name) || observedToolNames.includes(name)) {
+            if (beforeInheritedNames.has(name) || beforeAgent.has(name) || observedToolNames.includes(name)) {
               throw new AcpScopedMcpError('NAME_CONFLICT', 'an MCP tool name collides with an existing visible tool')
             }
           }
@@ -683,7 +689,17 @@ function verifyToolAbsence(
   expectedNames: ReadonlySet<string>,
 ): void {
   if (tools === undefined || expectedNames.size === 0) return
-  const visible = definitionsOf(tools, lease.agent)
+  let visible: Map<string, AcpScopedMcpToolDefinition>
+  try {
+    visible = definitionsOf(tools, lease.agent)
+  } catch (error) {
+    // rc.2 keeps an unloaded root selection as `TOOL_REGISTRY_UNAVAILABLE`
+    // rather than falling back to another root. After Host shutdown the root
+    // is unloaded; with every server closure already confirmed, no tool can be
+    // selected for this Agent and absence is proven by that official state.
+    if ((error as { readonly code?: unknown } | null)?.code === 'TOOL_REGISTRY_UNAVAILABLE') return
+    throw error
+  }
   for (const name of expectedNames) {
     if (visible.has(name)) throw cleanupUnconfirmed(lease)
   }
