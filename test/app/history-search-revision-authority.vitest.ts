@@ -4,22 +4,21 @@
  * The REAL official `@deepseek-ai/dsh-session-persistence-jsonl` plugin is
  * mounted through a real Cordis Loader in a controlled Host Context, so the
  * classifier proves the ACTUAL service registration, provider entry, effective
- * config, package resolution and published package bytes. Negatives are
- * separate controlled contexts: a non-official provider, an unsupported app
- * pin, a relative root and a same-name package with altered bytes.
+ * config, package resolution and same-version official package identity.
+ * Negatives are separate controlled contexts: a non-official provider, a
+ * mismatched app version and a relative root.
  *
  * PRODUCTION PREREQUISITES REPRODUCED
- * - the official installed rc.2 JSONL persistence package and its official
- *   persistence/session/format seam packages (real published bytes)
+ * - the official installed JSONL persistence package and its official
+ *   persistence/session/format seam packages
  * - a real Cordis Loader entry, activation fiber and service registration
  * - the official `PluginPackages` lookup over the real Loader base URL
  *
  * TEST STAND-INS
  * - the app anchor manifest is a test-owned file with the official name and
- *   version; only its name/version/anchoring path participate (its bytes are
- *   not a published discriminator)
+ *   version
  * - the profile directory and persistence root are disposable test directories
- * - fake provider packages are deliberately non-official negatives
+ * - the wrong-owner provider is a deliberately non-official negative
  *
  * DELIBERATELY ABSENT
  * - no OS process restart (this is an in-process composition; the packed smoke
@@ -37,6 +36,7 @@ import { Context, symbols } from '@deepseek-ai/cordis'
 import Loader from '@deepseek-ai/cordis-plugin-loader'
 import { SESSION_FORMAT_VERSION, SessionId } from '@deepseek-ai/dsh-session'
 import { PluginPackages } from '@deepseek-ai/dsh-app-boot'
+import compatMatrix from '../../src/dsh-compat-matrix.json' with { type: 'json' }
 import {
   captureHistoryRevisionAuthority,
   sourceProofBasis,
@@ -129,7 +129,7 @@ async function mountAuthorityFixture(
   options: {
     readonly root: string
     readonly anchorVersion?: string
-    readonly provider: 'real' | 'fake' | 'wrong-owner'
+    readonly provider: 'real' | 'wrong-owner'
     readonly configRoot?: string
   },
 ): Promise<AuthorityFixture> {
@@ -138,7 +138,7 @@ async function mountAuthorityFixture(
   mkdirSync(anchorDir, { recursive: true, mode: 0o700 })
   writeFileSync(join(anchorDir, 'package.json'), JSON.stringify({
     name: '@deepseek-ai/dsh',
-    version: options.anchorVersion ?? '0.3.0-rc.2',
+    version: options.anchorVersion ?? compatMatrix.current.upgradeDsh,
   }), { mode: 0o600 })
   // Resolve the official seam packages exactly like the real installed app
   // anchor does, without installing a second copy.
@@ -146,7 +146,6 @@ async function mountAuthorityFixture(
   const profileDir = join(workRoot, 'profile')
   mkdirSync(profileDir, { recursive: true, mode: 0o700 })
 
-  let baseRoot = WORKSPACE_ROOT
   let entryName = PROVIDER_PACKAGE
   if (options.provider === 'wrong-owner') {
     const providerDir = join(workRoot, 'wrong-owner')
@@ -160,39 +159,12 @@ async function mountAuthorityFixture(
     ].join('\n'), { mode: 0o600 })
     entryName = pathToFileURL(modulePath).href
   }
-  if (options.provider === 'fake') {
-    const fakeRoot = join(workRoot, 'fake-root')
-    const packageDir = join(fakeRoot, 'node_modules', '@deepseek-ai', 'dsh-session-persistence-jsonl')
-    mkdirSync(packageDir, { recursive: true, mode: 0o700 })
-    mkdirSync(join(fakeRoot, 'node_modules', '@deepseek-ai'), { recursive: true, mode: 0o700 })
-    symlinkSync(
-      join(WORKSPACE_ROOT, 'node_modules', '@deepseek-ai', 'schemastery'),
-      join(fakeRoot, 'node_modules', '@deepseek-ai', 'schemastery'),
-      'dir',
-    )
-    writeFileSync(join(packageDir, 'package.json'), JSON.stringify({
-      name: PROVIDER_PACKAGE,
-      version: '0.3.0-rc.2',
-      type: 'module',
-      exports: { '.': './index.mjs' },
-    }), { mode: 0o600 })
-    writeFileSync(join(packageDir, 'index.mjs'), [
-      'import z from "@deepseek-ai/schemastery"',
-      'export const name = "fake-session-persistence-jsonl"',
-      'export const Config = z.object({ root: z.string(), compression: z.union([z.const("zstd"), z.const("none")]).default("zstd") })',
-      'export function apply(ctx) {',
-      '  ctx.provide("sessionPersistence", { identity: Symbol("fake-session-persistence"), async stat() { return undefined }, async list() { return [] }, async open() { throw new Error("unused") } })',
-      '}',
-    ].join('\n'), { mode: 0o600 })
-    writeFileSync(join(fakeRoot, 'package.json'), JSON.stringify({ name: 'fake-root', private: true }), { mode: 0o600 })
-    baseRoot = fakeRoot
-  }
 
   const ctx = new Context()
   let disposal: Promise<void> | undefined
   const dispose = () => disposal ??= ctx.fiber.dispose()
   life.defer(dispose)
-  await ctx.plugin(Loader, { baseUrl: pathToFileURL(join(baseRoot, 'package.json')).href })
+  await ctx.plugin(Loader, { baseUrl: pathToFileURL(join(WORKSPACE_ROOT, 'package.json')).href })
   await ctx.plugin(PluginPackages)
   ctx.provide('profileContext', {
     name: 'history-q-fixture',
@@ -230,18 +202,18 @@ async function capture(fixture: AuthorityFixture): Promise<HistoryRevisionAuthor
   )
 }
 
-test('an unsupported app pin, a relative root and a non-official provider are not qualified', async (t) => {
+test('a mismatched app version, a relative root and a non-official provider are not qualified', async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
 
-  const unsupportedPin = await mountAuthorityFixture(life, {
+  const mismatchedVersion = await mountAuthorityFixture(life, {
     root: life.tempDir('dsh-history-q-pin-root-'),
     anchorVersion: '0.2.2-rc.2',
     provider: 'real',
   })
   try {
-    assert.equal(await capture(unsupportedPin), undefined)
+    assert.equal(await capture(mismatchedVersion), undefined)
   } finally {
-    await unsupportedPin.dispose()
+    await mismatchedVersion.dispose()
   }
 
   const relativeRoot = await mountAuthorityFixture(life, {
@@ -265,21 +237,6 @@ test('an unsupported app pin, a relative root and a non-official provider are no
     await wrongOwner.dispose()
   }
 })
-
-test('a same-name provider whose published bytes differ is not qualified', async (t) => {
-  const life = testLifecycle({ after: t.onTestFinished })
-  const fixture = await mountAuthorityFixture(life, {
-    root: life.tempDir('dsh-history-q-fake-root-'),
-    provider: 'fake',
-  })
-  try {
-    const captured = await capture(fixture)
-    assert.equal(captured, undefined, 'the package discriminator must reject an unverified same-name package')
-  } finally {
-    await fixture.dispose()
-  }
-})
-
 
 test('a fresh search service reuses the official durable proof, but a live provider restart requires replay', async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })

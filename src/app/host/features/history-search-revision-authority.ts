@@ -1,22 +1,22 @@
 /**
- * Runtime qualification for the pinned official JSONL persistence backend.
+ * Runtime qualification for the official JSONL persistence backend.
  *
  * The Host accepted-input history index may compare a persisted source revision
  * across Host restarts ONLY while the exact official persistence binding, its
  * actual Loader provider entry, its effective root/compression config and the
- * installed official package identity are proven to be the pinned release.
- * Every other runtime is simply unqualified and the history index keeps its
- * ordinary official replay path.
+ * installed official package identities all belong to the same release. Every
+ * other runtime is simply unqualified and the history index keeps its ordinary
+ * official replay path.
  *
  * Authority is captured at most once per full pass (or one independent point
  * replay) and is a short-lived pass object, never a service or a durable store.
  * It answers one question only: does this actual persistence binding and this
- * actual snapshot metadata allow the pinned durable-revision comparison? It
+ * actual snapshot metadata allow the same-version durable-revision comparison? It
  * does not decide whether a projection is complete, whether the index is ready
  * or whether Session files may be read.
  *
  * The upstream public revision API remains instance-scoped; this module is the
- * narrow, release-qualified exception the repository accepts for derived
+ * narrow, runtime-qualified exception the repository accepts for derived
  * metadata.
  *
  * @module @xmoon76/dsh-pi-tui/app/host/features/history-search-revision-authority
@@ -42,29 +42,6 @@ const PROVIDER_PACKAGE = '@deepseek-ai/dsh-session-persistence-jsonl'
 const SEAM_PACKAGE = '@deepseek-ai/dsh-session-persistence'
 const SESSION_PACKAGE = '@deepseek-ai/dsh-session'
 const SESSION_FORMAT_PACKAGE = '@deepseek-ai/dsh-session-format'
-
-/** The only official app versions whose published JSONL package bytes are pinned. */
-const SUPPORTED_DSH_VERSIONS = ['0.3.0-rc.2'] as const
-
-/**
- * Published package discriminator of the official provider and seam entry
- * files. The entry bytes are identical across the supported pins; the manifest
- * bytes differ per pin and live in the table below. These are bounded
- * identity checks of four installed files, not a cryptographic attestation of
- * a transitive dependency graph.
- */
-const PROVIDER_ENTRY_DIGEST = '062bedf05da1c2963f1549e2dcdff875cee774e92aeef1493078df1309a3ff05'
-const SEAM_ENTRY_DIGEST = 'cc0b6d3a224133af611b428d5a49020e300f86c3b4ba28037aeb219029bde3eb'
-
-const PUBLISHED_PACKAGE_DIGESTS: Readonly<Record<string, {
-  readonly providerManifest: string
-  readonly seamManifest: string
-}>> = {
-  '0.3.0-rc.2': {
-    providerManifest: '643656ff164c23463c5472160084e15e5298862f21800cfbf841a91084ee8d61',
-    seamManifest: '6b805528e57a47bba7a9a57d6fa888cab9ce12bd46df505a04d4f0c65acced05',
-  },
-}
 
 /** One captured pass-scoped authority; never stored as service state. */
 export interface HistoryRevisionAuthority {
@@ -146,7 +123,7 @@ interface JsonlConfigLike {
  *
  * `Entry.fiber` stores the PromiseLike wrapper returned by
  * `registry.plugin()`; that wrapper inherits from the real fiber
- * (`Object.create(fiber)` in the pinned Cordis release). The provider fiber's
+ * (`Object.create(fiber)` in the declared Cordis release). The provider fiber's
  * own ancestry names the real activation fiber, so the two are compared by
  * object reference and a raw (non-wrapper) assignment is accepted as-is.
  */
@@ -326,8 +303,9 @@ async function capture(
   if (!isDirectoryStat(await stat(canonicalRoot))) return undefined
   signal.throwIfAborted()
 
-  // 4. The app anchor must be the pinned official `@deepseek-ai/dsh` release
-  // and the profile directory is the canonical one the index uses.
+  // 4. The app anchor must be the official `@deepseek-ai/dsh` manifest with a
+  // non-empty version, and the profile directory is the canonical one the
+  // index uses.
   const resolvedProfileContext = ctx.reflect.get('profileContext') as ProfileContextLike | undefined
   if (resolvedProfileContext === undefined
     || typeof resolvedProfileContext.dir !== 'string'
@@ -344,11 +322,7 @@ async function capture(
   const appManifest = readJsonObject(appManifestBytes)
   if (appManifest?.name !== APP_PACKAGE) return undefined
   const appVersion = appManifest.version
-  if (typeof appVersion !== 'string' || !SUPPORTED_DSH_VERSIONS.includes(appVersion as typeof SUPPORTED_DSH_VERSIONS[number])) {
-    return undefined
-  }
-  const digests = PUBLISHED_PACKAGE_DIGESTS[appVersion]
-  if (digests === undefined) return undefined
+  if (typeof appVersion !== 'string' || appVersion === '') return undefined
 
   // 5. The Loader's OWN package resolution must identify the actual provider
   // entry's package, and the provider manifest must be the exact same release.
@@ -363,9 +337,8 @@ async function capture(
   signal.throwIfAborted()
   const canonicalProviderManifestPath = await canonicalFile(providerPackage.manifestPath)
   signal.throwIfAborted()
-  const providerManifestBytes = await readFile(canonicalProviderManifestPath)
+  const providerManifest = readJsonObject(await readFile(canonicalProviderManifestPath))
   signal.throwIfAborted()
-  const providerManifest = readJsonObject(providerManifestBytes)
   const providerVersion = providerManifest?.version
   if (providerManifest?.name !== PROVIDER_PACKAGE || providerVersion !== appVersion) return undefined
   const canonicalProviderDir = await realpath(providerPackage.dir)
@@ -376,41 +349,28 @@ async function capture(
   const canonicalProviderEntry = await canonicalFile(providerRequire.resolve(PROVIDER_PACKAGE))
   signal.throwIfAborted()
   if (!isInside(canonicalProviderDir, canonicalProviderEntry)) return undefined
-  const providerEntryDigest = sha256(await readFile(canonicalProviderEntry))
-  signal.throwIfAborted()
-  const providerManifestDigest = sha256(providerManifestBytes)
-  if (providerManifestDigest !== digests.providerManifest) return undefined
-  if (providerEntryDigest !== PROVIDER_ENTRY_DIGEST) return undefined
 
   // 6. The persistence seam must resolve from BOTH the provider and the app
-  // anchor at the same official release, and its four bounded published bytes
-  // must match the pin.
+  // anchor at the same official release.
   const providerSeamManifestPath = await canonicalFile(providerRequire.resolve(`${SEAM_PACKAGE}/package.json`))
   signal.throwIfAborted()
   const anchorRequire = createRequire(canonicalAnchorPath)
   const anchorSeamManifestPath = await canonicalFile(anchorRequire.resolve(`${SEAM_PACKAGE}/package.json`))
   signal.throwIfAborted()
-  const providerSeamManifestBytes = await readFile(providerSeamManifestPath)
+  const providerSeamManifest = readJsonObject(await readFile(providerSeamManifestPath))
   signal.throwIfAborted()
-  const anchorSeamManifestBytes = await readFile(anchorSeamManifestPath)
+  const anchorSeamManifest = readJsonObject(await readFile(anchorSeamManifestPath))
   signal.throwIfAborted()
-  const providerSeamManifest = readJsonObject(providerSeamManifestBytes)
-  const anchorSeamManifest = readJsonObject(anchorSeamManifestBytes)
   if (providerSeamManifest?.name !== SEAM_PACKAGE || providerSeamManifest.version !== appVersion) return undefined
   if (anchorSeamManifest?.name !== SEAM_PACKAGE || anchorSeamManifest.version !== appVersion) return undefined
-  const seamManifestDigest = sha256(providerSeamManifestBytes)
-  if (seamManifestDigest !== digests.seamManifest) return undefined
-  if (sha256(anchorSeamManifestBytes) !== digests.seamManifest) return undefined
   const canonicalSeamDir = await realpath(dirname(providerSeamManifestPath))
   signal.throwIfAborted()
   const canonicalSeamEntry = await canonicalFile(providerRequire.resolve(SEAM_PACKAGE))
   signal.throwIfAborted()
   if (!isInside(canonicalSeamDir, canonicalSeamEntry)) return undefined
-  if (sha256(await readFile(canonicalSeamEntry)) !== SEAM_ENTRY_DIGEST) return undefined
-  signal.throwIfAborted()
 
   // 7. The projection's actual dependency boundary: the provider resolves the
-  // official Session/format packages at the same pin (no mixed generation).
+  // official Session/format packages at the same release (no mixed generation).
   const sessionManifestPath = await canonicalFile(providerRequire.resolve(`${SESSION_PACKAGE}/package.json`))
   signal.throwIfAborted()
   const sessionFormatManifestPath = await canonicalFile(providerRequire.resolve(`${SESSION_FORMAT_PACKAGE}/package.json`))
@@ -428,7 +388,7 @@ async function capture(
   // semantics. Identical content under a different install path or Node
   // version conservatively misses and rebuilds once.
   const scopeKey = sha256(Buffer.from(stableJson([
-    'pitui-history-pinned-revision',
+    'pitui-history-revision-authority',
     HISTORY_SEARCH_SOURCE_PROOF_CONTRACT_VERSION,
     realProfileDir,
     normalizedRoot,
@@ -440,14 +400,10 @@ async function capture(
     providerManifest.name,
     providerVersion,
     canonicalProviderManifestPath,
-    providerManifestDigest,
-    providerEntryDigest,
     providerSeamManifest.name,
     providerSeamManifest.version,
     providerSeamManifestPath,
     anchorSeamManifestPath,
-    seamManifestDigest,
-    SEAM_ENTRY_DIGEST,
     sessionManifestPath,
     sessionFormatManifestPath,
     process.platform,
