@@ -1574,9 +1574,13 @@ test('the authenticated Host publication decides the Client shell literal dialec
 
 
 test('official Computer Use provisioning preserves a symlinked USER patch and is idempotent', async t => {
-  const anchor = process.env.SPLIT_PROCESS_DSH_ANCHOR
-  if (!anchor) { t.skip('requires the actual installed DSH anchor'); return }
   const root = testLifecycle({ after: t.onTestFinished }).tempDir('dsh-cua-provision-')
+  const supported = process.platform === 'darwin' || process.platform === 'win32'
+  // The real official packages are the checkout's locked devDependencies.
+  // On unsupported platforms, provisioning must not even resolve the anchor.
+  const anchor = supported
+    ? fileURLToPath(new URL('../../package.json', import.meta.url))
+    : join(root, 'unused-installation', 'package.json')
   const profile = join(root, 'profile')
   mkdirSync(profile)
   writeFileSync(join(profile, 'package.json'), JSON.stringify({ name: 'fixture-profile', private: true, dsh: { profile: { bundles: ['@deepseek-ai/dsh-base'] } }, dependencies: {} }))
@@ -1587,7 +1591,7 @@ test('official Computer Use provisioning preserves a symlinked USER patch and is
   await provisionComputerUseProfile(anchor, profile)
   const first = readFileSync(target, 'utf8')
   assert.equal(realpathSync(join(profile, 'cordis.patch.yml')), realpathSync(target))
-  if (process.platform === 'darwin' || process.platform === 'win32') {
+  if (supported) {
     assert.match(first, /retain USER comment/u)
     assert.match(first, /id: cua-runtime/u)
     assert.match(first, /enabled: false/u)

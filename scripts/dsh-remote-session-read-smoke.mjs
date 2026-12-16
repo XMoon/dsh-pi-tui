@@ -8,8 +8,8 @@
  * web page provides. 0.1.6 removed the production query-selected fixture
  * transport from `dsh-client-connection`; the carrier is now an explicit
  * `ClientTransportHooks` (or the page's `__DSH_TRANSPORT__` global). This smoke
- * installs the official `@deepseek-ai/dsh-remote-mock` carrier face as
- * `__DSH_TRANSPORT__.rpc`, so Connection, API Gateway, the generated Remote
+ * installs the official `@deepseek-ai/dsh-remote-mock` carrier through the
+ * explicit Connection installation API, so Connection, API Gateway, the generated Remote
  * contributions, the Session Controller Client and the TUI RemoteSessionReader
  * are all REAL package implementations over a mock Host carrier. No TUI
  * production runner or Remote write path is mounted.
@@ -150,7 +150,6 @@ function installModuleLoader() {
   const modules = new Map()
   const previousWindow = globalThis.window
   const previousLocation = globalThis.location
-  const previousTransport = globalThis.__DSH_TRANSPORT__
   const requireModule = (specifier) => {
     if (specifier.endsWith('/client')) {
       const id = specifier.slice(0, -'/client'.length)
@@ -192,8 +191,6 @@ function installModuleLoader() {
       else globalThis.window = previousWindow
       if (previousLocation === undefined) delete globalThis.location
       else globalThis.location = previousLocation
-      if (previousTransport === undefined) delete globalThis.__DSH_TRANSPORT__
-      else globalThis.__DSH_TRANSPORT__ = previousTransport
     },
   }
 }
@@ -303,7 +300,6 @@ function assertContiguous(values, label) {
 async function main() {
   const loader = installModuleLoader()
   const mock = fixtureMock()
-  globalThis.__DSH_TRANSPORT__ = { rpc: mock.rpc }
   let context
   try {
     const connectionClient = await loader.importClient('@deepseek-ai/dsh-client-connection/client')
@@ -315,7 +311,13 @@ async function main() {
 
     context = new Context()
     await context.plugin(TypertRegistry)
-    await context.plugin(connectionClient)
+    await context.plugin(connectionContext => {
+      connectionClient.installConnection(connectionContext, {
+        interactions: 'answer',
+        transport: { rpc: mock.rpc },
+        location: { hostname: 'localhost' },
+      })
+    })
     await context.plugin(gatewayClient)
     for (const contribution of [commandsRemote, subagentsRemote, sessionRemote]) {
       await context.remote.$mount(contribution)
