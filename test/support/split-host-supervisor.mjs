@@ -94,6 +94,7 @@ const CROSS_HOME_MODE = 'cross-home-seat-refusal'
 const RUN_ID = process.env.SPLIT_VITEST_RUN_ID ?? `supervisor-${String(process.pid)}-${String(Date.now())}`
 
 let scene
+let processCuaSceneMode = false
 /** The single live Host generation, or undefined when none is active. */
 let activeHost
 /** Every Host generation this scene ever created, in creation order. */
@@ -279,12 +280,14 @@ const PROCESS_HOST_SCENARIOS = new Set([
   'acp-content-input', 'acp-content-output', 'acp-stream',
   'acp-scoped-mcp-b1',
   'acp-projection', 'acp-command', 'acp-session-config', 'acp-system-prompt',
+  'macos-cua',
 ])
 const PROCESS_DEDICATED_SCENARIOS = new Set([
   'shell-execution', 'shell-sandbox', 'shell-lifecycle',
   'client-file-upload', 'host-command-attachments',
   'history-search', 'history-queue',
   'model-defaults', 'session-policy', 'session-policy-replay',
+  'macos-cua',
 ])
 const PROCESS_HISTORY_SCENARIOS = new Set(['history-search', 'history-queue'])
 const HISTORY_DIRECTORY_TARGETS = {
@@ -526,6 +529,70 @@ function codedInputError(code, message) {
   const error = new Error(`INPUT_UNQUALIFIED: ${code} (INVALID_TEST_INPUT, not a product regression): ${message}`)
   error.code = code
   return error
+}
+
+/**
+ * Validate and read the operator's real model-route patch and credentials for
+ * the macOS CUA Split scene. Both files are explicit operator inputs; their
+ * contents never enter diagnostics or the receipt.
+ */
+function readCuaOperatorInputs() {
+  const read = (envName) => {
+    const raw = process.env[envName]
+    if (typeof raw !== 'string' || raw === '' || !isAbsolute(raw)) {
+      throw codedInputError('INPUT_CUA_OPERATOR_FILE', `${envName} must be an absolute operator file path`)
+    }
+    let info
+    try {
+      info = lstatSync(raw)
+    } catch (error) {
+      throw codedInputError('INPUT_CUA_OPERATOR_FILE', `${envName} does not name a readable file: ${boundedError(error)}`)
+    }
+    if (!info.isFile() || info.isSymbolicLink()) {
+      throw codedInputError('INPUT_CUA_OPERATOR_FILE', `${envName} must name a regular file, not a symlink`)
+    }
+    if (typeof process.getuid === 'function' && info.uid !== process.getuid()) {
+      throw codedInputError('INPUT_CUA_OPERATOR_FILE', `${envName} must be owned by the current user`)
+    }
+    return raw
+  }
+  const patchPath = read('MACOS_CUA_PROFILE_PATCH')
+  const credentialsPath = read('MACOS_CUA_CREDENTIALS')
+  const patchText = readFileSync(patchPath, 'utf8')
+  const credentialsText = readFileSync(credentialsPath, 'utf8')
+  let parsedPatch
+  try {
+    parsedPatch = parseYaml(patchText, { logLevel: 'silent' })
+  } catch (error) {
+    throw codedInputError('INPUT_CUA_OPERATOR_FILE', `MACOS_CUA_PROFILE_PATCH is not valid YAML: ${boundedError(error)}`)
+  }
+  if (!Array.isArray(parsedPatch) || parsedPatch.length === 0) {
+    throw codedInputError('INPUT_CUA_OPERATOR_FILE', 'MACOS_CUA_PROFILE_PATCH must be a non-empty YAML array of loader patch entries')
+  }
+  let parsedCredentials
+  try {
+    parsedCredentials = parseYaml(credentialsText, { logLevel: 'silent' })
+  } catch (error) {
+    throw codedInputError('INPUT_CUA_OPERATOR_FILE', `MACOS_CUA_CREDENTIALS is not valid YAML: ${boundedError(error)}`)
+  }
+  if (parsedCredentials?.refs === undefined || typeof parsedCredentials.refs !== 'object'
+    || Array.isArray(parsedCredentials.refs)) {
+    throw codedInputError('INPUT_CUA_OPERATOR_FILE', 'MACOS_CUA_CREDENTIALS must declare a refs mapping')
+  }
+  return { patchText, credentialsText }
+}
+
+function applyCuaOperatorProfile(installation, inputs) {
+  const patchPath = join(installation.profileDir, 'cordis.patch.yml')
+  const stock = readFileSync(patchPath, 'utf8')
+  const noEmpty = stock.split('\n').filter(line => line.trim() !== '[]').join('\n')
+  writeFileSync(patchPath,
+    `${noEmpty.replace(/\s*$/u, '')}\n${inputs.patchText.replace(/\s*$/u, '')}\n`,
+    { mode: 0o600 })
+  chmodSync(patchPath, 0o600)
+  const credentialsPath = join(installation.dshHome, '.credentials.yaml')
+  writeFileSync(credentialsPath, inputs.credentialsText, { mode: 0o600 })
+  chmodSync(credentialsPath, 0o600)
 }
 
 /** Remove credential-looking substrings from diagnostic text. */
@@ -4340,6 +4407,19 @@ async function handleBootstrapProcess(message) {
     }
     if (!nativeIntent) throw new Error('INPUT_UNQUALIFIED: BOOTSTRAP_PROCESS workload requires the native intent')
   }
+  if (message.cua !== undefined && message.cua !== true) {
+    throw new Error('INPUT_UNQUALIFIED: BOOTSTRAP_PROCESS cua intent must be omitted or true')
+  }
+  if (message.cua === true) {
+    if (process.platform !== 'darwin') {
+      throw new Error('INPUT_UNQUALIFIED: BOOTSTRAP_PROCESS cua requires macOS')
+    }
+    if (message.browser === true || message.independentDaemon !== undefined || nativeIntent || message.workload !== undefined) {
+      throw new Error('INPUT_UNQUALIFIED: BOOTSTRAP_PROCESS cua cannot combine with browser/independentDaemon/native/workload intents')
+    }
+  }
+  processCuaSceneMode = message.cua === true
+  const cuaInputs = processCuaSceneMode ? readCuaOperatorInputs() : undefined
   nativeProcessWorkloadMode = message.workload
   processBrowserIntent = message.browser === true
   if (processBrowserIntent) {
@@ -4445,6 +4525,7 @@ async function handleBootstrapProcess(message) {
       // must fail closed BEFORE any Host exists, then remove its own root.
       throw new Error('SPLIT_VITEST_INTENTIONAL_FAILURE: setup failed after the profile install')
     }
+    if (cuaInputs !== undefined) applyCuaOperatorProfile(installation, cuaInputs)
     installFacts = installedPackageFacts(
       installation.profilePackage,
       processCandidate.manifest?.version,
@@ -6714,6 +6795,15 @@ async function handleStartHost(message) {
       // The extension fixtures record their real import/apply/dispose facts
       // through this Scene-private sentinel. A normal Host keeps its env.
       env.R8_EXTENSION_CONFIG_SENTINEL = processExtensionFixtures.sentinelPath
+    }
+    if (scenario === 'macos-cua') {
+      if (!processCuaSceneMode) throw new Error('INPUT_UNQUALIFIED: START_HOST macos-cua requires a CUA operator scene')
+      // The operator's real model route lives in the profile USER patch; no
+      // offline test-LLM extra patch may override it for this Host.
+      delete env.SPLIT_PROCESS_EXTRA_PATCH
+      delete env.SPLIT_PROCESS_PROMPT_EVIDENCE
+      delete env.C1_WORK_ROOT
+      delete env.C1_SCENARIO
     }
   } else {
     source = message.source ?? 'profile'
@@ -11221,6 +11311,17 @@ async function handleProcessClientInput(message) {
       throw new Error('INPUT_UNQUALIFIED: PROCESS_CLIENT_INPUT press requires a non-empty key list')
     }
     body = () => handle.terminal.press(...input.keys)
+  } else if (input.type === 'mouseClick') {
+    if (!Number.isSafeInteger(input.x) || !Number.isSafeInteger(input.y) || input.x < 0 || input.y < 0) {
+      throw new Error('INPUT_UNQUALIFIED: PROCESS_CLIENT_INPUT mouseClick requires non-negative integer coordinates')
+    }
+    body = async () => {
+      const size = await handle.terminal.getSize()
+      if (input.x >= size.cols || input.y >= size.rows) {
+        throw new Error('INPUT_UNQUALIFIED: PROCESS_CLIENT_INPUT mouseClick coordinate is outside the current terminal')
+      }
+      await handle.terminal.mouse.click(input.x, input.y)
+    }
   } else if (input.type === 'submit') {
     if (input.text !== undefined && typeof input.text !== 'string') {
       throw new Error('INPUT_UNQUALIFIED: PROCESS_CLIENT_INPUT submit text must be a string')
@@ -11237,7 +11338,7 @@ async function handleProcessClientInput(message) {
     }
     body = () => handle.terminal.write(`\x1b[200~${input.text}\x1b[201~`)
   } else {
-    throw new Error('INPUT_UNQUALIFIED: PROCESS_CLIENT_INPUT type must be one of type/press/submit/paste')
+    throw new Error('INPUT_UNQUALIFIED: PROCESS_CLIENT_INPUT type must be one of type/press/mouseClick/submit/paste')
   }
   await withProcessNativeOperation(`client-${String(input.type)}`, handle.clientId, body)
   return { ok: true }

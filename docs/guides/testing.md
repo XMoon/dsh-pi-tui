@@ -436,29 +436,30 @@ SHA256, the exact DSH pin, the command, and the PASS/FAIL with the case a
 failure reached. Synthetic manifest-only tarballs are input-preflight
 fixtures; they never qualify a pairing.
 
-`mise exec -- pnpm smoke:macos-cua -- <candidate.tgz>` is an explicitly selected,
-operator-assisted macOS native qualification for the official Computer use
-bundle. It installs the candidate into ONE isolated `pi-tui` profile, starts
-the real TUI in a private tmux server, and drives the MAC-09 matrix: the real
-built-in Computer Use settings, the PTC `cua` tool and standalone `cua_run_code`, macOS Accessibility and Screen
-Recording on the official `DSH Computer Use.app`, the application-consent
-Question, the official Host Attachment Store screenshot and Client image row,
-one bounded TextEdit input, per-Session consent, the Split Client
-disconnect/reconnect path and provider withdrawal. The operator supplies an
-image-capable model route patch and matching credentials through
-`MACOS_CUA_PROFILE_PATCH` and `MACOS_CUA_CREDENTIALS`; the lane copies both
-into the disposable DSH home with `0600`, never prints them and never grants a
-macOS permission itself. The operator grants the TCC permissions to the exact
-helper path the lane prints and answers each consent Question in the real
-TUI. A missing native prerequisite reports `MACOS_CUA: NOT_VERIFIED` and exits
-non-zero; unrun cases stay `NOT_VERIFIED`. The private JSON report (candidate
-and runtime identities, anonymized Session/tool/Question/attachment digests,
-image dimensions and cleanup facts, never screenshot bytes or credentials) is
-written `0600` under `MACOS_CUA_EVIDENCE_DIR` or a fresh private directory.
-The lane is never part of `mise run test`, `pack:release`, the packed Split
-qualification or a
-Linux CI lane. Its L0 input/opt-in guard is
-`test/tooling/macos-cua-parity.vitest.mjs`.
+`mise exec -- pnpm test:split:process:cua` selects only the macOS-only, opt-in
+`split-process-cua` Vitest project (`test/integration/split-process/cua/**/*.vitest.ts`).
+It uses the same Process Supervisor, private candidate install, shared pnpm
+cache and real Host/Client PTY fixture as the Process projects, and drives the
+MAC-09 matrix against the official Computer Use provider: the real built-in
+Computer Use settings, the PTC `cua` tool and standalone `cua_run_code`, macOS
+Accessibility and Screen Recording on the official `DSH Computer Use.app`, the
+application-consent Question, the official Host Attachment Store screenshot
+and Client image row, one bounded TextEdit input, per-Session consent, the
+Client disconnect/resume path and provider withdrawal. The operator supplies
+an image-capable model route patch and matching credentials through
+`MACOS_CUA_PROFILE_PATCH` and `MACOS_CUA_CREDENTIALS`; the Supervisor validates
+both files and writes them `0600` into the disposable profile/DSH home without
+printing them. The operator must grant both TCC permissions to the official
+helper application before running; the project verifies the signed helper and
+the live official capability result, and fails closed without granting
+permissions itself. A missing TCC grant is recorded as `NOT_VERIFIED` and
+fails the test; a missing or invalid operator input is refused before any
+Scene starts. The private JSON report (candidate and runtime identities,
+anonymized Session/tool/Question/attachment digests, image dimensions and
+cleanup facts, never screenshot bytes or credentials) is written `0600` under
+`MACOS_CUA_EVIDENCE_DIR` when set. The project is never part of `mise run test`,
+`pack:release`, the packed Split qualification or a Linux CI lane. Its L0
+opt-in guard is `test/tooling/macos-cua-parity.vitest.mjs`.
 
 ### Split-process Vitest E2E
 
@@ -638,9 +639,9 @@ It requires two private inputs:
   real bytes and SHA256 before a Scene root, install or Host exists; a changed
   or replaced input is `INPUT_CANDIDATE_CHANGED`.
 
-The Process business project, the default/native Upgrade projects and the
-ordinary npm-mode `smoke:official-presets` reuse the same account-level pnpm content store
-and metadata cache. The default root is
+The Process projects (business and macOS CUA), the default/native Upgrade
+projects and the ordinary npm-mode `smoke:official-presets` reuse the same
+account-level pnpm content store and metadata cache. The default root is
 `<account home>/.cache/dsh-pi-tui-test/{pnpm-store,pnpm-cache}`. Leave both
 cache-root overrides unset for routine development and review runs so that
 downloads are reused across tasks and worktrees. Do not allocate a new cache

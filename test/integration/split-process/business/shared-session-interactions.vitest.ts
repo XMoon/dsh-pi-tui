@@ -670,18 +670,23 @@ async function runApprovalCase(
   const before = new Set(await scene.sessionIds())
   const aOpenBoundary = recordCount(clientA)
   await clientA.submit('/new')
-  await clientA.submit(`/title approval-${outcome}`)
   const sessionId = await scene.waitForNewSessionId(before, `${outcome}: empty Session materialization`)
-  const clientB = await scene.startClient({
-    label: `approval-${outcome}-b`,
-    ...clientDirectories(scene, `approval-${outcome}-b`),
-    sessionId,
-  })
   const aOpen = await waitForSurfaceStatusAfter(clientA, aOpenBoundary,
     record => record.sessionOpen === true && record.openSessionId === sessionId
       && record.transport === 'connected' && record.surfaceMounted === true,
     `${outcome}: A opened exact Session`)
   expect(aOpen.openSessionId, 'A and B do not share one Session').toBe(sessionId)
+  await waitForComposerDraft(clientA, '', `${outcome}: A new Session composer ready`)
+  await clientA.submit(`/title approval-${outcome}`)
+  await scene.waitForSessionEvent(sessionId, 0,
+    event => event.type === 'session/title' && event.data?.title === `approval-${outcome}`,
+    `${outcome}: Session title committed`, 60_000)
+  await waitForComposerDraft(clientA, '', `${outcome}: A composer ready after title`)
+  const clientB = await scene.startClient({
+    label: `approval-${outcome}-b`,
+    ...clientDirectories(scene, `approval-${outcome}-b`),
+    sessionId,
+  })
   expect(clientB.ready.openSessionId, 'B attached to another Session').toBe(sessionId)
   const quiet = scene.sessionEvents(sessionId) ?? []
   expect(quiet.some(event => event.type === 'turn/start' || event.type === 'tool/call' || event.type === 'approval/asked'),

@@ -11,7 +11,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'vitest'
 
-import { nextTurnEnd, turnPromptAnchor } from '../../scripts/smoke/macos-cua-parity.mjs'
+import { nextTurnEnd, turnPromptAnchor } from '../support/macos-cua-parity-audit.mjs'
 
 // The previous turn is still running when the next prompt is sent: the durable
 // prompt lands at 8 while the previous turn's end sits at 5.

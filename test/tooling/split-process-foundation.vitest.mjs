@@ -322,6 +322,174 @@ test('a symlinked private tmp base is refused at the Process BOOTSTRAP boundary 
   }
 })
 
+test('the macOS CUA Split operator-file and intent gates refuse before any receipt, Scene root or install', { timeout: 120_000 }, async t => {
+  const life = testLifecycle({ after: t.onTestFinished })
+  const root = realpathSync(life.tempDir('split-cua-input-'))
+  const tmpBase = privateBase(life, root, 'base')
+  const candidate = immutableCandidate(root, 'candidate')
+  const payload = {
+    tarball: candidate,
+    expectedSha256: sha256(candidate),
+    tmpBase,
+    workerPid: process.pid,
+    workerPpid: process.ppid,
+    sceneId: 'cua-input-probe',
+  }
+  const envKeys = ['MACOS_CUA_PROFILE_PATCH', 'MACOS_CUA_CREDENTIALS']
+  const savedEnv = Object.fromEntries(envKeys.map(key => [key, process.env[key]]))
+  const restoreEnv = () => {
+    for (const key of envKeys) {
+      if (savedEnv[key] === undefined) delete process.env[key]
+      else process.env[key] = savedEnv[key]
+    }
+  }
+  const assertRefused = async (supervisor, overrides, pattern, label) => {
+    await assert.rejects(
+      supervisor.request('BOOTSTRAP_PROCESS', { ...payload, ...overrides }, { timeoutMs: 30_000 }),
+      pattern,
+      label,
+    )
+    assert.deepEqual(readdirSync(tmpBase), [],
+      `${label}: a refused CUA bootstrap must leave no receipt, Scene root or install`)
+  }
+  try {
+    // A non-boolean cua intent is refused on every platform before any file or
+    // operator read.
+    delete process.env.MACOS_CUA_PROFILE_PATCH
+    delete process.env.MACOS_CUA_CREDENTIALS
+    let supervisor = new SupervisorClient({ runId: `split-cua-boolean-${String(process.pid)}` })
+    try {
+      await assertRefused(supervisor, { cua: 'yes' }, /cua intent must be omitted or true/u, 'non-boolean cua intent')
+    } finally {
+      await supervisor.close({ timeoutMs: 30_000, allowKill: false })
+    }
+    if (process.platform !== 'darwin') {
+      supervisor = new SupervisorClient({ runId: `split-cua-platform-${String(process.pid)}` })
+      try {
+        await assertRefused(supervisor, { cua: true }, /BOOTSTRAP_PROCESS cua requires macOS/u, 'non-macOS cua intent')
+      } finally {
+        await supervisor.close({ timeoutMs: 30_000, allowKill: false })
+      }
+      return
+    }
+
+    const operatorDir = privateBase(life, root, 'operator')
+    const patchPath = join(operatorDir, 'operator-patch.yml')
+    const credentialsPath = join(operatorDir, 'operator-credentials.yml')
+    const validPatch = "- insert:\n    - id: agent-default-model\n"
+    const validCredentials = 'refs:\n  TEST_KEY: test-value\n'
+    writeFileSync(patchPath, validPatch, { mode: 0o600 })
+    writeFileSync(credentialsPath, validCredentials, { mode: 0o600 })
+
+    // Missing operator path: refused before receipt, root or install.
+    supervisor = new SupervisorClient({ runId: `split-cua-missing-env-${String(process.pid)}` })
+    try {
+      await assertRefused(supervisor, { cua: true },
+        /INPUT_CUA_OPERATOR_FILE.*MACOS_CUA_PROFILE_PATCH must be an absolute operator file path/u,
+        'missing operator patch environment')
+    } finally {
+      await supervisor.close({ timeoutMs: 30_000, allowKill: false })
+    }
+
+    // Relative operator path: refused before receipt, root or install.
+    process.env.MACOS_CUA_PROFILE_PATCH = 'relative-patch.yml'
+    process.env.MACOS_CUA_CREDENTIALS = credentialsPath
+    supervisor = new SupervisorClient({ runId: `split-cua-relative-${String(process.pid)}` })
+    try {
+      await assertRefused(supervisor, { cua: true },
+        /INPUT_CUA_OPERATOR_FILE.*MACOS_CUA_PROFILE_PATCH must be an absolute operator file path/u,
+        'relative operator patch environment')
+    } finally {
+      await supervisor.close({ timeoutMs: 30_000, allowKill: false })
+    }
+
+    process.env.MACOS_CUA_PROFILE_PATCH = patchPath
+    process.env.MACOS_CUA_CREDENTIALS = credentialsPath
+    supervisor = new SupervisorClient({ runId: `split-cua-gates-${String(process.pid)}` })
+    try {
+      for (const [extra, label] of [
+        [{ browser: true }, 'browser'],
+        [{ independentDaemon: 'plain' }, 'independentDaemon'],
+        [{ native: 'launchd' }, 'native'],
+      ]) {
+        await assertRefused(supervisor, { cua: true, ...extra },
+          /cua cannot combine with browser\/independentDaemon\/native\/workload intents/u,
+          `cua with ${label}`)
+      }
+
+      rmSync(patchPath)
+      await assertRefused(supervisor, { cua: true },
+        /INPUT_CUA_OPERATOR_FILE.*MACOS_CUA_PROFILE_PATCH does not name a readable file/u,
+        'missing operator patch file')
+      writeFileSync(patchPath, validPatch, { mode: 0o600 })
+
+      const patchDirectory = join(operatorDir, 'directory-patch.yml')
+      mkdirSync(patchDirectory, { mode: 0o700 })
+      process.env.MACOS_CUA_PROFILE_PATCH = patchDirectory
+      supervisor = await respawnWithEnv(supervisor, `split-cua-directory-${String(process.pid)}`)
+      await assertRefused(supervisor, { cua: true },
+        /INPUT_CUA_OPERATOR_FILE.*MACOS_CUA_PROFILE_PATCH must name a regular file, not a symlink/u,
+        'directory operator patch')
+      await supervisor.close({ timeoutMs: 30_000, allowKill: false })
+
+      const patchSymlink = join(operatorDir, 'symlink-patch.yml')
+      symlinkSync(patchPath, patchSymlink)
+      process.env.MACOS_CUA_PROFILE_PATCH = patchSymlink
+      supervisor = await respawnWithEnv(undefined, `split-cua-symlink-${String(process.pid)}`)
+      await assertRefused(supervisor, { cua: true },
+        /INPUT_CUA_OPERATOR_FILE.*MACOS_CUA_PROFILE_PATCH must name a regular file, not a symlink/u,
+        'symlink operator patch')
+
+      if (typeof process.getuid === 'function' && process.getuid() !== 0) {
+        const rootOwned = '/usr/bin/true'
+        if (existsSync(rootOwned) && !lstatSync(rootOwned).isSymbolicLink()
+          && lstatSync(rootOwned).uid !== process.getuid()) {
+          process.env.MACOS_CUA_PROFILE_PATCH = rootOwned
+          supervisor = await respawnWithEnv(supervisor, `split-cua-owner-${String(process.pid)}`)
+          await assertRefused(supervisor, { cua: true },
+            /INPUT_CUA_OPERATOR_FILE.*MACOS_CUA_PROFILE_PATCH must be owned by the current user/u,
+            'operator patch owned by another user')
+        }
+      }
+
+      process.env.MACOS_CUA_PROFILE_PATCH = patchPath
+      supervisor = await respawnWithEnv(supervisor, `split-cua-patch-files-${String(process.pid)}`)
+      writeFileSync(patchPath, 'a: *missing\n', { mode: 0o600 })
+      await assertRefused(supervisor, { cua: true },
+        /INPUT_CUA_OPERATOR_FILE.*MACOS_CUA_PROFILE_PATCH is not valid YAML/u,
+        'invalid YAML operator patch')
+      writeFileSync(patchPath, '[]\n', { mode: 0o600 })
+      await assertRefused(supervisor, { cua: true },
+        /INPUT_CUA_OPERATOR_FILE.*MACOS_CUA_PROFILE_PATCH must be a non-empty YAML array/u,
+        'empty operator patch array')
+      writeFileSync(patchPath, validPatch, { mode: 0o600 })
+
+      rmSync(credentialsPath)
+      await assertRefused(supervisor, { cua: true },
+        /INPUT_CUA_OPERATOR_FILE.*MACOS_CUA_CREDENTIALS does not name a readable file/u,
+        'missing operator credentials file')
+      writeFileSync(credentialsPath, 'refs: [not-a-mapping]\n', { mode: 0o600 })
+      await assertRefused(supervisor, { cua: true },
+        /INPUT_CUA_OPERATOR_FILE.*MACOS_CUA_CREDENTIALS must declare a refs mapping/u,
+        'invalid credentials refs mapping')
+      writeFileSync(credentialsPath, 'a: *missing\n', { mode: 0o600 })
+      await assertRefused(supervisor, { cua: true },
+        /INPUT_CUA_OPERATOR_FILE.*MACOS_CUA_CREDENTIALS is not valid YAML/u,
+        'invalid YAML operator credentials')
+    } finally {
+      await supervisor.close({ timeoutMs: 30_000, allowKill: false })
+    }
+  } finally {
+    restoreEnv()
+  }
+})
+
+/** Close a Supervisor and spawn a replacement carrying the CURRENT process env. */
+async function respawnWithEnv(existing, runId) {
+  if (existing !== undefined) await existing.close({ timeoutMs: 30_000, allowKill: false })
+  return new SupervisorClient({ runId })
+}
+
 test('the install cache keeps a private reusable root and refuses unsafe overrides', t => {
   const life = testLifecycle({ after: t.onTestFinished })
   const root = realpathSync(life.tempDir('process-cache-'))
