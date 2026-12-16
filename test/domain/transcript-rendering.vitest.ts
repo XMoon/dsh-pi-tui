@@ -3226,10 +3226,13 @@ test('apply_patch delete-only and error cards never claim unapplied stats', asyn
   app.stop()
 })
 
-test('0.3.0 tool headers use real titles, subagent identity, and relative document paths', async () => {
+test('tool headers use real titles, subagent identity, and relative document paths', async () => {
   const patchInput = '*** Begin Patch\n*** Update File: /ws/src/a.ts\n@@\n-a\n+b\n*** End Patch'
   assert.deepEqual(toolCardHeader('apply_patch', JSON.stringify({ input: patchInput }), '/ws'), {
     title: 'Apply patch', summary: 'src/a.ts',
+  })
+  assert.deepEqual(toolCardHeader('apply_patch', JSON.stringify({ input: '*** Begin Patch\n*** End Patch' }), '/ws'), {
+    title: 'Apply patch', summary: '',
   })
   assert.deepEqual(toolCardHeader('todo_write', JSON.stringify({ todos: [{ content: 'one', status: 'pending' }] })), {
     title: 'Update todo list', summary: '0/1 done · one',

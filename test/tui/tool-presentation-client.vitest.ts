@@ -60,7 +60,7 @@ test('pwsh: a terminal card without optional members when absent', () => {
   assert.deepEqual(view, { card: 'terminal', title: 'Get-ChildItem' })
 })
 
-test('apply_patch: the 0.3.0 input contract projects all touched files and diffs', () => {
+test('apply_patch: the input contract projects all touched files and diffs', () => {
   const input = [
     '*** Begin Patch',
     '*** Add File: src/new.ts',
@@ -122,6 +122,36 @@ test('apply_patch: the 0.3.0 input contract projects all touched files and diffs
   const heredocView = presenter.call('apply_patch', JSON.stringify({ input: heredoc }))
   assert.ok(heredocView !== undefined && heredocView.card === 'diff')
   assert.deepEqual(heredocView.diffs, [{ path: 'src/h.ts', oldText: null, newText: 'hello\n' }])
+  assert.deepEqual(presenter.call('apply_patch', JSON.stringify({ input: '*** Begin Patch\n*** End Patch' })), {
+    card: 'diff', title: 'Apply patch (0 files)', diffs: [], locations: [],
+  })
+  const nelInput = '\u0085 \n *** Begin Patch \t\n *** Add File: src/n.ts \t\n+hello\n *** End Patch\u0085'
+  assert.deepEqual(presenter.call('apply_patch', JSON.stringify({ input: nelInput })), {
+    card: 'diff', title: 'Apply patch (1 file)',
+    diffs: [{ path: 'src/n.ts', oldText: null, newText: 'hello\n' }],
+    locations: [{ path: 'src/n.ts' }],
+  })
+  const nelUpdate = [
+    '*** Begin Patch',
+    '*** Update File: src/a.ts\u0085',
+    '*** Move to: src/b.ts\u0085',
+    '@@',
+    '-old',
+    '+new',
+    '*** End of File\u0085',
+    '*** End Patch',
+  ].join('\n')
+  const nelUpdateView = presenter.call('apply_patch', JSON.stringify({ input: nelUpdate }))
+  assert.ok(nelUpdateView !== undefined && nelUpdateView.card === 'diff')
+  assert.equal(nelUpdateView.title, 'Apply patch (2 files)')
+  assert.deepEqual(nelUpdateView.diffs, [{ path: 'src/a.ts', oldText: 'old', newText: 'new' }])
+  assert.deepEqual(nelUpdateView.locations, [{ path: 'src/a.ts' }, { path: 'src/b.ts' }])
+  for (const bom of [
+    '\uFEFF*** Begin Patch\n*** Add File: src/a.ts\n+x\n*** End Patch',
+    '*** Begin Patch\n*** Add File: src/a.ts\n+x\n*** End Patch\uFEFF',
+  ]) {
+    assert.equal(presenter.call('apply_patch', JSON.stringify({ input: bom })), undefined)
+  }
 })
 
 test('apply_patch result: meta diffs render and stopped is titled only for the real flag', () => {

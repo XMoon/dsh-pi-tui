@@ -995,6 +995,9 @@ export function parseApplyPatchInput(input: string): ParsedApplyPatch | undefine
   const UPDATE = '*** Update File: '
   const MOVE = '*** Move to: '
   const EOF = '*** End of File'
+  const trimWhiteSpace = (value: string): string =>
+    value.replace(/^\p{White_Space}+/u, '').replace(/\p{White_Space}+$/u, '')
+  const trimEndWhiteSpace = (value: string): string => value.replace(/\p{White_Space}+$/u, '')
   interface ParsedHunk {
     oldLines: string[]
     newLines: string[]
@@ -1005,7 +1008,7 @@ export function parseApplyPatchInput(input: string): ParsedApplyPatch | undefine
     | { kind: 'delete'; path: string }
     | { kind: 'update'; path: string; moveTo?: string; hunks: ParsedHunk[] }
 
-  const text = input.trim()
+  const text = trimWhiteSpace(input)
   if (text === '') return undefined
   let lines = text.split(/\r?\n/).map(line => line.endsWith('\r') ? line.slice(0, -1) : line)
   if (
@@ -1015,7 +1018,7 @@ export function parseApplyPatchInput(input: string): ParsedApplyPatch | undefine
   ) {
     lines = lines.slice(1, -1)
   }
-  if (lines.length < 2 || lines[0]!.trim() !== BEGIN || lines.at(-1)!.trim() !== END) return undefined
+  if (lines.length < 2 || trimWhiteSpace(lines[0]!) !== BEGIN || trimWhiteSpace(lines.at(-1)!) !== END) return undefined
 
   const operations: ParsedOperation[] = []
   let ended = false
@@ -1030,9 +1033,9 @@ export function parseApplyPatchInput(input: string): ParsedApplyPatch | undefine
     const raw = lines[index]!
     const isEndLine = index === lastIndex
     const operation = operations.at(-1)
-    const header = operation?.kind === 'update' && !isEndLine ? raw.replace(/\s+$/u, '') : raw.trim()
+    const header = operation?.kind === 'update' && !isEndLine ? trimEndWhiteSpace(raw) : trimWhiteSpace(raw)
     if (ended && !isEndLine) {
-      if (raw.trim() !== '') return undefined
+      if (trimWhiteSpace(raw) !== '') return undefined
       continue
     }
     if (header === END) {
@@ -1061,7 +1064,7 @@ export function parseApplyPatchInput(input: string): ParsedApplyPatch | undefine
       continue
     }
     if (operation?.kind === 'update') {
-      const trimmedEnd = raw.replace(/\s+$/u, '')
+      const trimmedEnd = trimEndWhiteSpace(raw)
       const previous = operation.hunks.at(-1)
       const marker = trimmedEnd === '@@' || trimmedEnd.startsWith('@@ ')
       if (previous?.endOfFile) {
@@ -1102,7 +1105,7 @@ export function parseApplyPatchInput(input: string): ParsedApplyPatch | undefine
     }
     return undefined
   }
-  if (!ended || !updateClosed() || operations.length === 0) return undefined
+  if (!ended || !updateClosed()) return undefined
 
   const files: string[] = []
   const seen = new Set<string>()
@@ -1123,7 +1126,6 @@ export function parseApplyPatchInput(input: string): ParsedApplyPatch | undefine
       diffs.push({ path: operation.path, oldText: oldText === '' ? null : oldText, newText })
     }
   }
-  if (files.length === 0 && diffs.length === 0) return undefined
   return { files, diffs, locations: files.map(path => ({ path })) }
 }
 
@@ -1252,7 +1254,8 @@ function summarizeToolArgs(name: string, argsRaw: string, cwd?: string): string 
     const patchInput = args.input
     if (typeof patchInput !== 'string') return undefined
     const patch = parseApplyPatchInput(patchInput)
-    if (patch === undefined || patch.files.length === 0) return undefined
+    if (patch === undefined) return undefined
+    if (patch.files.length === 0) return ''
     const first = relativizeToCwd(patch.files[0]!, cwd)
     return patch.files.length === 1 ? first : `${first} (+${patch.files.length - 1})`
   }

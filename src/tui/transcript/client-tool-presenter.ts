@@ -88,7 +88,7 @@ function patchDiffView(args: Record<string, unknown>): DiffCallView | undefined 
     card: 'diff',
     title: `Apply patch (${parsed.files.length} ${parsed.files.length === 1 ? 'file' : 'files'})`,
     diffs: [...parsed.diffs],
-    ...parsed.locations.length > 0 ? { locations: [...parsed.locations] } : {},
+    locations: [...parsed.locations],
   }
 }
 

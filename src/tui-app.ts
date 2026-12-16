@@ -22821,9 +22821,9 @@ export class TuiApp {
         ? resultViewForEdit.diffs
         : message.name === 'apply_patch' && patchStopped
           ? undefined
-        : callPreview?.kind === 'diff'
-          ? callPreview.diffs
-          : undefined
+          : callPreview?.kind === 'diff'
+            ? callPreview.diffs
+            : undefined
       : undefined
     const diffBody = isPatchEdit
       ? editDiffs
