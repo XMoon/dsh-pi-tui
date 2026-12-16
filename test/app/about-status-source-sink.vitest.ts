@@ -296,6 +296,10 @@ function setupProof(options: ProofOptions): SinkHarness {
         refresh: async () => {},
         mutate: async () => ({ kind: 'rejected' as const, reason: 'not mounted' }),
       },
+      actionCards: {
+        read: () => ({ kind: 'unavailable' as const, reason: 'not mounted' }),
+        setEnabled: async () => ({ kind: 'rejected' as const, reason: 'not mounted' }),
+      },
       web: { available: () => false },
       credentials: { available: () => false, recordsSupported: () => false },
       providers: { available: () => false },

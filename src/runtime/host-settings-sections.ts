@@ -3,6 +3,7 @@
  * the descriptor access; every projection reports `undefined` for a value it
  * cannot prove instead of inventing a schema default. */
 import type {
+  ActionCardsConfig,
   AgentLoopSettings,
   HostShellExecutor,
   SessionLogUpload,
@@ -76,10 +77,10 @@ export function projectShellExecutionSettings(
   }
 }
 
-export function projectSessionLogUpload(
+function projectEnabledSwitch(
   effectiveValue: unknown,
   inheritedValue: unknown,
-): SectionFacts<SessionLogUpload> | undefined {
+): SectionFacts<{ readonly enabled: boolean }> | undefined {
   const effectiveRecord = plainRecord(effectiveValue)
   const inheritedRecord = plainRecord(inheritedValue)
   if (effectiveRecord === undefined || inheritedRecord === undefined) return undefined
@@ -89,4 +90,18 @@ export function projectSessionLogUpload(
     inherited: Object.freeze({ enabled: inheritedRecord.enabled }),
     overridden: Object.freeze({ enabled: effectiveRecord.enabled !== inheritedRecord.enabled }),
   })
+}
+
+export function projectSessionLogUpload(
+  effectiveValue: unknown,
+  inheritedValue: unknown,
+): SectionFacts<SessionLogUpload> | undefined {
+  return projectEnabledSwitch(effectiveValue, inheritedValue)
+}
+
+export function projectActionCards(
+  effectiveValue: unknown,
+  inheritedValue: unknown,
+): SectionFacts<ActionCardsConfig> | undefined {
+  return projectEnabledSwitch(effectiveValue, inheritedValue)
 }

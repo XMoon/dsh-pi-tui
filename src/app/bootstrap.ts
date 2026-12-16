@@ -1809,6 +1809,10 @@ export function applyRunnerWithRuntime(
         // old carrier's local rows and the mounted mirror are discarded before
         // the new generation is read (never inferred same Host).
         const rebound = bindRecallScope(sessionId)
+        surface.resetActionCards()
+        if (sessionId !== undefined) {
+          surface.setActionCardView(remoteSources?.sessionFacts.actionCards?.(sessionId), sessionId)
+        }
         if (rebound) {
           recallBorrowGeneration += 1
           recallRecoveryPending = false
@@ -1836,6 +1840,7 @@ export function applyRunnerWithRuntime(
       }
     }
     const disposeRemoteLiveSurface = (): void => {
+      surface.resetActionCards()
       // H1: a retired Remote live surface (owner switch, generation rollover,
       // watch re-init, teardown) no longer proves the Host Agent state. Stop
       // accepting it as this Pane's registered status FIRST; an already
@@ -2113,6 +2118,9 @@ export function applyRunnerWithRuntime(
           if (changedKeys.includes('title') || changedKeys.includes('goal') || changedKeys.includes('todos')) {
             presentation.applySessionCurrentFacts(id)
           }
+          if (changedKeys.includes('actionCards')) {
+            surface.setActionCardView(remoteSources.sessionFacts.actionCards?.(id), id)
+          }
           if (changedKeys.includes('modelSelection')) backend.catalog.models.markSessionCurrent?.(id)
           status.refresh()
           status.updateWelcomeCard()
@@ -2141,6 +2149,7 @@ export function applyRunnerWithRuntime(
           requestRemoteWindowRefold(id, reason)
         },
       }, { revision: hydrate.revision, transportToken: hydrate.transportToken })
+      surface.setActionCardView(remoteSources.sessionFacts.actionCards?.(sessionId), sessionId)
       const hydratedOwner = ownership.owner()
       const hydratedConnGen = remoteSources.commandSource.connectionGeneration()
       if (hydratedOwner !== undefined
@@ -3732,6 +3741,7 @@ export function applyRunnerWithRuntime(
             },
           }),
       terminalPastedPath: pastedImageIntake,
+      ...(remoteSources?.actionCards === undefined ? {} : { actionCards: remoteSources.actionCards }),
       ...(rendererMount === undefined ? {} : { renderer: rendererMount }),
       workspaceRoot: cwd,
       iconStyle: iconStyleOf(tuiSettings?.get().iconStyle),

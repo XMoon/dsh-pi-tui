@@ -145,6 +145,7 @@ export type ProcessHostScenario =
   | 'web-provider-settings' | 'web-workspace-changes'
   | 'mcp-server-lifecycle' | 'mcp-server-config'
   | 'skills-catalog'
+  | 'action-cards'
   | 'acp-interaction' | 'acp-question'
   | 'acp-content-input' | 'acp-content-output' | 'acp-stream'
   | 'acp-scoped-mcp-b1'

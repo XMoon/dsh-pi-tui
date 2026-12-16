@@ -310,6 +310,10 @@ async function setupEnvironment(): Promise<Harness> {
         refresh: async () => {},
         mutate: async () => ({ kind: 'rejected' as const, reason: 'not mounted' }),
       },
+      actionCards: {
+        read: () => ({ kind: 'unavailable' as const, reason: 'not mounted' }),
+        setEnabled: async () => ({ kind: 'rejected' as const, reason: 'not mounted' }),
+      },
       web: { available: () => false },
       credentials: { available: () => false },
       providers: { available: () => false },

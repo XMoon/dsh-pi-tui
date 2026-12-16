@@ -221,6 +221,9 @@ importers:
       '@deepseek-ai/cordis-plugin-loader':
         specifier: 1.2.1
         version: 1.2.1(@deepseek-ai/cordis@4.2.1)(node-addon-require-builtin@0.1.10)
+      '@deepseek-ai/dsh-action-cards':
+        specifier: 0.3.0-rc.3
+        version: 0.3.0-rc.3(7317b69c37f5e1e777690a275382f700)
       '@deepseek-ai/dsh-agent':
         specifier: 0.3.0-rc.3
         version: 0.3.0-rc.3(65bf976688af576761d3528eec68a1d1)
@@ -303,6 +306,12 @@ importers:
         specifier: 0.3.0-rc.3
         version: 0.3.0-rc.3(@deepseek-ai/cordis@4.2.1)(@deepseek-ai/dsh-error@0.3.0-rc.3(@deepseek-ai/cordis@4.2.1))
       '@deepseek-ai/dsh-client-store':
+        specifier: 0.3.0-rc.3
+        version: 0.3.0-rc.3(@deepseek-ai/cordis@4.2.1)
+      '@deepseek-ai/dsh-client-ui-action-cards':
+        specifier: 0.3.0-rc.3
+        version: 0.3.0-rc.3(@deepseek-ai/cordis@4.2.1)
+      '@deepseek-ai/dsh-client-ui-plugin-recommendations':
         specifier: 0.3.0-rc.3
         version: 0.3.0-rc.3(@deepseek-ai/cordis@4.2.1)
       '@deepseek-ai/dsh-cmdline':
@@ -407,6 +416,9 @@ importers:
       '@deepseek-ai/dsh-plugin-manager':
         specifier: 0.3.0-rc.3
         version: 0.3.0-rc.3(a37a65b06320c072a32f8818df00396e)
+      '@deepseek-ai/dsh-plugin-recommendations':
+        specifier: 0.3.0-rc.3
+        version: 0.3.0-rc.3(e478be169fa63fe1c06cebb6d5a29f6f)
       '@deepseek-ai/dsh-pwsh-sandbox':
         specifier: 0.3.0-rc.3
         version: 0.3.0-rc.3(7064061a92eda843e388be2fa8f2c73a)

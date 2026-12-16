@@ -740,6 +740,18 @@ export interface SessionLogUploadConfig {
   ): Promise<SectionMutationOutcome>
 }
 
+/** Official `action-cards.enabled`: whether action-card skills are offered. */
+export interface ActionCardsConfig {
+  readonly enabled: boolean
+}
+
+/** The official action-cards switch. A missing Host section is unavailable,
+ * never a fabricated default. */
+export interface ActionCardsConfigPort {
+  read(): SectionRead<ActionCardsConfig>
+  setEnabled(enabled: boolean, expectedRevision: number, expectedGeneration: object): Promise<SectionMutationOutcome>
+}
+
 /**
  * ONE current Host authority that produced the effective preset default
  * (SUX-08 §6.4). Process-local and never serialized: the opaque settings
@@ -1432,6 +1444,8 @@ export interface ConfigPort {
   readonly shellExecutionSettings: ShellExecutionSettingsConfig
   /** The official DeepSeek session-log upload switch. */
   readonly sessionLogUpload: SessionLogUploadConfig
+  /** The official Action Cards skill/switch configuration. */
+  readonly actionCards: ActionCardsConfigPort
   /** The official Web provider selection + Search/Fetch API options. */
   readonly web: WebProviderConfig
   /** The profile-wide built-in visual tools (Chart + SVG) availability switch. */

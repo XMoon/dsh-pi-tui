@@ -568,6 +568,10 @@ function setup(options: {
         refresh: async () => {},
         mutate: async () => ({ kind: 'rejected' as const, reason: 'not mounted' }),
       },
+      actionCards: {
+        read: () => ({ kind: 'unavailable' as const, reason: 'not mounted' }),
+        setEnabled: async () => ({ kind: 'rejected' as const, reason: 'not mounted' }),
+      },
       acpStartupPreference: remote?.configAcp ?? {
         read: () => pref.state,
         setAutoStart: async (value: boolean, revision: number, generation: object) => {

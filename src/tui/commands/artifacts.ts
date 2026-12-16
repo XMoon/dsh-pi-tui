@@ -10,6 +10,7 @@
 
 import type { CommandInvocation, CommandResult } from '@deepseek-ai/dsh-commands'
 import type { TuiApp } from '../../tui-app.ts'
+import { stripActionCardFences } from '../presentation/action-cards.ts'
 import type { SubmissionComposerPort } from '../../app/submission/composer-port.ts'
 import { isCancellation, runOwned } from '../../runtime/process/tasks.ts'
 import { safeErrorMessage } from '../../runtime/process/errors.ts'
@@ -435,8 +436,9 @@ export function createArtifactsCommands(deps: ArtifactsCommandDeps): ArtifactsCo
         const scope = await runner.requireLiveSessionScope()
         // The last assistant-message text comes from the exact owner the scope
         // pins (the facade throws on a stale scope, never a stale read).
-        const text = await runner.lastAssistantText(scope)
-        if (text === undefined) return { kind: 'error', text: 'no assistant message yet' }
+        const rawText = await runner.lastAssistantText(scope)
+        if (rawText === undefined) return { kind: 'error', text: 'no assistant message yet' }
+        const text = stripActionCardFences(rawText)
         if (text === '') return { kind: 'error', text: 'last assistant message has no text' }
         // Issue #7: the SAME client-local shared user-clipboard policy as the
         // fullscreen drag selection (src/client/clipboard/copy.ts): an independent

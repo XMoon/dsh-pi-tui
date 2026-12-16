@@ -51,7 +51,7 @@ import { formatShellSettingValue } from '../presentation/settings-values.ts'
 import { resolveThemeSelection, themePickerRows } from '../../app/surface/theme-selection.ts'
 import { commitPersistedSetting, readPersistedSetting, resolvePersistedSettingOwner, type PersistedSettingCommitOutcome, type PersistedSettingRecord } from '../../app/client-extensions/persisted-setting.ts'
 import { normalizePersistedTheme } from '../../domain/display/theme-selection.ts'
-import { SETTINGS_WRITE_NOT_DISPATCHED_CODE, serializeTuiSettingsMutation, type ConfigPort, type TuiSettingsDoc, type VisualToolsState, type WebProviderMutationOutcome, type WebProviderSettings, type WebStartupPreferenceState, type SectionRead, type SectionMutationOutcome, type SessionLogUpload, type AgentLoopSettings, type ShellExecutionSettings } from '../../runtime/config-port.ts'
+import { SETTINGS_WRITE_NOT_DISPATCHED_CODE, serializeTuiSettingsMutation, type ActionCardsConfig, type ConfigPort, type TuiSettingsDoc, type VisualToolsState, type WebProviderMutationOutcome, type WebProviderSettings, type WebStartupPreferenceState, type SectionRead, type SectionMutationOutcome, type SessionLogUpload, type AgentLoopSettings, type ShellExecutionSettings } from '../../runtime/config-port.ts'
 import { GATEWAY_PRE_INVOCATION_CODES } from '../../runtime/write-outcome.ts'
 import { webBillingEligibilityReason, webProviderSelectRefusal } from '../../domain/web-provider-settings.ts'
 import {
@@ -2257,6 +2257,100 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
     return { outcome: 'verified', verifiedValue: expected ? 'On' : 'Off' }
   }
 
+  /** The official `action-cards.enabled` row in Conversation. An absent
+   * namespace hides the row; only a ready Host section is editable. */
+  const actionCardsRowOf = (
+    read: SectionRead<ActionCardsConfig>,
+    readiness: 'ready' | 'stale' | 'unavailable',
+  ): SettingsWorkspaceRow[] => {
+    if (read.kind === 'unavailable') return []
+    const ready = read.kind === 'ready'
+    const editable = ready && readiness === 'ready'
+    const value = ready ? (read.effective.enabled ? 'On' : 'Off') : 'Current unknown'
+    return [{
+      id: 'action-cards',
+      category: 'conversation',
+      label: 'Action cards',
+      summary: value,
+      ...(ready ? { value } : {}),
+      scope: 'DSH Host profile · action-cards',
+      freshness: ready && readiness === 'ready' ? 'ready' : 'last-known',
+      description: 'Show optional Action Cards below answers and report your choices back to the conversation. '
+        + 'Off stops listing and loading the recommendation skills; existing cards remain visible and dismissible. '
+        + 'This is the official action-cards Host switch.',
+      edit: {
+        field: 'action-cards',
+        primary: 'persisted',
+        retryOnlyWhenDefinite: true,
+        ...(ready ? { revision: read.revision, generation: read.generation } : {}),
+        options: editable
+          ? [
+              { value: 'On', label: 'On', available: true, current: read.effective.enabled },
+              { value: 'Off', label: 'Off', available: true, current: !read.effective.enabled },
+            ]
+          : [],
+        runtime: 'Applies to future recommendation skills; existing cards remain visible',
+        persisted: ready
+          ? `${read.effective.enabled ? 'On' : 'Off'} · ${read.overridden.enabled ? 'Differs from base' : 'Matches base'}`
+          : 'Current unknown',
+      },
+    }]
+  }
+
+  /** Commit `action-cards.enabled` at the exact revision/generation and verify
+   * a same-generation authoritative readback before reporting Saved. */
+  const commitActionCards = async (
+    value: string,
+    revision: number | undefined,
+    generation: object | undefined,
+  ): Promise<SettingsWorkspaceCommitOutcome> => {
+    if (value !== 'On' && value !== 'Off') {
+      return { outcome: 'not-saved', reason: `"${value}" is not an Action cards candidate` }
+    }
+    if (revision === undefined || generation === undefined) {
+      return { outcome: 'not-saved', reason: 'the Host setting exposed no revision this choice could be based on' }
+    }
+    if (runner.config.configReadiness() !== 'ready') {
+      return { outcome: 'not-saved', reason: 'the Host settings are not current; the Action cards setting was not changed' }
+    }
+    const base = runner.config.actionCards.read()
+    if (base.kind !== 'ready') {
+      return { outcome: 'not-saved', reason: 'the Host Action cards setting is unavailable; nothing was changed' }
+    }
+    if (base.revision !== revision || !Object.is(base.generation, generation)) {
+      return { outcome: 'not-saved', reason: 'the Host settings changed since this choice was read; refresh to review' }
+    }
+    let outcome: SectionMutationOutcome
+    try {
+      outcome = await runner.config.actionCards.setEnabled(value === 'On', revision, generation)
+    } catch (error) {
+      return { outcome: 'indeterminate', reason: safeErrorMessage(error) }
+    }
+    if (outcome.kind === 'conflict') {
+      return { outcome: 'not-saved', reason: `${outcome.reason}; refresh to review` }
+    }
+    if (outcome.kind === 'rejected') {
+      return { outcome: 'not-saved', reason: outcome.reason }
+    }
+    if (outcome.kind === 'outcome-unconfirmed') {
+      return { outcome: 'indeterminate', reason: outcome.reason }
+    }
+    const readback = runner.config.configReadiness() === 'ready'
+      ? runner.config.actionCards.read()
+      : undefined
+    if (readback === undefined || readback.kind !== 'ready' || !Object.is(readback.generation, generation)) {
+      return { outcome: 'unverified', reason: 'Could not check the original Host after saving.' }
+    }
+    const expected = value === 'On'
+    if (readback.effective.enabled !== expected) {
+      return {
+        outcome: 'unverified',
+        reason: `The Host now reads ${readback.effective.enabled ? 'On' : 'Off'}; another writer may have changed it.`,
+      }
+    }
+    return { outcome: 'verified', verifiedValue: value }
+  }
+
   /** The TUI-settings-document writers. Deliberately NARROWER than
    *  {@link SettingsWorkspaceWritableField}: the Host visual-tools switch and
    *  the two runtime-only disclosure fields have no document field at all, so
@@ -2453,6 +2547,7 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
         case 'visual-tools': return commitVisualTools(request.value, request.revision, request.generation)
         case 'web-autostart': return commitWebAutostart(request.value, request.revision, request.generation)
         case 'session-log-upload': return commitSessionLogUpload(request.value, request.revision, request.generation)
+        case 'action-cards': return commitActionCards(request.value, request.revision, request.generation)
         case 'acp-autostart': return commitAcpAutostart(request.value, request.revision, request.generation)
         case 'display-preset': return commitDisplayPreset(request.value)
         case 'theme': return commitTheme(request.value)
@@ -3582,6 +3677,7 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
     const agentLoopSettings = runner.config.agentLoopSettings.read()
     const shellExecutionSettings = runner.config.shellExecutionSettings.read()
     const sessionLogUpload = runner.config.sessionLogUpload.read()
+    const actionCards = runner.config.actionCards.read()
     // ── C2-R3 + M6-1 F8: the five Agent rows' read facts ────────────────────
     // PERMISSIONS. The approval row exists for a LIVE, still-current captured
     // scope; the row's VALUE comes from the ONE session-policy observation
@@ -3969,6 +4065,7 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
             retryable: false,
           },
         },
+        ...actionCardsRowOf(actionCards, configReadiness),
         {
           // C2-R2: APPLY-FIRST. The live fact is the chord the keymap really
           // resolves (`applyHomeEndKeyMode` is the ONE writer).

@@ -104,6 +104,10 @@ export const SETTINGS_DIRECT_PAGE_STUBS = {
     refresh: async () => {},
     mutate: async () => ({ kind: 'rejected' as const, reason: 'not mounted' }),
   },
+  actionCards: {
+    read: () => ({ kind: 'unavailable' as const, reason: 'not mounted' }),
+    setEnabled: async () => ({ kind: 'rejected' as const, reason: 'not mounted' }),
+  },
 } as const
 
 /**
@@ -127,5 +131,6 @@ export function settingsDirectPageConfig(config: Record<string, unknown>): Recor
     agentLoopSettings: { ...SETTINGS_DIRECT_PAGE_STUBS.agentLoopSettings, ...(own.agentLoopSettings ?? {}) },
     shellExecutionSettings: { ...SETTINGS_DIRECT_PAGE_STUBS.shellExecutionSettings, ...(own.shellExecutionSettings ?? {}) },
     sessionLogUpload: { ...SETTINGS_DIRECT_PAGE_STUBS.sessionLogUpload, ...(own.sessionLogUpload ?? {}) },
+    actionCards: { ...SETTINGS_DIRECT_PAGE_STUBS.actionCards, ...(own.actionCards ?? {}) },
   }
 }

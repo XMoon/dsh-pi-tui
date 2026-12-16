@@ -62,6 +62,8 @@ export const SESSIONLESS_COMMANDS = new Set([
   // delivered files. With no session it must answer "No delivered files"
   // directly instead of creating a Session just to say so.
   'deliverables',
+  // `/card` (Action Cards) is a Client-local PiTui overlay/action entry.
+  'card',
   // `/reload-client` (M4 PR4) reloads the split Client PROCESS from the
   // installed build — it never needs a Session and must not create one on a
   // first-boot invocation (a sessionless split Client is a legal reload).
@@ -150,6 +152,8 @@ export const LOCAL_COMMANDS = new Set([
   // Delivered files PR1: `/deliverables` is a Client-local transcript
   // presentation command (selected Folder → PiTui overlay), never a Host line.
   'deliverables',
+  // `/card` opens the Action Card overlay or dispatches one explicit card act.
+  'card',
   // `/statusline` — the approved alias of `/footer`; `/status` is the
   // `/settings` alias (see the registration comments: both pairings are
   // explicit aliases, and the near-synonym rule stays for NEW commands).

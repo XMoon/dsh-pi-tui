@@ -171,6 +171,8 @@ export interface RemoteApplicationSources {
   /** The R2 Remote terminal-progress Host evidence stream (the ONLY main
    *  terminal-outcome authority on this branch). */
   readonly terminalProgress: RemoteTerminalProgressSource
+  /** Official Action Cards user actions and plugin catalog reads. */
+  readonly actionCards?: import('../runtime/action-cards-port.ts').ActionCardsPort
 }
 
 /**
@@ -565,6 +567,9 @@ export interface RunnerStartupSettlement {
 export interface RemoteSessionFactsSource {
   sessionStatus: SessionReader['sessionStatus']
   plan(sessionId: string): { readonly active: boolean; readonly pending: boolean } | undefined
+  /** Official root-Session Action Cards projection view, or undefined when
+   * the projection is not current/unavailable. */
+  actionCards?(sessionId: string): import('@deepseek-ai/dsh-action-cards/types').ActionCardView | undefined
   running(sessionId: string): boolean | undefined
   /** The §6.5 transport identity capture/compare pair (Connection
    *  generation + exact binding object; see the owning module). */

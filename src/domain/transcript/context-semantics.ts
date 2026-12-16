@@ -205,6 +205,7 @@ export function contextIconSemantic(source: unknown): IconSemantic {
       return readString(record ?? {}, 'form') === 'notice' ? 'context-notice' : 'context-plugin'
     }
     case 'subagent-settled': return 'context-notice'
+    case 'action-cards': return 'context-notice'
     case 'session-reference': return 'context-recall'
     default: return 'context-generic'
   }

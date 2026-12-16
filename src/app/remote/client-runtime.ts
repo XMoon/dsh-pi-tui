@@ -52,6 +52,8 @@ import workspaceRemote from '@deepseek-ai/dsh-api-workspace-controller/remote'
 import scheduleRemote from '@deepseek-ai/dsh-schedule/remote'
 import agentTeamsRemote from '@deepseek-ai/dsh-agent-team/remote'
 import cuaRemote from '@deepseek-ai/dsh-cua/remote'
+import actionCardsRemote from '@deepseek-ai/dsh-action-cards/remote'
+import pluginRecommendationsRemote from '@deepseek-ai/dsh-plugin-recommendations/remote'
 import { PI_TUI_CLIENT_CONTRIBUTION } from '../../runtime/remote/pi-tui-remote-contribution.ts'
 import type {
   RemoteLogicalStreamLike,
@@ -60,6 +62,8 @@ import type {
 import type { RemoteWorkspaceFollowFrameLike } from '../../runtime/remote/session-lifecycle-remote.ts'
 import type { RemoteConnectionGeneration } from '../../runtime/remote/session-reader-remote.ts'
 import { mergeCause } from './dispose-cause.ts'
+
+export type { ActionCardsPort } from '../../runtime/action-cards-port.ts'
 
 type TypertClientModule = typeof typertRegistryClient
 type ConnectionClientModule = typeof import('@deepseek-ai/dsh-client-connection/client')
@@ -386,6 +390,10 @@ export const REMOTE_CONTRIBUTIONS = [
   // (system/applications/PTC/requests). The Host provider remains the only
   // permission authority; this contribution only publishes its Client face.
   cuaRemote,
+  // Official Action Cards: card decisions and catalog details for the
+  // official cards below a root Session's answer.
+  actionCardsRemote,
+  pluginRecommendationsRemote,
 ] as const
 
 /**
@@ -414,6 +422,8 @@ export const REMOTE_CONTRIBUTION_SPECIFIERS = [
   '@deepseek-ai/dsh-schedule/remote',
   '@deepseek-ai/dsh-agent-team/remote',
   '@deepseek-ai/dsh-cua/remote',
+  '@deepseek-ai/dsh-action-cards/remote',
+  '@deepseek-ai/dsh-plugin-recommendations/remote',
 ] as const
 
 /** The official Client-side modules and generated `/remote` contributions one

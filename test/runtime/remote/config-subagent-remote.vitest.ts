@@ -451,6 +451,13 @@ function defaultHostNamespaces(): Namespace[] {
       value: { enabled: false },
       revision: 6,
     },
+    {
+      ns: 'action-cards',
+      base: { enabled: true },
+      user: { enabled: false },
+      value: { enabled: false },
+      revision: 9,
+    },
   ]
 }
 
@@ -587,4 +594,91 @@ test('session log false is a real value; Reset sends the official unset and may 
   assert.equal(readback.kind, 'ready')
   if (readback.kind !== 'ready') return
   assert.equal(readback.effective.enabled, true, 'the official readback may return On after Reset')
+})
+
+test('Action Cards projects the Host switch and confirms its revision-checked write from a same-generation readback', async () => {
+  const fixture = makeHostPort()
+  await fixture.port.describe()
+  const opened = fixture.port.actionCards.read()
+  assert.equal(opened.kind, 'ready')
+  if (opened.kind !== 'ready') return
+  assert.equal(opened.generation, fixture.generationIdentity)
+  assert.equal(opened.revision, 9)
+  assert.deepEqual(opened.effective, { enabled: false })
+  assert.deepEqual(opened.inherited, { enabled: true })
+  assert.deepEqual(opened.overridden, { enabled: true })
+
+  assert.deepEqual(
+    await fixture.port.actionCards.setEnabled(true, opened.revision, opened.generation),
+    { kind: 'accepted' },
+  )
+  assert.equal(fixture.calls.length, 1)
+  assert.deepEqual(fixture.calls[0], {
+    ns: 'action-cards',
+    ops: [{ op: 'set', path: ['enabled'], value: true }],
+    revision: 9,
+  })
+  const readback = fixture.port.actionCards.read()
+  assert.equal(readback.kind, 'ready')
+  if (readback.kind !== 'ready') return
+  assert.equal(readback.generation, opened.generation)
+  assert.equal(readback.revision, 10)
+  assert.deepEqual(readback.effective, { enabled: true })
+  assert.deepEqual(readback.inherited, { enabled: true })
+  assert.deepEqual(readback.overridden, { enabled: false })
+})
+
+test('Action Cards refuses a moved revision or replaced Host generation before dispatch and stays unchanged', async () => {
+  const fixture = makeHostPort()
+  await fixture.port.describe()
+  const opened = fixture.port.actionCards.read()
+  assert.equal(opened.kind, 'ready')
+  if (opened.kind !== 'ready') return
+
+  const movedRevision = await fixture.port.actionCards.setEnabled(true, opened.revision + 1, opened.generation)
+  assert.equal(movedRevision.kind, 'conflict')
+  assert.equal(fixture.calls.length, 0)
+
+  fixture.advanceGeneration()
+  const replaced = await fixture.port.actionCards.setEnabled(true, opened.revision, opened.generation)
+  assert.equal(replaced.kind, 'rejected')
+  assert.equal(fixture.calls.length, 0)
+
+  await fixture.port.describe()
+  const current = fixture.port.actionCards.read()
+  assert.equal(current.kind, 'ready')
+  if (current.kind !== 'ready') return
+  assert.notEqual(current.generation, opened.generation)
+  assert.equal(current.revision, 9)
+  assert.deepEqual(current.effective, { enabled: false })
+})
+
+test('Action Cards reports an absent Host section as unavailable and follows an explicit refresh once mounted', async () => {
+  const fixture = makeHostPort({ namespaces: [] })
+  await fixture.port.describe()
+  assert.deepEqual(fixture.port.actionCards.read(), {
+    kind: 'unavailable',
+    reason: 'the official Host settings section is not mounted',
+  })
+
+  fixture.namespaces.push({
+    ns: 'action-cards',
+    base: { enabled: true },
+    user: { enabled: true },
+    value: { enabled: true },
+    revision: 4,
+  })
+  await fixture.port.describe()
+  const mounted = fixture.port.actionCards.read()
+  assert.equal(mounted.kind, 'ready')
+  if (mounted.kind !== 'ready') return
+  assert.equal(mounted.revision, 4)
+  assert.deepEqual(mounted.effective, { enabled: true })
+
+  fixture.namespaces.find(item => item.ns === 'action-cards')!.revision = 5
+  fixture.namespaces.find(item => item.ns === 'action-cards')!.value = { enabled: false }
+  await fixture.port.describe()
+  const refreshed = fixture.port.actionCards.read()
+  assert.equal(refreshed.kind, 'ready')
+  if (refreshed.kind === 'ready') assert.deepEqual(refreshed.effective, { enabled: false })
 })
