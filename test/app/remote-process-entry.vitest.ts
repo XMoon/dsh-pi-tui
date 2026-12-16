@@ -13,11 +13,12 @@
 
 import assert from 'node:assert/strict'
 import { test, type TestContext } from 'vitest'
-import { mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import { dirname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { createRequire } from 'node:module'
+import { withFileLock, writeFileAtomic } from '@deepseek-ai/dsh-atomic-write'
 import { Context, symbols } from '@deepseek-ai/cordis'
 import { PI_TUI_EXTENSIONS_SERVICE } from '../../src/extensions.ts'
 import { hostShellPathLiteralDialectOf, startLocalClient, type LocalClientStatus } from '../../src/app/remote-process/client-bootstrap.ts'
@@ -1595,9 +1596,161 @@ test('official Computer Use provisioning preserves a symlinked USER patch and is
     assert.match(first, /retain USER comment/u)
     assert.match(first, /id: cua-runtime/u)
     assert.match(first, /enabled: false/u)
+    assert.equal(statSync(target).mode & 0o777, 0o600, 'provisioned USER patch must be owner-private')
   } else {
     assert.equal(first, initial)
   }
+  const inodeAfterFirst = statSync(target).ino
   await provisionComputerUseProfile(anchor, profile)
   assert.equal(readFileSync(target, 'utf8'), first)
+  if (supported && process.platform !== 'win32') {
+    assert.equal(statSync(target).ino, inodeAfterFirst, 'an already-composed profile must not be rewritten')
+  }
+})
+
+test('official Computer Use provisioning preserves an existing official composition without rewriting', async t => {
+  const root = testLifecycle({ after: t.onTestFinished }).tempDir('dsh-cua-provision-official-')
+  const supported = process.platform === 'darwin' || process.platform === 'win32'
+  const anchor = supported
+    ? fileURLToPath(new URL('../../package.json', import.meta.url))
+    : join(root, 'unused-installation', 'package.json')
+  const profile = join(root, 'profile')
+  mkdirSync(profile)
+  writeFileSync(join(profile, 'package.json'), JSON.stringify({
+    name: 'fixture-profile',
+    private: true,
+    dsh: { profile: { bundles: ['@deepseek-ai/dsh-base'] } },
+    dependencies: {},
+  }))
+  const patchPath = join(profile, 'cordis.patch.yml')
+  const initial = supported
+    ? `# existing official composition\n${readFileSync(createRequire(anchor).resolve('@deepseek-ai/dsh-web-app/cua.patch.yml'), 'utf8')}`
+    : '[]\n'
+  writeFileSync(patchPath, initial, { mode: 0o600 })
+  const before = readFileSync(patchPath, 'utf8')
+  const inodeBefore = statSync(patchPath).ino
+  await provisionComputerUseProfile(anchor, profile)
+  assert.equal(readFileSync(patchPath, 'utf8'), before,
+    supported ? 'an existing official composition must not be rewritten' : 'unsupported platforms must leave the profile patch untouched')
+  if (process.platform !== 'win32') assert.equal(statSync(patchPath).ino, inodeBefore)
+})
+
+test('official Computer Use provisioning refuses partial or ambiguous declarations without writing', async t => {
+  const root = testLifecycle({ after: t.onTestFinished }).tempDir('dsh-cua-provision-refusal-')
+  const supported = process.platform === 'darwin' || process.platform === 'win32'
+  const anchor = supported
+    ? fileURLToPath(new URL('../../package.json', import.meta.url))
+    : join(root, 'unused-installation', 'package.json')
+  for (const [label, patchText] of [
+    ['partial', "- insert:\n    - id: ui-cua\n      name: '@deepseek-ai/dsh-cua'\n"],
+    ['ambiguous', "- insert:\n    - id: ui-cua\n      name: '@xmoon76/not-cua'\n    - id: cua-runtime\n      name: '@deepseek-ai/dsh-cua/runtime-group'\n      config: []\n"],
+  ] as const) {
+    const profile = join(root, label)
+    mkdirSync(profile)
+    writeFileSync(join(profile, 'package.json'), JSON.stringify({
+      name: 'fixture-profile',
+      private: true,
+      dsh: { profile: { bundles: ['@deepseek-ai/dsh-base'] } },
+      dependencies: {},
+    }))
+    const patchPath = join(profile, 'cordis.patch.yml')
+    writeFileSync(patchPath, patchText, { mode: 0o600 })
+    const before = readFileSync(patchPath, 'utf8')
+    const inodeBefore = statSync(patchPath).ino
+    if (supported) {
+      await assert.rejects(provisionComputerUseProfile(anchor, profile), /incomplete or ambiguous/u,
+        `${label}: incomplete or ambiguous Computer Use declarations must be refused`)
+    } else {
+      await provisionComputerUseProfile(anchor, profile)
+    }
+    assert.equal(readFileSync(patchPath, 'utf8'), before,
+      supported ? `${label}: refusal must preserve the original bytes` : `${label}: unsupported platforms must leave the profile patch untouched`)
+    assert.equal(statSync(patchPath).mode & 0o777, 0o600)
+    if (process.platform !== 'win32') assert.equal(statSync(patchPath).ino, inodeBefore)
+  }
+})
+
+test('official Computer Use provisioning serializes with a concurrent official profile writer', async t => {
+  const life = testLifecycle({ after: t.onTestFinished })
+  const root = life.tempDir('dsh-cua-provision-lock-')
+  const supported = process.platform === 'darwin' || process.platform === 'win32'
+  const anchor = supported
+    ? fileURLToPath(new URL('../../package.json', import.meta.url))
+    : join(root, 'unused-installation', 'package.json')
+  // Warm the official module cache so the lock-contention observation below is
+  // about the profile lock, not first-import latency.
+  const warm = join(root, 'warm')
+  mkdirSync(warm)
+  writeFileSync(join(warm, 'package.json'), JSON.stringify({
+    name: 'fixture-profile',
+    private: true,
+    dsh: { profile: { bundles: ['@deepseek-ai/dsh-base'] } },
+    dependencies: {},
+  }))
+  writeFileSync(join(warm, 'cordis.patch.yml'), '[]\n', { mode: 0o600 })
+  await provisionComputerUseProfile(anchor, warm)
+
+  const profile = join(root, 'profile')
+  mkdirSync(profile)
+  const manifestPath = join(profile, 'package.json')
+  writeFileSync(manifestPath, JSON.stringify({
+    name: 'fixture-profile',
+    private: true,
+    dsh: { profile: { bundles: ['@deepseek-ai/dsh-base'] } },
+    dependencies: {},
+  }))
+  const patchPath = join(profile, 'cordis.patch.yml')
+  writeFileSync(patchPath, '[]\n', { mode: 0o600 })
+  const before = readFileSync(patchPath, 'utf8')
+  const inodeBefore = statSync(patchPath).ino
+  if (!supported) {
+    await provisionComputerUseProfile(anchor, profile)
+    assert.equal(readFileSync(patchPath, 'utf8'), before, 'unsupported platforms must leave the profile patch untouched')
+    if (process.platform !== 'win32') assert.equal(statSync(patchPath).ino, inodeBefore)
+    return
+  }
+  const acquired = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+  life.defer(() => release.resolve())
+  const writer = withFileLock(manifestPath, async () => {
+    try {
+      await writeFileAtomic(patchPath, '# concurrent official writer\n[]\n', { mode: 0o600 })
+    } catch (error) {
+      acquired.reject(error)
+      throw error
+    }
+    acquired.resolve()
+    await release.promise
+  })
+  let provisioning: Promise<void> | undefined
+  try {
+    await acquired.promise
+    provisioning = provisionComputerUseProfile(anchor, profile)
+    // Negative fact: with the shared profile lock the warm provisioner must stay
+    // pending while the official writer holds it. The bounded observation window
+    // is the contention proof: without the lock, its tiny cached write settles
+    // well before the window ends.
+    const lockObservationMs = 200
+    const settledWhileLocked = await Promise.race([
+      provisioning.then(() => true, () => true),
+      new Promise<boolean>(resolve => {
+        // bounded negative observation window for the shared profile lock contention
+        setTimeout(() => resolve(false), lockObservationMs)
+      }),
+    ])
+    assert.equal(settledWhileLocked, false, 'provisioning did not wait for the official profile writer lock')
+    assert.equal(readFileSync(patchPath, 'utf8'), '# concurrent official writer\n[]\n',
+      'provisioning wrote the patch while another official writer held the lock')
+    release.resolve()
+    await writer
+    await provisioning
+    const final = readFileSync(patchPath, 'utf8')
+    assert.match(final, /concurrent official writer/u)
+    assert.match(final, /id: ui-cua/u)
+    assert.match(final, /id: cua-runtime/u)
+    assert.equal(statSync(patchPath).mode & 0o777, 0o600)
+  } finally {
+    release.resolve()
+    await Promise.allSettled([writer, ...(provisioning === undefined ? [] : [provisioning])])
+  }
 })
