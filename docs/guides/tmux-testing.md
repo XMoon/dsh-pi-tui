@@ -159,7 +159,7 @@ private `/tmp/tui-demo.XXXXXX/` (`.txt` plain + `.html` colored).
    running, Enter showing the output viewer, and the completion notification
    being handled by the model.
 3. **Subagent viewing — mode-aware**: `/tasks` → the subagent rows must
-   read `subagent · <label> · continuable` / `· one-shot` (mode is part of
+   read `<label> · continuable` / `· one-shot` (mode is part of
    the label; a long label truncates, the mode never does). Enter on a
    **continuable** child opens the INTERACTIVE viewer:
    - the header keeps the MAIN session title and the subject bar under it

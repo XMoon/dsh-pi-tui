@@ -726,7 +726,7 @@ test('Enter routes a Quick Subagent through the real typed enterView authority',
   h.vt.sendInput('\x1b[B')
   await h.vt.waitForRender()
   assert.equal(h.app.taskQuickFocusedForTest(), true, 'Down transfers focus to Quick')
-  assert.ok(view(h.vt).includes('subagent · review'), `the real Task projection paints the child row after entry:\n${view(h.vt)}`)
+  assert.ok(view(h.vt).includes('review · continuable'), `the real Task projection paints the child row after entry:\n${view(h.vt)}`)
   h.vt.sendInput('\r')
   await h.vt.waitForRender()
 

@@ -219,9 +219,9 @@ test('real Fullscreen Tracked Work paints every retained settled Subagent branch
   const joined = viewport.join('\n')
   assert.ok(joined.includes('── Subagents / transcripts ──'), `the subagents group is painted:\n${joined}`)
   assert.ok(!joined.includes('── Jobs'), `no Jobs group exists without Job rows:\n${joined}`)
-  const parentIndex = viewport.findIndex(line => line.includes('subagent · parent'))
-  const childIndex = viewport.findIndex(line => line.includes('subagent · child'))
-  const leafIndex = viewport.findIndex(line => line.includes('subagent · nested leaf'))
+  const parentIndex = viewport.findIndex(line => line.includes('parent · continuable'))
+  const childIndex = viewport.findIndex(line => line.includes('child · one-shot'))
+  const leafIndex = viewport.findIndex(line => line.includes('nested leaf · one-shot'))
   assert.ok(parentIndex >= 0 && childIndex > parentIndex && leafIndex > childIndex,
     `the settled tree paints in catalog pre-order:\n${joined}`)
   assert.ok(viewport[parentIndex]!.includes('· continuable'), `the parent keeps its mode suffix:\n${viewport[parentIndex]}`)

@@ -33,9 +33,10 @@ import type {
   TerminalCallView,
   ToolCallView,
   ToolResultView,
+  WebSource,
 } from '@deepseek-ai/dsh-tools'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
-import type { ToolPresenter } from './tool-presentation.ts'
+import { parseApplyPatchInput, type ToolPresenter } from './tool-presentation.ts'
 
 /** Parse one tool-call args JSON payload (undefined when malformed). */
 function parseArgs(argsRaw: string): Record<string, unknown> | undefined {
@@ -77,19 +78,17 @@ function editDiffView(name: string, args: Record<string, unknown>): DiffCallView
   }
 }
 
-/** The apply-patch style multi-file diff view (a patch text argument). */
+/** The apply-patch multi-file diff view (the 0.3.0 `args.input` contract). */
 function patchDiffView(args: Record<string, unknown>): DiffCallView | undefined {
-  const patch = stringOf(args.patch)
-  if (patch === undefined) return undefined
-  // A bounded path extraction from unified-diff headers (the card needs one
-  // entry per file the patch touches; the diff body itself stays in newText).
-  const paths = [...patch.matchAll(/^--- a\/(\S+)$/gm)].map(match => match[1]!)
-  if (paths.length === 0) return undefined
+  const input = args['input']
+  if (typeof input !== 'string') return undefined
+  const parsed = parseApplyPatchInput(input)
+  if (parsed === undefined) return undefined
   return {
     card: 'diff',
-    title: `Apply patch (${paths.length} ${paths.length === 1 ? 'file' : 'files'})`,
-    diffs: paths.map(path => ({ path, oldText: null, newText: patch })),
-    locations: paths.map(path => ({ path })),
+    title: `Apply patch (${parsed.files.length} ${parsed.files.length === 1 ? 'file' : 'files'})`,
+    diffs: [...parsed.diffs],
+    ...parsed.locations.length > 0 ? { locations: [...parsed.locations] } : {},
   }
 }
 
@@ -181,6 +180,43 @@ function diffsOf(record: Record<string, unknown>): FileDiff[] | undefined {
   return narrowed
 }
 
+/** Whether a value has the official WebSource display shape (upstream
+ * `isWebSource` parity). */
+function isWebSource(value: unknown): value is WebSource {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false
+  const { url, title, snippet, publishedAt } = value as Record<string, unknown>
+  return typeof url === 'string'
+    && (title === undefined || typeof title === 'string')
+    && (snippet === undefined || typeof snippet === 'string')
+    && (publishedAt === undefined || typeof publishedAt === 'string')
+}
+
+/** Narrow a completed web tool's result metadata exactly like the tool's own
+ * `searchMetaFromResult` / `fetchMetaFromResult`. Malformed metadata returns
+ * undefined so the generic result path stays authoritative. */
+function webResultView(name: string, record: Record<string, unknown> | undefined): ToolResultView | undefined {
+  if (record === undefined) return undefined
+  if (name === 'web_search') {
+    const { sources, truncated, answer } = record
+    if (!Array.isArray(sources) || !sources.every(isWebSource)) return undefined
+    if (typeof truncated !== 'boolean') return undefined
+    if (answer !== undefined && typeof answer !== 'string') return undefined
+    return {
+      card: 'web',
+      kind: 'search',
+      sources,
+      truncated,
+      ...answer === undefined ? {} : { answer },
+    }
+  }
+  if (name === 'web_fetch') {
+    const { url, statusCode, truncated } = record
+    if (typeof url !== 'string' || typeof statusCode !== 'number' || typeof truncated !== 'boolean') return undefined
+    return { card: 'web', kind: 'fetch', url, statusCode, truncated }
+  }
+  return undefined
+}
+
 /**
  * The settled-result view derived from the call NAME plus the tool-authored
  * result metadata, mirroring the dsh-web Client tool cards (R11 Web parity).
@@ -241,7 +277,16 @@ function metaPathView(
   // The hunks are reported by the metadata, so no text-content gate applies
   // (Web `diffCardModel` parity).
   const diffs = record === undefined ? undefined : diffsOf(record)
-  if (diffs !== undefined) return { card: 'diff', diffs }
+  if (diffs !== undefined) {
+    return {
+      card: 'diff',
+      ...name === 'apply_patch' && record?.['stopped'] === true ? { title: 'Apply patch (stopped)' } : {},
+      diffs,
+    }
+  }
+
+  const web = webResultView(name, record)
+  if (web !== undefined) return web
 
   // Branch B — "write with result path": a SUCCESS `write` whose RESULT
   // declares a non-empty `meta.path` rebuilds its diff from the call `content`

@@ -15,7 +15,7 @@
 
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import type {
-  FileDiff, ToolCallView, ToolResult, ToolResultView, WebFetchResultView, WebSearchResultView,
+  FileDiff, FileLocation, ToolCallView, ToolResult, ToolResultView, WebFetchResultView, WebSearchResultView,
 } from '@deepseek-ai/dsh-tools'
 import { finalizedBlockFallbackText } from '../../domain/transcript/content-blocks.ts'
 import { fileAttachmentSummary } from '../../domain/media/file-summary.ts'
@@ -63,6 +63,11 @@ const TOOL_VARIANTS: Record<string, ToolVariant> = {
   glob: 'search',
   write: 'write',
   edit: 'edit',
+  apply_patch: 'edit',
+  read_image: 'read',
+  document_render: 'read',
+  document_convert: 'others',
+  document_recalculate: 'others',
   ...Object.fromEntries(PTC_PROGRAM_TOOL_NAMES.map(name => [name, 'code' as const])),
   // The model-facing skill loader is a read-class tool (its presentCall
   // reports kind: 'read'); the static fallback must agree so a replay
@@ -140,6 +145,14 @@ const TUI_TOOL_TITLES: Record<string, string> = {
   get_goal: 'Read Goal',
   create_goal: 'Create Goal',
   update_goal: 'Update Goal',
+  apply_patch: 'Apply patch',
+  read_image: 'Read image',
+  todo_write: 'Update todo list',
+  subagent_fork: 'Subagent fork',
+  document_render: 'Render document',
+  document_convert: 'Convert document',
+  document_recalculate: 'Recalculate document',
+  session_send_message: 'Send session message',
 }
 
 /** The goal tool family (all three share the `{"goal":…}` result shape). */
@@ -958,6 +971,162 @@ function pickString(args: Record<string, unknown>, keys: readonly string[]): str
   return undefined
 }
 
+/** The display-only projection of one Codex-style apply_patch input. */
+export interface ParsedApplyPatch {
+  /** Distinct touched paths in operation order, including move destinations. */
+  readonly files: readonly string[]
+  /** Call-time diffs: additions and updates, with a move keeping its source path. */
+  readonly diffs: readonly FileDiff[]
+  /** Every affected path, matching the upstream presentPatchCall locations. */
+  readonly locations: readonly FileLocation[]
+}
+
+/**
+ * Parse an apply_patch input for display, mirroring the upstream
+ * `dsh-fs-patch` syntax and `presentPatchCall` projection without importing
+ * the private sub-dependency. Invalid syntax returns undefined so the caller
+ * keeps the generic card.
+ */
+export function parseApplyPatchInput(input: string): ParsedApplyPatch | undefined {
+  const BEGIN = '*** Begin Patch'
+  const END = '*** End Patch'
+  const ADD = '*** Add File: '
+  const DELETE = '*** Delete File: '
+  const UPDATE = '*** Update File: '
+  const MOVE = '*** Move to: '
+  const EOF = '*** End of File'
+  interface ParsedHunk {
+    oldLines: string[]
+    newLines: string[]
+    endOfFile: boolean
+  }
+  type ParsedOperation =
+    | { kind: 'add'; path: string; content: string }
+    | { kind: 'delete'; path: string }
+    | { kind: 'update'; path: string; moveTo?: string; hunks: ParsedHunk[] }
+
+  const text = input.trim()
+  if (text === '') return undefined
+  let lines = text.split(/\r?\n/).map(line => line.endsWith('\r') ? line.slice(0, -1) : line)
+  if (
+    lines.length >= 4
+    && (lines[0] === '<<EOF' || lines[0] === "<<'EOF'" || lines[0] === '<<"EOF"')
+    && lines.at(-1)!.endsWith('EOF')
+  ) {
+    lines = lines.slice(1, -1)
+  }
+  if (lines.length < 2 || lines[0]!.trim() !== BEGIN || lines.at(-1)!.trim() !== END) return undefined
+
+  const operations: ParsedOperation[] = []
+  let ended = false
+  const updateClosed = (): boolean => {
+    const operation = operations.at(-1)
+    if (operation?.kind !== 'update') return true
+    const hunk = operation.hunks.at(-1)
+    return hunk !== undefined && (hunk.oldLines.length > 0 || hunk.newLines.length > 0)
+  }
+  const lastIndex = lines.length - 1
+  for (let index = 1; index < lines.length; index += 1) {
+    const raw = lines[index]!
+    const isEndLine = index === lastIndex
+    const operation = operations.at(-1)
+    const header = operation?.kind === 'update' && !isEndLine ? raw.replace(/\s+$/u, '') : raw.trim()
+    if (ended && !isEndLine) {
+      if (raw.trim() !== '') return undefined
+      continue
+    }
+    if (header === END) {
+      if (!updateClosed()) return undefined
+      ended = true
+      continue
+    }
+    if (header.startsWith(ADD)) {
+      if (!updateClosed()) return undefined
+      operations.push({ kind: 'add', path: header.slice(ADD.length), content: '' })
+      continue
+    }
+    if (header.startsWith(DELETE)) {
+      if (!updateClosed()) return undefined
+      operations.push({ kind: 'delete', path: header.slice(DELETE.length) })
+      continue
+    }
+    if (header.startsWith(UPDATE)) {
+      if (!updateClosed()) return undefined
+      operations.push({ kind: 'update', path: header.slice(UPDATE.length), hunks: [] })
+      continue
+    }
+    if (operations.length === 0 && header.startsWith('*** Environment ID:')) return undefined
+    if (operation?.kind === 'add' && raw.startsWith('+')) {
+      operation.content += `${raw.slice(1)}\n`
+      continue
+    }
+    if (operation?.kind === 'update') {
+      const trimmedEnd = raw.replace(/\s+$/u, '')
+      const previous = operation.hunks.at(-1)
+      const marker = trimmedEnd === '@@' || trimmedEnd.startsWith('@@ ')
+      if (previous?.endOfFile) {
+        if (trimmedEnd === '') continue
+        if (!marker) return undefined
+      }
+      if (previous === undefined && operation.moveTo === undefined && trimmedEnd.startsWith(MOVE)) {
+        operation.moveTo = trimmedEnd.slice(MOVE.length)
+        continue
+      }
+      if (marker) {
+        if (previous !== undefined && previous.oldLines.length === 0 && previous.newLines.length === 0) return undefined
+        operation.hunks.push({ oldLines: [], newLines: [], endOfFile: false })
+        continue
+      }
+      if (trimmedEnd === EOF) {
+        if (previous !== undefined) {
+          if (previous.oldLines.length === 0 && previous.newLines.length === 0) return undefined
+          previous.endOfFile = true
+        }
+        continue
+      }
+      const prefix = raw[0]
+      if (raw !== '' && prefix !== ' ' && prefix !== '+' && prefix !== '-') return undefined
+      let hunk = previous
+      if (hunk === undefined) {
+        hunk = { oldLines: [], newLines: [], endOfFile: false }
+        operation.hunks.push(hunk)
+      }
+      const content = raw.slice(1)
+      if (prefix === '+') hunk.newLines.push(content)
+      else if (prefix === '-') hunk.oldLines.push(content)
+      else {
+        hunk.oldLines.push(content)
+        hunk.newLines.push(content)
+      }
+      continue
+    }
+    return undefined
+  }
+  if (!ended || !updateClosed() || operations.length === 0) return undefined
+
+  const files: string[] = []
+  const seen = new Set<string>()
+  const addPath = (path: string): void => {
+    if (seen.has(path)) return
+    seen.add(path)
+    files.push(path)
+  }
+  const diffs: FileDiff[] = []
+  for (const operation of operations) {
+    addPath(operation.path)
+    if (operation.kind === 'add') {
+      diffs.push({ path: operation.path, oldText: null, newText: operation.content })
+    } else if (operation.kind === 'update') {
+      if (operation.moveTo !== undefined) addPath(operation.moveTo)
+      const oldText = operation.hunks.flatMap(hunk => hunk.oldLines).join('\n')
+      const newText = operation.hunks.flatMap(hunk => hunk.newLines).join('\n')
+      diffs.push({ path: operation.path, oldText: oldText === '' ? null : oldText, newText })
+    }
+  }
+  if (files.length === 0 && diffs.length === 0) return undefined
+  return { files, diffs, locations: files.map(path => ({ path })) }
+}
+
 /** The summary key preference for one row variant, falling back to the first
  * string arg value, then to the raw args text (Web deriveSummary). */
 function deriveSummary(name: string, argsRaw: string): string {
@@ -982,7 +1151,7 @@ function deriveSummary(name: string, argsRaw: string): string {
  * @param argsRaw - the raw arguments JSON.
  * @returns the tool-specific summary, or undefined when none applies.
  */
-function summarizeToolArgs(name: string, argsRaw: string): string | undefined {
+function summarizeToolArgs(name: string, argsRaw: string, cwd?: string): string | undefined {
   if (
     name === 'team_task_create'
     || name === 'team_task_list'
@@ -1066,6 +1235,38 @@ function summarizeToolArgs(name: string, argsRaw: string): string | undefined {
   const parsed = parseArgs(argsRaw)
   if (typeof parsed !== 'object' || parsed === null) return undefined
   const args = parsed as Record<string, unknown>
+  if (SUBAGENT_TOOL_NAMES.has(name)) {
+    const clean = (value: unknown): string | undefined => {
+      if (typeof value !== 'string') return undefined
+      const trimmed = value.trim()
+      return trimmed === '' || /[\r\n]/u.test(trimmed) ? undefined : trimmed
+    }
+    const subagentName = clean(args.name)
+    const description = clean(args.description)
+    if (subagentName !== undefined && description !== undefined && subagentName !== description) {
+      return `${subagentName} · ${description}`
+    }
+    return subagentName ?? description
+  }
+  if (name === 'apply_patch') {
+    const patchInput = args.input
+    if (typeof patchInput !== 'string') return undefined
+    const patch = parseApplyPatchInput(patchInput)
+    if (patch === undefined || patch.files.length === 0) return undefined
+    const first = relativizeToCwd(patch.files[0]!, cwd)
+    return patch.files.length === 1 ? first : `${first} (+${patch.files.length - 1})`
+  }
+  if (name === 'document_render' || name === 'document_convert' || name === 'document_recalculate') {
+    const input = args.input
+    return typeof input === 'string' && input !== '' ? relativizeToCwd(input, cwd) : undefined
+  }
+  if (name === 'web_search') {
+    const queries = args.queries
+    if (Array.isArray(queries) && queries.every(query => typeof query === 'string')) {
+      const joined = queries.filter(query => query !== '').map(query => firstLine(query)).join(', ')
+      if (joined !== '') return joined
+    }
+  }
   if (name === 'ask_user_question') {
     const questions = args.questions
     if (!Array.isArray(questions) || questions.length === 0) return undefined
@@ -1144,6 +1345,7 @@ export function classifyTool(name: string): ToolVariant {
 const TOOL_SEMANTICS: Record<string, IconSemantic> = {
   shell: 'tool-shell',
   subagent: 'subagent',
+  subagent_fork: 'subagent',
   workflow: 'workflow',
   'workflow-member': 'subagent',
   error: 'error',
@@ -1250,6 +1452,13 @@ export function parseCallPreview(name: string, argsRaw: string): CallPreview {
     if (typeof content !== 'string' || content === '') return undefined
     const path = typeof args.file_path === 'string' && args.file_path !== '' ? args.file_path : args.path
     return { kind: 'diff', diffs: [{ path: typeof path === 'string' ? path : '', oldText: null, newText: content }] }
+  }
+  if (name === 'apply_patch') {
+    const input = args.input
+    if (typeof input !== 'string') return undefined
+    const patch = parseApplyPatchInput(input)
+    if (patch === undefined || patch.diffs.length === 0) return undefined
+    return { kind: 'diff', diffs: patch.diffs }
   }
   return undefined
 }
@@ -1524,7 +1733,7 @@ export function toolCardHeader(name: string, argsRaw: string, cwd?: string): Too
   // Tool-specific summaries replace the args-derived base before the
   // generic derivation (Web TodoRow parity: `todo_write` reads
   // `2/3 done` instead of a raw args dump).
-  const toolSummary = summarizeToolArgs(name, argsRaw)
+  const toolSummary = summarizeToolArgs(name, argsRaw, cwd)
   const base = argsRaw === '' ? '' : toolSummary ?? relativizeToCwd(deriveSummary(name, argsRaw), cwd)
   const summary = variant === 'others' && toolTitle === undefined
     ? base === '' ? '' : name + ' · ' + base
@@ -1903,8 +2112,12 @@ export function foldedCallPreview(name: string, argsRaw: string): string {
     return summary === undefined ? '' : ` — ${summary}`
   }
   if (name === 'web_search') {
-    const query = args.query
-    return typeof query === 'string' && query !== '' ? ` — ${firstLine(query)}` : ''
+    const queries = Array.isArray(args.queries) && args.queries.every(query => typeof query === 'string')
+      ? args.queries.filter(query => query !== '').map(query => firstLine(query)).join(', ')
+      : undefined
+    const query = typeof args.query === 'string' && args.query !== '' ? firstLine(args.query) : undefined
+    const text = queries !== undefined && queries !== '' ? queries : query
+    return text === undefined ? '' : ` — ${text}`
   }
   if (name === 'web_fetch') {
     const url = args.url

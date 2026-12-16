@@ -10,7 +10,7 @@ import type { AssistantLiveChunk } from '../../src/runtime/assistant-stream-port
 import { isDiffResult } from '../../src/tui/transcript/diff-projection.ts'
 import { renderDiffLine } from '../../src/tui/components/transcript/diff.ts'
 import {
-  foldedCallPreview, genericRawInputLines, parseReadEnvelopes, parseSkillEnvelope, resultTextLines, subagentModelDisplay, systemContextBody, toolPresenterFrom, webCardLines,
+  foldedCallPreview, genericRawInputLines, parseReadEnvelopes, parseSkillEnvelope, resultTextLines, subagentModelDisplay, systemContextBody, toolCardHeader, toolIconSemantic, toolPresenterFrom, webCardLines,
 } from '../../src/tui/transcript/tool-presentation.ts'
 import { createClientToolPresenter } from '../../src/tui/transcript/client-tool-presenter.ts'
 import { parseUserKeybindings } from '../../src/tui/keybindings/config.ts'
@@ -3044,7 +3044,7 @@ test('folded todo cards preview done/total counts', async () => {
 test('folded web cards preview the query/url without repeating the header', async () => {
   const { vt, app } = startApp()
   app.setTranscript([
-    { kind: 'tool', turn: 0, name: 'web_search', args: '{"query":"dsh cards"}', result: 'x', status: 'ok' },
+    { kind: 'tool', turn: 0, name: 'web_search', args: JSON.stringify({ queries: ['dsh cards'] }), result: 'x', status: 'ok' },
     { kind: 'tool', turn: 0, name: 'web_fetch', args: '{"url":"https://example.com/p"}', result: 'x', status: 'ok' },
   ])
   const view = await viewport(vt)
@@ -3064,6 +3064,218 @@ test('webCardLines pure helper renders both search and fetch shapes', () => {
   assert.deepEqual(webCardLines({
     card: 'web', kind: 'fetch', url: 'https://e.com', statusCode: 404, truncated: false,
   }), ['https://e.com — HTTP 404'])
+})
+
+test('apply_patch cards render real diffs, relative paths, and stopped state', async () => {
+  const vt = new VirtualTerminal(100, 24)
+  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, {
+    present: createClientToolPresenter(),
+    workspaceRoot: '/ws',
+  })
+  app.start()
+  startedApps.add(app)
+  const input = [
+    '*** Begin Patch',
+    '*** Update File: /ws/src/a.ts',
+    '@@',
+    '-const oldVal = 1;',
+    '+const newVal = 2;',
+    '*** End Patch',
+  ].join('\n')
+  const diffs = [{ path: '/ws/src/a.ts', oldText: 'const oldVal = 1;', newText: 'const newVal = 2;' }]
+  app.setTranscript([{
+    kind: 'tool', turn: 0, name: 'apply_patch',
+    args: JSON.stringify({ input }),
+    result: 'Success. Updated the following files:\nM /ws/src/a.ts',
+    status: 'ok',
+    meta: { diffs, stopped: false },
+  }])
+  let view = stripTerminalSequences(await viewport(vt))
+  let header = view.split('\n').find(line => line.includes('Apply patch')) ?? ''
+  assert.ok(header.includes('Apply patch src/a.ts [ok]'), `apply_patch header missing:\n${view}`)
+  assert.ok(header.includes('+1 -1'), `apply_patch header stats missing:\n${view}`)
+  assert.ok(view.includes('const newVal = 2;'), `apply_patch diff body missing:\n${view}`)
+  assert.ok(!view.includes('/ws/src/a.ts'), `apply_patch leaked an absolute path:\n${view}`)
+
+  app.setTranscript([{
+    kind: 'tool', turn: 0, name: 'apply_patch',
+    args: JSON.stringify({ input }),
+    result: 'Patch stopped after 0 of 2 operations.',
+    status: 'ok',
+    meta: { diffs, stopped: true },
+  }])
+  view = stripTerminalSequences(await viewport(vt))
+  header = view.split('\n').find(line => line.includes('Apply patch')) ?? ''
+  assert.ok(header.includes('Apply patch src/a.ts [ok]'), `stopped apply_patch header missing:\n${view}`)
+  assert.ok(header.includes('— stopped (partial)'), `stopped folded marker missing:\n${view}`)
+  app.setTranscriptDetailExpanded(true)
+  await vt.waitForRender()
+  view = stripTerminalSequences(vt.getViewport().join('\n'))
+  assert.ok(view.includes('Stopped — patch partially applied'), `stopped expanded warning missing:\n${view}`)
+
+  const stoppedCall = [
+    '*** Begin Patch',
+    '*** Add File: /ws/src/new.ts',
+    '+created',
+    '*** Update File: /ws/src/b.ts',
+    '@@',
+    '-b',
+    '+B',
+    '*** End Patch',
+  ].join('\n')
+  app.setTranscriptDetailExpanded(false)
+  app.setTranscript([{
+    kind: 'tool', turn: 0, name: 'apply_patch',
+    args: JSON.stringify({ input: stoppedCall }),
+    result: 'Patch stopped after 1 of 2 operations.\nCompleted:\nA src/new.ts',
+    status: 'ok',
+    meta: { diffs: [], stopped: true },
+  }])
+  view = stripTerminalSequences(await viewport(vt))
+  header = view.split('\n').find(line => line.includes('Apply patch')) ?? ''
+  assert.ok(header.includes('— stopped (partial)'), `stopped no-diff folded marker missing:\n${view}`)
+  assert.ok(!view.includes('+1 -1') && !view.includes('+0'), `stopped no-diff card fabricated applied stats:\n${view}`)
+  app.setTranscriptDetailExpanded(true)
+  await vt.waitForRender()
+  view = stripTerminalSequences(vt.getViewport().join('\n'))
+  assert.ok(view.includes('Stopped — patch partially applied'), `stopped no-diff expanded warning missing:\n${view}`)
+  assert.ok(view.includes('Patch stopped after 1 of 2 operations.') && view.includes('A src/new.ts'),
+    `stopped no-diff result text missing:\n${view}`)
+
+  const multiInput = [
+    '*** Begin Patch',
+    '*** Update File: /ws/src/a.ts',
+    '@@',
+    '-a',
+    '+A',
+    '*** Update File: /ws/src/b.ts',
+    '@@',
+    '-b',
+    '+B',
+    '*** End Patch',
+  ].join('\n')
+  app.setTranscript([{
+    kind: 'tool', turn: 0, name: 'apply_patch',
+    args: JSON.stringify({ input: multiInput }),
+    result: 'Success. Updated the following files:\nM /ws/src/a.ts\nM /ws/src/b.ts',
+    status: 'ok',
+    meta: {
+      diffs: [
+        { path: '/ws/src/a.ts', oldText: 'a', newText: 'A' },
+        { path: '/ws/src/b.ts', oldText: 'b', newText: 'B' },
+      ],
+      stopped: false,
+    },
+  }])
+  view = stripTerminalSequences(await viewport(vt))
+  assert.ok(view.includes('Apply patch src/a.ts (+1) [ok]'), `multi-file header summary missing:\n${view}`)
+  const lines = view.split('\n')
+  assert.ok(lines.some(line => line.includes('+1 -1 src/a.ts')), `first per-file diff header missing:\n${view}`)
+  assert.ok(lines.some(line => line.includes('+1 -1 src/b.ts')), `second per-file diff header missing:\n${view}`)
+  assert.ok(!view.includes('/ws/'), `multi-file apply_patch leaked absolute paths:\n${view}`)
+  app.stop()
+})
+
+test('apply_patch delete-only and error cards never claim unapplied stats', async () => {
+  const vt = new VirtualTerminal(100, 24)
+  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, {
+    present: createClientToolPresenter(),
+    workspaceRoot: '/ws',
+  })
+  app.start()
+  startedApps.add(app)
+  app.setTranscript([{
+    kind: 'tool', turn: 0, name: 'apply_patch',
+    args: JSON.stringify({ input: '*** Begin Patch\n*** Delete File: /ws/src/old.ts\n*** End Patch' }),
+    result: 'Success. Updated the following files:\nD src/old.ts',
+    status: 'ok',
+  }])
+  let view = stripTerminalSequences(await viewport(vt))
+  let header = view.split('\n').find(line => line.includes('Apply patch')) ?? ''
+  assert.ok(header.includes('Apply patch src/old.ts [ok]'), `delete-only header missing:\n${view}`)
+  assert.ok(header.includes('D src/old.ts'), `delete-only result text missing:\n${view}`)
+  assert.ok(!header.includes('+'), `delete-only card fabricated add stats:\n${view}`)
+
+  const errorInput = [
+    '*** Begin Patch',
+    '*** Update File: /ws/src/a.ts',
+    '@@',
+    '-OLD_ATTEMPT',
+    '+NEW_ATTEMPT',
+    '*** End Patch',
+  ].join('\n')
+  app.setTranscript([{
+    kind: 'tool', turn: 0, name: 'apply_patch',
+    args: JSON.stringify({ input: errorInput }),
+    result: 'Error: patch conflict',
+    status: 'error',
+    meta: { diffs: [{ path: '/ws/src/a.ts', oldText: 'OLD_ATTEMPT', newText: 'NEW_ATTEMPT' }], stopped: false },
+  }])
+  view = stripTerminalSequences(await viewport(vt))
+  header = view.split('\n').find(line => line.includes('Apply patch')) ?? ''
+  assert.ok(header.includes('Apply patch src/a.ts [error]'), `error apply_patch header missing:\n${view}`)
+  assert.ok(header.includes('Error: patch conflict'), `error apply_patch text missing:\n${view}`)
+  assert.ok(view.includes('OLD_ATTEMPT') && view.includes('NEW_ATTEMPT'), `attempted call diff missing:\n${view}`)
+  assert.ok(!view.includes('+1 -1'), `error apply_patch fabricated applied stats:\n${view}`)
+  app.setTranscriptDetailExpanded(true)
+  await vt.waitForRender()
+  view = stripTerminalSequences(vt.getViewport().join('\n'))
+  assert.ok(view.includes('Apply patch src/a.ts [error]'), `expanded error apply_patch header missing:\n${view}`)
+  assert.ok(view.includes('OLD_ATTEMPT') && view.includes('NEW_ATTEMPT'), `expanded attempted call diff missing:\n${view}`)
+  assert.ok(!view.includes('+1 -1'), `expanded error apply_patch fabricated applied stats:\n${view}`)
+  app.stop()
+})
+
+test('0.3.0 tool headers use real titles, subagent identity, and relative document paths', async () => {
+  const patchInput = '*** Begin Patch\n*** Update File: /ws/src/a.ts\n@@\n-a\n+b\n*** End Patch'
+  assert.deepEqual(toolCardHeader('apply_patch', JSON.stringify({ input: patchInput }), '/ws'), {
+    title: 'Apply patch', summary: 'src/a.ts',
+  })
+  assert.deepEqual(toolCardHeader('todo_write', JSON.stringify({ todos: [{ content: 'one', status: 'pending' }] })), {
+    title: 'Update todo list', summary: '0/1 done · one',
+  })
+  assert.deepEqual(toolCardHeader('read_image', JSON.stringify({ file_path: '/ws/img.png' }), '/ws'), {
+    title: 'Read image', summary: 'img.png',
+  })
+  assert.deepEqual(toolCardHeader('document_render', JSON.stringify({ input: '/ws/report.docx' }), '/ws'), {
+    title: 'Render document', summary: 'report.docx',
+  })
+  assert.deepEqual(toolCardHeader('document_convert', JSON.stringify({ input: '/ws/report.docx', format: 'pdf' }), '/ws'), {
+    title: 'Convert document', summary: 'report.docx',
+  })
+  assert.deepEqual(toolCardHeader('document_recalculate', JSON.stringify({ input: '/ws/sheet.xlsx', format: 'xlsx' }), '/ws'), {
+    title: 'Recalculate document', summary: 'sheet.xlsx',
+  })
+  assert.deepEqual(toolCardHeader('session_send_message', JSON.stringify({ session_id: 's1', message: 'hello' })), {
+    title: 'Send session message', summary: 's1',
+  })
+  assert.deepEqual(toolCardHeader('subagent', JSON.stringify({ prompt: 'PROMPT_SECRET', name: 'reviewer', description: 'Audit diff' })), {
+    title: 'Subagent', summary: 'reviewer · Audit diff',
+  })
+  assert.deepEqual(toolCardHeader('subagent_fork', JSON.stringify({ prompt: 'PROMPT_SECRET', name: 'reviewer', description: 'Audit diff' })), {
+    title: 'Subagent fork', summary: 'reviewer · Audit diff',
+  })
+  assert.deepEqual(toolCardHeader('subagent', JSON.stringify({ prompt: 'PROMPT_SECRET', description: 'Audit diff' })), {
+    title: 'Subagent', summary: 'Audit diff',
+  })
+  assert.equal(toolIconSemantic('subagent_fork'), 'subagent')
+  assert.deepEqual(toolCardHeader('web_search', JSON.stringify({ queries: ['dsh', 'cards'] })), {
+    title: 'Search', summary: 'dsh, cards',
+  })
+
+  const vt = new VirtualTerminal(100, 24)
+  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} })
+  app.start()
+  startedApps.add(app)
+  app.setTranscript([{
+    kind: 'tool', turn: 0, name: 'subagent_fork',
+    args: JSON.stringify({ prompt: 'PROMPT_SECRET', name: 'reviewer', description: 'Audit diff' }),
+    result: 'started subagent reviewer', status: 'ok',
+  }])
+  const view = stripTerminalSequences(await viewport(vt))
+  assert.ok(view.includes('Subagent fork reviewer · Audit diff [ok]'), `subagent_fork card header missing:\n${view}`)
+  assert.ok(!view.includes('PROMPT_SECRET'), `subagent prompt leaked into the header:\n${view}`)
+  app.stop()
 })
 
 test('subagentModelDisplay extracts model/provider from subagent-family calls only', () => {
@@ -3116,6 +3328,7 @@ test('foldedCallPreview pure helper derives todo/web/skill previews', () => {
     { content: 'two', status: 'pending' },
   ] })), ' — 1/2 done · two')
   assert.equal(foldedCallPreview('web_search', '{"query":"dsh"}'), ' — dsh')
+  assert.equal(foldedCallPreview('web_search', JSON.stringify({ queries: ['dsh', 'cards'] })), ' — dsh, cards')
   assert.equal(foldedCallPreview('web_fetch', '{"url":"https://e.com"}'), ' — https://e.com')
   assert.equal(foldedCallPreview('skill', '{"name":"reclaim"}'), ' — reclaim')
   assert.equal(foldedCallPreview('bash', '{"command":"ls"}'), '')
@@ -3275,6 +3488,60 @@ test('folded tool / system / compaction rows respect the transcript gutter', asy
   }
   // The folded command row must still show its prompt + a truncated command.
   assert.ok(rows.some(line => line.includes('$ ')), `command row missing:\n${lines.join('\n')}`)
+  app.stop()
+})
+
+test('apply_patch and subagent card rows stay within the transcript gutter at 80 and 44 columns', async () => {
+  const input = [
+    '*** Begin Patch',
+    '*** Update File: /ws/src/a-long-file-name.ts',
+    '@@',
+    '-old line',
+    '+new line',
+    '*** End Patch',
+  ].join('\n')
+  const vt = new VirtualTerminal(80, 24)
+  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, {
+    present: createClientToolPresenter(),
+    workspaceRoot: '/ws',
+  })
+  app.start()
+  startedApps.add(app)
+  app.setTranscript([
+    {
+      kind: 'tool', turn: 0, name: 'apply_patch',
+      args: JSON.stringify({ input }),
+      result: 'stopped text',
+      status: 'ok',
+      meta: { stopped: true, diffs: [{ path: '/ws/src/a-long-file-name.ts', oldText: 'old line', newText: 'new line' }] },
+    },
+    {
+      kind: 'tool', turn: 1, name: 'subagent',
+      args: JSON.stringify({ name: 'reviewer-with-a-very-long-name', description: 'A very long delegated task description for the narrow layout' }),
+      result: 'started subagent reviewer-with-a-very-long-name',
+      status: 'ok',
+    },
+  ])
+  for (const width of [80, 44]) {
+    if (width !== 80) {
+      vt.resize(width, 24)
+      await vt.waitForRender()
+    }
+    for (const expanded of [false, true]) {
+      app.setTranscriptDetailExpanded(expanded)
+      await vt.waitForRender()
+      const lines = vt.getViewport()
+      const border = lines.findIndex(line => /^[─═]+$/.test(line.trim()))
+      const rows = lines.slice(0, border === -1 ? lines.length : border)
+        .filter(line => line.trim() !== '' && !line.includes('dsh-pi-tui'))
+      for (const line of rows) {
+        assert.ok(
+          visibleWidth(line) <= transcriptContentWidth(width),
+          `${width} cols (expanded=${expanded}): row exceeds content width: ${JSON.stringify(line)}`,
+        )
+      }
+    }
+  }
   app.stop()
 })
 
