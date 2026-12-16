@@ -3,9 +3,10 @@
 `@xmoon76/dsh-pi-tui/native-client` is the typed, headless ESM entry for a
 same-user local process that attaches to an already-running PiTUI daemon Host.
 It is supported on Node.js 24.x (≥24.9.0), Linux, macOS and Windows x64 (ordinary
-local fixed-NTFS profiles) with the exact qualified DSH
-`0.2.2-rc.5` runtime and the existing `local/3` Host/Client contract. It does not
-change the package-wide DSH floor or the TUI/ACP support matrix.
+local fixed-NTFS profiles) with an installed DSH runtime inside the package's
+declared [DSH compatibility window](./dsh-compatibility.md#semver-window-matching)
+and the existing `local/3` Host/Client contract. It does not change the
+package-wide DSH floor or the TUI/ACP support matrix.
 
 The entry imports inertly. It does not start a TUI, PTY, Web frontend, ACP
 listener or Host, and it does not expose a Context, Store, Remote, Cookie,
@@ -571,7 +572,7 @@ answers still require their official keyed continued state.
   installation-owned profile normalization. Native attach does not initialize
   a profile, install dependencies, edit user configuration, credentials, plugin
   selection or Sessions, and does not alter the TUI's profile-loading path.
-- `selectModel` uses official rc.5 Session selection. Its best-effort default
+- `selectModel` uses official Session selection. Its best-effort default
   model save is an accepted intrinsic side effect; API success means the Session
   selection was accepted, not that the global default save succeeded. PiTUI does
   not add a no-save option, restore the old default or perform unrelated global

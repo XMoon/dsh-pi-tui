@@ -181,7 +181,7 @@ Web and ACP management commands do not start a Host. The TUI's `/web` and `/acp`
 
 ### Native Client
 
-`@xmoon76/dsh-pi-tui/native-client` is a typed, headless ESM API for third-party applications and automation. Supports Linux, macOS and Windows x64, with Node.js 24.x (≥24.9.0) and exactly DSH 0.2.2-rc.5.
+`@xmoon76/dsh-pi-tui/native-client` is a typed, headless ESM API for third-party applications and automation. Supports Linux, macOS and Windows x64, with Node.js 24.x (≥24.9.0) and an installed DSH runtime inside the [DSH compatibility window](docs/guides/dsh-compatibility.md#semver-window-matching).
 
 Use `attachNativeClient` to connect to an already running same-user local Host, access official Session, Workspace, Prompt, Command, Job, file and attachment capabilities, subscribe to Session state, and optionally provide approval/question handling, Session-scoped MCP and System Prompt. It does not start the Host, TUI, Web or ACP; closing the Client does not stop the Host.
 

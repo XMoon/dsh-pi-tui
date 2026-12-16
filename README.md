@@ -181,7 +181,7 @@ Web 与 ACP 管理命令不会自动启动 Host。TUI 的 `/web` 和 `/acp` 设�
 
 ### Native Client
 
-`@xmoon76/dsh-pi-tui/native-client` 是面向第三方应用及自动化程序的类型化、无界面 ESM API。支持 Linux、macOS 和 Windows x64，要求 Node.js 24.x（≥24.9.0）及精确的 DSH 0.2.2-rc.5。
+`@xmoon76/dsh-pi-tui/native-client` 是面向第三方应用及自动化程序的类型化、无界面 ESM API。支持 Linux、macOS 和 Windows x64，要求 Node.js 24.x（≥24.9.0）及处于 [DSH 兼容窗口](docs/guides/dsh-compatibility.md#semver-window-matching) 内的已安装 DSH 运行时。
 
 通过 `attachNativeClient` 连接已运行的同用户本地 Host，调用官方 Session、Workspace、Prompt、Command、Job、文件和附件能力，订阅会话状态，并按需提供审批、问题及会话级 MCP / System Prompt。不会自动启动 Host、TUI、Web 或 ACP；关闭 Client 不会停止 Host。
 

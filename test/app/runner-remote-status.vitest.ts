@@ -3,6 +3,7 @@ import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { test } from 'vitest'
 import { SessionId } from '@deepseek-ai/dsh-session'
+import compatMatrix from '../../src/dsh-compat-matrix.json' with { type: 'json' }
 import { TuiApp } from '../../src/tui-app.ts'
 import { bundleVersion } from '../../src/client/launcher/version.ts'
 import { testLifecycle } from '../support/temp-lifecycle.ts'
@@ -157,7 +158,7 @@ test('Remote runner: the injected DSH install anchor is the version for Welcome/
     mkdirSync(subprocessDir, { recursive: true })
     const koffi = copyKoffiPackage(modules)
     writeFileSync(join(subprocessDir, 'package.json'), JSON.stringify({
-      name: '@deepseek-ai/dsh-subprocess-local', version: '0.3.0-rc.2',
+      name: '@deepseek-ai/dsh-subprocess-local', version: compatMatrix.current.upgradeDsh,
       dependencies: { koffi },
     }))
   }

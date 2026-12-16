@@ -3,6 +3,7 @@ import { createRequire } from 'node:module'
 import { readFileSync, realpathSync } from 'node:fs'
 import { isAbsolute, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
+import compatMatrix from '../../dsh-compat-matrix.json' with { type: 'json' }
 import type { Context, Fiber } from '@deepseek-ai/cordis'
 import type { IJobs } from '@deepseek-ai/dsh-api-job-controller/client'
 import type { JobFollowFrame, JobListFrame } from '@deepseek-ai/dsh-api-job-controller/types'
@@ -123,7 +124,6 @@ type WorkspaceId = NonNullable<NonNullable<Parameters<ISessions['create']>[0]>['
 
 export const NATIVE_CLIENT_API_VERSION = 1 as const
 
-const NATIVE_DSH_VERSION = '0.3.0-rc.2'
 const NATIVE_PACKAGE_NAME = '@xmoon76/dsh-pi-tui'
 
 export type NativeJsonValue =
@@ -1143,6 +1143,44 @@ function validateNodeAndPlatform(): void {
   }
 }
 
+/** Minimal prerelease-aware semver comparison for the declared DSH window. */
+function compareDshVersion(left: string, right: string): number {
+  const parse = (value: string): { core: number[]; prerelease: string[] } => {
+    const dash = value.indexOf('-')
+    const core = dash === -1 ? value : value.slice(0, dash)
+    const prerelease = dash === -1 ? '' : value.slice(dash + 1)
+    return { core: core.split('.').map(Number), prerelease: prerelease === '' ? [] : prerelease.split('.') }
+  }
+  const a = parse(left)
+  const b = parse(right)
+  for (let index = 0; index < 3; index += 1) {
+    const delta = (a.core[index] ?? 0) - (b.core[index] ?? 0)
+    if (delta !== 0) return delta < 0 ? -1 : 1
+  }
+  if (a.prerelease.length === 0 || b.prerelease.length === 0) {
+    if (a.prerelease.length === b.prerelease.length) return 0
+    return a.prerelease.length === 0 ? 1 : -1
+  }
+  const length = Math.max(a.prerelease.length, b.prerelease.length)
+  for (let index = 0; index < length; index += 1) {
+    const pa = a.prerelease[index]
+    const pb = b.prerelease[index]
+    if (pa === undefined) return -1
+    if (pb === undefined) return 1
+    if (pa === pb) continue
+    const na = /^\d+$/u.test(pa)
+    const nb = /^\d+$/u.test(pb)
+    if (na && nb) {
+      const delta = Number(pa) - Number(pb)
+      if (delta !== 0) return delta < 0 ? -1 : 1
+      continue
+    }
+    if (na !== nb) return na ? -1 : 1
+    return pa < pb ? -1 : 1
+  }
+  return 0
+}
+
 function validateDshAnchor(value: string): string {
   requireNonEmpty(value, 'dshAnchor')
   if (!isAbsolute(value)) throw nativeError('NATIVE_CLIENT_INVALID_DSH_ANCHOR', 'dshAnchor must be an absolute package.json path')
@@ -1154,8 +1192,14 @@ function validateDshAnchor(value: string): string {
     throw nativeError('NATIVE_CLIENT_INVALID_DSH_ANCHOR', 'dshAnchor is not a readable DSH package manifest')
   }
   const record = recordOf(manifest, 'dshAnchor manifest')
-  if (record.name !== '@deepseek-ai/dsh' || record.version !== NATIVE_DSH_VERSION) {
-    throw nativeError('NATIVE_CLIENT_UNSUPPORTED_DSH', `Native Client requires @deepseek-ai/dsh ${NATIVE_DSH_VERSION}`)
+  const version = record.version
+  const supported = record.name === '@deepseek-ai/dsh'
+    && typeof version === 'string'
+    && /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/u.test(version)
+    && compareDshVersion(version, compatMatrix.matrix[compatMatrix.matrix.length - 1].dshFrom) >= 0
+    && compareDshVersion(version, compatMatrix.current.dshBefore) < 0
+  if (!supported) {
+    throw nativeError('NATIVE_CLIENT_UNSUPPORTED_DSH', `Native Client requires @deepseek-ai/dsh ${compatMatrix.current.requires}`)
   }
   return anchor
 }

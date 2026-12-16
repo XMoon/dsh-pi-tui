@@ -36,10 +36,10 @@ checksum = "sha256:e612af99f626ab415ea225af6bce5c971feb448cb5cae250bb1c3fa50c5f7
 url = "https://nodejs.org/dist/v24.22.3/node-v24.22.3-win-x64.zip"
 
 [[tools."npm:@deepseek-ai/dsh"]]
-version = "0.3.0-rc.2"
-aube = { path = ".mise/locks/npm-deepseek-ai-dsh/0.3.0-rc.2~753e43e4", digest = "sha256:bca603083a72882abf7f3b0d7863b22ab78031f5c45418ec29d70be9908cfd72" }
+version = "0.3.0-rc.3"
+aube = { path = ".mise/locks/npm-deepseek-ai-dsh/0.3.0-rc.3~753e43e4", digest = "sha256:21d524f557454c184367af920e14f3cf2b8cf2ac255dbe22461f694120f29f66" }
 backend = "npm:@deepseek-ai/dsh"
-specifiers = ["0.3.0-rc.2"]
+specifiers = ["0.3.0-rc.3"]
 
 [tools."npm:@deepseek-ai/dsh".options]
 allow_builds = '["@deepseek-ai/dsh-subprocess-local", "koffi", "node-pty"]'

@@ -20,6 +20,7 @@ import { cpSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } 
 import { createRequire } from 'node:module'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { COMPAT_MATRIX } from './dsh-compat.mjs'
 import { createTestTempRoot } from './test-temp-root.mjs'
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..')
@@ -43,14 +44,14 @@ export function prepareDarwinKoffiTestAnchor() {
   mkdirSync(subprocessDir, { recursive: true })
   writeFileSync(join(dshDir, 'package.json'), `${JSON.stringify({
     name: '@deepseek-ai/dsh',
-    version: '0.3.0-rc.2',
+    version: COMPAT_MATRIX.current.upgradeDsh,
   }, null, 2)}\n`)
   const requireFromScript = createRequire(import.meta.url)
   const koffiEntry = requireFromScript.resolve('koffi')
   const koffiVersion = JSON.parse(readFileSync(join(dirname(koffiEntry), 'package.json'), 'utf8')).version
   writeFileSync(join(subprocessDir, 'package.json'), `${JSON.stringify({
     name: '@deepseek-ai/dsh-subprocess-local',
-    version: '0.3.0-rc.2',
+    version: COMPAT_MATRIX.current.upgradeDsh,
     dependencies: { koffi: koffiVersion },
   }, null, 2)}\n`)
   cpSync(dirname(koffiEntry), join(root, 'node_modules', 'koffi'), { recursive: true, dereference: true })

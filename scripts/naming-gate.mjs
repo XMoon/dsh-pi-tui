@@ -13,6 +13,7 @@ import { existsSync, readFileSync, readdirSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
 import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { COMPAT_MATRIX } from './lib/dsh-compat.mjs'
 
 // The repository root IS the @xmoon76/dsh-pi-tui package root (root-package
 // migration): scripts/ sits directly under it.
@@ -160,7 +161,7 @@ for (const imported of [...srcImports].sort()) {
     // runtime dependency, peer or user-install prerequisite. Every other
     // @deepseek-ai import must still have a Harness peer.
     const bundled = rootPkg.dependencies?.[imported] === undefined
-      && rootPkg.devDependencies?.[imported] === '0.3.0-rc.2'
+      && rootPkg.devDependencies?.[imported] === COMPAT_MATRIX.current.upgradeDsh
       && tsdown.includes("'@deepseek-ai/dsh-client-store'")
     check('Client platform Store is an exact bundled build input, not a peer', bundled,
       `dependencies=${String(rootPkg.dependencies?.[imported])} dev=${String(rootPkg.devDependencies?.[imported])} peer=${String(peers.has(imported))}`)

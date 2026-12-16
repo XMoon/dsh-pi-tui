@@ -9,6 +9,7 @@ import { pathToFileURL } from 'node:url'
 
 import sharp from 'sharp'
 import { expect, test } from 'vitest'
+import compatMatrix from '../../../../src/dsh-compat-matrix.json' with { type: 'json' }
 
 import {
   createSplitProcessScene,
@@ -680,7 +681,7 @@ test('qualifies the installed Native Client attachment and realm lifecycle', { t
       await expect(attachNativeClient({ ...base, signal: preCancelled.signal })).rejects.toThrow('pre-cancel')
       const fakeAnchorDir = join(scene.workDir, 'foreign-dsh-anchor')
       mkdirSync(fakeAnchorDir, { recursive: true, mode: 0o700 })
-      writeFileSync(join(fakeAnchorDir, 'package.json'), JSON.stringify({ name: 'not-dsh', version: '0.2.2-rc.5' }), { mode: 0o600 })
+      writeFileSync(join(fakeAnchorDir, 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh', version: '0.2.2-rc.5' }), { mode: 0o600 })
       await expect(attachNativeClient({ ...base, dshAnchor: join(fakeAnchorDir, 'package.json') }))
         .rejects.toMatchObject({ code: 'NATIVE_CLIENT_UNSUPPORTED_DSH' })
     }
@@ -767,7 +768,7 @@ test('qualifies the installed Native Client attachment and realm lifecycle', { t
         expect(identity.instanceId).toBe(host.ready.localHost.instanceId)
         expect(identity.hostPid).toBe(host.ready.localHost.hostPid)
         expect(identity.buildId).toBe(host.ready.localHost.buildId)
-        expect(identity.dshVersion).toBe('0.3.0-rc.2')
+        expect(identity.dshVersion).toBe(compatMatrix.current.upgradeDsh)
         expect(identity.protocol).toBe('dsh-pi-tui/local/3')
         if (process.platform === 'darwin') {
           expect(identity.kernel).toEqual({ ...host.ready.localHost.hostKernelIdentity, platform: 'darwin' })
