@@ -3096,9 +3096,10 @@ export class PluginManagerWorkspacePanel implements Component, Focusable {
           lines.push(color.textDim(`installed version ${sanitizedPhysicalLine(outcome!.version)}`))
         }
         if (outcome!.application === 'restart-required') {
-          lines.push(color.warning(outcome!.restartReason === undefined
+          const warning = outcome!.restartReason === undefined
             ? 'Restart required — the change is not active until DSH restarts.'
-            : `Restart required — ${restartReasonText(outcome!.restartReason)}. Restart DSH to apply.`))
+            : `Restart required — ${restartReasonText(outcome!.restartReason)}. Restart DSH to apply.`
+          lines.push(color.warning(truncateToWidth(sanitizedPhysicalLine(warning), width, '…')))
         } else if (outcome!.application === 'overridden') {
           lines.push(color.warning('Overridden — a higher-priority composition still wins.'))
         }

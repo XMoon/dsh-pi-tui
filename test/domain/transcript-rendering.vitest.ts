@@ -3285,12 +3285,20 @@ test('first-party job, subagent-model and Cordis inspection tools keep explicit 
   assert.deepEqual(toolCardHeader('job_output', JSON.stringify({ job_id: 'j1' })), {
     title: 'Job output', summary: 'j1',
   })
-  assert.equal(toolCardHeader('job_list', '').title, 'List jobs')
-  assert.deepEqual(toolCardHeader('job_kill', JSON.stringify({ job_id: 'j1' })), {
+  assert.deepEqual(toolCardHeader('job_list', '{}'), { title: 'List jobs', summary: '' })
+  assert.deepEqual(toolCardHeader('job_kill', JSON.stringify({ reason: 'cleanup', job_id: 'j1' })), {
     title: 'Stop job', summary: 'j1',
   })
-  assert.equal(toolCardHeader('list_subagent_models', '').title, 'List subagent models')
-  assert.equal(toolCardHeader('cordis_inspect', '').title, 'Inspect')
+  assert.deepEqual(toolCardHeader('list_subagent_models', '{}'), { title: 'List subagent models', summary: '' })
+  assert.deepEqual(toolCardHeader('list_subagent_models', JSON.stringify({ provider: 'deepseek', model: 'reasoner' })), {
+    title: 'List subagent models', summary: 'deepseek · reasoner',
+  })
+  assert.deepEqual(toolCardHeader('cordis_inspect', '{}'), { title: 'Inspect', summary: '' })
+  assert.deepEqual(toolCardHeader('cordis_inspect', JSON.stringify({
+    query: { platform: 'host', provider: 'jobs', method: 'list' },
+  })), {
+    title: 'Inspect', summary: 'host · jobs · list',
+  })
   assert.equal(toolIconSemantic('job_output'), 'tool-read')
   assert.equal(toolIconSemantic('job_list'), 'tool-read')
   assert.equal(toolIconSemantic('job_kill'), 'tool-generic')

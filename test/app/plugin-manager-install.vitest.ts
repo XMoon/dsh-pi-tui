@@ -10,6 +10,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { test, onTestFinished } from 'vitest'
+import { stripTerminalSequences, visibleWidth } from '@xmoon76/pi-tui'
 import { symbols } from '@deepseek-ai/cordis'
 import { PluginManagerController } from '../../src/app/plugin-manager/controller.ts'
 import { PluginManagerWorkspacePanel } from '../../src/tui/plugin-manager/workspace.ts'
@@ -560,6 +561,29 @@ test('install results reveal the full log path only when output was truncated or
     else assert.doesNotMatch(frame, /Full log:/u)
     page.dispose()
   }
+})
+
+test('an unknown restart reason is sanitized and width-bounded in the install warning', async () => {
+  const { controller, gate } = harness()
+  controller.beginManualInstall()
+  controller.inspect('pkg', null)
+  await flushInstallEvents()
+  controller.confirmInstall()
+  await flushInstallEvents()
+  gate.resolve(change({
+    application: 'restart-required',
+    restartReason: `future\u001b]52;c;YXR0YWNr\u0007\n${'detail '.repeat(30)}`,
+  }))
+  await flushInstallEvents()
+  const page = installPage(controller)
+  page.handleInput('i')
+  const frame = renderAt(page, 120, 40)
+  const line = frame.find(candidate => stripTerminalSequences(candidate).includes('Restart required — future'))
+  assert.ok(line !== undefined, `the sanitized restart warning is painted:\n${frame.join('\n')}`)
+  assert.ok(!line.includes('YXR0YWNr'), 'no raw OSC payload reaches the warning row')
+  assert.ok(stripTerminalSequences(line).includes('…'), 'the long warning is truncated within the row width')
+  assert.ok(visibleWidth(line) <= 120, 'the warning stays inside the frame width')
+  page.dispose()
 })
 
 test('a recently completed install also reopens without a new request', async () => {

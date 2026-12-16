@@ -1555,6 +1555,22 @@ test('provider model badges use the semantic tone ink', async () => {
   h.app.stop()
 })
 
+test('a control-only provider badge is dropped without leaving a dangling separator', async () => {
+  const directory = makeDirectory({
+    groups: [{
+      id: 'p1',
+      name: 'P1',
+      models: [model('sol', { name: 'Sol', badge: { text: '\x1b[31m', tone: 'info' } })],
+    }],
+    default: { provider: 'p1', model: 'sol' },
+  })
+  const h = await openPicker({ directory, current: { provider: 'p1', model: 'sol' } })
+  const row = rowLine(h.vt, 'Sol')
+  assert.ok(row?.includes('[current] [default]'), `the state chips remain:\n${viewOf(h.vt)}`)
+  assert.ok(!row?.includes('·'), `an empty sanitized badge must not leave a separator:\n${viewOf(h.vt)}`)
+  h.app.stop()
+})
+
 test('a click on a failure diagnostic detail row is inert', async () => {
   const directory = makeDirectory({
     groups: [{ id: 'p1', name: 'P1', models: [model('m1', { name: 'Sol' })] }],

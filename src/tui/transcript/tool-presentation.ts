@@ -1237,6 +1237,37 @@ function summarizeToolArgs(name: string, argsRaw: string, cwd?: string): string 
     }
     return ''
   }
+  if (
+    name === 'job_output'
+    || name === 'job_list'
+    || name === 'job_kill'
+    || name === 'list_subagent_models'
+    || name === 'cordis_inspect'
+  ) {
+    // These tools read only their documented identity fields; an empty or
+    // structured argument object must never leak raw JSON into the header.
+    const parsedArgs = parseArgs(argsRaw)
+    if (typeof parsedArgs !== 'object' || parsedArgs === null || Array.isArray(parsedArgs)) return ''
+    const args = parsedArgs as Record<string, unknown>
+    if (name === 'job_list') return ''
+    if (name === 'job_output' || name === 'job_kill') {
+      const jobId = nonBlankString(args.job_id)
+      return jobId === undefined ? '' : firstLine(jobId)
+    }
+    if (name === 'list_subagent_models') {
+      return [nonBlankString(args.provider), nonBlankString(args.model)]
+        .filter((part): part is string => part !== undefined)
+        .map(firstLine)
+        .join(' · ')
+    }
+    const query = args.query
+    if (typeof query !== 'object' || query === null || Array.isArray(query)) return ''
+    const record = query as Record<string, unknown>
+    return [nonBlankString(record.platform), nonBlankString(record.provider), nonBlankString(record.method)]
+      .filter((part): part is string => part !== undefined)
+      .map(firstLine)
+      .join(' · ')
+  }
   if (SCHEDULE_TOOL_NAMES.has(name)) {
     // The fixed Schedule fallback reads ONLY the documented identity field:
     // never the prompt/instruction (a raw-args fallback would leak it) and

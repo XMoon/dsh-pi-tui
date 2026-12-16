@@ -87,6 +87,7 @@ export type {
 /** Paint one provider-authored model badge without brackets, in its semantic tone. */
 function paintModelBadge(badge: ModelDirectoryBadgeDto): string {
   const text = sanitizedPhysicalLine(badge.text)
+  if (text === '') return ''
   switch (badge.tone) {
     case 'neutral': return color.textDim(text)
     case 'info': return color.primary(text)
@@ -462,7 +463,10 @@ export class ModelPicker implements Component, RowBudgetAware, Focusable {
     const parts: SearchablePickerBadgePart[] = []
     if (row.isCurrent) parts.push({ kind: 'chip', text: color.textMuted('[current]') })
     if (row.isDefault) parts.push({ kind: 'chip', text: color.textMuted('[default]') })
-    if (row.badge !== undefined) parts.push({ kind: 'text', text: paintModelBadge(row.badge) })
+    if (row.badge !== undefined) {
+      const painted = paintModelBadge(row.badge)
+      if (painted !== '') parts.push({ kind: 'text', text: painted })
+    }
     return parts.length === 0 ? undefined : parts
   }
 
