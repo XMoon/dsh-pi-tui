@@ -730,7 +730,7 @@ test('negative control 11(a): a `kind:subagent` Job with NO stable child id stay
   // The panel's job label for a subagent-`kind` row carries the one-shot suffix.
   await selectTaskRow(fx, SUBAGENT_JOB_LABEL)
   await waitFor('the subagent Job rendered as a job row', () =>
-    new RegExp(`subagent job · ${SUBAGENT_JOB_LABEL} · one-shot`, 'u').test(view()), 20_000)
+    new RegExp(`${SUBAGENT_JOB_LABEL} · one-shot`, 'u').test(view()), 20_000)
   const generationBefore = app.getViewerGeneration()
 
   fx.fixture.vt.sendInput('\r')

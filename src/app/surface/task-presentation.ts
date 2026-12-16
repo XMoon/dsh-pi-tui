@@ -42,10 +42,10 @@ export function taskTreePrefix(depth: number): string {
 export function taskRowLabel(row: TaskBrowserRow): string {
   if (row.kind === 'job') {
     return row.jobKind === 'subagent'
-      ? `subagent job · ${row.label} · one-shot`
+      ? `${row.label} · one-shot`
       : `${row.jobKind} · ${row.label}`
   }
-  return `subagent · ${row.label} · ${row.mode}`
+  return `${row.label} · ${row.mode}`
 }
 
 /** The picker group a row belongs to. */

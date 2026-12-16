@@ -60,12 +60,173 @@ test('pwsh: a terminal card without optional members when absent', () => {
   assert.deepEqual(view, { card: 'terminal', title: 'Get-ChildItem' })
 })
 
-test('apply_patch: a bounded multi-file diff card from the patch headers', () => {
-  const patch = '--- a/src/one.ts\n+++ b/src/one.ts\n@@\n-x\n+y\n--- a/src/two.ts\n+++ b/src/two.ts\n'
-  const view = presenter.call('apply_patch', JSON.stringify({ patch }))
+test('apply_patch: the input contract projects all touched files and diffs', () => {
+  const input = [
+    '*** Begin Patch',
+    '*** Add File: src/new.ts',
+    '+export const fresh = true',
+    '*** Update File: src/a.ts',
+    '@@',
+    '-old',
+    '+new',
+    '*** Delete File: src/old.ts',
+    '*** Update File: src/b.ts',
+    '*** Move to: src/c.ts',
+    '@@',
+    '-before',
+    '+after',
+    '*** End Patch',
+  ].join('\n')
+  const view = presenter.call('apply_patch', JSON.stringify({ input }))
   assert.ok(view !== undefined && view.card === 'diff')
-  assert.equal(view.diffs.length, 2)
-  assert.deepEqual(view.diffs.map(diff => diff.path), ['src/one.ts', 'src/two.ts'])
+  assert.equal(view.title, 'Apply patch (5 files)')
+  assert.deepEqual(view.diffs, [
+    { path: 'src/new.ts', oldText: null, newText: 'export const fresh = true\n' },
+    { path: 'src/a.ts', oldText: 'old', newText: 'new' },
+    { path: 'src/b.ts', oldText: 'before', newText: 'after' },
+  ])
+  assert.deepEqual(view.locations, ['src/new.ts', 'src/a.ts', 'src/old.ts', 'src/b.ts', 'src/c.ts'].map(path => ({ path })))
+  assert.deepEqual(
+    presenter.call('apply_patch', JSON.stringify({ input: '*** Begin Patch\n*** Delete File: src/old.ts\n*** End Patch' })),
+    { card: 'diff', title: 'Apply patch (1 file)', diffs: [], locations: [{ path: 'src/old.ts' }] },
+  )
+  assert.equal(presenter.call('apply_patch', JSON.stringify({ patch: '--- a/src/a.ts\n+++ b/src/a.ts\n' })), undefined)
+  assert.equal(presenter.call('apply_patch', JSON.stringify({ input: 'not a patch' })), undefined)
+  const multiHunk = [
+    '*** Begin Patch',
+    '*** Update File: src/a.ts',
+    '*** Move to: src/b.ts',
+    '@@ hunk',
+    '-old',
+    '+new',
+    ' context',
+    '@@',
+    ' last',
+    '+tail',
+    '*** End of File',
+    '*** End Patch',
+  ].join('\n')
+  const multiView = presenter.call('apply_patch', JSON.stringify({ input: multiHunk }))
+  assert.ok(multiView !== undefined && multiView.card === 'diff')
+  assert.equal(multiView.title, 'Apply patch (2 files)')
+  assert.deepEqual(multiView.diffs, [{ path: 'src/a.ts', oldText: 'old\ncontext\nlast', newText: 'new\ncontext\nlast\ntail' }])
+  assert.deepEqual(multiView.locations, [{ path: 'src/a.ts' }, { path: 'src/b.ts' }])
+  for (const invalid of [
+    '*** Begin Patch\n*** Update File: src/a.ts\n*** End Patch',
+    '*** Begin Patch\n*** Add File: src/a.ts\n+unterminated',
+    '*** Begin Patch\n*** Update File: src/a.ts\n@@\nbad line\n*** End Patch',
+  ]) {
+    assert.equal(presenter.call('apply_patch', JSON.stringify({ input: invalid })), undefined, invalid)
+  }
+  const heredoc = `<<EOF\n${'*** Begin Patch\n*** Add File: src/h.ts\n+hello\n*** End Patch'}\nEOF`
+  const heredocView = presenter.call('apply_patch', JSON.stringify({ input: heredoc }))
+  assert.ok(heredocView !== undefined && heredocView.card === 'diff')
+  assert.deepEqual(heredocView.diffs, [{ path: 'src/h.ts', oldText: null, newText: 'hello\n' }])
+  assert.deepEqual(presenter.call('apply_patch', JSON.stringify({ input: '*** Begin Patch\n*** End Patch' })), {
+    card: 'diff', title: 'Apply patch (0 files)', diffs: [], locations: [],
+  })
+  const nelInput = '\u0085 \n *** Begin Patch \t\n *** Add File: src/n.ts \t\n+hello\n *** End Patch\u0085'
+  assert.deepEqual(presenter.call('apply_patch', JSON.stringify({ input: nelInput })), {
+    card: 'diff', title: 'Apply patch (1 file)',
+    diffs: [{ path: 'src/n.ts', oldText: null, newText: 'hello\n' }],
+    locations: [{ path: 'src/n.ts' }],
+  })
+  const nelUpdate = [
+    '*** Begin Patch',
+    '*** Update File: src/a.ts\u0085',
+    '*** Move to: src/b.ts\u0085',
+    '@@',
+    '-old',
+    '+new',
+    '*** End of File\u0085',
+    '*** End Patch',
+  ].join('\n')
+  const nelUpdateView = presenter.call('apply_patch', JSON.stringify({ input: nelUpdate }))
+  assert.ok(nelUpdateView !== undefined && nelUpdateView.card === 'diff')
+  assert.equal(nelUpdateView.title, 'Apply patch (2 files)')
+  assert.deepEqual(nelUpdateView.diffs, [{ path: 'src/a.ts', oldText: 'old', newText: 'new' }])
+  assert.deepEqual(nelUpdateView.locations, [{ path: 'src/a.ts' }, { path: 'src/b.ts' }])
+  for (const bom of [
+    '\uFEFF*** Begin Patch\n*** Add File: src/a.ts\n+x\n*** End Patch',
+    '*** Begin Patch\n*** Add File: src/a.ts\n+x\n*** End Patch\uFEFF',
+  ]) {
+    assert.equal(presenter.call('apply_patch', JSON.stringify({ input: bom })), undefined)
+  }
+})
+
+test('apply_patch result: meta diffs render and stopped is titled only for the real flag', () => {
+  const diffs = [{ path: 'src/a.ts', oldText: 'old', newText: 'new' }]
+  const args = JSON.stringify({ input: '*** Begin Patch\n*** Update File: src/a.ts\n@@\n-old\n+new\n*** End Patch' })
+  const result = (name: string, meta: unknown, isError = false) => presenter.result(name, args, {
+    content: [{ type: 'text', text: 'raw' }], isError, meta: meta as never,
+  })
+  assert.deepEqual(result('apply_patch', { diffs, stopped: true }), { card: 'diff', title: 'Apply patch (stopped)', diffs })
+  assert.deepEqual(result('apply_patch', { diffs, stopped: false }), { card: 'diff', diffs })
+  assert.deepEqual(result('apply_patch', { diffs, stopped: 'true' }), { card: 'diff', diffs })
+  assert.deepEqual(result('third_party_probe', { diffs, stopped: true }), { card: 'diff', diffs })
+  assert.equal(result('apply_patch', { diffs, stopped: true }, true), undefined)
+})
+
+test('apply_patch: long whitespace runs stay linear and faithful', () => {
+  const content = `${' '.repeat(32_000)}x\t `
+  const input = [
+    '*** Begin Patch',
+    '*** Add File: a',
+    `+${content}`,
+    '*** Update File: b',
+    `-${content}`,
+    `+${content}y`,
+    '*** End Patch',
+  ].join('\n')
+  const started = performance.now()
+  const view = presenter.call('apply_patch', JSON.stringify({ input }))
+  assert.ok(performance.now() - started < 500, 'long whitespace runs must not trigger quadratic trimming')
+  assert.ok(view !== undefined && view.card === 'diff')
+  assert.equal(view.title, 'Apply patch (2 files)')
+  assert.deepEqual(view.diffs, [
+    { path: 'a', oldText: null, newText: `${content}\n` },
+    { path: 'b', oldText: content, newText: `${content}y` },
+  ])
+})
+
+test('web_search and web_fetch project structured meta cards and refuse malformed meta', () => {
+  const args = JSON.stringify({ queries: ['dsh'], url: 'https://e.com' })
+  const searchMeta = {
+    sources: [{ url: 'https://e.com/a', title: 'Docs', snippet: 'S', publishedAt: '2026-01-01' }],
+    truncated: true,
+    answer: 'Answer',
+  }
+  assert.deepEqual(presenter.result('web_search', args, {
+    content: [{ type: 'text', text: 'raw' }], isError: false, meta: searchMeta as never,
+  }), { card: 'web', kind: 'search', sources: searchMeta.sources, truncated: true, answer: 'Answer' })
+  assert.deepEqual(presenter.result('web_search', args, {
+    content: [{ type: 'text', text: 'raw' }], isError: false,
+    meta: { sources: [{ url: 'https://e.com' }], truncated: false } as never,
+  }), { card: 'web', kind: 'search', sources: [{ url: 'https://e.com' }], truncated: false })
+  for (const meta of [
+    { sources: [{ url: 'https://e.com' }, { title: 'missing url' }], truncated: false },
+    { sources: [{ url: 'https://e.com', title: 7 }], truncated: false },
+    { sources: [{ url: 'https://e.com', publishedAt: 7 }], truncated: false },
+    { sources: [{ url: 'https://e.com' }], truncated: 'no' },
+    { sources: [{ url: 'https://e.com' }], truncated: false, answer: 7 },
+  ]) {
+    assert.equal(presenter.result('web_search', args, {
+      content: [{ type: 'text', text: 'raw' }], isError: false, meta: meta as never,
+    }), undefined, JSON.stringify(meta))
+  }
+  assert.deepEqual(presenter.result('web_fetch', args, {
+    content: [{ type: 'text', text: 'raw' }], isError: false,
+    meta: { url: 'https://e.com/final', statusCode: 200, truncated: true } as never,
+  }), { card: 'web', kind: 'fetch', url: 'https://e.com/final', statusCode: 200, truncated: true })
+  for (const meta of [
+    { url: 'https://e.com', statusCode: '200', truncated: false },
+    { url: 'https://e.com', statusCode: 200, truncated: 'no' },
+    { url: 7, statusCode: 200, truncated: false },
+  ]) {
+    assert.equal(presenter.result('web_fetch', args, {
+      content: [{ type: 'text', text: 'raw' }], isError: false, meta: meta as never,
+    }), undefined, JSON.stringify(meta))
+  }
 })
 
 test('exit_plan_mode: the full plan body rides the generic card content (Host presentCall parity)', () => {

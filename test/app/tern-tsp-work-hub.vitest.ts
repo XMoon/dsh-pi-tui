@@ -939,6 +939,9 @@ test('real Task Runtime task facts commit through the TSP presentation port to t
     hubItems(h.pane).some(item => item.id === 'agent:child-1') && hubItems(h.pane).some(item => item.id === 'job:j1'))
   assert.deepEqual(hubItems(h.pane).map(item => item.id), ['agent:child-1', 'job:j1'],
     'the presenter shows the exact Task Runtime projection, in its order')
+  const childRow = hubItems(h.pane).find(item => item.id === 'agent:child-1')
+  assert.ok(String(childRow?.label).includes('integration review') && !String(childRow?.label).includes('subagent · '),
+    `the Work Hub row uses the native label without a subagent prefix: ${JSON.stringify(childRow)}`)
   // B3-A3: this pane negotiated the Hub's `picker` AND the Reader's
   // `col`/`row`/`text` + `scroll`, so the display seam's ONE capability truth
   // is TRUE. The negative (a pane missing any of them) is the dedicated

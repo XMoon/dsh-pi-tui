@@ -275,7 +275,7 @@ test('the Job roster paints below the editor with NO Task Browser open', async (
   const painted = band.items.map(line => line.trimEnd())
   assert.match(painted[0]!, /bash · build\s+‣ Running$/)
   assert.match(painted[1]!, /pwsh · test\s+‣ Running$/)
-  assert.match(painted[2]!, /subagent job · review · one-shot\s+‣ Running$/)
+  assert.match(painted[2]!, /review · one-shot\s+‣ Running$/)
   // B4-B: the ACTIVE frame's selection marker is the ONE focus device (D6);
   // the modal Task Browser chrome stays retired.
   assert.equal(band.items.some(line => line.includes('Select')), false)
@@ -382,8 +382,28 @@ test('the window paints the PROJECTED activity in tree order, never a running li
   assert.equal(items.length, 2, `the running child and its context ancestor paint in that order:\n${view(h.vt)}`)
   // The inactive ancestor keeps its OWN real activity word — the tree context
   // is never relabelled to match its running descendant.
-  assert.match(items[0]!, /subagent · parent · continuable\s+‣ Inactive$/)
-  assert.match(items[1]!, /subagent · child · continuable\s+‣ Running$/)
+  assert.match(items[0]!, /parent · continuable\s+‣ Inactive$/)
+  assert.match(items[1]!, /child · continuable\s+‣ Running$/)
+})
+
+test('44-col Quick keeps a subagent name and mode suffix visible without a kind prefix', async () => {
+  const h = await startQuick({
+    cols: 44,
+    rows: 20,
+    roster: [],
+    descendants: [{
+      kind: 'child', id: 'child-1', label: 'code-reviewer', mode: 'continuable',
+      activity: 'running', hasChildren: false, parentId: '', depth: 1,
+    }],
+  })
+  await h.vt.waitForRender()
+  assert.equal(h.app.enterTaskQuick(), true)
+  await h.vt.waitForRender()
+  const items = h.band().items
+  assert.equal(items.length, 1, `the active subagent must paint one Quick row:\n${view(h.vt)}`)
+  assert.ok(items[0]!.includes('code-reviewer · continuable'),
+    `the 44-col Quick row must keep the name and mode visible:\n${view(h.vt)}`)
+  assert.ok(!items[0]!.includes('subagent · '), `the redundant prefix must not waste Quick cells:\n${view(h.vt)}`)
 })
 
 // ── B4A-05: the frozen size matrix ─────────────────────────────────────────

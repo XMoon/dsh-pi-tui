@@ -238,6 +238,7 @@ import type { FileDiff } from '@deepseek-ai/dsh-tools'
 import {
   firstLine,
   parseCallPreview,
+  parseApplyPatchInput,
   parseReadEnvelopes,
   parseWriteEnvelope,
   parseSkillEnvelope,
@@ -2809,6 +2810,15 @@ function safeParseArgs(raw: string): unknown {
   } catch {
     return raw
   }
+}
+
+/** The distinct touched-path count of an apply_patch call, for its diff header
+ * mode. Invalid args return 0 and keep the generic card path. */
+function applyPatchLocationsCount(argsRaw: string): number {
+  const parsed = safeParseArgs(argsRaw)
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return 0
+  const input = (parsed as Record<string, unknown>).input
+  return typeof input === 'string' ? parseApplyPatchInput(input)?.locations.length ?? 0 : 0
 }
 
 /** Deep-freeze a parsed JSON value (round-1 finding 4: the public
@@ -21793,7 +21803,11 @@ export class TuiApp {
       // An expanded Edit bakes its diff; an expanded PTC root bakes its
       // sub-call rows (truncateToWidth at build time) — both must rebuild
       // on a resize.
-      return message.kind === 'tool' && (message.name === 'edit' || (message.subCalls?.length ?? 0) > 0)
+      return message.kind === 'tool' && (
+        message.name === 'edit'
+        || message.name === 'apply_patch'
+        || (message.subCalls?.length ?? 0) > 0
+      )
     }
     if (message.kind === 'system') {
       // The form-aware standalone Context rows (notice summary, relay body,
@@ -22783,26 +22797,40 @@ export class TuiApp {
       ...(message.error === undefined ? {} : { error: message.error }),
     })
     const callPreview = parseCallPreview(message.name, message.args)
-    // A settled Edit's structured result is the applied-diff source for both
-    // the folded preview and the expanded body. Other cards keep the existing
-    // result-presenter path below; running/error Edit cards use call preview.
-    const editResultView = message.name === 'edit' && message.status === 'ok'
+    const isPatchEdit = message.name === 'edit' || message.name === 'apply_patch'
+    const patchLocationsCount = message.name === 'apply_patch' ? applyPatchLocationsCount(message.args) : 0
+    // A settled Edit/Apply patch's structured result is the applied-diff
+    // source for both the folded preview and the expanded body. Other cards
+    // keep the existing result-presenter path below; running/error cards use
+    // call preview.
+    const editResultView = isPatchEdit && message.status === 'ok'
       ? this.toolResultView(message)
       : undefined
     const resultViewForEdit = editResultView?.card === 'diff' ? editResultView : undefined
-    const editDiffs = message.name === 'edit'
+    const patchStoppedMeta = message.name === 'apply_patch'
+      && message.status === 'ok'
+      && typeof message.meta === 'object'
+      && message.meta !== null
+      && !Array.isArray(message.meta)
+      && (message.meta as Record<string, unknown>).stopped === true
+    const patchStopped = message.name === 'apply_patch'
+      && message.status === 'ok'
+      && ((editResultView?.card === 'diff' && editResultView.title === 'Apply patch (stopped)') || patchStoppedMeta)
+    const editDiffs = isPatchEdit
       ? resultViewForEdit !== undefined
         ? resultViewForEdit.diffs
-        : callPreview?.kind === 'diff'
-          ? callPreview.diffs
-          : undefined
+        : message.name === 'apply_patch' && patchStopped
+          ? undefined
+          : callPreview?.kind === 'diff'
+            ? callPreview.diffs
+            : undefined
       : undefined
-    const diffBody = message.name === 'edit'
+    const diffBody = isPatchEdit
       ? editDiffs
       : callPreview?.kind === 'diff'
         ? callPreview.diffs
         : undefined
-    const statsDiffs = message.name === 'edit' && message.status !== 'error' ? editDiffs : undefined
+    const statsDiffs = isPatchEdit && message.status !== 'error' ? editDiffs : undefined
     const diffStats = statsDiffs === undefined ? undefined : summarizeDiffs(statsDiffs)
     const diffStatsLabel = diffStats === undefined
       ? ''
@@ -22810,7 +22838,7 @@ export class TuiApp {
           diffStats.added > 0 ? `+${diffStats.added}` : '',
           diffStats.removed > 0 ? `-${diffStats.removed}` : '',
         ].filter(part => part !== '').join(' ')
-    const structuredEditDiff = message.name === 'edit' && message.status === 'ok' && resultViewForEdit?.card === 'diff'
+    const structuredEditDiff = isPatchEdit && message.status === 'ok' && resultViewForEdit?.card === 'diff'
     // Action identities use a dot separator (`Send message · child-1`) while
     // the existing Web-style rows retain their historical space separator.
     const summary = headerSummary === '' ? '' : action !== undefined ? ` · ${headerSummary}` : ` ${headerSummary}`
@@ -22856,7 +22884,7 @@ export class TuiApp {
     const singleLineHead = statsPart === '' || statsBudget === 0
       ? headWithoutStats
       : `${headWithoutStats}${truncateToWidth(statsPart, statsBudget, '…')}`
-    const expandedHead = message.name === 'edit' || isLocalShellCard(message) ? singleLineHead : head
+    const expandedHead = isPatchEdit || isLocalShellCard(message) ? singleLineHead : head
     // LOCAL `!`/`!!` shell cards read the master expand switch (plan §5.3),
     // never the unbounded turn marker: collapsed by default so a long log
     // cannot fill the TUI, expanded only while the expand switch is on.
@@ -22872,7 +22900,7 @@ export class TuiApp {
       // the FULL REVEAL: the per-card override (the fullscreen secondary
       // disclosure) or any REGULAR Focus expanded root — a capped diff in
       // regular mode would have no mouse affordance to open it.
-      this.renderToolBody(card, message, fullReveal, editResultView, editDiffs)
+      this.renderToolBody(card, message, fullReveal, editResultView, editDiffs, patchLocationsCount, patchStopped)
       if (localShell) {
         const submission = this.localShellSubmissionOf(message)
         if (submission !== undefined) {
@@ -22994,6 +23022,7 @@ export class TuiApp {
           : ` — ${preview(message.result, RESULT_PREVIEW_LINES)}`
       }
       if (structuredEditDiff) resultPreview = ''
+      if (patchStopped) resultPreview = ' — stopped (partial)'
       // Display-only projection of the folded result preview: captured
       // terminal stdout keeps whitelisted SGR, every other external result is
       // plain text. Never applied to the theme-painted head rows. For captured
@@ -23043,9 +23072,11 @@ export class TuiApp {
         for (const diffRow of renderDiffViewRows(diffBody, this.workspaceRoot, {
           maxLines: FOLDED_DIFF_LINES,
           expandHint: `${this.expandHint(expandHint)} to expand`,
-          headerMode: message.name === 'edit'
-            ? diffBody.length === 1 ? 'none' : 'stats-only'
-            : 'full',
+          headerMode: message.name === 'apply_patch'
+            ? diffBody.length === 1 && patchLocationsCount <= 1 ? 'none' : 'full'
+            : message.name === 'edit'
+              ? diffBody.length === 1 ? 'none' : 'stats-only'
+              : 'full',
         })) {
           if (diffRow.kind === 'layout') pushRow(`  ${diffRow.line}`, 0, 'layout')
           else pushRow(`  ${diffRow.line}`, 2 + diffRow.prefixWidth)
@@ -23864,8 +23895,10 @@ export class TuiApp {
    * @param card - the card container to fill.
    * @param message - the tool message.
    * @param explicitlyExpanded - whether the user expanded this card by hand.
-   * @param editResultView - the already-resolved Edit result view, if any.
-   * @param editDiffs - the effective Edit diff selected by the outer card.
+   * @param editResultView - the already-resolved Edit/Apply patch result view, if any.
+   * @param editDiffs - the effective Edit/Apply patch diff selected by the outer card.
+   * @param patchLocationsCount - distinct touched paths of an apply_patch call.
+   * @param patchStopped - whether an apply_patch result is partially applied.
    */
   private renderToolBody(
     card: Container,
@@ -23873,6 +23906,8 @@ export class TuiApp {
     explicitlyExpanded: boolean,
     editResultView: ReturnType<ToolPresenter['result']>,
     editDiffs: readonly FileDiff[] | undefined,
+    patchLocationsCount: number,
+    patchStopped: boolean,
   ): void {
     // LOCAL `!`/`!!` shell cards render their own expanded body (plan
     // §5.1): the `$ command` row (the card's `args` IS the raw command
@@ -23931,20 +23966,24 @@ export class TuiApp {
     // offered one (e.g. a background job id); edit/write calls render their
     // call-time diff (old_string → new_string / the written content) right
     // away instead of an empty body.
+    const isPatchEdit = message.name === 'edit' || message.name === 'apply_patch'
+    if (patchStopped) {
+      card.addChild(new Text(color.warning('  Stopped — patch partially applied'), 0, 0))
+    }
     if (message.status === 'running') {
       // A subagent-family call with an explicit model/provider override
       // shows it immediately (subagentModelDisplay renders nothing when the
       // call carries no override — official subagent calls stay unchanged).
       const modelLine = subagentModelDisplay(message.name, message.args)
       if (modelLine !== undefined) card.addChild(new Text(color.textDim(sanitizeDisplayText(modelLine)), 0, 0))
-      if (message.name === 'edit' && editDiffs !== undefined && editDiffs.length > 0) {
-        this.renderDiffBody(card, editDiffs, explicitlyExpanded, message.name)
+      if (isPatchEdit && editDiffs !== undefined && editDiffs.length > 0) {
+        this.renderDiffBody(card, editDiffs, explicitlyExpanded, message.name, patchLocationsCount, patchStopped)
         return
       }
-      const callView = message.name === 'edit' ? undefined : this.present?.call(message.name, message.args)
+      const callView = isPatchEdit ? undefined : this.present?.call(message.name, message.args)
       if (callView !== undefined) {
-        if (message.name !== 'edit' && callView.card === 'diff' && callView.diffs.length > 0) {
-          this.renderDiffBody(card, callView.diffs, explicitlyExpanded, message.name)
+        if (!isPatchEdit && callView.card === 'diff' && callView.diffs.length > 0) {
+          this.renderDiffBody(card, callView.diffs, explicitlyExpanded, message.name, patchLocationsCount, patchStopped)
           return
         }
         // A terminal call (bash/pwsh) shows its command row right away (the
@@ -24052,19 +24091,19 @@ export class TuiApp {
     // Edit presentation metadata can carry the entire structured diff even
     // when the model-facing result text is empty; resolve that view before
     // falling through to the generic empty-result behavior.
-    if (emptyResult && message.name !== 'edit') return
+    if (emptyResult && !isPatchEdit) return
     // A settled subagent-family call keeps its model/provider line above the
     // result (only when the call args carried an explicit override).
     const settledModelLine = subagentModelDisplay(message.name, message.args)
     if (settledModelLine !== undefined) card.addChild(new Text(color.textDim(sanitizeDisplayText(settledModelLine)), 0, 0))
-    const resultView = message.name === 'edit' && message.status === 'ok'
+    const resultView = isPatchEdit && message.status === 'ok'
       ? editResultView?.card === 'diff' ? editResultView : undefined
       : this.toolResultView(message)
     // A dedicated terminal presenter, when available, remains authoritative
     // for output and exit status. An error Edit's result is an attempted
     // change, not an applied result, so every result view follows the
     // call-time fallback below.
-    const ignoreEditErrorResult = message.name === 'edit'
+    const ignoreEditErrorResult = isPatchEdit
       && message.status === 'error'
       && resultView !== undefined
     if (resultView !== undefined && !ignoreEditErrorResult) {
@@ -24129,7 +24168,7 @@ export class TuiApp {
           return
         }
         case 'diff': {
-          this.renderDiffBody(card, resultView.diffs, explicitlyExpanded, message.name)
+          this.renderDiffBody(card, resultView.diffs, explicitlyExpanded, message.name, patchLocationsCount, patchStopped)
           return
         }
         case 'web': {
@@ -24214,14 +24253,14 @@ export class TuiApp {
     // instead of accepting a second presenter source or collapsing to raw
     // text (kimi parity).
     if (resultView === undefined || ignoreEditErrorResult) {
-      if (message.name === 'edit' && editDiffs !== undefined && editDiffs.length > 0) {
-        this.renderDiffBody(card, editDiffs, explicitlyExpanded, message.name)
+      if (isPatchEdit && editDiffs !== undefined && editDiffs.length > 0) {
+        this.renderDiffBody(card, editDiffs, explicitlyExpanded, message.name, patchLocationsCount, patchStopped)
         return
       }
-      if (message.name !== 'edit') {
+      if (!isPatchEdit) {
         const callView = this.present?.call(message.name, message.args)
         if (callView !== undefined && callView.card === 'diff' && callView.diffs.length > 0) {
-          this.renderDiffBody(card, callView.diffs, explicitlyExpanded, message.name)
+          this.renderDiffBody(card, callView.diffs, explicitlyExpanded, message.name, patchLocationsCount, patchStopped)
           return
         }
       }
@@ -24449,18 +24488,24 @@ export class TuiApp {
    * @param diffs - the diff hunks.
    * @param explicitlyExpanded - explicit expansion disables the cap.
    * @param toolName - selects Edit's outer-card header ownership.
+   * @param patchLocationsCount - distinct touched paths of an apply_patch call.
+   * @param patchStopped - whether the apply_patch result is partially applied.
    */
   private renderDiffBody(
     card: Container,
     diffs: readonly FileDiff[],
     explicitlyExpanded: boolean,
     toolName: string,
+    patchLocationsCount = 0,
+    patchStopped = false,
   ): void {
     for (const row of renderDiffViewRows(diffs, this.workspaceRoot, {
       maxLines: explicitlyExpanded ? undefined : DIFF_PREVIEW_LINES,
-      headerMode: toolName === 'edit'
-        ? diffs.length === 1 ? 'none' : 'stats-only'
-        : 'full',
+      headerMode: toolName === 'apply_patch'
+        ? diffs.length === 1 && patchLocationsCount <= 1 ? 'none' : 'full'
+        : toolName === 'edit'
+          ? diffs.length === 1 ? 'none' : 'stats-only'
+          : 'full',
     })) {
       card.addChild(new Text(
         row.line,

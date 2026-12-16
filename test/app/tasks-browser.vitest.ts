@@ -88,21 +88,21 @@ test('every healthy child maps to a viewable row — settled one-shots stay reac
   assert.equal(first.mode, 'continuable')
   assert.equal(first.value, `${AGENT_ROW_PREFIX}child-a`)
   // The label carries the catalog MODE — never inferred from activity.
-  assert.equal(taskRowLabel(first), 'subagent · research · continuable')
+  assert.equal(taskRowLabel(first), 'research · continuable')
   assert.equal(rowGroup(first), SUBAGENT_GROUP)
   assert.equal(describeTaskRow(first, 5_000), 'inactive')
   assert.equal(second.childId, 'child-b')
   assert.equal(second.activity, 'running')
   assert.equal(second.mode, 'continuable')
-  assert.equal(taskRowLabel(second), 'subagent · research · continuable')
+  assert.equal(taskRowLabel(second), 'research · continuable')
   assert.equal(third.childId, 'child-c')
   assert.equal(third.activity, 'running')
   assert.equal(third.mode, 'one-shot')
-  assert.equal(taskRowLabel(third), 'subagent · research · one-shot')
+  assert.equal(taskRowLabel(third), 'research · one-shot')
   assert.equal(fourth.childId, 'child-d')
   assert.equal(fourth.activity, 'inactive')
   assert.equal(fourth.mode, 'one-shot')
-  assert.equal(taskRowLabel(fourth), 'subagent · research · one-shot')
+  assert.equal(taskRowLabel(fourth), 'research · one-shot')
   assert.equal(describeTaskRow(fourth, 5_000), 'inactive')
 })
 
@@ -203,7 +203,7 @@ test('one-shot children without a label fall back to the child id', () => {
     { kind: 'child', id: 'child-nolabel', mode: 'one-shot', activity: 'running', hasChildren: false },
   ])
   assert.equal(rows.length, 1)
-  assert.equal(taskRowLabel(rows[0]!), 'subagent · child-nolabel · one-shot')
+  assert.equal(taskRowLabel(rows[0]!), 'child-nolabel · one-shot')
 })
 
 
@@ -264,7 +264,7 @@ test('subagent job rows stay status-only with their kind label and the one-shot 
   // The jobs registry's `subagent` kind IS the reliable contract for a
   // background one-shot delegation (continuable children never register
   // jobs), so the label carries `one-shot` — but the row stays status-only.
-  assert.equal(taskRowLabel(row), 'subagent job · audit · one-shot')
+  assert.equal(taskRowLabel(row), 'audit · one-shot')
   assert.equal(describeTaskRow(row, 10_000), 'running · 9s')
   // Any other job kind keeps its own semantics — no fabricated mode.
   const bash = buildTaskRows([job({ id: 'bash-3', kind: 'bash', label: 'build' })], [])[0]!

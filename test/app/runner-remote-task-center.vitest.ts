@@ -94,7 +94,7 @@ const CHILD_B_DIR = 'b-ws'
 const CHILD_C_DIR = 'c-ws'
 
 /** Labels that CARRY the durable child id, so a rendered row proves the exact
- *  Remote descendant identity (the panel renders `subagent · <label>`). */
+ *  Remote descendant identity (the panel renders `<label> · <mode>`). */
 const LABEL_A = `child A ${CHILD_A_ID}`
 const LABEL_B = `child B ${CHILD_B_ID}`
 const LABEL_C = `child C ${CHILD_C_ID}`
@@ -411,13 +411,13 @@ test('`/tasks` renders the REAL Remote descendant tree and the child row opens t
   const generationBefore = app.getViewerGeneration()
   submit(app, '/tasks')
   await waitFor('the full Task Center rendered the tree', () => viewport().includes(LABEL_A), 20_000)
-  // Every direct child is a rendered `subagent · <label>` row with the durable
-  // mode as its non-truncatable suffix; Tracked discloses the nested C by
+  // Every direct child is a rendered `<label>` row with the durable mode as
+  // its non-truncatable suffix; Tracked discloses the nested C by
   // default.
   const tracked = viewport()
-  assert.match(tracked, /subagent · child A m3-5-pr2-child-a · continuable/u,
+  assert.match(tracked, /child A m3-5-pr2-child-a · continuable/u,
     `the direct continuable child A row must render:\n${tracked}`)
-  assert.match(tracked, /subagent · child B m3-5-pr2-child-b · one-shot/u,
+  assert.match(tracked, /child B m3-5-pr2-child-b · one-shot/u,
     `the direct one-shot child B row must render:\n${tracked}`)
   const trackedIndexA = lineIndexOf(tracked, LABEL_A)
   const trackedIndexC = lineIndexOf(tracked, LABEL_C)
@@ -892,7 +892,7 @@ test('the RENDERED /tasks row and badge follow the official Client Session runni
   await waitFor('the rendered child A row shows running', () =>
     /child A m3-5-pr2-child-a · mode\s+continuable · activity\s+running/u.test(viewport()), 20_000)
   const runningView = viewport()
-  assert.match(runningView, /subagent · child A m3-5-pr2-child-a · continuable\s+‣ Running/u,
+  assert.match(runningView, /child A m3-5-pr2-child-a · continuable\s+‣ Running/u,
     `the row's own status tail must show the shared marker and Running word:\n${runningView}`)
   // The dock/agents badge (the StatusStore activity projection) arms from the
   // same projected activity.
@@ -915,7 +915,7 @@ test('the RENDERED /tasks row and badge follow the official Client Session runni
   await waitFor('the rendered child A row converges to inactive', () =>
     /child A m3-5-pr2-child-a · mode\s+continuable · activity\s+inactive/u.test(viewport()), 20_000)
   const inactiveView = viewport()
-  assert.match(inactiveView, /subagent · child A m3-5-pr2-child-a · continuable\s+‣ Inactive/u,
+  assert.match(inactiveView, /child A m3-5-pr2-child-a · continuable\s+‣ Inactive/u,
     `the row's own status tail must converge to the shared marker and Inactive word:\n${inactiveView}`)
   assert.equal(app.statusStore.snapshot().activity?.childAgentCount, 0,
     'the agents badge must converge back to zero')

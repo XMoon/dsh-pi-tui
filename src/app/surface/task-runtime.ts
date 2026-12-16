@@ -322,7 +322,7 @@ function taskPanelItems(target: readonly TaskBrowserRow[]): TaskPanelItem[] {
         // An external leaf is VISIBLE with its durable classification and is
         // explicitly not openable/stop-capable: it has no local child Session
         // (rc.2 catalog v2 `mode: 'external'`, S2-B1 §4A.1).
-        label: `external · ${row.label}`,
+        label: row.label,
         suffix: 'external',
         status: 'External',
         group: rowGroup(row),
@@ -341,7 +341,7 @@ function taskPanelItems(target: readonly TaskBrowserRow[]): TaskPanelItem[] {
         // A `subagent`-kind job is the registry's reliable contract
         // for a background one-shot delegation: its `one-shot` mode
         // rides as the non-truncatable suffix, like the child rows.
-        label: row.jobKind === 'subagent' ? `subagent job · ${row.label}` : taskRowLabel(row),
+        label: row.jobKind === 'subagent' ? row.label : taskRowLabel(row),
         suffix: row.jobKind === 'subagent' ? 'one-shot' : undefined,
         status: row.status,
         detail: row.detail,
@@ -359,9 +359,10 @@ function taskPanelItems(target: readonly TaskBrowserRow[]): TaskPanelItem[] {
     : {
         value: row.value,
         // The mode rides as the panel's non-truncatable SUFFIX
-        // (`subagent · <label> · continuable`): the label itself may
-        // truncate on a narrow screen, the mode never silently does.
-        label: `subagent · ${row.label}`,
+        // (`<label> · continuable`): the label itself may truncate on a narrow
+        // screen, the mode never silently does. The group/tree/type surface
+        // already identifies a subagent, so no `subagent · ` prefix repeats it.
+        label: row.label,
         suffix: row.mode,
         status: row.activity,
         group: rowGroup(row),

@@ -204,7 +204,7 @@ test('a read_image tool card renders its image blocks as thumbnails', async () =
   app.setTranscriptDetailExpanded(true)
   const folder = new TranscriptFolder()
   folder.apply([
-    { type: 'tool/call', seq: 1, time: 1, data: { turn: 0, step: 0, callId: 'call-1', name: 'read_image', arguments: [] } } as never,
+    { type: 'tool/call', seq: 1, time: 1, data: { turn: 0, step: 0, callId: 'call-1', name: 'read_image', arguments: '{"file_path":"shot.png"}' } } as never,
     toolResultEvent([
       { type: 'image', attachment: IMAGE_REF },
     ]),
