@@ -2166,11 +2166,14 @@ async function publishLocalHost(
   if (webAccess === undefined) {
     throw new Error('local host entry: the private piTuiWebAccess Host service is not live')
   }
-  const origin = webServer.getOrigin()
+  const rawOrigin = webServer.getOrigin()
   const loopbackPrefix = 'http://127.0.0.1:'
-  if (!origin.startsWith(loopbackPrefix) || !/^\d+$/u.test(origin.slice(loopbackPrefix.length))) {
+  if (!rawOrigin.startsWith(loopbackPrefix) || !/^\d+$/u.test(rawOrigin.slice(loopbackPrefix.length))) {
     throw new Error('local host entry: B1 requires one canonical loopback HTTP origin')
   }
+  // WHATWG URL canonicalization drops the default HTTP port 80 so the
+  // published identity and connect URLs compare one canonical origin.
+  const origin = new URL(rawOrigin).origin
   // The /connect route is owned by the Connection plugin; prove it is live
   // before exposing any token material.
   await waitForRefusal(`${origin}/connect`)

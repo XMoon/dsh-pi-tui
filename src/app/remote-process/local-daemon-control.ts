@@ -1876,9 +1876,11 @@ async function runStatus(profile: DaemonControlProfile, deps: DaemonControlDeps)
     scope,
     deps,
   )
-  const port = projected.status.host === 'ready' && hostFacts.authenticated !== undefined
-    ? Number(new URL(hostFacts.authenticated.identity.origin).port)
-    : undefined
+  let port: number | undefined
+  if (projected.status.host === 'ready' && hostFacts.authenticated !== undefined) {
+    const origin = new URL(hostFacts.authenticated.identity.origin)
+    port = origin.port === '' ? 80 : Number(origin.port)
+  }
   return statusResult(projected, { ...acp, ...(port === undefined ? {} : { port }) })
 }
 

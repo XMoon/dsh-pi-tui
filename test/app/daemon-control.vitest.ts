@@ -559,6 +559,21 @@ test('status reports a disabled listener with no endpoint', async t => {
   assert.doesNotMatch(result.stdout, /^acp-socket=/mu, 'only an enabled listener exposes an endpoint')
 })
 
+test('status reports port 80 for the canonical loopback origin that omits the default port', async t => {
+  const fx = fixture(t)
+  const record = recordOf(fx.scope, { origin: 'http://127.0.0.1' })
+  const result = await runDaemonControl({ verb: 'status' }, fx.profile, depsOf(fx, {
+    readRecord: () => record,
+    inspectProcess: () => 'alive',
+    authenticate: async () => ({ record, cookie: 'c', identity: record }),
+    observeAcpStatus: async () => ({ state: 'disabled' }),
+  }))
+  assertCode(result, 0)
+  assert.match(result.stdout, /^host=ready$/mu)
+  assert.equal(result.stdout.trimEnd().split('\n').at(-1), 'port=80',
+    'an omitted HTTP port in the authenticated origin is the actual default port')
+})
+
 test('status maps changing, unavailable and an unreadable observation to unavailable', async t => {
   const fx = fixture(t)
   for (const observation of [
