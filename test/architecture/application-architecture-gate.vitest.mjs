@@ -1744,7 +1744,7 @@ test('roots: a recreated file or a dangling old-path import is rejected', () => 
   ]), [])
 })
 
-test('a Remote adapter cannot import the Direct implementation (three Host bridge edges excepted)', () => {
+test('a Remote adapter cannot import the retired Direct implementation', () => {
   // `direct-import-outside-composition` treats the whole runtime/** layer as
   // Direct composition, so runtime/remote was silently exempt; this check is
   // the actual assertion, and its exception is scoped to the reviewed
@@ -1759,19 +1759,14 @@ test('a Remote adapter cannot import the Direct implementation (three Host bridg
   assert.equal(findRemoteToDirectViolations([
     entry('runtime/remote/example.ts', "const load = () => import('../direct/example.ts')\n"),
   ]).length, 1)
-  // The reviewed Host-side construction bridges keep EXACTLY their reviewed
-  // Direct helpers; a new target from either file must fail.
+  // Direct is retired: no Host-side bridge edge is exempt any more.
   const shellBridge = 'runtime/remote/pi-tui-host-user-shell-host-bridge.ts'
-  assert.deepEqual([...REMOTE_TO_DIRECT_APPROVED_EDGES].sort(), [
-    `${bridge} -> runtime/direct/file-completion/host-discovery.ts`,
-    `${bridge} -> runtime/direct/host-file-augmentation-direct.ts`,
-    `${shellBridge} -> runtime/direct/file-completion/host-discovery.ts`,
-  ], 'the exception set contains exactly the reviewed Host-side bridge edges')
-  assert.deepEqual(findRemoteToDirectViolations([
+  assert.deepEqual([...REMOTE_TO_DIRECT_APPROVED_EDGES], [], 'the retired Direct exception set is empty')
+  assert.equal(findRemoteToDirectViolations([
     entry(bridge, "import { x } from '../direct/file-completion/host-discovery.ts'\n"),
     entry(bridge, "export type { Y } from '../direct/host-file-augmentation-direct.ts'\n"),
     entry(shellBridge, "import { x } from '../direct/file-completion/host-discovery.ts'\n"),
-  ]), [], 'the reviewed edges stay legal')
+  ]).length, 3, 'the former Host-bridge edges are rejected now that Direct is retired')
   assert.equal(findRemoteToDirectViolations([
     entry(shellBridge, "import { x } from '../direct/session-direct.ts'\n"),
   ]).length, 1, 'the Host user-shell bridge importing another Direct module must fail')
