@@ -166,6 +166,12 @@
     - id: ui-deliverables
       name: '@deepseek-ai/dsh-client-ui-deliverables'
       disabled: true
+    - id: client-ui-action-cards
+      name: '@deepseek-ai/dsh-client-ui-action-cards'
+      disabled: true
+    - id: client-ui-plugin-recommendations
+      name: '@deepseek-ai/dsh-client-ui-plugin-recommendations'
+      disabled: true
     - id: ui-workspace
       name: '@deepseek-ai/dsh-client-ui-workspace'
       disabled: true

@@ -762,7 +762,7 @@ test('the built-in command decomposition preserves the exact primary command set
     'yolo', 'preset',
     'search',
     'title', 'rename',
-    'copy', 'attach', 'image', 'view-image', 'export', 'transcript', 'deliverables',
+    'copy', 'attach', 'image', 'view-image', 'export', 'transcript', 'deliverables', 'card',
     'fork', 'rewind',
     'login', 'logout',
     'keybindings',

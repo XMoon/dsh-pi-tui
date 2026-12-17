@@ -35,7 +35,7 @@ export const SETTINGS_CATEGORY_ROWS: Readonly<Record<string, readonly string[]>>
   ],
   Conversation: [
     'Transcript display', 'Transcript detail', 'Thinking detail', 'Progress updates',
-    'Response style', 'Submit while busy', 'Git attribution',
+    'Response style', 'Submit while busy', 'Git attribution', 'Action cards',
   ],
   'Input & Terminal': [
     'Home/End keys', 'Fullscreen', 'Mouse wheel lines', 'Notifications',

@@ -55,6 +55,8 @@ import type { ClientRemote } from '@deepseek-ai/dsh-api-gateway/client'
 import type { RemoteApplicationSources,
   RemoteTransportLifetime,
 } from '../application-runtime.ts'
+import type { ActionCardsPort } from '../../runtime/action-cards-port.ts'
+import type { ActionCardView } from '@deepseek-ai/dsh-action-cards/types'
 import type { ImageAttachmentRefLike } from '../../domain/media/types.ts'
 import type { ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
 import type { SessionPresentationEvent } from '../surface/session-presentation.ts'
@@ -76,6 +78,8 @@ export interface RemoteApplicationSource extends RemoteApplicationSources {
   readonly liveIngress: RemoteLiveIngress
   /** The official Session-scoped status projection read (sessionStatus). */
   readonly sessionFacts: RemoteSessionFacts
+  /** Official Action Cards user actions and plugin catalog reads. */
+  readonly actionCards: ActionCardsPort
 }
 
 /**
@@ -92,6 +96,8 @@ export interface RemoteSessionFacts {
    * (`{ active, pending }`), or undefined when the projection/session is
    * unavailable. */
   plan(sessionId: string): { readonly active: boolean; readonly pending: boolean } | undefined
+  /** Official Action Cards projection view of THIS retained Session binding. */
+  actionCards?(sessionId: string): ActionCardView | undefined
   /** The official `running` bit of the exact retained binding
    *  (`SessionSnapshot.running`), or undefined when no binding is retained
    *  for the session / the generation is absent. */
@@ -235,7 +241,7 @@ export function createRemotePresentationSource(
   // event and the projection value travel on different streams, so the event
   // alone cannot order the read). `inbox` stays OUT of the status-key contract:
   // `CURRENT_STATUS_PROJECTION_KEYS` remains exactly what `sessionStatus` reads.
-  const liveIngress = createRemoteLiveIngress(sessions, generation, [...CURRENT_STATUS_PROJECTION_KEYS, 'inbox'])
+  const liveIngress = createRemoteLiveIngress(sessions, generation, [...CURRENT_STATUS_PROJECTION_KEYS, 'inbox', 'actionCards'])
   // The ONE semantic Task read over the SAME Client faces. It retains the root
   // Job roster watch for the session it last read.
   const taskReader = new RemoteTaskReader(sessions, client.jobs, generation)
@@ -271,6 +277,16 @@ export function createRemotePresentationSource(
       binding: sessionId => sessions.binding(sessionId as never) as object | undefined,
     }),
     liveIngress,
+    actionCards: {
+      async act(sessionId, cardId, verb, payload) {
+        const result = await client.remote.actionCards.act(sessionId as never, cardId, verb, payload)
+        return result.ok ? result.value : undefined
+      },
+      async describePlugin(sessionId, cardId) {
+        const result = await client.remote.pluginRecommendations.describe(sessionId as never, cardId)
+        return result.ok ? result.value : undefined
+      },
+    },
     sessionFacts: {
       sessionStatus: sessionId => sessionReader.sessionStatus(sessionId),
       plan(sessionId: string) {
@@ -278,6 +294,17 @@ export function createRemotePresentationSource(
         const binding = planSource.binding(sessionId)
         if (binding === undefined) return undefined
         return detachedPlan(binding.session.projections.faceOf('plan').getSnapshot())
+      },
+      actionCards(sessionId: string) {
+        if (generation.getSnapshot() === undefined) return undefined
+        const binding = planSource.binding(sessionId)
+        if (binding === undefined) return undefined
+        const value = binding.session.projections.faceOf('actionCards').getSnapshot()
+        if (typeof value !== 'object' || value === null) return undefined
+        const view = value as { readonly proposals?: unknown; readonly decisions?: unknown }
+        if (typeof view.proposals !== 'object' || view.proposals === null
+          || typeof view.decisions !== 'object' || view.decisions === null) return undefined
+        return value as ActionCardView
       },
       running(sessionId: string) {
         if (generation.getSnapshot() === undefined) return undefined

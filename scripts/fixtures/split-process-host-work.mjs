@@ -96,6 +96,7 @@ const SCENARIOS = new Set([
   // M6-1 F6: the Skills cases only need the real Host profile; the scripted
   // model stays inert and the fault provider is gated by C1_SKILLS_FAULT_DIR.
   'skills-catalog',
+  'action-cards',
   'native-skill',
   'command-cancel',
   // The PR2-B Host accepted-history lane only needs an ordinary text turn; it
@@ -1024,6 +1025,17 @@ class C1Model extends LlmAdapter {
       yield { type: 'text-delta', index: 0, text: `c1-scene-seed answer ${token}` }
       yield { type: 'block-end', index: 0, block: { type: 'text', text: `c1-scene-seed answer ${token}` } }
       yield { type: 'finish', reason: { kind: 'stop' } }
+      return
+    }
+
+    if (this.scenario === 'action-cards') {
+      const card = {
+        action: 'split-action-card-probe',
+        title: 'Split Action Card',
+        brief: 'Confirm the official action-card projection in the installed Split Client.',
+        details: {},
+      }
+      yield* this.textAnswer(`Split Action Card answer.\n\n\`\`\`action-card\n${JSON.stringify(card)}\n\`\`\``)
       return
     }
 

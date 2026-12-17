@@ -150,6 +150,7 @@ import { transcriptSearchMatchKey } from '../../domain/transcript/search.ts'
 import type { TranscriptMessage, TurnActivity } from '../../domain/transcript/types.ts'
 import { eligibleFinalAssistant } from '../../domain/transcript/final-assistant.ts'
 import { deliveredTurnsOf, type DeliveredFilesCapability, type DeliveredFilesSnapshot } from '../../domain/deliverables/catalog.ts'
+import type { ActionCardsPort } from '../../runtime/action-cards-port.ts'
 import type { QueueManagerController, QueueManagerPresentation } from '../queue/manager.ts'
 import type { DeliveredFilePreviewCapability } from '../../runtime/deliverables-port.ts'
 import { collectPublishedVisuals, type PublishedVisual } from '../../domain/visual/publication.ts'
@@ -869,6 +870,8 @@ export interface SurfaceMountDeps {
    * so the mounted renderer can never re-derive "the current session" itself.
    */
   readonly deliveredFiles: DeliveredFilesCapability
+  /** Official Action Cards user actions and plugin catalog reads. */
+  readonly actionCards?: ActionCardsPort
   /**
    * Delivered files PR2: the Host READ capability resolver, called once per
    * browser open. It returns a capability already BOUND to the snapshot's
@@ -1202,6 +1205,12 @@ export interface SurfaceRuntime<Event extends RoutedSessionEvent> {
    * selected, the surface is torn down, or the projection carries no delivery.
    */
   deliveredFilesSnapshot(): DeliveredFilesSnapshot | undefined
+  /** Publish the current root-Session official Action Cards projection to
+   * the mounted TuiApp (or clear it with `undefined`). */
+  setActionCardView(view: import('@deepseek-ai/dsh-action-cards/types').ActionCardView | undefined, sessionId: string): void
+  /** Drop all local Action Card projection/lookup state at a Host generation
+   * or disconnect boundary. */
+  resetActionCards(): void
   /**
    * Whether a snapshot captured earlier still describes the CURRENT display
    * subject: the same subject kind/id AND the same projection source
@@ -3397,6 +3406,7 @@ export function createSurfaceRuntime<Event extends RoutedSessionEvent>(options: 
     // intent and share ONE clipboard policy owned by the runner.
     copySelection: deps.copySelection,
     deliveredFiles: deps.deliveredFiles,
+    ...(deps.actionCards === undefined ? {} : { actionCards: deps.actionCards }),
     deliveredFilePreview: deps.deliveredFilePreview,
     onDeliveredFileDiagnostic: deps.reportDeliveredFileFailure,
     draftImageStoreForTest: deps.draftImageStoreForTest,
@@ -3518,6 +3528,14 @@ export function createSurfaceRuntime<Event extends RoutedSessionEvent>(options: 
     // subject and the identity fence an already-open panel re-checks.
     deliveredFilesSnapshot,
     isDeliveredFilesSnapshotCurrent,
+    setActionCardView(view, sessionId) {
+      if (app === undefined || app.isDisposed()) return
+      app.setActionCardView(view, sessionId)
+    },
+    resetActionCards() {
+      if (app === undefined || app.isDisposed()) return
+      app.resetActionCards()
+    },
     /**
      * A4-4 (plan §13.1): the semantic derivation stays with the runner; the
      * commit coordination is surface-owned. The three parts are ONE atomic

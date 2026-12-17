@@ -1525,6 +1525,10 @@ function setup(options: HarnessOptions = {}): Harness {
           return { kind: 'accepted' as const }
         },
       },
+      actionCards: {
+        read: () => ({ kind: 'unavailable' as const, reason: 'Action cards is not mounted.' }),
+        setEnabled: async () => ({ kind: 'rejected' as const, reason: 'Action cards is not mounted.' }),
+      },
       // The Web provider section is Host-only (S2/PR-B): this stub composes no
       // Host settings plane, so the section reports unavailable and offers no write.
       web: { available: () => false },
@@ -8695,6 +8699,7 @@ test('a narrow Account deeplink → rail-browse About reads nothing; Enter reads
       agentLoopSettings: { read: () => ({ kind: 'unavailable', reason: 'not mounted' }) },
       shellExecutionSettings: { read: () => ({ kind: 'unavailable', reason: 'not mounted' }) },
       sessionLogUpload: { read: () => ({ kind: 'unavailable', reason: 'not mounted' }) },
+      actionCards: { read: () => ({ kind: 'unavailable', reason: 'not mounted' }) },
       web: { available: () => false },
       credentials: { available: () => false, recordsSupported: () => false },
       providers: { available: () => false },

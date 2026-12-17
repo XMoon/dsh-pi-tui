@@ -129,6 +129,9 @@ export const PI_TUI_WEB_ACCESS_ROWS: ReadonlyArray<{
   // consumer because the toggle activates one row at a time and awaits it.
   { id: 'workspace-changes', name: '@deepseek-ai/dsh-workspace-changes' },
   { id: 'ui-deliverables', name: '@deepseek-ai/dsh-client-ui-deliverables' },
+  // Official Browser halves for the shared Action Cards Host services.
+  { id: 'client-ui-action-cards', name: '@deepseek-ai/dsh-client-ui-action-cards' },
+  { id: 'client-ui-plugin-recommendations', name: '@deepseek-ai/dsh-client-ui-plugin-recommendations' },
   { id: 'ui-workspace', name: '@deepseek-ai/dsh-client-ui-workspace' },
   { id: 'ui-workflow-run', name: '@deepseek-ai/dsh-client-ui-workflow-run' },
   { id: 'ui-input-trigger', name: '@deepseek-ai/dsh-client-ui-input-trigger' },

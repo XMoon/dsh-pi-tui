@@ -212,6 +212,28 @@ import type { StatusStore } from './domain/status/store.ts'
 import type { DisplayState, DisplayPreset, DisplayPresetApplyResult } from './domain/display/preset.ts'
 import { displayPolicyFor } from './tui/transcript/display-policy.ts'
 import { renderViewerSubjectBarLine } from './tui/presentation/viewer-subject-bar.ts'
+import {
+  proposalForTurn,
+  projectActionCardState,
+  stripActionCardFences,
+  type ActionCardAction,
+  type ActionCardTone,
+  type ActionCardViewModel,
+  type AvailableRecommendation,
+} from './tui/presentation/action-cards.ts'
+import { ActionCardTailComponent } from './tui/components/action-card-tail.ts'
+import {
+  ActionCardOverlay,
+  type ActionCardOverlayEntry,
+  type ActionCardOverlayInitial,
+} from './tui/commands/action-cards.ts'
+import type { ActionCardsPort } from './runtime/action-cards-port.ts'
+import type {
+  ActionCardId,
+  ActionCardProposal,
+  ActionCardView,
+} from '@deepseek-ai/dsh-action-cards/types'
+import type { RecommendationDetails } from '@deepseek-ai/dsh-plugin-recommendations/types'
 import { sanitizedPhysicalLine } from './tui/presentation/lines.ts'
 import { sanitizeDisplayLog, sanitizeDisplayText } from './tui/presentation/terminal-text.ts'
 import { isDisplayPresetAvailable, isFocusDisplayPreset } from './domain/display/preset.ts'
@@ -2709,6 +2731,9 @@ export interface TuiAppOptions {
    * hiding files behind an entry nothing can execute.
    */
   deliveredFiles?: DeliveredFilesCapability
+  /** Official Action Cards port (Split Remote); absent disables remote reads
+   * and actions while the read-only projection can still be presented. */
+  actionCards?: ActionCardsPort
   /**
    * Delivered files PR2: the Host READ capability for the Details preview,
    * already bound to one display subject. The app passes it through to the ONE
@@ -3109,6 +3134,12 @@ interface MessageComponentEntry {
    *  actions the tail really paints, so the cache must rebuild even though the
    *  message and the fold boundary are unchanged. */
   deliverableSurface: string
+  /** Action Cards surface/capability signature for this build. */
+  actionCardSurface?: string
+  /** Action Cards state revision this component was built at. */
+  actionCardRevision?: number
+  /** Whether this build mounted the Action Card tail. */
+  actionCardTail?: boolean
   /** The keymap revision the fold-hint string was rendered at: the
    * RENDERED hint bakes the EFFECTIVE key, so a keymap rebuild (user
    * remap, safe-mode flip, plugin sync) must invalidate every cached
@@ -3220,6 +3251,8 @@ type TranscriptCellGesture = {
    * action cell (a per-file `Details` verb or the list `Browse all` verb).
    * Press and release must resolve the SAME span. */
   deliverableSpan?: { startCol: number; endCol: number }
+  /** Action Cards: the resolved action cell columns. */
+  actionCardSpan?: { startCol: number; endCol: number }
 }
 
 /** The gesture hit id of the pinned viewer subject bar's `‹ back` affordance. */
@@ -3395,6 +3428,16 @@ type FullscreenDeliverableRowHit = {
   }>
 }
 
+/** One column-ranged Action Card action cell of a painted fullscreen row. */
+type FullscreenActionCardRowHit = {
+  readonly row: number
+  readonly segments: ReadonlyArray<{
+    readonly startCol: number
+    readonly endCol: number
+    readonly hitId: string
+  }>
+}
+
 /** The exact published-visual occurrence one mounted figure paints: the
  * Assistant row object, its ref and the EXACT publication object the sidecar
  * committed when the figure was built. */
@@ -3451,6 +3494,16 @@ type TranscriptDeliverableHit = {
   readonly hitId: string
 }
 
+/** One painted Action Card action cell, in message-relative row/columns. */
+type TranscriptActionCardHit = {
+  readonly row: number
+  readonly startCol: number
+  readonly endCol: number
+  readonly cardId: ActionCardId
+  readonly actionId: string
+  readonly hitId: string
+}
+
 /** One PAINTED transcript row of the committed fullscreen frame snapshot
  * (Image UX PR2 / PR2.5): the owner/height plus the row-level semantic
  * identities, the column-ranged image descriptors and the published-visual
@@ -3463,6 +3516,7 @@ type FullscreenPaintedRow = {
   readonly imageHits?: ReadonlyArray<FullscreenImageRowHit>
   readonly visualHits?: ReadonlyArray<FullscreenVisualRowHit>
   readonly deliverableHits?: ReadonlyArray<FullscreenDeliverableRowHit>
+  readonly actionCardHits?: ReadonlyArray<FullscreenActionCardRowHit>
 }
 
 /** One rendered transcript block in the fullscreen row map (mouse
@@ -3496,6 +3550,8 @@ type FullscreenRowEntry = {
   userDisclosureHits?: ReadonlyArray<UserDisclosureHit>
   /** Delivered files PR1: the painted action cells of the card's tail. */
   deliverables: ReadonlyArray<TranscriptDeliverableHit>
+  /** Action Cards: the painted action cells of the card's tail. */
+  actionCards: ReadonlyArray<TranscriptActionCardHit>
   hasTrailingSpacer: boolean
 }
 
@@ -3619,6 +3675,8 @@ type RenderedTranscriptBlock = {
   userDisclosureHits?: ReadonlyArray<UserDisclosureHit>
   /** Delivered files PR1: the card's really-painted action cells. */
   deliverables: ReadonlyArray<TranscriptDeliverableHit>
+  /** Action Cards: the card tail's really-painted action cells. */
+  actionCards: ReadonlyArray<TranscriptActionCardHit>
 }
 
 /** Presentation-only high-water for one running Focus turn. The activity
@@ -4672,6 +4730,30 @@ export class TuiApp {
   private readonly copySelection: ((text: string) => Promise<boolean>) | undefined
   /** Delivered files (PR1): the injected read capability, if any. */
   private readonly deliveredFiles: DeliveredFilesCapability | undefined
+  /** Official Action Cards user actions and plugin catalog reads. */
+  private readonly actionCardPort: ActionCardsPort | undefined
+  private actionCardView: ActionCardView | undefined
+  private actionCardSessionId: string | undefined
+  private actionCardEpoch = 0
+  private actionCardRevision = 0
+  private readonly actionCardLookupCache = new Map<string, Map<string, RecommendationDetails | null | undefined>>()
+  private readonly actionCardPending = new Map<string, Map<string, string>>()
+  private readonly actionCardError = new Map<string, Map<string, string>>()
+  private readonly pluginRecommendationCatalog = new Map<string, Map<string, AvailableRecommendation>>()
+  private readonly actionCardTailComponents = new Map<TranscriptMessage, ActionCardTailComponent>()
+  private actionCardFinalProposalMemo: {
+    readonly messages: readonly TranscriptMessage[]
+    readonly turnActivities: ReadonlyMap<number, TurnActivity>
+    readonly view: ActionCardView | undefined
+    readonly proposals: ReadonlyMap<TranscriptMessage, ActionCardProposal>
+  } | undefined
+  private actionCardOverlay: OverlayHandle | undefined
+  private actionCardOverlayFrame: ResponsiveOverlayFrame | undefined
+  private actionCardOverlayComponent: ActionCardOverlay | undefined
+  private actionCardOverlayScreen: TuiMainScreen | TuiAltScreen | undefined
+  private actionCardOverlayGeometryKey: string | undefined
+  private actionCardPluginOpener: (() => { readonly kind: string; readonly text?: string } | void) | undefined
+  private actionCardCommandFence = false
   /** The Host preview read capability resolver (PR2), if any. */
   private readonly deliveredFilePreview:
     | ((snapshot: DeliveredFilesSnapshot) => DeliveredFilePreviewCapability | undefined)
@@ -5556,6 +5638,7 @@ export class TuiApp {
     this.editorRegistry = options.editorRegistry
     this.copySelection = options.copySelection
     this.deliveredFiles = options.deliveredFiles
+    this.actionCardPort = options.actionCards
     this.deliveredFilePreview = options.deliveredFilePreview
     this.onDeliveredFileDiagnostic = options.onDeliveredFileDiagnostic
     this.openExternalUrl = options.openExternalUrl
@@ -5575,6 +5658,7 @@ export class TuiApp {
         // delivered overlay that just became frontmost gets its live geometry
         // here even though the reveal only requested a fork frame repaint.
         this.syncDeliveredFilesOverlayGeometry()
+        this.syncActionCardOverlayGeometry()
       },
       focusSeatOwner: () => this.focusSeatOwner(),
     })
@@ -13551,6 +13635,7 @@ export class TuiApp {
       let attachments: ReadonlyArray<TranscriptImageHit> = []
       let visuals: ReadonlyArray<TranscriptVisualHit> = []
       let deliverables: ReadonlyArray<TranscriptDeliverableHit> = []
+      let actionCards: ReadonlyArray<TranscriptActionCardHit> = []
       let subCallHits: ReadonlyArray<{ top: number; height: number; subCallId: string }> | undefined
       let subCallRegions: ReadonlyArray<SearchSourceRegion> | undefined
       let deliverableRegions: ReadonlyArray<SearchSourceRegion> | undefined
@@ -13567,6 +13652,7 @@ export class TuiApp {
         attachments = this.attachmentHitsOf(component, width, block.message)
         visuals = this.visualHitsOf(block.message, width)
         deliverables = this.deliverableActionHitsOf(component, width, block.message)
+        actionCards = this.actionCardActionHitsOf(component, width, block.message)
         if (isUserMessageDisclosureCandidate(block.message)) {
           userDisclosureHits = this.userDisclosureHitsFor(component, {
             kind: 'durable',
@@ -13612,6 +13698,7 @@ export class TuiApp {
         attachments,
         visuals,
         deliverables,
+        actionCards,
         ...(containerPath === undefined ? {} : { containerPath }),
         ...(subCallHits === undefined ? {} : { subCallHits }),
         ...(workflowHits === undefined ? {} : { workflowHits }),
@@ -14527,6 +14614,34 @@ export class TuiApp {
     return []
   }
 
+  /** The painted Action Card action cells of the current message build. The
+   * tail is always the LAST rendered child; its component owns the width
+   * fence, this walker only supplies the message-row offset and stable hit
+   * identity. */
+  private actionCardActionHitsOf(
+    component: Component,
+    width: number,
+    message: TranscriptMessage,
+  ): ReadonlyArray<TranscriptActionCardHit> {
+    if (message.kind !== 'assistant') return []
+    const tail = this.actionCardTailComponents.get(message)
+    if (tail === undefined) return []
+    const hits = tail.paintedActionHits(width)
+    if (hits.length === 0) return []
+    const tailRows = tail.render(width).length
+    const rowOffset = component.render(width).length - tailRows
+    if (rowOffset < 0) return []
+    const token = this.identityToken(message)
+    return hits.map(hit => ({
+      row: rowOffset + hit.row,
+      startCol: hit.startCol,
+      endCol: hit.endCol,
+      cardId: hit.cardId,
+      actionId: hit.actionId,
+      hitId: `action-card:${token}:${hit.cardId}:${hit.actionId}`,
+    }))
+  }
+
   /** The PROVEN path/description regions of an assistant card's delivered-files
    * tail. The owning component records each field's row/column span on render;
    * the walker only adds the component's block-relative offset (prior children
@@ -14635,6 +14750,7 @@ export class TuiApp {
       const attachments = this.attachmentHitsOf(entry.component, width, entry.block.message)
       const visuals = this.visualHitsOf(entry.block.message, width)
       const deliverables = this.deliverableActionHitsOf(entry.component, width, entry.block.message)
+      const actionCards = this.actionCardActionHitsOf(entry.component, width, entry.block.message)
       const userDisclosureHits = isUserMessageDisclosureCandidate(entry.block.message)
         ? this.userDisclosureHitsFor(entry.component, {
             kind: 'durable',
@@ -14666,6 +14782,7 @@ export class TuiApp {
         attachments,
         visuals,
         deliverables,
+        actionCards,
         ...(searchSelection === undefined ? { searchSelection: undefined } : { searchSelection }),
         ...(searchPresentation.selector === undefined ? { searchSelector: undefined } : { searchSelector: searchPresentation.selector }),
         ...(subCallHits === undefined ? { subCallHits: undefined } : { subCallHits }),
@@ -14803,6 +14920,7 @@ export class TuiApp {
       attachments: entry.attachments,
       visuals: entry.visuals,
       deliverables: entry.deliverables,
+      actionCards: entry.actionCards,
       ...(entry.subCallHits === undefined ? {} : { subCallHits: entry.subCallHits }),
       ...(entry.workflowHits === undefined ? {} : { workflowHits: entry.workflowHits }),
       ...(entry.userDisclosureHits === undefined ? {} : { userDisclosureHits: entry.userDisclosureHits }),
@@ -14899,7 +15017,7 @@ export class TuiApp {
             () => this.focusLivePaddingEnabled(),
           ))
         }
-        rows.push({ height: padding, attachments: [], visuals: [], deliverables: [], hasTrailingSpacer: false })
+        rows.push({ height: padding, attachments: [], visuals: [], deliverables: [], actionCards: [], hasTrailingSpacer: false })
       }
       transcriptRow += height + padding
     })
@@ -15268,7 +15386,7 @@ export class TuiApp {
       }
       rows.push(this.fullscreenRowEntry(entry, height, height > 0 && index < renderedBlocks.length - 1))
       const padding = paddingRows.get(index) ?? 0
-      if (padding > 0) rows.push({ height: padding, attachments: [], visuals: [], deliverables: [], hasTrailingSpacer: false })
+      if (padding > 0) rows.push({ height: padding, attachments: [], visuals: [], deliverables: [], actionCards: [], hasTrailingSpacer: false })
       transcriptRow += height + padding
     }
     this.transcriptWelcomeHeight = this.welcomeCard.render(this.terminal.columns).length
@@ -16075,6 +16193,7 @@ export class TuiApp {
         ...(entry.attachments.length === 0 ? {} : { imageHits: this.fullscreenImageRowHits(entry) }),
         ...(entry.visuals.length === 0 ? {} : { visualHits: this.fullscreenVisualRowHits(entry) }),
         ...(entry.deliverables.length === 0 ? {} : { deliverableHits: this.fullscreenDeliverableRowHits(entry) }),
+        ...(entry.actionCards.length === 0 ? {} : { actionCardHits: this.fullscreenActionCardRowHits(entry) }),
       }))
       hitsEnd = this.scrollProfiler.enabled ? performance.now() : 0
     } else {
@@ -16458,6 +16577,68 @@ export class TuiApp {
       : { hitId: 'inert', span: { startCol: first.startCol, endCol: first.endCol } }
   }
 
+  private fullscreenActionCardRowHits(entry: FullscreenRowEntry): ReadonlyArray<FullscreenActionCardRowHit> {
+    const byRow = new Map<number, Array<{ startCol: number; endCol: number; hitId: string }>>()
+    for (const hit of entry.actionCards) {
+      const segments = byRow.get(hit.row) ?? []
+      segments.push({ startCol: hit.startCol, endCol: hit.endCol, hitId: hit.hitId })
+      byRow.set(hit.row, segments)
+    }
+    return [...byRow].map(([row, segments]) => ({ row, segments }))
+  }
+
+  private resolvePaintedActionCardRowHit(
+    hits: ReadonlyArray<FullscreenActionCardRowHit> | undefined,
+    inMessage: number,
+    x: number,
+  ): { hitId: string; span: { startCol: number; endCol: number } } | undefined {
+    const hit = hits?.find(candidate => candidate.row === inMessage)
+    if (hit === undefined) return undefined
+    for (const segment of hit.segments) {
+      if (segment.endCol > segment.startCol && x >= segment.startCol && x < segment.endCol) {
+        return { hitId: segment.hitId, span: { startCol: segment.startCol, endCol: segment.endCol } }
+      }
+    }
+    const first = hit.segments[0]
+    return first === undefined
+      ? { hitId: 'inert', span: { startCol: 0, endCol: 0 } }
+      : { hitId: 'inert', span: { startCol: first.startCol, endCol: first.endCol } }
+  }
+
+  private triggerActionCardAction(cardId: ActionCardId, action: ActionCardAction): void {
+    if (this.disposed || this.viewerMode !== undefined) return
+    const entry = this.actionCardOverlayEntries().find(candidate => candidate.cardId === cardId)
+    if (entry === undefined || entry.viewModel.inFlight) return
+    switch (action.kind) {
+      case 'details':
+        this.openActionCardOverlay({ view: 'details', cardId })
+        return
+      case 'retry-lookup':
+        this.retryActionCardLookup(cardId)
+        return
+      case 'connect':
+        this.openActionCardPlugins()
+        return
+      case 'act':
+        if (action.verb === undefined) return
+        if (action.verb === 'approve' || (action.verb === 'enable' && entry.viewModel.pendingBuilds.length > 0)) {
+          this.openActionCardOverlay({ view: 'approve', cardId })
+          return
+        }
+        this.startActionCardAct(cardId, action.verb)
+        return
+    }
+  }
+
+  private activateActionCardHit(cardId: ActionCardId, actionId: string): void {
+    const entry = this.actionCardOverlayEntries().find(candidate => candidate.cardId === cardId)
+    if (entry === undefined) return
+    const action = entry.viewModel.headerAction?.id === actionId
+      ? entry.viewModel.headerAction
+      : entry.viewModel.actions.find(candidate => candidate.id === actionId)
+    if (action !== undefined) this.triggerActionCardAction(cardId, action)
+  }
+
   /** Resolve ONE painted image descriptor against a press/release column. A
    * row listed in the image descriptors NEVER falls through to the card or
    * container ladder: an info row outside its control span resolves `inert`
@@ -16661,6 +16842,37 @@ export class TuiApp {
     }
   }
 
+  /** Resolve one LIVE Action Card tail row against a column. A row carrying a
+   * card descriptor never falls through to the card/container toggle ladder. */
+  private actionCardRowActionAt(
+    entry: Readonly<{ actionCards: ReadonlyArray<TranscriptActionCardHit> }>,
+    inMessage: number,
+    x: number,
+  ):
+    | {
+        readonly hitId: string
+        readonly kind: 'action' | 'inert'
+        readonly cardId?: ActionCardId
+        readonly actionId?: string
+        readonly span: { startCol: number; endCol: number }
+      }
+    | undefined {
+    const rowHits = entry.actionCards.filter(candidate => candidate.row === inMessage)
+    if (rowHits.length === 0) return undefined
+    for (const hit of rowHits) {
+      const span = { startCol: hit.startCol, endCol: hit.endCol }
+      if (span.endCol > span.startCol && x >= span.startCol && x < span.endCol) {
+        return { hitId: hit.hitId, kind: 'action', cardId: hit.cardId, actionId: hit.actionId, span }
+      }
+    }
+    const first = rowHits[0]!
+    return {
+      hitId: 'inert',
+      kind: 'inert',
+      span: { startCol: first.startCol, endCol: first.endCol },
+    }
+  }
+
   private imageRowActionAt(
     entry: Readonly<{ attachments: ReadonlyArray<TranscriptImageHit> }>,
     inMessage: number,
@@ -16795,6 +17007,8 @@ export class TuiApp {
     // fold the Assistant card.
     const deliverableAction = this.deliverableRowActionAt(entry, inMessage, x)
     if (deliverableAction !== undefined) return deliverableAction.hitId
+    const actionCardAction = this.actionCardRowActionAt(entry, inMessage, x)
+    if (actionCardAction !== undefined) return actionCardAction.hitId
     // Nearest semantic container from the PROJECTED ancestry: a foldable card
     // toggles ITSELF; every other process row collapses the nearest container
     // (nested Work beats the outer Thought).
@@ -17397,6 +17611,10 @@ export class TuiApp {
       this.fullscreenCellGesture = undefined
       return
     }
+    if (this.activeSaveLocation !== undefined) {
+      this.fullscreenCellGesture = undefined
+      return
+    }
     // PR3: the root Footer's whole painted box is a first-party navigation
     // surface. A press inside it either starts the ONE footer gesture or is
     // inert — it never falls through to the transcript/todo ladder.
@@ -17469,15 +17687,21 @@ export class TuiApp {
       const imageHit = this.resolvePaintedImageRowHit(painted.imageHits, cell.inMessage, x)
       const visualHit = this.resolvePaintedVisualRowHit(painted.visualHits, cell.inMessage, x)
       const deliverableHit = this.resolvePaintedDeliverableRowHit(painted.deliverableHits, cell.inMessage, x)
+      const actionCardHit = this.resolvePaintedActionCardRowHit(painted.actionCardHits, cell.inMessage, x)
+      if (actionCardHit !== undefined && this.activeSaveLocation !== undefined) {
+        this.fullscreenCellGesture = undefined
+        return
+      }
       this.fullscreenCellGesture = {
         ownerId: painted.ownerId,
         row: cell.inMessage,
-        hitId: imageHit?.hitId ?? visualHit?.hitId ?? deliverableHit?.hitId ?? painted.hits[cell.inMessage] ?? 'inert',
+        hitId: imageHit?.hitId ?? visualHit?.hitId ?? deliverableHit?.hitId ?? actionCardHit?.hitId ?? painted.hits[cell.inMessage] ?? 'inert',
         columns: snapshot.columns,
         termRows: snapshot.termRows,
         ...(imageHit === undefined ? {} : { imageSpan: imageHit.span }),
         ...(visualHit === undefined ? {} : { visualSpan: visualHit.span }),
         ...(deliverableHit === undefined ? {} : { deliverableSpan: deliverableHit.span }),
+        ...(actionCardHit === undefined ? {} : { actionCardSpan: actionCardHit.span }),
       }
       return
     }
@@ -17649,6 +17873,10 @@ export class TuiApp {
       this.fullscreenCellGesture = undefined
       return
     }
+    if (this.activeSaveLocation !== undefined) {
+      this.fullscreenCellGesture = undefined
+      return
+    }
     // PR3: a click inside the painted Footer box that did not begin with a
     // matching footer press is inert — never a transcript/todo fall-through.
     // A completed footer-box release consumes the fork's same-word click
@@ -17796,6 +18024,7 @@ export class TuiApp {
     const imageAction = this.imageRowActionAt(entry, inMessage, x)
     const visualAction = this.visualRowActionAt(entry, inMessage, x)
     const deliverableAction = this.deliverableRowActionAt(entry, inMessage, x)
+    const actionCardAction = this.actionCardRowActionAt(entry, inMessage, x)
     const pressed = this.fullscreenCellGesture
     // A pressed image/visual hit must still resolve the SAME actionable column
     // span: a repaint/reflow that moved the control (or turned the pressed body
@@ -17816,13 +18045,19 @@ export class TuiApp {
       : deliverableAction !== undefined
         && deliverableAction.span.startCol === pressed.deliverableSpan.startCol
         && deliverableAction.span.endCol === pressed.deliverableSpan.endCol
+    const sameActionCardSpan = pressed?.actionCardSpan === undefined
+      ? actionCardAction === undefined
+      : actionCardAction !== undefined
+        && actionCardAction.span.startCol === pressed.actionCardSpan.startCol
+        && actionCardAction.span.endCol === pressed.actionCardSpan.endCol
     if (
       pressed?.ownerId !== ownerId ||
       pressed?.row !== inMessage ||
       pressed?.hitId !== hitId ||
       !sameImageSpan ||
       !sameVisualSpan ||
-      !sameDeliverableSpan
+      !sameDeliverableSpan ||
+      !sameActionCardSpan
     ) {
       this.fullscreenCellGesture = undefined
       return
@@ -17949,6 +18184,12 @@ export class TuiApp {
         if (deliverableAction !== undefined) {
           if (deliverableAction.kind !== 'inert') {
             this.activateDeliveredFiles(message, deliverableAction.kind, deliverableAction.fileIndex)
+          }
+          return
+        }
+        if (actionCardAction !== undefined) {
+          if (actionCardAction.kind !== 'inert' && actionCardAction.cardId !== undefined && actionCardAction.actionId !== undefined) {
+            this.activateActionCardHit(actionCardAction.cardId, actionCardAction.actionId)
           }
           return
         }
@@ -18276,6 +18517,7 @@ export class TuiApp {
   /** Drop all per-message expansion overrides (session-scoped state: a
    * session switch must not leak the old session's click toggles). */
   clearSessionOverrides(): void {
+    this.clearActionCardSubjectState(false)
     // The composer preview is session-scoped presentation: re-project the
     // new owner's draft and release the previous session's pixel caches. The
     // retained draft pins are NOT released here: a session switch does not
@@ -18781,6 +19023,7 @@ export class TuiApp {
       if (this.viewerMode === undefined) return
       const leaving = this.viewerMode
       this.viewerMode = undefined
+      this.clearActionCardSubjectState(true)
       this.viewerGeneration += 1
       // Save the outgoing child's unsent draft. The MAP is the child
       // slot's source of truth (onChange mirrors every edit; a map-only
@@ -18833,6 +19076,7 @@ export class TuiApp {
       this.parkSubagentDraft(currentViewer.childSessionId)
     }
     this.viewerMode = mode
+    this.clearActionCardSubjectState(true)
     this.viewerGeneration += 1
     if (enteringViewer) this.rebuildMessages()
     // M3-5 PR1: the display subject follows the viewer — StatusRuntime
@@ -21617,7 +21861,7 @@ export class TuiApp {
     message: TranscriptMessage,
     boundary: number,
     userBoundary: number,
-  ): { expanded: boolean; fullReveal: boolean; expandHint: ExpandHint; deliverableSurface: string } {
+  ): { expanded: boolean; fullReveal: boolean; expandHint: ExpandHint; deliverableSurface: string; actionCardSurface: string } {
     const expanded = this.effectiveMessageExpanded(message, boundary, userBoundary)
     const insideFocusSecondary = 'turn' in message
       && this.isInsideExpandedFocus(message, boundary)
@@ -21672,7 +21916,10 @@ export class TuiApp {
     const deliverableSurface = (message.kind === 'assistant' && (message.deliverables?.length ?? 0) > 0)
       ? `${this.deliveredFilesPointerOwned() ? 'pointer' : 'plain'}:${this.deliveredFilesEntryAvailable() ? 'command' : 'none'}:${this.displayWorkspaceRoot() ?? ''}`
       : ''
-    return { expanded, fullReveal, expandHint, deliverableSurface }
+    const actionCardSurface = message.kind === 'assistant' && this.actionCardTailProposal(message) !== undefined
+      ? `${this.fullscreen === undefined ? 'regular' : 'fullscreen'}:${this.actionCardPort === undefined ? 'readonly' : 'live'}`
+      : ''
+    return { expanded, fullReveal, expandHint, deliverableSurface, actionCardSurface }
   }
 
   private componentForMessage(
@@ -21710,6 +21957,7 @@ export class TuiApp {
     // registry revision comparison is the CHEAP gate (plan §23): renderer
     // functions run only inside buildMessage, never for unchanged content.
     const rendererRevisionChanged = this.renderers !== undefined && entry.rendererRevision !== this.renderers.revisionOf()
+    const hasActionCardTailNow = message.kind === 'assistant' && this.actionCardTailProposal(message) !== undefined
     // The Host long-user fold state (the user boundary, expansion, full-reveal
     // and hint) is read ONLY by the HOST user bubble, and a user message never
     // reads the PROCESS boundary at all (`effectiveMessageExpanded`'s user
@@ -21734,6 +21982,9 @@ export class TuiApp {
           || entry.expandHint !== state.expandHint
     if (foldStateChanged
       || entry.deliverableSurface !== state.deliverableSurface
+      || (entry.actionCardSurface ?? '') !== state.actionCardSurface
+      || (entry.actionCardRevision !== undefined && entry.actionCardRevision !== this.actionCardRevision
+        && (entry.actionCardTail === true || hasActionCardTailNow))
       || (entry.builtWidth !== undefined && entry.builtWidth !== width)
       || entry.themeRev !== this.themeRevision
       || entry.iconStyle !== this.iconStyle
@@ -21768,6 +22019,9 @@ export class TuiApp {
       entry.fullReveal = rebuilt.fullReveal
       entry.expandHint = rebuilt.expandHint
       entry.deliverableSurface = rebuilt.deliverableSurface
+      entry.actionCardSurface = rebuilt.actionCardSurface
+      entry.actionCardRevision = rebuilt.actionCardRevision
+      entry.actionCardTail = rebuilt.actionCardTail
       entry.keymapRev = rebuilt.keymapRev
       entry.searchPresentationRev = rebuilt.searchPresentationRev
       entry.rendererId = rebuilt.rendererId
@@ -21837,7 +22091,7 @@ export class TuiApp {
     message: TranscriptMessage,
     boundary: number,
     userBoundary: number,
-    state: { expanded: boolean; fullReveal: boolean; expandHint: ExpandHint; deliverableSurface: string },
+    state: { expanded: boolean; fullReveal: boolean; expandHint: ExpandHint; deliverableSurface: string; actionCardSurface: string },
     width: number,
   ): MessageComponentEntry {
     const registry = this.renderers
@@ -21881,7 +22135,11 @@ export class TuiApp {
       // override full-reveals), regular expanded roots full-reveal.
       component: hostBuilt
         ? this.renderHostMessage(message, state, width)
-        : this.withDeliveredFiles(rendered.component, message, state.expanded),
+        : this.withActionCardTail(
+            this.withDeliveredFiles(rendered.component, message, state.expanded),
+            message,
+            width,
+          ),
       boundary,
       userBoundary,
       builtWidth: hostBuilt && this.bakesFoldedWidth(message, state.expanded) ? width : undefined,
@@ -21891,6 +22149,9 @@ export class TuiApp {
       fullReveal: state.fullReveal,
       expandHint: state.expandHint,
       deliverableSurface: state.deliverableSurface,
+      actionCardSurface: state.actionCardSurface,
+      actionCardRevision: this.actionCardRevision,
+      actionCardTail: message.kind === 'assistant' && this.actionCardTailProposal(message) !== undefined,
       // The RENDERED fold hints bake the EFFECTIVE key: the keymap
       // revision joins the cache identity so a remap/safe-mode/plugin
       // rebuild refreshes every hint-bearing card (review finding).
@@ -22201,12 +22462,15 @@ export class TuiApp {
     publications: readonly PublishedVisual[],
     bullet: string,
   ): Component {
-    const blocks = message.content !== undefined && message.content.length > 0
-      ? message.content
-      : [{ type: 'text' as const, text: message.text }]
+    const strippedText = stripActionCardFences(message.text)
+    const displayContent = message.content?.map(block =>
+      block.type === 'text' ? { ...block, text: stripActionCardFences(block.text) } : block)
+    const blocks = displayContent !== undefined && displayContent.length > 0
+      ? displayContent
+      : [{ type: 'text' as const, text: strippedText }]
     const plan = planVisualPlacement({
-      text: message.text,
-      ...(message.content === undefined ? {} : { content: message.content }),
+      text: strippedText,
+      ...(displayContent === undefined ? {} : { content: displayContent }),
       publications,
     })
     // A rebuild replaces the exact occurrence set this row commits: the old
@@ -22376,12 +22640,584 @@ export class TuiApp {
     return result
   }
 
+  // ── Action Cards (official Session projection + local presentation) ──────
+
+  private actionCardSessionOf(): string | undefined {
+    return this.actionCardSessionId ?? this.mainSessionIdText
+  }
+
+  private actionCardMapFor<T>(root: Map<string, Map<string, T>>, sessionId: string): Map<string, T> {
+    let map = root.get(sessionId)
+    if (map === undefined) {
+      map = new Map()
+      root.set(sessionId, map)
+    }
+    return map
+  }
+
+  /** Set the official Action Card projection for the current root Session. */
+  setActionCardView(view: ActionCardView | undefined, sessionId: string | undefined = this.mainSessionIdText): void {
+    if (this.disposed) return
+    const previousSession = this.actionCardSessionId
+    if (previousSession !== undefined && sessionId !== undefined && previousSession !== sessionId) {
+      this.actionCardEpoch += 1
+      this.actionCardLookupCache.clear()
+      this.actionCardPending.clear()
+      this.actionCardError.clear()
+      this.pluginRecommendationCatalog.clear()
+      this.closeActionCardOverlay()
+    }
+    if (view === this.actionCardView && sessionId === this.actionCardSessionId) return
+    this.actionCardView = view
+    this.actionCardSessionId = sessionId
+    this.applyActionCardStateChanged()
+  }
+
+  /** Disconnect / Host generation boundary: drop the projection, all local
+   * lookups and pending UI state, and bump the epoch so in-flight callbacks
+   * cannot land on a newer Host. */
+  resetActionCards(): void {
+    if (this.disposed) return
+    this.actionCardView = undefined
+    this.actionCardSessionId = undefined
+    this.clearActionCardLocalState()
+    this.closeActionCardOverlay()
+    this.applyActionCardStateChanged()
+  }
+
+  private clearActionCardLocalState(): void {
+    this.actionCardEpoch += 1
+    this.actionCardLookupCache.clear()
+    this.actionCardPending.clear()
+    this.actionCardError.clear()
+    this.pluginRecommendationCatalog.clear()
+  }
+
+  private clearActionCardSubjectState(preserveView: boolean): void {
+    this.actionCardEpoch += 1
+    this.actionCardLookupCache.clear()
+    this.actionCardPending.clear()
+    this.actionCardError.clear()
+    this.pluginRecommendationCatalog.clear()
+    this.actionCardTailComponents.clear()
+    if (!preserveView) {
+      this.actionCardView = undefined
+      this.actionCardSessionId = undefined
+    }
+    this.actionCardRevision += 1
+    this.closeActionCardOverlay()
+  }
+
+  private ensureActionCardLookup(sessionId: string | undefined, proposal: ActionCardProposal): void {
+    const port = this.actionCardPort
+    if (port === undefined || sessionId === undefined) return
+    if (this.viewerMode !== undefined || this.actionCardView === undefined) return
+    if (proposal.action !== 'enable_official_plugin') return
+    const rawName = proposal.details['name']
+    if (typeof rawName !== 'string' || rawName.trim() === '') return
+    const name = rawName.trim()
+    const map = this.actionCardMapFor(this.actionCardLookupCache, sessionId)
+    if (map.has(proposal.cardId)) return
+    map.set(proposal.cardId, undefined)
+    const epoch = this.actionCardEpoch
+    const cardId = proposal.cardId
+    this.launchActionCardTask('action card lookup', async () => {
+      let result: RecommendationDetails | null = null
+      try {
+        result = (await port.describePlugin(sessionId, cardId)) ?? null
+      } catch {
+        result = null
+      }
+      if (this.disposed || epoch !== this.actionCardEpoch || this.actionCardSessionOf() !== sessionId) return
+      if (this.viewerMode !== undefined) return
+      const current = this.actionCardLookupCache.get(sessionId)
+      if (current === undefined || !current.has(cardId)) return
+      current.set(cardId, result)
+      if (result !== null && result.status === 'available') {
+        this.actionCardMapFor(this.pluginRecommendationCatalog, sessionId).set(name, result)
+      }
+      this.applyActionCardStateChanged()
+    })
+  }
+
+  private actionCardCatalogFor(sessionId: string | undefined, proposal: ActionCardProposal): AvailableRecommendation | undefined {
+    if (sessionId === undefined) return undefined
+    const name = proposal.details['name']
+    if (typeof name !== 'string') return undefined
+    return this.pluginRecommendationCatalog.get(sessionId)?.get(name.trim())
+  }
+
+  private actionCardViewModelFor(
+    proposal: ActionCardProposal,
+    sessionId: string | undefined,
+  ): ActionCardViewModel {
+    const view = this.actionCardView
+    const decision = view !== undefined && Object.hasOwn(view.decisions, proposal.cardId)
+      ? view.decisions[proposal.cardId]
+      : undefined
+    const lookupMap = sessionId === undefined ? undefined : this.actionCardLookupCache.get(sessionId)
+    const lookup = lookupMap !== undefined && lookupMap.has(proposal.cardId)
+      ? lookupMap.get(proposal.cardId)
+      : undefined
+    const pending = sessionId === undefined ? undefined : this.actionCardPending.get(sessionId)?.get(proposal.cardId)
+    const error = sessionId === undefined ? undefined : this.actionCardError.get(sessionId)?.get(proposal.cardId)
+    return projectActionCardState(
+      proposal,
+      decision,
+      lookup,
+      this.actionCardCatalogFor(sessionId, proposal),
+      pending,
+      error,
+      this.viewerMode !== undefined,
+    )
+  }
+
+  private actionCardOverlayEntries(): readonly ActionCardOverlayEntry[] {
+    const view = this.actionCardView
+    if (view === undefined || this.viewerMode !== undefined) return []
+    const sessionId = this.actionCardSessionOf()
+    const rows = Object.values(view.proposals).map(proposal => {
+      this.ensureActionCardLookup(sessionId, proposal)
+      return { proposal, viewModel: this.actionCardViewModelFor(proposal, sessionId) }
+    })
+    rows.sort((left, right) => {
+      const unsettled = Number(left.viewModel.settled) - Number(right.viewModel.settled)
+      if (unsettled !== 0) return unsettled
+      if (left.proposal.turn !== right.proposal.turn) return right.proposal.turn - left.proposal.turn
+      return left.proposal.cardId < right.proposal.cardId ? 1 : left.proposal.cardId > right.proposal.cardId ? -1 : 0
+    })
+    return rows.map(row => ({ cardId: row.proposal.cardId, viewModel: row.viewModel }))
+  }
+
+  private actionCardTailProposal(message: TranscriptMessage): ActionCardProposal | undefined {
+    if (this.actionCardView === undefined || this.viewerMode !== undefined) return undefined
+    if (message.kind !== 'assistant' || message.interrupted === true) return undefined
+    if (this.actionCardSessionId !== undefined && this.mainSessionIdText !== undefined
+      && this.actionCardSessionId !== this.mainSessionIdText) return undefined
+    return this.actionCardFinalProposals().get(message)
+  }
+
+  private actionCardFinalProposals(): ReadonlyMap<TranscriptMessage, ActionCardProposal> {
+    const memo = this.actionCardFinalProposalMemo
+    if (
+      memo !== undefined
+      && memo.messages === this.messages
+      && memo.turnActivities === this.turnActivities
+      && memo.view === this.actionCardView
+    ) return memo.proposals
+    const groups = new Map<number, TranscriptMessage[]>()
+    for (const message of this.messages) {
+      if (!('turn' in message) || typeof message.turn !== 'number') continue
+      const group = groups.get(message.turn)
+      if (group === undefined) groups.set(message.turn, [message])
+      else group.push(message)
+    }
+    const proposals = new Map<TranscriptMessage, ActionCardProposal>()
+    const view = this.actionCardView
+    if (view !== undefined) {
+      for (const [turn, group] of groups) {
+        const final = eligibleFinalAssistant(this.turnActivities.get(turn), group)?.message
+        if (final === undefined) continue
+        const proposal = proposalForTurn(view, turn)
+        if (proposal !== undefined) proposals.set(final, proposal)
+      }
+    }
+    this.actionCardFinalProposalMemo = {
+      messages: this.messages,
+      turnActivities: this.turnActivities,
+      view,
+      proposals,
+    }
+    return proposals
+  }
+
+  private withActionCardTail(body: Component, message: TranscriptMessage, width: number): Component {
+    if (message.kind !== 'assistant') return body
+    const proposal = this.actionCardTailProposal(message)
+    if (proposal === undefined) {
+      this.actionCardTailComponents.delete(message)
+      return body
+    }
+    const sessionId = this.actionCardSessionOf()
+    this.ensureActionCardLookup(sessionId, proposal)
+    const viewModel = this.actionCardViewModelFor(proposal, sessionId)
+    const tail = new ActionCardTailComponent(viewModel, { pointerActions: this.fullscreen !== undefined })
+    this.actionCardTailComponents.set(message, tail)
+    const result = new Container()
+    if (!this.pureActionCardFenceMessage(message)) {
+      result.addChild(body)
+      result.addChild(new Text('', 0, 0))
+    }
+    result.addChild(tail)
+    return result
+  }
+
+  private applyActionCardStateChanged(): void {
+    this.actionCardRevision += 1
+    this.actionCardTailComponents.clear()
+    this.clearFullscreenPointerGestures()
+    this.actionCardOverlayComponent?.refresh()
+    if (this.disposed) return
+    this.rebuildMessages()
+  }
+
+  private launchActionCardTask(label: string, task: () => Promise<void>): void {
+    const runner = this.events.runOwned
+    if (runner === undefined) return
+    runner(label, task, {})
+  }
+
+  private async executeActionCardAct(
+    cardId: ActionCardId,
+    verb: string,
+    payload?: Record<string, string | number | boolean | null | readonly unknown[] | object>,
+  ): Promise<{ readonly ok: boolean; readonly text?: string }> {
+    if (this.disposed) return { ok: false, text: 'The surface is disposed.' }
+    if (this.viewerMode !== undefined) return { ok: false, text: 'Action Cards are available only in the main Session.' }
+    const port = this.actionCardPort
+    const view = this.actionCardView
+    const sessionId = this.actionCardSessionOf()
+    if (port === undefined || view === undefined || sessionId === undefined) {
+      return { ok: false, text: 'Action Cards are not available in this Session.' }
+    }
+    if (!Object.hasOwn(view.proposals, cardId)) {
+      return { ok: false, text: 'This action card is no longer available.' }
+    }
+    const proposal = view.proposals[cardId]!
+    const pendingMap = this.actionCardMapFor(this.actionCardPending, sessionId)
+    if (pendingMap.has(cardId)) {
+      return { ok: false, text: 'An action is already in progress for this card.' }
+    }
+    const errorMap = this.actionCardMapFor(this.actionCardError, sessionId)
+    const vm = projectActionCardState(
+      proposal,
+      Object.hasOwn(view.decisions, cardId) ? view.decisions[cardId] : undefined,
+      this.actionCardLookupCache.get(sessionId)?.get(cardId),
+      this.actionCardCatalogFor(sessionId, proposal),
+      undefined,
+      undefined,
+      false,
+    )
+    if (vm.settled) return { ok: false, text: 'This action card is already settled.' }
+    if (vm.readOnly) return { ok: false, text: 'This action card is read-only in the current Session.' }
+    if (verb === 'approve') {
+      if (vm.kind !== 'plugin' || vm.pendingBuilds.length === 0 || !vm.actions.some(action => action.id === 'approve')) {
+        return { ok: false, text: 'This card has no blocked install scripts to approve.' }
+      }
+    } else if (verb === 'enable') {
+      if (vm.kind !== 'plugin') return { ok: false, text: 'This action card cannot be enabled.' }
+      if (vm.pendingBuilds.length > 0) {
+        return { ok: false, text: 'Install scripts require explicit confirmation. Use /card approve to confirm.' }
+      }
+      const lookupMap = this.actionCardLookupCache.get(sessionId)
+      const lookupReady = lookupMap !== undefined && lookupMap.has(cardId) && lookupMap.get(cardId) !== undefined
+      if (!lookupReady && this.actionCardCatalogFor(sessionId, proposal) === undefined) {
+        return { ok: false, text: 'Plugin details are not ready yet. Retry lookup before enabling.' }
+      }
+      if (vm.lookupProblem !== undefined) {
+        return { ok: false, text: `Plugin details are unavailable (${vm.lookupProblem}).` }
+      }
+      if (!vm.actions.some(action => action.id === 'enable' && action.verb === 'enable')) {
+        return { ok: false, text: 'This card cannot be enabled now.' }
+      }
+    } else if (verb === 'dismiss') {
+      if (!vm.actions.some(action => action.verb === 'dismiss')) {
+        return { ok: false, text: 'This card cannot be dismissed now.' }
+      }
+    } else {
+      return { ok: false, text: `Unsupported Action Card action "${verb}".` }
+    }
+    const epoch = this.actionCardEpoch
+    pendingMap.set(cardId, verb)
+    errorMap.delete(cardId)
+    this.applyActionCardStateChanged()
+    let result: Awaited<ReturnType<ActionCardsPort['act']>>
+    try {
+      result = await port.act(sessionId, cardId, verb, payload as never)
+    } catch {
+      result = undefined
+    }
+    if (this.disposed || epoch !== this.actionCardEpoch || this.actionCardSessionOf() !== sessionId) {
+      return { ok: false, text: 'The conversation changed before the action settled.' }
+    }
+    const activePending = this.actionCardPending.get(sessionId)
+    if (activePending?.get(cardId) === verb) activePending.delete(cardId)
+    let failure: string | undefined
+    if (result === undefined) {
+      failure = 'Could not confirm the action result. Check the card before retrying.'
+    } else if (result.status === 'refused') {
+      failure = `Action refused: ${result.reason}`
+    } else if (result.status === 'unconfirmed') {
+      failure = 'Could not confirm whether the action completed. Check the card before retrying.'
+    }
+    if (failure !== undefined) this.actionCardMapFor(this.actionCardError, sessionId).set(cardId, failure)
+    else this.actionCardError.get(sessionId)?.delete(cardId)
+    if (result !== undefined) {
+      // Re-read the real catalog/state once after every settled act.
+      this.actionCardLookupCache.get(sessionId)?.delete(cardId)
+    }
+    this.applyActionCardStateChanged()
+    return failure === undefined ? { ok: true } : { ok: false, text: failure }
+  }
+
+  private startActionCardAct(cardId: ActionCardId, verb: string): void {
+    this.launchActionCardTask('action card action', async () => {
+      await this.executeActionCardAct(cardId, verb)
+    })
+  }
+
+  private retryActionCardLookup(cardId: ActionCardId): void {
+    const sessionId = this.actionCardSessionOf()
+    if (sessionId === undefined || this.actionCardView === undefined || this.viewerMode !== undefined) return
+    if (this.actionCardPending.get(sessionId)?.has(cardId) === true) return
+    this.actionCardLookupCache.get(sessionId)?.delete(cardId)
+    this.actionCardError.get(sessionId)?.delete(cardId)
+    this.applyActionCardStateChanged()
+  }
+
+  setActionCardPluginOpener(opener: () => { readonly kind: string; readonly text?: string } | void): void {
+    this.actionCardPluginOpener = opener
+  }
+
+  private openActionCardPlugins(): void {
+    const opener = this.actionCardPluginOpener
+    this.closeActionCardOverlay()
+    if (opener === undefined) {
+      this.notify('Settings → Plugins is not available in this renderer.', 'error')
+      return
+    }
+    const outcome = opener()
+    if (outcome !== undefined && outcome.kind === 'error') {
+      this.notify(outcome.text ?? 'Could not open Settings → Plugins.', 'error')
+    }
+  }
+
+  private actionCardOverlayGeometry(): { readonly width: number; readonly maxHeight: number; readonly key: string } {
+    const columns = Math.max(1, Math.floor(this.terminal.columns))
+    const rows = Math.max(1, Math.floor(this.terminal.rows))
+    const width = columns >= 72 ? 72 : columns >= 64 ? 64 : columns
+    const maxHeight = Math.min(24, Math.max(1, rows - 2))
+    return { width, maxHeight, key: `${columns}:${rows}:${width}:${maxHeight}` }
+  }
+
+  private createActionCardFrame(component: ActionCardOverlay): ResponsiveOverlayFrame {
+    return new ResponsiveOverlayFrame(
+      component,
+      () => {
+        const geometry = this.actionCardOverlayGeometry()
+        return { width: geometry.width, maxHeight: geometry.maxHeight, key: geometry.key }
+      },
+      (geometry) => component.setMaxRows(Math.max(1, geometry.maxHeight - 2)),
+    )
+  }
+
+  private syncActionCardOverlayGeometry(): void {
+    const component = this.actionCardOverlayComponent
+    const handle = this.actionCardOverlay
+    const screen = this.actionCardOverlayScreen
+    if (component === undefined || handle === undefined || screen === undefined) return
+    if (this.activeScreen !== screen) return
+    const geometry = this.actionCardOverlayGeometry()
+    if (geometry.key === this.actionCardOverlayGeometryKey) return
+    if (handle.isHidden() || !this.overlayBroker.isFrontmostVisible(handle)) return
+    this.actionCardOverlayGeometryKey = geometry.key
+    const frame = this.createActionCardFrame(component)
+    this.actionCardOverlayFrame = frame
+    const wasFocused = handle.isFocused()
+    const previous = this.overlayBroker.rawOf(handle)
+    const raw = screen.showOverlay(frame, {
+      width: geometry.width,
+      maxHeight: geometry.maxHeight,
+      disposeOnHide: false,
+      initialFocus: false,
+    })
+    this.overlayBroker.rebind(handle, raw)
+    if (wasFocused) raw.focus({ preserveOrder: true })
+    previous?.hide()
+  }
+
+  openActionCardOverlay(initial: ActionCardOverlayInitial = { view: 'cards' }): { readonly kind: 'success' } | { readonly kind: 'error'; readonly text: string } {
+    if (this.disposed) return { kind: 'error', text: 'The surface is disposed.' }
+    if (this.viewerMode !== undefined) {
+      return { kind: 'error', text: 'Action Cards are available only in the main Session.' }
+    }
+    if (this.actionCardOverlayComponent !== undefined) this.closeActionCardOverlay()
+    const component = new ActionCardOverlay({
+      initial,
+      entries: () => this.actionCardOverlayEntries(),
+      act: (cardId, verb) => { this.startActionCardAct(cardId, verb) },
+      retryLookup: (cardId) => { this.retryActionCardLookup(cardId) },
+      openPlugins: () => { this.openActionCardPlugins() },
+      close: () => { this.closeActionCardOverlay() },
+      requestRender: () => { this.requestRender() },
+    })
+    const frame = this.createActionCardFrame(component)
+    const geometry = this.actionCardOverlayGeometry()
+    this.actionCardOverlayComponent = component
+    this.actionCardOverlayFrame = frame
+    this.actionCardOverlayScreen = this.activeScreen
+    this.actionCardOverlayGeometryKey = geometry.key
+    let handle: OverlayHandle
+    try {
+      handle = this.showOverlayOnHost(
+        frame,
+        { width: geometry.width, maxHeight: geometry.maxHeight },
+        {
+          remountable: true,
+          remount: (logical) => {
+            if (this.actionCardOverlayComponent !== component) return
+            const nextFrame = this.createActionCardFrame(component)
+            this.actionCardOverlayFrame = nextFrame
+            this.actionCardOverlayScreen = this.activeScreen
+            const live = this.actionCardOverlayGeometry()
+            this.actionCardOverlayGeometryKey = live.key
+            this.rebindOverlayRaw(logical, nextFrame, { width: live.width, maxHeight: live.maxHeight })
+          },
+        },
+      )
+    } catch (error) {
+      if (this.actionCardOverlayComponent === component) {
+        this.actionCardOverlayComponent = undefined
+        this.actionCardOverlayFrame = undefined
+        this.actionCardOverlayScreen = undefined
+        this.actionCardOverlayGeometryKey = undefined
+      }
+      component.dispose()
+      return { kind: 'error', text: `Could not open Action Cards: ${safeErrorMessage(error)}` }
+    }
+    if (this.actionCardOverlayComponent !== component) {
+      this.overlayRemounts.delete(handle)
+      handle.hide()
+      return { kind: 'success' }
+    }
+    this.actionCardOverlay = handle
+    this.requestRender()
+    return { kind: 'success' }
+  }
+
+  private closeActionCardOverlay(): void {
+    const overlay = this.actionCardOverlay
+    const component = this.actionCardOverlayComponent
+    const screen = this.actionCardOverlayScreen
+    if (screen !== undefined && screen === this.activeScreen) {
+      this.fullscreen?.resetTextSelection()
+    }
+    this.actionCardOverlay = undefined
+    this.actionCardOverlayFrame = undefined
+    this.actionCardOverlayComponent = undefined
+    this.actionCardOverlayScreen = undefined
+    this.actionCardOverlayGeometryKey = undefined
+    if (overlay !== undefined) this.overlayRemounts.delete(overlay)
+    overlay?.hide()
+    component?.dispose()
+  }
+
+  private resolveActionCardCommandTarget(cardId?: string): {
+    readonly entries: readonly ActionCardOverlayEntry[]
+    readonly entry?: ActionCardOverlayEntry
+    readonly error?: string
+  } {
+    const entries = this.actionCardOverlayEntries()
+    if (entries.length === 0) return { entries, error: 'No action cards in this session.' }
+    if (cardId !== undefined) {
+      const exact = entries.find(entry => entry.cardId === cardId)
+      return exact === undefined
+        ? { entries, error: `Action card "${cardId}" was not found in this session.` }
+        : { entries, entry: exact }
+    }
+    if (entries.length === 1) return { entries, entry: entries[0]! }
+    const active = entries.filter(entry => !entry.viewModel.settled)
+    if (active.length === 1) return { entries, entry: active[0]! }
+    if (active.length === 0) return { entries, error: 'All action cards in this session are already settled.' }
+    return { entries, error: 'Multiple action cards are active; specify a cardId.' }
+  }
+
+  async runActionCardCommand(command: {
+    readonly kind: 'details' | 'enable' | 'approve' | 'dismiss'
+    readonly cardId?: string
+  }): Promise<{ readonly kind: 'success'; readonly text?: string } | { readonly kind: 'error'; readonly text: string }> {
+    if (this.disposed) return { kind: 'error', text: 'The surface is disposed.' }
+    if (this.viewerMode !== undefined) {
+      return { kind: 'error', text: 'Action Cards are available only in the main Session.' }
+    }
+    const resolved = this.resolveActionCardCommandTarget(command.cardId)
+    if (resolved.error !== undefined || resolved.entry === undefined) {
+      return { kind: 'error', text: resolved.error ?? 'No action cards in this session.' }
+    }
+    const entry = resolved.entry
+    if (command.kind === 'details') {
+      return this.openActionCardOverlay({ view: 'details', cardId: entry.cardId })
+    }
+    if (command.kind === 'approve') {
+      if (entry.viewModel.kind !== 'plugin' || entry.viewModel.pendingBuilds.length === 0
+        || !entry.viewModel.actions.some(action => action.id === 'approve' && action.verb === 'approve')) {
+        return { kind: 'error', text: 'This card has no install scripts awaiting approval.' }
+      }
+      return this.openActionCardOverlay({ view: 'approve', cardId: entry.cardId })
+    }
+    if (command.kind === 'enable') {
+      if (entry.viewModel.kind !== 'plugin') return { kind: 'error', text: 'This action card cannot be enabled.' }
+      if (entry.viewModel.settled) return { kind: 'error', text: 'This action card is already settled.' }
+      if (entry.viewModel.readOnly) return { kind: 'error', text: 'This action card is read-only in the current Session.' }
+      if (entry.viewModel.pendingBuilds.length > 0) {
+        return this.openActionCardOverlay({ view: 'approve', cardId: entry.cardId })
+      }
+      const sessionId = this.actionCardSessionOf()
+      const lookup = sessionId === undefined ? undefined : this.actionCardLookupCache.get(sessionId)?.get(entry.cardId)
+      if (lookup === undefined || entry.viewModel.lookupProblem !== undefined) {
+        return { kind: 'error', text: 'Plugin details are unavailable; retry lookup before enabling.' }
+      }
+      const outcome = await this.executeActionCardAct(entry.cardId, 'enable')
+      return outcome.ok ? { kind: 'success' } : { kind: 'error', text: outcome.text ?? 'Could not enable this plugin.' }
+    }
+    const outcome = await this.executeActionCardAct(entry.cardId, 'dismiss')
+    return outcome.ok ? { kind: 'success' } : { kind: 'error', text: outcome.text ?? 'Could not dismiss this card.' }
+  }
+
   /** The exact Agent Context display name for one row — undefined for every
    * other row — resolved from the current subject's proven sender labels (the
    * pure `agentContext-title` policy owns qualification and the safe short-id
    * fallback). */
   private contextSenderDisplayNameOf(message: TranscriptMessage): string | undefined {
     return agentContextSenderName(message, this.contextSenderLabels)
+  }
+
+  /** Whether an Assistant answer carries only Action Card fence content after
+   * the display projection, with no other media, chart or deliverables of its
+   * own. Such an answer mounts only the card tail, without an empty bullet row.
+   */
+  private pureActionCardFenceMessage(message: Extract<TranscriptMessage, { kind: 'assistant' }>): boolean {
+    if (message.deliverables !== undefined && message.deliverables.length > 0) return false
+    const publications = assistantVisualPresentation(message)?.publications
+    if (publications !== undefined && publications.length > 0) return false
+    const ignored = new Set(['reasoning', 'tool-call'])
+    if (message.content !== undefined) {
+      let sawText = false
+      for (const block of message.content) {
+        if (block.type === 'text') {
+          if (block.text !== '') sawText = true
+          if (stripActionCardFences(block.text) !== '') return false
+        } else if (!ignored.has(block.type)) {
+          return false
+        }
+      }
+      return sawText
+    }
+    if (message.displayBlocks !== undefined) {
+      let sawText = false
+      for (const display of message.displayBlocks) {
+        if (display.kind === 'open-opaque') return false
+        const block = display.block
+        if (block.type === 'text') {
+          if (block.text !== '') sawText = true
+          if (stripActionCardFences(block.text) !== '') return false
+        } else if (!ignored.has(block.type)) {
+          return false
+        }
+      }
+      return sawText
+    }
+    return message.text !== '' && stripActionCardFences(message.text) === ''
   }
 
   private renderMessage(message: TranscriptMessage, expanded: boolean, expandHint: ExpandHint, fullReveal: boolean, width: number): Component {
@@ -22441,7 +23277,7 @@ export class TuiApp {
       // presentation (F2). Every other build (plugin, composite, visual,
       // delivered/interrupted wrapper) is unchanged.
       const makeAssistantText = (text: string): Component =>
-        new AssistantMarkdownComponent(new Markdown(sanitizeDisplayText(text), 0, 0, markdownTheme, undefined, HOST_MARKDOWN_OPTIONS), bullet)
+        new AssistantMarkdownComponent(new Markdown(sanitizeDisplayText(stripActionCardFences(text)), 0, 0, markdownTheme, undefined, HOST_MARKDOWN_OPTIONS), bullet)
       // ONLY the exact final Assistant row carries a sidecar (the runtime
       // derives it from the complete Direct Session log). Every other answer
       // keeps the original path byte for byte.
@@ -22456,11 +23292,13 @@ export class TuiApp {
         this.visualFigureHandles.delete(message)
         if (this.visualSelection?.message === message) this.visualSelection = undefined
       }
-      const body = visualBody ?? (message.displayBlocks !== undefined
-        ? this.renderAssistantDisplaySequence(message.displayBlocks, makeAssistantText, message)
-        : message.content !== undefined && message.content.some(block => block.type !== 'text')
-          ? this.renderBlockSequence(message.content, makeAssistantText, message)
-          : makeAssistantText(message.text))
+      const body = visualBody ?? (this.pureActionCardFenceMessage(message)
+        ? new Container()
+        : message.displayBlocks !== undefined
+          ? this.renderAssistantDisplaySequence(message.displayBlocks, makeAssistantText, message)
+          : message.content !== undefined && message.content.some(block => block.type !== 'text')
+            ? this.renderBlockSequence(message.content, makeAssistantText, message)
+            : makeAssistantText(message.text))
       let bodyWithStatus = body
       if (message.interrupted) {
         const interrupted = new Container()
@@ -22470,9 +23308,10 @@ export class TuiApp {
         bodyWithStatus = interrupted
       }
       const withFiles = this.withDeliveredFiles(bodyWithStatus, message, expanded)
-      if (visualBody === undefined) return withFiles
-      if (withFiles === visualBody) return withFiles
-      return new VisualAssistantDisposalFrame(withFiles, visualBody)
+      const withCard = this.withActionCardTail(withFiles, message, width)
+      if (visualBody === undefined) return withCard
+      if (withCard === visualBody) return withCard
+      return new VisualAssistantDisposalFrame(withCard, visualBody)
     }
     if (message.kind === 'thinking') {
       // The unified Thinking disclosure card (plan §4/§13): COMPACT is
@@ -24745,6 +25584,7 @@ export class TuiApp {
         this.renderFooter()
       }
       this.syncDeliveredFilesOverlayGeometry()
+      this.syncActionCardOverlayGeometry()
     } finally {
       this.syncingSurfaceGeometry = false
     }

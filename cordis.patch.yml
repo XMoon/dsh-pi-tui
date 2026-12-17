@@ -109,6 +109,18 @@
       inject: [credentials]
       disabled: !!js "ctx.get('tuiDaemonStartup') !== undefined"
 
+    # Official Action Cards Host services: the Session projection, safe user
+    # actions, and the official-plugin recommendation kind that registers
+    # `enable_official_plugin`. Both rows keep their package-owned injection
+    # and stay unmounted in the daemon supervisor.
+    - id: action-cards
+      name: '@deepseek-ai/dsh-action-cards'
+      disabled: !!js "ctx.get('tuiDaemonStartup') !== undefined"
+
+    - id: plugin-recommendations
+      name: '@deepseek-ai/dsh-plugin-recommendations'
+      disabled: !!js "ctx.get('tuiDaemonStartup') !== undefined"
+
     # The profile-owned Web startup preference (M5-W PR-C): ONE durable boolean,
     # `autoStart`, that a NEW Split Host reads BEFORE it becomes Ready. The row
     # performs no work; it exists so the official Settings service projects the
@@ -467,4 +479,3 @@
 
 - id: attachment-local
   disabled: !!js "ctx.get('tuiDaemonStartup') !== undefined"
-

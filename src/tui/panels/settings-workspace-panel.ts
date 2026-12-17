@@ -108,6 +108,7 @@ export type SettingsWorkspaceRowId =
   | 'agent-loop'
   | 'shell-execution'
   | 'session-log-upload'
+  | 'action-cards'
   | 'local-shell-sandbox'
   | 'footer-mode'
   | 'footer-configurator'
@@ -146,6 +147,7 @@ export type SettingsWorkspaceWritableField =
   | 'notification-mode' | 'notification-method' | 'terminal-progress'
   | 'approval' | 'default-permission' | 'local-shell-sandbox'
   | 'session-log-upload'
+  | 'action-cards'
   | 'footer-mode'
   // C2-R6: a live extension registration's own field identity. The command
   // layer routes it to the extension settings registry; it never reaches a
@@ -1008,6 +1010,7 @@ function isWorkspaceRowId(id: string): id is SettingsWorkspaceRowId {
     || id === 'agent-loop'
     || id === 'shell-execution'
     || id === 'session-log-upload'
+    || id === 'action-cards'
     || id === 'acp-access'
     || id === 'local-shell-sandbox'
     || id === 'footer-mode'
@@ -3770,7 +3773,7 @@ export class SettingsWorkspacePanel implements Component {
    *  vocabulary with the hosted pages. Every other row keeps the workspace's
    *  established settlement words. */
   private hostConfigFeedbackField(field: SettingsWorkspaceWritableField): boolean {
-    return field === 'visual-tools' || field === 'session-log-upload'
+    return field === 'visual-tools' || field === 'session-log-upload' || field === 'action-cards'
   }
 
   /** The commit status of the row's own field, as the last settlement reported

@@ -206,6 +206,10 @@ function stubRunner(ctx: Context, app: TuiApp): TuiCommandRunner {
         refresh: async () => {},
         mutate: async () => ({ kind: 'rejected' as const, reason: 'not mounted' }),
       },
+      actionCards: {
+        read: () => ({ kind: 'unavailable' as const, reason: 'not mounted' }),
+        setEnabled: async () => ({ kind: 'rejected' as const, reason: 'not mounted' }),
+      },
       presetDefault: {
         available: () => true,
         get: () => undefined,

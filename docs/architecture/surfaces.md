@@ -31,6 +31,7 @@ This document consolidates the non-code-derivable Client surface invariants acro
 - **Account page**: Invalidations never imply credential changes; unavailable balance is **never** displayed as `0`.
 - **MCP servers page**: Single Host MCP manager; a user/Host server never becomes `Plugin-owned`. Detail strictly reflects live `Server`, `State`, and tool count/attempt.
 - **Computer Use page**: Binds to its explicit access port (not Plugin Manager roster) and must never render as an inert stub; state transitions repaint before accepting follow-up input.
+- **Action cards Host switch**: `Settings → Conversation` ends with the official Host-profile `Action cards` switch; a Host that does not serve the `action-cards` section omits the row, and writes use the revision-and-authority-checked Host-form commit and save-feedback contract shared by the other Host switches.
 
 ## 4. Plugin Manager & Plugin Detail
 

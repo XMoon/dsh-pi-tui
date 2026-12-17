@@ -109,6 +109,7 @@ import type { PresetPresentation } from './app/command/preset-presentation.ts'
 import type { SessionBrowserPresentation } from './app/command/session-browser-presentation.ts'
 import { registerReloadCommand, registerSkillCommand, type SkillsCommandDeps } from './tui/commands/skills.ts'
 import { createArtifactsCommands } from './tui/commands/artifacts.ts'
+import { registerActionCardsCommand } from './tui/commands/action-cards.ts'
 import { createAuthCommands } from './tui/commands/auth.ts'
 import { createSettingsCommands } from './tui/commands/settings.ts'
 import { createWebAccessCommands } from './tui/commands/web-access.ts'
@@ -2389,6 +2390,17 @@ export function registerTuiCommands(
   // policy entries make the static classification agree with this live
   // registration.
   if (app !== undefined) artifactCommands.registerDeliverables()
+
+  // Action Cards (Phase 2 PR1): PiTui-local `/card` entry and overlay over
+  // the official Action Cards projection / Remote port. Registered only with
+  // a mounted PiTui app; TSP keeps no fake Action Cards UI.
+  if (app !== undefined) {
+    registerActionCardsCommand({
+      app: app as TuiApp,
+      openPluginsWorkspace: settingsCommands.openPluginsWorkspace,
+      registerTuiCommand,
+    })
+  }
 
   sessionCommands.registerFork()
 
