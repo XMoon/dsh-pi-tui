@@ -34,6 +34,7 @@ import {
   type UpgradeScene,
 } from '../../support/split-upgrade-fixture.ts'
 import {
+  assistantMessageText,
   assertReexecRecordOrder,
   hostArtifacts,
   hostSessionEvents,
@@ -956,11 +957,11 @@ test(TEST_TITLE, async () => {
     assert.notEqual(carriedReplacement.pid, carriedSessionPid, 'the carried session replacement reused the old PID')
     assert.equal(carriedReplacement.hostAuthenticated.host?.instanceId, newHostA.instanceId,
       'the carried session replacement authenticated another Host instance')
-    assert.equal(carriedReplacement.hostAuthenticated.hostPid, newHostPid,
+    assert.equal(carriedReplacement.hostAuthenticated.host?.hostPid, newHostPid,
       'the carried session replacement authenticated another Host PID')
-    assert.equal(carriedReplacement.hostAuthenticated.buildId, newProfile.buildId,
+    assert.equal(carriedReplacement.hostAuthenticated.host?.buildId, newProfile.buildId,
       'the carried session replacement Host did not publish the installed build')
-    assert.equal(carriedReplacement.hostAuthenticated.scopeId, reservation.scopeId,
+    assert.equal(carriedReplacement.hostAuthenticated.host?.scopeId, reservation.scopeId,
       'the carried session replacement authenticated another scope')
     assert.equal(carriedReplacement.restored.expectedHostInstanceId, newHostA.instanceId,
       'the carried session replacement expected another Host instance')
@@ -998,9 +999,16 @@ test(TEST_TITLE, async () => {
     await waitForHostSessionEventAfter(scene, sessionId, followUpBoundary,
       event => event.type === 'user/message' && JSON.stringify(event.data?.content ?? []).includes(FOLLOW_UP_PROMPT),
       'the recovered Client committed its follow-up prompt')
-    await waitForHostSessionEventAfter(scene, sessionId, followUpBoundary,
+    const followUpEnd = await waitForHostSessionEventAfter(scene, sessionId, followUpBoundary,
       event => event.type === 'turn/end', 'the recovered Client settled its follow-up Turn')
-    await waitForPaintedText(carriedSession, 'stub answer',
+    assert.equal(followUpEnd.data?.reason?.kind, 'completed',
+      `the recovered Client follow-up Turn failed: ${JSON.stringify(followUpEnd.data?.reason)}`)
+    const followUpAssistant = await waitForHostSessionEventAfter(scene, sessionId, followUpBoundary,
+      event => event.type === 'assistant/message' && assistantMessageText(event).trim() !== '',
+      'the recovered Client persisted its deterministic assistant answer')
+    const followUpAnswer = assistantMessageText(followUpAssistant).trim()
+    const followUpNeedle = followUpAnswer.split('\n').map(line => line.trim()).find(line => line !== '') ?? followUpAnswer
+    await waitForPaintedText(carriedSession, followUpNeedle.slice(0, 80),
       'the recovered Client painted the deterministic follow-up answer')
     assert.equal(userPromptCount(scene, sessionId, FOLLOW_UP_PROMPT), 1,
       'the recovered Client duplicated its follow-up prompt')
@@ -1009,13 +1017,13 @@ test(TEST_TITLE, async () => {
     const rollbackBaselineEvents = durableEvents(scene, sessionId)
     const rollbackBaselineTurns = turnEndCount(scene, sessionId)
     const sessionShaAfterFollowUp = sha256File(sessionPath)
+    await scene.refreshClientBusinessPids(carriedSession)
     await carriedSession.submit('/exit')
     assert.deepEqual(await carriedSession.waitForExit(120_000), { code: 0, signal: null },
       'the automatically recovered Client /exit was not a clean terminal exit')
     await carriedSession.close()
     await waitForPidGone(carriedSessionPid, 'the carried session old parent after close')
     await waitForPidGone(carriedReplacement.pid, 'the carried session replacement after close')
-    await scene.refreshClientBusinessPids()
     const afterCarriedExit = await scene.verifyManagedService()
     assertObservation(afterCarriedExit, {
       state: 'managed-active',
@@ -1103,8 +1111,13 @@ test(TEST_TITLE, async () => {
       'the rollback Host replayed or settled a new Turn')
     assert.equal(userPromptCount(scene, sessionId, FOLLOW_UP_PROMPT), 1,
       'the rollback Host replayed the durable follow-up prompt')
-    assert.equal(sha256File(sessionPath), sessionShaAfterFollowUp,
-      'the rollback Host readback changed the durable Session bytes after the first managed resume')
+    const rollbackAppended = rollbackEvents.slice(rollbackBaselineEvents.length)
+    assert.deepEqual(rollbackAppended.map(event => ({ type: event.type, data: event.data })),
+      [{ type: 'session/end-seed', data: {} }],
+      'the rollback Host restore appended anything beyond the standard durable resume marker')
+    const sessionShaAfterRollbackReadback = sha256File(sessionPath)
+    assert.notEqual(sessionShaAfterRollbackReadback, sessionShaAfterFollowUp,
+      'the rollback Host restore did not durably append its standard resume marker')
     assertCredentialStorePreserved(credentialsPath, credentialKeysAfterOldRead, 'the rollback Host readback')
     await rollbackClient.submit('/exit')
     assert.deepEqual(await rollbackClient.waitForExit(120_000), { code: 0, signal: null },
@@ -1171,7 +1184,8 @@ test(TEST_TITLE, async () => {
     assert.ok(existsSync(scene.installation.profileDir), 'the closing uninstall removed the Profile')
     assert.ok(existsSync(credentialsPath), 'the closing uninstall removed the credential store')
     assert.ok(existsSync(sessionPath), 'the closing uninstall removed the Session log')
-    assert.equal(sha256File(sessionPath), sessionShaAfterFollowUp, 'the closing uninstall changed the durable Session bytes')
+    assert.equal(sha256File(sessionPath), sessionShaAfterRollbackReadback,
+      'the closing uninstall changed the durable Session bytes')
     assertCredentialStorePreserved(credentialsPath, credentialKeysAfterOldRead, 'the closing uninstall')
 
     await scene.finish()

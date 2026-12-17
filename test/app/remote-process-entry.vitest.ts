@@ -1376,6 +1376,14 @@ test('a handoff failure line is concise, actionable and never leaks paths, PIDs 
 
   const arbitrary = handoffStartupFailureLine(new Error('spawn /home/private/profile/node ENOENT'))
   assert.doesNotMatch(arbitrary, /\/home\/private|ENOENT|spawn/iu)
+  const replacement = handoffStartupFailureLine(
+    new LocalScopeError('HOST_HANDOFF_UNAVAILABLE', 'fixture'),
+    'host-replacement',
+  )
+  assert.match(replacement, /replacement Host was not proven usable/u)
+  assert.match(replacement, /No further automatic recovery was attempted/u)
+  assert.doesNotMatch(replacement, /Host was not stopped or replaced/u,
+    'a replacement-Host child failure must not claim the old Host was never replaced')
   for (const line of [unavailable, mismatch, protocol, session, arbitrary]) {
     assert.doesNotMatch(line, /cookie|connectUrl|token|\/proc\/|\bpid\b|\/home\/|\/tmp\//iu)
   }

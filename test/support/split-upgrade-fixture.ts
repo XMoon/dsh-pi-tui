@@ -641,6 +641,21 @@ class Scene implements UpgradeScene {
     const extraPatch = this.installation.base.env.SPLIT_PROCESS_EXTRA_PATCH
     assert(typeof extraPatch === 'string' && extraPatch !== '',
       'prepareManagedOfflineModel: the existing offline model patch is unavailable')
+    const stubPath = ['split-offline-llm.mjs', 'm4b2s-stub-llm.mjs']
+      .map(name => join(this.installation.profileDir, name))
+      .find(path => existsSync(path))
+    assert(stubPath !== undefined, 'prepareManagedOfflineModel: the existing offline model module is unavailable')
+    const stubSource = readFileSync(stubPath, 'utf8')
+    if (!stubSource.includes("registerAdapter(['stub', 'c1-qualification']")) {
+      const aliased = stubSource
+        .replace("resolveModel(provider, model) { return Promise.resolve({ provider: 'stub', id: model, name: model }) }",
+          'resolveModel(provider, model) { return Promise.resolve({ provider, id: model, name: model }) }')
+        .replace("ctx.llm.registerAdapter(['stub'], new StubLlmAdapter())",
+          "ctx.llm.registerAdapter(['stub', 'c1-qualification'], new StubLlmAdapter())")
+      assert(aliased.includes("['stub', 'c1-qualification']") && aliased.includes('{ provider, id: model, name: model }'),
+        'prepareManagedOfflineModel: the existing offline model template no longer has its expected provider row')
+      writeFileSync(stubPath, aliased, { mode: 0o600 })
+    }
     const profilePatch = join(this.installation.profileDir, 'cordis.patch.yml')
     const previous = existsSync(profilePatch) ? readFileSync(profilePatch, 'utf8') : ''
     if (!previous.includes('m4b2s-stub-llm') && !previous.includes('split-offline-llm')) {

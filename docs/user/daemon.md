@@ -45,6 +45,10 @@ may still have active work. For a deliberate Host shutdown use
 Do not use a process kill or a guessed PID as a replacement for the
 authenticated Profile control commands.
 
+If a live Client sees its Host stop, it waits at most 60 seconds for a
+replacement Host in the same Profile, then exits with manual resume guidance.
+It does not start a Host itself; `daemon stop` leaves the Host stopped.
+
 ## Inspect and manage one Profile
 
 All commands below select the same Profile explicitly:
@@ -368,6 +372,17 @@ is no rollback, retry, fallback or dry-run parser for user-owned directives; the
 failure is reported truthfully. `restart` is an explicit user interruption: it
 can interrupt a running Session, Job or Interaction and does not promise that
 in-flight work survives the Host change.
+
+After an explicit update and Host restart, on Linux and macOS a live PiTui
+Client connected to the stopped Host that has no local unsent content, active
+interaction or reload refusal waits up to 60 seconds for a compatible replacement
+Host in the same Profile. It then starts the installed Client build to reopen
+the same committed Session (or the sessionless view). It never starts, stops or
+restarts a Host and does not replay interrupted work. Windows and the native TSP
+surface remain manual. If no successor becomes available or automatic recovery
+is unavailable, the Client prints the committed Session, the exact manual resume
+command (the public command can start a Host), and states that local unsent
+content is not restored by exiting.
 
 **Across the `local/2` → `local/3` protocol boundary (or a DSH runtime upgrade)**,
 the same-protocol hot-upgrade path above does not apply. A newer Client refuses

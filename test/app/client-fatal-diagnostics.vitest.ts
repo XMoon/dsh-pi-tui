@@ -278,6 +278,7 @@ test('a surface fatal reports the canonical Session, actual Profile, copyable re
   assert.ok(lines.includes(`Session: ${sessionId}`))
   assert.ok(lines.some(line => line.startsWith('Session title: Durable title')), report)
   assert.ok(lines.some(line => line.includes('Automatic recovery: unavailable — no successor Host became available within 60s.')))
+  assert.ok(lines.includes('The previous Host process has stopped.'))
   assert.ok(lines.includes('Resume the session manually (this public command can start a Host):'))
   const quoted = process.platform === 'win32' ? "'team''s profile'" : "'team'\\''s profile'"
   assert.ok(lines.includes(`  dsh --profile ${quoted} --session ${sessionId}`), report)

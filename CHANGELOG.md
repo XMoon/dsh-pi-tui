@@ -16,6 +16,7 @@
 ### 新增
 
 - **逐条队列 Steer**：队列管理器的 Browse 操作栏在 PiTUI 提供 `Steer [S]`，TSP 提供等价的原生 Steer 动作。仅在会话运行中且选中权威 queued occurrence 时生效，移动整条消息（包含附件）的放置位置且不改变载荷；空闲、不可用、未选中、非 queued 或写入进行中时会明确提示或显示禁用原因，不会写入。
+- **Host 更换后的客户端自动恢复**：Linux / macOS 上，PiTui Client 的 Host 停止或更换后，安全且无本地未发送内容的 Client 会有界等待同一 Profile 内的兼容新 Host，并自动启动已安装的 Client 恢复原 committed Session 或 sessionless 视图。不会启动、停止或重启 Host，不会重放中断工作；等待超时或不可自动恢复时打印手动恢复命令与会话标识。Windows 与 TSP 原生界面保持手动。
 
 ## [0.6.0] - 2026-12-13
 

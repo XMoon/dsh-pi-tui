@@ -3188,6 +3188,9 @@ async function runLocalClientEntryBody(
           ? captured?.target ?? { kind: 'unknown' }
           : { kind: 'committed', sessionId: strictHandoffSessionId },
         ...(strictHandoffSessionId === undefined ? {} : { strictTarget: true }),
+        ...(expectedHostInstanceId === undefined
+          ? {}
+          : { handoffMode: surfaceFacts.handoffRestore ?? 'same-host-transfer' }),
         ...(automaticContext === undefined ? {} : { automatic: automaticContext }),
         hostDiagnostics: isLocalScopeErrorValue(failure),
         hostRestartHint: false,
@@ -3317,6 +3320,8 @@ export interface ClientFatalReportContext {
   readonly target: ClientRecoveryTarget
   /** A strict expected-instance child target that has not committed yet. */
   readonly strictTarget?: boolean
+  /** The internal handoff semantics of a strict child failure. */
+  readonly handoffMode?: 'same-host-transfer' | 'host-replacement'
   readonly automatic?: ClientAutomaticRecoveryUnavailable
   readonly hostDiagnostics?: boolean
   readonly hostRestartHint?: boolean
@@ -3429,10 +3434,10 @@ export function reportSurfaceClientFatal(
   primary: unknown = failure,
   recovery?: ClientFatalReportContext,
 ): string {
-  const summary = isHandoff
-    ? handoffStartupFailureLine(failure)
-    : surfaceStartupFailureLine(failure, profile, phase)
   const context = recovery ?? { target: { kind: 'unknown' as const } }
+  const summary = isHandoff
+    ? handoffStartupFailureLine(failure, context.handoffMode)
+    : surfaceStartupFailureLine(failure, profile, phase)
   const target = context.target.kind === 'committed' && !canonicalFullSessionId(context.target.sessionId)
     ? { kind: 'unknown' as const }
     : context.target
@@ -3501,6 +3506,9 @@ export function reportSurfaceClientFatal(
     if (localSafetyRefusal(context.automatic)) {
       lines.push('Local unsent content is not restored by exiting.')
     }
+  }
+  if (context.oldHostConfirmedStopped === true) {
+    lines.push('The previous Host process has stopped.')
   }
   const defaultHostScoped = isLocalScopeErrorValue(failure)
   const hostDiagnostics = context.hostDiagnostics ?? defaultHostScoped
@@ -3581,7 +3589,10 @@ export function sanitizeSurfaceText(text: string): string {
  * intentionally NOT the daemon-restart guidance: a handoff failure is about a
  * replaced expected Client instance, not a Host that should be restarted.
  */
-export function handoffStartupFailureLine(error: unknown): string {
+export function handoffStartupFailureLine(
+  error: unknown,
+  mode: 'same-host-transfer' | 'host-replacement' = 'same-host-transfer',
+): string {
   let reason: string
   if (isLocalScopeErrorValue(error)) {
     if (error.code === 'HOST_HANDOFF_UNAVAILABLE') reason = 'the expected Host is no longer available'
@@ -3596,7 +3607,9 @@ export function handoffStartupFailureLine(error: unknown): string {
   } else {
     reason = 'the replacement Client could not restore the expected Host and Session'
   }
-  return `Client handoff failed: ${reason}. The Host was not stopped or replaced. Start a compatible Client manually to continue.`
+  return mode === 'host-replacement'
+    ? `Client handoff failed: ${reason}. The replacement Host was not proven usable. No further automatic recovery was attempted.`
+    : `Client handoff failed: ${reason}. The Host was not stopped or replaced. Start a compatible Client manually to continue.`
 }
 
 /**
@@ -3644,7 +3657,10 @@ if (import.meta.main) {
       // (environment/anchor/early assembly), so it owns the `pre-entry` phase
       // even when no Client Context or record sink exists.
       const handoff = process.env.SPLIT_PROCESS_CLIENT_EXPECTED_INSTANCE_ID
-      const exact = handoff !== undefined && handoff !== ''
+      const rawHandoffMode = process.env.SPLIT_PROCESS_CLIENT_HANDOFF_MODE
+      const confirmedHandoff = handoff !== undefined && INSTANCE_ID_PATTERN.test(handoff)
+        && (rawHandoffMode === undefined || rawHandoffMode === '' || rawHandoffMode === 'host-replacement')
+      const exact = confirmedHandoff
         && process.env.SPLIT_PROCESS_CLIENT_SESSION !== undefined
         && canonicalFullSessionId(process.env.SPLIT_PROCESS_CLIENT_SESSION)
         ? process.env.SPLIT_PROCESS_CLIENT_SESSION
@@ -3659,6 +3675,9 @@ if (import.meta.main) {
         {
           target: exact === undefined ? { kind: 'unknown' } : { kind: 'committed', sessionId: exact },
           ...(exact === undefined ? {} : { strictTarget: true }),
+          ...(confirmedHandoff && rawHandoffMode === 'host-replacement'
+            ? { handoffMode: 'host-replacement' as const }
+            : {}),
           ...(handoff === undefined || handoff === ''
             ? {}
             : { automatic: { kind: 'failed' as const, detail: 'the replacement Client did not start; it is not retried automatically' } }),

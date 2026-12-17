@@ -42,6 +42,7 @@ import {
   type UpgradeScene,
 } from '../../support/split-upgrade-fixture.ts'
 import {
+  assistantMessageText,
   assertReexecRecordOrder,
   hostSessionEvents,
   recordIndex,
@@ -772,11 +773,11 @@ test('LaunchAgent restart adopts the installed build without losing user customi
     assert.notEqual(carriedReplacement.pid, carriedSessionPid, 'the carried session replacement reused the old PID')
     assert.equal(carriedReplacement.hostAuthenticated.host?.instanceId, h1InstanceId,
       'the carried session replacement authenticated another Host instance')
-    assert.equal(carriedReplacement.hostAuthenticated.hostPid, h1Pid,
+    assert.equal(carriedReplacement.hostAuthenticated.host?.hostPid, h1Pid,
       'the carried session replacement authenticated another Host PID')
-    assert.equal(carriedReplacement.hostAuthenticated.buildId, newProfile.buildId,
+    assert.equal(carriedReplacement.hostAuthenticated.host?.buildId, newProfile.buildId,
       'the carried session replacement Host did not publish the installed build')
-    assert.equal(carriedReplacement.hostAuthenticated.scopeId, reservation.scopeId,
+    assert.equal(carriedReplacement.hostAuthenticated.host?.scopeId, reservation.scopeId,
       'the carried session replacement authenticated another scope')
     assert.equal(carriedReplacement.restored.expectedHostInstanceId, h1InstanceId,
       'the carried session replacement expected another Host instance')
@@ -832,9 +833,9 @@ test('LaunchAgent restart adopts the installed build without losing user customi
       'the carried sessionless replacement reused the old PID')
     assert.equal(sessionlessReplacement.hostAuthenticated.host?.instanceId, h1InstanceId,
       'the carried sessionless replacement authenticated another Host instance')
-    assert.equal(sessionlessReplacement.hostAuthenticated.hostPid, h1Pid,
+    assert.equal(sessionlessReplacement.hostAuthenticated.host?.hostPid, h1Pid,
       'the carried sessionless replacement authenticated another Host PID')
-    assert.equal(sessionlessReplacement.hostAuthenticated.buildId, newProfile.buildId,
+    assert.equal(sessionlessReplacement.hostAuthenticated.host?.buildId, newProfile.buildId,
       'the carried sessionless replacement Host did not publish the installed build')
     assert.equal(sessionlessReplacement.restored.expectedHostInstanceId, h1InstanceId,
       'the carried sessionless replacement expected another Host instance')
@@ -890,22 +891,31 @@ test('LaunchAgent restart adopts the installed build without losing user customi
     await waitForHostSessionEventAfter(scene, sessionId, followUpBoundary,
       event => event.type === 'user/message' && JSON.stringify(event.data?.content ?? []).includes(FOLLOW_UP_PROMPT),
       'the recovered Client committed its follow-up prompt')
-    await waitForHostSessionEventAfter(scene, sessionId, followUpBoundary,
+    const followUpEnd = await waitForHostSessionEventAfter(scene, sessionId, followUpBoundary,
       event => event.type === 'turn/end', 'the recovered Client settled its follow-up Turn')
-    await waitForPaintedText(carriedSession, 'stub answer', 'the recovered Client painted the deterministic follow-up answer')
+    assert.equal(followUpEnd.data?.reason?.kind, 'completed',
+      `the recovered Client follow-up Turn failed: ${JSON.stringify(followUpEnd.data?.reason)}`)
+    const followUpAssistant = await waitForHostSessionEventAfter(scene, sessionId, followUpBoundary,
+      event => event.type === 'assistant/message' && assistantMessageText(event).trim() !== '',
+      'the recovered Client persisted its deterministic assistant answer')
+    const followUpAnswer = assistantMessageText(followUpAssistant).trim()
+    const followUpNeedle = followUpAnswer.split('\n').map(line => line.trim()).find(line => line !== '') ?? followUpAnswer
+    await waitForPaintedText(carriedSession, followUpNeedle.slice(0, 80),
+      'the recovered Client painted the deterministic follow-up answer')
     assert.equal(userPromptCount(scene, sessionId, FOLLOW_UP_PROMPT), 1,
       'the recovered Client duplicated its follow-up prompt')
     assert.equal(userPromptCount(scene, sessionId, SESSION_PROMPT), 1,
       'the follow-up rewrote or replayed the seed prompt')
     const rollbackBaselineEvents = hostSessionEvents(scene, sessionId) ?? []
     const rollbackBaselineTurns = turnEndCount(scene, sessionId)
+    await scene.refreshClientBusinessPids(carriedSession)
+    await scene.refreshClientBusinessPids(carriedSessionless)
     await closeClient(carriedSession, 'the automatically recovered session Client')
     await waitForPidGone(carriedSessionPid!, 'the carried session old parent after close')
     await waitForPidGone(carriedReplacement.pid, 'the carried session replacement after close')
     await closeClient(carriedSessionless, 'the automatically recovered sessionless Client')
     await waitForPidGone(carriedSessionlessPid!, 'the carried sessionless old parent after close')
     await waitForPidGone(sessionlessReplacement.pid, 'the carried sessionless replacement after close')
-    await scene.refreshClientBusinessPids()
     assertCredentialStorePreserved(store, 'after the upgraded Host readback')
     assertOneHost(scene, 'after the restarted Client exit')
 

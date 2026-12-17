@@ -29,6 +29,7 @@ Load-bearing rules:
 
 - **Kernel admission authority**: Platform-owned — Linux uses abstract `AF_UNIX` sockets; macOS uses owner-only filesystem Unix sockets; Windows uses purpose-derived `Global\` named mutexes with an owner-only DACL plus named pipes.
 - **Wire protocol (`dsh-pi-tui/local/3`)**: Required Host/Client wire contract. Handshake requires exact protocol and matching DSH runtime version (older `local/2` is retired).
+- **Replacement-Host Client handoff (Linux / macOS, PiTui surface)**: When the authenticated Host disappears, a safe Client may wait boundedly for one different compatible live successor in the same Profile scope and, only when the installed Client advertises the capability, start it as a fresh opener for the same committed Session or sessionless state. It never spawns, stops or restarts a Host; the child re-authenticates the exact successor and reopens from durable state without replaying interrupted work. Same-Host manual transfer keeps its existing connected handoff; automatic replacement is unavailable with local unsent content or a reload refusal, on Windows, and on the TSP surface.
 - **Daemon TUI main-view occupancy**: Tracks active main-view ownership and automatic `/new` / sessionless first-owner birth facts; it is **not** a second current-Session authority, navigation gate, or persisted store.
 - OS supervision and daemon CLI are owned by [host-daemon.md](./host-daemon.md); the local ACP v1 front door is owned by [host-acp.md](./host-acp.md).
 

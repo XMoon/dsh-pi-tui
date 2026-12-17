@@ -455,6 +455,14 @@ export function turnEndCount(scene: UpgradeScene, sessionId: string): number {
   return (hostSessionEvents(scene, sessionId) ?? []).filter(event => event.type === 'turn/end').length
 }
 
+/** Extract model-facing assistant text from one durable message event. */
+export function assistantMessageText(event: Record<string, any> | undefined): string {
+  const content = event?.data?.message?.content ?? event?.data?.content
+  if (typeof content === 'string') return content
+  if (!Array.isArray(content)) return ''
+  return content.map(part => typeof part?.text === 'string' ? part.text : '').join('')
+}
+
 export function writeMinimalPng(path: string): void {
   const bytes = Buffer.alloc(33)
   bytes.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], 0)
