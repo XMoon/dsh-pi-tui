@@ -319,7 +319,7 @@ export function hostOnlyPatchForPort(port: number): string {
   const webserver = '- id: webserver\n  inject: []'
   return HOST_ONLY_PATCH.replace(
     webserver,
-    `${webserver}\n  config:\n    host: 127.0.0.1\n    port: ${String(port)}`,
+    [webserver, '  config:', '    host: 127.0.0.1', `    port: ${String(port)}`].join('\n'),
   )
 }
 
