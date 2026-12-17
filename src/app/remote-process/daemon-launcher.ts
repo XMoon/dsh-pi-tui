@@ -36,6 +36,7 @@ import {
   HOST_PORT_PREFERENCE_ID,
   HostPortConfigurationError,
   analyzeHostPortStack,
+  bundleLayerOverridesWebserver,
   formatHostPortPolicy,
   hostPortStackOverridden,
   isJsConfigExpression,
@@ -1081,6 +1082,7 @@ function webserverConflictReason(
     profile = undefined
   }
   if (profile?.patches.some(patchAffectsWebserver)) labels.push('profile patch')
+  if (profile?.layers.some(layer => bundleLayerOverridesWebserver(layer.patches))) labels.push('installed bundle')
   if (labels.length === 0) {
     return 'An existing advanced webserver configuration takes precedence; edit or remove it and retry.'
   }
@@ -1129,9 +1131,12 @@ async function runDaemonPortControl(
     : 'the profile Host port policy could not be saved'
   try {
     const appBoot = await loadOfficialAppBootForPort(profileContext.installAnchor)
-    if (intent.port === undefined) {
+    const readPersistentPolicy = (): ReturnType<typeof analyzeHostPortStack> => {
       const stack = readPortStack(appBoot, persistentContext)
-      const resolved = analyzeHostPortStack(stack.patches, stack.rows)
+      return analyzeHostPortStack(stack.patches, stack.rows)
+    }
+    if (intent.port === undefined) {
+      const resolved = readPersistentPolicy()
       return resolved.kind === 'overridden'
         ? { code: 0, stdout: 'port=overridden\nport-source=webserver\n', stderr: '' }
         : { code: 0, stdout: `port=${formatHostPortPolicy(resolved.policy)}\n`, stderr: '' }
@@ -1175,12 +1180,26 @@ async function runDaemonPortControl(
     } catch (error) {
       if (error instanceof PortControlFailure) throw error
       if (error instanceof HostPortConfigurationError) throw new PortControlFailure(error.message)
+      let outcome: ReturnType<typeof analyzeHostPortStack>
+      try {
+        outcome = readPersistentPolicy()
+      } catch {
+        throw new PortControlFailure(
+          'the configuration editor failed and its write outcome could not be confirmed; run daemon port to inspect it',
+          true,
+        )
+      }
+      if (outcome.kind === 'policy' && outcome.policy === policy) {
+        throw new PortControlFailure(
+          'the configuration editor failed after recording the requested policy; run daemon port to inspect it',
+          true,
+        )
+      }
       throw new PortControlFailure('the profile Host port policy could not be saved; fix the profile configuration and retry')
     }
     let readback: ReturnType<typeof analyzeHostPortStack>
     try {
-      const stack = readPortStack(appBoot, persistentContext)
-      readback = analyzeHostPortStack(stack.patches, stack.rows)
+      readback = readPersistentPolicy()
     } catch {
       throw new PortControlFailure(
         'the configuration write settled but the next Host start policy could not be confirmed; run daemon port to inspect it',

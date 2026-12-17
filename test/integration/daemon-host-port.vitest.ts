@@ -320,9 +320,13 @@ test('an advanced webserver override rejects saves and explains the advanced con
 test('daemon port separates a rejected write from a settled write whose policy is unconfirmed', async t => {
   const life = testLifecycle({ after: t.onTestFinished })
   const anchor = join(process.cwd(), 'package.json')
-  for (const [label, edit, code, classification] of [
-    ['pre-write refusal', async () => { throw new Error('official writer refused at /private/secret') }, 4, 'MANAGER_OR_OS_FAILURE'],
-    ['settled without persistence', async () => {}, 5, 'TRANSITION_UNCERTAIN'],
+  for (const [label, edit, code, classification, persisted] of [
+    ['pre-write refusal', async () => { throw new Error('official writer refused at /private/secret') }, 4, 'MANAGER_OR_OS_FAILURE', false],
+    ['settled without persistence', async () => {}, 5, 'TRANSITION_UNCERTAIN', false],
+    ['editor rejection after persistence', async (files: ReturnType<typeof writeWebPreferencesProfile>) => {
+      writeFileSync(files.patchPath, '- id: pi-tui-web-preferences\n  config:\n    port: 8080\n')
+      throw new Error('rollback failed at /private/secret')
+    }, 5, 'TRANSITION_UNCERTAIN', true],
   ] as const) {
     const root = life.tempDir('daemon-host-port-outcome-')
     const files = writeWebPreferencesProfile(root, true, false, true)
@@ -340,7 +344,7 @@ test('daemon port separates a rejected write from a settled write whose policy i
     } as never)
     ctx.provide('configEditor', {
       entries: () => [{ options: { id: 'pi-tui-web-preferences', name: '@xmoon76/dsh-pi-tui/web-preferences' } }],
-      edit: async (_entry: unknown, _change: unknown) => { await edit() },
+      edit: async (_entry: unknown, _change: unknown) => { await edit(files) },
     } as never)
     const before = readFileSync(files.patchPath)
     const result = await runPort(ctx, { verb: 'port', port: 8080 })
@@ -348,6 +352,7 @@ test('daemon port separates a rejected write from a settled write whose policy i
     assert.equal(result.stdout, '')
     assert.match(result.stderr, new RegExp(`^dsh-pi-tui daemon: ${classification}: `, 'u'), label)
     assert.doesNotMatch(result.stderr, /private|secret/u, 'raw editor error text and paths are never surfaced')
-    assert.equal(readFileSync(files.patchPath).equals(before), true, label)
+    if (persisted) assert.match(readFileSync(files.patchPath, 'utf8'), /port: 8080/u, label)
+    else assert.equal(readFileSync(files.patchPath).equals(before), true, label)
   }
 })

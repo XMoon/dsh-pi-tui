@@ -19,6 +19,7 @@ import {
   WEBSERVER_ID,
   WEBSERVER_PACKAGE,
   analyzeHostPortStack,
+  bundleLayerOverridesWebserver,
   hostPortStackOverridden,
   isJsConfigExpression,
   isPreferredPortProbeFallback,
@@ -159,6 +160,23 @@ test('a webserver insert or config patch is recognized for source attribution', 
   assert.equal(patchAffectsWebserver({ insert: [{ id: WEBSERVER_ID, name: WEBSERVER_PACKAGE }] }), true)
   assert.equal(patchAffectsWebserver({ id: WEBSERVER_ID, inject: [] }), false)
   assert.equal(patchAffectsWebserver({ insert: [{ id: 'other' }] }), false)
+})
+
+test('bundle source attribution ignores the shipped base insert but recognizes an advanced bundle', () => {
+  const shipped = [{ insert: [{ id: WEBSERVER_ID, name: WEBSERVER_PACKAGE, config: { ...BASE_WEBSERVER_CONFIG } }] }]
+  assert.equal(bundleLayerOverridesWebserver(shipped), false)
+  assert.equal(bundleLayerOverridesWebserver([
+    { insert: [{ id: WEBSERVER_ID, name: WEBSERVER_PACKAGE, config: { host: '127.0.0.1', port: 8080 } }] },
+  ]), true)
+  assert.equal(bundleLayerOverridesWebserver([
+    { insert: [{ id: WEBSERVER_ID, name: 'custom-webserver', config: { ...BASE_WEBSERVER_CONFIG } }] },
+  ]), true)
+  assert.equal(bundleLayerOverridesWebserver([
+    { id: WEBSERVER_ID, config: { host: '127.0.0.1', port: 0 } },
+  ]), true)
+  assert.equal(bundleLayerOverridesWebserver([
+    { id: WEBSERVER_ID, name: 'different-name', config: { host: '127.0.0.1', port: 0 } },
+  ]), false)
 })
 
 test('preference config override matching follows the official id/no-insert/name rule', () => {

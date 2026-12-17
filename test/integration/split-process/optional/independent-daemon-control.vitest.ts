@@ -489,7 +489,12 @@ test('interrupts real held work through daemon stop without replaying it in the 
   }
 })
 
-test('default Host port prefers 3081, falls back while a real blocker holds it, and retries after release', async () => {
+// 3081 is a shared OS resource. This qualification is opt-in so ordinary
+// parallel optional runs stay on dynamic ports; run it in a dedicated
+// single-worker invocation with SPLIT_VITEST_DEFAULT_PORT_QUALIFICATION=1.
+test.skipIf(process.env.SPLIT_VITEST_DEFAULT_PORT_QUALIFICATION !== '1')(
+  'default Host port prefers 3081, falls back while a real blocker holds it, and retries after release',
+  async () => {
   const scene = await createSplitProcessScene({ independentDaemon: 'plain' })
   let blocker: Server | undefined
   let primary: unknown
@@ -557,7 +562,8 @@ test('default Host port prefers 3081, falls back while a real blocker holds it, 
     if (blocker !== undefined) await closeLoopback(blocker).catch(() => undefined)
     await disposeScene(scene, primary)
   }
-})
+  },
+)
 
 test('public CLI port policy is next-start only, adopts on restart, and recovers from an occupied fixed port', async () => {
   const scene = await createSplitProcessScene({ independentDaemon: 'plain' })

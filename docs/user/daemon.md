@@ -94,14 +94,16 @@ managed definition executes your real command without a current-CLI package
 preflight.
 
 The Host HTTP port defaults to `auto`: each cold start probes `127.0.0.1:3081`
-once and uses it when available, otherwise requests an OS-assigned port. The
-probe and the official bind are separate, so another process can still take the
-preferred port in between; a failed real bind remains a startup failure. Use
-`daemon port 0` to always request an OS-assigned port, or `daemon port <port>`
-to require one fixed port without fallback. `daemon port` without a value
-prints `port=auto`, `port=0`, or `port=<port>` for the next cold start; an
-existing advanced `webserver` config override prints `port=overridden` and
-`port-source=webserver` instead.
+once and uses it when available. If that probe reports the preferred address in
+use (or Windows reports `EACCES` for the default loopback bind), the Host
+requests an OS-assigned port; other probe errors remain explicit startup
+failures. The probe and the official bind are separate, so another process can
+still take the preferred port in between; a failed real bind remains a startup
+failure. Use `daemon port 0` to always request an OS-assigned port, or
+`daemon port <port>` to require one fixed port without fallback. `daemon port`
+without a value prints `port=auto`, `port=0`, or `port=<port>` for the next
+cold start; an existing advanced `webserver` config override prints
+`port=overridden` and `port-source=webserver` instead.
 
 ```sh
 dsh --profile pi-tui daemon port

@@ -15278,17 +15278,17 @@ async function runIndependentDaemonProducer(producer, backend, options = {}) {
     }
     if (producer.verb === 'restart') {
       const previousHost = options.previousHost
-      if (producer.hostCandidate === undefined) {
-        if (exit.code === 0) throw new Error(`${producer.label}: a successful restart captured no new direct Host child`)
+      if (exit.code !== 0) {
         return await independentDaemonResult(producer, undefined, previousHost)
       }
-      if (exit.code === 0) {
-        if (previousHost === undefined) throw new Error(`${producer.label}: restart had no previous Host to prove terminal`)
-        // The ordering fact was asserted at the new-child capture. Re-prove it
-        // after the successor authenticates, without waiting to manufacture it.
-        assertIndependentPreviousHostTerminalAtCapture(previousHost, `${producer.label} restart post-auth`)
-        markIndependentDaemonHostStopped(previousHost, 'restart-stopped')
+      if (producer.hostCandidate === undefined) {
+        throw new Error(`${producer.label}: a successful restart captured no new direct Host child`)
       }
+      if (previousHost === undefined) throw new Error(`${producer.label}: restart had no previous Host to prove terminal`)
+      // The ordering fact was asserted at the new-child capture. Re-prove it
+      // after the successor authenticates, without waiting to manufacture it.
+      assertIndependentPreviousHostTerminalAtCapture(previousHost, `${producer.label} restart post-auth`)
+      markIndependentDaemonHostStopped(previousHost, 'restart-stopped')
       return await independentDaemonResult(producer, producer.hostCandidate, previousHost)
     }
     if (producer.verb === 'stop') {

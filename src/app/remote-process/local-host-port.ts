@@ -45,9 +45,6 @@ const INVALID_PREFERENCE_MESSAGE = 'pi-tui-web-preferences.config must be a mapp
 /** One structural raw patch row parsed by the official app-boot reader. */
 export type RawStoreRow = Record<string, unknown>
 
-/** One structural composed Loader entry produced by the official composer. */
-export type ComposedRow = Record<string, unknown>
-
 /** Resolved next-cold-start policy with the raw preference config used for edits. */
 export type HostPortStackResolution =
   | {
@@ -84,6 +81,19 @@ function ownsConfigOverride(patch: unknown, id: string, expectedName: string | u
 /** True when any patch in the effective stack owns `webserver`'s config. */
 export function hasWebserverConfigOverride(patches: readonly unknown[]): boolean {
   return patches.some(patch => ownsConfigOverride(patch, WEBSERVER_ID, WEBSERVER_PACKAGE))
+}
+
+/** True when one installed bundle layer carries an advanced webserver definition or config. */
+export function bundleLayerOverridesWebserver(patches: readonly unknown[]): boolean {
+  for (const patch of patches) {
+    if (ownsConfigOverride(patch, WEBSERVER_ID, WEBSERVER_PACKAGE)) return true
+    if (!isRecord(patch) || !Array.isArray(patch.insert)) continue
+    for (const row of patch.insert) {
+      if (!isRecord(row) || row.id !== WEBSERVER_ID) continue
+      if (row.name !== WEBSERVER_PACKAGE || !isDeepStrictEqual(row.config, BASE_WEBSERVER_CONFIG)) return true
+    }
+  }
+  return false
 }
 
 /** True when a patch in one raw layer owns the preference row's config. */
