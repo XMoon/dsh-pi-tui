@@ -990,7 +990,8 @@ export class AccountWorkspacePage implements Component {
     const origin = this.source.callbackOrigin()
     if (origin === undefined) return undefined
     try {
-      return new URL(origin).port === '' ? undefined : Number(new URL(origin).port)
+      const url = new URL(origin)
+      return url.port === '' ? 80 : Number(url.port)
     } catch {
       return undefined
     }

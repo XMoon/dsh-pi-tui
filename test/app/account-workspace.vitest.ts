@@ -1099,6 +1099,19 @@ test('an IPv6 loopback callback origin produces a matching SSH tunnel template',
   assert.match(painted, /ssh -N -L '\[::1\]:43121:\[::1\]:43121'/u)
 })
 
+test('a canonical portless HTTP callback origin uses port 80 in the SSH tunnel template', async () => {
+  const state: SourceState = { view: waitingAttempt(), profileFails: false, balanceFails: false, runningTasks: false, calls: [] }
+  const source = makeSource(state)
+  source.callbackOrigin = () => 'http://127.0.0.1'
+  const page = new AccountWorkspacePage(source, () => {}, { view: 'page' })
+  onTestFinished(() => page.dispose())
+  page.setBodyHeight(30)
+  await flush()
+  const painted = text(page)
+  assert.match(painted, /http:\/\/127\.0\.0\.1(?![:\d])/u)
+  assert.match(painted, /ssh -N -L '127\.0\.0\.1:80:127\.0\.0\.1:80'/u)
+})
+
 test('a same-status Host grant replacement invalidates the open sign-out confirmation', async () => {
   const state: SourceState = { view: stored(), profileFails: false, balanceFails: false, runningTasks: false, calls: [] }
   let identity = 'Account A'

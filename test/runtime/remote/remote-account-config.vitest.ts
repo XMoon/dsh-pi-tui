@@ -296,6 +296,20 @@ test('callback origin is the canonical verified Host listener and SignIn fixes t
   }
 })
 
+test('the canonical HTTP port-80 Host origin keeps Account callback capability and signs in through explicit port 80', async t => {
+  const harness = makePort({ trustedHostOrigin: 'http://127.0.0.1' })
+  t.onTestFinished(() => harness.port.dispose())
+  assert.equal(harness.port.account.available(), true)
+  assert.equal(harness.port.account.getCallbackOrigin(), 'http://127.0.0.1')
+  const current = await harness.port.account.getState()
+  const started = await harness.port.account.startSignIn(metadata, current.lease)
+  assert.deepEqual(started.view, ACCOUNT_VIEW)
+  assert.deepEqual(harness.calls.at(-1), {
+    method: 'startSignIn',
+    args: [metadata, 'http://127.0.0.1:80', 'web'],
+  })
+})
+
 test('an Account result from an older Connection generation cannot commit', async t => {
   const harness = makePort()
   t.onTestFinished(() => harness.port.dispose())
