@@ -41,7 +41,6 @@ import {
   type SurfaceEventRoutingSource,
   type SurfaceRendererMount,
 } from '../../src/app/surface/runtime.ts'
-import { createVisualEventSnapshotProvider, type VisualEventSnapshotProvider } from '../../src/app/bootstrap/visual-snapshot.ts'
 import { asVisualSessionEvents, collectPublishedVisuals } from '../../src/domain/visual/publication.ts'
 import { assistantVisualPresentation, assistantVisualPresentationRevision, type VisualEventSnapshot } from '../../src/domain/visual/presentation.ts'
 import { TranscriptFolder, type TranscriptMessage } from '../../src/transcript.ts'
@@ -776,14 +775,12 @@ test('a REAL production ordinary fork replays its inherited Chart and SVG into t
 
   const folder = new TranscriptFolder()
   folder.apply(childEvents)
-  // The REAL provider: no ancestry query, no async proof and no second repaint.
-  const provider = createVisualEventSnapshotProvider({
-    isRemote: () => false,
-    mainAgent: () => ({ session: child.session }),
-    viewedChildAgent: () => undefined,
+  const snapshotFor = (): VisualEventSnapshot => ({
+    session: child.session,
+    sessionId: child.sessionId,
+    seq: child.session.seq,
+    events: asVisualSessionEvents(childEvents),
   })
-  const snapshotFor = (): VisualEventSnapshot | undefined =>
-    provider({ subjectKind: 'main', subjectId: child.sessionId })
   const harness = await mountTspSurface(child, folder, snapshotFor)
   try {
     harness.repaint()

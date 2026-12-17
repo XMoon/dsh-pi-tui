@@ -186,7 +186,10 @@ interface SessionQueryObservationLike {
   ): Promise<{
     readonly source: 'live' | 'prepared'
     readonly header: { readonly id: string }
-    readonly events: readonly { readonly type: string }[]
+    readonly cursor: number
+    readonly data: {
+      readEvents(fromSeq?: number, toSeqExclusive?: number): Promise<readonly { readonly type: string }[]>
+    }
     [Symbol.dispose](): void
   }>
 }
@@ -385,7 +388,12 @@ function presentVisualTool(ctx: Context, readers: AgentTurnBoundaryReaderLike) {
         if (observation.source !== 'live') {
           throw new Error('present_visual requires a live Session observation')
         }
-        events = asVisualSessionEvents(observation.events)
+        const cutLength = observation.cursor < 0 ? 0 : observation.cursor + 1
+        const rawEvents = cutLength === 0
+          ? []
+          : await observation.data.readEvents(0, cutLength)
+        exec.signal.throwIfAborted()
+        events = asVisualSessionEvents(rawEvents)
       } finally {
         observation[Symbol.dispose]()
       }
