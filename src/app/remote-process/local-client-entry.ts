@@ -453,6 +453,8 @@ const CLIENT_PACKAGE_NAME = '@xmoon76/dsh-pi-tui'
 /** The exact DSH runtime pin a candidate manifest declares (npm `devDependencies`). */
 const DSH_PIN_PACKAGE = '@deepseek-ai/dsh-agent'
 const INSTANCE_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu
+/** A restored handoff child is an ordinary running Client from this point on. */
+let startupHandoffRestoredInProcess = false
 /**
  * Environment that belongs to the OLD Client's qualification/fault-injection
  * surface only. A replacement Client must not inherit a second SIGUSR2 probe,
@@ -1489,6 +1491,7 @@ function observeQualificationSocket(
  * caller.
  */
 export async function runLocalClientEntry(options: LocalClientEntryOptions): Promise<void> {
+  startupHandoffRestoredInProcess = false
   // OSC 7577: capture and unconditionally delete both private fields in this
   // FIRST synchronous stage, before the scope/Host ensure or ANY spawn. A
   // malformed or untrusted pair only disables the sender; it never affects the
@@ -1537,6 +1540,8 @@ async function runLocalClientEntryBody(
     && canonicalFullSessionId(surfaceFacts.sessionId)
     ? surfaceFacts.sessionId
     : undefined
+  let handoffStartupPending = expectedHostInstanceId !== undefined
+  startupHandoffRestoredInProcess = false
   const hostModules = await loadOfficialClientHost(options.dshAnchor)
   const dshHome = hostModules.resolveDshHome()
   const invokedEntry = process.argv[1]
@@ -1863,14 +1868,16 @@ async function runLocalClientEntryBody(
         // The incident file records the real primary with every cleanup cause
         // collected by this ONE coordinator; the terminal classification stays
         // on the original failure so a typed scope code is never lost.
-        const recovery: ClientFatalReportContext = {
-          target: recoveryCaptureValue?.target ?? { kind: 'unknown' },
-          ...(automaticUnavailable === undefined ? {} : { automatic: automaticUnavailable }),
-          ...(strictHandoffSessionId === undefined ? {} : { strictTarget: true }),
-        }
+        const reportContext = startupHandoffReportContext({
+          pending: handoffStartupPending,
+          strictSessionId: strictHandoffSessionId,
+          handoffMode: surfaceFacts.handoffRestore,
+          capturedTarget: recoveryCaptureValue?.target,
+          automatic: automaticUnavailable,
+        })
         routeTerminalOutput(
           2,
-          `${reportStopClientFatal(failure, options.profile, phase, expectedHostInstanceId !== undefined, process.env, errors, recovery)}\n`,
+          `${reportStopClientFatal(failure, options.profile, phase, reportContext.isHandoff, process.env, errors, reportContext.recovery)}\n`,
           text => { process.stderr.write(text) },
         )
       }
@@ -2939,6 +2946,8 @@ async function runLocalClientEntryBody(
         sessionHistoryOpen: surfaceFacts.sessionId !== undefined,
         surfaceMounted: restored.surfaceMounted,
       })
+      handoffStartupPending = false
+      startupHandoffRestoredInProcess = true
     }
     emit({ m4a0: 'ready', ...traceStatus(handle.status) })
     compositionDone = true
@@ -3178,26 +3187,23 @@ async function runLocalClientEntryBody(
         : 'client-runtime'
       const captured = captureRecoveryOnce()
       const automaticContext: ClientAutomaticRecoveryUnavailable | undefined =
-        expectedHostInstanceId !== undefined
+        handoffStartupPending && expectedHostInstanceId !== undefined
           ? { kind: 'failed', detail: 'the replacement Client did not start; it is not retried automatically' }
           : failure instanceof LocalHostPublicationChangedError
             ? automaticUnavailableFor(failure) ?? { kind: 'unavailable', reason: 'automatic Client recovery could not be started' }
             : undefined
-      const recovery: ClientFatalReportContext = {
-        target: strictHandoffSessionId === undefined
-          ? captured?.target ?? { kind: 'unknown' }
-          : { kind: 'committed', sessionId: strictHandoffSessionId },
-        ...(strictHandoffSessionId === undefined ? {} : { strictTarget: true }),
-        ...(expectedHostInstanceId === undefined
-          ? {}
-          : { handoffMode: surfaceFacts.handoffRestore ?? 'same-host-transfer' }),
-        ...(automaticContext === undefined ? {} : { automatic: automaticContext }),
+      const reportContext = startupHandoffReportContext({
+        pending: handoffStartupPending,
+        strictSessionId: strictHandoffSessionId,
+        handoffMode: surfaceFacts.handoffRestore,
+        capturedTarget: captured?.target,
+        automatic: automaticContext,
         hostDiagnostics: isLocalScopeErrorValue(failure),
         hostRestartHint: false,
-      }
+      })
       routeTerminalOutput(
         2,
-        `${reportSurfaceClientFatal(failure, options.profile, phase, expectedHostInstanceId !== undefined, process.env, filePrimary, recovery)}\n`,
+        `${reportSurfaceClientFatal(failure, options.profile, phase, reportContext.isHandoff, process.env, filePrimary, reportContext.recovery)}\n`,
         text => { process.stderr.write(text) },
       )
     }
@@ -3326,6 +3332,45 @@ export interface ClientFatalReportContext {
   readonly hostDiagnostics?: boolean
   readonly hostRestartHint?: boolean
   readonly oldHostConfirmedStopped?: boolean
+}
+
+export interface StartupHandoffReportState {
+  readonly pending: boolean
+  readonly strictSessionId?: string
+  readonly handoffMode?: 'same-host-transfer' | 'host-replacement'
+  readonly capturedTarget?: ClientRecoveryTarget
+  readonly automatic?: ClientAutomaticRecoveryUnavailable
+  readonly hostDiagnostics?: boolean
+  readonly hostRestartHint?: boolean
+}
+
+/**
+ * Derive the ONE surface-fatal report context. Pre-commit handoff provenance
+ * applies only while the child is still restoring; after handoff-restored the
+ * same process reports an ordinary runtime fatal with its current Session.
+ */
+export function startupHandoffReportContext(
+  state: StartupHandoffReportState,
+): { readonly isHandoff: boolean; readonly recovery: ClientFatalReportContext } {
+  const strictSessionId = state.pending
+    && state.strictSessionId !== undefined
+    && canonicalFullSessionId(state.strictSessionId)
+    ? state.strictSessionId
+    : undefined
+  const target: ClientRecoveryTarget = strictSessionId !== undefined
+    ? { kind: 'committed', sessionId: strictSessionId }
+    : state.capturedTarget ?? { kind: 'unknown' }
+  return {
+    isHandoff: state.pending,
+    recovery: {
+      target,
+      ...(strictSessionId === undefined ? {} : { strictTarget: true }),
+      ...(state.pending && state.handoffMode !== undefined ? { handoffMode: state.handoffMode } : {}),
+      ...(state.automatic === undefined ? {} : { automatic: state.automatic }),
+      ...(state.hostDiagnostics === undefined ? {} : { hostDiagnostics: state.hostDiagnostics }),
+      ...(state.hostRestartHint === undefined ? {} : { hostRestartHint: state.hostRestartHint }),
+    },
+  }
 }
 
 /** Quote an official Profile name for a copy-pasteable shell command. */
@@ -3658,7 +3703,8 @@ if (import.meta.main) {
       // even when no Client Context or record sink exists.
       const handoff = process.env.SPLIT_PROCESS_CLIENT_EXPECTED_INSTANCE_ID
       const rawHandoffMode = process.env.SPLIT_PROCESS_CLIENT_HANDOFF_MODE
-      const confirmedHandoff = handoff !== undefined && INSTANCE_ID_PATTERN.test(handoff)
+      const handoffActive = handoff !== undefined && handoff !== '' && !startupHandoffRestoredInProcess
+      const confirmedHandoff = handoffActive && INSTANCE_ID_PATTERN.test(handoff)
         && (rawHandoffMode === undefined || rawHandoffMode === '' || rawHandoffMode === 'host-replacement')
       const exact = confirmedHandoff
         && process.env.SPLIT_PROCESS_CLIENT_SESSION !== undefined
@@ -3669,7 +3715,7 @@ if (import.meta.main) {
         error,
         process.env.SPLIT_PROCESS_PROFILE ?? 'pi-tui',
         'pre-entry',
-        handoff !== undefined && handoff !== '',
+        handoffActive,
         process.env,
         error,
         {
@@ -3678,7 +3724,7 @@ if (import.meta.main) {
           ...(confirmedHandoff && rawHandoffMode === 'host-replacement'
             ? { handoffMode: 'host-replacement' as const }
             : {}),
-          ...(handoff === undefined || handoff === ''
+          ...(!handoffActive
             ? {}
             : { automatic: { kind: 'failed' as const, detail: 'the replacement Client did not start; it is not retried automatically' } }),
           hostDiagnostics: isLocalScopeErrorValue(error),

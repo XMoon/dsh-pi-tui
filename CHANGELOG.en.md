@@ -16,7 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - **Per-occurrence Queue steering:** the Queue manager's Browse action bar now offers `Steer [S]` on PiTui and the equivalent native Steer action on TSP. It steers only the selected authoritative queued occurrence while the Session is running, moving the whole occurrence (including attachments) without changing its payload; idle, unavailable, unselected, non-queued or pending requests are refused with a clear notice or disabled reason.
-- **Automatic Client recovery after Host replacement:** on Linux and macOS, an idle safe PiTui Client whose Host stopped or was replaced waits boundedly for a compatible successor in the same Profile, then launches the installed Client to reopen the same committed Session or sessionless view. It never starts, stops or restarts a Host and does not replay interrupted work; when unavailable or timed out it prints manual resume guidance and the Session identity. Windows and the native TSP surface remain manual.
+- **Automatic Client recovery after Host replacement:** on Linux and macOS, after an explicit `daemon stop` or `daemon restart` withdraws or replaces the Host publication, an idle safe PiTui Client waits boundedly for a compatible successor in the same Profile, then launches the installed Client to reopen the same committed Session or sessionless view. It never starts, stops or restarts a Host and does not replay interrupted work; when unavailable or timed out it prints manual resume guidance and the Session identity. A Host crash that leaves the publication in place keeps existing unresponsive retry behavior; Windows and the native TSP surface remain manual.
 
 ## [0.6.0] - 2026-12-13
 

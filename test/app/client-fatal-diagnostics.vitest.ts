@@ -27,7 +27,11 @@ import {
   writeAllBytes,
   writeClientFatalDiagnostic,
 } from '../../src/app/remote-process/client-fatal-diagnostics.ts'
-import { reportSurfaceClientFatal } from '../../src/app/remote-process/local-client-entry.ts'
+import {
+  reportStopClientFatal,
+  reportSurfaceClientFatal,
+  startupHandoffReportContext,
+} from '../../src/app/remote-process/local-client-entry.ts'
 import { LocalHostPublicationChangedError, LocalScopeError } from '../../src/app/remote-process/local-scope.ts'
 import { testLifecycle, type TestLifecycle } from '../support/temp-lifecycle.ts'
 
@@ -343,6 +347,61 @@ test('unknown, sessionless and strict replacement targets produce distinct recov
   assert.ok(strict.includes(`  dsh --profile pi-tui --session ${sessionId}`))
   assert.doesNotMatch(strict, /Session restored|handoff-restored/u)
   assert.ok(strict.includes('did not finish restoring this Session'))
+})
+
+test('a restored handoff process reports its current Session as an ordinary runtime fatal', t => {
+  const { env } = fixture(t)
+  const strictSessionId = 'session-1234567890abcdef1234567890abcdef'
+  const currentSessionId = 'session-abcdef0123456789abcdef0123456789'
+  const before = startupHandoffReportContext({
+    pending: true,
+    strictSessionId,
+    handoffMode: 'host-replacement',
+    capturedTarget: { kind: 'committed', sessionId: currentSessionId },
+  })
+  assert.equal(before.isHandoff, true)
+  const preRestore = reportSurfaceClientFatal(
+    new LocalScopeError('LOCAL_FILE_UNSAFE', 'publication changed before restore'),
+    'pi-tui',
+    'client-assembly',
+    before.isHandoff,
+    env,
+    undefined,
+    before.recovery,
+  )
+  assert.match(preRestore, new RegExp(`^Recovery target: ${strictSessionId}$`, 'mu'))
+  assert.match(preRestore, /^Client handoff failed:/mu)
+  assert.ok(preRestore.includes('did not finish restoring this Session'))
+
+  const after = startupHandoffReportContext({
+    pending: false,
+    strictSessionId,
+    handoffMode: 'host-replacement',
+    capturedTarget: { kind: 'committed', sessionId: currentSessionId, title: 'Current Session' },
+    automatic: { kind: 'blocked', refusal: 'draft-text' },
+    hostDiagnostics: true,
+    hostRestartHint: false,
+  })
+  assert.equal(after.isHandoff, false)
+  const runtimeFatal = reportStopClientFatal(
+    new LocalScopeError('LOCAL_FILE_UNSAFE', 'publication changed after restore'),
+    'pi-tui',
+    'client-runtime',
+    after.isHandoff,
+    env,
+    [],
+    after.recovery,
+  )
+  assert.match(runtimeFatal, /^split client surface: local Host connection ended \(LOCAL_FILE_UNSAFE\)\.$/mu)
+  assert.match(runtimeFatal, new RegExp(`^Session: ${currentSessionId}$`, 'mu'))
+  assert.match(runtimeFatal, /^Session title: Current Session$/mu)
+  assert.doesNotMatch(runtimeFatal, /Recovery target:/u)
+  assert.doesNotMatch(runtimeFatal, /did not finish restoring this Session/u)
+  assert.doesNotMatch(runtimeFatal,
+    /Client handoff failed:|Host was not stopped or replaced|replacement Client did not start/u)
+  assert.ok(runtimeFatal.includes('Automatic recovery: unavailable — unsent draft text is present.'))
+  assert.ok(runtimeFatal.includes('Local unsent content is not restored by exiting.'))
+  assert.ok(runtimeFatal.includes(`  dsh --profile pi-tui --session ${currentSessionId}`))
 })
 
 test('dangerous Profile control characters omit all shell commands while retaining safe manual guidance', t => {
