@@ -22,7 +22,7 @@ import {
   type RemoteMcpManagerNamespace,
   type RemoteMcpWatchHandle,
 } from '../../../src/runtime/remote/mcp-server-remote.ts'
-import type { McpServerWatchEvent } from '../../../src/runtime/mcp-server-port.ts'
+import { detachMcpServerRoster, type McpServerWatchEvent } from '../../../src/runtime/mcp-server-port.ts'
 import type { RemoteConnectionGeneration, RemoteConnectionGenerationSource } from '../../../src/runtime/remote/session-reader-remote.ts'
 
 /** A controllable Connection generation store (the official shape). */
@@ -199,6 +199,68 @@ test('an unclassifiable wire frame is a read failure, never a partial roster', a
   t.onTestFinished(async () => { controller.abort(); await iterator.return?.() })
   fixture.watchHandle.push([{ name: 'alpha', configured: true, status: { state: 'connected' } }])
   assert.deepEqual(await nextEvent(iterator), { kind: 'invalidated', reason: 'watch-failed' })
+})
+
+test('a waiting-authorization server stays in the roster with its detached OAuth attempt', async t => {
+  const fixture = createFixture()
+  const controller = new AbortController()
+  t.onTestFinished(() => controller.abort())
+  const iterator = fixture.port.watch(controller.signal)[Symbol.asyncIterator]()
+  t.onTestFinished(async () => { controller.abort(); await iterator.return?.() })
+  const authorization = {
+    id: 'attempt-1',
+    phase: 'waiting-browser',
+    authorizationUrl: 'https://auth.example.com/authorize?client_id=abc',
+  }
+  fixture.watchHandle.push([
+    {
+      name: 'oauth',
+      configured: true,
+      status: { state: 'waiting-authorization', reason: 'missing', lastError: 'OAuth grant missing' },
+      authorization,
+    },
+    view('alpha'),
+  ])
+  const frame = await nextEvent(iterator, candidate => candidate.kind === 'current')
+  assert.ok(frame !== undefined && frame.kind === 'current')
+  assert.equal(frame.roster.servers.length, 2, 'one authorization wait never drops the whole roster')
+  assert.deepEqual(frame.roster.servers[0], {
+    name: 'oauth',
+    configured: true,
+    status: { state: 'waiting-authorization', reason: 'missing', lastError: 'OAuth grant missing' },
+    authorization,
+  })
+  assert.equal(frame.roster.servers[1]?.name, 'alpha')
+  assert.notEqual(frame.roster.servers[0]?.authorization, authorization, 'the attempt is detached from the wire value')
+  assert.equal(Object.isFrozen(frame.roster.servers[0]?.authorization), true)
+})
+
+test('every official authorization wait reason is accepted while malformed reasons and attempts are refused', () => {
+  for (const reason of ['missing', 'expired', 'binding', 'rejected', 'scope'] as const) {
+    const roster = detachMcpServerRoster([{
+      name: 'oauth',
+      configured: true,
+      status: { state: 'waiting-authorization', reason, lastError: 'grant unavailable' },
+    }])
+    assert.equal(roster?.[0]?.status.state, 'waiting-authorization')
+  }
+  const validStatus = { state: 'waiting-authorization', reason: 'missing', lastError: 'grant unavailable' }
+  for (const entry of [
+    { name: 'bad-reason', configured: true, status: { ...validStatus, reason: 'unknown' } },
+    { name: 'bad-phase', configured: true, status: validStatus, authorization: { id: 'a1', phase: 'pending' } },
+    { name: 'bad-url', configured: true, status: validStatus, authorization: { id: 'a1', phase: 'waiting-browser', authorizationUrl: 7 } },
+    { name: 'bad-error', configured: true, status: validStatus, authorization: { id: 'a1', phase: 'failed', lastError: null } },
+    { name: 'bad-id', configured: true, status: validStatus, authorization: { id: 3, phase: 'starting' } },
+  ]) {
+    assert.equal(detachMcpServerRoster([entry]), undefined, `${entry.name} refuses the whole roster`)
+  }
+  const failed = detachMcpServerRoster([{
+    name: 'failed',
+    configured: true,
+    status: validStatus,
+    authorization: { id: 'a1', phase: 'failed', lastError: 'token exchange failed' },
+  }])
+  assert.deepEqual(failed?.[0]?.authorization, { id: 'a1', phase: 'failed', lastError: 'token exchange failed' })
 })
 
 test('a missing generated namespace is unavailable for every operation', async t => {

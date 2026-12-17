@@ -986,7 +986,10 @@ test('a running update hides without cancelling; `u` reopens the one result afte
   harness.vt.sendInput('u')
   await harness.waitForFrame()
   assert.equal(harness.panel.currentView(), 'update')
-  assert.match(harness.view(), /Restart\s+no-hmr/)
+  assert.match(
+    harness.view().replace(/\s+/gu, ' '),
+    /Restart Profile applies plugin changes only on startup — restart DSH to apply/u,
+  )
   assert.match(harness.view(), /Observed installed version\s+1\.1\.0/)
   assert.equal(harness.updateCalls.length, 1)
 })

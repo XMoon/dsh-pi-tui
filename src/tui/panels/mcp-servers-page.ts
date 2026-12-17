@@ -2168,7 +2168,53 @@ export class McpServersPage implements EmbeddedSpecialistPage {
     if (status.state === 'reconnecting') {
       add(primary, 'Attempt/retry', `${String(status.attempt)}/${String(status.maxAttempts)} · next retry in ${String(Math.max(0, Math.ceil((status.nextRetryAtMs - Date.now()) / 1000)))}s`)
     }
-    const lastError = status.state === 'waiting-credentials' || status.state === 'reconnecting'
+    if (status.state === 'waiting-authorization') {
+      const reason = status.reason === 'missing'
+        ? 'No saved OAuth grant'
+        : status.reason === 'expired'
+          ? 'OAuth grant expired'
+          : status.reason === 'binding'
+            ? 'Server or OAuth client changed'
+            : status.reason === 'rejected'
+              ? 'OAuth token rejected'
+              : 'Additional OAuth scope required'
+      add(primary, 'Authorization', reason, color.warning)
+    }
+    if (row.authorization !== undefined) {
+      const authorization = row.authorization
+      if (authorization.phase === 'waiting-browser') {
+        add(primary, 'OAuth', 'Waiting for browser authorization', color.warning)
+        if (authorization.authorizationUrl !== undefined) {
+          add(primary, 'Auth URL', sanitizedPhysicalLine(authorization.authorizationUrl))
+        }
+      } else if (authorization.phase === 'failed') {
+        add(primary, 'OAuth', 'Authorization failed', color.error)
+        if (authorization.lastError !== undefined) {
+          add(primary, 'Error', sanitizedPhysicalLine(authorization.lastError), color.error)
+        }
+      } else {
+        const phaseText = authorization.phase === 'starting'
+          ? 'Starting'
+          : authorization.phase === 'exchanging'
+            ? 'Exchanging'
+            : authorization.phase === 'committing'
+              ? 'Committing'
+              : authorization.phase === 'authorized'
+                ? 'Authorized'
+                : 'Cancelled'
+        add(
+          primary,
+          'OAuth',
+          phaseText,
+          authorization.phase === 'starting' || authorization.phase === 'exchanging' || authorization.phase === 'committing'
+            ? color.warning
+            : color.textDim,
+        )
+      }
+    }
+    const lastError = status.state === 'waiting-credentials'
+      || status.state === 'waiting-authorization'
+      || status.state === 'reconnecting'
       ? status.lastError
       : status.state === 'failed' && status.reason !== 'cleanup'
         ? status.lastError

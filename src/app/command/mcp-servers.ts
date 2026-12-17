@@ -36,6 +36,7 @@ import type {
   McpServerSourcesConfig,
 } from '../../runtime/config-port.ts'
 import type {
+  McpServerAuthorizationView,
   McpServerGeneration,
   McpServerPort,
   McpServerProbeValue,
@@ -69,6 +70,8 @@ export interface McpServersRow {
    *  retained cleanup record (`false`) is diagnostic only and NOT operable. */
   readonly configured: boolean
   readonly status: McpManagedServerStatus
+  /** The latest explicit OAuth authorization attempt, when the Host reports one. */
+  readonly authorization?: McpServerAuthorizationView
   /** The config-source verdict; `Unknown` when the evidence is not current. */
   readonly source: McpServerSourceLabel
 }
@@ -510,6 +513,7 @@ export class McpServersController {
         entryToken: this.entryTokens.get(name),
         configured: view.configured,
         status: view.status,
+        ...view.authorization === undefined ? {} : { authorization: view.authorization },
         source: this.sourceOf(view),
       }
     })

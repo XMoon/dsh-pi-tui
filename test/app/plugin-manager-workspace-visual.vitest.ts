@@ -648,6 +648,19 @@ async function enterUpdate(harness: WorkspaceHarness): Promise<void> {
   assert.equal(harness.panel.currentView(), 'update')
 }
 
+async function completeUpdate(harness: WorkspaceHarness): Promise<void> {
+  await enterUpdate(harness)
+  harness.vt.sendInput('\r')
+  await harness.waitForFrame()
+  assert.equal(harness.controller.updateView()?.phase, 'confirm')
+  harness.vt.sendInput('\x1b[A') // Cancel -> Confirm update
+  await harness.waitForFrame()
+  harness.vt.sendInput('\r')
+  await harness.waitForFrame()
+  await vi.waitFor(() => assert.equal(harness.controller.updateView()?.phase, 'done'))
+  await harness.waitForFrame()
+}
+
 test('the Update page keeps the Settings skeleton, ONE cursor, a pinned bar and masked facts at every size', async () => {
   for (const [columns, rows] of UPDATE_SIZES) {
     const harness = await open({
@@ -737,6 +750,95 @@ test('a short confirmation frame withholds the dangerous primary until the whole
   assert.ok(flatTall.includes('This is a prerelease version'), 'the prerelease risk is explicit')
   assert.ok(flatTall.includes('Plugins may stop during the update.'), 'the standard consequence is explicit')
   assert.ok(flatTall.includes('a restart may be required.'), 'the whole warning is visible')
+})
+
+test('the completed Update result explains restart guidance and every package failure fact', async () => {
+  const logPath = '/tmp/dsh-profile/logs/pnpm-update-123.log'
+  const harness = await open({
+    columns: 200,
+    rows: 50,
+    bundles: updatableBundles(),
+    plugins: [],
+    versionsImpl: async () => updateVersions(),
+    updateImpl: async () => ({
+      from: '1.0.0',
+      to: '1.1.0',
+      step: 'install',
+      result: {
+        changed: true,
+        application: 'restart-required',
+        stage: 'install',
+        target: 'updatable@1.1.0',
+        bundle: 'updatable',
+        version: '1.1.0',
+        restartReason: 'host-module',
+        packageResult: {
+          exitCode: 1,
+          output: 'pnpm failed',
+          truncated: true,
+          logPath,
+          kind: 'network',
+          timedOut: true,
+          unmet: 'unexpected-package',
+          incompatible: [{
+            name: 'dep',
+            version: '1.0.0',
+            runtimeVersion: '0.3.0-rc.3',
+            requirements: { 'engines.dsh': '>=9' },
+          }],
+        },
+      },
+    }),
+  })
+  await completeUpdate(harness)
+  const view = harness.view()
+  assert.match(view, /Restart\s+Changed a module already loaded by the Host — restart DSH to apply/u)
+  assert.match(view, /Package failure\s+network/u)
+  assert.match(view, /Timeout\s+Package command timed out/u)
+  assert.match(view, /Unmet\s+unexpected-package/u)
+  assert.match(view, /Incompatible\s+dep@1\.0\.0 rejects DSH 0\.3\.0-rc\.3/u)
+  assert.match(view, /Full log\s+\/tmp\/dsh-profile\/logs\/pnpm-update-123\.log/u)
+  for (const line of harness.viewport()) assert.ok(visibleWidth(line) <= 200)
+  for (const theme of ['light', 'dark'] as const) {
+    harness.app.applyTheme(theme)
+    await harness.waitForFrame()
+    const themed = harness.view()
+    assert.match(themed, /Restart\s+Changed a module already loaded by the Host — restart DSH to apply/u)
+    assert.match(themed, /Package failure\s+network/u)
+    for (const line of harness.viewport()) assert.ok(visibleWidth(line) <= 200)
+  }
+  for (const [columns, rows] of [[120, 40], [80, 24], [44, 20]] as const) {
+    harness.vt.resize(columns, rows)
+    await harness.waitForFrame()
+    for (const line of harness.viewport()) {
+      assert.ok(visibleWidth(line) <= columns, `${columns}x${rows} line exceeds the frame: ${plain([line])}`)
+    }
+  }
+})
+
+test('a restart-required Update result without a Host reason still shows restart guidance', async () => {
+  const harness = await open({
+    columns: 120,
+    rows: 40,
+    bundles: updatableBundles(),
+    plugins: [],
+    versionsImpl: async () => updateVersions(),
+    updateImpl: async () => ({
+      from: '1.0.0',
+      to: '1.1.0',
+      step: 'install',
+      result: {
+        changed: true,
+        application: 'restart-required',
+        stage: 'install',
+        target: 'updatable@1.1.0',
+        bundle: 'updatable',
+        version: '1.1.0',
+      },
+    }),
+  })
+  await completeUpdate(harness)
+  assert.match(harness.view(), /Restart\s+Restart DSH to apply/u)
 })
 
 test('the SAME Detail paints Host installed/selected and CURRENT Client status separately (PR-4)', async () => {

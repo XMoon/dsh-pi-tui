@@ -78,6 +78,11 @@ const TOOL_VARIANTS: Record<string, ToolVariant> = {
   cordis_run: 'others',
   cordis_stop: 'others',
   cordis_undefine: 'others',
+  job_output: 'read',
+  job_list: 'read',
+  job_kill: 'others',
+  list_subagent_models: 'read',
+  cordis_inspect: 'read',
 }
 
 /** Tool-owned titles that refine a generic row variant without replacing it. */
@@ -153,6 +158,11 @@ const TUI_TOOL_TITLES: Record<string, string> = {
   document_convert: 'Convert document',
   document_recalculate: 'Recalculate document',
   session_send_message: 'Send session message',
+  job_output: 'Job output',
+  job_list: 'List jobs',
+  job_kill: 'Stop job',
+  list_subagent_models: 'List subagent models',
+  cordis_inspect: 'Inspect',
 }
 
 /** The goal tool family (all three share the `{"goal":…}` result shape). */
@@ -1226,6 +1236,37 @@ function summarizeToolArgs(name: string, argsRaw: string, cwd?: string): string 
       return `${timeoutMs} ms`
     }
     return ''
+  }
+  if (
+    name === 'job_output'
+    || name === 'job_list'
+    || name === 'job_kill'
+    || name === 'list_subagent_models'
+    || name === 'cordis_inspect'
+  ) {
+    // These tools read only their documented identity fields; an empty or
+    // structured argument object must never leak raw JSON into the header.
+    const parsedArgs = parseArgs(argsRaw)
+    if (typeof parsedArgs !== 'object' || parsedArgs === null || Array.isArray(parsedArgs)) return ''
+    const args = parsedArgs as Record<string, unknown>
+    if (name === 'job_list') return ''
+    if (name === 'job_output' || name === 'job_kill') {
+      const jobId = nonBlankString(args.job_id)
+      return jobId === undefined ? '' : firstLine(jobId)
+    }
+    if (name === 'list_subagent_models') {
+      return [nonBlankString(args.provider), nonBlankString(args.model)]
+        .filter((part): part is string => part !== undefined)
+        .map(firstLine)
+        .join(' · ')
+    }
+    const query = args.query
+    if (typeof query !== 'object' || query === null || Array.isArray(query)) return ''
+    const record = query as Record<string, unknown>
+    return [nonBlankString(record.platform), nonBlankString(record.provider), nonBlankString(record.method)]
+      .filter((part): part is string => part !== undefined)
+      .map(firstLine)
+      .join(' · ')
   }
   if (SCHEDULE_TOOL_NAMES.has(name)) {
     // The fixed Schedule fallback reads ONLY the documented identity field:

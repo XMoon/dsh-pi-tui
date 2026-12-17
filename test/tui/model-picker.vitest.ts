@@ -16,10 +16,11 @@ import { visibleWidth } from '@xmoon76/pi-tui'
 import { TuiApp } from '../../src/tui-app.ts'
 import {
   ModelPicker,
+  projectModelDirectory,
   type ModelApplyOutcome,
   type ModelPickerCurrent,
 } from '../../src/tui/pickers/model-picker.ts'
-import type { ModelDirectoryDto, ModelDirectoryModelDto, ModelSelectionDto } from '../../src/runtime/catalog-port.ts'
+import type { ModelDirectoryBadgeDto, ModelDirectoryDto, ModelDirectoryModelDto, ModelSelectionDto } from '../../src/runtime/catalog-port.ts'
 import type { TeamModeSnapshot, TeamModeWriteOutcome } from '../../src/runtime/team-mode-port.ts'
 import type {
   ModelPickerTeamAdmission,
@@ -92,6 +93,7 @@ interface EffortShape {
 function model(id: string, overrides: {
   name?: string
   description?: string
+  badge?: ModelDirectoryBadgeDto
   efforts?: readonly EffortShape[]
   defaultEffort?: string
 } = {}): ModelDirectoryModelDto {
@@ -99,6 +101,7 @@ function model(id: string, overrides: {
     id,
     name: overrides.name ?? id,
     ...(overrides.description === undefined ? {} : { description: overrides.description }),
+    ...(overrides.badge === undefined ? {} : { badge: overrides.badge }),
     ...(overrides.efforts === undefined ? {} : {
       reasoning: {
         efforts: overrides.efforts.map(effort => ({ ...effort })),
@@ -1491,6 +1494,85 @@ test('a current model that is also the default shows [current] [default] and its
   h.app.stop()
 })
 
+test('a provider model badge renders without brackets and keeps the model identity at 80 and 44 columns', async () => {
+  const badge: ModelDirectoryBadgeDto = { text: 'New', tone: 'info' }
+  const directory = makeDirectory({
+    groups: [{ id: 'p1', name: 'P1', models: [model('deepseek-reasoner', { name: 'DeepSeek Reasoner', badge })] }],
+    default: { provider: 'p1', model: 'deepseek-reasoner' },
+  })
+  const projection = projectModelDirectory(directory, { provider: 'p1', model: 'deepseek-reasoner' }, false)
+  assert.deepEqual(projection.models[0]?.badge, badge)
+
+  for (const [columns, rows] of [[200, 50], [120, 40], [80, 24], [44, 20]] as const) {
+    const h = await openPicker({ columns, rows, directory, current: { provider: 'p1', model: 'deepseek-reasoner' } })
+    for (const theme of ['dark', 'light'] as const) {
+      h.app.applyTheme(theme)
+      await h.vt.waitForRender()
+      const view = viewOf(h.vt)
+      const lines = linesOf(h.vt)
+      const identity = lines.find(line => line.includes('DeepSeek Reasoner'))
+      assert.ok(identity?.includes('DeepSeek Reasoner'), `the model identity stays intact at ${columns}x${rows} ${theme}:\n${view}`)
+      assert.ok(lines.some(line => line.includes('[default] · New')), `the provider badge is visible at ${columns}x${rows} ${theme}:\n${view}`)
+      assert.ok(!view.includes('[New]'), `the provider badge never wears brackets at ${columns}x${rows} ${theme}:\n${view}`)
+      if (columns >= 80) {
+        assert.ok(identity?.includes('[current] [default] · New'), `wide badge row at ${columns}x${rows} ${theme}:\n${view}`)
+      } else {
+        assert.ok(!identity?.includes('New'), `the badge wraps instead of squeezing the identity at ${columns}x${rows} ${theme}:\n${view}`)
+      }
+      for (const line of lines) assert.ok(visibleWidth(line) <= columns)
+    }
+    h.app.applyTheme('dark')
+    h.app.dispose()
+  }
+})
+
+test('provider model badges use the semantic tone ink', async () => {
+  const directory = makeDirectory({
+    groups: [{
+      id: 'p1',
+      name: 'P1',
+      models: [
+        model('m-neutral', { name: 'Neutral', badge: { text: 'Plain', tone: 'neutral' } }),
+        model('m-info', { name: 'Info', badge: { text: 'New', tone: 'info' } }),
+        model('m-success', { name: 'Success', badge: { text: 'Benefit', tone: 'success' } }),
+        model('m-warning', { name: 'Warning', badge: { text: 'Attention', tone: 'warning' } }),
+      ],
+    }],
+    default: { provider: 'p1', model: 'm-neutral' },
+  })
+  const h = await openPicker({ columns: 100, rows: 30, directory, current: { provider: 'p1', model: 'm-neutral' } })
+  const tones = [
+    ['Plain', currentPalette.textDim],
+    ['New', currentPalette.primary],
+    ['Benefit', currentPalette.success],
+    ['Attention', currentPalette.warning],
+  ] as const
+  for (const [text, expected] of tones) {
+    const row = rowOf(h.vt, text)
+    const col = cellIndexOf(h.vt, row, text)
+    assert.equal(h.vt.getCellFgRgb(row, col), hexToRgb(expected), `${text} uses its semantic tone ink`)
+  }
+  h.app.stop()
+})
+
+test('a control-only provider badge is dropped without leaving a dangling separator', async () => {
+  for (const text of ['\x1b[31m', '\x1b[31m \x1b[0m']) {
+    const directory = makeDirectory({
+      groups: [{
+        id: 'p1',
+        name: 'P1',
+        models: [model('sol', { name: 'Sol', badge: { text, tone: 'info' } })],
+      }],
+      default: { provider: 'p1', model: 'sol' },
+    })
+    const h = await openPicker({ directory, current: { provider: 'p1', model: 'sol' } })
+    const row = rowLine(h.vt, 'Sol')
+    assert.ok(row?.includes('[current] [default]'), `the state chips remain for ${JSON.stringify(text)}:\n${viewOf(h.vt)}`)
+    assert.ok(!row?.includes('·'), `a blank sanitized badge must not leave a separator for ${JSON.stringify(text)}:\n${viewOf(h.vt)}`)
+    h.app.dispose()
+  }
+})
+
 test('a click on a failure diagnostic detail row is inert', async () => {
   const directory = makeDirectory({
     groups: [{ id: 'p1', name: 'P1', models: [model('m1', { name: 'Sol' })] }],
@@ -2445,7 +2527,12 @@ test('hostile catalog metadata never reaches the terminal raw', async () => {
     groups: [{
       id: 'p1',
       name: hostile,
-      models: [model('m1', { name: hostile, efforts: [{ id: 'low', name: hostile }], defaultEffort: 'low' })],
+      models: [model('m1', {
+        name: hostile,
+        badge: { text: hostile, tone: 'info' },
+        efforts: [{ id: 'low', name: hostile }],
+        defaultEffort: 'low',
+      })],
     }],
     failures: [{ id: 'p2', name: hostile, message: hostile }],
     default: { provider: 'p1', model: 'm1' },

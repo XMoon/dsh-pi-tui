@@ -19,6 +19,7 @@ import {
   type RemoteModelRemotes,
   type RemoteModelsRemotes,
   type RemoteModelSessionsSource,
+  type RemoteModelDirectoryValue,
 } from '../../../src/runtime/remote/model-remote.ts'
 import type {
   PiTuiDefaultModelNamespace,
@@ -56,7 +57,7 @@ interface ModelHarness {
     readonly sessions: RemoteModelSessionsSource
     readonly generation: GenerationHarness['source']
   }
-  setCatalogResult(result: { ok: true; value: typeof DIRECTORY } | { ok: false; error: unknown }): void
+  setCatalogResult(result: { ok: true; value: RemoteModelDirectoryValue } | { ok: false; error: unknown }): void
   setSelectionResult(result: { ok: true; value: { selected: { provider: string; model: string; reasoningEffort?: string } } } | { ok: false; error: unknown }): void
   setProjection(value: unknown): void
   setBinding(sessionId: string, present: boolean): void
@@ -70,7 +71,7 @@ interface ModelHarness {
   queueSelectionResults(...results: Array<{ ok: true; value: { selected: { provider: string; model: string; reasoningEffort?: string } } } | { ok: false; error: unknown }>): void
   setCatalogHook(hook: () => void | Promise<void>): void
   /** Queue distinct per-call catalog results (consumed in order). */
-  queueCatalogResults(...results: Array<{ ok: true; value: typeof DIRECTORY } | { ok: false; error: unknown }>): void
+  queueCatalogResults(...results: Array<{ ok: true; value: RemoteModelDirectoryValue } | { ok: false; error: unknown }>): void
   /** Model a same-id release + re-retain: the next borrow yields a NEW binding
    * generation on the SAME connection. */
   replaceBinding(sessionId: string): void
@@ -100,7 +101,7 @@ function observeDirectory(catalog: RemoteModelCatalog, listener: () => void = ()
 
 function modelHarness(): ModelHarness {
   const calls = { catalog: 0, selections: [] as unknown[], bindings: [] as string[] }
-  let catalogResult: { ok: true; value: typeof DIRECTORY } | { ok: false; error: unknown } = { ok: true, value: DIRECTORY }
+  let catalogResult: { ok: true; value: RemoteModelDirectoryValue } | { ok: false; error: unknown } = { ok: true, value: DIRECTORY }
   let selectionResult: { ok: true; value: { selected: { provider: string; model: string; reasoningEffort?: string } } } | { ok: false; error: unknown } = {
     ok: true,
     value: { selected: { provider: 'p', model: 'm1' } },
@@ -110,7 +111,7 @@ function modelHarness(): ModelHarness {
   let selectionGate: (() => Promise<void>) | undefined
   let selectionThrow: unknown
   let catalogHook: (() => void | Promise<void>) | undefined
-  const catalogQueue: Array<{ ok: true; value: typeof DIRECTORY } | { ok: false; error: unknown }> = []
+  const catalogQueue: Array<{ ok: true; value: RemoteModelDirectoryValue } | { ok: false; error: unknown }> = []
   const selectionQueue: Array<{ ok: true; value: { selected: { provider: string; model: string; reasoningEffort?: string } } } | { ok: false; error: unknown }> = []
   const bound = new Set<string>(['session-a'])
   const session: RemoteModelRemotes = {
@@ -235,6 +236,39 @@ test('loadDirectory maps the official models.catalog value', async () => {
   const directory = await harness.catalog.loadDirectory()
   assert.deepEqual(directory, DIRECTORY)
   assert.deepEqual(harness.catalog.defaultSelection(), { provider: 'p', model: 'm-default' })
+})
+
+test('loadDirectory normalizes string and localized model badges and drops invalid ones', async () => {
+  const harness = modelHarness()
+  harness.setCatalogResult({
+    ok: true,
+    value: {
+      ...DIRECTORY,
+      groups: [{
+        id: 'p',
+        name: 'Provider P',
+        models: [
+          { id: 'm1', name: 'M1', badge: { text: '  New  ', tone: 'info' } },
+          { id: 'm2', name: 'M2', badge: { text: { en: '  Beta  ', fr: 'Bêta' }, tone: 'warning' } },
+          { id: 'm3', name: 'M3', badge: { text: { en: '', fr: 'Bêta' }, tone: 'success' } },
+          { id: 'm4', name: 'M4', badge: { text: '   ', tone: 'neutral' } },
+          { id: 'm5', name: 'M5', badge: { text: 'Plain', tone: 'danger' } },
+          { id: 'm6', name: 'M6', badge: 'not-an-object' },
+          { id: 'm7', name: 'M7' },
+        ],
+      }],
+    },
+  })
+  const directory = await harness.catalog.loadDirectory()
+  assert.deepEqual(directory.groups[0]?.models.map(model => model.badge), [
+    { text: 'New', tone: 'info' },
+    { text: 'Beta', tone: 'warning' },
+    { text: 'Bêta', tone: 'success' },
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+  ])
 })
 
 test('loadDirectory fails closed on a refused Host catalog read', async () => {

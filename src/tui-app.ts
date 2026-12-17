@@ -24816,13 +24816,13 @@ export class TuiApp {
       const modelLine = subagentModelDisplay(message.name, message.args)
       if (modelLine !== undefined) card.addChild(new Text(color.textDim(sanitizeDisplayText(modelLine)), 0, 0))
       if (isPatchEdit && editDiffs !== undefined && editDiffs.length > 0) {
-        this.renderDiffBody(card, editDiffs, explicitlyExpanded, message.name, patchLocationsCount, patchStopped)
+        this.renderDiffBody(card, editDiffs, explicitlyExpanded, message.name, patchLocationsCount)
         return
       }
       const callView = isPatchEdit ? undefined : this.present?.call(message.name, message.args)
       if (callView !== undefined) {
         if (!isPatchEdit && callView.card === 'diff' && callView.diffs.length > 0) {
-          this.renderDiffBody(card, callView.diffs, explicitlyExpanded, message.name, patchLocationsCount, patchStopped)
+          this.renderDiffBody(card, callView.diffs, explicitlyExpanded, message.name, patchLocationsCount)
           return
         }
         // A terminal call (bash/pwsh) shows its command row right away (the
@@ -25007,7 +25007,7 @@ export class TuiApp {
           return
         }
         case 'diff': {
-          this.renderDiffBody(card, resultView.diffs, explicitlyExpanded, message.name, patchLocationsCount, patchStopped)
+          this.renderDiffBody(card, resultView.diffs, explicitlyExpanded, message.name, patchLocationsCount)
           return
         }
         case 'web': {
@@ -25093,13 +25093,13 @@ export class TuiApp {
     // text (kimi parity).
     if (resultView === undefined || ignoreEditErrorResult) {
       if (isPatchEdit && editDiffs !== undefined && editDiffs.length > 0) {
-        this.renderDiffBody(card, editDiffs, explicitlyExpanded, message.name, patchLocationsCount, patchStopped)
+        this.renderDiffBody(card, editDiffs, explicitlyExpanded, message.name, patchLocationsCount)
         return
       }
       if (!isPatchEdit) {
         const callView = this.present?.call(message.name, message.args)
         if (callView !== undefined && callView.card === 'diff' && callView.diffs.length > 0) {
-          this.renderDiffBody(card, callView.diffs, explicitlyExpanded, message.name, patchLocationsCount, patchStopped)
+          this.renderDiffBody(card, callView.diffs, explicitlyExpanded, message.name, patchLocationsCount)
           return
         }
       }
@@ -25328,7 +25328,6 @@ export class TuiApp {
    * @param explicitlyExpanded - explicit expansion disables the cap.
    * @param toolName - selects Edit's outer-card header ownership.
    * @param patchLocationsCount - distinct touched paths of an apply_patch call.
-   * @param patchStopped - whether the apply_patch result is partially applied.
    */
   private renderDiffBody(
     card: Container,
@@ -25336,7 +25335,6 @@ export class TuiApp {
     explicitlyExpanded: boolean,
     toolName: string,
     patchLocationsCount = 0,
-    patchStopped = false,
   ): void {
     for (const row of renderDiffViewRows(diffs, this.workspaceRoot, {
       maxLines: explicitlyExpanded ? undefined : DIFF_PREVIEW_LINES,

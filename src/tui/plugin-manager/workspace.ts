@@ -66,6 +66,7 @@ import {
   incompatibleText,
   isSelectableUpdateVersion,
   maskedSource,
+  restartReasonText,
   rowToggleEntryId,
   rowToggleValue,
   updateVersionBlocker,
@@ -3095,7 +3096,10 @@ export class PluginManagerWorkspacePanel implements Component, Focusable {
           lines.push(color.textDim(`installed version ${sanitizedPhysicalLine(outcome!.version)}`))
         }
         if (outcome!.application === 'restart-required') {
-          lines.push(color.warning('Restart required — the change is not active until DSH restarts.'))
+          const warning = outcome!.restartReason === undefined
+            ? 'Restart required — the change is not active until DSH restarts.'
+            : `Restart required — ${restartReasonText(outcome!.restartReason)}. Restart DSH to apply.`
+          lines.push(color.warning(truncateToWidth(sanitizedPhysicalLine(warning), width, '…')))
         } else if (outcome!.application === 'overridden') {
           lines.push(color.warning('Overridden — a higher-priority composition still wins.'))
         }
@@ -3123,6 +3127,14 @@ export class PluginManagerWorkspacePanel implements Component, Focusable {
           if (outcome!.packageResult?.truncated === true) {
             lines.push(color.textMuted('(Host truncated the package output)'))
           }
+        }
+        if (outcome!.packageResult?.logPath !== undefined
+          && (outcome!.packageResult.truncated === true || outcome!.application === 'failed')) {
+          lines.push(color.textDim(truncateToWidth(
+            `Full log: ${sanitizedPhysicalLine(outcome!.packageResult.logPath)}`,
+            width,
+            '…',
+          )))
         }
       }
       if (install.message !== undefined && sanitizedPhysicalLine(install.message) !== summary) {
@@ -4319,7 +4331,21 @@ function updateChangeFacts(change: PluginChangeFact, width: number): string[] {
   ))
   lines.push(...factLines('Stage', change.stage, 'dim', width))
   if (change.version !== undefined) lines.push(...factLines('Version', change.version, 'dim', width))
-  if (change.restartReason !== undefined) lines.push(...factLines('Restart', change.restartReason, 'warning', width))
+  if (change.restartReason !== undefined) {
+    lines.push(...factLines('Restart', `${restartReasonText(change.restartReason)} — restart DSH to apply`, 'warning', width))
+  } else if (change.application === 'restart-required') {
+    lines.push(...factLines('Restart', 'Restart DSH to apply', 'warning', width))
+  }
+  if (change.packageResult !== undefined) {
+    const result = change.packageResult
+    if (result.kind !== undefined) lines.push(...factLines('Package failure', result.kind, 'error', width))
+    if (result.timedOut === true) lines.push(...factLines('Timeout', 'Package command timed out', 'error', width))
+    if (result.unmet !== undefined) lines.push(...factLines('Unmet', result.unmet, 'error', width))
+    for (const entry of result.incompatible ?? []) {
+      lines.push(...factLines('Incompatible', incompatibleText(entry), 'error', width))
+    }
+    if (result.logPath !== undefined) lines.push(...factLines('Full log', result.logPath, 'dim', width))
+  }
   if (change.error !== undefined) lines.push(...factLines('Error', errorText(change.error), 'error', width))
   if (change.pendingBuilds !== undefined && change.pendingBuilds.length > 0) {
     lines.push(...factLines('Pending builds', change.pendingBuilds.join(', '), 'warning', width))
