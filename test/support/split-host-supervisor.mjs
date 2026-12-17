@@ -596,6 +596,26 @@ function applyCuaOperatorProfile(installation, inputs) {
   chmodSync(credentialsPath, 0o600)
 }
 
+/**
+ * Ordinary Split scenes run in parallel workers, so they must not share the
+ * product's preferred loopback port. Explicitly select an OS-assigned port in
+ * the disposable Profile; the dedicated default-port qualification opts into
+ * `auto` instead.
+ */
+function applyTestHostPortPreference(profileDir, port) {
+  const patchPath = join(profileDir, 'cordis.patch.yml')
+  const stock = existsSync(patchPath) ? readFileSync(patchPath, 'utf8') : ''
+  const document = stock.split('\n').filter(line => line.trim() !== '[]').join('\n').replace(/\s*$/u, '')
+  const row = [
+    '- id: pi-tui-web-preferences',
+    '  config:',
+    `    port: ${String(port)}`,
+    '',
+  ].join('\n')
+  writeFileSync(patchPath, `${document}${document === '' ? '' : '\n'}${row}`, { mode: 0o600 })
+  chmodSync(patchPath, 0o600)
+}
+
 /** Remove credential-looking substrings from diagnostic text. */
 function redactText(text) {
   return String(text)
@@ -4422,6 +4442,11 @@ async function handleBootstrapProcess(message) {
   }
   processCuaSceneMode = message.cua === true
   const cuaInputs = processCuaSceneMode ? readCuaOperatorInputs() : undefined
+  const portPolicy = message.portPolicy ?? 'auto'
+  if (portPolicy !== 'auto'
+    && (!Number.isInteger(portPolicy) || portPolicy < 0 || portPolicy > 65535)) {
+    throw new Error('INPUT_UNQUALIFIED: BOOTSTRAP_PROCESS portPolicy must be auto or an integer in 0..65535')
+  }
   nativeProcessWorkloadMode = message.workload
   processBrowserIntent = message.browser === true
   if (processBrowserIntent) {
@@ -4573,6 +4598,7 @@ async function handleBootstrapProcess(message) {
     if (independentDaemonSceneMode === 'held-work') {
       independentDaemonFixtureFacts = prepareIndependentDaemonHeldWork(root, installation)
     }
+    if (portPolicy !== 'auto') applyTestHostPortPreference(installation.profileDir, portPolicy)
     installInProgress = false
     writeReceipt({
       phase: 'INSTALL_COMPLETE',

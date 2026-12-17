@@ -109,6 +109,19 @@ test('Split native results require real selected success and reject unapproved f
   assert.throws(() => requireSplitResults(result([passed, control], 'other.vitest.ts'), full), /Unqualified Split case/u)
   assert.throws(() => requireSplitResults(result([passed, control]), { ...full, platform: 'darwin' }), /Unqualified Split case/u)
   assert.throws(() => requireSplitResults(result([control]), full), /No actual Split test passed/u)
+  // The optional lane intentionally skips its shared-port default qualification.
+  const optionalProject = 'split-process-optional'
+  const optionalFile = 'test/integration/split-process/optional/independent-daemon-control.vitest.ts'
+  const optionalDefaultPort = ['default Host port prefers 3081, falls back while a real blocker holds it, and retries after release', 'skipped']
+  assert.doesNotThrow(() => requireSplitResults(result([passed, optionalDefaultPort], optionalFile), {
+    project: optionalProject, platform: 'linux',
+  }))
+  assert.throws(() => requireSplitResults(result([passed, optionalDefaultPort], optionalFile), {
+    project: optionalProject, platform: 'darwin',
+  }), /Unqualified Split case/u)
+  assert.throws(() => requireSplitResults(result([passed, optionalDefaultPort], 'other.vitest.ts'), {
+    project: optionalProject, platform: 'linux',
+  }), /Unqualified Split case/u)
   // A whole manual file is not a full Release run.
   assert.doesNotThrow(() => requireSplitResults(result([passed, control]), { project, file }))
   assert.doesNotThrow(() => requireSplitResults(result([passed, control]), { project, file, titles: [passed[0]] }))
