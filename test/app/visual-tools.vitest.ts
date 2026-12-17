@@ -519,7 +519,14 @@ function mountWithControlledObservation(boundaryState: {
       const resolve = resolvePending
       assert.ok(resolve !== undefined, 'the tool body must request an observation before it can be released')
       resolvePending = undefined
-      resolve({ source, header: { id: sessionId }, events })
+      resolve({
+        source,
+        header: { id: sessionId },
+        cursor: events.length - 1,
+        data: {
+          readEvents: async (from = 0, to = events.length) => events.slice(from, to),
+        },
+      })
     },
     leaseDisposed: () => disposed,
     observed: () => requested,

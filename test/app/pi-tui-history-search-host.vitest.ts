@@ -1579,7 +1579,10 @@ function mutableDeps(
       return {
         header: candidate.header,
         inheritedEventCount: candidate.inheritedEventCount ?? 0,
-        events: candidate.events,
+        cursor: candidate.events.length - 1,
+        data: {
+          readEvents: async (from = 0, to = candidate.events.length) => candidate.events.slice(from, to),
+        },
         [Symbol.dispose]() {},
       }
     },
@@ -3126,10 +3129,16 @@ test('an invalidated zero-event live candidate commits no empty row and the coal
   query.observeSession = async (id, options) => {
     observeCalls += 1
     const observation = await realObserve.call(query, id, options)
+    const cutLength = observation.cursor < 0 ? 0 : observation.cursor + 1
+    const events = cutLength === 0 ? [] : await observation.data.readEvents(0, cutLength)
     const snapshot = {
       header: observation.header,
       inheritedEventCount: observation.inheritedEventCount,
-      events: [...observation.events],
+      cursor: observation.cursor,
+      events,
+      data: {
+        readEvents: async (from = 0, to = events.length) => events.slice(from, to),
+      },
       [Symbol.dispose]: () => observation[Symbol.dispose](),
     }
     if (observeCalls === 1) {

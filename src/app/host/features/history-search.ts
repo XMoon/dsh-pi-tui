@@ -161,7 +161,10 @@ export interface HistorySearchReadHandleLike {
 export interface HistorySearchObservationLike {
   readonly header: HistorySearchSessionHeaderLike
   readonly inheritedEventCount: number
-  readonly events: readonly HistorySearchEventLike[]
+  readonly cursor: number
+  readonly data: {
+    readEvents(fromSeq?: number, toSeqExclusive?: number): Promise<readonly HistorySearchEventLike[]>
+  }
   [Symbol.dispose](): void
 }
 
@@ -3007,7 +3010,12 @@ export class PiTuiHistorySearchHostService extends TypertRemoteService {
         try {
           terminalHeader = observation.header
           terminalInheritedCount = Number(observation.inheritedEventCount)
-          const events = eventsOf(observation.events, sessionId)
+          const cutLength = observation.cursor < 0 ? 0 : observation.cursor + 1
+          const rawEvents = cutLength === 0
+            ? []
+            : await observation.data.readEvents(0, cutLength)
+          signal.throwIfAborted()
+          const events = eventsOf(rawEvents, sessionId)
           outcome = await this.replayEventList(sessionId, terminalHeader, terminalInheritedCount, events, witness, false)
         } finally {
           observation[Symbol.dispose]()
@@ -3317,7 +3325,12 @@ export class PiTuiHistorySearchHostService extends TypertRemoteService {
       const observation = await query.observeSession(sessionId, { projectionMode: 'none', signal })
       try {
         const inherited = Number(observation.inheritedEventCount)
-        const events = eventsOf(observation.events, sessionId)
+        const cutLength = observation.cursor < 0 ? 0 : observation.cursor + 1
+        const rawEvents = cutLength === 0
+          ? []
+          : await observation.data.readEvents(0, cutLength)
+        signal.throwIfAborted()
+        const events = eventsOf(rawEvents, sessionId)
         const outcome = await this.replayEventList(sessionId, observation.header, inherited, events, witness, true)
         if (outcome !== 'complete') {
           // Accepted work (or its ordinary drain) that advanced past this live

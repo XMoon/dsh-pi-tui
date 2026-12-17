@@ -216,13 +216,18 @@ async function boot(life: TestLifecycle, label: string, policy: PolicyName = 'no
     observe: async function observe(): Promise<VisualSessionEvent[]> {
       const query = ctx.get('sessionQuery') as unknown as {
         observeSession(id: string, options: { projectionMode: 'none' }): Promise<{
-          events: readonly { type: string }[]
+          cursor: number
+          data: {
+            readEvents(fromSeq?: number, toSeqExclusive?: number): Promise<readonly { type: string }[]>
+          }
           [Symbol.dispose](): void
         }>
       }
       const observation = await query.observeSession(sessionId, { projectionMode: 'none' })
       try {
-        return observation.events as unknown as VisualSessionEvent[]
+        const cutLength = observation.cursor < 0 ? 0 : observation.cursor + 1
+        const events = cutLength === 0 ? [] : await observation.data.readEvents(0, cutLength)
+        return events as unknown as VisualSessionEvent[]
       } finally {
         observation[Symbol.dispose]()
       }
