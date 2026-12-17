@@ -251,6 +251,36 @@ test('dispose aborts the active refresh so no late install can land', async () =
   assert.deepEqual(installed, [])
 })
 
+test('reset aborts a live refresh, clears the target, and the next live Session installs its own catalog', async () => {
+  const gate = deferred<SurfaceCatalogSnapshot>()
+  let calls = 0
+  const { hooks, installed } = scriptedHooks({
+    read: async () => {
+      calls += 1
+      return calls === 1 ? gate.promise : snapshotB
+    },
+  })
+  const { diag } = capturingDiag()
+  const coordinator = new CatalogRefreshCoordinator(hooks, new AbortController().signal, diag)
+  const retired = coordinator.refresh({
+    source: 'live-session',
+    target: { kind: 'agent', key: 1 },
+    agent: fakeAgent('session-a'),
+  })
+  coordinator.reset()
+  assert.equal(coordinator.currentSnapshot, undefined)
+  gate.resolve(snapshotA)
+  assert.equal((await retired).kind, 'superseded')
+  assert.deepEqual(installed, [], 'the retired live read never installs after the clear')
+  const fresh = await coordinator.refresh({
+    source: 'live-session',
+    target: { kind: 'agent', key: 1 },
+    agent: fakeAgent('session-b'),
+  })
+  assert.equal(fresh.kind, 'applied')
+  assert.deepEqual(installed, [snapshotB], 'the new live Session installs its own snapshot')
+})
+
 test('the coalescing gate runs one refresh per burst and one follow-up on settle', async () => {
   const starts: number[] = []
   const gate = new CoalescingRefreshGate(() => { starts.push(starts.length + 1) })

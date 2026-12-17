@@ -1483,6 +1483,7 @@ export function applyRunnerWithRuntime(
       },
     })
     commitSessionlessPresentation = () => {
+      command.clearSessionlessCatalog()
       presentation.commitSessionlessPresentation()
       // The replaced Remote live surface must stop owning the presentation
       // before the first editable none frame: its ingress, progress watch,

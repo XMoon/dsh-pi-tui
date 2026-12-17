@@ -111,6 +111,17 @@ export class CatalogRefreshCoordinator {
     return this.snapshot
   }
 
+  /** Abort any active live refresh and forget the installed target when the
+   *  surface returns to the sessionless empty state. A late read can never
+   *  install its retired catalog. */
+  reset(): void {
+    this.active?.controller.abort()
+    this.active = undefined
+    this.epoch += 1
+    this.appliedTarget = undefined
+    this.snapshot = undefined
+  }
+
   /**
    * Run one refresh request. A new request aborts the active one; only the
    * LATEST epoch may commit. Returns the settled outcome; never rejects

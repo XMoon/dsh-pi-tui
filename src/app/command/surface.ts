@@ -576,6 +576,9 @@ export interface CommandSurface<Selection extends ModelSelectionValue, ExactAgen
   attachmentForSession(sessionId: string): ExactAgent
   /** Release the catalog coordinator (disposal orchestration). */
   disposeCatalog(): void
+  /** Clear the installed live Session catalog and abort any active refresh
+   *  when the surface enters the sessionless empty state (pure local work). */
+  clearSessionlessCatalog(): void
   /** Bind the semantic command runtime AND build the facade: the composition
    *  root's single command-wiring step (plan §A5b-3, "Move together"). */
   attachRuntime(): void
@@ -667,6 +670,9 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
    * a session refresh (the extension-invalidate hook calls it). */
   
   let refreshCommandCompletions: (() => void) | undefined
+
+  /** The installed local catalog clear for the live→none archive path. */
+  let clearCatalogForSessionless: (() => void) | undefined
 
   /** The delivery binding installed by registerTuiCommands: bind one
    * submission's resolved queue/steer mode for the synchronous window that
@@ -1159,6 +1165,7 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
       hostCatalogResolves = installed.hostCatalogResolves
       isSkillWrapperName = installed.isSkillWrapper
       refreshCommandCompletions = installed.refreshCommandCompletions
+      clearCatalogForSessionless = installed.clearCatalogForSessionless
       withCommandDelivery = installed.withDelivery
       // PR-C (TSP-7): the `/model` UI entry exists only where the registration
       // really installed one. `registerTuiCommands` registers `/model` at its
@@ -1720,6 +1727,10 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
     agentForLiveScope,
     attachmentForSession,
     disposeCatalog,
+    clearSessionlessCatalog: () => {
+      catalogCoordinator?.reset()
+      clearCatalogForSessionless?.()
+    },
     buildRunner,
     runner,
   }

@@ -1077,6 +1077,9 @@ export function registerTuiCommands(
   refreshCommandCompletions(): void
   /** The revalidating transition (the coordinator's target-change hook). */
   enterTransition(): void
+  /** Clear the retired live Session's installed catalog locally when the
+   *  surface returns to the sessionless empty state (no Host read). */
+  clearCatalogForSessionless(): void
   /** Bind one submission's resolved delivery mode for the synchronous window
    * that launches a command execution (see the TUI skill handlers). */
   withDelivery<T>(delivery: SubmitDelivery, run: () => T): T
@@ -2136,6 +2139,19 @@ export function registerTuiCommands(
       remoteDisplayOptions(),
     )
   }
+  /** The live→none archive clear: remove every installed skill wrapper and
+   *  inline skill reference, withdraw the retired Host catalog/claims, and
+   *  re-synthesize the completions from the remaining Client registrations.
+   *  Pure local work — no Host read is issued. */
+  const clearCatalogForSessionless = (): void => {
+    for (const dispose of skillDisposers.values()) dispose()
+    skillDisposers.clear()
+    currentSkillReferences = []
+    authoritativeHostCatalog = []
+    deriveHostOriginDescriptors([])
+    remoteHostDisplayActive = false
+    installCompletionsContained(clientCommandRows(), { claimsFrom: [] })
+  }
   /** Whether one command name is advertised by the CURRENT completion list
    * (the claim captured at submit time, before any session creation). */
   const wasAdvertised = (name: string): boolean => claims.has(name)
@@ -2379,6 +2395,7 @@ export function registerTuiCommands(
     refreshCommandCompletions: (): void => refreshCompletions(),
     /** The revalidating transition (the coordinator's target-change hook). */
     enterTransition: (): void => enterCatalogTransition(),
+    clearCatalogForSessionless,
     withDelivery,
     // PR-C (TSP-7): the narrow UI entry over the SAME registered `/model`
     // handler. The registrars object is captured ONCE here — the closure owns

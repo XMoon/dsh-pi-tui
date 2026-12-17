@@ -22,6 +22,7 @@ import { createRemoteApplicationRuntime } from '../support/m3-inprocess/applicat
 import { createRemoteApplicationHostFixture, waitFor } from '../support/remote-application-fixture.ts'
 import { ownTransportTeardown } from '../support/transport-teardown-ownership.ts'
 import { installVirtualProcessTerminal } from '../support/runner-harness.ts'
+import { launchProof } from '../support/runner-remote-presentation-fixture.ts'
 import { testLifecycle, type TestLifecycle } from '../support/temp-lifecycle.ts'
 import { VirtualTerminal } from '../support/virtual-terminal.ts'
 
@@ -67,6 +68,7 @@ async function mountRunner(
   options: {
     readonly launchPresetId?: string
     readonly workspaceArchive?: unknown
+    readonly launchWorkspace?: Parameters<typeof applyRunnerWithRuntime>[4]
   } = {},
 ): Promise<void> {
   const previousHome = process.env.DSH_HOME
@@ -113,6 +115,8 @@ async function mountRunner(
       pluginCtx,
       TuiConfigSchema({ fullscreen: 'off', sessionId: resumeSessionId } as never),
       override,
+      undefined,
+      options.launchWorkspace,
     )
   })
   life.defer(async () => { await fiber.dispose() })
@@ -151,6 +155,94 @@ test('a non-empty PiTUI draft survives the archived Remote current owner ordinar
   assert.ok(host.ctx.sessions.get(SessionId(sessionId)) !== undefined,
     'the Host Session survives the Client detach')
   assert.deepEqual(retirements, [{ sessionId, mode: 'transition' }])
+})
+
+test('archiving the live Session clears its skill/Host catalog locally and a new blank Session installs its own', { timeout: 45_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
+  const vt = new VirtualTerminal(110, 32)
+  life.defer(installVirtualProcessTerminal(vt))
+  const { apps, retirements } = instrumentRunner(life)
+  const host = await createRemoteApplicationHostFixture(life, 'sb3-archive-catalog-preset')
+  const skills = host.ctx.skills as unknown as {
+    register(skill: Record<string, unknown>): () => void
+  }
+  const disposeOldSkill = skills.register({
+    name: 'archive-old-skill',
+    description: 'Old live skill',
+    content: '# old',
+    source: 'runtime',
+    invocation: { userInvocable: true, modelInvocable: true },
+  })
+  const sessionId = 'sb3-archive-catalog-a'
+  const oldAgent = await host.harness.create(
+    SessionId(sessionId),
+    { provider: 'smoke', model: 'smoke' } as never,
+    { cwd: host.anchorDir },
+  )
+  const commandsService = host.ctx.get('commands') as unknown as {
+    register(def: { name: string; description: string; handler: () => { kind: 'success'; text: string } }, scope?: unknown): () => void
+  }
+  const disposeOldCommand = commandsService.register({
+    name: 'archive-old-command',
+    description: 'Old live Host command',
+    handler: () => ({ kind: 'success', text: 'old command' }),
+  }, oldAgent)
+  const piTuiSkills = host.ctx.reflect.get('piTuiSkills') as {
+    standing?: (...args: never[]) => Promise<unknown>
+  } | undefined
+  let standingCalls = 0
+  if (piTuiSkills?.standing !== undefined) {
+    const originalStanding = piTuiSkills.standing.bind(piTuiSkills)
+    piTuiSkills.standing = (...args: never[]) => {
+      standingCalls += 1
+      return originalStanding(...args)
+    }
+    life.defer(() => { piTuiSkills.standing = originalStanding })
+  }
+  await mountRunner(life, host, sessionId, apps, retirements, {
+    launchWorkspace: launchProof(host.anchorDir),
+  })
+  const app = apps[0]!
+  const names = (): readonly string[] => app.commandCompletionsForTest().map(command => command.name)
+  await waitFor('the live catalog installed the old skill and Host command', () =>
+    names().includes('archive-old-skill') && names().includes('archive-old-command'), 20_000)
+  const standingBefore = standingCalls
+
+  const registry = host.ctx.get('workspaceRegistry') as {
+    archiveSession(id: string, options?: { readonly stopActivity?: boolean }): Promise<void>
+  }
+  await registry.archiveSession(sessionId, { stopActivity: false })
+  await waitFor('the archived live catalog was cleared locally', () =>
+    retirements.length === 1
+    && !names().includes('archive-old-skill')
+    && !names().includes('archive-old-command'), 20_000)
+  assert.ok(names().includes('exit'), 'Client built-ins remain available in the empty state')
+  assert.equal(standingCalls, standingBefore, 'the live→none transition issues no standing Host read')
+
+  disposeOldSkill()
+  disposeOldCommand()
+  const disposeFreshSkill = skills.register({
+    name: 'archive-fresh-skill',
+    description: 'Fresh live skill',
+    content: '# fresh',
+    source: 'runtime',
+    invocation: { userInvocable: true, modelInvocable: true },
+  })
+  commandsService.register({
+    name: 'archive-fresh-command',
+    description: 'Fresh live Host command',
+    handler: () => ({ kind: 'success', text: 'fresh command' }),
+  })
+  const submitApp = app as unknown as { setDraft(text: string): void; submitDraft(): void }
+  submitApp.setDraft('/new')
+  submitApp.submitDraft()
+  await waitFor('a new blank Session starts', () =>
+    host.ctx.sessions.list().some(session => String(session.id) !== sessionId), 20_000)
+  await waitFor('the new live catalog installs its own skill and Host command', () =>
+    names().includes('archive-fresh-skill') && names().includes('archive-fresh-command'), 20_000)
+  assert.equal(names().includes('archive-old-skill'), false, 'the old skill never returns')
+  assert.equal(names().includes('archive-old-command'), false, 'the old Host command never returns')
+  assert.equal(standingCalls, standingBefore, 'the new live Session refreshes its own live catalog, never standing')
 })
 
 /** A controlled root archive fact: the startup admission reads it directly. */
