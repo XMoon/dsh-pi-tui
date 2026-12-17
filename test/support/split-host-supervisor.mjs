@@ -300,7 +300,7 @@ const PROCESS_HOST_CRASH_SIGNALS = new Set(['SIGHUP', 'SIGKILL'])
 const PROCESS_CLIENT_HMR_MODES = new Set(['replace', 'mount-failure', 'hold'])
 const PROCESS_CLIENT_TERMINAL_MODES = new Set([
   'normal', 'sigint', 'hmr-failure', 'terminal-owner-loss', 'business-kill',
-  'business-hangup', 'host-replacement-refusal',
+  'business-hangup', 'host-replacement-refusal', 'host-stop-disconnect',
 ])
 const PROCESS_CLIENT_SIGNALS = new Set(['SIGUSR1', 'SIGUSR2', 'SIGINT', 'SIGTERM', 'SIGKILL', 'SIGHUP'])
 const PROCESS_STARTUP_STOP_STAGES = new Set(['domain', 'surface', 'loader-gate', 'before-start'])
@@ -9882,6 +9882,37 @@ function assertHostReplacementRefusal(handle, reason) {
   }
 }
 
+function assertHostStopDisconnectTerminal(handle, reason) {
+  const records = readOfficialClientRecords(handle.recordFile, handle.label)
+  const failures = records.filter(record => record?.m4a0 === 'failure' && record.code === 'LOCAL_FILE_UNSAFE')
+  if (failures.length !== 1) {
+    throw new Error(`${reason}: ${handle.label} has no unique LOCAL_FILE_UNSAFE failure`)
+  }
+  if (records.some(record => record?.m4a0 === 'cleanup-failure')) {
+    throw new Error(`${reason}: ${handle.label} recorded a cleanup failure`)
+  }
+  const cleanups = records.filter(record => record?.m4a0 === 'shutdown-stage' && record.phase === 'cleanup-complete')
+  if (cleanups.length !== 1 || cleanups[0].failure !== true || cleanups[0].errors !== 0) {
+    throw new Error(`${reason}: ${handle.label} has no clean shutdown cleanup-complete record after the disconnect`)
+  }
+  const closedRecords = records.filter(record => record?.m4b2s === 'client-closed')
+  if (closedRecords.length !== 1) throw new Error(`${reason}: ${handle.label} has no unique final owner inventory`)
+  const closed = closedRecords[0]
+  if (closed.sessionOpen !== false || closed.surfaceMounted !== false || closed.openSessionId !== undefined) {
+    throw new Error(`${reason}: ${handle.label} final inventory still owns a Session or surface`)
+  }
+  for (const owner of ['typert', 'connection', 'remote', 'fileUpload', 'sessions', 'jobs']) {
+    if (closed.owners?.[owner] !== 0) {
+      throw new Error(`${reason}: ${handle.label} left ${owner} owner alive after the disconnect`)
+    }
+  }
+  const failureIndex = records.indexOf(failures[0])
+  if (records.slice(failureIndex + 1).some(record => record?.m4b2s === 'surface-status'
+    && (record.sessionOpen === true || record.surfaceMounted === true))) {
+    throw new Error(`${reason}: ${handle.label} kept a Session or surface mounted after the disconnect`)
+  }
+}
+
 
 /**
  * The common terminal-resource proof of one process Client: its exact native
@@ -9933,6 +9964,13 @@ function assertProcessClientTerminalContract(handle, reason, terminal = handle.v
       throw new Error(`${reason}: ${handle.label} refusal terminal ${JSON.stringify(terminal)} is not code 1 with no signal`)
     }
     assertHostReplacementRefusal(handle, reason)
+    return
+  }
+  if (handle.terminalMode === 'host-stop-disconnect') {
+    if (terminal.code !== 1 || terminal.signal !== null) {
+      throw new Error(`${reason}: ${handle.label} unsolicited-disconnect terminal ${JSON.stringify(terminal)} is not code 1 with no signal`)
+    }
+    assertHostStopDisconnectTerminal(handle, reason)
     return
   }
   const expected = handle.terminalMode === 'sigint'
@@ -10592,7 +10630,8 @@ async function handleStartProcessClient(message) {
       || privateRpcProof || readAuthorityProof || holdSerialize || invalidWorkspacePath)) {
     throw new Error('INPUT_UNQUALIFIED: START_PROCESS_CLIENT business-kill excludes every other fault/probe mode')
   }
-  if ((terminalMode === 'business-hangup' || terminalMode === 'host-replacement-refusal')
+  if ((terminalMode === 'business-hangup' || terminalMode === 'host-replacement-refusal'
+    || terminalMode === 'host-stop-disconnect')
     && (hmr !== undefined || dropPromptAck || startupStop !== undefined || expectedFailure !== undefined
       || privateRpcProof || readAuthorityProof || holdSerialize || invalidWorkspacePath)) {
     throw new Error(`INPUT_UNQUALIFIED: START_PROCESS_CLIENT ${terminalMode} excludes every other fault/probe mode`)

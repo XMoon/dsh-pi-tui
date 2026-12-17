@@ -11,11 +11,13 @@
 
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { setTimeout as sleep } from 'node:timers/promises'
 import { pathToFileURL } from 'node:url'
 
 import { expect, test } from 'vitest'
 
 import {
+  composerDraft,
   createSplitProcessScene,
   type SplitProcessClient,
   type SplitProcessHostHandle,
@@ -101,6 +103,18 @@ async function startHeldTurn(
   const turn = start.data?.turn
   expect(turn, `${client.label}: turn/start has no numeric identity`).toBeTypeOf('number')
   return { sessionId, turn: turn as number }
+}
+
+async function waitForComposerDraft(client: SplitProcessClient, expected: string, label: string): Promise<void> {
+  const started = Date.now()
+  for (;;) {
+    const draft = composerDraft(await client.text())
+    if (draft === expected) return
+    if (Date.now() - started >= 30_000) {
+      throw new Error(`${label}: composer draft was ${JSON.stringify(draft)}, expected ${JSON.stringify(expected)}`)
+    }
+    await sleep(25)
+  }
 }
 
 test.skipIf(process.platform !== 'linux')('keeps a sibling Herdr pane and held Turn after a Client business kill', async () => {
@@ -229,6 +243,9 @@ test.skipIf(process.platform !== 'linux')('withdraws the stale Herdr pane after 
     const sessionReport = herdrSessionReports(paneC.invocations()).find(report => report.sessionId === sessionId)
     expect(sessionReport, 'the stale Client never reported its Session').toBeDefined()
     const beforeCrash = await clientC.waitForSurfaceStatus(LIVE_ON(sessionId), 'herdr lifecycle C live owner')
+    const blockedDraft = 'herdr unsent draft blocks automatic replacement'
+    await clientC.type(blockedDraft)
+    await waitForComposerDraft(clientC, blockedDraft, 'herdr lifecycle C unsent draft')
 
     // A real Host SIGKILL: no fake stop, no released barrier.
     const recordCut = clientRecordCount(clientC)
@@ -279,6 +296,14 @@ test.skipIf(process.platform !== 'linux')('withdraws the stale Herdr pane after 
     expect(failure.phase, 'the refusal is not fail-closed').toBeTypeOf('string')
     const exitC = await clientC.waitForExit(60_000)
     expect(exitC, 'the stale Client refusal exit').toMatchObject({ code: 1, signal: null })
+    const terminalC = await clientC.text()
+    expect(terminalC, 'the Herdr Client terminal names the committed Session').toContain(`Session: ${sessionId}`)
+    expect(terminalC, 'the Herdr Client terminal explains the blocked automatic handoff').toContain(
+      'Automatic recovery: unavailable — unsent draft text is present.')
+    expect(terminalC, 'the Herdr Client terminal does not claim the draft was preserved').toContain(
+      'Local unsent content is not restored by exiting.')
+    expect(terminalC, 'the Herdr Client terminal gives the exact resume command').toContain(
+      `dsh --profile pi-tui --session ${sessionId}`)
     const closedC = await clientC.close()
     expect(closedC, 'the stale Client verified close').toMatchObject({ code: 1, signal: null })
     expect(clientC.closed, 'the stale Client refusal was not settled by its declared close').toBe(true)

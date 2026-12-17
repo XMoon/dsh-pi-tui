@@ -20,6 +20,8 @@
  * @module app/remote-process/local-client-surface
  */
 
+import type { ClientRecoveryCapture } from './client-reload-safety.ts'
+
 /** The ONE surface readiness + stop bridge of a split Client process. */
 export interface LocalClientSurfaceBridge {
   /** Resolves when the real surface mounted; rejects on startup failure. */
@@ -30,6 +32,13 @@ export interface LocalClientSurfaceBridge {
   fail(error: unknown): void
   /** Request the ONE process stop; the first request wins (idempotent). */
   requestStop(code: number): void
+  /**
+   * Borrow the current runner's synchronous recovery getter. The returned
+   * disposer clears this exact registration and never a newer revision's getter.
+   */
+  registerRecoveryFacts(read: () => ClientRecoveryCapture): () => void
+  /** Capture only after this bridge's own surface mounted; otherwise undefined. */
+  captureRecoveryFacts(): ClientRecoveryCapture | undefined
   /**
    * Resolves with the first requested exit code. A startup that is still
    * waiting for `ready` must treat this as cancellation instead of hanging.
@@ -55,6 +64,8 @@ export function createLocalClientSurfaceBridge(stop: (code: number) => void): Lo
   const stopped = new Promise<number>(resolve => {
     resolveStopped = resolve
   })
+  let recoveryFacts: (() => ClientRecoveryCapture) | undefined
+  let mounted = false
   // A rejected readiness is always observed by `startLocalClient`; this no-op
   // handler only prevents an unhandled rejection if a later caller abandons
   // the handle.
@@ -65,11 +76,13 @@ export function createLocalClientSurfaceBridge(stop: (code: number) => void): Lo
     markMounted(): void {
       if (settled) return
       settled = true
+      mounted = true
       resolveReady?.()
     },
     fail(error: unknown): void {
       if (settled) return
       settled = true
+      mounted = false
       rejectReady?.(error)
     },
     requestStop(code: number): void {
@@ -77,6 +90,16 @@ export function createLocalClientSurfaceBridge(stop: (code: number) => void): Lo
       stopRequested = true
       resolveStopped?.(code)
       stop(code)
+    },
+    registerRecoveryFacts(read: () => ClientRecoveryCapture): () => void {
+      recoveryFacts = read
+      return () => {
+        if (recoveryFacts === read) recoveryFacts = undefined
+      }
+    },
+    captureRecoveryFacts(): ClientRecoveryCapture | undefined {
+      if (!mounted || recoveryFacts === undefined) return undefined
+      return recoveryFacts()
     },
     stopped,
   }

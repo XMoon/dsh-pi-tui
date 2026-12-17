@@ -66,6 +66,7 @@ import type { Diag } from '../../runtime/process/diagnostics.ts'
 import type { LocalInstanceRecord } from './local-discovery.ts'
 import type { HostShellPathLiteralDialect } from '../../runtime/host-shell-completion-port.ts'
 import type { LocalClientTransport } from './local-transport.ts'
+import type { ClientHandoffRestoreMode } from '../../runtime/session-lifecycle-port.ts'
 import type { ProfileDaemonAdminPort } from '../application-runtime.ts'
 import type { SplitClientInteractionDeliveryOwner } from './client-interaction-delivery.ts'
 import {
@@ -91,9 +92,9 @@ export interface LocalClientStartupFacts {
    * with `sessionId` (the internal exact channel).
    */
   readonly sessionLaunch?: CliSessionLaunchIntent
-  /** True ONLY for a real Client reexec child restoring the confirmed exact
-   *  Session; selects the private handoff transfer in the lifecycle open. */
-  readonly handoffRestore?: true
+  /** The narrow handoff mode for a real Client reexec child restoring a
+   *  confirmed exact Session; only same-Host transfer selects claim transfer. */
+  readonly handoffRestore?: ClientHandoffRestoreMode
 }
 
 /** The authenticated Host facts projected into Client status. The schema
@@ -348,14 +349,14 @@ function startupFactsOf(
   readonly sessionId?: string
   readonly presetId?: string
   readonly sessionLaunch?: CliSessionLaunchIntent
-  readonly handoffRestore?: true
+  readonly handoffRestore?: ClientHandoffRestoreMode
 } {
   return {
     ...(startup.sessionId === undefined ? {} : { sessionId: startup.sessionId }),
     ...(startup.presetId === undefined ? {} : { presetId: startup.presetId }),
     // The reexec transfer is consumed by the FIRST revision only: a same-PID
     // qualification revision is an ordinary re-open with its own reservation.
-    ...(includeLaunch && startup.handoffRestore === true ? { handoffRestore: true as const } : {}),
+    ...(includeLaunch && startup.handoffRestore !== undefined ? { handoffRestore: startup.handoffRestore } : {}),
     // The public launch intent is consumed by the FIRST revision only: an HMR
     // re-mount passes `includeLaunch: false` so an already-resolved lookup / `-c`
     // never re-runs and cannot open a second Session.

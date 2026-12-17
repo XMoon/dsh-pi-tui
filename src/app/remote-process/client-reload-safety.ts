@@ -74,6 +74,24 @@ export interface ClientReloadSafetyFacts {
 }
 
 /**
+ * The synchronous process-recovery identity captured from the committed main
+ * owner. It is a one-time value for one fatal decision, never a durable
+ * mirror of navigation. A request handoff target that has not committed yet
+ * is reported separately by the replacement Client.
+ */
+export type ClientRecoveryTarget =
+  | { readonly kind: 'committed'; readonly sessionId: string; readonly title?: string }
+  | { readonly kind: 'sessionless' }
+  | { readonly kind: 'unknown' }
+
+/** The runner's borrowed synchronous facts for one recovery decision. */
+export interface ClientRecoveryCapture {
+  readonly target: ClientRecoveryTarget
+  readonly reloadRefusal?: ClientReloadRefusal
+  readonly tspRendererActive: boolean
+}
+
+/**
  * The ONE Client-local reload refusal decision. Returns `undefined` only when
  * the Client may retire now; otherwise the fixed-priority reason.
  * @param facts - the live owner facts read in this synchronous call stack.

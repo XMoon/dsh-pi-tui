@@ -327,9 +327,10 @@ export interface TuiStartupValues {
   /** The public CLI Session launch intent, absent on a plain cold start. It is
    *  mutually exclusive with the exact fields above. */
   sessionLaunch?: CliSessionLaunchIntent
-  /** True ONLY for a real Client reexec child restoring the confirmed exact
-   *  Session through the private handoff transfer. */
-  handoffRestore?: true
+  /** The narrow handoff mode for a real Client reexec child restoring the
+   *  confirmed exact Session: same-Host claim transfer or replacement-Host
+   *  ordinary fresh open. */
+  handoffRestore?: 'same-host-transfer' | 'host-replacement'
 }
 
 /**

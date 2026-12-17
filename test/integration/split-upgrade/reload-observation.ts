@@ -150,6 +150,21 @@ export async function waitForPaintedText(
   throw new Error(`${label}: the terminal never showed ${JSON.stringify(text)} within ${String(timeoutMs)}ms`)
 }
 
+export async function waitForPaintedFrame(
+  client: UpgradeClientHandle,
+  predicate: (frame: string) => boolean,
+  label: string,
+  timeoutMs = 120_000,
+): Promise<string> {
+  const started = Date.now()
+  while (Date.now() - started < timeoutMs) {
+    const frame = await client.text(true).catch(() => '')
+    if (predicate(frame)) return frame
+    await sleep(50)
+  }
+  throw new Error(`${label}: the terminal frame condition was not met within ${String(timeoutMs)}ms`)
+}
+
 export async function waitForVisibleTextGone(
   client: UpgradeClientHandle,
   text: string,
@@ -453,6 +468,14 @@ export function userPromptCount(scene: UpgradeScene, sessionId: string, prompt: 
 
 export function turnEndCount(scene: UpgradeScene, sessionId: string): number {
   return (hostSessionEvents(scene, sessionId) ?? []).filter(event => event.type === 'turn/end').length
+}
+
+/** Extract model-facing assistant text from one durable message event. */
+export function assistantMessageText(event: Record<string, any> | undefined): string {
+  const content = event?.data?.message?.content ?? event?.data?.content
+  if (typeof content === 'string') return content
+  if (!Array.isArray(content)) return ''
+  return content.map(part => typeof part?.text === 'string' ? part.text : '').join('')
 }
 
 export function writeMinimalPng(path: string): void {

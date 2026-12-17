@@ -93,6 +93,39 @@ export class LocalScopeError extends Error {
   }
 }
 
+/** The two exact publication transitions that may precede a Host replacement. */
+export type HostPublicationChangeKind = 'launch-missing' | 'instance-replaced'
+
+/**
+ * A publication change is only a candidate cause for Client recovery. Keep
+ * the public LocalScopeError code, but make the two exact producers explicit
+ * so unrelated unsafe files and identity mismatches never enter that path.
+ */
+export class LocalHostPublicationChangedError extends LocalScopeError {
+  readonly publicationChange: HostPublicationChangeKind
+
+  constructor(
+    code: 'LOCAL_FILE_UNSAFE' | 'HOST_IDENTITY_MISMATCH',
+    publicationChange: HostPublicationChangeKind,
+    message: string,
+  ) {
+    super(code, message)
+    this.name = 'LocalHostPublicationChangedError'
+    this.publicationChange = publicationChange
+  }
+}
+
+/** Controlled outcome when no successor publication can be selected. */
+export class LocalHostReplacementObservationError extends LocalScopeError {
+  readonly observation: 'old-host-alive' | 'no-successor'
+
+  constructor(observation: 'old-host-alive' | 'no-successor', message: string) {
+    super('HOST_HANDOFF_UNAVAILABLE', message)
+    this.name = 'LocalHostReplacementObservationError'
+    this.observation = observation
+  }
+}
+
 /** The installed-profile facts the caller resolves through official DSH APIs. */
 export interface InstalledProfileFacts {
   /** Canonical official DSH home (`resolveDshHome()` result). */
