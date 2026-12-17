@@ -495,7 +495,7 @@ test('interrupts real held work through daemon stop without replaying it in the 
 test.skipIf(process.env.SPLIT_VITEST_DEFAULT_PORT_QUALIFICATION !== '1')(
   'default Host port prefers 3081, falls back while a real blocker holds it, and retries after release',
   async () => {
-  const scene = await createSplitProcessScene({ independentDaemon: 'plain' })
+  const scene = await createSplitProcessScene({ independentDaemon: 'plain', portPolicy: 'auto' })
   let blocker: Server | undefined
   let primary: unknown
   try {
@@ -566,7 +566,7 @@ test.skipIf(process.env.SPLIT_VITEST_DEFAULT_PORT_QUALIFICATION !== '1')(
 )
 
 test('public CLI port policy is next-start only, adopts on restart, and recovers from an occupied fixed port', async () => {
-  const scene = await createSplitProcessScene({ independentDaemon: 'plain' })
+  const scene = await createSplitProcessScene({ independentDaemon: 'plain', portPolicy: 'auto' })
   let blocker: Server | undefined
   let primary: unknown
   try {

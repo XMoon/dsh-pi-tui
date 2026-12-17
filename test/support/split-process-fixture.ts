@@ -3204,6 +3204,7 @@ async function createScene(options: {
   native?: ProcessNativeManager
   workload?: ProcessNativeWorkloadMode
   cua?: true
+  portPolicy?: 'auto' | number
 } = {}): Promise<ProcessScene> {
   const tmpBase = requireAbsoluteDirectory('SPLIT_VITEST_TMP_BASE')
   const tarball = requireCandidateTarball()
@@ -3245,6 +3246,7 @@ async function createScene(options: {
       ...(options.native === undefined ? {} : { native: options.native }),
       ...(options.workload === undefined ? {} : { workload: options.workload }),
       ...(options.cua === undefined ? {} : { cua: options.cua }),
+      portPolicy: options.portPolicy ?? 0,
       workerPid: process.pid,
       workerPpid: process.ppid,
       sceneId: runId,
@@ -3275,6 +3277,8 @@ export async function createSplitProcessScene(options: {
   native?: ProcessNativeManager
   workload?: ProcessNativeWorkloadMode
   cua?: true
+  /** Explicit test-only port policy; ordinary parallel scenes use OS-assigned ports. */
+  portPolicy?: 'auto' | number
 } = {}): Promise<SplitProcessScene> {
   return await createScene(options)
 }
