@@ -52,6 +52,7 @@ All commands below select the same Profile explicitly:
 | Intent | Command |
 |---|---|
 | Inspect Host and manager state, including ACP when provable | `dsh --profile pi-tui daemon status` |
+| Inspect or save the next-cold-start Host HTTP port policy | `dsh --profile pi-tui daemon port [auto\|0\|<port>]` |
 | Start the Profile Host when needed | `dsh --profile pi-tui daemon start` |
 | Stop the verified Profile Host | `dsh --profile pi-tui daemon stop` |
 | Restart with manager/identity checks | `dsh --profile pi-tui daemon restart` |
@@ -91,6 +92,36 @@ actual-build and `dist/local-host.mjs` entry preflight, performed before the
 first stop for `restart` and before creating any scope directory. An installed
 managed definition executes your real command without a current-CLI package
 preflight.
+
+The Host HTTP port defaults to `auto`: each cold start probes `127.0.0.1:3081`
+once and uses it when available, otherwise requests an OS-assigned port. The
+probe and the official bind are separate, so another process can still take the
+preferred port in between; a failed real bind remains a startup failure. Use
+`daemon port 0` to always request an OS-assigned port, or `daemon port <port>`
+to require one fixed port without fallback. `daemon port` without a value
+prints `port=auto`, `port=0`, or `port=<port>` for the next cold start; an
+existing advanced `webserver` config override prints `port=overridden` and
+`port-source=webserver` instead.
+
+```sh
+dsh --profile pi-tui daemon port
+dsh --profile pi-tui daemon port 8080
+dsh --profile pi-tui daemon port auto
+dsh --profile pi-tui daemon port 0
+dsh --profile pi-tui daemon restart
+```
+
+Saving a port is configuration-only: it does not start, restart, or stop the
+Host, and a running Host keeps its current listener and identity until you
+explicitly run `daemon restart`. Ready `daemon status` appends
+`port=<actual>` after the existing fields. An advanced `webserver` config
+override is never rewritten, and a shared home patch or temporary `--patch`
+override of the preference row is refused without writing; edit or remove that
+override and retry. If `daemon start` or `daemon restart` reports a Host startup
+or uncertain failure, check `daemon status` and `daemon logs` first. When the
+log confirms a WebServer bind failure, run `daemon port auto` or
+`daemon port <number>` for the same profile (or fix the advanced override),
+confirm status, then start or restart the Host explicitly.
 
 When `start` reuses an authenticated compatible Host it prints exactly
 `profile=<sanitized name>`, `host=ready`, `compatibility=compatible`,

@@ -345,11 +345,12 @@ export const TUI_DAEMON_STARTUP_SERVICE = 'tuiDaemonStartup'
 const BACKEND_ENV = 'DSH_PI_TUI_BACKEND'
 
 /** The public daemon management verbs (M6-2C). */
-export type DaemonControlVerb = 'status' | 'start' | 'stop' | 'restart' | 'logs' | 'install' | 'uninstall' | 'enable' | 'disable'
+type DaemonOperationVerb = 'status' | 'start' | 'stop' | 'restart' | 'logs' | 'install' | 'uninstall' | 'enable' | 'disable'
+export type DaemonControlVerb = DaemonOperationVerb | 'port'
 
 /** One immutable daemon management intent parsed by the nested CLI grammar. */
-export interface DaemonControlIntent {
-  readonly verb: DaemonControlVerb
+interface DaemonOperationControlIntent {
+  readonly verb: DaemonOperationVerb
   /** `logs` only: a validated integer in 1..1000. */
   readonly lines?: number
   /**
@@ -361,6 +362,15 @@ export interface DaemonControlIntent {
    */
   readonly autostart?: boolean
 }
+
+/** The next-cold-start port policy intent; `port` absent is a read-only query. */
+export interface DaemonPortControlIntent {
+  readonly verb: 'port'
+  readonly port?: 'auto' | number
+}
+
+/** One immutable daemon control intent parsed by the nested CLI grammar. */
+export type DaemonControlIntent = DaemonOperationControlIntent | DaemonPortControlIntent
 
 /** The client-launch arm of {@link TuiDaemonStartupValues}. */
 export interface TuiDaemonClientStartup {
@@ -542,10 +552,10 @@ function tuiCommand(ctx: Context): Command {
   // never changes backend selection and never opens the TUI/Client.
   const daemon = withUsageExitCode(program.command('daemon').description('Manage the local daemon Host for this profile.'))
   daemon.action(() => {
-    daemon.error('error: a daemon command is required (status, start, stop, restart, logs, install, uninstall, enable or disable)')
+    daemon.error('error: a daemon command is required (status, start, stop, restart, logs, port, install, uninstall, enable or disable)')
   })
   const addControlVerb = (
-    name: DaemonControlVerb,
+    name: DaemonOperationVerb,
     description: string,
     configure?: (command: Command) => void,
   ): Command => {
@@ -587,6 +597,34 @@ function tuiCommand(ctx: Context): Command {
   addControlVerb('uninstall', 'remove only this profile managed service definition or Windows login task')
   addControlVerb('enable', 'enable this profile systemd unit at login (Linux only); does not start or stop the Host')
   addControlVerb('disable', 'disable this profile systemd unit at login (Linux only); does not start or stop the Host')
+  const port = withUsageExitCode(
+    daemon.command('port')
+      .description('show or save the next-cold-start Host HTTP port policy')
+      .argument('[value]', 'auto, 0 (OS-assigned), or an integer from 1 to 65535'),
+  )
+  port.action((value?: string) => {
+    rejectSessionFlags(program, port, 'daemon')
+    if (isHostOnlyRole()) port.error('error: daemon management commands are not available in a Host-only process')
+    if (value === undefined) {
+      publishDaemonControl(ctx, { verb: 'port' })
+      return
+    }
+    let policy: 'auto' | number
+    if (value === 'auto') {
+      policy = 'auto'
+    } else if (/^[0-9]+$/u.test(value)) {
+      const parsed = Number(value)
+      if (!Number.isSafeInteger(parsed) || parsed < 0 || parsed > 65535) {
+        port.error('error: port must be "auto" or an integer from 0 to 65535')
+        return
+      }
+      policy = parsed
+    } else {
+      port.error('error: port must be "auto" or an integer from 0 to 65535')
+      return
+    }
+    publishDaemonControl(ctx, { verb: 'port', port: policy })
+  })
   daemon.addHelpText('after', `
 Examples:
   dsh --profile pi-tui daemon status
@@ -594,6 +632,9 @@ Examples:
   dsh --profile pi-tui daemon stop
   dsh --profile pi-tui daemon restart
   dsh --profile pi-tui daemon logs --lines 200
+  dsh --profile pi-tui daemon port
+  dsh --profile pi-tui daemon port 8080
+  dsh --profile pi-tui daemon port auto
   dsh --profile pi-tui daemon install
   dsh --profile pi-tui daemon install --autostart
   dsh --profile pi-tui daemon uninstall

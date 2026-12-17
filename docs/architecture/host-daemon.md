@@ -22,9 +22,11 @@ This document owns the Profile-scoped Host process manager, Host startup environ
 
 ## Daemon management commands
 
-- `dsh-pi-tui daemon <status|start|stop|restart|logs|...>` operates strictly on the target Profile's Host daemon.
+- `dsh-pi-tui daemon <status|start|stop|restart|logs|port|...>` operates strictly on the target Profile's Host daemon.
 - **Terminal independence**: Current terminal state (TTY vs. non-TTY, dimensions, active TUI) never selects, blocks, or redirects a management command.
 - Management verbs never launch an interactive TUI, create a Session, or load Client UI artifacts.
+- `daemon port [auto|0|<port>]` reads or saves the next-cold-start Host HTTP port policy through the official Profile ConfigEditor. It never starts, restarts, stops, or connects to a Host and never changes manager definitions. Saving rejects shared home-patch or temporary `--patch` overlay overrides without writing; an existing advanced `webserver` config override is reported as `port=overridden` / `port-source=webserver` and is never rewritten.
+- Authenticated ready `daemon status` appends `port=<actual>`; config-only `daemon port` output never presents the policy as a live listener. Start/restart failures retain their existing exit classes and conditional guidance to inspect `daemon status` / `daemon logs` before changing the port policy or restarting explicitly.
 
 ### Headless Web CLI
 

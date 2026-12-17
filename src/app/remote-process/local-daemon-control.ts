@@ -188,6 +188,9 @@ const LOG_SANITIZATION_NOTICE = 'dsh-pi-tui daemon: note: log output is best-eff
 /** The fixed running-work warning every mutating verb prints on success. */
 const RUNNING_WORK_NOTICE = 'dsh-pi-tui daemon: note: stopping or restarting the Host may interrupt a running Session, Job or Interaction; unsettled writes are not replayed automatically\n'
 
+/** Conditional recovery guidance for start/restart startup and OS failures. */
+const START_RESTART_RECOVERY_HINT = 'dsh-pi-tui daemon: note: check "daemon status" and "daemon logs"; if logs confirm a WebServer bind problem, fix an advanced webserver override if present, or run "daemon port auto" or "daemon port <number>" for this profile, then start or restart the Host explicitly.\n'
+
 /** The fixed note for an existing Windows login task that was preserved. */
 const WINDOWS_EXISTING_DEFINITION_NOTE = 'dsh-pi-tui daemon: note: existing definition preserved; --autostart applies only to a new installation\n'
 
@@ -249,6 +252,8 @@ export interface DaemonControlStatus {
    * safe `key=value` line.
    */
   readonly acpSocket?: string
+  /** The authenticated Host's actual bound HTTP port, only on ready status. */
+  readonly port?: number
 }
 
 /** Injectable OS/discovery seams; production omits every one of them. */
@@ -938,6 +943,7 @@ export function formatDaemonStatus(status: DaemonControlStatus): string {
   if (status.instance !== undefined) lines.push(`instance=${status.instance}`)
   if (status.acp !== undefined) lines.push(`acp=${status.acp}`)
   if (status.acpSocket !== undefined) lines.push(`acp-socket=${status.acpSocket}`)
+  if (status.port !== undefined) lines.push(`port=${String(status.port)}`)
   return `${lines.join('\n')}\n`
 }
 
@@ -1870,7 +1876,10 @@ async function runStatus(profile: DaemonControlProfile, deps: DaemonControlDeps)
     scope,
     deps,
   )
-  return statusResult(projected, acp)
+  const port = projected.status.host === 'ready' && hostFacts.authenticated !== undefined
+    ? Number(new URL(hostFacts.authenticated.identity.origin).port)
+    : undefined
+  return statusResult(projected, { ...acp, ...(port === undefined ? {} : { port }) })
 }
 
 /** The `start` handler. */
@@ -2631,9 +2640,13 @@ export async function runDaemonControl(
     }
   } catch (error) {
     const failure = toDaemonControlError(error)
+    const hint = (intent.verb === 'start' || intent.verb === 'restart')
+      && (failure.code === 'MANAGER_OR_OS_FAILURE' || failure.code === 'TRANSITION_UNCERTAIN')
+      ? START_RESTART_RECOVERY_HINT
+      : ''
     const notice = intent.verb === 'stop' || intent.verb === 'restart'
       ? RUNNING_WORK_NOTICE
       : ''
-    return { code: failure.exitCode, stdout: '', stderr: `${formatDaemonControlError(failure)}${notice}` }
+    return { code: failure.exitCode, stdout: '', stderr: `${formatDaemonControlError(failure)}${hint}${notice}` }
   }
 }

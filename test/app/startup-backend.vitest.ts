@@ -306,8 +306,8 @@ test('a fail-closed backend decision installs no interception and arms no handsh
 
 // ── daemon management grammar (M6-2C) ─────────────────────────────────────
 
-function daemonControl(ctx: Context): { kind: string; control?: { verb: string; lines?: number; autostart?: boolean }; markCoordinatorMounted?: () => void } | undefined {
-  return ctx.get(TUI_DAEMON_STARTUP_SERVICE) as { kind: string; control?: { verb: string; lines?: number; autostart?: boolean }; markCoordinatorMounted?: () => void } | undefined
+function daemonControl(ctx: Context): { kind: string; control?: { verb: string; lines?: number; autostart?: boolean; port?: 'auto' | number }; markCoordinatorMounted?: () => void } | undefined {
+  return ctx.get(TUI_DAEMON_STARTUP_SERVICE) as { kind: string; control?: { verb: string; lines?: number; autostart?: boolean; port?: 'auto' | number }; markCoordinatorMounted?: () => void } | undefined
 }
 
 test('daemon status publishes one control intent and opens no TUI', (t) => {
@@ -417,10 +417,56 @@ test('a public session flag mixed with a daemon verb exits 2 and publishes no se
 })
 
 test('daemon help and daemon status help exit 0 and publish no service', (t) => {
-  for (const args of [['daemon', '--help'], ['daemon', 'status', '--help']]) {
+  for (const args of [['daemon', '--help'], ['daemon', 'status', '--help'], ['daemon', 'port', '--help']]) {
     const { ctx, exitCodes } = mount(t, args)
     assert.equal(daemonControl(ctx), undefined, `${args.join(' ')} must not publish a control intent`)
     assert.deepEqual(exitCodes, [0])
+  }
+})
+
+test('daemon port query publishes the config-only intent and opens no TUI', (t) => {
+  const { ctx, exitCodes } = mount(t, ['daemon', 'port'])
+  const startup = daemonControl(ctx)
+  assert.equal(startup?.kind, 'control')
+  assert.equal(startup?.control?.verb, 'port')
+  assert.equal(startup?.control?.port, undefined)
+  assert.deepEqual(exitCodes, [])
+  assert.equal(ctx.get(TUI_STARTUP_SERVICE), undefined, 'a port query never starts the TUI')
+})
+
+for (const [value, expected] of [
+  ['auto', 'auto'],
+  ['0', 0],
+  ['00080', 80],
+  ['65535', 65535],
+] as const) {
+  test(`daemon port ${value} publishes the normalized policy`, (t) => {
+    const { ctx, exitCodes } = mount(t, ['daemon', 'port', value])
+    const startup = daemonControl(ctx)
+    assert.equal(startup?.kind, 'control')
+    assert.equal(startup?.control?.verb, 'port')
+    assert.equal(startup?.control?.port, expected)
+    assert.deepEqual(exitCodes, [])
+  })
+}
+
+for (const bad of ['', '-1', '+80', '1.5', '1e3', '65536', 'AUTO', 'auto ', '0x10']) {
+  test(`daemon port ${JSON.stringify(bad)} is a usage error with no service`, (t) => {
+    const { ctx, exitCodes } = mount(t, ['daemon', 'port', bad])
+    assert.equal(daemonControl(ctx), undefined)
+    assert.deepEqual(exitCodes, [2])
+  })
+}
+
+test('daemon port rejects extra arguments and session flags before publishing', (t) => {
+  for (const args of [
+    ['daemon', 'port', '8080', 'extra'],
+    ['--session', 'mysql', 'daemon', 'port'],
+    ['daemon', 'port', '--preset', 'minimal'],
+  ]) {
+    const { ctx, exitCodes } = mount(t, args)
+    assert.equal(daemonControl(ctx), undefined, args.join(' '))
+    assert.deepEqual(exitCodes, [2], args.join(' '))
   }
 })
 
@@ -437,6 +483,7 @@ test('a genuine Host-only entry refuses every public control route before publis
     for (const args of [
       ['daemon', 'status'], ['web', 'status'], ['acp', 'stdio'],
       ['acp', 'status'], ['acp', 'enable'], ['acp', 'disable'],
+      ['daemon', 'port'], ['daemon', 'port', '8080'],
     ]) {
       const { ctx, exitCodes } = mount(t, args)
       assert.equal(ctx.get(TUI_DAEMON_STARTUP_SERVICE), undefined, args.join(' '))

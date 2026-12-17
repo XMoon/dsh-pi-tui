@@ -31,7 +31,7 @@
 import { randomUUID } from 'node:crypto'
 import { existsSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
-import { dirname, join } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { isSeq, parseDocument } from 'yaml'
 import { attachEntryControl, createEntryDiag, writeEntryRecord, type EntryControlChannel } from './entry-control.ts'
@@ -40,6 +40,13 @@ import { publishedSessionIdOfCreateError } from './session-create-facts.ts'
 import { scrubProgramResumeEnvironment } from '../../client/program-resume/handoff.ts'
 import { initializeHostEnvironment } from './host-environment.ts'
 import { PI_TUI_WEB_ACCESS_ROWS } from '../host/features/web-roster.ts'
+import {
+  DEFAULT_HOST_PORT,
+  analyzeHostPortStack,
+  selectHostStartupPort,
+  webserverBindFailure,
+  type StartupErrorConstructor,
+} from './local-host-port.ts'
 import {
   bindProfileKernelSeat,
   installedPackageRootFromEntry,
@@ -307,12 +314,27 @@ export const HOST_ONLY_PATCH = `# M4-B1 Host-only profile overlay: production Ho
 ${WEB_FIXED_OVERRIDES_YAML}
 `
 
+/** Freeze one concrete numeric Host port into the existing webserver override. */
+export function hostOnlyPatchForPort(port: number): string {
+  const webserver = '- id: webserver\n  inject: []'
+  return HOST_ONLY_PATCH.replace(
+    webserver,
+    `${webserver}\n  config:\n    host: 127.0.0.1\n    port: ${String(port)}`,
+  )
+}
+
+type OfficialAppBootApi = typeof import('@deepseek-ai/dsh-app-boot')
+type OfficialProfile = ReturnType<OfficialAppBootApi['loadProfileDirectory']>
+type OfficialProfileContext = Parameters<OfficialAppBootApi['readProfilePatches']>[1]
+type OfficialPatch = ReturnType<OfficialAppBootApi['readProfilePatches']>[number]
+
 interface OfficialDshModules {
   /** The official strict leading-slash parser used by ACP command routing. */
   readonly parseCommand: (line: string) => { readonly name: string; readonly rawInput: string } | undefined
   readonly runProfile: (options: {
     environment: unknown
     profile: string
+    resolvedProfile?: { readonly profile: OfficialProfile; readonly installAnchor: string }
     patchFiles: readonly string[]
     args: readonly string[]
   }) => Promise<{
@@ -322,6 +344,20 @@ interface OfficialDshModules {
   readonly loadLayeredEnv: (binName: string, cwd?: string) => unknown
   readonly resolveDshHome: () => string
   readonly resolveProfileDir: (name: string, home?: string) => string
+  readonly prepareProfile: (
+    name: string,
+    userLayer?: boolean,
+    fromDefaultProfile?: string,
+  ) => OfficialProfile
+  readonly readProfilePatches: (
+    binName: string,
+    context: OfficialProfileContext,
+    initialProfile?: OfficialProfile,
+  ) => readonly OfficialPatch[]
+  readonly composeEntries: (
+    layers: readonly (readonly OfficialPatch[])[],
+  ) => readonly Record<string, unknown>[]
+  readonly StartupError: StartupErrorConstructor
   /**
    * The official basic compaction implementation class, resolved from the
    * SAME installation anchor as the retained Host. Optional: without it the
@@ -368,6 +404,10 @@ async function loadOfficialDsh(anchor: string): Promise<OfficialDshModules> {
     ...(compactionEngineClass === undefined ? {} : { compactionEngineClass }),
     ...(planModeClass === undefined ? {} : { planModeClass }),
     runProfile: profileBoot.runProfile as OfficialDshModules['runProfile'],
+    prepareProfile: profileBoot.prepareProfile as OfficialDshModules['prepareProfile'],
+    readProfilePatches: appBoot.readProfilePatches as OfficialDshModules['readProfilePatches'],
+    composeEntries: appBoot.composeEntries as unknown as OfficialDshModules['composeEntries'],
+    StartupError: appBoot.StartupError as unknown as StartupErrorConstructor,
     loadLayeredEnv: appBoot.loadLayeredEnv as OfficialDshModules['loadLayeredEnv'],
     resolveDshHome: homePaths.resolveDshHome as OfficialDshModules['resolveDshHome'],
     resolveProfileDir: appBoot.resolveProfileDir as OfficialDshModules['resolveProfileDir'],
@@ -2383,8 +2423,6 @@ async function runLocalHostEntryOwned(options: LocalHostEntryOptions, scratchOwn
       // the async finally never runs.
       process.exit(1)
     }
-    const overlayPath = join(scratchDir, 'host-only.patch.yml')
-    writeFileSync(overlayPath, HOST_ONLY_PATCH, { mode: 0o600 })
     const hostProcessIdentity = readHostProcessIdentity()
     const processStartIdentity = hostProcessIdentity.schema === 1 ? hostProcessIdentity.hostStarttime : undefined
     if (process.env.SPLIT_PROCESS_HOST_FORCE_BOOT_FAILURE === 'before-profile') {
@@ -2402,12 +2440,57 @@ async function runLocalHostEntryOwned(options: LocalHostEntryOptions, scratchOwn
     const priorSigterm = process.listeners('SIGTERM')
     const priorSigint = process.listeners('SIGINT')
     await provisionComputerUseProfile(options.dshAnchor, dsh.resolveProfileDir(options.profile, dshHome))
-    handle = await dsh.runProfile({
-      environment: dsh.loadLayeredEnv('dsh', process.cwd()),
-      profile: options.profile,
-      patchFiles: [overlayPath, ...options.extraPatchFiles ?? []],
-      args: [],
-    })
+    const preparedProfile = dsh.prepareProfile(options.profile, true)
+    const overlayPaths = (options.extraPatchFiles ?? []).map(file => resolve(file))
+    const portPolicyContext: OfficialProfileContext = {
+      name: options.profile,
+      dir: preparedProfile.dir,
+      patchPath: preparedProfile.patchPath,
+      installAnchor: options.dshAnchor,
+      startedBundles: preparedProfile.layers.map(layer => layer.packageName),
+      cwd: process.cwd(),
+      home: dshHome,
+      overlayPaths,
+      telemetryDisabledEnv: process.env.DSH_TELEMETRY_DISABLED,
+    }
+    const portPolicyPatches = dsh.readProfilePatches('dsh', portPolicyContext, preparedProfile)
+    const portPolicyRows = dsh.composeEntries([portPolicyPatches])
+    const portResolution = analyzeHostPortStack(portPolicyPatches, portPolicyRows)
+    let selectedPort: number | undefined
+    if (portResolution.kind === 'policy') {
+      const selection = await selectHostStartupPort(portResolution.policy)
+      selectedPort = selection.port
+      if (selection.fallback) {
+        createEntryDiag('host').warn(
+          `preferred Host port ${String(DEFAULT_HOST_PORT)} is unavailable; requesting an OS-assigned port`,
+        )
+      }
+    }
+    const overlayPath = join(scratchDir, 'host-only.patch.yml')
+    writeFileSync(
+      overlayPath,
+      selectedPort === undefined ? HOST_ONLY_PATCH : hostOnlyPatchForPort(selectedPort),
+      { mode: 0o600 },
+    )
+    try {
+      handle = await dsh.runProfile({
+        environment: dsh.loadLayeredEnv('dsh', process.cwd()),
+        profile: options.profile,
+        resolvedProfile: { profile: preparedProfile, installAnchor: options.dshAnchor },
+        patchFiles: [overlayPath, ...overlayPaths],
+        args: [],
+      })
+    } catch (error) {
+      const bindError = webserverBindFailure(error, dsh.StartupError)
+      if (bindError !== undefined) {
+        createEntryDiag('host').error(
+          selectedPort === undefined
+            ? `Host webserver bind failed (${bindError}). The profile uses an advanced webserver configuration; update that override, then start the Host explicitly.`
+            : `Host webserver bind failed (${bindError}; requested port ${String(selectedPort)}). Check this profile with "daemon port"; run "daemon port auto" or "daemon port <number>", then start the Host explicitly.`,
+        )
+      }
+      throw error
+    }
     const shutdownOwner = handle.shutdown
     // From here on the Host root exists. EVERY step — first record, the lazy
     // audit import, the audit itself, ready publication and control

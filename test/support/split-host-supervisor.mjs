@@ -138,7 +138,7 @@ let independentAdminSeat
 /** A real admin-seat bind that cleanup must join even before it is assigned. */
 let independentAdminSeatAcquisition
 const INDEPENDENT_ADMIN_SEAT_PREFIX = '\0dsh-pi-tui-admin-'
-const INDEPENDENT_DAEMON_VERBS = new Set(['status', 'start', 'stop', 'restart', 'logs', 'uninstall'])
+const INDEPENDENT_DAEMON_VERBS = new Set(['status', 'start', 'stop', 'restart', 'logs', 'port', 'uninstall'])
 const INDEPENDENT_DAEMON_BACKENDS = new Set(['omitted', 'wire-local'])
 /** The one in-flight two-cold batch, or undefined outside it. */
 let publicActivePair
@@ -3954,12 +3954,13 @@ function nativeCliHooks(verb, { mutating = true, recordOperation = true } = {}) 
 }
 
 /** Execute ONE fixed daemon verb through the scene-level cancellation scope. */
-async function executeNativeDaemonVerb(verb, { mutating = true, abortSignal, recordOperation = true, autostart } = {}) {
+async function executeNativeDaemonVerb(verb, { mutating = true, abortSignal, recordOperation = true, autostart, port } = {}) {
   const runtime = requireNativeRuntime(`daemon ${verb}`)
   return await runFixedDaemonVerb({
     installation: nativeDaemonInstallation(),
     verb,
     ...(autostart === true ? { autostart: true } : {}),
+    ...(port === undefined ? {} : { port }),
     // Business commands share the Scene cancellation scope; the dedicated
     // cleanup sequence owns its own scope so an earlier abort cannot silently
     // skip the official stop/uninstall.
@@ -3975,7 +3976,7 @@ async function executeNativeDaemonVerb(verb, { mutating = true, abortSignal, rec
  * cleanup verbs may pass `allowClosed` because the cleanup itself is the owner
  * of the closing lifecycle.
  */
-async function runNativeCli(verb, { mutating = true, abortSignal, recordOperation = true, allowClosed = false, autostart } = {}) {
+async function runNativeCli(verb, { mutating = true, abortSignal, recordOperation = true, allowClosed = false, autostart, port } = {}) {
   const runtime = requireNativeRuntime(`daemon ${verb}`)
   return await runOwnedNativeCli({
     slot: runtime,
@@ -3984,7 +3985,7 @@ async function runNativeCli(verb, { mutating = true, abortSignal, recordOperatio
     lifecycleClosed,
     refreshFence: () => refreshNativeCliFence(),
     setFence: (failedVerb, error) => setNativeCliFence(failedVerb, error, runtime.cliPending),
-    execute: async action => await executeNativeDaemonVerb(action, { mutating, abortSignal, recordOperation, autostart }),
+    execute: async action => await executeNativeDaemonVerb(action, { mutating, abortSignal, recordOperation, autostart, port }),
   })
 }
 
@@ -5117,7 +5118,7 @@ async function handleNativeVerifyManagedService() {
 async function handleNativeRunProfileDaemon(message) {
   const runtime = requireNativeRuntime('NATIVE_RUN_PROFILE_DAEMON')
   const verb = message.verb
-  if (!['status', 'install', 'start', 'restart', 'stop', 'uninstall', 'enable', 'disable', 'logs'].includes(verb)) {
+  if (!['status', 'install', 'start', 'restart', 'stop', 'uninstall', 'enable', 'disable', 'logs', 'port'].includes(verb)) {
     throw new Error(`NATIVE_RUN_PROFILE_DAEMON: unsupported daemon verb ${String(verb)}`)
   }
   if (message.expectExitFailure !== undefined && message.expectExitFailure !== true) {
@@ -5133,6 +5134,17 @@ async function handleNativeRunProfileDaemon(message) {
   if (autostart && (scene.kind !== 'process' || runtime.manager !== 'launchd')) {
     throw new Error('INPUT_UNQUALIFIED: NATIVE_RUN_PROFILE_DAEMON autostart requires a native Process launchd Scene')
   }
+  if (message.port !== undefined) {
+    if (verb !== 'port') {
+      throw new Error('INPUT_UNQUALIFIED: NATIVE_RUN_PROFILE_DAEMON port is admitted only for daemon port')
+    }
+    if (
+      message.port !== 'auto'
+      && (!Number.isInteger(message.port) || message.port < 0 || message.port > 65535)
+    ) {
+      throw new Error('INPUT_UNQUALIFIED: NATIVE_RUN_PROFILE_DAEMON port must be auto or an integer in 0..65535')
+    }
+  }
   const expectExitFailure = message.expectExitFailure === true
   if (runtime.cliPending !== undefined) {
     throw new Error(`NATIVE_CLI_BUSY: daemon ${String(runtime.cliPending.verb)} is still in flight`)
@@ -5142,7 +5154,7 @@ async function handleNativeRunProfileDaemon(message) {
     throw new Error(`NATIVE_CLI_NOT_QUIESCED: a previous daemon child is not proven reaped (${previousFence.state}, pid ${String(previousFence.pid)})`)
   }
   const nativeProcess = scene.kind === 'process'
-  const readOnly = verb === 'status' || verb === 'logs'
+  const readOnly = verb === 'status' || verb === 'logs' || verb === 'port'
   if (!readOnly) {
     const verified = await observeNativeService({ runStatus: false })
     const decision = allowNativeMutation({
@@ -5157,7 +5169,7 @@ async function handleNativeRunProfileDaemon(message) {
   }
   let result
   try {
-    result = await runNativeCli(verb, { mutating: !readOnly, autostart })
+    result = await runNativeCli(verb, { mutating: !readOnly, autostart, port: message.port })
     // Every successful official mutation is verified against the real manager
     // before the Worker receives the exit facts; a pure read already is its own
     // observation.
@@ -14808,11 +14820,21 @@ function validateIndependentDaemonInput(message) {
       throw new Error('INPUT_UNQUALIFIED: daemon logs lines must be an integer in 1..1000')
     }
   }
+  if (message.port !== undefined) {
+    if (verb !== 'port') throw new Error('INPUT_UNQUALIFIED: only daemon port accepts a port value')
+    if (
+      message.port !== 'auto'
+      && (!Number.isInteger(message.port) || message.port < 0 || message.port > 65535)
+    ) {
+      throw new Error('INPUT_UNQUALIFIED: daemon port value must be auto or an integer in 0..65535')
+    }
+  }
   return {
     verb,
     label,
     backend: verb === 'status' ? (message.backend ?? 'omitted') : undefined,
     lines: verb === 'logs' ? message.lines : undefined,
+    port: verb === 'port' ? message.port : undefined,
   }
 }
 
@@ -14843,9 +14865,10 @@ function beginIndependentDaemonProducer(label, verb) {
   return producer
 }
 
-function independentDaemonArgv(verb, lines) {
+function independentDaemonArgv(verb, lines, port) {
   const argv = ['--profile', 'pi-tui', 'daemon', verb]
   if (verb === 'logs' && lines !== undefined) argv.push('--lines', String(lines))
+  if (verb === 'port' && port !== undefined) argv.push(String(port))
   return argv
 }
 
@@ -14855,7 +14878,7 @@ function spawnIndependentDaemonProducer(producer, backend) {
   if (backend !== undefined && backend !== 'omitted') env.DSH_PI_TUI_BACKEND = backend
   const sponsored = spawnTrackedOnce(
     scene.installation.dshInvocation,
-    independentDaemonArgv(producer.verb, producer.lines),
+    independentDaemonArgv(producer.verb, producer.lines, producer.port),
     scene.installation.profileDir,
     env,
     `${producer.label} independent daemon ${producer.verb}`,
@@ -15208,33 +15231,39 @@ async function runIndependentDaemonProducer(producer, backend, options = {}) {
     const exit = producer.exit
     if (captureRequired && producer.hostCandidate !== undefined) {
       const host = producer.hostCandidate
-      await processProbeHold('independent-daemon-host-captured', {
-        workerPid: receipt.worker?.pid,
-        workerPpid: receipt.worker?.ppid,
-        workerBirth: receipt.worker?.birth,
-        producerId: producer.producerId,
-        label: producer.label,
-        verb: producer.verb,
-        cliPid: producer.helper.child.pid,
-        cliBirth: producer.helper.birth,
-        hostPid: host.pid,
-        hostBirth: host.birth,
-        hostPpid: host.ppidAtCapture,
-        hostParentBirth: host.parentBirthAtCapture,
-        scopeId: processScope.scopeId,
-        registry: publicPathPresence(join(processScope.dir, 'instance.json'), 'independent daemon checkpoint registry'),
-        helperFinished: producer.helper.finished === true,
-        ackOutstanding: true,
-      })
-      const files = await waitForIndependentDaemonHostMaterial(producer)
-      const authentication = await waitForPublicHostAuthentication(producer, files.registry, files.launch, 120_000)
-      host.authenticatedAt = authentication.authenticatedAt
-      host.identity = authentication.identity
-      commitIndependentDaemonHost(producer, files)
+      if (exit.code !== 0) {
+        await waitForPublicHostTerminal(host, `${producer.label} failed Host candidate`, 30_000)
+        host.settled = true
+        host.reclaimed = true
+      } else {
+        await processProbeHold('independent-daemon-host-captured', {
+          workerPid: receipt.worker?.pid,
+          workerPpid: receipt.worker?.ppid,
+          workerBirth: receipt.worker?.birth,
+          producerId: producer.producerId,
+          label: producer.label,
+          verb: producer.verb,
+          cliPid: producer.helper.child.pid,
+          cliBirth: producer.helper.birth,
+          hostPid: host.pid,
+          hostBirth: host.birth,
+          hostPpid: host.ppidAtCapture,
+          hostParentBirth: host.parentBirthAtCapture,
+          scopeId: processScope.scopeId,
+          registry: publicPathPresence(join(processScope.dir, 'instance.json'), 'independent daemon checkpoint registry'),
+          helperFinished: producer.helper.finished === true,
+          ackOutstanding: true,
+        })
+        const files = await waitForIndependentDaemonHostMaterial(producer)
+        const authentication = await waitForPublicHostAuthentication(producer, files.registry, files.launch, 120_000)
+        host.authenticatedAt = authentication.authenticatedAt
+        host.identity = authentication.identity
+        commitIndependentDaemonHost(producer, files)
+      }
     }
     if (options.race === true) return await independentDaemonResult(producer, undefined, undefined, true)
     if (producer.verb === 'start') {
-      if (producer.hostCandidate !== undefined) {
+      if (exit.code === 0 && producer.hostCandidate !== undefined) {
         return await independentDaemonResult(producer, producer.hostCandidate)
       }
       const warmHost = options.warmHost
@@ -15293,7 +15322,7 @@ async function handleIndependentDaemon(message) {
   assertIndependentDaemonScene('INDEPENDENT_DAEMON')
   assertLifecycleOpen('INDEPENDENT_DAEMON')
   assertNoBootstrapCliPatch('INDEPENDENT_DAEMON')
-  const { verb, label, backend, lines } = validateIndependentDaemonInput(message)
+  const { verb, label, backend, lines, port } = validateIndependentDaemonInput(message)
   if (independentDaemonProducers.some(producer => producer.settled !== true)) {
     throw new Error('INDEPENDENT_DAEMON: another independent daemon producer is still in flight')
   }
@@ -15329,6 +15358,7 @@ async function handleIndependentDaemon(message) {
   }
   const producer = beginIndependentDaemonProducer(label, verb)
   producer.lines = lines
+  producer.port = port
   try {
     return await runIndependentDaemonProducer(producer, backend, { cold, warmHost, previousHost, host: stopHost })
   } catch (error) {

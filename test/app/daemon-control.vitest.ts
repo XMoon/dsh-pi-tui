@@ -509,6 +509,7 @@ test('status with no Host and no unit reports stopped and never queries the mana
   assert.doesNotMatch(result.stderr, /fingerprint unavailable/u, 'with no comparison target status performs no build walk')
   assert.match(result.stdout, /^acp=unavailable$/mu, 'no live Host can never prove the ACP listener state')
   assert.doesNotMatch(result.stdout, /^acp-socket=/mu, 'an unproven ACP state prints no endpoint')
+  assert.doesNotMatch(result.stdout, /^port=/mu, 'a non-ready Host must never print a configured or historical port')
   assert.equal(existsSync(fx.scope.dir), false, 'status must never create the scope run directory')
   assert.deepEqual(systemctl.calls, [], 'no installed unit means NO systemctl call at all')
   assert.equal(acpObservations, 0)
@@ -532,6 +533,8 @@ test('status reports an enabled live ACP listener and the Linux logical socket',
   assertCode(result, 0)
   assert.match(result.stdout, /^host=ready$/mu)
   assert.match(result.stdout, /^acp=enabled$/mu)
+  assert.equal(result.stdout.trimEnd().split('\n').at(-1), 'port=4517',
+    'ready status appends the authenticated actual port after the existing fields')
   const socket = join(fx.scope.dir, 'acp.sock')
   assert.ok(
     result.stdout.split('\n').includes(`acp-socket=${socket}`),
@@ -638,6 +641,50 @@ test('the status formatter keeps the pre-ACP bytes and prints the ACP fields onl
     formatDaemonStatus({ ...base, acp: 'enabled', acpSocket: '/home/user/.dsh/run/dsh-pi-tui/scope/acp.sock' }),
     'profile=pi-tui\nmanager=process\nuser-manager=not-checked\nhost=ready\nunit=none\nunit-state=not-found\ncompatibility=compatible\npid=4242\ninstance=abcdef12\nacp=enabled\nacp-socket=/home/user/.dsh/run/dsh-pi-tui/scope/acp.sock\n',
   )
+  assert.equal(
+    formatDaemonStatus({
+      ...base,
+      acp: 'enabled',
+      acpSocket: '/home/user/.dsh/run/dsh-pi-tui/scope/acp.sock',
+      port: 4517,
+    }),
+    'profile=pi-tui\nmanager=process\nuser-manager=not-checked\nhost=ready\nunit=none\nunit-state=not-found\ncompatibility=compatible\npid=4242\ninstance=abcdef12\nacp=enabled\nacp-socket=/home/user/.dsh/run/dsh-pi-tui/scope/acp.sock\nport=4517\n',
+  )
+})
+
+test('status keeps the authenticated actual port when native manager inspection fails', async t => {
+  const fx = fixture(t)
+  writeOwnedUnit(fx)
+  const record = recordOf(fx.scope)
+  const result = await runDaemonControl({ verb: 'status' }, fx.profile, depsOf(fx, {
+    systemctl: async (args: readonly string[]) => args.includes('show')
+      ? exited(1, '', 'bus is broken')
+      : exited(0),
+    readRecord: () => record,
+    inspectProcess: () => 'alive',
+    authenticate: async () => ({ record, cookie: 'c', identity: record }),
+    observeAcpStatus: async () => ({ state: 'disabled' }),
+  }))
+  assertCode(result, 4, /MANAGER_OR_OS_FAILURE/u)
+  assert.match(result.stdout, /^host=ready$/mu)
+  assert.match(result.stdout, /^port=4517$/mu, 'manager failure must not discard the authenticated port fact')
+})
+
+test('status never prints a port when the Host identity is incompatible or unverifiable', async t => {
+  const fx = fixture(t)
+  const record = recordOf(fx.scope)
+  for (const authenticate of [
+    async () => { throw new LocalScopeError('HOST_PROTOCOL_INCOMPATIBLE', 'incompatible') },
+    async () => { throw new LocalScopeError('HOST_AUTH_FAILED', 'auth failed') },
+  ]) {
+    const result = await runDaemonControl({ verb: 'status' }, fx.profile, depsOf(fx, {
+      readRecord: () => record,
+      inspectProcess: () => 'alive',
+      authenticate,
+    }))
+    assertCode(result, 3)
+    assert.doesNotMatch(result.stdout, /^port=/mu)
+  }
 })
 
 // ── ACP stdio target: the ONE authenticated read-only launch seam ──────────
@@ -1320,6 +1367,8 @@ describe('completed start and restart requests report an unconfirmed expected re
       assert.match(result.stderr, /may already be committed; final verification failed/u)
       assert.match(result.stderr, /Run daemon status before retrying/u)
       assert.match(result.stderr, verb === 'start' ? /no longer alive/u : /did not produce a new Host instance/u)
+      assert.match(result.stderr, /daemon status.*daemon logs.*daemon port auto.*daemon port <number>/u,
+        'start/restart transition-uncertain failures carry the conditional recovery guidance')
       assert.equal(result.stdout, '')
     })
   }
@@ -3618,6 +3667,8 @@ test('start refuses an incompatible live Host without starting another one', asy
     ensureHost: async () => { ensured += 1; throw new Error('must not ensure') },
   }))
   assertCode(result, 3, /IDENTITY_OR_OWNERSHIP_REFUSED/u)
+  assert.doesNotMatch(result.stderr, /daemon port auto/u,
+    'ownership/authentication refusal is not a Host startup or OS failure')
   assert.equal(ensured, 0)
 })
 
@@ -3715,6 +3766,8 @@ test('start reports a manager error for an installed unit without falling back t
   }))
   assertCode(result, 4, /MANAGER_OR_OS_FAILURE/u)
   assert.doesNotMatch(result.stderr, /already.*committed|final verification failed/u, 'a pre-flight refusal committed no operation')
+  assert.match(result.stderr, /daemon status.*daemon logs.*daemon port auto.*daemon port <number>/u,
+    'start OS/startup failures carry the conditional recovery guidance')
   assert.equal(ensured, 0)
 })
 
