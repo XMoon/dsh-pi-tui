@@ -320,16 +320,18 @@ test('an advanced webserver override rejects saves and explains the advanced con
 test('daemon port separates a rejected write from a settled write whose policy is unconfirmed', async t => {
   const life = testLifecycle({ after: t.onTestFinished })
   const anchor = join(process.cwd(), 'package.json')
-  for (const [label, edit, code, classification, persisted] of [
-    ['pre-write refusal', async () => { throw new Error('official writer refused at /private/secret') }, 4, 'MANAGER_OR_OS_FAILURE', false],
-    ['settled without persistence', async () => {}, 5, 'TRANSITION_UNCERTAIN', false],
+  for (const [label, edit, code, classification, persisted, initialPatch] of [
+    ['pre-write refusal', async () => { throw new Error('official writer refused at /private/secret') }, 4, 'MANAGER_OR_OS_FAILURE', false, undefined],
+    ['idempotent pre-write refusal', async () => { throw new Error('official writer refused at /private/secret') }, 4, 'MANAGER_OR_OS_FAILURE', false, '- id: pi-tui-web-preferences\n  config:\n    port: 8080\n'],
+    ['settled without persistence', async () => {}, 5, 'TRANSITION_UNCERTAIN', false, undefined],
     ['editor rejection after persistence', async (files: ReturnType<typeof writeWebPreferencesProfile>) => {
       writeFileSync(files.patchPath, '- id: pi-tui-web-preferences\n  config:\n    port: 8080\n')
       throw new Error('rollback failed at /private/secret')
-    }, 5, 'TRANSITION_UNCERTAIN', true],
+    }, 5, 'TRANSITION_UNCERTAIN', true, undefined],
   ] as const) {
     const root = life.tempDir('daemon-host-port-outcome-')
     const files = writeWebPreferencesProfile(root, true, false, true)
+    if (initialPatch !== undefined) writeFileSync(files.patchPath, initialPatch)
     const ctx = new Context()
     ctx.provide('profileContext', {
       name: 'web-preferences-profile',

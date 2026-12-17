@@ -1151,6 +1151,13 @@ async function runDaemonPortControl(
     if (entries.length !== 1 || entry === undefined) {
       throw new PortControlFailure('no unique editable pi-tui-web-preferences entry exists in this profile')
     }
+    let policyAlreadyPresent = false
+    try {
+      const prior = readPersistentPolicy()
+      policyAlreadyPresent = prior.kind === 'policy' && prior.policy === policy
+    } catch {
+      policyAlreadyPresent = false
+    }
     try {
       await configEditor.edit(entry, () => {
         const homePatches = appBoot.loadOptionalPatches(
@@ -1180,6 +1187,9 @@ async function runDaemonPortControl(
     } catch (error) {
       if (error instanceof PortControlFailure) throw error
       if (error instanceof HostPortConfigurationError) throw new PortControlFailure(error.message)
+      if (policyAlreadyPresent) {
+        throw new PortControlFailure('the profile Host port policy could not be saved; fix the profile configuration and retry')
+      }
       let outcome: ReturnType<typeof analyzeHostPortStack>
       try {
         outcome = readPersistentPolicy()
