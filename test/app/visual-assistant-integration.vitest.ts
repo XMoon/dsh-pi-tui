@@ -5,8 +5,8 @@
  * `dsh_pi_tui_chart`, `dsh_pi_tui_svg` and `present_visual` tools. Their
  * committed events then flow through a real `TranscriptFolder`, the real
  * `SurfaceRuntime` repaint commit and the PiTui `TuiApp` mounted on a
- * `VirtualTerminal`. The runtime reads the exact live Session through the same
- * read-only snapshot seam the composition root injects in production.
+ * `VirtualTerminal`. Tests supply an explicit read-only visual snapshot; the
+ * production composition supplies none.
  *
  * NOT covered here: a physical terminal, a Remote log (deliberately absent),
  * and the native TSP renderer (PR3).
@@ -30,7 +30,6 @@ import SessionQuerySqlite from '@deepseek-ai/dsh-session-query-sqlite'
 import * as JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
 import { apply as applyVisualTools } from '../../src/app/host/visual-tools.ts'
 import { createSurfaceRuntime, type SurfaceEventRoutingSource, type SurfaceViewedChildPresentation } from '../../src/app/surface/runtime.ts'
-import { createVisualEventSnapshotProvider, type VisualEventSnapshotProvider } from '../../src/app/bootstrap/visual-snapshot.ts'
 import { createPresentationBridge } from '../../src/app/bootstrap/presentation-bridge.ts'
 import { installVirtualProcessTerminal } from '../support/runner-harness.ts'
 import { VirtualTerminal } from '../support/virtual-terminal.ts'
@@ -946,7 +945,7 @@ test('a synchronous subject switch inside setTranscript discards the old visual 
   }
 })
 
-test('the real ViewerRuntime folder/selection and production snapshot provider drive the visual surface', async (t) => {
+test('the real ViewerRuntime folder and selection drive the visual surface', async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
   const parent = await bootRealSession(life, 'viewer-parent')
   const child = await bootRealSession(life, 'viewer-child')
@@ -1009,26 +1008,6 @@ test('the real ViewerRuntime folder/selection and production snapshot provider d
   const read = viewer.read()
   assert.ok(read !== undefined, 'the real viewer owns the child folder/selection')
 
-  // The PRODUCTION selector closure is executed, not re-implemented here.
-  const provider = createVisualEventSnapshotProvider({
-    isRemote: () => false,
-    mainAgent: () => parent.agent,
-    viewedChildAgent: () => viewer.viewedChildAgent(),
-  })
-  const mainSnapshot = provider({ subjectKind: 'main', subjectId: parent.sessionId })
-  assert.equal(mainSnapshot?.sessionId, parent.sessionId, 'main selection returns the main Session')
-  const childSnapshot = provider({ subjectKind: 'viewed-child', subjectId: child.sessionId })
-  assert.equal(childSnapshot?.sessionId, child.sessionId, 'viewed-child selection returns the child Session')
-  assert.equal(provider({ subjectKind: 'viewed-child', subjectId: 'wrong-subject' }), undefined,
-    'a mismatched subject id is refused')
-  const remoteProvider = createVisualEventSnapshotProvider({
-    isRemote: () => true,
-    mainAgent: () => parent.agent,
-    viewedChildAgent: () => viewer.viewedChildAgent(),
-  })
-  assert.equal(remoteProvider({ subjectKind: 'main', subjectId: parent.sessionId }), undefined,
-    'Remote fails closed instead of inventing a log')
-
   const harness = mountSurface(
     new Map([
       [parent.sessionId, snapshotOf(parent)],
@@ -1045,7 +1024,6 @@ test('the real ViewerRuntime folder/selection and production snapshot provider d
         return current.folder
       },
       viewedChildAgent: () => viewer.viewedChildAgent(),
-      visualEventSnapshot: subject => provider(subject),
     },
   )
   try {
@@ -1080,21 +1058,21 @@ test('the real ViewerRuntime folder/selection and production snapshot provider d
 // ── official fork inheritance through the real production chain ───────────
 
 /**
- * Mount ONE fork subject through the REAL provider: the committed log's own
- * `session/end-seed` epochs are the only ancestry input, so inherited
- * publications replay on the FIRST frame — no async proof and no second
- * repaint.
+ * Mount ONE fork subject with its explicit committed-log snapshot. The log's
+ * own `session/end-seed` epochs are the only ancestry input, so inherited
+ * publications replay on the FIRST frame.
  */
 function mountForkSubject(
   session: RealSession,
   folder: TranscriptFolder,
 ): { readonly harness: SurfaceHarness } {
-  const provider = createVisualEventSnapshotProvider({
-    isRemote: () => false,
-    mainAgent: () => ({ session: session.session }),
-    viewedChildAgent: () => undefined,
+  const snapshot = snapshotOf(session)
+  const snapshotFor = (): VisualEventSnapshot => ({
+    session: snapshot.session,
+    sessionId: snapshot.sessionId,
+    seq: snapshot.seq,
+    events: asVisualSessionEvents(snapshot.events),
   })
-  const snapshotFor: VisualEventSnapshotProvider = subject => provider(subject)
   const harness = mountSurface(new Map(), session.sessionId, folder, { visualEventSnapshot: snapshotFor })
   return { harness }
 }

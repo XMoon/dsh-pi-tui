@@ -505,19 +505,6 @@ export function applyRunnerWithRuntime(
     // guarded writer stays hoisted with the runner scope so the terminal-total
     // fatal catch (outside the startup IIFE) can disable focus reporting too.
 
-    /**
-     * The exact live Session the visual sidecar may read: the main Direct
-     * attachment, or the mounted viewed child's Agent. The selection/fence
-     * logic lives in the testable wiring helper; Remote returns undefined and
-     * keeps PR1's Tool/Work behavior.
-     *
-     * Fork identity lives INSIDE the committed log as the `session/end-seed`
-     * event epoch, so this wiring owns no ancestry query, no async proof and no
-     * second repaint. Remote stays undefined because it has no trusted
-     * complete-log seam.
-     */
-    const visualEventSnapshotFor = () => undefined
-
     // A4: the mounted surface's ONE application owner. It owns the concrete
     // surface state (the opening journal + the unified status projection store,
     // the footer's single input) and the notification/focus presentation from
@@ -669,9 +656,6 @@ export function applyRunnerWithRuntime(
         runDetached('remote client extension inventory reconcile', () => reconcile(snapshot), { diag })
       },
       clientExtensionObservation: () => override.clientExtensionObservationSource?.(),
-      // The PR2 read-only visual snapshot supply: Direct main attachment or the
-      // mounted viewed child's exact Session, undefined on Remote.
-      visualEventSnapshotFor,
       // PR-C (TSP-7): the late-bound `/model` UI entry (see the
       // `openRegisteredModelPicker` declaration above). A click before the
       // assignment reaches the runtime's loud placeholder, never a fabricated
@@ -989,9 +973,7 @@ export function applyRunnerWithRuntime(
     retireOwnedSessionRef = sessionRuntime.retireOwnedSession
     // The semantic backend (server/client migration): the TUI consumes
     // Host domains through narrow ports, never ctx.* directly. The selected
-    // application runtime core supplies the backend (today always the Direct
-    // assembly owned by `runtime/direct/backend-direct.ts`); this runner only
-    // consumes it.
+    // application runtime core supplies the backend; this runner only consumes it.
     const backend = selectedRuntime.backend
     // ── PR2: the ONE CLI Session launch admission ───────────────────────────
     // `--session` (bare/query/full id) and `-c` are resolved HERE, after the

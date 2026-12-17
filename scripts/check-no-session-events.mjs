@@ -49,26 +49,12 @@ export const DEPRECATED_READER_PATTERNS = [
 ]
 
 /**
- * The frozen compatibility-debt baseline: every EXISTING production call of a
- * deprecated synchronous history reader, keyed by file + call + NORMALIZED
- * call-site line, each with the reason it may remain this round.
- *
- * This is NOT a per-file count allowance: a call whose file, call or
- * surrounding expression changes is a DIFFERENT call site and fails until it
- * is re-reviewed; a call that disappears leaves a STALE allowance and fails
- * until the entry is removed. `ownEvents()` has no allowance — its first
- * appearance fails immediately.
- *
- * NOTE: the compatibility plan's prose baseline listed only a subset of these
- * call sites; this allowlist is derived from the ACTUAL audited tree so the
- * gate passes on it (plan §4.6: the real tree must pass the baseline).
+ * The frozen compatibility-debt baseline: every remaining production call of
+ * a deprecated synchronous history reader, keyed by file + call + NORMALIZED
+ * call-site line. Production currently has none; a new call must use an async
+ * read seam instead.
  */
-// A5-2 moved the runner body (and these call sites) from `src/index.ts` to
-// `src/app/bootstrap.ts`; the debt moved WITH them, never doubled and never
-// absorbed by the surface.
-export const DEPRECATED_READER_ALLOWLIST = [
-  { file: 'src/app/bootstrap/visual-snapshot.ts', call: 'snapshotEvents', site: 'const rawEvents = session.snapshotEvents()', why: 'published-visual final-answer projection reads the EXACT current Session log and validates the official seed/cut; Remote returns undefined (no complete-log seam)' },
-]
+export const DEPRECATED_READER_ALLOWLIST = []
 
 /** Collect the .ts files of one directory tree (src only; no fixtures). */
 function collect(dir) {

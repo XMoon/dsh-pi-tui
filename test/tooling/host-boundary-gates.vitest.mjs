@@ -92,22 +92,34 @@ test('an allowlisted call cannot be swapped for a different call site in the sam
   const life = testLifecycle({ after: t.onTestFinished })
   // Same file as an allowance, DIFFERENT expression: a per-file count would
   // excuse it; the file + normalized call-site key must not.
-  const allowance = DEPRECATED_READER_ALLOWLIST.find(entry => entry.file === 'src/app/bootstrap/visual-snapshot.ts')
-  assert.ok(allowance !== undefined, 'the visual-snapshot reader debt entry exists')
+  const allowance = {
+    file: 'src/app/example.ts',
+    call: 'snapshotEvents',
+    site: 'const rawEvents = session.snapshotEvents()',
+    why: 'synthetic test allowance',
+  }
   const { root, path } = syntheticSource(life, 'gate-swap-', allowance.file, 'export const events = session.snapshotEvents()\n')
   const offenders = scanDeprecatedReaders([path], { root })
-  const { unallowed, stale } = classifyDeprecatedReaders(offenders)
+  const { unallowed, stale } = classifyDeprecatedReaders(offenders, [allowance])
   assert.equal(unallowed.length, 1, 'a renamed/moved call site must not be excused')
   assert.ok(stale.some(entry => entry.file === allowance.file), 'the original allowance is now stale')
 })
 
 test('the exact allowlisted call site is accepted and leaves no stale allowance', (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
-  const allowance = DEPRECATED_READER_ALLOWLIST.find(entry => entry.file === 'src/app/bootstrap/visual-snapshot.ts')
-  assert.ok(allowance !== undefined)
+  const allowance = {
+    file: 'src/app/example.ts',
+    call: 'snapshotEvents',
+    site: 'const rawEvents = session.snapshotEvents()',
+    why: 'synthetic test allowance',
+  }
   const { root, path } = syntheticSource(life, 'gate-allow-', allowance.file, `${allowance.site}\n`)
   const offenders = scanDeprecatedReaders([path], { root })
   const { unallowed, stale } = classifyDeprecatedReaders(offenders, [allowance])
   assert.deepEqual(unallowed, [])
   assert.deepEqual(stale, [])
+})
+
+test('the production deprecated-reader allowlist is empty', () => {
+  assert.deepEqual(DEPRECATED_READER_ALLOWLIST, [])
 })
