@@ -27,6 +27,8 @@ import {
 import { basename, dirname, join } from 'node:path'
 import {
   LOCAL_PROTOCOL,
+  LocalHostPublicationChangedError,
+  LocalHostReplacementObservationError,
   LocalScopeError,
   parseProcessStat,
   readLinuxStarttime,
@@ -672,14 +674,22 @@ export function readLocalRecord(scope: Pick<ProfileScopeIdentity, 'dir' | 'scope
 export function readLaunchMaterial(scope: Pick<ProfileScopeIdentity, 'dir'>, record: LocalInstanceRecord, dshAnchor?: string): LocalLaunchMaterial {
   const value = readPrivateJsonFile(join(scope.dir, LAUNCH_FILE), MAX_LAUNCH_BYTES, 'launch.json', dshAnchor)
   if (value === undefined) {
-    throw new LocalScopeError('LOCAL_FILE_UNSAFE', 'local discovery: instance.json has no matching launch.json')
+    throw new LocalHostPublicationChangedError(
+      'LOCAL_FILE_UNSAFE',
+      'launch-missing',
+      'local discovery: instance.json has no matching launch.json',
+    )
   }
   const launch = assertExactObject(value, LAUNCH_KEYS, 'launch.json')
   if (launch.schema !== 1) throw new LocalScopeError('LOCAL_FILE_UNSAFE', 'local discovery: launch.json.schema must be 1')
   const instanceId = requireString(launch, 'instanceId', 'launch.json')
   const connectUrl = requireString(launch, 'connectUrl', 'launch.json')
   if (instanceId !== record.instanceId) {
-    throw new LocalScopeError('HOST_IDENTITY_MISMATCH', 'local discovery: launch.json names a different Host instance')
+    throw new LocalHostPublicationChangedError(
+      'HOST_IDENTITY_MISMATCH',
+      'instance-replaced',
+      'local discovery: launch.json names a different Host instance',
+    )
   }
   assertConnectUrl(connectUrl, record)
   return { schema: 1, instanceId, connectUrl }
@@ -1037,6 +1047,71 @@ export async function ensureLocalHost(options: EnsureLocalHostOptions): Promise<
     await delay(REGISTRY_POLL_INTERVAL_MS)
   }
   throw new LocalScopeError('HOST_START_TIMEOUT', `local discovery: no ready Host registry appeared within ${String(REGISTRY_WAIT_TIMEOUT_MS / 1000)}s`)
+}
+
+/** Read-only bounded observation of the successor publication for one old Host. */
+export interface ObserveReplacementHostOptions {
+  readonly scope: LocalDiscoveryScope
+  readonly previous: LocalInstanceRecord
+  readonly cancelled?: () => boolean
+  readonly now?: () => number
+  readonly delay?: (ms: number) => Promise<void>
+  /** Injectable liveness classification; production uses the existing exact kernel check. */
+  readonly inspectProcess?: (record: LocalInstanceRecord) => 'alive' | 'dead'
+}
+
+/**
+ * Wait for one different live Host publication in the same scope after the
+ * old Host's exact kernel birth is terminal. This performs no ensure, spawn,
+ * signal, admin/manager query or file creation; the returned record is still
+ * only a candidate for the replacement Client's full authentication.
+ */
+export async function observeReplacementHost(options: ObserveReplacementHostOptions): Promise<LocalInstanceRecord> {
+  const now = options.now ?? Date.now
+  const wait = options.delay ?? ((ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms)))
+  const cancelled = options.cancelled ?? (() => false)
+  const inspect = options.inspectProcess ?? ((record: LocalInstanceRecord) => inspectHostProcess(record))
+  const deadline = now() + REGISTRY_WAIT_TIMEOUT_MS
+  let previousTerminal = false
+  let previousObservedAlive = false
+  const checkCancelled = (): void => {
+    if (cancelled()) throw new Error('local discovery: Host replacement observation was cancelled')
+  }
+  for (;;) {
+    checkCancelled()
+    if (!previousTerminal) {
+      const current = inspect(options.previous)
+      previousObservedAlive = current === 'alive'
+      previousTerminal = current === 'dead'
+    }
+    if (previousTerminal) {
+      // Missing/old/dead candidates are normal while the successor publishes.
+      // Strict read failures and an unreadable candidate identity propagate
+      // immediately and never authorize a spawn.
+      const candidate = readLocalRecord(options.scope)
+      if (candidate !== undefined && candidate.instanceId !== options.previous.instanceId) {
+        const state = inspect(candidate)
+        if (state === 'alive') {
+          assertClientHostCompatible(candidate, options.scope)
+          checkCancelled()
+          return candidate
+        }
+      }
+    }
+    if (now() >= deadline) break
+    await wait(Math.min(REGISTRY_POLL_INTERVAL_MS, Math.max(0, deadline - now())))
+  }
+  checkCancelled()
+  if (previousObservedAlive && !previousTerminal) {
+    throw new LocalHostReplacementObservationError(
+      'old-host-alive',
+      'local discovery: the previous Host is still running; Host replacement was not confirmed within 60s',
+    )
+  }
+  throw new LocalHostReplacementObservationError(
+    'no-successor',
+    'local discovery: no different live Host became available in this Profile within 60s',
+  )
 }
 
 /** Publish through an exclusively-created same-directory temp file: POSIX mode

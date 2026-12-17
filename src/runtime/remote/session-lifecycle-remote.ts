@@ -936,7 +936,7 @@ export class RemoteSessionLifecycle implements SessionLifecycle {
     try {
       grant = await scope.reserve(
         request.sessionId,
-        request.handoffRestore === true ? { handoff: true } : undefined,
+        request.handoffRestore === 'same-host-transfer' ? { handoff: true } : undefined,
       )
     } catch (error) {
       scope.end()

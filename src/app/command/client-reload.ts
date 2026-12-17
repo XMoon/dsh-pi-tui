@@ -15,7 +15,7 @@
  */
 
 import type { ClientReloadRequestResult } from '../application-runtime.ts'
-import { clientReloadRefusal } from '../remote-process/client-reload-safety.ts'
+import { clientReloadRefusal, type ClientReloadSafetyFacts } from '../remote-process/client-reload-safety.ts'
 import type { ClientReloadCommandResult } from '../../commands.ts'
 
 /** The live Client-local facts of ONE reload decision, read at gesture time. */
@@ -45,7 +45,7 @@ export interface ClientReloadCommandFacts {
 
 /** The ONE process request and the live facts it is gated by. */
 export interface ClientReloadCommandOptions {
-  readonly facts: ClientReloadCommandFacts
+  readonly facts: ClientReloadCommandFacts | (() => ClientReloadSafetyFacts)
   readonly request: () => ClientReloadRequestResult
 }
 
@@ -60,17 +60,20 @@ export function createClientReloadCommandRequest(
   options: ClientReloadCommandOptions,
 ): () => ClientReloadCommandResult {
   return () => {
-    const reason = clientReloadRefusal({
-      supported: options.facts.supported(),
-      capable: options.facts.capable(),
-      ready: options.facts.ready(),
-      draftText: options.facts.draftText(),
-      stagedImageCount: options.facts.stagedImageCount(),
-      stagedFileCount: options.facts.stagedFileCount(),
-      unsettledUserWrite: options.facts.hasUnsettledUserWrite(),
-      unsettledInteraction: options.facts.hasUnsettledInteraction(),
-      unsettledTransition: options.facts.hasUnsettledTransition(),
-    })
+    const facts = typeof options.facts === 'function' ? options.facts() : options.facts
+    const reason = clientReloadRefusal('hasUnsettledUserWrite' in facts
+      ? {
+          supported: facts.supported(),
+          capable: facts.capable(),
+          ready: facts.ready(),
+          draftText: facts.draftText(),
+          stagedImageCount: facts.stagedImageCount(),
+          stagedFileCount: facts.stagedFileCount(),
+          unsettledUserWrite: facts.hasUnsettledUserWrite(),
+          unsettledInteraction: facts.hasUnsettledInteraction(),
+          unsettledTransition: facts.hasUnsettledTransition(),
+        }
+      : facts)
     if (reason !== undefined) return { kind: 'refused', reason }
     return options.request()
   }

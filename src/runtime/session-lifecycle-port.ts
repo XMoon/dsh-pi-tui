@@ -158,16 +158,18 @@ export interface ForkResult {
 /** Open a persisted session (the ordinary Client semantic:
  * `select/open this Session`, NOT `resume a Host Agent`). The Direct adapter
  * resolves the persisted preset and activation fallback internally. */
+export type ClientHandoffRestoreMode = 'same-host-transfer' | 'host-replacement'
+
 export interface OpenSessionRequest {
   /** The persisted Session identity to open. */
   sessionId: string
   /** Client-local open cancellation; never serialized. */
   signal?: AbortSignal
-  /** True ONLY for a real Client reexec child restoring the confirmed exact
-   *  Session. The Daemon adapter then performs the private handoff transfer
-   *  instead of an ordinary explicit-share reservation; no public
-   *  `--session`/`-c`/`--preset` launch may set it. */
-  handoffRestore?: true
+  /** The narrow handoff discriminator for a real Client reexec child restoring
+   *  a confirmed exact Session. Only the same-Host transfer holds a parent
+   *  claim to move; a replacement Host performs the ordinary fresh reservation.
+   *  No public `--session`/`-c`/`--preset` launch may set it. */
+  handoffRestore?: ClientHandoffRestoreMode
 }
 
 /** A Remote-only Client Session generation owner: one official

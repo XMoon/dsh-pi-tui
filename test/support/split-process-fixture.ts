@@ -372,7 +372,7 @@ export interface SplitProcessClientExitFacts {
 
 export type ProcessClientTerminalMode =
   | 'normal' | 'sigint' | 'hmr-failure' | 'terminal-owner-loss' | 'business-kill'
-  | 'business-hangup' | 'host-replacement-refusal'
+  | 'business-hangup' | 'host-replacement-refusal' | 'host-stop-disconnect'
 export type ProcessStartupStopStage = 'domain' | 'surface' | 'loader-gate' | 'before-start'
 export type ProcessClientExpectedFailure = 'client-domain-module-absent'
 

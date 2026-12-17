@@ -792,7 +792,7 @@ test.skipIf(process.platform === 'win32')('a reexec handoff transfers the exact 
   // The REAL kernel child restores the same Session through the only transfer
   // path; the Host moves the claim in one commit and marks the parent handed off.
   const childWindow = await mountWindow(life, hostRuntime.carrier, helpers.childIdentity)
-  const childOpen = await childWindow.lifecycle.open({ sessionId: blankId, handoffRestore: true })
+  const childOpen = await childWindow.lifecycle.open({ sessionId: blankId, handoffRestore: 'same-host-transfer' })
   assert.equal(childOpen.outcome.kind, 'opened', `child handoff open: ${childOpen.ownership}/${childOpen.outcome.kind}`)
   if (childOpen.outcome.kind !== 'opened') return
   const parentRecordAfter = allocationService.recordOf(helpers.parentIdentity.pid)
@@ -823,7 +823,7 @@ test.skipIf(process.platform === 'win32')('a reexec handoff transfers the exact 
   // A process that is not the real kernel child cannot take the same handoff.
   const foreign = await startHelper(life)
   const foreignWindow = await mountWindow(life, hostRuntime.carrier, foreign.identity)
-  const foreignHandoff = await foreignWindow.lifecycle.open({ sessionId: blankId, handoffRestore: true })
+  const foreignHandoff = await foreignWindow.lifecycle.open({ sessionId: blankId, handoffRestore: 'same-host-transfer' })
   assert.equal(foreignHandoff.outcome.kind, 'unavailable',
     'a non-child process must not be able to use the handoff transfer')
 
@@ -835,7 +835,7 @@ test.skipIf(process.platform === 'win32')('a reexec handoff transfers the exact 
     hostRuntime.carrier,
     claimedParentIdentity(foreign.identity, helpers.parentIdentity),
   )
-  const spoofedHandoff = await spoofedWindow.lifecycle.open({ sessionId: blankId, handoffRestore: true })
+  const spoofedHandoff = await spoofedWindow.lifecycle.open({ sessionId: blankId, handoffRestore: 'same-host-transfer' })
   assert.equal(spoofedHandoff.outcome.kind, 'unavailable',
     'a claimed foreign ppid must not authorize the handoff transfer')
   childOpen.outcome.handle.client?.release()
@@ -881,7 +881,7 @@ test.skipIf(process.platform === 'win32')('a handoff gap keeps the blank from a 
     'the parent gap hold excludes the same-workspace competitor')
 
   const childWindow = await mountWindow(life, hostRuntime.carrier, helpers.childIdentity)
-  const childOpen = await childWindow.lifecycle.open({ sessionId: blankId, handoffRestore: true })
+  const childOpen = await childWindow.lifecycle.open({ sessionId: blankId, handoffRestore: 'same-host-transfer' })
   assert.equal(childOpen.outcome.kind, 'opened', `child handoff: ${childOpen.ownership}/${childOpen.outcome.kind}`)
   if (childOpen.outcome.kind !== 'opened') return
 
@@ -937,7 +937,7 @@ test.skipIf(process.platform === 'win32')('a parent death before transfer refuse
     readKernelProcess(helpers.parentIdentity.pid).kind === 'gone', 10_000)
 
   const childWindow = await mountWindow(life, hostRuntime.carrier, helpers.childIdentity)
-  const childHandoff = await childWindow.lifecycle.open({ sessionId: blankId, handoffRestore: true })
+  const childHandoff = await childWindow.lifecycle.open({ sessionId: blankId, handoffRestore: 'same-host-transfer' })
   assert.equal(childHandoff.outcome.kind, 'unavailable',
     'a dead parent must not hand off, and the failed handoff must not become an ordinary resume')
   assert.equal(childWindow.client.sessions.binding(SessionId(blankId)), undefined,
