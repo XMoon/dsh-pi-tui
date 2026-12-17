@@ -19,35 +19,33 @@ English | [简体中文](README.md)
 
 ## Installation and upgrade
 
-**Important: 0.6.0 is incompatible with DSH 0.2.3 and newer versions (including prereleases), and with DSH 0.2.2-rc.2 and older. Do not independently upgrade DSH to the latest version.**
-
-**Upgrading from an old Host:** the protocol changes from `local/2` to `local/3`. Finish in-flight Turns/Jobs, back up the Profile, Sessions and required data, and stop the old Host using its matching CLI before installing the new version:
+**Upgrading from an older version:** finish in-flight Turns/Jobs, back up the Profile, Sessions and required data, and explicitly stop the old Host using its matching CLI before installing the matched new DSH and TUI. Changing DSH runtime is not a hot upgrade; see the [compatibility guide](docs/user/dsh-compatibility.md) for data migration and rollback.
 
 ~~~sh
 dsh --profile pi-tui daemon stop
 ~~~
 
-A newer Client does not automatically stop or replace an incompatible Host. If already upgraded, follow the controlled stop/restart procedure in the [Daemon guide](docs/user/daemon.md). Changing DSH runtime is not a hot upgrade; in-place rollback across DSH data versions is not guaranteed.
+If the TUI was already updated, follow the controlled stop/restart procedure in the [Daemon guide](docs/user/daemon.md).
 
-### Exact version pairing (0.6.0)
+### Exact version pairing (0.7.0)
 
-**0.6.0 requires Node.js ≥24.9.0 and DSH `>=0.2.2-rc.3 <0.2.3-0`. DSH 0.2.2-rc.5 is recommended** (the exact qualification target for this release). For a reproducible installation, pin both package versions:
+**0.7.0 requires Node.js `^24.22.3 || >=26.13.1` and DSH `>=0.3.0-rc.2 <0.3.1-0`. DSH 0.3.0-rc.3 is recommended** (the exact qualification target for this release). For a reproducible installation, pin both package versions:
 
 ~~~sh
-npm install -g --allow-scripts=@deepseek-ai/dsh-subprocess-local,koffi,node-pty @deepseek-ai/dsh@0.2.2-rc.5
-dsh plugin --profile pi-tui -- add @xmoon76/dsh-pi-tui@0.6.0
+npm install -g --allow-scripts=@deepseek-ai/dsh-subprocess-local,koffi,node-pty @deepseek-ai/dsh@0.3.0-rc.3
+dsh plugin --profile pi-tui -- add @xmoon76/dsh-pi-tui@0.7.0
 dsh --profile pi-tui
 ~~~
 
 | TUI | DSH | Status |
 |---|---|---|
-| `0.6.0` | `>=0.2.2-rc.3 <0.2.3-0`; recommended `0.2.2-rc.5` | **This release** |
+| `0.7.0` | `>=0.3.0-rc.2 <0.3.1-0`; recommended `0.3.0-rc.3` | **This release** |
+| `0.6.0` | `>=0.2.2-rc.3 <0.2.3-0`; recommended `0.2.2-rc.5` | Historical compatible release |
 | `0.5.6` | `0.2.2-rc.1` | Historical compatible release |
-| `0.5.5` | `0.2.1-rc.5` | Historical compatible release |
 
 **Fresh install:** The DSH plugin command above installs the TUI without manually adding `@deepseek-ai/dsh-client-store`, `zustand` or `immer`. A failed Daemon Client startup reports its own `$DSH_HOME/logs/pi-tui-client/startup-*.log` file; `daemon logs` covers Host logs only.
 
-The npm `@latest` tag follows the published stable line; use the exact pairing above for reproducible 0.6.0 installations. See the [compatibility guide](docs/user/dsh-compatibility.md) for historical pairings.
+The npm `@latest` tag follows the published stable line; use the exact pairing above for reproducible 0.7.0 installations. See the [compatibility guide](docs/user/dsh-compatibility.md) for historical pairings.
 
 ### Install and upgrade with dsh-pi-ctl
 
@@ -56,19 +54,19 @@ With a compatible DSH already installed, the optional companion CLI [dsh-pi-ctl]
 First installation and launch:
 
 ~~~sh
-npm install -g @xmoon76/dsh-pi-ctl --registry=https://registry.npmjs.org
-dsh-pi-ctl --profile pi-tui install
-dsh-pi-ctl --profile pi-tui tui
+npm install -g @xmoon76/dsh-pi-ctl
+dsh-pi-ctl install
+dsh-pi-ctl tui
 ~~~
 
 For an existing PiTUI installation, check the recommended version first, then follow the safe upgrade requirements above:
 
 ~~~sh
-dsh-pi-ctl --profile pi-tui upgrade --check
-dsh-pi-ctl --profile pi-tui upgrade
+dsh-pi-ctl upgrade --check
+dsh-pi-ctl upgrade
 ~~~
 
-To pin installation or upgrade to 0.6.0, use `dsh-pi-ctl --profile pi-tui install 0.6.0` or `dsh-pi-ctl --profile pi-tui upgrade 0.6.0`. CTL does not automatically upgrade DSH or start, stop or restart the Host during installation or upgrade.
+To pin installation or upgrade to 0.7.0, use `dsh-pi-ctl install 0.7.0` or `dsh-pi-ctl upgrade 0.7.0` (with a compatible DSH installed). CTL does not automatically upgrade DSH or start, stop or restart the Host during installation or upgrade.
 
 ### Next / npm line (validation)
 
@@ -86,7 +84,7 @@ dsh --profile pi-tui
 It supports launching, installing and upgrading PiTUI, Daemon management, Session queries and prompt submission, live observation and explicit live Question / Approval interaction.
 Native commands attach to an existing same-user local Daemon Host and share Sessions with the TUI without installing another Agent Runtime.
 
-Supports Linux, macOS and Windows x64. The recommended pairing for CTL 0.1.0 is PiTUI 0.6.0 + DSH `0.2.2-rc.5`; see the companion project for compatibility details and usage.
+Supports Linux, macOS and Windows x64. The native commands in `dsh-pi-ctl` 0.1.1 require stable PiTUI ≥0.6.0 and Native API 1; the installed SDK decides DSH runtime and Host wire compatibility. See the companion project for compatibility details and usage.
 
 See the installation and upgrade instructions above; run `dsh-pi-ctl --help` for available commands.
 
@@ -94,15 +92,15 @@ See the installation and upgrade instructions above; run `dsh-pi-ctl --help` for
 
 ### Agents, tasks and sessions
 
-- **Agent and tools:** streamed Markdown, Thinking / Tool / Context disclosure, approvals and Questions, model/reasoning-effort selection, Plan, Goal and Todo.
+- **Agent and tools:** streamed Markdown, Thinking / Tool / Context disclosure, approvals and Questions, model/reasoning-effort selection, Plan, Goal and Todo; `apply_patch` multi-file diffs, `web_search` / `web_fetch` metadata and semantic-tone model badges are shown.
 - **Session Browser and workspaces:** `/sessions` offers Workspace/Tree/Flat views, Activity/Updated sorting, archive filters, pin/unpin, rename and fork. `F2` opens Details; `Space` reads the committed Transcript without switching Sessions. Select a registered Workspace and press `F3` to rename, reorder or remove its registration without deleting files or Sessions. Supports `/new`, `/resume`, `/fork`, `/rewind`, `--session` and `--continue`. Automatic new Sessions may reuse eligible unclaimed blanks, while explicit resume permits intentional sharing.
 - **Team / Subagent / Job:** toggle Root Agent Team in `/model`; `/tasks` displays Work/Team, nested Subagents and Jobs. Subagents are expanded by default; retained Job history is optionally disclosed.
-- **Presets:** bare `/preset` opens a two-page Catalog + Details surface — search, Built-in/Custom groups and state chips; browsing and reading Details never write. Only the explicit bottom actions `Use next` / `Use session` and `Set default` apply a preset or save the new-session default. `/preset status`, `/preset default [<id>]` and `/preset <id>` remain available.
+- **Presets:** bare `/preset` opens a two-page Catalog + Details surface — search, Built-in/Custom groups and state chips; browsing and reading Details never write. Only the explicit bottom actions `Use next` / `Use session` and `Set default` apply a preset or save the new-session default. `/preset status`, `/preset default [<id>]` and `/preset <id>` remain available; the official built-in catalog includes the `chat` preset.
+- **Action Cards:** completed root-Session answers can surface official proposals, with `/card` for Details, approval, dismissal or enabling; `Settings → Conversation → Action cards` controls the Host switch.
 - **Input and shell:** `@file` completion, image and file attachments, `Ctrl+V` image paste, `!` / `!!` Host Shell, external editor, customizable Footer. On Windows, `!` / `!!` run on the Host with the official PowerShell shell; the sandbox uses DSH's ACL backend with partial enforcement, and native command/variable/git completion is unavailable (ordinary path completion remains).
 - **Reading and search:** `/display` switches Full / Focus / Compact (Compact by default when unset; explicit preferences are preserved), with Transcript View / Full search, folding and `Ctrl+R` prompt history search. Daemon uses Host history with cross-Client search, progressive results and automatic paging; Up/Down recalls the current Session, and an unused blank Session can temporarily borrow same-directory history.
-- **Settings and plugins:** unified adaptive Settings layouts, grouped configuration editing, Web Search / Fetch and MCP workbenches, Computer Use application management, provider authorization and credentials, approvals, Plugin Manager, dynamic Extension Settings and Client-local `./tui` plugin loading.
+- **Settings and plugins:** unified adaptive Settings layouts, grouped configuration editing, Web Search / Fetch and MCP workbenches (including OAuth diagnostics), Computer Use application management, provider authorization and credentials, approvals, Plugin Manager, dynamic Extension Settings and Client-local `./tui` plugin loading.
 - **Images and delivery:** terminal-gated image/static SVG/charts, `/view-image`, `/deliverables`, `/export`; Kitty, SIXEL and supported iTerm2 paths.
-- **Optional experimental renderer:** `DSH_PI_TUI_RENDERER=tsp` enables a subset of Tern TSP native Transcript/Work Hub interactions; it does not replace every PiTui Settings/Plugins surface.
 
 ### Useful commands and default keys
 
@@ -111,6 +109,7 @@ See the installation and upgrade instructions above; run `dsh-pi-ctl --help` for
 | `/sessions` · `/resume` · `/new` | Find or start sessions |
 | `/model` · `/tasks` · `/plan` · `/goal` | Models, jobs and Agent modes |
 | `/preset` | Browse/apply a session preset or save the new-session default |
+| `/card` | View, approve, enable or dismiss Action Cards |
 | `/settings` · `/plugins` · `/keybindings` | Configuration and extensions |
 | `/display` · `/export` · `/deliverables` | Reading and exporting |
 | `Ctrl+F` · `Ctrl+Shift+F` | Rendered-view / available Session-history search |
@@ -130,6 +129,10 @@ The usual Daemon TUI `/exit` / `/quit` **detaches the Client, not the Host**. Wh
 
 ~~~sh
 dsh --profile pi-tui daemon status
+dsh --profile pi-tui daemon port          # Inspect next-cold-start port policy
+dsh --profile pi-tui daemon port 8080     # Require a fixed port
+dsh --profile pi-tui daemon port auto     # Prefer 3081; allocate when occupied
+dsh --profile pi-tui daemon port 0        # Always request an OS-assigned port
 dsh --profile pi-tui daemon logs --lines 200
 dsh --profile pi-tui daemon start
 dsh --profile pi-tui daemon stop
@@ -141,11 +144,15 @@ dsh --profile pi-tui daemon install --autostart  # macOS login + recovery; Windo
 dsh --profile pi-tui daemon uninstall # Linux / macOS; Windows login task
 ~~~
 
+The Host HTTP port defaults to `auto`, preferring `127.0.0.1:3081`; use `daemon port 0` to always request an OS-assigned port, or specify a fixed port. `daemon port` saves the next-cold-start policy without changing a running Host and takes effect after an explicit `daemon restart`; authenticated ready `daemon status` prints the actual port. See the [Daemon guide](docs/user/daemon.md#inspect-and-manage-one-profile).
+
 Windows supports the independent Host, interactive Daemon Client, management commands, official Web frontend and local ACP (Named Pipe). Plain `daemon install` is unavailable; `daemon install --autostart` registers a login task for the current ordinary user, and `daemon uninstall` removes the task without stopping the independent Host. Windows does not support `/reload-client`; use `/exit` and relaunch to adopt an updated build.
 
 `daemon install` only creates or verifies the optional Profile service definition or login task; it does **not** start, enable or migrate the Host. Linux uses install then explicit enable; macOS supports `--autostart` on a fresh install (login and abnormal-exit recovery); Windows `--autostart` is login-only. Existing service definitions are not automatically rewritten. `daemon stop` and `restart` may interrupt in-flight Turns/Jobs across Clients; a running manager is not Host readiness. See the [Daemon guide](docs/user/daemon.md#optional-os-supervision).
 
-Only within the same DSH runtime and compatible wire protocol can an existing Host continue serving work after a package update; explicitly run `daemon restart` to adopt new Host code. Across the 0.6.0 protocol boundary, follow the stop-before-upgrade procedure above. No routine uninstall is needed for compatible existing service definitions. See the [Daemon guide](docs/user/daemon.md).
+On Linux and macOS, after an explicit `daemon stop` or `daemon restart` stops or replaces the Host, a safe idle PiTui Client waits up to 60 seconds to attach to a compatible new Host in the same Profile and reopens the same committed Session or sessionless view without starting or stopping a Host or replaying work; Windows remains manual. See the [Daemon guide](docs/user/daemon.md).
+
+Only within the same DSH runtime and compatible wire protocol can an existing Host continue serving work after a package update; explicitly run `daemon restart` to adopt new Host code. Across a DSH runtime change (for example 0.6.0 / DSH 0.2.2 to 0.7.0 / DSH 0.3.0) or a protocol boundary, follow the stop-before-upgrade procedure above. No routine uninstall is needed for compatible existing service definitions. See the [Daemon guide](docs/user/daemon.md).
 
 ## Multi-client access
 
@@ -181,7 +188,7 @@ Web and ACP management commands do not start a Host. The TUI's `/web` and `/acp`
 
 ### Native Client
 
-`@xmoon76/dsh-pi-tui/native-client` is a typed, headless ESM API for third-party applications and automation. Supports Linux, macOS and Windows x64, with Node.js 24.x (≥24.9.0) and an installed DSH runtime inside the [DSH compatibility window](docs/user/dsh-compatibility.md#semver-window-matching).
+`@xmoon76/dsh-pi-tui/native-client` is a typed, headless ESM API for third-party applications and automation. Supports Linux, macOS and Windows x64, with Node.js `^24.22.3 || >=26.13.1` and an installed DSH runtime inside the [DSH compatibility window](docs/user/dsh-compatibility.md#semver-window-matching).
 
 Use `attachNativeClient` to connect to an already running same-user local Host, access official Session, Workspace, Prompt, Command, Job, file and attachment capabilities, subscribe to Session state, and optionally provide approval/question handling, Session-scoped MCP and System Prompt. It does not start the Host, TUI, Web or ACP; closing the Client does not stop the Host.
 

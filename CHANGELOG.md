@@ -7,6 +7,43 @@
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-17
+
+### 兼容性与升级
+
+0.7.0 要求 Node.js `^24.22.3 || >=26.13.1`、DSH `>=0.3.0-rc.2 <0.3.1-0`，推荐固定使用 DSH **0.3.0-rc.3**。
+
+升级前完成在途 Turn/Job，备份 Profile、Session 与所需数据，使用匹配旧 Host 的 CLI 显式停止旧 Host，再安装匹配的新 DSH 与 TUI；跨 DSH Runtime 不是热升级，数据迁移与回退见[兼容性指南](docs/user/dsh-compatibility.md)。
+
+```sh
+dsh --profile pi-tui daemon stop
+```
+
+```sh
+npm install -g --allow-scripts=@deepseek-ai/dsh-subprocess-local,koffi,node-pty @deepseek-ai/dsh@0.3.0-rc.3
+dsh plugin --profile pi-tui -- add @xmoon76/dsh-pi-tui@0.7.0
+dsh --profile pi-tui
+```
+
+也可使用配套 CLI [dsh-pi-ctl](https://github.com/XMoon/dsh-pi-ctl) 安装或升级：
+
+```sh
+npm install -g @xmoon76/dsh-pi-ctl@0.1.1
+dsh-pi-ctl install 0.7.0
+dsh-pi-ctl tui
+```
+
+已有 PiTUI 时可改用：
+
+```sh
+dsh-pi-ctl upgrade 0.7.0 --check
+dsh-pi-ctl upgrade 0.7.0
+```
+
+CTL 不会自动升级 DSH，也不会自动启停 Host。
+
+历史兼容配对：`@deepseek-ai/dsh@0.2.2-rc.5` + `@xmoon76/dsh-pi-tui@0.6.0`；`@deepseek-ai/dsh@0.2.2-rc.1` + `@xmoon76/dsh-pi-tui@0.5.6`。
+
 ### 破坏性变更与迁移
 
 - **移除 Direct 运行模式（仅保留 Daemon）**：`dsh-pi-tui` 现在仅以 Daemon（独立本地 Host + 终端 Client）模式运行。显式传入 `DSH_PI_TUI_BACKEND=direct` 将明确报错并退出（不再回退）；已有 Profile 中残留的 `tui-startup.backend: direct` 配置会被静默忽略并改以 Daemon 启动；启动不再弹出运行模式引导，`/settings → Host` 仅保留只读的 `Daemon setup` 管理入口，退出确认仅保留 Daemon 断开/停止当前工作语义。
@@ -15,8 +52,22 @@
 
 ### 新增
 
-- **逐条队列 Steer**：队列管理器的 Browse 操作栏在 PiTUI 提供 `Steer [S]`，TSP 提供等价的原生 Steer 动作。仅在会话运行中且选中权威 queued occurrence 时生效，移动整条消息（包含附件）的放置位置且不改变载荷；空闲、不可用、未选中、非 queued 或写入进行中时会明确提示或显示禁用原因，不会写入。
-- **Host 更换后的客户端自动恢复**：Linux / macOS 上，显式 `daemon stop` / `daemon restart` 导致 Host publication 被撤回或替换后，安全且无本地未发送内容的 PiTui Client 会有界等待同一 Profile 内的兼容新 Host，并自动启动已安装的 Client 恢复原 committed Session 或 sessionless 视图。不会启动、停止或重启 Host，不会重放中断工作；等待超时或不可自动恢复时打印手动恢复命令与会话标识。未撤回 publication 的 Host 崩溃保持既有 unresponsive 重试行为；Windows 与 TSP 原生界面保持手动。
+- **Action Cards**：在已完成的根会话回答下方展示官方建议，可通过 `/card` 查看详情、批准、忽略或启用；`Settings → Conversation → Action cards` 提供 Host 开关。
+- **逐条队列 Steer**：队列管理器的 Browse 操作栏新增 `Steer [S]`，在 Session 运行时可将选中的排队消息（含附件）转为 Steer，不改变消息内容。
+- **Host 更换后的客户端自动恢复**：Linux / macOS 上，`daemon stop` / `daemon restart` 后，安全空闲的 PiTui Client 会等待最多 60 秒连接同一 Profile 内的兼容新 Host，并恢复原 Session 或 sessionless 视图；不会启动、停止 Host 或重放工作，Windows 需手动恢复。
+- **Daemon Host HTTP 端口策略**：新增 `dsh --profile pi-tui daemon port [auto|0|<port>]` 查看或设置下次冷启动的端口策略；默认 `auto` 优先尝试 `127.0.0.1:3081`。保存不会改变当前运行中的 Host，需 `daemon restart` 后生效；`daemon status` 会显示实际端口。
+- **Chat 官方预设**：同步 DSH 0.3.0 官方预设，`/preset` 新增内置 `chat`。
+
+### 改进
+
+- **DSH 0.3.0 工具卡片与任务标签**：完善 `apply_patch` diff 与状态、`web_search` / `web_fetch` 元数据卡片及新增工具标题，Subagent 显示名称和说明，任务列表去掉冗余类型前缀。
+- **模型与插件信息**：模型选择器显示语义色模型徽章；`/mcp` 详情展示 OAuth 状态与授权信息；Plugin Manager 的安装与更新结果展示日志与重启原因。
+
+### 修复
+
+- 修复长 Thinking 展开时流式输出导致输入和绘制卡顿的问题。
+- 修复 Windows 终端退出时进程清理可能阻塞的问题。
+- 修复 Plugin Manager 中 Manage Computer Use 操作无法跳转到 Settings 中 Tools · Computer Use 的问题。
 
 ## [0.6.0] - 2026-12-13
 
@@ -1996,7 +2047,8 @@ dsh --profile pi-tui
 - 全屏布局、Ctrl+F 搜索、主题系统。
 - 单包发布模型。
 
-[Unreleased]: https://github.com/XMoon/dsh-pi-tui/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/XMoon/dsh-pi-tui/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/XMoon/dsh-pi-tui/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/XMoon/dsh-pi-tui/compare/v0.5.9...v0.6.0
 [0.5.9]: https://github.com/XMoon/dsh-pi-tui/compare/v0.5.8...v0.5.9
 [0.5.8]: https://github.com/XMoon/dsh-pi-tui/compare/v0.5.6...v0.5.8

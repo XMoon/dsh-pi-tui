@@ -19,35 +19,33 @@ Agent Loop、模型、工具、持久化、权限和并发写入权威都属于 
 
 ## 安装与升级
 
-**注意：0.6.0 不兼容 DSH 0.2.3 及更新版本（包括预发行版本），也不支持 DSH 0.2.2-rc.2 及更早版本。请勿单独将 DSH 升级到最新版。**
-
-**从旧 Host 升级**：本版本协议由 `local/2` 升级至 `local/3`。升级前完成在途 Turn/Job，备份 Profile、Session 与所需数据，使用匹配旧 Host 的 CLI 停止旧 Host，再安装新版本：
+**从旧版本升级**：升级前完成在途 Turn/Job，备份 Profile、Session 与所需数据，使用匹配旧 Host 的 CLI 停止旧 Host，再安装匹配的新 DSH 与 TUI。跨 DSH Runtime 不是热升级，数据迁移与回退见[兼容性指南](docs/user/dsh-compatibility.md)。
 
 ~~~sh
 dsh --profile pi-tui daemon stop
 ~~~
 
-新 Client 不会自动停止或替换不兼容 Host。如已先更新，请按 [Daemon 指南](docs/user/daemon.md) 执行受控停止/重启。跨 DSH Runtime 不是热升级，不保证跨 DSH 数据版本原地回退。
+如已先更新 TUI，请按 [Daemon 指南](docs/user/daemon.md) 受控停止旧 Host 后重启。
 
-### 精确版本配对（0.6.0）
+### 精确版本配对（0.7.0）
 
-**0.6.0 要求 Node.js ≥24.9.0、DSH `>=0.2.2-rc.3 <0.2.3-0`，推荐使用 DSH 0.2.2-rc.5**（本版本的精确验证目标）。需要可复现安装时，固定两个包的版本：
+**0.7.0 要求 Node.js `^24.22.3 || >=26.13.1`、DSH `>=0.3.0-rc.2 <0.3.1-0`，推荐使用 DSH 0.3.0-rc.3**（本版本的精确验证目标）。需要可复现安装时，固定两个包的版本：
 
 ~~~sh
-npm install -g --allow-scripts=@deepseek-ai/dsh-subprocess-local,koffi,node-pty @deepseek-ai/dsh@0.2.2-rc.5
-dsh plugin --profile pi-tui -- add @xmoon76/dsh-pi-tui@0.6.0
+npm install -g --allow-scripts=@deepseek-ai/dsh-subprocess-local,koffi,node-pty @deepseek-ai/dsh@0.3.0-rc.3
+dsh plugin --profile pi-tui -- add @xmoon76/dsh-pi-tui@0.7.0
 dsh --profile pi-tui
 ~~~
 
 | TUI | DSH | 状态 |
 |---|---|---|
-| `0.6.0` | `>=0.2.2-rc.3 <0.2.3-0`；推荐 `0.2.2-rc.5` | **本发布版本** |
+| `0.7.0` | `>=0.3.0-rc.2 <0.3.1-0`；推荐 `0.3.0-rc.3` | **本发布版本** |
+| `0.6.0` | `>=0.2.2-rc.3 <0.2.3-0`；推荐 `0.2.2-rc.5` | 历史兼容版本 |
 | `0.5.6` | `0.2.2-rc.1` | 历史兼容版本 |
-| `0.5.5` | `0.2.1-rc.5` | 历史兼容版本 |
 
 **干净安装**：只需执行上面的 DSH 插件安装命令，不需要手动安装 `@deepseek-ai/dsh-client-store`、`zustand` 或 `immer`。Daemon Client 自身启动失败时会提供 `$DSH_HOME/logs/pi-tui-client/startup-*.log` 诊断文件位置；`daemon logs` 仅查看 Host 日志。
 
-npm `@latest` 跟随已发布的稳定线；需要精确复现 0.6.0 时请使用上述固定版本。历史配对见[兼容性指南](docs/user/dsh-compatibility.md)。
+npm `@latest` 跟随已发布的稳定线；需要精确复现 0.7.0 时请使用上述固定版本。历史配对见[兼容性指南](docs/user/dsh-compatibility.md)。
 
 ### 使用 dsh-pi-ctl 安装与升级
 
@@ -56,19 +54,19 @@ npm `@latest` 跟随已发布的稳定线；需要精确复现 0.6.0 时请使�
 首次安装并启动：
 
 ~~~sh
-npm install -g @xmoon76/dsh-pi-ctl --registry=https://registry.npmjs.org
-dsh-pi-ctl --profile pi-tui install
-dsh-pi-ctl --profile pi-tui tui
+npm install -g @xmoon76/dsh-pi-ctl
+dsh-pi-ctl install
+dsh-pi-ctl tui
 ~~~
 
 已有 PiTUI 时，先检查推荐版本，再按上文的安全升级要求执行：
 
 ~~~sh
-dsh-pi-ctl --profile pi-tui upgrade --check
-dsh-pi-ctl --profile pi-tui upgrade
+dsh-pi-ctl upgrade --check
+dsh-pi-ctl upgrade
 ~~~
 
-需要固定安装或升级至 0.6.0 时，可使用 `dsh-pi-ctl --profile pi-tui install 0.6.0` 或 `dsh-pi-ctl --profile pi-tui upgrade 0.6.0`。CTL 不会自动升级 DSH，也不会在安装或升级时自动启动、停止或重启 Host。
+需要固定安装或升级至 0.7.0 时，可使用 `dsh-pi-ctl install 0.7.0` 或 `dsh-pi-ctl upgrade 0.7.0`（需已安装兼容的 DSH）。CTL 不会自动升级 DSH，也不会在安装或升级时自动启动、停止或重启 Host。
 
 ### Next / npm 线（验证）
 
@@ -86,7 +84,7 @@ dsh --profile pi-tui
 支持 PiTUI 启动、安装升级、Daemon 管理、Session 查询与消息投递、实时观察及显式实时 Question / Approval 交互。
 Native 业务命令接入同一用户已运行的本地 Daemon Host，与 TUI 共享 Session，不安装第二套 Agent Runtime。
 
-支持 Linux、macOS 和 Windows x64；CTL 0.1.0 的推荐配对为 PiTUI 0.6.0 + DSH `0.2.2-rc.5`，详细兼容性和使用方式见配套项目。
+支持 Linux、macOS 和 Windows x64；配套 `dsh-pi-ctl` 0.1.1 的 Native 业务命令要求稳定版 PiTUI ≥0.6.0 及 Native API 1，实际 DSH Runtime 与 Host 兼容性由已安装 SDK 判定；详细兼容性和使用方式见配套项目。
 
 安装与升级方式见上文；执行 `dsh-pi-ctl --help` 查看命令。
 
@@ -94,15 +92,15 @@ Native 业务命令接入同一用户已运行的本地 Daemon Host，与 TUI �
 
 ### Agent、任务与会话
 
-- **Agent 与工具**：流式 Markdown、Thinking / Tool / Context 展开、审批与 Question、模型与 Reasoning Effort、Plan、Goal 和 Todo。
+- **Agent 与工具**：流式 Markdown、Thinking / Tool / Context 展开、审批与 Question、模型与 Reasoning Effort、Plan、Goal 和 Todo；展示 `apply_patch` 多文件 diff、`web_search` / `web_fetch` 元数据及模型语义色徽章。
 - **Session Browser 与 Workspace**：`/sessions` 支持 Workspace / Tree / Flat 视图、Activity / Updated 排序、归档筛选、Pin/Unpin、重命名和 Fork。按 `F2` 查看详情，`Space` 阅读已提交 Transcript，无需切换会话；选中已注册 Workspace 后按 `F3` 重命名、调整顺序或移除注册（不删除目录、文件或 Session）。支持 `/new`、`/resume`、`/fork`、`/rewind`、`--session` 和 `--continue`。Daemon 自动新建可复用符合条件且未被其他 TUI 占用的空白会话；显式恢复仍可有意共享。
 - **Team / Subagent / Job**：`/model` 可控制 Root Agent Team；`/tasks` 显示 Work/Team、嵌套 Subagent 和 Job。Subagent 默认展开，已完成的 Job 历史可以按需展开。
-- **Preset**：裸 `/preset` 打开两页 Catalog + Details——搜索、Built-in/Custom 分组与状态标记，阅读与打开详情不会写入；只有底部的 `Use next` / `Use session` 和 `Set default` 显式动作才会应用预设或保存新会话默认值。`/preset status`、`/preset default [<id>]` 与 `/preset <id>` 保留。
+- **Preset**：裸 `/preset` 打开两页 Catalog + Details——搜索、Built-in/Custom 分组与状态标记，阅读与打开详情不会写入；只有底部的 `Use next` / `Use session` 和 `Set default` 显式动作才会应用预设或保存新会话默认值。`/preset status`、`/preset default [<id>]` 与 `/preset <id>` 保留；官方内置目录包含 `chat` 预设。
+- **Action Cards**：在已完成的根会话回答下方展示官方建议，可通过 `/card` 查看详情、批准、忽略或启用；`Settings → Conversation → Action cards` 控制 Host 开关。
 - **输入与终端操作**：`@file` 补全、图片/普通文件附件、`Ctrl+V` 图片粘贴、`!` 和 `!!` Shell、外部编辑器和可编辑的 Footer。Windows 下 `!`/`!!` 在 Host 使用官方 PowerShell；sandbox 使用 DSH ACL 后端（partial enforcement），Windows 没有原生命令/变量/git 补全（普通路径补全保留）。
 - **阅读与搜索**：`/display` 切换 Full / Focus / Compact（未配置时默认 Compact，已有显式偏好不变）；Transcript View / Full 搜索、卡片折叠、`Ctrl+R` 历史输入搜索。Daemon 使用 Host 历史，支持跨 Client 搜索、增量结果及自动分页；上下方向键召回当前 Session 的输入，未使用的空白 Session 可临时借用同目录历史。
-- **Settings / 插件**：统一自适应 Settings 布局、分组配置编辑、Web Search / Fetch 与 MCP 工作台、Computer Use 应用管理、Provider 登录和凭据、审批、Plugin Manager、动态 Extension Settings 及 Client-local `./tui` 扩展加载。
+- **Settings / 插件**：统一自适应 Settings 布局、分组配置编辑、Web Search / Fetch 与 MCP 工作台（含 OAuth 诊断）、Computer Use 应用管理、Provider 登录和凭据、审批、Plugin Manager、动态 Extension Settings 及 Client-local `./tui` 扩展加载。
 - **图像与交付**：受终端能力约束的图片、静态 SVG、图表、`/view-image`、`/deliverables`、`/export`；支持 Kitty、SIXEL 和受支持的 iTerm2 图像路径。
-- **可选实验渲染器**：`DSH_PI_TUI_RENDERER=tsp` 使用 Tern TSP，提供部分原生 Transcript/Work Hub 体验；不是所有 PiTui Settings/Plugins 的替代品。
 
 ### 常用命令和快捷键
 
@@ -111,6 +109,7 @@ Native 业务命令接入同一用户已运行的本地 Daemon Host，与 TUI �
 | `/sessions` · `/resume` · `/new` | 找回或开始会话 |
 | `/model` · `/tasks` · `/plan` · `/goal` | 模型、任务和 Agent 工作模式 |
 | `/preset` | 浏览、应用会话预设或保存新会话默认值 |
+| `/card` | 查看、批准、启用或忽略 Action Cards |
 | `/settings` · `/plugins` · `/keybindings` | 配置与扩展 |
 | `/display` · `/export` · `/deliverables` | 阅读与导出 |
 | `Ctrl+F` · `Ctrl+Shift+F` | 已绘制文本 / 可用 Session 历史搜索 |
@@ -130,6 +129,10 @@ Native 业务命令接入同一用户已运行的本地 Daemon Host，与 TUI �
 
 ~~~sh
 dsh --profile pi-tui daemon status
+dsh --profile pi-tui daemon port          # 查看下次冷启动端口策略
+dsh --profile pi-tui daemon port 8080     # 固定端口
+dsh --profile pi-tui daemon port auto     # 优先 3081；占用时自动分配
+dsh --profile pi-tui daemon port 0        # 始终由系统分配端口
 dsh --profile pi-tui daemon logs --lines 200
 dsh --profile pi-tui daemon start
 dsh --profile pi-tui daemon stop
@@ -141,11 +144,15 @@ dsh --profile pi-tui daemon install --autostart  # macOS 登录+恢复；Windows
 dsh --profile pi-tui daemon uninstall # Linux / macOS；Windows 登录任务
 ~~~
 
+Host HTTP 端口默认使用 `auto`，优先尝试 `127.0.0.1:3081`；可用 `daemon port 0` 始终由系统分配端口，或指定固定端口。`daemon port` 保存的是下次冷启动策略，不会改变当前运行中的 Host，须显式 `daemon restart` 后生效；认证就绪的 `daemon status` 会显示实际端口。详见 [Daemon 用户指南](docs/user/daemon.md#inspect-and-manage-one-profile)。
+
 Windows 支持独立 Host、交互式 Daemon Client、管理命令、官方 Web 及本地 ACP（Named Pipe）。普通 `daemon install` 不可用；`daemon install --autostart` 注册当前普通用户登录时启动 Host 的任务，`daemon uninstall` 仅移除登录任务，不停止独立 Host。Windows 不支持 `/reload-client`，采用更新构建时请 `/exit` 后重新启动。
 
 `daemon install` 仅创建或验证可选的 Profile 用户服务定义或登录任务，**不会**自动启动、启用或迁移 Host。Linux 先 install 再显式 enable；macOS 新安装可选择 `--autostart`（登录启动及异常退出恢复）；Windows 的 `--autostart` 仅在登录时启动。已有服务定义不会被自动重写。`daemon stop` / `restart` 可能中断所有连接 Client 的进行中 Turn/Job；manager 显示运行中不代表 Host 已 Ready。详见 [Daemon 用户指南](docs/user/daemon.md#optional-os-supervision)。
 
-仅在相同 DSH Runtime 且 Host/Client 协议兼容时，更新插件后旧 Host 才可继续服务；需要采用新 Host 代码时显式执行 `daemon restart`。跨越 0.6.0 的协议边界须遵循前述先停止再升级流程。兼容的已有服务定义无需例行卸载，详见 [Daemon 指南](docs/user/daemon.md)。
+在 Linux / macOS 上，显式 `daemon stop` / `daemon restart` 停止或替换 Host 后，安全空闲的 PiTui Client 会等待最多 60 秒连接同一 Profile 内的兼容新 Host，并恢复原已提交 Session 或 sessionless 视图；不会启动、停止 Host 或重放工作，Windows 需手动恢复。详见 [Daemon 用户指南](docs/user/daemon.md)。
+
+仅在相同 DSH Runtime 且 Host/Client 协议兼容时，更新插件后旧 Host 才可继续服务；需要采用新 Host 代码时显式执行 `daemon restart`。跨越 DSH runtime（例如 0.6.0 / DSH 0.2.2 → 0.7.0 / DSH 0.3.0）或协议边界时须遵循前述先停止再升级流程。兼容的已有服务定义无需例行卸载，详见 [Daemon 指南](docs/user/daemon.md)。
 
 ## 多客户端接入
 
@@ -181,7 +188,7 @@ Web 与 ACP 管理命令不会自动启动 Host。TUI 的 `/web` 和 `/acp` 设�
 
 ### Native Client
 
-`@xmoon76/dsh-pi-tui/native-client` 是面向第三方应用及自动化程序的类型化、无界面 ESM API。支持 Linux、macOS 和 Windows x64，要求 Node.js 24.x（≥24.9.0）及处于 [DSH 兼容窗口](docs/user/dsh-compatibility.md#semver-window-matching) 内的已安装 DSH 运行时。
+`@xmoon76/dsh-pi-tui/native-client` 是面向第三方应用及自动化程序的类型化、无界面 ESM API。支持 Linux、macOS 和 Windows x64，要求 Node.js `^24.22.3 || >=26.13.1` 及处于 [DSH 兼容窗口](docs/user/dsh-compatibility.md#semver-window-matching) 内的已安装 DSH 运行时。
 
 通过 `attachNativeClient` 连接已运行的同用户本地 Host，调用官方 Session、Workspace、Prompt、Command、Job、文件和附件能力，订阅会话状态，并按需提供审批、问题及会话级 MCP / System Prompt。不会自动启动 Host、TUI、Web 或 ACP；关闭 Client 不会停止 Host。
 

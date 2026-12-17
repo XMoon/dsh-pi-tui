@@ -2,7 +2,7 @@
 
 `@xmoon76/dsh-pi-tui/native-client` is the typed, headless ESM entry for a
 same-user local process that attaches to an already-running PiTUI daemon Host.
-It is supported on Node.js 24.x (≥24.9.0), Linux, macOS and Windows x64 (ordinary
+It is supported on Node.js `^24.22.3 || >=26.13.1`, Linux, macOS and Windows x64 (ordinary
 local fixed-NTFS profiles) with an installed DSH runtime inside the package's
 declared [DSH compatibility window](./dsh-compatibility.md#semver-window-matching)
 and the existing `local/3` Host/Client contract. It does not change the

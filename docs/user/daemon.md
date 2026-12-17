@@ -417,12 +417,12 @@ then starts the installed Client build to reopen the same committed Session (or
 the sessionless view). It never starts, stops or restarts a Host and does not
 replay interrupted work. A Host crash that leaves the publication in place keeps
 the existing unresponsive/retry behavior instead of this automatic handoff.
-Windows and the native TSP surface remain manual. If no successor becomes
+Windows remains manual. If no successor becomes
 available or automatic recovery is unavailable, the Client prints the committed
 Session, the exact manual resume command (the public command can start a Host),
 and states that local unsent content is not restored by exiting.
 
-**Across the `local/2` → `local/3` protocol boundary (or a DSH runtime upgrade)**,
+**Across a DSH runtime upgrade (including the earlier `local/2` → `local/3` boundary)**,
 the same-protocol hot-upgrade path above does not apply. A newer Client refuses
 an older or cross-DSH reachable Host with `HOST_PROTOCOL_INCOMPATIBLE` before
 authentication and never stops, replaces or starts a second Host on its own.
@@ -440,8 +440,9 @@ it executes the user definition as written and fails rather than falling back to
 a detached Host if that definition vanishes or fails after the old Host stops. An
 independent Host whose identity cannot be proven, or any supervision conflict or
 unconfirmed manager state, is refused: use the matching CLI or the native manager
-directly, and never guess the PID or force-kill it. The protocol bump does not change the Session JSONL/Workspace data
-format or the package SemVer.
+directly, and never guess the PID or force-kill it. `local/3` does not by itself change the Session JSONL/Workspace data
+format or the package SemVer; across DSH runtime versions, follow the DSH
+compatibility guide and official migration behavior.
 
 An old physical entry is never repaired automatically. Check the actual launch
 entry before upgrading or restarting. If it still runs an old Host, the product

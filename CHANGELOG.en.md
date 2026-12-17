@@ -7,6 +7,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-17
+
+### Compatibility and upgrade
+
+0.7.0 requires Node.js `^24.22.3 || >=26.13.1` and DSH `>=0.3.0-rc.2 <0.3.1-0`. The recommended exact pairing is DSH **0.3.0-rc.3**.
+
+Finish in-flight Turns and Jobs, back up the Profile, Sessions and required data, and explicitly stop the old Host with its matching CLI before installing the matched new DSH and TUI; changing DSH runtime is not a hot upgrade. See the [compatibility guide](docs/user/dsh-compatibility.md) for data migration and rollback.
+
+```sh
+dsh --profile pi-tui daemon stop
+```
+
+```sh
+npm install -g --allow-scripts=@deepseek-ai/dsh-subprocess-local,koffi,node-pty @deepseek-ai/dsh@0.3.0-rc.3
+dsh plugin --profile pi-tui -- add @xmoon76/dsh-pi-tui@0.7.0
+dsh --profile pi-tui
+```
+
+The companion CLI [dsh-pi-ctl](https://github.com/XMoon/dsh-pi-ctl) can also install or upgrade PiTUI:
+
+```sh
+npm install -g @xmoon76/dsh-pi-ctl@0.1.1
+dsh-pi-ctl install 0.7.0
+dsh-pi-ctl tui
+```
+
+For an existing PiTUI installation:
+
+```sh
+dsh-pi-ctl upgrade 0.7.0 --check
+dsh-pi-ctl upgrade 0.7.0
+```
+
+CTL does not upgrade DSH or start/stop the Host automatically.
+
+Historical compatible pairings: `@deepseek-ai/dsh@0.2.2-rc.5` + `@xmoon76/dsh-pi-tui@0.6.0`; `@deepseek-ai/dsh@0.2.2-rc.1` + `@xmoon76/dsh-pi-tui@0.5.6`.
+
 ### Breaking changes and migration
 
 - **Direct runtime mode removed (Daemon-only):** `dsh-pi-tui` now runs exclusively in Daemon mode (independent local Host + terminal Client). Passing `DSH_PI_TUI_BACKEND=direct` fails closed with an actionable error; legacy Profile `tui-startup.backend: direct` entries are ignored and launch in Daemon mode; startup backend onboarding is removed; `/settings → Host` retains only the `Daemon setup` management entry; and exit confirmation retains only Daemon detach / stop-current-work choices.
@@ -15,8 +52,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- **Per-occurrence Queue steering:** the Queue manager's Browse action bar now offers `Steer [S]` on PiTui and the equivalent native Steer action on TSP. It steers only the selected authoritative queued occurrence while the Session is running, moving the whole occurrence (including attachments) without changing its payload; idle, unavailable, unselected, non-queued or pending requests are refused with a clear notice or disabled reason.
-- **Automatic Client recovery after Host replacement:** on Linux and macOS, after an explicit `daemon stop` or `daemon restart` withdraws or replaces the Host publication, an idle safe PiTui Client waits boundedly for a compatible successor in the same Profile, then launches the installed Client to reopen the same committed Session or sessionless view. It never starts, stops or restarts a Host and does not replay interrupted work; when unavailable or timed out it prints manual resume guidance and the Session identity. A Host crash that leaves the publication in place keeps existing unresponsive retry behavior; Windows and the native TSP surface remain manual.
+- **Action Cards:** completed root-Session answers can surface official proposals, with `/card` for Details, approval, dismissal or enabling; `Settings → Conversation → Action cards` provides the Host switch.
+- **Per-occurrence Queue steering:** the Queue Manager's Browse action bar adds `Steer [S]` to steer the selected queued occurrence, including attachments, while the Session is running without changing its payload.
+- **Automatic Client recovery after Host replacement:** after `daemon stop` / `daemon restart` on Linux and macOS, a safe idle PiTui Client waits up to 60 seconds for a compatible new Host in the same Profile, then reopens the same Session or sessionless view without starting or stopping a Host or replaying work; Windows remains manual.
+- **Daemon Host HTTP port policy:** `dsh --profile pi-tui daemon port [auto|0|<port>]` inspects or saves the next-cold-start port policy; the default `auto` tries `127.0.0.1:3081` first. Saving does not change the running Host and takes effect after `daemon restart`; `daemon status` reports the actual port.
+- **Official Chat preset:** the catalog is synced with DSH 0.3.0 and adds the built-in `chat` preset to `/preset`.
+
+### Changed
+
+- **DSH 0.3.0 tool cards and task labels:** improved `apply_patch` diffs and states, `web_search` / `web_fetch` metadata cards and new tool titles; Subagents show their name and description, and task rows drop redundant type prefixes.
+- **Model and plugin information:** semantic-tone model badges in the selector; `/mcp` Details shows OAuth status and authorization details; Plugin Manager install/update results show logs and restart reasons.
+
+### Fixed
+
+- Fixed input and paint stalls while streaming with a long expanded Thinking block.
+- Fixed Windows terminal exits that could hang during process cleanup.
+- Fixed the Plugin Manager's Manage Computer Use action not opening Settings → Tools · Computer Use.
 
 ## [0.6.0] - 2026-12-13
 
@@ -2459,7 +2510,8 @@ Users who must keep DSH `0.1.1-rc.2` should use `@xmoon76/dsh-pi-tui@0.3`.
 - Fullscreen layout, Ctrl+F transcript search, theme system.
 - Single-package release model.
 
-[Unreleased]: https://github.com/XMoon/dsh-pi-tui/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/XMoon/dsh-pi-tui/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/XMoon/dsh-pi-tui/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/XMoon/dsh-pi-tui/compare/v0.5.9...v0.6.0
 [0.5.9]: https://github.com/XMoon/dsh-pi-tui/compare/v0.5.8...v0.5.9
 [0.5.8]: https://github.com/XMoon/dsh-pi-tui/compare/v0.5.6...v0.5.8

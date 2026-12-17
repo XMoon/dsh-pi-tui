@@ -32,7 +32,7 @@
     "requires": "DeepSeek Harness >=0.3.0-rc.2 <0.3.1-0",
     "upgradeDsh": "0.3.0-rc.3",
     "upgradeCommand": "npm install -g --allow-scripts=@deepseek-ai/dsh-subprocess-local,koffi,node-pty @deepseek-ai/dsh@0.3.0-rc.3",
-    "guidance": "The 0.7.0 candidate requires DeepSeek Harness >=0.3.0-rc.2 <0.3.1-0 and targets 0.3.0-rc.3. Finish in-flight turns and background jobs before upgrading. See README.en.md for the published DSH/TUI pairing table, and docs/user/dsh-compatibility.md for compatibility/recovery rules."
+    "guidance": "The 0.7.0 release requires DeepSeek Harness >=0.3.0-rc.2 <0.3.1-0 and targets 0.3.0-rc.3. Finish in-flight turns and background jobs before upgrading. See README.en.md for the published DSH/TUI pairing table, and docs/user/dsh-compatibility.md for compatibility/recovery rules."
   },
   "floor": {
     "below": "0.1.0-rc.8",
