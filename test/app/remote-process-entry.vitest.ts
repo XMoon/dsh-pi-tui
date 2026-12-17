@@ -41,10 +41,17 @@ import {
   routeReexecTermination,
   stopLocalClient,
   surfaceStartupFailureLine,
+  type ClientShutdownFatalReport,
   type ClientReexecIntent,
   type ReexecChildHandle,
 } from '../../src/app/remote-process/local-client-entry.ts'
-import { LOCAL_PROTOCOL, LocalScopeError } from '../../src/app/remote-process/local-scope.ts'
+import {
+  LOCAL_PROTOCOL,
+  LocalHostPublicationChangedError,
+  LocalHostReplacementObservationError,
+  LocalScopeError,
+} from '../../src/app/remote-process/local-scope.ts'
+import type { LocalInstanceRecord } from '../../src/app/remote-process/local-discovery.ts'
 import { clientFatalErrorDetails } from '../../src/app/remote-process/client-fatal-diagnostics.ts'
 import { collectHostEntryStatus } from '../../src/app/remote-process/host-bootstrap.ts'
 import { drainHmrTransactions, finishHostFailureCleanup, HOST_ONLY_PATCH, provisionComputerUseProfile, routeNativeStopWaiter } from '../../src/app/remote-process/local-host-entry.ts'
@@ -536,7 +543,7 @@ test('the B1 Client transport mounts exactly the three Node client halves and no
   assert.match(source, /streamBaseUrl: origin/u)
 })
 
-test('a surface startup protocol refusal states the code, preserved Host and daemon recovery guidance', () => {
+test('a surface startup protocol refusal keeps the stable code and does not leak Host identity material', () => {
   const line = surfaceStartupFailureLine(
     new LocalScopeError('HOST_PROTOCOL_INCOMPATIBLE', 'local discovery: the live Host uses a different local protocol or DSH runtime'),
     'pi-tui',
@@ -544,12 +551,7 @@ test('a surface startup protocol refusal states the code, preserved Host and dae
   assert.match(line, /^HOST_PROTOCOL_INCOMPATIBLE: /u)
   assert.match(line, /different local protocol or DSH runtime/u)
   assert.match(line, /has not been stopped or replaced/u)
-  assert.match(line, /dsh --profile pi-tui daemon status/u)
-  assert.match(line, /dsh --profile pi-tui daemon logs/u)
-  assert.match(line, /dsh --profile pi-tui daemon restart/u)
-  assert.match(line, /Recovery is not guaranteed/u)
   assert.doesNotMatch(line, /operating-system shutdown signal/u)
-  assert.match(line, /Automatic upgrade and migration of in-memory work are not supported/u)
   // The refusal must not turn an unauthenticated registry candidate into a
   // displayed PID/kill target or leak the private launch material.
   assert.doesNotMatch(line, /\bpid\b|connectUrl|token|cookie|\/home\/|\/users\//iu)
@@ -558,9 +560,6 @@ test('a surface startup protocol refusal states the code, preserved Host and dae
   for (const code of ['HOST_UNRESPONSIVE', 'HOST_BUILD_INCOMPATIBLE'] as const) {
     const other = surfaceStartupFailureLine(new LocalScopeError(code, 'local discovery: identity route answered HTTP 503 at http://10.0.0.1/x'), 'pi-tui')
     assert.match(other, new RegExp(`cannot establish the local Host \\(${code}\\)`, 'u'))
-    assert.match(other, /dsh --profile pi-tui daemon status/u)
-    assert.match(other, /dsh --profile pi-tui daemon logs/u)
-    assert.match(other, /dsh --profile pi-tui daemon restart/u)
     assert.doesNotMatch(other, /503|10\.0\.0\.1|identity route/iu)
   }
 })
@@ -594,13 +593,23 @@ const CONNECTED_STATUS: LocalClientStatus = {
 }
 
 /** Write one minimal real replacement-package fixture. */
-function writePackage(root: string, options: { version?: string; dshVersion?: string; name?: string; programResumeHandoff?: boolean } = {}): void {
+function writePackage(root: string, options: {
+  version?: string
+  dshVersion?: string
+  name?: string
+  programResumeHandoff?: boolean
+  hostReplacementHandoff?: boolean
+} = {}): void {
+  const capabilities = {
+    ...(options.programResumeHandoff === true ? { osc7577ClientHandoff: 1 } : {}),
+    ...(options.hostReplacementHandoff === true ? { hostReplacementClientHandoff: 1 } : {}),
+  }
   mkdirSync(join(root, 'dist'), { recursive: true, mode: 0o700 })
   writeFileSync(join(root, 'package.json'), `${JSON.stringify({
     name: options.name ?? '@xmoon76/dsh-pi-tui',
     version: options.version ?? '0.5.4-pr3new.1',
     devDependencies: { '@deepseek-ai/dsh-agent': options.dshVersion ?? '0.2.1-rc.4' },
-    ...(options.programResumeHandoff === true ? { dshPiTuiInternalCapabilities: { osc7577ClientHandoff: 1 } } : {}),
+    ...(Object.keys(capabilities).length > 0 ? { dshPiTuiInternalCapabilities: capabilities } : {}),
   })}\n`)
   writeFileSync(join(root, 'dist', 'index.mjs'), 'export const value = 1\n')
   writeFileSync(join(root, 'dist', 'local-client.mjs'), 'export {}\n')
@@ -983,6 +992,20 @@ test('the replacement target marker is read from the real manifest and gates the
   manifest.dshPiTuiInternalCapabilities = { osc7577ClientHandoff: '1' }
   writeFileSync(manifestPath, JSON.stringify(manifest))
   assert.equal(inspectClientReexecTarget(wrongRoot, '0.2.1-rc.4').programResumeHandoff, false)
+
+  const hostReplacementRoot = join(root, 'host-replacement')
+  writePackage(hostReplacementRoot, { hostReplacementHandoff: true })
+  const hostReplacement = inspectClientReexecTarget(hostReplacementRoot, '0.2.1-rc.4')
+  assert.equal(hostReplacement.hostReplacementHandoff, true)
+  assert.equal(hostReplacement.programResumeHandoff, false)
+  assert.equal(inspectClientReexecTarget(supportedRoot, '0.2.1-rc.4').hostReplacementHandoff, false)
+  const wrongHostMarker = join(root, 'wrong-host-marker')
+  writePackage(wrongHostMarker)
+  const wrongManifestPath = join(wrongHostMarker, 'package.json')
+  const wrongManifest = JSON.parse(readFileSync(wrongManifestPath, 'utf8'))
+  wrongManifest.dshPiTuiInternalCapabilities = { hostReplacementClientHandoff: '1' }
+  writeFileSync(wrongManifestPath, JSON.stringify(wrongManifest))
+  assert.equal(inspectClientReexecTarget(wrongHostMarker, '0.2.1-rc.4').hostReplacementHandoff, false)
 })
 
 test('a v1 replacement receives the capability; an old target and ACP never do', t => {
@@ -1059,6 +1082,7 @@ test('the replacement Client environment strips old qualification state and carr
     SPLIT_PROCESS_CLIENT_PRESET: 'preset',
     SPLIT_PROCESS_CLIENT_LAUNCH_V1: JSON.stringify({ version: 1, sessionLaunch: { kind: 'continue' } }),
     SPLIT_PROCESS_CLIENT_MODE: 'qualification',
+    SPLIT_PROCESS_CLIENT_HANDOFF_MODE: 'host-replacement',
     SPLIT_PROCESS_CLIENT_SESSION: 'stale-session',
     SPLIT_PROCESS_CLIENT_RECORD_FILE: '/record/surface.jsonl',
     SPLIT_PROCESS_DSH_ANCHOR: '/dsh/package.json',
@@ -1083,6 +1107,7 @@ test('the replacement Client environment strips old qualification state and carr
     'SPLIT_PROCESS_CLIENT_OMIT_COOKIE',
     'SPLIT_PROCESS_CLIENT_PRESET',
     'SPLIT_PROCESS_CLIENT_LAUNCH_V1',
+    'SPLIT_PROCESS_CLIENT_HANDOFF_MODE',
   ]) {
     assert.equal(env[name], undefined, `${name} leaked into the replacement Client`)
   }
@@ -1102,6 +1127,14 @@ test('the replacement Client environment strips old qualification state and carr
   )
   assert.equal(plain.SPLIT_PROCESS_CLIENT_FORCE_FAILURE, undefined, 'an old Client fault injection was inherited')
   assert.equal(plain.SPLIT_PROCESS_CLIENT_SESSION, undefined, 'a stale Session intent was inherited')
+  assert.equal(plain.SPLIT_PROCESS_CLIENT_HANDOFF_MODE, undefined, 'a stale handoff mode was inherited')
+
+  const hostReplacement = createClientReexecChildEnvironment(
+    { ...fixture.intent, handoffMode: 'host-replacement' },
+    { SPLIT_PROCESS_CLIENT_HANDOFF_MODE: 'same-host-transfer' },
+  )
+  assert.equal(hostReplacement.SPLIT_PROCESS_CLIENT_HANDOFF_MODE, 'host-replacement')
+  assert.equal(hostReplacement.SPLIT_PROCESS_CLIENT_EXPECTED_INSTANCE_ID, fixture.intent.expectedInstanceId)
 })
 
 test('the shutdown tail closes the seat before spawning and propagates the replacement exit', async t => {
@@ -1348,6 +1381,222 @@ test('a handoff failure line is concise, actionable and never leaks paths, PIDs 
   }
 })
 
+function automaticRecoveryFixture(t: TestContext, options: { hostReplacementHandoff?: boolean } = {}) {
+  const life = testLifecycle({ after: t.onTestFinished })
+  const root = life.tempDir('dsh-auto-handoff-')
+  const profileDir = join(root, 'profile')
+  const packageRoot = join(profileDir, 'node_modules', '@xmoon76', 'dsh-pi-tui')
+  mkdirSync(packageRoot, { recursive: true, mode: 0o700 })
+  writeFileSync(join(profileDir, 'package.json'), '{"name":"fixture-profile","private":true}\n')
+  writePackage(packageRoot, {
+    programResumeHandoff: true,
+    hostReplacementHandoff: options.hostReplacementHandoff !== false,
+  })
+  const target = resolveProfileInstalledClientTarget(profileDir, '0.2.1-rc.4')
+  const oldHost: LocalInstanceRecord = {
+    schema: 1,
+    scopeId: 'a'.repeat(64),
+    profileRealpath: '/profile',
+    instanceId: REEXEC_HOST_INSTANCE,
+    hostPid: 77,
+    hostStarttime: '123',
+    origin: 'http://127.0.0.1:40000',
+    protocol: LOCAL_PROTOCOL,
+    bundleVersion: target.bundleVersion,
+    dshVersion: '0.2.1-rc.4',
+    buildId: target.buildId,
+  }
+  const candidate: LocalInstanceRecord = {
+    ...oldHost,
+    instanceId: randomUUID(),
+    hostPid: 78,
+    hostStarttime: '456',
+    origin: 'http://127.0.0.1:40001',
+  }
+  const sessionId = 'session-0123456789abcdef0123456789abcdef'
+  const failure = new LocalHostPublicationChangedError(
+    'HOST_IDENTITY_MISMATCH',
+    'instance-replaced',
+    'local transport: the authenticated Host identity changed',
+  )
+  const automatic = {
+    scope: {
+      dir: join(root, 'scope'),
+      scopeId: oldHost.scopeId,
+      profileRealpath: oldHost.profileRealpath,
+      dshVersion: oldHost.dshVersion,
+    },
+    profileDir,
+    dshAnchor: join(root, 'dsh', 'package.json'),
+    profile: 'pi-tui',
+    oldHost,
+    target: { kind: 'committed' as const, sessionId, title: 'Recovered title' },
+    failure,
+  }
+  return { life, root, target, oldHost, candidate, sessionId, failure, automatic }
+}
+
+test('automatic Host replacement discovers the successor, uses the installed marker target and forwards fresh-open env', async t => {
+  const fixture = automaticRecoveryFixture(t)
+  const order: string[] = []
+  const lines: string[] = []
+  const reports: ClientShutdownFatalReport[] = []
+  let spawnedEntry: string | undefined
+  let spawnedEnv: NodeJS.ProcessEnv | undefined
+  const capability = {
+    token: 'automatic-program-resume-token',
+    facts: {
+      version: 1 as const,
+      ownerPid: 4242,
+      home: '/home/user/.dsh',
+      profile: 'pi-tui',
+      backend: 'daemon' as const,
+      cwd: '/home/user/project',
+      nodePath: '/usr/local/bin/node',
+      cliPath: '/opt/dsh/lib/bin.js',
+    },
+  }
+  const code = await finishClientEntryShutdown({
+    seat: { assertCurrent: () => {}, close: async () => { order.push('seat-close') } },
+    reexec: {
+      automatic: fixture.automatic,
+      teardownSucceeded: true,
+      programResume: capability,
+      recovery: { target: fixture.automatic.target },
+    },
+    emit: () => {},
+    stderr: line => {
+      order.push(`stderr:${line}`)
+      lines.push(line)
+    },
+    reportFatal: report => {
+      reports.push(report)
+      return 'REPORTED'
+    },
+    observeReplacementHost: async ({ scope, previous, cancelled }) => {
+      order.push('observe')
+      assert.equal(scope.dir, fixture.automatic.scope.dir)
+      assert.equal(previous.instanceId, fixture.oldHost.instanceId)
+      assert.equal(cancelled?.(), false)
+      return fixture.candidate
+    },
+    spawnChild: async (entry, env) => {
+      order.push('spawn')
+      spawnedEntry = entry
+      spawnedEnv = env
+      assert.equal(env.SPLIT_PROCESS_CLIENT_EXPECTED_INSTANCE_ID, fixture.candidate.instanceId)
+      return { code: 7, signal: null }
+    },
+  })
+  assert.equal(code, 7)
+  assert.deepEqual(order, [
+    'seat-close',
+    'stderr:Host publication changed; waiting for a replacement in this Profile (up to 60s).',
+    'observe',
+    'spawn',
+  ])
+  assert.deepEqual(lines, ['Host publication changed; waiting for a replacement in this Profile (up to 60s).'])
+  assert.equal(reports.length, 0, 'a spawned replacement owns its own fatal reporting')
+  assert.equal(spawnedEntry, fixture.target.entry)
+  assert.equal(spawnedEnv?.SPLIT_PROCESS_CLIENT_MODE, 'surface')
+  assert.equal(spawnedEnv?.SPLIT_PROCESS_CLIENT_HANDOFF_MODE, 'host-replacement')
+  assert.equal(spawnedEnv?.SPLIT_PROCESS_CLIENT_SESSION, fixture.sessionId)
+  assert.equal(spawnedEnv?.[PROGRAM_RESUME_TOKEN_ENV], capability.token)
+  assert.ok(spawnedEnv?.[PROGRAM_RESUME_HANDOFF_ENV] !== undefined,
+    'the automatic child keeps the existing v1 program-resume capability')
+  assert.equal(fixture.oldHost.buildId, fixture.target.buildId,
+    'automatic recovery is not blocked when the installed build is unchanged')
+})
+
+test('automatic Host replacement refuses a target without the exact marker without spawning', async t => {
+  const fixture = automaticRecoveryFixture(t, { hostReplacementHandoff: false })
+  const reports: ClientShutdownFatalReport[] = []
+  const lines: string[] = []
+  let spawned = 0
+  const code = await finishClientEntryShutdown({
+    seat: { assertCurrent: () => {}, close: async () => {} },
+    reexec: { automatic: fixture.automatic, teardownSucceeded: true },
+    emit: () => {},
+    stderr: line => { lines.push(line) },
+    reportFatal: report => { reports.push(report); return 'REPORTED' },
+    observeReplacementHost: async () => fixture.candidate,
+    spawnChild: async () => { spawned += 1; return { code: 0, signal: null } },
+  })
+  assert.equal(code, 1)
+  assert.equal(spawned, 0)
+  assert.equal(reports.length, 1, 'the terminal owner reports exactly once')
+  assert.equal(reports[0]!.failure, fixture.failure)
+  assert.equal(reports[0]!.isHandoff, false)
+  assert.deepEqual(reports[0]!.recovery.target, fixture.automatic.target)
+  assert.deepEqual(reports[0]!.recovery.automatic, {
+    kind: 'failed',
+    detail: 'the installed Client does not support automatic Host replacement',
+  })
+  assert.equal(reports[0]!.recovery.hostRestartHint, false)
+  assert.equal(reports[0]!.causes?.length, 1)
+  assert.match(String((reports[0]!.causes?.[0] as Error).message), /hostReplacementClientHandoff/u)
+  assert.equal(lines.at(-1), 'REPORTED')
+})
+
+test('automatic Host replacement reports teardown failure, cancellation and absent successors once without spawning', async t => {
+  const fixture = automaticRecoveryFixture(t)
+  for (const scenario of ['teardown', 'cancelled', 'no-successor', 'old-host-alive'] as const) {
+    const reports: ClientShutdownFatalReport[] = []
+    let spawned = 0
+    let observed = 0
+    const lines: string[] = []
+    const code = await finishClientEntryShutdown({
+      seat: { assertCurrent: () => {}, close: async () => {} },
+      reexec: {
+        automatic: fixture.automatic,
+        teardownSucceeded: scenario !== 'teardown',
+        ...(scenario === 'cancelled' ? { cancelled: () => true } : {}),
+      },
+      emit: () => {},
+      stderr: line => { lines.push(line) },
+      reportFatal: report => { reports.push(report); return 'REPORTED' },
+      observeReplacementHost: async () => {
+        observed += 1
+        if (scenario === 'no-successor' || scenario === 'old-host-alive') {
+          throw new LocalHostReplacementObservationError(scenario, `fixture ${scenario}`)
+        }
+        return fixture.candidate
+      },
+      spawnChild: async () => { spawned += 1; return { code: 0, signal: null } },
+    })
+    assert.equal(code, 1, scenario)
+    assert.equal(spawned, 0, scenario)
+    assert.equal(reports.length, 1, `${scenario}: one terminal report`)
+    assert.equal(reports[0]!.failure, fixture.failure, scenario)
+    assert.equal(reports[0]!.recovery.target.kind, 'committed', scenario)
+    const automatic = reports[0]!.recovery.automatic
+    assert.equal(automatic?.kind, 'failed', scenario)
+    if (scenario === 'teardown') {
+      assert.match(automatic!.detail, /teardown did not complete/u)
+      assert.equal(observed, 0)
+      assert.deepEqual(lines, ['REPORTED'])
+    } else if (scenario === 'cancelled') {
+      assert.match(automatic!.detail, /cancelled by a termination signal/u)
+      assert.equal(observed, 0)
+      assert.deepEqual(lines, ['REPORTED'])
+    } else if (scenario === 'no-successor') {
+      assert.match(automatic!.detail, /no successor Host became available/u)
+      assert.equal(reports[0]!.recovery.oldHostConfirmedStopped, true)
+      assert.equal(reports[0]!.recovery.hostDiagnostics, true)
+      assert.equal(lines.length, 2)
+      assert.match(lines[0]!, /waiting for a replacement/u)
+      assert.equal(lines[1], 'REPORTED')
+    } else {
+      assert.match(automatic!.detail, /previous Host was still running; Host replacement was not confirmed/u)
+      assert.equal(reports[0]!.recovery.oldHostConfirmedStopped, false)
+      assert.equal(reports[0]!.recovery.hostDiagnostics, true)
+      assert.equal(lines.length, 2)
+      assert.match(lines[0]!, /waiting for a replacement/u)
+      assert.equal(lines[1], 'REPORTED')
+    }
+  }
+})
+
 test('the handoff-restored claim re-checks the LIVE Host, transport and surface', () => {
   const facts = assertHandoffRestored(CONNECTED_STATUS, REEXEC_HOST_INSTANCE)
   assert.equal(facts.hostInstanceId, REEXEC_HOST_INSTANCE)
@@ -1426,7 +1675,8 @@ test('the reexec trigger is internal, singular and starts only after the ONE shu
   // The tail's complete-stop gate is the real pre-spawn requirement; the
   // qualification seat is only one input to it, never a Surface mutex.
   assert.ok(
-    finishSource.indexOf('!seatClosed || !reexec.teardownSucceeded') < finishSource.indexOf('await spawnChild('),
+    finishSource.indexOf('if (!seatClosed)') < finishSource.indexOf('await spawnChild(')
+      && finishSource.indexOf('if (!reexec.teardownSucceeded)') < finishSource.indexOf('await spawnChild('),
     'the replacement Client must not spawn before the complete Client stop succeeded',
   )
   assert.match(source, /expectedInstanceId: expectedHostInstanceId/u,
@@ -1434,10 +1684,10 @@ test('the reexec trigger is internal, singular and starts only after the ONE shu
   assert.match(source, /spawn\(process\.execPath, \[entry\], \{/u,
     'the replacement argv must carry only the real installed entry')
   assert.match(source,
-    /process\.on\('SIGTERM', \(\) => \{[\s\S]*?routeReexecTermination\(reexecIntent !== undefined, reexecChild, 'SIGTERM'/u,
+    /process\.on\('SIGTERM', \(\) => \{[\s\S]*?routeReexecTermination\([^,]+, reexecChild, 'SIGTERM'/u,
     'SIGTERM must be forwarded/cancelled while a handoff is pending or waiting')
   assert.match(source,
-    /process\.on\('SIGINT', \(\) => \{[\s\S]*?routeReexecTermination\(reexecIntent !== undefined, reexecChild, 'SIGINT'/u,
+    /process\.on\('SIGINT', \(\) => \{[\s\S]*?routeReexecTermination\([^,]+, reexecChild, 'SIGINT'/u,
     'SIGINT must be forwarded/cancelled while a handoff is pending or waiting')
   // The handoff-restored claim is gated on the post-proof LIVE status, not on
   // the facts captured before the await.
@@ -1502,11 +1752,13 @@ test('a reexec child selects handoff restore only for the exact expected-instanc
     process.env.SPLIT_PROCESS_CLIENT_EXPECTED_INSTANCE_ID = REEXEC_HOST_INSTANCE
     assert.deepEqual(surfaceStartupFacts(options('surface'), undefined), {
       sessionId: 'session-reexec',
-      handoffRestore: true,
+      handoffRestore: 'same-host-transfer',
     })
     // A sessionless handoff carries the expected instance only: no transfer.
     delete process.env.SPLIT_PROCESS_CLIENT_SESSION
-    assert.deepEqual(surfaceStartupFacts(options('surface'), undefined), {})
+    assert.deepEqual(surfaceStartupFacts(options('surface'), undefined), {
+      handoffRestore: 'same-host-transfer',
+    })
     assert.deepEqual(surfaceStartupFacts(options('qualification'), undefined), {})
   } finally {
     for (const [name, value] of saved) {

@@ -803,7 +803,7 @@ test('keeps a held Turn after a Client business hangup', async () => {
   }
 })
 
-test('refuses a replacement Host on both old Clients and resumes from a fresh Client', async () => {
+test('blocks automatic Host replacement for local drafts on both old Clients and resumes from a fresh Client', async () => {
   const scene = await createSplitProcessScene()
   let primary: unknown
   try {
@@ -815,6 +815,9 @@ test('refuses a replacement Host on both old Clients and resumes from a fresh Cl
     })
     const prompt = 'host replacement held prompt'
     const { sessionId, seed } = await startHeldSession(scene, host, clientA, prompt, 'host replacement source')
+    const sourceDraft = 'unsent source draft must block automatic handoff'
+    await clientA.type(sourceDraft)
+    await waitForComposerDraft(clientA, sourceDraft, 'source Client unsent local draft')
     const clientB = await scene.startClient({
       label: 'host-replacement-peer',
       ...clientDirectories(scene, 'host-replacement-peer'),
@@ -823,6 +826,9 @@ test('refuses a replacement Host on both old Clients and resumes from a fresh Cl
     })
     expect(clientB.ready.openSessionId, 'peer did not attach to the source Session').toBe(sessionId)
     await waitFrame(clientB, prompt, 'peer read the held source occurrence')
+    const peerDraft = 'unsent peer draft must block automatic handoff'
+    await clientB.type(peerDraft)
+    await waitForComposerDraft(clientB, peerDraft, 'peer Client unsent local draft')
     const aBoundary = recordCount(clientA)
     const bBoundary = recordCount(clientB)
     const originalBoundary = scene.sessionEvents(sessionId)?.length ?? 0
@@ -869,6 +875,20 @@ test('refuses a replacement Host on both old Clients and resumes from a fresh Cl
       `${label} Client adopted a successor generation`).toBe(false)
       const exit = await client.waitForExit()
       expect(exit, `${label} Client fail-closed exit`).toMatchObject({ code: 1, signal: null })
+      const terminalText = await client.text()
+      expect(terminalText, `${label} Client terminal names the committed Session`).toContain(`Session: ${sessionId}`)
+      expect(terminalText, `${label} Client terminal names the actual Profile`).toContain('Profile: pi-tui')
+      expect(terminalText, `${label} Client terminal explains the blocked automatic handoff`).toContain(
+        'Automatic recovery: unavailable — unsent draft text is present.')
+      expect(terminalText, `${label} Client terminal does not pretend the draft was preserved`).toContain(
+        'Local unsent content is not restored by exiting.')
+      expect(terminalText, `${label} Client terminal gives the exact resume command`).toContain(
+        `dsh --profile pi-tui --session ${sessionId}`)
+      expect(terminalText, `${label} Client terminal locates the private Client diagnostic file`).toMatch(
+        /Client diagnostics: \$DSH_HOME\/logs\/pi-tui-client\/startup-[0-9a-f-]+\.log/u)
+      expect(terminalText, `${label} Client terminal exposes no retired backend guidance`).not.toContain('DSH_PI_TUI_BACKEND=direct')
+      expect(recordsAfter(client, boundary).some(record => record.m4r === 'handoff-requested'),
+        `${label} Client requested an automatic handoff despite the local draft`).toBe(false)
       const closed = await client.close()
       expect(closed, `${label} Client verified refusal close`).toMatchObject({ code: 1, signal: null })
       expect(client.closed, `${label} Client refusal was not settled by its declared close`).toBe(true)

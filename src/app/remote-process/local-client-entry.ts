@@ -31,11 +31,12 @@ import { spawn } from 'node:child_process'
 import { constants, closeSync, existsSync, fchmodSync, fstatSync, lstatSync, openSync, readFileSync, realpathSync, statSync, writeSync } from 'node:fs'
 import { win32PrivateDirectorySafe, win32PrivateFileStatus } from '../../runtime/native-process/win32.ts'
 import { createRequire } from 'node:module'
-import { constants as osConstants } from 'node:os'
+import { constants as osConstants, homedir } from 'node:os'
 import { dirname, isAbsolute, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import type { Context, Fiber } from '@deepseek-ai/cordis'
 import { mergeCause } from '../remote/dispose-cause.ts'
+import { canonicalFullSessionId } from '../../domain/session/browser.ts'
 import { abandonDiagnosticScope, acquireDiagnosticScope, routeTerminalOutput } from '../../runtime/process/diagnostics.ts'
 import type { CliSessionLaunchIntent } from '../../startup.ts'
 import {
@@ -66,13 +67,26 @@ import {
   NO_PROCESS_SEAT,
   computeBuildId,
   installedPackageRootFromEntry,
+  LocalHostPublicationChangedError,
+  LocalHostReplacementObservationError,
   LocalScopeError,
   readInstalledDshVersion,
   readProcessStartDiagnostic,
   scopeFromInstalledProfile,
   type ProcessSeat,
 } from './local-scope.ts'
-import { ensureLocalHost, type VerifiedLocalHost } from './local-discovery.ts'
+import {
+  ensureLocalHost,
+  observeReplacementHost,
+  type LocalDiscoveryScope,
+  type LocalInstanceRecord,
+  type VerifiedLocalHost,
+} from './local-discovery.ts'
+import type {
+  ClientRecoveryCapture,
+  ClientRecoveryTarget,
+  ClientReloadRefusal,
+} from './client-reload-safety.ts'
 import type { DaemonControlProfile } from './local-daemon-control.ts'
 import { createProfileDaemonAdmin } from './local-profile-daemon-admin.ts'
 import {
@@ -356,11 +370,17 @@ function readClientLaunchEnvelope(): ClientLaunchEnvelope | undefined {
 export function surfaceStartupFacts(
   options: LocalClientEntryOptions,
   envelope: ClientLaunchEnvelope | undefined,
-): { sessionId?: string; presetId?: string; sessionLaunch?: CliSessionLaunchIntent; handoffRestore?: true } {
+): { sessionId?: string; presetId?: string; sessionLaunch?: CliSessionLaunchIntent; handoffRestore?: 'same-host-transfer' | 'host-replacement' } {
   const sessionId = process.env.SPLIT_PROCESS_CLIENT_SESSION
   const presetId = process.env.SPLIT_PROCESS_CLIENT_PRESET
   const expectedHostInstanceId = process.env.SPLIT_PROCESS_CLIENT_EXPECTED_INSTANCE_ID
-  if (options.mode !== 'surface') return {}
+  const rawHandoffMode = process.env.SPLIT_PROCESS_CLIENT_HANDOFF_MODE
+  if (options.mode !== 'surface') {
+    if (rawHandoffMode !== undefined && rawHandoffMode !== '') {
+      throw new Error('local client entry: SPLIT_PROCESS_CLIENT_HANDOFF_MODE requires surface mode')
+    }
+    return {}
+  }
   if (sessionId !== undefined && sessionId.trim() === '') {
     throw new Error('local client entry: SPLIT_PROCESS_CLIENT_SESSION must be non-empty when set')
   }
@@ -369,6 +389,15 @@ export function surfaceStartupFacts(
   }
   if (envelope !== undefined && sessionId !== undefined) {
     throw new Error('local client entry: the public launch envelope is mutually exclusive with the internal exact Session channel')
+  }
+  const hasExpectedHost = expectedHostInstanceId !== undefined && expectedHostInstanceId !== ''
+  if (rawHandoffMode !== undefined && rawHandoffMode !== '') {
+    if (rawHandoffMode !== 'host-replacement') {
+      throw new Error(`local client entry: invalid SPLIT_PROCESS_CLIENT_HANDOFF_MODE ${JSON.stringify(rawHandoffMode)}; expected "host-replacement"`)
+    }
+    if (!hasExpectedHost) {
+      throw new Error('local client entry: SPLIT_PROCESS_CLIENT_HANDOFF_MODE=host-replacement requires SPLIT_PROCESS_CLIENT_EXPECTED_INSTANCE_ID')
+    }
   }
   const effectivePreset = envelope?.presetId !== undefined
     ? envelope.presetId
@@ -379,13 +408,11 @@ export function surfaceStartupFacts(
     ...(sessionId === undefined || sessionId === '' ? {} : { sessionId }),
     ...(effectivePreset === undefined ? {} : { presetId: effectivePreset }),
     ...(envelope?.sessionLaunch === undefined ? {} : { sessionLaunch: envelope.sessionLaunch }),
-    // The ONLY handoff-restore marker: a real reexec child carries BOTH the
-    // expected Host instance and the confirmed exact Session. A public
-    // `--session`/`-c` launch never sets the expected instance and therefore
-    // can never masquerade as a transfer.
-    ...(sessionId !== undefined && sessionId !== ''
-      && expectedHostInstanceId !== undefined && expectedHostInstanceId !== ''
-      ? { handoffRestore: true as const }
+    // A real reexec child always carries the expected Host instance. The
+    // absence of the new internal mode keeps the historical same-Host claim
+    // transfer; host-replacement is a fresh open against the successor.
+    ...(hasExpectedHost
+      ? { handoffRestore: rawHandoffMode === 'host-replacement' ? 'host-replacement' as const : 'same-host-transfer' as const }
       : {}),
   }
 }
@@ -401,6 +428,8 @@ export interface ClientReexecTarget {
   readonly bundleVersion: string
   /** Whether the replacement artifact consumes the v1 OSC 7577 handoff. */
   readonly programResumeHandoff: boolean
+  /** Whether the target explicitly implements replacement-Host recovery. */
+  readonly hostReplacementHandoff: boolean
 }
 
 /** The one-shot facts handed to the replacement Client OS process. */
@@ -416,6 +445,8 @@ export interface ClientReexecIntent {
   readonly targetBundleVersion: string
   /** Whether the replacement artifact consumes the v1 OSC 7577 handoff. */
   readonly targetProgramResumeHandoff?: boolean
+  /** Internal host-replacement semantics; absent keeps the old same-Host transfer. */
+  readonly handoffMode?: 'host-replacement'
 }
 
 const CLIENT_PACKAGE_NAME = '@xmoon76/dsh-pi-tui'
@@ -429,6 +460,7 @@ const INSTANCE_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-
  * state and would corrupt the new process.
  */
 const OLD_CLIENT_ENVIRONMENT = [
+  'SPLIT_PROCESS_CLIENT_HANDOFF_MODE',
   'SPLIT_PROCESS_CLIENT_REEXEC_PROBE',
   'SPLIT_PROCESS_CLIENT_REEXEC_TARGET_PACKAGE_ROOT',
   'SPLIT_PROCESS_CLIENT_REEXEC_CHILD_FAILURE',
@@ -516,6 +548,12 @@ function clientHandoffCapability(manifest: Record<string, unknown>): boolean {
   return isRecord(capabilities) && capabilities.osc7577ClientHandoff === 1
 }
 
+/** Whether the installed target explicitly understands host-replacement mode. */
+function hostReplacementHandoffCapability(manifest: Record<string, unknown>): boolean {
+  const capabilities = manifest.dshPiTuiInternalCapabilities
+  return isRecord(capabilities) && capabilities.hostReplacementClientHandoff === 1
+}
+
 /**
  * Validate one replacement Client package root and derive its production build
  * fingerprint. The same checks apply to the package currently installed in the
@@ -574,6 +612,7 @@ export function inspectClientReexecTarget(packageRoot: string, dshVersion: strin
     buildId: computeBuildId(root, dshVersion),
     bundleVersion: manifest.version,
     programResumeHandoff: clientHandoffCapability(manifest),
+    hostReplacementHandoff: hostReplacementHandoffCapability(manifest),
   }
 }
 
@@ -782,6 +821,9 @@ export function createClientReexecChildEnvironment(
   delete env.SPLIT_PROCESS_CLIENT_LAUNCH_V1
   env.SPLIT_PROCESS_CLIENT_MODE = 'surface'
   env.SPLIT_PROCESS_CLIENT_EXPECTED_INSTANCE_ID = intent.expectedInstanceId
+  if (intent.handoffMode === 'host-replacement') {
+    env.SPLIT_PROCESS_CLIENT_HANDOFF_MODE = 'host-replacement'
+  }
   env.SPLIT_PROCESS_DSH_ANCHOR = intent.dshAnchor
   env.SPLIT_PROCESS_PROFILE = intent.profile
   if (intent.sessionId === undefined) delete env.SPLIT_PROCESS_CLIENT_SESSION
@@ -865,10 +907,29 @@ export function routeReexecTermination(
 }
 
 /** The one Client shutdown tail: the mode-held seat close and the complete stop precede any child spawn. */
+export interface ClientAutomaticRecoveryRequest {
+  readonly scope: LocalDiscoveryScope
+  readonly profileDir: string
+  readonly dshAnchor: string
+  readonly profile: string
+  readonly oldHost: LocalInstanceRecord
+  readonly target: ClientRecoveryTarget
+  readonly failure: unknown
+}
+
+/** One fatal-report request emitted by the shutdown tail. */
+export interface ClientShutdownFatalReport {
+  readonly failure: unknown
+  readonly isHandoff: boolean
+  readonly recovery: ClientFatalReportContext
+  readonly causes?: readonly unknown[]
+}
+
 export interface ClientEntryShutdownOptions {
   readonly seat: ProcessSeat
   readonly reexec?: {
-    readonly intent: ClientReexecIntent
+    readonly intent?: ClientReexecIntent
+    readonly automatic?: ClientAutomaticRecoveryRequest
     readonly teardownSucceeded: boolean
     /** The admitted old-Client capability, forwarded only to a v1 target. */
     readonly programResume?: ProgramResumeCapability
@@ -878,9 +939,14 @@ export interface ClientEntryShutdownOptions {
      * is pending is observed.
      */
     readonly cancelled?: () => boolean
+    readonly recovery?: ClientFatalReportContext
   }
   readonly emit: EntryRecordSink
   readonly stderr: (line: string) => void
+  /** Production fatal reporter; direct tail tests may keep the concise fallback. */
+  readonly reportFatal?: (report: ClientShutdownFatalReport) => string
+  /** Optional discovery seam for deterministic tail tests. */
+  readonly observeReplacementHost?: typeof observeReplacementHost
   /** Observe the spawned child so a waiting parent can forward signals. */
   readonly onChildSpawned?: (child: ReexecChildHandle) => void
   /** Narrow test seam; production spawns the real replacement process. */
@@ -901,10 +967,12 @@ export interface ClientEntryShutdownOptions {
  */
 export async function finishClientEntryShutdown(options: ClientEntryShutdownOptions): Promise<number | undefined> {
   let seatClosed = false
+  let seatCloseError: unknown
   try {
     await options.seat.close()
     seatClosed = true
   } catch (error) {
+    seatCloseError = error
     options.emit({
       m4a0: 'cleanup-failure',
       processRole: 'client',
@@ -916,86 +984,201 @@ export async function finishClientEntryShutdown(options: ClientEntryShutdownOpti
   }
   const reexec = options.reexec
   if (reexec === undefined) return seatClosed ? undefined : 1
-  if (reexec.cancelled?.() === true) {
-    const reason = new Error('local client entry: the Client handoff was cancelled by a termination signal')
-    options.emit({
-      m4r: 'handoff-failed',
-      processRole: 'client',
-      pid: process.pid,
-      phase: 'cancelled',
-      expectedHostInstanceId: reexec.intent.expectedInstanceId,
-      error: reason.message,
-    })
-    options.stderr(handoffStartupFailureLine(reason))
-    return 1
+  const manual = reexec.intent
+  const automatic = reexec.automatic
+  if ((manual === undefined) === (automatic === undefined)) {
+    throw new Error('local client entry: a handoff tail requires exactly one request source')
   }
-  if (!seatClosed || !reexec.teardownSucceeded) {
-    const reason = new Error(seatClosed
-      ? 'local client entry: the previous Client teardown did not complete'
-      : 'local client entry: the previous Client seat did not close')
+  const cancelled = (): boolean => reexec.cancelled?.() === true
+  const cancellationError = (): Error =>
+    new Error('local client entry: the Client handoff was cancelled by a termination signal')
+  const emitFailure = (phase: string, error: unknown, expectedHostInstanceId?: string): void => {
     options.emit({
       m4r: 'handoff-failed',
       processRole: 'client',
       pid: process.pid,
-      phase: 'teardown',
-      expectedHostInstanceId: reexec.intent.expectedInstanceId,
-      error: reason.message,
-    })
-    options.stderr(handoffStartupFailureLine(reason))
-    return 1
-  }
-  let target: ClientReexecTarget
-  try {
-    target = inspectClientReexecTarget(reexec.intent.targetPackageRoot, reexec.intent.dshVersion)
-  } catch (error) {
-    options.emit({
-      m4r: 'handoff-failed',
-      processRole: 'client',
-      pid: process.pid,
-      phase: 'target',
-      expectedHostInstanceId: reexec.intent.expectedInstanceId,
+      phase,
+      ...(expectedHostInstanceId === undefined ? {} : { expectedHostInstanceId }),
       error: failureMessage(error),
     })
-    options.stderr(handoffStartupFailureLine(error))
+  }
+  const manualRecovery: ClientFatalReportContext = reexec.recovery ?? (manual === undefined
+    ? { target: automatic!.target }
+    : manual.sessionId === undefined
+      ? { target: { kind: 'sessionless' } }
+      : canonicalFullSessionId(manual.sessionId)
+        ? { target: { kind: 'committed', sessionId: manual.sessionId } }
+        : { target: { kind: 'unknown' } })
+  const reportManualFailure = (failure: unknown, phase: string): void => {
+    emitFailure(phase, failure, manual!.expectedInstanceId)
+    const line = options.reportFatal?.({ failure, isHandoff: true, recovery: manualRecovery })
+      ?? handoffStartupFailureLine(failure)
+    options.stderr(line)
+  }
+  const reportAutomaticFailure = (
+    detail: string,
+    phase: string,
+    tailFailure: unknown,
+    extras: { readonly hostDiagnostics?: boolean; readonly oldHostConfirmedStopped?: boolean } = {},
+  ): void => {
+    emitFailure(phase, tailFailure, automatic!.oldHost.instanceId)
+    const recovery: ClientFatalReportContext = {
+      target: automatic!.target,
+      automatic: { kind: 'failed', detail },
+      hostRestartHint: false,
+      ...(extras.hostDiagnostics === true ? { hostDiagnostics: true } : { hostDiagnostics: false }),
+      ...(extras.oldHostConfirmedStopped === undefined
+        ? {}
+        : { oldHostConfirmedStopped: extras.oldHostConfirmedStopped }),
+    }
+    const line = options.reportFatal?.({
+      failure: automatic!.failure,
+      isHandoff: false,
+      recovery,
+      causes: [tailFailure],
+    }) ?? handoffStartupFailureLine(tailFailure)
+    options.stderr(line)
+  }
+  if (cancelled()) {
+    const reason = cancellationError()
+    if (manual !== undefined) reportManualFailure(reason, 'cancelled')
+    else reportAutomaticFailure('the handoff was cancelled by a termination signal', 'cancelled', reason)
     return 1
   }
-  if (target.buildId !== reexec.intent.targetBuildId
-    || target.entry !== reexec.intent.targetEntry
-    || target.programResumeHandoff !== (reexec.intent.targetProgramResumeHandoff === true)) {
-    const changed = new Error('local client reexec: the replacement Client package changed between the preflight and the spawn')
-    options.emit({
-      m4r: 'handoff-failed',
-      processRole: 'client',
-      pid: process.pid,
-      phase: 'target',
-      expectedHostInstanceId: reexec.intent.expectedInstanceId,
-      error: changed.message,
-    })
-    options.stderr(handoffStartupFailureLine(changed))
+  if (!seatClosed) {
+    const reason = new Error('local client entry: the previous Client seat did not close')
+    if (manual !== undefined) reportManualFailure(reason, 'teardown')
+    else reportAutomaticFailure('the previous Client seat did not close', 'teardown', seatCloseError ?? reason)
+    return 1
+  }
+  if (!reexec.teardownSucceeded) {
+    const reason = new Error('local client entry: the previous Client teardown did not complete')
+    if (manual !== undefined) reportManualFailure(reason, 'teardown')
+    else reportAutomaticFailure('the previous Client teardown did not complete', 'teardown', reason)
+    return 1
+  }
+  let effectiveIntent: ClientReexecIntent
+  if (automatic !== undefined) {
+    options.stderr('Host publication changed; waiting for a replacement in this Profile (up to 60s).')
+    const discover = options.observeReplacementHost ?? observeReplacementHost
+    let candidate: LocalInstanceRecord
+    try {
+      candidate = await discover({
+        scope: automatic.scope,
+        previous: automatic.oldHost,
+        cancelled,
+      })
+    } catch (error) {
+      if (cancelled()) {
+        const reason = cancellationError()
+        reportAutomaticFailure('the handoff was cancelled by a termination signal', 'cancelled', reason)
+      } else {
+        let detail = 'the replacement Host could not be verified'
+        const hostDiagnostics = isLocalScopeErrorValue(error)
+        let oldHostConfirmedStopped: boolean | undefined
+        if (error instanceof LocalHostReplacementObservationError) {
+          oldHostConfirmedStopped = error.observation === 'no-successor'
+          detail = error.observation === 'old-host-alive'
+            ? 'the previous Host was still running; Host replacement was not confirmed within 60s'
+            : 'no successor Host became available within 60s'
+        } else if (isLocalScopeErrorValue(error)) {
+          if (error.code === 'HOST_PROTOCOL_INCOMPATIBLE') {
+            detail = 'the replacement Host uses a different local protocol or DSH runtime'
+          } else if (error.code === 'PROCESS_STARTTIME_UNAVAILABLE') {
+            detail = 'the Host process identity could not be verified'
+          } else if (error.code === 'LOCAL_FILE_UNSAFE' || error.code === 'HOST_IDENTITY_MISMATCH') {
+            detail = 'the Host publication could not be read safely'
+          }
+        }
+        reportAutomaticFailure(detail, 'waiting', error, { hostDiagnostics, oldHostConfirmedStopped })
+      }
+      return 1
+    }
+    if (cancelled()) {
+      reportAutomaticFailure('the handoff was cancelled by a termination signal', 'cancelled', cancellationError())
+      return 1
+    }
+    let target: ClientReexecTarget
+    try {
+      target = resolveProfileInstalledClientTarget(automatic.profileDir, automatic.scope.dshVersion)
+    } catch (error) {
+      reportAutomaticFailure(
+        'the installed Client target is invalid or could not be read',
+        'target',
+        error,
+        { hostDiagnostics: false },
+      )
+      return 1
+    }
+    if (target.hostReplacementHandoff !== true) {
+      reportAutomaticFailure(
+        'the installed Client does not support automatic Host replacement',
+        'target',
+        new Error('local client reexec: the installed Client does not advertise hostReplacementClientHandoff'),
+        { hostDiagnostics: false },
+      )
+      return 1
+    }
+    if (cancelled()) {
+      reportAutomaticFailure('the handoff was cancelled by a termination signal', 'cancelled', cancellationError())
+      return 1
+    }
+    effectiveIntent = {
+      expectedInstanceId: candidate.instanceId,
+      ...(automatic.target.kind === 'committed' ? { sessionId: automatic.target.sessionId } : {}),
+      dshAnchor: automatic.dshAnchor,
+      profile: automatic.profile,
+      dshVersion: automatic.scope.dshVersion,
+      targetPackageRoot: target.packageRoot,
+      targetEntry: target.entry,
+      targetBuildId: target.buildId,
+      targetBundleVersion: target.bundleVersion,
+      targetProgramResumeHandoff: target.programResumeHandoff,
+      handoffMode: 'host-replacement',
+    }
+  } else {
+    let target: ClientReexecTarget
+    try {
+      target = inspectClientReexecTarget(manual!.targetPackageRoot, manual!.dshVersion)
+    } catch (error) {
+      reportManualFailure(error, 'target')
+      return 1
+    }
+    if (target.buildId !== manual!.targetBuildId
+      || target.entry !== manual!.targetEntry
+      || target.programResumeHandoff !== (manual!.targetProgramResumeHandoff === true)) {
+      const changed = new Error('local client reexec: the replacement Client package changed between the preflight and the spawn')
+      reportManualFailure(changed, 'target')
+      return 1
+    }
+    effectiveIntent = manual!
+  }
+  if (cancelled()) {
+    const reason = cancellationError()
+    if (manual !== undefined) reportManualFailure(reason, 'cancelled')
+    else reportAutomaticFailure('the handoff was cancelled by a termination signal', 'cancelled', reason)
     return 1
   }
   const spawnChild = options.spawnChild ?? spawnClientReexecChild
   let exit: ClientReexecChildExit
   try {
     exit = await spawnChild(
-      target.entry,
+      effectiveIntent.targetEntry,
       createClientReexecChildEnvironment(
-        reexec.intent,
+        effectiveIntent,
         process.env,
         reexec.programResume,
       ),
       child => options.onChildSpawned?.(child),
     )
   } catch (error) {
-    options.emit({
-      m4r: 'handoff-failed',
-      processRole: 'client',
-      pid: process.pid,
-      phase: 'spawn',
-      expectedHostInstanceId: reexec.intent.expectedInstanceId,
-      error: failureMessage(error),
-    })
-    options.stderr(handoffStartupFailureLine(error))
+    if (manual !== undefined) reportManualFailure(error, 'spawn')
+    else reportAutomaticFailure(
+      'the replacement Client could not be started',
+      'spawn',
+      error,
+      { hostDiagnostics: false },
+    )
     return 1
   }
   options.emit({
@@ -1348,6 +1531,12 @@ async function runLocalClientEntryBody(
   if (launchEnvelope !== undefined && process.env.SPLIT_PROCESS_CLIENT_SESSION !== undefined) {
     throw new Error('local client entry: the public launch envelope is mutually exclusive with the internal exact Session channel')
   }
+  const surfaceFacts = surfaceStartupFacts(options, launchEnvelope)
+  const strictHandoffSessionId = expectedHostInstanceId !== undefined
+    && surfaceFacts.sessionId !== undefined
+    && canonicalFullSessionId(surfaceFacts.sessionId)
+    ? surfaceFacts.sessionId
+    : undefined
   const hostModules = await loadOfficialClientHost(options.dshAnchor)
   const dshHome = hostModules.resolveDshHome()
   const invokedEntry = process.argv[1]
@@ -1446,6 +1635,14 @@ async function runLocalClientEntryBody(
   let handle: LocalClientHandle | undefined
   /** The ONE accepted one-shot handoff intent (never a second Client owner). */
   let reexecIntent: ClientReexecIntent | undefined
+  /** The ONE admitted automatic Host-replacement request on the same stop owner. */
+  let automaticRecovery: ClientAutomaticRecoveryRequest | undefined
+  let handoffRecoveryContext: ClientFatalReportContext | undefined
+  let automaticUnavailable: ClientAutomaticRecoveryUnavailable | undefined
+  let recoveryCaptured = false
+  let recoveryCaptureValue: ClientRecoveryCapture | undefined
+  let stopCleanupErrors: unknown[] = []
+  let stopFatalPhase: ClientFatalPhase | undefined
   /** The reexec request latch of the qualification-only SIGUSR2 probe. */
   let reexecHandler: ClientReexecRequestHandler | undefined
   /** Set only when the ORIGINAL stop chain released every Client resource. */
@@ -1462,6 +1659,34 @@ async function runLocalClientEntryBody(
     const run = revisionTask.then(task, task)
     revisionTask = run.then(() => {}, () => {})
     return run
+  }
+  /** Capture the borrowed getter exactly once, before admission/any cleanup. */
+  const captureRecoveryOnce = (): ClientRecoveryCapture | undefined => {
+    if (recoveryCaptured) return recoveryCaptureValue
+    recoveryCaptured = true
+    recoveryCaptureValue = activeBridge?.captureRecoveryFacts()
+    return recoveryCaptureValue
+  }
+  /** Decide why this publication-change fatal cannot enter automatic recovery. */
+  const automaticUnavailableFor = (error: unknown): ClientAutomaticRecoveryUnavailable | undefined => {
+    if (!(error instanceof LocalHostPublicationChangedError)) return undefined
+    if (options.mode !== 'surface' || (process.platform !== 'linux' && process.platform !== 'darwin')) {
+      return { kind: 'unavailable', reason: 'automatic Client recovery is only supported on Linux and macOS' }
+    }
+    if (!compositionDone || handle === undefined || handle.status.surfaceMounted !== true) {
+      return { kind: 'unavailable', reason: 'automatic Client recovery requires a completed, mounted PiTui surface' }
+    }
+    const capture = recoveryCaptureValue
+    if (capture === undefined || capture.target.kind === 'unknown') {
+      return { kind: 'unavailable', reason: 'the committed Session identity was not confirmed' }
+    }
+    if (capture.reloadRefusal !== undefined) {
+      return { kind: 'blocked', refusal: capture.reloadRefusal }
+    }
+    if (capture.tspRendererActive) {
+      return { kind: 'unavailable', reason: 'the TSP native renderer does not support automatic Client recovery' }
+    }
+    return undefined
   }
   const diag = createEntryDiag('client', recordSink?.emit ?? (options.mode === 'surface' ? () => {} : undefined))
   if (import.meta.main) nameMainThread('xmdsh-client', options.dshAnchor, diag)
@@ -1514,6 +1739,12 @@ async function runLocalClientEntryBody(
 
   const stop = (code: number, failure?: unknown): Promise<void> => {
     if (stopping !== undefined) return stopping
+    captureRecoveryOnce()
+    if (failure instanceof LocalHostPublicationChangedError
+      && automaticRecovery === undefined
+      && automaticUnavailable === undefined) {
+      automaticUnavailable = automaticUnavailableFor(failure)
+    }
     // A signal/exit request while the assembly is still running aborts the
     // Domain readiness, assembly holds and runner readiness FIRST; the startup
     // chain then unwinds exactly the graph it created, and this coordinator
@@ -1591,6 +1822,11 @@ async function runLocalClientEntryBody(
         emit({ m4b2s: 'client-closed', ...traceStatus(handle.status), atMs: elapsedMs() })
       }
       const transportCleanupFailed = errors.some(error => error instanceof Error && (error as { cleanupFailed?: boolean }).cleanupFailed === true)
+      const cleanupSucceeded = errors.length === 0
+        && !timedOut
+        && !transportCleanupFailed
+        && rootReleased
+      stopCleanupErrors = errors
       if (errors.length > 0 || timedOut) {
         const primary = errors[0] instanceof Error ? errors[0] : new Error(String(errors[0] ?? 'client disposal failed'))
         emit({
@@ -1606,10 +1842,12 @@ async function runLocalClientEntryBody(
         process.exitCode = 1
       } else {
         process.exitCode = code
-        // The handoff tail may start only after THIS coordinator released the
-        // root, official transport, the seat this mode actually held and every
-        // owned object.
-        if (code === 0 && reexecIntent !== undefined) reexecTeardownSucceeded = true
+      }
+      // The handoff tail may start only after THIS coordinator released the
+      // root, official transport, the seat this mode actually held and every
+      // owned object. A fatal exit code does not make a proven disposal unsafe.
+      if (cleanupSucceeded && (reexecIntent !== undefined || automaticRecovery !== undefined)) {
+        reexecTeardownSucceeded = true
       }
       // Pause the qualification control channel so its resumed stdin pipe no
       // longer keeps the process alive after disposal. The dispatcher's own
@@ -1617,14 +1855,24 @@ async function runLocalClientEntryBody(
       // Surface mode owns the tty: an async terminal/channel failure that
       // drives this stop path also gets ONE sanitized human line (a clean
       // /exit or signal carries no failure and prints nothing).
-      if (options.mode === 'surface' && failure !== undefined) {
+      if (options.mode === 'surface' && failure !== undefined && automaticRecovery === undefined) {
         const phase: ClientFatalPhase = handle !== undefined
           ? 'client-runtime'
           : context === undefined ? 'pre-context' : 'client-assembly'
+        stopFatalPhase = phase
         // The incident file records the real primary with every cleanup cause
         // collected by this ONE coordinator; the terminal classification stays
         // on the original failure so a typed scope code is never lost.
-        routeTerminalOutput(2, `${reportStopClientFatal(failure, options.profile, phase, expectedHostInstanceId !== undefined, process.env, errors)}\n`, text => { process.stderr.write(text) })
+        const recovery: ClientFatalReportContext = {
+          target: recoveryCaptureValue?.target ?? { kind: 'unknown' },
+          ...(automaticUnavailable === undefined ? {} : { automatic: automaticUnavailable }),
+          ...(strictHandoffSessionId === undefined ? {} : { strictTarget: true }),
+        }
+        routeTerminalOutput(
+          2,
+          `${reportStopClientFatal(failure, options.profile, phase, expectedHostInstanceId !== undefined, process.env, errors, recovery)}\n`,
+          text => { process.stderr.write(text) },
+        )
       }
       process.stdin.pause()
       resolveStopped?.()
@@ -1640,12 +1888,12 @@ async function runLocalClientEntryBody(
   // stages must enter the ONE stop coordinator instead of the default action.
   process.on('SIGTERM', () => {
     emit({ m4a0: 'signal', processRole: 'client', pid: process.pid, signal: 'SIGTERM' })
-    if (routeReexecTermination(reexecIntent !== undefined, reexecChild, 'SIGTERM', () => { reexecCancelled = true })) return
+    if (routeReexecTermination(reexecIntent !== undefined || automaticRecovery !== undefined, reexecChild, 'SIGTERM', () => { reexecCancelled = true })) return
     runDetached('local client: SIGTERM shutdown', () => stop(0), { diag })
   })
   process.on('SIGINT', () => {
     emit({ m4a0: 'signal', processRole: 'client', pid: process.pid, signal: 'SIGINT' })
-    if (routeReexecTermination(reexecIntent !== undefined, reexecChild, 'SIGINT', () => { reexecCancelled = true })) return
+    if (routeReexecTermination(reexecIntent !== undefined || automaticRecovery !== undefined, reexecChild, 'SIGINT', () => { reexecCancelled = true })) return
     runDetached('local client: SIGINT shutdown', () => stop(130), { diag })
   })
 
@@ -1714,13 +1962,42 @@ async function runLocalClientEntryBody(
     const transportModule = await import('./local-transport.ts')
     const { mountSurfaceClientDomainPrerequisites, startLocalClient } = await import('./client-bootstrap.ts')
     const onTransportFatal = (error: unknown): void => {
-      terminalError ??= error
+      const failure = terminalError ??= error
       // Before the composition is ready, the sequential startup path owns the
       // single stop; a concurrent stop while the UI subtree is mounting could
       // tear down the context twice and race the readiness publication.
-      if (compositionDone) {
-        runDetached('local client: terminal transport identity failure', () => stop(1, terminalError), { diag })
+      if (!compositionDone || stopping !== undefined) return
+      captureRecoveryOnce()
+      const unavailable = automaticUnavailableFor(failure)
+      if (failure instanceof LocalHostPublicationChangedError && unavailable === undefined) {
+        const capture = recoveryCaptureValue
+        if (capture === undefined || capture.target.kind === 'unknown') {
+          throw new Error('local client entry: automatic recovery was admitted without a recovery target')
+        }
+        automaticRecovery = {
+          scope,
+          profileDir,
+          dshAnchor: options.dshAnchor,
+          profile: options.profile,
+          oldHost: host.identity,
+          target: capture.target,
+          failure,
+        }
+        handoffRecoveryContext = { target: capture.target }
+        automaticUnavailable = undefined
+        emit({
+          m4r: 'handoff-requested',
+          processRole: 'client',
+          pid: process.pid,
+          source: 'automatic',
+          oldHostInstanceId: host.identity.instanceId,
+          publicationChange: failure.publicationChange,
+          ...(capture.target.kind === 'committed' ? { sessionId: capture.target.sessionId } : {}),
+        })
+      } else {
+        automaticUnavailable = unavailable
       }
+      runDetached('local client: terminal transport identity failure', () => stop(1, failure), { diag })
     }
     if (options.mode === 'surface' || options.mode === 'peer') {
       const clientContext = context
@@ -2358,7 +2635,6 @@ async function runLocalClientEntryBody(
     }
     const clientContext = context
     if (clientContext === undefined) throw new Error('local client entry: the Client root Context is missing')
-    const surfaceFacts = surfaceStartupFacts(options, launchEnvelope)
     /**
      * The ONE allowed process-composition edge into `app/bootstrap.ts`
      * (architecture gate: exact lazy dynamic import, this entry only). It runs
@@ -2396,6 +2672,7 @@ async function runLocalClientEntryBody(
           applyRunnerWithRuntime(pluginContext, input.config, input.override, {
             surfaceReady: () => bridge.markMounted(),
             surfaceFailed: error => bridge.fail(error),
+            registerRecoveryFacts: read => bridge.registerRecoveryFacts(read),
             // M6 compatible-cross-build UX: the two authenticated build
             // identities of THIS Client process and the Host it connected to.
             // `scope.buildId` is the RUNNING Client's fingerprint; the Host
@@ -2505,6 +2782,21 @@ async function runLocalClientEntryBody(
         emit,
         canRequest: () => stopping === undefined,
         onAccepted: accepted => {
+          const captured = captureRecoveryOnce()
+          const target: ClientRecoveryTarget = accepted.sessionId === undefined
+            ? captured?.target.kind === 'sessionless' ? captured.target : { kind: 'sessionless' }
+            : !canonicalFullSessionId(accepted.sessionId)
+              ? { kind: 'unknown' }
+              : {
+                  kind: 'committed',
+                  sessionId: accepted.sessionId,
+                  ...(captured?.target.kind === 'committed'
+                    && captured.target.sessionId === accepted.sessionId
+                    && captured.target.title !== undefined
+                    ? { title: captured.target.title }
+                    : {}),
+                }
+          handoffRecoveryContext = { target }
           reexecIntent = accepted
           // The synchronous accepted hook runs BEFORE the stop request: hold
           // the exact main-view claims across the parent teardown so the child
@@ -2639,6 +2931,7 @@ async function runLocalClientEntryBody(
         pid: process.pid,
         expectedHostInstanceId,
         hostInstanceId: restoredFacts.hostInstanceId,
+        handoffMode: surfaceFacts.handoffRestore ?? 'same-host-transfer',
         ...(surfaceFacts.sessionId === undefined ? {} : { sessionId: surfaceFacts.sessionId }),
         clientBuildId: scope.buildId,
         transport: restored.transport,
@@ -2883,7 +3176,27 @@ async function runLocalClientEntryBody(
       const phase: ClientFatalPhase = handle === undefined
         ? context === undefined ? 'pre-context' : 'client-assembly'
         : 'client-runtime'
-      routeTerminalOutput(2, `${reportSurfaceClientFatal(failure, options.profile, phase, expectedHostInstanceId !== undefined, process.env, filePrimary)}\n`, text => { process.stderr.write(text) })
+      const captured = captureRecoveryOnce()
+      const automaticContext: ClientAutomaticRecoveryUnavailable | undefined =
+        expectedHostInstanceId !== undefined
+          ? { kind: 'failed', detail: 'the replacement Client did not start; it is not retried automatically' }
+          : failure instanceof LocalHostPublicationChangedError
+            ? automaticUnavailableFor(failure) ?? { kind: 'unavailable', reason: 'automatic Client recovery could not be started' }
+            : undefined
+      const recovery: ClientFatalReportContext = {
+        target: strictHandoffSessionId === undefined
+          ? captured?.target ?? { kind: 'unknown' }
+          : { kind: 'committed', sessionId: strictHandoffSessionId },
+        ...(strictHandoffSessionId === undefined ? {} : { strictTarget: true }),
+        ...(automaticContext === undefined ? {} : { automatic: automaticContext }),
+        hostDiagnostics: isLocalScopeErrorValue(failure),
+        hostRestartHint: false,
+      }
+      routeTerminalOutput(
+        2,
+        `${reportSurfaceClientFatal(failure, options.profile, phase, expectedHostInstanceId !== undefined, process.env, filePrimary, recovery)}\n`,
+        text => { process.stderr.write(text) },
+      )
     }
     process.stdin.pause()
     if (cleanupErrors.length === 0 && !timedOut && !transportCleanupFailed) {
@@ -2908,20 +3221,39 @@ async function runLocalClientEntryBody(
     // teardown; its child inherits this process's terminal only after the old
     // surface/root are gone.
     const programResumeForReexec = programResumeHandle?.forReexec()
+    const handoffRequested = reexecIntent !== undefined || automaticRecovery !== undefined
     const reexecExitCode = await finishClientEntryShutdown({
       seat,
-      ...(reexecIntent === undefined
+      ...(!handoffRequested
         ? {}
         : {
             reexec: {
-              intent: reexecIntent,
+              ...(reexecIntent === undefined
+                ? { automatic: automaticRecovery! }
+                : { intent: reexecIntent }),
               teardownSucceeded: reexecTeardownSucceeded,
               cancelled: () => reexecCancelled,
+              ...(handoffRecoveryContext === undefined ? {} : { recovery: handoffRecoveryContext }),
               ...(programResumeForReexec === undefined ? {} : { programResume: programResumeForReexec }),
             },
           }),
       emit,
       stderr: line => { routeTerminalOutput(2, `${line}\n`, text => { process.stderr.write(text) }) },
+      reportFatal: report => {
+        const phase = stopFatalPhase ?? (handle !== undefined
+          ? 'client-runtime'
+          : context === undefined ? 'pre-context' : 'client-assembly')
+        const causes = [...stopCleanupErrors, ...(report.causes ?? [])]
+        return reportStopClientFatal(
+          report.failure,
+          options.profile,
+          phase,
+          report.isHandoff,
+          process.env,
+          causes,
+          report.recovery,
+        )
+      },
       onChildSpawned: child => { reexecChild = child },
     })
     if (reexecExitCode !== undefined) process.exitCode = reexecExitCode
@@ -2974,12 +3306,59 @@ async function waitForStartupHold(path: string, signal: AbortSignal): Promise<vo
   signal.throwIfAborted()
 }
 
+/** Why automatic recovery was not available for one surface fatal. */
+export type ClientAutomaticRecoveryUnavailable =
+  | { readonly kind: 'blocked'; readonly refusal: ClientReloadRefusal }
+  | { readonly kind: 'unavailable'; readonly reason: string }
+  | { readonly kind: 'failed'; readonly detail: string }
+
+/** The disposable recovery facts carried into the ONE fatal report. */
+export interface ClientFatalReportContext {
+  readonly target: ClientRecoveryTarget
+  /** A strict expected-instance child target that has not committed yet. */
+  readonly strictTarget?: boolean
+  readonly automatic?: ClientAutomaticRecoveryUnavailable
+  readonly hostDiagnostics?: boolean
+  readonly hostRestartHint?: boolean
+  readonly oldHostConfirmedStopped?: boolean
+}
+
 /** Quote an official Profile name for a copy-pasteable shell command. */
-function shellProfileArg(profile: string): string {
+function shellProfileArg(profile: string, platform: NodeJS.Platform = process.platform): string | undefined {
+  if (profile === '' || /[\p{Cc}\p{Cf}\u2028\u2029]/u.test(profile)) return undefined
   if (/^[A-Za-z0-9_.-]+$/u.test(profile)) return profile
-  return process.platform === 'win32'
+  return platform === 'win32'
     ? `'${profile.replace(/['\u2018\u2019\u201a\u201b]/gu, character => character + character)}'`
     : `'${profile.replace(/'/gu, "'\\''")}'`
+}
+
+function usesNonDefaultDshHome(env: NodeJS.ProcessEnv): boolean {
+  const configured = env.DSH_HOME
+  return configured !== undefined && configured !== '' && configured !== join(homedir(), '.dsh')
+}
+
+function automaticRecoveryDetail(automatic: ClientAutomaticRecoveryUnavailable): string {
+  if (automatic.kind === 'unavailable') return automatic.reason
+  if (automatic.kind === 'failed') return automatic.detail
+  switch (automatic.refusal) {
+    case 'draft-text': return 'unsent draft text is present'
+    case 'attachments': return 'staged attachments are present'
+    case 'submission': return 'an accepted local write has not settled'
+    case 'interaction': return 'a Question or Approval is still in progress'
+    case 'transition': return 'a Session transition or fork is still in progress'
+    case 'unsupported-platform': return 'this platform does not support automatic Client recovery'
+    case 'unavailable': return 'Client recovery is unavailable in this process'
+    case 'not-ready': return 'the Client was not ready to hand off'
+  }
+}
+
+function localSafetyRefusal(automatic: ClientAutomaticRecoveryUnavailable): boolean {
+  if (automatic.kind !== 'blocked') return false
+  return automatic.refusal === 'draft-text'
+    || automatic.refusal === 'attachments'
+    || automatic.refusal === 'submission'
+    || automatic.refusal === 'interaction'
+    || automatic.refusal === 'transition'
 }
 
 /**
@@ -2991,17 +3370,19 @@ function shellProfileArg(profile: string): string {
  * registry PID, the launch URL/token or a private profile path.
  */
 export function surfaceStartupFailureLine(error: unknown, profile: string, phase: ClientFatalPhase = 'client-assembly'): string {
-  const daemon = (verb: string): string => `dsh --profile ${shellProfileArg(profile)} daemon ${verb}`
   if (isLocalScopeErrorValue(error)) {
+    if (phase === 'client-runtime') {
+      return `split client surface: local Host connection ended (${error.code}).`
+    }
     if (error.code === 'B1_PLATFORM_UNSUPPORTED' || error.code === 'SCOPE_DIRECTORY_UNSAFE') {
-      return `split client surface: cannot establish the local Host (${error.code}); the Host was not stopped. Check the supported platform and profile directory scope, or inspect it with: ${daemon('status')}.`
+      return `split client surface: cannot establish the local Host (${error.code}); the Host was not stopped.`
     }
     if (error.code === 'HOST_PROTOCOL_INCOMPATIBLE') {
-      return `HOST_PROTOCOL_INCOMPATIBLE: Another live local Host for this profile uses a different local protocol or DSH runtime. The Host has not been stopped or replaced. Inspect it with: ${daemon('status')}; read its logs with: ${daemon('logs')}. If you decide this Profile service is yours to recover, run: ${daemon('restart')}. Recovery is not guaranteed; Automatic upgrade and migration of in-memory work are not supported.`
+      return 'HOST_PROTOCOL_INCOMPATIBLE: Another live local Host for this profile uses a different local protocol or DSH runtime. The Host has not been stopped or replaced.'
     }
     // Every other typed scope failure is a controlled code; never echo the raw
     // message (it can carry a private profile path / Host origin).
-    return `split client surface: cannot establish the local Host (${error.code}); the Host was not stopped. Inspect it with: ${daemon('status')}; read its logs with: ${daemon('logs')}. If you choose to recover, run: ${daemon('restart')}; recovery is not guaranteed.`
+    return `split client surface: cannot establish the local Host (${error.code}); the Host was not stopped.`
   }
   return `split client surface: ${controlledSurfaceReason(error, phase)}`
 }
@@ -3046,12 +3427,108 @@ export function reportSurfaceClientFatal(
   isHandoff: boolean,
   env: NodeJS.ProcessEnv,
   primary: unknown = failure,
+  recovery?: ClientFatalReportContext,
 ): string {
   const summary = isHandoff
     ? handoffStartupFailureLine(failure)
     : surfaceStartupFailureLine(failure, profile, phase)
+  const context = recovery ?? { target: { kind: 'unknown' as const } }
+  const target = context.target.kind === 'committed' && !canonicalFullSessionId(context.target.sessionId)
+    ? { kind: 'unknown' as const }
+    : context.target
+  const profileArg = shellProfileArg(profile)
+  const baseCommand = profileArg === undefined ? undefined : `dsh --profile ${profileArg}`
+  const lines = [summary, `Profile: ${sanitizeSurfaceText(profile)}`]
+  if (usesNonDefaultDshHome(env)) {
+    lines.push('Use the same DSH_HOME when running these commands.')
+  }
+  const title = target.kind === 'committed' && target.title?.trim()
+    ? sanitizeSurfaceText(target.title)
+    : undefined
+  const strictId = context.strictTarget === true && target.kind === 'committed' && canonicalFullSessionId(target.sessionId)
+    ? target.sessionId
+    : undefined
+  if (strictId !== undefined) {
+    lines.push(`Recovery target: ${strictId}`)
+    if (title !== undefined) lines.push(`Session title: ${title}`)
+    if (baseCommand === undefined) {
+      lines.push('The replacement Client did not finish restoring this Session. Resume manually in the same DSH_HOME with this Session ID; the Profile name cannot be shown safely as a shell command.')
+    } else {
+      lines.push(
+        'The replacement Client did not finish restoring this Session.',
+        'Resume the session manually:',
+        `  ${baseCommand} --session ${strictId}`,
+      )
+    }
+  } else if (target.kind === 'committed' && canonicalFullSessionId(target.sessionId)) {
+    lines.push(`Session: ${target.sessionId}`)
+    if (title !== undefined) lines.push(`Session title: ${title}`)
+    if (baseCommand === undefined) {
+      lines.push('Resume the Session manually in the same DSH_HOME with this Session ID; the Profile name cannot be shown safely as a shell command.')
+    } else {
+      lines.push(
+        context.oldHostConfirmedStopped === true
+          ? 'Resume the session manually (this public command can start a Host):'
+          : 'Resume the session manually:',
+        `  ${baseCommand} --session ${target.sessionId}`,
+      )
+    }
+  } else if (target.kind === 'sessionless') {
+    lines.push('Session: none')
+    if (baseCommand === undefined) {
+      lines.push('Start a sessionless Client manually in the same DSH_HOME; the Profile name cannot be shown safely as a shell command.')
+    } else {
+      lines.push(
+        context.oldHostConfirmedStopped === true
+          ? 'Start a sessionless Client (this public command can start a Host):'
+          : 'Start a sessionless Client:',
+        `  ${baseCommand}`,
+      )
+    }
+  } else {
+    lines.push('Session: unknown')
+    if (baseCommand === undefined) {
+      lines.push('Open a Client manually in the same DSH_HOME and choose a Session from its session picker (/sessions); the Profile name cannot be shown safely as a shell command.')
+    } else {
+      lines.push(
+        'Open a Client in this Profile and choose a Session from its session picker (/sessions):',
+        `  ${baseCommand}`,
+      )
+    }
+  }
+  if (context.automatic !== undefined) {
+    lines.push(`Automatic recovery: unavailable — ${automaticRecoveryDetail(context.automatic)}.`)
+    if (localSafetyRefusal(context.automatic)) {
+      lines.push('Local unsent content is not restored by exiting.')
+    }
+  }
+  const defaultHostScoped = isLocalScopeErrorValue(failure)
+  const hostDiagnostics = context.hostDiagnostics ?? defaultHostScoped
+  const hostRestartHint = context.hostRestartHint
+    ?? (defaultHostScoped && phase !== 'client-runtime' && !isHandoff && context.automatic === undefined)
+  if (hostDiagnostics) {
+    if (baseCommand === undefined) {
+      lines.push('Inspect the Host with daemon status and daemon logs using the same Profile and DSH_HOME; the Profile name cannot be shown safely as a shell command.')
+    } else {
+      lines.push(
+        'Inspect the Host:',
+        `  ${baseCommand} daemon status`,
+        `  ${baseCommand} daemon logs`,
+      )
+    }
+  }
+  if (hostRestartHint) {
+    if (baseCommand !== undefined) {
+      lines.push(
+        'If you choose to recover the Host, run:',
+        `  ${baseCommand} daemon restart`,
+        'Recovery is not guaranteed; in-memory work is not restored.',
+      )
+    }
+  }
   const result = writeClientFatalDiagnostic(primary, phase, env)
-  return `${summary} ${clientDiagnosticLocation(result)}`
+  lines.push(clientDiagnosticLocation(result))
+  return lines.join('\n')
 }
 
 /**
@@ -3066,8 +3543,17 @@ export function reportStopClientFatal(
   isHandoff: boolean,
   env: NodeJS.ProcessEnv,
   cleanupErrors: readonly unknown[],
+  recovery?: ClientFatalReportContext,
 ): string {
-  return reportSurfaceClientFatal(failure, profile, phase, isHandoff, env, clientFatalPrimaryWithCleanup(failure, cleanupErrors))
+  return reportSurfaceClientFatal(
+    failure,
+    profile,
+    phase,
+    isHandoff,
+    env,
+    clientFatalPrimaryWithCleanup(failure, cleanupErrors),
+    recovery,
+  )
 }
 
 /** Strip control characters, known credential carriers, URLs and absolute paths; bound the length. */
@@ -3158,12 +3644,27 @@ if (import.meta.main) {
       // (environment/anchor/early assembly), so it owns the `pre-entry` phase
       // even when no Client Context or record sink exists.
       const handoff = process.env.SPLIT_PROCESS_CLIENT_EXPECTED_INSTANCE_ID
+      const exact = handoff !== undefined && handoff !== ''
+        && process.env.SPLIT_PROCESS_CLIENT_SESSION !== undefined
+        && canonicalFullSessionId(process.env.SPLIT_PROCESS_CLIENT_SESSION)
+        ? process.env.SPLIT_PROCESS_CLIENT_SESSION
+        : undefined
       const line = reportSurfaceClientFatal(
         error,
         process.env.SPLIT_PROCESS_PROFILE ?? 'pi-tui',
         'pre-entry',
         handoff !== undefined && handoff !== '',
         process.env,
+        error,
+        {
+          target: exact === undefined ? { kind: 'unknown' } : { kind: 'committed', sessionId: exact },
+          ...(exact === undefined ? {} : { strictTarget: true }),
+          ...(handoff === undefined || handoff === ''
+            ? {}
+            : { automatic: { kind: 'failed' as const, detail: 'the replacement Client did not start; it is not retried automatically' } }),
+          hostDiagnostics: isLocalScopeErrorValue(error),
+          hostRestartHint: false,
+        },
       )
       routeTerminalOutput(2, `${line}\n`, text => { process.stderr.write(text) })
     } else {

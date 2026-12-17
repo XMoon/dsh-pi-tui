@@ -34,15 +34,20 @@ import {
   type UpgradeScene,
 } from '../../support/split-upgrade-fixture.ts'
 import {
+  assertReexecRecordOrder,
   hostArtifacts,
   hostSessionEvents,
+  recordIndex,
   sessionLogFiles,
   turnEndCount,
   userPromptCount,
   waitForC1Event,
+  waitForClientClosed,
   waitForHostSessionEventAfter,
   waitForPaintedText,
   waitForPidGone,
+  waitForReplacement,
+  waitForSurfaceConnected,
   waitForSurfaceSession,
 } from './reload-observation.ts'
 
@@ -98,10 +103,13 @@ const CREDENTIAL_BLOCK = [
 const CREDENTIAL_KEY_PATTERN = /^ {2}([a-z][a-z0-9-]*\/[a-z][a-z0-9-]*):$/gmu
 const UNIT_NAME_PATTERN = /^dsh-pi-tui@pi-tui-[0-9a-f]{16}\.service$/u
 const HISTORY_EVENT_TYPES = Object.freeze(['user/message', 'assistant/message', 'turn/start', 'turn/end'])
+const ZERO_OWNERS = { typert: 0, connection: 0, remote: 0, fileUpload: 0, sessions: 0, jobs: 0 }
 const SEED_CLIENT = 'managed-systemd-client-seed'
 const OLD_CLIENT = 'managed-systemd-client-old'
 const NEW_CLIENT_A = 'managed-systemd-client-new-a'
 const ROLLBACK_CLIENT = 'managed-systemd-client-rollback'
+const CARRIED_SESSION_CLIENT = 'managed-systemd-client-carried-session'
+const FOLLOW_UP_PROMPT = 'managed-systemd-upgrade-follow-up-prompt'
 const KILL_INSTALL = 'managed-install-complete'
 const KILL_CLIENT_ATTACHED = 'managed-host-client-attached'
 const TEST_TIMEOUT_MS = 900_000
@@ -571,6 +579,7 @@ test(TEST_TITLE, async () => {
     assert.equal(processGroupAlive(seedPgid), false, 'the seed Host process group is still visible')
     assert.equal(existsSync(join(seedArtifacts.scopeDir, 'instance.json')), false, 'the seed Host left its instance registry behind')
     assert.equal(existsSync(join(seedArtifacts.scopeDir, 'launch.json')), false, 'the seed Host left its launch material behind')
+    await scene.prepareManagedOfflineModel()
 
     // ── the official credential record and durable prefix ───────────────────
     const credentialsPath = writeSeededCredentialsStore(scene.installation.dshHome)
@@ -809,6 +818,25 @@ test(TEST_TITLE, async () => {
     const credentialKeysAfterOldRead = credentialsAfterOldRead.recordKeys
     assert.ok(credentialKeysAfterOldRead.includes(CREDENTIAL_KEY), 'the old managed readback lost the seeded credential record')
 
+    const carriedSession = await scene.startClient({
+      source: 'profile',
+      label: CARRIED_SESSION_CLIENT,
+      sessionId,
+    })
+    const carriedSessionPid = (await carriedSession.businessPid())!
+    assert.ok(Number.isInteger(carriedSessionPid) && carriedSessionPid > 0,
+      'the carried session Client has no old business PID')
+    const carriedHost = await waitForClientHostIdentity(carriedSession, 'the carried session Client')
+    assert.equal(carriedHost.buildId, oldProfile.buildId, 'the carried session Client did not run the old build')
+    assert.equal(carriedHost.hostPid, oldHostPid, 'the carried session Client authenticated another Host PID')
+    assert.equal(carriedHost.scopeId, reservation.scopeId, 'the carried session Client authenticated another scope')
+    assert.equal(carriedHost.instanceId, oldHost.instanceId, 'the carried session Client authenticated another Host instance')
+    await waitForPaintedText(carriedSession, PROMPT, 'the carried session Client painted the durable prompt')
+    const carriedSurface = await waitForSurfaceConnected(carriedSession, 'the carried session Client connected surface')
+    assert.equal(carriedSurface.sessionOpen, true, 'the carried session Client did not open its Session')
+    assert.equal(carriedSurface.openSessionId, sessionId, 'the carried session Client opened another Session')
+    const carriedSessionBoundary = recordIndex(carriedSession)
+
     // ── install the new package while the old Host keeps running ────────────
     const newProfile = await scene.installManagedProfile('new')
     assert.equal(newProfile.version, scene.pair.new.version, 'the new Profile install carries another version')
@@ -902,6 +930,100 @@ test(TEST_TITLE, async () => {
       authenticatedHostPid: newHostPid,
     }, 'the new managed Host after its Client exited')
 
+    const carriedRequest = await carriedSession.waitForRecord(
+      record => record.m4r === 'handoff-requested'
+        && record.pid === carriedSessionPid
+        && record.source === 'automatic',
+      'the carried session Client requested automatic Host replacement',
+    )
+    assert.equal(carriedRequest.oldHostInstanceId, oldHost.instanceId,
+      'the automatic request names another old Host instance')
+    assert.equal(carriedRequest.sessionId, sessionId, 'the automatic request captured another Session')
+    assert.ok(carriedRequest.publicationChange === 'instance-replaced'
+      || carriedRequest.publicationChange === 'launch-missing',
+      'the automatic request did not originate from a typed publication change')
+    const carriedClosed = await waitForClientClosed(carriedSession, carriedSessionPid,
+      'the carried session old Client released its resources')
+    assert.deepEqual(carriedClosed.owners, ZERO_OWNERS,
+      'the carried session old Client did not release every owned resource')
+    assert.equal(carriedClosed.sessionOpen, false, 'the carried session old Client kept its Session open')
+    assert.equal(carriedClosed.surfaceMounted, false, 'the carried session old Client kept its surface mounted')
+    const carriedReplacement = await waitForReplacement(carriedSession, carriedSessionPid,
+      'the carried session Client automatic replacement')
+    assert.equal(assertReexecRecordOrder(carriedSession, carriedSessionPid, carriedSessionBoundary,
+      'the carried session automatic handoff ordered records'), carriedReplacement.pid,
+    'the automatic handoff order does not match the replacement PID')
+    assert.notEqual(carriedReplacement.pid, carriedSessionPid, 'the carried session replacement reused the old PID')
+    assert.equal(carriedReplacement.hostAuthenticated.host?.instanceId, newHostA.instanceId,
+      'the carried session replacement authenticated another Host instance')
+    assert.equal(carriedReplacement.hostAuthenticated.hostPid, newHostPid,
+      'the carried session replacement authenticated another Host PID')
+    assert.equal(carriedReplacement.hostAuthenticated.buildId, newProfile.buildId,
+      'the carried session replacement Host did not publish the installed build')
+    assert.equal(carriedReplacement.hostAuthenticated.scopeId, reservation.scopeId,
+      'the carried session replacement authenticated another scope')
+    assert.equal(carriedReplacement.restored.expectedHostInstanceId, newHostA.instanceId,
+      'the carried session replacement expected another Host instance')
+    assert.equal(carriedReplacement.restored.hostInstanceId, newHostA.instanceId,
+      'the carried session replacement restored against another Host instance')
+    assert.equal(carriedReplacement.restored.sessionId, sessionId,
+      'the carried session replacement restored another Session')
+    assert.equal(carriedReplacement.restored.handoffMode, 'host-replacement',
+      'the carried session replacement did not take the fresh-open Host-replacement mode')
+    assert.equal(carriedReplacement.restored.clientBuildId, newProfile.buildId,
+      'the carried session replacement did not run the installed build')
+    assert.equal(carriedReplacement.restored.sessionOpen, true,
+      'the carried session replacement did not open the original Session')
+    assert.equal(carriedReplacement.restored.sessionHistoryOpen, true,
+      'the carried session replacement did not restore the official history open')
+    assert.equal(carriedReplacement.restored.surfaceMounted, true,
+      'the carried session replacement did not mount its surface')
+    assert.equal(carriedReplacement.restored.transport, 'connected',
+      'the carried session replacement transport is not connected')
+    assert.equal(carriedReplacement.ready.openSessionId, sessionId,
+      'the carried session replacement ready record named another Session')
+    assert.equal(carriedReplacement.ready.surfaceMounted, true,
+      'the carried session replacement ready record did not report its surface')
+    await waitForPaintedText(carriedSession, PROMPT,
+      'the automatically recovered carried session Client painted the durable prompt')
+    await waitForPaintedText(carriedSession, ANSWER,
+      'the automatically recovered carried session Client painted the cleared answer')
+    assert.equal(sha256File(sessionPath), sessionShaAfterOldRead,
+      'automatic session recovery changed the durable Session bytes before follow-up input')
+    assert.equal(pidAlive(carriedSessionPid), true,
+      'the old carried session parent exited before its replacement finished')
+
+    const followUpBoundary = durableEvents(scene, sessionId).length
+    await carriedSession.submit(FOLLOW_UP_PROMPT)
+    await waitForHostSessionEventAfter(scene, sessionId, followUpBoundary,
+      event => event.type === 'user/message' && JSON.stringify(event.data?.content ?? []).includes(FOLLOW_UP_PROMPT),
+      'the recovered Client committed its follow-up prompt')
+    await waitForHostSessionEventAfter(scene, sessionId, followUpBoundary,
+      event => event.type === 'turn/end', 'the recovered Client settled its follow-up Turn')
+    await waitForPaintedText(carriedSession, 'stub answer',
+      'the recovered Client painted the deterministic follow-up answer')
+    assert.equal(userPromptCount(scene, sessionId, FOLLOW_UP_PROMPT), 1,
+      'the recovered Client duplicated its follow-up prompt')
+    assert.equal(userPromptCount(scene, sessionId, PROMPT), 1,
+      'the follow-up rewrote or replayed the seed prompt')
+    const rollbackBaselineEvents = durableEvents(scene, sessionId)
+    const rollbackBaselineTurns = turnEndCount(scene, sessionId)
+    const sessionShaAfterFollowUp = sha256File(sessionPath)
+    await carriedSession.submit('/exit')
+    assert.deepEqual(await carriedSession.waitForExit(120_000), { code: 0, signal: null },
+      'the automatically recovered Client /exit was not a clean terminal exit')
+    await carriedSession.close()
+    await waitForPidGone(carriedSessionPid, 'the carried session old parent after close')
+    await waitForPidGone(carriedReplacement.pid, 'the carried session replacement after close')
+    await scene.refreshClientBusinessPids()
+    const afterCarriedExit = await scene.verifyManagedService()
+    assertObservation(afterCarriedExit, {
+      state: 'managed-active',
+      mainPid: newHostPid,
+      authenticatedHostReady: true,
+      authenticatedHostPid: newHostPid,
+    }, 'the new managed Host after the carried Client exit')
+
     // ── stop the new build, then roll back through the official install ─────
     const stoppedNew = readDaemon(await scene.runProfileDaemon('stop'), {
       host: 'stopped',
@@ -919,7 +1041,7 @@ test(TEST_TITLE, async () => {
       authenticatedHostReady: false,
     }, 'the stopped new managed unit')
     assert.equal(unitText(unitPath), unitTextAfterRestart, 'the new managed stop rewrote the unit')
-    assert.equal(sha256File(sessionPath), sessionShaAfterOldRead, 'the new managed stop changed the durable Session bytes')
+    assert.equal(sha256File(sessionPath), sessionShaAfterFollowUp, 'the new managed stop changed the durable Session bytes')
     assertCredentialStorePreserved(credentialsPath, credentialKeysAfterOldRead, 'the new managed stop')
     const rollback = await scene.installManagedProfile('old')
     assert.equal(rollback.version, scene.pair.old.version, 'the rollback Profile install carries another version')
@@ -936,7 +1058,7 @@ test(TEST_TITLE, async () => {
       unitState: 'inactive',
     }, 'status with the installed old build and the inactive unit')
     assert.equal(rollbackStatus.pid, undefined, 'the rollback status published a Host PID')
-    assert.equal(sha256File(sessionPath), sessionShaAfterOldRead, 'the rollback Profile install changed the durable Session bytes')
+    assert.equal(sha256File(sessionPath), sessionShaAfterFollowUp, 'the rollback Profile install changed the durable Session bytes')
     assertCredentialStorePreserved(credentialsPath, credentialKeysAfterOldRead, 'the rollback Profile install')
 
     const rollbackStarted = readDaemon(await scene.runProfileDaemon('restart'), {
@@ -975,9 +1097,13 @@ test(TEST_TITLE, async () => {
     await assertCredentialReadback(rollbackClient, 'the rollback Client')
     const rollbackEvents = durableEvents(scene, sessionId)
     assert.equal(userPromptCount(scene, sessionId, PROMPT), 1, 'the rollback Host replayed or duplicated the durable prompt')
-    assertEventPrefix(rollbackEvents, seededEvents, 'the rollback Host readback')
-    assertNoHistoryAppended(rollbackEvents, newReadEvents.length, 'the rollback Host readback')
-    assert.equal(sha256File(sessionPath), sessionShaAfterOldRead,
+    assertEventPrefix(rollbackEvents, rollbackBaselineEvents, 'the rollback Host readback')
+    assertNoHistoryAppended(rollbackEvents, rollbackBaselineEvents.length, 'the rollback Host readback')
+    assert.equal(turnEndCount(scene, sessionId), rollbackBaselineTurns,
+      'the rollback Host replayed or settled a new Turn')
+    assert.equal(userPromptCount(scene, sessionId, FOLLOW_UP_PROMPT), 1,
+      'the rollback Host replayed the durable follow-up prompt')
+    assert.equal(sha256File(sessionPath), sessionShaAfterFollowUp,
       'the rollback Host readback changed the durable Session bytes after the first managed resume')
     assertCredentialStorePreserved(credentialsPath, credentialKeysAfterOldRead, 'the rollback Host readback')
     await rollbackClient.submit('/exit')
@@ -1045,7 +1171,7 @@ test(TEST_TITLE, async () => {
     assert.ok(existsSync(scene.installation.profileDir), 'the closing uninstall removed the Profile')
     assert.ok(existsSync(credentialsPath), 'the closing uninstall removed the credential store')
     assert.ok(existsSync(sessionPath), 'the closing uninstall removed the Session log')
-    assert.equal(sha256File(sessionPath), sessionShaAfterOldRead, 'the closing uninstall changed the durable Session bytes')
+    assert.equal(sha256File(sessionPath), sessionShaAfterFollowUp, 'the closing uninstall changed the durable Session bytes')
     assertCredentialStorePreserved(credentialsPath, credentialKeysAfterOldRead, 'the closing uninstall')
 
     await scene.finish()

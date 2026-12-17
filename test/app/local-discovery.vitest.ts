@@ -30,6 +30,8 @@ import {
   darwinHostProfileSeatDir,
   inspectInstalledProfileScope,
   inspectProfileScope,
+  LocalHostPublicationChangedError,
+  LocalHostReplacementObservationError,
   LocalScopeError,
   LOCAL_PROTOCOL,
   materializeBuild,
@@ -64,6 +66,7 @@ import {
   buildHostInstanceRecord,
   ensureLocalHost,
   inspectHostProcess,
+  observeReplacementHost,
   readLaunchMaterial,
   readLocalRecord,
   sameLocalInstanceRecord,
@@ -654,6 +657,55 @@ test('registry token injection, wrong origin and a launch naming another instanc
       () => readLaunchMaterial(scope, record),
       (error: unknown) => error instanceof LocalScopeError && error.code === 'HOST_IDENTITY_MISMATCH',
     )
+  } finally {
+    cleanup(value.root)
+  }
+})
+
+test('only the missing launch and changed launch instance are typed publication-change candidates', t => {
+  const value = fixture(t)
+  try {
+    const scope = scopeFor(value)
+    const record = recordFor(scope)
+    writeLocalRecord(scope, record)
+    const missing = (() => {
+      try {
+        readLaunchMaterial(scope, record)
+        return undefined
+      } catch (error) {
+        return error
+      }
+    })()
+    assert.ok(missing instanceof LocalHostPublicationChangedError)
+    assert.equal(missing.code, 'LOCAL_FILE_UNSAFE')
+    assert.equal(missing.publicationChange, 'launch-missing')
+
+    const launchPath = join(scope.dir, 'launch.json')
+    writeFileSync(launchPath, '{not json', { mode: 0o600 })
+    assert.throws(
+      () => readLaunchMaterial(scope, record),
+      (error: unknown) => error instanceof LocalScopeError
+        && error.code === 'LOCAL_FILE_UNSAFE'
+        && !(error instanceof LocalHostPublicationChangedError),
+      'a malformed launch file is not a publication-change candidate',
+    )
+
+    writeFileSync(launchPath, `${JSON.stringify({
+      schema: 1,
+      instanceId: randomUUID(),
+      connectUrl: `${record.origin}/connect?token=fixture-token`,
+    })}\n`, { mode: 0o600 })
+    const changed = (() => {
+      try {
+        readLaunchMaterial(scope, record)
+        return undefined
+      } catch (error) {
+        return error
+      }
+    })()
+    assert.ok(changed instanceof LocalHostPublicationChangedError)
+    assert.equal(changed.code, 'HOST_IDENTITY_MISMATCH')
+    assert.equal(changed.publicationChange, 'instance-replaced')
   } finally {
     cleanup(value.root)
   }
@@ -1410,6 +1462,185 @@ test('expected-instance handoff attaches only the exact authenticated Host and n
     )
   } finally {
     await new Promise<void>(resolve => server.close(() => resolve()))
+  }
+})
+
+test('replacement observation selects one different live compatible candidate after the old exact birth is terminal', async t => {
+  const value = fixture(t)
+  try {
+    const scope = scopeFor(value)
+    const previous = recordFor(scope)
+    const candidate = recordFor(scope)
+    writeLocalRecord(scope, candidate)
+    let now = 1_000
+    const waits: number[] = []
+    const selected = await observeReplacementHost({
+      scope,
+      previous,
+      now: () => now,
+      delay: async ms => { waits.push(ms); now += ms },
+      inspectProcess: record => record.instanceId === previous.instanceId ? 'dead' : 'alive',
+    })
+    assert.equal(selected.instanceId, candidate.instanceId)
+    assert.deepEqual(waits, [], 'a ready successor is selected without a polling wait')
+
+    writeLocalRecord(scope, previous)
+    const waitsWhilePublishing: number[] = []
+    const selectedAfterPublish = await observeReplacementHost({
+      scope,
+      previous,
+      now: () => now,
+      delay: async ms => {
+        waitsWhilePublishing.push(ms)
+        now += ms
+        if (waitsWhilePublishing.length === 2) writeLocalRecord(scope, candidate)
+      },
+      inspectProcess: record => record.instanceId === previous.instanceId ? 'dead' : 'alive',
+    })
+    assert.equal(selectedAfterPublish.instanceId, candidate.instanceId)
+    assert.deepEqual(waitsWhilePublishing, [250, 250])
+  } finally {
+    cleanup(value.root)
+  }
+})
+
+test('replacement observation fails closed on unknown identity, unsafe read or an incompatible candidate', async t => {
+  const value = fixture(t)
+  try {
+    const scope = scopeFor(value)
+    const previous = recordFor(scope)
+    const candidate = recordFor(scope)
+    writeLocalRecord(scope, candidate)
+    let now = 1_000
+    await assert.rejects(
+      observeReplacementHost({
+        scope,
+        previous,
+        now: () => now,
+        delay: async ms => { now += ms },
+        inspectProcess: record => {
+          if (record.instanceId === previous.instanceId) return 'dead'
+          throw new LocalScopeError('PROCESS_STARTTIME_UNAVAILABLE', 'unknown candidate identity')
+        },
+      }),
+      (error: unknown) => error instanceof LocalScopeError && error.code === 'PROCESS_STARTTIME_UNAVAILABLE',
+    )
+    writeLocalRecord(scope, candidate)
+    await assert.rejects(
+      observeReplacementHost({
+        scope,
+        previous,
+        now: () => now,
+        delay: async ms => { now += ms },
+        inspectProcess: record => {
+          if (record.instanceId === previous.instanceId) return 'dead'
+          throw new LocalScopeError('PROCESS_STARTTIME_UNAVAILABLE', 'unknown candidate identity')
+        },
+      }),
+      (error: unknown) => error instanceof LocalScopeError && error.code === 'PROCESS_STARTTIME_UNAVAILABLE',
+    )
+    writeFileSync(join(scope.dir, 'instance.json'), '{broken', { mode: 0o600 })
+    await assert.rejects(
+      observeReplacementHost({
+        scope,
+        previous,
+        now: () => now,
+        delay: async ms => { now += ms },
+        inspectProcess: () => 'dead',
+      }),
+      (error: unknown) => error instanceof LocalScopeError
+        && error.code === 'LOCAL_FILE_UNSAFE'
+        && !(error instanceof LocalHostReplacementObservationError),
+    )
+    const incompatible = { ...candidate, protocol: 'dsh-pi-tui/local/4' as typeof LOCAL_PROTOCOL }
+    writeFileSync(join(scope.dir, 'instance.json'), `${JSON.stringify(incompatible)}\n`, { mode: 0o600 })
+    await assert.rejects(
+      observeReplacementHost({
+        scope,
+        previous,
+        now: () => now,
+        delay: async ms => { now += ms },
+        inspectProcess: record => record.instanceId === previous.instanceId ? 'dead' : 'alive',
+      }),
+      (error: unknown) => error instanceof LocalScopeError && error.code === 'HOST_PROTOCOL_INCOMPATIBLE',
+    )
+  } finally {
+    cleanup(value.root)
+  }
+})
+
+test('replacement observation never selects a live old Host or a successor before the absolute deadline', async t => {
+  const value = fixture(t)
+  try {
+    const scope = scopeFor(value)
+    const previous = recordFor(scope)
+    const candidate = recordFor(scope)
+    writeLocalRecord(scope, candidate)
+    let now = 10_000
+    const waits: number[] = []
+    await assert.rejects(
+      observeReplacementHost({
+        scope,
+        previous,
+        now: () => now,
+        delay: async ms => { waits.push(ms); now += ms },
+        inspectProcess: () => 'alive',
+      }),
+      (error: unknown) => error instanceof LocalHostReplacementObservationError
+        && error.observation === 'old-host-alive'
+        && error.code === 'HOST_HANDOFF_UNAVAILABLE',
+    )
+    assert.ok(waits.length > 0 && waits.every(ms => ms === 250), 'the observation uses the shared polling cadence')
+    assert.equal(now - 10_000, 60_000, 'the live old Host consumes the one absolute 60s budget')
+
+    rmSync(join(scope.dir, 'instance.json'))
+    const start = now
+    const missingWaits: number[] = []
+    await assert.rejects(
+      observeReplacementHost({
+        scope,
+        previous,
+        now: () => now,
+        delay: async ms => { missingWaits.push(ms); now += ms },
+        inspectProcess: () => 'dead',
+      }),
+      (error: unknown) => error instanceof LocalHostReplacementObservationError
+        && error.observation === 'no-successor',
+    )
+    assert.equal(now - start, 60_000)
+    assert.ok(missingWaits.reduce((sum, ms) => sum + ms, 0) === 60_000)
+  } finally {
+    cleanup(value.root)
+  }
+})
+
+test('replacement observation cancellation stops at the next poll without selecting a candidate', async t => {
+  const value = fixture(t)
+  try {
+    const scope = scopeFor(value)
+    const previous = recordFor(scope)
+    rmSync(join(scope.dir, 'instance.json'), { force: true })
+    let now = 1_000
+    let cancelled = false
+    let waits = 0
+    await assert.rejects(
+      observeReplacementHost({
+        scope,
+        previous,
+        cancelled: () => cancelled,
+        now: () => now,
+        delay: async ms => {
+          waits += 1
+          now += ms
+          cancelled = true
+        },
+        inspectProcess: () => 'dead',
+      }),
+      /cancelled/u,
+    )
+    assert.equal(waits, 1)
+  } finally {
+    cleanup(value.root)
   }
 })
 

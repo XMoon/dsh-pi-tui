@@ -28,6 +28,7 @@ import {
   writeClientFatalDiagnostic,
 } from '../../src/app/remote-process/client-fatal-diagnostics.ts'
 import { reportSurfaceClientFatal } from '../../src/app/remote-process/local-client-entry.ts'
+import { LocalHostPublicationChangedError, LocalScopeError } from '../../src/app/remote-process/local-scope.ts'
 import { testLifecycle, type TestLifecycle } from '../support/temp-lifecycle.ts'
 
 function fixture(t: TestContext): { life: TestLifecycle; home: string; env: NodeJS.ProcessEnv } {
@@ -241,4 +242,216 @@ test('classifies module-missing codes strictly and describes non-standard thrown
 
   const missingHome = writeClientFatalDiagnostic(new Error('boom'), 'client-assembly', { DSH_HOME: join(home, 'missing') })
   assert.deepEqual(missingHome, { kind: 'unavailable', errno: 'ENOENT' })
+})
+
+test('a surface fatal reports the canonical Session, actual Profile, copyable resume command and one private artifact', t => {
+  const { home, env } = fixture(t)
+  const sessionId = 'session-0123456789abcdef0123456789abcdef'
+  const error = new LocalHostPublicationChangedError(
+    'LOCAL_FILE_UNSAFE',
+    'launch-missing',
+    'local discovery: instance.json has no matching launch.json',
+  )
+  const report = reportSurfaceClientFatal(
+    error,
+    "team's profile",
+    'client-runtime',
+    false,
+    env,
+    error,
+    {
+      target: {
+        kind: 'committed',
+        sessionId,
+        title: 'Durable title\nwith\u001b[31m control /private/secret',
+      },
+      automatic: {
+        kind: 'failed',
+        detail: 'no successor Host became available within 60s',
+      },
+      oldHostConfirmedStopped: true,
+    },
+  )
+  const lines = report.split('\n')
+  assert.equal(lines[0], 'split client surface: local Host connection ended (LOCAL_FILE_UNSAFE).')
+  assert.ok(lines.includes("Profile: team's profile"))
+  assert.ok(lines.includes(`Session: ${sessionId}`))
+  assert.ok(lines.some(line => line.startsWith('Session title: Durable title')), report)
+  assert.ok(lines.some(line => line.includes('Automatic recovery: unavailable — no successor Host became available within 60s.')))
+  assert.ok(lines.includes('Resume the session manually (this public command can start a Host):'))
+  const quoted = process.platform === 'win32' ? "'team''s profile'" : "'team'\\''s profile'"
+  assert.ok(lines.includes(`  dsh --profile ${quoted} --session ${sessionId}`), report)
+  assert.ok(lines.includes('Use the same DSH_HOME when running these commands.'))
+  assert.ok(lines.includes('Inspect the Host:'))
+  assert.ok(lines.includes(`  dsh --profile ${quoted} daemon status`))
+  assert.ok(lines.includes(`  dsh --profile ${quoted} daemon logs`))
+  assert.ok(!lines.some(line => line.includes('daemon restart')), 'no unsolicited Host restart guidance')
+  assert.ok(!report.includes('DSH_PI_TUI_BACKEND') && !report.includes('direct'), 'retired Direct guidance is absent')
+  assert.ok(!report.includes(home), 'the terminal block never carries the private absolute home')
+  assert.ok(!/[\u0000-\u0009\u000b-\u001f\u007f]/u.test(report), 'terminal controls are stripped')
+  const locator = /\$DSH_HOME\/logs\/pi-tui-client\/(startup-[0-9a-f-]+\.log)/u.exec(report)
+  assert.ok(locator?.[1])
+  const directory = join(home, 'logs', 'pi-tui-client')
+  assert.deepEqual(readdirSync(directory), [locator[1]], 'one fatal produces exactly one artifact')
+  assert.equal(statSync(join(directory, locator[1])).mode & 0o777, 0o600)
+})
+
+test('unknown, sessionless and strict replacement targets produce distinct recovery instructions', t => {
+  const { env } = fixture(t)
+  const unknown = reportSurfaceClientFatal(
+    new Error('boom'),
+    'pi-tui',
+    'client-assembly',
+    false,
+    env,
+    undefined,
+    { target: { kind: 'unknown' }, hostDiagnostics: false, hostRestartHint: false },
+  )
+  assert.match(unknown, /^Session: unknown$/mu)
+  assert.ok(unknown.includes('choose a Session from its session picker (/sessions)'))
+  assert.ok(unknown.includes('  dsh --profile pi-tui\n'))
+  assert.doesNotMatch(unknown, /--session/u)
+  assert.doesNotMatch(unknown, /Recovery target:/u)
+
+  const none = reportSurfaceClientFatal(
+    new Error('boom'),
+    'pi-tui',
+    'client-assembly',
+    false,
+    env,
+    undefined,
+    { target: { kind: 'sessionless' }, hostDiagnostics: false, hostRestartHint: false },
+  )
+  assert.match(none, /^Session: none$/mu)
+  assert.ok(none.includes('Start a sessionless Client:'))
+  assert.ok(none.includes('  dsh --profile pi-tui\n'))
+  assert.doesNotMatch(none, /--session|Resume the session/u)
+
+  const sessionId = 'session-abcdef0123456789abcdef0123456789'
+  const strict = reportSurfaceClientFatal(
+    new Error('local client entry: the handoff Session could not be restored'),
+    'pi-tui',
+    'client-assembly',
+    true,
+    env,
+    undefined,
+    { target: { kind: 'committed', sessionId }, strictTarget: true, hostRestartHint: false },
+  )
+  assert.match(strict, new RegExp(`^Recovery target: ${sessionId}$`, 'mu'))
+  assert.doesNotMatch(strict, new RegExp(`^Session: ${sessionId}$`, 'mu'))
+  assert.ok(strict.includes(`  dsh --profile pi-tui --session ${sessionId}`))
+  assert.doesNotMatch(strict, /Session restored|handoff-restored/u)
+  assert.ok(strict.includes('did not finish restoring this Session'))
+})
+
+test('dangerous Profile control characters omit all shell commands while retaining safe manual guidance', t => {
+  const { env } = fixture(t)
+  const sessionId = 'session-0123456789abcdef0123456789abcdef'
+  const report = reportSurfaceClientFatal(
+    new Error('boom'),
+    'bad\nprofile\u001b[31m',
+    'client-assembly',
+    false,
+    env,
+    undefined,
+    { target: { kind: 'committed', sessionId }, hostDiagnostics: true, hostRestartHint: false },
+  )
+  assert.ok(!report.includes('dsh --profile'), 'no executable command may be generated from a dangerous Profile name')
+  assert.ok(!/[\u0000-\u0008\u000b-\u001f\u007f]/u.test(report))
+  assert.ok(report.includes(`Session: ${sessionId}`))
+  assert.ok(report.includes('Profile name cannot be shown safely as a shell command'))
+  assert.ok(report.includes('Client diagnostics: $DSH_HOME/logs/pi-tui-client/'))
+  assert.ok(report.includes('same DSH_HOME'))
+})
+
+test('the Windows formatter branch uses Windows single-quote escaping', t => {
+  const { env } = fixture(t)
+  const descriptor = Object.getOwnPropertyDescriptor(process, 'platform')
+  try {
+    Object.defineProperty(process, 'platform', { ...descriptor, value: 'win32' })
+    const report = reportSurfaceClientFatal(
+      new Error('boom'),
+      "team's profile",
+      'client-assembly',
+      false,
+      env,
+      undefined,
+      { target: { kind: 'sessionless' }, hostDiagnostics: false, hostRestartHint: false },
+    )
+    assert.ok(report.includes("  dsh --profile 'team''s profile'\n"), report)
+  } finally {
+    if (descriptor !== undefined) Object.defineProperty(process, 'platform', descriptor)
+  }
+})
+
+test('Host and Client responsibilities keep diagnostics and restart advice distinct', t => {
+  const { env } = fixture(t)
+  const sessionId = 'session-0123456789abcdef0123456789abcdef'
+  const blocked = reportSurfaceClientFatal(
+    new LocalHostPublicationChangedError('HOST_IDENTITY_MISMATCH', 'instance-replaced', 'local transport: identity changed'),
+    'pi-tui',
+    'client-runtime',
+    false,
+    env,
+    undefined,
+    {
+      target: { kind: 'committed', sessionId },
+      automatic: { kind: 'blocked', refusal: 'draft-text' },
+    },
+  )
+  assert.match(blocked, /Automatic recovery: unavailable — unsent draft text is present\./u)
+  assert.ok(blocked.includes('Local unsent content is not restored by exiting.'))
+  assert.ok(blocked.includes('Inspect the Host:'))
+  assert.ok(blocked.includes('  dsh --profile pi-tui daemon status'))
+  assert.ok(!blocked.includes('daemon restart'), 'a runtime safety refusal does not suggest restarting the Host')
+  assert.ok(blocked.includes(`  dsh --profile pi-tui --session ${sessionId}`))
+
+  const moduleIssue = reportSurfaceClientFatal(
+    Object.assign(new Error("Cannot find package '@deepseek-ai/dsh-client-store'"), { code: 'ERR_MODULE_NOT_FOUND' }),
+    'pi-tui',
+    'client-assembly',
+    false,
+    env,
+    undefined,
+    { target: { kind: 'committed', sessionId }, automatic: { kind: 'blocked', refusal: 'attachments' } },
+  )
+  assert.match(moduleIssue, /CLIENT_MODULE_MISSING/u)
+  assert.doesNotMatch(moduleIssue, /daemon (?:status|logs|restart)/u)
+  assert.ok(moduleIssue.includes('Client diagnostics:'))
+  assert.ok(moduleIssue.includes(`  dsh --profile pi-tui --session ${sessionId}`))
+
+  const incompatible = reportSurfaceClientFatal(
+    new LocalScopeError('HOST_PROTOCOL_INCOMPATIBLE', 'different protocol'),
+    'pi-tui',
+    'client-assembly',
+    false,
+    env,
+  )
+  assert.ok(incompatible.includes('Inspect the Host:'))
+  assert.ok(incompatible.includes('  dsh --profile pi-tui daemon restart'))
+  assert.ok(incompatible.includes('Recovery is not guaranteed; in-memory work is not restored.'))
+})
+
+test('old Host liveness wording never claims a still-running Host stopped', t => {
+  const { env } = fixture(t)
+  const error = new LocalHostPublicationChangedError('LOCAL_FILE_UNSAFE', 'launch-missing', 'missing launch')
+  const report = reportSurfaceClientFatal(
+    error,
+    'pi-tui',
+    'client-runtime',
+    false,
+    env,
+    error,
+    {
+      target: { kind: 'sessionless' },
+      automatic: {
+        kind: 'failed',
+        detail: 'the previous Host was still running; Host replacement was not confirmed within 60s',
+      },
+      oldHostConfirmedStopped: false,
+    },
+  )
+  assert.ok(report.includes('the previous Host was still running; Host replacement was not confirmed within 60s'))
+  assert.ok(report.includes('Start a sessionless Client:'))
+  assert.doesNotMatch(report, /previous Host stopped|Host process has stopped/u)
 })

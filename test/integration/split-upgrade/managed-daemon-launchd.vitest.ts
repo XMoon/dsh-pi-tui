@@ -42,14 +42,19 @@ import {
   type UpgradeScene,
 } from '../../support/split-upgrade-fixture.ts'
 import {
+  assertReexecRecordOrder,
   hostSessionEvents,
+  recordIndex,
   sessionLogFiles,
   turnEndCount,
   userPromptCount,
   waitForC1Event,
+  waitForClientClosed,
   waitForHostSessionEventAfter,
   waitForPaintedText,
   waitForPidGone,
+  waitForReplacement,
+  waitForSurfaceConnected,
   waitForSurfaceSession,
 } from './reload-observation.ts'
 
@@ -95,8 +100,12 @@ const OLD_CLIENT = 'launchd-old-client'
 const UPDATED_CLIENT = 'launchd-updated-client'
 const RESTARTED_CLIENT = 'launchd-restarted-client'
 const ROLLBACK_CLIENT = 'launchd-rollback-client'
+const CARRIED_SESSION_CLIENT = 'launchd-carried-session-client'
+const CARRIED_SESSIONLESS_CLIENT = 'launchd-carried-sessionless-client'
+const FOLLOW_UP_PROMPT = 'launchd-upgrade-follow-up-prompt'
 
 const KILL_SWITCH = 'SPLIT_VITEST_NATIVE_KILL_POINT'
+const ZERO_OWNERS = { typert: 0, connection: 0, remote: 0, fileUpload: 0, sessions: 0, jobs: 0 }
 const KILL_POINTS = [
   'managed-install-complete',
   'managed-host-client-attached',
@@ -451,6 +460,7 @@ test('LaunchAgent restart adopts the installed build without losing user customi
     assert.equal(seedStop.code, 0, `the seed Host stop returned ${JSON.stringify(seedStop)}`)
     await waitForPidGone(seedHost.ready.pid, 'the seed Host PID')
     assertNoHost(scene, 'after the seed Host stop')
+    await scene.prepareManagedOfflineModel()
 
     const store = seedCredentialStore(scene)
     assert.equal(statSync(store.path).mode & 0o777, 0o600, 'the seeded credential store is not 0600')
@@ -530,6 +540,62 @@ test('LaunchAgent restart adopts the installed build without losing user customi
       { pid: h0Pid!, scopeId: reservation.scopeId },
       'the managed Host after the old Client exit')
     assertOneHost(scene, 'after the old Client exit')
+
+    // Keep two real old-build Clients alive across the installed-package
+    // change and managed Host restart: one attached to the durable Session and
+    // one proven sessionless. The native manager cannot carry the fixture-only
+    // extra-patch gate, so ensure the disposable Profile keeps its deterministic
+    // offline model before the managed Host generations start.
+    const sessionLogsBeforeCarried = sessionLogFiles(scene)
+    const carriedSession = await scene.startClient({
+      source: 'profile',
+      label: CARRIED_SESSION_CLIENT,
+      sessionId,
+    })
+    const carriedSessionAuth = hostIdentity(await carriedSession.waitForRecord(
+      record => record.m4a0 === 'host-authenticated',
+      'the carried session Client authenticated Host H0',
+    ))
+    assert.equal(carriedSessionAuth.hostPid, h0Pid, 'the carried session Client authenticated another Host PID')
+    assert.equal(carriedSessionAuth.buildId, oldProfile.buildId, 'the carried session Client did not run the old build')
+    assert.equal(carriedSessionAuth.instanceId, h0InstanceId, 'the carried session Client authenticated another Host instance')
+    assert.equal(carriedSessionAuth.scopeId, reservation.scopeId, 'the carried session Client authenticated another scope')
+    const carriedSessionPid = await carriedSession.businessPid()
+    assert.ok(Number.isInteger(carriedSessionPid) && carriedSessionPid! > 0,
+      'the carried session Client has no old business PID')
+    await waitForPaintedText(carriedSession, SESSION_PROMPT, 'the carried session Client painted the durable prompt')
+    const carriedSurface = await waitForSurfaceConnected(carriedSession, 'the carried session Client connected surface')
+    assert.equal(carriedSurface.sessionOpen, true, 'the carried session Client did not open its Session')
+    assert.equal(carriedSurface.openSessionId, sessionId, 'the carried session Client opened another Session')
+
+    const carriedSessionless = await scene.startClient({
+      source: 'profile',
+      label: CARRIED_SESSIONLESS_CLIENT,
+    })
+    const carriedSessionlessAuth = hostIdentity(await carriedSessionless.waitForRecord(
+      record => record.m4a0 === 'host-authenticated',
+      'the carried sessionless Client authenticated Host H0',
+    ))
+    assert.equal(carriedSessionlessAuth.hostPid, h0Pid, 'the carried sessionless Client authenticated another Host PID')
+    assert.equal(carriedSessionlessAuth.buildId, oldProfile.buildId, 'the carried sessionless Client did not run the old build')
+    assert.equal(carriedSessionlessAuth.instanceId, h0InstanceId, 'the carried sessionless Client authenticated another Host instance')
+    assert.equal(carriedSessionlessAuth.scopeId, reservation.scopeId, 'the carried sessionless Client authenticated another scope')
+    const carriedSessionlessPid = await carriedSessionless.businessPid()
+    assert.ok(Number.isInteger(carriedSessionlessPid) && carriedSessionlessPid! > 0,
+      'the carried sessionless Client has no old business PID')
+    const carriedSessionlessSurface = await carriedSessionless.waitForRecord(
+      record => record.m4b2s === 'surface-status'
+        && record.pid === carriedSessionlessPid
+        && record.transport === 'connected'
+        && record.surfaceMounted === true
+        && record.sessionOpen === false
+        && record.generationId !== undefined,
+      'the carried sessionless Client mounted a connected sessionless surface',
+    )
+    assert.equal(carriedSessionlessSurface.openSessionId, undefined,
+      'the carried sessionless Client selected a Session')
+    assert.deepEqual(sessionLogFiles(scene), sessionLogsBeforeCarried,
+      'the carried sessionless Client created a Session before the restart')
 
     // ── C. Official new Profile install while H0 keeps running ───────────────
     const plistBeforeNew = plistSnapshot(plistPath)
@@ -623,6 +689,8 @@ test('LaunchAgent restart adopts the installed build without losing user customi
       throw Object.assign(new TypeError('INPUT_UNQUALIFIED: the old baseline plist does not name the stable Profile entry'),
         { code: 'INPUT_UNQUALIFIED' })
     }
+    const carriedSessionBoundary = recordIndex(carriedSession)
+    const carriedSessionlessBoundary = recordIndex(carriedSessionless)
     const restart = await scene.runProfileDaemon('restart')
     const restartedStatus = assertDaemon(restart, {
       host: 'ready',
@@ -677,6 +745,135 @@ test('LaunchAgent restart adopts the installed build without losing user customi
       'the restarted managed Host')
     assert.equal(h1Observed.observation.fileFacts?.sha256, customizedSha256,
       'the restarted native file SHA does not match the customized plist')
+
+    const carriedRequest = await carriedSession.waitForRecord(
+      record => record.m4r === 'handoff-requested'
+        && record.pid === carriedSessionPid
+        && record.source === 'automatic',
+      'the carried session Client requested automatic Host replacement',
+    )
+    assert.equal(carriedRequest.oldHostInstanceId, h0InstanceId,
+      'the automatic request names another old Host instance')
+    assert.equal(carriedRequest.sessionId, sessionId, 'the automatic request captured another Session')
+    assert.ok(carriedRequest.publicationChange === 'instance-replaced'
+      || carriedRequest.publicationChange === 'launch-missing',
+      'the automatic request did not originate from a typed publication change')
+    const carriedClosed = await waitForClientClosed(carriedSession, carriedSessionPid!,
+      'the carried session old Client released its resources')
+    assert.deepEqual(carriedClosed.owners, ZERO_OWNERS,
+      'the carried session old Client did not release every owned resource')
+    assert.equal(carriedClosed.sessionOpen, false, 'the carried session old Client kept its Session open')
+    assert.equal(carriedClosed.surfaceMounted, false, 'the carried session old Client kept its surface mounted')
+    const carriedReplacement = await waitForReplacement(carriedSession, carriedSessionPid!,
+      'the carried session Client automatic replacement')
+    assert.equal(assertReexecRecordOrder(carriedSession, carriedSessionPid!, carriedSessionBoundary,
+      'the carried session automatic handoff ordered records'), carriedReplacement.pid,
+    'the automatic handoff order does not match the replacement PID')
+    assert.notEqual(carriedReplacement.pid, carriedSessionPid, 'the carried session replacement reused the old PID')
+    assert.equal(carriedReplacement.hostAuthenticated.host?.instanceId, h1InstanceId,
+      'the carried session replacement authenticated another Host instance')
+    assert.equal(carriedReplacement.hostAuthenticated.hostPid, h1Pid,
+      'the carried session replacement authenticated another Host PID')
+    assert.equal(carriedReplacement.hostAuthenticated.buildId, newProfile.buildId,
+      'the carried session replacement Host did not publish the installed build')
+    assert.equal(carriedReplacement.hostAuthenticated.scopeId, reservation.scopeId,
+      'the carried session replacement authenticated another scope')
+    assert.equal(carriedReplacement.restored.expectedHostInstanceId, h1InstanceId,
+      'the carried session replacement expected another Host instance')
+    assert.equal(carriedReplacement.restored.hostInstanceId, h1InstanceId,
+      'the carried session replacement restored against another Host instance')
+    assert.equal(carriedReplacement.restored.sessionId, sessionId,
+      'the carried session replacement restored another Session')
+    assert.equal(carriedReplacement.restored.handoffMode, 'host-replacement',
+      'the carried session replacement did not take the fresh-open Host-replacement mode')
+    assert.equal(carriedReplacement.restored.clientBuildId, newProfile.buildId,
+      'the carried session replacement did not run the installed build')
+    assert.equal(carriedReplacement.restored.sessionOpen, true,
+      'the carried session replacement did not open the original Session')
+    assert.equal(carriedReplacement.restored.sessionHistoryOpen, true,
+      'the carried session replacement did not restore the official history open')
+    assert.equal(carriedReplacement.restored.surfaceMounted, true,
+      'the carried session replacement did not mount its surface')
+    assert.equal(carriedReplacement.restored.transport, 'connected',
+      'the carried session replacement transport is not connected')
+    assert.equal(carriedReplacement.ready.openSessionId, sessionId,
+      'the carried session replacement ready record named another Session')
+    assert.equal(carriedReplacement.ready.surfaceMounted, true,
+      'the carried session replacement ready record did not report its surface')
+    await waitForPaintedText(carriedSession, SESSION_PROMPT,
+      'the automatically recovered carried session Client painted the durable prompt')
+    assert.equal(pidAlive(carriedSessionPid!), true,
+      'the old carried session parent exited before its replacement finished')
+
+    const sessionlessRequest = await carriedSessionless.waitForRecord(
+      record => record.m4r === 'handoff-requested'
+        && record.pid === carriedSessionlessPid
+        && record.source === 'automatic',
+      'the carried sessionless Client requested automatic Host replacement',
+    )
+    assert.equal(sessionlessRequest.oldHostInstanceId, h0InstanceId,
+      'the sessionless automatic request names another old Host instance')
+    assert.equal(sessionlessRequest.sessionId, undefined,
+      'the sessionless automatic request invented a Session target')
+    const sessionlessClosed = await waitForClientClosed(carriedSessionless, carriedSessionlessPid!,
+      'the carried sessionless old Client released its resources')
+    assert.deepEqual(sessionlessClosed.owners, ZERO_OWNERS,
+      'the carried sessionless old Client did not release every owned resource')
+    assert.equal(sessionlessClosed.sessionOpen, false,
+      'the carried sessionless old Client kept a Session open')
+    assert.equal(sessionlessClosed.surfaceMounted, false,
+      'the carried sessionless old Client kept its surface mounted')
+    const sessionlessReplacement = await waitForReplacement(carriedSessionless, carriedSessionlessPid!,
+      'the carried sessionless Client automatic replacement')
+    assert.equal(assertReexecRecordOrder(carriedSessionless, carriedSessionlessPid!, carriedSessionlessBoundary,
+      'the carried sessionless automatic handoff ordered records'), sessionlessReplacement.pid,
+    'the sessionless automatic handoff order does not match the replacement PID')
+    assert.notEqual(sessionlessReplacement.pid, carriedSessionlessPid,
+      'the carried sessionless replacement reused the old PID')
+    assert.equal(sessionlessReplacement.hostAuthenticated.host?.instanceId, h1InstanceId,
+      'the carried sessionless replacement authenticated another Host instance')
+    assert.equal(sessionlessReplacement.hostAuthenticated.hostPid, h1Pid,
+      'the carried sessionless replacement authenticated another Host PID')
+    assert.equal(sessionlessReplacement.hostAuthenticated.buildId, newProfile.buildId,
+      'the carried sessionless replacement Host did not publish the installed build')
+    assert.equal(sessionlessReplacement.restored.expectedHostInstanceId, h1InstanceId,
+      'the carried sessionless replacement expected another Host instance')
+    assert.equal(sessionlessReplacement.restored.hostInstanceId, h1InstanceId,
+      'the carried sessionless replacement restored against another Host instance')
+    assert.equal(sessionlessReplacement.restored.sessionId, undefined,
+      'the carried sessionless replacement restored an invented Session')
+    assert.equal(sessionlessReplacement.restored.handoffMode, 'host-replacement',
+      'the carried sessionless replacement did not take the host-replacement mode')
+    assert.equal(sessionlessReplacement.restored.clientBuildId, newProfile.buildId,
+      'the carried sessionless replacement did not run the installed build')
+    assert.equal(sessionlessReplacement.restored.sessionOpen, false,
+      'the carried sessionless replacement opened a Session')
+    assert.equal(sessionlessReplacement.restored.sessionHistoryOpen, false,
+      'the carried sessionless replacement claimed a restored Session history')
+    assert.equal(sessionlessReplacement.restored.surfaceMounted, true,
+      'the carried sessionless replacement did not mount its surface')
+    assert.equal(sessionlessReplacement.restored.transport, 'connected',
+      'the carried sessionless replacement transport is not connected')
+    assert.equal(sessionlessReplacement.ready.sessionOpen, false,
+      'the carried sessionless replacement ready record opened a Session')
+    assert.equal(sessionlessReplacement.ready.openSessionId, undefined,
+      'the carried sessionless replacement ready record names a Session')
+    assert.equal(sessionlessReplacement.ready.surfaceMounted, true,
+      'the carried sessionless replacement ready record did not report its surface')
+    await carriedSessionless.waitForRecord(
+      record => record.m4b2s === 'surface-status'
+        && record.pid === sessionlessReplacement.pid
+        && record.transport === 'connected'
+        && record.surfaceMounted === true
+        && record.sessionOpen === false
+        && record.generationId !== undefined,
+      'the carried sessionless replacement mounted a connected sessionless surface',
+    )
+    assert.deepEqual(sessionLogFiles(scene), sessionLogsBeforeCarried,
+      'automatic sessionless recovery created or restored a Session')
+    assert.equal(pidAlive(carriedSessionlessPid!), true,
+      'the old carried sessionless parent exited before its replacement finished')
+
     await assertCredentialReadback(restartedClient, store, 'the restarted Client')
     await closeClient(restartedClient, 'the restarted Client')
     const eventsAfterRestart = hostSessionEvents(scene, sessionId) ?? []
@@ -687,6 +884,28 @@ test('LaunchAgent restart adopts the installed build without losing user customi
     for (const type of appendedTypes) {
       assert.equal(HISTORY_EVENT_TYPES.has(type), false, `the upgrade appended a ${type} history event`)
     }
+
+    const followUpBoundary = hostSessionEvents(scene, sessionId)?.length ?? 0
+    await carriedSession.submit(FOLLOW_UP_PROMPT)
+    await waitForHostSessionEventAfter(scene, sessionId, followUpBoundary,
+      event => event.type === 'user/message' && JSON.stringify(event.data?.content ?? []).includes(FOLLOW_UP_PROMPT),
+      'the recovered Client committed its follow-up prompt')
+    await waitForHostSessionEventAfter(scene, sessionId, followUpBoundary,
+      event => event.type === 'turn/end', 'the recovered Client settled its follow-up Turn')
+    await waitForPaintedText(carriedSession, 'stub answer', 'the recovered Client painted the deterministic follow-up answer')
+    assert.equal(userPromptCount(scene, sessionId, FOLLOW_UP_PROMPT), 1,
+      'the recovered Client duplicated its follow-up prompt')
+    assert.equal(userPromptCount(scene, sessionId, SESSION_PROMPT), 1,
+      'the follow-up rewrote or replayed the seed prompt')
+    const rollbackBaselineEvents = hostSessionEvents(scene, sessionId) ?? []
+    const rollbackBaselineTurns = turnEndCount(scene, sessionId)
+    await closeClient(carriedSession, 'the automatically recovered session Client')
+    await waitForPidGone(carriedSessionPid!, 'the carried session old parent after close')
+    await waitForPidGone(carriedReplacement.pid, 'the carried session replacement after close')
+    await closeClient(carriedSessionless, 'the automatically recovered sessionless Client')
+    await waitForPidGone(carriedSessionlessPid!, 'the carried sessionless old parent after close')
+    await waitForPidGone(sessionlessReplacement.pid, 'the carried sessionless replacement after close')
+    await scene.refreshClientBusinessPids()
     assertCredentialStorePreserved(store, 'after the upgraded Host readback')
     assertOneHost(scene, 'after the restarted Client exit')
 
@@ -762,6 +981,18 @@ test('LaunchAgent restart adopts the installed build without losing user customi
     await assertCredentialReadback(rollbackClient, store, 'the rollback Client')
     await closeClient(rollbackClient, 'the rollback Client')
     assert.ok((hostSessionEvents(scene, sessionId) ?? []).length > 0, 'the rollback lost the durable Session')
+    const eventsAfterRollback = hostSessionEvents(scene, sessionId) ?? []
+    assert.equal(
+      eventsAfterRollback.slice(0, rollbackBaselineEvents.length).map(event => JSON.stringify(event)).join('\n'),
+      rollbackBaselineEvents.map(event => JSON.stringify(event)).join('\n'),
+      'the rollback rewrote the durable follow-up baseline',
+    )
+    assert.equal(turnEndCount(scene, sessionId), rollbackBaselineTurns,
+      'the rollback replayed or settled a new Turn')
+    assert.equal(userPromptCount(scene, sessionId, FOLLOW_UP_PROMPT), 1,
+      'the rollback replayed the durable follow-up prompt')
+    assert.equal(userPromptCount(scene, sessionId, SESSION_PROMPT), 1,
+      'the rollback replayed the seed prompt')
     assertCredentialStorePreserved(store, 'after the rollback readback')
     assertOneHost(scene, 'after the rollback Client exit')
 

@@ -12,7 +12,7 @@
 
 import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, statSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs'
 import { isAbsolute, join, relative, sep } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -234,6 +234,12 @@ export interface UpgradeScene {
   readonly initialOldProfile: InstalledPackageFacts
   installOldSideBySide(): Promise<InstalledPackageFacts>
   installNewSideBySide(): Promise<InstalledPackageFacts>
+  /**
+   * Persist the existing disposable-profile offline model stub so a managed
+   * service Host (whose unit environment cannot carry the extra-patch gate)
+   * still has a deterministic model for a follow-up prompt.
+   */
+  prepareManagedOfflineModel(): Promise<void>
   startHost(options: { source: 'profile' | 'side-old'; scenario: string }): Promise<OpaqueHostHandle>
   stopHost(host: OpaqueHostHandle): Promise<HostExitFacts>
   startClient(options: {
@@ -629,6 +635,20 @@ class Scene implements UpgradeScene {
       this.#assertPlannedSideNewTarget(label, target)
     }
     return facts
+  }
+
+  async prepareManagedOfflineModel(): Promise<void> {
+    const extraPatch = this.installation.base.env.SPLIT_PROCESS_EXTRA_PATCH
+    assert(typeof extraPatch === 'string' && extraPatch !== '',
+      'prepareManagedOfflineModel: the existing offline model patch is unavailable')
+    const profilePatch = join(this.installation.profileDir, 'cordis.patch.yml')
+    const previous = existsSync(profilePatch) ? readFileSync(profilePatch, 'utf8') : ''
+    if (!previous.includes('m4b2s-stub-llm') && !previous.includes('split-offline-llm')) {
+      const stub = readFileSync(extraPatch, 'utf8')
+      const document = previous.split('\n').filter(line => line.trim() !== '[]').join('\n').replace(/\s*$/u, '')
+      writeFileSync(profilePatch, `${document}${document === '' ? '' : '\n'}${stub}`, { mode: 0o600 })
+    }
+    delete this.installation.base.env.SPLIT_PROCESS_EXTRA_PATCH
   }
 
   async startHost(options: { source: 'profile' | 'side-old'; scenario: string }): Promise<OpaqueHostHandle> {

@@ -109,6 +109,40 @@ test('a non-surface mode ignores the envelope entirely', () => {
   assert.deepEqual(facts, {})
 })
 
+test('host-replacement is a surface-only strict handoff mode requiring an expected Host', () => {
+  const names = [
+    SESSION_ENV,
+    PRESET_ENV,
+    'SPLIT_PROCESS_CLIENT_EXPECTED_INSTANCE_ID',
+    'SPLIT_PROCESS_CLIENT_HANDOFF_MODE',
+  ]
+  const saved = new Map(names.map(name => [name, process.env[name]]))
+  try {
+    for (const name of names) delete process.env[name]
+    process.env.SPLIT_PROCESS_CLIENT_HANDOFF_MODE = 'host-replacement'
+    assert.throws(() => surfaceStartupFacts(SURFACE, undefined), /requires SPLIT_PROCESS_CLIENT_EXPECTED_INSTANCE_ID/u)
+    process.env.SPLIT_PROCESS_CLIENT_EXPECTED_INSTANCE_ID = '11111111-1111-4111-8111-111111111111'
+    process.env[SESSION_ENV] = 'session-0123456789abcdef0123456789abcdef'
+    assert.deepEqual(surfaceStartupFacts(SURFACE, undefined), {
+      sessionId: 'session-0123456789abcdef0123456789abcdef',
+      handoffRestore: 'host-replacement',
+    })
+    delete process.env[SESSION_ENV]
+    assert.deepEqual(surfaceStartupFacts(SURFACE, undefined), { handoffRestore: 'host-replacement' })
+    assert.throws(
+      () => surfaceStartupFacts({ ...SURFACE, mode: 'qualification' }, undefined),
+      /requires surface mode/u,
+    )
+    process.env.SPLIT_PROCESS_CLIENT_HANDOFF_MODE = 'other'
+    assert.throws(() => surfaceStartupFacts(SURFACE, undefined), /invalid SPLIT_PROCESS_CLIENT_HANDOFF_MODE/u)
+  } finally {
+    for (const [name, value] of saved) {
+      if (value === undefined) delete process.env[name]
+      else process.env[name] = value
+    }
+  }
+})
+
 // ── surface failure sanitization (R2-02) ─────────────────────────────────
 
 import {
@@ -136,18 +170,15 @@ test('a self-authored entry failure keeps its sanitized reason without Host rest
   assert.ok(!line.includes('/home/user'), 'no absolute path')
 })
 
-test('Host typed recovery commands still use the actual profile and shell-safe quoting', () => {
+test('Host typed recovery summaries keep the stable error code without embedding private details', () => {
   const staging = surfaceStartupFailureLine(new LocalScopeError('HOST_AUTH_FAILED', 'no cookie'), 'staging')
-  assert.match(staging, /dsh --profile staging daemon status/u)
-  assert.match(staging, /dsh --profile staging daemon logs/u)
-  assert.match(staging, /dsh --profile staging daemon restart/u)
+  assert.match(staging, /HOST_AUTH_FAILED/u)
+  assert.doesNotMatch(staging, /no cookie|\/home\/|\/tmp\//u)
   assert.doesNotMatch(staging, /dsh --profile pi-tui/u)
-  const quoted = surfaceStartupFailureLine(new LocalScopeError('HOST_AUTH_FAILED', 'no cookie'), "team's profile")
-  const arg = process.platform === 'win32' ? "'team''s profile'" : "'team'\\''s profile'"
-  assert.ok(quoted.includes(`--profile ${arg} daemon restart`), quoted)
+  assert.doesNotMatch(staging, /dsh --profile staging/u)
   for (const code of ['B1_PLATFORM_UNSUPPORTED', 'SCOPE_DIRECTORY_UNSAFE'] as const) {
     const line = surfaceStartupFailureLine(new LocalScopeError(code, 'private /home/user/profile'), "team's profile")
-    assert.ok(line.includes(code) && line.includes(`dsh --profile ${arg} daemon status`), line)
+    assert.ok(line.includes(code), line)
     assert.ok(!line.includes('DSH_PI_TUI_BACKEND=direct'), line)
     assert.ok(!line.includes('/home/user'), line)
   }

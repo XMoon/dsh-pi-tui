@@ -109,6 +109,12 @@ import type { SessionWorkspaceFact, WorkspaceFactsHandle } from '../runtime/sess
 import { createSessionOwnershipCore } from '../app/session/ownership-core.ts'
 import { bindSessionRuntime } from '../app/session/runtime.ts'
 import type { LaunchWorkspaceVerdict } from './remote-process/local-workspace-equivalence.ts'
+import {
+  clientReloadRefusal,
+  type ClientRecoveryCapture,
+  type ClientRecoveryTarget,
+  type ClientReloadSafetyFacts,
+} from './remote-process/client-reload-safety.ts'
 import { createWorkspaceNextIntentOwner } from '../app/session/workspace-next-intent.ts'
 import { bindWorkspaceRemovalToNextIntent } from '../app/session/workspace-removal-next-intent.ts'
 import { createRemoteHistoryOpenScope } from './remote/history-scope.ts'
@@ -623,8 +629,23 @@ export function applyRunnerWithRuntime(
             write: (frame, callback) => { notificationWriter.write(frame, callback) },
             diag,
           })
-    if (programResumeReporter !== undefined) clientProgramResume?.attach(programResumeReporter)
-    const surface = createSurfaceRuntime<SessionEvent>({
+  if (programResumeReporter !== undefined) clientProgramResume?.attach(programResumeReporter)
+  const readClientReloadSafetyFacts = (): ClientReloadSafetyFacts => ({
+    supported: process.platform !== 'win32',
+    capable: startupSettlement?.requestClientReload !== undefined,
+    ready: !cleanedUp && !lifecycleController.signal.aborted,
+    draftText: surface.composer.getDraft(),
+    stagedImageCount: draftImages.values().length,
+    stagedFileCount: draftFiles.values().length,
+    unsettledUserWrite:
+      submission.hasUnsettledClientWrite() || backend.config.hasUnsettledWrites(),
+    unsettledInteraction: surface.hasReloadBlockingInteraction(),
+    unsettledTransition:
+      ownership.gate.pending
+      || ownership.barrier.inTransition
+      || sessionRuntime.hasPendingForks(),
+  })
+  const surface = createSurfaceRuntime<SessionEvent>({
       tuiVersion: bundleVersion(),
       // SB-3: late-bound Client-root archive fact (assigned right after the
       // selected runtime exists, before any interaction can be answered).
@@ -1271,7 +1292,7 @@ export function applyRunnerWithRuntime(
         handle = requireOpened(await backend.sessionLifecycle.open({
           sessionId: String(startupResumeSessionId),
           signal: lifecycleController.signal,
-          ...(startup.handoffRestore === true ? { handoffRestore: true as const } : {}),
+          ...(startup.handoffRestore === undefined ? {} : { handoffRestore: startup.handoffRestore }),
         }))
         resumeResolved = true
         startupStatus.clear()
@@ -1353,7 +1374,7 @@ export function applyRunnerWithRuntime(
         const message = safeErrorMessage(error)
         ctx.logger.warn(`tui-runner: resume ${startupResumeSessionId} failed: ${message}`)
         diag.error('resume failed', { session: startupResumeSessionId, error: message })
-        if (startup.handoffRestore === true) {
+        if (startup.handoffRestore !== undefined) {
           // A replacement Client may NEVER degrade a failed transfer/restore
           // into a sessionless surface: that would silently claim a reload
           // succeeded after the old parent already stopped. Fail the process
@@ -1388,7 +1409,7 @@ export function applyRunnerWithRuntime(
       resumePublicationRefused = true
       resumeFailure = `session ${startupResumeSessionId} is archived or its archive state changed; unarchive it before opening`
       await sessionRuntime.releaseUnpublishedOwner(refused)
-      if (startup.handoffRestore === true) {
+      if (startup.handoffRestore !== undefined) {
         throw new Error(`the handoff Session ${String(startupResumeSessionId)} could not be published: it is archived or its archive state became unknown`)
       }
       // The owner was never published: a lookup launch keeps its ONE manual
@@ -2765,21 +2786,7 @@ export function applyRunnerWithRuntime(
       openRewindPicker: () => applicationEvents.openRewindPicker(),
       requestExit: () => exitIntent.request('slash'),
       requestClientReload: createClientReloadCommandRequest({
-        facts: {
-          supported: () => process.platform !== 'win32',
-          capable: () => startupSettlement?.requestClientReload !== undefined,
-          ready: () => !cleanedUp && !lifecycleController.signal.aborted,
-          draftText: () => surface.composer.getDraft(),
-          stagedImageCount: () => draftImages.values().length,
-          stagedFileCount: () => draftFiles.values().length,
-          hasUnsettledUserWrite: () =>
-            submission.hasUnsettledClientWrite() || backend.config.hasUnsettledWrites(),
-          hasUnsettledInteraction: () => surface.hasReloadBlockingInteraction(),
-          hasUnsettledTransition: () =>
-            ownership.gate.pending
-            || ownership.barrier.inTransition
-            || sessionRuntime.hasPendingForks(),
-        },
+        facts: readClientReloadSafetyFacts,
         request: () => startupSettlement!.requestClientReload!(),
       }),
       exit,
@@ -2907,6 +2914,28 @@ export function applyRunnerWithRuntime(
      * where PiTui mounts and its shell CARDS ARE available.
      */
     let tspRendererActive = false
+    const captureClientRecovery = (): ClientRecoveryCapture => {
+      const sessionId = ownership.currentSessionId()
+      let target: ClientRecoveryTarget
+      if (sessionId === undefined) {
+        target = { kind: 'sessionless' }
+      } else if (!canonicalFullSessionId(sessionId)) {
+        target = { kind: 'unknown' }
+      } else {
+        const title = backend.sessionReader.sessionStatus(sessionId)?.title
+        target = {
+          kind: 'committed',
+          sessionId,
+          ...(title === undefined || title.trim() === '' ? {} : { title }),
+        }
+      }
+      const reloadRefusal = clientReloadRefusal(readClientReloadSafetyFacts())
+      return {
+        target,
+        ...(reloadRefusal === undefined ? {} : { reloadRefusal }),
+        tspRendererActive,
+      }
+    }
     /**
      * The stable display-subject lifetime tokens for image reads (M3-5 PR2): one
      * slot for the MAIN presentation (keyed by owner generation + session id) and
@@ -3950,6 +3979,10 @@ export function applyRunnerWithRuntime(
     }
     rendererTransferred = rendererMount !== undefined
     settleAcquisition?.()
+    if (startupSettlement?.registerRecoveryFacts !== undefined) {
+      const unregister = startupSettlement.registerRecoveryFacts(captureClientRecovery)
+      ctx.effect(() => unregister, 'tui-runner recovery facts')
+    }
     startupSettlement?.surfaceReady()
     // OSC 7577 starts only at the REAL mounted PiTUI boundary. The initial
     // sample covers a startup Resume that committed before this subscription;

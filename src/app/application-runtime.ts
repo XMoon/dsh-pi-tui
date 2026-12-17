@@ -32,6 +32,8 @@ import type { SessionOwnerAccess, SessionOwnerRetirement } from './session/owner
 import type { PiTuiExtensionService } from '../extensions.ts'
 import type { SessionBrowserAnswerEligibility } from './command/session-browser-presentation.ts'
 import type { DisplayPreset } from '../domain/display/preset.ts'
+import type { ClientHandoffRestoreMode } from '../runtime/session-lifecycle-port.ts'
+import type { ClientRecoveryCapture } from './remote-process/client-reload-safety.ts'
 
 /**
  * The `syncView` ACK the structural presence capability returns: the typed
@@ -110,9 +112,9 @@ export interface ClientUiStartupFacts {
    * stays transport-neutral and never pulls the startup row's runtime deps.
    */
   readonly sessionLaunch?: import('../startup.ts').CliSessionLaunchIntent
-  /** True ONLY for a real Client reexec child restoring the confirmed exact
-   *  Session: the lifecycle performs the private handoff transfer. */
-  readonly handoffRestore?: true
+  /** The narrow handoff mode for a real Client reexec child restoring a
+   *  confirmed exact Session: same-Host transfer or replacement-Host reopen. */
+  readonly handoffRestore?: ClientHandoffRestoreMode
 }
 
 /**
@@ -552,6 +554,12 @@ export interface RunnerStartupSettlement {
    * every composition without a Client OS entry.
    */
   requestClientReload?(): ClientReloadRequestResult
+  /**
+   * Split-Client process entry supplies this registration slot; the current
+   * runner loans its synchronous committed-owner/safety getter before
+   * `surfaceReady`. The disposer is identity-scoped to this registration.
+   */
+  registerRecoveryFacts?(read: () => ClientRecoveryCapture): () => void
   /**
    * Split-Client only (RBS-2): whether THIS surface mount is an eligible normal
    * public daemon launch (decoded public launch envelope, not an expected-Host
