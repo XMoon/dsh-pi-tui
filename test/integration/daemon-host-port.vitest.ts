@@ -320,18 +320,28 @@ test('an advanced webserver override rejects saves and explains the advanced con
 test('daemon port separates a rejected write from a settled write whose policy is unconfirmed', async t => {
   const life = testLifecycle({ after: t.onTestFinished })
   const anchor = join(process.cwd(), 'package.json')
-  for (const [label, edit, code, classification, persisted, initialPatch] of [
-    ['pre-write refusal', async () => { throw new Error('official writer refused at /private/secret') }, 4, 'MANAGER_OR_OS_FAILURE', false, undefined],
-    ['idempotent pre-write refusal', async () => { throw new Error('official writer refused at /private/secret') }, 4, 'MANAGER_OR_OS_FAILURE', false, '- id: pi-tui-web-preferences\n  config:\n    port: 8080\n'],
-    ['settled without persistence', async () => {}, 5, 'TRANSITION_UNCERTAIN', false, undefined],
-    ['editor rejection after persistence', async (files: ReturnType<typeof writeWebPreferencesProfile>) => {
-      writeFileSync(files.patchPath, '- id: pi-tui-web-preferences\n  config:\n    port: 8080\n')
-      throw new Error('rollback failed at /private/secret')
-    }, 5, 'TRANSITION_UNCERTAIN', true, undefined],
+  for (const [label, scenario] of [
+    ['pre-write refusal', {
+      callChange: false, writeBeforeThrow: false, throwAfter: true,
+      code: 4, classification: 'MANAGER_OR_OS_FAILURE', persisted: false, initialPatch: undefined,
+    }],
+    ['idempotent pre-write refusal', {
+      callChange: true, writeBeforeThrow: false, throwAfter: true,
+      code: 4, classification: 'MANAGER_OR_OS_FAILURE', persisted: false,
+      initialPatch: '- id: pi-tui-web-preferences\n  config:\n    port: 8080\n',
+    }],
+    ['settled without persistence', {
+      callChange: true, writeBeforeThrow: false, throwAfter: false,
+      code: 5, classification: 'TRANSITION_UNCERTAIN', persisted: false, initialPatch: undefined,
+    }],
+    ['editor rejection after persistence', {
+      callChange: true, writeBeforeThrow: true, throwAfter: true,
+      code: 5, classification: 'TRANSITION_UNCERTAIN', persisted: true, initialPatch: undefined,
+    }],
   ] as const) {
     const root = life.tempDir('daemon-host-port-outcome-')
     const files = writeWebPreferencesProfile(root, true, false, true)
-    if (initialPatch !== undefined) writeFileSync(files.patchPath, initialPatch)
+    if (scenario.initialPatch !== undefined) writeFileSync(files.patchPath, scenario.initialPatch)
     const ctx = new Context()
     ctx.provide('profileContext', {
       name: 'web-preferences-profile',
@@ -346,15 +356,24 @@ test('daemon port separates a rejected write from a settled write whose policy i
     } as never)
     ctx.provide('configEditor', {
       entries: () => [{ options: { id: 'pi-tui-web-preferences', name: '@xmoon76/dsh-pi-tui/web-preferences' } }],
-      edit: async (_entry: unknown, _change: unknown) => { await edit(files) },
+      edit: async (
+        _entry: unknown,
+        change: (current: Record<string, unknown>, inherited: Record<string, unknown>) => Record<string, unknown>,
+      ) => {
+        if (scenario.callChange) change({}, {})
+        if (scenario.writeBeforeThrow) {
+          writeFileSync(files.patchPath, '- id: pi-tui-web-preferences\n  config:\n    port: 8080\n')
+        }
+        if (scenario.throwAfter) throw new Error('official writer refused at /private/secret')
+      },
     } as never)
     const before = readFileSync(files.patchPath)
     const result = await runPort(ctx, { verb: 'port', port: 8080 })
-    assert.equal(result.code, code, label)
+    assert.equal(result.code, scenario.code, label)
     assert.equal(result.stdout, '')
-    assert.match(result.stderr, new RegExp(`^dsh-pi-tui daemon: ${classification}: `, 'u'), label)
+    assert.match(result.stderr, new RegExp(`^dsh-pi-tui daemon: ${scenario.classification}: `, 'u'), label)
     assert.doesNotMatch(result.stderr, /private|secret/u, 'raw editor error text and paths are never surfaced')
-    if (persisted) assert.match(readFileSync(files.patchPath, 'utf8'), /port: 8080/u, label)
+    if (scenario.persisted) assert.match(readFileSync(files.patchPath, 'utf8'), /port: 8080/u, label)
     else assert.equal(readFileSync(files.patchPath).equals(before), true, label)
   }
 })
