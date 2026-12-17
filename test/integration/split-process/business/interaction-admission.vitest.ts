@@ -116,13 +116,13 @@ async function waitForComposerDraft(
   }
 }
 
-/** Empty means the real composer marker is painted with an empty value or its `……` placeholder. */
+/** Empty means the real composer marker is painted with an empty value or its display-only ellipsis placeholder. */
 async function waitForEmptyComposer(client: SplitProcessClient, label: string, timeoutMs = 30_000): Promise<void> {
   const started = Date.now()
   for (;;) {
     const draft = composerDraft(await client.text())
     // `undefined` means no composer marker (overlay/transition), never empty.
-    if (typeof draft === 'string' && (draft === '' || /^…{1,2}$/u.test(draft))) return
+    if (typeof draft === 'string' && (draft === '' || /^…{1,3}$/u.test(draft))) return
     if (Date.now() - started >= timeoutMs) {
       throw new Error(`${label}: no painted empty composer; draft=${JSON.stringify(draft)}`)
     }
