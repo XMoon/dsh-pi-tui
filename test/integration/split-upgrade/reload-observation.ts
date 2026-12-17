@@ -150,6 +150,21 @@ export async function waitForPaintedText(
   throw new Error(`${label}: the terminal never showed ${JSON.stringify(text)} within ${String(timeoutMs)}ms`)
 }
 
+export async function waitForPaintedFrame(
+  client: UpgradeClientHandle,
+  predicate: (frame: string) => boolean,
+  label: string,
+  timeoutMs = 120_000,
+): Promise<string> {
+  const started = Date.now()
+  while (Date.now() - started < timeoutMs) {
+    const frame = await client.text(true).catch(() => '')
+    if (predicate(frame)) return frame
+    await sleep(50)
+  }
+  throw new Error(`${label}: the terminal frame condition was not met within ${String(timeoutMs)}ms`)
+}
+
 export async function waitForVisibleTextGone(
   client: UpgradeClientHandle,
   text: string,

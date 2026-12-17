@@ -52,6 +52,7 @@ import {
   waitForC1Event,
   waitForClientClosed,
   waitForHostSessionEventAfter,
+  waitForPaintedFrame,
   waitForPaintedText,
   waitForPidGone,
   waitForReplacement,
@@ -910,9 +911,10 @@ test('LaunchAgent restart adopts the installed build without losing user customi
     const rollbackBaselineTurns = turnEndCount(scene, sessionId)
     await scene.refreshClientBusinessPids(carriedSession)
     await scene.refreshClientBusinessPids(carriedSessionless)
-    await closeClient(carriedSession, 'the automatically recovered session Client')
-    await waitForPidGone(carriedSessionPid!, 'the carried session old parent after close')
-    await waitForPidGone(carriedReplacement.pid, 'the carried session replacement after close')
+    const postRestoreDraft = 'launchd-upgrade-post-restore-draft'
+    await carriedSession.type(postRestoreDraft)
+    await waitForComposerDraft(carriedSession, postRestoreDraft,
+      'the recovered Client composer held its post-restore draft', 30_000)
     await closeClient(carriedSessionless, 'the automatically recovered sessionless Client')
     await waitForPidGone(carriedSessionlessPid!, 'the carried sessionless old parent after close')
     await waitForPidGone(sessionlessReplacement.pid, 'the carried sessionless replacement after close')
@@ -922,6 +924,25 @@ test('LaunchAgent restart adopts the installed build without losing user customi
     // ── E. Truthful rollback: explicit NEW uninstall, then OLD install/start ─
     assertDaemon(await scene.runProfileDaemon('stop'), { host: 'stopped' },
       'the explicit stop before the rollback uninstall')
+    const postRestoreFatal = await waitForPaintedFrame(carriedSession,
+      frame => frame.includes('Automatic recovery: unavailable — unsent draft text is present.')
+        && frame.includes(`Session: ${sessionId}`)
+        && frame.includes('Local unsent content is not restored by exiting.')
+        && frame.includes('Client diagnostics: $DSH_HOME/logs/pi-tui-client/'),
+      'the recovered Client reported its post-restore blocked-draft fatal')
+    assert.match(postRestoreFatal, /^split client surface: local Host connection ended \(LOCAL_FILE_UNSAFE\)\.$/mu,
+      'the restored Client reported itself as an unfinished replacement child')
+    assert.match(postRestoreFatal, new RegExp(`^Session: ${sessionId}$`, 'mu'))
+    assert.doesNotMatch(postRestoreFatal, /Recovery target:/u)
+    assert.doesNotMatch(postRestoreFatal, /did not finish restoring this Session/u)
+    assert.doesNotMatch(postRestoreFatal,
+      /Client handoff failed:|Host was not stopped or replaced|replacement Client did not start/u)
+    assert.ok(postRestoreFatal.includes(`  dsh --profile pi-tui --session ${sessionId}`))
+    assert.deepEqual(await carriedSession.waitForExit(120_000), { code: 1, signal: null },
+      'the restored Client did not fail closed on the blocked second replacement')
+    await waitForPidGone(carriedSessionPid!, 'the carried session old parent after fatal exit')
+    await waitForPidGone(carriedReplacement.pid, 'the carried session replacement after fatal exit')
+    await carriedSession.closeAfterHandoffFailure(1)
     await waitForPidGone(h1Pid!, 'managed Host H1 after the explicit stop')
     const preRollbackUninstall = assertDaemon(await scene.runProfileDaemon('uninstall'), {
       host: 'unknown',
