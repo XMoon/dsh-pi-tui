@@ -32,6 +32,19 @@ import { scrubProgramResumeEnvironment } from '../../client/program-resume/hando
 import { daemonProgramResumeCapability } from '../../client/program-resume/target.ts'
 import { admitProgramResume } from '../program-resume-admission.ts'
 import { applyProgramResumeChildEnvironment } from './program-resume-child.ts'
+import {
+  HOST_PORT_PREFERENCE_ID,
+  HostPortConfigurationError,
+  analyzeHostPortStack,
+  bundleLayerOverridesWebserver,
+  formatHostPortPolicy,
+  hostPortStackOverridden,
+  isJsConfigExpression,
+  layerOverridesPreferenceConfig,
+  patchAffectsWebserver,
+  readPreferenceConfigForEdit,
+} from './local-host-port.ts'
+import type { DaemonPortControlIntent } from '../../startup.ts'
 
 /**
  * The read-only ACP stdio launch target, structurally identical to the
@@ -64,6 +77,45 @@ interface ProfileContextLike {
   readonly cwd: string
   readonly overlayPaths: readonly string[]
   readonly telemetryDisabledEnv?: string | undefined
+}
+
+/** The official management Context facts needed only by the config-only port branch. */
+interface PortProfileContext extends ProfileContextLike {
+  readonly patchPath: string
+  readonly startedBundles: readonly string[]
+}
+
+interface ProfileConfigEditorEntryLike {
+  readonly options: {
+    readonly id?: unknown
+    readonly name?: unknown
+  }
+}
+
+/** Narrow structural view of the official Profile ConfigEditor service. */
+interface ProfileConfigEditorLike {
+  entries(): readonly ProfileConfigEditorEntryLike[]
+  edit(
+    entry: ProfileConfigEditorEntryLike,
+    change: (current: Record<string, unknown>, inherited: Record<string, unknown>) => Record<string, unknown>,
+  ): Promise<void>
+}
+
+/** The official app-boot API used only by the config-only port command. */
+interface OfficialAppBootForPort {
+  readonly PROFILE_PATCH_FILENAME: string
+  readProfilePatches(binName: string, context: unknown, initialProfile?: unknown): readonly unknown[]
+  composeEntries(layers: readonly (readonly unknown[])[]): readonly unknown[]
+  loadOptionalPatches(binName: string, file: string): readonly unknown[] | undefined
+  loadOverlayPatches(binName: string, file: string): readonly unknown[]
+  loadProfileDirectory(
+    binName: string,
+    dir: string,
+    installAnchor: string,
+  ): {
+    readonly layers: readonly { readonly patches: readonly unknown[] }[]
+    readonly patches: readonly unknown[]
+  }
 }
 
 /** The small launch-environment view used only to build the private capability. */
@@ -985,6 +1037,201 @@ function mountManagementRunner(
   }, `${lifecycleName} lifecycle`)
 }
 
+class PortControlFailure extends Error {
+  readonly uncertain: boolean
+  constructor(message: string, uncertain = false) {
+    super(message)
+    this.name = 'PortControlFailure'
+    this.uncertain = uncertain
+  }
+}
+
+function portControlResult(error: PortControlFailure): DaemonManagementResult {
+  if (error.uncertain) {
+    return { code: 5, stdout: '', stderr: `dsh-pi-tui daemon: TRANSITION_UNCERTAIN: ${error.message}\n` }
+  }
+  return { code: 4, stdout: '', stderr: `dsh-pi-tui daemon: MANAGER_OR_OS_FAILURE: ${error.message}\n` }
+}
+
+async function loadOfficialAppBootForPort(anchor: string): Promise<OfficialAppBootForPort> {
+  const requireFromDsh = createRequire(realpathSync(anchor))
+  return await import(pathToFileURL(requireFromDsh.resolve('@deepseek-ai/dsh-app-boot')).href) as unknown as OfficialAppBootForPort
+}
+
+function readPortStack(appBoot: OfficialAppBootForPort, context: PortProfileContext): {
+  readonly patches: readonly unknown[]
+  readonly rows: readonly unknown[]
+} {
+  const patches = appBoot.readProfilePatches('dsh', context)
+  return { patches, rows: appBoot.composeEntries([patches]) }
+}
+
+function webserverConflictReason(
+  appBoot: OfficialAppBootForPort,
+  profileContext: PortProfileContext,
+  homePatches: readonly unknown[],
+  overlayLayers: readonly (readonly unknown[])[],
+): string {
+  const labels: string[] = []
+  if (overlayLayers.some(layer => layer.some(patchAffectsWebserver))) labels.push('temporary --patch overlay')
+  if (homePatches.some(patchAffectsWebserver)) labels.push('shared home patch')
+  let profile: ReturnType<OfficialAppBootForPort['loadProfileDirectory']> | undefined
+  try {
+    profile = appBoot.loadProfileDirectory('dsh', profileContext.dir, profileContext.installAnchor)
+  } catch {
+    profile = undefined
+  }
+  if (profile?.patches.some(patchAffectsWebserver)) labels.push('profile patch')
+  if (profile?.layers.some(layer => bundleLayerOverridesWebserver(layer.patches))) labels.push('installed bundle')
+  if (labels.length === 0) {
+    return 'An existing advanced webserver configuration takes precedence; edit or remove it and retry.'
+  }
+  if (labels.length === 1) {
+    const [label] = labels
+    if (label === 'temporary --patch overlay') {
+      return 'The temporary --patch overlay overrides the advanced webserver configuration; remove the overlay and retry.'
+    }
+    return `The ${label} overrides the advanced webserver configuration; edit or remove that override and retry.`
+  }
+  const display = labels.map((label, index) => index === 0 ? `${label.charAt(0).toUpperCase()}${label.slice(1)}` : label)
+  const joined = `${display.slice(0, -1).join(', ')} and ${display.at(-1)}`
+  return `${joined} override the advanced webserver configuration; edit or remove those overrides and retry.`
+}
+
+function preferenceConflictReason(homeOverride: boolean, overlayOverride: boolean): string | undefined {
+  if (homeOverride && overlayOverride) {
+    return 'The shared home patch and temporary --patch overlay override pi-tui-web-preferences.config; edit or remove the home override, remove the temporary --patch overlay, and retry.'
+  }
+  if (homeOverride) {
+    return 'The shared home patch overrides pi-tui-web-preferences.config; edit or remove that override and retry.'
+  }
+  if (overlayOverride) {
+    return 'The temporary --patch overlay overrides pi-tui-web-preferences.config; remove the overlay and retry.'
+  }
+  return undefined
+}
+
+/** Run the config-only `daemon port [value]` operation on the real Profile Context. */
+async function runDaemonPortControl(
+  ctx: Context,
+  intent: DaemonPortControlIntent,
+  rawProfileContext: ProfileContextLike,
+): Promise<DaemonManagementResult> {
+  if (process.platform !== 'linux' && process.platform !== 'darwin' && process.platform !== 'win32') {
+    return {
+      code: 3,
+      stdout: '',
+      stderr: 'dsh-pi-tui daemon: UNSUPPORTED_PLATFORM: this daemon command requires Linux, macOS or Windows\n',
+    }
+  }
+  const profileContext = rawProfileContext as PortProfileContext
+  const persistentContext: PortProfileContext = { ...profileContext, overlayPaths: [] }
+  const fallback = intent.port === undefined
+    ? 'the profile Host port policy could not be read'
+    : 'the profile Host port policy could not be saved'
+  try {
+    const appBoot = await loadOfficialAppBootForPort(profileContext.installAnchor)
+    const readPersistentPolicy = (): ReturnType<typeof analyzeHostPortStack> => {
+      const stack = readPortStack(appBoot, persistentContext)
+      return analyzeHostPortStack(stack.patches, stack.rows)
+    }
+    if (intent.port === undefined) {
+      const resolved = readPersistentPolicy()
+      return resolved.kind === 'overridden'
+        ? { code: 0, stdout: 'port=overridden\nport-source=webserver\n', stderr: '' }
+        : { code: 0, stdout: `port=${formatHostPortPolicy(resolved.policy)}\n`, stderr: '' }
+    }
+    const policy = intent.port
+    const configEditor = ctx.get('configEditor') as ProfileConfigEditorLike | undefined
+    if (configEditor === undefined || typeof configEditor.entries !== 'function' || typeof configEditor.edit !== 'function') {
+      throw new PortControlFailure('the profile config editor is unavailable')
+    }
+    const entries = configEditor.entries().filter(entry => entry.options.id === HOST_PORT_PREFERENCE_ID)
+    const entry = entries[0]
+    if (entries.length !== 1 || entry === undefined) {
+      throw new PortControlFailure('no unique editable pi-tui-web-preferences entry exists in this profile')
+    }
+    let editCallbackCompleted = false
+    let policyAlreadyPresent = false
+    try {
+      await configEditor.edit(entry, () => {
+        const homePatches = appBoot.loadOptionalPatches(
+          'dsh',
+          join(profileContext.home, appBoot.PROFILE_PATCH_FILENAME),
+        ) ?? []
+        const overlayLayers = profileContext.overlayPaths.map(path => appBoot.loadOverlayPatches('dsh', path))
+        const full = readPortStack(appBoot, profileContext)
+        if (hostPortStackOverridden(full.patches, full.rows)) {
+          throw new PortControlFailure(webserverConflictReason(appBoot, profileContext, homePatches, overlayLayers))
+        }
+        const editConfig = readPreferenceConfigForEdit(full.rows)
+        const homeOverride = layerOverridesPreferenceConfig(homePatches, editConfig.preferenceName)
+        const overlayOverride = overlayLayers.some(layer =>
+          layerOverridesPreferenceConfig(layer, editConfig.preferenceName))
+        const conflict = preferenceConflictReason(homeOverride, overlayOverride)
+        if (conflict !== undefined) throw new PortControlFailure(conflict)
+        if (isJsConfigExpression(editConfig.rawConfig)) {
+          throw new PortControlFailure(
+            'the existing pi-tui-web-preferences config is a JavaScript expression; edit it to a literal mapping before using daemon port',
+          )
+        }
+        const next = editConfig.rawConfig === undefined ? {} : structuredClone(editConfig.rawConfig)
+        try {
+          const prior = analyzeHostPortStack(full.patches, full.rows)
+          policyAlreadyPresent = prior.kind === 'policy' && prior.policy === policy
+        } catch {
+          policyAlreadyPresent = false
+        }
+        next.port = policy
+        editCallbackCompleted = true
+        return next
+      })
+    } catch (error) {
+      if (error instanceof PortControlFailure) throw error
+      if (error instanceof HostPortConfigurationError) throw new PortControlFailure(error.message)
+      if (!editCallbackCompleted || policyAlreadyPresent) {
+        throw new PortControlFailure('the profile Host port policy could not be saved; fix the profile configuration and retry')
+      }
+      let outcome: ReturnType<typeof analyzeHostPortStack>
+      try {
+        outcome = readPersistentPolicy()
+      } catch {
+        throw new PortControlFailure(
+          'the configuration editor failed and its write outcome could not be confirmed; run daemon port to inspect it',
+          true,
+        )
+      }
+      if (outcome.kind === 'policy' && outcome.policy === policy) {
+        throw new PortControlFailure(
+          'the configuration editor failed after recording the requested policy; run daemon port to inspect it',
+          true,
+        )
+      }
+      throw new PortControlFailure('the profile Host port policy could not be saved; fix the profile configuration and retry')
+    }
+    let readback: ReturnType<typeof analyzeHostPortStack>
+    try {
+      readback = readPersistentPolicy()
+    } catch {
+      throw new PortControlFailure(
+        'the configuration write settled but the next Host start policy could not be confirmed; run daemon port to inspect it',
+        true,
+      )
+    }
+    if (readback.kind !== 'policy' || readback.policy !== policy) {
+      throw new PortControlFailure(
+        'the configuration write settled but the next Host start policy could not be confirmed; run daemon port to inspect it',
+        true,
+      )
+    }
+    return { code: 0, stdout: `port=${formatHostPortPolicy(readback.policy)}\n`, stderr: '' }
+  } catch (error) {
+    if (error instanceof PortControlFailure) return portControlResult(error)
+    if (error instanceof HostPortConfigurationError) return portControlResult(new PortControlFailure(error.message))
+    return portControlResult(new PortControlFailure(fallback))
+  }
+}
+
 /** Assemble ONE daemon management operation for this official Profile. No
  *  Client artifact is resolved, no Client is spawned and no TUI/Direct row is
  *  opened. */
@@ -994,12 +1241,28 @@ function applyManagement(
   profileContext: ProfileContextLike,
   appExit: (code: number) => void,
 ): void {
+  const control = startup.control
+  if (control.verb === 'port') {
+    const controller = new AbortController()
+    const intent = control
+    const runner = new DaemonControlRunner({
+      run: async () => await runDaemonPortControl(ctx, intent, profileContext),
+      appExit,
+      fallback: {
+        code: 4,
+        stdout: '',
+        stderr: 'dsh-pi-tui daemon: MANAGER_OR_OS_FAILURE: the profile Host port policy could not be processed\n',
+      },
+    })
+    mountManagementRunner(ctx, startup, runner, controller)
+    return
+  }
   const profile = managementProfile(profileContext)
   const controller = new AbortController()
   const runner = new DaemonControlRunner({
     run: async () => {
       const { runDaemonControl } = await import('./local-daemon-control.ts')
-      return await runDaemonControl(startup.control, profile, { signal: controller.signal })
+      return await runDaemonControl(control, profile, { signal: controller.signal })
     },
     appExit,
   })

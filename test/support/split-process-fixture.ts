@@ -123,13 +123,15 @@ export interface ProcessNativeWorkloadFacts {
 /** The exact official daemon verbs the native Process bridge may execute. */
 export type ProcessManagedDaemonVerb =
   | 'status' | 'install' | 'start' | 'restart' | 'stop' | 'uninstall'
-  | 'enable' | 'disable' | 'logs'
+  | 'enable' | 'disable' | 'logs' | 'port'
 
 export interface ProcessManagedDaemonOptions {
   /** Request the ONE explicit real-product nonzero result path. */
   expectExitFailure?: true
   /** Install a fresh launchd definition with the explicit startup opt-in. */
   autostart?: true
+  /** Only daemon port accepts a typed value; omitted queries the policy. */
+  port?: 'auto' | number
 }
 
 export type ProcessHostScenario =
@@ -667,7 +669,7 @@ export interface PublicScopeStateFacts {
   hosts: Array<{ pid: number; birth: string }>
 }
 
-export type IndependentDaemonVerb = 'status' | 'start' | 'stop' | 'restart' | 'logs' | 'uninstall'
+export type IndependentDaemonVerb = 'status' | 'start' | 'stop' | 'restart' | 'logs' | 'port' | 'uninstall'
 export type IndependentDaemonBackend = 'omitted' | 'wire-local'
 
 export interface IndependentDaemonOptions {
@@ -675,6 +677,8 @@ export interface IndependentDaemonOptions {
   backend?: IndependentDaemonBackend
   /** Only daemon logs accepts a per-source bound in 1..1000. */
   lines?: number
+  /** Only daemon port accepts a typed next-start policy; omitted queries it. */
+  port?: 'auto' | number
 }
 
 export interface IndependentDaemonScopeFacts {
@@ -2327,6 +2331,7 @@ class ProcessScene implements SplitProcessScene {
       verb,
       ...(options.expectExitFailure === undefined ? {} : { expectExitFailure: options.expectExitFailure }),
       ...(options.autostart === undefined ? {} : { autostart: options.autostart }),
+      ...(options.port === undefined ? {} : { port: options.port }),
     }, verb === 'install' || verb === 'start' || verb === 'restart' ? 420_000 : 240_000) as {
       exitCode: number
       stdout: string
@@ -3032,6 +3037,7 @@ class ProcessScene implements SplitProcessScene {
       label: `independent-${verb}`,
       ...(options.backend === undefined ? {} : { backend: options.backend }),
       ...(options.lines === undefined ? {} : { lines: options.lines }),
+      ...(options.port === undefined ? {} : { port: options.port }),
     }, 360_000) as IndependentDaemonResult
   }
 

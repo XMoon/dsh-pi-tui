@@ -662,6 +662,27 @@ test('registry token injection, wrong origin and a launch naming another instanc
   }
 })
 
+test('canonical loopback origin without a port accepts HTTP port 80 and its default-port connect URL', t => {
+  const value = fixture(t)
+  try {
+    const scope = scopeFor(value)
+    const record = recordFor(scope, { origin: 'http://127.0.0.1' })
+    const connectUrl = 'http://127.0.0.1:80/connect?token=fixture-token'
+    writeLocalRecord(scope, record)
+    writeLaunchMaterial(scope, record, { schema: 1, instanceId: record.instanceId, connectUrl })
+    assert.deepEqual(readLocalRecord(scope), record)
+    assert.equal(readLaunchMaterial(scope, record).connectUrl, connectUrl)
+    writeFileSync(join(scope.dir, 'instance.json'), `${JSON.stringify({ ...record, origin: 'http://127.0.0.1:80' })}\n`, { mode: 0o600 })
+    assert.throws(
+      () => readLocalRecord(scope),
+      (error: unknown) => error instanceof LocalScopeError && error.code === 'LOCAL_FILE_UNSAFE',
+      'the explicit default port is not the canonical stored origin',
+    )
+  } finally {
+    cleanup(value.root)
+  }
+})
+
 test('only the missing launch and changed launch instance are typed publication-change candidates', t => {
   const value = fixture(t)
   try {

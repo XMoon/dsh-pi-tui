@@ -2927,10 +2927,17 @@ function remoteProviderFactsOf(route: string, fallbackLabel: string, profile: un
 
 function canonicalAccountCallbackOrigin(origin: string | undefined): origin is string {
   if (origin === undefined) return false
+  if (origin === 'http://127.0.0.1') return true
   const match = /^http:\/\/127\.0\.0\.1:([1-9]\d{0,4})$/u.exec(origin)
   if (match === null) return false
   const port = Number(match[1])
   return port <= 65_535 && String(port) === match[1]
+}
+
+/** The official Account provider requires an explicit loopback callback port. */
+function accountCallbackListenerOrigin(origin: string | undefined): string | undefined {
+  if (!canonicalAccountCallbackOrigin(origin)) return undefined
+  return origin === 'http://127.0.0.1' ? 'http://127.0.0.1:80' : origin
 }
 
 /** The rc.2 `account/watch` frame envelope: every frame is
@@ -3301,14 +3308,14 @@ class RemoteAccountConfig implements AccountConfig {
 
   async startSignIn(client: AccountClientMetadata, lease: AccountObservationLease): Promise<AccountObservation> {
     const generation = this.assertObservation(lease, 'startSignIn')
-    const origin = this.trustedHostOrigin
-    if (!canonicalAccountCallbackOrigin(origin)) {
+    const callbackOrigin = accountCallbackListenerOrigin(this.trustedHostOrigin)
+    if (callbackOrigin === undefined) {
       throw new Error('the authenticated Host browser callback listener is unavailable')
     }
     const result = await this.callForObservation(
       'startSignIn',
       lease,
-      remote => remote.startSignIn({ ...client }, origin, 'web'),
+      remote => remote.startSignIn({ ...client }, callbackOrigin, 'web'),
     )
     if (!Object.is(generation, this.generation.getSnapshot())) {
       throw new SupersededReadError('remote account.startSignIn result belongs to a replaced Host generation')

@@ -33,7 +33,7 @@ const SUPPORT_DIR = fileURLToPath(new URL('.', import.meta.url))
 export const NATIVE_MANAGER_KINDS = Object.freeze(['systemd', 'launchd'])
 /** The exact public daemon verbs this bridge may execute. */
 export const MANAGED_DAEMON_VERBS = Object.freeze([
-  'status', 'install', 'start', 'restart', 'stop', 'uninstall', 'enable', 'disable', 'logs',
+  'status', 'install', 'start', 'restart', 'stop', 'uninstall', 'enable', 'disable', 'logs', 'port',
 ])
 /**
  * The fixed extra argv of a verb that needs one. `logs` is the one read-only
@@ -59,6 +59,7 @@ export const MANAGED_DAEMON_DEADLINES = Object.freeze({
   enable: 60_000,
   disable: 60_000,
   logs: 60_000,
+  port: 60_000,
 })
 /** The shared stdout/stderr byte cap of ONE daemon CLI child. */
 export const MANAGED_DAEMON_OUTPUT_LIMIT_BYTES = 32 * 1024
@@ -567,7 +568,7 @@ export function allowNativeMutation({ reservation, observation, verb, cliBusy = 
   const denied = reason => Object.freeze({ allowed: false, reason })
   const allowed = Object.freeze({ allowed: true, reason: null })
   if (cliBusy) return denied('NATIVE_CLI_BUSY')
-  if (action === 'status' || action === 'logs') return allowed
+  if (action === 'status' || action === 'logs' || action === 'port') return allowed
   if (observed.state === 'unverifiable') return denied('NATIVE_SERVICE_UNVERIFIABLE')
   if (observed.state === 'reserved-but-absent' || observed.state === 'removed') {
     return action === 'install' ? allowed : denied('NATIVE_SERVICE_NOT_INSTALLED')
@@ -1393,7 +1394,7 @@ export function combineNativeFailures(primary, cleanup) {
  * `--autostart` flag. Any other combination is refused before the spawn, so
  * this primitive never becomes an arbitrary argv channel.
  */
-export async function runFixedDaemonVerb({ installation, verb, autostart, abortSignal = null, hooks = {}, spawnImpl = spawn, timing } = {}) {
+export async function runFixedDaemonVerb({ installation, verb, autostart, port, abortSignal = null, hooks = {}, spawnImpl = spawn, timing } = {}) {
   const action = requireManagedDaemonVerb(verb)
   const source = requireObject(installation, 'installation', 'NATIVE_DAEMON_INSTALLATION_INVALID')
   if (!Array.isArray(source.dshInvocation) || source.dshInvocation.length < 2
@@ -1406,6 +1407,14 @@ export async function runFixedDaemonVerb({ installation, verb, autostart, abortS
   const platform = source.platform ?? process.platform
   if (autostart === true && (action !== 'install' || platform !== 'darwin')) {
     fail('NATIVE_DAEMON_AUTOSTART_INVALID', 'autostart is admitted only for the Darwin install verb')
+  }
+  if (port !== undefined) {
+    if (action !== 'port') {
+      fail('NATIVE_DAEMON_PORT_INVALID', 'a port value is admitted only for the daemon port verb')
+    }
+    if (port !== 'auto' && (!Number.isInteger(port) || port < 0 || port > 65535)) {
+      fail('NATIVE_DAEMON_PORT_INVALID', 'daemon port must be auto or an integer in 0..65535')
+    }
   }
   const profileDir = requireAbsolutePath(source.profileDir, 'installation.profileDir', 'NATIVE_DAEMON_INSTALLATION_INVALID')
   const env = buildNativeDaemonEnvironment({
@@ -1448,6 +1457,7 @@ export async function runFixedDaemonVerb({ installation, verb, autostart, abortS
   }
   const argv = [...source.dshInvocation.slice(1), '--profile', NATIVE_PROFILE, 'daemon', action,
     ...(MANAGED_DAEMON_FIXED_ARGS[action] ?? []),
+    ...(action === 'port' && port !== undefined ? [String(port)] : []),
     ...(autostart === true ? ['--autostart'] : [])]
   await hooks.onIssued?.({ verb: action, at: new Date().toISOString() })
 

@@ -21,7 +21,7 @@ import { pathToFileURL } from 'node:url'
 import type { Context } from '@deepseek-ai/cordis'
 import ConfigEditor from '@deepseek-ai/dsh-config-editor'
 import SettingsForms from '@deepseek-ai/dsh-settings'
-import { loadProfileDirectory, mountRootInclude } from '@deepseek-ai/dsh-app-boot'
+import { loadProfileDirectory, mountRootInclude, readProfilePatches } from '@deepseek-ai/dsh-app-boot'
 
 /** The fixture bundle name (never a production package). */
 export const WEB_PREFERENCES_BUNDLE = 'web-preferences-fixture-bundle'
@@ -34,6 +34,7 @@ const PROFILE_PATCH = 'cordis.patch.yml'
 export interface WebPreferencesSettingsPlane {
   readonly profileDir: string
   readonly patchPath: string
+  readonly rootConfigPath: string
 }
 
 /**
@@ -50,9 +51,11 @@ export function writeWebPreferencesProfile(
   root: string,
   resetUserDocument: boolean,
   disabledRow = false,
+  includeWebserver = false,
 ): WebPreferencesSettingsPlane {
   const profileDir = join(root, 'profile')
   const bundleDir = join(root, 'bundle')
+  const rootConfigPath = join(profileDir, 'cordis.yml')
   if (!existsSync(join(profileDir, 'package.json'))) {
     mkdirSync(join(profileDir, 'node_modules'), { recursive: true })
     mkdirSync(bundleDir, { recursive: true })
@@ -79,13 +82,24 @@ export function writeWebPreferencesProfile(
       `    - id: ${WEB_PREFERENCES_ROW_ID}`,
       `      name: ${JSON.stringify(rowModule)}`,
       ...(disabledRow ? ['      disabled: true'] : []),
+      ...(includeWebserver
+        ? [
+            '    - id: webserver',
+            '      name: "@deepseek-ai/dsh-host-webserver"',
+            '      disabled: true',
+            '      config:',
+            '        host: 127.0.0.1',
+            '        port: 0',
+          ]
+        : []),
       '',
     ].join('\n'))
     symlinkSync(bundleDir, join(profileDir, 'node_modules', WEB_PREFERENCES_BUNDLE), 'dir')
   }
   const patchPath = join(profileDir, PROFILE_PATCH)
   if (resetUserDocument || !existsSync(patchPath)) writeFileSync(patchPath, '[]\n')
-  return { profileDir, patchPath }
+  if (resetUserDocument || !existsSync(rootConfigPath)) writeFileSync(rootConfigPath, '[]\n')
+  return { profileDir, patchPath, rootConfigPath }
 }
 
 /**
@@ -96,28 +110,39 @@ export function writeWebPreferencesProfile(
 export async function mountWebPreferencesSettingsPlane(
   ctx: Context,
   root: string,
-  options: { readonly resetUserDocument?: boolean; readonly disabledRow?: boolean } = {},
+  options: {
+    readonly resetUserDocument?: boolean
+    readonly disabledRow?: boolean
+    readonly includeWebserver?: boolean
+    readonly overlayPaths?: readonly string[]
+  } = {},
 ): Promise<WebPreferencesSettingsPlane> {
-  const plane = writeWebPreferencesProfile(root, options.resetUserDocument === true, options.disabledRow === true)
+  const plane = writeWebPreferencesProfile(
+    root,
+    options.resetUserDocument === true,
+    options.disabledRow === true,
+    options.includeWebserver === true,
+  )
   const anchor = join(process.cwd(), 'package.json')
-  ctx.provide('profileContext', {
+  const profile = loadProfileDirectory('dsh', plane.profileDir, anchor)
+  const profileContext = {
     name: 'web-preferences-profile',
     dir: plane.profileDir,
     patchPath: plane.patchPath,
     installAnchor: anchor,
     cwd: root,
     home: root,
-    startedBundles: [],
-    overlayPaths: [],
+    startedBundles: profile.layers.map(layer => layer.packageName),
+    overlayPaths: options.overlayPaths ?? [],
     telemetryDisabledEnv: undefined,
-  } as never)
+  }
+  ctx.provide('profileContext', profileContext as never)
   await ctx.plugin(ConfigEditor)
   await ctx.plugin(SettingsForms)
-  const profile = loadProfileDirectory('dsh', plane.profileDir, anchor)
   await mountRootInclude(
     ctx,
-    plane.patchPath,
-    [...profile.layers.flatMap(layer => layer.patches), ...profile.patches],
+    plane.rootConfigPath,
+    readProfilePatches('dsh', profileContext, profile),
     pathToFileURL(anchor).href,
     'dsh',
   )

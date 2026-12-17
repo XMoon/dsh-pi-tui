@@ -256,12 +256,10 @@ function assertLoopbackOrigin(origin: string): void {
     || url.pathname !== '/'
     || url.search !== ''
     || url.hash !== ''
-    || url.port === ''
-    || Number(url.port) < 1
-    || Number(url.port) > 65535
+    || (url.port !== '' && (Number(url.port) < 1 || Number(url.port) > 65535))
     || url.origin !== origin
   ) {
-    throw new LocalScopeError('LOCAL_FILE_UNSAFE', `local discovery: origin must be one canonical http://127.0.0.1:<port>`)
+    throw new LocalScopeError('LOCAL_FILE_UNSAFE', 'local discovery: origin must be one canonical loopback http origin')
   }
 }
 

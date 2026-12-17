@@ -530,7 +530,7 @@ export function collectHostEntryStatus(
     getOrigin(): string
   } | undefined
   if (webServer?.host !== '127.0.0.1' || webServer.port === undefined || webServer.port < 1) {
-    throw new Error('local host entry: the Host webserver must bind 127.0.0.1 on an OS-assigned port')
+    throw new Error('local host entry: the Host webserver must bind 127.0.0.1 on a bound loopback HTTP port')
   }
   if (webServer.protocol === 'https:') {
     throw new Error('local host entry: B1 requires the plain loopback HTTP webserver')

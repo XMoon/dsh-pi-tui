@@ -7,13 +7,13 @@
  * runtime Web state: the live `enabled/disabled/changing/unavailable` authority
  * stays `PiTuiWebAccessHostService` (PR-B), and this preference never writes it.
  *
- * The `.volatile()` `autoStart` field is what the official Settings service
- * projects as the `pi-tui-web-preferences` form section, so `/settings` can
- * persist it through the ordinary revision-checked user patch and
- * `local-host-entry.ts` can read it back BEFORE the Host becomes Ready. The row
- * itself performs no work: it publishes no service, watches nothing, starts no
- * timer and — by contract — never enables or disables the Web frontend. The
- * only consumer is the Host cold-boot sequence.
+ * The `.volatile()` fields are what the official Settings service projects as
+ * the `pi-tui-web-preferences` form section, so `/settings` can persist them
+ * through the ordinary revision-checked user patch. `port` is the next-cold-
+ * start Host HTTP port policy (`auto`, OS-assigned `0`, or a strict port
+ * number); the Host entry resolves it before the official listener binds. The
+ * row itself performs no work: it publishes no service, watches nothing, starts
+ * no timer and never enables or disables the Web frontend.
  *
  * The row is deliberately NOT gated on `tuiStartup`: a Direct process loads the
  * same profile and must be able to edit the preference for the Split Host it
@@ -39,11 +39,14 @@ export const name = 'pi-tui-web-preferences'
 export interface Config {
   /** Enable the official Web frontend while a new Split Host boots. */
   autoStart: boolean
+  /** Next-cold-start Host HTTP port policy: preferred auto, OS-assigned 0, or a strict port. */
+  port: 'auto' | number
 }
 
 /** The Config schema the Loader resolves (default OFF, live form field). */
 export const Config: z<Config> = z.object({
   autoStart: z.boolean().default(false).volatile(),
+  port: z.union([z.const('auto'), z.natural().max(65535)]).default('auto').volatile(),
 }) as unknown as z<Config>
 
 /**
