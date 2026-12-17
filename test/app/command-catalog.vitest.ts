@@ -126,11 +126,6 @@ function stubRunner(
     get currentSessionId() { return state.agent?.session.id },
     ensureSession: async () => {},
     get selected() { return { current: undefined, assembled: undefined, saveSelection: async () => {} } },
-    defaultSelection: () => undefined,
-    defaultIntent: undefined,
-    setDefaultIntent: () => {},
-    defaultIntentRecord: undefined,
-    settleIntent: () => {},
     tuiSettings: options.busyEnter === undefined
       ? undefined
       : {
@@ -204,13 +199,8 @@ function stubRunner(
       return { ok: true, next: await steps.create() }
     },
     currentPreset: () => undefined,
-    pendingPreset: undefined,
     effectivePresetId: undefined,
-    awaitPendingDefaultWrite: async () => {},
-    trackDefaultWrite: () => {},
-    get defaultIntentOutcome() { return undefined },
     setModelSelectionPending: () => {},
-    reconcileDefaultIntent: () => {},
     sessionBlank: () => undefined,
     refreshStatus: () => {},
     displayPreset: () => displayPreset,

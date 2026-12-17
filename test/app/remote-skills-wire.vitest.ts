@@ -6,7 +6,7 @@
  *
  * ```text
  * real Host Workspace registry + official Skills registry
- *   -> PiTuiSkillsHostService.standing()/watchInvalidations()
+ *   -> PiTuiSkillsHostService.watchInvalidations()
  *   -> gateway wire (unary + stream, ONE package contribution)
  *   -> generated Client remote.piTuiSkills
  * ```
@@ -94,41 +94,6 @@ async function mountSkillsWire(life: TestLifecycle, presetId: string): Promise<S
     },
   }
 }
-
-test('a real Host Workspace standing read returns only human skill metadata with a complete observation', async (t) => {
-  const life = testLifecycle({ after: t.onTestFinished })
-  const wire = await mountSkillsWire(life, 'f6-wire-standing')
-  try {
-    const catalog = new RemoteSkillCatalog(wire.client.remote.skills, wire.client.remote.piTuiSkills, wire.client.connection.generation)
-    const read = await catalog.standing('f6-wire-standing', { kind: 'host-workspace', workspaceId: wire.workspaceId })
-    assert.equal(read.catalog.complete, true)
-    assert.deepEqual(wire.host.ctx.sessions.list(), [])
-    const value = read.catalog
-    const skill = value.skills.find(entry => entry.name === WIRE_SKILL)
-    assert.deepEqual(skill, {
-      name: WIRE_SKILL,
-      description: 'A real Host registry skill',
-      modelInvocable: true,
-    }, 'only name/description/whenToUse/modelInvocable cross the wire')
-    const serialized = JSON.stringify(value)
-    assert.equal(serialized.includes('# body that must never cross the wire'), false)
-    assert.equal(serialized.includes(wire.host.anchorDir), false, 'no Host path crosses the wire')
-  } finally {
-    await wire.dispose()
-  }
-})
-
-test('an unknown Host WorkspaceId is refused over the wire instead of returning an empty catalog', async (t) => {
-  const life = testLifecycle({ after: t.onTestFinished })
-  const wire = await mountSkillsWire(life, 'f6-wire-unknown')
-  try {
-    const catalog = new RemoteSkillCatalog(wire.client.remote.skills, wire.client.remote.piTuiSkills, wire.client.connection.generation)
-    await assert.rejects(catalog.standing(undefined, { kind: 'host-workspace', workspaceId: 'ws-does-not-exist' }), /workspace is unavailable/)
-
-  } finally {
-    await wire.dispose()
-  }
-})
 
 test('the Host startup invalidation frame and a Host skills/change both reach the Client stream', async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })

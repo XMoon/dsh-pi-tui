@@ -26,10 +26,8 @@ type SkillsCommandRunner = Pick<
   TuiCommandRunner,
   | 'applyFooterSettings'
   | 'captureLiveSessionScope'
-  | 'effectivePresetId'
   | 'extensions'
   | 'refreshSessionCatalog'
-  | 'refreshStandingCatalog'
   | 'requireLiveSessionScope'
   | 'signal'
   | 'tuiSettings'
@@ -94,11 +92,8 @@ export function registerReloadCommand(deps: SkillsCommandDeps): void {
       name: 'reload',
       description: 'Reload TUI settings and refresh the live command/skill catalog',
       handler: async () => {
-        // 1. Refresh the surface catalog through the coordinator: a LIVE agent
-        // refreshes its authoritative surface; the sessionless state refreshes
-        // the STANDING skill catalog of the effective preset (no Agent, no
-        // session — the standing scope replaces the composition probe, which
-        // emits durable events in this deployment, see docs/architecture/surfaces.md).
+        // 1. Refresh the live Session's catalog through the coordinator; the
+        // sessionless empty state has no catalog and only reapplies settings.
         // The handler awaits the attempt and reports the outcome (counts,
         // degradation notice, partial issues, supersession); provider or
         // composition failures never prevent the settings portion below.
@@ -120,16 +115,6 @@ export function registerReloadCommand(deps: SkillsCommandDeps): void {
             if (outcome.snapshot.issues.length > 0) {
               catalogText += ` \u00b7 partial: ${outcome.snapshot.issues.map(issue => issue.provider).join(', ')} unavailable`
             }
-          } else if (outcome.kind === 'failed') {
-            catalogText = `catalog refresh failed: ${outcome.error}`
-          } else {
-            catalogText = 'catalog refresh superseded'
-          }
-        } else {
-          const outcome = await runner.refreshStandingCatalog(runner.effectivePresetId, 'reload')
-          if (outcome.kind === 'applied') {
-            catalogText = `${outcome.snapshot.skills.length} human skills`
-            if (outcome.notice !== undefined) catalogText += ` \u00b7 ${outcome.notice}`
           } else if (outcome.kind === 'failed') {
             catalogText = `catalog refresh failed: ${outcome.error}`
           } else {
@@ -196,7 +181,12 @@ export function registerReloadCommand(deps: SkillsCommandDeps): void {
           runner.applyFooterSettings(doc)
           app.setFullscreen(doc.fullscreen === 'on')
         }
-        app.notify(`reloaded — ${catalogText} \u00b7 settings reapplied`, 'info')
+        app.notify(
+          catalogText === ''
+            ? 'reloaded \u00b7 settings reapplied'
+            : `reloaded — ${catalogText} \u00b7 settings reapplied`,
+          'info',
+        )
         return { kind: 'success' }
       },
     })

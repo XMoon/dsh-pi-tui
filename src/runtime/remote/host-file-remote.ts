@@ -8,13 +8,13 @@
  * Session/Agent lookup AND the bare-vs-explicit `@` route — a bare query
  * delegates the official `ctx.fileReferences` provider, an explicit path scope
  * runs the Host's own scoped discovery. The WORKSPACE scope maps to
- * `piTuiFileReferences/listWorkspace(workspaceId, query, signal)`: the Host
- * owns the official Workspace discovery for the confirmed, Host-issued
- * `workspaceId`. The Client sends only the exact Session identity OR the exact
- * Workspace identity, the official query form and its cancellation; it never
- * discovers a file itself (no cwd/home guess, no local file source, no stat
- * probes) and never re-ranks or re-slices what the Host returned. The Client's
- * `selectionRevision` is currentness bookkeeping and never reaches the wire.
+ * The Client now sends only a live Session identity; workspace-scoped
+ * discovery is closed on the Client (it answers `unavailable` without a
+ * dispatch) while the Host keeps the legacy `local/3` endpoint for old
+ * Clients. The Client never discovers a file itself (no cwd/home guess, no
+ * local file source, no stat probes) and never re-ranks or re-slices what the
+ * Host returned. The Client's `selectionRevision` is currentness bookkeeping
+ * and never reaches the wire.
  *
  * An UNSELECTED workspace scope (no `workspaceId`) answers `unavailable`
  * WITHOUT dispatching anything. Explicitly unsupported (requalified through
@@ -51,11 +51,6 @@ export interface RemotePiTuiFileReferenceRemotes {
     query: string,
     signal?: AbortSignal,
   ): Promise<RemoteReadResult<HostFileListResult>>
-  listWorkspace(
-    workspaceId: string,
-    query: string,
-    signal?: AbortSignal,
-  ): Promise<RemoteReadResult<HostFileListResult>>
 }
 
 /** The Remote Host-file port: the private discovery only. */
@@ -79,13 +74,9 @@ export class RemoteHostFilePort implements HostFilePort {
     const signal = options?.signal
     signal?.throwIfAborted()
     if (scope.kind === 'workspace') {
-      if (scope.workspaceId === undefined) {
-        // No Host Workspace has been selected: ZERO dispatch, never a Client
-        // fs scan and never a fake empty success.
-        return { kind: 'unavailable', reason: 'Choose a Host workspace first' }
-      }
-      const workspaceId = scope.workspaceId
-      return await this.settle(captured => this.fileReferences.listWorkspace(workspaceId, query, captured), signal)
+      // The sessionless workspace scope is retired: ZERO dispatch, never a
+      // Client fs scan and never a fake empty success.
+      return { kind: 'unavailable', reason: 'Host file discovery requires a live Session' }
     }
     return await this.settle(captured => this.fileReferences.list(scope.sessionId, query, captured), signal)
   }

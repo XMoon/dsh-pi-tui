@@ -94,7 +94,6 @@ function roster(overrides: Partial<PresetPickerRoster> = {}): PresetPickerRoster
   return {
     roster: dto,
     currentId: undefined,
-    pendingId: undefined,
     defaultId: dto.defaultId,
     canSetDefault: true,
     ...overrides,
@@ -102,7 +101,6 @@ function roster(overrides: Partial<PresetPickerRoster> = {}): PresetPickerRoster
 }
 
 interface HarnessOptions {
-  sessionless?: boolean
   /** The roster delivered right after mount (omit for the loading state). */
   hydrate?: PresetPickerRoster | false
   canSetDefault?: boolean
@@ -140,7 +138,6 @@ async function openPanel(options: HarnessOptions = {}): Promise<Harness> {
   let current = true
   const diag = createDiag({ filePath: undefined, stderrLevel: 'off' })
   const request: PresetPickerRequest = {
-    subject: { sessionless: options.sessionless ?? true },
     apply: async (id) => {
       applied.push(id)
       return options.apply === undefined ? { kind: 'switched', preset: id } : options.apply(id)
@@ -207,7 +204,7 @@ test('the panel mounts in Loading immediately: no write action, search editable'
   assert.ok(view.includes('Agent presets'), `the Catalog identity must paint:\n${view}`)
   assert.ok(view.includes('Loading agent presets…'), `the loading state must paint:\n${view}`)
   assert.ok(view.includes('Close [Esc]'), `only Close is offered while loading:\n${view}`)
-  assert.ok(!view.includes('Use next'), `no write action may be offered while loading:\n${view}`)
+  assert.ok(!view.includes('Use session'), `no write action may be offered while loading:\n${view}`)
   assert.ok(!view.includes('Set default'), `no write action may be offered while loading:\n${view}`)
   // The search box stays editable while the read runs.
   h.vt.sendInput('rev')
@@ -226,7 +223,7 @@ test('a failed read paints the exact error in the panel and Retry re-enters load
   assert.ok(view.includes('Preset catalog unavailable'), `the failure must name itself:\n${view}`)
   assert.ok(flat.includes('connection refused: roster unavailable'), `the real read reason must be visible:\n${view}`)
   assert.ok(view.includes('Retry'), `a failed read offers Retry:\n${view}`)
-  assert.ok(!view.includes('Use next') && !view.includes('Set default'), 'writes are refused after a failed read')
+  assert.ok(!view.includes('Use session') && !view.includes('Set default'), 'writes are refused after a failed read')
   // Tab reaches the footer and Enter runs the focused Retry (the loading frame
   // is committed before the request callback runs).
   h.vt.sendInput(TAB)
@@ -316,22 +313,8 @@ test('a long preset id stays COMPLETE on Details (no terminal hard cut)', async 
 
 /* ------------------------------------------------------- status chips */
 
-test('the sessionless Catalogue never fabricates Current and marks real Next/Default', async () => {
-  const h = await openPanel({
-    hydrate: roster({ defaultId: 'standard', pendingId: 'ptc' }),
-    sessionless: true,
-  })
-  const view = viewOf(h.vt)
-  assert.ok(!view.includes('[current]'), `no Current without a Session:\n${view}`)
-  assert.ok(view.includes('[next session]'), `the pending preset carries Next session:\n${view}`)
-  assert.ok(view.includes('[default]'), `the default carries Default:\n${view}`)
-  const nextRow = rowOf(h.vt, '[next session]')
-  assert.ok((linesOf(h.vt)[nextRow] ?? '').includes('PTC mode'), 'the Next chip rides the pending preset')
-  h.app.stop()
-})
-
 test('the browse target carries Draft only when it is not a committed relationship', async () => {
-  const h = await openPanel({ hydrate: roster({ defaultId: 'standard' }), sessionless: false })
+  const h = await openPanel({ hydrate: roster({ defaultId: 'standard' }) })
   h.vt.sendInput(DOWN)
   h.vt.sendInput(DOWN)
   await h.vt.waitForRender()
@@ -352,7 +335,7 @@ test('Enter opens Details and writes nothing; Esc returns to the same query and 
   await h.vt.waitForRender()
   const view = viewOf(h.vt)
   assert.ok(view.includes('Preset details · My reviewer'), `Enter opens the highlighted Details:\n${view}`)
-  assert.ok(view.includes('Use next') && view.includes('Set default') && view.includes('Back [Esc]'),
+  assert.ok(view.includes('Use session') && view.includes('Set default') && view.includes('Back [Esc]'),
     `Details carries the shared writer bar and Back:\n${view}`)
   assert.ok(view.includes('Enter actions'), `the reader focus advertises the two-step Enter:\n${view}`)
   assert.deepEqual(h.applied, [])
@@ -375,7 +358,7 @@ test('Details is ONE scrolled reader: the complete description and shipped guide
   assert.ok(first.includes('Name') && first.includes('Standard mode'), `identity must lead Details:\n${first}`)
   assert.ok(first.includes('ID') && first.includes('standard'), first)
   assert.ok(first.includes('Built-in'), first)
-  assert.ok(first.includes('Use: next session only'), `the sessionless scope fact must paint:\n${first}`)
+  assert.ok(first.includes('Use: current blank session'), `the sessionless scope fact must paint:\n${first}`)
   assert.ok(first.includes('Scope'), first)
   assert.ok(first.includes('Description'), first)
   assert.ok(first.includes('Work with code, files, and information'), `the description must lead the reader:\n${first}`)
@@ -405,7 +388,7 @@ test('a broken preset is readable on Details but never writable', async () => {
   const details = viewOf(h.vt)
   assert.ok(details.includes('Failed to load'), `Details names the failure:\n${details}`)
   assert.ok(details.includes('bad tools declaration'), `the complete reason must be readable:\n${details}`)
-  assert.ok(details.includes('Use next') && details.includes('Set default'),
+  assert.ok(details.includes('Use session') && details.includes('Set default'),
     `Details still paints the shared actions as disabled:\n${details}`)
   assert.ok(details.includes('Preset failed to load'), `the disabled reason is readable on Details:\n${details}`)
   h.vt.sendInput(ESC)
@@ -476,8 +459,8 @@ test('a stale panel refuses input when its captured subject moved', async () => 
 
 test('a roster refresh revokes a pending pointer gesture and keeps the selection target', async () => {
   const h = await openPanel({ fullscreen: true, hydrate: roster({ defaultId: 'standard' }) })
-  const useRow = rowOf(h.vt, 'Use next')
-  const useCol = cellIndexOf(h.vt, useRow, 'Use next') + 2
+  const useRow = rowOf(h.vt, 'Use session')
+  const useCol = cellIndexOf(h.vt, useRow, 'Use session') + 2
   sgrPress(h.vt, useCol, useRow)
   h.hydrate(roster({ defaultId: 'ptc' }))
   await h.vt.waitForRender()
@@ -488,8 +471,8 @@ test('a roster refresh revokes a pending pointer gesture and keeps the selection
 
 test('a keyboard selection change revokes the held pointer action', async () => {
   const h = await openPanel({ fullscreen: true })
-  const row = rowOf(h.vt, 'Use next')
-  const col = cellIndexOf(h.vt, row, 'Use next') + 2
+  const row = rowOf(h.vt, 'Use session')
+  const col = cellIndexOf(h.vt, row, 'Use session') + 2
   sgrPress(h.vt, col, row)
   h.vt.sendInput(DOWN)
   await h.vt.waitForRender()
@@ -513,7 +496,7 @@ test('a disabled action paints no pointer target and writes nothing', async () =
 /* --------------------------------------------------------------- budget */
 
 test('every painted row fits the frozen 44-column frame and the bar is last', async () => {
-  const h = await openPanel({ width: 44, rows: 20, hydrate: roster({ currentId: 'standard', defaultId: 'standard', pendingId: 'ptc' }) })
+  const h = await openPanel({ width: 44, rows: 20, hydrate: roster({ currentId: 'standard', defaultId: 'standard' }) })
   for (const line of linesOf(h.vt)) {
     assert.ok(visibleWidth(line) <= 44, `no painted row may exceed the terminal width:\n${line}`)
   }
@@ -538,7 +521,6 @@ test('short grants keep the real Close [Esc] and the Details Back [Esc]', async 
 
 test('state chips keep textMuted ink on the SELECTED and the UNSELECTED row', async () => {
   const h = await openPanel({
-    sessionless: false,
     hydrate: roster({ currentId: 'standard', defaultId: 'standard' }),
   })
   const selectedRow = rowOf(h.vt, '[current]')
@@ -566,7 +548,6 @@ test('the chips stay WHOLE and in-budget across the supported widths', async () 
     const h = await openPanel({
       width,
       rows: 20,
-      sessionless: false,
       hydrate: roster({
         roster: {
           presets: [{ id: 'standard' }, { id: 'ptc' }, { id: longId }],
@@ -601,7 +582,6 @@ test('a wide → narrow resize re-wraps the chips whole and the narrow row stays
     width: 120,
     rows: 20,
     fullscreen: true,
-    sessionless: false,
     hydrate: roster({
       roster: {
         presets: [{ id: 'standard' }, { id: longId }],
@@ -643,8 +623,7 @@ test('the preset slot supersedes identity-safely: an old closer never retires a 
   const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} })
   app.start()
   startedApps.add(app)
-  const makeRequest = (pending: string | undefined) => ({
-    subject: { sessionless: true },
+  const makeRequest = () => ({
     apply: async () => ({ kind: 'superseded' as const }),
     setDefault: async () => ({ kind: 'superseded' as const }),
     retry: () => {},
@@ -652,10 +631,9 @@ test('the preset slot supersedes identity-safely: an old closer never retires a 
     runOwned: <T>(label: string, task: () => T | Promise<T>, owned: Omit<OwnedTaskOptions<T>, 'diag' | 'sessionId'>) => {
       runOwned(label, task, { ...owned, diag: createDiag({ filePath: undefined, stderrLevel: 'off' }) })
     },
-    ...(pending === undefined ? {} : { pendingId: pending }),
   })
-  const requestA = makeRequest(undefined)
-  const requestB = makeRequest(undefined)
+  const requestA = makeRequest()
+  const requestB = makeRequest()
   const panelA = new PresetPickerPanel({ request: requestA, requestRender: () => app.requestRender(), close: () => closerA() })
   let closerA: () => void = () => {}
   closerA = app.openPresetPicker(panelA)
@@ -695,7 +673,6 @@ test('the preset slot is independent from the model slot (one logical overlay ea
   let closer: () => void = () => {}
   const panel = new PresetPickerPanel({
     request: {
-      subject: { sessionless: true },
       apply: async () => ({ kind: 'superseded' as const }),
       setDefault: async () => ({ kind: 'superseded' as const }),
       retry: () => {},
@@ -788,7 +765,6 @@ test('the Details Back pointer span is the button: the inert last-row cells do n
 
 test('every render fits its granted row budget (Catalog and Details, 1..8 rows)', async () => {
   const request: PresetPickerRequest = {
-    subject: { sessionless: true },
     apply: async () => ({ kind: 'superseded' }),
     setDefault: async () => ({ kind: 'superseded' }),
     retry: () => {},
@@ -817,8 +793,8 @@ test('every render fits its granted row budget (Catalog and Details, 1..8 rows)'
 
 test('a wheel anywhere on the Catalog revokes an outstanding footer press', async () => {
   const h = await openPanel({ fullscreen: true, hydrate: roster({ defaultId: 'standard' }) })
-  const useRow = rowOf(h.vt, 'Use next')
-  const useCol = cellIndexOf(h.vt, useRow, 'Use next') + 2
+  const useRow = rowOf(h.vt, 'Use session')
+  const useCol = cellIndexOf(h.vt, useRow, 'Use session') + 2
   sgrPress(h.vt, useCol, useRow)
   // The wheel lands on the group header row (neither an item nor the footer).
   const headerRow = rowOf(h.vt, 'Built-in · 4')
@@ -1067,14 +1043,14 @@ test('Details Tab/Shift+Tab walks reader → Use → Set default and keeps the r
   assert.ok(viewOf(h.vt).includes('How to use'), `the reader is at its tail first:\n${viewOf(h.vt)}`)
   h.vt.sendInput(TAB)
   await h.vt.waitForRender()
-  assert.ok(viewOf(h.vt).includes('Use next [Enter]'), `Tab reaches Use:\n${viewOf(h.vt)}`)
+  assert.ok(viewOf(h.vt).includes('Use session [Enter]'), `Tab reaches Use:\n${viewOf(h.vt)}`)
   assert.ok(viewOf(h.vt).includes('How to use'), 'Tab never resets/reflows the reader position')
   h.vt.sendInput(TAB)
   await h.vt.waitForRender()
   assert.ok(viewOf(h.vt).includes('Set default [Enter]'), `the next Tab reaches Default:\n${viewOf(h.vt)}`)
   h.vt.sendInput(SHIFT_TAB)
   await h.vt.waitForRender()
-  assert.ok(viewOf(h.vt).includes('Use next [Enter]'), `Shift+Tab reverses the ring:\n${viewOf(h.vt)}`)
+  assert.ok(viewOf(h.vt).includes('Use session [Enter]'), `Shift+Tab reverses the ring:\n${viewOf(h.vt)}`)
   h.vt.sendInput(SHIFT_TAB)
   await h.vt.waitForRender()
   assert.ok(viewOf(h.vt).includes('Enter actions'), `Shift+Tab returns to the reader:\n${viewOf(h.vt)}`)
@@ -1113,8 +1089,8 @@ test('Details pointer Use/Default use the ONE painted span and reject a crossed 
   h.vt.sendInput(ENTER)
   await h.vt.waitForRender()
   // Crossed press/release: no write.
-  const useRow = rowOf(h.vt, 'Use next')
-  const useCol = cellIndexOf(h.vt, useRow, 'Use next') + 2
+  const useRow = rowOf(h.vt, 'Use session')
+  const useCol = cellIndexOf(h.vt, useRow, 'Use session') + 2
   const defCol = cellIndexOf(h.vt, useRow, 'Set default') + 2
   sgrPress(h.vt, useCol, useRow)
   sgrRelease(h.vt, defCol, useRow)
@@ -1122,7 +1098,7 @@ test('Details pointer Use/Default use the ONE painted span and reject a crossed 
   assert.deepEqual(h.applied, [])
   assert.deepEqual(h.defaults, [])
   // Positive pointer Use.
-  clickVisibleText(h, 'Use next')
+  clickVisibleText(h, 'Use session')
   await h.vt.waitForRender()
   assert.deepEqual(h.applied, ['minimal'], 'the complete painted Use span writes once')
   h.app.dispose()
@@ -1222,7 +1198,7 @@ test('mixed keyboard/pointer ownership: a list click returns to browsing and nev
   const h = await openPanel({ fullscreen: true, hydrate: roster({ defaultId: 'standard' }) })
   h.vt.sendInput(TAB)
   await h.vt.waitForRender()
-  assert.ok(viewOf(h.vt).includes('Use next [Enter]'), viewOf(h.vt))
+  assert.ok(viewOf(h.vt).includes('Use session [Enter]'), viewOf(h.vt))
   const reviewerRow = rowOf(h.vt, 'My reviewer')
   const reviewerCol = cellIndexOf(h.vt, reviewerRow, 'My reviewer') + 2
   sgrPress(h.vt, reviewerCol, reviewerRow)
@@ -1269,7 +1245,7 @@ test('typing from an action focus exits to the search; the inert Details hint is
   const h = await openPanel({ hydrate: roster({ defaultId: 'standard' }) })
   h.vt.sendInput(TAB)
   await h.vt.waitForRender()
-  assert.ok(viewOf(h.vt).includes('Use next [Enter]'), viewOf(h.vt))
+  assert.ok(viewOf(h.vt).includes('Use session [Enter]'), viewOf(h.vt))
   h.vt.sendInput('ptc')
   await h.vt.waitForRender()
   assert.ok(viewOf(h.vt).includes('PTC mode (ptc)') || viewOf(h.vt).includes('1/1'),
@@ -1301,7 +1277,7 @@ test('Details reader wheel/Tab keep their own contexts and Back preserves the Ca
   await h.vt.waitForRender()
   h.vt.sendInput(TAB)
   await h.vt.waitForRender()
-  assert.ok(viewOf(h.vt).includes('Use next [Enter]'), `Tab reaches Use after a wheel:\n${viewOf(h.vt)}`)
+  assert.ok(viewOf(h.vt).includes('Use session [Enter]'), `Tab reaches Use after a wheel:\n${viewOf(h.vt)}`)
   h.vt.sendInput(TAB)
   await h.vt.waitForRender()
   h.vt.sendInput(ENTER)

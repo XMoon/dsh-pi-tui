@@ -119,7 +119,6 @@ function hostFilePort(
   return new RemoteHostFilePort(
     {
       list: async (sessionId, query, signal) => ({ ok: true, value: await runtime.list(sessionId, query, signal ?? new AbortController().signal) }),
-      listWorkspace: async (workspaceId, query, signal) => ({ ok: true, value: await runtime.listWorkspace(workspaceId, query, signal ?? new AbortController().signal) }),
     },
     { getSnapshot: () => generation, subscribe: () => () => {} },
   )
@@ -180,124 +179,18 @@ test('resolveFdPath finds an executable fd on PATH and returns null otherwise', 
   }
 })
 
-test('the workspace scope runs the OFFICIAL search: bare fuzzy, directory scope and the official exclusions', async (t) => {
-  const life = testLifecycle({ after: t.onTestFinished })
-  const root = fixtureWorkspace(life)
-  const port = fallbackPort(root)
-  const file = okItems(await port.listReferences(workspaceScope(), 'file'))
-  assert.ok(file.some(item => item.path === 'file-one.txt' && item.kind === 'file'),
-    `file-one missing:\n${JSON.stringify(file)}`)
-  assert.ok(file.some(item => item.path === 'file-two.ts' && item.kind === 'file'),
-    `file-two missing:\n${JSON.stringify(file)}`)
-  const nested = okItems(await port.listReferences(workspaceScope(), 'deep'))
-  assert.ok(nested.some(item => item.path === 'src/deep-nested.ts' && item.kind === 'file'),
-    `nested file missing:\n${JSON.stringify(nested)}`)
-  const dirs = okItems(await port.listReferences(workspaceScope(), 'src'))
-  assert.ok(dirs.some(item => item.path === 'src' && item.kind === 'directory'),
-    `directory item missing:\n${JSON.stringify(dirs)}`)
-  // A query into a nonexistent directory is an AUTHORITATIVE empty ok,
-  // never an unavailable capability.
-  assert.deepEqual(await port.listReferences(workspaceScope(), 'no-such-dir-zzz/'),
-    { kind: 'ok', items: [] })
-  // The official default exclusions apply: `.git` content never appears.
-  const ignored = okItems(await port.listReferences(workspaceScope(), 'config'))
-  assert.ok(!ignored.some(item => item.path.startsWith('.git/')),
-    `the official excluded directories stay out: ${JSON.stringify(ignored)}`)
-})
-
-test('an UNSELECTED workspace scope answers unavailable without any Host read', async () => {
-  let registryReads = 0
-  const ctx = {
-    get(name: string) {
-      if (name !== 'workspaceRegistry') return undefined
-      registryReads += 1
-      return { create: async () => { throw new Error('never') }, list: () => [], get: () => undefined }
-    },
-  }
-  const port = hostFilePort(() => undefined, null, ctx)
-  const result = await port.listReferences({ kind: 'workspace', selectionRevision: 1 }, 'file')
-  assert.equal(result.kind, 'unavailable')
-  assert.match(result.kind === 'unavailable' ? result.reason : '', /Choose a Host workspace first/u)
-  assert.equal(registryReads, 0, 'an unselected scope never touches the registry')
-
-  const missing = await port.listReferences({ kind: 'workspace', workspaceId: 'not-registered', selectionRevision: 2 }, 'file')
-  assert.equal(missing.kind, 'unavailable')
-  assert.equal(registryReads, 1)
-})
-
-test('an EXPLICIT workspace path scope enumerates the Host scope the user typed, bare fuzzy still bounds to the root', async (t) => {
-  const life = testLifecycle({ after: t.onTestFinished })
-  const { parent, root } = nestedWorkspace(life)
-  const port = fallbackPort(root)
-  // BARE fuzzy keeps the official index: a file OUTSIDE the registered root is
-  // never auto-discovered by a bare query (the official WorkspaceFileSearch
-  // only walks the root).
-  assert.deepEqual(await port.listReferences(workspaceScope(), 'foo'),
-    { kind: 'ok', items: [] }, 'bare fuzzy never scans outside the registered root')
-  // An explicit parent scope enumerates the outside directory and keeps the
-  // `../` prefix the user typed (Host cwd = the registry root).
-  assert.deepEqual(await port.listReferences(workspaceScope(), '../shared/'),
-    { kind: 'ok', items: [{ path: '../shared/foo.txt', kind: 'file' }] })
-  // An explicit ABSOLUTE Host scope enumerates outside with its absolute path.
-  assert.deepEqual(await port.listReferences(workspaceScope(), `${parent}/shared/`),
-    { kind: 'ok', items: [{ path: `${parent}/shared/foo.txt`, kind: 'file' }] })
-  // The home shorthand returns ABSOLUTE Host paths (never a literal `~/...`).
-  const home = await port.listReferences(workspaceScope(), '~/')
-  assert.equal(home.kind, 'ok')
-  if (home.kind === 'ok') {
-    assert.ok(home.items.length > 0, 'the Host HOME directory lists')
-    for (const item of home.items) {
-      assert.ok(isAbsolute(item.path) && !item.path.startsWith('~'),
-        `every home-shorthand candidate is an ABSOLUTE Host path: ${item.path}`)
-      assert.ok(item.path.startsWith(homedir()), `the Host HOME scope drives discovery: ${item.path}`)
-    }
-  }
-})
-
-test('an explicit workspace scope reaches officially-excluded and symlinked directories', async (t) => {
-  const life = testLifecycle({ after: t.onTestFinished })
-  const root = life.tempDir('dsh-hostfile-ws-excluded-')
-  mkdirSync(join(root, '.git'))
-  writeFileSync(join(root, '.git', 'config'), 'x')
-  const target = life.tempDir('dsh-hostfile-ws-target-')
-  writeFileSync(join(target, 'inside.ts'), 'x')
-  symlinkSync(target, join(root, 'shared-link'))
-  const port = fallbackPort(root)
-  // An explicitly named officially-excluded directory is searchable when typed.
-  assert.deepEqual(okItems(await port.listReferences(workspaceScope(), './.git/')),
-    [{ path: './.git/config', kind: 'file' }])
-  // An explicitly named symlink scope: searchable, never recursively descended.
-  assert.deepEqual(okItems(await port.listReferences(workspaceScope(), 'shared-link/')),
-    [{ path: 'shared-link/inside.ts', kind: 'file' }])
-})
-
-test('explicit workspace candidates are bare path/kind DTOs, keep the typed prefix and literal mentions', async (t) => {
-  const life = testLifecycle({ after: t.onTestFinished })
-  const root = fixtureWorkspace(life)
-  const port = fallbackPort(root)
-  const result = okItems(await port.listReferences(workspaceScope(), 'src/'))
-  const [item] = result
-  assert.ok(item !== undefined)
-  assert.deepEqual(Object.keys(item).sort(), ['kind', 'path'])
-  assert.deepEqual(result, [{ path: 'src/deep-nested.ts', kind: 'file' }])
-  // A quote/mention typed in the prompt stays literal on the workspace scope.
-  assert.equal(
-    await port.canonicalizeMentions(workspaceScope(), 'see @src/deep-nested.ts and "../shared/foo"'),
-    'see @src/deep-nested.ts and "../shared/foo"',
+test('a workspace scope is unavailable on the Client with ZERO Host dispatch', async () => {
+  let dispatch = 0
+  const port = new RemoteHostFilePort(
+    { list: async () => { dispatch += 1; return { ok: true, value: { kind: 'ok', items: [] } } } },
+    { getSnapshot: () => ({ id: 1 }), subscribe: () => () => {} },
   )
-})
-
-test('the workspace scope returns RAW paths — quoting is the official grammar, ranking is the Host authority\'s', async (t) => {
-  const life = testLifecycle({ after: t.onTestFinished })
-  const root = fixtureWorkspace(life)
-  const port = fallbackPort(root)
-  // The Host authority owns ranking/quoting: the adapter returns the official
-  // `FileReferenceCandidate` values (no `@`, no quotes, no trailing slash).
-  const result = okItems(await port.listReferences(workspaceScope(), 'my file'))
-  assert.ok(result.some(item => item.path === 'my file.txt' && item.kind === 'file'),
-    `the spaced path flows through raw:\n${JSON.stringify(result)}`)
-  assert.ok(result.every(item => !item.path.startsWith('@') && !item.path.includes('"') && !item.path.endsWith('/')),
-    `paths must be bare:\n${JSON.stringify(result.map(item => item.path))}`)
+  for (const scope of [{ kind: 'workspace', selectionRevision: 0 } as const, workspaceScope()]) {
+    const result = await port.listReferences(scope, 'src/')
+    assert.equal(result.kind, 'unavailable')
+    assert.match(result.kind === 'unavailable' ? result.reason : '', /requires a live Session/u)
+  }
+  assert.equal(dispatch, 0, 'sessionless workspace discovery never reaches the Host')
 })
 
 test('a cancelled discovery rejects even with an UNRESOLVABLE scope (cancellation outranks unavailable)', async (t) => {
@@ -694,39 +587,7 @@ test('the provider-level Session @ path never falls back to the Client filesyste
       `the Client witness fires on the Client chain: ${JSON.stringify(clientCalls)}`)
     assert.ok(clientCalls.some(entry => entry.startsWith('list:')),
       `the Client witness observes the fallback listing too: ${JSON.stringify(clientCalls)}`)
-    // The WORKSPACE scope uses the OFFICIAL search, so it does not touch the
-    // Direct scanner at all (the scope no longer has a legacy scan path).
-    const workspacePort = hostFilePort(() => undefined, finder, workspaceContext(root))
-    const workspace = await workspacePort.listReferences(workspaceScope(), 'file')
-    assert.ok(workspace.kind === 'ok' && workspace.items.length > 0, 'the workspace scope answers from the official search')
-    assert.deepEqual(directCalls, [], 'the official workspace scope never enters the Direct scanner')
   } finally {
     restore()
   }
-})
-
-test('a Workspace replaced or removed during the Host official scan retires the stale candidates', async (t) => {
-  const life = testLifecycle({ after: t.onTestFinished })
-  const root = fixtureWorkspace(life)
-  const replacedRoot = life.tempDir('dsh-hostfile-replaced-')
-  writeFileSync(join(replacedRoot, 'replaced.ts'), 'x')
-
-  // The registry's SECOND read (the post-scan re-check) answers the
-  // replacement root: the first scan's candidates belong to the old tree.
-  const replaced = fallbackPort(root, { workspaceAfterFirst: { path: replacedRoot } })
-  const result = await replaced.listReferences(workspaceScope(), 'file')
-  assert.equal(result.kind, 'unavailable')
-  assert.match(result.kind === 'unavailable' ? result.reason : '', /changed during discovery/u,
-    `the replaced root must not present the old scan: ${JSON.stringify(result)}`)
-
-  // A REMOVED registration during the scan is the same fence: no stale ok.
-  const removed = fallbackPort(root, { workspaceAfterFirst: undefined })
-  const gone = await removed.listReferences(workspaceScope(), 'file')
-  assert.equal(gone.kind, 'unavailable')
-  assert.match(gone.kind === 'unavailable' ? gone.reason : '', /changed during discovery/u)
-
-  // POSITIVE CONTROL: an unchanged registry still answers from the scan.
-  const stable = fallbackPort(root)
-  const ok = await stable.listReferences(workspaceScope(), 'file')
-  assert.ok(ok.kind === 'ok' && ok.items.length > 0, 'the unchanged registry keeps its answer')
 })

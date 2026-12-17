@@ -155,7 +155,6 @@ export class TspModelPicker {
     const projection = projectModelDirectory(
       directory.directory,
       directory.current,
-      panel.request.subject.sessionless,
     )
     panel.directory = directory
     panel.rows = projection.models
@@ -163,7 +162,7 @@ export class TspModelPicker {
     panel.efforts = seedDrafts(projection.models, panel.efforts)
     if (panel.selected === undefined) {
       const configured = panel.rows.find(
-        (row) => (panel.request.subject.sessionless ? row.isDefault : row.isCurrent),
+        (row) => row.isCurrent,
       )
       panel.selected = configured === undefined ? undefined : modelRowId(configured)
     }

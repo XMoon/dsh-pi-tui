@@ -311,7 +311,7 @@ export class PresetPickerPanel implements Component, RowBudgetAware, Focusable {
     this.picker.setNoMatchText(rows.length === 0 ? '  No agent presets configured.' : '  No matching presets')
     // Seed the browse target from the REAL committed facts, then the first
     // roster row — never a fabricated "selected" flag.
-    const seed = this.selectedId ?? input.currentId ?? input.pendingId ?? input.defaultId ?? rows[0]?.id
+    const seed = this.selectedId ?? input.currentId ?? input.defaultId ?? rows[0]?.id
     this.selectedId = seed
     this.picker.setItems(this.buildItems())
     if (seed !== undefined) this.picker.setSelectedValue(seed)
@@ -367,14 +367,9 @@ export class PresetPickerPanel implements Component, RowBudgetAware, Focusable {
     return [...rows.filter(row => row.builtIn), ...rows.filter(row => !row.builtIn)]
   }
 
-  /** The live Session's preset: `Current` is never fabricated without one. */
+  /** The live Session's preset. */
   private currentId(): string | undefined {
-    return this.deps.request.subject.sessionless ? undefined : this.roster?.currentId
-  }
-
-  /** The run-local pending preset: a live panel never invents `Next session`. */
-  private pendingId(): string | undefined {
-    return this.deps.request.subject.sessionless ? this.roster?.pendingId : undefined
+    return this.roster?.currentId
   }
 
   private defaultId(): string | undefined {
@@ -382,7 +377,7 @@ export class PresetPickerPanel implements Component, RowBudgetAware, Focusable {
   }
 
   private committed(id: string): boolean {
-    return id === this.currentId() || id === this.pendingId() || id === this.defaultId()
+    return id === this.currentId() || id === this.defaultId()
   }
 
   /** One row's short factual detail, painted under the SELECTED row only. */
@@ -401,7 +396,6 @@ export class PresetPickerPanel implements Component, RowBudgetAware, Focusable {
   private badgePartsOf(row: PresetRowView): SearchablePickerBadgePart[] | undefined {
     const parts: SearchablePickerBadgePart[] = []
     if (row.id === this.currentId()) parts.push({ kind: 'chip', text: color.textMuted('[current]') })
-    if (row.id === this.pendingId()) parts.push({ kind: 'chip', text: color.textMuted('[next session]') })
     if (row.id === this.defaultId()) parts.push({ kind: 'chip', text: color.textMuted('[default]') })
     if (row.id === this.selectedId && !this.committed(row.id)) parts.push({ kind: 'chip', text: color.textMuted('[draft]') })
     if (row.broken !== undefined) parts.push({ kind: 'chip', text: color.warning('[unavailable]') })
@@ -530,7 +524,7 @@ export class PresetPickerPanel implements Component, RowBudgetAware, Focusable {
       const availability = this.writeAvailability()
       const use = this.barAction(
         'use',
-        this.deps.request.subject.sessionless ? 'Use next' : 'Use session',
+        'Use session',
         'Use',
         availability.use === undefined,
         30,
@@ -553,7 +547,7 @@ export class PresetPickerPanel implements Component, RowBudgetAware, Focusable {
     const availability = this.writeAvailability()
     const use = this.barAction(
       'use',
-      this.deps.request.subject.sessionless ? 'Use next' : 'Use session',
+      'Use session',
       'Use',
       availability.use === undefined,
       30,
@@ -696,7 +690,7 @@ export class PresetPickerPanel implements Component, RowBudgetAware, Focusable {
         // A staged/committed switch and a true indeterminate all dismiss the
         // panel: the authoritative display reconciles from the Host, and the
         // command has already notified the outcome.
-        if (outcome.kind === 'pending' || outcome.kind === 'switched' || outcome.kind === 'indeterminate') {
+        if (outcome.kind === 'switched' || outcome.kind === 'indeterminate') {
           this.deps.close()
           return
         }
@@ -820,11 +814,8 @@ export class PresetPickerPanel implements Component, RowBudgetAware, Focusable {
     fact('Name', row.name)
     fact('ID', row.id)
     fact('Type', row.builtIn ? 'Built-in' : 'Custom')
-    fact('Scope', this.deps.request.subject.sessionless
-      ? 'Use: next session only · Default: future new sessions'
-      : 'Use: current blank session · Default: future new sessions')
+    fact('Scope', 'Use: current blank session · Default: future new sessions')
     if (row.id === this.currentId()) fact('Current session', row.id)
-    if (row.id === this.pendingId()) fact('Next session', row.id)
     if (row.id === this.defaultId()) fact('New-session default', row.id)
     if (row.broken !== undefined) fact('Failed to load', row.broken)
     lines.push('', '## Description', '')

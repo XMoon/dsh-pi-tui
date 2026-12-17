@@ -36,7 +36,7 @@ function workspacePort(cwd: string): HostFilePort {
   const files = workspaceFileFixture()
   const runtime = createPiTuiHostFileReferenceRuntime({
     workspaceFiles: () => files,
-    agentFor: () => undefined,
+    agentFor: (sessionId) => sessionId === 'shell-mode-session' ? { session: { header: { cwd } } } : undefined,
     official: () => undefined,
     fdPath: null,
     workspaces: () => ({ get: (id: string) => id === SHELL_WORKSPACE_ID ? { path: cwd } : undefined }),
@@ -45,7 +45,6 @@ function workspacePort(cwd: string): HostFilePort {
   return new RemoteHostFilePort(
     {
       list: async (sessionId, query, signal) => ({ ok: true, value: await runtime.list(sessionId, query, signal ?? new AbortController().signal) }),
-      listWorkspace: async (workspaceId, query, signal) => ({ ok: true, value: await runtime.listWorkspace(workspaceId, query, signal ?? new AbortController().signal) }),
     },
     { getSnapshot: () => generation, subscribe: () => () => {} },
   )
@@ -1566,6 +1565,7 @@ test('a pasted @dir/ path reopens the mention dropdown like ordinary input', asy
   // children, exactly like the pre-migration fd/fallback path.
   const { vt, app } = startApp(root, {
     fileReferences: workspacePort(root),
+    scope: { kind: 'session', sessionId: 'shell-mode-session' },
   })
   life.defer(() => app.stop())
   await vt.waitForRender()

@@ -187,73 +187,15 @@ test('persists the preset default, updates the current blank session, and reads 
       await scene.report('process-probe-sibling-released', { workerPid: process.pid })
     }
 
-    // Real baseline: the live Catalog is the authority for the effective
-    // default, and a clean profile must NOT already default to the target.
-    await openCatalog(client, 'preset baseline')
-    const baselineFrame = await frameText(client)
-    const defaultRow = rowWith(baselineFrame, '[default]', 'preset baseline')
-    expect(defaultRow).toContain('Standard mode (standard)')
-    expect(defaultRow).not.toContain(TARGET_ROW)
-    expect(rowWith(baselineFrame, TARGET_ROW, 'preset baseline target row')).not.toContain('[default]')
-    expect(baselineFrame).not.toContain('[current]')
-    expect(baselineFrame).not.toContain('[next session]')
-
-    // ── Sessionless `Use next` stages a run-local pending preset ────────────
-    // The default row may still be chosen for the NEXT session: that is the
-    // run-local pending authority, not the persisted default.
-    await client.type('standard')
-    await waitForFrame(client, 'Standard mode (standard)', 'sessionless Use next target filter')
-    await client.press('Tab')
-    await waitForFrameMatch(
-      client,
-      frame => frame.includes('Use next [Enter]') || frame.includes('Use [Enter]'),
-      'sessionless Use next focus',
-    )
-    await client.press('Enter')
-    await waitForFrameGone(client, 'Agent presets', 'sessionless Use next closed')
-    await openCatalog(client, 'sessionless pending readback')
-    const pendingFrame = await frameText(client)
-    const pendingStandardRow = rowWith(pendingFrame, 'Standard mode (standard)', 'default unchanged after Use next')
-    expect(pendingStandardRow).toContain('[default]')
-    expect(pendingStandardRow).toContain('[next session]')
-    expect(pendingFrame).not.toContain('[current]')
+    // No live Session: /preset refuses with zero Session creation.
+    await client.press('Ctrl+U')
+    await client.submit('/preset')
+    await waitForNotice(client, 'Select a workspace or session first (/sessions)', 'sessionless /preset refusal')
     expect(await scene.sessionIds()).toEqual([...idsBefore])
     expect(scene.hostSessionLogCount()).toBe(logCountBefore)
 
-    // ── Sessionless `Set default` persists a DIFFERENT saved default ────────
-    // Two authorities cannot swap: `ptc` becomes [default] while the pending
-    // `standard` stays [next session], and no Session/log is created.
-    await client.type('(ptc)')
-    await waitForFrame(client, '(ptc)', 'sessionless Set default target filter')
-    await client.press('Tab')
-    await waitForFrameMatch(
-      client,
-      frame => frame.includes('Use next [Enter]') || frame.includes('Use [Enter]'),
-      'sessionless Set default first Tab',
-    )
-    await client.press('Tab')
-    await waitForFrameMatch(
-      client,
-      frame => frame.includes('Set default [Enter]') || frame.includes('Set [Enter]'),
-      'sessionless Set default second Tab',
-    )
-    await client.press('Enter')
-    await waitForFrameGone(client, 'Agent presets', 'sessionless Set default closed')
-    await openCatalog(client, 'sessionless dual-authority readback')
-    const dualFrame = await frameText(client)
-    const ptcDefaultRow = rowWith(dualFrame, '(ptc)', 'dual-authority ptc row')
-    expect(ptcDefaultRow).toContain('[default]')
-    expect(ptcDefaultRow).not.toContain('[next session]')
-    const standardPendingRow = rowWith(dualFrame, 'Standard mode (standard)', 'dual-authority standard row')
-    expect(standardPendingRow).toContain('[next session]')
-    expect(standardPendingRow).not.toContain('[default]')
-    expect(dualFrame).not.toContain('[current]')
-    await closeCatalog(client, 'sessionless dual-authority readback')
-    expect(await scene.sessionIds()).toEqual([...idsBefore])
-    expect(scene.hostSessionLogCount()).toBe(logCountBefore)
-
-    // A real blank Session through `/new`: the run-local pending `standard`
-    // composes ahead of the saved `ptc` default.
+    // Create the real blank Session through /new; it composes the default.
+    await client.press('Ctrl+U')
     await client.submit('/new')
     const opened = await client.waitForSurfaceStatus(
       record => record.sessionOpen === true && typeof record.openSessionId === 'string',
@@ -265,21 +207,21 @@ test('persists the preset default, updates the current blank session, and reads 
     const idsAfterNew = await scene.sessionIds()
     expect(idsAfterNew).toContain(sessionId)
     expect(idsAfterNew.filter(id => !idsBefore.has(id))).toEqual([sessionId])
-    // The composed preset is recorded in the Session header projection (never
-    // a synthetic selection event); the [current] readback below is its
-    // authoritative evidence.
     const selectionBaseline = (scene.sessionEvents(sessionId) ?? [])
       .filter(event => event.type === 'agent-preset/selected').length
     expect((scene.sessionEvents(sessionId) ?? []).some(event => event.type === 'turn/start')).toBe(false)
     expect((await scene.hostStatus(host)).localHost?.instanceId).toBe(beforeRestartHost?.instanceId)
-    await openCatalog(client, 'preset current authority')
-    const currentFrame = await frameText(client)
-    expect(rowWith(currentFrame, 'Standard mode (standard)', 'current standard row')).toContain('[current]')
-    const currentPtcRow = rowWith(currentFrame, '(ptc)', 'current ptc row')
-    expect(currentPtcRow).toContain('[default]')
-    expect(currentPtcRow).not.toContain('[current]')
-    expect(currentFrame).not.toContain('[next session]')
-    expect(await scene.sessionIds()).toEqual(idsAfterNew)
+
+    // Live baseline: the blank Session is current on the persisted default.
+    await openCatalog(client, 'preset baseline')
+    const baselineFrame = await frameText(client)
+    const baselineStandardRow = rowWith(baselineFrame, 'Standard mode (standard)', 'preset baseline standard row')
+    expect(baselineStandardRow).toContain('[current]')
+    expect(baselineStandardRow).toContain('[default]')
+    const baselineTargetRow = rowWith(baselineFrame, TARGET_ROW, 'preset baseline target row')
+    expect(baselineTargetRow).not.toContain('[default]')
+    expect(baselineTargetRow).not.toContain('[current]')
+    expect(baselineFrame).not.toContain('[next session]')
 
     // The real `Set default` path: picker → target → two real Tab steps →
     // the CURRENT painted `Set default [Enter]` focus → one Enter.
@@ -351,23 +293,35 @@ test('persists the preset default, updates the current blank session, and reads 
     expect(readback.ready.sessionOpen).toBe(false)
     expect(readback.ready.surfaceMounted).toBe(true)
     expect(readback.ready.hostPid).toBe(restarted.ready.localHost?.hostPid)
+    await readback.press('Ctrl+U')
+    await readback.submit('/preset')
+    await waitForNotice(readback, 'Select a workspace or session first (/sessions)', 'restarted sessionless /preset refusal')
+    // The fresh blank Session composes the persisted default after restart.
+    await readback.press('Ctrl+U')
+    await readback.submit('/new')
+    const readbackOpened = await readback.waitForSurfaceStatus(
+      record => record.sessionOpen === true && typeof record.openSessionId === 'string',
+      'the restarted blank Session',
+    )
+    const readbackSessionId = String(readbackOpened.openSessionId)
+    expect(idsAfterNew).not.toContain(readbackSessionId)
+    await scene.waitForHostSessionHeader(readbackSessionId, 'the restarted blank Session header')
     await openCatalog(readback, 'cold restart default readback')
     const readbackFrame = await frameText(readback)
     const readbackRow = rowWith(readbackFrame, TARGET_ROW, 'cold restart default readback')
+    expect(readbackRow).toContain('[current]')
     expect(readbackRow).toContain('[default]')
-    // The pending run-local choice and the old Session relationship are gone;
-    // only the persisted default remains.
-    expect(readbackRow).not.toContain('[current]')
-    expect(readbackRow).not.toContain('[next session]')
     expect(rowWith(readbackFrame, 'Standard mode (standard)', 'cold restart standard row'))
       .not.toContain('[default]')
     expect(rowWith(readbackFrame, '(ptc)', 'cold restart ptc row')).not.toContain('[default]')
-    expect(readbackFrame).not.toContain('[current]')
     expect(readbackFrame).not.toContain('[next session]')
     await closeCatalog(readback, 'cold restart default readback')
 
-    // No extra Session appeared and the old Session's selection was not rewritten.
-    expect(await scene.sessionIds()).toEqual(idsAfterNew)
+    // Only the new blank Session appeared and the old Session's selection was not rewritten.
+    const idsAfterRestart = await scene.sessionIds()
+    expect(idsAfterRestart.length).toBe(idsAfterNew.length + 1)
+    expect(idsAfterRestart).toContain(readbackSessionId)
+    for (const id of idsAfterNew) expect(idsAfterRestart).toContain(id)
     const persistedSelections = (scene.sessionEvents(sessionId) ?? [])
       .filter(event => event.type === 'agent-preset/selected' && event.data?.agentPreset === TARGET_PRESET)
     expect(persistedSelections.length).toBe(1)

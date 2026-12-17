@@ -246,16 +246,15 @@ const factValue = (selection: { provider: string; model: string; reasoningEffort
     .join(' · ')
 
 /**
- * The configured-selection facts: `Current` only for a live Session (never for a
- * sessionless subject) and `Default` from `directory.default` — including its own
- * effort, which the row-level projection cannot carry when the default is not the
- * current model.
+ * The configured-selection facts: `Current` for the live Session when known and
+ * `Default` from `directory.default` — including its own effort, which the
+ * row-level projection cannot carry when the default is not the current model.
  */
 export function configuredFacts(panel: ModelPickerPanel): readonly ModelPickerFact[] {
   const directory = panel.directory
   if (directory === undefined) return []
   return [
-    ...(panel.request.subject.sessionless || directory.current === undefined
+    ...(directory.current === undefined
       ? []
       : [{ id: 'fact-current', label: 'Current', detail: factValue(directory.current) }]),
     { id: 'fact-default', label: 'Default', detail: factValue(directory.directory.default) },
@@ -364,14 +363,13 @@ export const STRIP_LABEL = 'Reasoning Effort'
 /**
  * The picker's ONE-line title.
  *
- * The `models` page states what committing there really does (`Switch model` for
- * a live Session, `Choose default model` for a sessionless subject), which is the
- * whole subject of the panel in one short line — there is no separate subject
- * slot to keep in sync with it. The READER names the model it describes, so that
+ * The `models` page states what committing there really does (`Switch model`),
+ * which is the whole subject of the panel in one short line — there is no
+ * separate subject slot to keep in sync with it. The READER names the model it describes, so that
  * page can never describe a different model than the row it was opened from.
  */
 export function pickerTitle(panel: ModelPickerPanel): string {
-  return panel.request.subject.sessionless ? 'Choose default model' : 'Switch model'
+  return 'Switch model'
 }
 
 /**
@@ -458,7 +456,7 @@ export function applyOffered(panel: ModelPickerPanel): boolean {
 
 /** The short, explicit label of the one write: what it really does. */
 function primaryLabel(panel: ModelPickerPanel): string {
-  return panel.request.subject.sessionless ? 'Save default' : 'Switch'
+  return 'Switch'
 }
 
 /** The single visible Primary Action of the current page and phase. */

@@ -161,7 +161,6 @@ test('released migration-required history refuses implicit fork and failed expli
     clearResumeFailure: () => {},
     reportFirstSessionCreateFailure: () => {},
     notifyResumeFailure: () => {},
-    awaitPendingDefaultWrite: async () => {},
     newSessionId: () => 'session-first',
     initialWorkspaceIntent: () => ({ kind: 'host-path', path: host.anchorDir }),
     currentOpening: () => undefined,

@@ -50,7 +50,6 @@ function harness(options: { lazy?: boolean; failEnsure?: boolean } = {}) {
       sessionStats: (id: string) => read('stats', id, { turns: 3 }) as never,
       lastAssistantText: (id: string) => read('text', id, 'current text'),
       refreshLiveCatalog: (id: string) => read('refresh', id, { kind: 'failed' as const, error: 'fixture' }),
-      refreshStandingCatalog: async () => ({ kind: 'failed' as const, error: 'unused' }),
       promptAdmission: async <T>(_id: string, _line: string, task: () => T | Promise<T>): Promise<T> => await task(),
     },
   })

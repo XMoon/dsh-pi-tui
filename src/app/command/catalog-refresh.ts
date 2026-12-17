@@ -1,28 +1,17 @@
 /**
- * Skill catalog refresh coordinator: the single owner of post-mount
- * surface catalog refreshes. Every refresh is an explicit REQUEST (the
- * caller names the target — the coordinator never guesses from mutable
- * runner state); each request supersedes the previous one (abort + epoch),
- * and only the latest epoch may commit, so a stale live-session, stale
- * preset or stale reload result can never overwrite a newer catalog.
- *
- * Targets (plan §6.4):
- * - AGENT: the live agent's authoritative surface (commands + scoped
- *   commands + skills through the agent-scoped services);
- * - PRESET: the sessionless STANDING skill catalog of the effective preset
- *   — a skills-only install (no Agent, no session, no turn; the standing
- *   scope comes from the official `agentPresets.acquireScope()` revision
- *   lease, never a probe).
+ * Skill catalog refresh coordinator: the single owner of post-mount surface
+ * catalog refreshes for the live Session. Every refresh is an explicit
+ * REQUEST (the caller names the target — the coordinator never guesses from
+ * mutable runner state); each request supersedes the previous one (abort +
+ * epoch), and only the latest epoch may commit, so a stale or superseded
+ * reload result can never overwrite a newer catalog.
  *
  * Lifecycle rules:
- * - a TARGET CHANGE (agent ↔ preset, or a different owner) enters the
+ * - a TARGET CHANGE (different session generation/owner) enters the
  *   revalidating transition FIRST: scoped previews clear and the old skill
  *   wrappers become revalidating transition commands;
  * - a read failure keeps the transition commands and reports `failed` (a
  *   same-target reload retains the last-good catalog);
- * - a standing DEGRADE (the standing key could not be resolved; the read
- *   fell back to the global layer) rides the applied outcome as a
- *   one-shot `notice`;
  * - cancellation is debug-only, never clears a newer installed catalog;
  * - commit happens in one synchronous `installSnapshot` call.
  *
@@ -34,37 +23,31 @@
  * @module @xmoon76/dsh-pi-tui/app/command/catalog-refresh
  */
 
-// M3-4 PR4 §2.3: the refresh target is the OPAQUE catalog-read target the
-// caller pins (a Direct Agent on the Direct branch; the Remote branch reads
-// through its own command source keyed by the session id). Keeping it
-// structural here lets the coordinator stay branch-neutral without widening
-// to a Host type.
+// The refresh target is the OPAQUE catalog-read target the caller pins (the
+// Remote command source keyed by the exact session id). Keeping it structural
+// here lets the coordinator stay branch-neutral without widening to a Host
+// type.
 export type CatalogReadTarget = object
 import type { Diag } from '../../runtime/process/diagnostics.ts'
 import { safeErrorMessage } from '../../runtime/process/errors.ts'
 import { SupersededReadError } from '../../runtime/read-error.ts'
-import type { StandingSkillRead } from '../../runtime/catalog-port.ts'
 import type { SurfaceCatalogSnapshot } from '../../domain/catalog/surface.ts'
 
-/** The source that issued one refresh request (diagnostics). */
+/** The source that issued one live-session refresh request (diagnostics). */
 export type CatalogRefreshSource = 'live-session' | 'preset' | 'reload' | 'invalidation'
 
-/** The refresh target: a live AGENT (key = the bumped chat session
- * generation) or a sessionless PRESET (presetId = the effective preset id;
- * undefined = the deployment default). The caller provides the target
- * explicitly. */
-export type CatalogRefreshTarget =
-  | { readonly kind: 'agent'; readonly key: number }
-  | { readonly kind: 'preset'; readonly presetId: string | undefined; readonly workspaceId?: string }
+/** The live-session refresh target. The key is the owning session generation. */
+export type CatalogRefreshTarget = {
+  readonly kind: 'agent'
+  readonly key: number
+}
 
 /** One explicit refresh request. */
 export interface CatalogRefreshRequest {
   readonly source: CatalogRefreshSource
   readonly target: CatalogRefreshTarget
-  /** The live agent to read (agent target). */
-  /** The opaque live read target (Direct: the exact Agent; Remote supplies
-   *  the command-source target object). */
-  readonly agent?: CatalogReadTarget
+  /** The opaque live read target (the Remote command-source target object). */
+  readonly agent: CatalogReadTarget
 }
 
 /** The settled outcome of one refresh request. */
@@ -75,22 +58,14 @@ export type CatalogRefreshOutcome =
 
 /** The surface hooks the coordinator drives (wired by the runner). */
 export interface CatalogRefreshHooks {
-  /** Read one live agent's effective catalog (agent target). */
+  /** Read one live session's effective catalog (agent target). */
   readAgent(agent: CatalogReadTarget, signal: AbortSignal): Promise<SurfaceCatalogSnapshot>
-  /** Read the standing skill catalog of one preset (preset target): the
-   * adapter's capability-gated cold read, never an Agent probe. */
-  readStanding(
-    presetId: string | undefined,
-    workspaceId: string | undefined,
-    signal: AbortSignal,
-  ): Promise<StandingSkillRead>
   /** Whether the READ TARGET's transport/ownership identity is still live
    *  (the §2.2/§16 final atomic-install fence): `captureTargetIdentity` is
    *  taken at admission and `isTargetCurrent(identity)` is re-checked
-   *  immediately before installSnapshot, so a same-id binding rollover in
-   *  the gap between the providers' settle and the synchronous install
-   *  cannot commit the retired read. Absent = there is no transport
-   *  identity to fence (the Direct agent-scoped read owns its checks). */
+   *  immediately before installSnapshot, so a same-id binding rollover in the
+   *  gap between the providers' settle and the synchronous install cannot
+   *  commit the retired read. Absent = there is no transport identity to fence. */
   captureTargetIdentity?(): unknown
   isTargetCurrent?(identity: unknown): boolean
   /** One synchronous commit: replace wrappers + merge completions + claims. */
@@ -99,22 +74,13 @@ export interface CatalogRefreshHooks {
    *  seam right after `isTargetCurrent(targetIdentity)` and `installSnapshot`. */
   onCommitted?(target: CatalogRefreshTarget, targetIdentity: unknown): void
   /** Target change: clear scoped previews, turn old skill wrappers into
-   * revalidating transition commands, install the global-only completions. */
+   *  revalidating transition commands, install the global-only completions. */
   enterCatalogTransition(): void
 }
 
-/** Whether two targets are the same owner (no transition needed). The
- * preset identity is the caller-provided presetId compared EXACTLY —
- * `undefined` (the deployment default) never conflates with a user preset
- * literally named `'default'`, and a resolved id never conflates with the
- * raw id it came from (the worst case is a benign extra transition). */
+/** Whether two targets are the same owner (no transition needed). */
 function sameTarget(left: CatalogRefreshTarget | undefined, right: CatalogRefreshTarget): boolean {
-  if (left === undefined) return false
-  if (left.kind !== right.kind) return false
-  return left.kind === 'agent'
-    ? left.key === (right as { key: number }).key
-    : left.presetId === (right as { presetId: string | undefined }).presetId
-      && left.workspaceId === (right as { workspaceId?: string }).workspaceId
+  return left !== undefined && left.kind === right.kind && left.key === right.key
 }
 
 /**
@@ -166,18 +132,12 @@ export class CatalogRefreshCoordinator {
       // §2.2/§16 admission capture: the target's transport identity is taken
       // ONCE here (before any read) and only ever COMPARED later.
       const targetIdentity = this.hooks.captureTargetIdentity?.()
-      const committed = request.target.kind === 'agent'
-        ? { snapshot: await this.hooks.readAgent(request.agent!, signal) }
-        : await this.readStandingSnapshot(
-          request.target.presetId,
-          request.target.workspaceId,
-          signal,
-        )
+      const committed = { snapshot: await this.hooks.readAgent(request.agent, signal) }
       // Latest-only commit: the lifecycle signal, the epoch, the target
       // owner AND (§2.2/§16) the read target's ADMISSION transport identity
       // must all still hold — a same-id binding rollover in the gap between
       // the providers' settle and this synchronous install must not commit
-      // the retired read (review round 2's final-gap finding).
+      // the retired read.
       if (signal.aborted || epoch !== this.epoch) {
         this.diag.debug('catalog refresh superseded', { epoch, source: request.source })
         return { kind: 'superseded' }
@@ -201,7 +161,7 @@ export class CatalogRefreshCoordinator {
         skills: merged.skills.length,
         issues: merged.issues.length,
       })
-      return { kind: 'applied', snapshot: merged, ...committed.notice === undefined ? {} : { notice: committed.notice } }
+      return { kind: 'applied', snapshot: merged }
     } catch (error) {
       if (signal.aborted || epoch !== this.epoch) {
         this.diag.debug('catalog refresh superseded', { epoch, source: request.source })
@@ -243,32 +203,6 @@ export class CatalogRefreshCoordinator {
       skills: skillsFailed ? old.skills : snapshot.skills,
       issues: snapshot.issues,
     })
-  }
-
-  /** One standing read wrapped into a skills-only surface snapshot: the
-   * sessionless view has no agent-scoped commands, and the global commands
-   * layer is already registered — only the skill wrappers are installed.
-   * An INCOMPLETE observation (`complete !== true`) is never an
-   * authoritative blank catalog: it carries a detached skills issue, so a
-   * same-target reload keeps the last-good skills (mergePartial) and a
-   * target change keeps the revalidating transition wrappers
-   * (installSurfaceSnapshot's skillsFailed guard). */
-  private async readStandingSnapshot(
-    presetId: string | undefined,
-    workspaceId: string | undefined,
-    signal: AbortSignal,
-  ): Promise<{ snapshot: SurfaceCatalogSnapshot; notice?: string }> {
-    const read = await this.hooks.readStanding(presetId, workspaceId, signal)
-    const incomplete = read.catalog.complete !== true
-    const snapshot: SurfaceCatalogSnapshot = Object.freeze({
-      commands: Object.freeze([]),
-      scopedCommands: Object.freeze([]),
-      skills: read.catalog.skills,
-      issues: Object.freeze(incomplete
-        ? [Object.freeze({ provider: 'skills', message: 'incomplete skill observation' })]
-        : []),
-    })
-    return { snapshot, ...read.notice === undefined ? {} : { notice: read.notice } }
   }
 }
 

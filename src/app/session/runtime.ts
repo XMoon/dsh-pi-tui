@@ -168,8 +168,6 @@ export interface SessionRuntimeSurface {
   reportFirstSessionCreateFailure(message: string): void
   /** Show (and clear) the pending resume notice. */
   notifyResumeFailure(): void
-  /** Quiesce every sessionless `/model` default write before the create. */
-  awaitPendingDefaultWrite(signal: AbortSignal): Promise<void>
   /** Generate the first session's id (the runner owns the Host id type). */
   newSessionId(): string
   /** The current opening-journal token (opaque to the session layer). */
@@ -2186,12 +2184,6 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
           if (!workspaceIntent.isCurrent()) return { kind: 'superseded', reason: 'workspace-changed' }
           if (!captureCurrent()) return { kind: 'superseded', reason: 'connection-changed' }
           if (launched.failure !== undefined) deps.surface.setResumeFailure(launched.failure)
-
-          await deps.surface.awaitPendingDefaultWrite(controller.signal)
-          const afterDefaultReason = supersededReasonOf()
-          if (afterDefaultReason !== undefined) return { kind: 'superseded', reason: afterDefaultReason }
-          if (!workspaceIntent.isCurrent()) return { kind: 'superseded', reason: 'workspace-changed' }
-          if (!captureCurrent()) return { kind: 'superseded', reason: 'connection-changed' }
 
           if (workspaceIntent.provenance === 'auto' && !(await autoWorkspaceEvidenceCurrent())) {
             const reason = supersededReasonOf()

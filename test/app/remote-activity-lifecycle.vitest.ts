@@ -354,7 +354,6 @@ async function mountLifecycleHarness(options: {
   })
 
   const startup = createSessionStartupHelpers({
-    pendingPresetId: () => undefined,
     launchPresetId: () => undefined,
     resolvePresetRoster: () => undefined,
     warn: noop,

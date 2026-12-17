@@ -1421,26 +1421,27 @@ test('card-less preset commands report their actual Session outcome without forg
   }
   await waitFor('sessionless composer', () => viewport().includes('❯'), 20_000)
   const defaultId = host.ctx.get('agentPresets')!.defaultId
-  await report('/preset status', `preset: none · default: ${defaultId}`)
-  await report('/preset default', `default preset: ${defaultId}`)
-  await report('/preset missing-m7-c', 'not found', 'error')
-  // A painted composer is usable before the Host Workspace preflight settles.
-  // The clean pending-preset acknowledgement requires the confirmed directory,
-  // otherwise the same successful selection legitimately reports degraded skills.
-  await waitFor('sessionless Host directory confirmed', () => {
-    const frame = viewport()
-    return frame.includes('Host directory:') && !frame.includes('Checking Host directory:')
-  }, 20_000)
-  await report(`/preset ${alternate}`, `new sessions will start on preset ${alternate}`)
-  assert.equal(host.ctx.sessions.list().filter(session => !before.has(String(session.id))).length, 0)
+  await report('/preset status', 'Select a workspace or session first (/sessions)', 'error')
+  assert.equal(host.ctx.sessions.list().filter(session => !before.has(String(session.id))).length, 0,
+    'the sessionless refusal creates no Session')
   submit('/new')
   let id: string | undefined
-  await waitFor('new Session uses pending preset', () => {
+  await waitFor('new blank Session', () => {
     id = host.ctx.sessions.list().map(session => String(session.id)).find(value => !before.has(value))
-    return id !== undefined && fixture.aggregate.presentation.sessionFacts.sessionStatus(id)?.preset === alternate
+    return id !== undefined
   }, 20_000)
   assert.ok(id)
   const sessionId = id
+  let initialPreset: string | undefined
+  await waitFor('the new Session projection is live', () => {
+    initialPreset = fixture.aggregate.presentation.sessionFacts.sessionStatus(sessionId)?.preset
+    return initialPreset !== undefined
+  }, 20_000)
+  await report('/preset status', `preset: ${initialPreset} · default: ${defaultId}`)
+  await report('/preset default', `default preset: ${defaultId}`)
+  await report('/preset missing-m7-c', 'Unknown agent preset', 'error')
+  await report(`/preset ${alternate}`, `session preset switched to ${alternate}`)
+  assert.equal(fixture.aggregate.presentation.sessionFacts.sessionStatus(sessionId)?.preset, alternate)
   await report('/preset status', `preset: ${alternate} · default: ${defaultId}`)
   await report(`/preset ${presetId}`, `session preset switched to ${presetId}`)
   assert.equal(fixture.aggregate.presentation.sessionFacts.sessionStatus(sessionId)?.preset, presetId)
@@ -1496,7 +1497,8 @@ test('card-less preset commands report their actual Session outcome without forg
   await report('/preset status', `preset: ${presetId} · default: ${alternate}`)
   const committedSession = host.ctx.sessions.get(SessionId(sessionId))!
   const events = committedSession.snapshotEvents().map(event => event.type)
-  assert.equal(events.filter(type => type === 'agent-preset/selected').length, 1)
+  assert.equal(events.filter(type => type === 'agent-preset/selected').length, 2,
+    'the two live switches each appended one agent-preset/selected event')
   assert.ok(!events.some(type => type === 'command/run' || type === 'command/done'))
   const durable = await readDurableEventTypes(host, sessionId)
   assert.ok(!durable.some(type => type === 'command/run' || type === 'command/done'))
@@ -2900,58 +2902,6 @@ test('RBS-2 R3-F2: retained ingress recovers across a mid-activation Connection 
     'old rejected prompt is never auto-replayed')
   assert.equal(hostSessions.list().length, 1, 'retained-ingress recovery creates zero second Sessions')
   assert.equal(fixture.aggregate.wire.client.sessions.retainInfo(SessionId(actualId)).getSnapshot().referenceCount, 1)
-})
-
-test('RBS-2 F4: normal AUTO launch whose create fails after workspace resolution recovers standing skill catalog without a second resolve', { timeout: 90_000 }, async (t) => {
-  const life = testLifecycle({ after: t.onTestFinished })
-  const presetId = 'rbs-2-f4-standing-recovery-preset'
-  const host = await mountRemotePresentationHost(life, presetId)
-  const hostSessions = host.ctx.sessions as unknown as { list(): readonly { id: unknown }[] }
-  let resolveCalls = 0
-  let standingCalls = 0
-  const standingCalled = testGate()
-  const fixture = await mountRemoteRunner(life, {
-    presetId,
-    host,
-    productionSerializer: true,
-    startupSettlement: { surfaceReady: () => {}, surfaceFailed: () => {}, normalPublicLaunch: true },
-    launchWorkspace: launchProof(host.anchorDir),
-    beforeRunnerMount: (_presentation, aggregate) => {
-      const lifecycle = aggregate.selected.backend.sessionLifecycle
-      const origResolve = lifecycle.resolveWorkspace
-      const origCreate = lifecycle.create
-      lifecycle.resolveWorkspace = async function patchedResolve(this: unknown, ...args: Parameters<typeof origResolve>) {
-        resolveCalls += 1
-        return origResolve.apply(this, args)
-      }
-      lifecycle.create = async function patchedCreate() {
-        return {
-          ownership: 'current',
-          outcome: { kind: 'rejected', error: { code: 'session/refused', message: 'controlled create refusal after resolve' } },
-        }
-      }
-      const skills = aggregate.selected.backend.catalog.skills
-      const origStanding = skills.standing
-      skills.standing = async function patchedStanding(this: unknown, ...args: Parameters<typeof origStanding>) {
-        if (args[1]?.kind === 'host-workspace') {
-          standingCalls += 1
-          standingCalled.open()
-        }
-        return origStanding.apply(this, args)
-      }
-      life.defer(() => {
-        lifecycle.resolveWorkspace = origResolve
-        lifecycle.create = origCreate
-        skills.standing = origStanding
-      })
-    },
-  })
-  await standingCalled.promise
-  await waitFor('create refusal notice appears while standing catalog recovers', () =>
-    /controlled\s+create\s+refusal/i.test(fixture.vt.getViewport().join(' ')), 15_000)
-  assert.equal(hostSessions.list().length, 0, 'refused create leaves zero live Sessions')
-  assert.equal(resolveCalls, 1, 'standing recovery reuses the verified Workspace without a second resolve RPC')
-  assert.equal(standingCalls >= 1, true, 'standing skill catalog runs with the confirmed host-workspace id')
 })
 
 test('ordinary Remote fork cuts completed prefix with standalone title before queued future input and continues under the Host default model', { timeout: 90_000 }, async (t) => {

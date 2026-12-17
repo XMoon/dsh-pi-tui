@@ -124,15 +124,14 @@ function startHarness(options: { pendingTransition?: boolean } = {}): Harness {
   const registry = createClientCommandRegistry(parseCommand)
   const presetRunner = {
     signal: new AbortController().signal,
+    currentSessionId: () => 'session-a',
     effectivePresetId: undefined,
-    pendingPreset: undefined as string | undefined,
     currentPreset: () => undefined,
-    // The shared default writer now captures the exact Session scope before
-    // its Config write; this harness is sessionless, so the sync is
-    // not-applicable and no session-transition path is entered.
-    captureSessionScope: () => ({ sessionId: undefined }) as never,
+    // The shared default writer captures the exact live Session scope before
+    // its Config write; this started Session is not blank, so no switch runs.
+    captureSessionScope: () => ({ sessionId: 'session-a' }) as never,
     isSessionScopeCurrent: () => true,
-    sessionBlank: () => undefined,
+    sessionBlank: () => false,
     catalog: {
       presets: {
         available: () => true,
@@ -153,7 +152,6 @@ function startHarness(options: { pendingTransition?: boolean } = {}): Harness {
         set: async (id: string) => { configWrites.push(id) },
       },
     },
-    refreshStandingCatalog: async () => ({ kind: 'applied' as const }),
   }
   const modelCommands = createModelCommands({
     runner: presetRunner as never,

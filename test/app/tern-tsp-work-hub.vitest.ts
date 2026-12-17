@@ -967,7 +967,6 @@ test('opening the Work Hub retires the Model presenter', async (t) => {
   const model = h.renderer.modelPresentation
   assert.ok(model, 'the pane advertises the Model picker kinds')
   const modelHandle = model.open({
-    subject: { sessionless: false },
     entry: 'models',
     isCurrent: () => true,
     retry: () => {},
@@ -1065,7 +1064,6 @@ test('the Preset presenter and the Work Hub retire each other in both directions
   const preset = h.renderer.presetPresentation
   assert.ok(preset, 'the pane advertises the Preset picker kinds')
   const presetHandle = preset.open({
-    subject: { sessionless: true },
     isCurrent: () => true,
     retry: () => {},
     apply: async () => ({ kind: 'superseded' }),
@@ -1076,7 +1074,6 @@ test('the Preset presenter and the Work Hub retire each other in both directions
   presetHandle.setRoster({
     roster: { presets: [{ id: 'standard' }], defaultId: 'standard' },
     currentId: undefined,
-    pendingId: undefined,
     defaultId: 'standard',
     canSetDefault: true,
   })
@@ -1088,7 +1085,6 @@ test('the Preset presenter and the Work Hub retire each other in both directions
     () => presetHandle.isDisposed() && !mountedPickerKeys(h.pane).some(key => key.startsWith('preset-')))
   // The reverse direction: a Preset open retires the displayed Hub.
   const reopened = preset.open({
-    subject: { sessionless: true },
     isCurrent: () => true,
     retry: () => {},
     apply: async () => ({ kind: 'superseded' }),
@@ -1125,7 +1121,6 @@ test('a stale sibling sweep stops when a retirement callback opens a still-to-be
   await waitUntil('the Session Browser is mounted',
     () => mountedPickerKeys(h.pane).some(key => key.startsWith('session-browser-')))
   const outer = modelPresentation.open({
-    subject: { sessionless: false },
     entry: 'models',
     isCurrent: () => true,
     retry: () => {},

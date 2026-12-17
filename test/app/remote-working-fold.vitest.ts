@@ -13,7 +13,6 @@ function harness() {
   let transport: object | undefined = {}
   const noop = () => {}
   const helpers = createSessionStartupHelpers({
-    pendingPresetId: () => undefined,
     launchPresetId: () => undefined,
     resolvePresetRoster: () => undefined,
     warn: noop,

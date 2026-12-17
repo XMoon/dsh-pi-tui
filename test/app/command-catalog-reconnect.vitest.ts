@@ -47,6 +47,15 @@ import { createWorkspaceNextIntentOwner, type WorkspaceNextIntentOwner } from '.
 process.env.NO_COLOR = ''
 process.env.FORCE_COLOR = ''
 
+async function waitUntil(predicate: () => boolean, label: string, timeoutMs = 3_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    if (predicate()) return
+    await new Promise(resolve => setTimeout(resolve, 5))
+  }
+  assert.fail(label)
+}
+
 /** The official generation token shape (identity compared with Object.is). */
 interface GenerationToken { readonly id: number }
 
@@ -315,12 +324,6 @@ function fakeRunnerDeps(options: {
     get currentSessionId() { return options.currentSessionId() },
     ensureSession: async () => {},
     get selected() { return { current: undefined, assembled: undefined, saveSelection: async () => {} } as never },
-    defaultSelection: () => undefined,
-    defaultIntent: undefined,
-    setDefaultIntent: () => {},
-    defaultIntentRecord: undefined,
-    defaultIntentOutcome: undefined,
-    settleIntent: () => {},
     tuiSettings,
     applyFooterSettings: () => {},
     agents: {} as never,
@@ -334,7 +337,6 @@ function fakeRunnerDeps(options: {
       models: { available: () => false, sessionSelection: () => undefined },
       presets: { available: () => false },
       skills: {
-        standing: async () => ({ catalog: { skills: [], issues: [] } }),
         listHumanSkills: async () => undefined,
         onSkillsChange: () => () => {},
       },
@@ -372,13 +374,9 @@ function fakeRunnerDeps(options: {
       return { ok: true, next: await steps.create() }
     },
     currentPreset: () => undefined,
-    get pendingPreset() { return undefined },
     set pendingPreset(_id: string | undefined) {},
     get effectivePresetId() { return undefined },
-    awaitPendingDefaultWrite: async () => {},
-    trackDefaultWrite: () => {},
     setModelSelectionPending: () => {},
-    reconcileDefaultIntent: () => {},
     sessionBlank: () => undefined,
     refreshStatus: () => {},
     displayPreset: () => 'full' as const, setDisplayPreset: () => ({ kind: 'unchanged' as const, preset: 'full' as const }),
@@ -432,8 +430,6 @@ function fakeRunnerDeps(options: {
     toCatalogAgent: (agent) => agent as never,
     presets: {
       launch: undefined,
-      pending: () => undefined,
-      setPending: () => {},
       current: () => undefined,
       blank: () => undefined,
     },
@@ -501,14 +497,8 @@ function fakeRunnerDeps(options: {
     },
     model: {
       selected: runner.selected,
-      defaultIntent: { intent: undefined, record: undefined, outcome: undefined },
       currentDefault: () => undefined,
       setPending: () => {},
-      reconcileDefaultIntent: () => {},
-      setDefaultIntent: () => {},
-      settleIntent: () => {},
-      awaitPendingDefaultWrite: async () => {},
-      trackDefaultWrite: () => {},
     } as never,
     viewer: { enterView: async () => {} },
     drafts: {
@@ -922,102 +912,6 @@ test('a passive invalidation does not re-arm, but a same-generation Live Session
   }
 })
 
-/* ── live owner admission for the sessionless standing refresh ───────────── */
-
-test('a live Session refuses a sessionless standing refresh, so Add directory never replaces its catalog', async () => {
-  const source = controlledRemoteSource({})
-  let sessionId: string | undefined = 'session-live'
-  const harness = fakeRunnerDeps({
-    remoteSource: source,
-    currentSessionId: () => sessionId,
-  })
-  const rearms = { count: 0 }
-  ;(harness.runner.catalog.skills as unknown as {
-    rearmSkillsChange?: () => void
-  }).rearmSkillsChange = () => { rearms.count += 1 }
-  try {
-    harness.register()
-    assert.ok(harness.builtRunner() !== undefined, 'the runner facade must be built')
-    const readsBefore = source.reads.length
-    const live = await harness.surface.requestCatalogRefresh({
-      source: 'invalidation',
-      target: { kind: 'preset', presetId: 'code', workspaceId: 'ws-1' },
-    })
-    assert.equal(live.kind, 'superseded',
-      'a live Session owns the catalog: the standing (preset/workspace) target is refused')
-    assert.equal(source.reads.length, readsBefore,
-      'the refusal neither re-dispatches nor replaces the live official read')
-    assert.equal(rearms.count, 0, 'a refused standing request never re-arms the live subscription')
-    // The SAME request from a sessionless owner reaches the standing path.
-    // There is no confirmed Workspace in this harness, so the coordinator
-    // applies the local incomplete projection (never a Host RPC and never a
-    // blank fabricated complete catalog).
-    sessionId = undefined
-    const sessionless = await harness.surface.requestCatalogRefresh({
-      source: 'invalidation',
-      target: { kind: 'preset', presetId: 'code' },
-    })
-    assert.equal(sessionless.kind, 'applied')
-    assert.equal(rearms.count, 1,
-      'an explicit owner refresh re-arms a failed invalidation stream exactly once')
-    if (sessionless.kind === 'applied') {
-      assert.match(String(sessionless.notice), /Select a Host workspace/u,
-        'a sessionless Remote owner without a confirmed Workspace gets the explicit selection prompt')
-    }
-  } finally {
-    harness.dispose()
-  }
-})
-
-test('a sessionless standing read cannot install after a Session publication', async () => {
-  const source = controlledRemoteSource({})
-  let sessionId: string | undefined
-  let generation = 1
-  const harness = fakeRunnerDeps({
-    remoteSource: source,
-    currentSessionId: () => sessionId,
-    generation: () => generation,
-  })
-  const resolves: Array<(value: import('../../src/runtime/catalog-port.ts').StandingSkillRead) => void> = []
-  recordStandingReads(harness, () => new Promise(resolve => { resolves.push(resolve) }))
-  try {
-    harness.register()
-    const stale = harness.surface.requestCatalogRefresh({
-      source: 'invalidation',
-      target: { kind: 'preset', presetId: 'code', workspaceId: 'ws-1' },
-    })
-    assert.equal(resolves.length, 1, 'the sessionless standing read reached the Host capability')
-    // B publishes while the standing read is still in flight; every commit
-    // bumps the owner generation, so the captured none scope is no longer the
-    // same installation target.
-    sessionId = 'session-b'
-    generation = 2
-    resolves[0]!({
-      catalog: { skills: [], complete: false },
-      notice: 'Select a Host workspace to load skills.',
-    })
-    const staleOutcome = await stale
-    assert.equal(staleOutcome.kind, 'superseded',
-      'the late none read is rejected at the coordinator final install cut')
-
-    // The next validated none scope owns its own standing read.
-    sessionId = undefined
-    generation = 3
-    const valid = harness.surface.requestCatalogRefresh({
-      source: 'invalidation',
-      target: { kind: 'preset', presetId: 'code', workspaceId: 'ws-1' },
-    })
-    assert.equal(resolves.length, 2, 'the new none scope starts a fresh standing read')
-    resolves[1]!({
-      catalog: { skills: [{ name: 'host-skill', description: 'Host skill', modelInvocable: true }], complete: true },
-    })
-    assert.equal((await valid).kind, 'applied',
-      'a read admitted under the current none scope still installs normally')
-  } finally {
-    harness.dispose()
-  }
-})
-
 test('disposeCatalog releases the Skills subscription BEFORE the coordinator and unsubscribes the generation listener', () => {
   const source = controlledRemoteSource({})
   const harness = fakeRunnerDeps({
@@ -1355,277 +1249,6 @@ test('the CommandSurface prefers the explicit operation signal and forwards abor
   }
 })
 
-/* ── B2: sessionless first-frame admission (Workspace preflight barrier) ── */
-
-/** Poll a synchronous predicate with real timer turns (never a bare sleep). */
-async function waitUntil(predicate: () => boolean, label: string, timeoutMs = 3_000): Promise<void> {
-  const deadline = Date.now() + timeoutMs
-  while (Date.now() < deadline) {
-    if (predicate()) return
-    await new Promise(resolve => setTimeout(resolve, 5))
-  }
-  assert.fail(label)
-}
-
-/** One recorded standing read (its production arguments). */
-interface StandingReadCall {
-  readonly presetId: string | undefined
-  readonly location: import('../../src/runtime/catalog-port.ts').StandingSkillLocation
-}
-
-/** Replace the REAL catalog capability's standing read with a recorder. */
-function recordStandingReads(
-  harness: ReturnType<typeof fakeRunnerDeps>,
-  read?: (call: number) => Promise<import('../../src/runtime/catalog-port.ts').StandingSkillRead>,
-): StandingReadCall[] {
-  const calls: StandingReadCall[] = []
-  const skills = harness.runner.catalog.skills as unknown as {
-    standing: (
-      presetId: string | undefined,
-      location: import('../../src/runtime/catalog-port.ts').StandingSkillLocation,
-      signal?: AbortSignal,
-    ) => Promise<import('../../src/runtime/catalog-port.ts').StandingSkillRead>
-  }
-  skills.standing = async (presetId, location) => {
-    calls.push({ presetId, location })
-    if (read !== undefined) return read(calls.length)
-    return {
-      catalog: { skills: [{ name: 'host-skill', description: 'Host skill', modelInvocable: true }], complete: true },
-    }
-  }
-  return calls
-}
-
-/** Capture the installed Host invalidation stream's two sinks. */
-function captureSkillsStream(harness: ReturnType<typeof fakeRunnerDeps>): {
-  frame: () => void
-  fail: (error: unknown) => void
-} {
-  const sinks: { frame?: () => void; fail?: (error: unknown) => void } = {}
-  const skills = harness.runner.catalog.skills as unknown as {
-    onSkillsChange: (listener: () => void, onError: (error: unknown) => void) => () => void
-  }
-  skills.onSkillsChange = (listener, onError) => {
-    sinks.frame = listener
-    sinks.fail = onError
-    return () => {}
-  }
-  return {
-    frame: () => {
-      assert.ok(sinks.frame !== undefined, 'registration installed the invalidation subscription')
-      sinks.frame()
-    },
-    fail: (error) => {
-      assert.ok(sinks.fail !== undefined, 'registration installed the invalidation error sink')
-      sinks.fail(error)
-    },
-  }
-}
-
-/** A deferred gate the test resolves explicitly (the controlled preflight). */
-function deferred() {
-  const gate = Promise.withResolvers<void>()
-  const entered = Promise.withResolvers<void>()
-  return {
-    resolve: gate.resolve,
-    entered: entered.promise,
-    wait: () => { entered.resolve(); return gate.promise },
-  }
-}
-
-test('B2-RACE-1: the host startup invalidation waits for the Workspace preflight, then reads the confirmed Host WorkspaceId', async () => {
-  const source = controlledRemoteSource({})
-  const workspace = createWorkspaceNextIntentOwner(undefined)
-  const preflight = deferred()
-  const notices: Array<{ message: string; kind: string | undefined }> = []
-  const harness = fakeRunnerDeps({
-    remoteSource: source,
-    currentSessionId: () => undefined,
-    workspace,
-    awaitWorkspacePreflight: preflight.wait,
-    notify: (message, kind) => { notices.push({ message, kind }) },
-  })
-  const standings = recordStandingReads(harness)
-  const stream = captureSkillsStream(harness)
-  try {
-    harness.register()
-    // The real Host stream's subscribe→reread startup frame arrives BEFORE the
-    // launch preflight commits.
-    stream.frame()
-    await preflight.entered
-    assert.equal(standings.length, 0, 'no Host standing RPC may be issued before the preflight settles')
-    assert.deepEqual(notices, [], 'the pending preflight must not paint a selection error')
-
-    workspace.setResolvedWorkspace('ws-host-1', '/host/workspace')
-    preflight.resolve()
-    await waitUntil(() => standings.length === 1, 'the admitted standing read')
-    assert.deepEqual(standings[0]?.location, { kind: 'host-workspace', workspaceId: 'ws-host-1' },
-      'the standing read must use the Host-issued WorkspaceId read AFTER the preflight')
-    assert.equal(standings[0]?.presetId, undefined, 'the effective preset id is read at admission time')
-    await waitUntil(() => harness.surface.isSkillWrapperName('host-skill'),
-      'the served skill is installed as the current wrapper')
-    assert.deepEqual(notices, [], 'the successful admitted read paints no stale selection notice')
-  } finally {
-    preflight.resolve()
-    workspace.dispose()
-    harness.dispose()
-  }
-})
-
-test('B2-RACE-2: a live Session published while the preflight is held wins; no sessionless Host read is issued', async () => {
-  const source = controlledRemoteSource({})
-  const workspace = createWorkspaceNextIntentOwner(undefined)
-  const preflight = deferred()
-  let currentSession: string | undefined
-  const harness = fakeRunnerDeps({
-    remoteSource: source,
-    currentSessionId: () => currentSession,
-    workspace,
-    awaitWorkspacePreflight: preflight.wait,
-  })
-  const standings = recordStandingReads(harness)
-  const stream = captureSkillsStream(harness)
-  try {
-    harness.register()
-    stream.frame()
-    await preflight.entered
-    assert.equal(standings.length, 0)
-    // The first Session commits while the preflight is still held.
-    currentSession = 'session-live'
-    source.script([['live-command']])
-    preflight.resolve()
-    await waitUntil(() => source.reads.length === 1, 'the live catalog read after the preflight')
-    assert.deepEqual(source.reads, [{ sessionId: 'session-live' }],
-      'the re-read live owner owns the refresh: never the sessionless standing target')
-    assert.equal(standings.length, 0, 'no Host standing RPC may run for a live Session')
-  } finally {
-    preflight.resolve()
-    workspace.dispose()
-    harness.dispose()
-  }
-})
-
-test('B2-RACE-3: an unselected surface publishes no automatic standing read, while /reload keeps its explicit notice', async () => {
-  const source = controlledRemoteSource({})
-  const workspace = createWorkspaceNextIntentOwner(undefined)
-  const notices: Array<{ message: string; kind: string | undefined }> = []
-  const harness = fakeRunnerDeps({
-    remoteSource: source,
-    currentSessionId: () => undefined,
-    workspace,
-    awaitWorkspacePreflight: async () => {},
-    notify: (message, kind) => { notices.push({ message, kind }) },
-  })
-  const standings = recordStandingReads(harness)
-  const stream = captureSkillsStream(harness)
-  try {
-    harness.register()
-    stream.frame()
-    await new Promise<void>(resolve => setImmediate(resolve))
-    assert.equal(standings.length, 0,
-      'an automatic invalidation without a confirmed Workspace must issue no Host RPC')
-    assert.deepEqual(notices, [], 'the automatic path must not paint the stale selection error')
-    assert.equal(harness.surface.catalogRefreshAvailable(), true, 'global commands remain available')
-
-    // The EXPLICIT owner refresh keeps the pre-existing selection notice: the
-    // two admission decisions are different, not a blanket silence.
-    const explicit = await harness.surface.requestCatalogRefresh({
-      source: 'reload',
-      target: { kind: 'preset', presetId: 'code' },
-    })
-    assert.equal(explicit.kind, 'applied', 'the explicit reload still runs its standing projection')
-    if (explicit.kind === 'applied') {
-      assert.match(String(explicit.notice), /Select a Host workspace to load skills/u,
-        'an explicit /reload keeps the explicit selection notice')
-    }
-    assert.equal(standings.length, 0, 'the unavailable Workspace is projected locally, never as an RPC')
-  } finally {
-    workspace.dispose()
-    harness.dispose()
-  }
-})
-
-test('B2-RECONNECT: a sessionless generation change waits for the preflight, keeps last-good, then refreshes the current target', async () => {
-  const source = controlledRemoteSource({})
-  const workspace = createWorkspaceNextIntentOwner(undefined)
-  const preflight = deferred()
-  let currentSession: string | undefined = 'session-live'
-  const harness = fakeRunnerDeps({
-    remoteSource: source,
-    currentSessionId: () => currentSession,
-    workspace,
-    awaitWorkspacePreflight: preflight.wait,
-  })
-  const standings = recordStandingReads(harness)
-  try {
-    harness.register()
-    source.script([['host-a']])
-    await harness.surface.refreshLiveCatalogById('session-live')
-    assert.equal(harness.surface.hostOriginClaimOf({ name: 'host-a' })?.claimed, true)
-
-    // The Client lost its Session and reconnected while the launch preflight
-    // is still held: no read, no clear, last-good retained.
-    currentSession = undefined
-    source.replace(undefined)
-    source.replace(source.tokens.b)
-    await preflight.entered
-    assert.deepEqual(source.reads.map(read => read.sessionId), ['session-live'],
-      'a held preflight must not start the reconnect refresh')
-    assert.equal(harness.surface.hostOriginClaimOf({ name: 'host-a' })?.claimed, true,
-      'the last-good Host claim survives the held preflight')
-
-    workspace.setResolvedWorkspace('ws-reconnect', '/host/reconnect')
-    preflight.resolve()
-    await waitUntil(() => standings.length === 1, 'the admitted reconnect standing refresh')
-    assert.deepEqual(standings[0]?.location, { kind: 'host-workspace', workspaceId: 'ws-reconnect' },
-      'the reconnect refresh reads the Workspace confirmed at admission time')
-  } finally {
-    preflight.resolve()
-    workspace.dispose()
-    harness.dispose()
-  }
-})
-
-test('B2-COALESCE: two invalidation frames during one read still perform the follow-up read with the CURRENT target', async () => {
-  const source = controlledRemoteSource({})
-  const workspace = createWorkspaceNextIntentOwner(undefined)
-  const release: Array<() => void> = []
-  const harness = fakeRunnerDeps({
-    remoteSource: source,
-    currentSessionId: () => undefined,
-    workspace,
-    awaitWorkspacePreflight: async () => {},
-    notify: () => {},
-  })
-  const standings = recordStandingReads(harness, async call => {
-    if (call === 1) await new Promise<void>(resolve => { release.push(resolve) })
-    return {
-      catalog: {
-        skills: [{ name: call === 1 ? 'first-skill' : 'second-skill', description: 's', modelInvocable: true }],
-        complete: true,
-      },
-    }
-  })
-  const stream = captureSkillsStream(harness)
-  try {
-    harness.register()
-    workspace.setResolvedWorkspace('ws-coalesce', '/host/coalesce')
-    stream.frame()
-    stream.frame()
-    await waitUntil(() => standings.length === 1, 'the first coalesced read')
-    release[0]?.()
-    await waitUntil(() => standings.length === 2, 'the follow-up read is never dropped')
-    await waitUntil(() => harness.surface.isSkillWrapperName('second-skill'),
-      'the LAST frame\'s catalog is installed')
-    assert.equal(harness.surface.isSkillWrapperName('first-skill'), false,
-      'the superseded first read did not remain installed')
-  } finally {
-    for (const releaseRead of release) releaseRead()
-    workspace.dispose()
-    harness.dispose()
-  }
-})
-
 test('B2-STREAM-ERROR: a failed invalidation stream is visible and an explicit reload re-arms it', async () => {
   const source = controlledRemoteSource({})
   let currentSession: string | undefined = 'session-live'
@@ -1663,7 +1286,7 @@ test('B2-STREAM-ERROR: a failed invalidation stream is visible and an explicit r
   }
 })
 
-/* ── B2-RETIRE: disposal during the preflight wait ─────────────────────── */
+
 
 /** A recording diagnostics sink (only the entries the assertions read). */
 function recordingDiag(): import('../../src/runtime/process/diagnostics.ts').Diag & {
@@ -1684,79 +1307,3 @@ function recordingDiag(): import('../../src/runtime/process/diagnostics.ts').Dia
     errors, infos, debugs,
   }
 }
-
-test('B2-RETIRE: catalog disposal during the preflight wait retires the invalidation continuation without a false failure', async () => {
-  const source = controlledRemoteSource({})
-  const workspace = createWorkspaceNextIntentOwner(undefined)
-  const preflight = deferred()
-  const notices: Array<{ message: string; kind: string | undefined }> = []
-  const diag = recordingDiag()
-  const harness = fakeRunnerDeps({
-    remoteSource: source,
-    currentSessionId: () => undefined,
-    workspace,
-    awaitWorkspacePreflight: preflight.wait,
-    notify: (message, kind) => { notices.push({ message, kind }) },
-    diag,
-  })
-  const standings = recordStandingReads(harness)
-  const stream = captureSkillsStream(harness)
-  try {
-    harness.register()
-    stream.frame()
-    await preflight.entered
-    assert.equal(standings.length, 0)
-    // The surface retires while the continuation is still awaiting the
-    // preflight: the retired refresh slot must be a no-op, not a call through
-    // the disposed coordinator (which used to paint `skill catalog refresh
-    // failed: Cannot read properties of undefined`).
-    harness.surface.disposeCatalog()
-    workspace.setResolvedWorkspace('ws-after-dispose', '/host/after')
-    preflight.resolve()
-    await new Promise<void>(resolve => setImmediate(resolve))
-    assert.deepEqual(notices, [], 'a retired continuation must not paint a refresh failure')
-    assert.deepEqual(diag.errors, [], 'a retired continuation must not log a primary error')
-    assert.equal(standings.length, 0, 'a retired continuation must not issue a Host standing read')
-  } finally {
-    preflight.resolve()
-    workspace.dispose()
-    harness.dispose()
-  }
-})
-
-test('B2-RETIRE-RECONNECT: catalog disposal during the reconnect preflight wait is a silent retirement', async () => {
-  const source = controlledRemoteSource({})
-  const workspace = createWorkspaceNextIntentOwner(undefined)
-  const preflight = deferred()
-  const notices: Array<{ message: string; kind: string | undefined }> = []
-  const diag = recordingDiag()
-  const harness = fakeRunnerDeps({
-    remoteSource: source,
-    currentSessionId: () => undefined,
-    workspace,
-    awaitWorkspacePreflight: preflight.wait,
-    notify: (message, kind) => { notices.push({ message, kind }) },
-    diag,
-  })
-  const standings = recordStandingReads(harness)
-  try {
-    harness.register()
-    // A sessionless reconnect starts its own preflight continuation, then the
-    // catalog is disposed while that continuation is still pending.
-    source.replace(undefined)
-    source.replace(source.tokens.b)
-    await preflight.entered
-    assert.equal(standings.length, 0)
-    harness.surface.disposeCatalog()
-    workspace.setResolvedWorkspace('ws-reconnect-after-dispose', '/host/reconnect-after')
-    preflight.resolve()
-    await new Promise<void>(resolve => setImmediate(resolve))
-    assert.deepEqual(notices, [], 'the retired reconnect continuation must not paint a failure')
-    assert.equal(diag.errors.length, 0, 'the retired reconnect continuation must not log a primary error')
-    assert.equal(standings.length, 0, 'the retired reconnect continuation must not issue a standing read')
-  } finally {
-    preflight.resolve()
-    workspace.dispose()
-    harness.dispose()
-  }
-})

@@ -67,7 +67,6 @@ test('a live catalog read retains last-good failed fields, adopts successful fie
       sessionId: 'session-a',
       signal,
     }),
-    readStanding: async () => { throw new Error('unused') },
     installSnapshot: snapshot => installed.push(snapshot),
     enterCatalogTransition: () => {},
   }, new AbortController().signal, { info() {}, warn() {}, error() {}, debug() {}, dispose() {} })

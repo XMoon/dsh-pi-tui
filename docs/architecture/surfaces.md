@@ -12,7 +12,7 @@ This document consolidates the non-code-derivable Client surface invariants acro
 - **Pickers (`/model`, `/preset`, `/web`, `/acp`, `/schedule`)**:
   - Each command owns one single Host read/write authority (e.g. `src/tui/commands/models.ts` for `/model` and `/preset`) shared by PiTUI and TSP renderers without duplicating business logic.
   - `/web`, `/acp`, and `/schedule` are sessionless local/Host management commands — they **never** create/open a Session, submit a prompt, or call a model (`/schedule <text>` is rejected).
-  - `/model` `Save default` on a Remote first-owner activation must respect published-error settlement (a global-default save cannot mask or bypass session startup failure).
+  - `/model` and `/preset` require a live Session: in the sessionless empty state both refuse with `Select a workspace or session first (/sessions)` and open no picker; selecting a Host Workspace immediately binds a real blank Session.
 - **Save Location**: Filesystem UI inside the editor/modal seat — never an agent Question, and truncated/off-frame verbs are never hit targets.
 - **Task Quick**: Lightweight composer accessory band; any blocking owner (modal, lease, session switch) terminates it immediately.
 - **Todo dock**: Fullscreen todo-dock clicks stay within the dock interaction loop without leaking focus to the transcript.
@@ -53,6 +53,6 @@ This document consolidates the non-code-derivable Client surface invariants acro
 
 ## 6. Surface Catalog: Commands, Skills & Standing Scope
 
-- **Cold discovery (standing scope)**: Human skills and commands remain discoverable **without** creating an Agent/Session or writing Session state. Remote sessionless skill metadata is Host-owned (Client never scans its own filesystem as a substitute; unknown/revoked workspace IDs fail closed).
+- **Cold discovery**: The Client performs no sessionless standing catalog refresh or workspace-scoped skill read; commands and human skills are discovered through a live Session. Selecting a Host Workspace immediately binds a real blank Session, while the Host `piTuiSkills/standing` endpoint remains only for `local/3` cross-build compatibility.
 - **Refresh ownership**: Every catalog refresh (`src/app/command/catalog-refresh.ts`) names its target and epoch; only the latest epoch for the current owner commits (a same-preset switch never leaks the previous workspace's skills).
 - **Command-line precedence**: Genuine Host commands always win over skill wrappers. A failing source group fails loud and removes the whole group (never shadows or leaves stale rows). Line ownership is line-level (`matchEnter`).

@@ -12,9 +12,7 @@
  *   dispatch, re-validate the ORIGINAL scope after an await);
  * - the stats / read facades (the owner's running state, routing, approval
  *   override, folded stats and last assistant text);
- * - the catalog refresh facades (a LIVE session's agent-scoped refresh plus
- *   the sessionless STANDING preset refresh — never downgraded one into the
- *   other);
+ * - the catalog refresh facade (a LIVE session's agent-scoped refresh);
  * - the prompt-admission facade and the `SessionRuntime.withWriter` exposure.
  *
  * It NEVER sees a Direct module, a Host Agent or a raw `ctx.*` service: every
@@ -74,8 +72,6 @@ export interface CommandRuntimeSurface {
   /** The LIVE agent-scoped catalog refresh (exact owner + generation captured
    *  in the same synchronous step). */
   refreshLiveCatalog(sessionId: string, source: CatalogRefreshSource): Promise<CatalogRefreshOutcome>
-  /** The sessionless STANDING preset refresh (no Agent, no session). */
-  refreshStandingCatalog(presetId: string | undefined, source: CatalogRefreshSource): Promise<CatalogRefreshOutcome>
   /** The owner-resolved per-Agent prompt/image admission window. */
   promptAdmission<T>(sessionId: string, line: string, task: () => Promise<T> | T): Promise<T>
 }
@@ -121,8 +117,6 @@ export interface CommandRuntime {
    *  read settles. Accepts a sessionless-capable capture so /preset's live
    *  branch can pass the scope it fences with. */
   refreshSessionCatalog(scope: SessionScope, source: CatalogRefreshSource): Promise<CatalogRefreshOutcome>
-  /** Refresh the sessionless STANDING catalog of `presetId`. */
-  refreshStandingCatalog(presetId: string | undefined, source: CatalogRefreshSource): Promise<CatalogRefreshOutcome>
   /** `SessionRuntime.withWriter`: the scope-bound writer admission. */
   withWriter<T>(scope: LiveSessionScope, task: () => Promise<T> | T): Promise<T>
   /** The owner-resolved prompt/image admission of the exact scope owner. */
@@ -211,7 +205,6 @@ export function bindCommandRuntime(deps: CommandRuntimeDeps): CommandRuntime {
       }
       return outcome
     },
-    refreshStandingCatalog: (presetId, source) => deps.surface.refreshStandingCatalog(presetId, source),
     withWriter: (scope, task) => deps.session.withWriter(scope, task),
     withPromptAdmission: (scope, line, task) => deps.surface.promptAdmission(liveSessionId(scope), line, task),
   }

@@ -108,9 +108,9 @@ function fakePresetPort(options: {
   }
 }
 
-/* ------------------------------------------------- real sessionless chain */
+/* ------------------------------------------------ real live-blank chain */
 
-test('real /preset: immediate Loading → Ready Catalog → pointer browse/Details/Back → explicit Use next', async () => {
+test('real /preset: immediate Loading → Ready Catalog → pointer browse/Details/Back → explicit Use session', async () => {
   const gate = deferred<unknown>()
   let rosterCalls = 0
   const t = setup({
@@ -127,7 +127,7 @@ test('real /preset: immediate Loading → Ready Catalog → pointer browse/Detai
   // The intermediate Loading frame is observable BEFORE the read settles.
   await waitForText(t, 'Agent presets')
   assert.ok(viewOf(t.vt).includes('Loading agent presets…'), `the Catalog must mount in Loading:\n${viewOf(t.vt)}`)
-  assert.ok(!viewOf(t.vt).includes('Use next'), 'no write action before the roster settles')
+  assert.ok(!viewOf(t.vt).includes('Use session'), 'no write action before the roster settles')
   gate.resolve(ROSTER_DTO)
   await waitForText(t, 'Standard mode (standard)')
   assert.equal(rosterCalls, 1, 'one command-owned roster read')
@@ -141,7 +141,6 @@ test('real /preset: immediate Loading → Ready Catalog → pointer browse/Detai
   sgrRelease(t.vt, ptcCol, ptcRow)
   await t.vt.waitForRender()
   assert.ok(!viewOf(t.vt).includes('Preset details'), `the first click only browses:\n${viewOf(t.vt)}`)
-  assert.equal(t.pending.value, undefined, 'browsing never stages a preset')
 
   // SECOND click on the now-selected row opens the read-only Details.
   const selectedRow = rowOf(t.vt, '[draft]')
@@ -150,9 +149,8 @@ test('real /preset: immediate Loading → Ready Catalog → pointer browse/Detai
   sgrRelease(t.vt, selectedCol, selectedRow)
   await waitForText(t, 'Preset details · PTC mode')
   assert.ok(viewOf(t.vt).includes('ID') && viewOf(t.vt).includes('ptc'), viewOf(t.vt))
-  assert.ok(viewOf(t.vt).includes('Use next') && viewOf(t.vt).includes('Set default') && viewOf(t.vt).includes('Enter actions'),
+  assert.ok(viewOf(t.vt).includes('Use session') && viewOf(t.vt).includes('Set default') && viewOf(t.vt).includes('Enter actions'),
     `Details carries the shared writer bar and the Enter hint:\n${viewOf(t.vt)}`)
-  assert.equal(t.pending.value, undefined)
 
   // The Back row is the pointer way back; query/selection survive.
   clickText(t, 'Back [Esc]')
@@ -170,14 +168,11 @@ test('real /preset: immediate Loading → Ready Catalog → pointer browse/Detai
   clickText(t, 'Back [Esc]')
   await waitForText(t, 'Agent presets')
   assert.ok(viewOf(t.vt).includes('rev'), 'Back keeps the search query')
-  assert.equal(t.pending.value, undefined, 'both reading journeys are zero-write')
 
   // The explicit bottom action is the ONE writer.
-  clickText(t, 'Use next')
-  await waitUntil(() => t.pending.value === 'reviewer', 'the pending preset stage')
-  assert.deepEqual(t.ensureCalls, [], 'Use next never creates a Session')
-  assert.deepEqual(t.presets.selected, [], 'a sessionless subject never writes the Host')
+  clickText(t, 'Use session')
   await waitUntil(() => !viewOf(t.vt).includes('Agent presets'), 'the panel close after the committed action')
+  assert.deepEqual(t.presets.selected, ['reviewer'], 'the explicit action switches the live blank Session')
 })
 
 /* ------------------------------------------------ roster read lifecycle */
@@ -231,12 +226,11 @@ test('a late roster response after the panel was closed paints no ghost', async 
   await new Promise<void>(resolve => setImmediate(resolve))
   await t.vt.waitForRender()
   assert.ok(!viewOf(t.vt).includes('Agent presets'), `a late read must never reopen the panel:\n${viewOf(t.vt)}`)
-  assert.equal(t.pending.value, undefined)
 })
 
 /* ------------------------------------------------------- default writer */
 
-test('the explicit Set default action runs the ONE Config writer and refreshes only when unmasked', async () => {
+test('the explicit Set default action runs the ONE Config writer without a sessionless catalog refresh', async () => {
   const mutated: { ns: string; patch: unknown[] }[] = []
   const t = setup({
     settings: {
@@ -252,39 +246,14 @@ test('the explicit Set default action runs the ONE Config writer and refreshes o
   await t.vt.waitForRender()
   t.vt.sendInput(TAB)
   await t.vt.waitForRender()
-  t.vt.sendInput(TAB) // Use next -> Set default
+  t.vt.sendInput(TAB) // Use session -> Set default
   await t.vt.waitForRender()
   t.vt.sendInput(ENTER)
   await waitUntil(() => mutated.length === 1, 'the Config write')
   assert.deepEqual(mutated[0]?.patch, [{ op: 'set', path: ['selectedDefault'], value: 'ptc' }])
-  await waitUntil(() => t.refreshes.length === 1, 'the standing refresh')
-  assert.deepEqual(t.refreshes[0]?.target, { kind: 'preset', presetId: 'ptc' })
-  assert.equal(t.pending.value, undefined, 'Set default never rewrites the pending preset')
+  assert.deepEqual(t.refreshes, [], 'a default change performs no sessionless standing catalog refresh')
   await waitForText(t, 'new-session default set: ptc')
   t.app.dispose()
-
-  // A masked effective preset (pending/launch override) suppresses the refresh.
-  mutated.length = 0
-  const masked = setup({
-    effectivePresetId: 'standard',
-    settings: {
-      get: () => undefined,
-      mutate: async (ns, patch) => { mutated.push({ ns, patch }); return undefined },
-    },
-    refreshCatalog: async () => ({ kind: 'applied', snapshot: {} as never }),
-  })
-  await masked.run('')
-  await waitForText(masked, 'Agent presets')
-  await waitForText(masked, 'Standard mode (standard)')
-  masked.vt.sendInput(DOWN)
-  await masked.vt.waitForRender()
-  masked.vt.sendInput(TAB)
-  await masked.vt.waitForRender()
-  masked.vt.sendInput(TAB)
-  await masked.vt.waitForRender()
-  masked.vt.sendInput(ENTER)
-  await waitUntil(() => mutated.length === 1, 'the masked Config write')
-  assert.deepEqual(masked.refreshes, [], 'a masked default change must not refresh the standing catalog')
 })
 
 /* ------------------------------------------------------- all outcomes */
@@ -483,13 +452,12 @@ test('AltScreen pointer negatives: stale press after resize, disabled action and
   await waitForText(t, 'Standard mode (standard)')
   // A press, then a terminal resize, then the release: the geometry moved, so
   // nothing may commit.
-  let row = rowOf(t.vt, 'Use next')
-  let col = cellIndexOf(t.vt, row, 'Use next') + 2
+  let row = rowOf(t.vt, 'Use session')
+  let col = cellIndexOf(t.vt, row, 'Use session') + 2
   sgrPress(t.vt, col, row)
   t.vt.resize(80, 24)
   await t.vt.waitForRender()
   sgrRelease(t.vt, col, row)
-  assert.equal(t.pending.value, undefined, 'a release against resized geometry writes nothing')
 
   // A disabled action has no painted pointer target.
   row = rowOf(t.vt, 'Set default')
@@ -497,18 +465,16 @@ test('AltScreen pointer negatives: stale press after resize, disabled action and
   sgrPress(t.vt, col, row)
   sgrRelease(t.vt, col, row)
   await t.vt.waitForRender()
-  assert.equal(t.pending.value, undefined, 'the default row installs nothing through Set default')
   assert.deepEqual(t.presets.selected, [])
 
   // Press on one action, release on another: no action runs.
-  const useRow = rowOf(t.vt, 'Use next')
-  const useCol = cellIndexOf(t.vt, useRow, 'Use next') + 2
+  const useRow = rowOf(t.vt, 'Use session')
+  const useCol = cellIndexOf(t.vt, useRow, 'Use session') + 2
   const closeRow = rowOf(t.vt, 'Close [Esc]')
   const closeCol = cellIndexOf(t.vt, closeRow, 'Close [Esc]') + 2
   sgrPress(t.vt, useCol, useRow)
   sgrRelease(t.vt, closeCol, closeRow)
   await t.vt.waitForRender()
-  assert.equal(t.pending.value, undefined, 'a press/release mismatch writes nothing')
   assert.ok(viewOf(t.vt).includes('Agent presets'), 'a mismatched release also does not close')
 })
 
@@ -518,16 +484,13 @@ test('real /preset: Details reader Enter focuses first; the second Enter writes 
   await waitForText(t, 'Standard mode (standard)')
   t.vt.sendInput('\r')
   await waitForText(t, 'Preset details · Standard mode')
-  assert.equal(t.pending.value, undefined, 'opening Details never writes')
   assert.ok(viewOf(t.vt).includes('Enter actions'), viewOf(t.vt))
   t.vt.sendInput('\r')
   await t.vt.waitForRender()
-  assert.ok(viewOf(t.vt).includes('Use next [Enter]'), `the first Enter only focuses:\n${viewOf(t.vt)}`)
-  assert.equal(t.pending.value, undefined, 'the focus move is zero-write')
+  assert.ok(viewOf(t.vt).includes('Use session [Enter]'), `the first Enter only focuses:\n${viewOf(t.vt)}`)
   t.vt.sendInput('\r')
-  await waitUntil(() => t.pending.value === 'standard', 'the explicit Details Use write')
   await waitUntil(() => !viewOf(t.vt).includes('Agent presets'), 'the panel closes after the write')
-  assert.deepEqual(t.ensureCalls, [], 'Use next still creates no Session')
+  assert.deepEqual(t.ensureCalls, [], 'Use session still creates no Session')
 })
 
 test('real /preset: Details Tab→Tab→Enter saves the default and syncs the blank Session', async () => {

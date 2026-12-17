@@ -206,7 +206,7 @@ function noticeTone(pane: TspPane, value: string): string | undefined {
 
 function onCatalogue(pane: TspPane): boolean {
   const title = String(props(pane).title ?? '')
-  return title === 'Switch model' || title === 'Choose default model'
+  return title === 'Switch model'
 }
 
 /** A wide pane: 160 columns at the fixture's 8px cell. */
@@ -392,7 +392,6 @@ const twinEffortDirectory: ModelPickerDirectory = {
  */
 async function mounted(
   t: { onTestFinished(fn: () => unknown): void },
-  subject = { sessionless: true },
   paneOptions: Parameters<typeof installTspPane>[0] = { modelPicker: true },
   entry: 'models' | 'effort' = 'models',
 ) {
@@ -424,7 +423,6 @@ async function mounted(
   let reject!: (reason: unknown) => void
   let retries = 0
   const handle = renderer.modelPresentation.open({
-    subject,
     entry,
     isCurrent: () => true,
     retry: () => {
@@ -516,14 +514,14 @@ test('native Model: the catalogue browses, drafts in its own strip and writes on
   const { pane } = m
   // The narrow catalogue is the SAME picker as the wide one: no provider sidebar,
   // no preview region, and the ONE write named for what it really does.
-  assert.equal(props(pane).title, 'Choose default model')
+  assert.equal(props(pane).title, 'Switch model')
   assert.equal(props(pane).subtitle, 'Tab effort', 'the panel carries exactly ONE short hint, naming the strip Tab reaches')
   assert.equal(props(pane).size, 'md')
   assert.equal(props(pane).preview, 'none', 'a narrow pane paints no preview region')
   assert.equal(props(pane).focus, 'list')
   assert.equal(props(pane).scopes, undefined, 'the list-first catalogue has no provider sidebar')
-  assert.deepEqual(props(pane).current, [], 'sessionless never fabricates a current badge')
-  assert.deepEqual(actionLabels(pane), ['Cancel', 'Save default'])
+  assert.deepEqual(props(pane).current, [SAME_A], 'the live configured row carries the current badge')
+  assert.deepEqual(actionLabels(pane), ['Cancel', 'Switch'])
   assert.equal((props(pane).strip as { label?: string }).label, 'Reasoning Effort')
   assert.deepEqual(stripValues(pane), ['\u0000provider-default', 'low', 'high'])
   assert.equal(stripOn(pane), 'high')
@@ -536,7 +534,7 @@ test('native Model: the catalogue browses, drafts in its own strip and writes on
   assert.equal(rowOf(SAME_A)?.label, 'Twin')
   assert.deepEqual(rowOf(SAME_A)?.mark, { text: 'A', seed: 'a' })
   assert.equal(rowOf(SAME_A)?.title, 'same')
-  assert.deepEqual(rowOf(SAME_A)?.badges, [{ text: 'default' }], 'the directory fact, never the highlight')
+  assert.deepEqual(rowOf(SAME_A)?.badges, [{ text: 'current' }, { text: 'default' }], 'the directory facts, never the highlight')
   // The rows carry NO per-row effort fact any more: the effort lives in the
   // page's own strip below the list (see the strip suite), and neither the retired
   // fact column nor a per-row `facts` record may come back.
@@ -846,7 +844,7 @@ test('native Model K2: Enter never writes from the list; the write is the focuse
   assert.equal(m.writes.length, 0, 'a strip arrow never writes')
   pane.key('\t')
   await waitUntil('primary focused', () => String(actionOf(pane, 'apply')?.label).endsWith('[Enter]'))
-  assert.equal(actionOf(pane, 'apply')?.label, 'Save default [Enter]')
+  assert.equal(actionOf(pane, 'apply')?.label, 'Switch [Enter]')
   pane.key('\r')
   await waitUntil('write from the primary action', () => m.writes.length === 1)
   assert.deepEqual(m.writes, [{ provider: 'a', model: 'same', reasoningEffort: 'low' }],
@@ -869,7 +867,7 @@ test('native Model: the action bar per page and phase offers only what it can ru
   // Retry row live at the end of the list.
   assert.equal(props(pane).size, 'md', 'the fixture pane is the narrow catalogue')
   assert.deepEqual(actionIds(pane), ['close', 'apply'])
-  assert.deepEqual(actionLabels(pane), ['Cancel', 'Save default'])
+  assert.deepEqual(actionLabels(pane), ['Cancel', 'Switch'])
   assert.equal(
     ((props(pane).items ?? []) as Array<Record<string, unknown>>).some((item) => item.id === FAILURE_RETRY_ID),
     true,
@@ -900,7 +898,7 @@ test('native Model: the action bar per page and phase offers only what it can ru
   await waitUntil('a backdrop-style close still dismisses the panel', () => readerNode(pane) === undefined)
   m.handle.close()
   // A LIVE subject names the same action differently: it switches the Session.
-  const live = await mounted(t, { sessionless: false })
+  const live = await mounted(t)
   await live.ready()
   assert.equal(actionOf(live.pane, 'apply')?.label, 'Switch')
   assert.equal(actionOf(live.pane, 'apply')?.primary, true)
@@ -990,7 +988,6 @@ test('native Model: proven refusal stays usable, uncertain settlement closes, su
   for (const outcome of ['rejected', 'cancelled', 'unsupported', 'indeterminate', 'superseded'] as const) {
     let resolve!: (outcome: ModelApplyOutcome) => void
     const handle = renderer.modelPresentation.open({
-      subject: { sessionless: false },
       entry: 'models',
       isCurrent: () => true,
       retry: () => assert.fail('no read failure in this scenario'),
@@ -1028,7 +1025,7 @@ test('native Model: proven refusal stays usable, uncertain settlement closes, su
 })
 
 test('native Model: a refusal keeps the catalogue and the draft the strip chose', async (t) => {
-  const m = await mounted(t, { sessionless: false })
+  const m = await mounted(t)
   await m.ready()
   const { pane } = m
   const onId = (): string | undefined => ((props(pane).strip as { items?: Array<Record<string, unknown>> } | undefined)?.items ?? [])
@@ -1100,7 +1097,7 @@ test('native Model: resize keeps the panel and every page stays reachable', asyn
   await resize(pane, 100)
   assert.equal(props(pane).preview, 'none', 'and it asks for no preview region')
   assert.equal(props(pane).scopes, undefined, 'the list-first catalogue has no provider sidebar')
-  assert.equal(props(pane).title, 'Choose default model')
+  assert.equal(props(pane).title, 'Switch model')
   assert.equal(
     (props(pane).items as Array<Record<string, unknown>>).some((item) => item.disabled !== undefined),
     false,
@@ -1197,114 +1194,6 @@ test('native Model: browsing, effort, graphemes, modal and stale receiver fences
   action(pane, 'apply', undefined, beforeHydration)
   await waitFixedSlice(30)
   assert.equal(m.writes.length, 0)
-})
-
-test('production /model: sessionless pending save, close/reopen and settled default', async (t) => {
-  const life = testLifecycle({ after: t.onTestFinished }),
-    home = life.tempDir('dsh-tsp-model-default-')
-  let release!: () => void
-  const gate = new Promise<void>((r) => {
-    release = r
-  })
-  const saved: unknown[] = []
-  const boot = await ownTspBoot({
-    life,
-    home,
-    logFile: home + '/diag.log',
-    modelPicker: true,
-    saveDefault: async (next) => {
-      saved.push(next)
-      await gate
-    },
-  })
-  try {
-    await waitUntil('renderer ready', () => boot.pane.output.text().includes('dock.composer'))
-    boot.pane.key('/model\r')
-    await waitUntil(
-      'classified /model opens native picker',
-      () => props(boot.pane).state === 'ready',
-    )
-    // The wide shell (and its `subtitle` slot) is the pane past the measured
-    // native side-preview boundary; the fixture's own pane is compact.
-    await resize(boot.pane, WIDE_COLS)
-    assert.equal(props(boot.pane).title, 'Choose default model')
-    assert.equal(actionOf(boot.pane, 'apply')?.label, 'Save default')
-    assert.equal(saved.length, 0)
-    assert.equal(boot.harness.createdSessions.length, 0)
-    browse(boot.pane, JSON.stringify(['p', 'm2']))
-    await waitUntil('m2 browse', () => props(boot.pane).selected === JSON.stringify(['p', 'm2']))
-    assert.equal(saved.length, 0)
-    // Shift+Tab wraps the ring straight onto the Primary Action.
-    boot.pane.key('\u001b[Z')
-    boot.pane.key('\r')
-    await waitUntil('original default persistence sink', () => saved.length === 1)
-    assert.deepEqual(saved, [{ provider: 'p', model: 'm2' }])
-    assert.equal(boot.harness.createdSessions.length, 0, 'default selection must not create a session')
-    await waitUntil('pending action', () => actionOf(boot.pane, 'apply')?.label === 'Selecting…')
-    const firstPanel = picker(boot.pane)!.id
-    boot.pane.key('\u001b')
-    await waitUntil('close picker', () => picker(boot.pane) === undefined)
-    boot.pane.key('/model\r')
-    await waitUntil('reopened old default', () => props(boot.pane).state === 'ready')
-    const id = picker(boot.pane)!.id
-    // One identity per PANEL, never across panels: a node id from the panel that closed
-    // must not be able to act on the one that replaced it (the SDK routes by id, and the
-    // id is the only thing an event carries besides its payload).
-    assert.notEqual(id, firstPanel, 'a reopened panel gets its own node identity')
-    browse(boot.pane, JSON.stringify(['p', 'm2']), firstPanel)
-    await waitFixedSlice(20)
-    assert.equal(picker(boot.pane)!.id, id, "the retired panel's id cannot act on the new one")
-    release()
-    await waitFixedSlice(60)
-    assert.equal(picker(boot.pane)!.id, id)
-    boot.pane.key('\u001b')
-    await waitUntil('close again', () => picker(boot.pane) === undefined)
-    boot.pane.key('/model\r')
-    await waitUntil('authoritative saved default', () => props(boot.pane).selected === JSON.stringify(['p', 'm2']))
-    assert.deepEqual(props(boot.pane).current, [])
-    assert.equal(saved.length, 1)
-    assert.equal(boot.harness.createdSessions.length, 0)
-  } finally {
-    release()
-    await boot.settle() // reason: await the owned Context/Fiber teardown
-  }
-})
-
-test('production /model: failed default remains indeterminate and reconciles from Host read', async (t) => {
-  const life = testLifecycle({ after: t.onTestFinished }),
-    home = life.tempDir('dsh-tsp-model-unknown-')
-  let saves = 0
-  const boot = await ownTspBoot({
-    life,
-    home,
-    logFile: home + '/diag.log',
-    modelPicker: true,
-    saveDefault: async () => {
-      saves++
-      throw new Error('disk failure')
-    },
-  })
-  try {
-    await waitUntil('renderer ready', () => boot.pane.output.text().includes('dock.composer'))
-    boot.pane.key('/model\r')
-    await waitUntil('picker ready', () => props(boot.pane).state === 'ready')
-    await resize(boot.pane, WIDE_COLS)
-    // Shift+Tab wraps straight onto the Primary Action.
-    boot.pane.key('\u001b[Z')
-    boot.pane.key('\r')
-    await waitUntil('original indeterminate notice', () =>
-      boot.pane.output.text().includes('default may still land'),
-    )
-    await waitUntil('indeterminate dismisses', () => picker(boot.pane) === undefined)
-    assert.equal(saves, 1)
-    boot.pane.key('/model\r')
-    await waitUntil('read reconciliation', () => props(boot.pane).state === 'ready')
-    assert.equal(props(boot.pane).title, 'Choose default model')
-    assert.deepEqual(props(boot.pane).current, [], 'sessionless never paints a current model')
-    assert.equal(boot.harness.createdSessions.length, 0)
-  } finally {
-    await boot.settle() // reason: await the owned Context/Fiber teardown
-  }
 })
 
 test('native Model: Esc clears the search filter first, then closes', async (t) => {
@@ -1421,7 +1310,7 @@ test('native Model: every visible action is keyboard reachable and never a no-op
   const { pane } = m
   // The catalogue: the ONE write plus its way out, and nothing else.
   assert.deepEqual(actionIds(pane), ['close', 'apply'])
-  assert.deepEqual(actionLabels(pane), ['Cancel', 'Save default'])
+  assert.deepEqual(actionLabels(pane), ['Cancel', 'Switch'])
   pane.key('\u001b[Z')
   await waitUntil('the catalogue bar owns the keyboard', () => focusCue(pane, 'apply'))
   pane.key('\u001b[D')
@@ -1749,7 +1638,7 @@ test('native Model: a description is never spent on a catalogue row, and the Rea
 })
 
 test('native Model: every Details fact reaches the Reader COMPLETE and wraps by kind', async (t) => {
-  const m = await mounted(t, { sessionless: false })
+  const m = await mounted(t)
   const longProvider = `${'W'.repeat(240)} 供应商`
   const modelId = 'anthropic/claude-3.7-sonnet:thinking'
   const description = `${'Long description '.repeat(35)}\n\n${'a'.repeat(39)}🚀z 中文描述`
@@ -1890,7 +1779,7 @@ test('native Model: a write that THROWS reaches the Reader as a failure too', as
 /* -------------------------------------------------- content/readability paths */
 
 test('native Model: Current and Default facts come from the directory, not the row', async (t) => {
-  const live = await mounted(t, { sessionless: false })
+  const live = await mounted(t)
   await live.ready({
     current: { provider: 'a', model: 'same', reasoningEffort: 'high' },
     directory: {
@@ -1911,12 +1800,6 @@ test('native Model: Current and Default facts come from the directory, not the r
   assert.equal(facts.get('reader-kv-configuration:Current'), 'a · same · high', `live Current fact: ${JSON.stringify([...facts])}`)
   assert.equal(facts.get('reader-kv-configuration:Default'), 'b · same · low', 'the persisted default keeps its own effort')
   live.handle.close()
-  const sessionless = await mounted(t)
-  await sessionless.ready()
-  await openDetails(sessionless.pane)
-  const plainFacts = readerFacts(sessionless.pane)
-  assert.equal(plainFacts.has('reader-kv-configuration:Current'), false, 'a sessionless panel never paints a Current fact')
-  assert.equal(plainFacts.get('reader-kv-configuration:Default'), 'a · same · high')
 })
 
 test('native Model: a model without efforts paints no strip and invents no candidate', async (t) => {
@@ -1974,7 +1857,7 @@ test('native Model: a model without efforts paints no strip and invents no candi
  * explicit notice instead of guessing a value.
  */
 test('native Model effort entry: the first hydrated catalogue lands on the current row\'s strip', async (t) => {
-  const m = await mounted(t, { sessionless: false }, { modelPicker: true }, 'effort')
+  const m = await mounted(t, { modelPicker: true }, 'effort')
   await m.ready()
   const { pane } = m
   // The relocation happens only AFTER the first authoritative read settles:
@@ -2001,7 +1884,7 @@ test('native Model effort entry: the first hydrated catalogue lands on the curre
 })
 
 test('native Model effort entry: no effort metadata keeps the catalogue and states the reason', async (t) => {
-  const m = await mounted(t, { sessionless: false }, { modelPicker: true }, 'effort')
+  const m = await mounted(t, { modelPicker: true }, 'effort')
   // The CURRENT model advertises no candidates (provider B's plain model), so
   // the strip cannot be offered: the panel stays a normal catalogue and the
   // notice says why — no invented `medium`, no second page.
@@ -2038,7 +1921,7 @@ test('native Model effort entry: no effort metadata keeps the catalogue and stat
 })
 
 test('native Model effort entry: a Retry/re-read never repeats the relocation', async (t) => {
-  const m = await mounted(t, { sessionless: false }, { modelPicker: true }, 'effort')
+  const m = await mounted(t, { modelPicker: true }, 'effort')
   await m.ready()
   const { pane } = m
   assert.equal(props(pane).focus, 'strip', 'the first hydration relocated to the strip')
@@ -2069,10 +1952,9 @@ test('native Model effort entry: a superseded panel never relocates a newer one'
   // SAME renderer — exactly the production shape (`presentation.open` retires
   // the previous panel). The retired handle's late `setDirectory` is inert
   // (isDisposed), so no cross-panel zone write can reach the newer panel.
-  const m = await mounted(t, { sessionless: false }, { modelPicker: true }, 'effort')
+  const m = await mounted(t, { modelPicker: true }, 'effort')
   const retired = m.handle
   const second = m.renderer.modelPresentation!.open({
-    subject: { sessionless: false },
     entry: 'effort',
     isCurrent: () => true,
     retry() {},
@@ -2529,7 +2411,6 @@ test('native Model: a Focus queued behind a stalled frame credit flushes only th
   m.handle.close()
   const writes: unknown[] = []
   const again = m.renderer.modelPresentation!.open({
-    subject: { sessionless: true },
     entry: 'models',
     isCurrent: () => true,
     retry: () => {},
@@ -2563,7 +2444,7 @@ test('native Model: a pane WITHOUT the kv kind still opens the complete text Rea
   // for its fact rows, and NO `kv`. The command must still be admitted, the Reader
   // must still carry every fact in its ORIGINAL text form, and nothing may become
   // a write because the display capability is missing.
-  const m = await mounted(t, { sessionless: false }, {
+  const m = await mounted(t, {
     kinds: ['col', 'card', 'section', 'md', 'code', 'badge', 'tool', 'picker', 'row', 'overlay', 'text'],
     features: ['flow', 'styles'],
   })
@@ -2595,7 +2476,7 @@ test('native Model: a gridded fact keeps the SAME sanitizer as the text branch',
   // `kv` branch must not become a second, unsanitised path to the wire: control bytes
   // the text branch already removed stay removed inside a `v`, and a CJK or unbroken
   // run still arrives WHOLE.
-  const m = await mounted(t, { sessionless: false })
+  const m = await mounted(t)
   const hostile = 'Alpha\u001b]52;c;ZWN5aA==\u0007 Provider\u001b[31m\u0007'
   const cjkId = 'model/完整可读-identifier'
   await resize(m.pane, WIDE_COLS)

@@ -263,49 +263,21 @@ test('the same authenticated Host namespace answers read-only Host completion', 
   }
 })
 
-test('a sessionless Workspace target answers from the official Host workspaceRegistry without a Session', async t => {
-  const life = testLifecycle({ after: t.onTestFinished })
-  const wire = await mountWire(life, 'm6-g14-real-gateway-completion-workspace')
-  try {
-    // The Workspace root is the fixture anchor; a unique Host-side file makes
-    // the path answer local to THIS Workspace instead of any Client fact.
-    const marker = 'g14-workspace-marker-20261113.txt'
-    const { writeFileSync } = await import('node:fs')
-    writeFileSync(join(wire.host.anchorDir, marker), 'workspace\n')
-    const workspace = await wire.host.ctx.workspaceRegistry.create(wire.host.anchorDir)
-    const workspaceId = String(workspace.id)
-    const commands = await wire.completion.complete({
-      target: { kind: 'workspace', workspaceId },
+test('the Client refuses a Workspace completion target with ZERO Host dispatch', async () => {
+  const { namespace, calls } = completionNamespace()
+  const port = new RemoteHostShellCompletionPort(namespace, generationOf())
+  for (const target of [
+    { kind: 'workspace' as const, workspaceId: 'workspace-a' },
+    { kind: 'workspace' as const, workspaceId: 'workspace-a', selectionRevision: 2 },
+    { kind: 'unselected' as const },
+  ]) {
+    assert.deepEqual(await port.complete({
+      target,
       request: { kind: 'commands', prefix: 'ba' },
       signal: new AbortController().signal,
-    })
-    assert.equal(commands.kind, 'ok', JSON.stringify(commands))
-    if (commands.kind !== 'ok') throw new Error('sessionless Host Workspace command completion was unavailable')
-    assert.ok(commands.candidates.includes('bash'))
-    const paths = await wire.completion.complete({
-      target: { kind: 'workspace', workspaceId },
-      request: { kind: 'paths', prefix: 'g14-workspace' },
-      signal: new AbortController().signal,
-    })
-    assert.equal(paths.kind, 'ok', JSON.stringify(paths))
-    if (paths.kind !== 'ok') throw new Error('sessionless Host Workspace path completion was unavailable')
-    assert.ok(paths.candidates.some(candidate => candidate.startsWith('g14-workspace-marker-')),
-      `the workspace path candidates were ${JSON.stringify(paths.candidates)}`)
-    const unknown = await wire.completion.complete({
-      target: { kind: 'workspace', workspaceId: 'not-a-registered-workspace' },
-      request: { kind: 'commands', prefix: 'ba' },
-      signal: new AbortController().signal,
-    })
-    assert.equal(unknown.kind, 'unavailable', 'an unregistered Workspace id is a definite unavailable fact')
-    const unselected = await wire.completion.complete({
-      target: { kind: 'unselected' },
-      request: { kind: 'commands', prefix: 'ba' },
-      signal: new AbortController().signal,
-    })
-    assert.equal(unselected.kind, 'unavailable', 'an unselected scope never fabricates an answer')
-  } finally {
-    await wire.dispose()
+    }), { kind: 'unavailable', reason: 'Host shell completion requires a live Session' })
   }
+  assert.deepEqual(calls, [], 'sessionless completion never reaches the Host completeWorkspace endpoint')
 })
 
 // ── Remote adapter mapping (unary outcomes, not a transport stream) ─────────
@@ -382,12 +354,10 @@ test('the Remote completion adapter dispatches each target to its own official m
     request: { kind: 'commands', prefix: 'ba' },
     signal: new AbortController().signal,
   })
-  assert.deepEqual(calls, [
-    { method: 'complete', id: 'session-a' },
-    { method: 'completeWorkspace', id: 'workspace-a' },
-  ], 'an unselected target dispatches nothing')
+  assert.deepEqual(calls, [{ method: 'complete', id: 'session-a' }],
+    'only a live Session target dispatches; workspace and unselected targets dispatch nothing')
   assert.deepEqual(session, { kind: 'ok', candidates: ['session-candidate'] })
-  assert.deepEqual(workspace, { kind: 'ok', candidates: ['workspace-candidate'] })
+  assert.deepEqual(workspace, { kind: 'unavailable', reason: 'Host shell completion requires a live Session' })
   assert.equal(unselected.kind, 'unavailable')
 })
 
@@ -400,7 +370,7 @@ test('a completion reply that lands after the Connection generation changed is s
   const { namespace } = completionNamespace()
   const delayed: PiTuiHostUserShellNamespace = {
     ...namespace,
-    completeWorkspace: async () => {
+    complete: async () => {
       current = {}
       return { ok: true, value: { kind: 'ok', candidates: ['late'] } }
     },
@@ -408,7 +378,7 @@ test('a completion reply that lands after the Connection generation changed is s
   const port = new RemoteHostShellCompletionPort(delayed, generation)
   await assert.rejects(
     () => port.complete({
-      target: { kind: 'workspace', workspaceId: 'workspace-a' },
+      target: { kind: 'session', sessionId: 'session-a' },
       request: { kind: 'commands', prefix: 'ba' },
       signal: new AbortController().signal,
     }),
@@ -420,18 +390,18 @@ test('a Host completion failure is an unavailable fact, never an empty ok', asyn
   const { namespace } = completionNamespace()
   const failing: PiTuiHostUserShellNamespace = {
     ...namespace,
-    completeWorkspace: async () => ({
+    complete: async () => ({
       ok: false,
-      error: { code: 'gateway/invocation-unavailable', message: 'workspace refused' },
+      error: { code: 'gateway/invocation-unavailable', message: 'session refused' },
     }) as unknown as RemoteResult<HostShellCompletionOutcome>,
   }
   const port = new RemoteHostShellCompletionPort(failing, generationOf())
   const outcome = await port.complete({
-    target: { kind: 'workspace', workspaceId: 'workspace-a' },
+    target: { kind: 'session', sessionId: 'session-a' },
     request: { kind: 'commands', prefix: 'ba' },
     signal: new AbortController().signal,
   })
-  assert.deepEqual(outcome, { kind: 'unavailable', reason: 'workspace refused' })
+  assert.deepEqual(outcome, { kind: 'unavailable', reason: 'session refused' })
 })
 
 test('the Remote adapter maps a refusal to unavailable and keeps the Host message', async () => {

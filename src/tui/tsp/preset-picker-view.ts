@@ -52,7 +52,6 @@ import {
   focusedAction,
   guideMarkdown,
   highlightedRow,
-  pendingId,
   pickerSubtitle,
   presetItemId,
   presetItems,
@@ -223,7 +222,7 @@ function detailsIdentity(
                   k: 'Scope',
                   v: [
                     span('Use: ', 'muted'),
-                    span(panel.request.subject.sessionless ? 'next session only' : 'current blank session'),
+                    span('current blank session'),
                     span(' · Default: ', 'muted'),
                     span('future new sessions'),
                   ],
@@ -243,7 +242,7 @@ function detailsIdentity(
               key: 'details-scope',
               spans: [
                 span('Use: ', 'muted'),
-                span(panel.request.subject.sessionless ? 'next session only' : 'current blank session'),
+                span('current blank session'),
                 span(' · Default: ', 'muted'),
                 span('future new sessions'),
               ],

@@ -387,7 +387,6 @@ function buildSessionFixture(life: TestLifecycle, options: {
     clearResumeFailure: () => {},
     reportFirstSessionCreateFailure: () => {},
     notifyResumeFailure: () => {},
-    awaitPendingDefaultWrite: async () => {},
     newSessionId: () => 'session-first',
     initialWorkspaceIntent: () => ({ kind: 'host-path', path: '/work/a' }),
     currentOpening: () => undefined,

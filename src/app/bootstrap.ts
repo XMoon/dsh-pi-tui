@@ -784,12 +784,10 @@ export function applyRunnerWithRuntime(
       ownership.subjectAuthority.ownerReplaced(subject)
     const model = createModelSelectionOwner<ModelSelection>({
       liveAgent: () => undefined,
-      hasSession: () => ownership.currentSessionId() !== undefined,
       generation: () => ownership.generation(),
       currentDefault: () => detachedModelSelection(backend.catalog.models.defaultSelection()),
       currentOf: () => undefined,
       setCurrentOf: () => {},
-      boundedDefaultWriteWait: true,
     })
     const sessionRuntime = bindSessionRuntime(ownership, {
       // M3-4 PR1: the common session-runtime inputs come from the selected
@@ -952,7 +950,6 @@ export function applyRunnerWithRuntime(
             resumeFailure = undefined
           }
         },
-        awaitPendingDefaultWrite: (signal) => model.awaitPendingDefaultWrite(signal),
         newSessionId: () => String(SessionId(`session-${randomUUID()}`)),
         currentOpening: () => surface.openingJournal.current(),
         resetOpening: () => {
@@ -1207,7 +1204,6 @@ export function applyRunnerWithRuntime(
     })
 
     const launchPreset = startup.presetId ?? (process.env.DSH_PI_TUI_PRESET?.trim() || undefined)
-    let pendingPreset: string | undefined
     diag.info('boot', {
       pid: process.pid,
       dsh: dshVersion() ?? 'unknown',
@@ -1229,7 +1225,6 @@ export function applyRunnerWithRuntime(
       seedWorkingFold,
       invalidateWorkingFold,
     } = createSessionStartupHelpers({
-      pendingPresetId: () => pendingPreset,
       launchPresetId: () => launchPreset,
       resolvePresetRoster: () => ctx.get('agentPresets') as { resolve(id?: string): Promise<{ broken?: string }> } | undefined,
       warn: (message) => { ctx.logger.warn(message) },
@@ -1493,35 +1488,6 @@ export function applyRunnerWithRuntime(
       // before the first editable none frame: its ingress, progress watch,
       // init retry and recall seed all address the retired A.
       disposeRemoteLiveSurface()
-      // Revoke A's scoped command claims and re-read the standing catalog once
-      // through the SAME coordinator/target the sessionless startup path uses.
-      // The begin-of-refresh transition runs synchronously inside runOwned's
-      // factory, so the old scoped claims are withdrawn before the first
-      // editable none frame; a confirmed Workspace is required for the Host
-      // read, and its existing incomplete/selection projection stays local
-      // otherwise (never a Client-cwd guess). The captured none generation is
-      // the notice fence: a Session published while the read was in flight
-      // owns its own catalog, and this late read's notice must not paint into
-      // that scope.
-      const noneGeneration = ownership.generation()
-      runOwned('sessionless standing catalog refresh after archive', () => command.runner().refreshStandingCatalog(
-        command.runner().effectivePresetId,
-        'invalidation',
-      ), {
-        diag,
-        sessionId: () => ownership.currentSessionId(),
-        onResult: (outcome) => {
-          if (outcome.kind === 'applied' && outcome.notice !== undefined
-            && ownership.currentSessionId() === undefined
-            && ownership.generation() === noneGeneration
-            && workspaceNextIntent.snapshot().intent?.kind === 'workspace-id') {
-            surface.display.notify(outcome.notice, 'error')
-          }
-        },
-        onError: (error) => {
-          diag.warn('sessionless standing catalog refresh failed', { error: safeErrorMessage(error) })
-        },
-      })
     }
     // presentation owner initialized above
 
@@ -2532,8 +2498,6 @@ export function applyRunnerWithRuntime(
       toCatalogAgent: (agent) => agent,
       presets: {
         launch: launchPreset,
-        pending: () => pendingPreset,
-        setPending: (id) => { pendingPreset = id },
         current: () => currentPreset(),
         blank: () => sessionBlank(),
       },
@@ -2861,7 +2825,6 @@ export function applyRunnerWithRuntime(
         ),
         displayEffort: (selection) => backend.catalog.models.displayEffort?.(selection),
         defaultSelection: () => model.currentDefault(),
-        defaultUnavailable: () => model.defaultUnavailable(),
         marker: () => model.currentMarker(),
         preset: () => currentPreset(),
       },
@@ -4339,28 +4302,6 @@ export function applyRunnerWithRuntime(
         onResult: () => {},
       })
     })
-    if (ownership.currentSessionId() === undefined && !shouldActivateRemoteOnLaunch) {
-      runOwned('sessionless standing catalog refresh', async () => {
-        await sessionRuntime.awaitWorkspacePreflight()
-        if (ownership.currentSessionId() !== undefined) return undefined
-        if (workspaceNextIntent.snapshot().intent?.kind !== 'workspace-id') return undefined
-        return command.runner().refreshStandingCatalog(
-          command.runner().effectivePresetId,
-          'invalidation',
-        )
-      }, {
-        diag,
-        sessionId: () => ownership.currentSessionId(),
-        onResult: (outcome) => {
-          if (outcome !== undefined && outcome.kind === 'applied' && outcome.notice !== undefined) {
-            surface.display.notify(outcome.notice, 'error')
-          }
-        },
-        onError: (error) => {
-          diag.warn('sessionless standing catalog refresh failed', { error: safeErrorMessage(error) })
-        },
-      })
-    }
     // PR-C (TSP-7): the `/model` UI entry is armed the moment its registration
     // settled and BEFORE `bindRendererInput()` (the end of this startup) can
     // deliver the first bound input. The entry runs the SAME registered
@@ -4522,21 +4463,6 @@ export function applyRunnerWithRuntime(
           status.updateWelcomeCard()
           status.refresh()
           if (settled.kind === 'ready' || settled.kind === 'superseded') return
-          if (ownership.currentSessionId() === undefined
-            && workspaceNextIntent.snapshot().intent?.kind === 'workspace-id') {
-            runOwned('refused activation standing catalog refresh', () => command.runner().refreshStandingCatalog(
-              command.runner().effectivePresetId,
-              'invalidation',
-            ), {
-              diag,
-              sessionId: () => ownership.currentSessionId(),
-              onResult: (outcome) => {
-                if (outcome !== undefined && outcome.kind === 'applied' && outcome.notice !== undefined) {
-                  surface.display.notify(outcome.notice, 'error')
-                }
-              },
-            })
-          }
           if (settled.joinedByInput === true) return
           surface.display.notify(settled.message, 'error')
         },

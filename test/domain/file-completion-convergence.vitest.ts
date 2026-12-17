@@ -13,7 +13,7 @@
 import { workspaceFileFixture } from '../support/app-harness.ts'
 import assert from 'node:assert/strict'
 import { createAppLifecycleGuard } from '../support/app-lifecycle-guard.ts'
-import { afterEach, test } from 'vitest'
+import { afterEach, onTestFinished, test } from 'vitest'
 import { chmodSync, mkdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { join, sep } from 'node:path'
@@ -27,6 +27,8 @@ import { RemoteHostFilePort } from '../../src/runtime/remote/host-file-remote.ts
 import { createPiTuiHostFileReferenceRuntime, type PiTuiHostFileReferenceBridgeDeps } from '../../src/runtime/remote/pi-tui-file-reference-host-bridge.ts'
 import { HostDiscoveryDriver, resolveFdPath } from '../../src/runtime/remote/file-completion/host-discovery.ts'
 import { testLifecycle, type TestLifecycle } from '../support/temp-lifecycle.ts'
+import { Context } from '@deepseek-ai/cordis'
+import LocalFileReferenceService from '@deepseek-ai/dsh-file-reference-local'
 
 function hostFilePort(deps: PiTuiHostFileReferenceBridgeDeps): HostFilePort {
   const files = workspaceFileFixture()
@@ -35,7 +37,6 @@ function hostFilePort(deps: PiTuiHostFileReferenceBridgeDeps): HostFilePort {
   return new RemoteHostFilePort(
     {
       list: async (sessionId, query, signal) => ({ ok: true, value: await runtime.list(sessionId, query, signal ?? new AbortController().signal) }),
-      listWorkspace: async (workspaceId, query, signal) => ({ ok: true, value: await runtime.listWorkspace(workspaceId, query, signal ?? new AbortController().signal) }),
     },
     { getSnapshot: () => generation, subscribe: () => () => {} },
   )
@@ -50,37 +51,62 @@ function unavailableHostFilePort(): HostFilePort {
   })
 }
 
-/** The official workspace-scope fixture: a registry that resolves the id to
- *  the fixture root. */
+/** The official Host file-reference service over one fixture root. */
+function officialSession(root: string): { readonly agent: { readonly session: { readonly header: { readonly cwd: string } } }; readonly official: { list(agent: unknown, query: string, signal: AbortSignal): Promise<readonly { path: string; kind: 'file' | 'directory' }[]> } } {
+  const ctx = new Context()
+  onTestFinished(async () => { await ctx.fiber.dispose() })
+  ctx.provide('agents', { list: () => [], get: () => undefined } as never)
+  ctx.provide('workingDirectory', { ensure: async () => root } as never)
+  const search = new LocalFileReferenceService(ctx)
+  const agent = { session: { header: { cwd: root } } }
+  return {
+    agent,
+    official: {
+      list: (_agent, query, signal) => search.list(agent as never, query, signal) as Promise<readonly { path: string; kind: 'file' | 'directory' }[]>,
+    },
+  }
+}
+
+/** A live Session fixture whose id names its fixture root. */
 function workspacePort(root: string): HostFilePort {
+  const { agent, official } = officialSession(root)
   return hostFilePort({
-    agentFor: () => undefined,
-    official: () => undefined,
+    agentFor: (sessionId) => sessionId === root ? agent : undefined,
+    official: () => official,
     fdPath: null,
-    workspaces: () => ({ get: (id: string) => id === root ? { path: root } : undefined }),
+    workspaces: () => undefined,
   })
 }
 
-function workspaceScope(root: string, revision = 1): HostFileScope {
-  return { kind: 'workspace', workspaceId: root, selectionRevision: revision }
+function workspaceScope(root: string, _revision = 1): HostFileScope {
+  return { kind: 'session', sessionId: root }
 }
 
-/** A Workspace registry resolving SEVERAL roots by their own id. */
+/** A live Session port resolving SEVERAL fixture roots by their own ids. */
 function workspacePortFor(roots: readonly string[]): HostFilePort {
+  const fixtures = new Map(roots.map(root => [root, officialSession(root)] as const))
   return hostFilePort({
-    agentFor: () => undefined,
-    official: () => undefined,
+    agentFor: (sessionId) => fixtures.get(sessionId)?.agent,
+    official: () => ({
+      list: (agent, query, signal) => {
+        for (const fixture of fixtures.values()) {
+          if (fixture.agent === agent) return fixture.official.list(agent, query, signal)
+        }
+        throw new Error('unexpected official agent')
+      },
+    }),
     fdPath: null,
-    workspaces: () => ({ get: (id: string) => roots.includes(id) ? { path: id } : undefined }),
+    workspaces: () => undefined,
   })
 }
 
 /** A live SESSION scope over one Host agent cwd: the explicit path route
  *  (`@../`, `@../../`, `@~/`) keeps the Host scanner semantics. */
 function sessionPort(cwd: string): HostFilePort {
+  const { agent, official } = officialSession(cwd)
   return hostFilePort({
-    agentFor: (sessionId) => sessionId === 'session-live' ? { session: { header: { cwd } } } : undefined,
-    official: () => undefined,
+    agentFor: (sessionId) => sessionId === 'session-live' ? agent : undefined,
+    official: () => official,
     fdPath: null,
     workspaces: () => undefined,
   })
@@ -408,7 +434,7 @@ test('matrix: quoted @ completes and stays quoted', async (t) => {
   assert.ok(result.items.some(item => item.value === '@"local.txt"'))
 })
 
-test('matrix: the OFFICIAL workspace listing never offers a symlinked directory', async (t) => {
+test('matrix: an explicit session scope follows a named symlink directory', async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
   const { workspace } = outsideCwdFixture(life)
   const root = workspace
@@ -417,10 +443,7 @@ test('matrix: the OFFICIAL workspace listing never offers a symlinked directory'
   mkdirSync(target)
   writeFileSync(join(target, 'inside.ts'), 'x')
   symlinkSync('real', link)
-  const provider = new MentionProvider([], root, workspacePort(root), undefined, workspaceScope(root))
-  const result = await provider.getSuggestions(['@lin'], 0, '@lin'.length, { signal: abort })
-  assert.equal(result, null, 'official workspace search excludes symlinks')
-  // The Session explicit scope still follows the link the user names.
+  // The Session explicit scope follows the link the user names.
   const sessionProvider = new MentionProvider([], root, sessionPort(root), undefined, SESSION_SCOPE)
   const listed = await sessionProvider.getSuggestions(['@linkdir/'], 0, '@linkdir/'.length, { signal: abort })
   assert.ok(listed !== null && listed.items.some(item => item.value === '@linkdir/inside.ts'),

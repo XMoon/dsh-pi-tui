@@ -572,7 +572,6 @@ test('an open model picker and hydration fence reject composer clicks and preser
   const { pane, calls, renderer } = m
   // 1) The MODEL PICKER open: the base buttons are behind its layer.
   const picker = renderer.modelPresentation!.open({
-    subject: { sessionless: true },
     entry: 'models',
     isCurrent: () => true,
     retry() {},

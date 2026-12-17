@@ -1890,7 +1890,6 @@ test('Model, Browser, and Preset retire one another through the shared TSP layer
   const { pane, renderer, owner } = m
   const retiredBrowserPickerId = picker(pane)!.id
   const model = renderer.modelPresentation!.open({
-    subject: { sessionless: false },
     entry: 'models',
     apply: async () => 'rejected' as const,
     retry() {},
@@ -1913,7 +1912,6 @@ test('Model, Browser, and Preset retire one another through the shared TSP layer
   assert.equal(m.resumeIntents.length, 0, 'an activation addressed to the retired Browser panel is rejected')
 
   const preset = renderer.presetPresentation!.open({
-    subject: { sessionless: false },
     apply: async () => ({ kind: 'rejected', message: 'unused' }),
     setDefault: async () => ({ kind: 'saved', preset: 'unused', sync: { kind: 'not-applicable' } }),
     retry() {},

@@ -198,7 +198,6 @@ async function mountActivityHarness(interactive = false): Promise<Harness> {
     model: {
       selection: () => undefined,
       currentOf: () => undefined,
-      defaultSelection: () => undefined,
       marker: () => undefined,
       preset: () => undefined,
     },

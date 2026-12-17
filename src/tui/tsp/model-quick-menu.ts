@@ -404,7 +404,6 @@ export class TspModelQuickMenu {
     const projection = projectModelDirectory(
       directory.directory,
       directory.current,
-      panel.request.subject.sessionless,
     )
     panel.directory = directory
     panel.rows = projection.models

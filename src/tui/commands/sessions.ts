@@ -31,7 +31,6 @@ import { safeErrorMessage } from '../../runtime/process/errors.ts'
 import { createWorkspaceNextIntentOwner } from '../../app/session/workspace-next-intent.ts'
 import { recoverableWorkspaceSelection } from '../../app/session/workspace-selection-recovery.ts'
 import { LifecycleError, WorkspaceSelectionError, type ResolvedWorkspaceSelection, type WorkspaceSelectionIntent, type WorkspaceNewConversationCapture } from '../../runtime/session-lifecycle-port.ts'
-import { ModelDefaultWritePendingError } from '../../app/command/model-default-write-barrier.ts'
 import {
   findSessionMatch,
   sanitizeTerminalText,
@@ -51,7 +50,6 @@ type SessionCommandRunner = Pick<
   TuiCommandRunner,
   | 'activateFirstSession'
   | 'agents'
-  | 'awaitPendingDefaultWrite'
   | 'backendKind'
   | 'awaitWorkspacePreflight'
   | 'captureSessionScope'
@@ -69,7 +67,6 @@ type SessionCommandRunner = Pick<
   | 'isSessionScopeCurrent'
   | 'openRewindPicker'
   | 'requireLiveSessionScope'
-  | 'refreshStandingCatalog'
   | 'sessionCwd'
   | 'sessionReader'
   | 'sessionMarkdown'
@@ -627,7 +624,7 @@ export function createSessionCommands(deps: SessionCommandDeps): SessionCommandR
          workspaceNextIntent.setResolvedWorkspace(workspaceId, canonicalPath)
          runner.updateWelcomeCard()
          if (runner.currentSessionId !== undefined) return
-         if (runner.backendKind === 'remote' && runner.activateFirstSession !== undefined) {
+          if (runner.backendKind === 'remote' && runner.activateFirstSession !== undefined) {
            // Register the activation flight SYNCHRONOUSLY before chooser close/focus
            // callbacks run, so any immediate input joins this same attempt.
            const attempt = runner.activateFirstSession('use')
@@ -646,22 +643,10 @@ export function createSessionCommands(deps: SessionCommandDeps): SessionCommandR
                runner.updateWelcomeCard()
                notify(sanitizeTerminalText(safeErrorMessage(error)), 'error')
              },
-           })
-           return
-         }
-         runOwned(
-           'workspace standing catalog refresh',
-           () => runner.refreshStandingCatalog(runner.effectivePresetId, 'invalidation'),
-           {
-             diag: runner.diag,
-             sessionId: () => runner.currentSessionId,
-             onResult: (outcome) => {
-               if (outcome.kind === 'applied' && outcome.notice !== undefined) notify(outcome.notice, 'error')
-             },
-             onError: (error) => notify(`workspace skill refresh failed: ${safeErrorMessage(error)}`, 'error'),
-           },
-         )
-       },
+            })
+            return
+          }
+        },
        onAddDirectory: (path, settle, addOptions) => {
          const token = workspaceNextIntent.beginPathVerification(path)
          let settled = false
@@ -711,21 +696,8 @@ export function createSessionCommands(deps: SessionCommandDeps): SessionCommandR
                })
                return
              }
-             finish({ kind: 'registered', workspaceId: resolved.workspaceId, path: resolved.path })
-             if (runner.currentSessionId !== undefined) return
-             runOwned(
-               'workspace standing catalog refresh',
-               () => runner.refreshStandingCatalog(runner.effectivePresetId, 'invalidation'),
-               {
-                 diag: runner.diag,
-                 sessionId: () => runner.currentSessionId,
-                 onResult: (outcome) => {
-                   if (outcome.kind === 'applied' && outcome.notice !== undefined) notify(outcome.notice, 'error')
-                 },
-                 onError: (error) => notify(`workspace skill refresh failed: ${safeErrorMessage(error)}`, 'error'),
-               },
-             )
-           },
+              finish({ kind: 'registered', workspaceId: resolved.workspaceId, path: resolved.path })
+            },
            onCancel: () => finish({ kind: 'failed', message: 'Directory verification was superseded.' }),
            onError: (error) => {
              const message = safeErrorMessage(error)
@@ -1299,31 +1271,9 @@ export function createSessionCommands(deps: SessionCommandDeps): SessionCommandR
               if (isCancellation(error) || runner.signal.aborted) throw error
               return { kind: 'error', text: `fresh session creation failed: ${safeErrorMessage(error)}` }
             }
-            // Coordinate with the newest sessionless `/model` global-default write
-            // BEFORE dispatching the create (v2 §0.8.3/§0.8.4): quiesce EVERY
-            // in-flight default write/correction so the Direct adapter captures the
-            // settled Host default. A failed latest intent is NOT seeded into the
-            // create — the fresh Session uses the actual Host default.
-            try {
-              await runner.awaitPendingDefaultWrite(signal)
-            } catch (error) {
-              // The Remote bounded wait expired with a raw default write still
-              // pending: this is the ONE pre-dispatch create refusal, stated
-              // with its own wording (not a generic create failure and never
-              // an unknown create outcome). The raw write/intent stays owned.
-              if (error instanceof ModelDefaultWritePendingError) return { kind: 'error', text: error.message }
-              // The lifetime signal aborted while waiting for the default write:
-              // no create is dispatched (the old session stays current) and the
-              // owned task settles the abort as a cancellation.
-              if (isCancellation(error) || runner.signal.aborted) throw error
-              return { kind: 'error', text: `fresh session creation failed: ${safeErrorMessage(error)}` }
-            }
             const steps = {
               target: { header: { cwd: workspace.path } },
               create: async () => {
-                // Re-wait immediately before dispatch: a newer sessionless /model may
-                // have started between the first wait and here.
-                await runner.awaitPendingDefaultWrite(signal)
                 if (nextIntentCapture !== undefined && !nextIntentCapture.isCurrent()) {
                   throw new WorkspaceSelectionError('superseded', 'workspace selection changed before fresh session creation')
                 }

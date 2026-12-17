@@ -40,7 +40,6 @@ import type { WorkspaceNextIntentOwner } from './app/session/workspace-next-inte
 import type { SessionSwitchOutcome } from './app/session/runtime.ts'
 import type { ClientReloadProcessRefusal, ProfileDaemonAdminPort } from './app/application-runtime.ts'
 import type { ClientReloadRefusal } from './app/remote-process/client-reload-safety.ts'
-import type { DefaultIntentRecord } from './app/command/model-default-intent.ts'
 import type { SessionBrowserAnswerEligibility } from './app/command/session-browser-presentation.ts'
 import type { SelectionRef } from './app/command/model-selection.ts'
 import type { Component } from '@xmoon76/pi-tui'
@@ -196,11 +195,6 @@ export type LoadSkill = (
   commandId?: string,
 ) => Promise<{ kind: 'success'; text: string } | { kind: 'error'; text: string }>
 
-
-/** One default-intent operation's ownership record: the id is the settle
- *  authority (an older operation settling must never clear or restore a
- *  newer operation's pending intent), the selection is the intent value. */
-export type { DefaultIntentRecord } from './app/command/model-default-intent.ts'
 
 /** The /new session-id constructor: the ONE place the dsh-session `SessionId`
  * value import lives (domain modules consume the typed result, never the package). */
@@ -364,64 +358,9 @@ export interface TuiCommandRunner {  ctx: Context
   validateAutoWorkspace?(): Promise<boolean>
   /**
    * TUI-facing live selection facade (footer + /model). It follows the
-   * current Agent; with deferred start it holds only the sessionless
-   * optimistic choice and never gets installed into an Agent context.
+   * current Agent and is never installed into an Agent context.
    */
   readonly selected: SelectionRef<ModelSelection>
-  /** Legacy/display facade: the newest SESSIONLESS `/model` intent (pending or
-   * unresolved) falling back to the persisted global default. A fresh create
-   * NEVER seeds from it — the Direct adapter captures the persisted Host default
-   * at admission, and a failed/ambiguous intent is never seeded (v2 §0.8.4).
-   * Distinct from {@link selected}: it never exposes a live Session's local
-   * choice. Retained for the footer/legacy facade and tests. */
-  defaultSelection(): ModelSelection | undefined
-  /** The newest SESSIONLESS `/model` intent (pending or unresolved), or
-   * undefined when no sessionless commit happened this run. A fresh create
-   * never seeds from it (it reads the persisted Host default). */
-  readonly defaultIntent: ModelSelection | undefined
-  /** The current default-intent OWNERSHIP record (id + selection), or
-   * undefined when no intent is active. The id is the operation's settle
-   * authority: an older /model operation settling must never clear or
-   * restore a NEWER operation's pending intent. */
-  readonly defaultIntentRecord: DefaultIntentRecord | undefined
-  /** Record a NEW default-intent operation (allocates a fresh ownership id
-   * and links the previous operation as ancestry). The Session selection is
-   * NEVER written through this seam: the catalog port commits it after the
-   * durable append succeeds. */
-  setDefaultIntent(selection: ModelSelection | undefined): void
-  /** Report one operation's save outcome to the intent state machine. The
-   * machine decides whether the intent clears (committed), walks the
-   * ancestry back to the nearest still-PENDING ancestor, retains the nearest
-   * UNRESOLVED ancestor (an ambiguous write still needs a Host read), or
-   * clears on committed — the caller never restores or settles the intent
-   * itself. */
-  settleIntent(id: number, outcome: 'committed' | 'failed' | 'unresolved'): void
-  /** Reconcile an UNRESOLVED sessionless default intent against an
-   *  authoritative Host read (v2 §0.3.2): the persisted default either carries
-   *  the choice (committed) or proves it did not land (clear). Never guesses. */
-  reconcileDefaultIntent(persisted: { readonly provider: string; readonly model: string; readonly reasoningEffort?: string } | undefined): void
-  /** Await EVERY in-flight sessionless `/model` global-default write (each
-   * includes its own fenced correction) so a fresh create observes the settled
-   * newest Host default instead of racing it. Aborts as soon as the lifetime
-   * signal aborts, so a hung Host save can never block first creation past
-   * shutdown. */
-  awaitPendingDefaultWrite(signal?: AbortSignal): Promise<void>
-  /** TRUE while the SAME barrier holds any real in-flight sessionless default
-   *  write. The Remote sessionless `/model` apply reads only this narrow
-   *  pending fact to refuse a second write; Direct keeps its overlapping-write
-   *  contract and never consults it. Optional only for narrow command fixtures;
-   *  the production surface facade always forwards it. */
-  modelDefaultWritePending?(): boolean
-  /** Register one sessionless `/model` global-default write. The barrier
-   * tracks ALL of them: an older write can still be settling (and re-asserting
-   * the newest committed value) after a newer one resolved. */
-  trackDefaultWrite(write: Promise<unknown>): void
-  /** The newest default-write settle: 'committed' (the persisted default
-   * carries the choice), 'failed' (the UI walks back; a failed choice is NEVER
-   * seeded into a create, v2 §0.8.4), 'unresolved' (dispatched but unprovable —
-   * keep the explicit unresolved state until a Host read, v2 §0.3.2), or
-   * undefined while pending. */
-  readonly defaultIntentOutcome: 'committed' | 'failed' | 'unresolved' | undefined
   /** Record (or clear) the in-flight Session model selection the footer
    *  reports as `selecting` while the semantic write settles. A newer
    *  surface generation makes a stale record invisible; the display always
@@ -672,13 +611,8 @@ export interface TuiCommandRunner {  ctx: Context
    *  (`undefined` when the projection is unavailable — the Host then remains
    *  the final authority). Never derived from the TUI transcript. */
   sessionBlank(): boolean | undefined
-  /** The preset chosen with /preset while no session exists yet; the next
-   * session composes on it (run-local, ahead of launchPreset/default). */
-  pendingPreset: string | undefined
-  /** The effective preset id for COLD (sessionless) reads: the run-local
-   * pending override ahead of the launch-time --preset (the SAME precedence
-   * the runner's ensureSession uses); undefined = the saved/default preset
-   * applies. */
+  /** The launch-time preset id the first Session composes on; undefined =
+   * the saved/default preset applies. */
   readonly effectivePresetId: string | undefined
   /** Read the human skill catalog of the exact owner the scope pins: validated
    *  BEFORE the dispatch and again after the read settles. A stale scope throws
@@ -731,9 +665,6 @@ export interface TuiCommandRunner {  ctx: Context
    *  {@link SupersededReadError}. Accepts a sessionless-capable capture so
    *  /preset's live branch can pass the scope it fences with. */
   refreshSessionCatalog(scope: SessionScope, source: CatalogRefreshSource): Promise<CatalogRefreshOutcome>
-  /** Refresh the sessionless STANDING catalog of `presetId` (undefined = the
-   *  deployment default) through the coordinator. */
-  refreshStandingCatalog(presetId: string | undefined, source: CatalogRefreshSource): Promise<CatalogRefreshOutcome>
   /** Apply one permission preset to the Session the scope pins.
    *
    *  Two INDEPENDENT axes (D2.3 v2 §0.2.1): `ownership` says whether the result
@@ -1520,25 +1451,13 @@ export function registerTuiCommands(
           if (result === null) return null
           return { items: [...result.items], prefix: result.prefix }
         }
-    // The completion scope is resolved at SUGGESTION time from the LIVE
-    // session id (session identity when one exists — even mid-transition) or,
-    // sessionless, from the SAME Workspace selection snapshot the create path
-    // uses. The snapshot's `intent` is the create target's IDENTITY authority:
-    // its confirmed `workspaceId` stays usable while a DIFFERENT Add is
-    // verifying or was refused (`status` is transient, review P1). No intent,
-    // no Host discovery — and the Client launch cwd is never sent. The
-    // revision makes A→B→A stale results distinguishable.
+    // Completion is bound to the LIVE session identity: the sessionless empty
+    // state has no Host file or shell completion, so it yields the unselected
+    // workspace sentinel without a workspace id (no Host dispatch).
     const completionScope: () => HostFileScope = () => {
       const sessionId = runner.currentSessionId
       if (sessionId !== undefined) return { kind: 'session', sessionId }
-      const snapshot = runner.workspaceNextIntent?.snapshot()
-      return {
-        kind: 'workspace',
-        ...(snapshot?.intent?.kind === 'workspace-id'
-          ? { workspaceId: snapshot.intent.workspaceId }
-          : {}),
-        selectionRevision: snapshot?.revision ?? 0,
-      }
+      return { kind: 'workspace', selectionRevision: 0 }
     }
     // `/attach` and `/image` are Client-local. Direct mode uses the process cwd; a remote
     // adapter can keep this independent from the Host session scope.
