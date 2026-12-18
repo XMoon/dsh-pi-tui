@@ -141,7 +141,6 @@ export type ProcessHostScenario =
   | 'native-skill' | 'command-cancel'
   | 'shell-execution' | 'shell-sandbox' | 'shell-lifecycle'
   | 'client-file-upload' | 'host-command-attachments'
-  | 'history-search' | 'history-queue'
   | 'model-defaults' | 'session-policy' | 'session-policy-replay'
   | 'f7a-authorization' | 'f7b-credential-records' | 'account-composition'
   | 'web-provider-settings' | 'web-workspace-changes'
@@ -197,37 +196,6 @@ export type ProcessReadAuthorityRequest =
     }
   | { readonly op: 'answer-continued'; readonly sessionId: string; readonly callId: string }
   | { readonly op: 'settings-negative-writes' }
-  | {
-      readonly op: 'history-search'
-      readonly scope: 'all'
-      readonly query: string
-      readonly limit: 1 | 25
-      readonly cursor?: string
-    }
-  | {
-      readonly op: 'history-search'
-      readonly scope: 'session'
-      readonly sessionId: string
-      readonly query: string
-      readonly limit: 1 | 25
-      readonly cursor?: string
-    }
-  | {
-      readonly op: 'history-search'
-      readonly scope: 'directory'
-      readonly target: 'first' | 'second' | 'other'
-      readonly query: string
-      readonly limit: 1 | 25
-      readonly cursor?: string
-    }
-  | {
-      readonly op: 'history-read-text'
-      readonly sessionId: string
-      readonly messageId: string
-      readonly contentSha256: string
-      readonly offset: number
-    }
-  | { readonly op: 'history-session-recall'; readonly sessionId: string }
 
 export interface StartProcessHostOptions {
   scenario?: ProcessHostScenario
@@ -783,7 +751,7 @@ export interface StartProcessClientOptions {
   recoverFromHostId?: string
   attachRecoveredHostId?: string
   /** One fixed Client-extension fixture journey derived by the Supervisor. */
-  extensionFixture?: 'config-probe' | 'loader'
+  extensionFixture?: 'loader'
   /** Opt-in only: Supervisor-owned controlled Herdr CLI target for this Pane. */
   herdr?: true
 }
@@ -1169,7 +1137,7 @@ export interface SplitProcessMcpFixtureFacts {
   readonly inherited?: SplitProcessMcpInheritedFacts
 }
 
-export type ProcessExtensionFixtureMode = 'config' | 'loader'
+export type ProcessExtensionFixtureMode = 'loader'
 
 export interface SplitProcessExtensionPackageFacts {
   readonly name: string
@@ -1259,16 +1227,11 @@ export interface SplitProcessScene {
   /** One SIGSTOP of the exact live Host for a one-shot Client carrier gap. */
   holdAccountHostForCarrierGap(host: SplitProcessHostHandle): Promise<Record<string, any>>
   releaseAccountHostCarrierGap(host: SplitProcessHostHandle): Promise<void>
-  /** The same hold slot for the Herdr carrier-gap journey (Herdr-enabled long-turn Host). */
-  holdHerdrHostForCarrierGap(host: SplitProcessHostHandle): Promise<Record<string, any>>
-  releaseHerdrHostCarrierGap(host: SplitProcessHostHandle): Promise<void>
   stopHost(host: SplitProcessHostHandle): Promise<SplitProcessClientExitFacts>
   /** One Supervisor-owned raw UDS carrier to the exact current Host/attempt. */
   openAcpRaw(host: HostAttemptHandle | SplitProcessHostHandle): Promise<AcpCarrier>
   /** One Supervisor-owned real public stdio bridge child for the exact Host. */
   openAcpStdio(host?: SplitProcessHostHandle): Promise<AcpCarrier>
-  /** Hold the external probe at one live raw+stdio carrier owner checkpoint. */
-  probeAcpCarrierLive(raw: AcpCarrier, stdio: AcpCarrier): Promise<void>
   /** Hold the external probe at the native bound-before-Ready checkpoint. */
   probeAcpBoundBeforeReady(attempt: HostAttemptHandle): Promise<void>
   /** Read-only facts of the exact current/profile ACP root and endpoint. */
@@ -2683,15 +2646,6 @@ class ProcessScene implements SplitProcessScene {
     await this.request('RELEASE_ACCOUNT_HOST_CARRIER_GAP', { hostId: host.hostId }, 90_000)
   }
 
-  async holdHerdrHostForCarrierGap(host: SplitProcessHostHandle): Promise<Record<string, any>> {
-    assert(!host.exited, `Host ${host.hostId} is not alive`)
-    return await this.request('HOLD_HERDR_HOST_FOR_CARRIER_GAP', { hostId: host.hostId }, 90_000)
-  }
-
-  async releaseHerdrHostCarrierGap(host: SplitProcessHostHandle): Promise<void> {
-    await this.request('RELEASE_HERDR_HOST_CARRIER_GAP', { hostId: host.hostId }, 90_000)
-  }
-
   async runAcpCli(kind: AcpCliKind): Promise<AcpCliFacts> {
     return await this.request('RUN_ACP_CLI', { kind }, 120_000) as AcpCliFacts
   }
@@ -2716,13 +2670,6 @@ class ProcessScene implements SplitProcessScene {
     const carrier = this.#acpCarrier(facts)
     this.#acpCarriers.push(carrier)
     return carrier
-  }
-
-  async probeAcpCarrierLive(raw: AcpCarrier, stdio: AcpCarrier): Promise<void> {
-    await this.request('PROBE_ACP_CARRIER_LIVE', {
-      rawCarrierId: raw.carrierId,
-      stdioCarrierId: stdio.carrierId,
-    }, 600_000)
   }
 
   async probeAcpBoundBeforeReady(attempt: HostAttemptHandle): Promise<void> {

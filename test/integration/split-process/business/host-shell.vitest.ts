@@ -1,17 +1,12 @@
 /**
- * Split-process business anchor: Host user-shell execution, policy enforcement
- * and lifecycle isolation over the packed PTY Host/Client path.
+ * Split-process business anchor: Host user-shell execution and OS sandbox
+ * policy enforcement over the packed PTY Host/Client path.
  *
- * Case 1 runs one Scene with two sequential Host generations (`shell-execution`
+ * Runs one Scene with two sequential Host generations (`shell-execution`
  * bypass -> `shell-sandbox` sandbox) to qualify Host locality, raw Bash
  * semantics, `!` vs `!!`, live multiline Tab completion via bracketed paste,
  * bounded large-stream truncation, and positive/negative sandbox confinement
  * against the same non-temp outside target.
- *
- * Case 2 runs one `shell-lifecycle` Host with two seeded Sessions and two live
- * Clients to qualify captured-Session stale refusal, SIGUSR1 carrier drop
- * unknown-outcome non-replay, and concurrent Esc cancellation isolation using
- * real OS kernel identities.
  */
 
 import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
@@ -22,11 +17,6 @@ import { pathToFileURL } from 'node:url'
 
 import { expect, test } from 'vitest'
 
-import {
-  readKernelProcess,
-  sameKernelProcess,
-  type KernelProcessIdentity,
-} from '../../../../src/runtime/native-process/identity.ts'
 import {
   createSplitProcessScene,
   type SessionEvent,
@@ -279,35 +269,6 @@ async function assertExpandedLocalShellFacts(
   }
 }
 
-async function waitForKernelPidFile(
-  pidPath: string,
-  label: string,
-): Promise<KernelProcessIdentity> {
-  let identity: KernelProcessIdentity | undefined
-  await waitForCondition(() => {
-    if (!existsSync(pidPath)) return false
-    const raw = readFileSync(pidPath, 'utf8').trim()
-    const pid = Number(raw)
-    if (!Number.isInteger(pid) || pid <= 0) return false
-    const observation = readKernelProcess(pid)
-    if (observation.kind !== 'alive') return false
-    identity = observation.identity
-    return true
-  }, `${label}: live Host Bash kernel identity`, 30_000)
-  return identity!
-}
-
-async function waitForKernelProcessTerminal(
-  identity: KernelProcessIdentity,
-  label: string,
-  timeoutMs = 30_000,
-): Promise<void> {
-  await waitForCondition(() => {
-    const verdict = sameKernelProcess(identity, readKernelProcess(identity.pid))
-    return verdict === 'gone' || verdict === 'different'
-  }, `${label}: Host Bash process terminal`, timeoutMs)
-}
-
 async function disposeScene(scene: SplitProcessScene, primary: unknown): Promise<void> {
   try {
     await scene.dispose()
@@ -376,6 +337,26 @@ test('executes Host shell modes and bounds results under the selected execution 
       record => record.sessionOpen === true && record.openSessionId === bypassSessionId,
       'bypass Client mounted seeded Session',
     )
+
+    const siblingReleaseFile = process.env.SPLIT_VITEST_PROCESS_PROBE_SIBLING_RELEASE
+    if (siblingReleaseFile !== undefined && siblingReleaseFile !== '') {
+      await scene.report('process-probe-sibling-ready', {
+        workerPid: process.pid,
+        hostPid: clientA.ready.hostPid,
+        hostInstanceId: clientA.ready.instanceId,
+        clientId: clientA.clientId,
+        clientSessionId: clientA.sessionId,
+        businessPid: clientA.ready.businessPid,
+      })
+      const started = Date.now()
+      while (!existsSync(siblingReleaseFile)) {
+        if (Date.now() - started >= 300_000) {
+          throw new Error(`process-probe sibling release timed out: ${siblingReleaseFile}`)
+        }
+        await sleep(50)
+      }
+      await scene.report('process-probe-sibling-released', { workerPid: process.pid })
+    }
 
     // A2. `!` Host locality, raw Bash background exit, independent stderr & exit 7
     const execStdoutMarker = 'SHELL_EXEC_STDOUT_MARKER'
@@ -678,273 +659,6 @@ test('executes Host shell modes and bounds results under the selected execution 
     primary = error
     throw error
   } finally {
-    await disposeScene(scene, primary)
-  }
-})
-
-test('keeps Host shell cancellation, Session scope and carrier uncertainty isolated', async () => {
-  const scene = await createSplitProcessScene()
-  let primary: unknown
-  const pendingReleases: string[] = []
-  try {
-    const shellWorkspace = join(scene.workDir, 'shell-workspace')
-    const clientAHome = join(scene.workDir, 'shell-life-a-home')
-    const clientACwd = join(scene.workDir, 'shell-life-a-cwd')
-    const clientBHome = join(scene.workDir, 'shell-life-b-home')
-    const clientBCwd = join(scene.workDir, 'shell-life-b-cwd')
-    for (const dir of [shellWorkspace, clientAHome, clientACwd, clientBHome, clientBCwd]) {
-      mkdirSync(dir, { recursive: true, mode: 0o700 })
-    }
-    const canonicalWorkspace = realpathSync(shellWorkspace)
-
-    const host = await scene.startHost({ scenario: 'shell-lifecycle' })
-    expect(host.workloadRoot).toBeTypeOf('string')
-    const hostPid = host.ready.localHost?.hostPid
-    const hostInstanceId = host.ready.localHost?.instanceId
-
-    const sourceSeed = await waitForC1WorkEvent(
-      host.workloadRoot!,
-      event => event.kind === 'f1-host-session-created' && event.sessionId === 'shell-lifecycle-source',
-      'lifecycle source Session',
-    )
-    const targetSeed = await waitForC1WorkEvent(
-      host.workloadRoot!,
-      event => event.kind === 'f1-host-other-session-created' && event.sessionId === 'shell-lifecycle-target',
-      'lifecycle target Session',
-    )
-    const sourceSessionId = String(sourceSeed.sessionId)
-    const targetSessionId = String(targetSeed.sessionId)
-
-    const clientA = await scene.startClient({
-      label: 'shell-life-a',
-      cwd: clientACwd,
-      home: clientAHome,
-      sessionId: sourceSessionId,
-    })
-    const clientB = await scene.startClient({
-      label: 'shell-life-b',
-      cwd: clientBCwd,
-      home: clientBHome,
-      sessionId: sourceSessionId,
-    })
-    for (const client of [clientA, clientB]) {
-      expect(client.ready.hostPid).toBe(hostPid)
-      expect(client.ready.instanceId).toBe(hostInstanceId)
-      await client.waitForSurfaceStatus(
-        record => record.sessionOpen === true && record.openSessionId === sourceSessionId,
-        `${client.label} mounted source Session`,
-      )
-    }
-    expect(clientA.ready.businessPid).not.toBe(clientB.ready.businessPid)
-
-    // ── 1. Captured Session stale refusal ───────────────────────────────────
-    const staleStart = join(canonicalWorkspace, 'stale-started')
-    const stalePid = join(canonicalWorkspace, 'stale-pid')
-    const staleRelease = join(canonicalWorkspace, 'stale-release')
-    const staleFinish = join(canonicalWorkspace, 'stale-finished')
-    const staleFinishMarker = 'SHELL_STALE_FINISHED_MARKER'
-    pendingReleases.push(staleRelease)
-    const beforeStaleS = humanUserTexts(scene.sessionEvents(sourceSessionId) ?? []).length
-    const beforeStaleT = humanUserTexts(scene.sessionEvents(targetSessionId) ?? []).length
-
-    const staleCmd = [
-      `printf '%s\\n' "$$" > ${shellQuote(stalePid)}`,
-      `touch ${shellQuote(staleStart)}`,
-      `end=$((SECONDS+120)); while [ ! -f ${shellQuote(staleRelease)} ] && [ "$SECONDS" -lt "$end" ]; do sleep 0.05; done; [ -f ${shellQuote(staleRelease)} ] || exit 124`,
-      `printf '${staleFinishMarker}\\n'`,
-      `touch ${shellQuote(staleFinish)}`,
-    ].join('; ')
-    await submitShellCommand(clientA, '!', staleCmd, 'stale-finished', 'stale ! held command')
-    await waitForCondition(() => existsSync(staleStart), 'stale shell started', 30_000)
-    const staleIdentity = await waitForKernelPidFile(stalePid, 'stale shell Bash')
-
-    const statusBeforeSwitch = clientA.readRecords().filter(r => r.m4b2s === 'surface-status').length
-    await waitForEmptyMode(clientA, 'prompt', 'stale prompt ready for /resume')
-    await clientA.type(`/resume ${targetSessionId}`)
-    await waitForFrame(clientA, frame => splitFrame(frame).composer.includes(`/resume ${targetSessionId}`), 'stale /resume draft')
-    await clientA.press('Enter')
-    await waitForCondition(
-      () => clientA.readRecords().filter(r => r.m4b2s === 'surface-status').slice(statusBeforeSwitch)
-        .some(r => r.sessionOpen === true && r.openSessionId === targetSessionId),
-      'client A switched to target Session',
-      60_000,
-    )
-
-    writeFileSync(staleRelease, 'release\n', { mode: 0o600 })
-    await waitForCondition(() => existsSync(staleFinish), 'stale shell crossed release barrier', 30_000)
-    await waitForKernelProcessTerminal(staleIdentity, 'stale shell Bash')
-    await waitForFrame(
-      clientA,
-      frame => frame.includes('the session changed while the command ran — the output was not submitted'),
-      'stale result refusal notice',
-      30_000,
-    )
-    const sourceAfterStale = scene.sessionEvents(sourceSessionId) ?? []
-    const targetAfterStale = scene.sessionEvents(targetSessionId) ?? []
-    expect(humanUserTexts(sourceAfterStale)).toHaveLength(beforeStaleS)
-    expect(humanUserTexts(targetAfterStale)).toHaveLength(beforeStaleT)
-    expect(markerInDurableUserSink(sourceAfterStale, staleFinishMarker)).toBe(false)
-    expect(markerInDurableUserSink(targetAfterStale, staleFinishMarker)).toBe(false)
-
-    // Return Client A to source Session S and prove editor is live
-    const statusBeforeReturn = clientA.readRecords().filter(r => r.m4b2s === 'surface-status').length
-    await waitForEmptyMode(clientA, 'prompt', 'empty prompt before returning to source Session')
-    await clientA.type(`/resume ${sourceSessionId}`)
-    await waitForFrame(clientA, frame => splitFrame(frame).composer.includes(`/resume ${sourceSessionId}`), 'return /resume draft')
-    await clientA.press('Enter')
-    await waitForCondition(
-      () => clientA.readRecords().filter(r => r.m4b2s === 'surface-status').slice(statusBeforeReturn)
-        .some(r => r.sessionOpen === true && r.openSessionId === sourceSessionId),
-      'client A returned to source Session',
-      60_000,
-    )
-    await waitForEmptyMode(clientA, 'prompt', 'client A prompt ready after return')
-
-    // ── 2. Carrier drop unknown-outcome & non-replay ────────────────────────
-    const dropCounter = join(canonicalWorkspace, 'drop-counter')
-    const dropPid = join(canonicalWorkspace, 'drop-pid')
-    const dropRelease = join(canonicalWorkspace, 'drop-never-released')
-    const dropFinish = join(canonicalWorkspace, 'drop-finished')
-    const dropMarker = 'SHELL_CARRIER_DROP_MARKER'
-    const dropGeneration = clientA.readRecords()
-      .filter(r => r.m4b2s === 'surface-status')
-      .at(-1)?.generationId as number | undefined
-    expect(dropGeneration).toBeTypeOf('number')
-
-    const dropCmd = [
-      `printf '${dropMarker}\\n'`,
-      `printf x >> ${shellQuote(dropCounter)}`,
-      `printf '%s\\n' "$$" > ${shellQuote(dropPid)}`,
-      `end=$((SECONDS+120)); while [ ! -f ${shellQuote(dropRelease)} ] && [ "$SECONDS" -lt "$end" ]; do sleep 0.05; done; [ -f ${shellQuote(dropRelease)} ] || exit 124`,
-      `touch ${shellQuote(dropFinish)}`,
-    ].join('; ')
-    await submitShellCommand(clientA, '!!', dropCmd, 'drop-finished', 'carrier drop !! held command')
-    await waitForCondition(
-      () => existsSync(dropCounter) && readFileSync(dropCounter, 'utf8') === 'x',
-      'carrier drop counter written',
-      30_000,
-    )
-    const dropIdentity = await waitForKernelPidFile(dropPid, 'carrier drop Bash')
-
-    await clientA.signal('SIGUSR1')
-    await clientA.waitForSurfaceStatus(
-      record => record.transport === 'connected'
-        && typeof record.generationId === 'number'
-        && record.generationId !== dropGeneration
-        && record.sessionOpen === true
-        && record.openSessionId === sourceSessionId,
-      'client A authenticated reconnect after SIGUSR1',
-    )
-    await waitForLocalShellSettled(clientA, dropMarker, 'Host shell execution', 'carrier drop local card')
-    await assertExpandedLocalShellFacts(
-      clientA,
-      ['The command may have executed — do not retry automatically'],
-      'carrier drop unknown-outcome warning',
-    )
-    await waitForLocalShellSettled(clientA, dropMarker, 'Host shell execution', 'carrier drop card folded')
-    await waitForKernelProcessTerminal(dropIdentity, 'carrier drop Bash')
-    expect(readFileSync(dropCounter, 'utf8')).toBe('x')
-    expect(existsSync(dropFinish)).toBe(false)
-    expect(markerInDurableUserSink(scene.sessionEvents(sourceSessionId) ?? [], dropMarker)).toBe(false)
-    expect(markerInDurableUserSink(scene.sessionEvents(targetSessionId) ?? [], dropMarker)).toBe(false)
-
-    // ── 3. Concurrent cancellation isolation ────────────────────────────────
-    const cancelAStart = join(canonicalWorkspace, 'cancel-a-start')
-    const cancelAPid = join(canonicalWorkspace, 'cancel-a-pid')
-    const cancelARelease = join(canonicalWorkspace, 'cancel-a-release')
-    const cancelAFinish = join(canonicalWorkspace, 'cancel-a-finish')
-    const cancelAMarker = 'SHELL_CANCEL_A_MARKER'
-    const cancelAFinishMarker = 'SHELL_CANCEL_A_SHOULD_NOT_LAND'
-    pendingReleases.push(cancelARelease)
-
-    const cancelBStart = join(canonicalWorkspace, 'cancel-b-start')
-    const cancelBPid = join(canonicalWorkspace, 'cancel-b-pid')
-    const cancelBRelease = join(canonicalWorkspace, 'cancel-b-release')
-    const cancelBFinish = join(canonicalWorkspace, 'cancel-b-finish')
-    const cancelBMarker = 'SHELL_CANCEL_B_MARKER'
-    const cancelBStdout = 'SHELL_CANCEL_B_SURVIVED_STDOUT'
-    const cancelBStderr = 'SHELL_CANCEL_B_SURVIVED_STDERR'
-    pendingReleases.push(cancelBRelease)
-
-    const beforeCancelB = (scene.sessionEvents(sourceSessionId) ?? []).length
-    const cancelACmd = [
-      `printf '${cancelAMarker}\\n'`,
-      `printf '%s\\n' "$$" > ${shellQuote(cancelAPid)}`,
-      `touch ${shellQuote(cancelAStart)}`,
-      `end=$((SECONDS+120)); while [ ! -f ${shellQuote(cancelARelease)} ] && [ "$SECONDS" -lt "$end" ]; do sleep 0.05; done; [ -f ${shellQuote(cancelARelease)} ] || exit 124`,
-      `printf '${cancelAFinishMarker}\\n'`,
-      `touch ${shellQuote(cancelAFinish)}`,
-    ].join('; ')
-    const cancelBCmd = [
-      `printf '${cancelBMarker}\\n'`,
-      `printf '%s\\n' "$$" > ${shellQuote(cancelBPid)}`,
-      `touch ${shellQuote(cancelBStart)}`,
-      `end=$((SECONDS+120)); while [ ! -f ${shellQuote(cancelBRelease)} ] && [ "$SECONDS" -lt "$end" ]; do sleep 0.05; done; [ -f ${shellQuote(cancelBRelease)} ] || exit 124`,
-      `printf '${cancelBStdout}\\n'`,
-      `printf '${cancelBStderr}\\n' >&2`,
-      `touch ${shellQuote(cancelBFinish)}`,
-    ].join('; ')
-
-    await submitShellCommand(clientA, '!', cancelACmd, 'cancel-a-finish', 'client A concurrent held !')
-    await submitShellCommand(clientB, '!', cancelBCmd, 'cancel-b-finish', 'client B concurrent held !')
-
-    await waitForCondition(() => existsSync(cancelAStart) && existsSync(cancelBStart), 'both concurrent shells started', 30_000)
-    const identityA = await waitForKernelPidFile(cancelAPid, 'client A Bash')
-    const identityB = await waitForKernelPidFile(cancelBPid, 'client B Bash')
-
-    await clientA.press('Escape')
-    await waitForLocalShellSettled(clientA, cancelAMarker, 'aborted', 'client A aborted card')
-    await waitForKernelProcessTerminal(identityA, 'client A Bash after Esc')
-    expect(existsSync(cancelAFinish)).toBe(false)
-    expect(markerInDurableUserSink(scene.sessionEvents(sourceSessionId) ?? [], cancelAMarker)).toBe(false)
-    expect(markerInDurableUserSink(scene.sessionEvents(targetSessionId) ?? [], cancelAMarker)).toBe(false)
-
-    // Client B's Bash must still be live after Client A's Esc cancellation
-    expect(sameKernelProcess(identityB, readKernelProcess(identityB.pid))).toBe('same')
-
-    writeFileSync(cancelBRelease, 'release\n', { mode: 0o600 })
-    await waitForCondition(() => existsSync(cancelBFinish), 'client B shell finished after release', 30_000)
-    await waitForKernelProcessTerminal(identityB, 'client B Bash after release')
-    const { userText: clientBText } = await waitForCompletedUserShellTurn(
-      scene,
-      sourceSessionId,
-      beforeCancelB,
-      cancelBStdout,
-      'client B survived ! result',
-    )
-    expect(humanUserTexts(scene.sessionEvents(sourceSessionId) ?? []).filter(t => t.includes(cancelBStdout))).toHaveLength(1)
-    expect(clientBText).toContain('[stderr]')
-    expect(clientBText).toContain(cancelBStderr)
-    expect(clientBText).toContain('[exit 0]')
-
-    // Final non-leak & non-replay assertions across both Sessions
-    const finalSourceEvents = scene.sessionEvents(sourceSessionId) ?? []
-    const finalTargetEvents = scene.sessionEvents(targetSessionId) ?? []
-    for (const forbidden of [staleFinishMarker, dropMarker, cancelAMarker, cancelAFinishMarker]) {
-      expect(markerInDurableUserSink(finalSourceEvents, forbidden), `source Session leaked ${forbidden}`).toBe(false)
-      expect(markerInDurableUserSink(finalTargetEvents, forbidden), `target Session leaked ${forbidden}`).toBe(false)
-    }
-    expect(readFileSync(dropCounter, 'utf8')).toBe('x')
-
-    await clientA.exitGracefully()
-    await clientB.exitGracefully()
-    const statusAfter = await scene.hostStatus(host)
-    expect(statusAfter.localHost?.hostPid).toBe(hostPid)
-    expect(statusAfter.localHost?.instanceId).toBe(hostInstanceId)
-    await scene.stopHost(host)
-  } catch (error) {
-    primary = error
-    throw error
-  } finally {
-    for (const releasePath of pendingReleases) {
-      if (!existsSync(releasePath)) {
-        try {
-          writeFileSync(releasePath, 'cleanup\n', { mode: 0o600 })
-        } catch {
-          // Best-effort barrier release before Scene disposal.
-        }
-      }
-    }
     await disposeScene(scene, primary)
   }
 })

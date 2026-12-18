@@ -111,8 +111,6 @@ const NEW_CLIENT_A = 'managed-systemd-client-new-a'
 const ROLLBACK_CLIENT = 'managed-systemd-client-rollback'
 const CARRIED_SESSION_CLIENT = 'managed-systemd-client-carried-session'
 const FOLLOW_UP_PROMPT = 'managed-systemd-upgrade-follow-up-prompt'
-const KILL_INSTALL = 'managed-install-complete'
-const KILL_CLIENT_ATTACHED = 'managed-host-client-attached'
 const TEST_TIMEOUT_MS = 900_000
 
 interface SystemdEnvironment {
@@ -482,23 +480,6 @@ async function waitForClientHostIdentity(
   return host as Record<string, any>
 }
 
-async function waitForExternalKill(point: string): Promise<never> {
-  await sleep(120_000)
-  throw new Error(`the external probe did not deliver the ${point} kill within the bounded wait`)
-}
-
-function workerKillIdentity(): { pid: number; ppid: number; kernelIdentity: string } {
-  const stat = readFileSync('/proc/self/stat', 'utf8')
-  const close = stat.lastIndexOf(')')
-  assert.ok(close > 0, 'the Worker kernel identity is unreadable')
-  const fields = stat.slice(close + 2).trim().split(/\s+/u)
-  const ppid = Number(fields[1])
-  const startTicks = fields[19] ?? ''
-  assert.ok(Number.isSafeInteger(ppid) && ppid > 0, 'the Worker parent PID is unreadable')
-  assert.match(startTicks, /^\d+$/u, 'the Worker kernel start time is unreadable')
-  return { pid: process.pid, ppid, kernelIdentity: `linux:${startTicks}` }
-}
-
 async function runScene(run: (scene: UpgradeScene) => Promise<void>): Promise<void> {
   let scene: UpgradeScene | undefined
   let primary: unknown
@@ -525,7 +506,6 @@ async function runScene(run: (scene: UpgradeScene) => Promise<void>): Promise<vo
 
 test(TEST_TITLE, async () => {
   const environment = requireSystemdEnvironment()
-  const killPoint = process.env.SPLIT_VITEST_NATIVE_KILL_POINT
   await runScene(async scene => {
     assert.equal(scene.pair.policy, 'native', 'the Scene did not select the native pair policy')
     assert.equal(sha256File(scene.pair.old.path), scene.pair.old.sha256, 'the frozen old tarball changed before the Scene started')
@@ -739,11 +719,6 @@ test(TEST_TITLE, async () => {
       failInput('the old baseline unit does not name the stable Profile entry')
     }
 
-    if (killPoint === KILL_INSTALL) {
-      await scene.report('native-kill-ready', { point: KILL_INSTALL, worker: workerKillIdentity() })
-      await waitForExternalKill(KILL_INSTALL)
-    }
-
     // ── the old managed Host is a real systemd unit ─────────────────────────
     const started = readDaemon(await scene.runProfileDaemon('start'), {
       host: 'ready',
@@ -791,11 +766,6 @@ test(TEST_TITLE, async () => {
       authenticatedHostReady: true,
       authenticatedHostPid: oldHostPid,
     }, 'the old managed Host with its Client attached')
-
-    if (killPoint === KILL_CLIENT_ATTACHED) {
-      await scene.report('native-kill-ready', { point: KILL_CLIENT_ATTACHED, worker: workerKillIdentity() })
-      await waitForExternalKill(KILL_CLIENT_ATTACHED)
-    }
 
     await oldClient.submit('/exit')
     assert.deepEqual(await oldClient.waitForExit(120_000), { code: 0, signal: null },

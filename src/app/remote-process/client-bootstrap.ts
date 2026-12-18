@@ -69,12 +69,6 @@ import type { LocalClientTransport } from './local-transport.ts'
 import type { ClientHandoffRestoreMode } from '../../runtime/session-lifecycle-port.ts'
 import type { ProfileDaemonAdminPort } from '../application-runtime.ts'
 import type { SplitClientInteractionDeliveryOwner } from './client-interaction-delivery.ts'
-import {
-  parseHistoryBlankDirectoryRecallRequest,
-  parseHistoryReadTextRequest,
-  parseHistorySessionRecallRequest,
-  parseHistorySearchRequest,
-} from '../../runtime/remote/pi-tui-history-search-contract.ts'
 
 export type {
   MountedRemoteClientDomainPrerequisites,
@@ -1017,12 +1011,6 @@ async function startSurfaceLocalClient(
       })
       composition.onQualification?.({ op: 'startup-stage', stage: 'client-extensions-ready', revision: revision.id })
     }
-    // Qualification-only: exercise the per-package extension-config port on
-    // THIS revision's production application. Production never sets the env.
-    if (process.env.SPLIT_PROCESS_CLIENT_EXTENSION_CONFIG_PROBE === '1') {
-      const { runExtensionConfigProbe } = await import('./extension-config-probe.ts')
-      composition.onQualification?.(await runExtensionConfigProbe(revision.application.selected.backend.config))
-    }
     signal?.throwIfAborted()
     // T59 qualification input: force the NEW revision's UI mount to fail after
     // the old revision was already retired. Production never sets this.
@@ -1787,104 +1775,6 @@ async function startSurfaceLocalClient(
           })
         }
       }, { diag: readAuthorityDiag })
-    })
-  }
-  // Host accepted-input history search qualification input: exercise the
-  // private `piTuiHistorySearch` methods on the REAL mounted Client namespace.
-  // The request is a small JSON operation file under the isolated qualification
-  // work root, and every answer is one structured telemetry record. This is an
-  // observation seam only: it creates no Client Context, mounts nothing and
-  // never reads a Host file directly.
-  const historySearchRequestPath = process.env.SPLIT_PROCESS_CLIENT_HISTORY_SEARCH_REQUEST
-  if (historySearchRequestPath !== undefined && historySearchRequestPath !== '') {
-    const historySearchDiag = composition.diag
-    if (historySearchDiag === undefined) {
-      throw new Error('local client entry: the history-search qualification requires the Client diagnostics sink')
-    }
-    process.on('SIGUSR2', () => {
-      runDetached('history-search qualification', async () => {
-        let nonce: unknown
-        const emit = (record: Record<string, unknown>): void => {
-          composition.onQualification?.({
-            op: 'history-search-proof',
-            ...(nonce === undefined ? {} : { nonce }),
-            ...record,
-          })
-        }
-        try {
-          const request = JSON.parse(readFileSync(historySearchRequestPath, 'utf8')) as Record<string, unknown>
-          nonce = request.nonce
-          const { nonce: _nonce, op, ...input } = request
-          if (op === 'search') {
-            const exact = parseHistorySearchRequest(input)
-            const result = await domains.remote.piTuiHistorySearch.search(exact)
-            if (!result.ok) {
-              emit({ phase: 'failed', errorCode: result.error.code, error: 'the Host refused the history-search request' })
-              return
-            }
-            emit({ phase: 'result', answer: result.value })
-            return
-          }
-          if (op === 'readText') {
-            const exact = parseHistoryReadTextRequest(input)
-            const result = await domains.remote.piTuiHistorySearch.readText(exact)
-            if (!result.ok) {
-              emit({ phase: 'failed', errorCode: result.error.code, error: 'the Host refused the history-read request' })
-              return
-            }
-            emit({ phase: 'result', answer: result.value })
-            return
-          }
-          if (op === 'readBlankDirectoryRecall') {
-            const exact = parseHistoryBlankDirectoryRecallRequest(input)
-            const result = await domains.remote.piTuiHistorySearch.readBlankDirectoryRecall(exact)
-            if (!result.ok) {
-              emit({ phase: 'failed', errorCode: result.error.code, error: 'the Host refused the blank-directory recall request' })
-              return
-            }
-            emit({ phase: 'result', answer: result.value })
-            return
-          }
-          if (op === 'readSessionRecall') {
-            const { abort, ...recallInput } = input
-            const exact = parseHistorySessionRecallRequest(recallInput)
-            if (abort === true) {
-              // Qualification-only cancellation control: the REAL generated
-              // namespace method observed against an already-aborted signal.
-              const controller = new AbortController()
-              controller.abort(new Error('history session recall qualification abort'))
-              try {
-                await domains.remote.piTuiHistorySearch.readSessionRecall(exact, controller.signal)
-              } catch (error) {
-                emit({
-                  phase: 'failed',
-                  errorCode: 'aborted',
-                  error: error instanceof Error ? error.message : String(error),
-                })
-                return
-              }
-              emit({ phase: 'failed', error: 'an aborted session-recall read unexpectedly resolved' })
-              return
-            }
-            const result = await domains.remote.piTuiHistorySearch.readSessionRecall(exact)
-            if (!result.ok) {
-              emit({ phase: 'failed', errorCode: result.error.code, error: 'the Host refused the session-recall request' })
-              return
-            }
-            emit({ phase: 'result', answer: result.value })
-            return
-          }
-          throw new Error(`history-search probe: unsupported op ${JSON.stringify(op)}`)
-        } catch (error) {
-          emit({
-            phase: 'failed',
-            error: error instanceof Error ? error.message : String(error),
-            ...(typeof error === 'object' && error !== null && typeof (error as { code?: unknown }).code === 'string'
-              ? { errorCode: (error as { code: string }).code }
-              : {}),
-          })
-        }
-      }, { diag: historySearchDiag })
     })
   }
   // T34 qualification input: close the writer's pre-dispatch admission while

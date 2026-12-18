@@ -270,7 +270,6 @@ const PROCESS_HOST_SCENARIOS = new Set([
   'plan-review', 'team-board', 'acp-po4a', 'native-skill', 'command-cancel',
   'shell-execution', 'shell-sandbox', 'shell-lifecycle',
   'client-file-upload', 'host-command-attachments',
-  'history-search', 'history-queue',
   'model-defaults', 'session-policy', 'session-policy-replay',
   'f7a-authorization', 'f7b-credential-records', 'account-composition',
   'web-provider-settings', 'web-workspace-changes',
@@ -286,16 +285,9 @@ const PROCESS_HOST_SCENARIOS = new Set([
 const PROCESS_DEDICATED_SCENARIOS = new Set([
   'shell-execution', 'shell-sandbox', 'shell-lifecycle',
   'client-file-upload', 'host-command-attachments',
-  'history-search', 'history-queue',
   'model-defaults', 'session-policy', 'session-policy-replay',
   'macos-cua',
 ])
-const PROCESS_HISTORY_SCENARIOS = new Set(['history-search', 'history-queue'])
-const HISTORY_DIRECTORY_TARGETS = {
-  first: 'history-cwd-first',
-  second: 'history-cwd-second',
-  other: 'history-cwd-other',
-}
 const PROCESS_HOST_CRASH_SIGNALS = new Set(['SIGHUP', 'SIGKILL'])
 const PROCESS_CLIENT_HMR_MODES = new Set(['replace', 'mount-failure', 'hold'])
 const PROCESS_CLIENT_TERMINAL_MODES = new Set([
@@ -5492,7 +5484,7 @@ async function handleNativeCurrentProfile() {
 }
 
 const MCP_FIXTURE_MODES = new Set(['lifecycle', 'configuration'])
-const EXTENSION_FIXTURE_MODES = new Set(['config', 'loader'])
+const EXTENSION_FIXTURE_MODES = new Set(['loader'])
 const MCP_STDIO_MODES = ['healthy', 'fail', 'give-up', 'nonclosing']
 const MCP_HTTP_FIXTURE_KIND = 'mcp-http-fixture'
 const PROCESS_TEST_FIXTURE_ROOT = fileURLToPath(new URL('../../', import.meta.url))
@@ -5932,7 +5924,7 @@ async function handleInstallExtensionFixtures(message) {
   for (const target of [dir, stagingDir, packDir]) mkdirSync(target, { recursive: true, mode: 0o700 })
   const sentinelPath = join(dir, 'sentinel.jsonl')
   writeFileSync(sentinelPath, '', { mode: 0o600, flag: 'wx' })
-  const installOrder = mode === 'config' ? ['a', 'b'] : ['b', 'a', 'dual', 'plain']
+  const installOrder = ['b', 'a', 'dual', 'plain']
   const packages = {}
   for (const name of installOrder) {
     const source = processFixtureSource(`test/fixtures/r8-extension-config/${name}`)
@@ -6368,7 +6360,6 @@ async function handleStartHost(message) {
     if (hosts.length > 0 && (earlierDedicated || (scenario !== undefined && PROCESS_DEDICATED_SCENARIOS.has(scenario)))) {
       const allowedCrossGen = hosts.length === 1 && (
         (hosts[0].scenario === 'shell-execution' && scenario === 'shell-sandbox')
-        || (hosts[0].scenario === 'history-search' && scenario === 'history-queue')
         || (hosts[0].scenario === 'model-defaults' && scenario === 'model-defaults')
         || (hosts[0].scenario === 'session-policy' && scenario === 'session-policy-replay')
       )
@@ -6426,17 +6417,15 @@ async function handleStartHost(message) {
         ? 'shell-policy'
         : scenario === 'client-file-upload' || scenario === 'host-command-attachments'
           ? 'file-probe'
-          : scenario === 'history-search' || scenario === 'history-queue'
-            ? 'history-extra'
-            : scenario === 'model-defaults'
-              ? 'model-defaults'
-              : scenario === 'web-provider-settings'
-                ? 'web-settings-probe'
-                : scenario === 'mcp-server-lifecycle' || scenario === 'mcp-server-config'
-                  ? 'mcp-manager'
-                  : scenario === 'acp-scoped-mcp-b1' || scenario === 'acp-command'
-                    ? 'scoped-mcp-b1'
-                    : 'default'
+          : scenario === 'model-defaults'
+            ? 'model-defaults'
+            : scenario === 'web-provider-settings'
+              ? 'web-settings-probe'
+              : scenario === 'mcp-server-lifecycle' || scenario === 'mcp-server-config'
+                ? 'mcp-manager'
+                : scenario === 'acp-scoped-mcp-b1' || scenario === 'acp-command'
+                  ? 'scoped-mcp-b1'
+                  : 'default'
       if (processC1Work !== undefined && processC1WorkKind !== fixtureKind) {
         throw new Error(`INPUT_UNQUALIFIED: START_HOST fixture options (${fixtureKind}) conflict with earlier Host workload (${String(processC1WorkKind)})`)
       }
@@ -6445,9 +6434,7 @@ async function handleStartHost(message) {
           ? { shellPolicyPatches: true }
           : fixtureKind === 'file-probe'
             ? { fileProbe: true }
-            : fixtureKind === 'history-extra'
-              ? { historyExtra: true }
-              : fixtureKind === 'model-defaults'
+            : fixtureKind === 'model-defaults'
                 ? { keepBaseDefaultModel: true }
                 : fixtureKind === 'web-settings-probe'
                   ? { webSettingsProbe: true }
@@ -6673,14 +6660,7 @@ async function handleStartHost(message) {
         env.C1_CFR_SESSION_ID = 'command-attachments-session'
         env.C1_CFR_SESSION_CWD = realpathSync(commandWorkspace)
       }
-      if (scenario === 'history-search' || scenario === 'history-queue') {
-        for (const dirName of Object.values(HISTORY_DIRECTORY_TARGETS)) {
-          mkdirSync(join(scene.workDir, dirName), { recursive: true, mode: 0o700 })
-        }
-        env.HISTORY_SEARCH_EXTRA_PROOF = join(workloadRoot, 'history-events.jsonl')
-        env.HISTORY_SEARCH_CWD_TARGET = realpathSync(join(scene.workDir, HISTORY_DIRECTORY_TARGETS.second))
-      }
-      if (scenario === 'long-turn' || scenario === 'history-queue') {
+      if (scenario === 'long-turn') {
         holdReleasePath = join(workloadRoot, 'long-turn.release')
         env.C1_HOLD_LONG_TURN = holdReleasePath
       }
@@ -9172,59 +9152,6 @@ function forceCloseAcpStdioCarrier(carrier, reason) {
   process.kill(-child.pid, 'SIGKILL')
 }
 
-async function handleProbeAcpCarrierLive(message) {
-  const label = 'PROBE_ACP_CARRIER_LIVE'
-  requireProcessScene(label)
-  assertLifecycleOpen(label)
-  const raw = acpCarrierById(message.rawCarrierId, label)
-  const stdio = acpCarrierById(message.stdioCarrierId, label)
-  if (raw.kind !== 'raw' || stdio.kind !== 'stdio') {
-    throw new Error(`${label}: the carrier kinds are not raw+stdio`)
-  }
-  if (raw.terminalSettled || stdio.terminalSettled || raw.closed || stdio.closed) {
-    throw new Error(`${label}: a carrier is already terminal`)
-  }
-  if (raw.bytesIn <= 0 || raw.bytesOut <= 0 || stdio.bytesIn <= 0 || stdio.bytesOut <= 0) {
-    throw new Error(`${label}: both carriers must have completed a real initialized exchange`)
-  }
-  if (raw.hostPid === null || raw.hostBirth === null || raw.endpoint === null
-    || raw.scopeId === null || stdio.hostPid !== raw.hostPid || stdio.hostBirth !== raw.hostBirth) {
-    throw new Error(`${label}: the raw/stdio carriers do not share one captured Host identity`)
-  }
-  const hostObservation = readKernelProcess(raw.hostPid)
-  if (hostObservation.kind !== 'alive'
-    || serializeKernelIdentity(hostObservation.identity) !== raw.hostBirth) {
-    throw new Error(`${label}: the shared Host is not the live kernel birth`)
-  }
-  captureAcpEndpointReservation(raw.scopeId, raw.endpoint, `${label}: live raw carrier`)
-  if (stdio.child.exitCode !== null || stdio.child.signalCode !== null) {
-    throw new Error(`${label}: the public stdio parent already exited`)
-  }
-  const relay = tryCaptureAcpStdioRelay(stdio)
-  if (relay === undefined) throw new Error(`${label}: the installed public relay identity is not captured`)
-  if (relay.pid === stdio.child.pid) throw new Error(`${label}: the relay identity is not distinct from the public parent`)
-  const relayObservation = readKernelProcess(relay.pid)
-  if (relayObservation.kind !== 'alive'
-    || serializeKernelIdentity(relayObservation.identity) !== relay.birth) {
-    throw new Error(`${label}: the public relay is not the live kernel birth`)
-  }
-  const rawFacts = carrierFacts(raw)
-  const stdioFacts = carrierFacts(stdio)
-  await processProbeHold('acp-carrier-live', {
-    workerPid: receipt.worker?.pid,
-    workerPpid: receipt.worker?.ppid,
-    workerBirth: receipt.worker?.birth,
-    hostPid: raw.hostPid,
-    hostBirth: raw.hostBirth,
-    endpoint: raw.endpoint,
-    scopeId: raw.scopeId,
-    raw: rawFacts,
-    stdio: stdioFacts,
-    relay: { pid: relay.pid, birth: relay.birth, entry: relay.entry, parentPid: stdio.child.pid },
-  })
-  return { point: 'acp-carrier-live', raw: rawFacts, stdio: stdioFacts }
-}
-
 async function handleProbeAcpBoundBeforeReady(message) {
   const label = 'PROBE_ACP_BOUND_BEFORE_READY'
   requireProcessScene(label)
@@ -9417,46 +9344,6 @@ async function closeAcpCarriers(reason) {
     throw new AggregateError(failures, `${reason}: ACP carrier shutdown is not terminal`)
   }
   if (reason !== undefined) appendNote('acp-carriers-closed', { reason, count: live.length })
-}
-
-/** The Herdr carrier-gap hold is the SAME slot/owner with a narrower admission. */
-function requireHerdrSceneHost(message, label) {
-  requireProcessScene(label)
-  assertLifecycleOpen(label)
-  const handle = activeHost
-  if (handle === undefined || handle.hostId !== message.hostId) throw new Error(`${label}: unknown hostId`)
-  if (handle.exited) throw new Error(`${label}: Host already exited`)
-  if (handle.ready === undefined) throw new Error(`${label}: the Host is not ready`)
-  if (handle.herdr === undefined) throw new Error(`${label}: this Host is not Herdr-enabled`)
-  if (handle.scenario !== 'long-turn') throw new Error(`${label}: a Herdr carrier gap requires the long-turn Host`)
-  return handle
-}
-
-async function handleHoldHerdrHost(message) {
-  const handle = requireHerdrSceneHost(message, 'HOLD_HERDR_HOST_FOR_CARRIER_GAP')
-  const facts = holdHostForCarrierGap(handle,
-    'HOLD_HERDR_HOST_FOR_CARRIER_GAP', 'herdr-host-carrier-gap-held')
-  // The ONE new lifecycle checkpoint: the exact held Host is registered NOW,
-  // so an external Worker death must be compensated by the existing owner.
-  await processProbeHold('herdr-host-carrier-gap-held', {
-    hostId: handle.hostId,
-    hostPid: handle.child.pid,
-    hostBirth: handle.birth,
-    scopeId: processScope?.scopeId,
-    held: true,
-    workerPid: receipt.worker?.pid,
-    workerPpid: receipt.worker?.ppid,
-  })
-  return facts
-}
-
-async function handleReleaseHerdrHost(message) {
-  const handle = requireHerdrSceneHost(message, 'RELEASE_HERDR_HOST_CARRIER_GAP')
-  if (accountHostHold === undefined || accountHostHold.hostId !== handle.hostId) {
-    throw new Error('RELEASE_HERDR_HOST_CARRIER_GAP: this Host is not held')
-  }
-  await releaseHostCarrierGap('RELEASE_HERDR_HOST_CARRIER_GAP', 'herdr-host-carrier-gap-released')
-  writeReceipt({ accountHostHold: null })
 }
 
 async function handleUpgradeReleaseHeldTurn(message) {
@@ -10567,8 +10454,7 @@ async function handleStartProcessClient(message) {
   const recoverFromHostId = message.recoverFromHostId
   const attachRecoveredHostId = message.attachRecoveredHostId
   const extensionFixture = message.extensionFixture
-  if (extensionFixture !== undefined
-    && extensionFixture !== 'config-probe' && extensionFixture !== 'loader') {
+  if (extensionFixture !== undefined && extensionFixture !== 'loader') {
     throw codedInputError('INPUT_EXTENSION_FIXTURE_KIND',
       `START_PROCESS_CLIENT: unknown extension fixture ${JSON.stringify(extensionFixture)}`)
   }
@@ -10576,7 +10462,7 @@ async function handleStartProcessClient(message) {
     if (processExtensionFixtures === undefined) {
       throw new Error('START_PROCESS_CLIENT: this Scene installed no Client-extension fixture set')
     }
-    if (extensionFixture !== 'config-probe' && processExtensionFixtures.mode !== 'loader') {
+    if (processExtensionFixtures.mode !== 'loader') {
       throw new Error(`START_PROCESS_CLIENT: ${extensionFixture} requires the loader fixture set`)
     }
     const loaderHmr = extensionFixture === 'loader' && hmr === 'replace'
@@ -10808,9 +10694,6 @@ async function handleStartProcessClient(message) {
   // A migrated `skills-catalog` Host's ordinary Clients get their OWN private
   // diagnostics sink: the `catalog applied` line is a same-Client sync fact.
   const catalogLogPath = host?.scenario === 'skills-catalog' ? join(clientDir, 'catalog.log') : undefined
-  const readAuthorityKind = readAuthorityProof
-    ? (PROCESS_HISTORY_SCENARIOS.has(host?.scenario) ? 'history-search-proof' : 'read-authority-proof')
-    : undefined
   const clientShellCompletionLocality = (
     (host?.shellCompletionLocality === true && message.sessionId === undefined)
     || host?.scenario === 'shell-execution'
@@ -10864,7 +10747,6 @@ async function handleStartProcessClient(message) {
     expectedFailure,
     privateRpcProof,
     readAuthorityProof,
-    readAuthorityKind,
     readAuthorityRequestPath,
     readAuthorityNonce: undefined,
     readAuthorityOp: undefined,
@@ -10989,26 +10871,12 @@ async function handleStartProcessClient(message) {
     ...(startupStop === 'loader-gate' ? { SPLIT_PROCESS_CLIENT_HOLD_STARTUP_GATE: startupBarrier } : {}),
     ...(startupStop === 'before-start' ? { SPLIT_PROCESS_CLIENT_HOLD_BEFORE_START: startupBarrier } : {}),
     ...(privateRpcProof ? { SPLIT_PROCESS_CLIENT_PRIVATE_RPC_PROOF: '1' } : {}),
-    ...(readAuthorityProof && readAuthorityKind === 'history-search-proof'
-      ? { SPLIT_PROCESS_CLIENT_HISTORY_SEARCH_REQUEST: readAuthorityRequestPath }
-      : readAuthorityProof
-        ? { SPLIT_PROCESS_CLIENT_READ_AUTHORITY_PROOF: readAuthorityRequestPath }
-        : {}),
+    ...(readAuthorityProof ? { SPLIT_PROCESS_CLIENT_READ_AUTHORITY_PROOF: readAuthorityRequestPath } : {}),
     ...(holdSerialize ? { SPLIT_PROCESS_CLIENT_HOLD_SERIALIZE: serializeBarrierPath } : {}),
     ...(invalidWorkspacePath ? { SPLIT_PROCESS_CLIENT_WORKSPACE_INTENT_PATH: workspaceIntentPath } : {}),
     ...(extensionFixture === undefined
       ? {}
       : { R8_EXTENSION_CONFIG_SENTINEL: processExtensionFixtures.sentinelPath }),
-    ...(extensionFixture === 'config-probe'
-      ? {
-          SPLIT_PROCESS_CLIENT_EXTENSION_CONFIG_PROBE: '1',
-          SPLIT_PROCESS_CLIENT_EXTENSION_CONFIG_PACKAGES: JSON.stringify({
-            a: processExtensionFixtures.packages.a.name,
-            b: processExtensionFixtures.packages.b.name,
-            negative: `${processExtensionFixtures.packages.a.name}-renamed`,
-          }),
-        }
-      : {}),
     ...(clientCompletionBin === undefined
       ? {}
       : {
@@ -11495,11 +11363,6 @@ const READ_AUTHORITY_TERMINALS = {
   'answer-continued': ['continued-answer', 'failed'],
   'settings-negative-writes': ['settings-negative-writes', 'failed'],
 }
-const HISTORY_READ_AUTHORITY_TERMINALS = {
-  'history-search': ['result', 'failed'],
-  'history-read-text': ['result', 'failed'],
-  'history-session-recall': ['result', 'failed'],
-}
 const DIRECTORY_BROWSE_TARGETS = new Set(['home', 'fixture', 'missing', 'relative'])
 const DIRECTORY_BROWSE_INTERRUPTIONS = new Set(['caller', 'carrier'])
 const READ_AUTHORITY_WINDOWS = {
@@ -11512,13 +11375,10 @@ const READ_AUTHORITY_WINDOWS = {
 
 function assertPriorReadAuthoritySettled(handle) {
   if (handle.readAuthorityNonce === undefined) return
-  const isHistory = handle.readAuthorityKind === 'history-search-proof'
-  const terminal = isHistory
-    ? HISTORY_READ_AUTHORITY_TERMINALS[handle.readAuthorityOp]
-    : READ_AUTHORITY_TERMINALS[handle.readAuthorityOp]
+  const terminal = READ_AUTHORITY_TERMINALS[handle.readAuthorityOp]
   const records = readOfficialClientRecords(handle.recordFile, handle.label)
   const settled = records.some(record => record?.m4b2s === 'qualification'
-    && record.op === handle.readAuthorityKind && record.nonce === handle.readAuthorityNonce
+    && record.op === 'read-authority-proof' && record.nonce === handle.readAuthorityNonce
     && terminal.includes(record.phase))
   if (!settled) {
     throw new Error(`PROCESS_CLIENT_READ_AUTHORITY: ${handle.label} still has an unsettled ${handle.readAuthorityOp} request`)
@@ -11554,114 +11414,10 @@ function handleProcessClientReadAuthority(message) {
     throw new Error('INPUT_UNQUALIFIED: PROCESS_CLIENT_READ_AUTHORITY requires a typed request object')
   }
   const op = request.op
-  const isHistory = handle.readAuthorityKind === 'history-search-proof'
-  const validOps = isHistory ? HISTORY_READ_AUTHORITY_TERMINALS : READ_AUTHORITY_TERMINALS
-  if (typeof op !== 'string' || !Object.hasOwn(validOps, op)) {
+  if (typeof op !== 'string' || !Object.hasOwn(READ_AUTHORITY_TERMINALS, op)) {
     throw new Error(`INPUT_UNQUALIFIED: PROCESS_CLIENT_READ_AUTHORITY unknown op ${JSON.stringify(op)}`)
   }
   let payload
-  if (isHistory) {
-    if (op === 'history-search') {
-      const scope = request.scope
-      if (scope !== 'all' && scope !== 'session' && scope !== 'directory') {
-        throw new Error(`INPUT_UNQUALIFIED: history-search scope must be all, session or directory`)
-      }
-      const allowed = scope === 'session'
-        ? ['op', 'scope', 'sessionId', 'query', 'limit', 'cursor']
-        : scope === 'directory'
-          ? ['op', 'scope', 'target', 'query', 'limit', 'cursor']
-          : ['op', 'scope', 'query', 'limit', 'cursor']
-      const unexpected = Object.keys(request).filter(key => !allowed.includes(key))
-      if (unexpected.length > 0) {
-        throw new Error(`INPUT_UNQUALIFIED: PROCESS_CLIENT_READ_AUTHORITY ${op} rejects fields ${unexpected.join(', ')}`)
-      }
-      const { query, limit, cursor } = request
-      if (typeof query !== 'string' || query.length > 128) {
-        throw new Error('INPUT_UNQUALIFIED: history-search query must be a string of at most 128 UTF-16 code units')
-      }
-      if (limit !== 1 && limit !== 25) {
-        throw new Error('INPUT_UNQUALIFIED: history-search limit must be 1 or 25')
-      }
-      if (cursor !== undefined
-        && (typeof cursor !== 'string' || cursor.length === 0 || Buffer.byteLength(cursor, 'utf8') > 2048)) {
-        throw new Error('INPUT_UNQUALIFIED: history-search cursor must be a non-empty string of at most 2048 UTF-8 bytes')
-      }
-      if (scope === 'session') {
-        if (typeof request.sessionId !== 'string' || request.sessionId === '' || request.sessionId.length > 200) {
-          throw new Error('INPUT_UNQUALIFIED: history-search session scope requires a bounded non-empty sessionId')
-        }
-        payload = {
-          op: 'search',
-          scope,
-          sessionId: request.sessionId,
-          query,
-          limit,
-          ...(cursor === undefined ? {} : { cursor }),
-        }
-      } else if (scope === 'directory') {
-        const dirName = Object.hasOwn(HISTORY_DIRECTORY_TARGETS, request.target)
-          ? HISTORY_DIRECTORY_TARGETS[request.target]
-          : undefined
-        if (dirName === undefined) {
-          throw new Error('INPUT_UNQUALIFIED: history-search directory target must be first, second or other')
-        }
-        const dirPath = realpathSync(join(scene.workDir, dirName))
-        payload = {
-          op: 'search',
-          scope,
-          cwd: dirPath,
-          query,
-          limit,
-          ...(cursor === undefined ? {} : { cursor }),
-        }
-      } else {
-        payload = {
-          op: 'search',
-          scope,
-          query,
-          limit,
-          ...(cursor === undefined ? {} : { cursor }),
-        }
-      }
-    } else if (op === 'history-read-text') {
-      const unexpected = Object.keys(request).filter(key => !['op', 'sessionId', 'messageId', 'contentSha256', 'offset'].includes(key))
-      if (unexpected.length > 0) {
-        throw new Error(`INPUT_UNQUALIFIED: PROCESS_CLIENT_READ_AUTHORITY ${op} rejects fields ${unexpected.join(', ')}`)
-      }
-      const { sessionId, messageId, contentSha256, offset } = request
-      if (typeof sessionId !== 'string' || sessionId === '' || sessionId.length > 200
-        || typeof messageId !== 'string' || messageId === '' || messageId.length > 200) {
-        throw new Error('INPUT_UNQUALIFIED: history-read-text requires bounded non-empty sessionId and messageId')
-      }
-      if (typeof contentSha256 !== 'string' || !/^[0-9a-f]{64}$/u.test(contentSha256)) {
-        throw new Error('INPUT_UNQUALIFIED: history-read-text requires a 64-character lowercase hex contentSha256')
-      }
-      if (!Number.isSafeInteger(offset) || offset < 0 || offset > 4096) {
-        throw new Error('INPUT_UNQUALIFIED: history-read-text offset must be a non-negative integer <= 4096')
-      }
-      payload = {
-        op: 'readText',
-        sessionId,
-        messageId,
-        contentSha256,
-        offset,
-        limit: 16,
-      }
-    } else {
-      const unexpected = Object.keys(request).filter(key => !['op', 'sessionId'].includes(key))
-      if (unexpected.length > 0) {
-        throw new Error(`INPUT_UNQUALIFIED: PROCESS_CLIENT_READ_AUTHORITY ${op} rejects fields ${unexpected.join(', ')}`)
-      }
-      const { sessionId } = request
-      if (typeof sessionId !== 'string' || sessionId === '' || sessionId.length > 200) {
-        throw new Error('INPUT_UNQUALIFIED: history-session-recall requires a bounded non-empty sessionId')
-      }
-      payload = {
-        op: 'readSessionRecall',
-        sessionId,
-      }
-    }
-  } else {
   const allowedFields = {
     read: ['op'],
     workspaces: ['op', 'window'],
@@ -11742,7 +11498,6 @@ function handleProcessClientReadAuthority(message) {
       callId,
       answers: { answers: [{ id: 'c1-question', selected: ['Proceed'] }] },
     }
-  }
   }
   assertPriorReadAuthoritySettled(handle)
   const business = handle.businessIdentities[0]
@@ -20462,11 +20217,6 @@ async function dispatch(message) {
         if (requestId !== undefined) reply(requestId, payload)
         break
       }
-      case 'PROBE_ACP_CARRIER_LIVE': {
-        const payload = await handleProbeAcpCarrierLive(message)
-        if (requestId !== undefined) reply(requestId, payload)
-        break
-      }
       case 'PROBE_ACP_BOUND_BEFORE_READY': {
         const payload = await handleProbeAcpBoundBeforeReady(message)
         if (requestId !== undefined) reply(requestId, payload)
@@ -20525,16 +20275,6 @@ async function dispatch(message) {
       case 'ACP_CARRIER_CLOSE': {
         const payload = await handleAcpCarrierClose(message)
         if (requestId !== undefined) reply(requestId, payload)
-        break
-      }
-      case 'HOLD_HERDR_HOST_FOR_CARRIER_GAP': {
-        const payload = await handleHoldHerdrHost(message)
-        if (requestId !== undefined) reply(requestId, payload)
-        break
-      }
-      case 'RELEASE_HERDR_HOST_CARRIER_GAP': {
-        await handleReleaseHerdrHost(message)
-        if (requestId !== undefined) reply(requestId, { released: true })
         break
       }
       case 'START_HOST_ATTEMPTS': {

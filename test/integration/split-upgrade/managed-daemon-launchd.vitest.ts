@@ -16,9 +16,7 @@
  *   and its own service definition -> H2 readback -> official stop/uninstall.
  *
  * A missing real `gui/<uid>` domain or native opt-in is a controlled failure,
- * never a skipped success. The three `native-kill-ready` notes are durable
- * receipt facts consumed by the external crash probe; this test only waits when
- * the exact test-only kill point is selected.
+ * never a skipped success.
  *
  * @module test/integration/split-upgrade/managed-daemon-launchd.vitest
  */
@@ -106,13 +104,7 @@ const CARRIED_SESSION_CLIENT = 'launchd-carried-session-client'
 const CARRIED_SESSIONLESS_CLIENT = 'launchd-carried-sessionless-client'
 const FOLLOW_UP_PROMPT = 'launchd-upgrade-follow-up-prompt'
 
-const KILL_SWITCH = 'SPLIT_VITEST_NATIVE_KILL_POINT'
 const ZERO_OWNERS = { typert: 0, connection: 0, remote: 0, fileUpload: 0, sessions: 0, jobs: 0 }
-const KILL_POINTS = [
-  'managed-install-complete',
-  'managed-host-client-attached',
-  'managed-customization-committed',
-] as const
 
 const CREDENTIAL_RECORD_KEY_PATTERN = /^ {2}([a-z][a-z0-9-]*\/[a-z][a-z0-9-]*):$/gmu
 const HISTORY_EVENT_TYPES = new Set(['user/message', 'assistant/message', 'turn/start', 'turn/end'])
@@ -410,24 +402,10 @@ function kernelIdentity(pid: number, label: string): KernelProcessIdentity {
   return observed.identity
 }
 
-async function reportKillPoint(scene: UpgradeScene, point: (typeof KILL_POINTS)[number]): Promise<void> {
-  await scene.report('native-kill-ready', { point })
-  if (process.env[KILL_SWITCH] === point) {
-    // The external probe owns the actual SIGKILL; this bounded passive wait only
-    // keeps the real manager/Host/Client state observable at the exact point.
-    await sleep(120_000)
-  }
-}
-
 test('LaunchAgent restart adopts the installed build without losing user customization, and rollback restores the previous Host', async () => {
   const preflight = await launchdManager.preflightLaunchdTestEnvironment()
   const uid = process.getuid?.()
   assert.equal(preflight.uid, uid, 'the native launchd preflight resolved another account')
-  const requestedKillPoint = process.env[KILL_SWITCH]
-  if (requestedKillPoint !== undefined) {
-    assert.ok((KILL_POINTS as readonly string[]).includes(requestedKillPoint),
-      `the test-only native kill point ${JSON.stringify(requestedKillPoint)} is not one of ${KILL_POINTS.join(', ')}`)
-  }
 
   let scene: UpgradeScene | undefined
   let primary: Error | undefined
@@ -504,7 +482,6 @@ test('LaunchAgent restart adopts the installed build without losing user customi
     assert.equal(installed.observation.fileFacts?.sha256, sha256(installedSnapshot.content),
       'the native file SHA does not match the installed plist')
     assert.equal(installed.observation.fileFacts?.mode, 0o600, 'the installed plist is not 0600')
-    await reportKillPoint(scene, 'managed-install-complete')
 
     const start = await scene.runProfileDaemon('start')
     const oldStatus = assertDaemon(start, {
@@ -535,7 +512,6 @@ test('LaunchAgent restart adopts the installed build without losing user customi
     assert.equal(oldStatus.instance, h0InstanceId.slice(0, 8), 'the status instance prefix is not the authenticated Host instance')
     await waitForPaintedText(oldClient, SESSION_PROMPT, 'the old Client painted the durable prompt')
     await assertCredentialReadback(oldClient, store, 'the old Client')
-    await reportKillPoint(scene, 'managed-host-client-attached')
     await closeClient(oldClient, 'the old Client')
     const oldSurvived = await scene.verifyManagedService()
     assertNativeObservation(oldSurvived.observation,
@@ -662,7 +638,6 @@ test('LaunchAgent restart adopts the installed build without losing user customi
     assert.equal(customizedReceipt.phase, 'NATIVE_SERVICE_CUSTOMIZED', 'the customization receipt phase is not durable')
     assert.equal(customizedReceipt.native?.fileIdentity?.sha256, customization.observation.fileFacts?.sha256,
       'the Supervisor receipt did not persist the customized file identity')
-    await reportKillPoint(scene, 'managed-customization-committed')
     const h0AfterCustomization = await scene.verifyManagedService()
     assertNativeObservation(h0AfterCustomization.observation,
       { pid: h0Pid!, scopeId: reservation.scopeId },

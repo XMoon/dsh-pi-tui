@@ -89,7 +89,11 @@ import { createNativeContinuedQuestionReceiver } from '../../src/app/remote-proc
 import { abortable } from '../../src/app/remote-process/native-client-operations.ts'
 import { completeNativeClientRealm, reserveNativeClientRealm } from '../../src/app/remote-process/native-client-realm.ts'
 import { readNativeWorkspaceBaseline } from '../../src/app/remote-process/native-client-workspace.ts'
-import { nativePromptWriteFailure, nativeWriteFailure } from '../../src/app/remote-process/native-client-write-result.ts'
+import {
+  nativeContributionOpenFailure,
+  nativePromptWriteFailure,
+  nativeWriteFailure,
+} from '../../src/app/remote-process/native-client-write-result.ts'
 import { publishedSessionIdOfCreateError } from '../../src/app/remote-process/session-create-facts.ts'
 import { classifyRemoteWriteFailure } from '../../src/runtime/remote/write-failure.ts'
 
@@ -1084,6 +1088,26 @@ test('a definite prompt refusal and an indeterminate outcome keep the minted req
     code: 'gateway/internal',
     message: 'unknown outcome',
     requestId: 'request-3',
+  })
+})
+
+test('scoped contribution open maps only gateway/invocation-unavailable to unsupported', () => {
+  assert.deepEqual(nativeContributionOpenFailure('gateway/invocation-unavailable', 'session-1'), {
+    kind: 'unsupported',
+    code: 'NATIVE_CONTRIBUTION_UNSUPPORTED',
+    message: 'The Host does not serve the requested scoped contribution.',
+  })
+  assert.deepEqual(nativeContributionOpenFailure('gateway/timeout', 'session-1'), {
+    kind: 'unknown',
+    code: 'gateway/timeout',
+    message: 'The scoped contribution outcome could not be determined.',
+    requestedSessionId: 'session-1',
+  })
+  assert.deepEqual(nativeContributionOpenFailure(undefined, 'session-1'), {
+    kind: 'unknown',
+    code: 'NATIVE_CONTRIBUTION_UNKNOWN',
+    message: 'The scoped contribution outcome could not be determined.',
+    requestedSessionId: 'session-1',
   })
 })
 
