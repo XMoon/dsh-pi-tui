@@ -2593,6 +2593,9 @@ export function applyRunnerWithRuntime(
         // The optional official Host Session auto-resume port: `/auto-resume`
         // and the surface-lifetime notice observer consume the SAME source.
         sessionAutoResume: backend.sessionAutoResume,
+        // The shared Host terminal controller port: `/terminals` and its
+        // PiTui overlay consume the SAME source.
+        terminal: backend.terminal,
         // FR1: the SAME selected backend's exact-Root Team mode port. The
         // `/model` command owns the Team gesture admission and the independent
         // confirmation seat; no picker reaches the Host directly.
@@ -3719,6 +3722,7 @@ export function applyRunnerWithRuntime(
               else programResumeReporter.suspend()
             },
           }),
+      restoreTerminalTitle: () => { status.refreshTerminalTitle() },
       terminalPastedPath: pastedImageIntake,
       ...(remoteSources?.actionCards === undefined ? {} : { actionCards: remoteSources.actionCards }),
       ...(rendererMount === undefined ? {} : { renderer: rendererMount }),

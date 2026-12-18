@@ -1,7 +1,7 @@
 /**
  * M3-3A same-Host integration smoke: the closed semantic bundle over a REAL
  * Host Context → the M3-1 in-process carrier → a real official Client
- * Context → the M3-3A adapters (`createRemoteM3ASemantics`). No fake Remote
+ * Context → the M3-3A adapters (`createRemoteSemantics`). No fake Remote
  * unit wiring and no production TUI Remote backend; Host-side abstract
  * capability seams (the llm adapter, the skills registry, the file-reference
  * provider) use the same fixture stand-ins as the M3-1 L5 suite.
@@ -109,7 +109,7 @@ import * as performanceHost from '../../src/app/host/performance-host.ts'
 import { createExperimentalRemoteRuntime } from '../support/m3-inprocess/runtime.ts'
 import { createRemoteClientRuntime } from '../support/m3-inprocess/client-runtime.ts'
 import type { ExperimentalRemoteRuntime } from '../support/m3-inprocess/runtime.ts'
-import { createRemoteM3ASemantics, type RemoteM3ASemantics } from '../../src/app/remote/m3a-semantics.ts'
+import { createRemoteSemantics, type RemoteSemantics } from '../../src/app/remote/semantics.ts'
 import type { PreparedFile } from '../../src/runtime/prepared-prompt.ts'
 import { createRemoteBackendRuntime } from '../../src/app/remote/runtime.ts'
 import { RemoteConfigPort } from '../../src/runtime/remote/config-remote.ts'
@@ -584,7 +584,7 @@ function stubSerializer(): import('../../src/runtime/remote/session-writer-remot
 
 interface Composed {
   runtime: ExperimentalRemoteRuntime
-  semantics: RemoteM3ASemantics
+  semantics: RemoteSemantics
 }
 
 /** The real Host + generated Client runtime, with no M3 semantic bundle yet. */
@@ -775,7 +775,7 @@ async function compose(host: HostFixture): Promise<Composed> {
   const runtime = await composeRuntime(host)
   return {
     runtime,
-    semantics: createRemoteM3ASemantics(runtime.client, {
+    semantics: createRemoteSemantics(runtime.client, {
       promptSerializer: stubSerializer(),
       fileReceiptUploader: {
         upload: async (_sessionId, file) => ({
@@ -792,7 +792,7 @@ test('the M3-3A semantic bundle serves over one real Host wire', { timeout: 120_
   const host = await createHostFixture(life)
   const runtime = await composeRuntime(host)
   const uploads: Array<{ sessionId: string; file: PreparedFile; signal: AbortSignal }> = []
-  const semantics = createRemoteM3ASemantics(runtime.client, {
+  const semantics = createRemoteSemantics(runtime.client, {
     promptSerializer: stubSerializer(),
     fileReceiptUploader: {
       upload: async (sessionId, file, signal) => {

@@ -50,6 +50,7 @@ import type { TeamModePort } from '../team-mode-port.ts'
 import type { TeamBoardReadPort } from '../team-board-read-port.ts'
 import type { McpServerPort } from '../mcp-server-port.ts'
 import type { CuaAccessPort } from '../cua-access-port.ts'
+import type { TerminalPort } from '../terminal-port.ts'
 
 /** Every semantic port the Remote backend serves (one adapter each). */
 export interface RemoteBackendParts {
@@ -111,6 +112,8 @@ export interface RemoteBackendParts {
   /** The official generated `cuaAccess` permission/application adapter
    *  (PR-5/MAC-09 v2), generation-fenced on the same Connection. */
   readonly cuaAccess: CuaAccessPort
+  /** The official generated `terminal` namespace adapter. */
+  readonly terminal: TerminalPort
 }
 
 /** Assemble the experimental Remote `Backend` from its proven adapters. */

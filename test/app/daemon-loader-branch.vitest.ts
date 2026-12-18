@@ -69,6 +69,14 @@ test('the shared MCP manager row is declared exactly once with its official inje
   assert.ok(!/^ {6}config:/mu.test(block), 'the row must not declare a config block')
 })
 
+test('the shared terminal controller row is declared exactly once and disabled only in the daemon supervisor', () => {
+  const rows = patch.split('\n').filter(line => line.trim() === '- id: terminal-controller')
+  assert.equal(rows.length, 1, 'the Host composition must own exactly ONE terminal-controller row')
+  const block = rowBlock('terminal-controller')
+  assert.match(block, /name: '@deepseek-ai\/dsh-api-terminal-controller'/u)
+  assert.ok(block.includes(DAEMON_DISABLED), 'the terminal controller must not mount in the daemon supervisor')
+})
+
 test('the canonical preferences row is a config-only carrier disabled only in the daemon supervisor', () => {
   const block = rowBlock('pi-tui-preferences')
   assert.match(block, /name: '@xmoon76\/dsh-pi-tui\/preferences'/u)

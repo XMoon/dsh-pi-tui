@@ -16,7 +16,7 @@
  * subscriptions/caches → Client Context (`runtime.dispose()`), so
  * `dispose()` here must run BEFORE the runtime's own disposal.
  *
- * @module @xmoon76/dsh-pi-tui/app/remote/m3a-semantics
+ * @module @xmoon76/dsh-pi-tui/app/remote/semantics
  */
 
 import type { Catalog } from '../../runtime/catalog-port.ts'
@@ -84,11 +84,13 @@ import type { JobObservationPort } from '../../runtime/job-observation-port.ts'
 import type { DeliveredFileReadPort } from '../../runtime/deliverables-port.ts'
 import type { SchedulePort } from '../../runtime/schedule-port.ts'
 import type { SessionAutoResumePort } from '../../runtime/session-auto-resume-port.ts'
+import type { TerminalPort } from '../../runtime/terminal-port.ts'
 import type { HostDirectoryBrowsePort } from '../../runtime/host-directory-browse-port.ts'
 import {
   RemoteSessionAutoResumePort,
   type RemoteSessionAutoResumeNamespace,
 } from '../../runtime/remote/session-auto-resume-remote.ts'
+import { RemoteTerminalPort } from '../../runtime/remote/terminal-remote.ts'
 import { RemoteHostDirectoryBrowsePort } from '../../runtime/remote/host-directory-browse-remote.ts'
 import type { RemoteTeamModeNamespace } from '../../runtime/remote/team-mode-remote.ts'
 import type { RemoteMcpServerRuntimeSource } from '../../runtime/remote/mcp-server-remote.ts'
@@ -107,7 +109,7 @@ import { RemoteHostCommandPort } from '../../runtime/remote/host-command-remote.
 import { RemotePresentationReader } from '../../runtime/remote/presentation-read-remote.ts'
 
 /** The M3-3A-closed semantic bundle (NOT a complete `Backend`). */
-export interface RemoteM3ASemantics {
+export interface RemoteSemantics {
   readonly sessionReader: SessionReader
   readonly pendingInputReader: PendingInputReader
   readonly sessionWriter: SessionWriter
@@ -141,6 +143,9 @@ export interface RemoteM3ASemantics {
   /** The optional official Session auto-resume port: the current generation's
    *  whole-view watch snapshot, or the truthful unavailable state. */
   readonly sessionAutoResume: SessionAutoResumePort
+  /** The shared Host terminal controller port: Session-owned terminals over
+   *  the official generated `terminal` namespace. */
+  readonly terminal: TerminalPort
   /** The Host directory-browse read port (Session Workspace PR1): the SAME
    *  generated `directoryPicker` namespace, generation-fenced. Read-only. */
   readonly hostDirectoryBrowse: HostDirectoryBrowsePort
@@ -153,7 +158,7 @@ export interface RemoteM3ASemantics {
  * serializer (the D2.2 submission-path dependency the writer consumes) and the
  * optional composition-owned pre-dispatch dispatch admission (closed
  * synchronously at the surface-stop boundary). */
-export interface RemoteM3ASemanticsOptions {
+export interface RemoteSemanticsOptions {
   readonly promptSerializer: RemotePromptSerializer
   /** The ONE composition-owned receipt uploader the Host command port reuses
    *  for its official staged file receipts (never a second transport). */
@@ -198,7 +203,7 @@ const UNAVAILABLE_ALLOCATION: SessionAllocationClientPort = {
 /** The ONE shared Client sessions service: the intersection of every
  * adapter's structural sessions face (each is a subset of the official
  * `ISessions`, so the real runtime satisfies the whole intersection). */
-export type RemoteM3ASessionsSource = RemoteSessionsReadSource
+export type RemoteSessionsSource = RemoteSessionsReadSource
   & RemotePendingSessionsSource
   & RemoteWriteSessionsSource
   & RemoteLifecycleSessions
@@ -212,9 +217,9 @@ export type RemoteM3ASessionsSource = RemoteSessionsReadSource
 /** The NARROW one-source runtime face the assembly consumes — exactly what
  * the official Client runtime provides (the official-contract gate proves
  * that assignability; tests construct small structural stand-ins). */
-export interface RemoteM3ARuntimeSource {
+export interface RemoteRuntimeSource {
   /** The ONE shared Client sessions service. */
-  readonly sessions: RemoteM3ASessionsSource
+  readonly sessions: RemoteSessionsSource
   /** The ONE shared generated Remote namespaces the M3-3A adapters map. */
   readonly remote: {
     readonly session: RemoteModelRemotes & RemoteSessionFactsRemotes['session']
@@ -282,6 +287,10 @@ export interface RemoteM3ARuntimeSource {
     /** The optional generated `sessionAutoResume` namespace: absent on rc.2
      *  or when the experimental package is not installed/mounted. */
     readonly sessionAutoResume?: RemoteSessionAutoResumeNamespace
+    /** The official generated `terminal` namespace: the shared Host
+     *  `terminalController` service's Remote face. Absent only in structural
+     *  fixtures without a terminal Remote namespace. */
+    readonly terminal?: ClientRemote['terminal']
     /** The official generated `agentTeams` namespace (FR1): the Root-only Team
      *  mode write. Absent until the installed contribution is mounted, so the
      *  Team port fails closed instead of fabricating a Direct path. */
@@ -329,14 +338,14 @@ export interface RemoteM3ARuntimeSource {
  */
 /** Compile-time proof that the real M3-1 runtime satisfies the narrow
  *  one-source face (never called; referenced by the official-contract gate). */
-export function remoteM3ARuntimeSourceOf(runtime: RemoteM3ARuntimeSource): RemoteM3ARuntimeSource {
+export function remoteRuntimeSourceOf(runtime: RemoteRuntimeSource): RemoteRuntimeSource {
   return runtime
 }
 
-export function createRemoteM3ASemantics(
-  runtime: RemoteM3ARuntimeSource,
-  options: RemoteM3ASemanticsOptions,
-): RemoteM3ASemantics {
+export function createRemoteSemantics(
+  runtime: RemoteRuntimeSource,
+  options: RemoteSemanticsOptions,
+): RemoteSemantics {
   const sessions = runtime.sessions
   const remote = runtime.remote
   const generation = runtime.connection.generation
@@ -395,6 +404,7 @@ export function createRemoteM3ASemantics(
     ...(options.sessionBrowserStatus === undefined ? {} : { statusView: options.sessionBrowserStatus }),
   })
   const sessionAutoResume = new RemoteSessionAutoResumePort(remote.sessionAutoResume, generation)
+  const terminal = new RemoteTerminalPort(remote.terminal, generation)
   let disposed = false
   return {
     sessionReader: new RemoteSessionReader(sessions, generation),
@@ -452,6 +462,7 @@ export function createRemoteM3ASemantics(
       generation,
     ),
     sessionAutoResume,
+    terminal,
     // Session Workspace PR1: the SAME generated namespace the official Web
     // Workspace UI reads (`UiWorkspace.listDirectory`), over the SAME
     // Connection generation. No second Remote, no private RPC.
@@ -465,6 +476,7 @@ export function createRemoteM3ASemantics(
       presetCatalog.disposeCache()
       interaction.dispose()
       sessionAutoResume.dispose()
+      terminal.dispose()
     },
   }
 }

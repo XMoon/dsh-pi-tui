@@ -46,6 +46,8 @@ import { unconfiguredPolicyObservation } from './session-policy-fake.ts'
 import { unconfiguredSessionWorkspaceFacts } from './session-workspace-facts-fake.ts'
 import { unavailableSessionAutoResumePort } from './session-auto-resume-fake.ts'
 import type { SessionAutoResumePort } from '../../src/runtime/session-auto-resume-port.ts'
+import { unavailableTerminalPort } from '../../src/runtime/terminal-port.ts'
+import type { TerminalPort } from '../../src/runtime/terminal-port.ts'
 
 /** The subset of `TuiCommandRunner` the scope helper supplies: the CAPTURE
  * members plus the A3-2 scope-bound facades, and the required M5-U-C
@@ -90,6 +92,8 @@ export interface SessionScopeFacts {
   hostDirectoryBrowse: HostDirectoryBrowsePort
   /** The generic unavailable optional Session auto-resume port for runner fakes. */
   sessionAutoResume: SessionAutoResumePort
+  /** The generic unavailable terminal controller port for runner fakes. */
+  terminal: TerminalPort
 }
 
 /** The permission-preset port the scope-bound write delegates to. */
@@ -152,6 +156,7 @@ export function sessionScopeFacts(
   return {
     sessionWorkspaceFacts: unconfiguredSessionWorkspaceFacts(),
     sessionAutoResume: unavailableSessionAutoResumePort(),
+    terminal: unavailableTerminalPort(),
     hostDirectoryBrowse: {
       list: async () => ({ kind: 'unavailable', reason: 'the Host directory browse capability is not composed in this stub' }),
     },
