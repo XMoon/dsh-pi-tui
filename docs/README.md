@@ -78,9 +78,11 @@ If any accepted plan, PR task, reviewer, checklist, or instruction requires crea
 | Path | Audience | What it owns |
 |---|---|---|
 | `guides/development.md` | contributors | Worktree policy, mise toolchain, npm/source DSH modes, isolated profiles, doctor/bootstrap and build diagnosis |
+| `guides/planning-and-review.md` | contributors/reviewers | Investigation, executable planning, authority/lifecycle design, deterministic entry gates, plan drift, independent code review, `REVIEW_ROUND_GATE`, and PR vs stage closure |
 | `guides/releasing.md` | ops | Versioning, bilingual changelog/README metadata, verification, tag and publication procedure |
-| `guides/testing.md` | contributors | Test-tree ownership map, the seven testing rules, runnable lane commands and objective static guards |
+| `guides/testing.md` | contributors/reviewers | Test-tree ownership, execution types, evidence/observation standards, qualification anti-patterns, necessity adjudication, runnable lanes, and objective static guards |
 | `guides/tmux-testing.md` | contributors | When/how to verify in tmux, capture flow, Focus-replay and measurement procedures |
+| `guides/tsp-design.md` | TSP contributors | TSP design-before-components methodology, three-axis capability verification, design freeze, composite event admission, visual quality, and net-benefit acceptance |
 | `guides/tern-pane-testing.md` | TSP contributors | Real Tern-pane harness vs headless evidence, run conditions, appearance/theme switch and visibility oracle |
 | `guides/tern-gui-testing.md` | TSP contributors | Real Tern GUI-window lane, native window/appearance switch, injected input and client `a11y` tree |
 
