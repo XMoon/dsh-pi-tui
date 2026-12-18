@@ -456,8 +456,11 @@ export interface ProgramResumeClientHandle {
 
 /** The explicitly authorized local Profile management operations. */
 export type ProfileDaemonAdminIntent =
+  | { readonly verb: 'status' }
   | { readonly verb: 'install'; readonly autostart?: true }
   | { readonly verb: 'enable' }
+  | { readonly verb: 'disable' }
+  | { readonly verb: 'uninstall' }
   | { readonly verb: 'stop' }
 
 /** Process-local capability; the native controller owns all management effects. */

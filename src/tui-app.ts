@@ -91,7 +91,7 @@ import {
 import { runSyncDisposalSteps, runSyncDisposalStepsWithPrimary } from './runtime/process/disposal.ts'
 import { Frame, FocusForwardingFrame, ResponsiveOverlayFrame, type ResponsiveOverlayGeometry } from './tui/components/frame.ts'
 import { ExitChoicePanel } from './tui/interaction/exit-choice.ts'
-import type { DaemonSetupCapability, DaemonSetupConfirm } from './tui/presentation/daemon-setup.ts'
+import type { DaemonSetupCapability, DaemonSetupConfirm, DaemonSetupReadStatus } from './tui/presentation/daemon-setup.ts'
 import type { ExitChoiceModel } from './app/surface/exit-choice.ts'
 import type { ExitSessionActivity } from './domain/command/policy.ts'
 import { DockQueue, type DockQueueModel } from './tui/queue/dock-queue.ts'
@@ -2054,6 +2054,7 @@ export interface SettingsWorkspaceOpenOptions {
    */
   readonly onCommit?: (request: SettingsWorkspaceCommitRequest) => Promise<SettingsWorkspaceCommitOutcome>
   readonly daemonSetup?: DaemonSetupCapability
+  readonly onDaemonSetupStatus?: DaemonSetupReadStatus
   readonly onDaemonSetupConfirm?: DaemonSetupConfirm
   /**
    * The lazy factory of the ONE embedded Plugin Manager page hosted INSIDE this
@@ -30224,6 +30225,12 @@ export class TuiApp {
         })
       },
       daemonSetup: options.daemonSetup,
+      ...(options.onDaemonSetupStatus === undefined ? {} : {
+        onDaemonSetupStatus: (settle) => options.onDaemonSetupStatus!(outcome => {
+          if (this.disposed || this.workspaceLease !== record) return
+          settle(outcome)
+        }),
+      }),
       ...(options.onDaemonSetupConfirm === undefined ? {} : {
         onDaemonSetupConfirm: (choice, settle) => options.onDaemonSetupConfirm!(choice, result => {
           if (this.disposed || this.workspaceLease !== record) return

@@ -22,9 +22,12 @@ in-process Direct backend has been removed:
 - `DSH_PI_TUI_BACKEND=daemon` (or unset) launches in Daemon mode.
 - Legacy Profile `tui-startup.backend: direct` entries are ignored and launch
   in Daemon mode without prompting.
-- **/settings → Host** exposes the non-editable **Daemon setup** entry for
-  optional OS service installation (`daemon install` / `daemon uninstall` /
-  `daemon enable` / `daemon disable`); no service is required to run.
+- **/settings → Host** exposes the non-editable **Daemon setup** entry. Opening
+  it runs one read-only `daemon status` for this Profile and shows the current
+  service state with valid platform actions: Linux supports install, login
+  autostart enable/disable and uninstall; macOS and Windows support install and
+  remove (Windows does not automatically query its login task). No service is
+  required to run, and setup never starts, stops or restarts the current Host.
 
 Daemon mode requires a real interactive TTY on every supported platform. A
 supported daemon launch authenticates or starts the Profile's one Host as
@@ -310,15 +313,24 @@ independent running Host untouched.
 The `daemon stop`, `restart` and `uninstall` operations can interrupt
 Host work. Check `daemon status` and the running sessions first.
 
-From the TUI, `/settings → Host → Daemon setup` exposes the optional OS
-service setup (`Setup [S]` or the painted `Daemon setup…` entry). Linux offers
-installation alone or installation followed by enable; macOS offers
-installation alone or installation with automatic startup for a new LaunchAgent;
-Windows offers a login-only task. Existing definitions are preserved. Linux
-Linger remains an account-level setting that setup never changes. Later, Keep
-current setup and Back perform no management IO. Only explicit confirmation runs
-the selected Profile's management operations, with actual results and notes
-shown separately. Setup never starts, stops or migrates the current Host.
+From the TUI, `/settings → Host → Daemon setup` (`Setup [S]` or the painted
+`Daemon setup…` entry) opens an OS-service view that first performs one
+read-only `daemon status` check for this Profile. It shows the current service
+state and the actions valid for that platform and state: Linux can install a
+user service (optionally enabling login autostart), enable or disable login
+autostart, and uninstall it; macOS can install a user service (optionally with
+automatic startup for a new LaunchAgent) or remove it; Windows can start the
+daemon at login or remove the login task. Windows does not automatically query
+the Task Scheduler, so its login task state is shown as not queried. When the
+current Host is managed by the installed service, uninstall is not offered in
+the TUI; when an independent running Host sits beside an installed service, the
+view only points to `dsh --profile <profile> daemon restart` outside the TUI.
+Existing definitions are preserved. Linux Linger remains an account-level
+setting that setup never changes. Later, Keep current setup and Back perform no
+mutating management IO (opening or retrying the view only reads `daemon
+status`). Only explicit confirmation runs the selected Profile's single
+management operation, with actual results and notes shown in plain language.
+Setup never starts, stops, restarts or migrates the current Host.
 
 ## Host tool discovery (PATH)
 

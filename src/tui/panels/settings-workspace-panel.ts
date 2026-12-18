@@ -44,7 +44,18 @@ import { ACTION_BAR_SEPARATOR, layoutActionBarRow, renderActionBarRow, type Acti
 import { paintActionSpan } from '../presentation/action-ink.ts'
 import { sanitizeDisplayText } from '../presentation/terminal-text.ts'
 import { sanitizedPhysicalLine } from '../presentation/lines.ts'
-import { daemonSetupResultLines, type DaemonSetupCapability, type DaemonSetupChoice, type DaemonSetupConfirm, type DaemonSetupStep } from '../presentation/daemon-setup.ts'
+import {
+  daemonCliCommand,
+  daemonSetupOutcomeLines,
+  projectDaemonSetupView,
+  type DaemonSetupAction,
+  type DaemonSetupActionOutcome,
+  type DaemonSetupCapability,
+  type DaemonSetupChoice,
+  type DaemonSetupConfirm,
+  type DaemonSetupReadStatus,
+  type DaemonSetupView,
+} from '../presentation/daemon-setup.ts'
 import { color } from '../theme/runtime.ts'
 import { pickWelcomeWhaleVariant, renderWelcomeWhaleLines, WELCOME_WHALE_WIDTH } from '../components/welcome-whale.ts'
 import { aboutFactRows, serializeAboutStatus as serializeAboutStatusOf, type AboutFact, type AboutStatusView } from '../../domain/status/about.ts'
@@ -317,10 +328,12 @@ export interface SettingsWorkspaceCommitOutcome {
 }
 
 type DaemonSetupPhase =
-  | { kind: 'choosing'; selected: DaemonSetupChoice; riskSeen: Set<number>; riskWidth?: number }
-  | { kind: 'pending' }
-  | { kind: 'settled'; steps: readonly DaemonSetupStep[] }
-  | { kind: 'unavailable' }
+  | { readonly kind: 'loading'; readonly readToken: number }
+  | { readonly kind: 'choosing'; readonly view: DaemonSetupView; selected: DaemonSetupChoice }
+  | { readonly kind: 'read-error'; readonly view: DaemonSetupView; selected: 'retry-status' | 'later' }
+  | { readonly kind: 'pending'; readonly action: DaemonSetupAction }
+  | { readonly kind: 'settled'; readonly outcome: DaemonSetupActionOutcome }
+  | { readonly kind: 'unavailable' }
 
 interface DaemonSetupVisit {
   readonly origin: 'rows' | 'detail'
@@ -532,6 +545,7 @@ export interface SettingsWorkspacePanelIntents {
     settle: (outcome: SettingsWorkspaceCommitOutcome) => void,
   ) => void
   readonly daemonSetup?: DaemonSetupCapability
+  readonly onDaemonSetupStatus?: DaemonSetupReadStatus
   readonly onDaemonSetupConfirm?: DaemonSetupConfirm
 }
 
@@ -1363,6 +1377,7 @@ export class SettingsWorkspacePanel implements Component {
    *  request is refused (a superseded or post-close result can never repaint). */
   private editRequestId = 0
   private daemonSetup: DaemonSetupVisit | undefined
+  private daemonSetupReadToken = 0
   private paintedSetupCandidate = false
   private setupRanges: { choice: DaemonSetupChoice; start: number; end: number }[] = []
   /** The lazily built embedded Plugin Manager page (ONE instance per open,
@@ -4031,12 +4046,13 @@ export class SettingsWorkspacePanel implements Component {
     const setup = this.daemonSetup
     if (setup !== undefined) {
       const phase = setup.phase
-      const confirm = phase.kind === 'choosing' && this.paintedSetupCandidate
+      const selectable = phase.kind === 'choosing' || phase.kind === 'read-error'
+      const confirm = selectable && this.paintedSetupCandidate
       const done = phase.kind === 'settled'
       const action = confirm ? 'confirm' : done ? 'done' : undefined
       const segments: ActionBarSegment[] = [
         ...(confirm ? [{ text: 'Confirm [Enter]', priority: 7 }] : done ? [{ text: 'Done [Enter]', priority: 7 }] : []),
-        ...(phase.kind === 'choosing' ? [{ text: 'Up/Down choose', priority: 4 }] : []),
+        ...(selectable ? [{ text: 'Up/Down choose', priority: 4 }] : []),
         { text: 'PgUp/PgDn scroll', priority: 3 },
         { text: back, priority: 8 },
       ]
@@ -6781,22 +6797,47 @@ export class SettingsWorkspacePanel implements Component {
   }
 
   private setupChoices(): readonly { readonly id: DaemonSetupChoice; readonly label: string }[] {
-    const setup = this.intents.daemonSetup
-    return setup !== undefined && 'choices' in setup ? setup.choices : []
+    const phase = this.daemonSetup?.phase
+    return phase?.kind === 'choosing' || phase?.kind === 'read-error' ? phase.view.choices : []
   }
 
   private openDaemonSetup(): void {
     if (!this.canOpenDaemonSetup()) return
-    this.daemonSetup = {
+    const setup = this.intents.daemonSetup
+    const visit: DaemonSetupVisit = {
       origin: this.focus === 'rows' ? 'rows' : 'detail',
-      phase: this.setupChoices().length > 0
-        ? { kind: 'choosing', selected: 'later', riskSeen: new Set() }
-        : { kind: 'unavailable' },
+      phase: { kind: 'unavailable' },
     }
+    this.daemonSetup = visit
     this.focus = 'detail'
+    this.detailOffset = 0
+    if (setup === undefined || 'reason' in setup || this.intents.onDaemonSetupStatus === undefined) {
+      this.bumpRevision()
+      this.intents.requestRender()
+      return
+    }
+    this.startDaemonSetupStatusRead(visit)
+  }
+
+  private startDaemonSetupStatusRead(visit: DaemonSetupVisit): void {
+    const readToken = ++this.daemonSetupReadToken
+    visit.phase = { kind: 'loading', readToken }
     this.detailOffset = 0
     this.bumpRevision()
     this.intents.requestRender()
+    this.intents.onDaemonSetupStatus!(outcome => {
+      if (this.disposed || this.daemonSetup !== visit || visit.phase.kind !== 'loading'
+        || visit.phase.readToken !== readToken) return
+      const setup = this.intents.daemonSetup
+      if (setup === undefined || !('platform' in setup)) return
+      const view = projectDaemonSetupView(setup.platform, setup.profile, outcome)
+      visit.phase = view.kind === 'read-error'
+        ? { kind: 'read-error', view, selected: 'later' }
+        : { kind: 'choosing', view, selected: 'later' }
+      this.detailOffset = 0
+      this.bumpRevision()
+      this.intents.requestRender()
+    })
   }
 
   private setupFrameCurrent(): boolean {
@@ -6814,16 +6855,32 @@ export class SettingsWorkspacePanel implements Component {
       }
     }
     const setup = this.intents.daemonSetup
+    const capable = setup !== undefined && 'platform' in setup ? setup : undefined
     line(phase.kind === 'settled' ? 'Daemon setup · Result' : 'Daemon setup', color.textStrong)
-    if (phase.kind === 'choosing') {
-      if (setup === undefined || !('choices' in setup)) return { lines: [], content, viewport, buttons: [], optionRows: [], confirmCandidateVisible: false }
-      line(`Profile: ${setup.profile}`, color.textDim)
-      const riskStart = content.length
-      for (const risk of setup.risk) line(risk)
-      const riskEnd = content.length
-      content.push('')
+    if (phase.kind === 'choosing' || phase.kind === 'read-error') {
+      for (const [index, status] of phase.view.statusLines.entries()) {
+        line(status, phase.kind === 'read-error' && index === 0 ? color.error : color.text)
+      }
+      for (const notice of phase.view.noticeLines) line(notice, color.textDim)
+      // At the 44-column terminal floor the two long risk sentences wrap enough
+      // to push every option off a 16-row viewport; use the compact reminder
+      // there so the selected option and its confirmation stay directly
+      // reachable. Wider terminals keep the regular two-sentence copy even when
+      // their Detail pane itself is narrower than 44 cells.
+      if (viewport < 10 || this.intents.columns() <= 44) {
+        line('Optional OS service only; setup never starts, stops or restarts the current Host.', color.textDim)
+      } else {
+        const platform = capable!.platform
+        line('Daemon works without an OS service; setup never starts, stops or restarts the current Host.', color.textDim)
+        line(platform === 'linux'
+          ? 'Enable configures login autostart only; boot before login requires account Linger (never changed here).'
+          : platform === 'darwin'
+            ? 'Automatic startup applies only to a new LaunchAgent; existing plists are preserved.'
+            : 'Registers a login-only Scheduled Task, not a Windows Service; existing tasks are preserved.', color.textDim)
+        content.push('')
+      }
       this.setupRanges = []
-      for (const { id: choice, label } of this.setupChoices()) {
+      for (const { id: choice, label } of phase.view.choices) {
         const start = content.length
         const parts = wrapTextWithAnsi(label, Math.max(1, width - 2))
         for (const [i, part] of parts.entries()) {
@@ -6834,31 +6891,36 @@ export class SettingsWorkspacePanel implements Component {
       }
       const offset = Math.min(Math.max(0, this.detailOffset), Math.max(0, content.length - viewport))
       this.detailOffset = offset
-      if (phase.riskWidth !== width) {
-        phase.riskWidth = width
-        phase.riskSeen.clear()
-      }
-      for (let i = Math.max(offset, riskStart); i < Math.min(offset + viewport, riskEnd); i++) phase.riskSeen.add(i)
       const optionRows: { value: string; line: number; endCol: number }[] = []
       for (const range of this.setupRanges) {
         if (range.start < offset || range.end > offset + viewport || width < 3) continue
         for (let i = range.start; i < range.end; i++) {
           optionRows.push({ value: range.choice, line: i - offset, endCol: visibleWidth(content[i]!) })
         }
-        if (range.choice === phase.selected) {
-          this.paintedSetupCandidate = phase.selected === 'keep' || phase.selected === 'later'
-            || phase.riskSeen.size === riskEnd - riskStart
-        }
+        if (range.choice === phase.selected) this.paintedSetupCandidate = true
       }
       return { lines: content.slice(offset, offset + viewport), content, viewport, buttons: [], optionRows, confirmCandidateVisible: false }
     }
-    if (phase.kind === 'pending') {
+    if (phase.kind === 'loading') {
+      line('Checking daemon service status…', color.textDim)
+    } else if (phase.kind === 'pending') {
       line('Applying daemon setup…', color.textDim)
     } else if (phase.kind === 'unavailable') {
       line(setup !== undefined && 'reason' in setup ? setup.reason : 'Local Profile administration is unavailable.')
-      line('See dsh daemon --help for available management commands.', color.textDim)
+      line(`See ${daemonCliCommand(setup?.profile, '--help')} for available management commands.`, color.textDim)
     } else {
-      content.push(...daemonSetupResultLines(phase.steps, width))
+      const outcome = phase.outcome
+      const success = outcome.kind === 'reported' && outcome.result.code === 0
+      const lines = daemonSetupOutcomeLines(capable!.platform, capable!.profile, outcome)
+      for (const [index, text] of lines.entries()) {
+        if (index === 0) {
+          line(text, outcome.kind === 'reported'
+            ? success ? color.textStrong : color.error
+            : color.warning)
+        } else {
+          line(text, text === 'The current Host is unchanged.' ? color.textDim : color.text)
+        }
+      }
     }
     const offset = Math.min(Math.max(0, this.detailOffset), Math.max(0, content.length - viewport))
     this.detailOffset = offset
@@ -6867,8 +6929,14 @@ export class SettingsWorkspacePanel implements Component {
 
   private selectDaemonSetup(choice: DaemonSetupChoice): void {
     const phase = this.daemonSetup?.phase
-    if (phase?.kind !== 'choosing') return
-    phase.selected = choice
+    if (phase?.kind !== 'choosing' && phase?.kind !== 'read-error') return
+    if (!this.setupChoices().some(item => item.id === choice)) return
+    if (phase.kind === 'read-error') {
+      if (choice !== 'retry-status' && choice !== 'later') return
+      phase.selected = choice
+    } else {
+      phase.selected = choice
+    }
     const range = this.setupRanges.find(item => item.choice === choice)
     const rows = this.paintedPanes.detail?.contentRows ?? 0
     if (range !== undefined && rows > 0) {
@@ -6881,17 +6949,23 @@ export class SettingsWorkspacePanel implements Component {
 
   private confirmDaemonSetup(): void {
     const visit = this.daemonSetup
-    if (visit?.phase.kind !== 'choosing' || !this.setupFrameCurrent() || !this.paintedSetupCandidate
+    if (visit === undefined) return
+    const phase = visit.phase
+    if (phase.kind !== 'choosing' && phase.kind !== 'read-error') return
+    if (!this.setupFrameCurrent() || !this.paintedSetupCandidate
       || !this.paintedTargets.some(target => target.kind === 'bar-setup' && target.id === 'confirm')) return
-    const choice = visit.phase.selected
+    const choice = phase.selected
     if (choice === 'keep' || choice === 'later') { this.dismissDaemonSetup(); return }
-    visit.phase = { kind: 'pending' }
+    if (choice === 'retry-status') { this.startDaemonSetupStatusRead(visit); return }
+    const onConfirm = this.intents.onDaemonSetupConfirm
+    if (onConfirm === undefined) return
+    visit.phase = { kind: 'pending', action: choice }
     this.detailOffset = 0
     this.bumpRevision()
     this.intents.requestRender()
-    this.intents.onDaemonSetupConfirm!(choice, steps => {
+    onConfirm(choice, outcome => {
       if (this.disposed || this.daemonSetup !== visit || visit.phase.kind !== 'pending') return
-      visit.phase = { kind: 'settled', steps }
+      visit.phase = { kind: 'settled', outcome }
       this.detailOffset = 0
       this.bumpRevision()
       this.intents.requestRender()
@@ -6917,11 +6991,13 @@ export class SettingsWorkspacePanel implements Component {
     const delta = matchesKey(data, 'up') || matchesKey(data, 'shift+tab') ? -1
       : matchesKey(data, 'down') || matchesKey(data, 'tab') ? 1 : 0
     if (delta === 0) return
-    if (visit.phase.kind !== 'choosing') return this.scroll(delta)
+    if (visit.phase.kind !== 'choosing' && visit.phase.kind !== 'read-error') return this.scroll(delta)
     const choices = this.setupChoices()
     const selected = visit.phase.selected
     const index = choices.findIndex(choice => choice.id === selected)
-    this.selectDaemonSetup(choices[Math.max(0, Math.min(choices.length - 1, index + delta))]!.id)
+    if (index < 0) return
+    const next = choices[Math.max(0, Math.min(choices.length - 1, index + delta))]
+    if (next !== undefined) this.selectDaemonSetup(next.id)
   }
 
   private dismissDaemonSetup(): void {
