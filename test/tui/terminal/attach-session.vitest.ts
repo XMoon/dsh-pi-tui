@@ -339,12 +339,17 @@ test('multi-byte UTF-8 split across Buffer chunks reaches the Host intact', asyn
 test('terminal protocol replies send typed=false across split and coalesced chunks while ordinary input sends typed=true', async () => {
   const replies = [
     '\x1b[12;34R',
+    '\x1b[?12;34R',
     '\x1b[?1;2c',
     '\x1b[>0;276;0c',
     '\x1b[0n',
     '\x1b[3n',
     '\x1b[?0u',
     '\x1b[?997;2n',
+    '\x1b[?2004;2$y',
+    '\x1b[6;20;10t',
+    '\x1b[4;20;10t',
+    '\x1b[8;24;80t',
     '\x1b[I',
     '\x1b[O',
     '\x1b]10;rgb:ffff/ffff/ffff\x07',
@@ -386,27 +391,32 @@ test('terminal protocol replies send typed=false across split and coalesced chun
   await vi.waitFor(() => {
     assert.equal(stream.sent.filter(item => item.type === 'write').length, 3)
   })
+  fixture.stdin.emitData('\x1b[6;20;10t\x1b[?12;34R')
+  await vi.waitFor(() => {
+    assert.equal(stream.sent.filter(item => item.type === 'write').length, 4)
+  })
   const replyWrites = stream.sent.filter((item): item is Extract<TerminalInput, { type: 'write' }> => item.type === 'write')
   assert.deepEqual(replyWrites.map(write => write.data), [
     '\x1b[12;34R',
     '\x1b[?1;2c\x1b[I',
     '\x1b]11;rgb:ffff/ffff/ffff\x07',
+    '\x1b[6;20;10t\x1b[?12;34R',
   ])
   for (const write of replyWrites) assert.equal(write.typed, undefined, 'protocol replies must not claim user takeover')
-  assert.deepEqual(replyWrites.map(write => write.sequence), [1, 2, 3])
+  assert.deepEqual(replyWrites.map(write => write.sequence), [1, 2, 3, 4])
 
   fixture.stdin.emitData('\x1b[1;1Rz')
   await vi.waitFor(() => {
-    assert.equal(stream.sent.length, 5)
+    assert.equal(stream.sent.length, 6)
   })
-  assert.deepEqual(stream.sent[3], { type: 'write', sequence: 4, data: '\x1b[1;1R' })
-  assert.deepEqual(stream.sent[4], { type: 'write', sequence: 5, data: 'z', typed: true },
+  assert.deepEqual(stream.sent[4], { type: 'write', sequence: 5, data: '\x1b[1;1R' })
+  assert.deepEqual(stream.sent[5], { type: 'write', sequence: 6, data: 'z', typed: true },
     'the user byte coalesced with a reply still marks its own frame typed')
   fixture.stdin.emitData('\x1b')
   await vi.waitFor(() => {
-    assert.equal(stream.sent.length, 6)
+    assert.equal(stream.sent.length, 7)
   })
-  assert.deepEqual(stream.sent[5], { type: 'write', sequence: 6, data: '\x1b', typed: true },
+  assert.deepEqual(stream.sent[6], { type: 'write', sequence: 7, data: '\x1b', typed: true },
     'a lone Escape key is ordinary user input, never buffered as a reply prefix')
   fixture.stdin.emitData('\x1d')
   assert.equal((await fixture.result).reason, 'detached')

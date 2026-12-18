@@ -436,7 +436,7 @@ test('the footer drops hints progressively and keeps a clickable Esc at 64 and 4
       await vt.waitForRender()
       const view = plainView(vt)
       assert.match(view, /Esc close/u)
-      if (columns === 44) assert.match(view, /Enter attach/u, '44 cols keeps the primary attach hint')
+      assert.match(view, /Enter attach/u, `${columns} cols keeps the primary attach hint`)
       const cell = findCell(vt, 'Esc close')
       assert.ok(cell !== undefined, `Esc close must be painted at ${columns} columns`)
       pressAt(vt, cell.row, cell.col)

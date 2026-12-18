@@ -72,12 +72,13 @@ const utf8 = new TextEncoder()
 
 const TERMINAL_REPLY_PATTERNS: readonly RegExp[] = [
   /^\x1b\[\d+;\d+R/u, // CPR
+  /^\x1b\[\?\d+;\d+R/u, // DECXCPR (private CPR)
   /^\x1b\[[?>][\d;]*c/u, // DA1 / DA2
   /^\x1b\[[03]n/u, // DSR
   /^\x1b\[\?997;[12]n/u, // mode 2031 color-scheme report
   /^\x1b\[\?[\d;]*u/u, // Kitty keyboard protocol flags reply
   /^\x1b\[\?\d+;\d+\$y/u, // DECRQM reply
-  /^\x1b\[(?:4|8);\d+;\d+t/u, // cell-size / window-size report
+  /^\x1b\[(?:4|6|8);\d+;\d+t/u, // cell-size / window-size report (CSI 16t -> CSI 6;h;w t)
   /^\x1b\[[IO]/u, // focus in / focus out
 ]
 const OSC_COLOR_REPLY = /^\x1b\](?:4|10|11|12);[^\x07\x1b]*(?:\x07|\x1b\\)/u
