@@ -4942,6 +4942,22 @@ test('uninstall clears a not-found failed residual after removing an owned unit'
   assert.equal(systemctl.calls.some(args => args.includes('stop')), false, 'a failed unit with no active pid needs no stop')
 })
 
+test('uninstall leaves failed manager states with a live pid or loaded source untouched', async t => {
+  const fx = fixture(t)
+  const cases = [
+    { loadState: 'not-found', activeState: 'failed', mainPid: 4242 },
+    { loadState: 'loaded', activeState: 'failed', mainPid: 0 },
+  ]
+  for (const afterReload of cases) {
+    const unit = writeOwnedUnit(fx)
+    const systemctl = unitSystemctl(unit.path, { activeState: 'inactive', mainPid: 0, afterReload })
+    const result = await runDaemonControl({ verb: 'uninstall' }, fx.profile, depsOf(fx, { systemctl: systemctl.run }))
+    assertCode(result, 0)
+    assert.equal(systemctl.calls.some(args => args.includes('reset-failed')), false)
+    assert.equal(existsSync(unit.path), false)
+  }
+})
+
 test('uninstall reports a committed removal when clearing a failed residual fails', async t => {
   const fx = fixture(t)
   const unit = writeOwnedUnit(fx)
