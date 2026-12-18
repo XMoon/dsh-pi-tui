@@ -94,7 +94,7 @@ test('npm mode installs from the registry and skips nothing', () => {
 
 test('Split native results require real selected success and reject unapproved full-run skips', () => {
   const project = 'split-process-business'
-  const file = 'test/integration/split-process/business/public-daemon-entry.vitest.ts'
+  const file = 'test/integration/split-process/business/host-bootstrap.vitest.ts'
   const result = (cases, name = file) => ({
     success: true,
     testResults: [{ name: resolve(process.cwd(), name),
@@ -121,6 +121,16 @@ test('Split native results require real selected success and reject unapproved f
   }), /Unqualified Split case/u)
   assert.throws(() => requireSplitResults(result([passed, optionalDefaultPort], 'other.vitest.ts'), {
     project: optionalProject, platform: 'linux',
+  }), /Unqualified Split case/u)
+  // Core enforces 0 skipped on Linux and permits only the Linux-only zombie case on Darwin.
+  const coreProject = 'split-process-core'
+  const coreSeatFile = 'test/integration/split-process/core/host-seat.vitest.ts'
+  const darwinSeatSkip = ['treats a same-birth Linux zombie as dead and never as a signal target', 'skipped']
+  assert.doesNotThrow(() => requireSplitResults(result([passed, darwinSeatSkip], coreSeatFile), {
+    project: coreProject, platform: 'darwin',
+  }))
+  assert.throws(() => requireSplitResults(result([passed, darwinSeatSkip], coreSeatFile), {
+    project: coreProject, platform: 'linux',
   }), /Unqualified Split case/u)
   // A whole manual file is not a full Release run.
   assert.doesNotThrow(() => requireSplitResults(result([passed, control]), { project, file }))
@@ -827,6 +837,11 @@ test('the accelerated DAG keeps Split tag-required and offers an explicit branch
   assert.ok(needsOf(jobs.summary).includes('split-process'))
   assert.equal(split.strategy['fail-fast'], false)
   assert.notEqual(split['continue-on-error'], true)
+  const matrixExpr = String(split.strategy.matrix)
+  assert.match(matrixExpr, /inputs\.split_process_test_file == 'core' && '\{"include":\[\{"lane":"core","os":"ubuntu-latest"\}\]\}'/u,
+    'manual core dispatch must route directly to the core lane with full 0-skipped enforcement')
+  assert.match(matrixExpr, /"lane":"core","os":"ubuntu-latest"/u,
+    'Release matrix must include the split-process-core lane')
 
   const manual = (graph.on ?? graph['on'])?.workflow_dispatch
   assert.equal(manual?.inputs?.run_split_process?.type, 'boolean')

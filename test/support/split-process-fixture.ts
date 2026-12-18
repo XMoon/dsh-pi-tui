@@ -339,7 +339,7 @@ export interface SplitProcessClientExitFacts {
 }
 
 export type ProcessClientTerminalMode =
-  | 'normal' | 'sigint' | 'hmr-failure' | 'terminal-owner-loss' | 'business-kill'
+  | 'normal' | 'sigint' | 'terminal-owner-loss' | 'business-kill'
   | 'business-hangup' | 'host-replacement-refusal' | 'host-stop-disconnect'
 export type ProcessStartupStopStage = 'domain' | 'surface' | 'loader-gate' | 'before-start'
 export type ProcessClientExpectedFailure = 'client-domain-module-absent'
@@ -414,10 +414,6 @@ export interface SplitProcessClient {
   signal(signal: 'SIGUSR1' | 'SIGUSR2' | 'SIGINT' | 'SIGTERM'): Promise<void>
   /** The ONE declared terminal-owner loss; returns the tagged verified fact. */
   loseTerminalOwner(): Promise<SplitProcessClientTerminal>
-  /** Release the Supervisor-allocated HMR hold barrier exactly once. */
-  releaseHmrHold(): void
-  readonly holdBarrierPath: string | null
-  readonly serializeBarrierPath: string | null
   readonly terminalKind: ProcessClientTerminalMode
   /** Send SIGKILL only to the exact live business PID of a business-kill Client. */
   killBusiness(): Promise<{ pid: number; birth: string; signal: 'SIGKILL' }>
@@ -425,8 +421,6 @@ export interface SplitProcessClient {
   hangupBusiness(): Promise<{ pid: number; birth: string; signal: 'SIGHUP' }>
   /** Dispatch one bounded, typed read-authority operation; returns its correlation nonce. */
   readAuthority(request: ProcessReadAuthorityRequest): Promise<{ nonce: string; op: string }>
-  /** Release the Supervisor-allocated serializer hold exactly once. */
-  releaseSerializeHold(): void
 }
 
 export type PublicDaemonBackend = 'daemon' | 'direct' | '' | 'wire-local'
@@ -739,15 +733,13 @@ export interface StartProcessClientOptions {
   sessionId?: string
   cols?: number
   rows?: number
-  hmr?: 'replace' | 'mount-failure' | 'hold'
+  hmr?: 'replace'
   dropPromptAck?: true
   terminal?: ProcessClientTerminalMode
   startupStop?: ProcessStartupStopStage
   expectedFailure?: ProcessClientExpectedFailure
   privateRpcProof?: true
   readAuthorityProof?: true
-  holdSerialize?: true
-  invalidWorkspacePath?: true
   recoverFromHostId?: string
   attachRecoveredHostId?: string
   /** One fixed Client-extension fixture journey derived by the Supervisor. */
@@ -1459,10 +1451,6 @@ interface SupervisorReceipt {
     startupStop?: string | null
     expectedFailure?: string | null
     privateRpcProof?: boolean
-    holdSerialize?: boolean
-    serializeBarrierPath?: string | null
-    invalidWorkspacePath?: boolean
-    workspaceIntentPath?: string | null
     businessKillSent?: boolean
     ownerPid?: number | null
     ownerBirth?: string | null
@@ -1633,8 +1621,6 @@ class ProcessClient implements SplitProcessClient {
   readonly ready: SplitProcessClientReady
   readonly herdr: PublicDaemonHerdrFacts | null
   readonly catalogLogPath: string | null
-  readonly holdBarrierPath: string | null
-  readonly serializeBarrierPath: string | null
   readonly terminalKind: ProcessClientTerminalMode
   readonly #scene: ProcessScene
   #closed = false
@@ -1651,12 +1637,6 @@ class ProcessClient implements SplitProcessClient {
     this.catalogLogPath = payload.catalogLogPath === null || payload.catalogLogPath === undefined
       ? null
       : String(payload.catalogLogPath)
-    this.holdBarrierPath = payload.holdBarrier === null || payload.holdBarrier === undefined
-      ? null
-      : String(payload.holdBarrier)
-    this.serializeBarrierPath = payload.serializeBarrierPath === null || payload.serializeBarrierPath === undefined
-      ? null
-      : String(payload.serializeBarrierPath)
     this.terminalKind = (payload.terminal ?? 'normal') as ProcessClient['terminalKind']
   }
 
@@ -1694,27 +1674,6 @@ class ProcessClient implements SplitProcessClient {
     return await this.#scene.clientRequest(this.clientId, 'PROCESS_CLIENT_READ_AUTHORITY', { request }) as {
       nonce: string; op: string
     }
-  }
-
-  releaseHmrHold(): void {
-    const path = this.holdBarrierPath
-    if (path === null) throw new Error(`${this.label}: no Supervisor-allocated HMR hold barrier`)
-    const parent = realpathSync(dirname(path))
-    const rel = relative(this.#scene.workDir, parent)
-    if (rel === '' || rel === '..' || rel.startsWith(`..${sep}`)) {
-      throw new Error(`${this.label}: the HMR hold barrier parent escapes the Scene root`)
-    }
-    writeFileSync(path, 'release\n', { mode: 0o600, flag: 'wx' })
-  }
-
-  releaseSerializeHold(): void {
-    const path = this.serializeBarrierPath
-    if (path === null) throw new Error(`${this.label}: no Supervisor-allocated serializer hold barrier`)
-    const parent = realpathSync(dirname(path))
-    const rel = relative(this.#scene.workDir, parent)
-    assert(rel !== '' && rel !== '..' && !rel.startsWith(`..${sep}`),
-      `${this.label}: the serializer hold barrier parent escapes the Scene root`)
-    writeFileSync(path, 'release\n', { mode: 0o600, flag: 'wx' })
   }
 
   async type(text: string): Promise<void> {
@@ -2881,8 +2840,6 @@ class ProcessScene implements SplitProcessScene {
       ...(options.expectedFailure === undefined ? {} : { expectedFailure: options.expectedFailure }),
       ...(options.privateRpcProof === undefined ? {} : { privateRpcProof: options.privateRpcProof }),
       ...(options.readAuthorityProof === undefined ? {} : { readAuthorityProof: options.readAuthorityProof }),
-      ...(options.holdSerialize === undefined ? {} : { holdSerialize: options.holdSerialize }),
-      ...(options.invalidWorkspacePath === undefined ? {} : { invalidWorkspacePath: options.invalidWorkspacePath }),
       ...(options.recoverFromHostId === undefined ? {} : { recoverFromHostId: options.recoverFromHostId }),
       ...(options.attachRecoveredHostId === undefined ? {} : { attachRecoveredHostId: options.attachRecoveredHostId }),
       ...(options.extensionFixture === undefined ? {} : { extensionFixture: options.extensionFixture }),

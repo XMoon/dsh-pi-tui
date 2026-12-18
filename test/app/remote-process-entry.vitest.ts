@@ -1067,10 +1067,7 @@ test('the replacement Client environment strips old qualification state and carr
     SPLIT_PROCESS_CLIENT_REEXEC_PROBE: '1',
     SPLIT_PROCESS_CLIENT_REEXEC_TARGET_PACKAGE_ROOT: '/side',
     SPLIT_PROCESS_CLIENT_HMR_PROBE: '1',
-    SPLIT_PROCESS_CLIENT_HMR_FAIL: '1',
-    SPLIT_PROCESS_CLIENT_HMR_HOLD: 'surface@/hold',
     SPLIT_PROCESS_CLIENT_PRIVATE_RPC_PROOF: '1',
-    SPLIT_PROCESS_CLIENT_HOLD_SERIALIZE: '/hold',
     SPLIT_PROCESS_CLIENT_HOLD_ASSEMBLY: 'surface@/hold',
     SPLIT_PROCESS_CLIENT_HOLD_BEFORE_START: '/hold',
     SPLIT_PROCESS_CLIENT_HOLD_STARTUP_GATE: '/hold',
@@ -1094,10 +1091,7 @@ test('the replacement Client environment strips old qualification state and carr
     'SPLIT_PROCESS_CLIENT_REEXEC_TARGET_PACKAGE_ROOT',
     'SPLIT_PROCESS_CLIENT_REEXEC_CHILD_FAILURE',
     'SPLIT_PROCESS_CLIENT_HMR_PROBE',
-    'SPLIT_PROCESS_CLIENT_HMR_FAIL',
-    'SPLIT_PROCESS_CLIENT_HMR_HOLD',
     'SPLIT_PROCESS_CLIENT_PRIVATE_RPC_PROOF',
-    'SPLIT_PROCESS_CLIENT_HOLD_SERIALIZE',
     'SPLIT_PROCESS_CLIENT_HOLD_ASSEMBLY',
     'SPLIT_PROCESS_CLIENT_HOLD_BEFORE_START',
     'SPLIT_PROCESS_CLIENT_HOLD_STARTUP_GATE',
@@ -1728,7 +1722,6 @@ function withHandoffEnvironment(
     'SPLIT_PROCESS_CLIENT_REEXEC_PROBE',
     'SPLIT_PROCESS_CLIENT_HMR_PROBE',
     'SPLIT_PROCESS_CLIENT_PRIVATE_RPC_PROOF',
-    'SPLIT_PROCESS_CLIENT_HOLD_SERIALIZE',
   ]
   const before = new Map(names.map(name => [name, process.env[name]]))
   try {
@@ -1798,12 +1791,11 @@ test('the handoff expectation is a surface-only UUID and rejects every SIGUSR2 c
   for (const [name, value] of [
     ['SPLIT_PROCESS_CLIENT_HMR_PROBE', '1'],
     ['SPLIT_PROCESS_CLIENT_PRIVATE_RPC_PROOF', '1'],
-    ['SPLIT_PROCESS_CLIENT_HOLD_SERIALIZE', '/hold'],
   ] as const) {
     withHandoffEnvironment({ SPLIT_PROCESS_CLIENT_REEXEC_PROBE: '1', [name]: value }, () => {
       assert.throws(
         () => assertHandoffSignalExclusivity('surface', undefined),
-        /mutually exclusive with the HMR\/private-RPC\/T34 SIGUSR2 modes/u,
+        /mutually exclusive with the HMR\/private-RPC SIGUSR2 modes/u,
       )
     })
   }

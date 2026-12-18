@@ -467,10 +467,7 @@ const OLD_CLIENT_ENVIRONMENT = [
   'SPLIT_PROCESS_CLIENT_REEXEC_TARGET_PACKAGE_ROOT',
   'SPLIT_PROCESS_CLIENT_REEXEC_CHILD_FAILURE',
   'SPLIT_PROCESS_CLIENT_HMR_PROBE',
-  'SPLIT_PROCESS_CLIENT_HMR_FAIL',
-  'SPLIT_PROCESS_CLIENT_HMR_HOLD',
   'SPLIT_PROCESS_CLIENT_PRIVATE_RPC_PROOF',
-  'SPLIT_PROCESS_CLIENT_HOLD_SERIALIZE',
   'SPLIT_PROCESS_CLIENT_HOLD_ASSEMBLY',
   'SPLIT_PROCESS_CLIENT_HOLD_BEFORE_START',
   'SPLIT_PROCESS_CLIENT_HOLD_STARTUP_GATE',
@@ -479,7 +476,6 @@ const OLD_CLIENT_ENVIRONMENT = [
   'SPLIT_PROCESS_CLIENT_FORCE_REFRESH_UNRESPONSIVE_ONCE',
   'SPLIT_PROCESS_CLIENT_DROP_PROMPT_ACK',
   'SPLIT_PROCESS_CLIENT_OMIT_COOKIE',
-  'SPLIT_PROCESS_CLIENT_WORKSPACE_INTENT_PATH',
 ] as const
 
 function failureMessage(error: unknown): string {
@@ -1238,14 +1234,13 @@ export function expectedHostInstanceFromEnvironment(mode: LocalClientEntryMode):
 
 /**
  * The internal reexec probe is one SIGUSR2 consumer; it may never share the
- * process with the HMR, private-RPC or T34 qualification SIGUSR2 handlers, and
+ * process with the HMR or private-RPC qualification SIGUSR2 handlers, and
  * a replacement Client may not also be a probe Client.
  */
 export function assertHandoffSignalExclusivity(mode: LocalClientEntryMode, expectedInstanceId: string | undefined): void {
   const reexecProbe = process.env.SPLIT_PROCESS_CLIENT_REEXEC_PROBE === '1'
   const otherSignalMode = process.env.SPLIT_PROCESS_CLIENT_HMR_PROBE === '1'
     || process.env.SPLIT_PROCESS_CLIENT_PRIVATE_RPC_PROOF === '1'
-    || (process.env.SPLIT_PROCESS_CLIENT_HOLD_SERIALIZE ?? '') !== ''
   if (!reexecProbe) {
     if (expectedInstanceId !== undefined && otherSignalMode) {
       throw new Error('local client entry: a handoff Client may not inherit another SIGUSR2 qualification mode')
@@ -1254,7 +1249,7 @@ export function assertHandoffSignalExclusivity(mode: LocalClientEntryMode, expec
   }
   if (mode !== 'surface') throw new Error('local client entry: the reexec probe requires surface mode')
   if (otherSignalMode) {
-    throw new Error('local client entry: the reexec qualification signal is mutually exclusive with the HMR/private-RPC/T34 SIGUSR2 modes')
+    throw new Error('local client entry: the reexec qualification signal is mutually exclusive with the HMR/private-RPC SIGUSR2 modes')
   }
   if (expectedInstanceId !== undefined) {
     throw new Error('local client entry: the reexec probe and the handoff expectation are mutually exclusive')
@@ -2724,7 +2719,7 @@ async function runLocalClientEntryBody(
       clientContext.provide('appExit', (code: number) => { activeBridge?.requestStop(code) })
       // Qualification-only same-process surface HMR (M4-C1): SIGUSR2 retires
       // and remounts the Client surface on the SAME PID/Context/transport. It
-      // is mutually exclusive with the T34/T36 SIGUSR2 qualification modes.
+      // is mutually exclusive with the private-RPC and reexec SIGUSR2 modes.
       if (process.env.SPLIT_PROCESS_CLIENT_HMR_PROBE === '1') {
         // Windows has no catchable POSIX SIGUSR2; a fake signal registration
         // would never fire, and `/reload-client` is unavailable on Windows.
@@ -2732,10 +2727,8 @@ async function runLocalClientEntryBody(
           throw new Error('local client entry: the SIGUSR2 surface HMR qualification is unavailable on Windows')
         }
         if (process.env.SPLIT_PROCESS_CLIENT_PRIVATE_RPC_PROOF === '1'
-          || process.env.SPLIT_PROCESS_CLIENT_REEXEC_PROBE === '1'
-          || (process.env.SPLIT_PROCESS_CLIENT_HOLD_SERIALIZE !== undefined
-            && process.env.SPLIT_PROCESS_CLIENT_HOLD_SERIALIZE !== '')) {
-          throw new Error('local client entry: the HMR qualification signal is mutually exclusive with the T34/T36/reexec SIGUSR2 modes')
+          || process.env.SPLIT_PROCESS_CLIENT_REEXEC_PROBE === '1') {
+          throw new Error('local client entry: the HMR qualification signal is mutually exclusive with the private-RPC/reexec SIGUSR2 modes')
         }
         process.on('SIGUSR2', () => {
           if (handle === undefined) return

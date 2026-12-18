@@ -51,10 +51,8 @@ import {
 import { createRemoteClientUiRuntime, type RemoteClientUiRuntime } from '../remote/client-ui-runtime.ts'
 import { mergeCause } from '../remote/dispose-cause.ts'
 import type { RemoteBackendFetch } from '../remote/runtime.ts'
-import type { RemotePromptSerializer } from '../../runtime/remote/session-writer-remote.ts'
 import type { HostDirectoryBrowseOutcome } from '../../runtime/host-directory-browse-port.ts'
 import type { WorkspaceFactsFrame } from '../../runtime/session-workspace-facts-port.ts'
-import { RemotePromptSerializerProduction } from '../../runtime/remote/prompt-serializer-remote.ts'
 import { createRemoteSessionBrowserStatus } from '../../runtime/remote/session-workspace-facts-remote.ts'
 import { createDiag } from '../../runtime/process/diagnostics.ts'
 import { WorkspaceArchiveObservation } from '../session/workspace-archive-observation.ts'
@@ -368,9 +366,8 @@ async function waitForAssemblyHold(
   stage: 'domain' | 'surface',
   signal: AbortSignal | undefined,
   onHold: ((record: Record<string, unknown>) => void) | undefined,
-  envName = 'SPLIT_PROCESS_CLIENT_HOLD_ASSEMBLY',
 ): Promise<void> {
-  const spec = process.env[envName]
+  const spec = process.env.SPLIT_PROCESS_CLIENT_HOLD_ASSEMBLY
   if (spec === undefined || spec === '') return
   const [name, path] = spec.split('@')
   if (name !== stage || path === undefined || path === '') return
@@ -404,17 +401,6 @@ function abortable(signal: AbortSignal | undefined): { promise: Promise<never>; 
     cancel: () => {
       if (listener !== undefined) signal?.removeEventListener('abort', listener)
     },
-  }
-}
-
-/** Wait for the qualification barrier file; a bounded wait, never a timer. */
-async function waitForQualificationBarrier(path: string): Promise<void> {
-  const deadline = Date.now() + 60_000
-  while (!existsSync(path)) {
-    if (Date.now() > deadline) {
-      throw new Error(`local client entry: the qualification barrier was not released: ${path}`)
-    }
-    await new Promise(resolve => setTimeout(resolve, 20))
   }
 }
 
@@ -946,26 +932,6 @@ async function startSurfaceLocalClient(
     })
     composition.onQualification?.({ op: 'startup-stage', stage: 'ui-mounted', revision: revision.id })
     signal?.throwIfAborted()
-    // T34 qualification input: hold ONE write between its real serialization
-    // and the writer's dispatch-admission check. Production never sets this
-    // variable; the production serializer stays the default.
-    const holdPath = process.env.SPLIT_PROCESS_CLIENT_HOLD_SERIALIZE
-    let promptSerializer: RemotePromptSerializer | undefined
-    if (holdPath !== undefined && holdPath !== '') {
-      const production = RemotePromptSerializerProduction.overSessions(domains.sessions)
-      promptSerializer = {
-        preflight: message => production.preflight(message),
-        async serialize(message) {
-          const serialized = await production.serialize(message)
-          // Qualification observation of the ONE hold point: a lane must know
-          // the write really reached the serializer instead of sleeping on the
-          // keystroke. Test-only — emitted only while the hold is configured.
-          composition.onQualification?.({ op: 'serialize-held', revision: revision.id })
-          await waitForQualificationBarrier(holdPath)
-          return serialized
-        },
-      }
-    }
     revision.application = await createRemoteApplicationRuntimeFromClient({
       domains,
       allocation,
@@ -985,7 +951,6 @@ async function startSurfaceLocalClient(
       archiveTerminal: () => workspaceArchive?.isTerminal() ?? true,
       ...(composition.onQualification === undefined ? {} : { onQualification: composition.onQualification }),
       ...(signal === undefined ? {} : { signal }),
-      ...(promptSerializer === undefined ? {} : { promptSerializer }),
     })
     // SB-3: start the root archive observation BEFORE the runner can perform
     // its first guarded open. The adapter itself is a stateless read seam over
@@ -1012,11 +977,6 @@ async function startSurfaceLocalClient(
       composition.onQualification?.({ op: 'startup-stage', stage: 'client-extensions-ready', revision: revision.id })
     }
     signal?.throwIfAborted()
-    // T59 qualification input: force the NEW revision's UI mount to fail after
-    // the old revision was already retired. Production never sets this.
-    if (kind === 'hmr' && process.env.SPLIT_PROCESS_CLIENT_HMR_FAIL === '1') {
-      throw new Error('local client entry: qualification forced HMR surface mount failure')
-    }
     // M6 PR-C C3: the mounted private session-view presence capability, if the
     // Host serves it. It crosses the composition seam as the ONE narrow
     // structural capability (no transport, no Cookie, no extra Remote mount —
@@ -1076,14 +1036,9 @@ async function startSurfaceLocalClient(
     signal?.throwIfAborted()
     revision.runner = await mountRunner({ context, config, override, mountKind: kind })
     composition.onQualification?.({ op: 'startup-stage', stage: 'runner-fiber-mounted', revision: revision.id })
-    // T59 mid-HMR hold: a replacement-only barrier between the new runner
-    // fiber mount and its physical surface readiness. Production never sets it.
-    await waitForAssemblyHold(
-      'surface',
-      signal,
-      composition.onQualification,
-      kind === 'hmr' ? 'SPLIT_PROCESS_CLIENT_HMR_HOLD' : 'SPLIT_PROCESS_CLIENT_HOLD_ASSEMBLY',
-    )
+    if (kind === 'initial') {
+      await waitForAssemblyHold('surface', signal, composition.onQualification)
+    }
     signal?.throwIfAborted()
     // Wait for the physical surface, not merely the mounted runner fiber. An
     // exit request raised during startup is CANCELLATION, never a silent hang.
@@ -1775,16 +1730,6 @@ async function startSurfaceLocalClient(
           })
         }
       }, { diag: readAuthorityDiag })
-    })
-  }
-  // T34 qualification input: close the writer's pre-dispatch admission while
-  // the serializer barrier holds the write; the surface stays mounted so the
-  // restored draft is observable. Registered ONCE for the process.
-  if (process.env.SPLIT_PROCESS_CLIENT_HOLD_SERIALIZE !== undefined
-    && process.env.SPLIT_PROCESS_CLIENT_HOLD_SERIALIZE !== '') {
-    process.on('SIGUSR2', () => {
-      currentRevision?.application?.selected.stopSurfaceAdmission?.()
-      composition.onQualification?.({ op: 'stop-surface-admission' })
     })
   }
 

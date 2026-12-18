@@ -289,9 +289,9 @@ const PROCESS_DEDICATED_SCENARIOS = new Set([
   'macos-cua',
 ])
 const PROCESS_HOST_CRASH_SIGNALS = new Set(['SIGHUP', 'SIGKILL'])
-const PROCESS_CLIENT_HMR_MODES = new Set(['replace', 'mount-failure', 'hold'])
+const PROCESS_CLIENT_HMR_MODES = new Set(['replace'])
 const PROCESS_CLIENT_TERMINAL_MODES = new Set([
-  'normal', 'sigint', 'hmr-failure', 'terminal-owner-loss', 'business-kill',
+  'normal', 'sigint', 'terminal-owner-loss', 'business-kill',
   'business-hangup', 'host-replacement-refusal', 'host-stop-disconnect',
 ])
 const PROCESS_CLIENT_SIGNALS = new Set(['SIGUSR1', 'SIGUSR2', 'SIGINT', 'SIGTERM', 'SIGKILL', 'SIGHUP'])
@@ -2186,10 +2186,6 @@ function publicProcessClientFacts(handle) {
     expectedFailure: handle.expectedFailure ?? null,
     privateRpcProof: handle.privateRpcProof === true,
     readAuthorityProof: handle.readAuthorityProof === true,
-    holdSerialize: handle.holdSerialize === true,
-    serializeBarrierPath: handle.serializeBarrierPath ?? null,
-    invalidWorkspacePath: handle.invalidWorkspacePath === true,
-    workspaceIntentPath: handle.workspaceIntentPath ?? null,
     herdr: handle.herdr == null ? null : {
       paneId: handle.herdr.paneId,
       binPath: handle.herdr.binPath,
@@ -9887,26 +9883,9 @@ function assertProcessClientTerminalContract(handle, reason, terminal = handle.v
   }
   const expected = handle.terminalMode === 'sigint'
     ? { code: 130, signal: null }
-    : handle.terminalMode === 'hmr-failure'
-      ? { code: 1, signal: null }
-      : { code: 0, signal: null }
+    : { code: 0, signal: null }
   if (terminal.code !== expected.code || terminal.signal !== expected.signal) {
     throw new Error(`${reason}: ${handle.label} terminal ${JSON.stringify(terminal)} is not the declared ${JSON.stringify(expected)}`)
-  }
-  if (handle.terminalMode === 'hmr-failure') {
-    const records = readOfficialClientRecords(handle.recordFile, handle.label)
-    const count = op => records.filter(record => record?.m4b2s === 'qualification' && record?.op === op).length
-    if (count('hmr-revision-start') !== 1 || count('hmr-revision-retired') !== 1 || count('hmr-revision-failure') !== 1) {
-      throw new Error(`${reason}: ${handle.label} HMR failure records are not exactly one start/retired/failure`)
-    }
-    if (records.some(record => record?.m4b2s === 'qualification' && record?.op === 'hmr-revision-ready')) {
-      throw new Error(`${reason}: ${handle.label} HMR failure published a replacement Ready`)
-    }
-    const closed = records.find(record => record?.m4b2s === 'client-closed')
-    if (closed === undefined) throw new Error(`${reason}: ${handle.label} HMR failure has no client-closed inventory`)
-    for (const owner of ['typert', 'connection', 'remote', 'fileUpload', 'sessions', 'jobs']) {
-      if (closed.owners?.[owner] !== 0) throw new Error(`${reason}: ${handle.label} HMR failure left ${owner} owner alive`)
-    }
   }
 }
 
@@ -10449,8 +10428,6 @@ async function handleStartProcessClient(message) {
   const expectedFailure = message.expectedFailure
   const privateRpcProof = message.privateRpcProof === true
   const readAuthorityProof = message.readAuthorityProof === true
-  const holdSerialize = message.holdSerialize === true
-  const invalidWorkspacePath = message.invalidWorkspacePath === true
   const recoverFromHostId = message.recoverFromHostId
   const attachRecoveredHostId = message.attachRecoveredHostId
   const extensionFixture = message.extensionFixture
@@ -10468,7 +10445,7 @@ async function handleStartProcessClient(message) {
     const loaderHmr = extensionFixture === 'loader' && hmr === 'replace'
     if ((hmr !== undefined && !loaderHmr) || dropPromptAck || terminalMode !== 'normal'
       || startupStop !== undefined || expectedFailure !== undefined || privateRpcProof
-      || readAuthorityProof || holdSerialize || invalidWorkspacePath
+      || readAuthorityProof
       || recoverFromHostId !== undefined || attachRecoveredHostId !== undefined) {
       throw new Error('INPUT_UNQUALIFIED: START_PROCESS_CLIENT extensionFixture requires the ordinary mounted terminal path (loader may opt into replace HMR)')
     }
@@ -10479,10 +10456,8 @@ async function handleStartProcessClient(message) {
   if (expectedFailure !== undefined && expectedFailure !== 'client-domain-module-absent') {
     throw new Error(`INPUT_UNQUALIFIED: START_PROCESS_CLIENT unknown expected failure ${JSON.stringify(expectedFailure)}`)
   }
-  for (const [name, value] of [['privateRpcProof', privateRpcProof], ['holdSerialize', holdSerialize], ['invalidWorkspacePath', invalidWorkspacePath]]) {
-    if (message[name] !== undefined && message[name] !== true) {
-      throw new Error(`INPUT_UNQUALIFIED: START_PROCESS_CLIENT ${name} may only be true when set`)
-    }
+  if (message.privateRpcProof !== undefined && message.privateRpcProof !== true) {
+    throw new Error('INPUT_UNQUALIFIED: START_PROCESS_CLIENT privateRpcProof may only be true when set')
   }
   if (startupStop !== undefined && expectedFailure !== undefined) {
     throw new Error('INPUT_UNQUALIFIED: START_PROCESS_CLIENT cannot combine startupStop and expectedFailure')
@@ -10495,11 +10470,8 @@ async function handleStartProcessClient(message) {
     throw new Error('INPUT_UNQUALIFIED: START_PROCESS_CLIENT readAuthorityProof may only be true when set')
   }
   if ((startupStop !== undefined || expectedFailure !== undefined)
-    && (privateRpcProof || readAuthorityProof || holdSerialize || invalidWorkspacePath)) {
-    throw new Error('INPUT_UNQUALIFIED: START_PROCESS_CLIENT pre-ready failure/stop excludes serializer and read probes')
-  }
-  if (holdSerialize && invalidWorkspacePath) {
-    throw new Error('INPUT_UNQUALIFIED: START_PROCESS_CLIENT cannot hold serialization and probe an invalid Workspace at once')
+    && (privateRpcProof || readAuthorityProof)) {
+    throw new Error('INPUT_UNQUALIFIED: START_PROCESS_CLIENT pre-ready failure/stop excludes private RPC and read probes')
   }
   if (hmr !== undefined && !PROCESS_CLIENT_HMR_MODES.has(hmr)) {
     throw new Error(`INPUT_UNQUALIFIED: START_PROCESS_CLIENT unknown hmr mode ${JSON.stringify(hmr)}`)
@@ -10513,9 +10485,6 @@ async function handleStartProcessClient(message) {
   if (hmr !== undefined && dropPromptAck) {
     throw new Error('INPUT_UNQUALIFIED: START_PROCESS_CLIENT cannot combine HMR and a dropped prompt ACK')
   }
-  if (terminalMode === 'hmr-failure' && hmr !== 'mount-failure') {
-    throw new Error('INPUT_UNQUALIFIED: START_PROCESS_CLIENT hmr-failure terminal requires the mount-failure mode')
-  }
   if (terminalMode === 'sigint' && (hmr !== undefined || dropPromptAck)) {
     throw new Error('INPUT_UNQUALIFIED: START_PROCESS_CLIENT SIGINT terminal excludes HMR and ACK-drop modes')
   }
@@ -10527,37 +10496,28 @@ async function handleStartProcessClient(message) {
   }
   if (terminalMode === 'business-kill'
     && (hmr !== undefined || dropPromptAck || startupStop !== undefined || expectedFailure !== undefined
-      || privateRpcProof || readAuthorityProof || holdSerialize || invalidWorkspacePath)) {
+      || privateRpcProof || readAuthorityProof)) {
     throw new Error('INPUT_UNQUALIFIED: START_PROCESS_CLIENT business-kill excludes every other fault/probe mode')
   }
   if ((terminalMode === 'business-hangup' || terminalMode === 'host-replacement-refusal'
     || terminalMode === 'host-stop-disconnect')
     && (hmr !== undefined || dropPromptAck || startupStop !== undefined || expectedFailure !== undefined
-      || privateRpcProof || readAuthorityProof || holdSerialize || invalidWorkspacePath)) {
+      || privateRpcProof || readAuthorityProof)) {
     throw new Error(`INPUT_UNQUALIFIED: START_PROCESS_CLIENT ${terminalMode} excludes every other fault/probe mode`)
   }
-  if ((privateRpcProof || readAuthorityProof || holdSerialize || invalidWorkspacePath)
+  if ((privateRpcProof || readAuthorityProof)
     && (hmr !== undefined || dropPromptAck || terminalMode !== 'normal'
       || startupStop !== undefined || expectedFailure !== undefined)) {
-    throw new Error('INPUT_UNQUALIFIED: START_PROCESS_CLIENT private/read/serializer/Workspace probes require the ordinary ready terminal path')
+    throw new Error('INPUT_UNQUALIFIED: START_PROCESS_CLIENT private/read probes require the ordinary ready terminal path')
   }
-  if ((privateRpcProof ? 1 : 0) + (readAuthorityProof ? 1 : 0) + (holdSerialize ? 1 : 0) > 1) {
-    throw new Error('INPUT_UNQUALIFIED: START_PROCESS_CLIENT private RPC, read authority and serializer probes are mutually exclusive')
-  }
-  if (readAuthorityProof && invalidWorkspacePath) {
-    throw new Error('INPUT_UNQUALIFIED: START_PROCESS_CLIENT read authority excludes invalid Workspace probes')
+  if (privateRpcProof && readAuthorityProof) {
+    throw new Error('INPUT_UNQUALIFIED: START_PROCESS_CLIENT private RPC and read authority probes are mutually exclusive')
   }
   if (readAuthorityProof && (recoverFromHostId !== undefined || attachRecoveredHostId !== undefined)) {
     throw new Error('INPUT_UNQUALIFIED: START_PROCESS_CLIENT read authority excludes recovery and attach')
   }
-  if (hmr === 'hold' && terminalMode !== 'normal') {
-    throw new Error('INPUT_UNQUALIFIED: START_PROCESS_CLIENT HMR hold requires the normal terminal contract')
-  }
   if (hmr === 'replace' && terminalMode !== 'normal') {
     throw new Error('INPUT_UNQUALIFIED: START_PROCESS_CLIENT HMR replacement requires the normal terminal contract')
-  }
-  if (hmr === 'mount-failure' && terminalMode !== 'normal' && terminalMode !== 'hmr-failure') {
-    throw new Error('INPUT_UNQUALIFIED: START_PROCESS_CLIENT mount failure only permits normal or hmr-failure terminal')
   }
   const fallbackProbe = process.env.SPLIT_VITEST_PROCESS_PROBE_POINT === 'fallback-host-ready'
   const recovery = recoverFromHostId !== undefined
@@ -10565,7 +10525,7 @@ async function handleStartProcessClient(message) {
   if (recovery && attach) throw new Error('INPUT_UNQUALIFIED: START_PROCESS_CLIENT cannot recover and attach at once')
   if (recovery || attach) {
     if (hmr !== undefined || dropPromptAck || terminalMode !== 'normal'
-      || privateRpcProof || holdSerialize || invalidWorkspacePath) {
+      || privateRpcProof) {
       throw new Error('INPUT_UNQUALIFIED: a recovered-Host Client requires the ordinary terminal contract')
     }
     if (recovery && (typeof recoverFromHostId !== 'string' || recoverFromHostId === '')) {
@@ -10645,8 +10605,7 @@ async function handleStartProcessClient(message) {
       throw new Error('INPUT_UNQUALIFIED: START_PROCESS_CLIENT herdr requires an active Scene Host')
     }
     if (hmr !== undefined || dropPromptAck || startupStop !== undefined
-      || expectedFailure !== undefined || privateRpcProof || readAuthorityProof || holdSerialize
-      || invalidWorkspacePath) {
+      || expectedFailure !== undefined || privateRpcProof || readAuthorityProof) {
       throw new Error('INPUT_UNQUALIFIED: START_PROCESS_CLIENT herdr requires the ordinary ready terminal path')
     }
     if (terminalMode !== 'normal' && terminalMode !== 'business-kill' && terminalMode !== 'host-replacement-refusal') {
@@ -10680,10 +10639,7 @@ async function handleStartProcessClient(message) {
   const recordFile = join(clientDir, 'records.jsonl')
   writeFileSync(recordFile, '', { mode: 0o600, flag: 'wx' })
   const clientId = `split-process-client-${String(sequence)}-${Date.now().toString(36)}-${randomUUID().slice(0, 8)}`
-  const holdBarrier = hmr === 'hold' ? join(clientDir, 'hmr-hold.barrier') : undefined
   const startupBarrier = startupStop === undefined ? undefined : join(clientDir, `startup-${startupStop}.barrier`)
-  const serializeBarrierPath = holdSerialize ? join(clientDir, 'serialize-hold.barrier') : undefined
-  const workspaceIntentPath = invalidWorkspacePath ? join(clientDir, 'invalid-workspace') : undefined
   const readAuthorityRequestPath = readAuthorityProof ? join(clientDir, 'read-authority-request.json') : undefined
   let herdr
   if (message.herdr === true) {
@@ -10716,10 +10672,8 @@ async function handleStartProcessClient(message) {
       { mode: 0o700, flag: 'wx' },
     )
   }
-  for (const barrier of [holdBarrier, startupBarrier, serializeBarrierPath, workspaceIntentPath]) {
-    if (barrier !== undefined && existsSync(barrier)) {
-      throw new Error(`START_PROCESS_CLIENT: the Supervisor-allocated barrier already exists: ${barrier}`)
-    }
+  if (startupBarrier !== undefined && existsSync(startupBarrier)) {
+    throw new Error(`START_PROCESS_CLIENT: the Supervisor-allocated barrier already exists: ${startupBarrier}`)
   }
   // The reservation is durable BEFORE any native handle exists, so a Worker
   // death in any startup window remains owned by this process. The native
@@ -10750,14 +10704,9 @@ async function handleStartProcessClient(message) {
     readAuthorityRequestPath,
     readAuthorityNonce: undefined,
     readAuthorityOp: undefined,
-    holdSerialize,
-    serializeBarrierPath,
-    invalidWorkspacePath,
-    workspaceIntentPath,
     businessKillSent: false,
     businessHangupSent: false,
     replacementRefusalFacts: undefined,
-    holdBarrier,
     herdr,
     catalogLogPath,
     recoverFromHostId,
@@ -10859,11 +10808,7 @@ async function handleStartProcessClient(message) {
     SPLIT_PROCESS_SCRATCH: scratch,
     SPLIT_PROCESS_CLIENT_RECORD_FILE: recordFile,
     ...(message.sessionId === undefined ? {} : { SPLIT_PROCESS_CLIENT_SESSION: message.sessionId }),
-    ...(hmr === 'replace' || hmr === 'mount-failure' || hmr === 'hold'
-      ? { SPLIT_PROCESS_CLIENT_HMR_PROBE: '1' }
-      : {}),
-    ...(hmr === 'mount-failure' ? { SPLIT_PROCESS_CLIENT_HMR_FAIL: '1' } : {}),
-    ...(hmr === 'hold' ? { SPLIT_PROCESS_CLIENT_HMR_HOLD: `surface@${String(holdBarrier)}` } : {}),
+    ...(hmr === 'replace' ? { SPLIT_PROCESS_CLIENT_HMR_PROBE: '1' } : {}),
     ...(dropPromptAck ? { SPLIT_PROCESS_CLIENT_DROP_PROMPT_ACK: '1' } : {}),
     ...(startupStop === 'domain' || startupStop === 'surface'
       ? { SPLIT_PROCESS_CLIENT_HOLD_ASSEMBLY: `${startupStop}@${String(startupBarrier)}` }
@@ -10872,8 +10817,6 @@ async function handleStartProcessClient(message) {
     ...(startupStop === 'before-start' ? { SPLIT_PROCESS_CLIENT_HOLD_BEFORE_START: startupBarrier } : {}),
     ...(privateRpcProof ? { SPLIT_PROCESS_CLIENT_PRIVATE_RPC_PROOF: '1' } : {}),
     ...(readAuthorityProof ? { SPLIT_PROCESS_CLIENT_READ_AUTHORITY_PROOF: readAuthorityRequestPath } : {}),
-    ...(holdSerialize ? { SPLIT_PROCESS_CLIENT_HOLD_SERIALIZE: serializeBarrierPath } : {}),
-    ...(invalidWorkspacePath ? { SPLIT_PROCESS_CLIENT_WORKSPACE_INTENT_PATH: workspaceIntentPath } : {}),
     ...(extensionFixture === undefined
       ? {}
       : { R8_EXTENSION_CONFIG_SENTINEL: processExtensionFixtures.sentinelPath }),
@@ -11183,11 +11126,6 @@ async function handleStartProcessClient(message) {
     expectedFailure: handle.expectedFailure ?? null,
     privateRpcProof: handle.privateRpcProof === true,
     readAuthorityProof: handle.readAuthorityProof === true,
-    holdSerialize: handle.holdSerialize === true,
-    serializeBarrierPath: handle.serializeBarrierPath ?? null,
-    invalidWorkspacePath: handle.invalidWorkspacePath === true,
-    workspaceIntentPath: handle.workspaceIntentPath ?? null,
-    holdBarrier: handle.holdBarrier ?? null,
     herdr: handle.herdr == null ? null : {
       paneId: handle.herdr.paneId,
       binPath: handle.herdr.binPath,
@@ -11551,11 +11489,10 @@ async function handleSignalProcessClient(message) {
     if (handle.terminalMode !== 'normal') throw new Error('SIGNAL_PROCESS_CLIENT: SIGUSR1 requires the ordinary terminal contract')
     if (handle.signalIntents.includes('SIGUSR1')) throw new Error('SIGNAL_PROCESS_CLIENT: SIGUSR1 was already sent')
   } else if (signal === 'SIGUSR2') {
-    if (handle.hmr === undefined && !handle.privateRpcProof && !handle.holdSerialize) {
-      throw new Error('SIGNAL_PROCESS_CLIENT: SIGUSR2 requires a declared HMR/private-RPC/serializer mode')
+    if (handle.hmr === undefined && !handle.privateRpcProof) {
+      throw new Error('SIGNAL_PROCESS_CLIENT: SIGUSR2 requires a declared HMR or private-RPC mode')
     }
-    if ((handle.hmr !== undefined && handle.hmrSignalled === true)
-      || (handle.hmr === undefined && handle.holdSerialize && handle.signalIntents.includes('SIGUSR2'))) {
+    if (handle.hmr !== undefined && handle.hmrSignalled === true) {
       throw new Error('SIGNAL_PROCESS_CLIENT: the one SIGUSR2 replacement was already requested')
     }
   } else if (signal === 'SIGINT') {
