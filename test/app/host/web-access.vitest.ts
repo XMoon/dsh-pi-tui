@@ -45,17 +45,18 @@ const FIBER_ACTIVE = 2
 const FIBER_DISPOSED = 4
 
 /** The official Web services whose presence the status vocabulary claims. */
-const WEB_SERVICES = ['webApp', 'clientModules', 'terminalController', 'officeKit'] as const
+const WEB_SERVICES = ['webApp', 'clientModules', 'officeKit'] as const
 
 /**
  * The SHARED Host rows this Host owns OUTSIDE the Web roster. They are never
- * toggled: the Web frontend consumes them, and an `enabled` claim requires the
- * MCP manager to be live. The real row lives in the bundle's
- * `cordis.patch.yml`, so the fixture declares it as an already-mounted Host
- * row — exactly the composition the toggle must leave untouched.
+ * toggled: the Web frontend and `/terminals` consume them, and an `enabled`
+ * claim requires both shared services to be live. The real rows live in the
+ * bundle's `cordis.patch.yml`, so the fixture declares them as already-mounted
+ * Host rows — exactly the composition the toggle must leave untouched.
  */
 const SHARED_HOST_ROWS: ReadonlyArray<{ readonly id: string; readonly name: string; readonly provide: string }> = [
   { id: 'mcp-manager', name: '@deepseek-ai/dsh-mcp-manager', provide: 'mcpManager' },
+  { id: 'terminal-controller', name: '@deepseek-ai/dsh-api-terminal-controller', provide: 'terminalController' },
 ]
 
 /** The Host owners that must keep their fiber identity across every toggle. */
@@ -177,10 +178,10 @@ async function createFixture(options: FixtureOptions = {}): Promise<WebAccessFix
     ['web-runtime', { inject: ['webServer'], provide: 'webApp', fallback: true }],
     ['modules', { provide: 'clientModules' }],
     ['client-hmr', { inject: ['clientModules', 'webServer'] }],
-    ['terminal-controller', { provide: 'terminalController' }],
     // rc.2 renamed the Office conversion service; it is a required Host
-    // service for an `enabled` claim. The shared MCP manager is NOT a Web row:
-    // it is mounted by the Host composition (see SHARED_HOST_ROWS).
+    // service for an `enabled` claim. The shared MCP manager and terminal
+    // controller are NOT Web rows: they are mounted by the Host composition
+    // (see SHARED_HOST_ROWS).
     ['office-kit', { provide: 'officeKit' }],
     // The changed-files Host recorder `ui-deliverables` injects. The fixture
     // provides the SERVICE (topology only); the real Git recorder is qualified
@@ -355,14 +356,13 @@ interface SharedHostWitness {
   readonly applies: number
 }
 
-/** Capture the SHARED Host rows (manager identity + apply count). */
-function sharedHostWitness(fixture: WebAccessFixture): SharedHostWitness {
-  const row = SHARED_HOST_ROWS[0]
-  return {
+/** Capture every SHARED Host row (service identity + apply count). */
+function sharedHostWitness(fixture: WebAccessFixture): ReadonlyMap<string, SharedHostWitness> {
+  return new Map(SHARED_HOST_ROWS.map(row => [row.id, {
     uid: fixture.rows.get(row.id)?.fiber?.uid,
     service: fixture.ctx.reflect.get(row.provide),
     applies: fixture.facts.get(row.name)?.applies ?? 0,
-  }
+  }]))
 }
 
 /** Total applies over the Web roster (one per mounted row). */
@@ -379,7 +379,10 @@ test('the toggle drives off -> on -> off -> on through the real Entry.update', a
   // BEFORE the toggle: the SHARED Host manager the Web frontend reads exists
   // while the Web frontend is off — it is not a Web row.
   const shared = sharedHostWitness(fixture)
-  assert.notEqual(shared.service, undefined, 'the shared MCP manager must exist with the Web frontend off')
+  for (const row of SHARED_HOST_ROWS) {
+    assert.notEqual(shared.get(row.id)?.service, undefined,
+      `the shared "${row.id}" service must exist with the Web frontend off`)
+  }
   const protectedUids = new Map(PROTECTED_ROWS.map(row => [row.id, fixture.rows.get(row.id)?.fiber?.uid]))
   const protectedApplies = new Map(PROTECTED_ROWS.map(row => [row.id, fixture.facts.get(row.name)?.applies]))
 
@@ -398,9 +401,14 @@ test('the toggle drives off -> on -> off -> on through the real Entry.update', a
   // The shared Host manager is the SAME instance: the enable mounted Browser
   // rows around it and never remounted or duplicated it.
   const enabledShared = sharedHostWitness(fixture)
-  assert.equal(enabledShared.uid, shared.uid, 'the shared MCP manager keeps its fiber across Web enable')
-  assert.equal(enabledShared.service, shared.service, 'the shared MCP manager keeps its service identity')
-  assert.equal(enabledShared.applies, shared.applies, 'the shared MCP manager is never re-applied by a Web toggle')
+  for (const row of SHARED_HOST_ROWS) {
+    const before = shared.get(row.id)
+    const after = enabledShared.get(row.id)
+    assert.ok(before !== undefined && after !== undefined)
+    assert.equal(after.uid, before.uid, `the shared "${row.id}" keeps its fiber across Web enable`)
+    assert.equal(after.service, before.service, `the shared "${row.id}" keeps its service identity`)
+    assert.equal(after.applies, before.applies, `the shared "${row.id}" is never re-applied by a Web toggle`)
+  }
   for (const row of PROTECTED_ROWS) {
     assert.equal(fixture.rows.get(row.id)?.fiber?.uid, protectedUids.get(row.id),
       `the protected "${row.id}" owner must keep its fiber`)
@@ -412,8 +420,13 @@ test('the toggle drives off -> on -> off -> on through the real Entry.update', a
   assert.deepEqual(await fixture.service.setEnabled(false), { state: 'disabled' })
   assertAllRowsDisabled(fixture)
   const disabledShared = sharedHostWitness(fixture)
-  assert.equal(disabledShared.uid, shared.uid, 'the shared MCP manager survives Web disable with the SAME fiber')
-  assert.equal(disabledShared.service, shared.service, 'the shared MCP manager service identity survives Web disable')
+  for (const row of SHARED_HOST_ROWS) {
+    const before = shared.get(row.id)
+    const after = disabledShared.get(row.id)
+    assert.ok(before !== undefined && after !== undefined)
+    assert.equal(after.uid, before.uid, `the shared "${row.id}" survives Web disable with the SAME fiber`)
+    assert.equal(after.service, before.service, `the shared "${row.id}" service identity survives Web disable`)
+  }
   // A Web-off Host truthfully reports `disabled` even though the shared manager
   // is still published: Manager presence is not a Web service.
   assert.deepEqual(await fixture.service.getStatus(), { state: 'disabled' })
@@ -425,8 +438,13 @@ test('the toggle drives off -> on -> off -> on through the real Entry.update', a
   assert.deepEqual(await fixture.service.setEnabled(true), { state: 'enabled' })
   assert.deepEqual(fixture.webServer.facts(), { registered: true, registrations: 2, disposals: 1 })
   const reenabledShared = sharedHostWitness(fixture)
-  assert.equal(reenabledShared.uid, shared.uid, 'the shared MCP manager keeps ONE lifetime across off -> on -> off -> on')
-  assert.equal(reenabledShared.service, shared.service, 'the shared MCP manager service identity never changes')
+  for (const row of SHARED_HOST_ROWS) {
+    const before = shared.get(row.id)
+    const after = reenabledShared.get(row.id)
+    assert.ok(before !== undefined && after !== undefined)
+    assert.equal(after.uid, before.uid, `the shared "${row.id}" keeps ONE lifetime across off -> on -> off -> on`)
+    assert.equal(after.service, before.service, `the shared "${row.id}" service identity never changes`)
+  }
   for (const row of PROTECTED_ROWS) {
     assert.equal(fixture.rows.get(row.id)?.fiber?.uid, protectedUids.get(row.id),
       `the protected "${row.id}" owner must survive the second enable`)
@@ -452,19 +470,19 @@ function assertFrozenOrders(enable: readonly string[], disable: readonly string[
     assert.deepEqual([...order].sort(), [...ids].sort(), `the ${label} order must be the roster, not a subset`)
   }
   // The browser graph is assembled first, the SPA fallback is mounted last.
-  assert.deepEqual(enable.slice(0, 4), ['modules', 'client-hmr', 'cordis-client-runner', 'terminal-controller'],
+  assert.deepEqual(enable.slice(0, 3), ['modules', 'client-hmr', 'cordis-client-runner'],
     'the browser graph must be assembled first')
   assert.equal(enable[enable.length - 1], 'web-runtime', 'the SPA fallback row must be mounted LAST')
   // The fallback is withdrawn FIRST, the browser graph (and its repository of
   // browser bundles) LAST, in reverse order.
   assert.equal(disable[0], 'web-runtime', 'the SPA fallback row must be withdrawn FIRST')
-  assert.deepEqual(disable.slice(-4), ['terminal-controller', 'cordis-client-runner', 'client-hmr', 'modules'],
+  assert.deepEqual(disable.slice(-3), ['cordis-client-runner', 'client-hmr', 'modules'],
     'the browser graph rows must be withdrawn last, in reverse order')
   // The presentation rows keep the overlay's canonical order on the way out
   // and its reverse on the way in.
-  const presentation = ids.filter(id => !['web-runtime', 'modules', 'client-hmr', 'cordis-client-runner', 'terminal-controller'].includes(id))
-  assert.deepEqual(enable.slice(4, -1), presentation, 'the presentation rows keep the canonical order on enable')
-  assert.deepEqual(disable.slice(1, -4), [...presentation].reverse(),
+  const presentation = ids.filter(id => !['web-runtime', 'modules', 'client-hmr', 'cordis-client-runner'].includes(id))
+  assert.deepEqual(enable.slice(3, -1), presentation, 'the presentation rows keep the canonical order on enable')
+  assert.deepEqual(disable.slice(1, -3), [...presentation].reverse(),
     'the presentation rows are released in reverse canonical order')
 }
 
@@ -510,6 +528,8 @@ test('the Web rows carry their official non-desktop facts and rc.5 Host provider
   // from the production table under test.
   assert.equal(byId.has('mcp-manager'), false,
     'the shared MCP manager belongs to the Host composition, never to the Web toggle roster')
+  assert.equal(byId.has('terminal-controller'), false,
+    'the shared terminal controller belongs to the Host composition, never to the Web toggle roster')
   assert.deepEqual(byId.get('skill-office')?.config, { pythonEnvironment: 'user' },
     'a non-desktop Host-only profile selects the user Python, never a workspace runtime')
   assert.match(byId.get('office-kit')?.yaml?.join('\n') ?? '',
@@ -736,32 +756,36 @@ test('a missing required Web service keeps the composition unavailable', async t
   assertAllRowsDisabled(fixture)
 })
 
-test('a missing shared MCP manager keeps the Web composition unavailable', async t => {
-  // The manager is NOT a Web row: the Host composition owns it. A Host whose
-  // composition failed to mount it must not advertise a working Web settings
-  // surface (whose MCP page would have no Host authority), and the failed
-  // enable must withdraw everything it mounted.
-  const fixture = await createFixture({ skipSharedRows: ['mcp-manager'] })
-  t.onTestFinished(() => fixture.dispose())
-  const status = await fixture.service.setEnabled(true)
-  assert.equal(status.state, 'unavailable')
-  assert.match((status as { reason: string }).reason, /shared Host services are missing: mcpManager/u)
-  assert.equal(fixture.webServer.facts().registered, false, 'a missing shared authority must not leave the SPA served')
-  assertAllRowsDisabled(fixture)
-})
-
-test('a PENDING shared MCP manager row is a missing shared service, never enabled', async t => {
-  // The row exists but its fiber never activates (a real install/dependency
-  // regression): the mounted fiber is not a working Host authority.
-  const fixture = await createFixture({
-    overrides: new Map<string, RowOverride>([['mcp-manager', { inject: ['neverProvidedSharedService'] }]]),
+for (const row of SHARED_HOST_ROWS) {
+  test(`a missing shared ${row.id} row keeps the Web composition unavailable`, async t => {
+    // The row is NOT a Web row: the Host composition owns it. A Host whose
+    // composition failed to mount it must not advertise a working Web surface
+    // whose Host authority is missing, and the failed enable must withdraw
+    // everything it mounted.
+    const fixture = await createFixture({ skipSharedRows: [row.id] })
+    t.onTestFinished(() => fixture.dispose())
+    const status = await fixture.service.setEnabled(true)
+    assert.equal(status.state, 'unavailable')
+    assert.match((status as { reason: string }).reason,
+      new RegExp(`shared Host services are missing: ${row.provide}`, 'u'))
+    assert.equal(fixture.webServer.facts().registered, false, 'a missing shared authority must not leave the SPA served')
+    assertAllRowsDisabled(fixture)
   })
-  t.onTestFinished(() => fixture.dispose())
-  const status = await fixture.service.setEnabled(true)
-  assert.equal(status.state, 'unavailable')
-  assert.match((status as { reason: string }).reason, /shared Host services are missing: mcpManager/u)
-  assertAllRowsDisabled(fixture)
-})
+
+  test(`a PENDING shared ${row.id} row is a missing shared service, never enabled`, async t => {
+    // The row exists but its fiber never activates (a real install/dependency
+    // regression): the mounted fiber is not a working Host authority.
+    const fixture = await createFixture({
+      overrides: new Map<string, RowOverride>([[row.id, { inject: ['neverProvidedSharedService'] }]]),
+    })
+    t.onTestFinished(() => fixture.dispose())
+    const status = await fixture.service.setEnabled(true)
+    assert.equal(status.state, 'unavailable')
+    assert.match((status as { reason: string }).reason,
+      new RegExp(`shared Host services are missing: ${row.provide}`, 'u'))
+    assertAllRowsDisabled(fixture)
+  })
+}
 
 test('an active Office row without its provider rolls Web back without remounting protected Host owners', async t => {
   const fixture = await createFixture({ overrides: new Map<string, RowOverride>([['office-kit', {}]]) })
@@ -825,23 +849,23 @@ test('the status reads the live Loader on every call, never a cached flag', asyn
   assert.deepEqual(await fixture.service.setEnabled(true), { state: 'enabled' })
   // Someone else changes the graph behind the service's back: a cached
   // `enabled` boolean would keep lying.
-  await (fixture.rows.get('terminal-controller') as unknown as { update(options: object): Promise<void> })
+  await (fixture.rows.get('office-kit') as unknown as { update(options: object): Promise<void> })
     .update({ disabled: true })
   const status = await fixture.service.getStatus()
   assert.equal(status.state, 'unavailable')
   assert.match((status as { reason: string }).reason,
     new RegExp(`1 of the ${String(PI_TUI_WEB_ACCESS_ROWS.length)} Web rows are disabled`, 'u'))
-  assert.match((status as { reason: string }).reason, /terminal-controller/u,
+  assert.match((status as { reason: string }).reason, /office-kit/u,
     'the partial-state diagnostic must name the rows that left the graph')
 })
 
 test('an unrecognized roster is refused instead of toggled partially', async t => {
   // 1. A Host whose Loader does not declare the roster at all.
-  const missing = await createFixture({ skipRows: ['terminal-controller', 'ui-plan'] })
+  const missing = await createFixture({ skipRows: ['office-kit', 'ui-plan'] })
   t.onTestFinished(() => missing.dispose())
   const absent = await missing.service.setEnabled(true)
   assert.equal(absent.state, 'unavailable')
-  assert.match((absent as { reason: string }).reason, /terminal-controller/u)
+  assert.match((absent as { reason: string }).reason, /office-kit/u)
   assertAllRowsDisabled(missing)
   assert.equal(missing.webServer.facts().registered, false)
 

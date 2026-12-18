@@ -70,6 +70,7 @@ const HOST_SERVICES = [
   'cuaAccess',
   'jobController',
   'mcpManager',
+  'terminalController',
 ]
 
 const SERVICE_ALT = HOST_SERVICES.join('|')

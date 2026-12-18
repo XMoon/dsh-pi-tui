@@ -510,6 +510,7 @@ const DUPLICATED_HOST_AUTHORITY_PACKAGES: readonly string[] = [
   '@deepseek-ai/dsh-client-file-upload',
   '@deepseek-ai/dsh-api-session-controller',
   '@deepseek-ai/dsh-api-settings-controller',
+  '@deepseek-ai/dsh-api-terminal-controller',
   ACCOUNT_PACKAGE,
   '@deepseek-ai/dsh-host-webserver',
   '@deepseek-ai/dsh-host-frontend-static',
@@ -534,6 +535,7 @@ const HOST_AUTHORITY_OWNERS: ReadonlyArray<{ pkg: string; id: string }> = [
   { pkg: '@deepseek-ai/dsh-client-file-upload', id: 'split-host-file-upload' },
   { pkg: '@deepseek-ai/dsh-api-session-controller', id: 'split-host-session-controller' },
   { pkg: '@deepseek-ai/dsh-api-settings-controller', id: 'split-host-settings-controller' },
+  { pkg: '@deepseek-ai/dsh-api-terminal-controller', id: 'terminal-controller' },
 ]
 
 /** The Direct-only Schedule activation prerequisites the Host-only overlay disables. */
@@ -644,7 +646,8 @@ function assertWebRoster(web: readonly OverlayRow[]): void {
   assert.ok(providerIndex >= 0 && consumerIndex >= 0 && providerIndex < consumerIndex,
     'the "workspace-changes" provider must precede its "ui-deliverables" consumer')
   assert.equal(ids.includes('ui-deliverables'), true, 'the official deliverables UI row belongs to the roster')
-  assert.equal(ids.includes('terminal-controller'), true, 'the ONE official Host row on top of the roster is terminal-controller')
+  assert.equal(ids.includes('terminal-controller'), false,
+    'the shared terminal controller belongs to the Host composition, never to the Web toggle roster')
   assert.equal(ids.includes('workspace-controller'), false,
     'the Workspace Controller authority already exists: the Web declaration must not add a second one')
   assert.equal(names.includes(WORKSPACE_CONTROLLER_PACKAGE), false,
@@ -779,7 +782,7 @@ test('the toggle roster assertion rejects a missing, renamed, duplicated or fore
   // Drift 1: a removed declaration row would make the toggle's table name
   // a row this Host never mounts.
   assert.throws(
-    () => assertWebAccessRoster(mutateWeb(rows => rows.filter(row => row.id !== 'terminal-controller'))),
+    () => assertWebAccessRoster(mutateWeb(rows => rows.filter(row => row.id !== 'ui-plan'))),
     /same ids, same order/u,
   )
   // Drift 2: the same id pointed at a different official package.

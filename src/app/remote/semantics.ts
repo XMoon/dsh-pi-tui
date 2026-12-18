@@ -84,11 +84,13 @@ import type { JobObservationPort } from '../../runtime/job-observation-port.ts'
 import type { DeliveredFileReadPort } from '../../runtime/deliverables-port.ts'
 import type { SchedulePort } from '../../runtime/schedule-port.ts'
 import type { SessionAutoResumePort } from '../../runtime/session-auto-resume-port.ts'
+import type { TerminalPort } from '../../runtime/terminal-port.ts'
 import type { HostDirectoryBrowsePort } from '../../runtime/host-directory-browse-port.ts'
 import {
   RemoteSessionAutoResumePort,
   type RemoteSessionAutoResumeNamespace,
 } from '../../runtime/remote/session-auto-resume-remote.ts'
+import { RemoteTerminalPort } from '../../runtime/remote/terminal-remote.ts'
 import { RemoteHostDirectoryBrowsePort } from '../../runtime/remote/host-directory-browse-remote.ts'
 import type { RemoteTeamModeNamespace } from '../../runtime/remote/team-mode-remote.ts'
 import type { RemoteMcpServerRuntimeSource } from '../../runtime/remote/mcp-server-remote.ts'
@@ -141,6 +143,9 @@ export interface RemoteSemantics {
   /** The optional official Session auto-resume port: the current generation's
    *  whole-view watch snapshot, or the truthful unavailable state. */
   readonly sessionAutoResume: SessionAutoResumePort
+  /** The shared Host terminal controller port: Session-owned terminals over
+   *  the official generated `terminal` namespace. */
+  readonly terminal: TerminalPort
   /** The Host directory-browse read port (Session Workspace PR1): the SAME
    *  generated `directoryPicker` namespace, generation-fenced. Read-only. */
   readonly hostDirectoryBrowse: HostDirectoryBrowsePort
@@ -282,6 +287,10 @@ export interface RemoteRuntimeSource {
     /** The optional generated `sessionAutoResume` namespace: absent on rc.2
      *  or when the experimental package is not installed/mounted. */
     readonly sessionAutoResume?: RemoteSessionAutoResumeNamespace
+    /** The official generated `terminal` namespace: the shared Host
+     *  `terminalController` service's Remote face. Absent only in structural
+     *  fixtures without a terminal Remote namespace. */
+    readonly terminal?: ClientRemote['terminal']
     /** The official generated `agentTeams` namespace (FR1): the Root-only Team
      *  mode write. Absent until the installed contribution is mounted, so the
      *  Team port fails closed instead of fabricating a Direct path. */
@@ -395,6 +404,7 @@ export function createRemoteSemantics(
     ...(options.sessionBrowserStatus === undefined ? {} : { statusView: options.sessionBrowserStatus }),
   })
   const sessionAutoResume = new RemoteSessionAutoResumePort(remote.sessionAutoResume, generation)
+  const terminal = new RemoteTerminalPort(remote.terminal, generation)
   let disposed = false
   return {
     sessionReader: new RemoteSessionReader(sessions, generation),
@@ -452,6 +462,7 @@ export function createRemoteSemantics(
       generation,
     ),
     sessionAutoResume,
+    terminal,
     // Session Workspace PR1: the SAME generated namespace the official Web
     // Workspace UI reads (`UiWorkspace.listDirectory`), over the SAME
     // Connection generation. No second Remote, no private RPC.
@@ -465,6 +476,7 @@ export function createRemoteSemantics(
       presetCatalog.disposeCache()
       interaction.dispose()
       sessionAutoResume.dispose()
+      terminal.dispose()
     },
   }
 }

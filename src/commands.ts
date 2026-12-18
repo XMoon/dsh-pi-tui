@@ -101,7 +101,9 @@ import { registerPluginsCommand, registerTasksCommand } from './tui/commands/tas
 import { registerScheduleCommand } from './tui/commands/schedule.ts'
 import { registerQueueCommand } from './tui/commands/queue.ts'
 import { registerAutoResumeCommand } from './tui/commands/auto-resume.ts'
+import { registerTerminalsCommand } from './tui/commands/terminals.ts'
 import type { SessionAutoResumePort } from './runtime/session-auto-resume-port.ts'
+import type { TerminalPort } from './runtime/terminal-port.ts'
 import { createModelCommands } from './tui/commands/models.ts'
 import type { ModelPresentation } from './app/command/model-presentation.ts'
 import type { WebAccessPresentation } from './app/command/web-access-presentation.ts'
@@ -440,6 +442,11 @@ export interface TuiCommandRunner {  ctx: Context
    * `/auto-resume` command and its PiTui overlay are its only consumers.
    */
   readonly sessionAutoResume: SessionAutoResumePort
+  /**
+   * The shared Host terminal controller port: the `/terminals` command and
+   * its PiTui overlay manage Session-owned terminals through it.
+   */
+  readonly terminal: TerminalPort
   /**
    * FR1: the exact-Root Agent Team mode port — the official saved selection,
    * the recorded model-request history and the single official Team mode
@@ -2350,6 +2357,17 @@ export function registerTuiCommands(
   // Registered only with a mounted PiTui app; TSP keeps no fake overlay UI.
   if (app !== undefined) {
     registerAutoResumeCommand({
+      app: app as TuiApp,
+      runner,
+      notify,
+      registerTuiCommand,
+    })
+  }
+
+  // Session terminals (Phase 3B PR3): the PiTui-only `/terminals` overlay over
+  // the shared Host terminal controller semantic port.
+  if (app !== undefined) {
+    registerTerminalsCommand({
       app: app as TuiApp,
       runner,
       notify,

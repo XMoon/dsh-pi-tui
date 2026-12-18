@@ -117,6 +117,9 @@ export const TSP_B2A_RESULT_NOTICE_COMMANDS: ReadonlySet<string> = new Set([
   // results still need the single card-less notice owner when the client
   // command route runs without the PiTui overlay renderer.
   'auto-resume',
+  // `/terminals` is likewise a PiTui-only overlay entry; its error results
+  // need the same card-less notice owner.
+  'terminals',
 ])
 
 /**

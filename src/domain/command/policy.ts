@@ -78,6 +78,9 @@ export const SESSIONLESS_COMMANDS = new Set([
   // `/auto-resume` opens the Host-wide optional Session auto-resume decision
   // overlay. It must answer before any Session exists and never creates one.
   'auto-resume',
+  // `/terminals` opens the PiTui Session terminal manager overlay. With no
+  // active Session it answers a notice and never creates one just to say so.
+  'terminals',
 ])
 
 /**
@@ -177,6 +180,9 @@ export const LOCAL_COMMANDS = new Set([
   // `/auto-resume` is a Client-local PiTui overlay entry over the optional
   // official Host Session auto-resume port; never a Host/model line.
   'auto-resume',
+  // `/terminals` is a Client-local PiTui overlay entry over the shared Host
+  // terminal controller port; never a Host/model line.
+  'terminals',
 ])
 
 /**

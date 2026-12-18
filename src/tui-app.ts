@@ -228,6 +228,7 @@ import {
   type ActionCardOverlayInitial,
 } from './tui/commands/action-cards.ts'
 import { SessionAutoResumeOverlay } from './tui/auto-resume/overlay.ts'
+import { TerminalsOverlay, type TerminalsOverlayOpenOptions } from './tui/components/terminals-overlay.ts'
 import type { ActionCardsPort } from './runtime/action-cards-port.ts'
 import type { SessionAutoResumePort } from './runtime/session-auto-resume-port.ts'
 import type {
@@ -328,7 +329,7 @@ import { authorizeSvg, svgDetailRows } from './domain/visual/svg.ts'
 import type { SvgRasterLoader } from './client/media/svg/raster-loader.ts'
 import { longMessageDisclosureWindow } from './tui/transcript/long-message-disclosure.ts'
 import { HistoryPanel } from './tui/panels/history-panel.ts'
-import type { Diag } from './runtime/process/diagnostics.ts'
+import { borrowDiagnosticScope, type Diag } from './runtime/process/diagnostics.ts'
 import type { InputMemoryRecall } from './client/history/memory-recall.ts'
 import { QuestionFlow, QuestionFrame, type QuestionFlowDraft } from './tui/interaction/question.ts'
 import { ApprovalRuntime, type PendingApproval } from './tui/interaction/approval-runtime.ts'
@@ -4762,6 +4763,12 @@ export class TuiApp {
   private autoResumeOverlayComponent: SessionAutoResumeOverlay | undefined
   private autoResumeOverlayScreen: TuiMainScreen | TuiAltScreen | undefined
   private autoResumeOverlayGeometryKey: string | undefined
+  /** The ONE `/terminals` overlay lease. */
+  private terminalsOverlay: OverlayHandle | undefined
+  private terminalsOverlayFrame: ResponsiveOverlayFrame | undefined
+  private terminalsOverlayComponent: TerminalsOverlay | undefined
+  private terminalsOverlayScreen: TuiMainScreen | TuiAltScreen | undefined
+  private terminalsOverlayGeometryKey: string | undefined
   /** The Host preview read capability resolver (PR2), if any. */
   private readonly deliveredFilePreview:
     | ((snapshot: DeliveredFilesSnapshot) => DeliveredFilePreviewCapability | undefined)
@@ -5222,9 +5229,10 @@ export class TuiApp {
    * call `refreshMessageRows` themselves, so the stale-frame release fence
    * keeps measuring live state exactly as before. */
   private fullscreenRowsDirty = true
-  /** ONE external-editor ownership at a time: set synchronously at launch,
-   * cleared in the launch's `finally` (success, failure or cancellation). */
-  private externalEditorInFlight = false
+  /** ONE exclusive terminal ownership at a time ($EDITOR or `/terminals`
+   * attach): set synchronously at launch, cleared in the launch's `finally`
+   * (success, failure or cancellation). */
+  private exclusiveTerminalInFlight = false
   /**
    * PR2/F1: set when a submission attempt settles while the external editor
    * is open. The editor's write-back is then STALE (the attempt settled the
@@ -5668,6 +5676,7 @@ export class TuiApp {
         this.syncDeliveredFilesOverlayGeometry()
         this.syncActionCardOverlayGeometry()
         this.syncAutoResumeOverlayGeometry()
+        this.syncTerminalsOverlayGeometry()
       },
       focusSeatOwner: () => this.focusSeatOwner(),
     })
@@ -6064,7 +6073,7 @@ export class TuiApp {
             return true
           }
           case 'open-external-editor': {
-            if (this.events.openExternalEditor === undefined || this.externalEditorInFlight) return false
+            if (this.events.openExternalEditor === undefined || this.exclusiveTerminalInFlight) return false
             this.events.runOwned('external editor', () => this.launchExternalEditor(), {
               onError: (error: unknown) => {
                 this.notify(`external editor failed: ${safeErrorMessage(error)}`, 'error')
@@ -6395,7 +6404,7 @@ export class TuiApp {
    * ONLY the active screen — a fullscreen surface is stopped with
    * `preserveScreen` (exit the alt buffer WITHOUT replaying the transcript
    * into the main buffer; $EDITOR takes the terminal over) and its
-   * renderer INSTANCE survives, so {@link resumeFromExternalEditor} can
+   * renderer INSTANCE survives, so {@link resumeTerminalSurface} can
    * re-enter the SAME fullscreen surface. This deliberately replaces the
    * old `stop()/start()` pair, which dropped `this.fullscreen` entirely:
    * returning from $EDITOR always landed on the regular screen (P2
@@ -6404,7 +6413,7 @@ export class TuiApp {
    * approvals, the busy indicator and extension registrations all survive
    * the round-trip (they die only with dispose()).
    */
-  private suspendForExternalEditor(): void {
+  private suspendTerminalSurface(): void {
     // $EDITOR is about to take the PTY: report the loss BEFORE the physical
     // release so no observer writes into the editor's terminal.
     this.onTerminalOwnership?.(false)
@@ -6442,14 +6451,14 @@ export class TuiApp {
   }
 
   /**
-   * Re-enter the surface {@link suspendForExternalEditor} stopped. Focus
+   * Re-enter the surface {@link suspendTerminalSurface} stopped. Focus
    * is deliberately NOT reassigned: TuiBase keeps its focusedComponent
    * across stop/start on the same instance, so whatever owned focus before
    * the suspend (the seat editor, an active question's QuestionFrame, an
    * Approval action sheet) still owns it — forcing the seat editor here would
    * break a live question's modal focus and IME anchor.
    */
-  private resumeFromExternalEditor(): void {
+  private resumeTerminalSurface(): void {
     // The paired suspend's lease freeze ends here: the surface presents again.
     this.workspaceLeaseFreezeDepth -= 1
     if (this.fullscreen !== undefined) {
@@ -7026,6 +7035,7 @@ export class TuiApp {
       () => this.closeDeliveredFiles(),
       () => this.closeQueueManager(),
       () => this.closeAutoResumeOverlay(),
+      () => this.closeTerminalsOverlay(),
       // Phase 3B / B1-A / B2-A: the leased workspace screen (Job OR Settings) is
       // released FIRST — through the SAME close path Esc uses, so its owner
       // notification still runs exactly once, its temporary alt screen never
@@ -8617,7 +8627,7 @@ export class TuiApp {
         // synchronously), further presses are consumed without starting
         // another editor.
         if (this.composerHeld() || this.disposed || this.surfaceStopped) return true
-        if (this.events.openExternalEditor !== undefined && !this.externalEditorInFlight) {
+        if (this.events.openExternalEditor !== undefined && !this.exclusiveTerminalInFlight) {
           this.events.runOwned('external editor', () => this.launchExternalEditor(), {
             onError: (error: unknown) => {
               this.notify(`external editor failed: ${safeErrorMessage(error)}`, 'error')
@@ -8931,60 +8941,80 @@ export class TuiApp {
   }
 
   /**
-   * Launch the external editor with the current draft. The ACTIVE screen
-   * suspends first (raw mode released) and resumes after the editor
-   * returns — a fullscreen surface is PRESERVED across the round-trip
-   * (suspendForExternalEditor / resumeFromExternalEditor).
+   * Run one exclusive terminal user (`$EDITOR` or `/terminals` attach) with
+   * the shared surface suspension/latch primitive. Returns `{ ok: false }`
+   * without side effects when another exclusive user is active, or the
+   * surface is disposed/stopped.
    *
-   * SINGLE-FLIGHT: only ONE editor ownership exists at a time. The latch is
-   * set synchronously at entry and cleared in the OUTERMOST `finally`, so
-   * no stage — draft read, suspend, the editor round-trip, draft apply,
-   * resume — can throw and leave the latch stuck: every terminal outcome
-   * (success, failure, cancellation, a resume failure) releases it, and a
-   * repeated Ctrl+G in the same input batch, a macro, or a direct caller
-   * can never start a second editor while one is pending.
-   *
-   * The round-trip SUSPENDS the active screen (see
-   * suspendForExternalEditor) instead of stopping the app: a fullscreen
-   * surface is preserved across the editor and re-entered afterwards.
+   * SINGLE-FLIGHT: only ONE exclusive terminal ownership exists at a time.
+   * The latch is set synchronously at entry and cleared in the OUTERMOST
+   * `finally`, so no stage — suspend, the exclusive callback, resume — can
+   * throw and leave the latch stuck: every terminal outcome (success,
+   * failure, cancellation, a resume failure) releases it. The active screen
+   * is suspended (see {@link suspendTerminalSurface}) instead of stopping the
+   * app: a fullscreen surface is preserved across the round-trip and
+   * re-entered afterwards.
    */
-  async launchExternalEditor(): Promise<void> {
-    const open = this.events.openExternalEditor
-    if (open === undefined || this.externalEditorInFlight || this.disposed || this.surfaceStopped) return
-    // PR2/F1: a held Composer owns its document — an external editing round
-    // trip would replace the exact draft the Host is about to accept.
-    if (this.composerHeld()) return
-    this.externalEditorInFlight = true
-    this.externalEditorStale = false
+  async runExclusiveTerminal<T>(
+    run: () => Promise<T>,
+  ): Promise<{ readonly ok: true; readonly value: T } | { readonly ok: false }> {
+    if (this.exclusiveTerminalInFlight || this.disposed || this.surfaceStopped) return { ok: false }
+    this.exclusiveTerminalInFlight = true
+    let diagnosticLease: (() => void) | undefined
     try {
-      // The external editor round-trips the WIRE form: the $EDITOR sees
-      // the same document the shell dispatch would (a shell-mode draft
-      // opens as `!pwd`, never the bare body), and the saved text comes
-      // back through the decode — the user can switch `! ↔ !! ↔ prompt`
-      // in $EDITOR and the mode follows. A plugin editor (no mode) keeps
-      // identity.
-      // P1 (large-paste loss): expand fork paste markers BEFORE the text
-      // leaves the editor — the later restore clears the paste registry,
-      // so $EDITOR (and the re-staged draft) would otherwise keep only the
-      // literal `[paste #N +123 lines]` marker. Plugin editors without a
-      // registry fall back to getText().
-      const seat = this.seatEditor()
-      const draft = this.serializeSeatDraft(seat.getExpandedText?.() ?? seat.getText())
-      // Round-2 review P1: a PARTIALLY-applied suspend (screen state
-      // mutated, then stop() threw) must not leave the TUI permanently
-      // stopped — attempt a best-effort resume before propagating, so the
-      // outer latch release lands on a surface that still runs.
+      diagnosticLease = borrowDiagnosticScope()
+      // A PARTIALLY-applied suspend (screen state mutated, then stop() threw)
+      // must not leave the TUI permanently stopped — attempt a best-effort
+      // resume before propagating, so the outer latch release lands on a
+      // surface that still runs.
       try {
-        this.suspendForExternalEditor()
+        this.suspendTerminalSurface()
       } catch (suspendError) {
         try {
-          this.resumeFromExternalEditor()
+          this.resumeTerminalSurface()
         } catch {
           // Best effort: the diagnostics path reports the original throw.
         }
         throw suspendError
       }
+      let value: T
       try {
+        value = await run()
+      } finally {
+        if (!this.disposed) this.resumeTerminalSurface()
+      }
+      return { ok: true, value }
+    } finally {
+      diagnosticLease?.()
+      this.exclusiveTerminalInFlight = false
+    }
+  }
+
+  /**
+   * Launch the external editor with the current draft through the shared
+   * exclusive-terminal primitive. The round-trip expands paste markers,
+   * preserves fullscreen and discards a stale write-back after a settlement.
+   */
+  async launchExternalEditor(): Promise<void> {
+    const open = this.events.openExternalEditor
+    if (open === undefined || this.exclusiveTerminalInFlight || this.disposed || this.surfaceStopped) return
+    // PR2/F1: a held Composer owns its document — an external editing round
+    // trip would replace the exact draft the Host is about to accept.
+    if (this.composerHeld()) return
+    // The external editor round-trips the WIRE form: the $EDITOR sees the same
+    // document the shell dispatch would (a shell-mode draft opens as `!pwd`,
+    // never the bare body), and the saved text comes back through the decode —
+    // the user can switch `! ↔ !! ↔ prompt` in $EDITOR and the mode follows.
+    // A plugin editor (no mode) keeps identity. P1 (large-paste loss): expand
+    // fork paste markers BEFORE the text leaves the editor — the later restore
+    // clears the paste registry, so $EDITOR (and the re-staged draft) would
+    // otherwise keep only the literal `[paste #N +123 lines]` marker. Plugin
+    // editors without a registry fall back to getText().
+    const seat = this.seatEditor()
+    const draft = this.serializeSeatDraft(seat.getExpandedText?.() ?? seat.getText())
+    this.externalEditorStale = false
+    try {
+      await this.runExclusiveTerminal(async () => {
         const next = await open(draft)
         if (this.disposed) return
         // PR2/F1: the editor's round trip is only admissible while the SAME
@@ -8992,17 +9022,14 @@ export class TuiApp {
         // the flight makes this result stale — discard it instead of
         // resurrecting or overwriting a document the attempt already settled.
         if (!this.draftWriteAdmitted() || this.externalEditorStale) return
-        // No redundant editor update when the editor saved the draft
-        // unchanged (an update would bump history/undo and repaint).
+        // No redundant editor update when the editor saved the draft unchanged
+        // (an update would bump history/undo and repaint).
         if (next !== '' && next !== draft) {
           this.setSeatSerializedInput(next)
           this.editorSeatHolder.notifyChanged()
         }
-      } finally {
-        if (!this.disposed) this.resumeFromExternalEditor()
-      }
+      })
     } finally {
-      this.externalEditorInFlight = false
       this.externalEditorStale = false
     }
   }
@@ -23251,6 +23278,127 @@ export class TuiApp {
     component?.dispose()
   }
 
+  // ── Session terminals overlay (Phase 3B PR3) ────────────────────────────
+
+  private terminalsOverlayGeometry(): { readonly width: number; readonly maxHeight: number; readonly key: string } {
+    const columns = Math.max(1, Math.floor(this.terminal.columns))
+    const rows = Math.max(1, Math.floor(this.terminal.rows))
+    const width = columns >= 72 ? 72 : columns >= 64 ? 64 : columns
+    const maxHeight = Math.min(24, Math.max(1, rows - 2))
+    return { width, maxHeight, key: `${columns}:${rows}:${width}:${maxHeight}` }
+  }
+
+  private createTerminalsFrame(component: TerminalsOverlay): ResponsiveOverlayFrame {
+    return new ResponsiveOverlayFrame(
+      component,
+      () => {
+        const geometry = this.terminalsOverlayGeometry()
+        return { width: geometry.width, maxHeight: geometry.maxHeight, key: geometry.key }
+      },
+      (geometry) => component.setMaxRows(Math.max(1, geometry.maxHeight - 2)),
+    )
+  }
+
+  private syncTerminalsOverlayGeometry(): void {
+    const component = this.terminalsOverlayComponent
+    const handle = this.terminalsOverlay
+    const screen = this.terminalsOverlayScreen
+    if (component === undefined || handle === undefined || screen === undefined) return
+    if (this.activeScreen !== screen) return
+    const geometry = this.terminalsOverlayGeometry()
+    if (geometry.key === this.terminalsOverlayGeometryKey) return
+    if (handle.isHidden() || !this.overlayBroker.isFrontmostVisible(handle)) return
+    this.terminalsOverlayGeometryKey = geometry.key
+    const frame = this.createTerminalsFrame(component)
+    this.terminalsOverlayFrame = frame
+    const wasFocused = handle.isFocused()
+    const previous = this.overlayBroker.rawOf(handle)
+    const raw = screen.showOverlay(frame, {
+      width: geometry.width,
+      maxHeight: geometry.maxHeight,
+      disposeOnHide: false,
+      initialFocus: false,
+    })
+    this.overlayBroker.rebind(handle, raw)
+    if (wasFocused) raw.focus({ preserveOrder: true })
+    previous?.hide()
+  }
+
+  openTerminalsOverlay(options: TerminalsOverlayOpenOptions): { readonly kind: 'success' } | { readonly kind: 'error'; readonly text: string } {
+    if (this.disposed) return { kind: 'error', text: 'The surface is disposed.' }
+    const runOwned = this.events.runOwned
+    if (runOwned === undefined) {
+      return { kind: 'error', text: 'Terminals is unavailable: the owned-task runner is not wired.' }
+    }
+    if (this.terminalsOverlayComponent !== undefined) this.closeTerminalsOverlay()
+    const component = new TerminalsOverlay({
+      ...options,
+      close: () => { this.closeTerminalsOverlay() },
+      requestRender: () => { this.requestRender() },
+      runOwned,
+    })
+    const frame = this.createTerminalsFrame(component)
+    const geometry = this.terminalsOverlayGeometry()
+    this.terminalsOverlayComponent = component
+    this.terminalsOverlayFrame = frame
+    this.terminalsOverlayScreen = this.activeScreen
+    this.terminalsOverlayGeometryKey = geometry.key
+    let handle: OverlayHandle
+    try {
+      handle = this.showOverlayOnHost(
+        frame,
+        { width: geometry.width, maxHeight: geometry.maxHeight },
+        {
+          remountable: true,
+          remount: (logical) => {
+            if (this.terminalsOverlayComponent !== component) return
+            const nextFrame = this.createTerminalsFrame(component)
+            this.terminalsOverlayFrame = nextFrame
+            this.terminalsOverlayScreen = this.activeScreen
+            const live = this.terminalsOverlayGeometry()
+            this.terminalsOverlayGeometryKey = live.key
+            this.rebindOverlayRaw(logical, nextFrame, { width: live.width, maxHeight: live.maxHeight })
+          },
+        },
+      )
+    } catch (error) {
+      if (this.terminalsOverlayComponent === component) {
+        this.terminalsOverlay = undefined
+        this.terminalsOverlayFrame = undefined
+        this.terminalsOverlayComponent = undefined
+        this.terminalsOverlayScreen = undefined
+        this.terminalsOverlayGeometryKey = undefined
+      }
+      component.dispose()
+      return { kind: 'error', text: `Could not open Terminals: ${safeErrorMessage(error)}` }
+    }
+    if (this.terminalsOverlayComponent !== component) {
+      this.overlayRemounts.delete(handle)
+      handle.hide()
+      return { kind: 'success' }
+    }
+    this.terminalsOverlay = handle
+    this.requestRender()
+    return { kind: 'success' }
+  }
+
+  closeTerminalsOverlay(): void {
+    const overlay = this.terminalsOverlay
+    const component = this.terminalsOverlayComponent
+    const screen = this.terminalsOverlayScreen
+    if (screen !== undefined && screen === this.activeScreen) {
+      this.fullscreen?.resetTextSelection()
+    }
+    this.terminalsOverlay = undefined
+    this.terminalsOverlayFrame = undefined
+    this.terminalsOverlayComponent = undefined
+    this.terminalsOverlayScreen = undefined
+    this.terminalsOverlayGeometryKey = undefined
+    if (overlay !== undefined) this.overlayRemounts.delete(overlay)
+    overlay?.hide()
+    component?.dispose()
+  }
+
   private resolveActionCardCommandTarget(cardId?: string): {
     readonly entries: readonly ActionCardOverlayEntry[]
     readonly entry?: ActionCardOverlayEntry
@@ -25723,6 +25871,7 @@ export class TuiApp {
       this.syncDeliveredFilesOverlayGeometry()
       this.syncActionCardOverlayGeometry()
       this.syncAutoResumeOverlayGeometry()
+      this.syncTerminalsOverlayGeometry()
     } finally {
       this.syncingSurfaceGeometry = false
     }
@@ -26749,7 +26898,7 @@ export class TuiApp {
     this.editor.disableSubmit = false
     // An external editor that is currently open belongs to a document whose
     // ownership just changed: its write-back must be discarded (F1).
-    if (this.externalEditorInFlight) this.externalEditorStale = true
+    if (this.exclusiveTerminalInFlight) this.externalEditorStale = true
     if (this.surfaceStopped) {
       // RFL009: only the ACCEPTED commit is deferred to the restart (the
       // recall/history row AND the clear, applied exactly once at start());

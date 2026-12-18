@@ -1,0 +1,471 @@
+import assert from 'node:assert/strict'
+import { test, vi } from 'vitest'
+import type { RemoteStreamHandle } from '@deepseek-ai/dsh-typert-protocol'
+import type {
+  TerminalEnvironment,
+  TerminalFrame,
+  TerminalInput,
+  WebTerminalId,
+  WebTerminalInfo,
+} from '@deepseek-ai/dsh-api-terminal-controller/types'
+import type { TerminalPort } from '../../../src/runtime/terminal-port.ts'
+import {
+  isTerminalProtocolReply,
+  runTerminalAttach,
+  type TerminalAttachInput,
+  type TerminalAttachOutput,
+  type TerminalAttachResult,
+} from '../../../src/tui/terminal/attach-session.ts'
+
+const TERMINAL_ID = 'terminal-1' as WebTerminalId
+
+class FakeStdin implements TerminalAttachInput {
+  isTTY = true
+  rawMode = false
+  readonly setRawCalls: boolean[] = []
+  resumed = 0
+  paused = 0
+  private readonly listeners = new Set<(chunk: string | Buffer) => void>()
+
+  setRawMode(mode: boolean): void {
+    this.rawMode = mode
+    this.setRawCalls.push(mode)
+  }
+
+  resume(): void {
+    this.resumed += 1
+  }
+
+  pause(): void {
+    this.paused += 1
+  }
+
+  on(_event: 'data', listener: (chunk: string | Buffer) => void): unknown {
+    this.listeners.add(listener)
+    return this
+  }
+
+  off(_event: 'data', listener: (chunk: string | Buffer) => void): unknown {
+    this.listeners.delete(listener)
+    return this
+  }
+
+  emitData(chunk: string | Buffer): void {
+    for (const listener of [...this.listeners]) listener(chunk)
+  }
+
+  listenerCount(): number {
+    return this.listeners.size
+  }
+}
+
+class FakeStdout implements TerminalAttachOutput {
+  isTTY = true
+  columns?: number
+  rows?: number
+  readonly writes: string[] = []
+  private readonly listeners = new Set<() => void>()
+
+  constructor(columns = 80, rows = 24) {
+    this.columns = columns
+    this.rows = rows
+  }
+
+  write(data: string): unknown {
+    this.writes.push(data)
+    return true
+  }
+
+  on(_event: 'resize', listener: () => void): unknown {
+    this.listeners.add(listener)
+    return this
+  }
+
+  off(_event: 'resize', listener: () => void): unknown {
+    this.listeners.delete(listener)
+    return this
+  }
+
+  emitResize(columns: number, rows: number): void {
+    this.columns = columns
+    this.rows = rows
+    for (const listener of [...this.listeners]) listener()
+  }
+
+  listenerCount(): number {
+    return this.listeners.size
+  }
+
+  text(): string {
+    return this.writes.join('')
+  }
+}
+
+type QueueItem =
+  | { readonly kind: 'frame'; readonly frame: TerminalFrame }
+  | { readonly kind: 'done' }
+  | { readonly kind: 'error'; readonly error: unknown }
+
+class FakeAttachStream implements RemoteStreamHandle<TerminalFrame, TerminalInput> {
+  readonly sent: TerminalInput[] = []
+  disposeCalls = 0
+  private readonly queue: QueueItem[] = []
+  private wake: (() => void) | undefined
+
+  push(frame: TerminalFrame): void {
+    this.queue.push({ kind: 'frame', frame })
+    this.release()
+  }
+
+  finish(): void {
+    this.queue.push({ kind: 'done' })
+    this.release()
+  }
+
+  fail(error: unknown): void {
+    this.queue.push({ kind: 'error', error })
+    this.release()
+  }
+
+  send(item: TerminalInput): void {
+    this.sent.push(item)
+  }
+
+  end(): void {}
+
+  dispose(): void {
+    this.disposeCalls += 1
+    this.finish()
+  }
+
+  [Symbol.asyncIterator](): AsyncIterator<TerminalFrame> {
+    return {
+      next: async () => {
+        while (this.queue.length === 0) {
+          await new Promise<void>((resolve) => {
+            this.wake = resolve
+          })
+        }
+        const item = this.queue.shift()!
+        if (item.kind === 'error') throw item.error
+        if (item.kind === 'done') return { done: true, value: undefined }
+        return { done: false, value: item.frame }
+      },
+    }
+  }
+
+  private release(): void {
+    const wake = this.wake
+    this.wake = undefined
+    wake?.()
+  }
+}
+
+function terminalInfo(overrides: Partial<WebTerminalInfo> = {}): WebTerminalInfo {
+  return {
+    id: TERMINAL_ID,
+    title: 'Build',
+    shell: { path: '/bin/sh', args: [], name: 'sh' },
+    cwd: '/workspace',
+    cols: 80,
+    rows: 24,
+    state: 'running',
+    exitCode: null,
+    origin: 'agent',
+    control: 'agent',
+    ...overrides,
+  }
+}
+
+function environment(overrides: Partial<TerminalEnvironment> = {}): TerminalEnvironment {
+  return {
+    cwd: '/workspace',
+    maxInputBytes: 4096,
+    maxBufferedBytes: 8192,
+    maxCols: 120,
+    maxRows: 40,
+    scrollback: 1000,
+    ...overrides,
+  }
+}
+
+function createFixture(options: {
+  readonly columns?: number
+  readonly rows?: number
+  readonly env?: Partial<TerminalEnvironment>
+  readonly stdinTTY?: boolean
+  readonly stdoutTTY?: boolean
+} = {}) {
+  const stdin = new FakeStdin()
+  const stdout = new FakeStdout(options.columns ?? 80, options.rows ?? 24)
+  stdin.isTTY = options.stdinTTY ?? true
+  stdout.isTTY = options.stdoutTTY ?? true
+  let stream: FakeAttachStream | undefined
+  let attachCalls = 0
+  let closeCalls = 0
+  const port: TerminalPort = {
+    environment: async () => environment(options.env),
+    shells: async () => [],
+    list: async () => [],
+    create: async () => terminalInfo(),
+    watch: () => { throw new Error('watch is not used by attach') },
+    attach: () => {
+      attachCalls += 1
+      stream = new FakeAttachStream()
+      return stream
+    },
+    handBack: async () => 'returned',
+    close: async () => {
+      closeCalls += 1
+    },
+    dispose: () => {},
+  }
+  const result = runTerminalAttach({
+    port,
+    sessionId: 'session-1',
+    terminalId: TERMINAL_ID,
+    stdin,
+    stdout,
+  })
+  return {
+    stdin,
+    stdout,
+    port,
+    result,
+    getStream: () => stream,
+    attachCalls: () => attachCalls,
+    closeCalls: () => closeCalls,
+  }
+}
+
+async function started(options: Parameters<typeof createFixture>[0] = {}) {
+  const fixture = createFixture(options)
+  await vi.waitFor(() => {
+    assert.notEqual(fixture.getStream(), undefined, 'attach should open its stream')
+  })
+  return fixture
+}
+
+async function waitForScreen(fixture: Awaited<ReturnType<typeof started>>, screen: string): Promise<void> {
+  await vi.waitFor(() => {
+    assert.ok(fixture.stdout.text().includes(screen), 'the snapshot screen should reach stdout')
+  })
+}
+
+test('snapshot renders, output passes through and a clamped resize is sent for a size mismatch', async () => {
+  const fixture = await started({ columns: 200, rows: 60, env: { maxCols: 120, maxRows: 40 } })
+  const stream = fixture.getStream()!
+  const info = terminalInfo({ cols: 80, rows: 24, title: 'Build' })
+  stream.push({ type: 'snapshot', sequence: 1, screen: 'SNAPSHOT', info, writable: true })
+  await waitForScreen(fixture, 'SNAPSHOT')
+  await vi.waitFor(() => {
+    assert.equal(stream.sent.length, 1, 'the size mismatch should send one resize frame')
+  })
+  assert.deepEqual(stream.sent[0], { type: 'resize', sequence: 1, cols: 120, rows: 40 })
+  const output = fixture.stdout.text()
+  assert.ok(output.startsWith('\x1b[?1049h\x1b[2J\x1b[H'))
+  assert.match(output, /DSH Terminal: Build \(Ctrl\+\] to detach\)/u)
+
+  stream.push({ type: 'output', sequence: 2, data: 'REMOTE-OUTPUT' })
+  await vi.waitFor(() => {
+    assert.ok(fixture.stdout.text().includes('REMOTE-OUTPUT'))
+  })
+  stream.push({
+    type: 'state',
+    info: { ...info, state: 'exited', exitCode: 0 },
+    writable: false,
+  })
+  stream.finish()
+  const result = await fixture.result
+  assert.equal(result.reason, 'exited')
+})
+
+test('Ctrl+] detaches locally without forwarding and restores raw mode and the main screen', async () => {
+  for (const chunk of ['\x1d', 'abc\x1ddef']) {
+    const fixture = await started()
+    const stream = fixture.getStream()!
+    stream.push({ type: 'snapshot', sequence: 1, screen: 'READY', info: terminalInfo(), writable: true })
+    await waitForScreen(fixture, 'READY')
+    fixture.stdin.emitData(chunk)
+    const result = await fixture.result
+    assert.equal(result.reason, 'detached')
+    const writes = stream.sent.filter((item): item is Extract<TerminalInput, { type: 'write' }> => item.type === 'write')
+    assert.equal(writes.length, 0, 'the detach chunk is never forwarded to the Host')
+    assert.equal(fixture.closeCalls(), 0, 'detaching never closes the Host terminal process')
+    assert.equal(fixture.stdin.rawMode, false, 'raw mode is restored')
+    assert.equal(fixture.stdin.paused, 1, 'stdin is paused again')
+    assert.equal(fixture.stdin.listenerCount(), 0, 'the data listener is removed')
+    assert.equal(fixture.stdout.listenerCount(), 0, 'the resize listener is removed')
+    assert.ok(fixture.stdout.text().includes('\x1b[?25h\x1b[0m\x1b[?1049l'),
+      'cursor visibility, SGR and the main screen are restored')
+  }
+})
+
+test('multi-byte UTF-8 split across Buffer chunks reaches the Host intact', async () => {
+  const fixture = await started()
+  const stream = fixture.getStream()!
+  stream.push({ type: 'snapshot', sequence: 1, screen: 'READY', info: terminalInfo(), writable: true })
+  await waitForScreen(fixture, 'READY')
+  const bytes = Buffer.from('你', 'utf8')
+  assert.equal(bytes.length, 3)
+  fixture.stdin.emitData(bytes.subarray(0, 1))
+  fixture.stdin.emitData(bytes.subarray(1, 2))
+  assert.equal(stream.sent.filter(item => item.type === 'write').length, 0,
+    'incomplete UTF-8 bytes are buffered, not forwarded as replacement output')
+  fixture.stdin.emitData(bytes.subarray(2, 3))
+  await vi.waitFor(() => {
+    assert.equal(stream.sent.filter(item => item.type === 'write').length, 1)
+  })
+  const write = stream.sent.find((item): item is Extract<TerminalInput, { type: 'write' }> => item.type === 'write')!
+  assert.equal(write.data, '你')
+  assert.equal(write.typed, true)
+  fixture.stdin.emitData('\x1d')
+  assert.equal((await fixture.result).reason, 'detached')
+})
+
+test('terminal protocol replies send typed=false while ordinary input sends typed=true', async () => {
+  const replies = [
+    '\x1b[12;34R',
+    '\x1b[?1;2c',
+    '\x1b[>0;276;0c',
+    '\x1b[0n',
+    '\x1b[3n',
+    '\x1b]10;rgb:ffff/ffff/ffff\x07',
+    '\x1b]11;rgb:0000/0000/0000\x1b\\',
+  ]
+  for (const reply of replies) assert.equal(isTerminalProtocolReply(reply), true, reply)
+  for (const input of ['a', '\x1b[12;34R x', 'abc\x1b[12;34R', '\x1b[12;34R\x1b[?1;2c']) {
+    assert.equal(isTerminalProtocolReply(input), false, input)
+  }
+
+  const fixture = await started()
+  const stream = fixture.getStream()!
+  stream.push({ type: 'snapshot', sequence: 1, screen: 'READY', info: terminalInfo(), writable: true })
+  await waitForScreen(fixture, 'READY')
+  for (const reply of replies) fixture.stdin.emitData(reply)
+  await vi.waitFor(() => {
+    assert.equal(stream.sent.length, replies.length)
+  })
+  const writes = stream.sent.filter((item): item is Extract<TerminalInput, { type: 'write' }> => item.type === 'write')
+  assert.equal(writes.length, replies.length)
+  for (const write of writes) assert.equal(write.typed, undefined, 'protocol replies must not claim user takeover')
+  assert.deepEqual(writes.map(write => write.sequence), replies.map((_, index) => index + 1))
+
+  fixture.stdin.emitData('x')
+  await vi.waitFor(() => {
+    assert.equal(stream.sent.length, replies.length + 1)
+  })
+  const key = stream.sent.at(-1) as Extract<TerminalInput, { type: 'write' }>
+  assert.equal(key.data, 'x')
+  assert.equal(key.typed, true, 'real keyboard input marks the takeover write as typed')
+  fixture.stdin.emitData('\x1d')
+  assert.equal((await fixture.result).reason, 'detached')
+})
+
+test('inputWindow queues input until an acknowledgement releases it', async () => {
+  const overhead = 10
+  const first = { type: 'write' as const, sequence: 1, data: 'a', typed: true as const }
+  const second = { type: 'write' as const, sequence: 2, data: 'b', typed: true as const }
+  const frameBytes = (command: unknown): number => Buffer.byteLength(JSON.stringify(command), 'utf8') + overhead
+  const maxBytes = frameBytes(first) + 5
+  const fixture = await started({ env: { maxInputBytes: 4096, maxBufferedBytes: 8192 } })
+  const stream = fixture.getStream()!
+  const info = terminalInfo()
+  stream.push({
+    type: 'snapshot',
+    sequence: 1,
+    screen: 'READY',
+    info,
+    writable: true,
+    inputWindow: { maxBytes, frameOverheadBytes: overhead },
+  })
+  await waitForScreen(fixture, 'READY')
+
+  fixture.stdin.emitData('a')
+  fixture.stdin.emitData('b')
+  assert.equal(stream.sent.length, 1, 'the second frame waits for window capacity')
+  assert.deepEqual(stream.sent[0], first)
+
+  stream.push({ type: 'ack', sequence: 1 })
+  stream.push({ type: 'output', sequence: 2, data: 'ACK-MARKER' })
+  await vi.waitFor(() => {
+    assert.ok(fixture.stdout.text().includes('ACK-MARKER'))
+  })
+  assert.equal(stream.sent.length, 2, 'the acknowledgement releases the queued frame')
+  assert.deepEqual(stream.sent[1], second)
+
+  stream.push({ type: 'ack', sequence: 2, refusal: 'read-only' })
+  stream.push({ type: 'output', sequence: 3, data: 'REFUSAL-MARKER' })
+  await vi.waitFor(() => {
+    assert.ok(fixture.stdout.text().includes('REFUSAL-MARKER'))
+  })
+  fixture.stdin.emitData('c')
+  assert.equal(stream.sent.length, 2, 'a refused acknowledgement keeps the stream read-only')
+  stream.push({ type: 'state', info: { ...info, state: 'exited', exitCode: 0 }, writable: false })
+  stream.finish()
+  assert.equal((await fixture.result).reason, 'exited')
+})
+
+test('an input overflow aborts the attach as input-overflow and restores the terminal', async () => {
+  const fixture = await started({ env: { maxInputBytes: 2 } })
+  const stream = fixture.getStream()!
+  stream.push({ type: 'snapshot', sequence: 1, screen: 'READY', info: terminalInfo(), writable: true })
+  await waitForScreen(fixture, 'READY')
+  fixture.stdin.emitData('abc')
+  const result = await fixture.result
+  assert.equal(result.reason, 'input-overflow')
+  assert.equal(stream.sent.filter(item => item.type === 'write').length, 0)
+  assert.equal(fixture.stdin.rawMode, false)
+  assert.equal(fixture.stdin.listenerCount(), 0)
+  assert.equal(fixture.stdout.listenerCount(), 0)
+  assert.ok(fixture.stdout.text().includes('\x1b[?25h\x1b[0m\x1b[?1049l'))
+})
+
+test('remote exit restores the terminal unconditionally', async () => {
+  const fixture = await started()
+  const stream = fixture.getStream()!
+  const info = terminalInfo()
+  stream.push({ type: 'snapshot', sequence: 1, screen: 'READY', info, writable: true })
+  await waitForScreen(fixture, 'READY')
+  assert.equal(fixture.stdin.rawMode, true)
+  stream.push({ type: 'state', info: { ...info, state: 'exited', exitCode: 7 }, writable: false })
+  stream.finish()
+  const result = await fixture.result
+  assert.equal(result.reason, 'exited')
+  assert.equal(result.reason === 'exited' ? result.info?.exitCode : undefined, 7)
+  assert.equal(fixture.stdin.rawMode, false)
+  assert.equal(fixture.stdin.paused, 1)
+  assert.equal(fixture.stdin.listenerCount(), 0)
+  assert.equal(fixture.stdout.listenerCount(), 0)
+  assert.ok(fixture.stdout.text().includes('\x1b[?25h\x1b[0m\x1b[?1049l'))
+})
+
+test('a carrier failure restores the terminal unconditionally', async () => {
+  const fixture = await started()
+  const stream = fixture.getStream()!
+  stream.push({ type: 'snapshot', sequence: 1, screen: 'READY', info: terminalInfo(), writable: true })
+  await waitForScreen(fixture, 'READY')
+  stream.fail(new Error('carrier lost'))
+  const result = await fixture.result
+  assert.equal(result.reason, 'carrier-lost')
+  assert.match(result.reason === 'carrier-lost' ? result.error ?? '' : '', /carrier lost/u)
+  assert.equal(fixture.stdin.rawMode, false)
+  assert.equal(fixture.stdin.listenerCount(), 0)
+  assert.equal(fixture.stdout.listenerCount(), 0)
+  assert.ok(fixture.stdout.text().includes('\x1b[?25h\x1b[0m\x1b[?1049l'))
+})
+
+test('non-TTY streams are refused before any escape sequence or raw-mode change', async () => {
+  const fixture = createFixture({ stdinTTY: false })
+  const result: TerminalAttachResult = await fixture.result
+  assert.deepEqual(result, { reason: 'not-tty' })
+  assert.equal(fixture.stdout.writes.length, 0)
+  assert.deepEqual(fixture.stdin.setRawCalls, [])
+  assert.equal(fixture.attachCalls(), 0)
+  assert.equal(fixture.stdin.resumed, 0)
+
+  const outFixture = createFixture({ stdoutTTY: false })
+  assert.deepEqual(await outFixture.result, { reason: 'not-tty' })
+  assert.equal(outFixture.stdout.writes.length, 0)
+  assert.equal(outFixture.attachCalls(), 0)
+})

@@ -60,10 +60,12 @@ export const PI_TUI_WEB_ACCESS_ROWS: ReadonlyArray<{
     name: '@deepseek-ai/dsh-host-open-in-app',
     config: { probeTimeoutMs: 10000, iconTimeoutMs: 10000, launchWatchMs: 1000 },
   },
-  // The shared Host MCP manager is deliberately ABSENT: it is a Host-owned row
-  // in the bundle's `cordis.patch.yml` (Direct and Host-only both mount it,
-  // the daemon supervisor does not), so the Web toggle neither owns it nor
-  // unloads it. The Browser settings surface reads the SAME `mcpManager`.
+  // The shared Host MCP manager and terminal controller are deliberately
+  // ABSENT: they are Host-owned rows in the bundle's `cordis.patch.yml`
+  // (Direct and Host-only both mount them, the daemon supervisor does not), so
+  // the Web toggle neither owns them nor unloads them. The Browser settings
+  // surface reads the SAME `mcpManager`; `/terminals` reads the SAME
+  // `terminalController`.
   // Browser file actions (download / clipboard) for the Session's own files.
   { id: 'ui-file-actions', name: '@deepseek-ai/dsh-client-ui-file-actions' },
   { id: 'ui-context-menu', name: '@deepseek-ai/dsh-client-ui-context-menu' },
@@ -162,5 +164,4 @@ export const PI_TUI_WEB_ACCESS_ROWS: ReadonlyArray<{
   { id: 'ui-plan', name: '@deepseek-ai/dsh-client-ui-plan' },
   { id: 'ui-user-questions', name: '@deepseek-ai/dsh-client-ui-user-questions' },
   { id: 'ui-trajectory', name: '@deepseek-ai/dsh-client-ui-trajectory' },
-  { id: 'terminal-controller', name: '@deepseek-ai/dsh-api-terminal-controller' },
 ]

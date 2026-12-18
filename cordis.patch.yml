@@ -109,6 +109,17 @@
       inject: [credentials]
       disabled: !!js "ctx.get('tuiDaemonStartup') !== undefined"
 
+    # The ONE shared Host terminal controller: the official
+    # `@deepseek-ai/dsh-api-terminal-controller` service (`ctx.terminalController`)
+    # owns the Session-scoped terminal roster, processes, input flow control and
+    # the generated `terminal` Remote namespace. Declared ONCE here — not as a
+    # Web row — so Direct and the Host-only Split Host keep the SAME instance
+    # with the Web frontend off and across `/web` on/off. The daemon supervisor
+    # PID owns no Host business state, so the row is disabled only there.
+    - id: terminal-controller
+      name: '@deepseek-ai/dsh-api-terminal-controller'
+      disabled: !!js "ctx.get('tuiDaemonStartup') !== undefined"
+
     # Official Action Cards Host services: the Session projection, safe user
     # actions, and the official-plugin recommendation kind that registers
     # `enable_official_plugin`. Both rows keep their package-owned injection
