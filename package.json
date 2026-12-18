@@ -383,7 +383,6 @@
     "smoke:pi2dsh": "node scripts/pi2dsh-compat-smoke.mjs",
     "smoke:official-presets": "node scripts/official-presets-smoke.mjs",
     "smoke:remote-session-read": "node --import tsx/esm scripts/dsh-remote-session-read-smoke.mjs",
-    "smoke:boundary": "node scripts/dsh-runtime-boundary-smoke.mjs",
     "smoke:fresh-profile": "node scripts/fresh-profile-install-smoke.mjs",
     "dsh:source:pack": "node scripts/dsh-source-pack.mjs",
     "compat:dsh:source": "node scripts/dsh-source-verify.mjs",

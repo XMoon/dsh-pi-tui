@@ -81,15 +81,8 @@ test('every CI job that installs npm dependencies pins the public registry', () 
   }
   assert.ok(inlineInstalls.length > 0, 'the actual inline installs must be inspected')
 
-  // Every inline install except the runtime-boundary workspace install uses
-  // the isolated npmrc, and every one of those sets all four variables.
+  // Every inline install uses the isolated npmrc and sets all four variables.
   for (const { job, run } of inlineInstalls) {
-    if (job === 'runtime-boundary') {
-      // Documented: this job installs the WORKSPACE for a `semver` import and
-      // drives the harness in a separate isolated directory.
-      assert.doesNotMatch(run, /dsh-npmrc/u)
-      continue
-    }
     assert.match(run, /printf 'registry=https:\/\/registry\.npmjs\.org\/\\n' > "\$RUNNER_TEMP\/dsh-npmrc"/u, job)
     assert.match(run, /NPM_CONFIG_REGISTRY=https:\/\/registry\.npmjs\.org\//u, job)
     assert.match(run, /npm_config_registry=https:\/\/registry\.npmjs\.org\//u, job)
