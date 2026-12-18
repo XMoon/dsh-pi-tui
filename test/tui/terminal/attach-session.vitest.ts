@@ -521,6 +521,75 @@ test('redraws stay outside unfinished escape, OSC and control-string sequences',
   assert.equal((await fixture.result).reason, 'detached')
 })
 
+test('control strings abort on CAN, SUB or a new escape without stranding the bar', async () => {
+  const fixture = await started()
+  const stream = fixture.getStream()!
+  const info = terminalInfo()
+  stream.push({ type: 'snapshot', sequence: 1, screen: 'READY', info, writable: true })
+  await waitForScreen(fixture, 'READY')
+  let bars = 2
+  let outputSequence = 2
+
+  for (const [bytes, title] of [
+    ['X\x1b]0;x\x18', 'Osc CAN'],
+    ['Y\x1b]0;y\x1a', 'Osc SUB'],
+    ['D\x1bPq#0\x18', 'Dcs CAN'],
+    ['E\x1bPfoo\x1a', 'Dcs SUB'],
+    ['A\x1b_Gdata\x18', 'Apc CAN'],
+    ['F\x1b_bar\x1a', 'Apc SUB'],
+  ] as const) {
+    stream.push({ type: 'output', sequence: outputSequence++, data: bytes })
+    await vi.waitFor(() => {
+      assert.ok(fixture.stdout.text().endsWith(bytes))
+    })
+    assert.equal(statusBars(fixture).length, bars)
+    stream.push({ type: 'state', info: { ...info, title }, writable: true })
+    await vi.waitFor(() => {
+      assert.equal(statusBars(fixture).length, bars + 1)
+    })
+    assert.ok(statusBars(fixture).at(-1)!.includes(`DSH Terminal · ${title} · running`))
+    assert.ok(fixture.stdout.text().includes(`${bytes}\x1b7`))
+    bars += 1
+  }
+
+  for (const payload of ['O\x1b]0;x', 'D\x1bPq', 'A\x1b_Gdata'] as const) {
+    const first = `${payload}\x1b[`
+    stream.push({ type: 'output', sequence: outputSequence++, data: first })
+    await vi.waitFor(() => {
+      assert.ok(fixture.stdout.text().endsWith(first))
+    })
+    assert.equal(statusBars(fixture).length, bars)
+    stream.push({ type: 'output', sequence: outputSequence++, data: '2JZ' })
+    await vi.waitFor(() => {
+      assert.ok(fixture.stdout.text().includes(`${first}2JZ`))
+    })
+    await vi.waitFor(() => {
+      assert.equal(statusBars(fixture).length, bars + 1)
+    })
+    assert.ok(fixture.stdout.text().includes(`${first}2JZ\x1b7`))
+    bars += 1
+  }
+
+  stream.push({ type: 'output', sequence: outputSequence++, data: 'H\x1bPqopen' })
+  await vi.waitFor(() => {
+    assert.ok(fixture.stdout.text().endsWith('H\x1bPqopen'))
+  })
+  assert.equal(statusBars(fixture).length, bars)
+  stream.push({ type: 'state', info: { ...info, title: 'Dcs pending' }, writable: true })
+  stream.push({ type: 'output', sequence: outputSequence++, data: '\x1b\\TAIL' })
+  await vi.waitFor(() => {
+    assert.ok(fixture.stdout.text().includes('H\x1bPqopen\x1b\\TAIL'))
+  })
+  await vi.waitFor(() => {
+    assert.equal(statusBars(fixture).length, bars + 1)
+  })
+  assert.ok(fixture.stdout.text().includes('H\x1bPqopen\x1b\\TAIL\x1b7'))
+  assert.ok(statusBars(fixture).at(-1)!.includes('DSH Terminal · Dcs pending · running'))
+
+  fixture.stdin.emitData('\x1d')
+  assert.equal((await fixture.result).reason, 'detached')
+})
+
 test('snapshot renders, output passes through and a clamped resize is sent for a size mismatch', async () => {
   const fixture = await started({ columns: 200, rows: 60, env: { maxCols: 120, maxRows: 40 } })
   const stream = fixture.getStream()!

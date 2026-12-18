@@ -426,20 +426,28 @@ export async function runTerminalAttach(options: TerminalAttachOptions): Promise
           csiInvalid = false
           continue
         case 'osc':
-          if (ch === '\x07' || ch === '\x9c') outputScanMode = 'ground'
+          if (ch === '\x07' || ch === '\x9c' || ch === '\x18' || ch === '\x1a') outputScanMode = 'ground'
           else if (ch === '\x1b') outputScanMode = 'osc-escape'
           continue
         case 'osc-escape':
-          if (ch === '\\' || ch === '\x07' || ch === '\x9c') outputScanMode = 'ground'
-          else if (ch !== '\x1b') outputScanMode = 'osc'
+          if (ch === '\\' || ch === '\x07' || ch === '\x9c' || ch === '\x18' || ch === '\x1a') {
+            outputScanMode = 'ground'
+          } else {
+            outputScanMode = 'escape'
+            index -= 1
+          }
           continue
         case 'control-string':
-          if (ch === '\x9c') outputScanMode = 'ground'
+          if (ch === '\x9c' || ch === '\x18' || ch === '\x1a') outputScanMode = 'ground'
           else if (ch === '\x1b') outputScanMode = 'control-string-escape'
           continue
         case 'control-string-escape':
-          if (ch === '\\' || ch === '\x9c') outputScanMode = 'ground'
-          else if (ch !== '\x1b') outputScanMode = 'control-string'
+          if (ch === '\\' || ch === '\x9c' || ch === '\x18' || ch === '\x1a') {
+            outputScanMode = 'ground'
+          } else {
+            outputScanMode = 'escape'
+            index -= 1
+          }
           continue
       }
     }
