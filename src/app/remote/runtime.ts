@@ -30,7 +30,7 @@ import { RemoteHostShellCompletionPort } from '../../runtime/remote/host-shell-c
 import { RemoteWebAccessPort } from '../../runtime/remote/web-access-remote.ts'
 import { RemoteAcpAccessPort } from '../../runtime/remote/acp-access-remote.ts'
 import { mergeCause } from './dispose-cause.ts'
-import { createRemoteM3ASemantics, remoteM3ARuntimeSourceOf, type RemoteM3ARuntimeSource, type RemoteM3ASemantics } from './m3a-semantics.ts'
+import { createRemoteSemantics, remoteRuntimeSourceOf, type RemoteRuntimeSource, type RemoteSemantics } from './semantics.ts'
 import type { SplitClientInteractionDelivery } from '../../runtime/remote/interaction-remote.ts'
 import type { HostShellPathLiteralDialect } from '../../runtime/host-shell-completion-port.ts'
 import type { SessionAllocationClientPort } from '../../runtime/remote/session-allocation-port.ts'
@@ -41,7 +41,7 @@ import type { SessionAllocationClientPort } from '../../runtime/remote/session-a
  *  Client's Domain mount are the same structural source; the config-plane
  *  namespaces stay part of the ONE `remote` service, never a second object. */
 export function remoteConfigRuntimeSourceOf(
-  runtime: RemoteM3ARuntimeSource,
+  runtime: RemoteRuntimeSource,
   trustedHostOrigin?: string,
 ): RemoteConfigRuntimeSource {
   return {
@@ -78,7 +78,7 @@ export interface RemoteBackendRuntimeOptions {
   /** The ONE shared Client runtime source every adapter consumes: the M3-1
    *  Client runtime or the real split Client's mounted official Domains —
    *  never a second graph. */
-  readonly runtime: RemoteM3ARuntimeSource
+  readonly runtime: RemoteRuntimeSource
   /** The application-owned prompt serializer (the D2.2 writer dependency).
    * Absent selects the PRODUCTION serializer (M3-4 PR3): the PreparedPrompt
    * → official PromptContentPart mapping over the same Client sessions face.
@@ -103,7 +103,7 @@ export interface RemoteBackendRuntimeOptions {
 /** The complete experimental Remote `Backend` plus its disposal owner. */
 export interface RemoteBackendRuntime {
   readonly backend: Backend
-  readonly semantics: RemoteM3ASemantics
+  readonly semantics: RemoteSemantics
   /** Drop adapter-owned caches/subscriptions. Runs BEFORE the Client
    *  Context disposal (`RemoteClientRuntime.dispose()`). Idempotent. */
   dispose(): void
@@ -157,7 +157,7 @@ export async function createRemoteBackendRuntime(
       generation: options.runtime.connection.generation,
       archiveEligibility: options.archiveEligibility ?? (() => 'unknown'),
     })
-    const semantics = createRemoteM3ASemantics(remoteM3ARuntimeSourceOf(options.runtime), {
+    const semantics = createRemoteSemantics(remoteRuntimeSourceOf(options.runtime), {
       // The production serializer is the DEFAULT (M3-4 PR3): it consumes the
       // application PreparedPrompt and reads recalled durable images through
       // the official binding-scoped attachment read. An explicit injection

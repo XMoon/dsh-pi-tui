@@ -30,7 +30,7 @@ import { RemoteSubmissionPresentation } from '../../../src/app/remote/submission
 import { RemotePluginManagerPort } from '../../../src/runtime/remote/plugin-manager-remote.ts'
 import { RemoteJobObservationPort } from '../../../src/runtime/remote/job-observation-remote.ts'
 import { RemoteSkillCatalog } from '../../../src/runtime/remote/skill-remote.ts'
-import { createRemoteM3ASemantics, remoteM3ARuntimeSourceOf } from '../../../src/app/remote/m3a-semantics.ts'
+import { createRemoteSemantics, remoteRuntimeSourceOf } from '../../../src/app/remote/semantics.ts'
 import { RemoteHostFilePort } from '../../../src/runtime/remote/host-file-remote.ts'
 import { RemoteInteractionPort } from '../../../src/runtime/remote/interaction-remote.ts'
 import {
@@ -304,8 +304,8 @@ function officialM3ASemanticsAssembly(
     promptSerializer: import('../../../src/runtime/remote/session-writer-remote.ts').RemotePromptSerializer
     fileReceiptUploader: import('../../../src/runtime/remote/file-upload-remote.ts').RemoteFileReceiptUploader
   },
-): ReturnType<typeof createRemoteM3ASemantics> {
-  return createRemoteM3ASemantics(remoteM3ARuntimeSourceOf(runtime), options)
+): ReturnType<typeof createRemoteSemantics> {
+  return createRemoteSemantics(remoteRuntimeSourceOf(runtime), options)
 }
 
 /** The published turn-outline projection has the fields the picker maps. */

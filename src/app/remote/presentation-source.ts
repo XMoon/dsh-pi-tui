@@ -9,7 +9,7 @@
  * the selection/composition seam presents only neutral application
  * interfaces to the surface/status owners. Concretely this bundle carries:
  *
- * - `presentationReader` — the EXISTING `RemoteM3ASemantics.presentationReader`
+ * - `presentationReader` — the EXISTING `RemoteSemantics.presentationReader`
  *   (identity reuse; this module never constructs a second adapter);
  * - `submissionPresentation` — the official `SessionSnapshot.pendingSubmissions`
  *   source (the ONLY optimistic identity on the Remote path);
@@ -48,7 +48,7 @@ import {
 } from '../../runtime/remote/history-search-remote.ts'
 import { createRemoteCommandSource, type RemoteCommandSource } from './command-source.ts'
 import type { RemoteBackendRuntime } from './runtime.ts'
-import type { RemoteM3ARuntimeSource } from './m3a-semantics.ts'
+import type { RemoteRuntimeSource } from './semantics.ts'
 import type { ISessions } from '@deepseek-ai/dsh-api-session-controller/client'
 import type { IJobs } from '@deepseek-ai/dsh-api-job-controller/client'
 import type { ClientRemote } from '@deepseek-ai/dsh-api-gateway/client'
@@ -193,7 +193,7 @@ function detachedPlan(value: unknown): { readonly active: boolean; readonly pend
  * in-process Client runtime and the real split Client's mounted Domain object
  * satisfy it structurally — there is no proxy graph here.
  */
-export interface RemotePresentationClientSource extends RemoteM3ARuntimeSource {
+export interface RemotePresentationClientSource extends RemoteRuntimeSource {
   readonly sessions: ISessions
   readonly jobs: IJobs
   readonly remote: ClientRemote

@@ -16,7 +16,7 @@
  * subscriptions/caches → Client Context (`runtime.dispose()`), so
  * `dispose()` here must run BEFORE the runtime's own disposal.
  *
- * @module @xmoon76/dsh-pi-tui/app/remote/m3a-semantics
+ * @module @xmoon76/dsh-pi-tui/app/remote/semantics
  */
 
 import type { Catalog } from '../../runtime/catalog-port.ts'
@@ -107,7 +107,7 @@ import { RemoteHostCommandPort } from '../../runtime/remote/host-command-remote.
 import { RemotePresentationReader } from '../../runtime/remote/presentation-read-remote.ts'
 
 /** The M3-3A-closed semantic bundle (NOT a complete `Backend`). */
-export interface RemoteM3ASemantics {
+export interface RemoteSemantics {
   readonly sessionReader: SessionReader
   readonly pendingInputReader: PendingInputReader
   readonly sessionWriter: SessionWriter
@@ -153,7 +153,7 @@ export interface RemoteM3ASemantics {
  * serializer (the D2.2 submission-path dependency the writer consumes) and the
  * optional composition-owned pre-dispatch dispatch admission (closed
  * synchronously at the surface-stop boundary). */
-export interface RemoteM3ASemanticsOptions {
+export interface RemoteSemanticsOptions {
   readonly promptSerializer: RemotePromptSerializer
   /** The ONE composition-owned receipt uploader the Host command port reuses
    *  for its official staged file receipts (never a second transport). */
@@ -198,7 +198,7 @@ const UNAVAILABLE_ALLOCATION: SessionAllocationClientPort = {
 /** The ONE shared Client sessions service: the intersection of every
  * adapter's structural sessions face (each is a subset of the official
  * `ISessions`, so the real runtime satisfies the whole intersection). */
-export type RemoteM3ASessionsSource = RemoteSessionsReadSource
+export type RemoteSessionsSource = RemoteSessionsReadSource
   & RemotePendingSessionsSource
   & RemoteWriteSessionsSource
   & RemoteLifecycleSessions
@@ -212,9 +212,9 @@ export type RemoteM3ASessionsSource = RemoteSessionsReadSource
 /** The NARROW one-source runtime face the assembly consumes — exactly what
  * the official Client runtime provides (the official-contract gate proves
  * that assignability; tests construct small structural stand-ins). */
-export interface RemoteM3ARuntimeSource {
+export interface RemoteRuntimeSource {
   /** The ONE shared Client sessions service. */
-  readonly sessions: RemoteM3ASessionsSource
+  readonly sessions: RemoteSessionsSource
   /** The ONE shared generated Remote namespaces the M3-3A adapters map. */
   readonly remote: {
     readonly session: RemoteModelRemotes & RemoteSessionFactsRemotes['session']
@@ -329,14 +329,14 @@ export interface RemoteM3ARuntimeSource {
  */
 /** Compile-time proof that the real M3-1 runtime satisfies the narrow
  *  one-source face (never called; referenced by the official-contract gate). */
-export function remoteM3ARuntimeSourceOf(runtime: RemoteM3ARuntimeSource): RemoteM3ARuntimeSource {
+export function remoteRuntimeSourceOf(runtime: RemoteRuntimeSource): RemoteRuntimeSource {
   return runtime
 }
 
-export function createRemoteM3ASemantics(
-  runtime: RemoteM3ARuntimeSource,
-  options: RemoteM3ASemanticsOptions,
-): RemoteM3ASemantics {
+export function createRemoteSemantics(
+  runtime: RemoteRuntimeSource,
+  options: RemoteSemanticsOptions,
+): RemoteSemantics {
   const sessions = runtime.sessions
   const remote = runtime.remote
   const generation = runtime.connection.generation

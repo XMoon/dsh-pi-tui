@@ -10,7 +10,7 @@
  * the only authority for installed/enabled truth.
  *
  * Composed by the application Remote runtime
- * (`src/app/remote/m3a-semantics.ts`) and served through
+ * (`src/app/remote/semantics.ts`) and served through
  * `Backend.pluginManager` to the one existing Plugin Manager surface. Daemon
  * is the sole public interactive backend.
  *
