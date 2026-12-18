@@ -146,7 +146,7 @@ env -u DSH_TEST_INSTALL_CACHE_ROOT \
 env -u SPLIT_VITEST_PNPM_CACHE_ROOT \
   SPLIT_VITEST_TMP_BASE=/absolute/private/run-root \
   SPLIT_VITEST_CANDIDATE_TGZ=/absolute/immutable/candidate.tgz \
-  mise exec -- pnpm test:split:process
+  mise exec -- pnpm test:split:process:core   # core process E2E; use `pnpm test:split:process` for Release business suite
 ```
 
 Supervisor signal probe ([split-supervisor-signal-probe.mjs](../../test/support/split-supervisor-signal-probe.mjs)):

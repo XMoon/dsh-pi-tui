@@ -1,16 +1,21 @@
 import assert from 'node:assert/strict'
-import { spawn, spawnSync } from 'node:child_process'
+import { spawn } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import { createRequire } from 'node:module'
-import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
-import { dirname, join } from 'node:path'
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs'
+import { join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { pathToFileURL } from 'node:url'
-
 import sharp from 'sharp'
 import { expect, test } from 'vitest'
-import compatMatrix from '../../../../src/dsh-compat-matrix.json' with { type: 'json' }
-
 import {
   createSplitProcessScene,
   type SplitProcessClient,
@@ -23,38 +28,13 @@ import { AcpRawPeer } from '../../../support/split-acp-client.ts'
 import { readKernelProcess, sameKernelProcess, type KernelProcessIdentity } from '../../../../src/runtime/native-process/identity.ts'
 import type {
   NativeAttachOptions,
-  NativeCancellableReadResult,
   NativeClient,
-  NativeClientStatus,
   NativeCommandAttachment,
-  NativeCreateResult,
-  NativeHostIdentity,
-  NativeFileBytes,
   NativeImageAttachmentRef,
-  NativeJob,
-  NativeJobChunk,
-  NativeJobFollowFrame,
-  NativeModelSelection,
-  NativeOpenResult,
-  NativePermissionSelection,
-  NativePlanProjection,
   NativePromptResult,
-  NativePromptResolution,
-  NativePromptResolutionResult,
   NativeSession,
-  NativeSessionChange,
-  NativeSessionConfiguration,
-  NativeSessionEvent,
-  NativeSessionInfo,
-  NativeSessionPolicyRead,
-  NativeSessionState,
-  NativeSessionSummary,
-  NativeSessionView,
-  NativeSessionWaitResult,
   NativeScopedMcpServer,
-  NativeSubagentModelSettings,
   NativeSubagentSnapshot,
-  NativeWorkspaceRoster,
 } from '../../../../src/app/remote-process/native-client.ts'
 
 const fixtureHelpers = await import(
@@ -83,28 +63,6 @@ const PNG_1X1_BYTES = Buffer.from(
   'base64',
 )
 
-function countFiles(root: string): number {
-  return existsSync(root)
-    ? readdirSync(root, { recursive: true, withFileTypes: true }).filter(entry => entry.isFile()).length
-    : 0
-}
-
-function hasEstablishedSocket(port: number): boolean {
-  const result = spawnSync('lsof', ['-a', '-p', String(process.pid), '-iTCP', '-sTCP:ESTABLISHED', '-nP', '-F', 'n'], { encoding: 'utf8' })
-  // lsof exits 1 when nothing matches; a missing/failed probe is not an
-  // absence, so it must never satisfy a release negative control.
-  if (result.error !== undefined) throw new Error(`lsof probe failed: ${result.error.message}`)
-  if (result.status !== 0 && result.status !== 1) {
-    throw new Error(`lsof probe exited ${String(result.status)}: ${result.stderr.trim()}`)
-  }
-  const remotePort = new RegExp(`:${String(port)}$`, 'u')
-  return result.status === 0 && result.stdout.split('\n').some(line => {
-    if (!line.startsWith('n')) return false
-    const remote = line.slice(1).split('->')[1]
-    return remote !== undefined && remotePort.test(remote)
-  })
-}
-
 function textOf(content: unknown): string {
   if (typeof content === 'string') return content
   if (!Array.isArray(content)) return ''
@@ -114,10 +72,6 @@ function textOf(content: unknown): string {
 
 function eventText(event: SessionEvent | undefined): string {
   return textOf(event?.data?.message?.content) || textOf(event?.data?.content)
-}
-
-function isUser(event: SessionEvent | undefined, text: string): boolean {
-  return event?.type === 'user/message' && eventText(event) === text
 }
 
 /** Local structural helper union for generic result assertions; not a product export. */
@@ -164,12 +118,6 @@ function accepted(result: NativePromptResult, label: string): { readonly request
   return { requestId: result.requestId }
 }
 
-function resolved(result: NativePromptResolutionResult, label: string): NativePromptResolution {
-  expect(result.kind, `${label}: ${resultSummary(result)}`).toBe('accepted')
-  assert(result.kind === 'accepted')
-  return result.value
-}
-
 function methodOf(init: RequestInit | undefined): string | undefined {
   if (typeof init?.body !== 'string') return undefined
   try { return (JSON.parse(init.body) as { method?: unknown }).method as string | undefined } catch { return undefined }
@@ -191,14 +139,6 @@ function requestIdOfPayload(value: unknown): string | undefined {
     if (requestId !== undefined) return requestId
   }
   return undefined
-}
-
-async function rewriteRemoteResponse(response: Response, rewrite: (payload: any) => void): Promise<Response> {
-  const payload = await response.json()
-  rewrite(payload)
-  const headers = new Headers(response.headers)
-  headers.delete('content-length')
-  return new Response(JSON.stringify(payload), { status: response.status, headers })
 }
 
 function asError(error: unknown): Error {
@@ -332,56 +272,6 @@ async function waitForPromptTerminal(
     stepStarts: final.filter(event => event.type === 'step/start' && event.data?.turn === turn).map(seqOf),
     stepEnds: final.filter(event => event.type === 'step/end' && event.data?.turn === turn).map(seqOf),
   }
-}
-
-function watchSession(session: NativeSession): {
-  readonly latest: () => NativeSessionView | undefined
-  readonly events: () => readonly NativeSessionEvent[]
-  readonly changes: () => readonly NativeSessionChange[]
-  readonly transientCount: () => number
-  readonly failure: () => unknown
-  readonly release: () => void
-} {
-  let latest: NativeSessionView | undefined
-  let failure: unknown
-  let transients = 0
-  const bySeq = new Map<number, NativeSessionEvent>()
-  const changes: NativeSessionChange[] = []
-  const off = session.subscribe(result => {
-    if (result.kind !== 'ok') {
-      failure ??= result
-      return
-    }
-    latest = result.value
-    changes.push(result.value.window.change)
-    for (const entry of result.value.window.entries) {
-      if (entry.type === 'transient') transients += 1
-      else bySeq.set(entry.event.seq, entry.event)
-    }
-  })
-  return {
-    latest: () => latest,
-    events: () => [...bySeq.values()],
-    changes: () => changes,
-    transientCount: () => transients,
-    failure: () => failure,
-    release: off,
-  }
-}
-
-function promptStepNumber(scene: SplitProcessScene, sessionId: string, requestId: string): number {
-  const events = scene.sessionEvents(sessionId) ?? []
-  const user = events.find(event => event.type === 'user/message' && event.data?.source?.rpcId === requestId)
-  const userSeq = user?.seq
-  assert(typeof userSeq === 'number')
-  const prior = events.filter(event => typeof event.seq === 'number' && event.seq < userSeq)
-  const turn = prior.findLast(event => event.type === 'turn/start')
-  const turnSeq = turn?.seq
-  assert(typeof turnSeq === 'number')
-  const step = prior.findLast(event => event.type === 'step/start' && typeof event.seq === 'number' && event.seq > turnSeq
-    && event.data?.turn === turn?.data?.turn)
-  assert(typeof step?.data?.step === 'number')
-  return step.data.step
 }
 
 async function createSession(
@@ -641,360 +531,7 @@ async function installNativeMuxControl(
   }
 }
 
-function statusIdentity(status: NativeClientStatus): NativeHostIdentity {
-  expect(status.transport).toBe('connected')
-  expect(status.sessionAccess).toBe('current')
-  const serialized = JSON.stringify(status)
-  for (const forbidden of ['hostHome', 'profileDir', 'dshHome', 'origin', 'cookie', 'launch.json']) {
-    expect(serialized).not.toContain(forbidden)
-  }
-  return status.identity
-}
-
 let attachNativeClient: (options: NativeAttachOptions) => Promise<NativeClient>
-
-test('qualifies the installed Native Client attachment and realm lifecycle', { timeout: 600_000 }, async () => {
-  const scene = await createSplitProcessScene()
-  const previousEnv = {
-    HOME: process.env.HOME,
-    DSH_HOME: process.env.DSH_HOME,
-    SPLIT_PROCESS_DSH_ANCHOR: process.env.SPLIT_PROCESS_DSH_ANCHOR,
-  }
-  let primary: unknown
-  try {
-    process.env.HOME = scene.installation.base.env.HOME
-    process.env.DSH_HOME = scene.installation.dshHome
-    process.env.SPLIT_PROCESS_DSH_ANCHOR = scene.installation.anchor
-    const nativeEntry = join(scene.installation.profileDir, 'node_modules', '@xmoon76', 'dsh-pi-tui', 'dist', 'native-client.mjs')
-    expect(existsSync(nativeEntry), `installed Native entry is absent: ${nativeEntry}`).toBe(true)
-    ;({ attachNativeClient } = await import(pathToFileURL(nativeEntry).href) as {
-      attachNativeClient: (options: NativeAttachOptions) => Promise<NativeClient>
-    });
-
-    // Pre-auth negatives run before any Host exists or authentication is attempted.
-    {
-      const base = { dshAnchor: scene.installation.anchor, profile: 'pi-tui', expectedScopeId: scene.scope.scopeId }
-      await expect(attachNativeClient(base)).rejects.toMatchObject({ code: 'NATIVE_CLIENT_HOST_UNAVAILABLE' })
-      await expect(attachNativeClient({ ...base, expectedScopeId: 'foreign-scope' })).rejects.toMatchObject({ code: 'NATIVE_CLIENT_SCOPE_MISMATCH' })
-      const preCancelled = new AbortController()
-      preCancelled.abort(new Error('pre-cancel'))
-      await expect(attachNativeClient({ ...base, signal: preCancelled.signal })).rejects.toThrow('pre-cancel')
-      const fakeAnchorDir = join(scene.workDir, 'foreign-dsh-anchor')
-      mkdirSync(fakeAnchorDir, { recursive: true, mode: 0o700 })
-      writeFileSync(join(fakeAnchorDir, 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh', version: '0.2.2-rc.5' }), { mode: 0o600 })
-      await expect(attachNativeClient({ ...base, dshAnchor: join(fakeAnchorDir, 'package.json') }))
-        .rejects.toMatchObject({ code: 'NATIVE_CLIENT_UNSUPPORTED_DSH' })
-    }
-
-    // One real Host carries the stale-registry, authentication, realm,
-    // explicit close, same-realm reattach and generation rollover lifecycle;
-    // it creates no Session.
-    const host = await scene.startHost({ scenario: 'foreground-tool', holdTool: true })
-    try {
-    // A standalone consumer has no DSH launcher argv or private Split anchor.
-    // Reuse this real Host; the subsequent parent attach also proves it survived.
-    const externalEnv = { ...process.env }
-    delete externalEnv.SPLIT_PROCESS_DSH_ANCHOR
-    const external = spawnSync(process.execPath, ['--input-type=module', '--eval', `
-      import assert from 'node:assert/strict'
-      import { attachNativeClient } from ${JSON.stringify(pathToFileURL(nativeEntry).href)}
-      const client = await attachNativeClient({
-        dshAnchor: ${JSON.stringify(scene.installation.anchor)},
-        profile: 'pi-tui',
-        expectedScopeId: ${JSON.stringify(scene.scope.scopeId)},
-        expectedInstanceId: ${JSON.stringify(host.ready.localHost.instanceId)},
-      })
-      try {
-        const status = client.status()
-        assert.equal(status.kind, 'ok')
-        assert.equal(status.value.transport, 'connected')
-        assert.equal(status.value.identity.hostPid, ${JSON.stringify(host.ready.localHost.hostPid)})
-        assert.equal(status.value.identity.instanceId, ${JSON.stringify(host.ready.localHost.instanceId)})
-        assert.equal((await client.listSessions()).kind, 'ok')
-        assert.equal(process.env.SPLIT_PROCESS_DSH_ANCHOR, undefined)
-      } finally {
-        await client.close()
-      }
-    `], { cwd: scene.workDir, env: externalEnv, encoding: 'utf8', timeout: 60_000 })
-    expect(external.error, external.stderr).toBeUndefined()
-    expect({ code: external.status, signal: external.signal }, external.stderr).toEqual({ code: 0, signal: null })
-    {
-      const origin = defined(host.ready.localHost.origin, 'Native attachment Host origin')
-      const hostPort = Number(new URL(origin).port)
-      let first: NativeClient | undefined
-      let fresh: NativeClient | undefined
-      try {
-        const recordPath = join(scene.scopeDir, 'instance.json')
-        const originalRecord = readFileSync(recordPath, 'utf8')
-        try {
-          const stale = JSON.parse(originalRecord)
-          stale.hostPid = process.pid
-          if (stale.hostKernelIdentity !== undefined) stale.hostKernelIdentity.pid = process.pid
-          writeFileSync(recordPath, JSON.stringify(stale), { mode: 0o600 })
-          await expect(attachNativeClient({
-            dshAnchor: scene.installation.anchor,
-            profile: 'pi-tui',
-            expectedScopeId: scene.scope.scopeId,
-          })).rejects.toMatchObject({ code: 'NATIVE_CLIENT_HOST_STALE' })
-        } finally {
-          writeFileSync(recordPath, originalRecord, { mode: 0o600 })
-        }
-        const launchPath = join(scene.scopeDir, 'launch.json')
-        const originalLaunch = readFileSync(launchPath, 'utf8')
-        try {
-          const invalidAuth = JSON.parse(originalLaunch)
-          invalidAuth.connectUrl = 'http://127.0.0.1:1/connect'
-          writeFileSync(launchPath, JSON.stringify(invalidAuth), { mode: 0o600 })
-          await expect(attachNativeClient({
-            dshAnchor: scene.installation.anchor,
-            profile: 'pi-tui',
-            expectedScopeId: scene.scope.scopeId,
-          })).rejects.toThrow()
-        } finally {
-          writeFileSync(launchPath, originalLaunch, { mode: 0o600 })
-        }
-        const damagedLink = join(dirname(nativeEntry), 'ds01r-unused-dangling.mjs')
-        symlinkSync(join(scene.installation.dshHome, 'ds01r-missing-payload.mjs'), damagedLink)
-        try {
-          first = await attach(scene, host)
-        } finally {
-          unlinkSync(damagedLink)
-        }
-        const initial = ok(first.status(), 'initial status')
-        const identity = statusIdentity(initial)
-        expect(initial.sessionAccess).toBe('current')
-        expect(initial.pendingInteractions).toBe(0)
-        expect(identity.scopeId).toBe(scene.scope.scopeId)
-        expect(identity.instanceId).toBe(host.ready.localHost.instanceId)
-        expect(identity.hostPid).toBe(host.ready.localHost.hostPid)
-        expect(identity.buildId).toBe(host.ready.localHost.buildId)
-        expect(identity.dshVersion).toBe(compatMatrix.current.upgradeDsh)
-        expect(identity.protocol).toBe('dsh-pi-tui/local/3')
-        if (process.platform === 'darwin') {
-          expect(identity.kernel).toEqual({ ...host.ready.localHost.hostKernelIdentity, platform: 'darwin' })
-        } else {
-          expect(identity.kernel).toEqual({ platform: 'linux', hostStarttime: host.ready.localHost.hostStarttime })
-        }
-        const statuses: NativeResultLike<NativeClientStatus>[] = []
-        const offStatus = first.subscribeStatus(result => { statuses.push(result) })
-        expect(statuses.length).toBeGreaterThan(0)
-        expect(statuses.at(-1)).toMatchObject({ kind: 'ok', value: { sessionAccess: 'current' } })
-        offStatus()
-        await expect(attach(scene, host)).rejects.toMatchObject({ code: 'NATIVE_CLIENT_REALM_BUSY' })
-        const duplicateEntry = await import(`${pathToFileURL(nativeEntry).href}?native-realm-copy`) as {
-          attachNativeClient: (options: NativeAttachOptions) => Promise<NativeClient>
-        }
-        await expect(duplicateEntry.attachNativeClient({
-          dshAnchor: scene.installation.anchor,
-          profile: 'pi-tui',
-          expectedScopeId: scene.scope.scopeId,
-          expectedInstanceId: host.ready.localHost.instanceId,
-        })).rejects.toMatchObject({ code: 'NATIVE_CLIENT_REALM_BUSY' })
-        const hostStatus = await scene.hostStatus(host)
-        expect(hostStatus.localHost.instanceId).toBe(identity.instanceId)
-
-        // The real physical socket is the lifecycle witness: it must exist
-        // before the explicit close and be gone after the close settled.
-        await waitFor('Native socket established', () => hasEstablishedSocket(hostPort), value => value, 30_000)
-        const closingClient = first
-        const beforeClose = ok(closingClient.status(), 'status before close')
-        expect(beforeClose.sessionAccess).toBe('current')
-        let closeFromStatus: Promise<void> | undefined
-        let reentrantArmed = false
-        const offCloseReentry = closingClient.subscribeStatus(() => {
-          if (reentrantArmed) closeFromStatus ??= closingClient.close()
-        })
-        reentrantArmed = true
-        const firstClose = closingClient.close()
-        expect(closeFromStatus).toBe(firstClose)
-        expect(closingClient.close()).toBe(firstClose)
-        offCloseReentry()
-        await firstClose
-        const terminalStatus = ok(closingClient.status(), 'terminal status after close')
-        expect(terminalStatus.transport).toBe('closed')
-        expect(terminalStatus.sessionAccess).toBe('closed')
-        expect(terminalStatus.pendingInteractions).toBe(0)
-        expect(terminalStatus.generationId).toBeUndefined()
-        const lateStatus: NativeResultLike<NativeClientStatus>[] = []
-        const offLate = closingClient.subscribeStatus(result => { lateStatus.push(result) })
-        expect(lateStatus).toEqual([{ kind: 'ok', value: terminalStatus }])
-        offLate()
-        await waitFor('Native socket released after close', () => !hasEstablishedSocket(hostPort), value => value, 30_000)
-        {
-          const closedFetch = globalThis.fetch
-          let closedDispatches = 0
-          globalThis.fetch = async (input, init) => {
-            if (methodOf(init) !== undefined) closedDispatches += 1
-            return await closedFetch(input, init)
-          }
-          try {
-            expect((await closingClient.readSessionState(`native-absent-${Date.now()}`)).kind).toBe('closed')
-            expect((await closingClient.readSessionInfo(`native-absent-${Date.now()}`)).kind).toBe('closed')
-            expect(closedDispatches, 'a closed root must not dispatch a passive read').toBe(0)
-          } finally {
-            globalThis.fetch = closedFetch
-          }
-        }
-
-        // Fence the actual mounted startup, not the earlier HTTP authentication
-        // socket. Hold the real initial list response until the caller aborts.
-        const startupAbort = new AbortController()
-        const startupFetch = globalThis.fetch
-        const heldStartupList = Promise.withResolvers<void>()
-        let startupListArrived = false
-        globalThis.fetch = async (input, init) => {
-          const response = await startupFetch(input, init)
-          if (methodOf(init) === 'session/list' && !startupListArrived) {
-            startupListArrived = true
-            await heldStartupList.promise
-          }
-          return response
-        }
-        const cancelledOutcome = attach(scene, host, { signal: startupAbort.signal }).then(
-          value => ({ kind: 'ok' as const, value }),
-          error => ({ kind: 'error' as const, error }),
-        )
-        try {
-          await waitFor('startup initial list response', () => startupListArrived, value => value, 20_000)
-          await waitFor('startup Socket acquired', () => hasEstablishedSocket(hostPort), acquired => acquired, 30_000)
-          startupAbort.abort(new Error('startup-cancel'))
-          heldStartupList.resolve()
-          const outcome = await settleWithin(cancelledOutcome, 'startup cancellation settlement', 30_000)
-          expect(outcome.kind).toBe('error')
-          if (outcome.kind === 'error') {
-            expect((outcome.error as { code?: string }).code).not.toBe('NATIVE_CLIENT_REALM_BUSY')
-            expect(outcome.error).toBeInstanceOf(Error)
-            expect((outcome.error as Error).message).toBe('remote client runtime: aborted before initial readiness')
-            expect((outcome.error as Error).cause).toBe(startupAbort.signal.reason)
-          }
-          await waitFor('startup Socket released', () => !hasEstablishedSocket(hostPort), released => released, 30_000)
-        } finally {
-          globalThis.fetch = startupFetch
-          startupAbort.abort(new Error('startup-cancel'))
-          heldStartupList.resolve()
-          const outcome = await settleWithin(cancelledOutcome, 'startup cancellation cleanup', 30_000)
-          if (outcome.kind === 'ok') await outcome.value.close()
-        }
-        await expect(attachNativeClient({
-          dshAnchor: scene.installation.anchor,
-          profile: 'pi-tui',
-          expectedScopeId: scene.scope.scopeId,
-          expectedInstanceId: 'foreign-instance',
-        })).rejects.toMatchObject({ code: 'NATIVE_CLIENT_INSTANCE_MISMATCH' })
-
-        fresh = await attach(scene, host)
-        const reattached = ok(fresh.status(), 'reattach status')
-        expect(reattached.sessionAccess).toBe('current')
-        expect(reattached.identity.instanceId).toBe(identity.instanceId)
-        expect(reattached.generationId).toBeTypeOf('number')
-        const hostAfterClose = await scene.hostStatus(host)
-        expect(hostAfterClose.localHost.instanceId).toBe(identity.instanceId)
-        expect(hostAfterClose.localHost.hostPid).toBe(identity.hostPid)
-      } finally {
-        try {
-          await first?.close()
-        } finally {
-          await fresh?.close()
-        }
-      }
-    }
-
-    // A Connection rollover before attach publication must fail closed, then permit a fresh root.
-    {
-      const origin = defined(host.ready.localHost.origin, 'Native startup-rollover Host origin')
-      let mux: NativeMuxControl | undefined
-      const originalFetch = globalThis.fetch
-      let listCalls = 0
-      let firstListArrived = false
-      let replacementListArrived = false
-      let releaseFirstList!: () => void
-      const heldFirstList = new Promise<void>(resolve => {
-        releaseFirstList = () => resolve()
-      })
-      let pendingAttach: Promise<{ readonly kind: 'ok'; readonly value: NativeClient } | { readonly kind: 'error'; readonly error: unknown }> | undefined
-      const attachAbort = new AbortController()
-      globalThis.fetch = async (input, init) => {
-        let method: unknown
-        if (typeof init?.body === 'string') {
-          try { method = JSON.parse(init.body)?.method } catch { method = undefined }
-        }
-        if (method !== 'session/list') return await originalFetch(input, init)
-        const call = ++listCalls
-        const response = await originalFetch(input, init)
-        if (call === 1) {
-          firstListArrived = true
-          await heldFirstList
-        } else {
-          replacementListArrived = true
-        }
-        return response
-      }
-      try {
-        mux = await installNativeMuxControl(nativeEntry, origin, { observeEndpoints: ['$events'] })
-        pendingAttach = attach(scene, host, { signal: attachAbort.signal }).then(
-          value => ({ kind: 'ok' as const, value }),
-          error => ({ kind: 'error' as const, error }),
-        )
-        await waitFor('startup rollover first list response', () => firstListArrived,
-          value => value, 20_000)
-        const firstControl = defined(await waitFor('startup rollover first control stream', () => mux?.opens().find(open => open.endpoint === '$events'),
-          open => open !== undefined), 'startup rollover first control stream')
-        const oldSocket = defined(mux.terminate(firstControl.socket), 'startup rollover exact control socket')
-        expect(oldSocket).toBe(firstControl.socket)
-        defined(await waitFor('startup rollover replacement control stream', () => mux?.opens().find(open =>
-          open.endpoint === '$events' && open.socket !== oldSocket), open => open !== undefined), 'startup rollover replacement control stream')
-        await waitFor('startup rollover replacement list response', () => replacementListArrived,
-          value => value, 20_000)
-        releaseFirstList()
-        const outcome = await settleWithin(defined(pendingAttach, 'startup rollover pending attach'), 'startup rollover attach settlement', 30_000)
-        if (outcome.kind === 'ok') await outcome.value.close()
-        expect(outcome.kind).toBe('error')
-        if (outcome.kind === 'error') expect(outcome.error).toMatchObject({ code: 'NATIVE_GENERATION_STALE' })
-        const fresh = await attach(scene, host)
-        try {
-          const status = ok(fresh.status(), 'startup rollover fresh status')
-          expect(status.identity.instanceId).toBe(host.ready.localHost.instanceId)
-          expect(status.sessionAccess).toBe('current')
-        } finally {
-          await fresh.close()
-        }
-      } finally {
-        globalThis.fetch = originalFetch
-        try {
-          attachAbort.abort(new Error('startup rollover qualification cleanup'))
-          releaseFirstList()
-          if (pendingAttach !== undefined) {
-            const settled = await settleWithin(pendingAttach, 'startup rollover pending attach cleanup', 30_000)
-            if (settled.kind === 'ok') await settled.value.close()
-          }
-        } finally {
-          mux?.releaseHeld()
-          mux?.dispose()
-        }
-      }
-    }
-    } finally {
-      await scene.stopHost(host)
-    }
-
-  } catch (error) {
-    primary = error
-    throw error
-  } finally {
-    if (previousEnv.HOME === undefined) delete process.env.HOME
-    else process.env.HOME = previousEnv.HOME
-    if (previousEnv.DSH_HOME === undefined) delete process.env.DSH_HOME
-    else process.env.DSH_HOME = previousEnv.DSH_HOME
-    if (previousEnv.SPLIT_PROCESS_DSH_ANCHOR === undefined) delete process.env.SPLIT_PROCESS_DSH_ANCHOR
-    else process.env.SPLIT_PROCESS_DSH_ANCHOR = previousEnv.SPLIT_PROCESS_DSH_ANCHOR
-    try {
-      await scene.dispose()
-    } catch (cleanupError) {
-      if (primary !== undefined) throw new AggregateError([primary, cleanupError], 'Native attachment qualification and Scene cleanup both failed')
-      throw cleanupError
-    }
-  }
-})
 
 test('qualifies installed Native Client prompt ACK-loss recovery and image attachment readback', { timeout: 900_000 }, async () => {
   const scene = await createSplitProcessScene()
@@ -2245,7 +1782,6 @@ test('qualifies Native command attachment staging and settlement', { timeout: 60
   }
 })
 
-
 // ---------------------------------------------------------------------------
 // PR4 scoped contributions (S/M): real installed Host + Native Client.
 // The four aggregate cases above remain the accepted native regressions; each
@@ -2253,10 +1789,12 @@ test('qualifies Native command attachment staging and settlement', { timeout: 60
 // ---------------------------------------------------------------------------
 
 const PR4_TIMEOUT_MS = 900_000
+
 const PR4_S_A_MARKER = 'NATIVE_S_A_MARKER'
+
 const PR4_S_B_MARKER = 'NATIVE_S_B_MARKER'
+
 const PR4_S_LITERAL = 'NATIVE_S_{{literal}}_MARKER'
-const PR4_B1_SERVER_TAG = 'b1scope'
 
 /** Restore the process environment after ONE Scene-owned Native test. */
 function preserveNativeEnvironment(): () => void {

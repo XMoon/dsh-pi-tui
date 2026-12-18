@@ -6,6 +6,7 @@ NEW="$SPLIT_VITEST_CANDIDATE_TGZ"
 COMPATIBLE="$SPLIT_ROOT/inputs/compatible.tgz"
 MIXED="$SPLIT_ROOT/inputs/mixed.tgz"
 ACTIVE="$SPLIT_ROOT/inputs/active.tgz"
+C=test/integration/split-process/core
 B=test/integration/split-process/business
 O=test/integration/split-process/optional
 W=test/integration/split-process/browser
@@ -47,6 +48,9 @@ pair() {
 reload_title='the production /reload-client command keeps the peer Session and held Turn while replacing only the requested Client'
 
 case "$SPLIT_LANE" in
+  core)
+    run_full core split-process-core --maxWorkers=4
+    ;;
   business-*)
     run_full "$SPLIT_LANE" split-process-business --maxWorkers=4 --shard="${SPLIT_SHARD:?}"
     ;;
@@ -80,19 +84,19 @@ case "$SPLIT_LANE" in
     run_full active-upgrade split-upgrade "$U/active-profile-host-upgrade.vitest.ts"
     ;;
   darwin-business)
-    run_full darwin-seat-acp split-process-business \
-      "$B/host-seat.vitest.ts" "$B/acp-listener-lifecycle.vitest.ts" "$B/acp-profile-isolation.vitest.ts"
-    run_selected darwin-auth split-process-business "$B/transport-authentication.vitest.ts" \
+    run_full darwin-seat-acp split-process-core \
+      "$C/host-seat.vitest.ts" "$C/acp-listener-lifecycle.vitest.ts" "$C/acp-profile-isolation.vitest.ts"
+    run_selected darwin-auth split-process-core "$C/transport-authentication.vitest.ts" \
       'refuses unsafe or forged Host discovery facts without killing or replacing the live owner' \
       'cancels an installed Client during an in-flight authentication without disturbing the Host or peer'
-    run_selected darwin-public split-process-business "$B/public-daemon-entry.vitest.ts" \
+    run_selected darwin-public split-process-core "$C/public-daemon-entry.vitest.ts" \
       'starts one real public daemon Client and Host from the installed CLI' \
       'two cold public daemon launches converge on one authenticated Host'
     run_selected darwin-acp-start split-process-business "$B/acp-startup-preference.vitest.ts" \
       'a cold On preference fails soft on an owned foreign occupant and the same Host repairs'
-    run_selected darwin-native split-process-business "$B/native-client.vitest.ts" \
+    run_selected darwin-native split-process-core "$C/native-client.vitest.ts" \
       'qualifies the installed Native Client attachment and realm lifecycle'
-    run_selected darwin-signals split-process-business "$B/client-lifecycle.vitest.ts" \
+    run_selected darwin-signals split-process-core "$C/client-lifecycle.vitest.ts" \
       'delivers a real SIGINT to the business PID with code 130 and keeps Host history' \
       'treats a Host SIGHUP as carrier loss and discovers a new Host for the next Client'
     ;;
@@ -121,10 +125,11 @@ case "$SPLIT_LANE" in
   selected)
     file="${SPLIT_PROCESS_TEST_FILE:?}"
     case "$file" in
+      "$C"/*.vitest.ts) project=split-process-core ;;
       "$B"/*.vitest.ts) project=split-process-business ;;
       "$O"/*.vitest.ts) project=split-process-optional ;;
       "$W"/*.vitest.ts) project=split-process-browser ;;
-      *) echo "Select a business, browser or optional Vitest file" >&2; exit 1 ;;
+      *) echo "Select a core, business, browser or optional Vitest file" >&2; exit 1 ;;
     esac
     pnpm exec vitest list --config vitest.split.config.ts --project "$project" \
       --filesOnly --json="$SPLIT_ROOT/reports/selected-files.json" "$file"

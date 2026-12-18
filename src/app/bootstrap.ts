@@ -135,7 +135,7 @@ import {
   type EmbeddedPluginPage,
 } from '../tui/plugin-manager/workspace.ts'
 import { type TuiSettingsDoc } from '../runtime/config-port.ts'
-import { requireCreated, requireOpened, type SessionHandle, type WorkspaceSelectionIntent } from '../runtime/session-lifecycle-port.ts'
+import { requireCreated, requireOpened, type SessionHandle } from '../runtime/session-lifecycle-port.ts'
 import { parseCommand } from '@deepseek-ai/dsh-commands'
 import { createClientCommandRegistry } from './command/client-command-registry.ts'
 import { composeRemoteSessionStats, composeRemoteLastAssistantText } from './remote/session-facts-compose.ts'
@@ -196,21 +196,6 @@ function detachedModelSelection(selection: ModelSelectionDto | undefined): Model
 }
 
 /**
- * The first-session Workspace intent: the Client's own launch directory by
- * default. A qualification-only split-surface override feeds the SAME seam with
- * a deliberately invalid Host path (the OS lane's negative control) — it can
- * never inject a pre-validated WorkspaceId, and a normal Direct process ignores
- * it because the override is gated on the internal surface Client mode.
- */
-export function initialWorkspaceIntentFromEnvironment(
-  launchCwd: string,
-  env: { readonly SPLIT_PROCESS_CLIENT_MODE?: string; readonly SPLIT_PROCESS_CLIENT_WORKSPACE_INTENT_PATH?: string } = process.env,
-): WorkspaceSelectionIntent {
-  const override = env.SPLIT_PROCESS_CLIENT_MODE === 'surface' ? env.SPLIT_PROCESS_CLIENT_WORKSPACE_INTENT_PATH : undefined
-  return { kind: 'host-path', path: override === undefined || override === '' ? launchCwd : override }
-}
-
-/**
  * The internal Split-Client composition entry: adopts the pre-selected Remote
  * application runtime (`override`) and mounts the application owners over it.
  */
@@ -239,19 +224,9 @@ export function applyRunnerWithRuntime(
   }
   const diagRole: DiagRole = 'client'
   const diag: Diag = diagFromEnv(process.env, diagRole)
-  const launchWorkspaceIntent = initialWorkspaceIntentFromEnvironment(process.cwd())
-  if (launchWorkspaceIntent.kind !== 'host-path') throw new Error('the launch workspace intent must be a Host path')
-  const surfaceWorkspaceOverride = process.env.SPLIT_PROCESS_CLIENT_MODE === 'surface'
-    ? process.env.SPLIT_PROCESS_CLIENT_WORKSPACE_INTENT_PATH
+  const remoteLaunch = launchWorkspace?.kind === 'verified' && launchWorkspace.launchCwd !== undefined
+    ? { path: launchWorkspace.launchCwd, provenance: 'auto' as const }
     : undefined
-  const manualWorkspaceOverride = surfaceWorkspaceOverride === undefined || surfaceWorkspaceOverride === ''
-    ? undefined
-    : surfaceWorkspaceOverride
-  const remoteLaunch = manualWorkspaceOverride !== undefined
-    ? { path: manualWorkspaceOverride, provenance: 'manual' as const }
-    : launchWorkspace?.kind === 'verified' && launchWorkspace.launchCwd !== undefined
-      ? { path: launchWorkspace.launchCwd, provenance: 'auto' as const }
-      : undefined
   const workspaceNextIntent = createWorkspaceNextIntentOwner(remoteLaunch?.path, remoteLaunch?.provenance)
   // The auto evidence must be re-observed at the first create boundary: a
   // Host restart / mount-view change between the mount and the create revokes

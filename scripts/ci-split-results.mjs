@@ -40,14 +40,14 @@ export function requireSplitResults(report, { project, file, titles = [], platfo
   for (const test of tests) {
     if (test.status === 'passed') continue
     const linuxPublicControl = platform === 'linux' && project === 'split-process-business'
-      && test.file === 'test/integration/split-process/business/public-daemon-entry.vitest.ts'
+      && test.file === 'test/integration/split-process/business/host-bootstrap.vitest.ts'
       && ['rejects unproven native public process observations',
         'refuses an unproven public Host ownership signal and compensates truthfully'].includes(test.fullName)
     const linuxBrowser = platform === 'linux' && project === 'split-process-browser'
       && test.file === 'test/integration/split-process/browser/web-session-cooperation.vitest.ts'
       && test.fullName === 'tui business process kill keeps the browser page and the durable session'
-    const darwinSeat = platform === 'darwin' && project === 'split-process-business'
-      && test.file === 'test/integration/split-process/business/host-seat.vitest.ts'
+    const darwinSeat = platform === 'darwin' && project === 'split-process-core'
+      && test.file === 'test/integration/split-process/core/host-seat.vitest.ts'
       && test.fullName === 'treats a same-birth Linux zombie as dead and never as a signal target'
     const optionalDefaultPort = platform === 'linux' && project === 'split-process-optional'
       && test.file === 'test/integration/split-process/optional/independent-daemon-control.vitest.ts'

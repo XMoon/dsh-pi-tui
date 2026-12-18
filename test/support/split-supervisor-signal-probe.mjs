@@ -66,12 +66,14 @@ const PROCESS_ATS = [
  */
 const PROCESS_AT_TARGETS = new Map([
   ['terminal-owner-client-opened-before-ack', {
-    file: 'test/integration/split-process/business/client-lifecycle.vitest.ts',
+    file: 'test/integration/split-process/core/client-lifecycle.vitest.ts',
     title: 'loses the terminal owner without stopping the Host and reconnects a fresh Client',
+    project: 'split-process-core',
   }],
   ['host-contenders-spawned', {
-    file: 'test/integration/split-process/business/host-seat.vitest.ts',
+    file: 'test/integration/split-process/core/host-seat.vitest.ts',
     title: 'admits exactly one Host when the same installed profile is started concurrently',
+    project: 'split-process-core',
   }],
   ['mcp-http-helper-ready', {
     file: 'test/integration/split-process/business/mcp-server-lifecycle.vitest.ts',
@@ -82,27 +84,31 @@ const PROCESS_AT_TARGETS = new Map([
     title: 'settles qualification Client startup and exit failures without taking down the authenticated Host',
   }],
   ['host-artifact-absent-started', {
-    file: 'test/integration/split-process/business/host-bootstrap.vitest.ts',
+    file: 'test/integration/split-process/core/host-bootstrap.vitest.ts',
     title: 'refuses a missing installed Host Runtime artifact and authenticates after restoring the same bytes',
+    project: 'split-process-core',
   }],
   ['identity-witness-spawned', {
-    file: 'test/integration/split-process/business/host-seat.vitest.ts',
+    file: 'test/integration/split-process/core/host-seat.vitest.ts',
     title: 'treats a same-birth Linux zombie as dead and never as a signal target',
+    project: 'split-process-core',
   }],
   ['finalize-compensation-started', {
     file: 'test/integration/split-process/business/host-bootstrap.vitest.ts',
     title: 'compensates a failed finalization without leaking a live Client or witness',
   }],
   ['public-daemon-before-registry', {
-    file: 'test/integration/split-process/business/public-daemon-entry.vitest.ts',
+    file: 'test/integration/split-process/core/public-daemon-entry.vitest.ts',
     title: 'starts one real public daemon Client and Host from the installed CLI',
+    project: 'split-process-core',
   }],
   ['public-daemon-before-ready-ack', {
-    file: 'test/integration/split-process/business/public-daemon-entry.vitest.ts',
+    file: 'test/integration/split-process/core/public-daemon-entry.vitest.ts',
     title: 'starts one real public daemon Client and Host from the installed CLI',
+    project: 'split-process-core',
   }],
   ['public-daemon-ownership-refused', {
-    file: 'test/integration/split-process/business/public-daemon-entry.vitest.ts',
+    file: 'test/integration/split-process/business/host-bootstrap.vitest.ts',
     title: 'refuses an unproven public Host ownership signal and compensates truthfully',
   }],
   ['independent-daemon-host-captured', {
@@ -121,8 +127,9 @@ const PROCESS_AT_TARGETS = new Map([
     project: 'split-process-browser',
   }],
   ['acp-bound-before-ready', {
-    file: 'test/integration/split-process/business/acp-listener-lifecycle.vitest.ts',
+    file: 'test/integration/split-process/core/acp-listener-lifecycle.vitest.ts',
     title: 'the pre-Ready ACP listener admits real peers, enforces capacity and retires on an admitted stop',
+    project: 'split-process-core',
   }],
 ])
 const PROCESS_MODES = ['process-worker-kill', 'process-main-signal']
@@ -131,18 +138,15 @@ const CROSS_HOME_CASE = 'cross-home-seat-refusal'
 const PROCESS_CASE_TARGETS = new Map([
   ['cross-home-seat-refusal', {
     at: 'qualification-client-spawned',
-    file: 'test/integration/split-process/business/host-seat.vitest.ts',
+    file: 'test/integration/split-process/core/host-seat.vitest.ts',
     title: 'refuses cross-home discovery for the same canonical profile while the Host seat is owned',
+    project: 'split-process-core',
   }],
   ['client-domain-absent', {
     at: 'client-opened-before-ack',
-    file: 'test/integration/split-process/business/session-write-recovery.vitest.ts',
+    file: 'test/integration/split-process/core/session-write-recovery.vitest.ts',
     title: 'refuses an absent installed Client Domain module and restores the same Host',
-  }],
-  ['stale-question-peer', {
-    at: 'qualification-client-spawned',
-    file: 'test/integration/split-process/business/detached-turn-recovery.vitest.ts',
-    title: 'ignores a stale authenticated question peer result',
+    project: 'split-process-core',
   }],
   ['systemd-managed-client', {
     at: 'managed-host-client-attached',
@@ -2014,21 +2018,6 @@ try {
             crossHomePrimaryBirth = host.birth
             crossHomeObservation = await loadPublicObservation(receipt)
             crossHomeExpectedEntry = realpathSync(receipt.installation.entries.host)
-          }
-          if (probeCase === 'stale-question-peer') {
-            const peer = clients.find(value => value.mode === 'peer-stale-question')
-            if (peer === undefined || identityLiveness(kernel, peer.pid, peer.birth) !== 'live') {
-              fail('stale-question-peer: the exact stale-question Peer identity is not live')
-            }
-            if (!Number.isInteger(peer.pgid) || !groupAlive(peer.pgid)) {
-              fail('stale-question-peer: the exact stale-question Peer group is not live')
-            }
-            if (peer.expected !== 'peer-stale-question' || peer.ready !== undefined) {
-              fail('stale-question-peer: the registered Peer mode/readiness is not the pre-ACK target')
-            }
-            if (host === undefined || identityLiveness(kernel, host.pid, host.birth) !== 'live') {
-              fail('stale-question-peer: the stable Host is not live at the Peer checkpoint')
-            }
           }
         } else if (at === 'identity-witness-spawned') {
           const helper = (receipt.qualificationHelpers ?? []).find(value => value.kind === 'identity-witness')
