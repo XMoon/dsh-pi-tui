@@ -861,9 +861,9 @@ export async function installLocalTransport(
     options.qualificationPromptAckDropped,
   )
   // The official unary carrier is ONE installation-lifetime object, exactly
-  // like `fetchAuthenticated`: its once-only qualification injections (the
-  // prompt/model ACK drops) are factory-local state. Constructing it per
-  // request would reset those flags on every RPC.
+  // like `fetchAuthenticated`: its once-only qualification injection (the
+  // prompt ACK drop) is factory-local state. Constructing it per request
+  // would reset that flag on every RPC.
   const fetchOfficial = cookieFetch(
     origin,
     () => cookie,
