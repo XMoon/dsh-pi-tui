@@ -259,6 +259,65 @@ function searchFor(harness: WorkspaceHarness, query: string): void {
   harness.vt.sendInput('\r')
 }
 
+test('the current experimental support copy names the real tools and Web-only boundaries', () => {
+  const names = [
+    '@deepseek-ai/dsh-experimental-tool-worktree',
+    '@deepseek-ai/dsh-experimental-terminal-bundle',
+    '@deepseek-ai/dsh-timeline',
+    '@deepseek-ai/dsh-experimental-forge-bundle',
+  ] as const
+  const snapshot = {
+    bundles: names.map(name => ({
+      name,
+      official: true,
+      availability: 'installation' as const,
+      enabled: false,
+      installed: false,
+      optional: true,
+      removable: false,
+      rows: [],
+      overrides: [],
+    })),
+    plugins: [],
+    registries: { registry: null, fallbackRegistries: [], resolved: null },
+    exemptions: [],
+    exemptionWarnings: [],
+  }
+  const claims = classifyPluginPackages(names.map(name => ({
+    key: bundleValue(name),
+    bundleName: name,
+    entryIds: [],
+    official: true,
+    availability: 'installation' as const,
+    installed: false,
+  })), [])
+  const model = buildPluginManagerModel(snapshot, claims)
+  const surfaceOf = (name: string): string => {
+    const card = model.cards.find(candidate => candidate.name === name)
+    assert.ok(card !== undefined, `${name} has a card`)
+    return buildPluginDetailView(card).groups
+      .flatMap(group => group.facts)
+      .find(entry => entry.label === 'TUI surface')?.value ?? ''
+  }
+
+  const worktree = surfaceOf('@deepseek-ai/dsh-experimental-tool-worktree')
+  assert.match(worktree, /enter_worktree and exit_worktree/u)
+  assert.doesNotMatch(worktree, /create_worktree/u)
+
+  const terminal = surfaceOf('@deepseek-ai/dsh-experimental-terminal-bundle')
+  assert.match(terminal, /terminal_\*/u)
+  assert.match(terminal, /user_terminal_\*/u)
+
+  const timeline = surfaceOf('@deepseek-ai/dsh-timeline')
+  assert.match(timeline, /timeline_\*/u)
+  assert.match(timeline, /\/timeline/u)
+  assert.match(timeline, /Web task-tracking view/u)
+
+  const forge = surfaceOf('@deepseek-ai/dsh-experimental-forge-bundle')
+  assert.match(forge, /Web-only/u)
+  assert.match(forge, /no native Forge panel/u)
+})
+
 test('the REAL Host listBundles discovers the complete official optional/on-demand catalog', { timeout: 180_000 }, async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
   const workRoot = life.tempDir('catalog-')

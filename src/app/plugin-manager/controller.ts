@@ -125,6 +125,21 @@ export interface PluginUpdateView {
   readonly acknowledged: boolean
 }
 
+/** One bundle's read-only batch registry-update check outcome. */
+export type PluginBatchUpdateOutcome =
+  | { readonly kind: 'updates'; readonly count: number }
+  | { readonly kind: 'up-to-date' }
+  | { readonly kind: 'error'; readonly reason: string }
+
+/** The read-only batch registry-update check surface. */
+export interface PluginBatchUpdateCheckView {
+  readonly running: boolean
+  readonly checked: number
+  readonly total: number
+  readonly currentName?: string
+  readonly outcomes: ReadonlyMap<string, PluginBatchUpdateOutcome>
+}
+
 /** The hooks the owning runner wires. */
 export interface PluginManagerControllerHooks {
   /** Repaint an open panel (no-op when closed). */
@@ -205,6 +220,15 @@ interface ActiveUpdate {
   mutationToken?: number
   cancelPending: boolean
   acknowledged: boolean
+  approvedBuilds?: readonly string[]
+}
+
+interface BatchUpdateCheckState {
+  running: boolean
+  checked: number
+  total: number
+  currentName?: string
+  outcomes: Map<string, { readonly version: string | undefined; readonly outcome: PluginBatchUpdateOutcome }>
 }
 
 interface PluginConfirmation {
@@ -270,6 +294,9 @@ export class PluginManagerController {
   private install: ActiveInstall | undefined
   private installEpoch = 0
   private update: ActiveUpdate | undefined
+  private batchCheckEpoch = 0
+  private batchCheckAbort?: AbortController
+  private batchCheck: BatchUpdateCheckState | undefined
   private readonly unsubscribe: () => void
   private readonly unsubscribeUpdate: () => void
   private readonly unsubscribeInvalidation!: () => void
@@ -338,9 +365,14 @@ export class PluginManagerController {
     runSyncDisposalSteps('plugin manager disposal', [
       () => this.install?.inspectAbort?.abort(),
       () => this.update?.checkAbort?.abort(),
+      () => {
+        this.batchCheckAbort?.abort()
+        this.batchCheckAbort = undefined
+      },
       () => this.unsubscribe(),
       () => this.unsubscribeUpdate(),
       () => this.unsubscribeInvalidation(),
+      () => { this.batchCheck = undefined },
     ])
   }
 
@@ -1141,6 +1173,7 @@ export class PluginManagerController {
     }
     const requestId = nextInstallRequestId()
     active.requestId = requestId
+    active.approvedBuilds = undefined
     active.registry = list.registry
     active.phase = 'running'
     active.hostStep = undefined
@@ -1167,7 +1200,7 @@ export class PluginManagerController {
     if (requestId === undefined || selected === undefined) return
     let result: PluginUpdateResultFact
     try {
-      result = await this.port.updateBundle(active.name, selected, active.registry ?? null, requestId)
+      result = await this.port.updateBundle(active.name, selected, active.registry ?? null, requestId, active.approvedBuilds)
     } catch (error) {
       if (this.disposed || token !== this.mutationToken || this.update !== active) return
       // The write may have reached the Host and may still be running: this is
@@ -1198,6 +1231,180 @@ export class PluginManagerController {
     active.readback = 'pending'
     this.notifyChanged()
     await this.read()
+  }
+
+  /**
+   * Retry a completed update with the EXACT pending build-script set the Host
+   * reported, under a NEW request id. Only an explicit user action reaches
+   * this; it is symmetric to `approvePendingBuilds()`.
+   */
+  approvePendingUpdateBuilds(): void {
+    if (this.disposed) return
+    const active = this.update
+    if (active === undefined
+      || active.phase !== 'done'
+      || active.settling
+      || active.selectedExactVersion === undefined) return
+    const pending = active.result?.result.pendingBuilds
+    if (pending === undefined || pending.length === 0) return
+    if (this.hasDispatchedInstall() || this.busyValue !== undefined) {
+      this.message = 'another plugin change is still in progress; wait for it to settle'
+      this.notifyChanged()
+      return
+    }
+    const requestId = nextInstallRequestId()
+    active.requestId = requestId
+    active.approvedBuilds = Object.freeze([...pending])
+    active.phase = 'running'
+    active.hostStep = undefined
+    active.announcedSteps = []
+    active.log = []
+    active.result = undefined
+    active.cancelStatus = undefined
+    active.matchedInstallPhase = undefined
+    active.readback = 'pending'
+    active.settling = false
+    active.cancelPending = false
+    active.acknowledged = false
+    active.message = `approved build scripts for ${pending.join(', ')}; updating again`
+    const token = ++this.mutationToken
+    active.mutationToken = token
+    this.busyValue = active.cardValue
+    this.message = undefined
+    this.notifyChanged()
+    this.run('plugin manager update', () => this.performUpdate(active, token))
+  }
+
+  // ── batch registry-update check ──────────────────────────────────────────
+
+  /** A detached read-only snapshot of the current batch registry-update check. */
+  batchUpdateCheckView(): PluginBatchUpdateCheckView | undefined {
+    const batch = this.batchCheck
+    if (batch === undefined) return undefined
+    const outcomes = new Map<string, PluginBatchUpdateOutcome>()
+    for (const [name, entry] of batch.outcomes) outcomes.set(name, entry.outcome)
+    return Object.freeze({
+      running: batch.running,
+      checked: batch.checked,
+      total: batch.total,
+      ...(batch.currentName === undefined ? {} : { currentName: batch.currentName }),
+      outcomes,
+    })
+  }
+
+  /**
+   * Explicit `U`: read the Host version list for every registry-updatable
+   * installed bundle, strictly serially and without writing anything. A newer
+   * invocation supersedes and aborts any unfinished previous check.
+   */
+  startBatchUpdateCheck(): void {
+    if (this.disposed) return
+    this.batchCheckAbort?.abort()
+    this.batchCheckAbort = undefined
+    const epoch = ++this.batchCheckEpoch
+    const targets = this.modelValue.cards.filter(card =>
+      card.target === 'bundle' && card.updatable && !card.isSelf)
+    if (targets.length === 0) {
+      this.batchCheck = undefined
+      this.message = 'No registry-updatable bundles installed'
+      this.notifyChanged()
+      return
+    }
+    const abort = new AbortController()
+    this.batchCheckAbort = abort
+    this.batchCheck = {
+      running: true,
+      checked: 0,
+      total: targets.length,
+      currentName: targets[0]!.name,
+      outcomes: new Map(),
+    }
+    this.message = undefined
+    this.notifyChanged()
+    this.run('plugin manager batch update check', () => this.performBatchUpdateCheck(targets, epoch, abort))
+  }
+
+  private batchCardCurrent(name: string, version: string | undefined): boolean {
+    const card = this.modelValue.cards.find(candidate => candidate.name === name)
+    return card !== undefined
+      && card.target === 'bundle'
+      && !card.isSelf
+      && card.updatable
+      && card.version === version
+  }
+
+  private async performBatchUpdateCheck(
+    targets: readonly PluginCardView[],
+    epoch: number,
+    abort: AbortController,
+  ): Promise<void> {
+    const batch = this.batchCheck
+    if (batch === undefined) return
+    const stopCurrentRound = (): void => {
+      if (this.disposed || epoch !== this.batchCheckEpoch) return
+      if (this.batchCheckAbort === abort) this.batchCheckAbort = undefined
+      if (!batch.running && batch.currentName === undefined) return
+      batch.running = false
+      batch.currentName = undefined
+      this.notifyChanged()
+    }
+    for (const target of targets) {
+      if (this.disposed || epoch !== this.batchCheckEpoch || abort.signal.aborted) {
+        stopCurrentRound()
+        return
+      }
+      batch.currentName = target.name
+      this.notifyChanged()
+      let entry: { readonly version: string | undefined; readonly outcome: PluginBatchUpdateOutcome }
+      try {
+        const list = await this.port.listVersions(target.name, abort.signal)
+        if (this.disposed || epoch !== this.batchCheckEpoch || abort.signal.aborted) {
+          stopCurrentRound()
+          return
+        }
+        if (list.status === 'listed') {
+          const count = list.versions.filter(isSelectableUpdateVersion).length
+          entry = {
+            version: target.version,
+            outcome: count > 0 ? { kind: 'updates', count } : { kind: 'up-to-date' },
+          }
+        } else {
+          entry = { version: target.version, outcome: { kind: 'error', reason: list.reason } }
+        }
+      } catch (error) {
+        if (this.disposed
+          || epoch !== this.batchCheckEpoch
+          || abort.signal.aborted
+          || error instanceof PluginManagerStaleResultError) {
+          stopCurrentRound()
+          return
+        }
+        entry = { version: target.version, outcome: { kind: 'error', reason: errorMessage(error) } }
+      }
+      if (this.disposed || epoch !== this.batchCheckEpoch || abort.signal.aborted) {
+        stopCurrentRound()
+        return
+      }
+      if (this.batchCardCurrent(target.name, target.version)) batch.outcomes.set(target.name, entry)
+      batch.checked += 1
+      this.notifyChanged()
+    }
+    if (this.disposed || epoch !== this.batchCheckEpoch) return
+    batch.running = false
+    batch.currentName = undefined
+    let updatesCount = 0
+    let errorCount = 0
+    for (const entry of batch.outcomes.values()) {
+      if (entry.outcome.kind === 'updates') updatesCount += 1
+      else if (entry.outcome.kind === 'error') errorCount += 1
+    }
+    const checked = `${batch.checked} ${batch.checked === 1 ? 'bundle' : 'bundles'}`
+    const summary = updatesCount > 0
+      ? `Checked ${checked} · ${updatesCount} with updates`
+      : `Checked ${checked} · all up to date`
+    this.message = errorCount > 0 ? `${summary} · ${errorCount} failed` : summary
+    this.batchCheckAbort = undefined
+    this.notifyChanged()
   }
 
   /** Stop ONLY the target installation, in the official window. The update
@@ -1708,6 +1915,7 @@ export class PluginManagerController {
       if (this.disposed || epoch !== this.readEpoch) return
       this.snapshot = snapshot
       this.modelValue = this.buildModel(snapshot)
+      this.pruneBatchCheckOutcomes()
       this.state = 'ready'
       this.error = undefined
       // Clear only the read-failure notice (never an operation outcome the
@@ -1726,6 +1934,15 @@ export class PluginManagerController {
       this.message = this.refreshErrorMessage
       this.settleUpdateReadback('error')
       this.notifyChanged()
+    }
+  }
+
+  /** Drop derived batch-check outcomes the new authoritative inventory no longer proves. */
+  private pruneBatchCheckOutcomes(): void {
+    const batch = this.batchCheck
+    if (batch === undefined || batch.outcomes.size === 0) return
+    for (const [name, entry] of [...batch.outcomes]) {
+      if (!this.batchCardCurrent(name, entry.version)) batch.outcomes.delete(name)
     }
   }
 

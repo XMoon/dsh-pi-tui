@@ -14,7 +14,7 @@ import assert from 'node:assert/strict'
 import { test } from 'vitest'
 import { createClientToolPresenter } from '../../src/tui/transcript/client-tool-presenter.ts'
 import { toolTargetKind } from '../../src/tui/transcript/tool-target-semantics.ts'
-import { classifyTool } from '../../src/tui/transcript/tool-presentation.ts'
+import { classifyTool, genericRawInputLines, toolCardHeader } from '../../src/tui/transcript/tool-presentation.ts'
 
 const presenter = createClientToolPresenter()
 
@@ -521,4 +521,78 @@ test('result: a failed call yields no view', () => {
     isError: true,
     meta: { path: 'src/a.ts', offset: 1, lines: [{ number: 1, text: 'a' }], totalLines: 1 },
   }), undefined)
+})
+
+test('terminal tools keep fixed titles and documented identity summaries on replay', () => {
+  assert.deepEqual(
+    toolCardHeader('terminal_open', JSON.stringify({ type: 'shell', name: 'main', cwd: '/ws/terminal' }), '/ws'),
+    { title: 'Open terminal', summary: 'main · terminal' },
+  )
+  assert.deepEqual(
+    toolCardHeader('terminal_open', JSON.stringify({ type: 'shell', cwd: '/outside' }), '/ws'),
+    { title: 'Open terminal', summary: 'shell · /outside' },
+  )
+  assert.deepEqual(
+    toolCardHeader('terminal_close', JSON.stringify({ sessionId: 'pty-3' })),
+    { title: 'Close terminal', summary: 'pty-3' },
+  )
+  assert.deepEqual(toolCardHeader('terminal_list', '{}'), { title: 'List terminals', summary: '' })
+  assert.deepEqual(toolCardHeader('user_terminal_list', '{}'), { title: 'List user terminals', summary: '' })
+  assert.deepEqual(
+    toolCardHeader('user_terminal_read', JSON.stringify({ id: 'term-1' })),
+    { title: 'Read user terminal', summary: 'term-1' },
+  )
+  assert.deepEqual(
+    toolCardHeader('user_terminal_read', JSON.stringify({ id: 'term-1', lines: 20 })),
+    { title: 'Read user terminal', summary: 'term-1 · 20 lines' },
+  )
+  for (const lines of [0, -1, 1.5, '20']) {
+    assert.deepEqual(
+      toolCardHeader('user_terminal_read', JSON.stringify({ id: 'term-1', lines })),
+      { title: 'Read user terminal', summary: 'term-1' },
+    )
+  }
+
+  // Absent, mistyped or unparseable arguments never leak raw JSON or
+  // unrelated request fields; the fixed title remains with an empty summary.
+  assert.deepEqual(toolCardHeader('terminal_open', '{"prompt":"SECRET"}'), {
+    title: 'Open terminal', summary: '',
+  })
+  assert.deepEqual(toolCardHeader('terminal_open', 'not json'), { title: 'Open terminal', summary: '' })
+  assert.deepEqual(toolCardHeader('terminal_open', '[]'), { title: 'Open terminal', summary: '' })
+  assert.deepEqual(toolCardHeader('terminal_close', '{}'), { title: 'Close terminal', summary: '' })
+  assert.deepEqual(toolCardHeader('terminal_close', '{"sessionId":7,"secret":"x"}'), {
+    title: 'Close terminal', summary: '',
+  })
+  assert.deepEqual(toolCardHeader('terminal_list', '{"secret":"x"}'), { title: 'List terminals', summary: '' })
+  assert.deepEqual(toolCardHeader('user_terminal_list', 'not json'), { title: 'List user terminals', summary: '' })
+  assert.deepEqual(toolCardHeader('user_terminal_read', '{"id":"  ","lines":5}'), {
+    title: 'Read user terminal', summary: '',
+  })
+  assert.deepEqual(toolCardHeader('user_terminal_read', '{"secret":"x"}'), {
+    title: 'Read user terminal', summary: '',
+  })
+})
+
+test('terminal raw inputs render compact lines instead of raw JSON', () => {
+  assert.deepEqual(
+    genericRawInputLines('terminal_open', { type: 'shell', name: 'main', cwd: '/ws' }),
+    ['type shell · name main · cwd /ws'],
+  )
+  assert.deepEqual(genericRawInputLines('terminal_open', { name: 'main' }), ['name main'])
+  assert.deepEqual(genericRawInputLines('terminal_open', { type: 7, name: '', cwd: null }), [])
+  assert.deepEqual(genericRawInputLines('terminal_open', {}), [])
+  assert.deepEqual(genericRawInputLines('terminal_close', { sessionId: 'pty-3' }), ['session pty-3'])
+  assert.deepEqual(genericRawInputLines('terminal_close', {}), [])
+  assert.deepEqual(genericRawInputLines('terminal_list', {}), [])
+  assert.deepEqual(genericRawInputLines('terminal_list', { secret: 'x' }), [])
+  assert.deepEqual(genericRawInputLines('user_terminal_list', {}), [])
+  assert.deepEqual(genericRawInputLines('user_terminal_list', { verbose: true }), [])
+  assert.deepEqual(
+    genericRawInputLines('user_terminal_read', { id: 'term-1', lines: 12 }),
+    ['terminal term-1 (12 lines)'],
+  )
+  assert.deepEqual(genericRawInputLines('user_terminal_read', { id: 'term-1', lines: 0 }), ['terminal term-1'])
+  assert.deepEqual(genericRawInputLines('user_terminal_read', { id: 7, lines: 12 }), [])
+  assert.deepEqual(genericRawInputLines('user_terminal_read', {}), [])
 })

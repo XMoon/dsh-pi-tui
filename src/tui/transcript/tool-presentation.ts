@@ -125,6 +125,13 @@ const TOOL_TITLES: Record<string, string> = {
   team_task_get: 'View team task',
   team_task_update: 'Update team task',
   wait_agent: 'Wait for input',
+  // The rc.3 terminal tool family carries no tool-authored `presentCall`, so
+  // these fixed names keep the folded card identity on replay/Remote rows.
+  terminal_open: 'Open terminal',
+  terminal_close: 'Close terminal',
+  terminal_list: 'List terminals',
+  user_terminal_list: 'List user terminals',
+  user_terminal_read: 'Read user terminal',
 }
 
 /**
@@ -1285,6 +1292,39 @@ function summarizeToolArgs(name: string, argsRaw: string, cwd?: string): string 
     const id = args.id
     return typeof id === 'string' ? firstLine(id) : ''
   }
+  if (
+    name === 'terminal_open'
+    || name === 'terminal_close'
+    || name === 'terminal_list'
+    || name === 'user_terminal_list'
+    || name === 'user_terminal_read'
+  ) {
+    // Only the documented identity fields are header material: an absent,
+    // mistyped or unparseable argument object keeps the fixed title with an
+    // empty summary instead of leaking raw JSON or unrelated request fields.
+    const parsedArgs = parseArgs(argsRaw)
+    if (typeof parsedArgs !== 'object' || parsedArgs === null || Array.isArray(parsedArgs)) return ''
+    const args = parsedArgs as Record<string, unknown>
+    if (name === 'terminal_list' || name === 'user_terminal_list') return ''
+    if (name === 'terminal_close') {
+      const sessionId = nonBlankString(args.sessionId)
+      return sessionId === undefined ? '' : firstLine(sessionId)
+    }
+    if (name === 'user_terminal_read') {
+      const id = nonBlankString(args.id)
+      if (id === undefined) return ''
+      const lines = args.lines
+      return typeof lines === 'number' && Number.isSafeInteger(lines) && lines > 0
+        ? `${firstLine(id)} · ${lines} lines`
+        : firstLine(id)
+    }
+    const identity = nonBlankString(args.name) ?? nonBlankString(args.type)
+    const openCwd = nonBlankString(args.cwd)
+    return [
+      ...(identity === undefined ? [] : [firstLine(identity)]),
+      ...(openCwd === undefined ? [] : [relativizeToCwd(firstLine(openCwd), cwd)]),
+    ].join(' · ')
+  }
   const parsed = parseArgs(argsRaw)
   if (typeof parsed !== 'object' || parsed === null) return undefined
   const args = parsed as Record<string, unknown>
@@ -1898,9 +1938,24 @@ export function genericRawInputLines(name: string, rawInput: unknown): string[] 
     const todos = args.todos
     if (Array.isArray(todos)) return todoChecklistLines(todos)
   }
-  if ((name === 'terminal_read' || name === 'terminal_signal' || name === 'terminal_send') && typeof args.sessionId === 'string') {
+  if ((name === 'terminal_read' || name === 'terminal_signal' || name === 'terminal_send' || name === 'terminal_close') && typeof args.sessionId === 'string') {
     const line = `session ${args.sessionId}`
     return name === 'terminal_send' && typeof args.text === 'string' ? [`${line}: ${args.text}`] : [line]
+  }
+  if (name === 'terminal_close') return []
+  if (name === 'terminal_open') {
+    const parts: string[] = []
+    if (typeof args.type === 'string' && args.type !== '') parts.push(`type ${args.type}`)
+    if (typeof args.name === 'string' && args.name !== '') parts.push(`name ${args.name}`)
+    if (typeof args.cwd === 'string' && args.cwd !== '') parts.push(`cwd ${args.cwd}`)
+    return parts.length === 0 ? [] : [parts.join(' · ')]
+  }
+  if (name === 'terminal_list' || name === 'user_terminal_list') return []
+  if (name === 'user_terminal_read') {
+    if (typeof args.id !== 'string' || args.id === '') return []
+    const lines = args.lines
+    const count = typeof lines === 'number' && Number.isSafeInteger(lines) && lines > 0 ? ` (${lines} lines)` : ''
+    return [`terminal ${args.id}${count}`]
   }
   if (
     (name === 'session_event_trace' || name === 'session_event_read' || name === 'session_trace')

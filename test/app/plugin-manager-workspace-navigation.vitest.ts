@@ -12,7 +12,12 @@ import { visibleWidth, type Component } from '@xmoon76/pi-tui'
 import { PluginManagerController } from '../../src/app/plugin-manager/controller.ts'
 import { PluginManagerWorkspacePanel } from '../../src/tui/plugin-manager/workspace.ts'
 import { createDiag } from '../../src/runtime/process/diagnostics.ts'
-import type { PluginBundleFact, PluginChangeFact, PluginUpdateResultFact } from '../../src/runtime/plugin-manager-port.ts'
+import type {
+  PluginBundleFact,
+  PluginChangeFact,
+  PluginUpdateResultFact,
+  PluginVersionListFact,
+} from '../../src/runtime/plugin-manager-port.ts'
 import { SELF_BUNDLE } from '../../src/app/plugin-manager/classify.ts'
 import { EXPERIMENTAL_NAMES, bundle, openWorkspace, plain, row, type WorkspaceHarness } from '../support/plugin-workspace-harness.ts'
 
@@ -1152,6 +1157,214 @@ test('a completed update can be checked and applied again from the same Bundle D
   assert.equal(harness.updateCalls[1]!.version, '1.2.0')
   assert.notEqual(harness.updateCalls[1]!.requestId, firstRequest)
   assert.equal(harness.controller.updateView()?.lastObservedVersion, '1.2.0')
+})
+
+test('an update blocked on pending build scripts requires an explicit approval retry with a fresh request id', async () => {
+  let updateAttempt = 0
+  const harness = await open({
+    columns: 120,
+    rows: 40,
+    bundles: UPDATABLE_BUNDLES(),
+    plugins: [],
+    updateImpl: async (name, version) => {
+      updateAttempt += 1
+      if (updateAttempt === 1) {
+        return {
+          from: '1.0.0',
+          to: version,
+          step: 'install',
+          result: {
+            changed: false,
+            application: 'failed',
+            stage: 'install',
+            target: `${name}@${version}`,
+            pendingBuilds: ['pkg-a'],
+          },
+        }
+      }
+      return {
+        from: '1.0.0',
+        to: version,
+        step: 'install',
+        result: {
+          changed: true,
+          application: 'applied',
+          stage: 'install',
+          target: `${name}@${version}`,
+          bundle: name,
+          version,
+        },
+      }
+    },
+  })
+  await openCheckUpdates(harness)
+  harness.vt.sendInput('\r') // choose the exact listed target
+  await harness.waitForFrame()
+  harness.vt.sendInput('\x1b[A') // Cancel -> Confirm update
+  await harness.waitForFrame()
+  harness.vt.sendInput('\r')
+  await vi.waitFor(() => {
+    assert.equal(harness.controller.updateView()?.phase, 'done')
+    assert.equal(harness.controller.updateView()?.readback, 'ready')
+  })
+  await harness.waitForFrame()
+  assert.match(harness.view(), /Pending builds\s+pkg-a/)
+  assert.match(harness.view(), /Approve build scripts & retry update/)
+  assert.equal(harness.updateCalls.length, 1)
+  assert.equal(harness.updateCalls[0]!.approvedBuilds, undefined)
+  const firstRequest = harness.updateCalls[0]!.requestId
+  const snapshotsBefore = harness.snapshotCalls()
+
+  for (let step = 0; step < 3 && !/> Approve build scripts & retry update/m.test(plain(harness.viewport())); step += 1) {
+    harness.vt.sendInput('\x1b[A')
+    await harness.waitForFrame()
+  }
+  assert.match(harness.view(), /> Approve build scripts & retry update/)
+  harness.vt.sendInput('\r')
+  await vi.waitFor(() => {
+    assert.equal(harness.controller.updateView()?.phase, 'done')
+    assert.equal(harness.controller.updateView()?.lastObservedVersion, '1.1.0')
+  })
+  await harness.waitForFrame()
+  assert.equal(harness.panel.currentView(), 'update')
+  assert.equal(harness.updateCalls.length, 2)
+  assert.notEqual(harness.updateCalls[1]!.requestId, firstRequest, 'approval retry uses a fresh request id')
+  assert.deepEqual(harness.updateCalls[1]!.approvedBuilds, ['pkg-a'])
+  assert.equal(harness.updateCalls[1]!.version, '1.1.0')
+  assert.equal(harness.updateCalls[1]!.registry, 'https://registry.example/')
+  assert.ok(harness.snapshotCalls() > snapshotsBefore, 'the approved retry refreshes the authoritative inventory')
+  assert.match(harness.view(), /Observed installed version\s+1\.1\.0/)
+  assert.doesNotMatch(harness.view(), /Approve build scripts & retry update/,
+    'a settled retry no longer offers build-script approval')
+})
+
+test('uppercase U runs a read-only serial batch check with progress, markers and a failed-bundle summary', async () => {
+  const gates = new Map<string, ReturnType<typeof deferred<PluginVersionListFact>>>()
+  const harness = await open({
+    columns: 120,
+    rows: 40,
+    bundles: [
+      bundle({
+        name: 'updatable-a',
+        update: 'registry',
+        version: '1.0.0',
+        source: 'https://registry.example/updatable-a',
+        enabled: false,
+      }),
+      bundle({
+        name: 'updatable-b',
+        update: 'registry',
+        version: '2.0.0',
+        source: 'https://registry.example/updatable-b',
+        enabled: false,
+      }),
+      bundle({
+        name: 'git-only',
+        update: 'git',
+        version: '3.0.0',
+        source: 'https://example.com/git-only.git',
+        enabled: true,
+      }),
+      bundle({
+        name: SELF_BUNDLE,
+        update: 'registry',
+        version: '0.1.0',
+        source: 'file:/tmp/tui',
+        enabled: true,
+        rows: [{ rowId: 'tui-app', moduleName: SELF_BUNDLE, entryId: 'e-tui' }],
+      }),
+    ],
+    plugins: [],
+    versionsImpl: async (name) => {
+      const gate = deferred<PluginVersionListFact>()
+      gates.set(name, gate)
+      return gate.promise
+    },
+  })
+  assert.match(harness.view(), /U check updates/)
+  harness.vt.sendInput('U')
+  await harness.waitForFrame()
+  assert.equal(harness.panel.currentView(), 'list')
+  assert.deepEqual(harness.listVersionCalls.map(call => call.name), ['updatable-a'],
+    'only the first updatable non-self bundle starts; git-managed and self bundles are excluded')
+  assert.ok(harness.listVersionCalls[0]!.signal !== undefined, 'the batch read carries its abort signal')
+  assert.match(harness.view(), /checking 1\/2/)
+  const running = harness.controller.batchUpdateCheckView()!
+  assert.equal(running.running, true)
+  assert.equal(running.checked, 0)
+  assert.equal(running.total, 2)
+  assert.equal(running.currentName, 'updatable-a')
+
+  gates.get('updatable-a')!.resolve({
+    status: 'listed',
+    installed: '1.0.0',
+    registry: 'https://registry.example/',
+    attempts: [{ registry: 'https://registry.example/' }],
+    versions: [
+      { version: '1.1.0', tags: ['latest'], prerelease: false, bundle: true },
+      { version: '1.2.0', tags: [], prerelease: true, bundle: true },
+      { version: '1.3.0', tags: [], prerelease: false, bundle: false },
+    ],
+    omitted: 0,
+  })
+  await vi.waitFor(() => {
+    assert.deepEqual(harness.listVersionCalls.map(call => call.name), ['updatable-a', 'updatable-b'])
+  })
+  await harness.waitForFrame()
+  assert.match(harness.view(), /checking 2\/2/)
+  assert.match(harness.view(), /2 updates/)
+
+  gates.get('updatable-b')!.resolve({
+    status: 'refused',
+    problem: 'network',
+    reason: 'registry offline',
+    attempts: [],
+  })
+  await vi.waitFor(() => assert.equal(harness.controller.batchUpdateCheckView()?.running, false))
+  await harness.waitForFrame()
+  const batch = harness.controller.batchUpdateCheckView()!
+  assert.equal(batch.checked, 2)
+  assert.deepEqual([...batch.outcomes], [
+    ['updatable-a', { kind: 'updates', count: 2 }],
+    ['updatable-b', { kind: 'error', reason: 'registry offline' }],
+  ])
+  assert.match(harness.view(), /Checked 2 bundles · 1 with updates · 1 failed/)
+  assert.match(harness.view(), /U check updates/)
+  assert.equal(harness.updateCalls.length, 0)
+  assert.equal(harness.installCalls.length, 0)
+  assert.deepEqual(harness.setBundle, [])
+  assert.deepEqual(harness.removeBundle, [])
+})
+
+test('lowercase u opens the single update result while uppercase U starts only the batch check', async () => {
+  const harness = await open({ columns: 120, rows: 40, bundles: UPDATABLE_BUNDLES(), plugins: [] })
+  await openCheckUpdates(harness)
+  assert.equal(harness.panel.currentView(), 'update')
+  assert.equal(harness.controller.updateView()?.phase, 'selecting')
+  harness.vt.sendInput('\x1b')
+  await harness.waitForFrame()
+  assert.equal(harness.panel.currentView(), 'details')
+  harness.vt.sendInput('\x1b')
+  await harness.waitForFrame()
+  assert.equal(harness.panel.currentView(), 'list')
+  assert.match(harness.view(), /u update result/)
+  assert.match(harness.view(), /U check updates/)
+
+  const before = harness.listVersionCalls.length
+  harness.vt.sendInput('U')
+  await harness.waitForFrame()
+  assert.equal(harness.panel.currentView(), 'list', 'uppercase U never opens the single update result')
+  await vi.waitFor(() => assert.equal(harness.controller.batchUpdateCheckView()?.running, false))
+  await harness.waitForFrame()
+  assert.equal(harness.listVersionCalls.length, before + 1)
+  assert.equal(harness.listVersionCalls.at(-1)!.name, 'updatable')
+  assert.match(harness.view(), /1 update\b/)
+
+  harness.vt.sendInput('u')
+  await harness.waitForFrame()
+  assert.equal(harness.panel.currentView(), 'update')
+  assert.equal(harness.controller.updateView()?.phase, 'selecting')
+  assert.equal(harness.updateCalls.length, 0)
 })
 
 test('the painted Esc span is the ONE plain-text affordance geometry of the bar', async () => {

@@ -111,6 +111,7 @@ const WORKSPACE_KEYS = {
   search: '/',
   install: 'i',
   update: 'u',
+  batchCheckUpdates: 'U',
   refresh: 'r',
   copy: 'c',
   copyAll: 'C',
@@ -150,6 +151,7 @@ const UPDATE_ACTION = {
   choose: 'update:choose',
   confirm: 'update:confirm',
   execute: 'update:execute',
+  approveBuilds: 'update:approve-builds',
   cancel: 'update:cancel',
   stop: 'update:stop-target',
   acknowledge: 'update:acknowledge',
@@ -849,9 +851,13 @@ export class PluginManagerWorkspacePanel implements Component, Focusable {
       this.openInstallView()
       return
     }
-    if ((data === WORKSPACE_KEYS.update || data === WORKSPACE_KEYS.update.toUpperCase())
-      && this.controller.updateView() !== undefined) {
+    if (data === WORKSPACE_KEYS.update && this.controller.updateView() !== undefined) {
       this.openUpdateResult()
+      return
+    }
+    if (data === WORKSPACE_KEYS.batchCheckUpdates) {
+      this.controller.startBatchUpdateCheck()
+      this.intents.requestRender()
       return
     }
     if (data === WORKSPACE_KEYS.diagnostics) {
@@ -2765,11 +2771,22 @@ export class PluginManagerWorkspacePanel implements Component, Focusable {
         { text: 'Back [Esc]', priority: 100 },
       ]
     }
+    const batchCheck = this.controller.batchUpdateCheckView()
+    const hasBatchTargets = this.controller.model().cards.some(card =>
+      card.target === 'bundle' && card.updatable && !card.isSelf)
     return [
       { text: 'Enter details', priority: 80 },
       { text: '/ search', priority: 70 },
       { text: installHint, priority: 60 },
       ...(this.controller.updateView() === undefined ? [] : [{ text: `${WORKSPACE_KEYS.update} update result`, priority: 55 }]),
+      ...(batchCheck?.running === true
+        ? [{
+          text: `checking ${Math.min(batchCheck.checked + 1, batchCheck.total)}/${batchCheck.total}`,
+          priority: 75,
+        }]
+        : hasBatchTargets
+          ? [{ text: `${WORKSPACE_KEYS.batchCheckUpdates} check updates`, priority: 52 }]
+          : []),
       { text: 'Tab filter', priority: 50 },
       { text: `${WORKSPACE_KEYS.diagnostics} diagnostics`, priority: 45 },
       { text: 'r refresh', priority: 40 },
@@ -2866,6 +2883,13 @@ export class PluginManagerWorkspacePanel implements Component, Focusable {
         const compact = CLIENT_LIST_LABELS[client.status]
         chipText = chipText === '' ? `[Client:${compact}]` : `${chipText} · Client:${compact}`
       }
+    }
+    const batchOutcome = card.target === 'bundle'
+      ? this.controller.batchUpdateCheckView()?.outcomes.get(card.name)
+      : undefined
+    if (batchOutcome?.kind === 'updates') {
+      const hint = `${batchOutcome.count} ${batchOutcome.count === 1 ? 'update' : 'updates'}`
+      chipText = chipText === '' ? hint : `${chipText} · ${hint}`
     }
     let chipWidth = visibleWidth(chipText)
     // The floor guarantee: at an absurdly narrow width the chip yields WHOLE
@@ -3427,6 +3451,11 @@ export class PluginManagerWorkspacePanel implements Component, Focusable {
         this.controller.executeUpdate()
         this.afterUpdateIntent()
         return
+      case UPDATE_ACTION.approveBuilds:
+        if (!this.frameIsCurrent() || !this.paintedUpdateActions.has(UPDATE_ACTION.approveBuilds)) return
+        this.controller.approvePendingUpdateBuilds()
+        this.afterUpdateIntent()
+        return
       case UPDATE_ACTION.cancel:
         this.controller.cancelUpdateConfirmation()
         this.afterUpdateIntent()
@@ -3487,6 +3516,14 @@ export class PluginManagerWorkspacePanel implements Component, Focusable {
         ]
       case 'done':
         return [
+          ...((!update.settling && (update.result?.result.pendingBuilds?.length ?? 0) > 0)
+            ? [{
+              value: UPDATE_ACTION.approveBuilds,
+              label: 'Approve build scripts & retry update',
+              enabled: true,
+              tone: 'warning' as const,
+            }]
+            : []),
           { value: UPDATE_ACTION.copy, label: 'Copy details', enabled: true, tone: 'normal' },
           { value: UPDATE_ACTION.back, label: 'Back', enabled: true, tone: 'normal' },
         ]
@@ -3980,6 +4017,7 @@ export class PluginManagerWorkspacePanel implements Component, Focusable {
    *  releases that must be refused — and any fact that could change a pixel or
    *  an action changes the key as well. */
   private modelStateKey(): string {
+    const batchCheck = this.controller.batchUpdateCheckView()
     return JSON.stringify([
       this.controller.readGeneration(),
       this.controller.model(),
@@ -3987,6 +4025,14 @@ export class PluginManagerWorkspacePanel implements Component, Focusable {
       // painted fact set. A Loader activation change invalidates the old hit
       // map even though the Host inventory did not re-read.
       this.clientExtensions()?.revision() ?? 0,
+      // The read-only batch registry check paints on the list and action bar.
+      batchCheck === undefined ? null : [
+        batchCheck.running,
+        batchCheck.checked,
+        batchCheck.total,
+        batchCheck.currentName ?? null,
+        [...batchCheck.outcomes],
+      ],
     ])
   }
 

@@ -1068,6 +1068,27 @@ test('each release-only Experimental bundle is Experimental only with proven off
   }
 })
 
+test('the rc.3 built-in base bundles stay Official even when the Host reports official:false', () => {
+  for (const name of [
+    '@deepseek-ai/dsh-sdk-preset',
+    '@deepseek-ai/dsh-cua-mcp',
+    '@deepseek-ai/dsh-desktop-host',
+  ]) {
+    const claims = classifyPluginPackages(inputs([{
+      key: bundleValue(name),
+      bundleName: name,
+      entryIds: [],
+      official: false,
+      availability: 'installation',
+      installed: true,
+    }]), [])
+    const claim = claims.get(bundleValue(name))!
+    assert.equal(claim.origin, 'official', `${name} is an official built-in base bundle`)
+    assert.equal(claim.section, 'official', `${name} belongs in Official DSH`)
+    assert.equal(claim.unverified, false)
+  }
+})
+
 
 test('update version eligibility is a pure Host-list narrowing, never an eligibility claim', () => {
   const base: PluginVersionFact = { version: '1.1.0', tags: ['latest'], prerelease: false, bundle: true }
