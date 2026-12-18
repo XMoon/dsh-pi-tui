@@ -78,13 +78,11 @@ interface ExperimentalBundleSupport {
 }
 
 /**
- * The FROZEN official product-support copy (§3) — the historical rc.2 Bxx set
- * plus the rc.3 `@deepseek-ai/dsh-deepseek-chat-import` Web-only member. This is
- * bounded presentation evidence for the exact package identities, NOT Host
- * capability state: it never reads enablement/fiber/availability and never
- * claims a live Host PASS. It is deliberately module-private — no runtime
- * qualification store is built from it (the live ledger stays in
- * `docs/architecture/host-client.md`).
+ * The FROZEN official product-support copy (§3). This is bounded presentation
+ * evidence for the exact package identities, NOT Host capability state: it
+ * never reads enablement/fiber/availability and never claims a live Host PASS.
+ * It is deliberately module-private — no runtime qualification store is built
+ * from it (the live ledger stays in `docs/architecture/host-client.md`).
  */
 const EXPERIMENTAL_BUNDLE_SUPPORT: Readonly<Record<string, ExperimentalBundleSupport>> = Object.freeze({
   '@deepseek-ai/dsh-experimental-voice-input-bundle': {
@@ -101,7 +99,7 @@ const EXPERIMENTAL_BUNDLE_SUPPORT: Readonly<Record<string, ExperimentalBundleSup
     risk: true,
   },
   '@deepseek-ai/dsh-experimental-tool-worktree': {
-    surface: 'create_worktree is a Host tool; the effective Session directory appears through the existing status/path views.',
+    surface: 'enter_worktree and exit_worktree are Host tools; the effective Session directory appears through the existing status/path views.',
     limit: 'No dedicated worktree panel; use Host cwd, not original Session header.',
   },
   '@deepseek-ai/dsh-experimental-cot-translation-bundle': {
@@ -110,7 +108,7 @@ const EXPERIMENTAL_BUNDLE_SUPPORT: Readonly<Record<string, ExperimentalBundleSup
     risk: true,
   },
   '@deepseek-ai/dsh-experimental-terminal-bundle': {
-    surface: 'Host terminal_* tools and their results/jobs use existing Tool/Job views.',
+    surface: 'Host terminal_* and user_terminal_* tools and their results/jobs use existing Tool/Job views.',
     limit: 'No separate terminal workspace. !/!! one-shot shell behavior is unchanged.',
   },
   '@deepseek-ai/dsh-experimental-session-search': {
@@ -150,12 +148,12 @@ const EXPERIMENTAL_BUNDLE_SUPPORT: Readonly<Record<string, ExperimentalBundleSup
     risk: true,
   },
   '@deepseek-ai/dsh-experimental-forge-bundle': {
-    surface: 'Host Git/worktree/change-request capability with an optional Web Forge panel; this TUI has no native Forge panel.',
+    surface: 'Web-only Host Git/worktree/change-request capability with a Forge panel; PiTui has no native Forge panel.',
     limit: 'Requires a Git repository; GitHub authorization/writes and worktree/Session ownership are external. Only provable state is shown; no TUI approval flow is promised.',
     risk: true,
   },
   '@deepseek-ai/dsh-timeline': {
-    surface: 'Official task tree and progress reports; PiTui has no native Timeline panel.',
+    surface: 'Host timeline_* tools and /timeline are a Web task-tracking view; PiTui has no native Timeline panel.',
     limit: 'The Web task tracking interface is not reproduced by enabling this bundle.',
   },
   '@deepseek-ai/dsh-read-aloud-bundle': {

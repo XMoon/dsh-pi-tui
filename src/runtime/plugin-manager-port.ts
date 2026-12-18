@@ -360,8 +360,17 @@ export interface PluginManagerPort {
    * own `listVersions` answer named (or null for pnpm's configuration).
    * `requestId` names the update progress and its target installation; the
    * Host alone performs the write, its automatic restore and the final result.
+   * `approvedBuilds`, when supplied, explicitly allows those pending package
+   * build scripts for this attempt (the same exact-set approval contract as
+   * `PluginInstallRequest.approvedBuilds`).
    */
-  updateBundle(name: string, version: string, registry: string | null, requestId: string): Promise<PluginUpdateResultFact>
+  updateBundle(
+    name: string,
+    version: string,
+    registry: string | null,
+    requestId: string,
+    approvedBuilds?: readonly string[],
+  ): Promise<PluginUpdateResultFact>
   /** Subscribe to the official update step announcements. */
   subscribeUpdate(listener: (progress: PluginUpdateProgressFact) => void): () => void
   /**

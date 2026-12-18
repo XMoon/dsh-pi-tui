@@ -8,9 +8,9 @@
  *  2. ≥1 observation whose Loader `entryId` is owned by
  *     exactly this one card                                 → TUI & Extensions
  *  3. Host `official:true` AND the official release's
- *     `EXPERIMENTAL_BUNDLES` (or one of the three historical
- *     Bxx exceptions)                                       → Experimental
- *  4. Host `official:true`, or an exact rc.2 built-in base
+ *     `EXPERIMENTAL_BUNDLES` (or one of the two legacy
+ *     on-demand subagent exceptions)                        → Experimental
+ *  4. Host `official:true`, or an exact built-in base
  *     bundle id proven by Host inventory                    → Official DSH
  *  5. a profile-owned bundle the Host proves is not
  *     official (own `installed`/`source`)                   → Third-party
@@ -25,8 +25,8 @@
  * zero or several cards classifies none of them.
  *
  * Experimental IDENTITY is owned by the official release's read-only
- * `EXPERIMENTAL_BUNDLES` set; `EXPERIMENTAL_BUNDLE_IDS` is only the older
- * version-limited PRESENTATION order (it selects no section). Neither list
+ * `EXPERIMENTAL_BUNDLES` set; `EXPERIMENTAL_BUNDLE_IDS` is only the legacy
+ * PRESENTATION order (it selects no section). Neither list
  * creates a card, fills a missing `installTarget`/version, or grants official
  * provenance: a `@deepseek-ai/` scope and an `experimental` substring prove
  * nothing on their own.
@@ -63,13 +63,12 @@ export type PluginOrigin = 'official' | 'third-party' | 'unknown'
 
 /**
  * The legacy B01–B14 Optional/On-demand identities, in the frozen display
- * order (§4.4). This is the historical presentation order carried over from the
- * 0.2.2-rc.2 line. It is the LEGACY PRESENTATION ORDER only: official
- * Experimental identity now comes from the installed release's
- * `EXPERIMENTAL_BUNDLES` (a new release member such as the rc.3
- * `@deepseek-ai/dsh-deepseek-chat-import` is Experimental by that set, not by
- * this list), and it is never catalog authority — a missing Host item is a
- * catalog discrepancy, not a generated card.
+ * order (§4.4). This is the historical presentation order carried over from
+ * the 0.2 line. It is the LEGACY PRESENTATION ORDER only: official
+ * Experimental identity comes from the installed release's
+ * `EXPERIMENTAL_BUNDLES` (a release member omitted here is Experimental by
+ * that set, not by this list), and it is never catalog authority — a missing
+ * Host item is a catalog discrepancy, not a generated card.
  */
 export const EXPERIMENTAL_BUNDLE_IDS: readonly string[] = Object.freeze([
   '@deepseek-ai/dsh-experimental-voice-input-bundle',
@@ -88,10 +87,11 @@ export const EXPERIMENTAL_BUNDLE_IDS: readonly string[] = Object.freeze([
 ])
 
 /**
- * The exact built-in base bundle ids carried over from the 0.2.2-rc.2 line (the
- * shipped `PROFILE_TEMPLATES` bundle sets plus the default profile bundle).
- * `official:false` on these is NOT third-party evidence: the DSH installation
- * ships them. This list is version-limited evidence, never a name heuristic.
+ * The exact built-in base bundle ids shipped by the DSH installation (the
+ * profile-template bundle sets, the default profile bundle and the rc.3
+ * built-in base bundles). `official:false` on these is NOT third-party
+ * evidence: the DSH installation ships them. This list is version-limited
+ * evidence, never a name heuristic.
  */
 export const OFFICIAL_BASE_BUNDLE_IDS: readonly string[] = Object.freeze([
   '@deepseek-ai/dsh-base',
@@ -100,21 +100,18 @@ export const OFFICIAL_BASE_BUNDLE_IDS: readonly string[] = Object.freeze([
   '@deepseek-ai/dsh-headless',
   '@deepseek-ai/dsh-sdk-app',
   '@deepseek-ai/dsh-sdk-minimal',
+  '@deepseek-ai/dsh-sdk-preset',
+  '@deepseek-ai/dsh-cua-mcp',
+  '@deepseek-ai/dsh-desktop-host',
 ])
 
 const OFFICIAL_BASE = new Set(OFFICIAL_BASE_BUNDLE_IDS)
 
 /**
- * The three legacy Bxx identities the release's `EXPERIMENTAL_BUNDLES` does not
- * list but the TUI has always presented in Experimental.
- *
- * Official `@deepseek-ai/dsh-official-bundles@0.2.2-rc.1` omits B07
- * (`@deepseek-ai/dsh-experimental-terminal-bundle`) from `EXPERIMENTAL_BUNDLES`
- * and lists it in the Web-only `HIDDEN_BUNDLES` (no Web Plugin Manager page).
- * The TUI does not copy that Web hidden policy: B07 has always been presented
- * in the frozen B01–B14 Experimental catalog with TUI-specific support copy, so
- * it is a compatibility exception alongside the two external on-demand
- * subagents. All other Experimental identity comes from upstream
+ * The two legacy on-demand subagent identities the release's
+ * `EXPERIMENTAL_BUNDLES` does not list but the TUI has always presented in
+ * Experimental. These external on-demand subagents are compatibility
+ * exceptions; all other Experimental identity comes from upstream
  * `EXPERIMENTAL_BUNDLES`. Historical exceptions only; no other name may be
  * added here.
  */
@@ -202,8 +199,8 @@ function aggregate(observations: readonly TuiExtensionObservation[]): TuiExtensi
 }
 
 /**
- * Resolve whose package one card provably is. `official` and the exact rc.2
- * base ids are official evidence; a profile-owned bundle with its own Host
+ * Resolve whose package one card provably is. `official` and the exact
+ * built-in base ids are official evidence; a profile-owned bundle with its own Host
  * `source` is third-party evidence; everything else is `unknown` (audited,
  * never guessed from a package scope or an `experimental` substring).
  */

@@ -111,6 +111,7 @@ const WORKSPACE_KEYS = {
   search: '/',
   install: 'i',
   update: 'u',
+  batchCheckUpdates: 'U',
   refresh: 'r',
   copy: 'c',
   copyAll: 'C',
@@ -150,6 +151,7 @@ const UPDATE_ACTION = {
   choose: 'update:choose',
   confirm: 'update:confirm',
   execute: 'update:execute',
+  approveBuilds: 'update:approve-builds',
   cancel: 'update:cancel',
   stop: 'update:stop-target',
   acknowledge: 'update:acknowledge',
@@ -849,9 +851,13 @@ export class PluginManagerWorkspacePanel implements Component, Focusable {
       this.openInstallView()
       return
     }
-    if ((data === WORKSPACE_KEYS.update || data === WORKSPACE_KEYS.update.toUpperCase())
-      && this.controller.updateView() !== undefined) {
+    if (data === WORKSPACE_KEYS.update && this.controller.updateView() !== undefined) {
       this.openUpdateResult()
+      return
+    }
+    if (data === WORKSPACE_KEYS.batchCheckUpdates) {
+      this.controller.startBatchUpdateCheck()
+      this.intents.requestRender()
       return
     }
     if (data === WORKSPACE_KEYS.diagnostics) {
@@ -2462,13 +2468,13 @@ export class PluginManagerWorkspacePanel implements Component, Focusable {
       this.updateConfirmSelection = 1
       this.updateConfirmOffset = 0
       this.updateActionSelection = 0
+      this.updateOffset = 0
       if (update?.phase === 'selecting') {
         const list = update.versions
         const index = list?.status === 'listed' && update.selectedExactVersion !== undefined
           ? list.versions.findIndex(version => version.version === update.selectedExactVersion)
           : -1
         this.updateSelection = index >= 0 ? index : 0
-        this.updateOffset = 0
       }
       changed = true
     }
@@ -2765,11 +2771,22 @@ export class PluginManagerWorkspacePanel implements Component, Focusable {
         { text: 'Back [Esc]', priority: 100 },
       ]
     }
+    const batchCheck = this.controller.batchUpdateCheckView()
+    const hasBatchTargets = this.controller.model().cards.some(card =>
+      card.target === 'bundle' && card.updatable && !card.isSelf)
     return [
       { text: 'Enter details', priority: 80 },
       { text: '/ search', priority: 70 },
       { text: installHint, priority: 60 },
       ...(this.controller.updateView() === undefined ? [] : [{ text: `${WORKSPACE_KEYS.update} update result`, priority: 55 }]),
+      ...(batchCheck?.running === true
+        ? [{
+          text: `checking ${Math.min(batchCheck.checked + 1, batchCheck.total)}/${batchCheck.total}`,
+          priority: 75,
+        }]
+        : hasBatchTargets
+          ? [{ text: `${WORKSPACE_KEYS.batchCheckUpdates} check updates`, priority: 52 }]
+          : []),
       { text: 'Tab filter', priority: 50 },
       { text: `${WORKSPACE_KEYS.diagnostics} diagnostics`, priority: 45 },
       { text: 'r refresh', priority: 40 },
@@ -2866,6 +2883,13 @@ export class PluginManagerWorkspacePanel implements Component, Focusable {
         const compact = CLIENT_LIST_LABELS[client.status]
         chipText = chipText === '' ? `[Client:${compact}]` : `${chipText} · Client:${compact}`
       }
+    }
+    const batchOutcome = card.target === 'bundle'
+      ? this.controller.batchUpdateCheckView()?.outcomes.get(card.name)
+      : undefined
+    if (batchOutcome?.kind === 'updates') {
+      const hint = `${batchOutcome.count} ${batchOutcome.count === 1 ? 'update' : 'updates'}`
+      chipText = chipText === '' ? hint : `${chipText} · ${hint}`
     }
     let chipWidth = visibleWidth(chipText)
     // The floor guarantee: at an absurdly narrow width the chip yields WHOLE
@@ -3184,6 +3208,7 @@ export class PluginManagerWorkspacePanel implements Component, Focusable {
     this.updateConfirmSelection = 1
     this.updateConfirmOffset = 0
     this.updateActionSelection = 0
+    this.paintedUpdateActionValues = []
     this.updateOffset = 0
     const list = update.versions
     const index = list !== undefined && list.status === 'listed' && update.selectedExactVersion !== undefined
@@ -3427,6 +3452,11 @@ export class PluginManagerWorkspacePanel implements Component, Focusable {
         this.controller.executeUpdate()
         this.afterUpdateIntent()
         return
+      case UPDATE_ACTION.approveBuilds:
+        if (!this.frameIsCurrent() || !this.paintedUpdateActions.has(UPDATE_ACTION.approveBuilds)) return
+        this.controller.approvePendingUpdateBuilds()
+        this.afterUpdateIntent()
+        return
       case UPDATE_ACTION.cancel:
         this.controller.cancelUpdateConfirmation()
         this.afterUpdateIntent()
@@ -3487,6 +3517,14 @@ export class PluginManagerWorkspacePanel implements Component, Focusable {
         ]
       case 'done':
         return [
+          ...((!update.settling && (update.result?.result.pendingBuilds?.length ?? 0) > 0)
+            ? [{
+              value: UPDATE_ACTION.approveBuilds,
+              label: 'Approve build scripts & retry update',
+              enabled: true,
+              tone: 'warning' as const,
+            }]
+            : []),
           { value: UPDATE_ACTION.copy, label: 'Copy details', enabled: true, tone: 'normal' },
           { value: UPDATE_ACTION.back, label: 'Back', enabled: true, tone: 'normal' },
         ]
@@ -3524,11 +3562,24 @@ export class PluginManagerWorkspacePanel implements Component, Focusable {
     const actionRowsFor = (count: number): number => Math.min(count, afterHeader)
     let built = this.updateLayout(update, plan.width, actions, false)
     const fullContentViewport = Math.max(0, afterHeader - actionRowsFor(actions.length))
+    const currentOffset = update.phase === 'confirm' ? this.updateConfirmOffset : this.updateOffset
+    const visibleOffset = Math.min(
+      Math.max(0, currentOffset),
+      Math.max(0, built.contentLength - fullContentViewport),
+    )
     const riskVisible = built.riskStart < 0
-      || (fullContentViewport > 0 && built.riskStart >= this.updateConfirmOffset && built.riskEnd < this.updateConfirmOffset + fullContentViewport)
-    if (update.phase === 'confirm' && !riskVisible && actions.some(action => action.value === UPDATE_ACTION.execute)) {
-      // The confirmation's consequence is inseparable from its primary action.
-      actions = actions.filter(action => action.value !== UPDATE_ACTION.execute)
+      || (fullContentViewport > 0 && built.riskStart >= visibleOffset && built.riskEnd < visibleOffset + fullContentViewport)
+    const hasPendingApproval = update.phase === 'done'
+      && !update.settling
+      && (update.result?.result.pendingBuilds?.length ?? 0) > 0
+    const requiredPrimary = update.phase === 'confirm'
+      ? UPDATE_ACTION.execute
+      : hasPendingApproval ? UPDATE_ACTION.approveBuilds : undefined
+    let withheldApproval = false
+    if (requiredPrimary !== undefined && !riskVisible && actions.some(action => action.value === requiredPrimary)) {
+      // The confirmation/approval consequence is inseparable from its primary action.
+      actions = actions.filter(action => action.value !== requiredPrimary)
+      withheldApproval = requiredPrimary === UPDATE_ACTION.approveBuilds
       built = this.updateLayout(update, plan.width, actions, true)
     }
     this.currentUpdateActions = actions
@@ -3563,8 +3614,12 @@ export class PluginManagerWorkspacePanel implements Component, Focusable {
     const cancelIndex = visibleList.findIndex(action => action.value === UPDATE_ACTION.cancel)
     const safeDefault = update.phase === 'confirm'
       ? Math.max(0, cancelIndex)
-      : Math.min(this.updateActionSelection, Math.max(0, visibleList.length - 1))
-    const selection = previousIndex >= 0 ? previousIndex : safeDefault
+      : hasPendingApproval
+        ? Math.max(0, visibleList.length - 1)
+        : Math.min(this.updateActionSelection, Math.max(0, visibleList.length - 1))
+    const selection = withheldApproval
+      ? Math.max(0, visibleList.length - 1)
+      : previousIndex >= 0 ? previousIndex : safeDefault
     this.updateActionSelection = Math.min(selection, Math.max(0, visibleList.length - 1))
     // In `selecting` the keyboard really owns the VERSION list: the pinned
     // actions are pointer-only labels, so they never paint a second cursor.
@@ -3694,9 +3749,30 @@ export class PluginManagerWorkspacePanel implements Component, Focusable {
         }
       }
     } else if (update.phase === 'done') {
+      const pendingBuilds = update.result?.result.pendingBuilds
+      const showPendingApproval = pendingBuilds !== undefined && pendingBuilds.length > 0 && !update.settling
+      if (showPendingApproval) {
+        if (withheldPrimary) {
+          pushWrapped(
+            'The approval disclosure does not fit this frame. Enlarge the terminal to read it; build-script approval is withheld until the whole disclosure is visible.',
+            color.warning,
+          )
+        }
+        riskStart = content.length
+        content.push(color.warning('Build scripts blocked for:'))
+        for (const name of pendingBuilds) {
+          content.push(...wrapTextWithAnsi(`- ${sanitizedPhysicalLine(name)}`, width).map(line => color.warning(line)))
+        }
+        pushWrapped(
+          'These packages execute scripts with your user privileges. Approve only when you trust them.',
+          color.warning,
+        )
+        riskEnd = content.length - 1
+        content.push('')
+      }
       content.push(color.textStrong('Target result'))
       if (update.result !== undefined) {
-        content.push(...updateChangeFacts(update.result.result, width))
+        content.push(...updateChangeFacts(update.result.result, width, !showPendingApproval))
       } else {
         content.push(color.warning('No official update result was received.'))
       }
@@ -3980,6 +4056,7 @@ export class PluginManagerWorkspacePanel implements Component, Focusable {
    *  releases that must be refused — and any fact that could change a pixel or
    *  an action changes the key as well. */
   private modelStateKey(): string {
+    const batchCheck = this.controller.batchUpdateCheckView()
     return JSON.stringify([
       this.controller.readGeneration(),
       this.controller.model(),
@@ -3987,6 +4064,14 @@ export class PluginManagerWorkspacePanel implements Component, Focusable {
       // painted fact set. A Loader activation change invalidates the old hit
       // map even though the Host inventory did not re-read.
       this.clientExtensions()?.revision() ?? 0,
+      // The read-only batch registry check paints on the list and action bar.
+      batchCheck === undefined ? null : [
+        batchCheck.running,
+        batchCheck.checked,
+        batchCheck.total,
+        batchCheck.currentName ?? null,
+        [...batchCheck.outcomes],
+      ],
     ])
   }
 
@@ -4321,7 +4406,7 @@ function factLines(label: string, value: string, tone: 'normal' | 'dim' | 'succe
 }
 
 /** The independent facts of ONE official change result (target or restore). */
-function updateChangeFacts(change: PluginChangeFact, width: number): string[] {
+function updateChangeFacts(change: PluginChangeFact, width: number, includePendingBuilds = true): string[] {
   const lines: string[] = []
   lines.push(...factLines(
     'Outcome',
@@ -4347,7 +4432,7 @@ function updateChangeFacts(change: PluginChangeFact, width: number): string[] {
     if (result.logPath !== undefined) lines.push(...factLines('Full log', result.logPath, 'dim', width))
   }
   if (change.error !== undefined) lines.push(...factLines('Error', errorText(change.error), 'error', width))
-  if (change.pendingBuilds !== undefined && change.pendingBuilds.length > 0) {
+  if (includePendingBuilds && change.pendingBuilds !== undefined && change.pendingBuilds.length > 0) {
     lines.push(...factLines('Pending builds', change.pendingBuilds.join(', '), 'warning', width))
   }
   for (const warning of change.warnings ?? []) lines.push(...factLines('Warning', warning, 'warning', width))

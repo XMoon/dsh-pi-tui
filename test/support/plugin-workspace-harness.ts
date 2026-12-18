@@ -97,9 +97,15 @@ export interface WorkspaceHarnessOptions {
   readonly cancelImpl?: (requestId: string) => Promise<{ status: 'cancelled' | 'too-late' | 'not-running' }>
   readonly inspectImpl?: (spec: string) => Promise<PluginSpecInspectionFact>
   /** Replaces the fixture version list (the Host's own answer). */
-  readonly versionsImpl?: (name: string) => Promise<PluginVersionListFact>
+  readonly versionsImpl?: (name: string, signal?: AbortSignal) => Promise<PluginVersionListFact>
   /** Replaces the fixture update write (the Host's own settlement). */
-  readonly updateImpl?: (name: string, version: string, registry: string | null, requestId: string) => Promise<PluginUpdateResultFact>
+  readonly updateImpl?: (
+    name: string,
+    version: string,
+    registry: string | null,
+    requestId: string,
+    approvedBuilds?: readonly string[],
+  ) => Promise<PluginUpdateResultFact>
   /** A REAL Host-backed port (an L6 source->sink test supplies it); the
    *  default fake catalog below is never used in that case. */
   readonly port?: PluginManagerPort
@@ -126,9 +132,15 @@ export interface WorkspaceHarness {
   readonly snapshotCalls: () => number
   readonly installCalls: Array<{ requestId: string; spec: string; approvedBuilds?: readonly string[] }>
   /** Every Host version-list read (`name`). */
-  readonly listVersionCalls: Array<{ name: string }>
+  readonly listVersionCalls: Array<{ name: string; signal?: AbortSignal }>
   /** Every official update write, with its exact target/registry/request id. */
-  readonly updateCalls: Array<{ name: string; version: string; registry: string | null; requestId: string }>
+  readonly updateCalls: Array<{
+    name: string
+    version: string
+    registry: string | null
+    requestId: string
+    approvedBuilds?: readonly string[]
+  }>
   readonly emitUpdate: (progress: PluginUpdateProgressFact) => void
   readonly updateSubscriptions: () => number
   readonly setBundle: Array<{ name: string; enabled: boolean }>
@@ -193,8 +205,14 @@ export async function openWorkspace(options: WorkspaceHarnessOptions = {}): Prom
   const updateListeners = new Set<(progress: PluginUpdateProgressFact) => void>()
   const invalidateListeners = new Set<() => void>()
   const installCalls: Array<{ requestId: string; spec: string; approvedBuilds?: readonly string[] }> = []
-  const listVersionCalls: Array<{ name: string }> = []
-  const updateCalls: Array<{ name: string; version: string; registry: string | null; requestId: string }> = []
+  const listVersionCalls: Array<{ name: string; signal?: AbortSignal }> = []
+  const updateCalls: Array<{
+    name: string
+    version: string
+    registry: string | null
+    requestId: string
+    approvedBuilds?: readonly string[]
+  }> = []
   let snapshotCalls = 0
   const setBundle: Array<{ name: string; enabled: boolean }> = []
   const setPlugin: Array<{ entryId: string; enabled: boolean }> = []
@@ -236,9 +254,9 @@ export async function openWorkspace(options: WorkspaceHarnessOptions = {}): Prom
         : options.cancelImpl(requestId)
     },
     subscribeInstall: (listener) => { installListeners.add(listener); return () => installListeners.delete(listener) },
-    listVersions: async (name) => {
-      listVersionCalls.push({ name })
-      if (options.versionsImpl !== undefined) return options.versionsImpl(name)
+    listVersions: async (name, signal) => {
+      listVersionCalls.push({ name, ...(signal === undefined ? {} : { signal }) })
+      if (options.versionsImpl !== undefined) return options.versionsImpl(name, signal)
       return {
         status: 'listed' as const,
         installed: '1.0.0',
@@ -254,10 +272,16 @@ export async function openWorkspace(options: WorkspaceHarnessOptions = {}): Prom
         omitted: 0,
       }
     },
-    updateBundle: async (name, version, registry, requestId) => {
-      updateCalls.push({ name, version, registry, requestId })
+    updateBundle: async (name, version, registry, requestId, approvedBuilds) => {
+      updateCalls.push({
+        name,
+        version,
+        registry,
+        requestId,
+        ...(approvedBuilds === undefined ? {} : { approvedBuilds }),
+      })
       const result = options.updateImpl !== undefined
-        ? await options.updateImpl(name, version, registry, requestId)
+        ? await options.updateImpl(name, version, registry, requestId, approvedBuilds)
         : {
           from: '1.0.0',
           to: version,

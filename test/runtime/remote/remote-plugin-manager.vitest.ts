@@ -637,6 +637,30 @@ test('the Remote update write forwards the exact version, Host-answered registry
   assert.equal(fact.result.target, 'bundle-a@1.2.0')
 })
 
+test('the Remote update write forwards approvedBuilds only when the caller supplies them', async () => {
+  const remote = remoteFixture()
+  const port = portOf(remote)
+  const original = remote.pluginManager.updateBundle
+  const calls: unknown[][] = []
+  remote.pluginManager.updateBundle = async (...values) => { calls.push(values); return original(...values) }
+
+  await port.updateBundle('bundle-a', '1.2.0', 'https://r.example', 'req-approved', ['esbuild', 'sharp'])
+  await port.updateBundle('bundle-a', '1.2.0', 'https://r.example', 'req-plain')
+
+  assert.deepEqual(calls[0], [
+    'bundle-a',
+    '1.2.0',
+    { registry: 'https://r.example', requestId: 'req-approved', approvedBuilds: ['esbuild', 'sharp'] },
+  ])
+  assert.deepEqual(calls[1], [
+    'bundle-a',
+    '1.2.0',
+    { registry: 'https://r.example', requestId: 'req-plain' },
+  ])
+  assert.equal(Object.hasOwn(calls[1]![2] as object, 'approvedBuilds'), false,
+    'an unapproved update keeps the rc.2 option shape without an approvedBuilds key')
+})
+
 test('subscribeUpdate maps the forwarded update state and releases exactly one listener', () => {
   const remote = remoteFixture()
   const port = portOf(remote)

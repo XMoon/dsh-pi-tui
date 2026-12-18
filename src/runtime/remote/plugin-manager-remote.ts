@@ -1,7 +1,7 @@
 /**
- * The experimental Remote Plugin Manager adapter (Pre-M3 PR2): the semantic
- * {@link PluginManagerPort} over the official generated `pluginManager`
- * Remote face, mapped through the SAME pure mapping as the Direct adapter.
+ * The Remote Plugin Manager adapter: the semantic {@link PluginManagerPort}
+ * over the official generated `pluginManager` Remote face, mapped through the
+ * same pure mapping as the official Host facts.
  *
  * The generated Remote is the client half of the official Host service, so
  * this adapter owns no package/profile truth, no install state machine and no
@@ -9,11 +9,10 @@
  * controller's operation-failure entry point) and the official Host remains
  * the only authority for installed/enabled truth.
  *
- * Composed by the experimental M3 Remote application runtime
+ * Composed by the application Remote runtime
  * (`src/app/remote/m3a-semantics.ts`) and served through
- * `Backend.pluginManager` to the one existing Plugin Manager surface. Direct
- * remains the production/default backend and there is still no public Remote
- * selector, so no normal startup reaches this adapter.
+ * `Backend.pluginManager` to the one existing Plugin Manager surface. Daemon
+ * is the sole public interactive backend.
  *
  * Full contract: docs/architecture/host-client.md (Host authority and
  * currentness) and docs/architecture/surfaces.md (controller/workspace).
@@ -239,12 +238,21 @@ export class RemotePluginManagerPort implements PluginManagerPort {
   }
 
   /** The ONE official update write; a superseded reply is indeterminate, never success. */
-  async updateBundle(name: string, version: string, registry: string | null, requestId: string): Promise<PluginUpdateResultFact> {
-    return detachPluginUpdateResult(await this.currentness('updateBundle', () => this.remote.pluginManager.updateBundle(
-      name,
-      version,
-      { registry, requestId: pluginInstallRequestId(requestId) },
-    )))
+  async updateBundle(
+    name: string,
+    version: string,
+    registry: string | null,
+    requestId: string,
+    approvedBuilds?: readonly string[],
+  ): Promise<PluginUpdateResultFact> {
+    const options: UpdateBundleOptions = {
+      registry,
+      requestId: pluginInstallRequestId(requestId),
+      ...(approvedBuilds === undefined ? {} : { approvedBuilds: [...approvedBuilds] }),
+    }
+    return detachPluginUpdateResult(
+      await this.currentness('updateBundle', () => this.remote.pluginManager.updateBundle(name, version, options)),
+    )
   }
 
   subscribeInstall(listener: (event: PluginInstallEvent) => void): () => void {
