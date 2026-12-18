@@ -48,8 +48,8 @@ pair() {
 reload_title='the production /reload-client command keeps the peer Session and held Turn while replacing only the requested Client'
 
 case "$SPLIT_LANE" in
-  core)
-    run_full core split-process-core --maxWorkers=4
+  core-*)
+    run_full "$SPLIT_LANE" split-process-core --maxWorkers=2 --shard="${SPLIT_SHARD:?}"
     ;;
   business-*)
     run_full "$SPLIT_LANE" split-process-business --maxWorkers=4 --shard="${SPLIT_SHARD:?}"

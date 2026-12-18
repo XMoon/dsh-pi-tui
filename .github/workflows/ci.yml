@@ -1153,6 +1153,97 @@ jobs:
           overwrite: true
           retention-days: 3
 
+  # The ordinary npm regression gate runs 3-shard `split-process-core` on Ubuntu
+  # directly against the exact candidate, strictly mutually exclusive with the
+  # Release/manual `split-process` job below (and never triggering upgrade builds).
+  split-process-core:
+    name: Host/Client packed Split (${{ matrix.lane }})
+    needs:
+      - dsh-context
+      - candidate
+    if: ${{ always() && needs.dsh-context.result == 'success' && needs.candidate.result == 'success' && needs.dsh-context.outputs.mode == 'npm' && !((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')) || (github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/heads/') && inputs.run_split_process)) }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - lane: core-1
+            shard: '1/3'
+          - lane: core-2
+            shard: '2/3'
+          - lane: core-3
+            shard: '3/3'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      DSH_MODE: ${{ needs.dsh-context.outputs.mode }}
+      SPLIT_LANE: ${{ matrix.lane }}
+      SPLIT_SHARD: ${{ matrix.shard }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Setup pnpm and Node.js
+        uses: pnpm/setup@v2
+        with:
+          runtime: node@24
+          cache: true
+          install: false
+      - name: Prepare DSH dependency environment
+        run: node scripts/ci-deps.mjs --mode npm --workspace "$GITHUB_WORKSPACE"
+      - name: Allocate private qualification directories
+        run: |
+          set -euo pipefail
+          test "$(id -u)" != 0
+          root="$(mktemp -d "$HOME/.split.XXXXXXXX")"
+          root="$(cd "$root" && pwd -P)"
+          mkdir -m 700 "$root"/{inputs,scenes,cache,reports,tools}
+          {
+            echo "SPLIT_ROOT=$root"
+            echo "SPLIT_VITEST_PNPM_CACHE_ROOT=$root/cache"
+          } >> "$GITHUB_ENV"
+      - name: Install real terminal prerequisites
+        run: |
+          set -euo pipefail
+          command -v lsof
+          if ! command -v tmux; then
+            sudo apt-get update && sudo apt-get install -y tmux
+          fi
+          tmux -V
+      - name: Download the candidate
+        uses: actions/download-artifact@v8
+        with:
+          name: dsh-pi-tui-candidate
+          path: ${{ env.SPLIT_ROOT }}/inputs/new
+      - name: Prove immutable qualification input
+        env:
+          EXPECTED_SHA256: ${{ needs.candidate.outputs.sha256 }}
+          EXPECTED_TARBALL: ${{ needs.candidate.outputs.tarball }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          tarballs=("$SPLIT_ROOT/inputs/new/"xmoon76-dsh-pi-tui-*.tgz)
+          test "${#tarballs[@]}" = 1
+          test "$(basename "${tarballs[0]}")" = "$EXPECTED_TARBALL"
+          echo "$EXPECTED_SHA256  ${tarballs[0]}" | shasum -a 256 -c -
+          chmod 0444 "${tarballs[0]}"
+          echo "SPLIT_VITEST_CANDIDATE_TGZ=${tarballs[0]}" >> "$GITHUB_ENV"
+      - name: Run packed Split Core qualification
+        run: bash scripts/ci-split-qualification.sh
+      - name: Upload the Split qualification failure reports
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: split-process-failure-${{ matrix.lane }}
+          path: ${{ env.SPLIT_ROOT }}/reports/*.json
+          if-no-files-found: ignore
+          overwrite: true
+          retention-days: 7
+      - name: Re-prove the candidate was not replaced during qualification
+        env:
+          EXPECTED_SHA256: ${{ needs.candidate.outputs.sha256 }}
+        run: echo "$EXPECTED_SHA256  $SPLIT_VITEST_CANDIDATE_TGZ" | shasum -a 256 -c -
+
   # The required Release gate uses native project discovery and sharding;
   # a manual nonempty selector proves only its one discovered file.
   split-process:
@@ -1164,7 +1255,7 @@ jobs:
     if: ${{ always() && needs.dsh-context.result == 'success' && needs.candidate.result == 'success' && needs.dsh-context.outputs.mode == 'npm' && ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')) || (github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/heads/') && inputs.run_split_process)) && ((github.event_name == 'workflow_dispatch' && inputs.split_process_test_file != '' && needs['split-upgrade-inputs'].result == 'skipped') || ((github.event_name != 'workflow_dispatch' || inputs.split_process_test_file == '') && needs['split-upgrade-inputs'].result == 'success')) }}
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(github.event_name == 'workflow_dispatch' && inputs.split_process_test_file == 'core' && '{"include":[{"lane":"core","os":"ubuntu-latest"}]}' || github.event_name == 'workflow_dispatch' && inputs.split_process_test_file != '' && '{"include":[{"lane":"selected","os":"ubuntu-latest"}]}' || '{"include":[{"lane":"core","os":"ubuntu-latest"},{"lane":"business-1","os":"ubuntu-latest","shard":"1/3"},{"lane":"business-2","os":"ubuntu-latest","shard":"2/3"},{"lane":"business-3","os":"ubuntu-latest","shard":"3/3"},{"lane":"optional","os":"ubuntu-latest"},{"lane":"browser","os":"ubuntu-latest"},{"lane":"systemd","os":"ubuntu-latest"},{"lane":"upgrade-systemd","os":"ubuntu-latest","compatible":true},{"lane":"upgrade-reload","os":"ubuntu-latest","compatible":true,"mixed":true},{"lane":"upgrade-compat","os":"ubuntu-latest","compatible":true},{"lane":"active-upgrade","os":"ubuntu-latest","active":true},{"lane":"launchd","os":"macos-latest","compatible":true},{"lane":"darwin-native","os":"macos-latest"}]}') }}
+      matrix: ${{ fromJSON(github.event_name == 'workflow_dispatch' && inputs.split_process_test_file == 'core' && '{"include":[{"lane":"core-1","os":"ubuntu-latest","shard":"1/3"},{"lane":"core-2","os":"ubuntu-latest","shard":"2/3"},{"lane":"core-3","os":"ubuntu-latest","shard":"3/3"}]}' || github.event_name == 'workflow_dispatch' && inputs.split_process_test_file != '' && '{"include":[{"lane":"selected","os":"ubuntu-latest"}]}' || '{"include":[{"lane":"core-1","os":"ubuntu-latest","shard":"1/3"},{"lane":"core-2","os":"ubuntu-latest","shard":"2/3"},{"lane":"core-3","os":"ubuntu-latest","shard":"3/3"},{"lane":"business-1","os":"ubuntu-latest","shard":"1/3"},{"lane":"business-2","os":"ubuntu-latest","shard":"2/3"},{"lane":"business-3","os":"ubuntu-latest","shard":"3/3"},{"lane":"optional","os":"ubuntu-latest"},{"lane":"browser","os":"ubuntu-latest"},{"lane":"systemd","os":"ubuntu-latest"},{"lane":"upgrade-systemd","os":"ubuntu-latest","compatible":true},{"lane":"upgrade-reload","os":"ubuntu-latest","compatible":true,"mixed":true},{"lane":"upgrade-compat","os":"ubuntu-latest","compatible":true},{"lane":"active-upgrade","os":"ubuntu-latest","active":true},{"lane":"launchd","os":"macos-latest","compatible":true},{"lane":"darwin-native","os":"macos-latest"}]}') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     env:
@@ -1327,6 +1418,7 @@ jobs:
       - candidate
       - qualify
       - fresh-profile
+      - split-process-core
       - split-process
       - source-checks
       - client-family-compat
@@ -1387,6 +1479,7 @@ jobs:
             --phase "candidate=${{ needs.candidate.result }}" \
             --phase "qualify=${{ needs.qualify.result }}" \
             --phase "fresh-profile=${{ needs['fresh-profile'].result }}" \
+            --phase "split-process-core=${{ needs['split-process-core'].result }}" \
             --phase "split-process=${{ needs['split-process'].result }}" \
             --phase "source-checks=${{ needs['source-checks'].result }}" \
             --phase "compat-smoke=${{ needs['compat-smoke'].result }}" \
@@ -1451,6 +1544,7 @@ jobs:
       - candidate
       - qualify
       - fresh-profile
+      - split-process-core
       - split-process
       - qualified
       - source-checks
@@ -1510,6 +1604,7 @@ jobs:
             --phase "candidate=${{ needs.candidate.result }}" \
             --phase "qualify=${{ needs.qualify.result }}" \
             --phase "fresh-profile=${{ needs['fresh-profile'].result }}" \
+            --phase "split-process-core=${{ needs['split-process-core'].result }}" \
             --phase "split-process=${{ needs['split-process'].result }}" \
             --phase "source-checks=${{ needs['source-checks'].result }}" \
             --phase "compat-smoke=${{ needs['compat-smoke'].result }}" \

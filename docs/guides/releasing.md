@@ -267,16 +267,20 @@ the declared mode. Fresh Profile is required for every npm-mode candidate,
 including ordinary PRs, and is skipped only in Source Mode. Its single-package
 install in a fresh isolated Profile must prove the public Daemon surface.
 The `pi2dsh` ecosystem check is nonblocking, not a release-qualification
-substitute. The packed Split qualification (the `split-process` matrix's
-applicable native Vitest projects and platform/upgrade selections) is required
-for tag publication. To exercise that
-exact gate against a branch's current candidate before tagging, use GitHub
-Actions **Run workflow** on an npm-mode remote branch and enable **Run packed
-Host/Client Split qualification on this npm-mode branch**, leaving
-`split_process_test_file` empty. A non-empty file selector runs that one whole
-tracked Split Vitest file and proves only that file, not the Release gate.
-Ordinary PRs and Source Mode skip the Split job; a manual request on a Source
-Mode or non-branch ref fails explicitly. See the
+substitute. Ordinary npm-mode runs (including pull requests and branch pushes)
+run the 3-shard `split-process-core` gate on Ubuntu against the exact candidate
+without building upgrade pairs. The full packed Split qualification (the
+`split-process` matrix's applicable native Vitest projects, parallel Linux
+systemd/upgrade lanes, and the streamlined macOS `launchd` + `darwin-native`
+lanes) is required for tag publication and is mutually exclusive with
+`split-process-core`. To exercise that exact Release gate against a branch's
+current candidate before tagging, use GitHub Actions **Run workflow** on an
+npm-mode remote branch and enable **Run packed Host/Client Split qualification
+on this npm-mode branch**, leaving `split_process_test_file` empty. Setting
+`split_process_test_file` to `core` runs the 3-shard `split-process-core`
+project; a specific tracked Split Vitest file path runs that one file; neither
+proves the full Release gate. Source Mode skips both Split jobs; a manual
+request on a Source Mode or non-branch ref fails explicitly. See the
 [test guide](./testing.md#split-process-vitest-e2e) for the selection rules. A
 manual run qualifies only its actual candidate; it cannot replace a
 release-tag gate or authorize publication. When the Split job fails, Vitest's

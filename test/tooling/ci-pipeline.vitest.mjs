@@ -31,8 +31,10 @@ import {
   MODE_STATUS,
   RELEASE_PHASES,
   REQUIRED_PHASES,
+  SPLIT_PROCESS_CORE_PHASE,
   SPLIT_PROCESS_PHASE,
   SUMMARY_EXTRA_PHASES,
+  expectedSplitProcessCoreStatus,
   expectedSplitProcessStatus,
   parsePhases,
   verdict,
@@ -44,7 +46,7 @@ const PR_REF = 'refs/pull/464/merge'
 const RELEASE_REF = 'refs/tags/v0.5.5'
 
 /** Every required phase at one result, plus the mode-dependent phases. */
-function phasesAt(result, { mode = 'npm', ref = PR_REF, extra = {} } = {}) {
+function phasesAt(result, { mode = 'npm', ref = PR_REF, eventName = '', runSplitProcess = false, extra = {} } = {}) {
   return [
     ...REQUIRED_PHASES.map(name => ({ name, result })),
     ...(mode === 'npm'
@@ -58,15 +60,26 @@ function phasesAt(result, { mode = 'npm', ref = PR_REF, extra = {} } = {}) {
           { name: 'client-family-compat', result: 'skipped' },
           { name: 'fresh-profile', result: 'skipped' },
         ]),
-    { name: SPLIT_PROCESS_PHASE, result: expectedSplitProcessStatus(mode, ref) },
+    { name: SPLIT_PROCESS_CORE_PHASE, result: expectedSplitProcessCoreStatus(mode, ref, { eventName, runSplitProcess }) },
+    { name: SPLIT_PROCESS_PHASE, result: expectedSplitProcessStatus(mode, ref, { eventName, runSplitProcess }) },
     ...Object.entries(extra).map(([name, value]) => ({ name, result: value })),
   ]
 }
 
+/** Set one named phase result, or remove it when `result` is `absent`. */
+function withPhase(phases, name, result) {
+  if (result === 'absent') return phases.filter(phase => phase.name !== name)
+  return phases.map(phase => phase.name === name ? { ...phase, result } : phase)
+}
+
 /** Set the split-process result, or remove it when `result` is `absent`. */
 function withSplitProcess(phases, result) {
-  if (result === 'absent') return phases.filter(phase => phase.name !== SPLIT_PROCESS_PHASE)
-  return phases.map(phase => phase.name === SPLIT_PROCESS_PHASE ? { ...phase, result } : phase)
+  return withPhase(phases, SPLIT_PROCESS_PHASE, result)
+}
+
+/** Set the split-process-core result, or remove it when `result` is `absent`. */
+function withSplitProcessCore(phases, result) {
+  return withPhase(phases, SPLIT_PROCESS_CORE_PHASE, result)
 }
 
 /** Run the verdict CLI. */
@@ -176,7 +189,7 @@ test('an UNKNOWN mode is refused rather than installed as npm', () => {
 
 test('workflow_dispatch runs split-process on the selected npm branch only when explicitly requested', () => {
   const featureRef = 'refs/heads/fix/split-ci'
-  const passingPhases = withSplitProcess(phasesAt('success', { ref: featureRef }), 'success')
+  const passingPhases = phasesAt('success', { ref: featureRef, eventName: 'workflow_dispatch', runSplitProcess: true })
   const passing = verdict({
     role: 'qualify',
     mode: 'npm',
@@ -204,10 +217,21 @@ test('workflow_dispatch runs split-process on the selected npm branch only when 
     ref: featureRef,
     eventName: 'workflow_dispatch',
     runSplitProcess: true,
-    phases: withSplitProcess(phasesAt('success', { ref: featureRef }), 'skipped'),
+    phases: withSplitProcess(passingPhases, 'skipped'),
   })
   assert.equal(omitted.ok, false, 'the requested manual proof must not silently skip')
   assert.match(omitted.failures.join('\n'), /'split-process' is 'skipped'.*requires 'success'/u)
+
+  const duplicateCore = verdict({
+    role: 'qualify',
+    mode: 'npm',
+    ref: featureRef,
+    eventName: 'workflow_dispatch',
+    runSplitProcess: true,
+    phases: withSplitProcessCore(passingPhases, 'success'),
+  })
+  assert.equal(duplicateCore.ok, false, 'split-process-core and split-process must be mutually exclusive')
+  assert.match(duplicateCore.failures.join('\n'), /'split-process-core' is 'success'.*requires 'skipped'/u)
 
   const forged = verdict({
     role: 'qualify',
@@ -280,53 +304,71 @@ test('a mode-dependent phase with the WRONG status is a failure', () => {
   }
 })
 
-test('the split-process truth table is fail-closed in both directions', () => {
+test('the split-process and split-process-core truth table is mutually exclusive and fail-closed', () => {
   const cases = [
-    // Ordinary refs: the proof MUST be skipped.
-    { name: 'PR npm skipped', mode: 'npm', ref: PR_REF, split: 'skipped', ok: true },
-    { name: 'main npm skipped', mode: 'npm', ref: 'refs/heads/main', split: 'skipped', ok: true },
-    { name: 'next npm skipped', mode: 'npm', ref: 'refs/heads/next', split: 'skipped', ok: true },
-    // Explicit manual branch dispatch: any npm-mode refs/heads/... branch may
-    // request the proof, and the requested result is mandatory.
+    // Ordinary npm refs: split-process-core MUST succeed and split-process MUST be skipped.
+    { name: 'PR npm core=success split=skipped', mode: 'npm', ref: PR_REF, core: 'success', split: 'skipped', ok: true },
+    { name: 'main npm core=success split=skipped', mode: 'npm', ref: 'refs/heads/main', core: 'success', split: 'skipped', ok: true },
+    { name: 'next npm core=success split=skipped', mode: 'npm', ref: 'refs/heads/next', core: 'success', split: 'skipped', ok: true },
+    { name: 'PR npm core=skipped fails', mode: 'npm', ref: PR_REF, core: 'skipped', split: 'skipped', ok: false },
+    { name: 'PR npm core=failure fails', mode: 'npm', ref: PR_REF, core: 'failure', split: 'skipped', ok: false },
+    { name: 'PR npm core=cancelled fails', mode: 'npm', ref: PR_REF, core: 'cancelled', split: 'skipped', ok: false },
+    { name: 'PR npm core=absent fails', mode: 'npm', ref: PR_REF, core: 'absent', split: 'skipped', ok: false },
+    // Explicit manual branch dispatch: split-process MUST succeed and split-process-core MUST be skipped.
     {
-      name: 'feature dispatch requested success', mode: 'npm', ref: 'refs/heads/fix/split-ci',
-      eventName: 'workflow_dispatch', runSplitProcess: true, split: 'success', ok: true,
+      name: 'feature dispatch requested split=success core=skipped', mode: 'npm', ref: 'refs/heads/fix/split-ci',
+      eventName: 'workflow_dispatch', runSplitProcess: true, core: 'skipped', split: 'success', ok: true,
     },
     {
-      name: 'feature dispatch requested skipped fails', mode: 'npm', ref: 'refs/heads/fix/split-ci',
-      eventName: 'workflow_dispatch', runSplitProcess: true, split: 'skipped', ok: false,
+      name: 'feature dispatch requested core=success fails (non-exclusive)', mode: 'npm', ref: 'refs/heads/fix/split-ci',
+      eventName: 'workflow_dispatch', runSplitProcess: true, core: 'success', split: 'success', ok: false,
     },
     {
-      name: 'feature dispatch without input skipped', mode: 'npm', ref: 'refs/heads/fix/split-ci',
-      eventName: 'workflow_dispatch', split: 'skipped', ok: true,
+      name: 'feature dispatch requested split=skipped fails', mode: 'npm', ref: 'refs/heads/fix/split-ci',
+      eventName: 'workflow_dispatch', runSplitProcess: true, core: 'skipped', split: 'skipped', ok: false,
     },
     {
-      name: 'main dispatch requested success', mode: 'npm', ref: 'refs/heads/main',
-      eventName: 'workflow_dispatch', runSplitProcess: true, split: 'success', ok: true,
+      name: 'feature dispatch without input core=success split=skipped', mode: 'npm', ref: 'refs/heads/fix/split-ci',
+      eventName: 'workflow_dispatch', core: 'success', split: 'skipped', ok: true,
     },
-    { name: 'PR npm success is drift', mode: 'npm', ref: PR_REF, split: 'success', ok: false },
-    { name: 'PR npm failure', mode: 'npm', ref: PR_REF, split: 'failure', ok: false },
-    { name: 'PR npm cancelled', mode: 'npm', ref: PR_REF, split: 'cancelled', ok: false },
-    { name: 'PR npm absent', mode: 'npm', ref: PR_REF, split: 'absent', ok: false },
-    // Release tags: the proof MUST be exactly success.
-    { name: 'release tag npm success', mode: 'npm', ref: RELEASE_REF, split: 'success', ok: true },
-    { name: 'prerelease tag npm success', mode: 'npm', ref: 'refs/tags/next-v0.5.5-alpha.1', eventName: 'push', split: 'success', ok: true },
-    { name: 'tag dispatch without opt-in skipped', mode: 'npm', ref: RELEASE_REF, eventName: 'workflow_dispatch', split: 'skipped', ok: true },
-    { name: 'release tag npm skipped', mode: 'npm', ref: RELEASE_REF, split: 'skipped', ok: false },
-    { name: 'release tag npm failure', mode: 'npm', ref: RELEASE_REF, split: 'failure', ok: false },
-    { name: 'release tag npm cancelled', mode: 'npm', ref: RELEASE_REF, split: 'cancelled', ok: false },
-    { name: 'release tag npm absent', mode: 'npm', ref: RELEASE_REF, split: 'absent', ok: false },
-    // Source Mode is qualified by its own lanes; it never claims the npm-only proof.
-    { name: 'source PR skipped', mode: 'source', ref: PR_REF, split: 'skipped', ok: true },
-    { name: 'source release tag skipped', mode: 'source', ref: RELEASE_REF, split: 'skipped', ok: true },
-    { name: 'source PR success', mode: 'source', ref: PR_REF, split: 'success', ok: false },
-    { name: 'source release tag success', mode: 'source', ref: RELEASE_REF, split: 'success', ok: false },
-    { name: 'source release tag failure', mode: 'source', ref: RELEASE_REF, split: 'failure', ok: false },
-    { name: 'source release tag cancelled', mode: 'source', ref: RELEASE_REF, split: 'cancelled', ok: false },
-    { name: 'source release tag absent', mode: 'source', ref: RELEASE_REF, split: 'absent', ok: false },
+    {
+      name: 'main dispatch requested split=success core=skipped', mode: 'npm', ref: 'refs/heads/main',
+      eventName: 'workflow_dispatch', runSplitProcess: true, core: 'skipped', split: 'success', ok: true,
+    },
+    { name: 'PR npm split=success is drift', mode: 'npm', ref: PR_REF, core: 'success', split: 'success', ok: false },
+    { name: 'PR npm split=failure', mode: 'npm', ref: PR_REF, core: 'success', split: 'failure', ok: false },
+    { name: 'PR npm split=cancelled', mode: 'npm', ref: PR_REF, core: 'success', split: 'cancelled', ok: false },
+    { name: 'PR npm split=absent', mode: 'npm', ref: PR_REF, core: 'success', split: 'absent', ok: false },
+    // Release tags: split-process MUST succeed and split-process-core MUST be skipped (core cannot impersonate full).
+    { name: 'release tag npm split=success core=skipped', mode: 'npm', ref: RELEASE_REF, core: 'skipped', split: 'success', ok: true },
+    { name: 'prerelease tag npm split=success core=skipped', mode: 'npm', ref: 'refs/tags/next-v0.5.5-alpha.1', eventName: 'push', core: 'skipped', split: 'success', ok: true },
+    { name: 'release tag npm core=success split=skipped fails (core cannot impersonate release)', mode: 'npm', ref: RELEASE_REF, core: 'success', split: 'skipped', ok: false },
+    { name: 'release tag npm both success fails', mode: 'npm', ref: RELEASE_REF, core: 'success', split: 'success', ok: false },
+    { name: 'tag dispatch without opt-in core=success split=skipped', mode: 'npm', ref: RELEASE_REF, eventName: 'workflow_dispatch', core: 'success', split: 'skipped', ok: true },
+    { name: 'release tag npm split=skipped', mode: 'npm', ref: RELEASE_REF, core: 'skipped', split: 'skipped', ok: false },
+    { name: 'release tag npm split=failure', mode: 'npm', ref: RELEASE_REF, core: 'skipped', split: 'failure', ok: false },
+    { name: 'release tag npm split=cancelled', mode: 'npm', ref: RELEASE_REF, core: 'skipped', split: 'cancelled', ok: false },
+    { name: 'release tag npm split=absent', mode: 'npm', ref: RELEASE_REF, core: 'skipped', split: 'absent', ok: false },
+    // Source Mode is qualified by its own lanes; both Split phases MUST be skipped.
+    { name: 'source PR both skipped', mode: 'source', ref: PR_REF, core: 'skipped', split: 'skipped', ok: true },
+    { name: 'source release tag both skipped', mode: 'source', ref: RELEASE_REF, core: 'skipped', split: 'skipped', ok: true },
+    { name: 'source PR core=success fails', mode: 'source', ref: PR_REF, core: 'success', split: 'skipped', ok: false },
+    { name: 'source PR split=success fails', mode: 'source', ref: PR_REF, core: 'skipped', split: 'success', ok: false },
+    { name: 'source release tag core=success fails', mode: 'source', ref: RELEASE_REF, core: 'success', split: 'skipped', ok: false },
+    { name: 'source release tag split=success fails', mode: 'source', ref: RELEASE_REF, core: 'skipped', split: 'success', ok: false },
+    { name: 'source release tag split=failure', mode: 'source', ref: RELEASE_REF, core: 'skipped', split: 'failure', ok: false },
+    { name: 'source release tag split=cancelled', mode: 'source', ref: RELEASE_REF, core: 'skipped', split: 'cancelled', ok: false },
+    { name: 'source release tag split=absent', mode: 'source', ref: RELEASE_REF, core: 'skipped', split: 'absent', ok: false },
+    { name: 'source release tag core=absent', mode: 'source', ref: RELEASE_REF, core: 'absent', split: 'skipped', ok: false },
   ]
   for (const entry of cases) {
-    const phases = withSplitProcess(phasesAt('success', { mode: entry.mode, ref: entry.ref }), entry.split)
+    const base = phasesAt('success', {
+      mode: entry.mode,
+      ref: entry.ref,
+      eventName: entry.eventName,
+      runSplitProcess: entry.runSplitProcess === true,
+    })
+    const phases = withSplitProcess(withSplitProcessCore(base, entry.core), entry.split)
     const decision = verdict({
       role: 'qualify',
       mode: entry.mode,
@@ -562,7 +604,7 @@ function needsOf(job) {
 
 test('the accelerated jobs have exactly one current build and candidate producer', () => {
   const jobs = workflow().jobs
-  for (const name of ['build', 'typecheck', 'product-shard', 'candidate', 'qualify', 'split-process', 'qualified']) {
+  for (const name of ['build', 'typecheck', 'product-shard', 'candidate', 'qualify', 'split-process-core', 'split-process', 'qualified']) {
     assert.ok(name in jobs, `the accelerated DAG is missing '${name}'`)
   }
   // The distinct OLD inputs are built in their own worktrees and have no
@@ -723,7 +765,7 @@ test('every job that can be SKIPPED by mode states the mode it needs', () => {
 
 test('both workflow verdicts receive each required phase from its own job result', () => {
   const jobs = workflow().jobs
-  const core = [...REQUIRED_PHASES, ...Object.keys(MODE_STATUS.npm), SPLIT_PROCESS_PHASE]
+  const core = [...REQUIRED_PHASES, ...Object.keys(MODE_STATUS.npm), SPLIT_PROCESS_CORE_PHASE, SPLIT_PROCESS_PHASE]
   for (const [role, expected] of [
     ['qualify', core],
     ['summary', [...core, ...SUMMARY_EXTRA_PHASES, ...RELEASE_PHASES]],
@@ -839,15 +881,45 @@ test('the accelerated DAG keeps Split tag-required and offers an explicit branch
   assert.match(split.if, /inputs\.split_process_test_file != '' && needs\['split-upgrade-inputs'\]\.result == 'skipped'/u)
   assert.match(split.if, /inputs\.split_process_test_file == ''\) && needs\['split-upgrade-inputs'\]\.result == 'success'/u,
     'full qualification must not start if the required pair producer did not succeed')
+  assert.ok(needsOf(jobs.qualified).includes('split-process-core'))
+  assert.ok(needsOf(jobs.summary).includes('split-process-core'))
   assert.ok(needsOf(jobs.qualified).includes('split-process'))
   assert.ok(needsOf(jobs.summary).includes('split-process'))
   assert.equal(split.strategy['fail-fast'], false)
   assert.notEqual(split['continue-on-error'], true)
+
+  const splitCore = jobs['split-process-core']
+  assert.ok(splitCore, 'ordinary npm Split Core job must exist')
+  assert.deepEqual(needsOf(splitCore), ['dsh-context', 'candidate'],
+    'split-process-core must depend only on dsh-context and candidate, never split-upgrade-inputs')
+  assert.equal(splitCore['runs-on'], 'ubuntu-latest')
+  assert.equal(splitCore.strategy['fail-fast'], false)
+  assert.notEqual(splitCore['continue-on-error'], true)
+  assert.deepEqual(splitCore.strategy.matrix.include, [
+    { lane: 'core-1', shard: '1/3' },
+    { lane: 'core-2', shard: '2/3' },
+    { lane: 'core-3', shard: '3/3' },
+  ], 'ordinary npm split-process-core must run 3 shards')
+  assert.match(splitCore.if, /always\(\)/u)
+  assert.match(splitCore.if, /needs\.dsh-context\.outputs\.mode == 'npm'/u)
+  assert.match(splitCore.if, /!\(\(github\.event_name == 'push' && startsWith\(github\.ref, 'refs\/tags\/'\)\) \|\| \(github\.event_name == 'workflow_dispatch' && startsWith\(github\.ref, 'refs\/heads\/'\) && inputs\.run_split_process\)\)/u,
+    'split-process-core must be the exact logical complement of split-process in npm mode')
+  assert.equal(JSON.stringify(splitCore.steps).includes('split-upgrade-inputs'), false,
+    'split-process-core must never reference split-upgrade-inputs')
+  assert.equal(splitCore.steps.some(step => /^split-.*-old$/u.test(step.with?.name ?? '')), false,
+    'split-process-core must never download upgrade OLD artifacts')
+  const coreFailureUpload = splitCore.steps.find(step => step.uses === 'actions/upload-artifact@v7')
+  assert.equal(coreFailureUpload?.if, 'failure()')
+  assert.equal(coreFailureUpload?.with?.name, 'split-process-failure-${{ matrix.lane }}')
+  assert.equal(coreFailureUpload?.with?.overwrite, true)
+
   const matrixExpr = String(split.strategy.matrix)
-  assert.match(matrixExpr, /inputs\.split_process_test_file == 'core' && '\{"include":\[\{"lane":"core","os":"ubuntu-latest"\}\]\}'/u,
-    'manual core dispatch must route directly to the core lane with full 0-skipped enforcement')
-  assert.match(matrixExpr, /"lane":"core","os":"ubuntu-latest"/u,
-    'Release matrix must include the split-process-core lane')
+  assert.match(matrixExpr, /inputs\.split_process_test_file == 'core' && '\{"include":\[\{"lane":"core-1","os":"ubuntu-latest","shard":"1\/3"\},\{"lane":"core-2","os":"ubuntu-latest","shard":"2\/3"\},\{"lane":"core-3","os":"ubuntu-latest","shard":"3\/3"\}\]\}'/u,
+    'manual core dispatch must route directly to 3-shard core-1/2/3 with full 0-skipped enforcement')
+  for (const [lane, shard] of [['core-1', '1/3'], ['core-2', '2/3'], ['core-3', '3/3']]) {
+    assert.match(matrixExpr, new RegExp(`\\{"lane":"${lane}","os":"ubuntu-latest","shard":"${shard.replace('/', '\\/')}"\\}`, 'u'),
+      `Release matrix must include ${lane}`)
+  }
   assert.match(matrixExpr, /\{"lane":"systemd","os":"ubuntu-latest"\}/u,
     'Linux systemd lane must not request upgrade inputs')
   assert.match(matrixExpr, /\{"lane":"upgrade-systemd","os":"ubuntu-latest","compatible":true\}/u,

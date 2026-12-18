@@ -20,9 +20,10 @@
  *     Source Mode the pinned distribution must have been built (`success`),
  *     and the npm-only client-family gate must be `skipped`; in npm mode the
  *     distribution must be `skipped` and client-family `success`. The
- *     split-process is required on npm release-tag pushes; an explicit
- *     workflow_dispatch request can require it on any npm-mode refs/heads/...
- *     branch. All other refs/modes require skipped;
+ *     `split-process` Release gate is required on npm release-tag pushes and on
+ *     explicit npm `refs/heads/...` workflow_dispatch requests, while
+ *     `split-process-core` is required on all other npm runs (strictly
+ *     mutually exclusive). Source Mode requires both to be `skipped`;
  *   - on a RELEASE TAG the release phases are required too.
  *
  * Usage:
@@ -64,7 +65,10 @@ export const SUMMARY_EXTRA_PHASES = ['qualified']
 /** Phases that exist only on a release tag. */
 export const RELEASE_PHASES = ['release-context', 'release-metadata', 'publish', 'release']
 
-/** The npm-only proof whose expectation depends on the actual GitHub ref. */
+/** The npm-only Split Core gate that runs on ordinary npm runs (mutually exclusive with split-process). */
+export const SPLIT_PROCESS_CORE_PHASE = 'split-process-core'
+
+/** The npm-only Split Release/manual gate whose expectation depends on the actual GitHub ref. */
 export const SPLIT_PROCESS_PHASE = 'split-process'
 
 /**
@@ -146,6 +150,21 @@ export function expectedSplitProcessStatus(mode, ref, { eventName = '', runSplit
   return 'skipped'
 }
 
+/**
+ * The complementary expectation for the ordinary npm `split-process-core` phase.
+ *
+ * - ordinary npm PR / branch push / non-split dispatch: MUST be `success`;
+ * - npm release-tag push or explicit npm branch split dispatch: MUST be `skipped`
+ *   (covered inside `split-process` instead of running twice);
+ * - any Source Mode ref: `skipped`.
+ */
+export function expectedSplitProcessCoreStatus(mode, ref, { eventName = '', runSplitProcess = false } = {}) {
+  if (mode !== 'npm') return 'skipped'
+  return expectedSplitProcessStatus(mode, ref, { eventName, runSplitProcess }) === 'skipped'
+    ? 'success'
+    : 'skipped'
+}
+
 function fail(message) {
   throw new Error(message)
 }
@@ -209,6 +228,11 @@ export function verdict({ role, mode, ref, phases, eventName = '', runSplitProce
     failures.push('a manual split-process request is allowed only for npm workflow_dispatch on a refs/heads/... branch')
   }
   if (refOk && expected !== undefined) {
+    const wantedCore = expectedSplitProcessCoreStatus(mode, ref, { eventName, runSplitProcess })
+    const actualCore = byName.get(SPLIT_PROCESS_CORE_PHASE)
+    if (actualCore !== wantedCore) {
+      failures.push(`the phase '${SPLIT_PROCESS_CORE_PHASE}' is '${actualCore ?? '(absent)'}', but mode '${mode}' on '${ref}' requires '${wantedCore}'`)
+    }
     const wanted = expectedSplitProcessStatus(mode, ref, { eventName, runSplitProcess })
     const actual = byName.get(SPLIT_PROCESS_PHASE)
     if (actual !== wanted) {
@@ -230,7 +254,9 @@ export function verdict({ role, mode, ref, phases, eventName = '', runSplitProce
   }
 
   const lines = ['phase                         result']
-  const modePhases = Object.hasOwn(MODE_STATUS, mode) ? [...Object.keys(MODE_STATUS[mode]), SPLIT_PROCESS_PHASE] : []
+  const modePhases = Object.hasOwn(MODE_STATUS, mode)
+    ? [...Object.keys(MODE_STATUS[mode]), SPLIT_PROCESS_CORE_PHASE, SPLIT_PROCESS_PHASE]
+    : []
   const shown = [...required, ...modePhases, ...phases.map(phase => phase.name)]
   const seen = new Set()
   for (const name of shown) {
