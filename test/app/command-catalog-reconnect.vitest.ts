@@ -460,6 +460,7 @@ function fakeRunnerDeps(options: {
       sessionWorkspaceFacts: runner.sessionWorkspaceFacts,
       hostDirectoryBrowse: runner.hostDirectoryBrowse,
       sessionPolicy: runner.sessionPolicy,
+      sessionAutoResume: runner.sessionAutoResume,
       sessionWriter: runner.sessionWriter,
       interaction: runner.interaction,
       catalog: runner.catalog,

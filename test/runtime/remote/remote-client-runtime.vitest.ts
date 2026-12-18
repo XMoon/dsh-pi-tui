@@ -7,7 +7,7 @@ import { createLiveSession } from '@deepseek-ai/dsh-agent-loop-testkit'
  */
 import assert from 'node:assert/strict'
 import { test } from 'vitest'
-import { mkdirSync, readFileSync, realpathSync, symlinkSync } from 'node:fs'
+import { mkdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { Context, type Fiber } from '@deepseek-ai/cordis'
@@ -57,8 +57,10 @@ import {
   installScopedModuleLoaderShim,
   loadOfficialClientModulesOnce,
   OFFICIAL_CLIENT_BUNDLES,
+  OPTIONAL_REMOTE_CONTRIBUTION_SPECIFIERS,
   REMOTE_CONTRIBUTIONS,
   REMOTE_CONTRIBUTION_SPECIFIERS,
+  resolveOptionalRemoteContributions,
 } from '../../../src/app/remote/client-runtime.ts'
 import {
   createRemoteClientRuntime,
@@ -1440,4 +1442,52 @@ test('the carrier speaks for the Host Connection owner Peer on Fetch and Stream,
     assert.equal(connection.browserPeer.signal.aborted, true,
       'the owner Peer lifetime is the Host Connection fiber: disposing the runtime must abort it')
   }
+})
+
+test('optional /remote contributions skip only an absent package and fail fast on a malformed contribution', async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
+  const dir = life.tempDir('optional-remote-contribution-')
+  const valid = join(dir, 'valid.mjs')
+  const invalid = join(dir, 'invalid.mjs')
+  writeFileSync(valid, 'export default { descriptors: [{ id: "fixture#watch" }] }\n')
+  writeFileSync(invalid, 'export default { descriptors: "not-an-array" }\n')
+  const specifier = '@deepseek-ai/dsh-session-auto-resume/remote'
+  assert.deepEqual([...OPTIONAL_REMOTE_CONTRIBUTION_SPECIFIERS], [specifier])
+  assert.equal(
+    (REMOTE_CONTRIBUTION_SPECIFIERS as readonly string[]).includes(specifier),
+    false,
+    'the optional contribution stays separate from the frozen required table',
+  )
+  const fakeRequire = (resolve: (specifier: string) => string): NodeJS.Require =>
+    ({ resolve }) as unknown as NodeJS.Require
+
+  const missing = Object.assign(new Error(`Cannot find module '${specifier}'`), { code: 'MODULE_NOT_FOUND' })
+  assert.deepEqual(
+    await resolveOptionalRemoteContributions(fakeRequire(() => { throw missing })),
+    [],
+    'a package absent from the installed Harness (rc.2) is skipped silently',
+  )
+  const notExported = Object.assign(new Error(`Package subpath './remote' is not defined by exports`), {
+    code: 'ERR_PACKAGE_PATH_NOT_EXPORTED',
+  })
+  assert.deepEqual(
+    await resolveOptionalRemoteContributions(fakeRequire(() => { throw notExported })),
+    [],
+    'an rc.2 package without the optional subpath export is skipped silently',
+  )
+  const invalidPackage = Object.assign(new Error('malformed package config'), { code: 'ERR_INVALID_PACKAGE_CONFIG' })
+  await assert.rejects(
+    resolveOptionalRemoteContributions(fakeRequire(() => { throw invalidPackage })),
+    invalidPackage,
+    'any other resolution failure must propagate',
+  )
+
+  const validContribution = await resolveOptionalRemoteContributions(fakeRequire(() => valid))
+  assert.equal(validContribution.length, 1, 'a resolvable generated contribution is appended once')
+  assert.deepEqual(validContribution[0]?.descriptors, [{ id: 'fixture#watch' }])
+  await assert.rejects(
+    resolveOptionalRemoteContributions(fakeRequire(() => invalid)),
+    /installed @deepseek-ai\/dsh-session-auto-resume\/remote is not a generated Remote contribution/u,
+    'a package whose export lacks a valid descriptors array is never swallowed',
+  )
 })

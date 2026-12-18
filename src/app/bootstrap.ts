@@ -56,6 +56,7 @@ import { type TuiCommandRunner } from '../commands.ts'
 import { acquireDiagnosticScope, abandonDiagnosticScope, diagFromEnv, routeTerminalOutput, type Diag, type DiagRole } from '../runtime/process/diagnostics.ts'
 import { runDetached, runOwned } from '../runtime/process/tasks.ts'
 import { captureScheduleSessionSwitch, openScheduleWorkspace } from './schedule/runtime.ts'
+import { observeAutoResumeNotices } from './auto-resume-notice.ts'
 import { createHerdrReporter } from '../client/herdr/reporter.ts'
 import { createProgramResumeReporter, createProgramResumeWithdrawalReporter, type ProgramResumeReporter } from '../client/program-resume/reporter.ts'
 import {
@@ -2589,6 +2590,9 @@ export function applyRunnerWithRuntime(
         // M6-1 F8: the SAME exact-Session policy port both the observation
         // owner and the scope-bound approval write consume.
         sessionPolicy: backend.sessionPolicy,
+        // The optional official Host Session auto-resume port: `/auto-resume`
+        // and the surface-lifetime notice observer consume the SAME source.
+        sessionAutoResume: backend.sessionAutoResume,
         // FR1: the SAME selected backend's exact-Root Team mode port. The
         // `/model` command owns the Team gesture admission and the independent
         // confirmation seat; no picker reaches the Host directly.
@@ -4447,6 +4451,13 @@ export function applyRunnerWithRuntime(
     installRuntimeEventWiring({ ctx, direct: false, surface })
     const disposeCredentialSubscription = backend.config.credentials.onChanged(() => surface.routeProviderRefresh())
     lifecycleController.signal.addEventListener('abort', disposeCredentialSubscription, { once: true })
+    if (rendererMount === undefined && !lifecycleController.signal.aborted) {
+      const disposeAutoResumeNotices = observeAutoResumeNotices(backend.sessionAutoResume, {
+        isOverlayOpen: () => surface.app.isAutoResumeOverlayOpen(),
+        notify: (text, kind) => { surface.display.notify(text, kind) },
+      })
+      lifecycleController.signal.addEventListener('abort', disposeAutoResumeNotices, { once: true })
+    }
     if (shouldActivateRemoteOnLaunch
       && ownership.currentSessionId() === undefined
       && !lifecycleController.signal.aborted

@@ -100,6 +100,8 @@ import { registerExitCommand, registerReloadClientCommand } from './tui/commands
 import { registerPluginsCommand, registerTasksCommand } from './tui/commands/tasks.ts'
 import { registerScheduleCommand } from './tui/commands/schedule.ts'
 import { registerQueueCommand } from './tui/commands/queue.ts'
+import { registerAutoResumeCommand } from './tui/commands/auto-resume.ts'
+import type { SessionAutoResumePort } from './runtime/session-auto-resume-port.ts'
 import { createModelCommands } from './tui/commands/models.ts'
 import type { ModelPresentation } from './app/command/model-presentation.ts'
 import type { WebAccessPresentation } from './app/command/web-access-presentation.ts'
@@ -432,6 +434,12 @@ export interface TuiCommandRunner {  ctx: Context
    * table and never a sandbox enforcement claim.
    */
   readonly sessionPolicy: import('./runtime/session-policy-port.ts').SessionPolicyPort
+  /**
+   * The optional official Host Session auto-resume port: the current
+   * Connection generation's whole-view watch snapshot or unavailable. The
+   * `/auto-resume` command and its PiTui overlay are its only consumers.
+   */
+  readonly sessionAutoResume: SessionAutoResumePort
   /**
    * FR1: the exact-Root Agent Team mode port — the official saved selection,
    * the recorded model-request history and the single official Team mode
@@ -2333,6 +2341,18 @@ export function registerTuiCommands(
     registerActionCardsCommand({
       app: app as TuiApp,
       openPluginsWorkspace: settingsCommands.openPluginsWorkspace,
+      registerTuiCommand,
+    })
+  }
+
+  // Session auto-resume (Phase 3B PR2): the optional official Host namespace
+  // projected through the semantic port into the ONE PiTui decision overlay.
+  // Registered only with a mounted PiTui app; TSP keeps no fake overlay UI.
+  if (app !== undefined) {
+    registerAutoResumeCommand({
+      app: app as TuiApp,
+      runner,
+      notify,
       registerTuiCommand,
     })
   }

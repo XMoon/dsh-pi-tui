@@ -113,6 +113,10 @@ export const TSP_B2A_RESULT_NOTICE_COMMANDS: ReadonlySet<string> = new Set([
   // so it never takes this Client-command error branch. This set is never a
   // routing authority, and `skill` stays outside TSP_SUPPORTED_TUI_BUILTINS.
   'skill',
+  // `/auto-resume` is a PiTui-only overlay entry; its unavailable/error
+  // results still need the single card-less notice owner when the client
+  // command route runs without the PiTui overlay renderer.
+  'auto-resume',
 ])
 
 /**

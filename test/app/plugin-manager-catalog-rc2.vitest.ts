@@ -265,6 +265,7 @@ test('the current experimental support copy names the real tools and Web-only bo
     '@deepseek-ai/dsh-experimental-terminal-bundle',
     '@deepseek-ai/dsh-timeline',
     '@deepseek-ai/dsh-experimental-forge-bundle',
+    '@deepseek-ai/dsh-session-auto-resume',
   ] as const
   const snapshot = {
     bundles: names.map(name => ({
@@ -316,6 +317,22 @@ test('the current experimental support copy names the real tools and Web-only bo
   const forge = surfaceOf('@deepseek-ai/dsh-experimental-forge-bundle')
   assert.match(forge, /Web-only/u)
   assert.match(forge, /no native Forge panel/u)
+
+  const autoResume = model.cards.find(candidate => candidate.name === '@deepseek-ai/dsh-session-auto-resume')
+  assert.ok(autoResume !== undefined, 'session auto-resume has a card')
+  const autoResumeFacts = buildPluginDetailView(autoResume).groups.flatMap(group => group.facts)
+  assert.match(
+    autoResumeFacts.find(entry => entry.label === 'TUI surface')?.value ?? '',
+    /\/auto-resume/u,
+  )
+  assert.match(
+    autoResumeFacts.find(entry => entry.label === 'Risk')?.value ?? '',
+    /incur model cost/u,
+  )
+  assert.doesNotMatch(
+    autoResumeFacts.map(entry => entry.value).join('\n'),
+    /Web-only|dedicated crash-loop recovery card/u,
+  )
 })
 
 test('the REAL Host listBundles discovers the complete official optional/on-demand catalog', { timeout: 180_000 }, async (t) => {

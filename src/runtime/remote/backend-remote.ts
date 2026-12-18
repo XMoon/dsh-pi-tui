@@ -43,6 +43,7 @@ import type { AcpAccessPort } from '../acp-access-port.ts'
 import type { SessionWorkspaceFactsPort } from '../session-workspace-facts-port.ts'
 import type { SessionArchiveMutationPort } from '../session-archive-mutation-port.ts'
 import type { SchedulePort } from '../schedule-port.ts'
+import type { SessionAutoResumePort } from '../session-auto-resume-port.ts'
 import type { HostDirectoryBrowsePort } from '../host-directory-browse-port.ts'
 import type { SessionPolicyPort } from '../session-policy-port.ts'
 import type { TeamModePort } from '../team-mode-port.ts'
@@ -84,6 +85,8 @@ export interface RemoteBackendParts {
   readonly sessionArchiveMutation?: SessionArchiveMutationPort
   /** The official generated `schedule` namespace adapter (S5-PR4). */
   readonly schedule: SchedulePort
+  /** The optional official `sessionAutoResume` namespace adapter. */
+  readonly sessionAutoResume: SessionAutoResumePort
   /** The official generated `directoryPicker` read adapter (Session Workspace PR1). */
   readonly hostDirectoryBrowse: HostDirectoryBrowsePort
   /** The private `piTuiSessionPolicy` adapter (M6-1 F8): the exact-Session

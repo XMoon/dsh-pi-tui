@@ -75,6 +75,9 @@ export const SESSIONLESS_COMMANDS = new Set([
   // answer before any Session exists (the panel then states the empty state)
   // and never creates a Session just to show it.
   'queue',
+  // `/auto-resume` opens the Host-wide optional Session auto-resume decision
+  // overlay. It must answer before any Session exists and never creates one.
+  'auto-resume',
 ])
 
 /**
@@ -171,6 +174,9 @@ export const LOCAL_COMMANDS = new Set([
   // queue edit/remove only through the controller's confirmed operations;
   // the command itself never writes.
   'queue',
+  // `/auto-resume` is a Client-local PiTui overlay entry over the optional
+  // official Host Session auto-resume port; never a Host/model line.
+  'auto-resume',
 ])
 
 /**
