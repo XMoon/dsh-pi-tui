@@ -109,7 +109,7 @@ The `ecosystem-compat` job is disabled by default. To run it, use CI's **Run
 workflow** with `run_pi2dsh_compat` enabled (npm or Source Mode). It
 uses job-level `continue-on-error`, is not a dependency of the release
 qualification graph, and its own job/log/debug artifact is the only authority
-for its result. The official preset, runtime-boundary and Source Mode lanes
+for its result. The official preset and Source Mode lanes
 remain the hard gates for this repository's own qualification.
 
 ## Session and preset data compatibility
@@ -156,8 +156,8 @@ The pin lives in `test/compat/dsh-source.json` and contains the full commit SHA
 and expected version. The source lane checks out that exact SHA, runs the
 official install/build/pack commands, validates the embedded metadata for the
 complete DSH tarball family required by this TUI, and installs those tarballs
-through temporary pnpm overrides before running the ordinary TUI, preset and
-old-runtime checks. The temporary consumer install must not consult the tracked
+through temporary pnpm overrides before running the ordinary TUI and preset
+checks. The temporary consumer install must not consult the tracked
 registry lockfile for unpublished DSH metadata.
 
 CI policy is explicit: pushes to `next` and pull requests whose base is `next`
@@ -173,8 +173,8 @@ A passing ecosystem check proves the candidate against the PUBLISHED DSH
 family only. In Source Mode it says nothing about the unpublished DSH source
 family, and the published pi2dsh release is paired with a published DSH
 version, so a later source-baseline move must not read this check as evidence
-that the new Host is compatible. The Source Mode lanes (official presets, the
-old-DSH boundary, the source distribution checks) own that qualification.
+that the new Host is compatible. The Source Mode lanes (official presets and
+the source distribution checks) own that qualification.
 
 For local Source validation use the isolated driver and existing matching
 distribution when available, following the
@@ -194,8 +194,8 @@ removed with the temporary validation workspace and must never be committed to
 
 ## Validation gates
 
-- The runtime-boundary smoke proves an unsupported old runtime fails loudly
-  while friendly startup guidance is asserted when emitted.
+- `test/app/startup.vitest.ts` proves the offline DSH compatibility window and
+  startup upgrade guidance against `src/dsh-compat-matrix.json`.
 - The official-preset gate installs only the exact target DSH and candidate
   artifact, then runs real `standard`/`ptc`/`minimal`/`cordis` Agent/Session
   creation, durable-header, degradation and `/goal` isolation checks.

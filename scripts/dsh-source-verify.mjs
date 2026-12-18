@@ -367,7 +367,6 @@ async function main() {
         '--ref', effective.ref,
         '--expected-version', effective.expectedVersion,
       ], workspace, 'official DSH preset matrix', sourcePnpmEnv)
-      await run(process.execPath, [join(workspace, 'scripts', 'dsh-runtime-boundary-smoke.mjs'), candidate], workspace, 'old DSH boundary', sourcePnpmEnv)
     }
     console.log('The pi2dsh probe is available on demand in the independent ecosystem-compat CI job (both modes; resolves published pi2dsh@latest and the highest published DSH intersection from the registry) and is not part of this Source qualification')
     console.log(`DSH Source Compatibility: CODE COMPLETE candidate ${basename(candidate)}`)

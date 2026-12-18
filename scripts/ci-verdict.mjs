@@ -54,7 +54,6 @@ export const REQUIRED_PHASES = [
   'source-checks',
   'compat-smoke',
   'official-preset-assembly',
-  'runtime-boundary',
   'security-audit',
 ]
 

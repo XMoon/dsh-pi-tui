@@ -586,7 +586,7 @@ test('every downstream consumer downloads a real candidate artifact and re-prove
   // artifact (the exact same tarball bytes that qualify later republishes).
   // The final `dsh-pi-tui-tarball` is the only publishable one.
   const jobs = workflow().jobs
-  for (const name of ['compat-smoke', 'official-preset-assembly', 'runtime-boundary']) {
+  for (const name of ['compat-smoke', 'official-preset-assembly']) {
     const steps = jobs[name].steps
     const download = steps.find(step => step.uses === 'actions/download-artifact@v8' && step.with?.path === 'tarball')
     assert.equal(download?.with?.name, 'dsh-pi-tui-provisional', `${name} must consume the provisional artifact`)
