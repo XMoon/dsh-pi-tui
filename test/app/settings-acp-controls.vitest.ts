@@ -27,6 +27,7 @@
 import assert from 'node:assert/strict'
 import { mkdirSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { visibleWidth } from '@xmoon76/pi-tui'
 import { createProfileDaemonAdmin } from '../../src/app/remote-process/local-profile-daemon-admin.ts'
 import { inspectInstalledProfileScope } from '../../src/app/remote-process/local-scope.ts'
 import { buildUnitName, inspectOwnedProfileUnit, type SystemctlResult } from '../../src/app/remote-process/local-host-manager.ts'
@@ -76,6 +77,24 @@ const DEFAULT_DOC: TuiSettingsDoc = {
   notificationMethod: 'auto',
   terminalProgress: 'off',
   wheelScrollLines: '3',
+}
+
+function daemonStatusStdout(
+  platform: 'linux' | 'darwin' | 'win32',
+  overrides: Readonly<Record<string, string>> = {},
+): string {
+  const fields: Record<string, string> = {
+    profile: 'profile-a',
+    manager: 'process',
+    'user-manager': platform === 'win32' ? 'not-checked' : 'available',
+    host: 'stopped',
+    unit: 'none',
+    'unit-state': 'not-found',
+    ...(platform === 'linux' ? { 'unit-file-state': 'not-found' } : {}),
+    compatibility: 'none',
+    ...overrides,
+  }
+  return Object.entries(fields).map(([key, value]) => `${key}=${value}`).join('\n') + '\n'
 }
 
 interface Harness {
@@ -679,6 +698,30 @@ async function openHostRows(h: Harness): Promise<void> {
   await settle(h, 'the Host rows', frame => frame.includes('Daemon setup'))
 }
 
+function paintedCell(h: Harness, label: string): { readonly x: number; readonly y: number } {
+  const rows = h.view().split('\n')
+  const row = rows.findIndex(line => line.includes(label))
+  assert.ok(row >= 0, `Missing painted ${label}:\n${h.view()}`)
+  return { x: rows[row]!.indexOf(label) + 1, y: row + 1 }
+}
+
+async function clickPainted(h: Harness, label: string): Promise<void> {
+  const cell = paintedCell(h, label)
+  h.vt.sendInput(`\x1b[<0;${cell.x};${cell.y}M`)
+  await h.vt.waitForRender()
+  h.vt.sendInput(`\x1b[<0;${cell.x};${cell.y}m`)
+  await h.vt.waitForRender()
+}
+
+async function wheelAt(h: Harness, x: number, y: number, up = false): Promise<void> {
+  h.vt.sendInput(`\x1b[<${up ? '64' : '65'};${x};${y}M`)
+  await h.vt.waitForRender()
+}
+
+function flat(text: string): string {
+  return text.replace(/\n/gu, ' ')
+}
+
 /** Open the ONE `Host → ACP access` page from the Host Rows level. */
 async function openAcpAccess(h: Harness): Promise<void> {
   await highlightRow(h, 'ACP access')
@@ -753,11 +796,13 @@ test('a queued ACP preference request is fenced at the real Remote queue head', 
 
 test('fullscreen Setup commits only a fresh painted pointer confirmation and returns through Done', async () => {
   const calls: ProfileDaemonAdminIntent[] = []
+  const writes = (): ProfileDaemonAdminIntent[] => calls.filter(intent => intent.verb !== 'status')
   const h = setup({ fullscreen: true, columns: 108, rows: 24, remoteConfig: true, daemonAdmin: {
     profile: 'profile-a', platform: 'linux',
     run: async intent => {
       calls.push(intent)
-      return { code: 0, stdout: intent.verb === 'install' ? 'profile=profile-a' : 'unit-file-state=enabled', stderr: '' }
+      if (intent.verb === 'status') return { code: 0, stdout: daemonStatusStdout('linux'), stderr: '' }
+      return { code: 0, stdout: 'profile=profile-a\nunit=example.service\n', stderr: '' }
     },
   } })
   const painted = (label: string): { x: number; y: number } => {
@@ -780,27 +825,40 @@ test('fullscreen Setup commits only a fresh painted pointer confirmation and ret
   await openHostRows(h)
   await click('Setup [S]')
   await settle(h, 'pointer opened Setup', text => text.includes('Keep current setup'))
+  assert.deepEqual(calls, [{ verb: 'status' }])
   await click('Install user service only')
-  assert.equal(calls.length, 0)
+  assert.equal(writes().length, 0)
   const confirm = painted('Confirm [Enter]')
   pointer(confirm, false)
   h.vt.resize(75, 24)
   await h.vt.waitForRender()
   pointer(confirm, true)
   await h.vt.waitForRender()
-  assert.equal(calls.length, 0, 'resize retires the old confirmation')
+  assert.equal(writes().length, 0, 'resize retires the old confirmation')
   // Use the other word of the same painted span: a rapid repeat on Confirm
   // would be the fork's intentional word-selection double click.
   await click('[Enter]')
-  await settle(h, 'pointer result', text => text.includes('Install: completed'))
-  assert.deepEqual(calls, [{ verb: 'install' }])
-  await click('Done [Enter]')
+  const result = await settle(h, 'pointer result', text => text.includes('User service installed'))
+  assert.ok(flat(result).includes('User service installed (login autostart not enabled).'))
+  assert.deepEqual(writes(), [{ verb: 'install' }])
+  const done = painted('Done [Enter]')
+  pointer(done, false)
+  await h.vt.waitForRender()
+  const detailCell = painted('User service installed')
+  await wheelAt(h, detailCell.x, detailCell.y, false)
+  pointer(done, true)
+  await h.vt.waitForRender()
+  assert.match(h.view(), /User service installed/u, 'a wheel over the detail revokes an unreleased bar press')
+  // The release after the revoked press already counts as a click on the Done
+  // word; use the other word of the same painted span to avoid double-click
+  // word selection.
+  await click('[Enter]')
   assert.match(h.view(), /Setup \[S\]/u)
   assert.equal(scalarCalls(h, 'tui-startup'), 0)
   await click('Setup [S]')
   await click('Keep current setup')
   await click('Confirm [Enter]')
-  assert.equal(calls.length, 1)
+  assert.equal(writes().length, 1)
   await click('Setup [S]')
   await click('Install user service only')
   const stale = painted('Confirm [Enter]')
@@ -810,10 +868,28 @@ test('fullscreen Setup commits only a fresh painted pointer confirmation and ret
   await settle(h, 'higher-priority Question', text => text.includes('Proceed with question?'))
   pointer(stale, true)
   await h.vt.waitForRender()
-  assert.equal(calls.length, 1, 'the retired Settings lease cannot confirm under a Question')
+  assert.equal(writes().length, 1, 'the retired Settings lease cannot confirm under a Question')
   await key(h, '\x1b')
   h.dispose()
   await cancelled
+})
+
+test('the painted Detail Daemon setup button opens Setup and performs one status read', async () => {
+  const calls: ProfileDaemonAdminIntent[] = []
+  const h = setup({ columns: 200, rows: 40, remoteConfig: true, daemonAdmin: {
+    profile: 'profile-a', platform: 'linux',
+    run: async intent => {
+      calls.push(intent)
+      return { code: 0, stdout: daemonStatusStdout('linux'), stderr: '' }
+    },
+  } })
+  await h.remote!.ready
+  await openHostRows(h)
+  await settle(h, 'Detail Daemon setup button', text => text.includes('Daemon setup…'))
+  await clickPainted(h, 'Daemon setup…')
+  await settle(h, 'Setup opened from Detail', text => text.includes('Keep current setup'))
+  assert.deepEqual(calls, [{ verb: 'status' }])
+  h.dispose()
 })
 
 test.each(['missing', 'unsupported'] as const)('manual Setup without %s local authority is read-only', async kind => {
@@ -827,7 +903,10 @@ test.each(['missing', 'unsupported'] as const)('manual Setup without %s local au
   await h.remote!.ready
   await openHostRows(h)
   await key(h, 's')
-  await settle(h, 'read-only Setup', frame => frame.includes('See dsh daemon --help'))
+  const help = kind === 'missing'
+    ? 'See dsh --profile <name> daemon --help for available management commands.'
+    : 'See dsh --profile profile-a daemon --help for available management commands.'
+  await settle(h, 'read-only Setup', frame => flat(frame).includes(help))
   assert.doesNotMatch(h.view(), /Confirm \[Enter\]|Install user service only/u)
   await key(h, ENTER)
   assert.equal(calls.length, 0)
@@ -837,20 +916,108 @@ test.each(['missing', 'unsupported'] as const)('manual Setup without %s local au
   h.dispose()
 })
 
-test.each(['install-unknown', 'enable-refused', 'enable-unknown', 'static'] as const)(
-  'Setup reports the original step results for %s', async scenario => {
+const installOutcomeScenarios = [
+  {
+    name: 'unknown transport outcome',
+    respond: async (): Promise<DaemonControlResult> => { throw new Error('transport lost') },
+    settleOn: 'outcome could not be confirmed',
+    includes: [
+      'Install and enable user service: outcome could not be confirmed.',
+      'Verify with: dsh --profile',
+      'profile-a daemon status',
+    ],
+    excludes: ['The current Host is unchanged.'],
+  },
+  {
+    name: 'ownership refusal',
+    respond: async (): Promise<DaemonControlResult> => ({
+      code: 3, stdout: '', stderr: 'dsh-pi-tui daemon: IDENTITY_OR_OWNERSHIP_REFUSED: foreign unit\n',
+    }),
+    settleOn: 'The current Host is unchanged.',
+    includes: [
+      'Action refused: existing service definition or process is not owned by this profile.',
+      'foreign unit',
+      'The current Host is unchanged.',
+    ],
+    excludes: ['IDENTITY_OR_OWNERSHIP_REFUSED'],
+  },
+  {
+    name: 'missing service refusal',
+    respond: async (): Promise<DaemonControlResult> => ({
+      code: 3, stdout: '', stderr: 'dsh-pi-tui daemon: SERVICE_NOT_INSTALLED: no owned unit\n',
+    }),
+    settleOn: 'The current Host is unchanged.',
+    includes: ['Service is not installed for this profile yet.', 'no owned unit'],
+    excludes: ['SERVICE_NOT_INSTALLED'],
+  },
+  {
+    name: 'busy daemon control',
+    respond: async (): Promise<DaemonControlResult> => ({
+      code: 5, stdout: '', stderr: 'dsh-pi-tui daemon: DAEMON_CONTROL_BUSY: another daemon control operation is already running\n',
+    }),
+    settleOn: 'The current Host is unchanged.',
+    includes: [
+      'Another daemon management command is currently running',
+      'Wait for it to finish',
+    ],
+    excludes: ['DAEMON_CONTROL_BUSY'],
+  },
+  {
+    name: 'uncertain transition',
+    respond: async (): Promise<DaemonControlResult> => ({
+      code: 5, stdout: '', stderr: 'dsh-pi-tui daemon: TRANSITION_UNCERTAIN: manager state unavailable\n',
+    }),
+    settleOn: 'Verify the current state with:',
+    includes: [
+      'Outcome uncertain: the OS service manager state could not be confirmed.',
+      'Verify the current state with: dsh --profile profile-a daemon status',
+    ],
+    excludes: ['The current Host is unchanged.', 'TRANSITION_UNCERTAIN'],
+  },
+  {
+    name: 'partial success note',
+    respond: async (): Promise<DaemonControlResult> => ({
+      code: 4, stdout: '',
+      stderr: 'dsh-pi-tui daemon: MANAGER_OR_OS_FAILURE: enable failed\n'
+        + 'dsh-pi-tui daemon: note: the profile unit is installed; retry with "daemon enable" after resolving the error\n',
+    }),
+    settleOn: 'The current Host is unchanged.',
+    includes: [
+      'OS service manager reported an error.',
+      'The user service was installed, but enabling login autostart failed.',
+      'error: dsh --profile profile-a daemon enable',
+    ],
+    excludes: ['MANAGER_OR_OS_FAILURE'],
+  },
+  {
+    name: 'static unit notes',
+    respond: async (): Promise<DaemonControlResult> => ({
+      code: 0, stdout: 'profile=profile-a\nunit=example.service\nunit-file-state=static\n',
+      stderr: 'dsh-pi-tui daemon: note: Linger could not be confirmed; query loginctl show-user <uid> -p Linger --value manually\n'
+        + 'dsh-pi-tui daemon: note: the native unit-file-state is static; no login enablement was established. If desired, adjust the definition (for example add [Install] with WantedBy=default.target and reload), then run daemon enable again\n',
+    }),
+    settleOn: 'The current Host is unchanged.',
+    includes: [
+      'User service installed, but login autostart is not active (static unit).',
+      'Linger status could not be confirmed;',
+      'loginctl show-user <uid> -p Linger --value.',
+      'Add an [Install] section with WantedBy=default.target, reload systemd',
+      'profile-a daemon enable',
+    ],
+    excludes: ['unit-file-state=static', 'Linger could not be confirmed'],
+  },
+] as const
+
+test.each(installOutcomeScenarios)(
+  'a single install-and-enable Setup reports $name', async scenario => {
     const calls: ProfileDaemonAdminIntent[] = []
+    const writes = (): ProfileDaemonAdminIntent[] => calls.filter(intent => intent.verb !== 'status')
     const h = setup({ remoteConfig: true, daemonAdmin: {
       profile: 'profile-a', platform: 'linux',
       run: async intent => {
         calls.push(intent)
-        if (intent.verb === 'install') {
-          if (scenario === 'install-unknown') throw new Error('transport lost')
-          return { code: 0, stdout: 'profile=profile-a', stderr: '' }
-        }
-        if (scenario === 'enable-unknown') throw new Error('transport lost')
-        if (scenario === 'enable-refused') return { code: 3, stdout: '', stderr: 'IDENTITY_OR_OWNERSHIP_REFUSED' }
-        return { code: 0, stdout: 'unit-file-state=static', stderr: 'Linger could not be confirmed; query loginctl show-user <uid> -p Linger --value manually\nNo login enablement was established.' }
+        if (intent.verb === 'status') return { code: 0, stdout: daemonStatusStdout('linux'), stderr: '' }
+        return await scenario.respond()
       },
     } })
     await h.remote!.ready
@@ -859,75 +1026,243 @@ test.each(['install-unknown', 'enable-refused', 'enable-unknown', 'static'] as c
     await settle(h, 'Linux choices', frame => frame.includes('Keep current setup'))
     for (let i = 0; i < 3; i++) await key(h, UP)
     await key(h, ENTER)
-    const frame = await settle(h, 'terminal result', text => text.includes('The current Host is unchanged.'))
-    if (scenario === 'install-unknown') {
-      assert.deepEqual(calls, [{ verb: 'install' }])
-      assert.match(frame, /Install: outcome not confirmed/u)
-      assert.match(frame, /Enable: not attempted/u)
-    } else {
-      assert.deepEqual(calls, [{ verb: 'install' }, { verb: 'enable' }])
-      assert.match(frame, /Install: completed \(code 0\)/u)
-      assert.match(frame, /profile=profile-a/u)
-      if (scenario === 'enable-unknown') assert.match(frame, /Enable: outcome not confirmed/u)
-      else if (scenario === 'enable-refused') assert.match(frame, /IDENTITY_OR_OWNERSHIP_REFUSED/u)
-      else {
-        assert.match(frame, /unit-file-state=static/u)
-        assert.match(frame, /Linger could not be confirmed/u)
-        assert.match(frame, /No login enablement was established/u)
-      }
-    }
+    const frame = await settle(h, 'terminal result', text => flat(text).includes(scenario.settleOn))
+    const result = flat(frame)
+    for (const expected of scenario.includes) assert.ok(result.includes(expected), `missing ${JSON.stringify(expected)} in:\n${frame}`)
+    for (const forbidden of scenario.excludes) assert.ok(!result.includes(forbidden), `unexpected ${JSON.stringify(forbidden)} in:\n${frame}`)
+    assert.deepEqual(writes(), [{ verb: 'install', autostart: true }])
     await key(h, ENTER)
-    assert.equal(calls.length, scenario === 'install-unknown' ? 1 : 2)
+    assert.equal(calls.filter(intent => intent.verb !== 'status').length, 1)
     h.dispose()
   },
 )
 
-test('runner shutdown after dispatched installation does not dispatch enable', async () => {
+test('a client aborted before the status read does not dispatch status', async () => {
   const abort = new AbortController()
-  const install = Promise.withResolvers<DaemonControlResult>()
+  abort.abort()
   const calls: ProfileDaemonAdminIntent[] = []
-  onTestFinished(() => install.resolve({ code: 3, stdout: '', stderr: '' }))
   const h = setup({ remoteConfig: true, signal: abort.signal, daemonAdmin: {
     profile: 'profile-a', platform: 'linux',
-    run: intent => { calls.push(intent); return install.promise },
+    run: async intent => {
+      calls.push(intent)
+      return { code: 0, stdout: daemonStatusStdout('linux'), stderr: '' }
+    },
+  } })
+  await h.remote!.ready
+  await openHostRows(h)
+  await key(h, 's')
+  const frame = await settle(h, 'aborted status read', text => text.includes('Status: Could not read service status'))
+  assert.ok(flat(frame).includes('Status check was not attempted (Client is closing.).'))
+  assert.deepEqual(calls, [])
+  h.dispose()
+})
+
+test('a client aborted before a management action reports it not attempted', async () => {
+  const abort = new AbortController()
+  const calls: ProfileDaemonAdminIntent[] = []
+  const h = setup({ remoteConfig: true, signal: abort.signal, daemonAdmin: {
+    profile: 'profile-a', platform: 'linux',
+    run: async intent => {
+      calls.push(intent)
+      if (intent.verb === 'status') return { code: 0, stdout: daemonStatusStdout('linux'), stderr: '' }
+      return { code: 0, stdout: 'profile=profile-a\nunit=example.service\n', stderr: '' }
+    },
   } })
   await h.remote!.ready
   await openHostRows(h)
   await key(h, 's')
   await settle(h, 'Linux choices', frame => frame.includes('Keep current setup'))
+  abort.abort()
   for (let i = 0; i < 3; i++) await key(h, UP)
   await key(h, ENTER)
-  await settle(h, 'install pending', frame => frame.includes('Applying daemon setup'))
-  assert.deepEqual(calls, [{ verb: 'install' }])
-  abort.abort()
-  install.resolve({ code: 0, stdout: 'profile=profile-a', stderr: '' })
-  const frame = await settle(h, 'reported partial result', text => text.includes('Enable: not attempted'))
-  assert.match(frame, /Install: completed \(code 0\)/u)
-  assert.equal(calls.length, 1)
+  const frame = await settle(h, 'aborted action', text => flat(text).includes('not attempted'))
+  const result = flat(frame)
+  assert.ok(result.includes('Install and enable user service: not attempted'))
+  assert.ok(result.includes('Client is closing.'))
+  assert.ok(result.includes('unchanged.'))
+  assert.deepEqual(calls, [{ verb: 'status' }])
   h.dispose()
 })
 
-test('a short Setup requires the painted risk before it admits a visible management choice', async () => {
+test('a 44x16 Setup paints only fitting rows and confirms its visible default directly', async () => {
   const calls: ProfileDaemonAdminIntent[] = []
-  const h = setup({ columns: 75, rows: 8, remoteConfig: true, daemonAdmin: {
+  const h = setup({ columns: 44, rows: 16, remoteConfig: true, daemonAdmin: {
     profile: 'profile-a', platform: 'linux',
-    run: async intent => { calls.push(intent); return { code: 0, stdout: '', stderr: '' } },
+    run: async intent => {
+      calls.push(intent)
+      if (intent.verb === 'status') return { code: 0, stdout: daemonStatusStdout('linux'), stderr: '' }
+      return { code: 0, stdout: 'profile=profile-a\nunit=example.service\n', stderr: '' }
+    },
   } })
   await h.remote!.ready
   await openHostRows(h)
   await key(h, 's')
-  await settle(h, 'Setup mounted', frame => frame.includes('Daemon setup'))
-  await key(h, '\x1b[F')
-  for (let i = 0; i < 3; i++) await key(h, UP)
-  assert.match(h.view(), /Install and enable user service/u)
+  const frame = await settle(h, '44x16 Setup', text => text.includes('Service: Not installed'))
+  for (const line of h.vt.getViewport()) {
+    assert.ok(visibleWidth(line) <= 44, `44x16 row exceeds 44 columns: ${JSON.stringify(line)}`)
+  }
+  assert.match(frame, /Confirm \[Enter\]/u)
   await key(h, ENTER)
-  assert.equal(calls.length, 0, 'jumping to the candidate does not read the risk')
-  await key(h, '\x1b[H')
-  for (let i = 0; i < 5 && !h.view().includes('Confirm [Enter]'); i++) await key(h, '\x1b[6~')
-  assert.match(h.view(), /Confirm \[Enter\]/u, 'the same short viewport earns the grant by scrolling')
+  await settle(h, 'Later returns to Host rows', text => text.includes('Setup [S]'))
+  assert.deepEqual(calls, [{ verb: 'status' }])
+  h.dispose()
+})
+
+test.each([[75, 8], [44, 8]] as const)(
+  'a %ix%i Setup reveals Confirm when the selected optional action scrolls into view', async (columns, rows) => {
+    const calls: ProfileDaemonAdminIntent[] = []
+    const h = setup({ columns, rows, remoteConfig: true, daemonAdmin: {
+      profile: 'profile-a', platform: 'linux',
+      run: async intent => {
+        calls.push(intent)
+        if (intent.verb === 'status') return { code: 0, stdout: daemonStatusStdout('linux'), stderr: '' }
+        return { code: 0, stdout: 'profile=profile-a\nunit=example.service\n', stderr: '' }
+      },
+    } })
+    await h.remote!.ready
+    await openHostRows(h)
+    await key(h, 's')
+    await settle(h, 'short Setup', frame => frame.includes('Daemon setup'))
+    assert.doesNotMatch(h.view(), /Confirm \[Enter\]/u, 'an off-screen selection cannot confirm')
+    for (let i = 0; i < 3; i++) await key(h, UP)
+    const frame = await settle(h, 'management choice in view', text => text.includes('Confirm [Enter]'))
+    assert.ok(flat(frame).includes('Install and enable user service'))
+    for (const line of h.vt.getViewport()) {
+      assert.ok(visibleWidth(line) <= columns, `${columns}x${rows} row exceeds width: ${JSON.stringify(line)}`)
+    }
+    await key(h, ENTER)
+    await settle(h, 'short action result', text => flat(text).includes('The current Host is unchanged.'))
+    assert.deepEqual(calls, [{ verb: 'status' }, { verb: 'install', autostart: true }])
+    h.dispose()
+  },
+)
+
+test('the mouse wheel scrolls Setup detail and revokes an unreleased bar press', async () => {
+  const calls: ProfileDaemonAdminIntent[] = []
+  const writes = (): ProfileDaemonAdminIntent[] => calls.filter(intent => intent.verb !== 'status')
+  const h = setup({ columns: 75, rows: 8, remoteConfig: true, daemonAdmin: {
+    profile: 'profile-a', platform: 'linux',
+    run: async intent => {
+      calls.push(intent)
+      if (intent.verb === 'status') return { code: 0, stdout: daemonStatusStdout('linux'), stderr: '' }
+      return {
+        code: 0,
+        stdout: 'profile=profile-a\nunit=example.service\nunit-file-state=static\n',
+        stderr: 'dsh-pi-tui daemon: note: Linger could not be confirmed; query loginctl show-user <uid> -p Linger --value manually\n',
+      }
+    },
+  } })
+  await h.remote!.ready
+  await openHostRows(h)
+  await key(h, 's')
+  await settle(h, 'overflowing choosing view', text => text.includes('Service: Not installed'))
+  const detail = paintedCell(h, 'Service: Not installed')
+  const initial = h.view()
+  for (let i = 0; i < 8 && !h.view().includes('> Later'); i += 1) await wheelAt(h, detail.x, detail.y, false)
+  const scrolled = h.view()
+  assert.notEqual(scrolled, initial, 'the wheel scrolls the choosing detail')
+  assert.match(scrolled, /> Later/u)
+  assert.match(scrolled, /Confirm \[Enter\]/u)
+  const confirm = paintedCell(h, 'Confirm [Enter]')
+  h.vt.sendInput(`\x1b[<0;${confirm.x};${confirm.y}M`)
+  await h.vt.waitForRender()
+  await wheelAt(h, detail.x, detail.y, true)
+  h.vt.sendInput(`\x1b[<0;${confirm.x};${confirm.y}m`)
+  await h.vt.waitForRender()
+  assert.equal(writes().length, 0, 'the wheel revoked the pending bar confirmation')
+  for (let i = 0; i < 3; i += 1) await key(h, UP)
+  await settle(h, 'install-autostart selected', text => text.includes('Confirm [Enter]')
+    && flat(text).includes('Install and enable user service'))
   await key(h, ENTER)
-  await settle(h, 'setup completed', frame => frame.includes('Install: completed'))
-  assert.deepEqual(calls, [{ verb: 'install' }, { verb: 'enable' }])
+  const settled = await settle(h, 'settled overflowing result', text => text.includes('Daemon setup · Result'))
+  assert.match(flat(settled), /User service installed,/u)
+  const resultCell = paintedCell(h, 'Daemon setup · Result')
+  for (let i = 0; i < 8 && h.view().includes('Daemon setup · Result'); i += 1) {
+    await wheelAt(h, resultCell.x, resultCell.y, false)
+  }
+  assert.doesNotMatch(h.view(), /Daemon setup · Result/u, 'the wheel scrolls the settled result detail')
+  assert.deepEqual(writes(), [{ verb: 'install', autostart: true }])
+  h.dispose()
+})
+
+test('a late status result from a closed Setup visit cannot repaint a newer visit', async () => {
+  const calls: ProfileDaemonAdminIntent[] = []
+  const responses: Array<PromiseWithResolvers<DaemonControlResult>> = []
+  const h = setup({ remoteConfig: true, daemonAdmin: {
+    profile: 'profile-a', platform: 'linux',
+    run: intent => {
+      calls.push(intent)
+      const pending = Promise.withResolvers<DaemonControlResult>()
+      responses.push(pending)
+      onTestFinished(() => pending.resolve({ code: 0, stdout: daemonStatusStdout('linux'), stderr: '' }))
+      return pending.promise
+    },
+  } })
+  await h.remote!.ready
+  await openHostRows(h)
+  await key(h, 's')
+  await settle(h, 'first loading', text => text.includes('Checking daemon service status'))
+  assert.deepEqual(calls, [{ verb: 'status' }])
+  await key(h, '\x1b')
+  await settle(h, 'first visit closed', text => !text.includes('Checking daemon service status'))
+  await key(h, 's')
+  await settle(h, 'second loading', text => text.includes('Checking daemon service status'))
+  assert.equal(calls.length, 2)
+  responses[1]!.resolve({
+    code: 0,
+    stdout: daemonStatusStdout('linux', { unit: 'example.service', 'unit-state': 'inactive', 'unit-file-state': 'disabled' }),
+    stderr: '',
+  })
+  await settle(h, 'second status settled', text => text.includes('Service: Installed'))
+  responses[0]!.resolve({ code: 0, stdout: daemonStatusStdout('linux'), stderr: '' })
+  await h.settleOwned()
+  assert.match(h.view(), /Service: Installed/u)
+  assert.doesNotMatch(h.view(), /Service: Not installed/u)
+  h.dispose()
+})
+
+test('read-error Setup retries through keyboard and pointer selection into choosing', async () => {
+  const calls: ProfileDaemonAdminIntent[] = []
+  const statusReplies = [
+    { code: 4, stdout: '', stderr: 'dsh-pi-tui daemon: MANAGER_OR_OS_FAILURE: manager unavailable\n' },
+    { code: 0, stdout: daemonStatusStdout('linux'), stderr: '' },
+    { code: 5, stdout: '', stderr: 'dsh-pi-tui daemon: DAEMON_CONTROL_BUSY: busy\n' },
+    { code: 0, stdout: daemonStatusStdout('linux'), stderr: '' },
+  ]
+  let replyIndex = 0
+  const h = setup({ remoteConfig: true, daemonAdmin: {
+    profile: 'profile-a', platform: 'linux',
+    run: async intent => {
+      calls.push(intent)
+      assert.equal(intent.verb, 'status', 'Setup reads status and never writes during retry')
+      return statusReplies[replyIndex++]!
+    },
+  } })
+  await h.remote!.ready
+  await openHostRows(h)
+  await key(h, 's')
+  let frame = await settle(h, 'read-error view', text => flat(text).includes('Status: Could not read service status'))
+  assert.ok(flat(frame).includes('OS service manager reported an error.'))
+  assert.ok(flat(frame).includes('Run outside the TUI to inspect: dsh --profile profile-a daemon status'))
+  assert.match(frame, /> Later/u)
+  await key(h, UP)
+  assert.equal(calls.length, 1, 'selecting Retry status check does not read yet')
+  assert.match(h.view(), /> Retry status check/u)
+  await key(h, ENTER)
+  await settle(h, 'keyboard retry recovered', text => text.includes('Service: Not installed'))
+  assert.equal(calls.length, 2)
+  await key(h, '\x1b')
+  await settle(h, 'setup dismissed', text => !text.includes('Service: Not installed') && text.includes('Setup [S]'))
+  await key(h, 's')
+  frame = await settle(h, 'second read-error view', text => flat(text).includes('Status: Could not read service status'))
+  assert.match(frame, /> Later/u)
+  await clickPainted(h, 'Retry status check')
+  assert.equal(calls.length, 3, 'selecting the row alone does not read')
+  assert.match(h.view(), /> Retry status check/u)
+  await clickPainted(h, 'Confirm [Enter]')
+  await settle(h, 'pointer retry recovered', text => text.includes('Service: Not installed'))
+  assert.equal(calls.length, 4)
+  assert.ok(calls.every(intent => intent.verb === 'status'))
   h.dispose()
 })
 
@@ -1620,7 +1955,7 @@ test('manual Linux Setup installs and enables the bound profile without a backen
   const admin = createProfileDaemonAdmin(profile, {
     platform: 'linux', unitDir, systemctl,
     lingerState: async () => 'no',
-    readRecord: () => { assert.fail('Setup must not read the Host record') },
+    readRecord: () => undefined,
     authenticate: async () => { assert.fail('Setup must not authenticate a Host') },
   })
   const h = setup({ remoteConfig: true, daemonAdmin: admin })
@@ -1630,7 +1965,7 @@ test('manual Linux Setup installs and enables the bound profile without a backen
   await settle(h, 'manual Setup', frame => frame.includes('Install and enable user service'))
   assert.equal(calls.length, 0)
   await key(h, ENTER) // Later, not a manager call
-  await settle(h, 'Setup dismissed', frame => !frame.includes('Daemon works without installing'))
+  await settle(h, 'Setup dismissed', frame => !frame.includes('Service: Not installed') && frame.includes('Setup [S]'))
   assert.equal(calls.length, 0)
   await key(h, 's')
   await settle(h, 'reopened Setup', frame => frame.includes('Install and enable user service'))
@@ -1643,26 +1978,29 @@ test('manual Linux Setup installs and enables the bound profile without a backen
   assert.ok(calls.some(args => args.includes('daemon-reload')))
   assert.equal(calls.filter(args => args.includes('enable')).length, 0, 'enable waits for the actual install result')
   reload.resolve()
-  const frame = await settle(h, 'native installation and enablement result', text => text.includes('unit-file-state=enabled'))
-  assert.match(frame, /Linger is disabled/u)
-  assert.match(frame, /profile=profile-a/u)
+  const frame = await settle(h, 'native installation and enablement result',
+    text => flat(text).includes('User service installed and enabled for login startup.'))
+  const result = flat(frame)
+  assert.match(result, /Linger is disabled for this user\. To start before login or keep running after logout, run: loginctl enable-linger/u)
+  assert.doesNotMatch(result, /profile=profile-a|unit-file-state=enabled/u)
   assert.equal(inspectOwnedProfileUnit(scope, profile.name, unitDir).kind, 'owned')
   assert.equal(calls.filter(args => args.includes('enable')).length, 1)
   assert.ok(calls.every(args => !args.some(arg => ['start', 'stop', 'restart', '--now'].includes(arg))))
   assert.equal(scalarCalls(h, 'tui-startup'), 0)
   await key(h, ENTER) // Done, never a second commit
-  await settle(h, 'result dismissed', text => !text.includes('unit-file-state=enabled'))
+  await settle(h, 'result dismissed', text => !flat(text).includes('User service installed and enabled for login startup.'))
   assert.equal(calls.filter(args => args.includes('enable')).length, 1)
   h.dispose()
 })
 
 test.each([
-  ['linux', 'install-only (saved Daemon, then Config unavailable)', 2, { verb: 'install' }],
-  ['darwin', 'autostart', 3, { verb: 'install', autostart: true }],
-  ['darwin', 'install-only', 2, { verb: 'install' }],
-  ['win32', 'autostart', 2, { verb: 'install', autostart: true }],
-] as const)('manual %s Setup %s dispatches only the selected operation', async (platform, _choice, up, intent) => {
+  ['linux', 'install-only (saved Daemon, then Config unavailable)', 2, { verb: 'install' }, 'User service installed (login autostart not enabled).'],
+  ['darwin', 'autostart', 3, { verb: 'install', autostart: true }, 'Existing LaunchAgent preserved (automatic startup applies only to a new installation).'],
+  ['darwin', 'install-only', 2, { verb: 'install' }, 'LaunchAgent installed (manual startup).'],
+  ['win32', 'autostart', 3, { verb: 'install', autostart: true }, 'Existing Windows login task preserved.'],
+] as const)('manual %s Setup %s dispatches only the selected operation', async (platform, _choice, up, intent, expected) => {
   const calls: ProfileDaemonAdminIntent[] = []
+  const writes = (): ProfileDaemonAdminIntent[] => calls.filter(request => request.verb !== 'status')
   // One existing platform case also exercises the two independent manual
   // entry contracts: a saved Daemon preference and loss of Config authority.
   const savedDaemon = platform === 'linux'
@@ -1670,21 +2008,34 @@ test.each([
     profile: 'profile-a', platform,
     run: async request => {
       calls.push(request)
-      return { code: 0, stdout: 'profile=profile-a\n', stderr: 'existing definition preserved\n' }
+      if (request.verb === 'status') return { code: 0, stdout: daemonStatusStdout(platform), stderr: '' }
+      const preserved = request.verb === 'install' && request.autostart === true
+      return {
+        code: 0,
+        stdout: 'profile=profile-a\nunit=example.service\n',
+        stderr: preserved
+          ? 'dsh-pi-tui daemon: note: existing definition preserved; --autostart applies only to a new installation\n'
+          : '',
+      }
     },
   } })
   await h.remote!.ready
   await openHostRows(h)
-  const confirmManualSetup = async (previousCalls: number): Promise<void> => {
+  let statusReads = 0
+  const confirmManualSetup = async (previousWrites: number): Promise<void> => {
     await key(h, 's')
     await settle(h, 'Setup choices', frame => frame.includes('Keep current setup'))
+    statusReads += 1
+    assert.equal(calls.filter(request => request.verb === 'status').length, statusReads,
+      'each opening performs one read-only status check')
     for (let i = 0; i < up; i++) await key(h, UP)
-    assert.equal(calls.length, previousCalls, 'selection alone never dispatches')
+    assert.equal(writes().length, previousWrites, 'selection alone never dispatches')
     await key(h, ENTER)
-    await settle(h, 'reported result', frame => frame.includes('existing definition preserved'))
-    assert.deepEqual(calls, Array.from({ length: previousCalls + 1 }, () => intent))
+    const frame = await settle(h, 'reported result', frame => flat(frame).includes(expected))
+    assert.deepEqual(writes(), Array.from({ length: previousWrites + 1 }, () => intent))
+    assert.ok(!flat(frame).includes('existing definition preserved'), 'raw CLI notes are not painted')
     await key(h, ENTER)
-    await settle(h, 'returned to Backend', frame => !frame.includes('existing definition preserved') && frame.includes('Setup [S]'))
+    await settle(h, 'returned to Backend', frame => !flat(frame).includes(expected) && frame.includes('Setup [S]'))
   }
   if (savedDaemon) {
     assert.match(h.view(), /Daemon setup/u)
@@ -1705,13 +2056,14 @@ test.each([
   h.dispose()
 })
 
-test('an install refusal reports enable not attempted and cannot dispatch again from the result', async () => {
+test('a refused install reports a readable failure and cannot dispatch again from the result', async () => {
   const calls: ProfileDaemonAdminIntent[] = []
   const h = setup({ remoteConfig: true, daemonAdmin: {
     profile: 'profile-a', platform: 'linux',
     run: async request => {
       calls.push(request)
-      return { code: 3, stdout: '', stderr: 'IDENTITY_OR_OWNERSHIP_REFUSED: foreign unit' }
+      if (request.verb === 'status') return { code: 0, stdout: daemonStatusStdout('linux'), stderr: '' }
+      return { code: 3, stdout: '', stderr: 'dsh-pi-tui daemon: IDENTITY_OR_OWNERSHIP_REFUSED: foreign unit\n' }
     },
   } })
   await h.remote!.ready
@@ -1720,28 +2072,28 @@ test('an install refusal reports enable not attempted and cannot dispatch again 
   await settle(h, 'Linux Setup', frame => frame.includes('Install and enable user service'))
   for (let i = 0; i < 3; i++) await key(h, UP)
   await key(h, ENTER)
-  const frame = await settle(h, 'install refusal', text => text.includes('Enable: not attempted'))
-  assert.match(frame, /IDENTITY_OR_OWNERSHIP_REFUSED/u)
+  const frame = await settle(h, 'install refusal', text => flat(text).includes('The current Host is unchanged.'))
+  const result = flat(frame)
+  assert.ok(result.includes('Action refused: existing service definition or process is not owned by this profile.'))
+  assert.ok(result.includes('foreign unit'))
+  assert.ok(!result.includes('IDENTITY_OR_OWNERSHIP_REFUSED'))
   await key(h, ENTER)
-  assert.deepEqual(calls, [{ verb: 'install' }])
+  await settle(h, 'returned to Host rows', text => text.includes('Setup [S]'))
+  assert.deepEqual(calls, [{ verb: 'status' }, { verb: 'install', autostart: true }])
   h.dispose()
 })
 
-test('closing a pending Setup does not cancel its authorized Linux enable or repaint a successor visit', async () => {
+test('closing a pending Setup does not cancel its authorized action or repaint a successor visit', async () => {
   const calls: ProfileDaemonAdminIntent[] = []
   const install = Promise.withResolvers<DaemonControlResult>()
-  const enableEntered = Promise.withResolvers<void>()
-  const enable = Promise.withResolvers<DaemonControlResult>()
-  onTestFinished(() => {
-    install.resolve({ code: 3, stdout: '', stderr: '' })
-    enable.resolve({ code: 3, stdout: '', stderr: '' })
-  })
+  onTestFinished(() => install.resolve({ code: 3, stdout: '', stderr: '' }))
   const h = setup({ remoteConfig: true, daemonAdmin: {
     profile: 'profile-a', platform: 'linux',
-    run: request => {
+    run: async request => {
       calls.push(request)
-      if (request.verb === 'enable') { enableEntered.resolve(); return enable.promise }
-      return install.promise
+      if (request.verb === 'status') return { code: 0, stdout: daemonStatusStdout('linux'), stderr: '' }
+      assert.deepEqual(request, { verb: 'install', autostart: true })
+      return await install.promise
     },
   } })
   await h.remote!.ready
@@ -1752,17 +2104,24 @@ test('closing a pending Setup does not cancel its authorized Linux enable or rep
   await key(h, ENTER)
   await settle(h, 'pending install', frame => frame.includes('Applying daemon setup'))
   await key(h, ENTER)
-  assert.deepEqual(calls, [{ verb: 'install' }])
+  assert.deepEqual(calls, [{ verb: 'status' }, { verb: 'install', autostart: true }],
+    'a second Enter on the pending view does not dispatch again')
   await key(h, '\x1b')
+  await settle(h, 'pending Setup closed', frame => frame.includes('Setup [S]') && !frame.includes('Applying daemon setup'))
   await key(h, 's')
   await settle(h, 'successor visit', frame => frame.includes('Keep current setup'))
+  assert.deepEqual(calls, [
+    { verb: 'status' },
+    { verb: 'install', autostart: true },
+    { verb: 'status' },
+  ], 'the successor visit performs its own read-only status check')
   h.remote!.advanceB(false, 7, { backend: { backend: 'daemon', revision: 6 } })
-  install.resolve({ code: 0, stdout: 'profile=profile-a', stderr: '' })
-  await enableEntered.promise
-  enable.resolve({ code: 0, stdout: 'unit-file-state=enabled', stderr: '' })
+  install.resolve({ code: 0, stdout: 'profile=profile-a\nunit=example.service\n', stderr: '' })
+  await h.settleOwned()
   await h.vt.waitForRender()
-  assert.deepEqual(calls, [{ verb: 'install' }, { verb: 'enable' }])
   assert.match(h.view(), /Keep current setup/u)
-  assert.doesNotMatch(h.view(), /unit-file-state=enabled/u)
+  assert.doesNotMatch(h.view(), /User service installed/u)
+  assert.equal(calls.filter(request => request.verb === 'install').length, 1)
+  assert.equal(calls.filter(request => request.verb === 'enable').length, 0)
   h.dispose()
 })

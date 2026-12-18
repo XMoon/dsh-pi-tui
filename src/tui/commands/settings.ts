@@ -80,7 +80,14 @@ import { AccountWorkflow } from '../../app/command/account-workflow.ts'
 import { AboutStatusController } from '../../app/command/about-status.ts'
 import { bundleVersion, dshVersion } from '../../client/launcher/version.ts'
 import { openExternalUrl } from '../../client/url/open.ts'
-import type { DaemonSetupStep, DaemonSetupCapability, DaemonSetupChoice, DaemonSetupConfirm } from '../presentation/daemon-setup.ts'
+import {
+  daemonSetupActionIntent,
+  type DaemonSetupActionOutcome,
+  type DaemonSetupCapability,
+  type DaemonSetupConfirm,
+  type DaemonSetupReadStatus,
+  type DaemonSetupStatusOutcome,
+} from '../presentation/daemon-setup.ts'
 import type {
   SettingsWorkspaceCategoryId,
   SettingsWorkspaceCommitOutcome,
@@ -955,77 +962,42 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
   const daemonAdmin = runner.profileDaemonAdmin
   const daemonSetup: DaemonSetupCapability = (() => {
     if (daemonAdmin === undefined) return { reason: 'Local Profile administration is unavailable.' }
-    const risk = [
-      'Daemon works without installing a service.',
-      'Setup does not start, stop or migrate the current Host.',
-    ]
-    const choices: { id: DaemonSetupChoice; label: string }[] = []
-    switch (daemonAdmin.platform) {
-      case 'linux':
-        risk.push('Enable requests automatic startup through the user manager. Boot before login and after logout depend on account Linger. Setup never enables Linger; changing it may require administrator permission.')
-        choices.push({ id: 'install-enable', label: 'Install and enable user service (Recommended)' },
-          { id: 'install-only', label: 'Install user service only' })
-        break
-      case 'darwin':
-        risk.push('Automatic startup applies to a new LaunchAgent at login and after failure; existing definitions are preserved.')
-        choices.push({ id: 'autostart', label: 'Install with automatic startup (Recommended)' },
-          { id: 'install-only', label: 'Install user service only' })
-        break
-      case 'win32':
-        risk.push('Windows registers a login-only task, not a Windows Service. Existing tasks are preserved; no boot-before-login or crash recovery is promised.')
-        choices.push({ id: 'autostart', label: 'Start daemon on login (Recommended)' })
-        break
-      default: return { reason: 'Daemon setup is not supported on this platform.' }
+    const platform = daemonAdmin.platform
+    if (platform !== 'linux' && platform !== 'darwin' && platform !== 'win32') {
+      return { reason: 'Daemon setup is not supported on this platform.', profile: daemonAdmin.profile }
     }
-    choices.push({ id: 'keep', label: 'Keep current setup' }, { id: 'later', label: 'Later' })
-    return { profile: daemonAdmin.profile, choices, risk }
+    return { profile: daemonAdmin.profile, platform }
   })()
 
-  const runDaemonSetup: DaemonSetupConfirm | undefined = daemonAdmin === undefined || 'reason' in daemonSetup ? undefined : (choice, settle) => {
-    const steps: DaemonSetupStep[] = []
-    let active: 'install' | 'enable' | undefined
-    const finishUnknown = () => {
-      if (active === undefined) return
-      const verb = active
-      active = undefined
-      steps.push({ verb, outcome: 'unknown' })
-      if (verb === 'install' && choice === 'install-enable') {
-        steps.push({ verb: 'enable', outcome: 'not-attempted', reason: 'Installation was not confirmed.' })
-      }
-      settle(steps)
+  const readDaemonSetupStatus: DaemonSetupReadStatus | undefined = daemonAdmin === undefined || 'reason' in daemonSetup
+    ? undefined
+    : settle => {
+      runOwned('settings daemon status', async (): Promise<DaemonSetupStatusOutcome> => {
+        if (runner.signal.aborted) return { kind: 'not-attempted', reason: 'Client is closing.' }
+        return { kind: 'reported', result: await daemonAdmin.run({ verb: 'status' }) }
+      }, {
+        diag: runner.diag,
+        sessionId: () => runner.currentSessionId,
+        onResult: settle,
+        onError: () => settle({ kind: 'unknown' }),
+        onCancel: () => settle({ kind: 'unknown' }),
+      })
     }
-    runOwned('settings daemon setup', async () => {
-      if (runner.signal.aborted) {
-        steps.push({ verb: 'install', outcome: 'not-attempted', reason: 'Client is closing.' })
-      } else {
-        active = 'install'
-        const result = await daemonAdmin.run(choice === 'autostart'
-          ? { verb: 'install', autostart: true }
-          : { verb: 'install' })
-        active = undefined
-        steps.push({ verb: 'install', outcome: 'reported', result })
-      }
-      if (choice === 'install-enable') {
-        const install = steps[0]
-        if (install?.outcome !== 'reported' || install.result.code !== 0 || runner.signal.aborted) {
-          steps.push({ verb: 'enable', outcome: 'not-attempted',
-            reason: runner.signal.aborted ? 'Client is closing.' : 'Installation was not confirmed.' })
-        } else {
-          active = 'enable'
-          const result = await daemonAdmin.run({ verb: 'enable' })
-          active = undefined
-          steps.push({ verb: 'enable', outcome: 'reported', result })
-        }
-      }
-      return steps
-    }, {
-      diag: runner.diag,
-      sessionId: () => runner.currentSessionId,
-      onResult: settle,
-      onError: finishUnknown,
-      onCancel: finishUnknown,
-    })
-  }
+
+  const runDaemonSetup: DaemonSetupConfirm | undefined = daemonAdmin === undefined || 'reason' in daemonSetup
+    ? undefined
+    : (action, settle) => {
+      runOwned('settings daemon setup', async (): Promise<DaemonSetupActionOutcome> => {
+        if (runner.signal.aborted) return { kind: 'not-attempted', action, reason: 'Client is closing.' }
+        return { kind: 'reported', action, result: await daemonAdmin.run(daemonSetupActionIntent(action)) }
+      }, {
+        diag: runner.diag,
+        sessionId: () => runner.currentSessionId,
+        onResult: settle,
+        onError: () => settle({ kind: 'unknown', action }),
+        onCancel: () => settle({ kind: 'unknown', action }),
+      })
+    }
 
   interface WorkspaceOpenSpec {
     readonly initialRowId?: SettingsWorkspaceRowId
@@ -1191,6 +1163,7 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
           return result
         },
         daemonSetup,
+        ...(readDaemonSetupStatus === undefined ? {} : { onDaemonSetupStatus: readDaemonSetupStatus }),
         ...(runDaemonSetup === undefined ? {} : { onDaemonSetupConfirm: runDaemonSetup }),
         createModelsPage,
         createAccountPage,
@@ -4302,11 +4275,11 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
           id: 'startup-backend',
           category: 'general',
           label: 'Daemon setup',
-          summary: 'reason' in daemonSetup ? 'Unavailable' : 'Install / enable OS service',
+          summary: 'reason' in daemonSetup ? 'Unavailable' : 'Manage OS service',
           scope: 'Local OS service · optional login startup',
           freshness: 'runtime',
-          description: 'Install or enable an optional OS service definition (systemd, launchd or Windows login task) for this Profile daemon Host. '
-            + 'Running the daemon TUI does not require an OS service; setup never starts, stops or migrates the current Host.',
+          description: 'Read the current OS service status and manage optional installation, login autostart or removal where supported for this Profile. '
+            + 'Running the daemon TUI does not require an OS service; setup never starts, stops or restarts the current Host.',
         },
         {
           // PR-A: the ONE Web UI row. It is a NAVIGATION row whose page owns
