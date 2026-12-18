@@ -61,6 +61,7 @@ import {
 } from './local-scope.ts'
 import {
   buildUnitName,
+  clearFailedResidualUnitIfPresent,
   collectLaunchdProfileFacts,
   collectLaunchdUnitFacts,
   inspectOwnedProfileUnit,
@@ -218,6 +219,7 @@ export type DaemonManagerKind = 'systemd' | 'launchd' | 'process' | 'unmanaged'
 export type DaemonUnitState =
   | 'active'
   | 'inactive'
+  | 'failed'
   | 'not-found'
   | 'unknown'
   /** Actual launchd job states (macOS): never a readiness verdict. */
@@ -779,15 +781,15 @@ function projectDaemonStatus(
         unitMainPid = unitQuery.mainPid
         unitFileState = unitQuery.unitFileState === '' ? 'unknown' : unitQuery.unitFileState
         unitActiveState = unitQuery.loadState === 'not-found' ? '' : unitQuery.activeState
-        const endedWithZeroPid = (unitQuery.activeState === 'inactive' || unitQuery.activeState === 'failed')
-          && unitQuery.mainPid === 0
         unitState = unitQuery.loadState === 'not-found'
           ? 'not-found'
           : unitQuery.activeState === 'active'
             ? 'active'
-            : endedWithZeroPid
+            : unitQuery.activeState === 'inactive' && unitQuery.mainPid === 0
               ? 'inactive'
-              : 'unknown'
+              : unitQuery.activeState === 'failed' && unitQuery.mainPid === 0
+                ? 'failed'
+                : 'unknown'
       }
     }
   } else if (platform === 'darwin') {
@@ -2313,6 +2315,8 @@ async function runUninstall(profile: DaemonControlProfile, deps: DaemonControlDe
       if (remaining.kind !== 'none') {
         throw new DaemonControlError('TRANSITION_UNCERTAIN', 'the profile unit could not be confirmed removed')
       }
+      assertNotAborted(deps.signal)
+      await clearFailedResidualUnitIfPresent(target.unit.unitName, runtimeDir, systemctl)
       return uninstallSuccessResult(profile.name, 'linux', stopResult.stopped)
     } catch (error) {
       throw afterCommittedAction(toDaemonControlError(error), 'profile unit removal')

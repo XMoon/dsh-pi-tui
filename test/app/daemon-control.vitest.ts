@@ -223,6 +223,18 @@ interface UnitState {
   disableResult?: SystemctlResult
   /** The MainPID the real manager would assign when `start` is accepted. */
   startPid?: number
+  resetFailedResult?: SystemctlResult
+  afterReload?: {
+    readonly loadState?: string
+    readonly activeState?: string
+    readonly mainPid?: number
+    readonly fragmentPath?: string
+  }
+  afterResetFailed?: {
+    readonly loadState?: string
+    readonly activeState?: string
+    readonly mainPid?: number
+  }
 }
 
 function unitSystemctl(path: string, initial: UnitState = {}) {
@@ -231,6 +243,7 @@ function unitSystemctl(path: string, initial: UnitState = {}) {
     activeState: initial.activeState ?? 'active',
     mainPid: initial.mainPid ?? 4242,
     unitFileState: initial.unitFileState ?? 'disabled',
+    fragmentPath: initial.fragmentPath ?? path,
   }
   const calls: string[][] = []
   const run = async (args: readonly string[]): Promise<SystemctlResult> => {
@@ -239,7 +252,7 @@ function unitSystemctl(path: string, initial: UnitState = {}) {
       return initial.unitPathResult ?? exited(0, join(path, '..'))
     }
     if (args.includes('daemon-reload')) {
-      state.loadState = 'loaded'
+      Object.assign(state, { loadState: 'loaded' }, initial.afterReload ?? {})
       return initial.reloadResult ?? exited(0)
     }
     if (args.includes('enable')) {
@@ -267,11 +280,16 @@ function unitSystemctl(path: string, initial: UnitState = {}) {
       if (initial.startPid !== undefined) state.mainPid = initial.startPid
       return exited(0)
     }
+    if (args.includes('reset-failed')) {
+      if (initial.resetFailedResult !== undefined) return initial.resetFailedResult
+      Object.assign(state, { activeState: 'inactive', mainPid: 0 }, initial.afterResetFailed ?? {})
+      return exited(0)
+    }
     if (args.includes('show')) {
       return exited(0, [
         `LoadState=${state.loadState}`,
         `ActiveState=${state.activeState}`,
-        `FragmentPath=${state.loadState === 'not-found' ? '' : (initial.fragmentPath ?? path)}`,
+        `FragmentPath=${state.loadState === 'not-found' ? '' : state.fragmentPath}`,
         'DropInPaths=',
         `MainPID=${String(state.mainPid)}`,
         `UnitFileState=${state.unitFileState}`,
@@ -851,6 +869,16 @@ test('status treats a unit file the manager has not loaded as an installed but u
   assert.match(result.stdout, /^manager=unmanaged$/mu, 'an unloaded file is not systemd supervision')
   assert.match(result.stdout, /^host=stopped$/mu)
   assert.equal(existsSync(unit.path), true)
+})
+
+test('status reports a loaded failed unit with zero main pid as failed', async t => {
+  const fx = fixture(t)
+  const unit = writeOwnedUnit(fx)
+  const systemctl = unitSystemctl(unit.path, { activeState: 'failed', mainPid: 0 })
+  const result = await runDaemonControl({ verb: 'status' }, fx.profile, depsOf(fx, { systemctl: systemctl.run }))
+  assertCode(result, 0)
+  assert.match(result.stdout, /^unit-state=failed$/mu)
+  assert.doesNotMatch(result.stdout, /^unit-state=inactive$/mu)
 })
 
 test('status reports an authenticated Host under a deactivating unit as uncertain while warm start still reuses it', async t => {
@@ -4555,6 +4583,123 @@ test('logs refuses a real writerless FIFO promptly in a bounded child process', 
 
 // ── install ─────────────────────────────────────────────────────────────────
 
+test('install clears a not-found failed residual before writing the profile unit', async t => {
+  const reason = process.platform !== 'linux' ? 'Linux systemd user-unit tests require Linux' : false
+  if (reason) t.skip(reason)
+  const fx = fixture(t)
+  const path = join(fx.unitDir, fx.unitName)
+  const systemctl = unitSystemctl(path, { loadState: 'not-found', activeState: 'failed', mainPid: 0 })
+  let resetBeforeWrite = false
+  const result = await runDaemonControl({ verb: 'install' }, fx.profile, depsOf(fx, {
+    systemctl: async args => {
+      if (args.includes('reset-failed')) resetBeforeWrite = !existsSync(path)
+      return await systemctl.run(args)
+    },
+  }))
+  assertCode(result, 0)
+  const resetCalls = systemctl.calls.filter(args => args.includes('reset-failed'))
+  assert.equal(resetCalls.length, 1)
+  assert.deepEqual(resetCalls[0], ['--user', '--no-pager', '--no-ask-password', 'reset-failed', fx.unitName])
+  assert.equal(resetBeforeWrite, true, 'the failed residual is cleared before the new unit file is written')
+  assert.equal(existsSync(path), true)
+  assert.equal(result.stdout, `profile=pi-tui\nunit=${fx.unitName}\n`)
+})
+
+test('install clears a failed unit with a missing FragmentPath before writing the profile unit', async t => {
+  const reason = process.platform !== 'linux' ? 'Linux systemd user-unit tests require Linux' : false
+  if (reason) t.skip(reason)
+  const fx = fixture(t)
+  const path = join(fx.unitDir, fx.unitName)
+  const systemctl = unitSystemctl(path, {
+    loadState: 'loaded',
+    activeState: 'failed',
+    mainPid: 0,
+    fragmentPath: join(fx.unitDir, 'removed.service'),
+    afterReload: { loadState: 'loaded', activeState: 'inactive', mainPid: 0, fragmentPath: path },
+  })
+  const result = await runDaemonControl({ verb: 'install' }, fx.profile, depsOf(fx, { systemctl: systemctl.run }))
+  assertCode(result, 0)
+  assert.equal(systemctl.calls.filter(args => args.includes('reset-failed')).length, 1)
+  assert.equal(existsSync(path), true)
+})
+
+test('install refuses not-found unit states with an active state or live main pid without reset-failed', async t => {
+  const reason = process.platform !== 'linux' ? 'Linux systemd user-unit tests require Linux' : false
+  if (reason) t.skip(reason)
+  const fx = fixture(t)
+  const path = join(fx.unitDir, fx.unitName)
+  const cases = [
+    { label: 'active unit name', activeState: 'active', mainPid: 0 },
+    { label: 'failed unit with live main pid', activeState: 'failed', mainPid: 4242 },
+  ]
+  for (const state of cases) {
+    const systemctl = unitSystemctl(path, { loadState: 'not-found', activeState: state.activeState, mainPid: state.mainPid })
+    const result = await runDaemonControl({ verb: 'install' }, fx.profile, depsOf(fx, { systemctl: systemctl.run }))
+    assertCode(result, 3, /IDENTITY_OR_OWNERSHIP_REFUSED/u)
+    assert.equal(systemctl.calls.some(args => args.includes('reset-failed')), false, `${state.label} must not be reset`)
+    assert.equal(existsSync(path), false, `${state.label} must not be overwritten`)
+  }
+})
+
+test('install refuses a failed unit backed by an existing foreign file without reset-failed', async t => {
+  const reason = process.platform !== 'linux' ? 'Linux systemd user-unit tests require Linux' : false
+  if (reason) t.skip(reason)
+  const fx = fixture(t)
+  const path = join(fx.unitDir, fx.unitName)
+  const foreignPath = join(fx.unitDir, 'foreign.service')
+  const foreignContent = '[Unit]\nDescription=foreign\n'
+  writeFileSync(foreignPath, foreignContent, { mode: 0o600 })
+  const systemctl = unitSystemctl(path, {
+    loadState: 'loaded',
+    activeState: 'failed',
+    mainPid: 0,
+    fragmentPath: foreignPath,
+  })
+  const result = await runDaemonControl({ verb: 'install' }, fx.profile, depsOf(fx, { systemctl: systemctl.run }))
+  assertCode(result, 3, /IDENTITY_OR_OWNERSHIP_REFUSED/u)
+  assert.equal(systemctl.calls.some(args => args.includes('reset-failed')), false)
+  assert.equal(existsSync(path), false)
+  assert.equal(readFileSync(foreignPath, 'utf8'), foreignContent)
+})
+
+test('install reports a manager failure and writes no unit when reset-failed fails', async t => {
+  const reason = process.platform !== 'linux' ? 'Linux systemd user-unit tests require Linux' : false
+  if (reason) t.skip(reason)
+  const fx = fixture(t)
+  const path = join(fx.unitDir, fx.unitName)
+  const systemctl = unitSystemctl(path, {
+    loadState: 'not-found',
+    activeState: 'failed',
+    mainPid: 0,
+    resetFailedResult: exited(1, '', 'manager refused'),
+  })
+  const result = await runDaemonControl({ verb: 'install' }, fx.profile, depsOf(fx, { systemctl: systemctl.run }))
+  assertCode(result, 4, /MANAGER_OR_OS_FAILURE/u)
+  assert.match(result.stderr, /could not reset the failed residual unit state/u)
+  assert.equal(systemctl.calls.filter(args => args.includes('reset-failed')).length, 1)
+  assert.equal(existsSync(path), false)
+})
+
+test('install reports a manager failure and writes no unit when reset-failed leaves an incomplete state', async t => {
+  const reason = process.platform !== 'linux' ? 'Linux systemd user-unit tests require Linux' : false
+  if (reason) t.skip(reason)
+  const fx = fixture(t)
+  const path = join(fx.unitDir, fx.unitName)
+  const cases = [
+    { loadState: 'not-found', activeState: 'failed', mainPid: 0 },
+    { loadState: 'not-found', activeState: 'inactive', mainPid: 4242 },
+    { loadState: 'loaded', activeState: 'inactive', mainPid: 0 },
+  ]
+  for (const afterResetFailed of cases) {
+    const systemctl = unitSystemctl(path, { loadState: 'not-found', activeState: 'failed', mainPid: 0, afterResetFailed })
+    const result = await runDaemonControl({ verb: 'install' }, fx.profile, depsOf(fx, { systemctl: systemctl.run }))
+    assertCode(result, 4, /MANAGER_OR_OS_FAILURE/u)
+    assert.match(result.stderr, /did not clear after reset-failed/u)
+    assert.equal(systemctl.calls.filter(args => args.includes('reset-failed')).length, 1)
+    assert.equal(existsSync(path), false)
+  }
+})
+
 test('install writes this profile unit through the native adapter without observing or controlling a Host', async t => {
   const reason = process.platform !== 'linux' ? 'Linux systemd user-unit tests require Linux' : false
   if (reason) t.skip(reason)
@@ -4778,6 +4923,99 @@ test('uninstall removes an inactive owned unit without killing an unrelated inde
   assert.equal(existsSync(unit.path), false, 'the inactive owned unit file must be removed')
   assert.equal(signals, 0, 'an unrelated independent Host must not be signalled')
   assert.equal(result.stderr, '', 'removing an inactive unit must not claim an interrupted Session')
+})
+
+test('uninstall clears a not-found failed residual after removing an owned unit', async t => {
+  const fx = fixture(t)
+  const unit = writeOwnedUnit(fx)
+  const systemctl = unitSystemctl(unit.path, {
+    activeState: 'failed',
+    mainPid: 0,
+    afterReload: { loadState: 'not-found', activeState: 'failed', mainPid: 0 },
+  })
+  const result = await runDaemonControl({ verb: 'uninstall' }, fx.profile, depsOf(fx, { systemctl: systemctl.run }))
+  assertCode(result, 0)
+  assert.equal(existsSync(unit.path), false)
+  const resetCalls = systemctl.calls.filter(args => args.includes('reset-failed'))
+  assert.equal(resetCalls.length, 1)
+  assert.deepEqual(resetCalls[0], ['--user', '--no-pager', '--no-ask-password', 'reset-failed', fx.unitName])
+  assert.equal(systemctl.calls.some(args => args.includes('stop')), false, 'a failed unit with no active pid needs no stop')
+})
+
+test('uninstall reports a committed removal when clearing a failed residual fails', async t => {
+  const fx = fixture(t)
+  const unit = writeOwnedUnit(fx)
+  const systemctl = unitSystemctl(unit.path, {
+    activeState: 'inactive',
+    mainPid: 0,
+    afterReload: { loadState: 'not-found', activeState: 'failed', mainPid: 0 },
+    resetFailedResult: exited(1, '', 'manager refused'),
+  })
+  const result = await runDaemonControl({ verb: 'uninstall' }, fx.profile, depsOf(fx, { systemctl: systemctl.run }))
+  assertCode(result, 4, /MANAGER_OR_OS_FAILURE/u)
+  assert.match(result.stderr, /profile unit removal may already be committed; final verification failed/u)
+  assert.match(result.stderr, /could not reset the failed residual unit state/u)
+  assert.equal(existsSync(unit.path), false)
+  assert.equal(systemctl.calls.filter(args => args.includes('reset-failed')).length, 1)
+})
+
+test('uninstall clears a failed residual and the next install creates and loads the unit', async t => {
+  const reason = process.platform !== 'linux' ? 'Linux systemd user-unit tests require Linux' : false
+  if (reason) t.skip(reason)
+  const fx = fixture(t)
+  const path = join(fx.unitDir, fx.unitName)
+  writeOwnedUnit(fx)
+  let loadState = 'loaded'
+  let activeState = 'failed'
+  let mainPid = 0
+  let unitFileState = 'disabled'
+  let reloads = 0
+  const calls: string[][] = []
+  const systemctl = async (args: readonly string[]): Promise<SystemctlResult> => {
+    calls.push([...args])
+    if (args.includes('UnitPath')) return exited(0, fx.unitDir)
+    if (args.includes('show')) return exited(0, [
+      `LoadState=${loadState}`,
+      `ActiveState=${activeState}`,
+      `FragmentPath=${loadState === 'not-found' ? '' : path}`,
+      'DropInPaths=',
+      `MainPID=${String(mainPid)}`,
+      `UnitFileState=${unitFileState}`,
+      '',
+    ].join('\n'))
+    if (args.includes('disable')) {
+      unitFileState = 'disabled'
+      return exited(0)
+    }
+    if (args.includes('daemon-reload')) {
+      reloads += 1
+      if (existsSync(path)) {
+        loadState = 'loaded'
+        activeState = 'inactive'
+        mainPid = 0
+      } else {
+        loadState = 'not-found'
+        activeState = 'failed'
+        mainPid = 0
+      }
+      return exited(0)
+    }
+    if (args.includes('reset-failed')) {
+      activeState = 'inactive'
+      mainPid = 0
+      return exited(0)
+    }
+    assert.fail('Unexpected native operation: ' + args.join(' '))
+  }
+  const deps = depsOf(fx, { systemctl })
+  const uninstall = await runDaemonControl({ verb: 'uninstall' }, fx.profile, deps)
+  assertCode(uninstall, 0)
+  assert.equal(existsSync(path), false)
+  assert.equal(calls.filter(args => args.includes('reset-failed')).length, 1)
+  const install = await runDaemonControl({ verb: 'install' }, fx.profile, deps)
+  assertCode(install, 0)
+  assert.equal(existsSync(path), true)
+  assert.equal(reloads, 2)
 })
 
 test('uninstall stops and removes only the verified profile unit, then reloads', async t => {
@@ -5022,38 +5260,40 @@ test('stop reports committed-but-unconfirmed when the post-snapshot manager quer
   assert.equal(existsSync(unit.path), true, 'stop must never remove the owned unit')
 })
 
-test('uninstall verifies the unit file is gone without querying the manager again', async t => {
+test('uninstall checks the post-reload unit state once and leaves a normal inactive unit without reset-failed', async t => {
   const reason = process.platform !== 'linux' ? 'Linux systemd user-unit tests require Linux' : false
   if (reason) t.skip(reason)
-  // After the verified unit file is removed there is no installed unit left, so
-  // the post-verification must NOT issue another manager query: the removal fact
-  // is checked directly on the verified path.
   const fx = fixture(t)
   const unit = writeOwnedUnit(fx)
   let reloaded = false
-  let showAfterReload = false
+  let showsAfterReload = 0
+  const calls: string[][] = []
   const systemctl = async (args: readonly string[]): Promise<SystemctlResult> => {
+    calls.push([...args])
     if (args.includes('show')) {
-      if (reloaded) showAfterReload = true
+      const loadState = reloaded ? 'not-found' : 'loaded'
+      if (reloaded) showsAfterReload += 1
+      return exited(0, [
+        `LoadState=${loadState}`,
+        'ActiveState=inactive',
+        `FragmentPath=${reloaded ? '' : unit.path}`,
+        'DropInPaths=',
+        'MainPID=0',
+        'UnitFileState=disabled',
+        '',
+      ].join('\n'))
     }
     if (args.includes('daemon-reload')) {
       reloaded = true
       return exited(0)
     }
-    return exited(0, [
-      'LoadState=loaded',
-      'ActiveState=inactive',
-      `FragmentPath=${unit.path}`,
-      'DropInPaths=',
-      'MainPID=0',
-      'UnitFileState=disabled',
-      '',
-    ].join('\n'))
+    return exited(0)
   }
   const result = await runDaemonControl({ verb: 'uninstall' }, fx.profile, depsOf(fx, { systemctl }))
   assertCode(result, 0)
   assert.equal(existsSync(unit.path), false)
-  assert.equal(showAfterReload, false, 'post-removal verification must not query the manager again')
+  assert.equal(showsAfterReload, 1, 'post-removal verification reads the manager once for a failed residual')
+  assert.equal(calls.some(args => args.includes('reset-failed')), false, 'a normal inactive unit needs no reset-failed')
 })
 
 describe('verified native authority, unreadable vs unverifiable records, final contradictory state, win32 restart, and cold restart reuse', () => {
