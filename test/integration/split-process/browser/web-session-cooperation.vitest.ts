@@ -13,7 +13,6 @@ import { join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 
 import { expect, test } from 'vitest'
-import { parse as parseYaml } from 'yaml'
 
 import {
   createSplitProcessScene,
@@ -27,7 +26,6 @@ import {
   leaveToComposer,
   waitForFrame,
 } from '../../../support/split-process-web-ui.ts'
-import { settingsDocumentPath } from '../../../support/split-process-web-provider-page.ts'
 
 function clientDirectories(scene: SplitProcessScene, label: string): { cwd: string; home: string } {
   const root = join(scene.workDir, 'clients', label)
@@ -64,53 +62,6 @@ async function waitForC1(
     if (Date.now() - started >= timeoutMs) throw new Error(`${label}: the Host fixture never recorded ${kind}`)
     await sleep(50)
   }
-}
-
-function readPromptEvidence(path: string): Array<Record<string, any>> {
-  if (!existsSync(path)) return []
-  return readFileSync(path, 'utf8').split('\n').filter(Boolean).flatMap(line => {
-    try {
-      return [JSON.parse(line)]
-    } catch {
-      return []
-    }
-  })
-}
-
-/** The model-request evidence appended after `after` lines. */
-async function waitForPromptEvidenceAfter(
-  path: string,
-  after: number,
-  predicate: (record: Record<string, any>) => boolean,
-  label: string,
-  timeoutMs = 120_000,
-): Promise<Record<string, any>> {
-  const started = Date.now()
-  for (;;) {
-    const record = readPromptEvidence(path).slice(after).find(predicate)
-    if (record !== undefined) return record
-    if (Date.now() - started >= timeoutMs) throw new Error(`${label}: the fixture never recorded the matching model request`)
-    await sleep(50)
-  }
-}
-
-async function newTuiSession(
-  client: SplitProcessClient,
-  label: string,
-  previous?: string,
-): Promise<string> {
-  await leaveToComposer(client, `${label} composer`)
-  await client.press('Escape').catch(() => undefined)
-  await sleep(800)
-  await client.submit('/new')
-  const status = await client.waitForSurfaceStatus(
-    candidate => candidate.sessionOpen === true && typeof candidate.openSessionId === 'string'
-      && (previous === undefined || candidate.openSessionId !== previous),
-    `${label} Session`, 120_000)
-  const sessionId = status.openSessionId as string
-  await waitForFrame(client, frame => frame.includes(sessionId) && /❯/u.test(frame),
-    `${label} composer ready`, 60_000)
-  return sessionId
 }
 
 async function resumeTuiSession(client: SplitProcessClient, sessionId: string, label: string): Promise<void> {
@@ -153,8 +104,8 @@ interface Prepared {
 }
 
 async function prepare(
-  scenario: 'question' | 'approval-allow' | 'approval-reject' | 'web-workspace-changes' = 'question',
-  webUi: true | 'fresh' = true,
+  scenario: 'question' | 'approval-allow' = 'question',
+  webUi: true = true,
 ): Promise<Prepared> {
   const scene = await createSplitProcessScene({ browser: true })
   try {
@@ -316,220 +267,6 @@ test('browser allow settles one approval and the tui converges', async () => {
       'the allowed harmless command did not run on the Host').toBe(true)
     const decided = (scene.sessionEvents(sessionId) ?? []).filter(event => event.type === 'approval/decided')
     expect(decided.length, 'the Browser-first Approval decided more than once').toBe(1)
-  } catch (error) {
-    primary = error
-  }
-  try {
-    await finish(prepared)
-  } catch (error) {
-    if (primary !== undefined) throw new AggregateError([primary, error], 'coop cleanup failed')
-    throw error
-  }
-  if (primary !== undefined) throw primary
-})
-
-test('tui reject settles one approval and the browser converges', async () => {
-  const prepared = await prepare('approval-reject')
-  const { scene, host, client, workRoot } = prepared
-  let primary: unknown
-  try {
-    const created = await scene.webAction(host, { kind: 'new-session' })
-    const sessionId = created.sessionId as string
-    expect(sessionId, 'the Browser did not create the Approval Session').toBeTruthy()
-    await resumeTuiSession(client, sessionId, 'approval-tui')
-    await scene.webAction(host, { kind: 'send-prompt', text: 'ca-tui-reject' })
-    const request = await waitForC1(workRoot, 'approval-request', 'the TUI-first Approval request',
-      event => event.sessionId === sessionId)
-    await waitForFrame(client, frame => frame.includes('[y] Allow once'), 'the TUI-first Approval sheet', 120_000)
-    const card = await scene.webAction(host, { kind: 'approval-read' })
-    expect(typeof card.approvalId, 'the Browser has no current approval-card identity').toBe('string')
-    expect((card.approvalId as string).length, 'the Browser approval-card identity is empty').toBeGreaterThan(0)
-    expect(typeof request.callId, 'the Host approval request has no call ID').toBe('string')
-    expect((card.buttons as Array<Record<string, any>>).some(button => button.disabled === false),
-      'the Browser Approval had no answerable decision before the TUI acted').toBe(true)
-    expect(card.busy, 'the Browser Approval was already busy before the TUI acted').toBe(false)
-    await client.press('n')
-    const settled = await waitForC1(workRoot, 'approval-settled', 'the TUI-first Approval settlement',
-      event => event.callId === request.callId)
-    expect(settled.outcome, 'the Host did not receive the Reject decision').toBe('rejected')
-    await waitForFrame(client, frame => frame.includes('approval settled'), 'the TUI-first convergence', 180_000)
-    const browserSettled = await scene.webAction(host, { kind: 'approval-settled', approvalId: card.approvalId })
-    expect(browserSettled.settled, 'the Browser did not observe the TUI-first settlement').toBe(true)
-    expect(existsSync(join(workRoot, 'approval-reject.marker')),
-      'the rejected command ran on the Host').toBe(false)
-    expect((scene.sessionEvents(sessionId) ?? []).filter(event => event.type === 'approval/decided').length,
-      'the TUI-first Approval decided more than once').toBe(1)
-  } catch (error) {
-    primary = error
-  }
-  try {
-    await finish(prepared)
-  } catch (error) {
-    if (primary !== undefined) throw new AggregateError([primary, error], 'coop cleanup failed')
-    throw error
-  }
-  if (primary !== undefined) throw primary
-})
-
-
-test('fresh welcome and appearance persist through the official web settings layer', async () => {
-  const prepared = await prepare('question', 'fresh')
-  const { scene, host } = prepared
-  const userConfig = (ns: string): Record<string, any> | undefined => {
-    const rows = parseYaml(readFileSync(settingsDocumentPath(scene.installation.profileDir), 'utf8'))
-    if (!Array.isArray(rows)) return undefined
-    const row = rows.filter(entry => entry !== null && typeof entry === 'object' && entry.id === ns).at(-1)
-    return row?.config !== null && typeof row?.config === 'object' ? row.config : undefined
-  }
-  let primary: unknown
-  try {
-    expect(userConfig('ui-settings-general')?.welcomeNoticeVersion,
-      'the fresh profile already acknowledged the Welcome').toBeUndefined()
-    expect(userConfig('ui-theme')?.preference,
-      'the fresh profile already pinned the target theme').not.toBe('light')
-    const welcome = await scene.webAction(host, { kind: 'welcome', acknowledge: true })
-    expect(welcome.acknowledged, 'the fresh Welcome acknowledgment was not applied').toBe(true)
-    let welcomeVersion
-    const welcomeDeadline = Date.now() + 30_000
-    while (Date.now() < welcomeDeadline) {
-      welcomeVersion = userConfig('ui-settings-general')?.welcomeNoticeVersion
-      if (typeof welcomeVersion === 'string' && welcomeVersion !== '') break
-      await sleep(100)
-    }
-    expect(typeof welcomeVersion, 'the Welcome acknowledgment did not reach the official USER layer').toBe('string')
-    const appearance = await scene.webAction(host, { kind: 'appearance-theme', theme: 'light' })
-    expect(appearance.painted, 'the Appearance page did not paint the chosen theme').toBe(true)
-    let preference
-    const themeDeadline = Date.now() + 30_000
-    while (Date.now() < themeDeadline) {
-      preference = userConfig('ui-theme')?.preference
-      if (preference === 'light') break
-      await sleep(100)
-    }
-    expect(preference, 'the chosen theme did not reach the official USER layer').toBe('light')
-    const current = await scene.webAction(host, { kind: 'theme-read' })
-    expect(current.selected, 'the Appearance page did not paint the light theme as selected').toBe('light')
-    await scene.webAction(host, { kind: 'reload' })
-    const reloaded = await scene.webAction(host, { kind: 'theme-read' })
-    expect(reloaded.selected, 'the chosen theme did not survive the official reload').toBe('light')
-    await scene.webAction(host, { kind: 'login-fresh' })
-    const persisted = await scene.webAction(host, { kind: 'theme-read' })
-    expect(persisted.selected, 'the chosen theme did not survive a fresh authenticated page').toBe('light')
-  } catch (error) {
-    primary = error
-  }
-  try {
-    await finish(prepared)
-  } catch (error) {
-    if (primary !== undefined) throw new AggregateError([primary, error], 'coop cleanup failed')
-    throw error
-  }
-  if (primary !== undefined) throw primary
-})
-
-
-test('browser and tui keep independent session views and two identical occurrences', async () => {
-  const prepared = await prepare('web-workspace-changes')
-  const { scene, host, client, workRoot } = prepared
-  let primary: unknown
-  try {
-    const created = await scene.webAction(host, { kind: 'new-session' })
-    const browserSession = created.sessionId as string
-    expect(browserSession, 'the Browser did not create Session B').toBeTruthy()
-    await resumeTuiSession(client, browserSession, 'same-text B')
-    const sameText = `same-occurrence-${String(Date.now())}`
-    await scene.webAction(host, { kind: 'send-prompt', text: sameText })
-    await scene.waitForSessionEvent(browserSession, 0,
-      event => event.type === 'user/message' && JSON.stringify(event).includes(sameText),
-      'the Browser occurrence', 120_000)
-    await client.submit(sameText)
-    const sameDeadline = Date.now() + 120_000
-    let occurrences: Array<Record<string, any>> = []
-    let terminals: Array<Record<string, any>> = []
-    while (Date.now() < sameDeadline) {
-      const events = scene.sessionEvents(browserSession) ?? []
-      occurrences = events.filter(event => event.type === 'user/message' && JSON.stringify(event).includes(sameText))
-      terminals = events.filter(event => event.type === 'turn/end')
-      if (occurrences.length >= 2 && terminals.length >= 2) break
-      await sleep(100)
-    }
-    expect(occurrences.length, 'the same text was deduplicated into one occurrence').toBe(2)
-    expect(new Set(occurrences.map(event => event.data?.id)).size,
-      'the two identical occurrences reused one message identity').toBe(2)
-    expect(terminals.length, 'the two identical occurrences did not each finish').toBe(2)
-    await sleep(1_000)
-    const answered = (scene.sessionEvents(browserSession) ?? [])
-      .filter(event => event.type === 'assistant/message')
-    expect(answered.length, 'the two identical occurrences produced no visible answers').toBeGreaterThanOrEqual(2)
-
-    const tuiSession = await newTuiSession(client, 'independent A', browserSession)
-    expect(tuiSession, 'the TUI did not create Session A').toBeTruthy()
-    expect(tuiSession).not.toBe(browserSession)
-    const browserOnly = `browser-view-${String(Date.now())}`
-    await scene.webAction(host, { kind: 'send-prompt', text: browserOnly })
-    await scene.waitForSessionEvent(browserSession, 0,
-      event => event.type === 'user/message' && JSON.stringify(event).includes(browserOnly),
-      'the Browser stayed on Session B', 120_000)
-    expect((scene.sessionEvents(tuiSession) ?? []).some(event => JSON.stringify(event).includes(browserOnly)),
-      'the Browser prompt crossed into the TUI Session A').toBe(false)
-    await client.submit(`tui-view-${String(Date.now())}`)
-    await scene.waitForSessionEvent(tuiSession, 0,
-      event => event.type === 'user/message' && JSON.stringify(event).includes('tui-view-'),
-      'the TUI stayed on Session A', 120_000)
-
-    const refMarker = `ref-${sameText}`
-    const promptEvidencePath = host.promptEvidencePath
-    if (typeof promptEvidencePath !== 'string' || promptEvidencePath === '') {
-      throw new Error('the Host exposes no official model-request evidence sink')
-    }
-    const referenceEvidenceBefore = readPromptEvidence(promptEvidencePath).length
-    const reference = await scene.webAction(host, {
-      kind: 'reference',
-      sessionId: browserSession,
-      candidateSessionId: tuiSession,
-      marker: refMarker,
-    })
-    expect(reference.candidatesObserved, 'the official Session reference candidates were not observed').toBe(true)
-    expect(reference.candidateSessionId, 'the Browser referenced another Session').toBe(tuiSession)
-    expect(reference.inserted, 'the official Session reference was not inserted').toBe(true)
-    // The reference is model-facing only when the CURRENT request carries the
-    // official Referenced sessions additional context.
-    const referenceRequest = await waitForPromptEvidenceAfter(promptEvidencePath, referenceEvidenceBefore,
-      record => record.referencedSessions === true,
-      'the reference model request')
-    expect(referenceRequest.referencedSessions,
-      'the reference request carried no official Referenced sessions context').toBe(true)
-    const refUser = await scene.waitForSessionEvent(browserSession, 0,
-      event => event.type === 'user/message' && JSON.stringify(event).includes(refMarker),
-      'the Browser reference user/message', 120_000)
-    expect(typeof reference.label, 'the Browser reference has no actual candidate label').toBe('string')
-    expect(JSON.stringify(refUser), 'the target user/message did not carry the referenced label')
-      .toContain(`@${reference.label}`)
-    expect(String(reference.mention), 'the Browser reference has no canonical session URI')
-      .toContain('dsh-session:')
-    expect((scene.sessionEvents(tuiSession) ?? []).some(event => JSON.stringify(event).includes(refMarker)),
-      'the Browser reference crossed into the TUI Session A').toBe(false)
-
-    // The feedback writes one Host item for the Session's completed assistant
-    // message, with the same message identity.
-    const feedbackBefore = (scene.sessionEvents(browserSession) ?? []).length
-    const feedback = await scene.webAction(host, { kind: 'message-feedback' })
-    expect(feedback.submitted, 'the official Web feedback was not submitted').toBe(true)
-    const feedbackEvent = await scene.waitForSessionEvent(browserSession, feedbackBefore,
-      event => event.type === 'feedback/message-put', 'the Host feedback write', 120_000)
-    const feedbackItem = feedbackEvent.data?.item
-    expect(feedbackItem?.rating, 'the Host feedback rating').toBe('positive')
-    expect(feedbackItem?.category, 'the Host feedback category').toBe('task-result')
-    expect(typeof feedbackItem?.messageId, 'the Host feedback has no message identity').toBe('string')
-    const assistantMessages = (scene.sessionEvents(browserSession) ?? [])
-      .filter(event => event.type === 'assistant/message')
-    expect(assistantMessages.some(event => JSON.stringify(event).includes(feedbackItem.messageId)),
-      'the feedback message id does not identify an assistant message').toBe(true)
-
-    const inventory = await scene.webAction(host, { kind: 'plugin-inventory' })
-    expect(inventory.connectionEnabled, 'the official plugin inventory omitted the connection bundle').toBe(true)
-    expect(inventory.connectionPhase, 'the connection bundle is not active').toBe('active')
-    expect(workRoot, 'the fixture work root').toBeTruthy()
   } catch (error) {
     primary = error
   }

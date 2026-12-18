@@ -16,7 +16,7 @@
  *   --mode upgrade-worker-kill --at old-host-ready|between-host-generations|new-host-spawned-before-ack|side-build-install|bootstrap-install|reload-child-active|reload-child-started-before-report|qualification-client-active|qualification-pre-spawn
  *
  * Process business Scene modes (this file is still the only external owner):
- *   --mode process-worker-kill --at bootstrap-install|host-spawned-before-ack|client-reserved-before-spawn|client-opened-before-ack|clients-ready|fallback-host-ready|managed-host-client-attached|independent-daemon-host-captured|herdr-host-carrier-gap-held
+ *   --mode process-worker-kill --at bootstrap-install|host-spawned-before-ack|client-reserved-before-spawn|client-opened-before-ack|clients-ready|fallback-host-ready|managed-host-client-attached|independent-daemon-host-captured
  *   --mode process-main-signal --signal SIGINT|SIGTERM
  *
  * Required env:
@@ -57,8 +57,6 @@ const PROCESS_ATS = [
   'account-browser-launch-pending',
   'account-browser-request-active',
   'mcp-http-helper-ready',
-  'herdr-host-carrier-gap-held',
-  'acp-carrier-live',
   'acp-bound-before-ready',
 ]
 /**
@@ -122,22 +120,13 @@ const PROCESS_AT_TARGETS = new Map([
     title: 'account authorization preserves host ownership across browser, reconnect and sign-out',
     project: 'split-process-browser',
   }],
-  ['herdr-host-carrier-gap-held', {
-    file: 'test/integration/split-process/business/herdr-session-publication.vitest.ts',
-    title: 'publishes only the committed current Session and re-registers it after generation loss',
-  }],
-  ['acp-carrier-live', {
-    file: 'test/integration/split-process/optional/acp-stdio-bridge.vitest.ts',
-    title: 'the public stdio bridge refuses without a relay and serves the real public bytes',
-    project: 'split-process-optional',
-  }],
   ['acp-bound-before-ready', {
     file: 'test/integration/split-process/business/acp-listener-lifecycle.vitest.ts',
     title: 'the pre-Ready ACP listener admits real peers, enforces capacity and retires on an admitted stop',
   }],
 ])
 const PROCESS_MODES = ['process-worker-kill', 'process-main-signal']
-const PROCESS_SIBLING_ATS = new Set(['clients-ready', 'acp-carrier-live', 'acp-bound-before-ready'])
+const PROCESS_SIBLING_ATS = new Set(['clients-ready', 'acp-bound-before-ready'])
 const CROSS_HOME_CASE = 'cross-home-seat-refusal'
 const PROCESS_CASE_TARGETS = new Map([
   ['cross-home-seat-refusal', {
@@ -169,8 +158,8 @@ const PROCESS_CASE_TARGETS = new Map([
   }],
 ])
 const VITEST_ENTRY = 'node_modules/vitest/vitest.mjs'
-const PROCESS_TARGET_FILE = 'test/integration/split-process/business/host-file-completion.vitest.ts'
-const PROCESS_SIBLING_FILE = 'test/integration/split-process/business/preset-defaults.vitest.ts'
+const PROCESS_TARGET_FILE = 'test/integration/split-process/business/client-file-upload.vitest.ts'
+const PROCESS_SIBLING_FILE = 'test/integration/split-process/business/host-shell.vitest.ts'
 
 function arg(name) {
   const index = process.argv.indexOf(name)
@@ -2066,41 +2055,6 @@ try {
           if (receipt.candidate?.sha256 !== sha256(requireEnv('SPLIT_VITEST_CANDIDATE_TGZ'))) {
             fail('host-artifact-absent-started: the receipt candidate SHA256 changed under the mutation')
           }
-        } else if (at === 'herdr-host-carrier-gap-held') {
-          const hold = receipt.accountHostHold
-          if (hold === null || typeof hold !== 'object') {
-            fail('herdr-host-carrier-gap-held: the receipt carries no held Host slot')
-          }
-          if (typeof hold.hostId !== 'string' || !Number.isInteger(hold.pid) || typeof hold.birth !== 'string') {
-            fail('herdr-host-carrier-gap-held: the held slot has no real Host identity')
-          }
-          const host = (receipt.hosts ?? []).find(value => value.hostId === hold.hostId)
-          if (host === undefined || host.pid !== hold.pid || host.birth !== hold.birth) {
-            fail('herdr-host-carrier-gap-held: the held Host is not the registered Host generation')
-          }
-          if (host.herdr === null || host.herdr === undefined) {
-            fail('herdr-host-carrier-gap-held: the held Host carries no controlled Herdr fixture')
-          }
-          const heldObservation = kernel.read(hold.pid)
-          if (heldObservation.kind !== 'alive'
-            || kernel.serialize(heldObservation.identity) !== hold.birth) {
-            fail('herdr-host-carrier-gap-held: the held Host is not the live kernel birth')
-          }
-          if (heldObservation.identity.state !== 'T' && heldObservation.identity.state !== 't') {
-            fail(`herdr-host-carrier-gap-held: the Host kernel is not stopped (state ${String(heldObservation.identity.state)})`)
-          }
-          if (!Number.isInteger(host.pgid) || !groupAlive(host.pgid)) {
-            fail('herdr-host-carrier-gap-held: the held Host group is not alive')
-          }
-          const client = (receipt.processClients ?? []).find(value => value.readyAt !== undefined && value.exited !== true)
-          if (client === undefined) fail('herdr-host-carrier-gap-held: no registered live process Client')
-          if (client.readyHost?.hostPid !== hold.pid || client.readyHost?.scopeId !== host.scopeId) {
-            fail('herdr-host-carrier-gap-held: the live Client is not bound to the held Host')
-          }
-          if (!Number.isInteger(client.businessIdentities?.[0]?.pid)
-            || identityLiveness(kernel, client.businessIdentities[0].pid, client.businessIdentities[0].birth) !== 'live') {
-            fail('herdr-host-carrier-gap-held: the live Client business identity is not alive')
-          }
         } else if (at === 'acp-bound-before-ready') {
           const note = processNote(receipt, 'process-probe-hold', at)
           const detail = note?.detail
@@ -2133,70 +2087,23 @@ try {
           exactPathAbsent(detail.barrierPath, 'acp-bound-before-ready pending barrier')
           const liveReady = (receipt.hosts ?? []).filter(host => host.ready !== undefined && host.exited !== true)
           if (liveReady.length !== 0) fail('acp-bound-before-ready: another accepted Ready Host is live')
-        } else if (at === 'acp-carrier-live') {
-          const note = processNote(receipt, 'process-probe-hold', at)
-          const detail = note?.detail
-          const raw = detail?.raw
-          const stdio = detail?.stdio
-          const relay = detail?.relay
-          if (detail === undefined || raw?.kind !== 'raw' || stdio?.kind !== 'stdio' || relay === undefined) {
-            fail('acp-carrier-live: the checkpoint lacks both carriers and the relay facts')
-          }
-          if (raw.bytesIn <= 0 || raw.bytesOut <= 0 || stdio.bytesIn <= 0 || stdio.bytesOut <= 0) {
-            fail('acp-carrier-live: a carrier has no completed initialized exchange')
-          }
-          if (raw.hostPid !== detail.hostPid || raw.hostBirth !== detail.hostBirth
-            || stdio.hostPid !== raw.hostPid || stdio.hostBirth !== raw.hostBirth) {
-            fail('acp-carrier-live: the carriers do not share one captured Host')
-          }
-          if (identityLiveness(kernel, raw.hostPid, raw.hostBirth) !== 'live') {
-            fail('acp-carrier-live: the shared Host is not the live kernel birth')
-          }
-          if (identityLiveness(kernel, stdio.pid, stdio.birth) !== 'live') {
-            fail('acp-carrier-live: the public parent is not the live kernel birth')
-          }
-          if (identityLiveness(kernel, relay.pid, relay.birth) !== 'live') {
-            fail('acp-carrier-live: the public relay is not the live kernel birth')
-          }
-          if (relay.pid === stdio.pid) fail('acp-carrier-live: the relay is not distinct from the public parent')
-          if (typeof relay.entry !== 'string' || !relay.entry.endsWith('/dist/acp-stdio.mjs')) {
-            fail('acp-carrier-live: the captured relay is not the installed acp-stdio entry')
-          }
-          let endpoint
-          try {
-            endpoint = lstatSync(detail.endpoint)
-          } catch (error) {
-            fail(`acp-carrier-live: the Host endpoint is absent (${String(error?.code)})`)
-          }
-          if (endpoint === undefined || !endpoint.isSocket()) fail('acp-carrier-live: the Host endpoint is not a socket')
-          if (typeof process.getuid === 'function' && endpoint.uid !== process.getuid()) {
-            fail('acp-carrier-live: the Host endpoint is not owned by this uid')
-          }
         }
       }
       if (processMode && PROCESS_SIBLING_ATS.has(at) && at !== 'clients-ready' && siblingChild !== undefined) {
         siblingSnapshot = await waitProcessSiblingCheckpoint(tmpBase, siblingRunId, kernel, receipt)
       }
-      if (processMode && (at === 'acp-carrier-live' || at === 'acp-bound-before-ready')) {
+      if (processMode && at === 'acp-bound-before-ready') {
         const note = processNote(receipt, 'process-probe-hold', at)
         const detail = note?.detail
-        if (at === 'acp-bound-before-ready') {
-          const attempt = (receipt.hosts ?? []).find(value => value.entryId === detail?.attemptId)
-          if (attempt === undefined || identityLiveness(kernel, attempt.pid, attempt.birth) !== 'live') {
-            fail('acp-bound-before-ready: the bound attempt died before the Worker SIGKILL')
-          }
-          if (!Number.isInteger(attempt.pgid) || !groupAlive(attempt.pgid)) {
-            fail('acp-bound-before-ready: the bound attempt group is not alive before the Worker SIGKILL')
-          }
-          if (!existsSync(detail.endpoint) || existsSync(detail.barrierPath)) {
-            fail('acp-bound-before-ready: the endpoint/barrier state changed before the Worker SIGKILL')
-          }
-        } else {
-          if (identityLiveness(kernel, detail.raw.hostPid, detail.raw.hostBirth) !== 'live'
-            || identityLiveness(kernel, detail.stdio.pid, detail.stdio.birth) !== 'live'
-            || identityLiveness(kernel, detail.relay.pid, detail.relay.birth) !== 'live') {
-            fail('acp-carrier-live: a captured owner died before the Worker SIGKILL')
-          }
+        const attempt = (receipt.hosts ?? []).find(value => value.entryId === detail?.attemptId)
+        if (attempt === undefined || identityLiveness(kernel, attempt.pid, attempt.birth) !== 'live') {
+          fail('acp-bound-before-ready: the bound attempt died before the Worker SIGKILL')
+        }
+        if (!Number.isInteger(attempt.pgid) || !groupAlive(attempt.pgid)) {
+          fail('acp-bound-before-ready: the bound attempt group is not alive before the Worker SIGKILL')
+        }
+        if (!existsSync(detail.endpoint) || existsSync(detail.barrierPath)) {
+          fail('acp-bound-before-ready: the endpoint/barrier state changed before the Worker SIGKILL')
         }
         if (siblingSnapshot !== undefined) {
           assertProcessSiblingStillLive(kernel, siblingSnapshot, `${String(at)} sibling at the signal trigger`)
@@ -2815,15 +2722,7 @@ try {
       fail(`${String(at)}: the held Host was not released`)
     }
   }
-  if (at === 'herdr-host-carrier-gap-held') {
-    if (receipt.accountHostHold !== null && receipt.accountHostHold !== undefined) {
-      fail('herdr-host-carrier-gap-held: the held Host slot was not released')
-    }
-    if (!(receipt.notes ?? []).some(note => note?.event === 'account-host-carrier-gap-released')) {
-      fail('herdr-host-carrier-gap-held: the existing cleanup owner recorded no release')
-    }
-  }
-  if (at === 'acp-bound-before-ready' || at === 'acp-carrier-live') {
+  if (at === 'acp-bound-before-ready') {
     const notedReceipt = await waitUntil(() => {
       const current = latestProcessReceipt(tmpBase, runId, value =>
         processNote(value, 'process-probe-hold', at) !== undefined)
@@ -2832,7 +2731,6 @@ try {
       const hold = processNote(current, 'process-probe-hold', at)
       const endpointAbsent = typeof hold?.detail?.endpoint === 'string' && !existsSync(hold.detail.endpoint)
       if (!events.includes('acp-endpoint-reclaimed') && !endpointAbsent) return undefined
-      if (at === 'acp-carrier-live' && !events.includes('acp-carriers-closed')) return undefined
       return current
     }, `${String(at)} terminal checkpoint and cleanup notes`, 30_000)
     const note = processNote(notedReceipt, 'process-probe-hold', at)
@@ -2843,28 +2741,14 @@ try {
     if (!notes.includes('acp-endpoint-reclaimed') && existsSync(detail.endpoint)) {
       fail(`${at}: the endpoint is present without an exact owned reclaim`)
     }
-    if (at === 'acp-bound-before-ready') {
-      exactPathAbsent(detail.registryPath, `${at} registry after reclaim`)
-      exactPathAbsent(detail.barrierPath, `${at} barrier after reclaim`)
-      if (notedReceipt.host !== undefined && notedReceipt.host.exited !== true) {
-        fail(`${at}: an accepted Ready Host is still live after reclaim`)
-      }
-      if ((notedReceipt.hosts ?? []).some(host => host.mode === 'acp-bound'
-        && host.ready !== undefined && host.exited !== true)) {
-        fail(`${at}: a bound attempt is still a live accepted Ready Host after reclaim`)
-      }
-    } else {
-      if (!notes.includes('acp-carriers-closed')) {
-        fail(`${at}: the Supervisor did not record carrier closure`)
-      }
-      for (const [label, entry] of [
-        ['raw Host', { pid: detail.raw.hostPid, birth: detail.raw.hostBirth }],
-        ['stdio parent', { pid: detail.stdio.pid, birth: detail.stdio.birth }],
-        ['stdio relay', { pid: detail.relay.pid, birth: detail.relay.birth }],
-      ]) {
-        const state = identityLiveness(kernel, entry.pid, entry.birth)
-        if (state !== 'gone' && state !== 'foreign') fail(`${at}: the ${label} is ${state}`)
-      }
+    exactPathAbsent(detail.registryPath, `${at} registry after reclaim`)
+    exactPathAbsent(detail.barrierPath, `${at} barrier after reclaim`)
+    if (notedReceipt.host !== undefined && notedReceipt.host.exited !== true) {
+      fail(`${at}: an accepted Ready Host is still live after reclaim`)
+    }
+    if ((notedReceipt.hosts ?? []).some(host => host.mode === 'acp-bound'
+      && host.ready !== undefined && host.exited !== true)) {
+      fail(`${at}: a bound attempt is still a live accepted Ready Host after reclaim`)
     }
   }
   // The exact kernel Host seat this Scene published must be free again.

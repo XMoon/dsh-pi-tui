@@ -83,7 +83,11 @@ import { completeNativeClientRealm, reserveNativeClientRealm } from './native-cl
 import { nativeSessionIdListOf, readNativeWorkspaceBaseline } from './native-client-workspace.ts'
 import { projectSubagentModelSelection } from '../../runtime/subagent-settings.ts'
 import { publishedSessionIdOfCreateError } from './session-create-facts.ts'
-import { nativePromptWriteFailure, nativeWriteFailure } from './native-client-write-result.ts'
+import {
+  nativeContributionOpenFailure,
+  nativePromptWriteFailure,
+  nativeWriteFailure,
+} from './native-client-write-result.ts'
 import {
   NATIVE_PROJECTION_KEYS,
   inboxOf,
@@ -3391,21 +3395,11 @@ function contributionRefusalFailure(code: NativeContributionRefusalCode): Native
 
 /** Classify one stream open failure without guessing support from a string. */
 function classifyContributionOpenFailure(
-  state: NativeClientState,
+  _state: NativeClientState,
   error: unknown,
   sessionId: string,
 ): NativeOpenFailure {
-  const code = remoteFailureCode(error)
-  if (code === 'gateway/invocation-unavailable') {
-    return unsupportedResult(
-      'NATIVE_CONTRIBUTION_UNSUPPORTED',
-      'The Host does not serve the requested scoped contribution.',
-    )
-  }
-  return unknownResult({
-    code: code ?? 'NATIVE_CONTRIBUTION_UNKNOWN',
-    message: 'The scoped contribution outcome could not be determined.',
-  }, { requestedSessionId: sessionId })
+  return nativeContributionOpenFailure(remoteFailureCode(error), sessionId)
 }
 
 /**

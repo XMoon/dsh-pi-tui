@@ -1,5 +1,11 @@
 import type { RemoteWriteFailure } from '../../runtime/remote/write-failure.ts'
-import type { NativePromptResult, NativeRejectedFailure, NativeUnknownFailure } from './native-client.ts'
+import type {
+  NativePromptResult,
+  NativeRejectedFailure,
+  NativeUnknownFailure,
+  NativeUnknownRequestedFailure,
+  NativeUnsupportedFailure,
+} from './native-client.ts'
 
 type NativeWriteFailure = NativeRejectedFailure | NativeUnknownFailure
 
@@ -31,4 +37,27 @@ export function nativePromptWriteFailure(failure: RemoteWriteFailure, requestId:
     return { kind: 'unknown', code: 'NATIVE_OPERATION_CANCELLED_AFTER_DISPATCH', message: 'The official prompt call was cancelled after it entered the dispatch path.', requestId }
   }
   return { kind: 'unknown', code: failure.error.code, message: failure.error.message, requestId }
+}
+
+/**
+ * Classify a scoped contribution stream open failure from the official gateway
+ * failure code without guessing support from network or service errors.
+ */
+export function nativeContributionOpenFailure(
+  code: string | undefined,
+  sessionId: string,
+): NativeUnsupportedFailure | NativeUnknownRequestedFailure {
+  if (code === 'gateway/invocation-unavailable') {
+    return {
+      kind: 'unsupported',
+      code: 'NATIVE_CONTRIBUTION_UNSUPPORTED',
+      message: 'The Host does not serve the requested scoped contribution.',
+    }
+  }
+  return {
+    kind: 'unknown',
+    code: code ?? 'NATIVE_CONTRIBUTION_UNKNOWN',
+    message: 'The scoped contribution outcome could not be determined.',
+    requestedSessionId: sessionId,
+  }
 }

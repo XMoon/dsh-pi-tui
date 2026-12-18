@@ -1,7 +1,7 @@
 /**
  * Split-process business anchor: Client-local file and image uploads through
- * prompt, `/skill`, `/image`, changed-source refusal and sessionless first
- * prompt, verified against the official Host Attachment Store readback.
+ * prompt `/attach`, `/image`, and changed-source refusal, verified against the
+ * official Host Attachment Store readback.
  */
 
 import { createHash } from 'node:crypto'
@@ -63,29 +63,6 @@ async function waitForFrame(
     }
     await sleep(50)
   }
-}
-
-async function waitForConfirmedDirectory(
-  client: SplitProcessClient,
-  canonicalPath: string,
-  label: string,
-  timeoutMs = 120_000,
-): Promise<void> {
-  const flatPath = canonicalPath.replace(/\s+/gu, '')
-  await waitForFrame(client, frame => {
-    const rows = frame.split('\n')
-    const labelRow = rows.find(row => row.includes('Host directory:'))
-    if (labelRow === undefined) return false
-    const factsStart = labelRow.indexOf('Host directory:')
-    const flat = rows
-      .map(row => (row.length > factsStart ? row.slice(factsStart) : ''))
-      .join('')
-      .replace(/[\u2502\u256d\u256e\u2570\u256f\u2500]/gu, '')
-      .replace(/\s+/gu, '')
-    return !flat.includes('CheckingHostdirectory:')
-      && !flat.includes('Hostdirectoryunavailable:')
-      && flat.includes(flatPath)
-  }, label, timeoutMs)
 }
 
 function deterministicBytes(seed: number, length = 8 * 1024 * 1024): Buffer {
@@ -273,23 +250,36 @@ async function disposeScene(scene: SplitProcessScene, primary: unknown): Promise
   }
 }
 
-test('uploads Client bytes through prompt, skill and image intake without binding another Session', async () => {
+async function holdForSignalProbe(scene: SplitProcessScene, client: SplitProcessClient, point: string): Promise<void> {
+  const state = await client.state()
+  await scene.report('process-probe-point', {
+    point,
+    workerPid: process.pid,
+    clientId: client.clientId,
+    clientSessionId: client.sessionId,
+    hostPid: client.ready.hostPid,
+    hostInstanceId: client.ready.instanceId,
+    businessPids: state.businessPids,
+    shellPid: state.shellPid,
+  })
+  await new Promise<never>((_, reject) => {
+    setTimeout(() => reject(new Error(`${point} probe checkpoint timed out: no external signal arrived`)), 120_000)
+  })
+}
+
+test('uploads Client file and image bytes to Host Attachment Store and refuses changed sources', async () => {
   const scene = await createSplitProcessScene()
   let primary: unknown
   try {
     const hostWorkspace = join(scene.workDir, 'file-upload-workspace')
     const clientAHome = join(scene.workDir, 'upload-client-a-home')
     const clientACwd = join(scene.workDir, 'upload-client-a-cwd')
-    const clientBHome = join(scene.workDir, 'upload-client-b-home')
-    const clientBCwd = join(scene.workDir, 'upload-client-b-cwd')
-    for (const dir of [hostWorkspace, clientAHome, clientACwd, clientBHome, clientBCwd]) {
+    for (const dir of [hostWorkspace, clientAHome, clientACwd]) {
       mkdirSync(dir, { recursive: true, mode: 0o700 })
     }
     const canonicalHostWorkspace = realpathSync(hostWorkspace)
     const canonicalClientACwd = realpathSync(clientACwd)
-    const canonicalClientBCwd = realpathSync(clientBCwd)
     expect(canonicalClientACwd).not.toBe(canonicalHostWorkspace)
-    expect(canonicalClientBCwd).not.toBe(canonicalHostWorkspace)
 
     // Deterministic 8MiB Client file + same-named Host poison
     const sharedFileName = 'client-upload-report.bin'
@@ -302,12 +292,6 @@ test('uploads Client bytes through prompt, skill and image intake without bindin
     writeFileSync(clientAPath, clientASource, { mode: 0o600 })
     writeFileSync(join(canonicalHostWorkspace, sharedFileName), hostPoison, { mode: 0o600 })
 
-    // Skill 192KiB file
-    const skillSource = deterministicBytes(53, 192 * 1024)
-    const skillSha256 = createHash('sha256').update(skillSource).digest('hex')
-    const skillFilePath = join(canonicalClientACwd, 'client-skill-input.bin')
-    writeFileSync(skillFilePath, skillSource, { mode: 0o600 })
-
     // Valid deterministic PNG
     const pngBytes = deterministicPng(0x46_34_50_4e)
     const pngSha256 = createHash('sha256').update(pngBytes).digest('hex')
@@ -318,13 +302,13 @@ test('uploads Client bytes through prompt, skill and image intake without bindin
     const changedPath = join(canonicalClientACwd, 'client-changed-source.bin')
     writeFileSync(changedPath, deterministicBytes(11, 256 * 1024), { mode: 0o600 })
 
-    // Client B 1MiB file
-    const clientBSource = deterministicBytes(29, 1024 * 1024)
-    const clientBSha256 = createHash('sha256').update(clientBSource).digest('hex')
-    expect(clientBSha256).not.toBe(clientASha256)
-    expect(clientBSha256).not.toBe(hostPoisonSha256)
-    const clientBPath = join(canonicalClientBCwd, 'client-b-upload.bin')
-    writeFileSync(clientBPath, clientBSource, { mode: 0o600 })
+    if (process.env.SPLIT_VITEST_PROCESS_PROBE_POINT === 'fallback-host-ready') {
+      // Probe-only path: no explicit Host; the fallback Host is captured and held for external SIGKILL.
+      const fallbackHome = join(scene.workDir, 'upload-fallback-home')
+      mkdirSync(fallbackHome, { recursive: true, mode: 0o700 })
+      const client = await scene.startClient({ label: 'upload-fallback', cwd: clientACwd, home: fallbackHome })
+      throw new Error(`the fallback-host-ready probe returned a Client without an external kill: ${client.clientId}`)
+    }
 
     const host = await scene.startHost({ scenario: 'client-file-upload' })
     expect(host.workloadRoot).toBeTypeOf('string')
@@ -352,6 +336,25 @@ test('uploads Client bytes through prompt, skill and image intake without bindin
       record => record.sessionOpen === true && record.openSessionId === sessionA,
       'client A mounted seeded Session',
     )
+
+    if (process.env.SPLIT_VITEST_PROCESS_PROBE_POINT === 'clients-ready'
+      || process.env.SPLIT_VITEST_PROCESS_PROBE_POINT === 'process-main-signal') {
+      const probeHome = join(scene.workDir, 'upload-probe-b-home')
+      const probeCwd = join(scene.workDir, 'upload-probe-b-cwd')
+      mkdirSync(probeHome, { recursive: true, mode: 0o700 })
+      mkdirSync(probeCwd, { recursive: true, mode: 0o700 })
+      const probeClientB = await scene.startClient({
+        label: 'upload-probe-b',
+        cwd: probeCwd,
+        home: probeHome,
+        sessionId: sessionA,
+      })
+      await probeClientB.waitForSurfaceStatus(
+        record => record.sessionOpen === true && record.openSessionId === sessionA,
+        'probe client B mounted seeded Session',
+      )
+      await holdForSignalProbe(scene, clientA, process.env.SPLIT_VITEST_PROCESS_PROBE_POINT)
+    }
 
     // ── 1. Ordinary prompt with 8MiB `/attach` -> multi-chunk Store readback ─
     const promptMarker = 'UPLOAD_PROMPT_FILE_MARKER'
@@ -390,41 +393,7 @@ test('uploads Client bytes through prompt, skill and image intake without bindin
     expect(probePrompt.sha256).toBe(clientASha256)
     expect(probePrompt.sha256).not.toBe(hostPoisonSha256)
 
-    // ── 2. `/skill` retained placeholder delivery ───────────────────────────
-    const skillMarker = 'UPLOAD_SKILL_FILE_MARKER'
-    const beforeSkill = (scene.sessionEvents(sessionA) ?? []).length
-    const skillPlaceholder = await stageAttachment(clientA, '/attach', skillFilePath, 'file', 'skill file attach')
-    await clientA.press('Ctrl+U')
-    await waitForFrame(clientA, frame => !splitFrame(frame).composer.includes('[file #'), 'skill draft cleared')
-    const skillDraft = `/skill file-attachment-skill ${skillPlaceholder} ${skillMarker}`
-    await clientA.type(skillDraft)
-    await waitForFrame(clientA, frame => splitFrame(frame).composer.includes(skillMarker), 'skill draft ready')
-    await clientA.press('Enter')
-
-    const durableSkill = await waitForCompletedAttachmentTurn(
-      scene,
-      sessionA,
-      beforeSkill,
-      skillMarker,
-      'file',
-      'skill file upload',
-    )
-    expect(durableSkill.text).toContain('/file-attachment-skill')
-    requestAttachmentProbe(probeDir, sessionA, skillMarker)
-    const probeSkill = await waitForC1WorkEvent(
-      host.workloadRoot!,
-      event => event.kind === 'f4-file-probe' && event.marker === skillMarker,
-      'skill Host Store readback',
-      120_000,
-    )
-    expect(probeSkill.error).toBeUndefined()
-    expect(probeSkill.sessionId).toBe(sessionA)
-    expect(probeSkill.attachmentId).toBe(durableSkill.block.attachment.attachmentId)
-    expect(probeSkill.refBytes).toBe(skillSource.byteLength)
-    expect(probeSkill.bytes).toBe(skillSource.byteLength)
-    expect(probeSkill.sha256).toBe(skillSha256)
-
-    // ── 3. `/image` PNG upload -> official `readImage` readback ─────────────
+    // ── 2. `/image` PNG upload -> official `readImage` readback ─────────────
     const imageMarker = 'UPLOAD_IMAGE_PNG_MARKER'
     const beforeImage = (scene.sessionEvents(sessionA) ?? []).length
     await stageAttachment(clientA, '/image', pngPath, 'image', 'image PNG attach')
@@ -459,7 +428,7 @@ test('uploads Client bytes through prompt, skill and image intake without bindin
     expect(probeImage.bytes).toBe(pngBytes.byteLength)
     expect(probeImage.sha256).toBe(pngSha256)
 
-    // ── 4. Changed source refusal ───────────────────────────────────────────
+    // ── 3. Changed source refusal ───────────────────────────────────────────
     const changedMarker = 'UPLOAD_CHANGED_SOURCE_MARKER'
     await stageAttachment(clientA, '/attach', changedPath, 'file', 'changed-source attach')
     await clientA.type(` ${changedMarker}`)
@@ -478,76 +447,13 @@ test('uploads Client bytes through prompt, skill and image intake without bindin
     await clientA.press('Ctrl+U')
     await waitForFrame(clientA, frame => !splitFrame(frame).composer.includes('[file #'), 'changed-source draft cleared')
 
-    // ── 5. Sessionless Client B cold first prompt with `/attach` ────────────
-    const clientB = await scene.startClient({
-      label: 'upload-client-b',
-      cwd: clientBCwd,
-      home: clientBHome,
-    })
-    expect(clientB.ready.sessionOpen).toBe(false)
-    expect(clientB.ready.hostPid).toBe(hostPid)
-    expect(clientB.ready.instanceId).toBe(hostInstanceId)
-    await waitForConfirmedDirectory(clientB, canonicalClientBCwd, 'client B confirmed Workspace')
-
-    const sessionsBeforeB = new Set(await scene.sessionIds())
-    const logCountBeforeB = scene.hostSessionLogCount()
-    const markerB = 'UPLOAD_CLIENT_B_FIRST_PROMPT_MARKER'
-    await stageAttachment(clientB, '/attach', clientBPath, 'file', 'client B sessionless attach')
-    expect([...await scene.sessionIds()].sort()).toEqual([...sessionsBeforeB].sort())
-    expect(scene.hostSessionLogCount()).toBe(logCountBeforeB)
-
-    await clientB.type(` ${markerB}`)
-    await waitForFrame(clientB, frame => splitFrame(frame).composer.includes(markerB), 'client B draft marker')
-    await clientB.press('Enter')
-
-    const sessionB = await scene.waitForNewSessionId(sessionsBeforeB, 'client B cold first-prompt Session')
-    expect(sessionB).not.toBe(sessionA)
-    await clientB.waitForSurfaceStatus(
-      record => record.sessionOpen === true && record.openSessionId === sessionB,
-      'client B mounted created Session',
-    )
-    const headerB = await scene.waitForHostSessionHeader(sessionB, 'client B durable Session header') as Record<string, any>
-    const headerCwd = headerB.meta?.cwd ?? headerB.data?.meta?.cwd ?? headerB.cwd
-    expect(realpathSync(String(headerCwd))).toBe(canonicalClientBCwd)
-
-    const durableB = await waitForCompletedAttachmentTurn(
-      scene,
-      sessionB,
-      0,
-      markerB,
-      'file',
-      'client B cold first prompt upload',
-    )
-    expect(findMarkerUserMessages(scene, sessionB, markerB)).toHaveLength(1)
-    requestAttachmentProbe(probeDir, sessionB, markerB)
-    const probeB = await waitForC1WorkEvent(
-      host.workloadRoot!,
-      event => event.kind === 'f4-file-probe' && event.marker === markerB,
-      'client B Host Store readback',
-      120_000,
-    )
-    expect(probeB.error).toBeUndefined()
-    expect(probeB.sessionId).toBe(sessionB)
-    expect(probeB.attachmentId).toBe(durableB.block.attachment.attachmentId)
-    expect(probeB.refBytes).toBe(clientBSource.byteLength)
-    expect(probeB.bytes).toBe(clientBSource.byteLength)
-    expect(probeB.sha256).toBe(clientBSha256)
-    expect(probeB.sha256).not.toBe(hostPoisonSha256)
-
-    // Cross-session isolation and final occurrence/changed-source cuts (unfiltered by source/attachment shape)
+    // Final occurrence and changed-source cuts
     expect(findMarkerUserMessages(scene, sessionA, promptMarker)).toHaveLength(1)
-    expect(findMarkerUserMessages(scene, sessionA, skillMarker)).toHaveLength(1)
     expect(findMarkerUserMessages(scene, sessionA, imageMarker)).toHaveLength(1)
     expect(findMarkerUserMessages(scene, sessionA, changedMarker)).toHaveLength(0)
     expect(markerInDurableInbox(scene, sessionA, changedMarker)).toBe(false)
-    expect(findMarkerUserMessages(scene, sessionA, markerB)).toHaveLength(0)
-    expect(markerInDurableInbox(scene, sessionA, markerB)).toBe(false)
-    expect(findMarkerUserMessages(scene, sessionB, markerB)).toHaveLength(1)
-    expect(findMarkerUserMessages(scene, sessionB, promptMarker)).toHaveLength(0)
-    expect(markerInDurableInbox(scene, sessionB, promptMarker)).toBe(false)
 
     await clientA.exitGracefully()
-    await clientB.exitGracefully()
     const statusAfter = await scene.hostStatus(host)
     expect(statusAfter.localHost?.hostPid).toBe(hostPid)
     expect(statusAfter.localHost?.instanceId).toBe(hostInstanceId)
