@@ -294,11 +294,8 @@ test(TEST_TITLE, async () => {
     await waitForKernelTerminal(customPid, customBirth, 'the edited-definition Host after stop')
     expect(launchdJob(environment, reservation.unitName)).toBe('not-loaded')
     const uninstalled = requireStatusFields(await scene.runProfileDaemon('uninstall'), {
-      host: 'unknown',
-      manager: 'unmanaged',
-      compatibility: 'unknown',
+      profile: 'pi-tui',
       unit: 'none',
-      'unit-state': 'not-found',
     }, 'the edited-definition uninstall')
     expect(uninstalled.pid).toBeUndefined()
     assertPathAbsent(reservation.unitPath)

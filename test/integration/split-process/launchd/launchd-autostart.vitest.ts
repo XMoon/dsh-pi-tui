@@ -179,11 +179,8 @@ test(TEST_TITLE, async () => {
 
     // ── uninstall removes only the plist; logs and scope stay ──────────────
     const uninstalled = requireStatusFields(await scene.runProfileDaemon('uninstall'), {
-      host: 'unknown',
-      manager: 'unmanaged',
-      compatibility: 'unknown',
+      profile: 'pi-tui',
       unit: 'none',
-      'unit-state': 'not-found',
     }, 'the opted-in uninstall')
     expect(uninstalled.pid).toBeUndefined()
     assertPathAbsent(reservation.unitPath)

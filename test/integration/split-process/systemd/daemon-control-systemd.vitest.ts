@@ -184,12 +184,8 @@ test(TEST_TITLE, async () => {
     // The linked unit is ACTIVE here: uninstall owns the manager stop and must
     // prove the exact Host terminal while preserving the user source/drop-in.
     const uninstalled = requireStatusFields(await scene.runProfileDaemon('uninstall'), {
+      profile: 'pi-tui',
       unit: 'none',
-      'unit-state': 'not-found',
-      'unit-file-state': 'not-found',
-      host: 'unknown',
-      manager: 'unmanaged',
-      compatibility: 'unknown',
     }, 'the linked-source uninstall')
     expect(uninstalled.pid).toBeUndefined()
     expect(kernelState(linkedPid, linkedBirth), 'uninstall did not terminate the linked Host').toBe('gone')

@@ -1326,6 +1326,7 @@ test('a rejected systemctl stop is not reported as a committed action', async t 
   assertCode(result, 4, /could not stop the unit/u)
   assert.doesNotMatch(result.stderr, /may already be committed|Run daemon status/u,
     'the manager rejected stop before a committed stop request was observed')
+  assert.doesNotMatch(result.stderr, /may interrupt a running Session/u)
   assert.equal(existsSync(unit.path), true)
 })
 
@@ -1356,6 +1357,7 @@ test('an active unit that accepts stop but misses its deadline reports committed
   assertCode(result, 5, /TRANSITION_UNCERTAIN/u)
   assert.match(result.stderr, /stop may already be committed; final verification failed/u)
   assert.match(result.stderr, /Run daemon status before retrying/u)
+  assert.match(result.stderr, /may interrupt a running Session/u)
   assert.equal(stopCalls, 1, 'systemd accepted the stop request before the confirmation timeout')
 })
 
@@ -1380,6 +1382,7 @@ test('post-stop manager query failure retains ownership refusal and recovery gui
   assert.equal(stopCalls, 1)
   assert.match(result.stderr, /stop may already be committed; final verification failed/u)
   assert.match(result.stderr, /Run daemon status before retrying/u)
+  assert.match(result.stderr, /may interrupt a running Session/u)
   assert.equal(existsSync(unit.path), true)
 })
 
@@ -1483,6 +1486,7 @@ test('stop acts on a verified unit without Host authentication, metadata reads, 
   }))
   assertCode(result, 0)
   assert.match(result.stdout, /^host=stopped$/mu)
+  assert.match(result.stderr, /may interrupt a running Session/u)
   assert.equal(systemctl.calls.some(args => args.includes('stop')), true, 'the verified unit must be stopped through the manager')
   assert.equal(signals, 0, 'native supervision never authorizes a PID signal')
   assert.equal(authCalls, 0, 'native stop must not call authenticate')
@@ -1968,11 +1972,11 @@ test('darwin install --autostart refuses an unprepared log sink and publishes no
   assert.equal(existsSync(launchdPlistPathOf(fx)), false, 'an unprepared log input must never publish a broken definition')
 })
 
-test('daemon install --autostart is refused on Linux before any scope or manager IO', async t => {
+test('daemon install --autostart is refused on unsupported platforms before any scope or manager IO', async t => {
   const fx = fixture(t)
   const systemctlCalls: string[][] = []
   const launchctlCalls: string[][] = []
-  for (const platform of ['linux'] as const) {
+  for (const platform of ['freebsd'] as const) {
     const result = await runDaemonControl({ verb: 'install', autostart: true }, fx.profile, {
       platform,
       uid: process.getuid?.() ?? 1000,
@@ -2022,6 +2026,7 @@ test('darwin install is idempotent and refuses a same-label job from another sou
   assertCode(flagged, 0)
   assert.equal(flagged.stdout, first.stdout, 'the success stdout stays the exact two lines')
   assert.match(flagged.stderr, /existing definition preserved; --autostart applies only to a new installation/u)
+  assert.match(flagged.stderr, /run "daemon uninstall" then "daemon install --autostart" to recreate it/u)
   assert.equal(readFileSync(launchdPlistPathOf(fx), 'utf8'), edited, 'a flagged reuse never rewrites user bytes')
   assert.equal(existsSync(fx.scope.dir), false, 'a flagged reuse creates no runtime scope or log sink')
   // An existing historical log is retained, never truncated by a reuse.
@@ -2994,11 +2999,8 @@ test('darwin uninstall removes only the verified job and plist, keeps the logs a
   assert.equal(authCalls, 0)
   assert.equal(meta.packageReads(), 0)
   assert.equal(meta.dshReads(), 0)
-  assert.match(result.stdout, /^host=unknown$/mu)
-  assert.match(result.stdout, /^manager=unmanaged$/mu)
-  assert.match(result.stdout, /^unit=none$/mu)
-  assert.match(result.stdout, /^unit-state=not-found$/mu)
-  assert.match(result.stdout, /^compatibility=unknown$/mu)
+  assert.equal(result.stdout, `profile=${fx.profile.name}\nunit=none\n`)
+  assert.doesNotMatch(result.stdout, /^(?:host|manager|compatibility|unit-state|unit-file-state)=/mu)
   assert.doesNotMatch(result.stdout, /^(?:pid|instance|acp)=/mu)
   assert.equal(existsSync(launchdPlistPathOf(fx)), false, 'uninstall removes the owned plist')
   assert.equal(readFileSync(logs.stdout, 'utf8'), 'managed stdout retained\n')
@@ -3033,11 +3035,8 @@ test('darwin uninstall with no plist is an idempotent no-op without Host, manage
   assert.equal(authCalls, 0)
   assert.equal(meta.packageReads(), 0)
   assert.equal(meta.dshReads(), 0)
-  assert.match(result.stdout, /^manager=unmanaged$/mu)
-  assert.match(result.stdout, /^host=unknown$/mu)
-  assert.match(result.stdout, /^unit=none$/mu)
-  assert.match(result.stdout, /^unit-state=not-found$/mu)
-  assert.match(result.stdout, /^compatibility=unknown$/mu)
+  assert.equal(result.stdout, `profile=${fx.profile.name}\nunit=none\n`)
+  assert.doesNotMatch(result.stdout, /^(?:host|manager|compatibility|unit-state|unit-file-state)=/mu)
   assert.doesNotMatch(result.stdout, /^(?:pid|instance|acp|unit-file-state)=/mu)
   assert.equal(result.stderr, '')
 })
@@ -3353,6 +3352,7 @@ test('restart refuses a broken current build before signalling or replacing the 
   assert.notEqual(result.code, 0)
   assert.match(result.stderr, /installed payload contains an unresolvable symlink/u)
   assert.doesNotMatch(result.stderr, /command line is unavailable|not the product Host entry/u)
+  assert.doesNotMatch(result.stderr, /may interrupt a running Session/u)
   assert.equal(signals, 0, 'a failed strict preflight must not stop the original Host')
   assert.equal(ensured, 0, 'a failed strict preflight must not start a replacement')
 })
@@ -3366,9 +3366,113 @@ test('stop with no live Host and no owned unit is an idempotent no-op without me
   const result = await runDaemonControl({ verb: 'stop' }, meta.profile, depsOf(fx, { systemctl: systemctl.run }))
   assertCode(result, 0)
   assert.match(result.stdout, /^host=stopped$/mu)
+  assert.equal(result.stderr, '')
   assert.equal(systemctl.calls.some(args => args.includes('stop')), false, 'nothing may be stopped')
   assert.equal(meta.packageReads(), 0)
   assert.equal(meta.dshReads(), 0)
+})
+
+test('stop and restart preflight refusals do not print the running-work notice', async t => {
+  const fx = fixture(t)
+  const unit = writeOwnedUnit(fx)
+  const record = recordOf(fx.scope)
+  const systemctl = unitSystemctl(unit.path, { activeState: 'active', mainPid: 9999 })
+  for (const verb of ['stop', 'restart'] as const) {
+    const result = await runDaemonControl({ verb }, fx.profile, depsOf(fx, {
+      systemctl: systemctl.run,
+      readRecord: () => record,
+      inspectProcess: () => 'alive',
+      authenticate: async () => ({ record, cookie: 'c', identity: record }),
+    }))
+    assertCode(result, 3, /IDENTITY_OR_OWNERSHIP_REFUSED/u)
+    assert.doesNotMatch(result.stderr, /may interrupt a running Session/u)
+    assert.equal(systemctl.calls.some(args => args.includes('stop') || args.includes('start')), false)
+  }
+})
+
+test('stop with no live Host omits the running-work notice when post-stop verification fails', async t => {
+  const fx = fixture(t)
+  const unit = writeOwnedUnit(fx)
+  const base = unitSystemctl(unit.path, { activeState: 'inactive', mainPid: 0 })
+  let shows = 0
+  const systemctl = async (args: readonly string[]): Promise<SystemctlResult> => {
+    if (args.includes('show')) {
+      shows += 1
+      if (shows === 3) return exited(1, '', 'post-stop manager query failed')
+    }
+    return await base.run(args)
+  }
+  const result = await runDaemonControl({ verb: 'stop' }, fx.profile, depsOf(fx, { systemctl }))
+  assertCode(result, 4, /MANAGER_OR_OS_FAILURE/u)
+  assert.match(result.stderr, /Host stop may already be committed; final verification failed/u)
+  assert.doesNotMatch(result.stderr, /may interrupt a running Session/u)
+  assert.equal(base.calls.some(args => args.includes('stop')), false, 'a no-op stop never issues a stop request')
+})
+
+test('cold restart with no old Host reports committed uncertainty without the running-work notice', async t => {
+  const fx = fixture(t)
+  const result = await runDaemonControl({ verb: 'restart' }, fx.profile, depsOf(fx, {
+    ensureHost: async () => {
+      throw new DaemonControlError('TRANSITION_UNCERTAIN', 'replacement Host did not start')
+    },
+  }))
+  assertCode(result, 5, /TRANSITION_UNCERTAIN/u)
+  assert.match(result.stderr, /Host restart may already be committed; final verification failed/u)
+  assert.doesNotMatch(result.stderr, /may interrupt a running Session/u)
+})
+
+test('a stop whose manager request committed but timed out keeps the running-work notice', async t => {
+  const fx = fixture(t)
+  const unit = writeOwnedUnit(fx)
+  let stopCalls = 0
+  const systemctl = async (args: readonly string[]): Promise<SystemctlResult> => {
+    if (args.includes('stop')) stopCalls += 1
+    return exited(0, [
+      'LoadState=loaded',
+      'ActiveState=active',
+      `FragmentPath=${unit.path}`,
+      'DropInPaths=',
+      'MainPID=4242',
+      'UnitFileState=disabled',
+      '',
+    ].join('\n'))
+  }
+  const result = await runDaemonControl({ verb: 'stop' }, fx.profile, depsOf(fx, {
+    systemctl,
+    readKernel: pid => linuxKernel(pid),
+    stopTimeoutMs: 0,
+    sleep: async () => {},
+    now: () => 0,
+  }))
+  assertCode(result, 5, /TRANSITION_UNCERTAIN/u)
+  assert.match(result.stderr, /stop may already be committed; final verification failed/u)
+  assert.match(result.stderr, /may interrupt a running Session/u)
+  assert.equal(stopCalls, 1)
+})
+
+test('a restart that stopped the managed unit keeps the running-work notice when replacement start fails', async t => {
+  const fx = fixture(t)
+  const unit = writeOwnedUnit(fx)
+  let stopped = false
+  const base = unitSystemctl(unit.path, { activeState: 'active', mainPid: 4242 })
+  const systemctl = async (args: readonly string[]): Promise<SystemctlResult> => {
+    const outcome = await base.run(args)
+    if (args.includes('stop')) stopped = true
+    return outcome
+  }
+  const result = await runDaemonControl({ verb: 'restart' }, fx.profile, depsOf(fx, {
+    systemctl,
+    readKernel: pid => (stopped ? { kind: 'gone' } : linuxKernel(pid)),
+    ensureHost: async () => {
+      throw new DaemonControlError('TRANSITION_UNCERTAIN', 'replacement Host failed to start')
+    },
+    sleep: async () => {},
+    now: () => 0,
+  }))
+  assertCode(result, 5, /TRANSITION_UNCERTAIN/u)
+  assert.match(result.stderr, /Host restart may already be committed; final verification failed/u)
+  assert.match(result.stderr, /may interrupt a running Session/u)
+  assert.equal(base.calls.filter(args => args.includes('stop')).length, 1)
 })
 
 test('stop uses the unit of an activating supervisor that owns the Host', async t => {
@@ -4864,9 +4968,88 @@ test('install refuses an unusable user manager instead of writing a unit', async
   assert.equal(existsSync(join(fx.unitDir, fx.unitName)), false, 'no unit may be written without a working manager')
 })
 
+test('linux install --autostart creates, reloads and enables a fresh owned unit', async t => {
+  const reason = process.platform !== 'linux' ? 'Linux systemd user-unit tests require Linux' : false
+  if (reason) t.skip(reason)
+  const fx = fixture(t)
+  const path = join(fx.unitDir, fx.unitName)
+  const systemctl = unitSystemctl(path, { loadState: 'not-found', activeState: 'inactive', mainPid: 0 })
+  const result = await runDaemonControl({ verb: 'install', autostart: true }, fx.profile, depsOf(fx, {
+    systemctl: systemctl.run,
+    lingerState: async () => 'no',
+    readRecord: () => { throw new Error('install --autostart must never read a Host record') },
+    inspectProcess: () => { throw new Error('install --autostart must never inspect a Host process') },
+    authenticate: async () => { throw new Error('install --autostart must never authenticate a Host') },
+    ensureHost: async () => { throw new Error('install --autostart must never start a Host') },
+  }))
+  assertCode(result, 0)
+  assert.equal(result.stdout, `profile=pi-tui\nunit=${fx.unitName}\nunit-file-state=enabled\n`)
+  assert.match(result.stderr, /Linger is disabled for the current user/u)
+  assert.equal(existsSync(path), true)
+  const reloadIndex = systemctl.calls.findIndex(args => args.includes('daemon-reload'))
+  const enableIndex = systemctl.calls.findIndex(args => args.includes('enable'))
+  assert.equal(reloadIndex >= 0 && enableIndex > reloadIndex, true, 'install reloads before the native enable')
+  assert.equal(systemctl.calls.filter(args => args.includes('enable')).length, 1)
+  assert.equal(systemctl.calls.some(args => args.includes('start') || args.includes('stop')), false)
+})
+
+test('linux install --autostart preserves an existing owned unit and enables it', async t => {
+  const reason = process.platform !== 'linux' ? 'Linux systemd user-unit tests require Linux' : false
+  if (reason) t.skip(reason)
+  const fx = fixture(t)
+  const unit = writeOwnedUnit(fx)
+  const customized = `${unit.content}# user customization\n`
+  writeFileSync(unit.path, customized, { mode: 0o600 })
+  const base = unitSystemctl(unit.path, { activeState: 'inactive', mainPid: 0, unitFileState: 'disabled' })
+  let enabled = false
+  const systemctl = async (args: readonly string[]): Promise<SystemctlResult> => {
+    const outcome = await base.run(args)
+    if (args.includes('enable')) enabled = true
+    if (enabled && args.includes('show') && outcome.kind === 'exited' && outcome.code === 0) {
+      return { ...outcome, stdout: outcome.stdout.replace('UnitFileState=enabled', 'UnitFileState=static') }
+    }
+    return outcome
+  }
+  const result = await runDaemonControl({ verb: 'install', autostart: true }, fx.profile, depsOf(fx, {
+    systemctl,
+    lingerState: async () => 'yes',
+  }))
+  assertCode(result, 0)
+  assert.equal(result.stdout, `profile=pi-tui\nunit=${fx.unitName}\nunit-file-state=static\n`)
+  assert.match(result.stderr, /the native unit-file-state is static; no login enablement was established/u)
+  assert.equal(readFileSync(unit.path, 'utf8'), customized, 'an existing owned definition is never rewritten')
+  assert.equal(base.calls.filter(args => args.includes('enable')).length, 1)
+  assert.equal(base.calls.some(args => args.includes('daemon-reload')), false)
+  assert.equal(base.calls.some(args => args.includes('start') || args.includes('stop')), false)
+})
+
+test('linux install --autostart keeps the installed unit and reports the failure when enable fails', async t => {
+  const reason = process.platform !== 'linux' ? 'Linux systemd user-unit tests require Linux' : false
+  if (reason) t.skip(reason)
+  const fx = fixture(t)
+  const unit = writeOwnedUnit(fx)
+  const before = readFileSync(unit.path, 'utf8')
+  const systemctl = unitSystemctl(unit.path, {
+    activeState: 'inactive',
+    mainPid: 0,
+    enableResult: exited(1, '', 'native refused'),
+  })
+  const result = await runDaemonControl({ verb: 'install', autostart: true }, fx.profile, depsOf(fx, {
+    systemctl: systemctl.run,
+    lingerState: async () => 'yes',
+  }))
+  assertCode(result, 4, /MANAGER_OR_OS_FAILURE/u)
+  assert.equal(result.stdout, '')
+  assert.match(result.stderr, /native enable may already be committed/u)
+  assert.match(result.stderr, /the profile unit is installed; retry with "daemon enable" after resolving the error/u)
+  assert.equal(existsSync(unit.path), true, 'a failed enable never rolls back the installed unit')
+  assert.equal(readFileSync(unit.path, 'utf8'), before)
+  assert.equal(systemctl.calls.filter(args => args.includes('enable')).length, 1)
+})
+
 // ── uninstall ───────────────────────────────────────────────────────────────
 
-test('uninstall with no owned unit is a zero-Host/manager/metadata no-op and reports honest unknown Host facts', async t => {
+test('uninstall with no owned unit is a zero-Host/manager/metadata no-op and reports only profile and unit facts', async t => {
   const reason = process.platform !== 'linux' ? 'Linux systemd user-unit tests require Linux' : false
   if (reason) t.skip(reason)
   const fx = fixture(t)
@@ -4893,12 +5076,8 @@ test('uninstall with no owned unit is a zero-Host/manager/metadata no-op and rep
   assert.equal(meta.packageReads(), 0)
   assert.equal(meta.dshReads(), 0)
   assert.equal(result.stderr, '', 'an idempotent uninstall must not claim an interrupted Session')
-  assert.match(result.stdout, /^manager=unmanaged$/mu)
-  assert.match(result.stdout, /^host=unknown$/mu)
-  assert.match(result.stdout, /^unit=none$/mu)
-  assert.match(result.stdout, /^unit-state=not-found$/mu)
-  assert.match(result.stdout, /^unit-file-state=not-found$/mu)
-  assert.match(result.stdout, /^compatibility=unknown$/mu)
+  assert.equal(result.stdout, `profile=${fx.profile.name}\nunit=none\n`)
+  assert.doesNotMatch(result.stdout, /^(?:host|manager|compatibility|unit-state|unit-file-state)=/mu)
   assert.doesNotMatch(result.stdout, /^(?:pid|instance|acp)=/mu)
 })
 
@@ -5094,10 +5273,8 @@ test('uninstall removes a verified unit without Host authentication, metadata re
   assert.equal(meta.packageReads(), 0)
   assert.equal(meta.dshReads(), 0)
   assert.equal(existsSync(join(fx.scope.dir, 'instance.json')), false, 'uninstall must not create registry state')
-  assert.match(result.stdout, /^host=unknown$/mu)
-  assert.match(result.stdout, /^manager=unmanaged$/mu)
-  assert.match(result.stdout, /^compatibility=unknown$/mu)
-  assert.match(result.stdout, /^unit=none$/mu)
+  assert.equal(result.stdout, `profile=${fx.profile.name}\nunit=none\n`)
+  assert.doesNotMatch(result.stdout, /^(?:host|manager|compatibility|unit-state|unit-file-state)=/mu)
 })
 
 test('uninstall still refuses an unverified unit when Host authentication fails', async t => {
@@ -5272,6 +5449,7 @@ test('stop reports committed-but-unconfirmed when the post-snapshot manager quer
   assertCode(result, 4, /Host stop may already be committed/u)
   assert.match(result.stderr, /unit state could not be queried/u)
   assert.match(result.stderr, /Run daemon status before retrying/u)
+  assert.match(result.stderr, /may interrupt a running Session/u)
   assert.equal(systemctl.calls.filter(args => args.includes('stop')).length, 1)
   assert.equal(existsSync(unit.path), true, 'stop must never remove the owned unit')
 })
@@ -5370,6 +5548,7 @@ describe('verified native authority, unreadable vs unverifiable records, final c
     assert.equal(ensured, 1)
     assert.match(result.stdout, /^previous=none$/mu)
     assert.match(result.stdout, /^instance=88888888$/mu)
+    assert.equal(result.stderr, '')
   })
 
   if (process.platform === 'linux') {
@@ -5683,7 +5862,7 @@ test('disable leaves a live Host running and reports the native disabled state w
   assert.equal(existsSync(unit.path), true)
 })
 
-test('enable and disable refuse before manager IO when this profile has no owned unit', async t => {
+test('enable and disable refuse with SERVICE_NOT_INSTALLED before manager IO when this profile has no owned unit', async t => {
   const reason = process.platform !== 'linux' ? 'Linux systemd user-unit tests require Linux' : false
   if (reason) t.skip(reason)
   const fx = fixture(t)
@@ -5693,7 +5872,7 @@ test('enable and disable refuse before manager IO when this profile has no owned
       systemctl: async args => { calls.push([...args]); return exited(0) },
       lingerState: async () => { throw new Error('no native query without a unit') },
     }))
-    assertCode(result, 3, /IDENTITY_OR_OWNERSHIP_REFUSED/u)
+    assertCode(result, 3, /SERVICE_NOT_INSTALLED/u)
     assert.match(result.stderr, /daemon install/u)
     assert.deepEqual(calls, [], `${verb} with no unit must issue no manager call`)
     assert.equal(existsSync(fx.scope.dir), false, `${verb} with no unit creates no scope`)
@@ -5902,10 +6081,8 @@ test('uninstall disables natively before removal and skips unlink and reload whe
   assert.equal(calls.some(args => args.includes('disable')), true, 'uninstall must disable natively')
   assert.equal(calls.some(args => args.includes('daemon-reload')), false, 'native disable already reloaded the manager')
   assert.equal(existsSync(unit.path), false)
-  assert.match(result.stdout, /^host=unknown$/mu)
-  assert.match(result.stdout, /^manager=unmanaged$/mu)
-  assert.match(result.stdout, /^compatibility=unknown$/mu)
-  assert.match(result.stdout, /^unit=none$/mu)
+  assert.equal(result.stdout, `profile=${fx.profile.name}\nunit=none\n`)
+  assert.doesNotMatch(result.stdout, /^(?:host|manager|compatibility|unit-state|unit-file-state)=/mu)
 })
 
 test('uninstall refuses to delete the definition when native disable fails', async t => {

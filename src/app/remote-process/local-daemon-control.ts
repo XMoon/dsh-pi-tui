@@ -119,11 +119,11 @@ export interface DaemonControlIntent {
   /** `logs` only: 1..1000, already validated by the CLI action. */
   readonly lines?: number
   /**
-   * `install` only: a single FRESH-definition intent for the platform-specific
-   * login-startup mechanism. macOS launchd starts the Host at login and
-   * restarts it after a failure; Windows registers one login-only Scheduled
-   * Task that starts the Host at logon. It is not a start request and not a
-   * persisted preference.
+   * `install` only: request native login-startup enablement for the installed
+   * Profile definition. Linux enables the owned systemd unit; macOS launchd
+   * starts the Host at login and restarts it after a failure; Windows registers
+   * one login-only Scheduled Task that starts the Host at logon. It is not a
+   * start request and not a persisted preference.
    */
   readonly autostart?: boolean
 }
@@ -149,6 +149,7 @@ export interface DaemonControlResult {
 export type DaemonControlErrorCode =
   | 'UNSUPPORTED_PLATFORM'
   | 'IDENTITY_OR_OWNERSHIP_REFUSED'
+  | 'SERVICE_NOT_INSTALLED'
   | 'MANAGER_OR_OS_FAILURE'
   | 'LOG_SOURCE_UNAVAILABLE'
   | 'DAEMON_CONTROL_BUSY'
@@ -158,6 +159,7 @@ export type DaemonControlErrorCode =
 const EXIT_CODE: Readonly<Record<DaemonControlErrorCode, number>> = {
   UNSUPPORTED_PLATFORM: 3,
   IDENTITY_OR_OWNERSHIP_REFUSED: 3,
+  SERVICE_NOT_INSTALLED: 3,
   MANAGER_OR_OS_FAILURE: 4,
   LOG_SOURCE_UNAVAILABLE: 4,
   DAEMON_CONTROL_BUSY: 5,
@@ -186,7 +188,7 @@ export function formatDaemonControlError(error: DaemonControlError): string {
 /** Visible risk reminder printed beside log output. */
 const LOG_SANITIZATION_NOTICE = 'dsh-pi-tui daemon: note: log output is best-effort sanitized; review it before sharing\n'
 
-/** The fixed running-work warning every mutating verb prints on success. */
+/** The fixed warning when a stop, restart or uninstall ended live work. */
 const RUNNING_WORK_NOTICE = 'dsh-pi-tui daemon: note: stopping or restarting the Host may interrupt a running Session, Job or Interaction; unsettled writes are not replayed automatically\n'
 
 /** Conditional recovery guidance for start/restart startup and OS failures. */
@@ -1564,15 +1566,15 @@ async function executeStopTarget(
   target: SelectedStopTarget,
   scope: ProfileScopeIdentity,
   deps: DaemonControlDeps,
-): Promise<void> {
-  if (target.kind === 'none') return
+): Promise<boolean> {
+  if (target.kind === 'none') return false
   if (target.kind === 'win32') {
     await stopWin32Host(scope, target.record, deps)
-    return
+    return true
   }
   if (target.kind === 'independent') {
     await stopIndependentHost(scope, target.record, deps)
-    return
+    return true
   }
   assertNotAborted(deps.signal)
   if (target.kind === 'systemd') {
@@ -1583,14 +1585,13 @@ async function executeStopTarget(
       allowRunningWithoutRecord: target.allowRunningWithoutRecord,
       deps,
     })
-    await stopOwnedProfileUnit(
+    return (await stopOwnedProfileUnit(
       target.unit,
       runtimeDirOf(deps),
       deps.systemctl ?? runSystemctl,
       deps.stopTimeoutMs,
       captureSystemdWith(capture),
-    )
-    return
+    )).stopped
   }
   const capture = createNativeStopCapture({
     platform: 'darwin',
@@ -1599,7 +1600,7 @@ async function executeStopTarget(
     allowRunningWithoutRecord: target.allowRunningWithoutRecord,
     deps,
   })
-  await stopLaunchdService(target.facts, target.unit, launchdDepsOf(deps), captureLaunchdWith(capture))
+  return (await stopLaunchdService(target.facts, target.unit, launchdDepsOf(deps), captureLaunchdWith(capture))).stopped
 }
 
 /**
@@ -1846,21 +1847,12 @@ async function verifyPostEnsureOutcome(
 /** Honest status block emitted after POSIX `uninstall` confirms no service definition remains. */
 function uninstallSuccessResult(
   profileName: string,
-  platform: NodeJS.Platform,
   stopped: boolean,
 ): DaemonControlResult {
+  const profile = profileName.replace(/[\u0000-\u001f\u007f]/gu, '')
   return {
     code: 0,
-    stdout: formatDaemonStatus({
-      profile: profileName,
-      manager: 'unmanaged',
-      userManager: 'not-checked',
-      host: 'unknown',
-      unit: 'none',
-      unitState: 'not-found',
-      ...(platform === 'linux' ? { unitFileState: 'not-found' } : {}),
-      compatibility: 'unknown',
-    }),
+    stdout: `profile=${profile}\nunit=none\n`,
     stderr: stopped ? RUNNING_WORK_NOTICE : '',
   }
 }
@@ -1948,14 +1940,25 @@ async function runStart(profile: DaemonControlProfile, deps: DaemonControlDeps):
 }
 
 /** The `stop` handler. */
-async function runStop(profile: DaemonControlProfile, deps: DaemonControlDeps): Promise<DaemonControlResult> {
+async function runStop(
+  profile: DaemonControlProfile,
+  deps: DaemonControlDeps,
+  markStopped: () => void,
+): Promise<DaemonControlResult> {
   const inspected = inspectScope(profile, deps)
   return await withAdminSeat(inspected, deps, async () => {
     const nativeFacts = await readNativeFacts(profile, deps, inspected)
     const processFacts = readHostProcessFacts(inspected, deps)
     const target = await selectStopTarget(inspected, 'stop', nativeFacts, processFacts, deps)
     assertNotAborted(deps.signal)
-    await executeStopTarget(target, inspected, deps)
+    let stopped = false
+    try {
+      stopped = await executeStopTarget(target, inspected, deps)
+    } catch (error) {
+      if (toDaemonControlError(error).reason.includes(COMMITTED_ACTION_PREFIX)) markStopped()
+      throw error
+    }
+    if (stopped) markStopped()
     try {
       const postNative = await readNativeFacts(profile, deps, inspected)
       const postProcess = readHostProcessFacts(inspected, deps)
@@ -1978,7 +1981,7 @@ async function runStop(profile: DaemonControlProfile, deps: DaemonControlDeps): 
       )
       if (projected.failure !== undefined) throw projected.failure
       if (projected.status.host !== 'stopped') throw refuseHostState(projected.status)
-      return statusResult(projected, {}, RUNNING_WORK_NOTICE)
+      return statusResult(projected, {}, stopped ? RUNNING_WORK_NOTICE : '')
     } catch (error) {
       throw afterCommittedAction(toDaemonControlError(error), 'Host stop')
     }
@@ -1986,7 +1989,11 @@ async function runStop(profile: DaemonControlProfile, deps: DaemonControlDeps): 
 }
 
 /** The `restart` handler: stop -> confirmed exit -> start. */
-async function runRestart(profile: DaemonControlProfile, deps: DaemonControlDeps): Promise<DaemonControlResult> {
+async function runRestart(
+  profile: DaemonControlProfile,
+  deps: DaemonControlDeps,
+  markStopped: () => void,
+): Promise<DaemonControlResult> {
   const inspected = inspectScope(profile, deps)
   return await withAdminSeat(inspected, deps, async () => {
     const nativeFacts = await readNativeFacts(profile, deps, inspected)
@@ -1998,7 +2005,14 @@ async function runRestart(profile: DaemonControlProfile, deps: DaemonControlDeps
       ? preflightDetachedBuild(inspected, profile, dshVersion)
       : undefined
     assertNotAborted(deps.signal)
-    await executeStopTarget(target, inspected, deps)
+    let stopped = false
+    try {
+      stopped = await executeStopTarget(target, inspected, deps)
+    } catch (error) {
+      if (toDaemonControlError(error).reason.includes(COMMITTED_ACTION_PREFIX)) markStopped()
+      throw error
+    }
+    if (stopped) markStopped()
     try {
       assertNotAborted(deps.signal)
       if (target.kind !== 'none') {
@@ -2037,7 +2051,7 @@ async function runRestart(profile: DaemonControlProfile, deps: DaemonControlDeps
       return {
         code: 0,
         stdout: `previous=${oldInstance === undefined ? 'none' : oldInstance.slice(0, 8)}\n${formatDaemonStatus(projected.status)}`,
-        stderr: RUNNING_WORK_NOTICE,
+        stderr: stopped ? RUNNING_WORK_NOTICE : '',
       }
     } catch (error) {
       throw afterCommittedAction(toDaemonControlError(error), 'Host restart')
@@ -2070,7 +2084,20 @@ async function runInstall(
       managerDepsOf(deps),
     )
     const profileName = profile.name.replace(/[\u0000-\u001f\u007f]/gu, '')
-    return { code: 0, stdout: `profile=${profileName}\nunit=${installed.unitName}\n`, stderr: '' }
+    if (!autostart) {
+      return { code: 0, stdout: `profile=${profileName}\nunit=${installed.unitName}\n`, stderr: '' }
+    }
+    assertNotAborted(deps.signal)
+    try {
+      return await runUnitEnablementUnderAdminSeat(inspected, profile, 'enable', deps)
+    } catch (error) {
+      const failure = toDaemonControlError(error)
+      return {
+        code: failure.exitCode,
+        stdout: '',
+        stderr: `${formatDaemonControlError(failure)}dsh-pi-tui daemon: note: the profile unit is installed; retry with "daemon enable" after resolving the error\n`,
+      }
+    }
   })
 }
 
@@ -2161,6 +2188,88 @@ function queryLingerState(uid: number): Promise<string | undefined> {
  * installed and manager-verified unit through ONE native request; enablement
  * never starts, stops or rewrites the Host or its definition.
  */
+async function runUnitEnablementUnderAdminSeat(
+  inspected: ProfileScopeIdentity,
+  profile: DaemonControlProfile,
+  verb: 'enable' | 'disable',
+  deps: DaemonControlDeps,
+): Promise<DaemonControlResult> {
+  assertNotAborted(deps.signal)
+  const systemctl = deps.systemctl ?? runSystemctl
+  const runtimeDir = runtimeDirOf(deps)
+  let unit
+  try {
+    unit = inspectOwnedProfileUnit(inspected, profile.name, deps.unitDir)
+  } catch (error) {
+    throw toDaemonControlError(error)
+  }
+  if (unit.kind === 'none') {
+    throw new DaemonControlError('SERVICE_NOT_INSTALLED', 'no owned unit for this profile; run daemon install first')
+  }
+  let before
+  try {
+    before = await queryOwnedProfileUnit(unit, runtimeDir, systemctl)
+  } catch (error) {
+    throw toDaemonControlError(error)
+  }
+  if (before.loadState === 'not-found') {
+    throw new DaemonControlError('MANAGER_OR_OS_FAILURE', 'the installed unit is not loaded by the user manager; reload or reinstall it first')
+  }
+  assertNotAborted(deps.signal)
+  try {
+    await setOwnedProfileUnitEnablement(unit, verb, runtimeDir, systemctl)
+  } catch (error) {
+    const failure = toDaemonControlError(error)
+    if (failure.code === 'IDENTITY_OR_OWNERSHIP_REFUSED') throw failure
+    throw afterCommittedAction(failure, `native ${verb}`)
+  }
+  let state = 'not-found'
+  let remaining
+  try {
+    remaining = inspectOwnedProfileUnit(inspected, profile.name, deps.unitDir)
+  } catch (error) {
+    throw afterCommittedAction(
+      new DaemonControlError('TRANSITION_UNCERTAIN', toDaemonControlError(error).reason),
+      `native ${verb}`,
+    )
+  }
+  if (remaining.kind === 'owned') {
+    try {
+      state = (await queryOwnedProfileUnit(remaining, runtimeDir, systemctl)).unitFileState
+    } catch (error) {
+      throw afterCommittedAction(
+        new DaemonControlError('TRANSITION_UNCERTAIN', toDaemonControlError(error).reason),
+        `native ${verb}`,
+      )
+    }
+    if (state === '') {
+      throw afterCommittedAction(
+        new DaemonControlError('TRANSITION_UNCERTAIN', 'the user manager reported no unit-file-state after the native request'),
+        `native ${verb}`,
+      )
+    }
+  }
+  const profileName = profile.name.replace(/[\u0000-\u001f\u007f]/gu, '')
+  let stderr = ''
+  if (verb === 'enable') {
+    const uid = uidOf(deps)
+    const linger = deps.lingerState === undefined ? await queryLingerState(uid) : await deps.lingerState(uid)
+    if (linger === 'no') {
+      stderr = 'dsh-pi-tui daemon: note: Linger is disabled for the current user. To start at system boot and keep the user manager running after logout, run: loginctl enable-linger\n'
+    } else if (linger === undefined) {
+      stderr = 'dsh-pi-tui daemon: note: Linger could not be confirmed; query loginctl show-user <uid> -p Linger --value manually\n'
+    }
+  }
+  if (verb === 'enable' && state === 'static') {
+    stderr += 'dsh-pi-tui daemon: note: the native unit-file-state is static; no login enablement was established. If desired, adjust the definition (for example add [Install] with WantedBy=default.target and reload), then run daemon enable again\n'
+  }
+  return {
+    code: 0,
+    stdout: `profile=${profileName}\nunit=${unit.unitName}\nunit-file-state=${state}\n`,
+    stderr,
+  }
+}
+
 async function runUnitEnablement(
   profile: DaemonControlProfile,
   verb: 'enable' | 'disable',
@@ -2171,80 +2280,7 @@ async function runUnitEnablement(
   }
   const inspected = inspectScope(profile, deps)
   return await withAdminSeat(inspected, deps, async () => {
-    assertNotAborted(deps.signal)
-    const systemctl = deps.systemctl ?? runSystemctl
-    const runtimeDir = runtimeDirOf(deps)
-    let unit
-    try {
-      unit = inspectOwnedProfileUnit(inspected, profile.name, deps.unitDir)
-    } catch (error) {
-      throw toDaemonControlError(error)
-    }
-    if (unit.kind === 'none') {
-      throw new DaemonControlError('IDENTITY_OR_OWNERSHIP_REFUSED', 'no owned unit for this profile; run daemon install first')
-    }
-    let before
-    try {
-      before = await queryOwnedProfileUnit(unit, runtimeDir, systemctl)
-    } catch (error) {
-      throw toDaemonControlError(error)
-    }
-    if (before.loadState === 'not-found') {
-      throw new DaemonControlError('MANAGER_OR_OS_FAILURE', 'the installed unit is not loaded by the user manager; reload or reinstall it first')
-    }
-    assertNotAborted(deps.signal)
-    try {
-      await setOwnedProfileUnitEnablement(unit, verb, runtimeDir, systemctl)
-    } catch (error) {
-      const failure = toDaemonControlError(error)
-      if (failure.code === 'IDENTITY_OR_OWNERSHIP_REFUSED') throw failure
-      throw afterCommittedAction(failure, `native ${verb}`)
-    }
-    let state = 'not-found'
-    let remaining
-    try {
-      remaining = inspectOwnedProfileUnit(inspected, profile.name, deps.unitDir)
-    } catch (error) {
-      throw afterCommittedAction(
-        new DaemonControlError('TRANSITION_UNCERTAIN', toDaemonControlError(error).reason),
-        `native ${verb}`,
-      )
-    }
-    if (remaining.kind === 'owned') {
-      try {
-        state = (await queryOwnedProfileUnit(remaining, runtimeDir, systemctl)).unitFileState
-      } catch (error) {
-        throw afterCommittedAction(
-          new DaemonControlError('TRANSITION_UNCERTAIN', toDaemonControlError(error).reason),
-          `native ${verb}`,
-        )
-      }
-      if (state === '') {
-        throw afterCommittedAction(
-          new DaemonControlError('TRANSITION_UNCERTAIN', 'the user manager reported no unit-file-state after the native request'),
-          `native ${verb}`,
-        )
-      }
-    }
-    const profileName = profile.name.replace(/[\u0000-\u001f\u007f]/gu, '')
-    let stderr = ''
-    if (verb === 'enable') {
-      const uid = uidOf(deps)
-      const linger = deps.lingerState === undefined ? await queryLingerState(uid) : await deps.lingerState(uid)
-      if (linger === 'no') {
-        stderr = 'dsh-pi-tui daemon: note: Linger is disabled for the current user. To start at system boot and keep the user manager running after logout, run: loginctl enable-linger\n'
-      } else if (linger === undefined) {
-        stderr = 'dsh-pi-tui daemon: note: Linger could not be confirmed; query loginctl show-user <uid> -p Linger --value manually\n'
-      }
-    }
-    if (verb === 'enable' && state === 'static') {
-      stderr += 'dsh-pi-tui daemon: note: the native unit-file-state is static; no login enablement was established. If desired, adjust the definition (for example add [Install] with WantedBy=default.target and reload), then run daemon enable again\n'
-    }
-    return {
-      code: 0,
-      stdout: `profile=${profileName}\nunit=${unit.unitName}\nunit-file-state=${state}\n`,
-      stderr,
-    }
+    return await runUnitEnablementUnderAdminSeat(inspected, profile, verb, deps)
   })
 }
 
@@ -2257,7 +2293,7 @@ async function runUninstall(profile: DaemonControlProfile, deps: DaemonControlDe
     const nativeFacts = await readNativeFacts(profile, deps, inspected)
     if (nativeFacts.unitInspectionFailure !== undefined) throw nativeFacts.unitInspectionFailure
     if (nativeFacts.unit === undefined) {
-      return uninstallSuccessResult(profile.name, 'linux', false)
+      return uninstallSuccessResult(profile.name, false)
     }
     const processFacts = readHostProcessFacts(inspected, deps)
     const target = await selectStopTarget(inspected, 'uninstall', nativeFacts, processFacts, deps)
@@ -2317,7 +2353,7 @@ async function runUninstall(profile: DaemonControlProfile, deps: DaemonControlDe
       }
       assertNotAborted(deps.signal)
       await clearFailedResidualUnitIfPresent(target.unit.unitName, runtimeDir, systemctl)
-      return uninstallSuccessResult(profile.name, 'linux', stopResult.stopped)
+      return uninstallSuccessResult(profile.name, stopResult.stopped)
     } catch (error) {
       throw afterCommittedAction(toDaemonControlError(error), 'profile unit removal')
     }
@@ -2355,7 +2391,7 @@ async function runDarwinInstall(
     )
     const profileName = profile.name.replace(/[\u0000-\u001f\u007f]/gu, '')
     const preserved = autostart && !installed.created
-      ? 'dsh-pi-tui daemon: note: existing definition preserved; --autostart applies only to a new installation\n'
+      ? 'dsh-pi-tui daemon: note: existing definition preserved; --autostart applies only to a new installation; run "daemon uninstall" then "daemon install --autostart" to recreate it\n'
       : ''
     return { code: 0, stdout: `profile=${profileName}\nunit=${installed.label}\n`, stderr: preserved }
   })
@@ -2368,7 +2404,7 @@ async function runDarwinUninstall(profile: DaemonControlProfile, deps: DaemonCon
     const nativeFacts = await readNativeFacts(profile, deps, inspected)
     if (nativeFacts.launchdInspectionFailure !== undefined) throw nativeFacts.launchdInspectionFailure
     if (nativeFacts.launchdUnit === undefined || nativeFacts.launchdFacts === undefined) {
-      return uninstallSuccessResult(profile.name, 'darwin', false)
+      return uninstallSuccessResult(profile.name, false)
     }
     const processFacts = readHostProcessFacts(inspected, deps)
     const target = await selectStopTarget(inspected, 'uninstall', nativeFacts, processFacts, deps)
@@ -2391,7 +2427,7 @@ async function runDarwinUninstall(profile: DaemonControlProfile, deps: DaemonCon
       if (remaining.kind !== 'none') {
         throw new DaemonControlError('TRANSITION_UNCERTAIN', 'the profile LaunchAgent could not be confirmed removed')
       }
-      return uninstallSuccessResult(profile.name, 'darwin', stopResult.stopped)
+      return uninstallSuccessResult(profile.name, stopResult.stopped)
     } catch (error) {
       throw afterCommittedAction(toDaemonControlError(error), 'launchd plist removal')
     }
@@ -2608,17 +2644,20 @@ export async function runDaemonControl(
   profile: DaemonControlProfile,
   deps: DaemonControlDeps = {},
 ): Promise<DaemonControlResult> {
+  let stopOccurred = false
+  const markStopped = (): void => { stopOccurred = true }
   try {
     const platform = platformOf(deps)
-    // `--autostart` is a fresh macOS launchd or Windows login-task install
-    // intent. Linux and every other platform keep their existing early
-    // refusal before any scope, admin seat or manager IO exists. A plain
-    // Windows install remains unsupported because Windows has no service
-    // manager; the explicit login-only opt-in is the only install surface.
-    if (intent.verb === 'install' && intent.autostart === true && platform !== 'darwin' && platform !== 'win32') {
+    // `--autostart` requests native login enablement on Linux, macOS and
+    // Windows. Every other platform refuses before any scope, admin seat or
+    // manager IO exists. A plain Windows install remains unsupported because
+    // Windows has no service manager; the explicit login-only opt-in is the
+    // only install surface.
+    if (intent.verb === 'install' && intent.autostart === true
+      && platform !== 'linux' && platform !== 'darwin' && platform !== 'win32') {
       throw new DaemonControlError(
         'UNSUPPORTED_PLATFORM',
-        'daemon install --autostart is supported on macOS and Windows only; use daemon install (and daemon enable on Linux)',
+        'daemon install --autostart is supported on Linux, macOS and Windows only',
       )
     }
     if (platform === 'win32' && intent.verb === 'install' && intent.autostart !== true) {
@@ -2630,9 +2669,9 @@ export async function runDaemonControl(
       case 'start':
         return await runStart(profile, deps)
       case 'stop':
-        return await runStop(profile, deps)
+        return await runStop(profile, deps, markStopped)
       case 'restart':
-        return await runRestart(profile, deps)
+        return await runRestart(profile, deps, markStopped)
       case 'logs':
         return await runLogs(profile, intent, deps)
       case 'install':
@@ -2650,9 +2689,7 @@ export async function runDaemonControl(
       && (failure.code === 'MANAGER_OR_OS_FAILURE' || failure.code === 'TRANSITION_UNCERTAIN')
       ? START_RESTART_RECOVERY_HINT
       : ''
-    const notice = intent.verb === 'stop' || intent.verb === 'restart'
-      ? RUNNING_WORK_NOTICE
-      : ''
+    const notice = stopOccurred ? RUNNING_WORK_NOTICE : ''
     return { code: failure.exitCode, stdout: '', stderr: `${formatDaemonControlError(failure)}${hint}${notice}` }
   }
 }

@@ -207,12 +207,8 @@ test(TEST_TITLE, async () => {
     expect(recoveredObservation).toMatchObject({ state: 'managed-active', mainPid: Number(recovered.pid), authenticatedHostReady: true })
     requireStatusFields(await scene.runProfileDaemon('stop'), { host: 'stopped', 'unit-state': 'inactive' }, 'the recovered managed stop')
     const uninstalled = requireStatusFields(await scene.runProfileDaemon('uninstall'), {
+      profile: 'pi-tui',
       unit: 'none',
-      'unit-state': 'not-found',
-      'unit-file-state': 'not-found',
-      host: 'unknown',
-      manager: 'unmanaged',
-      compatibility: 'unknown',
     }, 'the closing managed uninstall')
     expect(uninstalled.pid).toBeUndefined()
     const removed = await scene.verifyManagedService()
