@@ -944,14 +944,11 @@ test('LaunchAgent restart adopts the installed build without losing user customi
     await waitForPidGone(carriedReplacement.pid, 'the carried session replacement after fatal exit')
     await carriedSession.closeAfterHandoffFailure(1)
     await waitForPidGone(h1Pid!, 'managed Host H1 after the explicit stop')
-    const preRollbackUninstall = assertDaemon(await scene.runProfileDaemon('uninstall'), {
-      host: 'unknown',
-      manager: 'unmanaged',
-      compatibility: 'unknown',
-      unit: 'none',
-      unitState: 'not-found',
-    }, 'the pre-rollback NEW service uninstall')
-    assert.equal(preRollbackUninstall.pid, undefined, 'the pre-rollback uninstall published a Host PID')
+    const preRollbackUninstall = await scene.runProfileDaemon('uninstall')
+    assert.equal(preRollbackUninstall.exitCode, 0,
+      `the pre-rollback NEW service uninstall failed: ${preRollbackUninstall.stderr.slice(-500)}`)
+    assert.equal(preRollbackUninstall.stdout, 'profile=pi-tui\nunit=none\n',
+      'the pre-rollback NEW service uninstall did not print the honest two-line result')
     assert.equal(existsSync(plistPath), false, 'the pre-rollback uninstall did not remove the NEW plist')
     assertJobAbsent(label)
     const removed = await scene.verifyManagedService()

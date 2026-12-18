@@ -424,6 +424,29 @@ test('daemon help and daemon status help exit 0 and publish no service', (t) => 
   }
 })
 
+test('daemon --help groups examples by platform and documents --autostart support', (t) => {
+  const captured = captureStdout(() => mount(t, ['daemon', '--help']))
+  assert.equal(daemonControl(captured.value.ctx), undefined)
+  assert.deepEqual(captured.value.exitCodes, [0])
+  for (const heading of [
+    'Examples:',
+    'Common:',
+    'Linux (systemd user service):',
+    'macOS (launchd LaunchAgent):',
+    'Windows (Task Scheduler login-only):',
+  ]) {
+    assert.ok(captured.text.includes(heading), `daemon --help must include ${heading}`)
+  }
+  assert.doesNotMatch(captured.text.replace(/\s+/gu, ' '), /Linux: use install \+ enable/u)
+  const installHelp = captureStdout(() => mount(t, ['daemon', 'install', '--help']))
+  assert.equal(daemonControl(installHelp.value.ctx), undefined)
+  assert.deepEqual(installHelp.value.exitCodes, [0])
+  assert.match(
+    installHelp.text.replace(/\s+/gu, ' '),
+    /Linux: install \+ enable; macOS fresh installs: login \+ crash recovery; Windows fresh installs: login-only/u,
+  )
+})
+
 test('daemon port query publishes the config-only intent and opens no TUI', (t) => {
   const { ctx, exitCodes } = mount(t, ['daemon', 'port'])
   const startup = daemonControl(ctx)

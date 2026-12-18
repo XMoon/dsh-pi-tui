@@ -30,6 +30,8 @@ interface PortResult {
   readonly stderr: string
 }
 
+const PORT_COLD_START_NOTICE = 'dsh-pi-tui daemon: note: port policy applies on the next Host cold start; run daemon restart to apply to a running Host\n'
+
 interface Scene {
   readonly root: string
   readonly ctx: Context
@@ -188,7 +190,7 @@ test('daemon port saves through the official ConfigEditor and a new Profile read
   assert.equal(readFileSync(initial.patchPath, 'utf8'), '[]\n', 'query left the empty profile patch alone')
   assert.deepEqual(
     await runPort(firstCtx, { verb: 'port', port: 8080 }),
-    { code: 0, stdout: 'port=8080\n', stderr: '' },
+    { code: 0, stdout: 'port=8080\n', stderr: PORT_COLD_START_NOTICE },
   )
   const saved = readProfilePatches('dsh', profileContextOf(firstCtx)).filter(
     row => row.id === 'pi-tui-web-preferences' && row.config !== undefined,
@@ -207,7 +209,7 @@ test('daemon port saves through the official ConfigEditor and a new Profile read
   await mountWebPreferencesSettingsPlane(secondCtx, root, { includeWebserver: true })
   life.defer(async () => { await secondCtx.fiber.dispose() })
   assert.deepEqual(await runPort(secondCtx, { verb: 'port', port: 43210 }), {
-    code: 0, stdout: 'port=43210\n', stderr: '',
+    code: 0, stdout: 'port=43210\n', stderr: PORT_COLD_START_NOTICE,
   })
   await secondCtx.fiber.dispose()
   const thirdCtx = new Context()
@@ -224,7 +226,7 @@ test('daemon port preserves autoStart and field-level JavaScript expressions whi
   })
   assert.deepEqual(
     await runPort(scene.ctx, { verb: 'port', port: 8080 }),
-    { code: 0, stdout: 'port=8080\n', stderr: '' },
+    { code: 0, stdout: 'port=8080\n', stderr: PORT_COLD_START_NOTICE },
   )
   assert.deepEqual(rawPreferenceConfig(scene.ctx), {
     autoStart: { __jsExpr: 'true' },

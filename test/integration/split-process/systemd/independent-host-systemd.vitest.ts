@@ -177,12 +177,8 @@ test(TEST_TITLE, async () => {
     await waitForUnitState(environment, reservation.unitName, facts => facts.activeState === 'inactive' && facts.mainPid === 0,
       'the closing managed stop unit', 60_000)
     const uninstalled = requireStatusFields(await scene.runProfileDaemon('uninstall'), {
+      profile: 'pi-tui',
       unit: 'none',
-      'unit-state': 'not-found',
-      'unit-file-state': 'not-found',
-      host: 'unknown',
-      manager: 'unmanaged',
-      compatibility: 'unknown',
     }, 'the closing managed uninstall')
     expect(uninstalled.pid).toBeUndefined()
     expect((await scene.verifyManagedService()).observation).toMatchObject({ state: 'removed', file: 'absent', mainPid: null })

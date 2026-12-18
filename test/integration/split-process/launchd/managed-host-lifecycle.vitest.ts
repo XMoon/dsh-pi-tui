@@ -170,11 +170,8 @@ test(TEST_TITLE, async () => {
 
     // ── ACTIVE uninstall terminates the same Host and retains its logs ──────
     const uninstalled = requireStatusFields(await scene.runProfileDaemon('uninstall'), {
-      host: 'unknown',
-      manager: 'unmanaged',
-      compatibility: 'unknown',
+      profile: 'pi-tui',
       unit: 'none',
-      'unit-state': 'not-found',
     }, 'the active managed uninstall')
     expect(uninstalled.pid).toBeUndefined()
     await waitForKernelTerminal(coldHost.pid, coldBirth, 'the actively uninstalled managed Host')

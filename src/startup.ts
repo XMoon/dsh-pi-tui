@@ -593,7 +593,7 @@ function tuiCommand(ctx: Context): Command {
     command.option('--lines <count>', 'number of log lines per source (1-1000, default 100)')
   })
   addControlVerb('install', 'install this profile service definition (systemd unit, launchd plist or Windows login task) without starting it', command => {
-    command.option('--autostart', 'start the profile Host at login (macOS fresh installs: also restart after a failure; Windows fresh installs: login-only; Linux: use install + enable)')
+    command.option('--autostart', 'start the profile Host at login (Linux: install + enable; macOS fresh installs: login + crash recovery; Windows fresh installs: login-only)')
   })
   addControlVerb('uninstall', 'remove only this profile managed service definition or Windows login task')
   addControlVerb('enable', 'enable this profile systemd unit at login (Linux only); does not start or stop the Host')
@@ -628,19 +628,29 @@ function tuiCommand(ctx: Context): Command {
   })
   daemon.addHelpText('after', `
 Examples:
-  dsh --profile pi-tui daemon status
-  dsh --profile pi-tui daemon start
-  dsh --profile pi-tui daemon stop
-  dsh --profile pi-tui daemon restart
-  dsh --profile pi-tui daemon logs --lines 200
-  dsh --profile pi-tui daemon port
-  dsh --profile pi-tui daemon port 8080
-  dsh --profile pi-tui daemon port auto
-  dsh --profile pi-tui daemon install
-  dsh --profile pi-tui daemon install --autostart
-  dsh --profile pi-tui daemon uninstall
-  dsh --profile pi-tui daemon enable
-  dsh --profile pi-tui daemon disable
+  Common:
+    dsh --profile pi-tui daemon status
+    dsh --profile pi-tui daemon start
+    dsh --profile pi-tui daemon stop
+    dsh --profile pi-tui daemon restart
+    dsh --profile pi-tui daemon logs --lines 200
+    dsh --profile pi-tui daemon port
+    dsh --profile pi-tui daemon port 8080
+    dsh --profile pi-tui daemon port auto
+    dsh --profile pi-tui daemon uninstall
+
+  Linux (systemd user service):
+    dsh --profile pi-tui daemon install
+    dsh --profile pi-tui daemon install --autostart
+    dsh --profile pi-tui daemon enable
+    dsh --profile pi-tui daemon disable
+
+  macOS (launchd LaunchAgent):
+    dsh --profile pi-tui daemon install
+    dsh --profile pi-tui daemon install --autostart
+
+  Windows (Task Scheduler login-only):
+    dsh --profile pi-tui daemon install --autostart
 `)
 
   // The headless Web CLI is nested under the same ONE command. It never selects

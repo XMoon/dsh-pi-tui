@@ -167,7 +167,7 @@ test(TEST_TITLE, async () => {
 
     // ── an ACTIVE A uninstall removes only A ───────────────────────────────
     const uninstalledA = requireStatusFields(await sceneA.runProfileDaemon('uninstall'), {
-      host: 'unknown', manager: 'unmanaged', compatibility: 'unknown', unit: 'none', 'unit-state': 'not-found',
+      profile: 'pi-tui', unit: 'none',
     }, 'Profile A active uninstall')
     expect(uninstalledA.pid).toBeUndefined()
     await waitForKernelTerminal(hostAPid3, birthA3, 'Profile A Host after uninstall')
@@ -184,7 +184,7 @@ test(TEST_TITLE, async () => {
     }, 'Profile B stop')
     await waitForKernelTerminal(hostBPid, birthB, 'Profile B Host after stop')
     const uninstalledB = requireStatusFields(await liveB.runProfileDaemon('uninstall'), {
-      host: 'unknown', manager: 'unmanaged', compatibility: 'unknown', unit: 'none', 'unit-state': 'not-found',
+      profile: 'pi-tui', unit: 'none',
     }, 'Profile B uninstall')
     expect(uninstalledB.pid).toBeUndefined()
     assertPathAbsent(reservedB.reservation.unitPath)

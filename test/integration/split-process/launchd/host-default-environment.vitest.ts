@@ -232,11 +232,8 @@ test(TEST_TITLE, async () => {
     await waitForKernelTerminal(inheritedPid, inheritedBirth, 'the inherit managed PATH Host')
     await waitForLaunchdJob(environment, reservation.unitName, service => service === 'not-loaded', 'the closing job removal', 60_000)
     const uninstalled = requireStatusFields(await scene.runProfileDaemon('uninstall'), {
-      host: 'unknown',
-      manager: 'unmanaged',
-      compatibility: 'unknown',
+      profile: 'pi-tui',
       unit: 'none',
-      'unit-state': 'not-found',
     }, 'the closing PATH uninstall')
     expect(uninstalled.pid).toBeUndefined()
     assertPathAbsent(reservation.unitPath)

@@ -238,12 +238,8 @@ test(TEST_TITLE, async () => {
     requireStatusFields(await scene.runProfileDaemon('stop'), { host: 'stopped' }, 'the closing inherit stop')
     await waitForKernelTerminal(inheritedPid, inheritedBirth, 'the inherit managed Host')
     const uninstalled = requireStatusFields(await scene.runProfileDaemon('uninstall'), {
+      profile: 'pi-tui',
       unit: 'none',
-      'unit-state': 'not-found',
-      'unit-file-state': 'not-found',
-      host: 'unknown',
-      manager: 'unmanaged',
-      compatibility: 'unknown',
     }, 'the closing PATH uninstall')
     expect(uninstalled.pid).toBeUndefined()
     expect(existsSync(unitPath), 'the closing uninstall did not remove the unit').toBe(false)

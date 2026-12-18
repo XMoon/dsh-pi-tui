@@ -152,11 +152,8 @@ test(TEST_TITLE, async () => {
 
     // ── uninstall removes only the plist; the independent Host keeps running ─
     const uninstalled = requireStatusFields(await scene.runProfileDaemon('uninstall'), {
-      host: 'unknown',
-      manager: 'unmanaged',
-      compatibility: 'unknown',
+      profile: 'pi-tui',
       unit: 'none',
-      'unit-state': 'not-found',
     }, 'the uninstall beside the live independent Host')
     expect(uninstalled.pid).toBeUndefined()
     assertPathAbsent(reservation.unitPath)
@@ -227,11 +224,8 @@ test(TEST_TITLE, async () => {
 
     // ── an ACTIVE uninstall ends the Host and removes only the definition ───
     const activeUninstall = requireStatusFields(await scene.runProfileDaemon('uninstall'), {
-      host: 'unknown',
-      manager: 'unmanaged',
-      compatibility: 'unknown',
+      profile: 'pi-tui',
       unit: 'none',
-      'unit-state': 'not-found',
     }, 'the active managed uninstall')
     expect(activeUninstall.pid).toBeUndefined()
     await waitForKernelTerminal(managedPid, managedBirth, 'the actively uninstalled managed Host')

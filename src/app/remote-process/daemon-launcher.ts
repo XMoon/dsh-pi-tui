@@ -1111,6 +1111,8 @@ function preferenceConflictReason(homeOverride: boolean, overlayOverride: boolea
   return undefined
 }
 
+const PORT_COLD_START_NOTICE = 'dsh-pi-tui daemon: note: port policy applies on the next Host cold start; run daemon restart to apply to a running Host\n'
+
 /** Run the config-only `daemon port [value]` operation on the real Profile Context. */
 async function runDaemonPortControl(
   ctx: Context,
@@ -1224,7 +1226,7 @@ async function runDaemonPortControl(
         true,
       )
     }
-    return { code: 0, stdout: `port=${formatHostPortPolicy(readback.policy)}\n`, stderr: '' }
+    return { code: 0, stdout: `port=${formatHostPortPolicy(readback.policy)}\n`, stderr: PORT_COLD_START_NOTICE }
   } catch (error) {
     if (error instanceof PortControlFailure) return portControlResult(error)
     if (error instanceof HostPortConfigurationError) return portControlResult(new PortControlFailure(error.message))

@@ -25,6 +25,8 @@ import {
   waitForKernelTerminal,
 } from './qualification.ts'
 
+const PORT_COLD_START_NOTICE = 'dsh-pi-tui daemon: note: port policy applies on the next Host cold start; run daemon restart to apply to a running Host\n'
+
 async function freeLoopbackPort(): Promise<number> {
   const server = createServer()
   await new Promise<void>((resolve, reject) => {
@@ -59,7 +61,7 @@ test('a real launchd Host applies saved port policy on start and restart without
     const setFirst = await scene.runProfileDaemon('port', { port: firstPort })
     expect(setFirst.exitCode, `daemon port fixed failed: ${setFirst.stderr}`).toBe(0)
     expect(setFirst.stdout).toBe(`port=${String(firstPort)}\n`)
-    expect(setFirst.stderr).toBe('')
+    expect(setFirst.stderr).toBe(PORT_COLD_START_NOTICE)
     assertOwnedPlistCurrent(definition)
     expect(plistSnapshot(reservation.unitPath).bytes.equals(definition.bytes),
       'saving the port rewrote the installed launchd definition').toBe(true)
@@ -73,6 +75,7 @@ test('a real launchd Host applies saved port policy on start and restart without
     const queryFirst = await scene.runProfileDaemon('port')
     expect(queryFirst.exitCode, queryFirst.stderr).toBe(0)
     expect(queryFirst.stdout).toBe(`port=${String(firstPort)}\n`)
+    expect(queryFirst.stderr).toBe('')
 
     const started = requireStatusFields(await scene.runProfileDaemon('start'), {
       host: 'ready',
@@ -156,10 +159,8 @@ test('a real launchd Host applies saved port policy on start and restart without
       'stopping the managed Host rewrote its launchd definition').toBe(true)
 
     const uninstalled = requireStatusFields(await scene.runProfileDaemon('uninstall'), {
-      host: 'unknown',
-      manager: 'unmanaged',
+      profile: 'pi-tui',
       unit: 'none',
-      'unit-state': 'not-found',
     }, 'the managed fixed-port Host uninstall')
     expect(uninstalled.port).toBeUndefined()
     assertPathAbsent(reservation.unitPath)

@@ -65,7 +65,7 @@ All commands below select the same Profile explicitly:
 | Restart with manager/identity checks | `dsh --profile pi-tui daemon restart` |
 | Inspect available Host logs | `dsh --profile pi-tui daemon logs` |
 | Install the optional user service definition (Linux/macOS only; Windows plain install exits 3) | `dsh --profile pi-tui daemon install` |
-| Install a fresh login-start definition (macOS: login + crash recovery; Windows: login-only) | `dsh --profile pi-tui daemon install --autostart` |
+| Install and enable login startup (Linux: install + enable, preserving existing unit bytes; macOS fresh installs: login + crash recovery; Windows fresh installs: login-only) | `dsh --profile pi-tui daemon install --autostart` |
 | Enable the installed unit at login (Linux only; does not start the Host) | `dsh --profile pi-tui daemon enable` |
 | Disable the installed unit at login (Linux only; does not stop the Host) | `dsh --profile pi-tui daemon disable` |
 | Remove the owned user service definition (Linux/macOS) or the exact Windows login task | `dsh --profile pi-tui daemon uninstall` |
@@ -120,9 +120,10 @@ dsh --profile pi-tui daemon port 0
 dsh --profile pi-tui daemon restart
 ```
 
-Saving a port is configuration-only: it does not start, restart, or stop the
-Host, and a running Host keeps its current listener and identity until you
-explicitly run `daemon restart`. Ready `daemon status` appends
+Saving a port prints `port=<policy>` on stdout and a stderr note that the
+policy applies on the next Host cold start; it is configuration-only and does
+not start, restart, or stop the Host. A running Host keeps its current listener
+and identity until you explicitly run `daemon restart`. Ready `daemon status` appends
 `port=<actual>` after the existing fields. An advanced `webserver` config
 override is never rewritten, and a shared home patch or temporary `--patch`
 override of the preference row is refused without writing; edit or remove that
@@ -137,17 +138,21 @@ When `start` reuses an authenticated compatible Host it prints exactly
 `pid=<authenticated pid>` and `instance=<8-character prefix>` — five
 newline-terminated lines and nothing else. It reads no service definition,
 queries no manager, walks no build and performs no `ensure`, spawn or write. A
-successful `install` prints exactly `profile=<sanitized name>` and
-`unit=<verified unit/label>` (Windows: `task=<full deterministic task name>`);
-it does not read or authenticate a Host or perform a post-install manager
-query; the native adapter verifies its own Task Scheduler registration result.
+plain successful `install` prints exactly `profile=<sanitized name>` and
+`unit=<verified unit/label>`; the Windows login-task path prints
+`profile=<sanitized name>` and `task=<full deterministic task name>`. On Linux,
+`install --autostart` additionally prints `unit-file-state=<state>` and any
+native enablement hint. Plain `install` does not read or authenticate a Host or
+perform a post-install manager query; the native adapter verifies its own Task
+Scheduler registration result.
 A Windows `uninstall` prints `profile=<sanitized name>` and `task=none`,
 whether the exact task existed or was removed. A POSIX `uninstall` prints
-`host=unknown`, `manager=unmanaged`, `compatibility=unknown`, `unit=none` and
-`unit-state=not-found` (`unit-file-state=not-found` on Linux), without reading
-the Host after removing the definition. Cold `start` and `restart` retain the full status
-block; `restart` also prints `previous=` and the interruption notice. Run
-`daemon status` when you need full diagnostics.
+`profile=<sanitized name>` and `unit=none`, without reading the Host after
+removing the definition. Cold `start` and `restart` retain the full status
+block; `restart` also prints `previous=`. `stop`, `restart` and `uninstall`
+print the interruption notice only when they actually stopped a live Host or
+managed service, not on preflight refusal or no-op paths. Run `daemon status`
+when you need full diagnostics.
 
 On Windows, `daemon status`, cold `start`, `stop` and `restart` use the full
 status block for the independent process: an authenticated Host reports
@@ -243,14 +248,17 @@ Windows has no supervision definition, but explicit
 `daemon install --autostart` registers one login-only Task Scheduler task that is
 not supervision. Plain `install` on Windows is refused. `enable` and `disable`
 are Linux-only: they submit one native `systemctl --user` request for the already
-installed unit and refuse with exit 3 when none exists. They do not
+installed unit and refuse with `SERVICE_NOT_INSTALLED` (exit 3) when none exists. They do not
 start, stop or rewrite a Host or a service definition, and a native exit 0 is
 reported with the manager's actual `unit-file-state` (which may be `static`,
 meaning systemd established no login enablement). Installing the definition is not an
 implicit start, enable or restart, and does not migrate a live Host into a new
 manager.
 
-On macOS, add `--autostart` to a **fresh** install when you want launchd to
+On Linux, add `--autostart` to `daemon install` to install or preserve the
+owned unit's bytes and then natively enable it at login. If enablement fails,
+the unit is kept and the error points to retrying `daemon enable`. On macOS,
+add `--autostart` to a **fresh** install when you want launchd to
 start this Profile's Host at your next GUI login (or any later load of the job)
 and to restart it after an abnormal exit. On Windows, the same explicit option
 registers one native login-only Task Scheduler task; it starts the Host at the
@@ -260,9 +268,8 @@ tested user's next interactive logon but never restarts it after a failure:
 dsh --profile pi-tui daemon install --autostart
 ~~~
 
-This does not start the Host now — run `daemon start` for that. On Linux the
-option is refused as unsupported, where the startup opt-in is `daemon install`
-followed by `daemon enable`. On Windows the task is a logon-start request only:
+This does not start the Host now — run `daemon start` for that. On Windows the
+task is a logon-start request only:
 it has no failure recovery, no boot-before-login, no admin/service account and no
 stored password; a running or queued task makes `daemon uninstall` exit 5 until
 its short action settles, and the task itself is not shown as Host readiness or
@@ -271,7 +278,7 @@ plist or task that already exists the flag only prints a stderr note saying the
 existing definition was preserved, and the product never rewrites or repairs
 user launchd/task configuration. To change an existing definition, inspect,
 edit or remove it with the native manager (Task Scheduler on Windows), or
-uninstall and reinstall with the option; after the installed Node/DSH paths
+run `daemon uninstall` then `daemon install --autostart`; after the installed Node/DSH paths
 move, explicitly uninstall and reinstall instead of repairing the definition.
 `daemon stop` removes only the current loaded Host/job: the plist/task and its
 login/recovery policy are kept, so a later login or an explicit `daemon start`
@@ -291,7 +298,8 @@ before login or after logout, check `loginctl show-user "$(id -u)" -p Linger
 enable-linger`; the product never enables Linger for you. If an older unit is
 reported `static`, add `[Install]` with `WantedBy=default.target` yourself and
 reload the manager, or explicitly uninstall and reinstall with the current
-version. `daemon disable` only withdraws login activation; it does not change
+version. A loaded unit that is failed with no main process is reported as
+`unit-state=failed` by `daemon status`, not as inactive. `daemon disable` only withdraws login activation; it does not change
 `Restart=on-failure`, and a running Host keeps running until you explicitly stop
 it. `daemon uninstall` disables natively,
 removes the owned definition if systemd did not already do so, and confirms it
