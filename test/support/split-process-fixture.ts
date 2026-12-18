@@ -154,8 +154,6 @@ export type ProcessHostScenario =
   | 'acp-projection' | 'acp-command' | 'acp-session-config' | 'acp-system-prompt'
   | 'macos-cua'
 
-export type ProcessClientSettingsFault = 'model-default-ack-loss'
-
 export type QualificationAcpControl =
   | {
       op: 'qualification-acp-access'
@@ -775,7 +773,6 @@ export interface StartProcessClientOptions {
   rows?: number
   hmr?: 'replace' | 'mount-failure' | 'hold'
   dropPromptAck?: true
-  settingsFault?: ProcessClientSettingsFault
   terminal?: ProcessClientTerminalMode
   startupStop?: ProcessStartupStopStage
   expectedFailure?: ProcessClientExpectedFailure
@@ -2932,7 +2929,6 @@ class ProcessScene implements SplitProcessScene {
       ...(options.rows === undefined ? {} : { rows: options.rows }),
       ...(options.hmr === undefined ? {} : { hmr: options.hmr }),
       ...(options.dropPromptAck === undefined ? {} : { dropPromptAck: options.dropPromptAck }),
-      ...(options.settingsFault === undefined ? {} : { settingsFault: options.settingsFault }),
       ...(options.terminal === undefined ? {} : { terminal: options.terminal }),
       ...(options.startupStop === undefined ? {} : { startupStop: options.startupStop }),
       ...(options.expectedFailure === undefined ? {} : { expectedFailure: options.expectedFailure }),
